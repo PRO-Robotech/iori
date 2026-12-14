@@ -58,6 +58,9 @@ type SnapshotSampler struct {
 	Audit                       PodCreateAudit
 	AuditWebhook, PodCreator    string
 	Nodes                       map[string]NodeLaunch
+	// OrdinaryDeployment selects the route-free Kubernetes trust profile.
+	// Install it without the enhanced audit and node-runtime readers.
+	OrdinaryDeployment *OrdinaryDeploymentObservation
 	// ProvePodCollectionContinuity enables a bounded exact-start Pod WATCH
 	// when LIST versions differ. Enable only for one monotonic native API.
 	ProvePodCollectionContinuity bool
@@ -68,6 +71,7 @@ type SnapshotSampler struct {
 type SnapshotWindow struct {
 	owner                *SnapshotSampler
 	kubernetes           *kubeobserve.Reader
+	ordinary             *OrdinaryDeploymentObservation
 	watchContinuity      bool
 	first                snapshotRead
 	notBefore, expiresAt time.Time
@@ -87,6 +91,7 @@ type snapshotRead struct {
 	clusterID, namespaceUID string
 	profileID               string
 	resourceVersion         kubeobserve.ResourceVersion
+	ordinary                ordinarySnapshotRead
 	population              []snapshotPod
 	instances               []effectreadback.NativeWorkloadInstance
 }
@@ -111,7 +116,7 @@ func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
 	// ReportStatus represents times at millisecond precision.
 	notBefore := now.Truncate(time.Millisecond).Add(time.Millisecond)
 	expiresAt := now.Add(SnapshotWindowLifetime)
-	return SnapshotWindow{owner: s, kubernetes: s.Kubernetes, watchContinuity: s.ProvePodCollectionContinuity,
+	return SnapshotWindow{owner: s, kubernetes: s.Kubernetes, ordinary: s.OrdinaryDeployment, watchContinuity: s.ProvePodCollectionContinuity,
 		first: first, notBefore: notBefore, expiresAt: expiresAt}, nil
 }
 
@@ -119,7 +124,8 @@ func (s *SnapshotSampler) Begin(ctx context.Context) (SnapshotWindow, error) {
 // The exact snapshot it returns can be retried with the ordinary publisher.
 func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at time.Time) (effectreadback.WorkloadSnapshot, error) {
 	now := time.Now()
-	if s == nil || window.owner != s || window.kubernetes != s.Kubernetes || window.watchContinuity != s.ProvePodCollectionContinuity ||
+	if s == nil || window.owner != s || window.kubernetes != s.Kubernetes || window.ordinary != s.OrdinaryDeployment ||
+		window.watchContinuity != s.ProvePodCollectionContinuity ||
 		at.Before(window.notBefore) || at.After(now) ||
 		at.Nanosecond()%int(time.Millisecond) != 0 || !now.Before(window.expiresAt) {
 		return effectreadback.WorkloadSnapshot{}, ErrLaunchUnavailable
@@ -141,6 +147,9 @@ func (s *SnapshotSampler) Finish(ctx context.Context, window SnapshotWindow, at 
 }
 
 func (s *SnapshotSampler) readClosing(ctx context.Context, first snapshotRead) (snapshotRead, error) {
+	if s.OrdinaryDeployment != nil {
+		return s.readClosingOrdinary(ctx, first)
+	}
 	if s.Kubernetes == nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
@@ -194,11 +203,19 @@ func (s *SnapshotSampler) collectionUnchanged(ctx context.Context, from, through
 
 func (a snapshotRead) sameWorkload(b snapshotRead) bool {
 	return a.clusterID == b.clusterID && a.namespaceUID == b.namespaceUID && a.profileID == b.profileID &&
+		a.ordinary.identity == b.ordinary.identity &&
 		slices.Equal(a.population, b.population) && reflect.DeepEqual(a.selection, b.selection) && reflect.DeepEqual(a.instances, b.instances)
 }
 
 func (s *SnapshotSampler) read(ctx context.Context, profileHint string, listPods func(context.Context) (kubeobserve.Snapshot, error)) (snapshotRead, error) {
-	if s == nil || s.Renderer == nil || s.Authority == nil || s.Kubernetes == nil || s.Pods == nil || s.Audit == nil {
+	if s == nil || s.Renderer == nil || s.Authority == nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	if ordinary := s.OrdinaryDeployment; ordinary != nil {
+		if ordinary.Kubernetes == nil || ordinary.Command == nil || s.Kubernetes != nil || s.Pods != nil || s.Audit != nil || len(s.Nodes) > 0 {
+			return snapshotRead{}, ErrLaunchUnavailable
+		}
+	} else if s.Kubernetes == nil || s.Pods == nil || s.Audit == nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	var sample snapshotRead
@@ -206,7 +223,11 @@ func (s *SnapshotSampler) read(ctx context.Context, profileHint string, listPods
 		target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan,
 	) error {
 		var err error
-		sample, err = s.observe(ctx, target, plan, listPods)
+		if s.OrdinaryDeployment != nil {
+			sample, err = s.observeOrdinary(ctx, target, plan)
+		} else {
+			sample, err = s.observe(ctx, target, plan, listPods)
+		}
 		return err
 	})
 	if err != nil || ctx.Err() != nil {

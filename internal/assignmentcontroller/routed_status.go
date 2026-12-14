@@ -156,7 +156,7 @@ func (p RoutedStatusProfile) collect(ctx context.Context, target *ioriv1.Control
 	}
 	row := &ioriv1.ComponentObservation{ComponentId: b.ComponentID, Kind: "web", State: "pending", Route: claim}
 	for _, instance := range instances {
-		row.ReadyInstances = append(row.ReadyInstances, routedInstanceClaim(instance))
+		row.ReadyInstances = append(row.ReadyInstances, workloadInstanceClaim(instance))
 	}
 	if allDestinationsReady && len(instances) == int(intent.Replicas) &&
 		opening.Slots[1-active].InFlight == 0 && closing.Slots[1-active].InFlight == 0 {
@@ -232,7 +232,7 @@ func routedStatusRoute(evidence statusevidence.ReadEvidence, instances []statuse
 			return nil, false, errRoutedStatusEvidence
 		}
 		allReady = allReady && matched
-		claim.ActiveDestinations = append(claim.ActiveDestinations, routedInstanceClaim(*instance))
+		claim.ActiveDestinations = append(claim.ActiveDestinations, workloadInstanceClaim(*instance))
 		if destination.Accepting && destination.Backend == probe.Backend {
 			claim.ProbeVerifiedRevision = proto.Int64(instance.Revision)
 		}
@@ -243,7 +243,7 @@ func routedStatusRoute(evidence statusevidence.ReadEvidence, instances []statuse
 	return claim, allReady, nil
 }
 
-func routedInstanceClaim(instance statusevidence.Instance) *ioriv1.InstanceEvidence {
+func workloadInstanceClaim(instance statusevidence.Instance) *ioriv1.InstanceEvidence {
 	return &ioriv1.InstanceEvidence{
 		InstanceId: instance.InstanceID, Revision: instance.Revision, ImageDigest: instance.ImageDigest,
 		RuntimeImageDigest: instance.RuntimeImageDigest, AppliedFingerprint: instance.AppliedFingerprint,

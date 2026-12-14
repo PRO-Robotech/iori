@@ -34,16 +34,26 @@ func (r *Renderer) RenderApprovedLaunch(ctx context.Context, key workloadfence.K
 	if r == nil || !r.config.ReadOnlyRootFilesystem || r.config.RuntimeClassName == "" {
 		return nil, denied("launch observation requires the protected read-only runtime class")
 	}
+	_, launch, err := r.RenderBaselineLaunch(ctx, key, target, plan)
+	return launch, err
+}
+
+// RenderBaselineLaunch returns the sealed Deployment template and the
+// corresponding persisted Pod verifier from the same registry resolution.
+// Each delivery mode retains the runtime constraints of its approved profile.
+func (r *Renderer) RenderBaselineLaunch(ctx context.Context, key workloadfence.Key, target *ioriv1.ControllerTarget,
+	plan *effectreadback.WorkloadPlan,
+) (workloadfence.WorkloadChange, *ApprovedLaunch, error) {
 	change, image, err := r.render(ctx, key, target, plan)
 	if err != nil {
-		return nil, err
+		return workloadfence.WorkloadChange{}, nil, err
 	}
 	launch, err := newApprovedPod(r.podTemplateConfig(), change.Template, plan, image)
 	if err != nil {
-		return nil, unavailable("could not read the approved launch shape")
+		return workloadfence.WorkloadChange{}, nil, unavailable("could not read the approved launch shape")
 	}
 	launch.deploymentName, launch.deploymentUID = r.config.Object.Name, r.config.Object.UID
-	return launch, nil
+	return change, launch, nil
 }
 
 func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effectreadback.WorkloadPlan, image registry.LaunchImage) (*ApprovedLaunch, error) {

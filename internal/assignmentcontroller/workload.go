@@ -35,6 +35,7 @@ var (
 
 type ordinaryWorkload struct {
 	owner       Owner
+	component   *ioriv1.ComponentSpec
 	fingerprint string
 }
 
@@ -153,7 +154,7 @@ func selectOrdinaryWorkloads(target *ioriv1.ControllerTarget, enrollment Enrollm
 			continue
 		}
 		if owner, found := byComponent[id]; found {
-			selected = append(selected, ordinaryWorkload{owner: owner, fingerprint: normalized.ComponentFingerprints[id]})
+			selected = append(selected, ordinaryWorkload{owner: owner, component: component, fingerprint: normalized.ComponentFingerprints[id]})
 		}
 	}
 	return p, selected, nil

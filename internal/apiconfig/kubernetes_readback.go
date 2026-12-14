@@ -57,6 +57,7 @@ type deploymentReadbackConfiguration struct {
 type deploymentReadbackRequest struct {
 	Version           int                     `json:"version"`
 	Scope             deploymentReadbackScope `json:"scope"`
+	Ordinary          bool                    `json:"ordinary,omitempty"`
 	Generation        int64                   `json:"generation"`
 	Revision          int64                   `json:"revision"`
 	Replicas          int64                   `json:"replicas"`
@@ -72,9 +73,23 @@ type deploymentReadbackPod struct {
 	Ready           bool                        `json:"ready"`
 }
 
+func (p *deploymentReadbackPod) UnmarshalJSON(raw []byte) error {
+	var wire struct {
+		UID             kubeobserve.UID             `json:"uid"`
+		ResourceVersion kubeobserve.ResourceVersion `json:"resourceVersion"`
+		Ready           *bool                       `json:"ready"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil || wire.Ready == nil {
+		return errors.New("Kubernetes readback Pod must report its readiness")
+	}
+	*p = deploymentReadbackPod{UID: wire.UID, ResourceVersion: wire.ResourceVersion, Ready: *wire.Ready}
+	return nil
+}
+
 type deploymentReadbackResponse struct {
 	Version                   int                         `json:"version"`
 	Scope                     deploymentReadbackScope     `json:"scope"`
+	Ordinary                  bool                        `json:"ordinary,omitempty"`
 	Generation                int64                       `json:"generation"`
 	Revision                  int64                       `json:"revision"`
 	CommandMarker             string                      `json:"commandMarker"`
@@ -200,6 +215,7 @@ func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, re
 		}
 		got, err := reader.Observe(r.Context(), kubeobserve.RoutedDeploymentQuery{
 			CommandMarker: request.CommandMarker, Replicas: int32(request.Replicas), ManifestReference: request.ManifestReference,
+			AllowZeroReady: request.Ordinary,
 			Annotations: map[string]string{
 				launchadmission.GenerationAnnotation:    strconv.FormatInt(request.Generation, 10),
 				launchadmission.RevisionAnnotation:      strconv.FormatInt(request.Revision, 10),
@@ -221,7 +237,7 @@ func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, re
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(deploymentReadbackResponse{
-			Version: 1, Scope: scope, Generation: request.Generation, Revision: request.Revision,
+			Version: 1, Scope: scope, Ordinary: request.Ordinary, Generation: request.Generation, Revision: request.Revision,
 			CommandMarker:     request.CommandMarker,
 			ManifestReference: request.ManifestReference, LaunchPlanDigest: request.LaunchPlanDigest, ProfileDigest: request.ProfileDigest,
 			ObservedAt: got.ObservedAt.Format(time.RFC3339Nano), NamespaceUID: got.NamespaceUID, DeploymentUID: got.DeploymentUID,

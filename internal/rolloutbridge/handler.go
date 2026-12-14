@@ -113,7 +113,8 @@ func NewSettlementHandler(config HandlerConfig, owner routeledger.SlotSettlement
 var errForbidden = errors.New("rollout bridge forbidden")
 
 type handler struct {
-	config   HandlerConfig
+	peerURI  string
+	timeout  time.Duration
 	path     string
 	limit    int
 	dispatch func(context.Context, []byte) (any, error)
@@ -124,14 +125,20 @@ func newHandler(config HandlerConfig, path string, owner any, dispatch func(cont
 }
 
 func newBoundedHandler(config HandlerConfig, path string, limit int, owner any, dispatch func(context.Context, []byte) (any, error)) (http.Handler, error) {
-	if nilOwner(owner) || !config.Scope.Valid() || !jwsv1.ValidID(config.TargetID) ||
-		!ownerhttp.ValidPeerURI(config.PeerURI) || config.Timeout < 0 {
+	if nilOwner(owner) || !config.Scope.Valid() || !jwsv1.ValidID(config.TargetID) {
 		return nil, routeledger.ErrInvalid
 	}
-	if config.Timeout == 0 {
-		config.Timeout = defaultTimeout
+	return newPeerHandler(config.PeerURI, config.Timeout, path, limit, dispatch)
+}
+
+func newPeerHandler(peerURI string, timeout time.Duration, path string, limit int, dispatch func(context.Context, []byte) (any, error)) (http.Handler, error) {
+	if !ownerhttp.ValidPeerURI(peerURI) || timeout < 0 || dispatch == nil {
+		return nil, routeledger.ErrInvalid
 	}
-	return &handler{config: config, path: path, limit: limit, dispatch: dispatch}, nil
+	if timeout == 0 {
+		timeout = defaultTimeout
+	}
+	return &handler{peerURI: peerURI, timeout: timeout, path: path, limit: limit, dispatch: dispatch}, nil
 }
 
 func nilOwner(owner any) bool {
@@ -176,7 +183,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		fail(w, &http.MaxBytesError{Limit: int64(h.limit)})
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), h.config.Timeout)
+	ctx, cancel := context.WithTimeout(r.Context(), h.timeout)
 	defer cancel()
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, int64(h.limit)))
 	if err != nil {
@@ -214,7 +221,7 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) authenticated(r *http.Request) bool {
 	return r.TLS != nil && r.TLS.Version == tls.VersionTLS13 && ownerhttp.PeerValidAt(*r.TLS, time.Now()) &&
-		ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], h.config.PeerURI)
+		ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], h.peerURI)
 }
 
 func jsonRequest(headers []string) bool {

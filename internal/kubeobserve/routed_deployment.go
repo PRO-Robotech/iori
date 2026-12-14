@@ -41,6 +41,12 @@ type RoutedDeploymentQuery struct {
 	// ManifestReference opts into the Kubernetes observation profile for a
 	// selected platform manifest verified by the registry authority.
 	ManifestReference string
+	// Ordinary verifies the exact sealed template and kubelet readiness for
+	// a Deployment whose status does not depend on a managed route.
+	Ordinary *OrdinaryDeploymentProof
+	// AllowZeroReady is used by the live ordinary status veto. The full
+	// installed cohort must still be stable and explicitly NotReady.
+	AllowZeroReady bool
 }
 
 // RoutedDeploymentObservation contains persisted Kubernetes facts. ClusterID
@@ -50,10 +56,13 @@ type RoutedDeploymentQuery struct {
 type RoutedDeploymentObservation struct {
 	ClusterID                 string
 	NamespaceUID              UID
+	ServiceAccountUID         UID
 	DeploymentUID             UID
 	DeploymentResourceVersion ResourceVersion
 	ReplicaSetUID             UID
 	ReplicaSetResourceVersion ResourceVersion
+	OpeningPodListVersion     ResourceVersion
+	ClosingPodListVersion     ResourceVersion
 	Cohort                    []RoutedDeploymentPodVersion
 	Pods                      []RoutedDeploymentPod
 	ObservedAt                time.Time
@@ -69,7 +78,9 @@ type RoutedDeploymentPodVersion struct {
 
 type RoutedDeploymentPod struct {
 	Pod
-	Container ContainerStatus
+	Container      ContainerStatus
+	NodeUID        UID
+	PodShapeDigest string
 }
 
 type RoutedDeploymentReader struct {
@@ -107,7 +118,7 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	if r == nil || r.provenance == nil {
 		return RoutedDeploymentObservation{}, ErrInvalidConfig
 	}
-	if !query.valid() {
+	if !query.valid() || (query.Ordinary != nil && r.containerName != "app") {
 		return RoutedDeploymentObservation{}, ErrInvalidRoutedDeploymentQuery
 	}
 	scope := r.provenance
@@ -135,6 +146,11 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	pods, err := r.readRoutedPods(ctx, credential, query, deployment, replicaSets.current)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
+	}
+	if query.Ordinary != nil {
+		if err := r.readOrdinaryNodes(ctx, credential, pods.ready); err != nil {
+			return RoutedDeploymentObservation{}, err
+		}
 	}
 	observedAt := time.Now().UTC()
 	recheckedPods, err := r.readRoutedPods(ctx, credential, query, deployment, replicaSets.current)
@@ -168,9 +184,10 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 		return RoutedDeploymentObservation{}, unavailable(ctx)
 	}
 	return RoutedDeploymentObservation{
-		ClusterID: r.clusterID, NamespaceUID: scope.namespaceUID, DeploymentUID: pin.UID,
+		ClusterID: r.clusterID, NamespaceUID: scope.namespaceUID, ServiceAccountUID: pin.ServiceAccountUID, DeploymentUID: pin.UID,
 		DeploymentResourceVersion: deployment.version, ReplicaSetUID: replicaSets.current.owner.UID,
-		ReplicaSetResourceVersion: replicaSets.versions[replicaSets.current.owner.UID], Cohort: pods.cohort, Pods: pods.ready,
+		ReplicaSetResourceVersion: replicaSets.versions[replicaSets.current.owner.UID],
+		OpeningPodListVersion:     pods.version, ClosingPodListVersion: recheckedPods.version, Cohort: pods.cohort, Pods: pods.ready,
 		ObservedAt: observedAt,
 	}, nil
 }
@@ -183,6 +200,13 @@ func (q RoutedDeploymentQuery) valid() bool {
 		if _, err := spec.ParseImage(q.ManifestReference); err != nil {
 			return false
 		}
+	}
+	if q.Ordinary != nil && (q.ManifestReference == "" || q.Ordinary.VerifyPod == nil ||
+		!validWorkloadFenceTemplate(q.Ordinary.RenderedTemplate)) {
+		return false
+	}
+	if q.AllowZeroReady && (q.ManifestReference == "" || q.Ordinary != nil) {
+		return false
 	}
 	var size int
 	for key, value := range q.Annotations {
@@ -237,7 +261,7 @@ func (r *RoutedDeploymentReader) readDeployment(ctx context.Context, credential 
 	if err != nil {
 		return routedDeployment{}, err
 	}
-	if counts.observed != generation || counts.total != *desired || counts.ready <= 0 || counts.ready > *desired ||
+	if counts.observed != generation || counts.total != *desired || (counts.ready == 0 && !query.AllowZeroReady) || counts.ready > *desired ||
 		counts.updated != *desired || counts.terminating != 0 {
 		return routedDeployment{}, ErrPodProvenanceMismatch
 	}
@@ -250,6 +274,9 @@ func (r *RoutedDeploymentReader) readDeployment(ctx context.Context, credential 
 		(query.ManifestReference != "" && main.Image != query.ManifestReference) ||
 		!matchesLabels(shape.annotations, query.Annotations) {
 		return routedDeployment{}, ErrPodProvenanceMismatch
+	}
+	if query.Ordinary != nil && !matchesOrdinaryTemplate(template, query.Ordinary.RenderedTemplate) {
+		return routedDeployment{}, ErrPodShapeMismatch
 	}
 	return routedDeployment{version: version, template: shape.canonical, main: main, ready: counts.ready}, nil
 }
@@ -279,8 +306,9 @@ func decodeRoutedReplicaStatus(raw json.RawMessage) (routedReplicaStatus, error)
 }
 
 type routedPodPopulation struct {
-	cohort []RoutedDeploymentPodVersion
-	ready  []RoutedDeploymentPod
+	version ResourceVersion
+	cohort  []RoutedDeploymentPodVersion
+	ready   []RoutedDeploymentPod
 }
 
 func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential string, query RoutedDeploymentQuery,
@@ -292,7 +320,7 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 		cohort: make([]RoutedDeploymentPodVersion, 0, query.Replicas),
 		ready:  make([]RoutedDeploymentPod, 0, deployment.ready),
 	}
-	err := r.listRoutedObjects(ctx, credential, scope.coreNamespacePath()+"/pods", "v1", "PodList",
+	version, err := r.listRoutedObjects(ctx, credential, scope.coreNamespacePath()+"/pods", "v1", "PodList",
 		func(raw json.RawMessage) (string, UID, error) {
 			var pod podJSON
 			if pod.decode(raw, false) != nil || pod.Namespace != scope.namespace || !matchesLabels(pod.labels, scope.matchLabels) {
@@ -316,6 +344,14 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 				!matchesLabels(shape.annotations, query.Annotations) {
 				return "", "", ErrPodProvenanceMismatch
 			}
+			var podDigest string
+			if query.Ordinary != nil {
+				digest, err := query.Ordinary.verifyPod(raw)
+				if err != nil {
+					return "", "", err
+				}
+				podDigest = digest
+			}
 			population.cohort = append(population.cohort, RoutedDeploymentPodVersion{
 				Name: pod.Name, UID: pod.UID, ResourceVersion: pod.ResourceVersion, Ready: pod.Ready == ReadyTrue,
 			})
@@ -335,7 +371,10 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 				strings.TrimPrefix(container.ImageID, "docker-pullable://") != query.ManifestReference) {
 				return "", "", ErrPodProvenanceMismatch
 			}
-			population.ready = append(population.ready, RoutedDeploymentPod{Pod: pod.Pod, Container: container})
+			if query.Ordinary != nil && !ordinaryPodReady(raw, pod.Pod, container, query.Ordinary.AllowUnprobedWorker) {
+				return "", "", ErrPodProvenanceMismatch
+			}
+			population.ready = append(population.ready, RoutedDeploymentPod{Pod: pod.Pod, Container: container, PodShapeDigest: podDigest})
 			return pod.Name, pod.UID, nil
 		})
 	if err != nil {
@@ -344,6 +383,7 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 	if len(population.cohort) != int(query.Replicas) || len(population.ready) != int(deployment.ready) {
 		return routedPodPopulation{}, ErrPodProvenanceMismatch
 	}
+	population.version = version
 	slices.SortFunc(population.cohort, func(a, b RoutedDeploymentPodVersion) int { return cmp.Compare(a.Name, b.Name) })
 	slices.SortFunc(population.ready, func(a, b RoutedDeploymentPod) int { return cmp.Compare(a.Name, b.Name) })
 	return population, nil

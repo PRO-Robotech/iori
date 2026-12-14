@@ -50,7 +50,9 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 		want               int
 	}{
 		{"sealed report", http.MethodPost, deploymentReadbackPath, api, nil, 200},
+		{"ordinary zero Ready", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Ordinary = true }, 200},
 		{"wrong identity", http.MethodPost, deploymentReadbackPath, controller, nil, 403},
+		{"wrong ordinary identity", http.MethodPost, deploymentReadbackPath, controller, func(r *deploymentReadbackRequest) { r.Ordinary = true }, 403},
 		{"expired identity", http.MethodPost, deploymentReadbackPath, expired, nil, 403},
 		{"other environment", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.Scope.EnvironmentID = "other" }, 403},
 		{"tag instead of manifest", http.MethodPost, deploymentReadbackPath, api, func(r *deploymentReadbackRequest) { r.ManifestReference = "registry.example/app:latest" }, 400},
@@ -59,11 +61,15 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 		{"query is not a selector", http.MethodPost, deploymentReadbackPath + "?namespace=other", api, nil, 404},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			input := request
+			if tc.change != nil {
+				tc.change(&input)
+			}
 			called := false
 			observer := deploymentObserverFunc(func(_ context.Context, q kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
 				called = true
 				if q.CommandMarker != request.CommandMarker || q.ManifestReference != request.ManifestReference ||
-					q.Replicas != 2 || q.Annotations[launchadmission.GenerationAnnotation] != "2" ||
+					q.Replicas != 2 || q.AllowZeroReady != input.Ordinary || q.Annotations[launchadmission.GenerationAnnotation] != "2" ||
 					q.Annotations[launchadmission.RevisionAnnotation] != "3" ||
 					q.Annotations[launchadmission.ProfileDigestAnnotation] != request.ProfileDigest ||
 					q.Annotations[launchadmission.LaunchPlanAnnotation] != request.LaunchPlanDigest {
@@ -73,15 +79,11 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 					ObservedAt: now, ClusterID: "cluster", NamespaceUID: "namespace", DeploymentUID: "deployment",
 					DeploymentResourceVersion: "deploy-version", ReplicaSetUID: "set", ReplicaSetResourceVersion: "set-version",
 					Cohort: []kubeobserve.RoutedDeploymentPodVersion{
-						{Name: "private-pod-name", UID: "pod-a", ResourceVersion: "version-a", Ready: true},
+						{Name: "private-pod-name", UID: "pod-a", ResourceVersion: "version-a", Ready: !input.Ordinary},
 						{UID: "pod-b", ResourceVersion: "version-b"},
 					},
 				}, nil
 			})
-			input := request
-			if tc.change != nil {
-				tc.change(&input)
-			}
 			raw, err := json.Marshal(input)
 			if err != nil {
 				t.Fatal(err)
@@ -99,8 +101,9 @@ func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {
 			if called {
 				var reply deploymentReadbackResponse
 				err := json.Unmarshal(res.Body.Bytes(), &reply)
-				if err != nil || reply.Scope != scope || reply.ObservedAt != now.Format(time.RFC3339Nano) || reply.DeploymentUID != "deployment" ||
-					len(reply.Pods) != 2 || !reply.Pods[0].Ready || reply.Pods[1].Ready ||
+				if err != nil || reply.Scope != scope || reply.Ordinary != input.Ordinary ||
+					reply.ObservedAt != now.Format(time.RFC3339Nano) || reply.DeploymentUID != "deployment" ||
+					len(reply.Pods) != 2 || reply.Pods[0].Ready == input.Ordinary || reply.Pods[1].Ready ||
 					strings.Contains(res.Body.String(), "private-pod-name") {
 					t.Fatalf("invalid deployment observation: %s (%v)", res.Body, err)
 				}

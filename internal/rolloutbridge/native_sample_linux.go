@@ -32,15 +32,21 @@ func NewNativeSampleHandler(scope NativeSampleScope, callerURI string, timeout t
 		return nil, routeledger.ErrInvalid
 	}
 	return newNativeSampleHandler(scope, callerURI, timeout, func(ctx context.Context) (nativeSampleBracket, error) {
-		window, err := sampler.Begin(ctx)
-		if err != nil {
-			return nativeSampleBracket{}, err
-		}
-		return nativeSampleBracket{scope: window.Scope(), notBefore: window.NotBefore(), expiresAt: window.ExpiresAt(),
-			instanceIDs: window.InstanceIDs(), finish: func(ctx context.Context, at time.Time) (workloadobservation.SnapshotReceipt, error) {
-				return sampler.FinishAndPublish(ctx, window, at, publisher)
-			}}, nil
+		return beginSnapshotBracket(ctx, sampler, publisher)
 	})
+}
+
+func beginSnapshotBracket(ctx context.Context, sampler *workloadobservation.SnapshotSampler,
+	publisher *effectreadback.WorkloadPublishClient,
+) (nativeSampleBracket, error) {
+	window, err := sampler.Begin(ctx)
+	if err != nil {
+		return nativeSampleBracket{}, err
+	}
+	return nativeSampleBracket{scope: window.Scope(), notBefore: window.NotBefore(), expiresAt: window.ExpiresAt(),
+		instanceIDs: window.InstanceIDs(), finish: func(ctx context.Context, at time.Time) (workloadobservation.SnapshotReceipt, error) {
+			return sampler.FinishAndPublish(ctx, window, at, publisher)
+		}}, nil
 }
 
 type nativeSampleBracket struct {

@@ -23,49 +23,91 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	if err != nil {
 		return err
 	}
-	at := c.now().UTC().Truncate(time.Millisecond)
-	var web *ioriv1.ComponentObservation
-	var routedErr error
-	if enrollment.RoutedStatus != nil {
+	if enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) > 0 {
 		if _, attempted, err := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now()); attempted || err != nil {
 			return err
 		}
-		at, web, routedErr = enrollment.RoutedStatus.collect(ctx, fresh.target, enrollment)
-		if routedErr != nil {
-			// A failed Job is already terminal for this pair. Keep web
-			// pending without active-destination or Ready claims.
-			if !slices.ContainsFunc(outcomes, func(job JobOutcome) bool { return job.State == "failed" }) {
-				return routedErr
-			}
-			at, web = c.now().UTC().Truncate(time.Millisecond), nil
-		} else if web.GetKind() != "web" || web.GetComponentId() != enrollment.RoutedBootstrap.ComponentID {
-			return errOwnerResponse
+	}
+	at, workloads, observationErr := c.collectWorkloadRows(ctx, enrollment, fresh.target)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if at.IsZero() && observationErr != nil {
+		// Preserve terminal Job failure even when routed collection failed.
+		if !slices.ContainsFunc(outcomes, func(job JobOutcome) bool { return job.State == "failed" }) {
+			return observationErr
 		}
+		at, workloads = c.now().UTC().Truncate(time.Millisecond), nil
+	}
+	if enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) > 0 {
 		fresh, err = c.readSameActiveRevision(ctx, enrollment, fresh)
 		if err != nil {
 			return err
 		}
 	}
 	var report *ioriv1.StatusReport
-	if len(outcomes) > 0 || web != nil {
+	if len(outcomes) > 0 || len(workloads) > 0 || len(enrollment.OrdinaryStatus) > 0 {
 		report, err = jobObservation(fresh.target, enrollment, outcomes, at)
 		if err != nil {
 			return err
 		}
 	}
-	if web != nil {
+	for _, workload := range workloads {
 		index := slices.IndexFunc(report.Components, func(row *ioriv1.ComponentObservation) bool {
-			return row.GetComponentId() == web.GetComponentId() && row.GetKind() == "web"
+			return row.GetComponentId() == workload.GetComponentId() && row.GetKind() == workload.GetKind()
 		})
 		if index < 0 {
 			return errTargetChanged
 		}
-		report.Components[index] = web
+		report.Components[index] = workload
 	}
 	// A nil candidate still allows replay of a durable report. When we do
 	// have a candidate, the journal retries any prior exact intent first.
 	_, _, err = c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now())
-	return errors.Join(routedErr, err)
+	return errors.Join(observationErr, err)
+}
+
+func (c *Controller) collectWorkloadRows(ctx context.Context, enrollment Enrollment,
+	target *ioriv1.ControllerTarget,
+) (time.Time, []*ioriv1.ComponentObservation, error) {
+	captures, beginErr := beginOrdinaryStatus(ctx, enrollment, target, c.now)
+	at := c.now().UTC().Truncate(time.Millisecond)
+	for _, capture := range captures {
+		if capture.window.NotBefore.After(at) {
+			at = capture.window.NotBefore.UTC()
+		}
+	}
+	var rows []*ioriv1.ComponentObservation
+	var routedErr error
+	if enrollment.RoutedStatus != nil {
+		point, web, err := enrollment.RoutedStatus.collect(ctx, target, enrollment)
+		if err == nil && (web.GetKind() != "web" || web.GetComponentId() != enrollment.RoutedBootstrap.ComponentID) {
+			err = errOwnerResponse
+		}
+		if err == nil {
+			at, rows = point, append(rows, web)
+		} else if len(enrollment.OrdinaryStatus) == 0 {
+			return time.Time{}, nil, err
+		} else {
+			routedErr = err
+		}
+	}
+	if len(captures) == 0 {
+		return at, rows, errors.Join(beginErr, routedErr)
+	}
+	// All workload claims in a report must resolve at this single point,
+	// including the routed HTTPS capture when it is configured.
+	if delay := at.Sub(c.now()); delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return time.Time{}, nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	ordinary, finishErr := finishOrdinaryStatus(ctx, captures, at, c.now)
+	return at, append(rows, ordinary...), errors.Join(beginErr, routedErr, finishErr)
 }
 
 func jobObservation(target *ioriv1.ControllerTarget, enrollment Enrollment, outcomes []JobOutcome, observedAt time.Time) (*ioriv1.StatusReport, error) {

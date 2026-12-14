@@ -35,7 +35,7 @@ func (r *RoutedDeploymentReader) readRoutedReplicaSets(ctx context.Context, cred
 	result := routedReplicaSets{versions: make(map[UID]ResourceVersion)}
 	hashes := make(map[string]struct{})
 	path := "/apis/apps/v1/namespaces/" + scope.namespace + "/replicasets"
-	err := r.listRoutedObjects(ctx, credential, path, "apps/v1", "ReplicaSetList",
+	_, err := r.listRoutedObjects(ctx, credential, path, "apps/v1", "ReplicaSetList",
 		func(raw json.RawMessage) (string, UID, error) {
 			var item retirementReplicaSet
 			if item.UnmarshalJSON(raw) != nil || item.namespace != scope.namespace || !matchesLabels(item.labels, scope.matchLabels) {
@@ -115,7 +115,7 @@ func (r *RoutedDeploymentReader) matchesCurrentReplicaSet(raw json.RawMessage, d
 // observation's single credential and deadline.
 func (r *RoutedDeploymentReader) listRoutedObjects(ctx context.Context, credential, path, apiVersion, kind string,
 	visit func(json.RawMessage) (string, UID, error),
-) error {
+) (ResourceVersion, error) {
 	scope := r.provenance
 	endpoint := scope.origin
 	endpoint.Path = path
@@ -127,56 +127,56 @@ func (r *RoutedDeploymentReader) listRoutedObjects(ctx context.Context, credenti
 	remaining := maxBatchBytes
 	for range maxPages {
 		if remaining == 0 {
-			return ErrLimit
+			return "", ErrLimit
 		}
 		endpoint.RawQuery = query.Encode()
 		// The first page is Most Recent. The continuation token pins later pages.
 		raw, status, err := readKubernetesJSON(ctx, scope.http, endpoint, credential, min(remaining, maxPageBytes))
 		if status == http.StatusGone {
-			return ErrExpired
+			return "", ErrExpired
 		}
 		if err != nil {
-			return err
+			return "", err
 		}
 		remaining -= len(raw)
 		page, err := decodeRoutedList(raw, apiVersion, kind)
 		if err != nil {
-			return err
+			return "", err
 		}
 		if version == "" {
 			version = page.version
 		}
 		if page.version != version {
-			return ErrInvalidResponse
+			return "", ErrInvalidResponse
 		}
 		if len(uids)+len(page.items) > maxPods {
-			return ErrLimit
+			return "", ErrLimit
 		}
 		for _, item := range page.items {
 			name, uid, err := visit(item)
 			if err != nil {
-				return err
+				return "", err
 			}
 			_, seenName := names[name]
 			_, seenUID := uids[uid]
 			if seenName || seenUID {
-				return ErrInvalidResponse
+				return "", ErrInvalidResponse
 			}
 			names[name], uids[uid] = struct{}{}, struct{}{}
 		}
 		if ctx.Err() != nil {
-			return unavailable(ctx)
+			return "", unavailable(ctx)
 		}
 		if page.next == "" {
-			return nil
+			return version, nil
 		}
 		if _, seen := tokens[page.next]; seen {
-			return ErrInvalidResponse
+			return "", ErrInvalidResponse
 		}
 		tokens[page.next] = struct{}{}
 		query.Set("continue", page.next)
 	}
-	return ErrLimit
+	return "", ErrLimit
 }
 
 type routedListPage struct {

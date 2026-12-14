@@ -71,6 +71,7 @@ func (r ordinaryDeploymentReadback) verify(ctx context.Context, query statusevid
 	if err != nil {
 		return err
 	}
+	request.Ordinary = true
 	fence := effectreadback.WorkloadFenceQuery{InstallationID: r.workload.InstallationID, Scope: query.Scope, Target: target}
 	installed := workloadfence.InstalledDeploymentQuery{
 		Pair:   workloadfence.Pair{Generation: request.Generation, Revision: request.Revision, TargetsDigest: query.Scope.ProtectedTargetsDigest},

@@ -29,8 +29,10 @@ func TestRoutedDeploymentObservesStableCurrentReadyPods(t *testing.T) {
 	reader, requests := routedDeploymentTestReader(t, responses)
 	got, err := reader.Observe(t.Context(), routedDeploymentTestQuery())
 	if err != nil || got.ClusterID != "cluster-a" || got.NamespaceUID != "namespace-a" ||
+		got.ServiceAccountUID != "sa-a" ||
 		got.DeploymentUID != "deployment-a" || got.DeploymentResourceVersion != "deployment-version" ||
 		got.ReplicaSetUID != "current-uid" || got.ReplicaSetResourceVersion != "current-version" ||
+		got.OpeningPodListVersion != "pods-list-a" || got.ClosingPodListVersion != "pods-list-b" ||
 		len(got.Pods) != 2 || int(requests.Load()) != len(responses) {
 		t.Fatalf("observation = %+v, requests = %d, error = %v", got, requests.Load(), err)
 	}
@@ -61,6 +63,55 @@ func TestRoutedDeploymentObservesStablePartialReadyCohort(t *testing.T) {
 	}
 	if len(got.Pods) != 1 || got.Pods[0].Name != "pod-c" || got.Pods[0].Container.ContainerID != "containerd://pod-c" {
 		t.Fatalf("Ready pods = %+v", got.Pods)
+	}
+}
+
+func TestOrdinaryLiveVetoReadsOnlyAnExactStableZeroReadyCohort(t *testing.T) {
+	const originalImage = "example.com/app:stable"
+	manifest := "example.com/app@sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name     string
+		ordinary bool
+		index    int
+		from, to string
+		want     bool
+	}{
+		{name: "ordinary settled zero Ready", ordinary: true, want: true},
+		{name: "routed zero Ready"},
+		{name: "Deployment command changed", ordinary: true, index: 2, from: routedCommand, to: routedOldCommand},
+		{name: "Deployment generation not observed", ordinary: true, index: 2, from: `"observedGeneration":4`, to: `"observedGeneration":3`},
+		{name: "ReplicaSet readiness disagrees", ordinary: true, index: 4, from: `"readyReplicas":0`, to: `"readyReplicas":1`},
+		{name: "Pod readiness unknown", ordinary: true, index: 5, from: `"status":"False"`, to: `"status":"Unknown"`},
+		{name: "Pod version changes at closing read", ordinary: true, index: 7, from: `"rv-pod-b"`, to: `"changed"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := routedDeploymentFixtureForPods(0, routedNotReadyPod("pod-a", PodRunning), routedNotReadyPod("pod-b", PodRunning))
+			if tc.from != "" {
+				body := responses[tc.index].body
+				responses[tc.index].body = strings.Replace(body, tc.from, tc.to, 1)
+				if body == responses[tc.index].body {
+					t.Fatal("fixture did not change")
+				}
+			}
+			for i := range responses {
+				// Kubernetes can omit zero-valued readiness counts. The reader
+				// must still require each Pod's explicit False condition.
+				body := strings.ReplaceAll(responses[i].body, `,"readyReplicas":0`, "")
+				responses[i].body = strings.ReplaceAll(body, originalImage, manifest)
+			}
+			reader, requests := routedDeploymentTestReader(t, responses)
+			query := routedDeploymentTestQuery()
+			query.ManifestReference, query.AllowZeroReady = manifest, tc.ordinary
+			got, err := reader.Observe(t.Context(), query)
+			if tc.want {
+				if err != nil || int(requests.Load()) != len(responses) || len(got.Pods) != 0 || len(got.Cohort) != 2 ||
+					got.Cohort[0].UID != "uid-pod-a" || got.Cohort[0].Ready || got.Cohort[1].UID != "uid-pod-b" || got.Cohort[1].Ready {
+					t.Fatalf("zero Ready cohort = %+v, requests = %d, error = %v", got, requests.Load(), err)
+				}
+			} else if !errors.Is(err, ErrUnavailable) || !reflect.DeepEqual(got, RoutedDeploymentObservation{}) {
+				t.Fatalf("unverified cohort remained available: %+v, error = %v", got, err)
+			}
+		})
 	}
 }
 

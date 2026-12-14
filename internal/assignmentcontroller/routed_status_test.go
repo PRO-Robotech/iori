@@ -147,7 +147,7 @@ func TestRoutedStatusPreservesDrainingDestinations(t *testing.T) {
 			if err != nil || row.GetState() != "pending" || len(row.GetReadyInstances()) != 3 || len(destinations) != 3 {
 				t.Fatalf("draining collection = %v, %v", row, err)
 			}
-			if !proto.Equal(destinations[2], routedInstanceClaim(instance)) || row.GetRoute().GetProbeVerifiedRevision() != f.query.Scope.SpecRevision {
+			if !proto.Equal(destinations[2], workloadInstanceClaim(instance)) || row.GetRoute().GetProbeVerifiedRevision() != f.query.Scope.SpecRevision {
 				t.Fatalf("draining or probe attribution changed: %v", row)
 			}
 		})

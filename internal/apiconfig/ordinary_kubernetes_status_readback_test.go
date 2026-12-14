@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -47,6 +48,9 @@ func TestOrdinaryReadbackRequiresExactSlotAndStableCommandHead(t *testing.T) {
 		missingCommand bool
 		commandChanges bool
 		newPod         bool
+		notReady       bool
+		missingReady   bool
+		wrongMode      bool
 		unbound        bool
 		want           error
 		calls          string
@@ -60,6 +64,10 @@ func TestOrdinaryReadbackRequiresExactSlotAndStableCommandHead(t *testing.T) {
 		{name: "missing command capability", missingCommand: true, calls: "C", want: errUnavailableDeploymentObservation},
 		{name: "head changed during read", commandChanges: true, calls: "CKC", want: errUnavailableDeploymentObservation},
 		{name: "Pod changed during read", newPod: true, calls: "CKC", want: statusevidence.ErrCurrentWorkloadMismatch},
+		{name: "stable zero Ready vetoes the snapshot", notReady: true, calls: "CKC", want: statusevidence.ErrCurrentWorkloadMismatch},
+		{name: "unbracketed zero Ready is unavailable", notReady: true, commandChanges: true, calls: "CKC", want: errUnavailableDeploymentObservation},
+		{name: "missing readiness does not prove drift", notReady: true, missingReady: true, calls: "CK", want: errUnavailableDeploymentObservation},
+		{name: "missing ordinary mode does not prove drift", notReady: true, wrongMode: true, calls: "CK", want: errUnavailableDeploymentObservation},
 		{name: "point expired at original observation", mutate: func(q *statusevidence.CurrentWorkload) {
 			q.ObservedAt = q.Point.ValidThrough.Add(time.Second)
 		}, want: errUnavailableDeploymentObservation},
@@ -107,22 +115,26 @@ func TestOrdinaryReadbackRequiresExactSlotAndStableCommandHead(t *testing.T) {
 					if err := decodeStrictJSON(raw, &input, "test readback request"); err != nil {
 						t.Fatal(err)
 					}
-					if input.Scope != scope || input.CommandMarker != marker || input.Generation != 2 || input.Revision != 3 ||
+					if input.Scope != scope || !input.Ordinary || input.CommandMarker != marker || input.Generation != 2 || input.Revision != 3 ||
 						input.Replicas != 1 || input.LaunchPlanDigest != digest || input.ProfileDigest != runtime ||
 						input.ManifestReference != "registry.example/app@"+runtime {
 						t.Fatalf("unexpected adapter request: %+v", input)
 					}
-					pod := deploymentReadbackPod{UID: "pod-a", ResourceVersion: "36", Ready: true}
+					pod := deploymentReadbackPod{UID: "pod-a", ResourceVersion: "36", Ready: !tc.notReady}
 					if tc.newPod {
 						pod.UID = "pod-b"
 					}
-					return json.Marshal(deploymentReadbackResponse{
-						Version: 1, Scope: scope, Generation: 2, Revision: 3, CommandMarker: marker,
+					payload, err := json.Marshal(deploymentReadbackResponse{
+						Version: 1, Scope: scope, Ordinary: !tc.wrongMode, Generation: 2, Revision: 3, CommandMarker: marker,
 						ObservedAt: time.Now().UTC().Format(time.RFC3339Nano), LaunchPlanDigest: digest, ProfileDigest: runtime,
 						ManifestReference: input.ManifestReference, NamespaceUID: kubeobserve.UID(object.NamespaceUID),
 						DeploymentUID: kubeobserve.UID(object.UID), DeploymentResourceVersion: "31",
 						ReplicaSetUID: "rs", ReplicaSetResourceVersion: "35", Pods: []deploymentReadbackPod{pod},
 					})
+					if tc.missingReady {
+						payload = bytes.Replace(payload, []byte(`,"ready":false`), nil, 1)
+					}
+					return payload, err
 				}),
 			}
 			authority := kubernetesStatusEvidence{slots: map[kubernetesStatusSlot]deploymentStatusVerifier{}}

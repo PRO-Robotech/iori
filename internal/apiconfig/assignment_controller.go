@@ -44,9 +44,20 @@ type assignmentControllerIori struct {
 }
 
 type assignmentControllerEnvironment struct {
-	Address         fenceproof.Address          `json:"address"`
-	Owners          []assignmentControllerOwner `json:"owners"`
-	RoutedBootstrap *assignmentControllerRouted `json:"routedBootstrap,omitempty"`
+	Address         fenceproof.Address                   `json:"address"`
+	Owners          []assignmentControllerOwner          `json:"owners"`
+	RoutedBootstrap *assignmentControllerRouted          `json:"routedBootstrap,omitempty"`
+	OrdinaryStatus  []assignmentControllerOrdinaryStatus `json:"ordinaryStatus,omitempty"`
+}
+
+type assignmentControllerOrdinaryStatus struct {
+	ComponentID      string    `json:"componentId"`
+	EvidenceTargetID string    `json:"evidenceTargetId"`
+	ClusterID        string    `json:"clusterId"`
+	NamespaceUID     string    `json:"namespaceUid"`
+	DeploymentUID    string    `json:"deploymentUid"`
+	Observer         ReadOwner `json:"observer"`
+	Readback         ReadOwner `json:"readback"`
 }
 
 type assignmentControllerRouted struct {
@@ -151,7 +162,7 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 		_ = journal.Close()
 	}
 	for i := range enrollments {
-		if enrollments[i].RoutedStatus != nil || slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
+		if enrollments[i].RoutedStatus != nil || len(enrollments[i].OrdinaryStatus) > 0 || slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {
 			return owner.JobComponentID != ""
 		}) {
 			enrollments[i].StatusReporter = reporter
@@ -222,6 +233,10 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			return nil, err
 		}
 		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
+		enrollment.OrdinaryStatus, err = cfg.loadOrdinaryStatus(env, origins, identities)
+		if err != nil {
+			return nil, err
+		}
 		if routed := env.RoutedBootstrap; routed != nil {
 			if (routed.Status != nil || routed.Successor != nil) && routed.NativeSampler == nil {
 				return nil, errors.New("routed status and successor profiles require a pinned native workload sampler")
@@ -342,6 +357,40 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 		result = append(result, enrollment)
 	}
 	return result, nil
+}
+
+func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControllerEnvironment,
+	origins, identities map[string]bool,
+) ([]assignmentcontroller.OrdinaryStatusProfile, error) {
+	profiles := make([]assignmentcontroller.OrdinaryStatusProfile, 0, len(env.OrdinaryStatus))
+	for _, status := range env.OrdinaryStatus {
+		observerTrust, observerPin, err := loadControllerEndpoint(status.Observer, min(cfg.Timeout.Value(), 15*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		readbackTrust, readbackPin, err := loadControllerEndpoint(status.Readback, min(cfg.Timeout.Value(), 3*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		if !claimControllerEndpoint(observerPin, origins, identities) || !claimControllerEndpoint(readbackPin, origins, identities) {
+			return nil, errors.New("ordinary status requires distinct observer and readback origins and mTLS identities")
+		}
+		observer, err := newOrdinaryStatusObserver(observerTrust, cfg.InstallationID,
+			store.Address(env.Address), status.EvidenceTargetID, status.ComponentID)
+		if err != nil {
+			return nil, err
+		}
+		readback, err := effectreadback.NewWorkloadSnapshotClient(cfg.InstallationID, status.EvidenceTargetID, readbackTrust)
+		if err != nil {
+			return nil, err
+		}
+		profiles = append(profiles, assignmentcontroller.OrdinaryStatusProfile{
+			ComponentID: status.ComponentID, EvidenceTargetID: status.EvidenceTargetID,
+			ClusterID: status.ClusterID, NamespaceUID: status.NamespaceUID, DeploymentUID: status.DeploymentUID,
+			Observer: observer, Readback: readback,
+		})
+	}
+	return profiles, nil
 }
 
 func bindControllerNativeSampler(bound *rolloutbridge.SampleClient, boundPin controllerEndpointPin, native ReadOwner,

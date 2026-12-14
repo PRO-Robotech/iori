@@ -100,11 +100,7 @@ func verifyAdmittedDirectDelivery(t *testing.T, federated bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launch, err := renderer.RenderApprovedLaunch(t.Context(), cfg.Key, target, plan)
-	if err != nil {
-		t.Fatal(err)
-	}
-	change, err := renderer.Render(t.Context(), cfg.Key, target, plan)
+	change, launch, err := renderer.RenderBaselineLaunch(t.Context(), cfg.Key, target, plan)
 	if err != nil {
 		t.Fatal(err)
 	}

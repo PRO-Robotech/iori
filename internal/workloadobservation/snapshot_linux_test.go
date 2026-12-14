@@ -41,6 +41,11 @@ func TestSnapshotWindowRejectsAnUnobservedPoint(t *testing.T) {
 func TestSameWorkloadRequiresTheSameRuntimeAndPodVersions(t *testing.T) {
 	makeRead := func() snapshotRead {
 		return snapshotRead{clusterID: "cluster", namespaceUID: "namespace", profileID: "profile", resourceVersion: "101",
+			ordinary: ordinarySnapshotRead{podListOpening: "100", identity: ordinaryDeploymentIdentity{
+				command:       effectreadback.InstalledDeploymentHead{Sequence: 12, Marker: "command"},
+				deploymentUID: "deployment", deploymentResourceVersion: "70",
+				replicaSetUID: "replica-set", replicaSetResourceVersion: "90", serviceAccountUID: "service-account",
+			}},
 			selection: effectreadback.WorkloadSelection{InstanceIDs: []string{"one", "two"}},
 			population: []snapshotPod{
 				{uid: "one", resourceVersion: "93", ready: kubeobserve.ReadyTrue},
@@ -65,6 +70,10 @@ func TestSameWorkloadRequiresTheSameRuntimeAndPodVersions(t *testing.T) {
 		func(read *snapshotRead) { read.population[2].resourceVersion = "104" },
 		func(read *snapshotRead) { read.population[2].uid = "replacement" },
 		func(read *snapshotRead) { read.population[2].ready = kubeobserve.ReadyTrue },
+		func(read *snapshotRead) { read.ordinary.identity.command.Sequence++ },
+		func(read *snapshotRead) { read.ordinary.identity.deploymentResourceVersion = "105" },
+		func(read *snapshotRead) { read.ordinary.identity.replicaSetUID = "replacement" },
+		func(read *snapshotRead) { read.ordinary.identity.serviceAccountUID = "replacement" },
 	} {
 		last := makeRead()
 		change(&last)

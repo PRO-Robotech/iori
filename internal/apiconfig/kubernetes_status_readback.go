@@ -284,7 +284,7 @@ func observeDeployment(ctx context.Context, kubernetes deploymentReadbackClient,
 	observedAt, err := time.Parse(time.RFC3339Nano, response.ObservedAt)
 	if err != nil || observedAt.Before(started.Add(-statusevidence.MaxFutureSkew)) ||
 		observedAt.After(time.Now().Add(statusevidence.MaxFutureSkew)) ||
-		response.Version != request.Version || response.Scope != request.Scope ||
+		response.Version != request.Version || response.Scope != request.Scope || response.Ordinary != request.Ordinary ||
 		response.Generation != request.Generation || response.Revision != request.Revision ||
 		response.CommandMarker != request.CommandMarker ||
 		response.ManifestReference != request.ManifestReference || response.LaunchPlanDigest != request.LaunchPlanDigest ||

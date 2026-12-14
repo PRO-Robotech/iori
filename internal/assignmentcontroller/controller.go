@@ -46,8 +46,8 @@ type Enrollment struct {
 	ActiveRevision  ActiveRevisionReconciler
 	RoutedBootstrap *RoutedBootstrap
 	RoutedStatus    *RoutedStatusProfile
-	// StatusReporter submits Job and routed workload observations over the
-	// private Iori connection.
+	OrdinaryStatus  []OrdinaryStatusProfile
+	// StatusReporter submits observations over the private Iori connection.
 	StatusReporter StatusReporter
 	// RecoverWorkloads can settle a previously submitted ordinary command by
 	// reading the native outcome. It must never initiate a native mutation.
@@ -137,6 +137,10 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 			profile := *routed
 			enrollment.RoutedStatus = &profile
 		}
+		if err := validateOrdinaryStatusEnrollment(enrollment); err != nil {
+			return nil, err
+		}
+		enrollment.OrdinaryStatus = slices.Clone(enrollment.OrdinaryStatus)
 		if _, err := installedJobOwners(enrollment); err != nil {
 			return nil, err
 		}
@@ -517,7 +521,7 @@ func (c *Controller) readSameActiveRevision(ctx context.Context, enrollment Enro
 }
 
 func (e Enrollment) hasActiveEffects() bool {
-	return e.ActiveRevision != nil || e.RoutedBootstrap != nil || slices.ContainsFunc(e.Owners, func(owner Owner) bool {
+	return e.ActiveRevision != nil || e.RoutedBootstrap != nil || len(e.OrdinaryStatus) > 0 || slices.ContainsFunc(e.Owners, func(owner Owner) bool {
 		return owner.JobComponentID != ""
 	})
 }
