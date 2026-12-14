@@ -57,7 +57,7 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 					fmt.Sprintf(`"uid":"35fc0342-f568-46e7-81fc-b32fa33e59a%d"`, i), 1)
 				pod = strings.Replace(pod, `"containerID":`, `"imageID":`+strconv.Quote(appImage)+`,"containerID":`, 1)
 				pod = strings.Replace(pod, `"containerStatuses":`, fmt.Sprintf(`"initContainerStatuses":[{"name":"iori-launch-init",
-					"image":%q,"imageID":%q,"containerID":"containerd://init","restartCount":0,
+					"image":%q,"imageID":%q,"containerID":"containerd://init","restartCount":0,"ready":true,
 					"state":{"terminated":{"exitCode":0,"containerID":"containerd://init",
 					"startedAt":"2026-12-04T23:59:55Z","finishedAt":"2026-12-04T23:59:59Z"}}}],"containerStatuses":`, initImage, initImage), 1)
 				if tc.podsOnly || tc.worker {
