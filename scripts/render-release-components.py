@@ -257,8 +257,6 @@ def release_image(path, component, minimum_version=1):
         expected.add("iori-launch-init")
     if not isinstance(components, dict) or set(components) != expected:
         raise ValueError("unexpected release components")
-    if version < minimum_version:
-        raise ValueError(f"service requires component release metadata version {minimum_version} or later")
     if component == "iori-migrate" and version >= 29:
         component = API
     if component in ADAPTER_COMPONENTS and version >= 30:
@@ -267,10 +265,12 @@ def release_image(path, component, minimum_version=1):
         component = WAL_OWNER
     if component == LAUNCH_ADMISSION and version >= 32:
         component = CONTROLLER
-    if component == KUBERNETES_READBACK and version >= 32:
+    if component == KUBERNETES_READBACK and version >= 30:
         component = ADAPTER
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")
+    if version < minimum_version:
+        raise ValueError(f"service requires component release metadata version {minimum_version} or later")
 
     revision = release["sourceRevision"]
     if not re.fullmatch(r"[0-9a-f]{40}", revision):

@@ -191,7 +191,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v30(self):
-        if self.metadata["version"] >= 32:
+        if LAUNCH_ADMISSION not in self.metadata["components"]:
             self.downgrade_to_v31()
         self.restore_oci_component(KANAME_HISTORY_OWNER, ("--help",))
         self.metadata["version"] = 30
