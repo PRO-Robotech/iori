@@ -263,9 +263,10 @@ Job привязан к digest мигратора. Повторное приме
 
 ### Владелец допуска WAL
 
-Сначала подготовьте считываемый ключ допуска в etcd, узкие SQL-проекции и сертификаты PostgreSQL. Образ `iori-wal-owner` входит в пакет v3. Оператор передаёт целевой OCI repository в `IORI_WAL_OWNER_REPOSITORY` и сохраняет digest при публикации. Защищённый Secret `iori-wal-owner-material` содержит `wal-owner.json`, CA, ключи и файлы DSN. В профиле задайте адрес `0.0.0.0:8443` и абсолютные пути под `/var/run/iori/wal-owner`. Сертификат listener покрывает DNS-имя Service и закреплённый URI. [Профиль владельца, SQL и etcd](../product/production/postgresql-authority.md#установка-владельца-wal)
+Сначала подготовьте считываемый ключ допуска в etcd, узкие SQL-проекции и сертификаты PostgreSQL. Начиная с пакета v31, оба инфраструктурных владельца используют один образ `iori-wal-owner`. Оператор публикует его в `IORI_WAL_OWNER_REPOSITORY` с сохранением digest, а рендерер запускает PostgreSQL-режим командой `iori-wal-owner postgres-wal` в Deployment и ServiceAccount `iori-wal-owner`. Защищённый Secret `iori-wal-owner-material` содержит `wal-owner.json`, CA, ключи и файлы DSN. В профиле задайте адрес `0.0.0.0:8443` и абсолютные пути под `/var/run/iori/wal-owner`. Сертификат listener покрывает DNS-имя Service и закреплённый URI. [Профиль владельца, SQL и etcd](../product/production/postgresql-authority.md#установка-владельца-wal)
 
 ```bash
+python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_REVISION"
 skopeo copy --preserve-digests \
   "oci:$IORI_BUNDLE/oci/iori-wal-owner:iori-wal-owner" \
   "docker://$IORI_WAL_OWNER_REPOSITORY:$IORI_REVISION"
@@ -281,17 +282,13 @@ kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-wal-owner --timeout=
 
 ### Владелец допуска истории регистрации Kaname
 
-Компонент `iori-kaname-history-owner` входит в пакет v23. Оператор установки запускает его отдельным процессом для Kaname. Владелец обслуживает `POST /v1/kaname/iori-history/confirm` по mTLS 1.3 и подписывает подтверждение точной записи из etcd. Для запуска подготовьте отдельный ключ допуска с правами чтения, сертификат Kaname с точным SPIFFE URI и независимый ключ подписи Ed25519. [Профиль, запись и процедура перевода допуска](../product/production/postgresql-authority.md#допуск-истории-регистрации-kaname)
+Команда `iori-wal-owner kaname-history` запускает отдельный процесс владельца истории в Deployment и ServiceAccount `iori-kaname-history-owner`. Оба ServiceAccount отключают автоматическое монтирование токена. Владелец обслуживает `POST /v1/kaname/iori-history/confirm` по mTLS 1.3 и подписывает подтверждение точной записи из etcd. Для запуска подготовьте отдельный ключ допуска с правами чтения, сертификат Kaname с точным SPIFFE URI и независимый ключ подписи Ed25519. [Профиль, запись и процедура перевода допуска](../product/production/postgresql-authority.md#допуск-истории-регистрации-kaname)
 
-Используйте проверенный пакет и версионированный Secret с файлами `config.json`, `tls.crt`, `tls.key`, `kaname-client-ca.pem`, `etcd-ca.pem`, `etcd-reader.crt`, `etcd-reader.key` и `signing.key`. Укажите в `config.json` адрес `0.0.0.0:8443` и абсолютные пути к этим файлам под `/var/run/iori/kaname-history-owner`. Сертификат listener покрывает DNS-имя Service, выбранное для `authn.ioriHistory.origin` в Kaname. Укажите существующее место хранения образа в `IORI_KANAME_HISTORY_OWNER_REPOSITORY`, имя Secret в `IORI_KANAME_HISTORY_OWNER_SECRET` и селектор вызывающих Pod Kaname формата `NAMESPACE:LABEL=VALUE` в `KANAME_HISTORY_CALLER_PEER`.
+Создайте отдельный версионированный Secret с файлами `config.json`, `tls.crt`, `tls.key`, `kaname-client-ca.pem`, `etcd-ca.pem`, `etcd-reader.crt`, `etcd-reader.key` и `signing.key`. Укажите в `config.json` адрес `0.0.0.0:8443` и абсолютные пути к этим файлам под `/var/run/iori/kaname-history-owner`. Сертификат listener покрывает DNS-имя Service, выбранное для `authn.ioriHistory.origin` в Kaname. Укажите уже опубликованный репозиторий общего образа в `IORI_WAL_OWNER_REPOSITORY`, имя отдельного Secret в `IORI_KANAME_HISTORY_OWNER_SECRET` и селектор вызывающих Pod Kaname формата `NAMESPACE:LABEL=VALUE` в `KANAME_HISTORY_CALLER_PEER`.
 
 ```bash
-python3 scripts/verify-release-components.py "$IORI_BUNDLE" --revision "$IORI_REVISION"
-skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-kaname-history-owner:iori-kaname-history-owner" \
-  "docker://$IORI_KANAME_HISTORY_OWNER_REPOSITORY:$IORI_REVISION"
 python3 scripts/render-release-components.py kaname-history-owner --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_KANAME_HISTORY_OWNER_REPOSITORY" \
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_WAL_OWNER_REPOSITORY" \
   --secret "$IORI_KANAME_HISTORY_OWNER_SECRET" --peer "$KANAME_HISTORY_CALLER_PEER" > kaname-history-owner-k8s.json
 kubectl apply -f kaname-history-owner-k8s.json
 kubectl -n "$IORI_NAMESPACE" rollout status deployment/iori-kaname-history-owner --timeout=2m

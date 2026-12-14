@@ -32,6 +32,7 @@ LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
+WAL_OWNER = "iori-wal-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
 CONTROLLER = "iori-controller"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -87,6 +88,7 @@ V29_COMPONENTS = tuple(name for name in V25_COMPONENTS if name not in {ADMIN, "i
 ADAPTER = "iori-adapter"
 LEGACY_ADAPTERS = ("iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
 V30_COMPONENTS = tuple(name for name in V29_COMPONENTS if name not in LEGACY_ADAPTERS) + (ADAPTER,)
+V31_COMPONENTS = tuple(name for name in V30_COMPONENTS if name != KANAME_HISTORY_OWNER)
 V29_SITE_ASSETS = {
     "deploy/kyverno-admission/README.md": 0o644,
     "deploy/kyverno-admission/policy.yaml": 0o644,
@@ -107,7 +109,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
-        for name in V30_COMPONENTS:
+        for name in V31_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
             (binaries / name).write_text(f"fixture executable for {name}\n", encoding="ascii")
@@ -131,6 +133,8 @@ class ReleaseComponentsTest(unittest.TestCase):
             "registry-owner", "vault-route", "vault-workload-route", "workload-delivery-owner",
         ):
             repository = ADAPTER
+        if type(version) is int and version >= 31 and operation in ("wal-owner", "kaname-history-owner"):
+            repository = WAL_OWNER
         return self.run_script("render-release-components.py", operation, "--release", self.release,
                                "--namespace", "platform", "--image-repository", f"registry.example/{repository}", *options)
 
@@ -174,7 +178,14 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def downgrade_to_v30(self):
+        self.restore_oci_component(KANAME_HISTORY_OWNER, ("--help",))
+        self.metadata["version"] = 30
+        self.update_bundle()
+
     def downgrade_to_v29(self):
+        if KANAME_HISTORY_OWNER not in self.metadata["components"]:
+            self.downgrade_to_v30()
         self.remove_component(ADAPTER)
         self.restore_oci_component("iori-registry-owner")
         self.restore_oci_component(VAULT_ROUTE, ("--help",))
@@ -262,7 +273,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v21(self):
-        if KANAME_HISTORY_OWNER in self.metadata["components"]:
+        if "siteAssets" in self.metadata or KANAME_HISTORY_OWNER in self.metadata["components"]:
             self.downgrade_to_v22()
         self.remove_component(WORKLOAD_PROFILE_OWNER)
         self.metadata["version"] = 21
@@ -909,6 +920,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
 
     def test_v30_uses_one_adapter_digest_and_separate_mode_material(self):
+        self.downgrade_to_v30()
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.metadata["version"], 30)
@@ -951,6 +963,61 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render("registry-owner").stderr)
+
+    def test_v31_uses_one_authority_digest_for_two_independent_installations(self):
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.metadata["version"], 31)
+        self.assertEqual(set(self.metadata["components"]), set(V31_COMPONENTS))
+        self.assertFalse((self.bundle / "oci" / KANAME_HISTORY_OWNER).exists())
+        self.assertFalse((self.bundle / "evidence" / f"{KANAME_HISTORY_OWNER}.go-version-m.txt").exists())
+        digest = self.metadata["components"][WAL_OWNER]["digest"]
+        specs = (
+            ("wal-owner", WAL_OWNER, "postgres-wal", ()),
+            ("kaname-history-owner", KANAME_HISTORY_OWNER, "kaname-history",
+             ("--secret", "history-material-v1", "--peer", "iam:app=kaname")),
+        )
+        rendered = {}
+        for operation, identity, mode, options in specs:
+            with self.subTest(mode=mode):
+                result = self.render(operation, *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                items = json.loads(result.stdout)["items"]
+                service_account, = (item for item in items if item["kind"] == "ServiceAccount")
+                self.assertEqual(service_account["metadata"]["name"], identity)
+                self.assertFalse(service_account["automountServiceAccountToken"])
+                deployment, = (item for item in items if item["kind"] == "Deployment")
+                self.assertEqual(deployment["metadata"]["name"], identity)
+                pod = deployment["spec"]["template"]["spec"]
+                self.assertEqual(pod.pop("serviceAccountName"), identity)
+                self.assertFalse(pod["automountServiceAccountToken"])
+                container, = pod["containers"]
+                self.assertEqual(container["image"], f"registry.example/{WAL_OWNER}@{digest}")
+                self.assertEqual(container["args"].pop(0), mode)
+                items.remove(service_account)
+                rendered[operation] = items
+
+        # Compare the backends' listeners, Secret mounts, and policy with the previous package.
+        self.downgrade_to_v30()
+        for operation, identity, mode, options in specs:
+            with self.subTest(previous_release=mode):
+                result = self.render(operation, *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                previous = json.loads(result.stdout)["items"]
+                previous_deployment, = (item for item in previous if item["kind"] == "Deployment")
+                previous_container, = previous_deployment["spec"]["template"]["spec"]["containers"]
+                self.assertEqual(previous_container["image"],
+                                 f"registry.example/{identity}@{self.metadata['components'][identity]['digest']}")
+                deployment, = (item for item in rendered[operation] if item["kind"] == "Deployment")
+                deployment["spec"]["template"]["spec"]["containers"][0]["image"] = previous_container["image"]
+                self.assertEqual(rendered[operation], previous)
+
+    def test_v31_rejects_the_old_history_image_and_nonstandard_authority_runtime(self):
+        self.assert_rejects_changed_runtime_after_rehashing_oci_graph(WAL_OWNER, invalid_arg="kaname-history")
+        self.restore_oci_component(KANAME_HISTORY_OWNER, ("--help",))
+        self.update_bundle()
+        self.assertIn("unexpected release components", self.verify().stderr)
+        self.assertIn("unexpected release components", self.render("wal-owner").stderr)
 
     def test_v28_rejects_missing_receipt_changed_bytes_and_nonexecutable_postrenderer(self):
         self.downgrade_to_v28()
@@ -1528,7 +1595,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (31, "30", 30.0, True):
+        for version in (32, "31", 31.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -2260,6 +2327,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.render("workload-plan-owner", "--service-type", "LoadBalancer").returncode, 2)
 
     def test_kaname_history_owner_renders_private_service_and_dedicated_material(self):
+        self.downgrade_to_v30()
         operation = "kaname-history-owner"
         options = ("--secret", "history-material-v1", "--peer", "iam:app=kaname")
         result = self.render(operation, *options)
@@ -2543,7 +2611,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V29_COMPONENTS)
 
     def test_v30_signed_evidence_requires_the_shared_adapter(self):
+        self.downgrade_to_v30()
         self.assert_signed_evidence_requires_component(V30_COMPONENTS)
+
+    def test_v31_signed_evidence_requires_the_shared_authority(self):
+        components = tuple(name for name in V31_COMPONENTS if name != WAL_OWNER)
+        self.assert_signed_evidence_requires_component((*components, WAL_OWNER))
 
     def assert_provenance_binds_image_name_and_manifest_digest(self, component, other_name, other_digest):
         verify_statement = runpy.run_path(str(SCRIPTS / "release-evidence.py"))["verify_statement"]
@@ -2723,7 +2796,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_build_scans_every_component(V29_COMPONENTS)
 
     def test_v30_sbom_build_scans_the_shared_adapter(self):
+        self.downgrade_to_v30()
         self.assert_sbom_build_scans_every_component(V30_COMPONENTS)
+
+    def test_v31_sbom_build_scans_the_shared_authority(self):
+        self.assert_sbom_build_scans_every_component(V31_COMPONENTS)
 
     def assert_sbom_reconciles_go_target_under_image_subject(self, component, command):
         generate = runpy.run_path(str(SCRIPTS / "build-release-sbom.py"))["generate"]

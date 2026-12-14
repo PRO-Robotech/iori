@@ -27,6 +27,7 @@ WORKLOAD_DELIVERY_OWNER = "iori-workload-delivery-owner"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
+WAL_OWNER = "iori-wal-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
 CONTROLLER = "iori-controller"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -55,6 +56,11 @@ ADAPTER_MODES = {
     "vault-workload-route": "openbao-workload",
     "workload-delivery-owner": "workload-delivery",
 }
+AUTHORITY_MODES = {
+    "wal-owner": "postgres-wal",
+    "kaname-history-owner": "kaname-history",
+}
+V30_IMAGES = (V29_IMAGES - ADAPTER_COMPONENTS) | {ADAPTER}
 RENDERABLE_IMAGES = {
     1: {"iori-portal", "iori-migrate"},
     2: {"iori-portal", "iori-migrate", "iori-registry-owner"},
@@ -85,7 +91,8 @@ RENDERABLE_IMAGES = {
     27: V25_IMAGES,
     28: V25_IMAGES,
     29: V29_IMAGES,
-    30: (V29_IMAGES - ADAPTER_COMPONENTS) | {ADAPTER},
+    30: V30_IMAGES,
+    31: V30_IMAGES - {KANAME_HISTORY_OWNER},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -100,6 +107,7 @@ NATIVE_COMPONENTS = {
     28: V17_NATIVE_COMPONENTS,
     29: V17_NATIVE_COMPONENTS - {"iori-admin"},
     30: V17_NATIVE_COMPONENTS - {"iori-admin"},
+    31: V17_NATIVE_COMPONENTS - {"iori-admin"},
 }
 RUN_AS = 65532
 PORTAL_MOUNT = "/var/run/iori/portal"
@@ -242,6 +250,8 @@ def release_image(path, component, minimum_version=1):
         component = API
     if component in ADAPTER_COMPONENTS and version >= 30:
         component = ADAPTER
+    if component == KANAME_HISTORY_OWNER and version >= 31:
+        component = WAL_OWNER
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")
     if version < minimum_version:
@@ -258,8 +268,8 @@ def release_image(path, component, minimum_version=1):
 
 
 def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
-    if args.adapter_mode is not None:
-        command_args = [args.adapter_mode, *command_args]
+    if args.image_mode is not None:
+        command_args = [args.image_mode, *command_args]
     secret = {"secretName": args.secret, "defaultMode": 0o440}
     if secret_keys:
         secret["items"] = [{"key": key, "path": key} for key in secret_keys]
@@ -306,7 +316,7 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), repl
     pod = pod_spec(
         args, args.component, digest, args.mount, [config_option, f"{args.mount}/{args.config_file}"],
     )
-    if args.adapter_mode is not None:
+    if args.image_mode is not None:
         pod["serviceAccountName"] = args.name
     primary_port = ports[0][0]
     pod["containers"][0].update({
@@ -342,7 +352,7 @@ def https_service(args, revision, digest, *, ports=(("https", 8443, 443),), repl
         },
     } for name, _, service_port in ports]
     resources = [deployment, *services]
-    if args.adapter_mode is not None:
+    if args.image_mode is not None:
         resources.append({
             "apiVersion": "v1",
             "kind": "ServiceAccount",
@@ -773,7 +783,7 @@ def main():
     registry_parser.add_argument("--name", type=service_name, default="iori-registry-owner")
     registry_parser.set_defaults(service_type="ClusterIP", mount=REGISTRY_OWNER_MOUNT, config_file="oci-owner.json")
     wal_parser = subparsers.add_parser("wal-owner", help="render the private WAL admission owner")
-    wal_parser.add_argument("--name", type=service_name, default="iori-wal-owner")
+    wal_parser.add_argument("--name", type=service_name, default=WAL_OWNER)
     wal_parser.add_argument("--replicas", type=replica_count, default=2, help="number of replicas (default: 2)")
     wal_parser.set_defaults(service_type="ClusterIP", mount=WAL_OWNER_MOUNT, config_file="wal-owner.json")
     kaname_history_parser = subparsers.add_parser(
@@ -934,7 +944,7 @@ def main():
         (route_effect_parser, ROUTE_EFFECT_OWNER, route_effect_owner),
         (portal_parser, "iori-portal", https_service),
         (registry_parser, "iori-registry-owner", https_service),
-        (wal_parser, "iori-wal-owner", wal_owner),
+        (wal_parser, WAL_OWNER, wal_owner),
         (kaname_history_parser, KANAME_HISTORY_OWNER, kaname_history_owner),
         (controller_parser, CONTROLLER, assignment_controller),
         (vault_parser, "iori-vault-role-owner", https_service),
@@ -978,8 +988,10 @@ def main():
         revision, digest, args.release_version = release_image(
             args.release, args.component, getattr(args, "minimum_release_version", 1),
         )
-        args.adapter_mode = ADAPTER_MODES.get(args.operation) if args.release_version >= 30 else None
-        if args.adapter_mode == "openbao-workload":
+        args.image_mode = ADAPTER_MODES.get(args.operation) if args.release_version >= 30 else None
+        if args.release_version >= 31:
+            args.image_mode = AUTHORITY_MODES.get(args.operation, args.image_mode)
+        if args.image_mode == "openbao-workload":
             args.config_option = "--config"
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")

@@ -23,6 +23,7 @@ LAUNCH_INIT = "iori-launch-init"
 LAUNCH_ADMISSION = "iori-launch-admission"
 WORKLOAD_PLAN_OWNER = "iori-workload-plan-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
+WAL_OWNER = "iori-wal-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
 CONTROLLER = "iori-controller"
 WORKLOAD_EFFECT_OWNER = "iori-workload-effect-owner"
@@ -54,6 +55,7 @@ V29_IMAGES = tuple(name for name in V25_IMAGES if name != "iori-migrate")
 V30_IMAGES = (ADAPTER, *(
     name for name in V29_IMAGES if name not in {"iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER}
 ))
+V31_IMAGES = tuple(name for name in V30_IMAGES if name != KANAME_HISTORY_OWNER)
 IMAGES = {
     1: ("iori-portal", "iori-migrate"),
     2: ("iori-portal", "iori-migrate", "iori-registry-owner"),
@@ -85,6 +87,7 @@ IMAGES = {
     28: V25_IMAGES,
     29: V29_IMAGES,
     30: V30_IMAGES,
+    31: V31_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -99,6 +102,7 @@ NATIVE_COMPONENTS = {
     28: V17_NATIVE_COMPONENTS,
     29: ("iori", "iori-launch", "iori-runtime-guard"),
     30: ("iori", "iori-launch", "iori-runtime-guard"),
+    31: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -213,7 +217,7 @@ def verify_checksums(root):
     return checksums
 
 
-def verify_image(root, name, component, revision, checksums):
+def verify_image(root, name, component, revision, checksums, version):
     help_command = name in (
         API_COMPONENT,
         PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER,
@@ -221,7 +225,7 @@ def verify_image(root, name, component, revision, checksums):
     )
     strict_image = help_command or name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
-    )
+    ) or (name == WAL_OWNER and version >= 31)
     if strict_image:
         require(isinstance(component, dict) and set(component) == {"path", "digest", "buildInfo"} and
                 isinstance(component["buildInfo"], dict) and set(component["buildInfo"]) == {"path", "sha256"},
@@ -425,7 +429,7 @@ def verify(root, revision):
         require(carrier["buildInfo"]["sha256"] == components["iori-launch"]["buildInfo"]["sha256"],
                 "launcher image build information does not match native launcher")
     for name in images:
-        verify_image(root, name, components[name], revision, checksums)
+        verify_image(root, name, components[name], revision, checksums, version)
     verify_contracts(release["contracts"], checksums, version)
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
