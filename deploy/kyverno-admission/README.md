@@ -10,13 +10,17 @@ Kyverno `v1.20.0`, исходная редакция `f666af06e9bd310c7e730f1523
 
 Для chart закрепите строку `v1.20.0@sha256:<index digest>` в поле `tag` каждого образа и сверьте итоговые ссылки через `helm template`.
 
-| Образ в `reg.kyverno.io/kyverno` | Поле chart для `tag` | SHA-256 OCI index |
+| Образ | Поле chart для `tag` | SHA-256 OCI index |
 | --- | --- | --- |
-| `kyverno` | `admissionController.container.image.tag` | `9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d` |
-| `kyvernopre` | `admissionController.initContainer.image.tag` | `339067e083430e0c97007541bef9cfdbac89bee13f7228772c77ae8aead14b8b` |
-| `background-controller` | `backgroundController.image.tag` | `c72df38320a48fc9de10f9d23d087a117853bb08207b7f60f6d1e8457fb3ddb7` |
-| `cleanup-controller` | `cleanupController.image.tag` | `0f9ce0c203561c52499e871a987ff987371f57385fcafe7af1a01dfd6db1feee` |
-| `reports-controller` | `reportsController.image.tag` | `f54e3cc106fadb1a615d0ec11c42f741f51d3580a5f70dfbe7bd7ec58864ef03` |
+| `reg.kyverno.io/kyverno/kyverno` | `admissionController.container.image.tag` | `9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d` |
+| `reg.kyverno.io/kyverno/kyvernopre` | `admissionController.initContainer.image.tag` | `339067e083430e0c97007541bef9cfdbac89bee13f7228772c77ae8aead14b8b` |
+| `reg.kyverno.io/kyverno/background-controller` | `backgroundController.image.tag` | `c72df38320a48fc9de10f9d23d087a117853bb08207b7f60f6d1e8457fb3ddb7` |
+| `reg.kyverno.io/kyverno/cleanup-controller` | `cleanupController.image.tag` | `0f9ce0c203561c52499e871a987ff987371f57385fcafe7af1a01dfd6db1feee` |
+| `reg.kyverno.io/kyverno/reports-controller` | `reportsController.image.tag` | `f54e3cc106fadb1a615d0ec11c42f741f51d3580a5f70dfbe7bd7ec58864ef03` |
+| `reg.kyverno.io/kyverno/kyverno-cli` | `upgrade.legacyPolicyCheck.image.tag`, `crds.migration.image.tag` | `bd2b8b7c9d550ecf04e0bacaf351adce2f82ce67fd3f291075edcee7f8ab4ab4` |
+| `ghcr.io/kyverno/readiness-checker` | `test.image.tag`, `webhooksCleanup.image.tag` | `6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c` |
+
+Для закрытой площадки заранее подготовьте образы контроллеров и Helm hooks. Проверка legacy-политик запускается при установке и обновлении, миграция CRD после обновления, очистка webhook при удалении, а проверка готовности через `helm test`.
 
 У каждого admission controller этого профиля задайте `--imageVerifyCacheEnabled=false`, чтобы недоступность реестра закрывала запрос и после недавней успешной проверки. В chart `3.10.0` флаг передаётся как `admissionController.container.extraArgs.imageVerifyCacheEnabled: "false"`. У готовой политики сверяйте фактический validating webhook. В нём должны быть нужный namespace, `CREATE/UPDATE pods`, `UPDATE pods/ephemeralcontainers` и `failurePolicy: Fail`. Проверьте, что namespace и политика охвачены конфигурацией Kyverno без исключений. Подписи проверяются в validating webhook, а Pod сохраняет исходную ссылку с digest. [Флаг кеша](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/cmd/internal/flag.go#L169-L172) · [Путь валидации](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/cel/policies/ivpol/engine/engine.go#L149-L162)
 

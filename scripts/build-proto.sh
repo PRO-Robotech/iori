@@ -12,7 +12,7 @@ if [[ $output != /* ]]; then
 fi
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 kaname_repo=https://github.com/PRO-Robotech/kaname.git
-kaname_commit=db688fe64b3e1fc447a643dab4179af32147893f
+kaname_commit=c6a9a0d513bb9957e395435aa65e965127b4b161
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
