@@ -36,7 +36,14 @@ type kubernetesStatusReadbackConfig struct {
 
 type kubernetesStatusEvidence struct {
 	statusevidence.Authority
-	slots map[store.FenceTarget]routedDeploymentReadback
+	slots map[kubernetesStatusSlot]routedDeploymentReadback
+}
+
+type kubernetesStatusSlot struct {
+	target                                 store.FenceTarget
+	address                                store.Address
+	componentID, routeID, routeVersion     string
+	clusterID, namespaceUID, deploymentUID string
 }
 
 type appliedRolloutReader interface {
@@ -72,20 +79,28 @@ func (c Config) loadKubernetesStatusReadback(evidence statusevidence.Authority) 
 		targets[store.FenceTarget{Kind: item.Kind, TargetID: item.TargetID}] = true
 	}
 	verifier := &kubernetesStatusEvidence{
-		Authority: evidence, slots: make(map[store.FenceTarget]routedDeploymentReadback, len(settings.KubernetesReadback)),
+		Authority: evidence, slots: make(map[kubernetesStatusSlot]routedDeploymentReadback, len(settings.KubernetesReadback)),
 	}
 	for _, cfg := range settings.KubernetesReadback {
 		target := store.FenceTarget{Kind: "workloads", TargetID: cfg.EvidenceTargetID}
 		workload := store.FenceTarget{Kind: "workloads", TargetID: cfg.WorkloadTargetID}
 		route := store.FenceTarget{Kind: "routes", TargetID: cfg.RouteTargetID}
-		if _, duplicate := verifier.slots[target]; duplicate || !targets[target] || !targets[workload] || !targets[route] {
-			return nil, errors.New("Kubernetes readback requires one binding for each installed evidence target and known workload and route targets")
+		if !targets[target] || !targets[workload] || !targets[route] {
+			return nil, errors.New("Kubernetes readback requires installed evidence, workload and route targets")
 		}
 		reader, err := cfg.open(c.InstallationID)
 		if err != nil {
 			return nil, err
 		}
-		verifier.slots[target] = reader
+		slot := kubernetesStatusSlot{
+			target: target, address: reader.route.Address, componentID: reader.scope.ComponentID,
+			routeID: reader.route.RouteID, routeVersion: reader.route.RouteVersion,
+			clusterID: reader.object.ClusterID, namespaceUID: reader.object.NamespaceUID, deploymentUID: reader.object.UID,
+		}
+		if _, duplicate := verifier.slots[slot]; duplicate {
+			return nil, errors.New("duplicate Kubernetes readback binding for one routed Deployment")
+		}
+		verifier.slots[slot] = reader
 	}
 	return verifier, nil
 }
@@ -139,7 +154,15 @@ func (e *kubernetesStatusEvidence) VerifyCurrentWorkload(ctx context.Context, qu
 	if query.RouteID == "" && query.RouteVersion == "" {
 		return nil
 	}
-	reader, ok := e.slots[query.Point.Target]
+	if len(query.Point.Instances) == 0 {
+		return errUnavailableDeploymentObservation
+	}
+	instance := query.Point.Instances[0]
+	reader, ok := e.slots[kubernetesStatusSlot{
+		target: query.Point.Target, address: query.Scope.Address, componentID: query.ComponentID,
+		routeID: query.RouteID, routeVersion: query.RouteVersion,
+		clusterID: instance.Backend.ClusterID, namespaceUID: instance.Backend.NamespaceUID, deploymentUID: instance.WorkloadUID,
+	}]
 	if !ok {
 		return errUnavailableDeploymentObservation
 	}

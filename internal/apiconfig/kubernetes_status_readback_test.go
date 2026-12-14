@@ -7,10 +7,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -74,17 +76,27 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 		},
 	}
 	for _, tc := range []struct {
-		name      string
-		edit      func(*routeledger.SlotEdit)
-		closeEdit func(*routeledger.SlotEdit)
-		point     func(*statusevidence.CurrentWorkload)
-		reply     func(*deploymentReadbackResponse) error
-		want      error
-		calls     [2]int
+		name       string
+		component  string
+		deployment string
+		edit       func(*routeledger.SlotEdit)
+		closeEdit  func(*routeledger.SlotEdit)
+		point      func(*statusevidence.CurrentWorkload)
+		reply      func(*deploymentReadbackResponse) error
+		want       error
+		calls      [2]int
 	}{
 		{name: "same pod", calls: [2]int{2, 1}},
+		{name: "second component shares the evidence target", component: "admin-web", calls: [2]int{2, 1}},
+		{name: "successor deployment shares the evidence target", deployment: "deployment-successor", calls: [2]int{2, 1}},
 		{name: "another protected evidence target cannot bypass live readback", point: func(q *statusevidence.CurrentWorkload) {
 			q.Point.Target = store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
+		}, want: errUnavailableDeploymentObservation},
+		{name: "live readiness requires the exact enrolled route version", point: func(q *statusevidence.CurrentWorkload) {
+			q.RouteVersion = "v2"
+		}, want: errUnavailableDeploymentObservation},
+		{name: "live readiness requires the exact enrolled physical slot", point: func(q *statusevidence.CurrentWorkload) {
+			q.Point.Instances[0].WorkloadUID = "unbound"
 		}, want: errUnavailableDeploymentObservation},
 		{name: "workload without a route uses its own evidence path", point: func(q *statusevidence.CurrentWorkload) {
 			q.Point.Target = store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
@@ -108,6 +120,20 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 		}, want: errUnavailableDeploymentObservation, calls: [2]int{1, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			scope, object, edit := scope, object, edit
+			input := query
+			input.Point.Instances = slices.Clone(query.Point.Instances)
+			if tc.component != "" {
+				scope.ComponentID, input.ComponentID = tc.component, tc.component
+			}
+			if tc.deployment != "" {
+				object.UID, edit.Slot.DeploymentUID = tc.deployment, tc.deployment
+				input.Point.Instances[0].WorkloadUID = tc.deployment
+			}
+			if tc.point != nil {
+				tc.point(&input)
+			}
+
 			calls := [2]int{}
 			reader := routedDeploymentReadback{scope: scope, route: route, workload: key, object: object, timeout: time.Second,
 				applied: appliedRolloutReaderFunc(func(_ context.Context, selected routeledger.Scope, eligible routeledger.Fence,
@@ -143,8 +169,10 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 						Version: 1, Scope: scope, Generation: 2, Revision: 3, ManifestReference: manifest,
 						CommandMarker: wantMarker,
 						ObservedAt:    time.Now().UTC().Format(time.RFC3339Nano), LaunchPlanDigest: digest, ProfileDigest: runtime,
-						NamespaceUID: "namespace", DeploymentUID: "deployment", DeploymentResourceVersion: "19",
-						ReplicaSetUID: "set", ReplicaSetResourceVersion: "16",
+						NamespaceUID:              kubeobserve.UID(object.NamespaceUID),
+						DeploymentUID:             kubeobserve.UID(object.UID),
+						DeploymentResourceVersion: "19",
+						ReplicaSetUID:             "set", ReplicaSetResourceVersion: "16",
 						Pods: []deploymentReadbackPod{{UID: "pod-a", ResourceVersion: "23", Ready: true}},
 					}
 					if tc.reply != nil {
@@ -155,11 +183,17 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 					return json.Marshal(reply)
 				}),
 			}
-			input := query
-			if tc.point != nil {
-				tc.point(&input)
+			binding := kubernetesStatusSlot{
+				target: evidenceTarget, address: address, componentID: scope.ComponentID,
+				routeID: route.RouteID, routeVersion: route.RouteVersion,
+				clusterID: object.ClusterID, namespaceUID: object.NamespaceUID, deploymentUID: object.UID,
 			}
-			authority := kubernetesStatusEvidence{slots: map[store.FenceTarget]routedDeploymentReadback{evidenceTarget: reader}}
+			otherComponent, otherDeployment := binding, binding
+			otherComponent.componentID += "-other"
+			otherDeployment.deploymentUID += "-prior"
+			authority := kubernetesStatusEvidence{slots: map[kubernetesStatusSlot]routedDeploymentReadback{
+				binding: reader, otherComponent: {}, otherDeployment: {},
+			}}
 			err := authority.VerifyCurrentWorkload(t.Context(), input)
 			if !errors.Is(err, tc.want) || calls != tc.calls {
 				t.Fatalf("verify error = %v, calls = %v, expected %v and %v", err, calls, tc.want, tc.calls)

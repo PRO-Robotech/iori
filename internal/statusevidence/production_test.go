@@ -153,7 +153,16 @@ func TestWorkerAndJobEvidenceForProductionSpec(t *testing.T) {
 				}
 				return reply, nil
 			})
-			result, err := Evaluate(t.Context(), authority, query, report)
+			readbackCalls := 0
+			checked := checkedStatusAuthority{statusAuthorityFunc: authority, verify: func(current CurrentWorkload) error {
+				if current.ComponentID != workerID || current.RouteID != "" || current.RouteVersion != "" ||
+					current.Point.Target != workloads {
+					t.Fatalf("unexpected current workload check: %+v", current)
+				}
+				readbackCalls++
+				return nil
+			}}
+			result, err := Evaluate(t.Context(), checked, query, report)
 			if tc.invalid {
 				if result.Complete || evidenceReason(err) != "EVIDENCE_INVALID" {
 					t.Fatalf("unproven binding did not invalidate the report: %+v (%v)", result, err)
@@ -162,6 +171,9 @@ func TestWorkerAndJobEvidenceForProductionSpec(t *testing.T) {
 			}
 			if err != nil {
 				t.Fatal(err)
+			}
+			if readbackCalls != 1 {
+				t.Fatalf("current workload checks = %d, want one worker check", readbackCalls)
 			}
 			wantReady := []string{workerID}
 			complete := tc.state == "succeeded"
