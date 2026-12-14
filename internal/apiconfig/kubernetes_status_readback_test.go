@@ -40,6 +40,7 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 	}
 	route := routeledger.Scope{InstallationID: "fixture", TargetID: "routes", RouteID: "route", RouteVersion: "v1", Address: address}
 	key := workloadfence.Key{InstallationID: "fixture", OwnerID: "owner", TargetID: "slot", Address: address}
+	evidenceTarget := store.FenceTarget{Kind: "workloads", TargetID: "attested-slot"}
 	object := workloadfence.Object{ClusterID: "cluster", Namespace: address.AccountID, NamespaceUID: "namespace",
 		Name: "workload-a", UID: "deployment"}
 	digest := "sha256:" + strings.Repeat("a", 64)
@@ -56,12 +57,14 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 	query := statusevidence.CurrentWorkload{
 		Scope: statusevidence.Scope{Address: address, AssignmentGeneration: fence.Generation,
 			SpecRevision: fence.Revision, ProtectedTargetsDigest: fence.TargetsDigest},
-		ProtectedTargets:    []store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}, {Kind: "routes", TargetID: route.TargetID}},
+		ProtectedTargets: []store.FenceTarget{
+			evidenceTarget, {Kind: "workloads", TargetID: key.TargetID}, {Kind: "routes", TargetID: route.TargetID},
+		},
 		RouteTarget:         store.FenceTarget{Kind: "routes", TargetID: route.TargetID},
 		ControllerSubjectID: fence.ControllerID, ComponentID: "web", RouteID: route.RouteID, RouteVersion: route.RouteVersion,
 		DeclaredImage: "registry.example/app@" + digest, Replicas: 1, ObservedAt: point,
 		Point: statusevidence.ReadEvidence{
-			Kind: statusevidence.KindInstances, Result: statusevidence.Confirmed, SlotEpoch: edit.Epoch,
+			Target: evidenceTarget, Kind: statusevidence.KindInstances, Result: statusevidence.Confirmed, SlotEpoch: edit.Epoch,
 			ValidFrom: point, ValidThrough: point, Instances: []statusevidence.Instance{{
 				InstanceID: "pod-a", ImageDigest: digest, RuntimeImageDigest: runtime, RuntimeImageVerified: true,
 				LaunchPlanDigest: digest, ProfileDigest: runtime, Generation: fence.Generation, Revision: fence.Revision,
@@ -80,6 +83,14 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 		calls     [2]int
 	}{
 		{name: "same pod", calls: [2]int{2, 1}},
+		{name: "another protected evidence target cannot bypass live readback", point: func(q *statusevidence.CurrentWorkload) {
+			q.Point.Target = store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
+		}, want: errUnavailableDeploymentObservation},
+		{name: "workload without a route uses its own evidence path", point: func(q *statusevidence.CurrentWorkload) {
+			q.Point.Target = store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}
+			q.RouteID, q.RouteVersion = "", ""
+			q.RouteTarget = store.FenceTarget{}
+		}},
 		{name: "current read cannot supply a missing historical point", point: func(q *statusevidence.CurrentWorkload) { q.Point.ValidThrough = point.Add(-time.Second) }, want: errUnavailableDeploymentObservation},
 		{name: "HTTPS evidence selected a different protected route", point: func(q *statusevidence.CurrentWorkload) {
 			q.RouteTarget = store.FenceTarget{Kind: "routes", TargetID: "other-routes"}
@@ -148,7 +159,8 @@ func TestRoutedReadbackJoinsTheSavedPointWithTheCurrentDeployment(t *testing.T) 
 			if tc.point != nil {
 				tc.point(&input)
 			}
-			err := reader.verify(t.Context(), input)
+			authority := kubernetesStatusEvidence{slots: map[store.FenceTarget]routedDeploymentReadback{evidenceTarget: reader}}
+			err := authority.VerifyCurrentWorkload(t.Context(), input)
 			if !errors.Is(err, tc.want) || calls != tc.calls {
 				t.Fatalf("verify error = %v, calls = %v, expected %v and %v", err, calls, tc.want, tc.calls)
 			}

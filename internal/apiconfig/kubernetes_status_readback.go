@@ -136,9 +136,12 @@ func (cfg kubernetesStatusReadbackConfig) open(installation string) (routedDeplo
 }
 
 func (e *kubernetesStatusEvidence) VerifyCurrentWorkload(ctx context.Context, query statusevidence.CurrentWorkload) error {
+	if query.RouteID == "" && query.RouteVersion == "" {
+		return nil
+	}
 	reader, ok := e.slots[query.Point.Target]
 	if !ok {
-		return nil
+		return errUnavailableDeploymentObservation
 	}
 	return reader.verify(ctx, query)
 }
