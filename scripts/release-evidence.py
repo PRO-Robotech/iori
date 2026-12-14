@@ -46,7 +46,7 @@ V21_COMPONENTS = V19_COMPONENTS | {"iori-vault-projection-owner"}
 V22_COMPONENTS = V21_COMPONENTS | {"iori-workload-profile-owner"}
 V23_COMPONENTS = V22_COMPONENTS | {"iori-kaname-history-owner"}
 V25_COMPONENTS = V23_COMPONENTS | {"iori-controller"}
-V29_COMPONENTS = V25_COMPONENTS - {"iori-admin"}
+V29_COMPONENTS = V25_COMPONENTS - {"iori-admin", "iori-migrate"}
 COMPONENTS = {
     2: V2_COMPONENTS, 3: V3_COMPONENTS, 4: V4_COMPONENTS, 5: V5_COMPONENTS,
     6: V6_COMPONENTS, 7: V7_COMPONENTS, 8: V8_COMPONENTS, 9: V9_COMPONENTS,

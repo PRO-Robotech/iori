@@ -75,7 +75,7 @@ RENDERABLE_IMAGES = {
     26: V25_IMAGES,
     27: V25_IMAGES,
     28: V25_IMAGES,
-    29: V25_IMAGES,
+    29: V25_IMAGES - {"iori-migrate"},
 }
 V7_NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch"}
 V17_NATIVE_COMPONENTS = V7_NATIVE_COMPONENTS | {"iori-runtime-guard"}
@@ -227,6 +227,8 @@ def release_image(path, component, minimum_version=1):
         expected.add("iori-launch-init")
     if not isinstance(components, dict) or set(components) != expected:
         raise ValueError("unexpected release components")
+    if component == "iori-migrate" and version >= 29:
+        component = API
     if component not in images:
         raise ValueError(f"{component} is absent from component release metadata version {version}")
     if version < minimum_version:
@@ -239,7 +241,7 @@ def release_image(path, component, minimum_version=1):
     digest = components[component]["digest"]
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
         raise ValueError(f"invalid image digest for {component}")
-    return revision, digest
+    return revision, digest, version
 
 
 def pod_spec(args, component, digest, mount, command_args, secret_keys=()):
@@ -673,9 +675,10 @@ def migrate(args, revision, digest):
     if args.attempt is not None:
         name = f"{name}-{args.attempt}"
     labels = {"app.kubernetes.io/name": component, "app.kubernetes.io/version": revision}
+    command = ["migrate"] if args.release_version >= 29 else []
+    command.extend(["--dsn-file", f"{MIGRATION_MOUNT}/dsn", "--ca-file", f"{MIGRATION_MOUNT}/ca.crt"])
     pod = pod_spec(
-        args, component, digest, MIGRATION_MOUNT,
-        ["--dsn-file", f"{MIGRATION_MOUNT}/dsn", "--ca-file", f"{MIGRATION_MOUNT}/ca.crt"],
+        args, component, digest, MIGRATION_MOUNT, command,
         secret_keys=("dsn", "ca.crt"),
     )
     pod["restartPolicy"] = "Never"
@@ -947,7 +950,9 @@ def main():
                 api_parser.error("--name must fit the projection authority Service name")
             args.minimum_release_version = 21
     try:
-        revision, digest = release_image(args.release, args.component, getattr(args, "minimum_release_version", 1))
+        revision, digest, args.release_version = release_image(
+            args.release, args.component, getattr(args, "minimum_release_version", 1),
+        )
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")
     json.dump(args.render(args, revision, digest), sys.stdout, indent=2)

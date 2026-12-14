@@ -180,18 +180,20 @@ python3 scripts/release-evidence.py verify "$IORI_BUNDLE" "$IORI_EVIDENCE" \
 
 ### Подготовить образы и объекты установки
 
-Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в целевые репозитории. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_MIGRATION_REPOSITORY` содержат `registry/path` целевого образа.
+Скопируйте образы из проверенных OCI layout в свои репозитории с сохранением digest. Учётной записи загрузки нужны права push в целевые репозитории. Узлам Kubernetes нужны права pull. `$IORI_PORTAL_REPOSITORY` и `$IORI_API_REPOSITORY` содержат `registry/path` целевого образа. Job использует образ API с командой `migrate`.
+
+До допуска пользовательских нагрузок установите и проверьте политику подписи образов для namespace приложений. Базовый профиль проверяет подпись точного digest. Профиль `trusted-build` дополнительно проверяет происхождение сборки. Манифест политики и инструменты подписанной публикации входят в проверенный пакет. [Установка Kyverno и проверка политики](../../deploy/kyverno-admission/README.md)
 
 ```bash
 skopeo copy --preserve-digests \
   "oci:$IORI_BUNDLE/oci/iori-portal:iori-portal" \
   "docker://$IORI_PORTAL_REPOSITORY:$IORI_REVISION"
 skopeo copy --preserve-digests \
-  "oci:$IORI_BUNDLE/oci/iori-migrate:iori-migrate" \
-  "docker://$IORI_MIGRATION_REPOSITORY:$IORI_REVISION"
+  "oci:$IORI_BUNDLE/oci/iori-api:iori-api" \
+  "docker://$IORI_API_REPOSITORY:$IORI_REVISION"
 
 python3 scripts/render-release-components.py migrate --release "$IORI_BUNDLE/release.json" \
-  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_MIGRATION_REPOSITORY" > migration.json
+  --namespace "$IORI_NAMESPACE" --image-repository "$IORI_API_REPOSITORY" > migration.json
 python3 scripts/render-release-components.py portal --release "$IORI_BUNDLE/release.json" \
   --namespace "$IORI_NAMESPACE" --image-repository "$IORI_PORTAL_REPOSITORY" > portal-k8s.json
 ```

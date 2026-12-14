@@ -78,7 +78,7 @@ IMAGES = {
     26: V25_IMAGES,
     27: V25_IMAGES,
     28: V25_IMAGES,
-    29: V25_IMAGES,
+    29: tuple(name for name in V25_IMAGES if name != "iori-migrate"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -158,6 +158,8 @@ V28_SITE_EXECUTABLES = {
     "deploy/observability/smoke/run.py",
     "deploy/observability/tests/verify.py",
 }
+V29_SITE_EXECUTABLES = {"scripts/build-project-image.sh", "scripts/publish-project-image.sh"}
+V29_ADMISSION_ASSETS = {"deploy/kyverno-admission/README.md", "deploy/kyverno-admission/policy.yaml"} | V29_SITE_EXECUTABLES
 
 
 def require(condition, message):
@@ -283,18 +285,20 @@ def verify_evidence(entry, name, checksums):
 
 def verify_site_assets(root, assets, checksums, version):
     expected = V24_SITE_ASSETS | V28_OBSERVABILITY_ASSETS if version >= 28 else V24_SITE_ASSETS
+    if version >= 29:
+        expected |= V29_ADMISSION_ASSETS
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
                 f"unexpected release site asset metadata: {name}")
         verify_evidence(entry, name, checksums)
-        if name in V28_OBSERVABILITY_ASSETS:
-            mode = 0o755 if name in V28_SITE_EXECUTABLES else 0o644
+        if name in V28_OBSERVABILITY_ASSETS or name in V29_ADMISSION_ASSETS:
+            mode = 0o755 if name in V28_SITE_EXECUTABLES or name in V29_SITE_EXECUTABLES else 0o644
             require(stat.S_IMODE((root / name).stat().st_mode) == mode, f"invalid site asset mode: {name}")
 
     files = {root / name for name in expected}
     directories = {parent for path in files for parent in path.parents}
-    for chart in ("deploy/database-example", "deploy/envoy-gateway", "deploy/observability"):
+    for chart in ("deploy/database-example", "deploy/envoy-gateway", "deploy/observability", "deploy/kyverno-admission"):
         directory = root / chart
         require(not directory.exists() or (
             directory in directories and all(path in files or path in directories for path in directory.rglob("*"))

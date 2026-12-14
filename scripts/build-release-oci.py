@@ -32,7 +32,7 @@ WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 KANAME_HISTORY_OWNER = "iori-kaname-history-owner"
 CONTROLLER = "iori-controller"
 IMAGE_COMPONENTS = (
-    "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
+    "iori-portal", "iori-registry-owner", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
     "iori-launch-admission", "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
 )
 # Keep the site asset paths and executable modes in sync with verify-release-components.py.
@@ -74,11 +74,17 @@ SITE_ASSETS = (
     "deploy/observability/values.schema.json",
     "deploy/observability/values.yaml",
     "docs/product/production/ingress-logs.md",
+    "deploy/kyverno-admission/README.md",
+    "deploy/kyverno-admission/policy.yaml",
+    "scripts/build-project-image.sh",
+    "scripts/publish-project-image.sh",
 )
 SITE_EXECUTABLES = (
     "deploy/observability/render-envoy.py",
     "deploy/observability/smoke/run.py",
     "deploy/observability/tests/verify.py",
+    "scripts/build-project-image.sh",
+    "scripts/publish-project-image.sh",
 )
 
 

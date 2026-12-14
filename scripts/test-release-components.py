@@ -83,7 +83,13 @@ V21_COMPONENTS = (*V19_COMPONENTS, VAULT_PROJECTION_OWNER)
 V22_COMPONENTS = (*V21_COMPONENTS, WORKLOAD_PROFILE_OWNER)
 V23_COMPONENTS = (*V22_COMPONENTS, KANAME_HISTORY_OWNER)
 V25_COMPONENTS = (*V23_COMPONENTS, CONTROLLER)
-V29_COMPONENTS = tuple(name for name in V25_COMPONENTS if name != ADMIN)
+V29_COMPONENTS = tuple(name for name in V25_COMPONENTS if name not in {ADMIN, "iori-migrate"})
+V29_SITE_ASSETS = {
+    "deploy/kyverno-admission/README.md": 0o644,
+    "deploy/kyverno-admission/policy.yaml": 0o644,
+    "scripts/build-project-image.sh": 0o755,
+    "scripts/publish-project-image.sh": 0o755,
+}
 
 
 class ReleaseComponentsTest(unittest.TestCase):
@@ -113,8 +119,9 @@ class ReleaseComponentsTest(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def render(self, operation="vault-role-owner", *options):
+        repository = "iori-api" if operation == "migrate" and self.metadata["version"] >= 29 else f"iori-{operation}"
         return self.run_script("render-release-components.py", operation, "--release", self.release,
-                               "--namespace", "platform", "--image-repository", f"registry.example/iori-{operation}", *options)
+                               "--namespace", "platform", "--image-repository", f"registry.example/{repository}", *options)
 
     def verify(self):
         return self.run_script("verify-release-components.py", self.bundle, "--revision", REVISION)
@@ -159,6 +166,20 @@ class ReleaseComponentsTest(unittest.TestCase):
                 "sha256": hashlib.sha256(build_info.read_bytes()).hexdigest(),
             },
         }
+        migrator = self.root / "binaries/iori-migrate"
+        migrator.write_text("fixture executable for iori-migrate\n", encoding="ascii")
+        builder = runpy.run_path(str(SCRIPTS / "build-release-oci.py"))
+        component = builder["write_image"](
+            self.bundle, migrator.name, migrator, REVISION, 1796360000, "2026-12-04T04:53:20Z",
+        )
+        build_info = self.bundle / "evidence/iori-migrate.go-version-m.txt"
+        build_info.write_text("fixture build info\n", encoding="ascii")
+        component["buildInfo"] = builder["evidence"](self.bundle, build_info)
+        self.metadata["components"]["iori-migrate"] = component
+        for name in V29_SITE_ASSETS:
+            del self.metadata["siteAssets"][name]
+            (self.bundle / name).unlink()
+        (self.bundle / "deploy/kyverno-admission").rmdir()
         self.metadata["version"] = 28
         self.update_bundle()
 
@@ -812,8 +833,53 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
         del self.metadata["components"][ADMIN]
+        del self.metadata["components"]["iori-migrate"]
         self.update_bundle()
         self.assertIn("unexpected native binary inventory", self.verify().stderr)
+
+    def test_v29_migration_job_uses_the_api_digest_and_a_separate_database_secret(self):
+        self.assertNotIn("iori-migrate", self.metadata["components"])
+        self.assertFalse((self.bundle / "oci/iori-migrate").exists())
+        result = self.render("migrate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        job = json.loads(result.stdout)
+        pod = job["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        digest = self.metadata["components"][API]["digest"]
+        self.assertEqual(container["image"], f"registry.example/iori-api@{digest}")
+        self.assertEqual(container["args"], [
+            "migrate", "--dsn-file", "/var/run/iori/migrate/dsn", "--ca-file", "/var/run/iori/migrate/ca.crt",
+        ])
+        self.assertFalse(pod["automountServiceAccountToken"])
+        secret = pod["volumes"][0]["secret"]
+        self.assertEqual(secret["secretName"], "iori-migrate-material")
+        self.assertEqual({item["key"] for item in secret["items"]}, {"dsn", "ca.crt"})
+
+        self.downgrade_to_v28()
+        result = self.render("migrate")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        job = json.loads(result.stdout)
+        container, = job["spec"]["template"]["spec"]["containers"]
+        digest = self.metadata["components"]["iori-migrate"]["digest"]
+        self.assertEqual(container["image"], f"registry.example/iori-migrate@{digest}")
+        self.assertEqual(container["args"][0], "--dsn-file")
+
+    def test_v29_requires_the_exact_admission_policy_and_signed_image_tools(self):
+        for name, mode in V29_SITE_ASSETS.items():
+            with self.subTest(asset=name):
+                artifact = self.bundle / name
+                original = (SCRIPTS.parent / name).read_bytes()
+                self.assertEqual(artifact.read_bytes(), original)
+                self.assertEqual(artifact.stat().st_mode & 0o777, mode)
+                self.assertEqual(self.metadata["siteAssets"][name], {
+                    "path": name, "sha256": hashlib.sha256(original).hexdigest(),
+                })
+
+        path = "deploy/kyverno-admission/policy.yaml"
+        with (self.bundle / path).open("ab") as policy:
+            policy.write(b"\n# alternate policy\n")
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {path}", self.verify().stderr)
 
     def test_v28_rejects_missing_receipt_changed_bytes_and_nonexecutable_postrenderer(self):
         self.downgrade_to_v28()
