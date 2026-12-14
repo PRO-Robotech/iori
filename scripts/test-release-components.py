@@ -122,10 +122,12 @@ class ReleaseComponentsTest(unittest.TestCase):
                               capture_output=True, text=True, check=False)
 
     def render(self, operation="vault-role-owner", *options):
+        version = self.metadata["version"]
+        adapter_profile = type(version) is int and version >= 30
         repository = f"iori-{operation}"
-        if operation == "migrate" and self.metadata["version"] >= 29:
+        if operation == "migrate" and type(version) is int and version >= 29:
             repository = "iori-api"
-        if self.metadata["version"] >= 30 and operation in (
+        if adapter_profile and operation in (
             "registry-owner", "vault-route", "vault-workload-route", "workload-delivery-owner",
         ):
             repository = ADAPTER
@@ -291,7 +293,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v17(self):
-        if WORKLOAD_DELIVERY_OWNER in self.metadata["components"]:
+        if ADAPTER in self.metadata["components"] or WORKLOAD_DELIVERY_OWNER in self.metadata["components"]:
             self.downgrade_to_v18()
         self.remove_component(VAULT_ROUTE)
         del self.metadata["contracts"]["vaultRouteAttempts"]
@@ -300,7 +302,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v16(self):
-        if VAULT_ROUTE in self.metadata["components"]:
+        if "vaultRouteAttempts" in self.metadata["contracts"]:
             self.downgrade_to_v17()
         self.remove_component(RUNTIME_GUARD)
         self.metadata["version"] = 16
@@ -1289,6 +1291,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(ROUTE_EFFECT_OWNER, invalid_arg="--config")
 
     def test_v18_rejects_changed_vault_route_runtime_after_rehashing_oci_graph(self):
+        self.downgrade_to_v18()
         self.assert_rejects_changed_runtime_after_rehashing_oci_graph(VAULT_ROUTE, invalid_arg="--config")
 
     def test_v21_rejects_changed_projection_owner_runtime_after_rehashing_oci_graph(self):
@@ -2783,6 +2786,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_reconciles_go_target_under_image_subject(ROUTE_EFFECT_OWNER, ROUTE_EFFECT_OWNER)
 
     def test_v18_sbom_reconciles_vault_route_target_under_image_subject(self):
+        self.downgrade_to_v18()
         self.assert_sbom_reconciles_go_target_under_image_subject(VAULT_ROUTE, VAULT_ROUTE)
 
     def test_v25_sbom_reconciles_controller_target_under_image_subject(self):
