@@ -7,7 +7,11 @@ PREREQUISITES = HELM_SITE_DIRECTORIES[1]
 V37_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.4.tgz"
 V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
-V41_HELM_ADDITIONS = ("deploy/iori/templates/admin.yaml",)
+V41_HELM_ADDITIONS = (
+    "deploy/iori/templates/admin.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/templates/envoy.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/tests/verify-envoy.py",
+)
 
 V40_HELM_ADDITIONS = (
     "deploy/iori/templates/_portal-enrollment.tpl",
