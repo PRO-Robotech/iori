@@ -1,14 +1,13 @@
-{{- $order := .Values.databaseOrder | default dict -}}
-{{- if and (hasKey $order "enabled") (not (kindIs "bool" $order.enabled)) }}
-{{- fail "databaseOrder.enabled must be a boolean" }}
-{{- end }}
-{{- if $order.enabled }}
+{{- define "iori.databaseOrderKindTarget" -}}
 {{- $namespace := .Release.Namespace }}
 {{- $wal := .Values.walAdmission | default dict }}
-{{- if or .Values.postgresql.enabled $order.bootstrap (ne $namespace "prt-iori") (ne $wal.profile "kind-single-node") }}
-{{- fail "databaseOrder.enabled requires the separate admitted Kind CNPG release in prt-iori" }}
+{{- if or .Values.postgresql.enabled $wal.enabled (ne $namespace "prt-iori") (ne $wal.profile "kind-single-node") }}
+{{- fail "database order requires the separate admitted Kind CNPG release in prt-iori" }}
 {{- end }}
 {{- $clusterName := .Values.postgresql.name }}
+{{- if not (regexMatch `^[a-z0-9]([a-z0-9-]{0,58}[a-z0-9])?$` $clusterName) }}
+{{- fail "database order requires the exact CNPG cluster name" }}
+{{- end }}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName }}
 {{- $admission := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $wal.name }}
 {{- $intake := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" }}
@@ -19,6 +18,141 @@
                (has (dict "name" "iori-db-order-bootstrap" "key" "template.sql") $bootstrapRefs)) }}
 {{- fail "database order installation requires the retained order bootstrap" }}
 {{- end }}
+{{- $system := dig "spec" "primary" "systemIdentifier" "" $admission }}
+{{- if not (and (regexMatch `^[1-9][0-9]{0,19}$` $system)
+                (regexMatch `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` ($cluster.metadata.uid | default ""))) }}
+{{- fail "database order requires a committed physical PostgreSQL identity" }}
+{{- end }}
+{{- dict "clusterUid" $cluster.metadata.uid "admissionUid" $admission.metadata.uid
+         "genesisIntakeIdentity" $admission.spec.genesisIntakeIdentity "systemIdentifier" $system | toJson }}
+{{- end -}}
+
+{{- define "iori.databaseOrderInstallMaterial" -}}
+{{- $root := .root -}}
+{{- $namespace := $root.Release.Namespace -}}
+{{- $name := "iori-db-order-install" -}}
+{{- $object := lookup "v1" "ConfigMap" $namespace $name -}}
+{{- $metadata := dig "metadata" (dict) ($object | default dict) -}}
+{{- $annotations := get $metadata "annotations" | default dict -}}
+{{- $data := $object.data | default dict -}}
+{{- if not (and $object.immutable $metadata.uid (not $metadata.deletionTimestamp) (empty $object.binaryData)
+                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")
+                (eq (get $annotations "meta.helm.sh/release-name") .releaseName)
+                (eq (get $annotations "meta.helm.sh/release-namespace") $namespace)
+                (eq (len $data) 4)) -}}
+{{- fail "the lease signer requires the immutable database order configuration release" -}}
+{{- end -}}
+{{- $inventory := get $data "inventory.json" | mustFromJson -}}
+{{- $target := include "iori.databaseOrderKindTarget" $root | fromJson -}}
+{{- if not (and (eq $inventory.installationId $root.Values.installationId)
+                (eq $inventory.signerReleaseName $root.Release.Name) (eq $inventory.readerReleaseName .readerRelease)
+                (deepEqual $inventory.target $target)
+                (regexMatch `^sha256:[a-f0-9]{64}$` $inventory.profileDigest)
+                (eq (get $annotations "iori.pro-robotech.io/database-order-profile") $inventory.profileDigest)
+                (eq $inventory.databaseName "iori_db_order")
+                (eq $inventory.serverHost (printf "%s-rw.%s.svc" $root.Values.postgresql.name $namespace))
+                (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $inventory.serverCASecret)
+                (regexMatch `^[^@[:space:]]+@sha256:[0-9a-f]{64}$` $inventory.image)
+                (kindIs "slice" $inventory.imagePullSecrets)) -}}
+{{- fail "the database order configuration does not match the lease signer or admitted PostgreSQL target" -}}
+{{- end -}}
+{{- $reader := $root.Values.databaseReference | default dict -}}
+{{- if $reader.enabled -}}
+{{- range $key := list "accountId" "projectId" "applicationId" "environmentId" -}}
+{{- if ne (get ($reader.address | default dict) $key) (get $inventory $key) -}}
+{{- fail "the database reference owner does not match the exact installed database order scope" -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $hashes := dict -}}
+{{- range $key := list "install.sh" "install.sql" "verify.sql" -}}
+{{- $script := required (printf "database order configuration is missing %s" $key) (get $data $key) -}}
+{{- $_ := set $hashes $key ($script | sha256sum) -}}
+{{- end -}}
+{{- dict "name" $name "serverHost" $inventory.serverHost "serverCA" $inventory.serverCASecret
+         "image" $inventory.image "imagePullSecrets" $inventory.imagePullSecrets "hashes" $hashes | toJson -}}
+{{- end -}}
+
+{{- define "iori.databaseOrderInitContainer" -}}
+- name: install-database-order
+  image: {{ .image | quote }}
+  imagePullPolicy: IfNotPresent
+  command:
+    - /bin/sh
+    - -ec
+    - |
+      cd /etc/iori/db-order
+      sha256sum -c - >/dev/null <<'HASHES'
+      {{- range $name, $hash := .hashes }}
+      {{ $hash }}  {{ $name }}
+      {{- end }}
+      HASHES
+      exec /bin/sh install.sh
+  env:
+    - {name: PGHOST, value: {{ .serverHost | quote }}}
+    - {name: PGPORT, value: "5432"}
+    - {name: PGDATABASE, value: iori_db_order}
+    - {name: PGSSLMODE, value: verify-full}
+    - {name: PGSSLROOTCERT, value: /var/run/iori/db-order/ca.crt}
+    - {name: PGCONNECT_TIMEOUT, value: "3"}
+    - {name: PGAPPNAME, value: iori-db-order-install}
+    - {name: PGOPTIONS, value: "-c search_path=pg_catalog,pg_temp -c statement_timeout=30000"}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities:
+      drop: [ALL]
+  resources:
+    requests: {cpu: 20m, memory: 24Mi}
+    limits: {cpu: 300m, memory: 96Mi}
+  volumeMounts:
+    - {name: database-order-scripts, mountPath: /etc/iori/db-order, readOnly: true}
+    - {name: database-order-material, mountPath: /var/run/iori/db-order, readOnly: true}
+    - {name: database-order-work, mountPath: /work}
+{{- end -}}
+
+{{- define "iori.databaseOrderInitVolumes" -}}
+- name: database-order-scripts
+  configMap:
+    name: {{ .name | quote }}
+    defaultMode: 0440
+    items: [{key: install.sh, path: install.sh}, {key: install.sql, path: install.sql}, {key: verify.sql, path: verify.sql}]
+- name: database-order-material
+  projected:
+    defaultMode: 0440
+    sources:
+      - secret:
+          name: {{ .serverCA | quote }}
+          items: [{key: ca.crt, path: ca.crt}]
+      - secret:
+          name: iori-db-order-installer-login
+          items: [{key: username, path: installer/username}, {key: password, path: installer/password}]
+      - secret:
+          name: iori-db-order-reader-login
+          items: [{key: username, path: reader/username}, {key: password, path: reader/password}]
+- name: database-order-work
+  emptyDir:
+    medium: Memory
+    sizeLimit: 1Mi
+{{- end -}}
+
+{{- $order := .Values.databaseOrder | default dict -}}
+{{- if and (hasKey $order "enabled") (not (kindIs "bool" $order.enabled)) }}
+{{- fail "databaseOrder.enabled must be a boolean" }}
+{{- end }}
+{{- if $order.enabled }}
+{{- if or $order.bootstrap .Values.components }}
+{{- fail "databaseOrder.enabled requires a configuration-only release" }}
+{{- end }}
+{{- range $profile := list "api" "assignmentController" "databaseReference" "openBaoBindingEnrollment" "openBaoBindingLease"
+                           "portal" "portalEdge" "registryOwner" "routeReference" "vaultProjection" "vaultRoute" "walOwner" }}
+{{- if (get $.Values $profile | default dict).enabled }}
+{{- fail (printf "databaseOrder.enabled requires a configuration-only release with %s disabled" $profile) }}
+{{- end }}
+{{- end }}
+{{- $namespace := .Release.Namespace }}
+{{- $clusterName := .Values.postgresql.name }}
+{{- $target := include "iori.databaseOrderKindTarget" . | fromJson }}
 {{- $scope := $order.scope | default dict }}
 {{- $installation := .Values.installationId }}
 {{- $account := required "databaseOrder.scope.accountId is required" $scope.accountId }}
@@ -35,17 +169,25 @@
 {{- fail "databaseOrder.scope requires the exact application and environment IDs" }}
 {{- end }}
 {{- $readerRelease := $order.readerReleaseName | default "iori-api" }}
-{{- if not (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $readerRelease) }}
-{{- fail "databaseOrder.readerReleaseName must be a DNS label" }}
+{{- $signerRelease := $order.signerReleaseName | default $readerRelease }}
+{{- if or (not (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $readerRelease))
+          (not (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $signerRelease)) }}
+{{- fail "databaseOrder reader and signer release names must be DNS labels" }}
 {{- end }}
 {{- if and (hasKey $order "leaseManagerEnabled") (not (kindIs "bool" $order.leaseManagerEnabled)) }}
 {{- fail "databaseOrder.leaseManagerEnabled must be a boolean" }}
 {{- end }}
 {{- $manager := $order.leaseManagerEnabled | default false }}
 {{- $serverCA := $order.caSecret | default (printf "%s-ca" $clusterName) }}
+{{- if not (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $serverCA) }}
+{{- fail "databaseOrder.caSecret must be a DNS label" }}
+{{- end }}
 {{- $image := $order.image | default .Values.postgresql.image }}
 {{- if not (regexMatch `^[^@[:space:]]+@sha256:[0-9a-f]{64}$` $image) }}
 {{- fail "databaseOrder.image must be a pinned PostgreSQL client image" }}
+{{- end }}
+{{- if not (kindIs "slice" ($order.imagePullSecrets | default list)) }}
+{{- fail "databaseOrder.imagePullSecrets must be a list" }}
 {{- end }}
 {{- $sql := list }}
 {{- range list "schemaSQL" "effectsSQL" "qualificationSQL" "leaseSQL" }}
@@ -56,9 +198,7 @@
 {{- $sql = append $sql (regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $provided "") }}
 {{- end }}
 {{- $profile := list "iori/database-order/install/v1" $installation $account $project $application $environment $sql | toJson | sha256sum }}
-{{- $jobRevision := list $profile $serverCA $image $manager | toJson | sha256sum }}
-{{- $job := printf "iori-db-order-install-%s-%d" (trunc 12 $jobRevision) .Release.Revision }}
-{{- $labels := dict "app.kubernetes.io/name" "iori-db-order-install" "app.kubernetes.io/instance" .Release.Name }}
+{{- $profileDigest := printf "sha256:%s" $profile }}
 {{- if $manager }}
 apiVersion: v1
 kind: ServiceAccount
@@ -146,11 +286,17 @@ spec:
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ $job | quote }}
+  name: iori-db-order-install
   namespace: {{ $namespace | quote }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ .Release.Name | quote }}
+    meta.helm.sh/release-namespace: {{ $namespace | quote }}
+    iori.pro-robotech.io/database-order-profile: {{ $profileDigest | quote }}
 immutable: true
 data:
-  inventory.json: {{ dict "installationId" $installation "accountId" $account "projectId" $project "applicationId" $application "environmentId" $environment "profileDigest" (printf "sha256:%s" $profile) "databaseName" "iori_db_order" "readerRole" "iori_db_order_reader" "readerSecret" "iori-db-order-reader-login" "leaseSignerRole" "iori_db_order_lease" "leaseSignerSecret" "iori-db-order-lease-login" "leaseManagerEnabled" $manager "leaseManagerRole" "iori_db_order_lease_manager" "leaseManagerSecret" "iori-db-order-lease-manager-login" "serverCASecret" $serverCA "serverHost" (printf "%s-rw.%s.svc" $clusterName $namespace) | toJson | quote }}
+  inventory.json: {{ dict "installationId" $installation "accountId" $account "projectId" $project "applicationId" $application "environmentId" $environment "profileDigest" $profileDigest "databaseName" "iori_db_order" "readerRole" "iori_db_order_reader" "readerSecret" "iori-db-order-reader-login" "leaseSignerRole" "iori_db_order_lease" "leaseSignerSecret" "iori-db-order-lease-login" "leaseManagerEnabled" $manager "leaseManagerRole" "iori_db_order_lease_manager" "leaseManagerSecret" "iori-db-order-lease-manager-login" "serverCASecret" $serverCA "serverHost" (printf "%s-rw.%s.svc" $clusterName $namespace) "target" $target "readerReleaseName" $readerRelease "signerReleaseName" $signerRelease "image" $image "imagePullSecrets" ($order.imagePullSecrets | default list) | toJson | quote }}
   install.sql: |-
     BEGIN;
     SET LOCAL search_path = pg_catalog, pg_temp;
@@ -161,6 +307,7 @@ data:
         IF current_database() <> 'iori_db_order' OR session_user <> 'iori_db_order_installer' OR current_user <> session_user
            OR pg_catalog.pg_is_in_recovery()
            OR NOT pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE WITH GRANT OPTION')
+           OR (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) <> '{{ $target.systemIdentifier }}'
            OR NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = session_user
                AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
            OR EXISTS (SELECT FROM pg_catalog.pg_database AS db
@@ -219,6 +366,7 @@ data:
     SELECT current_database() = 'iori_db_order' AND session_user = 'iori_db_order_reader' AND current_user = session_user
         AND NOT pg_catalog.pg_is_in_recovery()
         AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
+        AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) = '{{ $target.systemIdentifier }}'
         AND pg_catalog.pg_has_role(session_user, 'iori_db_order_metadata', 'USAGE')
         AND iori_db_order.scope_matches('{{ $installation }}','{{ $account }}','{{ $project }}','{{ $application }}','{{ $environment }}')
         AND NOT iori_db_order.scope_matches('{{ $installation }}','{{ $account }}','{{ $project }}','{{ $application }}','{{ $environment }}-foreign')
@@ -234,11 +382,14 @@ data:
   install.sh: |-
     set -eu
     umask 077
+    export LC_ALL=C
 
     passfile() {
+        [ "$(cat "/var/run/iori/db-order/$2/username")" = "$1" ]
+        test "$(wc -c < "/var/run/iori/db-order/$2/password")" -le 4096
         awk -v host="$PGHOST" -v port="$PGPORT" -v db="$PGDATABASE" -v login="$1" '
+            NR != 1 || !length($0) || /[[:cntrl:]]/ { exit 1 }
             NR == 1 {
-                if ($0 == "" || index($0, "\r")) exit 1
                 printf "%s:%s:%s:%s:", host, port, db, login
                 for (i = 1; i <= length($0); i++) {
                     char = substr($0, i, 1)
@@ -264,6 +415,8 @@ data:
         fi
         sleep 2
     done
+    # The exact SQL profile and role/scope locks admit only a matching replay
+    # if the preceding attempt committed but its reply was lost.
     psql -Xqw -v ON_ERROR_STOP=1 -o /dev/null -f /etc/iori/db-order/install.sql
     export PGUSER=iori_db_order_reader PGPASSFILE=/work/reader.pgpass
     if [ "$(psql -XqwAt -v ON_ERROR_STOP=1 -f /etc/iori/db-order/verify.sql)" != t ]; then
@@ -285,15 +438,13 @@ spec:
   ingress:
     - from:
         - podSelector:
-            matchLabels: {{ $labels | toYaml | nindent 14 }}
-        - podSelector:
             matchLabels:
               app.kubernetes.io/name: iori-database-reference-owner
               app.kubernetes.io/instance: {{ $readerRelease | quote }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: iori-openbao-binding-lease
-              app.kubernetes.io/instance: {{ $readerRelease | quote }}
+              app.kubernetes.io/instance: {{ $signerRelease | quote }}
         {{- if $manager }}
         - podSelector:
             matchLabels:
@@ -302,108 +453,4 @@ spec:
         {{- end }}
       ports:
         - {protocol: TCP, port: 5432}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: iori-db-order-install
-  namespace: {{ $namespace | quote }}
-spec:
-  podSelector:
-    matchLabels: {{ $labels | toYaml | nindent 6 }}
-  policyTypes: [Ingress, Egress]
-  ingress: []
-  egress:
-    - to:
-        - podSelector:
-            matchLabels:
-              cnpg.io/cluster: {{ $clusterName | quote }}
-      ports:
-        - {protocol: TCP, port: 5432}
-    - to:
-        - namespaceSelector:
-            matchLabels: {kubernetes.io/metadata.name: kube-system}
-          podSelector:
-            matchLabels: {k8s-app: kube-dns}
-      ports:
-        - {protocol: UDP, port: 53}
-        - {protocol: TCP, port: 53}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $job | quote }}
-  namespace: {{ $namespace | quote }}
-  labels: {{ $labels | toYaml | nindent 4 }}
-spec:
-  backoffLimit: 0
-  activeDeadlineSeconds: 240
-  template:
-    metadata:
-      labels: {{ $labels | toYaml | nindent 8 }}
-    spec:
-      automountServiceAccountToken: false
-      enableServiceLinks: false
-      restartPolicy: Never
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      {{- with $order.imagePullSecrets }}
-      imagePullSecrets: {{ toYaml . | nindent 8 }}
-      {{- end }}
-      containers:
-        - name: install
-          image: {{ $image | quote }}
-          imagePullPolicy: IfNotPresent
-          command: ["/bin/sh", "/etc/iori/db-order/install.sh"]
-          env:
-            - {name: PGHOST, value: {{ printf "%s-rw.%s.svc" $clusterName $namespace | quote }}}
-            - {name: PGPORT, value: "5432"}
-            - {name: PGDATABASE, value: iori_db_order}
-            - {name: PGSSLMODE, value: verify-full}
-            - {name: PGSSLROOTCERT, value: /var/run/iori/db-order/ca.crt}
-            - {name: PGCONNECT_TIMEOUT, value: "3"}
-            - {name: PGAPPNAME, value: iori-db-order-install}
-            - {name: PGOPTIONS, value: "-c search_path=pg_catalog,pg_temp -c statement_timeout=30000"}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          resources:
-            requests: {cpu: 20m, memory: 24Mi}
-            limits: {cpu: 300m, memory: 96Mi}
-          volumeMounts:
-            - {name: scripts, mountPath: /etc/iori/db-order, readOnly: true}
-            - {name: materials, mountPath: /var/run/iori/db-order, readOnly: true}
-            - {name: work, mountPath: /work}
-      volumes:
-        - name: scripts
-          configMap:
-            name: {{ $job | quote }}
-            defaultMode: 0440
-        - name: materials
-          projected:
-            defaultMode: 0440
-            sources:
-              - secret:
-                  name: {{ $serverCA | quote }}
-                  items:
-                    - {key: ca.crt, path: ca.crt}
-              - secret:
-                  name: iori-db-order-installer-login
-                  items:
-                    - {key: password, path: installer/password}
-              - secret:
-                  name: iori-db-order-reader-login
-                  items:
-                    - {key: password, path: reader/password}
-        - name: work
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
 {{- end }}
