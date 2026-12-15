@@ -410,11 +410,15 @@ SELECT iori.stage_trusted_build_transition(
 
 Для всех реплик маршрута одной установки закрепите одну логическую базу PostgreSQL. Администратор базы создаёт группу `iori_vault_route_runtime` без LOGIN, выдаёт её выделенному логину маршрута и устанавливает схему от отдельного владельца. Логин маршрута получает `EXECUTE` на `pg_catalog.pg_control_system()` для проверки идентичности primary. Его права в схеме журнала ограничены вызовом `consume_attempt`. Схема хранит только установку, ID попытки и подписанный срок. [SQL журнала](../../deploy/postgresql/20261207010000_vault_route_attempts.sql)
 
+Для чистого Kind этот шаг выполняет CNPG во время `helm install iori-postgres`. Передайте `postgresql.vaultRouteAttemptSQL` из проверенного пакета. CNPG создаёт схему в базе `iori` под `iori_vault_route_owner` и управляет выделенным логином `iori_vault_route`. Чарт выдаёт DSN маршрута через `iori-vault-route-connection`. [Последовательность установки Kind](../../deploy/kind-mvp/prerequisites/README.md)
+
 Маршрут получает подтверждение коммита и WAL на назначенной физической реплике до обращения к Vault. При переключении используйте только primary с подтверждённым префиксом журнала. Для очистки отдельный владелец базы вызывает `iori_vault_route.prune_attempts(max_rows)` с размером пачки от 1 до 10 000. Функция сохраняет монотонную границу очистки в той же транзакции, что и удаление просроченных записей. [Контракт допуска к Vault](../product/production/vault-contract.md#роли-и-удостоверения)
 
 ### Защищённый маршрут Vault
 
 `iori-adapter openbao-user --config /var/run/iori/vault-route/config.json` запускает отдельный mTLS-слушатель. Используйте один JSON `version=1` с абсолютными путями к материалам. `listen` задаёт адрес, сертификат, ключ и CA клиентов. `callerUri` закрепляет SPIFFE URI сертификата клиента `platform.vault.protected.route.owner` в Iori. Для установки в Kubernetes укажите `:8443` и смонтируйте материалы в `/var/run/iori/vault-route`. [Схема конфигурации маршрута](../../internal/apiconfig/vault_route.go)
+
+При установке Kind используйте `vaultRoute.enabled` в основном Helm-релизе Iori с журналом из начального запуска CNPG. Чарт привязывает слушатель, DSN, CA, секрет HMAC и точные сетевые направления. [Параметры Helm маршрута](../../deploy/iori/README.md#защищённый-маршрут-openbao)
 
 | Раздел | Что закрепить |
 |---|---|

@@ -1,0 +1,26 @@
+{{- $database := .Values.postgresql -}}
+{{- if $database.vaultRouteAttemptSQL -}}
+{{- if not .Release.IsInstall -}}
+{{- fail "postgresql.vaultRouteAttemptSQL is for the initial PostgreSQL release" -}}
+{{- end -}}
+{{- $sql := regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $database.vaultRouteAttemptSQL "" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-vault-route-ledger-init
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+immutable: true
+data:
+  attempts.sql: |-
+    BEGIN;
+    SET LOCAL search_path = pg_catalog, pg_temp;
+    GRANT CREATE ON DATABASE iori TO iori_vault_route_owner;
+    SET LOCAL ROLE iori_vault_route_owner;
+    {{- $sql | trim | nindent 4 }}
+    RESET ROLE;
+    REVOKE CREATE ON DATABASE iori FROM iori_vault_route_owner;
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_vault_route_runtime;
+    COMMIT;
+{{- end }}

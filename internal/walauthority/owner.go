@@ -67,7 +67,7 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 		config.Timeout < 0 || config.Timeout > maxTimeout || reader == nil || observer == nil {
 		return nil, errInvalidConfig
 	}
-	if len(config.AllowedCallers) > 3 {
+	if len(config.AllowedCallers) > 4 {
 		return nil, errInvalidConfig
 	}
 	seenURIs := map[string]bool{config.CallerURI: true}

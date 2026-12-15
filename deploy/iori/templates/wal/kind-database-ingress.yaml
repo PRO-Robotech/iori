@@ -42,6 +42,12 @@ spec:
             matchLabels:
               app.kubernetes.io/name: iori-wal-owner
               app.kubernetes.io/instance: iori-wal-owner
+        {{- if .Values.vaultRoute.enabled }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-vault-route
+              app.kubernetes.io/instance: iori-vault-route
+        {{- end }}
       ports:
         - {protocol: TCP, port: 5432}
 {{- end }}

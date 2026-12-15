@@ -142,7 +142,7 @@ func (c walOwnerConfiguration) pinnedCallers() ([]walauthority.OwnerCaller, erro
 	callers := make([]walauthority.OwnerCaller, 0, len(c.AllowedCallers))
 	for role, caller := range c.AllowedCallers {
 		switch role {
-		case "databaseReader", "leaseSigner", "leaseManager":
+		case "databaseReader", "leaseSigner", "leaseManager", "vaultRoute":
 		default:
 			return nil, errors.New("WAL owner has an unsupported additional caller role")
 		}

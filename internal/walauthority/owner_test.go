@@ -326,13 +326,21 @@ func reissueWALCaller(t *testing.T, ca authorityTestCA, existing tls.Certificate
 func TestWALOwnerRejectsInvalidAdditionalCallers(t *testing.T) {
 	reader := OwnerCaller{URI: "spiffe://infra.example/reader", SPKISHA256: sha256.Sum256([]byte("reader key"))}
 	signer := OwnerCaller{URI: "spiffe://infra.example/signer", SPKISHA256: sha256.Sum256([]byte("signer key"))}
+	manager := OwnerCaller{URI: "spiffe://infra.example/manager", SPKISHA256: sha256.Sum256([]byte("manager key"))}
+	route := OwnerCaller{URI: "spiffe://infra.example/vault-route", SPKISHA256: sha256.Sum256([]byte("route key"))}
+	other := OwnerCaller{URI: "spiffe://infra.example/other", SPKISHA256: sha256.Sum256([]byte("other key"))}
+	cfg := testOwnerConfig()
+	cfg.AllowedCallers = []OwnerCaller{reader, signer, manager, route}
+	if _, err := NewOwner(cfg, admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream)); err != nil {
+		t.Fatalf("four distinct caller pins rejected: %v", err)
+	}
 	for name, callers := range map[string][]OwnerCaller{
 		"missing pin":       {{URI: reader.URI}},
 		"invalid URI":       {{URI: "spiffe://infra.example/reader#", SPKISHA256: reader.SPKISHA256}},
 		"reuse initial URI": {{URI: testOwnerCaller, SPKISHA256: reader.SPKISHA256}},
 		"duplicate URI":     {reader, {URI: reader.URI, SPKISHA256: signer.SPKISHA256}},
 		"duplicate pin":     {reader, {URI: signer.URI, SPKISHA256: reader.SPKISHA256}},
-		"too many callers":  {reader, signer, reader, signer},
+		"too many callers":  {reader, signer, manager, route, other},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testOwnerConfig()

@@ -19,7 +19,7 @@
 {{- fail "walOwner.sourceRevision must be the full Git revision of the pinned image" -}}
 {{- end -}}
 {{- $caller := required "walOwner.callerUri is required" $owner.callerUri -}}
-{{- $callerRoles := dict "databaseReader" "iori-database-reference-owner" "leaseSigner" "iori-openbao-binding-lease" "leaseManager" "iori-openbao-binding-lease-manager" -}}
+{{- $callerRoles := dict "databaseReader" "iori-database-reference-owner" "leaseSigner" "iori-openbao-binding-lease" "leaseManager" "iori-openbao-binding-lease-manager" "vaultRoute" "iori-vault-route" -}}
 {{- $additional := dict -}}
 {{- if hasKey $owner "allowedCallers" -}}
   {{- if not (kindIs "map" $owner.allowedCallers) -}}
@@ -236,6 +236,12 @@ spec:
             matchLabels:
               app.kubernetes.io/name: iori-api
               app.kubernetes.io/instance: iori-api
+        {{- if (hasKey $additional "vaultRoute") }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-vault-route
+              app.kubernetes.io/instance: iori-vault-route
+        {{- end }}
       ports:
         - {protocol: TCP, port: 8443}
   egress:

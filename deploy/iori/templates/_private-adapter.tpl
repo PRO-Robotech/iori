@@ -1,7 +1,11 @@
 {{- define "iori.privateAdapter" -}}
 {{- $labels := dict "app.kubernetes.io/name" .name "app.kubernetes.io/instance" .name -}}
 {{- $files := merge (dict "config.json" (.config | toJson)) .files -}}
-{{- $secret := printf "%s-material-%s" .name ($files | toJson | sha256sum | trunc 16) -}}
+{{- $secretDigest := $files | toJson | sha256sum -}}
+{{- if .binaryFiles -}}
+  {{- $secretDigest = list $files .binaryFiles | toJson | sha256sum -}}
+{{- end -}}
+{{- $secret := printf "%s-material-%s" .name ($secretDigest | trunc 16) -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -19,6 +23,9 @@ immutable: true
 data:
   {{- range $key, $value := $files }}
   {{ $key }}: {{ $value | b64enc | quote }}
+  {{- end }}
+  {{- range $key, $value := .binaryFiles }}
+  {{ $key }}: {{ $value | quote }}
   {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
@@ -111,6 +118,9 @@ spec:
             sources:
               - secret:
                   name: {{ $secret }}
+              {{- with .projectedSources }}
+              {{- toYaml . | nindent 14 }}
+              {{- end }}
               {{- if .kubernetesToken }}
               - serviceAccountToken: {expirationSeconds: 600, path: kube-token}
               - configMap:

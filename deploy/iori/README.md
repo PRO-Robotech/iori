@@ -10,10 +10,13 @@
 helm install iori-postgres deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
   -f deploy/kind-mvp/prerequisites/iori-postgres.yaml \
   --set-file postgresql.walObservationSQL=deploy/postgresql/wal-observation-functions.sql \
-  --set-file postgresql.walGenesisSQL=deploy/postgresql/wal-genesis.sql
+  --set-file postgresql.walGenesisSQL=deploy/postgresql/wal-genesis.sql \
+  --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql"
 ```
 
 Этот профиль создаёт один `Cluster/iori-postgres` с двумя экземплярами и обязательной синхронной репликацией. Helm выпускает раздельные подключения для `iori_migrate`, `iori_api`, `iori_wal_observer` и одноразового `iori_wal_genesis_consumer`. `iori_wal_observer` читает проекции WAL. `iori_wal_genesis_consumer` может израсходовать привязанный к исходной базе nonce. После допуска задайте в релизе Iori `postgresql.enabled=false`, `api.database.kindGenesis=true`, `api.migrationSecret=iori-db-migration-connection`, `api.database.connectionSecret=iori-db-runtime-connection` и публичный CA `iori-postgres-ca` в `api.migrationCASecret` и `api.database.caSecret`. Мигратор и API получают свои подключения через отдельные тома. [Порядок Helm-релизов](../kind-mvp/prerequisites/README.md)
+
+При первом запуске CNPG устанавливает схему журнала попыток `iori_vault_route` из пакета Iori. Отдельный логин защищённого маршрута получает только `consume_attempt` и право подтвердить идентичность primary. Маршруту нужны `dsn` из `iori-vault-route-connection` и публичный CA `iori-postgres-ca`. Установка на ранее созданном хранилище требует отдельной миграции площадки. [Контракт журнала](../../docs/deployment/platform.md#журнал-попыток-защищённого-маршрута-vault)
 
 ### Установка в существующем namespace
 
@@ -69,6 +72,16 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 Передайте таким же способом остальные файлы, указанные в конфигурации API. Для TLS PostgreSQL CNPG отдельно проецирует `pg-ca.crt` и `runtime.dsn`; их имена зарезервированы при включении `api.database`. Держите приватные values и файлы с ключами в закрытом каталоге и ограничьте доступ к Secret релиза Helm.
 
 В Kind включите `walOwner.enabled=true` в том же релизе. Передайте `walOwner.image` по digest, `walOwner.sourceRevision` из пакета, `walOwner.kubernetes.apiServerIP` и `walOwner.callerUri`, совпадающий с URI клиентского сертификата API. В `walOwner.materialFiles` передайте `tls.crt`, `tls.key` и `client-ca.crt`. Серверный сертификат покрывает `iori-wal-owner.prt-iori.svc.cluster.local` и содержит URI, заданный в `platform.wal.owner`. Владелец монтирует публичные сертификаты CNPG, открывает только соединения наблюдения по TLS и обслуживает `https://iori-wal-owner.prt-iori.svc.cluster.local:443` для Pod API.
+
+### Защищённый маршрут OpenBao
+
+Включите `vaultRoute.enabled` в том же релизе Iori. `vaultRoute.image` закрепляет `iori-adapter` по digest, `vaultRoute.sourceRevision` указывает ревизию пакета. В `vaultRoute.configurationJSON` передайте профиль `openbao-user`, а в `vaultRoute.materialFiles` — отдельные TLS-материалы маршрута, Kaname, проекции и WAL. Чарт подключает доверенный CA OpenBao и монтирует DSN журнала из `iori-vault-route-connection` вместе с публичным CA PostgreSQL. `vaultRoute.bodyKeyBase64` содержит 32 байта ключа HMAC тела в base64, такой же ключ установлен в Iori API. Используйте защищённые входные файлы Helm.
+
+В конфигурации задайте `vault.origin` и `kaname.audience` равными `https://openbao.prt-openbao.svc.cluster.local:8200`. Укажите `kaname.iamAddress` с портом 9091 и `kaname.introspectionUrl` на порту 9097 сервиса `kaname-internal.prt-kaname.svc.cluster.local`. `projection.owner.origin` указывает на `https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443`. `wal.owner.origin` указывает на `https://iori-wal-owner.prt-iori.svc.cluster.local:443`, `wal.profile` — `kind-single-node`. Передайте URI и SHA-256 SPKI клиентского сертификата маршрута в `walOwner.allowedCallers.vaultRoute`. SPIFFE URI заканчивается на `/ns/prt-iori/sa/iori-vault-route`.
+
+Для Kaname выдайте отдельному клиентскому сертификату маршрута штатный профиль `edge` для проверки полномочий и отзыва сессии. Если проверку отзыва обслуживает отдельный сертификат, задайте `kaname.sessionRevocation` с собственным профилем `edge`.
+
+Для API укажите `https://iori-vault-route.prt-iori.svc.cluster.local:443` в `platform.vault.protected.route.owner.origin`. Приёмка требует действующий профиль OpenBao, доверие к владельцу проекции и успешный нативный запрос с актуальными правами Kaname. [Профиль `openbao-user`](../../docs/deployment/platform.md#защищённый-маршрут-vault)
 
 ### Портал входа
 

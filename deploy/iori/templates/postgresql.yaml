@@ -48,18 +48,31 @@ spec:
         - REVOKE CONNECT, TEMPORARY ON DATABASE iori FROM PUBLIC
         - GRANT CONNECT ON DATABASE iori TO iori_runtime
         - REVOKE CREATE ON SCHEMA public FROM PUBLIC
+        {{- if .vaultRouteAttemptSQL }}
+        - CREATE ROLE iori_vault_route_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - CREATE ROLE iori_vault_route_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO iori_vault_route_runtime
+        {{- end }}
         {{- if .walObservationSQL }}
         - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
+        {{- end }}
+      {{- if or .walObservationSQL .vaultRouteAttemptSQL }}
       postInitApplicationSQLRefs:
         configMapRefs:
+          {{- if .walObservationSQL }}
           - name: iori-wal-observation-sql
             key: observation.sql
           {{- if $genesis }}
           - name: iori-wal-genesis-intake
             key: genesis.sql
           {{- end }}
-        {{- end }}
+          {{- end }}
+          {{- if .vaultRouteAttemptSQL }}
+          - name: iori-vault-route-ledger-init
+            key: attempts.sql
+          {{- end }}
+      {{- end }}
   managed:
     roles:
       - name: iori_api
@@ -67,6 +80,14 @@ spec:
         inRoles: [iori_runtime]
         passwordSecret:
           name: {{ .runtimePasswordSecret | quote }}
+      {{- if .vaultRouteAttemptSQL }}
+      - name: iori_vault_route
+        login: true
+        inherit: true
+        inRoles: [iori_vault_route_runtime]
+        passwordSecret:
+          name: iori-vault-route-login
+      {{- end }}
       {{- if .walObservationSQL }}
       - name: iori_wal_observer
         login: true
