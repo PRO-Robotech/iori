@@ -416,6 +416,48 @@ func TestVaultCreateModelChecksEnvironmentVersionFromReservation(t *testing.T) {
 	}
 }
 
+func TestVaultProjectionChecksApplicationRegistration(t *testing.T) {
+	address := scope
+	address.EnvironmentID = ""
+	row := reserved(address)
+	remoteCalls := 0
+	a := adapterFor(t, func(_ context.Context, query Query) (Result, error) {
+		remoteCalls++
+		if query.Object != "iori_application:"+applicationID || query.SourceVersion != version ||
+			query.Model != pin || !reflect.DeepEqual(query.Ancestors, envAncestors()[1:]) {
+			t.Fatalf("application projection query = %+v", query)
+		}
+		return Result{Outcome: Confirmed, Snapshot: observation(query)}, nil
+	}, func(_ context.Context, rpc, id string) (store.Registration, error) {
+		if rpc != store.ConfirmApplicationRPC || id != applicationID {
+			t.Fatalf("wrong application reservation %s %s", rpc, id)
+		}
+		return row, nil
+	})
+	query := vaultgrant.RegistrationQuery{Address: address, Object: "iori_application:" + applicationID,
+		SourceVersion: version, ModelRevision: pin.Revision, ModelDigest: pin.Digest}
+	model := a.VaultModel()
+	if fact, err := model.CheckRegistration(t.Context(), query); err != nil || !fact.Registered || fact.Query != query {
+		t.Fatalf("confirmed application gave %+v, %v", fact, err)
+	}
+	badScope := query
+	badScope.Address.EnvironmentID = environmentID
+	stale := query
+	stale.SourceVersion = "2026-12-05T13:12:11Z"
+	for _, mismatched := range []vaultgrant.RegistrationQuery{badScope, stale} {
+		if fact, err := model.CheckRegistration(t.Context(), mismatched); fact.Registered || err == nil {
+			t.Fatalf("mismatched application query gave %+v, %v", fact, err)
+		}
+	}
+	row.Confirmed = false
+	if fact, err := model.CheckRegistration(t.Context(), query); fact.Registered || err == nil {
+		t.Fatalf("unconfirmed application gave %+v, %v", fact, err)
+	}
+	if remoteCalls != 1 {
+		t.Fatalf("remote registration checked %d times, want one successful attempt", remoteCalls)
+	}
+}
+
 func TestNativeCallRejectsSuccessAfterDeadline(t *testing.T) {
 	a := adapterFor(t, func(ctx context.Context, query Query) (Result, error) {
 		<-ctx.Done()

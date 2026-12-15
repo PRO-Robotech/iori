@@ -233,9 +233,10 @@ func (m vaultModel) CheckRegistration(ctx context.Context, input vaultgrant.Regi
 		return vaultgrant.RegistrationFact{}, unavailable()
 	}
 	kind, id, _ := strings.Cut(strings.TrimPrefix(input.Object, "iori_"), ":")
+	reservation := kind == "application" || kind == "environment"
 	var query Query
 	var ok bool
-	if kind == "environment" {
+	if reservation {
 		query, ok = scopedQuery(kind, input.Address, "")
 	} else {
 		query, ok = vaultQuery(kind, input.Address, id)
@@ -243,7 +244,7 @@ func (m vaultModel) CheckRegistration(ctx context.Context, input vaultgrant.Regi
 	if !ok || query.Object != input.Object {
 		return vaultgrant.RegistrationFact{}, unavailable()
 	}
-	if kind == "environment" {
+	if reservation {
 		source, found, err := a.reservationVersion(ctx, kind, input.Address, true)
 		if err != nil {
 			return vaultgrant.RegistrationFact{}, err
