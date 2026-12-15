@@ -4,7 +4,7 @@
 {{- fail "portal must be an object" -}}
 {{- end -}}
 {{- range $key := keys $portal -}}
-  {{- if not (has $key (list "enabled" "loginOnly" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "materialFiles" "transportFiles" "peers")) -}}
+  {{- if not (has $key (list "enabled" "loginOnly" "loginOnlyPurpose" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "materialFiles" "transportFiles" "peers")) -}}
   {{- fail "portal has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
@@ -15,13 +15,11 @@
 {{- fail "portal.loginOnly must be a boolean" -}}
 {{- end -}}
 {{- if $portal.enabled -}}
-{{- $name := "iori-portal" -}}
-{{- if $portal.loginOnly -}}
-  {{- if .Values.api.enabled -}}
-    {{- fail "portal.loginOnly requires a separate authentication portal release" -}}
-  {{- end -}}
-  {{- $name = "iori-vault-portal" -}}
+{{- if and $portal.loginOnly .Values.api.enabled -}}
+  {{- fail "portal.loginOnly requires a separate authentication portal release" -}}
 {{- end -}}
+{{- $names := include "iori.portalNames" $portal | fromJson -}}
+{{- $name := $names.service -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $mount := "/var/run/iori/portal" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
@@ -82,6 +80,9 @@
 {{- end -}}
 {{- if and $portal.loginOnly (or (eq $portal.origin $portal.apiOrigin) (eq $kaname.audience $portal.apiOrigin)) -}}
 {{- fail "portal.loginOnly requires a distinct origin and audience from the Iori API" -}}
+{{- end -}}
+{{- if and (eq ($portal.loginOnlyPurpose | default "") "kaname-catalog") (ne $kaname.audience $kaname.issuer) -}}
+{{- fail "the Kaname catalog portal requires the issuer as its native REST audience" -}}
 {{- end -}}
 {{- $addresses := dict "iamAddress" $kaname.iamAddress -}}
 {{- $peerNames := list "ingress" "oauth" "introspection" "iam" -}}

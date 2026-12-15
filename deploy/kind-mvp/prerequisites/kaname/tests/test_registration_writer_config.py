@@ -1,0 +1,44 @@
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+import yaml
+
+
+SOURCE = Path(__file__).resolve().parents[1]
+
+
+class RegistrationWriterConfigTest(unittest.TestCase):
+    def test_installation_profile_retires_the_cluster_writer(self):
+        chart = yaml.safe_load((SOURCE / "Chart.yaml").read_text())
+        package = SOURCE.parent / "helm" / f'{chart["name"]}-{chart["version"]}.tgz'
+        dependency = f'{chart["name"]}/charts/kaname'
+        profile = yaml.safe_load((SOURCE / "values.yaml").read_text())["kaname"]
+        profile["image"] = "example.test/kaname@sha256:" + "a" * 64
+        profile["inviteMail"].update({
+            "relay": "kaname-mailbox.prt-kaname.svc.cluster.local:465",
+            "from": "no-reply@kaname-helm.test",
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            with tarfile.open(package) as archive:
+                members = [entry for entry in archive if entry.name.startswith(dependency + "/")]
+                archive.extractall(scratch, members=members, filter="data")
+            values = scratch / "profile.yaml"
+            values.write_text(yaml.safe_dump(profile))
+            rendered = subprocess.check_output([
+                "helm", "template", "kaname", str(scratch / dependency),
+                "--namespace", "prt-kaname", "--kube-version", "1.35.0",
+                "--show-only", "templates/configmap.yaml", "--values", str(values),
+            ], text=True)
+        config, = (doc for doc in yaml.safe_load_all(rendered)
+                   if doc and doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "kaname-config")
+        writers = yaml.safe_load(config["data"]["config.yaml"])["registration-account-writers"]
+        self.assertIs(writers.get("retire-cluster-writer"), True)
+        self.assertNotIn("retireClusterWriter", writers)
+        self.assertEqual(writers["assignments"], [])

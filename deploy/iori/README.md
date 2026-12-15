@@ -115,6 +115,19 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 
 При двух клиентах, зарегистрированных через Helm в `prt-iori`, передайте в основном релизе `vaultRoute.portalEnrollment.secretName` и `vaultRoute.portalEnrollment.portalOrigin` для второго клиента. Пара для публичного клиента берётся из `portal.materialFiles.oauth-client-secret` и `portal.origin`. Чарт сверяет два неизменяемых Secret по установке, issuer, аудитории и callback и добавляет подтверждённую пару идентификаторов в профиль API и маршрута. Закрытый OAuth client secret проецируется в соответствующий портал. В `api.materialFiles.config.json` сохраните `runtime.publicPortalClientIdFile=/var/run/iori/api/kaname-portal-client-id` и `platform.vault.authMode=protected-oauth`. Сопоставления для CI задаются отдельно. Для отдельной аудитории OpenBao установите второй enrollment с `kaname.selectAudience=true` и сборками Kaname и Iori, поддерживающими выбор аудитории при регистрации. Закреплённая ревизия Kaname `ee086fc` выбирает общее значение процесса. [Регистрация второго клиента Helm](../kind-mvp/prerequisites/helm/kaname-portal-enrollment/README.md) · [Профиль CLI](../../docs/deployment/cli.md#профиль-и-вход)
 
+### Отдельный вход в каталог Kaname
+
+Для профиля каталога задайте `portal.loginOnlyPurpose=kaname-catalog`. Чарт создаёт Service `iori-kaname-portal` и Gateway `iori-kaname-login-edge`. Передайте отдельный HTTPS origin портала, TLS-лист с SAN `iori-kaname-portal.<namespace>.svc.cluster.local`, его CA и сертификат публичного входа. В `portal.kaname.audience` передайте issuer Kaname. Создайте отдельным релизом `kaname-portal-enrollment` OAuth-клиент с `kaname.selectAudience=true`, собственным именем Secret и callback этого портала. Привяжите `portal.peers.ingress` к новому Gateway и передайте в установку `portal.materialFiles.oauth-client-secret` из этого Secret. [Регистрация клиента](../kind-mvp/prerequisites/helm/kaname-portal-enrollment/README.md)
+
+```bash
+helm install iori-kaname-portal deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
+  -f "$KANAME_CATALOG_PORTAL_VALUES" \
+  --set postgresql.enabled=false,walAdmission.enabled=false,api.enabled=false \
+  --set portal.enabled=true,portal.loginOnly=true,portal.loginOnlyPurpose=kaname-catalog
+```
+
+Используйте `iori auth login --profile kaname-catalog` с доверенным профилем этого клиента. В профиле CLI `apiUrl` совпадает с `portal.apiOrigin`, `portalUrl` указывает на выделенный портал, а `issuer` и `audience` совпадают с issuer Kaname. Сохранённый пользовательский токен предназначен для чтения через [маршрут Kaname](../kind-mvp/prerequisites/helm/kaname-auth-edge/README.md#чтение-своего-account-и-project). Для команд к Iori API используйте основной профиль Iori.
+
 ### Приватные адаптеры установки
 
 Для проверки OCI включите `registryOwner.enabled`, укажите `registryOwner.image` с digest `iori-adapter`, `sourceRevision`, `registryId`, `callerUri` и `profiles` штатного [владельца реестра](../../docs/deployment/platform.md#владелец-метаданных-oci). Передайте `tls.crt`, `tls.key` и `client-ca.crt` в `materialFiles`. Helm берёт `zot-ca` и `zot-iori-reader` из `prt-zot` и монтирует только необходимые поля. Процесс принимает mTLS на `iori-registry-owner.prt-iori.svc.cluster.local:443` и читает manifests у Zot. Политика пропускает Pod API, DNS и назначенный Zot. Проверка доверенного происхождения сборки дополнительно требует профиль с источником аттестаций.

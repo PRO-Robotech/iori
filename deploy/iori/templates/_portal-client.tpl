@@ -1,3 +1,18 @@
+{{- define "iori.portalNames" -}}
+{{- if hasKey . "loginOnlyPurpose" -}}
+  {{- if not (and .loginOnly (kindIs "string" .loginOnlyPurpose) (has .loginOnlyPurpose (list "vault" "kaname-catalog"))) -}}
+    {{- fail "portal.loginOnlyPurpose requires loginOnly and must be vault or kaname-catalog" -}}
+  {{- end -}}
+{{- end -}}
+{{- if not .loginOnly -}}
+  {{- dict "service" "iori-portal" "gateway" "iori-public-edge" | toJson -}}
+{{- else if eq (.loginOnlyPurpose | default "vault") "kaname-catalog" -}}
+  {{- dict "service" "iori-kaname-portal" "gateway" "iori-kaname-login-edge" | toJson -}}
+{{- else -}}
+  {{- dict "service" "iori-vault-portal" "gateway" "iori-vault-login-edge" | toJson -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.portalClientID" -}}
 {{- $root := index . 0 -}}
 {{- $name := index . 1 -}}

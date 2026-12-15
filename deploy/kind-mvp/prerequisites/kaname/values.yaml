@@ -86,7 +86,7 @@ kaname:
     from: ""
     tlsMode: implicit
   registrationAccountWriters:
-    retireClusterWriter: true
+    retire-cluster-writer: true
     assignments: []
     disabled: []
   repository:

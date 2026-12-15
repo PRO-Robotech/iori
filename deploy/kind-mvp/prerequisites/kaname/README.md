@@ -28,7 +28,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.3.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.4.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --wait-for-jobs --timeout=12m \
   -f "$private_kaname_values" \

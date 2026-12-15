@@ -1,5 +1,6 @@
 """Offline Helm and pinned Envoy CRD checks for the bounded authentication edge."""
 
+from copy import deepcopy
 from pathlib import Path
 import subprocess
 import tarfile
@@ -10,6 +11,7 @@ import yaml
 
 
 CHART = Path(__file__).resolve().parents[1]
+IORI_CHART = CHART.parents[3] / "iori"
 RELEASE = "kaname-auth-edge"
 NAMESPACE = "prt-kaname"
 HOST = "auth.kaname-helm.test"
@@ -158,6 +160,72 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 "set": [{"name": "Cache-Control", "value": "no-store"}],
             }},
         ])
+
+    def test_catalog_login_portal_can_coexist_with_vault_login_portal(self):
+        issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"
+        gateway = "iori-kaname-login-edge"
+        peers = {
+            "ingress": {"namespace": "prt-envoy", "podLabels": {
+                "gateway.envoyproxy.io/owning-gateway-name": gateway,
+                "gateway.envoyproxy.io/owning-gateway-namespace": "prt-iori",
+            }},
+        }
+        for lane, port in (("oauth", 9096), ("introspection", 9097), ("iam", 9091)):
+            peers[lane] = {"namespace": NAMESPACE, "podLabels": {"app.kubernetes.io/name": "kaname"}, "port": port}
+        materials = {
+            f: {"secretName": "iori-kaname-portal-transport", "key": f}
+            for f in ("tls.crt", "tls.key", "oauth-ca.pem", "inspection.crt", "inspection.key", "inspection-ca.pem")
+        }
+        materials["oauth-client-secret"] = {"secretName": "iori-kaname-portal-oauth", "key": "oauth-client-secret"}
+        values = {
+            "postgresql": {"enabled": False}, "walAdmission": {"enabled": False},
+            "portal": {
+                "enabled": True, "loginOnly": True, "loginOnlyPurpose": "kaname-catalog",
+                "image": "registry.example.test/iori/portal@sha256:" + "a" * 64,
+                "sourceRevision": "a" * 40,
+                "origin": "https://iori-kaname-portal.prt-iori.svc.cluster.local:8445",
+                "apiOrigin": "https://iori-api.prt-iori.svc.cluster.local",
+                "kaname": {
+                    "origin": issuer, "issuer": issuer, "audience": issuer, "clientId": "oic-catalog",
+                    "introspectionUrl": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect",
+                    "iamAddress": "kaname-internal.prt-kaname.svc.cluster.local:9091",
+                },
+                "materialFiles": materials,
+                "peers": peers,
+            },
+            "portalEdge": {"enabled": True, "tlsSecret": "iori-kaname-portal-edge-tls",
+                           "backendCAConfigMap": "iori-kaname-portal-ca"},
+        }
+        command = ["helm", "template", "iori-kaname-portal", str(IORI_CHART), "-n", "prt-iori", "-f", "-"]
+        result = subprocess.run(command, input=yaml.safe_dump(values), capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resources = [r for r in yaml.safe_load_all(result.stdout) if r]
+        service = "iori-kaname-portal"
+        self.assertIn(("Deployment", service), {(r["kind"], r["metadata"]["name"]) for r in resources})
+        self.assertIn(("Gateway", gateway), {(r["kind"], r["metadata"]["name"]) for r in resources})
+        route = next(r["spec"] for r in resources if r["kind"] == "HTTPRoute")
+        self.assertEqual(route["rules"][0]["matches"], [{"path": {"type": "PathPrefix", "value": "/cli/v1"}}])
+        self.assertEqual(route["rules"][0]["backendRefs"][0]["name"], service)
+        vault = deepcopy(values)
+        del vault["portal"]["loginOnlyPurpose"]
+        vault["portal"]["origin"] = "https://iori-vault-portal.prt-iori.svc.cluster.local:8444"
+        vault["portal"]["kaname"]["audience"] = "https://openbao.prt-openbao.svc.cluster.local:8200"
+        vault["portal"]["peers"]["ingress"]["podLabels"]["gateway.envoyproxy.io/owning-gateway-name"] = "iori-vault-login-edge"
+        result = subprocess.run(command, input=yaml.safe_dump(vault), capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        vault_names = {(r["kind"], r["metadata"]["name"]) for r in yaml.safe_load_all(result.stdout) if r}
+        self.assertIn(("Deployment", "iori-vault-portal"), vault_names)
+        self.assertIn(("Gateway", "iori-vault-login-edge"), vault_names)
+        self.assertFalse(vault_names & {(r["kind"], r["metadata"]["name"]) for r in resources})
+        for rejected, error in (
+            ("portal.kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200", "native REST audience"),
+            ("portal.loginOnly=false", "loginOnlyPurpose requires loginOnly"),
+        ):
+            with self.subTest(setting=rejected):
+                result = subprocess.run(command + ["--set", rejected], input=yaml.safe_dump(values),
+                                        capture_output=True, text=True, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
 
     def test_materials_can_be_owned_by_the_same_helm_install(self):
         result = enabled(

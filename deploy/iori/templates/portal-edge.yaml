@@ -68,15 +68,12 @@
     {{- fail "portalEdge.api.enabled must be a boolean" -}}
   {{- end -}}
 {{- end -}}
-{{- $name := "iori-public-edge" -}}
-{{- $portalService := "iori-portal" -}}
-{{- if $portal.loginOnly -}}
-  {{- $name = "iori-vault-login-edge" -}}
-  {{- $portalService = "iori-vault-portal" -}}
-  {{- if $apiEdge.enabled -}}
-    {{- fail "portal.loginOnly cannot expose the Iori API at its Gateway" -}}
-  {{- end -}}
+{{- if and $portal.loginOnly $apiEdge.enabled -}}
+  {{- fail "portal.loginOnly cannot expose the Iori API at its Gateway" -}}
 {{- end -}}
+{{- $names := include "iori.portalNames" $portal | fromJson -}}
+{{- $name := $names.gateway -}}
+{{- $portalService := $names.service -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $class := include "iori.portalEdgeDNSName" (dict "field" "portalEdge.gatewayClassName" "name" ($edge.gatewayClassName | default "envoy")) -}}
 {{- $controllerNamespace := $edge.controllerNamespace | default "prt-envoy" -}}
