@@ -55,6 +55,9 @@ func decodeRequest(raw []byte) (request, error) {
 	switch r.action {
 	case "current", "advance", "measure", "preview-retirement", "measure-retirement", "preview-deactivation":
 		valid = len(fields) == 3 && fields.decode("pair", &r.pair)
+	case "read-slot":
+		valid = len(fields) == 4 && fields.decode("pair", &r.pair) && r.pair.Revision > 0 &&
+			fields.decode("componentId", &r.componentID) && componentPattern.MatchString(r.componentID)
 	case "preview":
 		valid = r.ordinaryComponent(fields, 3) && fields.decode("pair", &r.pair)
 	case "prepare":

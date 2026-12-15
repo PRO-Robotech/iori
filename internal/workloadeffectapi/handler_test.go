@@ -286,6 +286,33 @@ func TestControlAuthorizationTimeoutAndReplay(t *testing.T) {
 	})
 }
 
+func TestControlReadSlotRequiresExactProtectedPeerAndComponent(t *testing.T) {
+	f := &fakeOwner{t: t}
+	handler := testHandler(t, f)
+	fields := `,"pair":` + pairJSON + `,"componentId":"bound-component"`
+	scope := ownercontrol.Scope{InstallationID: key.InstallationID, ControllerID: config().ControllerID,
+		Address: fenceproof.Address(key.Address), Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}}
+	raw, err := ownercontrol.Wrap(scope, json.RawMessage(packet("read-slot", fields)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := func(r *http.Request) { r.URL.Path = ownercontrol.Path }
+	cert := verifiedPeer(t, controllerURI)
+	if got := post(handler, cert, packet("read-slot", fields), nil); got.Code != http.StatusBadRequest {
+		t.Fatalf("unscoped read status = %d", got.Code)
+	}
+	wrong := verifiedPeer(t, "spiffe://d6.test/controller/foreign")
+	if got := post(handler, wrong, string(raw), scoped); got.Code != http.StatusForbidden || len(f.calls) != 0 {
+		t.Fatalf("foreign peer status = %d, calls %v", got.Code, f.calls)
+	}
+	response := post(handler, cert, string(raw), scoped)
+	payload, err := ownercontrol.Unwrap(response.Body.Bytes(), scope)
+	if response.Code != http.StatusOK || err != nil || strings.Join(f.calls, " ") != "read-slot" ||
+		!strings.Contains(string(payload), `"uid":"native-deployment"`) {
+		t.Fatalf("read-slot status = %d, body %s, calls %v, error %v", response.Code, payload, f.calls, err)
+	}
+}
+
 func packet(action, fields string) string {
 	return `{"version":1,"action":"` + action + `"` + fields + `}`
 }
@@ -357,6 +384,13 @@ type fakeOwner struct {
 }
 
 func (f *fakeOwner) Key() workloadfence.Key { return key }
+
+func (f *fakeOwner) ReadSlotIdentity(_ context.Context, requested workloadfence.Pair, controller string) (workloadfence.Object, error) {
+	f.binding(requested, controller)
+	f.calls = append(f.calls, "read-slot")
+	return workloadfence.Object{ClusterID: "cluster", Namespace: key.Address.AccountID, NamespaceUID: "native-namespace",
+		Name: "worker", UID: "native-deployment"}, nil
+}
 
 func (f *fakeOwner) Current(context.Context) (workloadfence.Progress, error) {
 	f.calls = append(f.calls, "current")

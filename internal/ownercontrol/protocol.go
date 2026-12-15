@@ -38,6 +38,16 @@ type Scope struct {
 	Target         store.FenceTarget  `json:"target"`
 }
 
+// WorkloadSlotIdentity is the exact Deployment lifetime measured by a
+// protected workload owner.
+type WorkloadSlotIdentity struct {
+	ClusterID    string `json:"clusterId"`
+	Namespace    string `json:"namespace"`
+	NamespaceUID string `json:"namespaceUid"`
+	Name         string `json:"name"`
+	UID          string `json:"uid"`
+}
+
 type envelope struct {
 	Version int   `json:"version"`
 	Scope   Scope `json:"scope"`

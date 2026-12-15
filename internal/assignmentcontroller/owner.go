@@ -149,7 +149,7 @@ func (o Owner) replyError(request ownerRequest, err error) error {
 
 func ownerReplyScope(fields map[string]json.RawMessage, owner Owner, request ownerRequest) bool {
 	if owner.Target.Kind != "workloads" || request.ComponentID == "" ||
-		(request.Action != "preview" && request.Action != "execute" && request.Action != "recover") {
+		(request.Action != "preview" && request.Action != "execute" && request.Action != "recover" && request.Action != "read-slot") {
 		return len(fields) == 3
 	}
 	var component string

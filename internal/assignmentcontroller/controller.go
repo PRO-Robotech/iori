@@ -47,6 +47,8 @@ type Enrollment struct {
 	RoutedBootstrap *RoutedBootstrap
 	RoutedStatus    *RoutedStatusProfile
 	OrdinaryStatus  []OrdinaryStatusProfile
+	// InitialWorkloadSlot enables a dormant Deployment for one exact Environment.
+	InitialWorkloadSlot *InitialWorkloadSlot
 	// StatusReporter submits observations over the private Iori connection.
 	StatusReporter StatusReporter
 	// RecoverWorkloads can settle a previously submitted ordinary command by
@@ -185,6 +187,18 @@ func newController(reader Reader, reporter Reporter, journal *Journal, verifier 
 		enrollment.OrdinaryStatus = slices.Clone(enrollment.OrdinaryStatus)
 		if _, err := installedJobOwners(enrollment); err != nil {
 			return nil, err
+		}
+		if enrollment.InitialWorkloadSlot != nil {
+			if template {
+				return nil, errInitialSlotEnrollment
+			}
+			slot := *enrollment.InitialWorkloadSlot
+			enrollment.InitialWorkloadSlot = &slot
+			binding, err := enrollment.initialSlotBinding()
+			if err != nil {
+				return nil, err
+			}
+			enrollment.Binding = binding
 		}
 		if template && len(components) == 0 {
 			return nil, errors.New("assignment controller target template requires an enrolled ordinary workload")
@@ -406,13 +420,18 @@ func (c *Controller) recheck(ctx context.Context, enrollment Enrollment, expecte
 	if err != nil {
 		return err
 	}
-	if fresh.pair != expected.pair || fresh.mode != expected.mode || !proto.Equal(fresh.policy, expected.policy) {
+	if fresh.pair != expected.pair || fresh.mode != expected.mode || !proto.Equal(fresh.policy, expected.policy) ||
+		(enrollment.InitialWorkloadSlot != nil && !proto.Equal(fresh.target.GetCurrent(), expected.target.GetCurrent())) {
 		return errTargetChanged
 	}
 	return nil
 }
 
 func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair, bool, error) {
+	if enrollment.InitialWorkloadSlot != nil {
+		c.journal.initialSlots.Lock()
+		defer c.journal.initialSlots.Unlock()
+	}
 	current, err := c.readTarget(ctx, enrollment)
 	if err != nil {
 		return pair{}, false, err
@@ -437,6 +456,12 @@ func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair
 	}
 	if saved.PolicyDigest != policyDigest {
 		return p, false, errTargetChanged
+	}
+	if enrollment.InitialWorkloadSlot != nil {
+		ready, err := c.reconcileInitialWorkloadSlot(ctx, enrollment, current, policyDigest)
+		if !ready || err != nil {
+			return p, false, err
+		}
 	}
 	active := current
 	active.mode = activeMode

@@ -75,6 +75,28 @@ func NewOwner(key Key, object Object, journal Journal, backend Backend, authorit
 
 func (o *Owner) Key() Key { return o.key }
 
+// ReadSlotIdentity confirms the installed object's current native identity for
+// the authorized pair without changing the journal or Kubernetes.
+func (o *Owner) ReadSlotIdentity(ctx context.Context, pair Pair, controller string) (Object, error) {
+	if !pair.valid() || pair.Revision == 0 || !identityPattern.MatchString(controller) {
+		return Object{}, ErrInvalid
+	}
+	if err := o.authority.AuthorizeGate(ctx, PrepareGate, o.key, pair, controller); err != nil {
+		return Object{}, err
+	}
+	live, err := o.observeObject(ctx)
+	if err != nil {
+		return Object{}, err
+	}
+	if err := o.authority.AuthorizeGate(ctx, PrepareGate, o.key, pair, controller); err != nil {
+		return Object{}, err
+	}
+	if ctx.Err() != nil {
+		return Object{}, ctx.Err()
+	}
+	return live.Object, nil
+}
+
 type Observation struct {
 	State           FenceState
 	InventoryDigest string

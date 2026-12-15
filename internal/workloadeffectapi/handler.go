@@ -231,6 +231,19 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 	switch r.action {
 	case "current":
 		reply.Progress, err = currentProgress(h.owner.Current(ctx))
+	case "read-slot":
+		reader, ok := h.owner.(interface {
+			ReadSlotIdentity(context.Context, workloadfence.Pair, string) (workloadfence.Object, error)
+		})
+		if !ok {
+			return response{}, workloadfence.ErrUnavailable
+		}
+		object, readErr := reader.ReadSlotIdentity(ctx, pair, controller)
+		if readErr != nil {
+			return response{}, readErr
+		}
+		identity := ownercontrol.WorkloadSlotIdentity(object)
+		reply.Slot = &identity
 	case "prepare":
 		reply.Progress, err = snapshotProgress(h.owner.Prepare(ctx, int64(r.sequence), pair, controller))
 	case "advance":
@@ -279,17 +292,18 @@ func (h *handler) dispatch(ctx context.Context, r request) (response, error) {
 }
 
 type response struct {
-	Version      int              `json:"version"`
-	Action       string           `json:"action"`
-	ComponentID  string           `json:"componentId,omitempty"`
-	Pair         *pairWire        `json:"pair,omitempty"`
-	Progress     *progressWire    `json:"progress,omitempty"`
-	Measurement  *measurementWire `json:"measurement,omitempty"`
-	Proof        *proofWire       `json:"proof,omitempty"`
-	ChangeDigest string           `json:"changeDigest,omitempty"`
-	Command      *commandWire     `json:"command,omitempty"`
-	Recovery     *recoveryWire    `json:"recovery,omitempty"`
-	Retirement   *retirementWire  `json:"retirement,omitempty"`
+	Version      int                                `json:"version"`
+	Action       string                             `json:"action"`
+	ComponentID  string                             `json:"componentId,omitempty"`
+	Pair         *pairWire                          `json:"pair,omitempty"`
+	Progress     *progressWire                      `json:"progress,omitempty"`
+	Measurement  *measurementWire                   `json:"measurement,omitempty"`
+	Proof        *proofWire                         `json:"proof,omitempty"`
+	ChangeDigest string                             `json:"changeDigest,omitempty"`
+	Command      *commandWire                       `json:"command,omitempty"`
+	Recovery     *recoveryWire                      `json:"recovery,omitempty"`
+	Retirement   *retirementWire                    `json:"retirement,omitempty"`
+	Slot         *ownercontrol.WorkloadSlotIdentity `json:"slot,omitempty"`
 }
 
 type retirementWire struct {

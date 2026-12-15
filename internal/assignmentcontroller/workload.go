@@ -78,10 +78,14 @@ func (j *Journal) reconcileWorkloads(ctx context.Context, target *ioriv1.Control
 }
 
 func activeRevisionSpec(target *ioriv1.ControllerTarget, enrollment Enrollment) (pair, *spec.Normalized, error) {
+	return enrolledRevisionSpec(target, enrollment, activeMode)
+}
+
+func enrolledRevisionSpec(target *ioriv1.ControllerTarget, enrollment Enrollment, mode string) (pair, *spec.Normalized, error) {
 	summary, current := target.GetTarget(), target.GetCurrent()
 	address := enrollment.Address
 	p := pair{Generation: summary.GetGeneration(), Revision: summary.GetRevision(), Digest: target.GetProtectedTargetsDigest()}
-	if !p.valid() || summary.GetMode() != activeMode || target.GetPlanState() != "usable" ||
+	if !p.valid() || summary.GetMode() != mode || target.GetPlanState() != "usable" ||
 		environmentAddress(summary.GetAddress()) != address || !jwsv1.ValidID(address.AccountID) ||
 		!jwsv1.ValidID(address.ProjectID) || !jwsv1.ValidApplicationID(address.ApplicationID) ||
 		!jwsv1.ValidEnvironmentID(address.EnvironmentID) || !digestPattern.MatchString(enrollment.Binding) ||
