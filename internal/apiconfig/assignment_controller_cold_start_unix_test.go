@@ -61,7 +61,9 @@ func TestAssignmentControllerColdStart(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": bearer, "token_type": "Bearer", "expires_in": 60})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": bearer, "token_type": "Bearer", "expires_in": 60, "scope": "",
+		})
 	})
 	issuer.StartTLS()
 	issuerCA := writeFile(t, directory, "issuer-ca.pem", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.Certificate().Raw}), 0644)
