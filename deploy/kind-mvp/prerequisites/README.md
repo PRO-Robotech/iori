@@ -17,6 +17,8 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 ## Чистый Kind
 
+Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для регистрации OAuth-клиентов и открытия WAL.
+
 Используйте Helm 4.2.4, kubeconfig нового Kind и его StorageClass `standard`. `install.sh fetch` загружает и проверяет закреплённые архивы до установки, `install.sh verify` проверяет готовый кэш. Эти команды не обращаются к Kubernetes. Для установки задайте `prereq` как абсолютный путь к этому каталогу и `cache` как абсолютный путь к проверенному кэшу.
 
 В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата и точные исходные `sub` субъектов Kaname выбранной области приёмки. OpenBao создаёт UUID привязок при первом запуске на новом PVC. Установочная проверка публикует их после настройки JWT-роли. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
@@ -49,7 +51,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Укажите `gatewayClassName: envoy` в values прикладных маршрутов. OpenBao на Kind использует ключ автозапечатывания из отдельного Secret и декларативную инициализацию. Для приёмки проверьте `initialized=true` и `sealed=false` по HTTPS с доверенным CA. В Zot анонимный запрос к `/v2/` получает 401. Reader и publisher работают с префиксом `iori/**`. Kyverno использует отдельный [Helm-релиз RBAC](helm/kyverno-admission-rbac/README.md).
 
-После инфраструктуры установите закрытый `WALAdmission` и PostgreSQL Iori, затем Kaname с собственной базой CNPG. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
+После инфраструктуры установите закрытый `WALAdmission` и PostgreSQL Iori, затем Kaname с собственной базой CNPG. Helm закрепляет UID и `resourceVersion` закрытого допуска в неизменяемом `iori-wal-genesis-intake` при установке базы. Отдельную проверку исходной записи при необходимости выполните с машины оператора. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Проверка WALAdmission](../../iori/README.md#начальный-допуск-wal) · [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
 
 Для `KANAME_CLIENT_TOKEN_AUDIENCES` укажите разделённые запятыми аудитории Zot, нативного issuer Kaname, публичного и приватного API Iori и OpenBao. В Kind OpenBao принимает `https://openbao.prt-openbao.svc.cluster.local:8200`, а приватный API использует `https://iori-api-private.prt-iori.svc.cluster.local:9443`. Срок нативного клиентского токена в этом профиле — 15 минут. Сохраните аудитории остальных разрешённых сервисов площадки.
 
@@ -68,11 +70,9 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 ```bash
 KANAME_CLIENT_TOKEN_AUDIENCES='zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://openbao.prt-openbao.svc.cluster.local:8200'
 
-helm install iori-wal-record "$prereq/../../iori" -n prt-iori --create-namespace --wait --wait-for-jobs \
-  --set postgresql.enabled=false,walAdmission.bootstrap.enabled=true \
-  --set-string walAdmission.profile=kind-single-node \
-  --set-string "walAdmission.bootstrap.image=$IORI_WAL_OWNER_IMAGE" \
-  --set-string "walAdmission.bootstrap.apiServerIP=$IORI_KUBE_API_IP"
+helm install iori-wal-record "$prereq/../../iori" -n prt-iori --create-namespace --wait \
+  --set postgresql.enabled=false \
+  --set-string walAdmission.profile=kind-single-node
 
 helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
   -f "$prereq/iori-postgres.yaml" \

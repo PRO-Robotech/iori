@@ -33,20 +33,24 @@ kubectl -n iory-system wait --for=condition=Ready --timeout=5m cluster/iori-post
 
 ### Начальный допуск WAL
 
-Установите CRD, начальную запись и проверку закрытого допуска отдельным релизом `iori-wal-record`. PostgreSQL устанавливается релизом `iori-postgres` по инструкции выше. Укажите образ `iori-wal-owner` по digest из проверенной поставки и IP Kubernetes API, включённый в сертификат сервера.
+На чистом Kind установите CRD и закрытый допуск отдельным Helm-релизом `iori-wal-record`. PostgreSQL устанавливается релизом `iori-postgres` по инструкции выше.
 
 ```bash
 helm install iori-wal-record deploy/iori -n prt-iori --create-namespace \
-  --wait --wait-for-jobs \
-  --set postgresql.enabled=false,api.enabled=false,walAdmission.enabled=true,walAdmission.bootstrap.enabled=true \
-  --set-string "walAdmission.bootstrap.image=$IORI_WAL_OWNER_IMAGE" \
-  --set-string "walAdmission.bootstrap.apiServerIP=$IORI_KUBE_API_IP"
-kubectl logs -n prt-iori -l app.kubernetes.io/name=iori-wal-bootstrap,app.kubernetes.io/instance=iori-wal-record
+  --wait --set postgresql.enabled=false \
+  --set-string walAdmission.profile=kind-single-node
 ```
 
-Helm создаёт `WALAdmission`. Job проверяет одним именованным `GET`, что запись относится к этой установке, имеет `active: false`, `spec.generation: "0"` и `metadata.generation: 1`. Квитанция содержит UID и `resourceVersion`. Если CNI применяет политику после трансляции адреса Service, задайте точные дополнительные пары IP и порта API через `walAdmission.bootstrap.apiServerEndpoints`. [NetworkPolicy и трансляция адресов](https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors)
+При необходимости проверьте закрытый допуск с машины оператора до открытия WAL. Команда читает запись `WALAdmission` и выводит UID и `resourceVersion` при совпадении с исходным состоянием.
 
-В чистом Kind выберите `walAdmission.profile=kind-single-node` при создании закрытой записи. Отдельный Helm-релиз `iori-wal-genesis` проверяет новый CNPG Cluster, два тома, точные адреса Pod, сетевое ограждение и синхронную физическую репликацию. Он расходует привязанный к закрытой записи nonce транзакцией `remote_apply`, подтверждает flush и факт записи на обеих копиях, затем публикует `generation: "1"` одним CAS. Job читает только публичные части сертификатов CNPG, раздельные SQL-подключения и установочный токен с правом изменения одной записи. Установка API открывает подключения к PostgreSQL для мигратора и владельца WAL после успешного Job и чтения того же допуска.
+```bash
+kubectl -n prt-iori get waladmission iori-mvp -o json |
+  jq -e 'select(.metadata.generation == 1 and .metadata.deletionTimestamp == null and
+    .spec.version == 1 and .spec.installationId == "iori-mvp" and .spec.profile == "kind-single-node" and
+    .spec.generation == "0" and .spec.active == false) | .metadata | {uid, resourceVersion}'
+```
+
+Релиз `iori-postgres` проверяет исходный закрытый допуск и закрепляет его UID и `resourceVersion` в неизменяемом `ConfigMap/iori-wal-genesis-intake`. Отдельный Helm-релиз `iori-wal-genesis` сверяет этот допуск до и после расходования nonce. Он проверяет новый CNPG Cluster, два тома, точные адреса Pod, сетевое ограждение и синхронную физическую репликацию. Job расходует nonce транзакцией `remote_apply`, подтверждает flush и факт записи на обеих копиях, затем публикует `generation: "1"` одним CAS. Job читает только публичные части сертификатов CNPG, раздельные SQL-подключения и установочный токен с правом изменения одной записи. Установка API открывает подключения к PostgreSQL для мигратора и владельца WAL после успешного Job и чтения того же допуска.
 
 Эксплуатационный профиль `production` требует копию в отдельном домене отказа. Для восстановленной базы требуются ограждение прежнего primary и подтверждение сохранённого префикса WAL. Издатель связывает решение с UID записи и CNPG Cluster, удостоверениями и адресами двух Ready Pod, идентификатором системы PostgreSQL и timeline. Он проверяет TLS-удостоверение WAL-клиента, живой sender и receiver на одном физическом слоте и достижение границы flush на standby. [Проверка линии WAL](../../docs/product/production/postgresql-authority.md#сверка-новой-линии-wal-перед-открытием) · [Привязка CNPG](../postgresql/wal-admission-mvp.md#физическая-реплика-внутри-cloudnativepg)
 
