@@ -61,7 +61,11 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Для браузерного входа передайте в Kaname отдельный установочный `KANAME_LOGIN_EDGE_VALUES` из [профиля входа](helm/kaname-auth-edge/README.md). Он выделяет CA полосы входа. Фиксированный профиль Kind сохраняет `https://kaname.prt-kaname.svc.cluster.local:9096` как OAuth issuer. Браузер обращается с этим именем к локально проброшенному порту Envoy. Внутренние клиенты достигают нативного issuer через штатный DNS кластера. Для иной площадки закрепите одну внешнюю HTTPS-строку issuer в Kaname и OpenBao. Нативный порт Kaname обслуживает OAuth, а страницы регистрации и входа публикует `kaname-auth-edge`. Для чтения своих Account и Project через этот origin заранее зарегистрируйте штатного интерактивного OAuth-клиента с аудиторией публичного REST Kaname. [Чтение Account и Project](helm/kaname-auth-edge/README.md#чтение-своего-account-и-project)
 
+В перечне машинных аудиторий сохраните точный `service` токена реестра `zot.prt-zot.svc.cluster.local`. Zot указывает эту строку в Docker challenge, а Kaname сверяет её с `kaname.authn.clientToken.allowedAudiences` при запуске.
+
 ```bash
+KANAME_CLIENT_TOKEN_AUDIENCES='zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://openbao.prt-openbao.svc.cluster.local:8200'
+
 helm install iori-wal-record "$prereq/../../iori" -n prt-iori --create-namespace --wait --wait-for-jobs \
   --set postgresql.enabled=false,walAdmission.bootstrap.enabled=true \
   --set-string walAdmission.profile=kind-single-node \
