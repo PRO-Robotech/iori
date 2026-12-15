@@ -86,6 +86,7 @@
 {{- end }}
 {{- $enrollment := $profile.enrollmentRelease | default "" -}}
 {{- $installationReadiness := or $enrollment $coldStart -}}
+{{- $probeInstallation := and $installationReadiness (not $hasAccountTemplate) -}}
 {{- $tokenAudience := "" -}}
 {{- if $enrollment -}}
   {{- if not (and (eq .Release.Namespace "prt-iori") (kindIs "string" $enrollment)
@@ -274,7 +275,7 @@ spec:
           securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
           readinessProbe:
             exec:
-              {{- if $installationReadiness }}
+              {{- if $probeInstallation }}
               command: ["/iori-controller", readiness, --signal, installation, --file, {{ $installReadiness | quote }}, --max-age, "2m"]
               {{- else }}
               command: ["/iori-controller", readiness, --file, {{ $readiness | quote }}, --max-age, "2m"]

@@ -133,6 +133,18 @@ class ControllerColdStartTests(unittest.TestCase):
                 token = next(volume["projected"]["sources"][1]["serviceAccountToken"] for volume in pod["volumes"]
                              if volume["name"] == "enrollment-kubernetes")
                 self.assertEqual(token["audience"], "fixture-kube-audience")
+
+                account = {
+                    **CONFIG, "coldStart": False, "stateDirectory": "/var/lib/iori-controller/journal",
+                    "accountTemplate": {"owners": [{"kind": "workloads", "targetId": "workloads-a",
+                                                    "workloadComponentId": "api"}]},
+                }
+                pod = self.render(account, kubeconfig=kubeconfig)["Deployment"]["spec"]["template"]["spec"]
+                controller = pod["containers"][0]
+                self.assertEqual([container["name"] for container in pod["initContainers"]], ["prepare-state", "enroll"])
+                self.assertIn("--install-readiness-file", controller["args"])
+                self.assertIn(f"{OPS}/targets.ready", controller["readinessProbe"]["exec"]["command"])
+                self.assertNotIn("installation", controller["readinessProbe"]["exec"]["command"])
             finally:
                 server.shutdown()
                 thread.join()
@@ -175,6 +187,20 @@ class ControllerColdStartTests(unittest.TestCase):
         self.render(config, overrides={**values, "enrollmentSecret": SECRET}, error="exactly one native credential")
         self.render(config, overrides={**values, "federationAPIServer": {"cidr": "10.0.0.0/8", "port": 443}},
                     error="requires an exact IP CIDR")
+
+        account = {
+            **config, "coldStart": False, "stateDirectory": "/var/lib/iori-controller/journal",
+            "accountTemplate": {"owners": [{"kind": "workloads", "targetId": "workloads-a",
+                                            "workloadComponentId": "api"}]},
+        }
+        docs = self.render(account, overrides=values)
+        self.assertIn("PersistentVolumeClaim", docs)
+        pod = docs["Deployment"]["spec"]["template"]["spec"]
+        controller = pod["containers"][0]
+        self.assertEqual([container["name"] for container in pod["initContainers"]], ["prepare-state"])
+        self.assertNotIn("--install-readiness-file", controller["args"])
+        self.assertIn(f"{OPS}/targets.ready", controller["readinessProbe"]["exec"]["command"])
+        self.assertEqual({volume["name"] for volume in pod["volumes"]}, {"material", "state", "controller-kubernetes", "ops"})
 
     def test_rejects_implicit_and_mixed_profiles(self):
         for key, value, message in (

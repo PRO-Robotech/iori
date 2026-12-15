@@ -186,4 +186,12 @@ func TestAssignmentControllerColdStart(t *testing.T) {
 		mintCalls.Load() != 2 || apiCalls.Load() != 0 {
 		t.Fatalf("failed native issuance did not gate startup or target API was contacted: %v, %d issuer requests, %d API requests", err, mintCalls.Load(), apiCalls.Load())
 	}
+	t.Run("AccountRuntimeDiscovery", func(t *testing.T) {
+		denied.Store(false)
+		apiTLS := &tls.Config{
+			Certificates: apiIdentity.Certificates, ClientCAs: apiIdentity.RootCAs,
+			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12,
+		}
+		testAssignmentControllerAccountRuntime(t, config, apiTLS, profile.PeerURI, apiPeer, bearer)
+	})
 }

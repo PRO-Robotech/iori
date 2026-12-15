@@ -130,7 +130,8 @@ type AssignmentControllerPoll func(context.Context, func(assignmentcontroller.Ev
 
 // OpenAssignmentController loads the operator's enrollment. Reconciliation
 // happens when the caller polls. Installation readiness verifies live
-// credential issuance independently of Iori.
+// credential issuance independently of Iori. An enrolled Account starts the
+// same discovery loop even when it has no Projects with assignments yet.
 func OpenAssignmentController(ctx context.Context, path string, installationProbe bool) (AssignmentControllerPoll, time.Duration, func(), error) {
 	raw, err := readMaterial(path, 4<<20, false)
 	if err != nil {
@@ -284,7 +285,7 @@ func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget 
 			return err
 		}
 		if observe != nil {
-			observe(errors.New("assignment discovery requires a configured Project or Environment"))
+			observe(errors.New("assignment discovery requires a configured Account, Project or Environment profile"))
 		}
 		return nil
 	}

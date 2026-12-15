@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -100,6 +101,28 @@ func TestD6InitialWorkloadAssignment(t *testing.T) {
 			t.Fatalf("counts generation=%d receipt=%d audit=%d, wanted %d of each: %v", generations, receipts, audits, want, err)
 		}
 	}
+	privateActor := barrierActor(ctx, controllerA, "initial-workload-discovery")
+	requireProjects := func(want ...string) {
+		t.Helper()
+		page, err := controller.ListAssignedProjects(privateActor, &ioriv1.ListAssignedProjectsRequest{})
+		if err != nil || !slices.Equal(page.GetProjectIds(), want) || page.GetNextPageToken() != "" {
+			t.Fatalf("assigned Projects = %v, %v, want %v", page, err, want)
+		}
+	}
+	requireTargets := func(want int) {
+		t.Helper()
+		page, err := controller.ListTargets(privateActor, &ioriv1.ListTargetsRequest{ProjectId: fixtureProject})
+		if err != nil || len(page.GetTargets()) != want || page.GetNextPageToken() != "" {
+			t.Fatalf("targets for the first Project = %v, %v, want %d targets", page, err, want)
+		}
+		if want != 0 {
+			target := page.GetTargets()[0]
+			if target.GetAddress().GetEnvironmentId() != fixtureEnvironment || target.GetGeneration() != 1 ||
+				target.GetRevision() != 0 || target.GetMode() != "pending_barrier" {
+				t.Fatalf("listed first assignment = %v", target)
+			}
+		}
+	}
 
 	view := new(ioriv1.AssignmentView)
 	callHTTP(ctx, public.Client(), public.URL, http.MethodGet, assignView, "", "", fixtureToken).decode(t, view)
@@ -109,6 +132,8 @@ func TestD6InitialWorkloadAssignment(t *testing.T) {
 	if _, err := controller.GetTarget(barrierActor(ctx, controllerA, "initial-workload-before"), selector); status.Code(err) != codes.NotFound {
 		t.Fatalf("unassigned controller GetTarget = %v", err)
 	}
+	requireProjects()
+	requireTargets(0)
 	plan, err := planner.PlanAssignment(ctx, service.AssignmentPlanQuery{Address: address, ControllerSubjectID: controllerA, Generation: 1})
 	if err != nil || !plan.InitialWorkloadPlacement || len(plan.Targets) != 1 {
 		t.Fatalf("dry plan = %+v, %v", plan, err)
@@ -151,6 +176,23 @@ func TestD6InitialWorkloadAssignment(t *testing.T) {
 	if _, err := otherController.GetTarget(barrierActor(ctx, controllerB, "initial-workload-other"), selector); status.Code(err) != codes.NotFound {
 		t.Fatalf("neighbor controller GetTarget = %v", err)
 	}
+	requireProjects(fixtureProject)
+	requireTargets(1)
+	authorities.denyTarget.Store(true)
+	requireProjects(fixtureProject)
+	requireTargets(0)
+	if _, err := controller.GetTarget(privateActor, selector); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetTarget after Environment grant withdrawal = %v", err)
+	}
+	authorities.denyTarget.Store(false)
+	authorities.denyProject.Store(true)
+	requireProjects()
+	if _, err := controller.GetTarget(privateActor, selector); status.Code(err) != codes.NotFound {
+		t.Fatalf("GetTarget after Project grant withdrawal = %v", err)
+	}
+	authorities.denyProject.Store(false)
+	requireProjects(fixtureProject)
+	requireTargets(1)
 	replay := new(operation.Operation)
 	assign(controllerA).decode(t, replay)
 	if !proto.Equal(saved, replay) || permissionCalls.Load() != 4 {
