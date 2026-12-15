@@ -14,7 +14,21 @@
 {{- $ownerDeployment := lookup "apps/v1" "Deployment" $namespace "iori-wal-owner" -}}
 {{- $ownerMetadata := dig "metadata" (dict) $ownerDeployment -}}
 {{- $ownerStatus := dig "status" (dict) $ownerDeployment -}}
+{{- $ownerImage := required "Kind Iori API requires the pinned walOwner.image" $walOwner.image -}}
+{{- $ownerRevision := required "Kind Iori API requires the pinned walOwner.sourceRevision" $walOwner.sourceRevision -}}
+{{- $serving := list -}}
+{{- range (dig "spec" "template" "spec" "containers" (list) $ownerDeployment) -}}
+  {{- if eq .name "iori-wal-owner" -}}{{- $serving = append $serving .image -}}{{- end -}}
+{{- end -}}
+{{- $starting := list -}}
+{{- range (dig "spec" "template" "spec" "initContainers" (list) $ownerDeployment) -}}
+  {{- if eq .name "genesis" -}}{{- $starting = append $starting .image -}}{{- end -}}
+{{- end -}}
 {{- if not (and $walOwner.enabled
+                 (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $ownerImage)
+                 (regexMatch `^[a-f0-9]{40}$` $ownerRevision)
+                 (deepEqual $serving (list $ownerImage)) (deepEqual $starting (list $ownerImage))
+                 (eq (dig "spec" "template" "metadata" "labels" "app.kubernetes.io/version" "" $ownerDeployment) $ownerRevision)
                  (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) "iori-wal-owner")
                  (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $ownerMetadata) $namespace)
                  (not $ownerMetadata.deletionTimestamp)

@@ -142,6 +142,7 @@
 {{- $nodes := dict -}}
 {{- $instances := dict -}}
 {{- $peers := dict -}}
+{{- $volumes := list -}}
 {{- $enrollments := list
       (dict "role" "primary" "name" $primaryName)
       (dict "role" "standby" "name" $standbyName) -}}
@@ -170,6 +171,13 @@
                    (eq (get ($pod.metadata.labels | default dict) "cnpg.io/cluster") $clusterName)) -}}
   {{- fail (printf "CNPG %s Pod does not match its admission identity and live Cluster ownership" $peer.role) -}}
   {{- end -}}
+  {{- $claim := lookup "v1" "PersistentVolumeClaim" $namespace $peer.name -}}
+  {{- $volume := dig "spec" "volumeName" "" $claim -}}
+  {{- if not (and $claim (not $claim.metadata.deletionTimestamp) (eq (dig "status" "phase" "" $claim) "Bound")
+                   $volume (not (has $volume $volumes))) -}}
+    {{- fail (printf "CNPG %s requires its own bound volume for WAL startup" $peer.role) -}}
+  {{- end -}}
+  {{- $volumes = append $volumes $volume -}}
   {{- $identity := printf "cnpg-%s" $podUID -}}
   {{- $_ := set $nodes $peer.role $pod.spec.nodeName -}}
   {{- $_ := set $instances $peer.role (dict "peerIdentity" $identity "podName" $peer.name "podUid" $podUID "podIp" $status.podIP) -}}
@@ -257,6 +265,7 @@ rules:
     verbs: [get]
   - apiGroups: [""]
     resources: [persistentvolumes]
+    resourceNames: {{ $volumes | toJson }}
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
