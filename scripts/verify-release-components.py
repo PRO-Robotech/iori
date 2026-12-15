@@ -9,9 +9,15 @@ import hashlib
 import json
 from pathlib import Path, PurePosixPath
 import re
+import runpy
 import stat
 import sys
 import tarfile
+
+HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
+HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
+HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
+HELM_SITE_DIRECTORIES = HELM_INVENTORY["HELM_SITE_DIRECTORIES"]
 
 
 SHA256 = r"[0-9a-f]{64}"
@@ -94,6 +100,7 @@ IMAGES = {
     34: V32_IMAGES,
     35: V32_IMAGES,
     36: V32_IMAGES,
+    37: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -114,6 +121,7 @@ NATIVE_COMPONENTS = {
     34: ("iori", "iori-launch", "iori-runtime-guard"),
     35: ("iori", "iori-launch", "iori-runtime-guard"),
     36: ("iori", "iori-launch", "iori-runtime-guard"),
+    37: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -328,10 +336,15 @@ def verify_site_assets(root, assets, checksums, version):
         expected |= V35_ADMISSION_ASSETS
     if version >= 36:
         expected |= V36_OBSERVABILITY_ASSETS
+    if version >= 37:
+        expected |= set(HELM_ASSETS)
     executables = (V28_SITE_EXECUTABLES | V29_SITE_EXECUTABLES | V33_PROJECT_BUILD_EXECUTABLES
                    | V34_DEPLOYMENT_EXECUTABLES | V35_ADMISSION_EXECUTABLES)
     mode_checked = (V28_OBSERVABILITY_ASSETS | V29_ADMISSION_ASSETS | V32_DEPLOYMENT_ASSETS
                     | V33_PROJECT_BUILD_ASSETS | V35_ADMISSION_ASSETS | V36_OBSERVABILITY_ASSETS | executables)
+    if version >= 37:
+        executables |= set(HELM_EXECUTABLES)
+        mode_checked |= set(HELM_ASSETS)
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
@@ -345,7 +358,7 @@ def verify_site_assets(root, assets, checksums, version):
     directories = {parent for path in files for parent in path.parents}
     for path in (
         "deploy/database-example", "deploy/envoy-gateway", "deploy/observability", "deploy/kyverno-admission",
-        "deploy/project-build",
+        "deploy/project-build", *HELM_SITE_DIRECTORIES,
     ):
         directory = root / path
         require(not directory.exists() or (

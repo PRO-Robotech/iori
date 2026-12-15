@@ -19,8 +19,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-
 SCRIPTS = Path(__file__).resolve().parent
+HELM_INVENTORY = runpy.run_path(str(SCRIPTS / "release_helm_assets.py"))
+HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
+HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
+HELM_SITE_DIRECTORIES = HELM_INVENTORY["HELM_SITE_DIRECTORIES"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
 WORKLOAD = "iori-workload-readback"
@@ -192,7 +195,18 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def downgrade_to_v36(self):
+        for path in HELM_ASSETS:
+            del self.metadata["siteAssets"][path]
+            (self.bundle / path).unlink()
+        for directory in HELM_SITE_DIRECTORIES:
+            shutil.rmtree(self.bundle / directory)
+        self.metadata["version"] = 36
+        self.update_bundle()
+
     def downgrade_to_v35(self):
+        if any(path in self.metadata["siteAssets"] for path in HELM_ASSETS):
+            self.downgrade_to_v36()
         del self.metadata["siteAssets"][V36_WORKLOAD_LOG_TRANSFORM]
         (self.bundle / V36_WORKLOAD_LOG_TRANSFORM).unlink()
         self.metadata["version"] = 35
@@ -1059,6 +1073,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
     def test_v36_requires_the_workload_log_transform(self):
+        self.downgrade_to_v36()
         self.assertEqual(self.metadata["version"], 36)
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1067,6 +1082,25 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(artifact.stat().st_mode & 0o777, 0o644)
         artifact.unlink()
         del self.metadata["siteAssets"][V36_WORKLOAD_LOG_TRANSFORM]
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory", self.verify().stderr)
+
+    def test_v37_seals_the_helm_installation_assets(self):
+        self.assertEqual(self.metadata["version"], 37)
+        for name in HELM_ASSETS:
+            with self.subTest(asset=name):
+                original = (SCRIPTS.parent / name).read_bytes()
+                artifact = self.bundle / name
+                self.assertEqual(artifact.read_bytes(), original)
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o755 if name in HELM_EXECUTABLES else 0o644)
+                self.assertEqual(self.metadata["siteAssets"][name], {
+                    "path": name, "sha256": hashlib.sha256(original).hexdigest(),
+                })
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        path = "deploy/iori/crds/wal-admission.yaml"
+        (self.bundle / path).unlink()
+        del self.metadata["siteAssets"][path]
         self.update_bundle()
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
@@ -1748,7 +1782,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (37, "36", 36.0, True):
+        for version in (38, "37", 37.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

@@ -9,9 +9,14 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import shutil
 import sys
 import tarfile
+
+HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
+HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
+HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
 
 
 PLATFORM = {"os": "linux", "architecture": "amd64"}
@@ -86,6 +91,7 @@ SITE_ASSETS = (
     "scripts/build-project-image.sh",
     "scripts/publish-project-image.sh",
     "scripts/render-release-components.py",
+    *HELM_ASSETS,
 )
 SITE_EXECUTABLES = (
     "deploy/kyverno-admission/post-renderer/harden-rbac.py",
@@ -96,6 +102,7 @@ SITE_EXECUTABLES = (
     "scripts/build-project-image.sh",
     "scripts/publish-project-image.sh",
     "scripts/render-release-components.py",
+    *HELM_EXECUTABLES,
 )
 
 
@@ -257,7 +264,7 @@ def main():
     if not protobuf.is_file() or protobuf.stat().st_size == 0:
         raise ValueError("Expected the generated Iori protobuf descriptor")
     write_json(bundle / "release.json", {
-        "version": 36,
+        "version": 37,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
