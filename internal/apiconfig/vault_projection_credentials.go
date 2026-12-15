@@ -6,6 +6,8 @@ package apiconfig
 import (
 	"bytes"
 	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"errors"
 
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
@@ -19,11 +21,12 @@ type openBaoProjectionCertificateAuth struct {
 }
 
 type openBaoProjectionCertificateRole struct {
-	Role            string `json:"role"`
-	Policy          string `json:"policy"`
-	EntityID        string `json:"entityId"`
-	CertificateFile string `json:"certificateFile"`
-	KeyFile         string `json:"keyFile"`
+	Role                 string `json:"role"`
+	Policy               string `json:"policy"`
+	EntityID             string `json:"entityId"`
+	CertificateFile      string `json:"certificateFile"`
+	KeyFile              string `json:"keyFile"`
+	certificatePEMSHA256 string
 }
 
 func (v projectionOwnerVault) nativeCredentialFiles() []string {
@@ -50,6 +53,11 @@ func (c vaultProjectionOwnerConfig) loadOpenBaoProjectionCertificateAuth() (*vau
 	profileRead, err := p.ProfileRead.load()
 	if err != nil {
 		return nil, err
+	}
+	if c.Vault.OpenBaoReadbackFile != "" &&
+		(sha256.Sum256(metadata.Certificate.Leaf.RawSubjectPublicKeyInfo) == pin ||
+			sha256.Sum256(profileRead.Certificate.Leaf.RawSubjectPublicKeyInfo) == pin) {
+		return nil, errors.New("OpenBao serving and projection certificate keys must differ")
 	}
 	for _, peer := range c.projectionAuthorityTLS() {
 		if peer == (MTLS{}) {
@@ -96,9 +104,32 @@ func (c vaultProjectionOwnerConfig) projectionAuthorityTLS() []MTLS {
 }
 
 func (p openBaoProjectionCertificateRole) load() (vaultprojection.OpenBaoCertificateRole, error) {
-	cert, err := loadKeyPair(p.CertificateFile, p.KeyFile)
+	var cert tls.Certificate
+	var err error
+	if p.certificatePEMSHA256 == "" {
+		cert, err = loadKeyPair(p.CertificateFile, p.KeyFile)
+	} else {
+		cert, err = p.loadPinnedPEM()
+	}
 	if err != nil || cert.Leaf == nil {
 		return vaultprojection.OpenBaoCertificateRole{}, errors.New("cannot load the Vault projection OpenBao certificate identity")
 	}
 	return vaultprojection.OpenBaoCertificateRole{Role: p.Role, Policy: p.Policy, EntityID: p.EntityID, Certificate: cert}, nil
+}
+
+func (p openBaoProjectionCertificateRole) loadPinnedPEM() (tls.Certificate, error) {
+	public, err := readMaterial(p.CertificateFile, maxCertificateSize, false)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	digest := sha256.Sum256(bytes.TrimSpace(public))
+	if hex.EncodeToString(digest[:]) != p.certificatePEMSHA256 {
+		return tls.Certificate{}, errors.New("certificate differs from the installed OpenBao readback")
+	}
+	private, err := readMaterial(p.KeyFile, maxPrivateKeySize, true)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	defer clear(private)
+	return tls.X509KeyPair(public, private)
 }

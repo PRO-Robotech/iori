@@ -63,6 +63,8 @@ type VaultMetadataConfig struct {
 	OpenBao          *OpenBaoJWTProfile
 	CertificateAuth  *OpenBaoCertificateAuth
 	SubjectEntityIDs map[string]string
+	// SubjectAliasIDs optionally pins each OpenBao JWT alias from a native readback.
+	SubjectAliasIDs map[string]string
 }
 
 // VaultMetadataClient uses native ACL and identity management APIs for a fixed
@@ -80,6 +82,7 @@ type VaultMetadataClient struct {
 	profile          VaultOAuthProfile
 	openBao          *OpenBaoJWTProfile
 	subjectEntityIDs map[string]string
+	subjectAliasIDs  map[string]string
 	policyNames      map[string]struct{}
 }
 
@@ -102,6 +105,9 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken) {
 		return nil, errVaultMetadataConfig
 	}
+	if cfg.SubjectAliasIDs != nil && (cfg.OpenBao == nil || len(cfg.SubjectAliasIDs) != len(cfg.SubjectEntityIDs)) {
+		return nil, errVaultMetadataConfig
+	}
 	origin, err := url.Parse(cfg.Endpoint.Origin)
 	if err != nil {
 		return nil, errVaultMetadataConfig
@@ -122,6 +128,7 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		token:          cfg.Token, profileReadToken: cfg.ProfileReadToken, timeout: timeout, profile: cfg.Profile,
 		certCredentials:  credentials,
 		subjectEntityIDs: make(map[string]string, len(cfg.SubjectEntityIDs)),
+		subjectAliasIDs:  make(map[string]string, len(cfg.SubjectAliasIDs)),
 		policyNames:      make(map[string]struct{}, len(cfg.SubjectEntityIDs)),
 		http:             newVaultMetadataHTTPClient(trust, timeout),
 	}
@@ -146,6 +153,13 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		client.subjectEntityIDs[subject] = entityID
 		client.policyNames[name] = struct{}{}
 		seenEntityIDs[entityID], seenOAuthSubjects[oauthSubject] = true, true
+		if cfg.SubjectAliasIDs != nil {
+			aliasID := cfg.SubjectAliasIDs[subject]
+			if !openBaoLoginID(aliasID) || seenEntityIDs[aliasID] {
+				return nil, errVaultMetadataConfig
+			}
+			client.subjectAliasIDs[oauthSubject], seenEntityIDs[aliasID] = aliasID, true
+		}
 	}
 	return client, nil
 }

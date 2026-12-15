@@ -1,0 +1,190 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+)
+
+func TestOpenBaoProjectionReadbackSelectsConfiguredRole(t *testing.T) {
+	for _, mode := range []string{"proof", "reconcile"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg, profile := projectionReadbackFixture(mode)
+			writeProjectionReadback(t, &cfg, profile)
+			if err := cfg.loadOpenBaoReadback(); err != nil {
+				t.Fatal(err)
+			}
+			vault := cfg.Vault
+			roles := profile.Workloads[mode]
+			auth := vault.OpenBaoCertificateAuth
+			const user = "user:alice"
+			if vault.OpenBao.MountAccessor != profile.JWTMountAccessor || auth.AuthMount != profile.AuthMount ||
+				auth.ServerSPKISHA256 != profile.ServerSPKISHA256 || auth.Metadata.EntityID != roles.Metadata.EntityID ||
+				auth.ProfileRead.EntityID != roles.ProfileRead.EntityID ||
+				auth.ProfileRead.certificatePEMSHA256 != roles.ProfileRead.CertificatePEMSHA256 ||
+				vault.SubjectEntityIDs[user] != profile.Subjects[user].EntityID || vault.subjectAliasIDs[user] != profile.Subjects[user].AliasID {
+				t.Fatal("configuration differs from the installed profile for this mode")
+			}
+		})
+	}
+}
+
+func TestOpenBaoProjectionReadbackRejectsScopeAndSourceChanges(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*vaultProjectionOwnerConfig, *openBaoProjectionReadback)
+	}{
+		{"foreign installation", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) { r.InstallationID = "other" }},
+		{"different profile", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			r.ProfileDigest = "sha256:" + strings.Repeat("e", 64)
+		}},
+		{"different JWT role", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) { c.Vault.OpenBao.Role = "other" }},
+		{"different cert mount", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) { r.AuthMount = "other" }},
+		{"wrong accessor type", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			r.JWTMountAccessor = "auth_cert_wrong"
+		}},
+		{"configured subject omitted", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) {
+			c.Vault.OpenBaoReadbackSubjects = []string{"user:bob", "service_account:app"}
+		}},
+		{"subject policy mismatch", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			binding := r.Subjects["user:alice"]
+			binding.Policy = "other"
+			r.Subjects["user:alice"] = binding
+		}},
+		{"shared entity and alias", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			binding := r.Subjects["user:alice"]
+			binding.AliasID = r.Subjects["service_account:app"].EntityID
+			r.Subjects["user:alice"] = binding
+		}},
+		{"missing other workload", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) { delete(r.Workloads, "proof") }},
+		{"wrong role in other workload", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			proof := r.Workloads["proof"]
+			proof.ProfileRead.Role = proof.Metadata.Role
+			r.Workloads["proof"] = proof
+		}},
+		{"shared workload certificate", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			proof := r.Workloads["proof"]
+			proof.Metadata.CertificatePEMSHA256 = r.Workloads["reconcile"].Metadata.CertificatePEMSHA256
+			r.Workloads["proof"] = proof
+		}},
+		{"static JWT accessor", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) {
+			c.Vault.OpenBao.MountAccessor = "auth_jwt_existing"
+		}},
+		{"static subject entries", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) {
+			c.Vault.SubjectEntityIDs = map[string]string{"user:alice": "another"}
+		}},
+		{"static cert identity", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) {
+			c.Vault.OpenBaoCertificateAuth.ProfileRead.EntityID = "another"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, profile := projectionReadbackFixture("reconcile")
+			tc.change(&cfg, &profile)
+			writeProjectionReadback(t, &cfg, profile)
+			if err := cfg.loadOpenBaoReadback(); err == nil {
+				t.Fatal("accepted a mismatched or ambiguous readback")
+			}
+		})
+	}
+}
+
+func TestOpenBaoProjectionReadbackUsesTrimmedInstalledPEM(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	path, key := writeTLSFiles(t, dir)
+	certPEM, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	padded := []byte("\n" + string(certPEM) + "\n\t")
+	path = writeFile(t, dir, "padded.pem", padded, 0440)
+	sum := sha256.Sum256(bytes.TrimSpace(certPEM))
+	role := openBaoProjectionCertificateRole{CertificateFile: path, KeyFile: key, certificatePEMSHA256: hex.EncodeToString(sum[:])}
+	if _, err := role.load(); err != nil {
+		t.Fatal(err)
+	}
+	role.certificatePEMSHA256 = strings.Repeat("e", 64)
+	if _, err := role.load(); err == nil {
+		t.Fatal("accepted a different certificate")
+	}
+	role.certificatePEMSHA256 = ""
+	if _, err := role.load(); err != nil {
+		t.Fatalf("existing explicit configuration requires no readback receipt: %v", err)
+	}
+}
+
+func TestOpenBaoProjectionReadbackKeepsExplicitConfiguration(t *testing.T) {
+	cfg, _ := projectionReadbackFixture("proof")
+	cfg.Vault.OpenBaoReadbackSubjects = nil
+	cfg.Vault.SubjectEntityIDs = map[string]string{"user:alice": "stored"}
+	cfg.Vault.OpenBao.MountAccessor = "auth_jwt_explicit"
+	before := maps.Clone(cfg.Vault.SubjectEntityIDs)
+	if err := cfg.loadOpenBaoReadback(); err != nil || !maps.Equal(before, cfg.Vault.SubjectEntityIDs) ||
+		cfg.Vault.OpenBao.MountAccessor != "auth_jwt_explicit" {
+		t.Fatalf("explicit configuration changed: %v", err)
+	}
+}
+
+func projectionReadbackFixture(mode string) (vaultProjectionOwnerConfig, openBaoProjectionReadback) {
+	identity := func(n int) string {
+		return fmt.Sprintf("10000000-0000-4000-8000-%012d", n)
+	}
+	role := func(mode, purpose string, n int) openBaoProjectionReadbackRole {
+		name := "iori-projection-" + mode + "-" + purpose
+		return openBaoProjectionReadbackRole{Role: name, Policy: name, EntityID: identity(n),
+			CertificatePEMSHA256: strings.Repeat(fmt.Sprintf("%x", n), 64)}
+	}
+	cfg := vaultProjectionOwnerConfig{InstallationID: "iori-test", Vault: projectionOwnerVault{
+		Origin: "https://openbao.example:8200", KVMount: "kv",
+		OpenBao:                 &vaultprojection.OpenBaoJWTProfile{AuthMount: "iori-kind", Role: "kaname", RevisionDigest: "sha256:" + strings.Repeat("a", 64)},
+		OpenBaoReadbackSubjects: []string{"user:alice", "service_account:app"},
+	}}
+	if mode == "proof" {
+		cfg.Proof = &projectionOwnerProof{}
+	}
+	jwt := cfg.Vault.OpenBao
+	cfg.Vault.ProfileDigest = vaultkv.OpenBaoProfileDigest(cfg.projectionConfig().Endpoint, jwt.AuthMount, jwt.Role, jwt.RevisionDigest)
+	profile := openBaoProjectionReadback{
+		Version: 1, AuthMount: openBaoProjectionReadbackMount, ServerSPKISHA256: strings.Repeat("b", 64),
+		InstallationID: cfg.InstallationID, ProfileDigest: cfg.Vault.ProfileDigest, JWTMountAccessor: "auth_jwt_installed",
+		Subjects: map[string]openBaoProjectionReadbackSubject{},
+		Workloads: map[string]openBaoProjectionReadbackWorkload{
+			"proof":     {Metadata: role("proof", "metadata", 1), ProfileRead: role("proof", "profile", 2)},
+			"reconcile": {Metadata: role("reconcile", "metadata", 3), ProfileRead: role("reconcile", "profile", 4)},
+		},
+	}
+	for n, subject := range cfg.Vault.OpenBaoReadbackSubjects {
+		_, sub, _ := strings.Cut(subject, ":")
+		key := vaultprojection.ProjectionKey{InstallationID: cfg.InstallationID, ProfileDigest: cfg.Vault.ProfileDigest, SubjectID: subject}
+		profile.Subjects[subject] = openBaoProjectionReadbackSubject{JWTSub: sub, Policy: vaultprojection.PolicyName(key),
+			EntityID: identity(5 + 2*n), AliasID: identity(6 + 2*n)}
+	}
+	workload := profile.Workloads[mode]
+	cfg.Vault.OpenBaoCertificateAuth = &openBaoProjectionCertificateAuth{
+		Metadata:    openBaoProjectionCertificateRole{Role: workload.Metadata.Role, Policy: workload.Metadata.Policy},
+		ProfileRead: openBaoProjectionCertificateRole{Role: workload.ProfileRead.Role, Policy: workload.ProfileRead.Policy},
+	}
+	return cfg, profile
+}
+
+func writeProjectionReadback(t *testing.T, cfg *vaultProjectionOwnerConfig, profile openBaoProjectionReadback) {
+	t.Helper()
+	raw, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Vault.OpenBaoReadbackFile = writeFile(t, protectedFixtureDir(t), "profile.json", raw, 0440)
+}

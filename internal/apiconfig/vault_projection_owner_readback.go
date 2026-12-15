@@ -1,0 +1,160 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"crypto/sha256"
+	"errors"
+	"regexp"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+)
+
+const openBaoProjectionReadbackMount = "iori-projection-cert"
+
+var (
+	openBaoProjectionReadbackUUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+	openBaoProjectionJWTAccessor  = regexp.MustCompile(`^auth_jwt_[A-Za-z0-9_-]+$`)
+)
+
+type openBaoProjectionReadback struct {
+	Version          int                                          `json:"version"`
+	AuthMount        string                                       `json:"authMount"`
+	ServerSPKISHA256 string                                       `json:"serverSpkiSha256"`
+	InstallationID   string                                       `json:"installationId"`
+	ProfileDigest    string                                       `json:"profileDigest"`
+	JWTMountAccessor string                                       `json:"jwtMountAccessor"`
+	Subjects         map[string]openBaoProjectionReadbackSubject  `json:"subjects"`
+	Workloads        map[string]openBaoProjectionReadbackWorkload `json:"workloads"`
+}
+
+type openBaoProjectionReadbackSubject struct {
+	JWTSub   string `json:"jwtSub"`
+	Policy   string `json:"policy"`
+	EntityID string `json:"entityId"`
+	AliasID  string `json:"aliasId"`
+}
+
+type openBaoProjectionReadbackWorkload struct {
+	Metadata    openBaoProjectionReadbackRole `json:"metadata"`
+	ProfileRead openBaoProjectionReadbackRole `json:"profileRead"`
+}
+
+type openBaoProjectionReadbackRole struct {
+	Role                 string `json:"role"`
+	Policy               string `json:"policy"`
+	EntityID             string `json:"entityId"`
+	CertificatePEMSHA256 string `json:"certificatePemSha256"`
+}
+
+func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
+	vault := &c.Vault
+	if vault.OpenBaoReadbackFile == "" {
+		if vault.OpenBaoReadbackSubjects != nil {
+			return errors.New("OpenBao readback subjects require a projected profile file")
+		}
+		return nil
+	}
+	jwt, auth := vault.OpenBao, vault.OpenBaoCertificateAuth
+	if jwt == nil || auth == nil || jwt.MountAccessor != "" || vault.SubjectEntityIDs != nil ||
+		auth.AuthMount != "" || auth.ServerSPKISHA256 != "" || auth.Metadata.EntityID != "" || auth.ProfileRead.EntityID != "" ||
+		vault.MetadataTokenFile != "" || vault.ProfileReadTokenFile != "" {
+		return errors.New("use one OpenBao projection identity source with separate certificate credentials")
+	}
+	raw, err := readMaterial(vault.OpenBaoReadbackFile, maxConfigSize, false)
+	if err != nil {
+		return errors.New("could not read the trusted OpenBao projection profile")
+	}
+	var readback openBaoProjectionReadback
+	if err := decodeStrictJSON(raw, &readback, "OpenBao projection profile"); err != nil {
+		return err
+	}
+	digest := vaultkv.OpenBaoProfileDigest(c.projectionConfig().Endpoint, jwt.AuthMount, jwt.Role, jwt.RevisionDigest)
+	serverPin, pinErr := ownerFingerprint(readback.ServerSPKISHA256)
+	if readback.Version != 1 || readback.InstallationID != c.InstallationID ||
+		digest == "" || digest != vault.ProfileDigest || readback.ProfileDigest != digest ||
+		readback.AuthMount != openBaoProjectionReadbackMount || jwt.AuthMount == readback.AuthMount ||
+		!openBaoProjectionJWTAccessor.MatchString(readback.JWTMountAccessor) || pinErr != nil || serverPin == ([sha256.Size]byte{}) {
+		return errors.New("OpenBao projection profile does not match the installed identity and JWT revision")
+	}
+
+	ids := make(map[string]bool)
+	entities, aliases, err := readback.subjectIdentities(vault.OpenBaoReadbackSubjects, ids)
+	if err != nil {
+		return err
+	}
+	if err := readback.validateWorkloads(ids); err != nil {
+		return err
+	}
+	mode := "reconcile"
+	if c.Proof != nil {
+		mode = "proof"
+	}
+	workload := readback.Workloads[mode]
+	if auth.Metadata.Role != workload.Metadata.Role || auth.Metadata.Policy != workload.Metadata.Policy ||
+		auth.ProfileRead.Role != workload.ProfileRead.Role || auth.ProfileRead.Policy != workload.ProfileRead.Policy {
+		return errors.New("OpenBao projection profile has different certificate roles for this owner")
+	}
+	// All scope checks have passed. Keep the material paths from the trusted base
+	// configuration and the identities and certificate hashes from its receipt.
+	vault.SubjectEntityIDs, vault.subjectAliasIDs = entities, aliases
+	jwt.MountAccessor = readback.JWTMountAccessor
+	auth.AuthMount, auth.ServerSPKISHA256 = readback.AuthMount, readback.ServerSPKISHA256
+	auth.Metadata.EntityID, auth.Metadata.certificatePEMSHA256 = workload.Metadata.EntityID, workload.Metadata.CertificatePEMSHA256
+	auth.ProfileRead.EntityID, auth.ProfileRead.certificatePEMSHA256 = workload.ProfileRead.EntityID, workload.ProfileRead.CertificatePEMSHA256
+	return nil
+}
+
+func (r openBaoProjectionReadback) subjectIdentities(expected []string, ids map[string]bool) (map[string]string, map[string]string, error) {
+	if len(expected) == 0 || len(r.Subjects) != len(expected) {
+		return nil, nil, errors.New("OpenBao projection profile requires the exact declared subject inventory")
+	}
+	entities := make(map[string]string, len(expected))
+	aliases := make(map[string]string, len(expected))
+	subs := make(map[string]bool, len(expected))
+	for _, subject := range expected {
+		binding, found := r.Subjects[subject]
+		_, sub, _ := strings.Cut(subject, ":")
+		policy := vaultprojection.PolicyName(vaultprojection.ProjectionKey{
+			InstallationID: r.InstallationID, ProfileDigest: r.ProfileDigest, SubjectID: subject,
+		})
+		if !found || policy == "" || binding.Policy != policy || binding.JWTSub != sub || subs[sub] ||
+			!claimOpenBaoReadbackID(ids, binding.EntityID) || !claimOpenBaoReadbackID(ids, binding.AliasID) {
+			return nil, nil, errors.New("OpenBao projection profile has an invalid subject, policy or identity binding")
+		}
+		entities[subject], aliases[subject], subs[sub] = binding.EntityID, binding.AliasID, true
+	}
+	return entities, aliases, nil
+}
+
+func (r openBaoProjectionReadback) validateWorkloads(ids map[string]bool) error {
+	if len(r.Workloads) != 2 {
+		return errors.New("OpenBao projection profile requires proof and reconcile certificate roles")
+	}
+	fingerprints := make(map[string]bool, 4)
+	for _, mode := range []string{"proof", "reconcile"} {
+		workload := r.Workloads[mode]
+		for i, role := range []openBaoProjectionReadbackRole{workload.Metadata, workload.ProfileRead} {
+			purpose := [...]string{"metadata", "profile"}[i]
+			expected := "iori-projection-" + mode + "-" + purpose
+			pin, err := ownerFingerprint(role.CertificatePEMSHA256)
+			if role.Role != expected || role.Policy != expected || err != nil || pin == ([sha256.Size]byte{}) ||
+				fingerprints[role.CertificatePEMSHA256] || !claimOpenBaoReadbackID(ids, role.EntityID) {
+				return errors.New("OpenBao projection profile requires four distinct pinned certificate roles")
+			}
+			fingerprints[role.CertificatePEMSHA256] = true
+		}
+	}
+	return nil
+}
+
+func claimOpenBaoReadbackID(ids map[string]bool, id string) bool {
+	if ids[id] || id == "00000000-0000-0000-0000-000000000000" || !openBaoProjectionReadbackUUID.MatchString(id) {
+		return false
+	}
+	ids[id] = true
+	return true
+}

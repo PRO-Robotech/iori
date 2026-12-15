@@ -39,18 +39,21 @@ type vaultProjectionOwnerConfig struct {
 }
 
 type projectionOwnerVault struct {
-	Origin                 string                             `json:"origin"`
-	Namespace              string                             `json:"namespace"`
-	KVMount                string                             `json:"kvMount"`
-	DatabaseKVMounts       []string                           `json:"databaseKvMounts,omitempty"`
-	CAFile                 string                             `json:"caFile"`
-	MetadataTokenFile      string                             `json:"metadataTokenFile"`
-	ProfileReadTokenFile   string                             `json:"profileReadTokenFile"`
-	ProfileDigest          string                             `json:"profileDigest"`
-	Profile                vaultprojection.VaultOAuthProfile  `json:"profile"`
-	OpenBao                *vaultprojection.OpenBaoJWTProfile `json:"openBao,omitempty"`
-	OpenBaoCertificateAuth *openBaoProjectionCertificateAuth  `json:"openBaoCertificateAuth,omitempty"`
-	SubjectEntityIDs       map[string]string                  `json:"subjectEntityIds"`
+	Origin                  string                             `json:"origin"`
+	Namespace               string                             `json:"namespace"`
+	KVMount                 string                             `json:"kvMount"`
+	DatabaseKVMounts        []string                           `json:"databaseKvMounts,omitempty"`
+	CAFile                  string                             `json:"caFile"`
+	MetadataTokenFile       string                             `json:"metadataTokenFile"`
+	ProfileReadTokenFile    string                             `json:"profileReadTokenFile"`
+	ProfileDigest           string                             `json:"profileDigest"`
+	Profile                 vaultprojection.VaultOAuthProfile  `json:"profile"`
+	OpenBao                 *vaultprojection.OpenBaoJWTProfile `json:"openBao,omitempty"`
+	OpenBaoCertificateAuth  *openBaoProjectionCertificateAuth  `json:"openBaoCertificateAuth,omitempty"`
+	OpenBaoReadbackFile     string                             `json:"openBaoReadbackFile,omitempty"`
+	OpenBaoReadbackSubjects []string                           `json:"openBaoReadbackSubjects,omitempty"`
+	SubjectEntityIDs        map[string]string                  `json:"subjectEntityIds"`
+	subjectAliasIDs         map[string]string
 }
 
 type projectionOwnerProof struct {
@@ -332,6 +335,9 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	if cfg.Version != 1 || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > 3*time.Second {
 		return cfg, errors.New("Vault projection owner requires version 1 and a timeout up to 3s")
 	}
+	if err := cfg.loadOpenBaoReadback(); err != nil {
+		return cfg, err
+	}
 	return cfg, nil
 }
 
@@ -449,7 +455,7 @@ func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadata
 	config := vaultprojection.VaultMetadataConfig{
 		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
 		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
-		SubjectEntityIDs: c.Vault.SubjectEntityIDs,
+		SubjectEntityIDs: c.Vault.SubjectEntityIDs, SubjectAliasIDs: c.Vault.subjectAliasIDs,
 	}
 	if c.Vault.OpenBaoCertificateAuth != nil {
 		config.CertificateAuth, err = c.loadOpenBaoProjectionCertificateAuth()

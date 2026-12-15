@@ -183,6 +183,9 @@ func (c *VaultMetadataClient) verifyOpenBaoAlias(ctx context.Context, entity vau
 		(listed.NamespaceID != "" && listed.NamespaceID != p.NamespaceID) {
 		return errVaultMetadataDrift
 	}
+	if expected := c.subjectAliasIDs[externalID]; expected != "" && listed.ID != expected {
+		return errVaultMetadataDrift
+	}
 	found, err := c.readData(ctx, "/v1/identity/entity-alias/id/"+listed.ID, vaultMetadataAccess, &alias)
 	if err != nil {
 		return err

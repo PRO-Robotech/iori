@@ -56,6 +56,35 @@ func TestOpenBaoReadsInstalledRoleAndExactAlias(t *testing.T) {
 	}
 }
 
+func TestOpenBaoReadbackPinsTheLiveAliasID(t *testing.T) {
+	const subject = "user:alice"
+	for _, tc := range []struct {
+		name, installedAlias string
+		wantFound            bool
+	}{
+		{"same alias", metadataFixtureAliasID, true},
+		{"replaced alias", "10000000-0000-4000-8000-000000000099", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, _ := openBaoMetadataFixture(t, "", subject, nil)
+			cfg.SubjectAliasIDs = map[string]string{subject: tc.installedAlias}
+			client, err := NewVaultMetadataClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Close)
+			_, found, err := client.ReadSubject(t.Context(), subject)
+			if tc.wantFound {
+				if err != nil || !found {
+					t.Fatalf("expected installed alias, got found=%v, err=%v", found, err)
+				}
+			} else if found || !errors.Is(err, errVaultMetadataDrift) {
+				t.Fatalf("the alias differs from the pinned one, got found=%v, err=%v", found, err)
+			}
+		})
+	}
+}
+
 func TestOpenBaoRejectsNativeProfileAndIdentityDrift(t *testing.T) {
 	for _, tc := range []struct {
 		name, path, section, field string
