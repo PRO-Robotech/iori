@@ -52,6 +52,8 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 В `IORI_BUNDLE` укажите абсолютный путь к проверенному пакету Iori с каталогом `contracts`. Укажите `KANAME_CATALOG` и `KANAME_INSTALLATION` на `contracts/kaname-catalog.iam.yaml` и `contracts/kaname-installation.iam.yaml`. При установке из исходного Git-дерева той же ревизии их пути — `deploy/kaname/iori.iam.yaml` и `deploy/kaname/iori-installation.iam.yaml`.
 
+Передайте `ENROLLMENT_VALUES` и `VAULT_ENROLLMENT_VALUES` с отдельными именами клиентов, именами Secret и HTTPS origin порталов. В `ENROLLMENT_PKI` и `VAULT_ENROLLMENT_PKI` укажите файлы краткоживущих листов регистрации для этих релизов. [Регистрация OAuth-клиентов](helm/kaname-portal-enrollment/README.md)
+
 Для синтетической регистрации в Kind установите `kaname-mailbox` первым релизом в `prt-kaname` и укажите его SMTP endpoint в values Kaname. Для площадки с рабочей доставкой писем укажите её штатный релей. [Тестовый SMTPS и команды приёмки](helm/kaname-test-mailbox/README.md)
 
 Для браузерного входа передайте в Kaname отдельный установочный `KANAME_LOGIN_EDGE_VALUES` из [профиля входа](helm/kaname-auth-edge/README.md). Он выделяет CA полосы входа. Фиксированный профиль Kind сохраняет `https://kaname.prt-kaname.svc.cluster.local:9096` как OAuth issuer. Браузер обращается с этим именем к локально проброшенному порту Envoy. Внутренние клиенты достигают нативного issuer через штатный DNS кластера. Для иной площадки закрепите одну внешнюю HTTPS-строку issuer в Kaname и OpenBao. Нативный порт Kaname обслуживает OAuth, а страницы регистрации и входа публикует `kaname-auth-edge`.
@@ -70,12 +72,13 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
   --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql" \
   --set-file "postgresql.vaultProjectionJournalSQL=$IORI_BUNDLE/contracts/vault-projection-journal.sql"
 
-helm install kaname "$prereq/helm/kaname-installation-0.1.1.tgz" \
+helm install kaname "$prereq/helm/kaname-installation-0.1.2.tgz" \
   -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
   -f "$KANAME_VALUES" -f "$KANAME_LOGIN_EDGE_VALUES" \
   --set-literal "kaname.authn.clientToken.allowedAudiences=$KANAME_CLIENT_TOKEN_AUDIENCES" \
   --set-string kaname.authn.clientToken.tokenTtl=15m \
   --set-string "kaname.env.KANAME_INTERACTIVE_CLIENT_AUDIENCE=$IORI_PUBLIC_OAUTH_AUDIENCE" \
+  --set-string 'kaname.authn.interactiveClient.allowedAudiences[0]=https://openbao.prt-openbao.svc.cluster.local:8200' \
   --set-file "publication.manifests.iori\.iam\.yaml=$KANAME_CATALOG" \
   --set-file "publication.manifests.iori-installation\.iam\.yaml=$KANAME_INSTALLATION"
 
@@ -97,6 +100,16 @@ helm install iori-portal-enrollment "$prereq/helm/kaname-portal-enrollment" \
   --set-file "materialFiles.edge\.crt=$ENROLLMENT_PKI/edge.crt" \
   --set-file "materialFiles.edge\.key=$ENROLLMENT_PKI/edge.key"
 
+helm install iori-vault-portal-enrollment "$prereq/helm/kaname-portal-enrollment" \
+  -n prt-iori --create-namespace --wait=watcher --wait-for-jobs -f "$VAULT_ENROLLMENT_VALUES" \
+  --set kaname.selectAudience=true \
+  --set-string kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200 \
+  --set-file "materialFiles.kaname-ca\.pem=$VAULT_ENROLLMENT_PKI/kaname-ca.pem" \
+  --set-file "materialFiles.mint\.crt=$VAULT_ENROLLMENT_PKI/mint.crt" \
+  --set-file "materialFiles.mint\.key=$VAULT_ENROLLMENT_PKI/mint.key" \
+  --set-file "materialFiles.edge\.crt=$VAULT_ENROLLMENT_PKI/edge.crt" \
+  --set-file "materialFiles.edge\.key=$VAULT_ENROLLMENT_PKI/edge.key"
+
 helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure
 
@@ -108,7 +121,7 @@ helm install iori-wal-genesis "$prereq/../../iori" -n prt-iori --create-namespac
   --set-string "walAdmission.genesis.nodeName=$IORI_KIND_NODE"
 ```
 
-Архив `kaname-installation-0.1.1.tgz` собран из закреплённого дерева Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51`. Его SHA-256 `480b5c208b9726a2d37c49ffdc7e71f210853377b124ee15859165aa89fd3473`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`.
+Архив `kaname-installation-0.1.2.tgz` собран из закреплённого дерева Kaname `30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439`. Его SHA-256 `0700e3b901888cec4402e0c869a672ce7dd54e432b827947e7bf5f87d95feec7`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`.
 
 Установите Iori в `prt-iori` по его чарту. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 

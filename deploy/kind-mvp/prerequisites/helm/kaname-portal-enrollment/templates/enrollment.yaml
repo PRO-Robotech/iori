@@ -1,3 +1,85 @@
+{{- define "iori.portalEnrollmentAudience" -}}
+{{- $namespace := .namespace -}}
+{{- $config := lookup "v1" "ConfigMap" $namespace "kaname-config" -}}
+{{- range list (dict "object" .deployment "kind" "Deployment" "name" "kaname" "version" "apps/v1")
+              (dict "object" $config "kind" "ConfigMap" "name" "kaname-config" "version" "v1") -}}
+  {{- $meta := .object.metadata | default dict -}}
+  {{- $annotations := $meta.annotations | default dict -}}
+  {{- $labels := $meta.labels | default dict -}}
+  {{- if not (and .object (eq .object.apiVersion .version) (eq .object.kind .kind)
+                  (eq $meta.name .name) (eq $meta.namespace $namespace) (not $meta.deletionTimestamp)
+                  (eq (get $annotations "meta.helm.sh/release-name") "kaname")
+                  (eq (get $annotations "meta.helm.sh/release-namespace") $namespace)
+                  (eq (get $labels "app.kubernetes.io/managed-by") "Helm")) -}}
+    {{- fail "explicit portal audience selection requires the active Helm-owned Kaname Deployment and ConfigMap" -}}
+  {{- end -}}
+{{- end -}}
+{{- $pod := .deployment.spec.template.spec -}}
+{{- $configPath := "/etc/kaname/config.yaml" -}}
+{{- $runtimePaths := list -}}
+{{- $mounts := list -}}
+{{- $containerCount := 0 -}}
+{{- range $container := $pod.containers -}}
+  {{- if eq $container.name "kaname" -}}
+    {{- $containerCount = add1 $containerCount -}}
+    {{- if $container.envFrom -}}
+      {{- fail "explicit portal audience selection requires Kaname configuration without envFrom overrides" -}}
+    {{- end -}}
+    {{- range $env := $container.env -}}
+      {{- if eq $env.name "KANAME_CONFIG_PATH" -}}
+        {{- $runtimePaths = append $runtimePaths $env.value -}}
+      {{- else if eq $env.name "KANAME_AUTHN__INTERACTIVE_CLIENT__ALLOWED_AUDIENCES" -}}
+        {{- fail "explicit portal audience selection requires Kaname's allowlist from config.yaml" -}}
+      {{- end -}}
+    {{- end -}}
+    {{- range $mount := $container.volumeMounts -}}
+      {{- $path := clean $mount.mountPath -}}
+      {{- if or (eq $path $configPath) (hasPrefix (printf "%s/" $path) $configPath) -}}
+        {{- $mounts = append $mounts $mount -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $volume := dict -}}
+{{- range $entry := $pod.volumes -}}
+  {{- if eq $entry.name "config" -}}
+    {{- $volume = $entry.configMap | default dict -}}
+  {{- end -}}
+{{- end -}}
+{{- $mount := first $mounts | default dict -}}
+{{- if not (and (eq $containerCount 1) (deepEqual $runtimePaths (list $configPath))
+                (eq (len $mounts) 1) (eq $mount.name "config") (eq $mount.mountPath "/etc/kaname")
+                $mount.readOnly (not $mount.subPath) (not $mount.subPathExpr)
+                (eq $volume.name "kaname-config") (not $volume.optional) (not $volume.items)) -}}
+  {{- fail "explicit portal audience selection requires the ready Kaname container to mount kaname-config at its config.yaml path" -}}
+{{- end -}}
+{{- $source := get ($config.data | default dict) "config.yaml" -}}
+{{- if not (and (kindIs "string" $source) $source) -}}
+  {{- fail "explicit portal audience selection requires Kaname config.yaml" -}}
+{{- end -}}
+{{- $authn := get (fromYaml $source) "authn" -}}
+{{- if not (kindIs "map" $authn) -}}
+  {{- fail "explicit portal audience selection requires a valid authn section in Kaname config.yaml" -}}
+{{- end -}}
+{{- $interactive := get $authn "interactive-client" -}}
+{{- if not (kindIs "map" $interactive) -}}
+  {{- fail "explicit portal audience selection requires Kaname authn.interactive-client.allowed-audiences" -}}
+{{- end -}}
+{{- $allowlist := get $interactive "allowed-audiences" -}}
+{{- if not (and (kindIs "slice" $allowlist) $allowlist) -}}
+  {{- fail "explicit portal audience selection requires a nonempty Kaname allowed-audiences list" -}}
+{{- end -}}
+{{- $audiences := dict -}}
+{{- range $audience := $allowlist -}}
+  {{- if not (and (kindIs "string" $audience) $audience (not (regexMatch `[\p{Z}\p{Cc}]` $audience)) (not (hasKey $audiences $audience))) -}}
+    {{- fail "Kaname allowed-audiences must contain unique audiences without whitespace or control characters" -}}
+  {{- end -}}
+  {{- $_ := set $audiences $audience true -}}
+{{- end -}}
+{{- if not (hasKey $audiences .audience) -}}
+  {{- fail "requested portal audience is absent from Kaname authn.interactive-client.allowed-audiences" -}}
+{{- end -}}
+{{- end -}}
 {{- $v := .Values -}}
 {{- $name := .Release.Name -}}
 {{- $ns := .Release.Namespace -}}
@@ -33,7 +115,13 @@
     {{- fail "portal enrollment requires exact Kaname audiences" -}}
   {{- end -}}
 {{- end -}}
+{{- if not (kindIs "bool" $v.kaname.selectAudience) -}}
+  {{- fail "kaname.selectAudience must be a boolean" -}}
+{{- end -}}
 {{- $kaname := lookup "apps/v1" "Deployment" $v.kaname.namespace "kaname" -}}
+{{- if and $v.kaname.selectAudience (not $kaname) -}}
+  {{- fail "explicit portal audience selection requires server lookup of the active Kaname Deployment" -}}
+{{- end -}}
 {{- if $kaname -}}
   {{- $interactiveAudiences := list -}}
   {{- $bootstrapAudiences := list -}}
@@ -50,7 +138,7 @@
     {{- end -}}
   {{- end -}}
   {{- $desiredReplicas := int $kaname.spec.replicas -}}
-  {{- if not (and (eq (len $interactiveAudiences) 1) (has $v.kaname.audience $interactiveAudiences)
+  {{- if not (and (or $v.kaname.selectAudience (and (eq (len $interactiveAudiences) 1) (has $v.kaname.audience $interactiveAudiences)))
                   (eq (len $bootstrapAudiences) 1) (has $v.kaname.bootstrapAudience $bootstrapAudiences)
                   (eq (toString $kaname.status.observedGeneration) (toString $kaname.metadata.generation))
                   (gt $desiredReplicas 0)
@@ -58,7 +146,10 @@
                   (eq (int $kaname.status.updatedReplicas) $desiredReplicas)
                   (eq (int $kaname.status.readyReplicas) $desiredReplicas)
                   (eq (int $kaname.status.availableReplicas) $desiredReplicas)) -}}
-    {{- fail "the active Kaname Deployment must expose the expected interactive and bootstrap audiences" -}}
+    {{- fail "the active Kaname Deployment must be ready and expose the expected audiences for the enrollment mode" -}}
+  {{- end -}}
+  {{- if $v.kaname.selectAudience -}}
+    {{- include "iori.portalEnrollmentAudience" (dict "deployment" $kaname "namespace" $v.kaname.namespace "audience" $v.kaname.audience) -}}
   {{- end -}}
 {{- end -}}
 {{- if not (and (kindIs "string" $v.kaname.trustDomain) (regexMatch (printf "^%s$" $hostname) $v.kaname.trustDomain)) -}}
@@ -135,6 +226,9 @@ data:
        "identityCaFile" (printf "%s/kaname-ca.pem" $path) "mint" $peers.mint "edge" $peers.edge
        "kubernetes" (dict "origin" (printf "https://%s" $v.kubernetes.apiServerIP) "caFile" (printf "%s/ca.crt" $kubePath)
        "tokenFile" (printf "%s/token" $kubePath) "namespace" $ns "secret" $v.secretName) }}
+    {{- if $v.kaname.selectAudience }}
+      {{- $_ := set $config "selectAudience" true }}
+    {{- end }}
     {{ $config | mustToJson }}
 ---
 apiVersion: v1

@@ -65,6 +65,7 @@ type InteractiveClientConfig struct {
 	IdentityTLS       *tls.Config
 	Issuer            string
 	BootstrapAudience string
+	SelectAudience    bool
 }
 
 // InteractiveClientSpec binds one named confidential portal client to its exact
@@ -94,6 +95,7 @@ type InteractiveClientProvisioner struct {
 	identityURL       string
 	issuer            string
 	bootstrapAudience string
+	selectAudience    bool
 }
 
 // OpenInteractiveClient validates trusted installation inputs without dialing.
@@ -144,7 +146,7 @@ func OpenInteractiveClient(config InteractiveClientConfig) (*InteractiveClientPr
 	}
 	return &InteractiveClientProvisioner{
 		mint: mint, edge: edge, identity: httpClient, identityURL: config.IdentityURL,
-		issuer: config.Issuer, bootstrapAudience: config.BootstrapAudience,
+		issuer: config.Issuer, bootstrapAudience: config.BootstrapAudience, selectAudience: config.SelectAudience,
 	}, nil
 }
 
@@ -167,10 +169,14 @@ func (c *InteractiveClientProvisioner) Create(ctx context.Context, spec Interact
 		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, err)
 	}
 	defer finish()
-	requestCtx, cancel := context.WithTimeout(actor, interactiveCreateTimeout)
-	op, err := iamv1.NewInternalInteractiveClientServiceClient(c.edge).Create(requestCtx, &iamv1.CreateInteractiveClientRequest{
+	request := &iamv1.CreateInteractiveClientRequest{
 		Name: spec.Name, RedirectUris: []string{spec.RedirectURI}, Labels: spec.Labels,
-	})
+	}
+	if c.selectAudience {
+		request.Audience = &spec.Audience
+	}
+	requestCtx, cancel := context.WithTimeout(actor, interactiveCreateTimeout)
+	op, err := iamv1.NewInternalInteractiveClientServiceClient(c.edge).Create(requestCtx, request)
 	cancel()
 	if status.Code(err) == codes.AlreadyExists {
 		return InteractiveClientCredentials{}, ErrInteractiveClientExists

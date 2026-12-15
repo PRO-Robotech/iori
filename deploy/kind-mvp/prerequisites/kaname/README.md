@@ -1,6 +1,6 @@
 # Kaname в `prt-kaname`
 
-Установка использует standalone-чарт Kaname из `ee086fc06352939e1e9a13771b0b98f1c66ccd51` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, стандартные Deployment и Services Kaname, а также одноразовый Job публикации. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+Установка использует standalone-чарт Kaname из `30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, стандартные Deployment и Services Kaname, а также одноразовый Job публикации. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
 
 ## Артефакт чарта
 
@@ -28,7 +28,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.1.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.2.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --wait-for-jobs --timeout=12m \
   -f "$private_kaname_values" \

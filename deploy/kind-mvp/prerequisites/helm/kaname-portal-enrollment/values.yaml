@@ -11,6 +11,7 @@ kaname:
   trustDomain: kaname.local
   issuer: https://kaname.prt-kaname.svc.cluster.local:9096
   audience: https://iori-api.prt-iori.svc.cluster.local
+  selectAudience: false
   bootstrapAudience: https://kaname.prt-kaname.svc.cluster.local:9096
 
 kubernetes:

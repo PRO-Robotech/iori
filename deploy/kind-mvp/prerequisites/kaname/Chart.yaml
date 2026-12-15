@@ -1,11 +1,11 @@
 apiVersion: v2
 name: kaname-installation
-version: 0.1.1
-appVersion: ee086fc06352939e1e9a13771b0b98f1c66ccd51
+version: 0.1.2
+appVersion: 30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439
 description: Kaname standalone installation with CloudNativePG
 type: application
 annotations:
-  kaname.cloud/upstream-chart-tree: e654caf7765cede64fdab1a40eb1fbf32ed4ef7e
+  kaname.cloud/upstream-chart-tree: 5820319331525ca8361bffdcb8c34f2734a49cfb
 dependencies:
   - name: kaname
     version: 0.1.0

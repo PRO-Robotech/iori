@@ -47,14 +47,18 @@ var testEnrollmentSecret = base64.RawURLEncoding.EncodeToString(make([]byte, 32)
 
 func TestInteractiveClientEnrollment(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		mode         string
-		want         error
-		confirmation int32
-		creates      int32
-		reads        int32
+		name           string
+		mode           string
+		selectAudience bool
+		want           error
+		confirmation   int32
+		creates        int32
+		reads          int32
 	}{
 		{name: "mint confirm create verify", confirmation: 2, creates: 1, reads: 2},
+		{name: "select an explicit audience", selectAudience: true, confirmation: 2, creates: 1, reads: 2},
+		{name: "selected audience changed before get", mode: "audience drift", selectAudience: true,
+			want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1, reads: 1},
 		{name: "wrong signed audience", mode: "audience", want: errBootstrapIdentity},
 		{name: "different authenticated actor", mode: "actor", want: errBootstrapIdentity, confirmation: 1},
 		{name: "authenticated without administrative relation", mode: "no admin", want: errBootstrapIdentity, confirmation: 1},
@@ -65,7 +69,7 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 		{name: "client changed before get", mode: "drift", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1, reads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config, wire := newInteractiveClientFixture(t, tc.mode)
+			config, wire := newInteractiveClientFixture(t, tc.mode, tc.selectAudience)
 			client, err := OpenInteractiveClient(config)
 			if err != nil {
 				t.Fatal(err)
@@ -113,7 +117,7 @@ func TestInteractiveClientEnrollmentRejectsUntrustedConfiguration(t *testing.T) 
 		{name: "insecure identity TLS", change: func(c *InteractiveClientConfig) { c.IdentityTLS.InsecureSkipVerify = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config, _ := newInteractiveClientFixture(t, "")
+			config, _ := newInteractiveClientFixture(t, "", false)
 			tc.change(&config)
 			client, err := OpenInteractiveClient(config)
 			if err == nil || client != nil {
@@ -130,10 +134,11 @@ type interactiveClientFixture struct {
 	spec                          InteractiveClientSpec
 	issued                        *iamv1.MintBootstrapTokenResponse
 	mode                          string
+	selectedAudience              string
 	confirmations, creates, reads atomic.Int32
 }
 
-func newInteractiveClientFixture(t *testing.T, mode string) (InteractiveClientConfig, *interactiveClientFixture) {
+func newInteractiveClientFixture(t *testing.T, mode string, selectAudience bool) (InteractiveClientConfig, *interactiveClientFixture) {
 	t.Helper()
 	now := time.Now().Truncate(time.Second)
 	ca := newTestCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
@@ -164,6 +169,10 @@ func newInteractiveClientFixture(t *testing.T, mode string) (InteractiveClientCo
 		spec:   InteractiveClientSpec{Name: "iori-portal-test", RedirectURI: "https://portal.test/cli/v1/oauth/callback", Audience: testEnrollmentAudience, Labels: map[string]string{"iori-attempt": "test-attempt"}},
 		issued: testBootstrapToken(t, now, audience),
 	}
+	if selectAudience {
+		fixture.selectedAudience = "https://second-audience.test"
+		fixture.spec.Audience = fixture.selectedAudience
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +190,8 @@ func newInteractiveClientFixture(t *testing.T, mode string) (InteractiveClientCo
 		return Peer{Address: listener.Addr().String(), PeerURI: testEnrollmentPrefix + "kacho-kaname",
 			TLS: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{client}}}
 	}
-	return InteractiveClientConfig{Mint: peer(seeder), Edge: peer(edge), EdgeNamespace: "prt-iori", IdentityURL: identity.URL + bootstrapIdentityPath,
+	return InteractiveClientConfig{
+		SelectAudience: selectAudience, Mint: peer(seeder), Edge: peer(edge), EdgeNamespace: "prt-iori", IdentityURL: identity.URL + bootstrapIdentityPath,
 		IdentityTLS: &tls.Config{RootCAs: roots}, Issuer: testEnrollmentIssuer, BootstrapAudience: testEnrollmentIssuer}, fixture
 }
 
@@ -235,6 +245,9 @@ func (f *interactiveClientFixture) Create(ctx context.Context, req *iamv1.Create
 		len(req.GetPostLogoutRedirectUris()) != 0 || !maps.Equal(req.GetLabels(), f.spec.Labels) {
 		f.Error("native create changed the enrollment profile")
 	}
+	if (req.Audience != nil) != (f.selectedAudience != "") || req.GetAudience() != f.selectedAudience {
+		f.Error("native create did not preserve the configured audience selection mode")
+	}
 	if f.mode == "exists" {
 		return nil, status.Error(codes.AlreadyExists, redactEnrollmentError)
 	}
@@ -261,6 +274,9 @@ func (f *interactiveClientFixture) Get(ctx context.Context, req *iamv1.GetIntera
 	client := f.client()
 	if f.mode == "drift" {
 		client.Labels = map[string]string{"iori-attempt": "other-attempt"}
+	}
+	if f.mode == "audience drift" {
+		client.Audiences = []string{testEnrollmentAudience}
 	}
 	return client, nil
 }

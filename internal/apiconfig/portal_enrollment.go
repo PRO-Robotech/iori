@@ -20,6 +20,7 @@ type portalEnrollmentConfig struct {
 	PortalOrigin      string           `json:"portalOrigin"`
 	Issuer            string           `json:"issuer"`
 	Audience          string           `json:"audience"`
+	SelectAudience    bool             `json:"selectAudience,omitempty"`
 	BootstrapAudience string           `json:"bootstrapAudience"`
 	IdentityURL       string           `json:"identityUrl"`
 	IdentityCAFile    string           `json:"identityCaFile"`
@@ -72,7 +73,7 @@ func EnrollPortalClient(ctx context.Context, path string) error {
 	registrar, err := kanameauthority.OpenInteractiveClient(kanameauthority.InteractiveClientConfig{
 		Mint: mint, Edge: edge, EdgeNamespace: cfg.Kubernetes.Namespace,
 		IdentityURL: cfg.IdentityURL, Issuer: cfg.Issuer, BootstrapAudience: cfg.BootstrapAudience,
-		IdentityTLS: &tls.Config{RootCAs: identityRoots, MinVersion: tls.VersionTLS12},
+		IdentityTLS: &tls.Config{RootCAs: identityRoots, MinVersion: tls.VersionTLS12}, SelectAudience: cfg.SelectAudience,
 	})
 	if err != nil {
 		return errors.New("cannot open the configured Kaname enrollment peers")
