@@ -1,0 +1,85 @@
+# Браузерный вход Kaname через Envoy
+
+Чарт размещает формы регистрации, подтверждения почты и входа на том же HTTPS origin, что и OAuth Kaname. Envoy Gateway обслуживает HTTPS, статические формы и точные маршруты. Учётную запись, сессию, проверку почты и OAuth-токены создаёт Kaname. Установочный профиль закрепляет Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51` и Envoy Gateway v1.10.1 с включённым `Backend`. [Контракт Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/docs/content/api/auth-lane.mdx#L147-L171) · [Backend Envoy](https://gateway.envoyproxy.io/v1.10/tasks/traffic/backend/) · [Статические ответы Envoy](https://gateway.envoyproxy.io/v1.10/tasks/traffic/direct-response/)
+
+## Профиль доверия
+
+Чарт создаёт эти три ресурса в `prt-kaname` из явно переданных файлов:
+
+- `publicTLSSecret` содержит серверную цепочку и ключ с SAN публичного `hostname`.
+- `kanameServerCAConfigMap` содержит ключ `ca.crt` с корнем обоих серверных endpoint Kaname. Envoy сверяет имена `kaname-internal.prt-kaname.svc.cluster.local` и `kaname.prt-kaname.svc.cluster.local`.
+- `loginClientTLSSecret` содержит клиентский ключ и лист `clientAuth` с URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway` для штатного trust domain Kaname. Выпустите его от отдельного корня только для полосы входа. Закрепите этот корень в публичных материалах Kaname и в перечне issuer модульной личности.
+
+Эта принадлежность края также распознаётся на привилегированном gRPC-слушателе. Его пул клиентских CA, остальные внутренние пулы и пулы выдачи должны исключать корень листа входа. В имеющемся standalone-пакете `tls.client.caCertificate` монтируется как `/etc/kaname/tls/client/ca.crt`. Его можно использовать для **отдельного публичного корня полосы входа**, а CA исходящего gRPC-вызова REST-фронта задать явной ссылкой на исходный внутренний корень:
+
+```yaml
+kaname:
+  authn:
+    login:
+      cookieDomain: none
+    clientIssuers:
+      - internal=/etc/kaname/tls/server/ca.crt
+      - login-edge=/etc/kaname/tls/client/ca.crt
+    moduleIdentities:
+      - prt-kaname/kacho-api-gateway=edge@login-edge
+      - prt-kaname/kacho-kaname=edge@internal
+    tokenSigning:
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+  env:
+    KANAME_LOGINLANE_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_REST_UPSTREAM_MTLS_CAFILES: /etc/kaname/tls/server/ca.crt
+  inviteMail:
+    caBundleFile: /etc/kaname/tls/server/ca.crt
+```
+
+Сохраните существующие необходимые записи `moduleIdentities`, корни и значения окружения. В данном профиле `tls.client.certificate` и `tls.client.privateKey` продолжают задавать штатный исходящий лист самой службы. Файлу `tls.client.caCertificate` соответствует только новый публичный корень входа. Проверьте на закреплённой ревизии, что лист Envoy проходит к `:9100` и отвергается на `:9091`, `:9099` и `:9096` при его явном предъявлении. В обычном соединении к `:9096` Envoy проверяет только серверную сторону. [Проверка issuer](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/internal/moduleidentity/moduleidentity.go#L350-L387) · [TLS-профили Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/deploy/values.prod.yaml#L656-L691)
+
+## Установка на Kind
+
+Для одного Kind используйте текущий issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Внутри кластера это имя штатного Service Kaname для портала и OpenBao. На машине браузера только это имя через локальную DNS-настройку ведёт в туннель Envoy. Имя Envoy Service в namespace контроллера `prt-envoy` закрепляет `EnvoyProxy`; это имя релиза с суффиксом `-envoy`. Сохраните один HTTPS origin при подготовке OpenBao, установке Kaname и выпуске настроек портала. Для текущего штатного профиля Envoy Gateway специальный переключатель DirectResponse не требуется. [Подготовка OpenBao](../openbao-jwt-bootstrap/README.md) · [Профиль Kaname](../../kaname/README.md) · [Статические ответы Envoy v1.10](https://gateway.envoyproxy.io/v1.10/tasks/traffic/direct-response/)
+
+1. Подготовьте сертификат входа с SAN `kaname.prt-kaname.svc.cluster.local`, отдельную CA входа и подписанный ею лист Envoy. Установите Envoy Gateway и прочие предпосылки. При первом Helm-этапе `openbao-jwt-authority` с `phase=prepare` передайте `kanameIssuer=https://kaname.prt-kaname.svc.cluster.local:9096`. OpenBao использует отдельные внутренние адреса discovery и JWKS; документ discovery формируется Kaname по заданному issuer.
+2. Установите Mailpit и Kaname штатными Helm-релизами. Добавьте YAML выше к значениям Kaname, передайте отдельный корень командой `--set-file "tls.client.caCertificate=$PKI/login-edge-ca.crt"` и сохраните существующие входы TLS, паролей и каталога. Проверьте публикацию Kaname и завершите штатную фазу `configure` OpenBao.
+3. Установите эти маршруты и их материалы одним Helm-релизом. Передайте в `PKI` каталог с закрытыми ключами и публичными сертификатами установки.
+
+```sh
+helm install kaname-auth-edge ./deploy/kind-mvp/prerequisites/helm/kaname-auth-edge \
+  --namespace prt-kaname --wait \
+  --set enabled=true,port=9096 \
+  --set-string hostname=kaname.prt-kaname.svc.cluster.local \
+  --set-string publicTLSSecret=kaname-edge-tls,kanameServerCAConfigMap=kaname-server-ca \
+  --set-string loginClientTLSSecret=kaname-login-edge-client \
+  --set-file "materials.publicTLS.certificate=$PKI/edge.crt" \
+  --set-file "materials.publicTLS.privateKey=$PKI/edge.key" \
+  --set-file "materials.kanameServerCA=$PKI/kaname-ca.crt" \
+  --set-file "materials.loginClientTLS.certificate=$PKI/login-edge.crt" \
+  --set-file "materials.loginClientTLS.privateKey=$PKI/login-edge.key"
+```
+
+`edge.crt` и `edge.key` задают публичный TLS Envoy. `kaname-ca.crt` — исходный корень серверов Kaname. `login-edge.crt` и `login-edge.key` задают клиентский mTLS только к полосе входа. Публичный `login-edge-ca.crt` передаётся Kaname отдельно. Корневые приватные ключи остаются у владельца PKI. Helm хранит переданные приватные значения в материалах релиза; ограничьте доступ к ним и к Secret. При уже установленной и отдельно управляемой PKI допускаются ссылки на готовые ресурсы без `materials`.
+
+Для локального браузера сохраните исходный hostname и порт, направив это единственное имя через изолированную тестовую DNS-настройку на 127.0.0.1. Проверка HTTPS использует CA публичного листа Envoy. Локальный туннель к существующему Service служит только транспортом для проверки.
+
+```sh
+kubectl -n prt-envoy port-forward --address=127.0.0.1 service/kaname-auth-edge-envoy 9096:9096
+```
+
+```sh
+curl --fail --cacert "$PKI/edge-ca.crt" \
+  --resolve kaname.prt-kaname.svc.cluster.local:9096:127.0.0.1 \
+  https://kaname.prt-kaname.svc.cluster.local:9096/.well-known/oauth-authorization-server
+```
+
+Для портала зарегистрируйте штатный confidential-клиент с точным HTTPS callback `/cli/v1/oauth/callback` и согласованной установочной аудиторией `KANAME_INTERACTIVE_CLIENT_AUDIENCE`. Портал в кластере обращается к штатному Service Kaname для обмена кода. [Формирование discovery](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/internal/handler/ceremonyhttp/discovery.go#L53-L94) · [OAuth Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/docs/content/api/oauth-ceremony.mdx#L14-L54) · [Настройка аудитории интерактивного клиента](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/cmd/kaname/wiring.go#L987-L1005)
+
+### Профиль с отдельным DNS-именем issuer
+
+При отдельном HTTPS origin задайте его в `kanameIssuer` при подготовке OpenBao, в `kaname.authn.tokenSigning.issuer` и в профилях портала/Iori. Укажите этот hostname и порт в чарте и выпустите TLS-лист с соответствующим SAN. Порталу и браузеру нужен маршрут к этому имени. В Kind можно выбрать DNS закреплённого Envoy Service `kaname-auth-edge-envoy.prt-envoy.svc.cluster.local` и локально направить только его в туннель. Подключения OpenBao к внутреннему discovery и JWKS продолжают использовать штатные Service Kaname. [Профиль OpenBao](../openbao-jwt-bootstrap/README.md)
+
+Допускайте создание маршрутов и изменение материалов в `prt-kaname` только доверенным операторам. Этот профиль принимает маршруты из одного namespace и использует отдельный Gateway с выключенным access log. Source для полосы входа заменяется физическим адресом TCP-пира Envoy. Применяйте это на прямом входе, сохраняющем адрес клиента. Любой внешний TCP relay или port-forward станет видимым источником для всех запросов через это соединение. Не переносите настройки доверия входящему XFF из другого Gateway. [Подстановка адреса Envoy](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/advanced/substitution_formatter#config-access-log-format-strings) · [Модификатор заголовков](https://gateway.envoyproxy.io/v1.10/tasks/traffic/http-request-headers/)
+
+## Граница входа и проверка
+
+`/registration` и `/verification` работают с формами Kaname и кодом из тестового Mailpit. `/login?returnTo=…` продолжает только к `/iam/v1/authorize` того же origin. Для зарегистрированного фактора форма допускает обычный вход с TOTP. Самостоятельная настройка второго фактора и чтение браузерного `/iam/v1/auth/me` находятся за этой границей. Последний требует отдельного адаптера к приватным `InternalHumanSessionService.Resolve` и отзыву сессий Kaname. Для проверки личности после завершённого OAuth используйте штатный публичный REST Kaname с валидным Bearer нужной аудитории. [Контракт разрешения сессии](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/proto/kaname/cloud/iam/v1/human_session_service.proto#L13-L53)
+
+После установки проверьте принятые Gateway, HTTPRoute и Backend. С доверенным CA проверьте OAuth Discovery на том же origin, регистрацию с уникальным адресом `@kaname-helm.test`, доставку кода, подтверждение и OAuth-возврат за одним идентификатором клиента. Внесите в проверку отказ приватного URI, неверного HTTP-метода, внешнего `returnTo`, повторной авторизации после выхода и поддельного входящего XFF. Цепочка `iori auth login` требует отдельно установленного портала и его клиента Kaname.

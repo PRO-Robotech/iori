@@ -50,5 +50,11 @@ api:
       cpu: "1"
       memory: 512Mi
 
+routeReference:
+  enabled: false
+
+registryOwner:
+  enabled: false
+
 # Optional prepackaged resources for roles without native chart templates.
 components: []

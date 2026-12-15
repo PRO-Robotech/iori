@@ -1,0 +1,149 @@
+{{- $owner := .Values.routeReference | default dict -}}
+{{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
+{{- fail "routeReference.enabled must be a boolean" -}}
+{{- end -}}
+{{- if $owner.enabled -}}
+{{- $name := "iori-route-reference" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $image := required "routeReference.image is required" $owner.image -}}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
+{{- fail "routeReference.image must be pinned by SHA-256 digest" -}}
+{{- end -}}
+{{- $revision := required "routeReference.sourceRevision is required" $owner.sourceRevision -}}
+{{- if not (regexMatch `^[a-f0-9]{40}$` $revision) -}}
+{{- fail "routeReference.sourceRevision must be the full Git revision of its image" -}}
+{{- end -}}
+{{- $caller := $owner.caller | default dict -}}
+{{- if not (and $caller.uri (regexMatch `^[a-f0-9]{64}$` ($caller.spkiSha256 | default ""))) -}}
+{{- fail "routeReference requires the API caller URI and SHA-256 SPKI fingerprint" -}}
+{{- end -}}
+{{- $kaname := $owner.kaname | default dict -}}
+{{- if not (and (eq $kaname.address "kaname-internal.prt-kaname.svc.cluster.local:9091") $kaname.peerUri) -}}
+{{- fail "routeReference requires the installed Kaname internal IAM address and peer URI" -}}
+{{- end -}}
+{{- $kube := include "iori.kubernetesAPI" ($owner.kubernetes | default dict) | fromJson -}}
+{{- $files := $owner.materialFiles | default dict -}}
+{{- $keys := list "tls.crt" "tls.key" "client-ca.crt" "kaname.crt" "kaname.key" "kaname-ca.crt" -}}
+{{- if not (and (kindIs "map" $files) (eq (len $files) (len $keys))) -}}
+{{- fail "routeReference.materialFiles requires the listener and Kaname client materials" -}}
+{{- end -}}
+{{- range $key := $keys -}}
+  {{- if not (and (kindIs "string" (get $files $key)) (not (empty (get $files $key)))) -}}
+    {{- fail (printf "routeReference.materialFiles must provide %s" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $account := required "routeReference.accountId is required" $owner.accountId -}}
+{{- $dns := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
+{{- if not (regexMatch $dns $account) -}}
+{{- fail "routeReference.accountId must be an exact tenant namespace" -}}
+{{- end -}}
+{{- $inputs := $owner.bindings | default list -}}
+{{- if not (and (kindIs "slice" $inputs) (ge (len $inputs) 1) (le (len $inputs) 64)) -}}
+{{- fail "routeReference.bindings requires between 1 and 64 operator-published bindings" -}}
+{{- end -}}
+{{- $types := dict "httpRoute" (list "gateway.networking.k8s.io/v1" "HTTPRoute")
+                   "gateway" (list "gateway.networking.k8s.io/v1" "Gateway")
+                   "gatewayClass" (list "gateway.networking.k8s.io/v1" "GatewayClass")
+                   "service" (list "v1" "Service") -}}
+{{- $names := dict "httpRoute" list "gateway" list "gatewayClass" list "service" list -}}
+{{- $seen := dict -}}
+{{- $bindings := list -}}
+{{- range $input := $inputs -}}
+  {{- $binding := deepCopy $input -}}
+  {{- if or (ne $binding.address.accountId $account) (ne $binding.backendProtocol "http") -}}
+    {{- fail "routeReference binding must use this account and the HTTPS ingress with an HTTP Service backend profile" -}}
+  {{- end -}}
+  {{- $_ := set $binding "installationId" $.Values.installationId -}}
+  {{- range $key, $type := $types -}}
+    {{- $kind := index $type 1 -}}
+    {{- $object := required (printf "routeReference binding requires %s" $key) (get $binding $key) -}}
+    {{- $objectName := $object.name | default "" -}}
+    {{- $objectNamespace := $object.namespace | default "" -}}
+    {{- $expected := ternary "" $account (eq $key "gatewayClass") -}}
+    {{- if or (not (regexMatch $dns $objectName)) (ne $objectNamespace $expected) -}}
+      {{- fail (printf "routeReference %s must be an exact name in the expected scope" $kind) -}}
+    {{- end -}}
+    {{- if and (eq $key "httpRoute") (hasKey $seen $objectName) -}}
+      {{- fail "routeReference cannot publish two entries for one HTTPRoute" -}}
+    {{- end -}}
+    {{- if eq $key "httpRoute" -}}{{- $_ := set $seen $objectName true -}}{{- end -}}
+    {{- $uid := $object.uid | default "" -}}
+    {{- if not $uid -}}
+      {{- $found := lookup (index $type 0) $kind $objectNamespace $objectName -}}
+      {{- if or (not $found) $found.metadata.deletionTimestamp -}}
+        {{- fail (printf "routeReference cannot pin missing or terminating %s %s" $kind $objectName) -}}
+      {{- end -}}
+      {{- $uid = $found.metadata.uid -}}
+    {{- end -}}
+    {{- if not (regexMatch `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` $uid) -}}
+      {{- fail (printf "routeReference %s requires a Kubernetes UID" $kind) -}}
+    {{- end -}}
+    {{- $_ := set $binding $key (dict "name" $objectName "namespace" $objectNamespace "uid" $uid) -}}
+    {{- $_ := set $names $key (append (get $names $key) $objectName) -}}
+  {{- end -}}
+  {{- $bindings = append $bindings $binding -}}
+{{- end -}}
+{{- $mount := "/var/run/iori/route-reference" -}}
+{{- $listener := dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount)
+  "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
+{{- $kanameTLS := dict "certificateFile" (printf "%s/kaname.crt" $mount) "keyFile" (printf "%s/kaname.key" $mount)
+  "caFile" (printf "%s/kaname-ca.crt" $mount) -}}
+{{- $config := dict "version" 1 "installationId" .Values.installationId "timeout" "3s" "listen" $listener
+  "caller" $caller "bindings" $bindings
+  "kubernetes" (dict "origin" $kube.origin "caFile" (printf "%s/kube-ca.crt" $mount) "tokenFile" (printf "%s/kube-token" $mount))
+  "kaname" (dict "address" $kaname.address "peerUri" $kaname.peerUri "tls" $kanameTLS) -}}
+{{- $kanamePeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-kaname")) "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
+{{- $kanameEgress := dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091)) -}}
+{{- include "iori.privateAdapter" (dict "name" $name "namespace" $namespace "mode" "route-reference" "mount" $mount
+  "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files
+  "kubernetesToken" true "egress" (append $kube.egress $kanameEgress)) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $account }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [httproutes]
+    resourceNames: {{ $names.httpRoute | uniq | toJson }}
+    verbs: [get]
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gateways]
+    resourceNames: {{ $names.gateway | uniq | toJson }}
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [services]
+    resourceNames: {{ $names.service | uniq | toJson }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $account }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace | quote }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ printf "%s-%s" $name $namespace | trunc 63 | trimSuffix "-" }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses]
+    resourceNames: {{ $names.gatewayClass | uniq | toJson }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-%s" $name $namespace | trunc 63 | trimSuffix "-" }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ printf "%s-%s" $name $namespace | trunc 63 | trimSuffix "-" }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace | quote }}}
+{{- end }}

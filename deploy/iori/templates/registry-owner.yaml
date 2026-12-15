@@ -1,0 +1,60 @@
+{{- $owner := .Values.registryOwner | default dict -}}
+{{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
+{{- fail "registryOwner.enabled must be a boolean" -}}
+{{- end -}}
+{{- if $owner.enabled -}}
+{{- $name := "iori-registry-owner" -}}
+{{- $image := required "registryOwner.image is required" $owner.image -}}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
+{{- fail "registryOwner.image must be pinned by SHA-256 digest" -}}
+{{- end -}}
+{{- $revision := required "registryOwner.sourceRevision is required" $owner.sourceRevision -}}
+{{- if not (regexMatch `^[a-f0-9]{40}$` $revision) -}}
+{{- fail "registryOwner.sourceRevision must be the full Git revision of its image" -}}
+{{- end -}}
+{{- $registry := required "registryOwner.registryId is required" $owner.registryId -}}
+{{- $caller := required "registryOwner.callerUri is required" $owner.callerUri -}}
+{{- $scopes := required "registryOwner.scopes must name published environments and repositories" $owner.scopes -}}
+{{- $profiles := required "registryOwner.profiles are required" $owner.profiles -}}
+{{- $files := deepCopy ($owner.materialFiles | default dict) -}}
+{{- $keys := list "tls.crt" "tls.key" "client-ca.crt" -}}
+{{- if not (and (kindIs "map" $files) (eq (len $files) (len $keys))) -}}
+{{- fail "registryOwner.materialFiles requires exactly the listener certificate, key and client CA" -}}
+{{- end -}}
+{{- range $key := $keys -}}
+  {{- if not (and (kindIs "string" (get $files $key)) (not (empty (get $files $key)))) -}}
+  {{- fail (printf "registryOwner.materialFiles must provide %s" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $profile := $profiles -}}
+  {{- if or $profile.trustedBuild $profile.trustedBuildDigest -}}
+  {{- fail "this native Kind registry owner profile requires an installation with mounted attestations for trusted builds" -}}
+  {{- end -}}
+{{- end -}}
+{{- $ca := lookup "v1" "ConfigMap" "prt-zot" "zot-ca" -}}
+{{- $reader := lookup "v1" "Secret" "prt-zot" "zot-iori-reader" -}}
+{{- if not (and $ca $reader (eq $reader.type "kubernetes.io/basic-auth")
+                 (not $ca.metadata.deletionTimestamp) (not $reader.metadata.deletionTimestamp)) -}}
+{{- fail "install the Zot CA and scoped reader through Helm before registryOwner" -}}
+{{- end -}}
+{{- $trust := required "the Zot ConfigMap has no CA certificate" (get ($ca.data | default dict) "ca.crt") -}}
+{{- $username := required "the Zot reader Secret has no username" (get ($reader.data | default dict) "username") | b64dec -}}
+{{- $password := required "the Zot reader Secret has no password" (get ($reader.data | default dict) "password") | b64dec -}}
+{{- if not (and (eq $username "iori-reader") $password) -}}
+{{- fail "the registry owner requires the installed read-only Zot identity" -}}
+{{- end -}}
+{{- $_ := set $files "zot-ca.crt" $trust -}}
+{{- $_ := set $files "zot-password" $password -}}
+{{- $mount := "/var/run/iori/registry-owner" -}}
+{{- $config := dict "version" 1 "installationId" .Values.installationId "registryId" $registry "callerUri" $caller
+  "timeout" "3s" "profiles" $profiles "scopes" $scopes
+  "listen" (dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount)
+      "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount))
+  "upstream" (dict "origin" "https://zot.prt-zot.svc.cluster.local:5000" "caFile" (printf "%s/zot-ca.crt" $mount)
+      "username" $username "passwordFile" (printf "%s/zot-password" $mount)) -}}
+{{- $zot := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-zot"))
+                 "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot")) -}}
+{{- $egress := list (dict "to" (list $zot) "ports" (list (dict "protocol" "TCP" "port" 5000))) -}}
+{{- include "iori.privateAdapter" (dict "name" $name "namespace" .Release.Namespace "mode" "registry" "mount" $mount
+  "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files "egress" $egress) }}
+{{- end }}

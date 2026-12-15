@@ -1,0 +1,5 @@
+apiVersion: v2
+name: kaname-auth-edge
+description: Same-origin Kaname registration and OAuth through Envoy Gateway
+version: 0.1.0
+type: application

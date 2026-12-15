@@ -3,10 +3,19 @@
 {{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $kanameCA) (not (contains "PRIVATE KEY" $kanameCA))) -}}
 {{- fail "kanameCaPem must contain the public CA certificate only" -}}
 {{- end -}}
+{{- $issuer := required "prepare requires the exact HTTPS origin of the Kaname issuer" .Values.kanameIssuer -}}
+{{- $authority := trimPrefix "https://" $issuer -}}
+{{- $port := regexFind `:[1-9][0-9]{0,4}$` $authority | trimPrefix ":" -}}
+{{- if not (and (regexMatch `^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?$` $issuer)
+                 (le (len (regexReplaceAll `:[0-9]+$` $authority "")) 253)
+                 (not (regexMatch `^[0-9]+(\.[0-9]+)+(:[0-9]+)?$` $authority))
+                 (or (not $port) (le (atoi $port) 65535))) -}}
+{{- fail "kanameIssuer must be a canonical HTTPS DNS origin without a path, query or credentials" -}}
+{{- end -}}
 {{- $client := genSelfSignedCert "iori-jwt-bootstrap" nil nil 1 -}}
 {{- $expires := dateInZone "2006-01-02T15:04:05Z" (dateModify "1h" now) "UTC" -}}
 {{- $config := dict
-    "bound_issuer" "https://kaname.prt-kaname.svc.cluster.local:9096"
+    "bound_issuer" $issuer
     "jwks_url" "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json"
     "jwks_ca_pem" $kanameCA
     "jwt_supported_algs" "ES256"

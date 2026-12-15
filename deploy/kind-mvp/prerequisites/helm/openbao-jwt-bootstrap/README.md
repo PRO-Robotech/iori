@@ -21,6 +21,8 @@ helm install openbao "$OPENBAO_CHART" -n prt-openbao --wait \
   -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml"
 ```
 
+Для браузерного origin, отличного от внутреннего URL Kaname, передайте в фазу `prepare` `--set-string "kanameIssuer=$KANAME_OAUTH_ISSUER"`. Значение должно совпадать с `kaname.authn.tokenSigning.issuer` и HTTPS origin входа. Сеть проверки discovery и JWKS остаётся на закреплённых внутренних Service Kaname с тем же публичным CA. Job сравнивает все OAuth URL в discovery с заданным issuer.
+
 После установки Kaname запустите фазу `configure`. Job сверяет discovery и ES256 JWKS по HTTPS с точным CA, ждёт здоровый OpenBao, применяет профиль и перечитывает его. При ошибке проверки сертификата журнал содержит имя сервиса, порт и результат проверки цепочки. Если ранее записанный issuer, CA, JWT role или алгоритм расходятся с подготовленным профилем, Job завершает установку ошибкой. Повтор при совпадающем профиле выполняет только проверку.
 
 ```bash

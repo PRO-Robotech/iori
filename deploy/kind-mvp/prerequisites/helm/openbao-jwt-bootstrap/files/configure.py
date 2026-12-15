@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import http.client
 import json
 from pathlib import Path
+import re
 import ssl
 import sys
 import time
@@ -13,7 +14,7 @@ from urllib.parse import urlsplit
 
 TRUST = Path("/etc/iori-trust")
 CLIENT = Path("/etc/iori-client")
-ISSUER = "https://kaname.prt-kaname.svc.cluster.local:9096"
+DISCOVERY = "https://kaname.prt-kaname.svc.cluster.local:9096/.well-known/oauth-authorization-server"
 JWKS = "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json"
 OPENBAO = "https://openbao.prt-openbao.svc.cluster.local:8200"
 CONFIG = "/v1/auth/iori-kind/config"
@@ -92,12 +93,24 @@ def check_coordinate(value):
     return len(raw) == 32 and base64.urlsafe_b64encode(raw).decode().rstrip("=") == value
 
 
-def check_kaname(trust):
-    status, discovery = request(f"{ISSUER}/.well-known/oauth-authorization-server", trust)
+def valid_issuer(value):
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if not isinstance(value, str):
+        return False
+    origin = re.fullmatch(rf"https://({label}(?:\.{label})+)(?::([1-9][0-9]{{0,4}}))?", value)
+    if not origin:
+        return False
+    host, port = origin.groups()
+    return (len(host) <= 253 and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", host)
+            and (port is None or int(port) <= 65535))
+
+
+def check_kaname(trust, issuer):
+    status, discovery = request(DISCOVERY, trust)
     successful(status, (200,), "Kaname discovery")
-    require(discovery.get("issuer") == ISSUER and
-            discovery.get("authorization_endpoint") == f"{ISSUER}/iam/v1/authorize" and
-            discovery.get("token_endpoint") == f"{ISSUER}/iam/v1/token" and
+    require(discovery.get("issuer") == issuer and
+            discovery.get("authorization_endpoint") == f"{issuer}/iam/v1/authorize" and
+            discovery.get("token_endpoint") == f"{issuer}/iam/v1/token" and
             "S256" in discovery.get("code_challenge_methods_supported", []), "Kaname discovery does not match the pinned issuer")
     status, body = request(JWKS, trust)
     successful(status, (200,), "Kaname JWKS")
@@ -114,11 +127,11 @@ def check_kaname(trust):
         kids.add(kid)
 
 
-def wait_for_dependencies(kaname, openbao):
+def wait_for_dependencies(kaname, openbao, issuer):
     end = time.monotonic() + 145
     while time.monotonic() < end:
         try:
-            check_kaname(kaname)
+            check_kaname(kaname, issuer)
             status, health = request(OPENBAO + "/v1/sys/health", openbao)
             successful(status, (200,), "OpenBao health")
             require(health.get("version") == "2.7.3" and health.get("initialized") is True and
@@ -204,15 +217,17 @@ def main():
     cert_trust.load_cert_chain(str(CLIENT / "tls.crt"), str(CLIENT / "tls.key"))
     config = read_json(TRUST / "jwt-config.json")
     role = read_json(TRUST / "jwt-role.json")
-    require(config == {"bound_issuer": ISSUER, "jwks_url": JWKS, "jwks_ca_pem": (TRUST / "kaname-ca.crt").read_text(),
-                       "jwt_supported_algs": "ES256", "default_role": ""},
+    issuer = config.get("bound_issuer")
+    require(valid_issuer(issuer) and config == {
+        "bound_issuer": issuer, "jwks_url": JWKS, "jwks_ca_pem": (TRUST / "kaname-ca.crt").read_text(),
+        "jwt_supported_algs": "ES256", "default_role": ""},
             "Bootstrap input does not match Kaname trust")
     require(role.get("bound_audiences") == OPENBAO and role.get("role_type") == "jwt" and
             role.get("token_ttl") == "5s" and role.get("token_no_default_policy") is True and
             "token_policies" not in role and "policies" not in role, "Bootstrap input has an unexpected JWT role")
-    wait_for_dependencies(kaname, openbao)
+    wait_for_dependencies(kaname, openbao, issuer)
     accessor = configure(openbao, cert_trust, config, role)
-    print(json.dumps({"authMount": "iori-kind", "role": "kaname", "issuer": ISSUER, "jwksUrl": JWKS,
+    print(json.dumps({"authMount": "iori-kind", "role": "kaname", "issuer": issuer, "jwksUrl": JWKS,
                       "algorithm": "ES256", "jwtRoleTTLSeconds": 5, "mountAccessor": accessor,
                       "configurationLeaseRevoked": True}, sort_keys=True))
 

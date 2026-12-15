@@ -10,7 +10,7 @@
 {{- end -}}
 {{- $name := .Release.Name -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
-{{- $api := include "iori.walKubernetesAPI" $genesis | fromJson -}}
+{{- $api := include "iori.kubernetesAPI" $genesis | fromJson -}}
 {{- $image := required "walAdmission.genesis.image is required" $genesis.image -}}
 {{- if not (regexMatch `^[^@[:space:]]+@sha256:[0-9a-f]{64}$` $image) -}}
 {{- fail "walAdmission.genesis.image must be pinned by SHA-256 digest" -}}

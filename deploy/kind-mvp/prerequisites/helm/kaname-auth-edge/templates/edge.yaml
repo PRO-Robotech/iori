@@ -1,0 +1,189 @@
+{{- if not (kindIs "bool" .Values.enabled) }}
+  {{- fail "kaname-auth-edge.enabled must be a boolean" }}
+{{- end }}
+{{- if .Values.enabled }}
+{{- if ne .Release.Namespace "prt-kaname" }}
+  {{- fail "kaname-auth-edge must be installed in prt-kaname" }}
+{{- end }}
+{{- $gateway := .Release.Name }}
+{{- $hostname := required "hostname is the exact browser-facing Kaname issuer host" .Values.hostname }}
+{{- $port := toString .Values.port }}
+{{- if not (has $port (list "443" "9096")) }}
+  {{- fail "port must be 443 or 9096" }}
+{{- end }}
+{{- if or (gt (len $hostname) 253) (not (regexMatch `^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$` $hostname)) }}
+  {{- fail "hostname must be an exact DNS name" }}
+{{- end }}
+{{- range (splitList "." $hostname) }}
+  {{- if gt (len .) 63 }}
+    {{- fail "each hostname label must fit in 63 bytes" }}
+  {{- end }}
+{{- end }}
+{{- $publicTLS := required "publicTLSSecret is required" .Values.publicTLSSecret }}
+{{- $loginTLS := required "loginClientTLSSecret is required" .Values.loginClientTLSSecret }}
+{{- $serverCA := required "kanameServerCAConfigMap is required" .Values.kanameServerCAConfigMap }}
+{{- if or (eq $publicTLS $loginTLS) (has $loginTLS (list "kaname-client-tls" "kaname-server-tls")) }}
+  {{- fail "loginClientTLSSecret must be dedicated to the Envoy login lane" }}
+{{- end }}
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: {{ $gateway }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  mergeType: StrategicMerge
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        name: {{ $gateway }}-envoy
+        type: ClusterIP
+  telemetry:
+    accessLog:
+      disable: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $gateway }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  gatewayClassName: {{ required "gatewayClassName is required" .Values.gatewayClassName | quote }}
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: {{ $gateway }}
+  listeners:
+    - name: https
+      protocol: HTTPS
+      port: {{ int $port }}
+      hostname: {{ $hostname | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ $publicTLS | quote }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+{{- range $backend := list (dict "name" "login" "service" "kaname-internal" "port" 9100)
+                           (dict "name" "issuer" "service" "kaname" "port" 9096) }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: {{ $gateway }}-{{ $backend.name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  type: KubernetesService
+  kubernetesService:
+    name: {{ $backend.service }}
+    port: {{ $backend.port }}
+  tls:
+    sni: {{ printf "%s.%s.svc.cluster.local" $backend.service $.Release.Namespace | quote }}
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: {{ $serverCA | quote }}
+    {{- if eq $backend.name "login" }}
+    clientCertificateRef:
+      group: ""
+      kind: Secret
+      name: {{ $loginTLS | quote }}
+    {{- end }}
+{{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $gateway }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  parentRefs:
+    - name: {{ $gateway }}
+      sectionName: https
+  hostnames: [{{ $hostname | quote }}]
+  rules:
+    - matches:
+        - method: GET
+          path: {type: Exact, value: /iam/v1/auth/csrf}
+        {{- range $verb := list "register" "login" "verify-email" "verify-email/confirm" "logout" }}
+        - method: POST
+          path: {type: Exact, value: {{ printf "/iam/v1/auth/%s" $verb | quote }}}
+        {{- end }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Forwarded-For
+                value: "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"
+            remove: [Authorization, Forwarded, X-Forwarded-Host, X-Forwarded-Client-Cert,
+                     X-Kacho-Principal-Type, X-Kacho-Principal-Id, X-Kacho-Principal-Display-Name,
+                     X-Kacho-Token-Acr, X-Kacho-Token-Session-Id]
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: {{ $gateway }}-login
+    - matches:
+        - method: GET
+          path: {type: Exact, value: /.well-known/oauth-authorization-server}
+        - method: GET
+          path: {type: Exact, value: /iam/v1/authorize}
+        - method: POST
+          path: {type: Exact, value: /iam/v1/token}
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: {{ $gateway }}-issuer
+    - matches:
+        {{- range $path := list "/login" "/registration" "/verification" }}
+        - method: GET
+          path: {type: Exact, value: {{ $path | quote }}}
+        {{- end }}
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: {{ $gateway }}-form
+    - matches:
+        - method: GET
+          path: {type: Exact, value: /kaname-auth.js}
+      filters:
+        - type: ExtensionRef
+          extensionRef:
+            group: gateway.envoyproxy.io
+            kind: HTTPRouteFilter
+            name: {{ $gateway }}-script
+{{- range $asset := list (dict "name" "form" "file" "files/form.html" "mime" "text/html; charset=utf-8")
+                         (dict "name" "script" "file" "files/auth.js" "mime" "application/javascript; charset=utf-8") }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: HTTPRouteFilter
+metadata:
+  name: {{ $gateway }}-{{ $asset.name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  directResponse:
+    statusCode: 200
+    contentType: {{ $asset.mime | quote }}
+    header:
+      set:
+        - {name: Cache-Control, value: no-store}
+        - {name: Referrer-Policy, value: no-referrer}
+        - {name: X-Content-Type-Options, value: nosniff}
+        {{- if eq $asset.name "form" }}
+        - name: Content-Security-Policy
+          value: "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'"
+        {{- end }}
+    body:
+      type: Inline
+      inline: |-
+        {{- $.Files.Get $asset.file | trimSuffix "\n" | nindent 8 }}
+{{- end }}
+{{- end }}

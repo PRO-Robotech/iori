@@ -1,2 +1,3 @@
 phase: ""
 kanameCaPem: ""
+kanameIssuer: https://kaname.prt-kaname.svc.cluster.local:9096

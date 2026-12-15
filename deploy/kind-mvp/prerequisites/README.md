@@ -51,6 +51,8 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Для синтетической регистрации в Kind установите `kaname-mailbox` первым релизом в `prt-kaname` и укажите его SMTP endpoint в values Kaname. Для площадки с рабочей доставкой писем укажите её штатный релей. [Тестовый SMTPS и команды приёмки](helm/kaname-test-mailbox/README.md)
 
+Для браузерного входа передайте в Kaname отдельный установочный `KANAME_LOGIN_EDGE_VALUES` из [профиля входа](helm/kaname-auth-edge/README.md). Он выделяет CA полосы входа. Фиксированный профиль Kind сохраняет `https://kaname.prt-kaname.svc.cluster.local:9096` как OAuth issuer. Браузер обращается с этим именем к локально проброшенному порту Envoy. Внутренние клиенты достигают нативного issuer через штатный DNS кластера. Для иной площадки закрепите одну внешнюю HTTPS-строку issuer в Kaname и OpenBao. Нативный порт Kaname обслуживает OAuth, а страницы регистрации и входа публикует `kaname-auth-edge`.
+
 ```bash
 helm install iori-wal-record "$prereq/../../iori" -n prt-iori --create-namespace --wait --wait-for-jobs \
   --set postgresql.enabled=false,walAdmission.bootstrap.enabled=true \
@@ -65,9 +67,18 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
 
 helm install kaname "$prereq/helm/kaname-installation-0.1.1.tgz" \
   -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
-  -f "$KANAME_VALUES" \
+  -f "$KANAME_VALUES" -f "$KANAME_LOGIN_EDGE_VALUES" \
   --set-file "publication.manifests.iori\.iam\.yaml=$KANAME_CATALOG" \
   --set-file "publication.manifests.iori-installation\.iam\.yaml=$KANAME_INSTALLATION"
+
+helm install kaname-auth-edge "$prereq/helm/kaname-auth-edge" -n prt-kaname --create-namespace --wait \
+  --set enabled=true \
+  --set-string publicTLSSecret=kaname-edge-tls,kanameServerCAConfigMap=kaname-server-ca,loginClientTLSSecret=kaname-login-edge-client \
+  --set-file "materials.publicTLS.certificate=$KANAME_EDGE_CERT" \
+  --set-file "materials.publicTLS.privateKey=$KANAME_EDGE_KEY" \
+  --set-file "materials.kanameServerCA=$KANAME_CA" \
+  --set-file "materials.loginClientTLS.certificate=$KANAME_LOGIN_CLIENT_CERT" \
+  --set-file "materials.loginClientTLS.privateKey=$KANAME_LOGIN_CLIENT_KEY"
 
 helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure

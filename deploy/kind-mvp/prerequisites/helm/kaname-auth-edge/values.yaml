@@ -1,0 +1,15 @@
+enabled: false
+gatewayClassName: envoy
+hostname: kaname.prt-kaname.svc.cluster.local
+port: 9096
+publicTLSSecret: ""
+kanameServerCAConfigMap: ""
+loginClientTLSSecret: ""
+materials:
+  publicTLS:
+    certificate: ""
+    privateKey: ""
+  kanameServerCA: ""
+  loginClientTLS:
+    certificate: ""
+    privateKey: ""

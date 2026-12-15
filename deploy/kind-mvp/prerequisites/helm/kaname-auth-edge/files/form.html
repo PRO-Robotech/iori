@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Kaname</title>
+  <script src="/kaname-auth.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1 id="heading">Kaname</h1>
+    <noscript>Для входа в Kaname требуется JavaScript.</noscript>
+    <form id="credentials" method="post" hidden>
+      <p><label>Электронная почта <input name="email" type="email" autocomplete="username" required></label></p>
+      <p><label>Пароль <input name="password" type="password" autocomplete="current-password" required></label></p>
+      <p id="otp-field"><label>Код приложения-аутентификатора (если настроено) <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}"></label></p>
+      <button id="credentials-submit" type="submit">Войти</button>
+    </form>
+    <form id="verification" method="post" hidden>
+      <p><label>Код из письма <input name="code" autocomplete="one-time-code" required></label></p>
+      <button type="submit">Подтвердить адрес</button>
+      <button id="resend" type="button">Отправить новый код</button>
+    </form>
+    <p id="status" role="status"></p>
+    <p><a id="alternate" href="/login" hidden>Войти</a></p>
+  </main>
+</body>
+</html>

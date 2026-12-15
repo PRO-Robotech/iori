@@ -1,0 +1,145 @@
+"""Offline Helm and pinned Envoy CRD checks for the bounded authentication edge."""
+
+from pathlib import Path
+import subprocess
+import tarfile
+import unittest
+
+from jsonschema import Draft202012Validator
+import yaml
+
+
+CHART = Path(__file__).resolve().parents[1]
+RELEASE = "kaname-auth-edge"
+NAMESPACE = "prt-kaname"
+HOST = "auth.kaname-helm.test"
+PROTECTED = {
+    ("GET", "/iam/v1/auth/csrf"),
+    ("POST", "/iam/v1/auth/register"),
+    ("POST", "/iam/v1/auth/login"),
+    ("POST", "/iam/v1/auth/verify-email"),
+    ("POST", "/iam/v1/auth/verify-email/confirm"),
+    ("POST", "/iam/v1/auth/logout"),
+}
+ISSUING = {
+    ("GET", "/.well-known/oauth-authorization-server"),
+    ("GET", "/iam/v1/authorize"),
+    ("POST", "/iam/v1/token"),
+}
+
+
+def template(*args, namespace=NAMESPACE):
+    return subprocess.run(
+        ["helm", "template", RELEASE, str(CHART), "--namespace", namespace, *args],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+
+
+def enabled(*args, namespace=NAMESPACE):
+    return template(
+        "--set", "enabled=true",
+        "--set-string", f"hostname={HOST}",
+        "--set-string", "publicTLSSecret=edge-public,kanameServerCAConfigMap=kaname-ca,loginClientTLSSecret=edge-login",
+        *args,
+        namespace=namespace,
+    )
+
+
+class AuthenticationEdgeRender(unittest.TestCase):
+    def test_disabled_has_no_resources(self):
+        result = template()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "")
+
+    def test_rejects_ambiguous_exposure(self):
+        for args in (
+            ("--set-string", "hostname=*.kaname-helm.test"),
+            ("--set-string", "hostname=" + "a" * 64 + ".kaname-helm.test"),
+            ("--set", "port=80"),
+            ("--set-string", "loginClientTLSSecret=edge-public"),
+            ("--set-string", "loginClientTLSSecret=kaname-client-tls"),
+            ("--set-string", "materials.loginClientTLS.certificate=certificate"),
+        ):
+            with self.subTest(args=args):
+                self.assertNotEqual(enabled(*args).returncode, 0)
+        self.assertNotEqual(enabled(namespace="elsewhere").returncode, 0)
+
+    def test_routes_keep_the_login_key_on_its_exact_backend(self):
+        result = enabled()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resources = list(yaml.safe_load_all(result.stdout))
+        self.assertEqual(len(resources), 7)
+        self.assertTrue(all(resource["metadata"]["namespace"] == NAMESPACE for resource in resources))
+        by_kind = {resource["kind"]: resource for resource in resources}
+        gateway = by_kind["Gateway"]["spec"]
+        self.assertEqual(gateway["listeners"][0]["hostname"], HOST)
+        self.assertEqual(gateway["listeners"][0]["protocol"], "HTTPS")
+        self.assertEqual(gateway["listeners"][0]["allowedRoutes"]["namespaces"]["from"], "Same")
+        self.assertTrue(by_kind["EnvoyProxy"]["spec"]["telemetry"]["accessLog"]["disable"])
+
+        backends = {resource["metadata"]["name"]: resource["spec"] for resource in resources if resource["kind"] == "Backend"}
+        login, issuer = backends[RELEASE + "-login"], backends[RELEASE + "-issuer"]
+        self.assertEqual(login["kubernetesService"], {"name": "kaname-internal", "port": 9100})
+        self.assertEqual(login["tls"]["clientCertificateRef"], {"group": "", "kind": "Secret", "name": "edge-login"})
+        self.assertEqual(issuer["kubernetesService"], {"name": "kaname", "port": 9096})
+        self.assertNotIn("clientCertificateRef", issuer["tls"])
+        for backend in backends.values():
+            self.assertEqual(backend["tls"]["caCertificateRefs"], [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}])
+            self.assertEqual(backend["tls"]["sni"], backend["kubernetesService"]["name"] + ".prt-kaname.svc.cluster.local")
+
+        for rule in by_kind["HTTPRoute"]["spec"]["rules"]:
+            matches = {(m["method"], m["path"]["value"]) for m in rule["matches"]}
+            self.assertTrue(all(m["path"]["type"] == "Exact" for m in rule["matches"]))
+            if "backendRefs" not in rule:
+                self.assertTrue(matches <= {("GET", p) for p in ("/login", "/registration", "/verification", "/kaname-auth.js")})
+                continue
+            self.assertEqual(len(rule["backendRefs"]), 1)
+            ref = rule["backendRefs"][0]
+            self.assertEqual(ref["kind"], "Backend")
+            if ref["name"].endswith("-login"):
+                self.assertEqual(matches, PROTECTED)
+                header = rule["filters"][0]["requestHeaderModifier"]
+                self.assertEqual(header["set"], [
+                    {"name": "X-Forwarded-For", "value": "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"},
+                ])
+                self.assertIn("Authorization", header["remove"])
+            else:
+                self.assertEqual(matches, ISSUING)
+
+        schemas = {}
+        for archive, member in (
+            ("envoy-crds-1.10.1.tgz", "envoy-crds/crds/envoy-gateway-crds-v1.10.1.yaml"),
+            ("gateway-api-crds-1.6.1.tgz", "gateway-api-crds/crds/gateway-api-standard-v1.6.1.yaml"),
+        ):
+            with tarfile.open(CHART.parent / archive, "r:gz") as crds:
+                for crd in yaml.safe_load_all(crds.extractfile(member)):
+                    if crd and crd["kind"] == "CustomResourceDefinition":
+                        for version in crd["spec"]["versions"]:
+                            schemas[(crd["spec"]["group"] + "/" + version["name"], crd["spec"]["names"]["kind"])] = (
+                                version["schema"]["openAPIV3Schema"]
+                            )
+        for resource in resources:
+            Draft202012Validator(schemas[(resource["apiVersion"], resource["kind"])]).validate(resource)
+
+    def test_materials_can_be_owned_by_the_same_helm_install(self):
+        result = enabled(
+            "--set-string", "materials.publicTLS.certificate=edge-cert,materials.publicTLS.privateKey=edge-key",
+            "--set-string", "materials.loginClientTLS.certificate=login-cert,materials.loginClientTLS.privateKey=login-key",
+            "--set-string", "materials.kanameServerCA=server-ca",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resources = list(yaml.safe_load_all(result.stdout))
+        materials = {resource["metadata"]["name"]: resource for resource in resources
+                     if resource["kind"] in ("Secret", "ConfigMap")}
+        self.assertEqual(set(materials), {"edge-public", "edge-login", "kaname-ca"})
+        self.assertEqual(materials["edge-public"]["data"], {"tls.crt": "ZWRnZS1jZXJ0", "tls.key": "ZWRnZS1rZXk="})
+        self.assertEqual(materials["edge-login"]["data"], {"tls.crt": "bG9naW4tY2VydA==", "tls.key": "bG9naW4ta2V5"})
+        self.assertEqual(materials["kaname-ca"]["data"], {"ca.crt": "server-ca"})
+
+
+if __name__ == "__main__":
+    if not unittest.main(verbosity=2, exit=False).result.wasSuccessful():
+        raise SystemExit(1)
+    subprocess.run(["node", "--test", str(CHART / "tests" / "browser.cjs")], check=True)
