@@ -17,6 +17,7 @@ import yaml
 
 
 CHART = Path(__file__).resolve().parents[1]
+KIND = CHART.parent / "kind-mvp/prerequisites/iori-combined.yaml"
 NAMESPACE = "prt-iori"
 IMAGE = "fixture.test/iori-adapter@sha256:" + "a" * 64
 REVISION = "a" * 40
@@ -151,14 +152,17 @@ class ProxyRenderTests(unittest.TestCase):
     def setUp(self):
         self.server.documents = kube_documents()
 
-    def render(self, values, expected=None, server=True, release="iori-proxy", chart=CHART):
+    def render(self, values, expected=None, server=True, release="iori-proxy", chart=CHART, base_values=None):
         inputs = Path(self.work.name) / "values.json"
         inputs.write_text(json.dumps(values))
-        proc = subprocess.run([
+        command = [
             "helm", "template", release, str(chart), "-n", NAMESPACE,
             "--kubeconfig", str(self.kubeconfig), f"--dry-run={'server' if server else 'client'}",
-            "--disable-openapi-validation", "--skip-crds", "-f", str(inputs),
-        ], text=True, capture_output=True, timeout=15)
+            "--disable-openapi-validation", "--skip-crds",
+        ]
+        if base_values is not None:
+            command.extend(["-f", str(base_values)])
+        proc = subprocess.run(command + ["-f", str(inputs)], text=True, capture_output=True, timeout=15)
         if expected is not None:
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn(expected, proc.stderr)
@@ -728,7 +732,7 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_fixture()
         self.enable_cli_login_fixture(values)
         self.enable_admin_and_cold_controller_fixture(values)
-        docs = self.render(values, release="iori")
+        docs = self.render(values, release="iori", base_values=KIND)
         route = "iori-vault-route"
         for kind in ("Deployment", "ServiceAccount", "NetworkPolicy"):
             self.assertNotIn((kind, route), docs)
@@ -792,7 +796,17 @@ class ProxyRenderTests(unittest.TestCase):
             "primaryClientIdFile": "/var/run/iori/vault-route/primary-client-id",
             "vaultClientIdFile": "/var/run/iori/vault-route/vault-client-id",
         })
-        api = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        api_deployment = docs["Deployment", "iori-api"]["spec"]
+        self.assertEqual(api_deployment["replicas"], 2)
+        self.assertEqual(api_deployment["strategy"]["type"], "RollingUpdate")
+        api_files = docs["Secret", "iori-api-material"]["data"]
+        api_config = json.loads(b64decode(api_files["config.json"]))
+        self.assertEqual(api_config["cliLogin"]["postgres"]["keys"], {
+            "active": "v1", "files": {"v1": "/var/run/iori/api/cli-session-v1.key"},
+        })
+        for name in ("preconditions-v1.key", "cursors-v1.key", "vault-digests-v1.key", "cli-session-v1.key"):
+            self.assertEqual(len(b64decode(api_files[name])), 32)
+        api = api_deployment["template"]["spec"]
         self.assertEqual([init["name"] for init in api["initContainers"]], [
             "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
         ])
