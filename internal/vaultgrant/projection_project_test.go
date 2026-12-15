@@ -5,7 +5,9 @@ package vaultgrant
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,14 +32,14 @@ func TestProjectProjectionInventory(t *testing.T) {
 		checks int
 		count  int // -1 denotes an unavailable inventory.
 	}{
-		{name: "confirmed", reads: 2, checks: 3, count: 2},
+		{name: "confirmed", reads: 3, checks: 3, count: 2},
 		{name: "confirmed empty", edit: func(f *projectProjectionFixture) { f.snapshot = f.snapshot[:0] }, reads: 2},
 		{name: "native Application absence removes descendants", edit: func(f *projectProjectionFixture) {
 			f.absent = "iori_application:" + f.snapshot[0].ApplicationID
-		}, reads: 2, checks: 1},
+		}, reads: 3, checks: 1},
 		{name: "native Environment absence removes just that Environment", edit: func(f *projectProjectionFixture) {
 			f.absent = "iori_environment:" + f.snapshot[1].EnvironmentID
-		}, reads: 2, checks: 3, count: 1},
+		}, reads: 3, checks: 3, count: 1},
 		{name: "proof peer", peer: projectProofURI, count: -1},
 		{name: "foreign peer", peer: "spiffe://test.example/projector/other", count: -1},
 		{name: "other allowed Project", edit: func(f *projectProjectionFixture) { f.query.Scope.ProjectID = "other-project" }, count: -1},
@@ -47,13 +49,19 @@ func TestProjectProjectionInventory(t *testing.T) {
 		{name: "other profile", edit: func(f *projectProjectionFixture) { f.query.ProfileDigest = issuerTestDigest("other") }, count: -1},
 		{name: "WAL unavailable", edit: func(f *projectProjectionFixture) { f.storeError = store.ErrWALUnavailable }, reads: 1, count: -1},
 		{name: "overflow", edit: func(f *projectProjectionFixture) {
-			f.snapshot = make([]store.VaultProjectionEnvironment, store.MaxVaultProjectionEnvironments+1)
+			f.countOverride = maxProjectProjectionEnvironments + 1
 		}, reads: 1, count: -1},
-		{name: "native fact model mismatch", edit: func(f *projectProjectionFixture) { f.badModel = true }, reads: 1, checks: 1, count: -1},
+		{name: "native fact model mismatch", edit: func(f *projectProjectionFixture) { f.badModel = true }, reads: 2, checks: 1, count: -1},
 		{name: "unresolved Environment", edit: func(f *projectProjectionFixture) {
 			f.unavailable = "iori_environment:" + f.snapshot[1].EnvironmentID
-		}, reads: 1, checks: 3, count: -1},
-		{name: "WAL snapshot moves", edit: func(f *projectProjectionFixture) { f.current = f.snapshot[:1] }, reads: 2, checks: 3, count: -1},
+		}, reads: 2, checks: 3, count: -1},
+		{name: "WAL snapshot moves", edit: func(f *projectProjectionFixture) { f.current = f.snapshot[:1] }, reads: 3, checks: 3, count: -1},
+		{name: "WAL epoch digest changes at the same count", edit: func(f *projectProjectionFixture) {
+			f.current = slices.Clone(f.snapshot)
+			f.current[1].EnvironmentVersion = f.current[1].EnvironmentVersion.Add(time.Second)
+		}, reads: 3, checks: 3, count: -1},
+		{name: "WAL page generation changes", edit: func(f *projectProjectionFixture) { f.pageGeneration = 9 }, reads: 2, count: -1},
+		{name: "WAL generation changes on final observation", edit: func(f *projectProjectionFixture) { f.finalGeneration = 9 }, reads: 3, checks: 3, count: -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newProjectProjectionFixture(t)
@@ -79,8 +87,73 @@ func TestProjectProjectionInventory(t *testing.T) {
 					t.Fatalf("unbound inventory row: %+v", environment)
 				}
 			}
-			if f.reads.Load() != tc.reads || len(f.registrations) != tc.checks {
-				t.Fatalf("unexpected inventory reads %d or registration checks %+v", f.reads.Load(), f.registrations)
+			f.registrationMu.Lock()
+			defer f.registrationMu.Unlock()
+			if f.reads.Load() != tc.reads || len(f.registrations) != tc.checks || f.pointReads.Load() != 0 {
+				t.Fatalf("unexpected inventory reads %d, point reads %d or registration checks %+v", f.reads.Load(), f.pointReads.Load(), f.registrations)
+			}
+		})
+	}
+}
+
+func TestProjectProjectionTraversesLargeInventory(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		absent int
+	}{
+		{name: "over 128 registered Environments"},
+		{name: "entire first page absent", absent: store.MaxVaultProjectionEnvironmentPage},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const size = 129
+			f := newProjectProjectionFixture(t)
+			row := f.snapshot[0]
+			f.snapshot = make([]store.VaultProjectionEnvironment, size)
+			for i := range f.snapshot {
+				f.snapshot[i] = row
+				f.snapshot[i].EnvironmentID = fmt.Sprintf("ien-%017d", i+1)
+				if tc.absent != 0 && i >= tc.absent {
+					f.snapshot[i].ApplicationID = "iap-1123456789abcdefg"
+				}
+			}
+			if tc.absent != 0 {
+				f.absent = "iori_application:" + row.ApplicationID
+			}
+			client, err := NewProjectProjectionClient(f.transport(t, projectReconcilerURI))
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := client.ReadProjectEnvironments(t.Context(), f.query)
+			if err != nil || len(got) != size-tc.absent || f.reads.Load() != 7 || f.pointReads.Load() != 0 {
+				t.Fatalf("paged inventory size %d, inventory reads %d, point reads %d, error %v", len(got), f.reads.Load(), f.pointReads.Load(), err)
+			}
+			for i, environment := range got {
+				if environment != projectProjectionFromStore(f.snapshot[i+tc.absent]) {
+					t.Fatalf("paged inventory row %d = %+v", i, environment)
+				}
+			}
+		})
+	}
+}
+
+func TestProjectProjectionRechecksEnrollmentOnContinuation(t *testing.T) {
+	for _, peer := range []string{projectProofURI, projectReconcilerURI} {
+		t.Run(peer, func(t *testing.T) {
+			f := newProjectProjectionFixture(t)
+			client, err := NewProjectProjectionClient(f.transport(t, peer))
+			if err != nil {
+				t.Fatal(err)
+			}
+			scope := f.query
+			if peer == projectReconcilerURI {
+				scope.Scope.SubjectID = "user:other"
+			}
+			row := f.snapshot[0]
+			request := projectProjectionPacket{Version: projectProjectionVersion, ProjectProjectionRequest: scope, WALGeneration: "1",
+				After: &projectProjectionCursor{ApplicationID: row.ApplicationID, EnvironmentID: row.EnvironmentID}}
+			reply, err := client.readProjectReply(t.Context(), request)
+			if err != vaultkv.ErrUnavailable || reply.Page != nil || f.reads.Load() != 0 {
+				t.Fatalf("unenrolled continuation reached inventory: %+v, reads %d, error %v", reply, f.reads.Load(), err)
 			}
 		})
 	}
@@ -88,13 +161,13 @@ func TestProjectProjectionInventory(t *testing.T) {
 
 func TestProjectProjectionScopesExactDiscovery(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		peer         string
-		edit         func(*projectProjectionFixture, *ProjectionIntentEnrollment)
-		projectReads int32
-		allowed      bool
+		name       string
+		peer       string
+		edit       func(*projectProjectionFixture, *ProjectionIntentEnrollment)
+		pointReads int32
+		allowed    bool
 	}{
-		{name: "new Environment needs no static enrollment", projectReads: 2, allowed: true},
+		{name: "new Environment needs no static enrollment", pointReads: 2, allowed: true},
 		{name: "proof peer", peer: projectProofURI},
 		{name: "different subject", edit: func(_ *projectProjectionFixture, scope *ProjectionIntentEnrollment) { scope.SubjectID = "user:other" }},
 		{name: "different primary", edit: func(_ *projectProjectionFixture, scope *ProjectionIntentEnrollment) {
@@ -102,10 +175,13 @@ func TestProjectProjectionScopesExactDiscovery(t *testing.T) {
 		}},
 		{name: "unknown Environment", edit: func(_ *projectProjectionFixture, scope *ProjectionIntentEnrollment) {
 			scope.EnvironmentID = "ien-023456789abcdefgh"
-		}, projectReads: 2},
+		}, pointReads: 2},
 		{name: "absent Environment", edit: func(f *projectProjectionFixture, scope *ProjectionIntentEnrollment) {
 			f.absent = "iori_environment:" + scope.EnvironmentID
-		}, projectReads: 2},
+		}, pointReads: 2},
+		{name: "point read WAL unavailable", edit: func(f *projectProjectionFixture, _ *ProjectionIntentEnrollment) {
+			f.storeError = store.ErrWALUnavailable
+		}, pointReads: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newProjectProjectionFixture(t)
@@ -145,8 +221,8 @@ func TestProjectProjectionScopesExactDiscovery(t *testing.T) {
 				pending.reads.Load() != 0 || published.reads.Load() != 0 {
 				t.Fatalf("unenrolled discovery reached the store: %v, %v and %+v, %v", selectors, pendingErr, page, publishedErr)
 			}
-			if f.reads.Load() != tc.projectReads {
-				t.Errorf("Project snapshot reads = %d, want %d", f.reads.Load(), tc.projectReads)
+			if f.reads.Load() != 0 || f.pointReads.Load() != tc.pointReads {
+				t.Errorf("Project inventory reads = %d, Environment point reads = %d, want 0 and %d", f.reads.Load(), f.pointReads.Load(), tc.pointReads)
 			}
 		})
 	}
@@ -233,7 +309,11 @@ type projectProjectionFixture struct {
 	storeError          error
 	absent, unavailable string
 	badModel            bool
+	countOverride       int64
+	pageGeneration      uint64
+	finalGeneration     uint64
 	reads               atomic.Int32
+	pointReads          atomic.Int32
 	registrationMu      sync.Mutex
 	registrations       []RegistrationQuery
 }
@@ -293,14 +373,72 @@ func (f *projectProjectionFixture) transport(t *testing.T, peer string) ownerhtt
 	})
 }
 
-func (f *projectProjectionFixture) ReadVaultProjectionEnvironments(_ context.Context, accountID, projectID string) ([]store.VaultProjectionEnvironment, error) {
+func (f *projectProjectionFixture) checkProject(accountID, projectID string) {
 	if accountID != f.scope.AccountID || projectID != f.scope.ProjectID {
 		f.t.Error("project inventory queried different tenant coordinates")
 	}
-	if reads := f.reads.Add(1); reads > 1 && f.current != nil {
-		return f.current, f.storeError
+}
+
+func (f *projectProjectionFixture) ReadVaultProjectionProjectEpoch(_ context.Context, accountID, projectID string) (store.VaultProjectionProjectEpoch, error) {
+	f.checkProject(accountID, projectID)
+	rows, generation := f.snapshot, uint64(1)
+	if f.reads.Add(1) > 1 {
+		if f.current != nil {
+			rows = f.current
+		}
+		if f.finalGeneration != 0 {
+			generation = f.finalGeneration
+		}
 	}
-	return f.snapshot, f.storeError
+	count := int64(len(rows))
+	if f.countOverride != 0 {
+		count = f.countOverride
+	}
+	return store.VaultProjectionProjectEpoch{WALGeneration: generation, Count: count, Digest: issuerTestDigest(fmt.Sprint(rows))}, f.storeError
+}
+
+func (f *projectProjectionFixture) ReadVaultProjectionEnvironmentPage(_ context.Context, accountID, projectID string,
+	after *store.VaultProjectionEnvironmentCursor, limit int,
+) (store.VaultProjectionEnvironmentPage, error) {
+	f.checkProject(accountID, projectID)
+	f.reads.Add(1)
+	if limit != store.MaxVaultProjectionEnvironmentPage {
+		f.t.Errorf("inventory read page limit %d", limit)
+	}
+	remaining := f.snapshot
+	if after != nil {
+		i := slices.IndexFunc(remaining, func(row store.VaultProjectionEnvironment) bool {
+			return row.ApplicationID == after.ApplicationID && row.EnvironmentID == after.EnvironmentID
+		})
+		if i < 0 {
+			return store.VaultProjectionEnvironmentPage{}, store.ErrVaultProjectionEnvironmentCursor
+		}
+		remaining = remaining[i+1:]
+	}
+	result := store.VaultProjectionEnvironmentPage{WALGeneration: 1, Environments: remaining}
+	if f.pageGeneration != 0 {
+		result.WALGeneration = f.pageGeneration
+	}
+	if len(remaining) > limit {
+		result.Environments = remaining[:limit]
+		last := remaining[limit-1]
+		result.Next = &store.VaultProjectionEnvironmentCursor{ApplicationID: last.ApplicationID, EnvironmentID: last.EnvironmentID}
+	}
+	return result, f.storeError
+}
+
+func (f *projectProjectionFixture) ReadVaultProjectionEnvironment(_ context.Context, address store.Address) (store.VaultProjectionEnvironment, error) {
+	f.checkProject(address.AccountID, address.ProjectID)
+	f.pointReads.Add(1)
+	if f.storeError != nil {
+		return store.VaultProjectionEnvironment{}, f.storeError
+	}
+	for _, row := range f.snapshot {
+		if row.ApplicationID == address.ApplicationID && row.EnvironmentID == address.EnvironmentID {
+			return row, nil
+		}
+	}
+	return store.VaultProjectionEnvironment{}, store.ErrNotFound
 }
 
 func (f *projectProjectionFixture) CheckRegistration(ctx context.Context, query RegistrationQuery) (RegistrationFact, error) {

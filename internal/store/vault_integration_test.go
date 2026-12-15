@@ -565,55 +565,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		}
 	}
 	wal.reject.Store(false)
-	t.Run("confirmed project environments", func(t *testing.T) {
-		assertVaultProjectionEnvironments(t, repo, admin, wal, target, legacyCreatedAt)
-	})
 	assertReservationSQLState(t, Rollback(ctx, admin), "0A000")
-}
-
-func assertVaultProjectionEnvironments(t *testing.T, repo *Store, admin *pgxpool.Pool, wal *vaultFixtureWAL,
-	target Address, legacyCreatedAt time.Time,
-) {
-	t.Helper()
-	ctx := t.Context()
-	reservationFixtureExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed, created_at)
-		VALUES ('fixture-account','legacy-project','dev-app','dev-app',true,'2026-12-07T08:09:10.321Z'),
-			('fixture-account','legacy-project','pending-app','pending-app',false,now()),
-			('fixture-account','other-project','foreign-project-app','foreign-project-app',true,now()),
-			('other-account','legacy-project','foreign-account-app','foreign-account-app',true,now());
-		INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed, created_at)
-		VALUES ('fixture-account','legacy-project','dev-app','dev-environment','dev-environment',true,'2026-12-07T09:10:11.123Z'),
-			('fixture-account','legacy-project','dev-app','pending-environment','pending-environment',false,now()),
-			('fixture-account','legacy-project','pending-app','blocked-environment','blocked-environment',true,now()),
-			('fixture-account','other-project','foreign-project-app','other-project-environment','other-project-environment',true,now()),
-			('other-account','legacy-project','foreign-account-app','other-account-environment','other-account-environment',true,now());`)
-	result, err := repo.ReadVaultProjectionEnvironments(ctx, target.AccountID, target.ProjectID)
-	appVersion := time.Date(2026, 12, 7, 8, 9, 10, 0, time.UTC)
-	envVersion := time.Date(2026, 12, 7, 9, 10, 11, 0, time.UTC)
-	if err != nil || len(result) != 2 || result[0] != (VaultProjectionEnvironment{"dev-app", "dev-environment", appVersion, envVersion}) ||
-		result[1].ApplicationID != target.ApplicationID || result[1].EnvironmentID != target.EnvironmentID ||
-		!result[1].EnvironmentVersion.Equal(legacyCreatedAt.UTC().Truncate(time.Second)) {
-		t.Fatalf("project inventory = %+v, %v", result, err)
-	}
-	if empty, err := repo.ReadVaultProjectionEnvironments(ctx, target.AccountID, "no-environment"); err != nil || empty == nil || len(empty) != 0 {
-		t.Fatalf("confirmed empty inventory = %+v, %v", empty, err)
-	}
-	wal.reject.Store(true)
-	for _, project := range []string{target.ProjectID, "no-environment"} {
-		if inventory, err := repo.ReadVaultProjectionEnvironments(ctx, target.AccountID, project); inventory != nil || !errors.Is(err, ErrWALUnavailable) {
-			t.Fatalf("unconfirmed inventory = %+v, %v", inventory, err)
-		}
-	}
-	wal.reject.Store(false)
-	if _, err := admin.Exec(ctx, `INSERT INTO iori.environments (account_id, project_id, application_id, environment_id, name, confirmed)
-		SELECT $1, $2, CASE WHEN i % 2 = 0 THEN $3 ELSE 'dev-app' END,
-			'inventory-env-' || i, 'inventory-env-' || i, true FROM generate_series(1, $4::integer) AS i`,
-		target.AccountID, target.ProjectID, target.ApplicationID, MaxVaultProjectionEnvironments); err != nil {
-		t.Fatal(err)
-	}
-	if inventory, err := repo.ReadVaultProjectionEnvironments(ctx, target.AccountID, target.ProjectID); inventory != nil || !errors.Is(err, ErrResourceLimit) {
-		t.Fatalf("overflow inventory = %+v, %v", inventory, err)
-	}
 }
 
 func assertVaultPublishedProjectionPage(t *testing.T, repo *Store, address Address, after *VaultPublishedProjectionCursor,

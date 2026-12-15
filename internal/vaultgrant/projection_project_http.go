@@ -8,6 +8,8 @@ import (
 	"crypto/tls"
 	"net/http"
 
+	"github.com/google/uuid"
+
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -16,18 +18,35 @@ import (
 // ProjectProjectionPath is the reconciler-only Project Environment inventory.
 const ProjectProjectionPath = "/v1/read-vault-project-environments"
 
-const maxProjectProjectionResponse = 32 << 10
+const (
+	projectProjectionVersion     = 2
+	maxProjectProjectionResponse = 32 << 10
+)
 
 type projectProjectionPacket struct {
 	Version int `json:"version"`
 	ProjectProjectionRequest
+	EpochOnly     bool                     `json:"epochOnly,omitempty"`
+	WALGeneration string                   `json:"walGeneration,omitempty"`
+	After         *projectProjectionCursor `json:"after,omitempty"`
+}
+
+func (p projectProjectionPacket) valid() bool {
+	if p.Version != projectProjectionVersion || !p.ProjectProjectionRequest.valid() {
+		return false
+	}
+	if p.EpochOnly {
+		return p.WALGeneration == "" && p.After == nil
+	}
+	return validProjectWALGeneration(p.WALGeneration) && (p.After == nil || p.After.valid())
 }
 
 type projectProjectionReply struct {
-	Version       int                            `json:"version"`
-	AttemptID     string                         `json:"attemptId"`
-	RequestDigest string                         `json:"requestDigest"`
-	Environments  []ProjectProjectionEnvironment `json:"environments"`
+	Version       int                     `json:"version"`
+	AttemptID     string                  `json:"attemptId"`
+	RequestDigest string                  `json:"requestDigest"`
+	Epoch         *projectProjectionEpoch `json:"epoch,omitempty"`
+	Page          *projectProjectionPage  `json:"page,omitempty"`
 }
 
 type projectProjectionAccess map[string]map[ProjectProjectionScope]struct{}
@@ -59,7 +78,7 @@ func (h *projectionAuthorityHandler) serveProjectEnvironments(ctx context.Contex
 	peer string, raw []byte,
 ) {
 	var packet projectProjectionPacket
-	if !jwsv1.DecodeCanonical(raw, &packet) || packet.Version != projectionAuthorityVersion || !packet.ProjectProjectionRequest.valid() {
+	if !jwsv1.DecodeCanonical(raw, &packet) || !packet.valid() {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
@@ -68,13 +87,18 @@ func (h *projectionAuthorityHandler) serveProjectEnvironments(ctx context.Contex
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
-	environments, err := h.authority.readProjectEnvironments(ctx, packet.ProjectProjectionRequest)
+	reply := projectProjectionReply{Version: packet.Version, AttemptID: packet.AttemptID, RequestDigest: taggedSHA256(raw)}
+	var err error
+	if packet.EpochOnly {
+		reply.Epoch, err = h.authority.readProjectEpoch(ctx, packet.Scope)
+	} else {
+		reply.Page, err = h.authority.readProjectPage(ctx, packet)
+	}
 	if err != nil {
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
-	h.writeReply(ctx, w, state, projectProjectionReply{Version: packet.Version, AttemptID: packet.AttemptID,
-		RequestDigest: taggedSHA256(raw), Environments: environments}, maxProjectProjectionResponse)
+	h.writeReply(ctx, w, state, reply, maxProjectProjectionResponse)
 }
 
 func (h *projectionAuthorityHandler) authorizeProjectionDiscovery(ctx context.Context, w http.ResponseWriter, peer string,
@@ -125,15 +149,60 @@ func (c *ProjectProjectionClient) ReadProjectEnvironments(ctx context.Context, i
 	if !input.valid() {
 		return nil, vaultkv.ErrInvalid
 	}
-	body, err := projectionAuthorityJSON(projectProjectionPacket{Version: projectionAuthorityVersion, ProjectProjectionRequest: input})
+	epochRequest := projectProjectionPacket{Version: projectProjectionVersion, ProjectProjectionRequest: input, EpochOnly: true}
+	initial, err := c.readProjectReply(ctx, epochRequest)
 	if err != nil {
+		return nil, err
+	}
+	epoch := *initial.Epoch
+	environments := make([]ProjectProjectionEnvironment, 0, epoch.Count)
+	pageRequest := projectProjectionPacket{Version: projectProjectionVersion, ProjectProjectionRequest: input, WALGeneration: epoch.WALGeneration}
+	for remaining := epoch.Count; remaining > 0; {
+		reply, err := c.challengeProjectReply(ctx, pageRequest)
+		if err != nil {
+			return nil, err
+		}
+		page := reply.Page
+		scanned := int64(page.Scanned)
+		if scanned == 0 || scanned > remaining || (page.Next == nil) != (scanned == remaining) {
+			return nil, vaultkv.ErrUnavailable
+		}
+		environments = append(environments, page.Environments...)
+		remaining -= scanned
+		pageRequest.After = page.Next
+	}
+	final, err := c.challengeProjectReply(ctx, epochRequest)
+	if err != nil || ctx.Err() != nil || *final.Epoch != epoch || !input.MatchesEnvironments(environments) {
 		return nil, vaultkv.ErrUnavailable
+	}
+	return environments, nil
+}
+
+func (c *ProjectProjectionClient) challengeProjectReply(ctx context.Context, request projectProjectionPacket) (projectProjectionReply, error) {
+	attempt, err := uuid.NewRandom()
+	if err != nil {
+		return projectProjectionReply{}, vaultkv.ErrUnavailable
+	}
+	request.AttemptID = attempt.String()
+	return c.readProjectReply(ctx, request)
+}
+
+func (c *ProjectProjectionClient) readProjectReply(ctx context.Context, request projectProjectionPacket) (projectProjectionReply, error) {
+	body, err := projectionAuthorityJSON(request)
+	if err != nil {
+		return projectProjectionReply{}, vaultkv.ErrUnavailable
 	}
 	raw, err := c.client.Post(ctx, body)
 	var reply projectProjectionReply
-	if err != nil || ctx.Err() != nil || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != projectionAuthorityVersion ||
-		reply.AttemptID != input.AttemptID || reply.RequestDigest != taggedSHA256(body) || !input.MatchesEnvironments(reply.Environments) || ctx.Err() != nil {
-		return nil, vaultkv.ErrUnavailable
+	if err != nil || ctx.Err() != nil || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != request.Version ||
+		reply.AttemptID != request.AttemptID || reply.RequestDigest != taggedSHA256(body) {
+		return projectProjectionReply{}, vaultkv.ErrUnavailable
 	}
-	return reply.Environments, nil
+	if request.EpochOnly && reply.Page == nil && reply.Epoch != nil && reply.Epoch.valid() {
+		return reply, nil
+	}
+	if !request.EpochOnly && reply.Epoch == nil && reply.Page != nil && reply.Page.valid(request) {
+		return reply, nil
+	}
+	return projectProjectionReply{}, vaultkv.ErrUnavailable
 }

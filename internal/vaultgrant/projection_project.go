@@ -5,7 +5,7 @@ package vaultgrant
 
 import (
 	"context"
-	"slices"
+	"errors"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -61,15 +61,13 @@ func (q ProjectProjectionRequest) MatchesEnvironments(environments []ProjectProj
 }
 
 func validProjectProjectionEnvironments(environments []ProjectProjectionEnvironment) bool {
-	if environments == nil || len(environments) > store.MaxVaultProjectionEnvironments {
+	if environments == nil || len(environments) > maxProjectProjectionEnvironments {
 		return false
 	}
 	seen := make(map[string]struct{}, len(environments))
 	var previous ProjectProjectionEnvironment
 	for _, environment := range environments {
-		if !jwsv1.ValidApplicationID(environment.ApplicationID) || !jwsv1.ValidEnvironmentID(environment.EnvironmentID) ||
-			!validScopeInstant(environment.ApplicationVersion) || environment.ApplicationVersion != environment.ApplicationVersion.UTC() ||
-			!validScopeInstant(environment.EnvironmentVersion) || environment.EnvironmentVersion != environment.EnvironmentVersion.UTC() ||
+		if !environment.valid() ||
 			environment.ApplicationID < previous.ApplicationID ||
 			(environment.ApplicationID == previous.ApplicationID && (environment.EnvironmentID <= previous.EnvironmentID ||
 				environment.ApplicationVersion != previous.ApplicationVersion)) {
@@ -84,6 +82,17 @@ func validProjectProjectionEnvironments(environments []ProjectProjectionEnvironm
 	return true
 }
 
+func (e ProjectProjectionEnvironment) valid() bool {
+	return jwsv1.ValidApplicationID(e.ApplicationID) && jwsv1.ValidEnvironmentID(e.EnvironmentID) &&
+		validScopeInstant(e.ApplicationVersion) && e.ApplicationVersion == e.ApplicationVersion.UTC() &&
+		validScopeInstant(e.EnvironmentVersion) && e.EnvironmentVersion == e.EnvironmentVersion.UTC()
+}
+
+func projectProjectionFromStore(row store.VaultProjectionEnvironment) ProjectProjectionEnvironment {
+	return ProjectProjectionEnvironment{ApplicationID: row.ApplicationID, EnvironmentID: row.EnvironmentID,
+		ApplicationVersion: row.ApplicationVersion.UTC(), EnvironmentVersion: row.EnvironmentVersion.UTC()}
+}
+
 // ProjectProjectionSource reads the complete current Environment inventory of
 // the exact enrolled Project.
 type ProjectProjectionSource interface {
@@ -91,30 +100,13 @@ type ProjectProjectionSource interface {
 }
 
 type ProjectProjectionStore interface {
-	ReadVaultProjectionEnvironments(ctx context.Context, accountID, projectID string) ([]store.VaultProjectionEnvironment, error)
+	ReadVaultProjectionEnvironment(context.Context, store.Address) (store.VaultProjectionEnvironment, error)
+	ReadVaultProjectionProjectEpoch(ctx context.Context, accountID, projectID string) (store.VaultProjectionProjectEpoch, error)
+	ReadVaultProjectionEnvironmentPage(ctx context.Context, accountID, projectID string,
+		after *store.VaultProjectionEnvironmentCursor, limit int) (store.VaultProjectionEnvironmentPage, error)
 }
 
 const projectRegistrationReadLimit = 4
-
-func (a *ProjectionAuthority) readProjectEnvironments(ctx context.Context, query ProjectProjectionRequest) ([]ProjectProjectionEnvironment, error) {
-	if !query.valid() || query.InstallationID != a.profile.InstallationID || query.ProfileDigest != a.profile.VaultProfileDigest {
-		return nil, vaultkv.ErrInvalid
-	}
-	environments, err := a.readProjectSnapshot(ctx, query.Scope)
-	if err != nil {
-		return nil, err
-	}
-	registered, err := a.registeredProjectEnvironments(ctx, query.Scope, environments)
-	if err != nil {
-		return nil, err
-	}
-	// A local registration may move while the live authority is being read.
-	current, err := a.readProjectSnapshot(ctx, query.Scope)
-	if err != nil || !slices.Equal(environments, current) || ctx.Err() != nil {
-		return nil, vaultkv.ErrUnavailable
-	}
-	return registered, nil
-}
 
 func (a *ProjectionAuthority) registeredProjectEnvironments(ctx context.Context, scope ProjectProjectionScope,
 	environments []ProjectProjectionEnvironment,
@@ -171,45 +163,30 @@ func (a *ProjectionAuthority) registeredProjectEnvironments(ctx context.Context,
 	return result, nil
 }
 
-func (a *ProjectionAuthority) readProjectSnapshot(ctx context.Context, scope ProjectProjectionScope) ([]ProjectProjectionEnvironment, error) {
-	if ctx.Err() != nil || !protectedDependencies(a.projectInventory) {
-		return nil, vaultkv.ErrUnavailable
-	}
-	snapshot, err := a.projectInventory.ReadVaultProjectionEnvironments(ctx, scope.AccountID, scope.ProjectID)
-	if err != nil || ctx.Err() != nil || snapshot == nil || len(snapshot) > store.MaxVaultProjectionEnvironments {
-		return nil, vaultkv.ErrUnavailable
-	}
-	environments := make([]ProjectProjectionEnvironment, 0, len(snapshot))
-	for _, environment := range snapshot {
-		environments = append(environments, ProjectProjectionEnvironment{
-			ApplicationID: environment.ApplicationID, EnvironmentID: environment.EnvironmentID,
-			ApplicationVersion: environment.ApplicationVersion.UTC(), EnvironmentVersion: environment.EnvironmentVersion.UTC(),
-		})
-	}
-	if !validProjectProjectionEnvironments(environments) {
-		return nil, vaultkv.ErrUnavailable
-	}
-	return environments, nil
-}
-
 func (a *ProjectionAuthority) projectEnvironmentRegistered(ctx context.Context, scope ProjectionIntentEnrollment) (bool, error) {
-	project := scope.projectScope()
-	environments, err := a.readProjectSnapshot(ctx, project)
-	if err != nil {
+	if ctx.Err() != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	address := store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID,
+		ApplicationID: scope.ApplicationID, EnvironmentID: scope.EnvironmentID}
+	row, err := a.projectInventory.ReadVaultProjectionEnvironment(ctx, address)
+	switch {
+	case ctx.Err() != nil:
+		return false, vaultkv.ErrUnavailable
+	case errors.Is(err, store.ErrNotFound):
+		return false, nil
+	case err != nil:
+		return false, vaultkv.ErrUnavailable
+	}
+	environment := projectProjectionFromStore(row)
+	if !environment.valid() || environment.ApplicationID != address.ApplicationID || environment.EnvironmentID != address.EnvironmentID {
+		return false, vaultkv.ErrUnavailable
+	}
+	registered, err := a.observeProjectionApplication(ctx, address, environment.ApplicationVersion)
+	if err != nil || !registered {
 		return false, err
 	}
-	for _, environment := range environments {
-		if environment.ApplicationID != scope.ApplicationID || environment.EnvironmentID != scope.EnvironmentID {
-			continue
-		}
-		address := project.environmentAddress(environment)
-		registered, err := a.observeProjectionApplication(ctx, address, environment.ApplicationVersion)
-		if err != nil || !registered {
-			return false, err
-		}
-		return a.observeProjectionEnvironment(ctx, address, environment.EnvironmentVersion)
-	}
-	return false, nil
+	return a.observeProjectionEnvironment(ctx, address, environment.EnvironmentVersion)
 }
 
 func (s ProjectionIntentEnrollment) projectScope() ProjectProjectionScope {
