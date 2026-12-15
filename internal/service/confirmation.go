@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
@@ -108,6 +109,7 @@ func (s *Service) WithConfirmation(config ConfirmationConfig) (*Service, error) 
 		return nil, errors.New("registration confirmation requires a repository, pinned model, verifier and authorities")
 	}
 	profiles := make(map[provisionerIdentity]string, len(config.Provisioners))
+	profileCounts := make(map[string]int, len(config.Provisioners))
 	for _, profile := range config.Provisioners {
 		identity := provisionerIdentity{profile.SubjectID, profile.ClientID}
 		kind, id, ok := strings.Cut(identity.subjectID, ":")
@@ -116,6 +118,12 @@ func (s *Service) WithConfirmation(config ConfirmationConfig) (*Service, error) 
 			return nil, errors.New("invalid registration provisioner profile")
 		}
 		profiles[identity] = profile.Name
+		profileCounts[profile.Name]++
+	}
+	for _, name := range config.Proofs.LiveProjectProfiles() {
+		if profileCounts[name] != 1 {
+			return nil, errors.New("live Project registration key requires one installed provisioner subject and client for its profile")
+		}
 	}
 	config.Provisioners = nil
 	if config.Now == nil {
@@ -169,11 +177,22 @@ func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input
 		}
 		return operationMessage(receipt)
 	}
-	proof, proofErr := cfg.config.Proofs.Verify(input.GetRegistrationProof(), cfg.config.Now(), regproof.Attempt{
+	checkRegistry := sync.OnceValue(func() error { return cfg.checkRegistry(ctx, query) })
+	var liveAccessErr error
+	proof, proofErr := cfg.config.Proofs.VerifyForConfirmation(input.GetRegistrationProof(), cfg.config.Now(), regproof.Attempt{
 		Kind: kind, ResourceID: id, CatalogRevision: input.GetCatalogRevision(), Reservation: regproof.Address(row.Address),
 		CreatedAt: row.CreatedAt, ActiveCatalogRevision: cfg.config.CatalogRevision, ProvisionerProfile: profile,
+	}, func(checked regproof.Attempt) error {
+		if err := registrationReadError(checkRegistry(), false); err != nil {
+			return err
+		}
+		liveAccessErr = s.checkConfirmationAccess(ctx, caller, rpc, checked.Reservation.ApplicationID)
+		return liveAccessErr
 	})
-	registryErr := cfg.checkRegistry(ctx, query)
+	if liveAccessErr != nil {
+		return nil, liveAccessErr
+	}
+	registryErr := checkRegistry()
 	var initiatorAllowed bool
 	if rpc == store.ConfirmEnvironmentRPC && !row.Confirmed {
 		initiatorAllowed, err = cfg.environmentInitiatorAllowed(ctx, caller.actor, row)
@@ -257,7 +276,7 @@ func (s *Service) authorizeConfirmation(ctx context.Context, caller attempt, rpc
 		if !applicationIDPattern.MatchString(id) {
 			return store.Registration{}, "", apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/applicationId", "FORMAT", "invalid application ID")
 		}
-		if err := s.checkAccess(ctx, caller, "iori_application:"+id, "v_confirmapplicationregistration", ""); err != nil {
+		if err := s.checkConfirmationAccess(ctx, caller, rpc, id); err != nil {
 			return store.Registration{}, "", err
 		}
 	} else if !environmentIDPattern.MatchString(id) {
@@ -272,7 +291,7 @@ func (s *Service) authorizeConfirmation(ctx context.Context, caller attempt, rpc
 		if address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
 			return store.Registration{}, "", apierror.NotFound()
 		}
-		if err := s.checkAccess(ctx, caller, "iori_application:"+row.Address.ApplicationID, "v_confirmenvironmentregistration", ""); err != nil {
+		if err := s.checkConfirmationAccess(ctx, caller, rpc, address.ApplicationID); err != nil {
 			return store.Registration{}, "", err
 		}
 		return row, profile, nil
@@ -288,6 +307,14 @@ func (s *Service) authorizeConfirmation(ctx context.Context, caller attempt, rpc
 		return store.Registration{}, "", apierror.NotFound()
 	}
 	return row, profile, nil
+}
+
+func (s *Service) checkConfirmationAccess(ctx context.Context, caller attempt, rpc, applicationID string) error {
+	relation := "v_confirmapplicationregistration"
+	if rpc == store.ConfirmEnvironmentRPC {
+		relation = "v_confirmenvironmentregistration"
+	}
+	return s.checkAccess(ctx, caller, "iori_application:"+applicationID, relation, "")
 }
 
 func newConfirmation(caller attempt, rpc string, address store.Address, input *ioriv1.ConfirmRegistrationInput) store.ConfirmationRequest {

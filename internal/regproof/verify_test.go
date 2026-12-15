@@ -230,6 +230,84 @@ func TestRejectsSignerWithoutScopeForReservation(t *testing.T) {
 	reject(t, f.verifier(t), f.vector.CompactJWS, f, regproof.ErrEvidenceInvalid, "registrationProof")
 }
 
+func TestLiveProjectProofRequiresExactAuthorizedReservation(t *testing.T) {
+	f := publishedRegistration(t)
+	expected, err := f.verifier(t).Verify(f.vector.CompactJWS, f.now, f.attempt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.key.Scopes = nil
+	f.key.LiveProject = &regproof.LiveProjectTrust{ProvisionerProfile: fixtureProfile, Kinds: []regproof.Kind{regproof.Environment}}
+	verifier := f.verifier(t)
+	f.key.LiveProject.Kinds[0] = regproof.Application
+	f.key.LiveProject.ProvisionerProfile = "changed-after-installation"
+	reject(t, verifier, f.vector.CompactJWS, f, regproof.ErrEvidenceInvalid, "registrationProof")
+
+	if profiles := verifier.LiveProjectProfiles(); len(profiles) != 1 || profiles[0] != fixtureProfile {
+		t.Fatalf("installed live provisioner profiles = %v", profiles)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*regproof.Attempt)
+	}{
+		{"other provisioner", func(a *regproof.Attempt) { a.ProvisionerProfile = "other-provisioner" }},
+		{"other account", func(a *regproof.Attempt) { a.Reservation.AccountID = "acc_other" }},
+		{"other project", func(a *regproof.Attempt) { a.Reservation.ProjectID = "prj_other" }},
+		{"other application", func(a *regproof.Attempt) { a.Reservation.ApplicationID = "iap-1123456789abcdefg" }},
+		{"other source version", func(a *regproof.Attempt) { a.CreatedAt = a.CreatedAt.Add(time.Second) }},
+		{"other catalog", func(a *regproof.Attempt) { a.ActiveCatalogRevision = "previous-catalog" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			attempt := f.attempt
+			tc.change(&attempt)
+			if _, err := verifier.VerifyForConfirmation(f.vector.CompactJWS, f.now, attempt, func(regproof.Attempt) error {
+				t.Fatal("a mismatched proof cannot request live authorization")
+				return nil
+			}); err == nil {
+				t.Fatal("mismatched proof accepted")
+			}
+		})
+	}
+	denied := errors.New("authorization denied")
+	got, err := verifier.VerifyForConfirmation(f.vector.CompactJWS, f.now, f.attempt, func(regproof.Attempt) error {
+		return denied
+	})
+	if !errors.Is(err, denied) || got != (regproof.Verified{}) {
+		t.Fatalf("live authorization denial = %+v, %v", got, err)
+	}
+	var checked bool
+	got, err = verifier.VerifyForConfirmation(f.vector.CompactJWS, f.now, f.attempt, func(attempt regproof.Attempt) error {
+		checked = true
+		if attempt != f.attempt {
+			t.Fatalf("authorization received a different attempt: %+v", attempt)
+		}
+		return nil
+	})
+	if err != nil || !checked || got != expected {
+		t.Fatalf("live confirmed evidence = %+v, %v", got, err)
+	}
+}
+
+func TestLiveProjectTrustCannotReuseStaticScopeOrKey(t *testing.T) {
+	f := publishedRegistration(t)
+	live := f.key
+	live.LiveProject = &regproof.LiveProjectTrust{ProvisionerProfile: fixtureProfile, Kinds: []regproof.Kind{regproof.Environment}}
+	if _, err := regproof.NewVerifier("iori-fixture", []regproof.TrustedKey{live}); err == nil {
+		t.Fatal("combined live and static trust accepted")
+	}
+	live.Scopes = nil
+	live.KeyID = "live-profile-key"
+	for _, keys := range [][]regproof.TrustedKey{{f.key, live}, {live, f.key}} {
+		if _, err := regproof.NewVerifier("iori-fixture", keys); err == nil {
+			t.Fatal("live verifier accepted key material used by a static registration key")
+		}
+	}
+	live.LiveProject.Kinds = []regproof.Kind{regproof.Environment, regproof.Environment}
+	if _, err := regproof.NewVerifier("iori-fixture", []regproof.TrustedKey{live}); err == nil {
+		t.Fatal("duplicate live registration kind accepted")
+	}
+}
+
 func TestRejectsOtherTenantWithSignerTrustedInBothScopes(t *testing.T) {
 	for _, test := range []struct {
 		name      string

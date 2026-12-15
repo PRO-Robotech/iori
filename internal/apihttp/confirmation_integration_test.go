@@ -74,6 +74,7 @@ type confirmationAuthority struct {
 	reserverGate    atomic.Pointer[confirmationReserverGate]
 	revokeAppAction atomic.Bool
 	revokeEnvAction atomic.Bool
+	revokeAppOnRead atomic.Bool
 }
 
 type confirmationTarget struct {
@@ -231,23 +232,38 @@ func (a *confirmationAuthority) CheckRegistration(_ context.Context, query servi
 	case registrationIncompleteAncestors:
 		snapshot.Ancestors = snapshot.Ancestors[:1]
 	}
+	if query.Address == target.app && a.revokeAppOnRead.Swap(false) {
+		a.revokeAppAction.Store(true)
+	}
 	return snapshot, nil
 }
 
 func TestW2ConfirmRegistration(t *testing.T) {
+	testW2ConfirmRegistration(t, false)
+}
+
+func TestW2LiveProjectConfirmRegistration(t *testing.T) {
+	testW2ConfirmRegistration(t, true)
+}
+
+func testW2ConfirmRegistration(t *testing.T, liveProject bool) {
+	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
-		t.Skip("run scripts/test-dl01.sh '^TestW2ConfirmRegistration$' to start the isolated PostgreSQL fixture")
+		t.Skip("run scripts/test-dl01.sh to start the isolated PostgreSQL confirmation fixture")
 	}
 	ctx := t.Context()
-	const database = "iori_w2_confirmation_test"
+	database, runtimeRole := "iori_w2_confirmation_test", "iori_w2_confirm_runtime"
+	if liveProject {
+		database, runtimeRole = "iori_w2_live_registration_test", "iori_w2_live_registration_runtime"
+	}
 	admin := newTestDatabase(t, socket, database)
-	mustExec(t, admin, `CREATE ROLE iori_w2_confirm_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION`)
-	mustExec(t, admin, `GRANT iori_runtime TO iori_w2_confirm_runtime`)
+	mustExec(t, admin, "CREATE ROLE "+runtimeRole+" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION")
+	mustExec(t, admin, "GRANT iori_runtime TO "+runtimeRole)
 	base := new(testAuthorities)
 	authorities := &confirmationAuthority{testAuthorities: base}
 	authorities.epoch.Store(time.Now().Unix())
-	repo, err := store.New(testPoolInDB(t, socket, "iori_w2_confirm_runtime", database), base)
+	repo, err := store.New(testPoolInDB(t, socket, runtimeRole, database), base)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -268,23 +284,47 @@ func TestW2ConfirmRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	signing := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{0x43}, ed25519.SeedSize))
-	verifier, err := regproof.NewVerifier(confirmationAudience, []regproof.TrustedKey{{
+	trustedKey := regproof.TrustedKey{
 		Issuer: confirmationIssuer, KeyID: confirmationKeyID, PublicKey: signing.Public().(ed25519.PublicKey),
 		Scopes: []regproof.Scope{
 			{Kind: regproof.Application, AccountID: fixtureAccount, ProjectID: fixtureProject, ProvisionerProfile: confirmationProfile},
 			{Kind: regproof.Application, AccountID: fixtureAccount, ProjectID: confirmationOtherProject, ProvisionerProfile: confirmationProfile},
 			{Kind: regproof.Environment, AccountID: fixtureAccount, ProjectID: fixtureProject, ProvisionerProfile: confirmationProfile},
 		},
-	}})
+	}
+	if liveProject {
+		trustedKey.Scopes = nil
+		trustedKey.LiveProject = &regproof.LiveProjectTrust{
+			ProvisionerProfile: confirmationProfile,
+			Kinds:              []regproof.Kind{regproof.Application, regproof.Environment},
+		}
+	}
+	verifier, err := regproof.NewVerifier(confirmationAudience, []regproof.TrustedKey{trustedKey})
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err = svc.WithConfirmation(service.ConfirmationConfig{
+	confirmation := service.ConfirmationConfig{
 		Registry: authorities, Initiators: authorities, Proofs: verifier,
 		Provisioners:    []service.ProvisionerProfile{{SubjectID: confirmationSubject, ClientID: confirmationClient, Name: confirmationProfile}},
 		CatalogRevision: confirmationCatalog, ModelRevision: confirmationModel, ModelDigest: confirmationModelDigest,
 		Now: authorities.now,
-	})
+	}
+	if liveProject {
+		for _, profiles := range [][]service.ProvisionerProfile{
+			{{SubjectID: confirmationSubject, ClientID: confirmationClient, Name: "other-profile"}},
+			{
+				confirmation.Provisioners[0],
+				{SubjectID: confirmationSubject, ClientID: "other-client", Name: confirmationProfile},
+			},
+		} {
+			misconfigured := confirmation
+			misconfigured.Provisioners = profiles
+			if _, err := svc.WithConfirmation(misconfigured); err == nil {
+				t.Fatal("live Project signer must bind exactly one installed subject and client")
+			}
+		}
+	}
+	svc, err = svc.WithConfirmation(confirmation)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,6 +415,14 @@ func TestW2ConfirmRegistration(t *testing.T) {
 		confirm(t, appPath, appProof, appKey).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 		assertConfirmationState(t, admin, target, false, false, 1)
 	})
+	if liveProject {
+		t.Run("live_registration_requires_current_caller_after_native_read", func(t *testing.T) {
+			authorities.revokeAppOnRead.Store(true)
+			defer authorities.revokeAppAction.Store(false)
+			confirm(t, appPath, appProof, appKey).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+			assertConfirmationState(t, admin, target, false, false, 1)
+		})
+	}
 
 	firstApp := confirm(t, appPath, appProof, appKey)
 	appOp := decodeConfirmation(t, firstApp, target.app)
