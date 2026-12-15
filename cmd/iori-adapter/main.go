@@ -19,7 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll> --config PATH"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll> --config PATH"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -44,9 +44,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if open == nil {
 		switch mode {
 		case "openbao-binding-lease":
-			open = apiconfig.OpenOpenBaoBindingLeaseOwner
+			open = proxyOpener(apiconfig.OpenOpenBaoBindingLeaseOwner)
 		case "workload-delivery":
-			open = openWorkloadDelivery
+			open = proxyOpener(openWorkloadDelivery)
 		case "proxy", "portal-enroll", "controller-enroll", "openbao-binding-enrollment":
 		default:
 			fmt.Fprintln(stderr, usage)
@@ -112,8 +112,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
-	defer release()
-	if err := apiserver.ServeOwner(ctx, server, mode); err != nil {
+	err = apiserver.ServeOwner(ctx, server, mode)
+	if release != nil {
+		err = errors.Join(err, release())
+	}
+	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}

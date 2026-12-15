@@ -210,7 +210,12 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.remove_component(ADMIN)
             for asset in V41_HELM_ADDITIONS:
                 del self.metadata["siteAssets"][asset]
-                (self.bundle / asset).unlink()
+                path = self.bundle / asset
+                path.unlink()
+                for directory in path.parents:
+                    if directory == self.bundle or any(directory.iterdir()):
+                        break
+                    directory.rmdir()
             self.metadata["version"] = 40
         if self.metadata["version"] == 40:
             for asset in (*V40_HELM_ADDITIONS, V40_KANAME_INSTALLATION):
