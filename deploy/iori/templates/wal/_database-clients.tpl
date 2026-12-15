@@ -9,7 +9,7 @@ true
 {{- define "iori.databaseClientsSelectors" -}}
 {{- $clients := list (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api") -}}
 {{- if .Values.vaultRoute.enabled -}}
-  {{- $clients = append $clients (dict "app.kubernetes.io/name" "iori-vault-route" "app.kubernetes.io/instance" "iori-vault-route") -}}
+  {{- $clients = append $clients (include "iori.vaultRoutePeerLabels" . | fromJson) -}}
 {{- end -}}
 {{- $callers := (.Values.walOwner | default dict).allowedCallers | default dict -}}
 {{- range (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $callers) | fromJsonArray) -}}

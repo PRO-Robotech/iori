@@ -214,7 +214,7 @@
 {{- $apiPeer := dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api")) -}}
 {{- $ingressPeers := list $apiPeer -}}
 {{- if hasKey $additional "vaultRoute" -}}
-  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-vault-route" "app.kubernetes.io/instance" "iori-vault-route"))) -}}
+  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.vaultRoutePeerLabels" . | fromJson))) -}}
 {{- end -}}
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}

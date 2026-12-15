@@ -26,10 +26,10 @@ true
 {{- $peers := list -}}
 {{- range list
   (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api")
-  (dict "app.kubernetes.io/name" "iori-vault-route" "app.kubernetes.io/instance" "iori-vault-route") -}}
+  (include "iori.vaultRoutePeerLabels" .root | fromJson) -}}
 {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" .)) -}}
 {{- end -}}
-{{- if .workloadCallers -}}
+{{- if .proof.workloadCallers -}}
   {{- range list
     (dict "app.kubernetes.io/name" "iori-workload-delivery-owner" "app.kubernetes.io/instance" "iori-workload-delivery-owner")
     (dict "app.kubernetes.io/name" "iori-vault-route" "app.kubernetes.io/instance" "iori-vault-workload-route") -}}
@@ -270,7 +270,7 @@ true
 {{- $egress := include "iori.vaultProjectionEgressRules" $network | fromYamlArray -}}
 {{- $ingress := list -}}
 {{- if eq $mode "proof" -}}
-  {{- $ingress = include "iori.vaultProjectionProofPeers" $config.proof | fromJsonArray -}}
+  {{- $ingress = include "iori.vaultProjectionProofPeers" (dict "root" $ "proof" $config.proof) | fromJsonArray -}}
 {{- end -}}
 {{- $sources := include "iori.vaultProjectionDatabaseSources" (dict "name" $name "cluster" $clusterName) | fromJsonArray -}}
 {{- $_ := set $profiles $mode (dict "name" $name "mode" (printf "vault-projection-%s" $mode) "config" $config

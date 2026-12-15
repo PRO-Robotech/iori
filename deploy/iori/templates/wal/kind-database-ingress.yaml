@@ -113,9 +113,7 @@ spec:
               app.kubernetes.io/instance: iori-api
         {{- if .Values.vaultRoute.enabled }}
         - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: iori-vault-route
-              app.kubernetes.io/instance: iori-vault-route
+            matchLabels: {{ include "iori.vaultRoutePeerLabels" . | fromJson | toYaml | nindent 14 }}
         {{- end }}
         {{- with (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" ($walOwner.allowedCallers | default dict)) | fromJsonArray) }}
         {{- . | toYaml | nindent 8 }}

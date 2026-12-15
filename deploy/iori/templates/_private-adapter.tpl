@@ -164,6 +164,13 @@ spec:
   {{- $route = include "iori.routeReferenceProfile" . | fromJson -}}
   {{- $profiles = append $profiles $route -}}
 {{- end -}}
+{{- $vaultRoute := dict -}}
+{{- $vaultRouteLabels := dict -}}
+{{- if include "iori.vaultRouteInProxy" . -}}
+  {{- $vaultRoute = include "iori.vaultRouteProfile" . | fromJson -}}
+  {{- $vaultRouteLabels = include "iori.vaultRoutePeerLabels" . | fromJson -}}
+  {{- $profiles = append $profiles $vaultRoute -}}
+{{- end -}}
 {{- $proof := dict -}}
 {{- $proofLabels := dict -}}
 {{- if include "iori.vaultProjectionProofInProxy" . -}}
@@ -211,7 +218,7 @@ spec:
   {{- end -}}
 {{- end -}}
 {{- $portNumbers := dict "registry" 8443 "route-reference" 9443 "postgres-wal" (include "iori.walOwnerPort" $name | int)
-                        "vault-projection-proof" (include "iori.vaultProjectionProofPort" . | int) -}}
+                        "vault-projection-proof" (include "iori.vaultProjectionProofPort" . | int) "openbao-user" 13443 -}}
 {{- $portNames := list -}}
 {{- $ports := list -}}
 {{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
@@ -233,10 +240,16 @@ spec:
     {{- $portName = "vault-proof" -}}
     {{- $selector = $proofLabels -}}
     {{- $listen = $profile.config.proof.listen -}}
-  {{- else if $proof -}}
-    {{- range list "tls.crt" "tls.key" -}}
-      {{- if eq (get $proof.files . | trim) (get $profile.files . | trim) -}}
-        {{- fail "the proxy Vault projection proof listener requires its own TLS certificate and private key" -}}
+  {{- else if eq $mode "openbao-user" -}}
+    {{- $portName = "vault-route" -}}
+    {{- $selector = $vaultRouteLabels -}}
+  {{- end -}}
+  {{- range $label, $vaultProfile := dict "Vault projection proof" $proof "Vault route" $vaultRoute -}}
+    {{- if and $vaultProfile (ne $mode $vaultProfile.mode) -}}
+      {{- range list "tls.crt" "tls.key" -}}
+        {{- if eq (get $vaultProfile.files . | trim) (get $profile.files . | trim) -}}
+          {{- fail (printf "the proxy %s listener requires its own TLS certificate and private key" $label) -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
@@ -367,7 +380,7 @@ spec:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   template:
     metadata:
-      labels: {{ merge (deepCopy $labels) $proofLabels | toYaml | nindent 8 }}
+      labels: {{ merge (deepCopy $labels) $proofLabels $vaultRouteLabels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $revision | quote }}
     spec:
       serviceAccountName: {{ $name }}
