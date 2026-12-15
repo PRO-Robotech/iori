@@ -1,4 +1,3 @@
-phase: initialize
 projectionCertificateAuth:
   enabled: false
   certificates:
@@ -10,7 +9,3 @@ projectionCertificateAuth:
   profileDigest: ""
   subjects: []
   groupIds: []
-  kubernetes:
-    apiServerIP: ""
-    apiServerNodeIP: ""
-    apiServerNodePort: 6443

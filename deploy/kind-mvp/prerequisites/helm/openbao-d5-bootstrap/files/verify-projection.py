@@ -4,24 +4,18 @@
 import hashlib
 import http.client
 import json
-import os
 from pathlib import Path
 import re
 import ssl
-import sys
 
 import verify_jwt_profile
 from verify_jwt_profile import Failure
 
 TRUST = Path("/etc/iori-trust")
 VERIFIER = Path("/etc/iori-verifier")
-KUBE = Path("/etc/iori-kube")
 OPENBAO = "openbao.prt-openbao.svc.cluster.local"
 MOUNT = "iori-projection-cert"
 JWT_MOUNT = "iori-kind"
-RESULT = "openbao-iori-projection-cert-profile"
-READY = "iori.pro-robotech.io/openbao-projection-ready"
-KUBE_PATH = "/api/v1/namespaces/prt-openbao/configmaps/" + RESULT
 MAX_RESPONSE = 1 << 20
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}"
@@ -314,55 +308,3 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
     finally:
         request(OPENBAO, 8200, trust, "POST", "/v1/auth/token/revoke-self", "revoke projection verifier lease",
                 headers=headers, body={}, server_leaf=server_leaf, status=204)
-
-
-def publish(profile):
-    trust = ssl.create_default_context(cafile=KUBE / "ca.crt")
-    token = (KUBE / "token").read_text().strip()
-    headers = {"Authorization": "Bearer " + token}
-    host = os.environ["IORI_PROJECTION_KUBE_IP"]
-    data = {"profile.json": json.dumps(profile, sort_keys=True, separators=(",", ":"))}
-    current = request(host, 443, trust, "GET", KUBE_PATH, "projection publication read", headers=headers)
-    metadata = current["metadata"]
-    labels, annotations = metadata["labels"], metadata["annotations"]
-    require(metadata.get("name") == RESULT and metadata.get("namespace") == "prt-openbao"
-            and is_uuid(metadata.get("uid")) and metadata.get("resourceVersion") and not metadata.get("deletionTimestamp")
-            and labels.get("app.kubernetes.io/name") == "openbao-projection-verify"
-            and labels.get("app.kubernetes.io/managed-by") == "Helm"
-            and annotations.get("meta.helm.sh/release-name") == "openbao-projection-verify"
-            and annotations.get("meta.helm.sh/release-namespace") == "prt-openbao" and not current.get("binaryData"),
-            "projection publication target is not owned by the verifier release")
-    if current.get("immutable") is True:
-        require(current.get("data") == data and labels.get(READY) == "true", "immutable projection readback differs")
-        return
-    require(not current.get("data") and labels.get(READY) == "false", "projection publication target already contains data")
-    labels[READY] = "true"
-    current.update(immutable=True, data=data)
-    request(host, 443, trust, "PUT", KUBE_PATH, "projection publication update", headers=headers, body=current)
-    readback = request(host, 443, trust, "GET", KUBE_PATH, "projection publication verification", headers=headers)
-    require(readback.get("immutable") is True and readback.get("data") == data
-            and readback["metadata"].get("uid") == metadata["uid"] and readback["metadata"]["labels"].get(READY) == "true",
-            "projection publication has not been confirmed")
-
-
-def main():
-    expected = decode((TRUST / "expected.json").read_bytes())
-    require(expected.get("version") == 1 and expected.get("authMount") == MOUNT
-            and expected["verifier"]["role"] == expected["verifier"]["policy"] == expected["verifier"]["commonName"]
-            == "iori-projection-install-readback", "unexpected projection bootstrap input")
-    trust = ssl.create_default_context(cafile=TRUST / "openbao-ca.crt")
-    trust.minimum_version = ssl.TLSVersion.TLSv1_3
-    leaf = ssl.PEM_cert_to_DER_cert((TRUST / "openbao.crt").read_text().strip())
-    _, spki, _ = certificate_parts(leaf)
-    profile = verify_openbao(expected, trust, leaf, hashlib.sha256(spki).hexdigest())
-    publish(profile)
-    print(f"Verified four OpenBao projection certificate identities and {len(profile.get('subjects', {}))} JWT subjects")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Failure as error:
-        sys.exit(str(error))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError, http.client.HTTPException):
-        sys.exit("OpenBao projection verification could not read or validate its expected inputs")

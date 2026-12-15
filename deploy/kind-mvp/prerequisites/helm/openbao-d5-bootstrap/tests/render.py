@@ -17,7 +17,6 @@ import yaml
 
 CHART = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CHART / "files"))
-ROLE = "openbao-iori-projection-cert-profile"
 SLOT = "iori-prj-v1-" + "a" * 64
 ENTITY = "f0112300-62ae-44f4-89b5-7309213cdb17"
 ALIAS = "e0112300-62ae-44f4-89b5-7309213cdb17"
@@ -94,6 +93,8 @@ class ChartTest(unittest.TestCase):
             self.assertIs(bootstrap["immutable"], True)
             self.assertNotIn("PRIVATE KEY", bootstrap["data"]["iori-d5.hcl"])
             self.assertIn('initialize "iori_projection_certificates"', bootstrap["data"]["iori-d5.hcl"])
+            for module in ("verify-projection.py", "verify_jwt_profile.py"):
+                self.assertEqual(bootstrap["data"][module], (CHART / "files" / module).read_text().rstrip("\n"))
             prepared = json.loads(bootstrap["data"]["projection-cert-auth.json"])
             pubkeys = set()
             for workload, roles in prepared["workloads"].items():
@@ -280,22 +281,6 @@ class ChartTest(unittest.TestCase):
             with self.assertRaises(verify.Failure):
                 verify.check_role(replies.__getitem__, profile, workload, purpose, "auth_cert_test")
             observed[key] = previous
-
-    def test_verifier_only_mounts_its_credential_and_updates_named_public_result(self):
-        resources = self.objects(render_chart("openbao-projection-verify", "--set", "phase=verify-projection",
-                                              "--set", "projectionCertificateAuth.kubernetes.apiServerIP=10.96.0.1"))
-        result = resources["ConfigMap", ROLE]
-        self.assertNotIn("data", result)
-        self.assertFalse(result.get("immutable"))
-        self.assertEqual(result["metadata"]["labels"][verify.READY], "false")
-        role = resources["Role", "openbao-projection-verify"]
-        self.assertEqual(role["rules"], [{"apiGroups": [""], "resources": ["configmaps"],
-                                         "resourceNames": [ROLE], "verbs": ["get", "update"]}])
-        job = resources["Job", "openbao-projection-verify"]
-        pod = job["spec"]["template"]["spec"]
-        private = [volume["secret"]["secretName"] for volume in pod["volumes"] if "secret" in volume]
-        self.assertEqual(private, ["openbao-iori-projection-verifier"])
-        self.assertFalse(pod["automountServiceAccountToken"])
 
     def test_readback_distinguishes_wrapped_and_bare_native_policy(self):
         path = "sys/policies/acl/iori-projection-proof-metadata"

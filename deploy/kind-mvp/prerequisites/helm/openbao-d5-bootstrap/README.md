@@ -49,11 +49,8 @@ helm install openbao-d5-bootstrap "$d5" -n prt-openbao --create-namespace --wait
   -f "$PROJECTION_CERT_VALUES"
 helm install openbao "$OPENBAO_CHART" -n prt-openbao --create-namespace --wait \
   -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" -f "$d5/openbao-values.yaml"
-helm install openbao-projection-verify "$d5" -n prt-openbao --create-namespace --wait --wait-for-jobs \
-  --set phase=verify-projection \
-  --set-string "projectionCertificateAuth.kubernetes.apiServerIP=$IORI_KUBE_API_IP"
 ```
 
-При подмене Service IP на адрес узла в сетевой политике укажите также `projectionCertificateAuth.kubernetes.apiServerNodeIP` и `apiServerNodePort`. Запустите проверку в течение часа после подготовки bootstrap. Срок ограничивает чтение проверочного ACL. Job проверяет точный cert mount, четыре роли, изолированные entity, их aliases и фактический документ каждой политики. Он отзывает проверочный токен и публикует `profile.json` в неизменяемом ConfigMap `prt-openbao/openbao-iori-projection-cert-profile`. Для объявленных JWT-субъектов Job также сверяет точный alias, mount accessor, назначение пустой управляемой политики и отсутствие групп. `profile.json` публикует область установки `installationId` и `profileDigest`, `jwtMountAccessor` и `subjects`. Ключ `subjects` совпадает с `subjectId` каталога, значение содержит `jwtSub`, `entityId`, `aliasId` и `policy`. Релиз проекции принимает профиль после появления метки `iori.pro-robotech.io/openbao-projection-ready: "true"`. [Чтение cert role](https://openbao.org/docs/api/auth/cert/#read-a-ca-certificate-role) · [Чтение entity по имени](https://openbao.org/docs/api/secret/identity/entity/#read-entity-by-name)
+Init-контейнер `iori-vault-projection-reconcile` проверяет cert mount, четыре роли, entity, aliases и документы политик. Запустите его в течение часа после подготовки bootstrap, пока действует проверочный ACL. Он отзывает проверочный токен и запечатывает `profile.json` в `prt-iori/openbao-iori-projection-cert-profile`. Для JWT-субъектов квитанция содержит `jwtSub`, `entityId`, `aliasId` и `policy` для каждого `subjectId`. Передайте адрес Kubernetes API в `vaultProjection.readback.apiServerIP`. При проверке CNI после DNAT укажите также `apiServerNodeIP` и `apiServerNodePort`. [Установка проекции Iori](../../../../iori/README.md#нативная-проекция-vault)
 
 Локальная проверка шаблонов и разбора ответа использует `python3 -B "$d5/tests/render.py"` с установленными Helm, OpenSSL и PyYAML.

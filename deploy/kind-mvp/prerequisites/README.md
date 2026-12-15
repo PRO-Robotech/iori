@@ -17,11 +17,11 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 ## Чистый Kind
 
-Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для подготовки OpenBao.
+Команды ниже поднимают инфраструктуру, базы, Kaname, порталы и WAL. Для установки API и рабочего контроллера дополнительно требуется зарегистрированный Project и допуск провижионера.
 
 Используйте Helm 4.2.4, kubeconfig нового Kind и его StorageClass `standard`. `install.sh fetch` загружает и проверяет закреплённые архивы до установки, `install.sh verify` проверяет готовый кэш. Эти команды не обращаются к Kubernetes. Для установки задайте `prereq` как абсолютный путь к этому каталогу и `cache` как абсолютный путь к проверенному кэшу.
 
-В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата и точные исходные `sub` субъектов Kaname выбранной области приёмки. OpenBao создаёт UUID привязок при первом запуске на новом PVC. Установочная проверка публикует их после настройки JWT-роли. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
+В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата и точные исходные `sub` субъектов Kaname выбранной области приёмки. OpenBao создаёт UUID привязок при первом запуске на новом PVC. Начальная сверка ACL-синхронизатора Iori читает их после запуска issuer Kaname. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
 
 ```bash
 helm install cnpg "$cache/cloudnative-pg-0.30.0.tgz" -n prt-cnpg --create-namespace --wait -f "$prereq/cloudnative-pg.yaml"
@@ -118,11 +118,6 @@ helm install iori-vault-portal "$prereq/../../iori" -n prt-iori --create-namespa
   -f "$IORI_VAULT_PORTAL_VALUES" \
   --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,portal.enabled=true,portal.loginOnly=true \
   --set-string portal.kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200
-
-helm install openbao-projection-verify "$prereq/helm/openbao-d5-bootstrap" \
-  -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m \
-  --set phase=verify-projection \
-  --set-string "projectionCertificateAuth.kubernetes.apiServerIP=$IORI_KUBE_API_IP"
 
 helm install iori-wal-owner "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
   -f "$IORI_WAL_OWNER_VALUES" \
