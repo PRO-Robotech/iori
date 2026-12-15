@@ -63,7 +63,7 @@
 {{- $labels := dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api" }}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
 {{- $lanes := list (dict "name" "public" "service" "iori-api" "port" 8443 "servicePort" 443) (dict "name" "private" "service" "iori-api-private" "port" 9443 "servicePort" 9443) }}
-{{- if $api.peers.projection }}
+{{- if or $api.peers.projection .Values.vaultProjection.enabled }}
   {{- $lanes = append $lanes (dict "name" "projection" "service" "iori-api-projection" "port" 11443 "servicePort" 11443) }}
 {{- end }}
 {{- $ingress := list }}
@@ -74,6 +74,12 @@
       {{- fail "each api peer requires an exact namespace and nonempty podLabels" }}
     {{- end }}
     {{- $sources = append $sources (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" .namespace)) "podSelector" (dict "matchLabels" .podLabels)) }}
+  {{- end }}
+  {{- if and (eq .name "projection") $.Values.vaultProjection.enabled }}
+    {{- range list "proof" "reconcile" }}
+      {{- $labels := include "iori.vaultProjectionLabels" . | fromJson }}
+      {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $labels)) }}
+    {{- end }}
   {{- end }}
   {{- if $sources }}
     {{- $ingress = append $ingress (dict "ports" (list (dict "port" .port "protocol" "TCP")) "from" $sources) }}

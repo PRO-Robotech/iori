@@ -76,5 +76,29 @@ registryOwner:
 vaultRoute:
   enabled: false
 
+vaultProjection:
+  enabled: false
+  image: ""
+  sourceRevision: ""
+  imagePullSecrets: []
+  proof:
+    configurationJSON: ""
+    materialFiles: {}
+    materialBinaryFiles: {}
+    additionalEgressPeers: []
+    resources:
+      requests: {cpu: 30m, memory: 32Mi}
+      limits: {cpu: 250m, memory: 128Mi}
+  reconcile:
+    configurationJSON: ""
+    materialFiles: {}
+    materialBinaryFiles: {}
+    additionalEgressPeers: []
+    schedule: ""
+    suspend: false
+    resources:
+      requests: {cpu: 30m, memory: 32Mi}
+      limits: {cpu: 250m, memory: 128Mi}
+
 # Optional prepackaged resources for roles without native chart templates.
 components: []

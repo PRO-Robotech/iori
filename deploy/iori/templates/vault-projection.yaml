@@ -1,0 +1,284 @@
+{{- $projection := .Values.vaultProjection -}}
+{{- if not (kindIs "bool" $projection.enabled) -}}
+  {{- fail "vaultProjection.enabled must be a boolean" -}}
+{{- end -}}
+{{- if $projection.enabled -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $wal := .Values.walOwner | default dict -}}
+{{- if not (and (eq $namespace "prt-iori") .Values.api.enabled .Values.api.database.kindGenesis $wal.enabled
+                 (hasKey ($wal.allowedCallers | default dict) "projectionProof")
+                 (hasKey ($wal.allowedCallers | default dict) "projectionReconciler")) -}}
+  {{- fail "vaultProjection requires the native Kind API and both pinned projection callers in walOwner.allowedCallers" -}}
+{{- end -}}
+{{- if not (and (regexMatch `^([^@[:space:]]+/)?iori-vault-projection-owner@sha256:[a-f0-9]{64}$` $projection.image)
+                 (regexMatch `^[a-f0-9]{40}$` $projection.sourceRevision)) -}}
+  {{- fail "vaultProjection requires an iori-vault-projection-owner OCI digest and full source revision" -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $projection.reconcile.schedule) (not (empty (trim $projection.reconcile.schedule)))
+                 (not (regexMatch `(^|[[:space:]])(TZ|CRON_TZ)=` $projection.reconcile.schedule))
+                 (kindIs "bool" $projection.reconcile.suspend)) -}}
+  {{- fail "vaultProjection.reconcile requires a cron schedule and boolean suspend" -}}
+{{- end -}}
+{{- $clusterName := .Values.postgresql.name -}}
+{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName -}}
+{{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
+{{- $pgCA := lookup "v1" "Secret" $namespace (printf "%s-ca" $clusterName) -}}
+{{- if not (and $cluster (not $cluster.metadata.deletionTimestamp)
+                 (has (dict "name" "iori-vault-projection-ledger-init" "key" "journal.sql") $dbRefs)
+                 $pgCA (not $pgCA.metadata.deletionTimestamp) (get ($pgCA.data | default dict) "ca.crt")) -}}
+  {{- fail "vaultProjection requires the installed CNPG projection ledger and PostgreSQL CA" -}}
+{{- end -}}
+{{- $baoCA := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" -}}
+{{- $published := lookup "v1" "ConfigMap" "prt-openbao" "openbao-iori-projection-cert-profile" -}}
+{{- $ownerLabels := dig "metadata" "labels" (dict) ($published | default dict) -}}
+{{- $ownerAnnotations := dig "metadata" "annotations" (dict) ($published | default dict) -}}
+{{- if not (and $baoCA (not $baoCA.metadata.deletionTimestamp) (get ($baoCA.data | default dict) "ca.crt")
+                 $published $published.immutable (not $published.metadata.deletionTimestamp)
+                 (eq (get $ownerLabels "app.kubernetes.io/name") "openbao-projection-verify")
+                 (eq (get $ownerLabels "app.kubernetes.io/managed-by") "Helm")
+                 (eq (get $ownerLabels "iori.pro-robotech.io/openbao-projection-ready") "true")
+                 (eq (get $ownerAnnotations "meta.helm.sh/release-name") "openbao-projection-verify")
+                 (eq (get $ownerAnnotations "meta.helm.sh/release-namespace") "prt-openbao")
+                 (get ($published.data | default dict) "profile.json")) -}}
+  {{- fail "vaultProjection requires the OpenBao CA and immutable native cert profile readback" -}}
+{{- end -}}
+{{- $public := mustFromJson (get $published.data "profile.json") -}}
+{{- if not (and (kindIs "map" $public) (eq (toString $public.version) "1") (eq $public.authMount "iori-projection-cert")
+                 (kindIs "string" $public.serverSpkiSha256) (regexMatch `^[0-9a-f]{64}$` $public.serverSpkiSha256)
+                 (ne $public.serverSpkiSha256 (repeat 64 "0")) (kindIs "map" $public.workloads)) -}}
+  {{- fail "vaultProjection cert profile readback must have version 1, its dedicated auth mount and a nonzero OpenBao SPKI pin" -}}
+{{- end -}}
+{{- $openbaoOrigin := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
+{{- $apiOrigin := "https://iori-api-projection.prt-iori.svc.cluster.local:11443" -}}
+{{- $walOrigin := "https://iori-wal-owner.prt-iori.svc.cluster.local:443" -}}
+{{- $names := list "iori-vault-projection-proof" "iori-vault-projection-reconcile" -}}
+{{- range .Values.components -}}
+  {{- $labels := dig "spec" "template" "metadata" "labels" (dict) . -}}
+  {{- if eq .kind "CronJob" -}}
+    {{- $labels = dig "spec" "jobTemplate" "spec" "template" "metadata" "labels" (dict) . -}}
+  {{- end -}}
+  {{- if and (has .kind (list "Deployment" "Service" "ServiceAccount" "NetworkPolicy" "Pod" "Job" "CronJob"))
+             (or (has .metadata.name $names) (hasPrefix "iori-vault-projection-reconcile-" .metadata.name)
+                 (eq (get $labels "app.kubernetes.io/name") "iori-vault-projection-owner")
+                 (eq (dig "metadata" "labels" "app.kubernetes.io/name" "" .) "iori-vault-projection-owner")) -}}
+    {{- fail "native vaultProjection and prepackaged projection resources cannot be enabled together" -}}
+  {{- end -}}
+{{- end -}}
+{{- $seenEntities := dict -}}
+{{- $seenCertificates := dict -}}
+{{- $seenKeys := dict -}}
+{{- range $mode := list "proof" "reconcile" -}}
+{{- $name := printf "iori-vault-projection-%s" $mode -}}
+{{- $labels := include "iori.vaultProjectionLabels" $mode | fromJson -}}
+{{- $mount := printf "/run/iori/vault-projection-%s" $mode -}}
+{{- $input := get $projection $mode -}}
+{{- $connection := lookup "v1" "Secret" $namespace (printf "%s-connection" $name) -}}
+{{- if not (and $connection $connection.immutable (not $connection.metadata.deletionTimestamp) (get ($connection.data | default dict) "dsn")) -}}
+  {{- fail (printf "vaultProjection.%s requires its installed immutable CNPG connection Secret" $mode) -}}
+{{- end -}}
+{{- $config := mustFromJson (required (printf "vaultProjection.%s.configurationJSON is required" $mode) $input.configurationJSON) -}}
+{{- if not (and (kindIs "map" $config) (eq (toString $config.version) "1") (eq $config.installationId $.Values.installationId)
+                 (kindIs "map" $config.vault) (eq $config.vault.origin $openbaoOrigin) (kindIs "map" $config.vault.openBao)
+                 (eq (dig "wal" "owner" "origin" "" $config) $walOrigin) (eq (dig "wal" "profile" "" $config) "kind-single-node")) -}}
+  {{- fail (printf "vaultProjection.%s must match this installation and the native OpenBao and Kind WAL endpoints" $mode) -}}
+{{- end -}}
+{{- $vault := $config.vault -}}
+{{- if or (hasKey $vault "metadataTokenFile") (hasKey $vault "profileReadTokenFile") (hasKey $vault "openBaoCertificateAuth") -}}
+  {{- fail "vaultProjection reads certificate authentication from the installed OpenBao profile and forbids static token files" -}}
+{{- end -}}
+{{- $authority := dig "candidateAuthority" "origin" "" $config -}}
+{{- if eq $mode "proof" -}}
+  {{- if not (and (kindIs "map" $config.proof) $config.proof (not $config.catalogFile)
+                   (or (not $authority) (eq $authority $apiOrigin))
+                   (or (not $config.proof.callers) (eq $authority $apiOrigin))) -}}
+    {{- fail "vaultProjection.proof requires its proof profile and the projection API for actor candidates" -}}
+  {{- end -}}
+{{- else if or $config.proof (ne $authority $apiOrigin) -}}
+  {{- fail "vaultProjection.reconcile requires the projection API and one catalog, without a proof listener" -}}
+{{- end -}}
+{{- $files := deepCopy $input.materialFiles -}}
+{{- $binary := $input.materialBinaryFiles -}}
+{{- if not (and (kindIs "map" $files) (kindIs "map" $binary)) -}}
+  {{- fail "vaultProjection materialFiles and materialBinaryFiles must map filenames to contents" -}}
+{{- end -}}
+{{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "projection.dsn" -}}
+{{- $filename := `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` -}}
+{{- range $key, $value := $files -}}
+  {{- if not (and (regexMatch $filename $key) (not (has $key $reserved)) (kindIs "string" $value) (not (empty $value))) -}}
+    {{- fail "vaultProjection materialFiles requires nonempty text with simple non-reserved filenames" -}}
+  {{- end -}}
+{{- end -}}
+{{- range $key, $value := $binary -}}
+  {{- if not (and (regexMatch $filename $key) (not (has $key $reserved)) (not (hasKey $files $key))
+                   (kindIs "string" $value) (not (empty $value)) (eq $value (b64enc (b64dec $value)))) -}}
+    {{- fail "vaultProjection materialBinaryFiles requires canonical base64 with distinct non-reserved filenames" -}}
+  {{- end -}}
+{{- end -}}
+{{- $publishedRoles := get $public.workloads $mode -}}
+{{- if not (kindIs "map" $publishedRoles) -}}
+  {{- fail (printf "vaultProjection.%s is missing from the installed OpenBao cert profile" $mode) -}}
+{{- end -}}
+{{- $auth := dict "authMount" $public.authMount "serverSpkiSha256" $public.serverSpkiSha256 -}}
+{{- range $field, $purpose := dict "metadata" "metadata" "profileRead" "profile" -}}
+  {{- $role := include "iori.vaultProjectionCertificateRole" (dict "mode" $mode "purpose" $purpose "mount" $mount "files" $files "role" (get $publishedRoles $field)) | fromJson -}}
+  {{- $certDigest := get $files (printf "%s.crt" $purpose) | trim | sha256sum -}}
+  {{- $keyDigest := get $files (printf "%s.key" $purpose) | trim | sha256sum -}}
+  {{- if or (hasKey $seenEntities $role.entityId) (hasKey $seenCertificates $certDigest) (hasKey $seenKeys $keyDigest) -}}
+    {{- fail "vaultProjection requires four separate cert-login identities, certificates and private keys" -}}
+  {{- end -}}
+  {{- $_ := set $seenEntities $role.entityId true -}}
+  {{- $_ := set $seenCertificates $certDigest true -}}
+  {{- $_ := set $seenKeys $keyDigest true -}}
+  {{- $_ := set $auth $field $role -}}
+{{- end -}}
+{{- $_ := set $vault "openBaoCertificateAuth" $auth -}}
+{{- $_ := set $vault "caFile" (printf "%s/openbao-ca.crt" $mount) -}}
+{{- $_ := set $config "database" (dict "dsnFile" (printf "%s/projection.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
+{{- if eq $mode "proof" -}}
+  {{- range list "tls.crt" "tls.key" "client-ca.crt" -}}
+    {{- if not (hasKey $files .) -}}
+      {{- fail "vaultProjection.proof.materialFiles requires tls.crt, tls.key and client-ca.crt" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $config.proof "listen" (dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount)
+                "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
+{{- else -}}
+  {{- if not (hasKey $files "catalog.json") -}}
+    {{- fail "vaultProjection.reconcile.materialFiles requires catalog.json" -}}
+  {{- end -}}
+  {{- $_ := set $config "catalogFile" (printf "%s/catalog.json" $mount) -}}
+{{- end -}}
+{{- $_ := set $files "openbao-ca.crt" (get $baoCA.data "ca.crt") -}}
+{{- $_ := set $files "config.json" (toJson $config) -}}
+{{- $material := printf "%s-material-%s" $name (list $files $binary | toJson | sha256sum | trunc 16) -}}
+{{- $extra := include "iori.vaultProjectionExtraEgress" (dict "config" $config "peers" $input.additionalEgressPeers "apiOrigin" $apiOrigin) | fromJsonArray -}}
+{{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $mount "material" $material "cluster" $clusterName "resources" $input.resources -}}
+{{ printf "\n---\n" -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $material }}
+  namespace: {{ $namespace }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+type: Opaque
+immutable: true
+data:
+  {{- range $key, $value := $files }}
+  {{ $key }}: {{ $value | b64enc | quote }}
+  {{- end }}
+  {{- range $key, $value := $binary }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  {{- if eq $mode "proof" }}
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-vault-route, app.kubernetes.io/instance: iori-vault-route}
+      ports: [{protocol: TCP, port: 8443}]
+  {{- else }}
+  ingress: []
+  {{- end }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {cnpg.io/cluster: {{ $clusterName | quote }}}
+      ports: [{protocol: TCP, port: 5432}]
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+      ports: [{protocol: TCP, port: 11443}]
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-wal-owner, app.kubernetes.io/instance: iori-wal-owner}
+      ports: [{protocol: TCP, port: 8443}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-openbao}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
+      ports: [{protocol: TCP, port: 8200}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    {{- with $extra }}
+    {{- . | toYaml | nindent 4 }}
+    {{- end }}
+---
+{{- if eq $mode "proof" }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  type: ClusterIP
+  selector: {{ $labels | toYaml | nindent 4 }}
+  ports: [{name: https, port: 443, targetPort: https, protocol: TCP}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $projection.sourceRevision | quote }}
+    spec: {{ include "iori.vaultProjectionPod" $pod | nindent 6 }}
+{{- else }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  schedule: {{ $input.schedule | quote }}
+  timeZone: Etc/UTC
+  suspend: {{ $input.suspend }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+    spec:
+      parallelism: 1
+      completions: 1
+      backoffLimit: 0
+      podReplacementPolicy: Failed
+      template:
+        metadata:
+          labels: {{ $labels | toYaml | nindent 12 }}
+            app.kubernetes.io/version: {{ $projection.sourceRevision | quote }}
+        spec: {{ include "iori.vaultProjectionPod" $pod | nindent 10 }}
+{{- end }}
+{{- end }}
+{{- end }}
