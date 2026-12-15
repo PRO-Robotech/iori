@@ -130,9 +130,6 @@ spec:
           volumeMounts:
             - {name: material, mountPath: {{ .mount | quote }}, readOnly: true}
       volumes:
-        {{- if include "iori.singleReleaseKindDatabase" . }}
-        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
-        {{- end }}
         - name: material
           projected:
             defaultMode: 0440
@@ -386,7 +383,11 @@ spec:
             requests: {cpu: 60m, memory: 64Mi}
             limits: {cpu: 500m, memory: 256Mi}
           volumeMounts: {{ $mounts | toYaml | nindent 12 }}
-      volumes: {{ $volumes | toYaml | nindent 8 }}
+      volumes:
+        {{- if include "iori.singleReleaseKindDatabase" . }}
+        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
+        {{- end }}
+        {{- $volumes | toYaml | nindent 8 }}
 {{- if $route }}
 ---
 {{ include "iori.routeReferenceRBAC" (dict "profile" $route "serviceAccount" $name) }}
