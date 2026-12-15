@@ -82,6 +82,7 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 	privateToken := runtimeToken(t, runtimePrivate)
 	dualToken := runtimeToken(t, []string{runtimePublic, runtimePrivate})
 	var introspections, checks atomic.Int64
+	var allowRevisionStatus atomic.Bool
 	introspection := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		introspections.Add(1)
 		if r.Method != http.MethodPost || r.URL.Path != "/internal/tokens/introspect" || r.ParseForm() != nil {
@@ -100,7 +101,7 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 		t.Fatal(err)
 	}
 	iam := grpc.NewServer(grpc.Creds(credentials.NewTLS(serveTLS)))
-	iamv1.RegisterInternalIAMServiceServer(iam, catalogRuntimeIAM{checks: &checks})
+	iamv1.RegisterInternalIAMServiceServer(iam, catalogRuntimeIAM{checks: &checks, allowRevisionStatus: &allowRevisionStatus})
 	go func() { _ = iam.Serve(listener) }()
 	t.Cleanup(iam.Stop)
 
@@ -194,6 +195,11 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 	if code != http.StatusOK || introspections.Load() <= beforeAuth || checks.Load() <= beforeCheck {
 		t.Fatalf("public registered Environment HTTP %d, want authenticated HTTP 200", code)
 	}
+	code, _ = runtimeRefRequest(t, public, http.MethodGet, path+"/status", publicToken, "", "")
+	if code != http.StatusForbidden {
+		t.Fatalf("public revision status without its own grant HTTP %d, want 403", code)
+	}
+	allowRevisionStatus.Store(true)
 	code, body := runtimeRefRequest(t, public, http.MethodGet, path+"/status", publicToken, "", "")
 	if code != http.StatusOK {
 		t.Fatalf("public revision status HTTP %d, want 200", code)
@@ -221,11 +227,16 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 
 type catalogRuntimeIAM struct {
 	runtimeIAM
-	checks *atomic.Int64
+	checks              *atomic.Int64
+	allowRevisionStatus *atomic.Bool
 }
 
 func (a catalogRuntimeIAM) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	a.checks.Add(1)
+	if req.GetRelation() == "v_readrevisionstatus" && req.GetObject() == "iori_environment:"+runtimeEnv &&
+		req.GetSubjectId() == "service_account:runtime-caller" && req.GetConsistency() == iamv1.CheckRequest_HIGHER_CONSISTENCY {
+		return &iamv1.CheckResponse{Allowed: a.allowRevisionStatus.Load()}, nil
+	}
 	return a.runtimeIAM.Check(ctx, req)
 }
 
