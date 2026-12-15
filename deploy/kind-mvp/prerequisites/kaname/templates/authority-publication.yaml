@@ -18,6 +18,16 @@
 {{- range $name := list "prepare-database.sh" "writer-seats.sql" "authority-runtime-role.sql" "migration-version" "publish.sh" "publish-receipt.py" -}}
   {{- $_ := set $ownerFiles $name (required (printf "publication asset files/%s is missing" $name) ($.Files.Get (printf "files/%s" $name))) -}}
 {{- end -}}
+{{- $initialFederation := .Values.publication.initialFederation -}}
+{{- if not (kindIs "string" $initialFederation) -}}
+  {{- fail "publication.initialFederation must be one JSON file supplied as a string" -}}
+{{- end -}}
+{{- if $initialFederation -}}
+  {{- if or (gt (len $initialFederation) 16384) (not (kindIs "map" (mustFromJson $initialFederation))) -}}
+    {{- fail "publication.initialFederation must be a JSON object of at most 16 KiB" -}}
+  {{- end -}}
+  {{- $_ := set $ownerFiles "initial-federation.json" $initialFederation -}}
+{{- end -}}
 {{- $fingerprint := printf "sha256:%s" (dict "profile" $profile "kanameImage" .Values.kaname.image "databaseImage" .Values.database.image
     "publisherImage" $publisherImage "bootstrapKeySHA256" $keySHA256 "manifests" .Values.publication.manifests "ownerFiles" $ownerFiles | mustToJson | sha256sum) -}}
 {{- $annotations := dict "kaname.cloud/publication-profile" $profile "kaname.cloud/publication-delivery-fingerprint" $fingerprint

@@ -25,6 +25,7 @@ authnMaterial:
 
 publication:
   manifests: {}
+  initialFederation: ""
 
 kaname:
   name: kaname

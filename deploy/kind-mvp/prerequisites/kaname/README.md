@@ -39,6 +39,27 @@ helm install kaname "$artifact_directory/kaname-installation-0.1.6.tgz" \
 
 Храните приватные значения и полный Helm-рендер в каталоге с ограниченным доступом. Helm передаёт материал приложению через Secrets. Kaname получает пароль `kaname_runtime`. Мигратор и стадии публикации получают DSN владельца схемы. Стадии установки writer seats получают также `executor`, выделенный DSN логина `kaname_role_writer`.
 
+## Первое федеративное удостоверение
+
+Для этого профиля соберите чарт и образ из одной ревизии Kaname с командой
+`stage-module-seed --initial-federation-file`. Передайте JSON владельца через
+`--set-file "publication.initialFederation=$federation_intent_file"`. Добавьте в
+`publication.manifests` и список монтируемых ключей отдельный манифест с одной
+новой служебной учётной записью. Значение `module` в JSON связывает решение
+владельца с этой доставкой.
+
+Для прямого обмена контроллера Iori используйте точный внешний субъект
+`system:serviceaccount:prt-iori:iori-controller`, открытый SPKI ключ его issuer
+и приватную аудиторию токена Kaname из
+`kaname.authn.clientToken.allowedAudiences`. Проверьте срок токена до 15 минут.
+Поле `expiresAt` задаёт абсолютное время окончания доверия в секундах Unix
+в пределах 48 часов от установки.
+
+Чарт помещает исходные байты JSON в неизменяемый ConfigMap установщика и
+учитывает их в отпечатке публикации. `complete-publication` подтверждает
+решение до запуска Kaname. Kaname атомарно создаёт удостоверение при подписанном
+посеве и выводит квитанцию перед готовностью Deployment.
+
 ## Профиль читателя регистрации
 
 Профиль `registration-reader` включает установщик. Используйте digest образа
