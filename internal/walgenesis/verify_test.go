@@ -341,7 +341,8 @@ func testGenesisLineage(t *testing.T, now time.Time, claim Attestation) {
 					return input.streams, nil
 				}),
 			}
-			proof, err := readers.verify(t.Context(), claim)
+			checked, err := readers.verify(t.Context(), claim, IntakeUnspent)
+			proof := checked.proof
 			if (err == nil) != test.valid || (err != nil && !errors.Is(err, ErrUnproven)) {
 				t.Fatalf("proof = %+v, error = %v, want permitted %t", proof, err, test.valid)
 			}

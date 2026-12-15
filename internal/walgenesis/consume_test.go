@@ -143,10 +143,10 @@ func TestDurableGenesisConsumptionChecksSameSenderAndCommittedFlush(t *testing.T
 						return []walauthority.StreamObservation{sample}, nil
 					}),
 				},
-				spend: func(_ context.Context, sample walauthority.StreamObservation, supplied string) (IntakeRead, error) {
+				advance: func(_ context.Context, sample walauthority.StreamObservation, supplied string, arm bool) (IntakeRead, error) {
 					order = append(order, "consume")
 					spends++
-					if sample != before || supplied != receipt {
+					if sample != before || supplied != receipt || arm {
 						t.Fatal("consume did not receive the exact sender and local receipt")
 					}
 					return i.spend, i.spendErr
@@ -165,12 +165,131 @@ func TestDurableGenesisConsumptionChecksSameSenderAndCommittedFlush(t *testing.T
 				}
 				return
 			}
-			plan, err := result.PlanFor(ProfileKindSingleNode, initial)
-			if err != nil || plan.PostCommitFlushLSN != i.spend.FlushLSN || plan.FlushLSN != last.FlushLSN || plan.Candidate.Standby.Remote {
-				t.Fatalf("consumption plan = %+v, error = %v", plan, err)
+			if result.boundary != i.spend.FlushLSN || result.confirmed.FlushLSN != last.FlushLSN || result.receipt != receipt || result.armed {
+				t.Fatal("durable spend did not retain the exact unarmed receipt and WAL boundary")
+			}
+			if _, err := result.PlanFor(ProfileKindSingleNode, initial); !errors.Is(err, ErrUnproven) {
+				t.Fatalf("an unclaimed Kind spend yielded a plan: %v", err)
 			}
 			if _, err := result.PlanFor(ProfileProduction, initial); !errors.Is(err, ErrUnproven) {
 				t.Fatalf("production accepted Kind consumption: %v", err)
+			}
+		})
+	}
+}
+
+func TestKindGenesisRecoveryConfirmsOriginalSpendAndClaimsPublicationOnce(t *testing.T) {
+	now := time.Now().UTC()
+	claim := testKindAttestation(now)
+	initial := kubeobserve.ClosedWALBootstrap{
+		Namespace: claim.Record.Namespace, Name: claim.Record.Name, InstallationID: claim.Record.InstallationID, UID: claim.Record.UID,
+		Profile: walauthority.ProfileKindSingleNode, ResourceVersion: kubeobserve.ResourceVersion(claim.Record.ResourceVersion), Generation: "0",
+	}
+	primary := store.Primary{
+		NodeName: claim.Topology.ClusterName, SystemIdentifier: claim.Marker.SystemIdentifier, Timeline: initialTimeline,
+		ServerAddress: claim.Topology.Primary.PodIP.String(), SynchronousStandbyNames: `FIRST 1 ("iori-postgres-2")`,
+		FSYNC: true, FullPageWrites: true,
+	}
+	sender := walauthority.StreamObservation{
+		ObservedAt: now, Generation: 1, Primary: primary, PrimaryPeerIdentity: claim.Topology.Primary.PeerIdentity,
+		StandbyPeerIdentity: claim.Topology.Standby.PeerIdentity, ApplicationName: claim.Topology.Standby.PodName, Channel: claim.Slot,
+		SystemIdentifier: claim.Marker.SystemIdentifier, Timeline: initialTimeline, FlushLSN: "1/C25",
+		SenderPID: 105, SenderStartedAt: now.Add(-time.Second),
+	}
+	receipt, err := consumptionReceipt(claim, sender)
+	if err != nil {
+		t.Fatal(err)
+	}
+	committed := LineageRead{
+		State: LineageState{
+			Topology: claim.Topology, PrimaryStorage: claim.PrimaryStorage, StandbyStorage: claim.StandbyStorage,
+			PrimaryMarker: claim.Marker, StandbyMarker: claim.Marker, PrimaryIntake: IntakeSpent, StandbyIntake: IntakeSpent,
+			PrimaryReceipt: receipt, StandbyReceipt: receipt, BootstrapMethod: "initdb",
+			WriterFenceSHA256: claim.IntakeReceipts.WriterFenceSHA256, Primary: primary,
+		},
+		InsertLSN: "1/C20",
+	}
+	for _, tc := range []struct {
+		name string
+		edit func(*kubeobserve.ClosedWALBootstrap, *LineageRead, *walauthority.StreamObservation)
+	}{
+		{"unacknowledged spend", nil},
+		{"already claimed", func(_ *kubeobserve.ClosedWALBootstrap, row *LineageRead, _ *walauthority.StreamObservation) {
+			row.State.PrimaryPublicationStarted, row.State.StandbyPublicationStarted = true, true
+		}},
+		{"legacy spent bit", func(_ *kubeobserve.ClosedWALBootstrap, row *LineageRead, _ *walauthority.StreamObservation) {
+			row.State.PrimaryReceipt, row.State.StandbyReceipt = "", ""
+		}},
+		{"standby has not replayed it", func(_ *kubeobserve.ClosedWALBootstrap, row *LineageRead, _ *walauthority.StreamObservation) {
+			row.State.StandbyIntake, row.State.StandbyReceipt = IntakeUnspent, ""
+		}},
+		{"different closed revision", func(record *kubeobserve.ClosedWALBootstrap, _ *LineageRead, _ *walauthority.StreamObservation) {
+			record.ResourceVersion = "changed"
+		}},
+		{"copied intake on another standby volume", func(_ *kubeobserve.ClosedWALBootstrap, row *LineageRead, _ *walauthority.StreamObservation) {
+			row.State.StandbyStorage.VolumeUID = "bb4a23c5-cb33-48b2-be51-d28420b8cc4c"
+		}},
+		{"sender restarted", func(_ *kubeobserve.ClosedWALBootstrap, _ *LineageRead, sender *walauthority.StreamObservation) {
+			sender.SenderStartedAt = now
+		}},
+		{"standby flush fell behind committed observation", func(_ *kubeobserve.ClosedWALBootstrap, _ *LineageRead, sender *walauthority.StreamObservation) {
+			sender.FlushLSN = "1/C1F"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			closed, current, stream := initial, committed, sender
+			if tc.edit != nil {
+				tc.edit(&closed, &current, &stream)
+			}
+			reads := liveReaders{
+				now:     func() time.Time { return now },
+				closed:  func(context.Context) (kubeobserve.ClosedWALBootstrap, error) { return closed, nil },
+				lineage: lineageFunc(func(context.Context, walauthority.CNPGTopology) (LineageRead, error) { return current, nil }),
+				streams: streamFunc(func(context.Context, walauthority.Admission) ([]walauthority.StreamObservation, error) {
+					return []walauthority.StreamObservation{stream}, nil
+				}),
+			}
+			checked, err := reads.verify(t.Context(), claim, IntakeSpent)
+			if tc.edit != nil {
+				if !errors.Is(err, ErrUnproven) || checked.proof != (Verified{}) {
+					t.Fatalf("recovered an unproven spend: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			consumed := Consumed{verified: checked.proof, boundary: checked.intake.InsertLSN,
+				confirmed: checked.proof.sender, receipt: checked.intake.State.PrimaryReceipt}
+			if _, err := consumed.PlanFor(ProfileKindSingleNode, initial); !errors.Is(err, ErrUnproven) {
+				t.Fatalf("recovered spend without publication claim = %v", err)
+			}
+			var claims int
+			operations := consumptionReaders{
+				liveReaders: reads,
+				advance: func(_ context.Context, got walauthority.StreamObservation, digest string, arm bool) (IntakeRead, error) {
+					claims++
+					if !arm || got != sender || digest != receipt {
+						t.Fatal("recovery retried the spend or armed a different receipt")
+					}
+					current.State.PrimaryPublicationStarted, current.State.StandbyPublicationStarted = true, true
+					current.InsertLSN, stream.FlushLSN = "1/C31", "1/C30"
+					return IntakeRead{Marker: claim.Marker, State: IntakeSpent, ConsumeReceipt: digest, PublicationStarted: true,
+						ServerAddress: primary.ServerAddress, FlushLSN: "1/C30"}, nil
+				},
+			}
+			armed, err := operations.arm(t.Context(), consumed)
+			if err != nil || claims != 1 {
+				t.Fatalf("publication claim count %d, error %v", claims, err)
+			}
+			if plan, err := armed.PlanFor(ProfileKindSingleNode, initial); err != nil || plan.PostCommitFlushLSN != "1/C30" {
+				t.Fatalf("claimed publication plan = %+v, %v", plan, err)
+			}
+			if _, err := operations.arm(t.Context(), consumed); !errors.Is(err, ErrUnproven) || claims != 1 {
+				t.Fatalf("second publication claim count %d, error %v", claims, err)
+			}
+			if _, err := reads.verify(t.Context(), claim, IntakeSpent); !errors.Is(err, ErrUnproven) {
+				t.Fatalf("recovery followed a previous publication claim: %v", err)
 			}
 		})
 	}

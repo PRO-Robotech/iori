@@ -26,7 +26,7 @@ const (
 	intakeDB      = "iori"
 	intakePort    = "5432"
 	readIntakeSQL = `SELECT admission_uid, installation_id, nonce, system_identifier, database_oid, timeline,
-		intake_state, consume_receipt, server_address, recovery, insert_lsn, flush_lsn FROM iori_wal_genesis.read_intake()`
+		intake_state, consume_receipt, publication_started, server_address, recovery, insert_lsn, flush_lsn FROM iori_wal_genesis.read_intake()`
 )
 
 const IntakeSpent IntakeState = "spent"
@@ -39,13 +39,14 @@ type IntakePeer struct {
 }
 
 type IntakeRead struct {
-	Marker         Marker
-	State          IntakeState
-	ConsumeReceipt string
-	ServerAddress  string
-	Recovery       bool
-	InsertLSN      string
-	FlushLSN       string
+	Marker             Marker
+	State              IntakeState
+	ConsumeReceipt     string
+	PublicationStarted bool
+	ServerAddress      string
+	Recovery           bool
+	InsertLSN          string
+	FlushLSN           string
 }
 
 // ReadIntake uses only the narrow observer projection on a pinned physical
@@ -189,12 +190,12 @@ func scanIntake(row pgx.CollectableRow) (IntakeRead, error) {
 	var oid int64
 	m := &result.Marker
 	if err := row.Scan(&m.AdmissionUID, &m.InstallationID, &m.Nonce, &m.SystemIdentifier, &oid, &m.Timeline,
-		&result.State, &result.ConsumeReceipt, &result.ServerAddress, &result.Recovery, &result.InsertLSN, &result.FlushLSN); err != nil || oid < 1 || oid > 1<<32-1 {
+		&result.State, &result.ConsumeReceipt, &result.PublicationStarted, &result.ServerAddress, &result.Recovery, &result.InsertLSN, &result.FlushLSN); err != nil || oid < 1 || oid > 1<<32-1 {
 		return IntakeRead{}, ErrUnproven
 	}
 	m.DatabaseOID = uint32(oid)
 	if !validUID(m.AdmissionUID) || !visible(m.InstallationID, 128) || !m.valid(Record{UID: m.AdmissionUID, InstallationID: m.InstallationID}) ||
-		!validIntakeReceipt(result.State, result.ConsumeReceipt) {
+		!validIntakeReceipt(result.State, result.ConsumeReceipt) || (result.PublicationStarted && result.State != IntakeSpent) {
 		return IntakeRead{}, ErrUnproven
 	}
 	if (result.Recovery && (result.InsertLSN != "" || result.FlushLSN != "")) ||

@@ -18,8 +18,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
-const consumeIntakeSQL = `SELECT iori_wal_genesis.consume($1, $2, $3, $4, $5, $6, $7, $8, $9,
-	$10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`
+const advanceIntakeSQL = `SELECT iori_wal_genesis.advance_intake($1, $2, $3, $4, $5, $6, $7, $8, $9,
+	$10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`
 
 // ErrConsumptionUnconfirmed means the marker might have been spent without
 // sufficient evidence to publish an admission. A caller must not retry the
@@ -37,6 +37,8 @@ type Consumed struct {
 	verified  Verified
 	boundary  string
 	confirmed walauthority.StreamObservation
+	receipt   string
+	armed     bool
 }
 
 type ConsumptionPlan struct {
@@ -47,7 +49,8 @@ type ConsumptionPlan struct {
 // PlanFor requires another exact closed read for the eventual publication CAS.
 func (c Consumed) PlanFor(profile Profile, current kubeobserve.ClosedWALBootstrap) (ConsumptionPlan, error) {
 	plan, err := c.verified.PlanFor(profile, current)
-	if err != nil || walPosition(c.boundary) == 0 || walPosition(c.confirmed.FlushLSN) < walPosition(c.boundary) ||
+	if err != nil || !hexProof(c.receipt) || (plan.Profile == ProfileKindSingleNode && !c.armed) ||
+		walPosition(c.boundary) == 0 || walPosition(c.confirmed.FlushLSN) < walPosition(c.boundary) ||
 		c.confirmed.ObservedAt.Before(plan.ObservedAt) {
 		return ConsumptionPlan{}, ErrUnproven
 	}
@@ -60,27 +63,54 @@ func (c Consumed) PlanFor(profile Profile, current kubeobserve.ClosedWALBootstra
 // checks the original sender both before the transaction and after a confirmed
 // remote-apply commit, then verifies the spent marker on both physical peers.
 func Consume(ctx context.Context, config ConsumeConfig, proof Verified) (Consumed, error) {
+	ctx, cancel := context.WithDeadline(ctx, proof.plan.ExpiresAt)
+	defer cancel()
+	operations, closeReaders, err := openConsumptionReaders(ctx, config, proof)
+	if err != nil {
+		return Consumed{}, err
+	}
+	defer closeReaders()
+	return operations.consume(ctx, proof)
+}
+
+// ArmKindPublication claims the single Kind publication attempt on both
+// physical copies before permitting the caller to issue the Kubernetes CAS.
+// A restarted caller can recover an earlier spend only before this claim.
+func ArmKindPublication(ctx context.Context, config ConsumeConfig, consumed Consumed) (Consumed, error) {
+	proof := consumed.verified
+	if proof.claim.Profile != ProfileKindSingleNode || consumed.armed || !hexProof(consumed.receipt) ||
+		walPosition(consumed.boundary) == 0 || walPosition(consumed.confirmed.FlushLSN) < walPosition(consumed.boundary) {
+		return Consumed{}, ErrUnproven
+	}
+	ctx, cancel := context.WithDeadline(ctx, proof.plan.ExpiresAt)
+	defer cancel()
+	operations, closeReaders, err := openConsumptionReaders(ctx, config, proof)
+	if err != nil {
+		return Consumed{}, err
+	}
+	defer closeReaders()
+	return operations.arm(ctx, consumed)
+}
+
+func openConsumptionReaders(ctx context.Context, config ConsumeConfig, proof Verified) (consumptionReaders, func(), error) {
 	verification, claim := config.Verification, proof.claim
 	trust, valid := verification.profileTrust()
 	if !valid || !trust.matches(claim) || sha256.Sum256(trust.key) != proof.witness || verification.Lineage == nil ||
 		!claim.matchesInstallation(verification.Kubernetes) || !claim.matchesPeerPins(verification.Peers) ||
 		proof.kubeRoots == nil || verification.Kubernetes.RootCAs == nil || !proof.kubeRoots.Equal(verification.Kubernetes.RootCAs) ||
 		proof.kubeOrigin != verification.Kubernetes.Origin {
-		return Consumed{}, ErrUnproven
+		return consumptionReaders{}, nil, ErrUnproven
 	}
-	ctx, cancel := context.WithDeadline(ctx, proof.plan.ExpiresAt)
-	defer cancel()
 	reader, err := kubeobserve.NewWALAdmissionReader(verification.Kubernetes)
 	if err != nil {
-		return Consumed{}, fmt.Errorf("%w: Kubernetes consumption trust", ErrUnproven)
+		return consumptionReaders{}, nil, fmt.Errorf("%w: Kubernetes consumption trust", ErrUnproven)
 	}
-	defer reader.Close()
 	observer, err := walauthority.NewCNPGPostgresObserverForProfile(ctx, verification.Peers, verification.MaxReplyAge,
 		claim.Topology, reader, walauthority.Profile(claim.Profile))
 	if err != nil {
-		return Consumed{}, fmt.Errorf("%w: CNPG consumption trust", ErrUnproven)
+		reader.Close()
+		return consumptionReaders{}, nil, fmt.Errorf("%w: CNPG consumption trust", ErrUnproven)
 	}
-	defer observer.Close()
 	operations := consumptionReaders{
 		liveReaders: liveReaders{
 			closed: func(ctx context.Context) (kubeobserve.ClosedWALBootstrap, error) {
@@ -88,7 +118,7 @@ func Consume(ctx context.Context, config ConsumeConfig, proof Verified) (Consume
 			},
 			lineage: verification.Lineage, streams: observer, now: time.Now,
 		},
-		spend: func(ctx context.Context, sample walauthority.StreamObservation, receipt string) (IntakeRead, error) {
+		advance: func(ctx context.Context, sample walauthority.StreamObservation, receipt string, arm bool) (IntakeRead, error) {
 			peer := IntakePeer{
 				Database: config.Database, Topology: claim.Topology, Identity: claim.Topology.Primary.PeerIdentity,
 				CertificateSHA256: verification.Peers[claim.Topology.Primary.PeerIdentity].CertificateSHA256,
@@ -98,15 +128,18 @@ func Consume(ctx context.Context, config ConsumeConfig, proof Verified) (Consume
 				return IntakeRead{}, err
 			}
 			defer conn.db.Close(ctx)
-			return conn.spend(ctx, claim, sample, receipt)
+			return conn.advance(ctx, claim, sample, receipt, arm)
 		},
 	}
-	return operations.consume(ctx, proof)
+	return operations, func() {
+		observer.Close()
+		reader.Close()
+	}, nil
 }
 
 type consumptionReaders struct {
 	liveReaders
-	spend func(context.Context, walauthority.StreamObservation, string) (IntakeRead, error)
+	advance func(context.Context, walauthority.StreamObservation, string, bool) (IntakeRead, error)
 }
 
 func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consumed, error) {
@@ -120,7 +153,8 @@ func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consum
 		return Consumed{}, err
 	}
 	lineage, err := r.lineage.ReadInitialLineage(ctx, claim.Topology)
-	if err != nil || !claim.matchesLineage(lineage.State) || lineage.State.Primary != plan.Candidate.Primary || walPosition(lineage.InsertLSN) == 0 {
+	if err != nil || !claim.matchesLineage(lineage.State) || !lineage.State.matchesIntake(IntakeUnspent, "", false) ||
+		lineage.State.Primary != plan.Candidate.Primary || walPosition(lineage.InsertLSN) == 0 {
 		return Consumed{}, fmt.Errorf("%w: lineage before consume", ErrUnproven)
 	}
 	before, err := r.waitForFlush(ctx, proof, max(walPosition(plan.FlushLSN), walPosition(lineage.InsertLSN)))
@@ -135,9 +169,44 @@ func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consum
 	if err != nil || current != closed || ctx.Err() != nil || !claim.validAt(r.now()) {
 		return Consumed{}, fmt.Errorf("%w: closed revision at consume", ErrUnproven)
 	}
-	spent, err := r.spend(ctx, before, receipt)
-	if err != nil || spent.State != IntakeSpent || spent.ConsumeReceipt != receipt || spent.Marker != claim.Marker || spent.Recovery ||
-		spent.ServerAddress != plan.Candidate.Primary.ServerAddress || walPosition(spent.FlushLSN) <= walPosition(before.FlushLSN) {
+	return r.advanceAndConfirm(ctx, proof, closed, before, receipt, false)
+}
+
+func (r consumptionReaders) arm(ctx context.Context, consumed Consumed) (Consumed, error) {
+	proof := consumed.verified
+	claim := proof.claim
+	closed, err := r.closed(ctx)
+	if err != nil {
+		return Consumed{}, fmt.Errorf("%w: closed revision before publication claim", ErrUnproven)
+	}
+	plan, err := proof.PlanFor(ProfileKindSingleNode, closed)
+	if err != nil {
+		return Consumed{}, err
+	}
+	lineage, err := r.lineage.ReadInitialLineage(ctx, claim.Topology)
+	if err != nil || !claim.matchesLineage(lineage.State) || !lineage.State.matchesIntake(IntakeSpent, consumed.receipt, false) ||
+		lineage.State.Primary != plan.Candidate.Primary || walPosition(lineage.InsertLSN) < walPosition(consumed.boundary) {
+		return Consumed{}, fmt.Errorf("%w: lineage before publication claim", ErrUnproven)
+	}
+	before, err := r.waitForFlush(ctx, proof, max(walPosition(consumed.confirmed.FlushLSN), walPosition(lineage.InsertLSN)))
+	if err != nil {
+		return Consumed{}, fmt.Errorf("%w: physical peer before publication claim", ErrUnproven)
+	}
+	current, err := r.closed(ctx)
+	if err != nil || current != closed || ctx.Err() != nil || !claim.validAt(r.now()) {
+		return Consumed{}, fmt.Errorf("%w: closed revision at publication claim", ErrUnproven)
+	}
+	return r.advanceAndConfirm(ctx, proof, closed, before, consumed.receipt, true)
+}
+
+func (r consumptionReaders) advanceAndConfirm(ctx context.Context, proof Verified, closed kubeobserve.ClosedWALBootstrap,
+	before walauthority.StreamObservation, receipt string, arm bool,
+) (Consumed, error) {
+	claim := proof.claim
+	spent, err := r.advance(ctx, before, receipt, arm)
+	if err != nil || spent.State != IntakeSpent || spent.ConsumeReceipt != receipt || spent.PublicationStarted != arm ||
+		spent.Marker != claim.Marker || spent.Recovery || spent.ServerAddress != proof.plan.Candidate.Primary.ServerAddress ||
+		walPosition(spent.FlushLSN) <= walPosition(before.FlushLSN) {
 		return Consumed{}, fmt.Errorf("%w: post-commit primary flush", ErrConsumptionUnconfirmed)
 	}
 	confirmed, err := r.waitForFlush(ctx, proof, walPosition(spent.FlushLSN))
@@ -146,20 +215,17 @@ func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consum
 	}
 	after, err := r.lineage.ReadInitialLineage(ctx, claim.Topology)
 	state := after.State
-	if err != nil || state.PrimaryIntake != IntakeSpent || state.StandbyIntake != IntakeSpent ||
-		state.PrimaryReceipt != receipt || state.StandbyReceipt != receipt || walPosition(after.InsertLSN) < walPosition(spent.FlushLSN) {
+	if err != nil || !state.matchesIntake(IntakeSpent, receipt, arm) || walPosition(after.InsertLSN) < walPosition(spent.FlushLSN) {
 		return Consumed{}, fmt.Errorf("%w: spent marker on both peers", ErrConsumptionUnconfirmed)
 	}
-	state.PrimaryIntake, state.StandbyIntake = IntakeUnspent, IntakeUnspent
-	state.PrimaryReceipt, state.StandbyReceipt = "", ""
-	if state != lineage.State {
+	if !claim.matchesLineage(state) || state.Primary != proof.plan.Candidate.Primary {
 		return Consumed{}, fmt.Errorf("%w: lineage after consume", ErrConsumptionUnconfirmed)
 	}
-	current, err = r.closed(ctx)
+	current, err := r.closed(ctx)
 	if err != nil || current != closed || ctx.Err() != nil || !claim.validAt(r.now()) {
 		return Consumed{}, fmt.Errorf("%w: closed revision after consume", ErrConsumptionUnconfirmed)
 	}
-	return Consumed{verified: proof, boundary: spent.FlushLSN, confirmed: confirmed}, nil
+	return Consumed{verified: proof, boundary: spent.FlushLSN, confirmed: confirmed, receipt: receipt, armed: arm}, nil
 }
 
 // consumptionReceipt binds the one-time SQL transition to the stable attested
@@ -210,7 +276,7 @@ func (r consumptionReaders) waitForFlush(ctx context.Context, proof Verified, bo
 	}
 }
 
-func (p *intakeConnection) spend(ctx context.Context, claim Attestation, sample walauthority.StreamObservation, receipt string) (IntakeRead, error) {
+func (p *intakeConnection) advance(ctx context.Context, claim Attestation, sample walauthority.StreamObservation, receipt string, arm bool) (IntakeRead, error) {
 	if p.standby || !p.validSession() || p.address != sample.Primary.ServerAddress || !hexProof(receipt) {
 		return IntakeRead{}, ErrUnproven
 	}
@@ -224,10 +290,10 @@ func (p *intakeConnection) spend(ctx context.Context, claim Attestation, sample 
 	}
 	m, replication := claim.Marker, claim.ReplicationClient
 	var updated bool
-	err = tx.QueryRow(ctx, consumeIntakeSQL, m.AdmissionUID, m.InstallationID, m.Nonce, m.SystemIdentifier, int64(m.DatabaseOID), m.Timeline,
+	err = tx.QueryRow(ctx, advanceIntakeSQL, m.AdmissionUID, m.InstallationID, m.Nonce, m.SystemIdentifier, int64(m.DatabaseOID), m.Timeline,
 		sample.Primary.NodeName, sample.Primary.ServerAddress, sample.Primary.SynchronousStandbyNames,
 		sample.Channel, sample.ApplicationName, claim.Topology.Standby.PodIP.String(), replication.Role, replication.SubjectDN,
-		replication.IssuerDN, replication.Serial, sample.SenderPID, sample.SenderStartedAt, receipt).Scan(&updated)
+		replication.IssuerDN, replication.Serial, sample.SenderPID, sample.SenderStartedAt, receipt, arm).Scan(&updated)
 	if err != nil || !updated || !p.validSession() {
 		return IntakeRead{}, ErrUnproven
 	}

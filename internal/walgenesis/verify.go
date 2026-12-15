@@ -27,20 +27,22 @@ type LineageReader interface {
 }
 
 type LineageState struct {
-	Topology          walauthority.CNPGTopology
-	Primary           store.Primary
-	PrimaryStorage    InstanceStorage
-	StandbyStorage    InstanceStorage
-	PrimaryMarker     Marker
-	StandbyMarker     Marker
-	PrimaryIntake     IntakeState
-	StandbyIntake     IntakeState
-	PrimaryReceipt    string
-	StandbyReceipt    string
-	BootstrapMethod   string
-	ImportOrRecovery  bool
-	SourcedStorage    bool
-	WriterFenceSHA256 string
+	Topology                  walauthority.CNPGTopology
+	Primary                   store.Primary
+	PrimaryStorage            InstanceStorage
+	StandbyStorage            InstanceStorage
+	PrimaryMarker             Marker
+	StandbyMarker             Marker
+	PrimaryIntake             IntakeState
+	StandbyIntake             IntakeState
+	PrimaryReceipt            string
+	StandbyReceipt            string
+	PrimaryPublicationStarted bool
+	StandbyPublicationStarted bool
+	BootstrapMethod           string
+	ImportOrRecovery          bool
+	SourcedStorage            bool
+	WriterFenceSHA256         string
 }
 
 // IntakeState is read from the durable nonce record on each physical peer.
@@ -105,24 +107,48 @@ func (v Verified) PlanFor(profile Profile, current kubeobserve.ClosedWALBootstra
 // Both profiles use the CNPG observer with its existing SQL TLS pins,
 // physical slot checks and Kubernetes readback.
 func Verify(ctx context.Context, config Config, payload, signature []byte) (Verified, error) {
+	checked, err := verifyLiveIntake(ctx, config, payload, signature, IntakeUnspent)
+	return checked.proof, err
+}
+
+// RecoverKindConsumption observes a previously committed, still unclaimed
+// Kind spend on both physical peers. It performs no SQL or Kubernetes writes.
+func RecoverKindConsumption(ctx context.Context, config Config, payload, signature []byte) (Consumed, error) {
+	if config.Profile != ProfileKindSingleNode {
+		return Consumed{}, ErrUnproven
+	}
+	checked, err := verifyLiveIntake(ctx, config, payload, signature, IntakeSpent)
+	if err != nil {
+		return Consumed{}, err
+	}
+	return Consumed{verified: checked.proof, boundary: checked.intake.InsertLSN,
+		confirmed: checked.proof.sender, receipt: checked.intake.State.PrimaryReceipt}, nil
+}
+
+type verifiedIntake struct {
+	proof  Verified
+	intake LineageRead
+}
+
+func verifyLiveIntake(ctx context.Context, config Config, payload, signature []byte, expected IntakeState) (verifiedIntake, error) {
 	trust, valid := config.profileTrust()
 	if !valid {
-		return Verified{}, ErrUnproven
+		return verifiedIntake{}, ErrUnproven
 	}
 	claim, err := verifyAttestation(payload, signature, trust, time.Now())
 	if err != nil || config.Lineage == nil || !claim.matchesInstallation(config.Kubernetes) || !claim.matchesPeerPins(config.Peers) {
-		return Verified{}, ErrUnproven
+		return verifiedIntake{}, ErrUnproven
 	}
 	ctx, cancel := context.WithDeadline(ctx, claim.ExpiresAt)
 	defer cancel()
 	reader, err := kubeobserve.NewWALAdmissionReader(config.Kubernetes)
 	if err != nil {
-		return Verified{}, fmt.Errorf("%w: Kubernetes trust", ErrUnproven)
+		return verifiedIntake{}, fmt.Errorf("%w: Kubernetes trust", ErrUnproven)
 	}
 	defer reader.Close()
 	observer, err := walauthority.NewCNPGPostgresObserverForProfile(ctx, config.Peers, config.MaxReplyAge, claim.Topology, reader, walauthority.Profile(claim.Profile))
 	if err != nil {
-		return Verified{}, fmt.Errorf("%w: CNPG trust", ErrUnproven)
+		return verifiedIntake{}, fmt.Errorf("%w: CNPG trust", ErrUnproven)
 	}
 	defer observer.Close()
 	readers := liveReaders{
@@ -131,14 +157,14 @@ func Verify(ctx context.Context, config Config, payload, signature []byte) (Veri
 		},
 		lineage: config.Lineage, streams: observer, now: time.Now,
 	}
-	verified, err := readers.verify(ctx, claim)
+	checked, err := readers.verify(ctx, claim, expected)
 	if err != nil {
-		return Verified{}, err
+		return verifiedIntake{}, err
 	}
-	verified.witness = sha256.Sum256(trust.key)
-	verified.kubeOrigin = config.Kubernetes.Origin
-	verified.kubeRoots = config.Kubernetes.RootCAs.Clone()
-	return verified, nil
+	checked.proof.witness = sha256.Sum256(trust.key)
+	checked.proof.kubeOrigin = config.Kubernetes.Origin
+	checked.proof.kubeRoots = config.Kubernetes.RootCAs.Clone()
+	return checked, nil
 }
 
 type liveReaders struct {
@@ -148,19 +174,20 @@ type liveReaders struct {
 	now     func() time.Time
 }
 
-func (r liveReaders) verify(ctx context.Context, claim Attestation) (Verified, error) {
+func (r liveReaders) verify(ctx context.Context, claim Attestation, expected IntakeState) (verifiedIntake, error) {
 	started := r.now()
 	if !claim.validAt(started) {
-		return Verified{}, ErrUnproven
+		return verifiedIntake{}, ErrUnproven
 	}
 	closed, err := r.closed(ctx)
 	if err != nil || !claim.Record.matchesClosed(closed, claim.Profile) {
-		return Verified{}, fmt.Errorf("%w: initial closed revision", ErrUnproven)
+		return verifiedIntake{}, fmt.Errorf("%w: initial closed revision", ErrUnproven)
 	}
 	before, err := r.lineage.ReadInitialLineage(ctx, claim.Topology)
 	boundary := walPosition(before.InsertLSN)
-	if err != nil || !claim.matchesLineage(before.State) || boundary == 0 {
-		return Verified{}, fmt.Errorf("%w: initial database lineage", ErrUnproven)
+	if err != nil || !claim.matchesLineage(before.State) ||
+		!before.State.matchesIntake(expected, before.State.PrimaryReceipt, false) || boundary == 0 {
+		return verifiedIntake{}, fmt.Errorf("%w: initial database lineage", ErrUnproven)
 	}
 	candidate := walauthority.Admission{
 		InstallationID: claim.Record.InstallationID, Profile: walauthority.Profile(claim.Profile), Generation: 1, Active: true,
@@ -173,23 +200,29 @@ func (r liveReaders) verify(ctx context.Context, claim Attestation) (Verified, e
 	}
 	samples, err := r.streams.ObserveStreams(ctx, candidate)
 	if err != nil || len(samples) != 1 || !provesFlush(samples[0], candidate, started, r.now(), max(boundary, walPosition(claim.MinimumFlushLSN))) {
-		return Verified{}, fmt.Errorf("%w: synchronous WAL flush", ErrUnproven)
+		return verifiedIntake{}, fmt.Errorf("%w: synchronous WAL flush", ErrUnproven)
+	}
+	if expected == IntakeSpent {
+		receipt, err := consumptionReceipt(claim, samples[0])
+		if err != nil || receipt != before.State.PrimaryReceipt {
+			return verifiedIntake{}, fmt.Errorf("%w: consumed receipt differs from current physical lineage", ErrUnproven)
+		}
 	}
 	after, err := r.lineage.ReadInitialLineage(ctx, claim.Topology)
 	if err != nil || after.State != before.State || walPosition(after.InsertLSN) < boundary {
-		return Verified{}, fmt.Errorf("%w: lineage changed during verification", ErrUnproven)
+		return verifiedIntake{}, fmt.Errorf("%w: lineage changed during verification", ErrUnproven)
 	}
 	current, err := r.closed(ctx)
 	if err != nil || current != closed || ctx.Err() != nil || !claim.validAt(r.now()) {
-		return Verified{}, fmt.Errorf("%w: closed revision or authority changed during verification", ErrUnproven)
+		return verifiedIntake{}, fmt.Errorf("%w: closed revision or authority changed during verification", ErrUnproven)
 	}
-	return Verified{
+	return verifiedIntake{intake: before, proof: Verified{
 		claim: claim, sender: samples[0],
 		plan: PublicationPlan{
 			Profile: claim.Profile, Record: claim.Record, Candidate: candidate, Nonce: claim.Marker.Nonce,
 			FlushLSN: samples[0].FlushLSN, ObservedAt: samples[0].ObservedAt, ExpiresAt: claim.ExpiresAt,
 		},
-	}, nil
+	}}, nil
 }
 
 func (a Attestation) matchesInstallation(config kubeobserve.WALAdmissionConfig) bool {
@@ -212,12 +245,17 @@ func (r Record) matchesClosed(closed kubeobserve.ClosedWALBootstrap, profile Pro
 func (a Attestation) matchesLineage(state LineageState) bool {
 	return state.Topology == a.Topology && state.BootstrapMethod == "initdb" && !state.ImportOrRecovery && !state.SourcedStorage &&
 		state.PrimaryStorage == a.PrimaryStorage && state.StandbyStorage == a.StandbyStorage &&
-		state.PrimaryMarker == a.Marker && state.StandbyMarker == a.Marker && state.PrimaryIntake == IntakeUnspent &&
-		state.StandbyIntake == IntakeUnspent && state.PrimaryReceipt == "" && state.StandbyReceipt == "" &&
+		state.PrimaryMarker == a.Marker && state.StandbyMarker == a.Marker &&
 		state.WriterFenceSHA256 == a.IntakeReceipts.WriterFenceSHA256 &&
 		state.Primary.NodeName == a.Topology.ClusterName && state.Primary.SystemIdentifier == a.Marker.SystemIdentifier &&
 		state.Primary.Timeline == a.Marker.Timeline && state.Primary.ServerAddress == a.Topology.Primary.PodIP.String() &&
 		!state.Primary.Recovery && state.Primary.FSYNC && state.Primary.FullPageWrites
+}
+
+func (s LineageState) matchesIntake(state IntakeState, receipt string, publicationStarted bool) bool {
+	return validIntakeReceipt(state, receipt) && s.PrimaryIntake == state && s.StandbyIntake == state &&
+		s.PrimaryReceipt == receipt && s.StandbyReceipt == receipt &&
+		s.PrimaryPublicationStarted == publicationStarted && s.StandbyPublicationStarted == publicationStarted
 }
 
 func provesFlush(o walauthority.StreamObservation, grant walauthority.Admission, started, ended time.Time, floor uint64) bool {

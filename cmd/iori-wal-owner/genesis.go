@@ -39,6 +39,8 @@ const (
 	genesisRetry      = 500 * time.Millisecond
 )
 
+var errGenesisPublicationClaimed = errors.New("WAL genesis publication was already claimed on the original SQL intake")
+
 type genesisConfig struct {
 	Origin                     string                             `json:"origin"`
 	CAFile                     string                             `json:"caFile"`
@@ -248,24 +250,39 @@ func (c genesisConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion
 		IntakeIdentity: intake.Identity, Namespace: c.Namespace, ClusterName: c.Cluster, NodeName: c.NodeName,
 		OwnerWorkload: intake.OwnerWorkload,
 	}
-	verification, verified, err := prepareGenesis(ctx, admission, inventory, intake, databases)
+	prepared, err := prepareGenesis(ctx, admission, inventory, intake, databases)
 	if err != nil {
+		if errors.Is(err, errGenesisPublicationClaimed) {
+			if published, readErr := kubeobserve.VerifyPublishedKindWALGenesis(ctx, admission, closed, intake.Identity); readErr == nil {
+				return published, nil
+			}
+		}
 		return "", err
 	}
 
-	// No retry is permitted from the first attempt to consume. The live
-	// operation can return an error after PostgreSQL commits the nonce.
-	consumed, err := walgenesis.Consume(ctx, walgenesis.ConsumeConfig{
-		Verification: verification, Database: databases.consumer,
-	}, verified)
+	consumeConfig := walgenesis.ConsumeConfig{Verification: prepared.verification, Database: databases.consumer}
+	consumed := prepared.recovered
+	if consumed == nil {
+		// A failed spend may already be committed. A new invocation must
+		// discover it by reading the durable receipt on both peers.
+		fresh, err := walgenesis.Consume(ctx, consumeConfig, prepared.verified)
+		if err != nil {
+			return "", fmt.Errorf("WAL genesis consume failed: %w", err)
+		}
+		consumed = &fresh
+	}
+	armed, err := walgenesis.ArmKindPublication(ctx, consumeConfig, *consumed)
 	if err != nil {
-		return "", fmt.Errorf("WAL genesis consume failed: %w", err)
+		if published, readErr := kubeobserve.VerifyPublishedKindWALGenesis(ctx, admission, closed, intake.Identity); readErr == nil {
+			return published, nil
+		}
+		return "", fmt.Errorf("WAL genesis publication claim failed: %w", err)
 	}
 	current, err := kubeobserve.VerifyInitialClosedWALAdmission(ctx, admission)
 	if err != nil || current != closed {
 		return "", errors.New("WAL genesis closed admission changed after consume")
 	}
-	plan, err := consumed.PlanFor(genesisProfile, current)
+	plan, err := armed.PlanFor(genesisProfile, current)
 	if err != nil {
 		return "", errors.New("WAL genesis consumed proof is unavailable")
 	}
@@ -298,15 +315,21 @@ func (c genesisConfig) kubernetesAdmission(intake genesisIntake) (kubeobserve.WA
 	}, nil
 }
 
+type genesisPreparation struct {
+	verification walgenesis.Config
+	verified     walgenesis.Verified
+	recovered    *walgenesis.Consumed
+}
+
 func prepareGenesis(ctx context.Context, admission kubeobserve.WALAdmissionConfig, inventory kubeobserve.KindWALGenesisInventoryConfig,
 	intake genesisIntake, databases genesisDatabases,
-) (walgenesis.Config, walgenesis.Verified, error) {
+) (genesisPreparation, error) {
 	deadline, _ := ctx.Deadline()
 	readCtx, cancel := context.WithDeadline(ctx, deadline.Add(-30*time.Second))
 	defer cancel()
 	public, private, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
-		return walgenesis.Config{}, walgenesis.Verified{}, errors.New("WAL genesis witness is unavailable")
+		return genesisPreparation{}, errors.New("WAL genesis witness is unavailable")
 	}
 	defer clear(private)
 	poll := time.NewTicker(genesisRetry)
@@ -322,7 +345,7 @@ func prepareGenesis(ctx context.Context, admission kubeobserve.WALAdmissionConfi
 		}
 		select {
 		case <-readCtx.Done():
-			return walgenesis.Config{}, walgenesis.Verified{}, fmt.Errorf("WAL genesis Kind inventory or writer fence unavailable: %w", err)
+			return genesisPreparation{}, fmt.Errorf("WAL genesis Kind inventory or writer fence unavailable: %w", err)
 		case <-poll.C:
 		}
 	}
@@ -330,13 +353,13 @@ func prepareGenesis(ctx context.Context, admission kubeobserve.WALAdmissionConfi
 	reader := genesisLineageReader{inventory: inventory, pinned: evidence, databases: databases, intake: intake}
 
 	for {
-		config, verified, err := proveGenesis(readCtx, deadline, admission, reader, public, private)
-		if err == nil {
-			return config, verified, nil
+		prepared, err := proveGenesis(readCtx, deadline, admission, reader, public, private)
+		if err == nil || errors.Is(err, errGenesisPublicationClaimed) {
+			return prepared, err
 		}
 		select {
 		case <-readCtx.Done():
-			return walgenesis.Config{}, walgenesis.Verified{}, err
+			return genesisPreparation{}, err
 		case <-poll.C:
 		}
 	}
@@ -344,11 +367,11 @@ func prepareGenesis(ctx context.Context, admission kubeobserve.WALAdmissionConfi
 
 func proveGenesis(ctx context.Context, deadline time.Time, admission kubeobserve.WALAdmissionConfig,
 	reader genesisLineageReader, public ed25519.PublicKey, private ed25519.PrivateKey,
-) (walgenesis.Config, walgenesis.Verified, error) {
+) (genesisPreparation, error) {
 	evidence, intake, databases := reader.pinned, reader.intake, reader.databases
 	snapshot, err := reader.ReadInitialLineage(ctx, evidence.Topology)
-	if err != nil || snapshot.State.PrimaryIntake != walgenesis.IntakeUnspent || snapshot.State.StandbyIntake != walgenesis.IntakeUnspent {
-		return walgenesis.Config{}, walgenesis.Verified{}, errors.New("WAL genesis original unspent SQL intake is unavailable on both peers")
+	if err != nil {
+		return genesisPreparation{}, errors.New("WAL genesis original SQL intake is unavailable on both peers")
 	}
 	state := snapshot.State
 	initdbReceipt, err := json.Marshal(struct {
@@ -357,7 +380,7 @@ func proveGenesis(ctx context.Context, deadline time.Time, admission kubeobserve
 		Marker         walgenesis.Marker
 	}{intake.Identity, evidence.Digest, state.PrimaryMarker})
 	if err != nil {
-		return walgenesis.Config{}, walgenesis.Verified{}, errors.New("WAL genesis initdb receipt is unavailable")
+		return genesisPreparation{}, errors.New("WAL genesis initdb receipt is unavailable")
 	}
 	claim := walgenesis.Attestation{
 		Version: 1, Profile: genesisProfile, Record: intake.record(), Topology: evidence.Topology,
@@ -374,7 +397,7 @@ func proveGenesis(ctx context.Context, deadline time.Time, admission kubeobserve
 	}
 	payload, err := json.Marshal(claim)
 	if err != nil {
-		return walgenesis.Config{}, walgenesis.Verified{}, errors.New("WAL genesis attestation is unavailable")
+		return genesisPreparation{}, errors.New("WAL genesis attestation is unavailable")
 	}
 	signature := ed25519.Sign(private, append([]byte(genesisProfile.SigningDomain()), payload...))
 	verification := walgenesis.Config{
@@ -391,11 +414,21 @@ func proveGenesis(ctx context.Context, deadline time.Time, admission kubeobserve
 		MaxReplyAge: genesisReplyAge,
 		Lineage:     reader,
 	}
+	if state.PrimaryIntake == walgenesis.IntakeSpent {
+		if state.PrimaryPublicationStarted {
+			return genesisPreparation{}, errGenesisPublicationClaimed
+		}
+		proof, err := walgenesis.RecoverKindConsumption(ctx, verification, payload, signature)
+		if err != nil {
+			return genesisPreparation{}, fmt.Errorf("WAL genesis spent receipt or physical WAL is unconfirmed: %w", err)
+		}
+		return genesisPreparation{verification: verification, recovered: &proof}, nil
+	}
 	proof, err := walgenesis.Verify(ctx, verification, payload, signature)
 	if err != nil {
-		return walgenesis.Config{}, walgenesis.Verified{}, fmt.Errorf("WAL genesis physical WAL and lineage verification failed: %w", err)
+		return genesisPreparation{}, fmt.Errorf("WAL genesis physical WAL and lineage verification failed: %w", err)
 	}
-	return verification, proof, nil
+	return genesisPreparation{verification: verification, verified: proof}, nil
 }
 
 type genesisLineageReader struct {
@@ -426,7 +459,8 @@ func (r genesisLineageReader) ReadInitialLineage(ctx context.Context, topology w
 	})
 	if err != nil || primary.Marker != standby.Marker || primary.Marker.AdmissionUID != r.intake.AdmissionUID ||
 		primary.Marker.InstallationID != r.intake.InstallationID || primary.Marker.Nonce != r.intake.Nonce ||
-		primary.State != standby.State || primary.ConsumeReceipt != standby.ConsumeReceipt {
+		primary.State != standby.State || primary.ConsumeReceipt != standby.ConsumeReceipt ||
+		primary.PublicationStarted != standby.PublicationStarted {
 		return walgenesis.LineageRead{}, walgenesis.ErrUnproven
 	}
 	return walgenesis.LineageRead{
@@ -448,6 +482,7 @@ func (r genesisLineageReader) ReadInitialLineage(ctx context.Context, topology w
 			PrimaryMarker: primary.Marker, StandbyMarker: standby.Marker,
 			PrimaryIntake: primary.State, StandbyIntake: standby.State,
 			PrimaryReceipt: primary.ConsumeReceipt, StandbyReceipt: standby.ConsumeReceipt,
+			PrimaryPublicationStarted: primary.PublicationStarted, StandbyPublicationStarted: standby.PublicationStarted,
 			BootstrapMethod: "initdb", WriterFenceSHA256: current.FenceDigest,
 		},
 		InsertLSN: primary.InsertLSN,
