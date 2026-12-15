@@ -32,15 +32,17 @@ OpenAPI, разбирает публикацию парсером Kaname, стр
 решения по модели Kaname из временной копии закреплённого коммита. Проверка
 читает локальные файлы и не требует запущенного Kaname, Vault или базы данных.
 
-## Подготовить писателя регистрации
+## Идентичности регистрации
 
 На новой установке владелец Kaname добавляет
 [`iori-installation.iam.yaml`](iori-installation.iam.yaml) в каталог доставки
 первого запуска. Для нативной установки это `manifests.dir` при
 `manifests.required: true`. В Helm это `moduleManifests.dir` и
-`moduleManifests.configMaps[].keys`. Штатный посев создаёт системный
-ServiceAccount `kacho-iori` с детерминированным ID. После применения каталога
-доставки оператор выполняет `kaname-migrate authority-bundle bootstrap-publication
+`moduleManifests.configMaps[].keys`. Штатный посев создаёт в аккаунте `system`
+две учётные записи. У писателя `kacho-iori` ID `svad2df9535e44a824ac`. У читателя
+`kacho-iori-registration-reader` ID `svadb6b252c4ed0dc58f`. Посев создаёт только
+идентичности. После применения каталога доставки оператор выполняет
+`kaname-migrate authority-bundle bootstrap-publication
 --manifest-dir <каталог-доставки>`. Для последующих Plan/Apply используется
 отдельный [`iori.iam.yaml`](iori.iam.yaml).
 
@@ -57,6 +59,33 @@ SPIFFE-идентичность процесса регистрации в ре�
 `retire-cluster-writer: true`. Живой прогон сверяет `fga_writer` на указанном
 Account и отказ на соседнем Account. Каналы чтения API и исходные удостоверения
 пользователей имеют собственные профили. [Матрица профилей](../../docs/product/production/kaname-adapter.md)
+
+### Точная выдача читателю на Project
+
+После самостоятельной регистрации владелец аккаунта входит с
+OAuth-удостоверением для публичного IAM Kaname и получает канонический ID
+своего Project. В установке с профилем `registration-reader` он назначает
+читателю системную роль `iam.project.view` через штатный
+`POST /iam/v1/accessBindings`. Подставьте один и тот же ID Project в якорь
+и единственную цель.
+
+```json
+{
+  "roleId": "rol7ad445624b1d0e9a1",
+  "subjectType": "service_account",
+  "subjectId": "svadb6b252c4ed0dc58f",
+  "scopeType": "iam.project",
+  "scopeId": "PROJECT_ID",
+  "target": {"resources": {"resources": [{"type": "iam.project", "id": "PROJECT_ID"}]}}
+}
+```
+
+Дождитесь успешной операции через `GET /operations/{id}` и подтверждения
+`CheckRegistration` в этом Project. Для отзыва используйте возвращённый ID
+выдачи в `POST /iam/v1/accessBindings/{id}:revoke` и дождитесь завершения
+операции. Следующее чтение тем же читателем закрывается. Для выдачи и отзыва
+нужен HTTPS-доступ к штатному публичному IAM Kaname. Профиль Kind для каталога
+открывает `GET /iam/v1/me` и `GET /iam/v1/projects`. [Подключение mTLS читателя](../kind-mvp/prerequisites/kaname/README.md#читатель-регистрации-в-следующем-выпуске)
 
 ## Выдачи
 

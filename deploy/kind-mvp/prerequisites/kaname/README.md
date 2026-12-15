@@ -40,6 +40,35 @@ helm test kaname --namespace prt-kaname
 
 Храните приватные значения и полный Helm-рендер в каталоге с ограниченным доступом. Helm передаёт материал приложению через Secrets. Канаме получает пароль `kaname_runtime`, а мигратор принимает `kaname-postgres-migration-dsn:dsn`. Job владельца дополнительно получает `executor`, выделенный DSN логина `kaname_role_writer`.
 
+## Читатель регистрации в следующем выпуске
+
+Подключайте `registration-reader` после закрепления Kaname с этим профилем,
+его чарта и дескриптора в новом пакете Iori. Используйте digest этого образа в
+`kaname.image` и `api.kanamePublicationImage`, а ревизию и хеш дескриптора
+в `runtime.kanameAuthorities.{sourceRevision,descriptorSha256}`. Пакет
+`30c03a2` использует существующий список модульных идентичностей.
+
+В приватных Helm values следующего выпуска добавьте в
+`kaname.authn.moduleIdentities` эту запись, сохранив остальные записи списка.
+
+```yaml
+- "prt-iori/kacho-iori=registration-reader@internal#svadb6b252c4ed0dc58f"
+```
+
+Выпустите отдельный клиентский лист с `clientAuth` и URI
+`spiffe://kaname.local/ns/prt-iori/sa/kacho-iori` от CA, заданного как
+`internal` в `kaname.authn.clientIssuers` и доверенного gRPC-слушателем.
+Для внешнего писателя `iori` оставьте отдельный лист и запись
+`module-writer` с именем `kacho-iori` в другом namespace.
+
+В `runtime.kanameAuthorities.registration` Iori укажите адрес
+`kaname-internal.prt-kaname.svc.cluster.local:9091` и `peerUri`
+`spiffe://kaname.local/ns/prt-kaname/sa/kaname`. Передайте через
+`api.materialFiles` CA сервера, отдельный лист читателя и его ключ. Укажите их
+пути в `registration.tls.{caFile,certificateFile,keyFile}`. После регистрации
+владелец аккаунта выдаёт доступ читателю на свой Project через штатный API
+Kaname. [Точная выдача на Project](../../../kaname/README.md#точная-выдача-читателю-на-project)
+
 ## Готовность
 
 Sidecar `migrate` запускает `kaname-migrator up` при каждом старте контейнера. После успешной миграции он удаляет переменные подключения из окружения процесса и переводит PID 1 в режим ожидания. `startupProbe` проверяет точный аргумент этого процесса и только после успеха открывает запуск Kaname. При перезапуске sidecar проходит тот же цикл, а `readinessProbe` учитывает его готовность в статусе Pod. Нативные sidecar стабильны с Kubernetes 1.33. [Жизненный цикл sidecar Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)

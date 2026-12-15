@@ -1,8 +1,11 @@
 apiVersion: iam/v1
 module: iori-installation
-revision: 1
+revision: 2
 seed:
   serviceAccounts:
     - account: system
       name: kacho-iori
       description: Iori's dedicated registration writer identity
+    - account: system
+      name: kacho-iori-registration-reader
+      description: Iori's dedicated identity for reading registration snapshots in granted projects
