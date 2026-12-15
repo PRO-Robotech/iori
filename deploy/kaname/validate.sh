@@ -10,7 +10,7 @@ fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 kaname_repo=$(cd -- "${1:-"$repo/../kaname"}" && pwd)
-kaname_pin=c6a9a0d513bb9957e395435aa65e965127b4b161
+kaname_pin=5f65479bad8190bcb8323d01e03879434aa99f6f
 export GOWORK=off
 
 if [[ $(git -C "$kaname_repo" rev-parse --verify "$kaname_pin^{commit}") != "$kaname_pin" ]]; then

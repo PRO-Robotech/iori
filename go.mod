@@ -7,7 +7,7 @@ toolchain go1.26.12
 require (
 	filippo.io/edwards25519 v1.2.0
 	github.com/PRO-Robotech/corelib v1.16.3
-	github.com/PRO-Robotech/kaname v0.0.0-20261215055331-30c03a2dbbf7
+	github.com/PRO-Robotech/kaname v0.0.0-20261215103548-5f65479bad81
 	github.com/bufbuild/protocompile v0.14.1
 	github.com/cilium/ebpf v0.22.0
 	github.com/containerd/containerd/api v1.10.0

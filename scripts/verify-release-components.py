@@ -15,10 +15,9 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
+helm_assets_for_version = HELM_INVENTORY["helm_assets_for_version"]
 HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
 HELM_SITE_DIRECTORIES = HELM_INVENTORY["HELM_SITE_DIRECTORIES"]
-V38_HELM_ASSETS = set(HELM_INVENTORY.get("V38_HELM_ASSETS", ()))
 V38_HELM_EXECUTABLES = set(HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 V38_HELM_SITE_DIRECTORIES = HELM_INVENTORY.get("V38_HELM_SITE_DIRECTORIES", ())
 
@@ -105,6 +104,7 @@ IMAGES = {
     36: V32_IMAGES,
     37: V32_IMAGES,
     38: V32_IMAGES,
+    39: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -127,6 +127,7 @@ NATIVE_COMPONENTS = {
     36: ("iori", "iori-launch", "iori-runtime-guard"),
     37: ("iori", "iori-launch", "iori-runtime-guard"),
     38: ("iori", "iori-launch", "iori-runtime-guard"),
+    39: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -343,19 +344,17 @@ def verify_site_assets(root, assets, checksums, version):
         expected |= V35_ADMISSION_ASSETS
     if version >= 36:
         expected |= V36_OBSERVABILITY_ASSETS
-    if version >= 37:
-        expected |= set(HELM_ASSETS)
     executables = (V28_SITE_EXECUTABLES | V29_SITE_EXECUTABLES | V33_PROJECT_BUILD_EXECUTABLES
                    | V34_DEPLOYMENT_EXECUTABLES | V35_ADMISSION_EXECUTABLES)
     mode_checked = (V28_OBSERVABILITY_ASSETS | V29_ADMISSION_ASSETS | V32_DEPLOYMENT_ASSETS
                     | V33_PROJECT_BUILD_ASSETS | V35_ADMISSION_ASSETS | V36_OBSERVABILITY_ASSETS | executables)
     if version >= 37:
+        helm_assets = set(helm_assets_for_version(version))
+        expected |= helm_assets
         executables |= set(HELM_EXECUTABLES)
-        mode_checked |= set(HELM_ASSETS)
+        mode_checked |= helm_assets
     if version >= 38:
-        expected |= V38_HELM_ASSETS
         executables |= V38_HELM_EXECUTABLES
-        mode_checked |= V38_HELM_ASSETS
         helm_directories = (*helm_directories, *V38_HELM_SITE_DIRECTORIES)
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():

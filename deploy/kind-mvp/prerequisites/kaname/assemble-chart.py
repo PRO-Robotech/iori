@@ -14,8 +14,8 @@ import yaml
 
 
 HERE = Path(__file__).resolve().parent
-REVISION = "30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439"
-CHART_TREE = "5820319331525ca8361bffdcb8c34f2734a49cfb"
+REVISION = "5f65479bad8190bcb8323d01e03879434aa99f6f"
+CHART_TREE = "71be0a69e66e70a7137723524aff909d823e88a6"
 
 
 def merge(base, overlay):

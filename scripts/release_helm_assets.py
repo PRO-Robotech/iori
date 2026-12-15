@@ -4,6 +4,8 @@
 
 HELM_SITE_DIRECTORIES = ("deploy/iori", "deploy/kind-mvp/prerequisites")
 PREREQUISITES = HELM_SITE_DIRECTORIES[1]
+V37_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.4.tgz"
+V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 
 HELM_EXECUTABLES = (
     "deploy/iori/render-values.py",
@@ -59,6 +61,7 @@ HELM_ASSETS = (
     "internal/dborderowner/effects.sql",
     "internal/dborderowner/qualification.sql",
     "internal/dborderowner/schema.sql",
+    V37_KANAME_INSTALLATION,
     *(f"{PREREQUISITES}/{name}" for name in (
         "README.md",
         "artifacts.tsv",
@@ -83,7 +86,6 @@ HELM_ASSETS = (
         "helm/kaname-controller-enrollment/templates/enroll.yaml",
         "helm/kaname-controller-enrollment/templates/seed.yaml",
         "helm/kaname-controller-enrollment/values.yaml",
-        "helm/kaname-installation-0.1.4.tgz",
         "helm/kaname-portal-enrollment/Chart.yaml",
         "helm/kaname-portal-enrollment/README.md",
         "helm/kaname-portal-enrollment/templates/enrollment.yaml",
@@ -148,3 +150,12 @@ HELM_ASSETS = (
         "zot.yaml",
     )),
 )
+
+
+def helm_assets_for_version(version):
+    assets = HELM_ASSETS
+    if version >= 39:
+        assets = tuple(V39_KANAME_INSTALLATION if asset == V37_KANAME_INSTALLATION else asset for asset in assets)
+    if version >= 38:
+        assets += V38_HELM_ASSETS
+    return assets

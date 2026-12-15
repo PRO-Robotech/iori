@@ -15,7 +15,8 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-HELM_ASSETS = (*HELM_INVENTORY["HELM_ASSETS"], *HELM_INVENTORY.get("V38_HELM_ASSETS", ()))
+RELEASE_VERSION = 39
+HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
 
@@ -266,7 +267,7 @@ def main():
         if not descriptor.is_file() or descriptor.stat().st_size == 0:
             raise ValueError(f"Expected the generated protobuf descriptor: {descriptor.name}")
     write_json(bundle / "release.json", {
-        "version": 38,
+        "version": RELEASE_VERSION,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,

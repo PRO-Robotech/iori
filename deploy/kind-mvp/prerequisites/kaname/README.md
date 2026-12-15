@@ -1,6 +1,6 @@
 # Kaname в `prt-kaname`
 
-Установка использует standalone-чарт Kaname из `30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, стандартные Deployment и Services Kaname, а также одноразовый Job публикации. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+Установка использует standalone-чарт Kaname из `5f65479bad8190bcb8323d01e03879434aa99f6f` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, стандартные Deployment и Services Kaname, а также одноразовый Job публикации. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
 
 ## Артефакт чарта
 
@@ -28,7 +28,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.4.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.5.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --wait-for-jobs --timeout=12m \
   -f "$private_kaname_values" \
@@ -40,15 +40,15 @@ helm test kaname --namespace prt-kaname
 
 Храните приватные значения и полный Helm-рендер в каталоге с ограниченным доступом. Helm передаёт материал приложению через Secrets. Канаме получает пароль `kaname_runtime`, а мигратор принимает `kaname-postgres-migration-dsn:dsn`. Job владельца дополнительно получает `executor`, выделенный DSN логина `kaname_role_writer`.
 
-## Читатель регистрации в следующем выпуске
+## Профиль читателя регистрации
 
-Подключайте `registration-reader` после закрепления Kaname с этим профилем,
-его чарта и дескриптора в новом пакете Iori. Используйте digest этого образа в
-`kaname.image` и `api.kanamePublicationImage`, а ревизию и хеш дескриптора
-в `runtime.kanameAuthorities.{sourceRevision,descriptorSha256}`. Пакет
-`30c03a2` использует существующий список модульных идентичностей.
+Профиль `registration-reader` включает установщик. Используйте digest образа
+Kaname `5f65479bad8190bcb8323d01e03879434aa99f6f` в `kaname.image` и
+`api.kanamePublicationImage`. Тот же SHA и хеш дескриптора
+`contracts/kaname-registration.pb` из описи поставки укажите в
+`runtime.kanameAuthorities.{sourceRevision,descriptorSha256}`.
 
-В приватных Helm values следующего выпуска добавьте в
+В приватных Helm values добавьте в
 `kaname.authn.moduleIdentities` эту запись, сохранив остальные записи списка.
 
 ```yaml

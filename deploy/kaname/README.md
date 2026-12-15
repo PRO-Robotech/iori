@@ -1,7 +1,7 @@
 # Каталог Iori для Kaname
 
 [`iori.iam.yaml`](iori.iam.yaml) — документ модуля `iori` редакции 4 для Kaname
-`c6a9a0d513bb9957e395435aa65e965127b4b161`. [`policy-targets.json`](policy-targets.json)
+`5f65479bad8190bcb8323d01e03879434aa99f6f`. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
 [контракту интеграции](../../docs/product/production/integration-contracts.md).
@@ -72,8 +72,7 @@ OAuth-удостоверением для публичного IAM Kaname и п�
 ```json
 {
   "roleId": "rol7ad445624b1d0e9a1",
-  "subjectType": "service_account",
-  "subjectId": "svadb6b252c4ed0dc58f",
+  "subjects": [{"type": "SUBJECT_TYPE_SERVICE_ACCOUNT", "id": "svadb6b252c4ed0dc58f"}],
   "scopeType": "iam.project",
   "scopeId": "PROJECT_ID",
   "target": {"resources": {"resources": [{"type": "iam.project", "id": "PROJECT_ID"}]}}
@@ -85,7 +84,7 @@ OAuth-удостоверением для публичного IAM Kaname и п�
 выдачи в `POST /iam/v1/accessBindings/{id}:revoke` и дождитесь завершения
 операции. Следующее чтение тем же читателем закрывается. Для выдачи и отзыва
 нужен HTTPS-доступ к штатному публичному IAM Kaname. Профиль Kind для каталога
-открывает `GET /iam/v1/me` и `GET /iam/v1/projects`. [Подключение mTLS читателя](../kind-mvp/prerequisites/kaname/README.md#читатель-регистрации-в-следующем-выпуске)
+открывает `GET /iam/v1/me` и `GET /iam/v1/projects`. [Подключение mTLS читателя](../kind-mvp/prerequisites/kaname/README.md#профиль-читателя-регистрации)
 
 ## Выдачи
 
