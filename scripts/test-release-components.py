@@ -24,6 +24,8 @@ HELM_INVENTORY = runpy.run_path(str(SCRIPTS / "release_helm_assets.py"))
 HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
 HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
 HELM_SITE_DIRECTORIES = HELM_INVENTORY["HELM_SITE_DIRECTORIES"]
+V38_HELM_ASSETS = HELM_INVENTORY.get("V38_HELM_ASSETS", ())
+V38_HELM_SITE_DIRECTORIES = HELM_INVENTORY.get("V38_HELM_SITE_DIRECTORIES", ())
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
 WORKLOAD = "iori-workload-readback"
@@ -67,6 +69,7 @@ PLACEMENT_BINDINGS_CONTRACT = "contracts/placement-bindings.sql"
 ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
+KANAME_REGISTRATION_CONTRACT = "contracts/kaname-registration.pb"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
@@ -125,6 +128,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / "evidence").mkdir(parents=True)
         (self.bundle / "contracts").mkdir()
         (self.bundle / "contracts/iori.pb").write_bytes(b"fixture descriptor\n")
+        (self.bundle / KANAME_REGISTRATION_CONTRACT).write_bytes(b"fixture Kaname registration descriptor\n")
         for name in V32_COMPONENTS:
             if name == LAUNCH_INIT:
                 continue
@@ -195,7 +199,20 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def downgrade_to_v37(self):
+        for path in V38_HELM_ASSETS:
+            del self.metadata["siteAssets"][path]
+            (self.bundle / path).unlink()
+        for path in V38_HELM_SITE_DIRECTORIES:
+            shutil.rmtree(self.bundle / path)
+        del self.metadata["contracts"]["kanameRegistration"]
+        (self.bundle / KANAME_REGISTRATION_CONTRACT).unlink()
+        self.metadata["version"] = 37
+        self.update_bundle()
+
     def downgrade_to_v36(self):
+        if "kanameRegistration" in self.metadata["contracts"]:
+            self.downgrade_to_v37()
         for path in HELM_ASSETS:
             del self.metadata["siteAssets"][path]
             (self.bundle / path).unlink()
@@ -1086,6 +1103,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
     def test_v37_seals_the_helm_installation_assets(self):
+        self.downgrade_to_v37()
         self.assertEqual(self.metadata["version"], 37)
         for name in HELM_ASSETS:
             with self.subTest(asset=name):
@@ -1103,6 +1121,26 @@ class ReleaseComponentsTest(unittest.TestCase):
         del self.metadata["siteAssets"][path]
         self.update_bundle()
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
+
+    def test_v38_requires_the_kaname_registration_descriptor_and_its_checksum(self):
+        self.assertEqual(self.metadata["version"], 38)
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        descriptor = self.bundle / KANAME_REGISTRATION_CONTRACT
+        self.assertEqual(self.metadata["contracts"]["kanameRegistration"], {
+            "path": KANAME_REGISTRATION_CONTRACT,
+            "sha256": hashlib.sha256(descriptor.read_bytes()).hexdigest(),
+        })
+
+        descriptor.write_bytes(b"another descriptor")
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {KANAME_REGISTRATION_CONTRACT}",
+                      self.verify().stderr)
+
+        descriptor.unlink()
+        del self.metadata["contracts"]["kanameRegistration"]
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v30_uses_one_adapter_digest_and_separate_mode_material(self):
         self.downgrade_to_v30()
@@ -1782,7 +1820,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (38, "37", 37.0, True):
+        for version in (39, "38", 38.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

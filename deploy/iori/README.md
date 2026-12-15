@@ -58,10 +58,10 @@ Helm создаёт `WALAdmission`. Job проверяет одним имено
 
 В каждом Pod API запускается `iori-migrate` с тем же образом по digest. Он применяет миграции и закрывает PostgreSQL-подключение. Затем он отвечает на внутреннюю проверку готовности kubelet и остаётся в Pod до его остановки. Если миграция завершится ошибкой, kubelet перезапустит sidecar. API запустится после успешной стартовой проверки.
 
-На чистом Kind передайте `config.json` и текстовые файлы удостоверений через `api.materialFiles`. Бинарный дескриптор передайте в base64 через `api.materialBinaryFiles`, чтобы его байты сохранялись при сериализации настроек релиза Helm. Чарт монтирует неизменяемый `Secret` с именем `api.materialSecret` в `/var/run/iori/api`. Точки в именах экранируются при передаче через `--set-file`.
+На чистом Kind передайте `config.json` и текстовые файлы удостоверений через `api.materialFiles`. Используйте компактный дескриптор CheckRegistration из `contracts/kaname-registration.pb` проверенного пакета Iori. Укажите в `runtime.kanameAuthorities` путь `/var/run/iori/api/kaname-api.pb`, SHA-256 из `contracts.kanameRegistration.sha256` в `release.json` и полный Git SHA установленного Kaname из `PROVENANCE` его Helm-архива. Передайте бинарный файл через `api.materialBinaryFiles` в base64, чтобы Helm сохранил его байты при сериализации значений. Чарт монтирует неизменяемый Secret `api.materialSecret` в `/var/run/iori/api`. Экранируйте точки в именах файлов при передаче через `--set-file`.
 
 ```bash
-base64 -w0 "$IORI_API_MATERIAL/kaname-api.pb" > "$IORI_API_MATERIAL/kaname-api.pb.b64"
+base64 -w0 "$IORI_BUNDLE/contracts/kaname-registration.pb" > "$IORI_API_MATERIAL/kaname-api.pb.b64"
 helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
   -f "$IORI_VALUES" \
   --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.bootstrap.enabled=false \

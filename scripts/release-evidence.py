@@ -65,6 +65,7 @@ COMPONENTS = {
     35: V32_COMPONENTS,
     36: V32_COMPONENTS,
     37: V32_COMPONENTS,
+    38: V32_COMPONENTS,
 }
 NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch", "iori-runtime-guard"}
 POLICY_FIELDS = {

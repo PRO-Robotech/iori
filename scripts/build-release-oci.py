@@ -15,8 +15,8 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
-HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
+HELM_ASSETS = (*HELM_INVENTORY["HELM_ASSETS"], *HELM_INVENTORY.get("V38_HELM_ASSETS", ()))
+HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
 
 PLATFORM = {"os": "linux", "architecture": "amd64"}
@@ -261,10 +261,12 @@ def main():
         component["buildInfo"] = evidence(bundle, bundle / "evidence" / f"{name}.go-version-m.txt")
 
     protobuf = bundle / "contracts/iori.pb"
-    if not protobuf.is_file() or protobuf.stat().st_size == 0:
-        raise ValueError("Expected the generated Iori protobuf descriptor")
+    kaname_registration = bundle / "contracts/kaname-registration.pb"
+    for descriptor in (protobuf, kaname_registration):
+        if not descriptor.is_file() or descriptor.stat().st_size == 0:
+            raise ValueError(f"Expected the generated protobuf descriptor: {descriptor.name}")
     write_json(bundle / "release.json", {
-        "version": 37,
+        "version": 38,
         "artifact": "iori-release-components",
         "sourceRevision": revision,
         "goVersion": go_version,
@@ -277,6 +279,7 @@ def main():
             "kanameInstallation": copy_evidence(
                 source, bundle, "deploy/kaname/iori-installation.iam.yaml", "contracts/kaname-installation.iam.yaml",
             ),
+            "kanameRegistration": evidence(bundle, kaname_registration),
             "openapi": copy_evidence(source, bundle, "docs/product/production/openapi-v1.yaml", "contracts/openapi-v1.yaml"),
             "protobuf": evidence(bundle, protobuf),
             "workloadReadback": copy_evidence(

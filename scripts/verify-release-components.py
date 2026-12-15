@@ -18,6 +18,9 @@ HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_
 HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
 HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
 HELM_SITE_DIRECTORIES = HELM_INVENTORY["HELM_SITE_DIRECTORIES"]
+V38_HELM_ASSETS = set(HELM_INVENTORY.get("V38_HELM_ASSETS", ()))
+V38_HELM_EXECUTABLES = set(HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
+V38_HELM_SITE_DIRECTORIES = HELM_INVENTORY.get("V38_HELM_SITE_DIRECTORIES", ())
 
 
 SHA256 = r"[0-9a-f]{64}"
@@ -101,6 +104,7 @@ IMAGES = {
     35: V32_IMAGES,
     36: V32_IMAGES,
     37: V32_IMAGES,
+    38: V32_IMAGES,
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -122,11 +126,13 @@ NATIVE_COMPONENTS = {
     35: ("iori", "iori-launch", "iori-runtime-guard"),
     36: ("iori", "iori-launch", "iori-runtime-guard"),
     37: ("iori", "iori-launch", "iori-runtime-guard"),
+    38: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
     "kanameInstallation": "contracts/kaname-installation.iam.yaml",
 }
+KANAME_REGISTRATION_CONTRACT = "contracts/kaname-registration.pb"
 API_CONTRACTS = {"protobuf": "contracts/iori.pb", "openapi": "contracts/openapi-v1.yaml"}
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
@@ -323,6 +329,7 @@ def verify_evidence(entry, name, checksums):
 
 
 def verify_site_assets(root, assets, checksums, version):
+    helm_directories = HELM_SITE_DIRECTORIES
     expected = V24_SITE_ASSETS | V28_OBSERVABILITY_ASSETS if version >= 28 else V24_SITE_ASSETS
     if version >= 29:
         expected |= V29_ADMISSION_ASSETS
@@ -345,6 +352,11 @@ def verify_site_assets(root, assets, checksums, version):
     if version >= 37:
         executables |= set(HELM_EXECUTABLES)
         mode_checked |= set(HELM_ASSETS)
+    if version >= 38:
+        expected |= V38_HELM_ASSETS
+        executables |= V38_HELM_EXECUTABLES
+        mode_checked |= V38_HELM_ASSETS
+        helm_directories = (*helm_directories, *V38_HELM_SITE_DIRECTORIES)
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
@@ -358,7 +370,7 @@ def verify_site_assets(root, assets, checksums, version):
     directories = {parent for path in files for parent in path.parents}
     for path in (
         "deploy/database-example", "deploy/envoy-gateway", "deploy/observability", "deploy/kyverno-admission",
-        "deploy/project-build", *HELM_SITE_DIRECTORIES,
+        "deploy/project-build", *helm_directories,
     ):
         directory = root / path
         require(not directory.exists() or (
@@ -403,6 +415,8 @@ def verify_contracts(contracts, checksums, version):
             expected["jobFenceDispatch"] = JOB_FENCE_DISPATCH_CONTRACT
         if version >= 27:
             expected["jobPodAttempts"] = JOB_POD_ATTEMPTS_CONTRACT
+        if version >= 38:
+            expected["kanameRegistration"] = KANAME_REGISTRATION_CONTRACT
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -412,7 +426,8 @@ def verify_contracts(contracts, checksums, version):
             verify_evidence(entry, path, checksums)
         return
 
-    require("workloadReadback" not in contracts and WORKLOAD_CONTRACT not in checksums
+    require("kanameRegistration" not in contracts and KANAME_REGISTRATION_CONTRACT not in checksums
+            and "workloadReadback" not in contracts and WORKLOAD_CONTRACT not in checksums
             and "workloadPlans" not in contracts and WORKLOAD_PLANS_CONTRACT not in checksums
             and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums
             and "placementBindings" not in contracts and PLACEMENT_BINDINGS_CONTRACT not in checksums
