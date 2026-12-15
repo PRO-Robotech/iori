@@ -8,7 +8,30 @@ package apiconfig
 import (
 	"strings"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/regproof"
 )
+
+func TestLiveProjectRegistrationRequiresNativeKaname(t *testing.T) {
+	fixture, err := Load(writeInstalledFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy := fixture.Runtime.Registration
+	key := &policy.Keys[0]
+	key.LiveProject = &LiveRegistrationProject{ProvisionerProfile: key.Scopes[0].ProvisionerProfile, Kinds: []regproof.Kind{regproof.Application}}
+	key.Scopes = nil
+	if _, err := policy.load(false); err == nil || !strings.Contains(err.Error(), "native Kaname authority") {
+		t.Fatalf("live Project key was accepted without native Kaname: %v", err)
+	}
+	loaded, err := policy.load(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if profiles := loaded.Proofs.LiveProjectProfiles(); len(profiles) != 1 || profiles[0] != key.LiveProject.ProvisionerProfile {
+		t.Fatalf("unexpected live Project profiles: %v", profiles)
+	}
+}
 
 func TestLoadEmptyControllerCatalog(t *testing.T) {
 	cfg, err := Load(writeInstalledFixture(t))

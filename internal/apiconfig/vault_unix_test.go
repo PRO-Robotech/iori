@@ -220,10 +220,10 @@ func TestVaultRuntimeRejectsReusedProofSigningKeys(t *testing.T) {
 	}{
 		{"metadata role reuse", func(c *Config) { c.Platform.Vault.RoleKey.PublicKey = metadataPub }},
 		{"registration metadata reuse", func(c *Config) {
-			c.Runtime.Registration.Keys = []ProofKey[RegistrationScope]{{PublicKey: metadataPub}}
+			c.Runtime.Registration.Keys = []RegistrationKey{{PublicKey: metadataPub}}
 		}},
 		{"registration role reuse", func(c *Config) {
-			c.Runtime.Registration.Keys = []ProofKey[RegistrationScope]{{PublicKey: rolePub}}
+			c.Runtime.Registration.Keys = []RegistrationKey{{PublicKey: rolePub}}
 		}},
 		{"assignment metadata reuse", func(c *Config) {
 			c.Runtime.AssignmentProof.Keys = []ProofKey[FenceScope]{{PublicKey: metadataPub}}
@@ -304,7 +304,7 @@ func vaultConfigFixture(t *testing.T) (Config, string, *rsa.PrivateKey) {
 			Grant:       VaultGrantKey{Issuer: "kaname-grant", Audience: "vault-iori", KeyID: "grant-v1", PublicKeyFile: writeFile(t, dir, "grant.pem", pemKey, 0644)},
 		}},
 		Runtime: RuntimeConfig{
-			Registration:    RegistrationConfig{Keys: []ProofKey[RegistrationScope]{{PublicKey: vaultConfigPublicKey(3)}}},
+			Registration:    RegistrationConfig{Keys: []RegistrationKey{{PublicKey: vaultConfigPublicKey(3)}}},
 			AssignmentProof: AssignmentProof{Keys: []ProofKey[FenceScope]{{PublicKey: vaultConfigPublicKey(4)}}},
 		},
 	}

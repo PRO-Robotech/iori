@@ -252,7 +252,7 @@ func writeInstalledFixture(t *testing.T) string {
 			"registration": RegistrationConfig{
 				CatalogRevision: "catalog-v1", ModelRevision: "42", ModelDigest: "sha256:" + strings.Repeat("f", 64),
 				Audience: "registration", Provisioners: []Provisioner{{SubjectID: "service_account:provisioner", ClientID: "prov-key", Name: "prov"}},
-				Keys: []ProofKey[RegistrationScope]{{Issuer: "prov", KeyID: "v1", PublicKey: base64.RawURLEncoding.EncodeToString(registrationKey),
+				Keys: []RegistrationKey{{Issuer: "prov", KeyID: "v1", PublicKey: base64.RawURLEncoding.EncodeToString(registrationKey),
 					Scopes: []RegistrationScope{{Kind: "application", AccountID: "acct", ProjectID: "proj", ProvisionerProfile: "prov"}}}},
 			},
 			"assignmentProof": AssignmentProof{Audience: "assignments",

@@ -117,12 +117,25 @@ func (c KanameAdmission) load(issuer string) (access.KanameConfig, error) {
 }
 
 type RegistrationConfig struct {
-	CatalogRevision string                        `json:"catalogRevision"`
-	ModelRevision   string                        `json:"modelRevision"`
-	ModelDigest     string                        `json:"modelDigest"`
-	Audience        string                        `json:"audience"`
-	Provisioners    []Provisioner                 `json:"provisioners"`
-	Keys            []ProofKey[RegistrationScope] `json:"keys"`
+	CatalogRevision string            `json:"catalogRevision"`
+	ModelRevision   string            `json:"modelRevision"`
+	ModelDigest     string            `json:"modelDigest"`
+	Audience        string            `json:"audience"`
+	Provisioners    []Provisioner     `json:"provisioners"`
+	Keys            []RegistrationKey `json:"keys"`
+}
+
+type RegistrationKey struct {
+	Issuer      string                   `json:"issuer"`
+	KeyID       string                   `json:"keyId"`
+	PublicKey   string                   `json:"publicKey"`
+	Scopes      []RegistrationScope      `json:"scopes,omitempty"`
+	LiveProject *LiveRegistrationProject `json:"liveProject,omitempty"`
+}
+
+type LiveRegistrationProject struct {
+	ProvisionerProfile string          `json:"provisionerProfile"`
+	Kinds              []regproof.Kind `json:"kinds"`
 }
 
 type AssignmentProof struct {
@@ -248,7 +261,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if err := runtime.checkProofKeySeparation(); err != nil {
 		return apiruntime.Config{}, err
 	}
-	if result.Registration, err = runtime.Registration.load(); err != nil {
+	if result.Registration, err = runtime.Registration.load(runtime.KanameAuthorities != nil); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("configure registration proofs: %w", err)
 	}
 	if !runtime.EmptyControllerCatalog {
@@ -331,7 +344,7 @@ func loadRing[T any](c KeyRing, newRing func(string, map[string][]byte) (T, erro
 	return newRing(c.Active, keys)
 }
 
-func (c RegistrationConfig) load() (apiruntime.RegistrationPolicy, error) {
+func (c RegistrationConfig) load(nativeKaname bool) (apiruntime.RegistrationPolicy, error) {
 	keys := make([]regproof.TrustedKey, 0, len(c.Keys))
 	for _, key := range c.Keys {
 		public, err := decodeProofKey(key.PublicKey)
@@ -342,7 +355,15 @@ func (c RegistrationConfig) load() (apiruntime.RegistrationPolicy, error) {
 		for _, scope := range key.Scopes {
 			scopes = append(scopes, regproof.Scope(scope))
 		}
-		keys = append(keys, regproof.TrustedKey{Issuer: key.Issuer, KeyID: key.KeyID, PublicKey: public, Scopes: scopes})
+		trusted := regproof.TrustedKey{Issuer: key.Issuer, KeyID: key.KeyID, PublicKey: public, Scopes: scopes}
+		if key.LiveProject != nil {
+			if !nativeKaname {
+				return apiruntime.RegistrationPolicy{}, errors.New("live Project registration requires the native Kaname authority")
+			}
+			live := regproof.LiveProjectTrust(*key.LiveProject)
+			trusted.LiveProject = &live
+		}
+		keys = append(keys, trusted)
 	}
 	proofs, err := regproof.NewVerifier(c.Audience, keys)
 	if err != nil {
