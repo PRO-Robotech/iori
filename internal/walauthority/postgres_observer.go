@@ -46,6 +46,7 @@ type postgresPeer struct {
 type PostgresObserver struct {
 	peers       map[PeerIdentity]postgresPeer
 	maxReplyAge time.Duration
+	cnpg        *cnpgObserver
 }
 
 var (
@@ -56,15 +57,35 @@ var (
 // NewPostgresObserver takes ownership of the pools it opens. The connections
 // use installation-selected direct destinations and never follow SQL fallbacks.
 func NewPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration) (*PostgresObserver, error) {
+	return newPostgresObserver(ctx, peers, maxReplyAge, nil)
+}
+
+// NewCNPGPostgresObserver allows the stock shared CNPG SQL certificate only
+// with an enrolled topology and a fresh authenticated Kubernetes reader.
+func NewCNPGPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration,
+	topology CNPGTopology, reader CNPGTopologyReader,
+) (*PostgresObserver, error) {
+	primary, primaryOK := peers[topology.Primary.PeerIdentity]
+	standby, standbyOK := peers[topology.Standby.PeerIdentity]
+	if !topology.Valid() || reader == nil || len(peers) != 2 || !primaryOK || !standbyOK ||
+		primary.CertificateSHA256 != standby.CertificateSHA256 || standby.ReplicationClient.Role != "streaming_replica" {
+		return nil, errInvalidConfig
+	}
+	return newPostgresObserver(ctx, peers, maxReplyAge, &cnpgObserver{topology: topology, reader: reader})
+}
+
+func newPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration,
+	cnpg *cnpgObserver,
+) (*PostgresObserver, error) {
 	if len(peers) < 2 || maxReplyAge <= 0 || maxReplyAge > time.Minute {
 		return nil, errInvalidConfig
 	}
-	observer := &PostgresObserver{peers: make(map[PeerIdentity]postgresPeer, len(peers)), maxReplyAge: maxReplyAge}
+	observer := &PostgresObserver{peers: make(map[PeerIdentity]postgresPeer, len(peers)), maxReplyAge: maxReplyAge, cnpg: cnpg}
 	certificates := make(map[[sha256.Size]byte]bool, len(peers))
 	type replicationCertificate struct{ issuer, serial string }
 	replicationCertificates := make(map[replicationCertificate]bool, len(peers))
 	for identity, peer := range peers {
-		if !wireID.MatchString(string(identity)) || !peer.valid() || certificates[peer.CertificateSHA256] {
+		if !wireID.MatchString(string(identity)) || !peer.valid() || (cnpg == nil && certificates[peer.CertificateSHA256]) {
 			observer.Close()
 			return nil, errInvalidConfig
 		}
@@ -78,6 +99,10 @@ func NewPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPee
 			replicationCertificates[key] = true
 		}
 		database := peer.Database.Copy()
+		if cnpg != nil && !cnpg.topology.configureDial(database, identity) {
+			observer.Close()
+			return nil, errInvalidConfig
+		}
 		tlsConfig := database.ConnConfig.TLSConfig.Clone()
 		tlsConfig.RootCAs = tlsConfig.RootCAs.Clone()
 		tlsConfig.MinVersion = max(tlsConfig.MinVersion, tls.VersionTLS12)
@@ -158,25 +183,50 @@ func (o *PostgresObserver) Close() {
 }
 
 type streamSample struct {
-	primary      store.Primary
-	pid          int32
-	backendStart time.Time
-	application  string
-	client       ReplicationClient
-	flush        string
-	replyTime    time.Time
+	primary       store.Primary
+	pid           int32
+	backendStart  time.Time
+	application   string
+	client        ReplicationClient
+	flush         string
+	replyTime     time.Time
+	clientAddress string
 }
 
-func (p postgresPeer) readSender(ctx context.Context, channel string) (streamSample, error) {
-	const query = `SELECT node_name, system_id, timeline, server_address, recovery, synchronous_standby_names,
+func (p postgresPeer) readSender(ctx context.Context, channel string, cnpg bool) (streamSample, error) {
+	const columns = `SELECT node_name, system_id, timeline, server_address, recovery, synchronous_standby_names,
 			fsync, full_page_writes, pid, backend_start, application_name, replication_role, client_dn,
-			issuer_dn, client_serial, flush_lsn, reply_time
-		FROM iori_wal_observation.primary_stream($1)`
+			issuer_dn, client_serial, flush_lsn, reply_time`
+	query := columns + ` FROM iori_wal_observation.primary_stream($1)`
 	var sample streamSample
 	s, c := &sample.primary, &sample.client
-	err := p.readProjection(ctx, query, channel, &s.NodeName, &s.SystemIdentifier, &s.Timeline, &s.ServerAddress,
+	fields := []any{&s.NodeName, &s.SystemIdentifier, &s.Timeline, &s.ServerAddress,
 		&s.Recovery, &s.SynchronousStandbyNames, &s.FSYNC, &s.FullPageWrites, &sample.pid, &sample.backendStart,
-		&sample.application, &c.Role, &c.SubjectDN, &c.IssuerDN, &c.Serial, &sample.flush, &sample.replyTime)
+		&sample.application, &c.Role, &c.SubjectDN, &c.IssuerDN, &c.Serial, &sample.flush, &sample.replyTime}
+	if cnpg {
+		query = columns + `, client_address FROM iori_wal_observation.cnpg_primary_stream($1)`
+		fields = append(fields, &sample.clientAddress)
+	}
+	err := p.readProjection(ctx, query, channel, fields...)
+	return sample, err
+}
+
+type receiverSample struct {
+	systemID, timeline, sourceHost, flush, serverAddress string
+	sourcePort                                           int32
+	lastMessage                                          time.Time
+}
+
+func (p postgresPeer) readReceiver(ctx context.Context, channel string, cnpg bool) (receiverSample, error) {
+	const columns = `SELECT system_id, timeline, source_host, source_port, flush_lsn, last_message`
+	query := columns + ` FROM iori_wal_observation.standby_stream($1)`
+	var sample receiverSample
+	fields := []any{&sample.systemID, &sample.timeline, &sample.sourceHost, &sample.sourcePort, &sample.flush, &sample.lastMessage}
+	if cnpg {
+		query = columns + `, server_address FROM iori_wal_observation.cnpg_standby_stream($1)`
+		fields = append(fields, &sample.serverAddress)
+	}
+	err := p.readProjection(ctx, query, channel, fields...)
 	return sample, err
 }
 
@@ -186,40 +236,64 @@ func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]S
 	if !primaryOK || !standbyOK || !a.validGrant() || standby.walClient == (ReplicationClient{}) {
 		return nil, errPostgresUnproven
 	}
-	before, err := primary.readSender(ctx, a.Standby.Channel)
+	var topologyBefore CNPGTopologyObservation
+	if o.cnpg != nil {
+		if !o.cnpg.topology.matchesGrant(a) {
+			return nil, errPostgresUnproven
+		}
+		var err error
+		topologyBefore, err = o.cnpg.observe(ctx)
+		if err != nil {
+			return nil, errPostgresUnproven
+		}
+	}
+	isCNPG := o.cnpg != nil
+	before, err := primary.readSender(ctx, a.Standby.Channel, isCNPG)
 	if err != nil || before.primary != a.Primary || before.client != standby.walClient || before.application != a.Standby.ApplicationName {
 		return nil, errPostgresUnproven
 	}
-	const receiver = `SELECT system_id, timeline, source_host, source_port, flush_lsn, last_message
-		FROM iori_wal_observation.standby_stream($1)`
-	var systemID, timeline, sourceHost, receiverFlush string
-	var sourcePort int32
-	var lastMessage time.Time
-	if err := standby.readProjection(ctx, receiver, a.Standby.Channel,
-		&systemID, &timeline, &sourceHost, &sourcePort, &receiverFlush, &lastMessage,
-	); err != nil || systemID != a.Primary.SystemIdentifier || timeline != a.Primary.Timeline ||
-		sourceHost != primary.host || sourcePort != int32(primary.port) {
+	sourceHost := primary.host
+	if isCNPG {
+		if !o.cnpg.topology.matchesSender(before) || parseLSN(before.flush) == 0 {
+			return nil, errPostgresUnproven
+		}
+		sourceHost = o.cnpg.topology.readWriteService()
+	}
+	receiver, err := standby.readReceiver(ctx, a.Standby.Channel, isCNPG)
+	if err != nil || receiver.systemID != a.Primary.SystemIdentifier || receiver.timeline != a.Primary.Timeline ||
+		receiver.sourceHost != sourceHost || receiver.sourcePort != int32(primary.port) ||
+		(isCNPG && receiver.serverAddress != o.cnpg.topology.Standby.PodIP.String()) {
 		return nil, errPostgresUnproven
 	}
-	after, err := primary.readSender(ctx, a.Standby.Channel)
-	now := time.Now()
-	if err != nil || ctx.Err() != nil || before.pid != after.pid || !before.backendStart.Equal(after.backendStart) ||
+	after, err := primary.readSender(ctx, a.Standby.Channel, isCNPG)
+	if err != nil || before.pid != after.pid || !before.backendStart.Equal(after.backendStart) ||
 		after.primary != before.primary || after.client != before.client || after.application != before.application ||
-		!o.fresh(now, after.replyTime) || !o.fresh(now, lastMessage) {
+		after.clientAddress != before.clientAddress {
 		return nil, errPostgresUnproven
 	}
-	senderLSN, receiverLSN := parseLSN(after.flush), parseLSN(receiverFlush)
+	if isCNPG {
+		topologyAfter, err := o.cnpg.observe(ctx)
+		if err != nil || topologyAfter != topologyBefore {
+			return nil, errPostgresUnproven
+		}
+	}
+	now := time.Now()
+	if ctx.Err() != nil || !o.fresh(now, after.replyTime) || !o.fresh(now, receiver.lastMessage) ||
+		(isCNPG && !o.fresh(now, before.replyTime)) {
+		return nil, errPostgresUnproven
+	}
+	senderLSN, receiverLSN := parseLSN(after.flush), parseLSN(receiver.flush)
 	if senderLSN == 0 || receiverLSN == 0 || senderLSN < parseLSN(before.flush) {
 		return nil, errPostgresUnproven
 	}
-	flush := receiverFlush
+	flush := receiver.flush
 	if senderLSN < receiverLSN {
 		flush = after.flush
 	}
 	return []StreamObservation{{
 		ObservedAt: now, Generation: a.Generation, Primary: after.primary, PrimaryPeerIdentity: a.PrimaryPeerIdentity,
 		StandbyPeerIdentity: a.Standby.PeerIdentity, ApplicationName: after.application, Channel: a.Standby.Channel,
-		SystemIdentifier: systemID, Timeline: timeline, FlushLSN: flush,
+		SystemIdentifier: receiver.systemID, Timeline: receiver.timeline, FlushLSN: flush,
 		SenderPID: after.pid, SenderStartedAt: after.backendStart,
 	}}, nil
 }

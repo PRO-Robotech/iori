@@ -7,11 +7,12 @@
 В чистом Kind сначала установите базу отдельным Helm-релизом после CNPG Operator.
 
 ```bash
-helm install iori-postgres deploy/iori -n prt-iori --create-namespace --wait \
-  -f deploy/kind-mvp/prerequisites/iori-postgres.yaml
+helm install iori-postgres deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
+  -f deploy/kind-mvp/prerequisites/iori-postgres.yaml \
+  --set-file postgresql.walObservationSQL=deploy/postgresql/wal-observation-functions.sql
 ```
 
-Этот профиль создаёт один `Cluster/iori-postgres` с двумя экземплярами и обязательной синхронной репликацией. Он выпускает раздельные учётные данные `iori_migrate` и `iori_api`. Helm хранит установочные Secret в namespace базы. После установки базы значения релиза Iori задают `postgresql.enabled=false`, `api.migrationSecret=iori-db-migration-connection`, `api.database.connectionSecret=iori-db-runtime-connection` и общий публичный CA в `api.migrationCASecret` и `api.database.caSecret` со значением `iori-postgres-ca`. Мигратор и API получают свои подключения через отдельные тома.
+Этот профиль создаёт один `Cluster/iori-postgres` с двумя экземплярами и обязательной синхронной репликацией. Он выпускает раздельные учётные данные `iori_migrate`, `iori_api` и `iori_wal_observer`. Последняя роль читает только проекции WAL, которые CNPG устанавливает при инициализации базы. Helm хранит установочные Secret в namespace базы. После установки базы значения релиза Iori задают `postgresql.enabled=false`, `api.migrationSecret=iori-db-migration-connection`, `api.database.connectionSecret=iori-db-runtime-connection` и общий публичный CA в `api.migrationCASecret` и `api.database.caSecret` со значением `iori-postgres-ca`. Мигратор и API получают свои подключения через отдельные тома.
 
 ### Установка с заранее подготовленными материалами
 

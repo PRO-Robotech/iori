@@ -52,8 +52,9 @@ type walQuorumEndpoint struct {
 }
 
 type walOwnerPostgres struct {
-	MaxReplyAge Duration           `json:"maxReplyAge"`
-	Peers       map[string]walPeer `json:"peers"`
+	MaxReplyAge Duration                   `json:"maxReplyAge"`
+	Peers       map[string]walPeer         `json:"peers"`
+	CNPG        *walauthority.CNPGTopology `json:"cnpg,omitempty"`
 }
 
 type walPeer struct {
@@ -71,7 +72,7 @@ type walReplicationClient struct {
 }
 
 // OpenWALOwner assembles the independent operator's mTLS listener using an
-// exact-key quorum reader and separate read-only PostgreSQL connections.
+// exact-key admission reader and read-only PostgreSQL connections.
 func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
@@ -94,7 +95,7 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL quorum: %w", err)
 	}
-	observer, err := cfg.Postgres.open(ctx)
+	observer, err := cfg.Postgres.open(ctx, reader)
 	if err != nil {
 		_ = reader.Close()
 		return nil, nil, fmt.Errorf("configure PostgreSQL observation: %w", err)
@@ -173,7 +174,7 @@ func (q walOwnerQuorum) etcdConfig(installationID string) (walauthority.EtcdConf
 	}, nil
 }
 
-func (p walOwnerPostgres) open(ctx context.Context) (*walauthority.PostgresObserver, error) {
+func (p walOwnerPostgres) open(ctx context.Context, admission walOwnerAdmissionReader) (*walauthority.PostgresObserver, error) {
 	peers := make(map[walauthority.PeerIdentity]walauthority.PostgresPeerConfig, len(p.Peers))
 	for id, peer := range p.Peers {
 		fingerprint, err := ownerFingerprint(peer.CertificateSHA256)
@@ -191,6 +192,13 @@ func (p walOwnerPostgres) open(ctx context.Context) (*walauthority.PostgresObser
 			}
 		}
 		peers[walauthority.PeerIdentity(id)] = config
+	}
+	if p.CNPG != nil {
+		reader, ok := admission.(walauthority.CNPGTopologyReader)
+		if !ok {
+			return nil, errors.New("CNPG PostgreSQL observation requires Kubernetes WAL admission")
+		}
+		return walauthority.NewCNPGPostgresObserver(ctx, peers, p.MaxReplyAge.Value(), *p.CNPG, reader)
 	}
 	return walauthority.NewPostgresObserver(ctx, peers, p.MaxReplyAge.Value())
 }

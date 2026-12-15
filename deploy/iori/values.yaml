@@ -13,6 +13,7 @@ postgresql:
   runtimePasswordSecret: iori-db-api-login
   bootstrapCredentials: false
   synchronous: {}
+  walObservationSQL: ""
   resources:
     requests:
       cpu: 100m

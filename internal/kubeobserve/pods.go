@@ -132,6 +132,7 @@ func decodePodList(raw []byte) (podListJSON, error) {
 type podJSON struct {
 	Pod
 	labels podLabels
+	podIP  string
 }
 
 func (pod *podJSON) UnmarshalJSON(raw []byte) error {
@@ -162,7 +163,7 @@ func (pod *podJSON) decode(raw []byte, requireType bool) error {
 	var conditions []podConditionJSON
 	if err := readObject(status, map[string]any{
 		"phase": &pod.Phase, "conditions": &conditions, "containerStatuses": &pod.ContainerStatuses,
-		"initContainerStatuses": &pod.InitContainerStatuses,
+		"initContainerStatuses": &pod.InitContainerStatuses, "podIP": &pod.podIP,
 	}); err != nil || !validPhase(pod.Phase) || !uniqueContainerNames(pod.ContainerStatuses, pod.InitContainerStatuses) {
 		return ErrInvalidResponse
 	}

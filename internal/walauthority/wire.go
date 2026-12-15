@@ -23,6 +23,7 @@ const (
 
 var (
 	wireID        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	physicalSlot  = regexp.MustCompile(`^[a-z0-9_]{1,63}$`)
 	walTimeline   = regexp.MustCompile(`^[0-9A-F]{8}$`)
 	standbyGroup  = regexp.MustCompile(`^(?:(?i:FIRST|ANY)[[:space:]\x0b]+)?0*1[[:space:]\x0b]*\(([\s\S]*)\)$`)
 	bareStandby   = regexp.MustCompile(`^(?:[A-Za-z_][A-Za-z0-9_$]*|[0-9]+)$`)
@@ -158,10 +159,14 @@ func (p wirePrimary) standbyName() string {
 func (a wireApproval) generation() uint64 {
 	name := a.Primary.standbyName()
 	if name == "" || !pgName(a.Standby.ApplicationName) || !strings.EqualFold(name, a.Standby.ApplicationName) ||
-		!wireID.MatchString(a.Standby.Channel) || !a.Standby.Remote {
+		!validWALChannel(a.Standby.Channel) || !a.Standby.Remote {
 		return 0
 	}
 	return decimalID(a.Generation)
+}
+
+func validWALChannel(channel string) bool {
+	return wireID.MatchString(channel) || physicalSlot.MatchString(channel)
 }
 
 func (f *wireFlush) proves(a wireApproval, boundary uint64) bool {

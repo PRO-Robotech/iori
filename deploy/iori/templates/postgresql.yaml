@@ -35,6 +35,14 @@ spec:
         - REVOKE CONNECT, TEMPORARY ON DATABASE iori FROM PUBLIC
         - GRANT CONNECT ON DATABASE iori TO iori_runtime
         - REVOKE CREATE ON SCHEMA public FROM PUBLIC
+        {{- if .walObservationSQL }}
+        - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
+      postInitApplicationSQLRefs:
+        configMapRefs:
+          - name: iori-wal-observation-sql
+            key: observation.sql
+        {{- end }}
   managed:
     roles:
       - name: iori_api
@@ -42,6 +50,13 @@ spec:
         inRoles: [iori_runtime]
         passwordSecret:
           name: {{ .runtimePasswordSecret | quote }}
+      {{- if .walObservationSQL }}
+      - name: iori_wal_observer
+        login: true
+        inherit: false
+        passwordSecret:
+          name: iori-db-wal-login
+      {{- end }}
   storage:
     {{- with .storageClass }}
     storageClass: {{ . | quote }}
@@ -54,5 +69,17 @@ spec:
     {{- with .synchronous }}
     synchronous: {{ toYaml . | nindent 6 }}
     {{- end }}
+{{- if .walObservationSQL }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-wal-observation-sql
+  namespace: {{ $.Release.Namespace | quote }}
+immutable: true
+data:
+  observation.sql: |-
+    {{- .walObservationSQL | nindent 4 }}
+{{- end }}
 {{- end }}
 {{- end }}

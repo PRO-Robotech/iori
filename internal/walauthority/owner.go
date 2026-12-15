@@ -166,7 +166,7 @@ func decodeWALRequest(raw []byte) (wireRequest, bool) {
 		return wireRequest{}, false
 	}
 	if packet.Phase == confirmPhase && (decimalID(packet.Generation) == 0 ||
-		!wireID.MatchString(packet.StandbyChannel) || parseLSN(packet.InsertLSN) == 0) {
+		!validWALChannel(packet.StandbyChannel) || parseLSN(packet.InsertLSN) == 0) {
 		return wireRequest{}, false
 	}
 	return packet, true
