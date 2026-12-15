@@ -31,14 +31,15 @@ type FenceTarget struct {
 }
 
 type AssignmentRecord struct {
-	Generation          int64
-	ControllerSubjectID string
-	RequestedAt         time.Time
-	ActivatedAt         *time.Time
-	RequestedBoundary   time.Time
-	ActivatedBoundary   *time.Time
-	Targets             []FenceTarget
-	TargetsDigest       string
+	Generation               int64
+	ControllerSubjectID      string
+	RequestedAt              time.Time
+	ActivatedAt              *time.Time
+	RequestedBoundary        time.Time
+	ActivatedBoundary        *time.Time
+	Targets                  []FenceTarget
+	TargetsDigest            string
+	InitialWorkloadPlacement bool
 }
 
 type AssignmentState struct {
@@ -57,6 +58,7 @@ type AssignmentRequest struct {
 	ExpectedGeneration, ExpectedRevision int64
 	Targets                              []FenceTarget
 	TargetsDigest                        string
+	InitialWorkloadPlacement             bool
 }
 
 // RequestAssignment appends a pending generation and its receipt in one transaction.
@@ -87,8 +89,12 @@ func (s *Store) RequestAssignment(ctx context.Context, request AssignmentRequest
 			return true, nil
 		}
 
-		const appendGeneration = `SELECT assigned_generation, assigned_at
+		appendGeneration := `SELECT assigned_generation, assigned_at
 			FROM iori.request_assignment($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+		if request.InitialWorkloadPlacement {
+			appendGeneration = `SELECT assigned_generation, assigned_at
+				FROM iori.request_initial_workload_assignment($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`
+		}
 		args := append(address.args(), request.ControllerSubjectID, request.ExpectedGeneration, request.ExpectedRevision,
 			request.Targets, request.TargetsDigest, receipt.ID)
 		if err := tx.QueryRow(ctx, appendGeneration, args...).Scan(&receipt.AssignmentGeneration, &receipt.CommittedAt); err != nil {
@@ -143,7 +149,8 @@ func (s *Store) FindAssignmentReceipt(ctx context.Context, address Address, subj
 
 const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.requested_at, a.activated_at,
 	COALESCE(g.requested_boundary, g.requested_at + interval '1 second'),
-	COALESCE(a.activated_boundary, a.activated_at + interval '1 second'), g.targets, g.targets_digest`
+	COALESCE(a.activated_boundary, a.activated_at + interval '1 second'), g.targets, g.targets_digest,
+	g.initial_workload_placement`
 
 // ReadAssignment returns the assignment, declaration, image policy, and open retirements in one snapshot.
 // An activation is historical whenever its generation differs from the latest request.
@@ -314,7 +321,8 @@ func (s *Store) ListControllerTargets(ctx context.Context, project Address, subj
 
 func scanAssignmentRecord(row pgx.Row, record *AssignmentRecord, trailing ...any) error {
 	fields := []any{&record.Generation, &record.ControllerSubjectID, &record.RequestedAt, &record.ActivatedAt,
-		&record.RequestedBoundary, &record.ActivatedBoundary, &record.Targets, &record.TargetsDigest}
+		&record.RequestedBoundary, &record.ActivatedBoundary, &record.Targets, &record.TargetsDigest,
+		&record.InitialWorkloadPlacement}
 	if err := row.Scan(append(fields, trailing...)...); err != nil {
 		return err
 	}

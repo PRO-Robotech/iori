@@ -150,7 +150,7 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	var planner service.AssignmentPlanAuthority
 	var statusEvidence statusevidence.Authority
 	if !loaded.EmptyControllerCatalog {
-		evidence, plans, err := config.LoadEffectAuthorities(ctx)
+		evidence, plans, err := config.LoadEffectAuthorities(ctx, loaded.Controllers, loaded.PrivateKaname.ServiceAccountClients)
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
 		}

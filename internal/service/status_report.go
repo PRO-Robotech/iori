@@ -265,7 +265,8 @@ func (s *Service) prepareStatus(ctx context.Context, request *store.StatusReques
 		Address: address, Spec: specification, DesiredRevision: assignmentRevision(state),
 		ControllerSubjectID: request.ControllerSubjectID,
 		Retirements:         state.RouteRetirements, ProtectedTargets: record.Targets, ProtectedTargetsDigest: record.TargetsDigest,
-		WorkloadRetirements: state.WorkloadRetirements, MoreWorkloadRetirements: state.MoreWorkloadRetirements,
+		InitialWorkloadPlacement: record.InitialWorkloadPlacement,
+		WorkloadRetirements:      state.WorkloadRetirements, MoreWorkloadRetirements: state.MoreWorkloadRetirements,
 		Now: now, LoadSpec: loadSpec,
 	}, report)
 	if err != nil {

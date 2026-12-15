@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -135,9 +136,10 @@ type EvidenceConfig struct {
 }
 
 type PlacementConfig struct {
-	Owner   ReadOwner             `json:"owner"`
-	Timeout Duration              `json:"timeout"`
-	Fixed   *FixedPlacementConfig `json:"fixed,omitempty"`
+	Owner           ReadOwner                       `json:"owner"`
+	Timeout         Duration                        `json:"timeout"`
+	Fixed           *FixedPlacementConfig           `json:"fixed,omitempty"`
+	InitialWorkload *InitialWorkloadPlacementConfig `json:"initialWorkload,omitempty"`
 }
 
 type EvidenceTarget struct {
@@ -203,10 +205,10 @@ func (c Config) LoadRegistry() (*registry.Client, error) {
 
 // LoadEffectAuthorities pins placement and planning separately from the
 // catalogue of owners that attest individual effects.
-func (c Config) LoadEffectAuthorities(ctx context.Context) (*effectreadback.Client, *effectreadback.AssignmentPlanner, error) {
+func (c Config) LoadEffectAuthorities(ctx context.Context, controllers apigrpc.ControllerProfileReader, controllerClients map[string]string) (*effectreadback.Client, *effectreadback.AssignmentPlanner, error) {
 	e := c.Platform.Evidence
 	p := c.Platform.Placement
-	if p.Fixed != nil && p.Owner != (ReadOwner{}) {
+	if (p.Fixed != nil || p.InitialWorkload != nil) && p.Owner != (ReadOwner{}) {
 		return nil, nil, errors.New("configure exactly one placement authority")
 	}
 	config := effectreadback.Config{
@@ -245,7 +247,7 @@ func (c Config) LoadEffectAuthorities(ctx context.Context) (*effectreadback.Clie
 			catalogue = append(catalogue, target)
 		}
 	}
-	resolver, planner, err := p.openAuthorities(ctx, c.InstallationID, catalogue, e.Owners)
+	resolver, planner, err := p.openAuthorities(ctx, c.InstallationID, catalogue, e.Owners, controllers, controllerClients)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -257,9 +259,23 @@ func (c Config) LoadEffectAuthorities(ctx context.Context) (*effectreadback.Clie
 }
 
 func (p PlacementConfig) openAuthorities(ctx context.Context, installation string, catalogue []store.FenceTarget,
-	effectOwners map[string]ReadOwner) (*effectreadback.PlacementClient, *effectreadback.AssignmentPlanner, error) {
+	effectOwners map[string]ReadOwner, controllers apigrpc.ControllerProfileReader,
+	controllerClients map[string]string) (*effectreadback.PlacementClient, *effectreadback.AssignmentPlanner, error) {
+	var initial *effectreadback.InitialWorkloadPlacement
+	if p.InitialWorkload != nil {
+		var err error
+		initial, err = p.InitialWorkload.load(ctx, controllers, controllerClients)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
 	if p.Fixed != nil {
-		return p.Fixed.open(ctx, installation, p.Timeout.Value(), catalogue)
+		return p.Fixed.open(ctx, installation, p.Timeout.Value(), catalogue, initial)
+	}
+	if initial != nil {
+		return effectreadback.NewLocalPlacement(ctx, effectreadback.LocalPlacementConfig{
+			InstallationID: installation, Timeout: p.Timeout.Value(), Catalogue: catalogue, InitialWorkload: initial,
+		}, nil)
 	}
 	for _, owner := range effectOwners {
 		if owner.PeerURI == p.Owner.PeerURI {

@@ -19,6 +19,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -76,9 +77,16 @@ type AssignmentPlan struct {
 	Generation          int64
 	Revision            int64
 	Targets             []store.FenceTarget
+	// InitialWorkloadPlacement binds the new Environment to the installation's
+	// workload owner in the same transaction as the assignment receipt.
+	InitialWorkloadPlacement bool
 	// Outdated indicates a trusted topology change that invalidates an existing
 	// plan even when the required areas still fit within the original set.
 	Outdated bool
+}
+
+type controllerTargetChecker interface {
+	CheckControllerTarget(ctx context.Context, actor access.Actor, controllerID, projectID, environmentID string) (bool, error)
 }
 
 type assignments struct {
@@ -136,7 +144,7 @@ func (s *Service) AssignController(ctx context.Context, request *ioriv1.AssignCo
 	existing, outcomeErr := s.findAssignmentReceipt(ctx, intent)
 	var mutation store.AssignmentRequest
 	if outcomeErr == nil && existing == nil {
-		mutation, outcomeErr = s.prepareAssignment(ctx, intent, caller.requestID, subject, expected)
+		mutation, outcomeErr = s.prepareAssignment(ctx, intent, caller, subject, expected)
 		if outcomeErr != nil {
 			// A concurrent request may have committed after the first read.
 			receipt, lookupErr := s.findAssignmentReceipt(ctx, intent)
@@ -181,7 +189,7 @@ func (s *Service) findAssignmentReceipt(ctx context.Context, intent store.Receip
 	return receipt, nil
 }
 
-func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, requestID, subject string, expected int64) (store.AssignmentRequest, error) {
+func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, caller attempt, subject string, expected int64) (store.AssignmentRequest, error) {
 	state, err := s.assignments.repo.ReadAssignment(ctx, intent.Address)
 	if err != nil {
 		return store.AssignmentRequest{}, assignmentError(err)
@@ -208,10 +216,26 @@ func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, r
 	if !ok || plan.Outdated {
 		return store.AssignmentRequest{}, apierror.Dependency()
 	}
+	if plan.InitialWorkloadPlacement {
+		if generation != 0 || query.Revision != 0 || len(targets) != 1 || targets[0].Kind != "workloads" {
+			return store.AssignmentRequest{}, apierror.Dependency()
+		}
+		checker, ok := s.authority.(controllerTargetChecker)
+		if !ok {
+			return store.AssignmentRequest{}, apierror.Dependency()
+		}
+		allowed, err := checker.CheckControllerTarget(ctx, caller.actor, subject, intent.Address.ProjectID, intent.Address.EnvironmentID)
+		if err != nil {
+			return store.AssignmentRequest{}, authorityErrorFrom(err, apierror.SourceKaname)
+		}
+		if !allowed {
+			return store.AssignmentRequest{}, apierror.Forbidden()
+		}
+	}
 	intent.ID = ids.NewID("ior")
 	return store.AssignmentRequest{
-		Receipt: intent, RequestID: requestID, ControllerSubjectID: subject, ExpectedGeneration: expected,
-		ExpectedRevision: query.Revision, Targets: targets, TargetsDigest: digest,
+		Receipt: intent, RequestID: caller.requestID, ControllerSubjectID: subject, ExpectedGeneration: expected,
+		ExpectedRevision: query.Revision, Targets: targets, TargetsDigest: digest, InitialWorkloadPlacement: plan.InitialWorkloadPlacement,
 	}, nil
 }
 

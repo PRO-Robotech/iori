@@ -23,8 +23,9 @@ type placementPost func(context.Context, []byte) ([]byte, error)
 
 // PlacementClient resolves exact status selectors through the configured placement authority.
 type PlacementClient struct {
-	installation string
-	post         placementPost
+	installation    string
+	post            placementPost
+	initialWorkload *initialWorkloadPlacement
 }
 
 var _ TargetResolver = (*PlacementClient)(nil)
@@ -81,7 +82,7 @@ func NewPlacement(installation string, config ownerhttp.Config) (*PlacementClien
 }
 
 func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request statusevidence.ReadRequest) ([]TargetSelection, error) {
-	if c == nil || c.post == nil || ctx.Err() != nil {
+	if c == nil || ctx.Err() != nil {
 		return nil, errUnresolvedTarget
 	}
 	scope, err := newWireScope(c.installation, request.Scope)
@@ -94,6 +95,12 @@ func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request status
 	}
 	if len(request.Items) == 0 {
 		return []TargetSelection{}, nil
+	}
+	if c.initialWorkload != nil && c.initialWorkload.applies(scope.Address) {
+		return c.initialWorkload.resolveReadTargets(ctx, scope, request)
+	}
+	if c.post == nil {
+		return nil, errUnresolvedTarget
 	}
 
 	requestID, err := uuid.NewRandom()
@@ -167,6 +174,27 @@ func (c *PlacementClient) ResolveReadTargets(ctx context.Context, request status
 		return nil, errUnresolvedTarget
 	}
 	return selections, nil
+}
+
+func (p *initialWorkloadPlacement) resolveReadTargets(ctx context.Context, scope wireScope,
+	request statusevidence.ReadRequest) ([]TargetSelection, error) {
+	if !request.InitialWorkloadPlacement || scope.AssignmentGeneration != 1 ||
+		scope.ProtectedTargetsDigest != p.policy.targetsDigest {
+		return nil, errUnresolvedTarget
+	}
+	seen := make(map[string]struct{}, len(request.Items))
+	targets := make([]TargetSelection, 0, len(request.Items))
+	for _, item := range request.Items {
+		if _, duplicate := seen[item.ID]; duplicate || item.Kind != statusevidence.KindInstances || ctx.Err() != nil {
+			return nil, errUnresolvedTarget
+		}
+		if _, err := selectorFor(item, request.Scope.SpecRevision); err != nil {
+			return nil, err
+		}
+		seen[item.ID] = struct{}{}
+		targets = append(targets, TargetSelection{ItemID: item.ID, Target: p.policy.workloadTarget})
+	}
+	return targets, nil
 }
 
 func marshalPlacementItem(selector wireItem) ([]byte, string, error) {

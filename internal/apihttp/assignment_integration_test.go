@@ -56,10 +56,18 @@ const (
 type assignmentAuthorities struct {
 	*testAuthorities
 	planner                                                      service.AssignmentPlanAuthority
+	controllerPermission                                         func(context.Context, access.Actor, string, string, string) (bool, error)
 	denyAssign, denyTarget, denyProject, denyBarrier, denyStatus atomic.Bool
 	profileDown, planDown, planChanged, planOutdated             atomic.Bool
 	targetCheck, planCheck, mutationPlanCheck, confirmationCheck atomic.Pointer[assignmentGate]
 	mutationPlanCalls                                            atomic.Int32
+}
+
+func (a *assignmentAuthorities) CheckControllerTarget(ctx context.Context, actor access.Actor, controller, project, environment string) (bool, error) {
+	if a.controllerPermission == nil {
+		return false, access.ErrUnavailable
+	}
+	return a.controllerPermission(ctx, actor, controller, project, environment)
 }
 
 type assignmentCredentials struct {

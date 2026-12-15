@@ -56,17 +56,18 @@ type CurrentWorkload struct {
 }
 
 type Query struct {
-	Address                 store.Address
-	ControllerSubjectID     string
-	Spec                    *ioriv1.SpecSnapshot
-	DesiredRevision         int64
-	Retirements             []store.RouteRetirement
-	WorkloadRetirements     []store.WorkloadRetirement
-	MoreWorkloadRetirements bool
-	ProtectedTargets        []store.FenceTarget
-	ProtectedTargetsDigest  string
-	Now                     time.Time
-	LoadSpec                func(context.Context, int64) (*ioriv1.SpecSnapshot, error)
+	Address                  store.Address
+	ControllerSubjectID      string
+	Spec                     *ioriv1.SpecSnapshot
+	DesiredRevision          int64
+	Retirements              []store.RouteRetirement
+	WorkloadRetirements      []store.WorkloadRetirement
+	MoreWorkloadRetirements  bool
+	ProtectedTargets         []store.FenceTarget
+	ProtectedTargetsDigest   string
+	InitialWorkloadPlacement bool
+	Now                      time.Time
+	LoadSpec                 func(context.Context, int64) (*ioriv1.SpecSnapshot, error)
 }
 
 type Result struct {
@@ -85,9 +86,10 @@ type Scope struct {
 }
 
 type ReadRequest struct {
-	Scope            Scope
-	ProtectedTargets []store.FenceTarget
-	Items            []ReadItem
+	Scope                    Scope
+	ProtectedTargets         []store.FenceTarget
+	Items                    []ReadItem
+	InitialWorkloadPlacement bool
 	// Historical is set by Iori for a superseded declaration. The recorded
 	// traffic can still contradict the current route without proving readiness.
 	Historical bool

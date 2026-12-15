@@ -30,9 +30,10 @@ var errAssignmentPlan = errors.New("effect assignment plan is unavailable")
 
 // AssignmentPlanner checks the inventory from the configured placement authority.
 type AssignmentPlanner struct {
-	installation string
-	post         placementPost
-	catalogue    map[store.FenceTarget]struct{}
+	installation    string
+	post            placementPost
+	catalogue       map[store.FenceTarget]struct{}
+	initialWorkload *initialWorkloadPlacement
 }
 
 var _ service.AssignmentPlanAuthority = (*AssignmentPlanner)(nil)
@@ -158,7 +159,13 @@ func assignmentTargetCatalogue(catalogue []store.FenceTarget) (map[store.FenceTa
 }
 
 func (c *AssignmentPlanner) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
-	if c == nil || c.post == nil || ctx.Err() != nil {
+	if c == nil || ctx.Err() != nil {
+		return service.AssignmentPlan{}, errAssignmentPlan
+	}
+	if c.initialWorkload != nil && c.initialWorkload.applies(wireAddress(query.Address)) {
+		return c.initialWorkload.planAssignment(ctx, c.installation, query)
+	}
+	if c.post == nil {
 		return service.AssignmentPlan{}, errAssignmentPlan
 	}
 	scope, ok := assignmentScope(c.installation, query)
@@ -208,6 +215,42 @@ func (c *AssignmentPlanner) PlanAssignment(ctx context.Context, query service.As
 		Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
 		Generation: query.Generation, Revision: query.Revision, Targets: targets, Outdated: outdated,
 	}, nil
+}
+
+func (p *initialWorkloadPlacement) planAssignment(ctx context.Context, installation string, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
+	scope, ok := assignmentScope(installation, query)
+	if !ok {
+		return service.AssignmentPlan{}, errAssignmentPlan
+	}
+	state, ok := projectAssignmentState(query)
+	if !ok || !validPlacementAssignmentState(state, scope) {
+		return service.AssignmentPlan{}, errAssignmentPlan
+	}
+	if scope.PinnedTargetsDigest == "" {
+		if scope.Generation != 1 || scope.SpecRevision != 0 || scope.ControllerSubjectID != p.config.ControllerID {
+			return service.AssignmentPlan{}, errAssignmentPlan
+		}
+	} else if scope.Generation != 1 || !query.Latest.InitialWorkloadPlacement {
+		return service.AssignmentPlan{}, errAssignmentPlan
+	}
+
+	plan := service.AssignmentPlan{
+		Address: query.Address, ControllerSubjectID: query.ControllerSubjectID, Generation: query.Generation, Revision: query.Revision,
+		InitialWorkloadPlacement: true,
+	}
+	if scope.PinnedTargetsDigest != "" && (scope.PinnedTargetsDigest != p.policy.targetsDigest ||
+		scope.ControllerSubjectID != p.config.ControllerID || !p.policy.coversDesired(state.Desired) ||
+		len(state.RouteRetirements) != 0 || len(state.WorkloadRetirements) != 0 || state.MoreWorkloadRetirements) {
+		plan.Outdated = true
+		plan.Targets = []store.FenceTarget{}
+		return plan, nil
+	}
+	available, err := p.config.ControllerAvailable(ctx)
+	if err != nil || !available || ctx.Err() != nil {
+		return service.AssignmentPlan{}, errAssignmentPlan
+	}
+	plan.Targets = slices.Clone(p.policy.targets)
+	return plan, nil
 }
 
 func (c *AssignmentPlanner) allInstalled(targets []store.FenceTarget) bool {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/placementseal"
@@ -46,6 +47,33 @@ type FixedPlacementConfig struct {
 	DatabaseName string    `json:"databaseName"`
 	Database     Database  `json:"database"`
 	WAL          WALConfig `json:"wal"`
+}
+
+type InitialWorkloadPlacementConfig struct {
+	AccountID         string `json:"accountId"`
+	ControllerID      string `json:"controllerId"`
+	ControllerPeerURI string `json:"controllerPeerUri"`
+	WorkloadTargetID  string `json:"workloadTargetId"`
+}
+
+func (cfg InitialWorkloadPlacementConfig) load(ctx context.Context, profiles apigrpc.ControllerProfileReader,
+	clients map[string]string) (*effectreadback.InitialWorkloadPlacement, error) {
+	if profiles == nil || !ownerhttp.ValidPeerURI(cfg.ControllerPeerURI) {
+		return nil, errors.New("initial workload placement requires an enrolled controller peer")
+	}
+	available := func(ctx context.Context) (bool, error) {
+		profile, found, err := profiles.ReadControllerProfile(ctx, cfg.ControllerPeerURI)
+		return found && profile.Valid() && profile.PeerURI == cfg.ControllerPeerURI &&
+			profile.AccountID == cfg.AccountID && profile.SubjectID == "service_account:"+cfg.ControllerID &&
+			clients[profile.ClientID] == cfg.ControllerID, err
+	}
+	if allowed, err := available(ctx); err != nil || !allowed || ctx.Err() != nil {
+		return nil, errors.New("initial workload placement controller does not match its enrolled peer and Account")
+	}
+	return &effectreadback.InitialWorkloadPlacement{
+		AccountID: cfg.AccountID, ControllerID: cfg.ControllerID, TargetID: cfg.WorkloadTargetID,
+		ControllerAvailable: available,
+	}, nil
 }
 
 // OpenPlacementOwner loads the operator's immutable topology before returning
@@ -93,7 +121,7 @@ func OpenPlacementOwner(ctx context.Context, path string, kubernetes bool) (*htt
 }
 
 func (cfg FixedPlacementConfig) open(ctx context.Context, installation string, timeout time.Duration,
-	catalogue []store.FenceTarget) (*effectreadback.PlacementClient, *effectreadback.AssignmentPlanner, error) {
+	catalogue []store.FenceTarget, initial *effectreadback.InitialWorkloadPlacement) (*effectreadback.PlacementClient, *effectreadback.AssignmentPlanner, error) {
 	if timeout <= 0 || timeout > 3*time.Second || !ownerhttp.ValidPeerURI(cfg.ReaderURI) {
 		return nil, nil, errors.New("fixed placement requires an operator reader URI and timeout up to 3s")
 	}
@@ -117,6 +145,7 @@ func (cfg FixedPlacementConfig) open(ctx context.Context, installation string, t
 	defer seals.Close()
 	return effectreadback.NewLocalPlacement(startup, effectreadback.LocalPlacementConfig{
 		InstallationID: installation, ReaderURI: cfg.ReaderURI, Timeout: timeout, Profiles: profiles, Catalogue: catalogue,
+		InitialWorkload: initial,
 	}, seals)
 }
 

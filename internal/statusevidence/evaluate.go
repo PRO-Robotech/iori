@@ -83,8 +83,9 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 				Address: query.Address, AssignmentGeneration: report.GetAssignmentGeneration(),
 				SpecRevision: report.GetSpecRevision(), ProtectedTargetsDigest: query.ProtectedTargetsDigest,
 			},
-			ProtectedTargets: slices.Clone(query.ProtectedTargets),
-			Historical:       report.GetSpecRevision() < query.DesiredRevision,
+			ProtectedTargets:         slices.Clone(query.ProtectedTargets),
+			InitialWorkloadPlacement: query.InitialWorkloadPlacement,
+			Historical:               report.GetSpecRevision() < query.DesiredRevision,
 		},
 	}
 	if err := validateDiagnostics(report.GetDiagnostics(), configuration); err != nil {
