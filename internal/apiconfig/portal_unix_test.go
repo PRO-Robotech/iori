@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,8 +95,9 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 			t.Fatalf("portal install response = %d, want %d", reply.Code, req.want)
 		}
 	}
-	config["loginOnly"] = true
-	loginOnly, err := json.Marshal(config)
+	loginConfig := maps.Clone(config)
+	loginConfig["loginOnly"] = true
+	loginOnly, err := json.Marshal(loginConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,8 +121,8 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 			t.Fatalf("login-only portal %s returned %d, want %d without cookies", request.path, response.Code, request.status)
 		}
 	}
-	config["apiCaFile"] = cert
-	withAPICA, err := json.Marshal(config)
+	loginConfig["apiCaFile"] = cert
+	withAPICA, err := json.Marshal(loginConfig)
 	if err != nil {
 		t.Fatal(err)
 	}
