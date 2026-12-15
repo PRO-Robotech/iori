@@ -30,6 +30,7 @@ api:
   replicas: 1
   materialSecret: iori-api-material
   materialFiles: {}
+  materialBinaryFiles: {}
   migrationSecret: iori-migrate-material
   migrationCASecret: ""
   database:

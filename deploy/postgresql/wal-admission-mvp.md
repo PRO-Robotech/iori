@@ -1,6 +1,6 @@
 # Допуск PostgreSQL в локальном Kind
 
-`WALAdmission` хранит запись установки `iory-system/iori-mvp` в Kubernetes API группы `iori.pro-robotech.io/v1alpha1`. Helm chart `deploy/iori` включает CRD, права и начальный закрытый допуск. Имя записи задаёт `walAdmission.name`, идентификатор установки задаёт `installationId`, namespace задаёт релиз. Владелец WAL закрепляет namespace, имя и UID записи. `metadata.generation` отслеживает изменения сохранённой спецификации.
+`WALAdmission` хранит запись чистой установки `prt-iori/iori-mvp` в Kubernetes API группы `iori.pro-robotech.io/v1alpha1`. Helm chart `deploy/iori` включает CRD, права и начальный закрытый допуск. Имя записи задаёт `walAdmission.name`, идентификатор установки задаёт `installationId`, namespace задаёт релиз. Владелец WAL закрепляет namespace, имя и UID записи. `metadata.generation` отслеживает изменения сохранённой спецификации.
 
 Первая установка через Helm создаёт закрытый допуск, если точная запись отсутствует. Существующая запись используется с прежним UID. Helm сохраняет созданный допуск благодаря аннотации `helm.sh/resource-policy: keep`, обновление chart пропускает шаблон начального допуска. Для проверки на работающем кластере используйте `helm template --dry-run=server`. [CRD](../iori/crds/wal-admission.yaml) · [Шаблон начального допуска](../iori/templates/wal/admission.yaml)
 
@@ -10,7 +10,7 @@
 
 ## Физическая реплика внутри CloudNativePG
 
-Для одного CNPG Cluster с двумя инстансами включите штатные HA replication slots и настройте `spec.postgresql.synchronous` с `method: first`, `number: 1`, `dataDurability: required` и `maxStandbyNamesFromCluster: 1`. На primary `SHOW synchronous_standby_names` должен показать одного участника с именем standby Pod. Возьмите имя слота из фактического WAL receiver. Для стандартного префикса слот выглядит как `_cnpg_iori_control_postgres_2`.
+Для одного CNPG Cluster с двумя инстансами включите штатные HA replication slots и настройте `spec.postgresql.synchronous` с `method: first`, `number: 1`, `dataDurability: required` и `maxStandbyNamesFromCluster: 1`. На primary `SHOW synchronous_standby_names` должен показать одного участника с именем standby Pod. Возьмите имя слота из фактического WAL receiver. Для стандартного префикса слот выглядит как `_cnpg_iori_postgres_2`.
 
 Создайте отдельный read-only LOGIN `iori_wal_observer` и загрузите [SQL наблюдения](wal-observation-functions.sql) в базу наблюдения на primary от имени доверенного владельца, обычно `postgres`. Для `bootstrap.initdb.postInitApplicationSQLRefs` укажите этот SQL после создания роли. Скрипт отдаёт ей `USAGE` схемы и `EXECUTE` четырёх функций наблюдения. DDL поступает на standby через физический WAL. При ручной установке с другим именем роли вызывайте [psql wrapper](wal-observation.sql) с `-f` и `-v wal_observer=<login>` рядом с файлом функций.
 
@@ -19,17 +19,17 @@
 ```json
 {
   "namespace": "prt-iori",
-  "clusterName": "iori-control-postgres",
+  "clusterName": "iori-postgres",
   "clusterUid": "66215ba7-6e1b-4e8f-82b6-a032bd00935c",
   "primary": {
     "peerIdentity": "cnpg-66215ba7-6e1b-4e8f-82b6-a032bd00935d",
-    "podName": "iori-control-postgres-1",
+    "podName": "iori-postgres-1",
     "podUid": "66215ba7-6e1b-4e8f-82b6-a032bd00935d",
     "podIp": "10.244.0.10"
   },
   "standby": {
     "peerIdentity": "cnpg-66215ba7-6e1b-4e8f-82b6-a032bd00935e",
-    "podName": "iori-control-postgres-2",
+    "podName": "iori-postgres-2",
     "podUid": "66215ba7-6e1b-4e8f-82b6-a032bd00935e",
     "podIp": "10.244.0.11"
   }
