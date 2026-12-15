@@ -145,6 +145,9 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 		}
 		response.Targets = append(response.Targets, controllerTargetSummary(state, record, mode))
 	}
+	if err := s.checkControllerProject(ctx, caller, parent.ProjectID); err != nil {
+		return nil, err
+	}
 	return response, nil
 }
 

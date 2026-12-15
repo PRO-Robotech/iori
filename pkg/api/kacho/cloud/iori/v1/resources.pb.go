@@ -1918,6 +1918,58 @@ func (x *ControllerTargetSummary) GetRevision() int64 {
 	return 0
 }
 
+type ListAssignedProjectsResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	ProjectIds    []string               `protobuf:"bytes,1,rep,name=project_ids,json=projectIds,proto3" json:"project_ids,omitempty"`
+	NextPageToken *string                `protobuf:"bytes,2,opt,name=next_page_token,json=nextPageToken,proto3,oneof" json:"next_page_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListAssignedProjectsResponse) Reset() {
+	*x = ListAssignedProjectsResponse{}
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAssignedProjectsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAssignedProjectsResponse) ProtoMessage() {}
+
+func (x *ListAssignedProjectsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAssignedProjectsResponse.ProtoReflect.Descriptor instead.
+func (*ListAssignedProjectsResponse) Descriptor() ([]byte, []int) {
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *ListAssignedProjectsResponse) GetProjectIds() []string {
+	if x != nil {
+		return x.ProjectIds
+	}
+	return nil
+}
+
+func (x *ListAssignedProjectsResponse) GetNextPageToken() string {
+	if x != nil && x.NextPageToken != nil {
+		return *x.NextPageToken
+	}
+	return ""
+}
+
 type ListTargetsResponse struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Targets       []*ControllerTargetSummary `protobuf:"bytes,1,rep,name=targets,proto3" json:"targets,omitempty"`
@@ -1928,7 +1980,7 @@ type ListTargetsResponse struct {
 
 func (x *ListTargetsResponse) Reset() {
 	*x = ListTargetsResponse{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[30]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1940,7 +1992,7 @@ func (x *ListTargetsResponse) String() string {
 func (*ListTargetsResponse) ProtoMessage() {}
 
 func (x *ListTargetsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[30]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1953,7 +2005,7 @@ func (x *ListTargetsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListTargetsResponse.ProtoReflect.Descriptor instead.
 func (*ListTargetsResponse) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{30}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *ListTargetsResponse) GetTargets() []*ControllerTargetSummary {
@@ -1980,7 +2032,7 @@ type FenceTarget struct {
 
 func (x *FenceTarget) Reset() {
 	*x = FenceTarget{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[31]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1992,7 +2044,7 @@ func (x *FenceTarget) String() string {
 func (*FenceTarget) ProtoMessage() {}
 
 func (x *FenceTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[31]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2005,7 +2057,7 @@ func (x *FenceTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FenceTarget.ProtoReflect.Descriptor instead.
 func (*FenceTarget) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{31}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *FenceTarget) GetKind() string {
@@ -2032,7 +2084,7 @@ type RouteRetirement struct {
 
 func (x *RouteRetirement) Reset() {
 	*x = RouteRetirement{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[32]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2044,7 +2096,7 @@ func (x *RouteRetirement) String() string {
 func (*RouteRetirement) ProtoMessage() {}
 
 func (x *RouteRetirement) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[32]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2057,7 +2109,7 @@ func (x *RouteRetirement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteRetirement.ProtoReflect.Descriptor instead.
 func (*RouteRetirement) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{32}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *RouteRetirement) GetRef() *ExternalRef {
@@ -2085,7 +2137,7 @@ type WorkloadRetirement struct {
 
 func (x *WorkloadRetirement) Reset() {
 	*x = WorkloadRetirement{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[33]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2097,7 +2149,7 @@ func (x *WorkloadRetirement) String() string {
 func (*WorkloadRetirement) ProtoMessage() {}
 
 func (x *WorkloadRetirement) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[33]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2110,7 +2162,7 @@ func (x *WorkloadRetirement) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadRetirement.ProtoReflect.Descriptor instead.
 func (*WorkloadRetirement) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{33}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *WorkloadRetirement) GetComponentId() string {
@@ -2152,7 +2204,7 @@ type ControllerTarget struct {
 
 func (x *ControllerTarget) Reset() {
 	*x = ControllerTarget{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[34]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2164,7 +2216,7 @@ func (x *ControllerTarget) String() string {
 func (*ControllerTarget) ProtoMessage() {}
 
 func (x *ControllerTarget) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[34]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2177,7 +2229,7 @@ func (x *ControllerTarget) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ControllerTarget.ProtoReflect.Descriptor instead.
 func (*ControllerTarget) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{34}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ControllerTarget) GetTarget() *ControllerTargetSummary {
@@ -2267,7 +2319,7 @@ type TrustedBuildState struct {
 
 func (x *TrustedBuildState) Reset() {
 	*x = TrustedBuildState{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[35]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2279,7 +2331,7 @@ func (x *TrustedBuildState) String() string {
 func (*TrustedBuildState) ProtoMessage() {}
 
 func (x *TrustedBuildState) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[35]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2292,7 +2344,7 @@ func (x *TrustedBuildState) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedBuildState.ProtoReflect.Descriptor instead.
 func (*TrustedBuildState) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{35}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *TrustedBuildState) GetPolicyId() string {
@@ -2370,7 +2422,7 @@ type TrustedBuildPolicyEpoch struct {
 
 func (x *TrustedBuildPolicyEpoch) Reset() {
 	*x = TrustedBuildPolicyEpoch{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[36]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2382,7 +2434,7 @@ func (x *TrustedBuildPolicyEpoch) String() string {
 func (*TrustedBuildPolicyEpoch) ProtoMessage() {}
 
 func (x *TrustedBuildPolicyEpoch) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[36]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2395,7 +2447,7 @@ func (x *TrustedBuildPolicyEpoch) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedBuildPolicyEpoch.ProtoReflect.Descriptor instead.
 func (*TrustedBuildPolicyEpoch) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{36}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *TrustedBuildPolicyEpoch) GetPolicyId() string {
@@ -2442,7 +2494,7 @@ type TrustedBuildTransition struct {
 
 func (x *TrustedBuildTransition) Reset() {
 	*x = TrustedBuildTransition{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[37]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2454,7 +2506,7 @@ func (x *TrustedBuildTransition) String() string {
 func (*TrustedBuildTransition) ProtoMessage() {}
 
 func (x *TrustedBuildTransition) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[37]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2467,7 +2519,7 @@ func (x *TrustedBuildTransition) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedBuildTransition.ProtoReflect.Descriptor instead.
 func (*TrustedBuildTransition) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{37}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *TrustedBuildTransition) GetPreviousPolicy() *TrustedBuildPolicyEpoch {
@@ -2538,7 +2590,7 @@ type FenceProof struct {
 
 func (x *FenceProof) Reset() {
 	*x = FenceProof{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[38]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2550,7 +2602,7 @@ func (x *FenceProof) String() string {
 func (*FenceProof) ProtoMessage() {}
 
 func (x *FenceProof) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[38]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2563,7 +2615,7 @@ func (x *FenceProof) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use FenceProof.ProtoReflect.Descriptor instead.
 func (*FenceProof) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{38}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *FenceProof) GetTarget() *FenceTarget {
@@ -2607,7 +2659,7 @@ type BarrierRequest struct {
 
 func (x *BarrierRequest) Reset() {
 	*x = BarrierRequest{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[39]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2619,7 +2671,7 @@ func (x *BarrierRequest) String() string {
 func (*BarrierRequest) ProtoMessage() {}
 
 func (x *BarrierRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[39]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2632,7 +2684,7 @@ func (x *BarrierRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BarrierRequest.ProtoReflect.Descriptor instead.
 func (*BarrierRequest) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{39}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *BarrierRequest) GetAssignmentGeneration() int64 {
@@ -2682,7 +2734,7 @@ type BarrierReceipt struct {
 
 func (x *BarrierReceipt) Reset() {
 	*x = BarrierReceipt{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[40]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2694,7 +2746,7 @@ func (x *BarrierReceipt) String() string {
 func (*BarrierReceipt) ProtoMessage() {}
 
 func (x *BarrierReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[40]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2707,7 +2759,7 @@ func (x *BarrierReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use BarrierReceipt.ProtoReflect.Descriptor instead.
 func (*BarrierReceipt) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{40}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *BarrierReceipt) GetAddress() *EnvironmentAddress {
@@ -2751,7 +2803,7 @@ type InstanceEvidence struct {
 
 func (x *InstanceEvidence) Reset() {
 	*x = InstanceEvidence{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[41]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2763,7 +2815,7 @@ func (x *InstanceEvidence) String() string {
 func (*InstanceEvidence) ProtoMessage() {}
 
 func (x *InstanceEvidence) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[41]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2776,7 +2828,7 @@ func (x *InstanceEvidence) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use InstanceEvidence.ProtoReflect.Descriptor instead.
 func (*InstanceEvidence) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{41}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{42}
 }
 
 func (x *InstanceEvidence) GetInstanceId() string {
@@ -2828,7 +2880,7 @@ type RouteEvidence struct {
 
 func (x *RouteEvidence) Reset() {
 	*x = RouteEvidence{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[42]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2840,7 +2892,7 @@ func (x *RouteEvidence) String() string {
 func (*RouteEvidence) ProtoMessage() {}
 
 func (x *RouteEvidence) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[42]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2853,7 +2905,7 @@ func (x *RouteEvidence) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteEvidence.ProtoReflect.Descriptor instead.
 func (*RouteEvidence) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{42}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *RouteEvidence) GetRef() *ExternalRef {
@@ -2908,7 +2960,7 @@ type DiagnosticBinding struct {
 
 func (x *DiagnosticBinding) Reset() {
 	*x = DiagnosticBinding{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[43]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2920,7 +2972,7 @@ func (x *DiagnosticBinding) String() string {
 func (*DiagnosticBinding) ProtoMessage() {}
 
 func (x *DiagnosticBinding) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[43]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2933,7 +2985,7 @@ func (x *DiagnosticBinding) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiagnosticBinding.ProtoReflect.Descriptor instead.
 func (*DiagnosticBinding) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{43}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *DiagnosticBinding) GetKind() string {
@@ -2964,7 +3016,7 @@ type Diagnostic struct {
 
 func (x *Diagnostic) Reset() {
 	*x = Diagnostic{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[44]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2976,7 +3028,7 @@ func (x *Diagnostic) String() string {
 func (*Diagnostic) ProtoMessage() {}
 
 func (x *Diagnostic) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[44]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2989,7 +3041,7 @@ func (x *Diagnostic) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Diagnostic.ProtoReflect.Descriptor instead.
 func (*Diagnostic) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{44}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{45}
 }
 
 func (x *Diagnostic) GetCode() string {
@@ -3050,7 +3102,7 @@ type PreviousJobResult struct {
 
 func (x *PreviousJobResult) Reset() {
 	*x = PreviousJobResult{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[45]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3062,7 +3114,7 @@ func (x *PreviousJobResult) String() string {
 func (*PreviousJobResult) ProtoMessage() {}
 
 func (x *PreviousJobResult) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[45]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3075,7 +3127,7 @@ func (x *PreviousJobResult) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PreviousJobResult.ProtoReflect.Descriptor instead.
 func (*PreviousJobResult) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{45}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *PreviousJobResult) GetSourceRevision() int64 {
@@ -3149,7 +3201,7 @@ type RouteRetirementObservation struct {
 
 func (x *RouteRetirementObservation) Reset() {
 	*x = RouteRetirementObservation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[46]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3161,7 +3213,7 @@ func (x *RouteRetirementObservation) String() string {
 func (*RouteRetirementObservation) ProtoMessage() {}
 
 func (x *RouteRetirementObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[46]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3174,7 +3226,7 @@ func (x *RouteRetirementObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteRetirementObservation.ProtoReflect.Descriptor instead.
 func (*RouteRetirementObservation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{46}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{47}
 }
 
 func (x *RouteRetirementObservation) GetRef() *ExternalRef {
@@ -3242,7 +3294,7 @@ type StatusReport struct {
 
 func (x *StatusReport) Reset() {
 	*x = StatusReport{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[47]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3254,7 +3306,7 @@ func (x *StatusReport) String() string {
 func (*StatusReport) ProtoMessage() {}
 
 func (x *StatusReport) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[47]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3267,7 +3319,7 @@ func (x *StatusReport) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusReport.ProtoReflect.Descriptor instead.
 func (*StatusReport) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{47}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *StatusReport) GetAssignmentGeneration() int64 {
@@ -3340,7 +3392,7 @@ type StatusReceipt struct {
 
 func (x *StatusReceipt) Reset() {
 	*x = StatusReceipt{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[48]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3352,7 +3404,7 @@ func (x *StatusReceipt) String() string {
 func (*StatusReceipt) ProtoMessage() {}
 
 func (x *StatusReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[48]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3365,7 +3417,7 @@ func (x *StatusReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatusReceipt.ProtoReflect.Descriptor instead.
 func (*StatusReceipt) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{48}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{49}
 }
 
 func (x *StatusReceipt) GetAddress() *EnvironmentAddress {
@@ -3426,7 +3478,7 @@ type UserObservation struct {
 
 func (x *UserObservation) Reset() {
 	*x = UserObservation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[49]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3438,7 +3490,7 @@ func (x *UserObservation) String() string {
 func (*UserObservation) ProtoMessage() {}
 
 func (x *UserObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[49]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3451,7 +3503,7 @@ func (x *UserObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UserObservation.ProtoReflect.Descriptor instead.
 func (*UserObservation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{49}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *UserObservation) GetAssignmentGeneration() int64 {
@@ -3520,7 +3572,7 @@ type RouteStatus struct {
 
 func (x *RouteStatus) Reset() {
 	*x = RouteStatus{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[50]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3532,7 +3584,7 @@ func (x *RouteStatus) String() string {
 func (*RouteStatus) ProtoMessage() {}
 
 func (x *RouteStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[50]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3545,7 +3597,7 @@ func (x *RouteStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteStatus.ProtoReflect.Descriptor instead.
 func (*RouteStatus) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{50}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{51}
 }
 
 func (x *RouteStatus) GetState() string {
@@ -3572,7 +3624,7 @@ type ObservedImage struct {
 
 func (x *ObservedImage) Reset() {
 	*x = ObservedImage{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[51]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3584,7 +3636,7 @@ func (x *ObservedImage) String() string {
 func (*ObservedImage) ProtoMessage() {}
 
 func (x *ObservedImage) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[51]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3597,7 +3649,7 @@ func (x *ObservedImage) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObservedImage.ProtoReflect.Descriptor instead.
 func (*ObservedImage) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{51}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *ObservedImage) GetImageDigest() string {
@@ -3634,7 +3686,7 @@ type ComponentStatus struct {
 
 func (x *ComponentStatus) Reset() {
 	*x = ComponentStatus{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[52]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3646,7 +3698,7 @@ func (x *ComponentStatus) String() string {
 func (*ComponentStatus) ProtoMessage() {}
 
 func (x *ComponentStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[52]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3659,7 +3711,7 @@ func (x *ComponentStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentStatus.ProtoReflect.Descriptor instead.
 func (*ComponentStatus) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{52}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *ComponentStatus) GetComponentId() string {
@@ -3766,7 +3818,7 @@ type RouteServingObservation struct {
 
 func (x *RouteServingObservation) Reset() {
 	*x = RouteServingObservation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[53]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3778,7 +3830,7 @@ func (x *RouteServingObservation) String() string {
 func (*RouteServingObservation) ProtoMessage() {}
 
 func (x *RouteServingObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[53]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3791,7 +3843,7 @@ func (x *RouteServingObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RouteServingObservation.ProtoReflect.Descriptor instead.
 func (*RouteServingObservation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{53}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *RouteServingObservation) GetRef() *ExternalRef {
@@ -3890,7 +3942,7 @@ type RecordedFailure struct {
 
 func (x *RecordedFailure) Reset() {
 	*x = RecordedFailure{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[54]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3902,7 +3954,7 @@ func (x *RecordedFailure) String() string {
 func (*RecordedFailure) ProtoMessage() {}
 
 func (x *RecordedFailure) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[54]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3915,7 +3967,7 @@ func (x *RecordedFailure) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RecordedFailure.ProtoReflect.Descriptor instead.
 func (*RecordedFailure) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{54}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *RecordedFailure) GetResult() string {
@@ -3973,7 +4025,7 @@ type RevisionStatus struct {
 
 func (x *RevisionStatus) Reset() {
 	*x = RevisionStatus{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[55]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3985,7 +4037,7 @@ func (x *RevisionStatus) String() string {
 func (*RevisionStatus) ProtoMessage() {}
 
 func (x *RevisionStatus) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[55]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3998,7 +4050,7 @@ func (x *RevisionStatus) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevisionStatus.ProtoReflect.Descriptor instead.
 func (*RevisionStatus) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{55}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *RevisionStatus) GetAddress() *EnvironmentAddress {
@@ -4153,7 +4205,7 @@ type AuditEvent struct {
 
 func (x *AuditEvent) Reset() {
 	*x = AuditEvent{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[56]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4165,7 +4217,7 @@ func (x *AuditEvent) String() string {
 func (*AuditEvent) ProtoMessage() {}
 
 func (x *AuditEvent) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[56]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4178,7 +4230,7 @@ func (x *AuditEvent) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AuditEvent.ProtoReflect.Descriptor instead.
 func (*AuditEvent) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{56}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *AuditEvent) GetEventId() string {
@@ -4268,7 +4320,7 @@ type ListAuditEventsResponse struct {
 
 func (x *ListAuditEventsResponse) Reset() {
 	*x = ListAuditEventsResponse{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[57]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4280,7 +4332,7 @@ func (x *ListAuditEventsResponse) String() string {
 func (*ListAuditEventsResponse) ProtoMessage() {}
 
 func (x *ListAuditEventsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[57]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4293,7 +4345,7 @@ func (x *ListAuditEventsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListAuditEventsResponse.ProtoReflect.Descriptor instead.
 func (*ListAuditEventsResponse) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{57}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{58}
 }
 
 func (x *ListAuditEventsResponse) GetAuditEvents() []*AuditEvent {
@@ -4319,7 +4371,7 @@ type StringValues struct {
 
 func (x *StringValues) Reset() {
 	*x = StringValues{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[58]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4331,7 +4383,7 @@ func (x *StringValues) String() string {
 func (*StringValues) ProtoMessage() {}
 
 func (x *StringValues) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[58]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4344,7 +4396,7 @@ func (x *StringValues) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StringValues.ProtoReflect.Descriptor instead.
 func (*StringValues) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{58}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *StringValues) GetValues() []string {
@@ -4373,7 +4425,7 @@ type ComponentSpec struct {
 
 func (x *ComponentSpec) Reset() {
 	*x = ComponentSpec{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[59]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4385,7 +4437,7 @@ func (x *ComponentSpec) String() string {
 func (*ComponentSpec) ProtoMessage() {}
 
 func (x *ComponentSpec) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[59]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4398,7 +4450,7 @@ func (x *ComponentSpec) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentSpec.ProtoReflect.Descriptor instead.
 func (*ComponentSpec) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{59}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{60}
 }
 
 func (x *ComponentSpec) GetComponentId() string {
@@ -4498,7 +4550,7 @@ type ComponentObservation struct {
 
 func (x *ComponentObservation) Reset() {
 	*x = ComponentObservation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[60]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4510,7 +4562,7 @@ func (x *ComponentObservation) String() string {
 func (*ComponentObservation) ProtoMessage() {}
 
 func (x *ComponentObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[60]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4523,7 +4575,7 @@ func (x *ComponentObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ComponentObservation.ProtoReflect.Descriptor instead.
 func (*ComponentObservation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{60}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *ComponentObservation) GetComponentId() string {
@@ -4622,7 +4674,7 @@ type RegistrationAddress struct {
 
 func (x *RegistrationAddress) Reset() {
 	*x = RegistrationAddress{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[61]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4634,7 +4686,7 @@ func (x *RegistrationAddress) String() string {
 func (*RegistrationAddress) ProtoMessage() {}
 
 func (x *RegistrationAddress) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[61]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4647,7 +4699,7 @@ func (x *RegistrationAddress) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RegistrationAddress.ProtoReflect.Descriptor instead.
 func (*RegistrationAddress) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{61}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{62}
 }
 
 func (x *RegistrationAddress) GetAccountId() string {
@@ -4696,7 +4748,7 @@ type VaultItemMetadata struct {
 
 func (x *VaultItemMetadata) Reset() {
 	*x = VaultItemMetadata{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[62]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4708,7 +4760,7 @@ func (x *VaultItemMetadata) String() string {
 func (*VaultItemMetadata) ProtoMessage() {}
 
 func (x *VaultItemMetadata) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[62]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4721,7 +4773,7 @@ func (x *VaultItemMetadata) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VaultItemMetadata.ProtoReflect.Descriptor instead.
 func (*VaultItemMetadata) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{62}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *VaultItemMetadata) GetId() string {
@@ -4804,7 +4856,7 @@ type ListSecretsResponse struct {
 
 func (x *ListSecretsResponse) Reset() {
 	*x = ListSecretsResponse{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[63]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4816,7 +4868,7 @@ func (x *ListSecretsResponse) String() string {
 func (*ListSecretsResponse) ProtoMessage() {}
 
 func (x *ListSecretsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[63]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4829,7 +4881,7 @@ func (x *ListSecretsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListSecretsResponse.ProtoReflect.Descriptor instead.
 func (*ListSecretsResponse) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{63}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{64}
 }
 
 func (x *ListSecretsResponse) GetSecrets() []*VaultItemMetadata {
@@ -4856,7 +4908,7 @@ type ListConfigsResponse struct {
 
 func (x *ListConfigsResponse) Reset() {
 	*x = ListConfigsResponse{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[64]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4868,7 +4920,7 @@ func (x *ListConfigsResponse) String() string {
 func (*ListConfigsResponse) ProtoMessage() {}
 
 func (x *ListConfigsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[64]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4881,7 +4933,7 @@ func (x *ListConfigsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListConfigsResponse.ProtoReflect.Descriptor instead.
 func (*ListConfigsResponse) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{64}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *ListConfigsResponse) GetConfigs() []*VaultItemMetadata {
@@ -4907,7 +4959,7 @@ type ReadSecretValueInput struct {
 
 func (x *ReadSecretValueInput) Reset() {
 	*x = ReadSecretValueInput{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[65]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4919,7 +4971,7 @@ func (x *ReadSecretValueInput) String() string {
 func (*ReadSecretValueInput) ProtoMessage() {}
 
 func (x *ReadSecretValueInput) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[65]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4932,7 +4984,7 @@ func (x *ReadSecretValueInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadSecretValueInput.ProtoReflect.Descriptor instead.
 func (*ReadSecretValueInput) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{65}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *ReadSecretValueInput) GetVersion() int64 {
@@ -4952,7 +5004,7 @@ type ReadSecretValueResponse struct {
 
 func (x *ReadSecretValueResponse) Reset() {
 	*x = ReadSecretValueResponse{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[66]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4964,7 +5016,7 @@ func (x *ReadSecretValueResponse) String() string {
 func (*ReadSecretValueResponse) ProtoMessage() {}
 
 func (x *ReadSecretValueResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[66]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4977,7 +5029,7 @@ func (x *ReadSecretValueResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReadSecretValueResponse.ProtoReflect.Descriptor instead.
 func (*ReadSecretValueResponse) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{66}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{67}
 }
 
 func (x *ReadSecretValueResponse) GetSecret() *VaultItemMetadata {
@@ -5004,7 +5056,7 @@ type GetConfigResponse struct {
 
 func (x *GetConfigResponse) Reset() {
 	*x = GetConfigResponse{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[67]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5016,7 +5068,7 @@ func (x *GetConfigResponse) String() string {
 func (*GetConfigResponse) ProtoMessage() {}
 
 func (x *GetConfigResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[67]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5029,7 +5081,7 @@ func (x *GetConfigResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetConfigResponse.ProtoReflect.Descriptor instead.
 func (*GetConfigResponse) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{67}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *GetConfigResponse) GetConfig() *VaultItemMetadata {
@@ -5056,7 +5108,7 @@ type UpdateVaultItemInput struct {
 
 func (x *UpdateVaultItemInput) Reset() {
 	*x = UpdateVaultItemInput{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[68]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5068,7 +5120,7 @@ func (x *UpdateVaultItemInput) String() string {
 func (*UpdateVaultItemInput) ProtoMessage() {}
 
 func (x *UpdateVaultItemInput) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[68]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5081,7 +5133,7 @@ func (x *UpdateVaultItemInput) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use UpdateVaultItemInput.ProtoReflect.Descriptor instead.
 func (*UpdateVaultItemInput) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{68}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *UpdateVaultItemInput) GetExpectedVersion() int64 {
@@ -5109,7 +5161,7 @@ type VaultItemMutationReceipt struct {
 
 func (x *VaultItemMutationReceipt) Reset() {
 	*x = VaultItemMutationReceipt{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[69]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5121,7 +5173,7 @@ func (x *VaultItemMutationReceipt) String() string {
 func (*VaultItemMutationReceipt) ProtoMessage() {}
 
 func (x *VaultItemMutationReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[69]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5134,7 +5186,7 @@ func (x *VaultItemMutationReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VaultItemMutationReceipt.ProtoReflect.Descriptor instead.
 func (*VaultItemMutationReceipt) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{69}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{70}
 }
 
 func (x *VaultItemMutationReceipt) GetItem() *VaultItemMetadata {
@@ -5176,7 +5228,7 @@ type VaultIntentCloseReceipt struct {
 
 func (x *VaultIntentCloseReceipt) Reset() {
 	*x = VaultIntentCloseReceipt{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[70]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5188,7 +5240,7 @@ func (x *VaultIntentCloseReceipt) String() string {
 func (*VaultIntentCloseReceipt) ProtoMessage() {}
 
 func (x *VaultIntentCloseReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[70]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5201,7 +5253,7 @@ func (x *VaultIntentCloseReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VaultIntentCloseReceipt.ProtoReflect.Descriptor instead.
 func (*VaultIntentCloseReceipt) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{70}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *VaultIntentCloseReceipt) GetAddress() *EnvironmentAddress {
@@ -5285,7 +5337,7 @@ type WorkloadRetirementObservation struct {
 
 func (x *WorkloadRetirementObservation) Reset() {
 	*x = WorkloadRetirementObservation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[71]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5297,7 +5349,7 @@ func (x *WorkloadRetirementObservation) String() string {
 func (*WorkloadRetirementObservation) ProtoMessage() {}
 
 func (x *WorkloadRetirementObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[71]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5310,7 +5362,7 @@ func (x *WorkloadRetirementObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadRetirementObservation.ProtoReflect.Descriptor instead.
 func (*WorkloadRetirementObservation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{71}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *WorkloadRetirementObservation) GetComponentId() string {
@@ -5345,7 +5397,7 @@ type TrustedBuildBarrierActivation struct {
 
 func (x *TrustedBuildBarrierActivation) Reset() {
 	*x = TrustedBuildBarrierActivation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[72]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5357,7 +5409,7 @@ func (x *TrustedBuildBarrierActivation) String() string {
 func (*TrustedBuildBarrierActivation) ProtoMessage() {}
 
 func (x *TrustedBuildBarrierActivation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[72]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5370,7 +5422,7 @@ func (x *TrustedBuildBarrierActivation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedBuildBarrierActivation.ProtoReflect.Descriptor instead.
 func (*TrustedBuildBarrierActivation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{72}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *TrustedBuildBarrierActivation) GetOperationId() string {
@@ -5573,7 +5625,12 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"generation\x12\x12\n" +
 	"\x04mode\x18\x03 \x01(\tR\x04mode\x12\x1f\n" +
 	"\brevision\x18\x04 \x01(\x03H\x00R\brevision\x88\x01\x01B\v\n" +
-	"\t_revision\"\x9e\x01\n" +
+	"\t_revision\"\x80\x01\n" +
+	"\x1cListAssignedProjectsResponse\x12\x1f\n" +
+	"\vproject_ids\x18\x01 \x03(\tR\n" +
+	"projectIds\x12+\n" +
+	"\x0fnext_page_token\x18\x02 \x01(\tH\x00R\rnextPageToken\x88\x01\x01B\x12\n" +
+	"\x10_next_page_token\"\x9e\x01\n" +
 	"\x13ListTargetsResponse\x12F\n" +
 	"\atargets\x18\x01 \x03(\v2,.kacho.cloud.iori.v1.ControllerTargetSummaryR\atargets\x12+\n" +
 	"\x0fnext_page_token\x18\x02 \x01(\tH\x00R\rnextPageToken\x88\x01\x01B\x12\n" +
@@ -5963,7 +6020,7 @@ func file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP() []byte {
 	return file_kacho_cloud_iori_v1_resources_proto_rawDescData
 }
 
-var file_kacho_cloud_iori_v1_resources_proto_msgTypes = make([]protoimpl.MessageInfo, 76)
+var file_kacho_cloud_iori_v1_resources_proto_msgTypes = make([]protoimpl.MessageInfo, 77)
 var file_kacho_cloud_iori_v1_resources_proto_goTypes = []any{
 	(*ApplicationAddress)(nil),            // 0: kacho.cloud.iori.v1.ApplicationAddress
 	(*EnvironmentAddress)(nil),            // 1: kacho.cloud.iori.v1.EnvironmentAddress
@@ -5995,84 +6052,85 @@ var file_kacho_cloud_iori_v1_resources_proto_goTypes = []any{
 	(*AssignmentReceipt)(nil),             // 27: kacho.cloud.iori.v1.AssignmentReceipt
 	(*AssignmentView)(nil),                // 28: kacho.cloud.iori.v1.AssignmentView
 	(*ControllerTargetSummary)(nil),       // 29: kacho.cloud.iori.v1.ControllerTargetSummary
-	(*ListTargetsResponse)(nil),           // 30: kacho.cloud.iori.v1.ListTargetsResponse
-	(*FenceTarget)(nil),                   // 31: kacho.cloud.iori.v1.FenceTarget
-	(*RouteRetirement)(nil),               // 32: kacho.cloud.iori.v1.RouteRetirement
-	(*WorkloadRetirement)(nil),            // 33: kacho.cloud.iori.v1.WorkloadRetirement
-	(*ControllerTarget)(nil),              // 34: kacho.cloud.iori.v1.ControllerTarget
-	(*TrustedBuildState)(nil),             // 35: kacho.cloud.iori.v1.TrustedBuildState
-	(*TrustedBuildPolicyEpoch)(nil),       // 36: kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
-	(*TrustedBuildTransition)(nil),        // 37: kacho.cloud.iori.v1.TrustedBuildTransition
-	(*FenceProof)(nil),                    // 38: kacho.cloud.iori.v1.FenceProof
-	(*BarrierRequest)(nil),                // 39: kacho.cloud.iori.v1.BarrierRequest
-	(*BarrierReceipt)(nil),                // 40: kacho.cloud.iori.v1.BarrierReceipt
-	(*InstanceEvidence)(nil),              // 41: kacho.cloud.iori.v1.InstanceEvidence
-	(*RouteEvidence)(nil),                 // 42: kacho.cloud.iori.v1.RouteEvidence
-	(*DiagnosticBinding)(nil),             // 43: kacho.cloud.iori.v1.DiagnosticBinding
-	(*Diagnostic)(nil),                    // 44: kacho.cloud.iori.v1.Diagnostic
-	(*PreviousJobResult)(nil),             // 45: kacho.cloud.iori.v1.PreviousJobResult
-	(*RouteRetirementObservation)(nil),    // 46: kacho.cloud.iori.v1.RouteRetirementObservation
-	(*StatusReport)(nil),                  // 47: kacho.cloud.iori.v1.StatusReport
-	(*StatusReceipt)(nil),                 // 48: kacho.cloud.iori.v1.StatusReceipt
-	(*UserObservation)(nil),               // 49: kacho.cloud.iori.v1.UserObservation
-	(*RouteStatus)(nil),                   // 50: kacho.cloud.iori.v1.RouteStatus
-	(*ObservedImage)(nil),                 // 51: kacho.cloud.iori.v1.ObservedImage
-	(*ComponentStatus)(nil),               // 52: kacho.cloud.iori.v1.ComponentStatus
-	(*RouteServingObservation)(nil),       // 53: kacho.cloud.iori.v1.RouteServingObservation
-	(*RecordedFailure)(nil),               // 54: kacho.cloud.iori.v1.RecordedFailure
-	(*RevisionStatus)(nil),                // 55: kacho.cloud.iori.v1.RevisionStatus
-	(*AuditEvent)(nil),                    // 56: kacho.cloud.iori.v1.AuditEvent
-	(*ListAuditEventsResponse)(nil),       // 57: kacho.cloud.iori.v1.ListAuditEventsResponse
-	(*StringValues)(nil),                  // 58: kacho.cloud.iori.v1.StringValues
-	(*ComponentSpec)(nil),                 // 59: kacho.cloud.iori.v1.ComponentSpec
-	(*ComponentObservation)(nil),          // 60: kacho.cloud.iori.v1.ComponentObservation
-	(*RegistrationAddress)(nil),           // 61: kacho.cloud.iori.v1.RegistrationAddress
-	(*VaultItemMetadata)(nil),             // 62: kacho.cloud.iori.v1.VaultItemMetadata
-	(*ListSecretsResponse)(nil),           // 63: kacho.cloud.iori.v1.ListSecretsResponse
-	(*ListConfigsResponse)(nil),           // 64: kacho.cloud.iori.v1.ListConfigsResponse
-	(*ReadSecretValueInput)(nil),          // 65: kacho.cloud.iori.v1.ReadSecretValueInput
-	(*ReadSecretValueResponse)(nil),       // 66: kacho.cloud.iori.v1.ReadSecretValueResponse
-	(*GetConfigResponse)(nil),             // 67: kacho.cloud.iori.v1.GetConfigResponse
-	(*UpdateVaultItemInput)(nil),          // 68: kacho.cloud.iori.v1.UpdateVaultItemInput
-	(*VaultItemMutationReceipt)(nil),      // 69: kacho.cloud.iori.v1.VaultItemMutationReceipt
-	(*VaultIntentCloseReceipt)(nil),       // 70: kacho.cloud.iori.v1.VaultIntentCloseReceipt
-	(*WorkloadRetirementObservation)(nil), // 71: kacho.cloud.iori.v1.WorkloadRetirementObservation
-	(*TrustedBuildBarrierActivation)(nil), // 72: kacho.cloud.iori.v1.TrustedBuildBarrierActivation
-	nil,                                   // 73: kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
-	nil,                                   // 74: kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
-	nil,                                   // 75: kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
-	(*timestamppb.Timestamp)(nil),         // 76: google.protobuf.Timestamp
+	(*ListAssignedProjectsResponse)(nil),  // 30: kacho.cloud.iori.v1.ListAssignedProjectsResponse
+	(*ListTargetsResponse)(nil),           // 31: kacho.cloud.iori.v1.ListTargetsResponse
+	(*FenceTarget)(nil),                   // 32: kacho.cloud.iori.v1.FenceTarget
+	(*RouteRetirement)(nil),               // 33: kacho.cloud.iori.v1.RouteRetirement
+	(*WorkloadRetirement)(nil),            // 34: kacho.cloud.iori.v1.WorkloadRetirement
+	(*ControllerTarget)(nil),              // 35: kacho.cloud.iori.v1.ControllerTarget
+	(*TrustedBuildState)(nil),             // 36: kacho.cloud.iori.v1.TrustedBuildState
+	(*TrustedBuildPolicyEpoch)(nil),       // 37: kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
+	(*TrustedBuildTransition)(nil),        // 38: kacho.cloud.iori.v1.TrustedBuildTransition
+	(*FenceProof)(nil),                    // 39: kacho.cloud.iori.v1.FenceProof
+	(*BarrierRequest)(nil),                // 40: kacho.cloud.iori.v1.BarrierRequest
+	(*BarrierReceipt)(nil),                // 41: kacho.cloud.iori.v1.BarrierReceipt
+	(*InstanceEvidence)(nil),              // 42: kacho.cloud.iori.v1.InstanceEvidence
+	(*RouteEvidence)(nil),                 // 43: kacho.cloud.iori.v1.RouteEvidence
+	(*DiagnosticBinding)(nil),             // 44: kacho.cloud.iori.v1.DiagnosticBinding
+	(*Diagnostic)(nil),                    // 45: kacho.cloud.iori.v1.Diagnostic
+	(*PreviousJobResult)(nil),             // 46: kacho.cloud.iori.v1.PreviousJobResult
+	(*RouteRetirementObservation)(nil),    // 47: kacho.cloud.iori.v1.RouteRetirementObservation
+	(*StatusReport)(nil),                  // 48: kacho.cloud.iori.v1.StatusReport
+	(*StatusReceipt)(nil),                 // 49: kacho.cloud.iori.v1.StatusReceipt
+	(*UserObservation)(nil),               // 50: kacho.cloud.iori.v1.UserObservation
+	(*RouteStatus)(nil),                   // 51: kacho.cloud.iori.v1.RouteStatus
+	(*ObservedImage)(nil),                 // 52: kacho.cloud.iori.v1.ObservedImage
+	(*ComponentStatus)(nil),               // 53: kacho.cloud.iori.v1.ComponentStatus
+	(*RouteServingObservation)(nil),       // 54: kacho.cloud.iori.v1.RouteServingObservation
+	(*RecordedFailure)(nil),               // 55: kacho.cloud.iori.v1.RecordedFailure
+	(*RevisionStatus)(nil),                // 56: kacho.cloud.iori.v1.RevisionStatus
+	(*AuditEvent)(nil),                    // 57: kacho.cloud.iori.v1.AuditEvent
+	(*ListAuditEventsResponse)(nil),       // 58: kacho.cloud.iori.v1.ListAuditEventsResponse
+	(*StringValues)(nil),                  // 59: kacho.cloud.iori.v1.StringValues
+	(*ComponentSpec)(nil),                 // 60: kacho.cloud.iori.v1.ComponentSpec
+	(*ComponentObservation)(nil),          // 61: kacho.cloud.iori.v1.ComponentObservation
+	(*RegistrationAddress)(nil),           // 62: kacho.cloud.iori.v1.RegistrationAddress
+	(*VaultItemMetadata)(nil),             // 63: kacho.cloud.iori.v1.VaultItemMetadata
+	(*ListSecretsResponse)(nil),           // 64: kacho.cloud.iori.v1.ListSecretsResponse
+	(*ListConfigsResponse)(nil),           // 65: kacho.cloud.iori.v1.ListConfigsResponse
+	(*ReadSecretValueInput)(nil),          // 66: kacho.cloud.iori.v1.ReadSecretValueInput
+	(*ReadSecretValueResponse)(nil),       // 67: kacho.cloud.iori.v1.ReadSecretValueResponse
+	(*GetConfigResponse)(nil),             // 68: kacho.cloud.iori.v1.GetConfigResponse
+	(*UpdateVaultItemInput)(nil),          // 69: kacho.cloud.iori.v1.UpdateVaultItemInput
+	(*VaultItemMutationReceipt)(nil),      // 70: kacho.cloud.iori.v1.VaultItemMutationReceipt
+	(*VaultIntentCloseReceipt)(nil),       // 71: kacho.cloud.iori.v1.VaultIntentCloseReceipt
+	(*WorkloadRetirementObservation)(nil), // 72: kacho.cloud.iori.v1.WorkloadRetirementObservation
+	(*TrustedBuildBarrierActivation)(nil), // 73: kacho.cloud.iori.v1.TrustedBuildBarrierActivation
+	nil,                                   // 74: kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
+	nil,                                   // 75: kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
+	nil,                                   // 76: kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
+	(*timestamppb.Timestamp)(nil),         // 77: google.protobuf.Timestamp
 }
 var file_kacho_cloud_iori_v1_resources_proto_depIdxs = []int32{
-	76,  // 0: kacho.cloud.iori.v1.Application.created_at:type_name -> google.protobuf.Timestamp
-	76,  // 1: kacho.cloud.iori.v1.Environment.created_at:type_name -> google.protobuf.Timestamp
+	77,  // 0: kacho.cloud.iori.v1.Application.created_at:type_name -> google.protobuf.Timestamp
+	77,  // 1: kacho.cloud.iori.v1.Environment.created_at:type_name -> google.protobuf.Timestamp
 	3,   // 2: kacho.cloud.iori.v1.EnvironmentView.environment:type_name -> kacho.cloud.iori.v1.Environment
 	24,  // 3: kacho.cloud.iori.v1.EnvironmentView.current:type_name -> kacho.cloud.iori.v1.SpecSnapshot
 	2,   // 4: kacho.cloud.iori.v1.ListApplicationsResponse.applications:type_name -> kacho.cloud.iori.v1.Application
 	3,   // 5: kacho.cloud.iori.v1.ListEnvironmentsResponse.environments:type_name -> kacho.cloud.iori.v1.Environment
-	76,  // 6: kacho.cloud.iori.v1.ApplicationReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	77,  // 6: kacho.cloud.iori.v1.ApplicationReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	0,   // 7: kacho.cloud.iori.v1.ApplicationReservationReceipt.application:type_name -> kacho.cloud.iori.v1.ApplicationAddress
 	1,   // 8: kacho.cloud.iori.v1.ApplicationReservationReceipt.initial_environment:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 9: kacho.cloud.iori.v1.EnvironmentReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	77,  // 9: kacho.cloud.iori.v1.EnvironmentReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	1,   // 10: kacho.cloud.iori.v1.EnvironmentReservationReceipt.environment:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 11: kacho.cloud.iori.v1.RegistrationReceipt.committed_at:type_name -> google.protobuf.Timestamp
-	61,  // 12: kacho.cloud.iori.v1.RegistrationReceipt.address:type_name -> kacho.cloud.iori.v1.RegistrationAddress
+	77,  // 11: kacho.cloud.iori.v1.RegistrationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	62,  // 12: kacho.cloud.iori.v1.RegistrationReceipt.address:type_name -> kacho.cloud.iori.v1.RegistrationAddress
 	14,  // 13: kacho.cloud.iori.v1.EnvBinding.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
-	59,  // 14: kacho.cloud.iori.v1.ApplicationSpec.components:type_name -> kacho.cloud.iori.v1.ComponentSpec
+	60,  // 14: kacho.cloud.iori.v1.ApplicationSpec.components:type_name -> kacho.cloud.iori.v1.ComponentSpec
 	16,  // 15: kacho.cloud.iori.v1.ApplicationSpec.database_requests:type_name -> kacho.cloud.iori.v1.DatabaseRequest
 	17,  // 16: kacho.cloud.iori.v1.ReplaceSpecInput.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
 	17,  // 17: kacho.cloud.iori.v1.ValidateSpecReply.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
 	1,   // 18: kacho.cloud.iori.v1.ReplaceSpecReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 19: kacho.cloud.iori.v1.ReplaceSpecReceipt.committed_at:type_name -> google.protobuf.Timestamp
-	76,  // 20: kacho.cloud.iori.v1.SpecRevisionSummary.created_at:type_name -> google.protobuf.Timestamp
+	77,  // 19: kacho.cloud.iori.v1.ReplaceSpecReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	77,  // 20: kacho.cloud.iori.v1.SpecRevisionSummary.created_at:type_name -> google.protobuf.Timestamp
 	21,  // 21: kacho.cloud.iori.v1.ListSpecRevisionsResponse.spec_revisions:type_name -> kacho.cloud.iori.v1.SpecRevisionSummary
-	76,  // 22: kacho.cloud.iori.v1.SpecSnapshot.created_at:type_name -> google.protobuf.Timestamp
+	77,  // 22: kacho.cloud.iori.v1.SpecSnapshot.created_at:type_name -> google.protobuf.Timestamp
 	17,  // 23: kacho.cloud.iori.v1.SpecSnapshot.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
 	23,  // 24: kacho.cloud.iori.v1.SpecSnapshot.component_fingerprints:type_name -> kacho.cloud.iori.v1.ComponentFingerprint
-	76,  // 25: kacho.cloud.iori.v1.AssignmentEntry.requested_at:type_name -> google.protobuf.Timestamp
-	76,  // 26: kacho.cloud.iori.v1.AssignmentEntry.activated_at:type_name -> google.protobuf.Timestamp
+	77,  // 25: kacho.cloud.iori.v1.AssignmentEntry.requested_at:type_name -> google.protobuf.Timestamp
+	77,  // 26: kacho.cloud.iori.v1.AssignmentEntry.activated_at:type_name -> google.protobuf.Timestamp
 	1,   // 27: kacho.cloud.iori.v1.AssignmentReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 28: kacho.cloud.iori.v1.AssignmentReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	77,  // 28: kacho.cloud.iori.v1.AssignmentReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	1,   // 29: kacho.cloud.iori.v1.AssignmentView.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
 	26,  // 30: kacho.cloud.iori.v1.AssignmentView.pending:type_name -> kacho.cloud.iori.v1.AssignmentEntry
 	26,  // 31: kacho.cloud.iori.v1.AssignmentView.active:type_name -> kacho.cloud.iori.v1.AssignmentEntry
@@ -6080,81 +6138,81 @@ var file_kacho_cloud_iori_v1_resources_proto_depIdxs = []int32{
 	29,  // 33: kacho.cloud.iori.v1.ListTargetsResponse.targets:type_name -> kacho.cloud.iori.v1.ControllerTargetSummary
 	14,  // 34: kacho.cloud.iori.v1.RouteRetirement.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
 	29,  // 35: kacho.cloud.iori.v1.ControllerTarget.target:type_name -> kacho.cloud.iori.v1.ControllerTargetSummary
-	32,  // 36: kacho.cloud.iori.v1.ControllerTarget.route_retirements:type_name -> kacho.cloud.iori.v1.RouteRetirement
-	31,  // 37: kacho.cloud.iori.v1.ControllerTarget.protected_targets:type_name -> kacho.cloud.iori.v1.FenceTarget
+	33,  // 36: kacho.cloud.iori.v1.ControllerTarget.route_retirements:type_name -> kacho.cloud.iori.v1.RouteRetirement
+	32,  // 37: kacho.cloud.iori.v1.ControllerTarget.protected_targets:type_name -> kacho.cloud.iori.v1.FenceTarget
 	24,  // 38: kacho.cloud.iori.v1.ControllerTarget.current:type_name -> kacho.cloud.iori.v1.SpecSnapshot
-	33,  // 39: kacho.cloud.iori.v1.ControllerTarget.workload_retirements:type_name -> kacho.cloud.iori.v1.WorkloadRetirement
-	35,  // 40: kacho.cloud.iori.v1.ControllerTarget.trusted_build_state:type_name -> kacho.cloud.iori.v1.TrustedBuildState
-	72,  // 41: kacho.cloud.iori.v1.ControllerTarget.active_trusted_build_barrier:type_name -> kacho.cloud.iori.v1.TrustedBuildBarrierActivation
-	37,  // 42: kacho.cloud.iori.v1.TrustedBuildState.transition:type_name -> kacho.cloud.iori.v1.TrustedBuildTransition
-	36,  // 43: kacho.cloud.iori.v1.TrustedBuildTransition.previous_policy:type_name -> kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
-	36,  // 44: kacho.cloud.iori.v1.TrustedBuildTransition.next_policy:type_name -> kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
-	31,  // 45: kacho.cloud.iori.v1.FenceProof.target:type_name -> kacho.cloud.iori.v1.FenceTarget
-	76,  // 46: kacho.cloud.iori.v1.BarrierRequest.observed_at:type_name -> google.protobuf.Timestamp
-	38,  // 47: kacho.cloud.iori.v1.BarrierRequest.proofs:type_name -> kacho.cloud.iori.v1.FenceProof
+	34,  // 39: kacho.cloud.iori.v1.ControllerTarget.workload_retirements:type_name -> kacho.cloud.iori.v1.WorkloadRetirement
+	36,  // 40: kacho.cloud.iori.v1.ControllerTarget.trusted_build_state:type_name -> kacho.cloud.iori.v1.TrustedBuildState
+	73,  // 41: kacho.cloud.iori.v1.ControllerTarget.active_trusted_build_barrier:type_name -> kacho.cloud.iori.v1.TrustedBuildBarrierActivation
+	38,  // 42: kacho.cloud.iori.v1.TrustedBuildState.transition:type_name -> kacho.cloud.iori.v1.TrustedBuildTransition
+	37,  // 43: kacho.cloud.iori.v1.TrustedBuildTransition.previous_policy:type_name -> kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
+	37,  // 44: kacho.cloud.iori.v1.TrustedBuildTransition.next_policy:type_name -> kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
+	32,  // 45: kacho.cloud.iori.v1.FenceProof.target:type_name -> kacho.cloud.iori.v1.FenceTarget
+	77,  // 46: kacho.cloud.iori.v1.BarrierRequest.observed_at:type_name -> google.protobuf.Timestamp
+	39,  // 47: kacho.cloud.iori.v1.BarrierRequest.proofs:type_name -> kacho.cloud.iori.v1.FenceProof
 	1,   // 48: kacho.cloud.iori.v1.BarrierReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 49: kacho.cloud.iori.v1.BarrierReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	77,  // 49: kacho.cloud.iori.v1.BarrierReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	14,  // 50: kacho.cloud.iori.v1.RouteEvidence.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
-	41,  // 51: kacho.cloud.iori.v1.RouteEvidence.active_destinations:type_name -> kacho.cloud.iori.v1.InstanceEvidence
-	43,  // 52: kacho.cloud.iori.v1.Diagnostic.binding:type_name -> kacho.cloud.iori.v1.DiagnosticBinding
-	76,  // 53: kacho.cloud.iori.v1.PreviousJobResult.completed_at:type_name -> google.protobuf.Timestamp
+	42,  // 51: kacho.cloud.iori.v1.RouteEvidence.active_destinations:type_name -> kacho.cloud.iori.v1.InstanceEvidence
+	44,  // 52: kacho.cloud.iori.v1.Diagnostic.binding:type_name -> kacho.cloud.iori.v1.DiagnosticBinding
+	77,  // 53: kacho.cloud.iori.v1.PreviousJobResult.completed_at:type_name -> google.protobuf.Timestamp
 	14,  // 54: kacho.cloud.iori.v1.RouteRetirementObservation.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
-	76,  // 55: kacho.cloud.iori.v1.StatusReport.observed_at:type_name -> google.protobuf.Timestamp
-	60,  // 56: kacho.cloud.iori.v1.StatusReport.components:type_name -> kacho.cloud.iori.v1.ComponentObservation
-	44,  // 57: kacho.cloud.iori.v1.StatusReport.diagnostics:type_name -> kacho.cloud.iori.v1.Diagnostic
-	46,  // 58: kacho.cloud.iori.v1.StatusReport.route_retirements:type_name -> kacho.cloud.iori.v1.RouteRetirementObservation
-	71,  // 59: kacho.cloud.iori.v1.StatusReport.workload_retirements:type_name -> kacho.cloud.iori.v1.WorkloadRetirementObservation
+	77,  // 55: kacho.cloud.iori.v1.StatusReport.observed_at:type_name -> google.protobuf.Timestamp
+	61,  // 56: kacho.cloud.iori.v1.StatusReport.components:type_name -> kacho.cloud.iori.v1.ComponentObservation
+	45,  // 57: kacho.cloud.iori.v1.StatusReport.diagnostics:type_name -> kacho.cloud.iori.v1.Diagnostic
+	47,  // 58: kacho.cloud.iori.v1.StatusReport.route_retirements:type_name -> kacho.cloud.iori.v1.RouteRetirementObservation
+	72,  // 59: kacho.cloud.iori.v1.StatusReport.workload_retirements:type_name -> kacho.cloud.iori.v1.WorkloadRetirementObservation
 	1,   // 60: kacho.cloud.iori.v1.StatusReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 61: kacho.cloud.iori.v1.StatusReceipt.committed_at:type_name -> google.protobuf.Timestamp
-	76,  // 62: kacho.cloud.iori.v1.UserObservation.observed_at:type_name -> google.protobuf.Timestamp
-	76,  // 63: kacho.cloud.iori.v1.UserObservation.received_at:type_name -> google.protobuf.Timestamp
-	52,  // 64: kacho.cloud.iori.v1.UserObservation.components:type_name -> kacho.cloud.iori.v1.ComponentStatus
-	51,  // 65: kacho.cloud.iori.v1.ComponentStatus.observed_images:type_name -> kacho.cloud.iori.v1.ObservedImage
-	50,  // 66: kacho.cloud.iori.v1.ComponentStatus.route:type_name -> kacho.cloud.iori.v1.RouteStatus
-	76,  // 67: kacho.cloud.iori.v1.ComponentStatus.job_completed_at:type_name -> google.protobuf.Timestamp
+	77,  // 61: kacho.cloud.iori.v1.StatusReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	77,  // 62: kacho.cloud.iori.v1.UserObservation.observed_at:type_name -> google.protobuf.Timestamp
+	77,  // 63: kacho.cloud.iori.v1.UserObservation.received_at:type_name -> google.protobuf.Timestamp
+	53,  // 64: kacho.cloud.iori.v1.UserObservation.components:type_name -> kacho.cloud.iori.v1.ComponentStatus
+	52,  // 65: kacho.cloud.iori.v1.ComponentStatus.observed_images:type_name -> kacho.cloud.iori.v1.ObservedImage
+	51,  // 66: kacho.cloud.iori.v1.ComponentStatus.route:type_name -> kacho.cloud.iori.v1.RouteStatus
+	77,  // 67: kacho.cloud.iori.v1.ComponentStatus.job_completed_at:type_name -> google.protobuf.Timestamp
 	14,  // 68: kacho.cloud.iori.v1.RouteServingObservation.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
-	76,  // 69: kacho.cloud.iori.v1.RouteServingObservation.observed_at:type_name -> google.protobuf.Timestamp
-	76,  // 70: kacho.cloud.iori.v1.RouteServingObservation.received_at:type_name -> google.protobuf.Timestamp
-	76,  // 71: kacho.cloud.iori.v1.RecordedFailure.observed_at:type_name -> google.protobuf.Timestamp
+	77,  // 69: kacho.cloud.iori.v1.RouteServingObservation.observed_at:type_name -> google.protobuf.Timestamp
+	77,  // 70: kacho.cloud.iori.v1.RouteServingObservation.received_at:type_name -> google.protobuf.Timestamp
+	77,  // 71: kacho.cloud.iori.v1.RecordedFailure.observed_at:type_name -> google.protobuf.Timestamp
 	1,   // 72: kacho.cloud.iori.v1.RevisionStatus.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 73: kacho.cloud.iori.v1.RevisionStatus.evaluated_at:type_name -> google.protobuf.Timestamp
-	44,  // 74: kacho.cloud.iori.v1.RevisionStatus.diagnostics:type_name -> kacho.cloud.iori.v1.Diagnostic
-	54,  // 75: kacho.cloud.iori.v1.RevisionStatus.recorded_outcome:type_name -> kacho.cloud.iori.v1.RecordedFailure
-	76,  // 76: kacho.cloud.iori.v1.RevisionStatus.assignment_requested_at:type_name -> google.protobuf.Timestamp
-	76,  // 77: kacho.cloud.iori.v1.RevisionStatus.first_observation_started_at:type_name -> google.protobuf.Timestamp
-	76,  // 78: kacho.cloud.iori.v1.RevisionStatus.first_observation_due_at:type_name -> google.protobuf.Timestamp
-	76,  // 79: kacho.cloud.iori.v1.RevisionStatus.fresh_until:type_name -> google.protobuf.Timestamp
-	49,  // 80: kacho.cloud.iori.v1.RevisionStatus.last_observation:type_name -> kacho.cloud.iori.v1.UserObservation
-	49,  // 81: kacho.cloud.iori.v1.RevisionStatus.contradicting_observation:type_name -> kacho.cloud.iori.v1.UserObservation
-	53,  // 82: kacho.cloud.iori.v1.RevisionStatus.latest_serving_observations:type_name -> kacho.cloud.iori.v1.RouteServingObservation
-	49,  // 83: kacho.cloud.iori.v1.RevisionStatus.last_verified:type_name -> kacho.cloud.iori.v1.UserObservation
-	76,  // 84: kacho.cloud.iori.v1.AuditEvent.event_at:type_name -> google.protobuf.Timestamp
+	77,  // 73: kacho.cloud.iori.v1.RevisionStatus.evaluated_at:type_name -> google.protobuf.Timestamp
+	45,  // 74: kacho.cloud.iori.v1.RevisionStatus.diagnostics:type_name -> kacho.cloud.iori.v1.Diagnostic
+	55,  // 75: kacho.cloud.iori.v1.RevisionStatus.recorded_outcome:type_name -> kacho.cloud.iori.v1.RecordedFailure
+	77,  // 76: kacho.cloud.iori.v1.RevisionStatus.assignment_requested_at:type_name -> google.protobuf.Timestamp
+	77,  // 77: kacho.cloud.iori.v1.RevisionStatus.first_observation_started_at:type_name -> google.protobuf.Timestamp
+	77,  // 78: kacho.cloud.iori.v1.RevisionStatus.first_observation_due_at:type_name -> google.protobuf.Timestamp
+	77,  // 79: kacho.cloud.iori.v1.RevisionStatus.fresh_until:type_name -> google.protobuf.Timestamp
+	50,  // 80: kacho.cloud.iori.v1.RevisionStatus.last_observation:type_name -> kacho.cloud.iori.v1.UserObservation
+	50,  // 81: kacho.cloud.iori.v1.RevisionStatus.contradicting_observation:type_name -> kacho.cloud.iori.v1.UserObservation
+	54,  // 82: kacho.cloud.iori.v1.RevisionStatus.latest_serving_observations:type_name -> kacho.cloud.iori.v1.RouteServingObservation
+	50,  // 83: kacho.cloud.iori.v1.RevisionStatus.last_verified:type_name -> kacho.cloud.iori.v1.UserObservation
+	77,  // 84: kacho.cloud.iori.v1.AuditEvent.event_at:type_name -> google.protobuf.Timestamp
 	1,   // 85: kacho.cloud.iori.v1.AuditEvent.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	56,  // 86: kacho.cloud.iori.v1.ListAuditEventsResponse.audit_events:type_name -> kacho.cloud.iori.v1.AuditEvent
-	58,  // 87: kacho.cloud.iori.v1.ComponentSpec.command:type_name -> kacho.cloud.iori.v1.StringValues
-	58,  // 88: kacho.cloud.iori.v1.ComponentSpec.args:type_name -> kacho.cloud.iori.v1.StringValues
+	57,  // 86: kacho.cloud.iori.v1.ListAuditEventsResponse.audit_events:type_name -> kacho.cloud.iori.v1.AuditEvent
+	59,  // 87: kacho.cloud.iori.v1.ComponentSpec.command:type_name -> kacho.cloud.iori.v1.StringValues
+	59,  // 88: kacho.cloud.iori.v1.ComponentSpec.args:type_name -> kacho.cloud.iori.v1.StringValues
 	15,  // 89: kacho.cloud.iori.v1.ComponentSpec.bindings:type_name -> kacho.cloud.iori.v1.EnvBinding
 	13,  // 90: kacho.cloud.iori.v1.ComponentSpec.readiness_probe:type_name -> kacho.cloud.iori.v1.Probe
 	14,  // 91: kacho.cloud.iori.v1.ComponentSpec.route:type_name -> kacho.cloud.iori.v1.ExternalRef
-	41,  // 92: kacho.cloud.iori.v1.ComponentObservation.ready_instances:type_name -> kacho.cloud.iori.v1.InstanceEvidence
-	42,  // 93: kacho.cloud.iori.v1.ComponentObservation.route:type_name -> kacho.cloud.iori.v1.RouteEvidence
-	76,  // 94: kacho.cloud.iori.v1.ComponentObservation.completed_at:type_name -> google.protobuf.Timestamp
-	45,  // 95: kacho.cloud.iori.v1.ComponentObservation.previous_result:type_name -> kacho.cloud.iori.v1.PreviousJobResult
+	42,  // 92: kacho.cloud.iori.v1.ComponentObservation.ready_instances:type_name -> kacho.cloud.iori.v1.InstanceEvidence
+	43,  // 93: kacho.cloud.iori.v1.ComponentObservation.route:type_name -> kacho.cloud.iori.v1.RouteEvidence
+	77,  // 94: kacho.cloud.iori.v1.ComponentObservation.completed_at:type_name -> google.protobuf.Timestamp
+	46,  // 95: kacho.cloud.iori.v1.ComponentObservation.previous_result:type_name -> kacho.cloud.iori.v1.PreviousJobResult
 	1,   // 96: kacho.cloud.iori.v1.VaultItemMetadata.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 97: kacho.cloud.iori.v1.VaultItemMetadata.created_at:type_name -> google.protobuf.Timestamp
-	76,  // 98: kacho.cloud.iori.v1.VaultItemMetadata.updated_at:type_name -> google.protobuf.Timestamp
-	76,  // 99: kacho.cloud.iori.v1.VaultItemMetadata.deleted_at:type_name -> google.protobuf.Timestamp
-	62,  // 100: kacho.cloud.iori.v1.ListSecretsResponse.secrets:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	62,  // 101: kacho.cloud.iori.v1.ListConfigsResponse.configs:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	62,  // 102: kacho.cloud.iori.v1.ReadSecretValueResponse.secret:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	73,  // 103: kacho.cloud.iori.v1.ReadSecretValueResponse.values:type_name -> kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
-	62,  // 104: kacho.cloud.iori.v1.GetConfigResponse.config:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	74,  // 105: kacho.cloud.iori.v1.GetConfigResponse.values:type_name -> kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
-	75,  // 106: kacho.cloud.iori.v1.UpdateVaultItemInput.values:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
-	62,  // 107: kacho.cloud.iori.v1.VaultItemMutationReceipt.item:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	76,  // 108: kacho.cloud.iori.v1.VaultItemMutationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	77,  // 97: kacho.cloud.iori.v1.VaultItemMetadata.created_at:type_name -> google.protobuf.Timestamp
+	77,  // 98: kacho.cloud.iori.v1.VaultItemMetadata.updated_at:type_name -> google.protobuf.Timestamp
+	77,  // 99: kacho.cloud.iori.v1.VaultItemMetadata.deleted_at:type_name -> google.protobuf.Timestamp
+	63,  // 100: kacho.cloud.iori.v1.ListSecretsResponse.secrets:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
+	63,  // 101: kacho.cloud.iori.v1.ListConfigsResponse.configs:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
+	63,  // 102: kacho.cloud.iori.v1.ReadSecretValueResponse.secret:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
+	74,  // 103: kacho.cloud.iori.v1.ReadSecretValueResponse.values:type_name -> kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
+	63,  // 104: kacho.cloud.iori.v1.GetConfigResponse.config:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
+	75,  // 105: kacho.cloud.iori.v1.GetConfigResponse.values:type_name -> kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
+	76,  // 106: kacho.cloud.iori.v1.UpdateVaultItemInput.values:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
+	63,  // 107: kacho.cloud.iori.v1.VaultItemMutationReceipt.item:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
+	77,  // 108: kacho.cloud.iori.v1.VaultItemMutationReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	1,   // 109: kacho.cloud.iori.v1.VaultIntentCloseReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	76,  // 110: kacho.cloud.iori.v1.TrustedBuildBarrierActivation.expires_at:type_name -> google.protobuf.Timestamp
+	77,  // 110: kacho.cloud.iori.v1.TrustedBuildBarrierActivation.expires_at:type_name -> google.protobuf.Timestamp
 	111, // [111:111] is the sub-list for method output_type
 	111, // [111:111] is the sub-list for method input_type
 	111, // [111:111] is the sub-list for extension type_name
@@ -6179,28 +6237,29 @@ func file_kacho_cloud_iori_v1_resources_proto_init() {
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[28].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[29].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[30].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[35].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[39].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[42].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[44].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[46].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[52].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[31].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[36].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[40].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[43].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[45].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[47].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[53].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[55].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[54].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[56].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[57].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[59].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[58].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[60].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[61].OneofWrappers = []any{}
-	file_kacho_cloud_iori_v1_resources_proto_msgTypes[63].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[62].OneofWrappers = []any{}
 	file_kacho_cloud_iori_v1_resources_proto_msgTypes[64].OneofWrappers = []any{}
+	file_kacho_cloud_iori_v1_resources_proto_msgTypes[65].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kacho_cloud_iori_v1_resources_proto_rawDesc), len(file_kacho_cloud_iori_v1_resources_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   76,
+			NumMessages:   77,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

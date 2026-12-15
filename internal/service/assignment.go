@@ -37,6 +37,7 @@ type AssignmentRepository interface {
 	FindAssignmentReceipt(context.Context, store.Address, string, string, string) (*store.Receipt, error)
 	RequestAssignment(context.Context, store.AssignmentRequest) (*store.Receipt, error)
 	ListControllerTargets(context.Context, store.Address, string) ([]store.AssignmentState, error)
+	ListAssignedControllerProjects(ctx context.Context, account, subject, after string, limit int) ([]string, error)
 }
 
 // AssignmentPlanAuthority attests the exact controller's eligibility and the

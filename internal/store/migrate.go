@@ -86,6 +86,9 @@ var vaultProjectionProjectIndexSQL string
 //go:embed migrations/20261215020000_cli_login_sessions.sql
 var cliLoginSessionsSQL string
 
+//go:embed migrations/20261215030000_controller_project_discovery.sql
+var controllerProjectDiscoverySQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -125,6 +128,7 @@ var migrations = []migration{
 	{20261211010000, databaseRequestsSQL},
 	{20261215010000, vaultProjectionProjectIndexSQL},
 	{20261215020000, cliLoginSessionsSQL},
+	{20261215030000, controllerProjectDiscoverySQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

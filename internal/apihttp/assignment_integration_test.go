@@ -314,6 +314,13 @@ func TestW4Assignments(t *testing.T) {
 			t.Fatalf("wanted gRPC %s, got %v", want, err)
 		}
 	}
+	checkProjects := func(client ioriv1.InternalControllerServiceClient, bearer string, want ...string) {
+		t.Helper()
+		response, err := client.ListAssignedProjects(actor(bearer), &ioriv1.ListAssignedProjectsRequest{})
+		if err != nil || !slices.Equal(response.GetProjectIds(), want) || response.GetNextPageToken() != "" {
+			t.Fatalf("controller %s project discovery: got %v (%v), want %v", bearer, response, err, want)
+		}
+	}
 	readAssignment := func() *ioriv1.AssignmentView {
 		t.Helper()
 		view := new(ioriv1.AssignmentView)
@@ -338,6 +345,9 @@ func TestW4Assignments(t *testing.T) {
 	if empty := readAssignment(); empty.GetState() != "not_requested" || empty.LastGeneration == nil || empty.GetLastGeneration() != 0 || empty.Pending != nil || empty.Active != nil {
 		t.Fatalf("wrong empty assignment projection: %v", empty)
 	}
+	checkProjects(a, controllerA)
+	_, err = a.ListAssignedProjects(actor(publicControllerBearer), &ioriv1.ListAssignedProjectsRequest{})
+	checkCode(codes.Unauthenticated, err)
 	_, err = a.GetTarget(actor(controllerA), desired)
 	checkCode(codes.NotFound, err)
 	for _, bad := range []string{`"0"`, `{"controllerSubjectId":"controller-a","expectedGeneration":0}`, `{"controllerSubjectId":"controller-a","expectedGeneration":"00"}`} {
@@ -524,6 +534,8 @@ func TestW4Assignments(t *testing.T) {
 	newOperation(race[0], 1)
 	race[1].fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
 
+	checkProjects(a, controllerA, fixtureProject)
+	checkProjects(b, controllerB)
 	page, err := a.ListTargets(actor(controllerA), &ioriv1.ListTargetsRequest{ProjectId: fixtureProject, PageSize: proto.Int32(1)})
 	if err != nil || len(page.GetTargets()) != 1 || page.GetNextPageToken() == "" {
 		t.Fatalf("first controller page: %v, %v", page, err)
@@ -536,7 +548,10 @@ func TestW4Assignments(t *testing.T) {
 	}
 	_, err = b.ListTargets(actor(controllerB), next)
 	checkCode(codes.InvalidArgument, err)
+	_, err = a.ListAssignedProjects(actor(controllerA), &ioriv1.ListAssignedProjectsRequest{PageToken: page.NextPageToken})
+	checkCode(codes.InvalidArgument, err)
 	authorities.denyProject.Store(true)
+	checkProjects(a, controllerA)
 	_, err = a.ListTargets(actor(controllerA), project)
 	checkCode(codes.NotFound, err)
 	deniedTarget, err := a.GetTarget(actor(controllerA), desired)

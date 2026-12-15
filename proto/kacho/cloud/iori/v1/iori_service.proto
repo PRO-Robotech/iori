@@ -196,6 +196,14 @@ service EnvironmentService {
 // Закрытый gRPC-профиль с mTLS, удостоверением Kaname и проверкой назначения.
 // Эти методы не регистрируются в HTTP-шлюзе, включая unbound methods.
 service InternalControllerService {
+  // Канонические Project с актуальными назначениями этого субъекта в его Account.
+  // Каждая запись требует свежего v_get на Project.
+  rpc ListAssignedProjects(ListAssignedProjectsRequest) returns (ListAssignedProjectsResponse) {
+    option (corelib.authz.v1.permission) = "iori.controller_targets.list_assigned_projects";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
   // V19 · v_get на нативном Project. Для каждой цели нужны точное readControllerTarget
   // на Environment и собственное актуальное назначение.
   rpc ListTargets(ListTargetsRequest) returns (ListTargetsResponse) {
@@ -474,6 +482,11 @@ message GetControllerAssignmentRequest {
 message AssignControllerRequest {
   string environment_id = 1;
   AssignmentInput input = 2;
+}
+
+message ListAssignedProjectsRequest {
+  optional int32 page_size = 1;
+  optional string page_token = 2;
 }
 
 message ListTargetsRequest {

@@ -64,7 +64,8 @@ func (a Access) permits(method string) bool {
 		return method == ioriv1.InternalControllerService_GetTarget_FullMethodName
 	case ReadAssignedTargets:
 		return method == ioriv1.InternalControllerService_GetTarget_FullMethodName ||
-			method == ioriv1.InternalControllerService_ListTargets_FullMethodName
+			method == ioriv1.InternalControllerService_ListTargets_FullMethodName ||
+			method == ioriv1.InternalControllerService_ListAssignedProjects_FullMethodName
 	case WriteReports:
 		return method == ioriv1.InternalControllerService_ReportAssignmentBarrier_FullMethodName ||
 			method == ioriv1.InternalControllerService_ReportStatus_FullMethodName

@@ -222,6 +222,12 @@ message ControllerTargetSummary {
   optional int64 revision = 4;
 }
 
+message ListAssignedProjectsResponse {
+  repeated string project_ids = 1;
+  // A page with no visible Project may still have a continuation.
+  optional string next_page_token = 2;
+}
+
 message ListTargetsResponse {
   repeated ControllerTargetSummary targets = 1;
   optional string next_page_token = 2;

@@ -2,7 +2,7 @@ openapi: 3.1.1
 info:
   title: Iori Public API
   version: 1.0.0
-  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам и отдельные HTTP-запросы метрик и журналов ingress. Четыре внутренних RPC и общий OperationService
+  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам и отдельные HTTP-запросы метрик и журналов ingress. Пять внутренних RPC и общий OperationService
     перечислены отдельно. Приложения принадлежат нативным Project Kaname. Каждый вызов Vault для секрета или конфигурации
     использует краткоживущее полномочие проверенного инициатора на точное действие, объект и версию.
 servers:
@@ -10,6 +10,19 @@ servers:
 security:
 - KanameBearer: []
 x-private-grpc:
+- operationId: InternalControllerService_ListAssignedProjects
+  summary: Найти Project с текущими назначениями контроллера
+  x-proto-rpc: kacho.cloud.iori.v1.InternalControllerService/ListAssignedProjects
+  x-kaname-action: v_get
+  x-kaname-permission: iori.controller_targets.list_assigned_projects
+  x-authz-lane: scope_filtered
+  description: Account и субъект берутся из проверенного удостоверения контроллера. Каждый Project требует свежего v_get и канонического совпадения Account. Пустая страница может содержать непрозрачное продолжение.
+  x-user-journey:
+  - F08
+  x-acceptance-case: V34
+  request: kacho.cloud.iori.v1.ListAssignedProjectsRequest
+  response: kacho.cloud.iori.v1.ListAssignedProjectsResponse
+  metadata: []
 - operationId: InternalControllerService_ListTargets
   summary: Прочитать список собственных назначений контроллера
   x-proto-rpc: kacho.cloud.iori.v1.InternalControllerService/ListTargets

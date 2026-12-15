@@ -235,6 +235,28 @@ func readAssignmentState(ctx context.Context, tx pgx.Tx, address Address) (Assig
 	return state, err
 }
 
+// ListAssignedControllerProjects reads only the candidate IDs for the supplied
+// Account and controller. The caller must obtain fresh permission for each ID.
+func (s *Store) ListAssignedControllerProjects(ctx context.Context, account, subject, after string, limit int) ([]string, error) {
+	var projects []string
+	err := s.protected(ctx, Address{AccountID: account}, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		rows, err := tx.Query(ctx, `SELECT project_id FROM iori.controller_assigned_projects($1, $2, $3)
+			ORDER BY project_id COLLATE pg_catalog."C"`, subject, after, limit)
+		if err != nil {
+			return false, fmt.Errorf("query controller projects: %w", err)
+		}
+		projects, err = pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return false, fmt.Errorf("read controller projects: %w", err)
+		}
+		return true, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return projects, nil
+}
+
 // ListControllerTargets returns current targets in canonical environment-ID order.
 // The latest assignment is complete. Current includes only the revision for list summaries.
 func (s *Store) ListControllerTargets(ctx context.Context, project Address, subject string) ([]AssignmentState, error) {

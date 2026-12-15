@@ -210,6 +210,30 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 		checkCount(t, project, "controller-b", 2)
 	})
 
+	t.Run("project_discovery_uses_latest_assignment_account_and_subject", func(t *testing.T) {
+		for _, tc := range []struct {
+			account, subject, after string
+			limit                   int
+			want                    []string
+		}{
+			{project.AccountID, "controller-a", "", 2, []string{project.ProjectID}},
+			{other.AccountID, "controller-a", "", 2, []string{other.ProjectID}},
+			{other.AccountID, "controller-b", "", 2, nil},
+			{project.AccountID, "controller-b", "", 1, []string{project.ProjectID}},
+			{project.AccountID, "controller-b", project.ProjectID, 1, []string{legacy.ProjectID}},
+			{project.AccountID, "controller-b", legacy.ProjectID, 1, nil},
+			{"unknown-account", "controller-a", "", 2, nil},
+		} {
+			got, err := repo.ListAssignedControllerProjects(t.Context(), tc.account, tc.subject, tc.after, tc.limit)
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Fatalf("projects for %s/%s after %q: got %v (%v), want %v", tc.account, tc.subject, tc.after, got, err, tc.want)
+			}
+		}
+		assertReservationCount(t, runtime, 0, `SELECT count(*) FROM iori.controller_assigned_projects('controller-a', '', 10)`)
+		_, err := runtime.Exec(t.Context(), `SELECT project_id FROM iori.controller_target_counts`)
+		assertReservationSQLState(t, err, "42501")
+	})
+
 	t.Run("runtime_has_no_unscoped_or_unreceipted_mutation", func(t *testing.T) {
 		_, err := runtime.Exec(t.Context(), `UPDATE iori.assignment_heads SET active_generation = latest_generation`)
 		assertReservationSQLState(t, err, "42501")

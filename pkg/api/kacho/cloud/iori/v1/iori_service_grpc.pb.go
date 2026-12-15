@@ -756,6 +756,7 @@ var EnvironmentService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
+	InternalControllerService_ListAssignedProjects_FullMethodName    = "/kacho.cloud.iori.v1.InternalControllerService/ListAssignedProjects"
 	InternalControllerService_ListTargets_FullMethodName             = "/kacho.cloud.iori.v1.InternalControllerService/ListTargets"
 	InternalControllerService_GetTarget_FullMethodName               = "/kacho.cloud.iori.v1.InternalControllerService/GetTarget"
 	InternalControllerService_ReportAssignmentBarrier_FullMethodName = "/kacho.cloud.iori.v1.InternalControllerService/ReportAssignmentBarrier"
@@ -766,6 +767,7 @@ const (
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type InternalControllerServiceClient interface {
+	ListAssignedProjects(ctx context.Context, in *ListAssignedProjectsRequest, opts ...grpc.CallOption) (*ListAssignedProjectsResponse, error)
 	ListTargets(ctx context.Context, in *ListTargetsRequest, opts ...grpc.CallOption) (*ListTargetsResponse, error)
 	GetTarget(ctx context.Context, in *GetTargetRequest, opts ...grpc.CallOption) (*ControllerTarget, error)
 	ReportAssignmentBarrier(ctx context.Context, in *ReportAssignmentBarrierRequest, opts ...grpc.CallOption) (*operation.Operation, error)
@@ -778,6 +780,16 @@ type internalControllerServiceClient struct {
 
 func NewInternalControllerServiceClient(cc grpc.ClientConnInterface) InternalControllerServiceClient {
 	return &internalControllerServiceClient{cc}
+}
+
+func (c *internalControllerServiceClient) ListAssignedProjects(ctx context.Context, in *ListAssignedProjectsRequest, opts ...grpc.CallOption) (*ListAssignedProjectsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListAssignedProjectsResponse)
+	err := c.cc.Invoke(ctx, InternalControllerService_ListAssignedProjects_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (c *internalControllerServiceClient) ListTargets(ctx context.Context, in *ListTargetsRequest, opts ...grpc.CallOption) (*ListTargetsResponse, error) {
@@ -824,6 +836,7 @@ func (c *internalControllerServiceClient) ReportStatus(ctx context.Context, in *
 // All implementations must embed UnimplementedInternalControllerServiceServer
 // for forward compatibility.
 type InternalControllerServiceServer interface {
+	ListAssignedProjects(context.Context, *ListAssignedProjectsRequest) (*ListAssignedProjectsResponse, error)
 	ListTargets(context.Context, *ListTargetsRequest) (*ListTargetsResponse, error)
 	GetTarget(context.Context, *GetTargetRequest) (*ControllerTarget, error)
 	ReportAssignmentBarrier(context.Context, *ReportAssignmentBarrierRequest) (*operation.Operation, error)
@@ -838,6 +851,9 @@ type InternalControllerServiceServer interface {
 // pointer dereference when methods are called.
 type UnimplementedInternalControllerServiceServer struct{}
 
+func (UnimplementedInternalControllerServiceServer) ListAssignedProjects(context.Context, *ListAssignedProjectsRequest) (*ListAssignedProjectsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListAssignedProjects not implemented")
+}
 func (UnimplementedInternalControllerServiceServer) ListTargets(context.Context, *ListTargetsRequest) (*ListTargetsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListTargets not implemented")
 }
@@ -870,6 +886,24 @@ func RegisterInternalControllerServiceServer(s grpc.ServiceRegistrar, srv Intern
 		t.testEmbeddedByValue()
 	}
 	s.RegisterService(&InternalControllerService_ServiceDesc, srv)
+}
+
+func _InternalControllerService_ListAssignedProjects_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListAssignedProjectsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(InternalControllerServiceServer).ListAssignedProjects(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: InternalControllerService_ListAssignedProjects_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(InternalControllerServiceServer).ListAssignedProjects(ctx, req.(*ListAssignedProjectsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
 }
 
 func _InternalControllerService_ListTargets_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
@@ -951,6 +985,10 @@ var InternalControllerService_ServiceDesc = grpc.ServiceDesc{
 	ServiceName: "kacho.cloud.iori.v1.InternalControllerService",
 	HandlerType: (*InternalControllerServiceServer)(nil),
 	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "ListAssignedProjects",
+			Handler:    _InternalControllerService_ListAssignedProjects_Handler,
+		},
 		{
 			MethodName: "ListTargets",
 			Handler:    _InternalControllerService_ListTargets_Handler,
