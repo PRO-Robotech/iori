@@ -19,11 +19,10 @@ import (
 // ControllerProfile binds one verified TLS identity to a Kaname service account
 // and its client. It does not grant access to an Environment.
 type ControllerProfile struct {
-	PeerURI                  string `json:"peerUri"`
-	SubjectID                string `json:"subjectId"`
-	ClientID                 string `json:"clientId"`
-	AccountID                string `json:"accountId"`
-	DiscoverAssignedProjects bool   `json:"discoverAssignedProjects,omitempty"`
+	PeerURI   string `json:"peerUri"`
+	SubjectID string `json:"subjectId"`
+	ClientID  string `json:"clientId"`
+	AccountID string `json:"accountId"`
 }
 
 // Valid reports whether the profile contains a usable exact URI and a complete
@@ -47,9 +46,11 @@ type ControllerProfileReader interface {
 	ReadControllerProfile(context.Context, string) (ControllerProfile, bool, error)
 }
 
-// ControllerAudiences identifies the installation's public and private token audiences.
+// ControllerAudiences identifies the token audiences and the mTLS peers
+// explicitly permitted to discover assigned Projects.
 type ControllerAudiences struct {
 	Public, Private string
+	DiscoveryPeers  []string
 }
 
 type controllerAuthenticator interface {
@@ -60,6 +61,7 @@ type controllerAuthenticator interface {
 type boundControllerVerifier struct {
 	credentials controllerAuthenticator
 	profiles    ControllerProfileReader
+	discovery   map[string]bool
 }
 
 // NewBoundControllerVerifier combines a private-audience Kaname authenticator
@@ -75,7 +77,15 @@ func NewBoundControllerVerifier(credentials controllerAuthenticator, profiles Co
 	if credentials.Audience() != audiences.Private {
 		return nil, errors.New("controller authenticator must use the configured private audience")
 	}
-	return &boundControllerVerifier{credentials: credentials, profiles: profiles}, nil
+	discovery := make(map[string]bool, len(audiences.DiscoveryPeers))
+	for _, peer := range audiences.DiscoveryPeers {
+		uri, err := url.Parse(peer)
+		if err != nil || !validControllerURI(uri) || uri.String() != peer || len(peer) > maxControllerPeerSize || discovery[peer] {
+			return nil, errors.New("controller discovery requires unique exact mTLS peer URIs")
+		}
+		discovery[peer] = true
+	}
+	return &boundControllerVerifier{credentials: credentials, profiles: profiles, discovery: discovery}, nil
 }
 
 const maxControllerPeerSize = 2048
@@ -108,7 +118,7 @@ func (v *boundControllerVerifier) verifyController(ctx context.Context, leaf *x5
 	if actor.SubjectID != profile.SubjectID || actor.ClientID != profile.ClientID || actor.AccountID != profile.AccountID || !actor.ExpiresAt.After(time.Now()) {
 		return access.Actor{}, access.ErrUnauthenticated
 	}
-	if discovery && !profile.DiscoverAssignedProjects {
+	if discovery && !v.discovery[profile.PeerURI] {
 		return access.Actor{}, errControllerDiscoveryRefused
 	}
 	return actor, nil

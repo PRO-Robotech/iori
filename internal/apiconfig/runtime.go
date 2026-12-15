@@ -23,6 +23,7 @@ import (
 
 type RuntimeConfig struct {
 	EmptyControllerCatalog    bool                              `json:"emptyControllerCatalog,omitempty"`
+	ControllerDiscoveryPeers  []string                          `json:"controllerDiscoveryPeers,omitempty"`
 	ControllerProfilesFile    string                            `json:"controllerProfilesFile"`
 	ControllerEnrollmentFiles []string                          `json:"controllerEnrollmentFiles,omitempty"`
 	KanameIssuer              string                            `json:"kanameIssuer"`
@@ -216,10 +217,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		return apiruntime.Config{}, errors.New("runtime requires one Kaname issuer and distinct public and controller admissions")
 	}
 	result.EmptyControllerCatalog = runtime.EmptyControllerCatalog
+	result.ControllerDiscoveryPeers = runtime.ControllerDiscoveryPeers
 	switch {
 	case runtime.EmptyControllerCatalog:
 		private := runtime.PrivateKaname
-		if runtime.ControllerProfilesFile != "" || runtime.ControllerEnrollmentFiles != nil ||
+		if runtime.ControllerProfilesFile != "" || runtime.ControllerEnrollmentFiles != nil || len(runtime.ControllerDiscoveryPeers) != 0 ||
 			private.ServiceAccountClients != nil || private.TLS != (MTLS{}) || private.SessionRevocation != nil ||
 			private.IntrospectionURL != "" || private.IAMAddress != "" || private.Timeout != 0 ||
 			runtime.ScopedObservation != nil {

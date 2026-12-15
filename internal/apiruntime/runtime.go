@@ -103,6 +103,7 @@ type Config struct {
 	PrivateKaname            access.KanameConfig
 	EmptyControllerCatalog   bool
 	Controllers              apigrpc.ControllerProfileReader
+	ControllerDiscoveryPeers []string
 	Registration             RegistrationPolicy
 	AssignmentProof          *fenceproof.Verifier
 	TrustedBuildTransition   *TrustedBuildTransitionConfig
@@ -410,7 +411,7 @@ func openControllerAdmission(cfg Config, publicAudience string) (controllerAdmis
 		return controllerAdmission{}, errors.New("could not configure controller Kaname admission")
 	}
 	verifier, err := apigrpc.NewBoundControllerVerifier(kaname, cfg.Controllers, apigrpc.ControllerAudiences{
-		Public: publicAudience, Private: kaname.Audience(),
+		Public: publicAudience, Private: kaname.Audience(), DiscoveryPeers: cfg.ControllerDiscoveryPeers,
 	})
 	if err != nil {
 		_ = kaname.Close()
@@ -431,7 +432,7 @@ func validate(cfg Config, authorities Authorities) error {
 		cfg.PublicKaname.Audience == "" || cfg.PrivateKaname.Audience == "" ||
 		cfg.PublicKaname.Audience == cfg.PrivateKaname.Audience:
 		return errors.New("API requires one Kaname issuer and distinct public and controller audiences")
-	case cfg.EmptyControllerCatalog && (cfg.Controllers != nil || len(cfg.ScopedObservationSlots) != 0 ||
+	case cfg.EmptyControllerCatalog && (cfg.Controllers != nil || len(cfg.ControllerDiscoveryPeers) != 0 || len(cfg.ScopedObservationSlots) != 0 ||
 		len(cfg.ScopedObservationGuards) != 0 || len(cfg.ProjectionMetadataSlots) != 0 || !emptyPrivateKaname(cfg.PrivateKaname)):
 		return errors.New("an empty controller catalog requires only the private issuer and audience with no controller profiles or scoped observation")
 	case cfg.EmptyControllerCatalog && (cfg.AssignmentProof != nil || cfg.TrustedBuildTransition != nil ||

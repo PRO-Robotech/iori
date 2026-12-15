@@ -203,7 +203,7 @@ func (a *assignmentAuthorities) ReadControllerProfile(_ context.Context, peer st
 		return apigrpc.ControllerProfile{}, false, nil
 	}
 	return apigrpc.ControllerProfile{PeerURI: peer, AccountID: fixtureAccount,
-		SubjectID: "service_account:" + subject, ClientID: "client-" + subject, DiscoverAssignedProjects: peer == peerA}, true, nil
+		SubjectID: "service_account:" + subject, ClientID: "client-" + subject}, true, nil
 }
 
 func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
@@ -837,7 +837,7 @@ func serveAssignmentControllers(t *testing.T, svc *service.Service, authorities 
 	certB := assignmentCertificate(t, 4, &ca, peerB)
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.Leaf)
-	audiences := apigrpc.ControllerAudiences{Public: publicAudience, Private: privateAudience}
+	audiences := apigrpc.ControllerAudiences{Public: publicAudience, Private: privateAudience, DiscoveryPeers: []string{peerA}}
 	public := assignmentCredentials{authorities, publicAudience}
 	actor, err := public.Authenticate(t.Context(), publicControllerBearer)
 	if err != nil || actor.SubjectID != "service_account:"+controllerA {

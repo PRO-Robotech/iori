@@ -52,7 +52,6 @@ func loadEnrolledControllerProfiles(installation, issuer, audience string, files
 		candidate := receipt.Profile
 		profile := apigrpc.ControllerProfile{
 			PeerURI: candidate.PeerURI, SubjectID: candidate.SubjectID(), ClientID: candidate.ClientID, AccountID: candidate.AccountID,
-			DiscoverAssignedProjects: true,
 		}
 		if _, duplicate := profiles[profile.PeerURI]; duplicate || !profile.Valid() {
 			return nil, nil, errors.New("controller enrollment requires an exact unique TLS peer")

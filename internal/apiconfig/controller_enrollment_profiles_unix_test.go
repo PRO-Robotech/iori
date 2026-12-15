@@ -43,7 +43,7 @@ func TestEnrolledControllerProfilesBindOneReceiptToRuntimeAdmission(t *testing.T
 	}
 	got, found, err := reader.ReadControllerProfile(t.Context(), profile.PeerURI)
 	if err != nil || !found || got.ClientID != profile.ClientID || got.AccountID != profile.AccountID ||
-		!got.DiscoverAssignedProjects || got.SubjectID != profile.SubjectID() || clients[profile.ClientID] != profile.ServiceAccountID {
+		got.SubjectID != profile.SubjectID() || clients[profile.ClientID] != profile.ServiceAccountID {
 		t.Fatalf("runtime and Kaname admissions did not share the same receipt: %v", err)
 	}
 	for _, mismatched := range []struct {
