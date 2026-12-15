@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
@@ -18,6 +19,12 @@ ROLE = "openbao-iori-projection-cert-profile"
 SLOT = "iori-prj-v1-" + "a" * 64
 ENTITY = "f0112300-62ae-44f4-89b5-7309213cdb17"
 ALIAS = "e0112300-62ae-44f4-89b5-7309213cdb17"
+INSTALLATION = "kind-example"
+PROFILE = "sha256:" + "b" * 64
+JWT_SUB = "usr-CaseSensitive"
+SUBJECT = "user:" + JWT_SUB
+NATIVE_SLOT = "iori-prj-v1-" + hashlib.sha256("\0".join((INSTALLATION, PROFILE, SUBJECT)).encode()).hexdigest()
+NATIVE_ENTITY = "iori-projection-subject-" + hashlib.sha256(SUBJECT.encode()).hexdigest()
 spec = importlib.util.spec_from_file_location("verify_projection", CHART / "files" / "verify-projection.py")
 verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
@@ -108,6 +115,90 @@ class ChartTest(unittest.TestCase):
             rejected = render_chart("openbao-d5-bootstrap", "-f", str(values))
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("separate public certificates", rejected.stderr)
+
+    def test_derive_the_projection_policy_and_provision_the_exact_jwt_alias(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            inputs = projection_values(temp)
+            inputs.update(installationId=INSTALLATION, profileDigest=PROFILE,
+                          subjects=[{"subjectId": SUBJECT, "jwtSub": JWT_SUB}])
+            values = temp / "values.yaml"
+            values.write_text(yaml.safe_dump({"projectionCertificateAuth": inputs}))
+            resources = self.objects(render_chart("openbao-d5-bootstrap", "-f", str(values)))
+            data = resources["ConfigMap", "openbao-iori-d5-bootstrap"]["data"]
+            native = data["iori-d5.hcl"]
+            expected = json.loads(data["projection-cert-auth.json"])
+            self.assertEqual(expected["installationId"], INSTALLATION)
+            self.assertEqual(expected["profileDigest"], PROFILE)
+            self.assertEqual(expected["subjects"], {
+                SUBJECT: {"entityName": NATIVE_ENTITY, "policy": NATIVE_SLOT, "jwtSub": JWT_SUB}})
+            self.assertIn(f'policies = ["{NATIVE_SLOT}"]', native)
+            self.assertIn(f'name = "{JWT_SUB}"', native)
+            self.assertIn(f'iori_subject_id = "{SUBJECT}"', native)
+            for path in ("sys/mounts/auth/iori-kind", f"sys/policies/acl/{NATIVE_SLOT}",
+                         f"identity/entity/name/{NATIVE_ENTITY}"):
+                self.assertIn(f'path = "{path}"', native)
+            for field in ("entity", "alias"):
+                self.assertIn(f"{NATIVE_ENTITY.replace('-', '_')}_{field}.data.id", native)
+            self.assertNotIn(ENTITY, native)
+            self.assertNotIn(ALIAS, native)
+
+            for subjects, message in (
+                ([{"subjectId": SUBJECT, "jwtSub": JWT_SUB.lower()}], "exact unqualified jwtSub"),
+                ([{"subjectId": SUBJECT, "jwtSub": SUBJECT}], "exact unqualified jwtSub"),
+                ([{"subjectId": SUBJECT, "jwtSub": JWT_SUB, "policy": SLOT}], "exact unqualified jwtSub"),
+                ([{"subjectId": SUBJECT, "jwtSub": JWT_SUB},
+                  {"subjectId": "service_account:" + JWT_SUB, "jwtSub": JWT_SUB}], "must be distinct"),
+            ):
+                with self.subTest(subjects=subjects):
+                    inputs["subjects"] = subjects
+                    values.write_text(yaml.safe_dump({"projectionCertificateAuth": inputs}))
+                    rejected = render_chart("openbao-d5-bootstrap", "-f", str(values))
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(message, rejected.stderr)
+
+    def test_readback_requires_the_exact_subject_alias_and_empty_managed_policy(self):
+        accessor = "auth_jwt_fixture"
+        alias = {"id": ALIAS, "name": JWT_SUB, "canonical_id": ENTITY, "mount_accessor": accessor,
+                 "mount_type": "jwt", "mount_path": "auth/iori-kind/", "local": False, "namespace_id": "root"}
+        entity = {"id": ENTITY, "name": NATIVE_ENTITY, "disabled": False, "namespace_id": "root",
+                  "metadata": {"iori_subject_id": SUBJECT}, "policies": [NATIVE_SLOT], "aliases": [alias.copy()]}
+        role = {"role_type": "jwt", "user_claim": "sub", "user_claim_json_pointer": False, "groups_claim": "",
+                "token_no_default_policy": True, "token_policies": [], "token_policies_template_claims": False}
+        policy = {"name": NATIVE_SLOT, "policy": '{"path":{}}'}
+        replies = {
+            "sys/mounts/auth/iori-kind": {"accessor": accessor, "type": "jwt", "local": False,
+                                         "config": {"case_sensitive_alias": True}},
+            "auth/iori-kind/role/kaname": role,
+            f"identity/entity/name/{NATIVE_ENTITY}": entity,
+            f"identity/entity-alias/id/{ALIAS}": alias,
+            f"sys/policies/acl/{NATIVE_SLOT}": policy,
+        }
+        expected = {"installationId": INSTALLATION, "profileDigest": PROFILE, "subjects": {
+            SUBJECT: {"entityName": NATIVE_ENTITY, "jwtSub": JWT_SUB, "policy": NATIVE_SLOT},
+        }}
+        subjects, got_accessor, ids = verify.check_subjects(replies.__getitem__, expected)
+        self.assertEqual(ids, {ENTITY, ALIAS})
+        self.assertEqual(got_accessor, accessor)
+        self.assertEqual(subjects, {SUBJECT: {"jwtSub": JWT_SUB, "policy": NATIVE_SLOT,
+                                              "entityId": ENTITY, "aliasId": ALIAS}})
+        for document, field, drift in (
+            (alias, "name", JWT_SUB.lower()),
+            (alias, "mount_accessor", "auth_jwt_neighbor"),
+            (alias, "canonical_id", ALIAS),
+            (entity, "aliases", [alias, alias]),
+            (entity, "policies", [NATIVE_SLOT, "default"]),
+            (entity, "direct_group_ids", [ALIAS]),
+            (role, "user_claim", "email"),
+            (role, "token_policies", ["default"]),
+            (policy, "policy", '{"path":{"*":{"capabilities":["read"]}}}'),
+        ):
+            with self.subTest(field=field):
+                previous = document.get(field)
+                document[field] = drift
+                with self.assertRaises(verify.Failure):
+                    verify.check_subjects(replies.__getitem__, expected)
+                document[field] = previous
 
     def check_certificate_readback(self, workload, purpose, profile):
         name = profile["role"]

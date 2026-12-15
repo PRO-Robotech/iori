@@ -6,6 +6,8 @@ projectionCertificateAuth:
     proofProfileRead: ""
     reconcileMetadata: ""
     reconcileProfileRead: ""
+  installationId: ""
+  profileDigest: ""
   subjects: []
   groupIds: []
   kubernetes:

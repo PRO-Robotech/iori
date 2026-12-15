@@ -16,11 +16,13 @@ VERIFIER = Path("/etc/iori-verifier")
 KUBE = Path("/etc/iori-kube")
 OPENBAO = "openbao.prt-openbao.svc.cluster.local"
 MOUNT = "iori-projection-cert"
+JWT_MOUNT = "iori-kind"
 RESULT = "openbao-iori-projection-cert-profile"
 READY = "iori.pro-robotech.io/openbao-projection-ready"
 KUBE_PATH = "/api/v1/namespaces/prt-openbao/configmaps/" + RESULT
 MAX_RESPONSE = 1 << 20
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+ID = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}"
 TOKEN = re.compile(r"[A-Za-z0-9._-]{1,16384}")
 
 
@@ -162,6 +164,11 @@ def verifier_login(server_leaf, expected):
     return token
 
 
+def no_memberships(entity):
+    return all(entity.get(key) in (None, []) for key in
+               ("group_ids", "direct_group_ids", "inherited_group_ids", "merged_entity_ids"))
+
+
 def check_role(read, expected, workload, purpose, accessor):
     name, policy = expected["role"], expected["policy"]
     native = read(f"auth/{MOUNT}/certs/{name}")
@@ -180,10 +187,9 @@ def check_role(read, expected, workload, purpose, accessor):
     entity = read(f"identity/entity/name/{name}")
     entity_id = entity.get("id")
     aliases = entity.get("aliases")
-    no_membership = all(entity.get(key) in (None, []) for key in
-                        ("policies", "group_ids", "direct_group_ids", "inherited_group_ids", "merged_entity_ids"))
     require(is_uuid(entity_id) and entity.get("name") == name and entity.get("disabled") is False
-            and entity.get("namespace_id", "root") == "root" and no_membership
+            and entity.get("namespace_id", "root") == "root" and entity.get("policies") in (None, [])
+            and no_memberships(entity)
             and entity.get("metadata") == {"iori_workload": workload, "iori_purpose": purpose}
             and isinstance(aliases, list) and len(aliases) == 1, f"native entity differs for {name}")
     alias = aliases[0]
@@ -193,6 +199,60 @@ def check_role(read, expected, workload, purpose, accessor):
             and alias.get("local") is False, f"native cert alias differs for {name}")
     return {"role": name, "policy": policy, "entityId": entity_id,
             "certificatePemSha256": hashlib.sha256(expected["certificate"].strip().encode()).hexdigest()}
+
+
+def check_subjects(read, expected):
+    mount = read(f"sys/mounts/auth/{JWT_MOUNT}")
+    accessor = mount.get("accessor")
+    require(isinstance(accessor, str) and re.fullmatch(r"auth_jwt_[A-Za-z0-9_-]+", accessor)
+            and mount.get("type") == "jwt" and mount.get("local") is False
+            and mount["config"].get("case_sensitive_alias") is True, "unexpected subject JWT auth mount")
+    role = read(f"auth/{JWT_MOUNT}/role/kaname")
+    require(role.get("role_type") == "jwt" and role.get("user_claim") == "sub"
+            and role.get("user_claim_json_pointer") is False and role.get("groups_claim") == ""
+            and role.get("token_no_default_policy") is True and role.get("token_policies") == []
+            and role.get("token_policies_template_claims") is False, "unexpected subject JWT role")
+
+    installation, digest = expected["installationId"], expected["profileDigest"]
+    require(re.fullmatch(ID, installation) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest),
+            "invalid native projection subject scope")
+    subjects = {}
+    seen_ids = set()
+    seen_subs = set()
+    for subject_id, pin in expected["subjects"].items():
+        match = re.fullmatch(rf"(?:user|service_account):({ID})", subject_id)
+        require(match and pin["jwtSub"] == match[1] and pin["jwtSub"] not in seen_subs,
+                "invalid or duplicate projection JWT subject")
+        sub = pin["jwtSub"]
+        name = "iori-projection-subject-" + hashlib.sha256(subject_id.encode()).hexdigest()
+        policy = "iori-prj-v1-" + hashlib.sha256("\0".join((installation, digest, subject_id)).encode()).hexdigest()
+        require(pin["entityName"] == name and pin["policy"] == policy, "unexpected projection subject registration")
+
+        entity = read(f"identity/entity/name/{name}")
+        entity_id, aliases = entity.get("id"), entity.get("aliases")
+        require(is_uuid(entity_id) and entity_id not in seen_ids and entity.get("name") == name
+                and entity.get("disabled") is False and entity.get("namespace_id") == "root"
+                and entity.get("metadata") == {"iori_subject_id": subject_id} and entity.get("policies") == [policy]
+                and no_memberships(entity) and isinstance(aliases, list) and len(aliases) == 1,
+                "unexpected registered projection entity")
+        listed, = aliases
+        alias_id = listed.get("id")
+        require(is_uuid(alias_id) and alias_id not in seen_ids and alias_id != entity_id,
+                "unexpected registered projection alias UUID")
+        alias = read(f"identity/entity-alias/id/{alias_id}")
+        require(all(found.get("id") == alias_id and found.get("name") == sub
+                    and found.get("canonical_id") == entity_id and found.get("mount_accessor") == accessor
+                    and found.get("mount_type") == "jwt" and found.get("mount_path") == f"auth/{JWT_MOUNT}/"
+                    and found.get("local") is False for found in (listed, alias))
+                and listed.get("namespace_id") in (None, "", "root") and alias.get("namespace_id") == "root",
+                "unexpected registered projection JWT alias")
+        rules = read(f"sys/policies/acl/{policy}")
+        require(rules.get("name") == policy and decode(rules["policy"]) == {"path": {}},
+                "registered projection subject policy is not empty")
+        seen_ids.update((entity_id, alias_id))
+        seen_subs.add(sub)
+        subjects[subject_id] = {"jwtSub": sub, "policy": policy, "entityId": entity_id, "aliasId": alias_id}
+    return subjects, accessor, seen_ids
 
 
 def readback_data(path, result):
@@ -237,16 +297,27 @@ def verify_openbao(expected, trust, server_leaf, spki):
                 and mount["config"].get("case_sensitive_alias") is True
                 and mount["config"].get("token_type") in ("service", "default-service"), "unexpected projection auth mount")
         workloads = {}
+        native = {}
+        subject_paths = {}
         entities = set()
+        if expected.get("subjects"):
+            subjects, jwt_accessor, entities = check_subjects(read, expected)
+            native = {"installationId": expected["installationId"], "profileDigest": expected["profileDigest"],
+                      "jwtMountAccessor": jwt_accessor, "subjects": subjects}
+            for subject in subjects.values():
+                subject_paths[f'identity/entity/id/{subject["entityId"]}'] = {"capabilities": ["read"]}
+                subject_paths[f'identity/entity-alias/id/{subject["aliasId"]}'] = {"capabilities": ["read"]}
         for workload, pair in expected["workloads"].items():
             roles = {}
             for purpose, profile in pair.items():
+                if purpose == "metadata":
+                    profile = {**profile, "paths": {**profile["paths"], **subject_paths}}
                 current = check_role(read, profile, workload, purpose, accessor)
                 require(current["entityId"] not in entities, "projection roles share an entity")
                 entities.add(current["entityId"])
                 roles[purpose] = current
             workloads[workload] = roles
-        return {"version": 1, "authMount": MOUNT, "serverSpkiSha256": spki, "workloads": workloads}
+        return {"version": 1, "authMount": MOUNT, "serverSpkiSha256": spki, "workloads": workloads, **native}
     finally:
         request(OPENBAO, 8200, trust, "POST", "/v1/auth/token/revoke-self", "revoke projection verifier lease",
                 headers=headers, body={}, server_leaf=server_leaf, status=204)
@@ -292,7 +363,7 @@ def main():
     _, spki, _ = certificate_parts(leaf)
     profile = verify_openbao(expected, trust, leaf, hashlib.sha256(spki).hexdigest())
     publish(profile)
-    print("Verified four OpenBao projection certificate identities and published public metadata")
+    print(f"Verified four OpenBao projection certificate identities and {len(profile.get('subjects', {}))} JWT subjects")
 
 
 if __name__ == "__main__":

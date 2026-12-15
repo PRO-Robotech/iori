@@ -8,26 +8,44 @@
 {{- $metadata := dict -}}
 {{- $writer := dict -}}
 {{- $seen := dict -}}
+{{- $native := dict -}}
+{{- $seenSub := dict -}}
 {{- range $subject := .subjects -}}
-  {{- if not (and (kindIs "map" $subject) (eq (len $subject) 3)
-                  (kindIs "string" $subject.policy) (regexMatch `^iori-prj-v1-[0-9a-f]{64}$` $subject.policy)) -}}
-    {{- fail "each projection subject requires a managed policy, entityId and aliasId" -}}
+  {{- if not (kindIs "map" $subject) -}}
+    {{- fail "projection subjects must be mappings" -}}
   {{- end -}}
-  {{- range $id := list $subject.entityId $subject.aliasId -}}
-    {{- if not (and (kindIs "string" $id) (regexMatch $uuid $id) (ne $id "00000000-0000-0000-0000-000000000000")
-                    (not (hasKey $seen $id))) -}}
-      {{- fail "projection entity and alias IDs must be distinct, nonzero UUIDs" -}}
+  {{- $policy := "" -}}
+  {{- if hasKey $subject "subjectId" -}}
+    {{- $entry := include "iori.openbaoProjectionSubject" (dict "subject" $subject "installationId" $.installationId
+        "profileDigest" $.profileDigest) | fromJson -}}
+    {{- if hasKey $seenSub $entry.jwtSub -}}
+      {{- fail "projection JWT subjects must be distinct within the iori-kind mount" -}}
     {{- end -}}
-    {{- $_ := set $seen $id true -}}
+    {{- $_ := set $seenSub $entry.jwtSub true -}}
+    {{- $_ := set $native $subject.subjectId $entry -}}
+    {{- $policy = $entry.policy -}}
+  {{- else -}}
+    {{- if not (and (eq (len $subject) 3) (kindIs "string" $subject.policy)
+                    (regexMatch `^iori-prj-v1-[0-9a-f]{64}$` $subject.policy)) -}}
+      {{- fail "each preallocated projection subject requires a managed policy, entityId and aliasId" -}}
+    {{- end -}}
+    {{- range $id := list $subject.entityId $subject.aliasId -}}
+      {{- if not (and (kindIs "string" $id) (regexMatch $uuid $id) (ne $id "00000000-0000-0000-0000-000000000000")
+                      (not (hasKey $seen $id))) -}}
+        {{- fail "projection entity and alias IDs must be distinct, nonzero UUIDs" -}}
+      {{- end -}}
+      {{- $_ := set $seen $id true -}}
+    {{- end -}}
+    {{- $_ := set $metadata (printf "identity/entity/id/%s" $subject.entityId) $read -}}
+    {{- $_ := set $metadata (printf "identity/entity-alias/id/%s" $subject.aliasId) $read -}}
+    {{- $policy = $subject.policy -}}
   {{- end -}}
-  {{- $policy := printf "sys/policies/acl/%s" $subject.policy -}}
+  {{- $policy = printf "sys/policies/acl/%s" $policy -}}
   {{- if hasKey $metadata $policy -}}
     {{- fail "projection managed policies must be distinct" -}}
   {{- end -}}
   {{- $_ := set $metadata $policy $read -}}
   {{- $_ := set $writer $policy (dict "capabilities" (list "read" "create" "update")) -}}
-  {{- $_ := set $metadata (printf "identity/entity/id/%s" $subject.entityId) $read -}}
-  {{- $_ := set $metadata (printf "identity/entity-alias/id/%s" $subject.aliasId) $read -}}
 {{- end -}}
 {{- range $group := .groupIds -}}
   {{- if not (and (kindIs "string" $group) (regexMatch $uuid $group) (ne $group "00000000-0000-0000-0000-000000000000")
@@ -42,6 +60,14 @@
 {{- $mount := "iori-projection-cert" -}}
 {{- $workloads := dict -}}
 {{- $verifierPaths := dict (printf "sys/mounts/auth/%s" $mount) $read -}}
+{{- if $native -}}
+  {{- $_ := set $verifierPaths "sys/mounts/auth/iori-kind" $read -}}
+  {{- $_ := set $verifierPaths "auth/iori-kind/role/kaname" $read -}}
+  {{- range $entry := $native -}}
+    {{- $_ := set $verifierPaths (printf "identity/entity/name/%s" $entry.entityName) $read -}}
+    {{- $_ := set $verifierPaths (printf "sys/policies/acl/%s" $entry.policy) $read -}}
+  {{- end -}}
+{{- end -}}
 {{- $seenCertificates := dict -}}
 {{- range $workload, $metadataPaths := dict "proof" $metadata "reconcile" $writer -}}
   {{- $pair := dict -}}
@@ -76,17 +102,31 @@
 {{- end -}}
 {{- $_ := set $verifierPaths "auth/token/revoke-self" (dict "capabilities" (list "update") "expiration" $expiration) -}}
 {{- $verifier := dict "role" $verifierName "policy" $verifierName "commonName" $verifierName
-      "certificate" $verifierCert.Cert "key" $verifierCert.Key "paths" $verifierPaths -}}
-{{- dict "authMount" $mount "workloads" $workloads "verifier" $verifier | mustToJson -}}
+      "certificate" $verifierCert.Cert "key" $verifierCert.Key "paths" $verifierPaths "expiration" $expiration -}}
+{{- dict "authMount" $mount "workloads" $workloads "verifier" $verifier "subjects" $native
+      "installationId" .installationId "profileDigest" .profileDigest | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.openbaoProjectionPublicProfiles" -}}
-{{- dict "version" 1 "authMount" .authMount "workloads" .workloads "verifier" (omit .verifier "key" "paths") | mustToJson -}}
+{{- $expected := dict "version" 1 "authMount" .authMount "workloads" .workloads "verifier" (omit .verifier "key" "paths" "expiration") -}}
+{{- if .subjects -}}
+  {{- $_ := merge $expected (pick . "subjects" "installationId" "profileDigest") -}}
+{{- end -}}
+{{- $expected | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.openbaoProjectionInitialize" -}}
 {{- $mount := .authMount -}}
 initialize "iori_projection_certificates" {
+  {{- if .subjects }}
+  request "projection_subject_jwt_mount" {
+    operation = "read"
+    path = "sys/mounts/auth/iori-kind"
+  }
+  {{- range $subjectID, $entry := .subjects }}
+  {{- include "iori.openbaoProjectionSubjectInitialize" (dict "subjectId" $subjectID "entry" $entry) | nindent 2 }}
+  {{- end }}
+  {{- end }}
   request "projection_cert_mount" {
     operation = "update"
     path = {{ printf "sys/auth/%s" $mount | quote }}
@@ -108,7 +148,8 @@ initialize "iori_projection_certificates" {
   }
   {{- range $workload, $pair := .workloads }}
   {{- range $purpose, $profile := $pair }}
-  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" $profile) | nindent 2 }}
+  {{- $subjects := ternary $.subjects dict (eq $purpose "metadata") }}
+  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" $profile "subjects" $subjects) | nindent 2 }}
   request {{ printf "%s_entity" $profile.role | quote }} {
     operation = "update"
     path = {{ printf "identity/entity/name/%s" $profile.role | quote }}
@@ -144,7 +185,7 @@ initialize "iori_projection_certificates" {
   }
   {{- end }}
   {{- end }}
-  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" .verifier) | nindent 2 }}
+  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" .verifier "subjects" .subjects) | nindent 2 }}
 }
 {{- end -}}
 
@@ -154,7 +195,26 @@ request {{ printf "%s_policy" $profile.role | quote }} {
   operation = "update"
   path = {{ printf "sys/policies/acl/%s" $profile.policy | quote }}
   data = {
+    {{- if .subjects }}
+    {{- $paths := deepCopy $profile.paths }}
+    {{- $read := dict "capabilities" (list "read") }}
+    {{- if $profile.expiration }}
+      {{- $_ := set $read "expiration" $profile.expiration }}
+    {{- end }}
+    {{- /* These UUIDs exist only when OpenBao executes the initializer. */}}
+    {{- range $entry := .subjects }}
+      {{- $name := $entry.entityName | replace "-" "_" }}
+      {{- $_ := set $paths (printf "identity/entity/id/{{ .responses.iori_projection_certificates.%s_entity.data.id }}" $name) $read }}
+      {{- $_ := set $paths (printf "identity/entity-alias/id/{{ .responses.iori_projection_certificates.%s_alias.data.id }}" $name) $read }}
+    {{- end }}
+    policy = {
+      eval_source = "template"
+      eval_type = "string"
+      template = {{ dict "path" $paths | mustToJson | quote }}
+    }
+    {{- else }}
     policy = {{ dict "path" $profile.paths | mustToJson | quote }}
+    {{- end }}
   }
 }
 request {{ printf "%s_role" $profile.role | quote }} {
