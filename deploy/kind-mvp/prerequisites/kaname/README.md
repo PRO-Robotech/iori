@@ -1,10 +1,10 @@
 # Kaname в `prt-kaname`
 
-Установка использует standalone-чарт Kaname из `5f65479bad8190bcb8323d01e03879434aa99f6f` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, стандартные Deployment и Services Kaname, а также одноразовый Job публикации. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+Профиль предназначен для новой установки Kaname в `prt-kaname`. Установка использует standalone-чарт Kaname из `5f65479bad8190bcb8323d01e03879434aa99f6f` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, Deployment и Services Kaname. Начальная публикация завершается в Pod Deployment до запуска API. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
 
 ## Артефакт чарта
 
-Сборка пакета читает точный Git-объект из локального репозитория Kaname. В `PROVENANCE` сохраняются ревизия, дерево `deploy` и SHA-256 каждого патча. Пакет использует фиксированное время в `Chart.lock`, упорядоченные записи tar и фиксированное время gzip. Патч PostgreSQL CA добавляет поля `db.caSecretName`, `db.caSecretKey` и монтирует выбранный публичный CA в штатные клиенты PostgreSQL. Профиль использует `verify-full` с `kaname-postgres-rw.prt-kaname.svc`. Второй патч переносит `migrate` на нативный sidecar Kubernetes. [Патч PostgreSQL CA](patches/postgres-ca.patch) · [Патч sidecar](patches/migration-sidecar.patch)
+Сборка пакета читает точный Git-объект из локального репозитория Kaname. В `PROVENANCE` сохраняются ревизия, дерево `deploy` и SHA-256 каждого патча. Пакет использует фиксированное время в `Chart.lock`, упорядоченные записи tar и фиксированное время gzip. Патч PostgreSQL CA добавляет поля `db.caSecretName`, `db.caSecretKey` и монтирует выбранный публичный CA в штатные клиенты PostgreSQL. Профиль использует `verify-full` с `kaname-postgres-rw.prt-kaname.svc`. Патчи Deployment запускают `migrate` как нативный sidecar Kubernetes и добавляют стадии публикации. [Патч PostgreSQL CA](patches/postgres-ca.patch) · [Патч sidecar](patches/migration-sidecar.patch) · [Стадии публикации](patches/publication-lifecycle.patch)
 
 ```bash
 python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
@@ -17,7 +17,7 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 
 `authnMaterial` содержит `bootstrapSigner` в PEM, `jwksEncryptionKey` и `secondFactorEncryptionKey` в каноническом hex, а также `bootstrapPublicKeySHA256`. Последний вычисляется как SHA-256 точных байтов публичного PEM, например `openssl pkey -in "$signer" -pubout | sha256sum`. Укажите `kaname.inviteMail.relay` и `kaname.inviteMail.from` для TLS-релея регистрации. Объявите адресатов токенов и точные SPIFFE-профили подключаемых служб в их установочных значениях.
 
-Передайте файлы каталога и seed как `publication.manifests` с ключами `.iam.yaml`. Перечислите те же ключи в `kaname.moduleManifests.configMaps` для `kaname-authority-delivery`. Субчарт монтирует их в Kaname, а Job публикации читает те же байты. Для Iori значения можно передать так.
+Передайте файлы каталога и seed как `publication.manifests` с ключами `.iam.yaml`. Перечислите те же ключи в `kaname.moduleManifests.configMaps` для `kaname-authority-delivery`. Публикация и API читают один и тот же том манифестов. Для Iori значения можно передать так.
 
 ```yaml
 kaname:
@@ -28,17 +28,16 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.5.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.6.tgz" \
   --namespace prt-kaname --create-namespace \
-  --wait=watcher --wait-for-jobs --timeout=12m \
+  --wait=watcher --timeout=12m \
   -f "$private_kaname_values" \
   --set-file "publication.manifests.iori\.iam\.yaml=$iori_source/deploy/kaname/iori.iam.yaml" \
   --set-file "publication.manifests.iori-installation\.iam\.yaml=$iori_source/deploy/kaname/iori-installation.iam.yaml"
 
-helm test kaname --namespace prt-kaname
 ```
 
-Храните приватные значения и полный Helm-рендер в каталоге с ограниченным доступом. Helm передаёт материал приложению через Secrets. Канаме получает пароль `kaname_runtime`, а мигратор принимает `kaname-postgres-migration-dsn:dsn`. Job владельца дополнительно получает `executor`, выделенный DSN логина `kaname_role_writer`.
+Храните приватные значения и полный Helm-рендер в каталоге с ограниченным доступом. Helm передаёт материал приложению через Secrets. Kaname получает пароль `kaname_runtime`. Мигратор и стадии публикации получают DSN владельца схемы. Стадии установки writer seats получают также `executor`, выделенный DSN логина `kaname_role_writer`.
 
 ## Профиль читателя регистрации
 
@@ -73,10 +72,10 @@ Kaname. [Точная выдача на Project](../../../kaname/README.md#то�
 
 Sidecar `migrate` запускает `kaname-migrator up` при каждом старте контейнера. После успешной миграции он удаляет переменные подключения из окружения процесса и переводит PID 1 в режим ожидания. `startupProbe` проверяет точный аргумент этого процесса и только после успеха открывает запуск Kaname. При перезапуске sidecar проходит тот же цикл, а `readinessProbe` учитывает его готовность в статусе Pod. Нативные sidecar стабильны с Kubernetes 1.33. [Жизненный цикл sidecar Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
 
-`kaname-initial-publication` ждёт закреплённую миграцию и оба логина, подготавливает и активирует исходный каталог штатными командами `authority-bundle bootstrap` и `activate`, публикует первую редакцию и оформляет writer seats и module seed. Последний init-контейнер проверяет активную публикацию через `verify-full --publication`. Затем контейнер `publish-receipt` сравнивает `revision`, `digest` и `CatalogID` с результатом `bootstrap-publication` и записывает в созданный Helm ConfigMap `kaname-publication-receipt` поля `revision`, `digest`, `catalogId` и `deliveryFingerprint`.
+После миграции конечные init-контейнеры проверяют оба логина, закрепляют в ConfigMap `kaname-publication-receipt` идентичность PostgreSQL и отпечаток поставки, подготавливают исходный каталог и публикуют первую редакцию штатными командами `kaname-migrator authority-bundle`. Следующие стадии устанавливают writer seats и подготавливают module seed. Контейнер `publish-receipt` сверяет `revision`, `digest` и `CatalogID` из `bootstrap-publication` и `verify-full --publication` с первой строкой журнала PostgreSQL. В запечатанной квитанции сохраняются эти три поля, `deliveryFingerprint`, `systemIdentifier` и `databaseOID`.
 
-Job и квитанция несут аннотации `kaname.cloud/publication-profile: initial-full-v1` и `kaname.cloud/publication-delivery-fingerprint`. Отпечаток связывает выпуск с точными образами, байтами манифестов, скриптами публикации и отпечатком публичного ключа bootstrap. Издатель проверяет принадлежность ConfigMap релизу, фиксирует `immutable: true` в обновлении с прочитанными Kubernetes `resourceVersion` и `uid` и подтверждает содержимое повторным чтением. Квитанция с тем же UID и теми же данными подтверждает потерянный ответ. Заново созданный Job повторяет верификацию и принимает существующую запечатанную квитанцию при полном совпадении. Kubernetes-токен доступен только `publish-receipt`, с правами `get` и `update` на одну квитанцию. Доступ к PostgreSQL остаётся у init-контейнеров.
+Deployment, шаблон Pod и квитанция несут профиль `initial-full-pod-v1` и отпечаток `kaname.cloud/publication-delivery-fingerprint`. Запись привязки и запечатывание используют прочитанные `resourceVersion` и UID. После потери ответа повторное чтение подтверждает только тот же объект с ожидаемыми данными. При перезапуске незавершённая установка продолжает работу с той же базой и тем же отпечатком. Уже запечатанная квитанция переводит init-контейнеры в режим чтения. Они проверяют первую строку журнала и текущую активную редакцию. Kubernetes-токен смонтирован в `claim-receipt` и `publish-receipt`. Его роль даёт `get` и `update` только для этой квитанции.
 
-`helm install --wait=watcher --wait-for-jobs` ждёт Deployment и этот Job. `helm test` повторно читает активную публикацию. Iori использует проверенную квитанцию для привязки к публикации Kaname перед включением admission.
+`helm install --wait=watcher` ждёт готовности Deployment с одной репликой. Для внешней проверки сопоставьте запечатанную квитанцию с `kaname-migrator authority-bundle verify-full --publication` из закреплённого образа и проверьте init-статусы готового Pod текущего ReplicaSet. Iori читает квитанцию и готовность Deployment перед включением admission.
 
 Публичный Service называется `kaname` и обслуживает native issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Служебный Service называется `kaname-internal`. gRPC авторитета слушает 9091, HTTPS JWKS и интроспекции 9097. Страница `/login` обслуживается штатным фронтом входа. Подключайте его тем же HTTPS origin через профиль маршрутизации установки.

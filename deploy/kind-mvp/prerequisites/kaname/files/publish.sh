@@ -3,13 +3,31 @@ set -eu
 
 migrator=/usr/local/bin/kaname-migrator
 phase=$1
+mode=$(cat /work/mode)
+
+case "$mode" in
+sealed)
+    if [ "$phase" = complete ]; then
+        "$migrator" authority-bundle verify-full --publication > /work/verified-publication.json
+    fi
+    exit 0
+    ;;
+unpublished|published) ;;
+*) exit 2 ;;
+esac
 
 case "$phase" in
 publish)
-    if [ "$(cat /work/catalog-state)" = new ]; then
+    # This init container can restart after committing, with the original Pod's mode.
+    if [ "$mode" = unpublished ] && ! "$migrator" authority-bundle verify-full --publication >/dev/null 2>&1; then
         "$migrator" authority-bundle bootstrap --runtime-role kaname_runtime --manifest-dir "$DELIVERY"
-        "$migrator" authority-bundle activate --manifest-dir "$DELIVERY"
+        if ! "$migrator" authority-bundle activate --manifest-dir "$DELIVERY"; then
+            printf '%s\n' 'Activation returned an error; the publication transaction must confirm the exact active authority' >&2
+            "$migrator" authority-bundle verify --manifest-dir "$DELIVERY" >/dev/null
+        fi
     fi
+    # This transaction rejects a merely prepared authority and checks exact manifests
+    # and identity. An identical, active revision 1 is verified without publishing again.
     "$migrator" authority-bundle bootstrap-publication --manifest-dir "$DELIVERY" > /work/publication.json
     ;;
 complete) ;;
@@ -37,7 +55,6 @@ enroll() {
         --expected-catalog "$catalog" "$@"
 }
 
-# Each phase runs as a separate container in one Job, in this exact order.
 case "$phase" in
 publish)
     enroll enroll-credential-writers "$@"

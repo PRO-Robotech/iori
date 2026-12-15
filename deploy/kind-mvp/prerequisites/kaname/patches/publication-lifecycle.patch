@@ -1,0 +1,56 @@
+--- a/templates/deployment.yaml
++++ b/templates/deployment.yaml
+@@ -1,2 +1,3 @@
++{{- define "kaname-installation.apiDeployment" -}}
+ # Copyright (c) PRO-Robotech
+ # SPDX-License-Identifier: AGPL-3.0-or-later
+@@ -120,7 +121,12 @@
+ metadata:
+   name: {{ .Values.name }}
+   namespace: {{ .Release.Namespace }}
++  labels:
++    app.kubernetes.io/managed-by: Helm
++  annotations:{{ .Installation.annotations | toYaml | nindent 4 }}
+ spec:
++  strategy:
++    type: Recreate
+   replicas: {{ .Values.replicas }}
+   selector:
+     matchLabels:
+@@ -130,6 +136,7 @@
+       labels:
+         app: {{ .Values.name }}
+       annotations:
++        {{- .Installation.annotations | toYaml | nindent 8 }}
+         # ПРИВЯЗКА ПОДА К СОДЕРЖИМОМУ ОБРАЗА — НЕОБЯЗАТЕЛЬНАЯ, И ЕЁ НАЗЫВАЕТ ТОТ,
+         # КТО СТАВИТ.
+         #
+@@ -221,6 +228,7 @@
+       # ServiceAccount в каждый под. Величина — литерал, а не ручка значений:
+       # включать нечего, и ручка была бы лишней поверхностью без потребителя.
+       automountServiceAccountToken: false
++      serviceAccountName: {{ .Installation.receipt }}
+       # Hardened pod security context (trivy AVD-KSV-0118): run as a
+       # non-root user, drop the default ambient context.
+       securityContext:
+@@ -232,6 +240,7 @@
+           type: RuntimeDefault
+       {{- $tls := .Values.tls | default dict }}
+       volumes:
++        {{- include "kaname-installation.publicationVolumes" .Installation | nindent 8 }}
+         {{- if .Values.db.caSecretName }}
+         {{- include "kaname-svc.databaseCAVolume" . | nindent 8 }}
+         {{- end }}
+@@ -396,6 +405,7 @@
+                   name: {{ .Values.db.migrationDSNSecretName | quote }}
+                   key: {{ .Values.db.migrationDSNSecretKey | quote }}
+         {{- end }}
++        {{- include "kaname-installation.publicationInitContainers" .Installation | nindent 8 }}
+       containers:
+         - name: {{ .Values.name }}
+           image: "{{ .Values.image }}"
+@@ -587,3 +597,4 @@
+               scheme: {{ $diagScheme }}
+             initialDelaySeconds: 10
+             periodSeconds: 30
++{{- end -}}

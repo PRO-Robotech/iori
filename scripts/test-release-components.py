@@ -21,13 +21,16 @@ from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parent
 HELM_INVENTORY = runpy.run_path(str(SCRIPTS / "release_helm_assets.py"))
-HELM_ASSETS = HELM_INVENTORY["HELM_ASSETS"]
+HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](37)
 HELM_EXECUTABLES = HELM_INVENTORY["HELM_EXECUTABLES"]
 HELM_SITE_DIRECTORIES = HELM_INVENTORY["HELM_SITE_DIRECTORIES"]
 V38_HELM_ASSETS = HELM_INVENTORY.get("V38_HELM_ASSETS", ())
 V38_HELM_SITE_DIRECTORIES = HELM_INVENTORY.get("V38_HELM_SITE_DIRECTORIES", ())
 V37_KANAME_INSTALLATION = HELM_INVENTORY["V37_KANAME_INSTALLATION"]
 V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
+V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
+V40_HELM_ADDITIONS = HELM_INVENTORY["V40_HELM_ADDITIONS"]
+LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
 WORKLOAD = "iori-workload-readback"
@@ -202,10 +205,21 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.metadata["components"][name] = component
 
     def downgrade_to_v38(self):
-        if self.metadata["version"] >= 39:
-            (self.bundle / V39_KANAME_INSTALLATION).rename(self.bundle / V37_KANAME_INSTALLATION)
-            kaname = self.metadata["siteAssets"].pop(V39_KANAME_INSTALLATION)
-            self.metadata["siteAssets"][V37_KANAME_INSTALLATION] = {**kaname, "path": V37_KANAME_INSTALLATION}
+        if self.metadata["version"] == 40:
+            for asset in (*V40_HELM_ADDITIONS, V40_KANAME_INSTALLATION):
+                del self.metadata["siteAssets"][asset]
+                (self.bundle / asset).unlink()
+            for asset in (*LEGACY_HELM_INSTALLATION_ASSETS, V37_KANAME_INSTALLATION):
+                if asset == V37_KANAME_INSTALLATION:
+                    content = (SCRIPTS.parent / V39_KANAME_INSTALLATION).read_bytes()
+                else:
+                    content = f"historical installation fixture {asset}\n".encode()
+                path = self.bundle / asset
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(content)
+                self.metadata["siteAssets"][asset] = {
+                    "path": asset, "sha256": hashlib.sha256(content).hexdigest(),
+                }
             self.metadata["version"] = 38
             self.update_bundle()
 
@@ -1119,7 +1133,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         for name in HELM_ASSETS:
             with self.subTest(asset=name):
                 source_name = V39_KANAME_INSTALLATION if name == V37_KANAME_INSTALLATION else name
-                original = (SCRIPTS.parent / source_name).read_bytes()
+                original = (f"historical installation fixture {name}\n".encode()
+                            if name in LEGACY_HELM_INSTALLATION_ASSETS else (SCRIPTS.parent / source_name).read_bytes())
                 artifact = self.bundle / name
                 self.assertEqual(artifact.read_bytes(), original)
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o755 if name in HELM_EXECUTABLES else 0o644)
@@ -1134,12 +1149,13 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
-    def test_v39_requires_the_pinned_kaname_chart_and_descriptor(self):
-        self.assertEqual(self.metadata["version"], 39)
-        self.assertIn(V39_KANAME_INSTALLATION, self.metadata["siteAssets"])
-        self.assertNotIn(V37_KANAME_INSTALLATION, self.metadata["siteAssets"])
-        self.assertEqual((self.bundle / V39_KANAME_INSTALLATION).read_bytes(),
-                         (SCRIPTS.parent / V39_KANAME_INSTALLATION).read_bytes())
+    def test_v40_requires_the_pinned_kaname_chart_and_descriptor(self):
+        self.assertEqual(self.metadata["version"], 40)
+        self.assertIn(V40_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        self.assertNotIn(V39_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        self.assertFalse(set(LEGACY_HELM_INSTALLATION_ASSETS) & self.metadata["siteAssets"].keys())
+        self.assertEqual((self.bundle / V40_KANAME_INSTALLATION).read_bytes(),
+                         (SCRIPTS.parent / V40_KANAME_INSTALLATION).read_bytes())
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
         descriptor = self.bundle / KANAME_REGISTRATION_CONTRACT
@@ -1836,7 +1852,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (40, "39", 39.0, True):
+        for version in (41, "40", 40.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

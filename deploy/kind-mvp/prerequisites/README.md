@@ -17,7 +17,7 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 ## Чистый Kind
 
-Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для публикации модели Kaname и подготовки OpenBao.
+Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для подготовки OpenBao.
 
 Используйте Helm 4.2.4, kubeconfig нового Kind и его StorageClass `standard`. `install.sh fetch` загружает и проверяет закреплённые архивы до установки, `install.sh verify` проверяет готовый кэш. Эти команды не обращаются к Kubernetes. Для установки задайте `prereq` как абсолютный путь к этому каталогу и `cache` как абсолютный путь к проверенному кэшу.
 
@@ -89,8 +89,8 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
   --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql" \
   --set-file "postgresql.vaultProjectionJournalSQL=$IORI_BUNDLE/contracts/vault-projection-journal.sql"
 
-helm install kaname "$prereq/helm/kaname-installation-0.1.5.tgz" \
-  -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
+helm install kaname "$prereq/helm/kaname-installation-0.1.6.tgz" \
+  -n prt-kaname --create-namespace --wait --timeout=12m \
   -f "$KANAME_VALUES" -f "$KANAME_LOGIN_EDGE_VALUES" \
   --set-literal "kaname.authn.clientToken.allowedAudiences=$KANAME_CLIENT_TOKEN_AUDIENCES" \
   --set-string kaname.authn.clientToken.tokenTtl=15m \
@@ -135,11 +135,11 @@ helm install iori-wal-owner "$prereq/../../iori" -n prt-iori --create-namespace 
   --set-string "walOwner.kubernetes.apiServerIP=$IORI_KUBE_API_IP"
 ```
 
-Архив `kaname-installation-0.1.5.tgz` собран из закреплённого дерева Kaname `5f65479bad8190bcb8323d01e03879434aa99f6f`. Его SHA-256 `646e46a56481871dad524fd8f3186537c108dd576b527e9b6404c82ea99130e4`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`. [Профиль читателя регистрации](kaname/README.md#профиль-читателя-регистрации)
+Архив `kaname-installation-0.1.6.tgz` собран из закреплённого дерева Kaname `5f65479bad8190bcb8323d01e03879434aa99f6f`. Его SHA-256 `db413d74aa8ec18d93fe1e0641fd17df6fdc18f34ed89a2b5b2ffd91ec2c4dc7`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`. [Профиль читателя регистрации](kaname/README.md#профиль-читателя-регистрации)
 
 Передайте в `IORI_WAL_OWNER_VALUES` ревизию образа, TLS-материалы и разрешённые удостоверения вызывающих компонентов. Передайте в основной релиз тот же профиль `walOwner`, включая точный digest, ревизию и удостоверения вызывающих компонентов.
 
-Установите Iori в `prt-iori` по его чарту. Передайте тот же закреплённый образ Kaname в `api.kanamePublicationImage`. Helm читает завершённый Job публикации, неизменяемую квитанцию и готовый Deployment Kaname. Редакция модели и оба digest поступают в конфигурацию API через Helm. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
+Установите Iori в `prt-iori` по его чарту. Передайте тот же закреплённый образ Kaname в `api.kanamePublicationImage`. Модель публикуют init-контейнеры Pod Kaname. Helm сверяет неизменяемую квитанцию с готовым Deployment того же Helm-релиза, точным образом и отпечатком поставки. Редакция модели и оба digest поступают в конфигурацию API через Helm. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 
 Журнал проекции устанавливается при инициализации `iori-postgres`. Для читателя доказательств и провижионера созданы отдельные неизменяемые Secret `iori-vault-projection-proof-connection` и `iori-vault-projection-reconcile-connection` с ключом `dsn`. PostgreSQL выдаёт читателю право чтения подтверждённой ревизии, а провижионеру также право открытия и завершения записи. Для доступа к WAL передайте отдельные `uri` и `spkiSha256` в `walOwner.allowedCallers.projectionProof` и `walOwner.allowedCallers.projectionReconciler`. SPIFFE URI оканчиваются на `/ns/prt-iori/sa/iori-vault-projection-proof` и `/ns/prt-iori/sa/iori-vault-projection-reconcile`.
 

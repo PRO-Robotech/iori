@@ -33,9 +33,8 @@
   {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
   {{- if $publicationImage }}
     {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
-    {{- $job := lookup "batch/v1" "Job" "prt-kaname" "kaname-initial-publication" }}
     {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" }}
-    {{- $pins := include "iori.kanamePublicationPins" (dict "image" $publicationImage "receipt" $receipt "job" $job "deployment" $deployment) | fromJson }}
+    {{- $pins := include "iori.kanamePublicationPins" (dict "image" $publicationImage "receipt" $receipt "deployment" $deployment) | fromJson }}
     {{- $registration := dig "runtime" "registration" (dict) $config }}
     {{- if not (and (kindIs "map" $registration) $registration) }}
       {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}

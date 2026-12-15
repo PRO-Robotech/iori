@@ -1,9 +1,18 @@
+{{- if not (and .Release.IsInstall (eq .Release.Name "kaname") (eq .Release.Namespace "prt-kaname")) -}}
+{{- fail "This profile requires a fresh kaname release in prt-kaname" -}}
+{{- end -}}
+{{- if ne (toString .Values.kaname.replicas) "1" -}}
+{{- fail "Initial publication requires exactly one Kaname replica" -}}
+{{- end -}}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .Values.database.image) -}}
+{{- fail "Initial publication requires the PostgreSQL client image by digest" -}}
+{{- end -}}
 {{- $keySHA256 := required "authnMaterial.bootstrapPublicKeySHA256 is required" .Values.authnMaterial.bootstrapPublicKeySHA256 -}}
 {{- if not (regexMatch "^[0-9a-f]{64}$" $keySHA256) -}}
 {{- fail "authnMaterial.bootstrapPublicKeySHA256 requires the SHA-256 of the bootstrap public PEM" -}}
 {{- end -}}
 {{- $publisherImage := "docker.io/library/python:3.13-alpine@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d" -}}
-{{- $profile := "initial-full-v1" -}}
+{{- $profile := "initial-full-pod-v1" -}}
 {{- $receipt := "kaname-publication-receipt" -}}
 {{- $ownerFiles := dict -}}
 {{- range $name := list "prepare-database.sh" "writer-seats.sql" "authority-runtime-role.sql" "migration-version" "publish.sh" "publish-receipt.py" -}}
@@ -60,90 +69,8 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $receipt }}}
 subjects:
   - {kind: ServiceAccount, name: {{ $receipt }}, namespace: {{ .Release.Namespace }}}
 ---
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: kaname-initial-publication
-  namespace: {{ .Release.Namespace }}
-  labels:
-    app.kubernetes.io/managed-by: Helm
-  annotations:{{ $annotations | toYaml | nindent 4 }}
-spec:
-  backoffLimit: 0
-  activeDeadlineSeconds: 600
-  template:
-    metadata:
-      annotations:
-        kaname.cloud/publication-delivery-fingerprint: {{ $fingerprint | quote }}
-    spec:
-      restartPolicy: Never
-      enableServiceLinks: false
-      automountServiceAccountToken: false
-      serviceAccountName: {{ $receipt }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
-      initContainers:
-        {{- range $step := list (dict "name" "prepare-database" "phase" "prepare" "postgres" true) (dict "name" "publish-catalog" "phase" "publish") (dict "name" "enroll-writer-seats" "phase" "seats" "postgres" true) (dict "name" "complete-publication" "phase" "complete") }}
-        {{- include "kaname-installation.publicationContainer" (list $ $step $keySHA256) | nindent 8 }}
-        {{- end }}
-      containers:
-        - name: publish-receipt
-          image: {{ $publisherImage | quote }}
-          imagePullPolicy: IfNotPresent
-          command: ["python3", "-B", "/receipt/publish-receipt.py"]
-          env:
-            - name: RELEASE_NAME
-              value: {{ .Release.Name | quote }}
-            - name: RELEASE_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: DELIVERY_FINGERPRINT
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.annotations['kaname.cloud/publication-delivery-fingerprint']
-          resources:
-            requests: {cpu: 20m, memory: 24Mi}
-            limits: {cpu: 200m, memory: 96Mi}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          volumeMounts:
-            - {name: work, mountPath: /work, readOnly: true}
-            - {name: receipt-script, mountPath: /receipt, readOnly: true}
-            - {name: receipt-kube, mountPath: /kube, readOnly: true}
-      volumes:
-        - name: work
-          emptyDir: {}
-        - name: owner
-          configMap:
-            name: kaname-publication-owner
-        - name: receipt-script
-          configMap:
-            name: kaname-publication-owner
-            items: [{key: publish-receipt.py, path: publish-receipt.py}]
-        - name: receipt-kube
-          projected:
-            defaultMode: 0440
-            sources:
-              - serviceAccountToken:
-                  path: token
-                  expirationSeconds: 600
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-        - name: delivery
-          configMap:
-            name: kaname-authority-delivery
-        - name: postgres-ca
-          secret:
-            secretName: kaname-postgres-ca
-            items:
-              - key: ca.crt
-                path: ca.crt
+{{- $installation := dict "root" . "annotations" $annotations "receipt" $receipt
+    "keySHA256" $keySHA256 "publisherImage" $publisherImage -}}
+{{- $subchart := .Subcharts.kaname -}}
+{{- $template := dict "BasePath" (printf "%s/charts/kaname/templates" (trimSuffix "/templates" .Template.BasePath)) -}}
+{{ include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | nindent 0 }}

@@ -12,7 +12,7 @@
 {{- fail "kaname.image must be the verified Kaname image by digest" -}}
 {{- end -}}
 {{- if or (ne .Values.kaname.authorityProtocol.participation "participant") (ne (toString (index .Values.kaname.env "KANAME_AUTHORITY_PROTOCOL__FULL_SEMANTICS")) "true") (not (empty .Values.kaname.authorityProtocol.bootstrapRuntimeRole)) -}}
-{{- fail "This installation requires Kaname FULL participant mode and separate native publication" -}}
+{{- fail "This installation requires Kaname FULL participant mode and native initial publication" -}}
 {{- end -}}
 {{- $host := "kaname-postgres-rw.prt-kaname.svc" -}}
 {{- $tls := "sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt" -}}

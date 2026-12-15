@@ -71,7 +71,8 @@ def assemble(repository, output):
 
         patch_hashes = []
         for subject, filename in (("PostgreSQL CA", "postgres-ca.patch"),
-                                  ("Migration sidecar", "migration-sidecar.patch")):
+                                  ("Migration sidecar", "migration-sidecar.patch"),
+                                  ("Publication lifecycle", "publication-lifecycle.patch")):
             patch = HERE / "patches" / filename
             subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)
@@ -83,7 +84,7 @@ def assemble(repository, output):
         merge(profile, yaml.safe_load(production.read_text()))
         default.write_text(yaml.safe_dump(profile, sort_keys=False))
 
-        # Keep the owner SQL available to the separate publication release.
+        # Keep the owner SQL available to the publication init containers.
         documents = installation / "files"
         shutil.copy2(dependency / "sql/authority-runtime-role.sql", documents)
         migration_names = subprocess.check_output(

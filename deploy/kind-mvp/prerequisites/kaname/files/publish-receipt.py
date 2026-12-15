@@ -14,10 +14,13 @@ import time
 
 RECEIPT = "kaname-publication-receipt"
 PROFILE = "kaname.cloud/publication-profile"
+PROFILE_VALUE = "initial-full-pod-v1"
 FINGERPRINT = "kaname.cloud/publication-delivery-fingerprint"
 SHA256 = re.compile(r"[0-9a-f]{64}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 UID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+SYSTEM_ID = re.compile(r"-?[1-9][0-9]{0,18}")
+DATABASE_OID = re.compile(r"[1-9][0-9]{0,9}")
 RETRIABLE_HTTP = {409, 429, 500, 502, 503, 504}
 MAX_RESPONSE = 1 << 20
 
@@ -61,6 +64,35 @@ def publication_data(bootstrap, verified, fingerprint):
             and (verified["revision"], verified.get("digest"), identity.get("CatalogID")) == (revision, digest, catalog),
             "active publication differs from the bootstrap publication")
     return {"revision": str(revision), "digest": digest, "catalogId": catalog, "deliveryFingerprint": fingerprint}
+
+
+def database_binding(database, fingerprint):
+    require(DIGEST.fullmatch(fingerprint) and SYSTEM_ID.fullmatch(database["systemIdentifier"])
+            and DATABASE_OID.fullmatch(database["databaseOID"])
+            and database["phase"] in ("uninitialized", "prepared", "transition", "active")
+            and type(database["head"]) is int and database["head"] >= 0,
+            "invalid publication database witness")
+    return {"deliveryFingerprint": fingerprint, "systemIdentifier": database["systemIdentifier"],
+            "databaseOID": database["databaseOID"]}
+
+
+def origin_data(database):
+    origin = database["origin"]
+    require(database["phase"] == "active" and database["head"] >= 1
+            and isinstance(origin, dict) and set(origin) == {"revision", "digest", "catalogId"}
+            and origin["revision"] == "1" and DIGEST.fullmatch(origin["digest"])
+            and SHA256.fullmatch(origin["catalogId"]), "database has no confirmed publication origin")
+    return origin
+
+
+def confirm_live(database, verified):
+    require(verified.get("action") == "verify-full" and type(verified.get("revision")) is int
+            and 1 <= verified["revision"] <= database["head"] and DIGEST.fullmatch(verified["digest"])
+            and SHA256.fullmatch(verified["identity"]["CatalogID"]), "cannot confirm the active publication")
+    if verified["revision"] == 1:
+        origin = origin_data(database)
+        require((verified["digest"], verified["identity"]["CatalogID"]) == (origin["digest"], origin["catalogId"]),
+                "active publication disagrees with the publication origin")
 
 
 def kube_request(namespace):
@@ -120,26 +152,50 @@ def read_receipt(request, namespace, release, fingerprint):
             and labels.get("app.kubernetes.io/managed-by") == "Helm"
             and annotations.get("meta.helm.sh/release-name") == release
             and annotations.get("meta.helm.sh/release-namespace") == namespace
-            and annotations.get(PROFILE) == "initial-full-v1" and annotations.get(FINGERPRINT) == fingerprint
+            and annotations.get(PROFILE) == PROFILE_VALUE and annotations.get(FINGERPRINT) == fingerprint
+            and (current.get("immutable") is None or type(current["immutable"]) is bool)
             and current.get("binaryData") in (None, {}), "receipt target has unexpected identity or ownership")
     return current
 
 
-def seal_receipt(request, namespace, release, data):
+def claim_receipt(request, namespace, release, database, binding):
     uid = None
-    # Re-read after success, a conflict, or a lost reply. A replaced object
-    # cannot acknowledge the update of the original UID and resourceVersion.
     for attempt in range(4):
-        current = read_receipt(request, namespace, release, data["deliveryFingerprint"])
+        current = read_receipt(request, namespace, release, binding["deliveryFingerprint"])
         current_uid = current["metadata"]["uid"]
         if uid is None:
             uid = current_uid
         require(uid == current_uid, "receipt was replaced during publication")
+        data = current.get("data")
+        if current.get("immutable") is True:
+            require(data == {**binding, **origin_data(database)}, "sealed publication receipt differs from the database origin")
+            return {"uid": uid, "mode": "sealed"}
+        require(database["head"] <= 1, "unsealed installation cannot adopt a later publication")
+        if data == binding:
+            mode = "published" if database["head"] == 1 else "unpublished"
+            return {"uid": uid, "mode": mode}
+        require(data in (None, {}), "publication claim differs from the current database")
+        require(database["head"] == 0 and database["phase"] == "uninitialized" and database["origin"] is None,
+                "an unclaimed receipt requires a fresh authority database")
+        if attempt == 3:
+            break
+        try:
+            request("PUT", {**current, "data": binding})
+        except Retry:
+            continue
+    raise Failure("publication claim could not be recorded and confirmed")
+
+
+def seal_receipt(request, namespace, release, uid, binding, data):
+    # Re-read after success, a conflict, or a lost reply. A replacement object
+    # cannot confirm a write to the resourceVersion of the original UID.
+    for attempt in range(4):
+        current = read_receipt(request, namespace, release, binding["deliveryFingerprint"])
+        require(current["metadata"]["uid"] == uid, "receipt was replaced during publication")
         if current.get("immutable") is True:
             require(current.get("data") == data, "sealed publication receipt differs")
             return
-        require(current.get("immutable") is None or current.get("immutable") is False, "invalid receipt immutability flag")
-        require(current.get("data") in (None, {}), "unsealed publication receipt already contains data")
+        require(current.get("data") == binding, "publication claim differs from the current database")
         if attempt == 3:
             break
         try:
@@ -151,11 +207,37 @@ def seal_receipt(request, namespace, release, data):
 
 def main():
     namespace, release = os.environ["RELEASE_NAMESPACE"], os.environ["RELEASE_NAME"]
-    require(namespace == "prt-kaname" and release, "invalid Kaname release identity")
+    require(namespace == "prt-kaname" and release == "kaname", "invalid Kaname release identity")
     work = Path("/work")
-    data = publication_data(decode((work / "publication.json").read_bytes()),
-                            decode((work / "verified-publication.json").read_bytes()), os.environ["DELIVERY_FINGERPRINT"])
-    seal_receipt(kube_request(namespace), namespace, release, data)
+    request = kube_request(namespace)
+    fingerprint = os.environ["DELIVERY_FINGERPRINT"]
+    if sys.argv[1:] == ["claim"]:
+        database = decode((work / "inspect.json").read_bytes())
+        binding = database_binding(database, fingerprint)
+        intent = claim_receipt(request, namespace, release, database, binding)
+        (work / "intent.json").write_text(json.dumps({**binding, **intent}))
+        (work / "mode").write_text(intent["mode"] + "\n")
+        return
+
+    require(sys.argv[1:] == ["seal"], "expected the claim or seal phase")
+    database = decode((work / "confirm.json").read_bytes())
+    binding = database_binding(database, fingerprint)
+    intent = decode((work / "intent.json").read_bytes())
+    require(intent == {**binding, "uid": intent["uid"], "mode": intent["mode"]} and UID.fullmatch(intent["uid"]),
+            "database identity changed during publication")
+    verified = decode((work / "verified-publication.json").read_bytes())
+    confirm_live(database, verified)
+    data = {**binding, **origin_data(database)}
+    if intent["mode"] == "sealed":
+        current = read_receipt(request, namespace, release, fingerprint)
+        require(current["metadata"]["uid"] == intent["uid"] and current.get("immutable") is True
+                and current.get("data") == data, "sealed publication receipt changed during startup")
+        return
+    require(intent["mode"] in ("published", "unpublished"), "invalid publication mode")
+    require(database["head"] == 1, "the initial publication advanced before its receipt was sealed")
+    derived = publication_data(decode((work / "publication.json").read_bytes()), verified, fingerprint)
+    require({**binding, **derived} == data, "verified publication disagrees with the database origin")
+    seal_receipt(request, namespace, release, intent["uid"], binding, data)
     print("Verified and sealed the Kaname initial publication receipt")
 
 

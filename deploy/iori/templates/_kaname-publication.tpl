@@ -1,64 +1,69 @@
 {{- define "iori.kanamePublicationPins" -}}
 {{- $receipt := .receipt | default dict -}}
-{{- $job := .job | default dict -}}
 {{- $deployment := .deployment | default dict -}}
-{{- $installMetadata := list (dig "metadata" (dict) $receipt) (dig "metadata" (dict) $job) -}}
-{{- if or (not $receipt.immutable) (not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .image)) -}}
+{{- $receiptMeta := dig "metadata" (dict) $receipt -}}
+{{- $deploymentMeta := dig "metadata" (dict) $deployment -}}
+{{- $profile := "initial-full-pod-v1" -}}
+{{- if not (and $receipt.immutable (empty $receipt.binaryData) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .image)) -}}
   {{- fail "API requires the immutable Kaname publication receipt and a digest-pinned Kaname image" -}}
 {{- end -}}
-{{- range $metadata := $installMetadata -}}
+{{- range $metadata := list $receiptMeta $deploymentMeta -}}
   {{- if not (and $metadata.uid (not $metadata.deletionTimestamp)
                    (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")
                    (eq (dig "annotations" "meta.helm.sh/release-name" "" $metadata) "kaname")
                    (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $metadata) "prt-kaname")
-                   (eq (dig "annotations" "kaname.cloud/publication-profile" "" $metadata) "initial-full-v1")) -}}
-    {{- fail "Kaname publication receipt and Job must belong to the current kaname release in prt-kaname" -}}
+                   (eq (dig "annotations" "kaname.cloud/publication-profile" "" $metadata) $profile)) -}}
+    {{- fail "Kaname publication receipt and Deployment must belong to the current kaname release in prt-kaname" -}}
   {{- end -}}
 {{- end -}}
-{{- $fingerprint := dig "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $job -}}
+{{- $fingerprint := dig "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $deploymentMeta -}}
+{{- $podAnnotations := dig "spec" "template" "metadata" "annotations" (dict) $deployment -}}
 {{- $data := $receipt.data | default dict -}}
 {{- if not (and (regexMatch `^sha256:[a-f0-9]{64}$` $fingerprint)
-                 (eq (dig "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $receipt) $fingerprint)
-                 (eq (dig "spec" "template" "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $job) $fingerprint)
-                 (eq (len $data) 4) (eq (get $data "deliveryFingerprint") $fingerprint)
+                 (eq (dig "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $receiptMeta) $fingerprint)
+                 (eq (get $podAnnotations "kaname.cloud/publication-delivery-fingerprint") $fingerprint)
+                 (eq (get $podAnnotations "kaname.cloud/publication-profile") $profile)
+                 (eq (len $data) 6) (eq (get $data "deliveryFingerprint") $fingerprint)
                  (eq (get $data "revision") "1")
                  (regexMatch `^sha256:[a-f0-9]{64}$` (get $data "digest"))
-                 (regexMatch `^[a-f0-9]{64}$` (get $data "catalogId"))) -}}
-  {{- fail "Kaname publication receipt must bind the initial revision and digests to the verified delivery" -}}
+                 (regexMatch `^[a-f0-9]{64}$` (get $data "catalogId"))
+                 (regexMatch `^-?[1-9][0-9]{0,18}$` (get $data "systemIdentifier"))
+                 (regexMatch `^[1-9][0-9]{0,9}$` (get $data "databaseOID"))) -}}
+  {{- fail "Kaname publication receipt must bind the initial revision and digests to the verified delivery and database" -}}
 {{- end -}}
-{{- $complete := false -}}
-{{- range (dig "status" "conditions" (list) $job) -}}
-  {{- if and (eq .type "Complete") (eq .status "True") -}}
-    {{- $complete = true -}}
+{{- $podSpec := dig "spec" "template" "spec" (dict) $deployment -}}
+{{- $initNames := list -}}
+{{- range $container := dig "initContainers" (list) $podSpec -}}
+  {{- $initNames = append $initNames $container.name -}}
+  {{- if and (has $container.name (list "migrate" "publish-catalog" "complete-publication")) (ne $container.image $.image) -}}
+    {{- fail "Kaname publication must run on the expected Kaname image" -}}
+  {{- end -}}
+  {{- if and (ne $container.name "migrate") (not (empty $container.restartPolicy)) -}}
+    {{- fail "Kaname publication must complete before the service starts" -}}
   {{- end -}}
 {{- end -}}
-{{- $verified := 0 -}}
-{{- range (dig "spec" "template" "spec" "initContainers" (list) $job) -}}
-  {{- if and (eq .name "complete-publication") (eq .image $.image) -}}
-    {{- $verified = add1 $verified -}}
-  {{- end -}}
+{{- $lifecycle := list "migrate" "inspect-database" "claim-receipt" "prepare-database" "publish-catalog"
+                       "enroll-writer-seats" "complete-publication" "confirm-database" "publish-receipt" -}}
+{{- if not (deepEqual $initNames $lifecycle) -}}
+  {{- fail "Kaname Deployment must run the complete initial publication lifecycle" -}}
 {{- end -}}
-{{- if not (and $complete (eq (toString (dig "status" "succeeded" "" $job)) "1") (eq $verified 1)) -}}
-  {{- fail "Kaname publication Job must complete with the expected Kaname image" -}}
-{{- end -}}
-{{- $deploymentMeta := dig "metadata" (dict) $deployment -}}
 {{- $generation := int (dig "generation" 0 $deploymentMeta) -}}
 {{- $replicas := int (dig "spec" "replicas" 0 $deployment) -}}
 {{- $observed := dig "status" (dict) $deployment -}}
 {{- $servingImage := "" -}}
-{{- range (dig "spec" "template" "spec" "containers" (list) $deployment) -}}
+{{- range (dig "containers" (list) $podSpec) -}}
   {{- if eq .name "kaname" -}}
     {{- $servingImage = .image -}}
   {{- end -}}
 {{- end -}}
-{{- if not (and $deploymentMeta.uid (not $deploymentMeta.deletionTimestamp)
-                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $deploymentMeta) "kaname")
-                 (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $deploymentMeta) "prt-kaname")
-                 (eq $servingImage .image) (gt $generation 0) (gt $replicas 0)
+{{- if not (and (eq $servingImage .image) (gt $generation 0) (eq $replicas 1)
+                 (eq (dig "spec" "strategy" "type" "" $deployment) "Recreate")
                  (eq (int (get $observed "observedGeneration")) $generation)
+                 (eq (int (get $observed "replicas")) $replicas)
                  (eq (int (get $observed "updatedReplicas")) $replicas)
+                 (eq (int (get $observed "readyReplicas")) $replicas)
                  (eq (int (get $observed "availableReplicas")) $replicas)) -}}
-  {{- fail "Kaname Deployment must be ready on the same pinned image as the publication Job" -}}
+  {{- fail "Kaname Deployment must be ready on the same pinned image as the publication" -}}
 {{- end -}}
 {{- dict "modelRevision" $data.revision "modelDigest" $data.digest "catalogRevision" $data.catalogId | toJson -}}
 {{- end -}}

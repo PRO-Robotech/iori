@@ -6,6 +6,23 @@ HELM_SITE_DIRECTORIES = ("deploy/iori", "deploy/kind-mvp/prerequisites")
 PREREQUISITES = HELM_SITE_DIRECTORIES[1]
 V37_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.4.tgz"
 V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
+V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
+
+V40_HELM_ADDITIONS = (
+    "deploy/iori/templates/_portal-enrollment.tpl",
+    f"{PREREQUISITES}/kaname/patches/publication-lifecycle.patch",
+)
+LEGACY_HELM_INSTALLATION_ASSETS = (
+    "deploy/iori/templates/wal-bootstrap.yaml",
+    "deploy/iori/templates/wal-genesis.yaml",
+    *(f"{PREREQUISITES}/{name}" for name in (
+        "helm/kaname-portal-enrollment/Chart.yaml",
+        "helm/kaname-portal-enrollment/README.md",
+        "helm/kaname-portal-enrollment/templates/enrollment.yaml",
+        "helm/kaname-portal-enrollment/values.yaml",
+        "kaname/templates/authority-test.yaml",
+    )),
+)
 
 HELM_EXECUTABLES = (
     "deploy/iori/render-values.py",
@@ -23,7 +40,6 @@ HELM_ASSETS = (
     "deploy/iori/crds/wal-admission.yaml",
     "deploy/iori/templates/_kube-api.tpl",
     "deploy/iori/templates/_portal-client.tpl",
-    "deploy/iori/templates/_portal-enrollment.tpl",
     "deploy/iori/templates/_private-adapter.tpl",
     "deploy/iori/templates/_vault-projection.tpl",
     "deploy/iori/templates/_kaname-publication.tpl",
@@ -129,7 +145,6 @@ HELM_ASSETS = (
         "kaname/templates/_helpers.tpl",
         "kaname/templates/authority-delivery.yaml",
         "kaname/templates/authority-publication.yaml",
-        "kaname/templates/authority-test.yaml",
         "kaname/templates/material.yaml",
         "kaname/templates/postgresql.yaml",
         "kaname/tests/test_publication_receipt.py",
@@ -148,9 +163,13 @@ HELM_ASSETS = (
 
 
 def helm_assets_for_version(version):
-    assets = HELM_ASSETS
-    if version >= 39:
-        assets = tuple(V39_KANAME_INSTALLATION if asset == V37_KANAME_INSTALLATION else asset for asset in assets)
+    if version >= 40:
+        archive = V40_KANAME_INSTALLATION
+        assets = HELM_ASSETS + V40_HELM_ADDITIONS
+    else:
+        archive = V39_KANAME_INSTALLATION if version >= 39 else V37_KANAME_INSTALLATION
+        assets = HELM_ASSETS + LEGACY_HELM_INSTALLATION_ASSETS
+    assets = tuple(archive if asset == V37_KANAME_INSTALLATION else asset for asset in assets)
     if version >= 38:
         assets += V38_HELM_ASSETS
     return assets
