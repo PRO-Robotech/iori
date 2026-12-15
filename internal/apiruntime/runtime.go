@@ -23,6 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -97,6 +98,7 @@ type MaintenanceConfig struct {
 type Config struct {
 	Listeners                apiserver.Config
 	Database                 *pgxpool.Config
+	OpenDurableCLILogin      CLILoginOpener
 	PublicKaname             access.KanameConfig
 	PrivateKaname            access.KanameConfig
 	EmptyControllerCatalog   bool
@@ -119,6 +121,10 @@ type Config struct {
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot
 	DatabaseRequests         []DatabaseRequestOffer
 }
+
+// CLILoginOpener assembles the optional login bridge with the admitted ordinary
+// writer pool. The returned close function releases its authentication clients.
+type CLILoginOpener func(context.Context, *pgxpool.Pool, store.WALAuthority) (*cliportal.PublicLogin, func() error, error)
 
 // DatabaseRequestOffer advertises one installed class in one exact Environment.
 type DatabaseRequestOffer struct {
@@ -177,11 +183,13 @@ type Authorities struct {
 }
 
 type Runtime struct {
-	server  *apiserver.Server
-	pools   *runtimePools
-	public  *access.Kaname
-	private controllerAdmission
-	vault   *access.DirectKaname
+	server        *apiserver.Server
+	pools         *runtimePools
+	public        *access.Kaname
+	private       controllerAdmission
+	vault         *access.DirectKaname
+	cliLogin      *cliportal.PublicLogin
+	closeCLILogin func() error
 }
 
 // New validates and assembles the dependency graph before binding any port.
@@ -189,6 +197,9 @@ type Runtime struct {
 func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, err error) {
 	if err := validate(cfg, authorities); err != nil {
 		return nil, err
+	}
+	if cfg.OpenDurableCLILogin != nil && cfg.Listeners.PublicLogin != nil {
+		return nil, errors.New("configure one public CLI login source")
 	}
 	// A token presented on one listener cannot also be issued for the other.
 	cfg.PublicKaname.ExcludedAudience = cfg.PrivateKaname.Audience
@@ -230,6 +241,23 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			pools.close()
 		}
 	}()
+	var cliLogin *cliportal.PublicLogin
+	var closeCLILogin func() error
+	if cfg.OpenDurableCLILogin != nil {
+		cliLogin, closeCLILogin, err = cfg.OpenDurableCLILogin(startup, pools.ordinary, authorities.WAL)
+		if err != nil {
+			return nil, fmt.Errorf("configure durable CLI login: %w", err)
+		}
+		defer func() {
+			if err != nil && closeCLILogin != nil {
+				err = errors.Join(err, closeCLILogin())
+			}
+		}()
+		if cliLogin == nil || closeCLILogin == nil {
+			return nil, errors.New("durable CLI login requires its handler and close function")
+		}
+		cfg.Listeners.PublicLogin = cliLogin
+	}
 	repository, err := store.NewWithRequestPools(pools.ordinary, pools.heavy, pools.reports, authorities.WAL)
 	if err != nil {
 		return nil, err
@@ -325,14 +353,32 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority}, nil
+	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority,
+		cliLogin: cliLogin, closeCLILogin: closeCLILogin}, nil
 }
 
-func (r *Runtime) Run(ctx context.Context) error { return r.server.Run(ctx) }
+func (r *Runtime) Run(ctx context.Context) error {
+	if r.cliLogin == nil {
+		return r.server.Run(ctx)
+	}
+	cleanup, cancel := context.WithCancel(ctx)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		r.cliLogin.RunCleanup(cleanup)
+	}()
+	err := r.server.Run(ctx)
+	cancel()
+	<-finished
+	return err
+}
 
 func (r *Runtime) Close() error {
 	r.pools.close()
 	err := errors.Join(r.public.Close(), r.private.close())
+	if r.closeCLILogin != nil {
+		err = errors.Join(err, r.closeCLILogin())
+	}
 	if r.vault != nil {
 		err = errors.Join(err, r.vault.Close())
 	}

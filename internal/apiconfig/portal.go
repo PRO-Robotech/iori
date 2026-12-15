@@ -94,7 +94,7 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 	}
 	defer clear(client.secret)
 	profile := CLILoginProfile{Origin: cfg.Origin, AllowedACRs: cfg.AllowedACRs, Kaname: cfg.Kaname}
-	handler, closePortal, err := profile.open(cfg.APIOrigin, client, !cfg.LoginOnly, apiRoots)
+	handler, closePortal, err := profile.open(cfg.APIOrigin, client, !cfg.LoginOnly, apiRoots, nil)
 	if err != nil {
 		return nil, nil, err
 	}

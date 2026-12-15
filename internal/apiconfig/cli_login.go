@@ -5,20 +5,30 @@ package apiconfig
 
 import (
 	"bytes"
+	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 // CLILoginConfig enables CLI sign-in on the existing public API listener.
 // The primary origin is also the only origin serving Iori resource APIs.
 type CLILoginConfig struct {
-	Primary           CLILoginProfile  `json:"primary"`
-	Vault             *CLILoginProfile `json:"vault,omitempty"`
-	RevisionAPICAFile string           `json:"revisionApiCaFile,omitempty"`
+	Primary           CLILoginProfile   `json:"primary"`
+	Vault             *CLILoginProfile  `json:"vault,omitempty"`
+	RevisionAPICAFile string            `json:"revisionApiCaFile,omitempty"`
+	Postgres          *CLILoginPostgres `json:"postgres,omitempty"`
+}
+
+type CLILoginPostgres struct {
+	Keys KeyRing `json:"keys"`
 }
 
 type CLILoginProfile struct {
@@ -28,6 +38,15 @@ type CLILoginProfile struct {
 }
 
 func (c CLILoginConfig) open(runtime apiruntime.Config) (_ *cliportal.PublicLogin, _ func() error, err error) {
+	return c.openWithSessions(runtime, nil)
+}
+
+type cliSessionFactory func(cliportal.SessionConfig, PortalKaname, string) (*cliportal.SessionStore, error)
+
+func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSessionFactory) (_ *cliportal.PublicLogin, _ func() error, err error) {
+	if (c.Postgres == nil) != (create == nil) {
+		return nil, nil, errors.New("durable CLI login requires the configured PostgreSQL session store")
+	}
 	if !exactHTTPSOrigin(c.Primary.Origin) || c.Primary.Kaname.Issuer != runtime.PublicKaname.Issuer ||
 		c.Primary.Kaname.Audience != runtime.PublicKaname.Audience {
 		return nil, nil, errors.New("primary CLI login requires an exact HTTPS origin and the public Kaname admission profile")
@@ -55,7 +74,7 @@ func (c CLILoginConfig) open(runtime apiruntime.Config) (_ *cliportal.PublicLogi
 			return nil, nil, errors.New("could not load trusted Iori API CA for revision links")
 		}
 	}
-	primary, closePrimary, err := c.Primary.open(c.Primary.Origin, primaryClient, revisionRoots != nil, revisionRoots)
+	primary, closePrimary, err := c.Primary.open(c.Primary.Origin, primaryClient, revisionRoots != nil, revisionRoots, create)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open primary CLI login: %w", err)
 	}
@@ -74,7 +93,7 @@ func (c CLILoginConfig) open(runtime apiruntime.Config) (_ *cliportal.PublicLogi
 		}
 	}()
 	if c.Vault != nil {
-		vault, closeVault, err = c.Vault.open(c.Primary.Origin, vaultClient, false, nil)
+		vault, closeVault, err = c.Vault.open(c.Primary.Origin, vaultClient, false, nil, create)
 		if err != nil {
 			return nil, nil, fmt.Errorf("open Vault CLI login: %w", err)
 		}
@@ -107,10 +126,17 @@ func (c CLILoginConfig) loadVaultClient(runtime apiruntime.Config, primary porta
 	return client, nil
 }
 
-func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, revisions bool, revisionRoots *x509.CertPool) (*cliportal.Handler, func() error, error) {
-	store, err := cliportal.NewSessionStore(cliportal.SessionConfig{
+func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, revisions bool, revisionRoots *x509.CertPool, create cliSessionFactory) (*cliportal.Handler, func() error, error) {
+	config := cliportal.SessionConfig{
 		PortalOrigin: p.Origin, APIOrigins: []string{apiOrigin}, AllowedACRs: p.AllowedACRs,
-	})
+	}
+	var sessions *cliportal.SessionStore
+	var err error
+	if create == nil {
+		sessions, err = cliportal.NewSessionStore(config)
+	} else {
+		sessions, err = create(config, p.Kaname, client.id)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
@@ -120,9 +146,9 @@ func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, revisi
 	}
 	var handler *cliportal.Handler
 	if revisions {
-		handler, err = cliportal.NewHandler(p.Origin, store, backend, apiOrigin, revisionRoots)
+		handler, err = cliportal.NewHandler(p.Origin, sessions, backend, apiOrigin, revisionRoots)
 	} else {
-		handler, err = cliportal.NewLoginHandler(p.Origin, store, backend)
+		handler, err = cliportal.NewLoginHandler(p.Origin, sessions, backend)
 	}
 	if err != nil {
 		return nil, nil, errors.Join(err, backend.Close())
@@ -131,4 +157,60 @@ func (p CLILoginProfile) open(apiOrigin string, client portalOAuthClient, revisi
 		handler.CloseIdleConnections()
 		return backend.Close()
 	}, nil
+}
+
+func (c Config) openDurableCLILogin(ctx context.Context, runtime apiruntime.Config, pool *pgxpool.Pool, wal store.WALAuthority) (*cliportal.PublicLogin, func() error, error) {
+	if c.CLILogin == nil || c.CLILogin.Postgres == nil || wal == nil {
+		return nil, nil, errors.New("durable CLI login requires its PostgreSQL profile and WAL authority")
+	}
+	if err := store.CheckCLILoginRuntime(ctx, pool); err != nil {
+		return nil, nil, err
+	}
+	ring := c.CLILogin.Postgres.Keys
+	keys, err := ring.Load()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load durable CLI session keys: %w", err)
+	}
+	defer func() {
+		for _, key := range keys {
+			clear(key)
+		}
+	}()
+	if err := c.checkDedicatedCLILoginKeys(keys); err != nil {
+		return nil, nil, err
+	}
+	return c.CLILogin.openWithSessions(runtime, func(config cliportal.SessionConfig, kaname PortalKaname, clientID string) (*cliportal.SessionStore, error) {
+		return cliportal.NewPostgresSessionStore(pool, wal, config, cliportal.PostgresSessionBinding{
+			InstallationID: c.InstallationID, Issuer: kaname.Issuer, Audience: kaname.Audience, ClientID: clientID,
+		}, ring.Active, keys)
+	})
+}
+
+func (c Config) checkDedicatedCLILoginKeys(keys map[string][]byte) error {
+	cli := make(map[[sha256.Size]byte]struct{}, len(keys))
+	for _, key := range keys {
+		cli[sha256.Sum256(key)] = struct{}{}
+	}
+	var paths []string
+	for _, ring := range []KeyRing{c.PreconditionKeys, c.CursorKeys, c.VaultDigestKeys} {
+		for _, file := range ring.Files {
+			paths = append(paths, file)
+		}
+	}
+	if p := c.Platform.Vault.Protected; p != nil {
+		paths = append(paths, p.BodyKeyFile)
+	}
+	for _, path := range paths {
+		material, err := readMaterial(path, maxRingKeySize, true)
+		if err != nil {
+			clear(material)
+			return errors.New("could not verify CLI session key separation")
+		}
+		digest := sha256.Sum256(material)
+		clear(material)
+		if _, reused := cli[digest]; reused {
+			return errors.New("durable CLI session keys must be dedicated to the login store")
+		}
+	}
+	return nil
 }

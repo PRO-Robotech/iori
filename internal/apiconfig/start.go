@@ -8,12 +8,16 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -77,7 +81,12 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		defer clear(loaded.Vault.Protected.BodyKey)
 	}
 	var closeLogin func() error
-	if config.CLILogin != nil {
+	if config.CLILogin != nil && config.CLILogin.Postgres != nil {
+		admission := loaded
+		loaded.OpenDurableCLILogin = func(ctx context.Context, pool *pgxpool.Pool, wal store.WALAuthority) (*cliportal.PublicLogin, func() error, error) {
+			return config.openDurableCLILogin(ctx, admission, pool, wal)
+		}
+	} else if config.CLILogin != nil {
 		loaded.Listeners.PublicLogin, closeLogin, err = config.CLILogin.open(loaded)
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure public CLI login: %w", err)

@@ -56,3 +56,21 @@ func (c *PublicLogin) Mount(api http.Handler, accepting func() bool) http.Handle
 		login.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
+
+// RunCleanup prunes expired rows on the serving API lifecycle. The PostgreSQL
+// function handles both login scopes, with at most one batch per call.
+func (c *PublicLogin) RunCleanup(ctx context.Context) {
+	if c.primary.sessions.binding == nil {
+		return
+	}
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			_, _ = c.primary.sessions.PruneExpired(ctx)
+		}
+	}
+}

@@ -6,6 +6,7 @@ package cliportal
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"math"
 	"net/netip"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const sessionStorageTimeout = 2 * time.Second
@@ -21,6 +24,7 @@ const sessionStorageTimeout = 2 * time.Second
 // storage performs no schema changes and creates no additional pool.
 type postgresSessionStorage struct {
 	pool  *pgxpool.Pool
+	wal   store.WALAuthority
 	scope [sha256.Size]byte
 	keys  *sessionKeys
 }
@@ -38,12 +42,12 @@ type PostgresSessionBinding struct {
 
 // NewPostgresSessionStore shares sessions across replicas of one login handler.
 // The caller supplies the installed Iori writer pool and a dedicated key ring.
-func NewPostgresSessionStore(pool *pgxpool.Pool, config SessionConfig, binding PostgresSessionBinding, activeKey string, secrets map[string][]byte) (*SessionStore, error) {
+func NewPostgresSessionStore(pool *pgxpool.Pool, wal store.WALAuthority, config SessionConfig, binding PostgresSessionBinding, activeKey string, secrets map[string][]byte) (*SessionStore, error) {
 	keys, err := newSessionKeys(activeKey, secrets)
 	if err != nil {
 		return nil, err
 	}
-	storage, err := newPostgresSessionStorage(pool, sessionScope{
+	storage, err := newPostgresSessionStorage(pool, wal, sessionScope{
 		InstallationID: binding.InstallationID, Configuration: config,
 		Issuer: binding.Issuer, Audience: binding.Audience, ClientID: binding.ClientID,
 	}, keys)
@@ -64,15 +68,15 @@ func (s *SessionStore) PruneExpired(ctx context.Context) (int64, error) {
 	return s.storage.pruneExpired(ctx)
 }
 
-func newPostgresSessionStorage(pool *pgxpool.Pool, scope sessionScope, keys *sessionKeys) (*postgresSessionStorage, error) {
-	if pool == nil || keys == nil || keys.ciphers[keys.active] == nil {
-		return nil, errors.New("durable CLI sessions require the installed database pool and key ring")
+func newPostgresSessionStorage(pool *pgxpool.Pool, wal store.WALAuthority, scope sessionScope, keys *sessionKeys) (*postgresSessionStorage, error) {
+	if pool == nil || wal == nil || keys == nil || keys.ciphers[keys.active] == nil {
+		return nil, errors.New("durable CLI sessions require the installed database pool, WAL authority and key ring")
 	}
 	digest, err := scope.digest()
 	if err != nil {
 		return nil, err
 	}
-	return &postgresSessionStorage{pool: pool, scope: digest, keys: keys}, nil
+	return &postgresSessionStorage{pool: pool, wal: wal, scope: digest, keys: keys}, nil
 }
 
 func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, build func(time.Time) (*session, error)) (storedSession, error) {
@@ -81,12 +85,36 @@ func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, bu
 	}
 	ctx, cancel := context.WithTimeout(ctx, sessionStorageTimeout)
 	defer cancel()
-	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	var created storedSession
+	var result error
+	err := p.scopedTransaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		var err error
+		created, err = p.createSession(ctx, tx, peer, build)
+		if errors.Is(err, ErrSessionRateLimited) {
+			// A rate denial can still close a prior revision viewer.
+			result = err
+			return true, nil
+		}
+		return err == nil, err
+	})
 	if err != nil {
 		return storedSession{}, ErrSessionUnavailable
 	}
-	defer tx.Rollback(ctx)
+	return created, result
+}
 
+func (p *postgresSessionStorage) scopedTransaction(ctx context.Context, mode pgx.TxAccessMode, apply func(pgx.Tx) (bool, error)) error {
+	// The OAuth ceremony is installation-scoped before a user is authenticated.
+	// Use the same WAL admission as the API, without attaching a tenant address.
+	return store.WithWALLocalFlush(ctx, p.pool, p.wal, pgx.ReadCommitted, mode, func(tx pgx.Tx) (bool, error) {
+		if _, err := tx.Exec(ctx, `SELECT pg_catalog.set_config('iori.cli_login_scope', $1, true)`, hex.EncodeToString(p.scope[:])); err != nil {
+			return false, ErrSessionUnavailable
+		}
+		return apply(tx)
+	})
+}
+
+func (p *postgresSessionStorage) createSession(ctx context.Context, tx pgx.Tx, peer netip.Addr, build func(time.Time) (*session, error)) (storedSession, error) {
 	// The empty peer is this scope's global window. Initialize and lock it before
 	// counting live rows or spending either quota, including on other replicas.
 	const initWindow = `INSERT INTO iori.cli_login_windows (scope, peer_hash, ends_at, hits)
@@ -140,9 +168,6 @@ func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, bu
 		limited = active >= maxLiveSessions
 	}
 	if limited {
-		if row.revision != nil && tx.Commit(ctx) != nil {
-			return storedSession{}, ErrSessionUnavailable
-		}
 		return storedSession{}, ErrSessionRateLimited
 	}
 	sealed, err := p.keys.seal(p.scope, row, entry)
@@ -158,7 +183,7 @@ func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, bu
 	if err := p.spendWindow(ctx, tx, global, total); err != nil {
 		return storedSession{}, ErrSessionUnavailable
 	}
-	if err := p.spendWindow(ctx, tx, peerHash, source); err != nil || tx.Commit(ctx) != nil {
+	if err := p.spendWindow(ctx, tx, peerHash, source); err != nil {
 		return storedSession{}, ErrSessionUnavailable
 	}
 	return storedSession{entry: entry, version: row.version, now: now}, nil
@@ -193,7 +218,24 @@ func sessionDatabaseTime(ctx context.Context, query sessionQueryer) (time.Time, 
 func (p *postgresSessionStorage) read(ctx context.Context, lookup sessionLookup) (storedSession, error) {
 	ctx, cancel := context.WithTimeout(ctx, sessionStorageTimeout)
 	defer cancel()
-	return p.readWith(ctx, p.pool, lookup, false)
+	var current storedSession
+	var missing bool
+	err := p.scopedTransaction(ctx, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		var err error
+		current, err = p.readWith(ctx, tx, lookup, false)
+		if errors.Is(err, ErrSessionNotFound) {
+			missing = true
+			return false, nil
+		}
+		return err == nil, err
+	})
+	if err != nil {
+		return storedSession{}, ErrSessionUnavailable
+	}
+	if missing {
+		return storedSession{}, ErrSessionNotFound
+	}
+	return current, nil
 }
 
 func (p *postgresSessionStorage) readWith(ctx context.Context, query sessionQueryer, lookup sessionLookup, lock bool) (storedSession, error) {
@@ -232,32 +274,35 @@ func (p *postgresSessionStorage) change(ctx context.Context, lookup sessionLooku
 	}
 	ctx, cancel := context.WithTimeout(ctx, sessionStorageTimeout)
 	defer cancel()
-	tx, err := p.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	var version int64
+	var result error
+	err := p.scopedTransaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		current, err := p.readWith(ctx, tx, lookup, true)
+		if errors.Is(err, ErrSessionNotFound) || err == nil && expected != 0 && current.version != expected {
+			result = ErrSessionNotFound
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		now, err := sessionDatabaseTime(ctx, tx)
+		if err != nil {
+			return false, err
+		}
+		if !current.entry.deadline().After(now) {
+			result = ErrSessionNotFound
+			return false, nil
+		}
+		id := current.entry.id
+		var change sessionChange
+		change, result = apply(current.entry, now)
+		if current.entry.id != id {
+			return false, ErrSessionUnavailable
+		}
+		version, err = p.persistChange(ctx, tx, change, current, now)
+		return err == nil, err
+	})
 	if err != nil {
-		return 0, ErrSessionUnavailable
-	}
-	defer tx.Rollback(ctx)
-	current, err := p.readWith(ctx, tx, lookup, true)
-	if err != nil {
-		return 0, err
-	}
-	if expected != 0 && current.version != expected {
-		return 0, ErrSessionNotFound
-	}
-	now, err := sessionDatabaseTime(ctx, tx)
-	if err != nil {
-		return 0, err
-	}
-	if !current.entry.deadline().After(now) {
-		return 0, ErrSessionNotFound
-	}
-	id := current.entry.id
-	change, result := apply(current.entry, now)
-	if current.entry.id != id {
-		return 0, ErrSessionUnavailable
-	}
-	version, err := p.persistChange(ctx, tx, change, current, now)
-	if err != nil || tx.Commit(ctx) != nil {
 		return 0, ErrSessionUnavailable
 	}
 	return version, result
@@ -304,21 +349,12 @@ func (p *postgresSessionStorage) persistChange(ctx context.Context, tx pgx.Tx, c
 func (p *postgresSessionStorage) pruneExpired(ctx context.Context) (int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, sessionStorageTimeout)
 	defer cancel()
-	const query = `WITH expired_sessions AS (
-		SELECT scope, session_hash FROM iori.cli_login_sessions WHERE expires_at <= pg_catalog.now()
-		ORDER BY expires_at LIMIT 64 FOR UPDATE SKIP LOCKED
-	), expired_windows AS (
-		SELECT scope, peer_hash FROM iori.cli_login_windows WHERE ends_at <= pg_catalog.now() AND octet_length(peer_hash) != 0
-		ORDER BY ends_at LIMIT 64 FOR UPDATE SKIP LOCKED
-	), deleted_sessions AS (
-		DELETE FROM iori.cli_login_sessions AS s USING expired_sessions AS e
-		WHERE (s.scope, s.session_hash) = (e.scope, e.session_hash) RETURNING 1
-	), deleted_windows AS (
-		DELETE FROM iori.cli_login_windows AS w USING expired_windows AS e
-		WHERE (w.scope, w.peer_hash) = (e.scope, e.peer_hash) RETURNING 1
-	) SELECT (SELECT count(*) FROM deleted_sessions) + (SELECT count(*) FROM deleted_windows)`
 	var pruned int64
-	if err := p.pool.QueryRow(ctx, query).Scan(&pruned); err != nil {
+	err := p.scopedTransaction(ctx, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		err := tx.QueryRow(ctx, `SELECT iori.prune_cli_login()`).Scan(&pruned)
+		return err == nil, err
+	})
+	if err != nil {
 		return 0, ErrSessionUnavailable
 	}
 	return pruned, nil

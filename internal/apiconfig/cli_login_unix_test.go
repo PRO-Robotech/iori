@@ -6,6 +6,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +14,26 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 )
+
+func TestOpenPublicCLILoginRequiresDurableDependencies(t *testing.T) {
+	profile := &CLILoginConfig{Postgres: &CLILoginPostgres{}}
+	if handler, closeLogin, err := profile.open(apiruntime.Config{}); handler != nil || closeLogin != nil || err == nil {
+		t.Fatal("durable CLI profile silently selected in-memory sessions")
+	}
+	dir := protectedFixtureDir(t)
+	sessions := bytes.Repeat([]byte{3}, 32)
+	cursor := writeFile(t, dir, "cursor-key", sessions, 0600)
+	cfg := Config{CLILogin: profile, CursorKeys: KeyRing{Active: "v1", Files: map[string]string{"v1": cursor}}}
+	if err := cfg.checkDedicatedCLILoginKeys(map[string][]byte{"v1": sessions}); err == nil {
+		t.Fatal("durable CLI accepted a key used by another API purpose")
+	}
+	if err := cfg.checkDedicatedCLILoginKeys(map[string][]byte{"v1": bytes.Repeat([]byte{4}, 32)}); err != nil {
+		t.Fatal(err)
+	}
+	if handler, closeLogin, err := cfg.openDurableCLILogin(t.Context(), apiruntime.Config{}, nil, nil); handler != nil || closeLogin != nil || err == nil {
+		t.Fatal("durable CLI profile opened without its WAL writer")
+	}
+}
 
 func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 	const issuer = "https://kaname.test"

@@ -18,7 +18,8 @@ import (
 )
 
 func TestPostgresCLILoginHTTPAcrossReplicas(t *testing.T) {
-	firstPool, secondPool := sessionPostgresFixture(t)
+	_, firstPool, secondPool := sessionPostgresFixture(t)
+	wal := &cliSessionFixtureWAL{}
 	primaryKaname, fixture := newKanameOAuthFixture(t)
 	newKaname := func(config KanameConfig) *Kaname {
 		t.Helper()
@@ -39,7 +40,7 @@ func TestPostgresCLILoginHTTPAcrossReplicas(t *testing.T) {
 	makeHandler := func(pool *pgxpool.Pool, backend *Kaname, config KanameConfig) (*Handler, *SessionStore) {
 		t.Helper()
 		origin := strings.TrimSuffix(config.RedirectURI, KanameOAuthCallbackPath)
-		store, err := NewPostgresSessionStore(pool, SessionConfig{
+		store, err := NewPostgresSessionStore(pool, wal, SessionConfig{
 			PortalOrigin: origin, APIOrigins: []string{kanameFixtureAudience}, AllowedACRs: []string{"1", "2"},
 		}, PostgresSessionBinding{
 			InstallationID: "test-iori", Issuer: config.Origin, Audience: config.TokenProfile.Audience, ClientID: config.ClientID,
@@ -181,12 +182,26 @@ func TestPostgresCLILoginHTTPAcrossReplicas(t *testing.T) {
 		t.Fatal("more than one replica redeemed or verified the claim, or a token escaped fresh verification")
 	}
 	assertStatus(reply(first, http.MethodPost, browser.path+":redeem", jsonType, redeem, nil), http.StatusNotFound)
+	uncertain := begin()
+	assertStatus(reply(second, http.MethodGet, uncertain.callback, "", "", uncertain.cookie), http.StatusSeeOther)
+	uncertainRedeem := approve(uncertain)
+	// Claim confirmation succeeds, Kaname checks the credential, and deletion
+	// commits. Only its final WAL confirmation fails, so the JWT stays withheld.
+	wal.failAt.Store(wal.confirms.Load() + 2)
+	checked = fixture.revocations.Load()
+	refused := reply(first, http.MethodPost, uncertain.path+":redeem", jsonType, uncertainRedeem, nil)
+	assertStatus(refused, http.StatusServiceUnavailable)
+	if fixture.revocations.Load() != checked+1 || bytes.Contains(refused.Body.Bytes(), []byte(bearer)) {
+		t.Fatal("a verified credential escaped an unconfirmed PostgreSQL consumption")
+	}
+	wal.failAt.Store(0)
+	assertStatus(reply(second, http.MethodPost, uncertain.path+":redeem", jsonType, uncertainRedeem, nil), http.StatusNotFound)
 
 	lost := begin()
 	fixture.reply.Store(&kanameOAuthReply{drop: true})
 	assertStatus(reply(second, http.MethodGet, lost.callback, "", "", lost.cookie), http.StatusServiceUnavailable)
 	assertStatus(reply(first, http.MethodGet, lost.callback, "", "", lost.cookie), http.StatusNotFound)
-	if fixture.exchanges.Load() != 2 {
+	if fixture.exchanges.Load() != 3 {
 		t.Fatal("a different replica retried the authorization code after an unknown exchange outcome")
 	}
 }
