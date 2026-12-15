@@ -102,6 +102,41 @@ func TestAccountDiscoveryFindsNewAssignmentAndRecoversAfterRestart(t *testing.T)
 	}
 }
 
+func TestAccountDiscoveryRequiresOwnersForAssignedAccount(t *testing.T) {
+	template := Enrollment{Address: fenceproof.Address{AccountID: "home-account"}}
+	foreign := fenceproof.Address{AccountID: "personal-account", ProjectID: "personal-project"}
+	reader := accountDiscoveryReader{discoveryReader: discoveryReader{
+		list: func(_ context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+			if request.GetProjectId() != foreign.ProjectID {
+				t.Fatalf("unexpected assigned Project: %v", request)
+			}
+			return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{{
+				Address: &ioriv1.EnvironmentAddress{
+					AccountId: foreign.AccountID, ProjectId: foreign.ProjectID,
+					ApplicationId: "iap-00000000000000001", EnvironmentId: "ien-00000000000000001",
+				},
+				Generation: 1, Mode: "pending_barrier",
+			}}}, nil
+		},
+		get: func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+			t.Fatal("a foreign target reached reconciliation without owner enrollment")
+			return nil, nil
+		},
+	}, listProjects: func(context.Context, *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+		return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{foreign.ProjectID}}, nil
+	}}
+	c := Controller{reader: reader, account: &accountDiscovery{reader: reader, template: template, ready: true}}
+	var events []Event
+	var observed error
+	c.PollWithDiscovery(t.Context(), func(event Event) {
+		events = append(events, event)
+	}, func(err error) { observed = err })
+	if !errors.Is(observed, errDiscoveryOwnerEnrollment) || c.account.ready ||
+		len(events) != 1 || events[0].Address != foreign || !errors.Is(events[0].Err, observed) {
+		t.Fatalf("discovery without the personal Account owners = %v, ready=%v, events=%v", observed, c.account.ready, events)
+	}
+}
+
 func TestAccountDiscoveryRejectsMalformedProjectTraversal(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

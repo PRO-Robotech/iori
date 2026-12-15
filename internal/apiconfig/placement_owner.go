@@ -61,18 +61,25 @@ func (cfg InitialWorkloadPlacementConfig) load(ctx context.Context, profiles api
 	if profiles == nil || !ownerhttp.ValidPeerURI(cfg.ControllerPeerURI) {
 		return nil, errors.New("initial workload placement requires an enrolled controller peer")
 	}
-	available := func(ctx context.Context) (bool, error) {
-		profile, found, err := profiles.ReadControllerProfile(ctx, cfg.ControllerPeerURI)
-		return found && profile.Valid() && profile.PeerURI == cfg.ControllerPeerURI &&
+	matches := func(profile apigrpc.ControllerProfile) bool {
+		return profile.Valid() && profile.PeerURI == cfg.ControllerPeerURI &&
 			profile.AccountID == cfg.AccountID && profile.SubjectID == "service_account:"+cfg.ControllerID &&
-			clients[profile.ClientID] == cfg.ControllerID, err
+			clients[profile.ClientID] == cfg.ControllerID
 	}
-	if allowed, err := available(ctx); err != nil || !allowed || ctx.Err() != nil {
+	profile, found, err := profiles.ReadControllerProfile(ctx, cfg.ControllerPeerURI)
+	if err != nil || !found || !matches(profile) || ctx.Err() != nil {
 		return nil, errors.New("initial workload placement controller does not match its enrolled peer and Account")
+	}
+	available := func(ctx context.Context) (bool, error) {
+		current, found, err := profiles.ReadControllerProfile(ctx, cfg.ControllerPeerURI)
+		if profile.InstallationProjects {
+			return found && current == profile, err
+		}
+		return found && !current.InstallationProjects && matches(current), err
 	}
 	return &effectreadback.InitialWorkloadPlacement{
 		AccountID: cfg.AccountID, ControllerID: cfg.ControllerID, TargetID: cfg.WorkloadTargetID,
-		ControllerAvailable: available,
+		InstallationProjects: profile.InstallationProjects, ControllerAvailable: available,
 	}, nil
 }
 

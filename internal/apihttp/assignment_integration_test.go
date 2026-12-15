@@ -57,6 +57,8 @@ type assignmentAuthorities struct {
 	*testAuthorities
 	planner                                                      service.AssignmentPlanAuthority
 	controllerPermission                                         func(context.Context, access.Actor, string, string, string) (bool, error)
+	installationHomeAccount                                      string
+	installationProjects                                         atomic.Bool
 	denyAssign, denyTarget, denyProject, denyBarrier, denyStatus atomic.Bool
 	profileDown, planDown, planChanged, planOutdated             atomic.Bool
 	targetCheck, planCheck, mutationPlanCheck, confirmationCheck atomic.Pointer[assignmentGate]
@@ -139,11 +141,18 @@ func (a *assignmentAuthorities) Authenticate(ctx context.Context, bearer string)
 		if bearer == "rotated-client" {
 			subject = controllerA
 		}
-		return access.Actor{SubjectID: "service_account:" + subject, ClientID: client, AccountID: fixtureAccount,
+		return access.Actor{SubjectID: "service_account:" + subject, ClientID: client, AccountID: a.controllerAccount(subject),
 			ExpiresAt: time.Now().Add(time.Minute)}, nil
 	default:
 		return a.testAuthorities.Authenticate(ctx, bearer)
 	}
+}
+
+func (a *assignmentAuthorities) controllerAccount(subject string) string {
+	if subject == controllerA && a.installationHomeAccount != "" {
+		return a.installationHomeAccount
+	}
+	return fixtureAccount
 }
 
 func (a *assignmentAuthorities) Check(ctx context.Context, actor access.Actor, object, relation string) (bool, error) {
@@ -210,8 +219,9 @@ func (a *assignmentAuthorities) ReadControllerProfile(_ context.Context, peer st
 	default:
 		return apigrpc.ControllerProfile{}, false, nil
 	}
-	return apigrpc.ControllerProfile{PeerURI: peer, AccountID: fixtureAccount,
-		SubjectID: "service_account:" + subject, ClientID: "client-" + subject}, true, nil
+	return apigrpc.ControllerProfile{PeerURI: peer, AccountID: a.controllerAccount(subject),
+		SubjectID: "service_account:" + subject, ClientID: "client-" + subject,
+		InstallationProjects: subject == controllerA && a.installationProjects.Load()}, true, nil
 }
 
 func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {

@@ -20,6 +20,10 @@ type Actor struct {
 	Level     int
 	ExpiresAt time.Time
 
+	// InstallationController is set by private mTLS admission from the enrolled
+	// profile. It is independent of the verified Kaname identity and its Account.
+	InstallationController bool
+
 	verification *actorVerification
 }
 

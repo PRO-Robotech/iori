@@ -40,6 +40,7 @@ type AssignmentRecord struct {
 	Targets                  []FenceTarget
 	TargetsDigest            string
 	InitialWorkloadPlacement bool
+	ControllerHomeAccountID  string
 }
 
 type AssignmentState struct {
@@ -59,6 +60,7 @@ type AssignmentRequest struct {
 	Targets                              []FenceTarget
 	TargetsDigest                        string
 	InitialWorkloadPlacement             bool
+	ControllerHomeAccountID              string
 }
 
 // RequestAssignment appends a pending generation and its receipt in one transaction.
@@ -97,6 +99,11 @@ func (s *Store) RequestAssignment(ctx context.Context, request AssignmentRequest
 		}
 		args := append(address.args(), request.ControllerSubjectID, request.ExpectedGeneration, request.ExpectedRevision,
 			request.Targets, request.TargetsDigest, receipt.ID)
+		if request.ControllerHomeAccountID != "" {
+			appendGeneration = `SELECT assigned_generation, assigned_at
+				FROM iori.request_installation_workload_assignment($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`
+			args = append(args, request.ControllerHomeAccountID)
+		}
 		if err := tx.QueryRow(ctx, appendGeneration, args...).Scan(&receipt.AssignmentGeneration, &receipt.CommittedAt); err != nil {
 			return false, assignmentWriteError(err)
 		}
@@ -150,7 +157,7 @@ func (s *Store) FindAssignmentReceipt(ctx context.Context, address Address, subj
 const assignmentRecordColumns = `g.generation, g.controller_subject_id, g.requested_at, a.activated_at,
 	COALESCE(g.requested_boundary, g.requested_at + interval '1 second'),
 	COALESCE(a.activated_boundary, a.activated_at + interval '1 second'), g.targets, g.targets_digest,
-	g.initial_workload_placement`
+	g.initial_workload_placement, g.controller_home_account_id`
 
 // ReadAssignment returns the assignment, declaration, image policy, and open retirements in one snapshot.
 // An activation is historical whenever its generation differs from the latest request.
@@ -264,6 +271,29 @@ func (s *Store) ListAssignedControllerProjects(ctx context.Context, account, sub
 	return projects, nil
 }
 
+// ListInstallationControllerProjects reads current candidate Projects for one
+// installation identity. The API proves Project access before disclosing them.
+func (s *Store) ListInstallationControllerProjects(ctx context.Context, homeAccount, subject, after string, limit int) ([]Address, error) {
+	var projects []Address
+	err := s.protected(ctx, Address{AccountID: homeAccount}, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		rows, err := tx.Query(ctx, `SELECT account_id, project_id FROM iori.installation_controller_projects($1, $2, $3)
+			ORDER BY project_id COLLATE pg_catalog."C"`, subject, after, limit)
+		if err != nil {
+			return false, fmt.Errorf("query installation controller projects: %w", err)
+		}
+		projects, err = pgx.CollectRows(rows, func(row pgx.CollectableRow) (Address, error) {
+			var project Address
+			err := row.Scan(&project.AccountID, &project.ProjectID)
+			return project, err
+		})
+		if err != nil {
+			return false, fmt.Errorf("read installation controller projects: %w", err)
+		}
+		return true, nil
+	})
+	return projects, err
+}
+
 // ListControllerTargets returns current targets in canonical environment-ID order.
 // The latest assignment is complete. Current includes only the revision for list summaries.
 func (s *Store) ListControllerTargets(ctx context.Context, project Address, subject string) ([]AssignmentState, error) {
@@ -322,7 +352,7 @@ func (s *Store) ListControllerTargets(ctx context.Context, project Address, subj
 func scanAssignmentRecord(row pgx.Row, record *AssignmentRecord, trailing ...any) error {
 	fields := []any{&record.Generation, &record.ControllerSubjectID, &record.RequestedAt, &record.ActivatedAt,
 		&record.RequestedBoundary, &record.ActivatedBoundary, &record.Targets, &record.TargetsDigest,
-		&record.InitialWorkloadPlacement}
+		&record.InitialWorkloadPlacement, &record.ControllerHomeAccountID}
 	if err := row.Scan(append(fields, trailing...)...); err != nil {
 		return err
 	}

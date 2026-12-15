@@ -44,6 +44,7 @@ V43_HELM_ADDITIONS = (
 V42_CLI_LOGIN_MIGRATION = "20261215020000_cli_login_sessions.sql"
 CONTROLLER_DISCOVERY_MIGRATION = "20261215030000_controller_project_discovery.sql"
 INITIAL_WORKLOAD_PLACEMENT_MIGRATION = "20261215040000_initial_workload_placements.sql"
+INSTALLATION_CONTROLLER_PROJECTS_MIGRATION = "20261215050000_installation_controller_projects.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -243,6 +244,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         for asset in V43_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
             (self.bundle / asset).unlink()
+        self.remove_last_migration(INSTALLATION_CONTROLLER_PROJECTS_MIGRATION, "installationControllerProjectsSQL")
         self.remove_last_migration(INITIAL_WORKLOAD_PLACEMENT_MIGRATION, "initialWorkloadPlacementsSQL")
         self.remove_last_migration(CONTROLLER_DISCOVERY_MIGRATION, "controllerProjectDiscoverySQL")
         self.metadata["version"] = 42
@@ -1278,7 +1280,7 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v43_requires_the_combined_installation_assets(self):
         self.assertEqual(self.metadata["version"], 43)
         self.assertEqual(set(self.metadata["components"]), set(V41_COMPONENTS))
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215040000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215050000")
         wal = "deploy/postgresql/wal-genesis.sql"
         self.assertEqual((self.bundle / wal).read_bytes(), (SCRIPTS.parent / wal).read_bytes())
         self.assert_packaged_helm_assets(V43_HELM_ADDITIONS)

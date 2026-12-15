@@ -66,7 +66,7 @@ func openClient(cfg Config, access controllertransport.Access) (*Client, error) 
 }
 
 // ListAssignedProjects reads one page of Projects assigned to the current
-// authenticated controller in its Account.
+// authenticated controller and authorized by Iori for that identity.
 func (c *CoordinatorClient) ListAssignedProjects(ctx context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
 	ctx, cancel := c.callContext(ctx)
 	defer cancel()

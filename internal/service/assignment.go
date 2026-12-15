@@ -39,6 +39,7 @@ type AssignmentRepository interface {
 	RequestAssignment(context.Context, store.AssignmentRequest) (*store.Receipt, error)
 	ListControllerTargets(context.Context, store.Address, string) ([]store.AssignmentState, error)
 	ListAssignedControllerProjects(ctx context.Context, account, subject, after string, limit int) ([]string, error)
+	ListInstallationControllerProjects(ctx context.Context, homeAccount, subject, after string, limit int) ([]store.Address, error)
 }
 
 // AssignmentPlanAuthority attests the exact controller's eligibility and the
@@ -80,6 +81,9 @@ type AssignmentPlan struct {
 	// InitialWorkloadPlacement binds the new Environment to the installation's
 	// workload owner in the same transaction as the assignment receipt.
 	InitialWorkloadPlacement bool
+	// ControllerHomeAccountID pins the enrolled installation identity for a
+	// first logical assignment in a different Account.
+	ControllerHomeAccountID string
 	// Outdated indicates a trusted topology change that invalidates an existing
 	// plan even when the required areas still fit within the original set.
 	Outdated bool
@@ -216,6 +220,15 @@ func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, c
 	if !ok || plan.Outdated {
 		return store.AssignmentRequest{}, apierror.Dependency()
 	}
+	if plan.ControllerHomeAccountID != "" {
+		if !plan.InitialWorkloadPlacement || !kanameIDPattern.MatchString(plan.ControllerHomeAccountID) ||
+			plan.ControllerHomeAccountID == intent.Address.AccountID {
+			return store.AssignmentRequest{}, apierror.Dependency()
+		}
+		if err := s.checkCanonicalControllerProject(ctx, intent.Address); err != nil {
+			return store.AssignmentRequest{}, err
+		}
+	}
 	if plan.InitialWorkloadPlacement {
 		if generation != 0 || query.Revision != 0 || len(targets) != 1 || targets[0].Kind != "workloads" {
 			return store.AssignmentRequest{}, apierror.Dependency()
@@ -236,6 +249,7 @@ func (s *Service) prepareAssignment(ctx context.Context, intent store.Receipt, c
 	return store.AssignmentRequest{
 		Receipt: intent, RequestID: caller.requestID, ControllerSubjectID: subject, ExpectedGeneration: expected,
 		ExpectedRevision: query.Revision, Targets: targets, TargetsDigest: digest, InitialWorkloadPlacement: plan.InitialWorkloadPlacement,
+		ControllerHomeAccountID: plan.ControllerHomeAccountID,
 	}, nil
 }
 
@@ -397,7 +411,7 @@ func (s *Service) assignmentPlanState(ctx context.Context, state store.Assignmen
 	if !ok {
 		return "", apierror.Dependency()
 	}
-	if plan.Outdated {
+	if plan.Outdated || plan.ControllerHomeAccountID != latest.ControllerHomeAccountID {
 		return "outdated", nil
 	}
 	for _, target := range required {

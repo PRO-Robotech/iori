@@ -77,6 +77,7 @@ func (r *fileControllerProfiles) load() (map[string]apigrpc.ControllerProfile, e
 		return nil, fmt.Errorf("controller profiles require a profiles array with at most %d entries", maxControllerProfiles)
 	}
 	profiles := make(map[string]apigrpc.ControllerProfile, len(document.Profiles))
+	var installationSubject string
 	for index, profile := range document.Profiles {
 		if !profile.Valid() {
 			return nil, fmt.Errorf("controller profiles entry %d has an invalid controller binding", index)
@@ -84,7 +85,18 @@ func (r *fileControllerProfiles) load() (map[string]apigrpc.ControllerProfile, e
 		if _, exists := profiles[profile.PeerURI]; exists {
 			return nil, fmt.Errorf("controller profiles entry %d has a duplicate peerUri", index)
 		}
+		if profile.InstallationProjects {
+			if installationSubject != "" {
+				return nil, errors.New("controller profiles allow only one installation Project discovery identity")
+			}
+			installationSubject = profile.SubjectID
+		}
 		profiles[profile.PeerURI] = profile
+	}
+	for _, profile := range profiles {
+		if profile.SubjectID == installationSubject && !profile.InstallationProjects {
+			return nil, errors.New("the installation controller subject requires a unique peer and client profile")
+		}
 	}
 	return profiles, nil
 }

@@ -312,12 +312,18 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 			onError(Event{Address: scope, Err: err})
 			break
 		}
+		var outsideAccount string
+		matchedAccount := false
 		for _, candidate := range page.GetTargets() {
 			address := environmentAddress(candidate.GetAddress())
-			if address.AccountID != scope.AccountID || address.ProjectID != scope.ProjectID ||
-				seen[address.EnvironmentID] || ctx.Err() != nil {
+			if address.ProjectID != scope.ProjectID || seen[address.EnvironmentID] || ctx.Err() != nil {
 				continue
 			}
+			if address.AccountID != scope.AccountID {
+				outsideAccount = address.AccountID
+				continue
+			}
+			matchedAccount = true
 			enrollment, exact := enrolled.explicit[address.EnvironmentID]
 			if exact {
 				if address != enrollment.Address {
@@ -331,6 +337,12 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 			}
 			seen[address.EnvironmentID] = true
 			visit(enrollment)
+		}
+		// The private client checks that a page belongs to one canonical Account.
+		// An Account template cannot bind owners for an assigned neighboring Account.
+		if c.account != nil && !matchedAccount && jwsv1.ValidID(outsideAccount) {
+			onError(Event{Address: fenceproof.Address{AccountID: outsideAccount, ProjectID: scope.ProjectID}, Err: errDiscoveryOwnerEnrollment})
+			break
 		}
 		next := page.GetNextPageToken()
 		if next == "" {

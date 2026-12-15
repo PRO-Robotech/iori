@@ -124,7 +124,7 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 			continue
 		}
 		record, mode := currentControllerAssignment(state, subject)
-		if record == nil {
+		if !caller.mayUseControllerAssignment(record) {
 			continue
 		}
 		admitted, checked := allowed[state.Address]
@@ -155,6 +155,41 @@ func (s *Service) checkControllerProject(ctx context.Context, caller attempt, pr
 	return s.checkAccess(ctx, caller, "project:"+projectID, "v_get", "")
 }
 
+func (s *Service) checkCanonicalControllerProject(ctx context.Context, address store.Address) error {
+	project, err := s.resolveCatalogProject(ctx, address.ProjectID)
+	if err != nil {
+		return err
+	}
+	if project.AccountID != address.AccountID {
+		return apierror.NotFound()
+	}
+	return nil
+}
+
+func (s *Service) checkControllerReportScope(ctx context.Context, caller attempt, address store.Address) error {
+	if err := s.checkControllerProject(ctx, caller, address.ProjectID); err != nil {
+		return err
+	}
+	if caller.actor.AccountID == address.AccountID {
+		return nil
+	}
+	state, err := s.assignments.repo.ReadAssignment(ctx, address)
+	if err != nil {
+		return storageError(err)
+	}
+	if state.Address != address {
+		return apierror.NotFound()
+	}
+	if state.Latest == nil || state.Latest.ControllerHomeAccountID == "" {
+		return nil
+	}
+	if caller.actor.SubjectID != "service_account:"+state.Latest.ControllerSubjectID ||
+		!caller.mayUseControllerAssignment(state.Latest) {
+		return apierror.NotFound()
+	}
+	return s.checkCanonicalControllerProject(ctx, address)
+}
+
 func (s *Service) authorizedReportAddress(ctx context.Context, caller attempt, id, relation string) (store.Address, error) {
 	env, err := s.authorizedEnvironment(ctx, caller, id, relation, false)
 	if err != nil {
@@ -164,7 +199,7 @@ func (s *Service) authorizedReportAddress(ctx context.Context, caller attempt, i
 	if address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
 		return store.Address{}, apierror.NotFound()
 	}
-	if err := s.checkControllerProject(ctx, caller, address.ProjectID); err != nil {
+	if err := s.checkControllerReportScope(ctx, caller, address); err != nil {
 		return store.Address{}, err
 	}
 	return address, nil
@@ -174,14 +209,14 @@ func (s *Service) checkControllerReportAccess(ctx context.Context, caller attemp
 	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, relation, ""); err != nil {
 		return err
 	}
-	return s.checkControllerProject(ctx, caller, address.ProjectID)
+	return s.checkControllerReportScope(ctx, caller, address)
 }
 
 func (s *Service) recheckControllerReport(ctx context.Context, caller attempt, address store.Address, relation string) error {
 	if err := s.recheckPlannedEnvironment(ctx, caller, address, relation, ""); err != nil {
 		return err
 	}
-	return s.checkControllerProject(ctx, caller, address.ProjectID)
+	return s.checkControllerReportScope(ctx, caller, address)
 }
 
 func (c *Controller) listCandidates(ctx context.Context, parent store.Address, subject string) ([]store.AssignmentState, error) {
@@ -214,7 +249,7 @@ func (c *Controller) admitTargetCandidates(ctx context.Context, caller attempt, 
 	results := make([]admission, len(candidates))
 	for i, state := range candidates {
 		record, _ := currentControllerAssignment(state, subject)
-		if state.Address.EnvironmentID <= after || record == nil {
+		if state.Address.EnvironmentID <= after || !caller.mayUseControllerAssignment(record) {
 			continue
 		}
 		checks.Go(func() error {
@@ -304,11 +339,16 @@ func (s *Service) readRegisteredControllerAssignment(ctx context.Context, caller
 		return store.AssignmentState{}, "", storageError(err)
 	}
 	record, mode := currentControllerAssignment(state, subject)
-	if state.Address != address || record == nil {
+	if state.Address != address || !caller.mayUseControllerAssignment(record) {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
-	if err := s.checkControllerProject(ctx, caller, state.Address.ProjectID); err != nil {
+	if err := s.checkControllerProject(ctx, caller, address.ProjectID); err != nil {
 		return store.AssignmentState{}, "", err
+	}
+	if record.ControllerHomeAccountID != "" {
+		if err := s.checkCanonicalControllerProject(ctx, address); err != nil {
+			return store.AssignmentState{}, "", err
+		}
 	}
 	if err := s.requireControllerTargetRegistration(ctx, address); err != nil {
 		return store.AssignmentState{}, "", err
@@ -358,13 +398,18 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 		return store.AssignmentState{}, "", apierror.Dependency()
 	}
 	latest, latestMode := currentControllerAssignment(current, subject)
-	if current.Address != address || latest == nil {
+	if current.Address != address || !caller.mayUseControllerAssignment(latest) {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
 	if latestMode != mode || !sameAssignmentPlanBasis(state, current) || !state.TrustedBuild.Equal(current.TrustedBuild) {
 		return store.AssignmentState{}, "", apierror.Dependency()
 	}
 	return current, planState, nil
+}
+
+func (a attempt) mayUseControllerAssignment(record *store.AssignmentRecord) bool {
+	return record != nil && (record.ControllerHomeAccountID == "" ||
+		(a.actor.InstallationController && a.actor.AccountID == record.ControllerHomeAccountID))
 }
 
 func currentControllerAssignment(state store.AssignmentState, subject string) (*store.AssignmentRecord, string) {

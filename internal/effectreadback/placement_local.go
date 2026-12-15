@@ -60,11 +60,13 @@ func NewLocalPlacement(ctx context.Context, cfg LocalPlacementConfig, seal Place
 	return resolver, planner, nil
 }
 
-// InitialWorkloadPlacement admits first assignments in one Account to the
-// installation's enrolled controller and workload owner.
+// InitialWorkloadPlacement pins one enrolled controller and one workload owner.
 type InitialWorkloadPlacement struct {
 	AccountID, ControllerID, TargetID string
 	ControllerAvailable               func(context.Context) (bool, error)
+	// InstallationProjects also allows logical placement when the target Project
+	// grants the controller access from a different Account.
+	InstallationProjects bool
 }
 
 type initialWorkloadPlacement struct {

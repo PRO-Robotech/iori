@@ -24,8 +24,9 @@ const (
 )
 
 var (
-	errAssignedProjects    = errors.New("invalid assigned Project discovery response")
-	errDiscoveryInProgress = errors.New("assigned Project discovery has not completed a successful scan")
+	errAssignedProjects         = errors.New("invalid assigned Project discovery response")
+	errDiscoveryInProgress      = errors.New("assigned Project discovery has not completed a successful scan")
+	errDiscoveryOwnerEnrollment = errors.New("assigned Project requires owners enrolled for its Account")
 )
 
 type accountDiscovery struct {

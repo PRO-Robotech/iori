@@ -23,6 +23,39 @@ const profileEntry = `{"peerUri":"` + profilePeer + `","subjectId":"service_acco
 const profileFile = `{"version":1,"installationId":"cluster-one","profiles":[` + profileEntry + `]}`
 const emptyProfileFile = `{"version":1,"installationId":"cluster-one","profiles":[]}`
 
+func TestInstallationControllerProfileRequiresOneIdentity(t *testing.T) {
+	installation := strings.TrimSuffix(profileEntry, "}") + `,"installationProjects":true}`
+	otherPeer := strings.Replace(profileEntry, profilePeer, profilePeer+"/other", 1)
+	otherInstallation := strings.Replace(installation, profilePeer, profilePeer+"/other", 1)
+	for _, tc := range []struct {
+		name, profiles string
+		want           bool
+	}{
+		{"one installation identity", installation, true},
+		{"installation subject alias", installation + "," + otherPeer, false},
+		{"two installation identities", installation + "," + strings.Replace(otherInstallation, "service-one", "service-two", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			document := `{"version":1,"installationId":"cluster-one","profiles":[` + tc.profiles + `]}`
+			path := writeFile(t, protectedFixtureDir(t), "controller-profiles.json", []byte(document), 0644)
+			reader, err := LoadControllerProfiles("cluster-one", path)
+			if !tc.want {
+				if err == nil {
+					t.Fatal("ambiguous installation identity was accepted")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			profile, found, err := reader.ReadControllerProfile(t.Context(), profilePeer)
+			if err != nil || !found || !profile.InstallationProjects {
+				t.Fatalf("installation controller profile = %+v, %v, %v", profile, found, err)
+			}
+		})
+	}
+}
+
 func TestControllerProfilesReadFreshInstallation(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	path := writeFile(t, dir, "profiles.json", []byte(profileFile), 0644)

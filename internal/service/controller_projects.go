@@ -40,6 +40,9 @@ func (c *Controller) ListAssignedProjects(ctx context.Context, request *ioriv1.L
 	s := c.service
 	scope := newCursorScope(caller, ioriv1.InternalControllerService_ListAssignedProjects_FullMethodName, store.Address{AccountID: account}, "")
 	scope.Order = "project_id:asc"
+	if caller.actor.InstallationController {
+		scope.Order = "installation_project_id:asc"
+	}
 	position, err := s.assignments.cursors.open(page.token, scope)
 	if err != nil {
 		return nil, err
@@ -54,17 +57,17 @@ func (c *Controller) ListAssignedProjects(ctx context.Context, request *ioriv1.L
 	if err := s.chargeRequest(ctx, caller, scope.Parent, false); err != nil {
 		return nil, err
 	}
-	projects, err := s.assignedProjectCandidates(ctx, account, subject, after, page.size+1)
+	projects, err := s.assignedProjectCandidates(ctx, caller, subject, after, page.size+1)
 	if err != nil {
 		return nil, err
 	}
 	response := &ioriv1.ListAssignedProjectsResponse{}
 	if len(projects) != 0 {
-		response.ProjectIds, err = s.admitAssignedProjects(ctx, caller, account, projects[:min(len(projects), page.size)])
+		response.ProjectIds, err = s.admitAssignedProjects(ctx, caller, projects[:min(len(projects), page.size)])
 		if err != nil {
 			return nil, err
 		}
-		current, err := s.assignedProjectCandidates(ctx, account, subject, after, page.size+1)
+		current, err := s.assignedProjectCandidates(ctx, caller, subject, after, page.size+1)
 		if err != nil {
 			return nil, err
 		}
@@ -78,7 +81,7 @@ func (c *Controller) ListAssignedProjects(ctx context.Context, request *ioriv1.L
 	if len(projects) > page.size {
 		// Candidates the caller cannot read do not appear in the response.
 		// Seal the scan position so an empty page can still advance.
-		token := s.assignments.cursors.seal(scope, pagetoken.Cursor{ID: projects[page.size-1]})
+		token := s.assignments.cursors.seal(scope, pagetoken.Cursor{ID: projects[page.size-1].ProjectID})
 		if token == "" {
 			return nil, apierror.Dependency()
 		}
@@ -87,42 +90,58 @@ func (c *Controller) ListAssignedProjects(ctx context.Context, request *ioriv1.L
 	return response, nil
 }
 
-func (s *Service) assignedProjectCandidates(ctx context.Context, account, subject, after string, limit int) ([]string, error) {
-	projects, err := s.assignments.repo.ListAssignedControllerProjects(ctx, account, subject, after, limit)
-	if err != nil {
-		return nil, storageError(err)
+func (s *Service) assignedProjectCandidates(ctx context.Context, caller attempt, subject, after string, limit int) ([]store.Address, error) {
+	repo := s.assignments.repo
+	account := caller.actor.AccountID
+	var projects []store.Address
+	if caller.actor.InstallationController {
+		var err error
+		projects, err = repo.ListInstallationControllerProjects(ctx, account, subject, after, limit)
+		if err != nil {
+			return nil, storageError(err)
+		}
+	} else {
+		ids, err := repo.ListAssignedControllerProjects(ctx, account, subject, after, limit)
+		if err != nil {
+			return nil, storageError(err)
+		}
+		projects = make([]store.Address, 0, len(ids))
+		for _, id := range ids {
+			projects = append(projects, store.Address{AccountID: account, ProjectID: id})
+		}
 	}
 	if ctx.Err() != nil || len(projects) > limit {
 		return nil, apierror.Dependency()
 	}
-	for _, id := range projects {
-		if id <= after || !kanameIDPattern.MatchString(id) {
+	for _, project := range projects {
+		if project.ProjectID <= after || !kanameIDPattern.MatchString(project.ProjectID) ||
+			!kanameIDPattern.MatchString(project.AccountID) || project.ApplicationID != "" || project.EnvironmentID != "" {
 			return nil, apierror.Dependency()
 		}
-		after = id
+		after = project.ProjectID
 	}
 	return projects, nil
 }
 
-func (s *Service) admitAssignedProjects(ctx context.Context, caller attempt, account string, projects []string) ([]string, error) {
+func (s *Service) admitAssignedProjects(ctx context.Context, caller attempt, projects []store.Address) ([]string, error) {
 	checks, checkCtx := errgroup.WithContext(ctx)
 	checks.SetLimit(controllerListParallelism)
 	visible := make([]bool, len(projects))
-	for i, id := range projects {
+	for i, candidate := range projects {
 		checks.Go(func() error {
-			object := "project:" + id
+			object := "project:" + candidate.ProjectID
 			allowed, err := s.catalogPermission(checkCtx, caller, object, "v_get")
 			if err != nil || !allowed {
 				return err
 			}
-			project, err := s.resolveCatalogProject(checkCtx, id)
+			project, err := s.resolveCatalogProject(checkCtx, candidate.ProjectID)
 			if status.Code(err) == codes.NotFound {
 				return nil
 			}
 			if err != nil {
 				return err
 			}
-			if project.AccountID != account {
+			if project.AccountID != candidate.AccountID {
 				return nil
 			}
 			visible[i], err = s.catalogPermission(checkCtx, caller, object, "v_get")
@@ -133,9 +152,9 @@ func (s *Service) admitAssignedProjects(ctx context.Context, caller attempt, acc
 		return nil, err
 	}
 	result := make([]string, 0, len(projects))
-	for i, id := range projects {
+	for i, project := range projects {
 		if visible[i] {
-			result = append(result, id)
+			result = append(result, project.ProjectID)
 		}
 	}
 	return result, nil

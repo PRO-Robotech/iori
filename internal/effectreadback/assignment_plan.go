@@ -162,7 +162,7 @@ func (c *AssignmentPlanner) PlanAssignment(ctx context.Context, query service.As
 	if c == nil || ctx.Err() != nil {
 		return service.AssignmentPlan{}, errAssignmentPlan
 	}
-	if c.initialWorkload != nil && c.initialWorkload.applies(wireAddress(query.Address)) {
+	if c.initialWorkload != nil && c.initialWorkload.appliesToPlan(query) {
 		return c.initialWorkload.planAssignment(ctx, c.installation, query)
 	}
 	if c.post == nil {
@@ -217,6 +217,20 @@ func (c *AssignmentPlanner) PlanAssignment(ctx context.Context, query service.As
 	}, nil
 }
 
+func (p *initialWorkloadPlacement) appliesToPlan(query service.AssignmentPlanQuery) bool {
+	address := wireAddress(query.Address)
+	if p.applies(address) {
+		return true
+	}
+	if !p.config.InstallationProjects || p.exact[address] != nil {
+		return false
+	}
+	if query.Latest == nil {
+		return query.ControllerSubjectID == p.config.ControllerID && query.Generation == 1 && query.Revision == 0
+	}
+	return query.Latest.ControllerHomeAccountID == p.config.AccountID
+}
+
 func (p *initialWorkloadPlacement) planAssignment(ctx context.Context, installation string, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
 	scope, ok := assignmentScope(installation, query)
 	if !ok {
@@ -238,7 +252,11 @@ func (p *initialWorkloadPlacement) planAssignment(ctx context.Context, installat
 		Address: query.Address, ControllerSubjectID: query.ControllerSubjectID, Generation: query.Generation, Revision: query.Revision,
 		InitialWorkloadPlacement: true,
 	}
+	if query.Address.AccountID != p.config.AccountID {
+		plan.ControllerHomeAccountID = p.config.AccountID
+	}
 	if scope.PinnedTargetsDigest != "" && (scope.PinnedTargetsDigest != p.policy.targetsDigest ||
+		query.Latest.ControllerHomeAccountID != plan.ControllerHomeAccountID ||
 		scope.ControllerSubjectID != p.config.ControllerID || !p.policy.coversDesired(state.Desired) ||
 		len(state.RouteRetirements) != 0 || len(state.WorkloadRetirements) != 0 || state.MoreWorkloadRetirements) {
 		plan.Outdated = true

@@ -19,10 +19,11 @@ import (
 // ControllerProfile binds one verified TLS identity to a Kaname service account
 // and its client. It does not grant access to an Environment.
 type ControllerProfile struct {
-	PeerURI   string `json:"peerUri"`
-	SubjectID string `json:"subjectId"`
-	ClientID  string `json:"clientId"`
-	AccountID string `json:"accountId"`
+	PeerURI              string `json:"peerUri"`
+	SubjectID            string `json:"subjectId"`
+	ClientID             string `json:"clientId"`
+	AccountID            string `json:"accountId"`
+	InstallationProjects bool   `json:"installationProjects,omitempty"`
 }
 
 // Valid reports whether the profile contains a usable exact URI and a complete
@@ -121,6 +122,7 @@ func (v *boundControllerVerifier) verifyController(ctx context.Context, leaf *x5
 	if discovery && !v.discovery[profile.PeerURI] {
 		return access.Actor{}, errControllerDiscoveryRefused
 	}
+	actor.InstallationController = profile.InstallationProjects
 	return actor, nil
 }
 
@@ -147,6 +149,9 @@ func (v *boundControllerVerifier) verifyScopedObservationProfile(ctx context.Con
 	if err != nil {
 		return err
 	}
+	// Scoped owners already pin an exact workload Account and proof address.
+	// Compare the authenticated identity independently of discovery opt-in.
+	current.InstallationProjects = expected.InstallationProjects
 	if current != expected {
 		return access.ErrUnauthenticated
 	}
