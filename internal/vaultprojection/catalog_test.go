@@ -56,6 +56,52 @@ func TestClosedCatalogRequiresExplicitEmptyInventoryAndDeniesUnknownSubjects(t *
 	}
 }
 
+func TestReconcileClosedCatalogRequiresLiveNativeProfile(t *testing.T) {
+	config := catalogFixtureConfig()
+	authority := catalogCandidateReader(func(context.Context, vaultgrant.ProjectionCandidateRequest) (*vaultgrant.ProjectionCandidate, error) {
+		t.Fatal("closed catalog requested an unenrolled candidate")
+		return nil, nil
+	})
+	catalog, err := NewCatalogSource(config, Catalog{Version: 1, Subjects: []CatalogSubject{}}, map[string]string{}, authority, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal := &reconcileTestJournal{}
+	native := &closedCatalogNative{}
+	writer, err := NewReconciler(config, journal, native, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.ReconcileCatalog(t.Context(), catalog); err != nil || native.profileChecks != 1 {
+		t.Fatalf("explicit empty inventory did not check the live profile: %v, checks %d", err, native.profileChecks)
+	}
+	native.profileErr = errors.New("OpenBao profile drift")
+	if err := writer.ReconcileCatalog(t.Context(), catalog); !errors.Is(err, native.profileErr) || native.profileChecks != 2 {
+		t.Fatalf("empty reconciliation accepted an unavailable profile: %v, checks %d", err, native.profileChecks)
+	}
+	if err := writer.ReconcileCatalog(t.Context(), &CatalogSource{}); !errors.Is(err, ErrProjectionUnavailable) || native.profileChecks != 2 {
+		t.Fatalf("untrusted empty catalog reached the native profile: %v, checks %d", err, native.profileChecks)
+	}
+	other := *catalog
+	if err := writer.ReconcileCatalog(t.Context(), &other); !errors.Is(err, ErrProjectionUnavailable) || native.profileChecks != 2 {
+		t.Fatalf("another empty catalog reached the native profile: %v, checks %d", err, native.profileChecks)
+	}
+	if journal.pending || journal.revision != (Revision{}) || len(native.writes) != 0 {
+		t.Fatal("closed inventory created a projection")
+	}
+}
+
+type closedCatalogNative struct {
+	reconcileTestVault
+	profileChecks int
+	profileErr    error
+}
+
+func (n *closedCatalogNative) VerifyProfile(context.Context) error {
+	n.profileChecks++
+	return n.profileErr
+}
+
 func TestCatalogReconcilesNewPendingIntentThroughExactCandidateChecks(t *testing.T) {
 	const entity = "fixture-entity"
 	config := catalogFixtureConfig()

@@ -401,7 +401,8 @@ containers:
   - name: iori-vault-projection-owner
     image: {{ .projection.image | quote }}
     imagePullPolicy: IfNotPresent
-    args: [--mode, {{ .mode | quote }}, --config, {{ printf "%s/config.json" .mount | quote }}{{ if eq .mode "reconcile" }}, --interval, "30s"{{ end }}]
+    args: [--mode, {{ .mode | quote }}, --config, {{ printf "%s/config.json" .mount | quote }}{{ if eq .mode "reconcile" }}, --interval, "30s"{{ end }}
+           {{- with .readiness }}, --readiness-file, {{ . | quote }}{{- end }}]
     securityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
@@ -417,10 +418,20 @@ containers:
     readinessProbe:
       tcpSocket: {port: https}
       periodSeconds: 5
+    {{- else if .readiness }}
+    readinessProbe:
+      exec:
+        command: ["/iori-vault-projection-owner", readiness, --file, {{ .readiness | quote }}, --max-age, "2m"]
+      periodSeconds: 5
+      timeoutSeconds: 2
+      failureThreshold: 1
     {{- end }}
     volumeMounts:
       - {name: material, mountPath: {{ .mount | quote }}, readOnly: true}
       - {name: openbao-readback, mountPath: /run/iori/openbao-readback, readOnly: true}
+      {{- with .readiness }}
+      - {name: reconcile-ops, mountPath: {{ dir . | quote }}}
+      {{- end }}
 volumes:
   - name: material
     projected:
@@ -435,6 +446,10 @@ volumes:
       defaultMode: 0440
       optional: {{ eq .mode "reconcile" }}
       items: [{key: profile.json, path: profile.json}]
+{{- if .readiness }}
+  - name: reconcile-ops
+    emptyDir: {medium: Memory, sizeLimit: 1Mi}
+{{- end }}
 {{- if eq .mode "reconcile" }}
   - name: verifier-scripts
     configMap:

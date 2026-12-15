@@ -10,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"time"
@@ -310,16 +309,7 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	var failures []error
-	for _, key := range source.Keys() {
-		if ctx.Err() != nil {
-			return errors.Join(append(failures, ctx.Err())...)
-		}
-		if _, err := writer.Reconcile(ctx, key); err != nil {
-			failures = append(failures, fmt.Errorf("Vault projection for %s: %w", key.SubjectID, err))
-		}
-	}
-	return errors.Join(failures...)
+	return writer.ReconcileCatalog(ctx, source)
 }
 
 func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {

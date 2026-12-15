@@ -19,7 +19,7 @@ func TestReconcileLoopRetriesAndStopsOnCancellation(t *testing.T) {
 	firstFailure := errors.New("projected profile is absent")
 	var reports []error
 	calls := 0
-	reconcileLoop(ctx, time.Millisecond, func(call context.Context) error {
+	err := reconcileLoop(ctx, time.Millisecond, func(call context.Context) error {
 		if call != ctx {
 			t.Fatal("reconciliation lost its cancellation context")
 		}
@@ -35,14 +35,14 @@ func TestReconcileLoopRetriesAndStopsOnCancellation(t *testing.T) {
 		}
 	}, func(err error) {
 		reports = append(reports, err)
-	})
-	if calls != expectedCalls || !slices.Equal(reports, []error{firstFailure}) {
-		t.Fatalf("got %d passes and reports %v", calls, reports)
+	}, "")
+	if err != nil || calls != expectedCalls || !slices.Equal(reports, []error{firstFailure}) {
+		t.Fatalf("got %d passes, reports %v, error %v", calls, reports, err)
 	}
 }
 
 func TestSingleReconcileReturnsStartupFailure(t *testing.T) {
-	if err := run(t.Context(), "reconcile", filepath.Join(t.TempDir(), "missing.json"), 0); err == nil {
+	if err := run(t.Context(), "reconcile", filepath.Join(t.TempDir(), "missing.json"), 0, ""); err == nil {
 		t.Fatal("a single reconciliation lost the startup failure")
 	}
 }

@@ -17,8 +17,10 @@
 {{- $files := merge (dict "config.json" ($profile.config | toJson)) $profile.files -}}
 {{- $binary := $profile.binaryFiles -}}
 {{- $material := printf "%s-material-%s" $name (list $files $binary | toJson | sha256sum | trunc 16) -}}
+{{- $readiness := ternary "/var/run/iori/acl-controller-ops/reconcile.ready" "" (and (not (empty $consolidated)) (eq $mode "reconcile")) -}}
 {{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $profile.mount "material" $material
-                 "cluster" $inputs.cluster "resources" $profile.resources "readback" $inputs.readback "release" $.Release.Name -}}
+                 "cluster" $inputs.cluster "resources" $profile.resources "readback" $inputs.readback "release" $.Release.Name
+                 "readiness" $readiness -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
 kind: ServiceAccount

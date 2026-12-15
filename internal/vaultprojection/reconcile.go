@@ -6,6 +6,7 @@ package vaultprojection
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 
@@ -270,6 +271,37 @@ func NewReconciler(config Config, journal ApplyJournal, native NativeWriter, sou
 		return nil, ErrProjectionUnavailable
 	}
 	return &Reconciler{reader: reader, journal: journal, native: native, source: source}, nil
+}
+
+// ReconcileCatalog completes one pass over the installed catalog. An explicit
+// closed inventory still requires a fresh read of the pinned native profile.
+func (s *Reconciler) ReconcileCatalog(ctx context.Context, catalog *CatalogSource) error {
+	if s == nil || catalog == nil || catalog.authority == nil || ctx == nil {
+		return ErrProjectionUnavailable
+	}
+	keys := catalog.Keys()
+	if len(keys) == 0 {
+		if s.source != catalog {
+			return ErrProjectionUnavailable
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := s.native.VerifyProfile(ctx); err != nil {
+			return err
+		}
+		return ctx.Err()
+	}
+	var failures []error
+	for _, key := range keys {
+		if ctx.Err() != nil {
+			break
+		}
+		if _, err := s.Reconcile(ctx, key); err != nil {
+			failures = append(failures, fmt.Errorf("Vault projection for %s: %w", key.SubjectID, err))
+		}
+	}
+	return errors.Join(append(failures, ctx.Err())...)
 }
 
 func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision, error) {
