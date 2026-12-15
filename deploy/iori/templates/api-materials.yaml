@@ -1,5 +1,12 @@
 {{- $api := .Values.api }}
 {{- $publicationImage := $api.kanamePublicationImage }}
+{{- $generateRuntimeKeys := $api.generateRuntimeKeys }}
+{{- if and $api.enabled (not (kindIs "bool" $generateRuntimeKeys)) }}
+  {{- fail "api.generateRuntimeKeys must be a boolean" }}
+{{- end }}
+{{- if and $api.enabled $generateRuntimeKeys (or (not .Release.IsInstall) (not (get $api.materialFiles "config.json"))) }}
+  {{- fail "api.generateRuntimeKeys requires a fresh install with Helm-owned API config.json" }}
+{{- end }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- if and $api.enabled $publicationImage (not (get $api.materialFiles "config.json")) }}
   {{- fail "api.kanamePublicationImage requires Helm-owned API config.json" }}
@@ -33,8 +40,17 @@
   {{- end }}
   {{- $_ := set $files $name $encoded }}
 {{- end }}
-{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled }}
+{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled $generateRuntimeKeys }}
   {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
+  {{- if $generateRuntimeKeys }}
+    {{- range $field, $file := dict "preconditionKeys" "preconditions-v1.key" "cursorKeys" "cursors-v1.key" "vaultDigestKeys" "vault-digests-v1.key" }}
+      {{- if or (hasKey $config $field) (hasKey $files $file) }}
+        {{- fail (printf "api.generateRuntimeKeys owns %s and %s" $field $file) }}
+      {{- end }}
+      {{- $_ := set $files $file (randBytes 32) }}
+      {{- $_ := set $config $field (dict "active" "v1" "files" (dict "v1" (printf "/var/run/iori/api/%s" $file))) }}
+    {{- end }}
+  {{- end }}
   {{- if .Values.admin.enabled }}
     {{- $maintenance := get $config "maintenance" | default dict }}
     {{- $listen := get $maintenance "listen" | default dict }}

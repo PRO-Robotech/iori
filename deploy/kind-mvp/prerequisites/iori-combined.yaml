@@ -1,0 +1,70 @@
+# Stable part of the first prt-iori application release.
+# Apply the exact OCI digests, trust material and site identities in a second values file.
+installationId: iori-mvp
+
+walAdmission:
+  enabled: false
+  name: iori-mvp
+  profile: kind-single-node
+  ownerWorkload: iori-proxy
+
+postgresql:
+  enabled: false
+  name: iori-postgres
+
+walOwner:
+  enabled: true
+
+api:
+  enabled: true
+  replicas: 2
+  generateRuntimeKeys: true
+  migrationSecret: iori-db-migration-connection
+  migrationCASecret: iori-postgres-ca
+  database:
+    kindGenesis: true
+    connectionSecret: iori-db-runtime-connection
+    caSecret: iori-postgres-ca
+  cliLogin:
+    enabled: true
+    postgres:
+      enabled: true
+  peers:
+    public:
+      - namespace: prt-envoy
+        podLabels:
+          gateway.envoyproxy.io/owning-gateway-name: iori-public-edge
+          gateway.envoyproxy.io/owning-gateway-namespace: prt-iori
+    private:
+      - namespace: prt-iori
+        podLabels:
+          app.kubernetes.io/name: iori-controller
+          app.kubernetes.io/instance: iori-controller
+
+assignmentController:
+  enabled: true
+
+proxy:
+  enabled: true
+
+registryOwner:
+  enabled: true
+  registryId: zot
+  emptyScopes: true
+  scopes: []
+  projectScopes: []
+  profiles:
+    amd64:
+      platforms: [linux/amd64]
+
+vaultRoute:
+  enabled: true
+
+vaultProjection:
+  enabled: true
+
+portalEdge:
+  enabled: true
+
+admin:
+  enabled: true

@@ -51,6 +51,7 @@ api:
     postgres:
       enabled: false
   materialSecret: iori-api-material
+  generateRuntimeKeys: false
   kanamePublicationImage: ""
   materialFiles: {}
   materialBinaryFiles: {}

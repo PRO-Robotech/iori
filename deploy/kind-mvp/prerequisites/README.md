@@ -17,11 +17,11 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 ## Чистый Kind
 
-Команды ниже поднимают инфраструктуру, базы, Kaname, порталы и WAL. Для установки API и рабочего контроллера дополнительно требуется зарегистрированный Project и допуск провижионера.
+Последовательность ниже задаёт холодный профиль одного релиза Iori. Подготовьте доверенные значения площадки и точные ссылки на образы из одного проверенного пакета. Полный прогон команд на чистом Kind и путь от регистрации до Ready входят в приёмку.
 
 Используйте Helm 4.2.4, kubeconfig нового Kind и его StorageClass `standard`. `install.sh fetch` загружает и проверяет закреплённые архивы до установки, `install.sh verify` проверяет готовый кэш. Эти команды не обращаются к Kubernetes. Для установки задайте `prereq` как абсолютный путь к этому каталогу и `cache` как абсолютный путь к проверенному кэшу.
 
-В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата и точные исходные `sub` субъектов Kaname выбранной области приёмки. OpenBao создаёт UUID привязок при первом запуске на новом PVC. Начальная сверка ACL-синхронизатора Iori читает их после запуска issuer Kaname. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
+В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата, точный `installationId` и digest профиля. Для холодного профиля используйте `projectionCertificateAuth.closedBootstrap=true` и пустые массивы `subjects` и `groupIds`. Начальная сверка ACL-синхронизатора Iori читает их после запуска issuer Kaname. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
 
 ```bash
 helm install cnpg "$cache/cloudnative-pg-0.30.0.tgz" -n prt-cnpg --create-namespace --wait -f "$prereq/cloudnative-pg.yaml"
@@ -29,7 +29,7 @@ helm install cnpg "$cache/cloudnative-pg-0.30.0.tgz" -n prt-cnpg --create-namesp
 helm install openbao-materials "$prereq/helm/provider-materials" -n prt-openbao --create-namespace --wait --set profile=openbao
 helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" -n prt-openbao --create-namespace --wait --set-file kanameCaPem="$KANAME_CA"
 helm install openbao-d5-bootstrap "$prereq/helm/openbao-d5-bootstrap" -n prt-openbao --create-namespace --wait \
-  -f "$PROJECTION_CERT_VALUES"
+  -f "$PROJECTION_CERT_VALUES" --set projectionCertificateAuth.enabled=true,projectionCertificateAuth.closedBootstrap=true
 helm install openbao "$cache/openbao-0.30.8.tgz" -n prt-openbao --create-namespace --wait \
   -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" \
   -f "$prereq/helm/openbao-d5-bootstrap/openbao-values.yaml"
@@ -63,14 +63,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 В `IORI_BUNDLE` укажите абсолютный путь к проверенному пакету Iori с каталогом `contracts`. Укажите `KANAME_CATALOG` и `KANAME_INSTALLATION` на `contracts/kaname-catalog.iam.yaml` и `contracts/kaname-installation.iam.yaml`. При установке из исходного Git-дерева той же ревизии их пути — `deploy/kaname/iori.iam.yaml` и `deploy/kaname/iori-installation.iam.yaml`.
 
-В Kind профиль `iori-postgres` создаёт один кластер CNPG с двумя экземплярами для проверки физической репликации. Их роли меняются при переключении primary и видны в метках CNPG. Адрес записи `iori-postgres-rw` следует за текущим primary.
-
-```bash
-kubectl -n prt-iori get pods -l cnpg.io/cluster=iori-postgres -L cnpg.io/instanceRole
-kubectl -n prt-iori get clusters.postgresql.cnpg.io iori-postgres
-```
-
-Передайте в `IORI_PORTAL_VALUES` и `IORI_VAULT_PORTAL_VALUES` образы, origins, точные TLS и IAM-параметры двух рабочих порталов. У каждого релиза свои имя OAuth-клиента, установочные TLS-листы и Secret для квитанции. [Вход и регистрация клиентов](../../iori/README.md#портал-входа)
+Передайте в основной релиз [профиль iori-combined.yaml](iori-combined.yaml) и отдельный файл площадки `IORI_INSTALL_VALUES`. В файле площадки укажите digest образов и полную ревизию из того же пакета, API config JSON, транспортные ключи и CA, два OAuth-профиля, точные peer identity WAL, OpenBao и Zot, а также конфигурацию контроллера с `coldStart: true`. Передайте публичный дескриптор Kaname из пакета и точную группу для доступа к `iori-admin-0`. Helm создаёт внутренние ключи предпосылок, курсоров, дайджестов Vault и общей CLI-сессии в неизменяемом API Secret. Опустите эти поля и файлы в значениях площадки.
 
 Для синтетической регистрации в Kind установите `kaname-mailbox` первым релизом в `prt-kaname` и укажите его SMTP endpoint в values Kaname. Для площадки с рабочей доставкой писем укажите её штатный релей. [Тестовый SMTPS и команды приёмки](helm/kaname-test-mailbox/README.md)
 
@@ -85,15 +78,22 @@ KANAME_CLIENT_TOKEN_AUDIENCES='zot.prt-zot.svc.cluster.local,https://kaname.prt-
 
 helm install iori-wal-record "$prereq/../../iori" -n prt-iori --create-namespace --wait \
   --set postgresql.enabled=false \
-  --set-string walAdmission.profile=kind-single-node
+  --set-string walAdmission.profile=kind-single-node,walAdmission.ownerWorkload=iori-proxy
 
 helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
   -f "$prereq/iori-postgres.yaml" \
   --set databaseOrder.bootstrap=true \
+  --set-string walAdmission.ownerWorkload=iori-proxy \
   --set-file "postgresql.walObservationSQL=$prereq/../../postgresql/wal-observation-functions.sql" \
   --set-file "postgresql.walGenesisSQL=$prereq/../../postgresql/wal-genesis.sql" \
   --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql" \
   --set-file "postgresql.vaultProjectionJournalSQL=$IORI_BUNDLE/contracts/vault-projection-journal.sql"
+
+helm install kaname-mailbox "$prereq/helm/kaname-test-mailbox" -n prt-kaname --create-namespace --wait \
+  --set enabled=true \
+  --set-file "tls.certificate=$MAILBOX_PKI/mailbox.crt" \
+  --set-file "tls.privateKey=$MAILBOX_PKI/mailbox.key" \
+  --set-string "portForwardUser=$MAILBOX_READER"
 
 helm install kaname "$prereq/helm/kaname-installation-0.1.6.tgz" \
   -n prt-kaname --create-namespace --wait --timeout=12m \
@@ -107,7 +107,8 @@ helm install kaname "$prereq/helm/kaname-installation-0.1.6.tgz" \
   --set-file "publication.manifests.iori-installation\.iam\.yaml=$KANAME_INSTALLATION"
 
 helm install kaname-auth-edge "$prereq/helm/kaname-auth-edge" -n prt-kaname --create-namespace --wait \
-  --set enabled=true,catalogReadsEnabled=true \
+  --set enabled=true,projectGrants.enabled=true \
+  --set-string projectGrants.audience=https://kaname.prt-kaname.svc.cluster.local:9096,projectGrants.requiredAcr=2 \
   --set-string publicTLSSecret=kaname-edge-tls,kanameServerCAConfigMap=kaname-server-ca,loginClientTLSSecret=kaname-login-edge-client \
   --set-file "materials.publicTLS.certificate=$KANAME_EDGE_CERT" \
   --set-file "materials.publicTLS.privateKey=$KANAME_EDGE_KEY" \
@@ -115,37 +116,28 @@ helm install kaname-auth-edge "$prereq/helm/kaname-auth-edge" -n prt-kaname --cr
   --set-file "materials.loginClientTLS.certificate=$KANAME_LOGIN_CLIENT_CERT" \
   --set-file "materials.loginClientTLS.privateKey=$KANAME_LOGIN_CLIENT_KEY"
 
-helm install iori-portal "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
-  -f "$IORI_PORTAL_VALUES" \
-  --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,portal.enabled=true \
-  --set-string "portal.kaname.audience=$IORI_PUBLIC_OAUTH_AUDIENCE"
+helm install iori-controller-seed "$prereq/helm/kaname-controller-enrollment" -n prt-iori --create-namespace --wait \
+  -f "$CONTROLLER_SCOPE_VALUES" --set-string phase=seed
 
-helm install iori-vault-portal "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
-  -f "$IORI_VAULT_PORTAL_VALUES" \
-  --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,portal.enabled=true,portal.loginOnly=true \
-  --set-string portal.kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200
+helm install iori-controller-enrollment "$prereq/helm/kaname-controller-enrollment" -n prt-iori --create-namespace --wait \
+  -f "$CONTROLLER_SCOPE_VALUES" -f "$CONTROLLER_ENROLLMENT_VALUES" \
+  --set-string phase=prepare,seedReleaseName=iori-controller-seed
 
-helm install iori-wal-owner "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
-  -f "$IORI_WAL_OWNER_VALUES" \
-  --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,walOwner.enabled=true \
-  --set-string walAdmission.profile=kind-single-node \
-  --set-string "walOwner.image=$IORI_WAL_OWNER_IMAGE" \
-  --set-string "walOwner.kubernetes.apiServerIP=$IORI_KUBE_API_IP"
+helm install iori "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds --timeout=15m \
+  -f "$prereq/iori-combined.yaml" -f "$IORI_INSTALL_VALUES" \
+  --set-string "walOwner.kubernetes.apiServerIP=$IORI_KUBE_API_IP" \
+  --set-string assignmentController.enrollmentRelease=iori-controller-enrollment
 ```
 
 Архив `kaname-installation-0.1.6.tgz` собран из закреплённого дерева Kaname `5f65479bad8190bcb8323d01e03879434aa99f6f`. Его SHA-256 `db413d74aa8ec18d93fe1e0641fd17df6fdc18f34ed89a2b5b2ffd91ec2c4dc7`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`. [Профиль читателя регистрации](kaname/README.md#профиль-читателя-регистрации)
 
-Передайте в `IORI_WAL_OWNER_VALUES` ревизию образа, TLS-материалы и разрешённые удостоверения вызывающих компонентов. Передайте в основной релиз тот же профиль `walOwner`, включая точный digest, ревизию и удостоверения вызывающих компонентов.
+Для выпуска удостоверения контроллера подготовьте два файла values из [инструкции регистрации](helm/kaname-controller-enrollment/README.md). Используйте техническую учётную запись площадки, точный делегированный допуск и образ контроллера того же кандидата. Подготовительные релизы создают материалы, а init рабочего Pod выпускает ключ. Профиль `runtime.emptyControllerCatalog: true` сохраняет пустой каталог API при старте. Подключение нового Project требует живой нативной выдачи области.
 
-Установите Iori в `prt-iori` по его чарту. Передайте тот же закреплённый образ Kaname в `api.kanamePublicationImage`. Модель публикуют init-контейнеры Pod Kaname. Helm сверяет неизменяемую квитанцию с готовым Deployment того же Helm-релиза, точным образом и отпечатком поставки. Редакция модели и оба digest поступают в конфигурацию API через Helm. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
+В values укажите точный образ Kaname в `api.kanamePublicationImage`. Публикацию выполняет init Pod Kaname, а Helm связывает конфигурацию API с его готовым Deployment и неизменяемой квитанцией. WAL init выполняется в Pod прокси. Миграция PostgreSQL и регистрация двух разных OAuth-клиентов проходят в init-контейнерах Pod API. В конфигурации проекции передайте явный пустой массив `vaultProjectionAuthority.projects: []` и отдельные материалы читателя и синхронизатора. [Вход и PostgreSQL](../../iori/README.md) · [Холодный запуск ACL](helm/openbao-d5-bootstrap/README.md#старт-без-зарегистрированных-субъектов)
 
-Журнал проекции устанавливается при инициализации `iori-postgres`. Для читателя доказательств и провижионера созданы отдельные неизменяемые Secret `iori-vault-projection-proof-connection` и `iori-vault-projection-reconcile-connection` с ключом `dsn`. PostgreSQL выдаёт читателю право чтения подтверждённой ревизии, а провижионеру также право открытия и завершения записи. Для доступа к WAL передайте отдельные `uri` и `spkiSha256` в `walOwner.allowedCallers.projectionProof` и `walOwner.allowedCallers.projectionReconciler`. SPIFFE URI оканчиваются на `/ns/prt-iori/sa/iori-vault-projection-proof` и `/ns/prt-iori/sa/iori-vault-projection-reconcile`.
+### Приёмка после последнего Helm install
 
-Передайте в основной релиз `portal.enabled=true`, `portal.externalRelease=iori-portal` и публичный профиль этого портала. Для Kind используйте `IORI_PUBLIC_OAUTH_AUDIENCE=https://iori-api.prt-iori.svc.cluster.local`. API проверяет квитанции обоих OAuth-клиентов из рабочих Helm-релизов и получает нужные идентификаторы. [Настройка CLI и порталов](../../iori/README.md#портал-входа)
-
-Для установки контроллера на уже выданном Project подготовьте точную служебную учётку Kaname, делегированное удостоверение выпуска и отдельный mTLS-профиль. Установите `iori-controller-seed`, подготовительный `iori-controller-enrollment` с `phase=prepare` и рабочий `iori-controller`. Выпуск ключа проходит в init работающего контроллера. Передайте API публичную проекцию подтверждённой квитанции. Для нового стенда без выданных проектов доступен профиль `runtime.emptyControllerCatalog: true`, который оставляет приватный допуск закрытым. Подключение контроллера к Project, созданному после установки, ещё требует штатного назначения области. [Регистрация контроллера](helm/kaname-controller-enrollment/README.md) · [Профиль Helm контроллера](../../iori/README.md#контроллер-назначений)
-
-Первый запуск OpenBao объявляет отдельные пустые mount для KV v2 и certificate auth. Провижионер привязывает к ним роли и точные пути после принятия действительного заказа. [Начальные mount D5](helm/openbao-d5-bootstrap/README.md)
+Проверьте один кластер PostgreSQL `iori-postgres` с двумя Ready экземплярами и опубликованный `WALAdmission`. В `prt-iori` сверяйте `iori-api`, `iori-controller`, `iori-acl-controller`, `iori-proxy` и `iori-admin-0`. Затем выполните самостоятельную регистрацию через Kaname, выдачу ограниченного доступа к своему Project, вход через CLI и маршрут до Ready по [матрице приёмки](../../../docs/product/production/quality.md#живые-условия-d1d6-и-сквозные-прогоны). Прямые обращения к зависимостям используйте только для проверок.
 
 ## Текущий Kind с действующими провайдерами
 
