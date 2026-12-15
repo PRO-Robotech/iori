@@ -263,6 +263,29 @@ func genesisConditionTrue(conditions []genesisCondition, name, reason string, ge
 	return found
 }
 
+type genesisSQLRef struct{ Name, Key string }
+
+func validGenesisSQLRefs(refs []genesisSQLRef) bool {
+	required := []genesisSQLRef{
+		{Name: "iori-wal-observation-sql", Key: "observation.sql"},
+		{Name: "iori-wal-genesis-intake", Key: "genesis.sql"},
+	}
+	if len(refs) < len(required) || !slices.Equal(refs[:len(required)], required) {
+		return false
+	}
+	refs = refs[len(required):]
+	// The Helm chart appends each enabled Vault ledger in this order.
+	for _, optional := range []genesisSQLRef{
+		{Name: "iori-vault-route-ledger-init", Key: "attempts.sql"},
+		{Name: "iori-vault-projection-ledger-init", Key: "journal.sql"},
+	} {
+		if len(refs) > 0 && refs[0] == optional {
+			refs = refs[1:]
+		}
+	}
+	return len(refs) == 0
+}
+
 func validGenesisCluster(cluster genesisObject, c KindWALGenesisInventoryConfig) bool {
 	if cluster.deleting != nil || cluster.generation != 1 || cluster.annotations[genesisIntakeAnnotation] != c.IntakeIdentity ||
 		(c.Topology.ClusterUID != "" && c.Topology.ClusterUID != cluster.uid) {
@@ -291,15 +314,13 @@ func validGenesisCluster(cluster genesisObject, c KindWALGenesisInventoryConfig)
 		Owner                      string
 		Import                     *json.RawMessage
 		PostInitApplicationSQLRefs struct {
-			ConfigMapRefs []struct{ Name, Key string }
+			ConfigMapRefs []genesisSQLRef
 			SecretRefs    []json.RawMessage
 		}
 	}
 	if json.Unmarshal(spec.Bootstrap["initdb"], &initdb) != nil || initdb.Import != nil || initdb.Database != "iori" ||
 		initdb.Owner != "iori_migrate" || len(initdb.PostInitApplicationSQLRefs.SecretRefs) != 0 ||
-		!slices.Equal(initdb.PostInitApplicationSQLRefs.ConfigMapRefs, []struct{ Name, Key string }{
-			{Name: "iori-wal-observation-sql", Key: "observation.sql"}, {Name: "iori-wal-genesis-intake", Key: "genesis.sql"},
-		}) {
+		!validGenesisSQLRefs(initdb.PostInitApplicationSQLRefs.ConfigMapRefs) {
 		return false
 	}
 	var status struct {

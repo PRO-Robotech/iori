@@ -239,6 +239,53 @@ func TestReadKindWALGenesisInventoryDiscoveryAndPins(t *testing.T) {
 	}
 }
 
+func TestReadKindWALGenesisInventoryHelmSQLRefs(t *testing.T) {
+	observation := genesisTestObject{"name": "iori-wal-observation-sql", "key": "observation.sql"}
+	genesis := genesisTestObject{"name": "iori-wal-genesis-intake", "key": "genesis.sql"}
+	route := genesisTestObject{"name": "iori-vault-route-ledger-init", "key": "attempts.sql"}
+	projection := genesisTestObject{"name": "iori-vault-projection-ledger-init", "key": "journal.sql"}
+	unknown := genesisTestObject{"name": "another-init", "key": "attempts.sql"}
+	wrongKey := genesisTestObject{"name": "iori-vault-route-ledger-init", "key": "journal.sql"}
+	for _, test := range []struct {
+		name       string
+		refs       []genesisTestObject
+		secret     bool
+		wantReject bool
+	}{
+		{name: "WAL only", refs: []genesisTestObject{observation, genesis}},
+		{name: "route ledger", refs: []genesisTestObject{observation, genesis, route}},
+		{name: "projection ledger", refs: []genesisTestObject{observation, genesis, projection}},
+		{name: "both ledgers", refs: []genesisTestObject{observation, genesis, route, projection}},
+		{name: "missing genesis", refs: []genesisTestObject{observation, route, projection}, wantReject: true},
+		{name: "ledger before genesis", refs: []genesisTestObject{observation, route, genesis}, wantReject: true},
+		{name: "reordered ledgers", refs: []genesisTestObject{observation, genesis, projection, route}, wantReject: true},
+		{name: "duplicate ledger", refs: []genesisTestObject{observation, genesis, route, route}, wantReject: true},
+		{name: "duplicate WAL ref", refs: []genesisTestObject{observation, genesis, genesis}, wantReject: true},
+		{name: "unknown ConfigMap", refs: []genesisTestObject{observation, genesis, route, unknown}, wantReject: true},
+		{name: "unrecognized key", refs: []genesisTestObject{observation, genesis, wrongKey}, wantReject: true},
+		{name: "Secret ref", refs: []genesisTestObject{observation, genesis, route, projection}, secret: true, wantReject: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newGenesisFixture(t)
+			refs := f.part(testGenesisClusterURL, "spec", "bootstrap", "initdb", "postInitApplicationSQLRefs")
+			refs["configMapRefs"] = test.refs
+			if test.secret {
+				refs["secretRefs"] = []genesisTestObject{{"name": "additional-init", "key": "secrets.sql"}}
+			}
+			evidence, err := ReadKindWALGenesisInventory(context.Background(), f.config(t))
+			if test.wantReject {
+				if !errors.Is(err, ErrInvalidResponse) || evidence != (KindWALGenesisInventory{}) {
+					t.Fatalf("unexpected evidence: %+v %v", evidence, err)
+				}
+				return
+			}
+			if err != nil || !evidence.Topology.Valid() {
+				t.Fatalf("expected inventory evidence: %+v %v", evidence, err)
+			}
+		})
+	}
+}
+
 func TestReadKindWALGenesisInventoryRejectsReusedOrUnfencedOrigins(t *testing.T) {
 	pod := testGenesisCore + "/pods/iori-postgres-1"
 	claim := testGenesisCore + "/persistentvolumeclaims/iori-postgres-1"
