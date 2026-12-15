@@ -95,6 +95,7 @@ type Service struct {
 	assignments   *assignments
 	barriers      *assignmentBarriers
 	statuses      *statusReports
+	statusReads   RevisionStatusRepository
 
 	applicationMetrics ApplicationMetricsReader
 	ingressLogs        IngressLogsReader

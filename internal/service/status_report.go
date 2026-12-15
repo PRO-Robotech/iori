@@ -30,10 +30,10 @@ const (
 )
 
 type StatusRepository interface {
+	RevisionStatusRepository
 	FindStatusReceipt(context.Context, store.StatusRequest) (*store.Receipt, error)
 	AcceptStatus(context.Context, store.StatusRequest) (*store.Receipt, error)
 	GetStatusReceipt(context.Context, store.Address, string, string, string) (*store.Receipt, error)
-	ReadRevisionStatus(context.Context, store.Address, int64, time.Time) (store.RevisionStatusState, error)
 	ReadSpecRevision(context.Context, store.Address, int64) (*store.Snapshot, error)
 }
 
@@ -48,6 +48,7 @@ func (s *Service) WithStatusReports(repo StatusRepository, authority statusevide
 	}
 	enabled := *s
 	enabled.statuses = &statusReports{repo: repo, evidence: authority}
+	enabled.statusReads = repo
 	return &enabled, nil
 }
 

@@ -5,6 +5,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -25,7 +26,23 @@ const (
 	statusFreshness    = statusevidence.Freshness
 )
 
-func (s *Service) StatusEnabled() bool { return s.statuses != nil }
+// RevisionStatusRepository provides the scoped snapshot used by public status reads.
+type RevisionStatusRepository interface {
+	ReadRevisionStatus(context.Context, store.Address, int64, time.Time) (store.RevisionStatusState, error)
+}
+
+// WithRevisionStatusReads enables public reads without a private status reporter.
+func (s *Service) WithRevisionStatusReads(repo RevisionStatusRepository) (*Service, error) {
+	if repo == nil {
+		return nil, errors.New("revision status reads require a repository")
+	}
+	enabled := *s
+	enabled.statusReads = repo
+	enabled.statuses = nil
+	return &enabled, nil
+}
+
+func (s *Service) StatusEnabled() bool { return s.statusReads != nil }
 
 func (s *Service) GetRevisionStatus(ctx context.Context, request *ioriv1.GetRevisionStatusRequest) (*ioriv1.RevisionStatus, error) {
 	if !s.StatusEnabled() {
@@ -54,7 +71,12 @@ func (s *Service) GetRevisionStatus(ctx context.Context, request *ioriv1.GetRevi
 	var planState string
 	checkPlan := outcomeErr == nil && state.Target != nil && state.Target.Revision == assignmentRevision(state.Assignment) && state.Assignment.Latest != nil
 	if checkPlan {
-		planState, outcomeErr = s.assignmentPlanState(ctx, state.Assignment)
+		if s.statuses == nil {
+			// A retained assignment is historical when controller reporting is closed.
+			planState = "outdated"
+		} else {
+			planState, outcomeErr = s.assignmentPlanState(ctx, state.Assignment)
+		}
 	}
 	if err := s.recheckPlannedEnvironment(ctx, caller, address, readRevisionStatus, readEnvironment); err != nil {
 		return nil, err
@@ -82,7 +104,7 @@ func (s *Service) GetRevisionStatus(ctx context.Context, request *ioriv1.GetRevi
 }
 
 func (s *Service) readRevisionStatus(ctx context.Context, address store.Address, revision int64, evaluatedAt time.Time) (store.RevisionStatusState, error) {
-	state, err := s.statuses.repo.ReadRevisionStatus(ctx, address, revision, evaluatedAt)
+	state, err := s.statusReads.ReadRevisionStatus(ctx, address, revision, evaluatedAt)
 	if ctx.Err() != nil {
 		return store.RevisionStatusState{}, apierror.Dependency()
 	}

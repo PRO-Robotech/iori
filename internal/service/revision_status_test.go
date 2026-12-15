@@ -4,12 +4,19 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"strconv"
 	"testing"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 func TestRevisionStatusFreshnessAndPrecedence(t *testing.T) {
@@ -77,6 +84,97 @@ func TestRevisionStatusFreshnessAndPrecedence(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRevisionStatusWithoutControllerReports(t *testing.T) {
+	address := store.Address{
+		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021",
+	}
+	now := time.Now().UTC().Truncate(time.Millisecond)
+	activated := now.Add(-time.Second)
+	target := &store.Snapshot{Revision: 18, CreatedAt: activated.Add(-time.Minute)}
+	assigned := &store.AssignmentRecord{
+		Generation: 3, ControllerSubjectID: "svc-0123456789abcdefg", RequestedAt: activated.Add(-time.Second),
+		ActivatedAt: &activated, ActivatedBoundary: &activated,
+	}
+	ready := statusFixture(target.Revision, 2, now)
+	ready.Complete = true
+	request := &ioriv1.GetRevisionStatusRequest{EnvironmentId: address.EnvironmentID}
+	ctx := WithAttempt(t.Context(), access.Actor{SubjectID: "user:reader", ClientID: "reader"}, "status-read", "", store.PublicAudience)
+
+	fixture := &revisionStatusReadFixture{address: address}
+	base := &Service{repo: fixture, authority: fixture, registration: fixture}
+	svc, err := base.WithRevisionStatusReads(fixture)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svc.StatusEnabled() || svc.AssignmentsEnabled() || svc.Controller(fixture) != nil {
+		t.Fatal("status reads require public access only")
+	}
+	controller := &Controller{service: svc}
+	if _, err := controller.ReportStatus(t.Context(), &ioriv1.ReportStatusRequest{}); status.Code(err) != codes.NotFound {
+		t.Fatalf("private status reporting returned %v, want NotFound", err)
+	}
+
+	fixture.state = store.RevisionStatusState{Assignment: store.AssignmentState{Address: address}}
+	view, err := svc.GetRevisionStatus(ctx, request)
+	if err != nil || view.GetState() != "spec_absent" {
+		t.Fatalf("before first spec: status = %v, error = %v", view, err)
+	}
+	fixture.state.Assignment.Current, fixture.state.Target = target, target
+	view, err = svc.GetRevisionStatus(ctx, request)
+	if err != nil || view.GetState() != "unassigned" || view.GetRevision() != target.Revision {
+		t.Fatalf("without an assignment: status = %v, error = %v", view, err)
+	}
+
+	fixture.state.Assignment.Latest, fixture.state.Assignment.Active = assigned, assigned
+	fixture.state.Last, fixture.state.LastVerified = ready, ready
+	view, err = svc.GetRevisionStatus(ctx, request)
+	if err != nil || view.GetState() != "fence_plan_changed" || view.GetResult() != "wait" ||
+		view.GetNextAction() != "contact_platform_operator" || view.GetFreshUntil() != nil ||
+		view.GetCurrentAssignmentGeneration() != assigned.Generation {
+		t.Fatalf("with a retained assignment: status = %v, error = %v", view, err)
+	}
+	for _, observation := range []*ioriv1.UserObservation{view.GetLastObservation(), view.GetLastVerified()} {
+		if observation.GetReportOperationId() != ready.OperationID || len(observation.GetComponents()) != 1 ||
+			observation.GetComponents()[0].GetVerifiedEndpoint() != "" {
+			t.Fatalf("unexpected historical observation: %v", observation)
+		}
+	}
+
+	fixture.state.Target = &store.Snapshot{Revision: 17}
+	fixture.state.Last = nil
+	request.Revision = proto.Int64(17)
+	view, err = svc.GetRevisionStatus(ctx, request)
+	if err != nil || view.GetState() != "superseded" || view.GetRevision() != 17 || view.GetDesiredRevision() != target.Revision {
+		t.Fatalf("with a historical revision: status = %v, error = %v", view, err)
+	}
+}
+
+type revisionStatusReadFixture struct {
+	Repository
+	access.Authority
+	address store.Address
+	state   store.RevisionStatusState
+}
+
+func (f *revisionStatusReadFixture) GetEnvironment(_ context.Context, id string) (store.Environment, error) {
+	return store.Environment{Address: f.address, Confirmed: id == f.address.EnvironmentID}, nil
+}
+
+func (f *revisionStatusReadFixture) Confirmed(_ context.Context, address store.Address) (bool, error) {
+	return address == f.address, nil
+}
+
+func (f *revisionStatusReadFixture) Check(_ context.Context, _ access.Actor, object, relation string) (bool, error) {
+	return object == "iori_environment:"+f.address.EnvironmentID && relation == readRevisionStatus, nil
+}
+
+func (f *revisionStatusReadFixture) ReadRevisionStatus(_ context.Context, address store.Address, _ int64, _ time.Time) (store.RevisionStatusState, error) {
+	if address != f.address {
+		return store.RevisionStatusState{}, store.ErrNotFound
+	}
+	return f.state, nil
 }
 
 func statusFixture(revision, sequence int64, when time.Time) *store.StatusObservation {
