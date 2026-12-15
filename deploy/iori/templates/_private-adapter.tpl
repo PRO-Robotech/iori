@@ -1,11 +1,42 @@
-{{- define "iori.privateAdapter" -}}
-{{- $labels := dict "app.kubernetes.io/name" .name "app.kubernetes.io/instance" .name -}}
+{{- define "iori.privateAdapterMaterial" -}}
 {{- $files := merge (dict "config.json" (.config | toJson)) .files -}}
 {{- $secretDigest := $files | toJson | sha256sum -}}
 {{- if .binaryFiles -}}
   {{- $secretDigest = list $files .binaryFiles | toJson | sha256sum -}}
 {{- end -}}
 {{- $secret := printf "%s-material-%s" .name ($secretDigest | trunc 16) -}}
+{{- dict "name" $secret "files" $files "binaryFiles" .binaryFiles | toJson -}}
+{{- end -}}
+
+{{- define "iori.privateAdapterSecret" -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .material.name }}
+  namespace: {{ .namespace | quote }}
+type: Opaque
+immutable: true
+data:
+  {{- range $key, $value := .material.files }}
+  {{ $key }}: {{ $value | b64enc | quote }}
+  {{- end }}
+  {{- range $key, $value := .material.binaryFiles }}
+  {{ $key }}: {{ $value | quote }}
+  {{- end }}
+{{- end -}}
+
+{{- define "iori.privateAdapterSources" -}}
+{{- $sources := prepend (.profile.projectedSources | default list) (dict "secret" (dict "name" .material.name)) -}}
+{{- if .profile.kubernetesToken -}}
+  {{- $sources = append $sources (dict "serviceAccountToken" (dict "expirationSeconds" 600 "path" "kube-token")) -}}
+  {{- $sources = append $sources (dict "configMap" (dict "name" "kube-root-ca.crt" "items" (list (dict "key" "ca.crt" "path" "kube-ca.crt")))) -}}
+{{- end -}}
+{{- $sources | toJson -}}
+{{- end -}}
+
+{{- define "iori.privateAdapter" -}}
+{{- $labels := dict "app.kubernetes.io/name" .name "app.kubernetes.io/instance" .name -}}
+{{- $material := include "iori.privateAdapterMaterial" . | fromJson -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -13,20 +44,7 @@ metadata:
   namespace: {{ .namespace | quote }}
 automountServiceAccountToken: false
 ---
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $secret }}
-  namespace: {{ .namespace | quote }}
-type: Opaque
-immutable: true
-data:
-  {{- range $key, $value := $files }}
-  {{ $key }}: {{ $value | b64enc | quote }}
-  {{- end }}
-  {{- range $key, $value := .binaryFiles }}
-  {{ $key }}: {{ $value | quote }}
-  {{- end }}
+{{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" .namespace) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -116,17 +134,7 @@ spec:
           projected:
             defaultMode: 0440
             sources:
-              - secret:
-                  name: {{ $secret }}
-              {{- with .projectedSources }}
-              {{- toYaml . | nindent 14 }}
-              {{- end }}
-              {{- if .kubernetesToken }}
-              - serviceAccountToken: {expirationSeconds: 600, path: kube-token}
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: kube-ca.crt}]
-              {{- end }}
+              {{- include "iori.privateAdapterSources" (dict "profile" . "material" $material) | fromJsonArray | toYaml | nindent 14 }}
 ---
 apiVersion: v1
 kind: Service
@@ -138,4 +146,183 @@ spec:
   selector: {{ $labels | toYaml | nindent 4 }}
   ports:
     - {name: https, port: 443, targetPort: https, protocol: TCP}
+{{- end -}}
+
+{{- define "iori.proxy" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- if ne $namespace "prt-iori" -}}
+{{- fail "proxy requires the Iori namespace prt-iori" -}}
+{{- end -}}
+{{- $name := "iori-proxy" -}}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
+{{- $profiles := list -}}
+{{- if (.Values.registryOwner | default dict).enabled -}}
+  {{- $profiles = append $profiles (include "iori.registryOwnerProfile" . | fromJson) -}}
+{{- end -}}
+{{- $route := dict -}}
+{{- if (.Values.routeReference | default dict).enabled -}}
+  {{- $route = include "iori.routeReferenceProfile" . | fromJson -}}
+  {{- $profiles = append $profiles $route -}}
+{{- end -}}
+{{- if empty $profiles -}}
+{{- fail "proxy requires at least one enabled registryOwner or routeReference" -}}
+{{- end -}}
+{{- $nativeNames := list $name -}}
+{{- range $profiles -}}
+  {{- $nativeNames = append $nativeNames .name -}}
+{{- end -}}
+{{- range .Values.components -}}
+  {{- if and (has .kind (list "ServiceAccount" "Deployment" "Service" "NetworkPolicy")) (has .metadata.name $nativeNames) -}}
+    {{- fail "native proxy and prepackaged proxy provider resources cannot be enabled together" -}}
+  {{- end -}}
+{{- end -}}
+{{- $image := (first $profiles).image -}}
+{{- $revision := (first $profiles).revision -}}
+{{- $portNumbers := dict "registry" 8443 "route-reference" 9443 -}}
+{{- $portNames := list -}}
+{{- $ports := list -}}
+{{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
+{{- $volumes := list -}}
+{{- $listeners := list -}}
+{{- $pullSecrets := list -}}
+{{- $egress := list -}}
+{{- $ingressPorts := list -}}
+{{- range $profile := $profiles -}}
+  {{- if or (ne $profile.image $image) (ne $profile.revision $revision) -}}
+    {{- fail "proxy providers must use the same pinned adapter image and source revision" -}}
+  {{- end -}}
+  {{- $mode := $profile.mode -}}
+  {{- $port := get $portNumbers $mode | int -}}
+  {{- $_ := set $profile.config.listen "address" (printf ":%d" $port) -}}
+  {{- $material := include "iori.privateAdapterMaterial" $profile | fromJson -}}
+  {{- $sources := include "iori.privateAdapterSources" (dict "profile" $profile "material" $material) | fromJsonArray -}}
+  {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
+  {{- $mounts = append $mounts (dict "name" $mode "mountPath" $profile.mount "readOnly" true) -}}
+  {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $profile.mount)) -}}
+  {{- $ports = append $ports (dict "name" $mode "containerPort" $port "protocol" "TCP") -}}
+  {{- $portNames = append $portNames $mode -}}
+  {{- $pullSecrets = concat $pullSecrets ($profile.imagePullSecrets | default list) -}}
+  {{- $egress = concat $egress $profile.egress -}}
+  {{- $ingressPorts = append $ingressPorts (dict "protocol" "TCP" "port" $mode) }}
+---
+{{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" $namespace) }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $profile.name }}
+  namespace: {{ $namespace | quote }}
+spec:
+  type: ClusterIP
+  selector: {{ $labels | toYaml | nindent 4 }}
+  ports:
+    - {name: https, port: 443, targetPort: {{ $mode }}, protocol: TCP}
+{{- end -}}
+{{- $config := dict "version" 1 "listeners" $listeners | toJson -}}
+{{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
+{{- $volumes = append $volumes (dict "name" "proxy-config" "configMap" (dict "name" $configName)) -}}
+{{- $readyPort := last $portNames }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $configName }}
+  namespace: {{ $namespace | quote }}
+immutable: true
+data:
+  config.json: {{ $config | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-api
+              app.kubernetes.io/instance: iori-api
+      ports: {{ $ingressPorts | toYaml | nindent 8 }}
+  egress:
+    {{- $egress | uniq | toYaml | nindent 4 }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $revision | quote }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- with $pullSecrets }}
+      imagePullSecrets: {{ . | uniq | toYaml | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: {{ $name }}
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [proxy, --config, /var/run/iori/proxy/config.json]
+          ports: {{ $ports | toYaml | nindent 12 }}
+          startupProbe:
+            tcpSocket: {port: {{ $readyPort }}}
+            periodSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            tcpSocket: {port: {{ $readyPort }}}
+            periodSeconds: 5
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 60m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          volumeMounts: {{ $mounts | toYaml | nindent 12 }}
+      volumes: {{ $volumes | toYaml | nindent 8 }}
+{{- if $route }}
+---
+{{ include "iori.routeReferenceRBAC" (dict "profile" $route "serviceAccount" $name) }}
+{{- end -}}
 {{- end -}}

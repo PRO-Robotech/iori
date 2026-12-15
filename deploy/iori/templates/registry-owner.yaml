@@ -1,8 +1,5 @@
-{{- $owner := .Values.registryOwner | default dict -}}
-{{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
-{{- fail "registryOwner.enabled must be a boolean" -}}
-{{- end -}}
-{{- if $owner.enabled -}}
+{{- define "iori.registryOwnerProfile" -}}
+{{- $owner := .Values.registryOwner -}}
 {{- $name := "iori-registry-owner" -}}
 {{- $image := required "registryOwner.image is required" $owner.image -}}
 {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
@@ -65,6 +62,20 @@
 {{- $zot := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-zot"))
                  "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot")) -}}
 {{- $egress := list (dict "to" (list $zot) "ports" (list (dict "protocol" "TCP" "port" 5000))) -}}
-{{- include "iori.privateAdapter" (dict "name" $name "namespace" .Release.Namespace "mode" "registry" "mount" $mount
-  "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files "egress" $egress) }}
+{{- dict "name" $name "namespace" .Release.Namespace "mode" "registry" "mount" $mount
+  "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files "egress" $egress | toJson -}}
+{{- end -}}
+
+{{- $owner := .Values.registryOwner | default dict -}}
+{{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
+{{- fail "registryOwner.enabled must be a boolean" -}}
+{{- end -}}
+{{- $proxy := .Values.proxy | default dict -}}
+{{- if and (hasKey $proxy "enabled") (not (kindIs "bool" $proxy.enabled)) -}}
+{{- fail "proxy.enabled must be a boolean" -}}
+{{- end -}}
+{{- if $proxy.enabled -}}
+{{- include "iori.proxy" . }}
+{{- else if $owner.enabled -}}
+{{- include "iori.privateAdapter" (include "iori.registryOwnerProfile" . | fromJson) }}
 {{- end }}

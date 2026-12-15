@@ -1,8 +1,5 @@
-{{- $owner := .Values.routeReference | default dict -}}
-{{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
-{{- fail "routeReference.enabled must be a boolean" -}}
-{{- end -}}
-{{- if $owner.enabled -}}
+{{- define "iori.routeReferenceProfile" -}}
+{{- $owner := .Values.routeReference -}}
 {{- $name := "iori-route-reference" -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $image := required "routeReference.image is required" $owner.image -}}
@@ -94,10 +91,16 @@
   "kaname" (dict "address" $kaname.address "peerUri" $kaname.peerUri "tls" $kanameTLS) -}}
 {{- $kanamePeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-kaname")) "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
 {{- $kanameEgress := dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091)) -}}
-{{- include "iori.privateAdapter" (dict "name" $name "namespace" $namespace "mode" "route-reference" "mount" $mount
+{{- dict "name" $name "namespace" $namespace "mode" "route-reference" "mount" $mount
   "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files
-  "kubernetesToken" true "egress" (append $kube.egress $kanameEgress)) }}
----
+  "kubernetesToken" true "egress" (append $kube.egress $kanameEgress) "account" $account "resourceNames" $names | toJson -}}
+{{- end -}}
+
+{{- define "iori.routeReferenceRBAC" -}}
+{{- $name := .profile.name -}}
+{{- $namespace := .profile.namespace -}}
+{{- $account := .profile.account -}}
+{{- $names := .profile.resourceNames -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -124,7 +127,7 @@ metadata:
   namespace: {{ $account }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace | quote }}}
+  - {kind: ServiceAccount, name: {{ .serviceAccount }}, namespace: {{ $namespace | quote }}}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -145,5 +148,16 @@ roleRef:
   kind: ClusterRole
   name: {{ printf "%s-%s" $name $namespace | trunc 63 | trimSuffix "-" }}
 subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace | quote }}}
+  - {kind: ServiceAccount, name: {{ .serviceAccount }}, namespace: {{ $namespace | quote }}}
+{{- end -}}
+
+{{- $owner := .Values.routeReference | default dict -}}
+{{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
+{{- fail "routeReference.enabled must be a boolean" -}}
+{{- end -}}
+{{- if and $owner.enabled (not (.Values.proxy | default dict).enabled) -}}
+{{- $profile := include "iori.routeReferenceProfile" . | fromJson -}}
+{{- include "iori.privateAdapter" $profile }}
+---
+{{- include "iori.routeReferenceRBAC" (dict "profile" $profile "serviceAccount" $profile.name) | nindent 0 }}
 {{- end }}
