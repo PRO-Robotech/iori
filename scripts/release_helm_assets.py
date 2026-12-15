@@ -23,6 +23,7 @@ HELM_ASSETS = (
     "deploy/iori/templates/_portal-client.tpl",
     "deploy/iori/templates/_private-adapter.tpl",
     "deploy/iori/templates/_vault-projection.tpl",
+    "deploy/iori/templates/_kaname-publication.tpl",
     "deploy/iori/templates/api-materials.yaml",
     "deploy/iori/templates/api.yaml",
     "deploy/iori/templates/assignment-controller.yaml",

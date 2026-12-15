@@ -46,6 +46,7 @@ api:
   imagePullSecrets: []
   replicas: 1
   materialSecret: iori-api-material
+  kanamePublicationImage: ""
   materialFiles: {}
   materialBinaryFiles: {}
   controllerEnrollmentSecrets: []

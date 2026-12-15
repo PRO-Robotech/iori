@@ -1,4 +1,8 @@
 {{- $api := .Values.api }}
+{{- $publicationImage := $api.kanamePublicationImage }}
+{{- if and $api.enabled $publicationImage (not (get $api.materialFiles "config.json")) }}
+  {{- fail "api.kanamePublicationImage requires Helm-owned API config.json" }}
+{{- end }}
 {{- if and $api.enabled (or $api.materialFiles $api.materialBinaryFiles) }}
 {{- if or (not (kindIs "map" $api.materialFiles)) (not (kindIs "map" $api.materialBinaryFiles)) }}
   {{- fail "api.materialFiles and api.materialBinaryFiles must map filenames to file contents" }}
@@ -25,16 +29,33 @@
   {{- end }}
   {{- $_ := set $files $name $encoded }}
 {{- end }}
-{{- if .Values.vaultRoute.portalEnrollment }}
+{{- if or $publicationImage .Values.vaultRoute.portalEnrollment }}
   {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
-  {{- if not (and (kindIs "map" $config) $config.runtime $config.platform.vault.protected (eq $config.platform.vault.authMode "protected-oauth")
-                  (eq $config.runtime.publicKaname.audience .Values.portal.kaname.audience)
-                  (eq $config.runtime.publicPortalClientIdFile "/var/run/iori/api/kaname-portal-client-id")) }}
-    {{- fail "vaultRoute.portalEnrollment requires protected-oauth and the projected public portal client ID in api.materialFiles.config.json" }}
+  {{- if $publicationImage }}
+    {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
+    {{- $job := lookup "batch/v1" "Job" "prt-kaname" "kaname-initial-publication" }}
+    {{- $pins := include "iori.kanamePublicationPins" (dict "image" $publicationImage "receipt" $receipt "job" $job) | fromJson }}
+    {{- $registration := dig "runtime" "registration" (dict) $config }}
+    {{- if not (and (kindIs "map" $registration) $registration) }}
+      {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
+    {{- end }}
+    {{- range $name, $value := $pins }}
+      {{- if hasKey $registration $name }}
+        {{- fail (printf "omit runtime.registration.%s when using the Kaname publication receipt" $name) }}
+      {{- end }}
+      {{- $_ := set $registration $name $value }}
+    {{- end }}
   {{- end }}
-  {{- $protected := $config.platform.vault.protected }}
-  {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.runtime.kanameIssuer "audience" $protected.kaname.audience) | fromJson }}
-  {{- include "iori.bindVaultPortalClient" (dict "kaname" $protected.kaname "bindings" $protected "clientIDs" $clientIDs) }}
+  {{- if .Values.vaultRoute.portalEnrollment }}
+    {{- if not (and (kindIs "map" $config) $config.runtime $config.platform.vault.protected (eq $config.platform.vault.authMode "protected-oauth")
+                    (eq $config.runtime.publicKaname.audience .Values.portal.kaname.audience)
+                    (eq $config.runtime.publicPortalClientIdFile "/var/run/iori/api/kaname-portal-client-id")) }}
+      {{- fail "vaultRoute.portalEnrollment requires protected-oauth and the projected public portal client ID in api.materialFiles.config.json" }}
+    {{- end }}
+    {{- $protected := $config.platform.vault.protected }}
+    {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.runtime.kanameIssuer "audience" $protected.kaname.audience) | fromJson }}
+    {{- include "iori.bindVaultPortalClient" (dict "kaname" $protected.kaname "bindings" $protected "clientIDs" $clientIDs) }}
+  {{- end }}
   {{- $_ := set $files "config.json" ($config | mustToJson | b64enc) }}
 {{- end }}
 apiVersion: v1
