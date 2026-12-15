@@ -1,0 +1,85 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+)
+
+type portalEnrollmentConfig struct {
+	Version           int              `json:"version"`
+	InstallationID    string           `json:"installationId"`
+	ClientName        string           `json:"clientName"`
+	PortalOrigin      string           `json:"portalOrigin"`
+	Issuer            string           `json:"issuer"`
+	Audience          string           `json:"audience"`
+	BootstrapAudience string           `json:"bootstrapAudience"`
+	IdentityURL       string           `json:"identityUrl"`
+	IdentityCAFile    string           `json:"identityCaFile"`
+	Mint              KanameScopedPeer `json:"mint"`
+	Edge              KanameScopedPeer `json:"edge"`
+	Kubernetes        struct {
+		Origin    string `json:"origin"`
+		CAFile    string `json:"caFile"`
+		TokenFile string `json:"tokenFile"`
+		Namespace string `json:"namespace"`
+		Secret    string `json:"secret"`
+	} `json:"kubernetes"`
+}
+
+// EnrollPortalClient installs one confidential OAuth client using only the
+// configured Kaname bootstrap peers and the named Kubernetes delivery Secret.
+func EnrollPortalClient(ctx context.Context, path string) error {
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return errors.New("could not read trusted portal enrollment configuration")
+	}
+	defer clear(raw)
+	var cfg portalEnrollmentConfig
+	if err := decodeStrictJSON(raw, &cfg, "portal enrollment configuration"); err != nil {
+		return err
+	}
+	if cfg.Version != 1 || !exactHTTPSOrigin(cfg.PortalOrigin) || !exactHTTPSOrigin(cfg.Issuer) {
+		return errors.New("portal enrollment requires version 1 and exact HTTPS origins")
+	}
+	mint, _, _, err := cfg.Mint.load()
+	if err != nil {
+		return errors.New("cannot load the Kaname enrollment mint peer")
+	}
+	edge, _, _, err := cfg.Edge.load()
+	if err != nil {
+		return errors.New("cannot load the Kaname enrollment edge peer")
+	}
+	identityRoots, err := LoadRoots(cfg.IdentityCAFile)
+	if err != nil {
+		return errors.New("cannot load the Kaname enrollment identity CA")
+	}
+	kubeRoots, err := LoadRoots(cfg.Kubernetes.CAFile)
+	if err != nil {
+		return errors.New("cannot load the Kubernetes delivery CA")
+	}
+	token, err := WALGenesisTokenFile(cfg.Kubernetes.TokenFile)
+	if err != nil {
+		return err
+	}
+	registrar, err := kanameauthority.OpenInteractiveClient(kanameauthority.InteractiveClientConfig{
+		Mint: mint, Edge: edge, IdentityURL: cfg.IdentityURL, Issuer: cfg.Issuer, BootstrapAudience: cfg.BootstrapAudience,
+		IdentityTLS: &tls.Config{RootCAs: identityRoots, MinVersion: tls.VersionTLS12},
+	})
+	if err != nil {
+		return errors.New("cannot open the configured Kaname enrollment peers")
+	}
+	defer registrar.Close()
+	return kubeobserve.EnrollPortalClient(ctx, kubeobserve.PortalEnrollmentConfig{
+		KubernetesOrigin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Credential: token, RequestTimeout: 10 * time.Second,
+		Namespace: cfg.Kubernetes.Namespace, SecretName: cfg.Kubernetes.Secret, InstallationID: cfg.InstallationID,
+		ClientName: cfg.ClientName, Issuer: cfg.Issuer, Audience: cfg.Audience, PortalOrigin: cfg.PortalOrigin,
+	}, registrar)
+}

@@ -19,6 +19,32 @@ import (
 	"testing"
 )
 
+func TestInstalledPublicPortalClientIDFile(t *testing.T) {
+	const id = "oic-00000000000000000"
+	for _, candidate := range []struct {
+		name string
+		data string
+		id   string
+		ok   bool
+	}{
+		{name: "valid", data: id, ok: true},
+		{name: "administrative ID", data: "ic-00000000000000000"},
+		{name: "unexpected newline", data: id + "\n"},
+		{name: "competing literal", data: id, id: id},
+	} {
+		t.Run(candidate.name, func(t *testing.T) {
+			config := RuntimeConfig{
+				PublicPortalClientIDFile: writeFile(t, protectedFixtureDir(t), "client-id", []byte(candidate.data), 0644),
+				PublicKaname:             KanameAdmission{PortalClientID: candidate.id},
+			}
+			err := config.loadPublicPortalClientID()
+			if candidate.ok != (err == nil) || candidate.ok && config.PublicKaname.PortalClientID != id {
+				t.Fatalf("unexpected installed public login profile: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	cert, key := writeInstallationCertificate(t, dir)

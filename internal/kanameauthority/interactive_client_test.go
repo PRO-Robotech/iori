@@ -1,0 +1,276 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kanameauthority
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	operationpb "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+)
+
+const (
+	testEnrollmentPrefix   = "spiffe://kaname.test/ns/prt-kaname/sa/"
+	testEnrollmentIssuer   = "https://127.0.0.1:9096"
+	testEnrollmentAudience = "https://iori.test"
+	testEnrollmentID       = "ic-0123456789abcdefg"
+	testEnrollmentOAuthID  = "oic-0123456789abcdefg"
+	redactEnrollmentError  = "test-only upstream payload marker"
+)
+
+var testEnrollmentSecret = base64.RawURLEncoding.EncodeToString(make([]byte, 32))
+
+func TestInteractiveClientEnrollment(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		mode         string
+		want         error
+		confirmation int32
+		creates      int32
+		reads        int32
+	}{
+		{name: "mint confirm create verify", confirmation: 2, creates: 1, reads: 2},
+		{name: "wrong signed audience", mode: "audience", want: errBootstrapIdentity},
+		{name: "different authenticated actor", mode: "actor", want: errBootstrapIdentity, confirmation: 1},
+		{name: "authenticated without administrative relation", mode: "no admin", want: errBootstrapIdentity, confirmation: 1},
+		{name: "identity endpoint redirect", mode: "redirect", want: errBootstrapIdentity, confirmation: 1},
+		{name: "already existing name", mode: "exists", want: ErrInteractiveClientExists, confirmation: 1, creates: 1},
+		{name: "unavailable creation", mode: "rpc failure", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
+		{name: "missing live response secret", mode: "empty secret", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
+		{name: "client changed before get", mode: "drift", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1, reads: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, wire := newInteractiveClientFixture(t, tc.mode)
+			client, err := OpenInteractiveClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+
+			// The provisioner discards metadata supplied by its caller.
+			ctx := metadata.AppendToOutgoingContext(t.Context(), "x-kacho-principal-id", "untrusted", "authorization", "untrusted")
+			result, err := client.Create(ctx, wire.spec)
+			defer clear(result.ClientSecret)
+			if !errors.Is(err, tc.want) || err != nil && strings.Contains(err.Error(), redactEnrollmentError) {
+				t.Fatalf("unexpected error class: %v", err)
+			}
+			if tc.want != nil {
+				if result.ID != "" || result.ClientID != "" || len(result.ClientSecret) != 0 {
+					t.Fatal("failed enrollment returned credential material")
+				}
+			} else {
+				if result.ID != testEnrollmentID || result.ClientID != testEnrollmentOAuthID || string(result.ClientSecret) != testEnrollmentSecret {
+					t.Fatal("successful enrollment did not deliver the expected credentials")
+				}
+				if strings.Contains(fmt.Sprintf("%#v", result), testEnrollmentSecret) {
+					t.Fatal("formatted result exposed credential material")
+				}
+				if err := client.Verify(ctx, wire.spec, result.ID, result.ClientID); err != nil {
+					t.Fatalf("previously delivered receipt did not verify: %v", err)
+				}
+			}
+			if wire.confirmations.Load() != tc.confirmation || wire.creates.Load() != tc.creates || wire.reads.Load() != tc.reads {
+				t.Fatal("unexpected identity confirmation, mutation or readback calls")
+			}
+		})
+	}
+}
+
+func TestInteractiveClientEnrollmentRejectsUntrustedConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*InteractiveClientConfig)
+	}{
+		{name: "seeder offered as edge", change: func(c *InteractiveClientConfig) { c.Edge.TLS = c.Mint.TLS }},
+		{name: "unexpected edge pin", change: func(c *InteractiveClientConfig) { c.Edge.PeerURI = testEnrollmentPrefix + "other" }},
+		{name: "identity for a different issuer host", change: func(c *InteractiveClientConfig) { c.IdentityURL = "https://other.test/iam/v1/me" }},
+		{name: "insecure identity TLS", change: func(c *InteractiveClientConfig) { c.IdentityTLS.InsecureSkipVerify = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, _ := newInteractiveClientFixture(t, "")
+			tc.change(&config)
+			client, err := OpenInteractiveClient(config)
+			if err == nil || client != nil {
+				t.Fatal("accepted an untrusted installation profile")
+			}
+		})
+	}
+}
+
+type interactiveClientFixture struct {
+	iamv1.UnimplementedInternalBootstrapTokenServiceServer
+	iamv1.UnimplementedInternalInteractiveClientServiceServer
+	*testing.T
+	spec                          InteractiveClientSpec
+	issued                        *iamv1.MintBootstrapTokenResponse
+	mode                          string
+	confirmations, creates, reads atomic.Int32
+}
+
+func newInteractiveClientFixture(t *testing.T, mode string) (InteractiveClientConfig, *interactiveClientFixture) {
+	t.Helper()
+	now := time.Now().Truncate(time.Second)
+	ca := newTestCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageCertSign}, nil)
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.Leaf)
+	issue := func(serial int64, name string, usage x509.ExtKeyUsage) tls.Certificate {
+		template := &x509.Certificate{SerialNumber: big.NewInt(serial), KeyUsage: x509.KeyUsageDigitalSignature,
+			NotBefore: ca.Leaf.NotBefore, NotAfter: ca.Leaf.NotAfter, ExtKeyUsage: []x509.ExtKeyUsage{usage},
+			URIs: []*url.URL{{Scheme: "spiffe", Host: "kaname.test", Path: "/ns/prt-kaname/sa/" + name}}}
+		if usage == x509.ExtKeyUsageServerAuth {
+			template.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		}
+		return newTestCertificate(t, template, &ca)
+	}
+	serverCert := issue(2, "kacho-kaname", x509.ExtKeyUsageServerAuth)
+	seeder := issue(3, "kacho-bootstrap-seeder", x509.ExtKeyUsageClientAuth)
+	edge := issue(4, "kacho-api-gateway", x509.ExtKeyUsageClientAuth)
+	audience := testEnrollmentIssuer
+	if mode == "audience" {
+		audience = "https://different.test"
+	}
+	fixture := &interactiveClientFixture{T: t, mode: mode,
+		spec:   InteractiveClientSpec{Name: "iori-portal-test", RedirectURI: "https://portal.test/cli/v1/oauth/callback", Audience: testEnrollmentAudience, Labels: map[string]string{"iori-attempt": "test-attempt"}},
+		issued: testBootstrapToken(t, now, audience),
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{serverCert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots, MinVersion: tls.VersionTLS12})))
+	iamv1.RegisterInternalBootstrapTokenServiceServer(server, fixture)
+	iamv1.RegisterInternalInteractiveClientServiceServer(server, fixture)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	identity := httptest.NewUnstartedServer(http.HandlerFunc(fixture.identity))
+	identity.TLS = &tls.Config{Certificates: []tls.Certificate{serverCert}, MinVersion: tls.VersionTLS12}
+	identity.StartTLS()
+	t.Cleanup(identity.Close)
+	peer := func(client tls.Certificate) Peer {
+		return Peer{Address: listener.Addr().String(), PeerURI: testEnrollmentPrefix + "kacho-kaname",
+			TLS: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{client}}}
+	}
+	return InteractiveClientConfig{Mint: peer(seeder), Edge: peer(edge), IdentityURL: identity.URL + bootstrapIdentityPath,
+		IdentityTLS: &tls.Config{RootCAs: roots}, Issuer: testEnrollmentIssuer, BootstrapAudience: testEnrollmentIssuer}, fixture
+}
+
+func testBootstrapToken(t *testing.T, now time.Time, audience string) *iamv1.MintBootstrapTokenResponse {
+	t.Helper()
+	expiry := now.Add(time.Minute)
+	claims, err := json.Marshal(map[string]any{"iss": testEnrollmentIssuer, "aud": []string{audience}, "sub": bootstrapPrincipalID,
+		"iat": now.Unix(), "exp": expiry.Unix(), "kaname_principal_type": "service_account", "kaname_principal_id": bootstrapPrincipalID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	encode := base64.RawURLEncoding.EncodeToString
+	return &iamv1.MintBootstrapTokenResponse{
+		AccessToken: encode([]byte(`{"typ":"at+jwt","alg":"EdDSA"}`)) + "." + encode(claims) + ".c2lnbmF0dXJl",
+		TokenType:   "Bearer", PrincipalId: bootstrapPrincipalID, IssuedAt: timestamppb.New(now), ExpiresAt: timestamppb.New(expiry), ExpiresIn: 60,
+	}
+}
+
+func (f *interactiveClientFixture) MintBootstrapToken(ctx context.Context, _ *iamv1.MintBootstrapTokenRequest) (*iamv1.MintBootstrapTokenResponse, error) {
+	assertCaller(f.T, ctx, testEnrollmentPrefix+"kacho-bootstrap-seeder")
+	md, _ := metadata.FromIncomingContext(ctx)
+	if len(md.Get("authorization")) != 0 || len(md.Get("x-kacho-principal-id")) != 0 {
+		f.Error("ambient caller metadata reached Mint")
+	}
+	return f.issued, nil
+}
+
+func (f *interactiveClientFixture) identity(w http.ResponseWriter, r *http.Request) {
+	f.confirmations.Add(1)
+	if r.Method != http.MethodGet || r.URL.Path != bootstrapIdentityPath || r.Header.Get("Authorization") != "Bearer "+f.issued.GetAccessToken() {
+		f.Error("identity confirmation did not use the minted credential at the exact endpoint")
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if f.mode == "redirect" {
+		http.Redirect(w, r, "/elsewhere", http.StatusTemporaryRedirect)
+		return
+	}
+	subject := "service_account:" + bootstrapPrincipalID
+	if f.mode == "actor" {
+		subject = "service_account:another-service-account"
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"subject": subject, "systemAdmin": f.mode != "no admin"})
+}
+
+func (f *interactiveClientFixture) Create(ctx context.Context, req *iamv1.CreateInteractiveClientRequest) (*operationpb.Operation, error) {
+	f.creates.Add(1)
+	f.assertActor(ctx)
+	if req.GetName() != f.spec.Name || len(req.GetRedirectUris()) != 1 || req.GetRedirectUris()[0] != f.spec.RedirectURI ||
+		len(req.GetPostLogoutRedirectUris()) != 0 || !maps.Equal(req.GetLabels(), f.spec.Labels) {
+		f.Error("native create changed the enrollment profile")
+	}
+	if f.mode == "exists" {
+		return nil, status.Error(codes.AlreadyExists, redactEnrollmentError)
+	}
+	if f.mode == "rpc failure" {
+		return nil, status.Error(codes.Unavailable, redactEnrollmentError)
+	}
+	secret := testEnrollmentSecret
+	if f.mode == "empty secret" {
+		secret = ""
+	}
+	response, err := anypb.New(&iamv1.CreateInteractiveClientResponse{InteractiveClient: f.client(), ClientSecret: secret})
+	if err != nil {
+		return nil, status.Error(codes.Internal, "test fixture response")
+	}
+	return &operationpb.Operation{Id: "iop-fixture", Done: true, Result: &operationpb.Operation_Response{Response: response}}, nil
+}
+
+func (f *interactiveClientFixture) Get(ctx context.Context, req *iamv1.GetInteractiveClientRequest) (*iamv1.InteractiveClient, error) {
+	f.reads.Add(1)
+	f.assertActor(ctx)
+	if req.GetInteractiveClientId() != testEnrollmentID {
+		return nil, status.Error(codes.NotFound, "test fixture ID")
+	}
+	client := f.client()
+	if f.mode == "drift" {
+		client.Labels = map[string]string{"iori-attempt": "other-attempt"}
+	}
+	return client, nil
+}
+
+func (f *interactiveClientFixture) client() *iamv1.InteractiveClient {
+	return &iamv1.InteractiveClient{Id: testEnrollmentID, ClientId: testEnrollmentOAuthID, Name: f.spec.Name,
+		Labels: f.spec.Labels, RedirectUris: []string{f.spec.RedirectURI}, Audiences: []string{f.spec.Audience},
+		Status: iamv1.InteractiveClient_ACTIVE, GrantTypes: []string{"authorization_code", "refresh_token"}, TokenEndpointAuthMethod: "client_secret_basic"}
+}
+
+func (f *interactiveClientFixture) assertActor(ctx context.Context) {
+	f.Helper()
+	assertCaller(f.T, ctx, testEnrollmentPrefix+"kacho-api-gateway")
+	md, _ := metadata.FromIncomingContext(ctx)
+	ids, types := md.Get("x-kacho-principal-id"), md.Get("x-kacho-principal-type")
+	if len(ids) != 1 || ids[0] != bootstrapPrincipalID || len(types) != 1 || types[0] != "service_account" || len(md.Get("authorization")) != 0 || f.confirmations.Load() == 0 {
+		f.Error("native call lacked the authenticated bootstrap actor or received ambient credentials")
+	}
+}

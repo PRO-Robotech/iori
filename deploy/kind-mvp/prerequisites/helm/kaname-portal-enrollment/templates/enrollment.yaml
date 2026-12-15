@@ -1,0 +1,258 @@
+{{- $v := .Values -}}
+{{- $name := .Release.Name -}}
+{{- $ns := .Release.Namespace -}}
+{{- $label := "app.kubernetes.io/name" -}}
+{{- $labels := dict $label "iori-portal-enrollment" "app.kubernetes.io/instance" $name -}}
+{{- $dnsLabel := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
+{{- $hostname := `[a-z0-9]([a-z0-9.-]*[a-z0-9])?` -}}
+{{- $ip := `^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$` -}}
+{{- range $key, $value := (dict "secretName" $v.secretName "installationId" $v.installationId "clientName" $v.clientName "kaname.namespace" $v.kaname.namespace) -}}
+  {{- if not (and (kindIs "string" $value) (regexMatch $dnsLabel $value)) -}}
+    {{- fail (printf "%s requires a lowercase DNS label" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $v.image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $v.image)
+                (kindIs "string" $v.sourceRevision) (regexMatch `^[a-f0-9]{40}$` $v.sourceRevision)) -}}
+  {{- fail "portal enrollment requires the adapter image digest and full source revision" -}}
+{{- end -}}
+{{- if or (eq $v.secretName (printf "%s-tls" $name)) (eq $v.secretName $name) -}}
+  {{- fail "portal enrollment requires a dedicated delivery Secret" -}}
+{{- end -}}
+{{- $originPattern := printf `^https://%s(:[1-9][0-9]{0,4})?$` $hostname -}}
+{{- range $origin := list $v.portalOrigin $v.kaname.issuer -}}
+  {{- if not (and (kindIs "string" $origin) (regexMatch $originPattern $origin)) -}}
+    {{- fail "portal and Kaname issuer require exact HTTPS origins" -}}
+  {{- end -}}
+  {{- $port := int (trimPrefix ":" (regexFind `:[0-9]+$` $origin)) -}}
+  {{- if or (eq $port 443) (gt $port 65535) -}}
+    {{- fail "portal and Kaname issuer require canonical HTTPS ports" -}}
+  {{- end -}}
+{{- end -}}
+{{- range $audience := list $v.kaname.audience $v.kaname.bootstrapAudience -}}
+  {{- if not (and (kindIs "string" $audience) (regexMatch `^[!-~]{1,512}$` $audience)) -}}
+    {{- fail "portal enrollment requires exact Kaname audiences" -}}
+  {{- end -}}
+{{- end -}}
+{{- $kaname := lookup "apps/v1" "Deployment" $v.kaname.namespace "kaname" -}}
+{{- if $kaname -}}
+  {{- $interactiveAudiences := list -}}
+  {{- $bootstrapAudiences := list -}}
+  {{- range $container := $kaname.spec.template.spec.containers -}}
+    {{- if eq $container.name "kaname" -}}
+      {{- range $env := $container.env -}}
+        {{- if eq $env.name "KANAME_INTERACTIVE_CLIENT_AUDIENCE" -}}
+          {{- $interactiveAudiences = append $interactiveAudiences $env.value -}}
+        {{- end -}}
+        {{- if eq $env.name "KANAME_BOOTSTRAP_TOKEN_AUDIENCE" -}}
+          {{- $bootstrapAudiences = append $bootstrapAudiences $env.value -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $desiredReplicas := int $kaname.spec.replicas -}}
+  {{- if not (and (eq (len $interactiveAudiences) 1) (has $v.kaname.audience $interactiveAudiences)
+                  (eq (len $bootstrapAudiences) 1) (has $v.kaname.bootstrapAudience $bootstrapAudiences)
+                  (eq (toString $kaname.status.observedGeneration) (toString $kaname.metadata.generation))
+                  (gt $desiredReplicas 0)
+                  (eq (int $kaname.status.replicas) $desiredReplicas)
+                  (eq (int $kaname.status.updatedReplicas) $desiredReplicas)
+                  (eq (int $kaname.status.readyReplicas) $desiredReplicas)
+                  (eq (int $kaname.status.availableReplicas) $desiredReplicas)) -}}
+    {{- fail "the active Kaname Deployment must expose the expected interactive and bootstrap audiences" -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $v.kaname.trustDomain) (regexMatch (printf "^%s$" $hostname) $v.kaname.trustDomain)) -}}
+  {{- fail "portal enrollment requires the Kaname SPIFFE trust domain" -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $v.kubernetes.apiServerIP) (regexMatch $ip $v.kubernetes.apiServerIP)) -}}
+  {{- fail "kubernetes.apiServerIP requires a literal IPv4 Kubernetes API address" -}}
+{{- end -}}
+{{- if $v.kubernetes.apiServerNodeIP -}}
+  {{- if not (and (kindIs "string" $v.kubernetes.apiServerNodeIP) (regexMatch $ip $v.kubernetes.apiServerNodeIP)
+                  (regexMatch `^[1-9][0-9]{0,4}$` (toString $v.kubernetes.apiServerNodePort))
+                  (le (int $v.kubernetes.apiServerNodePort) 65535)) -}}
+    {{- fail "the Kubernetes API node destination requires a literal IPv4 address and valid port" -}}
+  {{- end -}}
+{{- end -}}
+{{- $files := list "kaname-ca.pem" "mint.crt" "mint.key" "edge.crt" "edge.key" -}}
+{{- if not (and (kindIs "map" $v.materialFiles) (eq (len $v.materialFiles) (len $files))) -}}
+  {{- fail "portal enrollment requires five dedicated TLS material files" -}}
+{{- end -}}
+{{- range $file := $files -}}
+  {{- $content := index $v.materialFiles $file -}}
+  {{- if not (and (kindIs "string" $content) (hasPrefix "-----BEGIN " $content)) -}}
+    {{- fail (printf "portal enrollment requires PEM material %s" $file) -}}
+  {{- end -}}
+{{- end -}}
+{{- $path := "/var/run/iori/portal-enrollment" -}}
+{{- $kubePath := "/var/run/iori/kubernetes" -}}
+{{- $upstream := printf "kaname.%s.svc.cluster.local" $v.kaname.namespace -}}
+{{- $internal := printf "kaname-internal.%s.svc.cluster.local:9091" $v.kaname.namespace -}}
+{{- $peerURI := printf "spiffe://%s/ns/%s/sa/kaname" $v.kaname.trustDomain $v.kaname.namespace -}}
+{{- $peers := dict -}}
+{{- range $peer := list "mint" "edge" -}}
+  {{- $tls := dict "certificateFile" (printf "%s/%s.crt" $path $peer) "keyFile" (printf "%s/%s.key" $path $peer) "caFile" (printf "%s/kaname-ca.pem" $path) -}}
+  {{- $_ := set $peers $peer (dict "address" $internal "peerUri" $peerURI "tls" $tls) -}}
+{{- end -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $v.secretName | quote }}
+  namespace: {{ $ns | quote }}
+  labels:
+    iori.pro-robotech.io/installation-id: {{ $v.installationId | quote }}
+    iori.pro-robotech.io/portal-client-ready: "false"
+  annotations:
+    iori.pro-robotech.io/portal-client-name: {{ $v.clientName | quote }}
+    iori.pro-robotech.io/kaname-issuer: {{ $v.kaname.issuer | quote }}
+    iori.pro-robotech.io/kaname-audience: {{ $v.kaname.audience | quote }}
+    iori.pro-robotech.io/portal-oauth-callback: {{ printf "%s/cli/v1/oauth/callback" $v.portalOrigin | quote }}
+type: Opaque
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ printf "%s-tls" $name | quote }}
+  namespace: {{ $ns | quote }}
+type: Opaque
+immutable: true
+data:
+  {{- range $file := $files }}
+  {{ $file | quote }}: {{ index $v.materialFiles $file | b64enc | quote }}
+  {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+immutable: true
+data:
+  config.json: |-
+    {{- $config := dict "version" 1 "installationId" $v.installationId "clientName" $v.clientName
+       "portalOrigin" $v.portalOrigin "issuer" $v.kaname.issuer "audience" $v.kaname.audience
+       "bootstrapAudience" $v.kaname.bootstrapAudience "identityUrl" (printf "https://%s:9098/iam/v1/me" $upstream)
+       "identityCaFile" (printf "%s/kaname-ca.pem" $path) "mint" $peers.mint "edge" $peers.edge
+       "kubernetes" (dict "origin" (printf "https://%s" $v.kubernetes.apiServerIP) "caFile" (printf "%s/ca.crt" $kubePath)
+       "tokenFile" (printf "%s/token" $kubePath) "namespace" $ns "secret" $v.secretName) }}
+    {{ $config | mustToJson }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ $v.secretName | quote }}]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name | quote }}
+    namespace: {{ $ns | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ $v.kaname.namespace | quote }}
+          podSelector:
+            matchLabels: {app: kaname}
+      ports: [{port: 9091, protocol: TCP}, {port: 9098, protocol: TCP}]
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $v.kubernetes.apiServerIP | quote }}}}]
+      ports: [{port: 443, protocol: TCP}]
+    {{- if $v.kubernetes.apiServerNodeIP }}
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $v.kubernetes.apiServerNodeIP | quote }}}}]
+      ports: [{port: {{ $v.kubernetes.apiServerNodePort }}, protocol: TCP}]
+    {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 180
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $v.sourceRevision | quote }}
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      serviceAccountName: {{ $name | quote }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      {{- with $v.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: enroll
+          image: {{ $v.image | quote }}
+          args: [portal-enroll, --config, {{ printf "%s/config.json" $path | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 300m, memory: 96Mi}
+          volumeMounts:
+            - {name: enrollment, mountPath: {{ $path | quote }}, readOnly: true}
+            - {name: kubernetes, mountPath: {{ $kubePath | quote }}, readOnly: true}
+      volumes:
+        - name: enrollment
+          projected:
+            defaultMode: 288
+            sources:
+              - configMap: {name: {{ $name | quote }}}
+              - secret: {name: {{ printf "%s-tls" $name | quote }}}
+        - name: kubernetes
+          projected:
+            defaultMode: 288
+            sources:
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken: {path: token, expirationSeconds: 600}

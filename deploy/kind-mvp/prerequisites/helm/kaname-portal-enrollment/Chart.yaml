@@ -1,0 +1,5 @@
+apiVersion: v2
+name: kaname-portal-enrollment
+description: Enroll the Iori portal OAuth client in Kaname
+type: application
+version: 0.1.0

@@ -18,7 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
-const usage = "usage: iori-adapter <registry|kubernetes|route-reference|openbao-user|openbao-workload|workload-delivery> --config PATH"
+const usage = "usage: iori-adapter <registry|kubernetes|route-reference|openbao-user|openbao-workload|workload-delivery|portal-enroll> --config PATH"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -53,6 +53,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		open = openWorkloadRoute
 	case "workload-delivery":
 		open = openWorkloadDelivery
+	case "portal-enroll":
 	default:
 		fmt.Fprintln(stderr, usage)
 		return 2
@@ -70,6 +71,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if mode == "portal-enroll" {
+		if err := apiconfig.EnrollPortalClient(ctx, *path); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "Kaname portal client enrollment verified")
+		return 0
+	}
 	server, release, err := open(ctx, *path)
 	if err != nil {
 		fmt.Fprintln(stderr, err)

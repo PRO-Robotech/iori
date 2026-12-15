@@ -1,0 +1,23 @@
+image: ""
+sourceRevision: ""
+imagePullSecrets: []
+installationId: iori-mvp
+secretName: iori-portal-oauth
+clientName: iori-mvp-portal
+portalOrigin: ""
+
+kaname:
+  namespace: prt-kaname
+  trustDomain: kaname.local
+  issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+  audience: https://iori-api.prt-iori.svc.cluster.local
+  bootstrapAudience: https://kaname.prt-kaname.svc.cluster.local:9096
+
+kubernetes:
+  apiServerIP: ""
+  # Only needed when the CNI checks the destination after Service DNAT.
+  apiServerNodeIP: ""
+  apiServerNodePort: 6443
+
+# Supply the short-lived installation leaves with --set-file.
+materialFiles: {}

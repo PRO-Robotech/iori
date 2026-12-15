@@ -14,25 +14,27 @@ import (
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
 
 type RuntimeConfig struct {
-	ControllerProfilesFile string                            `json:"controllerProfilesFile"`
-	KanameIssuer           string                            `json:"kanameIssuer"`
-	PublicKaname           KanameAdmission                   `json:"publicKaname"`
-	PrivateKaname          KanameAdmission                   `json:"privateKaname"`
-	KanameAuthorities      *KanameAuthorities                `json:"kanameAuthorities,omitempty"`
-	Registration           RegistrationConfig                `json:"registration"`
-	AssignmentProof        AssignmentProof                   `json:"assignmentProof"`
-	TrustedBuildTransition *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
-	ScopedObservation      *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
-	DatabaseRequests       []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
-	ApplicationMetrics     *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
-	IngressLogs            *ingressLogsConfig                `json:"ingressLogs,omitempty"`
-	WorkloadLogs           *ingressLogsConfig                `json:"workloadLogs,omitempty"`
+	ControllerProfilesFile   string                            `json:"controllerProfilesFile"`
+	KanameIssuer             string                            `json:"kanameIssuer"`
+	PublicKaname             KanameAdmission                   `json:"publicKaname"`
+	PublicPortalClientIDFile string                            `json:"publicPortalClientIdFile,omitempty"`
+	PrivateKaname            KanameAdmission                   `json:"privateKaname"`
+	KanameAuthorities        *KanameAuthorities                `json:"kanameAuthorities,omitempty"`
+	Registration             RegistrationConfig                `json:"registration"`
+	AssignmentProof          AssignmentProof                   `json:"assignmentProof"`
+	TrustedBuildTransition   *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
+	ScopedObservation        *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
+	DatabaseRequests         []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
+	ApplicationMetrics       *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
+	IngressLogs              *ingressLogsConfig                `json:"ingressLogs,omitempty"`
+	WorkloadLogs             *ingressLogsConfig                `json:"workloadLogs,omitempty"`
 }
 
 type applicationMetricsConfig struct {
@@ -198,6 +200,9 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		len(runtime.PrivateKaname.ServiceAccountClients) == 0 {
 		return apiruntime.Config{}, errors.New("runtime requires one Kaname issuer and distinct public and controller admissions")
 	}
+	if err := runtime.loadPublicPortalClientID(); err != nil {
+		return apiruntime.Config{}, err
+	}
 	if result.PublicKaname, err = runtime.PublicKaname.load(runtime.KanameIssuer); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("load runtime.publicKaname: %w", err)
 	}
@@ -232,6 +237,21 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		return apiruntime.Config{}, fmt.Errorf("configure vaultDigestKeys: %w", err)
 	}
 	return result, nil
+}
+
+func (c *RuntimeConfig) loadPublicPortalClientID() error {
+	if c.PublicPortalClientIDFile == "" {
+		return nil
+	}
+	if c.PublicKaname.PortalClientID != "" {
+		return errors.New("configure one public Kaname portal client ID source")
+	}
+	raw, err := readMaterial(c.PublicPortalClientIDFile, 128, false)
+	if err != nil || !kanameauthority.ValidInteractiveOAuthClientID(string(raw)) {
+		return errors.New("cannot load the enrolled public Kaname portal client ID")
+	}
+	c.PublicKaname.PortalClientID = string(raw)
+	return nil
 }
 
 func (c RuntimeConfig) checkProofKeySeparation() error {

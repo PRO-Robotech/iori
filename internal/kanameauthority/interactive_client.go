@@ -1,0 +1,276 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kanameauthority
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net/http"
+	"net/url"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	corevalidate "github.com/PRO-Robotech/corelib/validate"
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/cliportal"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+var (
+	// ErrInteractiveClientExists is the native duplicate-name refusal.
+	ErrInteractiveClientExists = errors.New("Kaname interactive client name already exists")
+	// ErrInteractiveClientMissing means the exact administrative ID was absent.
+	ErrInteractiveClientMissing = errors.New("Kaname interactive client was not found")
+	// ErrInteractiveClientOutcomeUnknown means Create was attempted without a
+	// confirmed, usable result. The caller must retain its pending enrollment.
+	ErrInteractiveClientOutcomeUnknown = errors.New("Kaname interactive client create outcome requires readback")
+	// ErrInteractiveClientNotCreated confirms that enrollment stopped before
+	// the Create RPC.
+	ErrInteractiveClientNotCreated = errors.New("Kaname interactive client create was not sent")
+
+	errInteractiveClientSpec = errors.New("invalid Kaname interactive client enrollment profile")
+	errInteractiveClientRead = errors.New("Kaname interactive client readback did not match the enrollment profile")
+	interactiveID            = regexp.MustCompile(`^ic-[0-9abcdefghjkmnpqrstvwxyz]{17}$`)
+	interactiveOAuthID       = regexp.MustCompile(`^oic-[0-9abcdefghjkmnpqrstvwxyz]{17}$`)
+)
+
+const interactiveCreateTimeout = 20 * time.Second
+
+// InteractiveClientConfig is the installation operator's trust profile. Mint
+// and Edge pin the same internal Kaname endpoint and use separate client keys.
+// IdentityURL is the native public HTTPS WhoAmI endpoint for Issuer, with
+// IdentityTLS supplying server roots. Each connection verifies its hostname.
+type InteractiveClientConfig struct {
+	Mint, Edge        Peer
+	IdentityURL       string
+	IdentityTLS       *tls.Config
+	Issuer            string
+	BootstrapAudience string
+}
+
+// InteractiveClientSpec binds one named confidential portal client to its exact
+// callback, expected token audience and operator-owned enrollment labels.
+type InteractiveClientSpec struct {
+	Name, RedirectURI, Audience string
+	Labels                      map[string]string
+}
+
+// InteractiveClientCredentials contains a newly created client's two different
+// IDs and its one-time secret. The recipient must clear ClientSecret after
+// durable delivery.
+type InteractiveClientCredentials struct {
+	ID, ClientID string
+	ClientSecret []byte `json:"-"`
+}
+
+func (InteractiveClientCredentials) Format(state fmt.State, _ rune) {
+	_, _ = io.WriteString(state, "[Kaname interactive client credentials]")
+}
+
+// InteractiveClientProvisioner performs one-shot native client administration
+// with authenticated Kaname caller metadata. Bootstrap credentials stay in memory.
+type InteractiveClientProvisioner struct {
+	mint, edge        *grpc.ClientConn
+	identity          *http.Client
+	identityURL       string
+	issuer            string
+	bootstrapAudience string
+}
+
+// OpenInteractiveClient validates trusted installation inputs without dialing.
+func OpenInteractiveClient(config InteractiveClientConfig) (*InteractiveClientProvisioner, error) {
+	if grpcPayloadLoggingEnabled() {
+		return nil, errLogging
+	}
+	if config.Mint.Address != config.Edge.Address || config.Mint.PeerURI != config.Edge.PeerURI {
+		return nil, errPeer
+	}
+	mintTLS, mintExpiry, err := pinnedTLS(config.Mint)
+	if err != nil {
+		return nil, err
+	}
+	edgeTLS, edgeExpiry, err := pinnedTLS(config.Edge)
+	if err != nil {
+		return nil, err
+	}
+	mintLeaf, edgeLeaf := mintTLS.Certificates[0].Leaf, edgeTLS.Certificates[0].Leaf
+	identity, _ := url.Parse(config.Mint.PeerURI) // checked by pinnedTLS
+	parts := strings.Split(identity.Path, "/")
+	if len(parts) != 5 || parts[1] != "ns" || parts[3] != "sa" {
+		return nil, errPeer
+	}
+	prefix := "spiffe://" + identity.Host + "/ns/" + parts[2] + "/sa/"
+	if !ownerhttp.MatchesPeerURI(mintLeaf, prefix+"kacho-bootstrap-seeder") ||
+		!ownerhttp.MatchesPeerURI(edgeLeaf, prefix+"kacho-api-gateway") ||
+		bytes.Equal(mintLeaf.RawSubjectPublicKeyInfo, edgeLeaf.RawSubjectPublicKeyInfo) {
+		return nil, errIdentities
+	}
+	httpClient, err := newBootstrapIdentityClient(config)
+	if err != nil {
+		return nil, err
+	}
+	mint, err := ownerConn(config.Mint.Address, newMutualTLS(mintTLS, mintExpiry))
+	if err != nil {
+		return nil, errPeer
+	}
+	edge, err := ownerConn(config.Edge.Address, newMutualTLS(edgeTLS, edgeExpiry))
+	if err != nil {
+		_ = mint.Close()
+		return nil, errPeer
+	}
+	return &InteractiveClientProvisioner{
+		mint: mint, edge: edge, identity: httpClient, identityURL: config.IdentityURL,
+		issuer: config.Issuer, bootstrapAudience: config.BootstrapAudience,
+	}, nil
+}
+
+// Close releases both administrative connections and the HTTPS transport.
+func (c *InteractiveClientProvisioner) Close() error {
+	c.identity.CloseIdleConnections()
+	return errors.Join(c.mint.Close(), c.edge.Close())
+}
+
+// Create obtains a fresh bootstrap identity, creates exactly one named client
+// and reads it back before returning its secret. A failed result never carries
+// credential material.
+func (c *InteractiveClientProvisioner) Create(ctx context.Context, spec InteractiveClientSpec) (InteractiveClientCredentials, error) {
+	spec.Labels = maps.Clone(spec.Labels)
+	if err := spec.validate(); err != nil {
+		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, err)
+	}
+	actor, finish, err := c.bootstrapActor(ctx)
+	if err != nil {
+		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, err)
+	}
+	defer finish()
+	requestCtx, cancel := context.WithTimeout(actor, interactiveCreateTimeout)
+	op, err := iamv1.NewInternalInteractiveClientServiceClient(c.edge).Create(requestCtx, &iamv1.CreateInteractiveClientRequest{
+		Name: spec.Name, RedirectUris: []string{spec.RedirectURI}, Labels: spec.Labels,
+	})
+	cancel()
+	if status.Code(err) == codes.AlreadyExists {
+		return InteractiveClientCredentials{}, ErrInteractiveClientExists
+	}
+	if err != nil {
+		return InteractiveClientCredentials{}, fmt.Errorf("%w (%s)", ErrInteractiveClientOutcomeUnknown, status.Code(err))
+	}
+	body := op.GetResponse()
+	if body != nil {
+		defer clear(body.Value)
+	}
+	var reply iamv1.CreateInteractiveClientResponse
+	if !op.GetDone() || op.GetId() == "" || op.GetError() != nil || body == nil || body.UnmarshalTo(&reply) != nil {
+		return InteractiveClientCredentials{}, ErrInteractiveClientOutcomeUnknown
+	}
+	created := reply.GetInteractiveClient()
+	if !spec.matches(created, created.GetId(), created.GetClientId()) || !ValidInteractiveClientSecret(reply.GetClientSecret()) {
+		return InteractiveClientCredentials{}, ErrInteractiveClientOutcomeUnknown
+	}
+	observed, err := c.read(actor, created.GetId())
+	if err != nil || !proto.Equal(created, observed) {
+		return InteractiveClientCredentials{}, ErrInteractiveClientOutcomeUnknown
+	}
+	return InteractiveClientCredentials{ID: created.GetId(), ClientID: created.GetClientId(), ClientSecret: []byte(reply.GetClientSecret())}, nil
+}
+
+// Verify reads an existing enrollment for a previously delivered receipt.
+func (c *InteractiveClientProvisioner) Verify(ctx context.Context, spec InteractiveClientSpec, id, clientID string) error {
+	spec.Labels = maps.Clone(spec.Labels)
+	if err := spec.validate(); err != nil {
+		return err
+	}
+	if !ValidInteractiveClientID(id) || !ValidInteractiveOAuthClientID(clientID) {
+		return errInteractiveClientSpec
+	}
+	actor, finish, err := c.bootstrapActor(ctx)
+	if err != nil {
+		return err
+	}
+	defer finish()
+	observed, err := c.read(actor, id)
+	if err != nil {
+		return err
+	}
+	if !spec.matches(observed, id, clientID) {
+		return errInteractiveClientRead
+	}
+	return nil
+}
+
+func (c *InteractiveClientProvisioner) read(actor context.Context, id string) (*iamv1.InteractiveClient, error) {
+	ctx, cancel := context.WithTimeout(actor, callTimeout)
+	defer cancel()
+	client, err := iamv1.NewInternalInteractiveClientServiceClient(c.edge).Get(ctx, &iamv1.GetInteractiveClientRequest{InteractiveClientId: id})
+	if status.Code(err) == codes.NotFound {
+		return nil, ErrInteractiveClientMissing
+	}
+	if err != nil {
+		return nil, fmt.Errorf("Kaname interactive client read failed (%s)", status.Code(err))
+	}
+	return client, nil
+}
+
+func (s InteractiveClientSpec) validate() error {
+	origin, ok := strings.CutSuffix(s.RedirectURI, cliportal.KanameOAuthCallbackPath)
+	canonical, err := ioriclient.NormalizeOrigin(origin)
+	if !ok || err != nil || canonical != origin || len(s.RedirectURI) > 512 || !validEnrollmentAudience(s.Audience) ||
+		corevalidate.Name("name", s.Name) != nil || len(s.Labels) == 0 || corevalidate.Labels("labels", s.Labels) != nil {
+		return errInteractiveClientSpec
+	}
+	return nil
+}
+
+func (s InteractiveClientSpec) matches(client *iamv1.InteractiveClient, id, clientID string) bool {
+	return ValidInteractiveClientID(id) && ValidInteractiveOAuthClientID(clientID) &&
+		client.GetId() == id && client.GetClientId() == clientID && client.GetName() == s.Name && maps.Equal(client.GetLabels(), s.Labels) &&
+		slices.Equal(client.GetRedirectUris(), []string{s.RedirectURI}) && len(client.GetPostLogoutRedirectUris()) == 0 &&
+		slices.Equal(client.GetAudiences(), []string{s.Audience}) && slices.Equal(client.GetGrantTypes(), []string{"authorization_code", "refresh_token"}) &&
+		client.GetStatus() == iamv1.InteractiveClient_ACTIVE && client.GetTokenEndpointAuthMethod() == "client_secret_basic"
+}
+
+func validEnrollmentAudience(audience string) bool {
+	return audience != "" && len(audience) <= 2048 && utf8.ValidString(audience) &&
+		strings.IndexFunc(audience, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) < 0
+}
+
+// ValidInteractiveClientID checks Kaname's immutable administrative client ID.
+func ValidInteractiveClientID(value string) bool { return interactiveID.MatchString(value) }
+
+// ValidInteractiveOAuthClientID checks the ID the client presents to OAuth.
+func ValidInteractiveOAuthClientID(value string) bool { return interactiveOAuthID.MatchString(value) }
+
+// ValidInteractiveClientSecret checks the native format of a minted secret.
+func ValidInteractiveClientSecret(value string) bool {
+	const secretBytes = 32 // Kaname ownInteractiveClientProvider generates 256 bits.
+	if len(value) != base64.RawURLEncoding.EncodedLen(secretBytes) {
+		return false
+	}
+	decoded, err := base64.RawURLEncoding.Strict().DecodeString(value)
+	defer clear(decoded)
+	return err == nil && len(decoded) == secretBytes
+}
+
+func bootstrapMetadata(ctx context.Context, principal string) context.Context {
+	return metadata.NewOutgoingContext(ctx, metadata.Pairs(
+		"x-kacho-principal-type", "service_account",
+		"x-kacho-principal-id", principal,
+	))
+}

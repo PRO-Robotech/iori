@@ -3,6 +3,20 @@
   {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
 {{- end }}
 {{- $api := .Values.api }}
+{{- $portalOAuthSecret := "" }}
+{{- $portal := .Values.portal | default dict }}
+{{- if $portal.enabled }}
+  {{- $portalSecret := (index $portal.materialFiles "oauth-client-secret").secretName }}
+  {{- if has $portalSecret (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret) }}
+    {{- fail "the portal credential Secret must be separate from API and migration material" }}
+  {{- end }}
+  {{- if not $portal.kaname.clientId }}
+    {{- $portalOAuthSecret = $portalSecret }}
+    {{- if or (hasKey $api.materialFiles "kaname-portal-client-id") (hasKey $api.materialBinaryFiles "kaname-portal-client-id") }}
+      {{- fail "the public Kaname portal client ID is projected by the enrollment Secret" }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 {{- $image := required "api.image is required" $api.image }}
 {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) }}
   {{- fail "api.image must be pinned by SHA-256 digest" }}
@@ -166,6 +180,12 @@ spec:
             sources:
               - secret:
                   name: {{ $api.materialSecret | quote }}
+              {{- if $portalOAuthSecret }}
+              - secret:
+                  name: {{ $portalOAuthSecret | quote }}
+                  items:
+                    - {key: client-id, path: kaname-portal-client-id}
+              {{- end }}
               {{- if $api.database.connectionSecret }}
               - secret:
                   name: {{ $api.database.connectionSecret | quote }}
