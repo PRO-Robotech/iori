@@ -10,10 +10,13 @@ BEGIN
         AND NOT (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)) <> 2 THEN
         RAISE EXCEPTION 'restricted OpenBao lease roles must exist before installation';
     END IF;
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_namespace
+        WHERE nspname = 'iori_openbao_lease' AND nspowner = current_user::regrole) THEN
+        RAISE EXCEPTION 'the OpenBao lease installer must own the dedicated schema';
+    END IF;
 END
 $groups$;
 
-CREATE SCHEMA iori_openbao_lease;
 REVOKE ALL ON SCHEMA iori_openbao_lease FROM PUBLIC;
 
 CREATE TABLE iori_openbao_lease.generations (

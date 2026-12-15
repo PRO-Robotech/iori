@@ -1,6 +1,6 @@
 # External database order registry
 
-This package stores the external owner's admission, observed resource identities, and initial binding metadata. Kubernetes, PostgreSQL application, and Vault commands belong to the deployment bridge. The owner runs `schema.sql` in a separate database and installs an independently approved WAL authority.
+This package stores the external owner's admission, observed resource identities, and initial binding metadata. Kubernetes, PostgreSQL application, and Vault commands belong to the deployment bridge. In Kind, CNPG prepares the owned `iori_db_order` schema in the `iori` database before the restricted installer runs `schema.sql`. The deployment uses an independently approved WAL authority.
 
 The database operator enrolls separate writer and metadata logins for each exact installation and Environment scope. In `iori_db_order.runtime_scopes`, the operator records the role OID and name from `pg_roles` and all five scope fields for each login. Grant `iori_db_order_runtime` to the writer and `iori_db_order_metadata` to the reader. Allow both groups to execute `pg_catalog.pg_control_system()` for the independent WAL check. The writer can read and append within its enrolled scope. The metadata login has scoped SELECT on orders, resources and publications. Rotation creates a new login and enrollment. Disconnect and revoke the previous login when retiring it. The operator retains enrollment and database administration privileges.
 

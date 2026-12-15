@@ -1,8 +1,8 @@
 -- Copyright (c) PRO-Robotech
 -- SPDX-License-Identifier: Apache-2.0
 
--- Install in the database owner's database. The operator creates the
--- restricted NOLOGIN groups and enrolls separate writer and metadata logins.
+-- Install in the dedicated schema provisioned to the restricted SQL installer.
+-- The operator creates the NOLOGIN groups and enrolls separate logins.
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
@@ -14,10 +14,12 @@ BEGIN
     ) <> 2 THEN
         RAISE EXCEPTION 'restricted database order runtime and metadata groups are required';
     END IF;
+    IF NOT EXISTS (SELECT FROM pg_catalog.pg_namespace
+        WHERE nspname = 'iori_db_order' AND nspowner = current_user::regrole) THEN
+        RAISE EXCEPTION 'the database order installer must own the dedicated schema';
+    END IF;
 END
 $roles$;
-
-CREATE SCHEMA iori_db_order;
 
 -- An operator enrolls a dedicated runtime login by its current pg_roles OID
 -- and name. Rotation creates a new login and enrollment; dropping/reusing a

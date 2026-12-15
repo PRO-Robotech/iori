@@ -3,6 +3,7 @@
 {{- if not (regexMatch `^[^@\s]+@sha256:[0-9a-f]{64}$` .image) }}
 {{- fail "postgresql.image must be pinned by SHA-256 digest" }}
 {{- end }}
+{{- $orderBootstrap := ($.Values.databaseOrder | default dict).bootstrap }}
 {{- $genesis := dict }}
 {{- if .walGenesisSQL }}
 {{- $genesis = include "iori.walGenesisIntake" $ | fromJson }}
@@ -30,12 +31,6 @@ spec:
         name: iori-db-migrate-login
       {{- end }}
       dataChecksums: true
-      {{- if (($.Values.databaseOrder | default dict).bootstrap) }}
-      postInitTemplateSQLRefs:
-        configMapRefs:
-          - name: iori-db-order-bootstrap
-            key: template.sql
-      {{- end }}
       postInitApplicationSQL:
         - CREATE ROLE iori_owner NOLOGIN NOBYPASSRLS
         - CREATE ROLE iori_runtime NOLOGIN NOBYPASSRLS
@@ -63,9 +58,13 @@ spec:
         - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
         {{- end }}
-      {{- if or .walObservationSQL .vaultRouteAttemptSQL .vaultProjectionJournalSQL }}
+      {{- if or $orderBootstrap .walObservationSQL .vaultRouteAttemptSQL .vaultProjectionJournalSQL }}
       postInitApplicationSQLRefs:
         configMapRefs:
+          {{- if $orderBootstrap }}
+          - name: iori-db-order-bootstrap
+            key: application.sql
+          {{- end }}
           {{- if .walObservationSQL }}
           - name: iori-wal-observation-sql
             key: observation.sql
@@ -135,6 +134,16 @@ spec:
   postgresql:
     pg_hba:
       - hostnossl all all all reject
+      {{- if $orderBootstrap }}
+      {{- $orderUsers := list "iori_db_order_installer" }}
+      {{- range (include "iori.databaseOrderGroups" $ | fromJsonArray) }}
+      {{- $orderUsers = append $orderUsers (printf "+%s" .) }}
+      {{- end }}
+      - {{ printf "hostssl iori %s all scram-sha-256" (join "," $orderUsers) | quote }}
+      - {{ printf "host all %s all reject" (join "," $orderUsers) | quote }}
+    parameters:
+      log_connections: "authentication,authorization"
+      {{- end }}
     {{- with .synchronous }}
     synchronous: {{ toYaml . | nindent 6 }}
     {{- end }}

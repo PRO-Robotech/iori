@@ -69,6 +69,7 @@
 {{- $walSelector := dict "app.kubernetes.io/name" "iori-wal-owner" "app.kubernetes.io/instance" "iori-wal-owner" -}}
 {{- $dbSelector := dict "cnpg.io/cluster" .clusterName -}}
 {{- $dbHost := printf "%s-rw.%s.svc" .clusterName .namespace -}}
+{{- $dbName := "iori" -}}
 {{- $passfile := "/var/run/iori/postgres-auth/pgpass" -}}
 {{- $database := dict "dsnFile" (printf "%s/database.dsn" .mount) "caFile" (printf "%s/postgres-ca.crt" .mount) -}}
 {{- $listen := dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" .mount)
@@ -82,7 +83,7 @@
   {{- $_ := set $config "caller" $caller -}}
   {{- $_ := set $config "timeout" $timeout -}}
 {{- end -}}
-{{- $dsn := printf "postgresql://%s@%s:5432/iori_db_order?sslmode=verify-full&connect_timeout=3&passfile=%s" .dbUser $dbHost $passfile -}}
+{{- $dsn := printf "postgresql://%s@%s:5432/%s?sslmode=verify-full&connect_timeout=3&passfile=%s" .dbUser $dbHost $dbName $passfile -}}
 {{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $files (.additionalFiles | default dict) -}}
 {{- $secret := printf "%s-material-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 12) -}}
 {{- $seedSecret := printf "%s-seed-%s" .name ((.signingSeed | default "") | sha256sum | trunc 12) -}}
@@ -257,10 +258,10 @@ spec:
               [ "$(cat /login/username)" = "$PGUSER" ]
               test -s /login/password
               test "$(wc -c < /login/password)" -le 4096
-              awk -v host="$PGHOST" -v user="$PGUSER" '
+              awk -v host="$PGHOST" -v database="$PGDATABASE" -v user="$PGUSER" '
                 NR != 1 || !length($0) || /[[:cntrl:]]/ { exit 1 }
                 {
-                  printf "%s:5432:iori_db_order:%s:", host, user
+                  printf "%s:5432:%s:%s:", host, database, user
                   for (i = 1; i <= length($0); i++) {
                     char = substr($0, i, 1)
                     if (char == "\\" || char == ":") printf "\\"
@@ -273,6 +274,7 @@ spec:
               mv -f /postgres-auth/pgpass.new /postgres-auth/pgpass
           env:
             - {name: PGHOST, value: {{ $dbHost | quote }}}
+            - {name: PGDATABASE, value: {{ $dbName | quote }}}
             - {name: PGUSER, value: {{ .dbUser | quote }}}
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:

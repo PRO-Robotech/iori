@@ -1,3 +1,7 @@
+{{- define "iori.databaseOrderGroups" -}}
+{{- list "iori_db_order_runtime" "iori_db_order_metadata" "iori_db_order_effect_runtime" "iori_db_order_qualification" "iori_openbao_lease_signer" "iori_openbao_lease_manager" | toJson -}}
+{{- end -}}
+
 {{- $order := .Values.databaseOrder | default dict -}}
 {{- if and (hasKey $order "bootstrap") (not (kindIs "bool" $order.bootstrap)) }}
 {{- fail "databaseOrder.bootstrap must be a boolean" }}
@@ -9,8 +13,8 @@
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace .Values.postgresql.name }}
 {{- if $cluster }}
 {{- $init := dig "spec" "bootstrap" "initdb" (dict) $cluster }}
-{{- $refs := dig "postInitTemplateSQLRefs" "configMapRefs" (list) $init }}
-{{- if not (has (dict "name" "iori-db-order-bootstrap" "key" "template.sql") $refs) }}
+{{- $refs := dig "postInitApplicationSQLRefs" "configMapRefs" (list) $init }}
+{{- if not (and (eq $init.database "iori") (has (dict "name" "iori-db-order-bootstrap" "key" "application.sql") $refs)) }}
 {{- fail "database order bootstrap must be declared before CNPG initializes storage" }}
 {{- end }}
 {{- end }}
@@ -23,7 +27,18 @@ metadata:
     helm.sh/resource-policy: keep
 immutable: true
 data:
-  template.sql: |-
+  application.sql: |-
+    BEGIN;
+    SET LOCAL search_path = pg_catalog, pg_temp;
     CREATE ROLE iori_db_order_installer NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    {{- $groups := include "iori.databaseOrderGroups" . | fromJsonArray }}
+    {{- range $name := $groups }}
+    CREATE ROLE {{ $name }} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    {{- end }}
+    GRANT CONNECT ON DATABASE iori TO iori_db_order_installer, {{ join ", " $groups }};
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_installer WITH GRANT OPTION;
+    CREATE SCHEMA iori_db_order AUTHORIZATION iori_db_order_installer;
+    CREATE SCHEMA iori_openbao_lease AUTHORIZATION iori_db_order_installer;
+    REVOKE ALL ON SCHEMA iori_db_order, iori_openbao_lease FROM PUBLIC;
+    COMMIT;
 {{- end }}

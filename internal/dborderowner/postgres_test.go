@@ -509,6 +509,7 @@ func ownerFixture(t *testing.T, scope, otherScope Scope) (*pgxpool.Config, *pgxp
 		}
 	})
 	owner := connect(admin, database)
+	execute(owner, `CREATE SCHEMA iori_db_order`)
 	execute(owner, schemaSQL, pgx.QueryExecModeSimpleProtocol)
 	execute(owner, `GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_runtime, iori_db_order_metadata`)
 	for _, enrolled := range []struct {

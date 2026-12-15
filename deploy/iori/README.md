@@ -150,7 +150,7 @@ helm install iori-kaname-portal deploy/iori -n prt-iori --create-namespace --wai
 
 ### Реестр заказов БД и подтверждение OpenBao
 
-Профиль чистого Kind с `databaseOrder.bootstrap=true` при инициализации `iori-postgres` выдаёт установочному логину право делегировать чтение `pg_control_system()` из `template1`. После открытия первого поколения `WALAdmission` установите отдельный Helm-релиз реестра. Передайте рабочие идентификаторы аккаунта, проекта, приложения и окружения в `databaseOrder.scope`. CNPG создаст логическую базу `iori_db_order` в том же физическом кластере и сгенерирует отдельные пароли. Helm-релиз сохраняет SQL и параметры установки в неизменяемом ConfigMap. Init-контейнер рабочего `iori-openbao-binding-lease` проверяет физическую базу и допуск WAL, устанавливает схему и сверяет доступ читателя к закреплённой области.
+Профиль чистого Kind с `databaseOrder.bootstrap=true` создаёт схемы `iori_db_order` и `iori_openbao_lease` в базе `iori` при инициализации `iori-postgres`. Установочный логин владеет этими схемами и может делегировать чтение `pg_control_system()`. Подключения D5 проходят через TLS и SCRAM, PostgreSQL записывает события аутентификации и авторизации. После открытия первого поколения `WALAdmission` установите отдельный Helm-релиз реестра и передайте рабочие идентификаторы аккаунта, проекта, приложения и окружения в `databaseOrder.scope`. CNPG генерирует отдельные пароли. Helm сохраняет SQL и параметры установки в неизменяемом ConfigMap. Init-контейнер `iori-openbao-binding-lease` проверяет физическую базу и допуск WAL, создаёт объекты в выделенных схемах и сверяет доступ читателя к закреплённой области.
 
 ```bash
 helm install iori-db-order deploy/iori -n prt-iori --create-namespace --wait --skip-crds \

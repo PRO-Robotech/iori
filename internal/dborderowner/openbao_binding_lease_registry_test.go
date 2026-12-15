@@ -258,6 +258,9 @@ func openBaoLeaseFixture(t *testing.T) (*pgx.Conn, *pgxpool.Config, *pgxpool.Con
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := owner.Exec(t.Context(), `CREATE SCHEMA iori_openbao_lease`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := owner.Exec(t.Context(), string(sql), pgx.QueryExecModeSimpleProtocol); err != nil {
 		t.Fatal(err)
 	}

@@ -13,10 +13,12 @@
 {{- $intake := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" }}
 {{- $bootstrap := lookup "v1" "ConfigMap" $namespace "iori-db-order-bootstrap" }}
 {{- include "iori.requireKindWALGenesis" (dict "record" $admission "cluster" $cluster "intake" $intake "namespace" $namespace "installation" .Values.installationId) }}
-{{- $bootstrapRefs := dig "spec" "bootstrap" "initdb" "postInitTemplateSQLRefs" "configMapRefs" (list) $cluster }}
+{{- $initdb := dig "spec" "bootstrap" "initdb" (dict) $cluster }}
+{{- $bootstrapRefs := dig "postInitApplicationSQLRefs" "configMapRefs" (list) $initdb }}
 {{- if not (and $bootstrap $bootstrap.immutable (not $bootstrap.metadata.deletionTimestamp)
-               (has (dict "name" "iori-db-order-bootstrap" "key" "template.sql") $bootstrapRefs)) }}
-{{- fail "database order installation requires the retained order bootstrap" }}
+               (eq $initdb.database "iori") (eq $initdb.owner "iori_migrate")
+               (has (dict "name" "iori-db-order-bootstrap" "key" "application.sql") $bootstrapRefs)) }}
+{{- fail "database order installation requires the retained order bootstrap in the Iori database" }}
 {{- end }}
 {{- $system := dig "spec" "primary" "systemIdentifier" "" $admission }}
 {{- if not (and (regexMatch `^[1-9][0-9]{0,19}$` $system)
@@ -24,7 +26,8 @@
 {{- fail "database order requires a committed physical PostgreSQL identity" }}
 {{- end }}
 {{- dict "clusterUid" $cluster.metadata.uid "admissionUid" $admission.metadata.uid
-         "genesisIntakeIdentity" $admission.spec.genesisIntakeIdentity "systemIdentifier" $system | toJson }}
+         "genesisIntakeIdentity" $admission.spec.genesisIntakeIdentity "systemIdentifier" $system
+         "databaseName" $initdb.database | toJson }}
 {{- end -}}
 
 {{- define "iori.databaseOrderInstallMaterial" -}}
@@ -49,7 +52,7 @@
                 (deepEqual $inventory.target $target)
                 (regexMatch `^sha256:[a-f0-9]{64}$` $inventory.profileDigest)
                 (eq (get $annotations "iori.pro-robotech.io/database-order-profile") $inventory.profileDigest)
-                (eq $inventory.databaseName "iori_db_order")
+                (eq $inventory.databaseName $target.databaseName)
                 (eq $inventory.serverHost (printf "%s-rw.%s.svc" $root.Values.postgresql.name $namespace))
                 (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $inventory.serverCASecret)
                 (regexMatch `^[^@[:space:]]+@sha256:[0-9a-f]{64}$` $inventory.image)
@@ -69,7 +72,7 @@
 {{- $script := required (printf "database order configuration is missing %s" $key) (get $data $key) -}}
 {{- $_ := set $hashes $key ($script | sha256sum) -}}
 {{- end -}}
-{{- dict "name" $name "serverHost" $inventory.serverHost "serverCA" $inventory.serverCASecret
+{{- dict "name" $name "databaseName" $inventory.databaseName "serverHost" $inventory.serverHost "serverCA" $inventory.serverCASecret
          "image" $inventory.image "imagePullSecrets" $inventory.imagePullSecrets "hashes" $hashes | toJson -}}
 {{- end -}}
 
@@ -91,7 +94,7 @@
   env:
     - {name: PGHOST, value: {{ .serverHost | quote }}}
     - {name: PGPORT, value: "5432"}
-    - {name: PGDATABASE, value: iori_db_order}
+    - {name: PGDATABASE, value: {{ .databaseName | quote }}}
     - {name: PGSSLMODE, value: verify-full}
     - {name: PGSSLROOTCERT, value: /var/run/iori/db-order/ca.crt}
     - {name: PGCONNECT_TIMEOUT, value: "3"}
@@ -197,7 +200,7 @@
 {{- end }}
 {{- $sql = append $sql (regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $provided "") }}
 {{- end }}
-{{- $profile := list "iori/database-order/install/v1" $installation $account $project $application $environment $sql | toJson | sha256sum }}
+{{- $profile := list "iori/database-order/install/v1" $target.databaseName $installation $account $project $application $environment $sql | toJson | sha256sum }}
 {{- $profileDigest := printf "sha256:%s" $profile }}
 {{- if $manager }}
 apiVersion: v1
@@ -208,7 +211,7 @@ metadata:
 automountServiceAccountToken: false
 ---
 {{- end }}
-{{- range list "iori_db_order_runtime" "iori_db_order_metadata" "iori_db_order_effect_runtime" "iori_db_order_qualification" "iori_openbao_lease_signer" "iori_openbao_lease_manager" }}
+{{- range (include "iori.databaseOrderGroups" . | fromJsonArray) }}
 apiVersion: postgresql.cnpg.io/v1
 kind: DatabaseRole
 metadata:
@@ -219,6 +222,7 @@ spec:
     name: {{ $clusterName | quote }}
   name: {{ . | quote }}
   login: false
+  inherit: false
   superuser: false
   createdb: false
   createrole: false
@@ -260,29 +264,6 @@ spec:
   databaseRoleReclaimPolicy: retain
 ---
 {{- end }}
-apiVersion: postgresql.cnpg.io/v1
-kind: Database
-metadata:
-  name: iori-db-order
-  namespace: {{ $namespace | quote }}
-spec:
-  cluster:
-    name: {{ $clusterName | quote }}
-  name: iori_db_order
-  owner: iori_db_order_installer
-  template: template1
-  databaseReclaimPolicy: retain
-  permissions:
-    connect:
-      - {name: public, type: revoke}
-      - {name: iori_db_order_metadata, type: grant}
-      - {name: iori_db_order_runtime, type: grant}
-      - {name: iori_db_order_qualification, type: grant}
-      - {name: iori_openbao_lease_signer, type: grant}
-      - {name: iori_openbao_lease_manager, type: grant}
-    temporary:
-      - {name: public, type: revoke}
----
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -296,7 +277,7 @@ metadata:
     iori.pro-robotech.io/database-order-profile: {{ $profileDigest | quote }}
 immutable: true
 data:
-  inventory.json: {{ dict "installationId" $installation "accountId" $account "projectId" $project "applicationId" $application "environmentId" $environment "profileDigest" $profileDigest "databaseName" "iori_db_order" "readerRole" "iori_db_order_reader" "readerSecret" "iori-db-order-reader-login" "leaseSignerRole" "iori_db_order_lease" "leaseSignerSecret" "iori-db-order-lease-login" "leaseManagerEnabled" $manager "leaseManagerRole" "iori_db_order_lease_manager" "leaseManagerSecret" "iori-db-order-lease-manager-login" "serverCASecret" $serverCA "serverHost" (printf "%s-rw.%s.svc" $clusterName $namespace) "target" $target "readerReleaseName" $readerRelease "signerReleaseName" $signerRelease "image" $image "imagePullSecrets" ($order.imagePullSecrets | default list) | toJson | quote }}
+  inventory.json: {{ dict "installationId" $installation "accountId" $account "projectId" $project "applicationId" $application "environmentId" $environment "profileDigest" $profileDigest "databaseName" $target.databaseName "readerRole" "iori_db_order_reader" "readerSecret" "iori-db-order-reader-login" "leaseSignerRole" "iori_db_order_lease" "leaseSignerSecret" "iori-db-order-lease-login" "leaseManagerEnabled" $manager "leaseManagerRole" "iori_db_order_lease_manager" "leaseManagerSecret" "iori-db-order-lease-manager-login" "serverCASecret" $serverCA "serverHost" (printf "%s-rw.%s.svc" $clusterName $namespace) "target" $target "readerReleaseName" $readerRelease "signerReleaseName" $signerRelease "image" $image "imagePullSecrets" ($order.imagePullSecrets | default list) | toJson | quote }}
   install.sql: |-
     BEGIN;
     SET LOCAL search_path = pg_catalog, pg_temp;
@@ -304,12 +285,18 @@ data:
 
     DO $authority$
     BEGIN
-        IF current_database() <> 'iori_db_order' OR session_user <> 'iori_db_order_installer' OR current_user <> session_user
+        IF current_database() <> '{{ $target.databaseName }}' OR session_user <> 'iori_db_order_installer' OR current_user <> session_user
            OR pg_catalog.pg_is_in_recovery()
            OR NOT pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE WITH GRANT OPTION')
            OR (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) <> '{{ $target.systemIdentifier }}'
+           OR pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE, TEMPORARY')
+           OR pg_catalog.has_schema_privilege(session_user, 'public', 'CREATE')
            OR NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = session_user
-               AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication))
+               AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR rolinherit))
+           OR (SELECT count(*) FROM pg_catalog.pg_namespace
+               WHERE nspname IN ('iori_db_order', 'iori_openbao_lease') AND nspowner = session_user::regrole) <> 2
+           OR NOT EXISTS (SELECT FROM pg_catalog.pg_database
+               WHERE datname = current_database() AND datdba = 'iori_migrate'::regrole)
            OR EXISTS (SELECT FROM pg_catalog.pg_database AS db
                CROSS JOIN LATERAL pg_catalog.aclexplode(COALESCE(db.datacl, pg_catalog.acldefault('d', db.datdba))) AS acl
                WHERE db.datname = current_database() AND acl.grantee = 0 AND acl.privilege_type IN ('CONNECT', 'TEMPORARY')) THEN
@@ -363,7 +350,7 @@ data:
     $enroll$;
     COMMIT;
   verify.sql: |-
-    SELECT current_database() = 'iori_db_order' AND session_user = 'iori_db_order_reader' AND current_user = session_user
+    SELECT current_database() = '{{ $target.databaseName }}' AND session_user = 'iori_db_order_reader' AND current_user = session_user
         AND NOT pg_catalog.pg_is_in_recovery()
         AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
         AND (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) = '{{ $target.systemIdentifier }}'
@@ -371,6 +358,8 @@ data:
         AND iori_db_order.scope_matches('{{ $installation }}','{{ $account }}','{{ $project }}','{{ $application }}','{{ $environment }}')
         AND NOT iori_db_order.scope_matches('{{ $installation }}','{{ $account }}','{{ $project }}','{{ $application }}','{{ $environment }}-foreign')
         AND NOT pg_catalog.has_schema_privilege(session_user, 'iori_db_order', 'CREATE')
+        AND NOT pg_catalog.has_schema_privilege(session_user, 'iori_openbao_lease', 'USAGE')
+        AND NOT pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE, TEMPORARY')
         AND NOT pg_catalog.has_table_privilege(session_user, 'iori_db_order.runtime_scopes', 'SELECT')
         AND NOT pg_catalog.has_table_privilege(session_user, 'iori_db_order.effect_plans', 'SELECT')
         AND (SELECT count(*) = 3 AND bool_and(pg_catalog.row_security_active(oid::pg_catalog.regclass)
