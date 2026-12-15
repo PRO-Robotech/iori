@@ -37,6 +37,8 @@ func proxyMode(mode string) proxyOpenListener {
 		return proxyOpener(openWorkloadRoute)
 	case "postgres-wal":
 		return apiconfig.OpenWALOwner
+	case "vault-projection-proof":
+		return proxyOpener(apiconfig.OpenVaultProjectionProofOwner)
 	default:
 		return nil
 	}
