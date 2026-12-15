@@ -6,66 +6,156 @@ package assignmentcontroller
 import (
 	"context"
 	"errors"
+	"sync"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const (
-	assignedProjectPageSize int32 = 20
-	maxAssignedProjectPages       = 40
+	assignedProjectPageSize     int32 = 20
+	assignedProjectPagesPerPoll       = 4
 )
 
-var errAssignedProjects = errors.New("invalid or incomplete assigned Project discovery")
+var (
+	errAssignedProjects    = errors.New("invalid assigned Project discovery response")
+	errDiscoveryInProgress = errors.New("assigned Project discovery has not completed a successful scan")
+)
 
 type accountDiscovery struct {
 	reader   AccountReader
 	template Enrollment
+	mu       sync.Mutex
+	scan     projectScan
+	ready    bool
 }
 
-func (c *Controller) visitAssignedProjects(ctx context.Context, visit func(Enrollment), onError func(Event)) {
-	template := &c.account.template
+type projectScan struct {
+	token, previousProject string
+	failed                 bool
+
+	// Brent's cycle detection retains one earlier cursor while widening the
+	// checkpoint interval. Empty pages can advance without any visible IDs.
+	checkpoint string
+	distance   uint64
+	span       uint64
+}
+
+func (s *projectScan) advance(next string) bool {
+	if next == s.token || next == s.checkpoint {
+		return false
+	}
+	if s.distance == s.span {
+		s.checkpoint, s.distance = s.token, 0
+		s.span = min(max(s.span*2, 1), 1<<62)
+	}
+	s.distance++
+	s.token = next
+	return true
+}
+
+func (c *Controller) visitAssignedProjects(ctx context.Context, visit func(Enrollment), onError func(Event)) error {
+	account := c.account
+	account.mu.Lock()
+	defer account.mu.Unlock()
+
+	resetExpired := false
 	pageSize := assignedProjectPageSize
-	var token *string
-	var previous string
-	seenTokens := make(map[string]bool)
-	for ctx.Err() == nil {
-		page, err := c.account.reader.ListAssignedProjects(ctx, &ioriv1.ListAssignedProjectsRequest{PageSize: &pageSize, PageToken: token})
-		if err == nil {
-			err = ctx.Err()
+	for attempt := 0; attempt < assignedProjectPagesPerPoll && ctx.Err() == nil; attempt++ {
+		scan := &account.scan
+		request := &ioriv1.ListAssignedProjectsRequest{PageSize: &pageSize}
+		if scan.token != "" {
+			token := scan.token
+			request.PageToken = &token
+		}
+		page, err := account.reader.ListAssignedProjects(ctx, request)
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if err != nil {
-			onError(Event{Address: template.Address, Err: err})
-			return
-		}
-		if page == nil || len(page.GetProjectIds()) > int(pageSize) {
-			onError(Event{Address: template.Address, Err: errAssignedProjects})
-			return
-		}
-		for _, projectID := range page.GetProjectIds() {
-			if !jwsv1.ValidID(projectID) || projectID <= previous {
-				onError(Event{Address: template.Address, Err: errAssignedProjects})
-				return
+			account.ready = false
+			if scan.token != "" && !resetExpired && expiredProjectCursor(err) {
+				account.scan, resetExpired = projectScan{}, true
+				continue
 			}
-			previous = projectID
+			onError(Event{Address: account.template.Address, Err: err})
+			return err
 		}
-		for _, projectID := range page.GetProjectIds() {
-			if ctx.Err() != nil {
-				return
-			}
-			scope := fenceproof.Address{AccountID: template.Address.AccountID, ProjectID: projectID}
-			c.visitProjectTargets(ctx, scope, projectTargets{template: template}, visit, onError)
+		if err := c.visitAssignedProjectPage(ctx, page, visit, onError); err != nil {
+			return err
 		}
-		next := page.GetNextPageToken()
-		if next == "" {
-			return
+		if account.scan.token == "" {
+			break
 		}
-		if seenTokens[next] || len(seenTokens) >= maxAssignedProjectPages-1 {
-			onError(Event{Address: template.Address, Err: errAssignedProjects})
-			return
-		}
-		seenTokens[next] = true
-		token = &next
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !account.ready {
+		return errDiscoveryInProgress
+	}
+	return nil
+}
+
+func (c *Controller) visitAssignedProjectPage(ctx context.Context, page *ioriv1.ListAssignedProjectsResponse,
+	visit func(Enrollment), onError func(Event),
+) error {
+	account := c.account
+	scan := account.scan
+	projectIDs := page.GetProjectIds()
+	invalid := page == nil || len(projectIDs) > int(assignedProjectPageSize)
+	next := page.GetNextPageToken()
+	if next != "" && !scan.advance(next) {
+		invalid = true
+	}
+	for _, projectID := range projectIDs {
+		if !jwsv1.ValidID(projectID) || projectID <= scan.previousProject {
+			invalid = true
+			break
+		}
+		scan.previousProject = projectID
+	}
+	if invalid {
+		account.scan, account.ready = projectScan{}, false
+		onError(Event{Address: account.template.Address, Err: errAssignedProjects})
+		return errAssignedProjects
+	}
+	for _, projectID := range projectIDs {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		scope := fenceproof.Address{AccountID: account.template.Address.AccountID, ProjectID: projectID}
+		c.visitProjectTargets(ctx, scope, projectTargets{template: &account.template}, visit, func(event Event) {
+			scan.failed, account.ready = true, false
+			onError(event)
+		})
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if next == "" {
+		account.scan, account.ready = projectScan{}, !scan.failed
+	} else {
+		account.scan = scan
+	}
+	return nil
+}
+
+func expiredProjectCursor(err error) bool {
+	failure := status.Convert(err)
+	if failure.Code() != codes.InvalidArgument {
+		return false
+	}
+	for _, detail := range failure.Details() {
+		if info, ok := detail.(*errdetails.ErrorInfo); ok && info.GetDomain() == apierror.Domain && info.GetReason() == "INVALID_CURSOR" {
+			return true
+		}
+	}
+	return false
 }

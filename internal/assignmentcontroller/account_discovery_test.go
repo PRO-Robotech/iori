@@ -6,10 +6,15 @@ package assignmentcontroller
 import (
 	"context"
 	"errors"
+	"fmt"
+	"slices"
+	"strconv"
 	"testing"
 
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -134,4 +139,97 @@ func TestAccountDiscoveryRejectsMalformedProjectTraversal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccountDiscoveryContinuesAfterThePollBudgetAndExpiredCursor(t *testing.T) {
+	template := Enrollment{Address: fenceproof.Address{AccountID: "account"}}
+	var reads []string
+	var pages []int
+	lastPage := assignedProjectPagesPerPoll + 1
+	expireNext := false
+	reader := accountDiscoveryReader{discoveryReader: discoveryReader{list: func(_ context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+		reads = append(reads, request.GetProjectId())
+		return &ioriv1.ListTargetsResponse{}, nil
+	}}, listProjects: func(_ context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+		index := 0
+		if cursor := request.GetPageToken(); cursor != "" {
+			var err error
+			index, err = strconv.Atoi(cursor)
+			if err != nil {
+				t.Fatalf("invalid fixture cursor %q: %v", cursor, err)
+			}
+		}
+		pages = append(pages, index)
+		if expireNext && index != 0 {
+			expireNext = false
+			return nil, apierror.Field(codes.InvalidArgument, "INVALID_CURSOR", "/pageToken", "FORMAT", "expired")
+		}
+		page := &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{fmt.Sprintf("project-%04d", index)}}
+		if index < lastPage {
+			page.NextPageToken = proto.String(strconv.Itoa(index + 1))
+		}
+		return page, nil
+	}}
+	controller := Controller{reader: reader, account: &accountDiscovery{reader: reader, template: template}}
+	poll := func(want error) {
+		t.Helper()
+		checked := false
+		controller.PollWithDiscovery(t.Context(), func(event Event) {
+			t.Fatalf("bounded continuation produced a reconciliation error: %+v", event)
+		}, func(err error) {
+			checked = true
+			if !errors.Is(err, want) {
+				t.Fatalf("discovery readiness: %v, want %v", err, want)
+			}
+		})
+		if !checked {
+			t.Fatal("the controller did not observe discovery readiness")
+		}
+	}
+	poll(errDiscoveryInProgress)
+	expireNext = true
+	poll(errDiscoveryInProgress)
+	poll(nil)
+	if !slices.Equal(pages, []int{0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5}) ||
+		len(reads) != 10 || reads[len(reads)-1] != "project-0005" {
+		t.Fatalf("continuation did not reach the remaining Projects after a stale cursor: pages %v, reads %v", pages, reads)
+	}
+
+	// A fresh pass begins at the start after completion. Readiness remains
+	// true while a healthy scan of the same account continues.
+	poll(nil)
+	if !slices.Equal(pages[len(pages)-4:], []int{0, 1, 2, 3}) {
+		t.Fatalf("new scan did not start over: %v", pages)
+	}
+}
+
+func TestAccountDiscoveryRejectsACursorCycleAcrossPolls(t *testing.T) {
+	template := Enrollment{Address: fenceproof.Address{AccountID: "account"}}
+	reader := accountDiscoveryReader{listProjects: func(_ context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+		current := 0
+		if request.GetPageToken() != "" {
+			var err error
+			current, err = strconv.Atoi(request.GetPageToken())
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return &ioriv1.ListAssignedProjectsResponse{NextPageToken: proto.String(strconv.Itoa(current%6 + 1))}, nil
+	}}
+	controller := Controller{reader: reader, account: &accountDiscovery{reader: reader, template: template}}
+	for attempt := 0; attempt < 8; attempt++ {
+		var observed error
+		controller.PollWithDiscovery(t.Context(), func(event Event) {
+			if !errors.Is(event.Err, errAssignedProjects) {
+				t.Fatalf("unexpected cursor error: %+v", event)
+			}
+		}, func(err error) { observed = err })
+		if errors.Is(observed, errAssignedProjects) {
+			return
+		}
+		if !errors.Is(observed, errDiscoveryInProgress) {
+			t.Fatalf("an incomplete cyclic scan signaled readiness: %v", observed)
+		}
+	}
+	t.Fatal("cursor cycle survived multiple bounded polls")
 }

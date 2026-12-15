@@ -216,12 +216,12 @@ func (c *Controller) Poll(ctx context.Context, emit func(Event)) {
 	}, emit)
 }
 
-// PollWithDiscovery observes the first listing failure or the completion of
-// all eligible Projects' page walks. Reconciliation does not affect this result.
+// PollWithDiscovery observes listing errors or discovery readiness. An
+// account-wide walk can take multiple polls. Reconciliation is independent.
 func (c *Controller) PollWithDiscovery(ctx context.Context, emit func(Event), observe func(error)) {
 	var discovered []Enrollment
 	failed := false
-	c.visitTargets(ctx, func(enrollment Enrollment) {
+	discoveryErr := c.visitTargets(ctx, func(enrollment Enrollment) {
 		discovered = append(discovered, enrollment)
 	}, func(event Event) {
 		if !failed {
@@ -231,7 +231,7 @@ func (c *Controller) PollWithDiscovery(ctx context.Context, emit func(Event), ob
 		emit(event)
 	})
 	if !failed {
-		observe(ctx.Err())
+		observe(discoveryErr)
 	}
 	for _, enrollment := range discovered {
 		if ctx.Err() != nil {
@@ -253,12 +253,11 @@ type projectTargets struct {
 	template *Enrollment
 }
 
-func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), onError func(Event)) {
-	type project struct{ accountID, projectID string }
+func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), onError func(Event)) error {
 	if c.account != nil {
-		c.visitAssignedProjects(ctx, visit, onError)
-		return
+		return c.visitAssignedProjects(ctx, visit, onError)
 	}
+	type project struct{ accountID, projectID string }
 	groups := make(map[project]*projectTargets)
 	for index := range c.projects {
 		template := &c.projects[index]
@@ -278,6 +277,7 @@ func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), o
 	for key, enrolled := range groups {
 		c.visitProjectTargets(ctx, fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, *enrolled, visit, onError)
 	}
+	return ctx.Err()
 }
 
 func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.Address, enrolled projectTargets,
