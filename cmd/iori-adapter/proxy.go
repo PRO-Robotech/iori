@@ -6,6 +6,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -18,22 +19,39 @@ import (
 
 // Each mode retains the handler, TLS policy and provider configuration of its
 // standalone command. Effect and enrollment commands have separate lifecycles.
-func proxyMode(mode string) openListener {
+type proxyOpenListener func(context.Context, string) (*http.Server, func() error, error)
+
+func proxyMode(mode string) proxyOpenListener {
 	switch mode {
 	case "registry":
-		return openRegistry
+		return proxyOpener(openRegistry)
 	case "kubernetes":
-		return apiconfig.OpenKubernetesReadback
+		return proxyOpener(apiconfig.OpenKubernetesReadback)
 	case "route-reference":
-		return apiconfig.OpenRouteReferenceOwner
+		return proxyOpener(apiconfig.OpenRouteReferenceOwner)
 	case "database-reference":
-		return apiconfig.OpenInstalledDatabaseReferenceOwner
+		return proxyOpener(apiconfig.OpenInstalledDatabaseReferenceOwner)
 	case "openbao-user":
-		return apiconfig.OpenVaultRoute
+		return proxyOpener(apiconfig.OpenVaultRoute)
 	case "openbao-workload":
-		return openWorkloadRoute
+		return proxyOpener(openWorkloadRoute)
+	case "postgres-wal":
+		return apiconfig.OpenWALOwner
 	default:
 		return nil
+	}
+}
+
+func proxyOpener(open openListener) proxyOpenListener {
+	return func(ctx context.Context, path string) (*http.Server, func() error, error) {
+		server, release, err := open(ctx, path)
+		if release == nil {
+			return server, nil, err
+		}
+		return server, func() error {
+			release()
+			return nil
+		}, err
 	}
 }
 
@@ -41,10 +59,10 @@ type proxyListener struct {
 	name    string
 	server  *http.Server
 	socket  net.Listener
-	release func()
+	release func() error
 }
 
-func runProxy(ctx context.Context, path string) error {
+func runProxy(ctx context.Context, path string) (err error) {
 	profiles, err := apiconfig.LoadProxyListeners(path)
 	if err != nil {
 		return err
@@ -62,7 +80,9 @@ func runProxy(ctx context.Context, path string) error {
 				_ = listeners[i].socket.Close()
 			}
 			if listeners[i].release != nil {
-				listeners[i].release()
+				if closeErr := listeners[i].release(); closeErr != nil {
+					err = errors.Join(err, fmt.Errorf("release proxy listener %q: %w", listeners[i].name, closeErr))
+				}
 			}
 		}
 	}()
