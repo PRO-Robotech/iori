@@ -36,6 +36,11 @@ V42_HELM_ADDITIONS = (
     "deploy/iori/templates/wal/database-clients.yaml",
     "deploy/iori/tests/controller_cold_start.py",
 )
+V43_HELM_ADDITIONS = (
+    "deploy/iori/templates/_vault-route.tpl",
+    "deploy/iori/tests/cold_install_values.py",
+    "deploy/kind-mvp/prerequisites/iori-combined.yaml",
+)
 V42_CLI_LOGIN_MIGRATION = "20261215020000_cli_login_sessions.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
@@ -231,7 +236,17 @@ class ReleaseComponentsTest(unittest.TestCase):
         registry.write_bytes(source)
         migrations["registry"]["sha256"] = hashlib.sha256(source).hexdigest()
 
+    def downgrade_to_v42(self):
+        self.assertEqual(self.metadata["version"], 43)
+        for asset in V43_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
+        self.metadata["version"] = 42
+        self.update_bundle()
+
     def downgrade_to_v41(self):
+        if self.metadata["version"] == 43:
+            self.downgrade_to_v42()
         self.assertEqual(self.metadata["version"], 42)
         for asset in V42_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
@@ -241,7 +256,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v38(self):
-        if self.metadata["version"] == 42:
+        if self.metadata["version"] >= 42:
             self.downgrade_to_v41()
         if self.metadata["version"] == 41:
             self.remove_component(ADMIN)
@@ -1249,11 +1264,25 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("admin image executable does not match native iori CLI", self.verify().stderr)
 
     def test_v42_requires_the_database_gate_and_controller_assets(self):
+        self.downgrade_to_v42()
         self.assertEqual(self.metadata["version"], 42)
         self.assertEqual(set(self.metadata["components"]), set(V41_COMPONENTS))
+        self.assert_packaged_helm_assets(V42_HELM_ADDITIONS)
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v43_requires_the_combined_installation_assets(self):
+        self.assertEqual(self.metadata["version"], 43)
+        self.assertEqual(set(self.metadata["components"]), set(V41_COMPONENTS))
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215020000")
+        wal = "deploy/postgresql/wal-genesis.sql"
+        self.assertEqual((self.bundle / wal).read_bytes(), (SCRIPTS.parent / wal).read_bytes())
+        self.assert_packaged_helm_assets(V43_HELM_ADDITIONS)
+
+    def assert_packaged_helm_assets(self, names):
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
-        for name in V42_HELM_ADDITIONS:
+        for name in names:
             with self.subTest(asset=name):
                 artifact = self.bundle / name
                 original = (SCRIPTS.parent / name).read_bytes()
@@ -1267,8 +1296,10 @@ class ReleaseComponentsTest(unittest.TestCase):
                 artifact.write_bytes(original)
                 artifact.chmod(0o644)
                 self.metadata["siteAssets"][name] = entry
+        self.update_bundle()
 
     def test_v42_requires_the_durable_cli_login_migration(self):
+        self.downgrade_to_v42()
         entry = self.metadata["migrations"]["files"][-1]
         source = SCRIPTS.parent / "internal/store/migrations" / V42_CLI_LOGIN_MIGRATION
         self.assertEqual(entry["path"], f"migrations/{V42_CLI_LOGIN_MIGRATION}")
@@ -1955,7 +1986,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (43, "42", 42.0, True):
+        for version in (44, "43", 43.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -3482,6 +3513,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_reconciles_go_target_under_image_subject(ADMIN, "iori")
 
     def test_v42_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v42()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v43_signed_evidence_requires_admin_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
 
