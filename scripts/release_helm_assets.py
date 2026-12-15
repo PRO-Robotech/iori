@@ -83,7 +83,7 @@ HELM_ASSETS = (
         "helm/kaname-controller-enrollment/templates/enroll.yaml",
         "helm/kaname-controller-enrollment/templates/seed.yaml",
         "helm/kaname-controller-enrollment/values.yaml",
-        "helm/kaname-installation-0.1.2.tgz",
+        "helm/kaname-installation-0.1.3.tgz",
         "helm/kaname-portal-enrollment/Chart.yaml",
         "helm/kaname-portal-enrollment/README.md",
         "helm/kaname-portal-enrollment/templates/enrollment.yaml",

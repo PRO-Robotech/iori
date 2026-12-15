@@ -76,7 +76,7 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
   --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql" \
   --set-file "postgresql.vaultProjectionJournalSQL=$IORI_BUNDLE/contracts/vault-projection-journal.sql"
 
-helm install kaname "$prereq/helm/kaname-installation-0.1.2.tgz" \
+helm install kaname "$prereq/helm/kaname-installation-0.1.3.tgz" \
   -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
   -f "$KANAME_VALUES" -f "$KANAME_LOGIN_EDGE_VALUES" \
   --set-literal "kaname.authn.clientToken.allowedAudiences=$KANAME_CLIENT_TOKEN_AUDIENCES" \
@@ -130,7 +130,7 @@ helm install iori-wal-genesis "$prereq/../../iori" -n prt-iori --create-namespac
   --set-string "walAdmission.genesis.nodeName=$IORI_KIND_NODE"
 ```
 
-Архив `kaname-installation-0.1.2.tgz` собран из закреплённого дерева Kaname `30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439`. Его SHA-256 `0700e3b901888cec4402e0c869a672ce7dd54e432b827947e7bf5f87d95feec7`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`.
+Архив `kaname-installation-0.1.3.tgz` собран из закреплённого дерева Kaname `30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439`. Его SHA-256 `d037ea1f9d0f268b04f048ba1b945974b9a5aba102966fbf7cd1f4bb2b6aa0fb`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`.
 
 Установите Iori в `prt-iori` по его чарту. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 
