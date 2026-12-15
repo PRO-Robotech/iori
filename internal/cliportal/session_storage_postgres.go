@@ -27,6 +27,43 @@ type postgresSessionStorage struct {
 
 var _ sessionPersistence = (*postgresSessionStorage)(nil)
 
+// PostgresSessionBinding identifies one enrolled Kaname OAuth client in an
+// Iori installation. The main and Vault handlers use separate bindings.
+type PostgresSessionBinding struct {
+	InstallationID string
+	Issuer         string
+	Audience       string
+	ClientID       string
+}
+
+// NewPostgresSessionStore shares sessions across replicas of one login handler.
+// The caller supplies the installed Iori writer pool and a dedicated key ring.
+func NewPostgresSessionStore(pool *pgxpool.Pool, config SessionConfig, binding PostgresSessionBinding, activeKey string, secrets map[string][]byte) (*SessionStore, error) {
+	keys, err := newSessionKeys(activeKey, secrets)
+	if err != nil {
+		return nil, err
+	}
+	storage, err := newPostgresSessionStorage(pool, sessionScope{
+		InstallationID: binding.InstallationID, Configuration: config,
+		Issuer: binding.Issuer, Audience: binding.Audience, ClientID: binding.ClientID,
+	}, keys)
+	if err != nil {
+		return nil, err
+	}
+	store, err := newSessionStore(config, storage)
+	if err != nil {
+		return nil, err
+	}
+	store.binding = &binding
+	return store, nil
+}
+
+// PruneExpired deletes a bounded batch of expired state from the selected store.
+// A serving API can schedule it on its normal process lifecycle.
+func (s *SessionStore) PruneExpired(ctx context.Context) (int64, error) {
+	return s.storage.pruneExpired(ctx)
+}
+
 func newPostgresSessionStorage(pool *pgxpool.Pool, scope sessionScope, keys *sessionKeys) (*postgresSessionStorage, error) {
 	if pool == nil || keys == nil || keys.ciphers[keys.active] == nil {
 		return nil, errors.New("durable CLI sessions require the installed database pool and key ring")
@@ -77,9 +114,6 @@ func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, bu
 	if err := tx.QueryRow(ctx, peerUsage, p.scope[:], readablePeers, now).Scan(&peerCount); err != nil {
 		return storedSession{}, ErrSessionUnavailable
 	}
-	if total.count >= maxCreateTotal || peerCount >= maxCreatePerPeer {
-		return storedSession{}, ErrSessionRateLimited
-	}
 	entry, err := build(now)
 	if err != nil {
 		return storedSession{}, err
@@ -88,22 +122,28 @@ func (p *postgresSessionStorage) create(ctx context.Context, peer netip.Addr, bu
 	if err != nil || !row.expires.After(now) || row.expires.After(now.Add(sessionLifetime)) {
 		return storedSession{}, ErrSessionUnavailable
 	}
-	const count = `SELECT count(*) FROM iori.cli_login_sessions WHERE scope = $1 AND expires_at > $2
-		AND ($3::bytea IS NULL OR revision_browser_hash IS DISTINCT FROM $3)`
-	var active int
-	if err := tx.QueryRow(ctx, count, p.scope[:], now, row.revision).Scan(&active); err != nil {
-		return storedSession{}, ErrSessionUnavailable
-	}
-	if active >= maxLiveSessions {
-		return storedSession{}, ErrSessionRateLimited
-	}
 	if row.revision != nil {
-		// Replace this browser's old viewer or exchange atomically with the new
-		// session. An old replica cannot finalize that exchange after deletion.
+		// Starting again closes this browser's prior revision ceremony, including
+		// when the new attempt exceeds quota. An old exchange cannot finalize.
 		const replace = `DELETE FROM iori.cli_login_sessions WHERE scope = $1 AND revision_browser_hash = $2`
 		if _, err := tx.Exec(ctx, replace, p.scope[:], row.revision); err != nil {
 			return storedSession{}, ErrSessionUnavailable
 		}
+	}
+	limited := total.count >= maxCreateTotal || peerCount >= maxCreatePerPeer
+	if !limited {
+		const count = `SELECT count(*) FROM iori.cli_login_sessions WHERE scope = $1 AND expires_at > $2`
+		var active int
+		if err := tx.QueryRow(ctx, count, p.scope[:], now).Scan(&active); err != nil {
+			return storedSession{}, ErrSessionUnavailable
+		}
+		limited = active >= maxLiveSessions
+	}
+	if limited {
+		if row.revision != nil && tx.Commit(ctx) != nil {
+			return storedSession{}, ErrSessionUnavailable
+		}
+		return storedSession{}, ErrSessionRateLimited
 	}
 	sealed, err := p.keys.seal(p.scope, row, entry)
 	if err != nil {

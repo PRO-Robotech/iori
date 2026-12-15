@@ -35,6 +35,10 @@ type kanameBrowserLogin interface {
 	BuildLoginURL(authorizationURL string) (string, error)
 }
 
+type cliSessionClient interface {
+	cliSessionClient() (issuer, audience, clientID, redirectURI string)
+}
+
 // NewHandler serves the CLI bridge and revision links on the configured HTTPS origin.
 func NewHandler(origin string, sessions *SessionStore, kaname Backend, apiOrigin string, apiRoots *x509.CertPool) (*Handler, error) {
 	handler, err := NewLoginHandler(origin, sessions, kaname)
@@ -55,8 +59,18 @@ func NewHandler(origin string, sessions *SessionStore, kaname Backend, apiOrigin
 // NewLoginHandler only serves browser sign-in and the CLI credential exchange.
 func NewLoginHandler(origin string, sessions *SessionStore, kaname Backend) (*Handler, error) {
 	canonical, err := ioriclient.NormalizeOrigin(origin)
-	if err != nil || canonical != origin || sessions == nil || sessions.portalOrigin != origin || kaname == nil {
+	if err != nil || canonical != origin || sessions == nil || sessions.storage == nil || sessions.portalOrigin != origin || kaname == nil {
 		return nil, errors.New("CLI portal requires an exact HTTPS origin, session store and Kaname backend")
+	}
+	if binding := sessions.binding; binding != nil {
+		client, ok := kaname.(cliSessionClient)
+		if !ok {
+			return nil, errors.New("durable CLI sessions require a pinned Kaname OAuth client")
+		}
+		issuer, audience, clientID, redirectURI := client.cliSessionClient()
+		if issuer != binding.Issuer || audience != binding.Audience || clientID != binding.ClientID || redirectURI != origin+KanameOAuthCallbackPath {
+			return nil, errors.New("durable CLI session binding differs from the Kaname OAuth client")
+		}
 	}
 	return &Handler{origin: canonical, sessions: sessions, kaname: kaname}, nil
 }
@@ -136,7 +150,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		writeSessionError(w, ErrInvalidSessionRequest)
 		return
 	}
-	created, err := h.sessions.Create(SessionRequest{
+	created, err := h.sessions.createSession(r.Context(), SessionRequest{
 		APIOrigin: form["apiOrigin"], Callback: form["callback"], State: form["state"],
 		CodeChallenge: form["codeChallenge"], ACR: form["acr"],
 	}, peer)
@@ -153,7 +167,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) browser(w http.ResponseWriter, r *http.Request, id string) {
-	browser, err := h.sessions.OpenBrowser(id, browserID(r, id))
+	browser, err := h.sessions.openBrowser(r.Context(), id, browserID(r, id))
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -182,7 +196,7 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	state := query.Get("state")
-	id, revision, err := h.sessions.oauthBrowserBinding(state)
+	id, revision, err := h.sessions.findOAuthBrowser(r.Context(), state)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -195,17 +209,17 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	if revision {
 		binding = revisionBrowserID(r)
 	}
-	attempt, err := h.sessions.ClaimOAuth(state, binding)
+	attempt, err := h.sessions.claimOAuth(r.Context(), state, binding)
 	if err != nil {
 		writeSessionError(w, err)
 		return
 	}
 	if query.Has("error") {
 		if login, ok := h.kaname.(kanameBrowserLogin); ok && query.Get("error") == "login_required" {
-			h.restartBrowserLogin(w, id, login, attempt)
+			h.restartBrowserLogin(r.Context(), w, id, login, attempt)
 			return
 		}
-		h.sessions.FailOAuth(attempt)
+		h.sessions.failOAuth(r.Context(), attempt)
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		if query.Get("error") == "insufficient_user_authentication" {
 			if revision {
@@ -220,7 +234,7 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	grant, err := h.kaname.Exchange(r.Context(), query.Get("code"), attempt.Verifier, attempt.ACR)
 	if err != nil {
-		h.sessions.FailOAuth(attempt)
+		h.sessions.failOAuth(r.Context(), attempt)
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		failure := backendError(err)
 		if errors.Is(failure, ErrSessionUnavailable) {
@@ -234,10 +248,10 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 		writeSessionError(w, failure)
 		return
 	}
-	if err := h.sessions.Authenticate(attempt, SessionCredential{
+	if err := h.sessions.authenticate(r.Context(), attempt, SessionCredential{
 		AccessToken: grant.AccessToken, Identity: sessionIdentity(grant.Identity), ExpiresAt: grant.Identity.ExpiresAt,
 	}); err != nil {
-		h.sessions.FailOAuth(attempt)
+		h.sessions.failOAuth(r.Context(), attempt)
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		writeSessionError(w, err)
 		return
@@ -249,8 +263,8 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	redirectWithoutBody(w, sessionsPath+"/"+id)
 }
 
-func (h *Handler) restartBrowserLogin(w http.ResponseWriter, id string, login kanameBrowserLogin, attempt OAuthAttempt) {
-	browser, err := h.sessions.RetryOAuth(attempt)
+func (h *Handler) restartBrowserLogin(ctx context.Context, w http.ResponseWriter, id string, login kanameBrowserLogin, attempt OAuthAttempt) {
+	browser, err := h.sessions.retryOAuth(ctx, attempt)
 	if err != nil {
 		writeBrowserCookie(w, id, "", time.Unix(1, 0), -1)
 		writeSessionError(w, err)

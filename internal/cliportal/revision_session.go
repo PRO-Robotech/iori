@@ -4,9 +4,11 @@
 package cliportal
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
+	"errors"
 	"net/netip"
 	"time"
 )
@@ -14,67 +16,80 @@ import (
 const revisionSessionLifetime = 10 * time.Minute
 
 func (s *SessionStore) startRevision(path, rateKey, browserID string) (BrowserSession, error) {
+	return s.startRevisionSession(context.Background(), path, rateKey, browserID)
+}
+
+func (s *SessionStore) startRevisionSession(ctx context.Context, path, rateKey, browserID string) (BrowserSession, error) {
 	peer, err := netip.ParseAddr(rateKey)
 	if err != nil || peer.Zone() != "" || !isSessionToken(browserID) {
 		return BrowserSession{}, ErrInvalidSessionRequest
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// A browser owns one exchange or viewer. An exchange already outside the
-	// lock cannot publish after the browser starts again.
-	if previous := s.revisions[browserID]; previous != nil {
-		s.drop(previous)
-	}
-	entry, err := s.reserveSession(peer)
+	stored, err := s.storage.create(ctx, peer, func(now time.Time) (*session, error) {
+		entry := &session{id: newSessionToken(), expiresAt: now.Add(sessionLifetime), revisionURL: path, browserID: browserID}
+		entry.request.ACR = s.revisionACR
+		entry.beginOAuth()
+		return entry, nil
+	})
 	if err != nil {
 		return BrowserSession{}, err
 	}
-	entry.revisionURL = path
-	entry.request.ACR = s.revisionACR
-	entry.browserID = browserID
-	s.revisions[browserID] = entry
-	s.beginOAuth(entry)
-	return entry.browserView()
+	return stored.entry.browserView()
 }
 
 func (s *SessionStore) revisionView(browserID, path string) string {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.liveRevision(browserID)
-	if entry == nil {
-		return ""
+	proof, _ := s.viewRevision(context.Background(), browserID, path)
+	return proof
+}
+
+func (s *SessionStore) viewRevision(ctx context.Context, browserID, path string) (string, error) {
+	entry, err := s.liveRevision(ctx, browserID)
+	if errors.Is(err, ErrSessionNotFound) {
+		return "", nil
 	}
-	return entry.revisionProof(path)
+	if err != nil {
+		return "", err
+	}
+	return entry.revisionProof(path), nil
 }
 
 func (s *SessionStore) revisionCredential(browserID, path, proof string) (SessionCredential, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.liveRevision(browserID)
-	if entry == nil || !sameSecret(proof, entry.revisionProof(path)) {
-		return SessionCredential{}, false
+	credential, err := s.readRevisionCredential(context.Background(), browserID, path, proof)
+	return credential, err == nil
+}
+
+func (s *SessionStore) readRevisionCredential(ctx context.Context, browserID, path, proof string) (SessionCredential, error) {
+	entry, err := s.liveRevision(ctx, browserID)
+	if err != nil {
+		return SessionCredential{}, err
 	}
-	return entry.credential, true
+	if !sameSecret(proof, entry.revisionProof(path)) {
+		return SessionCredential{}, ErrSessionNotFound
+	}
+	return entry.credential, nil
 }
 
 func (s *SessionStore) closeRevision(browserID, path, proof string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if entry := s.liveRevision(browserID); entry != nil && sameSecret(proof, entry.revisionProof(path)) {
-		s.drop(entry)
-	}
+	s.closeRevisionSession(context.Background(), browserID, path, proof)
 }
 
-func (s *SessionStore) liveRevision(browserID string) *session {
-	entry := s.revisions[browserID]
-	if entry == nil {
-		return nil
+func (s *SessionStore) closeRevisionSession(ctx context.Context, browserID, path, proof string) {
+	_, _ = s.storage.change(context.WithoutCancel(ctx), sessionLookup{sessionByRevision, browserID}, 0, func(entry *session, _ time.Time) (sessionChange, error) {
+		if entry.phase == viewingRevision && sameSecret(proof, entry.revisionProof(path)) {
+			return sessionDelete, nil
+		}
+		return sessionUnchanged, nil
+	})
+}
+
+func (s *SessionStore) liveRevision(ctx context.Context, browserID string) (*session, error) {
+	stored, err := s.storage.read(ctx, sessionLookup{sessionByRevision, browserID})
+	if err != nil {
+		return nil, err
 	}
-	entry = s.liveSession(entry.id, s.now())
-	if entry == nil || entry.phase != viewingRevision {
-		return nil
+	if stored.entry.phase != viewingRevision {
+		return nil, ErrSessionNotFound
 	}
-	return entry
+	return stored.entry, nil
 }
 
 func (entry *session) revisionProof(path string) string {

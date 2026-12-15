@@ -82,6 +82,7 @@ type Kaname struct {
 	redirectURI  string
 	clientID     string
 	clientSecret string
+	issuer       string
 	audience     string
 	timeout      time.Duration
 	http         *http.Client
@@ -91,6 +92,10 @@ type Kaname struct {
 }
 
 var _ Backend = (*Kaname)(nil)
+
+func (k *Kaname) cliSessionClient() (issuer, audience, clientID, redirectURI string) {
+	return k.issuer, k.audience, k.clientID, k.redirectURI
+}
 
 func NewKaname(config KanameConfig) (*Kaname, error) {
 	if config.Timeout == 0 {
@@ -140,7 +145,7 @@ func NewKaname(config KanameConfig) (*Kaname, error) {
 	}
 	return &Kaname{
 		authorize: *authorize, tokenURL: origin + kanameTokenPath, redirectURI: config.RedirectURI,
-		clientID: config.ClientID, clientSecret: config.ClientSecret, audience: config.TokenProfile.Audience,
+		clientID: config.ClientID, clientSecret: config.ClientSecret, issuer: config.TokenProfile.Issuer, audience: config.TokenProfile.Audience,
 		timeout: config.Timeout, verifier: verifier, jwks: jwks, admission: admission,
 		http: &http.Client{
 			Transport:     transport,

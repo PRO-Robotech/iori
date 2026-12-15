@@ -15,7 +15,6 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/acrlevel"
@@ -24,14 +23,15 @@ import (
 )
 
 const (
-	sessionLifetime  = 5 * time.Minute
-	codeLifetime     = time.Minute
-	sessionSweep     = time.Second
-	maxLiveSessions  = 1024
-	maxCreatePerPeer = 20
-	maxCreateTotal   = 240
-	maxBadProofs     = 5
-	maxGrantSize     = (16 << 10) - len("token=")
+	sessionLifetime   = 5 * time.Minute
+	codeLifetime      = time.Minute
+	verificationLease = 30 * time.Second
+	sessionSweep      = time.Second
+	maxLiveSessions   = 1024
+	maxCreatePerPeer  = 20
+	maxCreateTotal    = 240
+	maxBadProofs      = 5
+	maxGrantSize      = (16 << 10) - len("token=")
 
 	// SessionCreateRetryAfter is the duration of a creation quota window.
 	SessionCreateRetryAfter = time.Minute
@@ -90,8 +90,8 @@ type OAuthAttempt struct {
 	ACR       string
 	APIOrigin string
 
-	transaction *session
-	exchange    uint8
+	version     int64
+	boundID     string
 	revisionURL string
 }
 
@@ -132,21 +132,22 @@ const (
 )
 
 type session struct {
-	id            string
-	request       SessionRequest
-	userCode      string
-	expiresAt     time.Time
-	phase         phase
-	browserID     string
-	oauthState    string
-	oauthVerifier string
-	oauthExchange uint8
-	csrf          string
-	credential    SessionCredential
-	codeDigest    [sha256.Size]byte
-	codeExpiresAt time.Time
-	badProofs     int
-	revisionURL   string
+	id                string
+	request           SessionRequest
+	userCode          string
+	expiresAt         time.Time
+	phase             phase
+	verificationUntil time.Time
+	browserID         string
+	oauthState        string
+	oauthVerifier     string
+	oauthExchange     uint8
+	csrf              string
+	credential        SessionCredential
+	codeDigest        [sha256.Size]byte
+	codeExpiresAt     time.Time
+	badProofs         int
+	revisionURL       string
 }
 
 // deadline includes the shorter lifetimes of any issued credential and bridge code.
@@ -173,25 +174,29 @@ func (w creationWindow) current(now time.Time) creationWindow {
 	return w
 }
 
-// SessionStore holds short-lived, process-local browser transactions. A restart
-// discards them. Each portal origin must route all ceremony steps to one replica.
+// SessionStore applies the same browser and credential state machine to either
+// in-process transactions or the configured PostgreSQL session storage.
 type SessionStore struct {
 	portalOrigin string
 	apiOrigins   map[string]struct{}
 	allowedACRs  map[string]struct{}
 	revisionACR  string
-	now          func() time.Time
-
-	mu        sync.Mutex
-	sessions  map[string]*session
-	oauth     map[string]*session
-	revisions map[string]*session
-	creations map[netip.Addr]creationWindow
-	total     creationWindow
-	sweeper   *time.Timer
+	storage      sessionPersistence
+	binding      *PostgresSessionBinding
+	*sessionMemory
 }
 
 func NewSessionStore(config SessionConfig) (*SessionStore, error) {
+	memory := newSessionMemory()
+	store, err := newSessionStore(config, memory)
+	if err != nil {
+		return nil, err
+	}
+	store.sessionMemory = memory
+	return store, nil
+}
+
+func newSessionStore(config SessionConfig, storage sessionPersistence) (*SessionStore, error) {
 	if !isCanonicalHTTPSOrigin(config.PortalOrigin) || len(config.APIOrigins) == 0 {
 		return nil, errors.New("CLI portal requires an exact HTTPS portal origin and API allowlist")
 	}
@@ -199,11 +204,7 @@ func NewSessionStore(config SessionConfig) (*SessionStore, error) {
 		portalOrigin: config.PortalOrigin,
 		apiOrigins:   make(map[string]struct{}, len(config.APIOrigins)),
 		allowedACRs:  make(map[string]struct{}, len(config.AllowedACRs)),
-		now:          time.Now,
-		sessions:     make(map[string]*session),
-		oauth:        make(map[string]*session),
-		revisions:    make(map[string]*session),
-		creations:    make(map[netip.Addr]creationWindow),
+		storage:      storage,
 	}
 	for _, origin := range config.APIOrigins {
 		if !isCanonicalHTTPSOrigin(origin) {
@@ -224,6 +225,10 @@ func NewSessionStore(config SessionConfig) (*SessionStore, error) {
 }
 
 func (s *SessionStore) Create(request SessionRequest, rateKey string) (SessionCreated, error) {
+	return s.createSession(context.Background(), request, rateKey)
+}
+
+func (s *SessionStore) createSession(ctx context.Context, request SessionRequest, rateKey string) (SessionCreated, error) {
 	peer, err := netip.ParseAddr(rateKey)
 	_, originAllowed := s.apiOrigins[request.APIOrigin]
 	_, acrAllowed := s.allowedACRs[request.ACR]
@@ -231,71 +236,61 @@ func (s *SessionStore) Create(request SessionRequest, rateKey string) (SessionCr
 		!validSessionCallback(request.Callback) || !isSessionToken(request.State) || !isSessionToken(request.CodeChallenge) {
 		return SessionCreated{}, ErrInvalidSessionRequest
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry, err := s.reserveSession(peer)
+	created, err := s.storage.create(ctx, peer, func(now time.Time) (*session, error) {
+		return &session{id: newSessionToken(), expiresAt: now.Add(sessionLifetime), request: request, userCode: newUserCode()}, nil
+	})
 	if err != nil {
 		return SessionCreated{}, err
 	}
-	entry.request = request
-	entry.userCode = newUserCode()
+	entry := created.entry
 	return SessionCreated{
 		SessionID: entry.id, VerificationURL: s.portalOrigin + sessionsPath + "/" + entry.id,
 		UserCode: entry.userCode, ExpiresAt: entry.expiresAt.UTC(),
 	}, nil
 }
 
-// reserveSession applies the same limits to CLI sign-in and revision sign-in.
-// The caller holds s.mu.
-func (s *SessionStore) reserveSession(peer netip.Addr) (*session, error) {
-	peer = peer.Unmap()
-	now := s.now()
-	s.pruneExpired(now)
-	total := s.total.current(now)
-	source := s.creations[peer].current(now)
-	if len(s.sessions) >= maxLiveSessions || total.count >= maxCreateTotal || source.count >= maxCreatePerPeer {
-		return nil, ErrSessionRateLimited
-	}
-	total.count++
-	source.count++
-	s.total = total
-	s.creations[peer] = source
-
-	id := newSessionToken()
-	for s.sessions[id] != nil {
-		id = newSessionToken()
-	}
-	entry := &session{id: id, expiresAt: now.Add(sessionLifetime)}
-	s.sessions[id] = entry
-	s.scheduleSweep()
-	return entry, nil
-}
-
 func (s *SessionStore) OpenBrowser(id, browserID string) (BrowserSession, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.liveSession(id, s.now())
-	if entry == nil {
-		return BrowserSession{}, ErrSessionNotFound
-	}
-	if entry.phase == waitingBrowser {
-		entry.browserID = newSessionToken()
-		s.beginOAuth(entry)
-	} else if !sameSecret(browserID, entry.browserID) {
-		return BrowserSession{}, ErrSessionNotFound
-	}
-
-	return entry.browserView()
+	return s.openBrowser(context.Background(), id, browserID)
 }
 
-func (s *SessionStore) beginOAuth(entry *session) {
-	entry.oauthState = newSessionToken()
-	for s.oauth[entry.oauthState] != nil {
-		entry.oauthState = newSessionToken()
+func (s *SessionStore) openBrowser(ctx context.Context, id, browserID string) (BrowserSession, error) {
+	var browser BrowserSession
+	_, err := s.storage.change(ctx, sessionLookup{sessionByID, id}, 0, func(entry *session, now time.Time) (sessionChange, error) {
+		change := sessionUnchanged
+		if entry.phase == waitingBrowser {
+			entry.browserID = newSessionToken()
+			entry.beginOAuth()
+			change = sessionWrite
+		} else if !sameSecret(browserID, entry.browserID) {
+			return sessionUnchanged, ErrSessionNotFound
+		} else if entry.phase == verifyingApproval && !now.Before(entry.verificationUntil) {
+			entry.resetApproval()
+			change = sessionWrite
+		}
+		var err error
+		browser, err = entry.browserView()
+		return change, err
+	})
+	if err != nil {
+		return BrowserSession{}, err
 	}
+	return browser, nil
+}
+
+func (entry *session) beginOAuth() {
+	entry.oauthState = newSessionToken()
 	entry.oauthVerifier = newSessionToken()
-	s.oauth[entry.oauthState] = entry
 	entry.phase = waitingOAuth
+}
+
+func (entry *session) lookupTokens() (oauth, revision string) {
+	if entry.phase == waitingOAuth {
+		oauth = entry.oauthState
+	}
+	if entry.revisionURL != "" {
+		revision = entry.browserID
+	}
+	return
 }
 
 func (entry *session) browserView() (BrowserSession, error) {
@@ -319,179 +314,220 @@ func (entry *session) browserView() (BrowserSession, error) {
 	return browser, nil
 }
 
-// oauthBrowserBinding locates the browser binding for an incoming OAuth callback.
-// The following claim must still prove browser ownership and consume the state.
 func (s *SessionStore) oauthBrowserBinding(state string) (string, bool, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.oauthSession(state)
-	if entry == nil {
-		return "", false, ErrSessionNotFound
+	return s.findOAuthBrowser(context.Background(), state)
+}
+
+// The callback reads the session ID to find the browser cookie. Claiming the
+// OAuth state is a separate mutation that again checks browser ownership.
+func (s *SessionStore) findOAuthBrowser(ctx context.Context, state string) (string, bool, error) {
+	current, err := s.storage.read(ctx, sessionLookup{sessionByOAuth, state})
+	if err != nil {
+		return "", false, err
 	}
-	return entry.id, entry.revisionURL != "", nil
+	return current.entry.id, current.entry.revisionURL != "", nil
 }
 
 func (s *SessionStore) ClaimOAuth(state, browserID string) (OAuthAttempt, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.oauthSession(state)
-	if entry == nil || !sameSecret(browserID, entry.browserID) {
-		return OAuthAttempt{}, ErrSessionNotFound
-	}
+	return s.claimOAuth(context.Background(), state, browserID)
+}
 
-	entry.oauthExchange++
-	attempt := OAuthAttempt{
-		SessionID: entry.id, Verifier: entry.oauthVerifier, ACR: entry.request.ACR,
-		APIOrigin: entry.request.APIOrigin, transaction: entry, exchange: entry.oauthExchange, revisionURL: entry.revisionURL,
+func (s *SessionStore) claimOAuth(ctx context.Context, state, browserID string) (OAuthAttempt, error) {
+	var attempt OAuthAttempt
+	version, err := s.storage.change(ctx, sessionLookup{sessionByOAuth, state}, 0, func(entry *session, _ time.Time) (sessionChange, error) {
+		if entry.phase != waitingOAuth || !sameSecret(browserID, entry.browserID) {
+			return sessionUnchanged, ErrSessionNotFound
+		}
+		entry.oauthExchange++
+		attempt = OAuthAttempt{
+			SessionID: entry.id, Verifier: entry.oauthVerifier, ACR: entry.request.ACR,
+			APIOrigin: entry.request.APIOrigin, boundID: entry.id, revisionURL: entry.revisionURL,
+		}
+		entry.oauthState, entry.oauthVerifier = "", ""
+		entry.phase = exchangingOAuth
+		return sessionWrite, nil
+	})
+	if err != nil {
+		return OAuthAttempt{}, err
 	}
-	delete(s.oauth, entry.oauthState)
-	entry.oauthState = ""
-	entry.oauthVerifier = ""
-	entry.phase = exchangingOAuth
+	attempt.version = version
 	return attempt, nil
 }
 
-// RetryOAuth opens one fresh OAuth request after the owned callback reports that
-// Kaname needs a browser login. The original session deadline and browser remain bound.
+// RetryOAuth opens one fresh OAuth request after Kaname asks for browser login.
+// The original deadline and browser binding still apply.
 func (s *SessionStore) RetryOAuth(attempt OAuthAttempt) (BrowserSession, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.liveSession(attempt.SessionID, s.now())
-	if !attempt.owns(entry) {
-		return BrowserSession{}, ErrSessionNotFound
-	}
-	if entry.oauthExchange != 1 {
-		s.drop(entry)
-		return BrowserSession{}, ErrSessionNotFound
-	}
-	s.beginOAuth(entry)
-	return entry.browserView()
+	return s.retryOAuth(context.Background(), attempt)
 }
 
-func (attempt OAuthAttempt) owns(entry *session) bool {
-	return entry != nil && entry == attempt.transaction && entry.phase == exchangingOAuth &&
-		entry.oauthExchange == attempt.exchange
+func (s *SessionStore) retryOAuth(ctx context.Context, attempt OAuthAttempt) (BrowserSession, error) {
+	var browser BrowserSession
+	err := s.changeOAuth(ctx, attempt, func(entry *session, _ time.Time) (sessionChange, error) {
+		if entry.oauthExchange != 1 {
+			return sessionDelete, ErrSessionNotFound
+		}
+		entry.beginOAuth()
+		var err error
+		browser, err = entry.browserView()
+		return sessionWrite, err
+	})
+	if err != nil {
+		return BrowserSession{}, err
+	}
+	return browser, nil
 }
 
 func (s *SessionStore) Authenticate(attempt OAuthAttempt, credential SessionCredential) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := s.now()
-	entry := s.liveSession(attempt.SessionID, now)
-	if !attempt.owns(entry) {
-		return ErrSessionNotFound
-	}
-	identity := credential.Identity
-	rank := acrlevel.Rank(identity.ACR)
-	if len(credential.AccessToken) == 0 || len(credential.AccessToken) > maxGrantSize ||
-		!validSessionIdentity(identity) || rank == 0 || rank < acrlevel.Rank(entry.request.ACR) ||
-		!now.Before(credential.ExpiresAt) {
-		s.drop(entry)
-		return ErrSessionNotFound
-	}
+	return s.authenticate(context.Background(), attempt, credential)
+}
 
-	credential.ExpiresAt = credential.ExpiresAt.UTC()
-	entry.credential = credential
-	entry.csrf = newSessionToken()
-	entry.phase = waitingApproval
-	if entry.revisionURL != "" {
-		entry.phase = viewingRevision
-		entry.expiresAt = now.Add(revisionSessionLifetime)
-	}
-	return nil
+func (s *SessionStore) authenticate(ctx context.Context, attempt OAuthAttempt, credential SessionCredential) error {
+	return s.changeOAuth(ctx, attempt, func(entry *session, now time.Time) (sessionChange, error) {
+		identity := credential.Identity
+		rank := acrlevel.Rank(identity.ACR)
+		if len(credential.AccessToken) == 0 || len(credential.AccessToken) > maxGrantSize ||
+			!validSessionIdentity(identity) || rank == 0 || rank < acrlevel.Rank(entry.request.ACR) ||
+			!now.Before(credential.ExpiresAt) || (s.binding != nil && (identity.ClientID != s.binding.ClientID || identity.Audience != s.binding.Audience)) {
+			return sessionDelete, ErrSessionNotFound
+		}
+		credential.ExpiresAt = credential.ExpiresAt.UTC()
+		entry.credential = credential
+		entry.resetApproval()
+		if entry.revisionURL != "" {
+			entry.phase = viewingRevision
+			entry.expiresAt = now.Add(revisionSessionLifetime)
+		}
+		return sessionWrite, nil
+	})
 }
 
 // FailOAuth closes an exchange whose code cannot safely be attempted again.
 func (s *SessionStore) FailOAuth(attempt OAuthAttempt) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry := s.sessions[attempt.SessionID]
-	if attempt.owns(entry) {
-		s.drop(entry)
+	s.failOAuth(context.Background(), attempt)
+}
+
+func (s *SessionStore) failOAuth(ctx context.Context, attempt OAuthAttempt) {
+	// The HTTP request may have gone away, while the claim must remain consumed.
+	_ = s.changeOAuth(context.WithoutCancel(ctx), attempt, func(_ *session, _ time.Time) (sessionChange, error) {
+		return sessionDelete, nil
+	})
+}
+
+func (s *SessionStore) changeOAuth(ctx context.Context, attempt OAuthAttempt, apply func(*session, time.Time) (sessionChange, error)) error {
+	if attempt.version <= 0 || !sameSecret(attempt.SessionID, attempt.boundID) {
+		return ErrSessionNotFound
 	}
+	_, err := s.storage.change(ctx, sessionLookup{sessionByID, attempt.SessionID}, attempt.version, func(entry *session, now time.Time) (sessionChange, error) {
+		if entry.phase != exchangingOAuth {
+			return sessionUnchanged, ErrSessionNotFound
+		}
+		return apply(entry, now)
+	})
+	return err
 }
 
 func (s *SessionStore) Approve(ctx context.Context, id, browserID, csrf string, approve bool, verify VerifySessionCredential) (string, error) {
-	s.mu.Lock()
-	now := s.now()
-	entry := s.liveSession(id, now)
-	if entry == nil || entry.phase != waitingApproval ||
-		!sameSecret(browserID, entry.browserID) || !sameSecret(csrf, entry.csrf) {
-		s.mu.Unlock()
-		return "", ErrSessionNotFound
-	}
-	entry.csrf = ""
-	if !approve {
-		s.drop(entry)
-		s.mu.Unlock()
-		return "", nil
-	}
-
-	entry.phase = verifyingApproval
-	credential, timeout := entry.credential, entry.deadline().Sub(now)
-	s.mu.Unlock()
-
-	identity, verifyErr := checkSessionCredential(ctx, credential, timeout, verify)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now = s.now()
-	if s.liveSession(id, now) != entry {
-		return "", ErrSessionNotFound
-	}
-	if err := s.finishCredentialCheck(ctx, entry, identity, verifyErr); err != nil {
-		if errors.Is(err, ErrSessionUnavailable) {
-			entry.phase = waitingApproval
-			entry.csrf = newSessionToken()
+	lookup := sessionLookup{sessionByID, id}
+	var credential SessionCredential
+	var timeout time.Duration
+	version, err := s.storage.change(ctx, lookup, 0, func(entry *session, now time.Time) (sessionChange, error) {
+		if entry.phase != waitingApproval || !sameSecret(browserID, entry.browserID) || !sameSecret(csrf, entry.csrf) {
+			return sessionUnchanged, ErrSessionNotFound
 		}
+		if !approve {
+			return sessionDelete, nil
+		}
+		entry.csrf = ""
+		credential, timeout = entry.beginVerification(verifyingApproval, now)
+		return sessionWrite, nil
+	})
+	if err != nil || !approve {
 		return "", err
 	}
-	code := newSessionToken()
-	entry.codeDigest = sha256.Sum256([]byte(code))
-	entry.codeExpiresAt = now.Add(codeLifetime)
-	entry.phase = waitingRedeem
-	entry.browserID = ""
-	return entry.request.Callback + "?" + url.Values{
-		"code": {code}, "state": {entry.request.State},
-	}.Encode(), nil
+	identity, verifyErr := checkSessionCredential(ctx, credential, timeout, verify)
+	var redirect string
+	err = s.finishVerification(ctx, lookup, version, verifyingApproval, identity, verifyErr, func(entry *session, now time.Time) sessionChange {
+		code := newSessionToken()
+		entry.codeDigest = sha256.Sum256([]byte(code))
+		entry.codeExpiresAt = now.Add(codeLifetime)
+		entry.phase = waitingRedeem
+		entry.browserID = ""
+		redirect = entry.request.Callback + "?" + url.Values{"code": {code}, "state": {entry.request.State}}.Encode()
+		return sessionWrite
+	})
+	if err != nil {
+		return "", err
+	}
+	return redirect, nil
 }
 
 func (s *SessionStore) Redeem(ctx context.Context, id, code, verifier string, verify VerifySessionCredential) (SessionRedeemed, error) {
-	s.mu.Lock()
-	now := s.now()
-	entry := s.liveSession(id, now)
-	if entry == nil || entry.phase != waitingRedeem {
-		s.mu.Unlock()
-		return SessionRedeemed{}, ErrSessionNotFound
-	}
-	if !entry.validProof(code, verifier) {
-		entry.badProofs++
-		if entry.badProofs >= maxBadProofs {
-			s.drop(entry)
+	lookup := sessionLookup{sessionByID, id}
+	var credential SessionCredential
+	var timeout time.Duration
+	version, err := s.storage.change(ctx, lookup, 0, func(entry *session, now time.Time) (sessionChange, error) {
+		if entry.phase != waitingRedeem && (entry.phase != verifyingRedeem || now.Before(entry.verificationUntil)) {
+			return sessionUnchanged, ErrSessionNotFound
 		}
-		s.mu.Unlock()
-		return SessionRedeemed{}, ErrSessionNotFound
-	}
-
-	entry.phase = verifyingRedeem
-	credential, timeout := entry.credential, entry.deadline().Sub(now)
-	s.mu.Unlock()
-
-	identity, verifyErr := checkSessionCredential(ctx, credential, timeout, verify)
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.liveSession(id, s.now()) != entry {
-		return SessionRedeemed{}, ErrSessionNotFound
-	}
-	if err := s.finishCredentialCheck(ctx, entry, identity, verifyErr); err != nil {
-		if errors.Is(err, ErrSessionUnavailable) {
-			entry.phase = waitingRedeem
+		if !entry.validProof(code, verifier) {
+			entry.badProofs++
+			if entry.badProofs >= maxBadProofs {
+				return sessionDelete, ErrSessionNotFound
+			}
+			return sessionWrite, ErrSessionNotFound
 		}
+		credential, timeout = entry.beginVerification(verifyingRedeem, now)
+		return sessionWrite, nil
+	})
+	if err != nil {
 		return SessionRedeemed{}, err
 	}
-	s.drop(entry)
+	identity, verifyErr := checkSessionCredential(ctx, credential, timeout, verify)
+	err = s.finishVerification(ctx, lookup, version, verifyingRedeem, identity, verifyErr, func(_ *session, _ time.Time) sessionChange {
+		return sessionDelete
+	})
+	if err != nil {
+		return SessionRedeemed{}, err
+	}
 	return SessionRedeemed{AccessToken: credential.AccessToken, ExpiresAt: credential.ExpiresAt}, nil
+}
+
+func (entry *session) beginVerification(phase phase, now time.Time) (SessionCredential, time.Duration) {
+	entry.phase = phase
+	entry.verificationUntil = now.Add(verificationLease)
+	return entry.credential, min(entry.deadline().Sub(now), verificationLease)
+}
+
+func (entry *session) resetApproval() {
+	entry.phase = waitingApproval
+	entry.csrf = newSessionToken()
+	entry.verificationUntil = time.Time{}
+}
+
+func (s *SessionStore) finishVerification(ctx context.Context, lookup sessionLookup, version int64, expected phase,
+	identity SessionIdentity, verifyErr error, succeed func(*session, time.Time) sessionChange,
+) error {
+	// Finalize local state even if the request was canceled. The original context
+	// still controls whether a credential can be approved or redeemed.
+	_, err := s.storage.change(context.WithoutCancel(ctx), lookup, version, func(entry *session, now time.Time) (sessionChange, error) {
+		if entry.phase != expected || !now.Before(entry.verificationUntil) {
+			return sessionUnchanged, ErrSessionNotFound
+		}
+		if errors.Is(verifyErr, ErrSessionNotFound) || (verifyErr == nil && identity != entry.credential.Identity) {
+			return sessionDelete, ErrSessionNotFound
+		}
+		entry.verificationUntil = time.Time{}
+		if verifyErr != nil || ctx.Err() != nil {
+			if expected == verifyingApproval {
+				entry.resetApproval()
+			} else {
+				entry.phase = waitingRedeem
+			}
+			return sessionWrite, ErrSessionUnavailable
+		}
+		return succeed(entry, now), nil
+	})
+	return err
 }
 
 func checkSessionCredential(ctx context.Context, credential SessionCredential, timeout time.Duration, verify VerifySessionCredential) (SessionIdentity, error) {
@@ -510,19 +546,6 @@ func checkSessionCredential(ctx context.Context, credential SessionCredential, t
 	return identity, err
 }
 
-// finishCredentialCheck runs inside the lock, after checking the reserved entry
-// is still live. It destroys a rejected credential before returning.
-func (s *SessionStore) finishCredentialCheck(ctx context.Context, entry *session, identity SessionIdentity, err error) error {
-	if errors.Is(err, ErrSessionNotFound) || (err == nil && identity != entry.credential.Identity) {
-		s.drop(entry)
-		return ErrSessionNotFound
-	}
-	if err != nil || ctx.Err() != nil {
-		return ErrSessionUnavailable
-	}
-	return nil
-}
-
 func (entry *session) validProof(code, verifier string) bool {
 	if !isSessionToken(code) || !validCodeVerifier(verifier) {
 		return false
@@ -531,58 +554,6 @@ func (entry *session) validProof(code, verifier string) bool {
 	codeMatches := subtle.ConstantTimeCompare(codeDigest[:], entry.codeDigest[:])
 	challengeMatches := subtle.ConstantTimeCompare([]byte(s256(verifier)), []byte(entry.request.CodeChallenge))
 	return codeMatches&challengeMatches == 1
-}
-
-func (s *SessionStore) liveSession(id string, now time.Time) *session {
-	entry := s.sessions[id]
-	if entry != nil && !now.Before(entry.deadline()) {
-		s.drop(entry)
-		return nil
-	}
-	return entry
-}
-
-func (s *SessionStore) oauthSession(state string) *session {
-	entry := s.oauth[state]
-	if entry == nil {
-		return nil
-	}
-	return s.liveSession(entry.id, s.now())
-}
-
-func (s *SessionStore) drop(entry *session) {
-	delete(s.sessions, entry.id)
-	delete(s.oauth, entry.oauthState)
-	if s.revisions[entry.browserID] == entry {
-		delete(s.revisions, entry.browserID)
-	}
-	*entry = session{}
-}
-
-func (s *SessionStore) pruneExpired(now time.Time) {
-	for _, entry := range s.sessions {
-		if !now.Before(entry.deadline()) {
-			s.drop(entry)
-		}
-	}
-	for peer, window := range s.creations {
-		if !now.Before(window.until) {
-			delete(s.creations, peer)
-		}
-	}
-}
-
-// The one-shot sweeper exists only while entries or source rate windows live.
-func (s *SessionStore) scheduleSweep() {
-	if s.sweeper == nil && (len(s.sessions) != 0 || len(s.creations) != 0) {
-		s.sweeper = time.AfterFunc(sessionSweep, func() {
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			s.sweeper = nil
-			s.pruneExpired(s.now())
-			s.scheduleSweep()
-		})
-	}
 }
 
 func isCanonicalHTTPSOrigin(origin string) bool {

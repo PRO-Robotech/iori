@@ -259,6 +259,47 @@ func TestSessionClosesAfterFiveIncorrectProofs(t *testing.T) {
 	}
 }
 
+func TestSessionExpiredReadOnlyVerificationCannotFinalizeAfterTakeover(t *testing.T) {
+	store := testSessionStore(t)
+	start := time.Now()
+	setSessionTestTime(store, start)
+	created := testCreate(t, store)
+	browser, credential := testAuthenticate(t, store, created)
+	code := testApprove(t, store, created, browser).Query().Get("code")
+	started, release := make(chan struct{}), make(chan struct{})
+	var releaseOnce sync.Once
+	finish := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(finish)
+	type outcome struct {
+		grant SessionRedeemed
+		err   error
+	}
+	prior := make(chan outcome, 1)
+	go func() {
+		grant, err := store.Redeem(t.Context(), created.SessionID, code, testVerifier,
+			func(_ context.Context, candidate SessionCredential) (SessionIdentity, error) {
+				close(started)
+				<-release
+				return candidate.Identity, nil
+			})
+		prior <- outcome{grant, err}
+	}()
+	select {
+	case <-started:
+	case result := <-prior:
+		t.Fatalf("verification did not reserve a claim: %v", result.err)
+	}
+	setSessionTestTime(store, start.Add(verificationLease+time.Second))
+	grant, err := store.Redeem(t.Context(), created.SessionID, code, testVerifier, testVerifySession)
+	if err != nil || grant.AccessToken != credential.AccessToken {
+		t.Fatalf("expired read-only check did not permit exact recovery: %v", err)
+	}
+	finish()
+	if outcome := <-prior; outcome.err != ErrSessionNotFound || outcome.grant.AccessToken != "" {
+		t.Fatal("the expired claim delivered a second credential")
+	}
+}
+
 func TestSessionUnavailableApprovalRotatesCSRFAndIdentityChangeClosesSession(t *testing.T) {
 	store := testSessionStore(t)
 	created := testCreate(t, store)

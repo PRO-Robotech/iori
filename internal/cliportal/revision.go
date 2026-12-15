@@ -69,7 +69,11 @@ func (h *Handler) serveRevision(w http.ResponseWriter, r *http.Request) {
 			http.SetCookie(w, &http.Cookie{Name: revisionCookie, Value: browser, Path: "/",
 				Secure: true, HttpOnly: true, SameSite: http.SameSiteLaxMode})
 		}
-		proof := h.sessions.revisionView(browser, path)
+		proof, err := h.sessions.viewRevision(r.Context(), browser, path)
+		if err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 		_ = revisionPage.Execute(w, proof)
@@ -91,7 +95,7 @@ func (h *Handler) startRevisionSignIn(w http.ResponseWriter, r *http.Request, br
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	browser, err := h.sessions.startRevision(path, peer, browserID)
+	browser, err := h.sessions.startRevisionSession(r.Context(), path, peer, browserID)
 	if err != nil {
 		writeSessionError(w, err)
 		return
@@ -121,14 +125,14 @@ func (h *Handler) readRevision(w http.ResponseWriter, r *http.Request, browser, 
 		return
 	}
 	proof := proofs[0]
-	credential, ok := h.sessions.revisionCredential(browser, path, proof)
-	if !ok {
-		w.WriteHeader(http.StatusUnauthorized)
+	credential, err := h.sessions.readRevisionCredential(r.Context(), browser, path, proof)
+	if err != nil {
+		w.WriteHeader(revisionSessionErrorStatus(err))
 		return
 	}
 	identity, err := h.verify(r.Context(), credential)
 	if errors.Is(err, ErrSessionNotFound) || err == nil && identity != credential.Identity {
-		h.sessions.closeRevision(browser, path, proof)
+		h.sessions.closeRevisionSession(r.Context(), browser, path, proof)
 		w.WriteHeader(http.StatusUnauthorized)
 		return
 	}
@@ -143,7 +147,7 @@ func (h *Handler) readRevision(w http.ResponseWriter, r *http.Request, browser, 
 	if result.Status == nil {
 		status := revisionErrorStatus(err)
 		if status == http.StatusUnauthorized && result.Meta.Challenge.Kind == ioriclient.ChallengeInvalidToken {
-			h.sessions.closeRevision(browser, path, proof)
+			h.sessions.closeRevisionSession(r.Context(), browser, path, proof)
 		}
 		if (status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable) && result.Meta.RetryAfter > 0 {
 			w.Header().Set("Retry-After", strconv.FormatInt(int64(result.Meta.RetryAfter/time.Second), 10))
@@ -151,11 +155,18 @@ func (h *Handler) readRevision(w http.ResponseWriter, r *http.Request, browser, 
 		w.WriteHeader(status)
 		return
 	}
-	if _, stillCurrent := h.sessions.revisionCredential(browser, path, proof); !stillCurrent {
-		w.WriteHeader(http.StatusUnauthorized)
+	if _, err := h.sessions.readRevisionCredential(r.Context(), browser, path, proof); err != nil {
+		w.WriteHeader(revisionSessionErrorStatus(err))
 		return
 	}
 	writeSessionJSON(w, http.StatusOK, revisionStatusView(result))
+}
+
+func revisionSessionErrorStatus(err error) int {
+	if errors.Is(err, ErrSessionNotFound) {
+		return http.StatusUnauthorized
+	}
+	return http.StatusServiceUnavailable
 }
 
 func revisionErrorStatus(err error) int {

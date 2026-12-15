@@ -232,6 +232,7 @@ type kanameOAuthFixture struct {
 	private               ed25519.PrivateKey
 	reply                 atomic.Pointer[kanameOAuthReply]
 	expectBearer          atomic.Pointer[string]
+	expectVerifier        atomic.Pointer[string]
 	active                atomic.Bool
 	revoked               atomic.Bool
 	revocationUnavailable atomic.Bool
@@ -314,9 +315,13 @@ func (f *kanameOAuthFixture) exchange(w http.ResponseWriter, r *http.Request) {
 	}
 	f.exchanges.Add(1)
 	client, secret, authenticated := r.BasicAuth()
+	verifier := kanameFixtureVerifier
+	if pinned := f.expectVerifier.Load(); pinned != nil {
+		verifier = *pinned
+	}
 	want := url.Values{
 		"grant_type": {"authorization_code"}, "code": {kanameFixtureCode},
-		"code_verifier": {kanameFixtureVerifier}, "redirect_uri": {kanameFixtureCallback},
+		"code_verifier": {verifier}, "redirect_uri": {kanameFixtureCallback},
 	}
 	if r.Method != http.MethodPost || r.URL.Path != kanameTokenPath || r.URL.RawQuery != "" || r.TLS == nil ||
 		len(r.TLS.PeerCertificates) != 0 || !authenticated || client != url.QueryEscape(kanameFixtureClient) ||

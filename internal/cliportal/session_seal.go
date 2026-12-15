@@ -42,7 +42,7 @@ func (s sessionScope) digest() ([sha256.Size]byte, error) {
 	}) {
 		return [sha256.Size]byte{}, errors.New("durable CLI sessions require an exact installation, issuer, audience and client")
 	}
-	if _, err := NewSessionStore(s.Configuration); err != nil {
+	if _, err := newSessionStore(s.Configuration, nil); err != nil {
 		return [sha256.Size]byte{}, err
 	}
 	// The configured allowlists are sets. Replicas may receive them in a different order.
@@ -119,17 +119,18 @@ func describeSession(entry *session, version int64) (sessionRow, error) {
 		return sessionRow{}, ErrSessionUnavailable
 	}
 	row := sessionRow{id: sessionLookupDigest(sessionByID, entry.id), expires: entry.deadline().UTC().Truncate(time.Microsecond), version: version}
+	oauth, browser := entry.lookupTokens()
 	if entry.phase == waitingOAuth {
-		if !isSessionToken(entry.oauthState) || !isSessionToken(entry.oauthVerifier) || !isSessionToken(entry.browserID) {
+		if !isSessionToken(oauth) || !isSessionToken(entry.oauthVerifier) || !isSessionToken(entry.browserID) {
 			return sessionRow{}, ErrSessionUnavailable
 		}
-		row.oauth = sessionLookupDigest(sessionByOAuth, entry.oauthState)
+		row.oauth = sessionLookupDigest(sessionByOAuth, oauth)
 	}
 	if entry.revisionURL != "" {
-		if !isSessionToken(entry.browserID) {
+		if !isSessionToken(browser) {
 			return sessionRow{}, ErrSessionUnavailable
 		}
-		row.revision = sessionLookupDigest(sessionByRevision, entry.browserID)
+		row.revision = sessionLookupDigest(sessionByRevision, browser)
 	}
 	return row, nil
 }
@@ -149,27 +150,28 @@ func (r sessionRow) associatedData(scope [sha256.Size]byte, envelope []byte) []b
 // sealedSessionPayload maps the process state to the encrypted database format.
 // SessionCredential deliberately omits its access token when marshaled anywhere else.
 type sealedSessionPayload struct {
-	ID            string
-	Request       SessionRequest
-	UserCode      string
-	ExpiresAt     time.Time
-	Phase         phase
-	BrowserID     string
-	OAuthState    string
-	OAuthVerifier string
-	OAuthExchange uint8
-	CSRF          string
-	AccessToken   string
-	Credential    SessionCredential
-	CodeDigest    [sha256.Size]byte
-	CodeExpiresAt time.Time
-	BadProofs     int
-	RevisionURL   string
+	ID                string
+	Request           SessionRequest
+	UserCode          string
+	ExpiresAt         time.Time
+	Phase             phase
+	VerificationUntil time.Time
+	BrowserID         string
+	OAuthState        string
+	OAuthVerifier     string
+	OAuthExchange     uint8
+	CSRF              string
+	AccessToken       string
+	Credential        SessionCredential
+	CodeDigest        [sha256.Size]byte
+	CodeExpiresAt     time.Time
+	BadProofs         int
+	RevisionURL       string
 }
 
 func (k *sessionKeys) seal(scope [sha256.Size]byte, row sessionRow, entry *session) ([]byte, error) {
 	payload, err := json.Marshal(sealedSessionPayload{
-		ID: entry.id, Request: entry.request, UserCode: entry.userCode, ExpiresAt: entry.expiresAt, Phase: entry.phase,
+		ID: entry.id, Request: entry.request, UserCode: entry.userCode, ExpiresAt: entry.expiresAt, Phase: entry.phase, VerificationUntil: entry.verificationUntil,
 		BrowserID: entry.browserID, OAuthState: entry.oauthState, OAuthVerifier: entry.oauthVerifier, OAuthExchange: entry.oauthExchange,
 		CSRF: entry.csrf, AccessToken: entry.credential.AccessToken, Credential: entry.credential,
 		CodeDigest: entry.codeDigest, CodeExpiresAt: entry.codeExpiresAt, BadProofs: entry.badProofs, RevisionURL: entry.revisionURL,
@@ -208,7 +210,7 @@ func (k *sessionKeys) open(scope [sha256.Size]byte, row sessionRow, sealed []byt
 		return nil, ErrSessionUnavailable
 	}
 	entry := &session{
-		id: payload.ID, request: payload.Request, userCode: payload.UserCode, expiresAt: payload.ExpiresAt, phase: payload.Phase,
+		id: payload.ID, request: payload.Request, userCode: payload.UserCode, expiresAt: payload.ExpiresAt, phase: payload.Phase, verificationUntil: payload.VerificationUntil,
 		browserID: payload.BrowserID, oauthState: payload.OAuthState, oauthVerifier: payload.OAuthVerifier, oauthExchange: payload.OAuthExchange,
 		csrf: payload.CSRF, credential: payload.Credential, codeDigest: payload.CodeDigest, codeExpiresAt: payload.CodeExpiresAt,
 		badProofs: payload.BadProofs, revisionURL: payload.RevisionURL,
