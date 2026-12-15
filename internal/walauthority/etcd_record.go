@@ -5,10 +5,13 @@ package walauthority
 
 import (
 	"encoding/json"
+	"regexp"
 	"unicode/utf8"
 
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+var genesisIntakeIdentity = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type etcdStandby struct {
 	ApplicationName string       `json:"applicationName"`
@@ -23,14 +26,15 @@ func (s *etcdStandby) UnmarshalJSON(raw []byte) error {
 }
 
 type etcdAdmissionRecord struct {
-	Version             int          `json:"version"`
-	InstallationID      string       `json:"installationId"`
-	Profile             Profile      `json:"profile,omitempty"`
-	Generation          string       `json:"generation"`
-	Active              bool         `json:"active"`
-	Primary             *wirePrimary `json:"primary,omitempty"`
-	PrimaryPeerIdentity PeerIdentity `json:"primaryPeerIdentity,omitempty"`
-	Standby             *etcdStandby `json:"standby,omitempty"`
+	Version               int          `json:"version"`
+	InstallationID        string       `json:"installationId"`
+	Profile               Profile      `json:"profile,omitempty"`
+	Generation            string       `json:"generation"`
+	Active                bool         `json:"active"`
+	Primary               *wirePrimary `json:"primary,omitempty"`
+	PrimaryPeerIdentity   PeerIdentity `json:"primaryPeerIdentity,omitempty"`
+	Standby               *etcdStandby `json:"standby,omitempty"`
+	GenesisIntakeIdentity string       `json:"genesisIntakeIdentity,omitempty"`
 }
 
 // DecodeAdmissionRecord validates the production admission record.
@@ -41,8 +45,9 @@ func DecodeAdmissionRecord(raw []byte, installationID string) (Admission, bool) 
 // DecodeAdmissionRecordForProfile validates a record for the installed profile.
 func DecodeAdmissionRecordForProfile(raw []byte, installationID string, profile Profile) (Admission, bool) {
 	var envelope struct {
-		Active  bool            `json:"active"`
-		Profile json.RawMessage `json:"profile"`
+		Active                bool            `json:"active"`
+		Profile               json.RawMessage `json:"profile"`
+		GenesisIntakeIdentity json.RawMessage `json:"genesisIntakeIdentity"`
 	}
 	if !profile.Valid() || len(raw) > maxEtcdRecordBytes || !utf8.Valid(raw) || json.Unmarshal(raw, &envelope) != nil {
 		return Admission{}, false
@@ -55,6 +60,10 @@ func DecodeAdmissionRecordForProfile(raw []byte, installationID string, profile 
 	if envelope.Active {
 		keys = append(keys, "primary", "primaryPeerIdentity", "standby")
 	}
+	hasGenesisIntake := len(envelope.GenesisIntakeIdentity) != 0
+	if hasGenesisIntake {
+		keys = append(keys, "genesisIntakeIdentity")
+	}
 	var record etcdAdmissionRecord
 	if decodeObject(raw, &record, keys...) != nil || record.Version != wireVersion || record.InstallationID != installationID ||
 		(hasProfile && record.Profile == "") || !profile.Matches(record.Profile) {
@@ -62,6 +71,11 @@ func DecodeAdmissionRecordForProfile(raw []byte, installationID string, profile 
 	}
 	admission := Admission{
 		InstallationID: installationID, Profile: record.Profile, Generation: decimalID(record.Generation), Active: record.Active,
+		GenesisIntakeIdentity: record.GenesisIntakeIdentity,
+	}
+	if hasGenesisIntake && (profile != ProfileKindSingleNode || admission.Generation == 0 ||
+		!genesisIntakeIdentity.MatchString(record.GenesisIntakeIdentity)) {
+		return Admission{}, false
 	}
 	if !record.Active {
 		return admission, admission.Generation != 0 || record.Generation == "0"

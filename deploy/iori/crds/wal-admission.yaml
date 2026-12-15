@@ -36,6 +36,14 @@ spec:
                     has(self.profile) == has(oldSelf.profile) && (!has(self.profile) || self.profile == oldSelf.profile)
                   message: The WAL admission profile is immutable.
                 - rule: >-
+                    has(self.genesisIntakeIdentity) ==
+                      (has(self.profile) && self.profile == 'kind-single-node' && self.generation != '0')
+                  message: Kind WAL admission retains the original bootstrap intake after generation zero.
+                - rule: >-
+                    !has(oldSelf.genesisIntakeIdentity) ||
+                      (has(self.genesisIntakeIdentity) && self.genesisIntakeIdentity == oldSelf.genesisIntakeIdentity)
+                  message: A published Kind WAL bootstrap intake is immutable.
+                - rule: >-
                     self.active == oldSelf.active
                     ? self == oldSelf
                     : self.active
@@ -67,6 +75,10 @@ spec:
                       message: The generation must fit an unsigned 64-bit integer.
                 active:
                   type: boolean
+                genesisIntakeIdentity:
+                  type: string
+                  maxLength: 64
+                  pattern: '^[a-f0-9]{64}$'
                 primary:
                   type: object
                   required: [nodeName, systemIdentifier, timeline, serverAddress, recovery, synchronousStandbyNames, fsync, fullPageWrites]

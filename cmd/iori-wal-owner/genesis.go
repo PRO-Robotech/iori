@@ -166,6 +166,14 @@ func (i genesisIntake) record() walgenesis.Record {
 	}
 }
 
+func (i genesisIntake) closedAdmission() kubeobserve.ClosedWALBootstrap {
+	return kubeobserve.ClosedWALBootstrap{
+		Namespace: i.Namespace, Name: i.Admission, InstallationID: i.InstallationID, UID: i.AdmissionUID,
+		Profile: walauthority.Profile(i.Profile), ResourceVersion: kubeobserve.ResourceVersion(i.AdmissionResourceVersion),
+		Generation: "0",
+	}
+}
+
 type genesisDatabases struct {
 	primary, standby, consumer *pgxpool.Config
 	serverFingerprint          [sha256.Size]byte
@@ -231,7 +239,10 @@ func (c genesisJobConfig) publish(ctx context.Context) (kubeobserve.ResourceVers
 		Timeout: genesisKubeBudget, Credentials: credentials,
 	}
 	closed, err := kubeobserve.VerifyInitialClosedWALAdmission(ctx, admission)
-	if err != nil || string(closed.ResourceVersion) != intake.AdmissionResourceVersion {
+	if err != nil || closed != intake.closedAdmission() {
+		if published, readErr := kubeobserve.VerifyPublishedKindWALGenesis(ctx, admission, intake.closedAdmission(), intake.Identity); readErr == nil {
+			return published, nil
+		}
 		return "", errors.New("WAL genesis original closed admission is unavailable")
 	}
 	databases, err := c.databases()
@@ -265,8 +276,12 @@ func (c genesisJobConfig) publish(ctx context.Context) (kubeobserve.ResourceVers
 	}
 	ctx, cancel := context.WithDeadline(ctx, plan.ExpiresAt)
 	defer cancel()
+	plan.Candidate.GenesisIntakeIdentity = intake.Identity
 	revision, err := kubeobserve.PublishInitialWALAdmission(ctx, admission, current, plan.Candidate)
 	if err != nil {
+		if published, readErr := kubeobserve.VerifyPublishedKindWALGenesis(ctx, admission, current, intake.Identity); readErr == nil {
+			return published, nil
+		}
 		return "", errors.New("WAL genesis publication is unconfirmed")
 	}
 	return revision, nil

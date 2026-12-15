@@ -11,12 +11,15 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"regexp"
 	"time"
 	"unicode/utf8"
 
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/gowebpki/jcs"
 )
+
+var publishedGenesisIntake = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
 type walGenesisResource struct {
 	APIVersion string          `json:"apiVersion"`
@@ -32,6 +35,48 @@ type walGenesisState struct {
 	admission   walauthority.Admission
 	labels      map[string]string
 	annotations map[string]string
+}
+
+// VerifyPublishedKindWALGenesis recognizes the committed Kind publication by
+// its pinned closed-record identity and the intake recorded in the same CAS.
+// It reads only the named admission and never spends or repeats the opening.
+func VerifyPublishedKindWALGenesis(ctx context.Context, cfg WALAdmissionConfig, expected ClosedWALBootstrap,
+	intakeIdentity string,
+) (ResourceVersion, error) {
+	if ctx == nil || cfg.Profile != walauthority.ProfileKindSingleNode || expected.Profile != cfg.Profile ||
+		expected.Namespace != cfg.Namespace || expected.Name != cfg.Name || expected.UID != cfg.UID ||
+		expected.InstallationID != cfg.InstallationID || expected.Active || expected.Generation != "0" ||
+		!validVersion(expected.ResourceVersion) || !publishedGenesisIntake.MatchString(intakeIdentity) {
+		return "", ErrInvalidConfig
+	}
+	reader, err := NewWALAdmissionReader(cfg)
+	if err != nil {
+		return "", err
+	}
+	defer reader.Close()
+	if address, err := netip.ParseAddr(reader.endpoint.Hostname()); err != nil || address.Zone() != "" || address.IsUnspecified() {
+		return "", ErrInvalidConfig
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, cfg.Credentials)
+	if err != nil {
+		return "", err
+	}
+	raw, _, err := readKubernetesJSON(ctx, reader.client, reader.endpoint, credential, maxWALAdmissionBytes)
+	if err != nil {
+		return "", err
+	}
+	current, err := readWALGenesisState(raw, cfg)
+	if err != nil {
+		return "", err
+	}
+	if current.generation != 2 || current.version == expected.ResourceVersion ||
+		!current.admission.Active || current.admission.Generation != 1 || current.admission.GenesisIntakeIdentity != intakeIdentity {
+		return "", ErrUnavailable
+	}
+	return current.version, nil
 }
 
 // PublishInitialWALAdmission compares and swaps the pinned, closed generation

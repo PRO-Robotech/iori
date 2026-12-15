@@ -25,6 +25,7 @@ func TestPublishInitialWALAdmission(t *testing.T) {
 	const primaryUID = "cnpg-primary"
 	const standbyUID = "cnpg-standby"
 	const slot = "_cnpg_iori_postgres_2"
+	intakeIdentity := strings.Repeat("a", 64)
 
 	for _, tc := range []struct {
 		name               string
@@ -52,6 +53,8 @@ func TestPublishInitialWALAdmission(t *testing.T) {
 		{name: "unchanged write resource version", declaredProfile: profileMarker, replyOld: newVersion, replyNew: oldVersion, wantPuts: 1, want: ErrInvalidResponse},
 		{name: "unexpected generation", declaredProfile: profileMarker, replyOld: `"generation":2`, replyNew: `"generation":3`, wantPuts: 1, want: ErrInvalidResponse},
 		{name: "unexpected channel", declaredProfile: profileMarker, replyOld: slot, replyNew: "_cnpg_other", wantPuts: 1, want: ErrInvalidResponse},
+		{name: "replaced intake identity", declaredProfile: profileMarker, replyOld: intakeIdentity,
+			replyNew: strings.Repeat("b", 64), wantPuts: 1, want: ErrInvalidResponse},
 		{name: "duplicate write annotation", declaredProfile: profileMarker, replyOld: `"helm.sh/resource-policy":"keep"`, replyNew: `"helm.sh/resource-policy":"delete","helm.sh/resource-policy":"keep"`, wantPuts: 1, want: ErrInvalidResponse},
 		{name: "changed helm ownership", declaredProfile: profileMarker, replyOld: `"meta.helm.sh/release-name":"iori"`, replyNew: `"meta.helm.sh/release-name":"other"`, wantPuts: 1, want: ErrInvalidResponse},
 	} {
@@ -101,6 +104,10 @@ func TestPublishInitialWALAdmission(t *testing.T) {
 						tc.declaredProfile != "" && !strings.Contains(string(raw), tc.declaredProfile) {
 						t.Error("replacement changed profile presence or value")
 					}
+					marker := `"genesisIntakeIdentity":"` + intakeIdentity + `"`
+					if strings.Contains(string(raw), marker) != !tc.production {
+						t.Error("replacement has the wrong genesis intake for its profile")
+					}
 					if tc.dropResponse {
 						conn, _, err := http.NewResponseController(w).Hijack()
 						if err != nil {
@@ -146,6 +153,9 @@ func TestPublishInitialWALAdmission(t *testing.T) {
 					ApplicationName: "iori-postgres-2", Channel: slot, PeerIdentity: standbyUID, Remote: tc.production,
 				},
 			}
+			if !tc.production {
+				candidate.GenesisIntakeIdentity = intakeIdentity
+			}
 			version, err := PublishInitialWALAdmission(t.Context(), scope, expected, candidate)
 			if got := gets.Load(); got != 1 || puts.Load() != tc.wantPuts {
 				t.Fatalf("issued %d GET and %d PUT requests, want 1 GET and %d PUT", got, puts.Load(), tc.wantPuts)
@@ -156,6 +166,63 @@ func TestPublishInitialWALAdmission(t *testing.T) {
 			}
 			if !errors.Is(err, tc.want) || version != wantVersion {
 				t.Fatalf("publication = %q, %v, want %q, %v", version, err, wantVersion, tc.want)
+			}
+		})
+	}
+}
+
+func TestVerifyPublishedKindWALGenesis(t *testing.T) {
+	intake := strings.Repeat("a", 64)
+	const committed = "opened-opaque"
+	const pinned = "closed-opaque"
+	active := fmt.Sprintf(`{"apiVersion":"iori.pro-robotech.io/v1alpha1","kind":"WALAdmission",
+		"metadata":{"namespace":"prt-iori","name":"iori-mvp","uid":%q,"resourceVersion":%q,"generation":2},
+		"spec":{"version":1,"installationId":"iori-mvp","profile":"kind-single-node","generation":"1","active":true,
+		"genesisIntakeIdentity":%q,
+		"primary":{"nodeName":"iori-postgres","systemIdentifier":"111","timeline":"00000001",
+		"serverAddress":"10.244.0.10","recovery":false,"synchronousStandbyNames":"FIRST 1 (\"iori-postgres-2\")",
+		"fsync":true,"fullPageWrites":true},"primaryPeerIdentity":"cnpg-primary",
+		"standby":{"applicationName":"iori-postgres-2","channel":"_cnpg_iori_postgres_2","peerIdentity":"cnpg-standby","remote":false}}}`,
+		walBootstrapUID, committed, intake)
+	for _, test := range []struct {
+		name string
+		body string
+		want error
+	}{
+		{"confirmed", active, nil},
+		{"different intake", strings.Replace(active, intake, strings.Repeat("b", 64), 1), ErrUnavailable},
+		{"missing intake", strings.Replace(active, `"genesisIntakeIdentity":"`+intake+`",`, "", 1), ErrUnavailable},
+		{"unchanged revision", strings.Replace(active, committed, pinned, 1), ErrUnavailable},
+		{"later generation", strings.Replace(active, `"generation":2`, `"generation":3`, 1), ErrUnavailable},
+		{"replacement UID", strings.Replace(active, walBootstrapUID, "66215ba7-6e1b-4e8f-82b6-a032bd00935c", 1), ErrInvalidResponse},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var reads atomic.Int32
+			_, transport := testReader(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer test-reader" {
+					t.Errorf("unexpected request: %s", r.Method)
+					http.Error(w, "unexpected request", http.StatusBadRequest)
+					return
+				}
+				reads.Add(1)
+				writeJSON(w, test.body)
+			}, nil)
+			scope := WALAdmissionConfig{
+				Origin: transport.Origin, RootCAs: transport.RootCAs, Credentials: transport.Credentials, Timeout: transport.Timeout,
+				Namespace: "prt-iori", Name: "iori-mvp", InstallationID: "iori-mvp", UID: walBootstrapUID,
+				Profile: walauthority.ProfileKindSingleNode,
+			}
+			expected := ClosedWALBootstrap{
+				Namespace: scope.Namespace, Name: scope.Name, InstallationID: scope.InstallationID, UID: scope.UID,
+				Profile: scope.Profile, ResourceVersion: pinned, Generation: "0",
+			}
+			version, err := VerifyPublishedKindWALGenesis(t.Context(), scope, expected, intake)
+			wantVersion := ResourceVersion(committed)
+			if test.want != nil {
+				wantVersion = ""
+			}
+			if !errors.Is(err, test.want) || version != wantVersion || reads.Load() != 1 {
+				t.Fatalf("read-back = %q, %v, %d requests; want %q, %v, one GET", version, err, reads.Load(), wantVersion, test.want)
 			}
 		})
 	}

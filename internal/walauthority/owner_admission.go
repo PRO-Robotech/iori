@@ -29,14 +29,15 @@ type StandbyAdmission struct {
 // changing a primary, peer, WAL line or designated stream require a higher
 // generation published by the quorum after the required fencing and WAL checks.
 type Admission struct {
-	InstallationID      string
-	Profile             Profile
-	Revision            uint64
-	Generation          uint64
-	Active              bool
-	Primary             store.Primary
-	PrimaryPeerIdentity PeerIdentity
-	Standby             StandbyAdmission
+	InstallationID        string
+	Profile               Profile
+	Revision              uint64
+	Generation            uint64
+	Active                bool
+	Primary               store.Primary
+	PrimaryPeerIdentity   PeerIdentity
+	Standby               StandbyAdmission
+	GenesisIntakeIdentity string
 }
 
 // AdmissionReader performs a fresh linearizable read of the installation's
