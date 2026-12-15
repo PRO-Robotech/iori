@@ -12,8 +12,9 @@ import (
 
 // MaintenanceConfig describes the separately authenticated administration listener.
 type MaintenanceConfig struct {
-	Listen   ControllerListener        `json:"listen"`
-	Bindings []maintenancehttp.Binding `json:"bindings"`
+	Listen    ControllerListener        `json:"listen"`
+	Bindings  []maintenancehttp.Binding `json:"bindings"`
+	PodAccess bool                      `json:"podAccess,omitempty"`
 }
 
 func (c MaintenanceConfig) load() (*apiruntime.MaintenanceConfig, error) {

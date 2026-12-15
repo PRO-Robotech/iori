@@ -68,8 +68,8 @@ COMPONENTS = {
     38: V32_COMPONENTS,
     39: V32_COMPONENTS,
     40: V32_COMPONENTS,
+    41: V32_COMPONENTS | {"iori-admin"},
 }
-NATIVE_COMPONENTS = {"iori", "iori-admin", "iori-launch", "iori-runtime-guard"}
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",
     "buildKeyFile", "releaseKeyFile", "signatureLog",
@@ -226,7 +226,7 @@ def prepare_index(args, policy, build_key, cosign_flags, stage):
         "checksumsSha256": hashlib.sha256(checksums).hexdigest(), "components": {},
     }
     for name, component in sorted(components.items()):
-        subject = component["sha256"] if name in NATIVE_COMPONENTS else component["digest"].removeprefix("sha256:")
+        subject = component["digest"].removeprefix("sha256:") if "digest" in component else component["sha256"]
         raw_sbom = read_regular(args.evidence / "sbom" / (name + ".spdx.json"), 8 << 20)
         raw_bundle = read_regular(args.evidence / "provenance" / (name + ".sigstore.json"), 2 << 20)
         envelope = bundle_content(raw_bundle, name, "dsseEnvelope")

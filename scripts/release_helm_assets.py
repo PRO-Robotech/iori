@@ -7,6 +7,7 @@ PREREQUISITES = HELM_SITE_DIRECTORIES[1]
 V37_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.4.tgz"
 V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
+V41_HELM_ADDITIONS = ("deploy/iori/templates/admin.yaml",)
 
 V40_HELM_ADDITIONS = (
     "deploy/iori/templates/_portal-enrollment.tpl",
@@ -174,4 +175,6 @@ def helm_assets_for_version(version):
     assets = tuple(archive if asset == V37_KANAME_INSTALLATION else asset for asset in assets)
     if version >= 38:
         assets += V38_HELM_ASSETS
+    if version >= 41:
+        assets += V41_HELM_ADDITIONS
     return assets

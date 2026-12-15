@@ -30,6 +30,7 @@ V37_KANAME_INSTALLATION = HELM_INVENTORY["V37_KANAME_INSTALLATION"]
 V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V40_HELM_ADDITIONS = HELM_INVENTORY["V40_HELM_ADDITIONS"]
+V41_HELM_ADDITIONS = HELM_INVENTORY["V41_HELM_ADDITIONS"]
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -205,6 +206,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.metadata["components"][name] = component
 
     def downgrade_to_v38(self):
+        if self.metadata["version"] == 41:
+            self.remove_component(ADMIN)
+            for asset in V41_HELM_ADDITIONS:
+                del self.metadata["siteAssets"][asset]
+                (self.bundle / asset).unlink()
+            self.metadata["version"] = 40
         if self.metadata["version"] == 40:
             for asset in (*V40_HELM_ADDITIONS, V40_KANAME_INSTALLATION):
                 del self.metadata["siteAssets"][asset]
@@ -1150,8 +1157,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
-    def test_v40_requires_the_pinned_kaname_chart_and_descriptor(self):
-        self.assertEqual(self.metadata["version"], 40)
+    def test_v41_requires_the_pinned_kaname_chart_and_descriptor(self):
+        self.assertEqual(self.metadata["version"], 41)
         self.assertIn(V40_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertNotIn(V39_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertFalse(set(LEGACY_HELM_INSTALLATION_ASSETS) & self.metadata["siteAssets"].keys())
@@ -1174,6 +1181,22 @@ class ReleaseComponentsTest(unittest.TestCase):
         del self.metadata["contracts"]["kanameRegistration"]
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v41_binds_the_admin_image_to_the_native_cli(self):
+        entry = self.metadata["components"][ADMIN]
+        layout = self.bundle / entry["path"]
+        blobs = layout / "blobs" / "sha256"
+        manifest = json.loads((blobs / entry["digest"].split(":")[1]).read_bytes())
+        config = json.loads((blobs / manifest["config"]["digest"].split(":")[1]).read_bytes())
+        self.assertEqual(config["config"]["Entrypoint"], ["/iori", "admin", "pod"])
+        self.assertEqual(config["config"]["User"], "65532:65532")
+        self.assertEqual(self.verify().returncode, 0)
+        (self.bundle / "bin" / "iori").write_text("another native executable\n", encoding="ascii")
+        self.metadata["components"]["iori"]["sha256"] = hashlib.sha256(
+            (self.bundle / "bin" / "iori").read_bytes(),
+        ).hexdigest()
+        self.update_bundle()
+        self.assertIn("admin image executable does not match native iori CLI", self.verify().stderr)
 
     def test_v30_uses_one_adapter_digest_and_separate_mode_material(self):
         self.downgrade_to_v30()
@@ -1853,7 +1876,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (41, "40", 40.0, True):
+        for version in (42, "41", 41.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()

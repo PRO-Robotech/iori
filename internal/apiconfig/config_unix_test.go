@@ -167,6 +167,12 @@ func TestKubernetesAPIProfile(t *testing.T) {
 		{name: "network maintenance port", edit: func(c *Config) {
 			c.Maintenance = &MaintenanceConfig{Listen: ControllerListener{Address: "0.0.0.0:10443"}}
 		}, want: "maintenance must listen on 127.0.0.1:10443"},
+		{name: "maintenance bound for the admin Pod", edit: func(c *Config) {
+			c.Maintenance = &MaintenanceConfig{Listen: ControllerListener{Address: ":10443"}, PodAccess: true}
+		}},
+		{name: "admin Pod cannot use a different port", edit: func(c *Config) {
+			c.Maintenance = &MaintenanceConfig{Listen: ControllerListener{Address: ":9443"}, PodAccess: true}
+		}, want: "maintenance for the admin Pod must listen on port 10443"},
 		{name: "shutdown exceeds Pod budget", edit: func(c *Config) {
 			c.ShutdownTimeout = Duration(26 * time.Second)
 		}, want: "shutdownTimeout must be at most 25s"},

@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,6 +28,8 @@ const (
   iori admin vault-intent close --env ID --intent ID --reason CODE --ticket ID --idempotency-key KEY
     --api-url HTTPS_ORIGIN --peer-uri SPIFFE_URI --ca-file PATH
     --client-cert-file PATH --client-key-file PATH --token-file PATH
+  iori admin vault-intent close --env ID --intent ID --reason CODE --ticket ID --idempotency-key KEY
+    --api-url HTTPS_ORIGIN --peer-uri SPIFFE_URI --credentials-stdin
   iori admin database-qualification install --config PATH --evidence PATH
 
 Reasons: initiator_unavailable, outcome_unverifiable, incident_stop.`
@@ -42,9 +45,15 @@ Reasons: initiator_unavailable, outcome_unverifiable, incident_stop.`
 type vaultIntentCloseOptions struct {
 	input                                              ioriclient.VaultIntentCloseInput
 	origin, peer, caFile, certFile, keyFile, tokenFile string
+	credentialsStdin                                   bool
 }
 
-func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+func runAdmin(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 1 && args[0] == "pod" {
+		// Keep the exec target available without opening a listener or loading credentials.
+		<-ctx.Done()
+		return 0
+	}
 	if len(args) != 0 && args[0] == "database-qualification" {
 		return runDatabaseQualification(ctx, args[1:], stdout, stderr)
 	}
@@ -62,18 +71,19 @@ func runAdmin(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	client, err := opts.client()
+	material, err := opts.readCredentials(stdin)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 3
+	}
+	defer clear(material.PrivateKey)
+	defer clear(material.Token)
+	client, err := opts.client(material)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
-	secret, err := trustedfile.Read(opts.tokenFile, ioriclient.MaxOriginalBearerBytes+2, true)
-	if err != nil {
-		fmt.Fprintln(stderr, "cannot read the protected Iori operator token file")
-		return 3
-	}
-	defer clear(secret)
-	token := secret
+	token := material.Token
 	if trimmed, ok := bytes.CutSuffix(token, []byte("\n")); ok {
 		token = bytes.TrimSuffix(trimmed, []byte("\r"))
 	}
@@ -140,34 +150,79 @@ func parseVaultIntentCloseOptions(args []string) (vaultIntentCloseOptions, error
 	flags.StringVar(&opts.certFile, "client-cert-file", "", "maintenance client certificate chain")
 	flags.StringVar(&opts.keyFile, "client-key-file", "", "protected client private key")
 	flags.StringVar(&opts.tokenFile, "token-file", "", "protected original operator bearer")
+	flags.BoolVar(&opts.credentialsStdin, "credentials-stdin", false, "read one JSON object containing base64-encoded CA, client certificate, key and operator token")
 	if err := flags.Parse(args[2:]); errors.Is(err, flag.ErrHelp) {
 		return opts, err
-	} else if err != nil || flags.NArg() != 0 || opts.origin == "" || opts.peer == "" ||
-		opts.caFile == "" || opts.certFile == "" || opts.keyFile == "" || opts.tokenFile == "" {
+	} else if err != nil || flags.NArg() != 0 || opts.origin == "" || opts.peer == "" {
 		return opts, errors.New("invalid iori admin arguments. See iori admin --help.")
+	}
+	for _, path := range []string{opts.caFile, opts.certFile, opts.keyFile, opts.tokenFile} {
+		if opts.credentialsStdin == (path != "") {
+			return opts, errors.New("choose protected files or --credentials-stdin for operator credentials")
+		}
 	}
 	return opts, nil
 }
 
-func (opts vaultIntentCloseOptions) client() (*ownerhttp.Client, error) {
-	ca, err := trustedfile.Read(opts.caFile, maxCertFileSize, false)
-	if err != nil {
-		return nil, errors.New("cannot read the trusted Iori maintenance CA file")
+type adminCredentials struct {
+	CA          []byte `json:"ca"`
+	Certificate []byte `json:"certificate"`
+	PrivateKey  []byte `json:"privateKey"`
+	Token       []byte `json:"token"`
+}
+
+func (opts vaultIntentCloseOptions) readCredentials(stdin io.Reader) (adminCredentials, error) {
+	var material adminCredentials
+	if opts.credentialsStdin {
+		const limit = 1 << 20
+		raw, err := io.ReadAll(io.LimitReader(stdin, limit+1))
+		defer clear(raw)
+		if err != nil || len(raw) > limit {
+			return adminCredentials{}, errors.New("cannot read Iori operator credentials from stdin")
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		var extra json.RawMessage
+		if decoder.Decode(&material) != nil || decoder.Decode(&extra) != io.EOF ||
+			len(material.CA) == 0 || len(material.CA) > maxCertFileSize ||
+			len(material.Certificate) == 0 || len(material.Certificate) > maxCertFileSize ||
+			len(material.PrivateKey) == 0 || len(material.PrivateKey) > maxKeyFileSize ||
+			len(material.Token) == 0 || len(material.Token) > ioriclient.MaxOriginalBearerBytes+2 {
+			clear(material.PrivateKey)
+			clear(material.Token)
+			clear(extra)
+			return adminCredentials{}, errors.New("invalid Iori operator credentials on stdin")
+		}
+		return material, nil
 	}
+	for _, file := range []struct {
+		path, label string
+		limit       int
+		private     bool
+		data        *[]byte
+	}{
+		{opts.caFile, "Iori maintenance CA", maxCertFileSize, false, &material.CA},
+		{opts.certFile, "Iori maintenance certificate", maxCertFileSize, false, &material.Certificate},
+		{opts.keyFile, "Iori maintenance key", maxKeyFileSize, true, &material.PrivateKey},
+		{opts.tokenFile, "Iori operator token", ioriclient.MaxOriginalBearerBytes + 2, true, &material.Token},
+	} {
+		data, err := trustedfile.Read(file.path, file.limit, file.private)
+		if err != nil {
+			clear(material.PrivateKey)
+			clear(material.Token)
+			return adminCredentials{}, fmt.Errorf("cannot read the protected %s file", file.label)
+		}
+		*file.data = data
+	}
+	return material, nil
+}
+
+func (opts vaultIntentCloseOptions) client(material adminCredentials) (*ownerhttp.Client, error) {
 	roots := x509.NewCertPool()
-	if !roots.AppendCertsFromPEM(ca) {
+	if !roots.AppendCertsFromPEM(material.CA) {
 		return nil, errors.New("invalid Iori maintenance CA bundle")
 	}
-	cert, err := trustedfile.Read(opts.certFile, maxCertFileSize, false)
-	if err != nil {
-		return nil, errors.New("cannot read the trusted Iori maintenance certificate file")
-	}
-	key, err := trustedfile.Read(opts.keyFile, maxKeyFileSize, true)
-	if err != nil {
-		return nil, errors.New("cannot read the protected Iori maintenance key file")
-	}
-	defer clear(key)
-	pair, err := tls.X509KeyPair(cert, key)
+	pair, err := tls.X509KeyPair(material.Certificate, material.PrivateKey)
 	if err != nil {
 		return nil, errors.New("invalid Iori maintenance TLS key pair")
 	}

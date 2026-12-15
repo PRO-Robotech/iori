@@ -29,8 +29,17 @@
   {{- end }}
   {{- $_ := set $files $name $encoded }}
 {{- end }}
-{{- if or $publicationImage .Values.vaultRoute.portalEnrollment }}
+{{- if or $publicationImage .Values.vaultRoute.portalEnrollment .Values.admin.enabled }}
   {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
+  {{- if .Values.admin.enabled }}
+    {{- $maintenance := get $config "maintenance" | default dict }}
+    {{- $listen := get $maintenance "listen" | default dict }}
+    {{- if or (ne (get $listen "address") "127.0.0.1:10443") (hasKey $maintenance "podAccess") (not (get $maintenance "bindings")) }}
+      {{- fail "admin requires the separate loopback maintenance profile and operator bindings in api.materialFiles.config.json" }}
+    {{- end }}
+    {{- $_ := set $listen "address" ":10443" }}
+    {{- $_ := set $maintenance "podAccess" true }}
+  {{- end }}
   {{- if $publicationImage }}
     {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
     {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" }}

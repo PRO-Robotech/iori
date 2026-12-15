@@ -1,0 +1,134 @@
+{{- define "iori.adminLabels" -}}
+{{- dict "app.kubernetes.io/name" "iori-admin" "app.kubernetes.io/instance" "iori-admin" | toJson -}}
+{{- end -}}
+
+{{- $admin := .Values.admin -}}
+{{- if not (kindIs "bool" $admin.enabled) -}}
+  {{- fail "admin.enabled must be a boolean" -}}
+{{- end -}}
+{{- if $admin.enabled -}}
+{{- if or (ne .Release.Namespace "prt-iori") (not .Values.api.enabled) (not (get .Values.api.materialFiles "config.json")) -}}
+  {{- fail "install iori-admin in prt-iori with the same release as the API and its Helm-owned configuration" -}}
+{{- end -}}
+{{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $admin.image)
+                 (regexMatch `^[a-f0-9]{40}$` $admin.sourceRevision)
+                 (eq $admin.sourceRevision .Values.api.sourceRevision)) -}}
+  {{- fail "admin requires a digest-pinned image and its exact source revision" -}}
+{{- end -}}
+{{- if not (and (regexMatch `^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,127}$` $admin.operatorGroup)
+                 (not (hasPrefix "system:" $admin.operatorGroup))) -}}
+  {{- fail "admin.operatorGroup must name an explicit Kubernetes operator group outside system groups" -}}
+{{- end -}}
+{{- $labels := include "iori.adminLabels" . | fromJson -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: iori-admin
+  namespace: prt-iori
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: iori-admin
+  namespace: prt-iori
+spec:
+  clusterIP: None
+  selector: {{ $labels | toYaml | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: iori-admin
+  namespace: prt-iori
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  serviceName: iori-admin
+  replicas: 1
+  selector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $admin.sourceRevision | quote }}
+    spec:
+      serviceAccountName: iori-admin
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 5
+      nodeSelector:
+        kubernetes.io/os: linux
+        kubernetes.io/arch: amd64
+      {{- with $admin.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: iori-admin
+          image: {{ $admin.image | quote }}
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-admin
+  namespace: prt-iori
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-api
+              app.kubernetes.io/instance: iori-api
+      ports:
+        - {port: 10443, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: iori-admin-exec
+  namespace: prt-iori
+rules:
+  - apiGroups: [""]
+    resources: [pods]
+    resourceNames: [iori-admin-0]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [pods/exec]
+    resourceNames: [iori-admin-0]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: iori-admin-exec
+  namespace: prt-iori
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-admin-exec}
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: {{ $admin.operatorGroup | quote }}
+{{- end }}

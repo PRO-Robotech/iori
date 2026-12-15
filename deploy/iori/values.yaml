@@ -68,6 +68,13 @@ api:
       cpu: "1"
       memory: 512Mi
 
+admin:
+  enabled: false
+  image: ""
+  sourceRevision: ""
+  imagePullSecrets: []
+  operatorGroup: ""
+
 routeReference:
   enabled: false
 

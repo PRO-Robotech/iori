@@ -107,6 +107,48 @@ func TestCloseSendsOriginalCredentialAndReturnsTypedReceipt(t *testing.T) {
 	}
 }
 
+func TestAdminStreamsCredentialsForOneCommand(t *testing.T) {
+	receipt := closeReceipt(t, testEnv)
+	var calls atomic.Int32
+	args := closeCommand(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || r.Header.Get("Authorization") != "Bearer "+testToken {
+			t.Error("maintenance call did not preserve the operator identity")
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(receipt)
+	})[1:]
+	fileOptions, err := parseVaultIntentCloseOptions(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	material, err := fileOptions.readCredentials(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err := json.Marshal(material)
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamArgs := append(slices.Clone(args[:len(args)-8]), "--credentials-stdin")
+	var stderr bytes.Buffer
+	if code := runAdmin(t.Context(), streamArgs, bytes.NewReader(blob), io.Discard, &stderr); code != 0 {
+		t.Fatalf("stdin credentials failed with code %d: %s", code, &stderr)
+	}
+	for _, data := range [][]byte{append(slices.Clone(blob), []byte(` {}`)...), bytes.Repeat([]byte{'x'}, 1<<20+1)} {
+		stderr.Reset()
+		if code := runAdmin(t.Context(), streamArgs, bytes.NewReader(data), io.Discard, &stderr); code != 3 {
+			t.Fatalf("invalid credential stream returned %d: %s", code, &stderr)
+		}
+	}
+	if code := runAdmin(t.Context(), append(slices.Clone(args), "--credentials-stdin"), bytes.NewReader(blob), io.Discard, io.Discard); code != 2 {
+		t.Fatalf("mixed credential sources returned %d", code)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected only one authenticated request, got %d", calls.Load())
+	}
+}
+
 func TestCloseRejectsUnpinnedPeerAndUnprotectedInputs(t *testing.T) {
 	args := closeCommand(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTPS request") })
 	tokenFile := args[slices.Index(args, "--token-file")+1]

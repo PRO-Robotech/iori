@@ -92,7 +92,7 @@ func main() {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == "admin" {
-		return runAdmin(ctx, args[1:], stdout, stderr)
+		return runAdmin(ctx, args[1:], os.Stdin, stdout, stderr)
 	}
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {

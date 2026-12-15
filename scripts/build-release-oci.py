@@ -15,7 +15,7 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-RELEASE_VERSION = 40
+RELEASE_VERSION = 41
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -35,6 +35,7 @@ ADAPTER = "iori-adapter"
 VAULT_PROJECTION_OWNER = "iori-vault-projection-owner"
 WORKLOAD_PROFILE_OWNER = "iori-workload-profile-owner"
 CONTROLLER = "iori-controller"
+ADMIN = "iori-admin"
 IMAGE_COMPONENTS = (
     "iori-portal", "iori-wal-owner", "iori-vault-role-owner", "iori-workload-readback",
     "iori-workload-plan-owner", "iori-workload-effect-owner", "iori-job-effect-owner",
@@ -258,6 +259,10 @@ def main():
         bundle, LAUNCH_INIT, bundle / "bin/iori-launch", revision, epoch, created, entrypoint_args=("--install",),
     )
     shutil.copyfile(bundle / "evidence/iori-launch.go-version-m.txt", bundle / f"evidence/{LAUNCH_INIT}.go-version-m.txt")
+    components[ADMIN] = write_image(
+        bundle, ADMIN, bundle / "bin/iori", revision, epoch, created, entrypoint_args=("admin", "pod"),
+    )
+    shutil.copyfile(bundle / "evidence/iori.go-version-m.txt", bundle / f"evidence/{ADMIN}.go-version-m.txt")
     for name, component in components.items():
         component["buildInfo"] = evidence(bundle, bundle / "evidence" / f"{name}.go-version-m.txt")
 

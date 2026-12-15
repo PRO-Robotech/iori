@@ -106,6 +106,7 @@ IMAGES = {
     38: V32_IMAGES,
     39: V32_IMAGES,
     40: V32_IMAGES,
+    41: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -130,6 +131,7 @@ NATIVE_COMPONENTS = {
     38: ("iori", "iori-launch", "iori-runtime-guard"),
     39: ("iori", "iori-launch", "iori-runtime-guard"),
     40: ("iori", "iori-launch", "iori-runtime-guard"),
+    41: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -260,7 +262,8 @@ def verify_image(root, name, component, revision, checksums, version):
         PLACEMENT_OWNER, RETIRED_ROUTE_OWNER, ROUTE_EFFECT_OWNER, VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER,
         VAULT_PROJECTION_OWNER, WORKLOAD_PROFILE_OWNER, KANAME_HISTORY_OWNER, CONTROLLER, ADAPTER,
     )
-    strict_image = help_command or name in (
+    admin = name == "iori-admin"
+    strict_image = admin or help_command or name in (
         LAUNCH_INIT, LAUNCH_ADMISSION, WORKLOAD_PLAN_OWNER, WORKLOAD_EFFECT_OWNER, JOB_EFFECT_OWNER,
     ) or (name == WAL_OWNER and version >= 31)
     if strict_image:
@@ -296,10 +299,12 @@ def verify_image(root, name, component, revision, checksums, version):
     require(all(config[key] == value for key, value in PLATFORM.items()), f"invalid OCI platform: {name}")
     runtime = config["config"]
     launcher_init = name == LAUNCH_INIT
-    filename = "iori-launch" if launcher_init else name
+    filename = "iori-launch" if launcher_init else "iori" if admin else name
     entrypoint = [f"/{filename}"]
     if launcher_init:
         entrypoint.append("--install")
+    if admin:
+        entrypoint += ["admin", "pod"]
     require(runtime["User"] == "65532:65532" and runtime["Entrypoint"] == entrypoint and
             runtime["Labels"]["org.opencontainers.image.revision"] == revision, f"invalid OCI runtime: {name}")
     if strict_image:
@@ -320,10 +325,13 @@ def verify_image(root, name, component, revision, checksums, version):
                 f"invalid image executable: {name}")
         if strict_image:
             require(executable.name == filename, f"invalid image executable: {name}")
-        if launcher_init:
+        if launcher_init or admin:
             with archive.extractfile(executable) as stream:
+                mismatch = "launcher image executable does not match native launcher" if launcher_init else (
+                    "admin image executable does not match native iori CLI"
+                )
                 require(hashlib.file_digest(stream, "sha256").hexdigest() == checksums[f"bin/{filename}"],
-                        "launcher image executable does not match native launcher")
+                        mismatch)
 
 
 def verify_evidence(entry, name, checksums):

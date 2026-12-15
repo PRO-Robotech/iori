@@ -170,8 +170,13 @@ func (c Config) validateKubernetesProfile() error {
 			return fmt.Errorf("Kubernetes API %s must listen on all Pod addresses on port %s", listener.name, listener.port)
 		}
 	}
-	if c.Maintenance != nil && c.Maintenance.Listen.Address != "127.0.0.1:10443" {
-		return errors.New("Kubernetes API maintenance must listen on 127.0.0.1:10443")
+	if maintenance := c.Maintenance; maintenance != nil {
+		if maintenance.PodAccess && !kubernetesPodPort(maintenance.Listen.Address, "10443") {
+			return errors.New("Kubernetes API maintenance for the admin Pod must listen on port 10443")
+		}
+		if !maintenance.PodAccess && maintenance.Listen.Address != "127.0.0.1:10443" {
+			return errors.New("Kubernetes API maintenance must listen on 127.0.0.1:10443")
+		}
 	}
 	if c.VaultProjectionAuthority != nil && !kubernetesPodPort(c.VaultProjectionAuthority.Listen.Address, "11443") {
 		return errors.New("Kubernetes API Vault projection authority must listen on all Pod addresses on port 11443")

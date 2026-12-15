@@ -56,7 +56,7 @@
   {{- fail "the runtime database connection must use its own Secret" }}
 {{- end }}
 {{- range .Values.components }}
-  {{- if and (has .kind (list "Deployment" "NetworkPolicy" "Service")) (has .metadata.name (list "iori-api" "iori-api-private" "iori-api-projection")) }}
+  {{- if and (has .kind (list "Deployment" "NetworkPolicy" "Service")) (has .metadata.name (list "iori-api" "iori-api-private" "iori-api-projection" "iori-api-maintenance")) }}
     {{- fail "native Iori API templates and prepackaged API resources cannot be enabled together" }}
   {{- end }}
 {{- end }}
@@ -65,6 +65,9 @@
 {{- $lanes := list (dict "name" "public" "service" "iori-api" "port" 8443 "servicePort" 443) (dict "name" "private" "service" "iori-api-private" "port" 9443 "servicePort" 9443) }}
 {{- if or $api.peers.projection .Values.vaultProjection.enabled }}
   {{- $lanes = append $lanes (dict "name" "projection" "service" "iori-api-projection" "port" 11443 "servicePort" 11443) }}
+{{- end }}
+{{- if .Values.admin.enabled }}
+  {{- $lanes = append $lanes (dict "name" "maintenance" "service" "iori-api-maintenance" "port" 10443 "servicePort" 10443) }}
 {{- end }}
 {{- $ingress := list }}
 {{- range $lanes }}
@@ -80,6 +83,9 @@
       {{- $labels := include "iori.vaultProjectionLabels" . | fromJson }}
       {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $labels)) }}
     {{- end }}
+  {{- end }}
+  {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
+    {{- $sources = list (dict "podSelector" (dict "matchLabels" (include "iori.adminLabels" $ | fromJson))) }}
   {{- end }}
   {{- if $sources }}
     {{- $ingress = append $ingress (dict "ports" (list (dict "port" .port "protocol" "TCP")) "from" $sources) }}

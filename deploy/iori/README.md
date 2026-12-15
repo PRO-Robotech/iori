@@ -180,6 +180,27 @@ Job запускает режим `iori-adapter openbao-binding-enrollment --con
 
 `drain` закрывает выдачу для поколения и возвращает время окончания последнего подтверждения. После подтверждённой WAL остановки установочный процесс перед завершением `retire` выдерживает полное окно действия подписанных подтверждений по монотонным часам. Успешный `retire` разрешает удаление нативной привязки. Для нового поколения используйте новые имена роли и ACL.
 
+## Админский Pod
+
+Включите `admin.enabled=true` в Helm-релизе API в `prt-iori`. Укажите `admin.image` по digest компонента `iori-admin`, его `admin.sourceRevision` и точную Kubernetes-группу операторов в `admin.operatorGroup`. В `api.materialFiles.config.json` передайте штатный TLS-профиль `maintenance` с адресом `127.0.0.1:10443`, сертификатом с SAN `iori-api-maintenance.prt-iori.svc.cluster.local` и привязками операторов к их субъектам и OAuth-клиентам Kaname. Чарт открывает внутренний Service на `10443` и допускает к нему Pod `iori-admin-0`. RBAC группы ограничивает `pods/exec` этим именем.
+
+Оператор передаёт личный токен и материалы mTLS одной команде через stdin. JSON содержит поля `ca`, `certificate`, `privateKey` и `token` со значениями в base64. Материалы остаются в памяти команды. Для диагностики синтаксиса из уже установленного Pod выполните:
+
+```bash
+kubectl -n prt-iori exec iori-admin-0 -- /iori admin --help
+```
+
+Для закрытия намерения передайте защищённый локальный JSON в stdin следующей команды:
+
+```bash
+kubectl -n prt-iori exec -i iori-admin-0 -- /iori admin vault-intent close \
+  --env "$ENV_ID" --intent "$INTENT_ID" --reason incident_stop --ticket "$TICKET_ID" \
+  --idempotency-key "$RETRY_KEY" --api-url https://iori-api-maintenance.prt-iori.svc.cluster.local:10443 \
+  --peer-uri "$MAINTENANCE_SPIFFE_URI" --credentials-stdin < "$OPERATOR_CREDENTIALS_JSON"
+```
+
+Повтор использует тот же ключ и те же поля исходного запроса. Разрешение Kaname и запись аудита относятся к исходному оператору. [Контракт закрытия намерения](../../docs/deployment/platform.md#закрыть-зависшее-намерение-vault) · [RBAC для именованного Pod](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
+
 ## Контроллер назначений
 
 Релиз запускает `iori-controller reconcile` с отдельным ключом OAuth и mTLS. В `assignmentController` укажите закреплённый образ и его исходную ревизию, а в `enrollmentRelease` и `enrollmentSecret` передайте имена подготовительного Helm-релиза и начального Secret. Init-контейнер рабочей реплики выпускает ключ и проверяет проекцию неизменяемой квитанции. При перезапуске он проверяет тот же Secret и использует выпущенное удостоверение. Для входа контроллера в API включите его селектор в `api.peers.private`.
