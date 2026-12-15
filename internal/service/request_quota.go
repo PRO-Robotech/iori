@@ -13,8 +13,9 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
-// RequestQuota spends one unit for an authorized subject and canonical
-// project. Zero means admitted. A positive delay means exhausted, and an
+// RequestQuota spends one unit for an authorized subject and canonical scope.
+// Private Project discovery uses the authenticated controller's Account bucket.
+// Zero means admitted. A positive delay means exhausted, and an
 // error means the decision cannot be confirmed.
 type RequestQuota func(ctx context.Context, subject string, address store.Address, mutation bool) (time.Duration, error)
 
@@ -32,8 +33,10 @@ func (s *Service) chargeRequest(ctx context.Context, caller attempt, address sto
 		return nil
 	}
 	principal, id, _ := strings.Cut(caller.actor.SubjectID, ":")
+	accountDiscovery := !mutation && address.ProjectID == "" && principal == "service_account" &&
+		caller.surface == privateControllerAudience && caller.actor.AccountID == address.AccountID
 	if (principal != "user" && principal != "service_account") || !kanameIDPattern.MatchString(id) ||
-		!kanameIDPattern.MatchString(address.AccountID) || !kanameIDPattern.MatchString(address.ProjectID) {
+		!kanameIDPattern.MatchString(address.AccountID) || (!accountDiscovery && !kanameIDPattern.MatchString(address.ProjectID)) {
 		return apierror.Dependency()
 	}
 	delay, err := s.requestQuota(ctx, caller.actor.SubjectID,

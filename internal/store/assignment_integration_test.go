@@ -229,8 +229,14 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 				t.Fatalf("projects for %s/%s after %q: got %v (%v), want %v", tc.account, tc.subject, tc.after, got, err, tc.want)
 			}
 		}
+		accountScope := Address{AccountID: project.AccountID}
+		if delay, err := repo.SpendRequestQuota(t.Context(), "service_account:controller-a", accountScope, false, true); err != nil || delay != 0 {
+			t.Fatalf("charge controller account scope: %v (%v)", delay, err)
+		}
+		_, err := repo.SpendRequestQuota(t.Context(), "user:operator-a", accountScope, false, false)
+		assertReservationSQLState(t, err, "23514")
 		assertReservationCount(t, runtime, 0, `SELECT count(*) FROM iori.controller_assigned_projects('controller-a', '', 10)`)
-		_, err := runtime.Exec(t.Context(), `SELECT project_id FROM iori.controller_target_counts`)
+		_, err = runtime.Exec(t.Context(), `SELECT project_id FROM iori.controller_target_counts`)
 		assertReservationSQLState(t, err, "42501")
 	})
 

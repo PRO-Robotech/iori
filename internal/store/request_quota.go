@@ -12,8 +12,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-// SpendRequestQuota charges the authenticated subject's canonical account and
-// project in its own WAL-confirmed transaction. A positive duration is a
+// SpendRequestQuota charges the authenticated subject's canonical scope in its
+// own WAL-confirmed transaction. A controller discovery read uses its Account. A positive duration is a
 // confirmed rate denial. An error makes the decision unavailable, even if the
 // charge has already committed.
 func (s *Store) SpendRequestQuota(ctx context.Context, subject string, address Address, mutation, controller bool) (time.Duration, error) {

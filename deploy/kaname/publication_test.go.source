@@ -328,6 +328,8 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 			switch name {
 			case "ApplicationService/Get", "EnvironmentService/List", "EnvironmentService/Create":
 				want = "iori_application"
+			case "InternalControllerService/ListAssignedProjects":
+				want = "project"
 			}
 			if row.Target != want {
 				t.Errorf("%s target = %q, want %q", row.RPC, row.Target, want)

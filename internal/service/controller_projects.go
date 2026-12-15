@@ -51,6 +51,9 @@ func (c *Controller) ListAssignedProjects(ctx context.Context, request *ioriv1.L
 		}
 		after = position.ID
 	}
+	if err := s.chargeRequest(ctx, caller, scope.Parent, false); err != nil {
+		return nil, err
+	}
 	projects, err := s.assignedProjectCandidates(ctx, account, subject, after, page.size+1)
 	if err != nil {
 		return nil, err
