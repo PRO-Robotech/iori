@@ -48,6 +48,8 @@ type vaultIntentCloseOptions struct {
 	credentialsStdin                                   bool
 }
 
+var errOperatorTokenRead = errors.New("cannot read the protected Iori operator token file")
+
 func runAdmin(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 1 && args[0] == "pod" {
 		// Keep the exec target available without opening a listener or loading credentials.
@@ -74,7 +76,10 @@ func runAdmin(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 	material, err := opts.readCredentials(stdin)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 3
+		if opts.credentialsStdin || errors.Is(err, errOperatorTokenRead) {
+			return 3
+		}
+		return 2
 	}
 	defer clear(material.PrivateKey)
 	defer clear(material.Token)
@@ -204,16 +209,19 @@ func (opts vaultIntentCloseOptions) readCredentials(stdin io.Reader) (adminCrede
 		{opts.caFile, "Iori maintenance CA", maxCertFileSize, false, &material.CA},
 		{opts.certFile, "Iori maintenance certificate", maxCertFileSize, false, &material.Certificate},
 		{opts.keyFile, "Iori maintenance key", maxKeyFileSize, true, &material.PrivateKey},
-		{opts.tokenFile, "Iori operator token", ioriclient.MaxOriginalBearerBytes + 2, true, &material.Token},
 	} {
 		data, err := trustedfile.Read(file.path, file.limit, file.private)
 		if err != nil {
-			clear(material.PrivateKey)
-			clear(material.Token)
 			return adminCredentials{}, fmt.Errorf("cannot read the protected %s file", file.label)
 		}
 		*file.data = data
 	}
+	token, err := trustedfile.Read(opts.tokenFile, ioriclient.MaxOriginalBearerBytes+2, true)
+	if err != nil {
+		clear(material.PrivateKey)
+		return adminCredentials{}, errOperatorTokenRead
+	}
+	material.Token = token
 	return material, nil
 }
 
