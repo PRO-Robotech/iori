@@ -42,6 +42,7 @@ def read_json(path):
 def tls(ca_file):
     trust = ssl.create_default_context(cafile=str(ca_file))
     trust.minimum_version = ssl.TLSVersion.TLSv1_2
+    trust.verify_flags |= ssl.VERIFY_X509_STRICT
     return trust
 
 
@@ -67,8 +68,11 @@ def request(url, trust, *, payload=None, token=None):
         body = json.loads(raw)
         require(isinstance(body, dict), "Expected a JSON object")
         return response.status, body
-    except ssl.SSLCertVerificationError:
-        raise Failure("HTTPS peer certificate verification failed") from None
+    except ssl.SSLCertVerificationError as error:
+        raise Failure(
+            f"HTTPS peer certificate verification failed for {endpoint.hostname}:{endpoint.port}: "
+            f"{error.verify_message} (verify code {error.verify_code})"
+        ) from None
     except ssl.SSLError:
         raise Failure("HTTPS handshake failed") from None
     except (OSError, http.client.HTTPException):
