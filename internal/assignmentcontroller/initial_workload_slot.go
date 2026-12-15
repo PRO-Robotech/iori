@@ -194,7 +194,15 @@ func (c *Controller) confirmInitialSlot(ctx context.Context, enrollment Enrollme
 				return errTargetChanged
 			}
 			record.Dispatched = true
-			return c.journal.saveInitialSlot(path, record)
+			if err := c.journal.saveInitialSlot(path, record); err != nil {
+				return err
+			}
+			if err := c.recheck(ctx, enrollment, current); err != nil {
+				// The dispatch callback still owns the unsent request.
+				record.Dispatched = false
+				return errors.Join(err, c.journal.saveInitialSlot(path, record))
+			}
+			return nil
 		}
 		send, prepareErr := slot.Creator.Prepare(ctx, record.Intent, authorize)
 		if prepareErr != nil {

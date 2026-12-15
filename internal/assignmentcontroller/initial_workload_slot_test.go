@@ -54,10 +54,20 @@ func TestInitialWorkloadSlotWaitsForRevisionAndTheExactOwnerUID(t *testing.T) {
 }
 
 func TestInitialWorkloadSlotRechecksPendingRevisionImmediatelyBeforePOST(t *testing.T) {
-	f := newSlotControllerFixture(t, slotControllerOptions{advanceAfterVacancy: true})
-	f.poll(errTargetChanged)
-	if f.posts.Load() != 0 || f.record().Dispatched || f.ownerReads != 0 || len(f.reports) != 0 {
-		t.Fatal("stale pending revision reached the native POST or owner")
+	for _, test := range []struct {
+		name    string
+		options slotControllerOptions
+	}{
+		{name: "after checking vacancy", options: slotControllerOptions{advanceAfterVacancy: true}},
+		{name: "after persisting dispatch", options: slotControllerOptions{advanceAfterCursor: true}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newSlotControllerFixture(t, test.options)
+			f.poll(errTargetChanged)
+			if f.posts.Load() != 0 || f.record().Dispatched || f.ownerReads != 0 || len(f.reports) != 0 {
+				t.Fatal("stale pending revision reached the native POST or owner")
+			}
+		})
 	}
 }
 
@@ -90,6 +100,7 @@ func TestInitialWorkloadSlotLostReplyNeverRepeatsCreate(t *testing.T) {
 
 type slotControllerOptions struct {
 	advanceAfterVacancy bool
+	advanceAfterCursor  bool
 	advanceAfterPOST    bool
 	loseResponse        bool
 }
@@ -155,6 +166,11 @@ func (f *slotControllerFixture) setRevision(revision int64) {
 
 func (f *slotControllerFixture) GetTarget(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
 	target, err := f.fixture.GetTarget(ctx, environment)
+	if f.options.advanceAfterCursor {
+		if record, readErr := f.readRecord(); readErr == nil && record.Dispatched {
+			f.advanced.Store(true)
+		}
+	}
 	if err == nil && f.advanced.Load() {
 		target.Target.Revision = proto.Int64(2)
 		target.Current.Revision = 2
