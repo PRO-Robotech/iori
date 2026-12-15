@@ -10,6 +10,10 @@ HELM_EXECUTABLES = (
     f"{PREREQUISITES}/install.sh",
 )
 
+V38_HELM_ASSETS = (
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/templates/_subject.tpl",
+)
+
 HELM_ASSETS = (
     *HELM_EXECUTABLES,
     "deploy/iori/Chart.yaml",

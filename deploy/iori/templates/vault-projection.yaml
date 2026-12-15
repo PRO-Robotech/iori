@@ -52,6 +52,7 @@
                  (ne $public.serverSpkiSha256 (repeat 64 "0")) (kindIs "map" $public.workloads)) -}}
   {{- fail "vaultProjection cert profile readback must have version 1, its dedicated auth mount and a nonzero OpenBao SPKI pin" -}}
 {{- end -}}
+{{- $subjects := include "iori.vaultProjectionSubjects" (dict "readback" $public "installation" .Values.installationId) | fromJson -}}
 {{- $openbaoOrigin := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $apiOrigin := "https://iori-api-projection.prt-iori.svc.cluster.local:11443" -}}
 {{- $walOrigin := "https://iori-wal-owner.prt-iori.svc.cluster.local:443" -}}
@@ -68,7 +69,7 @@
     {{- fail "native vaultProjection and prepackaged projection resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
-{{- $seenEntities := dict -}}
+{{- $seenEntities := deepCopy $subjects.identityIDs -}}
 {{- $seenCertificates := dict -}}
 {{- $seenKeys := dict -}}
 {{- range $mode := list "proof" "reconcile" -}}
@@ -90,6 +91,22 @@
 {{- if or (hasKey $vault "metadataTokenFile") (hasKey $vault "profileReadTokenFile") (hasKey $vault "openBaoCertificateAuth") -}}
   {{- fail "vaultProjection reads certificate authentication from the installed OpenBao profile and forbids static token files" -}}
 {{- end -}}
+{{- $jwt := $vault.openBao -}}
+{{- if not (and (eq (default "" $vault.namespace) "") (eq $jwt.authMount "iori-kind") (eq $jwt.role "kaname")
+                 (kindIs "string" $jwt.revisionDigest) (regexMatch `^sha256:[a-f0-9]{64}$` $jwt.revisionDigest)
+                 (eq $vault.profileDigest $public.profileDigest)) -}}
+  {{- fail "vaultProjection configuration must match the registered OpenBao JWT role and profile digest" -}}
+{{- end -}}
+{{- /* Match internal/vaultkv.OpenBaoProfileDigest for the root namespace. */ -}}
+{{- $profileDigest := printf "sha256:%s" (printf "iori-openbao-profile-v1\x00%s\x00\x00%s\x00%s\x00%s" $vault.origin $jwt.authMount $jwt.role $jwt.revisionDigest | sha256sum) -}}
+{{- if ne $profileDigest $public.profileDigest -}}
+  {{- fail "vaultProjection OpenBao revision does not produce the registered profile digest" -}}
+{{- end -}}
+{{- if or (hasKey $vault "subjectEntityIds") (hasKey $jwt "mountAccessor") -}}
+  {{- fail "vaultProjection obtains subject entity IDs and the JWT accessor from the verified OpenBao profile" -}}
+{{- end -}}
+{{- $_ := set $vault "subjectEntityIds" $subjects.entities -}}
+{{- $_ := set $jwt "mountAccessor" $public.jwtMountAccessor -}}
 {{- $authority := dig "candidateAuthority" "origin" "" $config -}}
 {{- if eq $mode "proof" -}}
   {{- if not (and (kindIs "map" $config.proof) $config.proof (not $config.catalogFile)
@@ -149,6 +166,19 @@
 {{- else -}}
   {{- if not (hasKey $files "catalog.json") -}}
     {{- fail "vaultProjection.reconcile.materialFiles requires catalog.json" -}}
+  {{- end -}}
+  {{- $catalog := mustFromJson (get $files "catalog.json") -}}
+  {{- if not (and (kindIs "map" $catalog) (eq (toString $catalog.version) "1") (kindIs "slice" $catalog.subjects)
+                   (eq (len $catalog.subjects) (len $subjects.entities))) -}}
+    {{- fail "vaultProjection reconcile catalog must cover the exact registered subject inventory" -}}
+  {{- end -}}
+  {{- $catalogSubjects := dict -}}
+  {{- range $subject := $catalog.subjects -}}
+    {{- if not (and (kindIs "map" $subject) (kindIs "string" $subject.subjectId) (hasKey $subjects.entities $subject.subjectId)
+                   (not (hasKey $catalogSubjects $subject.subjectId)) (kindIs "slice" $subject.candidates)) -}}
+      {{- fail "vaultProjection reconcile catalog requires unique registered subjects and explicit candidates" -}}
+    {{- end -}}
+    {{- $_ := set $catalogSubjects $subject.subjectId true -}}
   {{- end -}}
   {{- $_ := set $config "catalogFile" (printf "%s/catalog.json" $mount) -}}
 {{- end -}}

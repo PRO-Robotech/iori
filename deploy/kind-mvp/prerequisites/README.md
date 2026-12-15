@@ -19,12 +19,15 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 Используйте Helm 4.2.4, kubeconfig нового Kind и его StorageClass `standard`. `install.sh fetch` загружает и проверяет закреплённые архивы до установки, `install.sh verify` проверяет готовый кэш. Эти команды не обращаются к Kubernetes. Для установки задайте `prereq` как абсолютный путь к этому каталогу и `cache` как абсолютный путь к проверенному кэшу.
 
+В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата и точные исходные `sub` субъектов Kaname выбранной области приёмки. OpenBao создаёт UUID привязок при первом запуске на новом PVC. Установочная проверка публикует их после настройки JWT-роли. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
+
 ```bash
 helm install cnpg "$cache/cloudnative-pg-0.30.0.tgz" -n prt-cnpg --create-namespace --wait -f "$prereq/cloudnative-pg.yaml"
 
 helm install openbao-materials "$prereq/helm/provider-materials" -n prt-openbao --create-namespace --wait --set profile=openbao
 helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" -n prt-openbao --create-namespace --wait --set phase=prepare --set-file kanameCaPem="$KANAME_CA"
-helm install openbao-d5-bootstrap "$prereq/helm/openbao-d5-bootstrap" -n prt-openbao --create-namespace --wait
+helm install openbao-d5-bootstrap "$prereq/helm/openbao-d5-bootstrap" -n prt-openbao --create-namespace --wait \
+  -f "$PROJECTION_CERT_VALUES"
 helm install openbao "$cache/openbao-0.30.8.tgz" -n prt-openbao --create-namespace --wait \
   -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" \
   -f "$prereq/helm/openbao-d5-bootstrap/openbao-values.yaml"
@@ -67,6 +70,7 @@ helm install iori-wal-record "$prereq/../../iori" -n prt-iori --create-namespace
 
 helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
   -f "$prereq/iori-postgres.yaml" \
+  --set databaseOrder.bootstrap=true \
   --set-file "postgresql.walObservationSQL=$prereq/../../postgresql/wal-observation-functions.sql" \
   --set-file "postgresql.walGenesisSQL=$prereq/../../postgresql/wal-genesis.sql" \
   --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql" \
@@ -112,6 +116,11 @@ helm install iori-vault-portal-enrollment "$prereq/helm/kaname-portal-enrollment
 
 helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure
+
+helm install openbao-projection-verify "$prereq/helm/openbao-d5-bootstrap" \
+  -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m \
+  --set phase=verify-projection \
+  --set-string "projectionCertificateAuth.kubernetes.apiServerIP=$IORI_KUBE_API_IP"
 
 helm install iori-wal-genesis "$prereq/../../iori" -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
   --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.genesis.enabled=true \

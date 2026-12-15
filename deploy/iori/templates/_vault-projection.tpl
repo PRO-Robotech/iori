@@ -2,6 +2,43 @@
 {{- dict "app.kubernetes.io/name" "iori-vault-projection-owner" "app.kubernetes.io/instance" (printf "iori-vault-projection-%s" .) "app.kubernetes.io/component" (printf "vault-projection-%s" .) | toJson -}}
 {{- end -}}
 
+{{- define "iori.vaultProjectionSubjects" -}}
+{{- $readback := .readback -}}
+{{- if not (and (eq $readback.installationId .installation) (kindIs "string" $readback.profileDigest)
+                 (regexMatch `^sha256:[a-f0-9]{64}$` $readback.profileDigest) (kindIs "string" $readback.jwtMountAccessor)
+                 (regexMatch `^auth_jwt_[A-Za-z0-9_-]+$` $readback.jwtMountAccessor)
+                 (kindIs "map" $readback.subjects) $readback.subjects) -}}
+  {{- fail "vaultProjection requires the verified subject inventory for its exact OpenBao JWT profile and Iori installation" -}}
+{{- end -}}
+{{- $entities := dict -}}
+{{- $ids := dict -}}
+{{- $aliases := dict -}}
+{{- $uuid := `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` -}}
+{{- range $subject, $binding := $readback.subjects -}}
+  {{- if not (and (kindIs "map" $binding) (eq (len $binding) 4)
+                   (regexMatch `^(user|service_account):[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` $subject)
+                   (kindIs "string" $binding.jwtSub) (eq $binding.jwtSub (last (splitList ":" $subject)))
+                   (not (hasKey $aliases $binding.jwtSub))) -}}
+    {{- fail "vaultProjection subject readback requires one exact JWT alias per registered subject" -}}
+  {{- end -}}
+  {{- /* Match internal/vaultprojection.PolicyName. */ -}}
+  {{- $policy := printf "iori-prj-v1-%s" (printf "%s\x00%s\x00%s" $readback.installationId $readback.profileDigest $subject | sha256sum) -}}
+  {{- if not (and (kindIs "string" $binding.policy) (eq $binding.policy $policy)) -}}
+    {{- fail "vaultProjection subject readback names a different managed policy" -}}
+  {{- end -}}
+  {{- range $id := list $binding.entityId $binding.aliasId -}}
+    {{- if not (and (kindIs "string" $id) (regexMatch $uuid $id) (ne $id "00000000-0000-0000-0000-000000000000")
+                     (not (hasKey $ids $id))) -}}
+      {{- fail "vaultProjection subject readback requires distinct nonzero entity and alias UUIDs" -}}
+    {{- end -}}
+    {{- $_ := set $ids $id true -}}
+  {{- end -}}
+  {{- $_ := set $aliases $binding.jwtSub true -}}
+  {{- $_ := set $entities $subject $binding.entityId -}}
+{{- end -}}
+{{- dict "entities" $entities "identityIDs" $ids | toJson -}}
+{{- end -}}
+
 {{- define "iori.vaultProjectionCertificateRole" -}}
 {{- $role := .role -}}
 {{- $name := printf "iori-projection-%s-%s" .mode .purpose -}}
