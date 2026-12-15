@@ -606,6 +606,14 @@ func TestW5StatusLifecycle(t *testing.T) {
 		close(gate.release)
 		checkBarrierFailure(t, <-result, codes.NotFound, "TARGET_NOT_FOUND")
 	})
+	t.Run("project_revocation_blocks_private_receipt_and_replay", func(t *testing.T) {
+		auth.denyProject.Store(true)
+		defer auth.denyProject.Store(false)
+		_, err := ops.Get(barrierActor(ctx, controllerB, ""), id)
+		checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
+		_, err = submit(b, controllerB, finalKey, measured)
+		checkBarrierFailure(t, err, codes.NotFound, "TARGET_NOT_FOUND")
+	})
 	assertPublicHiddenOperation(t, func(method, path string) httpResult {
 		return callHTTP(ctx, public.Client(), public.URL, method, path, "", "", publicControllerBBearer)
 	}, settled.GetId())
