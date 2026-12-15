@@ -138,7 +138,7 @@ func reconcile(ctx context.Context, path, readinessPath, installationPath string
 		}
 		defer func() { _ = clearDiscoveryReadiness(marker) }()
 	}
-	controller, interval, closeAll, err := apiconfig.OpenAssignmentController(ctx, path, installationPath != "")
+	poll, interval, closeAll, err := apiconfig.OpenAssignmentController(ctx, path, installationPath != "")
 	if err != nil {
 		return err
 	}
@@ -154,11 +154,13 @@ func reconcile(ctx context.Context, path, readinessPath, installationPath string
 	}
 	for ctx.Err() == nil {
 		if readinessPath == "" && installationPath == "" {
-			controller.Poll(ctx, emit)
+			if err := poll(ctx, emit, nil); err != nil {
+				return err
+			}
 		} else {
 			pollCtx, cancel := context.WithCancel(ctx)
 			var markerErr error
-			controller.PollWithDiscovery(pollCtx, emit, func(discoveryErr error) {
+			pollErr := poll(pollCtx, emit, func(discoveryErr error) {
 				markerErr = updateLoopReadiness(pollCtx, readinessPath, installationPath, discoveryErr)
 				if markerErr != nil {
 					cancel()
@@ -167,6 +169,9 @@ func reconcile(ctx context.Context, path, readinessPath, installationPath string
 			cancel()
 			if markerErr != nil {
 				return markerErr
+			}
+			if pollErr != nil && ctx.Err() == nil {
+				return pollErr
 			}
 		}
 		timer := time.NewTimer(interval)

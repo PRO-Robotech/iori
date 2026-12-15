@@ -26,14 +26,30 @@
 {{- $enrolled := get $iori "enrolledCredential" | default dict -}}
 {{- $environments := $config.environments | default list -}}
 {{- $projects := $config.projectTemplates | default list -}}
+{{- $coldStart := false -}}
+{{- if hasKey $config "coldStart" -}}
+  {{- if not (kindIs "bool" $config.coldStart) -}}
+    {{- fail "assignmentController config.json coldStart must be a boolean" -}}
+  {{- end -}}
+  {{- $coldStart = $config.coldStart -}}
+{{- end -}}
 {{- if not (and (eq (toString $config.version) "1") (eq $config.installationId .Values.installationId)
-                 (eq $config.stateDirectory (printf "%s/journal" $state))
-                 (kindIs "slice" $environments) (kindIs "slice" $projects) (or $environments $projects)
+                 (or (not (hasKey $config "environments")) (kindIs "slice" $config.environments))
+                 (or (not (hasKey $config "projectTemplates")) (kindIs "slice" $config.projectTemplates))
                  (not $iori.bearerFile) (eq $enrolled.receiptFile (printf "%s/profile.json" $certificateMount))
                  (eq $enrolled.privateKeyFile (printf "%s/private-key.pem" $certificateMount))) }}
-  {{- fail "assignmentController requires the exact installation, a protected journal, target enrollments and the projected key profile" }}
+  {{- fail "assignmentController requires the exact installation, target enrollment lists and the projected key profile" }}
+{{- end }}
+{{- if $coldStart -}}
+  {{- $proofs := $config.proofs | default dict -}}
+  {{- if or $environments $projects $config.stateDirectory (not (kindIs "map" $proofs)) $proofs.audience $proofs.keys -}}
+    {{- fail "assignmentController cold start requires empty target enrollments, no owner proofs and no effect journal" -}}
+  {{- end -}}
+{{- else if not (and (eq $config.stateDirectory (printf "%s/journal" $state)) (or $environments $projects)) -}}
+  {{- fail "assignmentController requires a protected journal and exact target enrollments unless coldStart is true" -}}
 {{- end }}
 {{- $enrollment := $profile.enrollmentRelease | default "" -}}
+{{- $installationReadiness := or $enrollment $coldStart -}}
 {{- $tokenAudience := "" -}}
 {{- if $enrollment -}}
   {{- if not (and (eq .Release.Namespace "prt-iori") (kindIs "string" $enrollment)
@@ -83,6 +99,7 @@
     "ports" (list (dict "protocol" "TCP" "port" (int $peer.port)))) }}
 {{- end }}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
+{{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 {{- $material := printf "%s-material-%s" $name ($profile.materialFiles | toJson | sha256sum | trunc 16) -}}
 {{- if eq $material $credential }}
   {{- fail "assignment controller configuration and credential must use separate Secrets" }}
@@ -101,6 +118,7 @@ data:
     {{- end }}
   {{ $key }}: {{ $value | b64enc | quote }}
   {{- end }}
+{{- if not $coldStart }}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -115,6 +133,7 @@ spec:
   resources:
     requests:
       storage: {{ required "assignmentController.storage is required" $profile.storage | quote }}
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -172,25 +191,25 @@ spec:
       {{- with $profile.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
+      {{- if or (not $coldStart) $enrollment }}
       initContainers:
+        {{- if not $coldStart }}
         - name: prepare-state
           image: {{ $profile.image | quote }}
           args: [prepare-state, --volume, /var/lib/iori-controller-bootstrap]
-          securityContext: &controllerSecurity
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
+          securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
           resources:
             requests: {cpu: 15m, memory: 12Mi}
             limits: {cpu: 150m, memory: 64Mi}
           volumeMounts:
             - {name: state, mountPath: /var/lib/iori-controller-bootstrap}
+        {{- end }}
         {{- if $enrollment }}
         - name: enroll
           image: {{ $profile.image | quote }}
           args: [enroll, --config, {{ printf "%s/config.json" $enrollmentMount | quote }},
                  --projection, {{ $certificateMount | quote }}]
-          securityContext: *controllerSecurity
+          securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
           resources:
             requests: {cpu: 50m, memory: 32Mi}
             limits: {cpu: 300m, memory: 96Mi}
@@ -199,15 +218,16 @@ spec:
             - {name: enrollment-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
             - {name: credential, mountPath: {{ $certificateMount | quote }}, readOnly: true}
         {{- end }}
+      {{- end }}
       containers:
         - name: {{ $name }}
           image: {{ $profile.image | quote }}
           args: [reconcile, --config, {{ printf "%s/config.json" $mount | quote }}, --readiness-file, {{ $readiness | quote }}
-                 {{- if $enrollment }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
-          securityContext: *controllerSecurity
+                 {{- if $installationReadiness }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
+          securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
           readinessProbe:
             exec:
-              {{- if $enrollment }}
+              {{- if $installationReadiness }}
               command: ["/iori-controller", readiness, --signal, installation, --file, {{ $installReadiness | quote }}, --max-age, "2m"]
               {{- else }}
               command: ["/iori-controller", readiness, --file, {{ $readiness | quote }}, --max-age, "2m"]
@@ -220,11 +240,15 @@ spec:
           volumeMounts:
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
             - {name: credential, mountPath: {{ $certificateMount | quote }}, readOnly: true}
+            {{- if not $coldStart }}
             - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
+            {{- end }}
             - {name: ops, mountPath: {{ $ops | quote }}}
       volumes:
+        {{- if not $coldStart }}
         - name: state
           persistentVolumeClaim: {claimName: iori-controller-state}
+        {{- end }}
         - name: ops
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: material

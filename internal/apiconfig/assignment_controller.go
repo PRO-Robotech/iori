@@ -28,6 +28,7 @@ import (
 type assignmentControllerConfig struct {
 	Version          int                                   `json:"version"`
 	InstallationID   string                                `json:"installationId"`
+	ColdStart        bool                                  `json:"coldStart,omitempty"`
 	StateDirectory   string                                `json:"stateDirectory"`
 	PollInterval     Duration                              `json:"pollInterval"`
 	Timeout          Duration                              `json:"timeout"`
@@ -117,10 +118,14 @@ type controllerEndpointPin struct {
 	WorkloadComponentID string            `json:"workloadComponentId,omitempty"`
 }
 
-// OpenAssignmentController loads the operator's enrollment and starts no
-// reconciliation until the caller polls. The installation probe optionally
-// verifies that the enrolled key can mint a live credential independently of Iori.
-func OpenAssignmentController(ctx context.Context, path string, installationProbe bool) (*assignmentcontroller.Controller, time.Duration, func(), error) {
+// AssignmentControllerPoll reports discovery through the optional observer and
+// returns an error when the installed runtime cannot continue.
+type AssignmentControllerPoll func(context.Context, func(assignmentcontroller.Event), func(error)) error
+
+// OpenAssignmentController loads the operator's enrollment. Reconciliation
+// happens when the caller polls. Installation readiness verifies live
+// credential issuance independently of Iori.
+func OpenAssignmentController(ctx context.Context, path string, installationProbe bool) (AssignmentControllerPoll, time.Duration, func(), error) {
 	raw, err := readMaterial(path, 4<<20, false)
 	if err != nil {
 		return nil, 0, nil, errors.New("could not read trusted assignment controller configuration")
@@ -131,8 +136,13 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	}
 	budget := cfg.Timeout.Value()
 	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||
-		!validMaterialPath(cfg.StateDirectory) ||
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
+		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
+	}
+	if cfg.ColdStart {
+		return cfg.openColdStart(ctx, budget, installationProbe)
+	}
+	if !validMaterialPath(cfg.StateDirectory) {
 		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
 	}
 	if installationProbe && cfg.Iori.EnrolledCredential == nil {
@@ -211,15 +221,62 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 		return nil, 0, nil, err
 	}
 	if installationProbe {
-		probe, cancel := context.WithTimeout(ctx, budget)
-		_, err := credential(probe)
-		cancel()
-		if err != nil {
+		if err := probeAssignmentControllerCredential(ctx, budget, credential); err != nil {
 			closeAll()
-			return nil, 0, nil, errors.New("could not verify live controller credential issuance")
+			return nil, 0, nil, err
 		}
 	}
-	return controller, cfg.PollInterval.Value(), closeAll, nil
+	poll := func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
+		if observe == nil {
+			controller.Poll(ctx, emit)
+		} else {
+			controller.PollWithDiscovery(ctx, emit, observe)
+		}
+		return nil
+	}
+	return poll, cfg.PollInterval.Value(), closeAll, nil
+}
+
+func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (AssignmentControllerPoll, time.Duration, func(), error) {
+	if len(cfg.Environments) != 0 || len(cfg.ProjectTemplates) != 0 || len(cfg.Proofs.Keys) != 0 ||
+		cfg.Proofs.Audience != "" || cfg.StateDirectory != "" {
+		return nil, 0, nil, errors.New("assignment controller cold start requires empty target enrollments, no owner proofs and no effect journal")
+	}
+	if !installationProbe || cfg.Iori.EnrolledCredential == nil || cfg.Iori.BearerFile != "" {
+		return nil, 0, nil, errors.New("assignment controller cold start requires a native enrolled credential and installation readiness")
+	}
+	// Cold start uses the client TLS pin only to bind the credential receipt.
+	_, pin, err := loadControllerEndpoint(cfg.Iori.Connection, budget)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	credential, closeCredential, err := cfg.Iori.openCredential(cfg.InstallationID, pin.ClientURI)
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if err := probeAssignmentControllerCredential(ctx, budget, credential); err != nil {
+		closeCredential()
+		return nil, 0, nil, err
+	}
+	poll := func(ctx context.Context, _ func(assignmentcontroller.Event), observe func(error)) error {
+		if err := probeAssignmentControllerCredential(ctx, budget, credential); err != nil {
+			return err
+		}
+		if observe != nil {
+			observe(errors.New("assignment discovery requires a configured Project or Environment"))
+		}
+		return nil
+	}
+	return poll, cfg.PollInterval.Value(), closeCredential, nil
+}
+
+func probeAssignmentControllerCredential(ctx context.Context, budget time.Duration, credential func(context.Context) (string, error)) error {
+	probe, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	if _, err := credential(probe); err != nil {
+		return errors.New("could not verify live controller credential issuance")
+	}
+	return nil
 }
 
 func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin) ([]assignmentcontroller.Enrollment, error) {

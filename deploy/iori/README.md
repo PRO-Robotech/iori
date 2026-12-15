@@ -224,6 +224,8 @@ kubectl -n prt-iori exec -i iori-admin-0 -- /iori admin vault-intent close \
 
 В `assignmentController.materialFiles` передайте конфигурацию и файлы доверия. Укажите точные `environments` или `projectTemplates` с уже выданными Kaname Account и Project и профилями владельцев. Контроллер использует `stateDirectory=/var/lib/iori-controller/journal` и читает ключ и квитанцию из `/var/run/iori/controller-credential`. Поля `issuance` с `origin`, `caFile` и `spkiSha256`, `tokenKeys` и `maxTokenTtl` закрепляют выпуск короткоживущих удостоверений. Нативный init готовит закрытый каталог журнала в PVC. Helm ждёт готовности этого процесса и штатного выпуска ключа. Наблюдение успешно обработанных целей проверяется отдельно.
 
+Для первоначального запуска с пустым каталогом задайте `coldStart: true` в JSON-конфигурации контроллера. Оставьте `environments` и `projectTemplates` пустыми и опустите `proofs` и `stateDirectory`. Контроллер использует штатное удостоверение служебной учётной записи и закреплённый mTLS-профиль. Готовность установки зависит от действующего короткоживущего токена. Сверка назначений, PVC журнала и сигнал `targets.ready` доступны в профиле с точным допуском на Project или Environment.
+
 ```bash
 helm install iori-controller deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
   -f "$IORI_CONTROLLER_VALUES" \
