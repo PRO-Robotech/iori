@@ -2,6 +2,7 @@
 
 from copy import deepcopy
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import unittest
@@ -35,7 +36,9 @@ STEP_UP = {
     ("POST", "/iam/v1/auth/second-factor/confirm"),
     ("POST", "/iam/v1/auth/step-up"),
 }
-MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", "/iam/v1/me/memberships")}
+IAM_OPERATION_PATH = r"^/operations/iop[0-9a-hjkmnp-tv-z]{17}$"
+MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", "/iam/v1/me/memberships"),
+              ("GET", IAM_OPERATION_PATH)}
 
 
 def template(*args, namespace=NAMESPACE):
@@ -191,8 +194,9 @@ class AuthenticationEdgeRender(unittest.TestCase):
             by_match = {}
             for rule in rules:
                 for match in rule["matches"]:
-                    self.assertEqual(match["path"]["type"], "Exact")
                     key = (match["method"], match["path"]["value"])
+                    self.assertEqual(match["path"]["type"],
+                                     "RegularExpression" if key == ("GET", IAM_OPERATION_PATH) else "Exact")
                     self.assertNotIn(key, by_match)
                     by_match[key] = (match, rule)
             return by_match
@@ -242,6 +246,11 @@ class AuthenticationEdgeRender(unittest.TestCase):
                     self.assertEqual(rule["backendRefs"], base_catalog["backendRefs"])
                     self.assertEqual(rule["filters"], base_catalog["filters"])
                     self.assertNotIn("headers", match)
+                operation = actual[("GET", IAM_OPERATION_PATH)][0]["path"]["value"]
+                self.assertIsNotNone(re.fullmatch(operation, "/operations/iop00000000000000001"))
+                for path in ("/operations", "/operations/iop00000000000000001:cancel",
+                             "/operations/iop00000000000000001/next", "/operations/ior00000000000000001"):
+                    self.assertIsNone(re.fullmatch(operation, path))
 
     def test_catalog_login_portal_can_coexist_with_vault_login_portal(self):
         issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"
