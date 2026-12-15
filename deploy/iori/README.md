@@ -51,7 +51,9 @@ Helm создаёт `WALAdmission`. Job проверяет одним имено
 
 ## API через values
 
-Для профиля Kind установите основной релиз `iori` с готовыми values поставки. Укажите `api.enabled: true`, полный OCI reference по digest в `api.image`, исходный Git SHA в `api.sourceRevision` и имена двух Secrets из материалов установки. `api.materialSecret` содержит runtime-конфигурацию. `api.migrationSecret` содержит `dsn` и `ca.crt` для мигратора и монтируется только в init-контейнер. В `api.peers.public`, `api.peers.private` и `api.peers.projection` укажите нужные пары `namespace` и `podLabels`. Пустой список закрывает доступ к этому порту. При заданных peers проекции чарт открывает отдельный Service на 11443.
+Для профиля Kind установите основной релиз `iori` с готовыми values поставки на Kubernetes 1.33 или новее. Укажите `api.enabled: true`, полный OCI reference по digest в `api.image`, исходный Git SHA в `api.sourceRevision` и имена двух Secrets из материалов установки. `api.materialSecret` содержит runtime-конфигурацию. `api.migrationSecret` содержит `dsn` и `ca.crt` для мигратора и монтируется только в sidecar `iori-migrate`. В `api.peers.public`, `api.peers.private` и `api.peers.projection` укажите нужные пары `namespace` и `podLabels`. Пустой список закрывает доступ к этому порту. При заданных peers проекции чарт открывает отдельный Service на 11443.
+
+В каждом Pod API запускается `iori-migrate` с тем же образом по digest. Он применяет миграции и закрывает PostgreSQL-подключение. Затем он отвечает на внутреннюю проверку готовности kubelet и остаётся в Pod до его остановки. Если миграция завершится ошибкой, kubelet перезапустит sidecar. API запустится после успешной стартовой проверки.
 
 На чистом Kind передайте `config.json` и текстовые файлы удостоверений через `api.materialFiles`. Бинарный дескриптор передайте в base64 через `api.materialBinaryFiles`, чтобы его байты сохранялись при сериализации настроек релиза Helm. Чарт монтирует неизменяемый `Secret` с именем `api.materialSecret` в `/var/run/iori/api`. Точки в именах экранируются при передаче через `--set-file`.
 

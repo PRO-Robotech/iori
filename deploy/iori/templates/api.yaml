@@ -1,4 +1,7 @@
 {{- if .Values.api.enabled }}
+{{- if not (semverCompare ">=1.33.0-0" .Capabilities.KubeVersion.Version) }}
+  {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
+{{- end }}
 {{- $api := .Values.api }}
 {{- $image := required "api.image is required" $api.image }}
 {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) }}
@@ -95,7 +98,20 @@ spec:
         - name: iori-migrate
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [migrate, --dsn-file, /var/run/iori/migrate/dsn, --ca-file, /var/run/iori/migrate/ca.crt]
+          restartPolicy: Always
+          args: [migrate, --dsn-file, /var/run/iori/migrate/dsn, --ca-file, /var/run/iori/migrate/ca.crt, --sidecar]
+          ports:
+            - {name: migration-ready, containerPort: 18081, protocol: TCP}
+          startupProbe:
+            httpGet: {port: migration-ready, path: /readyz}
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: {port: migration-ready, path: /readyz}
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 1
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests:

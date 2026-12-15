@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -25,7 +26,7 @@ import (
 
 // Run handles the trusted operator entry point for schema migrations.
 func Run(args []string, stdout, stderr io.Writer) int {
-	const usage = "Usage: iori-api migrate --dsn-file ABSOLUTE_PATH [--ca-file ABSOLUTE_PATH] [--timeout DURATION]"
+	const usage = "Usage: iori-api migrate --dsn-file ABSOLUTE_PATH [--ca-file ABSOLUTE_PATH] [--timeout DURATION] [--sidecar]"
 	flags := flag.NewFlagSet("iori-api migrate", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	dsnFile := flags.String("dsn-file", "", "path to the migration role PostgreSQL DSN file")
@@ -38,6 +39,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return nil
 	})
 	timeout := flags.Duration("timeout", 2*time.Minute, "maximum migration time")
+	sidecar := flags.Bool("sidecar", false, "serve Kubernetes readiness after a successful migration")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, usage)
 		return 0
@@ -52,7 +54,33 @@ func Run(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	fmt.Fprintln(stdout, "Iori PostgreSQL migrations applied")
+	if *sidecar {
+		if err := serveReadiness(ctx); err != nil {
+			fmt.Fprintln(stderr, "cannot serve migration sidecar readiness")
+			return 1
+		}
+	}
 	return 0
+}
+
+func serveReadiness(ctx context.Context) error {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := &http.Server{
+		Addr:              ":18081",
+		Handler:           mux,
+		ReadHeaderTimeout: 2 * time.Second,
+		WriteTimeout:      2 * time.Second,
+		IdleTimeout:       2 * time.Second,
+	}
+	stop := context.AfterFunc(ctx, func() { _ = server.Close() })
+	defer stop()
+	if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
 
 func run(ctx context.Context, dsnFile, caFile string, timeout time.Duration) error {

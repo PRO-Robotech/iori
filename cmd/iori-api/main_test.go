@@ -21,6 +21,7 @@ func TestRunAcceptsSeparatedServeAndMigrationFlags(t *testing.T) {
 		{"API flags in migrate mode", []string{"migrate", "--config", "/api"}, 2, "migrate --dsn-file"},
 		{"migration flags in serve mode", []string{"serve", "--dsn-file", "/dsn"}, 2, "serve --config"},
 		{"requires migration credentials", []string{"migrate"}, 1, "a DSN file and a positive timeout are required"},
+		{"sidecar requires migration credentials", []string{"migrate", "--sidecar"}, 1, "a DSN file and a positive timeout are required"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
