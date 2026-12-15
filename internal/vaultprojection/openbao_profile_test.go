@@ -151,8 +151,6 @@ func TestOpenBaoRequiresAnExplicitProfile(t *testing.T) {
 func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func(map[string]map[string]any)) (VaultMetadataConfig, string) {
 	t.Helper()
 	const metadataToken, profileToken = "hvs.openbao-metadata", "hvs.openbao-profile"
-	key := metadataFixtureKey()
-	key.SubjectID = subject
 	var replies map[string]map[string]any
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wantToken := metadataToken
@@ -175,6 +173,21 @@ func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func
 		writeMetadataFixture(w, data)
 	}))
 	t.Cleanup(server.Close)
+	config, policy, data := openBaoMetadataFixtureData(t, server, namespace, subject)
+	replies = data
+	if change != nil {
+		change(replies)
+	}
+	config.Token, config.ProfileReadToken = metadataToken, profileToken
+	return config, policy
+}
+
+func openBaoMetadataFixtureData(t *testing.T, server *httptest.Server, namespace, subject string) (
+	VaultMetadataConfig, string, map[string]map[string]any,
+) {
+	t.Helper()
+	key := metadataFixtureKey()
+	key.SubjectID = subject
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
 	namespaceID := "root"
@@ -194,7 +207,7 @@ func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func
 		t.Fatal("invalid fixture profile identity")
 	}
 	policy := PolicyName(key)
-	replies = metadataFixtureReplies(policy)
+	replies := metadataFixtureReplies(policy)
 	delete(replies, metadataFixtureProfile)
 	delete(replies, metadataFixtureAgent)
 	replies[openBaoFixtureMount] = map[string]any{
@@ -225,13 +238,10 @@ func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func
 	for _, path := range []string{metadataFixtureEntity, metadataFixtureGroup + metadataFixtureDirect, metadataFixtureGroup + metadataFixtureParent} {
 		replies[path]["namespace_id"] = namespaceID
 	}
-	if change != nil {
-		change(replies)
-	}
 	return VaultMetadataConfig{
 		Endpoint: endpoint,
-		RootCAs:  roots, Token: metadataToken, ProfileReadToken: profileToken, Timeout: 3 * time.Second,
+		RootCAs:  roots, Timeout: 3 * time.Second,
 		InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest,
 		SubjectEntityIDs: map[string]string{key.SubjectID: metadataFixtureEntityID}, OpenBao: profile,
-	}, policy
+	}, policy, replies
 }

@@ -48,6 +48,7 @@ var (
 // bindings provisioned for the installation. Token has scoped access to Identity
 // and the managed ACL policies, plus Agent Registry in the Vault OAuth profile.
 // ProfileReadToken has access to the metadata of the chosen authentication profile.
+// OpenBao may use a separate certificate login for each purpose instead of tokens.
 type VaultMetadataConfig struct {
 	Endpoint         vaultkv.Endpoint
 	DatabaseMounts   []string
@@ -59,6 +60,7 @@ type VaultMetadataConfig struct {
 	ProfileDigest    string
 	Profile          VaultOAuthProfile
 	OpenBao          *OpenBaoJWTProfile
+	CertificateAuth  *OpenBaoCertificateAuth
 	SubjectEntityIDs map[string]string
 }
 
@@ -71,6 +73,7 @@ type VaultMetadataClient struct {
 	databaseMounts   []string
 	token            string
 	profileReadToken string
+	certCredentials  *openBaoMetadataCredentials
 	timeout          time.Duration
 	http             *http.Client
 	profile          VaultOAuthProfile
@@ -91,9 +94,11 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 	}
 	if !key.Valid() || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!workloaddelivery.ValidDatabaseMounts(cfg.Endpoint, cfg.DatabaseMounts) ||
-		!validProfile || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
-		cfg.Timeout <= 0 || !validVaultMetadataToken(cfg.Token) ||
-		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken {
+		!validProfile || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) || cfg.Timeout <= 0 {
+		return nil, errVaultMetadataConfig
+	}
+	if cfg.CertificateAuth == nil && (!validVaultMetadataToken(cfg.Token) ||
+		!validVaultMetadataToken(cfg.ProfileReadToken) || cfg.Token == cfg.ProfileReadToken) {
 		return nil, errVaultMetadataConfig
 	}
 	origin, err := url.Parse(cfg.Endpoint.Origin)
@@ -101,27 +106,23 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		return nil, errVaultMetadataConfig
 	}
 	timeout := min(cfg.Timeout, vaultkv.MaxOperationTime)
-	protocols := new(http.Protocols)
-	protocols.SetHTTP1(true)
+	trust := &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: cfg.RootCAs.Clone()}
+	var credentials *openBaoMetadataCredentials
+	if cfg.CertificateAuth != nil {
+		cfg.CertificateAuth.pinServer(trust)
+		credentials, err = openBaoCredentials(cfg, trust, timeout)
+		if err != nil {
+			return nil, err
+		}
+	}
 	client := &VaultMetadataClient{
 		origin: *origin, namespace: cfg.Endpoint.Namespace, mount: cfg.Endpoint.KVMount,
 		databaseMounts: slices.Clone(cfg.DatabaseMounts),
 		token:          cfg.Token, profileReadToken: cfg.ProfileReadToken, timeout: timeout, profile: cfg.Profile,
+		certCredentials:  credentials,
 		subjectEntityIDs: make(map[string]string, len(cfg.SubjectEntityIDs)),
 		policyNames:      make(map[string]struct{}, len(cfg.SubjectEntityIDs)),
-		http: &http.Client{
-			Timeout: timeout,
-			Transport: &http.Transport{
-				DialContext:            (&net.Dialer{Timeout: timeout}).DialContext,
-				TLSClientConfig:        &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: cfg.RootCAs.Clone()},
-				TLSHandshakeTimeout:    timeout,
-				ResponseHeaderTimeout:  timeout,
-				MaxResponseHeaderBytes: 32 << 10,
-				DisableCompression:     true,
-				Protocols:              protocols,
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-		},
+		http:             newVaultMetadataHTTPClient(trust, timeout),
 	}
 	client.profile.SupportedAlgorithms = slices.Clone(cfg.Profile.SupportedAlgorithms)
 	slices.Sort(client.profile.SupportedAlgorithms)
@@ -148,6 +149,24 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 	return client, nil
 }
 
+func newVaultMetadataHTTPClient(trust *tls.Config, timeout time.Duration) *http.Client {
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			DialContext:            (&net.Dialer{Timeout: timeout}).DialContext,
+			TLSClientConfig:        trust,
+			TLSHandshakeTimeout:    timeout,
+			ResponseHeaderTimeout:  timeout,
+			MaxResponseHeaderBytes: 32 << 10,
+			DisableCompression:     true,
+			Protocols:              protocols,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
 func validVaultMetadataToken(token string) bool {
 	return len(token) <= 16<<10 && vaultMetadataToken.MatchString(token)
 }
@@ -155,6 +174,9 @@ func validVaultMetadataToken(token string) bool {
 func (c *VaultMetadataClient) Close() {
 	if c != nil && c.http != nil {
 		c.http.CloseIdleConnections()
+		if c.certCredentials != nil {
+			c.certCredentials.close()
+		}
 	}
 }
 
@@ -163,7 +185,7 @@ func (c *VaultMetadataClient) ReadPolicy(ctx context.Context, name string) (stri
 	if !c.isManagedPolicy(name) {
 		return "", false, errVaultMetadataScope
 	}
-	fields, found, err := c.read(ctx, vaultACLPolicyPath+name, c.token)
+	fields, found, err := c.read(ctx, vaultACLPolicyPath+name, vaultMetadataAccess)
 	if err != nil || !found {
 		return "", false, err
 	}
@@ -216,7 +238,7 @@ func (c *VaultMetadataClient) isManagedPolicy(name string) bool {
 }
 
 func (c *VaultMetadataClient) mutatePolicy(ctx context.Context, method, name string, payload []byte) error {
-	resp, err := c.request(ctx, method, vaultACLPolicyPath+name, c.token, payload)
+	resp, err := c.request(ctx, method, vaultACLPolicyPath+name, vaultMetadataAccess, payload)
 	if err != nil {
 		return err
 	}
@@ -227,7 +249,7 @@ func (c *VaultMetadataClient) mutatePolicy(ctx context.Context, method, name str
 	return nil
 }
 
-func (c *VaultMetadataClient) request(ctx context.Context, method, path, token string, payload []byte) (*http.Response, error) {
+func (c *VaultMetadataClient) request(ctx context.Context, method, path string, purpose vaultMetadataPurpose, payload []byte) (*http.Response, error) {
 	if c == nil || c.http == nil || ctx == nil || ctx.Err() != nil {
 		return nil, errVaultMetadataIO
 	}
@@ -236,6 +258,15 @@ func (c *VaultMetadataClient) request(ctx context.Context, method, path, token s
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(payload))
 	if err != nil {
 		return nil, errVaultMetadataIO
+	}
+	token := c.token
+	if c.certCredentials != nil {
+		token, err = c.certCredentials.token(ctx, purpose)
+		if err != nil {
+			return nil, err
+		}
+	} else if purpose == vaultProfileRead {
+		token = c.profileReadToken
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Cache-Control", "no-cache, no-store")
@@ -251,11 +282,14 @@ func (c *VaultMetadataClient) request(ctx context.Context, method, path, token s
 	if err != nil {
 		return nil, errVaultMetadataIO
 	}
+	if c.certCredentials != nil && resp.StatusCode == http.StatusForbidden {
+		c.certCredentials.invalidate(ctx, purpose, token)
+	}
 	return resp, nil
 }
 
-func (c *VaultMetadataClient) read(ctx context.Context, path, token string) (map[string]json.RawMessage, bool, error) {
-	resp, err := c.request(ctx, http.MethodGet, path, token, nil)
+func (c *VaultMetadataClient) read(ctx context.Context, path string, purpose vaultMetadataPurpose) (map[string]json.RawMessage, bool, error) {
+	resp, err := c.request(ctx, http.MethodGet, path, purpose, nil)
 	if err != nil {
 		return nil, false, err
 	}
@@ -289,8 +323,8 @@ func (c *VaultMetadataClient) read(ctx context.Context, path, token string) (map
 	return fields, true, nil
 }
 
-func (c *VaultMetadataClient) readData(ctx context.Context, path, token string, out any) (bool, error) {
-	fields, found, err := c.read(ctx, path, token)
+func (c *VaultMetadataClient) readData(ctx context.Context, path string, purpose vaultMetadataPurpose, out any) (bool, error) {
+	fields, found, err := c.read(ctx, path, purpose)
 	if err != nil || !found {
 		return false, err
 	}

@@ -121,7 +121,7 @@ func (c *VaultMetadataClient) VerifyProfile(ctx context.Context) error {
 	}
 	want := c.profile
 	var got vaultOAuthProfileData
-	found, err := c.readData(ctx, vaultOAuthProfilePath+want.Name, c.profileReadToken, &got)
+	found, err := c.readData(ctx, vaultOAuthProfilePath+want.Name, vaultProfileRead, &got)
 	if err != nil {
 		return err
 	}
@@ -196,7 +196,7 @@ func (c *VaultMetadataClient) ReadSubject(ctx context.Context, subject string) (
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 	var entity vaultEntityData
-	found, err := c.readData(ctx, "/v1/identity/entity/id/"+entityID, c.token, &entity)
+	found, err := c.readData(ctx, "/v1/identity/entity/id/"+entityID, vaultMetadataAccess, &entity)
 	if err != nil || !found {
 		return VaultSubject{}, false, err
 	}
@@ -232,7 +232,7 @@ func (c *VaultMetadataClient) verifyAlias(ctx context.Context, entity vaultEntit
 		!vaultMetadataUUID.MatchString(listed.ID) || listed.CanonicalID != entity.ID || listed.MountAccessor != c.profile.mountAccessor() {
 		return errVaultMetadataDrift
 	}
-	found, err := c.readData(ctx, "/v1/identity/entity-alias/id/"+listed.ID, c.token, &alias)
+	found, err := c.readData(ctx, "/v1/identity/entity-alias/id/"+listed.ID, vaultMetadataAccess, &alias)
 	if err != nil {
 		return err
 	}
@@ -246,7 +246,7 @@ func (c *VaultMetadataClient) verifyAlias(ctx context.Context, entity vaultEntit
 
 func (c *VaultMetadataClient) verifyRegistration(ctx context.Context, entityID string) error {
 	var registration vaultAgentRegistryData
-	found, err := c.readData(ctx, "/v1/agent-registry/registration/entity-id/"+entityID, c.token, &registration)
+	found, err := c.readData(ctx, "/v1/agent-registry/registration/entity-id/"+entityID, vaultMetadataAccess, &registration)
 	if err != nil {
 		return err
 	}
@@ -309,7 +309,7 @@ func (c *VaultMetadataClient) readEffectivePolicies(ctx context.Context, entity 
 
 func (c *VaultMetadataClient) readGroupPolicies(ctx context.Context, entity vaultEntityData, id string) ([]string, []string, error) {
 	var group vaultIdentityGroupData
-	found, err := c.readData(ctx, "/v1/identity/group/id/"+id, c.token, &group)
+	found, err := c.readData(ctx, "/v1/identity/group/id/"+id, vaultMetadataAccess, &group)
 	if err != nil {
 		return nil, nil, err
 	}

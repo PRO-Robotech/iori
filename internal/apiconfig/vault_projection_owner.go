@@ -39,17 +39,18 @@ type vaultProjectionOwnerConfig struct {
 }
 
 type projectionOwnerVault struct {
-	Origin               string                             `json:"origin"`
-	Namespace            string                             `json:"namespace"`
-	KVMount              string                             `json:"kvMount"`
-	DatabaseKVMounts     []string                           `json:"databaseKvMounts,omitempty"`
-	CAFile               string                             `json:"caFile"`
-	MetadataTokenFile    string                             `json:"metadataTokenFile"`
-	ProfileReadTokenFile string                             `json:"profileReadTokenFile"`
-	ProfileDigest        string                             `json:"profileDigest"`
-	Profile              vaultprojection.VaultOAuthProfile  `json:"profile"`
-	OpenBao              *vaultprojection.OpenBaoJWTProfile `json:"openBao,omitempty"`
-	SubjectEntityIDs     map[string]string                  `json:"subjectEntityIds"`
+	Origin                 string                             `json:"origin"`
+	Namespace              string                             `json:"namespace"`
+	KVMount                string                             `json:"kvMount"`
+	DatabaseKVMounts       []string                           `json:"databaseKvMounts,omitempty"`
+	CAFile                 string                             `json:"caFile"`
+	MetadataTokenFile      string                             `json:"metadataTokenFile"`
+	ProfileReadTokenFile   string                             `json:"profileReadTokenFile"`
+	ProfileDigest          string                             `json:"profileDigest"`
+	Profile                vaultprojection.VaultOAuthProfile  `json:"profile"`
+	OpenBao                *vaultprojection.OpenBaoJWTProfile `json:"openBao,omitempty"`
+	OpenBaoCertificateAuth *openBaoProjectionCertificateAuth  `json:"openBaoCertificateAuth,omitempty"`
+	SubjectEntityIDs       map[string]string                  `json:"subjectEntityIds"`
 }
 
 type projectionOwnerProof struct {
@@ -441,6 +442,18 @@ func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadata
 	if err != nil {
 		return nil, errors.New("cannot load Vault projection upstream CA")
 	}
+	config := vaultprojection.VaultMetadataConfig{
+		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
+		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
+		SubjectEntityIDs: c.Vault.SubjectEntityIDs,
+	}
+	if c.Vault.OpenBaoCertificateAuth != nil {
+		config.CertificateAuth, err = c.loadOpenBaoProjectionCertificateAuth()
+		if err != nil {
+			return nil, err
+		}
+		return vaultprojection.NewVaultMetadataClient(config)
+	}
 	metadataToken, err := readMaterial(c.Vault.MetadataTokenFile, 16<<10, true)
 	defer clear(metadataToken)
 	if err != nil {
@@ -451,10 +464,6 @@ func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadata
 	if err != nil {
 		return nil, errors.New("cannot load Vault authentication configuration read token")
 	}
-	return vaultprojection.NewVaultMetadataClient(vaultprojection.VaultMetadataConfig{
-		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
-		Token: string(bytes.TrimSpace(metadataToken)), ProfileReadToken: string(bytes.TrimSpace(profileToken)),
-		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
-		SubjectEntityIDs: c.Vault.SubjectEntityIDs,
-	})
+	config.Token, config.ProfileReadToken = string(bytes.TrimSpace(metadataToken)), string(bytes.TrimSpace(profileToken))
+	return vaultprojection.NewVaultMetadataClient(config)
 }

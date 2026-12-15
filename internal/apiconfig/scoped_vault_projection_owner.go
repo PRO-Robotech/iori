@@ -233,7 +233,8 @@ func (c vaultProjectionOwnerConfig) loadScopedProjectionTransports(listener *tls
 		upstreams = append(upstreams, upstream{*c.DatabaseOwner, &result.database})
 	}
 	privateFiles := []string{c.Proof.Listen.KeyFile, c.WAL.Owner.TLS.KeyFile, c.Database.DSNFile,
-		c.Vault.MetadataTokenFile, c.Vault.ProfileReadTokenFile, p.Receipt.SeedFile, p.BearerFile}
+		p.Receipt.SeedFile, p.BearerFile}
+	privateFiles = append(privateFiles, c.Vault.nativeCredentialFiles()...)
 	for _, upstream := range upstreams {
 		owner := upstream.address
 		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == c.Vault.Origin {

@@ -302,9 +302,10 @@ func (p vaultProjectionMetadataOwner) loadReceipt(openings *workloadobservation.
 
 func (c vaultProjectionOwnerConfig) checkProjectionMetadataFiles(p *vaultProjectionMetadataOwner, w projectionWorkloadSlot) error {
 	protectedFiles := []string{c.Proof.Listen.KeyFile, c.Proof.SigningKey.SeedFile, c.Authority.TLS.KeyFile, c.WAL.Owner.TLS.KeyFile,
-		c.Database.DSNFile, c.Vault.MetadataTokenFile, c.Vault.ProfileReadTokenFile, w.Deployment.Controller.BearerFile,
+		c.Database.DSNFile, w.Deployment.Controller.BearerFile,
 		w.Deployment.Controller.Connection.TLS.KeyFile, w.Deployment.FenceOwner.TLS.KeyFile, w.Deployment.ProfileOwner.TLS.KeyFile,
 		w.PlanOwner.TLS.KeyFile, w.Material.Kubernetes.ReadTokenFile}
+	protectedFiles = append(protectedFiles, c.Vault.nativeCredentialFiles()...)
 	for _, upstream := range []*ReadOwner{c.Runtime, c.DatabaseOwner} {
 		if upstream != nil {
 			protectedFiles = append(protectedFiles, upstream.TLS.KeyFile)

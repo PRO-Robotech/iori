@@ -118,7 +118,7 @@ type openBaoJWTRoleData struct {
 func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context) error {
 	p := c.openBao
 	var mount openBaoAuthMountData
-	found, err := c.readData(ctx, "/v1/sys/mounts/auth/"+p.AuthMount, c.profileReadToken, &mount)
+	found, err := c.readData(ctx, "/v1/sys/mounts/auth/"+p.AuthMount, vaultProfileRead, &mount)
 	if err != nil {
 		return err
 	}
@@ -130,7 +130,7 @@ func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context) error {
 
 	authPath := "/v1/auth/" + p.AuthMount
 	var config openBaoJWTConfigData
-	found, err = c.readData(ctx, authPath+"/config", c.profileReadToken, &config)
+	found, err = c.readData(ctx, authPath+"/config", vaultProfileRead, &config)
 	if err != nil {
 		return err
 	}
@@ -143,7 +143,7 @@ func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context) error {
 	}
 
 	var role openBaoJWTRoleData
-	found, err = c.readData(ctx, authPath+"/role/"+p.Role, c.profileReadToken, &role)
+	found, err = c.readData(ctx, authPath+"/role/"+p.Role, vaultProfileRead, &role)
 	if err != nil {
 		return err
 	}
@@ -183,7 +183,7 @@ func (c *VaultMetadataClient) verifyOpenBaoAlias(ctx context.Context, entity vau
 		(listed.NamespaceID != "" && listed.NamespaceID != p.NamespaceID) {
 		return errVaultMetadataDrift
 	}
-	found, err := c.readData(ctx, "/v1/identity/entity-alias/id/"+listed.ID, c.token, &alias)
+	found, err := c.readData(ctx, "/v1/identity/entity-alias/id/"+listed.ID, vaultMetadataAccess, &alias)
 	if err != nil {
 		return err
 	}
