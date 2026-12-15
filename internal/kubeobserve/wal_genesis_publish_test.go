@@ -175,15 +175,7 @@ func TestVerifyPublishedKindWALGenesis(t *testing.T) {
 	intake := strings.Repeat("a", 64)
 	const committed = "opened-opaque"
 	const pinned = "closed-opaque"
-	active := fmt.Sprintf(`{"apiVersion":"iori.pro-robotech.io/v1alpha1","kind":"WALAdmission",
-		"metadata":{"namespace":"prt-iori","name":"iori-mvp","uid":%q,"resourceVersion":%q,"generation":2},
-		"spec":{"version":1,"installationId":"iori-mvp","profile":"kind-single-node","generation":"1","active":true,
-		"genesisIntakeIdentity":%q,
-		"primary":{"nodeName":"iori-postgres","systemIdentifier":"111","timeline":"00000001",
-		"serverAddress":"10.244.0.10","recovery":false,"synchronousStandbyNames":"FIRST 1 (\"iori-postgres-2\")",
-		"fsync":true,"fullPageWrites":true},"primaryPeerIdentity":"cnpg-primary",
-		"standby":{"applicationName":"iori-postgres-2","channel":"_cnpg_iori_postgres_2","peerIdentity":"cnpg-standby","remote":false}}}`,
-		walBootstrapUID, committed, intake)
+	active := publishedKindWALFixture(committed, intake)
 	for _, test := range []struct {
 		name string
 		body string
@@ -226,4 +218,16 @@ func TestVerifyPublishedKindWALGenesis(t *testing.T) {
 			}
 		})
 	}
+}
+
+func publishedKindWALFixture(committed, intake string) string {
+	return fmt.Sprintf(`{"apiVersion":"iori.pro-robotech.io/v1alpha1","kind":"WALAdmission",
+		"metadata":{"namespace":"prt-iori","name":"iori-mvp","uid":%q,"resourceVersion":%q,"generation":2},
+		"spec":{"version":1,"installationId":"iori-mvp","profile":"kind-single-node","generation":"1","active":true,
+		"genesisIntakeIdentity":%q,
+		"primary":{"nodeName":"iori-postgres","systemIdentifier":"111","timeline":"00000001",
+		"serverAddress":"10.244.0.10","recovery":false,"synchronousStandbyNames":"FIRST 1 (\"iori-postgres-2\")",
+		"fsync":true,"fullPageWrites":true},"primaryPeerIdentity":"cnpg-primary",
+		"standby":{"applicationName":"iori-postgres-2","channel":"_cnpg_iori_postgres_2","peerIdentity":"cnpg-standby","remote":false}}}`,
+		walBootstrapUID, committed, intake)
 }

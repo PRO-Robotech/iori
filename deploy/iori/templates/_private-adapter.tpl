@@ -130,6 +130,9 @@ spec:
           volumeMounts:
             - {name: material, mountPath: {{ .mount | quote }}, readOnly: true}
       volumes:
+        {{- if include "iori.singleReleaseKindDatabase" . }}
+        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
+        {{- end }}
         - name: material
           projected:
             defaultMode: 0440
@@ -357,6 +360,9 @@ spec:
       {{- if $wal }}
       initContainers:
         {{- include "iori.walGenesisContainer" $wal | nindent 8 }}
+        {{- if include "iori.singleReleaseKindDatabase" . }}
+        {{- include "iori.databaseClientsContainer" (dict "root" . "open" true) | nindent 8 }}
+        {{- end }}
       {{- end }}
       containers:
         - name: {{ $name }}

@@ -1,0 +1,175 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"maps"
+	"net/http"
+
+	"github.com/gowebpki/jcs"
+)
+
+const (
+	kindDatabaseClients        = "iori-postgres-clients"
+	kindDatabaseClientsRelease = "iori"
+	maxKindDatabasePolicyBytes = 16 << 10
+)
+
+var ErrDatabaseClientsClosed = errors.New("Kind PostgreSQL client policy is closed")
+
+// KindDatabaseClientsConfig binds a Helm-owned NetworkPolicy to the original
+// admission, its installed CNPG cluster, and the exact permitted Pod selectors.
+type KindDatabaseClientsConfig struct {
+	Admission      WALAdmissionConfig
+	Closed         ClosedWALBootstrap
+	IntakeIdentity string
+	ClusterName    string
+	Clients        []map[string]string
+}
+
+// EnsureKindDatabaseClients verifies the published WAL and the same-release
+// policy. The proxy can open the closed policy using its resourceVersion.
+// Read-only callers wait for that transition before loading SQL credentials.
+func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfig, open bool) error {
+	c := cfg.Admission
+	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) {
+		return ErrInvalidConfig
+	}
+	if _, err := VerifyPublishedKindWALGenesis(ctx, c, cfg.Closed, cfg.IntakeIdentity); err != nil {
+		return err
+	}
+	endpoint, client, err := newPinnedKubernetesClient(c.Origin, c.RootCAs, c.Credentials, c.Timeout)
+	if err != nil {
+		return err
+	}
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(ctx, c.Timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, c.Credentials)
+	if err != nil {
+		return err
+	}
+	endpoint.Path = "/apis/" + genesisNetworkVersion + "/namespaces/" + c.Namespace + "/networkpolicies/" + kindDatabaseClients
+	closedSpec, openSpec := cfg.policySpecs()
+	readPolicy := func() (genesisObject, json.RawMessage, error) {
+		raw, _, err := readKubernetesJSON(ctx, client, endpoint, credential, maxKindDatabasePolicyBytes)
+		if err != nil {
+			return genesisObject{}, nil, err
+		}
+		return cfg.decodePolicy(raw)
+	}
+	current, metadata, err := readPolicy()
+	if err != nil {
+		return err
+	}
+	if sameGenesisJSON(current.spec, string(openSpec)) {
+		return nil
+	}
+	if !sameGenesisJSON(current.spec, string(closedSpec)) {
+		return ErrInvalidResponse
+	}
+	if !open {
+		return ErrDatabaseClientsClosed
+	}
+
+	body, err := json.Marshal(walGenesisResource{
+		APIVersion: genesisNetworkVersion,
+		Kind:       "NetworkPolicy",
+		Metadata:   metadata,
+		Spec:       openSpec,
+	})
+	if err != nil || len(body) > maxKindDatabasePolicyBytes {
+		return ErrInvalidResponse
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return ErrInvalidConfig
+	}
+	req.GetBody = nil
+	req.Header.Set("Authorization", "Bearer "+credential)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Cache-Control", "no-cache, no-store")
+	client.CloseIdleConnections()
+	// The response can be lost after the API server commits the update.
+	// Read the exact durable result and never repeat a PUT from this attempt.
+	if response, err := client.Do(req); err == nil {
+		response.Body.Close()
+	}
+	result, _, err := readPolicy()
+	if err != nil {
+		return err
+	}
+	if result.uid != current.uid || result.version == current.version ||
+		!maps.Equal(result.annotations, current.annotations) || !maps.Equal(result.labels, current.labels) ||
+		!sameGenesisJSON(result.spec, string(openSpec)) {
+		return ErrUnavailable
+	}
+	_, err = VerifyPublishedKindWALGenesis(ctx, c, cfg.Closed, cfg.IntakeIdentity)
+	return err
+}
+
+func (c KindDatabaseClientsConfig) decodePolicy(raw []byte) (genesisObject, json.RawMessage, error) {
+	if _, err := jcs.Transform(raw); err != nil {
+		return genesisObject{}, nil, ErrInvalidResponse
+	}
+	policy, err := decodeGenesisObject(raw, genesisNetworkVersion, "NetworkPolicy", c.Admission.Namespace, kindDatabaseClients, false)
+	if err != nil || policy.deleting != nil || len(policy.owners) != 0 ||
+		policy.labels["app.kubernetes.io/managed-by"] != "Helm" ||
+		policy.annotations["meta.helm.sh/release-name"] != kindDatabaseClientsRelease ||
+		policy.annotations["meta.helm.sh/release-namespace"] != c.Admission.Namespace ||
+		policy.annotations[genesisIntakeAnnotation] != c.IntakeIdentity {
+		return genesisObject{}, nil, ErrInvalidResponse
+	}
+	var metadata json.RawMessage
+	if readObject(raw, map[string]any{"metadata": &metadata}) != nil {
+		return genesisObject{}, nil, ErrInvalidResponse
+	}
+	return policy, metadata, nil
+}
+
+func validKindDatabaseClientLabels(clients []map[string]string) bool {
+	if len(clients) == 0 || len(clients) > 5 ||
+		!maps.Equal(clients[0], map[string]string{"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}) {
+		return false
+	}
+	for i, labels := range clients {
+		if _, ok := equalitySelector(labels); !ok {
+			return false
+		}
+		for _, prior := range clients[:i] {
+			if maps.Equal(labels, prior) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (c KindDatabaseClientsConfig) policySpecs() (closed, open json.RawMessage) {
+	selector := func(labels map[string]string) map[string]any {
+		return map[string]any{"matchLabels": labels}
+	}
+	spec := map[string]any{
+		"podSelector": selector(map[string]string{"cnpg.io/cluster": c.ClusterName}),
+		"policyTypes": []string{"Ingress"},
+	}
+	// Kubernetes omits the optional empty ingress list when serializing a
+	// stored NetworkPolicy. A closed policy has the exact omitted wire shape.
+	closed, _ = json.Marshal(spec)
+	from := make([]map[string]any, 0, len(c.Clients))
+	for _, labels := range c.Clients {
+		from = append(from, map[string]any{"podSelector": selector(labels)})
+	}
+	spec["ingress"] = []map[string]any{{
+		"from":  from,
+		"ports": []map[string]any{{"port": 5432, "protocol": "TCP"}},
+	}}
+	open, _ = json.Marshal(spec)
+	return closed, open
+}

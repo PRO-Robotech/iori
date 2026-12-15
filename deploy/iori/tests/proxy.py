@@ -392,6 +392,40 @@ class ProxyRenderTests(unittest.TestCase):
         intake["data"]["intake.json"] = original.replace("iori-proxy", "iori-wal-owner")
         self.render(values, expected="exact prepared Kind database")
 
+    def test_one_iori_release_creates_closed_clients_and_orders_both_pods(self):
+        values, _, admission, intake = self.install_wal_fixture()
+        values["api"] = {"enabled": True, "image": IMAGE, "sourceRevision": REVISION,
+                         "database": {"kindGenesis": True}}
+        docs = self.render(values, release="iori")
+        self.assertFalse(admission["spec"]["active"], "fixture must not publish a previous WAL receipt")
+        self.assertFalse({kind for kind, _ in docs} & {"Job", "CronJob", "Pod"})
+        proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        api = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        self.assertEqual([c["name"] for c in proxy["initContainers"]], ["genesis", "open-database-clients"])
+        self.assertEqual([c["name"] for c in api["initContainers"]], ["wait-database-clients", "iori-migrate"])
+        self.assertNotIn("--open", api["initContainers"][0]["args"])
+        self.assertIn("--open", proxy["initContainers"][1]["args"])
+        for pod in api, proxy:
+            for container in pod["containers"]:
+                self.assertNotIn("database-clients", [m["name"] for m in container["volumeMounts"]])
+            sources = next(v for v in pod["volumes"] if v["name"] == "database-clients")["projected"]["sources"]
+            self.assertEqual([list(source)[0] for source in sources],
+                             ["configMap", "configMap", "configMap", "serviceAccountToken"])
+        self.assertEqual(docs["NetworkPolicy", "iori-postgres-clients"]["spec"]["ingress"], [])
+        for role, verbs in (("reader", ["get"]), ("opener", ["get", "update"])):
+            rule = docs["Role", f"iori-postgres-clients-{role}"]["rules"][0]
+            self.assertEqual(rule, {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"],
+                                    "resourceNames": ["iori-postgres-clients"], "verbs": verbs})
+        binding = docs["ValidatingAdmissionPolicyBinding", "iori-kind-database-clients"]["spec"]
+        self.assertEqual(binding["paramRef"], {"name": "iori-mvp", "namespace": NAMESPACE,
+                                               "parameterNotFoundAction": "Deny"})
+        policy = docs["ValidatingAdmissionPolicy", "iori-kind-database-clients"]["spec"]
+        conditions = " ".join(item["expression"] for item in policy["validations"])
+        self.assertIn(json.loads(intake["data"]["intake.json"])["identity"], conditions)
+        self.assertIn("params.spec.generation == '1' && params.spec.active", conditions)
+        self.assertIn("!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0", conditions)
+        self.assertIn("object.spec.ingress[0].ports[0].port == 5432", conditions)
+
     def test_database_ingress_requires_published_wal_and_ready_proxy(self):
         values, _, admission, intake = self.install_wal_fixture()
         proxy = self.render(values)
@@ -411,7 +445,7 @@ class ProxyRenderTests(unittest.TestCase):
         chart.mkdir()
         (chart / "templates").mkdir()
         (chart / "Chart.yaml").write_text("apiVersion: v2\nname: database-ingress\nversion: 0.1.0\n")
-        for name in ("_genesis.tpl", "kind-database-ingress.yaml"):
+        for name in ("_genesis.tpl", "_database-clients.tpl", "kind-database-ingress.yaml"):
             (chart / "templates" / name).write_text((CHART / "templates/wal" / name).read_text())
         (chart / "templates/wal-owner.yaml").write_text((CHART / "templates/wal-owner.yaml").read_text())
         values["api"] = {"enabled": True, "database": {"kindGenesis": True}}

@@ -1,0 +1,145 @@
+{{- if include "iori.singleReleaseKindDatabase" . -}}
+{{- $name := "iori-postgres-clients" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $owner := include "iori.kindWALOwnerProfile" . | fromJson -}}
+{{- $admission := .Values.walAdmission.name -}}
+{{- $intake := mustFromJson (get ((lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake").data | default dict) "intake.json") -}}
+{{- $clientSelectors := include "iori.databaseClientsSelectors" . | fromJsonArray -}}
+{{- $mount := "/var/run/iori/database-clients" -}}
+{{- $apiAccount := ternary "iori-api-oauth-enrollment" "iori-api-database-clients" (not (empty (include "iori.apiCLILogin" . | fromJson))) -}}
+{{- $cluster := .Values.postgresql.name -}}
+{{- $intakeAnnotation := "iori.pro-robotech.io/wal-genesis-intake" -}}
+{{- $config := dict "origin" $owner.genesis.origin "caFile" (printf "%s/ca.crt" $mount) "tokenFile" (printf "%s/token" $mount)
+    "namespace" $namespace "cluster" $cluster "nodeName" $owner.node "admission" $admission "installationId" .Values.installationId
+    "intakeFile" (printf "%s/intake.json" $mount) "clients" $clientSelectors -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+immutable: true
+data:
+  config.json: {{ $config | toJson | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
+  annotations:
+    {{ $intakeAnnotation }}: {{ $intake.identity | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ $cluster | quote }}
+  policyTypes: [Ingress]
+  ingress: []
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-kind-database-clients
+spec:
+  failurePolicy: Fail
+  paramKind: {apiVersion: iori.pro-robotech.io/v1alpha1, kind: WALAdmission}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [networking.k8s.io]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [networkpolicies]
+        scope: Namespaced
+  matchConditions:
+    - name: publisher
+      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" $namespace "workload" "iori-proxy") | quote }}
+    - name: exact-policy
+      expression: {{ printf "request.namespace == %s && request.name == %s" (toJson $namespace) (toJson $name) | quote }}
+  validations:
+    - expression: >-
+        params.metadata.uid == {{ $intake.admissionUid | toJson }} &&
+        params.spec.installationId == {{ .Values.installationId | toJson }} &&
+        params.spec.profile == 'kind-single-node' &&
+        params.spec.generation == '1' && params.spec.active &&
+        params.spec.genesisIntakeIdentity == {{ $intake.identity | toJson }}
+      message: The original Kind WAL admission must be published.
+    - expression: >-
+        oldObject.metadata.annotations[{{ $intakeAnnotation | toJson }}] == {{ $intake.identity | toJson }} &&
+        object.metadata.annotations == oldObject.metadata.annotations &&
+        object.metadata.labels == oldObject.metadata.labels &&
+        (!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0) &&
+        object.spec.podSelector == oldObject.spec.podSelector &&
+        object.spec.podSelector.matchLabels == {{ dict "cnpg.io/cluster" $cluster | toJson }} &&
+        (!has(object.spec.podSelector.matchExpressions) || size(object.spec.podSelector.matchExpressions) == 0) &&
+        object.spec.policyTypes == ['Ingress'] &&
+        (!has(object.spec.egress) || size(object.spec.egress) == 0)
+      message: The database client policy can only transition from closed with its original target.
+    - expression: >-
+        size(object.spec.ingress) == 1 &&
+        size(object.spec.ingress[0].ports) == 1 &&
+        object.spec.ingress[0].ports[0].protocol == 'TCP' &&
+        object.spec.ingress[0].ports[0].port == 5432 &&
+        !has(object.spec.ingress[0].ports[0].endPort) &&
+        size(object.spec.ingress[0].from) == {{ len $clientSelectors }}
+      message: The policy must admit exactly the installed PostgreSQL clients on TCP port 5432.
+    {{- range $i, $selector := $clientSelectors }}
+    {{- $peer := printf "object.spec.ingress[0].from[%d]" $i }}
+    - expression: >-
+        size(object.spec.ingress) == 1 && size(object.spec.ingress[0].from) == {{ len $clientSelectors }} &&
+        has({{ $peer }}.podSelector) && !has({{ $peer }}.namespaceSelector) && !has({{ $peer }}.ipBlock) &&
+        (!has({{ $peer }}.podSelector.matchExpressions) || size({{ $peer }}.podSelector.matchExpressions) == 0) &&
+        {{ $peer }}.podSelector.matchLabels == {{ $selector | toJson }}
+      message: This client must use the pinned same-namespace Pod selector.
+    {{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-kind-database-clients
+spec:
+  policyName: iori-kind-database-clients
+  paramRef:
+    name: {{ $admission | quote }}
+    namespace: {{ $namespace | quote }}
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]
+{{- if eq $apiAccount "iori-api-database-clients" }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $apiAccount }}
+  namespace: {{ $namespace | quote }}
+automountServiceAccountToken: false
+{{- end }}
+{{- range $access := list (dict "name" "reader" "account" $apiAccount "verbs" (list "get")) (dict "name" "opener" "account" "iori-proxy" "verbs" (list "get" "update")) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ printf "%s-%s" $name $access.name }}
+  namespace: {{ $namespace | quote }}
+rules:
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: [{{ $name | quote }}]
+    verbs: {{ $access.verbs | toJson }}
+  - apiGroups: [iori.pro-robotech.io]
+    resources: [waladmissions]
+    resourceNames: [{{ $admission | quote }}]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ printf "%s-%s" $name $access.name }}
+  namespace: {{ $namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ printf "%s-%s" $name $access.name }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $access.account }}, namespace: {{ $namespace | quote }}}
+{{- end }}
+{{- end -}}

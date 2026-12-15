@@ -1,4 +1,4 @@
-{{- if .Values.api.database.kindGenesis -}}
+{{- if and .Values.api.database.kindGenesis (not (include "iori.singleReleaseKindDatabase" .)) -}}
 {{- $wal := .Values.walAdmission -}}
 {{- $walOwner := .Values.walOwner | default dict -}}
 {{- if not (and (kindIs "bool" .Values.api.database.kindGenesis) .Values.api.enabled

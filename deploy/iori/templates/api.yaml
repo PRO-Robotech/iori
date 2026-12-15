@@ -3,6 +3,7 @@
   {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
 {{- end }}
 {{- $api := .Values.api }}
+{{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $oauthInit := dict }}
 {{- if $cliLogin }}
@@ -141,6 +142,8 @@ spec:
     spec:
       {{- if $cliLogin }}
       serviceAccountName: iori-api-oauth-enrollment
+      {{- else if $singleReleaseKind }}
+      serviceAccountName: iori-api-database-clients
       {{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -159,6 +162,9 @@ spec:
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
+        {{- if $singleReleaseKind }}
+        {{- include "iori.databaseClientsContainer" (dict "root" . "open" false) | nindent 8 }}
+        {{- end }}
         - name: iori-migrate
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
@@ -253,6 +259,9 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
+        {{- if $singleReleaseKind }}
+        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
+        {{- end }}
         {{- if $cliLogin }}
         - name: api-oauth-kubernetes
           projected:

@@ -228,18 +228,9 @@ func (c genesisConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion
 	if err != nil {
 		return "", err
 	}
-	roots, err := apiconfig.LoadRoots(c.CAFile)
+	admission, err := c.kubernetesAdmission(intake)
 	if err != nil {
-		return "", errors.New("WAL genesis Kubernetes trust is invalid")
-	}
-	credentials, err := apiconfig.WALGenesisTokenFile(c.TokenFile)
-	if err != nil {
-		return "", errors.New("WAL genesis Kubernetes identity file is invalid")
-	}
-	admission := kubeobserve.WALAdmissionConfig{
-		Origin: c.Origin, RootCAs: roots, Namespace: c.Namespace, Name: c.Admission,
-		UID: intake.AdmissionUID, InstallationID: c.InstallationID, Profile: walauthority.Profile(genesisProfile),
-		Timeout: genesisKubeBudget, Credentials: credentials,
+		return "", err
 	}
 	closed, err := kubeobserve.VerifyInitialClosedWALAdmission(ctx, admission)
 	if err != nil || closed != intake.closedAdmission() {
@@ -253,7 +244,7 @@ func (c genesisConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion
 		return "", err
 	}
 	inventory := kubeobserve.KindWALGenesisInventoryConfig{
-		Origin: c.Origin, RootCAs: roots, Credentials: credentials, Timeout: genesisKubeBudget,
+		Origin: c.Origin, RootCAs: admission.RootCAs, Credentials: admission.Credentials, Timeout: genesisKubeBudget,
 		IntakeIdentity: intake.Identity, Namespace: c.Namespace, ClusterName: c.Cluster, NodeName: c.NodeName,
 		OwnerWorkload: intake.OwnerWorkload,
 	}
@@ -289,6 +280,22 @@ func (c genesisConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion
 		return "", errors.New("WAL genesis publication is unconfirmed")
 	}
 	return revision, nil
+}
+
+func (c genesisConfig) kubernetesAdmission(intake genesisIntake) (kubeobserve.WALAdmissionConfig, error) {
+	roots, err := apiconfig.LoadRoots(c.CAFile)
+	if err != nil {
+		return kubeobserve.WALAdmissionConfig{}, errors.New("WAL genesis Kubernetes trust is invalid")
+	}
+	credentials, err := apiconfig.WALGenesisTokenFile(c.TokenFile)
+	if err != nil {
+		return kubeobserve.WALAdmissionConfig{}, errors.New("WAL genesis Kubernetes identity file is invalid")
+	}
+	return kubeobserve.WALAdmissionConfig{
+		Origin: c.Origin, RootCAs: roots, Namespace: c.Namespace, Name: c.Admission,
+		UID: intake.AdmissionUID, InstallationID: c.InstallationID, Profile: walauthority.Profile(genesisProfile),
+		Timeout: genesisKubeBudget, Credentials: credentials,
+	}, nil
 }
 
 func prepareGenesis(ctx context.Context, admission kubeobserve.WALAdmissionConfig, inventory kubeobserve.KindWALGenesisInventoryConfig,

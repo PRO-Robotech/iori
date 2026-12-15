@@ -21,7 +21,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
-const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner bootstrap-closed --help\n       iori-wal-owner genesis --config PATH"
+const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner bootstrap-closed --help\n       iori-wal-owner genesis --config PATH\n       iori-wal-owner database-clients --config PATH [--open]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -58,6 +58,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return bootstrapClosed(ctx, args, stdout, stderr)
 	case "genesis":
 		return runGenesis(ctx, args, stdout, stderr)
+	case "database-clients":
+		return runDatabaseClients(ctx, args, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, usage)
 		return 2

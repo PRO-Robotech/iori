@@ -17,10 +17,10 @@
 {{- $wal := .Values.walAdmission -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $workload := include "iori.walOwnerWorkload" . -}}
-{{- if not (and .Release.IsInstall (eq $namespace "prt-iori") (not .Values.api.enabled)
-                 (eq .Release.Name $workload) (not $wal.enabled) (not .Values.postgresql.enabled)
-                 (eq $wal.profile "kind-single-node")) -}}
-{{- fail "install the Kind WAL owner in prt-iori after the WAL record and database and before the Iori API" -}}
+{{- if not (and .Release.IsInstall (eq $namespace "prt-iori") (not $wal.enabled) (not .Values.postgresql.enabled)
+                 (eq $wal.profile "kind-single-node")
+                 (or (include "iori.singleReleaseKindDatabase" .) (and (not .Values.api.enabled) (eq .Release.Name $workload)))) -}}
+{{- fail "install the Kind WAL owner in prt-iori after the WAL record and database" -}}
 {{- end -}}
 {{- $name := "iori-wal-owner" -}}
 {{- $image := required "walOwner.image is required" $owner.image -}}
