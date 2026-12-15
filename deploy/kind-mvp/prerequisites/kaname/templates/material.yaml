@@ -1,0 +1,27 @@
+{{- range $side := list "server" "client" }}
+{{- $profile := index $.Values.tls $side }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kaname-{{ $side }}-tls
+  namespace: {{ $.Release.Namespace }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ required (printf "tls.%s.certificate is required" $side) $profile.certificate | b64enc | quote }}
+  tls.key: {{ required (printf "tls.%s.privateKey is required" $side) $profile.privateKey | b64enc | quote }}
+  ca.crt: {{ required (printf "tls.%s.caCertificate is required" $side) $profile.caCertificate | b64enc | quote }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kaname-authn
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+type: Opaque
+data:
+  bootstrap-signer.pem: {{ required "authnMaterial.bootstrapSigner is required" .Values.authnMaterial.bootstrapSigner | b64enc | quote }}
+  jwks-encryption-key-hex: {{ required "authnMaterial.jwksEncryptionKey is required" .Values.authnMaterial.jwksEncryptionKey | b64enc | quote }}
+  second-factor-encryption-key-hex: {{ required "authnMaterial.secondFactorEncryptionKey is required" .Values.authnMaterial.secondFactorEncryptionKey | b64enc | quote }}

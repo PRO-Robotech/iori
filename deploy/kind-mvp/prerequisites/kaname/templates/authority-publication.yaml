@@ -1,0 +1,55 @@
+{{- $fingerprint := required "authnMaterial.bootstrapPublicKeySHA256 is required" .Values.authnMaterial.bootstrapPublicKeySHA256 -}}
+{{- if not (regexMatch "^[0-9a-f]{64}$" $fingerprint) -}}
+{{- fail "authnMaterial.bootstrapPublicKeySHA256 requires the SHA-256 of the bootstrap public PEM" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaname-publication-owner
+  namespace: {{ .Release.Namespace }}
+data:
+  {{- range $name := list "prepare-database.sh" "writer-seats.sql" "authority-runtime-role.sql" "migration-version" "publish.sh" }}
+  {{ $name }}: {{ required (printf "publication asset files/%s is missing" $name) ($.Files.Get (printf "files/%s" $name)) | quote }}
+  {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: kaname-initial-publication
+  namespace: {{ .Release.Namespace }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 600
+  template:
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        {{- range $step := list (dict "name" "prepare-database" "phase" "prepare" "postgres" true) (dict "name" "publish-catalog" "phase" "publish") (dict "name" "enroll-writer-seats" "phase" "seats" "postgres" true) }}
+        {{- include "kaname-installation.publicationContainer" (list $ $step $fingerprint) | nindent 8 }}
+        {{- end }}
+      containers:
+        {{- include "kaname-installation.publicationContainer" (list $ (dict "name" "complete-publication" "phase" "complete") $fingerprint) | nindent 8 }}
+      volumes:
+        - name: work
+          emptyDir: {}
+        - name: owner
+          configMap:
+            name: kaname-publication-owner
+        - name: delivery
+          configMap:
+            name: kaname-authority-delivery
+        - name: postgres-ca
+          secret:
+            secretName: kaname-postgres-ca
+            items:
+              - key: ca.crt
+                path: ca.crt

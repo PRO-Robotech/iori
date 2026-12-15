@@ -1,0 +1,122 @@
+{{- $db := .Values.database -}}
+{{- $owner := required "database.passwords.owner is required" $db.passwords.owner -}}
+{{- $runtime := required "database.passwords.runtime is required" $db.passwords.runtime -}}
+{{- $writer := required "database.passwords.roleWriter is required" $db.passwords.roleWriter -}}
+{{- if or (eq $owner $runtime) (eq $owner $writer) (eq $runtime $writer) -}}
+{{- fail "Kaname database roles require distinct passwords" -}}
+{{- end -}}
+{{- if or (ne .Values.kaname.name "kaname") (ne .Release.Namespace "prt-kaname") -}}
+{{- fail "This installation uses service kaname in namespace prt-kaname" -}}
+{{- end -}}
+{{- if not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.kaname.image) -}}
+{{- fail "kaname.image must be the verified Kaname image by digest" -}}
+{{- end -}}
+{{- if or (ne .Values.kaname.authorityProtocol.participation "participant") (ne (toString (index .Values.kaname.env "KANAME_AUTHORITY_PROTOCOL__FULL_SEMANTICS")) "true") (not (empty .Values.kaname.authorityProtocol.bootstrapRuntimeRole)) -}}
+{{- fail "This installation requires Kaname FULL participant mode and separate native publication" -}}
+{{- end -}}
+{{- $host := "kaname-postgres-rw.prt-kaname.svc" -}}
+{{- $tls := "sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt" -}}
+{{- $profiles := list
+  (dict "name" "kaname-postgres-app" "role" "kaname_migrator" "password" $owner)
+  (dict "name" "kaname-postgres-runtime-password" "role" "kaname_runtime" "password" $runtime)
+  (dict "name" "kaname-postgres-writer-password" "role" "kaname_role_writer" "password" $writer)
+-}}
+{{- range $profile := $profiles }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $profile.name }}
+  namespace: {{ $.Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+  labels:
+    cnpg.io/reload: "true"
+type: kubernetes.io/basic-auth
+data:
+  username: {{ $profile.role | b64enc | quote }}
+  password: {{ $profile.password | b64enc | quote }}
+{{- end }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kaname-postgres-migration-dsn
+  namespace: {{ .Release.Namespace }}
+type: Opaque
+data:
+  dsn: {{ printf "postgres://kaname_migrator:%s@%s:5432/kaname?%s" ($owner | urlquery | replace "+" "%20") $host $tls | b64enc | quote }}
+  executor: {{ printf "postgres://kaname_role_writer:%s@%s:5432/kaname?%s" ($writer | urlquery | replace "+" "%20") $host $tls | b64enc | quote }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: kaname-postgres
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  imageName: {{ $db.image | quote }}
+  instances: 1
+  enableSuperuserAccess: false
+  bootstrap:
+    initdb:
+      database: kaname
+      owner: kaname_migrator
+      secret:
+        name: kaname-postgres-app
+      dataChecksums: true
+      encoding: UTF8
+      localeCollate: en_US.utf8
+      localeCType: en_US.utf8
+  postgresql:
+    pg_hba:
+      - hostnossl kaname kaname_migrator,kaname_runtime,kaname_role_writer all reject
+      - hostssl kaname kaname_migrator,kaname_runtime,kaname_role_writer all scram-sha-256
+  storage:
+    storageClass: {{ $db.storageClass | quote }}
+    size: {{ $db.size | quote }}
+{{- range $profile := rest $profiles }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: {{ trimSuffix "-password" $profile.name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  cluster:
+    name: kaname-postgres
+  name: {{ $profile.role }}
+  login: true
+  inherit: false
+  superuser: false
+  createdb: false
+  createrole: false
+  password:
+    mode: secret
+    secret: {{ $profile.name }}
+  databaseRoleReclaimPolicy: retain
+{{- end }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: kaname-postgres-database
+  namespace: {{ .Release.Namespace }}
+spec:
+  cluster:
+    name: kaname-postgres
+  name: kaname
+  owner: kaname_migrator
+  databaseReclaimPolicy: retain
+  permissions:
+    connect:
+      - name: public
+        type: revoke
+      - name: kaname_runtime
+        type: grant
+      - name: kaname_role_writer
+        type: grant
+    temporary:
+      - name: public
+        type: revoke

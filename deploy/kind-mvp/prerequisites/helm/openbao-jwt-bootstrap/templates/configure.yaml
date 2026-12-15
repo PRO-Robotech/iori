@@ -1,0 +1,115 @@
+{{- if eq .Values.phase "configure" -}}
+{{- $name := printf "%s-configure" .Release.Name | trunc 63 | trimSuffix "-" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+data:
+  configure.py: |-
+    {{- .Files.Get "files/configure.py" | nindent 4 }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: openbao-jwt-bootstrap
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prt-kaname
+          podSelector:
+            matchLabels:
+              app: kaname
+      ports:
+        - {protocol: TCP, port: 9096}
+        - {protocol: TCP, port: 9097}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+              app.kubernetes.io/instance: openbao
+              component: server
+      ports:
+        - {protocol: TCP, port: 8200}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 210
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openbao-jwt-bootstrap
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: configure
+          image: docker.io/library/python:3.13-alpine@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-B", "/etc/iori-run/configure.py"]
+          resources:
+            requests: {cpu: 20m, memory: 24Mi}
+            limits: {cpu: 200m, memory: 96Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: script, mountPath: /etc/iori-run, readOnly: true}
+            - {name: trust, mountPath: /etc/iori-trust, readOnly: true}
+            - {name: credential, mountPath: /etc/iori-client, readOnly: true}
+      volumes:
+        - name: script
+          configMap:
+            name: {{ $name }}
+        - name: trust
+          projected:
+            sources:
+              - configMap:
+                  name: openbao-iori-jwt-bootstrap
+                  items:
+                    - {key: jwt-config.json, path: jwt-config.json}
+                    - {key: jwt-role.json, path: jwt-role.json}
+                    - {key: kaname-ca.crt, path: kaname-ca.crt}
+              - configMap:
+                  name: openbao-ca
+                  items:
+                    - {key: ca.crt, path: openbao-ca.crt}
+        - name: credential
+          secret:
+            secretName: openbao-iori-jwt-bootstrap-client
+            defaultMode: 0440
+{{- end }}

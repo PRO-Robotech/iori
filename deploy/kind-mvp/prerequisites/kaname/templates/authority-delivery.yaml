@@ -1,0 +1,27 @@
+{{- $delivery := .Values.publication.manifests -}}
+{{- if not $delivery -}}
+{{- fail "publication.manifests must contain the desired authority delivery" -}}
+{{- end -}}
+{{- $keys := list -}}
+{{- range .Values.kaname.moduleManifests.configMaps -}}
+  {{- if eq .name "kaname-authority-delivery" -}}
+    {{- $keys = concat $keys .keys -}}
+  {{- else -}}
+    {{- fail "Pass all authority documents through publication.manifests and kaname-authority-delivery" -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (deepEqual (sortAlpha $keys) (keys $delivery | sortAlpha)) -}}
+{{- fail "publication.manifests must match the projected keys of ConfigMap kaname-authority-delivery" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaname-authority-delivery
+  namespace: {{ .Release.Namespace }}
+data:
+  {{- range $file, $manifest := $delivery }}
+    {{- if not (regexMatch "^[[:alnum:]_-][[:alnum:]_.-]*\\.iam\\.yaml$" $file) }}
+      {{- fail (printf "invalid delivered authority manifest name: %s" $file) }}
+    {{- end }}
+  {{ $file | quote }}: {{ required (printf "publication.manifests.%s is empty" $file) $manifest | quote }}
+  {{- end }}

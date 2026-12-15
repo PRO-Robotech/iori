@@ -23,6 +23,7 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 helm install cnpg "$cache/cloudnative-pg-0.30.0.tgz" -n prt-cnpg --create-namespace --wait -f "$prereq/cloudnative-pg.yaml"
 
 helm install openbao-materials "$prereq/helm/provider-materials" -n prt-openbao --create-namespace --wait --set profile=openbao
+helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" -n prt-openbao --create-namespace --wait --set phase=prepare --set-file kanameCaPem="$KANAME_CA"
 helm install openbao "$cache/openbao-0.30.8.tgz" -n prt-openbao --create-namespace --wait -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml"
 
 helm install zot-materials "$prereq/helm/provider-materials" -n prt-zot --create-namespace --wait --set profile=zot
@@ -34,6 +35,7 @@ helm install envoy "$cache/gateway-helm-v1.10.1.tgz" -n prt-envoy --create-names
 helm install envoy-class "$prereq/helm/envoy-class" -n prt-envoy --create-namespace --wait
 
 helm install iori-victoria-operator "$cache/victoria-metrics-operator-0.69.0.tgz" -n prt-observability --create-namespace --wait -f "$prereq/victoria-operator.yaml"
+helm install iori-observability "$prereq/../../observability" -n prt-observability --create-namespace --wait -f "$prereq/observability.yaml" --set-string clusterId="$IORI_CLUSTER_ID"
 
 helm install iori-kyverno-rbac "$prereq/helm/kyverno-admission-rbac" -n prt-kyverno --create-namespace --wait
 helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-namespace --wait -f "$prereq/kyverno.yaml"
@@ -41,7 +43,26 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Укажите `gatewayClassName: envoy` в values прикладных маршрутов. OpenBao на Kind использует ключ автозапечатывания из отдельного Secret и декларативную инициализацию. Для приёмки проверьте `initialized=true` и `sealed=false` по HTTPS с доверенным CA. В Zot анонимный запрос к `/v2/` получает 401. Reader и publisher работают с префиксом `iori/**`. Kyverno использует отдельный [Helm-релиз RBAC](helm/kyverno-admission-rbac/README.md).
 
-После базовых зависимостей устанавливаются базы через CNPG, Kaname в `prt-kaname` и Iori в `prt-iori`. База Iori устанавливается отдельным релизом с [iori-postgres.yaml](iori-postgres.yaml). Допуск WAL хранится в `WALAdmission`, физической репликацией управляет CNPG. Victoria наблюдает `prt-observability`, там располагаются ресурсы `VLSingle` и `VMSingle`. [Контракт допуска WAL](../../postgresql/wal-admission-mvp.md) · [Установка Iori](../../iori/README.md)
+После инфраструктуры установите PostgreSQL Iori, затем Kaname с собственной базой CNPG. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
+
+```bash
+helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
+  -f "$prereq/iori-postgres.yaml" \
+  --set-file "postgresql.walObservationSQL=$prereq/../../postgresql/wal-observation-functions.sql"
+
+helm install kaname "$prereq/helm/kaname-installation-0.1.0.tgz" \
+  -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
+  -f "$KANAME_VALUES" \
+  --set-file "publication.manifests.iori\.iam\.yaml=$prereq/../../kaname/iori.iam.yaml" \
+  --set-file "publication.manifests.iori-installation\.iam\.yaml=$prereq/../../kaname/iori-installation.iam.yaml"
+
+helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
+  -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure
+```
+
+Архив `kaname-installation-0.1.0.tgz` собран из закреплённого дерева Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51`. Его SHA-256 `fdf9cdc6ed537dc21c67639bc17c41fced42703bb31481af22edbe3673a561bd`. Архив входит в проверяемую опись поставки Iori. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра.
+
+Установите Iori в `prt-iori` по его чарту. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки не содержит KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`; привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 
 ## Текущий Kind с действующими провайдерами
 

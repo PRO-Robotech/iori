@@ -2,7 +2,7 @@
 server:
   ha:
     apiAddr: https://openbao.prt-openbao.svc.cluster.local:8200
-  extraArgs: "-config=/etc/iori-bootstrap/openbao.hcl"
+  extraArgs: "-config=/etc/iori-bootstrap"
   volumes:
     - name: mvp-tls
       secret:
@@ -18,8 +18,18 @@ server:
         items:
           - {key: key, path: key}
     - name: bootstrap
-      configMap:
-        name: openbao-kind-bootstrap
+      projected:
+        sources:
+          - configMap:
+              name: openbao-kind-bootstrap
+          - configMap:
+              name: openbao-iori-jwt-bootstrap
+              optional: true
+              items:
+                - {key: zz-jwt-authority.hcl, path: zz-jwt-authority.hcl}
+                - {key: jwt-reader.policy, path: jwt-reader.policy}
+                - {key: jwt-writer.policy, path: jwt-writer.policy}
+                - {key: client.crt, path: client.crt}
   volumeMounts:
     - name: mvp-tls
       mountPath: /etc/iory-tls
@@ -63,6 +73,11 @@ extraObjects:
             path = "sys/auth/iori-kind"
             data = {
               type = "jwt"
+              local = false
+              config = {
+                case_sensitive_alias = true
+                token_type = "service"
+              }
             }
           }
         }

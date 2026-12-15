@@ -1,0 +1,115 @@
+{{- if eq .Values.phase "prepare" -}}
+{{- $kanameCA := required "prepare requires the public Kaname serving CA in kanameCaPem" .Values.kanameCaPem -}}
+{{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $kanameCA) (not (contains "PRIVATE KEY" $kanameCA))) -}}
+{{- fail "kanameCaPem must contain the public CA certificate only" -}}
+{{- end -}}
+{{- $client := genSelfSignedCert "iori-jwt-bootstrap" nil nil 1 -}}
+{{- $expires := dateInZone "2006-01-02T15:04:05Z" (dateModify "1h" now) "UTC" -}}
+{{- $config := dict
+    "bound_issuer" "https://kaname.prt-kaname.svc.cluster.local:9096"
+    "jwks_url" "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json"
+    "jwks_ca_pem" $kanameCA
+    "jwt_supported_algs" "ES256"
+    "default_role" ""
+-}}
+{{- $role := dict
+    "role_type" "jwt" "user_claim" "sub" "user_claim_json_pointer" false "groups_claim" ""
+    "bound_audiences" "https://openbao.prt-openbao.svc.cluster.local:8200"
+    "token_policies_template_claims" false "token_no_default_policy" true "token_type" "service"
+    "token_ttl" "5s" "token_explicit_max_ttl" "5s" "token_max_ttl" "5s" "token_period" "0s"
+    "clock_skew_leeway" "-1" "expiration_leeway" "-1" "not_before_leeway" "-1"
+    "verbose_oidc_logging" false
+-}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-iori-jwt-bootstrap
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  client.crt: {{ $client.Cert | quote }}
+  kaname-ca.crt: {{ $kanameCA | quote }}
+  jwt-config.json: {{ $config | toJson | quote }}
+  jwt-role.json: {{ $role | toJson | quote }}
+  jwt-reader.policy: |
+    {{- range list "sys/mounts/auth/iori-kind" "auth/iori-kind/config" "auth/iori-kind/role/kaname" }}
+    path {{ . | quote }} {
+      capabilities = ["read"]
+      expiration = {{ $expires | quote }}
+    }
+    {{- end }}
+    path "auth/token/revoke-self" {
+      capabilities = ["update"]
+      expiration = {{ $expires | quote }}
+    }
+  jwt-writer.policy: |
+    {{- range $path, $fields := dict "auth/iori-kind/config" $config "auth/iori-kind/role/kaname" $role }}
+    path {{ $path | quote }} {
+      capabilities = ["create", "update"]
+      expiration = {{ $expires | quote }}
+      required_parameters = {{ keys $fields | sortAlpha | toJson }}
+      allowed_parameters = {
+        {{- range $field, $value := $fields }}
+        {{ $field | quote }} = [{{ $value | toJson }}]
+        {{- end }}
+      }
+    }
+    {{- end }}
+    path "auth/token/revoke-self" {
+      capabilities = ["update"]
+      expiration = {{ $expires | quote }}
+    }
+  zz-jwt-authority.hcl: |
+    initialize "iori_jwt_authority" {
+      {{- range $purpose, $file := dict "read" "jwt-reader.policy" "write" "jwt-writer.policy" }}
+      request "policy_{{ $purpose }}" {
+        operation = "update"
+        path = "sys/policies/acl/iori-jwt-bootstrap-{{ $purpose }}"
+        data = {
+          policy = {
+            eval_source = "file"
+            eval_type = "string"
+            path = "/etc/iori-bootstrap/{{ $file }}"
+          }
+        }
+      }
+      {{- end }}
+      request "cert_mount" {
+        operation = "update"
+        path = "sys/auth/iori-jwt-bootstrap"
+        data = {
+          type = "cert"
+        }
+      }
+      {{- range list "read" "write" }}
+      request "cert_role_{{ . }}" {
+        operation = "update"
+        path = "auth/iori-jwt-bootstrap/certs/{{ . }}"
+        data = {
+          certificate = {
+            eval_source = "file"
+            eval_type = "string"
+            path = "/etc/iori-bootstrap/client.crt"
+          }
+          token_policies = ["iori-jwt-bootstrap-{{ . }}"]
+          token_ttl = 60
+          token_max_ttl = 60
+          token_explicit_max_ttl = 60
+          token_no_default_policy = true
+          token_type = "service"
+        }
+      }
+      {{- end }}
+    }
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openbao-iori-jwt-bootstrap-client
+  namespace: {{ .Release.Namespace }}
+immutable: true
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $client.Cert | b64enc | quote }}
+  tls.key: {{ $client.Key | b64enc | quote }}
+{{- end }}

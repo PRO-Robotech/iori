@@ -1,0 +1,115 @@
+"""Build the standalone Helm artifact from the exact Kaname Git object."""
+
+import argparse
+import gzip
+import hashlib
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tarfile
+import tempfile
+
+import yaml
+
+
+HERE = Path(__file__).resolve().parent
+REVISION = "ee086fc06352939e1e9a13771b0b98f1c66ccd51"
+CHART_TREE = "e654caf7765cede64fdab1a40eb1fbf32ed4ef7e"
+
+
+def merge(base, overlay):
+    for name, value in overlay.items():
+        if isinstance(value, dict) and isinstance(base.get(name), dict):
+            merge(base[name], value)
+        else:
+            base[name] = value
+
+
+def normalize_package(package, destination):
+    with tarfile.open(package, "r:gz") as source, destination.open("wb") as out:
+        with gzip.GzipFile(filename="", fileobj=out, mode="wb", mtime=0) as compressed:
+            with tarfile.open(fileobj=compressed, mode="w", format=tarfile.USTAR_FORMAT) as target:
+                for file in sorted(source.getmembers(), key=lambda item: item.name):
+                    if not file.isfile():
+                        raise ValueError(f"unexpected Helm archive member: {file.name}")
+                    header = tarfile.TarInfo(file.name)
+                    header.size = file.size
+                    header.mode = file.mode
+                    with source.extractfile(file) as contents:
+                        target.addfile(header, contents)
+
+
+def assemble(repository, output):
+    git = ["git", "-C", str(repository)]
+    tree = subprocess.check_output(git + ["rev-parse", f"{REVISION}:deploy"], text=True).strip()
+    if tree != CHART_TREE:
+        raise ValueError(f"unexpected Kaname deployment tree: {tree}")
+
+    with tempfile.TemporaryDirectory(prefix="kaname-helm-") as directory:
+        scratch = Path(directory)
+        upstream = scratch / "upstream"
+        upstream.mkdir()
+        archive = scratch / "upstream.tar"
+        paths = ["deploy/Chart.yaml", "deploy/values.yaml", "deploy/values.prod.yaml",
+                 "deploy/templates", "deploy/sql/authority-runtime-role.sql", "LICENSE"]
+        with archive.open("wb") as result:
+            subprocess.run(git + ["archive", REVISION, *paths], stdout=result, check=True)
+        with tarfile.open(archive) as source:
+            source.extractall(upstream, filter="data")
+
+        installation = scratch / "chart"
+        installation.mkdir()
+        for item in ("Chart.yaml", "values.yaml", "README.md"):
+            shutil.copy2(HERE / item, installation / item)
+        shutil.copytree(HERE / "templates", installation / "templates")
+        shutil.copytree(HERE / "files", installation / "files")
+        dependency = installation / "upstream/kaname"
+        (installation / "upstream").mkdir()
+        shutil.move(upstream / "deploy", dependency)
+        shutil.copy2(upstream / "LICENSE", dependency / "LICENSE")
+
+        patch = HERE / "patches/postgres-ca.patch"
+        subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
+        subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)
+
+        default = dependency / "values.yaml"
+        production = dependency / "values.prod.yaml"
+        profile = yaml.safe_load(default.read_text())
+        merge(profile, yaml.safe_load(production.read_text()))
+        default.write_text(yaml.safe_dump(profile, sort_keys=False))
+
+        # Keep the owner SQL available to the separate publication release.
+        documents = installation / "files"
+        shutil.copy2(dependency / "sql/authority-runtime-role.sql", documents)
+        migration_names = subprocess.check_output(
+            git + ["ls-tree", "--name-only", f"{REVISION}:internal/migrations"], text=True)
+        versions = [int(match.group(1)) for name in migration_names.splitlines()
+                    if (match := re.fullmatch(r"(\d+)_.*\.sql", name))]
+        (documents / "migration-version").write_text(f"{max(versions)}\n")
+        shutil.rmtree(dependency / "sql")
+        (installation / "PROVENANCE").write_text(
+            f"Kaname revision {REVISION}\nDeployment tree {CHART_TREE}\n"
+            f"PostgreSQL CA patch SHA-256 {hashlib.sha256(patch.read_bytes()).hexdigest()}\n"
+        )
+
+        subprocess.run(["helm", "dependency", "update", "--skip-refresh", str(installation)], check=True)
+        shutil.rmtree(installation / "upstream")
+        lock = installation / "Chart.lock"
+        resolved = yaml.safe_load(lock.read_text())
+        resolved["generated"] = "1970-01-01T00:00:00Z"
+        lock.write_text(yaml.safe_dump(resolved, sort_keys=False))
+
+        subprocess.run(["helm", "package", str(installation), "--destination", str(scratch)], check=True)
+        package, = scratch.glob("*.tgz")
+        output.mkdir(parents=True, exist_ok=True)
+        normalize_package(package, output / package.name)
+        print(output / package.name)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("kaname_repository", type=Path)
+    parser.add_argument("output_directory", type=Path)
+    args = parser.parse_args()
+    assemble(args.kaname_repository.resolve(), args.output_directory.resolve())

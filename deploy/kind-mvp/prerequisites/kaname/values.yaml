@@ -1,0 +1,105 @@
+database:
+  image: ghcr.io/cloudnative-pg/postgresql:16.16-202612140810-standard-trixie@sha256:fc1d69e76b6af748870952705311c14d5b33df7f0d8306fa045bd67c91e32241
+  storageClass: standard
+  size: 2Gi
+  passwords:
+    owner: ""
+    runtime: ""
+    roleWriter: ""
+
+tls:
+  server:
+    certificate: ""
+    privateKey: ""
+    caCertificate: ""
+  client:
+    certificate: ""
+    privateKey: ""
+    caCertificate: ""
+
+authnMaterial:
+  bootstrapSigner: ""
+  bootstrapPublicKeySHA256: ""
+  jwksEncryptionKey: ""
+  secondFactorEncryptionKey: ""
+
+publication:
+  manifests: {}
+
+kaname:
+  name: kaname
+  image: ""
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+  alertRules:
+    enabled: false
+  authorityProtocol:
+    participation: participant
+    bootstrapRuntimeRole: ""
+  apiServer:
+    registryToken:
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096/iam/token
+      service: zot.prt-zot.svc.cluster.local
+  authn:
+    domain: kaname.prt-kaname.svc.cluster.local
+    accessKeys:
+      origins: [https://kaname.prt-kaname.svc.cluster.local:9096]
+      rpId: kaname.prt-kaname.svc.cluster.local
+    login:
+      cookieDomain: none
+    tokenSigning:
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+    clientToken:
+      allowedAudiences: zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096
+      defaultAudience: https://kaname.prt-kaname.svc.cluster.local:9096
+    presentedCredential:
+      audience: https://kaname.prt-kaname.svc.cluster.local:9096
+    moduleIdentities:
+      - prt-kaname/kacho-api-gateway=edge@internal
+      - prt-kaname/kacho-kaname=edge@internal
+    trustedForwarderSANs:
+      - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
+      - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
+  db:
+    caSecretName: kaname-postgres-ca
+    caSecretKey: ca.crt
+    host: kaname-postgres-rw.prt-kaname.svc
+    migrationDSNSecretName: kaname-postgres-migration-dsn
+    migrationDSNSecretKey: dsn
+    name: kaname
+    passwordSecretName: kaname-postgres-runtime-password
+    passwordSecretKey: password
+    port: 5432
+    user: kaname_runtime
+  env:
+    KANAME_AUTHORITY_PROTOCOL__FULL_SEMANTICS: "true"
+    KANAME_AUTHN__BOOTSTRAP_MINT__ALLOWED_CLIENT_SANS: spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder
+    KANAME_BOOTSTRAP_TOKEN_AUDIENCE: https://kaname.prt-kaname.svc.cluster.local:9096
+    KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__MAX_CONNS: "4"
+    KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__PASSWORD_FROM_ENV: KANAME_ROLE_WRITER_PASSWORD
+    KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__USER: kaname_role_writer
+    KANAME_REPOSITORY__POSTGRES__URL: postgres://kaname_runtime@kaname-postgres-rw.prt-kaname.svc:5432/kaname?sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt
+  inviteMail:
+    caBundleFile: /etc/kaname/tls/server/ca.crt
+    loginUrl: https://kaname.prt-kaname.svc.cluster.local:9096/login
+    relay: ""
+    from: ""
+    tlsMode: implicit
+  registrationAccountWriters:
+    retireClusterWriter: true
+    assignments: []
+    disabled: []
+  repository:
+    postgres:
+      maxConns: 12
+      sslMode: verify-full
+  secrets:
+    KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM:
+      secretKey: bootstrap-signer.pem
+      secretName: kaname-authn
+    KANAME_ROLE_WRITER_PASSWORD:
+      secretKey: password
+      secretName: kaname-postgres-writer-password
+  tls:
+    secretName: kaname-server-tls
+    clientSecretName: kaname-client-tls

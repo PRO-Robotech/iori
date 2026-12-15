@@ -1,0 +1,117 @@
+--- a/templates/_helpers.tpl
++++ b/templates/_helpers.tpl
+@@ -624,3 +624,18 @@
+ {{- end -}}
+ {{- end -}}
+ {{- end -}}
++
++{{- define "kaname-svc.databaseCAVolume" -}}
++- name: postgres-ca
++  secret:
++    secretName: {{ .Values.db.caSecretName | quote }}
++    items:
++      - key: {{ .Values.db.caSecretKey | default "ca.crt" | quote }}
++        path: ca.crt
++{{- end -}}
++
++{{- define "kaname-svc.databaseCAMount" -}}
++- name: postgres-ca
++  mountPath: /etc/kaname/postgres-ca
++  readOnly: true
++{{- end -}}
+--- a/templates/authority-publication-follower.yaml
++++ b/templates/authority-publication-follower.yaml
+@@ -40,6 +40,10 @@
+         fsGroup: 65532
+         seccompProfile:
+           type: RuntimeDefault
++      {{- if .Values.db.caSecretName }}
++      volumes:
++        {{- include "kaname-svc.databaseCAVolume" . | nindent 8 }}
++      {{- end }}
+       containers:
+         - name: authority-publications
+           image: {{ .Values.image | quote }}
+@@ -57,6 +61,10 @@
+             readOnlyRootFilesystem: true
+             capabilities:
+               drop: ["ALL"]
++          {{- if .Values.db.caSecretName }}
++          volumeMounts:
++            {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
++          {{- end }}
+           resources:
+             {{- toYaml $follower.resources | nindent 12 }}
+ {{- end }}
+--- a/templates/deployment.yaml
++++ b/templates/deployment.yaml
+@@ -230,6 +230,9 @@
+           type: RuntimeDefault
+       {{- $tls := .Values.tls | default dict }}
+       volumes:
++        {{- if .Values.db.caSecretName }}
++        {{- include "kaname-svc.databaseCAVolume" . | nindent 8 }}
++        {{- end }}
+         - name: config
+           configMap:
+             name: {{ .Values.name }}-config
+@@ -295,11 +298,17 @@
+             readOnlyRootFilesystem: true
+             capabilities:
+               drop: ["ALL"]
+-          {{- if not (or .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey) }}
++          {{- $mountMigrationConfig := not (or .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey) }}
++          {{- if or $mountMigrationConfig .Values.db.caSecretName }}
+           volumeMounts:
++            {{- if $mountMigrationConfig }}
+             - name: config
+               mountPath: /etc/kaname
+               readOnly: true
++            {{- end }}
++            {{- if .Values.db.caSecretName }}
++            {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
++            {{- end }}
+           {{- end }}
+           env:
+             {{- if or .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey }}
+@@ -338,11 +347,16 @@
+             readOnlyRootFilesystem: true
+             capabilities:
+               drop: ["ALL"]
+-          {{- if $mmList }}
++          {{- if or $mmList .Values.db.caSecretName }}
+           volumeMounts:
++            {{- if $mmList }}
+             - name: module-manifests
+               mountPath: {{ $mmDir | quote }}
+               readOnly: true
++            {{- end }}
++            {{- if .Values.db.caSecretName }}
++            {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
++            {{- end }}
+           {{- end }}
+           env:
+             - name: MIGRATOR_DSN
+@@ -432,6 +446,9 @@
+             - name: config
+               mountPath: /etc/kaname
+               readOnly: true
++            {{- if .Values.db.caSecretName }}
++            {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
++            {{- end }}
+             {{- if $tls.secretName }}
+             - name: tls-server
+               mountPath: {{ printf "%s/server" (required "tls.mountPath не задан при объявленном tls.secretName: путь монтирования обязан быть назван явно — иначе ручки рёбер называют файлы, которых в поде нет" $tls.mountPath) | quote }}
+--- a/values.yaml
++++ b/values.yaml
+@@ -193,6 +193,10 @@
+ # который оператор только что назвал. Имя базы к тому же есть канон продукта и
+ # держится гейтом дерева (`deploy/iam_database_named_for_its_product_test.go`).
+ db:
++  # Optional public PostgreSQL CA. The selected key is mounted read-only at
++  # /etc/kaname/postgres-ca/ca.crt for DB clients in this chart.
++  caSecretName: ""
++  caSecretKey: ca.crt
+   host: ""
+   port: "5432"
+   user: iam

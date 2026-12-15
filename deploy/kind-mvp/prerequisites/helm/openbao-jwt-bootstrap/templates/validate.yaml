@@ -1,0 +1,9 @@
+{{- if ne .Release.Namespace "prt-openbao" -}}
+{{- fail "The OpenBao JWT bootstrap uses the pinned prt-openbao service origin." -}}
+{{- end -}}
+{{- if not (has .Values.phase (list "prepare" "configure")) -}}
+{{- fail "Choose the prepare or configure phase." -}}
+{{- end -}}
+{{- if .Release.IsUpgrade -}}
+{{- fail "The OpenBao JWT bootstrap phases are separate install releases." -}}
+{{- end -}}

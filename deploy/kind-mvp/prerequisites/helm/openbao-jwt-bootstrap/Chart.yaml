@@ -1,0 +1,6 @@
+apiVersion: v2
+name: openbao-jwt-bootstrap
+description: Provision the narrowly scoped Iori JWT profile on OpenBao for the Kind stand
+type: application
+version: 0.1.0
+appVersion: "2.7.3"
