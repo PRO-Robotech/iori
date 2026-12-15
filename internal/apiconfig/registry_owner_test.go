@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,57 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/registry"
 )
+
+func TestOpenRegistryOwnerScopeProfiles(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	certificate, key := writeTLSFiles(t, directory)
+	project := registryOwnerProject{AccountID: "account", ProjectID: "project", ProfileID: "default", Repositories: []string{"team/image"}}
+	for _, test := range []struct {
+		name     string
+		empty    bool
+		projects []registryOwnerProject
+		wantErr  string
+	}{
+		{name: "empty owner", empty: true},
+		{name: "project owner", projects: []registryOwnerProject{project}},
+		{name: "missing scopes", wantErr: "explicit emptyScopes"},
+		{name: "conflicting empty mode", empty: true, projects: []registryOwnerProject{project}, wantErr: "explicit emptyScopes"},
+		{name: "duplicate project", projects: []registryOwnerProject{project, project}, wantErr: "unique project scopes"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := map[string]any{
+				"version": 1, "installationId": "installation", "registryId": "registry",
+				"callerUri": "spiffe://iam.test/installation/iori-api", "timeout": "2s",
+				"listen":   ControllerListener{Address: ":8443", CertificateFile: certificate, KeyFile: key, ClientCAFile: certificate},
+				"upstream": registryOwnerUpstream{Origin: "https://registry.example", CAFile: certificate},
+				"profiles": map[string]any{"default": map[string]any{"platforms": []string{"linux/amd64"}}},
+			}
+			if test.empty {
+				input["emptyScopes"] = true
+			}
+			if test.projects != nil {
+				input["projectScopes"] = test.projects
+			}
+			raw, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			server, closeOwner, err := OpenRegistryOwner(writeFile(t, directory, "owner.json", raw, 0600))
+			if closeOwner != nil {
+				defer closeOwner()
+			}
+			if test.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantErr) {
+					t.Fatalf("manifest owner error = %v, want %q", err, test.wantErr)
+				}
+				return
+			}
+			if err != nil || server.Handler == nil || server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert {
+				t.Fatalf("manifest owner did not open with verified client TLS: %v", err)
+			}
+		})
+	}
+}
 
 func TestRegistryOwnerLoadsReadOnlyAttestationSource(t *testing.T) {
 	directory := protectedFixtureDir(t)

@@ -291,6 +291,124 @@ func TestManifestOwnerRejectsUntrustedRequestsBeforeOCI(t *testing.T) {
 	}
 }
 
+func TestManifestOwnerProjectScopes(t *testing.T) {
+	var reads int
+	backend := ownerBackendFixture{check: func(_ context.Context, item manifestItem, _ PlatformProfile) manifestResult {
+		reads++
+		return manifestResult{ItemID: item.ItemID, Result: ociMismatch}
+	}}
+	config := ownerConfiguration()
+	request := ownerManifestRequest()
+	project := request.Address.project()
+	config.Projects = map[OwnerProject]OwnerScope{project: config.Environments[testAddress]}
+	delete(config.Environments, testAddress)
+	handler, err := newManifestOwner(config, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified := ownerVerifiedTLS(t, ownerCaller)
+	for _, test := range []struct {
+		name   string
+		change func(*manifestRequest)
+		peer   *tls.ConnectionState
+		want   int
+	}{
+		{"new application and environment", func(r *manifestRequest) {
+			r.Address.ApplicationID, r.Address.EnvironmentID = "new-app", "new-env"
+		}, verified, http.StatusOK},
+		{"new environment", func(r *manifestRequest) { r.Address.EnvironmentID = "other-env" }, verified, http.StatusOK},
+		{"another account", func(r *manifestRequest) { r.Address.AccountID = "other-account" }, verified, http.StatusForbidden},
+		{"another project", func(r *manifestRequest) { r.Address.ProjectID = "other-project" }, verified, http.StatusForbidden},
+		{"another profile", func(r *manifestRequest) { r.PlatformProfileID = "other-profile" }, verified, http.StatusForbidden},
+		{"another repository", func(r *manifestRequest) {
+			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: "team/other", Digest: requestedDigest})
+		}, verified, http.StatusForbidden},
+		{"invalid application", func(r *manifestRequest) { r.Address.ApplicationID = "*" }, verified, http.StatusBadRequest},
+		{"missing environment", func(r *manifestRequest) { r.Address.EnvironmentID = "" }, verified, http.StatusBadRequest},
+		{"another mTLS peer", func(*manifestRequest) {}, ownerVerifiedTLS(t, "spiffe://iam.test/installation/other"), http.StatusForbidden},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := ownerManifestRequest()
+			test.change(&request)
+			before := reads
+			w := serveManifestOwner(t, handler, ownerRequestJSON(t, request), test.peer)
+			if w.Code != test.want || (reads > before) != (test.want == http.StatusOK) {
+				t.Fatalf("manifest owner returned %d, want %d, made %d OCI reads", w.Code, test.want, reads-before)
+			}
+			if test.want == http.StatusOK {
+				response, err := decodeReply(w.Body.Bytes())
+				if err != nil || response.Address != request.Address {
+					t.Fatalf("project response lost exact environment correlation: %v, %v", response.Address, err)
+				}
+			}
+		})
+	}
+}
+
+func TestManifestOwnerExplicitEmptyScopes(t *testing.T) {
+	backend := ownerBackendFixture{check: func(context.Context, manifestItem, PlatformProfile) manifestResult {
+		t.Fatal("empty manifest scope reached the OCI reader")
+		return manifestResult{}
+	}}
+	config := ownerConfiguration()
+	config.Environments = nil
+	config.EmptyScopes = true
+	handler, err := newManifestOwner(config, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := serveManifestOwner(t, handler, ownerRequestJSON(t, ownerManifestRequest()), ownerVerifiedTLS(t, ownerCaller))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("empty manifest scope returned %d, want %d", w.Code, http.StatusForbidden)
+	}
+}
+
+func TestManifestOwnerRejectsInvalidScopes(t *testing.T) {
+	project := addressFromStore(testAddress).project()
+	scope := OwnerScope{PlatformProfileID: "initial", Repositories: []string{"team/image"}}
+	for _, test := range []struct {
+		name   string
+		change func(*OwnerConfig)
+	}{
+		{"implicit empty scopes", func(c *OwnerConfig) { c.Environments = nil }},
+		{"empty mode with environment scope", func(c *OwnerConfig) { c.EmptyScopes = true }},
+		{"empty mode with project scope", func(c *OwnerConfig) {
+			c.Environments = nil
+			c.Projects = map[OwnerProject]OwnerScope{project: scope}
+			c.EmptyScopes = true
+		}},
+		{"overlapping environment and project", func(c *OwnerConfig) {
+			c.Projects = map[OwnerProject]OwnerScope{project: scope}
+		}},
+		{"project wildcard", func(c *OwnerConfig) {
+			c.Projects = map[OwnerProject]OwnerScope{{AccountID: project.AccountID, ProjectID: "*"}: scope}
+		}},
+		{"missing project account", func(c *OwnerConfig) {
+			c.Projects = map[OwnerProject]OwnerScope{{ProjectID: project.ProjectID}: scope}
+		}},
+		{"unknown project profile", func(c *OwnerConfig) {
+			c.Environments = nil
+			c.Projects = map[OwnerProject]OwnerScope{project: {PlatformProfileID: "other", Repositories: scope.Repositories}}
+		}},
+		{"project repository wildcard", func(c *OwnerConfig) {
+			c.Environments = nil
+			c.Projects = map[OwnerProject]OwnerScope{project: {PlatformProfileID: "initial", Repositories: []string{"team/*"}}}
+		}},
+		{"repeated project repository", func(c *OwnerConfig) {
+			c.Environments = nil
+			c.Projects = map[OwnerProject]OwnerScope{project: {PlatformProfileID: "initial", Repositories: []string{"team/image", "team/image"}}}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := ownerConfiguration()
+			test.change(&config)
+			if _, err := newManifestOwner(config, ownerBackendFixture{}); err == nil {
+				t.Fatal("manifest owner accepted invalid scopes")
+			}
+		})
+	}
+}
+
 func TestManifestOwnerRejectsPolicyDriftBeforeCheckingImages(t *testing.T) {
 	policy, _ := testAttestationPolicy()
 	policy.UsableFor = time.Second

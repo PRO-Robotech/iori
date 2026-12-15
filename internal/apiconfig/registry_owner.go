@@ -28,7 +28,9 @@ type registryOwnerConfiguration struct {
 	Timeout        Duration                   `json:"timeout"`
 	Upstream       registryOwnerUpstream      `json:"upstream"`
 	Profiles       map[string]PlatformProfile `json:"profiles"`
+	EmptyScopes    bool                       `json:"emptyScopes,omitempty"`
 	Scopes         []registryOwnerScope       `json:"scopes"`
+	ProjectScopes  []registryOwnerProject     `json:"projectScopes,omitempty"`
 	Attestations   []registryOwnerAttestation `json:"trustedBuildPolicies,omitempty"`
 }
 
@@ -58,6 +60,13 @@ type registryOwnerUpstream struct {
 type registryOwnerScope struct {
 	Environment  EnvironmentProfile `json:"environment"`
 	Repositories []string           `json:"repositories"`
+}
+
+type registryOwnerProject struct {
+	AccountID    string   `json:"accountId"`
+	ProjectID    string   `json:"projectId"`
+	ProfileID    string   `json:"profileId"`
+	Repositories []string `json:"repositories"`
 }
 
 // OpenRegistryOwner loads the separate metadata owner's protected installation
@@ -92,6 +101,14 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 		}
 		scopes[address] = registry.OwnerScope{PlatformProfileID: env.ProfileID, Repositories: scope.Repositories}
 	}
+	projects := make(map[registry.OwnerProject]registry.OwnerScope, len(cfg.ProjectScopes))
+	for _, scope := range cfg.ProjectScopes {
+		project := registry.OwnerProject{AccountID: scope.AccountID, ProjectID: scope.ProjectID}
+		if _, duplicate := projects[project]; duplicate {
+			return nil, nil, errors.New("registry owner requires unique project scopes")
+		}
+		projects[project] = registry.OwnerScope{PlatformProfileID: scope.ProfileID, Repositories: scope.Repositories}
+	}
 	profiles := make(map[string]registry.PlatformProfile, len(cfg.Profiles))
 	for id, profile := range cfg.Profiles {
 		configured := registry.PlatformProfile{Platforms: profile.Platforms, TrustedBuildDigest: profile.TrustedBuildDigest}
@@ -123,7 +140,8 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 	}
 	handler, err := registry.NewOwner(registry.OwnerConfig{
 		InstallationID: cfg.InstallationID, CallerURI: cfg.CallerURI, RegistryID: cfg.RegistryID,
-		Timeout: cfg.Timeout.Value(), Profiles: profiles, Environments: scopes, Attestations: attestations,
+		Timeout: cfg.Timeout.Value(), Profiles: profiles, EmptyScopes: cfg.EmptyScopes,
+		Environments: scopes, Projects: projects, Attestations: attestations,
 	}, backend)
 	if err != nil {
 		backend.Close()

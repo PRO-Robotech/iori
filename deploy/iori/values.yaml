@@ -72,6 +72,9 @@ routeReference:
 
 registryOwner:
   enabled: false
+  emptyScopes: false
+  scopes: []
+  projectScopes: []
 
 vaultRoute:
   enabled: false

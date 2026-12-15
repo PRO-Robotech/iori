@@ -28,7 +28,9 @@ type OwnerConfig struct {
 	RegistryID     string
 	Timeout        time.Duration
 	Profiles       map[string]PlatformProfile
+	EmptyScopes    bool
 	Environments   map[store.Address]OwnerScope
+	Projects       map[OwnerProject]OwnerScope
 	Attestations   map[TrustedBuildPolicy]OwnerAttestationPolicy
 }
 
@@ -38,7 +40,13 @@ type OwnerAttestationPolicy struct {
 	ReadEnvelope func(context.Context, string, string) ([]byte, error)
 }
 
-// OwnerScope permits only the named profile and exact repository paths for an environment.
+// OwnerProject identifies the account and project whose environments may use a scope.
+type OwnerProject struct {
+	AccountID string
+	ProjectID string
+}
+
+// OwnerScope permits only the named profile and exact repository paths.
 type OwnerScope struct {
 	PlatformProfileID string
 	Repositories      []string
@@ -70,6 +78,7 @@ type manifestOwner struct {
 	registryID     string
 	timeout        time.Duration
 	environments   map[wireAddress]ownerScope
+	projects       map[OwnerProject]ownerScope
 	backend        ownerBackend
 }
 
@@ -84,8 +93,12 @@ func NewOwner(cfg OwnerConfig, backend *OCIBackend) (http.Handler, error) {
 
 func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, error) {
 	if !wireID.MatchString(cfg.InstallationID) || !wireID.MatchString(cfg.RegistryID) || !ownerhttp.ValidPeerURI(cfg.CallerURI) ||
-		cfg.Timeout <= 0 || len(cfg.Profiles) == 0 || len(cfg.Environments) == 0 {
-		return nil, errors.New("manifest owner requires an installation, caller URI, registry ID, timeout, profiles and environment scopes")
+		cfg.Timeout <= 0 || len(cfg.Profiles) == 0 {
+		return nil, errors.New("manifest owner requires an installation, caller URI, registry ID, timeout and profiles")
+	}
+	hasScopes := len(cfg.Environments) > 0 || len(cfg.Projects) > 0
+	if cfg.EmptyScopes == hasScopes {
+		return nil, errors.New("manifest owner requires scopes or explicit emptyScopes, exclusively")
 	}
 	profiles := make(map[string]PlatformProfile, len(cfg.Profiles))
 	for id, profile := range cfg.Profiles {
@@ -121,37 +134,68 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 	}
 	owner := &manifestOwner{
 		installationID: cfg.InstallationID, callerURI: cfg.CallerURI, registryID: cfg.RegistryID,
-		timeout: cfg.Timeout, environments: make(map[wireAddress]ownerScope, len(cfg.Environments)), backend: backend,
+		timeout: cfg.Timeout, backend: backend,
+		environments: make(map[wireAddress]ownerScope, len(cfg.Environments)),
+		projects:     make(map[OwnerProject]ownerScope, len(cfg.Projects)),
 	}
 	registryHost := backend.Host()
+	for project, scope := range cfg.Projects {
+		if !resourceID.MatchString(project.AccountID) || !resourceID.MatchString(project.ProjectID) {
+			return nil, errors.New("manifest owner has an invalid project scope address")
+		}
+		resolved, err := resolveOwnerScope(scope, registryHost, profiles, attestations)
+		if err != nil {
+			return nil, err
+		}
+		owner.projects[project] = resolved
+	}
 	for address, scope := range cfg.Environments {
-		profile, known := profiles[scope.PlatformProfileID]
 		wire := addressFromStore(address)
-		if !wire.valid() || !known || len(scope.Repositories) == 0 {
-			return nil, errors.New("manifest owner has an invalid environment scope")
+		if !wire.valid() {
+			return nil, errors.New("manifest owner has an invalid environment scope address")
 		}
-		repositories := make(map[string]struct{}, len(scope.Repositories))
-		for _, repository := range scope.Repositories {
-			image, err := spec.ParseImage(registryHost + "/" + repository + "@sha256:" + strings.Repeat("0", 64))
-			if err != nil || image.Registry != registryHost || image.Repository != repository {
-				return nil, errors.New("manifest owner scope requires exact OCI repository paths")
-			}
-			if _, duplicate := repositories[repository]; duplicate {
-				return nil, errors.New("manifest owner scope repeats a repository path")
-			}
-			repositories[repository] = struct{}{}
+		if _, overlap := owner.projects[wire.project()]; overlap {
+			return nil, errors.New("manifest owner environment scope overlaps a project scope")
 		}
-		resolved := ownerScope{profileID: scope.PlatformProfileID, profile: profile, repositories: repositories}
-		if profile.TrustedBuild != nil {
-			resolved.attestation = attestations[*profile.TrustedBuild]
-			if profile.TrustedBuildDigest != "" && (resolved.attestation == nil ||
-				profile.TrustedBuildDigest != resolved.attestation.policyDigest) {
-				return nil, errors.New("manifest owner trusted-build materials differ from the pinned policy digest")
-			}
+		resolved, err := resolveOwnerScope(scope, registryHost, profiles, attestations)
+		if err != nil {
+			return nil, err
 		}
 		owner.environments[wire] = resolved
 	}
 	return owner, nil
+}
+
+func resolveOwnerScope(scope OwnerScope, registryHost string, profiles map[string]PlatformProfile,
+	attestations map[TrustedBuildPolicy]*ownerAttestation) (ownerScope, error) {
+	profile, known := profiles[scope.PlatformProfileID]
+	if !known || len(scope.Repositories) == 0 {
+		return ownerScope{}, errors.New("manifest owner scope requires a known platform profile and repositories")
+	}
+	repositories := make(map[string]struct{}, len(scope.Repositories))
+	for _, repository := range scope.Repositories {
+		image, err := spec.ParseImage(registryHost + "/" + repository + "@sha256:" + strings.Repeat("0", 64))
+		if err != nil || image.Registry != registryHost || image.Repository != repository {
+			return ownerScope{}, errors.New("manifest owner scope requires exact OCI repository paths")
+		}
+		if _, duplicate := repositories[repository]; duplicate {
+			return ownerScope{}, errors.New("manifest owner scope repeats a repository path")
+		}
+		repositories[repository] = struct{}{}
+	}
+	resolved := ownerScope{profileID: scope.PlatformProfileID, profile: profile, repositories: repositories}
+	if profile.TrustedBuild != nil {
+		resolved.attestation = attestations[*profile.TrustedBuild]
+		if profile.TrustedBuildDigest != "" && (resolved.attestation == nil ||
+			profile.TrustedBuildDigest != resolved.attestation.policyDigest) {
+			return ownerScope{}, errors.New("manifest owner trusted-build materials differ from the pinned policy digest")
+		}
+	}
+	return resolved, nil
+}
+
+func (a wireAddress) project() OwnerProject {
+	return OwnerProject{AccountID: a.AccountID, ProjectID: a.ProjectID}
 }
 
 func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -192,6 +236,9 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope, known := o.environments[request.Address]
+	if !known {
+		scope, known = o.projects[request.Address.project()]
+	}
 	if request.InstallationID != o.installationID || request.RegistryID != o.registryID ||
 		!known || request.PlatformProfileID != scope.profileID || !scope.allows(request.Items) {
 		http.Error(w, "forbidden", http.StatusForbidden)
