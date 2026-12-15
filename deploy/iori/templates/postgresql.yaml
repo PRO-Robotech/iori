@@ -139,7 +139,7 @@ spec:
       {{- range (include "iori.databaseOrderGroups" $ | fromJsonArray) }}
       {{- $orderUsers = append $orderUsers (printf "+%s" .) }}
       {{- end }}
-      - {{ printf "hostssl iori %s all scram-sha-256" (join "," $orderUsers) | quote }}
+      - {{ printf "hostssl iori %s all scram-sha-256" (without $orderUsers "+iori_db_order_effect_runtime" | join ",") | quote }}
       - {{ printf "host all %s all reject" (join "," $orderUsers) | quote }}
     parameters:
       log_connections: "authentication,authorization"

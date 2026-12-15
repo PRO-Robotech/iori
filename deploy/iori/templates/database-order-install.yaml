@@ -290,6 +290,7 @@ data:
            OR NOT pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE WITH GRANT OPTION')
            OR (SELECT system_identifier::text FROM pg_catalog.pg_control_system()) <> '{{ $target.systemIdentifier }}'
            OR pg_catalog.has_database_privilege(session_user, current_database(), 'CREATE, TEMPORARY')
+           OR pg_catalog.has_database_privilege('iori_db_order_effect_runtime', current_database(), 'CONNECT')
            OR pg_catalog.has_schema_privilege(session_user, 'public', 'CREATE')
            OR NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = session_user
                AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication OR rolinherit))

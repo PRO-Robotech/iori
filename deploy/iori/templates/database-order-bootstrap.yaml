@@ -35,7 +35,7 @@ data:
     {{- range $name := $groups }}
     CREATE ROLE {{ $name }} NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
     {{- end }}
-    GRANT CONNECT ON DATABASE iori TO iori_db_order_installer, {{ join ", " $groups }};
+    GRANT CONNECT ON DATABASE iori TO iori_db_order_installer, {{ without $groups "iori_db_order_effect_runtime" | join ", " }};
     GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_installer WITH GRANT OPTION;
     CREATE SCHEMA iori_db_order AUTHORIZATION iori_db_order_installer;
     CREATE SCHEMA iori_openbao_lease AUTHORIZATION iori_db_order_installer;
