@@ -3402,6 +3402,9 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v25_sbom_reconciles_controller_target_under_image_subject(self):
         self.assert_sbom_reconciles_go_target_under_image_subject(CONTROLLER, CONTROLLER)
 
+    def test_v41_sbom_reconciles_native_cli_under_admin_image_subject(self):
+        self.assert_sbom_reconciles_go_target_under_image_subject(ADMIN, "iori")
+
 
 class SignedArchiveOpenTest(unittest.TestCase):
     def setUp(self):

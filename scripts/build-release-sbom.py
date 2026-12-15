@@ -166,6 +166,8 @@ def generate(scanner, config, environment, bundle, component, entry, revision, g
     )
     document = json.loads(result.stdout)
     executable = "iori-launch" if component == "iori-launch-init" else component
+    if component == "iori-admin" and source == "oci-dir":
+        executable = "iori"
     modules = go_inventory(bundle / entry["buildInfo"]["path"], executable, go_version)
     document["documentDescribes"] = [validate_subject(document, component, digest, modules)]
     # Order the unordered SPDX inventories without changing relationships or license assertions.
