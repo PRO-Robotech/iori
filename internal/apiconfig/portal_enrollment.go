@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
@@ -32,12 +33,17 @@ type portalEnrollmentConfig struct {
 		TokenFile string `json:"tokenFile"`
 		Namespace string `json:"namespace"`
 		Secret    string `json:"secret"`
+		Release   string `json:"release,omitempty"`
 	} `json:"kubernetes"`
 }
 
 // EnrollPortalClient installs one confidential OAuth client using only the
 // configured Kaname bootstrap peers and the named Kubernetes delivery Secret.
-func EnrollPortalClient(ctx context.Context, path string) error {
+// The Deployment init container can resume from its sealed delivery receipt.
+func EnrollPortalClient(ctx context.Context, path, receiptFile string) error {
+	if receiptFile != "" && !validMaterialPath(receiptFile) {
+		return errors.New("portal enrollment requires an absolute receipt file path")
+	}
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return errors.New("could not read trusted portal enrollment configuration")
@@ -50,18 +56,6 @@ func EnrollPortalClient(ctx context.Context, path string) error {
 	if cfg.Version != 1 || !exactHTTPSOrigin(cfg.PortalOrigin) || !exactHTTPSOrigin(cfg.Issuer) {
 		return errors.New("portal enrollment requires version 1 and exact HTTPS origins")
 	}
-	mint, _, _, err := cfg.Mint.load()
-	if err != nil {
-		return errors.New("cannot load the Kaname enrollment mint peer")
-	}
-	edge, _, _, err := cfg.Edge.load()
-	if err != nil {
-		return errors.New("cannot load the Kaname enrollment edge peer")
-	}
-	identityRoots, err := LoadRoots(cfg.IdentityCAFile)
-	if err != nil {
-		return errors.New("cannot load the Kaname enrollment identity CA")
-	}
 	kubeRoots, err := LoadRoots(cfg.Kubernetes.CAFile)
 	if err != nil {
 		return errors.New("cannot load the Kubernetes delivery CA")
@@ -70,18 +64,51 @@ func EnrollPortalClient(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	delivery := kubeobserve.PortalEnrollmentConfig{
+		KubernetesOrigin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Credential: token, RequestTimeout: 10 * time.Second,
+		Namespace: cfg.Kubernetes.Namespace, SecretName: cfg.Kubernetes.Secret, ReleaseName: cfg.Kubernetes.Release,
+		InstallationID: cfg.InstallationID, ClientName: cfg.ClientName, Issuer: cfg.Issuer, Audience: cfg.Audience, PortalOrigin: cfg.PortalOrigin,
+	}
+	var clientID string
+	if receiptFile != "" {
+		clientID, err = kubeobserve.ReadPortalEnrollmentClientID(ctx, delivery)
+		if err != nil {
+			return err
+		}
+	}
+	if clientID == "" {
+		clientID, err = cfg.enroll(ctx, delivery)
+		if err != nil {
+			return err
+		}
+	}
+	if receiptFile != "" && os.WriteFile(receiptFile, []byte(clientID), 0o600) != nil {
+		return errors.New("could not retain the confirmed portal client ID for readiness")
+	}
+	return nil
+}
+
+func (cfg portalEnrollmentConfig) enroll(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) (string, error) {
+	mint, _, _, err := cfg.Mint.load()
+	if err != nil {
+		return "", errors.New("cannot load the Kaname enrollment mint peer")
+	}
+	edge, _, _, err := cfg.Edge.load()
+	if err != nil {
+		return "", errors.New("cannot load the Kaname enrollment edge peer")
+	}
+	identityRoots, err := LoadRoots(cfg.IdentityCAFile)
+	if err != nil {
+		return "", errors.New("cannot load the Kaname enrollment identity CA")
+	}
 	registrar, err := kanameauthority.OpenInteractiveClient(kanameauthority.InteractiveClientConfig{
 		Mint: mint, Edge: edge, EdgeNamespace: cfg.Kubernetes.Namespace,
 		IdentityURL: cfg.IdentityURL, Issuer: cfg.Issuer, BootstrapAudience: cfg.BootstrapAudience,
 		IdentityTLS: &tls.Config{RootCAs: identityRoots, MinVersion: tls.VersionTLS12}, SelectAudience: cfg.SelectAudience,
 	})
 	if err != nil {
-		return errors.New("cannot open the configured Kaname enrollment peers")
+		return "", errors.New("cannot open the configured Kaname enrollment peers")
 	}
 	defer registrar.Close()
-	return kubeobserve.EnrollPortalClient(ctx, kubeobserve.PortalEnrollmentConfig{
-		KubernetesOrigin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Credential: token, RequestTimeout: 10 * time.Second,
-		Namespace: cfg.Kubernetes.Namespace, SecretName: cfg.Kubernetes.Secret, InstallationID: cfg.InstallationID,
-		ClientName: cfg.ClientName, Issuer: cfg.Issuer, Audience: cfg.Audience, PortalOrigin: cfg.PortalOrigin,
-	}, registrar)
+	return kubeobserve.EnrollPortalClient(ctx, delivery, registrar)
 }

@@ -50,6 +50,7 @@ type PortalEnrollmentConfig struct {
 	RequestTimeout   time.Duration
 	Namespace        string
 	SecretName       string
+	ReleaseName      string
 	InstallationID   string
 	ClientName       string
 	Issuer           string
@@ -86,60 +87,109 @@ type portalEnrollmentMetadata struct {
 // EnrollPortalClient claims one precreated Secret before calling Kaname. A
 // pending claim survives both a lost Kaname response and a crashed installer.
 // A subsequent installer either verifies an existing ready client or stops at
-// the pending claim without issuing a second Create.
-func EnrollPortalClient(ctx context.Context, cfg PortalEnrollmentConfig, registrar PortalClientRegistrar) error {
-	issuer, issuerErr := ioriclient.NormalizeOrigin(cfg.Issuer)
-	origin, originErr := ioriclient.NormalizeOrigin(cfg.PortalOrigin)
-	if ctx == nil || registrar == nil || !dnsLabel.MatchString(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) ||
-		!dnsLabel.MatchString(cfg.InstallationID) || !dnsLabel.MatchString(cfg.ClientName) ||
-		issuerErr != nil || issuer != cfg.Issuer || originErr != nil || origin != cfg.PortalOrigin ||
-		cfg.Audience == "" || len(cfg.Audience) > 512 {
-		return ErrInvalidConfig
+// the pending claim without issuing a second Create. Only a confirmed receipt
+// returns the public OAuth client ID.
+func EnrollPortalClient(ctx context.Context, cfg PortalEnrollmentConfig, registrar PortalClientRegistrar) (string, error) {
+	if registrar == nil {
+		return "", ErrInvalidConfig
 	}
-	endpoint, client, err := newPinnedKubernetesClient(cfg.KubernetesOrigin, cfg.RootCAs, cfg.Credential, cfg.RequestTimeout)
+	enrollment, err := openPortalEnrollment(ctx, cfg)
 	if err != nil {
-		return err
+		return "", err
 	}
-	defer client.CloseIdleConnections()
-	endpoint.Path = "/api/v1/namespaces/" + cfg.Namespace + "/secrets/" + cfg.SecretName
-	enrollment := portalEnrollment{cfg: cfg, endpoint: endpoint, http: client, callback: origin + "/cli/v1/oauth/callback"}
+	defer enrollment.http.CloseIdleConnections()
 	return enrollment.install(ctx, registrar)
 }
 
-func (p portalEnrollment) install(ctx context.Context, registrar PortalClientRegistrar) error {
-	secret, metadata, err := p.read(ctx)
+// ReadPortalEnrollmentClientID accepts only a sealed delivery receipt from the
+// configured Helm release. A pristine Secret still needs native enrollment.
+func ReadPortalEnrollmentClientID(ctx context.Context, cfg PortalEnrollmentConfig) (string, error) {
+	if !dnsLabel.MatchString(cfg.ReleaseName) {
+		return "", ErrInvalidConfig
+	}
+	enrollment, err := openPortalEnrollment(ctx, cfg)
 	if err != nil {
-		return errors.New("cannot read the exact portal client Secret")
+		return "", err
+	}
+	defer enrollment.http.CloseIdleConnections()
+	secret, metadata, err := enrollment.read(ctx)
+	if err != nil {
+		return "", errors.New("cannot read the exact portal client Secret")
 	}
 	defer clear(secret.Data[portalSecretKey])
-	attempt := metadata.Annotations[portalAttempt]
 	if secret.Immutable {
-		if !portalAttemptPattern.MatchString(attempt) || metadata.Labels[portalReady] != "true" ||
-			!kanameauthority.ValidInteractiveClientID(metadata.Annotations[portalResourceID]) || !validPortalClientData(secret.Data) {
-			return errors.New("portal client Secret has an invalid ready receipt")
-		}
-		if registrar.Verify(ctx, p.spec(metadata.UID, attempt), metadata.Annotations[portalResourceID], string(secret.Data[portalClientIDKey])) != nil {
-			return errors.New("cannot verify the installed Kaname portal client")
-		}
-		return nil
+		return readyPortalClientID(secret, metadata)
 	}
-	if attempt != "" || metadata.Labels[portalReady] != "false" || metadata.Annotations[portalResourceID] != "" || len(secret.Data) != 0 {
-		return errors.New("portal client enrollment requires recovery of its previous attempt")
+	if !pristinePortalEnrollment(secret, metadata) {
+		return "", errors.New("portal client enrollment requires recovery of its previous attempt")
+	}
+	return "", nil
+}
+
+func openPortalEnrollment(ctx context.Context, cfg PortalEnrollmentConfig) (portalEnrollment, error) {
+	issuer, issuerErr := ioriclient.NormalizeOrigin(cfg.Issuer)
+	origin, originErr := ioriclient.NormalizeOrigin(cfg.PortalOrigin)
+	if ctx == nil || !dnsLabel.MatchString(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) ||
+		(cfg.ReleaseName != "" && !dnsLabel.MatchString(cfg.ReleaseName)) ||
+		!dnsLabel.MatchString(cfg.InstallationID) || !dnsLabel.MatchString(cfg.ClientName) ||
+		issuerErr != nil || issuer != cfg.Issuer || originErr != nil || origin != cfg.PortalOrigin ||
+		cfg.Audience == "" || len(cfg.Audience) > 512 {
+		return portalEnrollment{}, ErrInvalidConfig
+	}
+	endpoint, client, err := newPinnedKubernetesClient(cfg.KubernetesOrigin, cfg.RootCAs, cfg.Credential, cfg.RequestTimeout)
+	if err != nil {
+		return portalEnrollment{}, err
+	}
+	endpoint.Path = "/api/v1/namespaces/" + cfg.Namespace + "/secrets/" + cfg.SecretName
+	return portalEnrollment{cfg: cfg, endpoint: endpoint, http: client, callback: origin + "/cli/v1/oauth/callback"}, nil
+}
+
+func readyPortalClientID(secret portalEnrollmentSecret, metadata portalEnrollmentMetadata) (string, error) {
+	if !secret.Immutable || !portalAttemptPattern.MatchString(metadata.Annotations[portalAttempt]) || metadata.Labels[portalReady] != "true" ||
+		!kanameauthority.ValidInteractiveClientID(metadata.Annotations[portalResourceID]) || !validPortalClientData(secret.Data) {
+		return "", errors.New("portal client Secret has an invalid ready receipt")
+	}
+	return string(secret.Data[portalClientIDKey]), nil
+}
+
+func pristinePortalEnrollment(secret portalEnrollmentSecret, metadata portalEnrollmentMetadata) bool {
+	return !secret.Immutable && metadata.Labels[portalReady] == "" && metadata.Annotations[portalAttempt] == "" &&
+		metadata.Annotations[portalResourceID] == "" && len(secret.Data) == 0
+}
+
+func (p portalEnrollment) install(ctx context.Context, registrar PortalClientRegistrar) (string, error) {
+	secret, metadata, err := p.read(ctx)
+	if err != nil {
+		return "", errors.New("cannot read the exact portal client Secret")
+	}
+	defer clear(secret.Data[portalSecretKey])
+	if secret.Immutable {
+		clientID, err := readyPortalClientID(secret, metadata)
+		if err != nil {
+			return "", err
+		}
+		if registrar.Verify(ctx, p.spec(metadata.UID, metadata.Annotations[portalAttempt]), metadata.Annotations[portalResourceID], clientID) != nil {
+			return "", errors.New("cannot verify the installed Kaname portal client")
+		}
+		return clientID, nil
+	}
+	if !pristinePortalEnrollment(secret, metadata) {
+		return "", errors.New("portal client enrollment requires recovery of its previous attempt")
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return errors.New("cannot identify the portal client enrollment attempt")
+		return "", errors.New("cannot identify the portal client enrollment attempt")
 	}
-	attempt = hex.EncodeToString(nonce[:])
+	attempt := hex.EncodeToString(nonce[:])
 	metadata.Annotations[portalAttempt] = attempt
 	if err := p.update(ctx, secret, metadata); err != nil {
-		return errors.New("cannot claim the portal client Secret")
+		return "", errors.New("cannot claim the portal client Secret")
 	}
 	claimed, current, err := p.read(ctx)
 	if err != nil || claimed.Immutable || len(claimed.Data) != 0 || current.UID != metadata.UID ||
 		current.ResourceVersion == metadata.ResourceVersion || current.Annotations[portalAttempt] != attempt ||
-		current.Annotations[portalResourceID] != "" || current.Labels[portalReady] != "false" {
-		return errors.New("claim of the portal client Secret could not be confirmed")
+		current.Annotations[portalResourceID] != "" || current.Labels[portalReady] != "" {
+		return "", errors.New("claim of the portal client Secret could not be confirmed")
 	}
 
 	result, err := registrar.Create(ctx, p.spec(current.UID, attempt))
@@ -151,23 +201,23 @@ func (p portalEnrollment) install(ctx context.Context, registrar PortalClientReg
 				released, receipt, readErr := p.read(ctx)
 				if readErr == nil && !released.Immutable && len(released.Data) == 0 &&
 					receipt.UID == current.UID && receipt.ResourceVersion != current.ResourceVersion &&
-					receipt.Labels[portalReady] == "false" && receipt.Annotations[portalAttempt] == "" {
-					return errors.New("Kaname was unavailable before portal client creation; the claim was released")
+					receipt.Labels[portalReady] == "" && receipt.Annotations[portalAttempt] == "" {
+					return "", errors.New("Kaname was unavailable before portal client creation; the claim was released")
 				}
 			}
-			return errors.New("portal client creation was not sent; claim release could not be confirmed")
+			return "", errors.New("portal client creation was not sent; claim release could not be confirmed")
 		}
-		return errors.New("Kaname portal client creation is unconfirmed and requires recovery")
+		return "", errors.New("Kaname portal client creation is unconfirmed and requires recovery")
 	}
 	claimed.Data = map[string][]byte{portalClientIDKey: []byte(result.ClientID), portalSecretKey: result.ClientSecret}
 	if !kanameauthority.ValidInteractiveClientID(result.ID) || !validPortalClientData(claimed.Data) {
-		return errors.New("Kaname returned an invalid portal client receipt")
+		return "", errors.New("Kaname returned an invalid portal client receipt")
 	}
 	claimed.Immutable = true
 	current.Labels[portalReady] = "true"
 	current.Annotations[portalResourceID] = result.ID
 	if err := p.update(ctx, claimed, current); err != nil {
-		return errors.New("Kaname portal client Secret publication is unconfirmed")
+		return "", errors.New("Kaname portal client Secret publication is unconfirmed")
 	}
 	written, receipt, err := p.read(ctx)
 	defer clear(written.Data[portalSecretKey])
@@ -176,9 +226,9 @@ func (p portalEnrollment) install(ctx context.Context, registrar PortalClientReg
 		receipt.Annotations[portalAttempt] != attempt || receipt.Annotations[portalResourceID] != result.ID ||
 		!validPortalClientData(written.Data) || !bytes.Equal(written.Data[portalSecretKey], result.ClientSecret) ||
 		string(written.Data[portalClientIDKey]) != result.ClientID {
-		return errors.New("Kaname portal client Secret publication could not be confirmed")
+		return "", errors.New("Kaname portal client Secret publication could not be confirmed")
 	}
-	return nil
+	return result.ClientID, nil
 }
 
 func (p portalEnrollment) spec(secretUID, attempt string) kanameauthority.InteractiveClientSpec {
@@ -218,6 +268,10 @@ func (p portalEnrollment) read(ctx context.Context) (portalEnrollmentSecret, por
 		metadata.Labels[portalInstallID] != p.cfg.InstallationID || metadata.Annotations[portalName] != p.cfg.ClientName ||
 		metadata.Annotations[portalIssuer] != p.cfg.Issuer || metadata.Annotations[portalAudience] != p.cfg.Audience ||
 		metadata.Annotations[portalCallback] != p.callback {
+		return portalEnrollmentSecret{}, portalEnrollmentMetadata{}, ErrInvalidResponse
+	}
+	if p.cfg.ReleaseName != "" && (metadata.Annotations["meta.helm.sh/release-name"] != p.cfg.ReleaseName ||
+		metadata.Annotations["meta.helm.sh/release-namespace"] != p.cfg.Namespace || metadata.Labels["app.kubernetes.io/managed-by"] != "Helm") {
 		return portalEnrollmentSecret{}, portalEnrollmentMetadata{}, ErrInvalidResponse
 	}
 	return secret, metadata, nil

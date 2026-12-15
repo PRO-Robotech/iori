@@ -66,15 +66,18 @@ func TestPortalEnrollmentSecretCAS(t *testing.T) {
 			cfg := PortalEnrollmentConfig{
 				Namespace: "prt-iori", SecretName: "iori-portal-oauth", InstallationID: "iori-mvp",
 				ClientName: "iori-mvp-portal", PortalOrigin: "https://portal.test", Issuer: "https://kaname.test",
-				Audience: "portal-audience", RequestTimeout: time.Second,
+				ReleaseName: "iori-portal-enrollment",
+				Audience:    "portal-audience", RequestTimeout: time.Second,
 				Credential: func(context.Context) (string, error) { return "fixture-bearer", nil },
 			}
 			meta := portalEnrollmentMetadata{
 				Namespace: cfg.Namespace, Name: cfg.SecretName, UID: testPortalUID, ResourceVersion: "1",
-				Labels: map[string]string{portalReady: "false", portalInstallID: cfg.InstallationID, "helm-ownership": "preserve"},
+				Labels: map[string]string{portalInstallID: cfg.InstallationID,
+					"helm-ownership": "preserve", "app.kubernetes.io/managed-by": "Helm"},
 				Annotations: map[string]string{
 					portalName: cfg.ClientName, portalIssuer: cfg.Issuer, portalAudience: cfg.Audience,
-					portalCallback: cfg.PortalOrigin + "/cli/v1/oauth/callback",
+					portalCallback:              cfg.PortalOrigin + "/cli/v1/oauth/callback",
+					"meta.helm.sh/release-name": cfg.ReleaseName, "meta.helm.sh/release-namespace": cfg.Namespace,
 				},
 			}
 			metadata, err := json.Marshal(meta)
@@ -117,12 +120,12 @@ func TestPortalEnrollmentSecretCAS(t *testing.T) {
 				updates++
 				switch updates {
 				case 1:
-					if next.Immutable || len(next.Data) != 0 || proposed.Labels[portalReady] != "false" {
+					if next.Immutable || len(next.Data) != 0 || proposed.Labels[portalReady] != "" {
 						t.Error("claim published data")
 					}
 				case 2:
 					if scenario.preCreate {
-						if next.Immutable || len(next.Data) != 0 || proposed.Labels[portalReady] != "false" {
+						if next.Immutable || len(next.Data) != 0 || proposed.Labels[portalReady] != "" {
 							t.Error("releasing a claim published client data")
 						}
 						break
@@ -160,31 +163,46 @@ func TestPortalEnrollmentSecretCAS(t *testing.T) {
 			if scenario.preCreate {
 				registrar.err = kanameauthority.ErrInteractiveClientNotCreated
 			}
-			err = EnrollPortalClient(t.Context(), cfg, registrar)
+			if id, err := ReadPortalEnrollmentClientID(t.Context(), cfg); err != nil || id != "" {
+				t.Fatal("a pristine Secret is awaiting native enrollment")
+			}
+			id, err := EnrollPortalClient(t.Context(), cfg, registrar)
 			switch {
 			case scenario.conflict:
-				if err == nil || registrar.creates != 0 {
+				if err == nil || id != "" || registrar.creates != 0 {
 					t.Fatal("losing a CAS allowed an OAuth registration")
 				}
 			case scenario.failCreate:
-				if err == nil || strings.Contains(err.Error(), "provider-sensitive-details") {
+				if err == nil || id != "" || strings.Contains(err.Error(), "provider-sensitive-details") {
 					t.Fatal("unknown provider outcome was accepted or exposed")
 				}
 				registrar.err = nil
-				again := EnrollPortalClient(t.Context(), cfg, registrar)
-				if again == nil || !strings.Contains(again.Error(), "previous attempt") || registrar.creates != 1 {
+				id, again := ReadPortalEnrollmentClientID(t.Context(), cfg)
+				if again == nil || id != "" || !strings.Contains(again.Error(), "previous attempt") {
+					t.Fatal("a pending claim was accepted as a delivery receipt")
+				}
+				id, again = EnrollPortalClient(t.Context(), cfg, registrar)
+				if again == nil || id != "" || !strings.Contains(again.Error(), "previous attempt") || registrar.creates != 1 {
 					t.Fatal("an unresolved previous attempt allowed another registration")
 				}
 			case scenario.preCreate:
-				if err == nil || !strings.Contains(err.Error(), "claim was released") {
+				if err == nil || id != "" || !strings.Contains(err.Error(), "claim was released") {
 					t.Fatal("pre-Create refusal did not release the claim")
 				}
 			default:
-				if err != nil {
-					t.Fatal(err)
+				if err != nil || id != testPortalClientID {
+					t.Fatalf("confirmed client ID was unavailable: %v", err)
 				}
-				if err := EnrollPortalClient(t.Context(), cfg, registrar); err != nil {
-					t.Fatal(err)
+				if id, err := ReadPortalEnrollmentClientID(t.Context(), cfg); err != nil || id != testPortalClientID {
+					t.Fatalf("restart must read the exact sealed ID without the bootstrap credential: %v", err)
+				}
+				foreign := cfg
+				foreign.ReleaseName = "other-portal-enrollment"
+				if id, err := ReadPortalEnrollmentClientID(t.Context(), foreign); err == nil || id != "" {
+					t.Fatal("a different Helm release accepted the delivery receipt")
+				}
+				if id, err := EnrollPortalClient(t.Context(), cfg, registrar); err != nil || id != testPortalClientID {
+					t.Fatalf("explicit enrollment readback failed: %v", err)
 				}
 				if registrar.creates != 1 || registrar.checks != 1 ||
 					registrar.receipt.Labels["iori-secret-uid"] != testPortalUID {

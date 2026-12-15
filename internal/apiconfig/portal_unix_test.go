@@ -135,6 +135,48 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 		t.Fatalf("portal accepted an unsafe OAuth credential file: %v", err)
 	}
 
+	for _, mode := range []string{"public", "vault"} {
+		t.Run(mode+" starts with an enrolled client before the API", func(t *testing.T) {
+			installed := maps.Clone(config)
+			installed["apiOrigin"] = "https://127.0.0.1:1"
+			installed["loginOnly"] = mode == "vault"
+			kaname := maps.Clone(config["kaname"].(map[string]any))
+			delete(kaname, "clientId")
+			mount := protectedFixtureDir(t)
+			generation := filepath.Join(mount, testGeneration)
+			if err := os.Mkdir(generation, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			link(t, testGeneration, filepath.Join(mount, "..data"))
+			link(t, "..data/client-id", filepath.Join(mount, "client-id"))
+			kaname["clientIdFile"] = filepath.Join(mount, "client-id")
+			const id = "oic-00000000000000000"
+			kaname["enrollmentReceipt"] = writeFile(t, dir, "confirmed-id", []byte(id), 0o600)
+			installed["kaname"] = kaname
+			payload, err := json.Marshal(installed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := writeFile(t, dir, "enrolled-"+mode+".json", payload, 0o600)
+			if _, _, err := OpenPortal(path); err == nil {
+				t.Fatal("portal accepted a missing client ID projection")
+			}
+			writeFile(t, generation, "client-id", []byte("oic-10000000000000000"), 0o600)
+			if _, _, err := OpenPortal(path); err == nil {
+				t.Fatal("portal accepted a client ID from a different enrollment")
+			}
+			writeFile(t, generation, "client-id", []byte(id), 0o600)
+			enrolled, closeEnrolled, err := OpenPortal(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeEnrolled()
+			if enrolled.Addr != ":8443" || enrolled.TLSConfig == nil {
+				t.Fatal("enrolled portal did not prepare its HTTPS listener")
+			}
+		})
+	}
+
 	for _, test := range []struct {
 		name, visible, data, payload string
 		mode                         os.FileMode

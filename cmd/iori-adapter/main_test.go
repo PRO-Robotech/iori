@@ -14,7 +14,14 @@ import (
 )
 
 func TestOnlyOneAdapterModeStarts(t *testing.T) {
-	cfg := filepath.Join(t.TempDir(), "config.json")
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "config.json")
 	if err := os.WriteFile(cfg, []byte(`{"unknown":"forbidden"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}

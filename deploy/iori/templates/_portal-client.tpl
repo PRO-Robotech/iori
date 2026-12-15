@@ -19,6 +19,12 @@
 {{- $issuer := index . 2 -}}
 {{- $audience := index . 3 -}}
 {{- $origin := index . 4 -}}
+{{- $owner := "" -}}
+{{- $apiOrigin := "" -}}
+{{- if gt (len .) 5 -}}
+  {{- $owner = index . 5 -}}
+  {{- $apiOrigin = index . 6 -}}
+{{- end -}}
 {{- $namespace := $root.Release.Namespace -}}
 {{- $dns := `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$` -}}
 {{- if not (and (kindIs "string" $name) (regexMatch $dns $name) (le (len $name) 253)) -}}
@@ -49,6 +55,13 @@
   (kindIs "string" (get $data "oauth-client-secret")) (not (empty (get $data "oauth-client-secret")))) -}}
 {{- fail "portal OAuth enrollment Secret must be ready, immutable and scoped to this installation, issuer, audience and callback" -}}
 {{- end -}}
+{{- if and $owner (not (and (eq (get $annotations "meta.helm.sh/release-name") $owner)
+    (eq (get $annotations "meta.helm.sh/release-namespace") $namespace) (eq (get $labels "app.kubernetes.io/managed-by") "Helm"))) -}}
+  {{- fail "public OAuth enrollment Secret must belong to the installed portal release" -}}
+{{- end -}}
+{{- if and $owner (or (not $apiOrigin) (ne (get $annotations "iori.pro-robotech.io/portal-api-origin") $apiOrigin)) -}}
+  {{- fail "public OAuth enrollment Secret must match the installed portal API origin" -}}
+{{- end -}}
 {{- $encoded := get $data "client-id" -}}
 {{- $clientID := $encoded | b64dec -}}
 {{- if not (and (regexMatch `^oic-[0-9a-hjkmnp-tv-z]{17}$` $clientID) (eq ($clientID | b64enc) $encoded)) -}}
@@ -71,7 +84,7 @@
                 (ne $portal.origin $enrollment.portalOrigin) (ne $publicSecret $enrollment.secretName)) -}}
   {{- fail "the two portal enrollments must use the same issuer with distinct origins, audiences and Secrets" -}}
 {{- end -}}
-{{- $public := include "iori.portalClientID" (list $root $publicSecret .issuer $portal.kaname.audience $portal.origin) -}}
+{{- $public := include "iori.portalClientID" (list $root $publicSecret .issuer $portal.kaname.audience $portal.origin ($portal.externalRelease | default "") $portal.apiOrigin) -}}
 {{- $vault := include "iori.portalClientID" (list $root $enrollment.secretName .issuer .audience $enrollment.portalOrigin) -}}
 {{- if eq $public $vault -}}
   {{- fail "the two enrollments must have independent OAuth client IDs" -}}
@@ -93,4 +106,51 @@
 {{- $_ := set .kaname "portalClientId" .clientIDs.vault -}}
 {{- $_ := set $bindings .clientIDs.public .clientIDs.vault -}}
 {{- $_ := set .bindings "clientBindings" $bindings -}}
+{{- end -}}
+
+{{- define "iori.requireExternalPortal" -}}
+{{- $portal := .Values.portal -}}
+{{- $release := $portal.externalRelease -}}
+{{- $namespace := .Release.Namespace -}}
+{{- if not (and $portal.enabled .Values.api.enabled (not $portal.loginOnly) (not (hasKey $portal "enrollment"))
+                (not (hasKey $portal "transportFiles")) (kindIs "string" $release) (ne $release .Release.Name)
+                (regexMatch `^[a-z0-9]([a-z0-9-]{0,51}[a-z0-9])?$` $release)
+                (kindIs "map" $portal.kaname) (not $portal.kaname.clientId)) -}}
+  {{- fail "portal.externalRelease requires an API release and the separately installed public portal profile" -}}
+{{- end -}}
+{{- $name := "iori-portal" -}}
+{{- $deployment := lookup "apps/v1" "Deployment" $namespace $name -}}
+{{- $service := lookup "v1" "Service" $namespace $name -}}
+{{- $policy := lookup "networking.k8s.io/v1" "NetworkPolicy" $namespace $name -}}
+{{- range $object := list $deployment $service $policy -}}
+  {{- $meta := get ($object | default dict) "metadata" | default dict -}}
+  {{- if not (and $meta.uid (not $meta.deletionTimestamp)
+      (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) $release)
+      (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) $namespace)
+      (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")) -}}
+    {{- fail "portal.externalRelease must own the installed iori-portal Deployment, Service and NetworkPolicy" -}}
+  {{- end -}}
+{{- end -}}
+{{- $desired := int $deployment.spec.replicas -}}
+{{- $status := $deployment.status | default dict -}}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
+{{- if not (and (eq $desired 1) (eq (int $status.observedGeneration) (int $deployment.metadata.generation))
+                (eq (int $status.updatedReplicas) $desired) (eq (int $status.readyReplicas) $desired) (eq (int $status.availableReplicas) $desired)
+                (deepEqual $service.spec.selector $labels) (deepEqual $policy.spec.podSelector.matchLabels $labels)) -}}
+  {{- fail "portal.externalRelease requires the ready public portal and its matching Service and NetworkPolicy selectors" -}}
+{{- end -}}
+{{- $peer := dig "peers" "ingress" (dict) $portal -}}
+{{- $rule := first ($policy.spec.ingress | default list) | default dict -}}
+{{- $source := first ($rule.from | default list) | default dict -}}
+{{- $port := first ($rule.ports | default list) | default dict -}}
+{{- if not (and $peer.namespace $peer.podLabels (eq (toString $port.port) "8443") (eq $port.protocol "TCP")
+                (deepEqual (dig "podSelector" "matchLabels" (dict) $source) $peer.podLabels)
+                (eq (dig "namespaceSelector" "matchLabels" "kubernetes.io/metadata.name" "" $source) $peer.namespace)) -}}
+  {{- fail "portal.externalRelease must accept traffic from the configured Gateway proxy" -}}
+{{- end -}}
+{{- $client := dig "materialFiles" "oauth-client-secret" (dict) $portal -}}
+{{- if ne ($client.key | default "") "oauth-client-secret" -}}
+  {{- fail "portal.externalRelease requires the public portal enrollment Secret" -}}
+{{- end -}}
+{{- $_ := include "iori.portalClientID" (list . $client.secretName $portal.kaname.issuer $portal.kaname.audience $portal.origin $release $portal.apiOrigin) -}}
 {{- end -}}

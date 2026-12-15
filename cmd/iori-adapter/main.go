@@ -68,6 +68,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected configuration for this mode")
 	modeUsage := "usage: iori-adapter " + mode + " --config PATH"
+	var receiptFile string
+	if mode == "portal-enroll" {
+		flags.StringVar(&receiptFile, "receipt-file", "", "path to retain the confirmed client ID for readiness")
+		modeUsage += " [--receipt-file PATH]"
+	}
 	if err := flags.Parse(args[1:]); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, modeUsage)
 		return 0
@@ -77,7 +82,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 
 	if mode == "portal-enroll" {
-		if err := apiconfig.EnrollPortalClient(ctx, *path); err != nil {
+		attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		if err := apiconfig.EnrollPortalClient(attempt, *path, receiptFile); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

@@ -12,6 +12,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ioricred"
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 )
 
 type PortalConfig struct {
@@ -38,7 +40,9 @@ type PortalKaname struct {
 	Origin            string                   `json:"origin"`
 	Issuer            string                   `json:"issuer"`
 	Audience          string                   `json:"audience"`
-	ClientID          string                   `json:"clientId"`
+	ClientID          string                   `json:"clientId,omitempty"`
+	ClientIDFile      string                   `json:"clientIdFile,omitempty"`
+	EnrollmentReceipt string                   `json:"enrollmentReceipt,omitempty"`
 	ClientSecretFile  string                   `json:"clientSecretFile"`
 	OAuthCAFile       string                   `json:"oauthCaFile"`
 	Keys              []ioricred.KeyConfig     `json:"keys"`
@@ -117,6 +121,10 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 }
 
 func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
+	clientID, err := c.oauthClientID()
+	if err != nil {
+		return nil, err
+	}
 	secret, err := readMaterial(c.ClientSecretFile, 4<<10, true)
 	if err != nil {
 		return nil, errors.New("could not read trusted Kaname OAuth client secret")
@@ -136,20 +144,40 @@ func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
 	}
 	admission := access.KanameConfig{
 		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
-		PortalClientID: c.ClientID, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
+		PortalClientID: clientID, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
 	}
 	if err := c.SessionRevocation.configure(&admission); err != nil {
 		return nil, err
 	}
 	return cliportal.NewKaname(cliportal.KanameConfig{
-		Origin: c.Origin, RedirectURI: redirectURI, ClientID: c.ClientID, ClientSecret: string(value),
+		Origin: c.Origin, RedirectURI: redirectURI, ClientID: clientID, ClientSecret: string(value),
 		TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, Timeout: c.Timeout.Value(),
 		TokenProfile: ioricred.Config{
-			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: c.ClientID, Keys: c.Keys,
+			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: clientID, Keys: c.Keys,
 			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
 		},
 		LiveAdmission: admission, UseIssuerJWKS: c.UseIssuerJWKS,
 	})
+}
+
+func (c PortalKaname) oauthClientID() (string, error) {
+	if c.ClientIDFile == "" && c.EnrollmentReceipt == "" {
+		return c.ClientID, nil
+	}
+	if c.ClientID != "" || !validMaterialPath(c.ClientIDFile) || !validMaterialPath(c.EnrollmentReceipt) ||
+		c.ClientIDFile == c.EnrollmentReceipt {
+		return "", errors.New("portal requires distinct enrollment receipt and client ID projection files")
+	}
+	// The receipt is local to this Pod and mounted writable only in the init container.
+	receipt, err := os.ReadFile(c.EnrollmentReceipt)
+	if err != nil || !kanameauthority.ValidInteractiveOAuthClientID(string(receipt)) {
+		return "", errors.New("confirmed portal client ID is unavailable")
+	}
+	projected, err := readMaterial(c.ClientIDFile, 128, false)
+	if err != nil || !bytes.Equal(projected, receipt) {
+		return "", errors.New("projected portal client ID differs from the confirmed enrollment")
+	}
+	return string(receipt), nil
 }
 
 func exactHTTPSOrigin(value string) bool {

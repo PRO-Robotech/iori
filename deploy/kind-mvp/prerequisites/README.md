@@ -17,7 +17,7 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 ## Чистый Kind
 
-Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для регистрации OAuth-клиентов и публикации модели Kaname.
+Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для публикации модели Kaname и подготовки OpenBao.
 
 Используйте Helm 4.2.4, kubeconfig нового Kind и его StorageClass `standard`. `install.sh fetch` загружает и проверяет закреплённые архивы до установки, `install.sh verify` проверяет готовый кэш. Эти команды не обращаются к Kubernetes. Для установки задайте `prereq` как абсолютный путь к этому каталогу и `cache` как абсолютный путь к проверенному кэшу.
 
@@ -64,7 +64,7 @@ kubectl -n prt-iori get pods -l cnpg.io/cluster=iori-postgres -L cnpg.io/instanc
 kubectl -n prt-iori get clusters.postgresql.cnpg.io iori-postgres
 ```
 
-Передайте `ENROLLMENT_VALUES` и `VAULT_ENROLLMENT_VALUES` с отдельными именами клиентов, именами Secret и HTTPS origin порталов. В `ENROLLMENT_PKI` и `VAULT_ENROLLMENT_PKI` укажите файлы краткоживущих листов регистрации для этих релизов. [Регистрация OAuth-клиентов](helm/kaname-portal-enrollment/README.md)
+Передайте в `IORI_PORTAL_VALUES` и `IORI_VAULT_PORTAL_VALUES` образы, origins, точные TLS и IAM-параметры двух рабочих порталов. У каждого релиза свои имя OAuth-клиента, установочные TLS-листы и Secret для квитанции. [Вход и регистрация клиентов](../../iori/README.md#портал-входа)
 
 Для синтетической регистрации в Kind установите `kaname-mailbox` первым релизом в `prt-kaname` и укажите его SMTP endpoint в values Kaname. Для площадки с рабочей доставкой писем укажите её штатный релей. [Тестовый SMTPS и команды приёмки](helm/kaname-test-mailbox/README.md)
 
@@ -109,24 +109,15 @@ helm install kaname-auth-edge "$prereq/helm/kaname-auth-edge" -n prt-kaname --cr
   --set-file "materials.loginClientTLS.certificate=$KANAME_LOGIN_CLIENT_CERT" \
   --set-file "materials.loginClientTLS.privateKey=$KANAME_LOGIN_CLIENT_KEY"
 
-helm install iori-portal-enrollment "$prereq/helm/kaname-portal-enrollment" \
-  -n prt-iori --create-namespace --wait=watcher --wait-for-jobs -f "$ENROLLMENT_VALUES" \
-  --set-string "kaname.audience=$IORI_PUBLIC_OAUTH_AUDIENCE" \
-  --set-file "materialFiles.kaname-ca\.pem=$ENROLLMENT_PKI/kaname-ca.pem" \
-  --set-file "materialFiles.mint\.crt=$ENROLLMENT_PKI/mint.crt" \
-  --set-file "materialFiles.mint\.key=$ENROLLMENT_PKI/mint.key" \
-  --set-file "materialFiles.edge\.crt=$ENROLLMENT_PKI/edge.crt" \
-  --set-file "materialFiles.edge\.key=$ENROLLMENT_PKI/edge.key"
+helm install iori-portal "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
+  -f "$IORI_PORTAL_VALUES" \
+  --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,portal.enabled=true \
+  --set-string "portal.kaname.audience=$IORI_PUBLIC_OAUTH_AUDIENCE"
 
-helm install iori-vault-portal-enrollment "$prereq/helm/kaname-portal-enrollment" \
-  -n prt-iori --create-namespace --wait=watcher --wait-for-jobs -f "$VAULT_ENROLLMENT_VALUES" \
-  --set kaname.selectAudience=true \
-  --set-string kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200 \
-  --set-file "materialFiles.kaname-ca\.pem=$VAULT_ENROLLMENT_PKI/kaname-ca.pem" \
-  --set-file "materialFiles.mint\.crt=$VAULT_ENROLLMENT_PKI/mint.crt" \
-  --set-file "materialFiles.mint\.key=$VAULT_ENROLLMENT_PKI/mint.key" \
-  --set-file "materialFiles.edge\.crt=$VAULT_ENROLLMENT_PKI/edge.crt" \
-  --set-file "materialFiles.edge\.key=$VAULT_ENROLLMENT_PKI/edge.key"
+helm install iori-vault-portal "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
+  -f "$IORI_VAULT_PORTAL_VALUES" \
+  --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,portal.enabled=true,portal.loginOnly=true \
+  --set-string portal.kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200
 
 helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure
@@ -152,7 +143,7 @@ helm install iori-wal-owner "$prereq/../../iori" -n prt-iori --create-namespace 
 
 Журнал проекции устанавливается при инициализации `iori-postgres`. Для читателя доказательств и провижионера созданы отдельные неизменяемые Secret `iori-vault-projection-proof-connection` и `iori-vault-projection-reconcile-connection` с ключом `dsn`. PostgreSQL выдаёт читателю право чтения подтверждённой ревизии, а провижионеру также право открытия и завершения записи. Для доступа к WAL передайте отдельные `uri` и `spkiSha256` в `walOwner.allowedCallers.projectionProof` и `walOwner.allowedCallers.projectionReconciler`. SPIFFE URI оканчиваются на `/ns/prt-iori/sa/iori-vault-projection-proof` и `/ns/prt-iori/sa/iori-vault-projection-reconcile`.
 
-Для входа из CLI включите `portal.enabled` в основном релизе. Для Kind используйте `IORI_PUBLIC_OAUTH_AUDIENCE=https://iori-api.prt-iori.svc.cluster.local`. Материалы регистрации передаются через именованный Secret предыдущего Helm-релиза. Порядок выпуска краткоживущих листов, точные аудитории и настройки проекции описаны в инструкции компонента. [Регистрация OAuth-клиента портала](helm/kaname-portal-enrollment/README.md)
+Передайте в основной релиз `portal.enabled=true`, `portal.externalRelease=iori-portal` и публичный профиль этого портала. Для Kind используйте `IORI_PUBLIC_OAUTH_AUDIENCE=https://iori-api.prt-iori.svc.cluster.local`. API проверяет квитанции обоих OAuth-клиентов из рабочих Helm-релизов и получает нужные идентификаторы. [Настройка CLI и порталов](../../iori/README.md#портал-входа)
 
 Для контроллера подготовьте точную служебную учётку Kaname нужного аккаунта, делегированное удостоверение выпуска и отдельный mTLS-профиль проверки. После штатной публикации Kaname выполните установки `iori-controller-seed` и `iori-controller-enrollment`. Helm закрепит UID начального Secret и запустит выпуск ключа. Укажите API публичную проекцию этого Secret. На площадке, где ещё нет зарегистрированных контроллеров, первый запуск API использует явный `runtime.emptyControllerCatalog: true` с закрытым приватным допуском. После подготовки владельцев исполнения и настоящего профиля окружения установите контроллер с постоянным журналом. [Регистрация контроллера](helm/kaname-controller-enrollment/README.md) · [Профиль Helm контроллера](../../iori/README.md#контроллер-назначений)
 
