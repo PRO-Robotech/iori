@@ -85,6 +85,10 @@ vaultProjection:
   image: ""
   sourceRevision: ""
   imagePullSecrets: []
+  readback:
+    apiServerIP: ""
+    apiServerNodeIP: ""
+    apiServerNodePort: 6443
   proof:
     configurationJSON: ""
     materialFiles: {}
@@ -98,8 +102,6 @@ vaultProjection:
     materialFiles: {}
     materialBinaryFiles: {}
     additionalEgressPeers: []
-    schedule: ""
-    suspend: false
     resources:
       requests: {cpu: 30m, memory: 32Mi}
       limits: {cpu: 250m, memory: 128Mi}

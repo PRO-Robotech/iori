@@ -18,10 +18,16 @@
           (and .Values.vaultRoute.enabled (ne $projection.sourceRevision .Values.vaultRoute.sourceRevision)) -}}
   {{- fail "vaultProjection, API, WAL owner and enabled Vault route require the same source revision" -}}
 {{- end -}}
-{{- if not (and (kindIs "string" $projection.reconcile.schedule) (not (empty (trim $projection.reconcile.schedule)))
-                 (not (regexMatch `(^|[[:space:]])(TZ|CRON_TZ)=` $projection.reconcile.schedule))
-                 (kindIs "bool" $projection.reconcile.suspend)) -}}
-  {{- fail "vaultProjection.reconcile requires a cron schedule and boolean suspend" -}}
+{{- if or (not .Release.IsInstall) (hasKey $projection.reconcile "schedule") (hasKey $projection.reconcile "suspend") -}}
+  {{- fail "vaultProjection requires a fresh Helm install and runs a persistent reconciler without schedule or suspend" -}}
+{{- end -}}
+{{- $kube := $projection.readback -}}
+{{- $ipv4 := `^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$` -}}
+{{- if not (and (regexMatch $ipv4 $kube.apiServerIP)
+                 (or (not $kube.apiServerNodeIP) (and (regexMatch $ipv4 $kube.apiServerNodeIP)
+                     (regexMatch `^[1-9][0-9]{0,4}$` (toString $kube.apiServerNodePort))
+                     (le (int $kube.apiServerNodePort) 65535)))) -}}
+  {{- fail "vaultProjection.readback requires an exact Kubernetes API Service IP and optionally an exact API node IP and port" -}}
 {{- end -}}
 {{- $clusterName := .Values.postgresql.name -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName -}}
@@ -32,27 +38,10 @@
                  $pgCA (not $pgCA.metadata.deletionTimestamp) (get ($pgCA.data | default dict) "ca.crt")) -}}
   {{- fail "vaultProjection requires the installed CNPG projection ledger and PostgreSQL CA" -}}
 {{- end -}}
-{{- $baoCA := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" -}}
-{{- $published := lookup "v1" "ConfigMap" "prt-openbao" "openbao-iori-projection-cert-profile" -}}
-{{- $ownerLabels := dig "metadata" "labels" (dict) ($published | default dict) -}}
-{{- $ownerAnnotations := dig "metadata" "annotations" (dict) ($published | default dict) -}}
-{{- if not (and $baoCA (not $baoCA.metadata.deletionTimestamp) (get ($baoCA.data | default dict) "ca.crt")
-                 $published $published.immutable (not $published.metadata.deletionTimestamp)
-                 (eq (get $ownerLabels "app.kubernetes.io/name") "openbao-projection-verify")
-                 (eq (get $ownerLabels "app.kubernetes.io/managed-by") "Helm")
-                 (eq (get $ownerLabels "iori.pro-robotech.io/openbao-projection-ready") "true")
-                 (eq (get $ownerAnnotations "meta.helm.sh/release-name") "openbao-projection-verify")
-                 (eq (get $ownerAnnotations "meta.helm.sh/release-namespace") "prt-openbao")
-                 (get ($published.data | default dict) "profile.json")) -}}
-  {{- fail "vaultProjection requires the OpenBao CA and immutable native cert profile readback" -}}
-{{- end -}}
-{{- $public := mustFromJson (get $published.data "profile.json") -}}
-{{- if not (and (kindIs "map" $public) (eq (toString $public.version) "1") (eq $public.authMount "iori-projection-cert")
-                 (kindIs "string" $public.serverSpkiSha256) (regexMatch `^[0-9a-f]{64}$` $public.serverSpkiSha256)
-                 (ne $public.serverSpkiSha256 (repeat 64 "0")) (kindIs "map" $public.workloads)) -}}
-  {{- fail "vaultProjection cert profile readback must have version 1, its dedicated auth mount and a nonzero OpenBao SPKI pin" -}}
-{{- end -}}
-{{- $subjects := include "iori.vaultProjectionSubjects" (dict "readback" $public "installation" .Values.installationId) | fromJson -}}
+{{- $readback := include "iori.vaultProjectionReadbackInputs" . | fromJson -}}
+{{- $public := $readback.expected -}}
+{{- $subjects := $readback.subjects -}}
+{{- include "iori.vaultProjectionReadbackResources" (dict "root" . "readback" $readback) -}}
 {{- $openbaoOrigin := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $apiOrigin := "https://iori-api-projection.prt-iori.svc.cluster.local:11443" -}}
 {{- $walOrigin := "https://iori-wal-owner.prt-iori.svc.cluster.local:443" -}}
@@ -69,7 +58,6 @@
     {{- fail "native vaultProjection and prepackaged projection resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
-{{- $seenEntities := deepCopy $subjects.identityIDs -}}
 {{- $seenCertificates := dict -}}
 {{- $seenKeys := dict -}}
 {{- range $mode := list "proof" "reconcile" -}}
@@ -88,7 +76,8 @@
   {{- fail (printf "vaultProjection.%s must match this installation and the native OpenBao and Kind WAL endpoints" $mode) -}}
 {{- end -}}
 {{- $vault := $config.vault -}}
-{{- if or (hasKey $vault "metadataTokenFile") (hasKey $vault "profileReadTokenFile") (hasKey $vault "openBaoCertificateAuth") -}}
+{{- if or (hasKey $vault "metadataTokenFile") (hasKey $vault "profileReadTokenFile") (hasKey $vault "openBaoCertificateAuth")
+          (hasKey $vault "openBaoReadbackFile") (hasKey $vault "openBaoReadbackSubjects") -}}
   {{- fail "vaultProjection reads certificate authentication from the installed OpenBao profile and forbids static token files" -}}
 {{- end -}}
 {{- $jwt := $vault.openBao -}}
@@ -105,8 +94,8 @@
 {{- if or (hasKey $vault "subjectEntityIds") (hasKey $jwt "mountAccessor") -}}
   {{- fail "vaultProjection obtains subject entity IDs and the JWT accessor from the verified OpenBao profile" -}}
 {{- end -}}
-{{- $_ := set $vault "subjectEntityIds" $subjects.entities -}}
-{{- $_ := set $jwt "mountAccessor" $public.jwtMountAccessor -}}
+{{- $_ := set $vault "openBaoReadbackFile" "/run/iori/openbao-readback/profile.json" -}}
+{{- $_ := set $vault "openBaoReadbackSubjects" $subjects -}}
 {{- $authority := dig "candidateAuthority" "origin" "" $config -}}
 {{- if eq $mode "proof" -}}
   {{- if not (and (kindIs "map" $config.proof) $config.proof (not $config.catalogFile)
@@ -139,15 +128,14 @@
 {{- if not (kindIs "map" $publishedRoles) -}}
   {{- fail (printf "vaultProjection.%s is missing from the installed OpenBao cert profile" $mode) -}}
 {{- end -}}
-{{- $auth := dict "authMount" $public.authMount "serverSpkiSha256" $public.serverSpkiSha256 -}}
+{{- $auth := dict -}}
 {{- range $field, $purpose := dict "metadata" "metadata" "profileRead" "profile" -}}
   {{- $role := include "iori.vaultProjectionCertificateRole" (dict "mode" $mode "purpose" $purpose "mount" $mount "files" $files "role" (get $publishedRoles $field)) | fromJson -}}
   {{- $certDigest := get $files (printf "%s.crt" $purpose) | trim | sha256sum -}}
   {{- $keyDigest := get $files (printf "%s.key" $purpose) | trim | sha256sum -}}
-  {{- if or (hasKey $seenEntities $role.entityId) (hasKey $seenCertificates $certDigest) (hasKey $seenKeys $keyDigest) -}}
-    {{- fail "vaultProjection requires four separate cert-login identities, certificates and private keys" -}}
+  {{- if or (hasKey $seenCertificates $certDigest) (hasKey $seenKeys $keyDigest) -}}
+    {{- fail "vaultProjection requires four separate cert-login certificates and private keys" -}}
   {{- end -}}
-  {{- $_ := set $seenEntities $role.entityId true -}}
   {{- $_ := set $seenCertificates $certDigest true -}}
   {{- $_ := set $seenKeys $keyDigest true -}}
   {{- $_ := set $auth $field $role -}}
@@ -169,12 +157,12 @@
   {{- end -}}
   {{- $catalog := mustFromJson (get $files "catalog.json") -}}
   {{- if not (and (kindIs "map" $catalog) (eq (toString $catalog.version) "1") (kindIs "slice" $catalog.subjects)
-                   (eq (len $catalog.subjects) (len $subjects.entities))) -}}
+                   (eq (len $catalog.subjects) (len $subjects))) -}}
     {{- fail "vaultProjection reconcile catalog must cover the exact registered subject inventory" -}}
   {{- end -}}
   {{- $catalogSubjects := dict -}}
   {{- range $subject := $catalog.subjects -}}
-    {{- if not (and (kindIs "map" $subject) (kindIs "string" $subject.subjectId) (hasKey $subjects.entities $subject.subjectId)
+    {{- if not (and (kindIs "map" $subject) (kindIs "string" $subject.subjectId) (has $subject.subjectId $subjects)
                    (not (hasKey $catalogSubjects $subject.subjectId)) (kindIs "slice" $subject.candidates)) -}}
       {{- fail "vaultProjection reconcile catalog requires unique registered subjects and explicit candidates" -}}
     {{- end -}}
@@ -182,11 +170,12 @@
   {{- end -}}
   {{- $_ := set $config "catalogFile" (printf "%s/catalog.json" $mount) -}}
 {{- end -}}
-{{- $_ := set $files "openbao-ca.crt" (get $baoCA.data "ca.crt") -}}
+{{- $_ := set $files "openbao-ca.crt" (get $readback.trust "openbao-ca.crt") -}}
 {{- $_ := set $files "config.json" (toJson $config) -}}
 {{- $material := printf "%s-material-%s" $name (list $files $binary | toJson | sha256sum | trunc 16) -}}
 {{- $extra := include "iori.vaultProjectionExtraEgress" (dict "config" $config "peers" $input.additionalEgressPeers "apiOrigin" $apiOrigin) | fromJsonArray -}}
-{{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $mount "material" $material "cluster" $clusterName "resources" $input.resources -}}
+{{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $mount "material" $material
+                 "cluster" $clusterName "resources" $input.resources "readback" $readback "release" $.Release.Name -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -262,6 +251,20 @@ spec:
           podSelector:
             matchLabels: {k8s-app: kube-dns}
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+    {{- if eq $mode "reconcile" }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-kaname}
+          podSelector:
+            matchLabels: {app: kaname}
+      ports: [{protocol: TCP, port: 9096}, {protocol: TCP, port: 9097}]
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $kube.apiServerIP | quote }}}}]
+      ports: [{protocol: TCP, port: 443}]
+      {{- if $kube.apiServerNodeIP }}
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $kube.apiServerNodeIP | quote }}}}]
+      ports: [{protocol: TCP, port: {{ int $kube.apiServerNodePort }}}]
+      {{- end }}
+    {{- end }}
     {{- with $extra }}
     {{- . | toYaml | nindent 4 }}
     {{- end }}
@@ -277,6 +280,7 @@ spec:
   selector: {{ $labels | toYaml | nindent 4 }}
   ports: [{name: https, port: 443, targetPort: https, protocol: TCP}]
 ---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -285,6 +289,7 @@ metadata:
   labels: {{ $labels | toYaml | nindent 4 }}
 spec:
   replicas: 1
+  strategy: {type: Recreate}
   selector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   template:
@@ -292,33 +297,5 @@ spec:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $projection.sourceRevision | quote }}
     spec: {{ include "iori.vaultProjectionPod" $pod | nindent 6 }}
-{{- else }}
-apiVersion: batch/v1
-kind: CronJob
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace }}
-  labels: {{ $labels | toYaml | nindent 4 }}
-spec:
-  schedule: {{ $input.schedule | quote }}
-  timeZone: Etc/UTC
-  suspend: {{ $input.suspend }}
-  concurrencyPolicy: Forbid
-  successfulJobsHistoryLimit: 1
-  failedJobsHistoryLimit: 3
-  jobTemplate:
-    metadata:
-      labels: {{ $labels | toYaml | nindent 8 }}
-    spec:
-      parallelism: 1
-      completions: 1
-      backoffLimit: 0
-      podReplacementPolicy: Failed
-      template:
-        metadata:
-          labels: {{ $labels | toYaml | nindent 12 }}
-            app.kubernetes.io/version: {{ $projection.sourceRevision | quote }}
-        spec: {{ include "iori.vaultProjectionPod" $pod | nindent 10 }}
-{{- end }}
 {{- end }}
 {{- end }}

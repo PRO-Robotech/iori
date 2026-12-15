@@ -2,57 +2,19 @@
 {{- dict "app.kubernetes.io/name" "iori-vault-projection-owner" "app.kubernetes.io/instance" (printf "iori-vault-projection-%s" .) "app.kubernetes.io/component" (printf "vault-projection-%s" .) | toJson -}}
 {{- end -}}
 
-{{- define "iori.vaultProjectionSubjects" -}}
-{{- $readback := .readback -}}
-{{- if not (and (eq $readback.installationId .installation) (kindIs "string" $readback.profileDigest)
-                 (regexMatch `^sha256:[a-f0-9]{64}$` $readback.profileDigest) (kindIs "string" $readback.jwtMountAccessor)
-                 (regexMatch `^auth_jwt_[A-Za-z0-9_-]+$` $readback.jwtMountAccessor)
-                 (kindIs "map" $readback.subjects) $readback.subjects) -}}
-  {{- fail "vaultProjection requires the verified subject inventory for its exact OpenBao JWT profile and Iori installation" -}}
-{{- end -}}
-{{- $entities := dict -}}
-{{- $ids := dict -}}
-{{- $aliases := dict -}}
-{{- $uuid := `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` -}}
-{{- range $subject, $binding := $readback.subjects -}}
-  {{- if not (and (kindIs "map" $binding) (eq (len $binding) 4)
-                   (regexMatch `^(user|service_account):[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` $subject)
-                   (kindIs "string" $binding.jwtSub) (eq $binding.jwtSub (last (splitList ":" $subject)))
-                   (not (hasKey $aliases $binding.jwtSub))) -}}
-    {{- fail "vaultProjection subject readback requires one exact JWT alias per registered subject" -}}
-  {{- end -}}
-  {{- /* Match internal/vaultprojection.PolicyName. */ -}}
-  {{- $policy := printf "iori-prj-v1-%s" (printf "%s\x00%s\x00%s" $readback.installationId $readback.profileDigest $subject | sha256sum) -}}
-  {{- if not (and (kindIs "string" $binding.policy) (eq $binding.policy $policy)) -}}
-    {{- fail "vaultProjection subject readback names a different managed policy" -}}
-  {{- end -}}
-  {{- range $id := list $binding.entityId $binding.aliasId -}}
-    {{- if not (and (kindIs "string" $id) (regexMatch $uuid $id) (ne $id "00000000-0000-0000-0000-000000000000")
-                     (not (hasKey $ids $id))) -}}
-      {{- fail "vaultProjection subject readback requires distinct nonzero entity and alias UUIDs" -}}
-    {{- end -}}
-    {{- $_ := set $ids $id true -}}
-  {{- end -}}
-  {{- $_ := set $aliases $binding.jwtSub true -}}
-  {{- $_ := set $entities $subject $binding.entityId -}}
-{{- end -}}
-{{- dict "entities" $entities "identityIDs" $ids | toJson -}}
-{{- end -}}
-
 {{- define "iori.vaultProjectionCertificateRole" -}}
 {{- $role := .role -}}
 {{- $name := printf "iori-projection-%s-%s" .mode .purpose -}}
 {{- $pem := get .files (printf "%s.crt" .purpose) -}}
 {{- $key := get .files (printf "%s.key" .purpose) -}}
 {{- if not (and (kindIs "map" $role) (eq $role.role $name) (eq $role.policy $name)
-                 (kindIs "string" $role.entityId) (regexMatch `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` $role.entityId)
-                 (ne $role.entityId "00000000-0000-0000-0000-000000000000")
+                 (kindIs "string" $role.certificate)
                  (kindIs "string" $key) (not (empty (trim $key)))
                  (kindIs "string" $pem) (hasPrefix "-----BEGIN CERTIFICATE-----" (trim $pem))
-                 (eq $role.certificatePemSha256 (sha256sum (trim $pem)))) -}}
+                 (eq (trim $role.certificate) (trim $pem))) -}}
   {{- fail (printf "vaultProjection.%s requires the installed OpenBao cert role and matching %s certificate and key" .mode .purpose) -}}
 {{- end -}}
-{{- dict "role" $name "policy" $name "entityId" $role.entityId
+{{- dict "role" $name "policy" $name
        "certificateFile" (printf "%s/%s.crt" .mount .purpose) "keyFile" (printf "%s/%s.key" .mount .purpose) | toJson -}}
 {{- end -}}
 
@@ -115,7 +77,7 @@
 serviceAccountName: {{ .name }}
 automountServiceAccountToken: false
 enableServiceLinks: false
-restartPolicy: {{ ternary "Always" "Never" (eq .mode "proof") }}
+restartPolicy: Always
 nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
 securityContext:
   runAsNonRoot: true
@@ -126,11 +88,35 @@ securityContext:
 {{- with .projection.imagePullSecrets }}
 imagePullSecrets: {{ toYaml . | nindent 2 }}
 {{- end }}
+{{- if eq .mode "reconcile" }}
+initContainers:
+  - name: openbao-readback
+    image: docker.io/library/python:3.13-alpine@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d
+    imagePullPolicy: IfNotPresent
+    command: ["python3", "-IB", "/etc/iori-run/publish.py"]
+    env:
+      - {name: IORI_PROJECTION_KUBE_IP, value: {{ .projection.readback.apiServerIP | quote }}}
+      - {name: IORI_PROJECTION_RELEASE, value: {{ .release | quote }}}
+      - {name: IORI_PROJECTION_INPUT_DIGEST, value: {{ .readback.digest | quote }}}
+    securityContext:
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: {drop: [ALL]}
+    resources:
+      requests: {cpu: 20m, memory: 24Mi}
+      limits: {cpu: 200m, memory: 96Mi}
+    volumeMounts:
+      - {name: verifier-scripts, mountPath: /etc/iori-run, readOnly: true}
+      - {name: verifier-trust, mountPath: /etc/iori-trust, readOnly: true}
+      - {name: verifier-identity, mountPath: /etc/iori-verifier, readOnly: true}
+      - {name: verifier-kubernetes, mountPath: /etc/iori-kube, readOnly: true}
+      - {name: openbao-readback, mountPath: /run/iori/openbao-readback, readOnly: true}
+{{- end }}
 containers:
   - name: iori-vault-projection-owner
     image: {{ .projection.image | quote }}
     imagePullPolicy: IfNotPresent
-    args: [--mode, {{ .mode | quote }}, --config, {{ printf "%s/config.json" .mount | quote }}]
+    args: [--mode, {{ .mode | quote }}, --config, {{ printf "%s/config.json" .mount | quote }}{{ if eq .mode "reconcile" }}, --interval, "30s"{{ end }}]
     securityContext:
       allowPrivilegeEscalation: false
       readOnlyRootFilesystem: true
@@ -149,6 +135,7 @@ containers:
     {{- end }}
     volumeMounts:
       - {name: material, mountPath: {{ .mount | quote }}, readOnly: true}
+      - {name: openbao-readback, mountPath: /run/iori/openbao-readback, readOnly: true}
 volumes:
   - name: material
     projected:
@@ -162,4 +149,32 @@ volumes:
         - secret:
             name: {{ printf "%s-ca" .cluster }}
             items: [{key: ca.crt, path: postgres-ca.crt}]
+  - name: openbao-readback
+    configMap:
+      name: openbao-iori-projection-cert-profile
+      defaultMode: 0440
+      optional: {{ eq .mode "reconcile" }}
+      items: [{key: profile.json, path: profile.json}]
+{{- if eq .mode "reconcile" }}
+  - name: verifier-scripts
+    configMap:
+      name: iori-vault-projection-readback-scripts
+      defaultMode: 0440
+  - name: verifier-trust
+    configMap:
+      name: iori-vault-projection-readback-trust
+      defaultMode: 0440
+  - name: verifier-identity
+    secret:
+      secretName: iori-vault-projection-readback-tls
+      defaultMode: 0440
+  - name: verifier-kubernetes
+    projected:
+      defaultMode: 0440
+      sources:
+        - serviceAccountToken: {path: token, expirationSeconds: 600}
+        - configMap:
+            name: kube-root-ca.crt
+            items: [{key: ca.crt, path: ca.crt}]
+{{- end }}
 {{- end -}}
