@@ -164,6 +164,15 @@ spec:
   {{- $route = include "iori.routeReferenceProfile" . | fromJson -}}
   {{- $profiles = append $profiles $route -}}
 {{- end -}}
+{{- $proof := dict -}}
+{{- $proofLabels := dict -}}
+{{- if include "iori.vaultProjectionProofInProxy" . -}}
+  {{- $vault := include "iori.vaultProjectionProfiles" . | fromJson -}}
+  {{- $proof = $vault.profiles.proof -}}
+  {{- $proofLabels = include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson -}}
+  {{- $_ := set $proof "image" .Values.proxy.image -}}
+  {{- $profiles = append $profiles $proof -}}
+{{- end -}}
 {{- $wal := dict -}}
 {{- if (.Values.walOwner | default dict).enabled -}}
   {{- if ne (include "iori.walOwnerWorkload" .) $name -}}
@@ -201,7 +210,8 @@ spec:
     {{- fail "native proxy and prepackaged proxy provider resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
-{{- $portNumbers := dict "registry" 8443 "route-reference" 9443 "postgres-wal" (include "iori.walOwnerPort" $name | int) -}}
+{{- $portNumbers := dict "registry" 8443 "route-reference" 9443 "postgres-wal" (include "iori.walOwnerPort" $name | int)
+                        "vault-projection-proof" (include "iori.vaultProjectionProofPort" . | int) -}}
 {{- $portNames := list -}}
 {{- $ports := list -}}
 {{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
@@ -216,18 +226,32 @@ spec:
   {{- end -}}
   {{- $mode := $profile.mode -}}
   {{- $port := get $portNumbers $mode | int -}}
-  {{- $_ := set $profile.config.listen "address" (printf ":%d" $port) -}}
+  {{- $portName := $mode -}}
+  {{- $selector := $labels -}}
+  {{- $listen := $profile.config.listen -}}
+  {{- if eq $mode "vault-projection-proof" -}}
+    {{- $portName = "vault-proof" -}}
+    {{- $selector = $proofLabels -}}
+    {{- $listen = $profile.config.proof.listen -}}
+  {{- else if $proof -}}
+    {{- range list "tls.crt" "tls.key" -}}
+      {{- if eq (get $proof.files . | trim) (get $profile.files . | trim) -}}
+        {{- fail "the proxy Vault projection proof listener requires its own TLS certificate and private key" -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $listen "address" (printf ":%d" $port) -}}
   {{- $material := include "iori.privateAdapterMaterial" $profile | fromJson -}}
   {{- $sources := include "iori.privateAdapterSources" (dict "profile" $profile "material" $material) | fromJsonArray -}}
   {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
   {{- $mounts = append $mounts (dict "name" $mode "mountPath" $profile.mount "readOnly" true) -}}
   {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $profile.mount)) -}}
-  {{- $ports = append $ports (dict "name" $mode "containerPort" $port "protocol" "TCP") -}}
-  {{- $portNames = append $portNames $mode -}}
+  {{- $ports = append $ports (dict "name" $portName "containerPort" $port "protocol" "TCP") -}}
+  {{- $portNames = append $portNames $portName -}}
   {{- $pullSecrets = concat $pullSecrets ($profile.imagePullSecrets | default list) -}}
   {{- $egress = concat $egress $profile.egress -}}
-  {{- if ne $mode "postgres-wal" -}}
-    {{- $ingressPorts = append $ingressPorts (dict "protocol" "TCP" "port" $mode) -}}
+  {{- if not (has $mode (list "postgres-wal" "vault-projection-proof")) -}}
+    {{- $ingressPorts = append $ingressPorts (dict "protocol" "TCP" "port" $portName) -}}
   {{- end }}
 ---
 {{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" $namespace) }}
@@ -239,9 +263,16 @@ metadata:
   namespace: {{ $namespace | quote }}
 spec:
   type: ClusterIP
-  selector: {{ $labels | toYaml | nindent 4 }}
+  selector: {{ $selector | toYaml | nindent 4 }}
   ports:
-    - {name: https, port: 443, targetPort: {{ $mode }}, protocol: TCP}
+    - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}
+{{- end -}}
+{{- if $proof -}}
+  {{- /* The ACL init publishes this key independently. Genesis must be able to start while it is absent. */ -}}
+  {{- $readback := dict "name" "openbao-iori-projection-cert-profile" "optional" true "defaultMode" 288
+                        "items" (list (dict "key" "profile.json" "path" "profile.json")) -}}
+  {{- $volumes = append $volumes (dict "name" "openbao-readback" "configMap" $readback) -}}
+  {{- $mounts = append $mounts (dict "name" "openbao-readback" "mountPath" "/run/iori/openbao-readback" "readOnly" true) -}}
 {{- end -}}
 {{- $config := dict "version" 1 "listeners" $listeners | toJson -}}
 {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
@@ -306,9 +337,13 @@ spec:
     - from: {{ $wal.ingressPeers | toYaml | nindent 8 }}
       ports: [{protocol: TCP, port: postgres-wal}]
     {{- end }}
+    {{- if $proof }}
+    - from: {{ $proof.ingressPeers | toYaml | nindent 8 }}
+      ports: [{protocol: TCP, port: vault-proof}]
+    {{- end }}
   egress:
     {{- $egress | uniq | toYaml | nindent 4 }}
-    {{- if $ingressPorts }}
+    {{- if and $ingressPorts (not $proof) }}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: kube-system}
@@ -332,7 +367,7 @@ spec:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   template:
     metadata:
-      labels: {{ $labels | toYaml | nindent 8 }}
+      labels: {{ merge (deepCopy $labels) $proofLabels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $revision | quote }}
     spec:
       serviceAccountName: {{ $name }}

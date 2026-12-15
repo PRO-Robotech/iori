@@ -90,7 +90,7 @@
   {{- end }}
   {{- if and (eq .name "projection") $.Values.vaultProjection.enabled }}
     {{- range list "proof" "reconcile" }}
-      {{- $labels := include "iori.vaultProjectionLabels" . | fromJson }}
+      {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" .) | fromJson }}
       {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $labels)) }}
     {{- end }}
   {{- end }}

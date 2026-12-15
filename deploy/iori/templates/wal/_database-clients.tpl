@@ -11,7 +11,8 @@ true
 {{- if .Values.vaultRoute.enabled -}}
   {{- $clients = append $clients (dict "app.kubernetes.io/name" "iori-vault-route" "app.kubernetes.io/instance" "iori-vault-route") -}}
 {{- end -}}
-{{- range (include "iori.vaultProjectionCallerPeers" (.Values.walOwner.allowedCallers | default dict) | fromJsonArray) -}}
+{{- $callers := (.Values.walOwner | default dict).allowedCallers | default dict -}}
+{{- range (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $callers) | fromJsonArray) -}}
   {{- $clients = append $clients .podSelector.matchLabels -}}
 {{- end -}}
 {{- $clients | toJson -}}

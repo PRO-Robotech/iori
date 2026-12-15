@@ -1,11 +1,8 @@
 {{- define "iori.vaultProjectionCallerPeers" -}}
 {{- $peers := list -}}
-{{- range $role, $component := dict "projectionProof" "vault-projection-proof" "projectionReconciler" "vault-projection-reconcile" -}}
-  {{- if hasKey $ $role -}}
-    {{- $labels := dict "app.kubernetes.io/name" "iori-vault-projection-owner" "app.kubernetes.io/component" $component -}}
-    {{- if eq $role "projectionProof" -}}
-      {{- $_ := set $labels "app.kubernetes.io/instance" "iori-vault-projection-proof" -}}
-    {{- end -}}
+{{- range $role, $mode := dict "projectionProof" "proof" "projectionReconciler" "reconcile" -}}
+  {{- if hasKey $.callers $role -}}
+    {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $.root "mode" $mode) | fromJson -}}
     {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" $labels)) -}}
   {{- end -}}
 {{- end -}}
@@ -219,7 +216,7 @@
 {{- if hasKey $additional "vaultRoute" -}}
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-vault-route" "app.kubernetes.io/instance" "iori-vault-route"))) -}}
 {{- end -}}
-{{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" $additional | fromJsonArray) -}}
+{{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
 {{- $egress := append $api.egress (dict "to" (list $postgresPeer) "ports" (list (dict "port" 5432 "protocol" "TCP"))) -}}
 {{- dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"

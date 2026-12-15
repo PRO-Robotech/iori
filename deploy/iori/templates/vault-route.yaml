@@ -101,10 +101,12 @@
 {{- $egress := list (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name))))
                          "ports" (list (dict "protocol" "TCP" "port" 5432))) -}}
 {{- $walWorkload := include "iori.walOwnerWorkload" . -}}
+{{- $proofLabels := include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson -}}
+{{- $proofPort := include "iori.vaultProjectionProofPort" . | int -}}
 {{- range list (dict "namespace" "prt-kaname" "pod" "kaname" "labels" (dict "app" "kaname") "ports" (list 9091 9097))
                (dict "namespace" "prt-openbao" "pod" "openbao" "labels" (dict "app.kubernetes.io/name" "openbao" "app.kubernetes.io/instance" "openbao" "component" "server") "ports" (list 8200))
                (dict "namespace" $namespace "pod" $walWorkload "ports" (list (include "iori.walOwnerPort" $walWorkload | int)))
-               (dict "namespace" $namespace "pod" "iori-vault-projection-owner" "labels" (dict "app.kubernetes.io/name" "iori-vault-projection-owner" "app.kubernetes.io/instance" "iori-vault-projection-proof" "app.kubernetes.io/component" "vault-projection-proof") "ports" (list 8443)) -}}
+               (dict "namespace" $namespace "labels" $proofLabels "ports" (list $proofPort)) -}}
   {{- $ports := list -}}
   {{- range .ports -}}
     {{- $ports = append $ports (dict "protocol" "TCP" "port" .) -}}
