@@ -732,6 +732,7 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_fixture()
         self.enable_cli_login_fixture(values)
         self.enable_admin_and_cold_controller_fixture(values)
+        values["vaultRoute"].pop("bodyKeyBase64")
         docs = self.render(values, release="iori", base_values=KIND)
         route = "iori-vault-route"
         for kind in ("Deployment", "ServiceAccount", "NetworkPolicy"):
@@ -781,17 +782,25 @@ class ProxyRenderTests(unittest.TestCase):
             {"name": "iori-vault-route-connection", "items": [{"key": "dsn", "path": "route.dsn"}]},
             {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]},
         ])
-        for source, mode in zip(sources[3:], ("primary", "vault"), strict=True):
+        self.assertEqual(sources[3], {"name": "iori-vault-request-key", "items": [{"key": "body.key", "path": "body.key"}]})
+        shared_key = docs["Secret", "iori-vault-request-key"]
+        self.assertTrue(shared_key["immutable"])
+        shared_bytes = b64decode(shared_key["data"]["body.key"])
+        self.assertEqual(len(shared_bytes), 32)
+        self.assertNotEqual(shared_bytes, bytes(32))
+        for source, mode in zip(sources[4:], ("primary", "vault"), strict=True):
             self.assertEqual(source, {"name": f"fixture-{mode}-oauth", "optional": True,
                                       "items": [{"key": "client-id", "path": f"{mode}-client-id"}]})
             self.assertNotIn("data", docs["Secret", source["name"]])
         material = docs["Secret", sources[0]["name"]]
         self.assertTrue(material["immutable"])
-        self.assertEqual(b64decode(material["data"]["body.key"]), bytes(range(32)))
+        self.assertNotIn("body.key", material["data"])
         self.assertEqual(b64decode(material["data"]["tls.key"]), b"fixture-route-key")
         self.assertFalse({"primary-client-id", "vault-client-id", "oauth-client-secret", "route.dsn"} & set(material["data"]))
         config = json.loads(b64decode(material["data"]["config.json"]))
         self.assertEqual(config["listen"]["address"], ":13443")
+        self.assertEqual(config["proof"]["bodyKeyId"], "v1")
+        self.assertEqual(config["proof"]["bodyKeyFile"], "/var/run/iori/vault-route/body.key")
         self.assertEqual(config["proof"]["cliClientBindingFiles"], {
             "primaryClientIdFile": "/var/run/iori/vault-route/primary-client-id",
             "vaultClientIdFile": "/var/run/iori/vault-route/vault-client-id",
@@ -807,6 +816,15 @@ class ProxyRenderTests(unittest.TestCase):
         for name in ("preconditions-v1.key", "cursors-v1.key", "vault-digests-v1.key", "cli-session-v1.key"):
             self.assertEqual(len(b64decode(api_files[name])), 32)
         api = api_deployment["template"]["spec"]
+        protected = api_config["platform"]["vault"]["protected"]
+        self.assertEqual(protected["bodyKeyId"], "v1")
+        self.assertEqual(protected["bodyKeyFile"], "/var/run/iori/api/vault-route-body.key")
+        material_sources = next(v["projected"]["sources"] for v in api["volumes"] if v["name"] == "material")
+        self.assertIn({"secret": {"name": "iori-vault-request-key", "items": [
+            {"key": "body.key", "path": "vault-route-body.key"},
+        ]}}, material_sources)
+        self.assertNotIn("vault-route-body.key", api_files)
+        self.assertTrue(all(b64decode(data) != shared_bytes for data in api_files.values()))
         self.assertEqual([init["name"] for init in api["initContainers"]], [
             "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
         ])

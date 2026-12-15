@@ -1,3 +1,22 @@
+{{- define "iori.generatedVaultBodyKey" -}}
+{{- $route := .Values.vaultRoute | default dict -}}
+{{- if and (hasKey $route "generateBodyKey") (not (kindIs "bool" $route.generateBodyKey)) -}}
+  {{- fail "vaultRoute.generateBodyKey must be a boolean" -}}
+{{- end -}}
+{{- if $route.generateBodyKey -}}
+  {{- if not (and .Release.IsInstall .Values.api.enabled $route.enabled (get .Values.api.materialFiles "config.json")) -}}
+    {{- fail "vaultRoute.generateBodyKey requires a fresh Iori API and Vault route install with Helm API materials" -}}
+  {{- end -}}
+  {{- if $route.bodyKeyBase64 -}}
+    {{- fail "vaultRoute.generateBodyKey owns bodyKeyBase64" -}}
+  {{- end -}}
+  {{- if eq .Values.api.materialSecret "iori-vault-request-key" -}}
+    {{- fail "Vault request key and API material must use different Secrets" -}}
+  {{- end -}}
+true
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.vaultRouteInProxy" -}}
 {{- if and (.Values.vaultRoute | default dict).enabled (include "iori.singleReleaseKindDatabase" .) -}}
 true
@@ -94,9 +113,19 @@ true
     {{- fail "vaultRoute.materialFiles requires tls.crt, tls.key and client-ca.crt" -}}
   {{- end -}}
 {{- end -}}
+{{- $generatedBodyKey := include "iori.generatedVaultBodyKey" . -}}
+{{- $binaryFiles := dict -}}
+{{- if $generatedBodyKey -}}
+  {{- if or (hasKey $config.proof "bodyKeyId") (hasKey $config.proof "bodyKeyFile") -}}
+    {{- fail "vaultRoute.generateBodyKey owns the route proof bodyKeyId and bodyKeyFile" -}}
+  {{- end -}}
+  {{- $_ := set $config.proof "bodyKeyId" "v1" -}}
+{{- else -}}
 {{- $bodyKey := required "vaultRoute.bodyKeyBase64 is required" $route.bodyKeyBase64 -}}
 {{- if not (and (regexMatch `^[A-Za-z0-9+/]{43}=$` $bodyKey) (eq (len (b64dec $bodyKey)) 32) (eq (b64enc (b64dec $bodyKey)) $bodyKey)) -}}
 {{- fail "vaultRoute.bodyKeyBase64 must encode exactly 32 bytes" -}}
+{{- end -}}
+  {{- $_ := set $binaryFiles "body.key" $bodyKey -}}
 {{- end -}}
 {{- $_ := set $files "openbao-ca.crt" (required "openbao-ca lacks ca.crt" (get ($ca.data | default dict) "ca.crt")) -}}
 {{- $_ := set $config "listen" (dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount)
@@ -106,6 +135,9 @@ true
 {{- $_ := set $config.proof "bodyKeyFile" (printf "%s/body.key" $mount) -}}
 {{- $sources := list (dict "secret" (dict "name" "iori-vault-route-connection" "items" (list (dict "key" "dsn" "path" "route.dsn"))))
     (dict "secret" (dict "name" (printf "%s-ca" .Values.postgresql.name) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- if $generatedBodyKey -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" "iori-vault-request-key" "items" (list (dict "key" "body.key" "path" "body.key")))) -}}
+{{- end -}}
 {{- if $cliLogin -}}
   {{- range $mode := list "primary" "vault" -}}
     {{- $profile := get $cliLogin $mode -}}
@@ -137,5 +169,5 @@ true
 {{- end -}}
 {{- dict "name" $name "namespace" $namespace "mode" "openbao-user" "mount" $mount
   "image" $image "revision" $revision "imagePullSecrets" $route.imagePullSecrets "config" $config "files" $files
-  "binaryFiles" (dict "body.key" $bodyKey) "projectedSources" $sources "egress" $egress | toJson -}}
+  "binaryFiles" $binaryFiles "projectedSources" $sources "egress" $egress | toJson -}}
 {{- end -}}

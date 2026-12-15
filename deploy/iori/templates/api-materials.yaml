@@ -1,6 +1,7 @@
 {{- $api := .Values.api }}
 {{- $publicationImage := $api.kanamePublicationImage }}
 {{- $generateRuntimeKeys := $api.generateRuntimeKeys }}
+{{- $generateVaultBodyKey := include "iori.generatedVaultBodyKey" . }}
 {{- if and $api.enabled (not (kindIs "bool" $generateRuntimeKeys)) }}
   {{- fail "api.generateRuntimeKeys must be a boolean" }}
 {{- end }}
@@ -40,7 +41,7 @@
   {{- end }}
   {{- $_ := set $files $name $encoded }}
 {{- end }}
-{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled $generateRuntimeKeys }}
+{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled $generateRuntimeKeys $generateVaultBodyKey }}
   {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
   {{- if $generateRuntimeKeys }}
     {{- range $field, $file := dict "preconditionKeys" "preconditions-v1.key" "cursorKeys" "cursors-v1.key" "vaultDigestKeys" "vault-digests-v1.key" }}
@@ -50,6 +51,17 @@
       {{- $_ := set $files $file (randBytes 32) }}
       {{- $_ := set $config $field (dict "active" "v1" "files" (dict "v1" (printf "/var/run/iori/api/%s" $file))) }}
     {{- end }}
+  {{- end }}
+  {{- if $generateVaultBodyKey }}
+    {{- $protected := dig "platform" "vault" "protected" (dict) $config }}
+    {{- if not (and (kindIs "map" $protected) $protected (eq (dig "platform" "vault" "authMode" "" $config) "protected-oauth")) }}
+      {{- fail "vaultRoute.generateBodyKey requires the protected OAuth API profile" }}
+    {{- end }}
+    {{- if or (hasKey $protected "bodyKeyId") (hasKey $protected "bodyKeyFile") (hasKey $files "vault-route-body.key") }}
+      {{- fail "vaultRoute.generateBodyKey owns the protected API bodyKeyId, bodyKeyFile and vault-route-body.key" }}
+    {{- end }}
+    {{- $_ := set $protected "bodyKeyId" "v1" }}
+    {{- $_ := set $protected "bodyKeyFile" "/var/run/iori/api/vault-route-body.key" }}
   {{- end }}
   {{- if .Values.admin.enabled }}
     {{- $maintenance := get $config "maintenance" | default dict }}
@@ -125,4 +137,17 @@ data:
     {{- end }}
   {{ $name | quote }}: {{ $encoded | quote }}
   {{- end }}
+{{- end }}
+
+{{- if $generateVaultBodyKey }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: iori-vault-request-key
+  namespace: {{ .Release.Namespace | quote }}
+type: Opaque
+immutable: true
+data:
+  body.key: {{ randBytes 32 | quote }}
 {{- end }}

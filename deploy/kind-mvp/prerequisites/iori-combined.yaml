@@ -59,6 +59,7 @@ registryOwner:
 
 vaultRoute:
   enabled: true
+  generateBodyKey: true
 
 vaultProjection:
   enabled: true

@@ -294,6 +294,12 @@ spec:
             sources:
               - secret:
                   name: {{ $api.materialSecret | quote }}
+              {{- if include "iori.generatedVaultBodyKey" . }}
+              - secret:
+                  name: iori-vault-request-key
+                  items:
+                    - {key: body.key, path: vault-route-body.key}
+              {{- end }}
               {{- if $portalOAuthSecret }}
               - secret:
                   name: {{ $portalOAuthSecret | quote }}

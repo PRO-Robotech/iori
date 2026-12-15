@@ -54,6 +54,7 @@ class ColdInstallValues(unittest.TestCase):
         self.assertEqual(values["api"]["replicas"], 2)
         self.assertEqual(values["api"]["cliLogin"], {"enabled": True, "postgres": {"enabled": True}})
         self.assertTrue(values["api"]["generateRuntimeKeys"])
+        self.assertTrue(values["vaultRoute"]["generateBodyKey"])
         self.assertEqual(values["api"]["database"], {
             "kindGenesis": True, "connectionSecret": "iori-db-runtime-connection", "caSecret": "iori-postgres-ca",
         })
