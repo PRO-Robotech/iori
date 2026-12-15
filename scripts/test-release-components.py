@@ -344,7 +344,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v27(self):
-        if ADMIN not in self.metadata["components"]:
+        if self.metadata["version"] > 28:
             self.downgrade_to_v28()
         assets = self.metadata["siteAssets"]
         for name in list(assets):
