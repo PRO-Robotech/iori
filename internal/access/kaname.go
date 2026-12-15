@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 const (
@@ -491,6 +492,29 @@ func (k *Kaname) CheckProjectEditor(ctx context.Context, provisioner Actor, crea
 // CheckEnvironmentReserver checks the stored initiator on the exact parent Application.
 func (k *Kaname) CheckEnvironmentReserver(ctx context.Context, provisioner Actor, creatorSubjectID, applicationID string) (bool, error) {
 	return k.checkStoredInitiator(ctx, provisioner, creatorSubjectID, "iori_application:"+applicationID, "v_reserveenvironment")
+}
+
+// CheckControllerTarget confirms that the selected controller can use the
+// exact Project and Environment. The installation's original operator
+// credential remains the authentication context for every question.
+func (k *Kaname) CheckControllerTarget(ctx context.Context, operator Actor, controllerID, projectID, environmentID string) (bool, error) {
+	if !canonicalID.MatchString(controllerID) || !canonicalID.MatchString(projectID) || !jwsv1.ValidEnvironmentID(environmentID) {
+		return false, ErrUnavailable
+	}
+	subject := "service_account:" + controllerID
+	environment := "iori_environment:" + environmentID
+	for _, question := range []struct{ object, relation string }{
+		{"project:" + projectID, "v_get"},
+		{environment, "v_readcontrollertarget"},
+		{environment, "v_reportassignmentbarrier"},
+		{environment, "v_reportstatus"},
+	} {
+		allowed, err := k.checkSubject(ctx, operator, subject, question.object, question.relation)
+		if err != nil || !allowed {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (k *Kaname) checkStoredInitiator(ctx context.Context, provisioner Actor, creatorSubjectID, object, relation string) (bool, error) {

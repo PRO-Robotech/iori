@@ -624,7 +624,10 @@ func TestKanameChecksStoredInitiatorWithCurrentCredential(t *testing.T) {
 const (
 	projectInitiatorQuestion int32 = iota + 1
 	environmentInitiatorQuestion
+	controllerTargetQuestion
 	initiatorApplicationID = "iap-00000000000000001"
+	targetControllerID     = "sva00000000000000001"
+	targetEnvironmentID    = "ien-00000000000000001"
 )
 
 func TestKanameChecksEnvironmentReserverWithCurrentCredential(t *testing.T) {
@@ -644,6 +647,36 @@ func TestKanameChecksEnvironmentReserverWithCurrentCredential(t *testing.T) {
 	allowed, err = authority.CheckEnvironmentReserver(ctx, actor, "user:creator-1", initiatorApplicationID)
 	if !errors.Is(err, ErrUnauthenticated) || allowed || fixture.checks.Load() != 1 {
 		t.Fatalf("revoked provisioner attempted Environment reserver check: %v, %v", allowed, err)
+	}
+}
+
+func TestKanameChecksSelectedControllerWithOriginalOperator(t *testing.T) {
+	ctx := WithTraceID(t.Context(), "request-123")
+	authority, fixture := newAuthority(t)
+	fixture.initiatorQuestion.Store(controllerTargetQuestion)
+	fixture.allowed.Store(true)
+	actor, err := authority.Authenticate(ctx, fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	allowed, err := authority.CheckControllerTarget(ctx, actor, targetControllerID, "project-1", targetEnvironmentID)
+	if err != nil || !allowed || fixture.checks.Load() != 4 {
+		t.Fatalf("controller decision = %v, %v", allowed, err)
+	}
+	fixture.controllerDenyAt.Store(8)
+	allowed, err = authority.CheckControllerTarget(ctx, actor, targetControllerID, "project-1", targetEnvironmentID)
+	if err != nil || allowed || fixture.checks.Load() != 8 {
+		t.Fatalf("missing report grant returned %v, %v", allowed, err)
+	}
+	fixture.revoked.Store(true)
+	allowed, err = authority.CheckControllerTarget(ctx, actor, targetControllerID, "project-1", targetEnvironmentID)
+	if !errors.Is(err, ErrUnauthenticated) || allowed || fixture.checks.Load() != 8 {
+		t.Fatalf("revoked operator made a controller decision: %v, %v", allowed, err)
+	}
+	allowed, err = authority.CheckControllerTarget(ctx, actor, "user:foreign", "project-1", targetEnvironmentID)
+	if !errors.Is(err, ErrUnavailable) || allowed || fixture.checks.Load() != 8 {
+		t.Fatalf("invalid controller subject made a decision: %v, %v", allowed, err)
 	}
 }
 
@@ -811,6 +844,7 @@ type testKaname struct {
 	revoked            atomic.Bool
 	permissionFailure  atomic.Bool
 	initiatorQuestion  atomic.Int32
+	controllerDenyAt   atomic.Int32
 	sessionFailure     atomic.Bool
 	introspections     atomic.Int32
 	sessionChecks      atomic.Int32
@@ -819,13 +853,19 @@ type testKaname struct {
 }
 
 func (k *testKaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
-	k.checks.Add(1)
+	call := k.checks.Add(1)
 	wantSubject, wantObject, wantRelation := "user:usr1", "iori_environment:env1", "v_writespec"
 	switch k.initiatorQuestion.Load() {
 	case projectInitiatorQuestion:
 		wantSubject, wantObject, wantRelation = "user:creator-1", "project:project-1", "editor"
 	case environmentInitiatorQuestion:
 		wantSubject, wantObject, wantRelation = "user:creator-1", "iori_application:"+initiatorApplicationID, "v_reserveenvironment"
+	case controllerTargetQuestion:
+		objects := []string{"project:project-1", "iori_environment:" + targetEnvironmentID,
+			"iori_environment:" + targetEnvironmentID, "iori_environment:" + targetEnvironmentID}
+		relations := []string{"v_get", "v_readcontrollertarget", "v_reportassignmentbarrier", "v_reportstatus"}
+		index := (call - 1) % 4
+		wantSubject, wantObject, wantRelation = "service_account:"+targetControllerID, objects[index], relations[index]
 	}
 	if req.SubjectId != wantSubject || req.Object != wantObject || req.Relation != wantRelation ||
 		req.Consistency != iamv1.CheckRequest_HIGHER_CONSISTENCY || req.TraceId != "request-123" ||
@@ -836,7 +876,7 @@ func (k *testKaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1
 	if k.permissionFailure.Load() {
 		return nil, status.Error(codes.PermissionDenied, "peer has no profile for this call")
 	}
-	return &iamv1.CheckResponse{Allowed: k.allowed.Load()}, nil
+	return &iamv1.CheckResponse{Allowed: k.allowed.Load() && k.controllerDenyAt.Load() != call}, nil
 }
 
 func (k *testKaname) IsRevoked(ctx context.Context, req *iamv1.IsRevokedRequest) (*iamv1.IsRevokedResponse, error) {
