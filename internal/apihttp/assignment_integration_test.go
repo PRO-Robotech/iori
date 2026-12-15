@@ -203,7 +203,7 @@ func (a *assignmentAuthorities) ReadControllerProfile(_ context.Context, peer st
 		return apigrpc.ControllerProfile{}, false, nil
 	}
 	return apigrpc.ControllerProfile{PeerURI: peer, AccountID: fixtureAccount,
-		SubjectID: "service_account:" + subject, ClientID: "client-" + subject}, true, nil
+		SubjectID: "service_account:" + subject, ClientID: "client-" + subject, DiscoverAssignedProjects: peer == peerA}, true, nil
 }
 
 func (a *assignmentAuthorities) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
@@ -535,7 +535,8 @@ func TestW4Assignments(t *testing.T) {
 	race[1].fail(t, http.StatusConflict, codes.Aborted, "ASSIGNMENT_CONFLICT")
 
 	checkProjects(a, controllerA, fixtureProject)
-	checkProjects(b, controllerB)
+	_, err = b.ListAssignedProjects(actor(controllerB), &ioriv1.ListAssignedProjectsRequest{})
+	checkCode(codes.PermissionDenied, err)
 	page, err := a.ListTargets(actor(controllerA), &ioriv1.ListTargetsRequest{ProjectId: fixtureProject, PageSize: proto.Int32(1)})
 	if err != nil || len(page.GetTargets()) != 1 || page.GetNextPageToken() == "" {
 		t.Fatalf("first controller page: %v, %v", page, err)

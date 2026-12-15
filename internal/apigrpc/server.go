@@ -47,6 +47,13 @@ type ControllerVerifier interface {
 	VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error)
 }
 
+// Project discovery needs an explicit coordinator capability on the admitted peer.
+type assignedProjectDiscoveryVerifier interface {
+	VerifyAssignedProjectDiscovery(context.Context, *x509.Certificate, string) (access.Actor, error)
+}
+
+var errControllerDiscoveryRefused = errors.New("controller peer may not discover Projects")
+
 // ClosedControllerAdmission rejects private requests before consulting IAM.
 type ClosedControllerAdmission struct{}
 
@@ -204,7 +211,18 @@ func admit(verifier ControllerVerifier, accepting func() bool) grpc.UnaryServerI
 			return nil, apierror.Authentication()
 		}
 		ctx = metadata.NewIncomingContext(access.WithTraceID(ctx, requestID), nil)
-		actor, err := verifier.VerifyController(ctx, cert, bearer)
+		verify := verifier.VerifyController
+		if info.FullMethod == ioriv1.InternalControllerService_ListAssignedProjects_FullMethodName {
+			discovery, ok := verifier.(assignedProjectDiscoveryVerifier)
+			if !ok {
+				return nil, apierror.Authentication()
+			}
+			verify = discovery.VerifyAssignedProjectDiscovery
+		}
+		actor, err := verify(ctx, cert, bearer)
+		if errors.Is(err, errControllerDiscoveryRefused) {
+			return nil, apierror.Detail(codes.PermissionDenied, "FORBIDDEN_ACTION", "controller peer cannot discover Projects", "verify_access", false)
+		}
 		if errors.Is(err, access.ErrUnauthenticated) {
 			return nil, apierror.Authentication()
 		}

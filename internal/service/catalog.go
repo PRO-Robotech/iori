@@ -334,6 +334,15 @@ func (s *Service) catalogPermission(ctx context.Context, caller attempt, object,
 	return allowed, nil
 }
 
+func (s *Service) revalidateCatalogCredential(ctx context.Context, caller attempt) error {
+	if authority, ok := s.authority.(catalogCredentialAuthority); ok {
+		if err := authority.Revalidate(ctx, caller.actor); err != nil {
+			return authorityError(err)
+		}
+	}
+	return nil
+}
+
 func applicationMessage(app store.Application) *ioriv1.Application {
 	registration := "pending"
 	if app.Confirmed {
@@ -415,10 +424,8 @@ func readCatalogPage[Row, View any](ctx context.Context, s *Service, caller atte
 	// Credential state may have changed while checking D2 registrations or
 	// confirming WAL. Validate the exact original bearer before publishing
 	// any catalog data or continuation.
-	if authority, ok := s.authority.(catalogCredentialAuthority); ok {
-		if err := authority.Revalidate(ctx, caller.actor); err != nil {
-			return nil, nil, authorityError(err)
-		}
+	if err := s.revalidateCatalogCredential(ctx, caller); err != nil {
+		return nil, nil, err
 	}
 	if !more {
 		return views, nil, nil

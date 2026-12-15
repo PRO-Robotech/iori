@@ -59,21 +59,22 @@ func (c *Controller) ListAssignedProjects(ctx context.Context, request *ioriv1.L
 		return nil, err
 	}
 	response := &ioriv1.ListAssignedProjectsResponse{}
-	if len(projects) == 0 {
-		return response, nil
+	if len(projects) != 0 {
+		response.ProjectIds, err = s.admitAssignedProjects(ctx, caller, account, projects[:min(len(projects), page.size)])
+		if err != nil {
+			return nil, err
+		}
+		current, err := s.assignedProjectCandidates(ctx, account, subject, after, page.size+1)
+		if err != nil {
+			return nil, err
+		}
+		if !slices.Equal(projects, current) {
+			return nil, apierror.Dependency()
+		}
 	}
-	returned, err := s.admitAssignedProjects(ctx, caller, account, projects[:min(len(projects), page.size)])
-	if err != nil {
+	if err := s.revalidateCatalogCredential(ctx, caller); err != nil {
 		return nil, err
 	}
-	current, err := s.assignedProjectCandidates(ctx, account, subject, after, page.size+1)
-	if err != nil {
-		return nil, err
-	}
-	if !slices.Equal(projects, current) {
-		return nil, apierror.Dependency()
-	}
-	response.ProjectIds = returned
 	if len(projects) > page.size {
 		// Candidates the caller cannot read do not appear in the response.
 		// Seal the scan position so an empty page can still advance.

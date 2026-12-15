@@ -42,6 +42,7 @@ V43_HELM_ADDITIONS = (
     "deploy/kind-mvp/prerequisites/iori-combined.yaml",
 )
 V42_CLI_LOGIN_MIGRATION = "20261215020000_cli_login_sessions.sql"
+CONTROLLER_DISCOVERY_MIGRATION = "20261215030000_controller_project_discovery.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -217,10 +218,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
-    def remove_cli_login_migration(self):
+    def remove_last_migration(self, filename, variable):
         migrations = self.metadata["migrations"]
         entry = migrations["files"].pop()
-        self.assertEqual(entry["path"], f"migrations/{V42_CLI_LOGIN_MIGRATION}")
+        self.assertEqual(entry["path"], f"migrations/{filename}")
         self.assertEqual(migrations["latestVersion"], entry["version"])
         (self.bundle / entry["path"]).unlink()
         migrations["latestVersion"] = migrations["files"][-1]["version"]
@@ -228,8 +229,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         registry = self.bundle / migrations["registry"]["path"]
         source = registry.read_bytes()
         for line in (
-            f"//go:embed migrations/{V42_CLI_LOGIN_MIGRATION}\nvar cliLoginSessionsSQL string\n\n".encode(),
-            f"\t{{{entry['version']}, cliLoginSessionsSQL}},\n".encode(),
+            f"//go:embed migrations/{filename}\nvar {variable} string\n\n".encode(),
+            f"\t{{{entry['version']}, {variable}}},\n".encode(),
         ):
             self.assertEqual(source.count(line), 1)
             source = source.replace(line, b"", 1)
@@ -241,6 +242,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         for asset in V43_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
             (self.bundle / asset).unlink()
+        self.remove_last_migration(CONTROLLER_DISCOVERY_MIGRATION, "controllerProjectDiscoverySQL")
         self.metadata["version"] = 42
         self.update_bundle()
 
@@ -251,7 +253,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         for asset in V42_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
             (self.bundle / asset).unlink()
-        self.remove_cli_login_migration()
+        self.remove_last_migration(V42_CLI_LOGIN_MIGRATION, "cliLoginSessionsSQL")
         self.metadata["version"] = 41
         self.update_bundle()
 
@@ -1304,7 +1306,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         source = SCRIPTS.parent / "internal/store/migrations" / V42_CLI_LOGIN_MIGRATION
         self.assertEqual(entry["path"], f"migrations/{V42_CLI_LOGIN_MIGRATION}")
         self.assertEqual((self.bundle / entry["path"]).read_bytes(), source.read_bytes())
-        self.remove_cli_login_migration()
+        self.remove_last_migration(V42_CLI_LOGIN_MIGRATION, "cliLoginSessionsSQL")
         self.update_bundle()
         self.assertIn("release requires the durable CLI login migration", self.verify().stderr)
 

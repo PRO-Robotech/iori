@@ -19,10 +19,11 @@ import (
 // ControllerProfile binds one verified TLS identity to a Kaname service account
 // and its client. It does not grant access to an Environment.
 type ControllerProfile struct {
-	PeerURI   string `json:"peerUri"`
-	SubjectID string `json:"subjectId"`
-	ClientID  string `json:"clientId"`
-	AccountID string `json:"accountId"`
+	PeerURI                  string `json:"peerUri"`
+	SubjectID                string `json:"subjectId"`
+	ClientID                 string `json:"clientId"`
+	AccountID                string `json:"accountId"`
+	DiscoverAssignedProjects bool   `json:"discoverAssignedProjects,omitempty"`
 }
 
 // Valid reports whether the profile contains a usable exact URI and a complete
@@ -85,6 +86,14 @@ var (
 )
 
 func (v *boundControllerVerifier) VerifyController(ctx context.Context, leaf *x509.Certificate, bearer string) (access.Actor, error) {
+	return v.verifyController(ctx, leaf, bearer, false)
+}
+
+func (v *boundControllerVerifier) VerifyAssignedProjectDiscovery(ctx context.Context, leaf *x509.Certificate, bearer string) (access.Actor, error) {
+	return v.verifyController(ctx, leaf, bearer, true)
+}
+
+func (v *boundControllerVerifier) verifyController(ctx context.Context, leaf *x509.Certificate, bearer string, discovery bool) (access.Actor, error) {
 	profile, err := v.currentControllerProfile(ctx, leaf)
 	if err != nil {
 		return access.Actor{}, err
@@ -98,6 +107,9 @@ func (v *boundControllerVerifier) VerifyController(ctx context.Context, leaf *x5
 	}
 	if actor.SubjectID != profile.SubjectID || actor.ClientID != profile.ClientID || actor.AccountID != profile.AccountID || !actor.ExpiresAt.After(time.Now()) {
 		return access.Actor{}, access.ErrUnauthenticated
+	}
+	if discovery && !profile.DiscoverAssignedProjects {
+		return access.Actor{}, errControllerDiscoveryRefused
 	}
 	return actor, nil
 }
