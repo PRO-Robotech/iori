@@ -89,3 +89,19 @@ curl --fail --cacert "$PKI/edge-ca.crt" \
 При установке с `--set catalogReadsEnabled=true` тот же HTTPS origin принимает `GET /iam/v1/me` и `GET /iam/v1/projects`. Envoy проверяет TLS публичного REST Kaname на `kaname:9098`, сохраняет исходный Bearer и удаляет Cookie и заголовки переданной идентичности. Ответы получают `Cache-Control: no-store`. Kaname проверяет токен и авторизует оба чтения. [WhoAmI](https://github.com/PRO-Robotech/kaname/blob/30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439/proto/kaname/cloud/iam/v1/authorize_service.proto#L179-L201) · [ListProjects](https://github.com/PRO-Robotech/kaname/blob/30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439/proto/kaname/cloud/iam/v1/project_service.proto#L30-L46)
 
 Используйте пользовательский access token зарегистрированного OAuth-клиента с аудиторией публичного REST Kaname. В профиле Kind эта аудитория совпадает с issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Запросите `/iam/v1/me`, возьмите `accounts[].accountId` нужного аккаунта и передайте его как `accountId` в `/iam/v1/projects`. Используйте `nextPageToken`, если Kaname вернул следующую страницу. Передайте выбранный ID в `iori app create --project`. Аудитории Iori и OpenBao используются их собственными endpoints.
+
+
+## Приглашение в Account и повышение уровня
+
+Профиль членства включается отдельно. Передайте в релиз Auth Edge параметры из примера с точным публичным issuer вашей установки. Kaname принимает для этих операций исходный пользовательский JWT с той же аудиторией. Его нативный API проверяет ACR 2 у пользователя при создании членства и отношение `editor` на целевом Account. В values портала каталога укажите `portal.allowedAcrs: ["2"]`, чтобы `iori auth login --acr 2` мог начать эту церемонию.
+
+```yaml
+membership:
+  enabled: true
+  audience: https://kaname.prt-kaname.svc.cluster.local:9096
+  requiredAcr: "2"
+```
+
+Браузер читает `GET /iam/v1/auth/second-factor` в своей сессии. Для `POST /iam/v1/auth/second-factor/enroll` и `POST /iam/v1/auth/second-factor/confirm` получите CSRF формы `second-factor`. Для `POST /iam/v1/auth/step-up` получите CSRF формы `step-up`. Отправляйте каждый POST с точным `Origin` того же HTTPS-адреса и `kaname_form`. Kaname проверяет CSRF и `kaname_session`, требует подтверждённый адрес и управляет сроками, обновлением сессии и обработкой второго фактора. Auth Edge передаёт эти запросы существующему mTLS backend полосы входа. [Полоса входа Kaname](https://github.com/PRO-Robotech/kaname/blob/30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439/docs/content/api/auth-lane.mdx)
+
+`POST /iam/v1/memberships` и `GET /iam/v1/me/memberships` обращаются к публичному REST Kaname. Auth Edge сохраняет исходный Bearer, убирает Cookie и заголовки переданной идентичности и выставляет `Cache-Control: no-store` на новых маршрутах. Для защищённой записи токен уровня 1 должен получить HTTP 401 с `insufficient_user_authentication` и `acr_values="2"`. Повторите запрос после штатного повышения уровня и нового OAuth-входа того же субъекта. Операцию и проектную выдачу сверяйте через Kaname. [Нативный контракт членства](https://github.com/PRO-Robotech/kaname/blob/30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439/proto/kaname/cloud/iam/v1/membership_service.proto)

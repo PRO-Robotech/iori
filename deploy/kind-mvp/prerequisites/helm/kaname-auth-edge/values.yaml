@@ -6,6 +6,10 @@ publicTLSSecret: ""
 kanameServerCAConfigMap: ""
 loginClientTLSSecret: ""
 catalogReadsEnabled: false
+membership:
+  enabled: false
+  audience: ""
+  requiredAcr: ""
 materials:
   publicTLS:
     certificate: ""

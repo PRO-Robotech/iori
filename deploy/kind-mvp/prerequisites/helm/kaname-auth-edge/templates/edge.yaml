@@ -4,6 +4,13 @@
 {{- if not (kindIs "bool" .Values.catalogReadsEnabled) }}
   {{- fail "kaname-auth-edge.catalogReadsEnabled must be a boolean" }}
 {{- end }}
+{{- $membership := .Values.membership }}
+{{- if not (and (kindIs "map" $membership) (kindIs "bool" (get $membership "enabled"))) }}
+  {{- fail "kaname-auth-edge.membership.enabled must be a boolean" }}
+{{- end }}
+{{- if and $membership.enabled (not .Values.enabled) }}
+  {{- fail "kaname-auth-edge.membership requires the enabled Auth Edge" }}
+{{- end }}
 {{- if .Values.enabled }}
 {{- if ne .Release.Namespace "prt-kaname" }}
   {{- fail "kaname-auth-edge must be installed in prt-kaname" }}
@@ -22,6 +29,18 @@
     {{- fail "each hostname label must fit in 63 bytes" }}
   {{- end }}
 {{- end }}
+{{- $origin := printf "https://%s" $hostname }}
+{{- if ne $port "443" }}
+  {{- $origin = printf "%s:%s" $origin $port }}
+{{- end }}
+{{- if $membership.enabled }}
+  {{- if not (and (eq (len $membership) 3) (kindIs "string" $membership.audience)
+                  (eq $membership.audience $origin) (kindIs "string" $membership.requiredAcr)
+                  (eq $membership.requiredAcr "2")) }}
+    {{- fail "kaname-auth-edge.membership requires the exact native REST audience and requiredAcr string 2" }}
+  {{- end }}
+{{- end }}
+{{- $nativeREST := or .Values.catalogReadsEnabled $membership.enabled }}
 {{- $publicTLS := required "publicTLSSecret is required" .Values.publicTLSSecret }}
 {{- $loginTLS := required "loginClientTLSSecret is required" .Values.loginClientTLSSecret }}
 {{- $serverCA := required "kanameServerCAConfigMap is required" .Values.kanameServerCAConfigMap }}
@@ -30,6 +49,8 @@
 {{- end }}
 {{- $identityHeaders := list "X-Kacho-Principal-Type" "X-Kacho-Principal-Id" "X-Kacho-Principal-Display-Name"
                               "X-Kacho-Token-Acr" "X-Kacho-Token-Session-Id" }}
+{{- $loginRemove := concat (list "Authorization" "Forwarded" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
+{{- $physicalIP := "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%" }}
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
 metadata:
@@ -78,7 +99,7 @@ spec:
             kind: HTTPRoute
 {{- $backends := list (dict "name" "login" "service" "kaname-internal" "port" 9100)
                      (dict "name" "issuer" "service" "kaname" "port" 9096) }}
-{{- if .Values.catalogReadsEnabled }}
+{{- if $nativeREST }}
   {{- $backends = append $backends (dict "name" "catalog" "service" "kaname" "port" 9098) }}
 {{- end }}
 {{- range $backend := $backends }}
@@ -130,12 +151,38 @@ spec:
           requestHeaderModifier:
             set:
               - name: X-Forwarded-For
-                value: "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%"
-            remove: {{ concat (list "Authorization" "Forwarded" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders | toJson }}
+                value: {{ $physicalIP | quote }}
+            remove: {{ $loginRemove | toJson }}
       backendRefs:
         - group: gateway.envoyproxy.io
           kind: Backend
           name: {{ $gateway }}-login
+    {{- if $membership.enabled }}
+    - matches:
+        - method: GET
+          path: {type: Exact, value: /iam/v1/auth/second-factor}
+        {{- range $verb := list "second-factor/enroll" "second-factor/confirm" "step-up" }}
+        - method: POST
+          path: {type: Exact, value: {{ printf "/iam/v1/auth/%s" $verb | quote }}}
+          headers:
+            - {type: Exact, name: Origin, value: {{ $origin | quote }}}
+        {{- end }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            set:
+              - name: X-Forwarded-For
+                value: {{ $physicalIP | quote }}
+            remove: {{ $loginRemove | toJson }}
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - {name: Cache-Control, value: no-store}
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: {{ $gateway }}-login
+    {{- end }}
     - matches:
         - method: GET
           path: {type: Exact, value: /.well-known/oauth-authorization-server}
@@ -147,12 +194,20 @@ spec:
         - group: gateway.envoyproxy.io
           kind: Backend
           name: {{ $gateway }}-issuer
-    {{- if .Values.catalogReadsEnabled }}
+    {{- if $nativeREST }}
     - matches:
+        {{- if .Values.catalogReadsEnabled }}
         - method: GET
           path: {type: Exact, value: /iam/v1/me}
         - method: GET
           path: {type: Exact, value: /iam/v1/projects}
+        {{- end }}
+        {{- if $membership.enabled }}
+        - method: POST
+          path: {type: Exact, value: /iam/v1/memberships}
+        - method: GET
+          path: {type: Exact, value: /iam/v1/me/memberships}
+        {{- end }}
       filters:
         - type: RequestHeaderModifier
           requestHeaderModifier:

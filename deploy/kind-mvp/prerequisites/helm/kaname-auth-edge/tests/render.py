@@ -29,6 +29,13 @@ ISSUING = {
     ("POST", "/iam/v1/token"),
 }
 CATALOG = {("GET", "/iam/v1/me"), ("GET", "/iam/v1/projects")}
+STEP_UP = {
+    ("GET", "/iam/v1/auth/second-factor"),
+    ("POST", "/iam/v1/auth/second-factor/enroll"),
+    ("POST", "/iam/v1/auth/second-factor/confirm"),
+    ("POST", "/iam/v1/auth/step-up"),
+}
+MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", "/iam/v1/me/memberships")}
 
 
 def template(*args, namespace=NAMESPACE):
@@ -160,6 +167,81 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 "set": [{"name": "Cache-Control", "value": "no-store"}],
             }},
         ])
+
+    def test_membership_requires_explicit_native_audience_and_acr(self):
+        for args in (
+            (),
+            ("--set-string", f"membership.audience=https://{HOST}:9096"),
+            ("--set-string", f"membership.audience=https://{HOST},membership.requiredAcr=2"),
+            ("--set-string", f"membership.audience=https://{HOST}:9096/,membership.requiredAcr=2"),
+            ("--set-string", f"membership.audience=https://{HOST}:9096,membership.requiredAcr=1"),
+            ("--set-string", f"membership.audience=https://{HOST}:9096", "--set", "membership.requiredAcr=2"),
+            ("--set-string", f"membership.audience=https://{HOST}:9096,membership.requiredAcr=2,membership.extra=x"),
+        ):
+            with self.subTest(args=args):
+                result = enabled("--set", "membership.enabled=true", *args)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("requires the exact native REST audience and requiredAcr string 2", result.stderr)
+        self.assertNotEqual(template("--set", "membership.enabled=true").returncode, 0)
+        self.assertNotEqual(enabled("--set-string", "membership.enabled=true").returncode, 0)
+
+    def test_membership_and_step_up_keep_the_native_lanes_separate(self):
+        def rules_by_match(resources):
+            rules = next(r["spec"]["rules"] for r in resources if r["kind"] == "HTTPRoute")
+            by_match = {}
+            for rule in rules:
+                for match in rule["matches"]:
+                    self.assertEqual(match["path"]["type"], "Exact")
+                    key = (match["method"], match["path"]["value"])
+                    self.assertNotIn(key, by_match)
+                    by_match[key] = (match, rule)
+            return by_match
+
+        baseline = enabled("--set", "catalogReadsEnabled=true")
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        old = rules_by_match(yaml.safe_load_all(baseline.stdout))
+        for port, origin, catalog in ((9096, f"https://{HOST}:9096", True), (443, f"https://{HOST}", False)):
+            with self.subTest(port=port, catalog=catalog):
+                result = enabled(
+                    "--set", f"port={port},catalogReadsEnabled={str(catalog).lower()},membership.enabled=true",
+                    "--set-string", f"membership.audience={origin},membership.requiredAcr=2",
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                resources = list(yaml.safe_load_all(result.stdout))
+                validate_pinned_crds(resources)
+                actual = rules_by_match(resources)
+                baseline_matches = set(old) if catalog else set(old) - CATALOG
+                self.assertEqual(set(actual), baseline_matches | STEP_UP | MEMBERSHIP)
+                backends = {r["metadata"]["name"]: r["spec"] for r in resources if r["kind"] == "Backend"}
+                self.assertEqual(backends[RELEASE + "-login"]["kubernetesService"], {"name": "kaname-internal", "port": 9100})
+                self.assertEqual(backends[RELEASE + "-login"]["tls"]["clientCertificateRef"]["name"], "edge-login")
+                self.assertEqual(backends[RELEASE + "-catalog"]["kubernetesService"], {"name": "kaname", "port": 9098})
+                self.assertNotIn("clientCertificateRef", backends[RELEASE + "-catalog"]["tls"])
+
+                no_store = {"type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                    "set": [{"name": "Cache-Control", "value": "no-store"}],
+                }}
+                _, base_login = old[("POST", "/iam/v1/auth/login")]
+                _, base_catalog = old[("GET", "/iam/v1/me")]
+                for key in baseline_matches:
+                    old_match, previous = old[key]
+                    match, rule = actual[key]
+                    self.assertEqual(match, old_match)
+                    self.assertEqual(rule["filters"], previous["filters"])
+                    self.assertEqual(rule.get("backendRefs"), previous.get("backendRefs"))
+                for method, path in STEP_UP:
+                    match, rule = actual[(method, path)]
+                    self.assertEqual(rule["backendRefs"], base_login["backendRefs"])
+                    self.assertEqual(rule["filters"], [*base_login["filters"], no_store])
+                    if method == "POST":
+                        self.assertEqual(match["headers"], [{"type": "Exact", "name": "Origin", "value": origin}])
+                    else:
+                        self.assertNotIn("headers", match)
+                for key in MEMBERSHIP:
+                    match, rule = actual[key]
+                    self.assertEqual(rule["backendRefs"], base_catalog["backendRefs"])
+                    self.assertEqual(rule["filters"], base_catalog["filters"])
+                    self.assertNotIn("headers", match)
 
     def test_catalog_login_portal_can_coexist_with_vault_login_portal(self):
         issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"
