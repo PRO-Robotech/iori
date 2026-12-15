@@ -31,7 +31,7 @@ func TestD6InstallationControllerProjects(t *testing.T) {
 	}
 	ctx := t.Context()
 	const database, runtime = "iori_installation_controller_projects", "iori_installation_controller_runtime"
-	const home = "acc-00000000000000042"
+	home := "acc-00000000000000042"
 	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, `CREATE ROLE iori_installation_controller_runtime LOGIN IN ROLE iori_runtime`)
 	mustExec(t, admin, `INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
@@ -41,7 +41,8 @@ func TestD6InstallationControllerProjects(t *testing.T) {
 		fixtureAccount, fixtureProject, fixtureApplication, fixtureEnvironment, secondEnvironment)
 
 	targets := []store.FenceTarget{{Kind: "workloads", TargetID: "fixture-owner-a"}}
-	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities), installationHomeAccount: home}
+	authorities := &assignmentAuthorities{testAuthorities: new(testAuthorities)}
+	authorities.installationHomeAccount.Store(&home)
 	authorities.installationProjects.Store(true)
 	authorities.denyProject.Store(true)
 	_, planner, err := effectreadback.NewLocalPlacement(ctx, effectreadback.LocalPlacementConfig{
@@ -189,4 +190,9 @@ func TestD6InstallationControllerProjects(t *testing.T) {
 		WHERE subject_id = $1 AND project_id = '' AND NOT mutation`, "service_account:"+controllerA).Scan(&bucketAccount); err != nil || bucketAccount != home {
 		t.Fatalf("installation discovery quota Account = %q, %v, want %q", bucketAccount, err, home)
 	}
+
+	// Model a local profile for the same subject with a live Project grant.
+	// Its Account index contains the foreign assignment in this Project.
+	authorities.installationHomeAccount.Store(nil)
+	requireProjects()
 }

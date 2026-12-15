@@ -48,6 +48,36 @@ END;
 $function$;
 -- +goose StatementEnd
 
+-- A count may include an installation assignment from another home Account.
+-- Require a current ordinary assignment before using it for home discovery.
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION iori.controller_assigned_projects(controller_subject text, after_project text, page_limit integer)
+RETURNS TABLE (project_id text)
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $function$
+    SELECT counts.project_id
+    FROM iori.controller_target_counts AS counts
+    WHERE counts.account_id = pg_catalog.current_setting('iori.account_id', true)
+      AND pg_catalog.current_setting('iori.project_id', true) = ''
+      AND pg_catalog.current_setting('iori.application_id', true) = ''
+      AND pg_catalog.current_setting('iori.environment_id', true) = ''
+      AND counts.controller_subject_id = controller_subject
+      AND counts.target_count > 0
+      AND counts.project_id COLLATE pg_catalog."C" > after_project
+      AND EXISTS (
+          SELECT 1
+          FROM iori.assignment_heads AS h
+          JOIN iori.assignment_generations AS g USING (account_id, project_id, application_id, environment_id)
+          WHERE (h.account_id, h.project_id, h.controller_subject_id) =
+                (counts.account_id, counts.project_id, counts.controller_subject_id)
+            AND g.generation = h.latest_generation
+            AND g.controller_subject_id = h.controller_subject_id
+            AND g.controller_home_account_id = ''
+      )
+    ORDER BY counts.project_id COLLATE pg_catalog."C"
+    LIMIT CASE WHEN page_limit BETWEEN 1 AND 101 THEN page_limit ELSE 0 END
+$function$;
+-- +goose StatementEnd
+
 -- The caller supplies only its verified home Account and exact controller.
 -- The cross-Account arm can see only current assignments that pinned that identity.
 -- +goose StatementBegin
@@ -95,5 +125,24 @@ SET LOCAL ROLE iori_owner;
 DROP FUNCTION iori.installation_controller_projects(text, text, integer);
 DROP FUNCTION iori.request_installation_workload_assignment(text, text, text, text, text, bigint, bigint, jsonb, text, text, text);
 DROP INDEX iori.installation_controller_projects_idx;
+
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION iori.controller_assigned_projects(controller_subject text, after_project text, page_limit integer)
+RETURNS TABLE (project_id text)
+LANGUAGE sql STABLE STRICT SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $function$
+    SELECT counts.project_id
+    FROM iori.controller_target_counts AS counts
+    WHERE counts.account_id = pg_catalog.current_setting('iori.account_id', true)
+      AND pg_catalog.current_setting('iori.project_id', true) = ''
+      AND pg_catalog.current_setting('iori.application_id', true) = ''
+      AND pg_catalog.current_setting('iori.environment_id', true) = ''
+      AND counts.controller_subject_id = controller_subject
+      AND counts.target_count > 0
+      AND counts.project_id COLLATE pg_catalog."C" > after_project
+    ORDER BY counts.project_id COLLATE pg_catalog."C"
+    LIMIT CASE WHEN page_limit BETWEEN 1 AND 101 THEN page_limit ELSE 0 END
+$function$;
+-- +goose StatementEnd
+
 ALTER TABLE iori.assignment_generations DROP COLUMN controller_home_account_id;
 RESET ROLE;

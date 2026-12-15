@@ -57,7 +57,7 @@ type assignmentAuthorities struct {
 	*testAuthorities
 	planner                                                      service.AssignmentPlanAuthority
 	controllerPermission                                         func(context.Context, access.Actor, string, string, string) (bool, error)
-	installationHomeAccount                                      string
+	installationHomeAccount                                      atomic.Pointer[string]
 	installationProjects                                         atomic.Bool
 	denyAssign, denyTarget, denyProject, denyBarrier, denyStatus atomic.Bool
 	profileDown, planDown, planChanged, planOutdated             atomic.Bool
@@ -149,8 +149,8 @@ func (a *assignmentAuthorities) Authenticate(ctx context.Context, bearer string)
 }
 
 func (a *assignmentAuthorities) controllerAccount(subject string) string {
-	if subject == controllerA && a.installationHomeAccount != "" {
-		return a.installationHomeAccount
+	if home := a.installationHomeAccount.Load(); subject == controllerA && home != nil {
+		return *home
 	}
 	return fixtureAccount
 }
