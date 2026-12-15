@@ -56,6 +56,8 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 	switch cmd.name {
 	case "app create", "env create":
 		result, err = reserve(ctx, session, cmd, stderr)
+	case "env assign":
+		result, err = assign(ctx, session, cmd, stderr)
 	case "deploy":
 		result, err = deploy(ctx, session, cmd, spec, stderr)
 	case "rollback":
@@ -183,6 +185,12 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 		}
 		return resumeReservation(ctx, session, journal, record, stderr)
 	}
+	if record.Kind == cliintent.AssignController {
+		if wait {
+			return result, errAssignmentWait
+		}
+		return resumeAssignment(ctx, session, journal, record, stderr)
+	}
 	if record.Kind != cliintent.Deploy && record.Kind != cliintent.Rollback && record.Kind != cliintent.Promote {
 		return result, errUnsupportedKind
 	}
@@ -299,7 +307,8 @@ func mutationExitCode(err error) int {
 		errors.Is(err, errRollbackPlan), errors.Is(err, errPromotionPlan),
 		errors.Is(err, cliintent.ErrExists), errors.Is(err, cliintent.ErrNotFound), errors.Is(err, cliintent.ErrUnsafeFile),
 		errors.Is(err, cliintent.ErrInvalidRecord), errors.Is(err, cliintent.ErrBodyMismatch),
-		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait), errors.Is(err, errReservationWait):
+		errors.Is(err, cliintent.ErrIntegrity), errors.Is(err, errVaultValues), errors.Is(err, errVaultWait),
+		errors.Is(err, errReservationWait), errors.Is(err, errAssignmentWait):
 		return 2
 	default:
 		return cliwait.ExitCode(err)

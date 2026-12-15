@@ -34,6 +34,7 @@ const usage = `Usage:
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH]
   iori env create --app ID [--name NAME] [--intent-file PATH]
+  iori env assign --env ID --controller ID --expected-generation N [--intent-file PATH]
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
@@ -70,6 +71,7 @@ type command struct {
 	intentFile, preconditionFile, fromEnv, parentID                          string
 	vaultID, vaultName, valuesFile, outFile                                  string
 	reservation                                                              ioriclient.ReservationWrite
+	assignment                                                               ioriclient.AssignmentWrite
 	catalogPage                                                              ioriclient.CatalogPage
 	rollbackTo, sourceRevision, vaultVersion                                 int64
 	pageSize                                                                 int
@@ -110,7 +112,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runProfileSet(cmd, stdout, stderr)
 	case "logs ingress", "logs build", "logs app", "logs db":
 		return runLogs(ctx, cmd, stdout, stderr)
-	case "deploy", "rollback", "promote", "resume", "app create", "env create":
+	case "deploy", "rollback", "promote", "resume", "app create", "env create", "env assign":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
 		return runVaultRead(ctx, cmd, stdout, stderr)
@@ -225,6 +227,9 @@ func parseCommand(args []string) (command, error) {
 	}
 	if cmd.name == "app create" || cmd.name == "env create" {
 		return parseRegistrationCommand(&cmd, flags, args)
+	}
+	if cmd.name == "env assign" {
+		return parseAssignmentCommand(&cmd, flags, args)
 	}
 	var rollbackTo string
 	catalogList := cmd.name == "app list" || cmd.name == "env list"

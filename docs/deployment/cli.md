@@ -40,6 +40,8 @@ export IORI_TOKEN_FILE=/path/to/kaname-access-token
 
 Команда `./iori app create --project "$KANAME_PROJECT_ID" --name web --env-name staging` резервирует Application и его первое Environment. `./iori env create --app "$APPLICATION_ID" --name production` резервирует ещё одно Environment у подтверждённого Application. Имя ресурса можно опустить и получить имя, выведенное из выделенного ID. Обе команды сохраняют намерение до отправки и возвращают квитанцию с выделенными ID. Регистрацию и подтверждение этих ID выполняет внешний провижионер. [Резервирование и продолжение](#намерение-и-восстановление-квитанции)
 
+После подтверждения Environment запросите первое назначение командой `iori env assign --env "$ENVIRONMENT_ID" --controller "$CONTROLLER_SUBJECT_ID" --expected-generation 0`. Укажите ID ServiceAccount контроллера из Kaname. Для следующего назначения передайте текущее поколение из состояния назначения. Квитанция с `result=requested` фиксирует новое поколение. Контроллер продолжает работу с ним в состоянии `pending_barrier`. Если ответ потерялся, `iori resume --intent-file PATH` повторит точный запрос или прочитает сохранённую операцию.
+
 ### Профиль и браузерный вход
 
 ```sh

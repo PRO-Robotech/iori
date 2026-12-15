@@ -148,15 +148,17 @@ type Intent struct {
 	Source            Source                       `json:"source,omitzero"`
 	Vault             *VaultMutation               `json:"vault,omitempty"`
 	Reservation       *ioriclient.ReservationInput `json:"reservation,omitempty"`
+	Assignment        *ioriclient.AssignmentInput  `json:"assignment,omitempty"`
 	BodyHMAC          string                       `json:"bodyHmac,omitempty"`
 }
 
 type Receipt struct {
-	OperationID       string        `json:"operationId"`
-	Revision          int64         `json:"revision,omitempty"`
-	RequestID         string        `json:"requestId,omitempty"`
-	Vault             *VaultReceipt `json:"vault,omitempty"`
-	ReservationTarget Target        `json:"reservationTarget,omitzero"`
+	OperationID       string             `json:"operationId"`
+	Revision          int64              `json:"revision,omitempty"`
+	RequestID         string             `json:"requestId,omitempty"`
+	Vault             *VaultReceipt      `json:"vault,omitempty"`
+	ReservationTarget Target             `json:"reservationTarget,omitzero"`
+	Assignment        *AssignmentReceipt `json:"assignment,omitempty"`
 }
 
 type Attempt struct {
@@ -235,6 +237,17 @@ func (i Intent) valid() bool {
 	if err != nil || origin != i.Origin {
 		return false
 	}
+	if i.Kind == AssignController {
+		if i.Version != formatVersion || i.Method != http.MethodPost || i.Reservation != nil ||
+			i.Vault != nil || i.BodyHMAC != "" || i.WritePrecondition != "" || i.Target != (Target{}) || i.Source != (Source{}) {
+			return false
+		}
+		_, err := i.AssignmentRequest()
+		return err == nil
+	}
+	if i.Assignment != nil {
+		return false
+	}
 	if i.Version == vaultVersion {
 		return i.validVault()
 	}
@@ -306,10 +319,16 @@ func (r Record) clone() Record {
 	if r.Reservation != nil {
 		r.Reservation = new(*r.Reservation)
 	}
+	if r.Assignment != nil {
+		r.Assignment = new(*r.Assignment)
+	}
 	if r.Receipt != nil {
 		r.Receipt = new(*r.Receipt)
 		if r.Receipt.Vault != nil {
 			r.Receipt.Vault = new(*r.Receipt.Vault)
+		}
+		if r.Receipt.Assignment != nil {
+			r.Receipt.Assignment = new(*r.Receipt.Assignment)
 		}
 	}
 	if r.Attempt != nil {
@@ -320,6 +339,15 @@ func (r Record) clone() Record {
 
 func (r Receipt) valid(intent Intent) bool {
 	if !ids.IsValid(r.OperationID, "ior") || !validCorrelation(r.RequestID) {
+		return false
+	}
+	if intent.Kind == AssignController {
+		return r.Assignment != nil && intent.Assignment != nil && r.Revision == 0 && r.Vault == nil &&
+			r.ReservationTarget == (Target{}) && r.Assignment.Target.valid() &&
+			r.Assignment.Target.EnvironmentID == intent.Assignment.EnvironmentID &&
+			r.Assignment.Generation == intent.Assignment.ExpectedGeneration+1
+	}
+	if r.Assignment != nil {
 		return false
 	}
 	if intent.Reservation != nil {
@@ -351,6 +379,8 @@ func (i Intent) AllowsConflict(reason string) bool {
 		return true
 	case "SPEC_CONFLICT":
 		return i.Kind == Deploy || i.Kind == Rollback || i.Kind == Promote
+	case "ASSIGNMENT_CONFLICT":
+		return i.Kind == AssignController
 	case "VAULT_VERSION_CONFLICT":
 		return i.Kind == Secret || i.Kind == Config
 	case "NAME_CONFLICT":

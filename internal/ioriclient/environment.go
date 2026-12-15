@@ -217,6 +217,7 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		Response             struct {
 			CommittedAt string          `json:"committedAt"`
 			Revision    json.RawMessage `json:"revision"`
+			Generation  json.RawMessage `json:"generation"`
 			Item        struct {
 				Version json.RawMessage `json:"version"`
 			} `json:"item"`
@@ -251,8 +252,14 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		} else {
 			result.Description = "Reserve environment"
 		}
-	case "type.googleapis.com/kacho.cloud.iori.v1.AssignmentReceipt",
-		"type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt":
+	case assignmentReceiptType:
+		receipt, err := parseAssignmentReceipt(result)
+		if err != nil || !canonicalNumber(shape.Response.Generation, receipt.GetGeneration()) ||
+			!operationTimeUTC.MatchString(shape.Response.CommittedAt) {
+			return nil, protocolError("invalid Iori controller assignment receipt")
+		}
+		result.Description = "Request controller assignment"
+	case "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt":
 	default:
 		return nil, protocolError("unsupported Iori operation receipt")
 	}
