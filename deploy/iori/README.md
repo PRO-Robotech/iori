@@ -150,10 +150,10 @@ helm install iori-kaname-portal deploy/iori -n prt-iori --create-namespace --wai
 
 ### Реестр заказов БД и подтверждение OpenBao
 
-Профиль чистого Kind с `databaseOrder.bootstrap=true` при инициализации `iori-postgres` выдаёт установочному логину право делегировать чтение `pg_control_system()` из `template1`. После открытия первого поколения `WALAdmission` установите отдельный Helm-релиз реестра. Передайте рабочие идентификаторы аккаунта, проекта, приложения и окружения в `databaseOrder.scope`. CNPG создаст логическую базу `iori_db_order` в том же физическом кластере и сгенерирует отдельные пароли. Job Helm установит SQL-схему и проверит, что читатель видит только закреплённую область.
+Профиль чистого Kind с `databaseOrder.bootstrap=true` при инициализации `iori-postgres` выдаёт установочному логину право делегировать чтение `pg_control_system()` из `template1`. После открытия первого поколения `WALAdmission` установите отдельный Helm-релиз реестра. Передайте рабочие идентификаторы аккаунта, проекта, приложения и окружения в `databaseOrder.scope`. CNPG создаст логическую базу `iori_db_order` в том же физическом кластере и сгенерирует отдельные пароли. Helm-релиз сохраняет SQL и параметры установки в неизменяемом ConfigMap. Init-контейнер рабочего `iori-openbao-binding-lease` проверяет физическую базу и допуск WAL, устанавливает схему и сверяет доступ читателя к закреплённой области.
 
 ```bash
-helm install iori-db-order deploy/iori -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
+helm install iori-db-order deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
   -f "$database_order_values" \
   --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.profile=kind-single-node,databaseOrder.enabled=true \
   --set-file databaseOrder.schemaSQL=internal/dborderowner/schema.sql \
@@ -162,7 +162,7 @@ helm install iori-db-order deploy/iori -n prt-iori --create-namespace --wait --w
   --set-file databaseOrder.leaseSQL=deploy/postgresql/openbao-binding-leases.sql
 ```
 
-Включите `databaseReference.enabled` и `openBaoBindingLease.enabled` в релизе адаптеров. Передайте разные TLS-ключи чтения заказов, подтверждения OpenBao и исходящих подключений. Оба адаптера используют один закреплённый образ `iori-adapter` и разные логины CNPG. Для WAL добавьте отдельные пары SPIFFE URI и SHA-256 SPKI в `walOwner.allowedCallers`. Укажите `https://iori-database-reference-owner.prt-iori.svc.cluster.local:443` для `platform.references.databases.owner`. Читатель проверяет допуск исходного субъекта в Kaname и запрашивает подтверждение точной привязки у `iori-openbao-binding-lease` по mTLS.
+Включите `databaseReference.enabled` и `openBaoBindingLease.enabled` в релизе адаптеров. `databaseOrder.signerReleaseName` закрепляет имя релиза подписанта, а `openBaoBindingLease.databaseOrderReleaseName` указывает на подготовленный релиз SQL. Передайте разные TLS-ключи чтения заказов, подтверждения OpenBao и исходящих подключений. Оба адаптера используют один закреплённый образ `iori-adapter` и разные логины CNPG. Для WAL добавьте отдельные пары SPIFFE URI и SHA-256 SPKI в `walOwner.allowedCallers`. Укажите `https://iori-database-reference-owner.prt-iori.svc.cluster.local:443` для `platform.references.databases.owner`. Читатель проверяет допуск исходного субъекта в Kaname и запрашивает подтверждение точной привязки у `iori-openbao-binding-lease` по mTLS.
 
 Подписант выпускает подтверждение только после записи срока действия в PostgreSQL и независимого подтверждения WAL. Привязка включает проверенные параметры конкретной роли и ACL OpenBao. За предельное время действия отвечает запись поколения, за неизменность нативной роли, ACL и mount отвечает установочный владелец OpenBao. Ключ подписанта, материал чтения метаданных и учётные данные для изменений OpenBao имеют раздельные назначения.
 
