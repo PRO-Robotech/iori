@@ -1,0 +1,14 @@
+phase: initialize
+projectionCertificateAuth:
+  enabled: false
+  certificates:
+    proofMetadata: ""
+    proofProfileRead: ""
+    reconcileMetadata: ""
+    reconcileProfileRead: ""
+  subjects: []
+  groupIds: []
+  kubernetes:
+    apiServerIP: ""
+    apiServerNodeIP: ""
+    apiServerNodePort: 6443

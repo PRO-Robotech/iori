@@ -1,6 +1,21 @@
 {{- if ne .Release.Namespace "prt-openbao" -}}
 {{- fail "openbao-d5-bootstrap must be installed in prt-openbao" -}}
 {{- end }}
+{{- if not (has .Values.phase (list "initialize" "verify-projection")) -}}
+{{- fail "phase must be initialize or verify-projection" -}}
+{{- end -}}
+{{- if eq .Values.phase "initialize" -}}
+{{- $projection := .Values.projectionCertificateAuth -}}
+{{- if not (kindIs "bool" $projection.enabled) -}}
+{{- fail "projectionCertificateAuth.enabled must be a boolean" -}}
+{{- end -}}
+{{- $profiles := dict -}}
+{{- if $projection.enabled -}}
+  {{- if not .Release.IsInstall -}}
+    {{- fail "OpenBao projection certificate roles are installed only on initial storage bootstrap" -}}
+  {{- end -}}
+  {{- $profiles = include "iori.openbaoProjectionProfiles" $projection | fromJson -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -36,3 +51,19 @@ data:
         }
       }
     }
+  {{- if $profiles }}
+    {{- include "iori.openbaoProjectionInitialize" $profiles | nindent 4 }}
+  projection-cert-auth.json: {{ include "iori.openbaoProjectionPublicProfiles" $profiles | quote }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openbao-iori-projection-verifier
+  namespace: {{ .Release.Namespace }}
+type: kubernetes.io/tls
+immutable: true
+data:
+  tls.crt: {{ $profiles.verifier.certificate | b64enc | quote }}
+  tls.key: {{ $profiles.verifier.key | b64enc | quote }}
+  {{- end }}
+{{- end }}

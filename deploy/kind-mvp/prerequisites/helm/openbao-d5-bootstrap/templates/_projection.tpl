@@ -1,0 +1,176 @@
+{{- define "iori.openbaoProjectionProfiles" -}}
+{{- $uuid := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
+{{- if not (and (kindIs "slice" .subjects) (len .subjects) (kindIs "slice" .groupIds)
+                (kindIs "map" .certificates) (eq (len .certificates) 4)) -}}
+  {{- fail "projectionCertificateAuth requires four public certificates and exact subjects and groupIds arrays" -}}
+{{- end -}}
+{{- $read := dict "capabilities" (list "read") -}}
+{{- $metadata := dict -}}
+{{- $writer := dict -}}
+{{- $seen := dict -}}
+{{- range $subject := .subjects -}}
+  {{- if not (and (kindIs "map" $subject) (eq (len $subject) 3)
+                  (kindIs "string" $subject.policy) (regexMatch `^iori-prj-v1-[0-9a-f]{64}$` $subject.policy)) -}}
+    {{- fail "each projection subject requires a managed policy, entityId and aliasId" -}}
+  {{- end -}}
+  {{- range $id := list $subject.entityId $subject.aliasId -}}
+    {{- if not (and (kindIs "string" $id) (regexMatch $uuid $id) (ne $id "00000000-0000-0000-0000-000000000000")
+                    (not (hasKey $seen $id))) -}}
+      {{- fail "projection entity and alias IDs must be distinct, nonzero UUIDs" -}}
+    {{- end -}}
+    {{- $_ := set $seen $id true -}}
+  {{- end -}}
+  {{- $policy := printf "sys/policies/acl/%s" $subject.policy -}}
+  {{- if hasKey $metadata $policy -}}
+    {{- fail "projection managed policies must be distinct" -}}
+  {{- end -}}
+  {{- $_ := set $metadata $policy $read -}}
+  {{- $_ := set $writer $policy (dict "capabilities" (list "read" "create" "update")) -}}
+  {{- $_ := set $metadata (printf "identity/entity/id/%s" $subject.entityId) $read -}}
+  {{- $_ := set $metadata (printf "identity/entity-alias/id/%s" $subject.aliasId) $read -}}
+{{- end -}}
+{{- range $group := .groupIds -}}
+  {{- if not (and (kindIs "string" $group) (regexMatch $uuid $group) (ne $group "00000000-0000-0000-0000-000000000000")
+                  (not (hasKey $seen $group))) -}}
+    {{- fail "projection group IDs must be distinct, nonzero UUIDs" -}}
+  {{- end -}}
+  {{- $_ := set $seen $group true -}}
+  {{- $_ := set $metadata (printf "identity/group/id/%s" $group) $read -}}
+{{- end -}}
+{{- $writer = mergeOverwrite (deepCopy $metadata) $writer -}}
+{{- $profileRead := dict "sys/mounts/auth/iori-kind" $read "auth/iori-kind/config" $read "auth/iori-kind/role/kaname" $read -}}
+{{- $mount := "iori-projection-cert" -}}
+{{- $workloads := dict -}}
+{{- $verifierPaths := dict (printf "sys/mounts/auth/%s" $mount) $read -}}
+{{- $seenCertificates := dict -}}
+{{- range $workload, $metadataPaths := dict "proof" $metadata "reconcile" $writer -}}
+  {{- $pair := dict -}}
+  {{- range $purpose, $paths := dict "metadata" $metadataPaths "profileRead" $profileRead -}}
+    {{- $isMetadata := eq $purpose "metadata" -}}
+    {{- $suffix := ternary "metadata" "profile" $isMetadata -}}
+    {{- $name := printf "iori-projection-%s-%s" $workload $suffix -}}
+    {{- $key := printf "%s%s" $workload (ternary "Metadata" "ProfileRead" $isMetadata) -}}
+    {{- $input := get $.certificates $key -}}
+    {{- if not (and (kindIs "string" $input) (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` (trim (toString $input)))) -}}
+      {{- fail (printf "projectionCertificateAuth.certificates.%s must supply a single public PEM certificate" $key) -}}
+    {{- end -}}
+    {{- $certificate := trim $input -}}
+    {{- $digest := sha256sum $certificate -}}
+    {{- if hasKey $seenCertificates $digest -}}
+      {{- fail "projection roles require separate public certificates" -}}
+    {{- end -}}
+    {{- $_ := set $seenCertificates $digest true -}}
+    {{- $_ := set $pair $purpose (dict "role" $name "policy" $name "commonName" $name
+        "certificate" $certificate "paths" $paths) -}}
+    {{- $_ := set $verifierPaths (printf "auth/%s/certs/%s" $mount $name) $read -}}
+    {{- $_ := set $verifierPaths (printf "identity/entity/name/%s" $name) $read -}}
+    {{- $_ := set $verifierPaths (printf "sys/policies/acl/%s" $name) $read -}}
+  {{- end -}}
+  {{- $_ := set $workloads $workload $pair -}}
+{{- end -}}
+{{- $verifierName := "iori-projection-install-readback" -}}
+{{- $verifierCert := genSelfSignedCert $verifierName nil nil 1 -}}
+{{- $expiration := dateInZone "2006-01-02T15:04:05Z" (dateModify "1h" now) "UTC" -}}
+{{- range $path := keys $verifierPaths -}}
+  {{- $_ := set $verifierPaths $path (dict "capabilities" (list "read") "expiration" $expiration) -}}
+{{- end -}}
+{{- $_ := set $verifierPaths "auth/token/revoke-self" (dict "capabilities" (list "update") "expiration" $expiration) -}}
+{{- $verifier := dict "role" $verifierName "policy" $verifierName "commonName" $verifierName
+      "certificate" $verifierCert.Cert "key" $verifierCert.Key "paths" $verifierPaths -}}
+{{- dict "authMount" $mount "workloads" $workloads "verifier" $verifier | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.openbaoProjectionPublicProfiles" -}}
+{{- dict "version" 1 "authMount" .authMount "workloads" .workloads "verifier" (omit .verifier "key" "paths") | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.openbaoProjectionInitialize" -}}
+{{- $mount := .authMount -}}
+initialize "iori_projection_certificates" {
+  request "projection_cert_mount" {
+    operation = "update"
+    path = {{ printf "sys/auth/%s" $mount | quote }}
+    data = {
+      type = "cert"
+      local = false
+      description = "Iori projection owner certificate identities"
+      config = {
+        case_sensitive_alias = true
+        token_type = "service"
+        default_lease_ttl = "30s"
+        max_lease_ttl = "30s"
+      }
+    }
+  }
+  request "projection_cert_accessor" {
+    operation = "read"
+    path = {{ printf "sys/mounts/auth/%s" $mount | quote }}
+  }
+  {{- range $workload, $pair := .workloads }}
+  {{- range $purpose, $profile := $pair }}
+  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" $profile) | nindent 2 }}
+  request {{ printf "%s_entity" $profile.role | quote }} {
+    operation = "update"
+    path = {{ printf "identity/entity/name/%s" $profile.role | quote }}
+    data = {
+      policies = []
+      disabled = false
+      metadata = {
+        iori_workload = {{ $workload | quote }}
+        iori_purpose = {{ $purpose | quote }}
+      }
+    }
+  }
+  request {{ printf "%s_alias" $profile.role | quote }} {
+    operation = "update"
+    path = "identity/entity-alias"
+    data = {
+      name = {{ $profile.commonName | quote }}
+      canonical_id = {
+        eval_source = "response"
+        eval_type = "string"
+        initialize_name = "iori_projection_certificates"
+        response_name = {{ printf "%s_entity" $profile.role | quote }}
+        field_selector = ["data", "id"]
+      }
+      mount_accessor = {
+        eval_source = "response"
+        eval_type = "string"
+        initialize_name = "iori_projection_certificates"
+        response_name = "projection_cert_accessor"
+        field_selector = ["data", "accessor"]
+      }
+    }
+  }
+  {{- end }}
+  {{- end }}
+  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" .verifier) | nindent 2 }}
+}
+{{- end -}}
+
+{{- define "iori.openbaoProjectionRole" -}}
+{{- $profile := .profile -}}
+request {{ printf "%s_policy" $profile.role | quote }} {
+  operation = "update"
+  path = {{ printf "sys/policies/acl/%s" $profile.policy | quote }}
+  data = {
+    policy = {{ dict "path" $profile.paths | mustToJson | quote }}
+  }
+}
+request {{ printf "%s_role" $profile.role | quote }} {
+  operation = "update"
+  path = {{ printf "auth/%s/certs/%s" .mount $profile.role | quote }}
+  data = {
+    certificate = {{ $profile.certificate | quote }}
+    allowed_common_names = [{{ $profile.commonName | quote }}]
+    token_policies = [{{ $profile.policy | quote }}]
+    token_type = "service"
+    token_num_uses = 0
+    token_no_default_policy = true
+    token_ttl = 30
+    token_max_ttl = 30
+    token_explicit_max_ttl = 30
+    token_period = 0
+  }
+}
+{{- end -}}
