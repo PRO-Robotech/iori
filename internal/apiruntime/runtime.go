@@ -6,7 +6,6 @@ package apiruntime
 
 import (
 	"context"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -317,7 +316,8 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	}
 	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
 		Service: svc, PublicAuthority: public, PrivateAuthority: private.authority, ControllerVerifier: private.verifier,
-		VaultCredentials: vaultCredentials, ScopedObservationSlots: cfg.ScopedObservationSlots, ScopedObservationGuards: cfg.ScopedObservationGuards,
+		EmptyControllerCatalog: cfg.EmptyControllerCatalog,
+		VaultCredentials:       vaultCredentials, ScopedObservationSlots: cfg.ScopedObservationSlots, ScopedObservationGuards: cfg.ScopedObservationGuards,
 		ProjectionMetadataSlots: cfg.ProjectionMetadataSlots,
 		CheckReadiness:          probeStore.CheckReadiness,
 		Metrics:                 promhttp.HandlerFor(metrics, promhttp.HandlerOpts{}), PublicMetrics: publicMetrics, PrivateMetrics: privateMetrics,
@@ -354,7 +354,7 @@ func (a controllerAdmission) close() error {
 
 func openControllerAdmission(cfg Config, publicAudience string) (controllerAdmission, error) {
 	if cfg.EmptyControllerCatalog {
-		closed := closedControllerAdmission{}
+		closed := apigrpc.ClosedControllerAdmission{}
 		return controllerAdmission{authority: closed, verifier: closed}, nil
 	}
 	cfg.PrivateKaname.ExcludedAudience = publicAudience
@@ -371,22 +371,6 @@ func openControllerAdmission(cfg Config, publicAudience string) (controllerAdmis
 		return controllerAdmission{}, fmt.Errorf("configure controller admission: %w", err)
 	}
 	return controllerAdmission{authority: kaname, verifier: verifier, kaname: kaname}, nil
-}
-
-// closedControllerAdmission rejects every private request until an installed
-// controller catalog and independent admission credentials are configured.
-type closedControllerAdmission struct{}
-
-func (closedControllerAdmission) Authenticate(context.Context, string) (access.Actor, error) {
-	return access.Actor{}, access.ErrUnauthenticated
-}
-
-func (closedControllerAdmission) Check(context.Context, access.Actor, string, string) (bool, error) {
-	return false, access.ErrUnauthenticated
-}
-
-func (closedControllerAdmission) VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error) {
-	return access.Actor{}, access.ErrUnauthenticated
 }
 
 func validate(cfg Config, authorities Authorities) error {

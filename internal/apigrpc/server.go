@@ -47,6 +47,21 @@ type ControllerVerifier interface {
 	VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error)
 }
 
+// ClosedControllerAdmission rejects private requests before consulting IAM.
+type ClosedControllerAdmission struct{}
+
+func (ClosedControllerAdmission) Authenticate(context.Context, string) (access.Actor, error) {
+	return access.Actor{}, access.ErrUnauthenticated
+}
+
+func (ClosedControllerAdmission) Check(context.Context, access.Actor, string, string) (bool, error) {
+	return false, access.ErrUnauthenticated
+}
+
+func (ClosedControllerAdmission) VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error) {
+	return access.Actor{}, access.ErrUnauthenticated
+}
+
 // Server owns the private gRPC services and their HTTP/2 transport.
 type Server struct {
 	grpc    *grpc.Server

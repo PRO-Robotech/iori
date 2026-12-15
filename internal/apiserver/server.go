@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/grpcsrv"
 	"google.golang.org/grpc"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 // Config explicitly assigns each listener and its transport credentials.
@@ -50,6 +52,7 @@ type Dependencies struct {
 	VaultCredentials        apihttp.VaultCredentialBinder
 	PrivateAuthority        access.Authority
 	ControllerVerifier      apigrpc.ControllerVerifier
+	EmptyControllerCatalog  bool
 	CheckReadiness          func(context.Context) (database, durability error)
 	Metrics                 http.Handler
 	PublicMetrics           *apihttp.Metrics
@@ -83,15 +86,37 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 	if deps.CheckReadiness == nil || deps.Metrics == nil {
 		return nil, errors.New("API requires a readiness probe and a metrics handler")
 	}
-	controller := deps.Service.Controller(deps.PrivateAuthority)
-	if controller == nil {
-		return nil, errors.New("API requires an enabled controller service")
-	}
 	probes := newProbes(deps.CheckReadiness, deps.Metrics)
 	public, err := apihttp.NewObservedWithVaultCredential(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable,
 		probes.accepting.Load, deps.PublicMetrics, deps.VaultCredentials)
 	if err != nil {
 		return nil, errors.New("could not register public API")
+	}
+	private, err := openPrivateListener(cfg, deps, probes.accepting.Load)
+	if err != nil {
+		return nil, err
+	}
+	server := &Server{config: cfg, public: newHTTPServer(public), private: private, ops: newHTTPServer(probes), probes: probes}
+	server.public.TLSConfig = &tls.Config{
+		Certificates: []tls.Certificate{cfg.PublicCertificate},
+		MinVersion:   tls.VersionTLS12,
+	}
+	return server, nil
+}
+
+func openPrivateListener(cfg Config, deps Dependencies, accepting func() bool) (*apigrpc.Server, error) {
+	if deps.EmptyControllerCatalog {
+		if deps.Service.AssignmentsEnabled() || len(deps.ScopedObservationSlots) != 0 ||
+			len(deps.ScopedObservationGuards) != 0 || len(deps.ProjectionMetadataSlots) != 0 {
+			return nil, errors.New("an empty controller catalog cannot install controller operations or observation handlers")
+		}
+		return apigrpc.NewObserved(cfg.PrivateCertificate, cfg.ControllerRoots, apigrpc.ClosedControllerAdmission{},
+			&ioriv1.UnimplementedInternalControllerServiceServer{}, &operation.UnimplementedOperationServiceServer{},
+			accepting, deps.PrivateMetrics)
+	}
+	controller := deps.Service.Controller(deps.PrivateAuthority)
+	if controller == nil {
+		return nil, errors.New("API requires an enabled controller service")
 	}
 	slots, err := installScopedObservationGuards(controller, deps.ScopedObservationSlots, deps.ScopedObservationGuards)
 	if err != nil {
@@ -117,16 +142,11 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, err
 	}
 	private, err := apigrpc.NewObservedWithObservationHandlers(cfg.PrivateCertificate, cfg.ControllerRoots, deps.ControllerVerifier,
-		controller, controller.Operations(), probes.accepting.Load, deps.PrivateMetrics, scoped, projection)
+		controller, controller.Operations(), accepting, deps.PrivateMetrics, scoped, projection)
 	if err != nil {
 		return nil, errors.New("could not register private API")
 	}
-	server := &Server{config: cfg, public: newHTTPServer(public), private: private, ops: newHTTPServer(probes), probes: probes}
-	server.public.TLSConfig = &tls.Config{
-		Certificates: []tls.Certificate{cfg.PublicCertificate},
-		MinVersion:   tls.VersionTLS12,
-	}
-	return server, nil
+	return private, nil
 }
 
 func validateConfig(cfg Config) error {
