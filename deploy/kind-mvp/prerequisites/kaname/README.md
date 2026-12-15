@@ -28,7 +28,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.2.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.3.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --wait-for-jobs --timeout=12m \
   -f "$private_kaname_values" \
@@ -44,6 +44,10 @@ helm test kaname --namespace prt-kaname
 
 Sidecar `migrate` запускает `kaname-migrator up` при каждом старте контейнера. После успешной миграции он удаляет переменные подключения из окружения процесса и переводит PID 1 в режим ожидания. `startupProbe` проверяет точный аргумент этого процесса и только после успеха открывает запуск Kaname. При перезапуске sidecar проходит тот же цикл, а `readinessProbe` учитывает его готовность в статусе Pod. Нативные sidecar стабильны с Kubernetes 1.33. [Жизненный цикл sidecar Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
 
-`kaname-initial-publication` ждёт закреплённую миграцию и оба логина, подготавливает и активирует исходный каталог штатными командами `authority-bundle bootstrap` и `activate`, публикует первую редакцию и оформляет writer seats и module seed. Последний контейнер проверяет результат через `verify-full --publication`. `helm install --wait=watcher --wait-for-jobs` ждёт Deployment и этот Job. `helm test` повторно читает активную публикацию. Iori сверяет фактические `modelRevision`, `modelDigest` и `catalogRevision` с квитанцией публикации перед включением admission.
+`kaname-initial-publication` ждёт закреплённую миграцию и оба логина, подготавливает и активирует исходный каталог штатными командами `authority-bundle bootstrap` и `activate`, публикует первую редакцию и оформляет writer seats и module seed. Последний init-контейнер проверяет активную публикацию через `verify-full --publication`. Затем контейнер `publish-receipt` сравнивает `revision`, `digest` и `CatalogID` с результатом `bootstrap-publication` и записывает в созданный Helm ConfigMap `kaname-publication-receipt` поля `revision`, `digest`, `catalogId` и `deliveryFingerprint`.
+
+Job и квитанция несут аннотации `kaname.cloud/publication-profile: initial-full-v1` и `kaname.cloud/publication-delivery-fingerprint`. Отпечаток связывает выпуск с точными образами, байтами манифестов, скриптами публикации и отпечатком публичного ключа bootstrap. Издатель проверяет принадлежность ConfigMap релизу, фиксирует `immutable: true` в обновлении с прочитанными Kubernetes `resourceVersion` и `uid` и подтверждает содержимое повторным чтением. Квитанция с тем же UID и теми же данными подтверждает потерянный ответ. Заново созданный Job повторяет верификацию и принимает существующую запечатанную квитанцию при полном совпадении. Kubernetes-токен доступен только `publish-receipt`, с правами `get` и `update` на одну квитанцию. Доступ к PostgreSQL остаётся у init-контейнеров.
+
+`helm install --wait=watcher --wait-for-jobs` ждёт Deployment и этот Job. `helm test` повторно читает активную публикацию. Iori использует проверенную квитанцию для привязки к публикации Kaname перед включением admission.
 
 Публичный Service называется `kaname` и обслуживает native issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Служебный Service называется `kaname-internal`. gRPC авторитета слушает 9091, HTTPS JWKS и интроспекции 9097. Страница `/login` обслуживается штатным фронтом входа. Подключайте его тем же HTTPS origin через профиль маршрутизации установки.

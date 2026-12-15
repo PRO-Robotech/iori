@@ -1,6 +1,6 @@
 apiVersion: v2
 name: kaname-installation
-version: 0.1.2
+version: 0.1.3
 appVersion: 30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439
 description: Kaname standalone installation with CloudNativePG
 type: application

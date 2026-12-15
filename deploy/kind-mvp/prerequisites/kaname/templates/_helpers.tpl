@@ -1,7 +1,7 @@
 {{- define "kaname-installation.publicationContainer" -}}
 {{- $root := index . 0 -}}
 {{- $step := index . 1 -}}
-{{- $fingerprint := index . 2 -}}
+{{- $keySHA256 := index . 2 -}}
 - name: {{ $step.name }}
   {{- if $step.postgres }}
   image: {{ $root.Values.database.image | quote }}
@@ -48,7 +48,7 @@
       value: /etc/kaname/manifests
     {{- if eq $step.phase "complete" }}
     - name: BOOTSTRAP_PUBLIC_KEY_SHA256
-      value: {{ $fingerprint | quote }}
+      value: {{ $keySHA256 | quote }}
     {{- end }}
   {{- end }}
   volumeMounts:

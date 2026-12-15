@@ -47,7 +47,8 @@ complete)
     enroll enroll-service-account-writers "$@" --bootstrap-pem-sha256 "$BOOTSTRAP_PUBLIC_KEY_SHA256"
     enroll enroll-module-seed "$@"
     "$migrator" authority-bundle stage-module-seed "$@" --manifest-dir "$DELIVERY"
-    "$migrator" authority-bundle verify-full --publication
+    "$migrator" authority-bundle verify-full --publication > /work/verified-publication.json
+    cat /work/verified-publication.json
     ;;
 *) exit 2 ;;
 esac

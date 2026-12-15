@@ -18,6 +18,7 @@ kind: ConfigMap
 metadata:
   name: kaname-authority-delivery
   namespace: {{ .Release.Namespace }}
+immutable: true
 data:
   {{- range $file, $manifest := $delivery }}
     {{- if not (regexMatch "^[[:alnum:]_-][[:alnum:]_.-]*\\.iam\\.yaml$" $file) }}
