@@ -195,7 +195,7 @@ helm install iori-proxy deploy/iori -n prt-iori --create-namespace --wait --skip
   -f "$IORI_PROXY_VALUES" --set proxy.enabled=true,postgresql.enabled=false,walAdmission.enabled=false
 ```
 
-После установки сверяйте оба Service с `Deployment/iori-proxy`. Для чтения маршрута рабочий ServiceAccount получает `get` на закреплённые имена и UID ресурсов через настройки профиля. Остальные режимы прокси подключаются по мере установки их материалов и политик. [Проверка шаблона](tests/proxy.py)
+После установки сверяйте оба Service с `Deployment/iori-proxy`. Для чтения маршрута рабочий ServiceAccount получает `get` на закреплённые имена ресурсов. Прокси отдельно проверяет UID из настроек профиля. Остальные режимы прокси подключаются по мере установки их материалов и политик. [Проверка шаблона](tests/proxy.py)
 
 ## Админский Pod
 
