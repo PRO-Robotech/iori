@@ -74,7 +74,7 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 		return nil, err
 	}
 	s := c.service
-	if err := s.checkAccess(ctx, caller, "project:"+id, "v_get", ""); err != nil {
+	if err := s.checkControllerProject(ctx, caller, id); err != nil {
 		return nil, err
 	}
 	project, err := s.resolveCatalogProject(ctx, id)
@@ -96,7 +96,7 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 		after = position.ID
 	}
 	if s.requestQuota != nil {
-		if err := s.checkAccess(ctx, caller, "project:"+parent.ProjectID, "v_get", ""); err != nil {
+		if err := s.checkControllerProject(ctx, caller, parent.ProjectID); err != nil {
 			return nil, err
 		}
 	}
@@ -146,6 +146,10 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 		response.Targets = append(response.Targets, controllerTargetSummary(state, record, mode))
 	}
 	return response, nil
+}
+
+func (s *Service) checkControllerProject(ctx context.Context, caller attempt, projectID string) error {
+	return s.checkAccess(ctx, caller, "project:"+projectID, "v_get", "")
 }
 
 func (c *Controller) listCandidates(ctx context.Context, parent store.Address, subject string) ([]store.AssignmentState, error) {
@@ -259,10 +263,10 @@ func (s *Service) loadControllerTargetRead(ctx context.Context, caller attempt, 
 	if !env.Confirmed || address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
-	return s.readRegisteredControllerAssignment(ctx, subject, address)
+	return s.readRegisteredControllerAssignment(ctx, caller, subject, address)
 }
 
-func (s *Service) readRegisteredControllerAssignment(ctx context.Context, subject string, address store.Address) (store.AssignmentState, string, error) {
+func (s *Service) readRegisteredControllerAssignment(ctx context.Context, caller attempt, subject string, address store.Address) (store.AssignmentState, string, error) {
 	state, err := s.assignments.repo.ReadAssignment(ctx, address)
 	if err != nil {
 		return store.AssignmentState{}, "", storageError(err)
@@ -270,6 +274,9 @@ func (s *Service) readRegisteredControllerAssignment(ctx context.Context, subjec
 	record, mode := currentControllerAssignment(state, subject)
 	if state.Address != address || record == nil {
 		return store.AssignmentState{}, "", apierror.NotFound()
+	}
+	if err := s.checkControllerProject(ctx, caller, state.Address.ProjectID); err != nil {
+		return store.AssignmentState{}, "", err
 	}
 	if err := s.requireControllerTargetRegistration(ctx, address); err != nil {
 		return store.AssignmentState{}, "", err
@@ -303,6 +310,9 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 		return store.AssignmentState{}, "", err
 	}
 	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, readControllerTarget, ""); err != nil {
+		return store.AssignmentState{}, "", err
+	}
+	if err := s.checkControllerProject(ctx, caller, address.ProjectID); err != nil {
 		return store.AssignmentState{}, "", err
 	}
 	if planErr != nil {

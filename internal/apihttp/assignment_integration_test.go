@@ -539,6 +539,11 @@ func TestW4Assignments(t *testing.T) {
 	authorities.denyProject.Store(true)
 	_, err = a.ListTargets(actor(controllerA), project)
 	checkCode(codes.NotFound, err)
+	deniedTarget, err := a.GetTarget(actor(controllerA), desired)
+	checkCode(codes.NotFound, err)
+	if deniedTarget != nil {
+		t.Fatal("controller with revoked Project access received a target")
+	}
 	authorities.denyProject.Store(false)
 	authorities.denyTarget.Store(true)
 	empty, err := a.ListTargets(actor(controllerA), project)

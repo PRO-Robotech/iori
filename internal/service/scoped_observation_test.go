@@ -25,7 +25,7 @@ func TestScopedWorkloadObservationAndGetTargetPreserveTheQuotaBoundary(t *testin
 	if err := controller.ConfirmScopedWorkloadObservation(ctx, expected); err != nil {
 		t.Fatal(err)
 	}
-	scoped := []string{"check", "assignment", "registration", "placement", "registration", "check", "assignment"}
+	scoped := []string{"check", "assignment", "project", "registration", "placement", "registration", "check", "project", "assignment"}
 	if !slices.Equal(fixture.calls, scoped) {
 		t.Fatalf("unexpected scoped admission: %v", fixture.calls)
 	}
@@ -34,19 +34,32 @@ func TestScopedWorkloadObservationAndGetTargetPreserveTheQuotaBoundary(t *testin
 		target.GetPlanState() != "usable" || target.GetTarget().GetGeneration() != expected.AssignmentGeneration {
 		t.Fatalf("ordinary GetTarget failed: %v", err)
 	}
-	ordinary := []string{"check", "environment", "assignment", "registration", "check", "quota", "placement", "registration", "check", "assignment"}
+	ordinary := []string{"check", "environment", "assignment", "project", "registration", "check", "quota", "placement", "registration", "check", "project", "assignment"}
 	if !slices.Equal(fixture.calls, ordinary) {
 		t.Fatalf("ordinary admission or quota order changed: %v", fixture.calls)
+	}
+}
+
+func TestGetTargetRequiresLiveProjectPermissionBeforePlanning(t *testing.T) {
+	fixture, controller, expected, ctx := scopedControllerFixture(t)
+	fixture.denyProject = true
+	target, err := controller.GetTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: expected.Address.EnvironmentID})
+	if target != nil || status.Code(err) != codes.NotFound {
+		t.Fatalf("Project denial disclosed a target or returned the wrong status: %v, %v", target, err)
+	}
+	want := []string{"check", "environment", "assignment", "project"}
+	if !slices.Equal(fixture.calls, want) {
+		t.Fatalf("Project denial did not stop discovery before planning: %v, want %v", fixture.calls, want)
 	}
 }
 
 func TestControllerTargetRechecksLiveRegistrationPermissionAndAssignment(t *testing.T) {
 	for _, scoped := range []bool{false, true} {
 		name := "GetTarget"
-		opening := []string{"check", "environment", "assignment", "registration", "check", "quota", "placement"}
+		opening := []string{"check", "environment", "assignment", "project", "registration", "check", "quota", "placement"}
 		if scoped {
 			name = "ConfirmScopedWorkloadObservation"
-			opening = []string{"check", "assignment", "registration", "placement"}
+			opening = []string{"check", "assignment", "project", "registration", "placement"}
 		}
 		t.Run(name, func(t *testing.T) {
 			for _, tc := range []struct {
@@ -67,6 +80,9 @@ func TestControllerTargetRechecksLiveRegistrationPermissionAndAssignment(t *test
 					f.denyAfterPlan = true
 					f.placementErr = errors.New("placement unavailable")
 				}, []string{"registration", "check"}, codes.NotFound, ""},
+				{"Project permission withdrawn during available placement", func(f *scopedControllerTestFixture) {
+					f.onPlan = func() { f.denyProject = true }
+				}, []string{"registration", "check", "project"}, codes.NotFound, ""},
 				{"credential revoked", func(f *scopedControllerTestFixture) {
 					f.lateCheckErr = access.ErrUnauthenticated
 				}, []string{"registration", "check"}, codes.Unauthenticated, ""},
@@ -75,19 +91,19 @@ func TestControllerTargetRechecksLiveRegistrationPermissionAndAssignment(t *test
 				}, []string{"registration", "check"}, codes.Unavailable, apierror.SourceKaname},
 				{"uncertain placement after successful late authorization", func(f *scopedControllerTestFixture) {
 					f.placementErr = errors.New("placement unavailable")
-				}, []string{"registration", "check"}, codes.Unavailable, ""},
+				}, []string{"registration", "check", "project"}, codes.Unavailable, ""},
 				{"Environment or Application unconfirmed in trailing snapshot", func(f *scopedControllerTestFixture) {
 					f.onPlan = func() { f.assignmentErr = store.ErrNotFound }
-				}, []string{"registration", "check", "assignment"}, codes.NotFound, ""},
+				}, []string{"registration", "check", "project", "assignment"}, codes.NotFound, ""},
 				{"trailing WAL confirmation unavailable", func(f *scopedControllerTestFixture) {
 					f.onPlan = func() { f.assignmentErr = store.ErrWALAuthorityUnavailable }
-				}, []string{"registration", "check", "assignment"}, codes.Unavailable, apierror.SourceWALAuthority},
+				}, []string{"registration", "check", "project", "assignment"}, codes.Unavailable, apierror.SourceWALAuthority},
 				{"trailing snapshot returned another scope", func(f *scopedControllerTestFixture) {
 					f.changeClosingState = func(state *store.AssignmentState) { state.Address.ProjectID = "sibling-project" }
-				}, []string{"registration", "check", "assignment"}, codes.NotFound, ""},
+				}, []string{"registration", "check", "project", "assignment"}, codes.NotFound, ""},
 				{"active assignment missing in trailing snapshot", func(f *scopedControllerTestFixture) {
 					f.changeClosingState = func(state *store.AssignmentState) { state.Active = nil }
-				}, []string{"registration", "check", "assignment"}, codes.NotFound, ""},
+				}, []string{"registration", "check", "project", "assignment"}, codes.NotFound, ""},
 				{"new pending generation in trailing snapshot", func(f *scopedControllerTestFixture) {
 					f.changeClosingState = func(state *store.AssignmentState) {
 						pending := *state.Latest
@@ -95,7 +111,7 @@ func TestControllerTargetRechecksLiveRegistrationPermissionAndAssignment(t *test
 						pending.ActivatedAt = nil
 						state.Latest = &pending
 					}
-				}, []string{"registration", "check", "assignment"}, codes.Unavailable, ""},
+				}, []string{"registration", "check", "project", "assignment"}, codes.Unavailable, ""},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					fixture, controller, expected, ctx := scopedControllerFixture(t)
@@ -144,6 +160,9 @@ func TestScopedWorkloadObservationUsesOnlyTheAuthorizedExactAddressForItsFirstSn
 		{"initial IAM denial", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
 			f.denyInitial = true
 		}, codes.NotFound, []string{"check"}},
+		{"initial Project denial", func(f *scopedControllerTestFixture, _ *ScopedWorkloadObservationTarget) {
+			f.denyProject = true
+		}, codes.NotFound, []string{"check", "assignment", "project"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture, controller, expected, ctx := scopedControllerFixture(t)
@@ -257,6 +276,7 @@ type scopedControllerTestFixture struct {
 	lateCheckErr, lateRegistrationErr                       error
 	changeClosingState                                      func(*store.AssignmentState)
 	outdated, denyInitial, denyAfterPlan, withdrawAfterPlan bool
+	denyProject                                             bool
 }
 
 func scopedControllerFixture(t *testing.T) (*scopedControllerTestFixture, *Controller, ScopedWorkloadObservationTarget, context.Context) {
@@ -281,8 +301,15 @@ func scopedControllerFixture(t *testing.T) (*scopedControllerTestFixture, *Contr
 }
 
 func (f *scopedControllerTestFixture) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
+	if actor != f.actor {
+		f.t.Fatal("incorrect controller IAM actor")
+	}
+	if object == "project:"+f.state.Address.ProjectID && relation == "v_get" {
+		f.calls = append(f.calls, "project")
+		return !f.denyProject, nil
+	}
 	f.calls = append(f.calls, "check")
-	if actor != f.actor || object != "iori_environment:"+f.state.Address.EnvironmentID || relation != readControllerTarget {
+	if object != "iori_environment:"+f.state.Address.EnvironmentID || relation != readControllerTarget {
 		f.t.Fatal("incorrect controller IAM request")
 	}
 	if f.planCalls > 0 && f.lateCheckErr != nil {

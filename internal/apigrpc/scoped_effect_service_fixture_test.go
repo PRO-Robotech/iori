@@ -302,8 +302,14 @@ func (a *joinedEffectServiceAuthority) Check(ctx context.Context, actor access.A
 	if ctx.Err() != nil {
 		return false, ctx.Err()
 	}
-	if actor.SubjectID != joinedEffectSubject || actor.AccountID != a.address.AccountID || !time.Now().Before(actor.ExpiresAt) ||
-		object != "iori_environment:"+a.address.EnvironmentID {
+	if actor.SubjectID != joinedEffectSubject || actor.AccountID != a.address.AccountID || !time.Now().Before(actor.ExpiresAt) {
+		return false, errors.New("unexpected joined Effect permission check")
+	}
+	if object == "project:"+a.address.ProjectID && relation == "v_get" {
+		reader := actor.ClientID == joinedEffectGuardClient || actor.ClientID == joinedEffectOwnerClient
+		return reader && !a.revoked.Load(), nil
+	}
+	if object != "iori_environment:"+a.address.EnvironmentID {
 		return false, errors.New("unexpected joined Effect permission check")
 	}
 	if !a.activation.expiresAt.IsZero() && relation == "v_reportassignmentbarrier" {

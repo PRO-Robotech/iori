@@ -58,7 +58,7 @@ func (c *Controller) ConfirmScopedWorkloadObservation(ctx context.Context, expec
 	}
 	// The signed opening already supplies the full address. ReadAssignment
 	// confirms its Environment and Application in the assignment snapshot.
-	initial, mode, err := s.readRegisteredControllerAssignment(ctx, subject, address)
+	initial, mode, err := s.readRegisteredControllerAssignment(ctx, caller, subject, address)
 	if err != nil {
 		return err
 	}
