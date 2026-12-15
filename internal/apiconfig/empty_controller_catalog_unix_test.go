@@ -18,13 +18,16 @@ func TestLoadEmptyControllerCatalog(t *testing.T) {
 	cfg.Runtime.EmptyControllerCatalog = true
 	cfg.Runtime.ControllerProfilesFile = ""
 	cfg.Runtime.PrivateKaname = KanameAdmission{Audience: "controller"}
+	cfg.Runtime.AssignmentProof = AssignmentProof{}
+	cfg.Platform.Placement = PlacementConfig{}
+	cfg.Platform.Evidence = EvidenceConfig{}
 
 	loaded, err := cfg.LoadRuntime()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !loaded.EmptyControllerCatalog || loaded.Controllers != nil || loaded.PrivateKaname.TLSConfig != nil ||
-		loaded.PrivateKaname.Issuer != loaded.PublicKaname.Issuer || loaded.PrivateKaname.Audience != "controller" {
+		loaded.PrivateKaname.Issuer != loaded.PublicKaname.Issuer || loaded.PrivateKaname.Audience != "controller" || loaded.AssignmentProof != nil {
 		t.Fatal("empty controller catalog retained controller credentials or lost its audience")
 	}
 	if loaded.PublicKaname.TLSConfig == nil || len(loaded.Listeners.PrivateCertificate.Certificate) == 0 ||
@@ -45,6 +48,10 @@ func TestLoadEmptyControllerCatalog(t *testing.T) {
 		{"private endpoint", func(c *Config) { c.Runtime.PrivateKaname.IAMAddress = "kaname.test:9443" }, "runtime.emptyControllerCatalog"},
 		{"revocation", func(c *Config) { c.Runtime.PrivateKaname.SessionRevocation = &KanameSessionRevocation{} }, "runtime.emptyControllerCatalog"},
 		{"scoped observation", func(c *Config) { c.Runtime.ScopedObservation = &scopedObservationAPIConfig{} }, "runtime.emptyControllerCatalog"},
+		{"assignment proof", func(c *Config) { c.Runtime.AssignmentProof = AssignmentProof{Audience: "assignments"} }, "runtime.emptyControllerCatalog"},
+		{"trusted build transition", func(c *Config) { c.Runtime.TrustedBuildTransition = &TrustedBuildTransition{} }, "runtime.emptyControllerCatalog"},
+		{"placement", func(c *Config) { c.Platform.Placement.Fixed = &FixedPlacementConfig{} }, "runtime.emptyControllerCatalog"},
+		{"effect evidence", func(c *Config) { c.Platform.Evidence.ParallelOwners = 1 }, "runtime.emptyControllerCatalog"},
 		{"shared audience", func(c *Config) { c.Runtime.PrivateKaname.Audience = c.Runtime.PublicKaname.Audience }, "distinct public and controller admissions"},
 		{"listener client roots", func(c *Config) { c.Private.ClientCAFile = "" }, "client trust"},
 	} {

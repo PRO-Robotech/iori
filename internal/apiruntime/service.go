@@ -60,20 +60,6 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 		{"binding references", func(s *service.Service) (*service.Service, error) {
 			return s.WithBindingReferences(owners.Bindings)
 		}},
-		{"controller assignments", func(s *service.Service) (*service.Service, error) {
-			return s.WithAssignments(repo, owners.Assignments, cfg.Cursors)
-		}},
-		{"assignment barriers", func(s *service.Service) (*service.Service, error) {
-			service, err := s.WithAssignmentBarriers(repo, cfg.AssignmentProof)
-			if err != nil || cfg.TrustedBuildTransition == nil {
-				return service, err
-			}
-			transition := cfg.TrustedBuildTransition
-			return service.WithTrustedBuildTransitionProofs(transition.InstallationID, transition.Proofs)
-		}},
-		{"status reports", func(s *service.Service) (*service.Service, error) {
-			return s.WithStatusReports(repo, owners.StatusEvidence)
-		}},
 		{"Vault resources", func(s *service.Service) (*service.Service, error) {
 			return s.WithVaultResources(repo, vault, owners.VaultRegistration, cfg.VaultKeys, cfg.Cursors)
 		}},
@@ -82,6 +68,31 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 		svc, err = stage.apply(svc)
 		if err != nil {
 			return nil, fmt.Errorf("configure %s: %w", stage.name, err)
+		}
+	}
+	if cfg.EmptyControllerCatalog {
+		svc, err = svc.WithRevisionStatusReads(repo)
+		if err != nil {
+			return nil, fmt.Errorf("configure revision status reads: %w", err)
+		}
+	} else {
+		svc, err = svc.WithAssignments(repo, owners.Assignments, cfg.Cursors)
+		if err != nil {
+			return nil, fmt.Errorf("configure controller assignments: %w", err)
+		}
+		svc, err = svc.WithAssignmentBarriers(repo, cfg.AssignmentProof)
+		if err != nil {
+			return nil, fmt.Errorf("configure assignment barriers: %w", err)
+		}
+		if transition := cfg.TrustedBuildTransition; transition != nil {
+			svc, err = svc.WithTrustedBuildTransitionProofs(transition.InstallationID, transition.Proofs)
+			if err != nil {
+				return nil, fmt.Errorf("configure trusted-build transition proofs: %w", err)
+			}
+		}
+		svc, err = svc.WithStatusReports(repo, owners.StatusEvidence)
+		if err != nil {
+			return nil, fmt.Errorf("configure status reports: %w", err)
 		}
 	}
 	if cfg.ApplicationMetrics != nil {

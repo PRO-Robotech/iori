@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"reflect"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
@@ -211,6 +212,10 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 			runtime.ScopedObservation != nil {
 			return apiruntime.Config{}, errors.New("runtime.emptyControllerCatalog requires only the private audience with no controller profiles or scoped observation")
 		}
+		if !reflect.ValueOf(runtime.AssignmentProof).IsZero() || runtime.TrustedBuildTransition != nil ||
+			!reflect.ValueOf(c.Platform.Evidence).IsZero() || c.Platform.Placement != (PlacementConfig{}) {
+			return apiruntime.Config{}, errors.New("runtime.emptyControllerCatalog requires omitted controller proof, placement and evidence configuration")
+		}
 		result.PrivateKaname = access.KanameConfig{Issuer: runtime.KanameIssuer, Audience: private.Audience}
 	case runtime.ControllerEnrollmentFiles != nil:
 		if runtime.ControllerProfilesFile != "" || len(runtime.PrivateKaname.ServiceAccountClients) != 0 {
@@ -246,8 +251,10 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if result.Registration, err = runtime.Registration.load(); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("configure registration proofs: %w", err)
 	}
-	if result.AssignmentProof, err = runtime.AssignmentProof.load(); err != nil {
-		return apiruntime.Config{}, fmt.Errorf("configure assignment proofs: %w", err)
+	if !runtime.EmptyControllerCatalog {
+		if result.AssignmentProof, err = runtime.AssignmentProof.load(); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("configure assignment proofs: %w", err)
+		}
 	}
 	if transition := runtime.TrustedBuildTransition; transition != nil {
 		result.TrustedBuildTransition, err = transition.load(c.InstallationID)

@@ -28,6 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -49,6 +50,8 @@ func TestEmptyControllerCatalogRejectsPrivateConfiguration(t *testing.T) {
 		{"credentials", func(c *Config) { c.PrivateKaname.TLSConfig = &tls.Config{} }},
 		{"scoped observation", func(c *Config) { c.ScopedObservationSlots = []apigrpc.ScopedObservationSlot{{}} }},
 		{"scoped guard", func(c *Config) { c.ScopedObservationGuards = []apiserver.ScopedObservationGuard{{}} }},
+		{"assignment proof", func(c *Config) { c.AssignmentProof = &fenceproof.Verifier{} }},
+		{"trusted build transition", func(c *Config) { c.TrustedBuildTransition = &TrustedBuildTransitionConfig{} }},
 		{"projection metadata", func(c *Config) { c.ProjectionMetadataSlots = []apiserver.ProjectionMetadataSlot{{}} }},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -58,6 +61,11 @@ func TestEmptyControllerCatalogRejectsPrivateConfiguration(t *testing.T) {
 				t.Fatalf("startup validation = %v, want empty controller catalog conflict", err)
 			}
 		})
+	}
+	for _, authorities := range []Authorities{{Assignments: runtimeOwners{}}, {StatusEvidence: runtimeOwners{}}} {
+		if err := validate(cfg, authorities); err == nil || !strings.Contains(err.Error(), "empty controller catalog") {
+			t.Fatalf("startup with an installed controller authority = %v", err)
+		}
 	}
 }
 
@@ -96,7 +104,7 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 	go func() { _ = iam.Serve(listener) }()
 	t.Cleanup(iam.Stop)
 
-	preconditions, cursors, vaultKeys, policy, fence := runtimeKeys(t)
+	preconditions, cursors, vaultKeys, policy, _ := runtimeKeys(t)
 	var revoked atomic.Bool
 	references := newRuntimeReferences(t, &revoked)
 	vault := newRuntimeVault(t, database, policy, references.owners.InstallationID, publicToken, &revoked)
@@ -118,7 +126,7 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 			ServiceAccountClients: map[string]string{"runtime-key": "runtime-caller"}, Timeout: time.Second,
 		},
 		PrivateKaname: access.KanameConfig{Issuer: runtimeIssuer, Audience: runtimePrivate},
-		Preconditions: preconditions, Cursors: cursors, VaultKeys: vaultKeys, Registration: policy, AssignmentProof: fence,
+		Preconditions: preconditions, Cursors: cursors, VaultKeys: vaultKeys, Registration: policy,
 		ReferenceOwners: references.owners, Vault: vault.config,
 		Listeners: apiserver.Config{
 			PublicAddress: ports[0], PrivateAddress: ports[1], OpsAddress: ports[2], ControllerRoots: clientRoots,
@@ -127,7 +135,7 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 	}
 	owners, wal := runtimeOwners{}, &catalogRuntimeWAL{}
 	runtime, err := New(ctx, cfg, Authorities{
-		WAL: wal, KanameRegistration: registration, Manifests: owners, Assignments: owners, StatusEvidence: owners,
+		WAL: wal, KanameRegistration: registration, Manifests: owners,
 		Vault: VaultAuthorities{Roles: vault.roleOwner, Exchange: vault},
 	})
 	if err != nil {
@@ -185,6 +193,23 @@ func TestEmptyControllerCatalogRuntime(t *testing.T) {
 	code, _ := runtimeRefRequest(t, public, http.MethodGet, path, publicToken, "", "")
 	if code != http.StatusOK || introspections.Load() <= beforeAuth || checks.Load() <= beforeCheck {
 		t.Fatalf("public registered Environment HTTP %d, want authenticated HTTP 200", code)
+	}
+	code, body := runtimeRefRequest(t, public, http.MethodGet, path+"/status", publicToken, "", "")
+	if code != http.StatusOK {
+		t.Fatalf("public revision status HTTP %d, want 200", code)
+	}
+	var statusView struct {
+		State  string `json:"state"`
+		Result string `json:"result"`
+	}
+	if err := json.Unmarshal(body, &statusView); err != nil || statusView.Result != "wait" ||
+		(statusView.State != "spec_absent" && statusView.State != "unassigned") {
+		t.Fatalf("unexpected status without controllers: %+v, %v", statusView, err)
+	}
+	code, _ = runtimeRefRequest(t, public, http.MethodPost, path+":assignController", publicToken,
+		"closed-controller", `{"controllerSubjectId":"runtime-caller"}`)
+	if code != http.StatusNotFound {
+		t.Fatalf("assignment during bootstrapping HTTP %d, want 404", code)
 	}
 	for _, token := range []string{privateToken, dualToken} {
 		code, _ = runtimeRefRequest(t, public, http.MethodGet, path, token, "", "")

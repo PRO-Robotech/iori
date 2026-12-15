@@ -13,6 +13,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -125,13 +126,18 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL authority: %w", err)
 	}
-	evidence, planner, err := config.LoadEffectAuthorities(ctx)
-	if err != nil {
-		return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
-	}
-	statusEvidence, err := config.loadKubernetesStatusReadback(evidence)
-	if err != nil {
-		return nil, nil, fmt.Errorf("configure Kubernetes status readback: %w", err)
+	var planner service.AssignmentPlanAuthority
+	var statusEvidence statusevidence.Authority
+	if !loaded.EmptyControllerCatalog {
+		evidence, plans, err := config.LoadEffectAuthorities(ctx)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure effect evidence: %w", err)
+		}
+		planner = plans
+		statusEvidence, err = config.loadKubernetesStatusReadback(evidence)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure Kubernetes status readback: %w", err)
+		}
 	}
 	loaded.ReferenceOwners, err = config.loadReferenceOwners()
 	if err != nil {

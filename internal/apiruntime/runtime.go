@@ -404,13 +404,18 @@ func validate(cfg Config, authorities Authorities) error {
 	case cfg.EmptyControllerCatalog && (cfg.Controllers != nil || len(cfg.ScopedObservationSlots) != 0 ||
 		len(cfg.ScopedObservationGuards) != 0 || len(cfg.ProjectionMetadataSlots) != 0 || !emptyPrivateKaname(cfg.PrivateKaname)):
 		return errors.New("an empty controller catalog requires only the private issuer and audience with no controller profiles or scoped observation")
+	case cfg.EmptyControllerCatalog && (cfg.AssignmentProof != nil || cfg.TrustedBuildTransition != nil ||
+		authorities.Assignments != nil || authorities.StatusEvidence != nil):
+		return errors.New("an empty controller catalog cannot install proof, placement or effect authorities")
 	case !cfg.EmptyControllerCatalog && (cfg.PrivateKaname.PortalClientID != "" ||
 		len(cfg.PrivateKaname.ServiceAccountClients) == 0 || !configuredAuthority(cfg.Controllers)):
 		return errors.New("API requires installed service accounts and profiles for controller admission")
 	case cfg.Preconditions == nil || cfg.Cursors == nil || cfg.VaultKeys == nil:
 		return errors.New("API requires dedicated precondition, cursor and Vault keyrings")
-	case cfg.Registration.Proofs == nil || cfg.AssignmentProof == nil:
-		return errors.New("API requires registration and assignment proof verifiers")
+	case cfg.Registration.Proofs == nil:
+		return errors.New("API requires a registration proof verifier")
+	case !cfg.EmptyControllerCatalog && cfg.AssignmentProof == nil:
+		return errors.New("API requires an assignment proof verifier")
 	case cfg.TrustedBuildTransition != nil &&
 		(cfg.TrustedBuildTransition.InstallationID == "" || cfg.TrustedBuildTransition.ReportDatabase == nil ||
 			cfg.TrustedBuildTransition.Proofs == nil ||
@@ -436,7 +441,7 @@ func validate(cfg Config, authorities Authorities) error {
 		return errors.New("API requires independent route and database metadata owner identities")
 	case !configuredAuthority(authorities.Manifests) || (references == nil && (!hasRoutes || !hasBindings)):
 		return errors.New("API requires the manifest, route and binding readers")
-	case !configuredAuthority(authorities.Assignments) || !configuredAuthority(authorities.StatusEvidence):
+	case !cfg.EmptyControllerCatalog && (!configuredAuthority(authorities.Assignments) || !configuredAuthority(authorities.StatusEvidence)):
 		return errors.New("API requires placement and effect evidence authorities")
 	}
 	return checkVaultConfig(cfg, authorities.Vault, hasNativeRegistration)
