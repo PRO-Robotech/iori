@@ -167,7 +167,8 @@ func (c *ControllerTokenIssuer) matchesClaims(token string, expires, now time.Ti
 		issuer == c.config.Issuer && subject == expectedSubject &&
 		len(audiences) == 1 && audiences[0] == c.config.Audience && jwsv1.ValidJTI(jti) &&
 		issuedAt >= now.Add(-30*time.Second).Unix() && issuedAt <= now.Add(30*time.Second).Unix() &&
-		expiresAt == expires.Unix() && expiresAt-issuedAt == controllerAssertionSeconds &&
+		// Kubernetes computes the projected expiry before it signs the JWT.
+		expiresAt >= expires.Unix() && expiresAt-issuedAt == controllerAssertionSeconds &&
 		readObject(binding, map[string]any{"namespace": &namespace, "pod": &nativePod, "serviceaccount": &nativeSA}) == nil &&
 		readObject(nativePod, map[string]any{"name": &podName, "uid": &podUID}) == nil &&
 		readObject(nativeSA, map[string]any{"name": &accountName}) == nil &&

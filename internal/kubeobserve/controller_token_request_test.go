@@ -22,12 +22,12 @@ func TestControllerTokenIssuerBindsEveryAssertionToItsOwnPod(t *testing.T) {
 		namespace = "prt-platform"
 		account   = "controller"
 		pod       = "controller-pod"
-		podUID    = "12345678-abcd-1234-abcd-123456789abc"
+		podUID    = "12345678-abcd-4234-abcd-123456789abc"
 		issuer    = "https://kubernetes.example.test"
 		audience  = "https://iam.example.test"
 		bearer    = "projected-native-kubernetes-credential"
 	)
-	for _, mode := range []string{"exact", "other Pod", "extra audience", "unbound response", "duplicate status", "redirect"} {
+	for _, mode := range []string{"exact", "signature clock advanced", "other Pod", "extra audience", "unbound response", "duplicate status", "redirect"} {
 		t.Run(mode, func(t *testing.T) {
 			issued := time.Now().UTC().Truncate(time.Second)
 			expires := issued.Add(600 * time.Second)
@@ -48,9 +48,12 @@ func TestControllerTokenIssuerBindsEveryAssertionToItsOwnPod(t *testing.T) {
 					return
 				}
 				claimsUID, audiences := podUID, []string{audience}
+				claimTime := issued
 				switch mode {
+				case "signature clock advanced":
+					claimTime = issued.Add(time.Second)
 				case "other Pod":
-					claimsUID = "12345678-abcd-1234-abcd-123456789abd"
+					claimsUID = "12345678-abcd-4234-abcd-123456789abd"
 				case "extra audience":
 					audiences = append(audiences, "https://unrelated.example.test")
 				case "unbound response":
@@ -58,7 +61,7 @@ func TestControllerTokenIssuerBindsEveryAssertionToItsOwnPod(t *testing.T) {
 				}
 				rawClaims, _ := json.Marshal(map[string]any{
 					"iss": issuer, "sub": "system:serviceaccount:" + namespace + ":" + account,
-					"aud": audiences, "jti": "a-fresh-kubernetes-assertion", "iat": issued.Unix(), "exp": expires.Unix(),
+					"aud": audiences, "jti": "afd18593-0cd8-4d87-9904-bed772eb8077", "iat": claimTime.Unix(), "exp": claimTime.Add(600 * time.Second).Unix(),
 					"kubernetes.io": map[string]any{
 						"namespace": namespace, "pod": map[string]string{"name": pod, "uid": claimsUID},
 						"serviceaccount": map[string]string{"name": account, "uid": "service-account-uid"},
@@ -94,7 +97,7 @@ func TestControllerTokenIssuerBindsEveryAssertionToItsOwnPod(t *testing.T) {
 			defer client.Close()
 			assertion, err := client.Issue(t.Context())
 			defer clear(assertion)
-			if mode == "exact" {
+			if mode == "exact" || mode == "signature clock advanced" {
 				if err != nil || len(assertion) == 0 {
 					t.Fatalf("exact token response rejected: %v", err)
 				}
