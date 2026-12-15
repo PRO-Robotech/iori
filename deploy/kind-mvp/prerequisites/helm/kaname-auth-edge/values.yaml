@@ -5,6 +5,7 @@ port: 9096
 publicTLSSecret: ""
 kanameServerCAConfigMap: ""
 loginClientTLSSecret: ""
+catalogReadsEnabled: false
 materials:
   publicTLS:
     certificate: ""

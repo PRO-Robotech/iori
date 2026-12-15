@@ -26,6 +26,7 @@ ISSUING = {
     ("GET", "/iam/v1/authorize"),
     ("POST", "/iam/v1/token"),
 }
+CATALOG = {("GET", "/iam/v1/me"), ("GET", "/iam/v1/projects")}
 
 
 def template(*args, namespace=NAMESPACE):
@@ -47,6 +48,22 @@ def enabled(*args, namespace=NAMESPACE):
     )
 
 
+def validate_pinned_crds(resources):
+    schemas = {}
+    for archive, member in (
+        ("envoy-crds-1.10.1.tgz", "envoy-crds/crds/envoy-gateway-crds-v1.10.1.yaml"),
+        ("gateway-api-crds-1.6.1.tgz", "gateway-api-crds/crds/gateway-api-standard-v1.6.1.yaml"),
+    ):
+        with tarfile.open(CHART.parent / archive, "r:gz") as crds:
+            for crd in yaml.safe_load_all(crds.extractfile(member)):
+                if crd and crd["kind"] == "CustomResourceDefinition":
+                    for version in crd["spec"]["versions"]:
+                        key = (crd["spec"]["group"] + "/" + version["name"], crd["spec"]["names"]["kind"])
+                        schemas[key] = version["schema"]["openAPIV3Schema"]
+    for resource in resources:
+        Draft202012Validator(schemas[(resource["apiVersion"], resource["kind"])]).validate(resource)
+
+
 class AuthenticationEdgeRender(unittest.TestCase):
     def test_disabled_has_no_resources(self):
         result = template()
@@ -61,6 +78,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
             ("--set-string", "loginClientTLSSecret=edge-public"),
             ("--set-string", "loginClientTLSSecret=kaname-client-tls"),
             ("--set-string", "materials.loginClientTLS.certificate=certificate"),
+            ("--set-string", "catalogReadsEnabled=true"),
         ):
             with self.subTest(args=args):
                 self.assertNotEqual(enabled(*args).returncode, 0)
@@ -108,20 +126,38 @@ class AuthenticationEdgeRender(unittest.TestCase):
             else:
                 self.assertEqual(matches, ISSUING)
 
-        schemas = {}
-        for archive, member in (
-            ("envoy-crds-1.10.1.tgz", "envoy-crds/crds/envoy-gateway-crds-v1.10.1.yaml"),
-            ("gateway-api-crds-1.6.1.tgz", "gateway-api-crds/crds/gateway-api-standard-v1.6.1.yaml"),
-        ):
-            with tarfile.open(CHART.parent / archive, "r:gz") as crds:
-                for crd in yaml.safe_load_all(crds.extractfile(member)):
-                    if crd and crd["kind"] == "CustomResourceDefinition":
-                        for version in crd["spec"]["versions"]:
-                            schemas[(crd["spec"]["group"] + "/" + version["name"], crd["spec"]["names"]["kind"])] = (
-                                version["schema"]["openAPIV3Schema"]
-                            )
-        for resource in resources:
-            Draft202012Validator(schemas[(resource["apiVersion"], resource["kind"])]).validate(resource)
+        validate_pinned_crds(resources)
+
+    def test_catalog_uses_public_rest_and_preserves_only_the_original_bearer(self):
+        result = enabled("--set", "catalogReadsEnabled=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resources = list(yaml.safe_load_all(result.stdout))
+        self.assertEqual(len(resources), 8)
+        validate_pinned_crds(resources)
+        catalog_name = RELEASE + "-catalog"
+        catalog = next(r["spec"] for r in resources if r["metadata"]["name"] == catalog_name)
+        self.assertEqual(catalog["kubernetesService"], {"name": "kaname", "port": 9098})
+        self.assertEqual(catalog["tls"], {
+            "sni": "kaname.prt-kaname.svc.cluster.local",
+            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}],
+        })
+        routes = next(r["spec"]["rules"] for r in resources if r["kind"] == "HTTPRoute")
+        catalog_rules = [r for r in routes if any(ref["name"] == catalog_name for ref in r.get("backendRefs", []))]
+        self.assertEqual(len(catalog_rules), 1)
+        rule, = catalog_rules
+        self.assertEqual(len(rule["matches"]), len(CATALOG))
+        self.assertEqual({(m["method"], m["path"]["value"]) for m in rule["matches"]}, CATALOG)
+        self.assertTrue(all(m["path"]["type"] == "Exact" for m in rule["matches"]))
+        self.assertEqual(rule["filters"], [
+            {"type": "RequestHeaderModifier", "requestHeaderModifier": {
+                "remove": ["Cookie", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Client-Cert",
+                           "X-Kacho-Principal-Type", "X-Kacho-Principal-Id", "X-Kacho-Principal-Display-Name",
+                           "X-Kacho-Token-Acr", "X-Kacho-Token-Session-Id"],
+            }},
+            {"type": "ResponseHeaderModifier", "responseHeaderModifier": {
+                "set": [{"name": "Cache-Control", "value": "no-store"}],
+            }},
+        ])
 
     def test_materials_can_be_owned_by_the_same_helm_install(self):
         result = enabled(
