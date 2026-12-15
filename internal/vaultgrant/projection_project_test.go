@@ -5,9 +5,11 @@ package vaultgrant
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -296,6 +298,89 @@ func TestProjectProjectionRejectsAmbiguousOrMixedEnrollment(t *testing.T) {
 				t.Fatal("unsafe Project projection enrollment was accepted")
 			}
 		})
+	}
+}
+
+func TestClosedProjectionAuthorityDeniesEveryProjectAndEnrollment(t *testing.T) {
+	f := newProjectProjectionFixture(t)
+	authority := f.authority(t)
+	closed := f.handlerConfig
+	closed.Projects = []RoleProject{}
+	closed.ProjectEnrollments = []ProjectProjectionEnrollment{}
+	handler, err := NewProjectionAuthorityHandler(authority, closed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, workload, _ := runtimeBindingFixtureFor(t)
+	for _, test := range []struct {
+		name string
+		edit func(*ProjectionAuthorityHandlerConfig)
+	}{
+		{"omitted projects", func(c *ProjectionAuthorityHandlerConfig) { c.Projects = nil }},
+		{"project enrollment", func(c *ProjectionAuthorityHandlerConfig) { c.ProjectEnrollments = f.handlerConfig.ProjectEnrollments }},
+		{"pending enrollment", func(c *ProjectionAuthorityHandlerConfig) {
+			c.ProjectEnrollments = nil
+			c.PendingEnrollments = []ProjectionIntentEnrollment{f.scope}
+		}},
+		{"published enrollment", func(c *ProjectionAuthorityHandlerConfig) {
+			c.ProjectEnrollments = nil
+			c.PublishedEnrollments = []PublishedProjectionEnrollment{{Scope: f.scope, CallerURI: projectReconcilerURI}}
+		}},
+		{"workload enrollment", func(c *ProjectionAuthorityHandlerConfig) {
+			c.WorkloadEnrollments = []RuntimeBindingEnrollment{{Identity: workload.identity(), CallerURIs: []string{projectProofURI}}}
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			config := closed
+			test.edit(&config)
+			if handler, err := NewProjectionAuthorityHandler(authority, config); handler != nil || err == nil {
+				t.Fatal("accepted an omitted Project inventory or enrollment outside the empty inventory")
+			}
+		})
+	}
+
+	peer := roleOwnerTestTLSClient(t, projectReconcilerURI, handler.ServeHTTP)
+	transport := &http.Transport{TLSClientConfig: &tls.Config{
+		MinVersion: tls.VersionTLS13, RootCAs: peer.RootCAs, Certificates: []tls.Certificate{peer.ClientCertificate},
+	}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := &http.Client{Transport: transport, Timeout: maxWindow}
+	empty := struct{}{}
+	for _, test := range []struct {
+		method, path string
+		input        any
+		status       int
+	}{
+		{http.MethodPost, ProjectionAuthorityPath, projectionAuthorityRequest{Version: projectionAuthorityVersion, ProjectionCandidateRequest: f.request}, http.StatusForbidden},
+		{http.MethodPost, ProjectProjectionPath, projectProjectionPacket{Version: projectProjectionVersion, ProjectProjectionRequest: f.query, EpochOnly: true}, http.StatusForbidden},
+		{http.MethodPost, PendingProjectionPath, empty, http.StatusForbidden},
+		{http.MethodPost, PublishedProjectionPath, empty, http.StatusForbidden},
+		{http.MethodPost, RuntimeBindingPath, empty, http.StatusNotFound},
+		{http.MethodPut, ProjectionAuthorityPath, empty, http.StatusMethodNotAllowed},
+		{http.MethodPost, "/v1/enroll-vault-projection-subject", empty, http.StatusNotFound},
+		{http.MethodPost, "/v1/identity/entity-alias", empty, http.StatusNotFound},
+	} {
+		t.Run(test.method+" "+test.path, func(t *testing.T) {
+			body := canonicalGrantTestJSON(t, test.input)
+			request, err := http.NewRequestWithContext(t.Context(), test.method, peer.Origin+test.path, strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			request.Header.Set("Content-Type", "application/json")
+			response, err := client.Do(request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer response.Body.Close()
+			if response.StatusCode != test.status {
+				t.Fatalf("closed projection authority returned %d, want %d", response.StatusCode, test.status)
+			}
+		})
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if len(f.itemVersions) != 0 || f.intentReads != 0 || len(f.checks) != 0 || f.reads.Load() != 0 || f.pointReads.Load() != 0 {
+		t.Fatal("closed projection authority reached the WAL or Kaname")
 	}
 }
 

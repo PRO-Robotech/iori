@@ -13,7 +13,7 @@ helm install openbao "$OPENBAO_CHART" -n prt-openbao --create-namespace --wait \
   -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" -f "$d5/openbao-values.yaml"
 ```
 
-Сервер монтирует ConfigMap как обязательный том. Фаза настройки JWT после установки Kaname проходит как обычно. На уже инициализированном PVC новая конфигурация `initialize` не выполняется.
+Сервер монтирует ConfigMap как обязательный том. Нативная настройка JWT входит в первоначальную установку OpenBao. Init ACL-синхронизатора проверяет доступность доверенного issuer после установки Kaname. На уже инициализированном PVC новая конфигурация `initialize` не выполняется.
 
 До регистрации заказов запустите API с `platform.references.databases.emptyCatalog: true`. После разрешённого заказа владелец конфигурации OpenBao регистрирует точный KV-путь, отдельные роли и политики выпуска и проверки. Контроллер публикует значение по этому пути с `cas: 0` и правом только на создание. Для включения чтения ссылок требуется фактический `accessor` этого KV mount и остальные закреплённые данные заказа. Регистрация владельца, политика аудита запросов записи и активация подписанной аренды выполняются отдельно. [Запись в KV v2](https://openbao.org/docs/api/secret/kv/kv-v2/#createupdate-secret)
 
@@ -27,6 +27,14 @@ helm install openbao "$OPENBAO_CHART" -n prt-openbao --create-namespace --wait \
 | `proofProfileRead` | `iori-projection-proof-profile` |
 | `reconcileMetadata` | `iori-projection-reconcile-metadata` |
 | `reconcileProfileRead` | `iori-projection-reconcile-profile` |
+
+### Старт без зарегистрированных субъектов
+
+Для первого запуска до появления пользователей укажите `projectionCertificateAuth.closedBootstrap: true`, точные `installationId` и `profileDigest` того же релиза Iori, четыре публичных сертификата и пустые массивы `subjects: []` и `groupIds: []`. Обе рабочие роли метаданных получат пустые ACL. Два отдельных удостоверения чтения JWT-профиля сохранят доступ на чтение только mount, config и фактической JWT-роли.
+
+Init ACL-синхронизатора проверяет эти ACL и доверенный Kaname, затем публикует квитанцию с явным `subjects: {}`. Каталог синхронизатора для этой квитанции имеет вид `{"version":1,"subjects":[]}`. В конфигурации защищённого API проекции укажите явный пустой массив `vaultProjectionAuthority.projects: []`. API сохраняет отдельный mTLS listener и отклоняет все запросы к проектам. Этот профиль закрывает доступ к данным Vault при старте. Выдача первому субъекту требует отдельной авторизованной регистрации с проверкой точного Kaname Account/Project, созданием управляемой политики и привязкой JWT alias.
+
+### Старт с уже зарегистрированными субъектами
 
 Для регистрации на новом PVC установочный владелец указывает `installationId`, `profileDigest` и точные пары `subjectId` и `jwtSub` в `projectionCertificateAuth`. Возьмите `subjectId` из каталога Iori, `jwtSub` из утверждённой идентичности Kaname и `profileDigest` из профиля того же релиза Iori. Для пользователя с `sub=usr-0123456789abcdefg` пара выглядит так.
 

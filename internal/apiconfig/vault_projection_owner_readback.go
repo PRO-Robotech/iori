@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
@@ -74,7 +75,7 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	}
 	digest := vaultkv.OpenBaoProfileDigest(c.projectionConfig().Endpoint, jwt.AuthMount, jwt.Role, jwt.RevisionDigest)
 	serverPin, pinErr := ownerFingerprint(readback.ServerSPKISHA256)
-	if readback.Version != 1 || readback.InstallationID != c.InstallationID ||
+	if readback.Version != 1 || !jwsv1.ValidID(c.InstallationID) || readback.InstallationID != c.InstallationID ||
 		digest == "" || digest != vault.ProfileDigest || readback.ProfileDigest != digest ||
 		readback.AuthMount != openBaoProjectionReadbackMount || jwt.AuthMount == readback.AuthMount ||
 		!openBaoProjectionJWTAccessor.MatchString(readback.JWTMountAccessor) || pinErr != nil || serverPin == ([sha256.Size]byte{}) {
@@ -109,7 +110,7 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 }
 
 func (r openBaoProjectionReadback) subjectIdentities(expected []string, ids map[string]bool) (map[string]string, map[string]string, error) {
-	if len(expected) == 0 || len(r.Subjects) != len(expected) {
+	if expected == nil || r.Subjects == nil || len(r.Subjects) != len(expected) {
 		return nil, nil, errors.New("OpenBao projection profile requires the exact declared subject inventory")
 	}
 	entities := make(map[string]string, len(expected))

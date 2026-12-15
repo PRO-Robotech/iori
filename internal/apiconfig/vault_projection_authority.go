@@ -38,8 +38,8 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 	}
 	if loaded.Vault.Protected == nil || loaded.Vault.Transport.AuthMode != vaultkv.AuthProtectedOAuth ||
 		profile.Timeout.Value() <= 0 || profile.Timeout.Value() > vaultkv.MaxOperationTime ||
-		len(profile.CallerURIs) == 0 || len(profile.Projects) == 0 {
-		return nil, kanameauthority.Peer{}, errors.New("Vault projection authority requires protected Vault OAuth, scoped projector and timeout up to 3s")
+		len(profile.CallerURIs) == 0 || profile.Projects == nil {
+		return nil, kanameauthority.Peer{}, errors.New("Vault projection authority requires protected Vault OAuth, pinned projectors, explicit projects and timeout up to 3s")
 	}
 	address := profile.Listen.Address
 	if address == loaded.Listeners.PublicAddress || address == loaded.Listeners.PrivateAddress || address == loaded.Listeners.OpsAddress ||

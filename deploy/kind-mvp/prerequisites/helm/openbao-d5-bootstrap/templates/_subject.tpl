@@ -1,3 +1,10 @@
+{{- define "iori.openbaoProjectionSubjectScope" -}}
+{{- if not (and (kindIs "string" .installationId) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` .installationId)
+                (kindIs "string" .profileDigest) (regexMatch `^sha256:[a-f0-9]{64}$` .profileDigest)) -}}
+  {{- fail "native projection requires the Iori installationId and profileDigest" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.openbaoProjectionSubject" -}}
 {{- $subject := .subject -}}
 {{- $id := `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` -}}
@@ -7,10 +14,7 @@
                 (hasSuffix (printf ":%s" $subject.jwtSub) $subject.subjectId)) -}}
   {{- fail "native projection subjects require a canonical subjectId and its exact unqualified jwtSub" -}}
 {{- end -}}
-{{- if not (and (kindIs "string" .installationId) (regexMatch $id .installationId)
-                (kindIs "string" .profileDigest) (regexMatch `^sha256:[a-f0-9]{64}$` .profileDigest)) -}}
-  {{- fail "native projection subjects require the Iori installationId and profileDigest" -}}
-{{- end -}}
+{{- include "iori.openbaoProjectionSubjectScope" . -}}
 {{- /* Match internal/vaultprojection.PolicyName. */ -}}
 {{- $policy := printf "iori-prj-v1-%s" (printf "%s\x00%s\x00%s" .installationId .profileDigest $subject.subjectId | sha256sum) -}}
 {{- $name := printf "iori-projection-subject-%s" (sha256sum $subject.subjectId) -}}

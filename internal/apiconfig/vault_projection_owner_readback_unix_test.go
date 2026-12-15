@@ -43,6 +43,52 @@ func TestOpenBaoProjectionReadbackSelectsConfiguredRole(t *testing.T) {
 	}
 }
 
+func TestOpenBaoProjectionReadbackRequiresExplicitEmptySubjectInventory(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		change  func(*vaultProjectionOwnerConfig, *openBaoProjectionReadback)
+		wantErr bool
+	}{
+		{"closed profile", func(c *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			c.Vault.OpenBaoReadbackSubjects = []string{}
+			clear(r.Subjects)
+		}, false},
+		{"missing config inventory", func(c *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			c.Vault.OpenBaoReadbackSubjects = nil
+			clear(r.Subjects)
+		}, true},
+		{"null receipt inventory", func(c *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			c.Vault.OpenBaoReadbackSubjects = []string{}
+			r.Subjects = nil
+		}, true},
+		{"foreign receipt subjects", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) {
+			c.Vault.OpenBaoReadbackSubjects = []string{}
+		}, true},
+		{"foreign receipt digest", func(c *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			c.Vault.OpenBaoReadbackSubjects = []string{}
+			clear(r.Subjects)
+			r.ProfileDigest = "sha256:" + strings.Repeat("e", 64)
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, profile := projectionReadbackFixture("reconcile")
+			tc.change(&cfg, &profile)
+			writeProjectionReadback(t, &cfg, profile)
+			if err := cfg.loadOpenBaoReadback(); (err != nil) != tc.wantErr {
+				t.Fatalf("loading a closed projection readback returned %v", err)
+			}
+			if !tc.wantErr {
+				vault := cfg.Vault
+				if vault.SubjectEntityIDs == nil || len(vault.SubjectEntityIDs) != 0 ||
+					vault.subjectAliasIDs == nil || len(vault.subjectAliasIDs) != 0 ||
+					vault.OpenBao.MountAccessor != profile.JWTMountAccessor || vault.OpenBaoCertificateAuth.AuthMount != profile.AuthMount {
+					t.Fatal("closed receipt did not bind the roles to an explicit empty subject inventory")
+				}
+			}
+		})
+	}
+}
+
 func TestOpenBaoProjectionReadbackRejectsScopeAndSourceChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

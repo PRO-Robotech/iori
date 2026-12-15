@@ -18,6 +18,44 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+func TestClosedCatalogRequiresExplicitEmptyInventoryAndDeniesUnknownSubjects(t *testing.T) {
+	config := catalogFixtureConfig()
+	empty := Catalog{Version: 1, Subjects: []CatalogSubject{}}
+	emptyEntities := map[string]string{}
+	authority := catalogCandidateReader(func(context.Context, vaultgrant.ProjectionCandidateRequest) (*vaultgrant.ProjectionCandidate, error) {
+		t.Fatal("unenrolled subject reached the candidate authority")
+		return nil, nil
+	})
+	source, err := NewCatalogSource(config, empty, emptyEntities, authority, nil, nil)
+	if err != nil || len(source.Keys()) != 0 {
+		t.Fatalf("closed catalog did not start empty: %v", err)
+	}
+	key := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: "user:unknown"}
+	if desired, err := source.ReadDesired(t.Context(), key); !errors.Is(err, ErrProjectionUnavailable) || desired.Key != (ProjectionKey{}) {
+		t.Fatalf("closed catalog returned a policy for an unenrolled subject: %+v, %v", desired, err)
+	}
+	for _, tc := range []struct {
+		name     string
+		catalog  Catalog
+		entities map[string]string
+	}{
+		{"missing catalog subjects", Catalog{Version: 1}, emptyEntities},
+		{"missing readback subjects", empty, nil},
+		{"subject exists in readback only", empty, map[string]string{"user:unknown": "entity"}},
+		{"subject exists in catalog only", Catalog{Version: 1, Subjects: []CatalogSubject{{SubjectID: "user:unknown"}}}, emptyEntities},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if source, err := NewCatalogSource(config, tc.catalog, tc.entities, authority, nil, nil); source != nil || !errors.Is(err, ErrProjectionUnavailable) {
+				t.Fatalf("accepted a missing or different subject inventory: %v", err)
+			}
+		})
+	}
+	config.ProfileDigest = "invalid"
+	if source, err := NewCatalogSource(config, empty, emptyEntities, authority, nil, nil); source != nil || !errors.Is(err, ErrProjectionUnavailable) {
+		t.Fatalf("accepted a closed inventory without a scoped profile: %v", err)
+	}
+}
+
 func TestCatalogReconcilesNewPendingIntentThroughExactCandidateChecks(t *testing.T) {
 	const entity = "fixture-entity"
 	config := catalogFixtureConfig()

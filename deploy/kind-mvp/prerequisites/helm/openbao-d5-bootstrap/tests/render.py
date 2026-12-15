@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+import copy
 import hashlib
 import importlib.util
 import json
@@ -162,6 +163,71 @@ class ChartTest(unittest.TestCase):
                     rejected = render_chart("openbao-d5-bootstrap", "-f", str(values))
                     self.assertNotEqual(rejected.returncode, 0)
                     self.assertIn(message, rejected.stderr)
+
+    def test_closed_bootstrap_renders_and_verifies_no_tenant_metadata_capabilities(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            inputs = projection_values(temp)
+            inputs.update(closedBootstrap=True, installationId=INSTALLATION, profileDigest=PROFILE, subjects=[], groupIds=[])
+            values = temp / "values.yaml"
+            values.write_text(yaml.safe_dump({"projectionCertificateAuth": inputs}))
+            resources = self.objects(render_chart("openbao-d5-bootstrap", "-f", str(values)))
+            data = resources["ConfigMap", "openbao-iori-d5-bootstrap"]["data"]
+            expected = json.loads(data["projection-cert-auth.json"])
+            self.assertEqual({key: expected[key] for key in ("closedBootstrap", "installationId", "profileDigest", "subjects")},
+                             {"closedBootstrap": True, "installationId": INSTALLATION, "profileDigest": PROFILE, "subjects": {}})
+            self.assertNotIn("projection_subject_jwt_mount", data["iori-d5.hcl"])
+            self.assertNotIn("iori_subject_id", data["iori-d5.hcl"])
+            for workload, roles in expected["workloads"].items():
+                metadata = roles["metadata"]
+                self.assertEqual(metadata["paths"], {})
+                policy_body = data["iori-d5.hcl"].split(f'path = "sys/policies/acl/{metadata["policy"]}"', 1)[1]
+                self.assertIn(r'policy = "{\"path\":{}}"', policy_body.split('request "', 1)[0])
+                for purpose, role in roles.items():
+                    self.check_certificate_readback(workload, purpose, role)
+
+            for changed, message in (
+                ({"closedBootstrap": False}, "empty projection subjects require"),
+                ({"closedBootstrap": "true"}, "requires an explicit boolean mode"),
+                ({"subjects": [{"subjectId": SUBJECT, "jwtSub": JWT_SUB}]}, "requires empty subjects and groupIds"),
+                ({"groupIds": [ENTITY]}, "requires empty subjects and groupIds"),
+                ({"installationId": ""}, "requires the Iori installationId and profileDigest"),
+                ({"profileDigest": "profile"}, "requires the Iori installationId and profileDigest"),
+            ):
+                with self.subTest(changed=changed):
+                    values.write_text(yaml.safe_dump({"projectionCertificateAuth": inputs | changed}))
+                    rejected = render_chart("openbao-d5-bootstrap", "-f", str(values))
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertIn(message, rejected.stderr)
+
+        for changed in ({"closedBootstrap": False}, {"subjects": [SUBJECT]}, {"subjects": None},
+                        {"subjects": {SUBJECT: {"jwtSub": JWT_SUB}}}):
+            with self.subTest(changed=changed), self.assertRaises(verify.Failure):
+                verify.check_subject_inventory(expected | changed)
+        missing_subjects = {key: value for key, value in expected.items() if key != "subjects"}
+        with self.assertRaises(verify.Failure):
+            verify.check_subject_inventory(missing_subjects)
+        for purpose in ("metadata", "profileRead"):
+            broad = copy.deepcopy(expected)
+            broad["workloads"]["reconcile"][purpose]["paths"]["*"] = {"capabilities": ["read"]}
+            with self.subTest(purpose=purpose), self.assertRaises(verify.Failure):
+                verify.check_subject_inventory(broad)
+
+        mount = {"accessor": "auth_cert_fixture", "type": "cert", "local": False,
+                 "config": {"case_sensitive_alias": True, "token_type": "service"}}
+        roles = [{"entityId": str(index)} for index in range(4)]
+        with mock.patch.object(verify, "verifier_login", return_value="fixture"), \
+                mock.patch.object(verify.verify_jwt_profile, "verify_local", return_value="auth_jwt_fixture"), \
+                mock.patch.object(verify, "check_role", side_effect=roles) as checked, \
+                mock.patch.object(verify, "request", side_effect=[{"data": mount}, None]) as request:
+            profile = verify.verify_openbao(expected, None, b"fixture", "a" * 64, jwt_expected={})
+            self.assertEqual(checked.call_count, 4)
+            self.assertEqual([call.args[3:5] for call in request.call_args_list], [
+                ("GET", "/v1/sys/mounts/auth/iori-projection-cert"), ("POST", "/v1/auth/token/revoke-self"),
+            ])
+        self.assertEqual({key: profile[key] for key in ("installationId", "profileDigest", "jwtMountAccessor", "subjects")},
+                         {"installationId": INSTALLATION, "profileDigest": PROFILE,
+                          "jwtMountAccessor": "auth_jwt_fixture", "subjects": {}})
 
     def test_readback_requires_the_exact_subject_alias_and_empty_managed_policy(self):
         accessor = "auth_jwt_fixture"

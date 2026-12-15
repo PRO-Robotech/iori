@@ -70,10 +70,11 @@ type projectionAuthorityReply struct {
 
 // NewProjectionAuthorityHandler serves canonical JSON over verified TLS 1.3
 // for the pinned projector identities and installed Account and Project scopes.
+// An explicit empty Projects list starts the listener with no authorized scope.
 func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg ProjectionAuthorityHandlerConfig) (http.Handler, error) {
 	invalid := errors.New("invalid Vault projection authority listener configuration")
 	if authority == nil || !validScopeProfile(authority.profile) || cfg.Timeout <= 0 || cfg.Timeout > maxWindow ||
-		len(cfg.CallerURIs) == 0 || len(cfg.Projects) == 0 {
+		len(cfg.CallerURIs) == 0 || cfg.Projects == nil {
 		return nil, invalid
 	}
 	peers := make(map[string]struct{}, len(cfg.CallerURIs))

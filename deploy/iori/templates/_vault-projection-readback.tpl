@@ -43,7 +43,9 @@
 {{- $verifierRole := "iori-projection-install-readback" -}}
 {{- if not (and (kindIs "map" $expected) (eq (toString $expected.version) "1") (eq $expected.authMount "iori-projection-cert")
                  (eq $expected.installationId .Values.installationId) (regexMatch `^sha256:[a-f0-9]{64}$` $expected.profileDigest)
-                 (kindIs "map" $expected.subjects) $expected.subjects (kindIs "map" $expected.workloads)
+                 (kindIs "map" $expected.subjects) (kindIs "map" $expected.workloads)
+                 (or (not (hasKey $expected "closedBootstrap")) (kindIs "bool" $expected.closedBootstrap))
+                 (eq (empty $expected.subjects) ($expected.closedBootstrap | default false))
                  (eq (len $expected.workloads) 2) (eq (b64enc (get $ca.data "ca.crt")) (get $serving.data "ca.crt"))
                  (eq $expected.verifier.role $verifierRole) (eq $expected.verifier.policy $verifierRole)
                  (eq $expected.verifier.commonName $verifierRole)
@@ -205,7 +207,7 @@ def validate_profile(profile, expected, server_pin):
             and profile["serverSpkiSha256"] == server_pin and profile["installationId"] == expected["installationId"]
             and profile["profileDigest"] == expected["profileDigest"]
             and re.fullmatch(r"auth_jwt_[A-Za-z0-9_-]+", profile["jwtMountAccessor"])
-            and set(profile["subjects"]) == set(expected["subjects"])
+            and isinstance(profile["subjects"], dict) and set(profile["subjects"]) == set(expected["subjects"])
             and set(profile["workloads"]) == set(expected["workloads"]),
             "projection receipt scope differs from the installed bootstrap")
     ids = set()

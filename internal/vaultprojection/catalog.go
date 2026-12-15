@@ -48,13 +48,16 @@ type catalogEntry struct {
 }
 
 // NewCatalogSource binds a full inventory to the exact enrolled Vault entities.
+// An explicitly empty inventory marks a closed bootstrap with no identities.
 // To retire all access, an enrolled subject remains in the catalog with an
 // explicit empty candidate list until the empty ACL has been applied.
 func NewCatalogSource(config Config, catalog Catalog, entityIDs map[string]string, authority vaultgrant.ProjectionCandidateSource,
 	discovery vaultgrant.PendingProjectionSource, published vaultgrant.PublishedProjectionSource,
 	projects ...vaultgrant.ProjectProjectionSource,
 ) (*CatalogSource, error) {
-	if authority == nil || catalog.Version != 1 || len(entityIDs) == 0 || len(catalog.Subjects) != len(entityIDs) || len(projects) > 1 {
+	if authority == nil || catalog.Version != 1 || catalog.Subjects == nil || entityIDs == nil ||
+		len(catalog.Subjects) != len(entityIDs) || len(projects) > 1 ||
+		!jwsv1.ValidID(config.InstallationID) || !journalDigestPattern.MatchString(config.ProfileDigest) {
 		return nil, ErrProjectionUnavailable
 	}
 	result := &CatalogSource{authority: authority, discovery: discovery, published: published,

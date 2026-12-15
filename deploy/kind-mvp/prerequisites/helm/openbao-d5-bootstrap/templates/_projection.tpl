@@ -1,8 +1,16 @@
 {{- define "iori.openbaoProjectionProfiles" -}}
 {{- $uuid := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
-{{- if not (and (kindIs "slice" .subjects) (len .subjects) (kindIs "slice" .groupIds)
+{{- if not (and (kindIs "bool" .closedBootstrap) (kindIs "slice" .subjects) (kindIs "slice" .groupIds)
                 (kindIs "map" .certificates) (eq (len .certificates) 4)) -}}
-  {{- fail "projectionCertificateAuth requires four public certificates and exact subjects and groupIds arrays" -}}
+  {{- fail "projectionCertificateAuth requires an explicit boolean mode, four public certificates and exact subjects and groupIds arrays" -}}
+{{- end -}}
+{{- if .closedBootstrap -}}
+  {{- if or .subjects .groupIds -}}
+    {{- fail "projectionCertificateAuth.closedBootstrap requires empty subjects and groupIds" -}}
+  {{- end -}}
+  {{- include "iori.openbaoProjectionSubjectScope" . -}}
+{{- else if not .subjects -}}
+  {{- fail "empty projection subjects require projectionCertificateAuth.closedBootstrap" -}}
 {{- end -}}
 {{- $read := dict "capabilities" (list "read") -}}
 {{- $metadata := dict -}}
@@ -102,13 +110,16 @@
 {{- $verifier := dict "role" $verifierName "policy" $verifierName "commonName" $verifierName
       "certificate" $verifierCert.Cert "key" $verifierCert.Key "paths" $verifierPaths "expiration" $expiration -}}
 {{- dict "authMount" $mount "workloads" $workloads "verifier" $verifier "subjects" $native
-      "installationId" .installationId "profileDigest" .profileDigest | mustToJson -}}
+      "installationId" .installationId "profileDigest" .profileDigest "closedBootstrap" .closedBootstrap | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.openbaoProjectionPublicProfiles" -}}
 {{- $expected := dict "version" 1 "authMount" .authMount "workloads" .workloads "verifier" (omit .verifier "key" "paths" "expiration") -}}
-{{- if .subjects -}}
+{{- if or .subjects .closedBootstrap -}}
   {{- $_ := merge $expected (pick . "subjects" "installationId" "profileDigest") -}}
+{{- end -}}
+{{- if .closedBootstrap -}}
+  {{- $_ := set $expected "closedBootstrap" true -}}
 {{- end -}}
 {{- $expected | mustToJson -}}
 {{- end -}}

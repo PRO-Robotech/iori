@@ -161,6 +161,23 @@ def no_memberships(entity):
                ("group_ids", "direct_group_ids", "inherited_group_ids", "merged_entity_ids"))
 
 
+def check_subject_inventory(expected):
+    closed = expected.get("closedBootstrap", False)
+    require(type(closed) is bool, "invalid closed projection bootstrap mode")
+    if "subjects" not in expected:
+        require(not closed, "closed projection bootstrap requires an explicit subject map")
+        return
+    subjects = expected["subjects"]
+    require(isinstance(subjects, dict) and closed == (not subjects), "invalid projection bootstrap subject inventory")
+    if closed:
+        profile_paths = {path: {"capabilities": ["read"]} for path in (
+            f"sys/mounts/auth/{JWT_MOUNT}", f"auth/{JWT_MOUNT}/config", f"auth/{JWT_MOUNT}/role/kaname",
+        )}
+        for pair in expected["workloads"].values():
+            require(pair["metadata"]["paths"] == {} and pair["profileRead"]["paths"] == profile_paths,
+                    "closed projection bootstrap requires empty metadata ACLs and exact JWT profile reads")
+
+
 def check_role(read, expected, workload, purpose, accessor):
     name, policy = expected["role"], expected["policy"]
     native = read(f"auth/{MOUNT}/certs/{name}")
@@ -266,6 +283,7 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
             key = check_leaf(profile["certificate"], name)
             require(key not in keys, "projection certificate keys must be distinct")
             keys.add(key)
+    check_subject_inventory(expected)
 
     token = verifier_login(server_leaf, expected["verifier"])
     headers = {"X-Vault-Token": token, "X-Vault-No-Request-Forwarding": "true"}
@@ -287,7 +305,7 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
         native = {}
         subject_paths = {}
         entities = set()
-        if expected.get("subjects"):
+        if "subjects" in expected:
             subjects, entities = check_subjects(read, expected, jwt_accessor)
             native = {"installationId": expected["installationId"], "profileDigest": expected["profileDigest"],
                       "jwtMountAccessor": jwt_accessor, "subjects": subjects}

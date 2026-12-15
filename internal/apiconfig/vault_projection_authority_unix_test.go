@@ -66,6 +66,17 @@ func TestInstalledVaultProjectionAuthorityUsesDedicatedListener(t *testing.T) {
 			}
 		})
 	}
+	closed := profile
+	closed.Projects = []vaultgrant.RoleProject{}
+	loaded, _, err = (Config{VaultProjectionAuthority: &closed}).loadVaultProjectionAuthority(installed)
+	if err != nil || loaded.Handler.Projects == nil || len(loaded.Handler.Projects) != 0 ||
+		loaded.Listener.TLSConfig.MinVersion != tls.VersionTLS13 || loaded.Listener.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatalf("closed projection authority did not retain the private listener and explicit empty projects: %v", err)
+	}
+	closed.Projects = nil
+	if result, _, err := (Config{VaultProjectionAuthority: &closed}).loadVaultProjectionAuthority(installed); result != nil || err == nil {
+		t.Fatal("projection authority accepted an omitted project inventory")
+	}
 	optional, _, err := (Config{}).loadVaultProjectionAuthority(apiruntime.Config{})
 	if err != nil || optional != nil {
 		t.Fatal("optional projection authority enabled itself")
