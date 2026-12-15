@@ -3,10 +3,20 @@
   {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
 {{- end }}
 {{- $api := .Values.api }}
+{{- if not (kindIs "slice" $api.controllerEnrollmentSecrets) }}
+  {{- fail "api.controllerEnrollmentSecrets must be a list of enrolled Secret names" }}
+{{- end }}
+{{- $controllerEnrollmentSecrets := $api.controllerEnrollmentSecrets }}
+{{- if or (gt (len $controllerEnrollmentSecrets) 512) (ne (len $controllerEnrollmentSecrets) (len (uniq $controllerEnrollmentSecrets))) }}
+  {{- fail "api.controllerEnrollmentSecrets must contain at most 512 distinct names" }}
+{{- end }}
 {{- $portalOAuthSecret := "" }}
 {{- $portal := .Values.portal | default dict }}
 {{- if $portal.enabled }}
   {{- $portalSecret := (index $portal.materialFiles "oauth-client-secret").secretName }}
+  {{- if has $portalSecret $controllerEnrollmentSecrets }}
+    {{- fail "the portal credential Secret must be separate from controller enrollment Secrets" }}
+  {{- end }}
   {{- if has $portalSecret (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret) }}
     {{- fail "the portal credential Secret must be separate from API and migration material" }}
   {{- end }}
@@ -15,6 +25,15 @@
     {{- if or (hasKey $api.materialFiles "kaname-portal-client-id") (hasKey $api.materialBinaryFiles "kaname-portal-client-id") }}
       {{- fail "the public Kaname portal client ID is projected by the enrollment Secret" }}
     {{- end }}
+  {{- end }}
+{{- end }}
+{{- range $secret := $controllerEnrollmentSecrets }}
+  {{- if not (and (kindIs "string" $secret) (le (len $secret) 253)
+              (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $secret)) }}
+    {{- fail "api.controllerEnrollmentSecrets requires Kubernetes Secret names" }}
+  {{- end }}
+  {{- if has $secret (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret $portalOAuthSecret) }}
+    {{- fail "controller enrollment Secrets must be separate from API, portal and database materials" }}
   {{- end }}
 {{- end }}
 {{- $image := required "api.image is required" $api.image }}
@@ -149,6 +168,11 @@ spec:
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
+            {{- if $controllerEnrollmentSecrets }}
+            - name: controller-enrollment
+              mountPath: /var/run/iori/controller-enrollment
+              readOnly: true
+            {{- end }}
           ports:
             {{- range $lanes }}
             - name: {{ .name }}
@@ -196,6 +220,18 @@ spec:
                   items:
                     - {key: ca.crt, path: pg-ca.crt}
               {{- end }}
+        {{- if $controllerEnrollmentSecrets }}
+        - name: controller-enrollment
+          projected:
+            defaultMode: 288
+            sources:
+              {{- range $index, $secret := $controllerEnrollmentSecrets }}
+              - secret:
+                  name: {{ $secret | quote }}
+                  items:
+                    - {key: profile.json, path: {{ printf "%d.json" $index | quote }}}
+              {{- end }}
+        {{- end }}
         - name: migration-material
           {{- if $api.migrationCASecret }}
           projected:

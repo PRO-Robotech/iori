@@ -1,0 +1,172 @@
+{{- $profile := .Values.assignmentController -}}
+{{- if $profile.enabled -}}
+{{- $name := "iori-controller" -}}
+{{- $mount := "/var/run/iori/controller" -}}
+{{- $state := "/var/lib/iori-controller" -}}
+{{- $ops := "/var/run/iori/controller-ops" -}}
+{{- $readiness := printf "%s/targets.ready" $ops -}}
+{{- $certificateMount := "/var/run/iori/controller-credential" -}}
+{{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $profile.image)
+                 (regexMatch `^[a-f0-9]{40}$` $profile.sourceRevision)) }}
+  {{- fail "assignmentController requires a digest-pinned controller image and source revision" }}
+{{- end }}
+{{- $credential := required "assignmentController.enrollmentSecret is required" $profile.enrollmentSecret -}}
+{{- if not (and (le (len $credential) 253) (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $credential)) }}
+  {{- fail "assignmentController.enrollmentSecret must name the exact installed credential Secret" }}
+{{- end }}
+{{- if not (kindIs "map" $profile.materialFiles) }}
+  {{- fail "assignmentController.materialFiles must map names to text files" }}
+{{- end }}
+{{- $configFile := required "assignmentController.materialFiles requires config.json" (get $profile.materialFiles "config.json") -}}
+{{- $config := mustFromJson $configFile -}}
+{{- $iori := get $config "iori" | default dict -}}
+{{- $enrolled := get $iori "enrolledCredential" | default dict -}}
+{{- if not (and (eq (toString $config.version) "1") (eq $config.installationId .Values.installationId)
+                 (eq $config.stateDirectory (printf "%s/journal" $state)) (kindIs "slice" $config.environments) $config.environments
+                 (not $iori.bearerFile) (eq $enrolled.receiptFile (printf "%s/profile.json" $certificateMount))
+                 (eq $enrolled.privateKeyFile (printf "%s/private-key.pem" $certificateMount))) }}
+  {{- fail "assignmentController requires the exact installation, a protected journal, enrolled environments and the projected key profile" }}
+{{- end }}
+{{- if not (and (kindIs "slice" $profile.egressPeers) $profile.egressPeers) }}
+  {{- fail "assignmentController requires exact egress peers" }}
+{{- end }}
+{{- $egress := list -}}
+{{- range $peer := $profile.egressPeers }}
+  {{- if not (and (kindIs "map" $peer) (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` $peer.namespace)
+                   (kindIs "map" $peer.podLabels) $peer.podLabels (regexMatch `^[1-9][0-9]{0,4}$` (toString $peer.port))
+                   (le (int $peer.port) 65535)) }}
+    {{- fail "assignmentController egress peers require an exact namespace, pod labels and TCP port" }}
+  {{- end }}
+  {{- $egress = append $egress (dict
+    "to" (list (dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $peer.namespace))
+                    "podSelector" (dict "matchLabels" $peer.podLabels)))
+    "ports" (list (dict "protocol" "TCP" "port" (int $peer.port)))) }}
+{{- end }}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
+{{- $material := printf "%s-material-%s" $name ($profile.materialFiles | toJson | sha256sum | trunc 16) -}}
+{{- if eq $material $credential }}
+  {{- fail "assignment controller configuration and credential must use separate Secrets" }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $material }}
+  namespace: {{ .Release.Namespace | quote }}
+type: Opaque
+immutable: true
+data:
+  {{- range $key, $value := $profile.materialFiles }}
+    {{- if not (and (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$` $key) (kindIs "string" $value) $value) }}
+      {{- fail "assignmentController materials require simple filenames and nonempty text" }}
+    {{- end }}
+  {{ $key }}: {{ $value | b64enc | quote }}
+  {{- end }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: iori-controller-state
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: {{ required "assignmentController.storageClass is required" $profile.storageClass | quote }}
+  resources:
+    requests:
+      storage: {{ required "assignmentController.storage is required" $profile.storage | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- $egress | toYaml | nindent 4 }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {protocol: UDP, port: 53}
+        - {protocol: TCP, port: 53}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels: {{ $labels | toYaml | nindent 4 }}
+spec:
+  replicas: 1
+  strategy: {type: Recreate}
+  selector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $profile.sourceRevision | quote }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: {type: RuntimeDefault}
+      {{- with $profile.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: prepare-state
+          image: {{ $profile.image | quote }}
+          args: [prepare-state, --volume, /var/lib/iori-controller-bootstrap]
+          securityContext: &controllerSecurity
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 15m, memory: 12Mi}
+            limits: {cpu: 150m, memory: 64Mi}
+          volumeMounts:
+            - {name: state, mountPath: /var/lib/iori-controller-bootstrap}
+      containers:
+        - name: {{ $name }}
+          image: {{ $profile.image | quote }}
+          args: [reconcile, --config, {{ printf "%s/config.json" $mount | quote }}, --readiness-file, {{ $readiness | quote }}]
+          securityContext: *controllerSecurity
+          readinessProbe:
+            exec:
+              command: ["/iori-controller", readiness, --file, {{ $readiness | quote }}, --max-age, "2m"]
+            initialDelaySeconds: 1
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 1
+          resources: {{ $profile.resources | toYaml | nindent 12 }}
+          volumeMounts:
+            - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
+            - {name: credential, mountPath: {{ $certificateMount | quote }}, readOnly: true}
+            - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
+            - {name: ops, mountPath: {{ $ops | quote }}}
+      volumes:
+        - name: state
+          persistentVolumeClaim: {claimName: iori-controller-state}
+        - name: ops
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        - name: material
+          secret: {secretName: {{ $material | quote }}, defaultMode: 0440}
+        - name: credential
+          secret:
+            secretName: {{ $credential | quote }}
+            defaultMode: 0440
+            items: [{key: profile.json, path: profile.json}, {key: private-key.pem, path: private-key.pem}]
+{{- end }}

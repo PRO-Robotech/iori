@@ -1,0 +1,329 @@
+{{- if eq .Values.phase "enroll" -}}
+{{- $scope := include "iori.controllerEnrollment.scope" . | fromJson -}}
+{{- $v := .Values -}}
+{{- $name := .Release.Name -}}
+{{- $ns := .Release.Namespace -}}
+{{- $materialsName := printf "%s-material" $name -}}
+{{- if not (and (regexMatch `^[a-z0-9]([a-z0-9-]{0,51}[a-z0-9])?$` $v.seedReleaseName)
+                 (ne $v.seedReleaseName $name) (ne $v.secretName $materialsName)) -}}
+  {{- fail "controller enrollment requires a distinct seed Helm release and a dedicated destination Secret" -}}
+{{- end -}}
+{{- $destination := lookup "v1" "Secret" $ns $v.secretName -}}
+{{- if not $destination -}}
+  {{- fail "controller enrollment requires a server lookup of the existing seed Secret" -}}
+{{- end -}}
+{{- $meta := $destination.metadata | default dict -}}
+{{- $ann := $meta.annotations | default dict -}}
+{{- $status := $meta.labels | default dict -}}
+{{- $uid := $meta.uid | default "" -}}
+{{- if not (and (regexMatch `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` $uid)
+                 (ne $uid "00000000-0000-0000-0000-000000000000")
+                 ($meta.resourceVersion | default "") (not ($meta.deletionTimestamp | default ""))
+                 (eq $meta.name $v.secretName) (eq $meta.namespace $ns) (eq $destination.type "Opaque")
+                 (eq (get $ann "meta.helm.sh/release-name") $v.seedReleaseName)
+                 (eq (get $ann "meta.helm.sh/release-namespace") $ns)
+                 (eq (get $status "app.kubernetes.io/managed-by") "Helm")
+                 (eq (get $status "iori.pro-robotech.io/installation-id") $v.installationId)) -}}
+  {{- fail "controller enrollment seed must be the exact existing Helm-owned Opaque Secret with a live UID" -}}
+{{- end -}}
+{{- range $annotation, $expected := $scope -}}
+  {{- if ne (get $ann $annotation) $expected -}}
+    {{- fail (printf "controller enrollment seed has a different scope for %s" $annotation) -}}
+  {{- end -}}
+{{- end -}}
+{{- $data := $destination.data | default dict -}}
+{{- $ready := get $status "iori.pro-robotech.io/controller-credential-ready" -}}
+{{- $attempt := get $ann "iori.pro-robotech.io/controller-enrollment-attempt" -}}
+{{- $clientID := get $ann "iori.pro-robotech.io/controller-client-id" -}}
+{{- $pending := and (not $destination.immutable) (eq $ready "false") (empty $data) (empty $attempt) (empty $clientID) -}}
+{{- $completed := and $destination.immutable (eq $ready "true") (eq (len $data) 2)
+                       (get $data "profile.json") (get $data "private-key.pem")
+                       (regexMatch `^[a-z2-7]{26}$` $attempt) (regexMatch `^soc[0-9a-hjkmnp-tv-z]{17}$` $clientID) -}}
+{{- if not (or $pending $completed) -}}
+  {{- fail "controller enrollment seed is claimed or has an inconsistent readiness state" -}}
+{{- end -}}
+
+{{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $v.image)
+                 (regexMatch `^[a-f0-9]{40}$` $v.sourceRevision)) -}}
+  {{- fail "controller enrollment requires the adapter image digest and full source revision" -}}
+{{- end -}}
+{{- if not (and (regexMatch `^[!-~]{1,512}$` $v.kaname.publicAudience) (ne $v.kaname.publicAudience $v.kaname.audience)) -}}
+  {{- fail "controller enrollment requires a distinct public audience" -}}
+{{- end -}}
+{{- $inspection := $v.kaname.introspection -}}
+{{- if $pending -}}
+{{- $kanameConfig := lookup "v1" "ConfigMap" "prt-kaname" "kaname-config" -}}
+{{- $kanameMeta := $kanameConfig.metadata | default dict -}}
+{{- $kanameAnnotations := $kanameMeta.annotations | default dict -}}
+{{- $kanameLabels := $kanameMeta.labels | default dict -}}
+{{- $kanameData := $kanameConfig.data | default dict -}}
+{{- if not (and $kanameConfig (eq $kanameMeta.namespace "prt-kaname") (eq $kanameMeta.name "kaname-config")
+                 (not ($kanameMeta.deletionTimestamp | default ""))
+                 (eq (get $kanameAnnotations "meta.helm.sh/release-name") "kaname")
+                 (eq (get $kanameAnnotations "meta.helm.sh/release-namespace") "prt-kaname")
+                 (eq (get $kanameLabels "app.kubernetes.io/managed-by") "Helm")
+                 (get $kanameData "config.yaml")) -}}
+  {{- fail "controller enrollment requires the installed Helm ConfigMap prt-kaname/kaname-config" -}}
+{{- end -}}
+{{- $kanameAuth := get (fromYaml (get $kanameData "config.yaml")) "authn" -}}
+{{- if not (kindIs "map" $kanameAuth) -}}
+  {{- fail "controller enrollment requires a valid authn section in Kaname config.yaml" -}}
+{{- end -}}
+{{- $kanameTokens := get $kanameAuth "client-token" -}}
+{{- if not (and (kindIs "map" $kanameTokens) (kindIs "bool" (get $kanameTokens "enabled"))
+                 (get $kanameTokens "enabled") (kindIs "string" (get $kanameTokens "allowed-audiences"))) -}}
+  {{- fail "controller enrollment requires enabled Kaname client-token issuance with an allowed-audiences list" -}}
+{{- end -}}
+{{- $allowedAudiences := list -}}
+{{- range $audience := splitList "," (get $kanameTokens "allowed-audiences") -}}
+  {{- $allowedAudiences = append $allowedAudiences (trim $audience) -}}
+{{- end -}}
+{{- if not (has $v.kaname.audience $allowedAudiences) -}}
+  {{- fail "controller enrollment private audience is absent from Kaname client-token allowed-audiences" -}}
+{{- end -}}
+{{- if not (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $v.controller.serviceAccountName) -}}
+  {{- fail "controller enrollment requires the exact pre-existing Kaname service account name" -}}
+{{- end -}}
+{{- if not (and (regexMatch `^(user|service_account):[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` $v.kaname.delegatedSubject)
+                 (ne $v.kaname.delegatedSubject (printf "service_account:%s" $v.controller.serviceAccountId))
+                 (ne $v.kaname.delegatedSubject "service_account:svab91854890de887e6d")) -}}
+  {{- fail "controller enrollment requires a delegated Kaname principal" -}}
+{{- end -}}
+{{- if not (and (regexMatch `^spiffe://[a-z0-9._-]{1,255}/ns/prt-iori/sa/[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $inspection.clientUri)
+                 (ne $inspection.clientUri $v.controller.peerUri)) -}}
+  {{- fail "controller enrollment requires a distinct introspection SPIFFE identity" -}}
+{{- end -}}
+{{- range $pin := list $v.kaname.managementSpkiSha256 $v.kaname.issuanceSpkiSha256 $inspection.serverSpkiSha256 -}}
+  {{- if not (and (regexMatch `^[a-f0-9]{64}$` $pin) (ne $pin (repeat 64 "0"))) -}}
+    {{- fail "controller enrollment requires exact nonzero SHA-256 leaf SPKI pins for Kaname" -}}
+  {{- end -}}
+{{- end -}}
+{{- range $duration := list $v.kaname.keyTtl $v.kaname.maxTokenTtl $inspection.timeout -}}
+  {{- if not (and (kindIs "string" $duration) (regexMatch `^([0-9]+[hms])+$` $duration)) -}}
+    {{- fail "controller enrollment requires explicit TTL and timeout durations" -}}
+  {{- end -}}
+{{- end -}}
+{{- else if $v.materialFiles -}}
+  {{- fail "controller enrollment ready replay requires no delegated enrollment material" -}}
+{{- end -}}
+{{- $ip := `^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$` -}}
+{{- $kube := $v.kubernetes -}}
+{{- if not (and (regexMatch $ip $kube.apiServerIP)
+                 (or (empty $kube.tokenAudience) (regexMatch `^[!-~]{1,512}$` $kube.tokenAudience))) -}}
+  {{- fail "controller enrollment requires a literal IPv4 API Service address and an optional exact API token audience" -}}
+{{- end -}}
+{{- if and $kube.apiServerNodeIP (not (and (regexMatch $ip $kube.apiServerNodeIP)
+                (regexMatch `^[1-9][0-9]{0,4}$` (toString $kube.apiServerNodePort)) (le (int $kube.apiServerNodePort) 65535))) -}}
+  {{- fail "controller enrollment requires a literal API node IPv4 address and valid port for Service DNAT" -}}
+{{- end -}}
+
+{{- $mount := "/var/run/iori/controller-enrollment" -}}
+{{- $kubeMount := "/var/run/iori/kubernetes" -}}
+{{- $files := dict "management-ca.pem" "-----BEGIN CERTIFICATE-----" "issuance-ca.pem" "-----BEGIN CERTIFICATE-----"
+                  "introspection-ca.pem" "-----BEGIN CERTIFICATE-----" "introspection.crt" "-----BEGIN CERTIFICATE-----"
+                  "introspection.key" "-----BEGIN " "delegated.jwt" "" -}}
+{{- $keys := list -}}
+{{- if $pending -}}
+{{- if not (and (kindIs "slice" $v.kaname.tokenKeys) (gt (len $v.kaname.tokenKeys) 0)) -}}
+  {{- fail "controller enrollment requires pinned Kaname access-token keys" -}}
+{{- end -}}
+{{- $ids := dict -}}
+{{- range $i, $key := $v.kaname.tokenKeys -}}
+  {{- if not (and (kindIs "map" $key) (eq (len $key) 2) (regexMatch `^[A-Za-z0-9._:-]+$` ($key.id | default ""))
+                   (has $key.algorithm (list "ES256" "RS256" "EdDSA")) (not (hasKey $ids $key.id))) -}}
+    {{- fail "controller enrollment requires unique token keys with exact id and algorithm" -}}
+  {{- end -}}
+  {{- $_ := set $ids $key.id true -}}
+  {{- $file := printf "token-key-%d.pem" $i -}}
+  {{- $_ := set $files $file "-----BEGIN PUBLIC KEY-----" -}}
+  {{- $keys = append $keys (dict "id" $key.id "algorithm" $key.algorithm "pemFile" (printf "%s/%s" $mount $file)) -}}
+{{- end -}}
+{{- if not (and (kindIs "map" $v.materialFiles) (eq (len $files) (len $v.materialFiles))) -}}
+  {{- fail "controller enrollment requires exactly the dedicated delegated bearer, TLS material and token keys" -}}
+{{- end -}}
+{{- range $file, $prefix := $files -}}
+  {{- $content := get $v.materialFiles $file -}}
+  {{- if not (and (kindIs "string" $content) (not (empty $content)) (hasPrefix $prefix $content)) -}}
+    {{- fail (printf "controller enrollment requires material file %s" $file) -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (regexMatch `^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$` (trim (get $v.materialFiles "delegated.jwt"))) -}}
+  {{- fail "controller enrollment requires a compact delegated bearer" -}}
+{{- end -}}
+{{- end -}}
+{{- $inspectTLS := dict "certificateFile" (printf "%s/introspection.crt" $mount) "keyFile" (printf "%s/introspection.key" $mount)
+                        "caFile" (printf "%s/introspection-ca.pem" $mount) -}}
+{{- $introspection := dict "url" "https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect"
+                            "iamAddress" "kaname-internal.prt-kaname.svc.cluster.local:9091"
+                            "clientUri" $inspection.clientUri "serverSpkiSha256" $inspection.serverSpkiSha256
+                            "timeout" $inspection.timeout "tls" $inspectTLS -}}
+{{- $management := dict "origin" "https://kaname.prt-kaname.svc.cluster.local:9098"
+                        "caFile" (printf "%s/management-ca.pem" $mount) "spkiSha256" $v.kaname.managementSpkiSha256 -}}
+{{- $issuance := dict "origin" $v.kaname.issuer "caFile" (printf "%s/issuance-ca.pem" $mount) "spkiSha256" $v.kaname.issuanceSpkiSha256 -}}
+{{- $destinationConfig := dict "origin" (printf "https://%s" $kube.apiServerIP) "caFile" (printf "%s/ca.crt" $kubeMount)
+                                "tokenFile" (printf "%s/token" $kubeMount) "namespace" $ns "secret" $v.secretName "secretUid" $uid -}}
+{{- $config := dict "version" 1 "installationId" $v.installationId "accountId" $v.controller.accountId
+    "serviceAccountId" $v.controller.serviceAccountId "serviceAccountName" $v.controller.serviceAccountName
+    "keyName" $v.controller.keyName "controllerPeerUri" $v.controller.peerUri
+    "audience" $v.kaname.audience "publicAudience" $v.kaname.publicAudience
+    "delegatedSubject" $v.kaname.delegatedSubject "delegatedBearerFile" (printf "%s/delegated.jwt" $mount)
+    "keyTtl" $v.kaname.keyTtl "maxTokenTtl" $v.kaname.maxTokenTtl "tokenKeys" $keys
+    "management" $management "issuance" $issuance "introspection" $introspection "kubernetes" $destinationConfig -}}
+{{- $labels := dict "app.kubernetes.io/name" "iori-controller-enrollment" "app.kubernetes.io/instance" $name -}}
+{{- $selector := merge (dict "batch.kubernetes.io/job-name" $name) $labels -}}
+{{- if $pending }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $materialsName | quote }}
+  namespace: {{ $ns | quote }}
+type: Opaque
+immutable: true
+data:
+  {{- range $file := keys $files | sortAlpha }}
+  {{ $file | quote }}: {{ get $v.materialFiles $file | b64enc | quote }}
+  {{- end }}
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+immutable: true
+data:
+  config.json: {{ $config | mustToJson | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ $v.secretName | quote }}]
+    verbs: {{ if $pending }}[get, update]{{ else }}[get]{{ end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name | quote }}
+    namespace: {{ $ns | quote }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+spec:
+  podSelector:
+    matchLabels: {{ $selector | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- if $pending }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-kaname}
+          podSelector:
+            matchLabels: {app: kaname}
+      ports:
+        - {port: 9091, protocol: TCP}
+        - {port: 9096, protocol: TCP}
+        - {port: 9097, protocol: TCP}
+        - {port: 9098, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports:
+        - {port: 53, protocol: UDP}
+        - {port: 53, protocol: TCP}
+    {{- end }}
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $kube.apiServerIP | quote }}}}]
+      ports: [{port: 443, protocol: TCP}]
+    {{- if $kube.apiServerNodeIP }}
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $kube.apiServerNodeIP | quote }}}}]
+      ports: [{port: {{ int $kube.apiServerNodePort }}, protocol: TCP}]
+    {{- end }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $ns | quote }}
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 90
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $v.sourceRevision | quote }}
+    spec:
+      restartPolicy: Never
+      enableServiceLinks: false
+      automountServiceAccountToken: false
+      serviceAccountName: {{ $name | quote }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      {{- with $v.imagePullSecrets }}
+      imagePullSecrets: {{ toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: enroll
+          image: {{ $v.image | quote }}
+          args: [controller-enroll, --config, {{ printf "%s/config.json" $mount | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 300m, memory: 96Mi}
+          volumeMounts:
+            - {name: enrollment, mountPath: {{ $mount | quote }}, readOnly: true}
+            - {name: kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
+      volumes:
+        - name: enrollment
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap: {name: {{ $name | quote }}}
+              {{- if $pending }}
+              - secret: {name: {{ $materialsName | quote }}}
+              {{- end }}
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+                  {{- with $kube.tokenAudience }}
+                  audience: {{ . | quote }}
+                  {{- end }}
+{{- end }}

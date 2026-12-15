@@ -1,0 +1,38 @@
+{{- if ne .Release.Namespace "prt-openbao" -}}
+{{- fail "openbao-d5-bootstrap must be installed in prt-openbao" -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-iori-d5-bootstrap
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  iori-d5.hcl: |
+    initialize "iori_d5" {
+      request "d5_kv_mount" {
+        operation = "update"
+        path = "sys/mounts/iori-d5-kv"
+        data = {
+          type = "kv"
+          description = "Iori database order bindings"
+          options = {
+            version = "2"
+          }
+        }
+      }
+
+      request "d5_cert_mount" {
+        operation = "update"
+        path = "sys/auth/iori-d5-cert"
+        data = {
+          type = "cert"
+          description = "Iori database binding certificate identities"
+          config = {
+            token_type = "service"
+            default_lease_ttl = "30s"
+            max_lease_ttl = "30s"
+          }
+        }
+      }
+    }

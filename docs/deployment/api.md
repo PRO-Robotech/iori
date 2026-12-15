@@ -15,6 +15,12 @@
 | `runtime` | Точный issuer Kaname, разные аудитории публичного и приватного API, профили контроллеров, ключи регистрации и подписанного барьера. `runtime.kanameAuthorities` закрепляет дескриптор и mTLS-профиль регистрации. |
 | `platform` | Для каждой зависимости закрепите endpoint, доверенный CA и разрешённую идентичность. Нужны владельцы WAL, OCI, маршрута, привязок БД, размещения, свидетельств исполнения и подтверждения профиля Vault. Для `protected-oauth` закрепите выделенную аудиторию того же issuer Kaname, параметры Vault и ключи доказательств. |
 
+### Удостоверения контроллеров
+
+Для первого запуска площадки без зарегистрированных контроллеров укажите `runtime.emptyControllerCatalog: true`. В `runtime.privateKaname` оставьте только отдельную аудиторию. Настройки приватного mTLS-слушателя сохраняются, а его запросы получают отказ до обращения к Kaname. Публичный контур продолжает штатную проверку Kaname и WAL. Слоты наблюдения и профили контроллеров задаются после действительной регистрации.
+
+Для предварительно зарегистрированных ключей передайте имена Secrets в `api.controllerEnrollmentSecrets` и перечислите их проекции по порядку в `runtime.controllerEnrollmentFiles`. Первый путь — `/var/run/iori/controller-enrollment/0.json`. API монтирует только `profile.json` и сверяет установку, issuer Kaname, приватную аудиторию, ServiceAccount и SPIFFE URI. Один профиль задаёт одновременно разрешённый OAuth client ID и соответствие TLS-пира служебной учётке. Срок действия проверяется при допуске контроллера, а публичный контур может стартовать и с истёкшей регистрацией. Для этого способа опустите `runtime.controllerProfilesFile` и `runtime.privateKaname.serviceAccountClients`. Закрытый ключ из Secret монтируется только в контроллер.
+
 ### Пин нативных RPC Kaname
 
 Доставьте `kaname-api.pb` в формате protobuf `FileDescriptorSet` с зависимостями из точной ревизии сборки владельца Kaname. Сверьте исходный SHA и SHA-256 дескриптора по доверенной записи выпуска Kaname. Укажите их в `runtime.kanameAuthorities` как `sourceRevision` (40 символов) и `descriptorSha256` (64 символа). `descriptorFile` указывает на `/var/run/iori/api/kaname-api.pb`. Для регистрации нужен унарный `kaname.cloud.iam.v1.InternalIAMService.CheckRegistration`.

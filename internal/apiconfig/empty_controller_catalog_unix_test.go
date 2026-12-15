@@ -1,0 +1,59 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestLoadEmptyControllerCatalog(t *testing.T) {
+	cfg, err := Load(writeInstalledFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Runtime.EmptyControllerCatalog = true
+	cfg.Runtime.ControllerProfilesFile = ""
+	cfg.Runtime.PrivateKaname = KanameAdmission{Audience: "controller"}
+
+	loaded, err := cfg.LoadRuntime()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.EmptyControllerCatalog || loaded.Controllers != nil || loaded.PrivateKaname.TLSConfig != nil ||
+		loaded.PrivateKaname.Issuer != loaded.PublicKaname.Issuer || loaded.PrivateKaname.Audience != "controller" {
+		t.Fatal("empty controller catalog retained controller credentials or lost its audience")
+	}
+	if loaded.PublicKaname.TLSConfig == nil || len(loaded.Listeners.PrivateCertificate.Certificate) == 0 ||
+		loaded.Listeners.ControllerRoots == nil || loaded.Registration.Proofs == nil {
+		t.Fatal("empty controller catalog lost its mTLS listener, public admission, or registration proofs")
+	}
+
+	for _, test := range []struct {
+		name   string
+		change func(*Config)
+		want   string
+	}{
+		{"explicit state required", func(c *Config) { c.Runtime.EmptyControllerCatalog = false }, "requires installed controller service account clients"},
+		{"profile file", func(c *Config) { c.Runtime.ControllerProfilesFile = "/unexpected" }, "runtime.emptyControllerCatalog"},
+		{"enrollment files", func(c *Config) { c.Runtime.ControllerEnrollmentFiles = []string{} }, "runtime.emptyControllerCatalog"},
+		{"client mappings", func(c *Config) { c.Runtime.PrivateKaname.ServiceAccountClients = map[string]string{"a": "b"} }, "runtime.emptyControllerCatalog"},
+		{"TLS identity", func(c *Config) { c.Runtime.PrivateKaname.TLS.KeyFile = "/unexpected" }, "runtime.emptyControllerCatalog"},
+		{"private endpoint", func(c *Config) { c.Runtime.PrivateKaname.IAMAddress = "kaname.test:9443" }, "runtime.emptyControllerCatalog"},
+		{"revocation", func(c *Config) { c.Runtime.PrivateKaname.SessionRevocation = &KanameSessionRevocation{} }, "runtime.emptyControllerCatalog"},
+		{"scoped observation", func(c *Config) { c.Runtime.ScopedObservation = &scopedObservationAPIConfig{} }, "runtime.emptyControllerCatalog"},
+		{"shared audience", func(c *Config) { c.Runtime.PrivateKaname.Audience = c.Runtime.PublicKaname.Audience }, "distinct public and controller admissions"},
+		{"listener client roots", func(c *Config) { c.Private.ClientCAFile = "" }, "client trust"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := cfg
+			test.change(&invalid)
+			if _, err := invalid.LoadRuntime(); err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("loadRuntime = %v, want %q", err, test.want)
+			}
+		})
+	}
+}

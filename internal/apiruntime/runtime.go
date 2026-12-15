@@ -6,6 +6,7 @@ package apiruntime
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"net/http"
@@ -99,6 +100,7 @@ type Config struct {
 	Database                 *pgxpool.Config
 	PublicKaname             access.KanameConfig
 	PrivateKaname            access.KanameConfig
+	EmptyControllerCatalog   bool
 	Controllers              apigrpc.ControllerProfileReader
 	Registration             RegistrationPolicy
 	AssignmentProof          *fenceproof.Verifier
@@ -176,11 +178,11 @@ type Authorities struct {
 }
 
 type Runtime struct {
-	server *apiserver.Server
-	pools  *runtimePools
-	public *access.Kaname
-	worker *access.Kaname
-	vault  *access.DirectKaname
+	server  *apiserver.Server
+	pools   *runtimePools
+	public  *access.Kaname
+	private controllerAdmission
+	vault   *access.DirectKaname
 }
 
 // New validates and assembles the dependency graph before binding any port.
@@ -191,9 +193,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	}
 	// A token presented on one listener cannot also be issued for the other.
 	cfg.PublicKaname.ExcludedAudience = cfg.PrivateKaname.Audience
-	cfg.PrivateKaname.ExcludedAudience = cfg.PublicKaname.Audience
 	cfg.PublicKaname.VaultExchange = authorities.Vault.Exchange
-	cfg.PrivateKaname.VaultExchange = nil
 	public, err := access.NewKaname(cfg.PublicKaname)
 	if err != nil {
 		return nil, errors.New("could not configure public Kaname admission")
@@ -210,21 +210,15 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		}
 		authorities.Routes, authorities.Bindings = routes, databases
 	}
-	worker, err := access.NewKaname(cfg.PrivateKaname)
+	private, err := openControllerAdmission(cfg, public.Audience())
 	if err != nil {
-		return nil, errors.New("could not configure controller Kaname admission")
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
-			_ = worker.Close()
+			_ = private.close()
 		}
 	}()
-	controller, err := apigrpc.NewBoundControllerVerifier(worker, cfg.Controllers, apigrpc.ControllerAudiences{
-		Public: public.Audience(), Private: worker.Audience(),
-	})
-	if err != nil {
-		return nil, fmt.Errorf("configure controller admission: %w", err)
-	}
 
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -322,7 +316,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		return nil, errors.New("could not configure private gRPC metrics")
 	}
 	host, err := apiserver.New(cfg.Listeners, apiserver.Dependencies{
-		Service: svc, PublicAuthority: public, PrivateAuthority: worker, ControllerVerifier: controller,
+		Service: svc, PublicAuthority: public, PrivateAuthority: private.authority, ControllerVerifier: private.verifier,
 		VaultCredentials: vaultCredentials, ScopedObservationSlots: cfg.ScopedObservationSlots, ScopedObservationGuards: cfg.ScopedObservationGuards,
 		ProjectionMetadataSlots: cfg.ProjectionMetadataSlots,
 		CheckReadiness:          probeStore.CheckReadiness,
@@ -331,18 +325,68 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{server: host, pools: pools, public: public, worker: worker, vault: vaultAuthority}, nil
+	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority}, nil
 }
 
 func (r *Runtime) Run(ctx context.Context) error { return r.server.Run(ctx) }
 
 func (r *Runtime) Close() error {
 	r.pools.close()
-	err := errors.Join(r.public.Close(), r.worker.Close())
+	err := errors.Join(r.public.Close(), r.private.close())
 	if r.vault != nil {
 		err = errors.Join(err, r.vault.Close())
 	}
 	return err
+}
+
+type controllerAdmission struct {
+	authority access.Authority
+	verifier  apigrpc.ControllerVerifier
+	kaname    *access.Kaname
+}
+
+func (a controllerAdmission) close() error {
+	if a.kaname == nil {
+		return nil
+	}
+	return a.kaname.Close()
+}
+
+func openControllerAdmission(cfg Config, publicAudience string) (controllerAdmission, error) {
+	if cfg.EmptyControllerCatalog {
+		closed := closedControllerAdmission{}
+		return controllerAdmission{authority: closed, verifier: closed}, nil
+	}
+	cfg.PrivateKaname.ExcludedAudience = publicAudience
+	cfg.PrivateKaname.VaultExchange = nil
+	kaname, err := access.NewKaname(cfg.PrivateKaname)
+	if err != nil {
+		return controllerAdmission{}, errors.New("could not configure controller Kaname admission")
+	}
+	verifier, err := apigrpc.NewBoundControllerVerifier(kaname, cfg.Controllers, apigrpc.ControllerAudiences{
+		Public: publicAudience, Private: kaname.Audience(),
+	})
+	if err != nil {
+		_ = kaname.Close()
+		return controllerAdmission{}, fmt.Errorf("configure controller admission: %w", err)
+	}
+	return controllerAdmission{authority: kaname, verifier: verifier, kaname: kaname}, nil
+}
+
+// closedControllerAdmission rejects every private request until an installed
+// controller catalog and independent admission credentials are configured.
+type closedControllerAdmission struct{}
+
+func (closedControllerAdmission) Authenticate(context.Context, string) (access.Actor, error) {
+	return access.Actor{}, access.ErrUnauthenticated
+}
+
+func (closedControllerAdmission) Check(context.Context, access.Actor, string, string) (bool, error) {
+	return false, access.ErrUnauthenticated
+}
+
+func (closedControllerAdmission) VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error) {
+	return access.Actor{}, access.ErrUnauthenticated
 }
 
 func validate(cfg Config, authorities Authorities) error {
@@ -357,7 +401,11 @@ func validate(cfg Config, authorities Authorities) error {
 		cfg.PublicKaname.Audience == "" || cfg.PrivateKaname.Audience == "" ||
 		cfg.PublicKaname.Audience == cfg.PrivateKaname.Audience:
 		return errors.New("API requires one Kaname issuer and distinct public and controller audiences")
-	case cfg.PrivateKaname.PortalClientID != "" || len(cfg.PrivateKaname.ServiceAccountClients) == 0 || !configuredAuthority(cfg.Controllers):
+	case cfg.EmptyControllerCatalog && (cfg.Controllers != nil || len(cfg.ScopedObservationSlots) != 0 ||
+		len(cfg.ScopedObservationGuards) != 0 || len(cfg.ProjectionMetadataSlots) != 0 || !emptyPrivateKaname(cfg.PrivateKaname)):
+		return errors.New("an empty controller catalog requires only the private issuer and audience with no controller profiles or scoped observation")
+	case !cfg.EmptyControllerCatalog && (cfg.PrivateKaname.PortalClientID != "" ||
+		len(cfg.PrivateKaname.ServiceAccountClients) == 0 || !configuredAuthority(cfg.Controllers)):
 		return errors.New("API requires installed service accounts and profiles for controller admission")
 	case cfg.Preconditions == nil || cfg.Cursors == nil || cfg.VaultKeys == nil:
 		return errors.New("API requires dedicated precondition, cursor and Vault keyrings")
@@ -392,6 +440,11 @@ func validate(cfg Config, authorities Authorities) error {
 		return errors.New("API requires placement and effect evidence authorities")
 	}
 	return checkVaultConfig(cfg, authorities.Vault, hasNativeRegistration)
+}
+
+func emptyPrivateKaname(cfg access.KanameConfig) bool {
+	cfg.Issuer, cfg.Audience = "", ""
+	return reflect.ValueOf(cfg).IsZero()
 }
 
 // An interface can contain a typed nil without providing an authority.

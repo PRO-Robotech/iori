@@ -118,6 +118,21 @@ Job запускает режим `iori-adapter openbao-binding-enrollment --con
 
 `drain` закрывает выдачу для поколения и возвращает время окончания последнего подтверждения. После подтверждённой WAL остановки установочный процесс перед завершением `retire` выдерживает полное окно действия подписанных подтверждений по монотонным часам. Успешный `retire` разрешает удаление нативной привязки. Для нового поколения используйте новые имена роли и ACL.
 
+## Контроллер назначений
+
+Релиз запускает `iori-controller reconcile` с отдельным ключом OAuth и mTLS. Укажите в `assignmentController` закреплённый образ, его исходный Git SHA, имя Secret успешной регистрации Kaname и точные направления исходящего трафика. Каждое направление задаёт `namespace`, `podLabels` и TCP `port` для приватного API Iori, issuer Kaname или владельца исполнения. Для входа в API включите селектор контроллера в `api.peers.private`.
+
+Передайте конфигурацию и файлы доверия через `assignmentController.materialFiles`. Укажите подтверждённые `environments` с профилями владельцев, `stateDirectory` со значением `/var/lib/iori-controller/journal` и два пути `iori.enrolledCredential.receiptFile` и `iori.enrolledCredential.privateKeyFile` в `/var/run/iori/controller-credential`. Поля `issuance` с `origin`, `caFile` и `spkiSha256`, `tokenKeys` и `maxTokenTtl` закрепляют выпуск короткоживущих удостоверений. При первом запуске нативная init-команда готовит закрытый каталог журнала в PVC. При повторном запуске используется накопленное состояние. В существующем PVC изменения владельца или разрешений каталога требуют разбирательства до возобновления контроллера.
+
+```bash
+helm install iori-controller deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
+  -f "$IORI_CONTROLLER_VALUES" \
+  --set postgresql.enabled=false,walAdmission.enabled=false,assignmentController.enabled=true \
+  --set-string walAdmission.profile=kind-single-node
+```
+
+Для допуска профиля проверьте вызов приватного API с выпущенным токеном, обновление токена при продолжении работы и восстановление обработки назначения с того же PVC. [Регистрация с помощью Helm](../kind-mvp/prerequisites/helm/kaname-controller-enrollment/README.md)
+
 ## Один релиз для компонентов Iori
 
 Опишите выбранные роли в JSON в виде объекта «роль рендерера → список аргументов». Образы берутся из проверенного паспорта выпуска, параметры площадки задаются отдельно. Ниже пример для API и портала в Kind. Добавьте `controller` и адаптеры с конфигурациями вашей установки по [порядку установки платформы](../../docs/deployment/platform.md). Имя и namespace используемых Secret, PVC, RBAC и сетевых пиров должны совпадать с подготовленными ресурсами.

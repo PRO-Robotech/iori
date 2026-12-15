@@ -1,0 +1,6 @@
+apiVersion: v2
+name: openbao-d5-bootstrap
+description: Initialize empty OpenBao mounts for Iori database references on Kind
+type: application
+version: 0.1.0
+appVersion: "2.7.3"

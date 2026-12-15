@@ -36,11 +36,12 @@ type assignmentControllerConfig struct {
 }
 
 type assignmentControllerIori struct {
-	ControllerID    string    `json:"controllerId"`
-	AccountID       string    `json:"accountId"`
-	PrivateAudience string    `json:"privateAudience"`
-	BearerFile      string    `json:"bearerFile"`
-	Connection      ReadOwner `json:"connection"`
+	ControllerID       string                          `json:"controllerId"`
+	AccountID          string                          `json:"accountId"`
+	PrivateAudience    string                          `json:"privateAudience"`
+	BearerFile         string                          `json:"bearerFile,omitempty"`
+	EnrolledCredential *assignmentControllerCredential `json:"enrolledCredential,omitempty"`
+	Connection         ReadOwner                       `json:"connection"`
 }
 
 type assignmentControllerEnvironment struct {
@@ -121,7 +122,7 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 	}
 	budget := cfg.Timeout.Value()
 	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||
-		!validMaterialPath(cfg.StateDirectory) || !validMaterialPath(cfg.Iori.BearerFile) ||
+		!validMaterialPath(cfg.StateDirectory) ||
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
 		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
 	}
@@ -137,29 +138,37 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 	if err != nil {
 		return nil, 0, nil, err
 	}
+	credential, closeCredential, err := cfg.Iori.openCredential(cfg.InstallationID, pin.ClientURI)
+	if err != nil {
+		return nil, 0, nil, err
+	}
 	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
 	if err != nil {
+		closeCredential()
 		return nil, 0, nil, err
 	}
 	transport := controllerclient.Config{Origin: trust.Origin, PeerURI: trust.PeerURI,
 		RootCAs: trust.RootCAs, ClientCertificate: trust.ClientCertificate, Timeout: budget,
-		Credential: effectTokenFile(cfg.Iori.BearerFile, false), ControllerID: cfg.Iori.ControllerID,
+		Credential: credential, ControllerID: cfg.Iori.ControllerID,
 		AccountID: cfg.Iori.AccountID, PrivateAudience: cfg.Iori.PrivateAudience}
 	reader, err := controllerclient.OpenReader(transport)
 	if err != nil {
 		_ = journal.Close()
+		closeCredential()
 		return nil, 0, nil, err
 	}
 	reporter, err := controllerclient.OpenReporter(transport)
 	if err != nil {
 		_ = reader.Close()
 		_ = journal.Close()
+		closeCredential()
 		return nil, 0, nil, err
 	}
 	closeAll := func() {
 		_ = reporter.Close()
 		_ = reader.Close()
 		_ = journal.Close()
+		closeCredential()
 	}
 	for i := range enrollments {
 		if enrollments[i].RoutedStatus != nil || len(enrollments[i].OrdinaryStatus) > 0 || slices.ContainsFunc(enrollments[i].Owners, func(owner assignmentcontroller.Owner) bool {

@@ -24,7 +24,10 @@ helm install cnpg "$cache/cloudnative-pg-0.30.0.tgz" -n prt-cnpg --create-namesp
 
 helm install openbao-materials "$prereq/helm/provider-materials" -n prt-openbao --create-namespace --wait --set profile=openbao
 helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" -n prt-openbao --create-namespace --wait --set phase=prepare --set-file kanameCaPem="$KANAME_CA"
-helm install openbao "$cache/openbao-0.30.8.tgz" -n prt-openbao --create-namespace --wait -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml"
+helm install openbao-d5-bootstrap "$prereq/helm/openbao-d5-bootstrap" -n prt-openbao --create-namespace --wait
+helm install openbao "$cache/openbao-0.30.8.tgz" -n prt-openbao --create-namespace --wait \
+  -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" \
+  -f "$prereq/helm/openbao-d5-bootstrap/openbao-values.yaml"
 
 helm install zot-materials "$prereq/helm/provider-materials" -n prt-zot --create-namespace --wait --set profile=zot
 helm install zot "$cache/zot-0.1.124.tgz" -n prt-zot --create-namespace --wait -f "$prereq/zot.yaml"
@@ -45,7 +48,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 После инфраструктуры установите закрытый `WALAdmission` и PostgreSQL Iori, затем Kaname с собственной базой CNPG. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
 
-В `kaname.authn.clientToken.allowedAudiences` включите точное значение, которое принимает JWT-роль OpenBao. Для этого профиля это `https://openbao.prt-openbao.svc.cluster.local:8200`. Сохраните аудитории остальных разрешённых сервисов.
+Для `KANAME_CLIENT_TOKEN_AUDIENCES` укажите разделённые запятыми аудитории Zot, нативного issuer Kaname, публичного и приватного API Iori и OpenBao. В Kind OpenBao принимает `https://openbao.prt-openbao.svc.cluster.local:8200`, а приватный API использует `https://iori-api-private.prt-iori.svc.cluster.local:9443`. Срок нативного клиентского токена в этом профиле — 15 минут. Сохраните аудитории остальных разрешённых сервисов площадки.
 
 В проверенном пакете Iori укажите `KANAME_CATALOG` и `KANAME_INSTALLATION` на `contracts/kaname-catalog.iam.yaml` и `contracts/kaname-installation.iam.yaml`. При установке из исходного Git-дерева той же ревизии их пути — `deploy/kaname/iori.iam.yaml` и `deploy/kaname/iori-installation.iam.yaml`.
 
@@ -68,6 +71,8 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
 helm install kaname "$prereq/helm/kaname-installation-0.1.1.tgz" \
   -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
   -f "$KANAME_VALUES" -f "$KANAME_LOGIN_EDGE_VALUES" \
+  --set-literal "kaname.authn.clientToken.allowedAudiences=$KANAME_CLIENT_TOKEN_AUDIENCES" \
+  --set-string kaname.authn.clientToken.tokenTtl=15m \
   --set-string "kaname.env.KANAME_INTERACTIVE_CLIENT_AUDIENCE=$IORI_PUBLIC_OAUTH_AUDIENCE" \
   --set-file "publication.manifests.iori\.iam\.yaml=$KANAME_CATALOG" \
   --set-file "publication.manifests.iori-installation\.iam\.yaml=$KANAME_INSTALLATION"
@@ -106,6 +111,10 @@ helm install iori-wal-genesis "$prereq/../../iori" -n prt-iori --create-namespac
 Установите Iori в `prt-iori` по его чарту. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 
 Для входа из CLI включите `portal.enabled` в основном релизе. Для Kind используйте `IORI_PUBLIC_OAUTH_AUDIENCE=https://iori-api.prt-iori.svc.cluster.local`. Материалы регистрации передаются через именованный Secret предыдущего Helm-релиза. Порядок выпуска краткоживущих листов, точные аудитории и настройки проекции описаны в инструкции компонента. [Регистрация OAuth-клиента портала](helm/kaname-portal-enrollment/README.md)
+
+Для контроллера подготовьте точную служебную учётку Kaname нужного аккаунта, делегированное удостоверение выпуска и отдельный mTLS-профиль проверки. После штатной публикации Kaname выполните установки `iori-controller-seed` и `iori-controller-enrollment`. Helm закрепит UID начального Secret и запустит выпуск ключа. Укажите API публичную проекцию этого Secret. На площадке, где ещё нет зарегистрированных контроллеров, первый запуск API использует явный `runtime.emptyControllerCatalog: true` с закрытым приватным допуском. После подготовки владельцев исполнения и настоящего профиля окружения установите контроллер с постоянным журналом. [Регистрация контроллера](helm/kaname-controller-enrollment/README.md) · [Профиль Helm контроллера](../../iori/README.md#контроллер-назначений)
+
+Первый запуск OpenBao объявляет отдельные пустые mount для KV v2 и certificate auth. Провижионер привязывает к ним роли и точные пути после принятия действительного заказа. [Начальные mount D5](helm/openbao-d5-bootstrap/README.md)
 
 ## Текущий Kind с действующими провайдерами
 

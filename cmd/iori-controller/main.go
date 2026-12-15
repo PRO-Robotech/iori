@@ -20,7 +20,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 )
 
-const usage = "usage: iori-controller [reconcile|admission] --config PATH"
+const usage = "usage: iori-controller [reconcile] --config PATH [--readiness-file PATH]\n" +
+	"       iori-controller admission --config PATH\n" +
+	"       iori-controller prepare-state --volume PATH\n" +
+	"       iori-controller readiness --file PATH [--max-age DURATION]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -30,11 +33,15 @@ func main() {
 }
 
 func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	start := reconcile
+	admission := false
 	if len(args) > 0 {
 		switch args[0] {
+		case "prepare-state":
+			return prepareState(args[1:], stdout, stderr)
+		case "readiness":
+			return probeReadiness(args[1:], stdout, stderr)
 		case "admission":
-			start = serveAdmission
+			admission = true
 			args = args[1:]
 		case "reconcile":
 			args = args[1:]
@@ -43,14 +50,43 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	flags := flag.NewFlagSet("iori-controller", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected configuration for this mode")
+	var readinessPath string
+	if !admission {
+		flags.StringVar(&readinessPath, "readiness-file", "", "write the last successful assignment discovery to this file")
+	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, usage)
 		return 0
-	} else if err != nil || *path == "" || flags.NArg() != 0 {
+	} else if err != nil || *path == "" || flags.NArg() != 0 || (readinessPath != "" && !validReadinessPath(readinessPath)) {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
-	if err := start(ctx, *path); err != nil {
+	var err error
+	if admission {
+		err = serveAdmission(ctx, *path)
+	} else {
+		err = reconcile(ctx, *path, readinessPath)
+	}
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func prepareState(args []string, stdout, stderr io.Writer) int {
+	const stateUsage = "usage: iori-controller prepare-state --volume PATH"
+	flags := flag.NewFlagSet("iori-controller prepare-state", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	volume := flags.String("volume", "", "path to the installed persistent journal volume")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, stateUsage)
+		return 0
+	} else if err != nil || *volume == "" || flags.NArg() != 0 {
+		fmt.Fprintln(stderr, stateUsage)
+		return 2
+	}
+	if err := assignmentcontroller.PrepareJournalVolume(*volume); err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
@@ -65,22 +101,44 @@ func serveAdmission(ctx context.Context, path string) error {
 	return apiserver.ServeOwner(ctx, server, "launcher admission")
 }
 
-func reconcile(ctx context.Context, path string) error {
+func reconcile(ctx context.Context, path, readinessPath string) error {
+	if readinessPath != "" {
+		if err := clearDiscoveryReadiness(readinessPath); err != nil {
+			return err
+		}
+		defer func() { _ = clearDiscoveryReadiness(readinessPath) }()
+	}
 	controller, interval, closeAll, err := apiconfig.OpenAssignmentController(path)
 	if err != nil {
 		return err
 	}
 	defer closeAll()
+	emit := func(event assignmentcontroller.Event) {
+		fields := []any{"project", event.Address.ProjectID, "environment", event.Address.EnvironmentID,
+			"generation", event.Generation, "revision", event.Revision}
+		if event.Err != nil {
+			slog.Warn("protected assignment reconciliation deferred", append(fields, "error", event.Err)...)
+		} else {
+			slog.Info("protected assignment gates confirmed open", fields...)
+		}
+	}
 	for ctx.Err() == nil {
-		controller.Poll(ctx, func(event assignmentcontroller.Event) {
-			fields := []any{"project", event.Address.ProjectID, "environment", event.Address.EnvironmentID,
-				"generation", event.Generation, "revision", event.Revision}
-			if event.Err != nil {
-				slog.Warn("protected assignment reconciliation deferred", append(fields, "error", event.Err)...)
-			} else {
-				slog.Info("protected assignment gates confirmed open", fields...)
+		if readinessPath == "" {
+			controller.Poll(ctx, emit)
+		} else {
+			pollCtx, cancel := context.WithCancel(ctx)
+			var markerErr error
+			controller.PollWithDiscovery(pollCtx, emit, func(discoveryErr error) {
+				markerErr = updateDiscoveryReadiness(readinessPath, discoveryErr)
+				if markerErr != nil {
+					cancel()
+				}
+			})
+			cancel()
+			if markerErr != nil {
+				return markerErr
 			}
-		})
+		}
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():

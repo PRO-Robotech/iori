@@ -8,3 +8,5 @@ package assignmentcontroller
 import "os"
 
 func lockDirectory(string) (*os.File, error) { return nil, errJournal }
+
+func PrepareJournalVolume(string) error { return errJournal }

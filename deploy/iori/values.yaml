@@ -23,6 +23,20 @@ postgresql:
       cpu: "1"
       memory: 512Mi
 
+assignmentController:
+  enabled: false
+  image: ""
+  sourceRevision: ""
+  imagePullSecrets: []
+  enrollmentSecret: ""
+  storageClass: standard
+  storage: 1Gi
+  materialFiles: {}
+  egressPeers: []
+  resources:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 256Mi}
+
 api:
   enabled: false
   image: ""
@@ -32,6 +46,7 @@ api:
   materialSecret: iori-api-material
   materialFiles: {}
   materialBinaryFiles: {}
+  controllerEnrollmentSecrets: []
   migrationSecret: iori-migrate-material
   migrationCASecret: ""
   database:

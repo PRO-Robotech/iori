@@ -1,0 +1,5 @@
+apiVersion: v2
+name: kaname-controller-enrollment
+description: Enroll an Iori controller credential through the native Kaname authorities
+type: application
+version: 0.1.0

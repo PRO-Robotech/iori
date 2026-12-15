@@ -1,0 +1,21 @@
+{{- if ne .Values.phase "enroll" -}}
+{{- $scope := include "iori.controllerEnrollment.scope" . | fromJson -}}
+{{- if or .Values.seedReleaseName .Values.materialFiles -}}
+  {{- fail "controller enrollment seed phase accepts only the destination's public enrollment scope" -}}
+{{- end -}}
+{{- if (lookup "v1" "Secret" .Release.Namespace .Values.secretName) -}}
+  {{- fail "controller enrollment seed Secret already exists" -}}
+{{- end -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Values.secretName | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
+    iori.pro-robotech.io/installation-id: {{ .Values.installationId | quote }}
+    iori.pro-robotech.io/controller-credential-ready: "false"
+  annotations: {{ $scope | toYaml | nindent 4 }}
+type: Opaque
+immutable: false
+{{- end }}

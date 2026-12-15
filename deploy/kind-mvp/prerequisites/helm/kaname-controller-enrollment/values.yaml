@@ -1,0 +1,37 @@
+phase: ""
+installationId: iori-mvp
+secretName: iori-controller-credential
+seedReleaseName: ""
+
+controller:
+  accountId: ""
+  serviceAccountId: ""
+  serviceAccountName: ""
+  keyName: iori-controller
+  peerUri: ""
+
+kaname:
+  issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+  audience: ""
+  publicAudience: ""
+  delegatedSubject: ""
+  managementSpkiSha256: ""
+  issuanceSpkiSha256: ""
+  introspection:
+    clientUri: ""
+    serverSpkiSha256: ""
+    timeout: 5s
+  keyTtl: 720h
+  maxTokenTtl: 15m
+  tokenKeys: []
+
+image: ""
+sourceRevision: ""
+imagePullSecrets: []
+kubernetes:
+  apiServerIP: ""
+  apiServerNodeIP: ""
+  apiServerNodePort: 6443
+  tokenAudience: ""
+
+materialFiles: {}

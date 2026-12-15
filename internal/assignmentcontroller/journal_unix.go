@@ -6,12 +6,45 @@
 package assignmentcontroller
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
+
+// PrepareJournalVolume creates the private journal subdirectory on an installed
+// persistent volume. Kubernetes can mount this subdirectory directly into the
+// controller. An existing private directory is reused with all of its state.
+func PrepareJournalVolume(volume string) error {
+	if !filepath.IsAbs(volume) || filepath.Clean(volume) != volume || volume == "/" {
+		return errJournal
+	}
+	const directoryFlags = unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_DIRECTORY
+	parent, err := unix.Open(volume, directoryFlags, 0)
+	if err != nil {
+		return errJournal
+	}
+	defer unix.Close(parent)
+	if err := unix.Mkdirat(parent, "journal", 0700); err != nil && !errors.Is(err, unix.EEXIST) {
+		return errJournal
+	}
+	child, err := unix.Openat(parent, "journal", directoryFlags, 0)
+	if err != nil {
+		return errJournal
+	}
+	defer unix.Close(child)
+	var stat unix.Stat_t
+	if err := unix.Fstat(child, &stat); err != nil || stat.Mode&0777 != 0700 || int(stat.Uid) != os.Geteuid() {
+		return errJournal
+	}
+	if unix.Fsync(child) != nil || unix.Fsync(parent) != nil {
+		return errJournal
+	}
+	return nil
+}
 
 func lockDirectory(directory string) (*os.File, error) {
 	dir, err := trustedfile.OpenDirectory(directory)

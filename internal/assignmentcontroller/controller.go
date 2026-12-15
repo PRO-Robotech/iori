@@ -162,6 +162,44 @@ func targets(enrollment Enrollment) []store.FenceTarget {
 // Poll lists only enrolled projects. The list is a discovery hint, and all
 // authority to act comes from a subsequent exact GetTarget and the owners.
 func (c *Controller) Poll(ctx context.Context, emit func(Event)) {
+	c.visitTargets(ctx, func(enrollment Enrollment) {
+		c.reconcileTarget(ctx, enrollment, emit)
+	}, emit)
+}
+
+// PollWithDiscovery observes the first listing failure or the completion of
+// all enrolled projects' page walks. Reconciliation does not affect this result.
+func (c *Controller) PollWithDiscovery(ctx context.Context, emit func(Event), observe func(error)) {
+	var discovered []Enrollment
+	failed := false
+	c.visitTargets(ctx, func(enrollment Enrollment) {
+		discovered = append(discovered, enrollment)
+	}, func(event Event) {
+		if !failed {
+			failed = true
+			observe(event.Err)
+		}
+		emit(event)
+	})
+	if !failed {
+		observe(ctx.Err())
+	}
+	for _, enrollment := range discovered {
+		if ctx.Err() != nil {
+			return
+		}
+		c.reconcileTarget(ctx, enrollment, emit)
+	}
+}
+
+func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment, emit func(Event)) {
+	p, completed, err := c.reconcile(ctx, enrollment)
+	if completed || err != nil {
+		emit(Event{Address: enrollment.Address, Generation: p.Generation, Revision: p.Revision, Err: err})
+	}
+}
+
+func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), onError func(Event)) {
 	type project struct{ accountID, projectID string }
 	groups := make(map[project]map[string]Enrollment)
 	for _, enrollment := range c.enrollments {
@@ -178,11 +216,14 @@ func (c *Controller) Poll(ctx context.Context, emit func(Event)) {
 		seenTokens := make(map[string]bool)
 		for ctx.Err() == nil {
 			page, err := c.reader.ListTargets(ctx, &ioriv1.ListTargetsRequest{ProjectId: key.projectID, PageToken: token})
+			if err == nil {
+				err = ctx.Err()
+			}
 			if err != nil || page == nil {
 				if err == nil {
 					err = errTargetChanged
 				}
-				emit(Event{Address: fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, Err: err})
+				onError(Event{Address: fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, Err: err})
 				break
 			}
 			for _, candidate := range page.GetTargets() {
@@ -192,17 +233,14 @@ func (c *Controller) Poll(ctx context.Context, emit func(Event)) {
 					continue
 				}
 				seen[address.EnvironmentID] = true
-				p, completed, err := c.reconcile(ctx, enrollment)
-				if completed || err != nil {
-					emit(Event{Address: address, Generation: p.Generation, Revision: p.Revision, Err: err})
-				}
+				visit(enrollment)
 			}
 			next := page.GetNextPageToken()
 			if next == "" {
 				break
 			}
 			if seenTokens[next] || len(seenTokens) >= store.MaxControllerTargets {
-				emit(Event{Address: fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, Err: errTargetChanged})
+				onError(Event{Address: fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, Err: errTargetChanged})
 				break
 			}
 			seenTokens[next] = true

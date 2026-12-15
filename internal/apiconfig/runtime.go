@@ -21,20 +21,22 @@ import (
 )
 
 type RuntimeConfig struct {
-	ControllerProfilesFile   string                            `json:"controllerProfilesFile"`
-	KanameIssuer             string                            `json:"kanameIssuer"`
-	PublicKaname             KanameAdmission                   `json:"publicKaname"`
-	PublicPortalClientIDFile string                            `json:"publicPortalClientIdFile,omitempty"`
-	PrivateKaname            KanameAdmission                   `json:"privateKaname"`
-	KanameAuthorities        *KanameAuthorities                `json:"kanameAuthorities,omitempty"`
-	Registration             RegistrationConfig                `json:"registration"`
-	AssignmentProof          AssignmentProof                   `json:"assignmentProof"`
-	TrustedBuildTransition   *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
-	ScopedObservation        *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
-	DatabaseRequests         []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
-	ApplicationMetrics       *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
-	IngressLogs              *ingressLogsConfig                `json:"ingressLogs,omitempty"`
-	WorkloadLogs             *ingressLogsConfig                `json:"workloadLogs,omitempty"`
+	EmptyControllerCatalog    bool                              `json:"emptyControllerCatalog,omitempty"`
+	ControllerProfilesFile    string                            `json:"controllerProfilesFile"`
+	ControllerEnrollmentFiles []string                          `json:"controllerEnrollmentFiles,omitempty"`
+	KanameIssuer              string                            `json:"kanameIssuer"`
+	PublicKaname              KanameAdmission                   `json:"publicKaname"`
+	PublicPortalClientIDFile  string                            `json:"publicPortalClientIdFile,omitempty"`
+	PrivateKaname             KanameAdmission                   `json:"privateKaname"`
+	KanameAuthorities         *KanameAuthorities                `json:"kanameAuthorities,omitempty"`
+	Registration              RegistrationConfig                `json:"registration"`
+	AssignmentProof           AssignmentProof                   `json:"assignmentProof"`
+	TrustedBuildTransition    *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
+	ScopedObservation         *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
+	DatabaseRequests          []apiruntime.DatabaseRequestOffer `json:"databaseRequests,omitempty"`
+	ApplicationMetrics        *applicationMetricsConfig         `json:"applicationMetrics,omitempty"`
+	IngressLogs               *ingressLogsConfig                `json:"ingressLogs,omitempty"`
+	WorkloadLogs              *ingressLogsConfig                `json:"workloadLogs,omitempty"`
 }
 
 type applicationMetricsConfig struct {
@@ -196,9 +198,31 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		}
 	}
 	if runtime.KanameIssuer == "" || runtime.PublicKaname.Audience == "" || runtime.PrivateKaname.Audience == "" ||
-		runtime.PublicKaname.Audience == runtime.PrivateKaname.Audience || runtime.PrivateKaname.PortalClientID != "" ||
-		len(runtime.PrivateKaname.ServiceAccountClients) == 0 {
+		runtime.PublicKaname.Audience == runtime.PrivateKaname.Audience || runtime.PrivateKaname.PortalClientID != "" {
 		return apiruntime.Config{}, errors.New("runtime requires one Kaname issuer and distinct public and controller admissions")
+	}
+	result.EmptyControllerCatalog = runtime.EmptyControllerCatalog
+	switch {
+	case runtime.EmptyControllerCatalog:
+		private := runtime.PrivateKaname
+		if runtime.ControllerProfilesFile != "" || runtime.ControllerEnrollmentFiles != nil ||
+			private.ServiceAccountClients != nil || private.TLS != (MTLS{}) || private.SessionRevocation != nil ||
+			private.IntrospectionURL != "" || private.IAMAddress != "" || private.Timeout != 0 ||
+			runtime.ScopedObservation != nil {
+			return apiruntime.Config{}, errors.New("runtime.emptyControllerCatalog requires only the private audience with no controller profiles or scoped observation")
+		}
+		result.PrivateKaname = access.KanameConfig{Issuer: runtime.KanameIssuer, Audience: private.Audience}
+	case runtime.ControllerEnrollmentFiles != nil:
+		if runtime.ControllerProfilesFile != "" || len(runtime.PrivateKaname.ServiceAccountClients) != 0 {
+			return apiruntime.Config{}, errors.New("configure one controller admission profile source")
+		}
+		result.Controllers, runtime.PrivateKaname.ServiceAccountClients, err = loadEnrolledControllerProfiles(
+			c.InstallationID, runtime.KanameIssuer, runtime.PrivateKaname.Audience, runtime.ControllerEnrollmentFiles)
+		if err != nil {
+			return apiruntime.Config{}, err
+		}
+	case len(runtime.PrivateKaname.ServiceAccountClients) == 0:
+		return apiruntime.Config{}, errors.New("runtime requires installed controller service account clients")
 	}
 	if err := runtime.loadPublicPortalClientID(); err != nil {
 		return apiruntime.Config{}, err
@@ -206,11 +230,15 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if result.PublicKaname, err = runtime.PublicKaname.load(runtime.KanameIssuer); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("load runtime.publicKaname: %w", err)
 	}
-	if result.PrivateKaname, err = runtime.PrivateKaname.load(runtime.KanameIssuer); err != nil {
-		return apiruntime.Config{}, fmt.Errorf("load runtime.privateKaname: %w", err)
-	}
-	if result.Controllers, err = LoadControllerProfiles(c.InstallationID, runtime.ControllerProfilesFile); err != nil {
-		return apiruntime.Config{}, err
+	if !runtime.EmptyControllerCatalog {
+		if result.PrivateKaname, err = runtime.PrivateKaname.load(runtime.KanameIssuer); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("load runtime.privateKaname: %w", err)
+		}
+		if result.Controllers == nil {
+			if result.Controllers, err = LoadControllerProfiles(c.InstallationID, runtime.ControllerProfilesFile); err != nil {
+				return apiruntime.Config{}, err
+			}
+		}
 	}
 	if err := runtime.checkProofKeySeparation(); err != nil {
 		return apiruntime.Config{}, err
