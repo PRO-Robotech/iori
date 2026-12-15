@@ -703,10 +703,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v18_requires_vault_route_and_v17_rejects_it(self):
+        version = self.metadata["version"]
         self.metadata["version"] = 17
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render().stderr)
+        self.metadata["version"] = version
         self.downgrade_to_v17()
         result = self.verify()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -881,10 +883,12 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v25_requires_controller_and_v24_rejects_it(self):
         options = ("--secret", "controller-material-v1", "--state-claim", "controller-journal")
+        version = self.metadata["version"]
         self.metadata["version"] = 24
         self.update_bundle()
         self.assertIn("unexpected release components", self.verify().stderr)
         self.assertIn("unexpected release components", self.render("controller", *options).stderr)
+        self.metadata["version"] = version
         self.downgrade_to_v24()
         verified = self.verify()
         self.assertEqual(verified.returncode, 0, verified.stderr)

@@ -157,7 +157,7 @@ func TestProxyRejectsNonServingModesBeforeOpeningAnyProvider(t *testing.T) {
 }
 
 func TestProxyWALUsesNativeAdmissionProfile(t *testing.T) {
-	dir := t.TempDir()
+	dir := proxyFixtureDir(t)
 	wal := proxyJSONFile(t, dir, "wal.json", map[string]any{
 		"version": 1, "timeout": "1s", "profile": "kind-single-node",
 	})
@@ -311,10 +311,19 @@ func reserveProxySocket(t *testing.T) net.Listener {
 
 func proxyFixtureDir(t *testing.T) string {
 	t.Helper()
-	dir, err := filepath.EvalSymlinks(t.TempDir())
+	root, err := filepath.EvalSymlinks("/tmp")
 	if err != nil {
 		t.Fatal(err)
 	}
+	dir, err := os.MkdirTemp(root, "iori-proxy-test.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(dir); err != nil {
+			t.Error(err)
+		}
+	})
 	return dir
 }
 
