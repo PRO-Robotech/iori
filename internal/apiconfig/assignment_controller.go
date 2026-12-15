@@ -50,10 +50,11 @@ type assignmentControllerIori struct {
 }
 
 type assignmentControllerEnvironment struct {
-	Address         fenceproof.Address                   `json:"address"`
-	Owners          []assignmentControllerOwner          `json:"owners"`
-	RoutedBootstrap *assignmentControllerRouted          `json:"routedBootstrap,omitempty"`
-	OrdinaryStatus  []assignmentControllerOrdinaryStatus `json:"ordinaryStatus,omitempty"`
+	Address             fenceproof.Address                   `json:"address"`
+	Owners              []assignmentControllerOwner          `json:"owners"`
+	RoutedBootstrap     *assignmentControllerRouted          `json:"routedBootstrap,omitempty"`
+	OrdinaryStatus      []assignmentControllerOrdinaryStatus `json:"ordinaryStatus,omitempty"`
+	InitialWorkloadSlot *assignmentControllerInitialSlot     `json:"initialWorkloadSlot,omitempty"`
 }
 
 type assignmentControllerProjectTemplate struct {
@@ -355,6 +356,12 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			return nil, err
 		}
 		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
+		if slot := env.InitialWorkloadSlot; slot != nil {
+			enrollment.InitialWorkloadSlot, err = slot.load(env.Address, cfg.Iori.FederatedCredential, cfg.Timeout.Value())
+			if err != nil {
+				return nil, err
+			}
+		}
 		enrollment.OrdinaryStatus, err = cfg.loadOrdinaryStatus(env, origins, identities)
 		if err != nil {
 			return nil, err
