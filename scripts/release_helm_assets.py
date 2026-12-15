@@ -7,6 +7,12 @@ PREREQUISITES = HELM_SITE_DIRECTORIES[1]
 V37_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.4.tgz"
 V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
+V42_HELM_ADDITIONS = (
+    "deploy/iori/templates/wal/_database-clients.tpl",
+    "deploy/iori/templates/wal/database-clients.yaml",
+    "deploy/iori/tests/controller_cold_start.py",
+)
+
 V41_HELM_ADDITIONS = (
     "deploy/iori/templates/_portal-api.tpl",
     "deploy/iori/templates/admin.yaml",
@@ -183,4 +189,6 @@ def helm_assets_for_version(version):
         assets += V38_HELM_ASSETS
     if version >= 41:
         assets += V41_HELM_ADDITIONS
+    if version >= 42:
+        assets += V42_HELM_ADDITIONS
     return assets

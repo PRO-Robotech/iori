@@ -31,6 +31,12 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V40_HELM_ADDITIONS = HELM_INVENTORY["V40_HELM_ADDITIONS"]
 V41_HELM_ADDITIONS = HELM_INVENTORY["V41_HELM_ADDITIONS"]
+V42_HELM_ADDITIONS = (
+    "deploy/iori/templates/wal/_database-clients.tpl",
+    "deploy/iori/templates/wal/database-clients.yaml",
+    "deploy/iori/tests/controller_cold_start.py",
+)
+V42_CLI_LOGIN_MIGRATION = "20261215020000_cli_login_sessions.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -102,6 +108,7 @@ LEGACY_ADAPTERS = ("iori-registry-owner", VAULT_ROUTE, WORKLOAD_DELIVERY_OWNER)
 V30_COMPONENTS = tuple(name for name in V29_COMPONENTS if name not in LEGACY_ADAPTERS) + (ADAPTER,)
 V31_COMPONENTS = tuple(name for name in V30_COMPONENTS if name != KANAME_HISTORY_OWNER)
 V32_COMPONENTS = tuple(name for name in V31_COMPONENTS if name != LAUNCH_ADMISSION)
+V41_COMPONENTS = (*V32_COMPONENTS, ADMIN)
 V32_DEPLOYMENT_ASSETS = ("docs/deployment/kubernetes-readback.md", "docs/deployment/launcher-admission.md")
 V33_PROJECT_BUILD_ASSETS = {
     "deploy/project-build/README.md": 0o644,
@@ -205,7 +212,37 @@ class ReleaseComponentsTest(unittest.TestCase):
         component["buildInfo"] = builder["evidence"](self.bundle, build_info)
         self.metadata["components"][name] = component
 
+    def remove_cli_login_migration(self):
+        migrations = self.metadata["migrations"]
+        entry = migrations["files"].pop()
+        self.assertEqual(entry["path"], f"migrations/{V42_CLI_LOGIN_MIGRATION}")
+        self.assertEqual(migrations["latestVersion"], entry["version"])
+        (self.bundle / entry["path"]).unlink()
+        migrations["latestVersion"] = migrations["files"][-1]["version"]
+
+        registry = self.bundle / migrations["registry"]["path"]
+        source = registry.read_bytes()
+        for line in (
+            f"//go:embed migrations/{V42_CLI_LOGIN_MIGRATION}\nvar cliLoginSessionsSQL string\n\n".encode(),
+            f"\t{{{entry['version']}, cliLoginSessionsSQL}},\n".encode(),
+        ):
+            self.assertEqual(source.count(line), 1)
+            source = source.replace(line, b"", 1)
+        registry.write_bytes(source)
+        migrations["registry"]["sha256"] = hashlib.sha256(source).hexdigest()
+
+    def downgrade_to_v41(self):
+        self.assertEqual(self.metadata["version"], 42)
+        for asset in V42_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
+        self.remove_cli_login_migration()
+        self.metadata["version"] = 41
+        self.update_bundle()
+
     def downgrade_to_v38(self):
+        if self.metadata["version"] == 42:
+            self.downgrade_to_v41()
         if self.metadata["version"] == 41:
             self.remove_component(ADMIN)
             for asset in V41_HELM_ADDITIONS:
@@ -1167,10 +1204,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
     def test_v41_requires_the_pinned_kaname_chart_and_descriptor(self):
+        self.downgrade_to_v41()
         self.assertEqual(self.metadata["version"], 41)
         self.assertIn(V40_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertNotIn(V39_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertFalse(set(LEGACY_HELM_INSTALLATION_ASSETS) & self.metadata["siteAssets"].keys())
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215010000")
         self.assertEqual((self.bundle / V40_KANAME_INSTALLATION).read_bytes(),
                          (SCRIPTS.parent / V40_KANAME_INSTALLATION).read_bytes())
         result = self.verify()
@@ -1192,6 +1231,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v41_binds_the_admin_image_to_the_native_cli(self):
+        self.downgrade_to_v41()
         entry = self.metadata["components"][ADMIN]
         layout = self.bundle / entry["path"]
         blobs = layout / "blobs" / "sha256"
@@ -1200,12 +1240,42 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(config["config"]["Entrypoint"], ["/iori", "admin", "pod"])
         self.assertEqual(config["config"]["User"], "65532:65532")
         self.assertEqual(self.verify().returncode, 0)
+        self.assertEqual(self.render().returncode, 0)
         (self.bundle / "bin" / "iori").write_text("another native executable\n", encoding="ascii")
         self.metadata["components"]["iori"]["sha256"] = hashlib.sha256(
             (self.bundle / "bin" / "iori").read_bytes(),
         ).hexdigest()
         self.update_bundle()
         self.assertIn("admin image executable does not match native iori CLI", self.verify().stderr)
+
+    def test_v42_requires_the_database_gate_and_controller_assets(self):
+        self.assertEqual(self.metadata["version"], 42)
+        self.assertEqual(set(self.metadata["components"]), set(V41_COMPONENTS))
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in V42_HELM_ADDITIONS:
+            with self.subTest(asset=name):
+                artifact = self.bundle / name
+                original = (SCRIPTS.parent / name).read_bytes()
+                self.assertEqual(artifact.read_bytes(), original)
+                self.assertEqual(artifact.stat().st_mode & 0o777, 0o644)
+                entry = self.metadata["siteAssets"].pop(name)
+                self.assertEqual(entry, {"path": name, "sha256": hashlib.sha256(original).hexdigest()})
+                artifact.unlink()
+                self.update_bundle()
+                self.assertIn("unexpected release site asset inventory", self.verify().stderr)
+                artifact.write_bytes(original)
+                artifact.chmod(0o644)
+                self.metadata["siteAssets"][name] = entry
+
+    def test_v42_requires_the_durable_cli_login_migration(self):
+        entry = self.metadata["migrations"]["files"][-1]
+        source = SCRIPTS.parent / "internal/store/migrations" / V42_CLI_LOGIN_MIGRATION
+        self.assertEqual(entry["path"], f"migrations/{V42_CLI_LOGIN_MIGRATION}")
+        self.assertEqual((self.bundle / entry["path"]).read_bytes(), source.read_bytes())
+        self.remove_cli_login_migration()
+        self.update_bundle()
+        self.assertIn("release requires the durable CLI login migration", self.verify().stderr)
 
     def test_v30_uses_one_adapter_digest_and_separate_mode_material(self):
         self.downgrade_to_v30()
@@ -1885,7 +1955,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (42, "41", 41.0, True):
+        for version in (43, "42", 42.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -3408,7 +3478,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_sbom_reconciles_go_target_under_image_subject(CONTROLLER, CONTROLLER)
 
     def test_v41_sbom_reconciles_native_cli_under_admin_image_subject(self):
+        self.downgrade_to_v41()
         self.assert_sbom_reconciles_go_target_under_image_subject(ADMIN, "iori")
+
+    def test_v42_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
 
 class SignedArchiveOpenTest(unittest.TestCase):

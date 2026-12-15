@@ -107,6 +107,7 @@ IMAGES = {
     39: V32_IMAGES,
     40: V32_IMAGES,
     41: (*V32_IMAGES, "iori-admin"),
+    42: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -132,6 +133,7 @@ NATIVE_COMPONENTS = {
     39: ("iori", "iori-launch", "iori-runtime-guard"),
     40: ("iori", "iori-launch", "iori-runtime-guard"),
     41: ("iori", "iori-launch", "iori-runtime-guard"),
+    42: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -152,6 +154,7 @@ ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
+CLI_LOGIN_MIGRATION = ("20261215020000_cli_login_sessions.sql", "20261215020000")
 # Keep the site asset paths and executable modes in sync with build-release-oci.py.
 V24_SITE_ASSETS = {
     "deploy/database-example/Chart.yaml",
@@ -454,13 +457,15 @@ def verify_contracts(contracts, checksums, version):
     verify_kaname_contracts(contracts, checksums, version)
 
 
-def verify_migrations(root, migrations, checksums):
+def verify_migrations(root, migrations, checksums, version):
     registry = "evidence/store-migrate.go"
     verify_evidence(migrations["registry"], registry, checksums)
     source = (root / registry).read_text(encoding="utf-8")
     expected = sorted(re.findall(rf"^//go:embed migrations/({MIGRATION})$", source, re.MULTILINE))
     require(expected and len(expected) == len({version for _, version in expected}),
             "invalid embedded schema migration inventory")
+    if version >= 42:
+        require(CLI_LOGIN_MIGRATION in expected, "release requires the durable CLI login migration")
     files = migrations["files"]
     require(len(files) == len(expected) and migrations["latestVersion"] == expected[-1][1],
             "release schema version does not match the migration inventory")
@@ -507,7 +512,7 @@ def verify(root, revision):
     verify_contracts(release["contracts"], checksums, version)
     verify_evidence(release["dependencies"]["goMod"], "evidence/go.mod", checksums)
     verify_evidence(release["dependencies"]["goSum"], "evidence/go.sum", checksums)
-    verify_migrations(root, release["migrations"], checksums)
+    verify_migrations(root, release["migrations"], checksums, version)
     if version >= 24:
         verify_site_assets(root, release.get("siteAssets"), checksums, version)
     return components
