@@ -3,6 +3,15 @@
   {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
 {{- end }}
 {{- $api := .Values.api }}
+{{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
+{{- $oauthInit := dict }}
+{{- if $cliLogin }}
+  {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+    {{- $enrollment := include "iori.portalEnrollment" (dict "root" $ "profile" $profile "secretName" $profile.secretName
+          "requireInstalled" true "receiptMount" $profile.receiptMount "projectedID" (printf "%s/client-id" $profile.mount)) | fromJson }}
+    {{- $_ := set $oauthInit $profile.name $enrollment }}
+  {{- end }}
+{{- end }}
 {{- if not (kindIs "slice" $api.controllerEnrollmentSecrets) }}
   {{- fail "api.controllerEnrollmentSecrets must be a list of enrolled Secret names" }}
 {{- end }}
@@ -91,6 +100,9 @@
     {{- $ingress = append $ingress (dict "ports" (list (dict "port" .port "protocol" "TCP")) "from" $sources) }}
   {{- end }}
 {{- end }}
+{{- if $cliLogin }}
+{{- include "iori.apiCLILoginResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit) }}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -112,10 +124,14 @@ metadata:
 spec:
   replicas: {{ $api.replicas }}
   strategy:
+    {{- if $cliLogin }}
+    type: Recreate
+    {{- else }}
     type: RollingUpdate
     rollingUpdate:
       maxUnavailable: 0
       maxSurge: 1
+    {{- end }}
   selector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   template:
@@ -123,6 +139,9 @@ spec:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $api.sourceRevision | quote }}
     spec:
+      {{- if $cliLogin }}
+      serviceAccountName: iori-api-oauth-enrollment
+      {{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 30
@@ -169,6 +188,24 @@ spec:
             - name: migration-material
               mountPath: /var/run/iori/migrate
               readOnly: true
+        {{- if $cliLogin }}
+        {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+        {{- $init := get $oauthInit $profile.name }}
+        - name: enroll-{{ $profile.name }}
+          image: {{ $profile.enrollment.image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [portal-enroll, --config, {{ printf "%s/enrollment.json" $init.mount | quote }}, --receipt-file, {{ printf "%s/client-id" $init.receiptMount | quote }}]
+          securityContext: {{ $security | toYaml | nindent 12 }}
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 300m, memory: 96Mi}
+          volumeMounts:
+            - {name: {{ $profile.name }}-install, mountPath: {{ $init.mount | quote }}, readOnly: true}
+            - {name: api-oauth-kubernetes, mountPath: {{ $init.tokenMount | quote }}, readOnly: true}
+            - {name: {{ $profile.name }}, mountPath: {{ $profile.mount | quote }}, readOnly: true}
+            - {name: {{ $profile.name }}-receipt, mountPath: {{ $init.receiptMount | quote }}}
+        {{- end }}
+        {{- end }}
       containers:
         - name: iori-api
           image: {{ $image | quote }}
@@ -180,6 +217,12 @@ spec:
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
+            {{- if $cliLogin }}
+            {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+            - {name: {{ $profile.name }}, mountPath: {{ $profile.mount | quote }}, readOnly: true}
+            - {name: {{ $profile.name }}-receipt, mountPath: {{ $profile.receiptMount | quote }}, readOnly: true}
+            {{- end }}
+            {{- end }}
             {{- if $controllerEnrollmentSecrets }}
             - name: controller-enrollment
               mountPath: /var/run/iori/controller-enrollment
@@ -210,6 +253,32 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
+        {{- if $cliLogin }}
+        - name: api-oauth-kubernetes
+          projected:
+            defaultMode: 288
+            sources:
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+        {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+        - name: {{ $profile.name }}-install
+          secret:
+            secretName: {{ $profile.installSecret | quote }}
+            defaultMode: 288
+        - name: {{ $profile.name }}
+          secret:
+            secretName: {{ $profile.secretName | quote }}
+            optional: true
+            defaultMode: 288
+            items:
+              - {key: client-id, path: client-id}
+              - {key: oauth-client-secret, path: oauth-client-secret}
+        - name: {{ $profile.name }}-receipt
+          emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- end }}
+        {{- end }}
         - name: material
           projected:
             defaultMode: 288

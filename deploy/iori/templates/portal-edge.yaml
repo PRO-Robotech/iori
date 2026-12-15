@@ -41,7 +41,7 @@
   {{- fail "portalEdge must be a map" -}}
 {{- end -}}
 {{- range $key := keys $edge -}}
-  {{- if not (has $key (list "enabled" "gatewayClassName" "controllerNamespace" "serviceType" "tlsSecret" "backendCAConfigMap" "backendHostname" "materials" "api")) -}}
+  {{- if not (has $key (list "enabled" "gatewayClassName" "controllerNamespace" "serviceType" "tlsSecret" "backendCAConfigMap" "backendHostname" "materials" "api" "vault")) -}}
     {{- fail "portalEdge has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
@@ -50,8 +50,12 @@
 {{- end -}}
 {{- if $edge.enabled -}}
 {{- $portal := .Values.portal | default dict -}}
-{{- if not $portal.enabled -}}
-  {{- fail "portalEdge.enabled requires portal.enabled" -}}
+{{- $cliLogin := include "iori.apiCLILogin" . | fromJson -}}
+{{- if not (or $portal.enabled $cliLogin) -}}
+  {{- fail "portalEdge.enabled requires portal.enabled or api.cliLogin.enabled" -}}
+{{- end -}}
+{{- if or (and $cliLogin (hasKey $edge "api")) (and (hasKey $edge "vault") (not $cliLogin)) -}}
+  {{- fail "portalEdge.vault belongs to the embedded API login Gateway" -}}
 {{- end -}}
 {{- $apiEdge := dict -}}
 {{- if hasKey $edge "api" -}}
@@ -85,19 +89,11 @@
   {{- fail "portalEdge.serviceType must be ClusterIP or NodePort" -}}
 {{- end -}}
 {{- $peerScope := dict "namespace" $controllerNamespace "gateway" $name "gatewayNamespace" $namespace -}}
-{{- if not (include "iori.portalEdgePeer" (merge (dict "peer" (get ($portal.peers | default dict) "ingress")) $peerScope)) -}}
-  {{- fail "portal.peers.ingress must select the Iori public Gateway proxy in portalEdge.controllerNamespace" -}}
-{{- end -}}
-{{- $portalOrigin := include "iori.portalEdgeOrigin" (dict "origin" $portal.origin "field" "portal.origin") | fromJson -}}
+{{- $api := .Values.api | default dict -}}
 {{- $portalPaths := list (dict "type" "PathPrefix" "value" "/cli/v1") -}}
-{{- if not $portal.loginOnly -}}
-  {{- $portalPaths = concat $portalPaths (list (dict "type" "PathPrefix" "value" "/environments")
-                                            (dict "type" "Exact" "value" "/assets/revision.js")) -}}
-{{- end -}}
-{{- $routes := list (dict "name" "portal" "service" $portalService "sectionName" "https" "origin" $portalOrigin
-                          "inputs" $edge "inputPath" "portalEdge" "paths" $portalPaths) -}}
-{{- if $apiEdge.enabled -}}
-  {{- $api := .Values.api | default dict -}}
+{{- $apiPaths := list (dict "type" "PathPrefix" "value" "/") -}}
+{{- $routes := list -}}
+{{- if or $apiEdge.enabled $cliLogin -}}
   {{- if not $api.enabled -}}
     {{- fail "portalEdge.api.enabled requires api.enabled" -}}
   {{- end -}}
@@ -110,12 +106,46 @@
   {{- if not $found -}}
     {{- fail "api.peers.public must include the Iori public Gateway proxy in portalEdge.controllerNamespace" -}}
   {{- end -}}
+{{- end -}}
+{{- if $cliLogin -}}
+  {{- $vault := $edge.vault | default dict -}}
+  {{- if not (and (kindIs "map" $vault) $vault.tlsSecret) -}}
+    {{- fail "portalEdge.vault requires the TLS Secret of the Vault login origin" -}}
+  {{- end -}}
+  {{- range $key := keys $vault -}}
+    {{- if not (has $key (list "tlsSecret" "materials")) -}}
+      {{- fail "portalEdge.vault configures only its public TLS identity" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (kindIs "map" $vault.materials) (hasKey $vault.materials "backendCA") -}}
+    {{- fail "the embedded Vault origin uses the API BackendTLSPolicy" -}}
+  {{- end -}}
+  {{- $vaultInputs := merge (deepCopy $vault) (pick $edge "backendCAConfigMap" "backendHostname") -}}
+  {{- $primaryOrigin := include "iori.portalEdgeOrigin" (dict "origin" $cliLogin.primary.origin "field" "cliLogin.primary.origin") | fromJson -}}
+  {{- $vaultOrigin := include "iori.portalEdgeOrigin" (dict "origin" $cliLogin.vault.origin "field" "cliLogin.vault.origin") | fromJson -}}
+  {{- $routes = list (dict "name" "api" "service" "iori-api" "sectionName" "public" "origin" $primaryOrigin
+                            "inputs" $edge "inputPath" "portalEdge" "paths" $apiPaths)
+                    (dict "name" "vault-login" "service" "iori-api" "sectionName" "public" "origin" $vaultOrigin
+                            "inputs" $vaultInputs "inputPath" "portalEdge.vault" "paths" $portalPaths "sharedBackend" true) -}}
+{{- else -}}
+  {{- if not (include "iori.portalEdgePeer" (merge (dict "peer" (get ($portal.peers | default dict) "ingress")) $peerScope)) -}}
+    {{- fail "portal.peers.ingress must select the Iori public Gateway proxy in portalEdge.controllerNamespace" -}}
+  {{- end -}}
+  {{- $portalOrigin := include "iori.portalEdgeOrigin" (dict "origin" $portal.origin "field" "portal.origin") | fromJson -}}
+  {{- if not $portal.loginOnly -}}
+    {{- $portalPaths = concat $portalPaths (list (dict "type" "PathPrefix" "value" "/environments")
+                                               (dict "type" "Exact" "value" "/assets/revision.js")) -}}
+  {{- end -}}
+  {{- $routes = list (dict "name" "portal" "service" $portalService "sectionName" "https" "origin" $portalOrigin
+                           "inputs" $edge "inputPath" "portalEdge" "paths" $portalPaths) -}}
+  {{- if $apiEdge.enabled -}}
   {{- $apiOrigin := include "iori.portalEdgeOrigin" (dict "origin" $portal.apiOrigin "field" "portal.apiOrigin") | fromJson -}}
   {{- if deepEqual $portalOrigin $apiOrigin -}}
     {{- fail "portal.origin and portal.apiOrigin must use distinct HTTPS listeners" -}}
   {{- end -}}
   {{- $routes = append $routes (dict "name" "api" "service" "iori-api" "sectionName" "public" "origin" $apiOrigin
-                                    "inputs" $apiEdge "inputPath" "portalEdge.api" "paths" (list (dict "type" "PathPrefix" "value" "/"))) -}}
+                                    "inputs" $apiEdge "inputPath" "portalEdge.api" "paths" $apiPaths) -}}
+  {{- end -}}
 {{- end -}}
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
@@ -250,6 +280,7 @@ spec:
           kind: Service
           name: {{ .service }}
           port: 443
+{{- if not .sharedBackend }}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: BackendTLSPolicy
@@ -271,6 +302,7 @@ spec:
       - group: ""
         kind: ConfigMap
         name: {{ $backendCA | quote }}
+{{- end }}
 {{- end }}
 {{- end }}
 {{- end }}

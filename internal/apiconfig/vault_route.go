@@ -72,11 +72,12 @@ func (v vaultRouteUpstream) openBaoLogin(endpoint vaultkv.Endpoint) (*vaultpath.
 }
 
 type vaultRouteProof struct {
-	Audience       string            `json:"audience"`
-	Key            VaultRoleKey      `json:"key"`
-	ClientBindings map[string]string `json:"clientBindings"`
-	BodyKeyID      string            `json:"bodyKeyId"`
-	BodyKeyFile    string            `json:"bodyKeyFile"`
+	Audience              string                 `json:"audience"`
+	Key                   VaultRoleKey           `json:"key"`
+	ClientBindings        map[string]string      `json:"clientBindings"`
+	CLIClientBindingFiles *CLIClientBindingFiles `json:"cliClientBindingFiles,omitempty"`
+	BodyKeyID             string                 `json:"bodyKeyId"`
+	BodyKeyFile           string                 `json:"bodyKeyFile"`
 }
 
 type vaultRouteProjection struct {
@@ -101,6 +102,10 @@ func loadVaultRouteConfiguration(path string) (vaultRouteConfiguration, error) {
 	}
 	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.valid() {
 		return vaultRouteConfiguration{}, errors.New("Vault route OpenBao login requires a literal JWT mount and role")
+	}
+	cfg.Proof.ClientBindings, err = cfg.Proof.CLIClientBindingFiles.bind(&cfg.Kaname, cfg.Proof.ClientBindings)
+	if err != nil {
+		return vaultRouteConfiguration{}, err
 	}
 	return cfg, nil
 }

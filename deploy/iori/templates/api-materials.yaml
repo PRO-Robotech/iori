@@ -1,5 +1,6 @@
 {{- $api := .Values.api }}
 {{- $publicationImage := $api.kanamePublicationImage }}
+{{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- if and $api.enabled $publicationImage (not (get $api.materialFiles "config.json")) }}
   {{- fail "api.kanamePublicationImage requires Helm-owned API config.json" }}
 {{- end }}
@@ -9,6 +10,9 @@
 {{- end }}
 {{- if not (get $api.materialFiles "config.json") }}
   {{- fail "api.materialFiles requires config.json" }}
+{{- end }}
+{{- if and (not $cliLogin) (hasKey (fromJson (get $api.materialFiles "config.json")) "cliLogin") }}
+  {{- fail "cliLogin in the API configuration requires the single-replica api.cliLogin Helm profile" }}
 {{- end }}
 {{- $files := dict }}
 {{- range $name, $contents := $api.materialFiles }}
@@ -29,7 +33,7 @@
   {{- end }}
   {{- $_ := set $files $name $encoded }}
 {{- end }}
-{{- if or $publicationImage .Values.vaultRoute.portalEnrollment .Values.admin.enabled }}
+{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled }}
   {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
   {{- if .Values.admin.enabled }}
     {{- $maintenance := get $config "maintenance" | default dict }}
@@ -64,6 +68,19 @@
     {{- $protected := $config.platform.vault.protected }}
     {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.runtime.kanameIssuer "audience" $protected.kaname.audience) | fromJson }}
     {{- include "iori.bindVaultPortalClient" (dict "kaname" $protected.kaname "bindings" $protected "clientIDs" $clientIDs) }}
+  {{- end }}
+  {{- if $cliLogin }}
+    {{- range $mode := list "primary" "vault" }}
+      {{- $profile := get $cliLogin $mode }}
+      {{- $kaname := (get $config.cliLogin $mode).kaname }}
+      {{- $_ := set $kaname "clientIdFile" (printf "%s/client-id" $profile.mount) }}
+      {{- $_ := set $kaname "clientSecretFile" (printf "%s/oauth-client-secret" $profile.mount) }}
+      {{- $_ := set $kaname "enrollmentReceipt" (printf "%s/client-id" $profile.receiptMount) }}
+    {{- end }}
+    {{- $primaryID := printf "%s/client-id" $cliLogin.primary.mount }}
+    {{- $vaultID := printf "%s/client-id" $cliLogin.vault.mount }}
+    {{- $_ := set $config.runtime "publicPortalClientIdFile" $primaryID }}
+    {{- $_ := set $config.platform.vault.protected "cliClientBindingFiles" (dict "primaryClientIdFile" $primaryID "vaultClientIdFile" $vaultID) }}
   {{- end }}
   {{- $_ := set $files "config.json" ($config | mustToJson | b64enc) }}
 {{- end }}

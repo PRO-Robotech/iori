@@ -31,6 +31,7 @@
 {{- end -}}
 {{- $configText := required "vaultRoute.configurationJSON is required" $route.configurationJSON -}}
 {{- $config := mustFromJson $configText -}}
+{{- $cliLogin := include "iori.apiCLILogin" . | fromJson -}}
 {{- if not (and (kindIs "map" $config) (eq (toString $config.version) "1") (eq $config.installationId .Values.installationId)) -}}
 {{- fail "vaultRoute configuration must match this installation and version 1" -}}
 {{- end -}}
@@ -58,9 +59,18 @@
   {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.kanameIssuer "audience" $config.kaname.audience) | fromJson -}}
   {{- include "iori.bindVaultPortalClient" (dict "kaname" $config.kaname "bindings" $config.proof "clientIDs" $clientIDs) -}}
 {{- end -}}
+{{- if $cliLogin -}}
+  {{- if or (ne $config.kanameIssuer $cliLogin.vault.kaname.issuer) (ne $config.kaname.audience $cliLogin.vault.kaname.audience)
+            $config.kaname.portalClientId (hasKey $config.proof "cliClientBindingFiles") -}}
+    {{- fail "Vault route must use the same enrolled Kaname issuer, audience and Helm-owned binding as the API" -}}
+  {{- end -}}
+  {{- $_ := set $config.proof "cliClientBindingFiles" (dict "primaryClientIdFile" (printf "%s/primary-client-id" $mount)
+                                                         "vaultClientIdFile" (printf "%s/vault-client-id" $mount)) -}}
+{{- end -}}
 {{- $files := deepCopy ($route.materialFiles | default dict) -}}
 {{- range $key, $contents := $files -}}
   {{- if or (has $key (list "config.json" "body.key" "openbao-ca.crt" "postgres-ca.crt" "route.dsn"))
+            (and $cliLogin (has $key (list "primary-client-id" "vault-client-id")))
             (not (regexMatch `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` $key)) (not (kindIs "string" $contents)) (empty $contents) -}}
   {{- fail "vaultRoute.materialFiles must provide named text materials distinct from its projected files" -}}
   {{- end -}}
@@ -82,6 +92,12 @@
 {{- $_ := set $config.proof "bodyKeyFile" (printf "%s/body.key" $mount) -}}
 {{- $sources := list (dict "secret" (dict "name" "iori-vault-route-connection" "items" (list (dict "key" "dsn" "path" "route.dsn"))))
     (dict "secret" (dict "name" (printf "%s-ca" .Values.postgresql.name) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- if $cliLogin -}}
+  {{- range $mode := list "primary" "vault" -}}
+    {{- $profile := get $cliLogin $mode -}}
+    {{- $sources = append $sources (dict "secret" (dict "name" $profile.secretName "items" (list (dict "key" "client-id" "path" (printf "%s-client-id" $mode))))) -}}
+  {{- end -}}
+{{- end -}}
 {{- $egress := list (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name))))
                          "ports" (list (dict "protocol" "TCP" "port" 5432))) -}}
 {{- range list (dict "namespace" "prt-kaname" "pod" "kaname" "labels" (dict "app" "kaname") "ports" (list 9091 9097))

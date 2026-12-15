@@ -83,7 +83,7 @@
 
 {{- define "iori.portalEnrollment" -}}
 {{- $root := .root -}}
-{{- $portal := $root.Values.portal -}}
+{{- $portal := .profile | default $root.Values.portal -}}
 {{- $input := $portal.enrollment -}}
 {{- $dnsLabel := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
 {{- if not (kindIs "map" $input) -}}
@@ -122,8 +122,8 @@
 {{- $audience := $portal.kaname.audience -}}
 {{- $selected := $portal.loginOnly | default false -}}
 {{- $kaname := lookup "apps/v1" "Deployment" $namespace "kaname" -}}
-{{- if and $selected (not $kaname) -}}
-  {{- fail "explicit portal audience selection requires server lookup of the active Kaname Deployment" -}}
+{{- if and (or $selected .requireInstalled) (not $kaname) -}}
+  {{- fail "portal enrollment requires server lookup of the active Kaname Deployment" -}}
 {{- end -}}
 {{- if $kaname -}}
   {{- $interactive := list -}}
@@ -153,7 +153,7 @@
 {{- end -}}
 {{- $mount := "/var/run/iori/portal-enrollment" -}}
 {{- $tokenMount := "/var/run/iori/portal-enrollment-kubernetes" -}}
-{{- $receiptMount := "/var/run/iori/portal-enrollment-receipt" -}}
+{{- $receiptMount := .receiptMount | default "/var/run/iori/portal-enrollment-receipt" -}}
 {{- $peerURI := printf "spiffe://%s/ns/%s/sa/kaname" $input.kanameTrustDomain $namespace -}}
 {{- $internal := printf "kaname-internal.%s.svc.cluster.local:9091" $namespace -}}
 {{- $peers := dict -}}
@@ -167,6 +167,9 @@
     "issuer" $portal.kaname.issuer "audience" $audience "bootstrapAudience" $input.bootstrapAudience "selectAudience" $selected
     "identityUrl" (printf "https://kaname.%s.svc.cluster.local:9098/iam/v1/me" $namespace) "identityCaFile" (printf "%s/kaname-ca.pem" $mount)
     "mint" $peers.mint "edge" $peers.edge "kubernetes" $kubernetes -}}
+{{- with .projectedID -}}
+  {{- $_ := set $config "projectedClientIdFile" . -}}
+{{- end -}}
 {{- $kanamePeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
 {{- $kanameEgress := dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091) (dict "protocol" "TCP" "port" 9098)) -}}
 {{- dict "mount" $mount "tokenMount" $tokenMount "receiptMount" $receiptMount "config" ($config | mustToJson)

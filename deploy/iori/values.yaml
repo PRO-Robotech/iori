@@ -45,6 +45,8 @@ api:
   sourceRevision: ""
   imagePullSecrets: []
   replicas: 1
+  cliLogin:
+    enabled: false
   materialSecret: iori-api-material
   kanamePublicationImage: ""
   materialFiles: {}

@@ -43,13 +43,14 @@ type VaultConfig struct {
 // ProtectedVault configures the Vault-audience Kaname admission and external
 // route for ordinary OAuth credentials.
 type ProtectedVault struct {
-	Kaname             KanameAdmission   `json:"kaname"`
-	Route              ReferenceOwner    `json:"route"`
-	ProofAudience      string            `json:"proofAudience"`
-	ProjectionAudience string            `json:"projectionAudience"`
-	ClientBindings     map[string]string `json:"clientBindings"`
-	BodyKeyID          string            `json:"bodyKeyId"`
-	BodyKeyFile        string            `json:"bodyKeyFile"`
+	Kaname                KanameAdmission        `json:"kaname"`
+	Route                 ReferenceOwner         `json:"route"`
+	ProofAudience         string                 `json:"proofAudience"`
+	ProjectionAudience    string                 `json:"projectionAudience"`
+	ClientBindings        map[string]string      `json:"clientBindings"`
+	CLIClientBindingFiles *CLIClientBindingFiles `json:"cliClientBindingFiles,omitempty"`
+	BodyKeyID             string                 `json:"bodyKeyId"`
+	BodyKeyFile           string                 `json:"bodyKeyFile"`
 }
 
 type VaultMetadataKey struct {
@@ -89,6 +90,19 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 		if v.Protected == nil || v.Grant != (VaultGrantKey{}) || v.CAFile != "" {
 			return apiruntime.VaultConfig{}, errors.New("protected Vault OAuth requires protected settings and a pinned route")
 		}
+		protected := *v.Protected
+		if files := protected.CLIClientBindingFiles; files != nil {
+			if c.CLILogin == nil || c.CLILogin.Vault == nil || files.PrimaryClientIDFile != c.Runtime.PublicPortalClientIDFile ||
+				files.PrimaryClientIDFile != c.CLILogin.Primary.Kaname.ClientIDFile || files.VaultClientIDFile != c.CLILogin.Vault.Kaname.ClientIDFile {
+				return apiruntime.VaultConfig{}, errors.New("protected Vault binding must use the API and CLI enrollment projections")
+			}
+			var err error
+			protected.ClientBindings, err = files.bind(&protected.Kaname, protected.ClientBindings)
+			if err != nil {
+				return apiruntime.VaultConfig{}, err
+			}
+		}
+		v.Protected = &protected
 		loaded.Protected = &apiruntime.ProtectedVaultConfig{
 			ProofAudience: v.Protected.ProofAudience, ClientBindings: v.Protected.ClientBindings, BodyKeyID: v.Protected.BodyKeyID,
 		}

@@ -22,6 +22,7 @@ type portalEnrollmentConfig struct {
 	Issuer            string           `json:"issuer"`
 	Audience          string           `json:"audience"`
 	SelectAudience    bool             `json:"selectAudience,omitempty"`
+	ProjectedIDFile   string           `json:"projectedClientIdFile,omitempty"`
 	BootstrapAudience string           `json:"bootstrapAudience"`
 	IdentityURL       string           `json:"identityUrl"`
 	IdentityCAFile    string           `json:"identityCaFile"`
@@ -56,6 +57,9 @@ func EnrollPortalClient(ctx context.Context, path, receiptFile string) error {
 	if cfg.Version != 1 || !exactHTTPSOrigin(cfg.PortalOrigin) || !exactHTTPSOrigin(cfg.Issuer) {
 		return errors.New("portal enrollment requires version 1 and exact HTTPS origins")
 	}
+	if cfg.ProjectedIDFile != "" && (receiptFile == "" || cfg.ProjectedIDFile == receiptFile || !validMaterialPath(cfg.ProjectedIDFile)) {
+		return errors.New("portal projection requires separate confirmed receipt and projected client ID paths")
+	}
 	kubeRoots, err := LoadRoots(cfg.Kubernetes.CAFile)
 	if err != nil {
 		return errors.New("cannot load the Kubernetes delivery CA")
@@ -82,10 +86,34 @@ func EnrollPortalClient(ctx context.Context, path, receiptFile string) error {
 			return err
 		}
 	}
+	if cfg.ProjectedIDFile != "" {
+		if err := awaitPortalEnrollmentProjection(ctx, cfg.ProjectedIDFile, clientID); err != nil {
+			return err
+		}
+	}
 	if receiptFile != "" && os.WriteFile(receiptFile, []byte(clientID), 0o600) != nil {
 		return errors.New("could not retain the confirmed portal client ID for readiness")
 	}
 	return nil
+}
+
+func awaitPortalEnrollmentProjection(ctx context.Context, path, clientID string) error {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		projected, err := readEnrolledCLIClientID(path)
+		if err == nil {
+			if projected != clientID {
+				return errors.New("the OAuth client projection differs from the confirmed registration")
+			}
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return errors.New("confirmed OAuth client ID did not reach its Kubernetes projection")
+		case <-ticker.C:
+		}
+	}
 }
 
 func (cfg portalEnrollmentConfig) enroll(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) (string, error) {
