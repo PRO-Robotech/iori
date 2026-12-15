@@ -57,11 +57,18 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 В `IORI_BUNDLE` укажите абсолютный путь к проверенному пакету Iori с каталогом `contracts`. Укажите `KANAME_CATALOG` и `KANAME_INSTALLATION` на `contracts/kaname-catalog.iam.yaml` и `contracts/kaname-installation.iam.yaml`. При установке из исходного Git-дерева той же ревизии их пути — `deploy/kaname/iori.iam.yaml` и `deploy/kaname/iori-installation.iam.yaml`.
 
+В Kind профиль `iori-postgres` создаёт один кластер CNPG с двумя экземплярами для проверки физической репликации. Их роли меняются при переключении primary и видны в метках CNPG. Адрес записи `iori-postgres-rw` следует за текущим primary.
+
+```bash
+kubectl -n prt-iori get pods -l cnpg.io/cluster=iori-postgres -L cnpg.io/instanceRole
+kubectl -n prt-iori get clusters.postgresql.cnpg.io iori-postgres
+```
+
 Передайте `ENROLLMENT_VALUES` и `VAULT_ENROLLMENT_VALUES` с отдельными именами клиентов, именами Secret и HTTPS origin порталов. В `ENROLLMENT_PKI` и `VAULT_ENROLLMENT_PKI` укажите файлы краткоживущих листов регистрации для этих релизов. [Регистрация OAuth-клиентов](helm/kaname-portal-enrollment/README.md)
 
 Для синтетической регистрации в Kind установите `kaname-mailbox` первым релизом в `prt-kaname` и укажите его SMTP endpoint в values Kaname. Для площадки с рабочей доставкой писем укажите её штатный релей. [Тестовый SMTPS и команды приёмки](helm/kaname-test-mailbox/README.md)
 
-Для браузерного входа передайте в Kaname отдельный установочный `KANAME_LOGIN_EDGE_VALUES` из [профиля входа](helm/kaname-auth-edge/README.md). Он выделяет CA полосы входа. Фиксированный профиль Kind сохраняет `https://kaname.prt-kaname.svc.cluster.local:9096` как OAuth issuer. Браузер обращается с этим именем к локально проброшенному порту Envoy. Внутренние клиенты достигают нативного issuer через штатный DNS кластера. Для иной площадки закрепите одну внешнюю HTTPS-строку issuer в Kaname и OpenBao. Нативный порт Kaname обслуживает OAuth, а страницы регистрации и входа публикует `kaname-auth-edge`. Для чтения своих Account и Project через этот origin заранее зарегистрируйте штатного интерактивного OAuth-клиента с аудиторией публичного REST Kaname. [Чтение Account и Project](helm/kaname-auth-edge/README.md#чтение-своего-account-и-project)
+Для браузерного входа передайте в Kaname отдельный установочный `KANAME_LOGIN_EDGE_VALUES` из [профиля входа](helm/kaname-auth-edge/README.md). Он выделяет CA полосы входа. Фиксированный профиль Kind сохраняет `https://kaname.prt-kaname.svc.cluster.local:9096` как OAuth issuer. Браузер обращается с этим именем к локально проброшенному порту Envoy. Внутренние клиенты достигают нативного issuer через штатный DNS кластера. Для иной площадки закрепите одну внешнюю HTTPS-строку issuer в Kaname и OpenBao. Нативный порт Kaname обслуживает OAuth, а страницы регистрации и входа публикует `kaname-auth-edge`. Саморегистрация и вход доступны на страницах Kaname. Пользователь создаёт свою учётную запись через форму регистрации и подтверждает почту. Для дополнительной проверки чтения своих Account и Project через REST с машины оператора можно подключить интерактивного OAuth-клиента. [Чтение Account и Project](helm/kaname-auth-edge/README.md#чтение-своего-account-и-project)
 
 В перечне машинных аудиторий сохраните точный `service` токена реестра `zot.prt-zot.svc.cluster.local`. Zot указывает эту строку в Docker challenge, а Kaname сверяет её с `kaname.authn.clientToken.allowedAudiences` при запуске.
 
