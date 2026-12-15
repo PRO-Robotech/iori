@@ -4,7 +4,7 @@
 {{- fail "portal must be an object" -}}
 {{- end -}}
 {{- range $key := keys $portal -}}
-  {{- if not (has $key (list "enabled" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "materialFiles" "peers")) -}}
+  {{- if not (has $key (list "enabled" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "materialFiles" "transportFiles" "peers")) -}}
   {{- fail "portal has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
@@ -73,7 +73,8 @@
 {{- end -}}
 {{- $addresses := dict "iamAddress" $kaname.iamAddress -}}
 {{- $peerNames := list "ingress" "oauth" "introspection" "iam" "api" -}}
-{{- $requiredFiles := list "tls.crt" "tls.key" "api-ca.pem" "oauth-ca.pem" "oauth-client-secret" "inspection.crt" "inspection.key" "inspection-ca.pem" -}}
+{{- $transportNames := list "tls.crt" "tls.key" "api-ca.pem" "oauth-ca.pem" "inspection.crt" "inspection.key" "inspection-ca.pem" -}}
+{{- $requiredFiles := append $transportNames "oauth-client-secret" -}}
 {{- if hasKey $kaname "sessionRevocationAddress" -}}
   {{- $_ := set $addresses "sessionRevocationAddress" $kaname.sessionRevocationAddress -}}
   {{- $peerNames = append $peerNames "revocation" -}}
@@ -99,8 +100,9 @@
     {{- $acrs = append $acrs $acr -}}
   {{- end -}}
 {{- end -}}
-{{- if not (and (kindIs "slice" $kaname.keys) (not (empty $kaname.keys))) -}}
-{{- fail "portal.kaname.keys must pin the signing keys of the enrolled issuer" -}}
+{{- $useIssuerJWKS := not (hasKey $kaname "keys") -}}
+{{- if and (not $useIssuerJWKS) (not (and (kindIs "slice" $kaname.keys) (not (empty $kaname.keys)))) -}}
+{{- fail "portal.kaname.keys must be omitted for native Kaname JWKS or list the pinned signing keys" -}}
 {{- end -}}
 {{- $keys := list -}}
 {{- $seenKids := dict -}}
@@ -194,6 +196,9 @@
 {{- $identity := dict "origin" $kaname.origin "issuer" $kaname.issuer "audience" $kaname.audience "clientId" $clientID
   "clientSecretFile" (printf "%s/oauth-client-secret" $mount) "oauthCaFile" (printf "%s/oauth-ca.pem" $mount)
   "keys" $keys "introspectionUrl" $kaname.introspectionUrl "iamAddress" $kaname.iamAddress "inspectionTls" $inspection "timeout" "5s" -}}
+{{- if $useIssuerJWKS -}}
+  {{- $_ := set $identity "useIssuerJwks" true -}}
+{{- end -}}
 {{- if hasKey $kaname "sessionRevocationAddress" -}}
   {{- $tls := dict "certificateFile" (printf "%s/revocation.crt" $mount) "keyFile" (printf "%s/revocation.key" $mount)
                   "caFile" (printf "%s/revocation-ca.pem" $mount) -}}
@@ -203,6 +208,31 @@
 {{- $config := dict "version" 1 "origin" $portal.origin "apiOrigin" $portal.apiOrigin "apiCaFile" (printf "%s/api-ca.pem" $mount)
                     "allowedAcrs" $acrs "https" $listener "kaname" $identity | mustToJson -}}
 {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
+{{- if hasKey $portal "transportFiles" -}}
+{{- $transportFiles := $portal.transportFiles -}}
+{{- $transportSecret := (index $materials "tls.crt").secretName -}}
+{{- if not (and (kindIs "map" $transportFiles) (eq (len $transportFiles) (len $transportNames))) -}}
+  {{- fail "portal.transportFiles must contain the seven PEM files of the dedicated transport Secret" -}}
+{{- end -}}
+{{- $payload := dict -}}
+{{- range $file := $transportNames -}}
+  {{- $ref := index $materials $file -}}
+  {{- $value := index $transportFiles $file -}}
+  {{- if not (and (eq $ref.secretName $transportSecret) (eq $ref.key $file) (kindIs "string" $value) (hasPrefix "-----BEGIN " $value)) -}}
+    {{- fail (printf "portal.transportFiles requires a PEM file and exact transport Secret projection for %s" $file) -}}
+  {{- end -}}
+  {{- $_ := set $payload $file ($value | b64enc) -}}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $transportSecret | quote }}
+  namespace: {{ $namespace | quote }}
+type: Opaque
+immutable: true
+data: {{ $payload | toYaml | nindent 2 }}
+---
+{{ end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:

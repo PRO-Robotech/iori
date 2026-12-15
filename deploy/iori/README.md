@@ -72,7 +72,11 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 
 ### Портал входа
 
-После установки `iori-portal-enrollment` включите `portal.enabled`. Передайте образ `iori-portal` по digest, исходную ревизию, HTTPS origins портала и API, данные issuer и аудитории Kaname, доверенные ключи подписи JWT и имена Secrets для TLS и проверок IAM. Укажите точные пары namespace, меток и портов для входа и зависимостей. При регистрации клиента через Helm используйте проекцию `portal.materialFiles.oauth-client-secret` из `iori-portal-oauth` и оставьте `portal.kaname.clientId` пустым. В конфигурации API задайте `runtime.publicPortalClientIdFile=/var/run/iori/api/kaname-portal-client-id`. Этот контейнер получает только OAuth client ID. [Подготовка клиента Kaname](../kind-mvp/prerequisites/helm/kaname-portal-enrollment/README.md)
+После установки `iori-portal-enrollment` включите `portal.enabled`. Передайте образ портала по digest, исходную ревизию, HTTPS origins портала и API, issuer и аудиторию Kaname, а также Secrets для TLS и проверок IAM. При отсутствии `portal.kaname.keys` портал читает ES256 JWKS с внутреннего HTTPS-слушателя Kaname по закреплённому CA. Передайте `portal.transportFiles` через `--set-file` для выпуска одного неизменяемого транспортного Secret тем же Helm-релизом. Имена и ключи этого Secret укажите в `portal.materialFiles`.
+
+Для клиента, зарегистрированного через Helm, укажите `portal.materialFiles.oauth-client-secret` из `iori-portal-oauth` и оставьте `portal.kaname.clientId` пустым. В конфигурации API задайте `runtime.publicPortalClientIdFile=/var/run/iori/api/kaname-portal-client-id`. API получает только OAuth client ID. [Подготовка клиента Kaname](../kind-mvp/prerequisites/helm/kaname-portal-enrollment/README.md)
+
+`portalEdge.enabled=true` создаёт Gateway `iori-public-edge` и HTTPS-маршрут портала. Укажите `portalEdge.tlsSecret` и `portalEdge.backendCAConfigMap`. Helm создаст эти объекты из `portalEdge.materials.publicTLS.{certificate,privateKey}` и `portalEdge.materials.backendCA`, если переданы PEM-файлы. По умолчанию Envoy проверяет DNS SAN `iori-portal.<namespace>.svc.cluster.local`. Для публичного маршрута CLI к API включите `portalEdge.api.enabled` и задайте его отдельные имена и материалы в `portalEdge.api`. Привяжите политики входящего трафика к Pod Envoy в `prt-envoy` с метками `gateway.envoyproxy.io/owning-gateway-name=iori-public-edge` и `gateway.envoyproxy.io/owning-gateway-namespace=<namespace Iori>`.
 
 ### Приватные адаптеры установки
 

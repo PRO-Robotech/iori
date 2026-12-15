@@ -71,6 +71,7 @@ type KanameConfig struct {
 	Timeout       time.Duration
 	TokenProfile  ioricred.Config
 	LiveAdmission access.KanameConfig
+	UseIssuerJWKS bool
 }
 
 // Kaname uses the public authorization-code lane and the private revocation
@@ -85,6 +86,7 @@ type Kaname struct {
 	timeout      time.Duration
 	http         *http.Client
 	verifier     *ioricred.Verifier
+	jwks         *kanameJWKS
 	admission    *access.Kaname
 }
 
@@ -111,10 +113,6 @@ func NewKaname(config KanameConfig) (*Kaname, error) {
 	if err != nil {
 		return nil, err
 	}
-	verifier, err := ioricred.New(config.TokenProfile)
-	if err != nil {
-		return nil, errors.New("invalid Kaname OAuth token profile")
-	}
 	live := config.LiveAdmission
 	if live.Issuer != config.TokenProfile.Issuer || live.Audience != config.TokenProfile.Audience ||
 		live.PortalClientID != config.ClientID || len(live.ServiceAccountClients) != 0 ||
@@ -127,10 +125,23 @@ func NewKaname(config KanameConfig) (*Kaname, error) {
 	if err != nil {
 		return nil, errors.New("could not configure Kaname OAuth admission")
 	}
+	var verifier *ioricred.Verifier
+	var jwks *kanameJWKS
+	if config.UseIssuerJWKS && len(config.TokenProfile.Keys) == 0 {
+		jwks, err = newKanameJWKS(config)
+	} else if !config.UseIssuerJWKS {
+		verifier, err = ioricred.New(config.TokenProfile)
+	} else {
+		err = errors.New("conflicting OAuth token key sources")
+	}
+	if err != nil {
+		_ = admission.Close()
+		return nil, errors.New("invalid Kaname OAuth token profile")
+	}
 	return &Kaname{
 		authorize: *authorize, tokenURL: origin + kanameTokenPath, redirectURI: config.RedirectURI,
 		clientID: config.ClientID, clientSecret: config.ClientSecret, audience: config.TokenProfile.Audience,
-		timeout: config.Timeout, verifier: verifier, admission: admission,
+		timeout: config.Timeout, verifier: verifier, jwks: jwks, admission: admission,
 		http: &http.Client{
 			Transport:     transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -140,6 +151,9 @@ func NewKaname(config KanameConfig) (*Kaname, error) {
 
 func (k *Kaname) Close() error {
 	k.http.CloseIdleConnections()
+	if k.jwks != nil {
+		k.jwks.client.CloseIdleConnections()
+	}
 	return k.admission.Close()
 }
 
@@ -229,7 +243,15 @@ func (k *Kaname) Verify(ctx context.Context, bearer, acr string) (Identity, erro
 	if !validKanameACR(acr) {
 		return Identity{}, ErrInvalidCredential
 	}
-	verified, err := k.verifier.Verify(bearer)
+	verifier := k.verifier
+	if k.jwks != nil {
+		var err error
+		verifier, err = k.jwks.verifier(ctx)
+		if err != nil {
+			return Identity{}, err
+		}
+	}
+	verified, err := verifier.Verify(bearer)
 	if err != nil || !strings.HasPrefix(verified.Credential.SubjectID, "user:") ||
 		verified.Credential.ClientID != k.clientID || !acrlevel.Satisfies(verified.ACR, acr) ||
 		!exactKanameAudience(bearer, k.audience) {

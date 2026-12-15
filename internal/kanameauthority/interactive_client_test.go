@@ -35,6 +35,7 @@ import (
 
 const (
 	testEnrollmentPrefix   = "spiffe://kaname.test/ns/prt-kaname/sa/"
+	testEnrollmentEdge     = "spiffe://kaname.test/ns/prt-iori/sa/kacho-api-gateway"
 	testEnrollmentIssuer   = "https://127.0.0.1:9096"
 	testEnrollmentAudience = "https://iori.test"
 	testEnrollmentID       = "ic-0123456789abcdefg"
@@ -107,6 +108,7 @@ func TestInteractiveClientEnrollmentRejectsUntrustedConfiguration(t *testing.T) 
 	}{
 		{name: "seeder offered as edge", change: func(c *InteractiveClientConfig) { c.Edge.TLS = c.Mint.TLS }},
 		{name: "unexpected edge pin", change: func(c *InteractiveClientConfig) { c.Edge.PeerURI = testEnrollmentPrefix + "other" }},
+		{name: "unexpected edge namespace", change: func(c *InteractiveClientConfig) { c.EdgeNamespace = "prt-kaname" }},
 		{name: "identity for a different issuer host", change: func(c *InteractiveClientConfig) { c.IdentityURL = "https://other.test/iam/v1/me" }},
 		{name: "insecure identity TLS", change: func(c *InteractiveClientConfig) { c.IdentityTLS.InsecureSkipVerify = true }},
 	} {
@@ -139,9 +141,13 @@ func newInteractiveClientFixture(t *testing.T, mode string) (InteractiveClientCo
 	roots := x509.NewCertPool()
 	roots.AddCert(ca.Leaf)
 	issue := func(serial int64, name string, usage x509.ExtKeyUsage) tls.Certificate {
+		namespace := "prt-kaname"
+		if name == "kacho-api-gateway" {
+			namespace = "prt-iori"
+		}
 		template := &x509.Certificate{SerialNumber: big.NewInt(serial), KeyUsage: x509.KeyUsageDigitalSignature,
 			NotBefore: ca.Leaf.NotBefore, NotAfter: ca.Leaf.NotAfter, ExtKeyUsage: []x509.ExtKeyUsage{usage},
-			URIs: []*url.URL{{Scheme: "spiffe", Host: "kaname.test", Path: "/ns/prt-kaname/sa/" + name}}}
+			URIs: []*url.URL{{Scheme: "spiffe", Host: "kaname.test", Path: "/ns/" + namespace + "/sa/" + name}}}
 		if usage == x509.ExtKeyUsageServerAuth {
 			template.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
 		}
@@ -175,7 +181,7 @@ func newInteractiveClientFixture(t *testing.T, mode string) (InteractiveClientCo
 		return Peer{Address: listener.Addr().String(), PeerURI: testEnrollmentPrefix + "kacho-kaname",
 			TLS: &tls.Config{RootCAs: roots, Certificates: []tls.Certificate{client}}}
 	}
-	return InteractiveClientConfig{Mint: peer(seeder), Edge: peer(edge), IdentityURL: identity.URL + bootstrapIdentityPath,
+	return InteractiveClientConfig{Mint: peer(seeder), Edge: peer(edge), EdgeNamespace: "prt-iori", IdentityURL: identity.URL + bootstrapIdentityPath,
 		IdentityTLS: &tls.Config{RootCAs: roots}, Issuer: testEnrollmentIssuer, BootstrapAudience: testEnrollmentIssuer}, fixture
 }
 
@@ -267,7 +273,7 @@ func (f *interactiveClientFixture) client() *iamv1.InteractiveClient {
 
 func (f *interactiveClientFixture) assertActor(ctx context.Context) {
 	f.Helper()
-	assertCaller(f.T, ctx, testEnrollmentPrefix+"kacho-api-gateway")
+	assertCaller(f.T, ctx, testEnrollmentEdge)
 	md, _ := metadata.FromIncomingContext(ctx)
 	ids, types := md.Get("x-kacho-principal-id"), md.Get("x-kacho-principal-type")
 	if len(ids) != 1 || ids[0] != bootstrapPrincipalID || len(types) != 1 || types[0] != "service_account" || len(md.Get("authorization")) != 0 || f.confirmations.Load() == 0 {

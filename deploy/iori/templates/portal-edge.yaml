@@ -1,0 +1,269 @@
+{{- define "iori.portalEdgeDNSName" -}}
+{{- $label := `[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?` -}}
+{{- $name := .name -}}
+{{- if not (and (kindIs "string" $name) (le (len $name) 253) (regexMatch (printf `^%s(\.%s)*$` $label $label) $name)) -}}
+  {{- fail (printf "%s requires an exact DNS name" .field) -}}
+{{- end -}}
+{{- $name -}}
+{{- end -}}
+
+{{- define "iori.portalEdgeOrigin" -}}
+{{- if not (and (kindIs "string" .origin) (regexMatch `^https://[-a-z0-9.]+(:[1-9][0-9]{0,4})?$` .origin)) -}}
+  {{- fail (printf "%s must be an exact HTTPS origin" .field) -}}
+{{- end -}}
+{{- $parts := splitList ":" (trimPrefix "https://" .origin) -}}
+{{- $hostname := include "iori.portalEdgeDNSName" (dict "field" .field "name" (first $parts)) -}}
+{{- if regexMatch `^[0-9.]+$` $hostname -}}
+  {{- fail (printf "%s must use a DNS hostname" .field) -}}
+{{- end -}}
+{{- $port := 443 -}}
+{{- if eq (len $parts) 2 -}}
+  {{- $port = int (last $parts) -}}
+  {{- if or (eq $port 443) (gt $port 65535) -}}
+    {{- fail (printf "%s must use a valid nondefault port or omit it" .field) -}}
+  {{- end -}}
+{{- end -}}
+{{- dict "hostname" $hostname "port" $port | toJson -}}
+{{- end -}}
+
+{{- define "iori.portalEdgePeer" -}}
+{{- if and (kindIs "map" .peer) (eq .peer.namespace .namespace) (kindIs "map" .peer.podLabels) -}}
+  {{- if and (eq (get .peer.podLabels "gateway.envoyproxy.io/owning-gateway-name") .gateway)
+             (eq (get .peer.podLabels "gateway.envoyproxy.io/owning-gateway-namespace") .gatewayNamespace) -}}
+    {{- print "true" -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- if hasKey .Values "portalEdge" -}}
+{{- $edge := .Values.portalEdge -}}
+{{- if not (kindIs "map" $edge) -}}
+  {{- fail "portalEdge must be a map" -}}
+{{- end -}}
+{{- range $key := keys $edge -}}
+  {{- if not (has $key (list "enabled" "gatewayClassName" "controllerNamespace" "serviceType" "tlsSecret" "backendCAConfigMap" "backendHostname" "materials" "api")) -}}
+    {{- fail "portalEdge has an unsupported option" -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (hasKey $edge "enabled") (not (kindIs "bool" $edge.enabled)) -}}
+  {{- fail "portalEdge.enabled must be a boolean" -}}
+{{- end -}}
+{{- if $edge.enabled -}}
+{{- $portal := .Values.portal | default dict -}}
+{{- if not $portal.enabled -}}
+  {{- fail "portalEdge.enabled requires portal.enabled" -}}
+{{- end -}}
+{{- $apiEdge := dict -}}
+{{- if hasKey $edge "api" -}}
+  {{- $apiEdge = $edge.api -}}
+  {{- if not (kindIs "map" $apiEdge) -}}
+    {{- fail "portalEdge.api must be a map" -}}
+  {{- end -}}
+  {{- range $key := keys $apiEdge -}}
+    {{- if not (has $key (list "enabled" "tlsSecret" "backendCAConfigMap" "backendHostname" "materials")) -}}
+      {{- fail "portalEdge.api has an unsupported option" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (hasKey $apiEdge "enabled") (not (kindIs "bool" $apiEdge.enabled)) -}}
+    {{- fail "portalEdge.api.enabled must be a boolean" -}}
+  {{- end -}}
+{{- end -}}
+{{- $name := "iori-public-edge" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $class := include "iori.portalEdgeDNSName" (dict "field" "portalEdge.gatewayClassName" "name" ($edge.gatewayClassName | default "envoy")) -}}
+{{- $controllerNamespace := $edge.controllerNamespace | default "prt-envoy" -}}
+{{- if not (and (kindIs "string" $controllerNamespace) (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` $controllerNamespace)) -}}
+  {{- fail "portalEdge.controllerNamespace requires an exact namespace" -}}
+{{- end -}}
+{{- $serviceType := $edge.serviceType | default "ClusterIP" -}}
+{{- if not (has $serviceType (list "ClusterIP" "NodePort")) -}}
+  {{- fail "portalEdge.serviceType must be ClusterIP or NodePort" -}}
+{{- end -}}
+{{- $peerScope := dict "namespace" $controllerNamespace "gateway" $name "gatewayNamespace" $namespace -}}
+{{- if not (include "iori.portalEdgePeer" (merge (dict "peer" (get ($portal.peers | default dict) "ingress")) $peerScope)) -}}
+  {{- fail "portal.peers.ingress must select the Iori public Gateway proxy in portalEdge.controllerNamespace" -}}
+{{- end -}}
+{{- $portalOrigin := include "iori.portalEdgeOrigin" (dict "origin" $portal.origin "field" "portal.origin") | fromJson -}}
+{{- $portalPaths := list (dict "type" "PathPrefix" "value" "/cli/v1")
+                          (dict "type" "PathPrefix" "value" "/environments")
+                          (dict "type" "Exact" "value" "/assets/revision.js") -}}
+{{- $routes := list (dict "name" "portal" "service" "iori-portal" "sectionName" "https" "origin" $portalOrigin
+                          "inputs" $edge "inputPath" "portalEdge" "paths" $portalPaths) -}}
+{{- if $apiEdge.enabled -}}
+  {{- $api := .Values.api | default dict -}}
+  {{- if not $api.enabled -}}
+    {{- fail "portalEdge.api.enabled requires api.enabled" -}}
+  {{- end -}}
+  {{- $found := false -}}
+  {{- range (get ($api.peers | default dict) "public") -}}
+    {{- if include "iori.portalEdgePeer" (merge (dict "peer" .) $peerScope) -}}
+      {{- $found = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not $found -}}
+    {{- fail "api.peers.public must include the Iori public Gateway proxy in portalEdge.controllerNamespace" -}}
+  {{- end -}}
+  {{- $apiOrigin := include "iori.portalEdgeOrigin" (dict "origin" $portal.apiOrigin "field" "portal.apiOrigin") | fromJson -}}
+  {{- if deepEqual $portalOrigin $apiOrigin -}}
+    {{- fail "portal.origin and portal.apiOrigin must use distinct HTTPS listeners" -}}
+  {{- end -}}
+  {{- $routes = append $routes (dict "name" "api" "service" "iori-api" "sectionName" "public" "origin" $apiOrigin
+                                    "inputs" $apiEdge "inputPath" "portalEdge.api" "paths" (list (dict "type" "PathPrefix" "value" "/"))) -}}
+{{- end -}}
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+spec:
+  mergeType: StrategicMerge
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        name: {{ $name }}-envoy
+        type: {{ $serviceType }}
+  telemetry:
+    accessLog:
+      disable: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace | quote }}
+spec:
+  gatewayClassName: {{ $class | quote }}
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: {{ $name }}
+  listeners:
+    {{- range $routes }}
+    - name: {{ .name }}-https
+      protocol: HTTPS
+      port: {{ int .origin.port }}
+      hostname: {{ .origin.hostname | quote }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ include "iori.portalEdgeDNSName" (dict "field" (printf "%s.tlsSecret" .inputPath) "name" .inputs.tlsSecret) | quote }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+    {{- end }}
+{{- $inlineSecrets := dict }}
+{{- $inlineCAs := dict }}
+{{- range $routes }}
+{{- $tlsSecret := .inputs.tlsSecret }}
+{{- $backendCA := include "iori.portalEdgeDNSName" (dict "field" (printf "%s.backendCAConfigMap" .inputPath) "name" .inputs.backendCAConfigMap) }}
+{{- $backendHostname := include "iori.portalEdgeDNSName" (dict "field" (printf "%s.backendHostname" .inputPath) "name" (.inputs.backendHostname | default (printf "%s.%s.svc.cluster.local" .service $namespace))) }}
+{{- if regexMatch `^[0-9.]+$` $backendHostname }}
+  {{- fail (printf "%s.backendHostname must use a DNS hostname" .inputPath) }}
+{{- end }}
+{{- $source := printf "%s.materials" .inputPath }}
+{{- if hasKey .inputs "materials" }}
+  {{- $materials := .inputs.materials }}
+  {{- if not (kindIs "map" $materials) }}
+    {{- fail (printf "%s must be a map" $source) }}
+  {{- end }}
+  {{- range $key := keys $materials }}
+    {{- if not (has $key (list "publicTLS" "backendCA")) }}
+      {{- fail (printf "%s has an unsupported option" $source) }}
+    {{- end }}
+  {{- end }}
+  {{- if hasKey $materials "publicTLS" }}
+    {{- $pair := $materials.publicTLS }}
+    {{- if not (and (kindIs "map" $pair) (eq (len $pair) 2) (kindIs "string" $pair.certificate) (kindIs "string" $pair.privateKey)
+                    (hasPrefix "-----BEGIN CERTIFICATE-----" (trim $pair.certificate))
+                    (regexMatch `^-----BEGIN (RSA |EC )?PRIVATE KEY-----` (trim $pair.privateKey))) }}
+      {{- fail (printf "%s.publicTLS requires both a PEM certificate and a PEM privateKey" $source) }}
+    {{- end }}
+    {{- if hasKey $inlineSecrets $tlsSecret }}
+      {{- fail "portalEdge inline TLS Secret names must be unique" }}
+    {{- end }}
+    {{- $_ := set $inlineSecrets $tlsSecret true }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $tlsSecret | quote }}
+  namespace: {{ $namespace | quote }}
+type: kubernetes.io/tls
+immutable: true
+data:
+  tls.crt: {{ $pair.certificate | b64enc | quote }}
+  tls.key: {{ $pair.privateKey | b64enc | quote }}
+  {{- end }}
+  {{- if hasKey $materials "backendCA" }}
+    {{- if not (and (kindIs "string" $materials.backendCA) (hasPrefix "-----BEGIN CERTIFICATE-----" (trim $materials.backendCA))) }}
+      {{- fail (printf "%s.backendCA requires a PEM certificate" $source) }}
+    {{- end }}
+    {{- if hasKey $inlineCAs $backendCA }}
+      {{- fail "portalEdge inline backend CA ConfigMap names must be unique" }}
+    {{- end }}
+    {{- $_ := set $inlineCAs $backendCA true }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $backendCA | quote }}
+  namespace: {{ $namespace | quote }}
+immutable: true
+data:
+  ca.crt: {{ $materials.backendCA | quote }}
+  {{- end }}
+{{- end }}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ $name }}-{{ .name }}
+  namespace: {{ $namespace | quote }}
+spec:
+  parentRefs:
+    - name: {{ $name }}
+      sectionName: {{ .name }}-https
+  hostnames: [{{ .origin.hostname | quote }}]
+  rules:
+    - matches:
+        {{- range .paths }}
+        - path:
+            type: {{ .type }}
+            value: {{ .value | quote }}
+        {{- end }}
+      backendRefs:
+        - group: ""
+          kind: Service
+          name: {{ .service }}
+          port: 443
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: {{ $name }}-{{ .name }}
+  namespace: {{ $namespace | quote }}
+spec:
+  targetRefs:
+    - group: ""
+      kind: Service
+      name: {{ .service }}
+      sectionName: {{ .sectionName }}
+  validation:
+    hostname: {{ $backendHostname | quote }}
+    subjectAltNames:
+      - type: Hostname
+        hostname: {{ $backendHostname | quote }}
+    caCertificateRefs:
+      - group: ""
+        kind: ConfigMap
+        name: {{ $backendCA | quote }}
+{{- end }}
+{{- end }}
+{{- end }}

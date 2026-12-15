@@ -22,6 +22,7 @@ HELM_ASSETS = (
     "deploy/iori/templates/api.yaml",
     "deploy/iori/templates/components.yaml",
     "deploy/iori/templates/database-credentials.yaml",
+    "deploy/iori/templates/portal-edge.yaml",
     "deploy/iori/templates/portal.yaml",
     "deploy/iori/templates/postgresql.yaml",
     "deploy/iori/templates/registry-owner.yaml",

@@ -70,7 +70,8 @@ func EnrollPortalClient(ctx context.Context, path string) error {
 		return err
 	}
 	registrar, err := kanameauthority.OpenInteractiveClient(kanameauthority.InteractiveClientConfig{
-		Mint: mint, Edge: edge, IdentityURL: cfg.IdentityURL, Issuer: cfg.Issuer, BootstrapAudience: cfg.BootstrapAudience,
+		Mint: mint, Edge: edge, EdgeNamespace: cfg.Kubernetes.Namespace,
+		IdentityURL: cfg.IdentityURL, Issuer: cfg.Issuer, BootstrapAudience: cfg.BootstrapAudience,
 		IdentityTLS: &tls.Config{RootCAs: identityRoots, MinVersion: tls.VersionTLS12},
 	})
 	if err != nil {

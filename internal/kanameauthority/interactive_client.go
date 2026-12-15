@@ -60,6 +60,7 @@ const interactiveCreateTimeout = 20 * time.Second
 // IdentityTLS supplying server roots. Each connection verifies its hostname.
 type InteractiveClientConfig struct {
 	Mint, Edge        Peer
+	EdgeNamespace     string
 	IdentityURL       string
 	IdentityTLS       *tls.Config
 	Issuer            string
@@ -118,8 +119,13 @@ func OpenInteractiveClient(config InteractiveClientConfig) (*InteractiveClientPr
 		return nil, errPeer
 	}
 	prefix := "spiffe://" + identity.Host + "/ns/" + parts[2] + "/sa/"
+	edgeNamespace := config.EdgeNamespace
+	if edgeNamespace == "" {
+		edgeNamespace = parts[2]
+	}
+	edgeURI := "spiffe://" + identity.Host + "/ns/" + edgeNamespace + "/sa/kacho-api-gateway"
 	if !ownerhttp.MatchesPeerURI(mintLeaf, prefix+"kacho-bootstrap-seeder") ||
-		!ownerhttp.MatchesPeerURI(edgeLeaf, prefix+"kacho-api-gateway") ||
+		!ownerhttp.ValidPeerURI(edgeURI) || !ownerhttp.MatchesPeerURI(edgeLeaf, edgeURI) ||
 		bytes.Equal(mintLeaf.RawSubjectPublicKeyInfo, edgeLeaf.RawSubjectPublicKeyInfo) {
 		return nil, errIdentities
 	}

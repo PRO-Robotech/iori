@@ -41,6 +41,7 @@ type PortalKaname struct {
 	ClientSecretFile  string                   `json:"clientSecretFile"`
 	OAuthCAFile       string                   `json:"oauthCaFile"`
 	Keys              []ioricred.KeyConfig     `json:"keys"`
+	UseIssuerJWKS     bool                     `json:"useIssuerJwks,omitempty"`
 	IntrospectionURL  string                   `json:"introspectionUrl"`
 	IAMAddress        string                   `json:"iamAddress"`
 	InspectionTLS     MTLS                     `json:"inspectionTls"`
@@ -138,7 +139,7 @@ func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
 			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: c.ClientID, Keys: c.Keys,
 			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
 		},
-		LiveAdmission: admission,
+		LiveAdmission: admission, UseIssuerJWKS: c.UseIssuerJWKS,
 	})
 }
 
