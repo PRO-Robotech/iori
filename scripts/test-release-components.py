@@ -217,6 +217,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 path = self.bundle / asset
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(content)
+                path.chmod(0o644)
                 self.metadata["siteAssets"][asset] = {
                     "path": asset, "sha256": hashlib.sha256(content).hexdigest(),
                 }
