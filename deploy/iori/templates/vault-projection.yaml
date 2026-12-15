@@ -14,6 +14,10 @@
                  (regexMatch `^[a-f0-9]{40}$` $projection.sourceRevision)) -}}
   {{- fail "vaultProjection requires an iori-vault-projection-owner OCI digest and full source revision" -}}
 {{- end -}}
+{{- if or (ne $projection.sourceRevision .Values.api.sourceRevision) (ne $projection.sourceRevision $wal.sourceRevision)
+          (and .Values.vaultRoute.enabled (ne $projection.sourceRevision .Values.vaultRoute.sourceRevision)) -}}
+  {{- fail "vaultProjection, API, WAL owner and enabled Vault route require the same source revision" -}}
+{{- end -}}
 {{- if not (and (kindIs "string" $projection.reconcile.schedule) (not (empty (trim $projection.reconcile.schedule)))
                  (not (regexMatch `(^|[[:space:]])(TZ|CRON_TZ)=` $projection.reconcile.schedule))
                  (kindIs "bool" $projection.reconcile.suspend)) -}}
@@ -193,6 +197,12 @@ spec:
             matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
         - podSelector:
             matchLabels: {app.kubernetes.io/name: iori-vault-route, app.kubernetes.io/instance: iori-vault-route}
+        {{- if $config.proof.workloadCallers }}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-workload-delivery-owner, app.kubernetes.io/instance: iori-workload-delivery-owner}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-vault-route, app.kubernetes.io/instance: iori-vault-workload-route}
+        {{- end }}
       ports: [{protocol: TCP, port: 8443}]
   {{- else }}
   ingress: []
