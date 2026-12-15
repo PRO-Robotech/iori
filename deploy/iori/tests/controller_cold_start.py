@@ -34,12 +34,13 @@ CONFIG = {
 
 
 class ControllerColdStartTests(unittest.TestCase):
-    def render(self, config, error=None, kubeconfig=None):
+    def render(self, config, error=None, kubeconfig=None, overrides=None):
         profile = {
             "enabled": True, "image": IMAGE, "sourceRevision": REVISION,
             "enrollmentSecret": SECRET, "materialFiles": {"config.json": json.dumps(config)},
             "egressPeers": [{"namespace": "prt-kaname", "podLabels": {"app": "kaname"}, "port": 9096}],
         }
+        profile.update(overrides or {})
         args = ["--dry-run=client"]
         if kubeconfig is not None:
             profile["enrollmentRelease"] = ENROLLMENT
@@ -135,6 +136,45 @@ class ControllerColdStartTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 thread.join()
+
+    def test_federated_controller_uses_only_its_bound_native_token_request(self):
+        config = deepcopy(CONFIG)
+        config["iori"]["federatedCredential"] = {
+            "issuance": {"origin": ISSUER},
+            "clientId": "soc0123456789abcdefg",
+            "kubernetes": {
+                "origin": "https://kubernetes.default.svc",
+                "issuer": "https://kubernetes.default.svc.cluster.local",
+                "serviceAccount": "iori-controller",
+                "caFile": "/var/run/iori/kubernetes/ca.crt",
+                "tokenFile": "/var/run/iori/kubernetes/token",
+            },
+        }
+        del config["iori"]["enrolledCredential"]
+        values = {"enrollmentSecret": "", "federationAPIServer": {"cidr": "10.96.0.1/32", "port": 443}}
+        docs = self.render(config, overrides=values)
+        self.assertEqual(docs["Role"]["rules"], [{
+            "apiGroups": [""], "resources": ["serviceaccounts/token"], "resourceNames": ["iori-controller"],
+            "verbs": ["create"],
+        }])
+        self.assertEqual(docs["ServiceAccount"]["metadata"]["name"], "iori-controller")
+        pod = docs["Deployment"]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "iori-controller")
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertNotIn("initContainers", pod)
+        self.assertEqual({volume["name"] for volume in pod["volumes"]}, {"material", "controller-kubernetes", "ops"})
+        names = {env["name"]: env["valueFrom"]["fieldRef"]["fieldPath"] for env in pod["containers"][0]["env"]}
+        self.assertEqual(names, {"IORI_CONTROLLER_POD_NAME": "metadata.name", "IORI_CONTROLLER_POD_UID": "metadata.uid",
+                                 "IORI_CONTROLLER_POD_NAMESPACE": "metadata.namespace"})
+        policy = docs["ValidatingAdmissionPolicy"]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertIn('object.spec.audiences == ["https://kaname.fixture.test"]', policy["validations"][0]["expression"])
+        self.assertIn("request.userInfo.extra['authentication.kubernetes.io/pod-uid']", policy["validations"][1]["expression"])
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding"]["spec"]["validationActions"], ["Deny"])
+        self.assertEqual(docs["NetworkPolicy"]["spec"]["egress"][1]["to"], [{"ipBlock": {"cidr": "10.96.0.1/32"}}])
+        self.render(config, overrides={**values, "enrollmentSecret": SECRET}, error="exactly one native credential")
+        self.render(config, overrides={**values, "federationAPIServer": {"cidr": "10.0.0.0/8", "port": 443}},
+                    error="requires an exact IP CIDR")
 
     def test_rejects_implicit_and_mixed_profiles(self):
         for key, value, message in (

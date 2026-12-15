@@ -108,6 +108,7 @@ type ControllerCredentialMinter struct {
 	profile   ControllerCredentialProfile
 	client    *http.Client
 	key       *ecdsa.PrivateKey
+	federated func(context.Context) ([]byte, error)
 	keyExpiry time.Time
 	maxTTL    time.Duration
 	verifier  *ioricred.Verifier
@@ -118,11 +119,6 @@ func (*ControllerCredentialMinter) Format(state fmt.State, _ rune) {
 }
 
 func OpenControllerCredentialMinter(cfg ControllerCredentialMinterConfig) (*ControllerCredentialMinter, error) {
-	if !cfg.Profile.valid() || cfg.Issuance.Origin != cfg.Profile.Issuer ||
-		cfg.MaxTokenTTL < time.Second || cfg.MaxTokenTTL > controllerMaximumTTL || cfg.MaxTokenTTL%time.Second != 0 ||
-		!cfg.KeyExpiresAt.After(time.Now()) {
-		return nil, errControllerConfiguration
-	}
 	key, err := parseControllerPrivateKey(cfg.PrivateKey)
 	if err != nil {
 		return nil, err
@@ -133,37 +129,49 @@ func OpenControllerCredentialMinter(cfg ControllerCredentialMinterConfig) (*Cont
 			return nil, errControllerConfiguration
 		}
 	}
+	minter, err := newControllerTokenMinter(cfg.Profile, cfg.Issuance, cfg.TokenKeys, cfg.ReadTokenKey, cfg.KeyExpiresAt, cfg.MaxTokenTTL)
+	if err != nil {
+		return nil, err
+	}
+	minter.key = key
+	return minter, nil
+}
+
+func newControllerTokenMinter(profile ControllerCredentialProfile, issuance ControllerEnrollmentHTTPSPeer, keys []ioricred.KeyConfig,
+	readKey func(string, int) ([]byte, error), expiresAt time.Time, maxTTL time.Duration,
+) (*ControllerCredentialMinter, error) {
+	if !profile.valid() || issuance.Origin != profile.Issuer ||
+		maxTTL < time.Second || maxTTL > controllerMaximumTTL || maxTTL%time.Second != 0 ||
+		!expiresAt.After(time.Now()) {
+		return nil, errControllerConfiguration
+	}
 	verifier, err := ioricred.New(ioricred.Config{
-		Issuer: cfg.Profile.Issuer, Audience: cfg.Profile.Audience, Keys: cfg.TokenKeys, ReadKeyPEM: cfg.ReadTokenKey,
-		ServiceAccountClients: map[string]string{cfg.Profile.ClientID: cfg.Profile.ServiceAccountID},
+		Issuer: profile.Issuer, Audience: profile.Audience, Keys: keys, ReadKeyPEM: readKey,
+		ServiceAccountClients: map[string]string{profile.ClientID: profile.ServiceAccountID},
 	})
 	if err != nil {
 		return nil, errControllerConfiguration
 	}
-	client, err := newControllerHTTPSClient(cfg.Issuance)
+	client, err := newControllerHTTPSClient(issuance)
 	if err != nil {
 		return nil, err
 	}
-	return &ControllerCredentialMinter{profile: cfg.Profile, client: client, key: key,
-		keyExpiry: cfg.KeyExpiresAt, maxTTL: cfg.MaxTokenTTL, verifier: verifier}, nil
+	return &ControllerCredentialMinter{profile: profile, client: client,
+		keyExpiry: expiresAt, maxTTL: maxTTL, verifier: verifier}, nil
 }
 
 func (m *ControllerCredentialMinter) Close() { m.client.CloseIdleConnections() }
 
-// Mint presents a unique, short-lived private_key_jwt assertion to native
-// Kaname. It accepts one exact audience and never returns an unverified token.
+// Mint presents one fresh assertion to native Kaname for the exact profile
+// audience and verifies the signed result before use.
 func (m *ControllerCredentialMinter) Mint(ctx context.Context) (ControllerAccessToken, error) {
 	started := time.Now().UTC().Truncate(time.Second)
 	if !m.keyExpiry.After(started) || ctx.Err() != nil {
 		return ControllerAccessToken{}, errControllerExchange
 	}
-	assertion, err := m.clientAssertion(started)
+	form, err := m.credentialForm(ctx, started)
 	if err != nil {
 		return ControllerAccessToken{}, errControllerExchange
-	}
-	form := url.Values{
-		"grant_type": {tokenpolicy.GrantTypeClientCredentials}, "client_assertion_type": {tokenpolicy.ClientAssertionType},
-		"client_assertion": {assertion}, "audience": {m.profile.Audience},
 	}
 	raw, err := controllerJSONRequest(ctx, m.client, http.MethodPost, m.profile.Issuer+controllerTokenPath,
 		"application/x-www-form-urlencoded", strings.NewReader(form.Encode()), nil)
@@ -172,6 +180,26 @@ func (m *ControllerCredentialMinter) Mint(ctx context.Context) (ControllerAccess
 	}
 	defer clear(raw)
 	return m.verifyAccessToken(raw, started)
+}
+
+func (m *ControllerCredentialMinter) credentialForm(ctx context.Context, started time.Time) (url.Values, error) {
+	if m.federated != nil {
+		assertion, err := m.federated(ctx)
+		defer clear(assertion)
+		if err != nil || len(assertion) > ioriclient.MaxOriginalBearerBytes || !federatedControllerAssertion.Match(assertion) {
+			return nil, errControllerExchange
+		}
+		return url.Values{"grant_type": {tokenpolicy.GrantTypeJWTBearer}, "assertion": {string(assertion)},
+			"audience": {m.profile.Audience}}, nil
+	}
+	assertion, err := m.clientAssertion(started)
+	if err != nil {
+		return nil, err
+	}
+	return url.Values{
+		"grant_type": {tokenpolicy.GrantTypeClientCredentials}, "client_assertion_type": {tokenpolicy.ClientAssertionType},
+		"client_assertion": {assertion}, "audience": {m.profile.Audience},
+	}, nil
 }
 
 func (m *ControllerCredentialMinter) clientAssertion(issuedAt time.Time) (string, error) {

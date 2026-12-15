@@ -22,6 +22,9 @@ type assignmentControllerCredential struct {
 }
 
 func (cfg assignmentControllerIori) openCredential(installation, peerURI string) (func(context.Context) (string, error), func(), error) {
+	if cfg.FederatedCredential != nil {
+		return cfg.openFederatedCredential(peerURI)
+	}
 	enrolled := cfg.EnrolledCredential
 	if enrolled == nil {
 		if !validMaterialPath(cfg.BearerFile) {

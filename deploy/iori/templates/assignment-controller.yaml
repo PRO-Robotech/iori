@@ -13,10 +13,6 @@
                  (regexMatch `^[a-f0-9]{40}$` $profile.sourceRevision)) }}
   {{- fail "assignmentController requires a digest-pinned controller image and source revision" }}
 {{- end }}
-{{- $credential := required "assignmentController.enrollmentSecret is required" $profile.enrollmentSecret -}}
-{{- if not (and (le (len $credential) 253) (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $credential)) }}
-  {{- fail "assignmentController.enrollmentSecret must name the exact installed credential Secret" }}
-{{- end }}
 {{- if not (kindIs "map" $profile.materialFiles) }}
   {{- fail "assignmentController.materialFiles must map names to text files" }}
 {{- end }}
@@ -24,6 +20,36 @@
 {{- $config := mustFromJson $configFile -}}
 {{- $iori := get $config "iori" | default dict -}}
 {{- $enrolled := get $iori "enrolledCredential" | default dict -}}
+{{- $isFederated := hasKey $iori "federatedCredential" -}}
+{{- $federation := get $iori "federatedCredential" | default dict -}}
+{{- $fedKube := get $federation "kubernetes" | default dict -}}
+{{- $fedIssuer := get (get $federation "issuance" | default dict) "origin" | default "" -}}
+{{- $kubePeer := $profile.federationAPIServer | default dict -}}
+{{- $credential := "" -}}
+{{- if $isFederated -}}
+  {{- if or (hasKey $iori "enrolledCredential") $profile.enrollmentSecret $profile.enrollmentRelease -}}
+    {{- fail "assignmentController requires exactly one native credential mode" -}}
+  {{- end -}}
+  {{- if not (and (eq .Release.Namespace "prt-iori") (kindIs "map" $federation) (kindIs "map" $fedKube)
+                  (eq $fedKube.serviceAccount $name)
+                  (eq $fedKube.caFile (printf "%s/ca.crt" $kubeMount))
+                  (eq $fedKube.tokenFile (printf "%s/token" $kubeMount))
+                  (regexMatch `^https://[^/[:space:]]+$` $fedIssuer)
+                  (regexMatch `^soc[0-9a-hjkmnp-tv-z]{17}$` (get $federation "clientId" | default ""))) -}}
+    {{- fail "assignmentController federation requires the exact controller ServiceAccount, projected Kubernetes credential and Kaname client" -}}
+  {{- end -}}
+  {{- if not (and (kindIs "map" $kubePeer)
+                  (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}/32$|^[0-9a-fA-F:]+/128$` (get $kubePeer "cidr" | default ""))
+                  (regexMatch `^[1-9][0-9]{0,4}$` (toString (get $kubePeer "port")))
+                  (le (int (get $kubePeer "port")) 65535)) -}}
+    {{- fail "assignmentController federationAPIServer requires an exact IP CIDR and TCP port" -}}
+  {{- end -}}
+{{- else -}}
+  {{- $credential = required "assignmentController.enrollmentSecret is required" $profile.enrollmentSecret -}}
+  {{- if not (and (le (len $credential) 253) (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $credential)) -}}
+    {{- fail "assignmentController.enrollmentSecret must name the exact installed credential Secret" -}}
+  {{- end -}}
+{{- end -}}
 {{- $environments := $config.environments | default list -}}
 {{- $projects := $config.projectTemplates | default list -}}
 {{- $hasAccountTemplate := hasKey $config "accountTemplate" -}}
@@ -37,8 +63,8 @@
 {{- if not (and (eq (toString $config.version) "1") (eq $config.installationId .Values.installationId)
                  (or (not (hasKey $config "environments")) (kindIs "slice" $config.environments))
                  (or (not (hasKey $config "projectTemplates")) (kindIs "slice" $config.projectTemplates))
-                 (not $iori.bearerFile) (eq $enrolled.receiptFile (printf "%s/profile.json" $certificateMount))
-                 (eq $enrolled.privateKeyFile (printf "%s/private-key.pem" $certificateMount))) }}
+                 (not $iori.bearerFile) (or $isFederated (and (eq $enrolled.receiptFile (printf "%s/profile.json" $certificateMount))
+                 (eq $enrolled.privateKeyFile (printf "%s/private-key.pem" $certificateMount))))) }}
   {{- fail "assignmentController requires the exact installation, target enrollment lists and the projected key profile" }}
 {{- end }}
 {{- if $coldStart -}}
@@ -114,6 +140,10 @@
 {{- if eq $material $credential }}
   {{- fail "assignment controller configuration and credential must use separate Secrets" }}
 {{- end }}
+{{- if $isFederated }}
+{{- include "iori.controllerFederationRBAC" (dict "namespace" .Release.Namespace "name" $name "audience" $fedIssuer) }}
+---
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -157,6 +187,11 @@ spec:
   ingress: []
   egress:
     {{- $egress | toYaml | nindent 4 }}
+    {{- if $isFederated }}
+    - to:
+        - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
+      ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
+    {{- end }}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: kube-system}
@@ -186,7 +221,9 @@ spec:
         {{- end }}
     spec:
       automountServiceAccountToken: false
-      {{- if $enrollment }}
+      {{- if $isFederated }}
+      serviceAccountName: {{ $name | quote }}
+      {{- else if $enrollment }}
       serviceAccountName: {{ $enrollment | quote }}
       {{- end }}
       enableServiceLinks: false
@@ -247,9 +284,22 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 1
           resources: {{ $profile.resources | toYaml | nindent 12 }}
+          {{- if $isFederated }}
+          env:
+            - name: IORI_CONTROLLER_POD_NAMESPACE
+              valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: IORI_CONTROLLER_POD_NAME
+              valueFrom: {fieldRef: {fieldPath: metadata.name}}
+            - name: IORI_CONTROLLER_POD_UID
+              valueFrom: {fieldRef: {fieldPath: metadata.uid}}
+          {{- end }}
           volumeMounts:
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
+            {{- if $isFederated }}
+            - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
+            {{- else }}
             - {name: credential, mountPath: {{ $certificateMount | quote }}, readOnly: true}
+            {{- end }}
             {{- if not $coldStart }}
             - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
             {{- end }}
@@ -263,6 +313,18 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: material
           secret: {secretName: {{ $material | quote }}, defaultMode: 0440}
+        {{- if $isFederated }}
+        - name: controller-kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+        {{- else }}
         - name: credential
           secret:
             secretName: {{ $credential | quote }}
@@ -271,6 +333,7 @@ spec:
             optional: true
             {{- end }}
             items: [{key: profile.json, path: profile.json}, {key: private-key.pem, path: private-key.pem}]
+        {{- end }}
         {{- if $enrollment }}
         - name: enrollment
           projected:
@@ -295,3 +358,75 @@ spec:
                   {{- end }}
         {{- end }}
 {{- end }}
+{{- define "iori.controllerFederationRBAC" -}}
+{{- $policy := printf "%s-federation" .name -}}
+{{- $subject := printf "system:serviceaccount:%s:%s" .namespace .name -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .name | quote }}
+  namespace: {{ .namespace | quote }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $policy | quote }}
+  namespace: {{ .namespace | quote }}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    resourceNames: [{{ .name | quote }}]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $policy | quote }}
+  namespace: {{ .namespace | quote }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $policy | quote }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ .name | quote }}
+    namespace: {{ .namespace | quote }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy | quote }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [serviceaccounts/token]
+  matchConditions:
+    - name: controller
+      expression: 'request.userInfo.username == {{ $subject | toJson }}'
+  validations:
+    - expression: >-
+        request.namespace == {{ .namespace | toJson }} && request.name == {{ .name | toJson }} &&
+        object.spec.audiences == [{{ .audience | toJson }}] && object.spec.expirationSeconds == 600
+      message: Controller federation requires its own ServiceAccount and one short-lived issuer assertion
+    - expression: >-
+        has(object.spec.boundObjectRef) && object.spec.boundObjectRef.apiVersion == 'v1' &&
+        object.spec.boundObjectRef.kind == 'Pod' &&
+        'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-name'] == [object.spec.boundObjectRef.name] &&
+        'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        request.userInfo.extra['authentication.kubernetes.io/pod-uid'] == [object.spec.boundObjectRef.uid]
+      message: Controller federation can bind an assertion only to its own authenticated Pod
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policy | quote }}
+spec:
+  policyName: {{ $policy | quote }}
+  validationActions: [Deny]
+{{- end -}}

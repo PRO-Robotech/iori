@@ -40,12 +40,13 @@ type assignmentControllerConfig struct {
 }
 
 type assignmentControllerIori struct {
-	ControllerID       string                          `json:"controllerId"`
-	AccountID          string                          `json:"accountId"`
-	PrivateAudience    string                          `json:"privateAudience"`
-	BearerFile         string                          `json:"bearerFile,omitempty"`
-	EnrolledCredential *assignmentControllerCredential `json:"enrolledCredential,omitempty"`
-	Connection         ReadOwner                       `json:"connection"`
+	ControllerID        string                          `json:"controllerId"`
+	AccountID           string                          `json:"accountId"`
+	PrivateAudience     string                          `json:"privateAudience"`
+	BearerFile          string                          `json:"bearerFile,omitempty"`
+	EnrolledCredential  *assignmentControllerCredential `json:"enrolledCredential,omitempty"`
+	FederatedCredential *assignmentControllerFederation `json:"federatedCredential,omitempty"`
+	Connection          ReadOwner                       `json:"connection"`
 }
 
 type assignmentControllerEnvironment struct {
@@ -150,13 +151,13 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	if !validMaterialPath(cfg.StateDirectory) {
 		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
 	}
-	if installationProbe && cfg.Iori.EnrolledCredential == nil {
-		return nil, 0, nil, errors.New("controller installation readiness requires a native enrolled credential")
+	if installationProbe && !cfg.Iori.hasNativeCredential() {
+		return nil, 0, nil, errors.New("controller installation readiness requires one native credential")
 	}
 	exact := len(cfg.Environments)
 	if template := cfg.AccountTemplate; template != nil {
 		if exact != 0 || len(cfg.ProjectTemplates) != 0 || len(template.Owners) == 0 ||
-			cfg.Iori.EnrolledCredential == nil || cfg.Iori.BearerFile != "" {
+			!cfg.Iori.hasNativeCredential() || cfg.Iori.BearerFile != "" {
 			return nil, 0, nil, errors.New("assignment controller Account template requires pinned owners and native enrollment without exact target enrollments")
 		}
 		cfg.Environments = []assignmentControllerEnvironment{{
@@ -262,8 +263,8 @@ func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget 
 		len(cfg.Proofs.Keys) != 0 || cfg.Proofs.Audience != "" || cfg.StateDirectory != "" {
 		return nil, 0, nil, errors.New("assignment controller cold start requires empty target enrollments, no owner proofs and no effect journal")
 	}
-	if !installationProbe || cfg.Iori.EnrolledCredential == nil || cfg.Iori.BearerFile != "" {
-		return nil, 0, nil, errors.New("assignment controller cold start requires a native enrolled credential and installation readiness")
+	if !installationProbe || !cfg.Iori.hasNativeCredential() || cfg.Iori.BearerFile != "" {
+		return nil, 0, nil, errors.New("assignment controller cold start requires one native credential and installation readiness")
 	}
 	// Cold start uses the client TLS pin only to bind the credential receipt.
 	_, pin, err := loadControllerEndpoint(cfg.Iori.Connection, budget)

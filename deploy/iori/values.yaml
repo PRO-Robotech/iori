@@ -32,6 +32,7 @@ assignmentController:
   sourceRevision: ""
   imagePullSecrets: []
   enrollmentSecret: ""
+  federationAPIServer: {}
   storageClass: standard
   storage: 1Gi
   materialFiles: {}
