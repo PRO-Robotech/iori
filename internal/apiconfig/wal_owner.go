@@ -18,14 +18,15 @@ import (
 )
 
 type walOwnerConfiguration struct {
-	Version        int                 `json:"version"`
-	InstallationID string              `json:"installationId"`
-	CallerURI      string              `json:"callerUri"`
-	Timeout        Duration            `json:"timeout"`
-	Listen         ControllerListener  `json:"listen"`
-	Quorum         *walOwnerQuorum     `json:"quorum,omitempty"`
-	Kubernetes     *walOwnerKubernetes `json:"kubernetes,omitempty"`
-	Postgres       walOwnerPostgres    `json:"postgres"`
+	Version        int                  `json:"version"`
+	InstallationID string               `json:"installationId"`
+	Profile        walauthority.Profile `json:"profile,omitempty"`
+	CallerURI      string               `json:"callerUri"`
+	Timeout        Duration             `json:"timeout"`
+	Listen         ControllerListener   `json:"listen"`
+	Quorum         *walOwnerQuorum      `json:"quorum,omitempty"`
+	Kubernetes     *walOwnerKubernetes  `json:"kubernetes,omitempty"`
+	Postgres       walOwnerPostgres     `json:"postgres"`
 }
 
 type walOwnerKubernetes struct {
@@ -52,9 +53,11 @@ type walQuorumEndpoint struct {
 }
 
 type walOwnerPostgres struct {
-	MaxReplyAge Duration                   `json:"maxReplyAge"`
-	Peers       map[string]walPeer         `json:"peers"`
-	CNPG        *walauthority.CNPGTopology `json:"cnpg,omitempty"`
+	MaxReplyAge                    Duration                   `json:"maxReplyAge"`
+	Peers                          map[string]walPeer         `json:"peers"`
+	CNPG                           *walauthority.CNPGTopology `json:"cnpg,omitempty"`
+	CNPGServerCertificateFile      string                     `json:"cnpgServerCertificateFile,omitempty"`
+	CNPGReplicationCertificateFile string                     `json:"cnpgReplicationCertificateFile,omitempty"`
 }
 
 type walPeer struct {
@@ -87,6 +90,12 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if cfg.Version != 1 || timeout <= 0 || timeout > 3*time.Second {
 		return nil, nil, errors.New("WAL owner configuration requires version 1 and a timeout up to 3s")
 	}
+	if !cfg.Profile.Valid() {
+		return nil, nil, errors.New("invalid WAL owner profile")
+	}
+	if cfg.Profile == walauthority.ProfileKindSingleNode && (cfg.Kubernetes == nil || cfg.Postgres.CNPG == nil) {
+		return nil, nil, errors.New("kind-single-node WAL owner requires Kubernetes admission and CNPG observation")
+	}
 	server, err := ownerListener(cfg.Listen, "WAL owner", timeout)
 	if err != nil {
 		return nil, nil, err
@@ -95,7 +104,7 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL quorum: %w", err)
 	}
-	observer, err := cfg.Postgres.open(ctx, reader)
+	observer, err := cfg.Postgres.open(ctx, reader, cfg.Profile)
 	if err != nil {
 		_ = reader.Close()
 		return nil, nil, fmt.Errorf("configure PostgreSQL observation: %w", err)
@@ -108,7 +117,7 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 		return nil
 	}
 	handler, err := walauthority.NewOwner(walauthority.OwnerConfig{
-		InstallationID: cfg.InstallationID, CallerURI: cfg.CallerURI, Timeout: timeout,
+		InstallationID: cfg.InstallationID, Profile: cfg.Profile, CallerURI: cfg.CallerURI, Timeout: timeout,
 	}, reader, observer)
 	if err != nil {
 		_ = closeOwner()
@@ -140,7 +149,7 @@ func (c walOwnerConfiguration) openAdmissionReader(timeout time.Duration) (walOw
 	}
 	return kubeobserve.NewWALAdmissionReader(kubeobserve.WALAdmissionConfig{
 		Origin: config.Origin, RootCAs: roots, Namespace: config.Namespace, Name: config.Name,
-		UID: config.UID, InstallationID: c.InstallationID, Timeout: timeout,
+		UID: config.UID, InstallationID: c.InstallationID, Profile: c.Profile, Timeout: timeout,
 		Credentials: effectTokenFile(config.TokenFile, true),
 	})
 }
@@ -174,33 +183,77 @@ func (q walOwnerQuorum) etcdConfig(installationID string) (walauthority.EtcdConf
 	}, nil
 }
 
-func (p walOwnerPostgres) open(ctx context.Context, admission walOwnerAdmissionReader) (*walauthority.PostgresObserver, error) {
-	peers := make(map[walauthority.PeerIdentity]walauthority.PostgresPeerConfig, len(p.Peers))
-	for id, peer := range p.Peers {
-		fingerprint, err := ownerFingerprint(peer.CertificateSHA256)
+func (p walOwnerPostgres) open(ctx context.Context, admission walOwnerAdmissionReader, profile walauthority.Profile) (*walauthority.PostgresObserver, error) {
+	useCNPGCertificates := p.CNPGServerCertificateFile != "" || p.CNPGReplicationCertificateFile != ""
+	var pins walauthority.KindCNPGCertificatePins
+	if useCNPGCertificates {
+		if profile != walauthority.ProfileKindSingleNode || p.CNPG == nil || !p.CNPG.Valid() {
+			return nil, errors.New("projected CNPG certificate pins require the kind-single-node topology")
+		}
+		var err error
+		pins, err = p.loadKindCNPGCertificatePins()
 		if err != nil {
 			return nil, err
 		}
+	}
+	peers := make(map[walauthority.PeerIdentity]walauthority.PostgresPeerConfig, len(p.Peers))
+	for id, peer := range p.Peers {
 		database, err := (Database{DSNFile: peer.DSNFile, CAFile: peer.CAFile}).Load()
 		if err != nil {
 			return nil, err
 		}
-		config := walauthority.PostgresPeerConfig{Database: database, CertificateSHA256: fingerprint}
-		if client := peer.ReplicationClient; client != nil {
-			config.ReplicationClient = walauthority.ReplicationClient{
-				Role: client.Role, SubjectDN: client.SubjectDN, IssuerDN: client.IssuerDN, Serial: client.Serial,
+		identity := walauthority.PeerIdentity(id)
+		config := walauthority.PostgresPeerConfig{Database: database}
+		if useCNPGCertificates {
+			config.CertificateSHA256 = pins.ServerSHA256
+			if identity == p.CNPG.Standby.PeerIdentity {
+				config.ReplicationClient = pins.ReplicationClient
+			}
+		} else {
+			config.CertificateSHA256, err = ownerFingerprint(peer.CertificateSHA256)
+			if err != nil {
+				return nil, err
+			}
+			if client := peer.ReplicationClient; client != nil {
+				config.ReplicationClient = walauthority.ReplicationClient{
+					Role: client.Role, SubjectDN: client.SubjectDN, IssuerDN: client.IssuerDN, Serial: client.Serial,
+				}
 			}
 		}
-		peers[walauthority.PeerIdentity(id)] = config
+		peers[identity] = config
 	}
 	if p.CNPG != nil {
 		reader, ok := admission.(walauthority.CNPGTopologyReader)
 		if !ok {
 			return nil, errors.New("CNPG PostgreSQL observation requires Kubernetes WAL admission")
 		}
-		return walauthority.NewCNPGPostgresObserver(ctx, peers, p.MaxReplyAge.Value(), *p.CNPG, reader)
+		return walauthority.NewCNPGPostgresObserverForProfile(ctx, peers, p.MaxReplyAge.Value(), *p.CNPG, reader, profile)
 	}
 	return walauthority.NewPostgresObserver(ctx, peers, p.MaxReplyAge.Value())
+}
+
+func (p walOwnerPostgres) loadKindCNPGCertificatePins() (walauthority.KindCNPGCertificatePins, error) {
+	var pins walauthority.KindCNPGCertificatePins
+	primary := p.Peers[string(p.CNPG.Primary.PeerIdentity)]
+	standby := p.Peers[string(p.CNPG.Standby.PeerIdentity)]
+	if len(p.Peers) != 2 || primary.CAFile == "" || primary.CAFile != standby.CAFile ||
+		primary.CertificateSHA256 != "" || standby.CertificateSHA256 != "" ||
+		primary.ReplicationClient != nil || standby.ReplicationClient != nil {
+		return pins, errors.New("projected CNPG certificate pins require two peers sharing the installed CA and deriving both pins")
+	}
+	roots, err := LoadRoots(primary.CAFile)
+	if err != nil {
+		return pins, err
+	}
+	server, err := readMaterial(p.CNPGServerCertificateFile, maxCertificateSize, false)
+	if err != nil {
+		return pins, errors.New("could not read trusted CNPG server certificate")
+	}
+	replication, err := readMaterial(p.CNPGReplicationCertificateFile, maxCertificateSize, false)
+	if err != nil {
+		return pins, errors.New("could not read trusted CNPG replication certificate")
+	}
+	return walauthority.ReadKindCNPGCertificatePins(roots, server, replication, p.CNPG.Namespace, p.CNPG.ClusterName, time.Now())
 }
 
 func ownerFingerprint(value string) ([sha256.Size]byte, error) {

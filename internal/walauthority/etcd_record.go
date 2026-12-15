@@ -25,6 +25,7 @@ func (s *etcdStandby) UnmarshalJSON(raw []byte) error {
 type etcdAdmissionRecord struct {
 	Version             int          `json:"version"`
 	InstallationID      string       `json:"installationId"`
+	Profile             Profile      `json:"profile,omitempty"`
 	Generation          string       `json:"generation"`
 	Active              bool         `json:"active"`
 	Primary             *wirePrimary `json:"primary,omitempty"`
@@ -32,28 +33,41 @@ type etcdAdmissionRecord struct {
 	Standby             *etcdStandby `json:"standby,omitempty"`
 }
 
-// DecodeAdmissionRecord validates the exact persisted admission wire record.
+// DecodeAdmissionRecord validates the production admission record.
 func DecodeAdmissionRecord(raw []byte, installationID string) (Admission, bool) {
+	return DecodeAdmissionRecordForProfile(raw, installationID, ProfileProduction)
+}
+
+// DecodeAdmissionRecordForProfile validates a record for the installed profile.
+func DecodeAdmissionRecordForProfile(raw []byte, installationID string, profile Profile) (Admission, bool) {
 	var envelope struct {
-		Active bool `json:"active"`
+		Active  bool            `json:"active"`
+		Profile json.RawMessage `json:"profile"`
 	}
-	if len(raw) > maxEtcdRecordBytes || !utf8.Valid(raw) || json.Unmarshal(raw, &envelope) != nil {
+	if !profile.Valid() || len(raw) > maxEtcdRecordBytes || !utf8.Valid(raw) || json.Unmarshal(raw, &envelope) != nil {
 		return Admission{}, false
 	}
 	keys := []string{"version", "installationId", "generation", "active"}
+	hasProfile := len(envelope.Profile) != 0
+	if hasProfile {
+		keys = append(keys, "profile")
+	}
 	if envelope.Active {
 		keys = append(keys, "primary", "primaryPeerIdentity", "standby")
 	}
 	var record etcdAdmissionRecord
-	if decodeObject(raw, &record, keys...) != nil || record.Version != wireVersion || record.InstallationID != installationID {
+	if decodeObject(raw, &record, keys...) != nil || record.Version != wireVersion || record.InstallationID != installationID ||
+		(hasProfile && record.Profile == "") || !profile.Matches(record.Profile) {
 		return Admission{}, false
 	}
-	admission := Admission{InstallationID: installationID, Generation: decimalID(record.Generation), Active: record.Active}
+	admission := Admission{
+		InstallationID: installationID, Profile: record.Profile, Generation: decimalID(record.Generation), Active: record.Active,
+	}
 	if !record.Active {
 		return admission, admission.Generation != 0 || record.Generation == "0"
 	}
 	admission.Primary = store.Primary(*record.Primary)
 	admission.PrimaryPeerIdentity = record.PrimaryPeerIdentity
 	admission.Standby = StandbyAdmission(*record.Standby)
-	return admission, admission.validGrant()
+	return admission, admission.validGrantFor(profile)
 }

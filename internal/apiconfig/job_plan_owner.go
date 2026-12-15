@@ -172,7 +172,7 @@ func (cfg workloadPlanOwnerConfiguration) openProtectedJob(ctx context.Context, 
 	}); err != nil {
 		return nil, err
 	}
-	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: walTLS.Origin,
+	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Profile: cfg.WAL.Profile, Origin: walTLS.Origin,
 		PeerURI: walTLS.PeerURI, ClientCertificate: walTLS.ClientCertificate, RootCAs: walTLS.RootCAs, Timeout: walTLS.Timeout})
 	if err != nil {
 		return nil, err

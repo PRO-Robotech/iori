@@ -260,7 +260,7 @@ func (cfg vaultRouteConfiguration) owners(server *tls.Config, admission access.K
 		return nil, nil, err
 	}
 	wal, err := walauthority.New(walauthority.Config{
-		InstallationID: cfg.InstallationID, Origin: walTLS.Origin, PeerURI: walTLS.PeerURI,
+		InstallationID: cfg.InstallationID, Profile: cfg.WAL.Profile, Origin: walTLS.Origin, PeerURI: walTLS.PeerURI,
 		ClientCertificate: walTLS.ClientCertificate, RootCAs: walTLS.RootCAs, Timeout: walTLS.Timeout,
 	})
 	return projection, wal, err

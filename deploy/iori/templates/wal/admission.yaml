@@ -2,10 +2,20 @@
 {{- $wal := .Values.walAdmission | default dict }}
 {{- $name := $wal.name | default "iori-mvp" }}
 {{- $installation := .Values.installationId | default "iori-mvp" }}
+{{- $profile := "production" }}
+{{- if hasKey $wal "profile" }}
+{{- $profile = $wal.profile }}
+{{- if not (and (kindIs "string" $profile) (has $profile (list "production" "kind-single-node"))) }}
+{{- fail "walAdmission.profile must be production or kind-single-node" }}
+{{- end }}
+{{- end }}
 {{- $existing := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" .Release.Namespace $name }}
 {{- if $existing }}
 {{- if ne $existing.spec.installationId $installation }}
 {{- fail (printf "WALAdmission %s/%s belongs to installation %q" .Release.Namespace $name $existing.spec.installationId) }}
+{{- end }}
+{{- if ne (default "production" $existing.spec.profile) $profile }}
+{{- fail (printf "WALAdmission %s/%s has a different immutable profile" .Release.Namespace $name) }}
 {{- end }}
 {{- else }}
 apiVersion: iori.pro-robotech.io/v1alpha1
@@ -18,6 +28,9 @@ metadata:
 spec:
   version: 1
   installationId: {{ $installation | quote }}
+  {{- if eq $profile "kind-single-node" }}
+  profile: {{ $profile | quote }}
+  {{- end }}
   generation: "0"
   active: false
 {{- end }}

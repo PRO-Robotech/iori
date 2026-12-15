@@ -14,6 +14,7 @@ postgresql:
   bootstrapCredentials: false
   synchronous: {}
   walObservationSQL: ""
+  walGenesisSQL: ""
   resources:
     requests:
       cpu: 100m
@@ -36,6 +37,7 @@ api:
   database:
     connectionSecret: ""
     caSecret: ""
+    kindGenesis: false
   peers:
     public: []
     private: []

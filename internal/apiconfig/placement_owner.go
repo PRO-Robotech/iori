@@ -149,7 +149,7 @@ func loadPlacementLedger(installation string, database Database, cfg WALConfig,
 	if err != nil {
 		return nil, nil, err
 	}
-	wal, err := walauthority.New(walauthority.Config{InstallationID: installation, Origin: walPeer.Origin,
+	wal, err := walauthority.New(walauthority.Config{InstallationID: installation, Profile: cfg.Profile, Origin: walPeer.Origin,
 		PeerURI: walPeer.PeerURI, ClientCertificate: walPeer.ClientCertificate, RootCAs: walPeer.RootCAs, Timeout: walPeer.Timeout})
 	if err != nil {
 		return nil, nil, err

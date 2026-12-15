@@ -388,7 +388,7 @@ func (cfg jobEffectConfiguration) authorityClients(timeout time.Duration, peers 
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("Job WAL client: %w", err)
 	}
-	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: walTransport.Origin, PeerURI: walTransport.PeerURI,
+	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Profile: cfg.WAL.Profile, Origin: walTransport.Origin, PeerURI: walTransport.PeerURI,
 		RootCAs: walTransport.RootCAs, ClientCertificate: walTransport.ClientCertificate, Timeout: walTransport.Timeout})
 	if err != nil {
 		return nil, nil, nil, nil, err

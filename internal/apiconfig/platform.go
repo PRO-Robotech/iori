@@ -32,8 +32,9 @@ type ReadOwner struct {
 }
 
 type WALConfig struct {
-	Owner   ReadOwner `json:"owner"`
-	Timeout Duration  `json:"timeout"`
+	Owner   ReadOwner            `json:"owner"`
+	Timeout Duration             `json:"timeout"`
+	Profile walauthority.Profile `json:"profile,omitempty"`
 }
 
 type ReferenceConfig struct {
@@ -133,7 +134,7 @@ func (w WALConfig) load(installationID string) (*walauthority.Client, error) {
 		return nil, fmt.Errorf("load WAL authority TLS: %w", err)
 	}
 	return walauthority.New(walauthority.Config{
-		InstallationID: installationID, Origin: w.Owner.Origin, PeerURI: w.Owner.PeerURI,
+		InstallationID: installationID, Profile: w.Profile, Origin: w.Owner.Origin, PeerURI: w.Owner.PeerURI,
 		ClientCertificate: trust.Certificates[0], RootCAs: trust.RootCAs, Timeout: w.Timeout.Value(),
 	})
 }

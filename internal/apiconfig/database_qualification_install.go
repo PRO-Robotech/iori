@@ -140,7 +140,7 @@ func (cfg databaseQualificationInstallerConfig) install(ctx context.Context, evi
 		bytes.Equal(control.ClientCertificate.Leaf.RawSubjectPublicKeyInfo, walPeer.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) {
 		return dborderowner.ErrInvalid
 	}
-	wal, err := walauthority.New(walauthority.Config{InstallationID: scope.InstallationID, Origin: walPeer.Origin, PeerURI: walPeer.PeerURI,
+	wal, err := walauthority.New(walauthority.Config{InstallationID: scope.InstallationID, Profile: cfg.WAL.Profile, Origin: walPeer.Origin, PeerURI: walPeer.PeerURI,
 		ClientCertificate: walPeer.ClientCertificate, RootCAs: walPeer.RootCAs, Timeout: walPeer.Timeout})
 	if err != nil {
 		return err

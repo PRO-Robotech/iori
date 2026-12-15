@@ -45,6 +45,7 @@ var (
 // roots. The authority authenticates the read-only Iori client certificate.
 type Config struct {
 	InstallationID    string
+	Profile           Profile
 	Origin            string
 	PeerURI           string
 	ClientCertificate tls.Certificate
@@ -54,6 +55,7 @@ type Config struct {
 
 type Client struct {
 	installationID string
+	profile        Profile
 	timeout        time.Duration
 	transport      *ownerhttp.Client
 	reports        *ownerhttp.Client
@@ -71,7 +73,7 @@ func New(config Config) (*Client, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	if !wireID.MatchString(config.InstallationID) || config.Timeout < 0 || config.Timeout > maxTimeout {
+	if !wireID.MatchString(config.InstallationID) || !config.Profile.Valid() || config.Timeout < 0 || config.Timeout > maxTimeout {
 		return nil, errInvalidConfig
 	}
 	transport, err := newTransport(config, 0)
@@ -87,7 +89,7 @@ func New(config Config) (*Client, error) {
 		return nil, err
 	}
 	return &Client{
-		installationID: config.InstallationID, timeout: config.Timeout,
+		installationID: config.InstallationID, profile: config.Profile, timeout: config.Timeout,
 		transport: transport, reports: reports, probes: probes,
 	}, nil
 }
@@ -98,7 +100,7 @@ func (c *Client) Open(ctx context.Context, primary store.Primary) (store.WALAppr
 
 func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, boundary store.WALBoundary) error {
 	insert := parseLSN(boundary.InsertLSN)
-	if approval.Generation == 0 || !wireID.MatchString(approval.Standby) || approval.Primary != boundary.Primary || insert == 0 {
+	if approval.Generation == 0 || !validWALChannel(approval.Standby) || approval.Primary != boundary.Primary || insert == 0 {
 		return store.ErrWALSampleIneligible
 	}
 	_, err := c.verify(ctx, wireRequest{
@@ -143,7 +145,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	}
 
 	approval := response.Approval
-	generation := approval.generation()
+	generation := approval.generation(c.profile)
 	if generation == 0 {
 		return store.WALApproval{}, errInvalidResponse
 	}

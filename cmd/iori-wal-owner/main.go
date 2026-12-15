@@ -18,9 +18,10 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
-const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner bootstrap-closed --help"
+const usage = "usage: iori-wal-owner [postgres-wal|kaname-history] --config PATH\n       iori-wal-owner bootstrap-closed --help\n       iori-wal-owner genesis --config PATH"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -55,6 +56,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		open, listener = openHistoryOwner, "Kaname registration history owner"
 	case "bootstrap-closed":
 		return bootstrapClosed(ctx, args, stdout, stderr)
+	case "genesis":
+		return runGenesis(ctx, args, stdout, stderr)
 	default:
 		fmt.Fprintln(stderr, usage)
 		return 2
@@ -79,7 +82,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 }
 
 func bootstrapClosed(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	const modeUsage = "usage: iori-wal-owner bootstrap-closed --origin HTTPS_IP_ORIGIN --ca-file PATH --token-file PATH --namespace NAMESPACE --name NAME --installation-id ID [--expected-uid UID]"
+	const modeUsage = "usage: iori-wal-owner bootstrap-closed --origin HTTPS_IP_ORIGIN --ca-file PATH --token-file PATH --namespace NAMESPACE --name NAME --installation-id ID [--expected-uid UID] [--profile PROFILE]"
 	flags := flag.NewFlagSet("bootstrap-closed", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	var config apiconfig.ClosedWALBootstrapConfig
@@ -90,6 +93,7 @@ func bootstrapClosed(ctx context.Context, args []string, stdout, stderr io.Write
 	flags.StringVar(&config.Name, "name", "", "name of the closed WAL admission")
 	flags.StringVar(&config.InstallationID, "installation-id", "", "expected installation ID")
 	flags.StringVar(&config.UID, "expected-uid", "", "known UID of the first closed WAL admission")
+	profile := flags.String("profile", "", "expected WAL admission profile (production or kind-single-node)")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, modeUsage)
 		return 0
@@ -98,6 +102,7 @@ func bootstrapClosed(ctx context.Context, args []string, stdout, stderr io.Write
 		fmt.Fprintln(stderr, modeUsage)
 		return 2
 	}
+	config.Profile = walauthority.Profile(*profile)
 	receipt, err := apiconfig.VerifyInitialClosedWALAdmission(ctx, config)
 	if err == nil {
 		err = json.NewEncoder(stdout).Encode(receipt)

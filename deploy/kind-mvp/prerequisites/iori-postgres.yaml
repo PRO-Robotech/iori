@@ -1,5 +1,6 @@
 walAdmission:
   enabled: false
+  profile: kind-single-node
 
 postgresql:
   enabled: true

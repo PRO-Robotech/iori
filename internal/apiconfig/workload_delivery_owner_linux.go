@@ -291,7 +291,7 @@ func (cfg workloadDeliveryOwnerConfiguration) openJobIssuance(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
-	authority, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: wal.Origin,
+	authority, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Profile: cfg.JobIssuance.WAL.Profile, Origin: wal.Origin,
 		PeerURI: wal.PeerURI, ClientCertificate: wal.ClientCertificate, RootCAs: wal.RootCAs, Timeout: wal.Timeout})
 	if err != nil {
 		return nil, err

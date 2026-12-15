@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 const walBootstrapUID = "08f9940b-b94c-416d-9086-936640a868cf"
@@ -28,10 +30,14 @@ func TestVerifyInitialClosedWALAdmission(t *testing.T) {
 	for _, test := range []struct {
 		name, from, to string
 		expectedUID    string
+		profile        walauthority.Profile
 		code, reads    int
 		want           error
 	}{
 		{name: "new closed", reads: 1},
+		{name: "kind rejected by default", from: `"active":false`, to: `"active":false,"profile":"kind-single-node"`, reads: 1, want: ErrInvalidResponse},
+		{name: "kind closed record", from: `"active":false`, to: `"active":false,"profile":"kind-single-node"`, profile: walauthority.ProfileKindSingleNode, reads: 1},
+		{name: "kind reader rejects legacy closed record", profile: walauthority.ProfileKindSingleNode, reads: 1, want: ErrInvalidResponse},
 		{name: "matching pin", expectedUID: walBootstrapUID, reads: 1},
 		{name: "not created yet", code: http.StatusNotFound, reads: 2},
 		{name: "wrong uid", expectedUID: "66215ba7-6e1b-4e8f-82b6-a032bd00935c", reads: 1, want: ErrInvalidResponse},
@@ -70,12 +76,12 @@ func TestVerifyInitialClosedWALAdmission(t *testing.T) {
 			}, nil)
 			receipt, err := VerifyInitialClosedWALAdmission(t.Context(), WALAdmissionConfig{
 				Origin: config.Origin, RootCAs: config.RootCAs, Credentials: config.Credentials, Timeout: 2 * time.Second,
-				Namespace: "prt-iori", Name: "iori-mvp", InstallationID: "iori-mvp", UID: test.expectedUID,
+				Namespace: "prt-iori", Name: "iori-mvp", InstallationID: "iori-mvp", UID: test.expectedUID, Profile: test.profile,
 			})
 			if !errors.Is(err, test.want) || int(reads.Load()) != test.reads {
 				t.Fatalf("got %d reads and %v, want %d reads and %v", reads.Load(), err, test.reads, test.want)
 			}
-			if err == nil && (receipt.UID != walBootstrapUID || receipt.Generation != "0" || receipt.Active || receipt.ResourceVersion != "latest-revision") {
+			if err == nil && (receipt.UID != walBootstrapUID || receipt.Profile != test.profile || receipt.Generation != "0" || receipt.Active || receipt.ResourceVersion != "latest-revision") {
 				t.Fatalf("unexpected closed receipt: %+v", receipt)
 			}
 			if err != nil && receipt != (ClosedWALBootstrap{}) {

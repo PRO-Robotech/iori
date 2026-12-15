@@ -137,7 +137,7 @@ func (cfg routeEffectConfiguration) install(ctx context.Context, server *http.Se
 		return nil, fmt.Errorf("route WAL client: %w", err)
 	}
 	peers = append(peers, walTransport.ClientCertificate.Leaf.URIs[0].String())
-	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: walTransport.Origin, PeerURI: walTransport.PeerURI,
+	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Profile: cfg.WAL.Profile, Origin: walTransport.Origin, PeerURI: walTransport.PeerURI,
 		RootCAs: walTransport.RootCAs, ClientCertificate: walTransport.ClientCertificate, Timeout: walTransport.Timeout})
 	if err != nil {
 		return nil, err

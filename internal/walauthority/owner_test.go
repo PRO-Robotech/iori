@@ -159,6 +159,59 @@ func TestWALOwnerClientRoundTrip(t *testing.T) {
 	}
 }
 
+func TestWALKindOwnerClientRoundTrip(t *testing.T) {
+	for _, test := range []struct {
+		name                        string
+		ownerProfile, clientProfile Profile
+		wantOpen, wantConfirm       error
+	}{
+		{name: "owner must opt in", clientProfile: ProfileKindSingleNode, wantOpen: errUnavailable},
+		{name: "client must opt in", ownerProfile: ProfileKindSingleNode, wantOpen: errInvalidResponse},
+		{name: "both opt in", ownerProfile: ProfileKindSingleNode, clientProfile: ProfileKindSingleNode},
+		{name: "both opt in but flush too short", ownerProfile: ProfileKindSingleNode, clientProfile: ProfileKindSingleNode, wantConfirm: errUnavailable},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			admission := testAdmission()
+			admission.Profile = ProfileKindSingleNode
+			admission.Standby.Channel = "_cnpg_iori_postgres_2"
+			admission.Standby.Remote = false
+			config := testOwnerConfig()
+			config.Profile = test.ownerProfile
+			handler := mustTestOwner(t, config,
+				admissionReaderFunc(func(context.Context, string) (Admission, error) { return admission, nil }),
+				streamObserverFunc(func(_ context.Context, current Admission) ([]StreamObservation, error) {
+					if config.Profile != ProfileKindSingleNode {
+						t.Error("the production owner observed a Kind stream")
+					}
+					observed := testStreamObservation(current)
+					if test.wantConfirm != nil {
+						observed.FlushLSN = "A/FFFFFFEF"
+					}
+					return []StreamObservation{observed}, nil
+				}),
+			)
+			client := testClientForProfile(t, test.clientProfile, handler.ServeHTTP)
+			approval, err := client.Open(t.Context(), admission.Primary)
+			if !errors.Is(err, test.wantOpen) {
+				t.Fatalf("Open = %+v, %v, want %v", approval, err, test.wantOpen)
+			}
+			if test.wantOpen != nil {
+				if approval != (store.WALApproval{}) {
+					t.Fatalf("refused Open returned %+v", approval)
+				}
+				return
+			}
+			if approval.Generation != admission.Generation || approval.Standby != admission.Standby.Channel {
+				t.Fatalf("unexpected Kind approval: %+v", approval)
+			}
+			boundary := store.WALBoundary{Primary: admission.Primary, InsertLSN: "A/FFFFFFF0"}
+			if err := client.Confirm(t.Context(), approval, boundary); !errors.Is(err, test.wantConfirm) {
+				t.Fatalf("Confirm = %v, want %v", err, test.wantConfirm)
+			}
+		})
+	}
+}
+
 func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 	ca, foreignCA := newAuthorityTestCA(t), newAuthorityTestCA(t)
 	var reads atomic.Int32

@@ -104,7 +104,7 @@ func OpenRetiredRouteOwner(ctx context.Context, path string, kubernetes bool) (*
 	if err != nil {
 		return nil, nil, err
 	}
-	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: walPeer.Origin,
+	wal, err := walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Profile: cfg.WAL.Profile, Origin: walPeer.Origin,
 		PeerURI: walPeer.PeerURI, ClientCertificate: walPeer.ClientCertificate, RootCAs: walPeer.RootCAs, Timeout: walPeer.Timeout})
 	if err != nil {
 		return nil, nil, err

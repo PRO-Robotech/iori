@@ -3,6 +3,10 @@
 {{- if not (regexMatch `^[^@\s]+@sha256:[0-9a-f]{64}$` .image) }}
 {{- fail "postgresql.image must be pinned by SHA-256 digest" }}
 {{- end }}
+{{- $genesis := dict }}
+{{- if .walGenesisSQL }}
+{{- $genesis = include "iori.walGenesisIntake" $ | fromJson }}
+{{- end }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -10,6 +14,9 @@ metadata:
   namespace: {{ $.Release.Namespace | quote }}
   annotations:
     helm.sh/resource-policy: keep
+    {{- if $genesis }}
+    iori.pro-robotech.io/wal-genesis-intake: {{ $genesis.identity | quote }}
+    {{- end }}
 spec:
   instances: {{ .instances }}
   enableSuperuserAccess: false
@@ -42,6 +49,10 @@ spec:
         configMapRefs:
           - name: iori-wal-observation-sql
             key: observation.sql
+          {{- if $genesis }}
+          - name: iori-wal-genesis-intake
+            key: genesis.sql
+          {{- end }}
         {{- end }}
   managed:
     roles:
@@ -56,6 +67,13 @@ spec:
         inherit: false
         passwordSecret:
           name: iori-db-wal-login
+      {{- end }}
+      {{- if $genesis }}
+      - name: iori_wal_genesis_consumer
+        login: true
+        inherit: false
+        passwordSecret:
+          name: iori-db-wal-genesis-login
       {{- end }}
   storage:
     {{- with .storageClass }}
@@ -80,6 +98,54 @@ immutable: true
 data:
   observation.sql: |-
     {{- .walObservationSQL | nindent 4 }}
+{{- end }}
+{{- if $genesis }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-wal-genesis-intake
+  namespace: {{ $.Release.Namespace | quote }}
+immutable: true
+data:
+  intake.json: {{ $genesis | toJson | quote }}
+  genesis.sql: |
+    BEGIN;
+    SET LOCAL iori_wal_genesis.installation_id = '{{ $genesis.installationId }}';
+    SET LOCAL iori_wal_genesis.admission_uid = '{{ $genesis.admissionUid }}';
+    SET LOCAL iori_wal_genesis.nonce = '{{ $genesis.nonce }}';
+    {{- .walGenesisSQL | trim | nindent 4 }}
+    COMMIT;
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-wal-genesis-fence
+  namespace: {{ $.Release.Namespace | quote }}
+  annotations:
+    iori.pro-robotech.io/wal-genesis-intake: {{ $genesis.identity | quote }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ .name | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .name | quote }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-wal-genesis
+              app.kubernetes.io/instance: iori-wal-genesis
+      ports:
+        - {protocol: TCP, port: 5432}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prt-cnpg
+      ports:
+        - {protocol: TCP, port: 8000}
 {{- end }}
 {{- end }}
 {{- end }}

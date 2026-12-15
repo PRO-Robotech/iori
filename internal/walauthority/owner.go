@@ -27,12 +27,14 @@ const confirmCatchupBudget = 300 * time.Millisecond
 // one exact Iori client SPIFFE URI.
 type OwnerConfig struct {
 	InstallationID string
+	Profile        Profile
 	CallerURI      string
 	Timeout        time.Duration
 }
 
 type walOwner struct {
 	installationID string
+	profile        Profile
 	callerURI      string
 	timeout        time.Duration
 	reader         AdmissionReader
@@ -51,12 +53,13 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	if !wireID.MatchString(config.InstallationID) || !ownerhttp.ValidPeerURI(config.CallerURI) ||
+	if !wireID.MatchString(config.InstallationID) || !config.Profile.Valid() ||
+		!ownerhttp.ValidPeerURI(config.CallerURI) ||
 		config.Timeout < 0 || config.Timeout > maxTimeout || reader == nil || observer == nil {
 		return nil, errInvalidConfig
 	}
 	return &walOwner{
-		installationID: config.InstallationID, callerURI: config.CallerURI,
+		installationID: config.InstallationID, profile: config.Profile, callerURI: config.CallerURI,
 		timeout: config.Timeout, reader: reader, observer: observer,
 	}, nil
 }

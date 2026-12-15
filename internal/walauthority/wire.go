@@ -156,10 +156,10 @@ func (p wirePrimary) standbyName() string {
 	return singleStandbyName(p.SynchronousStandbyNames)
 }
 
-func (a wireApproval) generation() uint64 {
+func (a wireApproval) generation(profile Profile) uint64 {
 	name := a.Primary.standbyName()
 	if name == "" || !pgName(a.Standby.ApplicationName) || !strings.EqualFold(name, a.Standby.ApplicationName) ||
-		!validWALChannel(a.Standby.Channel) || !a.Standby.Remote {
+		!validWALChannel(a.Standby.Channel) || !profile.allowsStandby(a.Standby.Remote) {
 		return 0
 	}
 	return decimalID(a.Generation)

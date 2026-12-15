@@ -43,7 +43,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Укажите `gatewayClassName: envoy` в values прикладных маршрутов. OpenBao на Kind использует ключ автозапечатывания из отдельного Secret и декларативную инициализацию. Для приёмки проверьте `initialized=true` и `sealed=false` по HTTPS с доверенным CA. В Zot анонимный запрос к `/v2/` получает 401. Reader и publisher работают с префиксом `iori/**`. Kyverno использует отдельный [Helm-релиз RBAC](helm/kyverno-admission-rbac/README.md).
 
-После инфраструктуры установите PostgreSQL Iori, затем Kaname с собственной базой CNPG. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
+После инфраструктуры установите закрытый `WALAdmission` и PostgreSQL Iori, затем Kaname с собственной базой CNPG. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
 
 В `kaname.authn.clientToken.allowedAudiences` включите точное значение, которое принимает JWT-роль OpenBao. Для этого профиля это `https://openbao.prt-openbao.svc.cluster.local:8200`. Сохраните аудитории остальных разрешённых сервисов.
 
@@ -52,9 +52,16 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 Для синтетической регистрации в Kind установите `kaname-mailbox` первым релизом в `prt-kaname` и укажите его SMTP endpoint в values Kaname. Для площадки с рабочей доставкой писем укажите её штатный релей. [Тестовый SMTPS и команды приёмки](helm/kaname-test-mailbox/README.md)
 
 ```bash
+helm install iori-wal-record "$prereq/../../iori" -n prt-iori --create-namespace --wait --wait-for-jobs \
+  --set postgresql.enabled=false,walAdmission.bootstrap.enabled=true \
+  --set-string walAdmission.profile=kind-single-node \
+  --set-string "walAdmission.bootstrap.image=$IORI_WAL_OWNER_IMAGE" \
+  --set-string "walAdmission.bootstrap.apiServerIP=$IORI_KUBE_API_IP"
+
 helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
   -f "$prereq/iori-postgres.yaml" \
-  --set-file "postgresql.walObservationSQL=$prereq/../../postgresql/wal-observation-functions.sql"
+  --set-file "postgresql.walObservationSQL=$prereq/../../postgresql/wal-observation-functions.sql" \
+  --set-file "postgresql.walGenesisSQL=$prereq/../../postgresql/wal-genesis.sql"
 
 helm install kaname "$prereq/helm/kaname-installation-0.1.1.tgz" \
   -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
@@ -64,11 +71,18 @@ helm install kaname "$prereq/helm/kaname-installation-0.1.1.tgz" \
 
 helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure
+
+helm install iori-wal-genesis "$prereq/../../iori" -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
+  --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.genesis.enabled=true \
+  --set-string walAdmission.profile=kind-single-node \
+  --set-string "walAdmission.genesis.image=$IORI_WAL_OWNER_IMAGE" \
+  --set-string "walAdmission.genesis.apiServerIP=$IORI_KUBE_API_IP" \
+  --set-string "walAdmission.genesis.nodeName=$IORI_KIND_NODE"
 ```
 
 Архив `kaname-installation-0.1.1.tgz` собран из закреплённого дерева Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51`. Его SHA-256 `480b5c208b9726a2d37c49ffdc7e71f210853377b124ee15859165aa89fd3473`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`.
 
-Установите Iori в `prt-iori` по его чарту. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки не содержит KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`; привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
+Установите Iori в `prt-iori` по его чарту. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 
 ## Текущий Kind с действующими провайдерами
 

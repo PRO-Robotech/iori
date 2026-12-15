@@ -29,6 +29,13 @@ spec:
                     : !has(self.primary) && !has(self.primaryPeerIdentity) && !has(self.standby)
                   message: An open admission requires a nonzero generation and distinct primary and standby identities. A closed admission omits the peers.
                 - rule: >-
+                    !self.active || (has(self.standby) &&
+                      self.standby.remote == (!has(self.profile) || self.profile == 'production'))
+                  message: Production requires a remote standby. The kind-single-node profile requires a node-local standby.
+                - rule: >-
+                    has(self.profile) == has(oldSelf.profile) && (!has(self.profile) || self.profile == oldSelf.profile)
+                  message: The WAL admission profile is immutable.
+                - rule: >-
                     self.active == oldSelf.active
                     ? self == oldSelf
                     : self.active
@@ -47,6 +54,10 @@ spec:
                   x-kubernetes-validations:
                     - rule: self == oldSelf
                       message: The installation ID is immutable.
+                profile:
+                  type: string
+                  maxLength: 16
+                  enum: [production, kind-single-node]
                 generation:
                   type: string
                   maxLength: 20
@@ -119,4 +130,3 @@ spec:
                       pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
                     remote:
                       type: boolean
-                      enum: [true]

@@ -31,6 +31,7 @@ type WALAdmissionConfig struct {
 	Name           string
 	UID            string
 	InstallationID string
+	Profile        walauthority.Profile
 	Credentials    CredentialProvider
 	Timeout        time.Duration
 }
@@ -47,7 +48,7 @@ func NewWALAdmissionReader(config WALAdmissionConfig) (*WALAdmissionReader, erro
 	uid, err := uuid.Parse(config.UID)
 	if err != nil || uid == uuid.Nil || uid.String() != config.UID ||
 		!dnsLabel.MatchString(config.Namespace) || len(config.Namespace) > 63 ||
-		!dnsName.MatchString(config.Name) || len(config.Name) > 253 || config.InstallationID == "" {
+		!dnsName.MatchString(config.Name) || len(config.Name) > 253 || config.InstallationID == "" || !config.Profile.Valid() {
 		return nil, ErrInvalidConfig
 	}
 	endpoint, client, err := newPinnedKubernetesClient(config.Origin, config.RootCAs, config.Credentials, config.Timeout)
@@ -97,7 +98,7 @@ func (r *WALAdmissionReader) CurrentAdmission(ctx context.Context, installationI
 		object.Metadata.ResourceVersion == "" || object.Metadata.Generation == 0 {
 		return walauthority.Admission{}, ErrInvalidResponse
 	}
-	admission, valid := walauthority.DecodeAdmissionRecord(object.Spec, installationID)
+	admission, valid := walauthority.DecodeAdmissionRecordForProfile(object.Spec, installationID, r.config.Profile)
 	if !valid {
 		return walauthority.Admission{}, ErrInvalidResponse
 	}

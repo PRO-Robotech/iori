@@ -215,6 +215,7 @@ func TestWALAuthorityRejectsInvalidConfirm(t *testing.T) {
 		change func(*wireResponse)
 	}{
 		{"missing flush", func(r *wireResponse) { r.Flush = nil }},
+		{"local standby", func(r *wireResponse) { r.Approval.Standby.Remote = false }},
 		{"old generation", func(r *wireResponse) { r.Approval.Generation = "22" }},
 		{"new generation", func(r *wireResponse) { r.Approval.Generation = "24" }},
 		{"new primary", func(r *wireResponse) { r.Approval.Primary.NodeName = "other" }},
@@ -524,8 +525,14 @@ func writeReply(t *testing.T, w http.ResponseWriter, result wireResponse) {
 
 func testClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Helper()
+	return testClientForProfile(t, "", handler)
+}
+
+func testClientForProfile(t *testing.T, profile Profile, handler http.HandlerFunc) *Client {
+	t.Helper()
 	ca := newAuthorityTestCA(t)
 	cfg := testConfig(t, ca)
+	cfg.Profile = profile
 	server := startTestServer(t, ca, ca.issue(t, x509.ExtKeyUsageServerAuth, "127.0.0.1", testPeer),
 		tls.RequireAndVerifyClientCert, handler)
 	cfg.Origin = server.URL

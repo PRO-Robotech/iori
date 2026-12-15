@@ -4,15 +4,16 @@
 
 ## База и материалы установки
 
-В чистом Kind сначала установите базу отдельным Helm-релизом после CNPG Operator.
+На чистом Kind установите `iori-wal-record` после CNPG Operator и до базы. Затем создайте базу отдельным Helm-релизом. Полная последовательность с `iori-wal-genesis` приведена в инструкции стенда.
 
 ```bash
 helm install iori-postgres deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
   -f deploy/kind-mvp/prerequisites/iori-postgres.yaml \
-  --set-file postgresql.walObservationSQL=deploy/postgresql/wal-observation-functions.sql
+  --set-file postgresql.walObservationSQL=deploy/postgresql/wal-observation-functions.sql \
+  --set-file postgresql.walGenesisSQL=deploy/postgresql/wal-genesis.sql
 ```
 
-Этот профиль создаёт один `Cluster/iori-postgres` с двумя экземплярами и обязательной синхронной репликацией. Он выпускает раздельные учётные данные `iori_migrate`, `iori_api` и `iori_wal_observer`. Последняя роль читает только проекции WAL, которые CNPG устанавливает при инициализации базы. Helm хранит установочные Secret в namespace базы. После установки базы значения релиза Iori задают `postgresql.enabled=false`, `api.migrationSecret=iori-db-migration-connection`, `api.database.connectionSecret=iori-db-runtime-connection` и общий публичный CA в `api.migrationCASecret` и `api.database.caSecret` со значением `iori-postgres-ca`. Мигратор и API получают свои подключения через отдельные тома.
+Этот профиль создаёт один `Cluster/iori-postgres` с двумя экземплярами и обязательной синхронной репликацией. Helm выпускает раздельные подключения для `iori_migrate`, `iori_api`, `iori_wal_observer` и одноразового `iori_wal_genesis_consumer`. `iori_wal_observer` читает проекции WAL. `iori_wal_genesis_consumer` может израсходовать привязанный к исходной базе nonce. После допуска задайте в релизе Iori `postgresql.enabled=false`, `api.database.kindGenesis=true`, `api.migrationSecret=iori-db-migration-connection`, `api.database.connectionSecret=iori-db-runtime-connection` и публичный CA `iori-postgres-ca` в `api.migrationCASecret` и `api.database.caSecret`. Мигратор и API получают свои подключения через отдельные тома. [Порядок Helm-релизов](../kind-mvp/prerequisites/README.md)
 
 ### Установка в существующем namespace
 
@@ -42,7 +43,9 @@ kubectl logs -n prt-iori -l app.kubernetes.io/name=iori-wal-bootstrap,app.kubern
 
 Helm создаёт `WALAdmission`. Job проверяет одним именованным `GET`, что запись относится к этой установке, имеет `active: false`, `spec.generation: "0"` и `metadata.generation: 1`. Квитанция содержит UID и `resourceVersion`. Если CNI применяет политику после трансляции адреса Service, задайте точные дополнительные пары IP и порта API через `walAdmission.bootstrap.apiServerEndpoints`. [NetworkPolicy и трансляция адресов](https://kubernetes.io/docs/concepts/services-networking/network-policies/#behavior-of-to-and-from-selectors)
 
-Открытие первого поколения остаётся отдельным этапом для доверенного издателя. Ему нужны подтверждённая история инициализации базы и отсутствие прежнего писателя. Для восстановленной базы требуются ограждение прежнего primary и подтверждение сохранённого префикса WAL. Издатель связывает решение с UID записи и CNPG Cluster, удостоверениями и адресами двух Ready Pod, идентификатором системы PostgreSQL и timeline. Он проверяет TLS-удостоверение WAL-клиента, живой sender и receiver на одном физическом слоте, а также достижение требуемой границы flush на standby. Для эксплуатационного допуска размещение копии должно обеспечивать независимость отказов. [Проверка линии WAL](../../docs/product/production/postgresql-authority.md#сверка-новой-линии-wal-перед-открытием) · [Привязка CNPG](../postgresql/wal-admission-mvp.md#физическая-реплика-внутри-cloudnativepg)
+В чистом Kind выберите `walAdmission.profile=kind-single-node` при создании закрытой записи. Отдельный Helm-релиз `iori-wal-genesis` проверяет новый CNPG Cluster, два тома, точные адреса Pod, сетевое ограждение и синхронную физическую репликацию. Он расходует привязанный к закрытой записи nonce транзакцией `remote_apply`, подтверждает flush и факт записи на обеих копиях, затем публикует `generation: "1"` одним CAS. Job читает только публичные части сертификатов CNPG, раздельные SQL-подключения и установочный токен с правом изменения одной записи. Установка API открывает подключения к PostgreSQL для мигратора и владельца WAL после успешного Job и чтения того же допуска.
+
+Эксплуатационный профиль `production` требует копию в отдельном домене отказа. Для восстановленной базы требуются ограждение прежнего primary и подтверждение сохранённого префикса WAL. Издатель связывает решение с UID записи и CNPG Cluster, удостоверениями и адресами двух Ready Pod, идентификатором системы PostgreSQL и timeline. Он проверяет TLS-удостоверение WAL-клиента, живой sender и receiver на одном физическом слоте и достижение границы flush на standby. [Проверка линии WAL](../../docs/product/production/postgresql-authority.md#сверка-новой-линии-wal-перед-открытием) · [Привязка CNPG](../postgresql/wal-admission-mvp.md#физическая-реплика-внутри-cloudnativepg)
 
 Публикация поколения `"1"` требует отдельного удостоверения с правом `update` на эту запись и CAS по `metadata.resourceVersion` свежего чтения закрытого поколения `"0"`. Конфликт требует нового чтения и повторной сверки доказательств. Владелец WAL закрепляет UID записи из квитанции в `kubernetes.uid` и выдаёт подтверждения по mTLS после проверки действующего допуска и живого потока. До завершения этого этапа API остаётся закрыт по WAL. [Схема WALAdmission](crds/wal-admission.yaml) · [Владелец WAL](../../internal/walauthority/owner.go) · [Наблюдение PostgreSQL](../../internal/walauthority/postgres_observer.go)
 
@@ -62,6 +65,8 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 ```
 
 Передайте таким же способом остальные файлы, указанные в конфигурации API. Для TLS PostgreSQL CNPG отдельно проецирует `pg-ca.crt` и `runtime.dsn`; их имена зарезервированы при включении `api.database`. Держите приватные values и файлы с ключами в закрытом каталоге и ограничьте доступ к Secret релиза Helm.
+
+В Kind включите `walOwner.enabled=true` в том же релизе. Передайте `walOwner.image` по digest, `walOwner.sourceRevision` из пакета, `walOwner.kubernetes.apiServerIP` и `walOwner.callerUri`, совпадающий с URI клиентского сертификата API. В `walOwner.materialFiles` передайте `tls.crt`, `tls.key` и `client-ca.crt`. Серверный сертификат покрывает `iori-wal-owner.prt-iori.svc.cluster.local` и содержит URI, заданный в `platform.wal.owner`. Владелец монтирует публичные сертификаты CNPG, открывает только соединения наблюдения по TLS и обслуживает `https://iori-wal-owner.prt-iori.svc.cluster.local:443` для Pod API.
 
 ## Один релиз для компонентов Iori
 

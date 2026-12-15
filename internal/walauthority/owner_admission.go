@@ -30,6 +30,7 @@ type StandbyAdmission struct {
 // generation published by the quorum after the required fencing and WAL checks.
 type Admission struct {
 	InstallationID      string
+	Profile             Profile
 	Revision            uint64
 	Generation          uint64
 	Active              bool
@@ -90,9 +91,13 @@ func (a Admission) approval() wireApproval {
 }
 
 func (a Admission) validGrant() bool {
-	return a.Active && wireID.MatchString(string(a.PrimaryPeerIdentity)) &&
+	return a.validGrantFor(ProfileProduction)
+}
+
+func (a Admission) validGrantFor(profile Profile) bool {
+	return profile.Matches(a.Profile) && a.Active && wireID.MatchString(string(a.PrimaryPeerIdentity)) &&
 		wireID.MatchString(string(a.Standby.PeerIdentity)) && a.PrimaryPeerIdentity != a.Standby.PeerIdentity &&
-		a.approval().generation() != 0
+		a.approval().generation(profile) != 0
 }
 
 func (a Admission) sameGrant(b Admission) bool {
@@ -134,6 +139,6 @@ func (o *walOwner) observeAdmission(ctx context.Context, a Admission) bool {
 	unchanged := o.usable && a.sameGrant(o.latest)
 	newGeneration := a.Generation > o.generation
 	o.latest, o.generation = a, max(o.generation, a.Generation)
-	o.usable = (unchanged || newGeneration) && a.validGrant()
+	o.usable = (unchanged || newGeneration) && a.validGrantFor(o.profile)
 	return o.usable
 }

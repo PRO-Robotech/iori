@@ -1,0 +1,47 @@
+{{- if .Values.api.database.kindGenesis -}}
+{{- $wal := .Values.walAdmission -}}
+{{- if not (and (kindIs "bool" .Values.api.database.kindGenesis) .Values.api.enabled
+                 (eq .Release.Namespace "prt-iori") (not .Values.postgresql.enabled)
+                 (eq $wal.profile "kind-single-node")) -}}
+{{- fail "api.database.kindGenesis requires the native API and the separate admitted Kind database in prt-iori" -}}
+{{- end -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $job := lookup "batch/v1" "Job" $namespace "iori-wal-genesis" -}}
+{{- $record := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $wal.name -}}
+{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
+{{- $input := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" -}}
+{{- if not (and $job $record $cluster $input) -}}
+{{- fail "install the Kind WAL genesis release before the Iori API" -}}
+{{- end -}}
+{{- $status := $job.status | default dict -}}
+{{- $intake := (get ($input.data | default dict) "intake.json") | fromJson -}}
+{{- $annotation := get ($cluster.metadata.annotations | default dict) "iori.pro-robotech.io/wal-genesis-intake" -}}
+{{- if not (and (eq (toString ($status.succeeded | default "")) "1") $input.immutable
+                 (not $record.metadata.deletionTimestamp) (eq $record.metadata.uid $intake.admissionUid)
+                 (eq $record.spec.profile "kind-single-node") (eq $record.spec.installationId .Values.installationId)
+                 (eq $record.spec.generation "1") $record.spec.active $annotation (eq $annotation $intake.identity)) -}}
+{{- fail "the Kind database lacks the completed genesis Job and its matching open generation-one WALAdmission" -}}
+{{- end -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-postgres-clients
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ .Values.postgresql.name | quote }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-api
+              app.kubernetes.io/instance: iori-api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-wal-owner
+              app.kubernetes.io/instance: iori-wal-owner
+      ports:
+        - {protocol: TCP, port: 5432}
+{{- end }}

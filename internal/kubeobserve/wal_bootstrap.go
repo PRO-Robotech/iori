@@ -20,13 +20,14 @@ import (
 // ClosedWALBootstrap is a receipt for the first, closed release record. The
 // runtime owner must separately enroll its UID before it evaluates admission.
 type ClosedWALBootstrap struct {
-	Namespace       string          `json:"namespace"`
-	Name            string          `json:"name"`
-	InstallationID  string          `json:"installationId"`
-	UID             string          `json:"uid"`
-	ResourceVersion ResourceVersion `json:"resourceVersion"`
-	Generation      string          `json:"generation"`
-	Active          bool            `json:"active"`
+	Namespace       string               `json:"namespace"`
+	Name            string               `json:"name"`
+	InstallationID  string               `json:"installationId"`
+	Profile         walauthority.Profile `json:"profile,omitempty"`
+	UID             string               `json:"uid"`
+	ResourceVersion ResourceVersion      `json:"resourceVersion"`
+	Generation      string               `json:"generation"`
+	Active          bool                 `json:"active"`
 }
 
 var walBootstrapInstallationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
@@ -36,7 +37,7 @@ var walBootstrapInstallationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{
 // has no authority to create or update the admission.
 func VerifyInitialClosedWALAdmission(ctx context.Context, config WALAdmissionConfig) (ClosedWALBootstrap, error) {
 	if !dnsLabel.MatchString(config.Namespace) || !dnsSubdomain(config.Name) ||
-		!walBootstrapInstallationID.MatchString(config.InstallationID) {
+		!walBootstrapInstallationID.MatchString(config.InstallationID) || !config.Profile.Valid() {
 		return ClosedWALBootstrap{}, ErrInvalidConfig
 	}
 	endpoint, client, err := newPinnedKubernetesClient(config.Origin, config.RootCAs, config.Credentials, config.Timeout)
@@ -93,11 +94,12 @@ func closedWALBootstrapReceipt(raw []byte, config WALAdmissionConfig) (ClosedWAL
 	if err != nil || uid == uuid.Nil || uid.String() != receipt.UID {
 		return ClosedWALBootstrap{}, ErrInvalidResponse
 	}
-	admission, valid := walauthority.DecodeAdmissionRecord(spec, config.InstallationID)
+	admission, valid := walauthority.DecodeAdmissionRecordForProfile(spec, config.InstallationID, config.Profile)
 	if !valid || admission.Active || admission.Generation != 0 {
 		return ClosedWALBootstrap{}, ErrInvalidResponse
 	}
 	receipt.InstallationID = admission.InstallationID
+	receipt.Profile = admission.Profile
 	receipt.Generation = "0"
 	return receipt, nil
 }

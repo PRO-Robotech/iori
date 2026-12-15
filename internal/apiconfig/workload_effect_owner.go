@@ -544,7 +544,7 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration, scope
 		if err != nil {
 			return clients, err
 		}
-		clients.wal, err = walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Origin: wal.Origin,
+		clients.wal, err = walauthority.New(walauthority.Config{InstallationID: cfg.InstallationID, Profile: cfg.WAL.Profile, Origin: wal.Origin,
 			PeerURI: wal.PeerURI, ClientCertificate: wal.ClientCertificate, RootCAs: wal.RootCAs, Timeout: wal.Timeout})
 		if err != nil {
 			return clients, err

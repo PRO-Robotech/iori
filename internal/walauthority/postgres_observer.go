@@ -46,6 +46,7 @@ type postgresPeer struct {
 type PostgresObserver struct {
 	peers       map[PeerIdentity]postgresPeer
 	maxReplyAge time.Duration
+	profile     Profile
 	cnpg        *cnpgObserver
 }
 
@@ -57,7 +58,7 @@ var (
 // NewPostgresObserver takes ownership of the pools it opens. The connections
 // use installation-selected direct destinations and never follow SQL fallbacks.
 func NewPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration) (*PostgresObserver, error) {
-	return newPostgresObserver(ctx, peers, maxReplyAge, nil)
+	return newPostgresObserver(ctx, peers, maxReplyAge, nil, ProfileProduction)
 }
 
 // NewCNPGPostgresObserver allows the stock shared CNPG SQL certificate only
@@ -65,22 +66,30 @@ func NewPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPee
 func NewCNPGPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration,
 	topology CNPGTopology, reader CNPGTopologyReader,
 ) (*PostgresObserver, error) {
+	return NewCNPGPostgresObserverForProfile(ctx, peers, maxReplyAge, topology, reader, ProfileProduction)
+}
+
+// NewCNPGPostgresObserverForProfile binds CNPG stream observation to the
+// installed admission profile.
+func NewCNPGPostgresObserverForProfile(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration,
+	topology CNPGTopology, reader CNPGTopologyReader, profile Profile,
+) (*PostgresObserver, error) {
 	primary, primaryOK := peers[topology.Primary.PeerIdentity]
 	standby, standbyOK := peers[topology.Standby.PeerIdentity]
-	if !topology.Valid() || reader == nil || len(peers) != 2 || !primaryOK || !standbyOK ||
+	if !profile.Valid() || !topology.Valid() || reader == nil || len(peers) != 2 || !primaryOK || !standbyOK ||
 		primary.CertificateSHA256 != standby.CertificateSHA256 || standby.ReplicationClient.Role != "streaming_replica" {
 		return nil, errInvalidConfig
 	}
-	return newPostgresObserver(ctx, peers, maxReplyAge, &cnpgObserver{topology: topology, reader: reader})
+	return newPostgresObserver(ctx, peers, maxReplyAge, &cnpgObserver{topology: topology, reader: reader}, profile)
 }
 
 func newPostgresObserver(ctx context.Context, peers map[PeerIdentity]PostgresPeerConfig, maxReplyAge time.Duration,
-	cnpg *cnpgObserver,
+	cnpg *cnpgObserver, profile Profile,
 ) (*PostgresObserver, error) {
 	if len(peers) < 2 || maxReplyAge <= 0 || maxReplyAge > time.Minute {
 		return nil, errInvalidConfig
 	}
-	observer := &PostgresObserver{peers: make(map[PeerIdentity]postgresPeer, len(peers)), maxReplyAge: maxReplyAge, cnpg: cnpg}
+	observer := &PostgresObserver{peers: make(map[PeerIdentity]postgresPeer, len(peers)), maxReplyAge: maxReplyAge, profile: profile, cnpg: cnpg}
 	certificates := make(map[[sha256.Size]byte]bool, len(peers))
 	type replicationCertificate struct{ issuer, serial string }
 	replicationCertificates := make(map[replicationCertificate]bool, len(peers))
@@ -233,7 +242,7 @@ func (p postgresPeer) readReceiver(ctx context.Context, channel string, cnpg boo
 func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]StreamObservation, error) {
 	primary, primaryOK := o.peers[a.PrimaryPeerIdentity]
 	standby, standbyOK := o.peers[a.Standby.PeerIdentity]
-	if !primaryOK || !standbyOK || !a.validGrant() || standby.walClient == (ReplicationClient{}) {
+	if !primaryOK || !standbyOK || !a.validGrantFor(o.profile) || standby.walClient == (ReplicationClient{}) {
 		return nil, errPostgresUnproven
 	}
 	var topologyBefore CNPGTopologyObservation
