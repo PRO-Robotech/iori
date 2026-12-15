@@ -146,13 +146,15 @@ func (b *Fixture) InstallPolicy(name, policy string) {
 		b.t.Fatal("native OpenBao fixture requires a single managed ACL")
 	}
 	b.policyPath = "sys/policies/acl/" + name
-	b.admin(http.MethodPost, b.policyPath, map[string]string{"policy": policy})
+	payload := map[string]any{"policy": policy, "cas": -1, "cas_required": true}
+	b.admin(http.MethodPost, b.policyPath, payload)
 	b.admin(http.MethodPost, "identity/entity/id/"+b.EntityID, map[string]any{"policies": []string{name}})
 	b.metadata = b.scopedToken("projection-metadata", b.identityPolicy()+policyRules(b.policyPath, `"read"`))
 	auth := "auth/" + b.Profile.AuthMount
 	b.profileRead = b.scopedToken("projection-auth-profile",
 		policyRules("sys/mounts/"+auth, `"read", "sudo"`)+policyRules(auth+"/config", `"read"`)+policyRules(auth+"/role/"+b.Profile.Role, `"read"`))
-	if status, _ := b.call(http.MethodPost, b.policyPath, b.metadata, map[string]string{"policy": policy}); status != http.StatusForbidden {
+	payload["cas"] = 1
+	if status, _ := b.call(http.MethodPost, b.policyPath, b.metadata, payload); status != http.StatusForbidden {
 		b.t.Fatalf("metadata reader unexpectedly allowed to write ACL, status %d", status)
 	}
 	if status, _ := b.call(http.MethodGet, b.policyPath, b.profileRead, nil); status != http.StatusForbidden {
@@ -177,7 +179,7 @@ func (b *Fixture) WithWriterCredentials(use func(metadataWriter, profileRead str
 	if b.policyPath == "" || b.profileRead == "" || use == nil {
 		b.t.Fatal("native OpenBao fixture requires its managed ACL before creating a writer")
 	}
-	writer := b.scopedToken("projection-metadata-writer", b.identityPolicy()+policyRules(b.policyPath, `"read", "create", "update", "delete"`))
+	writer := b.scopedToken("projection-metadata-writer", b.identityPolicy()+policyRules(b.policyPath, `"read", "create", "update"`))
 	use(writer, b.profileRead)
 }
 

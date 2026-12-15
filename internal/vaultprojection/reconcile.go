@@ -37,15 +37,28 @@ type ApplyJournal interface {
 	Apply(context.Context, ProjectionKey, string, func(context.Context) (string, error)) (Revision, error)
 }
 
+// NativePolicy records the exact document and concurrency state read from Vault.
+// OpenBao uses version -1 for absence and positive versions for existing
+// policies. Vault's unversioned ACL API uses zero.
+type NativePolicy struct {
+	Name        string
+	Document    string
+	Found       bool
+	Version     int
+	CASRequired bool
+}
+
 type NativeReader interface {
 	VerifyProfile(context.Context) error
 	ReadSubject(context.Context, string) (VaultSubject, bool, error)
-	ReadPolicy(context.Context, string) (string, bool, error)
+	ReadPolicy(context.Context, string) (NativePolicy, error)
 }
 
 type NativeWriter interface {
 	NativeReader
-	WritePolicy(context.Context, string, string) error
+	// WritePolicy returns the state expected after a successful write. The
+	// reconciler independently reads it back before using it for another effect.
+	WritePolicy(context.Context, NativePolicy, string) (NativePolicy, error)
 }
 
 // DesiredSource enumerates the entire managed subject inventory and confirms
@@ -149,7 +162,7 @@ func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey,
 	if ctx.Err() != nil {
 		return Revision{}, ErrProjectionUnavailable
 	}
-	acl, actual, err := r.readNative(ctx, key, "")
+	acl, actual, err := r.readNative(ctx, key, "", nil)
 	if err != nil {
 		return Revision{}, err
 	}
@@ -203,17 +216,21 @@ func (r *Reader) accepts(ctx context.Context, key ProjectionKey) bool {
 		key.InstallationID == r.config.InstallationID && key.ProfileDigest == r.config.ProfileDigest
 }
 
-func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID string) (aclPolicy, compiledProjection, error) {
+func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID string, expected *NativePolicy) (aclPolicy, compiledProjection, error) {
 	subject, err := r.readSubject(ctx, key, entityID)
 	if err != nil {
 		return aclPolicy{}, compiledProjection{}, err
 	}
-	raw, found, err := r.native.ReadPolicy(ctx, PolicyName(key))
+	policy, err := r.native.ReadPolicy(ctx, PolicyName(key))
 	if err != nil || ctx.Err() != nil {
 		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
 	}
-	acl, ok := decodeNativePolicy(raw, r.config.Endpoint.KVMount, r.config.DatabaseMounts...)
-	if !found || !ok {
+	if !policy.Found || (policy.Version > 0 && !policy.CASRequired) ||
+		(expected != nil && expected.Version != 0 && policy != *expected) {
+		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
+	}
+	acl, ok := decodeNativePolicy(policy.Document, r.config.Endpoint.KVMount, r.config.DatabaseMounts...)
+	if !ok {
 		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
 	}
 	compiled, ok := encodeProjection(key, subject.EntityID, acl)
@@ -280,13 +297,15 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision
 		if _, err := s.reader.readSubject(ctx, key, desired.EntityID); err != nil {
 			return "", ErrProjectionUnchanged
 		}
-		name := PolicyName(key)
-		actual, found, err := s.native.ReadPolicy(ctx, name)
+		actual, err := s.native.ReadPolicy(ctx, PolicyName(key))
 		if err != nil || ctx.Err() != nil {
 			return "", ErrProjectionUnchanged
 		}
-		changed, err := s.applyPolicy(ctx, name, actual, found, initial.policy)
+		expected, changed, err := s.applyPolicy(ctx, actual, initial.policy)
 		if err != nil {
+			if errors.Is(err, ErrProjectionSettledWithoutProof) {
+				return "", err
+			}
 			if errors.Is(err, errVaultMetadataScope) {
 				// These inputs failed local validation before a request was sent.
 				if changed {
@@ -297,7 +316,7 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision
 			// A write may have reached Vault. The journal retains the fence.
 			return "", ErrProjectionUnavailable
 		}
-		_, compared, readErr := s.reader.readNative(ctx, key, desired.EntityID)
+		_, compared, readErr := s.reader.readNative(ctx, key, desired.EntityID, &expected)
 		_, newest, sourceErr := s.compileDesired(ctx, key)
 		if readErr != nil || sourceErr != nil || compared != initial || newest != initial || ctx.Err() != nil {
 			if changed {
@@ -322,34 +341,43 @@ func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Des
 	return desired, compiled, nil
 }
 
-func (s *Reconciler) applyPolicy(ctx context.Context, name, actual string, found bool, desired string) (bool, error) {
-	if found && actual == desired {
-		return false, nil
+func (s *Reconciler) applyPolicy(ctx context.Context, actual NativePolicy, desired string) (NativePolicy, bool, error) {
+	if actual.Found && actual.Document == desired && (actual.Version == 0 || actual.CASRequired) {
+		return actual, false, nil
 	}
 	removed := false
-	if found {
+	if actual.Found {
 		config := s.reader.config
-		nativeACL, verified := decodeNativePolicy(actual, config.Endpoint.KVMount, config.DatabaseMounts...)
+		nativeACL, verified := decodeNativePolicy(actual.Document, config.Endpoint.KVMount, config.DatabaseMounts...)
 		desiredACL, _ := decodeNativePolicy(desired, config.Endpoint.KVMount, config.DatabaseMounts...)
 		prior, _ := canonicalPolicy(nativeACL)
 		intersection, err := canonicalPolicy(commonPolicy(nativeACL, desiredACL))
 		if err != nil {
-			return false, errVaultMetadataScope
+			return NativePolicy{}, false, errVaultMetadataScope
 		}
 		// Remove obsolete rules first. For an unrecognized native policy, no
 		// retained rule has been proven, so the intersection is empty.
 		if !verified || (intersection != prior && intersection != desired) {
-			if err := s.native.WritePolicy(ctx, name, intersection); err != nil {
-				return false, err
+			narrowed, err := s.native.WritePolicy(ctx, actual, intersection)
+			if err != nil {
+				return NativePolicy{}, false, err
 			}
 			if intersection == desired {
-				return true, nil
+				return narrowed, true, nil
 			}
+			if narrowed.Version != 0 {
+				observed, err := s.native.ReadPolicy(ctx, narrowed.Name)
+				if err != nil || observed != narrowed || ctx.Err() != nil {
+					return NativePolicy{}, true, ErrProjectionSettledWithoutProof
+				}
+			}
+			actual = narrowed
 			removed = true
 		}
 	}
-	if err := s.native.WritePolicy(ctx, name, desired); err != nil {
-		return removed, err
+	applied, err := s.native.WritePolicy(ctx, actual, desired)
+	if err != nil {
+		return NativePolicy{}, removed, err
 	}
-	return true, nil
+	return applied, true, nil
 }

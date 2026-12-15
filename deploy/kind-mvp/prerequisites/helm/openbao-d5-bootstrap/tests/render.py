@@ -135,6 +135,9 @@ class ChartTest(unittest.TestCase):
             self.assertIn(f'policies = ["{NATIVE_SLOT}"]', native)
             self.assertIn(f'name = "{JWT_SUB}"', native)
             self.assertIn(f'iori_subject_id = "{SUBJECT}"', native)
+            policy_body = native.split(f'path = "sys/policies/acl/{NATIVE_SLOT}"', 1)[1].split('request "', 1)[0]
+            self.assertIn("cas = -1", policy_body)
+            self.assertIn("cas_required = true", policy_body)
             for path in ("sys/mounts/auth/iori-kind", f"sys/policies/acl/{NATIVE_SLOT}",
                          f"identity/entity/name/{NATIVE_ENTITY}"):
                 self.assertIn(f'path = "{path}"', native)
@@ -165,7 +168,7 @@ class ChartTest(unittest.TestCase):
                   "metadata": {"iori_subject_id": SUBJECT}, "policies": [NATIVE_SLOT], "aliases": [alias.copy()]}
         role = {"role_type": "jwt", "user_claim": "sub", "user_claim_json_pointer": False, "groups_claim": "",
                 "token_no_default_policy": True, "token_policies": [], "token_policies_template_claims": False}
-        policy = {"name": NATIVE_SLOT, "policy": '{"path":{}}'}
+        policy = {"name": NATIVE_SLOT, "policy": '{"path":{}}', "version": 1, "cas_required": True}
         replies = {
             "sys/mounts/auth/iori-kind": {"accessor": accessor, "type": "jwt", "local": False,
                                          "config": {"case_sensitive_alias": True}},
@@ -192,6 +195,9 @@ class ChartTest(unittest.TestCase):
             (role, "user_claim", "email"),
             (role, "token_policies", ["default"]),
             (policy, "policy", '{"path":{"*":{"capabilities":["read"]}}}'),
+            (policy, "version", 0),
+            (policy, "version", True),
+            (policy, "cas_required", False),
         ):
             with self.subTest(field=field):
                 previous = document.get(field)
@@ -250,6 +256,9 @@ class ChartTest(unittest.TestCase):
         self.assertEqual(verify.readback_data(path, {"data": policy}), policy)
         with self.assertRaises(verify.Failure):
             verify.readback_data(path, {**policy, "data": policy})
+        for field in ("version", "cas_required"):
+            with self.subTest(field=field), self.assertRaises(verify.Failure):
+                verify.readback_data(path, {"data": policy, field: 1})
 
 
 if __name__ == "__main__":

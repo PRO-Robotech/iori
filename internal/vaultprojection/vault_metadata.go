@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -180,46 +181,89 @@ func (c *VaultMetadataClient) Close() {
 	}
 }
 
-// ReadPolicy returns the stored Vault policy document verbatim for drift checks.
-func (c *VaultMetadataClient) ReadPolicy(ctx context.Context, name string) (string, bool, error) {
+// ReadPolicy returns the stored document verbatim, with OpenBao's exact CAS metadata.
+func (c *VaultMetadataClient) ReadPolicy(ctx context.Context, name string) (NativePolicy, error) {
 	if !c.isManagedPolicy(name) {
-		return "", false, errVaultMetadataScope
+		return NativePolicy{}, errVaultMetadataScope
 	}
 	fields, found, err := c.read(ctx, vaultACLPolicyPath+name, vaultMetadataAccess)
-	if err != nil || !found {
-		return "", false, err
+	if err != nil {
+		return NativePolicy{}, err
+	}
+	snapshot := NativePolicy{Name: name, Found: found}
+	if !found {
+		if c.openBao != nil {
+			snapshot.Version = -1
+		}
+		return snapshot, nil
 	}
 	// The REST reference also shows bare name/policy. Reject simultaneous
 	// representations to keep the observed policy's provenance unambiguous.
 	if data, enclosed := fields["data"]; enclosed {
 		_, hasName := fields["name"]
 		_, hasPolicy := fields["policy"]
+		_, hasVersion := fields["version"]
+		_, hasCASRequired := fields["cas_required"]
 		fields, found = vaultMetadataObject(data)
-		if !found || hasName || hasPolicy {
-			return "", false, errVaultMetadataIO
+		if !found || hasName || hasPolicy || hasVersion || hasCASRequired {
+			return NativePolicy{}, errVaultMetadataIO
 		}
 	}
 	var foundName string
 	var policy *string
 	if json.Unmarshal(fields["name"], &foundName) != nil || foundName != name ||
 		json.Unmarshal(fields["policy"], &policy) != nil || policy == nil {
-		return "", false, errVaultMetadataIO
+		return NativePolicy{}, errVaultMetadataIO
 	}
-	return *policy, true, nil
+	snapshot.Document = *policy
+	if c.openBao != nil {
+		var version *int
+		var required *bool
+		// On OpenBao 2.7.3, CAS=0 can also match an absent policy. Require
+		// a positive version so that an update cannot recreate a deleted one.
+		if json.Unmarshal(fields["version"], &version) != nil || version == nil || *version <= 0 ||
+			json.Unmarshal(fields["cas_required"], &required) != nil || required == nil {
+			return NativePolicy{}, errVaultMetadataIO
+		}
+		snapshot.Version, snapshot.CASRequired = *version, *required
+	}
+	return snapshot, nil
 }
 
-func (c *VaultMetadataClient) WritePolicy(ctx context.Context, name, policy string) error {
-	if !c.isManagedPolicy(name) || len(policy) > maxProjectedVaultPolicy || !utf8.ValidString(policy) {
-		return errVaultMetadataScope
+func (c *VaultMetadataClient) WritePolicy(ctx context.Context, previous NativePolicy, policy string) (NativePolicy, error) {
+	if !c.isManagedPolicy(previous.Name) || len(policy) > maxProjectedVaultPolicy || !utf8.ValidString(policy) {
+		return NativePolicy{}, errVaultMetadataScope
 	}
 	if _, ok := decodeNativePolicy(policy, c.mount, c.databaseMounts...); !ok {
-		return errVaultMetadataScope
+		return NativePolicy{}, errVaultMetadataScope
 	}
-	payload, err := json.Marshal(map[string]string{"policy": policy})
+	write := struct {
+		Policy      string `json:"policy"`
+		CAS         *int   `json:"cas,omitempty"`
+		CASRequired *bool  `json:"cas_required,omitempty"`
+	}{Policy: policy}
+	expected := NativePolicy{Name: previous.Name, Document: policy, Found: true}
+	if c.openBao != nil {
+		update := previous.Found && previous.Version > 0 && previous.Version < math.MaxInt
+		create := !previous.Found && previous.Version == -1 && !previous.CASRequired && previous.Document == ""
+		if !update && !create {
+			return NativePolicy{}, errVaultMetadataScope
+		}
+		// POST resets omitted options. Require CAS on this and every later
+		// write so that an unconditional update cannot overwrite the ACL.
+		expected.Version, expected.CASRequired = max(previous.Version, 0)+1, true
+		write.CAS, write.CASRequired = &previous.Version, &expected.CASRequired
+	} else if previous.Version != 0 || previous.CASRequired {
+		return NativePolicy{}, errVaultMetadataScope
+	}
+	payload, err := json.Marshal(write)
 	if err != nil {
-		return errVaultMetadataScope
+		return NativePolicy{}, errVaultMetadataScope
 	}
-	return c.mutatePolicy(ctx, http.MethodPost, name, payload)
+	if err := c.mutatePolicy(ctx, http.MethodPost, previous.Name, payload); err != nil {
+		return NativePolicy{}, err
+	}
+	return expected, nil
 }
 
 func (c *VaultMetadataClient) DeletePolicy(ctx context.Context, name string) error {
@@ -276,6 +320,7 @@ func (c *VaultMetadataClient) request(ctx context.Context, method, path string, 
 		req.Header.Set("X-Vault-Namespace", c.namespace)
 	}
 	if len(payload) != 0 {
+		req.GetBody = nil
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.http.Do(req)

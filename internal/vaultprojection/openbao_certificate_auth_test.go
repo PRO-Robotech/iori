@@ -5,6 +5,7 @@ package vaultprojection
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
@@ -76,6 +77,15 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 		}
 		if r.Method == http.MethodPost && r.URL.Path == vaultACLPolicyPath+policy {
 			writes.Add(1)
+			var payload struct {
+				Policy      string `json:"policy"`
+				CAS         int    `json:"cas"`
+				CASRequired bool   `json:"cas_required"`
+			}
+			if json.NewDecoder(r.Body).Decode(&payload) != nil || payload.Policy != metadataFixturePolicy ||
+				payload.CAS != 1 || !payload.CASRequired {
+				t.Error("managed ACL write lacked exact native CAS")
+			}
 			if denyWrite.Load() {
 				w.WriteHeader(http.StatusForbidden)
 			} else {
@@ -95,7 +105,9 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 	t.Cleanup(server.Close)
 	config, policyName, data := openBaoMetadataFixtureData(t, server, namespace, "user:alice")
 	policy, replies = policyName, data
-	replies[vaultACLPolicyPath+policy] = map[string]any{"name": policy, "policy": metadataFixturePolicy}
+	replies[vaultACLPolicyPath+policy] = map[string]any{
+		"name": policy, "policy": metadataFixturePolicy, "version": 1, "cas_required": false,
+	}
 	config.CertificateAuth = &OpenBaoCertificateAuth{
 		AuthMount: "iori-projection-cert", ServerSPKISHA256: sha256.Sum256(server.Certificate().RawSubjectPublicKeyInfo),
 		Metadata: roles[vaultMetadataAccess], ProfileRead: roles[vaultProfileRead],
@@ -148,15 +160,21 @@ func TestOpenBaoCertificateAuthKeepsRolesSeparateAcrossRefresh(t *testing.T) {
 	}
 	client.certCredentials.logins[vaultMetadataAccess].lease.expiresAt = time.Now()
 	client.certCredentials.lock.Release(1)
-	if _, found, err := client.ReadPolicy(t.Context(), policy); !found || err != nil {
-		t.Fatalf("metadata read after expiry returned %t, %v", found, err)
+	previous, err := client.ReadPolicy(t.Context(), policy)
+	if err != nil || !previous.Found || previous.Version != 1 || previous.CASRequired {
+		t.Fatalf("metadata read after expiry returned %+v, %v", previous, err)
+	}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := client.WritePolicy(canceled, previous, metadataFixturePolicy); !errors.Is(err, errVaultMetadataIO) || writes.Load() != 0 {
+		t.Fatalf("canceled policy write returned %v after %d requests", err, writes.Load())
 	}
 	denyWrite.Store(true)
-	if err := client.WritePolicy(t.Context(), policy, metadataFixturePolicy); !errors.Is(err, errVaultMetadataIO) || writes.Load() != 1 {
+	if _, err := client.WritePolicy(t.Context(), previous, metadataFixturePolicy); !errors.Is(err, errVaultMetadataIO) || writes.Load() != 1 {
 		t.Fatalf("policy refusal returned %v after %d writes", err, writes.Load())
 	}
-	if _, found, err := client.ReadPolicy(t.Context(), policy); !found || err != nil {
-		t.Fatalf("metadata read after denial returned %t, %v", found, err)
+	if got, err := client.ReadPolicy(t.Context(), policy); err != nil || got != previous {
+		t.Fatalf("metadata read after denial returned %+v, %v", got, err)
 	}
 	if metadata, profile := loginCounts[vaultMetadataAccess].Load(), loginCounts[vaultProfileRead].Load(); metadata != 3 || profile != 1 {
 		t.Fatalf("login counts after expiry and denial = %d, %d", metadata, profile)

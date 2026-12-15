@@ -247,8 +247,9 @@ def check_subjects(read, expected):
                 and listed.get("namespace_id") in (None, "", "root") and alias.get("namespace_id") == "root",
                 "unexpected registered projection JWT alias")
         rules = read(f"sys/policies/acl/{policy}")
-        require(rules.get("name") == policy and decode(rules["policy"]) == {"path": {}},
-                "registered projection subject policy is not empty")
+        require(rules.get("name") == policy and decode(rules["policy"]) == {"path": {}}
+                and type(rules.get("version")) is int and rules["version"] == 1 and rules.get("cas_required") is True,
+                "registered projection subject policy differs from the initial empty CAS policy")
         seen_ids.update((entity_id, alias_id))
         seen_subs.add(sub)
         subjects[subject_id] = {"jwtSub": sub, "policy": policy, "entityId": entity_id, "aliasId": alias_id}
@@ -259,10 +260,12 @@ def readback_data(path, result):
     require(not result.get("errors") and not result.get("warnings") and not result.get("auth")
             and not result.get("wrap_info"), "unexpected OpenBao readback envelope")
     data = result.get("data")
-    if path.startswith("sys/policies/acl/") and ("name" in result or "policy" in result):
-        require(data is None and isinstance(result.get("name"), str) and isinstance(result.get("policy"), str),
-                "ambiguous OpenBao policy readback")
-        return result
+    if path.startswith("sys/policies/acl/"):
+        if "name" in result or "policy" in result:
+            require(data is None and isinstance(result.get("name"), str) and isinstance(result.get("policy"), str),
+                    "ambiguous OpenBao policy readback")
+            return result
+        require("version" not in result and "cas_required" not in result, "ambiguous OpenBao policy readback")
     require(isinstance(data, dict), "missing OpenBao readback data")
     return data
 

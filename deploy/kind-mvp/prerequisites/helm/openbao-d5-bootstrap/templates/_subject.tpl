@@ -25,6 +25,8 @@ request {{ printf "%s_policy" $name | quote }} {
   path = {{ printf "sys/policies/acl/%s" $entry.policy | quote }}
   data = {
     policy = "{\"path\":{}}"
+    cas = -1
+    cas_required = true
   }
 }
 request {{ printf "%s_entity" $name | quote }} {

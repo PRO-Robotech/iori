@@ -107,8 +107,20 @@ func TestScopedProjectionAgainstNativeOpenBaoACL(t *testing.T) {
 	fixture.ownerUnavailable = 0
 	changed := compile(rule, vaultgrant.ACLProfile{Path: readPath, Capability: "create"})
 	bao.WithWriterCredentials(func(metadata, profileToken string) {
-		if err := newNative(metadata, profileToken).WritePolicy(t.Context(), policyName, changed.policy); err != nil {
-			t.Fatalf("native reconciler credential could not change its managed ACL: %v", err)
+		client := newNative(metadata, profileToken)
+		previous, err := client.ReadPolicy(t.Context(), policyName)
+		if err != nil || previous.Version != 1 || !previous.CASRequired {
+			t.Fatalf("native policy seed = %+v, %v", previous, err)
+		}
+		expected, err := client.WritePolicy(t.Context(), previous, changed.policy)
+		if err != nil || expected.Version != 2 || !expected.CASRequired {
+			t.Fatalf("native reconciler could not change its managed ACL: %+v, %v", expected, err)
+		}
+		if _, err := client.WritePolicy(t.Context(), previous, installed.policy); !errors.Is(err, errVaultMetadataIO) {
+			t.Fatalf("native OpenBao did not reject the stale policy version: %v", err)
+		}
+		if current, err := client.ReadPolicy(t.Context(), policyName); err != nil || current != expected {
+			t.Fatalf("native reconciler readback = %+v, %v, want %+v", current, err, expected)
 		}
 	})
 	if got, err := read(fixture.expected); got != nil || !errors.Is(err, ErrProjectionNotReady) {

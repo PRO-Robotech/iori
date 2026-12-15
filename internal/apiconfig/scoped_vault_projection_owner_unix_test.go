@@ -317,6 +317,6 @@ func (inertScopedProjectionReaders) ReadSubject(context.Context, string) (vaultp
 	return vaultprojection.VaultSubject{}, false, vaultprojection.ErrProjectionUnavailable
 }
 
-func (inertScopedProjectionReaders) ReadPolicy(context.Context, string) (string, bool, error) {
-	return "", false, vaultprojection.ErrProjectionUnavailable
+func (inertScopedProjectionReaders) ReadPolicy(context.Context, string) (vaultprojection.NativePolicy, error) {
+	return vaultprojection.NativePolicy{}, vaultprojection.ErrProjectionUnavailable
 }

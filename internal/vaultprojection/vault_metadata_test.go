@@ -6,6 +6,7 @@ package vaultprojection
 import (
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -170,29 +171,33 @@ func TestVaultMetadataNamedPolicyRoundTrip(t *testing.T) {
 	})
 	neighbor := key
 	neighbor.SubjectID = "user:neighbor"
-	if err := client.WritePolicy(t.Context(), PolicyName(neighbor), metadataFixturePolicy); err == nil {
+	if _, err := client.WritePolicy(t.Context(), NativePolicy{Name: PolicyName(neighbor)}, metadataFixturePolicy); err == nil {
 		t.Fatal("accepted policy name for an unconfigured subject")
+	}
+	previous, err := client.ReadPolicy(t.Context(), name)
+	if err != nil || previous != (NativePolicy{Name: name}) {
+		t.Fatalf("read absent policy = %+v, %v", previous, err)
 	}
 	for _, raw := range []string{
 		strings.Replace(metadataFixturePolicy, `"read"`, `"sudo"`, 1),
 		strings.Replace(metadataFixturePolicy, `/1"`, `/*"`, 1),
 		strings.Replace(metadataFixturePolicy, "vault-kv/", "other-kv/", 1),
 	} {
-		if err := client.WritePolicy(t.Context(), name, raw); err == nil {
+		if _, err := client.WritePolicy(t.Context(), previous, raw); err == nil {
 			t.Fatal("accepted a policy outside the exact projected ACL grammar")
 		}
 	}
-	if err := client.WritePolicy(t.Context(), name, metadataFixturePolicy); err != nil {
+	if _, err := client.WritePolicy(t.Context(), previous, metadataFixturePolicy); err != nil {
 		t.Fatal(err)
 	}
-	if raw, found, err := client.ReadPolicy(t.Context(), name); err != nil || !found || raw != metadataFixturePolicy {
-		t.Fatalf("read policy = %q, %v, %v", raw, found, err)
+	if got, err := client.ReadPolicy(t.Context(), name); err != nil || got != (NativePolicy{Name: name, Found: true, Document: metadataFixturePolicy}) {
+		t.Fatalf("read policy = %+v, %v", got, err)
 	}
 	if err := client.DeletePolicy(t.Context(), name); err != nil {
 		t.Fatal(err)
 	}
-	if raw, found, err := client.ReadPolicy(t.Context(), name); err != nil || found || raw != "" {
-		t.Fatalf("read removed policy = %q, %v, %v", raw, found, err)
+	if got, err := client.ReadPolicy(t.Context(), name); err != nil || got != previous {
+		t.Fatalf("read removed policy = %+v, %v", got, err)
 	}
 }
 
@@ -221,13 +226,54 @@ func TestVaultMetadataPolicyReadWireFailuresDoNotLookAbsent(t *testing.T) {
 				w.WriteHeader(tc.status)
 				fmt.Fprint(w, tc.json)
 			})
-			policy, found, err := client.ReadPolicy(t.Context(), name)
+			policy, err := client.ReadPolicy(t.Context(), name)
 			if tc.found {
-				if err != nil || !found || policy != "path drift" {
-					t.Fatalf("policy = %q, %v, %v", policy, found, err)
+				if err != nil || policy != (NativePolicy{Name: name, Found: true, Document: "path drift"}) {
+					t.Fatalf("policy = %+v, %v", policy, err)
 				}
-			} else if err == nil || found || policy != "" {
-				t.Fatalf("policy = %q, %v, %v, want unavailable", policy, found, err)
+			} else if err == nil || policy != (NativePolicy{}) {
+				t.Fatalf("policy = %+v, %v, want unavailable", policy, err)
+			}
+		})
+	}
+}
+
+func TestOpenBaoPolicyRequiresExactCASMetadata(t *testing.T) {
+	key := metadataFixtureKey()
+	name := PolicyName(key)
+	for _, tc := range []struct {
+		title, metadata, outer string
+		want                   NativePolicy
+	}{
+		{title: "required CAS", metadata: `,"version":7,"cas_required":true`,
+			want: NativePolicy{Name: name, Document: "policy", Found: true, Version: 7, CASRequired: true}},
+		{title: "unlocked policy to adopt", metadata: `,"version":7,"cas_required":false`,
+			want: NativePolicy{Name: name, Document: "policy", Found: true, Version: 7}},
+		{title: "unversioned response"},
+		{title: "missing CAS flag", metadata: `,"version":7`},
+		{title: "incorrect CAS flag", metadata: `,"version":7,"cas_required":"true"`},
+		{title: "missing version", metadata: `,"cas_required":true`},
+		{title: "null version", metadata: `,"version":null,"cas_required":true`},
+		{title: "legacy zero", metadata: `,"version":0,"cas_required":true`},
+		{title: "negative version", metadata: `,"version":-1,"cas_required":true`},
+		{title: "noninteger version", metadata: `,"version":7.1,"cas_required":true`},
+		{title: "ambiguous version", metadata: `,"version":7,"cas_required":true`, outer: `,"version":7`},
+		{title: "ambiguous flag", metadata: `,"version":7,"cas_required":true`, outer: `,"cas_required":true`},
+	} {
+		t.Run(tc.title, func(t *testing.T) {
+			client := newMetadataFixture(t, key, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != vaultACLPolicyPath+name {
+					t.Errorf("unexpected metadata request %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprintf(w, `{"data":{"name":%q,"policy":"policy"%s}%s}`, name, tc.metadata, tc.outer)
+			})
+			client.openBao = &OpenBaoJWTProfile{}
+			got, err := client.ReadPolicy(t.Context(), name)
+			if got != tc.want || (err == nil) != tc.want.Found || (!tc.want.Found && !errors.Is(err, errVaultMetadataIO)) {
+				t.Fatalf("policy = %+v, %v, want %+v", got, err, tc.want)
 			}
 		})
 	}

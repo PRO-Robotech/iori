@@ -45,7 +45,8 @@ func TestReconcileProjectionUpdatesExactNativeRulesInOrder(t *testing.T) {
 	second, err := reconciler.Reconcile(ctx, key)
 	if err != nil || second.Number != 2 || second.Digest == first.Digest || len(vault.writes) != 3 ||
 		vault.writes[1] != `{"path":{}}` || !strings.Contains(vault.writes[2], secondRulePath) ||
-		strings.Contains(vault.writes[2], firstRulePath) || journal.pending {
+		strings.Contains(vault.writes[2], firstRulePath) || journal.pending ||
+		!slices.Equal(vault.writeVersions, []int{-1, 1, 2}) || !vault.casRequired {
 		t.Fatalf("mixed projection = %+v, %v; writes=%q", second, err, vault.writes)
 	}
 	if _, err := reconciler.reader.ReadVerified(ctx, key, []vaultgrant.ACLProfile{old}); !errors.Is(err, ErrProjectionNotReady) {
@@ -54,6 +55,57 @@ func TestReconcileProjectionUpdatesExactNativeRulesInOrder(t *testing.T) {
 	proof, err := reconciler.reader.ReadAppliedCandidate(ctx, key.InstallationID, key.ProfileDigest, key.SubjectID, next)
 	if err != nil || proof.Revision != "2" || proof.Digest != second.Digest {
 		t.Fatalf("new rule proof = %+v, %v", proof, err)
+	}
+}
+
+func TestReconcileOpenBaoEnablesCASOnMatchingPolicy(t *testing.T) {
+	ctx := t.Context()
+	key, journal, vault, _, reconciler := projectionFixture(t)
+	installed, ok := compileProjection(Desired{Key: key, EntityID: projectionEntity}, reconciler.reader.config.Endpoint.KVMount)
+	if !ok {
+		t.Fatal("could not compile the installed empty policy")
+	}
+	journal.revision = Revision{Number: 1, Digest: installed.digest}
+	vault.policy, vault.version = installed.policy, 7
+	if _, err := reconciler.reader.ReadVerified(ctx, key, nil); !errors.Is(err, ErrProjectionNotReady) {
+		t.Fatalf("policy without a CAS requirement was accepted: %v", err)
+	}
+	revision, err := reconciler.Reconcile(ctx, key)
+	if err != nil || revision.Number != 2 || revision.Digest != installed.digest || !vault.casRequired ||
+		!slices.Equal(vault.writeVersions, []int{7}) || vault.version != 8 {
+		t.Fatalf("CAS installation returned %+v, %v; native version=%d, writes=%v", revision, err, vault.version, vault.writeVersions)
+	}
+}
+
+func TestReconcileStopsOnChangedNativePolicyVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		changeAfter int
+	}{
+		{"before extension", 2},
+		{"before publication", 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			key, journal, vault, source, reconciler := projectionFixture(t)
+			source.rules = []vaultgrant.ACLProfile{{Path: firstRulePath, Capability: "read"}}
+			if _, err := reconciler.Reconcile(ctx, key); err != nil {
+				t.Fatal(err)
+			}
+			source.rules = []vaultgrant.ACLProfile{{Path: secondRulePath, Capability: "create"}}
+			vault.afterWrite = func() {
+				if len(vault.writes) == tc.changeAfter {
+					vault.version++
+				}
+			}
+			if _, err := reconciler.Reconcile(ctx, key); !errors.Is(err, ErrProjectionSettledWithoutProof) ||
+				journal.pending || !journal.disabled || len(vault.writes) != tc.changeAfter {
+				t.Fatalf("native drift returned %v, journal=%+v, writes=%d", err, journal, len(vault.writes))
+			}
+			if _, err := reconciler.reader.ReadVerified(ctx, key, nil); !errors.Is(err, ErrProjectionNotReady) {
+				t.Fatalf("drift left an applied proof: %v", err)
+			}
+		})
 	}
 }
 
@@ -194,7 +246,8 @@ func projectionFixture(t *testing.T) (ProjectionKey, *reconcileTestJournal, *rec
 	t.Helper()
 	key := ProjectionKey{InstallationID: "installation", ProfileDigest: "sha256:" + strings.Repeat("5", 64), SubjectID: "user:usr-123"}
 	journal := &reconcileTestJournal{}
-	native := &reconcileTestVault{subject: VaultSubject{EntityID: projectionEntity, EffectivePolicies: []string{PolicyName(key)}}}
+	native := &reconcileTestVault{versioned: true,
+		subject: VaultSubject{EntityID: projectionEntity, EffectivePolicies: []string{PolicyName(key)}}}
 	source := &reconcileTestSource{key: key}
 	sync, err := NewReconciler(Config{InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest,
 		Endpoint: vaultkv.Endpoint{Origin: "https://vault.example", KVMount: "secret/iori", AuthMode: vaultkv.AuthProtectedOAuth}}, journal, native, source)
@@ -207,10 +260,11 @@ func projectionFixture(t *testing.T) (ProjectionKey, *reconcileTestJournal, *rec
 type reconcileTestJournal struct {
 	revision Revision
 	pending  bool
+	disabled bool
 }
 
 func (j *reconcileTestJournal) ReadApplied(context.Context, ProjectionKey) (Revision, error) {
-	if j.pending || j.revision.Number == 0 {
+	if j.pending || j.disabled || j.revision.Number == 0 {
 		return Revision{}, ErrProjectionNotReady
 	}
 	return j.revision, nil
@@ -222,43 +276,79 @@ func (j *reconcileTestJournal) Apply(ctx context.Context, _ ProjectionKey, expec
 	}
 	j.pending = true
 	actual, err := apply(ctx)
+	if errors.Is(err, ErrProjectionUnchanged) || errors.Is(err, ErrProjectionSettledWithoutProof) {
+		j.pending = false
+		j.disabled = true
+		j.revision = Revision{Number: j.revision.Number + 1, Digest: expected}
+	}
 	if err != nil || actual != expected {
 		return Revision{}, err
 	}
 	j.pending = false
+	j.disabled = false
 	j.revision = Revision{Number: j.revision.Number + 1, Digest: actual}
 	return j.revision, nil
 }
 
 type reconcileTestVault struct {
-	subject   VaultSubject
-	policy    string
-	writes    []string
-	inWrite   func()
-	afterRead func()
-	failWrite bool
+	subject       VaultSubject
+	policy        string
+	writes        []string
+	writeVersions []int
+	versioned     bool
+	version       int
+	casRequired   bool
+	inWrite       func()
+	afterRead     func()
+	afterWrite    func()
+	failWrite     bool
 }
 
 func (*reconcileTestVault) VerifyProfile(context.Context) error { return nil }
 func (v *reconcileTestVault) ReadSubject(context.Context, string) (VaultSubject, bool, error) {
 	return v.subject, true, nil
 }
-func (v *reconcileTestVault) ReadPolicy(context.Context, string) (string, bool, error) {
+func (v *reconcileTestVault) ReadPolicy(_ context.Context, name string) (NativePolicy, error) {
 	if v.afterRead != nil {
 		v.afterRead()
 	}
-	return v.policy, v.policy != "", nil
+	return v.snapshot(name), nil
 }
-func (v *reconcileTestVault) WritePolicy(_ context.Context, _ string, policy string) error {
+
+func (v *reconcileTestVault) snapshot(name string) NativePolicy {
+	state := NativePolicy{Name: name, Document: v.policy, Found: v.policy != ""}
+	if v.versioned {
+		if !state.Found {
+			state.Version = -1
+		} else {
+			state.Version, state.CASRequired = v.version, v.casRequired
+		}
+	}
+	return state
+}
+
+func (v *reconcileTestVault) WritePolicy(_ context.Context, previous NativePolicy, policy string) (NativePolicy, error) {
 	if v.inWrite != nil {
 		v.inWrite()
 	}
-	v.writes = append(v.writes, policy)
-	v.policy = policy
-	if v.failWrite {
-		return ErrProjectionUnavailable
+	if v.versioned && previous != v.snapshot(previous.Name) {
+		return NativePolicy{}, ErrProjectionUnavailable
 	}
-	return nil
+	v.writes = append(v.writes, policy)
+	v.writeVersions = append(v.writeVersions, previous.Version)
+	v.policy = policy
+	if v.versioned {
+		v.version++
+		v.casRequired = true
+	}
+	expected := v.snapshot(previous.Name)
+	if v.afterWrite != nil {
+		v.afterWrite()
+	}
+	if v.failWrite {
+		return NativePolicy{}, ErrProjectionUnavailable
+	}
+	return expected, nil
 }
 
 type reconcileTestSource struct {
