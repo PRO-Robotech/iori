@@ -11,6 +11,13 @@
 {{- if and $membership.enabled (not .Values.enabled) }}
   {{- fail "kaname-auth-edge.membership requires the enabled Auth Edge" }}
 {{- end }}
+{{- $projectGrants := .Values.projectGrants }}
+{{- if not (and (kindIs "map" $projectGrants) (kindIs "bool" (get $projectGrants "enabled"))) }}
+  {{- fail "kaname-auth-edge.projectGrants.enabled must be a boolean" }}
+{{- end }}
+{{- if and $projectGrants.enabled (not .Values.enabled) }}
+  {{- fail "kaname-auth-edge.projectGrants requires the enabled Auth Edge" }}
+{{- end }}
 {{- if .Values.enabled }}
 {{- if ne .Release.Namespace "prt-kaname" }}
   {{- fail "kaname-auth-edge must be installed in prt-kaname" }}
@@ -33,14 +40,16 @@
 {{- if ne $port "443" }}
   {{- $origin = printf "%s:%s" $origin $port }}
 {{- end }}
-{{- if $membership.enabled }}
-  {{- if not (and (eq (len $membership) 3) (kindIs "string" $membership.audience)
-                  (eq $membership.audience $origin) (kindIs "string" $membership.requiredAcr)
-                  (eq $membership.requiredAcr "2")) }}
-    {{- fail "kaname-auth-edge.membership requires the exact native REST audience and requiredAcr string 2" }}
+{{- range $name, $profile := dict "membership" $membership "projectGrants" $projectGrants }}
+  {{- if and $profile.enabled (not (and (eq (len $profile) 3) (kindIs "string" $profile.audience)
+                       (eq $profile.audience $origin) (kindIs "string" $profile.requiredAcr)
+                       (eq $profile.requiredAcr "2"))) }}
+    {{- fail (printf "kaname-auth-edge.%s requires the exact native REST audience and requiredAcr string 2" $name) }}
   {{- end }}
 {{- end }}
-{{- $nativeREST := or .Values.catalogReadsEnabled $membership.enabled }}
+{{- $catalogReads := or .Values.catalogReadsEnabled $projectGrants.enabled }}
+{{- $stepUp := or $membership.enabled $projectGrants.enabled }}
+{{- $nativeREST := or $catalogReads $membership.enabled }}
 {{- $publicTLS := required "publicTLSSecret is required" .Values.publicTLSSecret }}
 {{- $loginTLS := required "loginClientTLSSecret is required" .Values.loginClientTLSSecret }}
 {{- $serverCA := required "kanameServerCAConfigMap is required" .Values.kanameServerCAConfigMap }}
@@ -50,6 +59,7 @@
 {{- $identityHeaders := list "X-Kacho-Principal-Type" "X-Kacho-Principal-Id" "X-Kacho-Principal-Display-Name"
                               "X-Kacho-Token-Acr" "X-Kacho-Token-Session-Id" }}
 {{- $loginRemove := concat (list "Authorization" "Forwarded" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
+{{- $restRemove := concat (list "Cookie" "Forwarded" "X-Forwarded-For" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
 {{- $physicalIP := "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%" }}
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyProxy
@@ -157,7 +167,7 @@ spec:
         - group: gateway.envoyproxy.io
           kind: Backend
           name: {{ $gateway }}-login
-    {{- if $membership.enabled }}
+    {{- if $stepUp }}
     - matches:
         - method: GET
           path: {type: Exact, value: /iam/v1/auth/second-factor}
@@ -196,7 +206,7 @@ spec:
           name: {{ $gateway }}-issuer
     {{- if $nativeREST }}
     - matches:
-        {{- if .Values.catalogReadsEnabled }}
+        {{- if $catalogReads }}
         - method: GET
           path: {type: Exact, value: /iam/v1/me}
         - method: GET
@@ -207,13 +217,40 @@ spec:
           path: {type: Exact, value: /iam/v1/memberships}
         - method: GET
           path: {type: Exact, value: /iam/v1/me/memberships}
+        {{- end }}
+        {{- if $stepUp }}
         - method: GET
           path: {type: RegularExpression, value: '^/operations/iop[0-9a-hjkmnp-tv-z]{17}$'}
         {{- end }}
       filters:
         - type: RequestHeaderModifier
           requestHeaderModifier:
-            remove: {{ concat (list "Cookie" "Forwarded" "X-Forwarded-For" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders | toJson }}
+            remove: {{ $restRemove | toJson }}
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              - {name: Cache-Control, value: no-store}
+      backendRefs:
+        - group: gateway.envoyproxy.io
+          kind: Backend
+          name: {{ $gateway }}-catalog
+    {{- end }}
+    {{- if $projectGrants.enabled }}
+    - name: project-grants
+      matches:
+        {{- range $route := list (dict "type" "Exact" "value" "/iam/v1/accessBindings")
+              (dict "type" "RegularExpression" "value" `^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}:revoke$`) }}
+        - method: POST
+          path: {{ $route | toJson }}
+          headers:
+            - {type: Exact, name: Origin, value: {{ $origin | quote }}}
+            - {type: Exact, name: Content-Type, value: application/json}
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        {{- end }}
+      filters:
+        - type: RequestHeaderModifier
+          requestHeaderModifier:
+            remove: {{ $restRemove | toJson }}
         - type: ResponseHeaderModifier
           responseHeaderModifier:
             set:
@@ -243,6 +280,23 @@ spec:
             group: gateway.envoyproxy.io
             kind: HTTPRouteFilter
             name: {{ $gateway }}-script
+{{- if $projectGrants.enabled }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: BackendTrafficPolicy
+metadata:
+  name: {{ $gateway }}-project-grants
+  namespace: {{ .Release.Namespace }}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ $gateway }}
+      sectionName: project-grants
+  requestBuffer:
+    mode: BufferAndLimit
+    limit: 8Ki
+{{- end }}
 {{- range $asset := list (dict "name" "form" "file" "files/form.html" "mime" "text/html; charset=utf-8")
                          (dict "name" "script" "file" "files/auth.js" "mime" "application/javascript; charset=utf-8") }}
 ---

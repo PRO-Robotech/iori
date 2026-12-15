@@ -10,6 +10,10 @@ membership:
   enabled: false
   audience: ""
   requiredAcr: ""
+projectGrants:
+  enabled: false
+  audience: ""
+  requiredAcr: ""
 materials:
   publicTLS:
     certificate: ""

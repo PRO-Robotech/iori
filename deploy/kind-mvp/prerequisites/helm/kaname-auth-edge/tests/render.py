@@ -39,6 +39,8 @@ STEP_UP = {
 IAM_OPERATION_PATH = r"^/operations/iop[0-9a-hjkmnp-tv-z]{17}$"
 MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", "/iam/v1/me/memberships"),
               ("GET", IAM_OPERATION_PATH)}
+GRANT_REVOKE_PATH = r"^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}:revoke$"
+PROJECT_GRANTS = {("POST", "/iam/v1/accessBindings"), ("POST", GRANT_REVOKE_PATH)}
 
 
 def template(*args, namespace=NAMESPACE):
@@ -251,6 +253,68 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 for path in ("/operations", "/operations/iop00000000000000001:cancel",
                              "/operations/iop00000000000000001/next", "/operations/ior00000000000000001"):
                     self.assertIsNone(re.fullmatch(operation, path))
+
+    def test_project_grants_require_the_native_audience_and_acr(self):
+        audience = f"https://{HOST}:9096"
+        for flags in ((), ("--set-string", f"projectGrants.audience={audience}"),
+                      ("--set-string", f"projectGrants.audience={audience}/,projectGrants.requiredAcr=2"),
+                      ("--set-string", f"projectGrants.audience={audience},projectGrants.requiredAcr=1"),
+                      ("--set", f"projectGrants.audience={audience},projectGrants.requiredAcr=2")):
+            with self.subTest(flags=flags):
+                result = enabled("--set", "projectGrants.enabled=true", *flags)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("projectGrants requires the exact native REST audience and requiredAcr string 2", result.stderr)
+        self.assertNotEqual(template("--set", "projectGrants.enabled=true").returncode, 0)
+        self.assertNotEqual(enabled("--set-string", "projectGrants.enabled=true").returncode, 0)
+
+    def test_project_grants_open_only_the_native_grant_lifecycle(self):
+        for port, origin, membership in ((9096, f"https://{HOST}:9096", False), (443, f"https://{HOST}", True)):
+            with self.subTest(port=port, membership=membership):
+                args = ["--set", f"port={port},projectGrants.enabled=true",
+                        "--set-string", f"projectGrants.audience={origin},projectGrants.requiredAcr=2"]
+                if membership:
+                    args += ["--set", "membership.enabled=true", "--set-string", f"membership.audience={origin},membership.requiredAcr=2"]
+                result = enabled(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                resources = list(yaml.safe_load_all(result.stdout))
+                validate_pinned_crds(resources)
+                rules = next(r["spec"]["rules"] for r in resources if r["kind"] == "HTTPRoute")
+                matches = [(m["method"], m["path"]["value"]) for r in rules for m in r["matches"]]
+                allowed = PROTECTED | ISSUING | CATALOG | STEP_UP | PROJECT_GRANTS | {("GET", IAM_OPERATION_PATH)}
+                allowed |= {("GET", p) for p in ("/login", "/registration", "/verification", "/kaname-auth.js")}
+                self.assertCountEqual(matches, allowed | (MEMBERSHIP if membership else set()))
+                for rule in rules:
+                    for match in rule["matches"]:
+                        path = match["path"]
+                        self.assertEqual(path["type"], "RegularExpression" if path["value"] in (IAM_OPERATION_PATH, GRANT_REVOKE_PATH) else "Exact")
+                grant, = [r for r in rules if r.get("name") == "project-grants"]
+                catalog, = [r for r in rules if any(m["path"]["value"] == "/iam/v1/me" for m in r["matches"])]
+                self.assertEqual(grant["backendRefs"], catalog["backendRefs"])
+                self.assertEqual(grant["filters"], catalog["filters"])
+                self.assertEqual(grant["backendRefs"], [{"group": "gateway.envoyproxy.io", "kind": "Backend", "name": RELEASE + "-catalog"}])
+                backend = next(r["spec"] for r in resources if r["metadata"]["name"] == RELEASE + "-catalog")
+                self.assertEqual(backend, {"type": "KubernetesService", "kubernetesService": {"name": "kaname", "port": 9098},
+                                           "tls": {"sni": "kaname.prt-kaname.svc.cluster.local",
+                                                   "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}]}})
+                for match in grant["matches"]:
+                    headers = {h["name"]: (h["type"], h["value"]) for h in match["headers"]}
+                    self.assertEqual(set(headers), {"Origin", "Content-Type", "Authorization"})
+                    self.assertEqual(headers["Origin"], ("Exact", origin))
+                    self.assertEqual(headers["Content-Type"], ("Exact", "application/json"))
+                    self.assertEqual(headers["Authorization"][0], "RegularExpression")
+                    bearer = headers["Authorization"][1]
+                    self.assertIsNotNone(re.fullmatch(bearer, "Bearer abc.def_1.gh-i"))
+                    for invalid in ("", "Basic abc", "Bearer abc,Bearer def", "Bearer abc def"):
+                        self.assertIsNone(re.fullmatch(bearer, invalid))
+                self.assertIsNotNone(re.fullmatch(GRANT_REVOKE_PATH, "/iam/v1/accessBindings/acb00000000000000001:revoke"))
+                for suffix in ("", ":revoke/", ":delete", ":revokeNext"):
+                    self.assertIsNone(re.fullmatch(GRANT_REVOKE_PATH, "/iam/v1/accessBindings/acb00000000000000001" + suffix))
+                policy, = [r for r in resources if r["kind"] == "BackendTrafficPolicy"]
+                self.assertEqual(policy["spec"], {
+                    "targetRefs": [{"group": "gateway.networking.k8s.io", "kind": "HTTPRoute", "name": RELEASE,
+                                    "sectionName": "project-grants"}],
+                    "requestBuffer": {"mode": "BufferAndLimit", "limit": "8Ki"},
+                })
 
     def test_catalog_login_portal_can_coexist_with_vault_login_portal(self):
         issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"

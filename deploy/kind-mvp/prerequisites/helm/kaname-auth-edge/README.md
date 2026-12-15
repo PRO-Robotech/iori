@@ -105,3 +105,18 @@ membership:
 Браузер читает `GET /iam/v1/auth/second-factor` в своей сессии. Для `POST /iam/v1/auth/second-factor/enroll` и `POST /iam/v1/auth/second-factor/confirm` получите CSRF формы `second-factor`. Для `POST /iam/v1/auth/step-up` получите CSRF формы `step-up`. Отправляйте каждый POST с точным `Origin` того же HTTPS-адреса и `kaname_form`. Kaname проверяет CSRF и `kaname_session`, требует подтверждённый адрес и управляет сроками, обновлением сессии и обработкой второго фактора. Auth Edge передаёт эти запросы существующему mTLS backend полосы входа. [Полоса входа Kaname](https://github.com/PRO-Robotech/kaname/blob/30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439/docs/content/api/auth-lane.mdx)
 
 `POST /iam/v1/memberships` и `GET /iam/v1/me/memberships` обращаются к публичному REST Kaname. Auth Edge сохраняет исходный Bearer, убирает Cookie и заголовки переданной идентичности и выставляет `Cache-Control: no-store` на новых маршрутах. Для защищённой записи токен уровня 1 должен получить HTTP 401 с `insufficient_user_authentication` и `acr_values="2"`. Повторите запрос после штатного повышения уровня и нового OAuth-входа того же субъекта. Возьмите ID из созданной операции и опрашивайте `GET /operations/{id}` с тем же пользовательским Bearer до завершения. Маршрут принимает ID операций IAM формата `iop` с 17 символами Crockford Base32. Kaname проверяет право на чтение операции. [Нативный контракт членства](https://github.com/PRO-Robotech/kaname/blob/30c03a2dbbf7a20f4aaa56f4d0b0b974c726b439/proto/kaname/cloud/iam/v1/membership_service.proto)
+
+## Выдача доступа в первый Project
+
+При самостоятельной регистрации Kaname создаёт личный Account, Project `default` и выдачу владельца. Профиль `projectGrants` включает чтение своего Account и Project, штатную церемонию повышения уровня и узкие маршруты создания и отзыва выдачи. [Создание личных ресурсов при регистрации](https://github.com/PRO-Robotech/kaname/blob/5f65479bad8190bcb8323d01e03879434aa99f6f/internal/apps/kaname/api/user/mirror_tx.go#L240-L302)
+
+```yaml
+projectGrants:
+  enabled: true
+  audience: https://kaname.prt-kaname.svc.cluster.local:9096
+  requiredAcr: "2"
+```
+
+После входа возьмите ID личного Account из `GET /iam/v1/me`, затем ID `default` из `GET /iam/v1/projects?accountId=<ID>`. Для выдачи читателю Iori передайте нативному `POST /iam/v1/accessBindings` точную [выдачу на Project](../../../../kaname/README.md#точная-выдача-читателю-на-project). Для отзыва вызовите `POST /iam/v1/accessBindings/{id}:revoke` с ID из результата выдачи. Отправляйте эти запросы с исходным пользовательским Bearer нужной аудитории, точным `Origin` этого HTTPS-адреса и `Content-Type: application/json`. Envoy ограничивает тело 8 КиБ, убирает Cookie и входящие заголовки идентичности, а ответ помечает `Cache-Control: no-store`. Штатный Kaname на `:9098` проверяет токен, требует у пользователя ACR 2 и применяет обычную авторизацию роли, субъекта и области. [Нативное создание и отзыв выдачи](https://github.com/PRO-Robotech/kaname/blob/5f65479bad8190bcb8323d01e03879434aa99f6f/proto/kaname/cloud/iam/v1/access_binding_service.proto)
+
+Читайте состояние выданного ID операции через `GET /operations/{id}` с тем же Bearer. Этот маршрут проверяет формат ID, а доступ к операции определяет Kaname. Для приёмки проверьте отказ ACR 1, токена чужой аудитории, пользователя без права на чужой Project, неверных `Origin` и `Content-Type` и тела больше 8 КиБ. После успешной выдачи и после её отзыва проверьте чтение регистрации от имени точного reader SA.
