@@ -1,9 +1,8 @@
-{{- if eq .Values.phase "prepare" -}}
-{{- $kanameCA := required "prepare requires the public Kaname serving CA in kanameCaPem" .Values.kanameCaPem -}}
+{{- $kanameCA := required "OpenBao JWT bootstrap requires the public Kaname serving CA in kanameCaPem" .Values.kanameCaPem -}}
 {{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $kanameCA) (not (contains "PRIVATE KEY" $kanameCA))) -}}
 {{- fail "kanameCaPem must contain the public CA certificate only" -}}
 {{- end -}}
-{{- $issuer := required "prepare requires the exact HTTPS origin of the Kaname issuer" .Values.kanameIssuer -}}
+{{- $issuer := required "OpenBao JWT bootstrap requires the exact HTTPS origin of the Kaname issuer" .Values.kanameIssuer -}}
 {{- $authority := trimPrefix "https://" $issuer -}}
 {{- $port := regexFind `:[1-9][0-9]{0,4}$` $authority | trimPrefix ":" -}}
 {{- if not (and (regexMatch `^https://[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+(:[1-9][0-9]{0,4})?$` $issuer)
@@ -12,8 +11,6 @@
                  (or (not $port) (le (atoi $port) 65535))) -}}
 {{- fail "kanameIssuer must be a canonical HTTPS DNS origin without a path, query or credentials" -}}
 {{- end -}}
-{{- $client := genSelfSignedCert "iori-jwt-bootstrap" nil nil 1 -}}
-{{- $expires := dateInZone "2006-01-02T15:04:05Z" (dateModify "1h" now) "UTC" -}}
 {{- $config := dict
     "bound_issuer" $issuer
     "jwks_url" "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json"
@@ -36,89 +33,33 @@ metadata:
   namespace: {{ .Release.Namespace }}
 immutable: true
 data:
-  client.crt: {{ $client.Cert | quote }}
   kaname-ca.crt: {{ $kanameCA | quote }}
   jwt-config.json: {{ $config | toJson | quote }}
   jwt-role.json: {{ $role | toJson | quote }}
-  jwt-reader.policy: |
-    {{- range list "sys/mounts/auth/iori-kind" "auth/iori-kind/config" "auth/iori-kind/role/kaname" }}
-    path {{ . | quote }} {
-      capabilities = ["read"]
-      expiration = {{ $expires | quote }}
-    }
-    {{- end }}
-    path "auth/token/revoke-self" {
-      capabilities = ["update"]
-      expiration = {{ $expires | quote }}
-    }
-  jwt-writer.policy: |
-    {{- range $path, $fields := dict "auth/iori-kind/config" $config "auth/iori-kind/role/kaname" $role }}
-    path {{ $path | quote }} {
-      capabilities = ["create", "update"]
-      expiration = {{ $expires | quote }}
-      required_parameters = {{ keys $fields | sortAlpha | toJson }}
-      allowed_parameters = {
-        {{- range $field, $value := $fields }}
-        {{ $field | quote }} = [{{ $value | toJson }}]
-        {{- end }}
-      }
-    }
-    {{- end }}
-    path "auth/token/revoke-self" {
-      capabilities = ["update"]
-      expiration = {{ $expires | quote }}
-    }
   zz-jwt-authority.hcl: |
-    initialize "iori_jwt_authority" {
-      {{- range $purpose, $file := dict "read" "jwt-reader.policy" "write" "jwt-writer.policy" }}
-      request "policy_{{ $purpose }}" {
+    initialize "iori_jwt_profile" {
+      request "config" {
         operation = "update"
-        path = "sys/policies/acl/iori-jwt-bootstrap-{{ $purpose }}"
+        path = "auth/iori-kind/config"
         data = {
-          policy = {
+          {{- range $field, $value := omit $config "jwks_ca_pem" }}
+          {{ $field }} = {{ $value | toJson }}
+          {{- end }}
+          jwks_ca_pem = {
             eval_source = "file"
             eval_type = "string"
-            path = "/etc/iori-bootstrap/{{ $file }}"
+            path = "/etc/iori-bootstrap/kaname-ca.crt"
           }
+          skip_jwks_validation = true
         }
       }
-      {{- end }}
-      request "cert_mount" {
+      request "role" {
         operation = "update"
-        path = "sys/auth/iori-jwt-bootstrap"
+        path = "auth/iori-kind/role/kaname"
         data = {
-          type = "cert"
+          {{- range $field, $value := $role }}
+          {{ $field }} = {{ $value | toJson }}
+          {{- end }}
         }
       }
-      {{- range list "read" "write" }}
-      request "cert_role_{{ . }}" {
-        operation = "update"
-        path = "auth/iori-jwt-bootstrap/certs/{{ . }}"
-        data = {
-          certificate = {
-            eval_source = "file"
-            eval_type = "string"
-            path = "/etc/iori-bootstrap/client.crt"
-          }
-          token_policies = ["iori-jwt-bootstrap-{{ . }}"]
-          token_ttl = 60
-          token_max_ttl = 60
-          token_explicit_max_ttl = 60
-          token_no_default_policy = true
-          token_type = "service"
-        }
-      }
-      {{- end }}
     }
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: openbao-iori-jwt-bootstrap-client
-  namespace: {{ .Release.Namespace }}
-immutable: true
-type: kubernetes.io/tls
-data:
-  tls.crt: {{ $client.Cert | b64enc | quote }}
-  tls.key: {{ $client.Key | b64enc | quote }}
-{{- end }}

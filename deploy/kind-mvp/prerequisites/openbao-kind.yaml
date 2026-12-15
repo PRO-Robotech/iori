@@ -27,9 +27,7 @@ server:
               optional: true
               items:
                 - {key: zz-jwt-authority.hcl, path: zz-jwt-authority.hcl}
-                - {key: jwt-reader.policy, path: jwt-reader.policy}
-                - {key: jwt-writer.policy, path: jwt-writer.policy}
-                - {key: client.crt, path: client.crt}
+                - {key: kaname-ca.crt, path: kaname-ca.crt}
   volumeMounts:
     - name: mvp-tls
       mountPath: /etc/iory-tls

@@ -27,7 +27,7 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 helm install cnpg "$cache/cloudnative-pg-0.30.0.tgz" -n prt-cnpg --create-namespace --wait -f "$prereq/cloudnative-pg.yaml"
 
 helm install openbao-materials "$prereq/helm/provider-materials" -n prt-openbao --create-namespace --wait --set profile=openbao
-helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" -n prt-openbao --create-namespace --wait --set phase=prepare --set-file kanameCaPem="$KANAME_CA"
+helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" -n prt-openbao --create-namespace --wait --set-file kanameCaPem="$KANAME_CA"
 helm install openbao-d5-bootstrap "$prereq/helm/openbao-d5-bootstrap" -n prt-openbao --create-namespace --wait \
   -f "$PROJECTION_CERT_VALUES"
 helm install openbao "$cache/openbao-0.30.8.tgz" -n prt-openbao --create-namespace --wait \
@@ -51,7 +51,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Укажите `gatewayClassName: envoy` в values прикладных маршрутов. OpenBao на Kind использует ключ автозапечатывания из отдельного Secret и декларативную инициализацию. Для приёмки проверьте `initialized=true` и `sealed=false` по HTTPS с доверенным CA. В Zot анонимный запрос к `/v2/` получает 401. Reader и publisher работают с префиксом `iori/**`. Kyverno использует отдельный [Helm-релиз RBAC](helm/kyverno-admission-rbac/README.md).
 
-После инфраструктуры установите закрытый `WALAdmission` и PostgreSQL Iori, затем Kaname с собственной базой CNPG. Helm закрепляет UID и `resourceVersion` закрытого допуска в неизменяемом `iori-wal-genesis-intake` при установке базы. Отдельную проверку исходной записи при необходимости выполните с машины оператора. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Проверка WALAdmission](../../iori/README.md#начальный-допуск-wal) · [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
+После инфраструктуры установите закрытый `WALAdmission` и PostgreSQL Iori, затем Kaname с собственной базой CNPG. Helm закрепляет UID и `resourceVersion` закрытого допуска в неизменяемом `iori-wal-genesis-intake` при установке базы. Отдельную проверку исходной записи при необходимости выполните с машины оператора. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA внутреннего HTTPS-сервиса Kaname, к которому обращается OpenBao. Для браузерного фронта Envoy используется его публичный корень. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Проверка WALAdmission](../../iori/README.md#начальный-допуск-wal) · [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
 
 Для `KANAME_CLIENT_TOKEN_AUDIENCES` укажите разделённые запятыми аудитории Zot, нативного issuer Kaname, публичного и приватного API Iori и OpenBao. В Kind OpenBao принимает `https://openbao.prt-openbao.svc.cluster.local:8200`, а приватный API использует `https://iori-api-private.prt-iori.svc.cluster.local:9443`. Срок нативного клиентского токена в этом профиле — 15 минут. Сохраните аудитории остальных разрешённых сервисов площадки.
 
@@ -118,9 +118,6 @@ helm install iori-vault-portal "$prereq/../../iori" -n prt-iori --create-namespa
   -f "$IORI_VAULT_PORTAL_VALUES" \
   --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,portal.enabled=true,portal.loginOnly=true \
   --set-string portal.kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200
-
-helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
-  -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure
 
 helm install openbao-projection-verify "$prereq/helm/openbao-d5-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m \

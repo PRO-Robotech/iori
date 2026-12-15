@@ -10,6 +10,8 @@ import re
 import ssl
 import sys
 
+import verify_jwt_profile
+from verify_jwt_profile import Failure
 
 TRUST = Path("/etc/iori-trust")
 VERIFIER = Path("/etc/iori-verifier")
@@ -24,10 +26,6 @@ MAX_RESPONSE = 1 << 20
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}"
 TOKEN = re.compile(r"[A-Za-z0-9._-]{1,16384}")
-
-
-class Failure(Exception):
-    pass
 
 
 def require(condition, message):
@@ -201,18 +199,7 @@ def check_role(read, expected, workload, purpose, accessor):
             "certificatePemSha256": hashlib.sha256(expected["certificate"].strip().encode()).hexdigest()}
 
 
-def check_subjects(read, expected):
-    mount = read(f"sys/mounts/auth/{JWT_MOUNT}")
-    accessor = mount.get("accessor")
-    require(isinstance(accessor, str) and re.fullmatch(r"auth_jwt_[A-Za-z0-9_-]+", accessor)
-            and mount.get("type") == "jwt" and mount.get("local") is False
-            and mount["config"].get("case_sensitive_alias") is True, "unexpected subject JWT auth mount")
-    role = read(f"auth/{JWT_MOUNT}/role/kaname")
-    require(role.get("role_type") == "jwt" and role.get("user_claim") == "sub"
-            and role.get("user_claim_json_pointer") is False and role.get("groups_claim") == ""
-            and role.get("token_no_default_policy") is True and role.get("token_policies") == []
-            and role.get("token_policies_template_claims") is False, "unexpected subject JWT role")
-
+def check_subjects(read, expected, accessor):
     installation, digest = expected["installationId"], expected["profileDigest"]
     require(re.fullmatch(ID, installation) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest),
             "invalid native projection subject scope")
@@ -253,7 +240,7 @@ def check_subjects(read, expected):
         seen_ids.update((entity_id, alias_id))
         seen_subs.add(sub)
         subjects[subject_id] = {"jwtSub": sub, "policy": policy, "entityId": entity_id, "aliasId": alias_id}
-    return subjects, accessor, seen_ids
+    return subjects, seen_ids
 
 
 def readback_data(path, result):
@@ -270,7 +257,9 @@ def readback_data(path, result):
     return data
 
 
-def verify_openbao(expected, trust, server_leaf, spki):
+def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
+    if jwt_expected is None:
+        jwt_expected = verify_jwt_profile.load_expected(TRUST)
     keys = {spki, check_leaf(expected["verifier"]["certificate"].strip(), expected["verifier"]["commonName"])}
     require(len(keys) == 2, "OpenBao serving and verifier certificate keys must be distinct")
     require(set(expected["workloads"]) == {"proof", "reconcile"}, "missing projection certificate workloads")
@@ -293,6 +282,7 @@ def verify_openbao(expected, trust, server_leaf, spki):
         return readback_data(path, result)
 
     try:
+        jwt_accessor = verify_jwt_profile.verify_local(read, jwt_expected)
         mount = read(f"sys/mounts/auth/{MOUNT}")
         accessor = mount.get("accessor")
         require(isinstance(accessor, str) and re.fullmatch(r"auth_cert_[a-zA-Z0-9_-]+", accessor)
@@ -304,7 +294,7 @@ def verify_openbao(expected, trust, server_leaf, spki):
         subject_paths = {}
         entities = set()
         if expected.get("subjects"):
-            subjects, jwt_accessor, entities = check_subjects(read, expected)
+            subjects, entities = check_subjects(read, expected, jwt_accessor)
             native = {"installationId": expected["installationId"], "profileDigest": expected["profileDigest"],
                       "jwtMountAccessor": jwt_accessor, "subjects": subjects}
             for subject in subjects.values():

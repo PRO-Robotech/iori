@@ -38,7 +38,7 @@ subjects:
 
 Тип субъекта в каталоге Iori входит в ключ политики. Суффикс `subjectId` после двоеточия должен совпадать с JWT `sub` с учётом регистра. Роли и выдачу токенов определяет Kaname. OpenBao создаёт пустую политику со стабильным именем Iori, назначает её новой entity и связывает entity с точным JWT alias. ACL чтения использует UUID из ответов самоинициализации. Для уже выделенных координат поддерживаются записи с `entityId`, `aliasId` и точным именем `policy` формата `iori-prj-v1-<64 hex>`. UUID групп для чтения их метаданных перечисляются в `groupIds`.
 
-Передайте файл `openbao-values.yaml` последним в установку штатного OpenBao. В его аргументах `-config=/etc/iori-bootstrap` загружается первым и создаёт JWT mount `iori-kind` из `openbao-kind-bootstrap`. Затем `-config=/openbao/userconfig/openbao-iori-d5-bootstrap/iori-d5.hcl` читает его accessor и регистрирует aliases. Перед readback завершите фазу `configure` чарта [openbao-jwt-bootstrap](../openbao-jwt-bootstrap/README.md), которая сверяет профиль и устанавливает роль `kaname` с `user_claim=sub`.
+Передайте файл `openbao-values.yaml` последним в установку штатного OpenBao. Сначала `-config=/etc/iori-bootstrap` создаёт JWT mount `iori-kind` и устанавливает роль `kaname` с `user_claim=sub` из нативного bootstrap. Затем `-config=/openbao/userconfig/openbao-iori-d5-bootstrap/iori-d5.hcl` читает его accessor и регистрирует aliases. Локальная сверка читает точные JWT mount, config и role по публичному профилю [openbao-jwt-bootstrap](../openbao-jwt-bootstrap/README.md).
 
 Читатель получает только чтение названных объектов. Провижионер дополнительно получает создание и обновление только названных ACL. Оба отдельных удостоверения чтения JWT-профиля имеют чтение на трёх точных путях JWT mount. OpenBao выдаёт сервисные токены с явным максимумом 30 секунд без `default`. Приватные рабочие ключи передаются только релизу нагрузки Iori в `prt-iori`. [Вход по сертификату](https://openbao.org/docs/api/auth/cert/)
 
@@ -49,8 +49,6 @@ helm install openbao-d5-bootstrap "$d5" -n prt-openbao --create-namespace --wait
   -f "$PROJECTION_CERT_VALUES"
 helm install openbao "$OPENBAO_CHART" -n prt-openbao --create-namespace --wait \
   -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" -f "$d5/openbao-values.yaml"
-helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
-  -n prt-openbao --set phase=configure --wait=watcher --wait-for-jobs --timeout=5m
 helm install openbao-projection-verify "$d5" -n prt-openbao --create-namespace --wait --wait-for-jobs \
   --set phase=verify-projection \
   --set-string "projectionCertificateAuth.kubernetes.apiServerIP=$IORI_KUBE_API_IP"

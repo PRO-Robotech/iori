@@ -11,6 +11,7 @@ V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
 V40_HELM_ADDITIONS = (
     "deploy/iori/templates/_portal-enrollment.tpl",
     f"{PREREQUISITES}/kaname/patches/publication-lifecycle.patch",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/files/verify_jwt_profile.py",
 )
 LEGACY_HELM_INSTALLATION_ASSETS = (
     "deploy/iori/templates/wal-bootstrap.yaml",
@@ -20,6 +21,8 @@ LEGACY_HELM_INSTALLATION_ASSETS = (
         "helm/kaname-portal-enrollment/README.md",
         "helm/kaname-portal-enrollment/templates/enrollment.yaml",
         "helm/kaname-portal-enrollment/values.yaml",
+        "helm/openbao-jwt-bootstrap/files/configure.py",
+        "helm/openbao-jwt-bootstrap/templates/configure.yaml",
         "kaname/templates/authority-test.yaml",
     )),
 )
@@ -122,8 +125,6 @@ HELM_ASSETS = (
         "helm/openbao-d5-bootstrap/values.yaml",
         "helm/openbao-jwt-bootstrap/Chart.yaml",
         "helm/openbao-jwt-bootstrap/README.md",
-        "helm/openbao-jwt-bootstrap/files/configure.py",
-        "helm/openbao-jwt-bootstrap/templates/configure.yaml",
         "helm/openbao-jwt-bootstrap/templates/prepare.yaml",
         "helm/openbao-jwt-bootstrap/templates/validate.yaml",
         "helm/openbao-jwt-bootstrap/values.yaml",

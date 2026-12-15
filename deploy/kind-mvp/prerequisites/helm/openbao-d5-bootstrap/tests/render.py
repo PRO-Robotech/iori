@@ -10,11 +10,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import yaml
 
 
 CHART = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(CHART / "files"))
 ROLE = "openbao-iori-projection-cert-profile"
 SLOT = "iori-prj-v1-" + "a" * 64
 ENTITY = "f0112300-62ae-44f4-89b5-7309213cdb17"
@@ -166,13 +168,8 @@ class ChartTest(unittest.TestCase):
                  "mount_type": "jwt", "mount_path": "auth/iori-kind/", "local": False, "namespace_id": "root"}
         entity = {"id": ENTITY, "name": NATIVE_ENTITY, "disabled": False, "namespace_id": "root",
                   "metadata": {"iori_subject_id": SUBJECT}, "policies": [NATIVE_SLOT], "aliases": [alias.copy()]}
-        role = {"role_type": "jwt", "user_claim": "sub", "user_claim_json_pointer": False, "groups_claim": "",
-                "token_no_default_policy": True, "token_policies": [], "token_policies_template_claims": False}
         policy = {"name": NATIVE_SLOT, "policy": '{"path":{}}', "version": 1, "cas_required": True}
         replies = {
-            "sys/mounts/auth/iori-kind": {"accessor": accessor, "type": "jwt", "local": False,
-                                         "config": {"case_sensitive_alias": True}},
-            "auth/iori-kind/role/kaname": role,
             f"identity/entity/name/{NATIVE_ENTITY}": entity,
             f"identity/entity-alias/id/{ALIAS}": alias,
             f"sys/policies/acl/{NATIVE_SLOT}": policy,
@@ -180,9 +177,8 @@ class ChartTest(unittest.TestCase):
         expected = {"installationId": INSTALLATION, "profileDigest": PROFILE, "subjects": {
             SUBJECT: {"entityName": NATIVE_ENTITY, "jwtSub": JWT_SUB, "policy": NATIVE_SLOT},
         }}
-        subjects, got_accessor, ids = verify.check_subjects(replies.__getitem__, expected)
+        subjects, ids = verify.check_subjects(replies.__getitem__, expected, accessor)
         self.assertEqual(ids, {ENTITY, ALIAS})
-        self.assertEqual(got_accessor, accessor)
         self.assertEqual(subjects, {SUBJECT: {"jwtSub": JWT_SUB, "policy": NATIVE_SLOT,
                                               "entityId": ENTITY, "aliasId": ALIAS}})
         for document, field, drift in (
@@ -192,8 +188,6 @@ class ChartTest(unittest.TestCase):
             (entity, "aliases", [alias, alias]),
             (entity, "policies", [NATIVE_SLOT, "default"]),
             (entity, "direct_group_ids", [ALIAS]),
-            (role, "user_claim", "email"),
-            (role, "token_policies", ["default"]),
             (policy, "policy", '{"path":{"*":{"capabilities":["read"]}}}'),
             (policy, "version", 0),
             (policy, "version", True),
@@ -203,8 +197,62 @@ class ChartTest(unittest.TestCase):
                 previous = document.get(field)
                 document[field] = drift
                 with self.assertRaises(verify.Failure):
-                    verify.check_subjects(replies.__getitem__, expected)
+                    verify.check_subjects(replies.__getitem__, expected, accessor)
                 document[field] = previous
+
+    def test_jwt_profile_local_readback_uses_only_openbao(self):
+        jwt = verify.verify_jwt_profile
+        chart = CHART.parent / "openbao-jwt-bootstrap"
+        ca = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n"
+        result = subprocess.run(["helm", "template", "openbao-jwt-authority", str(chart), "-n", "prt-openbao",
+                                 "-f", "-"], input=yaml.safe_dump({"kanameCaPem": ca}), text=True, capture_output=True)
+        obj, = self.objects(result).values()
+        with tempfile.TemporaryDirectory() as directory:
+            for filename in ("kaname-ca.crt", "jwt-config.json", "jwt-role.json"):
+                (Path(directory) / filename).write_text(obj["data"][filename])
+            expected = jwt.load_expected(directory)
+        mount = {"accessor": "auth_jwt_fixture", "type": "jwt", "local": False,
+                 "config": {"case_sensitive_alias": True, "token_type": "service"}}
+        config = dict(expected["config"], jwt_supported_algs=["ES256"])
+        role = dict(expected["role"], bound_audiences=[jwt.AUDIENCE], token_policies=[], token_ttl=5,
+                    token_explicit_max_ttl=5, token_max_ttl=5, token_period=0,
+                    clock_skew_leeway=-1, expiration_leeway=-1, not_before_leeway=-1)
+        paths = {"sys/mounts/auth/iori-kind": mount, "auth/iori-kind/config": config, "auth/iori-kind/role/kaname": role}
+        with mock.patch.object(jwt, "request_json", side_effect=AssertionError("local verification reached the issuer")):
+            read = mock.Mock(side_effect=paths.__getitem__)
+            self.assertEqual(jwt.verify_local(read, expected), "auth_jwt_fixture")
+            self.assertEqual(read.call_args_list, [mock.call(path) for path in paths])
+            for document, key, bad in ((mount, "local", True), (config, "jwks_url", "https://foreign.test/jwks"),
+                                       (config, "jwt_validation_pubkeys", ["foreign"]), (role, "user_claim", "email"),
+                                       (role, "token_policies", ["default"]), (role, "token_max_ttl", 7)):
+                with self.subTest(key=key):
+                    original = document.get(key)
+                    document[key] = bad
+                    with self.assertRaises(jwt.Failure):
+                        jwt.verify_local(paths.__getitem__, expected)
+                    document[key] = original
+
+    def test_live_jwt_verification_requires_pinned_discovery_and_es256_jwks(self):
+        jwt = verify.verify_jwt_profile
+        issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"
+        expected = {"config": {"bound_issuer": issuer, "jwks_ca_pem": "pinned CA"}}
+        discovery = {"issuer": issuer, "authorization_endpoint": issuer + "/iam/v1/authorize",
+                     "token_endpoint": issuer + "/iam/v1/token", "code_challenge_methods_supported": ["S256"]}
+        coordinate = base64.urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
+        key = {"kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig",
+               "kid": "fixture", "x": coordinate, "y": coordinate}
+        trust = mock.Mock(verify_flags=0)
+        with mock.patch.object(jwt.ssl, "create_default_context", return_value=trust) as open_trust:
+            with mock.patch.object(jwt, "request_json", side_effect=[discovery, {"keys": [key]}]) as request:
+                jwt.verify_live(expected)
+            open_trust.assert_called_once_with(cadata="pinned CA")
+            self.assertEqual(request.call_args_list, [mock.call(jwt.DISCOVERY_HOST, 9096, jwt.DISCOVERY_PATH, trust),
+                                                      mock.call(jwt.JWKS_HOST, 9097, jwt.JWKS_PATH, trust)])
+            for observed_discovery, observed_keys in ((dict(discovery, issuer="https://foreign.test"), [key]),
+                                                      (discovery, [dict(key, alg="RS256")]), (discovery, [key, key])):
+                with mock.patch.object(jwt, "request_json", side_effect=[observed_discovery, {"keys": observed_keys}]):
+                    with self.assertRaises(jwt.Failure):
+                        jwt.verify_live(expected)
 
     def check_certificate_readback(self, workload, purpose, profile):
         name = profile["role"]

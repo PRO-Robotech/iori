@@ -59,10 +59,8 @@
 {{- $profileRead := dict "sys/mounts/auth/iori-kind" $read "auth/iori-kind/config" $read "auth/iori-kind/role/kaname" $read -}}
 {{- $mount := "iori-projection-cert" -}}
 {{- $workloads := dict -}}
-{{- $verifierPaths := dict (printf "sys/mounts/auth/%s" $mount) $read -}}
+{{- $verifierPaths := merge (dict (printf "sys/mounts/auth/%s" $mount) $read) (deepCopy $profileRead) -}}
 {{- if $native -}}
-  {{- $_ := set $verifierPaths "sys/mounts/auth/iori-kind" $read -}}
-  {{- $_ := set $verifierPaths "auth/iori-kind/role/kaname" $read -}}
   {{- range $entry := $native -}}
     {{- $_ := set $verifierPaths (printf "identity/entity/name/%s" $entry.entityName) $read -}}
     {{- $_ := set $verifierPaths (printf "sys/policies/acl/%s" $entry.policy) $read -}}
