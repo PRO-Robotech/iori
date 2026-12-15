@@ -19,7 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
-const usage = "usage: iori-adapter <registry|kubernetes|route-reference|database-reference|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll> --config PATH"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll> --config PATH"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -40,28 +40,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	mode := args[0]
-	var open openListener
-	switch mode {
-	case "registry":
-		open = openRegistry
-	case "kubernetes":
-		open = apiconfig.OpenKubernetesReadback
-	case "route-reference":
-		open = apiconfig.OpenRouteReferenceOwner
-	case "database-reference":
-		open = apiconfig.OpenInstalledDatabaseReferenceOwner
-	case "openbao-binding-lease":
-		open = apiconfig.OpenOpenBaoBindingLeaseOwner
-	case "openbao-user":
-		open = apiconfig.OpenVaultRoute
-	case "openbao-workload":
-		open = openWorkloadRoute
-	case "workload-delivery":
-		open = openWorkloadDelivery
-	case "portal-enroll", "controller-enroll", "openbao-binding-enrollment":
-	default:
-		fmt.Fprintln(stderr, usage)
-		return 2
+	open := proxyMode(mode)
+	if open == nil {
+		switch mode {
+		case "openbao-binding-lease":
+			open = apiconfig.OpenOpenBaoBindingLeaseOwner
+		case "workload-delivery":
+			open = openWorkloadDelivery
+		case "proxy", "portal-enroll", "controller-enroll", "openbao-binding-enrollment":
+		default:
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
 	}
 
 	flags := flag.NewFlagSet(mode, flag.ContinueOnError)
@@ -81,6 +71,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 
+	if mode == "proxy" {
+		if err := runProxy(ctx, *path); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if mode == "portal-enroll" {
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()

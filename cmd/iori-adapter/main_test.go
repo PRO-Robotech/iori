@@ -33,6 +33,7 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 	}{
 		{"choose a mode", nil, 2, usage},
 		{"help", []string{"--help"}, 0, usage},
+		{"proxy", []string{"proxy", "--config", cfg}, 1, "proxy configuration has an unknown JSON property"},
 		{"registry", []string{"registry", "--config", cfg}, 1, "registry owner configuration has an unknown JSON property"},
 		{"kubernetes", []string{"kubernetes", "--config", cfg}, 1, "Kubernetes readback configuration has an unknown JSON property"},
 		{"route reference", []string{"route-reference", "--config", cfg}, 1, "route reference configuration has an unknown JSON property"},
