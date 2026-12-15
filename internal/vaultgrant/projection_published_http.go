@@ -39,15 +39,11 @@ type publishedProjectionReply struct {
 
 type publishedProjectionAccess map[string]map[ProjectionIntentEnrollment]struct{}
 
-func configuredPublishedProjection(authority *ProjectionAuthority, peers map[string]struct{}, projects map[RoleProject]struct{},
-	reconcilers []string, enrollments []PublishedProjectionEnrollment,
+func configuredPublishedProjection(authority *ProjectionAuthority, approved map[string]struct{}, projects map[RoleProject]struct{},
+	enrollments []PublishedProjectionEnrollment,
 ) (publishedProjectionAccess, bool) {
 	if len(enrollments) == 0 {
 		return nil, true
-	}
-	approved, ok := configuredProjectionReconcilers(peers, reconcilers)
-	if !ok {
-		return nil, false
 	}
 	access := make(publishedProjectionAccess, len(approved))
 	for _, enrollment := range enrollments {
@@ -74,9 +70,12 @@ func (h *projectionAuthorityHandler) servePublishedVersions(ctx context.Context,
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
-	if _, allowed := h.published[peer][packet.Scope]; !allowed ||
-		packet.InstallationID != h.authority.profile.InstallationID || packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
+	if packet.InstallationID != h.authority.profile.InstallationID || packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
 		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
+	_, staticallyEnrolled := h.published[peer][packet.Scope]
+	if !h.authorizeProjectionDiscovery(ctx, w, peer, packet.Scope, staticallyEnrolled) {
 		return
 	}
 	page, err := h.authority.readPublishedVersions(ctx, packet.PublishedProjectionRequest)

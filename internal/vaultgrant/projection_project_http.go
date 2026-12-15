@@ -1,0 +1,139 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultgrant
+
+import (
+	"context"
+	"crypto/tls"
+	"net/http"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+)
+
+// ProjectProjectionPath is the reconciler-only Project Environment inventory.
+const ProjectProjectionPath = "/v1/read-vault-project-environments"
+
+const maxProjectProjectionResponse = 32 << 10
+
+type projectProjectionPacket struct {
+	Version int `json:"version"`
+	ProjectProjectionRequest
+}
+
+type projectProjectionReply struct {
+	Version       int                            `json:"version"`
+	AttemptID     string                         `json:"attemptId"`
+	RequestDigest string                         `json:"requestDigest"`
+	Environments  []ProjectProjectionEnvironment `json:"environments"`
+}
+
+type projectProjectionAccess map[string]map[ProjectProjectionScope]struct{}
+
+func configuredProjectProjection(authority *ProjectionAuthority, approved map[string]struct{}, projects map[RoleProject]struct{},
+	enrollments []ProjectProjectionEnrollment,
+) (projectProjectionAccess, bool) {
+	access := make(projectProjectionAccess)
+	for _, enrollment := range enrollments {
+		peer, scope := enrollment.CallerURI, enrollment.Scope
+		_, allowed := approved[peer]
+		_, installed := projects[RoleProject{AccountID: scope.AccountID, ProjectID: scope.ProjectID}]
+		vaultClient := authority.clientBindings[scope.PrimaryClientID]
+		if !allowed || !installed || !scope.Valid() || vaultClient == "" || authority.vaultClients[vaultClient] != scope.PrimaryClientID {
+			return nil, false
+		}
+		if access[peer] == nil {
+			access[peer] = make(map[ProjectProjectionScope]struct{})
+		}
+		if _, duplicate := access[peer][scope]; duplicate {
+			return nil, false
+		}
+		access[peer][scope] = struct{}{}
+	}
+	return access, true
+}
+
+func (h *projectionAuthorityHandler) serveProjectEnvironments(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState,
+	peer string, raw []byte,
+) {
+	var packet projectProjectionPacket
+	if !jwsv1.DecodeCanonical(raw, &packet) || packet.Version != projectionAuthorityVersion || !packet.ProjectProjectionRequest.valid() {
+		projectionAuthorityError(w, http.StatusBadRequest)
+		return
+	}
+	if _, allowed := h.projectEnrollments[peer][packet.Scope]; !allowed ||
+		packet.InstallationID != h.authority.profile.InstallationID || packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
+	environments, err := h.authority.readProjectEnvironments(ctx, packet.ProjectProjectionRequest)
+	if err != nil {
+		projectionAuthorityError(w, http.StatusServiceUnavailable)
+		return
+	}
+	h.writeReply(ctx, w, state, projectProjectionReply{Version: packet.Version, AttemptID: packet.AttemptID,
+		RequestDigest: taggedSHA256(raw), Environments: environments}, maxProjectProjectionResponse)
+}
+
+func (h *projectionAuthorityHandler) authorizeProjectionDiscovery(ctx context.Context, w http.ResponseWriter, peer string,
+	scope ProjectionIntentEnrollment, staticallyEnrolled bool,
+) bool {
+	projectEnrollments := h.projectEnrollments[peer]
+	if projectEnrollments == nil {
+		if !staticallyEnrolled {
+			projectionAuthorityError(w, http.StatusForbidden)
+		}
+		return staticallyEnrolled
+	}
+	if _, allowed := projectEnrollments[scope.projectScope()]; !allowed {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return false
+	}
+	registered, err := h.authority.projectEnvironmentRegistered(ctx, scope)
+	if err != nil {
+		projectionAuthorityError(w, http.StatusServiceUnavailable)
+		return false
+	}
+	if !registered {
+		projectionAuthorityError(w, http.StatusForbidden)
+	}
+	return registered
+}
+
+// ProjectProjectionClient reads the complete inventory via the reconciler's
+// pinned private mTLS transport.
+type ProjectProjectionClient struct {
+	client *ownerhttp.Client
+}
+
+var _ ProjectProjectionSource = (*ProjectProjectionClient)(nil)
+
+func NewProjectProjectionClient(cfg ownerhttp.Config) (*ProjectProjectionClient, error) {
+	client, err := newProjectionAuthorityTransport(cfg, ProjectProjectionPath, maxProjectProjectionResponse)
+	if err != nil {
+		return nil, err
+	}
+	return &ProjectProjectionClient{client: client}, nil
+}
+
+func (c *ProjectProjectionClient) ReadProjectEnvironments(ctx context.Context, input ProjectProjectionRequest) ([]ProjectProjectionEnvironment, error) {
+	if c == nil || c.client == nil || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if !input.valid() {
+		return nil, vaultkv.ErrInvalid
+	}
+	body, err := projectionAuthorityJSON(projectProjectionPacket{Version: projectionAuthorityVersion, ProjectProjectionRequest: input})
+	if err != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	raw, err := c.client.Post(ctx, body)
+	var reply projectProjectionReply
+	if err != nil || ctx.Err() != nil || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != projectionAuthorityVersion ||
+		reply.AttemptID != input.AttemptID || reply.RequestDigest != taggedSHA256(body) || !input.MatchesEnvironments(reply.Environments) || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	return reply.Environments, nil
+}

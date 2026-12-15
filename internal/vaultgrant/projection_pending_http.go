@@ -35,22 +35,21 @@ type pendingProjectionReply struct {
 	Candidates    []ProjectionCandidateSelector `json:"candidates"`
 }
 
-func configuredProjectionDiscovery(authority *ProjectionAuthority, peers map[string]struct{}, projects map[RoleProject]struct{},
-	reconcilers []string, enrollments []ProjectionIntentEnrollment,
-) (*projectionDiscoveryAccess, bool) {
+func configuredProjectionDiscovery(authority *ProjectionAuthority, approved map[string]struct{}, projects map[RoleProject]struct{},
+	enrollments []ProjectionIntentEnrollment,
+) (projectionDiscoveryAccess, bool) {
 	if len(enrollments) == 0 {
-		return nil, true
+		return projectionDiscoveryAccess{}, true
 	}
-	approved, ok := configuredProjectionReconcilers(peers, reconcilers)
-	if !ok {
-		return nil, false
+	if len(approved) == 0 {
+		return projectionDiscoveryAccess{}, false
 	}
-	access := &projectionDiscoveryAccess{
+	access := projectionDiscoveryAccess{
 		peers: approved, enrollments: make(map[ProjectionIntentEnrollment]struct{}, len(enrollments)),
 	}
 	for _, enrollment := range enrollments {
 		if _, duplicate := access.enrollments[enrollment]; duplicate || !validProjectionEnrollment(authority, projects, enrollment) {
-			return nil, false
+			return projectionDiscoveryAccess{}, false
 		}
 		access.enrollments[enrollment] = struct{}{}
 	}
@@ -74,15 +73,18 @@ func validProjectionEnrollment(authority *ProjectionAuthority, projects map[Role
 	return allowed && scope.Valid() && authority.clientBindings[scope.PrimaryClientID] != ""
 }
 
-func (h *projectionAuthorityHandler) servePendingCandidates(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, raw []byte) {
+func (h *projectionAuthorityHandler) servePendingCandidates(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, peer string, raw []byte) {
 	var packet pendingProjectionPacket
 	if !jwsv1.DecodeCanonical(raw, &packet) || packet.Version != projectionAuthorityVersion || !packet.PendingProjectionRequest.valid() {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
-	if _, allowed := h.discovery.enrollments[packet.Scope]; !allowed ||
-		packet.InstallationID != h.authority.profile.InstallationID || packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
+	if packet.InstallationID != h.authority.profile.InstallationID || packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
 		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
+	_, staticallyEnrolled := h.discovery.enrollments[packet.Scope]
+	if !h.authorizeProjectionDiscovery(ctx, w, peer, packet.Scope, staticallyEnrolled) {
 		return
 	}
 	candidates, err := h.authority.readPendingCandidates(ctx, packet.PendingProjectionRequest)

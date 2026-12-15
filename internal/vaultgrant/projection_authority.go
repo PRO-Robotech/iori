@@ -69,22 +69,24 @@ type ProjectionSubjectChecker interface {
 }
 
 type ProjectionAuthorityConfig struct {
-	Profile        Profile
-	ClientBindings map[string]string
-	ModelRevision  string
-	ModelDigest    string
-	PendingIntents PendingProjectionStore
-	Published      PublishedProjectionStore
+	Profile          Profile
+	ClientBindings   map[string]string
+	ModelRevision    string
+	ModelDigest      string
+	PendingIntents   PendingProjectionStore
+	Published        PublishedProjectionStore
+	ProjectInventory ProjectProjectionStore
 }
 
 type ProjectionAuthority struct {
 	resourceVerification
-	profile        Profile
-	clientBindings map[string]string
-	vaultClients   map[string]struct{}
-	subjects       ProjectionSubjectChecker
-	pending        PendingProjectionStore
-	published      PublishedProjectionStore
+	profile          Profile
+	clientBindings   map[string]string
+	vaultClients     map[string]string // Empty primary client denotes a non-unique reverse binding.
+	subjects         ProjectionSubjectChecker
+	pending          PendingProjectionStore
+	published        PublishedProjectionStore
+	projectInventory ProjectProjectionStore
 }
 
 func NewProjectionAuthority(cfg ProjectionAuthorityConfig, snapshot SnapshotStore, model ModelReader,
@@ -96,17 +98,21 @@ func NewProjectionAuthority(cfg ProjectionAuthorityConfig, snapshot SnapshotStor
 		len(cfg.ClientBindings) == 0 || !protectedDependencies(snapshot, model, subjects) {
 		return nil, invalid
 	}
-	vaultClients := make(map[string]struct{}, len(cfg.ClientBindings))
+	vaultClients := make(map[string]string, len(cfg.ClientBindings))
 	for primary, vault := range cfg.ClientBindings {
 		if !jwsv1.ValidID(primary) || !jwsv1.ValidID(vault) {
 			return nil, invalid
 		}
-		vaultClients[vault] = struct{}{}
+		if _, duplicate := vaultClients[vault]; duplicate {
+			vaultClients[vault] = ""
+		} else {
+			vaultClients[vault] = primary
+		}
 	}
 	return &ProjectionAuthority{
 		resourceVerification: resourceVerification{store: snapshot, model: model, modelRevision: cfg.ModelRevision, modelDigest: cfg.ModelDigest},
 		profile:              cfg.Profile, clientBindings: maps.Clone(cfg.ClientBindings), vaultClients: vaultClients, subjects: subjects,
-		pending: cfg.PendingIntents, published: cfg.Published,
+		pending: cfg.PendingIntents, published: cfg.Published, projectInventory: cfg.ProjectInventory,
 	}, nil
 }
 

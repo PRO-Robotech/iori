@@ -37,6 +37,7 @@ type ProjectionAuthorityHandlerConfig struct {
 	ReconcilerURIs         []string
 	PendingEnrollments     []ProjectionIntentEnrollment
 	PublishedEnrollments   []PublishedProjectionEnrollment
+	ProjectEnrollments     []ProjectProjectionEnrollment
 	WorkloadEnrollments    []RuntimeBindingEnrollment
 	WorkloadVaultNamespace string
 }
@@ -46,8 +47,10 @@ type projectionAuthorityHandler struct {
 	peers                  map[string]struct{}
 	projects               map[RoleProject]struct{}
 	timeout                time.Duration
-	discovery              *projectionDiscoveryAccess
+	discovery              projectionDiscoveryAccess
 	published              publishedProjectionAccess
+	projectEnrollments     projectProjectionAccess
+	projectReconcilers     map[string]struct{}
 	workloads              runtimeBindingAccess
 	workloadVaultNamespace string
 }
@@ -90,16 +93,35 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 		}
 		projects[project] = struct{}{}
 	}
-	if (len(cfg.ReconcilerURIs) == 0) != (len(cfg.PendingEnrollments) == 0 && len(cfg.PublishedEnrollments) == 0) ||
-		(len(cfg.PendingEnrollments) != 0 && !protectedDependencies(authority.pending)) ||
-		(len(cfg.PublishedEnrollments) != 0 && !protectedDependencies(authority.published)) {
+	// An explicit empty Project list retains the reconciler identities after
+	// their last enrollment is removed.
+	projectMode := cfg.ProjectEnrollments != nil
+	staticDiscovery := len(cfg.PendingEnrollments) != 0 || len(cfg.PublishedEnrollments) != 0
+	hasProjects := len(cfg.ProjectEnrollments) != 0
+	hasPending := hasProjects || len(cfg.PendingEnrollments) != 0
+	hasPublished := hasProjects || len(cfg.PublishedEnrollments) != 0
+	if (projectMode && staticDiscovery) || (len(cfg.ReconcilerURIs) != 0) != (projectMode || staticDiscovery) ||
+		(hasPending && !protectedDependencies(authority.pending)) || (hasPublished && !protectedDependencies(authority.published)) ||
+		(hasProjects && !protectedDependencies(authority.projectInventory)) {
 		return nil, invalid
 	}
-	discovery, ok := configuredProjectionDiscovery(authority, peers, projects, cfg.ReconcilerURIs, cfg.PendingEnrollments)
+	reconcilers, ok := configuredProjectionReconcilers(peers, cfg.ReconcilerURIs)
 	if !ok {
 		return nil, invalid
 	}
-	published, ok := configuredPublishedProjection(authority, peers, projects, cfg.ReconcilerURIs, cfg.PublishedEnrollments)
+	projectEnrollments, ok := configuredProjectProjection(authority, reconcilers, projects, cfg.ProjectEnrollments)
+	if !ok {
+		return nil, invalid
+	}
+	var projectReconcilers map[string]struct{}
+	if projectMode {
+		projectReconcilers = reconcilers
+	}
+	discovery, ok := configuredProjectionDiscovery(authority, reconcilers, projects, cfg.PendingEnrollments)
+	if !ok {
+		return nil, invalid
+	}
+	published, ok := configuredPublishedProjection(authority, reconcilers, projects, cfg.PublishedEnrollments)
 	if !ok {
 		return nil, invalid
 	}
@@ -114,7 +136,8 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 	}
 	return &projectionAuthorityHandler{
 		authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout, discovery: discovery,
-		published: published, workloads: workloads, workloadVaultNamespace: cfg.WorkloadVaultNamespace,
+		published: published, projectEnrollments: projectEnrollments, projectReconcilers: projectReconcilers,
+		workloads: workloads, workloadVaultNamespace: cfg.WorkloadVaultNamespace,
 	}, nil
 }
 
@@ -135,14 +158,15 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
+	dynamic := h.projectEnrollments[peer] != nil
 	switch path {
 	case ProjectionAuthorityPath:
 	case PendingProjectionPath:
-		if h.discovery == nil {
+		if len(h.discovery.peers) == 0 && h.projectReconcilers == nil {
 			http.NotFound(w, r)
 			return
 		}
-		if _, allowed := h.discovery.peers[peer]; !allowed {
+		if _, allowed := h.discovery.peers[peer]; !allowed && !dynamic {
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}
@@ -156,11 +180,20 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			return
 		}
 	case PublishedProjectionPath:
-		if len(h.published) == 0 {
+		if len(h.published) == 0 && h.projectReconcilers == nil {
 			http.NotFound(w, r)
 			return
 		}
-		if h.published[peer] == nil {
+		if h.published[peer] == nil && !dynamic {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+	case ProjectProjectionPath:
+		if h.projectReconcilers == nil {
+			http.NotFound(w, r)
+			return
+		}
+		if !dynamic {
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}
@@ -198,24 +231,26 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	}
 	switch path {
 	case PendingProjectionPath:
-		h.servePendingCandidates(ctx, w, r.TLS, raw)
+		h.servePendingCandidates(ctx, w, r.TLS, peer, raw)
 	case RuntimeBindingPath:
 		h.serveRuntimeBindings(ctx, w, r.TLS, peer, raw)
 	case PublishedProjectionPath:
 		h.servePublishedVersions(ctx, w, r.TLS, peer, raw)
+	case ProjectProjectionPath:
+		h.serveProjectEnvironments(ctx, w, r.TLS, peer, raw)
 	default:
-		h.serveCandidate(ctx, w, r.TLS, raw)
+		h.serveCandidate(ctx, w, r.TLS, peer, raw)
 	}
 }
 
-func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.ResponseWriter, tlsState *tls.ConnectionState, raw []byte) {
+func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.ResponseWriter, tlsState *tls.ConnectionState, peer string, raw []byte) {
 	var packet projectionAuthorityRequest
 	if !jwsv1.DecodeCanonical(raw, &packet) || packet.Version != projectionAuthorityVersion {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
 	project := RoleProject{AccountID: packet.Scope.AccountID, ProjectID: packet.Scope.ProjectID}
-	if _, ok := h.projects[project]; !ok || packet.InstallationID != h.authority.profile.InstallationID ||
+	if _, ok := h.projects[project]; !ok || !h.allowsCandidate(peer, packet.Scope) || packet.InstallationID != h.authority.profile.InstallationID ||
 		packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
@@ -235,6 +270,15 @@ func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.
 		reply.Result = projectionAuthorityEligible
 	}
 	h.writeReply(ctx, w, tlsState, reply, maxRoleOwnerResponse)
+}
+
+func (h *projectionAuthorityHandler) allowsCandidate(peer string, selector ProjectionCandidateSelector) bool {
+	if _, scoped := h.projectReconcilers[peer]; !scoped {
+		return true
+	}
+	_, allowed := h.projectEnrollments[peer][ProjectProjectionScope{AccountID: selector.AccountID, ProjectID: selector.ProjectID,
+		SubjectID: selector.SubjectID, PrimaryClientID: h.authority.vaultClients[selector.ClientID]}]
+	return allowed
 }
 
 func (h *projectionAuthorityHandler) writeReply(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, reply any, limit int) {

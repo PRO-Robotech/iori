@@ -27,17 +27,25 @@ func scopeAddress(scope Scope) store.Address {
 }
 
 func (c *resourceVerification) checkModel(ctx context.Context, scope Scope) error {
-	query := RegistrationQuery{Address: scopeAddress(scope), Object: scope.AuthzObject,
-		SourceVersion: scope.RegistrationSourceVersion, ModelRevision: c.modelRevision, ModelDigest: c.modelDigest}
-	fact, err := c.model.CheckRegistration(ctx, query)
-	if err != nil || ctx.Err() != nil || fact.Query != query ||
-		fact.ModelRevision != query.ModelRevision || fact.ModelDigest != query.ModelDigest {
-		return vaultkv.ErrUnavailable
+	registered, err := c.readRegistration(ctx, scopeAddress(scope), scope.AuthzObject, scope.RegistrationSourceVersion)
+	if err != nil {
+		return err
 	}
-	if !fact.Registered {
+	if !registered {
 		return vaultkv.ErrPermissionDenied
 	}
 	return nil
+}
+
+func (c *resourceVerification) readRegistration(ctx context.Context, address store.Address, object, sourceVersion string) (bool, error) {
+	query := RegistrationQuery{Address: address, Object: object, SourceVersion: sourceVersion,
+		ModelRevision: c.modelRevision, ModelDigest: c.modelDigest}
+	fact, err := c.model.CheckRegistration(ctx, query)
+	if err != nil || ctx.Err() != nil || fact.Query != query ||
+		fact.ModelRevision != query.ModelRevision || fact.ModelDigest != query.ModelDigest {
+		return false, vaultkv.ErrUnavailable
+	}
+	return fact.Registered, nil
 }
 
 func (c *resourceVerification) checkSnapshot(ctx context.Context, request vaultkv.GrantRequest, scope Scope) error {
