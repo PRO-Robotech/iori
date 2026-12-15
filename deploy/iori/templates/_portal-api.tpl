@@ -9,9 +9,14 @@
 {{- else -}}
 {{- $edge := .Values.portalEdge | default dict -}}
 {{- $external := .Values.portal | default dict -}}
-{{- if not (and .Release.IsInstall $api.enabled (eq (toString $api.replicas) "1") .Values.vaultRoute.enabled
+{{- $postgres := $option.postgres | default dict -}}
+{{- if or (not (kindIs "map" $postgres)) (and (hasKey $postgres "enabled") (not (kindIs "bool" $postgres.enabled)))
+          (gt (len $postgres) 1) (and $postgres (not (hasKey $postgres "enabled"))) -}}
+  {{- fail "api.cliLogin.postgres accepts only its boolean enabled flag" -}}
+{{- end -}}
+{{- if not (and .Release.IsInstall $api.enabled (or $postgres.enabled (eq (toString $api.replicas) "1")) .Values.vaultRoute.enabled
                  $edge.enabled (not $external.enabled) (not .Values.vaultRoute.portalEnrollment)) -}}
-  {{- fail "api.cliLogin requires a fresh install with one API replica, the protected Vault route and its public Gateway" -}}
+  {{- fail "api.cliLogin requires a fresh install, the protected Vault route and its public Gateway. Multiple replicas require api.cliLogin.postgres.enabled" -}}
 {{- end -}}
 {{- $runtimeJSON := mustFromJson (required "api.cliLogin requires api.materialFiles.config.json" (get $api.materialFiles "config.json")) -}}
 {{- $cfg := get $runtimeJSON "cliLogin" | default dict -}}
@@ -25,11 +30,14 @@
   {{- fail "api.cliLogin requires primary and Vault JSON profiles with protected OAuth and Helm-owned client projections" -}}
 {{- end -}}
 {{- range $key := keys $option -}}
-  {{- if not (has $key (list "enabled" "primary" "vault")) -}}
+  {{- if not (has $key (list "enabled" "primary" "vault" "postgres")) -}}
     {{- fail "api.cliLogin has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
-{{- $profiles := dict -}}
+{{- if hasKey $cfg "postgres" -}}
+  {{- fail "omit cliLogin.postgres from config.json because Helm provisions a dedicated session key" -}}
+{{- end -}}
+{{- $profiles := dict "postgres" ($postgres.enabled | default false) -}}
 {{- $resources := concat (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret
                              "iori-vault-route-connection") $api.controllerEnrollmentSecrets -}}
 {{- range $mode := list "primary" "vault" -}}

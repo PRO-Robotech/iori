@@ -125,7 +125,7 @@ metadata:
 spec:
   replicas: {{ $api.replicas }}
   strategy:
-    {{- if $cliLogin }}
+    {{- if and $cliLogin (not $cliLogin.postgres) }}
     type: Recreate
     {{- else }}
     type: RollingUpdate

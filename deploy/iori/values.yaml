@@ -48,6 +48,8 @@ api:
   replicas: 1
   cliLogin:
     enabled: false
+    postgres:
+      enabled: false
   materialSecret: iori-api-material
   kanamePublicationImage: ""
   materialFiles: {}
