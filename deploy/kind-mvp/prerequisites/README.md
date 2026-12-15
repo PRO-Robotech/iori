@@ -17,7 +17,7 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 ## Чистый Kind
 
-Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для регистрации OAuth-клиентов и открытия WAL.
+Для чистого Kind без `Job` ещё требуется обновить стадии подготовки. Команды ниже описывают текущие зависимости и создают `Job`, в том числе для регистрации OAuth-клиентов и публикации модели Kaname.
 
 Используйте Helm 4.2.4, kubeconfig нового Kind и его StorageClass `standard`. `install.sh fetch` загружает и проверяет закреплённые архивы до установки, `install.sh verify` проверяет готовый кэш. Эти команды не обращаются к Kubernetes. Для установки задайте `prereq` как абсолютный путь к этому каталогу и `cache` как абсолютный путь к проверенному кэшу.
 
@@ -136,15 +136,17 @@ helm install openbao-projection-verify "$prereq/helm/openbao-d5-bootstrap" \
   --set phase=verify-projection \
   --set-string "projectionCertificateAuth.kubernetes.apiServerIP=$IORI_KUBE_API_IP"
 
-helm install iori-wal-genesis "$prereq/../../iori" -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
-  --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.genesis.enabled=true \
+helm install iori-wal-owner "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
+  -f "$IORI_WAL_OWNER_VALUES" \
+  --set api.enabled=false,postgresql.enabled=false,walAdmission.enabled=false,walOwner.enabled=true \
   --set-string walAdmission.profile=kind-single-node \
-  --set-string "walAdmission.genesis.image=$IORI_WAL_OWNER_IMAGE" \
-  --set-string "walAdmission.genesis.apiServerIP=$IORI_KUBE_API_IP" \
-  --set-string "walAdmission.genesis.nodeName=$IORI_KIND_NODE"
+  --set-string "walOwner.image=$IORI_WAL_OWNER_IMAGE" \
+  --set-string "walOwner.kubernetes.apiServerIP=$IORI_KUBE_API_IP"
 ```
 
 Архив `kaname-installation-0.1.5.tgz` собран из закреплённого дерева Kaname `5f65479bad8190bcb8323d01e03879434aa99f6f`. Его SHA-256 `646e46a56481871dad524fd8f3186537c108dd576b527e9b6404c82ea99130e4`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`. [Профиль читателя регистрации](kaname/README.md#профиль-читателя-регистрации)
+
+Передайте в `IORI_WAL_OWNER_VALUES` ревизию образа, TLS-материалы и разрешённые удостоверения вызывающих компонентов. Для основного релиза укажите `walOwner.enabled=true` и те же удостоверения вызывающих компонентов.
 
 Установите Iori в `prt-iori` по его чарту. Передайте тот же закреплённый образ Kaname в `api.kanamePublicationImage`. Helm читает завершённый Job публикации, неизменяемую квитанцию и готовый Deployment Kaname. Редакция модели и оба digest поступают в конфигурацию API через Helm. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 

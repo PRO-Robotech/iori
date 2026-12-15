@@ -187,8 +187,8 @@ spec:
               cnpg.io/cluster: {{ .name | quote }}
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: iori-wal-genesis
-              app.kubernetes.io/instance: iori-wal-genesis
+              app.kubernetes.io/name: iori-wal-owner
+              app.kubernetes.io/instance: iori-wal-owner
       ports:
         - {protocol: TCP, port: 5432}
     - from:

@@ -16,12 +16,15 @@
 {{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
 {{- fail "walOwner.enabled must be a boolean" -}}
 {{- end -}}
-{{- if $owner.enabled -}}
+{{- if and $owner.enabled (not (eq .Release.Name "iori-wal-owner")) (not .Values.api.enabled) -}}
+{{- fail "walOwner.enabled requires the iori-wal-owner release or the consuming Iori API release" -}}
+{{- end -}}
+{{- if and $owner.enabled (eq .Release.Name "iori-wal-owner") -}}
 {{- $wal := .Values.walAdmission -}}
 {{- $namespace := .Release.Namespace -}}
-{{- if not (and (eq $namespace "prt-iori") .Values.api.enabled .Values.api.database.kindGenesis
+{{- if not (and .Release.IsInstall (eq $namespace "prt-iori") (not .Values.api.enabled)
                  (not $wal.enabled) (not .Values.postgresql.enabled) (eq $wal.profile "kind-single-node")) -}}
-{{- fail "walOwner requires the native Kind API and prior WAL record, database and genesis releases in prt-iori" -}}
+{{- fail "install the Kind WAL owner in prt-iori after the WAL record and database and before the Iori API" -}}
 {{- end -}}
 {{- $name := "iori-wal-owner" -}}
 {{- $image := required "walOwner.image is required" $owner.image -}}
@@ -101,24 +104,38 @@
 {{- $record := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $admissionName -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName -}}
 {{- $input := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" -}}
-{{- include "iori.requireKindWALGenesis" (dict "record" $record "cluster" $cluster "intake" $input "namespace" $namespace "installation" $installation) -}}
+{{- $policy := lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicy" "" "iori-kind-wal-genesis" -}}
+{{- $binding := lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicyBinding" "" "iori-kind-wal-genesis" -}}
+{{- if not (and $policy $binding (not $policy.metadata.deletionTimestamp) (not $binding.metadata.deletionTimestamp)
+                 (eq $policy.spec.failurePolicy "Fail") (eq $binding.spec.policyName "iori-kind-wal-genesis")
+                 (deepEqual $binding.spec.validationActions (list "Deny"))) -}}
+{{- fail "install the Kind WAL publication admission policy before enabling the WAL owner" -}}
+{{- end -}}
 {{- if or (not $account) (not (hasKey $account "automountServiceAccountToken")) $account.automountServiceAccountToken $account.metadata.deletionTimestamp -}}
 {{- fail "WAL owner requires its dedicated ServiceAccount without automatic token mounting" -}}
 {{- end -}}
+{{- if not (and $record $cluster $input $input.immutable (not $input.metadata.deletionTimestamp)
+                 (not $record.metadata.deletionTimestamp) (not $cluster.metadata.deletionTimestamp)) -}}
+{{- fail "WAL startup requires the closed admission, immutable intake and the CNPG cluster" -}}
+{{- end -}}
+{{- $intake := (get ($input.data | default dict) "intake.json") | mustFromJson -}}
+{{- $identity := dig "metadata" "annotations" "iori.pro-robotech.io/wal-genesis-intake" "" $cluster -}}
 {{- $clusterUID := $cluster.metadata.uid -}}
 {{- $grant := $record.spec -}}
-{{- if not (and (regexMatch $uid $record.metadata.uid) (regexMatch $uid $clusterUID)) -}}
-{{- fail "WAL owner requires the exact Kubernetes UIDs of its admission and cluster" -}}
+{{- if not (and (regexMatch $uid $record.metadata.uid) (regexMatch $uid $clusterUID)
+                 (eq (toString $record.metadata.generation) "1") (eq $grant.generation "0") (eq $grant.active false)
+                 (eq $grant.profile "kind-single-node") (eq $grant.installationId $installation)
+                 (eq $record.metadata.uid $intake.admissionUid) (eq $record.metadata.resourceVersion $intake.admissionResourceVersion)
+                 (regexMatch `^[a-f0-9]{64}$` $identity) (eq $identity $intake.identity)
+                 (eq (toString $cluster.spec.instances) "2")) -}}
+{{- fail "WAL startup requires the exact prepared Kind database and its original zero-generation admission" -}}
 {{- end -}}
 {{- $clusterStatus := $cluster.status | default dict -}}
-{{- $primaryName := $clusterStatus.currentPrimary | default "" -}}
-{{- $standby := $grant.standby | default dict -}}
-{{- $standbyName := $standby.applicationName | default "" -}}
-{{- if not (and (eq (toString $clusterStatus.readyInstances) "2") (eq $primaryName $clusterStatus.targetPrimary)
-                 (regexMatch $dns $primaryName) (regexMatch $dns $standbyName) (ne $primaryName $standbyName)
-                 (eq $standby.remote false)
-                 (eq $standby.channel (printf "_cnpg_%s" (replace "-" "_" $standbyName)))) -}}
-{{- fail "CNPG ready primary and physical standby do not match the generation-one WAL admission" -}}
+{{- $primaryName := printf "%s-1" $clusterName -}}
+{{- $standbyName := printf "%s-2" $clusterName -}}
+{{- if not (and (eq (toString $clusterStatus.readyInstances) "2")
+                 (eq $primaryName $clusterStatus.currentPrimary) (eq $primaryName $clusterStatus.targetPrimary)) -}}
+{{- fail "WAL startup requires both original CNPG instances with the first instance as the ready primary" -}}
 {{- end -}}
 {{- $podNames := list $primaryName $standbyName -}}
 {{- $mount := "/var/run/iori/wal-owner" -}}
@@ -126,8 +143,8 @@
 {{- $instances := dict -}}
 {{- $peers := dict -}}
 {{- $enrollments := list
-      (dict "role" "primary" "name" $primaryName "identity" $grant.primaryPeerIdentity)
-      (dict "role" "standby" "name" $standbyName "identity" $standby.peerIdentity) -}}
+      (dict "role" "primary" "name" $primaryName)
+      (dict "role" "standby" "name" $standbyName) -}}
 {{- range $peer := $enrollments -}}
   {{- $pod := lookup "v1" "Pod" $namespace $peer.name -}}
   {{- if not $pod -}}
@@ -150,18 +167,17 @@
   {{- if not (and $owned $ready (not $pod.metadata.deletionTimestamp) (not $pod.spec.hostNetwork)
                    (eq $status.phase "Running") $status.podIP $pod.spec.nodeName
                    (regexMatch $uid $podUID) (ne $podUID $clusterUID)
-                   (eq $peer.identity (printf "cnpg-%s" $podUID))
                    (eq (get ($pod.metadata.labels | default dict) "cnpg.io/cluster") $clusterName)) -}}
   {{- fail (printf "CNPG %s Pod does not match its admission identity and live Cluster ownership" $peer.role) -}}
   {{- end -}}
+  {{- $identity := printf "cnpg-%s" $podUID -}}
   {{- $_ := set $nodes $peer.role $pod.spec.nodeName -}}
-  {{- $_ := set $instances $peer.role (dict "peerIdentity" $peer.identity "podName" $peer.name "podUid" $podUID "podIp" $status.podIP) -}}
-  {{- $_ := set $peers $peer.identity (dict "dsnFile" (printf "%s/%s.dsn" $mount $peer.role) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
+  {{- $_ := set $instances $peer.role (dict "peerIdentity" $identity "podName" $peer.name "podUid" $podUID "podIp" $status.podIP) -}}
+  {{- $_ := set $peers $identity (dict "dsnFile" (printf "%s/%s.dsn" $mount $peer.role) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- end -}}
 {{- if not (and (eq $nodes.primary $nodes.standby) (ne $instances.primary.podUid $instances.standby.podUid)
-                 (ne $instances.primary.podIp $instances.standby.podIp) (eq $instances.primary.podIp $grant.primary.serverAddress)
-                 (eq $grant.primary.nodeName $clusterName)) -}}
-{{- fail "observed Kind peers do not match the admitted primary or share the expected single node" -}}
+                 (ne $instances.primary.podIp $instances.standby.podIp)) -}}
+{{- fail "WAL startup requires distinct CNPG peers on the same Kind node" -}}
 {{- end -}}
 {{- $listen := dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount)
                     "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
@@ -181,6 +197,14 @@
 {{- $config = $config | toJson -}}
 {{- $materialSecret := printf "%s-material-%s" $name (dict "config" $config "files" $files | toJson | sha256sum | trunc 16) -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
+{{- $genesisMount := "/var/run/iori/wal-genesis" -}}
+{{- $genesisConfig := dict "origin" $api.origin "namespace" $namespace "cluster" $clusterName "nodeName" $nodes.primary
+  "admission" $admissionName "installationId" $installation
+  "caFile" (printf "%s/kube-ca.crt" $genesisMount) "tokenFile" (printf "%s/token" $genesisMount)
+  "intakeFile" (printf "%s/intake.json" $genesisMount) "postgresCAFile" (printf "%s/postgres-ca.crt" $genesisMount)
+  "serverCertificateFile" (printf "%s/postgres-server.crt" $genesisMount) "replicationCertificateFile" (printf "%s/postgres-replication.crt" $genesisMount)
+  "primaryDSNFile" (printf "%s/primary.dsn" $genesisMount) "standbyDSNFile" (printf "%s/standby.dsn" $genesisMount)
+  "consumerDSNFile" (printf "%s/consumer.dsn" $genesisMount) -}}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -190,6 +214,7 @@ type: Opaque
 immutable: true
 data:
   config.json: {{ $config | b64enc | quote }}
+  genesis.json: {{ $genesisConfig | toJson | b64enc | quote }}
   {{- range $key := $materialKeys }}
   {{ $key }}: {{ get $files $key | b64enc | quote }}
   {{- end }}
@@ -205,9 +230,12 @@ rules:
     resourceNames: [{{ $clusterName | quote }}]
     verbs: [get]
   - apiGroups: [""]
-    resources: [pods]
+    resources: [pods, persistentvolumeclaims]
     resourceNames: {{ $podNames | toJson }}
     verbs: [get]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [list]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -215,6 +243,27 @@ metadata:
   name: {{ $name }}
   namespace: {{ $namespace }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+rules:
+  - apiGroups: [""]
+    resources: [nodes]
+    resourceNames: [{{ $nodes.primary | quote }}]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [persistentvolumes]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
 subjects:
   - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
 ---
@@ -290,6 +339,7 @@ spec:
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
+        kubernetes.io/hostname: {{ $nodes.primary | quote }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -300,6 +350,21 @@ spec:
       {{- with $owner.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
+      initContainers:
+        - name: genesis
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [genesis, --config, {{ printf "%s/config.json" $genesisMount | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: {cpu: 30m, memory: 32Mi}
+            limits: {cpu: 250m, memory: 96Mi}
+          volumeMounts:
+            - {name: genesis-material, mountPath: {{ $genesisMount }}, readOnly: true}
       containers:
         - name: {{ $name }}
           image: {{ $image | quote }}
@@ -353,4 +418,35 @@ spec:
               - secret:
                   name: {{ printf "%s-replication" $clusterName }}
                   items: [{key: tls.crt, path: postgres-replication.crt}]
+        - name: genesis-material
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {expirationSeconds: 600, path: token}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: kube-ca.crt}]
+              - secret:
+                  name: {{ $materialSecret }}
+                  items: [{key: genesis.json, path: config.json}]
+              - configMap:
+                  name: iori-wal-genesis-intake
+                  items: [{key: intake.json, path: intake.json}]
+              - secret:
+                  name: {{ printf "%s-ca" $clusterName }}
+                  items: [{key: ca.crt, path: postgres-ca.crt}]
+              - secret:
+                  name: {{ printf "%s-server" $clusterName }}
+                  items: [{key: tls.crt, path: postgres-server.crt}]
+              - secret:
+                  name: {{ printf "%s-replication" $clusterName }}
+                  items: [{key: tls.crt, path: postgres-replication.crt}]
+              - secret:
+                  name: iori-db-wal-connection
+                  items:
+                    - {key: primary.dsn, path: primary.dsn}
+                    - {key: standby.dsn, path: standby.dsn}
+              - secret:
+                  name: iori-db-wal-genesis-connection
+                  items: [{key: primary.dsn, path: consumer.dsn}]
 {{- end }}

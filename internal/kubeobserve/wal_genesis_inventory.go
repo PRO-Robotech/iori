@@ -610,7 +610,7 @@ func validGenesisFence(policy genesisObject, c KindWALGenesisInventoryConfig) bo
 		"ingress":[
 			{"from":[
 				{"podSelector":{"matchLabels":{"cnpg.io/cluster":%q}}},
-				{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"iori-wal-genesis","app.kubernetes.io/instance":"iori-wal-genesis"}}}
+				{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"iori-wal-owner","app.kubernetes.io/instance":"iori-wal-owner"}}}
 			],"ports":[{"protocol":"TCP","port":5432}]},
 			{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-cnpg"}}}],
 			"ports":[{"protocol":"TCP","port":8000}]}

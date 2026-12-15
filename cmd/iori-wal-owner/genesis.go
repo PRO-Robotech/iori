@@ -39,7 +39,7 @@ const (
 	genesisRetry      = 500 * time.Millisecond
 )
 
-type genesisJobConfig struct {
+type genesisConfig struct {
 	Origin                     string `json:"origin"`
 	CAFile                     string `json:"caFile"`
 	TokenFile                  string `json:"tokenFile"`
@@ -77,7 +77,7 @@ type genesisIntake struct {
 func runGenesis(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("genesis", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	path := flags.String("config", "", "path to the protected Kind WAL genesis Job configuration")
+	path := flags.String("config", "", "path to the protected Kind WAL genesis configuration")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, genesisUsage)
 		return 0
@@ -88,9 +88,9 @@ func runGenesis(ctx context.Context, args []string, stdout, stderr io.Writer) in
 
 	ctx, cancel := context.WithTimeout(ctx, genesisDeadline)
 	defer cancel()
-	config, err := readGenesisJSON[genesisJobConfig](*path)
+	config, err := readGenesisJSON[genesisConfig](*path)
 	if err != nil {
-		fmt.Fprintln(stderr, "WAL genesis Job configuration is invalid")
+		fmt.Fprintln(stderr, "WAL genesis configuration is invalid")
 		return 1
 	}
 	revision, err := config.publish(ctx)
@@ -131,7 +131,7 @@ func readGenesisJSON[T any](path string) (T, error) {
 	return value, nil
 }
 
-func (c genesisJobConfig) pinnedIntake() (genesisIntake, error) {
+func (c genesisConfig) pinnedIntake() (genesisIntake, error) {
 	intake, err := readGenesisJSON[genesisIntake](c.IntakeFile)
 	admissionUID, uidErr := uuid.Parse(intake.AdmissionUID)
 	nonce, nonceErr := hex.DecodeString(intake.Nonce)
@@ -180,7 +180,7 @@ type genesisDatabases struct {
 	replication                walauthority.ReplicationClient
 }
 
-func (c genesisJobConfig) databases() (genesisDatabases, error) {
+func (c genesisConfig) databases() (genesisDatabases, error) {
 	failure := errors.New("WAL genesis PostgreSQL trust or credentials are invalid")
 	var result genesisDatabases
 	for _, binding := range []struct {
@@ -220,7 +220,7 @@ func (c genesisJobConfig) databases() (genesisDatabases, error) {
 	return result, nil
 }
 
-func (c genesisJobConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion, error) {
+func (c genesisConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion, error) {
 	intake, err := c.pinnedIntake()
 	if err != nil {
 		return "", err

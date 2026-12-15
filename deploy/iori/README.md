@@ -4,7 +4,7 @@
 
 ## База и материалы установки
 
-На чистом Kind установите `iori-wal-record` после CNPG Operator и до базы. Затем создайте базу отдельным Helm-релизом. Полная последовательность с `iori-wal-genesis` приведена в инструкции стенда.
+На чистом Kind установите `iori-wal-record` после CNPG Operator и до базы. Затем создайте базу отдельным Helm-релизом. Полная последовательность с `iori-wal-owner` приведена в инструкции стенда.
 
 ```bash
 helm install iori-postgres deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
@@ -50,7 +50,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
     .spec.generation == "0" and .spec.active == false) | .metadata | {uid, resourceVersion}'
 ```
 
-Релиз `iori-postgres` проверяет исходный закрытый допуск и закрепляет его UID и `resourceVersion` в неизменяемом `ConfigMap/iori-wal-genesis-intake`. Отдельный Helm-релиз `iori-wal-genesis` сверяет этот допуск до и после расходования nonce. Он проверяет новый CNPG Cluster, два тома, точные адреса Pod, сетевое ограждение и синхронную физическую репликацию. Job расходует nonce транзакцией `remote_apply`, подтверждает flush и факт записи на обеих копиях, затем публикует `generation: "1"` одним CAS. Job читает только публичные части сертификатов CNPG, раздельные SQL-подключения и установочный токен с правом изменения одной записи. Установка API открывает подключения к PostgreSQL для мигратора и владельца WAL после успешного Job и чтения того же допуска.
+Релиз `iori-postgres` проверяет исходный закрытый допуск и закрепляет его UID и `resourceVersion` в неизменяемом `ConfigMap/iori-wal-genesis-intake`. Затем установите `iori-wal-owner`. В его Pod init-контейнер `genesis` проверяет исходные CNPG Cluster, тома, Pod, сетевое ограждение и синхронную физическую репликацию. Он расходует nonce транзакцией `remote_apply`, проверяет flush и наличие записи на обеих копиях, затем одним CAS публикует активное поколение 1 и идентификатор исходных материалов. Kubernetes разрешает этому ServiceAccount только исходный переход 0 → 1. SQL-учётные данные для расходования nonce монтируются только в init. При повторном старте init проверяет сохранённую квитанцию в `WALAdmission`. Основной контейнер обслуживает проверки WAL по mTLS. Следующий Helm-релиз открывает SQL-доступ для API только после проверки неизменяемой квитанции и готовности `iori-wal-owner`.
 
 Эксплуатационный профиль `production` требует копию в отдельном домене отказа. Для восстановленной базы требуются ограждение прежнего primary и подтверждение сохранённого префикса WAL. Издатель связывает решение с UID записи и CNPG Cluster, удостоверениями и адресами двух Ready Pod, идентификатором системы PostgreSQL и timeline. Он проверяет TLS-удостоверение WAL-клиента, живой sender и receiver на одном физическом слоте и достижение границы flush на standby. [Проверка линии WAL](../../docs/product/production/postgresql-authority.md#сверка-новой-линии-wal-перед-открытием) · [Привязка CNPG](../postgresql/wal-admission-mvp.md#физическая-реплика-внутри-cloudnativepg)
 
@@ -68,7 +68,7 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
 base64 -w0 "$IORI_BUNDLE/contracts/kaname-registration.pb" > "$IORI_API_MATERIAL/kaname-api.pb.b64"
 helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
   -f "$IORI_VALUES" \
-  --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.bootstrap.enabled=false \
+  --set postgresql.enabled=false,walAdmission.enabled=false \
   --set-file "api.materialFiles.config\.json=$IORI_API_MATERIAL/config.json" \
   --set-file "api.materialBinaryFiles.kaname-api\.pb=$IORI_API_MATERIAL/kaname-api.pb.b64"
 ```

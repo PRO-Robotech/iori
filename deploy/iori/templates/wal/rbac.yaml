@@ -43,4 +43,54 @@ rules:
     resources: [waladmissions]
     resourceNames: [{{ $name | quote }}]
     verbs: [get, update]
+{{- if eq ($wal.profile | default "production") "kind-single-node" }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-kind-wal-genesis
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [iori.pro-robotech.io]
+        apiVersions: [v1alpha1]
+        operations: [UPDATE]
+        resources: [waladmissions]
+        scope: Namespaced
+  matchConditions:
+    - name: wal-owner
+      expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:iori-wal-owner'" .Release.Namespace | quote }}
+  validations:
+    - expression: >-
+        request.namespace == {{ .Release.Namespace | toJson }} &&
+        request.name == {{ $name | toJson }} &&
+        oldObject.metadata.generation == 1 &&
+        oldObject.spec.profile == 'kind-single-node' &&
+        oldObject.spec.generation == '0' && !oldObject.spec.active &&
+        object.spec.generation == '1' && object.spec.active
+      message: The WAL owner can only publish the original Kind admission once.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-kind-wal-genesis
+spec:
+  policyName: iori-kind-wal-genesis
+  validationActions: [Deny]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: {{ .Release.Namespace | quote }}
+  name: iori-wal-admission-publisher
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: iori-wal-admission-publisher
+subjects:
+  - kind: ServiceAccount
+    namespace: {{ .Release.Namespace | quote }}
+    name: iori-wal-owner
+{{- end }}
 {{- end }}

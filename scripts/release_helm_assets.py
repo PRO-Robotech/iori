@@ -45,8 +45,6 @@ HELM_ASSETS = (
     "deploy/iori/templates/vault-projection.yaml",
     "deploy/iori/templates/vault-route-ledger-init.yaml",
     "deploy/iori/templates/vault-route.yaml",
-    "deploy/iori/templates/wal-bootstrap.yaml",
-    "deploy/iori/templates/wal-genesis.yaml",
     "deploy/iori/templates/wal-owner.yaml",
     "deploy/iori/templates/wal/_genesis.tpl",
     "deploy/iori/templates/wal/admission.yaml",

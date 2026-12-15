@@ -35,7 +35,7 @@ func TestGenesisCLIValidatesArgumentsAndHidesConfiguration(t *testing.T) {
 				t.Fatal("genesis help must use only stdout")
 			}
 		case 1:
-			if stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != "WAL genesis Job configuration is invalid" {
+			if stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != "WAL genesis configuration is invalid" {
 				t.Fatal("invalid genesis configuration must return a redacted diagnostic")
 			}
 		case 2:
@@ -51,7 +51,7 @@ func TestGenesisIntakeRequiresExactKindInstallAndHelmDigest(t *testing.T) {
 	core := `{"admission":"iori-mvp","admissionResourceVersion":"7829","admissionUid":"a53cafb7-fcac-42c6-8f8d-6e18bff46c32","cluster":"iori-postgres","installationId":"test","namespace":"prt-iori","nonce":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","profile":"kind-single-node","version":1}`
 	data := []byte(strings.TrimSuffix(core, "}") + `,"identity":"` + genesisDigest([]byte(core)) + `"}`)
 	const nonce = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	config := genesisJobConfig{Namespace: "prt-iori", Cluster: "iori-postgres", Admission: "iori-mvp", InstallationID: "test", NodeName: "kind-control-plane"}
+	config := genesisConfig{Namespace: "prt-iori", Cluster: "iori-postgres", Admission: "iori-mvp", InstallationID: "test", NodeName: "kind-control-plane"}
 	config.IntakeFile = writeGenesisFixture(t, data)
 	intake, err := config.pinnedIntake()
 	if err != nil || intake.Nonce != nonce || intake.record().ResourceVersion != "7829" {

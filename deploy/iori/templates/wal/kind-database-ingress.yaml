@@ -11,6 +11,21 @@
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
 {{- $input := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" -}}
 {{- include "iori.requireKindWALGenesis" (dict "record" $record "cluster" $cluster "intake" $input "namespace" $namespace "installation" .Values.installationId) -}}
+{{- $ownerDeployment := lookup "apps/v1" "Deployment" $namespace "iori-wal-owner" -}}
+{{- $ownerMetadata := dig "metadata" (dict) $ownerDeployment -}}
+{{- $ownerStatus := dig "status" (dict) $ownerDeployment -}}
+{{- if not (and $walOwner.enabled
+                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) "iori-wal-owner")
+                 (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $ownerMetadata) $namespace)
+                 (not $ownerMetadata.deletionTimestamp)
+                 (gt (int (get $ownerMetadata "generation")) 0)
+                 (eq (int (get $ownerStatus "observedGeneration")) (int $ownerMetadata.generation))
+                 (eq (int (get $ownerStatus "replicas")) 1)
+                 (eq (int (get $ownerStatus "readyReplicas")) 1)
+                 (eq (int (get $ownerStatus "updatedReplicas")) 1)
+                 (eq (int (get $ownerStatus "availableReplicas")) 1)) -}}
+{{- fail "install and wait for the iori-wal-owner release before opening Iori API database access" -}}
+{{- end -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -27,20 +42,14 @@ spec:
             matchLabels:
               app.kubernetes.io/name: iori-api
               app.kubernetes.io/instance: iori-api
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: iori-wal-owner
-              app.kubernetes.io/instance: iori-wal-owner
         {{- if .Values.vaultRoute.enabled }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: iori-vault-route
               app.kubernetes.io/instance: iori-vault-route
         {{- end }}
-        {{- if $walOwner.enabled }}
-          {{- with (include "iori.vaultProjectionCallerPeers" ($walOwner.allowedCallers | default dict) | fromJsonArray) }}
-          {{- . | toYaml | nindent 8 }}
-          {{- end }}
+        {{- with (include "iori.vaultProjectionCallerPeers" ($walOwner.allowedCallers | default dict) | fromJsonArray) }}
+        {{- . | toYaml | nindent 8 }}
         {{- end }}
       ports:
         - {protocol: TCP, port: 5432}

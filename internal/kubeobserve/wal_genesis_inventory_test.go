@@ -89,7 +89,7 @@ func newGenesisFixture(t *testing.T) genesisFixture {
 			"ingress":[
 				{"ports":[{"port":5432,"protocol":"TCP"}],"from":[
 					{"podSelector":{"matchLabels":{"cnpg.io/cluster":"iori-postgres"}}},
-					{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"iori-wal-genesis","app.kubernetes.io/instance":"iori-wal-genesis"}}}
+					{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"iori-wal-owner","app.kubernetes.io/instance":"iori-wal-owner"}}}
 				]},
 				{"ports":[{"port":8000,"protocol":"TCP"}],
 					"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-cnpg"}}}]}
