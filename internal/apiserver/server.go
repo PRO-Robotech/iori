@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apihttp"
+	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -41,6 +42,7 @@ type Config struct {
 	VaultProjectionAuthority                  *http.Server
 	ShutdownTimeout                           time.Duration
 	CeremonyAvailable                         bool
+	PublicLogin                               *cliportal.PublicLogin
 }
 
 // Dependencies supplies the assembled API and ownership of each admission path.
@@ -87,10 +89,13 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 		return nil, errors.New("API requires a readiness probe and a metrics handler")
 	}
 	probes := newProbes(deps.CheckReadiness, deps.Metrics)
-	public, err := apihttp.NewObservedWithVaultCredential(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable,
+	public, err := apihttp.NewObservedWithVaultCredential(deps.Service, deps.PublicAuthority, cfg.CeremonyAvailable || cfg.PublicLogin != nil,
 		probes.accepting.Load, deps.PublicMetrics, deps.VaultCredentials)
 	if err != nil {
 		return nil, errors.New("could not register public API")
+	}
+	if cfg.PublicLogin != nil {
+		public = cfg.PublicLogin.Mount(public, probes.accepting.Load)
 	}
 	private, err := openPrivateListener(cfg, deps, probes.accepting.Load)
 	if err != nil {

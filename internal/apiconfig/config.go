@@ -24,6 +24,7 @@ type Config struct {
 	Version                  int                             `json:"version"`
 	InstallationID           string                          `json:"installationId"`
 	Public                   HTTPSListener                   `json:"public"`
+	CLILogin                 *CLILoginConfig                 `json:"cliLogin,omitempty"`
 	Private                  ControllerListener              `json:"private"`
 	Ops                      OpsListener                     `json:"ops"`
 	Maintenance              *MaintenanceConfig              `json:"maintenance,omitempty"`

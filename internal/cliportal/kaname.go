@@ -31,7 +31,7 @@ const (
 	kanameMaxTimeout        = 15 * time.Second
 
 	// KanameOAuthCallbackPath is the exact HTTPS callback registered in Kaname.
-	KanameOAuthCallbackPath = "/cli/v1/oauth/callback"
+	KanameOAuthCallbackPath = loginPath + "/oauth/callback"
 )
 
 var (

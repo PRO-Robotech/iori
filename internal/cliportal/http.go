@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	sessionsPath  = "/cli/v1/sessions"
+	loginPath     = "/cli/v1"
+	sessionsPath  = loginPath + "/sessions"
 	browserCookie = "__Host-iori-cli-"
 )
 
@@ -71,8 +72,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; form-action 'self' http://127.0.0.1:*; base-uri 'none'; frame-ancestors 'none'")
-	requestOrigin, err := ioriclient.NormalizeOrigin("https://" + r.Host)
-	if r.TLS == nil || err != nil || requestOrigin != h.origin || r.URL.RawPath != "" {
+	if requestHTTPSOrigin(r) != h.origin || r.URL.RawPath != "" {
 		writeSessionError(w, ErrSessionNotFound)
 		return
 	}
@@ -84,7 +84,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSessionError(w, ErrInvalidSessionRequest)
 		return
 	}
-	if h.revisions != nil && (r.URL.Path == revisionScriptPath || strings.HasPrefix(r.URL.Path, "/environments/")) {
+	if h.servesRevisionPath(r.URL.Path) {
 		h.serveRevision(w, r)
 		return
 	}
@@ -108,6 +108,21 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeSessionError(w, ErrSessionNotFound)
 	}
+}
+
+func requestHTTPSOrigin(r *http.Request) string {
+	if r.TLS == nil {
+		return ""
+	}
+	origin, err := ioriclient.NormalizeOrigin("https://" + r.Host)
+	if err != nil {
+		return ""
+	}
+	return origin
+}
+
+func (h *Handler) servesRevisionPath(path string) bool {
+	return h.revisions != nil && (path == revisionScriptPath || strings.HasPrefix(path, "/environments/"))
 }
 
 func (h *Handler) create(w http.ResponseWriter, r *http.Request) {

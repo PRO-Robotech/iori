@@ -1,0 +1,88 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apiruntime"
+)
+
+func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
+	const issuer = "https://kaname.test"
+	const primaryID = "oic-00000000000000000"
+	const vaultID = "oic-00000000000000001"
+	const primaryAudience = "https://iori.test"
+	const vaultAudience = "https://openbao.test:8200"
+	dir := protectedFixtureDir(t)
+	cert, key := writeInstallationCertificate(t, dir)
+	newProfile := func(origin, audience, name, id string) CLILoginProfile {
+		return CLILoginProfile{Origin: origin, AllowedACRs: []string{"1", "2"}, Kaname: PortalKaname{
+			Origin: issuer, Issuer: issuer, Audience: audience, OAuthCAFile: cert, UseIssuerJWKS: true,
+			ClientIDFile:      writeFile(t, dir, name+".id", []byte(id), 0440),
+			EnrollmentReceipt: writeFile(t, dir, name+".receipt", []byte(id), 0600),
+			ClientSecretFile:  writeFile(t, dir, name+".secret", []byte("synthetic-"+name+"-secret\n"), 0600),
+			IntrospectionURL:  "https://kaname-internal.test/internal/tokens/introspect", IAMAddress: "kaname-internal.test:9443",
+			InspectionTLS: MTLS{CertificateFile: cert, KeyFile: key, CAFile: cert}, Timeout: Duration(time.Second),
+		}}
+	}
+	primary := newProfile(primaryAudience, primaryAudience, "primary", primaryID)
+	vault := newProfile("https://vault-login.test", vaultAudience, "vault", vaultID)
+	base := CLILoginConfig{Primary: primary, Vault: &vault, RevisionAPICAFile: cert}
+	loaded := apiruntime.Config{
+		PublicKaname: access.KanameConfig{Issuer: issuer, Audience: primaryAudience, PortalClientID: primaryID},
+		Vault: apiruntime.VaultConfig{Protected: &apiruntime.ProtectedVaultConfig{
+			Admission:      access.KanameConfig{Issuer: issuer, Audience: vaultAudience, PortalClientID: vaultID},
+			ClientBindings: map[string]string{primaryID: vaultID},
+		}},
+	}
+	for _, enableVault := range []bool{true, false} {
+		cfg := base
+		if !enableVault {
+			cfg.Vault = nil
+		}
+		login, closeLogin, err := cfg.open(loaded)
+		if err != nil || login == nil || closeLogin == nil {
+			t.Fatalf("could not open the installed CLI login: %v", err)
+		}
+		if err := closeLogin(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sameSecretDifferentFile := writeFile(t, dir, "copied.secret", []byte("synthetic-primary-secret\r\n"), 0600)
+	for _, test := range []struct {
+		name   string
+		mutate func(*CLILoginConfig, *apiruntime.Config)
+		want   string
+	}{
+		{"primary audience", func(c *CLILoginConfig, _ *apiruntime.Config) { c.Primary.Kaname.Audience = vaultAudience }, "public Kaname admission"},
+		{"different primary receipt", func(c *CLILoginConfig, _ *apiruntime.Config) {
+			c.Primary.Kaname.EnrollmentReceipt = vault.Kaname.EnrollmentReceipt
+		}, "differs from the confirmed enrollment"},
+		{"public admission client", func(_ *CLILoginConfig, c *apiruntime.Config) { c.PublicKaname.PortalClientID = vaultID }, "differs from the public Kaname admission"},
+		{"same origin", func(c *CLILoginConfig, _ *apiruntime.Config) { c.Vault.Origin = c.Primary.Origin }, "separate HTTPS origin"},
+		{"different issuer", func(c *CLILoginConfig, _ *apiruntime.Config) { c.Vault.Kaname.Issuer = "https://other.test" }, "Vault admission"},
+		{"same audience", func(c *CLILoginConfig, _ *apiruntime.Config) { c.Vault.Kaname.Audience = c.Primary.Kaname.Audience }, "Vault admission"},
+		{"no protected admission", func(_ *CLILoginConfig, c *apiruntime.Config) { c.Vault.Protected = nil }, "Vault admission"},
+		{"receipt pair differs from API", func(_ *CLILoginConfig, c *apiruntime.Config) { c.Vault.Protected.ClientBindings = nil }, "protected Kaname binding"},
+		{"duplicate secret bytes", func(c *CLILoginConfig, _ *apiruntime.Config) {
+			c.Vault.Kaname.ClientSecretFile = sameSecretDifferentFile
+		}, "reuses the primary client"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, api, candidateVault, protected := base, loaded, vault, *loaded.Vault.Protected
+			cfg.Vault, api.Vault.Protected = &candidateVault, &protected
+			test.mutate(&cfg, &api)
+			login, closeLogin, err := cfg.open(api)
+			if login != nil || closeLogin != nil || err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("expected %q, got %v", test.want, err)
+			}
+		})
+	}
+}

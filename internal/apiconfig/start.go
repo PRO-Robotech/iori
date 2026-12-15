@@ -76,6 +76,18 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 	if loaded.Vault.Protected != nil {
 		defer clear(loaded.Vault.Protected.BodyKey)
 	}
+	var closeLogin func() error
+	if config.CLILogin != nil {
+		loaded.Listeners.PublicLogin, closeLogin, err = config.CLILogin.open(loaded)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure public CLI login: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, closeLogin())
+			}
+		}()
+	}
 	projection, effectPeer, err := config.loadVaultProjectionAuthority(loaded)
 	if err != nil {
 		return nil, nil, err
@@ -184,6 +196,9 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		err := errors.Join(runtime.Close(), effectReader.Close(), closeScoped())
 		if closeKaname != nil {
 			err = errors.Join(err, closeKaname())
+		}
+		if closeLogin != nil {
+			err = errors.Join(err, closeLogin())
 		}
 		return err
 	}, nil

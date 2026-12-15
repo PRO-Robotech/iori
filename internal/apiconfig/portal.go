@@ -88,52 +88,48 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 			return nil, nil, errors.New("could not load trusted Iori API CA bundle")
 		}
 	}
-	store, err := cliportal.NewSessionStore(cliportal.SessionConfig{
-		PortalOrigin: cfg.Origin, APIOrigins: []string{cfg.APIOrigin}, AllowedACRs: cfg.AllowedACRs,
-	})
+	client, err := cfg.Kaname.loadOAuthClient()
 	if err != nil {
 		return nil, nil, err
 	}
-	kaname, err := cfg.Kaname.open(cfg.Origin + cliportal.KanameOAuthCallbackPath)
+	defer clear(client.secret)
+	profile := CLILoginProfile{Origin: cfg.Origin, AllowedACRs: cfg.AllowedACRs, Kaname: cfg.Kaname}
+	handler, closePortal, err := profile.open(cfg.APIOrigin, client, !cfg.LoginOnly, apiRoots)
 	if err != nil {
-		return nil, nil, err
-	}
-	var handler *cliportal.Handler
-	if cfg.LoginOnly {
-		handler, err = cliportal.NewLoginHandler(cfg.Origin, store, kaname)
-	} else {
-		handler, err = cliportal.NewHandler(cfg.Origin, store, kaname, cfg.APIOrigin, apiRoots)
-	}
-	if err != nil {
-		_ = kaname.Close()
 		return nil, nil, err
 	}
 	return &http.Server{
-			Addr: cfg.HTTPS.Address, Handler: handler,
-			TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}},
-			ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 25 * time.Second,
-			IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
-			ErrorLog: log.New(io.Discard, "", 0),
-		}, func() error {
-			handler.CloseIdleConnections()
-			return kaname.Close()
-		}, nil
+		Addr: cfg.HTTPS.Address, Handler: handler,
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{certificate}},
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 25 * time.Second,
+		IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10,
+		ErrorLog: log.New(io.Discard, "", 0),
+	}, closePortal, nil
 }
 
-func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
+type portalOAuthClient struct {
+	id     string
+	secret []byte
+}
+
+func (c PortalKaname) loadOAuthClient() (portalOAuthClient, error) {
 	clientID, err := c.oauthClientID()
 	if err != nil {
-		return nil, err
+		return portalOAuthClient{}, err
 	}
 	secret, err := readMaterial(c.ClientSecretFile, 4<<10, true)
 	if err != nil {
-		return nil, errors.New("could not read trusted Kaname OAuth client secret")
+		return portalOAuthClient{}, errors.New("could not read trusted Kaname OAuth client secret")
 	}
-	defer clear(secret)
 	value := bytes.TrimSuffix(bytes.TrimSuffix(secret, []byte("\n")), []byte("\r"))
 	if len(value) == 0 || !utf8.Valid(value) || bytes.ContainsAny(value, "\x00\r\n") {
-		return nil, errors.New("Kaname OAuth client secret file must contain one nonempty value")
+		clear(secret)
+		return portalOAuthClient{}, errors.New("Kaname OAuth client secret file must contain one nonempty value")
 	}
+	return portalOAuthClient{id: clientID, secret: value}, nil
+}
+
+func (c PortalKaname) openClient(redirectURI string, client portalOAuthClient) (*cliportal.Kaname, error) {
 	roots, err := LoadRoots(c.OAuthCAFile)
 	if err != nil {
 		return nil, err
@@ -144,16 +140,16 @@ func (c PortalKaname) open(redirectURI string) (*cliportal.Kaname, error) {
 	}
 	admission := access.KanameConfig{
 		IntrospectionURL: c.IntrospectionURL, IAMAddress: c.IAMAddress, Issuer: c.Issuer, Audience: c.Audience,
-		PortalClientID: clientID, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
+		PortalClientID: client.id, Timeout: c.Timeout.Value(), TLSConfig: inspectionTLS,
 	}
 	if err := c.SessionRevocation.configure(&admission); err != nil {
 		return nil, err
 	}
 	return cliportal.NewKaname(cliportal.KanameConfig{
-		Origin: c.Origin, RedirectURI: redirectURI, ClientID: clientID, ClientSecret: string(value),
+		Origin: c.Origin, RedirectURI: redirectURI, ClientID: client.id, ClientSecret: string(client.secret),
 		TLSConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}, Timeout: c.Timeout.Value(),
 		TokenProfile: ioricred.Config{
-			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: clientID, Keys: c.Keys,
+			Issuer: c.Issuer, Audience: c.Audience, PortalClientID: client.id, Keys: c.Keys,
 			ReadKeyPEM: func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
 		},
 		LiveAdmission: admission, UseIssuerJWKS: c.UseIssuerJWKS,
