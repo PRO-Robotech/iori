@@ -65,6 +65,24 @@ func openClient(cfg Config, access controllertransport.Access) (*Client, error) 
 	}, nil
 }
 
+// ListAssignedProjects reads one page of Projects assigned to the current
+// authenticated controller in its Account.
+func (c *CoordinatorClient) ListAssignedProjects(ctx context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+	ctx, cancel := c.callContext(ctx)
+	defer cancel()
+	page, err := c.targets.ListAssignedProjects(ctx, request)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, controllertransport.RedactStatus(err, "private ListAssignedProjects failed")
+	}
+	if page == nil {
+		return nil, status.Error(codes.DataLoss, "private ListAssignedProjects returned no page")
+	}
+	return page, nil
+}
+
 // ListTargets reads one page of the installed controller's current assignments.
 func (c *CoordinatorClient) ListTargets(ctx context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
 	projectID := request.GetProjectId()

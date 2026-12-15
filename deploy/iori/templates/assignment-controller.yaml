@@ -26,6 +26,7 @@
 {{- $enrolled := get $iori "enrolledCredential" | default dict -}}
 {{- $environments := $config.environments | default list -}}
 {{- $projects := $config.projectTemplates | default list -}}
+{{- $hasAccountTemplate := hasKey $config "accountTemplate" -}}
 {{- $coldStart := false -}}
 {{- if hasKey $config "coldStart" -}}
   {{- if not (kindIs "bool" $config.coldStart) -}}
@@ -42,11 +43,20 @@
 {{- end }}
 {{- if $coldStart -}}
   {{- $proofs := $config.proofs | default dict -}}
-  {{- if or $environments $projects $config.stateDirectory (not (kindIs "map" $proofs)) $proofs.audience $proofs.keys -}}
+  {{- if or $environments $projects $hasAccountTemplate $config.stateDirectory (not (kindIs "map" $proofs)) $proofs.audience $proofs.keys -}}
     {{- fail "assignmentController cold start requires empty target enrollments, no owner proofs and no effect journal" -}}
   {{- end -}}
-{{- else if not (and (eq $config.stateDirectory (printf "%s/journal" $state)) (or $environments $projects)) -}}
-  {{- fail "assignmentController requires a protected journal and exact target enrollments unless coldStart is true" -}}
+{{- else -}}
+  {{- if $hasAccountTemplate -}}
+    {{- $account := get $config "accountTemplate" -}}
+    {{- if not (and (kindIs "map" $account) (eq (len $account) 1) (kindIs "slice" (get $account "owners"))
+                     (get $account "owners") (not $environments) (not $projects)) -}}
+      {{- fail "assignmentController accountTemplate requires pinned owners without exact target enrollments" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (and (eq $config.stateDirectory (printf "%s/journal" $state)) (or $environments $projects $hasAccountTemplate)) -}}
+    {{- fail "assignmentController requires a protected journal and exact target enrollments or accountTemplate unless coldStart is true" -}}
+  {{- end -}}
 {{- end }}
 {{- $enrollment := $profile.enrollmentRelease | default "" -}}
 {{- $installationReadiness := or $enrollment $coldStart -}}

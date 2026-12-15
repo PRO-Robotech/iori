@@ -143,6 +143,7 @@ class ControllerColdStartTests(unittest.TestCase):
             ("coldStart", None, "coldStart must be a boolean"),
             ("environments", [{}], "cold start requires empty target enrollments"),
             ("projectTemplates", [{}], "cold start requires empty target enrollments"),
+            ("accountTemplate", {"owners": [{}]}, "cold start requires empty target enrollments"),
             ("proofs", {"keys": [{}]}, "cold start requires empty target enrollments"),
             ("stateDirectory", "/var/lib/iori-controller/journal", "cold start requires empty target enrollments"),
         ):
@@ -167,6 +168,28 @@ class ControllerColdStartTests(unittest.TestCase):
         self.assertNotIn("--install-readiness-file", controller["args"])
         self.assertIn(f"{OPS}/targets.ready", controller["readinessProbe"]["exec"]["command"])
         self.assertIn("state", [mount["name"] for mount in controller["volumeMounts"]])
+
+    def test_account_profile_discovers_without_exact_target_enrollments(self):
+        account = {"owners": [{"kind": "workloads", "targetId": "workloads-a", "workloadComponentId": "api"}]}
+        config = {
+            **CONFIG, "coldStart": False, "stateDirectory": "/var/lib/iori-controller/journal",
+            "accountTemplate": account,
+        }
+        rendered = self.render(config)
+        self.assertIn("PersistentVolumeClaim", rendered)
+        pod = rendered["Deployment"]["spec"]["template"]["spec"]
+        self.assertEqual([container["name"] for container in pod["initContainers"]], ["prepare-state"])
+        self.assertIn(f"{OPS}/targets.ready", pod["containers"][0]["readinessProbe"]["exec"]["command"])
+
+        for changed in (
+            {"accountTemplate": {"owners": []}},
+            {"accountTemplate": {**account, "accountId": "other-account"}},
+            {"environments": [{}]},
+            {"projectTemplates": [{}]},
+        ):
+            with self.subTest(changed=changed):
+                self.render({**config, **changed}, error="accountTemplate requires pinned owners without exact target enrollments")
+        self.render({**config, "stateDirectory": ""}, error="requires a protected journal")
 
 
 if __name__ == "__main__":

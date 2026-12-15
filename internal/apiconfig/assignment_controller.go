@@ -36,6 +36,7 @@ type assignmentControllerConfig struct {
 	Proofs           AssignmentProof                       `json:"proofs"`
 	Environments     []assignmentControllerEnvironment     `json:"environments"`
 	ProjectTemplates []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
+	AccountTemplate  *assignmentControllerAccountTemplate  `json:"accountTemplate,omitempty"`
 }
 
 type assignmentControllerIori struct {
@@ -58,6 +59,10 @@ type assignmentControllerProjectTemplate struct {
 	AccountID string                      `json:"accountId"`
 	ProjectID string                      `json:"projectId"`
 	Owners    []assignmentControllerOwner `json:"owners"`
+}
+
+type assignmentControllerAccountTemplate struct {
+	Owners []assignmentControllerOwner `json:"owners"`
 }
 
 type assignmentControllerOrdinaryStatus struct {
@@ -149,6 +154,16 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 		return nil, 0, nil, errors.New("controller installation readiness requires a native enrolled credential")
 	}
 	exact := len(cfg.Environments)
+	if template := cfg.AccountTemplate; template != nil {
+		if exact != 0 || len(cfg.ProjectTemplates) != 0 || len(template.Owners) == 0 ||
+			cfg.Iori.EnrolledCredential == nil || cfg.Iori.BearerFile != "" {
+			return nil, 0, nil, errors.New("assignment controller Account template requires pinned owners and native enrollment without exact target enrollments")
+		}
+		cfg.Environments = []assignmentControllerEnvironment{{
+			Address: fenceproof.Address{AccountID: cfg.Iori.AccountID},
+			Owners:  template.Owners,
+		}}
+	}
 	for _, project := range cfg.ProjectTemplates {
 		if project.AccountID != cfg.Iori.AccountID {
 			return nil, 0, nil, errors.New("controller Project template must use the enrolled controller account")
@@ -183,7 +198,7 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 		RootCAs: trust.RootCAs, ClientCertificate: trust.ClientCertificate, Timeout: budget,
 		Credential: credential, ControllerID: cfg.Iori.ControllerID,
 		AccountID: cfg.Iori.AccountID, PrivateAudience: cfg.Iori.PrivateAudience}
-	reader, err := controllerclient.OpenReader(transport)
+	reader, err := controllerclient.OpenAccountReader(transport)
 	if err != nil {
 		_ = journal.Close()
 		closeCredential()
@@ -215,7 +230,12 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 			enrollments[i].RecoverWorkloads = journal.RecoverOrdinaryWorkloads
 		}
 	}
-	controller, err := assignmentcontroller.New(reader, reporter, journal, verifier, enrollments[:exact], enrollments[exact:]...)
+	var controller *assignmentcontroller.Controller
+	if cfg.AccountTemplate != nil {
+		controller, err = assignmentcontroller.NewForAccount(reader, reporter, journal, verifier, enrollments[0])
+	} else {
+		controller, err = assignmentcontroller.New(reader, reporter, journal, verifier, enrollments[:exact], enrollments[exact:]...)
+	}
 	if err != nil {
 		closeAll()
 		return nil, 0, nil, err
@@ -238,8 +258,8 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 }
 
 func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (AssignmentControllerPoll, time.Duration, func(), error) {
-	if len(cfg.Environments) != 0 || len(cfg.ProjectTemplates) != 0 || len(cfg.Proofs.Keys) != 0 ||
-		cfg.Proofs.Audience != "" || cfg.StateDirectory != "" {
+	if len(cfg.Environments) != 0 || len(cfg.ProjectTemplates) != 0 || cfg.AccountTemplate != nil ||
+		len(cfg.Proofs.Keys) != 0 || cfg.Proofs.Audience != "" || cfg.StateDirectory != "" {
 		return nil, 0, nil, errors.New("assignment controller cold start requires empty target enrollments, no owner proofs and no effect journal")
 	}
 	if !installationProbe || cfg.Iori.EnrolledCredential == nil || cfg.Iori.BearerFile != "" {

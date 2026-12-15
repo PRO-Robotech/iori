@@ -28,6 +28,12 @@ type Reader interface {
 	Close() error
 }
 
+// AccountReader also discovers Projects with assignments to the enrolled actor.
+type AccountReader interface {
+	Reader
+	ListAssignedProjects(context.Context, *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error)
+}
+
 // Reporter submits the controller's own signed evidence. Preserve the request
 // and idempotency key together before sending and use them to retry.
 type Reporter interface {
@@ -36,8 +42,13 @@ type Reporter interface {
 	Close() error
 }
 
-// OpenReader opens a connection limited to ListTargets and GetTarget.
+// OpenReader returns the reader for controllers with configured Projects.
 func OpenReader(cfg Config) (Reader, error) {
+	return OpenAccountReader(cfg)
+}
+
+// OpenAccountReader opens a read connection with assigned Project discovery.
+func OpenAccountReader(cfg Config) (AccountReader, error) {
 	client, err := controllertarget.OpenCoordinator(controllertransport.Config(cfg))
 	if err != nil {
 		return nil, err

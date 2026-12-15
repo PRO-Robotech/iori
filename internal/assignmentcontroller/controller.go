@@ -59,6 +59,12 @@ type Reader interface {
 	GetTarget(context.Context, string) (*ioriv1.ControllerTarget, error)
 }
 
+// AccountReader discovers the actor's assigned Projects before listing their targets.
+type AccountReader interface {
+	Reader
+	ListAssignedProjects(context.Context, *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error)
+}
+
 type Reporter interface {
 	ReportAssignmentBarrier(context.Context, *ioriv1.ReportAssignmentBarrierRequest, string) (*operation.Operation, error)
 }
@@ -83,12 +89,25 @@ type Controller struct {
 	verifier    *fenceproof.Verifier
 	enrollments []Enrollment
 	projects    []Enrollment
+	account     *accountDiscovery
 	now         func() time.Time
 }
 
 // New installs exact Environment enrollments and optional Project templates.
 // Templates supply the owner capabilities; assigned targets supply only addresses.
 func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproof.Verifier, enrollments []Enrollment, projects ...Enrollment) (*Controller, error) {
+	return newController(reader, reporter, journal, verifier, enrollments, projects, nil)
+}
+
+// NewForAccount discovers assigned Projects for the enrolled controller's
+// Account. The installed template still supplies every owner capability.
+func NewForAccount(reader AccountReader, reporter Reporter, journal *Journal, verifier *fenceproof.Verifier, template Enrollment) (*Controller, error) {
+	return newController(reader, reporter, journal, verifier, nil, []Enrollment{template}, reader)
+}
+
+func newController(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproof.Verifier,
+	enrollments, projects []Enrollment, accountReader AccountReader,
+) (*Controller, error) {
 	if reader == nil || reporter == nil || journal == nil || verifier == nil || len(enrollments)+len(projects) == 0 {
 		return nil, errors.New("assignment controller requires enrolled owners, protected state and distinct Iori clients")
 	}
@@ -97,14 +116,18 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 	seenProjects := make(map[fenceproof.Address]bool, len(projects))
 	for i, enrollment := range slices.Concat(enrollments, projects) {
 		address := enrollment.Address
-		if !jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) || !digestPattern.MatchString(enrollment.Binding) {
+		projectValid := jwsv1.ValidID(address.ProjectID)
+		if accountReader != nil {
+			projectValid = address.ProjectID == ""
+		}
+		if !jwsv1.ValidID(address.AccountID) || !projectValid || !digestPattern.MatchString(enrollment.Binding) {
 			return nil, errors.New("invalid or duplicate assignment controller environment enrollment")
 		}
-		projectTemplate := i >= len(enrollments)
-		if projectTemplate {
+		template := i >= len(enrollments)
+		if template {
 			if address.ApplicationID != "" || address.EnvironmentID != "" || seenProjects[address] ||
 				enrollment.RoutedBootstrap != nil || enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) != 0 {
-				return nil, errors.New("invalid or duplicate assignment controller Project template")
+				return nil, errors.New("invalid or duplicate assignment controller target template")
 			}
 			seenProjects[address] = true
 		} else {
@@ -125,8 +148,8 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 				!jwsv1.ValidID(owner.InstallationID) || !jwsv1.ValidID(owner.ControllerID) {
 				return nil, errors.New("assignment controller owner requires a protected transport with an exact scope")
 			}
-			if projectTemplate && owner.JobComponentID != "" {
-				return nil, errors.New("assignment controller Project template cannot enroll Jobs")
+			if template && owner.JobComponentID != "" {
+				return nil, errors.New("assignment controller target template cannot enroll Jobs")
 			}
 			component := owner.OrdinaryWorkloadComponentID
 			if component != "" {
@@ -163,13 +186,18 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 		if _, err := installedJobOwners(enrollment); err != nil {
 			return nil, err
 		}
-		if projectTemplate && len(components) == 0 {
-			return nil, errors.New("assignment controller Project template requires an enrolled ordinary workload")
+		if template && len(components) == 0 {
+			return nil, errors.New("assignment controller target template requires an enrolled ordinary workload")
 		}
 		config = append(config, enrollment)
 	}
-	return &Controller{reader: reader, reporter: reporter, journal: journal, verifier: verifier,
-		enrollments: config[:len(enrollments)], projects: config[len(enrollments):], now: time.Now}, nil
+	c := &Controller{reader: reader, reporter: reporter, journal: journal, verifier: verifier, now: time.Now}
+	if accountReader != nil {
+		c.account = &accountDiscovery{reader: accountReader, template: config[0]}
+	} else {
+		c.enrollments, c.projects = config[:len(enrollments)], config[len(enrollments):]
+	}
+	return c, nil
 }
 
 func targets(enrollment Enrollment) []store.FenceTarget {
@@ -180,8 +208,8 @@ func targets(enrollment Enrollment) []store.FenceTarget {
 	return result
 }
 
-// Poll lists only enrolled projects. The list is a discovery hint, and all
-// authority to act comes from a subsequent exact GetTarget and the owners.
+// Poll lists enrolled or assigned Projects according to the installed profile.
+// Listings are discovery hints. Effects require an exact GetTarget and owner checks.
 func (c *Controller) Poll(ctx context.Context, emit func(Event)) {
 	c.visitTargets(ctx, func(enrollment Enrollment) {
 		c.reconcileTarget(ctx, enrollment, emit)
@@ -189,7 +217,7 @@ func (c *Controller) Poll(ctx context.Context, emit func(Event)) {
 }
 
 // PollWithDiscovery observes the first listing failure or the completion of
-// all enrolled projects' page walks. Reconciliation does not affect this result.
+// all eligible Projects' page walks. Reconciliation does not affect this result.
 func (c *Controller) PollWithDiscovery(ctx context.Context, emit func(Event), observe func(error)) {
 	var discovered []Enrollment
 	failed := false
@@ -220,11 +248,16 @@ func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment,
 	}
 }
 
+type projectTargets struct {
+	explicit map[string]Enrollment
+	template *Enrollment
+}
+
 func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), onError func(Event)) {
 	type project struct{ accountID, projectID string }
-	type projectTargets struct {
-		explicit map[string]Enrollment
-		template *Enrollment
+	if c.account != nil {
+		c.visitAssignedProjects(ctx, visit, onError)
+		return
 	}
 	groups := make(map[project]*projectTargets)
 	for index := range c.projects {
@@ -243,52 +276,58 @@ func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), o
 		groups[key].explicit[a.EnvironmentID] = enrollment
 	}
 	for key, enrolled := range groups {
-		var token *string
-		seen := make(map[string]bool)
-		seenTokens := make(map[string]bool)
-		for ctx.Err() == nil {
-			page, err := c.reader.ListTargets(ctx, &ioriv1.ListTargetsRequest{ProjectId: key.projectID, PageToken: token})
-			if err == nil {
-				err = ctx.Err()
-			}
-			if err != nil || page == nil {
-				if err == nil {
-					err = errTargetChanged
-				}
-				onError(Event{Address: fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, Err: err})
-				break
-			}
-			for _, candidate := range page.GetTargets() {
-				address := environmentAddress(candidate.GetAddress())
-				if address.AccountID != key.accountID || address.ProjectID != key.projectID ||
-					seen[address.EnvironmentID] || ctx.Err() != nil {
-					continue
-				}
-				enrollment, exact := enrolled.explicit[address.EnvironmentID]
-				if exact {
-					if address != enrollment.Address {
-						continue
-					}
-				} else if enrolled.template != nil && jwsv1.ValidApplicationID(address.ApplicationID) &&
-					jwsv1.ValidEnvironmentID(address.EnvironmentID) {
-					enrollment = bindProjectTemplate(*enrolled.template, address)
-				} else {
-					continue
-				}
-				seen[address.EnvironmentID] = true
-				visit(enrollment)
-			}
-			next := page.GetNextPageToken()
-			if next == "" {
-				break
-			}
-			if seenTokens[next] || len(seenTokens) >= store.MaxControllerTargets {
-				onError(Event{Address: fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, Err: errTargetChanged})
-				break
-			}
-			seenTokens[next] = true
-			token = &next
+		c.visitProjectTargets(ctx, fenceproof.Address{AccountID: key.accountID, ProjectID: key.projectID}, *enrolled, visit, onError)
+	}
+}
+
+func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.Address, enrolled projectTargets,
+	visit func(Enrollment), onError func(Event),
+) {
+	var token *string
+	seen := make(map[string]bool)
+	seenTokens := make(map[string]bool)
+	for ctx.Err() == nil {
+		page, err := c.reader.ListTargets(ctx, &ioriv1.ListTargetsRequest{ProjectId: scope.ProjectID, PageToken: token})
+		if err == nil {
+			err = ctx.Err()
 		}
+		if err != nil || page == nil {
+			if err == nil {
+				err = errTargetChanged
+			}
+			onError(Event{Address: scope, Err: err})
+			break
+		}
+		for _, candidate := range page.GetTargets() {
+			address := environmentAddress(candidate.GetAddress())
+			if address.AccountID != scope.AccountID || address.ProjectID != scope.ProjectID ||
+				seen[address.EnvironmentID] || ctx.Err() != nil {
+				continue
+			}
+			enrollment, exact := enrolled.explicit[address.EnvironmentID]
+			if exact {
+				if address != enrollment.Address {
+					continue
+				}
+			} else if enrolled.template != nil && jwsv1.ValidApplicationID(address.ApplicationID) &&
+				jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+				enrollment = bindProjectTemplate(*enrolled.template, address)
+			} else {
+				continue
+			}
+			seen[address.EnvironmentID] = true
+			visit(enrollment)
+		}
+		next := page.GetNextPageToken()
+		if next == "" {
+			break
+		}
+		if seenTokens[next] || len(seenTokens) >= store.MaxControllerTargets {
+			onError(Event{Address: scope, Err: errTargetChanged})
+			break
+		}
+		seenTokens[next] = true
+		token = &next
 	}
 }
 

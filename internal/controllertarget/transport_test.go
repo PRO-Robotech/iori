@@ -165,6 +165,48 @@ func TestPublicReaderListsOnlyWithItsCoordinatorCredential(t *testing.T) {
 	}
 }
 
+func TestAssignedProjectDiscoveryUsesOnlyItsCoordinatorCredential(t *testing.T) {
+	fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
+	request := &ioriv1.ListAssignedProjectsRequest{PageSize: proto.Int32(3), PageToken: proto.String("opaque-page")}
+	expected := &ioriv1.ListAssignedProjectsResponse{NextPageToken: proto.String("opaque-next")}
+	fixture.reply.Store(&testReply{projects: expected})
+	reader, err := controllerclient.OpenAccountReader(controllerclient.Config(fixture.config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reader.Close() })
+	ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("authorization", "Bearer other", "idempotency-key", "other-key"))
+	page, err := reader.ListAssignedProjects(ctx, request)
+	if err != nil || !proto.Equal(page, expected) || len(fixture.requests) != 1 {
+		t.Fatalf("coordinator did not receive the requested project page: %v", err)
+	}
+	sent := <-fixture.requests
+	if sent.method != ioriv1.InternalControllerService_ListAssignedProjects_FullMethodName ||
+		!proto.Equal(sent.request, request) || len(sent.auth) != 1 ||
+		sent.auth[0] != "Bearer "+testJWT(t, testClaims(audience), "default") ||
+		sent.otherMetadata || sent.clientURI != controllerURI {
+		t.Fatal("ListAssignedProjects did not use only the original controller credential and mTLS identity")
+	}
+
+	for _, access := range []controllertransport.Access{controllertransport.ReadTarget, controllertransport.WriteReports} {
+		var deniedReads atomic.Int32
+		cfg := fixture.config
+		cfg.Credential = func(ctx context.Context) (string, error) {
+			deniedReads.Add(1)
+			return fixture.config.Credential(ctx)
+		}
+		conn, err := controllertransport.Open(cfg, access)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		_, err = ioriv1.NewInternalControllerServiceClient(conn).ListAssignedProjects(ctx, request)
+		if status.Code(err) != codes.Unauthenticated || deniedReads.Load() != 0 || len(fixture.requests) != 0 {
+			t.Fatalf("transport profile %v allowed project discovery: %v", access, err)
+		}
+	}
+}
+
 func TestPublicReaderRetainsTypedRetryInstructions(t *testing.T) {
 	fixture := newTransportFixture(t, tls.RequireAndVerifyClientCert)
 	retry := &errdetails.RetryInfo{RetryDelay: durationpb.New(time.Second)}
@@ -405,15 +447,21 @@ type requestRecord struct {
 }
 
 type testReply struct {
-	target *ioriv1.ControllerTarget
-	list   *ioriv1.ListTargetsResponse
-	err    error
-	wait   bool
+	target   *ioriv1.ControllerTarget
+	list     *ioriv1.ListTargetsResponse
+	projects *ioriv1.ListAssignedProjectsResponse
+	err      error
+	wait     bool
 }
 
 func (f *transportFixture) ListTargets(_ context.Context, _ *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
 	reply := f.reply.Load()
 	return reply.list, reply.err
+}
+
+func (f *transportFixture) ListAssignedProjects(_ context.Context, _ *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+	reply := f.reply.Load()
+	return reply.projects, reply.err
 }
 
 type transportFixture struct {
