@@ -117,7 +117,7 @@ def verify_backend_network_policies(objects, query_proxy=False):
         }], kind
 
 
-def test_vector(vector, conf, edge, temp):
+def test_vector(vector, conf, edge, temp, envoy_namespace):
     route = next(obj for obj in edge if obj["kind"] == "HTTPRoute" and obj["metadata"]["name"] == "landing")
     record = {
         "schema": "iori.gateway.access.v1",
@@ -137,7 +137,7 @@ def test_vector(vector, conf, edge, temp):
         "request_id": "private-probe",
     }
     metadata = {
-        "pod_namespace": "envoy-gateway-system",
+        "pod_namespace": envoy_namespace,
         "container_name": "envoy",
         "pod_uid": "0e8c8d3b-5a8f-456b-8844-70c11ee31aac",
         "pod_labels": {
@@ -481,7 +481,13 @@ def main():
         config_path = temp / "vector.yaml"
         config_path.write_text(vector_text)
         print(run(str(args.vector), "validate", "--no-environment", "--deny-warnings", str(config_path)), end="")
-        test_vector(args.vector, vector_config, edge, temp)
+        test_vector(args.vector, vector_config, edge, temp, "envoy-gateway-system")
+        kind_objects = documents(render(*profile_args, "-f", str(VALUES), "--set", "envoyNamespace=prt-envoy"))
+        kind_config = yaml.safe_load(next(obj["data"]["vector.yaml"] for obj in kind_objects if obj["kind"] == "ConfigMap"))
+        kind_source = kind_config["sources"]["envoy_stdout"]
+        assert kind_source["extra_field_selector"] == "metadata.namespace=prt-envoy"
+        assert kind_source["include_paths_glob_patterns"] == ["/var/log/pods/prt-envoy_*/envoy/*.log*"]
+        test_vector(args.vector, kind_config, edge, temp, "prt-envoy")
         verify_workload_bindings(profile_args, args.vector, temp)
 
 

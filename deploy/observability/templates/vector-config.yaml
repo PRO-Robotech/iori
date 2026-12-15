@@ -20,9 +20,9 @@ data:
       {{- if $edge }}
       envoy_stdout:
         type: kubernetes_logs
-        extra_field_selector: metadata.namespace=envoy-gateway-system
+        extra_field_selector: {{ printf "metadata.namespace=%s" .Values.envoyNamespace | quote }}
         extra_label_selector: app.kubernetes.io/name=envoy,app.kubernetes.io/component=proxy,app.kubernetes.io/managed-by=envoy-gateway
-        include_paths_glob_patterns: ["/var/log/pods/envoy-gateway-system_*/envoy/*.log*"]
+        include_paths_glob_patterns: [{{ printf "/var/log/pods/%s_*/envoy/*.log*" .Values.envoyNamespace | quote }}]
         insert_namespace_fields: false
         pod_annotation_fields:
           pod_annotations: ""
@@ -51,6 +51,7 @@ data:
         drop_on_abort: true
         drop_on_error: true
         source: |
+          envoy_namespace = {{ .Values.envoyNamespace | toJson }}
           bindings = {{ $enrollment.bindings | toJson }}
           {{- .Files.Get "config/edge.vrl" | nindent 10 }}
       {{- end }}

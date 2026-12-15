@@ -1,4 +1,4 @@
-if .kubernetes.pod_namespace != "envoy-gateway-system" ||
+if .kubernetes.pod_namespace != envoy_namespace ||
     .kubernetes.container_name != "envoy" || .stream != "stdout" ||
     .kubernetes.pod_labels."app.kubernetes.io/managed-by" != "envoy-gateway" {
   abort

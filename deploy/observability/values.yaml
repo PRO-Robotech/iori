@@ -1,4 +1,5 @@
 clusterId: ""
+envoyNamespace: envoy-gateway-system
 edgeWriterUsernames: []
 routeBindings: []
 workloadBindings: []
