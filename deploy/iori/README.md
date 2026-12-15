@@ -186,6 +186,17 @@ Job запускает режим `iori-adapter openbao-binding-enrollment --con
 
 `drain` закрывает выдачу для поколения и возвращает время окончания последнего подтверждения. После подтверждённой WAL остановки установочный процесс перед завершением `retire` выдерживает полное окно действия подписанных подтверждений по монотонным часам. Успешный `retire` разрешает удаление нативной привязки. Для нового поколения используйте новые имена роли и ACL.
 
+## Прокси провайдеров
+
+Релиз `iori-proxy` объединяет проверку образов Zot и чтение метаданных маршрута Kubernetes. Передайте существующий профиль `registryOwner` и, при необходимости, точные привязки `routeReference`. При двух включённых профилях их `image` и `sourceRevision` совпадают. Внутренние Services `iori-registry-owner:443` и `iori-route-reference:443` используют разные mTLS-слушатели и собственные материалы доверия.
+
+```bash
+helm install iori-proxy deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
+  -f "$IORI_PROXY_VALUES" --set proxy.enabled=true,postgresql.enabled=false,walAdmission.enabled=false
+```
+
+После установки сверяйте оба Service с `Deployment/iori-proxy`. Для чтения маршрута рабочий ServiceAccount получает `get` на закреплённые имена и UID ресурсов через настройки профиля. Остальные режимы прокси подключаются по мере установки их материалов и политик. [Проверка шаблона](tests/proxy.py)
+
 ## Админский Pod
 
 Включите `admin.enabled=true` в Helm-релизе API в `prt-iori`. Укажите `admin.image` по digest компонента `iori-admin`, его `admin.sourceRevision` и точную Kubernetes-группу операторов в `admin.operatorGroup`. В `api.materialFiles.config.json` передайте штатный TLS-профиль `maintenance` с адресом `127.0.0.1:10443`, сертификатом с SAN `iori-api-maintenance.prt-iori.svc.cluster.local` и привязками операторов к их субъектам и OAuth-клиентам Kaname. Чарт открывает внутренний Service на `10443` и допускает к нему Pod `iori-admin-0`. RBAC группы ограничивает `pods/exec` этим именем.
