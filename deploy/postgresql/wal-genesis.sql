@@ -40,7 +40,11 @@ CREATE TABLE iori_wal_genesis.intake (
     system_identifier text NOT NULL,
     database_oid bigint NOT NULL,
     timeline text NOT NULL CHECK (timeline = '00000001'),
-    spent boolean NOT NULL DEFAULT false
+    spent boolean NOT NULL DEFAULT false,
+    consume_receipt text,
+    CHECK ((NOT spent AND consume_receipt IS NULL) OR
+           (spent AND consume_receipt IS NOT NULL AND consume_receipt ~ '^[0-9a-f]{64}$'
+            AND consume_receipt <> pg_catalog.repeat('0', 64)))
 );
 
 INSERT INTO iori_wal_genesis.intake (admission_uid, installation_id, nonce, system_identifier, database_oid, timeline)
@@ -77,7 +81,7 @@ $roles$;
 CREATE FUNCTION iori_wal_genesis.read_intake()
 RETURNS TABLE (
     admission_uid text, installation_id text, nonce text, system_identifier text, database_oid bigint,
-    timeline text, intake_state text, server_address text, recovery boolean, insert_lsn text, flush_lsn text
+    timeline text, intake_state text, consume_receipt text, server_address text, recovery boolean, insert_lsn text, flush_lsn text
 )
 LANGUAGE sql STABLE SECURITY DEFINER
 SET search_path = pg_catalog, pg_temp
@@ -95,7 +99,8 @@ AS $read$
     )
     SELECT saved.admission_uid, saved.installation_id, saved.nonce, saved.system_identifier, saved.database_oid,
            saved.timeline, CASE WHEN saved.spent THEN 'spent' ELSE 'unspent' END,
-           wal.server_address, wal.recovery, COALESCE(wal.insert_lsn::text, ''), COALESCE(wal.flush_lsn::text, '')
+           COALESCE(saved.consume_receipt, ''), wal.server_address, wal.recovery,
+           COALESCE(wal.insert_lsn::text, ''), COALESCE(wal.flush_lsn::text, '')
     FROM iori_wal_genesis.intake AS saved
     CROSS JOIN wal
     WHERE saved.system_identifier = wal.system_identifier AND saved.database_oid = wal.database_oid
@@ -111,7 +116,7 @@ CREATE FUNCTION iori_wal_genesis.consume(
     want_node_name text, want_server_address text, want_synchronous_standby_names text,
     want_channel text, want_application_name text, want_client_address text,
     want_replication_role text, want_client_dn text, want_issuer_dn text, want_client_serial text,
-    want_sender_pid integer, want_sender_start timestamptz
+    want_sender_pid integer, want_sender_start timestamptz, want_receipt text
 )
 RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER
@@ -119,13 +124,15 @@ SET search_path = pg_catalog, pg_temp
 AS $consume$
 BEGIN
     IF session_user <> 'iori_wal_genesis_consumer' OR NOT iori_wal_genesis.dedicated_login(session_user)
-       OR pg_catalog.current_setting('synchronous_commit') <> 'remote_apply' OR pg_catalog.pg_is_in_recovery() THEN
+       OR pg_catalog.current_setting('synchronous_commit') <> 'remote_apply' OR pg_catalog.pg_is_in_recovery()
+       OR want_receipt IS NULL OR want_receipt !~ '^[0-9a-f]{64}$' OR want_receipt = pg_catalog.repeat('0', 64) THEN
         RETURN false;
     END IF;
 
     UPDATE iori_wal_genesis.intake AS saved
-       SET spent = true
-     WHERE NOT saved.spent AND saved.admission_uid = want_admission_uid AND saved.installation_id = want_installation_id
+       SET spent = true, consume_receipt = want_receipt
+     WHERE NOT saved.spent AND saved.consume_receipt IS NULL
+       AND saved.admission_uid = want_admission_uid AND saved.installation_id = want_installation_id
        AND saved.nonce = want_nonce AND saved.system_identifier = want_system_identifier AND saved.database_oid = want_database_oid
        AND saved.timeline = want_timeline
        AND saved.database_oid = (SELECT db.oid::bigint FROM pg_catalog.pg_database AS db WHERE db.datname = pg_catalog.current_database())
@@ -148,14 +155,14 @@ REVOKE ALL ON TABLE iori_wal_genesis.intake FROM PUBLIC, iori_wal_observer, iori
 REVOKE ALL ON FUNCTION iori_wal_genesis.dedicated_login(name) FROM PUBLIC;
 REVOKE ALL ON FUNCTION iori_wal_genesis.read_intake() FROM PUBLIC;
 REVOKE ALL ON FUNCTION iori_wal_genesis.consume(
-    text, text, text, text, bigint, text, text, text, text, text, text, text, text, text, text, text, integer, timestamptz
+    text, text, text, text, bigint, text, text, text, text, text, text, text, text, text, text, text, integer, timestamptz, text
 ) FROM PUBLIC;
 
 GRANT CONNECT ON DATABASE iori TO iori_wal_genesis_consumer;
 GRANT USAGE ON SCHEMA iori_wal_genesis TO iori_wal_observer, iori_wal_genesis_consumer;
 GRANT EXECUTE ON FUNCTION iori_wal_genesis.read_intake() TO iori_wal_observer, iori_wal_genesis_consumer;
 GRANT EXECUTE ON FUNCTION iori_wal_genesis.consume(
-    text, text, text, text, bigint, text, text, text, text, text, text, text, text, text, text, text, integer, timestamptz
+    text, text, text, text, bigint, text, text, text, text, text, text, text, text, text, text, text, integer, timestamptz, text
 ) TO iori_wal_genesis_consumer;
 
 DO $acl$
@@ -164,7 +171,7 @@ BEGIN
        OR pg_catalog.has_table_privilege('iori_migrate', 'iori_wal_genesis.intake', 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, TRIGGER')
        OR pg_catalog.has_function_privilege('iori_migrate', 'iori_wal_genesis.read_intake()', 'EXECUTE')
        OR pg_catalog.has_function_privilege('iori_migrate',
-           'iori_wal_genesis.consume(text,text,text,text,bigint,text,text,text,text,text,text,text,text,text,text,text,integer,timestamptz)',
+           'iori_wal_genesis.consume(text,text,text,text,bigint,text,text,text,text,text,text,text,text,text,text,text,integer,timestamptz,text)',
            'EXECUTE') THEN
         RAISE EXCEPTION 'WAL genesis is accessible to the application database owner';
     END IF;

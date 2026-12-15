@@ -35,6 +35,8 @@ type LineageState struct {
 	StandbyMarker     Marker
 	PrimaryIntake     IntakeState
 	StandbyIntake     IntakeState
+	PrimaryReceipt    string
+	StandbyReceipt    string
 	BootstrapMethod   string
 	ImportOrRecovery  bool
 	SourcedStorage    bool
@@ -211,7 +213,8 @@ func (a Attestation) matchesLineage(state LineageState) bool {
 	return state.Topology == a.Topology && state.BootstrapMethod == "initdb" && !state.ImportOrRecovery && !state.SourcedStorage &&
 		state.PrimaryStorage == a.PrimaryStorage && state.StandbyStorage == a.StandbyStorage &&
 		state.PrimaryMarker == a.Marker && state.StandbyMarker == a.Marker && state.PrimaryIntake == IntakeUnspent &&
-		state.StandbyIntake == IntakeUnspent && state.WriterFenceSHA256 == a.IntakeReceipts.WriterFenceSHA256 &&
+		state.StandbyIntake == IntakeUnspent && state.PrimaryReceipt == "" && state.StandbyReceipt == "" &&
+		state.WriterFenceSHA256 == a.IntakeReceipts.WriterFenceSHA256 &&
 		state.Primary.NodeName == a.Topology.ClusterName && state.Primary.SystemIdentifier == a.Marker.SystemIdentifier &&
 		state.Primary.Timeline == a.Marker.Timeline && state.Primary.ServerAddress == a.Topology.Primary.PodIP.String() &&
 		!state.Primary.Recovery && state.Primary.FSYNC && state.Primary.FullPageWrites

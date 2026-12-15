@@ -6,6 +6,8 @@ package walgenesis
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -17,7 +19,7 @@ import (
 )
 
 const consumeIntakeSQL = `SELECT iori_wal_genesis.consume($1, $2, $3, $4, $5, $6, $7, $8, $9,
-	$10, $11, $12, $13, $14, $15, $16, $17, $18)`
+	$10, $11, $12, $13, $14, $15, $16, $17, $18, $19)`
 
 // ErrConsumptionUnconfirmed means the marker might have been spent without
 // sufficient evidence to publish an admission. A caller must not retry the
@@ -86,7 +88,7 @@ func Consume(ctx context.Context, config ConsumeConfig, proof Verified) (Consume
 			},
 			lineage: verification.Lineage, streams: observer, now: time.Now,
 		},
-		spend: func(ctx context.Context, sample walauthority.StreamObservation) (IntakeRead, error) {
+		spend: func(ctx context.Context, sample walauthority.StreamObservation, receipt string) (IntakeRead, error) {
 			peer := IntakePeer{
 				Database: config.Database, Topology: claim.Topology, Identity: claim.Topology.Primary.PeerIdentity,
 				CertificateSHA256: verification.Peers[claim.Topology.Primary.PeerIdentity].CertificateSHA256,
@@ -96,7 +98,7 @@ func Consume(ctx context.Context, config ConsumeConfig, proof Verified) (Consume
 				return IntakeRead{}, err
 			}
 			defer conn.db.Close(ctx)
-			return conn.spend(ctx, claim, sample)
+			return conn.spend(ctx, claim, sample, receipt)
 		},
 	}
 	return operations.consume(ctx, proof)
@@ -104,7 +106,7 @@ func Consume(ctx context.Context, config ConsumeConfig, proof Verified) (Consume
 
 type consumptionReaders struct {
 	liveReaders
-	spend func(context.Context, walauthority.StreamObservation) (IntakeRead, error)
+	spend func(context.Context, walauthority.StreamObservation, string) (IntakeRead, error)
 }
 
 func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consumed, error) {
@@ -125,12 +127,16 @@ func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consum
 	if err != nil {
 		return Consumed{}, fmt.Errorf("%w: physical peer before consume", ErrUnproven)
 	}
+	receipt, err := consumptionReceipt(claim, before)
+	if err != nil {
+		return Consumed{}, fmt.Errorf("%w: stable spend evidence", ErrUnproven)
+	}
 	current, err := r.closed(ctx)
 	if err != nil || current != closed || ctx.Err() != nil || !claim.validAt(r.now()) {
 		return Consumed{}, fmt.Errorf("%w: closed revision at consume", ErrUnproven)
 	}
-	spent, err := r.spend(ctx, before)
-	if err != nil || spent.State != IntakeSpent || spent.Marker != claim.Marker || spent.Recovery ||
+	spent, err := r.spend(ctx, before, receipt)
+	if err != nil || spent.State != IntakeSpent || spent.ConsumeReceipt != receipt || spent.Marker != claim.Marker || spent.Recovery ||
 		spent.ServerAddress != plan.Candidate.Primary.ServerAddress || walPosition(spent.FlushLSN) <= walPosition(before.FlushLSN) {
 		return Consumed{}, fmt.Errorf("%w: post-commit primary flush", ErrConsumptionUnconfirmed)
 	}
@@ -140,10 +146,12 @@ func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consum
 	}
 	after, err := r.lineage.ReadInitialLineage(ctx, claim.Topology)
 	state := after.State
-	if err != nil || state.PrimaryIntake != IntakeSpent || state.StandbyIntake != IntakeSpent || walPosition(after.InsertLSN) < walPosition(spent.FlushLSN) {
+	if err != nil || state.PrimaryIntake != IntakeSpent || state.StandbyIntake != IntakeSpent ||
+		state.PrimaryReceipt != receipt || state.StandbyReceipt != receipt || walPosition(after.InsertLSN) < walPosition(spent.FlushLSN) {
 		return Consumed{}, fmt.Errorf("%w: spent marker on both peers", ErrConsumptionUnconfirmed)
 	}
 	state.PrimaryIntake, state.StandbyIntake = IntakeUnspent, IntakeUnspent
+	state.PrimaryReceipt, state.StandbyReceipt = "", ""
 	if state != lineage.State {
 		return Consumed{}, fmt.Errorf("%w: lineage after consume", ErrConsumptionUnconfirmed)
 	}
@@ -152,6 +160,25 @@ func (r consumptionReaders) consume(ctx context.Context, proof Verified) (Consum
 		return Consumed{}, fmt.Errorf("%w: closed revision after consume", ErrConsumptionUnconfirmed)
 	}
 	return Consumed{verified: proof, boundary: spent.FlushLSN, confirmed: confirmed}, nil
+}
+
+// consumptionReceipt binds the one-time SQL transition to the stable attested
+// installation and sender. Deadline and WAL observations remain live checks.
+func consumptionReceipt(claim Attestation, sender walauthority.StreamObservation) (string, error) {
+	if sender.SenderPID <= 0 || sender.SenderStartedAt.IsZero() {
+		return "", ErrUnproven
+	}
+	claim.IssuedAt, claim.ExpiresAt, claim.MinimumFlushLSN = time.Time{}, time.Time{}, ""
+	encoded, err := json.Marshal(struct {
+		Attestation     Attestation `json:"attestation"`
+		SenderPID       int32       `json:"senderPid"`
+		SenderStartedAt time.Time   `json:"senderStartedAt"`
+	}{claim, sender.SenderPID, sender.SenderStartedAt.UTC()})
+	if err != nil {
+		return "", ErrUnproven
+	}
+	digest := sha256.Sum256(append([]byte("iori.wal.genesis-consumption.v1\x00"), encoded...))
+	return hex.EncodeToString(digest[:]), nil
 }
 
 func (r consumptionReaders) observe(ctx context.Context, proof Verified) (walauthority.StreamObservation, error) {
@@ -183,8 +210,8 @@ func (r consumptionReaders) waitForFlush(ctx context.Context, proof Verified, bo
 	}
 }
 
-func (p *intakeConnection) spend(ctx context.Context, claim Attestation, sample walauthority.StreamObservation) (IntakeRead, error) {
-	if p.standby || !p.validSession() || p.address != sample.Primary.ServerAddress {
+func (p *intakeConnection) spend(ctx context.Context, claim Attestation, sample walauthority.StreamObservation, receipt string) (IntakeRead, error) {
+	if p.standby || !p.validSession() || p.address != sample.Primary.ServerAddress || !hexProof(receipt) {
 		return IntakeRead{}, ErrUnproven
 	}
 	tx, err := p.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted, AccessMode: pgx.ReadWrite})
@@ -200,7 +227,7 @@ func (p *intakeConnection) spend(ctx context.Context, claim Attestation, sample 
 	err = tx.QueryRow(ctx, consumeIntakeSQL, m.AdmissionUID, m.InstallationID, m.Nonce, m.SystemIdentifier, int64(m.DatabaseOID), m.Timeline,
 		sample.Primary.NodeName, sample.Primary.ServerAddress, sample.Primary.SynchronousStandbyNames,
 		sample.Channel, sample.ApplicationName, claim.Topology.Standby.PodIP.String(), replication.Role, replication.SubjectDN,
-		replication.IssuerDN, replication.Serial, sample.SenderPID, sample.SenderStartedAt).Scan(&updated)
+		replication.IssuerDN, replication.Serial, sample.SenderPID, sample.SenderStartedAt, receipt).Scan(&updated)
 	if err != nil || !updated || !p.validSession() {
 		return IntakeRead{}, ErrUnproven
 	}

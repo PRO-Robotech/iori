@@ -426,7 +426,7 @@ func (r genesisLineageReader) ReadInitialLineage(ctx context.Context, topology w
 	})
 	if err != nil || primary.Marker != standby.Marker || primary.Marker.AdmissionUID != r.intake.AdmissionUID ||
 		primary.Marker.InstallationID != r.intake.InstallationID || primary.Marker.Nonce != r.intake.Nonce ||
-		primary.State != standby.State {
+		primary.State != standby.State || primary.ConsumeReceipt != standby.ConsumeReceipt {
 		return walgenesis.LineageRead{}, walgenesis.ErrUnproven
 	}
 	return walgenesis.LineageRead{
@@ -447,6 +447,7 @@ func (r genesisLineageReader) ReadInitialLineage(ctx context.Context, topology w
 			},
 			PrimaryMarker: primary.Marker, StandbyMarker: standby.Marker,
 			PrimaryIntake: primary.State, StandbyIntake: standby.State,
+			PrimaryReceipt: primary.ConsumeReceipt, StandbyReceipt: standby.ConsumeReceipt,
 			BootstrapMethod: "initdb", WriterFenceSHA256: current.FenceDigest,
 		},
 		InsertLSN: primary.InsertLSN,

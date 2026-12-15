@@ -52,11 +52,16 @@ func TestDurableGenesisConsumptionChecksSameSenderAndCommittedFlush(t *testing.T
 		Profile: claim.Profile, Record: claim.Record, Candidate: candidate, Nonce: claim.Marker.Nonce,
 		FlushLSN: before.FlushLSN, ObservedAt: now, ExpiresAt: claim.ExpiresAt,
 	}}
-	spent := IntakeRead{Marker: claim.Marker, State: IntakeSpent, ServerAddress: primary.ServerAddress, FlushLSN: "1/C20"}
+	receipt, err := consumptionReceipt(claim, before)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spent := IntakeRead{Marker: claim.Marker, State: IntakeSpent, ConsumeReceipt: receipt, ServerAddress: primary.ServerAddress, FlushLSN: "1/C20"}
 	last := before
 	last.FlushLSN = "1/C21"
 	spentLineage := lineage
 	spentLineage.State.PrimaryIntake, spentLineage.State.StandbyIntake = IntakeSpent, IntakeSpent
+	spentLineage.State.PrimaryReceipt, spentLineage.State.StandbyReceipt = receipt, receipt
 	spentLineage.InsertLSN = "1/C22"
 
 	type inputs struct {
@@ -80,8 +85,19 @@ func TestDurableGenesisConsumptionChecksSameSenderAndCommittedFlush(t *testing.T
 		}},
 		{name: "closed revision changed before consume", want: ErrUnproven, change: func(i *inputs) { i.closedAtSpend.ResourceVersion = "other" }},
 		{name: "lineage already spent", want: ErrUnproven, change: func(i *inputs) { i.lineageBefore.State.StandbyIntake = IntakeSpent }},
+		{name: "unspent with existing receipt", want: ErrUnproven, change: func(i *inputs) { i.lineageBefore.State.PrimaryReceipt = receipt }},
 		{name: "initial sender replaced", want: ErrUnproven, change: func(i *inputs) { i.streams[0].SenderPID++ }},
 		{name: "commit reply lost", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) { i.spendErr = context.DeadlineExceeded }},
+		{name: "spent without receipt", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) { i.spend.ConsumeReceipt = "" }},
+		{name: "different primary receipt", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) {
+			i.lineageAfter.State.PrimaryReceipt = "different"
+		}},
+		{name: "different standby receipt", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) {
+			i.lineageAfter.State.StandbyReceipt = "different"
+		}},
+		{name: "legacy spent peers without receipt", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) {
+			i.lineageAfter.State.PrimaryReceipt, i.lineageAfter.State.StandbyReceipt = "", ""
+		}},
 		{name: "pre-commit flush misreported as post-commit", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) { i.spend.FlushLSN = before.FlushLSN }},
 		{name: "sender changed after commit", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) { i.streams[1].SenderStartedAt = now }},
 		{name: "standby marker unspent", spends: 1, want: ErrConsumptionUnconfirmed, change: func(i *inputs) { i.lineageAfter.State.StandbyIntake = IntakeUnspent }},
@@ -127,11 +143,11 @@ func TestDurableGenesisConsumptionChecksSameSenderAndCommittedFlush(t *testing.T
 						return []walauthority.StreamObservation{sample}, nil
 					}),
 				},
-				spend: func(_ context.Context, sample walauthority.StreamObservation) (IntakeRead, error) {
+				spend: func(_ context.Context, sample walauthority.StreamObservation, supplied string) (IntakeRead, error) {
 					order = append(order, "consume")
 					spends++
-					if sample != before {
-						t.Fatalf("consume received a different sender: %+v", sample)
+					if sample != before || supplied != receipt {
+						t.Fatal("consume did not receive the exact sender and local receipt")
 					}
 					return i.spend, i.spendErr
 				},
@@ -157,5 +173,51 @@ func TestDurableGenesisConsumptionChecksSameSenderAndCommittedFlush(t *testing.T
 				t.Fatalf("production accepted Kind consumption: %v", err)
 			}
 		})
+	}
+}
+
+func TestGenesisConsumptionReceiptBindsStablePhysicalEvidence(t *testing.T) {
+	now := time.Now().UTC()
+	claim := testKindAttestation(now)
+	sender := walauthority.StreamObservation{SenderPID: 105, SenderStartedAt: now.Add(-time.Second), FlushLSN: "1/BE0", ObservedAt: now}
+	want, err := consumptionReceipt(claim, sender)
+	if err != nil || !hexProof(want) {
+		t.Fatalf("spend receipt was not constructed: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Attestation, *walauthority.StreamObservation)
+	}{
+		{"admission UID", func(a *Attestation, _ *walauthority.StreamObservation) { a.Record.UID = a.Topology.ClusterUID }},
+		{"admission revision", func(a *Attestation, _ *walauthority.StreamObservation) { a.Record.ResourceVersion = "other" }},
+		{"nonce", func(a *Attestation, _ *walauthority.StreamObservation) { a.Marker.Nonce = "other" }},
+		{"profile", func(a *Attestation, _ *walauthority.StreamObservation) { a.Profile = ProfileProduction }},
+		{"primary storage", func(a *Attestation, _ *walauthority.StreamObservation) { a.PrimaryStorage = a.StandbyStorage }},
+		{"standby storage", func(a *Attestation, _ *walauthority.StreamObservation) { a.StandbyStorage = a.PrimaryStorage }},
+		{"storage evidence", func(a *Attestation, _ *walauthority.StreamObservation) { a.IntakeReceipts.FreshStorageSHA256 = "other" }},
+		{"writer fence", func(a *Attestation, _ *walauthority.StreamObservation) { a.IntakeReceipts.WriterFenceSHA256 = "other" }},
+		{"database certificate", func(a *Attestation, _ *walauthority.StreamObservation) { a.ServerCertificate = "other" }},
+		{"replication identity", func(a *Attestation, _ *walauthority.StreamObservation) { a.ReplicationClient.Serial = "other" }},
+		{"slot", func(a *Attestation, _ *walauthority.StreamObservation) { a.Slot = "other" }},
+		{"sender PID", func(_ *Attestation, s *walauthority.StreamObservation) { s.SenderPID++ }},
+		{"sender restart", func(_ *Attestation, s *walauthority.StreamObservation) { s.SenderStartedAt = now }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			otherClaim, otherSender := claim, sender
+			tc.change(&otherClaim, &otherSender)
+			got, err := consumptionReceipt(otherClaim, otherSender)
+			if err != nil || got == want || !hexProof(got) {
+				t.Fatalf("distinct spend evidence did not change its receipt: %v", err)
+			}
+		})
+	}
+	claim.IssuedAt, claim.ExpiresAt, claim.MinimumFlushLSN = now.Add(time.Second), now.Add(time.Minute), "1/C00"
+	sender.FlushLSN, sender.ObservedAt = "1/C10", now.Add(time.Second)
+	if got, err := consumptionReceipt(claim, sender); err != nil || got != want {
+		t.Fatalf("fresh WAL observation changed stable evidence: %v", err)
+	}
+	if !validIntakeReceipt(IntakeUnspent, "") || !validIntakeReceipt(IntakeSpent, want) ||
+		validIntakeReceipt(IntakeSpent, "") || validIntakeReceipt(IntakeUnspent, want) {
+		t.Fatal("intake admitted a missing or out-of-phase receipt")
 	}
 }
