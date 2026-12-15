@@ -52,6 +52,39 @@ type ReferenceOwners struct {
 	InstallationID string
 	Routes         ownerhttp.Config
 	Databases      ownerhttp.Config
+	EmptyRoutes    bool
+	EmptyDatabases bool
+}
+
+func (r ReferenceOwners) open(verifier referencemeta.ActorVerifier) (service.RouteAuthority, service.BindingAuthority, error) {
+	var routes service.RouteAuthority = emptyReferenceCatalog{}
+	var databases service.BindingAuthority = emptyReferenceCatalog{}
+	if !r.EmptyRoutes {
+		client, err := referencemeta.NewRoutes(r.InstallationID, r.Routes, verifier)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure route metadata owner: %w", err)
+		}
+		routes = client
+	}
+	if !r.EmptyDatabases {
+		client, err := referencemeta.NewDatabases(r.InstallationID, r.Databases, verifier)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure database metadata owner: %w", err)
+		}
+		databases = client
+	}
+	return routes, databases, nil
+}
+
+// An empty catalog permits API startup before any references have been enrolled.
+type emptyReferenceCatalog struct{}
+
+func (emptyReferenceCatalog) CheckRoutes(context.Context, access.Actor, []service.RouteQuery) ([]service.RouteResult, error) {
+	return nil, access.ErrUnavailable
+}
+
+func (emptyReferenceCatalog) CheckBindings(context.Context, access.Actor, []service.BindingQuery) ([]service.BindingResult, error) {
+	return nil, access.ErrUnavailable
 }
 
 // MaintenanceConfig supplies a dedicated mTLS listener and its operator bindings.
@@ -171,13 +204,9 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		}
 	}()
 	if references := cfg.ReferenceOwners; references != nil {
-		routes, err := referencemeta.NewRoutes(references.InstallationID, references.Routes, public)
+		routes, databases, err := references.open(public)
 		if err != nil {
-			return nil, fmt.Errorf("configure route metadata owner: %w", err)
-		}
-		databases, err := referencemeta.NewDatabases(references.InstallationID, references.Databases, public)
-		if err != nil {
-			return nil, fmt.Errorf("configure database metadata owner: %w", err)
+			return nil, err
 		}
 		authorities.Routes, authorities.Bindings = routes, databases
 	}
@@ -317,6 +346,7 @@ func (r *Runtime) Close() error {
 }
 
 func validate(cfg Config, authorities Authorities) error {
+	references := cfg.ReferenceOwners
 	hasRoutes := configuredAuthority(authorities.Routes)
 	hasBindings := configuredAuthority(authorities.Bindings)
 	hasNativeRegistration := authorities.KanameRegistration != nil
@@ -348,11 +378,15 @@ func validate(cfg Config, authorities Authorities) error {
 	case !hasNativeRegistration && (!configuredAuthority(authorities.Registration) || !configuredAuthority(authorities.Reservations) ||
 		!configuredAuthority(authorities.RegistrationFacts) || !configuredAuthority(authorities.VaultRegistration)):
 		return errors.New("API requires the exact Kaname registration and Project readers")
-	case cfg.ReferenceOwners != nil && (hasRoutes || hasBindings):
+	case references != nil && (hasRoutes || hasBindings):
 		return errors.New("API requires one source of route and binding readers")
-	case cfg.ReferenceOwners != nil && cfg.ReferenceOwners.Routes.PeerURI == cfg.ReferenceOwners.Databases.PeerURI:
+	case references != nil && ((references.EmptyRoutes && !reflect.ValueOf(references.Routes).IsZero()) ||
+		(references.EmptyDatabases && !reflect.ValueOf(references.Databases).IsZero())):
+		return errors.New("an empty reference catalog cannot configure an owner")
+	case references != nil && !references.EmptyRoutes && !references.EmptyDatabases &&
+		references.Routes.PeerURI == references.Databases.PeerURI:
 		return errors.New("API requires independent route and database metadata owner identities")
-	case !configuredAuthority(authorities.Manifests) || (cfg.ReferenceOwners == nil && (!hasRoutes || !hasBindings)):
+	case !configuredAuthority(authorities.Manifests) || (references == nil && (!hasRoutes || !hasBindings)):
 		return errors.New("API requires the manifest, route and binding readers")
 	case !configuredAuthority(authorities.Assignments) || !configuredAuthority(authorities.StatusEvidence):
 		return errors.New("API requires placement and effect evidence authorities")

@@ -38,8 +38,14 @@ type WALConfig struct {
 }
 
 type ReferenceConfig struct {
-	Routes    ReferenceOwner `json:"routes"`
-	Databases ReferenceOwner `json:"databases"`
+	Routes    ReferenceCatalog `json:"routes"`
+	Databases ReferenceCatalog `json:"databases"`
+}
+
+type ReferenceCatalog struct {
+	Owner        *ReadOwner `json:"owner,omitempty"`
+	Timeout      Duration   `json:"timeout,omitempty"`
+	EmptyCatalog bool       `json:"emptyCatalog,omitempty"`
 }
 
 type ReferenceOwner struct {
@@ -48,15 +54,33 @@ type ReferenceOwner struct {
 }
 
 func (c Config) loadReferenceOwners() (*apiruntime.ReferenceOwners, error) {
-	routes, err := c.Platform.References.Routes.load()
+	references := c.Platform.References
+	routes, err := references.Routes.load()
 	if err != nil {
-		return nil, fmt.Errorf("load route metadata owner TLS: %w", err)
+		return nil, fmt.Errorf("load route metadata catalog: %w", err)
 	}
-	databases, err := c.Platform.References.Databases.load()
+	databases, err := references.Databases.load()
 	if err != nil {
-		return nil, fmt.Errorf("load database metadata owner TLS: %w", err)
+		return nil, fmt.Errorf("load database metadata catalog: %w", err)
 	}
-	return &apiruntime.ReferenceOwners{InstallationID: c.InstallationID, Routes: routes, Databases: databases}, nil
+	return &apiruntime.ReferenceOwners{
+		InstallationID: c.InstallationID,
+		Routes:         routes, EmptyRoutes: references.Routes.EmptyCatalog,
+		Databases: databases, EmptyDatabases: references.Databases.EmptyCatalog,
+	}, nil
+}
+
+func (c ReferenceCatalog) load() (ownerhttp.Config, error) {
+	if c.EmptyCatalog {
+		if c.Owner != nil || c.Timeout != 0 {
+			return ownerhttp.Config{}, errors.New("an empty reference catalog cannot configure an owner or timeout")
+		}
+		return ownerhttp.Config{}, nil
+	}
+	if c.Owner == nil {
+		return ownerhttp.Config{}, errors.New("a reference catalog requires an owner or emptyCatalog")
+	}
+	return (ReferenceOwner{Owner: *c.Owner, Timeout: c.Timeout}).load()
 }
 
 func (o ReferenceOwner) load() (ownerhttp.Config, error) {
