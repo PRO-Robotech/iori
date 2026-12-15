@@ -1,0 +1,27 @@
+{{- $owner := .Values.openBaoBindingLease | default dict -}}
+{{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
+  {{- fail "openBaoBindingLease.enabled must be a boolean" -}}
+{{- end -}}
+{{- if $owner.enabled -}}
+{{- $reader := .Values.databaseReference | default dict -}}
+{{- $readerRelease := $owner.readerReleaseName | default .Release.Name -}}
+{{- $seed := required "openBaoBindingLease.signingSeedBase64 requires a dedicated 32-byte Ed25519 seed" $owner.signingSeedBase64 -}}
+{{- if not (and (kindIs "string" $seed) (regexMatch `^[A-Za-z0-9+/]{43}=$` $seed)
+                 (eq (len (b64dec $seed)) 32) (eq (($seed | b64dec) | b64enc) $seed)
+                 (ne $seed "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")) -}}
+  {{- fail "openBaoBindingLease.signingSeedBase64 must be a canonical nonzero 32-byte base64 value" -}}
+{{- end -}}
+{{- if not (and (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` .Values.installationId)
+                 (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $readerRelease)
+                 (or (not $reader.enabled) (eq $readerRelease .Release.Name))) -}}
+  {{- fail "openBaoBindingLease requires an exact installation and database reference release" -}}
+{{- end -}}
+{{- $ingress := dict "app.kubernetes.io/name" "iori-database-reference-owner" "app.kubernetes.io/instance" $readerRelease -}}
+{{- $config := dict "signingSeedFile" "/var/run/iori/openbao-binding-lease-key/signing.seed" -}}
+{{- include "iori.databaseReferenceAdapter" (dict "owner" $owner "name" "iori-openbao-binding-lease" "mode" "openbao-binding-lease"
+    "mount" "/var/run/iori/openbao-binding-lease" "namespace" .Release.Namespace "releaseName" .Release.Name
+    "clusterName" .Values.postgresql.name "postgresImage" .Values.postgresql.image "postgresEnabled" .Values.postgresql.enabled
+    "walAdmissionEnabled" .Values.walAdmission.enabled "walProfile" .Values.walAdmission.profile
+    "installationId" .Values.installationId "dbUser" "iori_db_order_lease"
+    "dbLogin" "iori-db-order-lease-login" "config" $config "materialKeys" (list) "signingSeed" $seed "ingress" $ingress) }}
+{{- end }}

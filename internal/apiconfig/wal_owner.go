@@ -14,19 +14,26 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
 type walOwnerConfiguration struct {
-	Version        int                  `json:"version"`
-	InstallationID string               `json:"installationId"`
-	Profile        walauthority.Profile `json:"profile,omitempty"`
-	CallerURI      string               `json:"callerUri"`
-	Timeout        Duration             `json:"timeout"`
-	Listen         ControllerListener   `json:"listen"`
-	Quorum         *walOwnerQuorum      `json:"quorum,omitempty"`
-	Kubernetes     *walOwnerKubernetes  `json:"kubernetes,omitempty"`
-	Postgres       walOwnerPostgres     `json:"postgres"`
+	Version        int                       `json:"version"`
+	InstallationID string                    `json:"installationId"`
+	Profile        walauthority.Profile      `json:"profile,omitempty"`
+	CallerURI      string                    `json:"callerUri"`
+	AllowedCallers map[string]walOwnerCaller `json:"allowedCallers,omitempty"`
+	Timeout        Duration                  `json:"timeout"`
+	Listen         ControllerListener        `json:"listen"`
+	Quorum         *walOwnerQuorum           `json:"quorum,omitempty"`
+	Kubernetes     *walOwnerKubernetes       `json:"kubernetes,omitempty"`
+	Postgres       walOwnerPostgres          `json:"postgres"`
+}
+
+type walOwnerCaller struct {
+	URI        string `json:"uri"`
+	SPKISHA256 string `json:"spkiSha256"`
 }
 
 type walOwnerKubernetes struct {
@@ -96,6 +103,10 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if cfg.Profile == walauthority.ProfileKindSingleNode && (cfg.Kubernetes == nil || cfg.Postgres.CNPG == nil) {
 		return nil, nil, errors.New("kind-single-node WAL owner requires Kubernetes admission and CNPG observation")
 	}
+	callers, err := cfg.pinnedCallers()
+	if err != nil {
+		return nil, nil, err
+	}
 	server, err := ownerListener(cfg.Listen, "WAL owner", timeout)
 	if err != nil {
 		return nil, nil, err
@@ -117,7 +128,7 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 		return nil
 	}
 	handler, err := walauthority.NewOwner(walauthority.OwnerConfig{
-		InstallationID: cfg.InstallationID, Profile: cfg.Profile, CallerURI: cfg.CallerURI, Timeout: timeout,
+		InstallationID: cfg.InstallationID, Profile: cfg.Profile, CallerURI: cfg.CallerURI, AllowedCallers: callers, Timeout: timeout,
 	}, reader, observer)
 	if err != nil {
 		_ = closeOwner()
@@ -125,6 +136,23 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	}
 	server.Handler = handler
 	return server, closeOwner, nil
+}
+
+func (c walOwnerConfiguration) pinnedCallers() ([]walauthority.OwnerCaller, error) {
+	callers := make([]walauthority.OwnerCaller, 0, len(c.AllowedCallers))
+	for role, caller := range c.AllowedCallers {
+		switch role {
+		case "databaseReader", "leaseSigner", "leaseManager":
+		default:
+			return nil, errors.New("WAL owner has an unsupported additional caller role")
+		}
+		pin, err := ownerFingerprint(caller.SPKISHA256)
+		if err != nil || pin == ([sha256.Size]byte{}) || !ownerhttp.ValidPeerURI(caller.URI) {
+			return nil, errors.New("WAL owner additional callers require an exact SPIFFE URI and SHA-256 SPKI fingerprint")
+		}
+		callers = append(callers, walauthority.OwnerCaller{URI: caller.URI, SPKISHA256: pin})
+	}
+	return callers, nil
 }
 
 type walOwnerAdmissionReader interface {

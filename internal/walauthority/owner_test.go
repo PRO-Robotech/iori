@@ -5,6 +5,9 @@ package walauthority
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -12,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -214,8 +218,21 @@ func TestWALKindOwnerClientRoundTrip(t *testing.T) {
 
 func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 	ca, foreignCA := newAuthorityTestCA(t), newAuthorityTestCA(t)
+	const (
+		databaseReader = "spiffe://infra.example/ns/prt-iori/sa/iori-database-reference-owner"
+		leaseSigner    = "spiffe://infra.example/ns/prt-iori/sa/iori-openbao-binding-lease"
+		leaseManager   = "spiffe://infra.example/ns/prt-iori/sa/iori-openbao-binding-lease-manager"
+	)
+	readerCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", databaseReader)
+	signerCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", leaseSigner)
+	managerCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", leaseManager)
+	config := testOwnerConfig()
+	config.AllowedCallers = []OwnerCaller{
+		testPinnedWALCaller(t, databaseReader, readerCert), testPinnedWALCaller(t, leaseSigner, signerCert),
+		testPinnedWALCaller(t, leaseManager, managerCert),
+	}
 	var reads atomic.Int32
-	handler := mustTestOwner(t, testOwnerConfig(),
+	handler := mustTestOwner(t, config,
 		admissionReaderFunc(func(ctx context.Context, scope string) (Admission, error) {
 			reads.Add(1)
 			return stableTestAdmission(ctx, scope)
@@ -235,6 +252,13 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 		{"same issuer ambiguous identity", ca.issue(t, x509.ExtKeyUsageClientAuth, "", testOwnerCaller, testPeer), http.StatusForbidden},
 		{"same issuer noncanonical identity", ca.issue(t, x509.ExtKeyUsageClientAuth, "", testOwnerCaller+"#"), http.StatusForbidden},
 		{"exact caller", ca.issue(t, x509.ExtKeyUsageClientAuth, "", testOwnerCaller), http.StatusOK},
+		{"pinned database reader", readerCert, http.StatusOK},
+		{"pinned lease signer", signerCert, http.StatusOK},
+		{"pinned lease manager", managerCert, http.StatusOK},
+		{"reader URI with another key", ca.issue(t, x509.ExtKeyUsageClientAuth, "", databaseReader), http.StatusForbidden},
+		{"reader key with another role URI", reissueWALCaller(t, ca, readerCert, leaseSigner), http.StatusForbidden},
+		{"reader key with multiple URI SANs", reissueWALCaller(t, ca, readerCert, databaseReader, leaseSigner), http.StatusForbidden},
+		{"exact reader URI and key from another CA", reissueWALCaller(t, foreignCA, readerCert, databaseReader), 0},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			transport := server.Client().Transport.(*http.Transport).Clone()
@@ -264,8 +288,59 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 			}
 		})
 	}
-	if count := reads.Load(); count != 2 {
-		t.Fatalf("quorum reads = %d; want 2 for exact caller", count)
+	if count := reads.Load(); count != 8 {
+		t.Fatalf("quorum reads = %d; want 8 for the four admitted callers", count)
+	}
+}
+
+func testPinnedWALCaller(t *testing.T, uri string, certificate tls.Certificate) OwnerCaller {
+	t.Helper()
+	leaf, err := x509.ParseCertificate(certificate.Certificate[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	return OwnerCaller{URI: uri, SPKISHA256: sha256.Sum256(leaf.RawSubjectPublicKeyInfo)}
+}
+
+func reissueWALCaller(t *testing.T, ca authorityTestCA, existing tls.Certificate, names ...string) tls.Certificate {
+	t.Helper()
+	key := existing.PrivateKey.(ed25519.PrivateKey)
+	template := &x509.Certificate{
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	for _, name := range names {
+		uri, err := url.Parse(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		template.URIs = append(template.URIs, uri)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, key.Public(), ca.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der, ca.cert.Raw}, PrivateKey: key}
+}
+
+func TestWALOwnerRejectsInvalidAdditionalCallers(t *testing.T) {
+	reader := OwnerCaller{URI: "spiffe://infra.example/reader", SPKISHA256: sha256.Sum256([]byte("reader key"))}
+	signer := OwnerCaller{URI: "spiffe://infra.example/signer", SPKISHA256: sha256.Sum256([]byte("signer key"))}
+	for name, callers := range map[string][]OwnerCaller{
+		"missing pin":       {{URI: reader.URI}},
+		"invalid URI":       {{URI: "spiffe://infra.example/reader#", SPKISHA256: reader.SPKISHA256}},
+		"reuse initial URI": {{URI: testOwnerCaller, SPKISHA256: reader.SPKISHA256}},
+		"duplicate URI":     {reader, {URI: reader.URI, SPKISHA256: signer.SPKISHA256}},
+		"duplicate pin":     {reader, {URI: signer.URI, SPKISHA256: reader.SPKISHA256}},
+		"too many callers":  {reader, signer, reader, signer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testOwnerConfig()
+			cfg.AllowedCallers = callers
+			if owner, err := NewOwner(cfg, admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream)); owner != nil || !errors.Is(err, errInvalidConfig) {
+				t.Fatalf("invalid caller policy returned %T, %v", owner, err)
+			}
+		})
 	}
 }
 

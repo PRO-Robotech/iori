@@ -2,6 +2,9 @@ walAdmission:
   enabled: false
   profile: kind-single-node
 
+databaseOrder:
+  bootstrap: true
+
 postgresql:
   enabled: true
   name: iori-postgres

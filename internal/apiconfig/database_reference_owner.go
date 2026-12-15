@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"net/http"
@@ -17,7 +18,9 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -58,26 +61,56 @@ type databaseReferenceAddress struct {
 }
 
 type databaseReferenceOpenBao struct {
-	Origin                 string `json:"origin"`
-	Namespace              string `json:"namespace"`
-	KVMount                string `json:"kvMount"`
-	DataPathPrefix         string `json:"dataPathPrefix"`
-	CAFile                 string `json:"caFile"`
-	ServingCertificateFile string `json:"servingCertificateFile"`
-	ServerSPKISHA256       string `json:"serverSpkiSha256"`
-	Generation             string `json:"generation"`
-	MountAccessor          string `json:"mountAccessor"`
-	LeasePublicKey         string `json:"leasePublicKey"`
+	Origin                 string                       `json:"origin"`
+	Namespace              string                       `json:"namespace"`
+	KVMount                string                       `json:"kvMount"`
+	DataPathPrefix         string                       `json:"dataPathPrefix"`
+	CAFile                 string                       `json:"caFile"`
+	ServingCertificateFile string                       `json:"servingCertificateFile"`
+	ServerSPKISHA256       string                       `json:"serverSpkiSha256"`
+	Generation             string                       `json:"generation"`
+	MountAccessor          string                       `json:"mountAccessor"`
+	LeasePublicKey         string                       `json:"leasePublicKey"`
+	AuthMount              string                       `json:"authMount"`
+	MountRead              databaseReferenceCertificate `json:"mountRead"`
+	LeaseSigner            databaseReferenceLeaseSigner `json:"leaseSigner"`
 }
 
 type databaseReferenceOrder struct {
-	RequestID           string                      `json:"requestId"`
-	Role                string                      `json:"role"`
-	Policy              string                      `json:"policy"`
-	PolicyVersion       *int64                      `json:"policyVersion"`
-	PolicyExpiresAt     string                      `json:"policyExpiresAt"`
-	TokenExplicitMaxTTL Duration                    `json:"tokenExplicitMaxTtl"`
-	Selectors           []databaseReferenceSelector `json:"selectors"`
+	RequestID           string                       `json:"requestId"`
+	Role                string                       `json:"role"`
+	Policy              string                       `json:"policy"`
+	PolicyVersion       *int64                       `json:"policyVersion"`
+	PolicyExpiresAt     string                       `json:"policyExpiresAt"`
+	TokenExplicitMaxTTL Duration                     `json:"tokenExplicitMaxTtl"`
+	Selectors           []databaseReferenceSelector  `json:"selectors"`
+	RoleRead            databaseReferenceCertificate `json:"roleRead"`
+	PolicyRead          databaseReferenceCertificate `json:"policyRead"`
+	Issue               databaseReferenceCertificate `json:"issue"`
+}
+
+type databaseReferenceCertificate struct {
+	Role            string `json:"role"`
+	Policy          string `json:"policy"`
+	EntityID        string `json:"entityId"`
+	CertificateFile string `json:"certificateFile"`
+	KeyFile         string `json:"keyFile"`
+}
+
+type databaseReferenceLeaseSigner struct {
+	Origin                 string `json:"origin"`
+	PeerURI                string `json:"peerUri"`
+	PeerSPKISHA256         string `json:"peerSpkiSha256"`
+	ServingCertificateFile string `json:"servingCertificateFile"`
+	ClientCertificateFile  string `json:"clientCertificateFile"`
+	ClientKeyFile          string `json:"clientKeyFile"`
+}
+
+type databaseReferenceAuthorityMaterials struct {
+	ports        DatabaseReferenceAuthorities
+	signerPeer   string
+	signerClient *tls.Certificate
+	pins         [][sha256.Size]byte
 }
 
 type databaseReferenceSelector struct {
@@ -111,6 +144,31 @@ func OpenDatabaseReferenceOwner(ctx context.Context, path string, authorities Da
 	if err != nil {
 		return nil, nil, err
 	}
+	return cfg.open(ctx, plan, databaseReferenceAuthorityMaterials{ports: authorities})
+}
+
+// OpenInstalledDatabaseReferenceOwner opens the production declaration route
+// with native cert-auth credentials and the independent mTLS lease signer.
+func OpenInstalledDatabaseReferenceOwner(ctx context.Context, path string) (*http.Server, func(), error) {
+	if ctx == nil || ctx.Err() != nil {
+		return nil, nil, dborderowner.ErrUnavailable
+	}
+	cfg, err := loadDatabaseReferenceConfiguration(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	plan, err := cfg.plan()
+	if err != nil {
+		return nil, nil, err
+	}
+	materials, err := cfg.installedAuthorities(plan)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg.open(ctx, plan, materials)
+}
+
+func (cfg databaseReferenceConfiguration) open(ctx context.Context, plan databaseReferencePlan, materials databaseReferenceAuthorityMaterials) (*http.Server, func(), error) {
 	timeout := cfg.Timeout.Value()
 	callerPin, err := ownerFingerprint(cfg.Caller.SPKISHA256)
 	if err != nil || callerPin == ([sha256.Size]byte{}) {
@@ -136,7 +194,11 @@ func OpenDatabaseReferenceOwner(ctx context.Context, path string, authorities Da
 		{&kaname.TLS.Certificates[0], x509.ExtKeyUsageClientAuth},
 		{&walTLS.ClientCertificate, x509.ExtKeyUsageClientAuth},
 	}
-	if err := databaseReferenceSeparateIdentities(reserved, callerPin, plan.leaseKey, identities); err != nil {
+	if materials.signerClient != nil {
+		reserved = append(reserved, materials.signerPeer)
+		identities = append(identities, vaultRouteIdentity{materials.signerClient, x509.ExtKeyUsageClientAuth})
+	}
+	if err := databaseReferenceSeparateIdentities(reserved, callerPin, plan.leaseKey, identities, materials.pins); err != nil {
 		return nil, nil, err
 	}
 	wal, err := walauthority.New(walauthority.Config{
@@ -146,7 +208,7 @@ func OpenDatabaseReferenceOwner(ctx context.Context, path string, authorities Da
 	if err != nil {
 		return nil, nil, err
 	}
-	observe, err := cfg.openBaoObserver(plan, authorities)
+	observe, err := cfg.openBaoObserver(plan, materials.ports)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -263,6 +325,138 @@ func (cfg databaseReferenceConfiguration) plan() (databaseReferencePlan, error) 
 	return plan, nil
 }
 
+func (cfg databaseReferenceConfiguration) installedAuthorities(plan databaseReferencePlan) (databaseReferenceAuthorityMaterials, error) {
+	var none databaseReferenceAuthorityMaterials
+	roots, err := LoadRoots(cfg.OpenBao.CAFile)
+	if err != nil {
+		return none, err
+	}
+	timeout := cfg.Timeout.Value()
+	mountRead, err := cfg.OpenBao.MountRead.load()
+	if err != nil {
+		return none, err
+	}
+	pins := [][sha256.Size]byte{plan.serverPin, sha256.Sum256(mountRead.Certificate.Leaf.RawSubjectPublicKeyInfo)}
+	enrollments := make([]dborderowner.OpenBaoBindingCredentialEnrollment, 0, len(cfg.Orders))
+	for i, order := range cfg.Orders {
+		roleRead, err := order.RoleRead.load()
+		if err != nil {
+			return none, err
+		}
+		policyRead, err := order.PolicyRead.load()
+		if err != nil {
+			return none, err
+		}
+		issue, err := order.Issue.load()
+		if err != nil {
+			return none, err
+		}
+		for _, profile := range []dborderowner.OpenBaoBindingCertificate{roleRead, policyRead, issue} {
+			pins = append(pins, sha256.Sum256(profile.Certificate.Leaf.RawSubjectPublicKeyInfo))
+		}
+		enrollments = append(enrollments, dborderowner.OpenBaoBindingCredentialEnrollment{
+			Enrollment: plan.enrollments[i], RoleRead: roleRead, PolicyRead: policyRead, Issue: issue,
+		})
+	}
+	credentials, err := dborderowner.NewOpenBaoBindingCredentials(dborderowner.OpenBaoBindingCredentialsConfig{
+		Scope: plan.registry.Scope, Vault: plan.registry.Vault, VaultPathPrefix: plan.registry.VaultPathPrefix,
+		RootCAs: roots, ServerSPKISHA256: plan.serverPin, Timeout: timeout, AuthMount: cfg.OpenBao.AuthMount,
+		MountRead: mountRead, Enrollments: enrollments,
+	})
+	if err != nil {
+		return none, err
+	}
+	signer := cfg.OpenBao.LeaseSigner
+	client, identity, signerPin, err := signer.open(timeout)
+	if err != nil {
+		return none, err
+	}
+	return databaseReferenceAuthorityMaterials{
+		ports: DatabaseReferenceAuthorities{
+			ReadLease: client.read, ReadCredential: credentials.ReadCredential, IssueCredential: credentials.IssueCredential,
+		},
+		signerPeer: signer.PeerURI, signerClient: identity, pins: append(pins, signerPin),
+	}, nil
+}
+
+func (c databaseReferenceCertificate) load() (dborderowner.OpenBaoBindingCertificate, error) {
+	pair, err := loadKeyPair(c.CertificateFile, c.KeyFile)
+	if err != nil || pair.Leaf == nil {
+		return dborderowner.OpenBaoBindingCertificate{}, errors.New("database reference requires a protected OpenBao cert-auth identity")
+	}
+	return dborderowner.OpenBaoBindingCertificate{Role: c.Role, Policy: c.Policy, EntityID: c.EntityID, Certificate: pair}, nil
+}
+
+// DatabaseReferenceLeasePath is the listener path of the independent
+// installation authority that can sign a challenged OpenBao fence lease.
+const DatabaseReferenceLeasePath = "/v1/confirm-openbao-binding-fence"
+
+const databaseReferenceLeaseLimit = 16 << 10
+
+type databaseReferenceLeaseClient struct {
+	http *ownerhttp.Client
+}
+
+func (s databaseReferenceLeaseSigner) open(timeout time.Duration) (databaseReferenceLeaseClient, *tls.Certificate, [sha256.Size]byte, error) {
+	var none databaseReferenceLeaseClient
+	var noPin [sha256.Size]byte
+	origin, originErr := ioriclient.NormalizeOrigin(s.Origin)
+	pin, pinErr := ownerFingerprint(s.PeerSPKISHA256)
+	if originErr != nil || origin != s.Origin || pinErr != nil || pin == noPin || !ownerhttp.ValidPeerURI(s.PeerURI) {
+		return none, nil, noPin, errors.New("database reference requires the exact HTTPS lease signer origin and peer")
+	}
+	leaf, err := databaseReferencePinnedLeaf(s.ServingCertificateFile, pin)
+	if err != nil || !ownerhttp.MatchesPeerURI(leaf, s.PeerURI) {
+		return none, nil, noPin, errors.New("database reference requires the pinned lease signer serving identity")
+	}
+	pair, err := loadKeyPair(s.ClientCertificateFile, s.ClientKeyFile)
+	if err != nil {
+		return none, nil, noPin, errors.New("database reference requires a distinct lease signer client identity")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	client, err := ownerhttp.New(ownerhttp.Config{
+		Origin: origin, Path: DatabaseReferenceLeasePath, PeerURI: s.PeerURI, RootCAs: roots, ClientCertificate: pair,
+		Timeout: timeout, MinTLSVersion: tls.VersionTLS13, RequestLimit: databaseReferenceLeaseLimit, ResponseLimit: databaseReferenceLeaseLimit,
+	})
+	if err != nil {
+		return none, nil, noPin, err
+	}
+	return databaseReferenceLeaseClient{http: client}, &pair, pin, nil
+}
+
+// The fence checks signature, freshness and bounds after the authenticated
+// exchange. The transport also requires an unambiguous envelope echoing the
+// precise request before giving the signed value to the fence.
+func (c databaseReferenceLeaseClient) read(ctx context.Context, request dborderowner.OpenBaoBindingFenceRequest) (dborderowner.OpenBaoBindingSignedFenceLease, error) {
+	var none dborderowner.OpenBaoBindingSignedFenceLease
+	if ctx == nil || ctx.Err() != nil || c.http == nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	payload, err := json.Marshal(request)
+	if err != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	raw, err := c.http.Post(ctx, payload)
+	if err != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	defer clear(raw)
+	var signed dborderowner.OpenBaoBindingSignedFenceLease
+	if err := json.Unmarshal(raw, &signed); err != nil || len(signed.Signature) != ed25519.SignatureSize {
+		return none, dborderowner.ErrUnavailable
+	}
+	response, err := json.Marshal(signed)
+	if err != nil || !bytes.Equal(bytes.TrimSpace(raw), response) {
+		return none, dborderowner.ErrUnavailable
+	}
+	echo, err := json.Marshal(signed.Lease.Request)
+	if err != nil || !bytes.Equal(payload, echo) || ctx.Err() != nil {
+		return none, dborderowner.ErrUnavailable
+	}
+	return signed, nil
+}
+
 func (cfg databaseReferenceConfiguration) openBaoObserver(plan databaseReferencePlan, authorities DatabaseReferenceAuthorities) (dborderowner.ObserveDatabaseBinding, error) {
 	roots, err := LoadRoots(cfg.OpenBao.CAFile)
 	if err != nil {
@@ -303,7 +497,17 @@ func (cfg databaseReferenceConfiguration) openBaoObserver(plan databaseReference
 // The metadata observer uses its own TLS connection after token issuance.
 // Trust only the installed serving leaf on that connection.
 func databaseReferenceServingRoots(path string, serverPin [sha256.Size]byte) (*x509.CertPool, error) {
-	invalid := errors.New("database reference owner requires the exact OpenBao serving leaf")
+	leaf, err := databaseReferencePinnedLeaf(path, serverPin)
+	if err != nil {
+		return nil, err
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(leaf)
+	return roots, nil
+}
+
+func databaseReferencePinnedLeaf(path string, serverPin [sha256.Size]byte) (*x509.Certificate, error) {
+	invalid := errors.New("database reference owner requires the exact serving leaf")
 	raw, err := readMaterial(path, maxCertificateSize, false)
 	if err != nil {
 		return nil, invalid
@@ -320,12 +524,12 @@ func databaseReferenceServingRoots(path string, serverPin [sha256.Size]byte) (*x
 		sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != serverPin {
 		return nil, invalid
 	}
-	roots := x509.NewCertPool()
-	roots.AddCert(leaf)
-	return roots, nil
+	return leaf, nil
 }
 
-func databaseReferenceSeparateIdentities(reserved []string, callerPin [sha256.Size]byte, leaseKey ed25519.PublicKey, identities []vaultRouteIdentity) error {
+func databaseReferenceSeparateIdentities(reserved []string, callerPin [sha256.Size]byte, leaseKey ed25519.PublicKey,
+	identities []vaultRouteIdentity, additionalPins [][sha256.Size]byte,
+) error {
 	leaseSPKI, err := x509.MarshalPKIXPublicKey(leaseKey)
 	if err != nil || separateVaultRouteIdentities(reserved, identities) != nil {
 		return errors.New("database reference owner requires separate enrolled API, WAL, and IAM identities")
@@ -334,11 +538,15 @@ func databaseReferenceSeparateIdentities(reserved []string, callerPin [sha256.Si
 	if leasePin == callerPin {
 		return errors.New("database reference owner requires an independent lease signer")
 	}
+	seen := map[[sha256.Size]byte]bool{leasePin: true, callerPin: true}
 	for _, identity := range identities {
-		pin := sha256.Sum256(identity.certificate.Leaf.RawSubjectPublicKeyInfo)
-		if pin == callerPin || pin == leasePin {
+		additionalPins = append(additionalPins, sha256.Sum256(identity.certificate.Leaf.RawSubjectPublicKeyInfo))
+	}
+	for _, pin := range additionalPins {
+		if seen[pin] {
 			return errors.New("database reference owner requires separate signing and transport keys")
 		}
+		seen[pin] = true
 	}
 	return nil
 }

@@ -86,6 +86,38 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 
 Передайте `routeReference.bindings` из разрешённых оператором маршрутов. Каждый элемент содержит `address.{accountId,projectId,applicationId,environmentId}`, `componentId`, `routeId`, `routeVersion`, `httpRoute`, `gateway`, `gatewayClass`, `service`, `controllerName`, `listenerName`, `hostname`, `tlsSecretName`, `backendProtocol` и `servicePort`. Ссылки на объекты содержат `name`, `namespace` и `uid`. У GatewayClass namespace пуст. Если UID опущен, Helm считывает точный объект во время установки и закрепляет UID в неизменяемой конфигурации. Профиль проверяет HTTPS listener и локальный HTTP Service. Он разрешает только именованные чтения и проверяет текущие статусы, UID и неизменившуюся версию Kubernetes до положительного ответа. Логическая `routeVersion` задаётся оператором. Мутации маршрутов и проверка реального трафика принадлежат отдельным этапам.
 
+### Реестр заказов БД и подтверждение OpenBao
+
+Профиль чистого Kind с `databaseOrder.bootstrap=true` при инициализации `iori-postgres` выдаёт установочному логину право делегировать чтение `pg_control_system()` из `template1`. После открытия первого поколения `WALAdmission` установите отдельный Helm-релиз реестра. Передайте рабочие идентификаторы аккаунта, проекта, приложения и окружения в `databaseOrder.scope`. CNPG создаст логическую базу `iori_db_order` в том же физическом кластере и сгенерирует отдельные пароли. Job Helm установит SQL-схему и проверит, что читатель видит только закреплённую область.
+
+```bash
+helm install iori-db-order deploy/iori -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
+  -f "$database_order_values" \
+  --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.profile=kind-single-node,databaseOrder.enabled=true \
+  --set-file databaseOrder.schemaSQL=internal/dborderowner/schema.sql \
+  --set-file databaseOrder.effectsSQL=internal/dborderowner/effects.sql \
+  --set-file databaseOrder.qualificationSQL=internal/dborderowner/qualification.sql \
+  --set-file databaseOrder.leaseSQL=deploy/postgresql/openbao-binding-leases.sql
+```
+
+Включите `databaseReference.enabled` и `openBaoBindingLease.enabled` в релизе адаптеров. Передайте разные TLS-ключи чтения заказов, подтверждения OpenBao и исходящих подключений. Оба адаптера используют один закреплённый образ `iori-adapter` и разные логины CNPG. Для WAL добавьте отдельные пары SPIFFE URI и SHA-256 SPKI в `walOwner.allowedCallers`. Укажите `https://iori-database-reference-owner.prt-iori.svc.cluster.local:443` для `platform.references.databases.owner`. Читатель проверяет допуск исходного субъекта в Kaname и запрашивает подтверждение точной привязки у `iori-openbao-binding-lease` по mTLS.
+
+Подписант выпускает подтверждение только после записи срока действия в PostgreSQL и независимого подтверждения WAL. Привязка включает проверенные параметры конкретной роли и ACL OpenBao. За предельное время действия отвечает запись поколения, за неизменность нативной роли, ACL и mount отвечает установочный владелец OpenBao. Ключ подписанта, материал чтения метаданных и учётные данные для изменений OpenBao имеют раздельные назначения.
+
+Для действий установочного владельца включите `databaseOrder.leaseManagerEnabled` при создании реестра и задайте `walOwner.allowedCallers.leaseManager`. Для каждого действия используйте отдельное имя Helm-релиза. При активации передайте `openBaoBindingEnrollment.enrollmentsJSON` как файл. В массиве точных запросов `challenge` заполнен нулями. Передайте фактический mount accessor, отпечаток TLS OpenBao, установленные имена роли и ACL и параметры их действия. Файл с материалами менеджера должен содержать отдельные `wal.crt`, `wal.key` и `wal-ca.crt` в `openBaoBindingEnrollment.materialFiles`. Перед активацией требуется готовая нативная настройка OpenBao.
+
+```bash
+helm install iori-ob-activate-first deploy/iori -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
+  -f "$enrollment_values" \
+  --set postgresql.enabled=false,walAdmission.enabled=false,walAdmission.profile=kind-single-node \
+  --set openBaoBindingEnrollment.enabled=true,openBaoBindingEnrollment.action=activate \
+  --set-file "openBaoBindingEnrollment.enrollmentsJSON=$enrollments_json"
+```
+
+Job запускает режим `iori-adapter openbao-binding-enrollment --config PATH`. При неопределённом результате активации повторите тот же профиль в новом Helm-релизе или доведите поколение до подтверждённого `retire` перед изменением нативных объектов. Для `drain` и `retire` укажите действие и тот же `generation`, опустив `enrollmentsJSON`.
+
+`drain` закрывает выдачу для поколения и возвращает время окончания последнего подтверждения. После подтверждённой WAL остановки установочный процесс перед завершением `retire` выдерживает полное окно действия подписанных подтверждений по монотонным часам. Успешный `retire` разрешает удаление нативной привязки. Для нового поколения используйте новые имена роли и ACL.
+
 ## Один релиз для компонентов Iori
 
 Опишите выбранные роли в JSON в виде объекта «роль рендерера → список аргументов». Образы берутся из проверенного паспорта выпуска, параметры площадки задаются отдельно. Ниже пример для API и портала в Kind. Добавьте `controller` и адаптеры с конфигурациями вашей установки по [порядку установки платформы](../../docs/deployment/platform.md). Имя и namespace используемых Secret, PVC, RBAC и сетевых пиров должны совпадать с подготовленными ресурсами.

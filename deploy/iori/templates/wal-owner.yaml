@@ -19,6 +19,33 @@
 {{- fail "walOwner.sourceRevision must be the full Git revision of the pinned image" -}}
 {{- end -}}
 {{- $caller := required "walOwner.callerUri is required" $owner.callerUri -}}
+{{- $callerRoles := dict "databaseReader" "iori-database-reference-owner" "leaseSigner" "iori-openbao-binding-lease" "leaseManager" "iori-openbao-binding-lease-manager" -}}
+{{- $additional := dict -}}
+{{- if hasKey $owner "allowedCallers" -}}
+  {{- if not (kindIs "map" $owner.allowedCallers) -}}
+    {{- fail "walOwner.allowedCallers must map exact caller roles to identities" -}}
+  {{- end -}}
+  {{- $seenURIs := dict $caller true -}}
+  {{- $seenPins := dict -}}
+  {{- range $role, $identity := $owner.allowedCallers -}}
+    {{- if not (hasKey $callerRoles $role) -}}
+      {{- fail "walOwner.allowedCallers has an unsupported caller role" -}}
+    {{- end -}}
+    {{- $uriPattern := printf `^spiffe://[a-z0-9._-]{1,255}/ns/%s/sa/%s$` $namespace (get $callerRoles $role) -}}
+    {{- if not (and (kindIs "map" $identity) (eq (len $identity) 2)
+                    (kindIs "string" $identity.uri) (regexMatch $uriPattern $identity.uri)
+                    (kindIs "string" $identity.spkiSha256) (regexMatch `^[0-9a-f]{64}$` $identity.spkiSha256)
+                    (ne $identity.spkiSha256 (repeat 64 "0"))) -}}
+      {{- fail (printf "walOwner.allowedCallers.%s requires its exact namespace SPIFFE URI and SHA-256 SPKI pin" $role) -}}
+    {{- end -}}
+    {{- if or (hasKey $seenURIs $identity.uri) (hasKey $seenPins $identity.spkiSha256) -}}
+      {{- fail "walOwner.allowedCallers requires unique URI and SPKI pins" -}}
+    {{- end -}}
+    {{- $_ := set $seenURIs $identity.uri true -}}
+    {{- $_ := set $seenPins $identity.spkiSha256 true -}}
+    {{- $_ := set $additional $role $identity -}}
+  {{- end -}}
+{{- end -}}
 {{- $installation := .Values.installationId -}}
 {{- $clusterName := .Values.postgresql.name -}}
 {{- $admissionName := $wal.name -}}
@@ -150,7 +177,11 @@
                        "cnpgServerCertificateFile" (printf "%s/postgres-server.crt" $mount)
                        "cnpgReplicationCertificateFile" (printf "%s/postgres-replication.crt" $mount) -}}
 {{- $config := dict "version" 1 "installationId" $installation "profile" "kind-single-node" "callerUri" $caller
-                     "timeout" "3s" "listen" $listen "kubernetes" $kubernetes "postgres" $postgres | toJson -}}
+                     "timeout" "3s" "listen" $listen "kubernetes" $kubernetes "postgres" $postgres -}}
+{{- if $additional -}}
+  {{- $_ := set $config "allowedCallers" $additional -}}
+{{- end -}}
+{{- $config = $config | toJson -}}
 {{- $materialSecret := printf "%s-material-%s" $name (dict "config" $config "files" $files | toJson | sha256sum | trunc 16) -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
 apiVersion: v1

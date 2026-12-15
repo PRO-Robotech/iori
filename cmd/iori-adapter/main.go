@@ -13,12 +13,13 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 )
 
-const usage = "usage: iori-adapter <registry|kubernetes|route-reference|openbao-user|openbao-workload|workload-delivery|portal-enroll> --config PATH"
+const usage = "usage: iori-adapter <registry|kubernetes|route-reference|database-reference|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll> --config PATH"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -47,13 +48,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		open = apiconfig.OpenKubernetesReadback
 	case "route-reference":
 		open = apiconfig.OpenRouteReferenceOwner
+	case "database-reference":
+		open = apiconfig.OpenInstalledDatabaseReferenceOwner
+	case "openbao-binding-lease":
+		open = apiconfig.OpenOpenBaoBindingLeaseOwner
 	case "openbao-user":
 		open = apiconfig.OpenVaultRoute
 	case "openbao-workload":
 		open = openWorkloadRoute
 	case "workload-delivery":
 		open = openWorkloadDelivery
-	case "portal-enroll":
+	case "portal-enroll", "openbao-binding-enrollment":
 	default:
 		fmt.Fprintln(stderr, usage)
 		return 2
@@ -77,6 +82,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		fmt.Fprintln(stdout, "Kaname portal client enrollment verified")
+		return 0
+	}
+	if mode == "openbao-binding-enrollment" {
+		deadline, err := apiconfig.ManageOpenBaoBindingLease(ctx, *path)
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if !deadline.IsZero() {
+			fmt.Fprintln(stdout, deadline.Format(time.RFC3339Nano))
+		}
 		return 0
 	}
 	server, release, err := open(ctx, *path)

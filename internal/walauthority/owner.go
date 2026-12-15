@@ -5,12 +5,14 @@ package walauthority
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"io"
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,19 +25,26 @@ import (
 
 const confirmCatchupBudget = 300 * time.Millisecond
 
-// OwnerConfig scopes the read-only verification handler to one installation and
-// one exact Iori client SPIFFE URI.
+// OwnerConfig scopes read-only verification to an installation and trusted
+// caller identities. Additional callers need an exact URI and leaf key pin.
 type OwnerConfig struct {
 	InstallationID string
 	Profile        Profile
 	CallerURI      string
+	AllowedCallers []OwnerCaller
 	Timeout        time.Duration
+}
+
+type OwnerCaller struct {
+	URI        string
+	SPKISHA256 [sha256.Size]byte
 }
 
 type walOwner struct {
 	installationID string
 	profile        Profile
 	callerURI      string
+	allowedCallers []OwnerCaller
 	timeout        time.Duration
 	reader         AdmissionReader
 	observer       StreamObserver
@@ -58,9 +67,21 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 		config.Timeout < 0 || config.Timeout > maxTimeout || reader == nil || observer == nil {
 		return nil, errInvalidConfig
 	}
+	if len(config.AllowedCallers) > 3 {
+		return nil, errInvalidConfig
+	}
+	seenURIs := map[string]bool{config.CallerURI: true}
+	seenPins := make(map[[sha256.Size]byte]bool, len(config.AllowedCallers))
+	for _, caller := range config.AllowedCallers {
+		if !ownerhttp.ValidPeerURI(caller.URI) || caller.SPKISHA256 == ([sha256.Size]byte{}) ||
+			seenURIs[caller.URI] || seenPins[caller.SPKISHA256] {
+			return nil, errInvalidConfig
+		}
+		seenURIs[caller.URI], seenPins[caller.SPKISHA256] = true, true
+	}
 	return &walOwner{
 		installationID: config.InstallationID, profile: config.Profile, callerURI: config.CallerURI,
-		timeout: config.Timeout, reader: reader, observer: observer,
+		allowedCallers: slices.Clone(config.AllowedCallers), timeout: config.Timeout, reader: reader, observer: observer,
 	}, nil
 }
 
@@ -75,7 +96,7 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if !authorizedWALCaller(r.TLS, o.callerURI) {
+	if !authorizedWALCaller(r.TLS, o.callerURI, o.allowedCallers...) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -114,7 +135,7 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !authorizedWALCaller(r.TLS, o.callerURI) {
+	if !authorizedWALCaller(r.TLS, o.callerURI, o.allowedCallers...) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -127,11 +148,24 @@ func verificationExpired(ctx context.Context) bool {
 	return ctx.Err() != nil || bounded && !time.Now().Before(deadline)
 }
 
-func authorizedWALCaller(state *tls.ConnectionState, want string) bool {
+func authorizedWALCaller(state *tls.ConnectionState, want string, allowed ...OwnerCaller) bool {
 	if state == nil || !ownerhttp.PeerValidAt(*state, time.Now()) {
 		return false
 	}
-	return ownerhttp.MatchesPeerURI(state.PeerCertificates[0], want)
+	leaf := state.PeerCertificates[0]
+	if ownerhttp.MatchesPeerURI(leaf, want) {
+		return true
+	}
+	if len(allowed) == 0 {
+		return false
+	}
+	pin := sha256.Sum256(leaf.RawSubjectPublicKeyInfo)
+	for _, peer := range allowed {
+		if pin == peer.SPKISHA256 && ownerhttp.MatchesPeerURI(leaf, peer.URI) {
+			return true
+		}
+	}
+	return false
 }
 
 func walJSONRequest(headers http.Header) bool {

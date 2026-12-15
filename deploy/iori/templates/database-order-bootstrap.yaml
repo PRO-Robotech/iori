@@ -1,0 +1,29 @@
+{{- $order := .Values.databaseOrder | default dict -}}
+{{- if and (hasKey $order "bootstrap") (not (kindIs "bool" $order.bootstrap)) }}
+{{- fail "databaseOrder.bootstrap must be a boolean" }}
+{{- end }}
+{{- if $order.bootstrap }}
+{{- if or $order.enabled (not .Values.postgresql.enabled) (ne .Release.Namespace "prt-iori") }}
+{{- fail "databaseOrder.bootstrap requires the separate CNPG genesis release in prt-iori" }}
+{{- end }}
+{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace .Values.postgresql.name }}
+{{- if $cluster }}
+{{- $init := dig "spec" "bootstrap" "initdb" (dict) $cluster }}
+{{- $refs := dig "postInitTemplateSQLRefs" "configMapRefs" (list) $init }}
+{{- if not (has (dict "name" "iori-db-order-bootstrap" "key" "template.sql") $refs) }}
+{{- fail "database order bootstrap must be declared before CNPG initializes storage" }}
+{{- end }}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-db-order-bootstrap
+  namespace: {{ .Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+immutable: true
+data:
+  template.sql: |-
+    CREATE ROLE iori_db_order_installer NOLOGIN NOINHERIT NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_db_order_installer WITH GRANT OPTION;
+{{- end }}

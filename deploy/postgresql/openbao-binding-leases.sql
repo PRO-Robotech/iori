@@ -1,0 +1,140 @@
+-- Copyright (c) PRO-Robotech
+-- SPDX-License-Identifier: Apache-2.0
+
+BEGIN;
+SET LOCAL search_path = pg_catalog, pg_temp;
+DO $groups$
+BEGIN
+    IF (SELECT count(*) FROM pg_catalog.pg_roles
+        WHERE rolname IN ('iori_openbao_lease_signer', 'iori_openbao_lease_manager')
+        AND NOT (rolcanlogin OR rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)) <> 2 THEN
+        RAISE EXCEPTION 'restricted OpenBao lease roles must exist before installation';
+    END IF;
+END
+$groups$;
+
+CREATE SCHEMA iori_openbao_lease;
+REVOKE ALL ON SCHEMA iori_openbao_lease FROM PUBLIC;
+
+CREATE TABLE iori_openbao_lease.generations (
+    id uuid PRIMARY KEY,
+    signer_oid oid NOT NULL,
+    signer_name name NOT NULL,
+    phase text NOT NULL CHECK (phase IN ('active', 'draining', 'retired')),
+    reserved_until timestamptz
+);
+
+CREATE TABLE iori_openbao_lease.bindings (
+    generation uuid NOT NULL REFERENCES iori_openbao_lease.generations (id),
+    enrollment bytea NOT NULL CHECK (octet_length(enrollment) = 32),
+    role_identity bytea NOT NULL UNIQUE CHECK (octet_length(role_identity) = 32),
+    policy_identity bytea NOT NULL UNIQUE CHECK (octet_length(policy_identity) = 32),
+    PRIMARY KEY (generation, enrollment)
+);
+REVOKE ALL ON ALL TABLES IN SCHEMA iori_openbao_lease FROM PUBLIC;
+
+-- Each role and ACL name is retired permanently. This prevents an installer
+-- from using a new generation to change an active or formerly leased name.
+CREATE FUNCTION iori_openbao_lease.activate(
+    requested_generation uuid, signer name, enrollments bytea[], roles bytea[], policies bytea[]
+) RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp AS $$
+DECLARE
+    login_oid oid;
+    installed iori_openbao_lease.generations%ROWTYPE;
+    binding record;
+BEGIN
+    IF requested_generation IS NULL OR NOT (cardinality(enrollments) BETWEEN 1 AND 128)
+        OR enrollments IS NULL OR roles IS NULL OR policies IS NULL
+        OR cardinality(enrollments) <> cardinality(roles) OR cardinality(enrollments) <> cardinality(policies)
+        OR array_ndims(enrollments) <> 1 OR array_ndims(roles) <> 1 OR array_ndims(policies) <> 1 THEN
+        RETURN false;
+    END IF;
+    SELECT oid INTO login_oid FROM pg_catalog.pg_roles
+        WHERE rolname = signer AND rolcanlogin AND NOT (rolsuper OR rolbypassrls OR rolcreaterole OR rolcreatedb OR rolreplication)
+        AND pg_has_role(oid, 'iori_openbao_lease_signer', 'USAGE')
+        AND NOT pg_has_role(oid, 'iori_openbao_lease_manager', 'MEMBER');
+    IF NOT FOUND OR EXISTS (SELECT FROM unnest(enrollments, roles, policies) AS b(enrollment, role_identity, policy_identity)
+        WHERE b.enrollment IS NULL OR octet_length(b.enrollment) <> 32
+           OR b.role_identity IS NULL OR octet_length(b.role_identity) <> 32
+           OR b.policy_identity IS NULL OR octet_length(b.policy_identity) <> 32)
+        OR (SELECT count(DISTINCT hash) FROM unnest(enrollments) AS a(hash)) <> cardinality(enrollments) THEN
+        RETURN false;
+    END IF;
+    INSERT INTO iori_openbao_lease.generations (id, signer_oid, signer_name, phase)
+        VALUES (requested_generation, login_oid, signer, 'active') ON CONFLICT (id) DO NOTHING;
+    IF NOT FOUND THEN
+        SELECT * INTO installed FROM iori_openbao_lease.generations g WHERE g.id = requested_generation FOR UPDATE;
+        RETURN installed.phase = 'active' AND installed.signer_oid = login_oid AND installed.signer_name = signer
+            AND (SELECT count(*) FROM iori_openbao_lease.bindings b WHERE b.generation = requested_generation) = cardinality(enrollments)
+            AND NOT EXISTS (
+                SELECT input.enrollment, input.role_identity, input.policy_identity
+                    FROM unnest(enrollments, roles, policies) AS input(enrollment, role_identity, policy_identity)
+                EXCEPT
+                SELECT b.enrollment, b.role_identity, b.policy_identity FROM iori_openbao_lease.bindings b
+                    WHERE b.generation = requested_generation
+            );
+    END IF;
+    FOR binding IN SELECT * FROM unnest(enrollments, roles, policies) AS b(enrollment, role_identity, policy_identity)
+    LOOP
+        INSERT INTO iori_openbao_lease.bindings VALUES
+            (requested_generation, binding.enrollment, binding.role_identity, binding.policy_identity);
+    END LOOP;
+    RETURN true;
+END
+$$;
+
+-- The row lock serializes this reservation with the transition to draining.
+-- The signer must confirm WAL for the commit before returning a signature.
+CREATE FUNCTION iori_openbao_lease.reserve(requested_generation uuid, requested_enrollment bytea, seconds integer, policy_expiry timestamptz)
+RETURNS TABLE (issued_at timestamptz, valid_until timestamptz)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+BEGIN
+    IF seconds IS NULL OR seconds NOT BETWEEN 1 AND 30 OR octet_length(requested_enrollment) IS DISTINCT FROM 32 THEN
+        RETURN;
+    END IF;
+    PERFORM 1 FROM iori_openbao_lease.generations g
+        WHERE g.id = requested_generation AND g.phase = 'active' AND g.signer_name = session_user
+        AND g.signer_oid = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = session_user)
+        AND EXISTS (SELECT FROM iori_openbao_lease.bindings b WHERE b.generation = g.id AND b.enrollment = requested_enrollment)
+        FOR UPDATE;
+    IF NOT FOUND THEN
+        RETURN;
+    END IF;
+    issued_at := clock_timestamp();
+    valid_until := least(issued_at + make_interval(secs => seconds), policy_expiry);
+    IF valid_until <= issued_at THEN
+        RETURN;
+    END IF;
+    UPDATE iori_openbao_lease.generations g
+        SET reserved_until = greatest(g.reserved_until, valid_until)
+        WHERE g.id = requested_generation;
+    RETURN NEXT;
+END
+$$;
+
+CREATE FUNCTION iori_openbao_lease.drain(requested_generation uuid) RETURNS timestamptz
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    UPDATE iori_openbao_lease.generations g SET phase = CASE WHEN g.phase = 'active' THEN 'draining' ELSE g.phase END,
+        reserved_until = coalesce(g.reserved_until, clock_timestamp())
+        WHERE g.id = requested_generation
+        RETURNING g.reserved_until
+$$;
+
+CREATE FUNCTION iori_openbao_lease.retire(requested_generation uuid) RETURNS boolean
+LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $$
+    WITH finished AS (
+        UPDATE iori_openbao_lease.generations g SET phase = 'retired'
+            WHERE g.id = requested_generation AND (g.phase = 'retired'
+                OR (g.phase = 'draining' AND g.reserved_until <= clock_timestamp()))
+            RETURNING g.id
+    ) SELECT EXISTS (SELECT FROM finished)
+$$;
+
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA iori_openbao_lease FROM PUBLIC;
+GRANT USAGE ON SCHEMA iori_openbao_lease TO iori_openbao_lease_signer, iori_openbao_lease_manager;
+GRANT EXECUTE ON FUNCTION iori_openbao_lease.reserve(uuid, bytea, integer, timestamptz) TO iori_openbao_lease_signer;
+GRANT EXECUTE ON FUNCTION iori_openbao_lease.activate(uuid, name, bytea[], bytea[], bytea[]),
+    iori_openbao_lease.drain(uuid), iori_openbao_lease.retire(uuid) TO iori_openbao_lease_manager;
+GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_openbao_lease_signer, iori_openbao_lease_manager;
+COMMIT;

@@ -30,6 +30,12 @@ spec:
         name: iori-db-migrate-login
       {{- end }}
       dataChecksums: true
+      {{- if (($.Values.databaseOrder | default dict).bootstrap) }}
+      postInitTemplateSQLRefs:
+        configMapRefs:
+          - name: iori-db-order-bootstrap
+            key: template.sql
+      {{- end }}
       postInitApplicationSQL:
         - CREATE ROLE iori_owner NOLOGIN NOBYPASSRLS
         - CREATE ROLE iori_runtime NOLOGIN NOBYPASSRLS
