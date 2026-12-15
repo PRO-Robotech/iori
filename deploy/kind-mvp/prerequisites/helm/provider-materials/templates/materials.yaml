@@ -1,4 +1,5 @@
-{{- $profile := required "Set profile to openbao or zot." .Values.profile -}}
+{{- if ne .Values.profile "envoy" -}}
+{{- $profile := required "Set profile to envoy, openbao or zot." .Values.profile -}}
 {{- if not (has $profile (list "openbao" "zot")) -}}
 {{- fail "Set profile to openbao or zot." -}}
 {{- end -}}
@@ -111,3 +112,4 @@ immutable: true
 data:
 {{- toYaml (index $data $name) | nindent 2 }}
 {{ end }}
+{{- end }}

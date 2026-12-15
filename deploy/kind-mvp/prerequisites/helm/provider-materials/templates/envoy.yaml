@@ -1,0 +1,87 @@
+{{- if eq .Values.profile "envoy" -}}
+{{- if not (and .Release.IsInstall (eq .Release.Namespace "prt-envoy")) -}}
+{{- fail "Envoy Gateway materials require an install in prt-envoy." -}}
+{{- end -}}
+{{- $profile := "envoy-gateway-v1.10.1" -}}
+{{- $digestAnnotation := "iori.pro-robotech.io/envoy-material-digest" -}}
+{{- $tls := dict "type" "kubernetes.io/tls" "keys" (list "ca.crt" "tls.crt" "tls.key") -}}
+{{- $secrets := dict "envoy-gateway" $tls "envoy" $tls "envoy-rate-limit" $tls
+                   "envoy-oidc-hmac" (dict "type" "Opaque" "keys" (list "hmac-secret")) -}}
+{{- $existing := dict -}}
+{{- $data := dict -}}
+{{- range $name, $spec := $secrets -}}
+  {{- with lookup "v1" "Secret" $.Release.Namespace $name -}}
+    {{- $metadata := .metadata | default dict -}}
+    {{- $annotations := $metadata.annotations | default dict -}}
+    {{- $labels := $metadata.labels | default dict -}}
+    {{- $stored := .data | default dict -}}
+    {{- if not (and $metadata.uid (not $metadata.deletionTimestamp)
+                    (eq (get $annotations "meta.helm.sh/release-name") $.Release.Name)
+                    (eq (get $annotations "meta.helm.sh/release-namespace") $.Release.Namespace)
+                    (eq (get $labels "app.kubernetes.io/managed-by") $.Release.Service)
+                    (eq (get $labels "control-plane") "envoy-gateway")
+                    .immutable (eq .type $spec.type) (eq (len $stored) (len $spec.keys))) -}}
+      {{- fail (printf "Cannot reuse Envoy Gateway Secret %s: expected immutable material owned by this release." $name) -}}
+    {{- end -}}
+    {{- range $key := $spec.keys -}}
+      {{- $encoded := get $stored $key -}}
+      {{- if not (and (kindIs "string" $encoded) $encoded (eq ($encoded | b64dec | b64enc) $encoded)) -}}
+        {{- fail (printf "Cannot reuse Envoy Gateway Secret %s: invalid %s." $name $key) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $_ := set $existing $name (get $annotations $digestAnnotation) -}}
+    {{- $_ := set $data $name $stored -}}
+  {{- end -}}
+{{- end -}}
+
+{{- if $existing -}}
+  {{- if ne (len $existing) (len $secrets) -}}
+    {{- fail "Cannot reuse an incomplete set of Envoy Gateway materials." -}}
+  {{- end -}}
+  {{- $ca := get (index $data "envoy-gateway") "ca.crt" -}}
+  {{- if ne (len (get (index $data "envoy-oidc-hmac") "hmac-secret" | b64dec)) 32 -}}
+    {{- fail "Cannot reuse Envoy Gateway OIDC material: expected a 32-byte HMAC key." -}}
+  {{- end -}}
+  {{- range $name := list "envoy-gateway" "envoy" "envoy-rate-limit" -}}
+    {{- $material := index $data $name -}}
+    {{- if not (and (eq (get $material "ca.crt") $ca)
+                    (hasPrefix "-----BEGIN CERTIFICATE-----" ($ca | b64dec))
+                    (hasPrefix "-----BEGIN CERTIFICATE-----" (get $material "tls.crt" | b64dec))
+                    (hasPrefix "-----BEGIN RSA PRIVATE KEY-----" (get $material "tls.key" | b64dec))) -}}
+      {{- fail (printf "Cannot reuse Envoy Gateway TLS material %s: expected the shared CA and RSA PEM pair." $name) -}}
+    {{- end -}}
+  {{- end -}}
+{{- else -}}
+  {{- $ca := genCA "Envoy Gateway prt-envoy CA" 1826 -}}
+  {{- $controllerDNS := list "envoy-gateway" "envoy-gateway.prt-envoy"
+                             "envoy-gateway.prt-envoy.svc" "envoy-gateway.prt-envoy.svc.cluster.local" -}}
+  {{- $clientDNS := list "*.prt-envoy" -}}
+  {{- range $name, $dns := dict "envoy-gateway" $controllerDNS "envoy" $clientDNS "envoy-rate-limit" $clientDNS -}}
+    {{- $commonName := ternary "envoy-gateway" "*" (eq $name "envoy-gateway") -}}
+    {{- $leaf := genSignedCert $commonName nil $dns 1825 $ca -}}
+    {{- $_ := set $data $name (dict "ca.crt" ($ca.Cert | b64enc) "tls.crt" ($leaf.Cert | b64enc) "tls.key" ($leaf.Key | b64enc)) -}}
+  {{- end -}}
+  {{- $_ := set $data "envoy-oidc-hmac" (dict "hmac-secret" (randBytes 32)) -}}
+{{- end -}}
+{{- $digest := printf "sha256:%s" (dict "profile" $profile "namespace" .Release.Namespace "data" $data | mustToJson | sha256sum) -}}
+{{- range $name, $previous := $existing -}}
+  {{- if ne $previous $digest -}}
+    {{- fail (printf "Cannot reuse Envoy Gateway Secret %s: installed materials differ from the sealed v1.10.1 set." $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $name, $spec := $secrets }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+  labels:
+    control-plane: envoy-gateway
+  annotations:
+    {{ $digestAnnotation }}: {{ $digest | quote }}
+type: {{ $spec.type }}
+immutable: true
+data: {{- toYaml (index $data $name) | nindent 2 }}
+{{- end }}
+{{- end }}
