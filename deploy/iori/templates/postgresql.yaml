@@ -195,9 +195,7 @@ spec:
             matchLabels:
               cnpg.io/cluster: {{ .name | quote }}
         - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: iori-wal-owner
-              app.kubernetes.io/instance: iori-wal-owner
+            matchLabels: {{ include "iori.walOwnerLabels" ($genesis.ownerWorkload | default "iori-wal-owner") | fromJson | toYaml | nindent 14 }}
       ports:
         - {protocol: TCP, port: 5432}
     - from:

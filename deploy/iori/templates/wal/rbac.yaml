@@ -1,11 +1,12 @@
 {{- if .Values.walAdmission.enabled }}
 {{- $wal := .Values.walAdmission | default dict }}
 {{- $name := $wal.name | default "iori-mvp" }}
+{{- $workload := include "iori.walOwnerWorkload" . }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   namespace: {{ .Release.Namespace | quote }}
-  name: iori-wal-owner
+  name: {{ $workload }}
 automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -31,7 +32,7 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     namespace: {{ .Release.Namespace | quote }}
-    name: iori-wal-owner
+    name: {{ $workload }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -60,15 +61,9 @@ spec:
         scope: Namespaced
   matchConditions:
     - name: wal-owner
-      expression: {{ printf "request.userInfo.username == 'system:serviceaccount:%s:iori-wal-owner'" .Release.Namespace | quote }}
+      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" .Release.Namespace "workload" $workload) | quote }}
   validations:
-    - expression: >-
-        request.namespace == {{ .Release.Namespace | toJson }} &&
-        request.name == {{ $name | toJson }} &&
-        oldObject.metadata.generation == 1 &&
-        oldObject.spec.profile == 'kind-single-node' &&
-        oldObject.spec.generation == '0' && !oldObject.spec.active &&
-        object.spec.generation == '1' && object.spec.active
+    - expression: {{ include "iori.walGenesisTransition" (dict "namespace" .Release.Namespace "admission" $name) | quote }}
       message: The WAL owner can only publish the original Kind admission once.
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -91,6 +86,6 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     namespace: {{ .Release.Namespace | quote }}
-    name: iori-wal-owner
+    name: {{ $workload }}
 {{- end }}
 {{- end }}

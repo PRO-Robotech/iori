@@ -45,6 +45,7 @@
 {{- $openbaoOrigin := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $apiOrigin := "https://iori-api-projection.prt-iori.svc.cluster.local:11443" -}}
 {{- $walOrigin := "https://iori-wal-owner.prt-iori.svc.cluster.local:443" -}}
+{{- $walWorkload := include "iori.walOwnerWorkload" . -}}
 {{- $names := list "iori-vault-projection-proof" "iori-vault-projection-reconcile" -}}
 {{- range .Values.components -}}
   {{- $labels := dig "spec" "template" "metadata" "labels" (dict) . -}}
@@ -237,8 +238,8 @@ spec:
       ports: [{protocol: TCP, port: 11443}]
     - to:
         - podSelector:
-            matchLabels: {app.kubernetes.io/name: iori-wal-owner, app.kubernetes.io/instance: iori-wal-owner}
-      ports: [{protocol: TCP, port: 8443}]
+            matchLabels: {{ include "iori.walOwnerLabels" $walWorkload | fromJson | toYaml | nindent 14 }}
+      ports: [{protocol: TCP, port: {{ include "iori.walOwnerPort" $walWorkload }}}]
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: prt-openbao}

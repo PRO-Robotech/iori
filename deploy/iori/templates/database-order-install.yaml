@@ -12,7 +12,8 @@
 {{- $admission := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $wal.name }}
 {{- $intake := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" }}
 {{- $bootstrap := lookup "v1" "ConfigMap" $namespace "iori-db-order-bootstrap" }}
-{{- include "iori.requireKindWALGenesis" (dict "record" $admission "cluster" $cluster "intake" $intake "namespace" $namespace "installation" .Values.installationId) }}
+{{- include "iori.requireKindWALGenesis" (dict "record" $admission "cluster" $cluster "intake" $intake "namespace" $namespace
+    "installation" .Values.installationId "workload" (include "iori.walOwnerWorkload" .)) }}
 {{- $initdb := dig "spec" "bootstrap" "initdb" (dict) $cluster }}
 {{- $bootstrapRefs := dig "postInitApplicationSQLRefs" "configMapRefs" (list) $initdb }}
 {{- if not (and $bootstrap $bootstrap.immutable (not $bootstrap.metadata.deletionTimestamp)

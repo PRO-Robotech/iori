@@ -1,3 +1,30 @@
+{{- define "iori.walOwnerWorkload" -}}
+{{- $workload := (.Values.walAdmission | default dict).ownerWorkload | default "iori-wal-owner" -}}
+{{- if not (has $workload (list "iori-wal-owner" "iori-proxy")) -}}
+  {{- fail "walAdmission.ownerWorkload must be iori-wal-owner or iori-proxy" -}}
+{{- end -}}
+{{- if and (eq $workload "iori-proxy") (ne .Values.walAdmission.profile "kind-single-node") -}}
+  {{- fail "iori-proxy WAL requires the Kind single-node admission profile" -}}
+{{- end -}}
+{{- $workload -}}
+{{- end -}}
+
+{{- define "iori.walOwnerLabels" -}}
+{{- dict "app.kubernetes.io/name" . "app.kubernetes.io/instance" . | toJson -}}
+{{- end -}}
+
+{{- define "iori.walOwnerPort" -}}
+{{- ternary "10443" "8443" (eq . "iori-proxy") -}}
+{{- end -}}
+
+{{- define "iori.walPublisherIdentity" -}}
+{{- printf "request.userInfo.username == 'system:serviceaccount:%s:%s'" .namespace .workload -}}
+{{- end -}}
+
+{{- define "iori.walGenesisTransition" -}}
+{{- printf "request.namespace == %s && request.name == %s && oldObject.metadata.generation == 1 && oldObject.spec.profile == 'kind-single-node' && oldObject.spec.generation == '0' && !oldObject.spec.active && object.spec.generation == '1' && object.spec.active" (.namespace | toJson) (.admission | toJson) -}}
+{{- end -}}
+
 {{- define "iori.walGenesisIntake" -}}
 {{- $database := .Values.postgresql -}}
 {{- $wal := .Values.walAdmission -}}
@@ -36,8 +63,46 @@
                     "namespace" .Release.Namespace "cluster" $cluster "admission" $name
                     "admissionUid" $record.metadata.uid "admissionResourceVersion" (toString $record.metadata.resourceVersion)
                     "nonce" (randAlphaNum 48 | sha256sum) -}}
+{{- $workload := include "iori.walOwnerWorkload" . -}}
+{{- if eq $workload "iori-proxy" -}}
+  {{- include "iori.requireWALGenesisPublisher" (dict "namespace" .Release.Namespace "workload" $workload "admission" $name) -}}
+  {{- $_ := set $intake "ownerWorkload" $workload -}}
+{{- end -}}
 {{- $_ := set $intake "identity" ($intake | toJson | sha256sum) -}}
 {{- $intake | toJson -}}
+{{- end -}}
+
+{{- define "iori.requireWALGenesisPublisher" -}}
+{{- $namespace := .namespace -}}
+{{- $policy := lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicy" "" "iori-kind-wal-genesis" -}}
+{{- $binding := lookup "admissionregistration.k8s.io/v1" "ValidatingAdmissionPolicyBinding" "" "iori-kind-wal-genesis" -}}
+{{- $identity := include "iori.walPublisherIdentity" . -}}
+{{- $condition := include "iori.walGenesisTransition" . -}}
+{{- if not (and $policy $binding (not $policy.metadata.deletionTimestamp) (not $binding.metadata.deletionTimestamp)
+                 (eq $policy.spec.failurePolicy "Fail") (eq $binding.spec.policyName "iori-kind-wal-genesis")
+                 (deepEqual $policy.spec.matchConditions (list (dict "name" "wal-owner" "expression" $identity)))
+                 (eq (len $policy.spec.validations) 1) (eq (first $policy.spec.validations).expression $condition)
+                 (deepEqual $binding.spec.validationActions (list "Deny")) (empty $binding.spec.matchResources)) -}}
+  {{- fail "install the exact Kind WAL publication admission policy for the selected owner" -}}
+{{- end -}}
+{{- $rule := list (dict "apiGroups" (list "iori.pro-robotech.io") "apiVersions" (list "v1alpha1") "operations" (list "UPDATE")
+                        "resources" (list "waladmissions") "scope" "Namespaced") -}}
+{{- if not (and (deepEqual $policy.spec.matchConstraints.resourceRules $rule)
+                 (empty $policy.spec.matchConstraints.excludeResourceRules)
+                 (empty $policy.spec.matchConstraints.namespaceSelector)
+                 (empty $policy.spec.matchConstraints.objectSelector)) -}}
+  {{- fail "the Kind WAL publication policy must cover the selected admission update" -}}
+{{- end -}}
+{{- $role := lookup "rbac.authorization.k8s.io/v1" "Role" $namespace "iori-wal-admission-publisher" -}}
+{{- $roleBinding := lookup "rbac.authorization.k8s.io/v1" "RoleBinding" $namespace "iori-wal-admission-publisher" -}}
+{{- $grants := list (dict "apiGroups" (list "iori.pro-robotech.io") "resources" (list "waladmissions")
+                         "resourceNames" (list .admission) "verbs" (list "get" "update")) -}}
+{{- if not (and $role $roleBinding (not $role.metadata.deletionTimestamp) (not $roleBinding.metadata.deletionTimestamp)
+                 (deepEqual $role.rules $grants)
+                 (deepEqual $roleBinding.roleRef (dict "apiGroup" "rbac.authorization.k8s.io" "kind" "Role" "name" "iori-wal-admission-publisher"))
+                 (deepEqual $roleBinding.subjects (list (dict "kind" "ServiceAccount" "namespace" $namespace "name" .workload)))) -}}
+  {{- fail "the selected WAL owner requires the named one-shot admission publisher grant" -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "iori.requireKindWALGenesis" -}}
@@ -49,10 +114,12 @@
 {{- end -}}
 {{- $intake := (get ($intakeMap.data | default dict) "intake.json") | mustFromJson -}}
 {{- $identity := dig "metadata" "annotations" "iori.pro-robotech.io/wal-genesis-intake" "" $cluster -}}
+{{- $workload := .workload | default "iori-wal-owner" -}}
 {{- if not (and $intakeMap.immutable (not $intakeMap.metadata.deletionTimestamp)
                  (eq (toString $intake.version) "1") (eq $intake.profile "kind-single-node")
                  (eq $intake.namespace .namespace) (eq $intake.cluster $cluster.metadata.name)
                  (eq $intake.admission $record.metadata.name) (eq $intake.installationId .installation)
+                 (eq ($intake.ownerWorkload | default "iori-wal-owner") $workload)
                  (regexMatch `^[a-f0-9]{64}$` $identity) (eq $intake.identity $identity)
                  (not $cluster.metadata.deletionTimestamp) (eq (toString $cluster.spec.instances) "2")
                  (not $record.metadata.deletionTimestamp) (eq $record.metadata.uid $intake.admissionUid)

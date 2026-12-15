@@ -7,29 +7,42 @@
 {{- fail "api.database.kindGenesis requires the native API and the separate admitted Kind database in prt-iori" -}}
 {{- end -}}
 {{- $namespace := .Release.Namespace -}}
+{{- $workload := include "iori.walOwnerWorkload" . -}}
 {{- $record := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $wal.name -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
 {{- $input := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" -}}
-{{- include "iori.requireKindWALGenesis" (dict "record" $record "cluster" $cluster "intake" $input "namespace" $namespace "installation" .Values.installationId) -}}
-{{- $ownerDeployment := lookup "apps/v1" "Deployment" $namespace "iori-wal-owner" -}}
+{{- include "iori.requireKindWALGenesis" (dict "record" $record "cluster" $cluster "intake" $input "namespace" $namespace
+    "installation" .Values.installationId "workload" $workload) -}}
+{{- $ownerDeployment := lookup "apps/v1" "Deployment" $namespace $workload -}}
 {{- $ownerMetadata := dig "metadata" (dict) $ownerDeployment -}}
 {{- $ownerStatus := dig "status" (dict) $ownerDeployment -}}
 {{- $ownerImage := required "Kind Iori API requires the pinned walOwner.image" $walOwner.image -}}
+{{- $servingImage := $ownerImage -}}
+{{- $isProxy := eq $workload "iori-proxy" -}}
+{{- if $isProxy -}}
+  {{- $servingImage = required "Kind Iori API requires the pinned proxy.image for WAL" .Values.proxy.image -}}
+{{- end -}}
 {{- $ownerRevision := required "Kind Iori API requires the pinned walOwner.sourceRevision" $walOwner.sourceRevision -}}
+{{- $spec := dig "spec" "template" "spec" (dict) $ownerDeployment -}}
 {{- $serving := list -}}
-{{- range (dig "spec" "template" "spec" "containers" (list) $ownerDeployment) -}}
-  {{- if eq .name "iori-wal-owner" -}}{{- $serving = append $serving .image -}}{{- end -}}
+{{- range $spec.containers -}}
+  {{- if and (eq .name $workload) (or (not $isProxy) (deepEqual .args (list "proxy" "--config" "/var/run/iori/proxy/config.json"))) -}}
+    {{- $serving = append $serving .image -}}
+  {{- end -}}
 {{- end -}}
 {{- $starting := list -}}
-{{- range (dig "spec" "template" "spec" "initContainers" (list) $ownerDeployment) -}}
-  {{- if eq .name "genesis" -}}{{- $starting = append $starting .image -}}{{- end -}}
+{{- range $spec.initContainers -}}
+  {{- if and (eq .name "genesis") (or (not $isProxy) (deepEqual .args (list "genesis" "--config" "/var/run/iori/wal-genesis/config.json"))) -}}
+    {{- $starting = append $starting .image -}}
+  {{- end -}}
 {{- end -}}
 {{- if not (and $walOwner.enabled
                  (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $ownerImage)
+	                 (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $servingImage)
                  (regexMatch `^[a-f0-9]{40}$` $ownerRevision)
-                 (deepEqual $serving (list $ownerImage)) (deepEqual $starting (list $ownerImage))
+	                 (deepEqual $serving (list $servingImage)) (deepEqual $starting (list $ownerImage))
                  (eq (dig "spec" "template" "metadata" "labels" "app.kubernetes.io/version" "" $ownerDeployment) $ownerRevision)
-                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) "iori-wal-owner")
+	                 (eq (dig "annotations" "meta.helm.sh/release-name" "" $ownerMetadata) $workload)
                  (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $ownerMetadata) $namespace)
                  (not $ownerMetadata.deletionTimestamp)
                  (gt (int (get $ownerMetadata "generation")) 0)
@@ -38,7 +51,49 @@
                  (eq (int (get $ownerStatus "readyReplicas")) 1)
                  (eq (int (get $ownerStatus "updatedReplicas")) 1)
                  (eq (int (get $ownerStatus "availableReplicas")) 1)) -}}
-{{- fail "install and wait for the iori-wal-owner release before opening Iori API database access" -}}
+{{- fail (printf "install and wait for the %s release before opening Iori API database access" $workload) -}}
+{{- end -}}
+{{- if $isProxy -}}
+  {{- include "iori.requireWALGenesisPublisher" (dict "namespace" $namespace "workload" $workload "admission" $wal.name) -}}
+  {{- $configName := "" -}}
+  {{- range $spec.volumes -}}
+    {{- if eq .name "proxy-config" -}}
+      {{- $configName = dig "configMap" "name" "" . -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (regexMatch `^iori-proxy-config-[0-9a-f]{16}$` $configName) -}}
+    {{- fail "Kind WAL proxy requires its immutable listener configuration" -}}
+  {{- end -}}
+  {{- $config := lookup "v1" "ConfigMap" $namespace $configName -}}
+  {{- $raw := dig "data" "config.json" "" $config -}}
+  {{- if not (and $config.immutable (not $config.metadata.deletionTimestamp) $raw
+                  (eq $configName (printf "iori-proxy-config-%s" ($raw | sha256sum | trunc 16)))
+                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $config) $workload)
+                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $config) $namespace)
+                  (eq $spec.serviceAccountName $workload) (hasKey $spec "automountServiceAccountToken") (not $spec.automountServiceAccountToken)) -}}
+    {{- fail "Kind WAL proxy requires its immutable Helm-owned listener configuration and dedicated service account" -}}
+  {{- end -}}
+  {{- $listeners := mustFromJson $raw -}}
+  {{- $walListeners := list -}}
+  {{- range $listener := $listeners.listeners -}}
+    {{- if eq $listener.mode "postgres-wal" -}}
+      {{- $walListeners = append $walListeners $listener -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $expected := dict "name" "postgres-wal" "mode" "postgres-wal" "configFile" "/var/run/iori/wal-owner/config.json" -}}
+  {{- if not (and (eq (toString $listeners.version) "1") (deepEqual $walListeners (list $expected))) -}}
+    {{- fail "Kind WAL proxy is missing its native WAL serving mode" -}}
+  {{- end -}}
+  {{- $service := lookup "v1" "Service" $namespace "iori-wal-owner" -}}
+  {{- $labels := include "iori.walOwnerLabels" $workload | fromJson -}}
+  {{- if not (and $service (not $service.metadata.deletionTimestamp) (eq $service.spec.type "ClusterIP")
+                  (deepEqual $service.spec.selector $labels) (eq (len $service.spec.ports) 1)
+                  (eq (toString (first $service.spec.ports).port) "443")
+                  (eq (first $service.spec.ports).targetPort "postgres-wal")
+                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $service) $workload)
+                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $service) $namespace)) -}}
+    {{- fail "Kind WAL proxy requires the installed private WAL service and selector" -}}
+  {{- end -}}
 {{- end -}}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

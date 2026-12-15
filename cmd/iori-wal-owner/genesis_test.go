@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 func TestGenesisCLIValidatesArgumentsAndHidesConfiguration(t *testing.T) {
@@ -42,6 +44,36 @@ func TestGenesisCLIValidatesArgumentsAndHidesConfiguration(t *testing.T) {
 			if stdout.Len() != 0 || strings.TrimSpace(stderr.String()) != genesisUsage {
 				t.Fatal("invalid genesis arguments must return usage on stderr")
 			}
+		}
+	}
+}
+
+func TestGenesisIntakeBindsProxyOwnerToFreshReceipt(t *testing.T) {
+	const core = `{"admission":"iori-mvp","admissionResourceVersion":"7829","admissionUid":"a53cafb7-fcac-42c6-8f8d-6e18bff46c32","cluster":"iori-postgres","installationId":"test","namespace":"prt-iori","nonce":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","ownerWorkload":"iori-proxy","profile":"kind-single-node","version":1}`
+	withIdentity := func(raw string) []byte {
+		return []byte(strings.TrimSuffix(raw, "}") + `,"identity":"` + genesisDigest([]byte(raw)) + `"}`)
+	}
+	data := withIdentity(core)
+	config := genesisConfig{Namespace: "prt-iori", Cluster: "iori-postgres", Admission: "iori-mvp",
+		InstallationID: "test", NodeName: "kind-control-plane", OwnerWorkload: kubeobserve.KindWALGenesisProxy,
+		IntakeFile: writeGenesisFixture(t, data)}
+	intake, err := config.pinnedIntake()
+	if err != nil || intake.OwnerWorkload != kubeobserve.KindWALGenesisProxy || intake.Identity != genesisDigest([]byte(core)) {
+		t.Fatalf("proxy intake was not bound: %v", err)
+	}
+	legacy := config
+	legacy.OwnerWorkload = ""
+	if _, err := legacy.pinnedIntake(); err == nil {
+		t.Fatal("the old standalone owner accepted the proxy receipt")
+	}
+	for _, tampered := range [][]byte{
+		[]byte(strings.Replace(string(data), "iori-proxy", "unrelated", 1)),
+		withIdentity(strings.Replace(core, "iori-proxy", "unrelated", 1)),
+		[]byte(strings.Replace(string(data), `"namespace":"prt-iori"`, `"namespace":"foreign"`, 1)),
+	} {
+		config.IntakeFile = writeGenesisFixture(t, tampered)
+		if _, err := config.pinnedIntake(); err == nil {
+			t.Fatal("accepted an invalid proxy genesis intake")
 		}
 	}
 }

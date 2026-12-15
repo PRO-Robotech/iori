@@ -2,6 +2,7 @@ installationId: iori-mvp
 walAdmission:
   enabled: true
   name: iori-mvp
+  ownerWorkload: iori-wal-owner
 
 postgresql:
   enabled: true
@@ -79,6 +80,7 @@ admin:
 
 proxy:
   enabled: false
+  image: ""
 
 routeReference:
   enabled: false

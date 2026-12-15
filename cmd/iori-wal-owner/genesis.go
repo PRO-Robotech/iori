@@ -40,33 +40,35 @@ const (
 )
 
 type genesisConfig struct {
-	Origin                     string `json:"origin"`
-	CAFile                     string `json:"caFile"`
-	TokenFile                  string `json:"tokenFile"`
-	Namespace                  string `json:"namespace"`
-	Cluster                    string `json:"cluster"`
-	NodeName                   string `json:"nodeName"`
-	Admission                  string `json:"admission"`
-	InstallationID             string `json:"installationId"`
-	IntakeFile                 string `json:"intakeFile"`
-	PostgresCAFile             string `json:"postgresCAFile"`
-	ServerCertificateFile      string `json:"serverCertificateFile"`
-	ReplicationCertificateFile string `json:"replicationCertificateFile"`
-	PrimaryDSNFile             string `json:"primaryDSNFile"`
-	StandbyDSNFile             string `json:"standbyDSNFile"`
-	ConsumerDSNFile            string `json:"consumerDSNFile"`
+	Origin                     string                             `json:"origin"`
+	CAFile                     string                             `json:"caFile"`
+	TokenFile                  string                             `json:"tokenFile"`
+	Namespace                  string                             `json:"namespace"`
+	Cluster                    string                             `json:"cluster"`
+	NodeName                   string                             `json:"nodeName"`
+	Admission                  string                             `json:"admission"`
+	InstallationID             string                             `json:"installationId"`
+	OwnerWorkload              kubeobserve.KindWALGenesisWorkload `json:"ownerWorkload,omitempty"`
+	IntakeFile                 string                             `json:"intakeFile"`
+	PostgresCAFile             string                             `json:"postgresCAFile"`
+	ServerCertificateFile      string                             `json:"serverCertificateFile"`
+	ReplicationCertificateFile string                             `json:"replicationCertificateFile"`
+	PrimaryDSNFile             string                             `json:"primaryDSNFile"`
+	StandbyDSNFile             string                             `json:"standbyDSNFile"`
+	ConsumerDSNFile            string                             `json:"consumerDSNFile"`
 }
 
 type genesisIntakeData struct {
-	Version                  int                `json:"version"`
-	Profile                  walgenesis.Profile `json:"profile"`
-	InstallationID           string             `json:"installationId"`
-	Namespace                string             `json:"namespace"`
-	Cluster                  string             `json:"cluster"`
-	Admission                string             `json:"admission"`
-	AdmissionUID             string             `json:"admissionUid"`
-	AdmissionResourceVersion string             `json:"admissionResourceVersion"`
-	Nonce                    string             `json:"nonce"`
+	Version                  int                                `json:"version"`
+	Profile                  walgenesis.Profile                 `json:"profile"`
+	InstallationID           string                             `json:"installationId"`
+	Namespace                string                             `json:"namespace"`
+	Cluster                  string                             `json:"cluster"`
+	Admission                string                             `json:"admission"`
+	AdmissionUID             string                             `json:"admissionUid"`
+	AdmissionResourceVersion string                             `json:"admissionResourceVersion"`
+	Nonce                    string                             `json:"nonce"`
+	OwnerWorkload            kubeobserve.KindWALGenesisWorkload `json:"ownerWorkload,omitempty"`
 }
 
 type genesisIntake struct {
@@ -136,6 +138,7 @@ func (c genesisConfig) pinnedIntake() (genesisIntake, error) {
 	admissionUID, uidErr := uuid.Parse(intake.AdmissionUID)
 	nonce, nonceErr := hex.DecodeString(intake.Nonce)
 	if err != nil || intake.Version != 1 || intake.Profile != genesisProfile || c.NodeName == "" ||
+		!c.OwnerWorkload.Valid() || intake.OwnerWorkload != c.OwnerWorkload ||
 		intake.Namespace != c.Namespace || intake.Cluster != c.Cluster || intake.Admission != c.Admission ||
 		intake.InstallationID != c.InstallationID || uidErr != nil || admissionUID == uuid.Nil ||
 		admissionUID.String() != intake.AdmissionUID || intake.AdmissionResourceVersion == "" ||
@@ -252,6 +255,7 @@ func (c genesisConfig) publish(ctx context.Context) (kubeobserve.ResourceVersion
 	inventory := kubeobserve.KindWALGenesisInventoryConfig{
 		Origin: c.Origin, RootCAs: roots, Credentials: credentials, Timeout: genesisKubeBudget,
 		IntakeIdentity: intake.Identity, Namespace: c.Namespace, ClusterName: c.Cluster, NodeName: c.NodeName,
+		OwnerWorkload: intake.OwnerWorkload,
 	}
 	verification, verified, err := prepareGenesis(ctx, admission, inventory, intake, databases)
 	if err != nil {

@@ -164,8 +164,33 @@ spec:
   {{- $route = include "iori.routeReferenceProfile" . | fromJson -}}
   {{- $profiles = append $profiles $route -}}
 {{- end -}}
-{{- if empty $profiles -}}
-{{- fail "proxy requires at least one enabled registryOwner or routeReference" -}}
+{{- $wal := dict -}}
+{{- if (.Values.walOwner | default dict).enabled -}}
+  {{- if ne (include "iori.walOwnerWorkload" .) $name -}}
+    {{- fail "proxy WAL requires walAdmission.ownerWorkload=iori-proxy" -}}
+  {{- end -}}
+  {{- $wal = include "iori.kindWALOwnerProfile" . | fromJson -}}
+{{- else if eq (include "iori.walOwnerWorkload" .) $name -}}
+  {{- fail "the proxy must initialize WAL before starting with the WAL service account" -}}
+{{- end -}}
+{{- if and (empty $profiles) (empty $wal) -}}
+  {{- fail "proxy requires at least one enabled registryOwner or routeReference, or its WAL owner profile" -}}
+{{- end -}}
+{{- $image := "" -}}
+{{- $revision := "" -}}
+{{- if $wal -}}
+  {{- $image = required "proxy.image must pin the Iori adapter for a proxy with WAL" .Values.proxy.image -}}
+  {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
+    {{- fail "proxy.image must be pinned by SHA-256 digest" -}}
+  {{- end -}}
+  {{- $revision = $wal.revision -}}
+  {{- $runtime := deepCopy $wal -}}
+  {{- $_ := set $runtime "image" $image -}}
+  {{- $_ := set $runtime "projectedSources" (include "iori.walReadSources" $wal | fromJsonArray) -}}
+  {{- $profiles = append $profiles $runtime -}}
+{{- else -}}
+  {{- $image = (first $profiles).image -}}
+  {{- $revision = (first $profiles).revision -}}
 {{- end -}}
 {{- $nativeNames := list $name -}}
 {{- range $profiles -}}
@@ -176,9 +201,7 @@ spec:
     {{- fail "native proxy and prepackaged proxy provider resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
-{{- $image := (first $profiles).image -}}
-{{- $revision := (first $profiles).revision -}}
-{{- $portNumbers := dict "registry" 8443 "route-reference" 9443 -}}
+{{- $portNumbers := dict "registry" 8443 "route-reference" 9443 "postgres-wal" (include "iori.walOwnerPort" $name | int) -}}
 {{- $portNames := list -}}
 {{- $ports := list -}}
 {{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
@@ -203,7 +226,9 @@ spec:
   {{- $portNames = append $portNames $mode -}}
   {{- $pullSecrets = concat $pullSecrets ($profile.imagePullSecrets | default list) -}}
   {{- $egress = concat $egress $profile.egress -}}
-  {{- $ingressPorts = append $ingressPorts (dict "protocol" "TCP" "port" $mode) }}
+  {{- if ne $mode "postgres-wal" -}}
+    {{- $ingressPorts = append $ingressPorts (dict "protocol" "TCP" "port" $mode) -}}
+  {{- end }}
 ---
 {{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" $namespace) }}
 ---
@@ -221,6 +246,24 @@ spec:
 {{- $config := dict "version" 1 "listeners" $listeners | toJson -}}
 {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
 {{- $volumes = append $volumes (dict "name" "proxy-config" "configMap" (dict "name" $configName)) -}}
+{{- if $wal -}}
+  {{- $genesis := $wal.genesis | toJson -}}
+  {{- $genesisName := printf "iori-wal-genesis-config-%s" ($genesis | sha256sum | trunc 16) -}}
+  {{- $genesisSource := dict "configMap" (dict "name" $genesisName) -}}
+  {{- $genesisVolume := include "iori.walGenesisVolume" (dict "profile" $wal "configuration" $genesisSource) | fromJson -}}
+  {{- $volumes = append $volumes $genesisVolume }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $genesisName }}
+  namespace: {{ $namespace | quote }}
+immutable: true
+data:
+  config.json: {{ $genesis | quote }}
+---
+{{ include "iori.walInventoryRBAC" $wal }}
+{{- end -}}
 {{- $readyPort := last $portNames }}
 ---
 apiVersion: v1
@@ -231,6 +274,7 @@ metadata:
 immutable: true
 data:
   config.json: {{ $config | quote }}
+{{- if not $wal }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -238,6 +282,7 @@ metadata:
   name: {{ $name }}
   namespace: {{ $namespace | quote }}
 automountServiceAccountToken: false
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -249,14 +294,21 @@ spec:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   policyTypes: [Ingress, Egress]
   ingress:
+    {{- if $ingressPorts }}
     - from:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: iori-api
               app.kubernetes.io/instance: iori-api
       ports: {{ $ingressPorts | toYaml | nindent 8 }}
+    {{- end }}
+    {{- if $wal }}
+    - from: {{ $wal.ingressPeers | toYaml | nindent 8 }}
+      ports: [{protocol: TCP, port: postgres-wal}]
+    {{- end }}
   egress:
     {{- $egress | uniq | toYaml | nindent 4 }}
+    {{- if $ingressPorts }}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: kube-system}
@@ -265,6 +317,7 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
+    {{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -288,6 +341,9 @@ spec:
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
+        {{- if $wal }}
+        kubernetes.io/hostname: {{ $wal.node | quote }}
+        {{- end }}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -297,6 +353,10 @@ spec:
           type: RuntimeDefault
       {{- with $pullSecrets }}
       imagePullSecrets: {{ . | uniq | toYaml | nindent 8 }}
+      {{- end }}
+      {{- if $wal }}
+      initContainers:
+        {{- include "iori.walGenesisContainer" $wal | nindent 8 }}
       {{- end }}
       containers:
         - name: {{ $name }}

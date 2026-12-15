@@ -239,6 +239,29 @@ func TestReadKindWALGenesisInventoryDiscoveryAndPins(t *testing.T) {
 	}
 }
 
+func TestReadKindWALGenesisInventoryRequiresTheBoundProxyFence(t *testing.T) {
+	f := newGenesisFixture(t)
+	config := f.config(t)
+	policies := f.objects[testGenesisPolicyURL]["items"].([]genesisTestObject)
+	fence := policies[0]["spec"].(json.RawMessage)
+	config.OwnerWorkload = KindWALGenesisProxy
+	if _, err := ReadKindWALGenesisInventory(t.Context(), config); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("the proxy accepted a standalone WAL fence: %v", err)
+	}
+	policies[0]["spec"] = json.RawMessage(strings.ReplaceAll(string(fence), "iori-wal-owner", "iori-proxy"))
+	if _, err := ReadKindWALGenesisInventory(t.Context(), config); err != nil {
+		t.Fatalf("the proxy fence could not be read: %v", err)
+	}
+	config.OwnerWorkload = KindWALGenesisStandalone
+	if _, err := ReadKindWALGenesisInventory(t.Context(), config); !errors.Is(err, ErrInvalidResponse) {
+		t.Fatalf("the standalone owner accepted a proxy WAL fence: %v", err)
+	}
+	config.OwnerWorkload = KindWALGenesisWorkload("unrelated")
+	if _, err := ReadKindWALGenesisInventory(t.Context(), config); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("unrecognized bootstrap owner was not rejected before the read: %v", err)
+	}
+}
+
 func TestReadKindWALGenesisInventoryHelmSQLRefs(t *testing.T) {
 	observation := genesisTestObject{"name": "iori-wal-observation-sql", "key": "observation.sql"}
 	genesis := genesisTestObject{"name": "iori-wal-genesis-intake", "key": "genesis.sql"}

@@ -37,6 +37,20 @@ const (
 	cnpgDataMount           = "/var/lib/postgresql/data"
 )
 
+// KindWALGenesisWorkload identifies the two supported owners of the initial
+// database fence. An omitted workload identifies the original standalone owner.
+type KindWALGenesisWorkload string
+
+const (
+	KindWALGenesisStandalone KindWALGenesisWorkload = "iori-wal-owner"
+	KindWALGenesisProxy      KindWALGenesisWorkload = "iori-proxy"
+)
+
+// Valid reports whether the workload has a canonical, named database fence.
+func (w KindWALGenesisWorkload) Valid() bool {
+	return w == "" || w == KindWALGenesisStandalone || w == KindWALGenesisProxy
+}
+
 // KindWALGenesisInventoryConfig is used only by the Kind genesis witness.
 // For discovery, set the installation's Namespace, ClusterName, IntakeIdentity
 // and optionally NodeName. Pin the returned Topology and NodeUID on later reads.
@@ -50,6 +64,7 @@ type KindWALGenesisInventoryConfig struct {
 	NodeName       string
 	Topology       walauthority.CNPGTopology
 	IntakeIdentity string
+	OwnerWorkload  KindWALGenesisWorkload
 	NodeUID        string
 }
 
@@ -100,7 +115,7 @@ func ReadKindWALGenesisInventory(ctx context.Context, config KindWALGenesisInven
 
 func (c KindWALGenesisInventoryConfig) validScope() bool {
 	digest, err := hex.DecodeString(c.IntakeIdentity)
-	if !dnsLabel.MatchString(c.Namespace) || !dnsLabel.MatchString(c.ClusterName) || len(c.ClusterName) > 60 ||
+	if !c.OwnerWorkload.Valid() || !dnsLabel.MatchString(c.Namespace) || !dnsLabel.MatchString(c.ClusterName) || len(c.ClusterName) > 60 ||
 		(c.NodeName != "" && !dnsSubdomain(c.NodeName)) || err != nil || len(digest) != sha256.Size ||
 		hex.EncodeToString(digest) != c.IntakeIdentity || bytes.Equal(digest, make([]byte, sha256.Size)) {
 		return false
@@ -604,18 +619,25 @@ func (r kindGenesisReader) readGenesisFence(ctx context.Context, c KindWALGenesi
 }
 
 func validGenesisFence(policy genesisObject, c KindWALGenesisInventoryConfig) bool {
+	if !c.OwnerWorkload.Valid() {
+		return false
+	}
+	workload := c.OwnerWorkload
+	if workload == "" {
+		workload = KindWALGenesisStandalone
+	}
 	expected := fmt.Sprintf(`{
 		"podSelector":{"matchLabels":{"cnpg.io/cluster":%q}},
 		"policyTypes":["Ingress"],
 		"ingress":[
 			{"from":[
 				{"podSelector":{"matchLabels":{"cnpg.io/cluster":%q}}},
-				{"podSelector":{"matchLabels":{"app.kubernetes.io/name":"iori-wal-owner","app.kubernetes.io/instance":"iori-wal-owner"}}}
+				{"podSelector":{"matchLabels":{"app.kubernetes.io/name":%q,"app.kubernetes.io/instance":%q}}}
 			],"ports":[{"protocol":"TCP","port":5432}]},
 			{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"prt-cnpg"}}}],
 			"ports":[{"protocol":"TCP","port":8000}]}
 		]
-	}`, c.ClusterName, c.ClusterName)
+	}`, c.ClusterName, c.ClusterName, workload, workload)
 	return policy.deleting == nil && policy.annotations[genesisIntakeAnnotation] == c.IntakeIdentity && sameGenesisJSON(policy.spec, expected)
 }
 

@@ -3,6 +3,7 @@
 
 from base64 import b64decode
 from copy import deepcopy
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -34,7 +35,8 @@ def kube_documents():
         "/api": {"kind": "APIVersions", "versions": ["v1"]},
         "/api/v1": discovery("v1", [(name, kind, True) for name, kind in [
             ("configmaps", "ConfigMap"), ("secrets", "Secret"), ("services", "Service"),
-            ("serviceaccounts", "ServiceAccount"),
+            ("serviceaccounts", "ServiceAccount"), ("pods", "Pod"),
+            ("persistentvolumeclaims", "PersistentVolumeClaim"),
         ]]),
         "/version": {"major": "1", "minor": "36", "gitVersion": "v1.36.1"},
         "/api/v1/namespaces/prt-zot/configmaps/zot-ca": {
@@ -51,6 +53,12 @@ def kube_documents():
     for group, resources in {
         "apps/v1": [("deployments", "Deployment", True)],
         "networking.k8s.io/v1": [("networkpolicies", "NetworkPolicy", True)],
+        "admissionregistration.k8s.io/v1": [
+            ("validatingadmissionpolicies", "ValidatingAdmissionPolicy", False),
+            ("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", False),
+        ],
+        "iori.pro-robotech.io/v1alpha1": [("waladmissions", "WALAdmission", True)],
+        "postgresql.cnpg.io/v1": [("clusters", "Cluster", True)],
         "rbac.authorization.k8s.io/v1": [
             ("roles", "Role", True), ("rolebindings", "RoleBinding", True),
             ("clusterroles", "ClusterRole", False), ("clusterrolebindings", "ClusterRoleBinding", False),
@@ -137,11 +145,14 @@ class ProxyRenderTests(unittest.TestCase):
         }))
         cls.kubeconfig.chmod(0o600)
 
-    def render(self, values, expected=None, server=True):
+    def setUp(self):
+        self.server.documents = kube_documents()
+
+    def render(self, values, expected=None, server=True, release="iori-proxy", chart=CHART):
         inputs = Path(self.work.name) / "values.json"
         inputs.write_text(json.dumps(values))
         proc = subprocess.run([
-            "helm", "template", "iori-proxy", str(CHART), "-n", NAMESPACE,
+            "helm", "template", release, str(chart), "-n", NAMESPACE,
             "--kubeconfig", str(self.kubeconfig), f"--dry-run={'server' if server else 'client'}",
             "--disable-openapi-validation", "--skip-crds", "-f", str(inputs),
         ], text=True, capture_output=True, timeout=15)
@@ -254,6 +265,172 @@ class ProxyRenderTests(unittest.TestCase):
         self.render(duplicate, expected="prepackaged proxy provider resources")
         values["routeReference"]["bindings"][0]["service"]["namespace"] = "foreign"
         self.render(values, expected="Service must be an exact name in the expected scope")
+
+    def add_installed_resource(self, kind, document, release):
+        plural = {
+            "ServiceAccount": "serviceaccounts", "Role": "roles", "RoleBinding": "rolebindings",
+            "ValidatingAdmissionPolicy": "validatingadmissionpolicies",
+            "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings",
+            "WALAdmission": "waladmissions", "Cluster": "clusters", "ConfigMap": "configmaps",
+            "Pod": "pods", "PersistentVolumeClaim": "persistentvolumeclaims",
+            "Service": "services", "Deployment": "deployments",
+        }[kind]
+        prefix = "/api/v1" if document["apiVersion"] == "v1" else "/apis/" + document["apiVersion"]
+        meta = document["metadata"]
+        if meta.get("namespace"):
+            prefix += f"/namespaces/{meta['namespace']}"
+        if release:
+            meta.setdefault("annotations", {}).update({
+                "meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": NAMESPACE,
+            })
+        self.server.documents[f"{prefix}/{plural}/{meta['name']}"] = document
+
+    def install_wal_fixture(self):
+        wal = {"profile": "kind-single-node", "ownerWorkload": "iori-proxy"}
+        record_values = {"walAdmission": {**wal, "enabled": True}, "postgresql": {"enabled": False}}
+        records = self.render(record_values, server=False, release="iori-wal-record")
+        self.assertEqual(records["ServiceAccount", "iori-proxy"]["automountServiceAccountToken"], False)
+        grant = records["Role", "iori-wal-admission-publisher"]["rules"]
+        self.assertEqual(grant, [{"apiGroups": ["iori.pro-robotech.io"], "resources": ["waladmissions"],
+                                  "resourceNames": ["iori-mvp"], "verbs": ["get", "update"]}])
+        bound = records["RoleBinding", "iori-wal-admission-publisher"]["subjects"]
+        self.assertEqual(bound, [{"kind": "ServiceAccount", "name": "iori-proxy", "namespace": NAMESPACE}])
+        guard = records["ValidatingAdmissionPolicy", "iori-kind-wal-genesis"]["spec"]
+        self.assertIn("system:serviceaccount:prt-iori:iori-proxy", guard["matchConditions"][0]["expression"])
+        self.assertIn("oldObject.spec.generation == '0' && !oldObject.spec.active", guard["validations"][0]["expression"])
+        self.assertIn("object.spec.generation == '1' && object.spec.active", guard["validations"][0]["expression"])
+        policy = records["ValidatingAdmissionPolicy", "iori-kind-wal-genesis"]
+        admission = records["WALAdmission", "iori-mvp"]
+        admission["metadata"].update(uid=UID, resourceVersion="11", generation=1)
+        for (kind, _), document in records.items():
+            self.add_installed_resource(kind, document, "iori-wal-record")
+
+        db_values = yaml.safe_load((CHART.parent / "kind-mvp/prerequisites/iori-postgres.yaml").read_text())
+        db_values["walAdmission"].update(wal)
+        for key, file in (("walObservationSQL", "wal-observation-functions.sql"), ("walGenesisSQL", "wal-genesis.sql")):
+            db_values["postgresql"][key] = (CHART.parent / "postgresql" / file).read_text()
+        bootstrap = self.render(db_values, release="iori-postgres")
+        intake = bootstrap["ConfigMap", "iori-wal-genesis-intake"]
+        bound = json.loads(intake["data"]["intake.json"])
+        self.assertEqual(bound["ownerWorkload"], "iori-proxy")
+        identity = bound.pop("identity")
+        self.assertEqual(identity, sha256(json.dumps(bound, separators=(",", ":"), sort_keys=True).encode()).hexdigest())
+        cluster = bootstrap["Cluster", "iori-postgres"]
+        self.assertEqual(cluster["metadata"]["annotations"]["iori.pro-robotech.io/wal-genesis-intake"], identity)
+        peers = bootstrap["NetworkPolicy", "iori-wal-genesis-fence"]["spec"]["ingress"][0]["from"]
+        self.assertEqual(peers[-1], {"podSelector": {"matchLabels": {
+            "app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
+        }}})
+        cluster_uid = "20000000-1234-4234-8234-000000000000"
+        cluster["metadata"]["uid"] = cluster_uid
+        cluster["status"] = {"readyInstances": 2, "currentPrimary": "iori-postgres-1", "targetPrimary": "iori-postgres-1"}
+        self.add_installed_resource("Cluster", cluster, "iori-postgres")
+        self.add_installed_resource("ConfigMap", intake, "iori-postgres")
+        for index in (1, 2):
+            name = f"iori-postgres-{index}"
+            self.add_installed_resource("Pod", {
+                "apiVersion": "v1", "kind": "Pod", "metadata": {
+                    "name": name, "namespace": NAMESPACE, "uid": f"{index + 2}0000000-1234-4234-8234-000000000000",
+                    "labels": {"cnpg.io/cluster": "iori-postgres"},
+                    "ownerReferences": [{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
+                                         "name": "iori-postgres", "uid": cluster_uid, "controller": True}],
+                },
+                "spec": {"nodeName": "iori-control-plane"},
+                "status": {"phase": "Running", "podIP": f"10.244.0.{index + 1}",
+                           "conditions": [{"type": "Ready", "status": "True"}]},
+            }, None)
+            self.add_installed_resource("PersistentVolumeClaim", {
+                "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": name, "namespace": NAMESPACE},
+                "spec": {"volumeName": f"pvc-original-{index}"}, "status": {"phase": "Bound"},
+            }, None)
+
+        values = provider_values()
+        values["routeReference"]["enabled"] = False
+        values["walAdmission"].update(wal)
+        values["proxy"]["image"] = IMAGE
+        values["walOwner"] = {
+            "enabled": True, "image": "fixture.test/iori-wal-owner@sha256:" + "d" * 64, "sourceRevision": REVISION,
+            "callerUri": "spiffe://fixture.test/api/wal",
+            "kubernetes": {"apiServerIP": "10.96.0.1"},
+            "materialFiles": {key: f"wal {key}" for key in ("tls.crt", "tls.key", "client-ca.crt")},
+        }
+        return values, policy, admission, intake
+
+    def test_proxy_render_consumes_the_exact_wal_record_and_separates_mounts(self):
+        values, policy, _, intake = self.install_wal_fixture()
+        release = self.render(values)
+        self.assertEqual([name for kind, name in release if kind == "Deployment"], ["iori-proxy"])
+        self.assertFalse({kind for kind, _ in release} & {"ServiceAccount", "Job", "Pod", "CronJob"})
+        pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "iori-proxy")
+        owner, = pod["containers"]
+        start, = pod["initContainers"]
+        self.assertEqual(owner["image"], IMAGE)
+        self.assertEqual(start["image"], values["walOwner"]["image"])
+        self.assertEqual(start["args"], ["genesis", "--config", "/var/run/iori/wal-genesis/config.json"])
+        self.assertEqual([mount["name"] for mount in start["volumeMounts"]], ["genesis-material"])
+        self.assertNotIn("genesis-material", [mount["name"] for mount in owner["volumeMounts"]])
+        self.assertEqual(pod["nodeSelector"]["kubernetes.io/hostname"], "iori-control-plane")
+        volumes = {item["name"]: item for item in pod["volumes"]}
+        init_sources = volumes["genesis-material"]["projected"]["sources"]
+        reader_sources = volumes["postgres-wal"]["projected"]["sources"]
+        self.assertIn("iori-db-wal-genesis-connection", [item["secret"]["name"] for item in init_sources if "secret" in item])
+        self.assertNotIn("iori-db-wal-genesis-connection", [item["secret"]["name"] for item in reader_sources if "secret" in item])
+        for sources in (init_sources, reader_sources):
+            self.assertEqual([source["serviceAccountToken"] for source in sources if "serviceAccountToken" in source],
+                             [{"expirationSeconds": 600, "path": "token"}])
+        service = release["Service", "iori-wal-owner"]["spec"]
+        self.assertEqual(service["ports"][0]["targetPort"], "postgres-wal")
+        self.assertIn({"name": "postgres-wal", "containerPort": 10443, "protocol": "TCP"}, owner["ports"])
+        self.assertEqual(owner["readinessProbe"]["tcpSocket"]["port"], "postgres-wal")
+        self.assertEqual(release["RoleBinding", "iori-wal-owner"]["subjects"][0]["name"], "iori-proxy")
+        bad = deepcopy(policy["spec"])
+        policy["spec"]["validations"][0]["expression"] = "true"
+        self.render(values, expected="exact Kind WAL publication admission policy")
+        policy["spec"] = bad
+        original = intake["data"]["intake.json"]
+        intake["data"]["intake.json"] = original.replace("iori-proxy", "iori-wal-owner")
+        self.render(values, expected="exact prepared Kind database")
+
+    def test_database_ingress_requires_published_wal_and_ready_proxy(self):
+        values, _, admission, intake = self.install_wal_fixture()
+        proxy = self.render(values)
+        deployment = proxy["Deployment", "iori-proxy"]
+        deployment["metadata"]["generation"] = 1
+        deployment["status"] = {"observedGeneration": 1, "replicas": 1, "readyReplicas": 1,
+                                "updatedReplicas": 1, "availableReplicas": 1}
+        self.add_installed_resource("Deployment", deployment, "iori-proxy")
+        self.add_installed_resource("Service", proxy["Service", "iori-wal-owner"], "iori-proxy")
+        config = next(resource for (kind, name), resource in proxy.items()
+                      if kind == "ConfigMap" and name.startswith("iori-proxy-config-"))
+        self.add_installed_resource("ConfigMap", config, "iori-proxy")
+
+        # Isolate the exact consumer template from the API's unrelated TLS,
+        # Kaname and application startup material requirements.
+        chart = Path(self.work.name) / "database-ingress"
+        chart.mkdir()
+        (chart / "templates").mkdir()
+        (chart / "Chart.yaml").write_text("apiVersion: v2\nname: database-ingress\nversion: 0.1.0\n")
+        for name in ("_genesis.tpl", "kind-database-ingress.yaml"):
+            (chart / "templates" / name).write_text((CHART / "templates/wal" / name).read_text())
+        (chart / "templates/wal-owner.yaml").write_text((CHART / "templates/wal-owner.yaml").read_text())
+        values["api"] = {"enabled": True, "database": {"kindGenesis": True}}
+        values["installationId"] = "iori-mvp"
+        values["vaultRoute"] = {"enabled": False}
+        values["postgresql"]["name"] = "iori-postgres"
+        values["walAdmission"]["name"] = "iori-mvp"
+        kwargs = {"release": "iori-api", "chart": chart}
+        self.render(values, expected="lacks the committed generation-one WAL admission", **kwargs)
+        admission["metadata"].update(generation=2, resourceVersion="12")
+        admission["spec"].update(active=True, generation="1",
+                                 genesisIntakeIdentity=json.loads(intake["data"]["intake.json"])["identity"])
+        ready = self.render(values, **kwargs)
+        self.assertIn(("NetworkPolicy", "iori-postgres-clients"), ready)
+        deployment["status"]["readyReplicas"] = 0
+        self.render(values, expected="wait for the iori-proxy release", **kwargs)
+        deployment["status"]["readyReplicas"] = 1
+        config["data"]["config.json"] = '{"version":1,"listeners":[]}'
+        self.render(values, expected="immutable Helm-owned listener configuration", **kwargs)
 
 
 if __name__ == "__main__":
