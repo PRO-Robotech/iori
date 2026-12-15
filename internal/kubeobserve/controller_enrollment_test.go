@@ -204,7 +204,7 @@ func TestControllerEnrollmentSecretInvalidReadyIsNotReusable(t *testing.T) {
 			case "expired key":
 				raw := world.secret.Data[ControllerCredentialProfileKey]
 				world.secret.Data[ControllerCredentialProfileKey] = bytes.Replace(raw,
-					[]byte(material.KeyExpiresAt.Format(time.RFC3339Nano)), []byte("2020-01-01T00:00:00Z"), 1)
+					[]byte(input.KeyExpiresAt.Format(time.RFC3339Nano)), []byte("2020-01-01T00:00:00Z"), 1)
 			}
 			world.mu.Unlock()
 			fresh := world.fence(t)
