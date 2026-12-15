@@ -227,7 +227,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
                     old_match, previous = old[key]
                     match, rule = actual[key]
                     self.assertEqual(match, old_match)
-                    self.assertEqual(rule["filters"], previous["filters"])
+                    self.assertEqual(rule.get("filters", []), previous.get("filters", []))
                     self.assertEqual(rule.get("backendRefs"), previous.get("backendRefs"))
                 for method, path in STEP_UP:
                     match, rule = actual[(method, path)]
