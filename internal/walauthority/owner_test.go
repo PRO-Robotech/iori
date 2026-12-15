@@ -343,7 +343,6 @@ func TestWALOwnerRejectsInvalidAdditionalCallers(t *testing.T) {
 	proof := OwnerCaller{URI: "spiffe://infra.example/projection-proof", SPKISHA256: sha256.Sum256([]byte("proof key"))}
 	reconciler := OwnerCaller{URI: "spiffe://infra.example/projection-reconcile", SPKISHA256: sha256.Sum256([]byte("reconcile key"))}
 	other := OwnerCaller{URI: "spiffe://infra.example/other", SPKISHA256: sha256.Sum256([]byte("other key"))}
-	cfg := testOwnerConfig()
 	for name, callers := range map[string][]OwnerCaller{
 		"missing pin":       {{URI: reader.URI}},
 		"invalid URI":       {{URI: "spiffe://infra.example/reader#", SPKISHA256: reader.SPKISHA256}},
