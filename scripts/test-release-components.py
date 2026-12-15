@@ -1274,7 +1274,7 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v43_requires_the_combined_installation_assets(self):
         self.assertEqual(self.metadata["version"], 43)
         self.assertEqual(set(self.metadata["components"]), set(V41_COMPONENTS))
-        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215020000")
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215030000")
         wal = "deploy/postgresql/wal-genesis.sql"
         self.assertEqual((self.bundle / wal).read_bytes(), (SCRIPTS.parent / wal).read_bytes())
         self.assert_packaged_helm_assets(V43_HELM_ADDITIONS)
