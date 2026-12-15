@@ -1,0 +1,6 @@
+apiVersion: v2
+name: kaname-test-mailbox
+description: Local TLS mailbox for synthetic Kaname registration on Kind
+type: application
+version: 0.1.0
+appVersion: "1.35.1"

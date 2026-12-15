@@ -45,6 +45,10 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 После инфраструктуры установите PostgreSQL Iori, затем Kaname с собственной базой CNPG. Версия установленного Kaname и descriptor Iori должны соответствовать одному пину. `$KANAME_CA` из первого этапа содержит публичный CA точного HTTPS issuer. Укажите его до запуска OpenBao, поскольку `initialize` выполняется на новом хранилище один раз. [Входы Kaname](kaname/README.md) · [JWT OpenBao](helm/openbao-jwt-bootstrap/README.md)
 
+В проверенном пакете Iori укажите `KANAME_CATALOG` и `KANAME_INSTALLATION` на `contracts/kaname-catalog.iam.yaml` и `contracts/kaname-installation.iam.yaml`. При установке из исходного Git-дерева той же ревизии их пути — `deploy/kaname/iori.iam.yaml` и `deploy/kaname/iori-installation.iam.yaml`.
+
+Для синтетической регистрации в Kind установите `kaname-mailbox` первым релизом в `prt-kaname` и укажите его SMTP endpoint в values Kaname. Для площадки с рабочей доставкой писем укажите её штатный релей. [Тестовый SMTPS и команды приёмки](helm/kaname-test-mailbox/README.md)
+
 ```bash
 helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace --wait --skip-crds \
   -f "$prereq/iori-postgres.yaml" \
@@ -53,8 +57,8 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
 helm install kaname "$prereq/helm/kaname-installation-0.1.0.tgz" \
   -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
   -f "$KANAME_VALUES" \
-  --set-file "publication.manifests.iori\.iam\.yaml=$prereq/../../kaname/iori.iam.yaml" \
-  --set-file "publication.manifests.iori-installation\.iam\.yaml=$prereq/../../kaname/iori-installation.iam.yaml"
+  --set-file "publication.manifests.iori\.iam\.yaml=$KANAME_CATALOG" \
+  --set-file "publication.manifests.iori-installation\.iam\.yaml=$KANAME_INSTALLATION"
 
 helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure

@@ -1,0 +1,148 @@
+{{- if not (kindIs "bool" .Values.enabled) -}}
+{{- fail "The synthetic mailbox requires a boolean enabled value." -}}
+{{- end -}}
+{{- if .Values.enabled -}}
+{{- if ne .Release.Namespace "prt-kaname" -}}
+{{- fail "The synthetic mailbox must run in prt-kaname." -}}
+{{- end -}}
+{{- $image := required "A digest-pinned Mailpit image is required." .Values.image -}}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
+{{- fail "Mailpit image must be pinned by SHA-256 digest." -}}
+{{- end -}}
+{{- $certificate := required "tls.certificate is required for implicit SMTP TLS." .Values.tls.certificate -}}
+{{- $key := required "tls.privateKey is required for implicit SMTP TLS." .Values.tls.privateKey -}}
+{{- $labels := dict "app.kubernetes.io/name" "kaname-mailbox" "app.kubernetes.io/instance" .Release.Name -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kaname-mailbox-tls
+  namespace: {{ .Release.Namespace }}
+type: kubernetes.io/tls
+data:
+  tls.crt: {{ $certificate | b64enc | quote }}
+  tls.key: {{ $key | b64enc | quote }}
+  # An undistributed password prevents API injection while preserving inbox reads.
+  send-api.htpasswd: {{ htpasswd "mailbox-ingest" (randAlphaNum 48) | b64enc | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kaname-mailbox
+  namespace: {{ .Release.Namespace }}
+spec:
+  clusterIP: None
+  selector: {{ $labels | toYaml | nindent 4 }}
+  ports:
+    - name: smtps
+      protocol: TCP
+      port: 2465
+      targetPort: smtps
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: kaname-mailbox
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prt-kaname
+          podSelector:
+            matchLabels:
+              app: kaname
+      ports:
+        - {protocol: TCP, port: 2465}
+  egress: []
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: kaname-mailbox
+  namespace: {{ .Release.Namespace }}
+spec:
+  serviceName: kaname-mailbox
+  replicas: 1
+  selector:
+    matchLabels: {{ $labels | toYaml | nindent 6 }}
+  template:
+    metadata:
+      labels: {{ $labels | toYaml | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      nodeSelector:
+        kubernetes.io/os: linux
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: mailbox
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MP_SMTP_BIND_ADDR
+              value: "[$(POD_IP)]:2465"
+            - name: MP_SMTP_TLS_CERT
+              value: /etc/mailbox/tls/tls.crt
+            - name: MP_SMTP_TLS_KEY
+              value: /etc/mailbox/tls/tls.key
+            - name: MP_SMTP_REQUIRE_TLS
+              value: "true"
+            - name: MP_UI_BIND_ADDR
+              value: "127.0.0.1:8025"
+            - name: MP_ALLOWED_HOSTS
+              value: "127.0.0.1,localhost"
+            - name: MP_SEND_API_AUTH_FILE
+              value: /etc/mailbox/tls/send-api.htpasswd
+            - name: MP_DATABASE
+              value: /data/mailpit.db
+            - name: MP_MAX_MESSAGES
+              value: "100"
+            - name: MP_MAX_MESSAGE_SIZE
+              value: "1"
+            - name: MP_DISABLE_VERSION_CHECK
+              value: "true"
+          ports:
+            - {name: smtps, containerPort: 2465, protocol: TCP}
+          readinessProbe:
+            exec:
+              command: ["/mailpit", "readyz", "--listen", "127.0.0.1:8025"]
+            periodSeconds: 3
+            timeoutSeconds: 2
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {cpu: 200m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - {name: tls, mountPath: /etc/mailbox/tls, readOnly: true}
+            - {name: data, mountPath: /data}
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tls
+          secret:
+            secretName: kaname-mailbox-tls
+            defaultMode: 0440
+        - name: data
+          emptyDir:
+            sizeLimit: 64Mi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 8Mi
+{{- end }}
