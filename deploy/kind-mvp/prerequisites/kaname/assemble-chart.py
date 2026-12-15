@@ -69,9 +69,13 @@ def assemble(repository, output):
         shutil.move(upstream / "deploy", dependency)
         shutil.copy2(upstream / "LICENSE", dependency / "LICENSE")
 
-        patch = HERE / "patches/postgres-ca.patch"
-        subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
-        subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)
+        patch_hashes = []
+        for subject, filename in (("PostgreSQL CA", "postgres-ca.patch"),
+                                  ("Migration sidecar", "migration-sidecar.patch")):
+            patch = HERE / "patches" / filename
+            subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
+            subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)
+            patch_hashes.append(f"{subject} patch SHA-256 {hashlib.sha256(patch.read_bytes()).hexdigest()}\n")
 
         default = dependency / "values.yaml"
         production = dependency / "values.prod.yaml"
@@ -90,7 +94,7 @@ def assemble(repository, output):
         shutil.rmtree(dependency / "sql")
         (installation / "PROVENANCE").write_text(
             f"Kaname revision {REVISION}\nDeployment tree {CHART_TREE}\n"
-            f"PostgreSQL CA patch SHA-256 {hashlib.sha256(patch.read_bytes()).hexdigest()}\n"
+            + "".join(patch_hashes)
         )
 
         subprocess.run(["helm", "dependency", "update", "--skip-refresh", str(installation)], check=True)

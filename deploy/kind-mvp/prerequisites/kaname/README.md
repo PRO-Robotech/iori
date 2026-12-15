@@ -4,7 +4,7 @@
 
 ## Артефакт чарта
 
-Сборка пакета читает точный Git-объект из локального репозитория Kaname. В `PROVENANCE` сохраняются ревизия, дерево `deploy` и SHA-256 патча. Пакет использует фиксированное время в `Chart.lock`, упорядоченные записи tar и фиксированное время gzip. У upstream-чарта уже есть `migrate` в том же Pod. Патч добавляет общие поля `db.caSecretName`, `db.caSecretKey` и монтирует только выбранный публичный CA в этот контейнер и остальные штатные клиенты PostgreSQL. Профиль использует `verify-full` с `kaname-postgres-rw.prt-kaname.svc`. [Патч чарта](patches/postgres-ca.patch)
+Сборка пакета читает точный Git-объект из локального репозитория Kaname. В `PROVENANCE` сохраняются ревизия, дерево `deploy` и SHA-256 каждого патча. Пакет использует фиксированное время в `Chart.lock`, упорядоченные записи tar и фиксированное время gzip. Патч PostgreSQL CA добавляет поля `db.caSecretName`, `db.caSecretKey` и монтирует выбранный публичный CA в штатные клиенты PostgreSQL. Профиль использует `verify-full` с `kaname-postgres-rw.prt-kaname.svc`. Второй патч переносит `migrate` на нативный sidecar Kubernetes. [Патч PostgreSQL CA](patches/postgres-ca.patch) · [Патч sidecar](patches/migration-sidecar.patch)
 
 ```bash
 python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
@@ -28,7 +28,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.0.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.1.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --wait-for-jobs --timeout=12m \
   -f "$private_kaname_values" \
@@ -42,6 +42,8 @@ helm test kaname --namespace prt-kaname
 
 ## Готовность
 
-`migrate` накатывает схему в Pod Kaname. `kaname-initial-publication` ждёт закреплённую миграцию и оба логина, подготавливает и активирует исходный каталог штатными командами `authority-bundle bootstrap` и `activate`, публикует первую редакцию и оформляет writer seats и module seed. Последний контейнер проверяет результат через `verify-full --publication`. `helm install --wait=watcher --wait-for-jobs` ждёт Deployment и этот Job. `helm test` повторно читает активную публикацию. Iori сверяет фактические `modelRevision`, `modelDigest` и `catalogRevision` с квитанцией публикации перед включением admission.
+Sidecar `migrate` запускает `kaname-migrator up` при каждом старте контейнера. После успешной миграции он удаляет переменные подключения из окружения процесса и переводит PID 1 в режим ожидания. `startupProbe` проверяет точный аргумент этого процесса и только после успеха открывает запуск Kaname. При перезапуске sidecar проходит тот же цикл, а `readinessProbe` учитывает его готовность в статусе Pod. Нативные sidecar стабильны с Kubernetes 1.33. [Жизненный цикл sidecar Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
+
+`kaname-initial-publication` ждёт закреплённую миграцию и оба логина, подготавливает и активирует исходный каталог штатными командами `authority-bundle bootstrap` и `activate`, публикует первую редакцию и оформляет writer seats и module seed. Последний контейнер проверяет результат через `verify-full --publication`. `helm install --wait=watcher --wait-for-jobs` ждёт Deployment и этот Job. `helm test` повторно читает активную публикацию. Iori сверяет фактические `modelRevision`, `modelDigest` и `catalogRevision` с квитанцией публикации перед включением admission.
 
 Публичный Service называется `kaname` и обслуживает native issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Служебный Service называется `kaname-internal`. gRPC авторитета слушает 9091, HTTPS JWKS и интроспекции 9097. Страница `/login` обслуживается штатным фронтом входа. Подключайте его тем же HTTPS origin через профиль маршрутизации установки.
