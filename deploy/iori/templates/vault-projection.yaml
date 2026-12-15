@@ -11,7 +11,9 @@
 {{- if not (and $consolidated (eq $mode "proof")) -}}
 {{- $profile := get $inputs.profiles $mode -}}
 {{- $name := $profile.name -}}
-{{- $labels := include "iori.vaultProjectionLabels" $mode | fromJson -}}
+{{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" $mode) | fromJson -}}
+{{- $workload := get $labels "app.kubernetes.io/instance" -}}
+{{- $materialLabels := include "iori.vaultProjectionLabels" $mode | fromJson -}}
 {{- $files := merge (dict "config.json" ($profile.config | toJson)) $profile.files -}}
 {{- $binary := $profile.binaryFiles -}}
 {{- $material := printf "%s-material-%s" $name (list $files $binary | toJson | sha256sum | trunc 16) -}}
@@ -30,7 +32,7 @@ kind: Secret
 metadata:
   name: {{ $material }}
   namespace: {{ $namespace }}
-  labels: {{ $labels | toYaml | nindent 4 }}
+  labels: {{ $materialLabels | toYaml | nindent 4 }}
 type: Opaque
 immutable: true
 data:
@@ -74,7 +76,7 @@ spec:
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: {{ $name }}
+  name: {{ $workload }}
   namespace: {{ $namespace }}
   labels: {{ $labels | toYaml | nindent 4 }}
 spec:

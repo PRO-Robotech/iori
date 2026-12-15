@@ -9,10 +9,14 @@ true
 {{- end -}}
 
 {{- define "iori.vaultProjectionPeerLabels" -}}
-{{- if and (eq .mode "proof") (include "iori.vaultProjectionProofInProxy" .root) -}}
+{{- $combined := include "iori.vaultProjectionProofInProxy" .root -}}
+{{- if and $combined (eq .mode "proof") -}}
 {{- $labels := include "iori.walOwnerLabels" "iori-proxy" | fromJson -}}
 {{- $_ := set $labels "iori.pro-robotech.io/vault-projection-proof" "true" -}}
 {{- $labels | toJson -}}
+{{- else if and $combined (eq .mode "reconcile") -}}
+{{- dict "app.kubernetes.io/name" "iori-acl-controller" "app.kubernetes.io/instance" "iori-acl-controller"
+         "app.kubernetes.io/component" "vault-projection-reconcile" | toJson -}}
 {{- else -}}
 {{- include "iori.vaultProjectionLabels" .mode -}}
 {{- end -}}
@@ -139,16 +143,18 @@ true
 {{- $openbaoOrigin := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $apiOrigin := "https://iori-api-projection.prt-iori.svc.cluster.local:11443" -}}
 {{- $walOrigin := "https://iori-wal-owner.prt-iori.svc.cluster.local:443" -}}
-{{- $names := list "iori-vault-projection-proof" "iori-vault-projection-reconcile" -}}
+{{- $writer := include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "reconcile") | fromJson -}}
+{{- $names := list "iori-vault-projection-proof" "iori-vault-projection-reconcile" (get $writer "app.kubernetes.io/instance") -}}
+{{- $applications := list "iori-vault-projection-owner" (get $writer "app.kubernetes.io/name") -}}
 {{- range .Values.components -}}
   {{- $labels := dig "spec" "template" "metadata" "labels" (dict) . -}}
   {{- if eq .kind "CronJob" -}}
     {{- $labels = dig "spec" "jobTemplate" "spec" "template" "metadata" "labels" (dict) . -}}
   {{- end -}}
-  {{- if and (has .kind (list "Deployment" "Service" "ServiceAccount" "NetworkPolicy" "Pod" "Job" "CronJob"))
+  {{- if and (has .kind (list "Deployment" "StatefulSet" "Service" "ServiceAccount" "NetworkPolicy" "Pod" "Job" "CronJob"))
              (or (has .metadata.name $names) (hasPrefix "iori-vault-projection-reconcile-" .metadata.name)
-                 (eq (get $labels "app.kubernetes.io/name") "iori-vault-projection-owner")
-                 (eq (dig "metadata" "labels" "app.kubernetes.io/name" "" .) "iori-vault-projection-owner")) -}}
+                 (has (get $labels "app.kubernetes.io/name") $applications)
+                 (has (dig "metadata" "labels" "app.kubernetes.io/name" "" .) $applications)) -}}
     {{- fail "native vaultProjection and prepackaged projection resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
