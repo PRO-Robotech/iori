@@ -1,3 +1,17 @@
+{{- define "iori.vaultProjectionCallerPeers" -}}
+{{- $peers := list -}}
+{{- range $role, $component := dict "projectionProof" "vault-projection-proof" "projectionReconciler" "vault-projection-reconcile" -}}
+  {{- if hasKey $ $role -}}
+    {{- $labels := dict "app.kubernetes.io/name" "iori-vault-projection-owner" "app.kubernetes.io/component" $component -}}
+    {{- if eq $role "projectionProof" -}}
+      {{- $_ := set $labels "app.kubernetes.io/instance" "iori-vault-projection-proof" -}}
+    {{- end -}}
+    {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" $labels)) -}}
+  {{- end -}}
+{{- end -}}
+{{- $peers | toJson -}}
+{{- end -}}
+
 {{- $owner := .Values.walOwner | default dict -}}
 {{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
 {{- fail "walOwner.enabled must be a boolean" -}}
@@ -19,7 +33,13 @@
 {{- fail "walOwner.sourceRevision must be the full Git revision of the pinned image" -}}
 {{- end -}}
 {{- $caller := required "walOwner.callerUri is required" $owner.callerUri -}}
-{{- $callerRoles := dict "databaseReader" "iori-database-reference-owner" "leaseSigner" "iori-openbao-binding-lease" "leaseManager" "iori-openbao-binding-lease-manager" "vaultRoute" "iori-vault-route" -}}
+{{- $callerRoles := dict
+    "databaseReader" "iori-database-reference-owner"
+    "leaseSigner" "iori-openbao-binding-lease"
+    "leaseManager" "iori-openbao-binding-lease-manager"
+    "vaultRoute" "iori-vault-route"
+    "projectionProof" "iori-vault-projection-proof"
+    "projectionReconciler" "iori-vault-projection-reconcile" -}}
 {{- $additional := dict -}}
 {{- if hasKey $owner "allowedCallers" -}}
   {{- if not (kindIs "map" $owner.allowedCallers) -}}
@@ -241,6 +261,9 @@ spec:
             matchLabels:
               app.kubernetes.io/name: iori-vault-route
               app.kubernetes.io/instance: iori-vault-route
+        {{- end }}
+        {{- with (include "iori.vaultProjectionCallerPeers" $additional | fromJsonArray) }}
+        {{- . | toYaml | nindent 8 }}
         {{- end }}
       ports:
         - {protocol: TCP, port: 8443}

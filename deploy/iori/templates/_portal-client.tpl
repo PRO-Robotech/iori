@@ -41,3 +41,41 @@
 {{- end -}}
 {{- $clientID -}}
 {{- end -}}
+
+{{- define "iori.vaultPortalClientIDs" -}}
+{{- $root := .root -}}
+{{- $enrollment := $root.Values.vaultRoute.portalEnrollment -}}
+{{- $portal := $root.Values.portal | default dict -}}
+{{- if not (and $root.Values.vaultRoute.enabled (kindIs "map" $enrollment) (eq (len $enrollment) 2)
+                (hasKey $enrollment "secretName") (hasKey $enrollment "portalOrigin")
+                $portal.enabled (not $portal.loginOnly) (not $portal.kaname.clientId)) -}}
+  {{- fail "vaultRoute.portalEnrollment requires the primary portal with an enrolled client and the distinct Vault portal Secret and origin" -}}
+{{- end -}}
+{{- $publicSecret := (index $portal.materialFiles "oauth-client-secret").secretName -}}
+{{- if not (and (eq $portal.kaname.issuer .issuer) (ne $portal.kaname.audience .audience)
+                (ne $portal.origin $enrollment.portalOrigin) (ne $publicSecret $enrollment.secretName)) -}}
+  {{- fail "the two portal enrollments must use the same issuer with distinct origins, audiences and Secrets" -}}
+{{- end -}}
+{{- $public := include "iori.portalClientID" (list $root $publicSecret .issuer $portal.kaname.audience $portal.origin) -}}
+{{- $vault := include "iori.portalClientID" (list $root $enrollment.secretName .issuer .audience $enrollment.portalOrigin) -}}
+{{- if eq $public $vault -}}
+  {{- fail "the two enrollments must have independent OAuth client IDs" -}}
+{{- end -}}
+{{- dict "public" $public "vault" $vault | toJson -}}
+{{- end -}}
+
+{{- define "iori.bindVaultPortalClient" -}}
+{{- if and .kaname.portalClientId (ne .kaname.portalClientId .clientIDs.vault) -}}
+  {{- fail "the configured Vault OAuth client differs from its enrollment" -}}
+{{- end -}}
+{{- $bindings := .bindings.clientBindings | default dict -}}
+{{- if not (kindIs "map" $bindings) -}}
+  {{- fail "Vault clientBindings must be a map" -}}
+{{- end -}}
+{{- if and (hasKey $bindings .clientIDs.public) (ne (get $bindings .clientIDs.public) .clientIDs.vault) -}}
+  {{- fail "the configured public OAuth client binding differs from its enrollment" -}}
+{{- end -}}
+{{- $_ := set .kaname "portalClientId" .clientIDs.vault -}}
+{{- $_ := set $bindings .clientIDs.public .clientIDs.vault -}}
+{{- $_ := set .bindings "clientBindings" $bindings -}}
+{{- end -}}

@@ -219,17 +219,24 @@ func TestWALKindOwnerClientRoundTrip(t *testing.T) {
 func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 	ca, foreignCA := newAuthorityTestCA(t), newAuthorityTestCA(t)
 	const (
-		databaseReader = "spiffe://infra.example/ns/prt-iori/sa/iori-database-reference-owner"
-		leaseSigner    = "spiffe://infra.example/ns/prt-iori/sa/iori-openbao-binding-lease"
-		leaseManager   = "spiffe://infra.example/ns/prt-iori/sa/iori-openbao-binding-lease-manager"
+		databaseReader       = "spiffe://infra.example/ns/prt-iori/sa/iori-database-reference-owner"
+		leaseSigner          = "spiffe://infra.example/ns/prt-iori/sa/iori-openbao-binding-lease"
+		leaseManager         = "spiffe://infra.example/ns/prt-iori/sa/iori-openbao-binding-lease-manager"
+		vaultRoute           = "spiffe://infra.example/ns/prt-iori/sa/iori-vault-route"
+		projectionProof      = "spiffe://infra.example/ns/prt-iori/sa/iori-vault-projection-proof"
+		projectionReconciler = "spiffe://infra.example/ns/prt-iori/sa/iori-vault-projection-reconcile"
 	)
 	readerCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", databaseReader)
 	signerCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", leaseSigner)
 	managerCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", leaseManager)
+	routeCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", vaultRoute)
+	proofCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", projectionProof)
+	reconcilerCert := ca.issue(t, x509.ExtKeyUsageClientAuth, "", projectionReconciler)
 	config := testOwnerConfig()
 	config.AllowedCallers = []OwnerCaller{
 		testPinnedWALCaller(t, databaseReader, readerCert), testPinnedWALCaller(t, leaseSigner, signerCert),
-		testPinnedWALCaller(t, leaseManager, managerCert),
+		testPinnedWALCaller(t, leaseManager, managerCert), testPinnedWALCaller(t, vaultRoute, routeCert),
+		testPinnedWALCaller(t, projectionProof, proofCert), testPinnedWALCaller(t, projectionReconciler, reconcilerCert),
 	}
 	var reads atomic.Int32
 	handler := mustTestOwner(t, config,
@@ -255,6 +262,11 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 		{"pinned database reader", readerCert, http.StatusOK},
 		{"pinned lease signer", signerCert, http.StatusOK},
 		{"pinned lease manager", managerCert, http.StatusOK},
+		{"pinned Vault route", routeCert, http.StatusOK},
+		{"pinned projection proof reader", proofCert, http.StatusOK},
+		{"pinned projection reconciler", reconcilerCert, http.StatusOK},
+		{"projection proof key with reconciler URI", reissueWALCaller(t, ca, proofCert, projectionReconciler), http.StatusForbidden},
+		{"projection reconciler key with proof URI", reissueWALCaller(t, ca, reconcilerCert, projectionProof), http.StatusForbidden},
 		{"reader URI with another key", ca.issue(t, x509.ExtKeyUsageClientAuth, "", databaseReader), http.StatusForbidden},
 		{"reader key with another role URI", reissueWALCaller(t, ca, readerCert, leaseSigner), http.StatusForbidden},
 		{"reader key with multiple URI SANs", reissueWALCaller(t, ca, readerCert, databaseReader, leaseSigner), http.StatusForbidden},
@@ -288,8 +300,8 @@ func TestWALOwnerAuthenticatesExactTLSCaller(t *testing.T) {
 			}
 		})
 	}
-	if count := reads.Load(); count != 8 {
-		t.Fatalf("quorum reads = %d; want 8 for the four admitted callers", count)
+	if count := reads.Load(); count != 14 {
+		t.Fatalf("quorum reads = %d; want 14 for the seven admitted callers", count)
 	}
 }
 
@@ -328,19 +340,17 @@ func TestWALOwnerRejectsInvalidAdditionalCallers(t *testing.T) {
 	signer := OwnerCaller{URI: "spiffe://infra.example/signer", SPKISHA256: sha256.Sum256([]byte("signer key"))}
 	manager := OwnerCaller{URI: "spiffe://infra.example/manager", SPKISHA256: sha256.Sum256([]byte("manager key"))}
 	route := OwnerCaller{URI: "spiffe://infra.example/vault-route", SPKISHA256: sha256.Sum256([]byte("route key"))}
+	proof := OwnerCaller{URI: "spiffe://infra.example/projection-proof", SPKISHA256: sha256.Sum256([]byte("proof key"))}
+	reconciler := OwnerCaller{URI: "spiffe://infra.example/projection-reconcile", SPKISHA256: sha256.Sum256([]byte("reconcile key"))}
 	other := OwnerCaller{URI: "spiffe://infra.example/other", SPKISHA256: sha256.Sum256([]byte("other key"))}
 	cfg := testOwnerConfig()
-	cfg.AllowedCallers = []OwnerCaller{reader, signer, manager, route}
-	if _, err := NewOwner(cfg, admissionReaderFunc(stableTestAdmission), streamObserverFunc(stableTestStream)); err != nil {
-		t.Fatalf("four distinct caller pins rejected: %v", err)
-	}
 	for name, callers := range map[string][]OwnerCaller{
 		"missing pin":       {{URI: reader.URI}},
 		"invalid URI":       {{URI: "spiffe://infra.example/reader#", SPKISHA256: reader.SPKISHA256}},
 		"reuse initial URI": {{URI: testOwnerCaller, SPKISHA256: reader.SPKISHA256}},
 		"duplicate URI":     {reader, {URI: reader.URI, SPKISHA256: signer.SPKISHA256}},
 		"duplicate pin":     {reader, {URI: signer.URI, SPKISHA256: reader.SPKISHA256}},
-		"too many callers":  {reader, signer, manager, route, other},
+		"too many callers":  {reader, signer, manager, route, proof, reconciler, other},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testOwnerConfig()

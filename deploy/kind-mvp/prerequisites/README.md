@@ -67,7 +67,8 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
   -f "$prereq/iori-postgres.yaml" \
   --set-file "postgresql.walObservationSQL=$prereq/../../postgresql/wal-observation-functions.sql" \
   --set-file "postgresql.walGenesisSQL=$prereq/../../postgresql/wal-genesis.sql" \
-  --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql"
+  --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql" \
+  --set-file "postgresql.vaultProjectionJournalSQL=$IORI_BUNDLE/contracts/vault-projection-journal.sql"
 
 helm install kaname "$prereq/helm/kaname-installation-0.1.1.tgz" \
   -n prt-kaname --create-namespace --wait --wait-for-jobs --timeout=12m \
@@ -110,6 +111,8 @@ helm install iori-wal-genesis "$prereq/../../iori" -n prt-iori --create-namespac
 Архив `kaname-installation-0.1.1.tgz` собран из закреплённого дерева Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51`. Его SHA-256 `480b5c208b9726a2d37c49ffdc7e71f210853377b124ee15859165aa89fd3473`. Архив входит в проверяемую опись поставки Iori. Миграция PostgreSQL запускается как нативный sidecar в Pod Kaname и должна завершиться до старта API. Для этого профиля используйте Kubernetes 1.33 или новее. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`.
 
 Установите Iori в `prt-iori` по его чарту. Для этого профиля задайте `api.database.kindGenesis=true` и `walAdmission.profile=kind-single-node`. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки имеет пустой список KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`. Привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
+
+Журнал проекции устанавливается при инициализации `iori-postgres`. Для читателя доказательств и провижионера созданы отдельные неизменяемые Secret `iori-vault-projection-proof-connection` и `iori-vault-projection-reconcile-connection` с ключом `dsn`. PostgreSQL выдаёт читателю право чтения подтверждённой ревизии, а провижионеру также право открытия и завершения записи. Для доступа к WAL передайте отдельные `uri` и `spkiSha256` в `walOwner.allowedCallers.projectionProof` и `walOwner.allowedCallers.projectionReconciler`. SPIFFE URI оканчиваются на `/ns/prt-iori/sa/iori-vault-projection-proof` и `/ns/prt-iori/sa/iori-vault-projection-reconcile`.
 
 Для входа из CLI включите `portal.enabled` в основном релизе. Для Kind используйте `IORI_PUBLIC_OAUTH_AUDIENCE=https://iori-api.prt-iori.svc.cluster.local`. Материалы регистрации передаются через именованный Secret предыдущего Helm-релиза. Порядок выпуска краткоживущих листов, точные аудитории и настройки проекции описаны в инструкции компонента. [Регистрация OAuth-клиента портала](helm/kaname-portal-enrollment/README.md)
 

@@ -43,9 +43,9 @@ const (
 var (
 	sessionUserCode   = regexp.MustCompile(`^[A-Z0-9]+(-[A-Z0-9]+)?$`)
 	errPortalResponse = errors.New("invalid Iori portal response")
-	errPortalRedeem   = errors.New("Iori sign-in exchange failed, run iori auth login again to start a new session")
+	errPortalRedeem   = errors.New("Iori sign-in exchange failed, repeat the login command to start a new session")
 	errPortalIdentity = errors.New("Iori portal returned a Kaname credential that did not verify for this login")
-	errSessionExpired = errors.New("Iori sign-in session expired, run iori auth login again")
+	errSessionExpired = errors.New("Iori sign-in session expired, repeat the login command")
 )
 
 type loginStart struct {
@@ -163,7 +163,9 @@ func browserLogin(ctx context.Context, configured profile, options loginOptions,
 	credentialExpiry, valid := utcExpiry(receipt.ExpiresAt)
 	if err != nil || !valid || !verified.ExpiresAt.Equal(credentialExpiry) ||
 		!strings.HasPrefix(verified.Credential.SubjectID, "user:") || verified.Credential.ClientID != configured.PortalClientID ||
-		!acrlevel.Satisfies(verified.ACR, options.acr) {
+		!acrlevel.Satisfies(verified.ACR, options.acr) ||
+		(options.vault && (len(receipt.AccessToken) > ioriclient.MaxOriginalBearerBytes ||
+			!directVaultAudience(receipt.AccessToken, configured.Audience))) {
 		return storedCredential{}, errPortalIdentity
 	}
 	return storedCredential{APIOrigin: apiOrigin, PortalOrigin: portalOrigin, AccessToken: receipt.AccessToken,

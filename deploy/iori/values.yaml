@@ -16,6 +16,7 @@ postgresql:
   walObservationSQL: ""
   walGenesisSQL: ""
   vaultRouteAttemptSQL: ""
+  vaultProjectionJournalSQL: ""
   resources:
     requests:
       cpu: 100m

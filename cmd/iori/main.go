@@ -29,7 +29,7 @@ import (
 
 const usage = `Usage:
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
-  iori auth login [--profile NAME] [--acr ACR] [--no-browser]
+  iori auth login [--vault] [--profile NAME] [--acr ACR] [--no-browser]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH]
@@ -61,7 +61,8 @@ const usage = `Usage:
   iori admin --help
 
 Standard commands accept --profile NAME and --output json.
-For protected Vault requests, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
+For protected Vault requests, sign in with iori auth login and iori auth login --vault.
+For file credentials, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
 Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
 
 type command struct {

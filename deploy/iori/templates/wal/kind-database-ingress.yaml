@@ -1,5 +1,6 @@
 {{- if .Values.api.database.kindGenesis -}}
 {{- $wal := .Values.walAdmission -}}
+{{- $walOwner := .Values.walOwner | default dict -}}
 {{- if not (and (kindIs "bool" .Values.api.database.kindGenesis) .Values.api.enabled
                  (eq .Release.Namespace "prt-iori") (not .Values.postgresql.enabled)
                  (eq $wal.profile "kind-single-node")) -}}
@@ -47,6 +48,11 @@ spec:
             matchLabels:
               app.kubernetes.io/name: iori-vault-route
               app.kubernetes.io/instance: iori-vault-route
+        {{- end }}
+        {{- if $walOwner.enabled }}
+          {{- with (include "iori.vaultProjectionCallerPeers" ($walOwner.allowedCallers | default dict) | fromJsonArray) }}
+          {{- . | toYaml | nindent 8 }}
+          {{- end }}
         {{- end }}
       ports:
         - {protocol: TCP, port: 5432}

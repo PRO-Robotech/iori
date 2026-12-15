@@ -28,6 +28,7 @@ type PortalConfig struct {
 	Origin      string        `json:"origin"`
 	APIOrigin   string        `json:"apiOrigin"`
 	APICAFile   string        `json:"apiCaFile,omitempty"`
+	LoginOnly   bool          `json:"loginOnly,omitempty"`
 	AllowedACRs []string      `json:"allowedAcrs"`
 	HTTPS       HTTPSListener `json:"https"`
 	Kaname      PortalKaname  `json:"kaname"`
@@ -64,6 +65,9 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 	if cfg.Version != 1 || !exactHTTPSOrigin(cfg.Origin) || !exactHTTPSOrigin(cfg.APIOrigin) {
 		return nil, nil, errors.New("CLI portal configuration requires version 1 and exact portal and API origins")
 	}
+	if cfg.LoginOnly && (cfg.APICAFile != "" || cfg.Origin == cfg.APIOrigin || cfg.Kaname.Audience == cfg.APIOrigin) {
+		return nil, nil, errors.New("login-only CLI portal requires a distinct origin and audience, with no Iori API CA")
+	}
 	host, port, err := net.SplitHostPort(cfg.HTTPS.Address)
 	number, invalidPort := strconv.ParseUint(port, 10, 16)
 	if err != nil || invalidPort != nil || number == 0 || strings.ContainsAny(host, " \t\r\n/?#@") {
@@ -90,7 +94,12 @@ func OpenPortal(path string) (*http.Server, func() error, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	handler, err := cliportal.NewHandler(cfg.Origin, store, kaname, cfg.APIOrigin, apiRoots)
+	var handler *cliportal.Handler
+	if cfg.LoginOnly {
+		handler, err = cliportal.NewLoginHandler(cfg.Origin, store, kaname)
+	} else {
+		handler, err = cliportal.NewHandler(cfg.Origin, store, kaname, cfg.APIOrigin, apiRoots)
+	}
 	if err != nil {
 		_ = kaname.Close()
 		return nil, nil, err

@@ -51,6 +51,13 @@
     {{- fail "vaultRoute must use the internal Kaname revocation endpoint" -}}
   {{- end -}}
 {{- end -}}
+{{- if $route.portalEnrollment -}}
+  {{- if not (get .Values.api.materialFiles "config.json") -}}
+    {{- fail "vaultRoute.portalEnrollment requires the inline API configuration for the same enrolled client binding" -}}
+  {{- end -}}
+  {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.kanameIssuer "audience" $config.kaname.audience) | fromJson -}}
+  {{- include "iori.bindVaultPortalClient" (dict "kaname" $config.kaname "bindings" $config.proof "clientIDs" $clientIDs) -}}
+{{- end -}}
 {{- $files := deepCopy ($route.materialFiles | default dict) -}}
 {{- range $key, $contents := $files -}}
   {{- if or (has $key (list "config.json" "body.key" "openbao-ca.crt" "postgres-ca.crt" "route.dsn"))
@@ -80,7 +87,7 @@
 {{- range list (dict "namespace" "prt-kaname" "pod" "kaname" "labels" (dict "app" "kaname") "ports" (list 9091 9097))
                (dict "namespace" "prt-openbao" "pod" "openbao" "labels" (dict "app.kubernetes.io/name" "openbao" "app.kubernetes.io/instance" "openbao" "component" "server") "ports" (list 8200))
                (dict "namespace" $namespace "pod" "iori-wal-owner" "ports" (list 8443))
-               (dict "namespace" $namespace "pod" "iori-vault-projection-owner" "labels" (dict "app.kubernetes.io/name" "iori-vault-projection-owner" "app.kubernetes.io/instance" "iori-vault-projection-proof" "app.kubernetes.io/component" "proof") "ports" (list 8443)) -}}
+               (dict "namespace" $namespace "pod" "iori-vault-projection-owner" "labels" (dict "app.kubernetes.io/name" "iori-vault-projection-owner" "app.kubernetes.io/instance" "iori-vault-projection-proof" "app.kubernetes.io/component" "vault-projection-proof") "ports" (list 8443)) -}}
   {{- $ports := list -}}
   {{- range .ports -}}
     {{- $ports = append $ports (dict "protocol" "TCP" "port" .) -}}

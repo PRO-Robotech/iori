@@ -33,6 +33,7 @@ HELM_ASSETS = (
     "deploy/iori/templates/postgresql.yaml",
     "deploy/iori/templates/registry-owner.yaml",
     "deploy/iori/templates/route-reference.yaml",
+    "deploy/iori/templates/vault-projection-ledger-init.yaml",
     "deploy/iori/templates/vault-route-ledger-init.yaml",
     "deploy/iori/templates/vault-route.yaml",
     "deploy/iori/templates/wal-bootstrap.yaml",

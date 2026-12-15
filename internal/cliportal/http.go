@@ -36,9 +36,9 @@ type kanameBrowserLogin interface {
 
 // NewHandler serves the CLI bridge and revision links on the configured HTTPS origin.
 func NewHandler(origin string, sessions *SessionStore, kaname Backend, apiOrigin string, apiRoots *x509.CertPool) (*Handler, error) {
-	canonical, err := ioriclient.NormalizeOrigin(origin)
-	if err != nil || canonical != origin || sessions == nil || sessions.portalOrigin != origin || kaname == nil {
-		return nil, errors.New("CLI portal requires an exact HTTPS origin, session store and Kaname backend")
+	handler, err := NewLoginHandler(origin, sessions, kaname)
+	if err != nil {
+		return nil, err
 	}
 	if _, ok := sessions.apiOrigins[apiOrigin]; !ok {
 		return nil, errors.New("portal requires an exact configured Iori API origin")
@@ -47,10 +47,24 @@ func NewHandler(origin string, sessions *SessionStore, kaname Backend, apiOrigin
 	if err != nil {
 		return nil, err
 	}
-	return &Handler{origin: canonical, sessions: sessions, kaname: kaname, revisions: revisions}, nil
+	handler.revisions = revisions
+	return handler, nil
 }
 
-func (h *Handler) CloseIdleConnections() { h.revisions.CloseIdleConnections() }
+// NewLoginHandler only serves browser sign-in and the CLI credential exchange.
+func NewLoginHandler(origin string, sessions *SessionStore, kaname Backend) (*Handler, error) {
+	canonical, err := ioriclient.NormalizeOrigin(origin)
+	if err != nil || canonical != origin || sessions == nil || sessions.portalOrigin != origin || kaname == nil {
+		return nil, errors.New("CLI portal requires an exact HTTPS origin, session store and Kaname backend")
+	}
+	return &Handler{origin: canonical, sessions: sessions, kaname: kaname}, nil
+}
+
+func (h *Handler) CloseIdleConnections() {
+	if h.revisions != nil {
+		h.revisions.CloseIdleConnections()
+	}
+}
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
@@ -70,7 +84,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeSessionError(w, ErrInvalidSessionRequest)
 		return
 	}
-	if r.URL.Path == revisionScriptPath || strings.HasPrefix(r.URL.Path, "/environments/") {
+	if h.revisions != nil && (r.URL.Path == revisionScriptPath || strings.HasPrefix(r.URL.Path, "/environments/")) {
 		h.serveRevision(w, r)
 		return
 	}
@@ -156,6 +170,10 @@ func (h *Handler) oauthCallback(w http.ResponseWriter, r *http.Request) {
 	id, revision, err := h.sessions.oauthBrowserBinding(state)
 	if err != nil {
 		writeSessionError(w, err)
+		return
+	}
+	if revision && h.revisions == nil {
+		writeSessionError(w, ErrSessionNotFound)
 		return
 	}
 	binding := browserID(r, id)

@@ -9,19 +9,97 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/ioricred"
 )
 
-func (p profile) vaultCredentialProvider() (ioriclient.CredentialProvider, error) {
-	tokenFile, fileSet := os.LookupEnv("IORI_VAULT_TOKEN_FILE")
-	audience, audienceSet := os.LookupEnv("IORI_VAULT_AUDIENCE")
-	clientID, clientSet := os.LookupEnv("IORI_VAULT_CLIENT_ID")
-	if !fileSet && !audienceSet && !clientSet {
+const (
+	vaultTokenFileEnv = "IORI_VAULT_TOKEN_FILE"
+	vaultAudienceEnv  = "IORI_VAULT_AUDIENCE"
+	vaultClientIDEnv  = "IORI_VAULT_CLIENT_ID"
+)
+
+type vaultProfile struct {
+	PortalURL      string `json:"portalUrl"`
+	Audience       string `json:"audience"`
+	PortalClientID string `json:"portalClientId"`
+}
+
+func (p profile) vaultLoginProfile() (profile, error) {
+	if p.Vault == nil {
+		return profile{}, errors.New("Iori Vault browser login requires an operator-supplied Vault profile")
+	}
+	_, portal, err := profileOrigins(p.APIURL, p.PortalURL)
+	if err != nil {
+		return profile{}, err
+	}
+	vaultPortal, err := ioriclient.NormalizeOrigin(p.Vault.PortalURL)
+	if err != nil || vaultPortal == portal {
+		return profile{}, errors.New("Iori Vault portal requires a distinct HTTPS origin")
+	}
+	if p.PortalClientID == "" || p.Vault.PortalClientID == "" || p.Vault.PortalClientID == p.PortalClientID {
+		return profile{}, errors.New("Iori Vault portal requires a distinct Kaname OAuth client ID")
+	}
+	if p.Vault.Audience == "" || p.Vault.Audience == p.Audience {
+		return profile{}, errors.New("Iori Vault portal requires a distinct Kaname audience")
+	}
+	p.PortalURL = vaultPortal
+	p.PortalClientID = p.Vault.PortalClientID
+	p.Audience = p.Vault.Audience
+	p.ServiceAccountClients = nil
+	p.Vault = nil
+	return p, nil
+}
+
+func vaultCredentialPath(name string) (string, error) {
+	stateDir, err := ioriStateDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(stateDir, "credentials", "vault", name+".token"), nil
+}
+
+func vaultFileMode() bool {
+	for _, variable := range []string{vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		if _, configured := os.LookupEnv(variable); configured {
+			return true
+		}
+	}
+	return false
+}
+
+func (p profile) vaultCredentialProvider(name string, primaryFileMode bool) (ioriclient.CredentialProvider, error) {
+	if vaultFileMode() {
+		return p.vaultFileProvider()
+	}
+	if primaryFileMode || p.Vault == nil {
 		return nil, nil
 	}
+	vault, err := p.vaultLoginProfile()
+	if err != nil {
+		return nil, err
+	}
+	path, err := vaultCredentialPath(name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	verifier, err := vault.verifier()
+	if err != nil {
+		return nil, errors.New("Iori Vault credential verification profile is invalid")
+	}
+	return vaultAudienceProvider(storedCredentialProvider(verifier, vault, path, false), vault.Audience), nil
+}
+
+func (p profile) vaultFileProvider() (ioriclient.CredentialProvider, error) {
+	tokenFile := os.Getenv(vaultTokenFileEnv)
+	audience := os.Getenv(vaultAudienceEnv)
+	clientID, clientSet := os.LookupEnv(vaultClientIDEnv)
 	if tokenFile == "" || audience == "" {
 		return nil, errors.New("set both IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE for protected Vault requests")
 	}
@@ -39,7 +117,10 @@ func (p profile) vaultCredentialProvider() (ioriclient.CredentialProvider, error
 	if err != nil {
 		return nil, errors.New("Iori Vault credential verification profile is invalid")
 	}
-	source := verifier.FileProvider(tokenFile)
+	return vaultAudienceProvider(verifier.FileProvider(tokenFile), audience), nil
+}
+
+func vaultAudienceProvider(source ioriclient.CredentialProvider, audience string) ioriclient.CredentialProvider {
 	return func(ctx context.Context) (ioriclient.Credential, error) {
 		credential, err := source(ctx)
 		if err != nil {
@@ -49,7 +130,7 @@ func (p profile) vaultCredentialProvider() (ioriclient.CredentialProvider, error
 			return ioriclient.Credential{}, ioricred.ErrCredential
 		}
 		return credential, nil
-	}, nil
+	}
 }
 
 // directVaultAudience narrows an already verified Kaname token to one audience.

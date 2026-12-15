@@ -94,6 +94,39 @@ func TestOpenPortalRequiresProtectedInstallation(t *testing.T) {
 			t.Fatalf("portal install response = %d, want %d", reply.Code, req.want)
 		}
 	}
+	config["loginOnly"] = true
+	loginOnly, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginServer, closeLogin, err := OpenPortal(writeFile(t, dir, "login-only.json", loginOnly, 0600))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeLogin()
+	for _, request := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{http.MethodPost, "/cli/v1/sessions", http.StatusBadRequest},
+		{http.MethodGet, "/assets/revision.js", http.StatusNotFound},
+		{http.MethodGet, "/environments/ien-00000000000000000/revisions/1", http.StatusNotFound},
+	} {
+		response := httptest.NewRecorder()
+		loginServer.Handler.ServeHTTP(response, httptest.NewRequest(request.method, origin+request.path, nil))
+		if response.Code != request.status || len(response.Result().Cookies()) != 0 {
+			t.Fatalf("login-only portal %s returned %d, want %d without cookies", request.path, response.Code, request.status)
+		}
+	}
+	config["apiCaFile"] = cert
+	withAPICA, err := json.Marshal(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := OpenPortal(writeFile(t, dir, "login-with-api-ca.json", withAPICA, 0600)); err == nil || !strings.Contains(err.Error(), "Iori API CA") {
+		t.Fatalf("login-only portal accepted revision transport: %v", err)
+	}
 	unsafePath := writeFile(t, dir, "unsafe.secret", []byte("unprotected-oauth-client-secret"), 0644)
 	unsafeConfig := []byte(strings.Replace(string(data), secret, unsafePath, 1))
 	if _, _, err := OpenPortal(writeFile(t, dir, "unsafe.json", unsafeConfig, 0600)); err == nil || !strings.Contains(err.Error(), "trusted Kaname OAuth client secret") {

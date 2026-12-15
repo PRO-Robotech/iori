@@ -53,11 +53,17 @@ spec:
         - CREATE ROLE iori_vault_route_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_vault_route_runtime
         {{- end }}
+        {{- if .vaultProjectionJournalSQL }}
+        - CREATE ROLE iori_vault_projection_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - CREATE ROLE iori_vault_projection_reader NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - CREATE ROLE iori_vault_projection_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO iori_vault_projection_reader, iori_vault_projection_runtime
+        {{- end }}
         {{- if .walObservationSQL }}
         - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
         {{- end }}
-      {{- if or .walObservationSQL .vaultRouteAttemptSQL }}
+      {{- if or .walObservationSQL .vaultRouteAttemptSQL .vaultProjectionJournalSQL }}
       postInitApplicationSQLRefs:
         configMapRefs:
           {{- if .walObservationSQL }}
@@ -71,6 +77,10 @@ spec:
           {{- if .vaultRouteAttemptSQL }}
           - name: iori-vault-route-ledger-init
             key: attempts.sql
+          {{- end }}
+          {{- if .vaultProjectionJournalSQL }}
+          - name: iori-vault-projection-ledger-init
+            key: journal.sql
           {{- end }}
       {{- end }}
   managed:
@@ -87,6 +97,20 @@ spec:
         inRoles: [iori_vault_route_runtime]
         passwordSecret:
           name: iori-vault-route-login
+      {{- end }}
+      {{- if .vaultProjectionJournalSQL }}
+      - name: iori_vault_projection_proof
+        login: true
+        inherit: true
+        inRoles: [iori_vault_projection_reader]
+        passwordSecret:
+          name: iori-vault-projection-proof-login
+      - name: iori_vault_projection_reconcile
+        login: true
+        inherit: true
+        inRoles: [iori_vault_projection_runtime]
+        passwordSecret:
+          name: iori-vault-projection-reconcile-login
       {{- end }}
       {{- if .walObservationSQL }}
       - name: iori_wal_observer

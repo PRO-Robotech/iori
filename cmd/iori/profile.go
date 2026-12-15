@@ -30,6 +30,7 @@ type profile struct {
 	PortalClientID        string               `json:"portalClientId,omitempty"`
 	ServiceAccountClients map[string]string    `json:"serviceAccountClients,omitempty"`
 	Keys                  []ioricred.KeyConfig `json:"keys"`
+	Vault                 *vaultProfile        `json:"vault,omitempty"`
 }
 
 type profileSession struct {
@@ -51,18 +52,18 @@ func profileClient(ctx context.Context, name string, bindActor bool) (profileSes
 	if err != nil {
 		return session, 3, err
 	}
-	vaultProvider, err := configured.vaultCredentialProvider()
+	tokenPath, provided := os.LookupEnv("IORI_TOKEN_FILE")
+	vaultProvider, err := configured.vaultCredentialProvider(name, provided)
 	if err != nil {
 		return session, 2, err
 	}
-	tokenPath, provided := os.LookupEnv("IORI_TOKEN_FILE")
 	provider := verification.FileProvider(tokenPath)
 	if !provided {
 		tokenPath, err := credentialPath(name)
 		if err != nil {
 			return session, 3, err
 		}
-		provider = storedCredentialProvider(verification, configured, tokenPath)
+		provider = storedCredentialProvider(verification, configured, tokenPath, true)
 	}
 	if bindActor {
 		credential, err := provider(ctx)

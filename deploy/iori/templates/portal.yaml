@@ -4,15 +4,24 @@
 {{- fail "portal must be an object" -}}
 {{- end -}}
 {{- range $key := keys $portal -}}
-  {{- if not (has $key (list "enabled" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "materialFiles" "transportFiles" "peers")) -}}
+  {{- if not (has $key (list "enabled" "loginOnly" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "materialFiles" "transportFiles" "peers")) -}}
   {{- fail "portal has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
 {{- if and (hasKey $portal "enabled") (not (kindIs "bool" $portal.enabled)) -}}
 {{- fail "portal.enabled must be a boolean" -}}
 {{- end -}}
+{{- if and (hasKey $portal "loginOnly") (not (kindIs "bool" $portal.loginOnly)) -}}
+{{- fail "portal.loginOnly must be a boolean" -}}
+{{- end -}}
 {{- if $portal.enabled -}}
 {{- $name := "iori-portal" -}}
+{{- if $portal.loginOnly -}}
+  {{- if .Values.api.enabled -}}
+    {{- fail "portal.loginOnly requires a separate authentication portal release" -}}
+  {{- end -}}
+  {{- $name = "iori-vault-portal" -}}
+{{- end -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $mount := "/var/run/iori/portal" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
@@ -71,9 +80,16 @@
 {{- if not (and (kindIs "string" $kaname.audience) (regexMatch `^[!-~]+$` $kaname.audience) (le (len $kaname.audience) 2048)) -}}
 {{- fail "portal.kaname.audience requires the enrolled Iori audience" -}}
 {{- end -}}
+{{- if and $portal.loginOnly (or (eq $portal.origin $portal.apiOrigin) (eq $kaname.audience $portal.apiOrigin)) -}}
+{{- fail "portal.loginOnly requires a distinct origin and audience from the Iori API" -}}
+{{- end -}}
 {{- $addresses := dict "iamAddress" $kaname.iamAddress -}}
-{{- $peerNames := list "ingress" "oauth" "introspection" "iam" "api" -}}
-{{- $transportNames := list "tls.crt" "tls.key" "api-ca.pem" "oauth-ca.pem" "inspection.crt" "inspection.key" "inspection-ca.pem" -}}
+{{- $peerNames := list "ingress" "oauth" "introspection" "iam" -}}
+{{- $transportNames := list "tls.crt" "tls.key" "oauth-ca.pem" "inspection.crt" "inspection.key" "inspection-ca.pem" -}}
+{{- if not $portal.loginOnly -}}
+  {{- $peerNames = append $peerNames "api" -}}
+  {{- $transportNames = append $transportNames "api-ca.pem" -}}
+{{- end -}}
 {{- $requiredFiles := append $transportNames "oauth-client-secret" -}}
 {{- if hasKey $kaname "sessionRevocationAddress" -}}
   {{- $_ := set $addresses "sessionRevocationAddress" $kaname.sessionRevocationAddress -}}
@@ -205,14 +221,19 @@
   {{- $_ := set $identity "sessionRevocation" (dict "address" $kaname.sessionRevocationAddress "tls" $tls) -}}
 {{- end -}}
 {{- $listener := dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount) "keyFile" (printf "%s/tls.key" $mount) -}}
-{{- $config := dict "version" 1 "origin" $portal.origin "apiOrigin" $portal.apiOrigin "apiCaFile" (printf "%s/api-ca.pem" $mount)
-                    "allowedAcrs" $acrs "https" $listener "kaname" $identity | mustToJson -}}
+{{- $settings := dict "version" 1 "origin" $portal.origin "apiOrigin" $portal.apiOrigin "allowedAcrs" $acrs "https" $listener "kaname" $identity -}}
+{{- if $portal.loginOnly -}}
+  {{- $_ := set $settings "loginOnly" true -}}
+{{- else -}}
+  {{- $_ := set $settings "apiCaFile" (printf "%s/api-ca.pem" $mount) -}}
+{{- end -}}
+{{- $config := $settings | mustToJson -}}
 {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
 {{- if hasKey $portal "transportFiles" -}}
 {{- $transportFiles := $portal.transportFiles -}}
 {{- $transportSecret := (index $materials "tls.crt").secretName -}}
 {{- if not (and (kindIs "map" $transportFiles) (eq (len $transportFiles) (len $transportNames))) -}}
-  {{- fail "portal.transportFiles must contain the seven PEM files of the dedicated transport Secret" -}}
+  {{- fail "portal.transportFiles must contain the exact PEM files of the dedicated transport Secret" -}}
 {{- end -}}
 {{- $payload := dict -}}
 {{- range $file := $transportNames -}}

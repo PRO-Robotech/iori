@@ -23,7 +23,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
-const confirmCatchupBudget = 300 * time.Millisecond
+const (
+	confirmCatchupBudget  = 300 * time.Millisecond
+	maxPinnedOwnerCallers = 6
+)
 
 // OwnerConfig scopes read-only verification to an installation and trusted
 // caller identities. Additional callers need an exact URI and leaf key pin.
@@ -67,7 +70,7 @@ func NewOwner(config OwnerConfig, reader AdmissionReader, observer StreamObserve
 		config.Timeout < 0 || config.Timeout > maxTimeout || reader == nil || observer == nil {
 		return nil, errInvalidConfig
 	}
-	if len(config.AllowedCallers) > 4 {
+	if len(config.AllowedCallers) > maxPinnedOwnerCallers {
 		return nil, errInvalidConfig
 	}
 	seenURIs := map[string]bool{config.CallerURI: true}

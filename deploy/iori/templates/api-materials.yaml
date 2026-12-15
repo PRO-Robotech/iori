@@ -25,6 +25,18 @@
   {{- end }}
   {{- $_ := set $files $name $encoded }}
 {{- end }}
+{{- if .Values.vaultRoute.portalEnrollment }}
+  {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
+  {{- if not (and (kindIs "map" $config) $config.runtime $config.platform.vault.protected (eq $config.platform.vault.authMode "protected-oauth")
+                  (eq $config.runtime.publicKaname.audience .Values.portal.kaname.audience)
+                  (eq $config.runtime.publicPortalClientIdFile "/var/run/iori/api/kaname-portal-client-id")) }}
+    {{- fail "vaultRoute.portalEnrollment requires protected-oauth and the projected public portal client ID in api.materialFiles.config.json" }}
+  {{- end }}
+  {{- $protected := $config.platform.vault.protected }}
+  {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.runtime.kanameIssuer "audience" $protected.kaname.audience) | fromJson }}
+  {{- include "iori.bindVaultPortalClient" (dict "kaname" $protected.kaname "bindings" $protected "clientIDs" $clientIDs) }}
+  {{- $_ := set $files "config.json" ($config | mustToJson | b64enc) }}
+{{- end }}
 apiVersion: v1
 kind: Secret
 metadata:
