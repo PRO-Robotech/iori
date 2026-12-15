@@ -29,6 +29,7 @@ api:
   imagePullSecrets: []
   replicas: 1
   materialSecret: iori-api-material
+  materialFiles: {}
   migrationSecret: iori-migrate-material
   migrationCASecret: ""
   database:

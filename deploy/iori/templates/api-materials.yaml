@@ -1,0 +1,29 @@
+{{- $api := .Values.api }}
+{{- if and $api.enabled $api.materialFiles }}
+{{- if not (kindIs "map" $api.materialFiles) }}
+  {{- fail "api.materialFiles must map filenames to file contents" }}
+{{- end }}
+{{- if not (get $api.materialFiles "config.json") }}
+  {{- fail "api.materialFiles requires config.json" }}
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $api.materialSecret | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+type: Opaque
+immutable: true
+data:
+  {{- range $name, $contents := $api.materialFiles }}
+    {{- if not (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$` $name) }}
+      {{- fail (printf "invalid api.materialFiles filename %q" $name) }}
+    {{- end }}
+    {{- if and $api.database.connectionSecret (has $name (list "runtime.dsn" "pg-ca.crt")) }}
+      {{- fail (printf "api.materialFiles must omit %q when CNPG database materials are projected" $name) }}
+    {{- end }}
+    {{- if or (not (kindIs "string" $contents)) (empty $contents) }}
+      {{- fail (printf "api.materialFiles entry %q must contain a nonempty file" $name) }}
+    {{- end }}
+  {{ $name | quote }}: {{ $contents | b64enc | quote }}
+  {{- end }}
+{{- end }}
