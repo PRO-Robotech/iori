@@ -6,12 +6,17 @@ package apiconfig
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"net"
 	"net/url"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,6 +79,19 @@ type controllerEnrollmentKubernetes struct {
 // EnrollControllerCredential installs one renewable Kaname credential for the
 // controller. A verified ready Secret is the terminal receipt for a replay.
 func EnrollControllerCredential(ctx context.Context, path string) error {
+	return enrollControllerCredential(ctx, path, "")
+}
+
+// EnrollProjectedControllerCredential additionally waits for the kubelet's
+// optional Secret projection to match the committed publication.
+func EnrollProjectedControllerCredential(ctx context.Context, path, projection string) error {
+	if !validMaterialPath(projection) {
+		return errors.New("controller enrollment requires a protected credential projection directory")
+	}
+	return enrollControllerCredential(ctx, path, projection)
+}
+
+func enrollControllerCredential(ctx context.Context, path, projection string) error {
 	if ctx == nil {
 		return errors.New("controller enrollment requires an active context")
 	}
@@ -98,8 +116,12 @@ func EnrollControllerCredential(ctx context.Context, path string) error {
 		return err
 	}
 	defer fence.Close()
-	if _, ready, err := fence.ReadReady(ctx); err != nil || ready {
+	receipt, ready, err := fence.ReadReady(ctx)
+	if err != nil {
 		return err
+	}
+	if ready {
+		return waitControllerCredentialProjection(ctx, projection, receipt)
 	}
 	if !validMaterialPath(cfg.DelegatedBearerFile) || slices.Contains([]string{
 		cfg.Kubernetes.TokenFile, cfg.Introspection.TLS.KeyFile, cfg.Introspection.TLS.CertificateFile,
@@ -132,11 +154,71 @@ func EnrollControllerCredential(ctx context.Context, path string) error {
 	if errors.Is(err, kanameauthority.ErrControllerEnrollmentClaim) {
 		// A concurrent installer may have finished since our first read.
 		// This resolves only a complete receipt on the pinned Secret.
-		if _, ready, readErr := fence.ReadReady(ctx); ready && readErr == nil {
-			return nil
+		if receipt, ready, readErr := fence.ReadReady(ctx); ready && readErr == nil {
+			return waitControllerCredentialProjection(ctx, projection, receipt)
 		}
 	}
-	return err
+	if err != nil || projection == "" {
+		return err
+	}
+	receipt, ready, err = fence.ReadReady(ctx)
+	if err != nil || !ready {
+		return errors.New("could not confirm the published controller credential")
+	}
+	return waitControllerCredentialProjection(ctx, projection, receipt)
+}
+
+func waitControllerCredentialProjection(ctx context.Context, projection string, receipt kubeobserve.ControllerEnrollmentReceipt) error {
+	if projection == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for ctx.Err() == nil {
+		if controllerCredentialProjected(projection, receipt) {
+			return ctx.Err()
+		}
+		select {
+		case <-ticker.C:
+		case <-ctx.Done():
+		}
+	}
+	return errors.New("committed controller credential did not reach its protected projection")
+}
+
+func controllerCredentialProjected(projection string, expected kubeobserve.ControllerEnrollmentReceipt) bool {
+	profile, err := readMaterial(filepath.Join(projection, kubeobserve.ControllerCredentialProfileKey), 4096, false)
+	if err != nil {
+		return false
+	}
+	defer clear(profile)
+	receipt, err := kubeobserve.DecodeControllerEnrollmentReceipt(profile)
+	if err != nil || receipt != expected || !receipt.KeyExpiresAt.After(time.Now()) {
+		return false
+	}
+	key, err := readMaterial(filepath.Join(projection, kubeobserve.ControllerCredentialPKCS8Key), 4096, true)
+	if err != nil {
+		return false
+	}
+	defer clear(key)
+	block, rest := pem.Decode(key)
+	if block == nil {
+		return false
+	}
+	defer clear(block.Bytes)
+	if block.Type != "PRIVATE KEY" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 {
+		return false
+	}
+	parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	privateKey, valid := parsed.(*ecdsa.PrivateKey)
+	if err != nil || !valid || privateKey.Curve != elliptic.P256() {
+		return false
+	}
+	public, err := x509.MarshalPKIXPublicKey(privateKey.Public())
+	digest := sha256.Sum256(public)
+	return err == nil && hex.EncodeToString(digest[:]) == expected.SPKISHA256
 }
 
 func (c controllerEnrollmentKubernetes) open(intent kanameauthority.ControllerEnrollmentIntent) (*kubeobserve.ControllerEnrollmentSecretFence, error) {

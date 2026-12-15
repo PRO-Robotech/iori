@@ -1,4 +1,4 @@
-{{- if eq .Values.phase "enroll" -}}
+{{- if eq .Values.phase "prepare" -}}
 {{- $scope := include "iori.controllerEnrollment.scope" . | fromJson -}}
 {{- $v := .Values -}}
 {{- $name := .Release.Name -}}
@@ -45,7 +45,7 @@
 
 {{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $v.image)
                  (regexMatch `^[a-f0-9]{40}$` $v.sourceRevision)) -}}
-  {{- fail "controller enrollment requires the adapter image digest and full source revision" -}}
+  {{- fail "controller enrollment requires its executable image digest and full source revision" -}}
 {{- end -}}
 {{- if not (and (regexMatch `^[!-~]{1,512}$` $v.kaname.publicAudience) (ne $v.kaname.publicAudience $v.kaname.audience)) -}}
   {{- fail "controller enrollment requires a distinct public audience" -}}
@@ -169,8 +169,8 @@
     "delegatedSubject" $v.kaname.delegatedSubject "delegatedBearerFile" (printf "%s/delegated.jwt" $mount)
     "keyTtl" $v.kaname.keyTtl "maxTokenTtl" $v.kaname.maxTokenTtl "tokenKeys" $keys
     "management" $management "issuance" $issuance "introspection" $introspection "kubernetes" $destinationConfig -}}
-{{- $labels := dict "app.kubernetes.io/name" "iori-controller-enrollment" "app.kubernetes.io/instance" $name -}}
-{{- $selector := merge (dict "batch.kubernetes.io/job-name" $name) $labels -}}
+{{- $selector := dict "app.kubernetes.io/name" "iori-controller" "app.kubernetes.io/instance" "iori-controller"
+                     "iori.pro-robotech.io/controller-enrollment" $name -}}
 {{- if $pending }}
 apiVersion: v1
 kind: Secret
@@ -190,9 +190,14 @@ kind: ConfigMap
 metadata:
   name: {{ $name | quote }}
   namespace: {{ $ns | quote }}
+  annotations:
+    iori.pro-robotech.io/controller-enrollment-mode: prepare
 immutable: true
 data:
   config.json: {{ $config | mustToJson | quote }}
+  controllerImage: {{ $v.image | quote }}
+  sourceRevision: {{ $v.sourceRevision | quote }}
+  kubernetesTokenAudience: {{ $kube.tokenAudience | quote }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -263,67 +268,4 @@ spec:
     - to: [{ipBlock: {cidr: {{ printf "%s/32" $kube.apiServerNodeIP | quote }}}}]
       ports: [{port: {{ int $kube.apiServerNodePort }}, protocol: TCP}]
     {{- end }}
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $name | quote }}
-  namespace: {{ $ns | quote }}
-spec:
-  backoffLimit: 0
-  activeDeadlineSeconds: 90
-  template:
-    metadata:
-      labels: {{ $labels | toYaml | nindent 8 }}
-        app.kubernetes.io/version: {{ $v.sourceRevision | quote }}
-    spec:
-      restartPolicy: Never
-      enableServiceLinks: false
-      automountServiceAccountToken: false
-      serviceAccountName: {{ $name | quote }}
-      securityContext:
-        runAsNonRoot: true
-        runAsUser: 65532
-        runAsGroup: 65532
-        fsGroup: 65532
-        seccompProfile: {type: RuntimeDefault}
-      {{- with $v.imagePullSecrets }}
-      imagePullSecrets: {{ toYaml . | nindent 8 }}
-      {{- end }}
-      containers:
-        - name: enroll
-          image: {{ $v.image | quote }}
-          args: [controller-enroll, --config, {{ printf "%s/config.json" $mount | quote }}]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          resources:
-            requests: {cpu: 50m, memory: 32Mi}
-            limits: {cpu: 300m, memory: 96Mi}
-          volumeMounts:
-            - {name: enrollment, mountPath: {{ $mount | quote }}, readOnly: true}
-            - {name: kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
-      volumes:
-        - name: enrollment
-          projected:
-            defaultMode: 0440
-            sources:
-              - configMap: {name: {{ $name | quote }}}
-              {{- if $pending }}
-              - secret: {name: {{ $materialsName | quote }}}
-              {{- end }}
-        - name: kubernetes
-          projected:
-            defaultMode: 0440
-            sources:
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-              - serviceAccountToken:
-                  path: token
-                  expirationSeconds: 600
-                  {{- with $kube.tokenAudience }}
-                  audience: {{ . | quote }}
-                  {{- end }}
 {{- end }}

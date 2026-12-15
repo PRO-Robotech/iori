@@ -25,14 +25,15 @@ import (
 )
 
 type assignmentControllerConfig struct {
-	Version        int                               `json:"version"`
-	InstallationID string                            `json:"installationId"`
-	StateDirectory string                            `json:"stateDirectory"`
-	PollInterval   Duration                          `json:"pollInterval"`
-	Timeout        Duration                          `json:"timeout"`
-	Iori           assignmentControllerIori          `json:"iori"`
-	Proofs         AssignmentProof                   `json:"proofs"`
-	Environments   []assignmentControllerEnvironment `json:"environments"`
+	Version          int                                   `json:"version"`
+	InstallationID   string                                `json:"installationId"`
+	StateDirectory   string                                `json:"stateDirectory"`
+	PollInterval     Duration                              `json:"pollInterval"`
+	Timeout          Duration                              `json:"timeout"`
+	Iori             assignmentControllerIori              `json:"iori"`
+	Proofs           AssignmentProof                       `json:"proofs"`
+	Environments     []assignmentControllerEnvironment     `json:"environments"`
+	ProjectTemplates []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
 }
 
 type assignmentControllerIori struct {
@@ -49,6 +50,12 @@ type assignmentControllerEnvironment struct {
 	Owners          []assignmentControllerOwner          `json:"owners"`
 	RoutedBootstrap *assignmentControllerRouted          `json:"routedBootstrap,omitempty"`
 	OrdinaryStatus  []assignmentControllerOrdinaryStatus `json:"ordinaryStatus,omitempty"`
+}
+
+type assignmentControllerProjectTemplate struct {
+	AccountID string                      `json:"accountId"`
+	ProjectID string                      `json:"projectId"`
+	Owners    []assignmentControllerOwner `json:"owners"`
 }
 
 type assignmentControllerOrdinaryStatus struct {
@@ -101,17 +108,18 @@ type assignmentControllerOwner struct {
 }
 
 type controllerEndpointPin struct {
-	Target         store.FenceTarget `json:"target"`
-	Origin         string            `json:"origin"`
-	PeerURI        string            `json:"peerUri"`
-	ClientURI      string            `json:"clientUri"`
-	JobComponentID string            `json:"jobComponentId,omitempty"`
+	Target              store.FenceTarget `json:"target"`
+	Origin              string            `json:"origin"`
+	PeerURI             string            `json:"peerUri"`
+	ClientURI           string            `json:"clientUri"`
+	JobComponentID      string            `json:"jobComponentId,omitempty"`
+	WorkloadComponentID string            `json:"workloadComponentId,omitempty"`
 }
 
 // OpenAssignmentController loads the operator's enrollment and starts no
-// reconciliation until the caller polls. The returned function closes both
-// private Iori connections and releases the state directory lock.
-func OpenAssignmentController(path string) (*assignmentcontroller.Controller, time.Duration, func(), error) {
+// reconciliation until the caller polls. The installation probe optionally
+// verifies that the enrolled key can mint a live credential independently of Iori.
+func OpenAssignmentController(ctx context.Context, path string, installationProbe bool) (*assignmentcontroller.Controller, time.Duration, func(), error) {
 	raw, err := readMaterial(path, 4<<20, false)
 	if err != nil {
 		return nil, 0, nil, errors.New("could not read trusted assignment controller configuration")
@@ -125,6 +133,19 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 		!validMaterialPath(cfg.StateDirectory) ||
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
 		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
+	}
+	if installationProbe && cfg.Iori.EnrolledCredential == nil {
+		return nil, 0, nil, errors.New("controller installation readiness requires a native enrolled credential")
+	}
+	exact := len(cfg.Environments)
+	for _, project := range cfg.ProjectTemplates {
+		if project.AccountID != cfg.Iori.AccountID {
+			return nil, 0, nil, errors.New("controller Project template must use the enrolled controller account")
+		}
+		cfg.Environments = append(cfg.Environments, assignmentControllerEnvironment{
+			Address: fenceproof.Address{AccountID: project.AccountID, ProjectID: project.ProjectID},
+			Owners:  project.Owners,
+		})
 	}
 	verifier, err := cfg.Proofs.load()
 	if err != nil {
@@ -183,10 +204,19 @@ func OpenAssignmentController(path string) (*assignmentcontroller.Controller, ti
 			enrollments[i].RecoverWorkloads = journal.RecoverOrdinaryWorkloads
 		}
 	}
-	controller, err := assignmentcontroller.New(reader, reporter, journal, verifier, enrollments)
+	controller, err := assignmentcontroller.New(reader, reporter, journal, verifier, enrollments[:exact], enrollments[exact:]...)
 	if err != nil {
 		closeAll()
 		return nil, 0, nil, err
+	}
+	if installationProbe {
+		probe, cancel := context.WithTimeout(ctx, budget)
+		_, err := credential(probe)
+		cancel()
+		if err != nil {
+			closeAll()
+			return nil, 0, nil, errors.New("could not verify live controller credential issuance")
+		}
 	}
 	return controller, cfg.PollInterval.Value(), closeAll, nil
 }
@@ -228,6 +258,9 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope, Transport: client,
 				OrdinaryWorkloadComponentID: owner.WorkloadComponentID, JobComponentID: owner.JobComponentID})
 			pin.Target, pin.JobComponentID = target, owner.JobComponentID
+			if env.Address.ApplicationID == "" && env.Address.EnvironmentID == "" {
+				pin.WorkloadComponentID = owner.WorkloadComponentID
+			}
 			pins = append(pins, pin)
 		}
 		slices.SortFunc(pins, func(a, b controllerEndpointPin) int { return store.CompareFenceTargets(a.Target, b.Target) })

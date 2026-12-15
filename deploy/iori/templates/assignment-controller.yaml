@@ -5,7 +5,10 @@
 {{- $state := "/var/lib/iori-controller" -}}
 {{- $ops := "/var/run/iori/controller-ops" -}}
 {{- $readiness := printf "%s/targets.ready" $ops -}}
+{{- $installReadiness := printf "%s/installation.ready" $ops -}}
 {{- $certificateMount := "/var/run/iori/controller-credential" -}}
+{{- $enrollmentMount := "/var/run/iori/controller-enrollment" -}}
+{{- $kubeMount := "/var/run/iori/kubernetes" -}}
 {{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $profile.image)
                  (regexMatch `^[a-f0-9]{40}$` $profile.sourceRevision)) }}
   {{- fail "assignmentController requires a digest-pinned controller image and source revision" }}
@@ -21,11 +24,48 @@
 {{- $config := mustFromJson $configFile -}}
 {{- $iori := get $config "iori" | default dict -}}
 {{- $enrolled := get $iori "enrolledCredential" | default dict -}}
+{{- $environments := $config.environments | default list -}}
+{{- $projects := $config.projectTemplates | default list -}}
 {{- if not (and (eq (toString $config.version) "1") (eq $config.installationId .Values.installationId)
-                 (eq $config.stateDirectory (printf "%s/journal" $state)) (kindIs "slice" $config.environments) $config.environments
+                 (eq $config.stateDirectory (printf "%s/journal" $state))
+                 (kindIs "slice" $environments) (kindIs "slice" $projects) (or $environments $projects)
                  (not $iori.bearerFile) (eq $enrolled.receiptFile (printf "%s/profile.json" $certificateMount))
                  (eq $enrolled.privateKeyFile (printf "%s/private-key.pem" $certificateMount))) }}
-  {{- fail "assignmentController requires the exact installation, a protected journal, enrolled environments and the projected key profile" }}
+  {{- fail "assignmentController requires the exact installation, a protected journal, target enrollments and the projected key profile" }}
+{{- end }}
+{{- $enrollment := $profile.enrollmentRelease | default "" -}}
+{{- $tokenAudience := "" -}}
+{{- if $enrollment -}}
+  {{- if not (and (eq .Release.Namespace "prt-iori") (kindIs "string" $enrollment)
+                   (regexMatch `^[a-z0-9]([a-z0-9-]{0,51}[a-z0-9])?$` $enrollment)) }}
+    {{- fail "assignmentController.enrollmentRelease requires the prepared enrollment release in prt-iori" }}
+  {{- end }}
+  {{- $prepared := lookup "v1" "ConfigMap" .Release.Namespace $enrollment -}}
+  {{- $metadata := $prepared.metadata | default dict -}}
+  {{- $annotations := $metadata.annotations | default dict -}}
+  {{- $labels := $metadata.labels | default dict -}}
+  {{- $data := $prepared.data | default dict -}}
+  {{- if not (and $prepared $prepared.immutable (not $metadata.deletionTimestamp)
+                   (eq $metadata.name $enrollment) (eq $metadata.namespace .Release.Namespace)
+                   (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
+                   (eq (get $annotations "meta.helm.sh/release-name") $enrollment)
+                   (eq (get $annotations "meta.helm.sh/release-namespace") .Release.Namespace)
+                   (eq (get $annotations "iori.pro-robotech.io/controller-enrollment-mode") "prepare")
+                   (eq (get $data "controllerImage") $profile.image)
+                   (eq (get $data "sourceRevision") $profile.sourceRevision)) }}
+    {{- fail "assignmentController requires the immutable Helm preparation for its exact controller build" }}
+  {{- end }}
+  {{- $setup := mustFromJson (get $data "config.json") -}}
+  {{- $dest := $setup.kubernetes | default dict -}}
+  {{- if not (and (eq (toString $setup.version) "1") (eq $setup.installationId $config.installationId)
+                   (eq $setup.accountId $iori.accountId) (eq $setup.serviceAccountId $iori.controllerId)
+                   (eq $setup.audience $iori.privateAudience) (eq $setup.issuance.origin $enrolled.issuance.origin)
+                   (eq $dest.namespace .Release.Namespace) (eq $dest.secret $credential)
+                   (eq $dest.caFile (printf "%s/ca.crt" $kubeMount))
+                   (eq $dest.tokenFile (printf "%s/token" $kubeMount))) }}
+    {{- fail "prepared controller enrollment does not match the runtime scope and credential destination" }}
+  {{- end }}
+  {{- $tokenAudience = get $data "kubernetesTokenAudience" -}}
 {{- end }}
 {{- if not (and (kindIs "slice" $profile.egressPeers) $profile.egressPeers) }}
   {{- fail "assignmentController requires exact egress peers" }}
@@ -112,8 +152,14 @@ spec:
     metadata:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $profile.sourceRevision | quote }}
+        {{- if $enrollment }}
+        iori.pro-robotech.io/controller-enrollment: {{ $enrollment | quote }}
+        {{- end }}
     spec:
       automountServiceAccountToken: false
+      {{- if $enrollment }}
+      serviceAccountName: {{ $enrollment | quote }}
+      {{- end }}
       enableServiceLinks: false
       nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
       securityContext:
@@ -139,14 +185,33 @@ spec:
             limits: {cpu: 150m, memory: 64Mi}
           volumeMounts:
             - {name: state, mountPath: /var/lib/iori-controller-bootstrap}
+        {{- if $enrollment }}
+        - name: enroll
+          image: {{ $profile.image | quote }}
+          args: [enroll, --config, {{ printf "%s/config.json" $enrollmentMount | quote }},
+                 --projection, {{ $certificateMount | quote }}]
+          securityContext: *controllerSecurity
+          resources:
+            requests: {cpu: 50m, memory: 32Mi}
+            limits: {cpu: 300m, memory: 96Mi}
+          volumeMounts:
+            - {name: enrollment, mountPath: {{ $enrollmentMount | quote }}, readOnly: true}
+            - {name: enrollment-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
+            - {name: credential, mountPath: {{ $certificateMount | quote }}, readOnly: true}
+        {{- end }}
       containers:
         - name: {{ $name }}
           image: {{ $profile.image | quote }}
-          args: [reconcile, --config, {{ printf "%s/config.json" $mount | quote }}, --readiness-file, {{ $readiness | quote }}]
+          args: [reconcile, --config, {{ printf "%s/config.json" $mount | quote }}, --readiness-file, {{ $readiness | quote }}
+                 {{- if $enrollment }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
           securityContext: *controllerSecurity
           readinessProbe:
             exec:
+              {{- if $enrollment }}
+              command: ["/iori-controller", readiness, --signal, installation, --file, {{ $installReadiness | quote }}, --max-age, "2m"]
+              {{- else }}
               command: ["/iori-controller", readiness, --file, {{ $readiness | quote }}, --max-age, "2m"]
+              {{- end }}
             initialDelaySeconds: 1
             periodSeconds: 5
             timeoutSeconds: 2
@@ -168,5 +233,31 @@ spec:
           secret:
             secretName: {{ $credential | quote }}
             defaultMode: 0440
+            {{- if $enrollment }}
+            optional: true
+            {{- end }}
             items: [{key: profile.json, path: profile.json}, {key: private-key.pem, path: private-key.pem}]
+        {{- if $enrollment }}
+        - name: enrollment
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: {{ $enrollment | quote }}
+                  items: [{key: config.json, path: config.json}]
+              - secret: {name: {{ printf "%s-material" $enrollment | quote }}, optional: true}
+        - name: enrollment-kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 600
+                  {{- with $tokenAudience }}
+                  audience: {{ . | quote }}
+                  {{- end }}
+        {{- end }}
 {{- end }}

@@ -1,7 +1,7 @@
 {{- define "iori.controllerEnrollment.scope" -}}
 {{- $v := .Values -}}
-{{- if not (and .Release.IsInstall (eq .Release.Namespace "prt-iori") (has $v.phase (list "seed" "enroll"))) -}}
-  {{- fail "controller enrollment requires a separate Helm install in prt-iori with phase seed or enroll" -}}
+{{- if not (and .Release.IsInstall (eq .Release.Namespace "prt-iori") (has $v.phase (list "seed" "prepare"))) -}}
+  {{- fail "controller enrollment requires a separate Helm install in prt-iori with phase seed or prepare" -}}
 {{- end -}}
 {{- $dns := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
 {{- range $key, $value := dict "installationId" $v.installationId "secretName" $v.secretName "controller.keyName" $v.controller.keyName -}}

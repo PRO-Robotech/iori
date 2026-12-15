@@ -20,10 +20,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 )
 
-const usage = "usage: iori-controller [reconcile] --config PATH [--readiness-file PATH]\n" +
+const usage = "usage: iori-controller [reconcile] --config PATH [--readiness-file PATH] [--install-readiness-file PATH]\n" +
 	"       iori-controller admission --config PATH\n" +
+	"       iori-controller enroll --config PATH --projection PATH\n" +
 	"       iori-controller prepare-state --volume PATH\n" +
-	"       iori-controller readiness --file PATH [--max-age DURATION]"
+	"       iori-controller readiness --file PATH [--signal discovery|installation] [--max-age DURATION]"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -36,6 +37,8 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	admission := false
 	if len(args) > 0 {
 		switch args[0] {
+		case "enroll":
+			return enroll(ctx, args[1:], stdout, stderr)
 		case "prepare-state":
 			return prepareState(args[1:], stdout, stderr)
 		case "readiness":
@@ -50,14 +53,17 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	flags := flag.NewFlagSet("iori-controller", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	path := flags.String("config", "", "path to the protected configuration for this mode")
-	var readinessPath string
+	var readinessPath, installationPath string
 	if !admission {
 		flags.StringVar(&readinessPath, "readiness-file", "", "write the last successful assignment discovery to this file")
+		flags.StringVar(&installationPath, "install-readiness-file", "", "write a heartbeat from the installed polling loop")
 	}
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, usage)
 		return 0
-	} else if err != nil || *path == "" || flags.NArg() != 0 || (readinessPath != "" && !validReadinessPath(readinessPath)) {
+	} else if err != nil || *path == "" || flags.NArg() != 0 ||
+		(readinessPath != "" && !validReadinessPath(readinessPath)) ||
+		(installationPath != "" && (!validReadinessPath(installationPath) || installationPath == readinessPath)) {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
@@ -65,12 +71,33 @@ func dispatch(ctx context.Context, args []string, stdout, stderr io.Writer) int 
 	if admission {
 		err = serveAdmission(ctx, *path)
 	} else {
-		err = reconcile(ctx, *path, readinessPath)
+		err = reconcile(ctx, *path, readinessPath, installationPath)
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 1
 	}
+	return 0
+}
+
+func enroll(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	const enrollmentUsage = "usage: iori-controller enroll --config PATH --projection PATH"
+	flags := flag.NewFlagSet("iori-controller enroll", flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	path := flags.String("config", "", "path to the protected enrollment configuration")
+	projection := flags.String("projection", "", "directory for the enrolled credential projection")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, enrollmentUsage)
+		return 0
+	} else if err != nil || *path == "" || !validReadinessPath(*projection) || flags.NArg() != 0 {
+		fmt.Fprintln(stderr, enrollmentUsage)
+		return 2
+	}
+	if err := apiconfig.EnrollProjectedControllerCredential(ctx, *path, *projection); err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintln(stdout, "Kaname controller credential enrollment and projection verified")
 	return 0
 }
 
@@ -101,14 +128,17 @@ func serveAdmission(ctx context.Context, path string) error {
 	return apiserver.ServeOwner(ctx, server, "launcher admission")
 }
 
-func reconcile(ctx context.Context, path, readinessPath string) error {
-	if readinessPath != "" {
-		if err := clearDiscoveryReadiness(readinessPath); err != nil {
+func reconcile(ctx context.Context, path, readinessPath, installationPath string) error {
+	for _, marker := range []string{readinessPath, installationPath} {
+		if marker == "" {
+			continue
+		}
+		if err := clearDiscoveryReadiness(marker); err != nil {
 			return err
 		}
-		defer func() { _ = clearDiscoveryReadiness(readinessPath) }()
+		defer func() { _ = clearDiscoveryReadiness(marker) }()
 	}
-	controller, interval, closeAll, err := apiconfig.OpenAssignmentController(path)
+	controller, interval, closeAll, err := apiconfig.OpenAssignmentController(ctx, path, installationPath != "")
 	if err != nil {
 		return err
 	}
@@ -123,13 +153,13 @@ func reconcile(ctx context.Context, path, readinessPath string) error {
 		}
 	}
 	for ctx.Err() == nil {
-		if readinessPath == "" {
+		if readinessPath == "" && installationPath == "" {
 			controller.Poll(ctx, emit)
 		} else {
 			pollCtx, cancel := context.WithCancel(ctx)
 			var markerErr error
 			controller.PollWithDiscovery(pollCtx, emit, func(discoveryErr error) {
-				markerErr = updateDiscoveryReadiness(readinessPath, discoveryErr)
+				markerErr = updateLoopReadiness(pollCtx, readinessPath, installationPath, discoveryErr)
 				if markerErr != nil {
 					cancel()
 				}

@@ -4,6 +4,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -18,20 +19,26 @@ const maxDiscoveryAge = 2 * time.Minute
 var errDiscoveryMarker = errors.New("could not publish assignment discovery readiness")
 
 func probeReadiness(args []string, stdout, stderr io.Writer) int {
-	const probeUsage = "usage: iori-controller readiness --file PATH [--max-age DURATION]"
+	const probeUsage = "usage: iori-controller readiness --file PATH [--signal discovery|installation] [--max-age DURATION]"
 	flags := flag.NewFlagSet("iori-controller readiness", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	path := flags.String("file", "", "path to the assignment discovery marker")
-	maxAge := flags.Duration("max-age", maxDiscoveryAge, "maximum age of a successful assignment discovery")
+	path := flags.String("file", "", "path to the controller readiness marker")
+	signal := flags.String("signal", "discovery", "kind of controller readiness")
+	maxAge := flags.Duration("max-age", maxDiscoveryAge, "maximum age of the readiness marker")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		fmt.Fprintln(stdout, probeUsage)
 		return 0
-	} else if err != nil || flags.NArg() != 0 || !validReadinessPath(*path) || *maxAge <= 0 || *maxAge > maxDiscoveryAge {
+	} else if err != nil || flags.NArg() != 0 || !validReadinessPath(*path) || *maxAge <= 0 || *maxAge > maxDiscoveryAge ||
+		(*signal != "discovery" && *signal != "installation") {
 		fmt.Fprintln(stderr, probeUsage)
 		return 2
 	}
 	if !recentDiscoveryReadiness(*path, *maxAge) {
-		fmt.Fprintln(stderr, "assignment discovery is not ready")
+		if *signal == "installation" {
+			fmt.Fprintln(stderr, "controller installation is not ready")
+		} else {
+			fmt.Fprintln(stderr, "assignment discovery is not ready")
+		}
 		return 1
 	}
 	return 0
@@ -66,6 +73,18 @@ func clearDiscoveryReadiness(path string) error {
 
 func isDiscoveryMarker(marker os.FileInfo) bool {
 	return marker.Mode().IsRegular() && marker.Mode().Perm() == 0o600 && marker.Size() == 0
+}
+
+func updateLoopReadiness(ctx context.Context, discovery, installation string, discoveryErr error) error {
+	if discovery != "" {
+		if err := updateDiscoveryReadiness(discovery, discoveryErr); err != nil {
+			return err
+		}
+	}
+	if installation != "" && ctx.Err() == nil {
+		return updateDiscoveryReadiness(installation, nil)
+	}
+	return nil
 }
 
 func updateDiscoveryReadiness(path string, discoveryErr error) error {

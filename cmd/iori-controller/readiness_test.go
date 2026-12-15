@@ -88,3 +88,24 @@ func TestControllerClearsDiscoveryReadinessBeforeStartup(t *testing.T) {
 		t.Fatalf("restart retained the previous marker: %v", err)
 	}
 }
+
+func TestInstallationReadinessDoesNotPublishDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	discovery := filepath.Join(dir, "targets.ready")
+	installation := filepath.Join(dir, "installation.ready")
+	if err := updateLoopReadiness(t.Context(), discovery, installation, status.Error(codes.Unauthenticated, "API not enrolled")); err != nil {
+		t.Fatal(err)
+	}
+	if !recentDiscoveryReadiness(installation, maxDiscoveryAge) || recentDiscoveryReadiness(discovery, maxDiscoveryAge) {
+		t.Fatal("completed retry loop must not publish successful discovery")
+	}
+	var stdout, stderr bytes.Buffer
+	missing := filepath.Join(dir, "absent-config.json")
+	if code := dispatch(t.Context(), []string{"reconcile", "--config", missing,
+		"--readiness-file", discovery, "--install-readiness-file", installation}, &stdout, &stderr); code != 1 {
+		t.Fatalf("invalid configuration returned %d, %s", code, stderr.String())
+	}
+	if recentDiscoveryReadiness(installation, maxDiscoveryAge) || recentDiscoveryReadiness(discovery, maxDiscoveryAge) {
+		t.Fatal("failed startup retained a readiness marker")
+	}
+}

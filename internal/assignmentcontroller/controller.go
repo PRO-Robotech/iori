@@ -82,21 +82,37 @@ type Controller struct {
 	journal     *Journal
 	verifier    *fenceproof.Verifier
 	enrollments []Enrollment
+	projects    []Enrollment
 	now         func() time.Time
 }
 
-func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproof.Verifier, enrollments []Enrollment) (*Controller, error) {
-	if reader == nil || reporter == nil || journal == nil || verifier == nil || len(enrollments) == 0 {
+// New installs exact Environment enrollments and optional Project templates.
+// Templates supply the owner capabilities; assigned targets supply only addresses.
+func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproof.Verifier, enrollments []Enrollment, projects ...Enrollment) (*Controller, error) {
+	if reader == nil || reporter == nil || journal == nil || verifier == nil || len(enrollments)+len(projects) == 0 {
 		return nil, errors.New("assignment controller requires enrolled owners, protected state and distinct Iori clients")
 	}
-	config := make([]Enrollment, 0, len(enrollments))
+	config := make([]Enrollment, 0, len(enrollments)+len(projects))
 	seen := make(map[string]bool, len(enrollments))
-	for _, enrollment := range enrollments {
+	seenProjects := make(map[fenceproof.Address]bool, len(projects))
+	for i, enrollment := range slices.Concat(enrollments, projects) {
 		address := enrollment.Address
-		if !jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
-			!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
-			!digestPattern.MatchString(enrollment.Binding) || seen[address.EnvironmentID] {
+		if !jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) || !digestPattern.MatchString(enrollment.Binding) {
 			return nil, errors.New("invalid or duplicate assignment controller environment enrollment")
+		}
+		projectTemplate := i >= len(enrollments)
+		if projectTemplate {
+			if address.ApplicationID != "" || address.EnvironmentID != "" || seenProjects[address] ||
+				enrollment.RoutedBootstrap != nil || enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) != 0 {
+				return nil, errors.New("invalid or duplicate assignment controller Project template")
+			}
+			seenProjects[address] = true
+		} else {
+			if !jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
+				seen[address.EnvironmentID] {
+				return nil, errors.New("invalid or duplicate assignment controller environment enrollment")
+			}
+			seen[address.EnvironmentID] = true
 		}
 		if _, _, ok := store.CanonicalFenceTargets(targets(enrollment)); !ok {
 			return nil, errors.New("invalid or duplicate assignment controller owner enrollment")
@@ -108,6 +124,9 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 			if owner.Transport == nil || owner.Address != address ||
 				!jwsv1.ValidID(owner.InstallationID) || !jwsv1.ValidID(owner.ControllerID) {
 				return nil, errors.New("assignment controller owner requires a protected transport with an exact scope")
+			}
+			if projectTemplate && owner.JobComponentID != "" {
+				return nil, errors.New("assignment controller Project template cannot enroll Jobs")
 			}
 			component := owner.OrdinaryWorkloadComponentID
 			if component != "" {
@@ -144,11 +163,13 @@ func New(reader Reader, reporter Reporter, journal *Journal, verifier *fenceproo
 		if _, err := installedJobOwners(enrollment); err != nil {
 			return nil, err
 		}
-		seen[address.EnvironmentID] = true
+		if projectTemplate && len(components) == 0 {
+			return nil, errors.New("assignment controller Project template requires an enrolled ordinary workload")
+		}
 		config = append(config, enrollment)
 	}
 	return &Controller{reader: reader, reporter: reporter, journal: journal, verifier: verifier,
-		enrollments: config, now: time.Now}, nil
+		enrollments: config[:len(enrollments)], projects: config[len(enrollments):], now: time.Now}, nil
 }
 
 func targets(enrollment Enrollment) []store.FenceTarget {
@@ -201,14 +222,25 @@ func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment,
 
 func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), onError func(Event)) {
 	type project struct{ accountID, projectID string }
-	groups := make(map[project]map[string]Enrollment)
+	type projectTargets struct {
+		explicit map[string]Enrollment
+		template *Enrollment
+	}
+	groups := make(map[project]*projectTargets)
+	for index := range c.projects {
+		template := &c.projects[index]
+		a := template.Address
+		groups[project{a.AccountID, a.ProjectID}] = &projectTargets{
+			explicit: make(map[string]Enrollment), template: template,
+		}
+	}
 	for _, enrollment := range c.enrollments {
 		a := enrollment.Address
 		key := project{a.AccountID, a.ProjectID}
 		if groups[key] == nil {
-			groups[key] = make(map[string]Enrollment)
+			groups[key] = &projectTargets{explicit: make(map[string]Enrollment)}
 		}
-		groups[key][a.EnvironmentID] = enrollment
+		groups[key].explicit[a.EnvironmentID] = enrollment
 	}
 	for key, enrolled := range groups {
 		var token *string
@@ -228,8 +260,19 @@ func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), o
 			}
 			for _, candidate := range page.GetTargets() {
 				address := environmentAddress(candidate.GetAddress())
-				enrollment, enrolled := enrolled[address.EnvironmentID]
-				if !enrolled || address != enrollment.Address || seen[address.EnvironmentID] || ctx.Err() != nil {
+				if address.AccountID != key.accountID || address.ProjectID != key.projectID ||
+					seen[address.EnvironmentID] || ctx.Err() != nil {
+					continue
+				}
+				enrollment, exact := enrolled.explicit[address.EnvironmentID]
+				if exact {
+					if address != enrollment.Address {
+						continue
+					}
+				} else if enrolled.template != nil && jwsv1.ValidApplicationID(address.ApplicationID) &&
+					jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+					enrollment = bindProjectTemplate(*enrolled.template, address)
+				} else {
 					continue
 				}
 				seen[address.EnvironmentID] = true
@@ -247,6 +290,18 @@ func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), o
 			token = &next
 		}
 	}
+}
+
+func bindProjectTemplate(template Enrollment, address fenceproof.Address) Enrollment {
+	template.Address = address
+	template.Owners = slices.Clone(template.Owners)
+	for i := range template.Owners {
+		template.Owners[i].Address = address
+	}
+	material := "iori/controller-project-enrollment/v1\x00" + template.Binding + "\x00" +
+		address.AccountID + "\x00" + address.ProjectID + "\x00" + address.ApplicationID + "\x00" + address.EnvironmentID
+	template.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material)))
+	return template
 }
 
 func environmentAddress(a *ioriv1.EnvironmentAddress) fenceproof.Address {

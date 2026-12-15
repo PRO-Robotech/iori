@@ -207,9 +207,22 @@ func TestControllerEnrollmentReadyReplaySkipsAuthorityInputs(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			err = EnrollControllerCredential(t.Context(), writeFile(t, directory, "enrollment.json", raw, 0400))
+			path := writeFile(t, directory, "enrollment.json", raw, 0400)
+			err = EnrollControllerCredential(t.Context(), path)
 			if (err == nil) != (state == "ready") || reads.Load() != 1 {
 				t.Fatalf("ready replay or fenced Secret returned unexpected result: %v, reads %d", err, reads.Load())
+			}
+			if state == "ready" {
+				projection := t.TempDir()
+				writeFile(t, projection, kubeobserve.ControllerCredentialProfileKey, public, 0440)
+				writeFile(t, projection, kubeobserve.ControllerCredentialPKCS8Key, data[kubeobserve.ControllerCredentialPKCS8Key], 0400)
+				if err := EnrollProjectedControllerCredential(t.Context(), path, projection); err != nil || reads.Load() != 2 {
+					t.Fatalf("ready projection replay changed the authority path: %v, reads %d", err, reads.Load())
+				}
+				receipt.Profile.ClientID = "soc" + strings.Repeat("a", 17)
+				if controllerCredentialProjected(projection, receipt) {
+					t.Fatal("accepted another controller client from the mounted projection")
+				}
 			}
 		})
 	}

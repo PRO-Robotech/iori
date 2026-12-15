@@ -27,7 +27,6 @@ kaname:
 
 image: ""
 sourceRevision: ""
-imagePullSecrets: []
 kubernetes:
   apiServerIP: ""
   apiServerNodeIP: ""

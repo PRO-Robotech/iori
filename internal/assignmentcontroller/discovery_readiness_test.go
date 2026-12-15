@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
@@ -14,12 +15,66 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 type discoveryReader struct {
 	list func(context.Context, *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error)
 	get  func(context.Context, string) (*ioriv1.ControllerTarget, error)
+}
+
+func TestProjectDiscoveryBindsOnlyAssignedAddressesAndPinsOwners(t *testing.T) {
+	project := fenceproof.Address{AccountID: "account", ProjectID: "project"}
+	address := project
+	address.ApplicationID = "iap-00000000000000001"
+	address.EnvironmentID = "ien-00000000000000001"
+	other := address
+	other.ProjectID = "other-project"
+	invalid := address
+	invalid.ApplicationID = "unallocated"
+	owner := Owner{Scope: ownercontrol.Scope{
+		InstallationID: "installation", ControllerID: "controller", Address: project,
+		Target: store.FenceTarget{Kind: "workloads", TargetID: "target"},
+	}}
+	template := Enrollment{Address: project, Binding: "sha256:" + strings.Repeat("a", 64), Owners: []Owner{owner}}
+	row := func(a fenceproof.Address) *ioriv1.ControllerTargetSummary {
+		return &ioriv1.ControllerTargetSummary{Address: &ioriv1.EnvironmentAddress{
+			AccountId: a.AccountID, ProjectId: a.ProjectID, ApplicationId: a.ApplicationID, EnvironmentId: a.EnvironmentID,
+		}}
+	}
+	c := Controller{
+		projects: []Enrollment{template},
+		reader: discoveryReader{
+			list: func(_ context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+				if request.GetProjectId() != project.ProjectID {
+					t.Fatalf("discovery made a request outside the enrolled Project: %q", request.GetProjectId())
+				}
+				return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{
+					row(other), row(invalid), row(address), row(address),
+				}}, nil
+			},
+			get: func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+				return &ioriv1.ControllerTarget{
+					Target:    &ioriv1.ControllerTargetSummary{Address: row(address).GetAddress(), Generation: 1, Mode: pendingMode},
+					PlanState: "usable", ProtectedTargets: []*ioriv1.FenceTarget{{Kind: "workloads", TargetId: "untrusted-target"}},
+				}, nil
+			},
+		},
+	}
+	var received []Enrollment
+	c.visitTargets(t.Context(), func(enrollment Enrollment) {
+		received = append(received, enrollment)
+	}, func(event Event) { t.Fatalf("unexpected discovery failure: %v", event.Err) })
+	if len(received) != 1 || received[0].Address != address || received[0].Owners[0].Address != address ||
+		received[0].Owners[0].Target != owner.Target || received[0].Binding == template.Binding ||
+		template.Owners[0].Address != project {
+		t.Fatal("valid discovery did not bind a copy of the exact preinstalled template")
+	}
+	if _, err := c.readTarget(t.Context(), received[0]); !errors.Is(err, errTargetChanged) {
+		t.Fatalf("discovered target could replace its pinned owner inventory: %v", err)
+	}
 }
 
 func (r discoveryReader) ListTargets(ctx context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
