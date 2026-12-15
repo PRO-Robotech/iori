@@ -95,6 +95,8 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 
 Из того же ConfigMap чарт получает `vault.subjectEntityIds` и `vault.openBao.mountAccessor`. В обоих `configurationJSON` задайте идентичный `vault.profileDigest`, JWT mount `iori-kind`, роль `kaname` и закреплённую `revisionDigest`. Чарт сверяет ревизию профиля, исходные JWT `sub`, соответствующие UUID OpenBao и вычисленные имена политик. В `catalog.json` перечислите те же зарегистрированные `subjectId` с точными кандидатами. Пустой массив кандидатов сохраняет возможность отзыва ранее применённой ACL. [Регистрация в OpenBao](../kind-mvp/prerequisites/helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
 
+Для автоматического обнаружения App и Env добавьте в `api.materialFiles.config.json` область `vaultProjectionAuthority.projectEnrollments[].scope` и SPIFFE URI провижионера `callerUri`. Ту же область укажите в `catalog.json` под `subjects[].projectEnrollments` с `candidates: []`. После установки известного Project и субъекта новые App и Env обнаруживаются без переустановки релиза. [Подключение Project и ограничения снимка](../../docs/deployment/platform.md#защищённый-маршрут-vault)
+
 Для конфигурации D6 добавляйте в `proof.additionalEgressPeers` либо `reconcile.additionalEgressPeers` по одной записи с `origin`, namespace и точными `podLabels` для каждого дополнительного владельца. Origin должен совпадать с настроенным владельцем D6 и DNS-именем его Kubernetes Service в указанном namespace. Политика разрешает только TCP-порт этого origin. Сетевой вход proof доступен Pod Iori API и защищённого маршрута, а у reconcile вход закрыт.
 
 ### Портал входа
