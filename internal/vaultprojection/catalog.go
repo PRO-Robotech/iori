@@ -26,12 +26,14 @@ type CatalogSubject struct {
 	Candidates           []vaultgrant.ProjectionCandidateSelector `json:"candidates"`
 	PendingEnrollments   []vaultgrant.ProjectionIntentEnrollment  `json:"pendingEnrollments,omitempty"`
 	PublishedEnrollments []vaultgrant.ProjectionIntentEnrollment  `json:"publishedEnrollments,omitempty"`
+	ProjectEnrollments   []vaultgrant.ProjectProjectionScope      `json:"projectEnrollments,omitempty"`
 }
 
 type CatalogSource struct {
 	authority    vaultgrant.ProjectionCandidateSource
 	discovery    vaultgrant.PendingProjectionSource
 	published    vaultgrant.PublishedProjectionSource
+	projects     vaultgrant.ProjectProjectionSource
 	primaryMount string
 	subjects     map[ProjectionKey]catalogEntry
 	keys         []ProjectionKey
@@ -42,6 +44,7 @@ type catalogEntry struct {
 	candidates           []vaultgrant.ProjectionCandidateSelector
 	pendingEnrollments   []vaultgrant.ProjectionIntentEnrollment
 	publishedEnrollments []vaultgrant.ProjectionIntentEnrollment
+	projectEnrollments   []vaultgrant.ProjectProjectionScope
 }
 
 // NewCatalogSource binds a full inventory to the exact enrolled Vault entities.
@@ -49,12 +52,17 @@ type catalogEntry struct {
 // explicit empty candidate list until the empty ACL has been applied.
 func NewCatalogSource(config Config, catalog Catalog, entityIDs map[string]string, authority vaultgrant.ProjectionCandidateSource,
 	discovery vaultgrant.PendingProjectionSource, published vaultgrant.PublishedProjectionSource,
+	projects ...vaultgrant.ProjectProjectionSource,
 ) (*CatalogSource, error) {
-	if authority == nil || catalog.Version != 1 || len(entityIDs) == 0 || len(catalog.Subjects) != len(entityIDs) {
+	if authority == nil || catalog.Version != 1 || len(entityIDs) == 0 || len(catalog.Subjects) != len(entityIDs) || len(projects) > 1 {
 		return nil, ErrProjectionUnavailable
 	}
 	result := &CatalogSource{authority: authority, discovery: discovery, published: published,
 		primaryMount: config.Endpoint.KVMount, subjects: make(map[ProjectionKey]catalogEntry, len(entityIDs))}
+	if len(projects) == 1 {
+		result.projects = projects[0]
+	}
+	var hasExact, hasProjects bool
 	for _, subject := range catalog.Subjects {
 		key := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: subject.SubjectID}
 		entityID := entityIDs[subject.SubjectID]
@@ -67,12 +75,21 @@ func NewCatalogSource(config Config, catalog Catalog, entityIDs map[string]strin
 			}
 		}
 		if !validCatalogEnrollments(key.SubjectID, subject.PendingEnrollments) || !validCatalogEnrollments(key.SubjectID, subject.PublishedEnrollments) ||
-			(len(subject.PendingEnrollments) != 0 && discovery == nil) || (len(subject.PublishedEnrollments) != 0 && published == nil) {
+			!validCatalogProjects(key.SubjectID, subject.ProjectEnrollments) ||
+			(len(subject.PendingEnrollments) != 0 && discovery == nil) || (len(subject.PublishedEnrollments) != 0 && published == nil) ||
+			(len(subject.ProjectEnrollments) != 0 && (result.projects == nil || discovery == nil || published == nil)) {
 			return nil, ErrProjectionUnavailable
 		}
+		hasExact = hasExact || len(subject.Candidates)+len(subject.PendingEnrollments)+len(subject.PublishedEnrollments) != 0
+		hasProjects = hasProjects || len(subject.ProjectEnrollments) != 0
 		result.subjects[key] = catalogEntry{entityID: entityID, candidates: slices.Clone(subject.Candidates),
-			pendingEnrollments: slices.Clone(subject.PendingEnrollments), publishedEnrollments: slices.Clone(subject.PublishedEnrollments)}
+			pendingEnrollments: slices.Clone(subject.PendingEnrollments), publishedEnrollments: slices.Clone(subject.PublishedEnrollments),
+			projectEnrollments: slices.Clone(subject.ProjectEnrollments)}
 		result.keys = append(result.keys, key)
+	}
+	// All subjects in this process share the same candidate authority peer.
+	if hasExact && hasProjects {
+		return nil, ErrProjectionUnavailable
 	}
 	slices.SortFunc(result.keys, func(a, b ProjectionKey) int {
 		return strings.Compare(a.SubjectID, b.SubjectID)
@@ -98,9 +115,26 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 	if !ok || ctx.Err() != nil {
 		return Desired{}, ErrProjectionUnavailable
 	}
-	selectors, err := s.candidateSelectors(ctx, key, entry)
+	dynamic, projects, err := s.readProjectEnrollments(ctx, key, entry.projectEnrollments)
 	if err != nil {
 		return Desired{}, err
+	}
+	pendingEnrollments, publishedEnrollments := entry.pendingEnrollments, entry.publishedEnrollments
+	projectCatalog := len(entry.projectEnrollments) != 0
+	if projectCatalog {
+		pendingEnrollments, publishedEnrollments = dynamic, dynamic
+	}
+	pendingSnapshots := make([][]vaultgrant.ProjectionCandidateSelector, len(dynamic))
+	selectors := slices.Clone(entry.candidates)
+	for i, enrollment := range pendingEnrollments {
+		pending, err := s.readPendingCandidates(ctx, key, enrollment)
+		if err != nil {
+			return Desired{}, err
+		}
+		if projectCatalog {
+			pendingSnapshots[i] = slices.Clone(pending)
+		}
+		selectors = append(selectors, pending...)
 	}
 	desired := Desired{Key: key, EntityID: entry.entityID}
 	seen := make(map[vaultgrant.ProjectionCandidateSelector]struct{}, len(selectors))
@@ -113,21 +147,43 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 			return Desired{}, err
 		}
 	}
-	observed := make([]publishedObservation, len(entry.publishedEnrollments))
-	for i, enrollment := range entry.publishedEnrollments {
+	observed := make([]publishedObservation, len(publishedEnrollments))
+	for i, enrollment := range publishedEnrollments {
 		inventory, err := s.addPublishedCandidates(ctx, &desired, enrollment)
 		if err != nil {
 			return Desired{}, err
 		}
+		if projectCatalog {
+			if inventory.vaultClientID == "" {
+				return Desired{}, ErrProjectionUnavailable
+			}
+			for _, selector := range pendingSnapshots[i] {
+				if selector.ClientID != inventory.vaultClientID {
+					return Desired{}, ErrProjectionUnavailable
+				}
+			}
+		}
 		observed[i] = inventory
+	}
+	for i, enrollment := range dynamic {
+		pending, err := s.readPendingCandidates(ctx, key, enrollment)
+		if err != nil || !slices.Equal(pending, pendingSnapshots[i]) {
+			return Desired{}, ErrProjectionUnavailable
+		}
 	}
 	// A publication can change the set of selectors while they are being
 	// checked. Confirm every enrolled inventory after all exact decisions.
-	for i, enrollment := range entry.publishedEnrollments {
+	for i, enrollment := range publishedEnrollments {
 		page, _, err := s.readPublishedPage(ctx, vaultgrant.PublishedProjectionRequest{
 			InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest, Scope: enrollment, EpochOnly: true,
 		})
 		if err != nil || observePublishedPage(page) != observed[i] {
+			return Desired{}, ErrProjectionUnavailable
+		}
+	}
+	for i, scope := range entry.projectEnrollments {
+		current, err := s.readProject(ctx, key, scope)
+		if err != nil || !slices.Equal(current, projects[i]) {
 			return Desired{}, ErrProjectionUnavailable
 		}
 	}
@@ -213,20 +269,16 @@ func (s *CatalogSource) readPublishedPage(ctx context.Context, q vaultgrant.Publ
 	return page, selectors, nil
 }
 
-func (s *CatalogSource) candidateSelectors(ctx context.Context, key ProjectionKey, entry catalogEntry) ([]vaultgrant.ProjectionCandidateSelector, error) {
-	selectors := slices.Clone(entry.candidates)
-	for _, enrollment := range entry.pendingEnrollments {
-		challenge, err := uuid.NewRandom()
-		if err != nil {
-			return nil, ErrProjectionUnavailable
-		}
-		query := vaultgrant.PendingProjectionRequest{InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest,
-			AttemptID: challenge.String(), Scope: enrollment}
-		pending, err := s.discovery.ReadPendingCandidates(ctx, query)
-		if err != nil || ctx.Err() != nil || !query.MatchesCandidates(pending) {
-			return nil, ErrProjectionUnavailable
-		}
-		selectors = append(selectors, pending...)
+func (s *CatalogSource) readPendingCandidates(ctx context.Context, key ProjectionKey, enrollment vaultgrant.ProjectionIntentEnrollment) ([]vaultgrant.ProjectionCandidateSelector, error) {
+	challenge, err := uuid.NewRandom()
+	if err != nil {
+		return nil, ErrProjectionUnavailable
 	}
-	return selectors, nil
+	query := vaultgrant.PendingProjectionRequest{InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest,
+		AttemptID: challenge.String(), Scope: enrollment}
+	pending, err := s.discovery.ReadPendingCandidates(ctx, query)
+	if err != nil || ctx.Err() != nil || !query.MatchesCandidates(pending) {
+		return nil, ErrProjectionUnavailable
+	}
+	return pending, nil
 }
