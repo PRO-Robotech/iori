@@ -2,12 +2,18 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy
+from hashlib import sha256
+import json
+import os
 from pathlib import Path
 import runpy
+import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 
 
 PUBLISHER = runpy.run_path(str(Path(__file__).resolve().parents[1] / "files/publish-receipt.py"))
+PUBLISH_SCRIPT = Path(__file__).resolve().parents[1] / "files/publish.sh"
 NAMESPACE = "prt-kaname"
 RELEASE = "kaname"
 FINGERPRINT = "sha256:" + "a" * 64
@@ -44,6 +50,60 @@ def pending_receipt():
 
 def claimed_receipt():
     return {**pending_receipt(), "data": deepcopy(BINDING)}
+
+
+class FederationPublicationTest(unittest.TestCase):
+    def test_checksum_is_checked_before_owner_commands(self):
+        approved = b'{"module":"site-commission"}\n'
+        pin = sha256(approved).hexdigest()
+        cases = (
+            ("disabled", "published", None, "", "plain"),
+            ("matching", "published", approved, pin, "stage"),
+            ("missing", "published", None, pin, "refuse"),
+            ("changed", "published", approved + b"\n", pin, "refuse"),
+            ("unpinned", "published", approved, "", "refuse"),
+            ("sealed", "sealed", approved, pin, "verify"),
+            ("sealed-changed", "sealed", approved + b"\n", pin, "refuse"),
+        )
+        for name, mode, content, expected_pin, outcome in cases:
+            with self.subTest(name=name), TemporaryDirectory() as directory:
+                root = Path(directory)
+                owner = root / "owner"
+                owner.mkdir()
+                work = root / "work"
+                work.mkdir()
+                (work / "mode").write_text(mode)
+                (work / "publication.json").write_text(json.dumps({
+                    "action": "bootstrap-publication", "revision": 1, "digest": DIGEST, "catalog_id": CATALOG,
+                }, separators=(",", ":")))
+                intent = owner / "initial-federation.json"
+                if content is not None:
+                    intent.write_bytes(content)
+                log = root / "migrator.log"
+                migrator = root / "migrator"
+                migrator.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$MIGRATOR_LOG"\n')
+                migrator.chmod(0o700)
+                script = root / "publish.sh"
+                script.write_text(PUBLISH_SCRIPT.read_text()
+                                  .replace("/usr/local/bin/kaname-migrator", str(migrator))
+                                  .replace("/work/", str(work) + "/")
+                                  .replace("/owner/", str(owner) + "/"))
+                result = subprocess.run(
+                    ["sh", str(script), "complete"], capture_output=True, text=True,
+                    env=dict(os.environ, MIGRATOR_LOG=str(log), BOOTSTRAP_PUBLIC_KEY_SHA256="a" * 64,
+                             DELIVERY="/fixture", INITIAL_FEDERATION_SHA256=expected_pin),
+                )
+                if outcome == "refuse":
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertFalse(log.exists(), "the owner command was called before checking the digest")
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                commands = log.read_text().splitlines()
+                if outcome == "verify":
+                    self.assertEqual(commands, ["authority-bundle verify-full --publication"])
+                else:
+                    stage, = (command for command in commands if command.startswith("authority-bundle stage-module-seed "))
+                    self.assertEqual(f"--initial-federation-file {intent}" in stage, outcome == "stage")
 
 
 class PublisherTest(unittest.TestCase):

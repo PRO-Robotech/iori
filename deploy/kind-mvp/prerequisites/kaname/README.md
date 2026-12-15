@@ -42,8 +42,15 @@ helm install kaname "$artifact_directory/kaname-installation-0.1.6.tgz" \
 ## Первое федеративное удостоверение
 
 Для этого профиля соберите чарт и образ из одной ревизии Kaname с командой
-`stage-module-seed --initial-federation-file`. Передайте JSON владельца через
-`--set-file "publication.initialFederation=$federation_intent_file"`. Добавьте в
+`stage-module-seed --initial-federation-file`. Передайте утверждённый JSON и
+согласованный владельцем SHA-256 его точных байтов двумя параметрами Helm.
+
+```bash
+--set-file "publication.initialFederation=$federation_intent_file" \
+--set-string "publication.initialFederationSHA256=$approved_federation_sha256"
+```
+
+Добавьте в
 `publication.manifests` и список монтируемых ключей отдельный манифест с одной
 новой служебной учётной записью. Значение `module` в JSON связывает решение
 владельца с этой доставкой.
@@ -55,10 +62,11 @@ helm install kaname "$artifact_directory/kaname-installation-0.1.6.tgz" \
 Поле `expiresAt` задаёт абсолютное время окончания доверия в секундах Unix
 в пределах 48 часов от установки.
 
-Чарт помещает исходные байты JSON в неизменяемый ConfigMap установщика и
-учитывает их в отпечатке публикации. `complete-publication` подтверждает
-решение до запуска Kaname. Kaname атомарно создаёт удостоверение при подписанном
-посеве и выводит квитанцию перед готовностью Deployment.
+Чарт сверяет SHA-256 и помещает исходные байты JSON в неизменяемый ConfigMap
+установщика. Байты входят в отпечаток публикации. Init-контейнер
+`complete-publication` повторяет проверку файла до обращения к владельцу
+миграций. Kaname атомарно создаёт удостоверение при подписанном посеве и выводит
+квитанцию перед готовностью Deployment.
 
 ## Профиль читателя регистрации
 

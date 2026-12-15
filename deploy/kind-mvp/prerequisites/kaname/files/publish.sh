@@ -5,6 +5,20 @@ migrator=/usr/local/bin/kaname-migrator
 phase=$1
 mode=$(cat /work/mode)
 
+if [ "$phase" = complete ]; then
+    federation_file=/owner/initial-federation.json
+    expected_sha=${INITIAL_FEDERATION_SHA256:-}
+    if [ -n "$expected_sha" ]; then
+        if ! actual_sha=$(sha256sum < "$federation_file") || [ "${actual_sha%% *}" != "$expected_sha" ]; then
+            printf '%s\n' 'Owner-approved federation file is missing or does not match its SHA-256' >&2
+            exit 1
+        fi
+    elif [ -e "$federation_file" ]; then
+        printf '%s\n' 'Initial federation file requires an owner-approved SHA-256' >&2
+        exit 1
+    fi
+fi
+
 case "$mode" in
 sealed)
     if [ "$phase" = complete ]; then
@@ -63,8 +77,8 @@ publish)
 complete)
     enroll enroll-service-account-writers "$@" --bootstrap-pem-sha256 "$BOOTSTRAP_PUBLIC_KEY_SHA256"
     enroll enroll-module-seed "$@"
-    if [ -f /owner/initial-federation.json ]; then
-        set -- "$@" --initial-federation-file /owner/initial-federation.json
+    if [ -n "$expected_sha" ]; then
+        set -- "$@" --initial-federation-file "$federation_file"
     fi
     "$migrator" authority-bundle stage-module-seed "$@" --manifest-dir "$DELIVERY"
     "$migrator" authority-bundle verify-full --publication > /work/verified-publication.json

@@ -26,6 +26,7 @@ authnMaterial:
 publication:
   manifests: {}
   initialFederation: ""
+  initialFederationSHA256: ""
 
 kaname:
   name: kaname

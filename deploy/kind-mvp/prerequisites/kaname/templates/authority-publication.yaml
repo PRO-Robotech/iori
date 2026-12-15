@@ -19,14 +19,23 @@
   {{- $_ := set $ownerFiles $name (required (printf "publication asset files/%s is missing" $name) ($.Files.Get (printf "files/%s" $name))) -}}
 {{- end -}}
 {{- $initialFederation := .Values.publication.initialFederation -}}
+{{- $initialFederationSHA256 := .Values.publication.initialFederationSHA256 -}}
 {{- if not (kindIs "string" $initialFederation) -}}
   {{- fail "publication.initialFederation must be one JSON file supplied as a string" -}}
+{{- end -}}
+{{- if not (kindIs "string" $initialFederationSHA256) -}}
+  {{- fail "publication.initialFederationSHA256 must be a lowercase SHA-256 string" -}}
 {{- end -}}
 {{- if $initialFederation -}}
   {{- if or (gt (len $initialFederation) 16384) (not (kindIs "map" (mustFromJson $initialFederation))) -}}
     {{- fail "publication.initialFederation must be a JSON object of at most 16 KiB" -}}
   {{- end -}}
+  {{- if or (not (regexMatch "^[0-9a-f]{64}$" $initialFederationSHA256)) (ne ($initialFederation | sha256sum) $initialFederationSHA256) -}}
+    {{- fail "publication.initialFederationSHA256 must match the approved JSON file byte for byte" -}}
+  {{- end -}}
   {{- $_ := set $ownerFiles "initial-federation.json" $initialFederation -}}
+{{- else if $initialFederationSHA256 -}}
+  {{- fail "publication.initialFederationSHA256 requires publication.initialFederation" -}}
 {{- end -}}
 {{- $fingerprint := printf "sha256:%s" (dict "profile" $profile "kanameImage" .Values.kaname.image "databaseImage" .Values.database.image
     "publisherImage" $publisherImage "bootstrapKeySHA256" $keySHA256 "manifests" .Values.publication.manifests "ownerFiles" $ownerFiles | mustToJson | sha256sum) -}}

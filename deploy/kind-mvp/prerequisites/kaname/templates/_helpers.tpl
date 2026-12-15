@@ -49,6 +49,10 @@
     {{- if eq $step.phase "complete" }}
     - name: BOOTSTRAP_PUBLIC_KEY_SHA256
       value: {{ $keySHA256 | quote }}
+    {{- with $root.Values.publication.initialFederationSHA256 }}
+    - name: INITIAL_FEDERATION_SHA256
+      value: {{ . | quote }}
+    {{- end }}
     {{- end }}
   {{- end }}
   volumeMounts:
