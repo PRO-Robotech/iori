@@ -39,3 +39,28 @@
 {{- $_ := set $intake "identity" ($intake | toJson | sha256sum) -}}
 {{- $intake | toJson -}}
 {{- end -}}
+
+{{- define "iori.requireKindWALGenesis" -}}
+{{- $record := .record -}}
+{{- $cluster := .cluster -}}
+{{- $intakeMap := .intake -}}
+{{- if not (and $record $cluster $intakeMap) -}}
+  {{- fail "install the Kind database and publish WAL genesis before opening database clients" -}}
+{{- end -}}
+{{- $intake := (get ($intakeMap.data | default dict) "intake.json") | mustFromJson -}}
+{{- $identity := dig "metadata" "annotations" "iori.pro-robotech.io/wal-genesis-intake" "" $cluster -}}
+{{- if not (and $intakeMap.immutable (not $intakeMap.metadata.deletionTimestamp)
+                 (eq (toString $intake.version) "1") (eq $intake.profile "kind-single-node")
+                 (eq $intake.namespace .namespace) (eq $intake.cluster $cluster.metadata.name)
+                 (eq $intake.admission $record.metadata.name) (eq $intake.installationId .installation)
+                 (regexMatch `^[a-f0-9]{64}$` $identity) (eq $intake.identity $identity)
+                 (not $cluster.metadata.deletionTimestamp) (eq (toString $cluster.spec.instances) "2")
+                 (not $record.metadata.deletionTimestamp) (eq $record.metadata.uid $intake.admissionUid)
+                 (eq (toString $record.metadata.generation) "2")
+                 $intake.admissionResourceVersion (ne $record.metadata.resourceVersion $intake.admissionResourceVersion)
+                 (eq (toString $record.spec.version) "1") (eq $record.spec.profile "kind-single-node")
+                 (eq $record.spec.installationId .installation) (eq $record.spec.generation "1") (eq $record.spec.active true)
+                 (eq $record.spec.genesisIntakeIdentity $identity)) -}}
+  {{- fail "the Kind database lacks the committed generation-one WAL admission matching its immutable bootstrap intake" -}}
+{{- end -}}
+{{- end -}}

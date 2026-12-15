@@ -98,40 +98,17 @@
 {{- end -}}
 {{- $api := include "iori.kubernetesAPI" $apiValues | fromJson -}}
 {{- $account := lookup "v1" "ServiceAccount" $namespace $name -}}
-{{- $job := lookup "batch/v1" "Job" $namespace "iori-wal-genesis" -}}
 {{- $record := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $admissionName -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName -}}
 {{- $input := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" -}}
-{{- if not (and $account $job $record $cluster $input) -}}
-{{- fail "install the WAL record, Kind database and successful genesis Job before the WAL owner" -}}
-{{- end -}}
-{{- if or (not (hasKey $account "automountServiceAccountToken")) $account.automountServiceAccountToken $account.metadata.deletionTimestamp -}}
+{{- include "iori.requireKindWALGenesis" (dict "record" $record "cluster" $cluster "intake" $input "namespace" $namespace "installation" $installation) -}}
+{{- if or (not $account) (not (hasKey $account "automountServiceAccountToken")) $account.automountServiceAccountToken $account.metadata.deletionTimestamp -}}
 {{- fail "WAL owner requires its dedicated ServiceAccount without automatic token mounting" -}}
 {{- end -}}
-{{- $completed := false -}}
-{{- $jobStatus := $job.status | default dict -}}
-{{- range $jobStatus.conditions -}}
-  {{- if and (eq .type "Complete") (eq .status "True") -}}
-    {{- $completed = true -}}
-  {{- end -}}
-{{- end -}}
-{{- $intake := (get ($input.data | default dict) "intake.json") | fromJson -}}
 {{- $clusterUID := $cluster.metadata.uid -}}
-{{- $intakeID := get ($cluster.metadata.annotations | default dict) "iori.pro-robotech.io/wal-genesis-intake" -}}
 {{- $grant := $record.spec -}}
-{{- if not (and $completed (eq (toString $jobStatus.succeeded) "1") (not $job.metadata.deletionTimestamp)
-                 $input.immutable (not $input.metadata.deletionTimestamp)
-                 (eq (toString $intake.version) "1") (eq $intake.profile "kind-single-node")
-                 (eq $intake.namespace $namespace) (eq $intake.cluster $clusterName)
-                 (eq $intake.admission $admissionName) (eq $intake.installationId $installation)
-                 (regexMatch `^[0-9a-f]{64}$` $intakeID) (eq $intake.identity $intakeID)
-                 (not $record.metadata.deletionTimestamp) (eq (toString $record.metadata.generation) "2")
-                 (eq $record.metadata.uid $intake.admissionUid) (regexMatch $uid $record.metadata.uid)
-                 (eq (toString $grant.version) "1") (eq $grant.profile "kind-single-node")
-                 (eq $grant.installationId $installation) (eq $grant.generation "1") (eq $grant.active true)
-                 (not $cluster.metadata.deletionTimestamp) (regexMatch $uid $clusterUID)
-                 (eq (toString $cluster.spec.instances) "2")) -}}
-{{- fail "WAL owner requires the completed Kind genesis Job, its immutable intake and its matching open generation-one admission" -}}
+{{- if not (and (regexMatch $uid $record.metadata.uid) (regexMatch $uid $clusterUID)) -}}
+{{- fail "WAL owner requires the exact Kubernetes UIDs of its admission and cluster" -}}
 {{- end -}}
 {{- $clusterStatus := $cluster.status | default dict -}}
 {{- $primaryName := $clusterStatus.currentPrimary | default "" -}}

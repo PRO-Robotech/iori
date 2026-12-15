@@ -11,21 +11,13 @@
 {{- $clusterName := .Values.postgresql.name }}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName }}
 {{- $admission := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $wal.name }}
-{{- $genesis := lookup "batch/v1" "Job" $namespace "iori-wal-genesis" }}
 {{- $intake := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" }}
 {{- $bootstrap := lookup "v1" "ConfigMap" $namespace "iori-db-order-bootstrap" }}
-{{- if not (and $cluster $admission $genesis $intake $bootstrap) }}
-{{- fail "database order installation requires the completed CNPG and WAL genesis release with the order bootstrap" }}
-{{- end }}
+{{- include "iori.requireKindWALGenesis" (dict "record" $admission "cluster" $cluster "intake" $intake "namespace" $namespace "installation" .Values.installationId) }}
 {{- $bootstrapRefs := dig "spec" "bootstrap" "initdb" "postInitTemplateSQLRefs" "configMapRefs" (list) $cluster }}
-{{- $receipt := (get ($intake.data | default dict) "intake.json") | fromJson }}
-{{- $annotation := get ($cluster.metadata.annotations | default dict) "iori.pro-robotech.io/wal-genesis-intake" }}
-{{- if not (and (eq (toString (dig "status" "succeeded" "" $genesis)) "1") $intake.immutable $bootstrap.immutable
-               (not $admission.metadata.deletionTimestamp) (eq $admission.metadata.uid $receipt.admissionUid)
-               (eq $admission.spec.profile "kind-single-node") (eq $admission.spec.installationId .Values.installationId)
-               (eq $admission.spec.generation "1") $admission.spec.active (eq $annotation $receipt.identity)
+{{- if not (and $bootstrap $bootstrap.immutable (not $bootstrap.metadata.deletionTimestamp)
                (has (dict "name" "iori-db-order-bootstrap" "key" "template.sql") $bootstrapRefs)) }}
-{{- fail "database order installation requires generation-one WAL admission and the retained order bootstrap" }}
+{{- fail "database order installation requires the retained order bootstrap" }}
 {{- end }}
 {{- $scope := $order.scope | default dict }}
 {{- $installation := .Values.installationId }}
