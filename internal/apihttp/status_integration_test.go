@@ -331,21 +331,29 @@ func TestW5StatusLifecycle(t *testing.T) {
 	if owners.calls.Load() != 0 {
 		t.Fatal("pending assignment reached the owner read")
 	}
-	if !t.Run("barrier_permission_revoked_during_confirmation", func(t *testing.T) {
-		target := getTarget(a, controllerA)
-		barrier := fences.report(t, target, target.GetCurrent().GetRevision(), time.Minute)
-		revokeDuringConfirmation(t, &auth.denyBarrier, func() error {
-			_, err := a.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "w5-activate-generation-1"), barrier)
-			return err
-		})
-		var activations, receipts int
-		err := admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM iori.assignment_activations),
+	for _, revocation := range []struct {
+		name string
+		deny *atomic.Bool
+	}{
+		{"barrier_permission", &auth.denyBarrier},
+		{"barrier_project", &auth.denyProject},
+	} {
+		if !t.Run(revocation.name+"_revoked_during_confirmation", func(t *testing.T) {
+			target := getTarget(a, controllerA)
+			barrier := fences.report(t, target, target.GetCurrent().GetRevision(), time.Minute)
+			revokeDuringConfirmation(t, revocation.deny, func() error {
+				_, err := a.ReportAssignmentBarrier(barrierActor(ctx, controllerA, "w5-activate-generation-1"), barrier)
+				return err
+			})
+			var activations, receipts int
+			err := admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM iori.assignment_activations),
 			(SELECT count(*) FROM iori.operation_receipts WHERE rpc = $1)`, store.ReportAssignmentBarrierRPC).Scan(&activations, &receipts)
-		if err != nil || activations != 0 || receipts != 0 {
-			t.Fatalf("revoked barrier left %d activations and %d receipts (%v)", activations, receipts, err)
+			if err != nil || activations != 0 || receipts != 0 {
+				t.Fatalf("revoked barrier left %d activations and %d receipts (%v)", activations, receipts, err)
+			}
+		}) {
+			return
 		}
-	}) {
-		return
 	}
 	firstTarget := activate(a, controllerA)
 	wait := readStatus(statusPath, "waiting_first_report", "wait")
@@ -359,21 +367,29 @@ func TestW5StatusLifecycle(t *testing.T) {
 	wrong.Components[0].Route.Endpoint = "https://other.example.test/"
 	_, err = submit(a, controllerA, "w5-report-first-ready", wrong)
 	checkBarrierFailure(t, err, codes.InvalidArgument, "EVIDENCE_INVALID")
-	if !t.Run("status_permission_revoked_during_confirmation", func(t *testing.T) {
-		before := owners.calls.Load()
-		revokeDuringConfirmation(t, &auth.denyStatus, func() error {
-			_, err := submit(a, controllerA, "w5-report-first-ready", initial)
-			return err
-		})
-		var observations, receipts int
-		err := admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM iori.status_observations),
+	for _, revocation := range []struct {
+		name string
+		deny *atomic.Bool
+	}{
+		{"status_permission", &auth.denyStatus},
+		{"status_project", &auth.denyProject},
+	} {
+		if !t.Run(revocation.name+"_revoked_during_confirmation", func(t *testing.T) {
+			before := owners.calls.Load()
+			revokeDuringConfirmation(t, revocation.deny, func() error {
+				_, err := submit(a, controllerA, "w5-report-first-ready", initial)
+				return err
+			})
+			var observations, receipts int
+			err := admin.QueryRow(t.Context(), `SELECT (SELECT count(*) FROM iori.status_observations),
 			(SELECT count(*) FROM iori.operation_receipts WHERE rpc = $1)`, store.ReportStatusRPC).Scan(&observations, &receipts)
-		if err != nil || observations != 0 || receipts != 0 || owners.calls.Load() != before+1 {
-			t.Fatalf("revoked status left %d observations and %d receipts after %d evidence reads (%v)",
-				observations, receipts, owners.calls.Load()-before, err)
+			if err != nil || observations != 0 || receipts != 0 || owners.calls.Load() != before+1 {
+				t.Fatalf("revoked status left %d observations and %d receipts after %d evidence reads (%v)",
+					observations, receipts, owners.calls.Load()-before, err)
+			}
+		}) {
+			return
 		}
-	}) {
-		return
 	}
 	var first *operation.Operation
 	if !t.Run("concurrent_status_same_key", func(t *testing.T) {

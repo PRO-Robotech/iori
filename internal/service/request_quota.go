@@ -54,8 +54,7 @@ func (s *Service) chargeRequest(ctx context.Context, caller attempt, address sto
 }
 
 func (s *Service) admitPrivateReport(ctx context.Context, caller attempt, address store.Address, relation string) error {
-	object := "iori_environment:" + address.EnvironmentID
-	if err := s.checkAccess(ctx, caller, object, relation, ""); err != nil || s.requestQuota == nil {
+	if err := s.checkControllerReportAccess(ctx, caller, address, relation); err != nil || s.requestQuota == nil {
 		return err
 	}
 	if err := s.chargeRequest(ctx, caller, address, true); err != nil {
@@ -63,5 +62,5 @@ func (s *Service) admitPrivateReport(ctx context.Context, caller attempt, addres
 	}
 	// Keep a fresh check adjacent to the replay lookup, which can bind an
 	// alias after the separate quota transaction has finished.
-	return s.checkAccess(ctx, caller, object, relation, "")
+	return s.checkControllerReportAccess(ctx, caller, address, relation)
 }

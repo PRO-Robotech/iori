@@ -65,7 +65,7 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/idempotencyKey", "FORMAT", "provide a valid idempotency key")
 	}
 	ctx = store.WithControllerReport(ctx)
-	address, err := s.authorizedStatusAddress(ctx, caller, request.GetEnvironmentId())
+	address, err := s.authorizedReportAddress(ctx, caller, request.GetEnvironmentId(), reportStatusRelation)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +88,7 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 		// Preserve the terminal ownership and barrier checks before emitting
 		// quota information. The replay and commit still check under SQL locks.
 		if _, _, outcome := s.reportingAssignment(ctx, &mutation); outcome != nil {
-			if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, reportStatusRelation, ""); err != nil {
+			if err := s.checkControllerReportAccess(ctx, caller, address, reportStatusRelation); err != nil {
 				return nil, err
 			}
 			return nil, outcome
@@ -110,7 +110,7 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 		if outcomeErr != nil {
 			// A matching report could have been accepted while verifying
 			// evidence. Admit the retry before it can bind a replay key.
-			if err := s.recheckPlannedEnvironment(ctx, caller, address, reportStatusRelation, ""); err != nil {
+			if err := s.recheckControllerReport(ctx, caller, address, reportStatusRelation); err != nil {
 				return nil, err
 			}
 			existing, err := repo.FindStatusReceipt(ctx, mutation)
@@ -122,7 +122,7 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 		}
 	}
 
-	if err := s.recheckPlannedEnvironment(ctx, caller, address, reportStatusRelation, ""); err != nil {
+	if err := s.recheckControllerReport(ctx, caller, address, reportStatusRelation); err != nil {
 		return nil, err
 	}
 	if outcomeErr != nil {
@@ -144,18 +144,6 @@ func (c *Controller) ReportStatus(ctx context.Context, request *ioriv1.ReportSta
 		return nil, statusStoreError(err)
 	}
 	return operationMessage(receipt)
-}
-
-func (s *Service) authorizedStatusAddress(ctx context.Context, caller attempt, id string) (store.Address, error) {
-	env, err := s.authorizedEnvironment(ctx, caller, id, reportStatusRelation, false)
-	if err != nil {
-		return store.Address{}, err
-	}
-	address := env.Address
-	if address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
-		return store.Address{}, apierror.NotFound()
-	}
-	return address, nil
 }
 
 func statusIntent(report *ioriv1.StatusReport) ([sha256.Size]byte, error) {

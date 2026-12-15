@@ -74,7 +74,7 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 		return nil, apierror.Field(codes.InvalidArgument, "BAD_REQUEST", "/idempotencyKey", "FORMAT", "provide a valid idempotency key")
 	}
 	ctx = store.WithControllerReport(ctx)
-	address, err := s.authorizedBarrierAddress(ctx, caller, request.GetEnvironmentId())
+	address, err := s.authorizedReportAddress(ctx, caller, request.GetEnvironmentId(), reportAssignmentBarrier)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 		if outcomeErr != nil {
 			// A matching request could have activated while the planner ran.
 			// The retry can also bind a key, so admit it before the lookup.
-			if err := s.recheckPlannedEnvironment(ctx, caller, address, reportAssignmentBarrier, ""); err != nil {
+			if err := s.recheckControllerReport(ctx, caller, address, reportAssignmentBarrier); err != nil {
 				return nil, err
 			}
 			existing, err := repo.FindBarrierReceipt(ctx, mutation)
@@ -127,7 +127,7 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 		}
 	}
 
-	if err := s.recheckPlannedEnvironment(ctx, caller, address, reportAssignmentBarrier, ""); err != nil {
+	if err := s.recheckControllerReport(ctx, caller, address, reportAssignmentBarrier); err != nil {
 		return nil, err
 	}
 	if outcomeErr != nil {
@@ -149,18 +149,6 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 		return nil, barrierError(err)
 	}
 	return operationMessage(receipt)
-}
-
-func (s *Service) authorizedBarrierAddress(ctx context.Context, caller attempt, id string) (store.Address, error) {
-	env, err := s.authorizedEnvironment(ctx, caller, id, reportAssignmentBarrier, false)
-	if err != nil {
-		return store.Address{}, err
-	}
-	address := env.Address
-	if address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
-		return store.Address{}, apierror.NotFound()
-	}
-	return address, nil
 }
 
 type barrierProof struct {

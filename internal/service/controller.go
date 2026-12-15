@@ -155,6 +155,35 @@ func (s *Service) checkControllerProject(ctx context.Context, caller attempt, pr
 	return s.checkAccess(ctx, caller, "project:"+projectID, "v_get", "")
 }
 
+func (s *Service) authorizedReportAddress(ctx context.Context, caller attempt, id, relation string) (store.Address, error) {
+	env, err := s.authorizedEnvironment(ctx, caller, id, relation, false)
+	if err != nil {
+		return store.Address{}, err
+	}
+	address := env.Address
+	if address.EnvironmentID != id || !validApplicationAddress(applicationAddress(address), address.ApplicationID) {
+		return store.Address{}, apierror.NotFound()
+	}
+	if err := s.checkControllerProject(ctx, caller, address.ProjectID); err != nil {
+		return store.Address{}, err
+	}
+	return address, nil
+}
+
+func (s *Service) checkControllerReportAccess(ctx context.Context, caller attempt, address store.Address, relation string) error {
+	if err := s.checkAccess(ctx, caller, "iori_environment:"+address.EnvironmentID, relation, ""); err != nil {
+		return err
+	}
+	return s.checkControllerProject(ctx, caller, address.ProjectID)
+}
+
+func (s *Service) recheckControllerReport(ctx context.Context, caller attempt, address store.Address, relation string) error {
+	if err := s.recheckPlannedEnvironment(ctx, caller, address, relation, ""); err != nil {
+		return err
+	}
+	return s.checkControllerProject(ctx, caller, address.ProjectID)
+}
+
 func (c *Controller) listCandidates(ctx context.Context, parent store.Address, subject string) ([]store.AssignmentState, error) {
 	states, err := c.service.assignments.repo.ListControllerTargets(ctx, parent, subject)
 	if err != nil {
