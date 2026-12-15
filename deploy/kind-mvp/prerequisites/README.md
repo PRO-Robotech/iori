@@ -64,7 +64,7 @@ helm install openbao-jwt-config "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --create-namespace --wait --wait-for-jobs --timeout=5m --set phase=configure
 ```
 
-Архив `kaname-installation-0.1.0.tgz` собран из закреплённого дерева Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51`. Его SHA-256 `fdf9cdc6ed537dc21c67639bc17c41fced42703bb31481af22edbe3673a561bd`. Архив входит в проверяемую опись поставки Iori. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра.
+Архив `kaname-installation-0.1.0.tgz` собран из закреплённого дерева Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51`. Его SHA-256 `fdf9cdc6ed537dc21c67639bc17c41fced42703bb31481af22edbe3673a561bd`. Архив входит в проверяемую опись поставки Iori. В `KANAME_VALUES` передайте полный OCI reference по digest из доступного узлам доверенного реестра. Укажите `kaname.authn.trustDomain` из SPIFFE URI клиентского сертификата собственного REST-фронта. Для URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname` значение — `kaname.local`.
 
 Установите Iori в `prt-iori` по его чарту. `WALAdmission` хранит допуск, а CNPG управляет физической репликацией. JWT-роль OpenBao после установки не содержит KV-политик. Проверка доступа к значениям проходит через Iori с актуальной проверкой полномочий Kaname и действующей ACL. Victoria размещает `VLSingle` и `VMSingle` в `prt-observability`; привязки маршрутов и контейнеров определяют сбор и разрешённую область чтения. [Установка Iori](../../iori/README.md) · [Допуск WAL](../../postgresql/wal-admission-mvp.md) · [Наблюдаемость](../../observability/README.md)
 
