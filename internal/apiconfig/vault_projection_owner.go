@@ -187,7 +187,10 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 		read := func(ctx context.Context, plan *effectreadback.WorkloadPlan) (vaultprojection.WorkloadPlanPolicyEvidence, error) {
 			return c.readNativePlanPolicy(ctx, journal, reserved, actorTransport, listener, plan)
 		}
-		handler, err := vaultprojection.NewWorkloadPlanPolicyHandler(c.InstallationID, planCallers, c.Timeout.Value(), read)
+		// Reserve time for the mTLS exchange and the failure reply within the
+		// caller's overall deadline. Each upstream keeps c.Timeout.
+		handler, err := vaultprojection.NewWorkloadPlanPolicyHandler(c.InstallationID, planCallers,
+			vaultprojection.WorkloadPlanPolicyTimeout-time.Second, read)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -470,7 +473,6 @@ func (c vaultProjectionOwnerConfig) readNativePlanPolicy(ctx context.Context, jo
 	if err != nil || c.nativeKeyHistory == nil {
 		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
 	}
-	c.nativeKeyHistory.base = inventory
 	native, err := c.openNative()
 	if err != nil {
 		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
@@ -480,7 +482,7 @@ func (c vaultProjectionOwnerConfig) readNativePlanPolicy(ctx context.Context, jo
 	if err != nil {
 		return vaultprojection.WorkloadPlanPolicyEvidence{}, err
 	}
-	return inventory.ReadManagedPlanPolicy(ctx, reader, c.nativeKeyHistory, plan)
+	return inventory.ReadManagedPlanPolicy(ctx, reader, c.nativeKeyHistory.readInventory, plan)
 }
 
 func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []string) (ownerhttp.Config, error) {

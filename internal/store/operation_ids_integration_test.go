@@ -85,10 +85,20 @@ func TestO08StoreOperationIDs(t *testing.T) {
 	}
 
 	preexisting := vaultRequest(1, "preexisting", "preexisting-vault")
-	if _, err := repo.ReserveVaultIntent(ctx, preexisting); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := repo.CloseVaultIntent(ctx, closeRequest(preexisting.OperationID, "preexisting-close")); err != nil {
+	preexisting.OwnerAccountID = target.AccountID
+	preexistingClose := closeRequest(preexisting.OperationID, "preexisting-close")
+	preexistingClose.OwnerAccountID = target.AccountID
+	if err := repo.protected(ctx, target, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		if err := lockVaultEnvironment(ctx, tx, target); err != nil {
+			return false, err
+		}
+		intent, err := insertLegacyVaultCreate(ctx, tx, preexisting)
+		if err != nil {
+			return false, err
+		}
+		_, err = closeVaultIntent(ctx, tx, preexistingClose, intent)
+		return true, err
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -117,7 +127,7 @@ func TestO08StoreOperationIDs(t *testing.T) {
 		if err := migrator.QueryRow(ctx, `SHOW default_transaction_isolation`).Scan(&isolation); err != nil || isolation != "repeatable read" {
 			t.Fatalf("want a repeatable read database default, got %q (%v)", isolation, err)
 		}
-		pid, release, first := holdVaultOperation(t, ctx, repo, vaultRequest(8, "old-writer", "old-writer"))
+		pid, release, first := holdVaultOperation(t, ctx, repo, vaultRequest(8, "old-writer", "old-writer"), insertLegacyVaultCreate)
 		migrated := make(chan error, 1)
 		go func() { migrated <- Migrate(ctx, migrator) }()
 		waitForVaultBlocker(t, ctx, admin, adminRole, pid)
@@ -212,7 +222,7 @@ func TestO08StoreOperationIDs(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 				notCommitted := errors.New("rollback first operation")
-				pid, release, first := holdVaultOperation(t, ctx, repo, vaultRequest(6+i, label, label))
+				pid, release, first := holdVaultOperation(t, ctx, repo, vaultRequest(6+i, label, label), reserveNewVaultIntent)
 				second := make(chan error, 1)
 				go func() {
 					// Reserve a new application so the writers take disjoint
@@ -308,7 +318,41 @@ func TestO08StoreOperationIDs(t *testing.T) {
 	})
 }
 
-func holdVaultOperation(t *testing.T, ctx context.Context, repo *Store, request VaultIntentRequest) (int32, chan<- error, <-chan error) {
+// insertLegacyVaultCreate writes the pending create under the pre-O08 schema, where
+// the current Store's readback cannot join the later registration receipts table.
+func insertLegacyVaultCreate(ctx context.Context, tx pgx.Tx, request VaultIntentRequest) (*VaultIntent, error) {
+	const version = 1
+	path, err := request.Path(request.ItemID, version, request.OperationID)
+	if err != nil {
+		return nil, err
+	}
+	at, err := databaseCommitTime(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	const insertItem = `INSERT INTO iori.vault_items
+		(account_id, project_id, application_id, environment_id, kind, item_id, name, source_at,
+			creator_id, creator_kind, creator_client_id, last_version)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)`
+	if _, err := tx.Exec(ctx, insertItem, append(request.Address.args(), request.Kind, request.ItemID, request.Name, at,
+		request.Actor.SubjectID, request.Actor.SubjectKind, request.Actor.ClientID, int64(version))...); err != nil {
+		return nil, fmt.Errorf("insert legacy Vault item: %w", err)
+	}
+	const insertIntent = `INSERT INTO iori.vault_intents
+		(account_id, project_id, application_id, environment_id, kind, item_id, action, operation_id,
+			expected_version, version, nonce, path, owner_account_id, subject_id, subject_kind, client_id,
+			idempotency_key, rule_version, hmac_key_id, request_mac, keys, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, 'create', $7, 0, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)`
+	if _, err := tx.Exec(ctx, insertIntent, append(request.Address.args(), request.Kind, request.ItemID, request.OperationID,
+		int64(version), request.Nonce, path, request.OwnerAccountID, request.Actor.SubjectID, request.Actor.SubjectKind,
+		request.Actor.ClientID, request.Key, request.Fingerprint.RuleVersion, request.Fingerprint.KeyID, request.Fingerprint.MAC[:], request.Keys, at)...); err != nil {
+		return nil, fmt.Errorf("insert legacy Vault intent: %w", err)
+	}
+	return &VaultIntent{Address: request.Address, Kind: request.Kind, ItemID: request.ItemID, Action: "create", ID: request.OperationID}, nil
+}
+
+func holdVaultOperation(t *testing.T, ctx context.Context, repo *Store, request VaultIntentRequest,
+	reserve func(context.Context, pgx.Tx, VaultIntentRequest) (*VaultIntent, error)) (int32, chan<- error, <-chan error) {
 	t.Helper()
 	request.OwnerAccountID = request.Address.AccountID
 	held := make(chan int32, 1)
@@ -319,7 +363,7 @@ func holdVaultOperation(t *testing.T, ctx context.Context, repo *Store, request 
 			if err := lockVaultEnvironment(ctx, tx, request.Address); err != nil {
 				return false, err
 			}
-			if _, err := reserveNewVaultIntent(ctx, tx, request); err != nil {
+			if _, err := reserve(ctx, tx, request); err != nil {
 				return false, err
 			}
 			var pid int32

@@ -200,6 +200,9 @@ RESET ROLE;
 -- +goose Down
 SET LOCAL ROLE iori_owner;
 
+-- DROP TRIGGER and ALTER TABLE both require an exclusive lock. Refuse
+-- rollback immediately while a reader still holds the receipt ledger.
+LOCK TABLE iori.operation_receipts IN ACCESS EXCLUSIVE MODE NOWAIT;
 DROP TRIGGER require_workload_enrollment ON iori.operation_receipts;
 DROP FUNCTION iori.require_workload_enrollment();
 DROP FUNCTION iori.record_workload_enrollment(text, text, text, text, text, text, text, text, timestamptz, timestamptz, text, text);

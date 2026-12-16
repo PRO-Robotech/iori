@@ -88,6 +88,10 @@ func TestManagedDeploymentACLReconcilesBeforeApproval(t *testing.T) {
 	}
 }
 
+func readTestPlanInventory(ctx context.Context, key ProjectionKey, inventory DesiredSource) (Desired, error) {
+	return inventory.ReadDesired(ctx, key)
+}
+
 func TestManagedPlanPolicyRequiresCurrentLaunchAndAppliedACL(t *testing.T) {
 	f, fixtureSlot, _ := managedDeploymentACLFixture(t)
 	ctx := t.Context()
@@ -104,7 +108,7 @@ func TestManagedPlanPolicyRequiresCurrentLaunchAndAppliedACL(t *testing.T) {
 	}
 	plan := managedPolicyTestPlan(t, f, slot)
 	read := func() (WorkloadPlanPolicyEvidence, error) {
-		return inventory.ReadManagedPlanPolicy(ctx, writer.reader, inventory, &plan)
+		return inventory.ReadManagedPlanPolicy(ctx, writer.reader, readTestPlanInventory, &plan)
 	}
 	if evidence, err := read(); evidence != (WorkloadPlanPolicyEvidence{}) || err == nil {
 		t.Fatalf("unapplied policy = %+v, %v", evidence, err)
@@ -113,9 +117,27 @@ func TestManagedPlanPolicyRequiresCurrentLaunchAndAppliedACL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	requests, fences := len(f.requests), len(f.fencesRead)
 	evidence, err := read()
 	if evidence.Applied != applied || !evidence.valid() || evidence.ScopedDigest == applied.Digest || err != nil {
 		t.Fatalf("applied policy = %+v, %v, want application revision %+v and a separate slot digest", evidence, err, applied)
+	}
+	if len(f.requests)-requests != 2 || len(f.fencesRead)-fences != 2 {
+		t.Fatalf("want one fenced inventory derivation and independent IAM checks for derived and submitted bindings, got %d IAM and %d fence reads",
+			len(f.requests)-requests, len(f.fencesRead)-fences)
+	}
+	for _, skip := range []InventoryRead{
+		func(_ context.Context, key ProjectionKey, _ DesiredSource) (Desired, error) {
+			return Desired{Key: key, WorkloadClientID: slot.pin.ClientID}, nil
+		},
+		func(ctx context.Context, key ProjectionKey, source DesiredSource) (Desired, error) {
+			desired, _ := source.ReadDesired(ctx, key)
+			return desired, ErrProjectionUnavailable
+		},
+	} {
+		if got, err := inventory.ReadManagedPlanPolicy(ctx, writer.reader, skip, &plan); got != (WorkloadPlanPolicyEvidence{}) || !errors.Is(err, ErrProjectionUnavailable) {
+			t.Fatalf("accepted missing slot or failed key-history recheck: %+v, %v", got, err)
+		}
 	}
 	plan.ACLDigest = applied.Digest
 	if preserved, err := read(); preserved != (WorkloadPlanPolicyEvidence{}) || !errors.Is(err, ErrProjectionNotReady) {
@@ -164,7 +186,7 @@ func TestManagedPlanPolicySurvivesSiblingEnvironmentACLChanges(t *testing.T) {
 	plan := managedPolicyTestPlan(t, f, slot)
 	siblingPlan := managedPolicyTestPlan(t, sibling, siblingSlot)
 	read := func(plan *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error) {
-		return inventory.ReadManagedPlanPolicy(ctx, writer.reader, inventory, plan)
+		return inventory.ReadManagedPlanPolicy(ctx, writer.reader, readTestPlanInventory, plan)
 	}
 	if _, err := writer.Reconcile(ctx, slot.key); err != nil {
 		t.Fatal(err)

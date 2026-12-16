@@ -9,6 +9,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
 
@@ -25,33 +27,41 @@ var _ walauthority.CNPGTopologyReader = (*WALAdmissionReader)(nil)
 func (r *WALAdmissionReader) ObserveCNPGTopology(ctx context.Context,
 	topology walauthority.CNPGTopology,
 ) (walauthority.CNPGTopologyObservation, error) {
-	var observation walauthority.CNPGTopologyObservation
 	if !topology.Valid() {
-		return observation, ErrInvalidConfig
+		return walauthority.CNPGTopologyObservation{}, ErrInvalidConfig
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.config.Timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, r.config.Credentials)
 	if err != nil {
-		return observation, err
+		return walauthority.CNPGTopologyObservation{}, err
 	}
-	cluster, err := r.readCNPGObject(ctx, credential, "/apis/"+cnpgGroupVersion+"/namespaces/"+topology.Namespace+"/clusters/"+topology.ClusterName)
-	if err != nil {
-		return observation, err
+
+	var observation walauthority.CNPGTopologyObservation
+	reads, reading := errgroup.WithContext(ctx)
+	reads.Go(func() error {
+		cluster, err := r.readCNPGObject(reading, credential, "/apis/"+cnpgGroupVersion+"/namespaces/"+topology.Namespace+"/clusters/"+topology.ClusterName)
+		if err != nil {
+			return err
+		}
+		version, err := cnpgClusterVersion(cluster, topology)
+		observation.ClusterVersion = version
+		return err
+	})
+	reads.Go(func() error {
+		version, err := r.cnpgPodVersion(reading, credential, topology, topology.Primary)
+		observation.PrimaryVersion = version
+		return err
+	})
+	reads.Go(func() error {
+		version, err := r.cnpgPodVersion(reading, credential, topology, topology.Standby)
+		observation.StandbyVersion = version
+		return err
+	})
+	if err := reads.Wait(); err != nil {
+		return walauthority.CNPGTopologyObservation{}, err
 	}
-	version, err := cnpgClusterVersion(cluster, topology)
-	if err != nil {
-		return observation, err
-	}
-	primary, err := r.cnpgPodVersion(ctx, credential, topology, topology.Primary)
-	if err != nil {
-		return observation, err
-	}
-	standby, err := r.cnpgPodVersion(ctx, credential, topology, topology.Standby)
-	if err != nil {
-		return observation, err
-	}
-	return walauthority.CNPGTopologyObservation{ClusterVersion: version, PrimaryVersion: primary, StandbyVersion: standby}, nil
+	return observation, nil
 }
 
 func (r *WALAdmissionReader) readCNPGObject(ctx context.Context, credential, path string) ([]byte, error) {

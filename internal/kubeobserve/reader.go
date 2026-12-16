@@ -117,7 +117,7 @@ func newPinnedKubernetesClient(apiOrigin string, roots *x509.CertPool, credentia
 				RootCAs: roots.Clone(), ServerName: endpoint.Hostname(), MinVersion: tls.VersionTLS12,
 			},
 			Protocols: protocols, TLSHandshakeTimeout: timeout, DisableCompression: true, MaxConnsPerHost: 8,
-			MaxIdleConnsPerHost: 2, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10,
+			MaxIdleConnsPerHost: 3, IdleConnTimeout: 30 * time.Second, MaxResponseHeaderBytes: 32 << 10,
 		},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}, nil

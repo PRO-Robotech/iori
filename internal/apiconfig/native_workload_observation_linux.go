@@ -147,6 +147,7 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 	if err != nil {
 		return nil, err
 	}
+	projectionTransport.Timeout = vaultprojection.WorkloadPlanPolicyTimeout
 	projection, err := vaultprojection.NewWorkloadPlanPolicyClient(projectionTransport, installation)
 	if err != nil {
 		return nil, err

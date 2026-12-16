@@ -740,8 +740,13 @@ spec:
             capabilities:
               drop: [ALL]
           resources:
+            {{- if (.Values.kindApplication | default dict).enabled }}
+            requests: {cpu: 250m, memory: 128Mi}
+            limits: {cpu: "2", memory: 256Mi}
+            {{- else }}
             requests: {cpu: 60m, memory: 64Mi}
             limits: {cpu: 500m, memory: 256Mi}
+            {{- end }}
           volumeMounts: {{ $mounts | toYaml | nindent 12 }}
       volumes:
         {{- if include "iori.singleReleaseKindDatabase" . }}

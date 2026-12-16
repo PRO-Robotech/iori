@@ -90,10 +90,17 @@ func TestWorkloadPlanPolicyClientReadsBothDigests(t *testing.T) {
 	evidence := WorkloadPlanPolicyEvidence{
 		Applied: Revision{Number: 8, Digest: journalTestDigest("c")}, ScopedDigest: journalTestDigest("e"),
 	}
-	handler, err := NewWorkloadPlanPolicyHandler(installation, []string{caller}, time.Second,
-		func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error) {
-			return evidence, nil
-		})
+	check := func(ctx context.Context, _ *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error) {
+		deadline, ok := ctx.Deadline()
+		if !ok || time.Until(deadline) <= 3*time.Second || time.Until(deadline) > WorkloadPlanPolicyTimeout {
+			t.Error("composite policy read did not receive its own bounded deadline")
+		}
+		return evidence, nil
+	}
+	if _, err := NewWorkloadPlanPolicyHandler(installation, []string{caller}, WorkloadPlanPolicyTimeout+1, check); err == nil {
+		t.Fatal("excessive policy proof deadline accepted")
+	}
+	handler, err := NewWorkloadPlanPolicyHandler(installation, []string{caller}, WorkloadPlanPolicyTimeout-time.Second, check)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,9 +115,14 @@ func TestWorkloadPlanPolicyClientReadsBothDigests(t *testing.T) {
 	}
 	server.StartTLS()
 	t.Cleanup(server.Close)
-	client, err := NewWorkloadPlanPolicyClient(ownerhttp.Config{
-		Origin: server.URL, PeerURI: peer, ClientCertificate: clientCertificate, RootCAs: serverRoots, Timeout: time.Second,
-	}, installation)
+	transport := ownerhttp.Config{
+		Origin: server.URL, PeerURI: peer, ClientCertificate: clientCertificate, RootCAs: serverRoots, Timeout: WorkloadPlanPolicyTimeout + 1,
+	}
+	if _, err := NewWorkloadPlanPolicyClient(transport, installation); err == nil {
+		t.Fatal("excessive policy client deadline accepted")
+	}
+	transport.Timeout = WorkloadPlanPolicyTimeout
+	client, err := NewWorkloadPlanPolicyClient(transport, installation)
 	if err != nil {
 		t.Fatal(err)
 	}

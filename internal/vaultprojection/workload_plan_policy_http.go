@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"slices"
@@ -27,6 +28,11 @@ import (
 
 // WorkloadPlanPolicyPath is reserved to installed workload plan and runtime ACL readers.
 const WorkloadPlanPolicyPath = "/v1/read-workload-plan-policy"
+
+// WorkloadPlanPolicyTimeout bounds the full proof, including discovery,
+// independent rendering, live authority checks and both WAL reads. The
+// individual backends retain their own shorter RPC deadlines.
+const WorkloadPlanPolicyTimeout = 12 * time.Second
 
 const (
 	workloadPolicyWireVersion = 2
@@ -69,7 +75,7 @@ func (p workloadPolicyRequest) valid() bool {
 func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration,
 	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
 ) (http.Handler, error) {
-	if !jwsv1.ValidID(installation) || len(callers) == 0 || timeout <= 0 || timeout > 3*time.Second || read == nil {
+	if !jwsv1.ValidID(installation) || len(callers) == 0 || timeout <= 0 || timeout > WorkloadPlanPolicyTimeout || read == nil {
 		return nil, ErrProjectionUnavailable
 	}
 	for i, caller := range callers {
@@ -104,6 +110,9 @@ func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		deadline, _ := ctx.Deadline()
+		if limit := time.Now().Add(3 * time.Second); deadline.After(limit) {
+			deadline = limit
+		}
 		if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -123,8 +132,11 @@ func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		started := time.Now()
 		evidence, err := read(ctx, &request.Plan)
 		if err != nil || ctx.Err() != nil || !evidence.valid() || !evidence.matchesPlanSeal(request.Plan.ACLDigest) {
+			slog.WarnContext(ctx, "workload plan policy proof failed", "reason", workloadProjectionFailureReason(err, ctx.Err()),
+				"elapsed_ms", time.Since(started).Milliseconds())
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -146,7 +158,7 @@ type WorkloadPlanPolicyClient struct {
 }
 
 func NewWorkloadPlanPolicyClient(transport ownerhttp.Config, installationID string) (*WorkloadPlanPolicyClient, error) {
-	if !jwsv1.ValidID(installationID) || transport.Timeout <= 0 || transport.Timeout > 3*time.Second {
+	if !jwsv1.ValidID(installationID) || transport.Timeout <= 0 || transport.Timeout > WorkloadPlanPolicyTimeout {
 		return nil, ErrProjectionUnavailable
 	}
 	transport.Path, transport.MinTLSVersion = WorkloadPlanPolicyPath, tls.VersionTLS13
@@ -189,10 +201,12 @@ func (c *WorkloadPlanPolicyClient) ReadAppliedEvidence(ctx context.Context, plan
 	if err != nil || len(body) > maxWorkloadPolicyRequest {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
-	raw, err := c.owner.Post(ctx, body)
+	started := time.Now()
+	raw, status, err := c.owner.PostStatus(ctx, body)
 	var reply workloadPolicyReply
-	if err != nil || ctx.Err() != nil || !decodeWorkloadPolicyJSON(raw, &reply) || reply.Version != request.Version ||
+	if err != nil || status != http.StatusOK || ctx.Err() != nil || !decodeWorkloadPolicyJSON(raw, &reply) || reply.Version != request.Version ||
 		reply.AttemptID != request.AttemptID || reply.RequestDigest != workloadPolicyRequestDigest(body) {
+		slog.WarnContext(ctx, "workload plan policy exchange failed", "status", status, "elapsed_ms", time.Since(started).Milliseconds())
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
 	evidence := WorkloadPlanPolicyEvidence{

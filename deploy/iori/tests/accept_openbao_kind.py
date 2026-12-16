@@ -11,6 +11,7 @@ The browser simulation uses verified HTTPS over local port-forwards.
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, suppress
+from datetime import datetime
 import hashlib
 import hmac
 import html
@@ -74,6 +75,7 @@ PORTALS = (
     ("registration", "https://iori-registration-login.prt-iori.svc.cluster.local"),
     ("vault", "https://iori-vault-portal.prt-iori.svc.cluster.local"),
 )
+LOGIN_RENEWAL_WINDOW = 35
 CALLBACK_PORT = 48123  # The attached console's OAuth callback port is fixed.
 CALLBACK_ORIGIN = f"http://127.0.0.1:{CALLBACK_PORT}"
 
@@ -89,10 +91,36 @@ LOGIN_PROMPT = re.compile(
 PUT_PROMPT = re.compile(rb"(?m)^Enter file contents\. Finish with a single dot on its own line\.\n")
 CLI_REPLY_LIMIT = 256 * 1024
 HTTP_REPLY_LIMIT = 1024 * 1024
+REQUEST_ID_NOTICE = re.compile(rb"Iori request ID [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+COMMAND_NOTICE = re.compile(
+    rb"(?:Iori intent file \S+\.intent\.json|Kaname project grant operation iop[a-z0-9]{17}|"
+    rb"Kaname workload binding acb[a-z0-9]{17})"
+)
+STATUS_TRANSPORT_ERRORS = {
+    b"Iori request transport is unavailable",
+    b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)",
+}
+CONSOLE_FAILURES = {
+    b"Iori credential verification failed": "console could not verify the active Iori credential",
+    b"Iori request failed (HTTP 401, AUTHN_REQUIRED)": "Iori rejected the console authentication",
+    b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)": "Iori denied the console action",
+    b"Iori request failed (HTTP 404, REVISION_NOT_FOUND)": "Iori could not find the requested revision",
+    b"Iori request failed (HTTP 429, RATE_LIMITED)": "Iori rate limited the console action",
+    b"Iori TLS certificate verification failed": "console could not verify the Iori TLS certificate",
+    b"invalid Iori revision status": "Iori returned an invalid revision status to the console",
+}
+WAITING_STATES = {
+    "unassigned", "handoff", "fence_plan_changed", "waiting_first_report", "first_report_overdue",
+    "reconciling", "partial", "stale",
+}
 
 
 class AcceptanceFailure(Exception):
     """A diagnostic safe to show without exposing input or responses."""
+
+
+class StatusUnavailable(AcceptanceFailure):
+    """The console completed a read with an established transient error."""
 
 
 def require(condition, message):
@@ -104,6 +132,12 @@ def seconds_left(deadline, message):
     remaining = deadline - time.monotonic()
     require(remaining > 0, message)
     return remaining
+
+
+def unique_json_object(pairs):
+    fields = dict(pairs)
+    require(len(fields) == len(pairs), "console JSON response contains duplicate fields")
+    return fields
 
 
 def output(*args, timeout=20):
@@ -200,11 +234,24 @@ class AdminStream:
             require(chunk, "CLI closed before the expected reply")
             self.buffer.extend(chunk)
 
-    def reply(self, timeout=55):
+    def reply(self, timeout=55, *, notices=None, status_read=False):
         frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
-        entries = [line for line in frame.splitlines() if line.startswith(b"{") and line.endswith(b"}")]
+        lines = frame[:-len(b"iori> ")].splitlines()
+        if notices is not None:
+            lines = [line for line in lines if not notices.fullmatch(line)]
+        if len(lines) == 1 or (len(lines) == 2 and REQUEST_ID_NOTICE.fullmatch(lines[1])):
+            failure = lines[0]
+            if status_read and failure in STATUS_TRANSPORT_ERRORS:
+                raise StatusUnavailable("worker status read is temporarily unavailable")
+            if failure in CONSOLE_FAILURES:
+                raise AcceptanceFailure(CONSOLE_FAILURES[failure])
+        entries = [line for line in lines if line.startswith(b"{") and line.endswith(b"}")]
         require(len(entries) == 1, "expected one JSON response from the console")
-        receipt = json.loads(entries[0])
+        require(len(lines) == 1, "unexpected output alongside the console JSON response")
+        try:
+            receipt = json.loads(entries[0], object_pairs_hook=unique_json_object)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise AcceptanceFailure("malformed console JSON response") from None
         require(isinstance(receipt, dict), "invalid console receipt")
         return receipt
 
@@ -229,7 +276,7 @@ class Browser:
         self.routes[CALLBACK_ORIGIN] = (CALLBACK_PORT, None)
         self.cookies = http.cookiejar.CookieJar()
 
-    def request(self, target, data=None, *, origin=None, form=False):
+    def request(self, target, data=None, *, origin=None, form=False, timeout=20):
         address = parse.urlsplit(target)
         destination = f"{address.scheme}://{address.netloc}"
         require(destination in self.routes and not address.fragment, "unexpected browser address")
@@ -249,10 +296,10 @@ class Browser:
         self.cookies.add_cookie_header(req)
         path = parse.urlunsplit(("", "", address.path, address.query, ""))
         with ExitStack() as stack:
-            sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=20))
+            sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=timeout))
             if roots is not None:
                 sock = stack.enter_context(roots.wrap_socket(sock, server_hostname=address.hostname))
-            client = http.client.HTTPConnection(address.hostname, address.port, timeout=20)
+            client = http.client.HTTPConnection(address.hostname, address.port, timeout=timeout)
             client.sock = sock
             stack.callback(client.close)
             client.request(req.get_method(), path, body, dict(req.header_items()))
@@ -295,13 +342,17 @@ class Browser:
         require(result["session"]["assuranceLevel"] == "2" and len(result["backupCodes"]) == 10,
                 "second factor enrollment did not reach ACR 2")
 
-    def approve(self, login_url, terminal_code, portal):
+    def approve(self, login_url, terminal_code, portal, *, deadline=None):
+        def follow(target, *args, **kwargs):
+            timeout = 20 if deadline is None else min(20, seconds_left(deadline, "timed out renewing console sign-in"))
+            return self.request(target, *args, timeout=timeout, **kwargs)
+
         require(login_url.startswith(portal + "/cli/v1/sessions/"), "unexpected Iori login address")
         current = login_url
         for _ in range(8):
             address = parse.urlsplit(current)
             require(f"{address.scheme}://{address.netloc}" in (portal, KANAME), "unexpected OAuth origin")
-            status, location, raw = self.request(current)
+            status, location, raw = follow(current)
             if status == 200:
                 break
             require(status in (302, 303) and location, f"OAuth redirect returned HTTP {status}")
@@ -317,10 +368,10 @@ class Browser:
         require(action and csrf and parse.urljoin(current, html.unescape(action[1])) == approve_url,
                 "unexpected approval form")
         form = {"decision": "approve", "csrf": html.unescape(csrf[1])}
-        status, callback, _ = self.request(approve_url, form, origin=portal, form=True)
+        status, callback, _ = follow(approve_url, form, origin=portal, form=True)
         require(status == 303 and callback and callback.startswith(CALLBACK_ORIGIN + "/"),
                 "approval did not return the loopback callback")
-        require(self.request(callback)[0] == 200, "loopback OAuth callback failed")
+        require(follow(callback)[0] == 200, "loopback OAuth callback failed")
 
 
 def worker_spec(image, *, bindings=None):
@@ -341,6 +392,7 @@ def worker_spec(image, *, bindings=None):
 class Acceptance:
     def __init__(self):
         self.stage = "arguments"
+        self.login_expiries = {}
 
     def phase(self, name):
         self.stage = name
@@ -351,8 +403,9 @@ class Acceptance:
 
     def command(self, console, phase, *args, timeout=75):
         self.phase(phase)
+        self.ensure_sign_in(console, PORTALS)
         console.command(*args)
-        receipt = console.reply(timeout=timeout)
+        receipt = console.reply(timeout=timeout, notices=COMMAND_NOTICE)
         require(not receipt.get("error") and not (receipt.get("operation") or {}).get("error"),
                 "user command returned an error")
         return receipt
@@ -378,7 +431,7 @@ class Acceptance:
             iori_port = stack.enter_context(port_forward(*gateway, 443))
             kaname_port = stack.enter_context(port_forward(*gateway, 9096))
             public = self.read_kube("-n", "prt-iori", "get", "configmap", "iori-admin-public")
-            browser = Browser(public["data"]["public-gateway-ca.crt"], iori_port, kaname_port)
+            browser = self.browser = Browser(public["data"]["public-gateway-ca.crt"], iori_port, kaname_port)
             attach = (str(client), "admin", "attach", "--port", str(admin_port))
 
             self.phase("register a fresh user through admin")
@@ -401,7 +454,9 @@ class Acceptance:
             with running((*attach, "console")) as process:
                 console = AdminStream(process)
                 console.expect(CONSOLE_PROMPT)
-                self.sign_in(console, browser)
+                for name, origin in PORTALS:
+                    self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
+                    self.sign_in(console, name, origin)
                 projects = self.command(console, "read the personal default project", "project", "list")["projects"]
                 defaults = [project for project in projects if project["name"] == "default"]
                 require(len(defaults) == 1, "expected one personal default project")
@@ -411,15 +466,33 @@ class Acceptance:
                 console.wait()
         print("PASS OpenBao Kind acceptance", flush=True)
 
-    def sign_in(self, console, browser):
-        for name, origin in PORTALS:
-            self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
-            options = () if name == "primary" else ("--" + name,)
-            console.command("auth", "login", "--acr", "2", *options)
-            prompt = LOGIN_PROMPT.search(console.expect(LOGIN_PROMPT))
-            browser.approve(prompt[1].decode(), prompt[2].decode(), origin)
-            receipt = console.reply()
-            require(receipt.get("profile") == "default" and receipt.get("expiresAt"), "sign-in was not saved")
+    def sign_in(self, console, name, origin, *, deadline=None):
+        def bounded(timeout):
+            return timeout if deadline is None else min(timeout, seconds_left(deadline, "timed out renewing console sign-in"))
+
+        options = () if name == "primary" else ("--" + name,)
+        console.command("auth", "login", "--acr", "2", *options, timeout=bounded(15))
+        prompt = LOGIN_PROMPT.search(console.expect(LOGIN_PROMPT, timeout=bounded(25)))
+        self.browser.approve(prompt[1].decode(), prompt[2].decode(), origin, deadline=deadline)
+        receipt = console.reply(timeout=bounded(55))
+        expires = receipt.get("expiresAt")
+        require(receipt.get("profile") == "default" and isinstance(expires, str)
+                and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", expires),
+                "invalid console sign-in receipt")
+        try:
+            expiry = datetime.fromisoformat(expires[:-1] + "+00:00").timestamp()
+        except ValueError:
+            raise AcceptanceFailure("invalid console sign-in expiry") from None
+        require(expiry > time.time(), "console sign-in was already expired")
+        self.login_expiries[name] = expiry
+
+    def ensure_sign_in(self, console, portals, *, deadline=None):
+        # The portal discards refresh tokens. Renew via the same MFA browser session
+        # before sending a command, so credential rollover never replays a mutation.
+        for name, origin in portals:
+            if self.login_expiries.get(name, 0) <= time.time() + LOGIN_RENEWAL_WINDOW:
+                print("CHECK renew OAuth and PKCE sign-in for the " + name + " portal", flush=True)
+                self.sign_in(console, name, origin, deadline=deadline)
 
     def deploy(self, console, project):
         project_id, account = project["projectId"], project["accountId"]
@@ -484,18 +557,42 @@ class Acceptance:
         self.phase("observe the desired worker revision")
         deadline = time.monotonic() + 8 * 60
         message = "worker revision did not become ready within eight minutes"
+        unavailable = 0
+        previous_state = None
         while True:
+            self.ensure_sign_in(console, PORTALS[:1], deadline=deadline)
             console.command("status", "--env", env, "--revision", revision,
                             timeout=min(15, seconds_left(deadline, message)))
-            status = console.reply(timeout=min(30, seconds_left(deadline, message)))
-            state = status.get("result"), status.get("state")
-            require(all(value is None or (isinstance(value, str) and re.fullmatch(r"[a-z_]+", value))
-                        for value in state), "invalid worker revision status")
-            if state == ("ready", "ready"):
-                break
+            try:
+                status = console.reply(timeout=min(30, seconds_left(deadline, message)), status_read=True)
+            except StatusUnavailable:
+                unavailable += 1
+                require(unavailable <= 5, "worker status read remained unavailable after five retries")
+                if unavailable == 1:
+                    print("CHECK retry a temporarily unavailable worker status read", flush=True)
+            else:
+                unavailable = 0
+                address = status.get("address")
+                require(isinstance(address, dict) and address.get("environmentId") == env
+                        and status.get("revision") == revision and "error" not in status and "operation" not in status,
+                        "worker status refers to a different revision or has an invalid response shape")
+                result, state = status.get("result"), status.get("state")
+                require(isinstance(result, str) and isinstance(state, str), "invalid worker revision status")
+                if result == "attempt_failed" and state in {"stale", "needs_intervention"}:
+                    raise AcceptanceFailure("worker revision reported a terminal failure")
+                if result == "superseded" and state == "superseded":
+                    raise AcceptanceFailure("worker revision was superseded")
+                require(status.get("desiredRevision") == revision, "worker status refers to a different desired revision")
+                if (result, state) == ("ready", "ready"):
+                    require(status.get("currentAssignmentGeneration") == "1",
+                            "ready status refers to a different revision or assignment")
+                    seconds_left(deadline, message)
+                    return
+                require(result == "wait" and state in WAITING_STATES, "unexpected worker revision status")
+                if state != previous_state:
+                    print("CHECK worker revision state", state, flush=True)
+                    previous_state = state
             time.sleep(min(5, seconds_left(deadline, message)))
-        require(status["currentAssignmentGeneration"] == "1" and status["desiredRevision"] == revision
-                and status["revision"] == revision, "ready status refers to a different revision or assignment")
 
     def item(self, console, env, kind, key, old_size, new_size):
         self.phase("stage private " + kind + " input")

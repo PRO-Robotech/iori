@@ -467,6 +467,15 @@ func testW2ConfirmRegistration(t *testing.T, liveProject, native bool) {
 				t.Fatalf("confirmed registration = %+v, %v, want exact version %s", got, err, item.want)
 			}
 		}
+		var catalog []store.Environment
+		err := repo.ScanEnvironments(ctx, target.app, store.CatalogQuery{Limit: 2}, func(batch []store.Environment) (bool, error) {
+			catalog = append(catalog, batch...)
+			return false, nil
+		})
+		if err != nil || len(catalog) != 1 || catalog[0].Address != target.env || !catalog[0].Confirmed ||
+			!catalog[0].NativeSourceVersion.Equal(target.nativeEnv) {
+			t.Fatalf("expected the confirmed environment and its original Kaname version, rows=%d, err=%v", len(catalog), err)
+		}
 		return
 	}
 	appJTI, envJTI := uuid.NewString(), uuid.NewString()

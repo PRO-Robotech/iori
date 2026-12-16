@@ -57,6 +57,9 @@ api:
 
 assignmentController:
   enabled: true
+  resources:
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: "1", memory: 256Mi}
   materialFiles:
     config.json: {$config: assignment-controller}
   workloadJournal:
@@ -147,6 +150,9 @@ vaultProjection:
     configurationJSON: {$config: vault-projection-proof}
   reconcile:
     configurationJSON: {$config: vault-projection-reconcile}
+    resources:
+      requests: {cpu: 100m, memory: 32Mi}
+      limits: {cpu: "1", memory: 128Mi}
     materialFiles:
       catalog.json: {$config: vault-projection-catalog}
 

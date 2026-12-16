@@ -7,8 +7,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -87,9 +89,13 @@ func (e WorkloadPlanPolicyEvidence) matchesPlanSeal(seal string) bool {
 	return seal == "" || seal == e.ScopedDigest
 }
 
+// InventoryRead checks live membership and key history around a synchronous
+// read of the complete application inventory supplied by the policy owner.
+type InventoryRead func(context.Context, ProjectionKey, DesiredSource) (Desired, error)
+
 // ReadManagedPlanPolicy verifies the exact resolved slot against the full
 // current inventory, native policy and confirmed journal revision.
-func (s *WorkloadInventory) ReadManagedPlanPolicy(ctx context.Context, applied *Reader, current DesiredSource,
+func (s *WorkloadInventory) ReadManagedPlanPolicy(ctx context.Context, applied *Reader, current InventoryRead,
 	plan *effectreadback.WorkloadPlan,
 ) (WorkloadPlanPolicyEvidence, error) {
 	if s == nil || applied == nil || current == nil || plan == nil || ctx == nil || ctx.Err() != nil {
@@ -119,16 +125,58 @@ func (s *WorkloadInventory) ReadManagedPlanPolicy(ctx context.Context, applied *
 	return policy.readManagedApplied(ctx, candidate, current)
 }
 
-func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *workloadCurrent, current DesiredSource) (WorkloadPlanPolicyEvidence, error) {
-	slot := p.slot
+// managedPlanSnapshot is private to one proof. Derive the selected slot inside
+// the membership and key-history checks, once, alongside the sibling rules.
+// Its own target, fence and IAM checks are independent of the submitted plan.
+type managedPlanSnapshot struct {
+	policy   *WorkloadPlanPolicy
+	selected *workloadCurrent
+}
+
+func (s *managedPlanSnapshot) ReadDesired(ctx context.Context, key ProjectionKey) (Desired, error) {
+	slot := s.policy.slot
+	if key != slot.key || s.selected != nil {
+		return Desired{}, ErrProjectionUnavailable
+	}
+	desired, err := s.policy.inventory.readDesired(ctx, key, slot)
+	if err != nil {
+		return Desired{}, err
+	}
 	derived, err := slot.managedDeployment(ctx)
+	if err != nil {
+		return Desired{}, err
+	}
+	if derived == nil {
+		return Desired{}, ErrProjectionNotReady
+	}
+	desired.Rules = append(desired.Rules, derived.rules...)
+	s.selected = derived
+	return desired, nil
+}
+
+func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *workloadCurrent, current InventoryRead) (_ WorkloadPlanPolicyEvidence, err error) {
+	slot := p.slot
+	key := slot.key
+	stage, started := "inventory", time.Now()
+	defer func() {
+		if err != nil {
+			slog.WarnContext(ctx, "managed workload policy check failed", "stage", stage,
+				"reason", workloadProjectionFailureReason(err, ctx.Err()), "elapsed_ms", time.Since(started).Milliseconds())
+		}
+	}()
+	snapshot := &managedPlanSnapshot{policy: p}
+	inventory, err := current(ctx, key, snapshot)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
 	}
-	if derived == nil || derived.scope != candidate.scope {
+	derived := snapshot.selected
+	if derived == nil || inventory.Key != key || inventory.WorkloadClientID != slot.pin.ClientID || ctx.Err() != nil {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	stage = "launch"
+	if derived.scope != candidate.scope {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionNotReady
 	}
-	key := slot.key
 	desired := Desired{Key: key, WorkloadClientID: slot.pin.ClientID, Rules: candidate.rules}
 	compiled, exact := compileProjection(desired, slot.config.Endpoint.KVMount, slot.config.DatabaseMounts...)
 	desired.Rules = derived.rules
@@ -136,6 +184,7 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 	if !exact || !verified || compiled != observed {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionNotReady
 	}
+	stage = "candidate-authorization"
 	allowed, _, err := slot.authorizePlan(ctx, candidate, true)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
@@ -143,14 +192,12 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 	if !allowed {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionNotReady
 	}
-	inventory, err := current.ReadDesired(ctx, key)
-	if err != nil || inventory.Key != key || inventory.WorkloadClientID != slot.pin.ClientID {
-		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
-	}
+	stage = "complete-policy"
 	complete, ok := compileProjection(inventory, slot.config.Endpoint.KVMount, slot.config.DatabaseMounts...)
 	if !ok {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
+	stage = "applied-policy"
 	applied, err := p.applied.ReadVerified(ctx, key, candidate.rules)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
@@ -158,6 +205,7 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 	evidence := WorkloadPlanPolicyEvidence{
 		Applied: applied, ScopedDigest: slot.scopedPolicyDigest(compiled.policy),
 	}
+	stage = "seal"
 	if applied.Digest != complete.digest || !evidence.matchesPlanSeal(candidate.acl) || ctx.Err() != nil {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionNotReady
 	}

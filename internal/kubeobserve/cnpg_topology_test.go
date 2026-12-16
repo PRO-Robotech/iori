@@ -4,11 +4,13 @@
 package kubeobserve
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/walauthority"
@@ -44,9 +46,10 @@ func TestCNPGTopologyReadsExactLiveObjects(t *testing.T) {
 		name, path, from, to string
 		status               int
 		want                 error
+		overlap              bool
 	}{
-		{name: "current topology"},
-		{name: "recreated cluster", path: clusterPath, from: clusterUID, to: standbyUID, want: ErrInvalidResponse},
+		{name: "current topology", overlap: true},
+		{name: "recreated cluster", path: clusterPath, from: clusterUID, to: standbyUID, want: ErrInvalidResponse, overlap: true},
 		{name: "primary promotion pending", path: clusterPath, from: `"targetPrimary":"iori-control-postgres-1"`, to: `"targetPrimary":"iori-control-postgres-2"`, want: ErrInvalidResponse},
 		{name: "wrong current primary", path: clusterPath, from: `"currentPrimary":"iori-control-postgres-1"`, to: `"currentPrimary":"iori-control-postgres-2"`, want: ErrInvalidResponse},
 		{name: "unversioned cluster", path: clusterPath, from: `"cnpg-rev"`, to: `"0"`, want: ErrInvalidResponse},
@@ -93,12 +96,43 @@ func TestCNPGTopologyReadsExactLiveObjects(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = reader.Close() })
+			var canceled atomic.Int32
+			if test.overlap {
+				var started atomic.Int32
+				allStarted := make(chan struct{})
+				transport := reader.client.Transport
+				reader.client.Transport = materialTestTransport(func(req *http.Request) (*http.Response, error) {
+					if started.Add(1) == int32(len(objects)) {
+						close(allStarted)
+					}
+					// Leave both sibling reads pending until the failed read cancels them.
+					if test.want != nil && req.URL.Path != test.path {
+						<-req.Context().Done()
+						if errors.Is(req.Context().Err(), context.Canceled) {
+							canceled.Add(1)
+						}
+						return nil, req.Context().Err()
+					}
+					select {
+					case <-allStarted:
+						return transport.RoundTrip(req)
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				})
+			}
 			observed, err := reader.ObserveCNPGTopology(t.Context(), topology)
 			if !errors.Is(err, test.want) {
 				t.Fatalf("ObserveCNPGTopology returned %v, want %v", err, test.want)
 			}
 			if err == nil && observed != (walauthority.CNPGTopologyObservation{ClusterVersion: "cnpg-rev", PrimaryVersion: "primary-rev", StandbyVersion: "standby-rev"}) {
 				t.Fatalf("unexpected observation: %+v", observed)
+			}
+			if err != nil && observed != (walauthority.CNPGTopologyObservation{}) {
+				t.Fatalf("failed read returned a partial observation: %+v", observed)
+			}
+			if test.overlap && test.want != nil && canceled.Load() != 2 {
+				t.Fatalf("failed read returned before canceling both sibling reads: %d canceled", canceled.Load())
 			}
 		})
 	}

@@ -62,7 +62,7 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(ca); err != nil {
 		return nil, err
 	}
-	policyTrust, pin, err := loadControllerEndpoint(p.PolicyOwner, budget)
+	policyTrust, pin, err := loadControllerEndpoint(p.PolicyOwner, vaultprojection.WorkloadPlanPolicyTimeout)
 	if err != nil {
 		return nil, err
 	}

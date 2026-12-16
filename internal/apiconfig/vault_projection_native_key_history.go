@@ -97,9 +97,15 @@ func sameNativeEnrollment(a, b vaultgrant.NativeWorkloadKey) bool {
 }
 
 func (h *nativeWorkloadKeyHistory) ReadDesired(ctx context.Context, key vaultprojection.ProjectionKey) (vaultprojection.Desired, error) {
+	return h.readInventory(ctx, key, h.base)
+}
+
+func (h *nativeWorkloadKeyHistory) readInventory(ctx context.Context, key vaultprojection.ProjectionKey,
+	base vaultprojection.DesiredSource,
+) (vaultprojection.Desired, error) {
 	group := h.groups[key.SubjectID]
 	if group == nil {
-		return h.base.ReadDesired(ctx, key)
+		return base.ReadDesired(ctx, key)
 	}
 	desired := vaultprojection.Desired{Key: key, WorkloadClientID: group.latest.ClientID}
 	if !group.withdrawn {
@@ -109,7 +115,7 @@ func (h *nativeWorkloadKeyHistory) ReadDesired(ctx context.Context, key vaultpro
 				return vaultprojection.Desired{}, err
 			}
 		}
-		desired, err = h.base.ReadDesired(ctx, key)
+		desired, err = base.ReadDesired(ctx, key)
 		if err != nil {
 			return vaultprojection.Desired{}, err
 		}
