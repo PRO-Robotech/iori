@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Site assets introduced by the Helm installation profile."""
 
+import re
+
 HELM_SITE_DIRECTORIES = ("deploy/iori", "deploy/kind-mvp/prerequisites")
 PREREQUISITES = HELM_SITE_DIRECTORIES[1]
 V37_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.4.tgz"
@@ -12,6 +14,59 @@ V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
 V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.12.tgz"
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
+KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
+V53_HELM_ADDITIONS = (
+    KIND_RUNBOOK,
+    "docs/deployment/cli.md",
+    "docs/deployment/platform.md",
+    "docs/product/production/implementation.md",
+    "docs/product/production/readiness.md",
+    "docs/product/production/quality.md",
+    "docs/product/production/reviews.md",
+    "docs/product/production/openbao-platform.md",
+    "docs/product/production/image-import.md",
+    "scripts/build-kind-envoy-oci.py",
+)
+KIND_IMAGES = {
+    "IORI_ADAPTER_IMAGE": "iori-adapter",
+    "IORI_ADMIN_IMAGE": "iori-admin",
+    "IORI_CONTROLLER_IMAGE": "iori-controller",
+    "IORI_API_IMAGE": "iori-api",
+    "IORI_PROJECTION_IMAGE": "iori-vault-projection-owner",
+    "IORI_CARRIER_IMAGE": "iori-launch-init",
+    "IORI_WAL_IMAGE": "iori-wal-owner",
+}
+
+
+def kind_runbook(document, revision, components):
+    """Bind the published Helm instructions to the actual images in this package.
+
+    The checksum of SHA256SUMS and the results of a run are external evidence.
+    Including them in their own input files would create a circular dependency.
+    """
+    start, end = "<!-- package:inputs -->", "<!-- package:end -->"
+    if document.count(start) != 1 or document.count(end) != 1:
+        raise ValueError("expected one Kind installation section")
+    body, stop, _ = document.split(start, 1)[1].partition(end)
+    commands = [line for line in body.splitlines() if line.startswith("helm ")]
+    if not stop or len(commands) != 43 or any(
+        not line.startswith("helm install --create-namespace --wait ") for line in commands
+    ):
+        raise ValueError("expected the 43 ordered Kind installs")
+    for variable, image in KIND_IMAGES.items():
+        prefix = f"| `{variable}` | `iori/{image}@"
+        body, count = re.subn(re.escape(prefix) + r"sha256:[a-f0-9]{64}` \|",
+                              prefix + components[image]["digest"] + "` |", body)
+        if count != 1:
+            raise ValueError(f"missing or duplicate image in Kind installation table: {image}")
+    body, count = re.subn(r"kindApplication\.sourceRevision=[a-f0-9]{40}\b",
+                          "kindApplication.sourceRevision=" + revision, body)
+    if count != 1:
+        raise ValueError("expected one Iori source revision in the Kind installation")
+    return (f"# Iori и OpenBao на чистом Kind\n\nИсходники стенда закреплены на `{revision}`. "
+            "Контрольная сумма всего комплекта указывается во внешней описи. "
+            "После последнего релиза разрешена только приёмка.\n\n"
+            f"## Входы установки\n\n{start}\n{body.strip()}\n\n{end}\n")
 
 
 def kubelet_provider_config(carrier_digest):
@@ -407,4 +462,6 @@ def helm_assets_for_version(version):
     if version >= 52:
         assets = tuple(asset for asset in assets if asset not in V52_HELM_REMOVALS)
         assets += V52_HELM_ADDITIONS + (KIND_KUBELET_CONFIG,)
+    if version >= 53:
+        assets += V53_HELM_ADDITIONS
     return assets

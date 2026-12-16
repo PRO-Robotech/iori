@@ -17,11 +17,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -57,9 +59,26 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 	defer cancel()
+	// OpenBao 2.7.3 still probes JWKS when skip_jwks_validation is set.
+	// Kaname does not exist at this stage. Reject the two probes locally
+	// so the native test cannot depend on the host resolver or a live cluster.
+	target, err := url.Parse(platformLoginJWKS)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probes atomic.Int32
+	offline := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect && r.Host == target.Host {
+			probes.Add(1)
+		} else {
+			t.Error("unexpected outbound request during local OpenBao bootstrap")
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer offline.Close()
 	server := exec.CommandContext(ctx, binary, "server", "-config="+config)
 	server.Dir = dir
-	server.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "GOMAXPROCS=2"}
+	server.Env = []string{"HOME=" + dir, "PATH=/usr/bin:/bin", "GOMAXPROCS=2", "HTTPS_PROXY=" + offline.URL}
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -114,6 +133,9 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	}
 	if err := bao.provisionApplications(ctx, init.Root, anchors); err != nil {
 		t.Fatal(err)
+	}
+	if got := probes.Load(); got < 2 {
+		t.Fatalf("expected both unavailable JWKS probes on loopback, got %d", got)
 	}
 	checkOpenBaoApplicationBootstrap(t, ctx, bao, init.Root, anchors)
 	root, err := kindRoot(anchors["root.crt"], time.Now())

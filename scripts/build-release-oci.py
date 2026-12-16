@@ -15,7 +15,7 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-RELEASE_VERSION = 52
+RELEASE_VERSION = 53
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -272,7 +272,13 @@ def main():
         if not descriptor.is_file() or descriptor.stat().st_size == 0:
             raise ValueError(f"Expected the generated protobuf descriptor: {descriptor.name}")
     kubelet_config = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
+    runbook = HELM_INVENTORY["KIND_RUNBOOK"]
     site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS if name != kubelet_config}
+    instructions = HELM_INVENTORY["kind_runbook"](
+        (bundle / runbook).read_text(encoding="utf-8"), revision, components,
+    )
+    (bundle / runbook).write_text(instructions, encoding="utf-8")
+    site[runbook] = evidence(bundle, bundle / runbook)
     profile = bundle / kubelet_config
     write_json(profile, HELM_INVENTORY["kubelet_provider_config"](components[LAUNCH_INIT]["digest"]))
     site[kubelet_config] = evidence(bundle, profile)
@@ -292,6 +298,9 @@ def main():
             ),
             "kanameRegistration": evidence(bundle, kaname_registration),
             "openapi": copy_evidence(source, bundle, "docs/product/production/openapi-v1.yaml", "contracts/openapi-v1.yaml"),
+            "imageImportOpenapi": copy_evidence(
+                source, bundle, "docs/product/production/image-import-openapi.yaml", "contracts/image-import-openapi.yaml",
+            ),
             "protobuf": evidence(bundle, protobuf),
             "workloadReadback": copy_evidence(
                 source, bundle, "deploy/postgresql/20261204090000_workload_readback.sql", "contracts/workload-readback.sql",

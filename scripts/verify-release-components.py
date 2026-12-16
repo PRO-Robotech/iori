@@ -118,6 +118,7 @@ IMAGES = {
     50: (*V32_IMAGES, "iori-admin"),
     51: (*V32_IMAGES, "iori-admin"),
     52: (*V32_IMAGES, "iori-admin"),
+    53: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -154,6 +155,7 @@ NATIVE_COMPONENTS = {
     50: ("iori", "iori-launch", "iori-runtime-guard"),
     51: ("iori", "iori-launch", "iori-runtime-guard"),
     52: ("iori", "iori-launch", "iori-runtime-guard"),
+    53: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -161,6 +163,7 @@ KANAME_CONTRACTS = {
 }
 KANAME_REGISTRATION_CONTRACT = "contracts/kaname-registration.pb"
 API_CONTRACTS = {"protobuf": "contracts/iori.pb", "openapi": "contracts/openapi-v1.yaml"}
+IMAGE_IMPORT_OPENAPI = "contracts/image-import-openapi.yaml"
 WORKLOAD_CONTRACT = "contracts/workload-readback.sql"
 WORKLOAD_PLANS_CONTRACT = "contracts/workload-plans.sql"
 WORKLOAD_FENCE_CONTRACT = "contracts/workload-fence.sql"
@@ -458,6 +461,8 @@ def verify_contracts(contracts, checksums, version):
             expected["jobPodAttempts"] = JOB_POD_ATTEMPTS_CONTRACT
         if version >= 38:
             expected["kanameRegistration"] = KANAME_REGISTRATION_CONTRACT
+        if version >= 53:
+            expected["imageImportOpenapi"] = IMAGE_IMPORT_OPENAPI
         actual = {name for name in checksums if name.startswith("contracts/")}
         require(isinstance(contracts, dict) and set(contracts) == set(expected) and actual == set(expected.values()),
                 "unexpected release contract inventory")
@@ -468,6 +473,7 @@ def verify_contracts(contracts, checksums, version):
         return
 
     require("kanameRegistration" not in contracts and KANAME_REGISTRATION_CONTRACT not in checksums
+            and "imageImportOpenapi" not in contracts and IMAGE_IMPORT_OPENAPI not in checksums
             and "workloadReadback" not in contracts and WORKLOAD_CONTRACT not in checksums
             and "workloadPlans" not in contracts and WORKLOAD_PLANS_CONTRACT not in checksums
             and "workloadFence" not in contracts and WORKLOAD_FENCE_CONTRACT not in checksums
@@ -560,6 +566,10 @@ def verify(root, revision):
         expected = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("utf-8")
         require((root / HELM_INVENTORY["KIND_KUBELET_CONFIG"]).read_bytes() == expected,
                 "kubelet must use the exact release carrier and workload ServiceAccount audience")
+    if version >= 53:
+        instructions = (root / HELM_INVENTORY["KIND_RUNBOOK"]).read_bytes()
+        expected = HELM_INVENTORY["kind_runbook"](instructions.decode("utf-8"), revision, components)
+        require(instructions == expected.encode("utf-8"), "Kind instructions must match the release revision and images")
     return components
 
 

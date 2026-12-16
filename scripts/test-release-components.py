@@ -125,6 +125,7 @@ ROUTE_LEDGER_CONTRACT = "contracts/route-ledger.sql"
 VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 KANAME_REGISTRATION_CONTRACT = "contracts/kaname-registration.pb"
+IMAGE_IMPORT_OPENAPI = "contracts/image-import-openapi.yaml"
 V4_COMPONENTS = ("iori", "iori-portal", "iori-migrate", "iori-registry-owner", "iori-wal-owner", OWNER)
 V5_COMPONENTS = (*V4_COMPONENTS, WORKLOAD)
 V6_COMPONENTS = (*V5_COMPONENTS, ADMIN)
@@ -315,7 +316,19 @@ class ReleaseComponentsTest(unittest.TestCase):
             "path": historical, "sha256": hashlib.sha256(old_chart.read_bytes()).hexdigest(),
         }
 
+    def downgrade_to_v52(self):
+        self.assertEqual(self.metadata["version"], 53)
+        del self.metadata["contracts"]["imageImportOpenapi"]
+        (self.bundle / IMAGE_IMPORT_OPENAPI).unlink()
+        for asset in HELM_INVENTORY["V53_HELM_ADDITIONS"]:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
+        self.metadata["version"] = 52
+        self.update_bundle()
+
     def downgrade_to_v51(self):
+        if self.metadata["version"] == 53:
+            self.downgrade_to_v52()
         self.assertEqual(self.metadata["version"], 52)
         self.restore_kaname_chart(V52_KANAME_INSTALLATION, V45_KANAME_INSTALLATION)
         for historical in HELM_INVENTORY["V52_HELM_REMOVALS"]:
@@ -339,7 +352,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v50(self):
-        if self.metadata["version"] == 52:
+        if self.metadata["version"] >= 52:
             self.downgrade_to_v51()
         self.assertEqual(self.metadata["version"], 51)
         self.remove_last_migration(VAULT_REGISTRATION_MIGRATION, "vaultRegistrationReceiptsSQL")
@@ -1616,7 +1629,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected migration version", result.stderr)
 
     def test_v52_requires_the_vault_human_projection_migration(self):
-        self.assertEqual(self.metadata["version"], 52)
+        self.downgrade_to_v52()
         migrations = self.metadata["migrations"]
         self.assertEqual(migrations["latestVersion"], VAULT_HUMAN_PROJECTION_MIGRATION[:14])
         self.assertEqual([entry["path"] for entry in migrations["files"][-3:]], [
@@ -1635,6 +1648,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("release requires the Vault human projection migration", rejected.stderr)
 
     def test_v52_pins_the_kaname_chart_and_every_stock_chart(self):
+        self.downgrade_to_v52()
         self.assertNotIn(V45_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertEqual(self.metadata["siteAssets"][V52_KANAME_INSTALLATION]["sha256"],
                          "d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541")
@@ -1664,6 +1678,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.verify().returncode, 0)
 
     def test_v52_rejects_a_different_kubelet_carrier_even_with_rehashed_assets(self):
+        self.downgrade_to_v52()
         path = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
         file = self.bundle / path
         config = json.loads(file.read_bytes())
@@ -1683,6 +1698,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("kubelet must use the exact release carrier", result.stderr)
 
     def test_v52_kind_release_excludes_hosted_signature_services(self):
+        self.downgrade_to_v52()
         self.assert_packaged_helm_assets(V50_HELM_ADDITIONS + V51_HELM_ADDITIONS + V52_HELM_ADDITIONS)
         prerequisites = "deploy/kind-mvp/prerequisites/"
         service_assets = re.compile(r"(?:^|[/._-])(?:rekor|tuf|private-sigstore)(?:$|[/._-])", re.IGNORECASE)
@@ -1700,6 +1716,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.assertNotRegex(url, service_assets)
 
     def test_v52_rejects_tampered_openbao_jwt_test_and_unlisted_cache(self):
+        self.downgrade_to_v52()
         jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
         name = f"{jwt_root}/tests/render.py"
         asset = self.bundle / name
@@ -1722,7 +1739,92 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("unexpected release site asset inventory", result.stderr)
 
+    def test_v53_kind_instructions_match_this_release_and_resolve_local_links(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        path = self.bundle / name
+        body = path.read_text(encoding="utf-8")
+        self.assertEqual(body.count("helm install --create-namespace --wait "), 43)
+        self.assertIn("kindApplication.sourceRevision=" + REVISION, body)
+        self.assertNotIn("SHA256SUMS", body)
+        self.assertIn("--timeout 15m iori-kyverno helm/kyverno-", body)
+        for variable, image in HELM_INVENTORY["KIND_IMAGES"].items():
+            digest = self.metadata["components"][image]["digest"]
+            self.assertEqual(body.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)
+        for doc in (path, self.bundle / "deploy/kind-mvp/prerequisites/README.md"):
+            for link in re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
+                if link.startswith(("https://", "http://", "#")):
+                    continue
+                local = (doc.parent / link.split("#")[0]).resolve()
+                self.assertTrue(local.is_relative_to(self.bundle) and local.is_file(), link)
+
+    def test_v53_rejects_stale_helm_pins_even_if_the_instructions_are_rehashed(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        path = self.bundle / name
+        original = path.read_text(encoding="utf-8")
+        for pin in (REVISION, self.metadata["components"]["iori-api"]["digest"]):
+            with self.subTest(pin=pin):
+                path.write_text(original.replace(pin, pin[:-1] + ("0" if pin[-1] != "0" else "1")), encoding="utf-8")
+                self.metadata["siteAssets"][name]["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+                self.update_bundle()
+                self.assertIn("Kind instructions must match", self.verify().stderr)
+
+    def test_v53_packages_and_verifies_the_image_import_openapi(self):
+        self.assertEqual(self.metadata["version"], 53)
+        contract = self.bundle / IMAGE_IMPORT_OPENAPI
+        data = contract.read_bytes()
+        source = SCRIPTS.parent / "docs/product/production/image-import-openapi.yaml"
+        self.assertEqual(data, source.read_bytes())
+        self.assertEqual(contract.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(self.metadata["contracts"]["imageImportOpenapi"], {
+            "path": IMAGE_IMPORT_OPENAPI, "sha256": hashlib.sha256(data).hexdigest(),
+        })
+        verified, rendered = self.verify(), self.render()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v53_requires_both_the_image_import_openapi_file_and_evidence(self):
+        contract = self.bundle / IMAGE_IMPORT_OPENAPI
+        data = contract.read_bytes()
+        entry = self.metadata["contracts"].pop("imageImportOpenapi")
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+        contract.unlink()
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+        self.metadata["contracts"]["imageImportOpenapi"] = entry
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+        contract.write_bytes(data)
+        contract.with_name("duplicate-image-import-openapi.yaml").write_bytes(data)
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
+    def test_v53_rejects_changed_image_import_openapi_path_or_digest(self):
+        contract = self.bundle / IMAGE_IMPORT_OPENAPI
+        entry = self.metadata["contracts"]["imageImportOpenapi"]
+        entry["path"] = self.metadata["contracts"]["openapi"]["path"]
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {IMAGE_IMPORT_OPENAPI}", self.verify().stderr)
+
+        entry["path"] = IMAGE_IMPORT_OPENAPI
+        self.update_bundle()
+        with contract.open("ab") as stream:
+            stream.write(b"\n# changed after packaging\n")
+        self.assertIn(f"checksum mismatch: {IMAGE_IMPORT_OPENAPI}", self.verify().stderr)
+
+        self.update_bundle()
+        self.assertIn(f"release evidence does not match bundle: {IMAGE_IMPORT_OPENAPI}", self.verify().stderr)
+
+    def test_v52_rejects_a_v53_image_import_openapi_inventory(self):
+        self.metadata["version"] = 52
+        self.update_bundle()
+        self.assertIn("unexpected release contract inventory", self.verify().stderr)
+
     def test_v50_rejects_stamping_the_v51_helm_inventory_with_the_old_version(self):
+        self.downgrade_to_v51()
         self.metadata["version"] = 50
         self.update_bundle()
         result = self.verify()
@@ -1742,6 +1844,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v49_rejects_stamping_the_v50_helm_inventory_with_the_old_version(self):
+        self.downgrade_to_v50()
         self.metadata["version"] = 49
         self.update_bundle()
         result = self.verify()
@@ -2471,7 +2574,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (53, "52", 52.0, True):
+        for version in (54, "53", 53.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -4014,7 +4117,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v52_signed_evidence_keeps_the_v50_component_set(self):
-        self.assertEqual(self.metadata["version"], 52)
+        self.downgrade_to_v52()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v53_signed_evidence_keeps_the_v52_component_set(self):
+        self.assertEqual(self.metadata["version"], 53)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v50_signed_evidence_keeps_the_v49_component_set(self):
