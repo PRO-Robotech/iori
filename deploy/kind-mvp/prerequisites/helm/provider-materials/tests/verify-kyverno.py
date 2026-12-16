@@ -51,6 +51,7 @@ def verify_materials(root, sigstore_ca):
     zot = {doc["metadata"]["name"]: doc for doc in
            render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot")}
     source = {"reader": zot["zot-iori-reader"], "ca": zot["zot-ca"]}
+    require("iori-zot-issuer-discovery" not in zot, "default Zot exposes no anonymous issuer read")
     site_tls = zot["zot-tls"]["data"]
     supplied = []
     for option, key in (("caCertificate", "ca.crt"), ("certificate", "tls.crt"), ("privateKey", "tls.key")):
@@ -59,7 +60,16 @@ def verify_materials(root, sigstore_ca):
         data.chmod(0o600)
         supplied.extend(["--set-file", f"zotTLS.{option}={data}"])
     imported = {document["metadata"]["name"]: document for document in
-                render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot", *supplied)}
+                render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot,zotWorkloadIdentity=true", *supplied)}
+    issuer = imported["iori-zot-issuer-discovery"]
+    require(issuer["kind"] == "ClusterRoleBinding" and issuer["roleRef"] == {
+            "kind": "ClusterRole", "apiGroup": "rbac.authorization.k8s.io",
+            "name": "system:service-account-issuer-discovery",
+        } and issuer["subjects"] == [{
+            "kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "system:anonymous",
+        }], "Zot materials must expose only the public issuer discovery role")
+    render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot,zotWorkloadIdentity=true",
+           refusal="zotTLS")
     require(imported["zot-tls"]["data"] == site_tls, "changed supplied Zot TLS material")
     require(imported["zot-tls"]["immutable"] and imported["zot-ca"]["immutable"]
             and imported["zot-ca"]["data"] == zot["zot-ca"]["data"], "changed pinned Zot CA")

@@ -90,6 +90,9 @@
           "minLength": 1
         }
       }
+    },
+    "zotWorkloadIdentity": {
+      "type": "boolean"
     }
   },
   "allOf": [
@@ -117,8 +120,16 @@
     {
       "if": {
         "anyOf": [
-          { "required": ["sigstoreCABundle"] },
-          { "required": ["kyvernoWorkloadIdentity"] }
+          {
+            "required": [
+              "sigstoreCABundle"
+            ]
+          },
+          {
+            "required": [
+              "kyvernoWorkloadIdentity"
+            ]
+          }
         ]
       },
       "then": {
@@ -136,6 +147,28 @@
         ]
       },
       "then": {
+        "properties": {
+          "profile": {
+            "const": "zot"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "zotWorkloadIdentity"
+        ],
+        "properties": {
+          "zotWorkloadIdentity": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "zotTLS"
+        ],
         "properties": {
           "profile": {
             "const": "zot"

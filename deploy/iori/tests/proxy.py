@@ -301,14 +301,7 @@ class ProxyRenderTests(unittest.TestCase):
             "apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "system:node:iori-control-plane",
         }])
 
-        discover = docs["ClusterRoleBinding", "iori-zot-issuer-discovery"]
-        self.assertEqual(discover["roleRef"], {
-            "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
-            "name": "system:service-account-issuer-discovery",
-        })
-        self.assertEqual(discover["subjects"], [{
-            "apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "system:anonymous",
-        }])
+        self.assertNotIn(("ClusterRoleBinding", "iori-zot-issuer-discovery"), docs)
 
     def test_kubelet_pull_rejects_scope_widening_or_wrong_release(self):
         values = provider_values()

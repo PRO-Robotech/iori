@@ -19,7 +19,7 @@ OpenBao получает отдельный 32-байтный ключ из `ope
 
 ```bash
 helm install zot-materials ./helm/provider-materials -n prt-zot --create-namespace --wait \
-  --set profile=zot \
+  --set profile=zot,zotWorkloadIdentity=true \
   --set-file "zotTLS.caCertificate=$ZOT_CA" \
   --set-file "zotTLS.certificate=$ZOT_TLS_CERT" \
   --set-file "zotTLS.privateKey=$ZOT_TLS_KEY"
@@ -27,6 +27,8 @@ helm install zot-materials ./helm/provider-materials -n prt-zot --create-namespa
 
 Helm доставит заданную цепочку и ключ в `zot-tls`, а её CA в `zot-ca`.
 Повторная установка сверяет предоставленные файлы с неизменяемыми материалами.
+Этот же релиз открывает штатные GET discovery и JWKS для Zot до первого
+запроса токена. Право на выдачу токена kubelet остаётся в релизе Iori.
 
 ## Доступ Kyverno к Zot
 
