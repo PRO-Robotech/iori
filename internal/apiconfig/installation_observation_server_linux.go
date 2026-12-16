@@ -134,7 +134,7 @@ func OpenInstallationObservation(ctx context.Context, path string) (sample, read
 	}
 	closeOwners = append(closeOwners, native.close)
 	sample.Handler, err = rolloutbridge.NewInstallationOrdinarySampleHandler(fenceConfig.InstallationID, fenceConfig.TargetID,
-		cfg.Sampler.CallerURIs[0], budget, journalReader.AllowsAddress,
+		cfg.Sampler.CallerURIs[0], installationOrdinarySampleServerTimeout, journalReader.AllowsAddress,
 		func(ctx context.Context, pin rolloutbridge.OrdinarySamplePin, scope statusevidence.Scope) (*workloadobservation.SnapshotSampler, error) {
 			return native.ordinarySampler(ctx, journalReader, pin, scope)
 		}, snapshots)
@@ -173,6 +173,7 @@ func (cfg installationObservationConfiguration) openListeners(budget time.Durati
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	sample.WriteTimeout = installationOrdinarySampleWriteTimeout
 	reader, err := cfg.Readback.open("workload status readback", budget)
 	if err != nil {
 		return nil, nil, nil, nil, err

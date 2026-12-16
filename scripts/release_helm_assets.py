@@ -15,6 +15,11 @@ V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
 V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.12.tgz"
 V54_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.13.tgz"
 V55_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.14.tgz"
+V56_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.15.tgz"
+V56_HELM_REMOVALS = (
+    f"{PREREQUISITES}/zot.yaml",
+    "deploy/iori/templates/database-credentials.yaml",
+)
 KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
 KANAME_RUNTIME_PATCH = f"{PREREQUISITES}/kaname-runtime/patches/openbao-private-material.patch"
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
@@ -134,6 +139,7 @@ KANAME_INSTALLATION_SHA256 = {
     V52_KANAME_INSTALLATION: "d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541",
     V54_KANAME_INSTALLATION: "4d5b2d3d94ce4fb10a4e84decb968dca732ef1179b5b66b0880970a88ddf1965",
     V55_KANAME_INSTALLATION: "643d5935979a4e3be10b658dae4ca7d3d671b0d9c8a606b45ba32810bd7b81c9",
+    V56_KANAME_INSTALLATION: "e7c439538d59c5b7470457a87a06cbdddac7c0931e6058e1501e30261e2c5ac4",
 }
 V52_HELM_ADDITIONS = (
     KANAME_RUNTIME_BUILDER,
@@ -455,6 +461,8 @@ HELM_ASSETS = (
 
 
 def kaname_installation_for_version(version):
+    if version >= 56:
+        return V56_KANAME_INSTALLATION
     if version >= 55:
         return V55_KANAME_INSTALLATION
     if version >= 54:
@@ -504,6 +512,8 @@ def helm_assets_for_version(version):
         assets += V53_HELM_ADDITIONS
     if version >= 54:
         assets += V54_HELM_ADDITIONS
+    if version >= 56:
+        assets = tuple(asset for asset in assets if asset not in V56_HELM_REMOVALS)
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

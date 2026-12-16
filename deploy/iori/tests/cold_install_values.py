@@ -68,7 +68,7 @@ class ColdInstallValues(fixture.ProxyRenderTests):
         self.assertTrue(values["api"]["generateRuntimeKeys"])
         self.assertNotIn("generateBodyKey", values["vaultRoute"])
         self.assertEqual(values["api"]["database"], {
-            "kindGenesis": True, "connectionSecret": "iori-db-runtime-connection", "caSecret": "iori-postgres-ca",
+            "kindGenesis": True,
         })
         self.assertNotIn("emptyScopes", values["registryOwner"])
         self.assertEqual(values["registryOwner"]["applicationProfileId"], "amd64")

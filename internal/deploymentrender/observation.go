@@ -6,12 +6,15 @@ package deploymentrender
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
@@ -102,6 +105,33 @@ func (a *ApprovedLaunch) OCI() (repository, manifest, config string) {
 		return "", "", ""
 	}
 	return a.repository, a.manifest, a.config
+}
+
+// ConfigVerifier corroborates containerd's status.image against the selected
+// platform manifest. The caller must also verify the full status.imageID.
+// Each observation resolves its own carrier at most once. Never consult a
+// repository or use a descriptor supplied by the observed Pod.
+func (r *Renderer) ConfigVerifier(ctx context.Context, a *ApprovedLaunch) func(string, string) bool {
+	carrierConfig := sync.OnceValue(func() string {
+		image, err := r.config.ImageSource.ReadLaunchImage(ctx, a.carrier, platform)
+		if err != nil || ctx.Err() != nil || image.Reference != a.carrier || image.Platform != platform ||
+			!strings.HasSuffix(a.carrier, "@"+image.ManifestDigest) || !sha256Value.MatchString(image.ManifestDigest) ||
+			image.ConfigDigest == image.ManifestDigest || len(image.Config) == 0 ||
+			fmt.Sprintf("sha256:%x", sha256.Sum256(image.Config)) != image.ConfigDigest {
+			return ""
+		}
+		return image.ConfigDigest
+	})
+	return func(reference, digest string) bool {
+		if a == nil || r == nil || ctx.Err() != nil || !sha256Value.MatchString(digest) {
+			return false
+		}
+		if reference == a.repository+"@"+a.manifest {
+			return digest == a.config && digest != a.manifest
+		}
+		return reference != "" && reference == a.carrier && a.carrier == r.config.CarrierImage &&
+			r.config.ImageSource != nil && digest == carrierConfig()
+	}
 }
 
 func (a *ApprovedLaunch) IsDeployment(name, uid string) bool {

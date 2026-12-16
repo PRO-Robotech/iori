@@ -249,6 +249,10 @@ class AuthenticationEdgeRender(unittest.TestCase):
         self.assertEqual(indexed["Service", stateful["serviceName"]]["clusterIP"], "None")
         self.assertEqual(endpoints["selector"], stateful["selector"]["matchLabels"])
         pod = stateful["template"]["spec"]
+        self.assertEqual({v["name"]: v["emptyDir"] for v in pod["volumes"] if "emptyDir" in v}, {
+            "data": {"medium": "Memory", "sizeLimit": "64Mi"},
+            "tmp": {"medium": "Memory", "sizeLimit": "8Mi"},
+        })
         volume = next(v for v in pod["volumes"] if v["name"] == "tls")
         self.assertEqual(volume["secret"], {"secretName": "tls-kaname-mailbox", "defaultMode": 0o440, "items": [
             {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},

@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Public API config and TLS projections for the OpenBao Kind profile."""
-from copy import deepcopy
 import json
 import unittest
 
 import api_postgres
 import proxy as fixture
-from api_postgres import CERTIFICATES, CLUSTER_PATH
 from cold_install_values import OPENBAO_CA, install_openbao_ca
 
 TRUST = "/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"
@@ -23,12 +21,6 @@ def install_bao_adapter_materials(test, values):
     values["registryOwner"].update(callerUri="spiffe://iori-kind.local/api/registry", materialFiles={})
     values["walOwner"].update(callerUri="spiffe://iori-kind.local/api/wal", materialFiles={})
     test.server.documents[fixture.ZOT_CA_PATH]["data"]["ca.crt"] = OPENBAO_CA
-    spec = test.server.documents[CLUSTER_PATH]["spec"]
-    spec["certificates"] = deepcopy(CERTIFICATES)
-    spec["bootstrap"]["initdb"]["secret"] = {"name": "iori-cnpg-owner"}
-    role = next(role for role in spec["managed"]["roles"] if role["name"] == "iori_api")
-    role.pop("passwordSecret", None)
-    role["disablePassword"] = True
     test.add_installed_resource("ConfigMap", {
         "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
         "metadata": {"name": "bao-certificates-trust", "namespace": fixture.NAMESPACE,
@@ -53,8 +45,8 @@ def install_bao_adapter_materials(test, values):
 
 
 class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
-    def public_profile(self):
-        data = self.kind_values()
+    def public_profile(self, workload_contracts=False):
+        data = self.kind_values(workload_contracts=workload_contracts)
         data["api"].update(baoCertificates={"enabled": True}, generateRuntimeKeys=True,
                            materialFiles={"config.json": '{"version":1}', "controller-profiles.json": "[]"})
         install_bao_adapter_materials(self, data)

@@ -49,21 +49,27 @@ kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 44
 
 Проведите [пользовательский сценарий через Pod admin](../../../docs/deployment/cli.md#работа-через-iori-admin-0). Сверьте ACR, аккаунт и код подтверждения для каждого портала. После назначения Environment передайте первую декларацию и проверьте состояние нужной ревизии.
 
+## Сборочный реестр на отдельном Kind
+
+[release-authority](helm/release-authority/Chart.yaml) в `prt-iori-release` принимает приватный IP узла через `registryAddress`. cert-manager выпускает серверный сертификат `zot-tls` и клиентский сертификат `iori-build-client` с CN `iori-build` от отдельного CA `iori-build-client-ca`. Закрытый ключ клиента получает только сборщик. Zot монтирует открытый сертификат клиентского CA и собственную серверную пару.
+
+[release-zot.yaml](release-zot.yaml) содержит полные values для Zot 0.1.124. NodePort `30555` доступен в локальной сети Docker. Клиенты проверяют сервер по CA `iori-staging-ca`. Сборщик предъявляет свой сертификат для создания и обновления артефактов в `iori/**`. Потребители читают артефакты по digest без клиентского сертификата. После смены клиентского CA перезапустите Zot, чтобы процесс перечитал список доверенных CA.
+
 ## Текущий Kind с действующими провайдерами
 
 `eg` и `iori-victoria-operator` уже имеют Helm-релизы. Перед переносом сверяйте владельцев исходных OpenBao, Zot и CNPG. Для текущего стенда пользуйтесь существующими TLS endpoints и данными до согласованного переключения. Штатное добавление недостающего Kyverno выполняется отдельно из того же закреплённого архива.
 
 **OpenBao.** Новый upstream StatefulSet по умолчанию создаёт `data-openbao-0`. Вариант переноса [openbao-existing-pvc.yaml](migration/openbao-existing-pvc.yaml) рендерит отдельный StatefulSet `openbao-pvc` с существующим `PVC/openbao-data`, прежней точкой `/bao/data`, UID/GID 10001 и прежним `Secret/openbao-tls`. Метки нового Pod соответствуют существующему `Service/openbao`, а имя порта остаётся `https`. До переключения подтвердите восстановление зашифрованной копии PebbleDB и журнала с сохранёнными разрешениями. При штатном переключении остановите старый writer и дождитесь удаления его Pod, только затем разрешите новому монтировать PVC. Проверьте распечатывание существующего хранилища, TLS, чтение контрольного секрета без вывода его значения и запись аудита. Для возврата сначала остановите новый writer и дождитесь удаления его Pod, затем поднимите прежний Deployment и штатно распечатайте хранилище.
 
-**Zot.** Новый upstream StatefulSet по умолчанию создаёт `zot-data-zot-0`. Вариант переноса [zot-existing-pvc.yaml](migration/zot-existing-pvc.yaml) использует существующий `PVC/zot-data` в `/var/lib/registry`, прежние TLS и htpasswd Secrets и прежний selector существующего `Service/zot`. Chart объявляет порт контейнера с именем `zot`, а действующий Service использует имя `https`. До переключения подтвердите числовой `targetPort: 5000` и живые endpoints старого Pod. Создайте восстанавливаемую копию OCI-хранилища, остановите старый writer и дождитесь удаления его Pod. После запуска нового проверьте, что TLS, проверка ACL и чтение по известному digest сохранились. При возврате остановите новый writer до запуска прежнего. Single-node `ReadWriteOnce` допускает два Pod на одном узле, поэтому эксклюзивность обеспечивайте последовательностью переключения.
+**Zot.** Новый upstream StatefulSet по умолчанию создаёт `zot-data-zot-0`. Вариант переноса [zot-existing-pvc.yaml](migration/zot-existing-pvc.yaml) подключает существующий `PVC/zot-data` в `/var/lib/registry` к профилю [Zot с удостоверениями Kubernetes](zot-workload-identity.md). До переключения подтвердите числовой `targetPort: 5000` и живые endpoints старого Pod в сохранённом `Service/zot`. При переключении направьте selector этого Service на новый StatefulSet. Создайте восстанавливаемую копию OCI-хранилища, остановите старый writer и дождитесь удаления его Pod. После запуска нового проверьте, что TLS, проверка ACL и чтение по известному digest сохранились. При возврате остановите новый writer до запуска прежнего. Single-node `ReadWriteOnce` допускает два Pod на одном узле, поэтому эксклюзивность обеспечивайте последовательностью переключения.
 
 Для проверки отрисовки вариантов переноса используйте закреплённые архивы и по два файла values.
 
 ```bash
 helm template openbao-pvc "$cache/openbao-0.30.8.tgz" -n iory-system \
   -f "$prereq/openbao.yaml" -f "$prereq/migration/openbao-existing-pvc.yaml"
-helm template zot-pvc "$cache/zot-0.1.124.tgz" -n iory-system \
-  -f "$prereq/zot.yaml" -f "$prereq/migration/zot-existing-pvc.yaml"
+helm template zot-pvc "$cache/zot-0.1.124.tgz" -n prt-zot \
+  -f "$prereq/zot-workload-identity.yaml" -f "$prereq/migration/zot-existing-pvc.yaml"
 ```
 
 **CloudNativePG.** В исходном выпуске и в официальном chart совпадают схемы всех 11 CRD. Имена Deployment и Service совпадают. Chart добавляет `app.kubernetes.io/instance: cnpg` в неизменяемый Deployment selector, меняет selector Service и ServiceAccount. Два новых webhook имеют суффикс namespace, политику `Fail` и селектор только `iory-system`. Одних Helm ownership-аннотаций для перехода недостаточно. Сохраните текущий оператор и рабочие PostgreSQL. Для отдельного согласованного окна сначала проверьте `crds.create=false` и сохранение UID CRD и кластеров. Отрепетируйте последовательную смену единственного активного reconciler, явную смену Service selector и передачу webhook TLS и endpoint с остановленными административными записями CNPG. Готовность требует действующего Fail admission и валидного TLS до открытия записей, неизменных PVC и проверенного подключения к существующим PostgreSQL. [CloudNativePG 1.31 installation](https://cloudnative-pg.io/docs/1.31/installation_upgrade/)

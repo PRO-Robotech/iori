@@ -10,7 +10,6 @@ from urllib.parse import urlsplit
 import yaml
 
 import proxy as fixture
-from api_postgres import CLUSTER_PATH
 from bao_materials import PUBLIC_PINS, TRUST
 from bao_oauth import BaoOAuthTests
 from cold_install_values import OPENBAO_CA
@@ -60,7 +59,7 @@ def projection_jwt_inputs(installation):
 
 class BaoProjectionTests(BaoOAuthTests):
     def projection_values(self):
-        values = self.oauth_values()
+        values = self.oauth_values(workload_contracts=True)
         installation = values.get("installationId", "iori-mvp")
         data, annotations = projection_jwt_inputs(installation)
         self.add_installed_resource("ConfigMap", {
@@ -94,14 +93,6 @@ class BaoProjectionTests(BaoOAuthTests):
             values["walOwner"]["allowedCallers"][role] = {
                 "uri": f"{DOMAIN}/ns/prt-iori/sa/{name}", "spkiSha256": pins[f"{cert}.spki.sha256"],
             }
-        spec = self.server.documents[CLUSTER_PATH]["spec"]
-        spec["managed"]["roles"].extend([
-            {"name": "iori_workload_fence_reader", "login": True, "inherit": False, "disablePassword": True},
-            {"name": "iori_vault_projection_proof", "login": True, "disablePassword": True,
-             "inRoles": ["iori_vault_projection_reader"]},
-            {"name": "iori_vault_projection_reconcile", "login": True, "disablePassword": True,
-             "inRoles": ["iori_vault_projection_runtime"]},
-        ])
         authority = {"origin": API, "peerUri": DOMAIN + "/owners/iori-api-projection"}
         projection = {"enabled": True, "image": PROJECTION_IMAGE, "sourceRevision": fixture.REVISION}
         signer = {"issuer": "iori-projection-proof", "keyId": "installation-v1"}

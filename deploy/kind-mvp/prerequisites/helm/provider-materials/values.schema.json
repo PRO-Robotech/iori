@@ -16,15 +16,11 @@
         "envoy",
         "kyverno",
         "openbao",
-        "zot",
         "zot-public"
       ]
     },
     "kyvernoWorkloadIdentity": {
-      "type": "boolean"
-    },
-    "zotWorkloadIdentity": {
-      "type": "boolean"
+      "const": true
     }
   },
   "allOf": [
@@ -38,25 +34,6 @@
         "properties": {
           "profile": {
             "const": "kyverno"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "required": [
-          "zotWorkloadIdentity"
-        ],
-        "properties": {
-          "zotWorkloadIdentity": {
-            "const": true
-          }
-        }
-      },
-      "then": {
-        "properties": {
-          "profile": {
-            "const": "zot"
           }
         }
       }

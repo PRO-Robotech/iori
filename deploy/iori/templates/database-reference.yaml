@@ -30,9 +30,8 @@
   {{- fail (printf "%s requires the separately admitted Kind CNPG cluster in prt-iori" .name) -}}
 {{- end -}}
 {{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` ($owner.image | default ""))
-                 (regexMatch `^[a-f0-9]{40}$` ($owner.sourceRevision | default ""))
-                 (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .postgresImage)) -}}
-  {{- fail (printf "%s requires a pinned adapter image/revision and PostgreSQL init image" .name) -}}
+                 (regexMatch `^[a-f0-9]{40}$` ($owner.sourceRevision | default ""))) -}}
+  {{- fail (printf "%s requires a pinned adapter image and source revision" .name) -}}
 {{- end -}}
 {{- $image := $owner.image -}}
 {{- $revision := $owner.sourceRevision -}}
@@ -71,10 +70,9 @@
 {{- $dbSelector := dict "cnpg.io/cluster" .clusterName -}}
 {{- $dbHost := printf "%s-rw.%s.svc" .clusterName .namespace -}}
 {{- $dbName := "iori" -}}
-{{- $certificateAuthentication := $orderInstaller.certificateAuthentication | default false -}}
 {{- if not $orderInstaller -}}
   {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" .namespace .clusterName -}}
-  {{- $certificateAuthentication = eq (include "iori.cnpgCertificateAuthentication" $cluster) "true" -}}
+  {{- include "iori.requireKindPostgresCertificateProfile" (dict "namespace" .namespace "name" .clusterName "cluster" $cluster) -}}
 {{- end -}}
 {{- $database := dict "dsnFile" (printf "%s/database.dsn" .mount) "caFile" (printf "%s/postgres-ca.crt" .mount) -}}
 {{- $listen := dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" .mount)
@@ -88,12 +86,7 @@
   {{- $_ := set $config "caller" $caller -}}
   {{- $_ := set $config "timeout" $timeout -}}
 {{- end -}}
-{{- $dsn := printf "postgresql://%s@%s:5432/%s?sslmode=verify-full&connect_timeout=3" .dbUser $dbHost $dbName -}}
-{{- if $certificateAuthentication -}}
-  {{- $dsn = printf "%s&sslcert=%s/postgres-client.crt&sslkey=%s/postgres-client.key" $dsn .mount .mount -}}
-{{- else -}}
-  {{- $dsn = printf "%s&passfile=/var/run/iori/postgres-auth/pgpass" $dsn -}}
-{{- end -}}
+{{- $dsn := printf "postgresql://%s@%s:5432/%s?sslmode=verify-full&connect_timeout=3&sslcert=%s/postgres-client.crt&sslkey=%s/postgres-client.key" .dbUser $dbHost $dbName .mount .mount -}}
 {{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $files (.additionalFiles | default dict) -}}
 {{- $secret := printf "%s-material-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 12) -}}
 {{- $seedSecret := printf "%s-seed-%s" .name ((.signingSeed | default "") | sha256sum | trunc 12) -}}
@@ -252,50 +245,9 @@ spec:
       {{- with $pullSecrets }}
       imagePullSecrets: {{ . | toYaml | nindent 8 }}
       {{- end }}
-      {{- if or $orderInstaller (not $certificateAuthentication) }}
+      {{- with $orderInstaller }}
       initContainers:
-        {{- with $orderInstaller }}
         {{- include "iori.databaseOrderInitContainer" . | nindent 8 }}
-        {{- end }}
-        {{- if not $certificateAuthentication }}
-        - name: prepare-postgresql-login
-          image: {{ .postgresImage | quote }}
-          imagePullPolicy: IfNotPresent
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              umask 077
-              export LC_ALL=C
-              [ "$(cat /login/username)" = "$PGUSER" ]
-              test -s /login/password
-              test "$(wc -c < /login/password)" -le 4096
-              awk -v host="$PGHOST" -v database="$PGDATABASE" -v user="$PGUSER" '
-                NR != 1 || !length($0) || /[[:cntrl:]]/ { exit 1 }
-                {
-                  printf "%s:5432:%s:%s:", host, database, user
-                  for (i = 1; i <= length($0); i++) {
-                    char = substr($0, i, 1)
-                    if (char == "\\" || char == ":") printf "\\"
-                    printf "%s", char
-                  }
-                  printf "\n"
-                }
-                END { if (NR != 1) exit 1 }
-              ' /login/password > /postgres-auth/pgpass.new
-              mv -f /postgres-auth/pgpass.new /postgres-auth/pgpass
-          env:
-            - {name: PGHOST, value: {{ $dbHost | quote }}}
-            - {name: PGDATABASE, value: {{ $dbName | quote }}}
-            - {name: PGUSER, value: {{ .dbUser | quote }}}
-          securityContext: {{ $security | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 20m, memory: 24Mi}
-            limits: {cpu: 250m, memory: 64Mi}
-          volumeMounts:
-            - {name: database-login, mountPath: /login, readOnly: true}
-            - {name: postgres-auth, mountPath: /postgres-auth}
-        {{- end }}
       {{- end }}
       containers:
         - name: {{ .name }}
@@ -321,9 +273,6 @@ spec:
             limits: {cpu: 250m, memory: 128Mi}
           volumeMounts:
             - {name: material, mountPath: {{ .mount | quote }}, readOnly: true}
-            {{- if not $certificateAuthentication }}
-            - {name: postgres-auth, mountPath: /var/run/iori/postgres-auth, readOnly: true}
-            {{- end }}
             {{- if .signingSeed }}
             - {name: signing-seed, mountPath: /var/run/iori/openbao-binding-lease-key, readOnly: true}
             {{- end }}
@@ -340,22 +289,9 @@ spec:
               - secret:
                   name: {{ $serverCA }}
                   items: [{key: ca.crt, path: postgres-ca.crt}]
-              {{- if $certificateAuthentication }}
               - secret:
                   name: {{ include "iori.databaseOrderCertificateSecret" .dbUser }}
                   items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
-              {{- end }}
-        {{- if not $certificateAuthentication }}
-        - name: database-login
-          secret:
-            secretName: {{ .dbLogin }}
-            defaultMode: 0440
-            items: [{key: username, path: username}, {key: password, path: password}]
-        - name: postgres-auth
-          emptyDir:
-            medium: Memory
-            sizeLimit: 1Mi
-        {{- end }}
         {{- if .signingSeed }}
         - name: signing-seed
           secret:
@@ -473,9 +409,9 @@ spec:
                     (dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091)))
                     (dict "to" (list $openBaoPeer) "ports" (list (dict "protocol" "TCP" "port" 8200))) -}}
 {{- include "iori.databaseReferenceAdapter" (dict "owner" $owner "name" "iori-database-reference-owner" "mode" "database-reference" "mount" $mount
-    "namespace" .Release.Namespace "releaseName" .Release.Name "clusterName" .Values.postgresql.name "postgresImage" .Values.postgresql.image
+    "namespace" .Release.Namespace "releaseName" .Release.Name "clusterName" .Values.postgresql.name
     "postgresEnabled" .Values.postgresql.enabled "walAdmissionEnabled" .Values.walAdmission.enabled
     "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .) "installationId" .Values.installationId
-    "dbUser" "iori_db_order_reader" "dbLogin" "iori-db-order-reader-login" "config" $config "materialKeys" $files
+    "dbUser" "iori_db_order_reader" "config" $config "materialKeys" $files
     "ingress" $api "extraEgress" $egress) }}
 {{- end }}

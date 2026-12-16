@@ -106,6 +106,7 @@ func TestCatalogInitializeAndReuse(t *testing.T) {
 		{IoriVaultRouteBody, "prt-iori/vault-route-body/v1", false},
 		{KanameJWKSEncryption, "prt-kaname/jwks-encryption/v1", true},
 		{KanameSecondFactorEncryption, "prt-kaname/second-factor-encryption/v1", true},
+		{KanameMailCodes, "prt-kaname/mail-codes/v1", false},
 		{EnvoyOIDCHMAC, "prt-envoy/envoy-oidc/v1", false},
 	}
 	for _, tt := range tests {

@@ -1,5 +1,5 @@
 apiVersion: v2
 name: provider-materials
-description: Per-install TLS and credentials for the Iori Kind providers
+description: Bootstrap and trust materials for the Iori Kind providers
 type: application
 version: 0.1.0

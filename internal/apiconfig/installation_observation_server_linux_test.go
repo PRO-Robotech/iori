@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
 func TestInstallationObservationUsesSeparateMTLSListeners(t *testing.T) {
@@ -39,9 +41,30 @@ func TestInstallationObservationUsesSeparateMTLSListeners(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	sample, readback, _, _, err := cfg.openListeners(time.Second)
+	const readBudget = 3 * time.Second
+	sample, readback, _, _, err := cfg.openListeners(readBudget)
 	if err != nil {
 		t.Fatal(err)
+	}
+	window := workloadobservation.SnapshotWindowLifetime
+	if window != 15*time.Second || installationOrdinarySampleServerTimeout < 9*time.Second ||
+		installationOrdinarySampleClientTimeout <= installationOrdinarySampleServerTimeout ||
+		sample.WriteTimeout <= installationOrdinarySampleClientTimeout || sample.WriteTimeout >= window ||
+		readback.WriteTimeout != readback.ReadTimeout+readBudget || sample.ReadTimeout != readback.ReadTimeout {
+		t.Fatalf("window=%v sampler RPC=%v/%v, sampler write=%v read=%v, readback write=%v read=%v",
+			window, installationOrdinarySampleServerTimeout, installationOrdinarySampleClientTimeout,
+			sample.WriteTimeout, sample.ReadTimeout, readback.WriteTimeout, readback.ReadTimeout)
+	}
+	samplerClient := effectTestCertificate(t, dir, caFile, caKey, "configured-sampler-client", sampleURI, x509.ExtKeyUsageClientAuth, 5)
+	readbackClient := effectTestCertificate(t, dir, caFile, caKey, "configured-readback-client", statusURI, x509.ExtKeyUsageClientAuth, 6)
+	status := assignmentInstallationStatus{
+		Observer: ReadOwner{Origin: "https://" + sampleSocket.Addr().String(), PeerURI: "spiffe://test.iori/proxy/sampler", TLS: samplerClient},
+		Readback: ReadOwner{Origin: "https://" + readSocket.Addr().String(), PeerURI: "spiffe://test.iori/proxy/readback", TLS: readbackClient},
+	}
+	observerTrust, readbackTrust, err := status.loadTransports(readBudget, make(map[string]bool), make(map[string]bool))
+	if err != nil || observerTrust.Timeout != installationOrdinarySampleClientTimeout || readbackTrust.Timeout != readBudget {
+		t.Fatalf("configuration yielded observer RPC=%v, readback RPC=%v, error=%v",
+			observerTrust.Timeout, readbackTrust.Timeout, err)
 	}
 	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
 	sample.Handler, readback.Handler = handler, handler

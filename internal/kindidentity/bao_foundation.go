@@ -103,9 +103,21 @@ func FoundationConsumers() []FoundationConsumer {
 			platformsecrets.IoriPreconditions, platformsecrets.IoriCursors, platformsecrets.IoriVaultDigests,
 			platformsecrets.IoriCLISession, platformsecrets.IoriVaultRouteBody),
 		foundationConsumer("prt-kaname", "kaname",
-			platformsecrets.KanameJWKSEncryption, platformsecrets.KanameSecondFactorEncryption),
+			platformsecrets.KanameJWKSEncryption, platformsecrets.KanameSecondFactorEncryption, platformsecrets.KanameMailCodes),
 		foundationConsumer("prt-envoy", "envoy-gateway", platformsecrets.EnvoyOIDCHMAC),
 	}
+}
+
+// The file-rendering init Agent only receives keys that are projected to
+// files. The private Agent reads the mail-code key on demand over its socket.
+func (consumer FoundationConsumer) templateKeys() []platformsecrets.Key {
+	keys := make([]platformsecrets.Key, 0, len(consumer.Keys))
+	for _, key := range consumer.Keys {
+		if key != platformsecrets.KanameMailCodes {
+			keys = append(keys, key)
+		}
+	}
+	return keys
 }
 
 func foundationConsumerRoles() []FoundationRole {
@@ -229,7 +241,7 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 
 	auditRules := []foundationACLRule{{path: FoundationKVConfigPath}}
 	for _, consumer := range FoundationConsumers() {
-		readerRules, err := foundationSecretRules(consumer.Reader, consumer.Keys, false)
+		readerRules, err := foundationSecretRules(consumer.Reader, consumer.templateKeys(), false)
 		if err != nil {
 			return nil, err
 		}
@@ -262,12 +274,17 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	// generations. Retirement destroys only TOTP data and preserves metadata
 	// so a delayed CAS-zero write cannot recreate a retired generation.
 	signing := foundationKanameSigning()
-	writes = append(writes, foundationRoleWrites(signing, []foundationACLRule{
+	private, err := foundationSecretRules(signing, []platformsecrets.Key{platformsecrets.KanameMailCodes}, false)
+	if err != nil {
+		return nil, err
+	}
+	private = append(private, []foundationACLRule{
 		{path: platformsecrets.Mount + "/data/prt-kaname/signing/+", capabilities: foundationCreateRead},
 		{path: platformsecrets.Mount + "/data/prt-kaname/totp/+", capabilities: foundationCreateRead},
 		{path: platformsecrets.Mount + "/metadata/prt-kaname/totp/+"},
 		{path: platformsecrets.Mount + "/destroy/prt-kaname/totp/+", capabilities: foundationUpdate},
-	})...)
+	}...)
+	writes = append(writes, foundationRoleWrites(signing, private)...)
 	auditRules = append(auditRules, foundationACLRule{path: signing.Path()})
 	auditRules = append(auditRules, foundationACLRule{path: authorizationControllerRole().Path()})
 	for _, name := range FoundationIssuerRoleNames() {

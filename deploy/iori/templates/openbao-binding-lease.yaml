@@ -23,9 +23,9 @@
 {{- $config := dict "signingSeedFile" "/var/run/iori/openbao-binding-lease-key/signing.seed" -}}
 {{- include "iori.databaseReferenceAdapter" (dict "owner" $owner "name" "iori-openbao-binding-lease" "mode" "openbao-binding-lease"
     "mount" "/var/run/iori/openbao-binding-lease" "namespace" .Release.Namespace "releaseName" .Release.Name
-    "clusterName" .Values.postgresql.name "postgresImage" .Values.postgresql.image "postgresEnabled" .Values.postgresql.enabled
+    "clusterName" .Values.postgresql.name "postgresEnabled" .Values.postgresql.enabled
     "walAdmissionEnabled" .Values.walAdmission.enabled "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .)
     "installationId" .Values.installationId "dbUser" "iori_db_order_lease"
-    "dbLogin" "iori-db-order-lease-login" "config" $config "materialKeys" (list) "signingSeed" $seed "ingress" $ingress
+ "config" $config "materialKeys" (list) "signingSeed" $seed "ingress" $ingress
     "databaseOrderInstall" $orderInstaller) }}
 {{- end }}

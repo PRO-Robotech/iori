@@ -9,7 +9,6 @@ import unittest
 import proxy as fixture
 
 
-DSN = "iori-workload-readback-connection"
 MOUNT = "/var/run/iori/workload-observation"
 SAMPLE_URI = "spiffe://fixture.test/controller/sample"
 CONTROLLER_URI = "spiffe://fixture.test/controller/evidence"
@@ -28,17 +27,11 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         values["proxy"]["workloadObservation"] = {
             "enabled": True,
             "configurationJSON": json.dumps(configs),
-            "database": {"connectionSecret": DSN, "caSecret": "iori-postgres-ca"},
             "materialFiles": {name: f"observation certificate fixture {name}" for name in (
                 "sampler.crt", "sampler.key", "sampler-client-ca.crt",
                 "readback.crt", "readback.key", "readback-client-ca.crt",
             )},
             "materialBinaryFiles": {"example.bin": b64encode(bytes((0, 255))).decode()},
-        }
-        self.server.documents[f"/api/v1/namespaces/{fixture.NAMESPACE}/secrets/{DSN}"] = {
-            "apiVersion": "v1", "kind": "Secret", "immutable": True,
-            "metadata": {"name": DSN, "namespace": fixture.NAMESPACE},
-            "data": {"dsn": b64encode(b"fixture-workload-readback-dsn").decode()},
         }
         return values
 
@@ -48,9 +41,8 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.assertEqual([container["name"] for container in spec["containers"]], ["iori-proxy"])
         self.assertEqual(spec["containers"][0]["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
         volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
-        profile, dsn, ca = volume["projected"]["sources"]
-        self.assertEqual(dsn["secret"], {"name": DSN, "items": [{"key": "dsn", "path": "readback.dsn"}]})
-        self.assertEqual(ca["secret"], {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]})
+        profile, *database = volume["projected"]["sources"]
+        self.assert_postgres_projection(database, "readback", "iori_workload_readback", "readback.dsn", MOUNT)
         material = docs["Secret", profile["secret"]["name"]]["data"]
         self.assertEqual(b64decode(material["example.bin"]), bytes((0, 255)))
         self.assertNotIn("readback.dsn", material)
@@ -100,8 +92,8 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.render(missing_guard, release="iori", expected="requires the native workload guard and installation fence")
 
         wrong_db = deepcopy(values)
-        wrong_db["proxy"]["workloadObservation"]["database"]["connectionSecret"] = "iori-workload-fence-reader-connection"
-        self.render(wrong_db, release="iori", expected="requires the installation workload readback connection Secret")
+        wrong_db["proxy"]["workloadObservation"]["database"] = {"connectionSecret": "iori-workload-fence-reader-connection"}
+        self.render(wrong_db, release="iori", expected="uses installed PostgreSQL certificates")
 
         reused = deepcopy(values)
         observer = reused["proxy"]["workloadObservation"]
@@ -110,8 +102,9 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         observer["configurationJSON"] = json.dumps(cfg)
         self.render(reused, release="iori", expected="requires distinct sampler and readback identities")
 
-        self.server.documents.pop(f"/api/v1/namespaces/{fixture.NAMESPACE}/secrets/{DSN}")
-        self.render(values, release="iori", expected="requires the installed immutable readback DSN")
+        connections = self.server.documents[f"/api/v1/namespaces/{fixture.NAMESPACE}/configmaps/{fixture.ADAPTER_CONNECTIONS}"]
+        del connections["data"]["readback.dsn"]
+        self.render(values, release="iori", expected=f"requires the installed immutable mTLS connection {fixture.ADAPTER_CONNECTIONS}/readback.dsn")
 
 
 def load_tests(loader, _tests, _pattern):

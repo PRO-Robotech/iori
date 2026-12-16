@@ -19,8 +19,9 @@ CHART_TREE = "71be0a69e66e70a7137723524aff909d823e88a6"
 
 
 RUNTIME_PATCH = HERE.parent / "kaname-runtime/patches/openbao-private-material.patch"
-RUNTIME_DIGEST = "8998eb2c5e9476a57d1f346bf5922a3e9602d67e8849c822e5a986677ad39ad9"
-MIGRATION = "internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"
+RUNTIME_DIGEST = "937af89dd05161c12f7b9b7bc020a604ce77e7531737312ff4bdc9746cad68f7"
+MIGRATIONS = ("internal/migrations/20261216120000_totp_seed_generations_in_bao.sql",
+              "internal/migrations/20261217120000_mail_code_references.sql")
 
 
 def merge(base, overlay):
@@ -102,10 +103,14 @@ def assemble(repository, output):
         versions = [int(match.group(1)) for name in migration_names.splitlines()
                     if (match := re.fullmatch(r"(\d+)_.*\.sql", name))]
         runtime = RUNTIME_PATCH.read_bytes()
-        version = int(Path(MIGRATION).name.split("_", 1)[0])
-        if (hashlib.sha256(runtime).hexdigest() != RUNTIME_DIGEST or
-                runtime.splitlines().count(f"+++ b/{MIGRATION}".encode("ascii")) != 1 or version <= max(versions)):
-            raise ValueError("Kaname runtime patch and expected TOTP migration disagree")
+        if hashlib.sha256(runtime).hexdigest() != RUNTIME_DIGEST:
+            raise ValueError("Kaname runtime patch digest mismatch")
+        version = max(versions)
+        for migration in MIGRATIONS:
+            current = int(Path(migration).name.split("_", 1)[0])
+            if runtime.splitlines().count(f"+++ b/{migration}".encode("ascii")) != 1 or current <= version:
+                raise ValueError("Kaname runtime patch and expected migrations disagree")
+            version = current
         patch_hashes.append(f"Kaname runtime patch SHA-256 {RUNTIME_DIGEST}\n")
         (documents / "migration-version").write_text(f"{version}\n")
         (installation / "PROVENANCE").write_text(

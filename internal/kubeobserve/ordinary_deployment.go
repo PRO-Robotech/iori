@@ -23,6 +23,7 @@ import (
 type OrdinaryDeploymentProof struct {
 	RenderedTemplate    json.RawMessage
 	VerifyPod           func(json.RawMessage) error
+	VerifyImageConfig   func(reference, digest string) bool
 	AllowUnprobedWorker bool
 }
 
@@ -197,7 +198,18 @@ func (r *RoutedDeploymentReader) readOrdinaryNodes(ctx context.Context, credenti
 // VerifyPod checks the probe declaration against the sealed plan. A worker
 // that omitted its probe uses the kubelet's regular Running and Ready
 // semantics. Both forms still require successful sealed init attempts.
-func ordinaryPodReady(raw json.RawMessage, pod Pod, app ContainerStatus, allowUnprobedWorker bool) bool {
+// The immutable manifest reference in imageID is mandatory on both CRI
+// variants. Only a sealed ordinary workload can corroborate a config digest
+// in the separate image field using its installation-pinned OCI descriptors.
+func matchesRuntimeImage(status ContainerStatus, reference string, proof *OrdinaryDeploymentProof) bool {
+	if reference == "" || strings.TrimPrefix(status.ImageID, "docker-pullable://") != reference {
+		return false
+	}
+	return status.Image == reference || (proof != nil && proof.VerifyImageConfig != nil &&
+		status.Image != "" && proof.VerifyImageConfig(reference, status.Image))
+}
+
+func ordinaryPodReady(raw json.RawMessage, pod Pod, app ContainerStatus, proof *OrdinaryDeploymentProof) bool {
 	var persisted struct {
 		Spec struct {
 			RestartPolicy  string
@@ -220,7 +232,7 @@ func ordinaryPodReady(raw json.RawMessage, pod Pod, app ContainerStatus, allowUn
 		return false
 	}
 	readiness := persisted.Spec.Containers[0].ReadinessProbe
-	if readiness == nil && !allowUnprobedWorker {
+	if readiness == nil && !proof.AllowUnprobedWorker {
 		return false
 	}
 	if readiness != nil {
@@ -231,16 +243,15 @@ func ordinaryPodReady(raw json.RawMessage, pod Pod, app ContainerStatus, allowUn
 	}
 	for _, init := range persisted.Spec.InitContainers {
 		index := slices.IndexFunc(pod.InitContainerStatuses, func(status ContainerStatus) bool { return status.Name == init.Name })
-		if index == -1 || !ordinaryInitSucceeded(init, pod.InitContainerStatuses[index], app) {
+		if index == -1 || !ordinaryInitSucceeded(init, pod.InitContainerStatuses[index], app, proof) {
 			return false
 		}
 	}
 	return true
 }
 
-func ordinaryInitSucceeded(init routedContainer, status, app ContainerStatus) bool {
-	if _, err := spec.ParseImage(init.Image); err != nil || status.Image != init.Image ||
-		strings.TrimPrefix(status.ImageID, "docker-pullable://") != init.Image ||
+func ordinaryInitSucceeded(init routedContainer, status, app ContainerStatus, proof *OrdinaryDeploymentProof) bool {
+	if _, err := spec.ParseImage(init.Image); err != nil || !matchesRuntimeImage(status, init.Image, proof) ||
 		status.State != ContainerTerminated || !validOrdinaryContainerID(status.ContainerID) || status.ContainerID == app.ContainerID {
 		return false
 	}

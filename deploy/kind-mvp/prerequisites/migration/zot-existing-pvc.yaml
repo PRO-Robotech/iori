@@ -1,5 +1,7 @@
-# Review with zot.yaml. The retained Service must target port 5000 by number.
+# Review with zot-workload-identity.yaml. The retained Service must target port 5000 by number.
 fullnameOverride: zot-pvc
+service:
+  clusterIP: null
 pvc:
   create: false
   name: zot-data

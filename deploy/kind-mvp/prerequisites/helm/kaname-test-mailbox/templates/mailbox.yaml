@@ -181,8 +181,10 @@ spec:
               - {key: tls.key, path: tls.key}
         - name: data
           emptyDir:
+            medium: Memory
             sizeLimit: 64Mi
         - name: tmp
           emptyDir:
+            medium: Memory
             sizeLimit: 8Mi
 {{- end }}

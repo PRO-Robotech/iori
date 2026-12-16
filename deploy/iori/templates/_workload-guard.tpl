@@ -113,17 +113,13 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- fail "proxy.workloadGuard requires the Kind Iori release, fence, projection proof and its own vaultWorkloadGuard WAL caller" -}}
 {{- end -}}
 {{- $bao := .Values.api.baoCertificates.enabled -}}
-{{- $dsn := "iori-vault-workload-guard-connection" -}}
-{{- $witnessDSN := "iori-workload-fence-reader-connection" -}}
-{{- $pgCA := "iori-postgres-ca" -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
 {{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
 {{- $roles := dig "spec" "managed" "roles" (list) ($cluster | default dict) -}}
 {{- $guardRole := false -}}
 {{- range $roles -}}
   {{- if and (eq .name "iori_vault_workload_guard") (deepEqual .inRoles (list "iori_vault_route_runtime"))
-              (or (and $bao .disablePassword .login (empty .passwordSecret))
-                  (and (not $bao) (eq (dig "passwordSecret" "name" "" .) "iori-vault-workload-guard-login"))) -}}
+              .disablePassword .login (empty .passwordSecret) -}}
     {{- $guardRole = true -}}
   {{- end -}}
 {{- end -}}
@@ -132,18 +128,6 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
     (has (dict "name" "iori-workload-fence-init" "key" "contract.sql") $dbRefs)
     (has (dict "name" "iori-workload-plan-init" "key" "contract.sql") $dbRefs)) -}}
   {{- fail "proxy.workloadGuard requires the CNPG workload fence and plan contracts and the dedicated attempt-ledger role" -}}
-{{- end -}}
-{{- if not $bao -}}
-{{- range $secretName := list $dsn $witnessDSN -}}
-  {{- $secret := lookup "v1" "Secret" $namespace $secretName -}}
-  {{- if not (and $secret $secret.immutable (not $secret.metadata.deletionTimestamp) (get ($secret.data | default dict) "dsn")) -}}
-    {{- fail (printf "proxy.workloadGuard requires the installed immutable DSN Secret %s" $secretName) -}}
-  {{- end -}}
-{{- end -}}
-{{- $ca := lookup "v1" "Secret" $namespace $pgCA -}}
-{{- if not (and $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
-  {{- fail "proxy.workloadGuard requires the installed PostgreSQL CA" -}}
-{{- end -}}
 {{- end -}}
 {{- $openbao := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $audience := printf "%s/workload" $openbao -}}
@@ -212,7 +196,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- $zot := include "iori.nativeZotRegistry" (dict "mount" $mount "namespace" $namespace) | fromJson -}}
 {{- $_ := set $cfg.nativeObservation "registry" $zot.config -}}
-{{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "attempt.dsn" "witness.dsn" "kube-token" "kube-ca.crt"
+{{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "postgres-client.crt" "postgres-client.key" "witness-postgres.crt" "witness-postgres.key" "attempt.dsn" "witness.dsn" "kube-token" "kube-ca.crt"
     "zot-ca.crt" "zot-password" "zot-registry-token" -}}
 {{- if not (kindIs "map" $files) -}}
   {{- fail "proxy.workloadGuard.materialFiles must map filenames to contents" -}}
@@ -262,10 +246,9 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
     "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
 {{- if not $bao -}}
-{{- $sources = list
-    (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "attempt.dsn"))))
-    (dict "secret" (dict "name" $witnessDSN "items" (list (dict "key" "dsn" "path" "witness.dsn"))))
-    (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- $attempt := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard" "mount" $mount) | fromJsonArray -}}
+{{- $witness := include "iori.adapterPostgresProjection" (dict "root" . "connection" "guard-witness" "mount" $mount "sharedCA" true) | fromJsonArray -}}
+{{- $sources = concat $attempt $witness -}}
 {{- end -}}
 {{- $sources = concat $sources $zot.projectedSources -}}
 {{- $api := include "iori.kubernetesAPI" .Values.proxy.fence.kubernetes | fromJson -}}

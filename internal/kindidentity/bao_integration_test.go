@@ -124,8 +124,8 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkOpenBaoFoundationRoleWriter(t, ctx, bao, init.Root)
-	t.Run("Kaname Agent TOTP", func(t *testing.T) {
-		checkOpenBaoKanameTOTP(t, ctx, bao, init.Root)
+	t.Run("Kaname private Agent", func(t *testing.T) {
+		checkOpenBaoKanameAgent(t, ctx, bao, init.Root)
 	})
 	anchors, err = bao.prepareKindPKI(ctx, init.Root)
 	if err != nil {
@@ -204,7 +204,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	}
 }
 
-func checkOpenBaoKanameTOTP(t *testing.T, ctx context.Context, bao baoClient, root string) {
+func checkOpenBaoKanameAgent(t *testing.T, ctx context.Context, bao baoClient, root string) {
 	t.Helper()
 	var token struct {
 		Auth struct {
@@ -234,6 +234,20 @@ func checkOpenBaoKanameTOTP(t *testing.T, ctx context.Context, bao baoClient, ro
 		marker    = `{"options":{"cas":0},"data":{}}`
 		destroyV1 = `{"versions":[1]}`
 	)
+	t.Run("mail code key", func(t *testing.T) {
+		const path = "data/prt-kaname/mail-codes/v1"
+		// The private Agent can read one version after the initializer wins
+		// CAS=0. It cannot create the initial record or change its lifetime.
+		call(t, http.MethodPost, path, seed, nil, http.StatusForbidden)
+		if err := bao.call(ctx, http.MethodPost, "platform-secrets/"+path, root, []byte(seed), nil); err != nil {
+			t.Fatal(err)
+		}
+		call(t, http.MethodGet, path+"?version=1", "", nil, 0)
+		call(t, http.MethodPost, path, `{"options":{"cas":1},"data":{"wrapped":"other"}}`, nil, http.StatusForbidden)
+		call(t, http.MethodGet, "data/prt-kaname/mail-codes/v2", "", nil, http.StatusForbidden)
+		call(t, http.MethodGet, "metadata/prt-kaname/mail-codes/v1", "", nil, http.StatusForbidden)
+		call(t, http.MethodPut, "destroy/prt-kaname/mail-codes/v1", destroyV1, nil, http.StatusForbidden)
+	})
 	for _, tc := range []struct {
 		name, generation, payload string
 	}{

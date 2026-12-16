@@ -109,6 +109,18 @@ class ZotWorkloadIdentity(unittest.TestCase):
             },
         })
 
+    def test_retired_profiles_and_values_are_rejected(self):
+        for namespace, values, refusal in (
+            ("prt-zot", "profile=zot", "/profile"),
+            ("prt-zot", "profile=zot-public,zotWorkloadIdentity=true", "zotWorkloadIdentity"),
+            ("prt-zot", "profile=zot-public,zotTLS.privateKey=unused", "zotTLS"),
+            ("prt-openbao", "profile=openbao,zotTLS.privateKey=unused", "zotTLS"),
+            ("prt-kyverno", "profile=kyverno,kyvernoWorkloadIdentity=false", "/kyvernoWorkloadIdentity"),
+            ("prt-zot", "profile=zot-public,kyvernoWorkloadIdentity=true", "/profile"),
+        ):
+            with self.subTest(values=values):
+                self.render("materials", CHART, "-n", namespace, "--set", values, refusal=refusal)
+
     def test_public_trust_render_and_source_requirements(self):
         trust = {
             "immutable": True,
@@ -144,8 +156,8 @@ class ZotWorkloadIdentity(unittest.TestCase):
                 fixture.write_text(json.dumps({"mockTrust": source}))
 
             args = ("zot-ca", chart, "-n", "prt-zot", "--set", "profile=zot-public", "-f", fixture)
-            kyverno = ("iori-kyverno-zot-materials", chart, "-n", "prt-kyverno", "--set",
-                       "profile=kyverno,kyvernoWorkloadIdentity=true", "-f", fixture)
+            kyverno_base = ("iori-kyverno-zot-materials", chart, "-f", fixture)
+            kyverno = (*kyverno_base, "-n", "prt-kyverno", "--set", "profile=kyverno,kyvernoWorkloadIdentity=true")
             supply(trust)
             resources = {doc["kind"]: doc for doc in self.render(*args)}
             self.assertEqual(set(resources), {"ClusterRoleBinding", "ConfigMap", "ServiceAccount"})
@@ -170,11 +182,12 @@ class ZotWorkloadIdentity(unittest.TestCase):
 
             admission, = self.render(*kyverno)
             self.assertEqual(admission["kind"], "ConfigMap")
-            self.assertEqual(admission["metadata"]["name"], "iori-zot-admission-ca")
+            self.assertEqual(admission["metadata"], {"name": "iori-zot-admission-ca", "namespace": "prt-kyverno"})
             self.assertTrue(admission["immutable"])
+            self.assertEqual(set(admission["data"]), {"ca.crt", "docker-config.json"})
             self.assertEqual(admission["data"]["ca.crt"], PUBLIC_CA)
-            self.assertEqual(json.loads(admission["data"]["docker-config.json"]),
-                             {"credHelpers": {REGISTRY: "iori-zot"}})
+            self.assertEqual(json.loads(admission["data"]["docker-config.json"]), {"credHelpers": {REGISTRY: "iori-zot"}})
+            self.assertEqual(self.render(*kyverno_base, "-n", "prt-kyverno", "--set", "profile=kyverno"), [admission])
 
             for override in ({}, {"immutable": False}, {"metadata": {"name": "foreign"}},
                              {"metadata": {"name": "bao-certificates-trust", "namespace": "prt-zot"}},
@@ -189,6 +202,8 @@ class ZotWorkloadIdentity(unittest.TestCase):
                     self.render(*kyverno, refusal="prt-zot/bao-certificates-trust")
             supply(trust)
             self.render("wrong", *args[1:], refusal="Install the zot-public profile as release zot-ca in prt-zot.")
+            self.render(*kyverno_base, "-n", "default", "--set", "profile=kyverno",
+                        refusal="Install the Kyverno materials in prt-kyverno.")
 
 
 if __name__ == "__main__":

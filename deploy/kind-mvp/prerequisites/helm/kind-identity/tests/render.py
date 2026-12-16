@@ -101,7 +101,7 @@ class KindIdentityRenderTest(unittest.TestCase):
             catalog = SOURCE / "deploy" / "kaname" / "iori.iam.yaml"
             installation = SOURCE / "deploy" / "kaname" / "iori-installation.iam.yaml"
         command = [
-            "helm", "template", "kaname", str(CHART.parent / "kaname-installation-0.1.14.tgz"),
+            "helm", "template", "kaname", str(CHART.parent / "kaname-installation-0.1.15.tgz"),
             "-n", NAMESPACE, "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
             "-f", str(PREREQUISITES / "kind-kaname.yaml"), "-f", str(CHART / "kaname-publication.yaml"),
             "--set-string", f"kaname.image=fixture.test/kaname@sha256:{kaname_fixture.DIGEST}",

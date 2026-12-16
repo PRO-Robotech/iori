@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -28,6 +28,7 @@ IMAGE = "fixture.test/iori-adapter@sha256:" + "a" * 64
 REVISION = "a" * 40
 UID = "10000000-1234-4234-8234-000000000000"
 KIND_RUNTIME_SECRET = "iori-kind-runtime"
+ADAPTER_CONNECTIONS = "iori-postgres-adapter-connections"
 OPENBAO_KEY_DIR = "/var/run/iori/openbao-keys"
 OPENBAO_CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 ZOT_CA_PATH = "/api/v1/namespaces/prt-zot/configmaps/zot-ca"
@@ -423,6 +424,7 @@ class ProxyRenderTests(unittest.TestCase):
         if meta.get("namespace"):
             prefix += f"/namespaces/{meta['namespace']}"
         if release:
+            meta.setdefault("labels", {})["app.kubernetes.io/managed-by"] = "Helm"
             meta.setdefault("annotations", {}).update({
                 "meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": meta.get("namespace", NAMESPACE),
             })
@@ -449,8 +451,6 @@ class ProxyRenderTests(unittest.TestCase):
             self.add_installed_resource(kind, document, "iori-wal-record")
 
         db_values = yaml.safe_load((CHART.parent / "kind-mvp/prerequisites/iori-postgres.yaml").read_text())
-        # These fixtures exercise previously installed password-based clusters.
-        db_values["postgresql"].update(certificateAuthentication=False, bootstrapCredentials=True)
         db_values["walAdmission"].update(wal)
         for key, file in (("walObservationSQL", "wal-observation-functions.sql"), ("walGenesisSQL", "wal-genesis.sql")):
             db_values["postgresql"][key] = (CHART.parent / "postgresql" / file).read_text()
@@ -471,27 +471,16 @@ class ProxyRenderTests(unittest.TestCase):
         bootstrap = self.render(db_values, release="iori-postgres")
         if workload_contracts:
             self.assert_workload_contracts(bootstrap, db_values)
-        connections = []
-        if vault:
-            connections.extend(("iori-vault-projection-proof-connection", "iori-vault-projection-reconcile-connection",
-                                "iori-vault-route-connection"))
-        if workload_contracts:
-            connections.extend(("iori-workload-fence-reader-connection", "iori-workload-readback-connection"))
+        self.assertFalse([name for kind, name in bootstrap if kind == "Secret"])
+        for name in (ADAPTER_CONNECTIONS, "iori-wal-postgres-connections"):
+            self.add_installed_resource("ConfigMap", bootstrap["ConfigMap", name], "iori-postgres")
         if workload_guard:
-            connections.append("iori-vault-workload-guard-connection")
-            login = bootstrap["Secret", "iori-vault-workload-guard-login"]
-            self.assertEqual(login["stringData"]["username"], "iori_vault_workload_guard")
-            self.assertNotEqual(login["stringData"]["password"],
-                                bootstrap["Secret", "iori-vault-route-login"]["stringData"]["password"])
-        for name in connections:
-            secret = bootstrap["Secret", name]
-            secret["data"] = {key: b64encode(value.encode()).decode() for key, value in secret.pop("stringData").items()}
-            self.add_installed_resource("Secret", secret, "iori-postgres")
-        if connections:
-            self.add_installed_resource("Secret", {"apiVersion": "v1", "kind": "Secret",
-                "metadata": {"name": "iori-postgres-ca", "namespace": NAMESPACE},
-                "data": {"ca.crt": b64encode(b"fixture-postgres-ca").decode()},
-            }, None)
+            roles = {role["name"]: role for role in bootstrap["Cluster", "iori-postgres"]["spec"]["managed"]["roles"]}
+            self.assertEqual(roles["iori_vault_workload_guard"], {
+                "name": "iori_vault_workload_guard", "login": True, "inherit": True, "disablePassword": True,
+                "superuser": False, "createdb": False, "createrole": False, "replication": False, "bypassrls": False,
+                "inRoles": ["iori_vault_route_runtime"],
+            })
         intake = bootstrap["ConfigMap", "iori-wal-genesis-intake"]
         bound = json.loads(intake["data"]["intake.json"])
         self.assertEqual(bound["ownerWorkload"], "iori-proxy")
@@ -547,12 +536,17 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(init["owner"], "iori_migrate")
         managed = {role["name"]: role for role in spec["managed"]["roles"]}
         self.assertEqual(managed["iori_api"]["inRoles"], ["iori_runtime"])
-        self.assertEqual(spec["postgresql"]["pg_hba"][:3], [
-            "hostnossl all all all reject",
-            "hostssl iori iori_workload_fence,iori_workload_plan,iori_workload_readback,iori_workload_fence_reader all scram-sha-256",
-            "host all iori_workload_fence,iori_workload_plan,iori_workload_readback,iori_workload_fence_reader all reject",
-        ])
-        passwords = set()
+        cleartext, certificate, fallback, replication = spec["postgresql"]["pg_hba"]
+        self.assertEqual(cleartext, "hostnossl all all all reject")
+        kind, database, members, address, method = certificate.split()
+        self.assertEqual((kind, database, address, method), ("hostssl", "iori", "all", "cert"))
+        self.assertEqual(set(members.split(",")), {"iori_migrate", *managed,
+            "iori_db_order_installer", "iori_db_order_reader", "iori_db_order_lease", "iori_db_order_lease_manager"})
+        self.assertEqual(fallback, "host all all all reject")
+        self.assertEqual(replication, "host replication all all reject")
+        for role in managed.values():
+            self.assertTrue(role["disablePassword"])
+            self.assertNotIn("passwordSecret", role)
         for name, value in (("fence", "workloadFenceSQL"), ("plan", "workloadPlansSQL"),
                             ("readback", "workloadReadbackSQL")):
             with self.subTest(contract=name):
@@ -565,7 +559,7 @@ class ProxyRenderTests(unittest.TestCase):
                 self.assertIn(f"GRANT CONNECT ON DATABASE iori TO {role}_runtime", sql)
                 self.assertEqual(managed[role], {"name": role, "login": True, "inherit": True,
                     "superuser": False, "createdb": False, "createrole": False, "replication": False, "bypassrls": False,
-                    "inRoles": [f"{role}_runtime"], "passwordSecret": {"name": f"{prefix}-login"}})
+                    "inRoles": [f"{role}_runtime"], "disablePassword": True})
                 ref = {"name": f"{prefix}-init", "key": "contract.sql"}
                 self.assertIn(ref, init["postInitApplicationSQLRefs"]["configMapRefs"])
                 contract = docs["ConfigMap", ref["name"]]
@@ -584,36 +578,32 @@ class ProxyRenderTests(unittest.TestCase):
                     body, "RESET ROLE;", f"REVOKE CREATE ON DATABASE iori FROM {role}_owner;",
                     f"GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO {role}_runtime;", *reader_grants, "COMMIT;",
                 ]))
-                login = docs["Secret", f"{prefix}-login"]
-                connection = docs["Secret", f"{prefix}-connection"]
-                self.assertTrue(login["immutable"] and connection["immutable"])
-                self.assertEqual(login["type"], "kubernetes.io/basic-auth")
-                self.assertEqual(login["stringData"]["username"], role)
-                password = login["stringData"]["password"]
-                self.assertEqual(len(password), 48)
-                self.assertNotIn(password, passwords)
-                passwords.add(password)
-                self.assertEqual(connection["stringData"], {
-                    "dsn": f"postgresql://{role}:{password}@iori-postgres-rw.{NAMESPACE}.svc:5432/iori?sslmode=verify-full",
-                })
         reader = "iori_workload_fence_reader"
         attributes = "LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS"
         self.assertIn(f"CREATE ROLE {reader} {attributes}", init["postInitApplicationSQL"])
         self.assertIn(f"GRANT CONNECT ON DATABASE iori TO {reader}", init["postInitApplicationSQL"])
         self.assertEqual(managed[reader], {"name": reader, "login": True, "inherit": False,
             "superuser": False, "createdb": False, "createrole": False, "replication": False, "bypassrls": False,
-            "passwordSecret": {"name": "iori-workload-fence-reader-login"}})
-        login = docs["Secret", "iori-workload-fence-reader-login"]
-        connection = docs["Secret", "iori-workload-fence-reader-connection"]
-        self.assertTrue(login["immutable"] and connection["immutable"])
-        self.assertEqual(login["type"], "kubernetes.io/basic-auth")
-        self.assertEqual(login["stringData"]["username"], reader)
-        password = login["stringData"]["password"]
-        self.assertEqual(len(password), 48)
-        self.assertNotIn(password, passwords)
-        self.assertEqual(connection["stringData"], {
-            "dsn": f"postgresql://{reader}:{password}@iori-postgres-rw.{NAMESPACE}.svc:5432/iori?sslmode=verify-full",
-        })
+            "disablePassword": True})
+
+    def assert_postgres_projection(self, sources, connection, user, path, mount, leaf="postgres-client", ca=True):
+        key = f"{connection}.dsn"
+        expected = [
+            {"configMap": {"name": ADAPTER_CONNECTIONS, "items": [{"key": key, "path": path}]}},
+            {"secret": {"name": f"tls-{user.replace('_', '-').replace('iori-', 'iori-postgres-', 1)}", "items": [
+                {"key": "tls.crt", "path": f"{leaf}.crt"}, {"key": "tls.key", "path": f"{leaf}.key"},
+            ]}},
+        ]
+        if ca:
+            expected.append({"secret": {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]}})
+        self.assertEqual(sources, expected)
+        config = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/{ADAPTER_CONNECTIONS}"]
+        self.assertTrue(config["immutable"])
+        dsn = urlsplit(config["data"][key])
+        self.assertEqual((dsn.username, dsn.password, dsn.hostname, dsn.port, dsn.path),
+                         (user, None, "iori-postgres-rw.prt-iori.svc", 5432, "/iori"))
+        self.assertEqual(parse_qs(dsn.query), {"sslmode": ["verify-full"], "sslcert": [f"{mount}/{leaf}.crt"],
+                                               "sslkey": [f"{mount}/{leaf}.key"]})
 
     def test_bootstrap_workload_contracts_with_distinct_runtime_roles(self):
         self.install_wal_fixture(workload_contracts=True)
@@ -851,8 +841,9 @@ class ProxyRenderTests(unittest.TestCase):
         volumes = {item["name"]: item for item in pod["volumes"]}
         init_sources = volumes["genesis-material"]["projected"]["sources"]
         reader_sources = volumes["postgres-wal"]["projected"]["sources"]
-        self.assertIn("iori-db-wal-genesis-connection", [item["secret"]["name"] for item in init_sources if "secret" in item])
-        self.assertNotIn("iori-db-wal-genesis-connection", [item["secret"]["name"] for item in reader_sources if "secret" in item])
+        consumer = "tls-iori-postgres-wal-genesis-consumer"
+        self.assertIn(consumer, [item["secret"]["name"] for item in init_sources if "secret" in item])
+        self.assertNotIn(consumer, [item["secret"]["name"] for item in reader_sources if "secret" in item])
         for sources in (init_sources, reader_sources):
             self.assertEqual([source["serviceAccountToken"] for source in sources if "serviceAccountToken" in source],
                              [{"expirationSeconds": 600, "path": "token"}])
@@ -919,9 +910,8 @@ class ProxyRenderTests(unittest.TestCase):
         service = docs["Service", name]["spec"]
         self.assertEqual(service["type"], "ClusterIP")
         self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "workload-fence", "protocol": "TCP"}])
-        material, dsn, ca, token, kube_ca = volumes["kubernetes"]["projected"]["sources"]
-        self.assertEqual(dsn["secret"], {"name": "iori-workload-fence-reader-connection", "items": [{"key": "dsn", "path": "fence.dsn"}]})
-        self.assertEqual(ca["secret"], {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]})
+        material, *database, token, kube_ca = volumes["kubernetes"]["projected"]["sources"]
+        self.assert_postgres_projection(database, "fence", "iori_workload_fence_reader", "fence.dsn", mount)
         self.assertEqual(token["serviceAccountToken"], {"expirationSeconds": 600, "path": "kube-token"})
         self.assertEqual(kube_ca["configMap"]["name"], "kube-root-ca.crt")
         material = docs["Secret", material["secret"]["name"]]
@@ -982,6 +972,15 @@ class ProxyRenderTests(unittest.TestCase):
         bad = deepcopy(values)
         bad["walOwner"]["allowedCallers"].clear()
         self.render(bad, expected="dedicated pinned WAL caller workloadFenceReadback")
+        connections = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/{ADAPTER_CONNECTIONS}"]
+        dsn = connections["data"]["fence.dsn"]
+        connections["data"]["fence.dsn"] = dsn.replace("iori_workload_fence_reader", "iori_workload_fence")
+        self.render(values, expected=f"requires the installed immutable mTLS connection {ADAPTER_CONNECTIONS}/fence.dsn")
+        connections["data"]["fence.dsn"] = dsn
+        cluster = self.server.documents[f"/apis/postgresql.cnpg.io/v1/namespaces/{NAMESPACE}/clusters/iori-postgres"]
+        reader = next(role for role in cluster["spec"]["managed"]["roles"] if role["name"] == "iori_workload_fence_reader")
+        reader["inRoles"] = ["iori_workload_fence_runtime"]
+        self.render(values, expected="expected the installed certificate-only CNPG role and grants for iori_workload_fence_reader")
 
     def enable_workload_guard(self, values):
         self.enable_fence_profile(values)
@@ -1078,10 +1077,11 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(proxy["serviceAccountName"], "iori-proxy")
         self.assertFalse(proxy["automountServiceAccountToken"])
         guard = next(volume["projected"]["sources"] for volume in proxy["volumes"] if volume["name"] == "openbao-workload")
-        secret, attempt, readback, postgres_ca, zot_token, token, kube_ca = guard
-        self.assertEqual(attempt["secret"]["name"], "iori-vault-workload-guard-connection")
-        self.assertEqual(readback["secret"]["name"], "iori-workload-fence-reader-connection")
-        self.assertEqual(postgres_ca["secret"]["name"], "iori-postgres-ca")
+        secret, *database, zot_token, token, kube_ca = guard
+        mount = "/var/run/iori/vault-workload-route"
+        self.assert_postgres_projection(database[:3], "guard", "iori_vault_workload_guard", "attempt.dsn", mount)
+        self.assert_postgres_projection(database[3:], "guard-witness", "iori_workload_fence_reader", "witness.dsn",
+                                        mount, leaf="witness-postgres", ca=False)
         self.assertEqual(zot_token, ZOT_TOKEN)
         self.assertEqual(token, {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}})
         self.assertEqual(kube_ca["configMap"]["name"], "kube-root-ca.crt")
@@ -1454,8 +1454,8 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(mounts["vault-projection-proof"]["mountPath"], "/run/iori/vault-projection-proof")
         self.assertTrue(mounts["vault-projection-proof"]["readOnly"])
         sources = volumes["vault-projection-proof"]["projected"]["sources"]
-        self.assertTrue(all(list(item) == ["secret"] for item in sources))
-        self.assertEqual([item["secret"]["name"] for item in sources[1:]], [proof + "-connection", "iori-postgres-ca"])
+        self.assert_postgres_projection(sources[1:], "projection-proof", "iori_vault_projection_proof", "projection.dsn",
+                                        "/run/iori/vault-projection-proof")
         material = docs["Secret", sources[0]["secret"]["name"]]
         self.assertTrue(material["immutable"])
         self.assertEqual(b64decode(material["data"]["tls.key"]), b"fixture-proof-key")
@@ -1495,7 +1495,8 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn("verifier-identity", [item["name"] for item in acl["containers"][0]["volumeMounts"]])
         acl_material = next(item for item in acl["volumes"] if item["name"] == "material")["projected"]["sources"]
         self.assertTrue(acl_material[0]["secret"]["name"].startswith(f"{reconciler}-material-"))
-        self.assertEqual(acl_material[1]["secret"]["name"], f"{reconciler}-connection")
+        self.assert_postgres_projection(acl_material[1:], "projection-reconcile", "iori_vault_projection_reconcile",
+                                        "projection.dsn", "/run/iori/vault-projection-reconcile")
         acl_secret = docs["Secret", acl_material[0]["secret"]["name"]]
         acl_config = json.loads(b64decode(acl_secret["data"]["config.json"]))
         self.assertEqual(acl_config["vault"]["openBao"], jwt_profile)
@@ -1605,17 +1606,14 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn({"name": "openbao-user", "mountPath": "/var/run/iori/vault-route", "readOnly": True}, container["volumeMounts"])
         volume = next(volume for volume in proxy["volumes"] if volume["name"] == "openbao-user")
         sources = volume["projected"]["sources"]
-        self.assertFalse(any(source["secret"].get("optional", False) for source in sources[:3]))
-        self.assertEqual([source["secret"] for source in sources[1:3]], [
-            {"name": "iori-vault-route-connection", "items": [{"key": "dsn", "path": "route.dsn"}]},
-            {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]},
-        ])
+        self.assertFalse(any(source.get("secret", {}).get("optional", False) for source in sources[:4]))
+        self.assert_postgres_projection(sources[1:4], "route", "iori_vault_route", "route.dsn", "/var/run/iori/vault-route")
         agent_volume = next(v for v in proxy["volumes"] if v["name"] == "openbao-agent")
-        self.assertEqual(sources[3], {"configMap": {"name": agent_volume["configMap"]["name"],
+        self.assertEqual(sources[4], {"configMap": {"name": agent_volume["configMap"]["name"],
                                                    "items": [{"key": "ca.crt", "path": "openbao-ca.crt"}]}})
         self.assertNotIn(("Secret", "iori-vault-request-key"), docs)
         self.assertNotIn(("Secret", KIND_RUNTIME_SECRET), docs)
-        for projected, mode in zip(sources[4:], ("primary", "vault"), strict=True):
+        for projected, mode in zip(sources[5:], ("primary", "vault"), strict=True):
             source = projected["secret"]
             self.assertEqual(source, {"name": f"fixture-{mode}-oauth", "optional": True,
                                       "items": [{"key": "client-id", "path": f"{mode}-client-id"}]})
@@ -2046,7 +2044,8 @@ class ProxyRenderTests(unittest.TestCase):
         (chart / "values.yaml").write_bytes((CHART / "values.yaml").read_bytes())
         for name in ("vault-projection.yaml", "_vault-projection.tpl", "_vault-projection-readback.tpl",
                      "vault-route.yaml", "_vault-route.tpl", "_private-adapter.tpl", "_portal-api.tpl",
-                     "wal/_database-clients.tpl", "wal/_genesis.tpl"):
+                     "wal/_database-clients.tpl", "wal/_genesis.tpl", "_api-postgres.tpl", "_bao-proxy.tpl",
+                     "postgresql.yaml", "wal-owner.yaml"):
             (chart / "templates" / Path(name).name).write_bytes((CHART / "templates" / name).read_bytes())
         self.render(values, release="iori-api", chart=chart,
                     expected="vaultRoute requires the main prt-iori/iori Kind release with the iori-proxy OpenBao reader")

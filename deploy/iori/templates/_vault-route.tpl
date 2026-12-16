@@ -37,14 +37,8 @@ true
 {{- $intake := dict "name" "iori-vault-route-ledger-init" "key" "attempts.sql" -}}
 {{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
 {{- $bao := .Values.api.baoCertificates.enabled -}}
-{{- if $bao -}}
-  {{- if not (has $intake $dbRefs) -}}{{- fail "vaultRoute requires the installed CNPG attempt ledger" -}}{{- end -}}
-{{- else -}}
-{{- $connection := lookup "v1" "Secret" $namespace "iori-vault-route-connection" -}}
-{{- if not (and (has $intake $dbRefs) $connection $connection.immutable (get ($connection.data | default dict) "dsn")
-                (not $connection.metadata.deletionTimestamp)) -}}
-{{- fail "vaultRoute requires the CNPG attempt ledger and its dedicated immutable DSN" -}}
-{{- end -}}
+{{- if not (has $intake $dbRefs) -}}
+  {{- fail "vaultRoute requires the installed CNPG attempt ledger" -}}
 {{- end -}}
 {{- $configText := required "vaultRoute.configurationJSON is required" $route.configurationJSON -}}
 {{- $config := mustFromJson $configText -}}
@@ -86,7 +80,7 @@ true
 {{- end -}}
 {{- $files := deepCopy ($route.materialFiles | default dict) -}}
 {{- range $key, $contents := $files -}}
-  {{- if or (has $key (list "config.json" "body.key" "openbao-ca.crt" "postgres-ca.crt" "route.dsn"))
+  {{- if or (has $key (list "config.json" "body.key" "openbao-ca.crt" "postgres-ca.crt" "postgres-client.crt" "postgres-client.key" "route.dsn"))
             (and $cliLogin (has $key (list "primary-client-id" "vault-client-id" "oauth-client-secret")))
             (not (regexMatch `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` $key)) (not (kindIs "string" $contents)) (empty $contents) -}}
   {{- fail "vaultRoute.materialFiles must provide named text materials distinct from its projected files" -}}
@@ -127,9 +121,8 @@ true
        "authorities" (dict "client-ca.crt" "route-client" "backend-servers-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray) -}}
   {{- $sources = append $sources (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
 {{- else -}}
-{{- $sources = list (dict "secret" (dict "name" "iori-vault-route-connection" "items" (list (dict "key" "dsn" "path" "route.dsn"))))
-    (dict "secret" (dict "name" (printf "%s-ca" .Values.postgresql.name) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt"))))
-    (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
+{{- $sources = include "iori.adapterPostgresProjection" (dict "root" . "connection" "route" "mount" $mount) | fromJsonArray -}}
+{{- $sources = append $sources (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
 {{- end -}}
 {{- if $cliLogin -}}
   {{- range $mode := list "primary" "vault" -}}

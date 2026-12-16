@@ -53,7 +53,7 @@
 {{- end -}}
 {{- $profiles := dict "postgres" ($postgres.enabled | default false) "modes" $modes "openBao" $openBao -}}
 {{- $resources := concat (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret
-                             "iori-vault-route-connection") $api.controllerEnrollmentSecrets -}}
+                             "tls-iori-postgres-vault-route") $api.controllerEnrollmentSecrets -}}
 {{- $owned := list "iori-api-oauth-enrollment" -}}
 {{- $ownedKinds := list "Secret" "ServiceAccount" "Role" "RoleBinding" -}}
 {{- if $openBao -}}

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -44,6 +45,13 @@ type assignmentControllerInstallationWorkload struct {
 type assignmentInstallationStatus struct {
 	Observer ReadOwner `json:"observer"`
 	Readback ReadOwner `json:"readback"`
+}
+
+func (s assignmentInstallationStatus) loadTransports(readbackBudget time.Duration,
+	origins, identities map[string]bool,
+) (ownerhttp.Config, ownerhttp.Config, error) {
+	return loadOrdinaryStatusTransports(s.Observer, s.Readback,
+		installationOrdinarySampleClientTimeout, readbackBudget, origins, identities)
 }
 
 type loadedAssignmentInstallationWorkload struct {
@@ -118,7 +126,7 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 	var statusObserver ownerhttp.Config
 	var statusReadback *effectreadback.WorkloadSnapshotClient
 	if status := profile.OrdinaryStatus; status != nil {
-		observer, readback, err := loadOrdinaryStatusTransports(status.Observer, status.Readback, cfg.Timeout.Value(), origins, identities)
+		observer, readback, err := status.loadTransports(cfg.Timeout.Value(), origins, identities)
 		if err != nil {
 			return nil, err
 		}

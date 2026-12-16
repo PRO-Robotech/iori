@@ -269,7 +269,6 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (get $allowed $role))) -}}
 {{- end -}}
 {{- $files := $fence.materialFiles | default dict -}}
-{{- $pgCA := "iori-postgres-ca" -}}
 {{- $mount := "/var/run/iori/workload-fence-readback" -}}
 {{- $sources := list -}}
 {{- $materialKind := "Secret" -}}
@@ -295,15 +294,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- if eq (index $files "tls.key" | trim) (index $files "wal-client.key" | trim) -}}
     {{- fail "proxy.fence requires distinct listener and WAL client keys" -}}
   {{- end -}}
-  {{- $dsn := "iori-workload-fence-reader-connection" -}}
-  {{- $connection := lookup "v1" "Secret" $namespace $dsn -}}
-  {{- $ca := lookup "v1" "Secret" $namespace $pgCA -}}
-  {{- if not (and $connection $connection.immutable (not $connection.metadata.deletionTimestamp) (get ($connection.data | default dict) "dsn")
-                 $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
-    {{- fail "proxy.fence requires the installed read-only fence connection Secret and iori-postgres CA" -}}
-  {{- end -}}
-  {{- $sources = list (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "fence.dsn"))))
-                     (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+  {{- $sources = include "iori.adapterPostgresProjection" (dict "root" . "connection" "fence" "mount" $mount) | fromJsonArray -}}
 {{- end -}}
 {{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
 {{- $listen := dict "certificateFile" (printf "%s/tls.crt" $mount) "keyFile" (printf "%s/tls.key" $mount)

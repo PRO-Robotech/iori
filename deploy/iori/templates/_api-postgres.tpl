@@ -6,40 +6,28 @@
   {{- if not $cluster -}}
     {{- fail "install the Kind PostgreSQL Cluster before enabling the Iori API" -}}
   {{- end -}}
-  {{- $init := dig "spec" "bootstrap" "initdb" (dict) $cluster -}}
-  {{- $ownerSecret := dig "secret" "name" "" $init -}}
-  {{- $trust := dig "spec" "certificates" (dict) $cluster -}}
-  {{- if eq (include "iori.cnpgCertificateAuthentication" $cluster) "true" -}}
-    {{- if not (and (eq $namespace "prt-iori") (eq $name "iori-postgres")
-                    (eq $cluster.metadata.namespace $namespace) (eq $cluster.metadata.name $name)
-                    (not $cluster.metadata.deletionTimestamp) (eq $init.database "iori") (eq $init.owner "iori_migrate")
-                    (eq $trust.clientCASecret "iori-postgres-ca") (eq $trust.serverCASecret "iori-postgres-ca")
-                    (eq $trust.serverTLSSecret "tls-iori-postgres-server")
-                    (eq $trust.replicationTLSSecret "tls-iori-postgres-replication")) -}}
-      {{- fail "the Iori API requires the exact Kind PostgreSQL certificate profile" -}}
-    {{- end -}}
-    {{- $role := dict -}}
-    {{- range (dig "spec" "managed" "roles" (list) $cluster) -}}
-      {{- if eq .name "iori_api" -}}
-        {{- $role = . -}}
-      {{- end -}}
-    {{- end -}}
-    {{- if not (and $role.login $role.disablePassword (not $role.passwordSecret) (deepEqual $role.inRoles (list "iori_runtime"))) -}}
-      {{- fail "the Kind PostgreSQL profile must authenticate iori_api by certificate and grant iori_runtime" -}}
-    {{- end -}}
-    {{- range list "runtime.dsn" "pg-ca.crt" "postgres-client.crt" "postgres-client.key" -}}
-      {{- if or (hasKey $.Values.api.materialFiles .) (hasKey $.Values.api.materialBinaryFiles .) -}}
-        {{- fail (printf "API materials must omit %q when Kind PostgreSQL certificates are projected" .) -}}
-      {{- end -}}
-    {{- end -}}
-    {{- if has .Values.api.materialSecret (list "tls-iori-postgres-api" "tls-iori-postgres-migrate" "iori-postgres-ca") -}}
-      {{- fail "api.materialSecret must be separate from the Kind PostgreSQL certificate materials" -}}
-    {{- end -}}
-    true
-  {{- else if or (ne $ownerSecret "iori-db-migrate-login") (eq $trust.serverTLSSecret "tls-iori-postgres-server")
-                  (eq $trust.replicationTLSSecret "tls-iori-postgres-replication") -}}
-    {{- fail "the Iori API cannot determine authentication for the installed Kind PostgreSQL Cluster" -}}
+  {{- if ne (include "iori.cnpgCertificateAuthentication" $cluster) "true" -}}
+    {{- fail "the Iori API cannot determine certificate authentication for the installed Kind PostgreSQL Cluster" -}}
   {{- end -}}
+  {{- include "iori.requireKindPostgresCertificateProfile" (dict "namespace" $namespace "name" $name "cluster" $cluster) -}}
+  {{- $role := dict -}}
+  {{- range (dig "spec" "managed" "roles" (list) $cluster) -}}
+    {{- if eq .name "iori_api" -}}
+      {{- $role = . -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (and $role.login $role.disablePassword (not $role.passwordSecret) (deepEqual $role.inRoles (list "iori_runtime"))) -}}
+    {{- fail "the Kind PostgreSQL profile must authenticate iori_api by certificate and grant iori_runtime" -}}
+  {{- end -}}
+  {{- range list "runtime.dsn" "pg-ca.crt" "postgres-client.crt" "postgres-client.key" -}}
+    {{- if or (hasKey $.Values.api.materialFiles .) (hasKey $.Values.api.materialBinaryFiles .) -}}
+      {{- fail (printf "API materials must omit %q when Kind PostgreSQL certificates are projected" .) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if has .Values.api.materialSecret (list "tls-iori-postgres-api" "tls-iori-postgres-migrate" "iori-postgres-ca") -}}
+    {{- fail "api.materialSecret must be separate from the Kind PostgreSQL certificate materials" -}}
+  {{- end -}}
+  true
 {{- end -}}
 {{- end -}}
 
@@ -81,10 +69,13 @@ data:
 {{- $roles := dict "vault-route" "iori_vault_route_runtime" "vault-workload-guard" "iori_vault_route_runtime"
                    "vault-projection-proof" "iori_vault_projection_reader" "vault-projection-reconcile" "iori_vault_projection_runtime"
                    "workload-fence-reader" "" "workload-readback" "iori_workload_readback_runtime" -}}
-{{- if not (and (hasKey $roles .role) (include "iori.apiPostgresCertificateAuthentication" $root)) -}}
+{{- if not (hasKey $roles .role) -}}
   {{- fail "the OpenBao adapter requires a known CNPG mTLS role" -}}
 {{- end -}}
-{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" "prt-iori" "iori-postgres" -}}
+{{- $namespace := $root.Release.Namespace -}}
+{{- $name := $root.Values.postgresql.name -}}
+{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $name -}}
+{{- include "iori.requireKindPostgresCertificateProfile" (dict "namespace" $namespace "name" $name "cluster" $cluster) -}}
 {{- $user := printf "iori_%s" (.role | replace "-" "_") -}}
 {{- $grant := get $roles .role -}}
 {{- $member := dict -}}
@@ -93,14 +84,76 @@ data:
 {{- end -}}
 {{- if not (and $member.login $member.disablePassword (empty $member.passwordSecret)
                 (not (or $member.superuser $member.createrole $member.createdb $member.replication $member.bypassrls))
-                (or (and $grant (deepEqual $member.inRoles (list $grant))) (and (not $grant) (empty $member.inRoles) (not $member.inherit)))) -}}
+                (or (and $grant $member.inherit (deepEqual $member.inRoles (list $grant)))
+                    (and (not $grant) (empty $member.inRoles) (not $member.inherit)))) -}}
   {{- fail (printf "expected the installed certificate-only CNPG role and grants for %s" $user) -}}
 {{- end -}}
 {{- $leaf := .leaf | default "postgres-client" -}}
-{{- $dsn := printf "postgresql://%s@iori-postgres-rw.prt-iori.svc:5432/iori?sslmode=verify-full&sslcert=%s/%s.crt&sslkey=%s/%s.key" $user .mount $leaf .mount $leaf -}}
+{{- $dsn := include "iori.adapterPostgresDSN" . -}}
 {{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" (dict $leaf (printf "iori-postgres-%s" .role))) | fromJsonArray -}}
 {{- if not .sharedCA -}}
   {{- $sources = append $sources (dict "configMap" (dict "name" "bao-certificates-trust" "items" (list (dict "key" "iori-postgres.anchor.crt" "path" "postgres-ca.crt")))) -}}
 {{- end -}}
 {{- dict "dsn" $dsn "sources" $sources | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.adapterPostgresConnections" -}}
+{{- dict
+  "route" (dict "role" "vault-route" "mount" "/var/run/iori/vault-route" "path" "route.dsn")
+  "projection-proof" (dict "role" "vault-projection-proof" "mount" "/run/iori/vault-projection-proof" "path" "projection.dsn")
+  "projection-reconcile" (dict "role" "vault-projection-reconcile" "mount" "/run/iori/vault-projection-reconcile" "path" "projection.dsn")
+  "fence" (dict "role" "workload-fence-reader" "mount" "/var/run/iori/workload-fence-readback" "path" "fence.dsn")
+  "guard" (dict "role" "vault-workload-guard" "mount" "/var/run/iori/vault-workload-route" "path" "attempt.dsn")
+  "guard-witness" (dict "role" "workload-fence-reader" "mount" "/var/run/iori/vault-workload-route" "path" "witness.dsn" "leaf" "witness-postgres")
+  "readback" (dict "role" "workload-readback" "mount" "/var/run/iori/workload-observation" "path" "readback.dsn") | toJson -}}
+{{- end -}}
+
+{{- define "iori.adapterPostgresProjection" -}}
+{{- $profile := get (include "iori.adapterPostgresConnections" .root | fromJson) .connection -}}
+{{- $source := include "iori.baoAdapterDatabase" (merge (dict "root" .root "mount" .mount "sharedCA" true) $profile) | fromJson -}}
+{{- $name := "iori-postgres-adapter-connections" -}}
+{{- $key := printf "%s.dsn" .connection -}}
+{{- $namespace := .root.Release.Namespace -}}
+{{- $object := lookup "v1" "ConfigMap" $namespace $name | default dict -}}
+{{- $meta := $object.metadata | default dict -}}
+{{- if not (and (eq $object.apiVersion "v1") (eq $object.kind "ConfigMap") $object.immutable
+                (eq $meta.name $name) (eq $meta.namespace $namespace) (not $meta.deletionTimestamp)
+                (empty $meta.ownerReferences) (empty $object.binaryData)
+                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+                (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) "iori-postgres")
+                (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) $namespace)
+                (eq (get ($object.data | default dict) $key) $source.dsn)) -}}
+  {{- fail (printf "the adapter requires the installed immutable mTLS connection %s/%s" $name $key) -}}
+{{- end -}}
+{{- $sources := prepend $source.sources (dict "configMap" (dict "name" $name "items" (list (dict "key" $key "path" $profile.path)))) -}}
+{{- if not .sharedCA -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" "iori-postgres-ca"
+      "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- end -}}
+{{- $sources | toJson -}}
+{{- end -}}
+
+{{- define "iori.adapterPostgresDSN" -}}
+{{- $user := printf "iori_%s" (.role | replace "-" "_") -}}
+{{- $leaf := .leaf | default "postgres-client" -}}
+{{- include "iori.walCertificateDSN" (dict "role" $user "host" "iori-postgres-rw.prt-iori.svc" "identity" (printf "%s/%s" .mount $leaf)) -}}
+{{- end -}}
+
+{{- define "iori.requireKindPostgresCertificateProfile" -}}
+{{- $namespace := .namespace -}}
+{{- $name := .name -}}
+{{- $cluster := .cluster | default dict -}}
+{{- if ne (include "iori.cnpgCertificateAuthentication" $cluster) "true" -}}
+  {{- fail "the installed Cluster must be the certificate-only Kind PostgreSQL Cluster" -}}
+{{- end -}}
+{{- $init := dig "spec" "bootstrap" "initdb" (dict) $cluster -}}
+{{- $trust := dig "spec" "certificates" (dict) $cluster -}}
+{{- if not (and (eq $namespace "prt-iori") (eq $name "iori-postgres")
+                (eq $cluster.metadata.namespace $namespace) (eq $cluster.metadata.name $name)
+                (not $cluster.metadata.deletionTimestamp) (eq $init.database "iori") (eq $init.owner "iori_migrate")
+                (eq $trust.clientCASecret "iori-postgres-ca") (eq $trust.serverCASecret "iori-postgres-ca")
+                (eq $trust.serverTLSSecret "tls-iori-postgres-server")
+                (eq $trust.replicationTLSSecret "tls-iori-postgres-replication")) -}}
+  {{- fail "the installed Cluster must match the exact Kind PostgreSQL certificate profile" -}}
+{{- end -}}
 {{- end -}}

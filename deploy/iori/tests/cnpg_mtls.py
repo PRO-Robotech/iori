@@ -158,7 +158,13 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.render_database(expected="install the closed Kind WALAdmission before the genesis database")
         self.install_closed_wal_admission()
         self.render_database("--set", "postgresql.bootstrapCredentials=true",
-                             expected="incompatible with postgresql.bootstrapCredentials")
+                             expected="postgresql.bootstrapCredentials is unsupported")
+        self.render_database("--set", "postgresql.bootstrapCredentials=false",
+                             expected="postgresql.bootstrapCredentials is unsupported")
+        self.render_database("--set", "postgresql.runtimePasswordSecret=old-login",
+                             expected="postgresql.runtimePasswordSecret is unsupported")
+        self.render_database("--set", "postgresql.certificateAuthentication=false",
+                             expected="enabling postgresql requires postgresql.certificateAuthentication=true")
         self.render_database("--set-string", "postgresql.certificateAuthentication=true",
                              expected="postgresql.certificateAuthentication must be a boolean")
         self.render_database("--is-upgrade", "--set", "postgresql.vaultWorkloadGuardCredentials=false",

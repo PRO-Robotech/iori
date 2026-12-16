@@ -10,7 +10,6 @@ import (
 	"errors"
 	"maps"
 	"slices"
-	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -367,11 +366,10 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 				container.RunningSince.IsZero() || !visibleASCII(container.ContainerID, 512) {
 				return "", "", ErrPodProvenanceMismatch
 			}
-			if query.ManifestReference != "" && (container.Image != query.ManifestReference ||
-				strings.TrimPrefix(container.ImageID, "docker-pullable://") != query.ManifestReference) {
+			if query.ManifestReference != "" && !matchesRuntimeImage(container, query.ManifestReference, query.Ordinary) {
 				return "", "", ErrPodProvenanceMismatch
 			}
-			if query.Ordinary != nil && !ordinaryPodReady(raw, pod.Pod, container, query.Ordinary.AllowUnprobedWorker) {
+			if query.Ordinary != nil && !ordinaryPodReady(raw, pod.Pod, container, query.Ordinary) {
 				return "", "", ErrPodProvenanceMismatch
 			}
 			population.ready = append(population.ready, RoutedDeploymentPod{Pod: pod.Pod, Container: container, PodShapeDigest: podDigest})

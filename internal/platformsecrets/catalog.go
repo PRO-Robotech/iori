@@ -17,6 +17,7 @@ const (
 	IoriVaultRouteBody           Key = "iori-vault-route-body"
 	KanameJWKSEncryption         Key = "kaname-jwks-encryption"
 	KanameSecondFactorEncryption Key = "kaname-second-factor-encryption"
+	KanameMailCodes              Key = "kaname-mail-codes"
 	EnvoyOIDCHMAC                Key = "envoy-oidc-hmac"
 )
 
@@ -37,6 +38,8 @@ func (k Key) Path() (string, bool) {
 		return "prt-kaname/jwks-encryption/v1", true
 	case KanameSecondFactorEncryption:
 		return "prt-kaname/second-factor-encryption/v1", true
+	case KanameMailCodes:
+		return "prt-kaname/mail-codes/v1", true
 	case EnvoyOIDCHMAC:
 		return "prt-envoy/envoy-oidc/v1", true
 	default:

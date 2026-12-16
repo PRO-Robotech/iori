@@ -10,7 +10,6 @@ import unittest
 import yaml
 
 import proxy as fixture
-from api_postgres import CLUSTER_PATH
 from bao_materials import install_bao_adapter_materials
 
 
@@ -30,8 +29,8 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         })
         self.server.documents["/apis/batch/v1"] = fixture.discovery("batch/v1", [("jobs", "Job", True)])
 
-    def oauth_values(self):
-        values = self.install_vault_fixture()
+    def oauth_values(self, workload_contracts=False):
+        values = self.install_vault_fixture(workload_contracts=workload_contracts)
         self.enable_cli_login_fixture(values)
         material = values["api"]["materialFiles"]
         config = json.loads(material["config.json"])
@@ -65,12 +64,6 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         route["proof"]["key"] = {"publicKey": pins["api-route-proof.ed25519"]}
         route["projection"]["key"] = {"publicKey": pins["vault-projection-proof-signing.ed25519"]}
         values["vaultRoute"]["configurationJSON"] = json.dumps(route)
-        spec = self.server.documents[CLUSTER_PATH]["spec"]
-        spec["managed"]["roles"] = [role for role in spec["managed"]["roles"] if role["name"] != "iori_vault_route"]
-        spec["managed"]["roles"].append({
-            "name": "iori_vault_route", "login": True, "disablePassword": True, "inRoles": ["iori_vault_route_runtime"],
-        })
-
         deployment = self.server.documents["/apis/apps/v1/namespaces/prt-kaname/deployments/kaname"]
         deployment["metadata"]["uid"] = fixture.UID
         configmap = self.server.documents["/api/v1/namespaces/prt-kaname/configmaps/kaname-config"]

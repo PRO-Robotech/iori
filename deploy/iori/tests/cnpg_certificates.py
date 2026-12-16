@@ -3,49 +3,48 @@
 
 import unittest
 
+import cnpg_mtls
+
 import proxy as fixture
 from workload_observation import WorkloadObservationRenderTests as ObservationFixture
 
 
 CERTIFICATES = {
     "serverCASecret": "iori-postgres-ca",
-    "serverTLSSecret": "iori-postgres-server",
+    "serverTLSSecret": "tls-iori-postgres-server",
     "clientCASecret": "iori-postgres-ca",
-    "replicationTLSSecret": "iori-postgres-replication",
+    "replicationTLSSecret": "tls-iori-postgres-replication",
 }
 PUBLIC_KEYS = {
     "iori-postgres-ca": "ca.crt",
-    "iori-postgres-server": "tls.crt",
-    "iori-postgres-replication": "tls.crt",
+    "tls-iori-postgres-server": "tls.crt",
+    "tls-iori-postgres-replication": "tls.crt",
 }
 
 
-class CNPGCertificates(fixture.ProxyRenderTests):
+class CNPGCertificates(cnpg_mtls.CNPGMutualTLS):
     def test_kind_database_uses_all_four_external_tls_fields(self):
-        values = {"walAdmission": {"enabled": False}, "postgresql": {"instances": 2, "synchronous": {
-            "method": "any", "number": 1, "dataDurability": "required",
-        }}}
-        docs = self.render(values, release="iori-postgres", server=False)
+        self.install_closed_wal_admission()
+        pinned = [f"postgresql.certificates.{field}={name}" for field, name in CERTIFICATES.items()]
+        flags = [flag for field in pinned for flag in ("--set-string", field)]
+        docs = self.render_database(*flags, "--set", "postgresql.synchronous.method=any")
         spec = docs["Cluster", "iori-postgres"]["spec"]
         self.assertEqual(spec["certificates"], CERTIFICATES)
         self.assertEqual(spec["instances"], 2)
-        self.assertEqual(spec["postgresql"]["synchronous"], values["postgresql"]["synchronous"])
-        values["postgresql"]["certificates"] = {**CERTIFICATES, "replicationTLSSecret": "other-client"}
-        self.render(values, release="iori-postgres", server=False, expected="installed iori-postgres cert-manager Secrets")
+        self.assertEqual(spec["postgresql"]["synchronous"]["method"], "any")
+        for replacement in ("other-client", "tls-iori-postgres-server"):
+            with self.subTest(replacement=replacement):
+                self.render_database(*flags, "--set-string", f"postgresql.certificates.replicationTLSSecret={replacement}",
+                                     expected="installed iori-postgres cert-manager Secrets")
+        self.render_database("--set-string", "postgresql.certificates.serverCASecret=iori-postgres-ca",
+                             expected="installed iori-postgres cert-manager Secrets")
 
-    def test_other_database_can_pin_a_complete_set_of_tls_secrets(self):
-        values = {"walAdmission": {"enabled": False}, "postgresql": {"name": "other-database"}}
-        docs = self.render(values, release="iori-postgres", server=False)
-        self.assertNotIn("certificates", docs["Cluster", "other-database"]["spec"])
-        values["postgresql"]["certificates"] = {"serverCASecret": "postgres-ca.internal"}
-        self.render(values, release="iori-postgres", server=False, expected="requires serverCASecret")
-        custom = {**values["postgresql"]["certificates"], "serverTLSSecret": "postgres-server",
-                  "clientCASecret": "postgres-ca.internal", "replicationTLSSecret": "postgres-replica"}
-        values["postgresql"]["certificates"] = custom
-        docs = self.render(values, release="iori-postgres", server=False)
-        self.assertEqual(docs["Cluster", "other-database"]["spec"]["certificates"], custom)
-        values["postgresql"]["certificates"] = {**custom, "replicationTLSSecret": "postgres-server"}
-        self.render(values, release="iori-postgres", server=False, expected="separate PostgreSQL server and streaming_replica keypairs")
+    def test_database_rejects_unconfigured_authentication_or_other_cluster_name(self):
+        self.install_closed_wal_admission()
+        self.render_database("--set", "postgresql.name=other-database",
+                             expected="requires the iori-postgres Cluster and release in prt-iori")
+        self.render_database("--set", "postgresql.certificateAuthentication=false",
+                             expected="enabling postgresql requires postgresql.certificateAuthentication=true")
 
     def test_application_workloads_receive_only_public_postgres_keys(self):
         values = ObservationFixture.observation_values(self)

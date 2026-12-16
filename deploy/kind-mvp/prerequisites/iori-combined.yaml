@@ -24,12 +24,8 @@ api:
   enabled: true
   replicas: 2
   generateRuntimeKeys: true
-  migrationSecret: iori-db-migration-connection
-  migrationCASecret: iori-postgres-ca
   database:
     kindGenesis: true
-    connectionSecret: iori-db-runtime-connection
-    caSecret: iori-postgres-ca
   cliLogin:
     enabled: true
     postgres:

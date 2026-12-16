@@ -21,50 +21,41 @@
 `openbao-pki` содержит открытые цепочки. Выпуском рабочих сертификатов
 управляет [bao-certificates](../bao-certificates/README.md).
 HMAC Envoy поступает из KV v2 через [OpenBao Agent](../bao-agent-keys/README.md).
-Zot принимает токены Kubernetes. Релизы с паролями Zot и HMAC в
-Kubernetes Secret в этот профиль установки не входят.
+Zot принимает краткоживущие токены Kubernetes.
 
-## Исторические профили
+Перед `openbao-materials` установите cert-manager и `iori-kind-certificates`
+в `prt-openbao`. Чарт сверяет актуальный `Ready` у
+`Certificate/iori-kind-openbao`, назначение, издателя, имена сервиса и срок
+действия. Штатный чарт OpenBao монтирует выданный cert-manager
+`Secret/openbao-tls`. После снятия печати `postStart` публикует проверенный
+открытый CA в `ConfigMap/openbao-ca`. Политика допуска разрешает сервисному
+аккаунту `prt-openbao/openbao` создать только пустую запись
+`Secret/openbao-shamir`. Для этой политики требуется Kubernetes 1.30 или
+новее. При неопределённом результате `sys/init` обработчик сохраняет
+отметку о попытке, чтобы следующая реплика использовала исходную запись
+и не повторяла инициализацию.
 
-Ниже сохранены сведения о предыдущих конфигурациях для проверки их замены.
-Для воспроизведения текущего кандидата используйте только указанную выше
-инструкцию стенда.
+## Доверие Zot и Kyverno
 
-Установите cert-manager и релиз `iori-kind-certificates` в `prt-openbao` и `prt-zot`. Дождитесь актуального `Ready=True` у `Certificate/iori-kind-openbao` и `Certificate/iori-kind-zot`. Затем установите материалы перед штатным чартом соответствующего провайдера.
-
-```bash
-helm install openbao-materials ./helm/provider-materials -n prt-openbao --create-namespace --wait --set profile=openbao
-helm install zot-materials ./helm/provider-materials -n prt-zot --create-namespace --wait --set profile=zot
-```
-
-Cert-manager выпускает сертификаты в TLS Secrets `openbao-tls` и `zot-tls`. Штатные чарты монтируют выданные сертификаты и ключи напрямую. `provider-materials` сверяет `Certificate`, его `Issuer`, срок действия и имена сервиса. В профиле Zot чарт публикует `ca.crt` из выданного TLS Secret в `ConfigMap/zot-ca`. В профиле OpenBao чарт резервирует `ConfigMap/openbao-ca`, а обработчик `postStart` после снятия печати публикует туда проверенный открытый `ca.crt` из смонтированного сертификата. Обработчик закрепляет ConfigMap как неизменяемый. У каждого профиля свой CA. [Выпуск и обновление сертификатов](https://cert-manager.io/docs/usage/certificate/)
-
-Профиль OpenBao требует Kubernetes 1.30 или новее. Перед первой инициализацией `postStart` проверяет план начальной настройки и резервирует `Secret/openbao-shamir` в `prt-openbao`. Политика допуска Kubernetes разрешает сервисному аккаунту `prt-openbao/openbao` создавать только этот пустой объект. После инициализации обработчик записывает пять оригинальных долей Shamir с порогом три и выставляет `immutable: true`. При следующих запусках обработчик использует сохранённые доли для снятия печати. Инициализированному хранилищу требуется завершённая запись с исходными долями. При неопределённом результате `sys/init` обработчик сохраняет отметку о попытке, чтобы следующий запуск не повторил инициализацию. Сервисный аккаунт может читать и изменять по имени только `Secret/openbao-shamir` и `ConfigMap/openbao-ca`.
-
-Zot читает `zot-htpasswd/htpasswd`. Клиентские учётные данные находятся в `zot-iori-reader` и `zot-iori-publisher`, у каждой записи стандартные поля `username` и `password`. Права на репозиторий задаются в штатном чарте Zot.
-
-Опубликованные ConfigMap CA и учётные данные Zot неизменяемы. При повторной установке чарт сверяет их владельца и состояние. Cert-manager продлевает серверные сертификаты в прежних TLS Secrets. Helm читает объекты `Certificate` для обоих профилей и `Secret` для профиля Zot. Рендер профиля Zot содержит данные Basic Auth, поэтому проверка обрабатывает его без печати секретов.
-
-Для Kind с kubelet OIDC `Certificate/iori-kind-zot` содержит DNS SAN `zot.prt-zot.svc.cluster.local` и IP SAN `10.96.0.50`. После выпуска добавьте открытый CA Zot в доверие containerd на узле до первого использования приватного реестра.
+После установки `bao-certificates` в `prt-zot` установите релиз `zot-ca`,
+а перед установкой Kyverno добавьте его материалы в `prt-kyverno`.
 
 ```bash
-helm install zot-materials ./helm/provider-materials -n prt-zot --create-namespace --wait \
-  --set profile=zot,zotWorkloadIdentity=true
+helm install zot-ca ./helm/provider-materials -n prt-zot --create-namespace --wait --set profile=zot-public
+helm install iori-kyverno-zot-materials ./helm/provider-materials -n prt-kyverno --create-namespace --wait \
+  --set profile=kyverno,kyvernoWorkloadIdentity=true
 ```
 
-Helm публикует `zot-ca` по выданному `zot-tls` и открывает штатные GET discovery и JWKS для Zot до первого запроса токена. Право на выдачу токена kubelet остаётся в релизе Iori.
+Оба профиля читают открытый CA из `ConfigMap/bao-certificates-trust` в
+`prt-zot`. Профиль `zot-public` публикует `ConfigMap/zot-ca`, создаёт
+ServiceAccount `zot` и назначает штатную роль чтения открытых discovery и
+JWKS Kubernetes. Zot монтирует серверный сертификат `tls-zot-server`,
+выпущенный через `bao-certificates`.
 
-## Доступ Kyverno к Zot
-
-После `zot-materials` и перед установкой Kyverno установите профиль в `prt-kyverno`.
-
-```bash
-helm install iori-kyverno-zot-materials ./helm/provider-materials -n prt-kyverno --create-namespace --wait --set profile=kyverno
-```
-
-Helm читает штатные `prt-zot/zot-ca` и `prt-zot/zot-iori-reader`, затем доставляет `ConfigMap/iori-zot-admission-ca` и `Secret/iori-zot-admission-read`. Secret содержит учётные данные `iori-reader` для `zot.prt-zot.svc.cluster.local:5000`. Файл `kyverno.yaml` монтирует открытый CA в каталог доверия admission controller. Укажите имя Secret в `imageAdmission.base.registrySecrets` основного релиза Iori. [Чистая установка Kind](../../README.md#установка-зависимостей)
-
-В режиме `kyvernoWorkloadIdentity=true` профиль `kyverno` читает только открытый `prt-zot/zot-ca`. В тот же ConfigMap он кладёт Docker-конфигурацию для точного адреса Zot. Admission controller получает текущий токен из штатной проекции kubelet. [Установка профиля с удостоверением ServiceAccount](../../zot-workload-identity.md)
+Профиль `kyverno` публикует CA и Docker-конфигурацию с `credHelpers` для
+`zot.prt-zot.svc.cluster.local:5000` в `ConfigMap/iori-zot-admission-ca`.
+Admission controller получает текущий токен из проекции kubelet.
+[Установка профиля с удостоверением ServiceAccount](../../zot-workload-identity.md)
 
 ## Envoy Gateway 1.10.1
 

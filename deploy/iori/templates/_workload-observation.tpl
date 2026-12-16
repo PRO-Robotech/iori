@@ -30,7 +30,7 @@
   {{- fail "proxy.workloadObservation materialFiles and materialBinaryFiles must map filenames to contents" -}}
 {{- end -}}
 {{- $filename := `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` -}}
-{{- $reserved := list "config.json" "readback.dsn" "postgres-ca.crt" -}}
+{{- $reserved := list "config.json" "readback.dsn" "postgres-ca.crt" "postgres-client.crt" "postgres-client.key" -}}
 {{- range $key, $value := $files -}}
   {{- if not (and (regexMatch $filename $key) (not (has $key $reserved)) (kindIs "string" $value) (not (empty (trim $value)))) -}}
     {{- fail "proxy.workloadObservation.materialFiles requires nonempty text in simple non-reserved files" -}}
@@ -60,8 +60,12 @@
 {{- end -}}
 {{- $sources := list -}}
 {{- $public := dict -}}
+{{- $database := $values.database | default dict -}}
+{{- if or (hasKey $database "connectionSecret") (hasKey $database "caSecret") -}}
+  {{- fail "proxy.workloadObservation uses installed PostgreSQL certificates; remove connectionSecret and caSecret" -}}
+{{- end -}}
 {{- if $bao -}}
-  {{- if or $files $binary $values.database.connectionSecret $values.database.caSecret -}}
+  {{- if or $files $binary -}}
     {{- fail "the OpenBao observation profile accepts only installed cert-manager identities" -}}
   {{- end -}}
   {{- $db := include "iori.baoAdapterDatabase" (dict "root" $root "role" "workload-readback" "mount" $mount) | fromJson -}}
@@ -84,21 +88,7 @@
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- $db := $values.database | default dict -}}
-{{- $dsn := required "proxy.workloadObservation.database.connectionSecret is required" $db.connectionSecret -}}
-{{- $pgCA := required "proxy.workloadObservation.database.caSecret is required" $db.caSecret -}}
-{{- if not (and (eq $dsn "iori-workload-readback-connection") (eq $pgCA "iori-postgres-ca")) -}}
-  {{- fail "proxy.workloadObservation requires the installation workload readback connection Secret and PostgreSQL CA" -}}
-{{- end -}}
-{{- $namespace := $root.Release.Namespace -}}
-{{- $connection := lookup "v1" "Secret" $namespace $dsn -}}
-{{- $ca := lookup "v1" "Secret" $namespace $pgCA -}}
-{{- if not (and $connection $connection.immutable (not $connection.metadata.deletionTimestamp) (get ($connection.data | default dict) "dsn")
-               $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
-  {{- fail "proxy.workloadObservation requires the installed immutable readback DSN and PostgreSQL CA" -}}
-{{- end -}}
-{{- $sources = list (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "readback.dsn"))))
-                     (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- $sources = include "iori.adapterPostgresProjection" (dict "root" $root "connection" "readback" "mount" $mount) | fromJsonArray -}}
 {{- end -}}
 {{- $_ := set $cfg "database" (dict "dsnFile" (printf "%s/readback.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- $_ := set $cfg "fenceConfigFile" (printf "%s/config.json" .fence.mount) -}}

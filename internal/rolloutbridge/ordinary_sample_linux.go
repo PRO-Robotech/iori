@@ -5,6 +5,8 @@ package rolloutbridge
 
 import (
 	"context"
+	"errors"
+	"log/slog"
 	"net/http"
 	"slices"
 	"sync"
@@ -20,6 +22,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
+
+// ErrOrdinaryNoReadyInstance indicates a successful candidate list with no
+// Ready, non-terminating candidate for the installed ServiceAccount.
+var ErrOrdinaryNoReadyInstance = errors.New("ordinary workload observation has no ready candidate")
 
 // NewOrdinarySampleHandler grants the pinned controller access to the
 // observer's begin/finish protocol. Snapshot publication stays server-side.
@@ -52,19 +58,22 @@ func NewInstallationOrdinarySampleHandler(installation, targetID, callerURI stri
 		return pin.InstallationID == installation && pin.TargetID == targetID && allowsAddress(pin.Address)
 	}
 	return newScopedOrdinarySampleHandler(callerURI, timeout, allows,
-		func(ctx context.Context, pin OrdinarySamplePin, scope statusevidence.Scope) (nativeSampleBracket, error) {
+		func(ctx context.Context, pin OrdinarySamplePin, scope statusevidence.Scope) (nativeSampleBracket, string, error) {
 			active, err := sampler(ctx, pin, scope)
-			if err != nil || !matchesOrdinarySampler(active, pin) {
-				return nativeSampleBracket{}, routeledger.ErrUnavailable
+			if err != nil {
+				return nativeSampleBracket{}, "binding", err
+			}
+			if !matchesOrdinarySampler(active, pin) {
+				return nativeSampleBracket{}, "binding", routeledger.ErrUnavailable
 			}
 			window, err := active.Begin(ctx)
 			if err != nil {
-				return nativeSampleBracket{}, err
+				return nativeSampleBracket{}, "opening_proof", err
 			}
 			return nativeSampleBracket{scope: window.Scope(), notBefore: window.NotBefore(), expiresAt: window.ExpiresAt(),
 				instanceIDs: window.InstanceIDs(), finish: func(ctx context.Context, at time.Time) (workloadobservation.SnapshotReceipt, error) {
 					return active.FinishAndStore(ctx, window, at, writer)
-				}}, nil
+				}}, "opening_proof", nil
 		})
 }
 
@@ -81,7 +90,7 @@ type ordinarySampleEntry struct {
 }
 
 type ordinarySampleHandler struct {
-	begin      func(context.Context, OrdinarySamplePin, statusevidence.Scope) (nativeSampleBracket, error)
+	begin      func(context.Context, OrdinarySamplePin, statusevidence.Scope) (nativeSampleBracket, string, error)
 	mu         sync.Mutex
 	inProgress int
 	windows    map[string]*ordinarySampleEntry
@@ -94,13 +103,14 @@ func newOrdinarySampleHandler(pin OrdinarySamplePin, callerURI string, timeout t
 		return nil, routeledger.ErrInvalid
 	}
 	return newScopedOrdinarySampleHandler(callerURI, timeout, func(want OrdinarySamplePin) bool { return want == pin },
-		func(ctx context.Context, _ OrdinarySamplePin, _ statusevidence.Scope) (nativeSampleBracket, error) {
-			return begin(ctx)
+		func(ctx context.Context, _ OrdinarySamplePin, _ statusevidence.Scope) (nativeSampleBracket, string, error) {
+			bracket, err := begin(ctx)
+			return bracket, "opening_proof", err
 		})
 }
 
 func newScopedOrdinarySampleHandler(callerURI string, timeout time.Duration, allows func(OrdinarySamplePin) bool,
-	begin func(context.Context, OrdinarySamplePin, statusevidence.Scope) (nativeSampleBracket, error),
+	begin func(context.Context, OrdinarySamplePin, statusevidence.Scope) (nativeSampleBracket, string, error),
 ) (http.Handler, error) {
 	s := &ordinarySampleHandler{begin: begin, windows: make(map[string]*ordinarySampleEntry)}
 	return newPeerHandler(callerURI, timeout, OrdinarySamplePath, maxSampleBytes, func(ctx context.Context, raw []byte) (any, error) {
@@ -119,29 +129,33 @@ func newScopedOrdinarySampleHandler(callerURI string, timeout time.Duration, all
 }
 
 func (s *ordinarySampleHandler) openWindow(ctx context.Context, input ordinarySampleRequest) (ordinarySampleReply, error) {
+	started := time.Now()
 	s.mu.Lock()
 	if len(s.windows)+s.inProgress >= maxNativeSamples {
 		s.mu.Unlock()
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		return ordinarySampleServerFailure(ctx, "begin", "capacity", started, nil)
 	}
 	s.inProgress++
 	s.mu.Unlock()
 	defer s.complete()
 
-	bracket, err := s.begin(ctx, input.Binding.pin(), input.Binding.scope())
-	if err != nil || bracket.scope != input.Binding.scope() || bracket.finish == nil ||
+	bracket, stage, err := s.begin(ctx, input.Binding.pin(), input.Binding.scope())
+	if err != nil || ctx.Err() != nil {
+		return ordinarySampleServerFailure(ctx, "begin", stage, started, err)
+	}
+	if bracket.scope != input.Binding.scope() || bracket.finish == nil ||
 		!validNativeReadyIDs(bracket.instanceIDs, maxOrdinaryReadyInstances) {
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		return ordinarySampleServerFailure(ctx, "begin", "opening_result", started, nil)
 	}
 	id, err := uuid.NewRandom()
 	if err != nil {
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		return ordinarySampleServerFailure(ctx, "begin", "allocate_window", started, err)
 	}
 	window := rolloutsampler.Window{ID: id.String(), NotBefore: bracket.notBefore, ExpiresAt: bracket.expiresAt}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if ctx.Err() != nil || !validNativeSampleWindow(window, time.Now()) || s.windows[window.ID] != nil {
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		s.mu.Unlock()
+		return ordinarySampleServerFailure(ctx, "begin", "opening_window", started, nil)
 	}
 	entry := &ordinarySampleEntry{binding: input.Binding, window: window, bracket: bracket}
 	entry.timer = time.AfterFunc(time.Until(window.ExpiresAt), func() {
@@ -152,10 +166,12 @@ func (s *ordinarySampleHandler) openWindow(ctx context.Context, input ordinarySa
 		}
 	})
 	s.windows[window.ID] = entry
+	s.mu.Unlock()
 	return ordinarySampleReply{Version: wireVersion, Binding: input.Binding, Window: wireNativeSampleWindow(window)}, nil
 }
 
 func (s *ordinarySampleHandler) finishWindow(ctx context.Context, input ordinarySampleRequest) (ordinarySampleReply, error) {
+	started := time.Now()
 	at := parseSampleTime(input.ObservedAt)
 	s.mu.Lock()
 	entry := s.windows[input.WindowID]
@@ -163,7 +179,7 @@ func (s *ordinarySampleHandler) finishWindow(ctx context.Context, input ordinary
 	if entry == nil || ctx.Err() != nil || entry.binding != input.Binding ||
 		!entry.window.ExpiresAt.After(now) || !validNativeSamplePoint(entry.window, at, now) {
 		s.mu.Unlock()
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		return ordinarySampleServerFailure(ctx, "finish", "window_rejected", started, nil)
 	}
 	delete(s.windows, input.WindowID)
 	entry.timer.Stop()
@@ -174,18 +190,37 @@ func (s *ordinarySampleHandler) finishWindow(ctx context.Context, input ordinary
 	ctx, cancel := context.WithDeadline(ctx, entry.window.ExpiresAt)
 	defer cancel()
 	receipt, err := entry.bracket.finish(ctx, at)
-	if err != nil || ctx.Err() != nil || receipt.InstallationID != entry.binding.InstallationID ||
+	if err != nil || ctx.Err() != nil {
+		return ordinarySampleServerFailure(ctx, "finish", "closing_proof_or_store", started, err)
+	}
+	if receipt.InstallationID != entry.binding.InstallationID ||
 		receipt.TargetID != entry.binding.TargetID || receipt.ComponentID != entry.binding.ComponentID ||
 		receipt.AssignmentGeneration != int64(entry.binding.Generation) || receipt.SpecRevision != int64(entry.binding.Revision) ||
 		!receipt.ObservedAt.Equal(at) || !slices.Equal(receipt.InstanceIDs, entry.bracket.instanceIDs) {
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		return ordinarySampleServerFailure(ctx, "finish", "closing_receipt", started, nil)
 	}
 	reply := ordinarySampleReply{Version: wireVersion, Binding: entry.binding, Window: wireNativeSampleWindow(entry.window),
 		ObservedAt: input.ObservedAt, SnapshotID: receipt.SnapshotID, InstanceIDs: receipt.InstanceIDs}
 	if !input.matches(reply, time.Now()) {
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		return ordinarySampleServerFailure(ctx, "finish", "closing_reply", started, nil)
 	}
 	return reply, nil
+}
+
+func ordinarySampleServerFailure(ctx context.Context, phase, stage string, started time.Time, err error) (ordinarySampleReply, error) {
+	reason, level := "unavailable", slog.LevelWarn
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+		reason = "deadline"
+	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
+		reason, level = "canceled", slog.LevelDebug
+	case errors.Is(err, ErrOrdinaryNoReadyInstance):
+		reason, level = "no_ready", slog.LevelDebug
+	}
+	slog.LogAttrs(ctx, level, "ordinary workload sampler failed",
+		slog.String("phase", phase), slog.String("stage", stage), slog.String("reason", reason),
+		slog.Int64("elapsed_ms", time.Since(started).Milliseconds()))
+	return ordinarySampleReply{}, routeledger.ErrUnavailable
 }
 
 func (s *ordinarySampleHandler) complete() {

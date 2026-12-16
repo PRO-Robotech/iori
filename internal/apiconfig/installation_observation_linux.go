@@ -101,10 +101,12 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 		return empty, err
 	}
 	selection.ProfileID = o.profile.ID
+	hasReady := false
 	for _, pod := range candidates.Pods {
 		if pod.DeletionTimestamp != nil || pod.Ready != kubeobserve.ReadyTrue || pod.ServiceAccountName != address.ApplicationID {
 			continue
 		}
+		hasReady = true
 		launch, err := o.resolve(ctx, string(pod.UID))
 		if err != nil {
 			return empty, err
@@ -114,6 +116,9 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 			launch.witness.ServiceAccountUID == identity.ServiceAccountUID {
 			return ordinaryInstallationBinding{launch: launch, kubernetes: kubernetes, object: object}, nil
 		}
+	}
+	if !hasReady {
+		return empty, rolloutbridge.ErrOrdinaryNoReadyInstance
 	}
 	return empty, workloadobservation.ErrLaunchUnavailable
 }

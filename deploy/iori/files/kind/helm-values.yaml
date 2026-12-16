@@ -140,9 +140,6 @@ proxy:
   workloadObservation:
     enabled: true
     configurationJSON: {$config: workload-observation}
-    database:
-      connectionSecret: ""
-      caSecret: ""
 
 vaultProjection:
   enabled: true

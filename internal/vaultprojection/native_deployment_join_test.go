@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/PRO-Robotech/iori/internal/testopenbao"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -51,6 +53,9 @@ func nativeDeploymentConfigTarget(account, project, app string) vaultkv.Target {
 type nativeDeploymentProjection struct {
 	bao       *testopenbao.Fixture
 	journal   *PostgresReader
+	reader    *Reader
+	database  *pgxpool.Pool
+	wal       *journalTestWAL
 	key       ProjectionKey
 	measured  Revision
 	clusterID string
@@ -93,7 +98,7 @@ func openNativeDeploymentProjection(t *testing.T, options testopenbao.Config) na
 		return client
 	}
 
-	_, writerDB, readerDB := projectionJournalFixture(t)
+	database, writerDB, readerDB := projectionJournalFixture(t)
 	// This test observes the physical journal and local WAL boundaries. The
 	// confirmation authority is the controlled test fixture.
 	wal := &journalTestWAL{}
@@ -119,9 +124,10 @@ func openNativeDeploymentProjection(t *testing.T, options testopenbao.Config) na
 			t.Fatal("reconciler did not publish the exact native Deployment projection", err)
 		}
 	})
+	var reader *Reader
 	var measured Revision
 	bao.WithReaderCredentials(func(metadata, profileRead string) {
-		reader, err := NewReader(config, readerJournal, newNative(metadata, profileRead))
+		reader, err = NewReader(config, readerJournal, newNative(metadata, profileRead))
 		if err != nil {
 			t.Fatal("cannot configure the native Deployment projection reader", err)
 		}
@@ -130,7 +136,7 @@ func openNativeDeploymentProjection(t *testing.T, options testopenbao.Config) na
 			t.Fatal("independent reader did not measure the exact applied profile and ACL", err)
 		}
 	})
-	return nativeDeploymentProjection{bao: bao, journal: readerJournal, key: key, measured: measured,
+	return nativeDeploymentProjection{bao: bao, journal: readerJournal, reader: reader, database: database, wal: wal, key: key, measured: measured,
 		clusterID: nativeProjectionJoinClusterID(t, bao)}
 }
 

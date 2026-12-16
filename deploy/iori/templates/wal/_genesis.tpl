@@ -31,9 +31,9 @@
 {{- $cluster := $database.name -}}
 {{- $name := $wal.name | default "iori-mvp" -}}
 {{- $installation := .Values.installationId -}}
-{{- if not (and .Release.IsInstall (or $database.bootstrapCredentials $database.certificateAuthentication) $database.walObservationSQL
+{{- if not (and .Release.IsInstall $database.certificateAuthentication $database.walObservationSQL
                  (eq (toString $database.instances) "2") (eq (default "production" $wal.profile) "kind-single-node")) -}}
-  {{- fail "WAL genesis requires a fresh Kind database install, database authentication, WAL observation SQL and exactly two instances" -}}
+  {{- fail "WAL genesis requires a fresh Kind database install, certificate authentication, WAL observation SQL and exactly two instances" -}}
 {{- end -}}
 {{- if not (and (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $cluster)
                  (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` $installation)) -}}

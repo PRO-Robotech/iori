@@ -20,6 +20,8 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 		probe     = `,"readinessProbe":{"httpGet":{"path":"/ready","port":8080,"scheme":"HTTP"}}`
 	)
 	main := strings.Replace(routedMain, "example.com/app:stable", appImage, 1)
+	appConfig := "sha256:" + strings.Repeat("c", 64)
+	initConfig := "sha256:" + strings.Repeat("d", 64)
 	init := fmt.Sprintf(`,"initContainers":[{"name":"iori-launch-init","image":%q}]`, initImage)
 	defaulted := strings.NewReplacer(
 		`"metadata":{"labels"`, `"metadata":{"creationTimestamp":null,"labels"`,
@@ -31,10 +33,16 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 		name         string
 		field, value string
 		podsOnly     bool
+		containerd   bool
 		worker       bool
 		success      bool
 	}{
 		{name: "exact active attempt", success: true},
+		{name: "containerd verified app and init configs", containerd: true, success: true},
+		{name: "config from a different application", containerd: true, podsOnly: true, field: appConfig, value: initConfig},
+		{name: "config from a different init", containerd: true, podsOnly: true, field: initConfig, value: appConfig},
+		{name: "correct config with wrong app manifest", containerd: true, podsOnly: true, field: `"imageID":` + strconv.Quote(appImage), value: `"imageID":` + strconv.Quote(initImage)},
+		{name: "correct config with wrong init manifest", containerd: true, podsOnly: true, field: `"imageID":` + strconv.Quote(initImage), value: `"imageID":` + strconv.Quote(appImage)},
 		{name: "modified applied template", field: `"port":8080`, value: `"port":8081`},
 		{name: "missing kubelet HTTP probe", field: probe, podsOnly: true},
 		{name: "sealed worker without probe", worker: true, success: true},
@@ -64,7 +72,26 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 					"image":%q,"imageID":%q,"containerID":"containerd://init","restartCount":0,"ready":true,
 					"state":{"terminated":{"exitCode":0,"containerID":"containerd://init",
 					"startedAt":"2026-12-04T23:59:55Z","finishedAt":"2026-12-04T23:59:59Z"}}}],"containerStatuses":`, initImage, initImage), 1)
+				if tc.containerd {
+					// Only status.image differs. The Pod specification and
+					// status.imageID retain the complete manifest reference.
+					var item map[string]any
+					if err := json.Unmarshal([]byte(pod), &item); err != nil {
+						t.Fatal(err)
+					}
+					status := item["status"].(map[string]any)
+					status["containerStatuses"].([]any)[0].(map[string]any)["image"] = appConfig
+					status["initContainerStatuses"].([]any)[0].(map[string]any)["image"] = initConfig
+					raw, err := json.Marshal(item)
+					if err != nil {
+						t.Fatal(err)
+					}
+					pod = string(raw)
+				}
 				if tc.podsOnly {
+					if !strings.Contains(pod, tc.field) {
+						t.Fatal("mutation did not match fixture")
+					}
 					pod = strings.ReplaceAll(pod, tc.field, tc.value)
 				}
 				if tc.success {
@@ -101,6 +128,9 @@ func TestOrdinaryDeploymentVerifiesSealedShapeAndCurrentReadyAttempt(t *testing.
 				}
 				return nil
 			}}
+			query.Ordinary.VerifyImageConfig = func(ref, digest string) bool {
+				return ref == appImage && digest == appConfig || ref == initImage && digest == initConfig
+			}
 			result, err := reader.Observe(t.Context(), query)
 			if tc.success {
 				if err != nil || requests.Load() != int32(len(replies)) || len(result.Pods) != 2 ||

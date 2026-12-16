@@ -6,7 +6,10 @@ package rolloutbridge
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -21,6 +24,10 @@ const OrdinarySamplePath = "/v1/ordinary-workload:sample"
 
 // ErrOrdinaryObservationUnavailable means the observer did not confirm a sample.
 var ErrOrdinaryObservationUnavailable = errors.New("ordinary workload observation unavailable")
+
+// ErrOrdinaryOpeningUnavailable is a temporary refusal by the pinned observer.
+// The observer logs its local reason, which can be normal before a Pod is ready.
+var ErrOrdinaryOpeningUnavailable = fmt.Errorf("%w: opening deferred", ErrOrdinaryObservationUnavailable)
 
 // OrdinarySamplePin binds one controller connection to one workload observer.
 // The requested generation and revision must match the observer's active plan.
@@ -106,8 +113,9 @@ func (r ordinarySampleRequest) matches(reply ordinarySampleReply, now time.Time)
 // OrdinarySampleClient asks an independent observer to publish one immutable
 // Kubernetes observation. The controller receives only its scoped receipt.
 type OrdinarySampleClient struct {
-	owner *ownerhttp.Client
-	pin   OrdinarySamplePin
+	owner   *ownerhttp.Client
+	pin     OrdinarySamplePin
+	timeout time.Duration
 }
 
 func NewOrdinarySampleClient(config ownerhttp.Config, pin OrdinarySamplePin) (*OrdinarySampleClient, error) {
@@ -123,7 +131,7 @@ func NewOrdinarySampleClient(config ownerhttp.Config, pin OrdinarySamplePin) (*O
 	if err != nil {
 		return nil, err
 	}
-	return &OrdinarySampleClient{owner: owner, pin: pin}, nil
+	return &OrdinarySampleClient{owner: owner, pin: pin, timeout: config.Timeout}, nil
 }
 
 func (c *OrdinarySampleClient) Begin(ctx context.Context, pin OrdinarySamplePin, scope statusevidence.Scope) (rolloutsampler.Window, error) {
@@ -155,9 +163,50 @@ func (c *OrdinarySampleClient) exchange(ctx context.Context, pin OrdinarySampleP
 	if c == nil || c.pin != pin || input.Binding.pin() != pin || !input.valid() {
 		return ordinarySampleReply{}, routeledger.ErrInvalid
 	}
+	started := time.Now()
+	phase := "begin"
+	if input.WindowID != "" {
+		phase = "finish"
+	}
+	failure := func(stage string, reason error) (ordinarySampleReply, error) {
+		return ordinarySampleReply{}, fmt.Errorf("ordinary sampler %s stage=%s elapsed_ms=%d: %w",
+			phase, stage, time.Since(started).Milliseconds(), reason)
+	}
+	// Keep an explicit context deadline so ownerhttp's sanitized transport
+	// errors can still be distinguished from this RPC's deadline.
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	payload, err := json.Marshal(input)
+	if err != nil {
+		return failure("encode_request", ErrOrdinaryObservationUnavailable)
+	}
+	raw, status, err := c.owner.PostStatus(ctx, payload)
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		return failure("deadline", ErrOrdinaryObservationUnavailable)
+	case ctx.Err() != nil:
+		return failure("canceled", ErrOrdinaryObservationUnavailable)
+	case errors.Is(err, ownerhttp.ErrInvalidResponse):
+		return failure("invalid_response", ErrOrdinaryObservationUnavailable)
+	case err != nil:
+		return failure("transport", ErrOrdinaryObservationUnavailable)
+	case status == http.StatusServiceUnavailable && input.WindowID == "":
+		return failure("observer_unavailable", ErrOrdinaryOpeningUnavailable)
+	case status == http.StatusServiceUnavailable:
+		return failure("observer_unavailable", ErrOrdinaryObservationUnavailable)
+	case status != http.StatusOK:
+		return failure("observer_rejected", ErrOrdinaryObservationUnavailable)
+	}
 	var reply ordinarySampleReply
-	if !exchange(ctx, c.owner, input, &reply) || !input.matches(reply, time.Now()) {
-		return ordinarySampleReply{}, ErrOrdinaryObservationUnavailable
+	if !decodeWire(raw, &reply) || !input.matches(reply, time.Now()) {
+		return failure("invalid_response", ErrOrdinaryObservationUnavailable)
+	}
+	if ctx.Err() != nil {
+		stage := "canceled"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			stage = "deadline"
+		}
+		return failure(stage, ErrOrdinaryObservationUnavailable)
 	}
 	return reply, nil
 }

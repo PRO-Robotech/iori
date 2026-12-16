@@ -127,6 +127,7 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 			deploymentrender.ProfileDigestAnnotation: plan.ProfileDigest,
 		},
 		Ordinary: &kubeobserve.OrdinaryDeploymentProof{RenderedTemplate: change.Template, VerifyPod: approved.VerifyPod,
+			VerifyImageConfig:   s.Renderer.ConfigVerifier(ctx, approved),
 			AllowUnprobedWorker: unprobedWorker},
 	})
 	if err != nil {

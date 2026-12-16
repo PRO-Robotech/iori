@@ -13,6 +13,14 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 )
 
+// The installed sampler needs time for the closing reads, Pod WATCH and WAL
+// confirmation. Each RPC stays shorter than the original snapshot window.
+const (
+	installationOrdinarySampleServerTimeout = 10 * time.Second
+	installationOrdinarySampleClientTimeout = installationOrdinarySampleServerTimeout + time.Second
+	installationOrdinarySampleWriteTimeout  = installationOrdinarySampleServerTimeout + 3*time.Second
+)
+
 type ordinaryStatusObserver struct {
 	client *rolloutbridge.OrdinarySampleClient
 }

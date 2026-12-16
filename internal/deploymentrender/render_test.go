@@ -591,6 +591,52 @@ func (s testImageSource) ReadLaunchImage(context.Context, string, string) (regis
 
 func testDigest(fill string) string { return "sha256:" + strings.Repeat(fill, 64) }
 
+type observedImageSource struct {
+	image registry.LaunchImage
+	reads int
+}
+
+func (s *observedImageSource) ReadLaunchImage(_ context.Context, reference, platform string) (registry.LaunchImage, error) {
+	s.reads++
+	return s.image, nil
+}
+
+func TestOrdinaryRuntimeImageConfigurationIsPinnedToEachManifest(t *testing.T) {
+	config := []byte(`{"architecture":"amd64","os":"linux"}`)
+	meta := registry.LaunchImage{Reference: "example.com/system/carrier@" + testDigest("1"),
+		Platform: platform, ManifestDigest: testDigest("1"), Config: config, ConfigDigest: fmt.Sprintf("sha256:%x", sha256.Sum256(config))}
+	source := &observedImageSource{image: meta}
+	renderer := &Renderer{config: Config{ImageSource: source, CarrierImage: meta.Reference}}
+	a := &ApprovedLaunch{repository: "example.com/app", manifest: testDigest("2"), config: testDigest("3"), carrier: meta.Reference}
+	verify := renderer.ConfigVerifier(t.Context(), a)
+	app := a.repository + "@" + a.manifest
+	if !verify(app, a.config) || verify(app, meta.ConfigDigest) || verify("other.example/"+meta.Reference, meta.ConfigDigest) ||
+		verify(meta.Reference, "invalid") || source.reads != 0 {
+		t.Fatal("application proof or foreign reference caused an untrusted lookup")
+	}
+	if !verify(meta.Reference, meta.ConfigDigest) || !verify(meta.Reference, meta.ConfigDigest) ||
+		verify(meta.Reference, a.config) || source.reads != 1 {
+		t.Fatal("carrier proof must bind both init containers to one verified descriptor per observation")
+	}
+	for _, alter := range []func(*registry.LaunchImage){
+		func(x *registry.LaunchImage) { x.Config = []byte("altered") },
+		func(x *registry.LaunchImage) { x.Platform = "linux/arm64" },
+		func(x *registry.LaunchImage) { x.ManifestDigest = a.manifest },
+		func(x *registry.LaunchImage) { x.Reference = app },
+	} {
+		source.image = meta
+		alter(&source.image)
+		if renderer.ConfigVerifier(t.Context(), a)(meta.Reference, meta.ConfigDigest) {
+			t.Fatal("new observation accepted a stale or mismatched carrier descriptor")
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if renderer.ConfigVerifier(ctx, a)(app, a.config) {
+		t.Fatal("expired observation accepted an image")
+	}
+}
+
 func directRenderFixture(t *testing.T) (Config, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) {
 	t.Helper()
 	cfg, target, plan := renderFixture(t)

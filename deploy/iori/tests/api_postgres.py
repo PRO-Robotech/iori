@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Verify that API and migration use separate PostgreSQL certificate projections."""
 
-from copy import deepcopy
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -9,31 +8,16 @@ import proxy as fixture
 
 
 CLUSTER_PATH = f"/apis/postgresql.cnpg.io/v1/namespaces/{fixture.NAMESPACE}/clusters/iori-postgres"
-CERTIFICATES = {
-    "serverCASecret": "iori-postgres-ca",
-    "serverTLSSecret": "tls-iori-postgres-server",
-    "clientCASecret": "iori-postgres-ca",
-    "replicationTLSSecret": "tls-iori-postgres-replication",
-}
 
 
 class APIPostgresRenderTests(fixture.ProxyRenderTests):
-    def kind_values(self, cert_auth=True):
-        values, _, _, _ = self.install_wal_fixture()
+    def kind_values(self, workload_contracts=False):
+        values, _, _, _ = self.install_wal_fixture(workload_contracts=workload_contracts)
         values["registryOwner"]["enabled"] = False
         values["api"] = {
             "enabled": True, "image": fixture.IMAGE, "sourceRevision": fixture.REVISION,
-            "migrationSecret": "iori-db-migration-connection", "migrationCASecret": "iori-postgres-ca",
-            "database": {"kindGenesis": True, "connectionSecret": "iori-db-runtime-connection",
-                         "caSecret": "iori-postgres-ca"},
+            "database": {"kindGenesis": True},
         }
-        if cert_auth:
-            spec = self.server.documents[CLUSTER_PATH]["spec"]
-            spec["certificates"] = deepcopy(CERTIFICATES)
-            spec["bootstrap"]["initdb"]["secret"] = {"name": "iori-cnpg-owner"}
-            role = next(role for role in spec["managed"]["roles"] if role["name"] == "iori_api")
-            role.pop("passwordSecret")
-            role["disablePassword"] = True
         return values
 
     def test_api_and_migration_get_only_their_own_client_keys_and_public_dsn(self):
@@ -102,7 +86,7 @@ class APIPostgresRenderTests(fixture.ProxyRenderTests):
             with self.subTest(owner=invalid_owner):
                 cluster["spec"]["bootstrap"]["initdb"]["secret"]["name"] = invalid_owner
                 self.render(values, release="iori",
-                            expected="cannot determine authentication for the installed Kind PostgreSQL Cluster")
+                            expected="certificate-only Kind PostgreSQL Cluster")
         del self.server.documents[CLUSTER_PATH]
         self.render(values, release="iori", expected="the CNPG cluster")
 
@@ -114,19 +98,14 @@ class APIPostgresRenderTests(fixture.ProxyRenderTests):
         values["api"]["materialSecret"] = "tls-iori-postgres-migrate"
         self.render(values, release="iori", expected="api.materialSecret must be separate from the Kind PostgreSQL certificate materials")
 
-    def test_previous_kind_profile_keeps_its_explicit_connection_projections(self):
-        docs = self.render(self.kind_values(cert_auth=False), release="iori")
-        self.assertNotIn(("ConfigMap", "iori-api-postgres-connections"), docs)
-        pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
-        volumes = {volume["name"]: volume for volume in pod["volumes"]}
-        for volume_name, login_name in (
-            ("material", "iori-db-runtime-connection"), ("migration-material", "iori-db-migration-connection"),
-        ):
-            with self.subTest(volume=volume_name):
-                sources = volumes[volume_name]["projected"]["sources"]
-                projections = {source["secret"]["name"] for source in sources}
-                self.assertIn(login_name, projections)
-                self.assertFalse(projections & {"tls-iori-postgres-api", "tls-iori-postgres-migrate"})
+    def test_kind_api_rejects_previous_password_profile(self):
+        values = self.kind_values()
+        spec = self.server.documents[CLUSTER_PATH]["spec"]
+        spec["certificates"]["serverTLSSecret"] = "iori-postgres-server"
+        spec["certificates"]["replicationTLSSecret"] = "iori-postgres-replication"
+        spec["bootstrap"]["initdb"]["secret"] = {"name": "iori-db-migrate-login"}
+        self.render(values, release="iori",
+                    expected="certificate-only Kind PostgreSQL Cluster")
 
 
 def load_tests(loader, _tests, _pattern):

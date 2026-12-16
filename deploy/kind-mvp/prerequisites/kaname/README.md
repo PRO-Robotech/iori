@@ -18,7 +18,7 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 К моменту установки должны быть готовы CNPG, OpenBao, cert-manager, почтовый ретранслятор и релизы `bao-certificates`, `bao-cnpg-profile`, `iori-kind-identity` и `bao-agent-keys` в `prt-kaname`. Последний ждёт создания Deployment перед первой записью ключей. Выполните команду из каталога `deploy/kind-mvp/prerequisites` проверенного пакета. Оба образа передаются по digest.
 
 ```bash
-helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.14.tgz -n prt-kaname \
+helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.15.tgz -n prt-kaname \
   -f kind-kaname.yaml -f helm/kind-identity/kaname-publication.yaml \
   --set-string "kaname.image=$KANAME_IMAGE" \
   --set-string "publication.adapterImage=$IORI_ADAPTER_IMAGE" \
@@ -59,3 +59,5 @@ Deployment, шаблон Pod и квитанция несут профиль `in
 До готовности Deployment Iori проверяет публикацию, рабочую ревизию образов и фактические стадии инициализации. Во время приёмки сопоставьте UID и версию квитанции до и после перезапуска, готовность Deployment и публичный набор ключей.
 
 Публичный Service называется `kaname` и обслуживает native issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Служебный Service называется `kaname-internal`. gRPC авторитета слушает 9091, HTTPS JWKS и интроспекции 9097. Страница `/login` обслуживается штатным фронтом входа. Подключайте его тем же HTTPS origin через профиль маршрутизации установки.
+
+При первом запуске Kaname инициализатор создаёт в OpenBao один 256-битный ключ HMAC для почтовых кодов с условием CAS 0. При повторном запуске он проверяет существующую версию. Закрытый Agent Kaname читает эту версию через локальный сокет. При регистрации, смене адреса и восстановлении доступа в очереди PostgreSQL остаются ссылка на событие, версия ключа, срок и данные получателя. Отправитель вычисляет тот же код по ссылке. База тестового почтового ящика и временные файлы размещены в памяти Pod. Миграция `20261217120000` удаляет старые события с кодами и очищает историю ошибок отправки. Этот профиль предназначен для чистой базы Kind.

@@ -56,6 +56,10 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 			initializer["platform-secrets/data/"+path] = `"create", "read"`
 			initializer["platform-secrets/metadata/"+path] = `"read"`
 		}
+		if service.name == "kaname" {
+			initializer["platform-secrets/data/prt-kaname/mail-codes/v1"] = `"create", "read"`
+			initializer["platform-secrets/metadata/prt-kaname/mail-codes/v1"] = `"read"`
+		}
 		if service.name == "iori" {
 			for _, purpose := range []string{"primary", "registration", "vault"} {
 				reader["platform-secrets/data/prt-iori/cli-oauth/"+purpose+"/v1/credentials"] = `"read"`
@@ -82,10 +86,11 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	}
 	checkFoundationRole(t, plan[12:14], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
 	checkFoundationRole(t, plan[14:16], "kaname-signing", "prt-kaname", "kaname", map[string]string{
-		"platform-secrets/data/prt-kaname/signing/+":  `"create", "read"`,
-		"platform-secrets/data/prt-kaname/totp/+":     `"create", "read"`,
-		"platform-secrets/metadata/prt-kaname/totp/+": `"read"`,
-		"platform-secrets/destroy/prt-kaname/totp/+":  `"update"`,
+		"platform-secrets/data/prt-kaname/mail-codes/v1": `"read"`,
+		"platform-secrets/data/prt-kaname/signing/+":     `"create", "read"`,
+		"platform-secrets/data/prt-kaname/totp/+":        `"create", "read"`,
+		"platform-secrets/metadata/prt-kaname/totp/+":    `"read"`,
+		"platform-secrets/destroy/prt-kaname/totp/+":     `"update"`,
 	})
 	checkFoundationRoleWriterPolicy(t, plan[16], plan[17])
 	checkFoundationRole(t, plan[18:20], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{

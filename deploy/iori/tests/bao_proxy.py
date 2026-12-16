@@ -6,7 +6,6 @@ import json
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from api_postgres import CLUSTER_PATH
 from bao_materials import BaoMaterialTests, PUBLIC_PINS, TRUST
 from bao_oauth import BaoOAuthTests
 
@@ -16,7 +15,7 @@ FENCE_MOUNT = "/var/run/iori/workload-fence-readback"
 
 class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
     def proxy_values(self):
-        values = self.public_profile()
+        values = self.public_profile(workload_contracts=True)
         values["registryOwner"]["enabled"] = True
         pins = self.server.documents[PUBLIC_PINS]["data"]
         self.enable_fence_profile(values)
@@ -26,10 +25,6 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
             "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback",
             "spkiSha256": pins["fence-to-wal.spki.sha256"],
         }
-        spec = self.server.documents[CLUSTER_PATH]["spec"]
-        spec["managed"]["roles"].append({
-            "name": "iori_workload_fence_reader", "login": True, "inherit": False, "disablePassword": True,
-        })
         return values
 
     def assert_material(self, docs, volume):

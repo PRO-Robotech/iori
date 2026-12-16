@@ -28,9 +28,11 @@ REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 PATCH = Path(__file__).resolve().parent.parent / (
     "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 )
-PATCH_DIGEST = "sha256:8998eb2c5e9476a57d1f346bf5922a3e9602d67e8849c822e5a986677ad39ad9"
+PATCH_DIGEST = "sha256:937af89dd05161c12f7b9b7bc020a604ce77e7531737312ff4bdc9746cad68f7"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
 TOTP_MIGRATION = b"internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"
+MAIL_MIGRATION = b"internal/migrations/20261217120000_mail_code_references.sql"
+PATCH_MIGRATIONS = (TOTP_MIGRATION, MAIL_MIGRATION)
 PATCH_TARGET = re.compile(
     rb"(?:cmd/kaname|internal)/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.go"
 )
@@ -158,11 +160,12 @@ def apply_source_patch(source, patch):
                                     cwd=source, env=git_env, input=patch)
     records, separator, summary = stats.rpartition(b"\0")
     paths = [record.split(b"\t", 2)[-1] for record in records.split(b"\0")]
-    if not separator or any(path != TOTP_MIGRATION and not PATCH_TARGET.fullmatch(path) for path in paths):
-        raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/ or add the pinned migration")
-    if TOTP_MIGRATION in paths and (paths.count(TOTP_MIGRATION) != 1 or
-                                    b" create mode 100644 " + TOTP_MIGRATION not in summary.splitlines()):
-        raise ValueError("The pinned Kaname migration may only be added once")
+    if not separator or any(path not in PATCH_MIGRATIONS and not PATCH_TARGET.fullmatch(path) for path in paths):
+        raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/ or add pinned migrations")
+    for migration in PATCH_MIGRATIONS:
+        if migration in paths and (paths.count(migration) != 1 or
+                                    b" create mode 100644 " + migration not in summary.splitlines()):
+            raise ValueError("Each pinned Kaname migration may only be added once")
     permitted = {b" " + action + b" mode 100644 " + path
                  for action in (b"create", b"delete") for path in paths}
     if any(line not in permitted for line in summary.splitlines()):

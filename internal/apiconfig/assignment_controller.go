@@ -595,7 +595,9 @@ func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControlle
 ) ([]assignmentcontroller.OrdinaryStatusProfile, error) {
 	profiles := make([]assignmentcontroller.OrdinaryStatusProfile, 0, len(env.OrdinaryStatus))
 	for _, status := range env.OrdinaryStatus {
-		observerTrust, readbackTrust, err := loadOrdinaryStatusTransports(status.Observer, status.Readback, cfg.Timeout.Value(), origins, identities)
+		budget := cfg.Timeout.Value()
+		observerTrust, readbackTrust, err := loadOrdinaryStatusTransports(status.Observer, status.Readback,
+			min(budget, 15*time.Second), budget, origins, identities)
 		if err != nil {
 			return nil, err
 		}
@@ -617,14 +619,14 @@ func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControlle
 	return profiles, nil
 }
 
-func loadOrdinaryStatusTransports(observer, readback ReadOwner, budget time.Duration,
+func loadOrdinaryStatusTransports(observer, readback ReadOwner, observerBudget, readbackBudget time.Duration,
 	origins, identities map[string]bool,
 ) (ownerhttp.Config, ownerhttp.Config, error) {
-	observerTrust, observerPin, err := loadControllerEndpoint(observer, min(budget, 15*time.Second))
+	observerTrust, observerPin, err := loadControllerEndpoint(observer, observerBudget)
 	if err != nil {
 		return ownerhttp.Config{}, ownerhttp.Config{}, err
 	}
-	readbackTrust, readbackPin, err := loadControllerEndpoint(readback, min(budget, 3*time.Second))
+	readbackTrust, readbackPin, err := loadControllerEndpoint(readback, min(readbackBudget, 3*time.Second))
 	if err != nil {
 		return ownerhttp.Config{}, ownerhttp.Config{}, err
 	}

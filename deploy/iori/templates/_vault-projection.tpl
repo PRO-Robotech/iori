@@ -51,13 +51,6 @@ true
 {{- $peers | toJson -}}
 {{- end -}}
 
-{{- define "iori.vaultProjectionDatabaseSources" -}}
-{{- list
-  (dict "secret" (dict "name" (printf "%s-connection" .name) "items" (list (dict "key" "dsn" "path" "projection.dsn"))))
-  (dict "secret" (dict "name" (printf "%s-ca" .cluster) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt"))))
-  | toJson -}}
-{{- end -}}
-
 {{- define "iori.vaultProjectionEgressRules" -}}
 {{- $root := .root -}}
 {{- $mode := .mode -}}
@@ -146,12 +139,6 @@ true
                  (has (dict "name" "iori-vault-projection-ledger-init" "key" "journal.sql") $dbRefs)) -}}
   {{- fail "vaultProjection requires the installed CNPG projection ledger" -}}
 {{- end -}}
-{{- if not $bao -}}
-  {{- $pgCA := lookup "v1" "Secret" $namespace (printf "%s-ca" $clusterName) -}}
-  {{- if not (and $pgCA (not $pgCA.metadata.deletionTimestamp) (get ($pgCA.data | default dict) "ca.crt")) -}}
-    {{- fail "vaultProjection requires the installed CNPG projection ledger and PostgreSQL CA" -}}
-  {{- end -}}
-{{- end -}}
 {{- $readback := include "iori.vaultProjectionReadbackInputs" . | fromJson -}}
 {{- $public := $readback.expected -}}
 {{- $subjects := $readback.subjects -}}
@@ -184,12 +171,6 @@ true
 {{- $name := printf "iori-vault-projection-%s" $mode -}}
 {{- $mount := printf "/run/iori/vault-projection-%s" $mode -}}
 {{- $input := get $projection $mode -}}
-{{- if not $bao -}}
-  {{- $connection := lookup "v1" "Secret" $namespace (printf "%s-connection" $name) -}}
-  {{- if not (and $connection $connection.immutable (not $connection.metadata.deletionTimestamp) (get ($connection.data | default dict) "dsn")) -}}
-    {{- fail (printf "vaultProjection.%s requires its installed immutable CNPG connection Secret" $mode) -}}
-  {{- end -}}
-{{- end -}}
 {{- $config := mustFromJson (required (printf "vaultProjection.%s.configurationJSON is required" $mode) $input.configurationJSON) -}}
 {{- if not (and (kindIs "map" $config) (eq (toString $config.version) "1") (eq $config.installationId $.Values.installationId)
                  (kindIs "map" $config.vault) (eq $config.vault.origin $openbaoOrigin) (kindIs "map" $config.vault.openBao)
@@ -328,7 +309,7 @@ true
     {{- $_ := set $files "catalog.json" (dict "version" 1 "subjects" (list) | toJson) -}}
   {{- end -}}
 {{- end -}}
-{{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "projection.dsn" -}}
+{{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "postgres-client.crt" "postgres-client.key" "projection.dsn" -}}
 {{- if $zot -}}
   {{- $reserved = concat $reserved (list "zot-ca.crt" "zot-password" "zot-registry-token") -}}
 {{- end -}}
@@ -361,7 +342,7 @@ true
   {{- $materialKind = "ConfigMap" -}}
   {{- if eq $mode "proof" -}}{{- $tlsLeaf = "tls-projection-proof" -}}{{- end -}}
 {{- else -}}
-{{- $sources = include "iori.vaultProjectionDatabaseSources" (dict "name" $name "cluster" $clusterName) | fromJsonArray -}}
+{{- $sources = include "iori.adapterPostgresProjection" (dict "root" $ "connection" (printf "projection-%s" $mode) "mount" $mount) | fromJsonArray -}}
 {{- range $field, $purpose := dict "metadata" "metadata" "profileRead" "profile" -}}
   {{- $role := include "iori.vaultProjectionCertificateRole" (dict "mode" $mode "purpose" $purpose "mount" $mount "files" $files "role" (get $publishedRoles $field)) | fromJson -}}
   {{- $certDigest := get $files (printf "%s.crt" $purpose) | trim | sha256sum -}}
