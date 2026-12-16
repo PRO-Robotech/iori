@@ -317,6 +317,42 @@ class BaoCertificateRenderTests(unittest.TestCase):
                     self.assertEqual(leaf["usages"], ["digital signature", "server auth"])
                     self.assertEqual(leaf["dnsNames"], request["dnsNames"])
 
+    def test_signed_webhook_key_and_ca_are_wired_to_the_pinned_operator(self):
+        objects = self.render_operator("cnpg", "cloudnative-pg-0.30.0.tgz", "prt-cnpg", "cloudnative-pg.yaml")
+        docs = {doc["kind"]: doc for doc in objects}
+        profile = self.render("prt-cnpg")
+        pod = docs["Deployment"]["spec"]["template"]["spec"]
+        manager, = pod["containers"]
+        env = {var["name"]: var.get("value") for var in manager["env"]}
+        self.assertEqual(env["MANAGE_WEBHOOK_CONFIGURATIONS"], "false")
+        mount, = (item for item in manager["volumeMounts"] if item["mountPath"] == env["WEBHOOK_CERT_DIR"])
+        self.assertTrue(mount["readOnly"])
+        volume, = (item["secret"] for item in pod["volumes"] if item["name"] == mount["name"])
+        self.assertEqual(volume["defaultMode"], 0o440)
+        self.assertFalse(volume.get("optional", False))
+        self.assertEqual(volume["items"], [{"key": "tls.crt", "path": "apiserver.crt"},
+                                           {"key": "tls.key", "path": "apiserver.key"}])
+        inject = "cert-manager.io/inject-ca-from"
+        for kind in ("MutatingWebhookConfiguration", "ValidatingWebhookConfiguration"):
+            config = docs[kind]
+            self.assertEqual(config["metadata"]["annotations"][inject], "prt-cnpg/tls-cnpg-webhook")
+            self.assertTrue(config["webhooks"])
+            for webhook in config["webhooks"]:
+                self.assertEqual(webhook["failurePolicy"], "Fail")
+                service = webhook["clientConfig"]["service"]
+                self.assertEqual(service["name"], "cnpg-webhook-service")
+                self.assertEqual(service["namespace"], "prt-cnpg")
+
+        issuer_namespace, cert_name = config["metadata"]["annotations"][inject].split("/")
+        certificate = profile["Certificate", cert_name]["spec"]
+        self.assertEqual(issuer_namespace, "prt-cnpg")
+        self.assertEqual(certificate["issuerRef"]["name"], "bao-cnpg-webhook")
+        self.assertEqual(profile["Issuer", "bao-cnpg-webhook"]["spec"]["vault"]["path"],
+                         "pki-cnpg-webhook/sign/cnpg-webhook")
+        self.assertEqual(certificate["secretName"], volume["secretName"])
+        self.assertIn("server auth", certificate["usages"])
+        self.assertIn("cnpg-webhook-service.prt-cnpg.svc", certificate["dnsNames"])
+
     def test_stock_kyverno_consumes_the_preissued_pairs_and_public_authorities(self):
         docs = self.render_operator("iori-kyverno", "kyverno-3.10.0.tgz", "prt-kyverno", "kyverno.yaml",
                                     "--set", "crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false")
@@ -337,20 +373,6 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertEqual(len(pairs), 2)
         self.assertEqual(pairs, {d["spec"]["secretName"] for (kind, _), d in certs.items() if kind == "Certificate"})
 
-    def test_stock_cnpg_references_the_external_webhook_certificate(self):
-        docs = self.render_operator("cnpg", "cloudnative-pg-0.30.0.tgz", "prt-cnpg", "cloudnative-pg.yaml")
-        paired = self.render("prt-cnpg")["Certificate", "tls-cnpg-webhook"]["spec"]
-        configs = [d for d in docs if d["kind"] in ("MutatingWebhookConfiguration", "ValidatingWebhookConfiguration")]
-        self.assertTrue(configs)
-        for obj in configs:
-            self.assertEqual(obj["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
-                             "prt-cnpg/tls-cnpg-webhook")
-            for webhook in obj["webhooks"]:
-                service = webhook["clientConfig"]["service"]
-                self.assertIn(f'{service["name"]}.{service["namespace"]}.svc', paired["dnsNames"])
-        operator, = [d["spec"]["template"]["spec"] for d in docs if d["kind"] == "Deployment"]
-        self.assertTrue(any(v.get("secret", {}).get("secretName") == paired["secretName"] for v in operator["volumes"]))
-
     def test_stock_victoria_has_one_leaf_for_the_pinned_sans_without_a_local_issuer(self):
         docs = self.render_operator("iori-victoria-operator", "victoria-metrics-operator-0.69.0.tgz",
                                     "prt-observability", "victoria-operator.yaml")
@@ -362,6 +384,11 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertEqual(leaf["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
                                              "name": "bao-victoria-webhook"})
         self.assertEqual(leaf["secretName"], "iori-victoria-operator-validation")
+        settings = yaml.safe_load((CHART.parents[1] / "victoria-operator.yaml").read_text())["admissionWebhooks"]
+        unused = "unused-with-cert-manager"
+        self.assertEqual(settings["tls"], dict.fromkeys(("caCert", "cert", "key"), unused))
+        for marker in (unused, b64encode(unused.encode()).decode()):
+            self.assertNotIn(marker, str(docs))
 
 
 if __name__ == "__main__":

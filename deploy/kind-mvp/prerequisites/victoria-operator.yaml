@@ -15,10 +15,14 @@ admissionWebhooks:
       group: cert-manager.io
     cert:
       duration: 24h
-  # Chart 0.69.0 evaluates its legacy TLS helper during rendering. With certManager
-  # enabled it does not render a TLS Secret from the helper. Once the Certificate
-  # is Ready, the helper reads the cert-manager Secret instead of creating a pair.
-  keepTLSSecret: true
+  # Chart 0.69.0 calls vm-operator.certs even in cert-manager mode. These
+  # public markers select the inert branch so Helm never generates a pair.
+  # The helper output is discarded. The only live TLS source is the Certificate.
+  keepTLSSecret: false
+  tls:
+    caCert: unused-with-cert-manager
+    cert: unused-with-cert-manager
+    key: unused-with-cert-manager
 resources:
   requests:
     cpu: 80m

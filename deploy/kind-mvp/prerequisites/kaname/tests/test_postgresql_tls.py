@@ -88,37 +88,6 @@ class CNPGOperatorTLS(unittest.TestCase):
                     self.assertNotIn("commonName", ca)
                     self.assertEqual(server["commonName"], "iori-postgres-rw")
 
-    def test_signed_webhook_key_and_ca_are_wired_to_the_pinned_operator(self):
-        package = Path(os.environ.get("CNPG_CHART") or PACKAGES / "cloudnative-pg-0.30.0.tgz")
-        result = helm("cnpg", package, "prt-cnpg", "--values", str(PREREQUISITES / "cloudnative-pg.yaml"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        docs = {doc["kind"]: doc for doc in resources(result)}
-        pod = docs["Deployment"]["spec"]["template"]["spec"]
-        manager, = pod["containers"]
-        env = {var["name"]: var.get("value") for var in manager["env"]}
-        self.assertEqual(env["MANAGE_WEBHOOK_CONFIGURATIONS"], "false")
-        mount, = (item for item in manager["volumeMounts"] if item["mountPath"] == env["WEBHOOK_CERT_DIR"])
-        self.assertTrue(mount["readOnly"])
-        volume, = (item["secret"] for item in pod["volumes"] if item["name"] == mount["name"])
-        self.assertEqual(volume["defaultMode"], 0o440)
-        self.assertFalse(volume.get("optional", False))
-        self.assertEqual(volume["items"], [{"key": "tls.crt", "path": "apiserver.crt"},
-                                           {"key": "tls.key", "path": "apiserver.key"}])
-        inject = "cert-manager.io/inject-ca-from"
-        for kind in ("MutatingWebhookConfiguration", "ValidatingWebhookConfiguration"):
-            config = docs[kind]
-            self.assertEqual(config["metadata"]["annotations"][inject], "prt-cnpg/iori-kind-cnpg-webhook")
-            self.assertTrue(config["webhooks"])
-            for webhook in config["webhooks"]:
-                self.assertEqual(webhook["failurePolicy"], "Fail")
-                self.assertEqual(webhook["clientConfig"]["service"]["name"], "cnpg-webhook-service")
-
-        issuer_namespace, cert_name = config["metadata"]["annotations"][inject].split("/")
-        certificate = self.inventory(issuer_namespace)[cert_name]
-        self.assertEqual(certificate["secretName"], volume["secretName"])
-        self.assertIn("server auth", certificate["usages"])
-        self.assertIn("cnpg-webhook-service.prt-cnpg.svc", certificate["dnsNames"])
-
 
 if __name__ == "__main__":
     unittest.main()
