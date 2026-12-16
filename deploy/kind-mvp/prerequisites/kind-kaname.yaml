@@ -32,7 +32,16 @@ kaname:
       allowedAudiences:
         - https://openbao.prt-openbao.svc.cluster.local:8200
         - https://kaname.prt-kaname.svc.cluster.local:9096
+  db:
+    clientCertificateAuth: true
+    caSecretName: ""
+    migrationDSNSecretName: ""
+    migrationDSNSecretKey: ""
+    passwordSecretName: ""
+    passwordSecretKey: ""
   env:
+    KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__PASSWORD_FROM_ENV: null
+    KANAME_REPOSITORY__POSTGRES__URL: null
     KANAME_INTERACTIVE_CLIENT_AUDIENCE: https://iori-api.prt-iori.svc.cluster.local
     KANAME_PUBLIC_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
     KANAME_INTERNAL_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
@@ -50,3 +59,4 @@ kaname:
       secretKey: tls.key
     KANAME_JWKS_ENC_KEY: null
     KANAME_SECOND_FACTOR_ENC_KEY: null
+    KANAME_ROLE_WRITER_PASSWORD: null

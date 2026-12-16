@@ -3,7 +3,7 @@ serviceType: ClusterIP
 # Use the installed cert-manager public Gateway certificate for the four Kind hosts.
 kindMaterials: false
 # Set hostname, tlsSecret, and optional port for each enabled listener.
-# Add tls.certificate and tls.privateKey to create the named TLS Secret in this release.
+# Each tlsSecret references the output of a cert-manager Certificate in prt-envoy.
 listeners:
   ioriApi: {}
   ioriVaultLogin: {}

@@ -16,9 +16,11 @@ import yaml
 
 
 CHART = Path(__file__).resolve().parents[1]
+MAILBOX_CHART = CHART.parent / "kaname-test-mailbox"
 RELEASE = "kaname-auth-edge"
 NAMESPACE = "prt-kaname"
 HOST = "auth.kaname-helm.test"
+MAILBOX_HOST = "kaname-mailbox.prt-kaname.svc.cluster.local"
 PROTECTED = {
     ("GET", "/iam/v1/auth/csrf"),
     ("POST", "/iam/v1/auth/register"),
@@ -95,18 +97,24 @@ class AuthenticationEdgeRender(unittest.TestCase):
         for chart, template_path, names in (
             (CHART, "materials.yaml", {"iori-kind-kaname-server": "iori-kind-kaname-server-ca",
                                         "iori-kind-kaname-gateway-login": "iori-kind-kaname-login-edge-ca"}),
-            (CHART.parent / "kaname-test-mailbox", "mailbox.yaml", {"iori-kind-mailbox": "iori-kind-kaname-server-ca"}),
+            (MAILBOX_CHART, "mailbox.yaml", {"tls-kaname-mailbox": "bao-kaname-mailbox"}),
         ):
             with self.subTest(chart=chart.name), TemporaryDirectory() as temporary:
+                is_mailbox = chart == MAILBOX_CHART
                 fixture_chart = Path(temporary) / "chart"
                 shutil.copytree(chart, fixture_chart, ignore=shutil.ignore_patterns("tests"))
                 path = fixture_chart / "templates" / template_path
                 source = path.read_text()
-                for lookup, replacement in (
-                    ('lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name', 'get .fixture.certificates $name'),
-                    ('lookup "v1" "Secret" "prt-kaname" $name', 'get .fixture.secrets $name'),
-                    ('(dict "name"', '(dict "fixture" $.Values.certificateFixture "name"'),
-                ):
+                certificate_lookup = 'lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name'
+                secret_lookup = 'lookup "v1" "Secret" "prt-kaname" $name'
+                if is_mailbox:
+                    self.assertNotIn(secret_lookup, source)
+                    replacements = ((certificate_lookup, 'get ((.Files.Get "fixture.json" | fromJson).certificates) $name'),)
+                else:
+                    replacements = ((certificate_lookup, 'get .fixture.certificates $name'),
+                                    (secret_lookup, 'get .fixture.secrets $name'),
+                                    ('(dict "name"', '(dict "fixture" $.Values.certificateFixture "name"'))
+                for lookup, replacement in replacements:
                     self.assertIn(lookup, source)
                     source = source.replace(lookup, replacement)
                 path.write_text(source)
@@ -120,25 +128,37 @@ class AuthenticationEdgeRender(unittest.TestCase):
                         "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
                                    "notBefore": timestamp(now - timedelta(days=1)), "notAfter": timestamp(now + timedelta(days=1))},
                     }
+                    if is_mailbox:
+                        metadata = fixture["certificates"][name]["metadata"]
+                        metadata["labels"] = {"app.kubernetes.io/managed-by": "Helm"}
+                        metadata["annotations"] = {"meta.helm.sh/release-name": "bao-certificates",
+                                                   "meta.helm.sh/release-namespace": NAMESPACE}
+                        fixture["certificates"][name]["spec"]["dnsNames"] = [MAILBOX_HOST]
+                        continue
                     fixture["secrets"][name] = {
                         "metadata": {"name": name, "namespace": NAMESPACE, "uid": "fixture-secret-uid",
                                      "annotations": {"cert-manager.io/certificate-name": name, "cert-manager.io/issuer-name": issuer,
                                                      "cert-manager.io/issuer-kind": "Issuer", "cert-manager.io/issuer-group": "cert-manager.io"}},
                         "type": "kubernetes.io/tls", "data": {"tls.crt": "ZmFrZQ==", "tls.key": "ZmFrZQ==", "ca.crt": "ZmFrZQ=="},
                     }
-                args = ["helm", "template", chart.name, str(fixture_chart), "-n", NAMESPACE, "--set", "enabled=true,kindMaterials=true"]
-                if chart != CHART:
-                    args += ["--set-string", "portForwardUser=selected-mailbox-user"]
+                release = "kaname-mailbox" if is_mailbox else RELEASE
+                args = ["helm", "template", release, str(fixture_chart), "-n", NAMESPACE, "--set", "enabled=true"]
                 values = Path(temporary) / "fixture.json"
 
                 def render(data):
+                    if is_mailbox:
+                        (fixture_chart / "fixture.json").write_text(json.dumps(data))
+                        return subprocess.run(args, check=False, capture_output=True, text=True)
                     values.write_text(json.dumps({"certificateFixture": data}))
-                    return subprocess.run([*args, "-f", str(values)], check=False, capture_output=True, text=True)
+                    return subprocess.run([*args, "--set", "kindMaterials=true", "-f", str(values)],
+                                          check=False, capture_output=True, text=True)
 
                 ok = render(fixture)
                 self.assertEqual(ok.returncode, 0, ok.stderr)
                 resources = list(yaml.safe_load_all(ok.stdout))
-                if chart == CHART:
+                if is_mailbox:
+                    self.assert_mailbox_resources(resources)
+                else:
                     backends = {resource["metadata"]["name"]: resource["spec"] for resource in resources if resource["kind"] == "Backend"}
                     for backend in backends.values():
                         self.assertEqual(backend["tls"]["caCertificateRefs"],
@@ -147,25 +167,13 @@ class AuthenticationEdgeRender(unittest.TestCase):
                                      {"group": "", "kind": "Secret", "name": "iori-kind-kaname-gateway-login"})
                     self.assertFalse(any(resource["kind"] in {"Secret", "ConfigMap"} for resource in resources))
                     validate_pinned_crds(resources)
-                else:
-                    pod = next(resource for resource in resources if resource["kind"] == "StatefulSet")
-                    volumes = pod["spec"]["template"]["spec"]["volumes"]
-                    sources = next(volume["projected"]["sources"] for volume in volumes if volume["name"] == "tls")
-                    self.assertEqual(sources[0]["secret"], {"name": "iori-kind-mailbox", "items": [
-                        {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
-                    ]})
-                    secrets = [resource for resource in resources if resource["kind"] == "Secret"]
-                    self.assertEqual(len(secrets), 1)
-                    self.assertEqual(secrets[0]["metadata"]["name"], "kaname-mailbox-send-api")
-                    self.assertEqual(set(secrets[0]["data"]), {"send-api.htpasswd"})
-                    binding = next(resource for resource in resources if resource["kind"] == "RoleBinding")
-                    self.assertEqual(binding["subjects"][0]["name"], "selected-mailbox-user")
-
                 name = next(iter(names))
-                for fault in ("absent", "stale", "expired", "different-secret", "different-issuer", "foreign-secret", "no-ca", "immutable"):
+                faults = ("absent", "stale", "expired", "different-secret", "different-issuer")
+                faults += ("different-owner", "different-dns") if is_mailbox else ("foreign-secret", "no-ca", "immutable")
+                for fault in faults:
                     with self.subTest(fault=fault):
                         invalid = deepcopy(fixture)
-                        certificate, secret = invalid["certificates"][name], invalid["secrets"][name]
+                        certificate = invalid["certificates"][name]
                         if fault == "absent":
                             del invalid["certificates"][name]
                         elif fault == "stale":
@@ -176,16 +184,81 @@ class AuthenticationEdgeRender(unittest.TestCase):
                             certificate["spec"]["secretName"] = "foreign"
                         elif fault == "different-issuer":
                             certificate["spec"]["issuerRef"]["name"] = "foreign"
+                        elif fault == "different-owner":
+                            certificate["metadata"]["annotations"]["meta.helm.sh/release-name"] = "foreign"
+                        elif fault == "different-dns":
+                            certificate["spec"]["dnsNames"] = ["foreign.test"]
                         elif fault == "foreign-secret":
-                            secret["metadata"]["annotations"]["cert-manager.io/certificate-name"] = "foreign"
+                            invalid["secrets"][name]["metadata"]["annotations"]["cert-manager.io/certificate-name"] = "foreign"
                         elif fault == "no-ca":
-                            del secret["data"]["ca.crt"]
+                            del invalid["secrets"][name]["data"]["ca.crt"]
                         else:
-                            secret["immutable"] = True
+                            invalid["secrets"][name]["immutable"] = True
                         failed = render(invalid)
                         self.assertNotEqual(failed.returncode, 0)
-                        self.assertIn("Kind TLS", failed.stderr)
+                        self.assertIn("Mailbox TLS" if is_mailbox else "Kind TLS", failed.stderr)
                         self.assertNotIn("ZmFrZQ==", failed.stderr)
+
+    def assert_mailbox_resources(self, resources):
+        indexed = {(r["kind"], r["metadata"]["name"]): r["spec"] for r in resources}
+        self.assertEqual(set(indexed), {("Service", "kaname-mailbox"), ("Service", "kaname-mailbox-pods"),
+                                        ("StatefulSet", "kaname-mailbox"), ("NetworkPolicy", "kaname-mailbox")})
+        endpoints = indexed["Service", "kaname-mailbox"]
+        self.assertEqual(endpoints["type"], "ClusterIP")
+        self.assertEqual(endpoints["ports"], [
+            {"name": "smtps", "protocol": "TCP", "port": 2465, "targetPort": "smtps"},
+            {"name": "https", "protocol": "TCP", "port": 443, "targetPort": "https"},
+        ])
+        stateful = indexed["StatefulSet", "kaname-mailbox"]
+        self.assertEqual(stateful["serviceName"], "kaname-mailbox-pods")
+        self.assertEqual(indexed["Service", stateful["serviceName"]]["clusterIP"], "None")
+        self.assertEqual(endpoints["selector"], stateful["selector"]["matchLabels"])
+        pod = stateful["template"]["spec"]
+        volume = next(v for v in pod["volumes"] if v["name"] == "tls")
+        self.assertEqual(volume["secret"], {"secretName": "tls-kaname-mailbox", "defaultMode": 0o440, "items": [
+            {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+        ]})
+        container, = pod["containers"]
+        self.assertEqual(container["readinessProbe"]["httpGet"], {"path": "/readyz", "port": "https", "scheme": "HTTPS"})
+        env = {entry["name"]: entry.get("value") for entry in container["env"]}
+        self.assertEqual(env["MP_ALLOWED_HOSTS"], MAILBOX_HOST)
+        self.assertEqual(env["MP_DEMO_MODE"], "true")
+        self.assertEqual(env["MP_SMTP_REQUIRE_TLS"], "true")
+        for mode in ("SMTP", "UI"):
+            self.assertEqual(env[f"MP_{mode}_TLS_CERT"], "/etc/mailbox/tls/tls.crt")
+            self.assertEqual(env[f"MP_{mode}_TLS_KEY"], "/etc/mailbox/tls/tls.key")
+        self.assertFalse(any("AUTH" in name for name in env))
+        policy = indexed["NetworkPolicy", "kaname-mailbox"]
+        self.assertEqual(policy["podSelector"]["matchLabels"], endpoints["selector"])
+        self.assertEqual(policy["policyTypes"], ["Ingress", "Egress"])
+        self.assertEqual(policy["ingress"], [
+            {"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-kaname"}},
+                       "podSelector": {"matchLabels": {"app": "kaname"}}}],
+             "ports": [{"protocol": "TCP", "port": 2465}]},
+            {"from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+                       "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-admin",
+                                                       "app.kubernetes.io/instance": "iori-admin",
+                                                       "statefulset.kubernetes.io/pod-name": "iori-admin-0"}}}],
+             "ports": [{"protocol": "TCP", "port": 8025}]},
+        ])
+        self.assertEqual(policy["egress"], [])
+
+    def test_mailbox_rejects_old_secret_values_and_requires_certificate(self):
+        command = ["helm", "template", "kaname-mailbox", str(MAILBOX_CHART), "-n", NAMESPACE]
+        disabled = subprocess.run(command, check=False, capture_output=True, text=True)
+        self.assertEqual(disabled.returncode, 0, disabled.stderr)
+        self.assertEqual(disabled.stdout.strip(), "")
+        for value in ("tls.privateKey=fixture-not-a-key", "kindMaterials=true", "portForwardUser=old-reader"):
+            with self.subTest(value=value):
+                result = subprocess.run([*command, "--set", "enabled=true", "--set", value],
+                                        check=False, capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(value.split("=")[0].split(".")[0], result.stderr)
+                self.assertNotIn("fixture-not-a-key", result.stderr)
+        missing_certificate = subprocess.run([*command, "--set", "enabled=true"],
+                                             check=False, capture_output=True, text=True)
+        self.assertNotEqual(missing_certificate.returncode, 0)
+        self.assertIn("Mailbox TLS requires the bao-certificates Certificate", missing_certificate.stderr)
 
     def test_disabled_has_no_resources(self):
         result = template()

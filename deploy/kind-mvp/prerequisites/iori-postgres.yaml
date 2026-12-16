@@ -9,7 +9,7 @@ postgresql:
   enabled: true
   name: iori-postgres
   instances: 2
-  bootstrapCredentials: true
+  certificateAuthentication: true
   synchronous:
     method: first
     number: 1

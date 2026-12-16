@@ -11,7 +11,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -25,6 +25,13 @@ OPENBAO_CA = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 BOOTSTRAP_PUBLIC = f"{NAMESPACE}/configmaps/bao-certificates-public"
 TLS_TRUST = f"{NAMESPACE}/configmaps/bao-certificates-trust"
 CERTIFICATE = "/apis/cert-manager.io/v1/namespaces/prt-kaname/certificates"
+POSTGRES_CA = {"name": "bao-certificates-trust", "items": [{"key": "kaname-postgres.ca.crt", "path": "ca.crt"}]}
+POSTGRES_CERTS = {
+    "replication": "streaming_replica",
+    "migrator": "kaname_migrator",
+    "runtime": "kaname_runtime",
+    "role-writer": "kaname_role_writer",
+}
 
 
 def configmap(namespace, name, release, data):
@@ -96,6 +103,7 @@ def fixture_documents():
         TLS_TRUST: configmap("prt-kaname", "bao-certificates-trust", "bao-certificates", {
             "root.crt": pem("Uk9PVA=="), "kaname-internal.ca.crt": pem("SU5URVJOQUw="),
             "kaname-server.ca.crt": pem("U0VSVkVS"), "kaname-login-edge.ca.crt": pem("TE9HSU4="),
+            "kaname-postgres.ca.crt": pem("UE9TVEdSRVM="),
         }),
         f"{NAMESPACE}/persistentvolumeclaims": {"apiVersion": "v1", "kind": "PersistentVolumeClaimList", "items": []},
         "/api/v1/persistentvolumes": {"apiVersion": "v1", "kind": "PersistentVolumeList", "items": []},
@@ -109,6 +117,13 @@ def fixture_documents():
         f"{CERTIFICATE}/tls-kaname-bootstrap-signer": certificate("kaname-bootstrap-signer", ["digital signature"],
             privateKey={"algorithm": "ECDSA", "size": 256, "encoding": "PKCS8", "rotationPolicy": "Never"}),
     })
+    postgres_dns = [f"kaname-postgres-{service}{suffix}" for service in ("rw", "ro", "r")
+                    for suffix in ("", ".prt-kaname", ".prt-kaname.svc", ".prt-kaname.svc.cluster.local")]
+    documents[f"{CERTIFICATE}/tls-kaname-postgres-server"] = certificate(
+        "kaname-postgres-server", ["digital signature", "server auth"], dnsNames=postgres_dns)
+    for role, name in POSTGRES_CERTS.items():
+        documents[f"{CERTIFICATE}/tls-kaname-postgres-{role}"] = certificate(
+            f"kaname-postgres-{role}", ["digital signature", "client auth"], commonName=name)
     return documents
 
 
@@ -171,8 +186,8 @@ class KindBaoTest(unittest.TestCase):
         rendered = self.render()
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
         docs = {(doc["kind"], doc["metadata"]["name"]): doc for doc in resources(rendered)}
-        self.assertNotIn(("Secret", "kaname-authn"), docs)
-        self.assertFalse(any("/secrets/" in path and "kaname-postgres-" not in path for path in self.server.requests))
+        self.assertNotIn("Secret", {doc["kind"] for doc in docs.values()})
+        self.assertFalse(any("/secrets/" in path for path in self.server.requests))
         spec = docs["Deployment", "kaname"]["spec"]["template"]["spec"]
         self.assertFalse(spec["automountServiceAccountToken"])
         self.assertEqual(spec["serviceAccountName"], "kaname")
@@ -229,6 +244,107 @@ class KindBaoTest(unittest.TestCase):
         for name in ("jwks-encryption", "second-factor-encryption"):
             self.assertIn(f'contents = "{{{{ with secret \\"platform-secrets/data/prt-kaname/{name}/v1\\" }}}}{{{{ .Data.data.value }}}}{{{{ end }}}}"', hcl)
             self.assertIn(f'destination = "/var/run/kaname/bao-keys/{name}.key"', hcl)
+
+    def check_postgres_dsn(self, dsn, role):
+        uri = urlsplit(dsn)
+        self.assertEqual((uri.scheme, uri.hostname, uri.port, uri.path),
+                         ("postgres", "kaname-postgres-rw.prt-kaname.svc", 5432, "/kaname"))
+        self.assertEqual(uri.username, POSTGRES_CERTS[role])
+        self.assertIsNone(uri.password)
+        mount = f"/etc/kaname/postgres-tls/{role}"
+        self.assertEqual(parse_qs(uri.query), {
+            "sslmode": ["verify-full"], "sslrootcert": ["/etc/kaname/postgres-ca/ca.crt"],
+            "sslcert": [f"{mount}/tls.crt"], "sslkey": [f"{mount}/tls.key"],
+        })
+
+    def test_postgres_certificate_only_contract(self):
+        rendered = self.render("--set", "kaname.authorityProtocol.publicationFollower.enabled=true")
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        docs = {(doc["kind"], doc["metadata"]["name"]): doc for doc in resources(rendered)}
+        cluster = docs["Cluster", "kaname-postgres"]["spec"]
+        self.assertEqual(cluster["bootstrap"]["initdb"]["owner"], "kaname_migrator")
+        self.assertEqual(cluster["bootstrap"]["initdb"]["secret"], {"name": "kaname-cnpg-owner"})
+        self.assertFalse(cluster["enableSuperuserAccess"])
+        self.assertEqual(cluster["certificates"], {
+            "serverCASecret": "kaname-postgres-ca", "clientCASecret": "kaname-postgres-ca",
+            "serverTLSSecret": "tls-kaname-postgres-server", "replicationTLSSecret": "tls-kaname-postgres-replication",
+        })
+        self.assertEqual(cluster["postgresql"], {
+            "pg_hba": [
+                "hostssl kaname kaname_migrator,kaname_runtime all cert",
+                "hostssl kaname kaname_role_writer all cert map=kaname_writer",
+                "host all all all reject",
+                "host replication all all reject",
+            ],
+            "pg_ident": ["kaname_writer kaname_runtime kaname_role_writer",
+                         "kaname_writer kaname_role_writer kaname_role_writer"],
+        })
+        for role in ("runtime", "writer"):
+            spec = docs["DatabaseRole", f"kaname-postgres-{role}"]["spec"]
+            self.assertEqual(spec["password"], {"mode": "setNull"})
+            self.assertTrue(spec["login"])
+            self.assertFalse(spec["superuser"])
+        follower = docs["Deployment", "kaname-authority-publications"]["spec"]["template"]["spec"]
+        self.assertEqual(follower["containers"][0]["name"], "authority-publications")
+        self.check_postgres_dsn(follower["containers"][0]["env"][0]["value"], "migrator")
+        self.assertCountEqual([v["name"] for v in follower["volumes"]], ["postgres-ca", "postgres-tls-migrator"])
+        api = docs["Deployment", "kaname"]["spec"]["template"]["spec"]
+        volumes = {volume["name"]: volume for volume in api["volumes"]}
+        self.assertEqual(volumes["postgres-ca"]["configMap"], POSTGRES_CA)
+        self.assertEqual(volumes["postgres-openssl-ca"]["secret"], {
+            "secretName": "kaname-postgres-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}],
+        })
+        for role in ("migrator", "runtime", "role-writer"):
+            self.assertEqual(volumes[f"postgres-tls-{role}"]["secret"], {
+                "secretName": f"tls-kaname-postgres-{role}", "defaultMode": 0o440,
+                "items": [{"key": key, "path": key} for key in ("tls.crt", "tls.key")],
+            })
+        config = yaml.safe_load(docs["ConfigMap", "kaname-config"]["data"]["config.yaml"])
+        self.check_postgres_dsn(config["repository"]["postgres"]["url"], "runtime")
+        self.assertEqual(config["repository"]["postgres"]["password-from-env"], "")
+        go_client_mounts = {
+            "kaname": {"postgres-ca", "postgres-tls-runtime"},
+            "migrate": {"postgres-ca", "postgres-tls-migrator"},
+            "publish-catalog": {"postgres-ca", "postgres-tls-migrator", "postgres-tls-role-writer"},
+            "complete-publication": {"postgres-ca", "postgres-tls-migrator", "postgres-tls-role-writer"},
+        }
+        psql_clients = ("inspect-database", "prepare-database", "enroll-writer-seats", "confirm-database")
+        for container in api["initContainers"] + api["containers"]:
+            step = container["name"]
+            env = {var["name"]: var for var in container.get("env", [])}
+            self.assertFalse({"PGPASSWORD", "KANAME_DB_PASSWORD", "KANAME_ROLE_WRITER_PASSWORD"}.intersection(env))
+            if step in ("migrate", "publish-catalog", "complete-publication"):
+                self.check_postgres_dsn(env["MIGRATOR_DSN"]["value"], "migrator")
+            if step in ("publish-catalog", "complete-publication"):
+                self.check_postgres_dsn(env["KANAME_EXECUTOR_DSN"]["value"], "role-writer")
+            if step in psql_clients:
+                self.assertEqual(env["PGUSER"]["value"], "kaname_migrator")
+                self.assertEqual(env["PGSSLMODE"]["value"], "verify-full")
+                self.assertEqual(env["PGSSLROOTCERT"]["value"], "/etc/kaname/postgres-openssl-ca/ca.crt")
+                self.assertEqual(env["PGSSLCERT"]["value"], "/etc/kaname/postgres-tls/migrator/tls.crt")
+                self.assertEqual(env["PGSSLKEY"]["value"], "/etc/kaname/postgres-tls/migrator/tls.key")
+            mounts = {m["name"] for m in container.get("volumeMounts", []) if m["name"].startswith("postgres-")}
+            expected = ({"postgres-openssl-ca", "postgres-tls-migrator"}
+                        if step in psql_clients else go_client_mounts.get(step, set()))
+            self.assertEqual(mounts, expected, step)
+
+    def test_rejects_supplied_postgres_credentials_and_wrong_certificate_identity(self):
+        for setting, message in (
+            ("database.passwords.owner=fixture", "leave database.passwords empty"),
+            ("kaname.db.passwordSecretName=fixture", "connection settings must come from kind-kaname.yaml"),
+            ("kaname.env.KANAME_DB_PASSWORD=fixture", "PostgreSQL and SMTP credentials are wired"),
+            ("kaname.env.KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__PASSWORD_FROM_ENV=fixture",
+             "PostgreSQL and SMTP credentials are wired"),
+            ("kaname.secrets.EXTRA.secretName=fixture", "requires only the tls-kaname-bootstrap-signer"),
+        ):
+            with self.subTest(setting=setting):
+                rendered = self.render("--set-string", setting)
+                self.assertNotEqual(rendered.returncode, 0)
+                self.assertIn(message, rendered.stderr)
+        self.server.docs[f"{CERTIFICATE}/tls-kaname-postgres-runtime"]["spec"]["commonName"] = "kaname_migrator"
+        rendered = self.render()
+        self.assertNotEqual(rendered.returncode, 0)
+        self.assertIn("wrong PostgreSQL role identity", rendered.stderr)
 
     def test_rejects_unpinned_image_and_untrusted_config(self):
         cases = [

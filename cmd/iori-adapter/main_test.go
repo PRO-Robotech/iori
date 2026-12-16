@@ -36,6 +36,8 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"controller flags", []string{"openbao-platform-controller", "--config", cfg}, 2, "usage: iori-adapter openbao-platform-controller"},
 		{"certificate namespace", []string{"verify-bao-certificates", "other"}, 1, "unsupported OpenBao certificate namespace"},
 		{"key namespace", []string{"initialize-platform-keys", "other"}, 1, "invalid namespace for platform key initialization"},
+		{"database profile namespace", []string{"publish-cnpg-profile", "prt-openbao"}, 1, "unsupported CNPG profile namespace"},
+		{"database profile flags", []string{"publish-cnpg-profile", "prt-iori", "--config", cfg}, 2, "usage: iori-adapter publish-cnpg-profile NAMESPACE"},
 		{"key flags", []string{"initialize-platform-keys", "prt-iori", "--config", cfg}, 2, "usage: iori-adapter initialize-platform-keys NAMESPACE"},
 		{"proxy", []string{"proxy", "--config", cfg}, 1, "proxy configuration has an unknown JSON property"},
 		{"registry", []string{"registry", "--config", cfg}, 1, "registry owner configuration has an unknown JSON property"},

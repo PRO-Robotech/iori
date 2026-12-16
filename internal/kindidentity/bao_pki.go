@@ -22,17 +22,21 @@ import (
 )
 
 const (
-	kindPKIRootMount = "pki-root"
-	kindPKIRootName  = "Iori Kind Root CA"
-	kindPKIRootTTL   = 365 * 24 * time.Hour
-	kindPKICATTL     = 90 * 24 * time.Hour
-	kindPKILeafTTL   = "24h"
+	kindPKIRootMount      = "pki-root"
+	kindPKIRootName       = "Iori Kind Root CA"
+	kindPKIRootTTL        = 365 * 24 * time.Hour
+	kindPKICATTL          = 90 * 24 * time.Hour
+	kindDatabaseAnchorTTL = kindPKICATTL - 24*time.Hour
+	kindPKILeafTTL        = "24h"
 )
 
 type kindPKIRole struct {
 	name, namespace, authority string
 	dns                        []string
 	uri, commonName            string
+	databaseUser               bool
+	ip                         string
+	dualTLS                    bool
 }
 
 var kindPKIRoles = [...]kindPKIRole{
@@ -53,6 +57,34 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-workload-delivery-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-workload-delivery-edge"},
 	{name: "iori-vault-workload-guard-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-workload-guard-edge"},
 	{name: "iori-vault-route-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-route-edge"},
+	{name: "kaname-postgres-server", namespace: "prt-kaname", authority: "kaname-postgres", dns: []string{"kaname-postgres-r", "kaname-postgres-r.prt-kaname", "kaname-postgres-r.prt-kaname.svc", "kaname-postgres-r.prt-kaname.svc.cluster.local", "kaname-postgres-ro", "kaname-postgres-ro.prt-kaname", "kaname-postgres-ro.prt-kaname.svc", "kaname-postgres-ro.prt-kaname.svc.cluster.local", "kaname-postgres-rw", "kaname-postgres-rw.prt-kaname", "kaname-postgres-rw.prt-kaname.svc", "kaname-postgres-rw.prt-kaname.svc.cluster.local"}},
+	{name: "kaname-postgres-replication", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "streaming_replica", databaseUser: true},
+	{name: "kaname-postgres-migrator", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "kaname_migrator", databaseUser: true},
+	{name: "kaname-postgres-runtime", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "kaname_runtime", databaseUser: true},
+	{name: "kaname-postgres-role-writer", namespace: "prt-kaname", authority: "kaname-postgres", commonName: "kaname_role_writer", databaseUser: true},
+	{name: "iori-postgres-server", namespace: "prt-iori", authority: "iori-postgres", dns: []string{"iori-postgres-r", "iori-postgres-r.prt-iori", "iori-postgres-r.prt-iori.svc", "iori-postgres-r.prt-iori.svc.cluster.local", "iori-postgres-ro", "iori-postgres-ro.prt-iori", "iori-postgres-ro.prt-iori.svc", "iori-postgres-ro.prt-iori.svc.cluster.local", "iori-postgres-rw", "iori-postgres-rw.prt-iori", "iori-postgres-rw.prt-iori.svc", "iori-postgres-rw.prt-iori.svc.cluster.local"}},
+	{name: "iori-postgres-replication", namespace: "prt-iori", authority: "iori-postgres", commonName: "streaming_replica", databaseUser: true},
+	{name: "iori-postgres-migrate", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_migrate", databaseUser: true},
+	{name: "iori-postgres-api", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_api", databaseUser: true},
+	{name: "iori-postgres-vault-route", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_vault_route", databaseUser: true},
+	{name: "iori-postgres-vault-workload-guard", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_vault_workload_guard", databaseUser: true},
+	{name: "iori-postgres-vault-projection-proof", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_vault_projection_proof", databaseUser: true},
+	{name: "iori-postgres-vault-projection-reconcile", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_vault_projection_reconcile", databaseUser: true},
+	{name: "iori-postgres-workload-plan", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_workload_plan", databaseUser: true},
+	{name: "iori-postgres-workload-fence", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_workload_fence", databaseUser: true},
+	{name: "iori-postgres-workload-fence-reader", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_workload_fence_reader", databaseUser: true},
+	{name: "iori-postgres-workload-readback", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_workload_readback", databaseUser: true},
+	{name: "iori-postgres-wal-observer", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_wal_observer", databaseUser: true},
+	{name: "iori-postgres-wal-genesis-consumer", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_wal_genesis_consumer", databaseUser: true},
+	{name: "iori-postgres-db-order-installer", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_installer", databaseUser: true},
+	{name: "iori-postgres-db-order-reader", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_reader", databaseUser: true},
+	{name: "iori-postgres-db-order-lease", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_lease", databaseUser: true},
+	{name: "iori-postgres-db-order-lease-manager", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_lease_manager", databaseUser: true},
+	{name: "zot-server", namespace: "prt-zot", authority: "zot-server", dns: []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, ip: "10.96.0.50"},
+	{name: "envoy-gateway", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-gateway", "envoy-gateway.prt-envoy", "envoy-gateway.prt-envoy.svc", "envoy-gateway.prt-envoy.svc.cluster.local"}, dualTLS: true},
+	{name: "envoy", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, dualTLS: true},
+	{name: "envoy-rate-limit", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, dualTLS: true},
+	{name: "public-gateway", namespace: "prt-envoy", authority: "public-gateway", dns: []string{"iori-api.prt-iori.svc.cluster.local", "iori-registration-login.prt-iori.svc.cluster.local", "iori-vault-portal.prt-iori.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"}},
 }
 
 func kindPKIAuthorities() []string {
@@ -119,6 +151,12 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 		intermediate, err := b.prepareKindIntermediate(ctx, token, mount, root.IssuerID, rootCA, rootPEM, keys)
 		if err != nil {
 			return nil, fmt.Errorf("OpenBao Kind %s: %w", role.name, err)
+		}
+		if isDatabaseIssuer(role.authority) {
+			anchors[role.authority+".anchor.crt"], err = b.databaseAnchor(ctx, token, mount, intermediate, rootCA)
+			if err != nil {
+				return nil, fmt.Errorf("OpenBao Kind %s: %w", role.name, err)
+			}
 		}
 		if err := b.configureKindPKILeaf(ctx, token, mount, role, intermediate.IssuerID); err != nil {
 			return nil, err
@@ -225,7 +263,53 @@ func (b baoClient) prepareKindIntermediate(
 		return kindPKIIssuerData{}, errors.New("unexpected persisted intermediate CA")
 	}
 	keys[keyHash] = true
-	return kindPKIIssuerData{Certificate: certPEM, IssuerID: issuerID}, nil
+	return kindPKIIssuerData{Certificate: certPEM, IssuerID: issuerID, KeyID: generated.Data.KeyID}, nil
+}
+
+func isDatabaseIssuer(authority string) bool {
+	return authority == "kaname-postgres" || authority == "iori-postgres"
+}
+
+// PostgreSQL uses OpenSSL without partial-chain verification. Publish the
+// self-signed representation of this database's issuing key for its trust
+// store. Never give PostgreSQL the platform root: both DBs use the same
+// streaming_replica CN. All leaf roles still reference the signed issuer.
+func (b baoClient) databaseAnchor(ctx context.Context, token, mount string, issuer kindPKIIssuerData, root *x509.Certificate) (string, error) {
+	authority := strings.TrimPrefix(mount, "pki-")
+	intermediate, err := kindIntermediate(root, issuer.Certificate, authority, time.Now())
+	if err != nil || !isDatabaseIssuer(authority) {
+		return "", errors.New("invalid OpenBao database issuer")
+	}
+	var generated kindPKIResponse[kindPKIIssuerData]
+	if err := b.writeKindPKI(ctx, token, mount+"/root/generate/existing", map[string]any{
+		"common_name": intermediate.Subject.CommonName, "key_ref": issuer.KeyID, "format": "pem",
+		"ttl": kindDatabaseAnchorTTL.String(), "max_path_length": 0, "exclude_cn_from_sans": true,
+	}, &generated); err != nil {
+		return "", err
+	}
+	candidate := generated.Data
+	defer clear(candidate.PrivateKey)
+	anchor, err := kindDatabaseAnchor(intermediate, candidate.Certificate, time.Now())
+	if err != nil || len(candidate.PrivateKey) != 0 || candidate.KeyID != issuer.KeyID ||
+		!entityID.MatchString(candidate.IssuerID) || candidate.IssuerID == issuer.IssuerID ||
+		!sameKindPKICert(candidate.IssuingCA, anchor) || time.Until(anchor.NotAfter) < kindDatabaseAnchorTTL-2*time.Minute {
+		return "", errors.New("invalid OpenBao database trust anchor")
+	}
+	// The temporary issuer is never used to sign leaves. Remove only its
+	// certificate record and verify the shared key and original chain again.
+	if err := b.call(ctx, http.MethodDelete, mount+"/issuer/"+candidate.IssuerID, token, nil, nil); err != nil {
+		return "", err
+	}
+	var stored kindPKIResponse[kindPKIIssuerData]
+	if err := b.call(ctx, http.MethodGet, mount+"/issuer/default", token, nil, &stored); err != nil {
+		return "", err
+	}
+	defer clear(stored.Data.PrivateKey)
+	if len(stored.Data.PrivateKey) != 0 || stored.Data.IssuerID != issuer.IssuerID || stored.Data.KeyID != issuer.KeyID ||
+		!sameKindPKICert(stored.Data.Certificate, intermediate) || !kindPKIChain(stored.Data.Chain, intermediate, root) {
+		return "", errors.New("unexpected OpenBao database issuing chain")
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: anchor.Raw})), nil
 }
 
 func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string, role kindPKIRole, issuerID string) error {
@@ -243,9 +327,9 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		"require_cn": role.commonName != "", "use_csr_common_name": false, "use_csr_sans": false,
 		"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false,
 		"allow_bare_domains": len(domains) != 0, "allowed_domains": domains, "allowed_domains_template": false,
-		"allow_subdomains": false, "allow_glob_domains": false, "allow_wildcard_certificates": false, "enforce_hostnames": true,
-		"allow_ip_sans": false, "allowed_uri_sans": uris, "allowed_uri_sans_template": false, "allowed_other_sans": []string{},
-		"server_flag": len(role.dns) != 0, "client_flag": len(role.dns) == 0 && role.uri != "", "code_signing_flag": false, "email_protection_flag": false,
+		"allow_subdomains": false, "allow_glob_domains": false, "allow_wildcard_certificates": false, "enforce_hostnames": !role.databaseUser,
+		"allow_ip_sans": role.ip != "", "allowed_uri_sans": uris, "allowed_uri_sans_template": false, "allowed_other_sans": []string{},
+		"server_flag": len(role.dns) != 0, "client_flag": role.dualTLS || len(role.dns) == 0 && (role.uri != "" || role.databaseUser), "code_signing_flag": false, "email_protection_flag": false,
 		"basic_constraints_valid_for_non_ca": true, "generate_lease": false, "not_before_bound": "forbid", "not_after_bound": "forbid",
 	}, nil); err != nil {
 		return err
@@ -286,6 +370,10 @@ func kindPKIIssuerPolicy(path string, role kindPKIRole) (string, error) {
 	if role.uri != "" {
 		required = append(required, "uri_sans")
 		allowed["uri_sans"] = []string{role.uri}
+	}
+	if role.ip != "" {
+		required = append(required, "ip_sans")
+		allowed["ip_sans"] = []string{role.ip}
 	}
 	if role.commonName != "" {
 		required = append(required, "common_name", "exclude_cn_from_sans")

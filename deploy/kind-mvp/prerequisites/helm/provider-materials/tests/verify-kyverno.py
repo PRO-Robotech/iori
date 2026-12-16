@@ -298,6 +298,11 @@ def verify_materials(root):
         require(body.count(lookup) == 1, "the scoped Zot lookup changed")
         body = body.replace(lookup, "get .Values.lookupFixture " + json.dumps(field))
     template.write_text(body)
+    trust_template = fixture / "templates/zot-public.yaml"
+    source_lookup = 'lookup "v1" "ConfigMap" "prt-zot" "bao-certificates-trust"'
+    trust_body = trust_template.read_text()
+    require(trust_body.count(source_lookup) == 1, "the public workload trust lookup changed")
+    trust_template.write_text(trust_body.replace(source_lookup, 'get .Values.lookupFixture "baoTrust"'))
     schema = fixture / "values.schema.json"
     properties = json.loads(schema.read_bytes())
     properties["properties"]["lookupFixture"] = {"type": "object"}
@@ -324,7 +329,19 @@ def verify_materials(root):
     values.write_text(json.dumps({"lookupFixture": {"reader": source["reader"]}}))
     render(*args, refusal="Install the Zot CA")
 
-    values.write_text(json.dumps({"lookupFixture": {"ca": source["ca"]}}))
+    trust = {
+        "immutable": True,
+        "metadata": {
+            "name": "bao-certificates-trust", "namespace": "prt-zot",
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {
+                "meta.helm.sh/release-name": "bao-certificates",
+                "meta.helm.sh/release-namespace": "prt-zot",
+            },
+        },
+        "data": {"zot-server.ca.crt": source["ca"]["data"]["ca.crt"], "unrelated.ca.crt": "not projected"},
+    }
+    values.write_text(json.dumps({"lookupFixture": {"baoTrust": trust}}))
     rotating, = render(*args, "--set", "kyvernoWorkloadIdentity=true")
     require(rotating["kind"] == "ConfigMap" and rotating["metadata"]["name"] == CA_CONFIGMAP
             and set(rotating["data"]) == {"ca.crt", "docker-config.json"}

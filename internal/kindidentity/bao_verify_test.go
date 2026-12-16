@@ -9,6 +9,7 @@ import (
 	"errors"
 	"maps"
 	"math/big"
+	"net"
 	"net/url"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	if validateKindAnchors(anchors, now.Add(kindPKICATTL)) == nil {
 		t.Fatal("accepted expired issuer")
 	}
-	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "other.pem"} {
+	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
 		bad[key] = anchors["iori-server.ca.crt"]
 		if validateKindAnchors(bad, now) == nil {
@@ -46,9 +47,18 @@ func TestBaoCertificateProjection(t *testing.T) {
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		}
 		spec.DNSNames = role.dns
+		if role.ip != "" {
+			spec.IPAddresses = []net.IP{net.ParseIP(role.ip)}
+		}
+		if role.dualTLS {
+			spec.ExtKeyUsage = append(spec.ExtKeyUsage, x509.ExtKeyUsageClientAuth)
+		}
 		if role.commonName != "" {
 			spec.Subject.CommonName = role.commonName
 			spec.ExtKeyUsage = nil
+			if role.databaseUser {
+				spec.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+			}
 		}
 		if role.uri != "" {
 			u, err := url.Parse(role.uri)
@@ -80,8 +90,17 @@ func TestBaoCertificateProjection(t *testing.T) {
 			func(c *x509.Certificate) { c.Subject.CommonName = "arbitrary" },
 			func(c *x509.Certificate) { c.DNSNames = append(c.DNSNames, "*.svc") },
 			func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageAny} },
+			func(c *x509.Certificate) {
+				if role.databaseUser {
+					c.ExtKeyUsage = nil
+				} else {
+					c.IsCA = true
+					c.BasicConstraintsValid = true
+				}
+			},
 			func(c *x509.Certificate) { c.NotAfter = now.Add(48 * time.Hour) },
 			func(c *x509.Certificate) { c.EmailAddresses = []string{"other@example.com"} },
+			func(c *x509.Certificate) { c.IPAddresses = []net.IP{net.ParseIP("10.96.0.51")} },
 		} {
 			bad := *spec
 			edit(&bad)
@@ -102,7 +121,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		}
 		return []byte(value), nil
 	}
-	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao"} {
+	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy"} {
 		if err := verifyBaoCertificates(ns, now.Add(time.Hour), read); err != nil {
 			t.Fatal(err)
 		}

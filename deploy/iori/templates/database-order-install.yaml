@@ -1,3 +1,7 @@
+{{- define "iori.databaseOrderCertificateSecret" -}}
+{{- printf "tls-iori-postgres-%s" (. | trimPrefix "iori_" | replace "_" "-") -}}
+{{- end -}}
+
 {{- define "iori.databaseOrderKindTarget" -}}
 {{- $namespace := .Release.Namespace }}
 {{- $wal := .Values.walAdmission | default dict }}
@@ -26,9 +30,13 @@
                 (regexMatch `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$` ($cluster.metadata.uid | default ""))) }}
 {{- fail "database order requires a committed physical PostgreSQL identity" }}
 {{- end }}
-{{- dict "clusterUid" $cluster.metadata.uid "admissionUid" $admission.metadata.uid
+{{- $identity := dict "clusterUid" $cluster.metadata.uid "admissionUid" $admission.metadata.uid
          "genesisIntakeIdentity" $admission.spec.genesisIntakeIdentity "systemIdentifier" $system
-         "databaseName" $initdb.database | toJson }}
+         "databaseName" $initdb.database }}
+{{- if eq (include "iori.cnpgCertificateAuthentication" $cluster) "true" }}
+  {{- $_ := set $identity "certificateAuthentication" true }}
+{{- end }}
+{{- $identity | toJson }}
 {{- end -}}
 
 {{- define "iori.databaseOrderInstallMaterial" -}}
@@ -74,7 +82,8 @@
 {{- $_ := set $hashes $key ($script | sha256sum) -}}
 {{- end -}}
 {{- dict "name" $name "databaseName" $inventory.databaseName "serverHost" $inventory.serverHost "serverCA" $inventory.serverCASecret
-         "image" $inventory.image "imagePullSecrets" $inventory.imagePullSecrets "hashes" $hashes | toJson -}}
+         "image" $inventory.image "imagePullSecrets" $inventory.imagePullSecrets "hashes" $hashes
+         "certificateAuthentication" ($target.certificateAuthentication | default false) | toJson -}}
 {{- end -}}
 
 {{- define "iori.databaseOrderInitContainer" -}}
@@ -112,7 +121,9 @@
   volumeMounts:
     - {name: database-order-scripts, mountPath: /etc/iori/db-order, readOnly: true}
     - {name: database-order-material, mountPath: /var/run/iori/db-order, readOnly: true}
+    {{- if not .certificateAuthentication }}
     - {name: database-order-work, mountPath: /work}
+    {{- end }}
 {{- end -}}
 
 {{- define "iori.databaseOrderInitVolumes" -}}
@@ -128,16 +139,22 @@
       - secret:
           name: {{ .serverCA | quote }}
           items: [{key: ca.crt, path: ca.crt}]
+      {{- range list "installer" "reader" }}
       - secret:
-          name: iori-db-order-installer-login
-          items: [{key: username, path: installer/username}, {key: password, path: installer/password}]
-      - secret:
-          name: iori-db-order-reader-login
-          items: [{key: username, path: reader/username}, {key: password, path: reader/password}]
+          {{- if $.certificateAuthentication }}
+          name: {{ include "iori.databaseOrderCertificateSecret" (printf "iori_db_order_%s" .) }}
+          items: [{key: tls.crt, path: {{ printf "%s/tls.crt" . }}}, {key: tls.key, path: {{ printf "%s/tls.key" . }}}]
+          {{- else }}
+          name: {{ printf "iori-db-order-%s-login" . }}
+          items: [{key: username, path: {{ printf "%s/username" . }}}, {key: password, path: {{ printf "%s/password" . }}}]
+          {{- end }}
+      {{- end }}
+{{- if not .certificateAuthentication }}
 - name: database-order-work
   emptyDir:
     medium: Memory
     sizeLimit: 1Mi
+{{- end }}
 {{- end -}}
 
 {{- $order := .Values.databaseOrder | default dict -}}
@@ -157,6 +174,7 @@
 {{- $namespace := .Release.Namespace }}
 {{- $clusterName := .Values.postgresql.name }}
 {{- $target := include "iori.databaseOrderKindTarget" . | fromJson }}
+{{- $certificateAuthentication := $target.certificateAuthentication | default false }}
 {{- $scope := $order.scope | default dict }}
 {{- $installation := .Values.installationId }}
 {{- $account := required "databaseOrder.scope.accountId is required" $scope.accountId }}
@@ -183,6 +201,9 @@
 {{- end }}
 {{- $manager := $order.leaseManagerEnabled | default false }}
 {{- $serverCA := $order.caSecret | default (printf "%s-ca" $clusterName) }}
+{{- if and $certificateAuthentication (ne $serverCA "iori-postgres-ca") }}
+{{- fail "databaseOrder.caSecret must use the CNPG CA from the Kind certificate profile" }}
+{{- end }}
 {{- if not (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $serverCA) }}
 {{- fail "databaseOrder.caSecret must be a DNS label" }}
 {{- end }}
@@ -256,7 +277,7 @@ spec:
   inherit: {{ not (empty .groups) }}
   inRoles: {{ .groups | toJson }}
   password:
-    {{- if .enabled }}
+    {{- if and .enabled (not $certificateAuthentication) }}
     mode: generate
     secret: {{ .secret | quote }}
     {{- else }}
@@ -278,7 +299,10 @@ metadata:
     iori.pro-robotech.io/database-order-profile: {{ $profileDigest | quote }}
 immutable: true
 data:
-  inventory.json: {{ dict "installationId" $installation "accountId" $account "projectId" $project "applicationId" $application "environmentId" $environment "profileDigest" $profileDigest "databaseName" $target.databaseName "readerRole" "iori_db_order_reader" "readerSecret" "iori-db-order-reader-login" "leaseSignerRole" "iori_db_order_lease" "leaseSignerSecret" "iori-db-order-lease-login" "leaseManagerEnabled" $manager "leaseManagerRole" "iori_db_order_lease_manager" "leaseManagerSecret" "iori-db-order-lease-manager-login" "serverCASecret" $serverCA "serverHost" (printf "%s-rw.%s.svc" $clusterName $namespace) "target" $target "readerReleaseName" $readerRelease "signerReleaseName" $signerRelease "image" $image "imagePullSecrets" ($order.imagePullSecrets | default list) | toJson | quote }}
+  {{- $readerSecret := ternary (include "iori.databaseOrderCertificateSecret" "iori_db_order_reader") "iori-db-order-reader-login" $certificateAuthentication }}
+  {{- $leaseSecret := ternary (include "iori.databaseOrderCertificateSecret" "iori_db_order_lease") "iori-db-order-lease-login" $certificateAuthentication }}
+  {{- $managerSecret := ternary (include "iori.databaseOrderCertificateSecret" "iori_db_order_lease_manager") "iori-db-order-lease-manager-login" $certificateAuthentication }}
+  inventory.json: {{ dict "installationId" $installation "accountId" $account "projectId" $project "applicationId" $application "environmentId" $environment "profileDigest" $profileDigest "databaseName" $target.databaseName "readerRole" "iori_db_order_reader" "readerSecret" $readerSecret "leaseSignerRole" "iori_db_order_lease" "leaseSignerSecret" $leaseSecret "leaseManagerEnabled" $manager "leaseManagerRole" "iori_db_order_lease_manager" "leaseManagerSecret" $managerSecret "serverCASecret" $serverCA "serverHost" (printf "%s-rw.%s.svc" $clusterName $namespace) "target" $target "readerReleaseName" $readerRelease "signerReleaseName" $signerRelease "image" $image "imagePullSecrets" ($order.imagePullSecrets | default list) | toJson | quote }}
   install.sql: |-
     BEGIN;
     SET LOCAL search_path = pg_catalog, pg_temp;
@@ -375,6 +399,10 @@ data:
     umask 077
     export LC_ALL=C
 
+    {{- if $certificateAuthentication }}
+    export PGUSER=iori_db_order_installer
+    export PGSSLCERT=/var/run/iori/db-order/installer/tls.crt PGSSLKEY=/var/run/iori/db-order/installer/tls.key
+    {{- else }}
     passfile() {
         [ "$(cat "/var/run/iori/db-order/$2/username")" = "$1" ]
         test "$(wc -c < "/var/run/iori/db-order/$2/password")" -le 4096
@@ -397,6 +425,7 @@ data:
     passfile iori_db_order_installer installer
     passfile iori_db_order_reader reader
     export PGUSER=iori_db_order_installer PGPASSFILE=/work/installer.pgpass
+    {{- end }}
     attempts=0
     while [ "$(psql -XqwAt -c "SELECT count(*) = 6 AND pg_catalog.pg_has_role('iori_db_order_reader','iori_db_order_metadata','USAGE') FROM pg_catalog.pg_roles WHERE rolname IN ('iori_db_order_runtime','iori_db_order_metadata','iori_db_order_effect_runtime','iori_db_order_qualification','iori_openbao_lease_signer','iori_openbao_lease_manager')" 2>/dev/null)" != t ]; do
         attempts=$((attempts + 1))
@@ -409,7 +438,12 @@ data:
     # The exact SQL profile and role/scope locks admit only a matching replay
     # if the preceding attempt committed but its reply was lost.
     psql -Xqw -v ON_ERROR_STOP=1 -o /dev/null -f /etc/iori/db-order/install.sql
+    {{- if $certificateAuthentication }}
+    export PGUSER=iori_db_order_reader
+    export PGSSLCERT=/var/run/iori/db-order/reader/tls.crt PGSSLKEY=/var/run/iori/db-order/reader/tls.key
+    {{- else }}
     export PGUSER=iori_db_order_reader PGPASSFILE=/work/reader.pgpass
+    {{- end }}
     if [ "$(psql -XqwAt -v ON_ERROR_STOP=1 -f /etc/iori/db-order/verify.sql)" != t ]; then
         echo 'database order reader did not verify the exact Environment inventory and read-only profile' >&2
         exit 1

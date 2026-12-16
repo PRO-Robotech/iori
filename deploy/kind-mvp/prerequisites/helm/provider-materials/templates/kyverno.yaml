@@ -2,15 +2,18 @@
 {{- if ne .Release.Namespace "prt-kyverno" -}}
 {{- fail "Install the Kyverno materials in prt-kyverno." -}}
 {{- end -}}
+{{- $certificate := "" -}}
+{{- if .Values.kyvernoWorkloadIdentity -}}
+{{- $certificate = include "provider-materials.zotPublicCA" . -}}
+{{- else -}}
 {{- $ca := lookup "v1" "ConfigMap" "prt-zot" "zot-ca" -}}
 {{- if not (and $ca (not $ca.metadata.deletionTimestamp)) -}}
 {{- fail "Install the Zot CA through Helm before installing the Kyverno materials." -}}
 {{- end -}}
-{{- $certificate := get ($ca.data | default dict) "ca.crt" | trim -}}
+{{- $certificate = get ($ca.data | default dict) "ca.crt" | trim -}}
 {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` $certificate) -}}
 {{- fail "The Zot CA ConfigMap must contain a single public PEM certificate." -}}
 {{- end -}}
-{{- if not .Values.kyvernoWorkloadIdentity -}}
 {{- $reader := lookup "v1" "Secret" "prt-zot" "zot-iori-reader" -}}
 {{- if not (and $reader (eq $reader.type "kubernetes.io/basic-auth") (not $reader.metadata.deletionTimestamp)) -}}
 {{- fail "Install the Zot CA and scoped reader through Helm before installing the Kyverno materials." -}}
@@ -40,7 +43,7 @@ metadata:
   namespace: {{ .Release.Namespace }}
 immutable: true
 data:
-  ca.crt: {{ printf "%s\n" $certificate | quote }}
+  ca.crt: {{ printf "%s\n" (trim $certificate) | quote }}
   {{- if .Values.kyvernoWorkloadIdentity }}
   docker-config.json: {{ dict "credHelpers" (dict "zot.prt-zot.svc.cluster.local:5000" "iori-zot") | toJson | quote }}
   {{- end }}

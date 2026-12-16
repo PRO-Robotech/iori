@@ -75,7 +75,8 @@ def assemble(repository, output):
         patch_hashes = []
         for subject, filename in (("PostgreSQL CA", "postgres-ca.patch"),
                                   ("Migration sidecar", "migration-sidecar.patch"),
-                                  ("Publication lifecycle", "publication-lifecycle.patch")):
+                                  ("Publication lifecycle", "publication-lifecycle.patch"),
+                                  ("Kind PostgreSQL mTLS", "postgres-mtls.patch")):
             patch = HERE / "patches" / filename
             subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)

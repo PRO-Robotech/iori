@@ -1,0 +1,233 @@
+--- a/templates/_helpers.tpl
++++ b/templates/_helpers.tpl
+@@ -79,10 +79,10 @@
+ {{- if not $db.host -}}
+ {{- $missing = append $missing "  db.host                — сетевое имя узла Postgres (Service/DNS-имя вашего кластера).\n                           Подаётся также переменной KANAME_REPOSITORY__POSTGRES__URL — адресом целиком." -}}
+ {{- end -}}
+-{{- if not $db.passwordSecretName -}}
++{{- if and (not $db.clientCertificateAuth) (not $db.passwordSecretName) -}}
+ {{- $missing = append $missing "  db.passwordSecretName  — имя объекта Secret с паролем к этой базе.\n                           Переменной окружения НЕТ: величина живёт только в профиле чарта." -}}
+ {{- end -}}
+-{{- if not $db.passwordSecretKey -}}
++{{- if and (not $db.clientCertificateAuth) (not $db.passwordSecretKey) -}}
+ {{- $missing = append $missing "  db.passwordSecretKey   — ключ внутри этого Secret, под которым лежит пароль.\n                           Переменной окружения НЕТ: величина живёт только в профиле чарта." -}}
+ {{- end -}}
+ {{/* kaname#1034: отдельный migrator DSN требует полной пары координат. */}}
+@@ -627,11 +627,19 @@
+
+ {{- define "kaname-svc.databaseCAVolume" -}}
+ - name: postgres-ca
++  {{- if .Values.db.clientCertificateAuth }}
++  configMap:
++    name: bao-certificates-trust
++    items:
++      - key: kaname-postgres.ca.crt
++        path: ca.crt
++  {{- else }}
+   secret:
+     secretName: {{ .Values.db.caSecretName | quote }}
+     items:
+       - key: {{ .Values.db.caSecretKey | default "ca.crt" | quote }}
+         path: ca.crt
++  {{- end }}
+ {{- end -}}
+
+ {{- define "kaname-svc.databaseCAMount" -}}
+--- a/templates/configmap.yaml
++++ b/templates/configmap.yaml
+@@ -198,7 +198,11 @@
+     repository:
+       type: POSTGRES
+       postgres:
++        {{- if .Values.db.clientCertificateAuth }}
++        url: {{ include "kaname-installation.kindPostgresDSN" (list .Values.db.user "runtime") | quote }}
++        {{- else }}
+         url: {{ printf "postgres://%s@%s:%v/%s" .Values.db.user .Values.db.host .Values.db.port .Values.db.name | quote }}
++        {{- end }}
+         max-conns: {{ default 0 .Values.repository.postgres.maxConns }}
+         {{- /* ЧИТАЮЩАЯ РЕПЛИКА — необязательная исходящая полоса, и объявить её
+         поставкой было НЕЧЕМ (найдено гейтом обратного направления, kacho#2474): ключ
+@@ -215,7 +219,11 @@
+         # в PRO-Robotech/kacho) читает профили зонта, а не этот чарт, — тем
+         # важнее, что он не производит открытый текст сам.
+         ssl-mode: {{ required "repository.postgres.sslMode не задан: канал к Postgres обязан быть объявлен явно (disable|require|verify-ca|verify-full); пустое значение молча дало бы открытый текст" .Values.repository.postgres.sslMode | quote }}
++        {{- if .Values.db.clientCertificateAuth }}
++        password-from-env: ""
++        {{- else }}
+         password-from-env: KANAME_DB_PASSWORD
++        {{- end }}
+
+     {{- if and (hasKey .Values "registrationAccountWriters") (not (kindIs "invalid" .Values.registrationAccountWriters)) }}
+     {{- $writers := .Values.registrationAccountWriters }}
+--- a/templates/deployment.yaml
++++ b/templates/deployment.yaml
+@@ -246,8 +246,9 @@
+         {{- include "kaname-installation.publicationVolumes" .Installation | nindent 8 }}
+         {{- if .Installation.kindIdentity }}
+         {{- include "kaname-installation.kindBaoVolumes" .Installation | nindent 8 }}
++        {{- include "kaname-installation.kindPostgresVolumes" .Installation | nindent 8 }}
+         {{- end }}
+-        {{- if .Values.db.caSecretName }}
++        {{- if or .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+         {{- include "kaname-svc.databaseCAVolume" . | nindent 8 }}
+         {{- end }}
+         - name: config
+@@ -355,20 +356,26 @@
+             readOnlyRootFilesystem: true
+             capabilities:
+               drop: ["ALL"]
+-          {{- $mountMigrationConfig := not (or .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey) }}
+-          {{- if or $mountMigrationConfig .Values.db.caSecretName }}
++          {{- $mountMigrationConfig := not (or .Values.db.clientCertificateAuth .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey) }}
++          {{- if or $mountMigrationConfig .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+           volumeMounts:
+             {{- if $mountMigrationConfig }}
+             - name: config
+               mountPath: /etc/kaname
+               readOnly: true
+             {{- end }}
+-            {{- if .Values.db.caSecretName }}
++            {{- if or .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+             {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
+             {{- end }}
++            {{- if .Values.db.clientCertificateAuth }}
++            {{- include "kaname-installation.kindPostgresClientMount" "migrator" | nindent 12 }}
++            {{- end }}
+           {{- end }}
+           env:
+-            {{- if or .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey }}
++            {{- if .Values.db.clientCertificateAuth }}
++            - name: MIGRATOR_DSN
++              value: {{ include "kaname-installation.kindPostgresDSN" (list "kaname_migrator" "migrator") | quote }}
++            {{- else if or .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey }}
+             - name: MIGRATOR_DSN
+               valueFrom:
+                 secretKeyRef:
+@@ -411,7 +418,7 @@
+               mountPath: {{ $mmDir | quote }}
+               readOnly: true
+             {{- end }}
+-            {{- if .Values.db.caSecretName }}
++            {{- if or .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+             {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
+             {{- end }}
+           {{- end }}
+@@ -509,6 +516,7 @@
+             {{- if .Installation.kindIdentity }}
+             - {name: bao-keys, mountPath: /var/run/kaname/bao-keys, readOnly: true}
+             - {name: iori-hook, mountPath: /var/run/iori/hook, readOnly: true}
++            {{- include "kaname-installation.kindPostgresClientMount" "runtime" | nindent 12 }}
+             - name: tls-login-edge-ca
+               mountPath: /etc/kaname/tls/login-edge
+               readOnly: true
+@@ -516,7 +524,7 @@
+             - name: config
+               mountPath: /etc/kaname
+               readOnly: true
+-            {{- if .Values.db.caSecretName }}
++            {{- if or .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+             {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
+             {{- end }}
+             {{- if $tls.secretName }}
+@@ -537,11 +545,13 @@
+           env:
+             - name: KANAME_CONFIG_PATH
+               value: /etc/kaname/config.yaml
++            {{- if not .Values.db.clientCertificateAuth }}
+             - name: KANAME_DB_PASSWORD
+               valueFrom:
+                 secretKeyRef:
+                   name: {{ .Values.db.passwordSecretName }}
+                   key: {{ .Values.db.passwordSecretKey }}
++            {{- end }}
+             {{- if (index .Values.env "KANAME_REST_UPSTREAM_MTLS_ENABLE") }}
+             # Имя, по которому фронт сверяет сертификат СОБСТВЕННОГО слушателя.
+             # ВЫЧИСЛЯЕТСЯ шаблоном, а не выписывается в профиле: дозвон идёт в
+@@ -563,10 +573,13 @@
+               value: "true"
+             {{- end }}
+             {{- range $k, $v := .Values.env }}
++            {{- if not (kindIs "invalid" $v) }}
+             - name: {{ $k }}
+               value: {{ $v | quote }}
+             {{- end }}
++            {{- end }}
+             {{- range $k, $v := .Values.secrets }}
++            {{- if not (kindIs "invalid" $v) }}
+             # ВЕЛИЧИНА ЖИВЁТ В СЕКРЕТЕ, А НЕ В ПРОФИЛЕ. Общий сговор с провайдером
+             # личности и ключ обёртки ключницы страж старта требует непустыми в
+             # боевом режиме, но профиль чарта отслеживается git — значит их место
+@@ -577,6 +590,7 @@
+                   name: {{ required (printf "secrets.%s.secretName не задан" $k) $v.secretName | quote }}
+                   key: {{ required (printf "secrets.%s.secretKey не задан" $k) $v.secretKey | quote }}
+             {{- end }}
++            {{- end }}
+           # ГОТОВНОСТЬ СПРАШИВАЕТСЯ ПО ТОМУ, ЧТО СЕРВИС СТРОИТ. `/readyz` живёт на
+           # диагностической поверхности и отражает коннект к базе, версию схемы и
+           # поднятый LRO-worker; `/healthz` там же — чистая живость. Прежде оба
+--- a/templates/authority-publication-follower.yaml
++++ b/templates/authority-publication-follower.yaml
+@@ -5,9 +5,7 @@
+ {{- $follower := $authority.publicationFollower | default dict -}}
+ {{- if include "kaname-svc.blockEnabled" (list $ "authorityProtocol.publicationFollower") }}
+ {{- include "kaname-svc.requireOperatorSuppliedNames" . -}}
+-{{- $secretName := required "authorityProtocol.publicationFollower.enabled требует db.migrationDSNSecretName" .Values.db.migrationDSNSecretName -}}
+-{{- $secretKey := required "authorityProtocol.publicationFollower.enabled требует db.migrationDSNSecretKey" .Values.db.migrationDSNSecretKey -}}
+-{{- $interval := required "authorityProtocol.publicationFollower.interval обязателен" $follower.interval -}}
++{{- $interval := required "authorityProtocol.publicationFollower.interval обязателен" $follower.interval }}
+ apiVersion: apps/v1
+ kind: Deployment
+ metadata:
+@@ -40,9 +38,12 @@
+         fsGroup: 65532
+         seccompProfile:
+           type: RuntimeDefault
+-      {{- if .Values.db.caSecretName }}
++      {{- if or .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+       volumes:
+         {{- include "kaname-svc.databaseCAVolume" . | nindent 8 }}
++        {{- if .Values.db.clientCertificateAuth }}
++        {{- include "kaname-installation.kindPostgresClientVolume" "migrator" | nindent 8 }}
++        {{- end }}
+       {{- end }}
+       containers:
+         - name: authority-publications
+@@ -52,18 +53,25 @@
+           args: ["--interval", {{ $interval | quote }}]
+           env:
+             - name: MIGRATOR_DSN
++              {{- if .Values.db.clientCertificateAuth }}
++              value: {{ include "kaname-installation.kindPostgresDSN" (list "kaname_migrator" "migrator") | quote }}
++              {{- else }}
+               valueFrom:
+                 secretKeyRef:
+-                  name: {{ .Values.db.migrationDSNSecretName | quote }}
+-                  key: {{ .Values.db.migrationDSNSecretKey | quote }}
++                  name: {{ required "authorityProtocol.publicationFollower.enabled требует db.migrationDSNSecretName" .Values.db.migrationDSNSecretName | quote }}
++                  key: {{ required "authorityProtocol.publicationFollower.enabled требует db.migrationDSNSecretKey" .Values.db.migrationDSNSecretKey | quote }}
++              {{- end }}
+           securityContext:
+             allowPrivilegeEscalation: false
+             readOnlyRootFilesystem: true
+             capabilities:
+               drop: ["ALL"]
+-          {{- if .Values.db.caSecretName }}
++          {{- if or .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+           volumeMounts:
+             {{- include "kaname-svc.databaseCAMount" . | nindent 12 }}
++            {{- if .Values.db.clientCertificateAuth }}
++            {{- include "kaname-installation.kindPostgresClientMount" "migrator" | nindent 12 }}
++            {{- end }}
+           {{- end }}
+           resources:
+             {{- toYaml $follower.resources | nindent 12 }}
+--- a/values.yaml
++++ b/values.yaml
+@@ -197,6 +197,7 @@
+   # /etc/kaname/postgres-ca/ca.crt for DB clients in this chart.
+   caSecretName: ""
+   caSecretKey: ca.crt
++  clientCertificateAuth: false
+   host: ""
+   port: "5432"
+   user: iam

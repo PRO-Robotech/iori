@@ -9,11 +9,12 @@ V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
 V44_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
-V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.9.tgz"
+V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.10.tgz"
+V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KANAME_INSTALLATION_SHA256 = {
     V44_KANAME_INSTALLATION: "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839",
     V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
-    V52_KANAME_INSTALLATION: "c7d9019b839531900945f699158e4b1ca0b23633beb70a50a37f4144a02f54ae",
+    V52_KANAME_INSTALLATION: "2e8a8b975a9bf4060ffe6ca33b0ed351a1c326e447c68ddcd90bb96d3c0cde79",
 }
 V52_HELM_ADDITIONS = (
     "deploy/iori/templates/_kind-runtime.tpl",
@@ -23,11 +24,21 @@ V52_HELM_ADDITIONS = (
     "deploy/iori/templates/workload-observation.yaml",
     "deploy/iori/tests/assignment_controller.py",
     "deploy/iori/tests/cnpg_certificates.py",
+    "deploy/iori/tests/cnpg_mtls.py",
     "deploy/iori/tests/workload_observation.py",
     *(f"{PREREQUISITES}/{name}" for name in (
         "cert-manager.yaml",
         "kind-kaname.yaml",
         "kaname/templates/_kind-bao.tpl",
+        "kaname/templates/_postgres.tpl",
+        "kaname/patches/postgres-mtls.patch",
+        "helm/kaname-test-mailbox/values.schema.json",
+        "helm/provider-materials/templates/zot-public.yaml",
+        "helm/provider-materials/tests/verify-zot-workload-identity.py",
+        "helm/bao-cnpg-profile/Chart.yaml",
+        "helm/bao-cnpg-profile/values.yaml",
+        "helm/bao-cnpg-profile/templates/profile.yaml",
+        "helm/bao-cnpg-profile/tests/render.py",
         "kaname/templates/bao-agent.yaml",
         "kaname/tests/test_kind_bao.py",
         "kaname/tests/test_postgresql_tls.py",
@@ -314,5 +325,6 @@ def helm_assets_for_version(version):
     if version >= 51:
         assets += V51_HELM_ADDITIONS
     if version >= 52:
+        assets = tuple(asset for asset in assets if asset != V51_MAILBOX_FORWARD)
         assets += V52_HELM_ADDITIONS
     return assets

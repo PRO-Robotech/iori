@@ -23,7 +23,6 @@
 {{- end -}}
 {{- $dns := `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$` -}}
 {{- $hosts := dict -}}
-{{- $inlineTLS := dict -}}
 {{- $materialUID := "" -}}
 {{- if .Values.kindMaterials -}}
   {{- range $key, $config := $settings -}}
@@ -31,7 +30,7 @@
       {{- fail (printf "public-gateway kindMaterials supplies listeners.%s" $key) -}}
     {{- end -}}
   {{- end -}}
-  {{- $tlsSecret := "iori-kind-public-gateway" -}}
+  {{- $tlsSecret := "tls-public-gateway" -}}
   {{- $kindHosts := dict "ioriApi" "iori-api.prt-iori.svc.cluster.local" "ioriVaultLogin" "iori-vault-portal.prt-iori.svc.cluster.local"
                         "ioriRegistrationLogin" "iori-registration-login.prt-iori.svc.cluster.local" "kanameAuth" "kaname.prt-kaname.svc.cluster.local" -}}
   {{- $uidPattern := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
@@ -52,39 +51,14 @@
                   (eq $certMetadata.name $tlsSecret) (eq $certMetadata.namespace "prt-envoy") (not $certMetadata.deletionTimestamp)
                   (regexMatch $uidPattern ($certMetadata.uid | default "")) (ne $certMetadata.uid "00000000-0000-0000-0000-000000000000")
                   (eq (get $certLabels "app.kubernetes.io/managed-by") "Helm")
-                  (eq (get $certAnnotations "meta.helm.sh/release-name") "iori-kind-certificates")
+                  (eq (get $certAnnotations "meta.helm.sh/release-name") "bao-certificates")
                   (eq (get $certAnnotations "meta.helm.sh/release-namespace") "prt-envoy")
-                  (eq (get $spec "secretName") $tlsSecret) (eq $issuer.name "iori-kind-public-gateway-ca")
+                  (eq (get $spec "secretName") $tlsSecret) (eq $issuer.name "bao-public-gateway")
                   (eq $issuer.kind "Issuer") (eq $issuer.group "cert-manager.io")
                   (kindIs "slice" (get $spec "dnsNames")) (deepEqual (sortAlpha (get $spec "dnsNames")) (sortAlpha (values $kindHosts)))) -}}
     {{- fail "public-gateway kindMaterials requires the Ready Helm-owned public Gateway Certificate for the four exact Kind hosts" -}}
   {{- end -}}
-  {{- $secret := lookup "v1" "Secret" "prt-envoy" $tlsSecret -}}
-  {{- $metadata := $secret.metadata | default dict -}}
-  {{- $annotations := $metadata.annotations | default dict -}}
-  {{- if not (and $secret (eq $secret.apiVersion "v1") (eq $secret.kind "Secret") (eq $secret.type "kubernetes.io/tls")
-                  (kindIs "map" $secret.data) (eq $metadata.name $tlsSecret) (eq $metadata.namespace "prt-envoy") (not $metadata.deletionTimestamp)
-                  (regexMatch $uidPattern ($metadata.uid | default "")) (ne $metadata.uid "00000000-0000-0000-0000-000000000000")
-                  (eq (get $annotations "cert-manager.io/certificate-name") $tlsSecret)
-                  (eq (get $annotations "cert-manager.io/issuer-name") $issuer.name)
-                  (eq (get $annotations "cert-manager.io/issuer-kind") "Issuer")
-                  (eq (get $annotations "cert-manager.io/issuer-group") "cert-manager.io")
-                  (eq (get $annotations "iori.pro-robotech.io/certificate-role") "public-gateway")
-                  (eq (get $annotations "iori.pro-robotech.io/certificate-release") "iori-kind-certificates")
-                  (eq (get $annotations "iori.pro-robotech.io/certificate-namespace") "prt-envoy")) -}}
-    {{- fail "public-gateway kindMaterials requires the cert-manager public Gateway TLS Secret" -}}
-  {{- end -}}
-  {{- $materialUID = $metadata.uid -}}
-  {{- $crt := get $secret.data "tls.crt" -}}
-  {{- $key := get $secret.data "tls.key" -}}
-  {{- range $encoded := list $crt $key -}}
-    {{- if not (and (kindIs "string" $encoded) $encoded (eq $encoded (b64enc (b64dec $encoded)))) -}}
-      {{- fail "public-gateway kindMaterials requires canonical tls.crt and tls.key" -}}
-    {{- end -}}
-  {{- end -}}
-  {{- $tls := dict "certificate" (b64dec $crt) "privateKey" (b64dec $key) -}}
-  {{- include "publicGateway.validateInlineTLS" (dict "field" "public-gateway kindMaterials" "tls" $tls) -}}
-  {{- $_ := buildCustomCert $crt $key -}}
+  {{- $materialUID = $certMetadata.uid -}}
   {{- $settings = dict -}}
   {{- range $key := keys $profiles -}}
     {{- $_ := set $settings $key (dict "hostname" (get $kindHosts $key) "port" (ternary 9096 443 (eq $key "kanameAuth")) "tlsSecret" $tlsSecret) -}}
@@ -99,7 +73,7 @@
   {{- end -}}
   {{- if or $profile.required $config -}}
     {{- range $key := keys $config -}}
-      {{- if not (has $key (list "hostname" "port" "tlsSecret" "tls")) -}}
+      {{- if not (has $key (list "hostname" "port" "tlsSecret")) -}}
         {{- fail (printf "%s.%s is unsupported" $field $key) -}}
       {{- end -}}
     {{- end -}}
@@ -116,13 +90,6 @@
     {{- if not (and (kindIs "string" $tlsSecret) (le (len $tlsSecret) 253) (regexMatch $dns $tlsSecret)) -}}
       {{- fail (printf "%s.tlsSecret must name a TLS Secret in prt-envoy" $field) -}}
     {{- end -}}
-    {{- if hasKey $config "tls" -}}
-      {{- if hasKey $inlineTLS $tlsSecret -}}
-        {{- fail (printf "%s.tls repeats an inline TLS Secret name" $field) -}}
-      {{- end -}}
-      {{- include "publicGateway.validateInlineTLS" (dict "field" $field "tls" $config.tls) -}}
-      {{- $_ := set $inlineTLS $tlsSecret $config.tls -}}
-    {{- end -}}
     {{- $port := 443 -}}
     {{- if hasKey $config "port" -}}
       {{- $rawPort := toString $config.port -}}
@@ -134,19 +101,6 @@
     {{- $listeners = append $listeners (dict "hostname" $host "port" $port "tlsSecret" $tlsSecret
                                           "section" $profile.section "namespace" $profile.namespace) -}}
   {{- end -}}
-{{- end }}
-{{- range $name, $material := $inlineTLS }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $name | quote }}
-  namespace: prt-envoy
-type: kubernetes.io/tls
-immutable: true
-data:
-  tls.crt: {{ $material.certificate | b64enc | quote }}
-  tls.key: {{ $material.privateKey | b64enc | quote }}
 {{- end }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -173,7 +127,7 @@ metadata:
   namespace: prt-envoy
   {{- if $materialUID }}
   annotations:
-    iori.pro-robotech.io/certificate-secret-uid: {{ $materialUID | quote }}
+    iori.pro-robotech.io/certificate-uid: {{ $materialUID | quote }}
   {{- end }}
 spec:
   gatewayClassName: envoy
@@ -204,28 +158,3 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: {{ .namespace }}
     {{- end }}
-
-{{- define "publicGateway.validateInlineTLS" -}}
-{{- $tls := .tls -}}
-{{- if not (and (kindIs "map" $tls) (eq (len $tls) 2)
-                (kindIs "string" (get $tls "certificate")) (kindIs "string" (get $tls "privateKey"))) -}}
-  {{- fail (printf "%s.tls requires a PEM certificate and privateKey" .field) -}}
-{{- end -}}
-{{- $certificate := trim $tls.certificate -}}
-{{- $key := trim $tls.privateKey -}}
-{{- $body := `(?:[A-Za-z0-9+/]+={0,2}\r?\n)+` -}}
-{{- $certBlock := printf `-----BEGIN CERTIFICATE-----\r?\n%s-----END CERTIFICATE-----` $body -}}
-{{- $certChain := printf `\A%s(?:\r?\n[[:space:]]*%s)*\z` $certBlock $certBlock -}}
-{{- $keyType := regexFind `^-----BEGIN (RSA |EC )?PRIVATE KEY-----` $key | trimPrefix "-----BEGIN " | trimSuffix "-----" -}}
-{{- $keyBlock := printf `\A-----BEGIN %s-----\r?\n%s-----END %s-----\z` $keyType $body $keyType -}}
-{{- if not (and (regexMatch $certChain $certificate) $keyType (regexMatch $keyBlock $key)) -}}
-  {{- fail (printf "%s.tls requires a PEM certificate chain and an unencrypted PEM private key" .field) -}}
-{{- end -}}
-{{- range $pem := append (regexFindAll $certBlock $certificate -1) $key -}}
-  {{- $content := regexReplaceAll `(?m)^-----(BEGIN|END) [A-Z ]+-----\r?$` $pem "" -}}
-  {{- $content = regexReplaceAll `[[:space:]]+` $content "" -}}
-  {{- if ne $content ($content | b64dec | b64enc) -}}
-    {{- fail (printf "%s.tls requires valid base64 in PEM blocks" $.field) -}}
-  {{- end -}}
-{{- end -}}
-{{- end -}}

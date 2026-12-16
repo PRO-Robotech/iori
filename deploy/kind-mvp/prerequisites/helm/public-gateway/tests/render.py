@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Render and check the shared platform HTTPS listeners."""
 
-import base64
 import copy
 import json
 from pathlib import Path
@@ -23,11 +22,6 @@ VALUES = {
         key: {"hostname": host, "port": port, "tlsSecret": f"{section}-tls"}
         for key, (section, _, host, port) in HOSTS.items()
     },
-}
-CERTIFICATE_BLOCK = "-----BEGIN CERTIFICATE-----\r\nTUE=\r\n-----END CERTIFICATE-----\r\n"
-INLINE_TLS = {
-    "certificate": CERTIFICATE_BLOCK * 2,
-    "privateKey": "-----BEGIN EC PRIVATE KEY-----\nTUI=\n-----END EC PRIVATE KEY-----\n",
 }
 
 
@@ -85,63 +79,22 @@ class PublicGatewayTests(unittest.TestCase):
         self.assertEqual(listeners, {"iori-api": 443, "kaname-auth": 9096})
         self.assertEqual(proxy["spec"]["provider"]["kubernetes"]["envoyService"]["type"], "LoadBalancer")
 
-    def test_inline_tls_creates_one_private_release_secret_per_name(self):
-        values = copy.deepcopy(VALUES)
-        public_api = values["listeners"]["ioriApi"]
-        public_api["tls"] = INLINE_TLS
-        values["listeners"]["ioriVaultLogin"]["tlsSecret"] = public_api["tlsSecret"]
-        values["listeners"]["kanameAuth"]["tls"] = {
-            "certificate": CERTIFICATE_BLOCK,
-            "privateKey": "-----BEGIN PRIVATE KEY-----\nTUM=\n-----END PRIVATE KEY-----\n",
-        }
-        rendered = self.render(values)
-        secrets = {doc["metadata"]["name"]: doc for doc in rendered if doc["kind"] == "Secret"}
-        self.assertEqual(set(secrets), {"iori-api-tls", "kaname-auth-tls"})
-        for reference in ("ioriApi", "kanameAuth"):
-            listener = values["listeners"][reference]
-            secret = secrets[listener["tlsSecret"]]
-            self.assertEqual(secret["metadata"]["namespace"], "prt-envoy")
-            self.assertEqual(secret["type"], "kubernetes.io/tls")
-            self.assertTrue(secret["immutable"])
-            self.assertEqual(set(secret["data"]), {"tls.crt", "tls.key"})
-            for field, value in (("tls.crt", "certificate"), ("tls.key", "privateKey")):
-                self.assertTrue(base64.b64decode(secret["data"][field]) == listener["tls"][value].encode(),
-                                "inline TLS material was changed in the rendered Secret")
-        gateway, = [doc for doc in rendered if doc["kind"] == "Gateway"]
-        references = {item["name"]: item["tls"]["certificateRefs"][0]["name"] for item in gateway["spec"]["listeners"]}
-        self.assertEqual(references, {
-            "iori-api": "iori-api-tls", "iori-vault-login": "iori-api-tls",
-            "iori-registration-login": "iori-registration-login-tls", "kaname-auth": "kaname-auth-tls",
-        })
+    def test_rejects_inline_material_for_every_listener(self):
+        for name in VALUES["listeners"]:
+            for value in ({}, {"certificate": "public", "privateKey": "forbidden"}, False):
+                with self.subTest(listener=name, material=type(value).__name__):
+                    values = copy.deepcopy(VALUES)
+                    values["listeners"][name]["tls"] = value
+                    self.render(values, error=f"listeners.{name}.tls is unsupported")
 
-    def test_duplicate_inline_secret_names_are_rejected(self):
-        for same_material in (True, False):
-            with self.subTest(same_material=same_material):
-                values = copy.deepcopy(VALUES)
-                reference = values["listeners"]["ioriApi"]
-                reference["tls"] = INLINE_TLS
-                other = values["listeners"]["ioriVaultLogin"]
-                other["tlsSecret"] = reference["tlsSecret"]
-                other["tls"] = INLINE_TLS if same_material else {**INLINE_TLS, "certificate": CERTIFICATE_BLOCK}
-                self.render(values, error="repeats an inline TLS Secret name")
-
-    def test_rejects_incomplete_and_invalid_inline_pem(self):
-        for label, tls, error in (
-            ("missing private key", {"certificate": CERTIFICATE_BLOCK}, "requires a PEM certificate and privateKey"),
-            ("invalid shape", False, "requires a PEM certificate and privateKey"),
-            ("invalid certificate footer", {**INLINE_TLS, "certificate": CERTIFICATE_BLOCK.replace("END", "DONE")},
-             "requires a PEM certificate chain"),
-            ("noncanonical base64", {**INLINE_TLS, "certificate": CERTIFICATE_BLOCK.replace("TUE=", "TUR=")},
-             "requires valid base64 in PEM blocks"),
-            ("mismatched key footer", {**INLINE_TLS, "privateKey": INLINE_TLS["privateKey"].replace("END EC", "END RSA")},
-             "requires a PEM certificate chain"),
-            ("extra key block", {**INLINE_TLS, "privateKey": INLINE_TLS["privateKey"] * 2},
-             "requires a PEM certificate chain"),
-        ):
-            with self.subTest(label=label):
-                values = copy.deepcopy(VALUES)
-                values["listeners"]["ioriApi"]["tls"] = tls
-                self.render(values, error=error)
+    def test_chart_only_consumes_public_certificate_metadata(self):
+        template = (CHART / "templates/gateway.yaml").read_text()
+        self.assertNotIn('lookup "v1" "Secret"', template)
+        self.assertNotIn("buildCustomCert", template)
+        self.assertNotIn("\nkind: Secret", template)
+        self.assertIn('lookup "cert-manager.io/v1" "Certificate"', template)
+        self.assertIn('"bao-public-gateway"', template)
+        self.assertEqual([doc["kind"] for doc in self.render(VALUES)], ["EnvoyProxy", "Gateway"])
 
     def test_rejects_namespace_mismatch_and_unknown_listener(self):
         self.render(VALUES, namespace="prt-iori", error="must be installed in prt-envoy")

@@ -4,7 +4,7 @@
 
 ## Артефакт чарта
 
-Сборка пакета читает точный Git-объект из локального репозитория Kaname. В `PROVENANCE` сохраняются ревизия, дерево `deploy` и SHA-256 каждого патча. Пакет использует фиксированное время в `Chart.lock`, упорядоченные записи tar и фиксированное время gzip. Патч PostgreSQL CA добавляет поля `db.caSecretName`, `db.caSecretKey` и монтирует выбранный публичный CA в штатные клиенты PostgreSQL. Профиль использует `verify-full` с `kaname-postgres-rw.prt-kaname.svc`. Патчи Deployment запускают `migrate` как нативный sidecar Kubernetes и добавляют стадии публикации. [Патч PostgreSQL CA](patches/postgres-ca.patch) · [Патч sidecar](patches/migration-sidecar.patch) · [Стадии публикации](patches/publication-lifecycle.patch)
+Сборка пакета читает точный Git-объект из локального репозитория Kaname. В `PROVENANCE` сохраняются ревизия, дерево `deploy` и SHA-256 каждого патча. Пакет использует фиксированное время в `Chart.lock`, упорядоченные записи tar и фиксированное время gzip. Патч PostgreSQL CA добавляет поля `db.caSecretName`, `db.caSecretKey` и монтирует выбранный публичный CA в штатные клиенты PostgreSQL. Профиль использует `verify-full` с `kaname-postgres-rw.prt-kaname.svc`. [Патч PostgreSQL mTLS](patches/postgres-mtls.patch) подключает клиентские сертификаты к конфигурации API, миграциям и фоновому обработчику публикаций в Kind. Патчи Deployment запускают `migrate` как нативный sidecar Kubernetes и добавляют стадии публикации. [Патч PostgreSQL CA](patches/postgres-ca.patch) · [Патч sidecar](patches/migration-sidecar.patch) · [Стадии публикации](patches/publication-lifecycle.patch)
 
 ```bash
 python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
@@ -15,11 +15,11 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 
 ### Kind
 
-Подготовьте OpenBao, выполните `bao-agent-keys` в `prt-kaname` и дождитесь выпуска сертификатов и публичного отпечатка релизом `bao-certificates` в том же namespace. Установите `iori-kind-identity` и передайте публичный профиль `deploy/kind-mvp/prerequisites/kind-kaname.yaml`, закреплённый образ Kaname и каталоги установки. Профиль включает `publication.kindIdentity`, раздельное доверие TLS, SMTP-релей `kaname-mailbox.prt-kaname.svc.cluster.local:2465` и аудитории приложения. Для подключения к PostgreSQL действует собственный контракт TLS.
+Подготовьте OpenBao, выполните `bao-agent-keys` в `prt-kaname` и дождитесь выпуска сертификатов и публичного отпечатка релизом `bao-certificates` в том же namespace. Установите `iori-kind-identity` и передайте публичный профиль `deploy/kind-mvp/prerequisites/kind-kaname.yaml`, закреплённый образ Kaname и каталоги установки. Профиль включает `publication.kindIdentity`, раздельное доверие TLS, SMTP-релей `kaname-mailbox.prt-kaname.svc.cluster.local:2465` и аудитории приложения.
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.9.tgz" \
-  --namespace prt-kaname --wait=watcher --timeout=12m \
+helm install kaname "$artifact_directory/kaname-installation-0.1.10.tgz" \
+  --namespace prt-kaname --create-namespace --wait --timeout=12m \
   -f "$iori_source/deploy/kind-mvp/prerequisites/kind-kaname.yaml" \
   -f "$kaname_delivery_values" \
   --set-string "publication.adapterImage=$iori_adapter_image"
@@ -30,6 +30,14 @@ Kaname монтирует листы `tls-kaname-server` и `tls-kaname-client` 
 Bootstrap signer поступает в контейнер Kaname из `tls-kaname-bootstrap-signer/tls.key`. Начальная публикация получает открытый SHA-256 точных байтов bootstrap public PEM из неизменяемого ConfigMap `bao-certificates-public`. Оставьте PEM-поля `tls` и `authnMaterial` пустыми.
 
 Init-контейнер OpenBao Agent использует публичный `prt-openbao/openbao-ca` и токен ServiceAccount `kaname` с аудиторией `iori://kind/kaname-reader`. После аутентификации Agent записывает ключи обёртки JWKS и второго фактора в tmpfs и завершает работу. Основной контейнер читает их из `/var/run/kaname/bao-keys` через бинарную обёртку из закреплённого образа `publication.adapterImage`.
+
+#### PostgreSQL в Kind
+
+До установки Kaname платформа выдаёт через OpenBao и cert-manager пять сертификатов `tls-kaname-postgres-{server,replication,migrator,runtime,role-writer}` в `prt-kaname`. CNPG и `psql` читают открытый `ca.crt` из `kaname-postgres-ca`. Клиенты на pgx используют соответствующий открытый CA из ConfigMap `bao-certificates-trust`. Платформа также предоставляет CNPG объект `kaname-cnpg-owner` с именем `kaname_migrator`, пустым полем `password` и аннотацией `cnpg.io/passwordPassthrough: "enabled"`. При инициализации это оставляет пароль роли пустым в PostgreSQL. В параметрах релиза `database.passwords` остаётся пустым.
+
+На сетевых подключениях PostgreSQL проверяет клиентский сертификат, а каждый клиент проверяет имя сервера в режиме `verify-full`. Миграции и запросы владельца используют сертификат `kaname_migrator`. Стадии публикации также получают отдельный сертификат для роли `kaname_role_writer`. API использует только сертификат `kaname_runtime`. Закреплённая версия Kaname наследует TLS основного пула при создании пула роли записи. Правило `pg_ident` разрешает сертификату API входить под этой ролью и сохраняет отдельные полномочия каждого логина.
+
+Kaname читает сертификат PostgreSQL и ключ при создании пула. После обновления клиентского сертификата требуется пересоздание Pod, чтобы процесс начал использовать обновлённые файлы.
 
 ### Другие площадки
 
@@ -50,7 +58,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.9.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.10.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --timeout=12m \
   -f "$private_kaname_values" \

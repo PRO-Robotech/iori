@@ -1,15 +1,24 @@
-{{- define "kaname-test-mailbox.checkKindCertificate" -}}
-{{- $name := .name -}}
-{{- $issuer := .issuer -}}
+{{- if .Values.enabled -}}
+{{- if or (ne .Release.Namespace "prt-kaname") (ne .Release.Name "kaname-mailbox") -}}
+  {{- fail "Install the synthetic mailbox as release kaname-mailbox in prt-kaname." -}}
+{{- end -}}
+{{- $name := "tls-kaname-mailbox" -}}
+{{- $host := "kaname-mailbox.prt-kaname.svc.cluster.local" -}}
 {{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name | default dict -}}
 {{- $meta := $certificate.metadata | default dict -}}
+{{- $annotations := $meta.annotations | default dict -}}
+{{- $certificateLabels := $meta.labels | default dict -}}
 {{- $spec := $certificate.spec | default dict -}}
 {{- $issuerRef := $spec.issuerRef | default dict -}}
-{{- if not (and (eq ($meta.name | default "") $name) (eq ($meta.namespace | default "") "prt-kaname")
-                $meta.uid $meta.generation (not $meta.deletionTimestamp) (eq ($spec.secretName | default "") $name)
-                (eq ($issuerRef.name | default "") $issuer) (eq ($issuerRef.kind | default "Issuer") "Issuer")
-                (eq ($issuerRef.group | default "cert-manager.io") "cert-manager.io")) -}}
-  {{- fail (printf "Kind TLS requires Certificate prt-kaname/%s for its exact Secret and Issuer." $name) -}}
+{{- if not (and (eq $meta.name $name) (eq $meta.namespace "prt-kaname")
+                $meta.uid $meta.generation (not $meta.deletionTimestamp)
+                (eq (get $certificateLabels "app.kubernetes.io/managed-by") "Helm")
+                (eq (get $annotations "meta.helm.sh/release-name") "bao-certificates")
+                (eq (get $annotations "meta.helm.sh/release-namespace") "prt-kaname")
+                (eq $spec.secretName $name) (has $host ($spec.dnsNames | default list))
+                (eq $issuerRef.name "bao-kaname-mailbox") (eq $issuerRef.kind "Issuer")
+                (eq $issuerRef.group "cert-manager.io")) -}}
+  {{- fail "Mailbox TLS requires the bao-certificates Certificate prt-kaname/tls-kaname-mailbox for its exact DNS name, Secret and Issuer." -}}
 {{- end -}}
 {{- $status := $certificate.status | default dict -}}
 {{- $ready := false -}}
@@ -24,77 +33,31 @@
 {{- $notBefore := toDate $format ($status.notBefore | default "") | unixEpoch | int64 -}}
 {{- $notAfter := toDate $format ($status.notAfter | default "") | unixEpoch | int64 -}}
 {{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
-  {{- fail (printf "Kind TLS Certificate prt-kaname/%s must be Ready at its current generation with a valid lifetime." $name) -}}
-{{- end -}}
-{{- $secret := lookup "v1" "Secret" "prt-kaname" $name | default dict -}}
-{{- $secretMeta := $secret.metadata | default dict -}}
-{{- $annotations := $secretMeta.annotations | default dict -}}
-{{- if not (and (eq ($secret.type | default "") "kubernetes.io/tls") (not $secret.immutable)
-                (eq ($secretMeta.name | default "") $name) (eq ($secretMeta.namespace | default "") "prt-kaname")
-                $secretMeta.uid (not $secretMeta.deletionTimestamp)
-                (eq (get $annotations "cert-manager.io/certificate-name") $name)
-                (eq (get $annotations "cert-manager.io/issuer-name") $issuer)
-                (eq (get $annotations "cert-manager.io/issuer-kind" | default "Issuer") "Issuer")
-                (eq (get $annotations "cert-manager.io/issuer-group" | default "cert-manager.io") "cert-manager.io")
-                (kindIs "map" $secret.data) (get $secret.data "tls.crt") (get $secret.data "tls.key") (get $secret.data "ca.crt")) -}}
-  {{- fail (printf "Kind TLS requires the cert-manager TLS Secret prt-kaname/%s with a certificate, key and CA." $name) -}}
-{{- end -}}
-{{- end -}}
-
-{{- if not (kindIs "bool" .Values.enabled) -}}
-{{- fail "The synthetic mailbox requires a boolean enabled value." -}}
-{{- end -}}
-{{- if not (kindIs "bool" .Values.kindMaterials) -}}
-{{- fail "The synthetic mailbox requires a boolean kindMaterials value." -}}
-{{- end -}}
-{{- if .Values.enabled -}}
-{{- if ne .Release.Namespace "prt-kaname" -}}
-{{- fail "The synthetic mailbox must run in prt-kaname." -}}
-{{- end -}}
-{{- $image := required "A digest-pinned Mailpit image is required." .Values.image -}}
-{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
-{{- fail "Mailpit image must be pinned by SHA-256 digest." -}}
-{{- end -}}
-{{- $certificate := .Values.tls.certificate -}}
-{{- $key := .Values.tls.privateKey -}}
-{{- if .Values.kindMaterials -}}
-  {{- if or $certificate $key -}}
-    {{- fail "Mailbox kindMaterials cannot be combined with manually supplied TLS material." -}}
-  {{- end -}}
-  {{- $_ := include "kaname-test-mailbox.checkKindCertificate" (dict "name" "iori-kind-mailbox" "issuer" "iori-kind-kaname-server-ca") -}}
-{{- else -}}
-  {{- $certificate = required "tls.certificate is required for implicit SMTP TLS." $certificate -}}
-  {{- $key = required "tls.privateKey is required for implicit SMTP TLS." $key -}}
+  {{- fail "Mailbox TLS Certificate prt-kaname/tls-kaname-mailbox must be Ready at its current generation with a valid lifetime." -}}
 {{- end -}}
 {{- $labels := dict "app.kubernetes.io/name" "kaname-mailbox" "app.kubernetes.io/instance" .Release.Name -}}
-{{- $secret := ternary "kaname-mailbox-send-api" "kaname-mailbox-tls" .Values.kindMaterials -}}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $secret }}
-  namespace: {{ .Release.Namespace }}
-type: {{ ternary "Opaque" "kubernetes.io/tls" .Values.kindMaterials }}
-data:
-  {{- if not .Values.kindMaterials }}
-  tls.crt: {{ $certificate | b64enc | quote }}
-  tls.key: {{ $key | b64enc | quote }}
-  {{- end }}
-  # An undistributed password prevents API injection while preserving inbox reads.
-  send-api.htpasswd: {{ htpasswd "mailbox-ingest" (randAlphaNum 48) | b64enc | quote }}
----
 apiVersion: v1
 kind: Service
 metadata:
   name: kaname-mailbox
   namespace: {{ .Release.Namespace }}
 spec:
+  type: ClusterIP
+  selector: {{ $labels | toYaml | nindent 4 }}
+  ports:
+    - {name: smtps, protocol: TCP, port: 2465, targetPort: smtps}
+    - {name: https, protocol: TCP, port: 443, targetPort: https}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: kaname-mailbox-pods
+  namespace: {{ .Release.Namespace }}
+spec:
   clusterIP: None
   selector: {{ $labels | toYaml | nindent 4 }}
   ports:
-    - name: smtps
-      protocol: TCP
-      port: 2465
-      targetPort: smtps
+    - {name: smtps, protocol: TCP, port: 2465, targetPort: smtps}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -115,6 +78,17 @@ spec:
               app: kaname
       ports:
         - {protocol: TCP, port: 2465}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: prt-iori
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-admin
+              app.kubernetes.io/instance: iori-admin
+              statefulset.kubernetes.io/pod-name: iori-admin-0
+      ports:
+        - {protocol: TCP, port: 8025}
   egress: []
 ---
 apiVersion: apps/v1
@@ -123,7 +97,7 @@ metadata:
   name: kaname-mailbox
   namespace: {{ .Release.Namespace }}
 spec:
-  serviceName: kaname-mailbox
+  serviceName: kaname-mailbox-pods
   replicas: 1
   selector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
@@ -144,7 +118,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: mailbox
-          image: {{ $image | quote }}
+          image: {{ .Values.image | quote }}
           imagePullPolicy: IfNotPresent
           env:
             - name: POD_IP
@@ -160,24 +134,29 @@ spec:
             - name: MP_SMTP_REQUIRE_TLS
               value: "true"
             - name: MP_UI_BIND_ADDR
-              value: "127.0.0.1:8025"
+              value: "[$(POD_IP)]:8025"
+            - name: MP_UI_TLS_CERT
+              value: /etc/mailbox/tls/tls.crt
+            - name: MP_UI_TLS_KEY
+              value: /etc/mailbox/tls/tls.key
             - name: MP_ALLOWED_HOSTS
-              value: "127.0.0.1,localhost"
-            - name: MP_SEND_API_AUTH_FILE
-              value: /etc/mailbox/tls/send-api.htpasswd
+              value: {{ $host | quote }}
+            - name: MP_DEMO_MODE
+              value: "true"
             - name: MP_DATABASE
               value: /data/mailpit.db
-            - name: MP_MAX_MESSAGES
-              value: "100"
             - name: MP_MAX_MESSAGE_SIZE
               value: "1"
             - name: MP_DISABLE_VERSION_CHECK
               value: "true"
           ports:
             - {name: smtps, containerPort: 2465, protocol: TCP}
+            - {name: https, containerPort: 8025, protocol: TCP}
           readinessProbe:
-            exec:
-              command: ["/mailpit", "readyz", "--listen", "127.0.0.1:8025"]
+            httpGet:
+              path: /readyz
+              port: https
+              scheme: HTTPS
             periodSeconds: 3
             timeoutSeconds: 2
           resources:
@@ -194,24 +173,12 @@ spec:
             - {name: tmp, mountPath: /tmp}
       volumes:
         - name: tls
-          {{- if .Values.kindMaterials }}
-          projected:
-            defaultMode: 0440
-            sources:
-              - secret:
-                  name: iori-kind-mailbox
-                  items:
-                    - {key: tls.crt, path: tls.crt}
-                    - {key: tls.key, path: tls.key}
-              - secret:
-                  name: {{ $secret }}
-                  items:
-                    - {key: send-api.htpasswd, path: send-api.htpasswd}
-          {{- else }}
           secret:
-            secretName: {{ $secret }}
+            secretName: {{ $name }}
             defaultMode: 0440
-          {{- end }}
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
         - name: data
           emptyDir:
             sizeLimit: 64Mi

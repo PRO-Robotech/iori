@@ -9,10 +9,10 @@
 | `ioriRegistrationLogin` | `iori-registration-login` | `prt-iori` |
 | `kanameAuth` | `kaname-auth` | `prt-kaname` |
 
-На Kind сначала установите `iori-kind-certificates` в `prt-envoy` и дождитесь `Ready` у `Certificate/iori-kind-public-gateway`. Затем установите Gateway с общим TLS Secret того же имени для трёх HTTPS-слушателей Iori на `443` и issuer Kaname на `9096`.
+На Kind сначала установите `bao-certificates` в `prt-envoy`. Установка проверит `Certificate/tls-public-gateway` и подпись `Issuer/bao-public-gateway` через OpenBao.
 
 ```bash
-helm install public-gw "$prereq/helm/public-gateway" -n prt-envoy --wait --set kindMaterials=true
+helm install --create-namespace --wait public-gw "$prereq/helm/public-gateway" -n prt-envoy --set kindMaterials=true
 ```
 
 Чарт сверяет четыре DNS-имени установленного Certificate с каноническими именами Kind. Закрытый ключ читает Envoy из TLS Secret cert-manager по `certificateRefs`.
@@ -32,17 +32,4 @@ listeners:
     tlsSecret: kaname-edge-tls
 ```
 
-Передайте цепочку сертификатов и незашифрованный закрытый ключ PEM в `tls.certificate` и `tls.privateKey` слушателя. Чарт создаёт именной неизменяемый Secret типа `kubernetes.io/tls` в `prt-envoy` в том же Helm-релизе. Другой слушатель может ссылаться на это имя, если сертификат охватывает его DNS-имя. При смене сертификата в Helm укажите новое имя Secret. Для управления через cert-manager укажите `tlsSecret` в `prt-envoy` и опустите `tls`.
-
-```bash
-helm install public-gw "$prereq/helm/public-gateway" -n prt-envoy --create-namespace --wait \
-  -f "$PUBLIC_GATEWAY_VALUES" \
-  --set-file "listeners.ioriApi.tls.certificate=$IORI_PUBLIC_CERT" \
-  --set-file "listeners.ioriApi.tls.privateKey=$IORI_PUBLIC_KEY" \
-  --set-file "listeners.kanameAuth.tls.certificate=$KANAME_EDGE_CERT" \
-  --set-file "listeners.kanameAuth.tls.privateKey=$KANAME_EDGE_KEY"
-```
-
-Маршрут указывает `parentRefs` с `name: public-gw`, `namespace: prt-envoy`, точным `sectionName` из таблицы и DNS-именем слушателя в `hostnames`. На отдельных адресах входа Iori публикуйте пути `/cli/v1`. Браузерные маршруты и OAuth issuer Kaname используют секцию `kaname-auth`.
-
-Сертификат в Gateway обслуживает внешнее TLS-соединение. Политика `BackendTLSPolicy` в `prt-iori` нацелена на публичный порт сервиса Iori API. Ресурсы Envoy `Backend` в `prt-kaname` задают проверку сертификатов сервисов Kaname и клиентский сертификат браузерного шлюза. Для сетевых политик приложений используйте namespace `prt-envoy` и метки Envoy `gateway.envoyproxy.io/owning-gateway-name: public-gw` и `gateway.envoyproxy.io/owning-gateway-namespace: prt-envoy`. [Подключение маршрутов из разных namespace](https://gateway-api.sigs.k8s.io/guides/user-guides/multiple-ns/)
+Закрытые ключи нельзя передавать в values. Внешний профиль также требует заранее выпущенный через cert-manager сертификат для каждого указанного имени. Чарт использует только ссылки на результаты выдачи.

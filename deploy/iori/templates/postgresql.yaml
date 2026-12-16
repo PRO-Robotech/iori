@@ -1,4 +1,24 @@
-{{- with .Values.postgresql }}
+{{- define "iori.cnpgCertificateAuthentication" -}}
+{{- eq (dig "spec" "bootstrap" "initdb" "secret" "name" "" (. | default dict)) "iori-cnpg-owner" -}}
+{{- end -}}
+
+{{- $database := .Values.postgresql }}
+{{- $certificateAuthentication := $database.certificateAuthentication }}
+{{- if and (hasKey $database "certificateAuthentication") (not (kindIs "bool" $certificateAuthentication)) }}
+  {{- fail "postgresql.certificateAuthentication must be a boolean" }}
+{{- end }}
+{{- if $certificateAuthentication }}
+  {{- if not (and $database.enabled (eq .Release.Name "iori-postgres") (eq .Release.Namespace "prt-iori") (eq $database.name "iori-postgres")) }}
+    {{- fail "postgresql.certificateAuthentication requires the iori-postgres Cluster and release in prt-iori" }}
+  {{- end }}
+  {{- if $database.bootstrapCredentials }}
+    {{- fail "postgresql.certificateAuthentication is incompatible with postgresql.bootstrapCredentials" }}
+  {{- end }}
+  {{- if not $database.walGenesisSQL }}
+    {{- fail "postgresql.certificateAuthentication requires postgresql.walGenesisSQL for the Kind database" }}
+  {{- end }}
+{{- end }}
+{{- with $database }}
 {{- if .enabled }}
 {{- if not (regexMatch `^[^@\s]+@sha256:[0-9a-f]{64}$` .image) }}
 {{- fail "postgresql.image must be pinned by SHA-256 digest" }}
@@ -12,8 +32,10 @@
 {{- end }}
 {{- $kindDatabase := and (eq $.Release.Namespace "prt-iori") (eq .name "iori-postgres") }}
 {{- if $kindDatabase }}
-  {{- $kindTLS := dict "serverCASecret" "iori-postgres-ca" "serverTLSSecret" "iori-postgres-server"
-                        "clientCASecret" "iori-postgres-ca" "replicationTLSSecret" "iori-postgres-replication" }}
+  {{- $serverTLS := ternary "tls-iori-postgres-server" "iori-postgres-server" (eq $certificateAuthentication true) }}
+  {{- $replicationTLS := ternary "tls-iori-postgres-replication" "iori-postgres-replication" (eq $certificateAuthentication true) }}
+  {{- $kindTLS := dict "serverCASecret" "iori-postgres-ca" "serverTLSSecret" $serverTLS
+                        "clientCASecret" "iori-postgres-ca" "replicationTLSSecret" $replicationTLS }}
   {{- if and $databaseTLS (not (deepEqual $databaseTLS $kindTLS)) }}
     {{- fail "Kind postgresql.certificates must use the installed iori-postgres cert-manager Secrets" }}
   {{- end }}
@@ -46,6 +68,45 @@
 {{- if .walGenesisSQL }}
 {{- $genesis = include "iori.walGenesisIntake" $ | fromJson }}
 {{- end }}
+{{- $restrictedRole := dict "superuser" false "createdb" false "createrole" false "replication" false "bypassrls" false }}
+{{- $roles := list (dict "name" "iori_api" "inRoles" (list "iori_runtime") "secret" .runtimePasswordSecret) }}
+{{- if .vaultRouteAttemptSQL }}
+  {{- $roles = append $roles (dict "name" "iori_vault_route" "inherit" true "inRoles" (list "iori_vault_route_runtime") "secret" "iori-vault-route-login") }}
+{{- end }}
+{{- if .vaultWorkloadGuardCredentials }}
+  {{- $roles = append $roles (merge (dict "name" "iori_vault_workload_guard" "inherit" true "inRoles" (list "iori_vault_route_runtime") "secret" "iori-vault-workload-guard-login") $restrictedRole) }}
+{{- end }}
+{{- if .vaultProjectionJournalSQL }}
+  {{- $roles = append $roles (dict "name" "iori_vault_projection_proof" "inherit" true "inRoles" (list "iori_vault_projection_reader") "secret" "iori-vault-projection-proof-login") }}
+  {{- $roles = append $roles (dict "name" "iori_vault_projection_reconcile" "inherit" true "inRoles" (list "iori_vault_projection_runtime") "secret" "iori-vault-projection-reconcile-login") }}
+{{- end }}
+{{- range $name, $sql := $workloadContracts }}
+  {{- if $sql }}
+    {{- $role := printf "iori_workload_%s" $name }}
+    {{- $roles = append $roles (merge (dict "name" $role "inherit" true "inRoles" (list (printf "%s_runtime" $role)) "secret" (printf "iori-workload-%s-login" $name)) $restrictedRole) }}
+  {{- end }}
+{{- end }}
+{{- if .workloadFenceSQL }}
+  {{- $roles = append $roles (merge (dict "name" "iori_workload_fence_reader" "inherit" false "secret" "iori-workload-fence-reader-login") $restrictedRole) }}
+{{- end }}
+{{- if .walObservationSQL }}
+  {{- $roles = append $roles (dict "name" "iori_wal_observer" "inherit" false "secret" "iori-db-wal-login") }}
+{{- end }}
+{{- if $genesis }}
+  {{- $roles = append $roles (dict "name" "iori_wal_genesis_consumer" "inherit" false "secret" "iori-db-wal-genesis-login") }}
+{{- end }}
+{{- $managedRoles := list }}
+{{- $certificateUsers := list "iori_migrate" }}
+{{- range $role := $roles }}
+  {{- $spec := merge (dict "login" true) (omit $role "secret") }}
+  {{- if $certificateAuthentication }}
+    {{- $_ := set $spec "disablePassword" true }}
+    {{- $certificateUsers = append $certificateUsers $role.name }}
+  {{- else }}
+    {{- $_ := set $spec "passwordSecret" (dict "name" $role.secret) }}
+  {{- end }}
+  {{- $managedRoles = append $managedRoles $spec }}
+{{- end }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -67,9 +128,9 @@ spec:
     initdb:
       database: iori
       owner: iori_migrate
-      {{- if .bootstrapCredentials }}
+      {{- if or $certificateAuthentication .bootstrapCredentials }}
       secret:
-        name: iori-db-migrate-login
+        name: {{ ternary "iori-cnpg-owner" "iori-db-migrate-login" (eq $certificateAuthentication true) }}
       {{- end }}
       dataChecksums: true
       postInitApplicationSQL:
@@ -139,88 +200,7 @@ spec:
           {{- end }}
       {{- end }}
   managed:
-    roles:
-      - name: iori_api
-        login: true
-        inRoles: [iori_runtime]
-        passwordSecret:
-          name: {{ .runtimePasswordSecret | quote }}
-      {{- if .vaultRouteAttemptSQL }}
-      - name: iori_vault_route
-        login: true
-        inherit: true
-        inRoles: [iori_vault_route_runtime]
-        passwordSecret:
-          name: iori-vault-route-login
-      {{- end }}
-      {{- if .vaultWorkloadGuardCredentials }}
-      - name: iori_vault_workload_guard
-        login: true
-        inherit: true
-        superuser: false
-        createdb: false
-        createrole: false
-        replication: false
-        bypassrls: false
-        inRoles: [iori_vault_route_runtime]
-        passwordSecret:
-          name: iori-vault-workload-guard-login
-      {{- end }}
-      {{- if .vaultProjectionJournalSQL }}
-      - name: iori_vault_projection_proof
-        login: true
-        inherit: true
-        inRoles: [iori_vault_projection_reader]
-        passwordSecret:
-          name: iori-vault-projection-proof-login
-      - name: iori_vault_projection_reconcile
-        login: true
-        inherit: true
-        inRoles: [iori_vault_projection_runtime]
-        passwordSecret:
-          name: iori-vault-projection-reconcile-login
-      {{- end }}
-      {{- range $name, $sql := $workloadContracts }}
-      {{- if $sql }}
-      - name: iori_workload_{{ $name }}
-        login: true
-        inherit: true
-        superuser: false
-        createdb: false
-        createrole: false
-        replication: false
-        bypassrls: false
-        inRoles: [iori_workload_{{ $name }}_runtime]
-        passwordSecret:
-          name: iori-workload-{{ $name }}-login
-      {{- end }}
-      {{- end }}
-      {{- if .workloadFenceSQL }}
-      - name: iori_workload_fence_reader
-        login: true
-        inherit: false
-        superuser: false
-        createdb: false
-        createrole: false
-        replication: false
-        bypassrls: false
-        passwordSecret:
-          name: iori-workload-fence-reader-login
-      {{- end }}
-      {{- if .walObservationSQL }}
-      - name: iori_wal_observer
-        login: true
-        inherit: false
-        passwordSecret:
-          name: iori-db-wal-login
-      {{- end }}
-      {{- if $genesis }}
-      - name: iori_wal_genesis_consumer
-        login: true
-        inherit: false
-        passwordSecret:
-          name: iori-db-wal-genesis-login
-      {{- end }}
+    roles: {{ $managedRoles | toYaml | nindent 6 }}
   storage:
     {{- with .storageClass }}
     storageClass: {{ . | quote }}
@@ -230,6 +210,15 @@ spec:
   postgresql:
     pg_hba:
       - hostnossl all all all reject
+      {{- if $certificateAuthentication }}
+      {{- if $orderBootstrap }}
+        {{- $certificateUsers = concat $certificateUsers (list "iori_db_order_installer" "iori_db_order_reader" "iori_db_order_lease" "iori_db_order_lease_manager") }}
+      {{- end }}
+      - {{ printf "hostssl iori %s all cert" (join "," $certificateUsers) | quote }}
+      - host all all all reject
+      # CloudNativePG's fixed streaming_replica certificate rule precedes this reject.
+      - host replication all all reject
+      {{- else }}
       {{- if $workloadUsers }}
       {{- $allowed := $workloadUsers }}
       {{- if .workloadFenceSQL }}
@@ -245,12 +234,34 @@ spec:
       {{- end }}
       - {{ printf "hostssl iori %s all scram-sha-256" (without $orderUsers "+iori_db_order_effect_runtime" | join ",") | quote }}
       - {{ printf "host all %s all reject" (join "," $orderUsers) | quote }}
+      {{- end }}
+      {{- end }}
+    {{- if or $certificateAuthentication $orderBootstrap }}
     parameters:
       log_connections: "authentication,authorization"
-      {{- end }}
+    {{- end }}
     {{- with .synchronous }}
     synchronous: {{ toYaml . | nindent 6 }}
     {{- end }}
+{{- if $certificateAuthentication }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-wal-postgres-connections
+  namespace: {{ $.Release.Namespace | quote }}
+immutable: true
+data:
+  {{- $observer := "iori_wal_observer" }}
+  {{- $consumer := "iori_wal_genesis_consumer" }}
+  {{- $primary := printf "%s-rw.%s.svc" .name $.Release.Namespace }}
+  {{- $standby := printf "%s-ro.%s.svc" .name $.Release.Namespace }}
+  {{- range $phase, $mount := dict "runtime" "/var/run/iori/wal-owner" "genesis" "/var/run/iori/wal-genesis" }}
+  {{ $phase }}-primary.dsn: {{ include "iori.walCertificateDSN" (dict "role" $observer "host" $primary "identity" (printf "%s/observer" $mount)) | quote }}
+  {{ $phase }}-standby.dsn: {{ include "iori.walCertificateDSN" (dict "role" $observer "host" $standby "identity" (printf "%s/observer" $mount)) | quote }}
+  {{- end }}
+  genesis-consumer.dsn: {{ include "iori.walCertificateDSN" (dict "role" $consumer "host" $primary "identity" "/var/run/iori/wal-genesis/consumer") | quote }}
+{{- end }}
 {{- range $name, $sql := $workloadContracts }}
 {{- if $sql }}
 {{- $body := regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $sql "" }}

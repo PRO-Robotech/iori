@@ -1,0 +1,212 @@
+{{- $name := "bao-cnpg-profile" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $applications := dict "prt-iori" "iori" "prt-kaname" "kaname" -}}
+{{- $owners := dict "prt-iori" "iori_migrate" "prt-kaname" "kaname_migrator" -}}
+{{- $app := get $applications $namespace -}}
+{{- if not (and (eq .Release.Name $name) $app .Release.IsInstall) -}}
+{{- fail "bao-cnpg-profile requires an install as release bao-cnpg-profile in prt-iori or prt-kaname" -}}
+{{- end -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+{{- fail "bao-cnpg-profile.adapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+{{- $owner := get $owners $namespace -}}
+{{- $ownerObject := printf "%s-cnpg-owner" $app -}}
+{{- $caObject := printf "%s-postgres-ca" $app -}}
+{{- $issuerKey := printf "%s-postgres.ca.crt" $app -}}
+{{- $anchorKey := printf "%s-postgres.anchor.crt" $app -}}
+{{- $trustName := "bao-certificates-trust" -}}
+{{- $trust := lookup "v1" "ConfigMap" $namespace $trustName | default dict -}}
+{{- $meta := $trust.metadata | default dict -}}
+{{- $annotations := $meta.annotations | default dict -}}
+{{- $labels := $meta.labels | default dict -}}
+{{- if not (and $trust.immutable (eq $meta.name $trustName) (eq $meta.namespace $namespace)
+                $meta.uid $meta.resourceVersion (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+                (eq (get $annotations "meta.helm.sh/release-name") "bao-certificates")
+                (eq (get $annotations "meta.helm.sh/release-namespace") $namespace)
+                (eq (get $labels "app.kubernetes.io/managed-by") "Helm") (empty $trust.binaryData)) -}}
+{{- fail (printf "ConfigMap %s/%s must contain the immutable public trust from the bao-certificates release" $namespace $trustName) -}}
+{{- end -}}
+{{- $data := $trust.data | default dict -}}
+{{- range $key := list "root.crt" $issuerKey $anchorKey -}}
+  {{- $certificate := get $data $key -}}
+  {{- if not (and (kindIs "string" $certificate) (regexMatch `^-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=]+\n)+-----END CERTIFICATE-----\n$` $certificate)) -}}
+    {{- fail (printf "ConfigMap %s/%s is missing a single public certificate for %s" $namespace $trustName $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $policy := printf "%s-%s" $name $namespace -}}
+{{- $principal := printf "system:serviceaccount:%s:%s" $namespace $name -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [secrets]
+        scope: Namespaced
+  matchConditions:
+    - name: publisher-or-protected-object
+      expression: >-
+        request.userInfo.username == '{{ $principal }}' ||
+        (request.namespace == '{{ $namespace }}' && object.metadata.name in ['{{ $ownerObject }}', '{{ $caObject }}'])
+  validations:
+    - expression: >-
+        request.namespace == '{{ $namespace }}' &&
+        object.metadata.namespace == '{{ $namespace }}' &&
+        object.metadata.name in ['{{ $ownerObject }}', '{{ $caObject }}'] &&
+        (request.operation == 'UPDATE' || request.userInfo.username == '{{ $principal }}') &&
+        (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
+        has(object.metadata.labels) && size(object.metadata.labels) == 1 &&
+        'app.kubernetes.io/managed-by' in object.metadata.labels &&
+        object.metadata.labels['app.kubernetes.io/managed-by'] == '{{ $name }}' &&
+        has(object.immutable) && object.immutable &&
+        (!has(object.stringData) || size(object.stringData) == 0) && has(object.data)
+      message: The CNPG publisher may create only the two immutable public bootstrap objects.
+      reason: Forbidden
+    - expression: >-
+        object.metadata.name != '{{ $ownerObject }}' ||
+        (object.type == 'kubernetes.io/basic-auth' && size(object.data) == 2 &&
+         'username' in object.data && 'password' in object.data &&
+         dyn(object.data['username']) == '{{ $owner | b64enc }}' &&
+         dyn(object.data['password']) == '' &&
+         has(object.metadata.annotations) && size(object.metadata.annotations) == 1 &&
+         'cnpg.io/passwordPassthrough' in object.metadata.annotations &&
+         object.metadata.annotations['cnpg.io/passwordPassthrough'] == 'enabled')
+      message: The CNPG owner object must contain only its public username and the empty password field.
+      reason: Forbidden
+    - expression: >-
+        object.metadata.name != '{{ $caObject }}' ||
+        (object.type == 'Opaque' && size(object.data) == 1 &&
+         'ca.crt' in object.data && dyn(object.data['ca.crt']) == '{{ get $data $anchorKey | b64enc }}' &&
+         (!has(object.metadata.annotations) || size(object.metadata.annotations) == 0))
+      message: The CNPG CA object must contain only the selected public PostgreSQL trust anchor.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $policy }}
+spec:
+  policyName: {{ $policy }}
+  validationActions: [Deny]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-weight: "-3"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-weight: "-2"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [{{ $ownerObject }}, {{ $caObject }}]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-weight: "-1"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-weight: "0"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 180
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: publish
+          image: {{ $image | quote }}
+          args: [publish-cnpg-profile, {{ $namespace | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: publisher-api
+              mountPath: /var/run/iori/kind-identity/kubernetes
+              readOnly: true
+            - name: public-trust
+              mountPath: /var/run/iori/bao-cnpg-profile
+              readOnly: true
+      volumes:
+        - name: publisher-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+        - name: public-trust
+          configMap:
+            name: {{ $trustName }}
+            items:
+              - {key: root.crt, path: root.crt}
+              - {key: {{ $issuerKey }}, path: issuer.crt}
+              - {key: {{ $anchorKey }}, path: anchor.crt}

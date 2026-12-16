@@ -1,17 +1,13 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-from base64 import b64decode, b64encode
-from copy import deepcopy
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import json
+from base64 import b64decode
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
-from threading import Thread
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
@@ -48,7 +44,7 @@ class PostgreSQLTLS(unittest.TestCase):
         # Render the current installation sources against the packaged patched Kaname dependency.
         cls.chart = work / "kaname-installation"
         packaged = (f"{cls.chart.name}/charts/kaname/", f"{cls.chart.name}/files/")
-        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.9.tgz")
+        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.10.tgz")
         with tarfile.open(package) as archive:
             archive.extractall(work, members=(entry for entry in archive if entry.name.startswith(packaged)), filter="data")
         for name in ("Chart.yaml", "values.yaml"):
@@ -194,133 +190,6 @@ class CNPGOperatorTLS(unittest.TestCase):
         self.assertEqual(certificate["secretName"], volume["secretName"])
         self.assertIn("server auth", certificate["usages"])
         self.assertIn("cnpg-webhook-service.prt-cnpg.svc", certificate["dnsNames"])
-
-
-class ManagedDatabasePasswords(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        scratch = TemporaryDirectory(prefix="kaname-postgres-passwords.")
-        cls.addClassCleanup(scratch.cleanup)
-        cls.chart = Path(scratch.name)
-        (cls.chart / "Chart.yaml").write_text("apiVersion: v2\nname: kaname-password-test\nversion: 0.1.0\n")
-        shutil.copyfile(SOURCE / "values.yaml", cls.chart / "values.yaml")
-        (cls.chart / "templates").mkdir()
-        shutil.copyfile(SOURCE / "templates/postgresql.yaml", cls.chart / "templates/postgresql.yaml")
-
-    def render(self, *args):
-        return helm("kaname", self.chart, "prt-kaname", "--set", "publication.kindIdentity=true",
-                    "--set-string", "kaname.image=fixture.test/kaname@sha256:" + "a" * 64, *args)
-
-    def test_fresh_install_generates_distinct_credentials_once_for_the_live_postgres_references(self):
-        result = self.render()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        docs = {(doc["kind"], doc["metadata"]["name"]): doc for doc in resources(result)}
-        dsn_secret = docs["Secret", "kaname-postgres-migration-dsn"]
-        self.assertTrue(dsn_secret["immutable"])
-        self.assertEqual(dsn_secret["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
-        passwords = {}
-        for profile in ("kaname-postgres-app", "kaname-postgres-runtime-password", "kaname-postgres-writer-password"):
-            secret = docs["Secret", profile]
-            self.assertTrue(secret["immutable"])
-            self.assertEqual(secret["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
-            passwords[profile] = b64decode(secret["data"]["password"]).decode()
-            self.assertRegex(passwords[profile], r"^[A-Za-z0-9]{48}$")
-        self.assertEqual(len(set(passwords.values())), 3)
-        bootstrap = docs["Cluster", "kaname-postgres"]["spec"]["bootstrap"]["initdb"]
-        self.assertEqual(bootstrap["secret"]["name"], "kaname-postgres-app")
-        for role in ("runtime", "writer"):
-            self.assertEqual(docs["DatabaseRole", f"kaname-postgres-{role}"]["spec"]["password"]["secret"],
-                             f"kaname-postgres-{role}-password")
-        for key, secret in (("dsn", "kaname-postgres-app"), ("executor", "kaname-postgres-writer-password")):
-            self.assertEqual(urlsplit(b64decode(dsn_secret["data"][key]).decode()).password, passwords[secret])
-
-    def test_existing_passwords_are_reused_and_missing_retained_passwords_fail_closed(self):
-        result = self.render()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        originals = {}
-        for doc in resources(result):
-            if doc["kind"] != "Secret":
-                continue
-            meta = doc["metadata"]
-            meta["labels"] = {"app.kubernetes.io/managed-by": "Helm"}
-            meta["annotations"].update({"meta.helm.sh/release-name": "kaname", "meta.helm.sh/release-namespace": "prt-kaname"})
-            originals[meta["name"]] = doc
-
-        api_resources = {
-            "v1": [("persistentvolumes", "PersistentVolume", False), ("persistentvolumeclaims", "PersistentVolumeClaim", True),
-                   ("secrets", "Secret", True)],
-            "postgresql.cnpg.io/v1": [("clusters", "Cluster", True), ("databases", "Database", True),
-                                     ("databaseroles", "DatabaseRole", True)],
-        }
-        version = {"groupVersion": "postgresql.cnpg.io/v1", "version": "v1"}
-        initial = {"/api": {"kind": "APIVersions", "versions": ["v1"]},
-                   "/apis": {"kind": "APIGroupList", "groups": [{"name": "postgresql.cnpg.io", "versions": [version],
-                                                                 "preferredVersion": version}]},
-                   "/version": {"major": "1", "minor": "36", "gitVersion": "v1.36.1"}}
-        for version, api in api_resources.items():
-            path = "/api/v1" if version == "v1" else f"/apis/{version}"
-            initial[path] = {"kind": "APIResourceList", "groupVersion": version, "resources": [
-                {"name": plural, "kind": kind, "namespaced": namespaced, "verbs": ["get", "list"]}
-                for plural, kind, namespaced in api],
-            }
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                doc = self.server.docs.get(urlsplit(self.path).path)
-                self.send_response(200 if doc is not None else 404)
-                self.send_header("Content-Type", "application/json")
-                self.end_headers()
-                self.wfile.write(json.dumps(doc if doc is not None else {"apiVersion": "v1", "kind": "Status",
-                                      "status": "Failure", "reason": "NotFound", "code": 404}).encode())
-
-            def log_message(self, *_):
-                pass
-
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        worker = Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        self.addCleanup(worker.join)
-        self.addCleanup(server.server_close)
-        self.addCleanup(server.shutdown)
-        kubeconfig = self.chart / "kubeconfig"
-        kubeconfig.write_text(yaml.safe_dump({
-            "apiVersion": "v1", "kind": "Config", "current-context": "fixture",
-            "clusters": [{"name": "fixture", "cluster": {"server": f"http://127.0.0.1:{server.server_port}"}}],
-            "contexts": [{"name": "fixture", "context": {"cluster": "fixture", "user": "fixture"}}],
-            "users": [{"name": "fixture", "user": {}}],
-        }))
-        kubeconfig.chmod(0o600)
-        args = ("--dry-run=server", "--kubeconfig", str(kubeconfig), "--disable-openapi-validation")
-        prefix = "/api/v1/namespaces/prt-kaname"
-        secret_paths = {f"{prefix}/secrets/{name}": doc for name, doc in originals.items()}
-        pvc_path = f"{prefix}/persistentvolumeclaims"
-        pv_path = "/api/v1/persistentvolumes"
-        cluster_path = "/apis/postgresql.cnpg.io/v1/namespaces/prt-kaname/clusters/kaname-postgres"
-        initial[pvc_path] = {"apiVersion": "v1", "kind": "PersistentVolumeClaimList", "items": []}
-        initial[pv_path] = {"apiVersion": "v1", "kind": "PersistentVolumeList", "items": []}
-        server.docs = {**initial, **secret_paths}
-        result = self.render(*args)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual({doc["metadata"]["name"]: doc["data"] for doc in resources(result) if doc["kind"] == "Secret"},
-                         {name: doc["data"] for name, doc in originals.items()})
-        altered = deepcopy(originals["kaname-postgres-migration-dsn"])
-        altered["data"]["dsn"] = b64encode(b"another database DSN").decode()
-        for state, message in (
-            ({f"{prefix}/secrets/kaname-postgres-app": originals["kaname-postgres-app"]}, "restore the complete retained set"),
-            ({cluster_path: {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
-                             "metadata": {"name": "kaname-postgres"}}}, "restore the original Kaname database credential Secrets"),
-            ({pvc_path: {**initial[pvc_path], "items": [{"metadata": {"name": "kaname-postgres-1"}}]}},
-             "restore the original Kaname database credential Secrets"),
-            ({pv_path: {**initial[pv_path], "items": [{"metadata": {"name": "old-retained-db"},
-                       "spec": {"claimRef": {"namespace": "prt-kaname", "name": "kaname-postgres-1"}}}]}},
-             "restore the original Kaname database credential Secrets"),
-            ({**secret_paths, f"{prefix}/secrets/kaname-postgres-migration-dsn": altered}, "does not match the original database credentials"),
-        ):
-            with self.subTest(paths=list(state)):
-                server.docs = {**initial, **state}
-                result = self.render(*args)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
 
 
 if __name__ == "__main__":

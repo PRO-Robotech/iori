@@ -18,6 +18,9 @@
     {{- fail (printf "Kind Kaname Certificate prt-kaname/%s is missing a service DNS name" $name) -}}
   {{- end -}}
 {{- end -}}
+{{- if and .commonName (ne .commonName (get $spec "commonName")) -}}
+  {{- fail (printf "Kind Kaname Certificate prt-kaname/%s has the wrong PostgreSQL role identity" $name) -}}
+{{- end -}}
 {{- if and .uri (not (deepEqual ($spec.uris | default list) (list .uri))) -}}
   {{- fail (printf "Kind Kaname Certificate prt-kaname/%s has the wrong SPIFFE identity" $name) -}}
 {{- end -}}
@@ -60,8 +63,15 @@
                   (deepEqual $kaname.authn.clientIssuers (list "internal=/etc/kaname/tls/client/ca.crt" "login-edge=/etc/kaname/tls/login-edge/ca.crt"))) -}}
     {{- fail "Kind Kaname requires the cert-manager TLS and separate client trust settings from kind-kaname.yaml" -}}
   {{- end -}}
-  {{- if not (deepEqual (get $kaname.secrets "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM") (dict "secretName" "tls-kaname-bootstrap-signer" "secretKey" "tls.key")) -}}
-    {{- fail "Kind Kaname requires tls-kaname-bootstrap-signer/tls.key for the bootstrap signer" -}}
+  {{- $signer := dict "secretName" "tls-kaname-bootstrap-signer" "secretKey" "tls.key" -}}
+  {{- $secrets := omit $kaname.secrets "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM" -}}
+  {{- if not (deepEqual (get $kaname.secrets "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM") $signer) -}}
+    {{- fail "Kind Kaname requires only the tls-kaname-bootstrap-signer/tls.key Secret reference" -}}
+  {{- end -}}
+  {{- range $source := $secrets -}}
+    {{- if not (kindIs "invalid" $source) -}}
+      {{- fail "Kind Kaname requires only the tls-kaname-bootstrap-signer/tls.key Secret reference" -}}
+    {{- end -}}
   {{- end -}}
   {{- if hasKey $kaname.env "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM" -}}
     {{- fail "Kind Kaname requires the bootstrap signer Secret reference" -}}
@@ -70,9 +80,22 @@
        "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_ENV"
        "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_ENV"
        "KANAME_AUTHN__BOOTSTRAP_MINT__SIGNING_KEY_ENV" -}}
-    {{- if or (hasKey $kaname.env $env) (hasKey $kaname.secrets $env) -}}
+    {{- if or (and (hasKey $kaname.env $env) (not (kindIs "invalid" (get $kaname.env $env))))
+               (and (hasKey $kaname.secrets $env) (not (kindIs "invalid" (get $kaname.secrets $env)))) -}}
       {{- fail (printf "Kind Kaname supplies %s through its authentication material wiring" $env) -}}
     {{- end -}}
+  {{- end -}}
+  {{- range $name, $value := $kaname.env -}}
+    {{- if and (not (kindIs "invalid" $value)) (or (regexMatch `^(PG|KANAME_DB_|MIGRATOR_DSN$|KANAME_EXECUTOR_DSN$|KANAME_ROLE_WRITER_PASSWORD$|KANAME_INVITE_MAIL__|KANAME_INVITE_MAIL_)` $name)
+               (and (hasPrefix "KANAME_REPOSITORY__POSTGRES__" $name)
+                    (not (has $name (list "KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__USER" "KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__MAX_CONNS"))))) -}}
+      {{- fail "Kind Kaname PostgreSQL and SMTP credentials are wired by the installation" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or (ne (get $kaname.env "KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__USER") "kaname_role_writer")
+            (ne $kaname.inviteMail.relay "kaname-mailbox.prt-kaname.svc.cluster.local:2465")
+            $kaname.inviteMail.usernameEnv $kaname.inviteMail.passwordEnv -}}
+    {{- fail "Kind Kaname requires its PostgreSQL role writer and local SMTP relay" -}}
   {{- end -}}
   {{- $internalPath := "/etc/kaname/tls/client/ca.crt" -}}
   {{- range $env, $path := dict
@@ -99,9 +122,22 @@
        "usage" "client auth" "uri" "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway") -}}
   {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-bootstrap-signer"
        "usage" "digital signature" "persistent" true) -}}
+  {{- $postgresDNS := list -}}
+  {{- range $service := list "kaname-postgres-rw" "kaname-postgres-ro" "kaname-postgres-r" -}}
+    {{- range $suffix := list "" ".prt-kaname" ".prt-kaname.svc" ".prt-kaname.svc.cluster.local" -}}
+      {{- $postgresDNS = append $postgresDNS (printf "%s%s" $service $suffix) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-postgres-server"
+       "usage" "server auth" "dns" $postgresDNS) -}}
+  {{- range $role, $commonName := dict "replication" "streaming_replica" "migrator" "kaname_migrator"
+         "runtime" "kaname_runtime" "role-writer" "kaname_role_writer" -}}
+    {{- $_ := include "kaname-installation.kindCertificate" (dict "role" (printf "kaname-postgres-%s" $role)
+         "usage" "client auth" "commonName" $commonName) -}}
+  {{- end -}}
   {{- $trust := include "kaname-installation.publicConfigMap" (list "prt-kaname" "bao-certificates-trust" "bao-certificates") | fromJson -}}
   {{- $anchors := list -}}
-  {{- range $name := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" -}}
+  {{- range $name := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" "kaname-postgres.ca.crt" -}}
     {{- $pem := trim (get $trust $name) -}}
     {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----
 ?

@@ -408,6 +408,8 @@ class ProxyRenderTests(unittest.TestCase):
             self.add_installed_resource(kind, document, "iori-wal-record")
 
         db_values = yaml.safe_load((CHART.parent / "kind-mvp/prerequisites/iori-postgres.yaml").read_text())
+        # These fixtures exercise previously installed password-based clusters.
+        db_values["postgresql"].update(certificateAuthentication=False, bootstrapCredentials=True)
         db_values["walAdmission"].update(wal)
         for key, file in (("walObservationSQL", "wal-observation-functions.sql"), ("walGenesisSQL", "wal-genesis.sql")):
             db_values["postgresql"][key] = (CHART.parent / "postgresql" / file).read_text()
@@ -1775,6 +1777,14 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(admin["initContainers"][0]["command"], ["/iori", "admin", "init-workspace"])
         self.assertEqual(admin["volumes"][0]["emptyDir"], {"medium": "Memory", "sizeLimit": "16Mi"})
         self.assertFalse(any("secret" in v or "projected" in v for v in admin["volumes"]))
+        mailbox_ca = next(v["configMap"] for v in admin["volumes"] if v["name"] == "mailbox-ca")
+        self.assertEqual(mailbox_ca, {"name": "bao-certificates-trust", "defaultMode": 0o444, "optional": True,
+                                      "items": [{"key": "kaname-server.ca.crt", "path": "kaname-server.ca.crt"}]})
+        self.assertIn({"name": "mailbox-ca", "mountPath": "/etc/iori-admin-mailbox", "readOnly": True},
+                      main["volumeMounts"])
+        env = {entry["name"]: entry["value"] for entry in main["env"] if "value" in entry}
+        self.assertEqual(env["IORI_ADMIN_MAILBOX_ORIGIN"], "https://kaname-mailbox.prt-kaname.svc.cluster.local")
+        self.assertEqual(env["IORI_ADMIN_MAILBOX_CA_FILE"], "/etc/iori-admin-mailbox/kaname-server.ca.crt")
         self.assertEqual(main["volumeMounts"][0]["subPath"], "private")
         refs = [env["valueFrom"]["secretKeyRef"] for env in main["env"] if "valueFrom" in env]
         self.assertEqual(refs, [{"name": f"fixture-{mode}-oauth", "key": "client-id"}
@@ -1785,7 +1795,13 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn("not-admin-material", str(public))
         egress = docs["NetworkPolicy", "iori-admin"]["spec"]["egress"]
         self.assertEqual([[port["port"] for port in rule["ports"]] for rule in egress],
-                         [[10443, 9096], [9097], [10443], [53, 53]])
+                         [[10443, 9096], [9097], [8025], [10443], [53, 53]])
+        self.assertEqual(egress[2], {
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-kaname"}},
+                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "kaname-mailbox",
+                                                    "app.kubernetes.io/instance": "kaname-mailbox"}}}],
+            "ports": [{"port": 8025, "protocol": "TCP"}],
+        })
         rules = docs["Role", "iori-admin-exec"]["rules"]
         self.assertEqual([rule["resources"] for rule in rules], [["pods"], ["pods/exec"], ["pods/portforward"]])
         self.assertTrue(all(rule["resourceNames"] == ["iori-admin-0"] for rule in rules))

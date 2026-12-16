@@ -229,6 +229,34 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		{"iori-workload-delivery-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-workload-delivery-edge"}},
 		{"iori-vault-workload-guard-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-workload-guard-edge"}},
 		{"iori-vault-route-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-route-edge"}},
+		{"kaname-postgres-server", "prt-kaname", "kaname-postgres", "", []string{"kaname-postgres-r", "kaname-postgres-r.prt-kaname", "kaname-postgres-r.prt-kaname.svc", "kaname-postgres-r.prt-kaname.svc.cluster.local", "kaname-postgres-ro", "kaname-postgres-ro.prt-kaname", "kaname-postgres-ro.prt-kaname.svc", "kaname-postgres-ro.prt-kaname.svc.cluster.local", "kaname-postgres-rw", "kaname-postgres-rw.prt-kaname", "kaname-postgres-rw.prt-kaname.svc", "kaname-postgres-rw.prt-kaname.svc.cluster.local"}, []string{}},
+		{"kaname-postgres-replication", "prt-kaname", "kaname-postgres", "streaming_replica", []string{}, []string{}},
+		{"kaname-postgres-migrator", "prt-kaname", "kaname-postgres", "kaname_migrator", []string{}, []string{}},
+		{"kaname-postgres-runtime", "prt-kaname", "kaname-postgres", "kaname_runtime", []string{}, []string{}},
+		{"kaname-postgres-role-writer", "prt-kaname", "kaname-postgres", "kaname_role_writer", []string{}, []string{}},
+		{"iori-postgres-server", "prt-iori", "iori-postgres", "", []string{"iori-postgres-r", "iori-postgres-r.prt-iori", "iori-postgres-r.prt-iori.svc", "iori-postgres-r.prt-iori.svc.cluster.local", "iori-postgres-ro", "iori-postgres-ro.prt-iori", "iori-postgres-ro.prt-iori.svc", "iori-postgres-ro.prt-iori.svc.cluster.local", "iori-postgres-rw", "iori-postgres-rw.prt-iori", "iori-postgres-rw.prt-iori.svc", "iori-postgres-rw.prt-iori.svc.cluster.local"}, []string{}},
+		{"iori-postgres-replication", "prt-iori", "iori-postgres", "streaming_replica", []string{}, []string{}},
+		{"iori-postgres-migrate", "prt-iori", "iori-postgres", "iori_migrate", []string{}, []string{}},
+		{"iori-postgres-api", "prt-iori", "iori-postgres", "iori_api", []string{}, []string{}},
+		{"iori-postgres-vault-route", "prt-iori", "iori-postgres", "iori_vault_route", []string{}, []string{}},
+		{"iori-postgres-vault-workload-guard", "prt-iori", "iori-postgres", "iori_vault_workload_guard", []string{}, []string{}},
+		{"iori-postgres-vault-projection-proof", "prt-iori", "iori-postgres", "iori_vault_projection_proof", []string{}, []string{}},
+		{"iori-postgres-vault-projection-reconcile", "prt-iori", "iori-postgres", "iori_vault_projection_reconcile", []string{}, []string{}},
+		{"iori-postgres-workload-plan", "prt-iori", "iori-postgres", "iori_workload_plan", []string{}, []string{}},
+		{"iori-postgres-workload-fence", "prt-iori", "iori-postgres", "iori_workload_fence", []string{}, []string{}},
+		{"iori-postgres-workload-fence-reader", "prt-iori", "iori-postgres", "iori_workload_fence_reader", []string{}, []string{}},
+		{"iori-postgres-workload-readback", "prt-iori", "iori-postgres", "iori_workload_readback", []string{}, []string{}},
+		{"iori-postgres-wal-observer", "prt-iori", "iori-postgres", "iori_wal_observer", []string{}, []string{}},
+		{"iori-postgres-wal-genesis-consumer", "prt-iori", "iori-postgres", "iori_wal_genesis_consumer", []string{}, []string{}},
+		{"iori-postgres-db-order-installer", "prt-iori", "iori-postgres", "iori_db_order_installer", []string{}, []string{}},
+		{"iori-postgres-db-order-reader", "prt-iori", "iori-postgres", "iori_db_order_reader", []string{}, []string{}},
+		{"iori-postgres-db-order-lease", "prt-iori", "iori-postgres", "iori_db_order_lease", []string{}, []string{}},
+		{"iori-postgres-db-order-lease-manager", "prt-iori", "iori-postgres", "iori_db_order_lease_manager", []string{}, []string{}},
+		{"zot-server", "prt-zot", "zot-server", "", []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, []string{}},
+		{"envoy-gateway", "prt-envoy", "envoy-control", "", []string{"envoy-gateway", "envoy-gateway.prt-envoy", "envoy-gateway.prt-envoy.svc", "envoy-gateway.prt-envoy.svc.cluster.local"}, []string{}},
+		{"envoy", "prt-envoy", "envoy-control", "", []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, []string{}},
+		{"envoy-rate-limit", "prt-envoy", "envoy-control", "", []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, []string{}},
+		{"public-gateway", "prt-envoy", "public-gateway", "", []string{"iori-api.prt-iori.svc.cluster.local", "iori-registration-login.prt-iori.svc.cluster.local", "iori-vault-portal.prt-iori.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"}, []string{}},
 	} {
 		path := "pki-" + profile.authority
 		issuerName := "bao-" + profile.name
@@ -267,8 +295,25 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 					"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
 				}},
 			)
+			if strings.HasSuffix(profile.authority, "-postgres") {
+				anchor := kindPKITestCA(t, caName, int64(500+i), 0, now, 89*24*time.Hour, key, nil, key)
+				anchorPEM := kindPKIPublicPEM(anchor)
+				anchorID := kindPKITestID(500 + i)
+				anchors[profile.authority+".anchor.crt"] = anchorPEM
+				steps = append(steps,
+					post(path+"/root/generate/existing", map[string]any{
+						"common_name": caName, "key_ref": keyID, "format": "pem",
+						"ttl": "2136h0m0s", "max_path_length": 0, "exclude_cn_from_sans": true,
+					}, map[string]any{"certificate": anchorPEM, "issuing_ca": anchorPEM, "issuer_id": anchorID, "key_id": keyID}),
+					kindPKITestStep{method: http.MethodDelete, path: path + "/issuer/" + anchorID},
+					kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
+						"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
+					}},
+				)
+			}
 		}
 		server := len(profile.dns) != 0
+		dbUser := !server && strings.HasSuffix(profile.authority, "-postgres")
 		domains := profile.dns
 		if profile.cn != "" {
 			domains = []string{profile.cn}
@@ -279,8 +324,8 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 				"key_usage": []string{"DigitalSignature"}, "require_cn": profile.cn != "", "use_csr_common_name": false, "use_csr_sans": false,
 				"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false, "allow_bare_domains": len(domains) > 0,
 				"allowed_domains": domains, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": false,
-				"allow_wildcard_certificates": false, "enforce_hostnames": true, "allow_ip_sans": false, "allowed_uri_sans": profile.uris,
-				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": !server && profile.cn == "",
+				"allow_wildcard_certificates": false, "enforce_hostnames": !dbUser, "allow_ip_sans": profile.name == "zot-server", "allowed_uri_sans": profile.uris,
+				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": profile.authority == "envoy-control" || !server && profile.name != "kaname-bootstrap-signer",
 				"code_signing_flag": false, "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
 				"not_before_bound": "forbid", "not_after_bound": "forbid",
 			}, nil),
@@ -332,6 +377,10 @@ func verifyKindPKITestPolicy(t *testing.T, fixture, request map[string]any) {
 	}
 	if len(uris) != 0 {
 		required = append(required, "uri_sans")
+	}
+	if fixture["sign"] == "pki-zot-server/sign/zot-server" {
+		required = append(required, "ip_sans")
+		want["ip_sans"] = []string{"10.96.0.50"}
 	}
 	if cn := fixture["cn"].(string); cn != "" {
 		required = append(required, "common_name", "exclude_cn_from_sans")

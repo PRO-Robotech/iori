@@ -2,7 +2,7 @@
 {{- $inventory := .Files.Get "files/inventory.yaml" | fromYaml -}}
 {{- $profile := get $inventory $namespace -}}
 {{- if not (and (eq .Release.Name "bao-certificates") $profile) -}}
-  {{- fail "bao-certificates requires release bao-certificates in prt-iori, prt-kaname or prt-openbao" -}}
+  {{- fail "bao-certificates requires release bao-certificates in an inventoried platform namespace" -}}
 {{- end -}}
 {{- $image := .Values.adapterImage -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
@@ -12,6 +12,9 @@
 {{- range $inventory -}}
   {{- range $role, $cert := .certificates -}}
     {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $cert.authority) | uniq -}}
+    {{- if hasSuffix "-postgres" $cert.authority -}}
+      {{- $pkiKeys = append $pkiKeys (printf "%s.anchor.crt" $cert.authority) | uniq -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- $bundles := dict -}}
@@ -58,6 +61,9 @@ data:
   {{- range $role := $trustRoles }}
   {{- $key := printf "%s.ca.crt" $role }}
   {{ $key }}: {{ get $pki $key | quote }}
+  {{- if hasSuffix "-postgres" $role }}
+  {{ $role }}.anchor.crt: {{ get $pki (printf "%s.anchor.crt" $role) | quote }}
+  {{- end }}
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -121,7 +127,16 @@ metadata:
   name: tls-{{ $role }}
   namespace: {{ $namespace }}
 spec:
-  secretName: tls-{{ $role }}
+  secretName: {{ $certificate.secretName | default (printf "tls-%s" $role) }}
+  {{- if hasSuffix "-postgres" $certificate.authority }}
+  secretTemplate:
+    labels:
+      cnpg.io/reload: "true"
+  {{- else if $certificate.controlPlane }}
+  secretTemplate:
+    labels:
+      control-plane: envoy-gateway
+  {{- end }}
   issuerRef:
     group: cert-manager.io
     kind: Issuer
@@ -138,11 +153,17 @@ spec:
     {{- if $certificate.usage }}
     - {{ $certificate.usage }}
     {{- end }}
+    {{- if $certificate.controlPlane }}
+    - client auth
+    {{- end }}
   {{- with $certificate.commonName }}
   commonName: {{ . | quote }}
   {{- end }}
   {{- with $certificate.dnsNames }}
   dnsNames: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $certificate.ipAddresses }}
+  ipAddresses: {{ toYaml . | nindent 4 }}
   {{- end }}
   {{- with $certificate.uris }}
   uris: {{ toYaml . | nindent 4 }}
@@ -258,7 +279,7 @@ spec:
                     {{- end }}
               {{- range $role := $roles }}
               - secret:
-                  name: tls-{{ $role }}
+                  name: {{ (get $profile.certificates $role).secretName | default (printf "tls-%s" $role) }}
                   items:
                     - key: tls.crt
                       path: {{ $role }}.crt

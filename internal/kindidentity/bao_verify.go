@@ -36,25 +36,47 @@ func kindIntermediate(root *x509.Certificate, data, role string, now time.Time) 
 	return issuer, nil
 }
 
-func validateKindAnchors(data map[string]string, now time.Time) error {
-	if len(data) != len(kindPKIAuthorities())+1 {
-		return errors.New("unexpected OpenBao public PKI inventory")
+func kindDatabaseAnchor(intermediate *x509.Certificate, data string, now time.Time) (*x509.Certificate, error) {
+	if intermediate == nil || (intermediate.Subject.CommonName != "Iori Kind kaname-postgres CA" && intermediate.Subject.CommonName != "Iori Kind iori-postgres CA") {
+		return nil, errors.New("unexpected database CA")
 	}
+	anchor, err := trustedKindCA(data, intermediate.Subject.CommonName, kindDatabaseAnchorTTL, 0, now)
+	if err != nil || !bytes.Equal(anchor.RawIssuer, anchor.RawSubject) || anchor.CheckSignatureFrom(anchor) != nil ||
+		!bytes.Equal(anchor.RawSubject, intermediate.RawSubject) || !bytes.Equal(anchor.SubjectKeyId, intermediate.SubjectKeyId) ||
+		!bytes.Equal(anchor.RawSubjectPublicKeyInfo, intermediate.RawSubjectPublicKeyInfo) ||
+		anchor.NotBefore.Before(intermediate.NotBefore) || !anchor.NotAfter.Before(intermediate.NotAfter) {
+		return nil, errors.New("unexpected database CA public key, identity or lifetime")
+	}
+	return anchor, nil
+}
+
+func validateKindAnchors(data map[string]string, now time.Time) error {
+	expected := 1
 	root, err := kindRoot(data["root.crt"], now)
 	if err != nil {
 		return err
 	}
 	seen := make(map[[sha256.Size]byte]bool)
 	for _, authority := range kindPKIAuthorities() {
+		expected++
 		issuer, err := kindIntermediate(root, data[authority+".ca.crt"], authority, now)
 		if err != nil {
 			return err
+		}
+		if isDatabaseIssuer(authority) {
+			expected++
+			if _, err := kindDatabaseAnchor(issuer, data[authority+".anchor.crt"], now); err != nil {
+				return err
+			}
 		}
 		key := sha256.Sum256(issuer.RawSubjectPublicKeyInfo)
 		if seen[key] {
 			return errors.New("OpenBao issuing key shared across roles")
 		}
 		seen[key] = true
+	}
+	if len(data) != expected {
+		return errors.New("unexpected OpenBao public PKI inventory")
 	}
 	return nil
 }
@@ -153,14 +175,14 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 	}
 	if leaf == nil || leaf.IsCA || !kindPKIP256(leaf.PublicKey) || !kindPKISubject(leaf.RawSubject, role.commonName) ||
 		leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.UnknownExtKeyUsage) != 0 ||
-		leaf.SignatureAlgorithm != x509.ECDSAWithSHA256 || len(leaf.IPAddresses)+len(leaf.EmailAddresses) != 0 ||
+		leaf.SignatureAlgorithm != x509.ECDSAWithSHA256 || len(leaf.EmailAddresses) != 0 ||
 		leaf.NotAfter.Sub(leaf.NotBefore) > 24*time.Hour+2*time.Minute || leaf.NotAfter.After(issuer.NotAfter) ||
 		bytes.Equal(leaf.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) ||
 		bytes.Equal(leaf.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) || !exactKindSANs(leaf, role) {
 		return false
 	}
 	usage := x509.ExtKeyUsageServerAuth
-	if role.commonName != "" {
+	if role.commonName != "" && !role.databaseUser {
 		if len(leaf.ExtKeyUsage) != 0 {
 			return false
 		}
@@ -169,7 +191,11 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		if len(role.dns) == 0 {
 			usage = x509.ExtKeyUsageClientAuth
 		}
-		if !slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{usage}) {
+		expected := []x509.ExtKeyUsage{usage}
+		if role.dualTLS {
+			expected = append(expected, x509.ExtKeyUsageClientAuth)
+		}
+		if !slices.Equal(leaf.ExtKeyUsage, expected) {
 			return false
 		}
 	}
@@ -186,9 +212,16 @@ func exactKindSANs(cert *x509.Certificate, role kindPKIRole) bool {
 			continue
 		}
 		var names []asn1.RawValue
-		if rest, err := asn1.Unmarshal(ext.Value, &names); err != nil || len(rest) != 0 || len(names) != len(cert.DNSNames)+len(cert.URIs) {
+		if rest, err := asn1.Unmarshal(ext.Value, &names); err != nil || len(rest) != 0 || len(names) != len(cert.DNSNames)+len(cert.URIs)+len(cert.IPAddresses) {
 			return false
 		}
+	}
+	if role.ip != "" {
+		if len(cert.IPAddresses) != 1 || len(cert.IPAddresses[0]) != 4 || cert.IPAddresses[0].String() != role.ip {
+			return false
+		}
+	} else if len(cert.IPAddresses) != 0 {
+		return false
 	}
 	if role.uri != "" {
 		if len(cert.URIs) != 1 || cert.URIs[0].String() != role.uri {

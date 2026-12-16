@@ -83,7 +83,9 @@
 {{- if not (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
   {{- fail "The openbao profile requires Kubernetes 1.30 for the Shamir admission policy." -}}
 {{- end -}}
-{{- $pkiKeys := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" "iori-server.ca.crt" "openbao-server.ca.crt" "kaname-bootstrap-signer.ca.crt" -}}
+{{- $pkiKeys := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" "iori-server.ca.crt" "openbao-server.ca.crt" "kaname-bootstrap-signer.ca.crt"
+                     "kaname-postgres.ca.crt" "kaname-postgres.anchor.crt" "iori-postgres.ca.crt" "iori-postgres.anchor.crt"
+                     "zot-server.ca.crt" "envoy-control.ca.crt" "public-gateway.ca.crt" -}}
 {{- range $name, $keys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
 {{- $ca := lookup "v1" "ConfigMap" $.Release.Namespace $name | default dict -}}
 {{- $stored := $ca.data | default dict -}}

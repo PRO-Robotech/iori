@@ -108,6 +108,7 @@
 {{- $account := lookup "v1" "ServiceAccount" $namespace $workload -}}
 {{- $record := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $admissionName -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName -}}
+{{- $certificateAuthentication := eq (include "iori.cnpgCertificateAuthentication" $cluster) "true" -}}
 {{- $input := lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake" -}}
 {{- if eq $workload "iori-proxy" -}}
   {{- include "iori.requireWALGenesisPublisher" (dict "namespace" $namespace "workload" $workload "admission" $admissionName) -}}
@@ -244,6 +245,7 @@
           "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
           "config" $config "files" $files "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
           "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes
+          "certificateAuthentication" $certificateAuthentication
           "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
 {{- end -}}
 
@@ -264,21 +266,45 @@
     - {name: genesis-material, mountPath: {{ .genesisMount }}, readOnly: true}
 {{- end -}}
 
+{{- define "iori.walCertificateDSN" -}}
+{{- printf "postgresql://%s@%s:5432/iori?sslmode=verify-full&sslcert=%s.crt&sslkey=%s.key" .role .host .identity .identity -}}
+{{- end -}}
+
 {{- define "iori.walReadSources" -}}
-{{- list (dict "serviceAccountToken" (dict "expirationSeconds" 600 "path" "token"))
+{{- $sources := list (dict "serviceAccountToken" (dict "expirationSeconds" 600 "path" "token"))
          (dict "configMap" (dict "name" "kube-root-ca.crt" "items" (list (dict "key" "ca.crt" "path" "kube-ca.crt"))))
-         (dict "secret" (dict "name" "iori-db-wal-connection" "items" (list (dict "key" "primary.dsn" "path" "primary.dsn")
-                                                                        (dict "key" "standby.dsn" "path" "standby.dsn"))))
-         (dict "secret" (dict "name" (printf "%s-ca" .cluster) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt"))))
-         (dict "secret" (dict "name" (printf "%s-server" .cluster) "items" (list (dict "key" "tls.crt" "path" "postgres-server.crt"))))
-         (dict "secret" (dict "name" (printf "%s-replication" .cluster) "items" (list (dict "key" "tls.crt" "path" "postgres-replication.crt")))) | toJson -}}
+         (dict "secret" (dict "name" (printf "%s-ca" .cluster) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- $prefix := .cluster -}}
+{{- if .certificateAuthentication -}}
+  {{- $prefix = printf "tls-%s" .cluster -}}
+  {{- $phase := .postgresConnectionPhase | default "runtime" -}}
+  {{- $connections := list (dict "key" (printf "%s-primary.dsn" $phase) "path" "primary.dsn")
+                           (dict "key" (printf "%s-standby.dsn" $phase) "path" "standby.dsn") -}}
+  {{- if eq $phase "genesis" -}}
+    {{- $connections = append $connections (dict "key" "genesis-consumer.dsn" "path" "consumer.dsn") -}}
+  {{- end -}}
+  {{- $sources = append $sources (dict "configMap" (dict "name" "iori-wal-postgres-connections" "items" $connections)) -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" "tls-iori-postgres-wal-observer"
+      "items" (list (dict "key" "tls.crt" "path" "observer.crt") (dict "key" "tls.key" "path" "observer.key")))) -}}
+{{- else -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" "iori-db-wal-connection"
+      "items" (list (dict "key" "primary.dsn" "path" "primary.dsn") (dict "key" "standby.dsn" "path" "standby.dsn")))) -}}
+{{- end -}}
+{{- $sources = append $sources (dict "secret" (dict "name" (printf "%s-server" $prefix) "items" (list (dict "key" "tls.crt" "path" "postgres-server.crt")))) -}}
+{{- $sources = append $sources (dict "secret" (dict "name" (printf "%s-replication" $prefix) "items" (list (dict "key" "tls.crt" "path" "postgres-replication.crt")))) -}}
+{{- $sources | toJson -}}
 {{- end -}}
 
 {{- define "iori.walGenesisVolume" -}}
-{{- $sources := include "iori.walReadSources" .profile | fromJsonArray -}}
+{{- $sources := include "iori.walReadSources" (merge (dict "postgresConnectionPhase" "genesis") .profile) | fromJsonArray -}}
 {{- $sources = append $sources .configuration -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-wal-genesis-intake" "items" (list (dict "key" "intake.json" "path" "intake.json")))) -}}
-{{- $sources = append $sources (dict "secret" (dict "name" "iori-db-wal-genesis-connection" "items" (list (dict "key" "primary.dsn" "path" "consumer.dsn")))) -}}
+{{- if .profile.certificateAuthentication -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" "tls-iori-postgres-wal-genesis-consumer"
+      "items" (list (dict "key" "tls.crt" "path" "consumer.crt") (dict "key" "tls.key" "path" "consumer.key")))) -}}
+{{- else -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" "iori-db-wal-genesis-connection" "items" (list (dict "key" "primary.dsn" "path" "consumer.dsn")))) -}}
+{{- end -}}
 {{- dict "name" "genesis-material" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
 {{- end -}}
 

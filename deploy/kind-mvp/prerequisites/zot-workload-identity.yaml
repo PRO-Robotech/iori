@@ -1,15 +1,63 @@
-# Opt-in overlay for the stock Zot chart, applied after zot.yaml.
-# Helm replaces volume lists and the JSON config string, so include the base TLS and htpasswd mounts.
+# Complete Kind values for the pinned stock Zot chart.
+fullnameOverride: zot
+replicaCount: 1
+image:
+  repository: ghcr.io/project-zot/zot-linux-amd64
+  tag: v2.1.24@sha256:9988964dc3f76fed99ad9097d096724d2ebce996643de27fc3915c83491b5a91
 service:
+  type: ClusterIP
+  port: 5000
   clusterIP: "10.96.0.50"
+serviceAccount:
+  create: false
+  name: zot
+serviceHeadless:
+  enabled: true
+  port: 5000
+ingress:
+  enabled: false
+httproute:
+  enabled: false
+listenerset:
+  enabled: false
+persistence: true
+pvc:
+  create: true
+  name: zot-data
+  storageClassName: standard
+  storage: 5Gi
+  accessModes: [ReadWriteOnce]
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: [ALL]
+resources:
+  requests:
+    cpu: 25m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+httpGet:
+  scheme: HTTPS
+  port: 5000
+mountSecret: false
+secretFiles: null
+authHeader: ""
+mountConfig: true
 extraVolumes:
   - name: zot-tls
     secret:
-      secretName: zot-tls
-      defaultMode: 0440
-  - name: zot-htpasswd
-    secret:
-      secretName: zot-htpasswd
+      secretName: tls-zot-server
       defaultMode: 0440
   - name: kubernetes-issuer-ca
     configMap:
@@ -20,9 +68,6 @@ extraVolumes:
 extraVolumeMounts:
   - name: zot-tls
     mountPath: /etc/iory-tls
-    readOnly: true
-  - name: zot-htpasswd
-    mountPath: /etc/iory-auth
     readOnly: true
   - name: kubernetes-issuer-ca
     mountPath: /etc/iory-kube-ca
@@ -44,7 +89,6 @@ configFiles:
           "key": "/etc/iory-tls/tls.key"
         },
         "auth": {
-          "htpasswd": { "path": "/etc/iory-auth/htpasswd" },
           "failDelay": 1,
           "bearer": {
             "realm": "https://zot.prt-zot.svc.cluster.local:5000/zot/auth/token",
@@ -104,7 +148,7 @@ configFiles:
                     { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/platform-publisher']", "message": "require exact carrier publisher audience" },
                     { "expression": "vars.ns == 'prt-zot' && vars.sa == 'iori-launch-publisher'", "message": "require the dedicated carrier publisher" },
                     { "expression": "claims.sub == 'system:serviceaccount:prt-zot:iori-launch-publisher'", "message": "require exact carrier publisher subject" },
-                    { "expression": "claims.exp > claims.iat && claims.exp - claims.iat <= 900", "message": "require a short carrier publisher token lifetime" },
+                    { "expression": "int(claims.exp) > int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900", "message": "require a short carrier publisher token lifetime" },
                     { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
                   ],
                   "username": "'iori-launch-publisher'",
@@ -125,11 +169,32 @@ configFiles:
                     { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/verifier']", "message": "require exact audience" },
                     { "expression": "vars.ns == 'prt-kyverno' && vars.sa == 'kyverno-admission-controller'", "message": "require Kyverno admission identity" },
                     { "expression": "claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", "message": "require exact Kubernetes subject" },
-                    { "expression": "claims.exp > claims.iat && claims.exp - claims.iat <= 900", "message": "require a short verifier token lifetime" },
+                    { "expression": "int(claims.exp) > int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900", "message": "require a short verifier token lifetime" },
                     { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
                   ],
                   "username": "'iori-kyverno-verifier'",
                   "groups": "['iori-verifier']"
+                }
+              },
+              {
+                "issuer": "https://kubernetes.default.svc.cluster.local",
+                "audiences": ["https://zot.prt-zot.svc.cluster.local:5000/registry-read"],
+                "certificateAuthorityFile": "/etc/iory-kube-ca/ca.crt",
+                "claimMapping": {
+                  "variables": [
+                    { "name": "kube", "expression": "claims['kubernetes.io']" },
+                    { "name": "ns", "expression": "vars.kube.namespace" },
+                    { "name": "sa", "expression": "vars.kube.serviceaccount.name" }
+                  ],
+                  "validations": [
+                    { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/registry-read']", "message": "require exact registry reader audience" },
+                    { "expression": "vars.ns == 'prt-iori' && vars.sa in ['iori-proxy', 'iori-registry-owner', 'iori-vault-projection-reconcile']", "message": "require an authorized Iori registry reader" },
+                    { "expression": "claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", "message": "require exact Kubernetes subject" },
+                    { "expression": "int(claims.exp) > int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900", "message": "require a short registry reader token lifetime" },
+                    { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
+                  ],
+                  "username": "vars.sa",
+                  "groups": "['iori-registry-read']"
                 }
               }
             ]
@@ -147,14 +212,12 @@ configFiles:
             },
             "iori/apps/**": {
               "policies": [
-                { "users": ["iori-reader"], "actions": ["read"] },
-                { "groups": ["iori-verifier"], "actions": ["read"] }
+                { "groups": ["iori-verifier", "iori-registry-read"], "actions": ["read"] }
               ]
             },
             "iori/system/iori-launch-init": {
               "policies": [
-                { "users": ["iori-reader"], "actions": ["read"] },
-                { "groups": ["iori-runtime", "iori-verifier"], "actions": ["read"] },
+                { "groups": ["iori-runtime", "iori-verifier", "iori-registry-read"], "actions": ["read"] },
                 { "groups": ["iori-platform-publisher"], "actions": ["read", "create", "update"] }
               ]
             }

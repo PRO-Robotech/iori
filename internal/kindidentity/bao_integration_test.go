@@ -120,6 +120,9 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 				t.Fatal(err)
 			}
 			csr := &x509.CertificateRequest{Subject: pkix.Name{CommonName: role.commonName}, DNSNames: role.dns}
+			if role.ip != "" {
+				csr.IPAddresses = []net.IP{net.ParseIP(role.ip)}
+			}
 			if role.uri != "" {
 				u, err := url.Parse(role.uri)
 				if err != nil {
@@ -132,7 +135,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 				t.Fatal(err)
 			}
 			req := map[string]any{
-				"common_name": role.commonName, "alt_names": strings.Join(role.dns, ","), "uri_sans": role.uri, "ip_sans": "",
+				"common_name": role.commonName, "alt_names": strings.Join(role.dns, ","), "uri_sans": role.uri, "ip_sans": role.ip,
 				"ttl": "24h0m0s", "exclude_cn_from_sans": "true",
 				"csr": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
 			}

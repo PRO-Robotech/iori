@@ -91,7 +91,9 @@
                   "KANAME_ORIGIN" $login.primary.kaname.issuer "CLUSTER_ID" $workload.clusterId
                   "OIDC_ISSUER" $fed.issuer "OIDC_PUBLIC_KEY_FILE" "/etc/iori-admin/workload.pem"
                   "WORKLOAD_AUDIENCE" $workload.vaultAudience "PRIMARY_AUDIENCE" $login.primary.kaname.audience
-                  "VAULT_AUDIENCE" $login.vault.kaname.audience -}}
+                  "VAULT_AUDIENCE" $login.vault.kaname.audience
+                  "MAILBOX_ORIGIN" "https://kaname-mailbox.prt-kaname.svc.cluster.local"
+                  "MAILBOX_CA_FILE" "/etc/iori-admin-mailbox/kaname-server.ca.crt" -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -155,6 +157,13 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 16Mi}
         - name: public
           configMap: {name: iori-admin-public, defaultMode: 0444}
+        - name: mailbox-ca
+          configMap:
+            name: bao-certificates-trust
+            defaultMode: 0444
+            optional: true
+            items:
+              - {key: kaname-server.ca.crt, path: kaname-server.ca.crt}
       {{- end }}
       nodeSelector:
         kubernetes.io/os: linux
@@ -177,6 +186,7 @@ spec:
             {{- range $file, $_ := $public }}
             - {name: public, mountPath: {{ printf "/etc/iori-admin/%s" $file | quote }}, subPath: {{ $file | quote }}, readOnly: true}
             {{- end }}
+            - {name: mailbox-ca, mountPath: /etc/iori-admin-mailbox, readOnly: true}
           env:
             {{- range $key, $value := $vars }}
             - {name: IORI_ADMIN_{{ $key }}, value: {{ $value | quote }}}
@@ -226,6 +236,15 @@ spec:
             matchLabels: {app: kaname}
       ports:
         - {port: 9097, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-kaname}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: kaname-mailbox
+              app.kubernetes.io/instance: kaname-mailbox
+      ports:
+        - {port: 8025, protocol: TCP}
     {{- end }}
     - to: {{ list (include "iori.internalGatewayProxyPeer" . | fromJson) | toYaml | nindent 8 }}
       ports:

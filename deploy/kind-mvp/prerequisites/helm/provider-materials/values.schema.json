@@ -16,7 +16,8 @@
         "envoy",
         "kyverno",
         "openbao",
-        "zot"
+        "zot",
+        "zot-public"
       ]
     },
     "kyvernoWorkloadIdentity": {

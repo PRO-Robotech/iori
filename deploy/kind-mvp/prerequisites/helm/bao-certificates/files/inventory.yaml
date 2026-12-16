@@ -1,5 +1,141 @@
+prt-zot:
+  certificates:
+    zot-server:
+      authority: zot-server
+      usage: server auth
+      ipAddresses: [10.96.0.50]
+      dnsNames:
+        - zot
+        - zot.prt-zot.svc
+        - zot.prt-zot.svc.cluster.local
+  peerTrust: []
+prt-envoy:
+  certificates:
+    envoy-gateway:
+      authority: envoy-control
+      usage: server auth
+      controlPlane: true
+      secretName: envoy-gateway
+      dnsNames:
+        - envoy-gateway
+        - envoy-gateway.prt-envoy
+        - envoy-gateway.prt-envoy.svc
+        - envoy-gateway.prt-envoy.svc.cluster.local
+    envoy:
+      authority: envoy-control
+      usage: server auth
+      controlPlane: true
+      secretName: envoy
+      dnsNames:
+        - envoy
+        - envoy.prt-envoy
+        - envoy.prt-envoy.svc
+        - envoy.prt-envoy.svc.cluster.local
+    envoy-rate-limit:
+      authority: envoy-control
+      usage: server auth
+      controlPlane: true
+      secretName: envoy-rate-limit
+      dnsNames:
+        - envoy-rate-limit
+        - envoy-rate-limit.prt-envoy
+        - envoy-rate-limit.prt-envoy.svc
+        - envoy-rate-limit.prt-envoy.svc.cluster.local
+    public-gateway:
+      authority: public-gateway
+      usage: server auth
+      dnsNames:
+        - iori-api.prt-iori.svc.cluster.local
+        - iori-registration-login.prt-iori.svc.cluster.local
+        - iori-vault-portal.prt-iori.svc.cluster.local
+        - kaname.prt-kaname.svc.cluster.local
+  peerTrust: []
 prt-iori:
   certificates:
+    iori-postgres-server:
+      authority: iori-postgres
+      usage: server auth
+      dnsNames:
+        - iori-postgres-r
+        - iori-postgres-r.prt-iori
+        - iori-postgres-r.prt-iori.svc
+        - iori-postgres-r.prt-iori.svc.cluster.local
+        - iori-postgres-ro
+        - iori-postgres-ro.prt-iori
+        - iori-postgres-ro.prt-iori.svc
+        - iori-postgres-ro.prt-iori.svc.cluster.local
+        - iori-postgres-rw
+        - iori-postgres-rw.prt-iori
+        - iori-postgres-rw.prt-iori.svc
+        - iori-postgres-rw.prt-iori.svc.cluster.local
+    iori-postgres-replication:
+      authority: iori-postgres
+      usage: client auth
+      commonName: streaming_replica
+    iori-postgres-migrate:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_migrate
+    iori-postgres-api:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_api
+    iori-postgres-vault-route:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_vault_route
+    iori-postgres-vault-workload-guard:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_vault_workload_guard
+    iori-postgres-vault-projection-proof:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_vault_projection_proof
+    iori-postgres-vault-projection-reconcile:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_vault_projection_reconcile
+    iori-postgres-workload-plan:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_workload_plan
+    iori-postgres-workload-fence:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_workload_fence
+    iori-postgres-workload-fence-reader:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_workload_fence_reader
+    iori-postgres-workload-readback:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_workload_readback
+    iori-postgres-wal-observer:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_wal_observer
+    iori-postgres-wal-genesis-consumer:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_wal_genesis_consumer
+    iori-postgres-db-order-installer:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_db_order_installer
+    iori-postgres-db-order-reader:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_db_order_reader
+    iori-postgres-db-order-lease:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_db_order_lease
+    iori-postgres-db-order-lease-manager:
+      authority: iori-postgres
+      usage: client auth
+      commonName: iori_db_order_lease_manager
     kaname-internal:
       authority: kaname-internal
       usage: client auth
@@ -66,6 +202,38 @@ prt-iori:
     - openbao-server
 prt-kaname:
   certificates:
+    kaname-postgres-server:
+      authority: kaname-postgres
+      usage: server auth
+      dnsNames:
+        - kaname-postgres-r
+        - kaname-postgres-r.prt-kaname
+        - kaname-postgres-r.prt-kaname.svc
+        - kaname-postgres-r.prt-kaname.svc.cluster.local
+        - kaname-postgres-ro
+        - kaname-postgres-ro.prt-kaname
+        - kaname-postgres-ro.prt-kaname.svc
+        - kaname-postgres-ro.prt-kaname.svc.cluster.local
+        - kaname-postgres-rw
+        - kaname-postgres-rw.prt-kaname
+        - kaname-postgres-rw.prt-kaname.svc
+        - kaname-postgres-rw.prt-kaname.svc.cluster.local
+    kaname-postgres-replication:
+      authority: kaname-postgres
+      usage: client auth
+      commonName: streaming_replica
+    kaname-postgres-migrator:
+      authority: kaname-postgres
+      usage: client auth
+      commonName: kaname_migrator
+    kaname-postgres-runtime:
+      authority: kaname-postgres
+      usage: client auth
+      commonName: kaname_runtime
+    kaname-postgres-role-writer:
+      authority: kaname-postgres
+      usage: client auth
+      commonName: kaname_role_writer
     kaname-server:
       authority: kaname-server
       usage: server auth
