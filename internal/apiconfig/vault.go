@@ -139,12 +139,10 @@ func (c Config) LoadVaultRuntime() (apiruntime.VaultConfig, error) {
 		}
 	}
 
-	seed, err := readMaterial(v.MetadataKey.SeedFile, ed25519.SeedSize, true)
-	defer clear(seed)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return apiruntime.VaultConfig{}, errors.New("Vault metadata seed requires 32 raw bytes in a trusted secret file")
+	metadataKey, err := loadEd25519SigningKey(v.MetadataKey.SeedFile, true)
+	if err != nil {
+		return apiruntime.VaultConfig{}, errors.New("Vault metadata seedFile requires a protected Ed25519 PKCS#8 PEM key or 32-byte raw seed")
 	}
-	metadataKey := ed25519.NewKeyFromSeed(seed)
 	metadataPublicKey := base64.RawURLEncoding.EncodeToString(metadataKey.Public().(ed25519.PublicKey))
 	if c.Runtime.vaultProofKeyReuse(metadataPublicKey, v.RoleKey.PublicKey) {
 		clear(metadataKey)

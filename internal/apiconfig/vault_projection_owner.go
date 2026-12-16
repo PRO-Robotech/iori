@@ -6,7 +6,6 @@ package apiconfig
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -258,12 +257,10 @@ func (c vaultProjectionOwnerConfig) openActorProof(reader *vaultprojection.Reade
 		candidates = projectionCandidateSourceBySubject{defaultSource: candidate, humanSource: human}
 	}
 	proof := c.Proof
-	seed, err := readMaterial(proof.SigningKey.SeedFile, ed25519.SeedSize, true)
-	defer clear(seed)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, errors.New("Vault projection proof requires a trusted 32-byte signing seed")
+	key, err := loadEd25519SigningKey(proof.SigningKey.SeedFile, true)
+	if err != nil {
+		return nil, errors.New("Vault projection proof requires a protected Ed25519 PKCS#8 PEM key or 32-byte raw seed")
 	}
-	key := ed25519.NewKeyFromSeed(seed)
 	defer clear(key)
 	return vaultgrant.NewProtectedProjectionHandler(vaultgrant.ProtectedProjectionHandlerConfig{
 		InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest, Audience: proof.Audience,

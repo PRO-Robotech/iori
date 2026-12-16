@@ -28,6 +28,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		Name       string   `yaml:"commonName"`
 		Usage      string   `yaml:"usage"`
 		Dual       bool     `yaml:"controlPlane"`
+		Algorithm  string   `yaml:"algorithm"`
 		Secret     string   `yaml:"secretName"`
 		Persistent bool     `yaml:"persistent"`
 	}
@@ -60,7 +61,10 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			c.Name != role.commonName || c.Dual != role.dualTLS || c.Usage != usage {
 			t.Errorf("certificate request does not match OpenBao policy for %s", role.name)
 		}
-		if c.Persistent != (role.authority == "wal-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer") {
+		if (role.ed25519 && c.Algorithm != "Ed25519") || (!role.ed25519 && c.Algorithm != "") {
+			t.Errorf("unexpected private key algorithm for %s", role.name)
+		}
+		if c.Persistent != (role.ed25519 || role.authority == "wal-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		if c.Secret != "" && (!role.dualTLS || c.Secret != role.name) {

@@ -3,6 +3,7 @@
   {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
 {{- end }}
 {{- $api := .Values.api }}
+{{- $baoMaterials := dig "baoCertificates" "enabled" false $api }}
 {{- $certificatePostgres := include "iori.apiPostgresCertificateAuthentication" . }}
 {{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
@@ -11,14 +12,20 @@
 {{- $serviceAccount := include "iori.apiServiceAccount" $identity }}
 {{- $agent := dict }}
 {{- if $runtimeKeys }}
-  {{- $agent = include "iori.openBaoAgent" (dict "root" . "role" "iori-reader" "keys" $runtimeKeys) | fromJson }}
+  {{- $agent = include "iori.openBaoAgent" (dict "root" . "role" "iori-reader" "keys" $runtimeKeys "oauth" $cliLogin) | fromJson }}
 {{- end }}
 {{- $oauthInit := dict }}
 {{- if $cliLogin }}
   {{- range $mode := $cliLogin.modes }}
     {{- $profile := get $cliLogin $mode }}
-    {{- $enrollment := include "iori.portalEnrollment" (dict "root" $ "profile" $profile "secretName" $profile.secretName
-          "requireInstalled" true "receiptMount" $profile.receiptMount "projectedID" (printf "%s/client-id" $profile.mount)) | fromJson }}
+    {{- $settings := dict "root" $ "profile" $profile "requireInstalled" true "receiptMount" $profile.receiptMount }}
+    {{- if $cliLogin.openBao }}
+      {{- $_ := set $settings "purpose" $mode }}
+    {{- else }}
+      {{- $_ := set $settings "secretName" $profile.secretName }}
+      {{- $_ := set $settings "projectedID" (printf "%s/client-id" $profile.mount) }}
+    {{- end }}
+    {{- $enrollment := include "iori.portalEnrollment" $settings | fromJson }}
     {{- $_ := set $oauthInit $profile.name $enrollment }}
   {{- end }}
 {{- end }}
@@ -65,7 +72,7 @@
 {{- if not (regexMatch `^[1-9]$` (toString $api.replicas)) }}
   {{- fail "api.replicas must be between 1 and 9" }}
 {{- end }}
-{{- if and $certificatePostgres (not $api.materialSecret) (not (dig "baoCertificates" "enabled" false $api)) }}
+{{- if and $certificatePostgres (not $api.materialSecret) (not $baoMaterials) }}
   {{- fail "api.materialSecret must name the API material Secret" }}
 {{- end }}
 {{- if not $certificatePostgres }}
@@ -125,7 +132,9 @@
 {{ include "iori.apiPostgresConnections" . }}
 ---
 {{- end }}
-{{- if $cliLogin }}
+{{- if $cliLogin.openBao }}
+{{- include "iori.apiBaoOAuthResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit) }}
+{{- else if $cliLogin }}
 {{- include "iori.apiCLILoginResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit "serviceAccount" $serviceAccount) }}
 {{- end }}
 {{- if $agent }}
@@ -230,7 +239,7 @@ spec:
             - name: migration-material
               mountPath: /var/run/iori/migrate
               readOnly: true
-        {{- if $cliLogin }}
+        {{- if and $cliLogin (not $cliLogin.openBao) }}
         {{- range $mode := $cliLogin.modes }}
         {{- $profile := get $cliLogin $mode }}
         {{- $init := get $oauthInit $profile.name }}
@@ -306,7 +315,17 @@ spec:
         {{- if $singleReleaseKind }}
         {{- include "iori.databaseClientsVolume" . | nindent 8 }}
         {{- end }}
-        {{- if $cliLogin }}
+        {{- if $cliLogin.openBao }}
+        {{- range $mode := $cliLogin.modes }}
+        {{- $profile := get $cliLogin $mode }}
+        - name: {{ $profile.receiptName }}
+          configMap:
+            name: {{ $profile.receiptName }}
+            defaultMode: 288
+            items:
+              - {key: client-id, path: client-id}
+        {{- end }}
+        {{- else if $cliLogin }}
         - name: api-oauth-kubernetes
           projected:
             defaultMode: 288
@@ -337,8 +356,12 @@ spec:
           projected:
             defaultMode: 288
             sources:
+              {{- if $baoMaterials }}
+              {{- include "iori.apiBaoMaterialSources" . | nindent 14 }}
+              {{- else }}
               - secret:
                   name: {{ $api.materialSecret | quote }}
+              {{- end }}
               {{- if $portalOAuthSecret }}
               - secret:
                   name: {{ $portalOAuthSecret | quote }}

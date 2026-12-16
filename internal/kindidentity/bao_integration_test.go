@@ -5,6 +5,7 @@ package kindidentity
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -130,7 +131,15 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 				}
 				csr.URIs = []*url.URL{u}
 			}
-			der, err := x509.CreateCertificateRequest(rand.Reader, csr, kindPKITestKey(t))
+			var private any = kindPKITestKey(t)
+			if role.ed25519 {
+				_, k, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				private = k
+			}
+			der, err := x509.CreateCertificateRequest(rand.Reader, csr, private)
 			if err != nil {
 				t.Fatal(err)
 			}

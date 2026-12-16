@@ -27,12 +27,10 @@ func loadEffectProofTrust(proofs AssignmentProof, signing effectSigner, scope Fe
 }
 
 func loadEffectProofKey(proofs AssignmentProof, signing effectSigner, scope FenceScope, name string) (ed25519.PrivateKey, error) {
-	seed, err := readMaterial(signing.SeedFile, ed25519.SeedSize, true)
-	defer clear(seed)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, fmt.Errorf("could not load the dedicated %s fence Ed25519 seed", name)
+	private, err := loadEd25519SigningKey(signing.SeedFile, scope.Kind == "workloads")
+	if err != nil {
+		return nil, fmt.Errorf("could not load the dedicated %s fence Ed25519 signing key", name)
 	}
-	private := ed25519.NewKeyFromSeed(seed)
 	matched := slices.ContainsFunc(proofs.Keys, func(key ProofKey[FenceScope]) bool {
 		public, err := decodeProofKey(key.PublicKey)
 		return err == nil && key.Issuer == signing.Issuer && key.KeyID == signing.KeyID &&

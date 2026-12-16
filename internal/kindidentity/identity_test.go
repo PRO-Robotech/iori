@@ -215,6 +215,10 @@ func (f *apiFixture) start(t *testing.T) *kubernetesAPI {
 		case http.MethodGet + " " + discoveryPath:
 			_ = json.NewEncoder(w).Encode(f.discovery)
 		case http.MethodGet + " " + jwksPath:
+			if r.Header.Get("Accept") != "application/jwk-set+json, application/json" {
+				http.Error(w, "Kubernetes only serves the JWKS media type", http.StatusNotAcceptable)
+				return
+			}
 			w.Header().Set("Content-Type", "application/jwk-set+json")
 			_ = json.NewEncoder(w).Encode(f.keys)
 		case http.MethodGet + " " + ConfigMapPath:

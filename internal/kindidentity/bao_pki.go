@@ -37,6 +37,7 @@ type kindPKIRole struct {
 	databaseUser               bool
 	ip                         string
 	dualTLS                    bool
+	ed25519                    bool
 }
 
 var kindPKIRoles = [...]kindPKIRole{
@@ -85,6 +86,11 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "envoy", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "envoy-rate-limit", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "public-gateway", namespace: "prt-envoy", authority: "public-gateway", dns: []string{"iori-api.prt-iori.svc.cluster.local", "iori-registration-login.prt-iori.svc.cluster.local", "iori-vault-portal.prt-iori.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"}},
+	{name: "api-route-proof", namespace: "prt-iori", authority: "iori-signing", commonName: "api-route-proof", ed25519: true},
+	{name: "vault-projection-proof-signing", namespace: "prt-iori", authority: "iori-signing", commonName: "vault-projection-proof-signing", ed25519: true},
+	{name: "delivery-proof", namespace: "prt-iori", authority: "iori-signing", commonName: "delivery-proof", ed25519: true},
+	{name: "workload-owner", namespace: "prt-iori", authority: "iori-signing", commonName: "workload-owner", ed25519: true},
+	{name: "iori-oauth-mint", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"},
 	{name: "api", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-api.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-api"},
 	{name: "api-private", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-api-private.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-api-private"},
 	{name: "api-projection", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-api-projection.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-api-projection"},
@@ -137,7 +143,7 @@ func kindPKIAuthorities() []string {
 			seen[role.authority] = true
 		}
 	}
-	return result
+	return append(result, "operator-client")
 }
 
 type kindPKIResponse[T any] struct {
@@ -205,6 +211,18 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 		anchors[role.authority+".ca.crt"] = intermediate.Certificate
 		issuers[role.authority] = intermediate.IssuerID
 	}
+	// The maintenance listener must never accept workload certificates.
+	// Prepare its trust anchor without issuing an operator identity or giving
+	// a system ServiceAccount an operator signing privilege.
+	const operatorMount = "pki-operator-client"
+	if err := b.mountKindPKI(ctx, token, operatorMount, kindPKICATTL); err != nil {
+		return nil, err
+	}
+	operator, err := b.prepareKindIntermediate(ctx, token, operatorMount, root.IssuerID, rootCA, rootPEM, keys)
+	if err != nil {
+		return nil, fmt.Errorf("OpenBao operator trust: %w", err)
+	}
+	anchors["operator-client.ca.crt"] = operator.Certificate
 	return anchors, nil
 }
 
@@ -354,6 +372,10 @@ func (b baoClient) databaseAnchor(ctx context.Context, token, mount string, issu
 }
 
 func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string, role kindPKIRole, issuerID string) error {
+	keyType, keyBits := "ec", 256
+	if role.ed25519 {
+		keyType, keyBits = "ed25519", 0
+	}
 	domains := append([]string{}, role.dns...)
 	uris := []string{}
 	if role.uri != "" {
@@ -364,7 +386,7 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 	}
 	if err := b.writeKindPKI(ctx, token, mount+"/roles/"+role.name, map[string]any{
 		"issuer_ref": issuerID, "ttl": kindPKILeafTTL, "max_ttl": kindPKILeafTTL,
-		"key_type": "ec", "key_bits": 256, "key_usage": []string{"DigitalSignature"},
+		"key_type": keyType, "key_bits": keyBits, "key_usage": []string{"DigitalSignature"},
 		"require_cn": role.commonName != "", "use_csr_common_name": false, "use_csr_sans": false,
 		"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false,
 		"allow_bare_domains": len(domains) != 0, "allowed_domains": domains, "allowed_domains_template": false,

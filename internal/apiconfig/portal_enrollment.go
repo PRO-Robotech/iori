@@ -12,35 +12,45 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
+type portalEnrollmentOpenBaoConfig struct {
+	Purpose     platformsecrets.OAuthEnrollmentPurpose `json:"purpose"`
+	Mode        string                                 `json:"mode"`
+	AgentSocket string                                 `json:"agentSocket"`
+}
+
 type portalEnrollmentConfig struct {
-	Version           int              `json:"version"`
-	InstallationID    string           `json:"installationId"`
-	ClientName        string           `json:"clientName"`
-	PortalOrigin      string           `json:"portalOrigin"`
-	Issuer            string           `json:"issuer"`
-	Audience          string           `json:"audience"`
-	SelectAudience    bool             `json:"selectAudience,omitempty"`
-	ProjectedIDFile   string           `json:"projectedClientIdFile,omitempty"`
-	BootstrapAudience string           `json:"bootstrapAudience"`
-	IdentityURL       string           `json:"identityUrl"`
-	IdentityCAFile    string           `json:"identityCaFile"`
-	Mint              KanameScopedPeer `json:"mint"`
-	Edge              KanameScopedPeer `json:"edge"`
+	Version           int                            `json:"version"`
+	InstallationID    string                         `json:"installationId"`
+	ClientName        string                         `json:"clientName"`
+	PortalOrigin      string                         `json:"portalOrigin"`
+	Issuer            string                         `json:"issuer"`
+	Audience          string                         `json:"audience"`
+	SelectAudience    bool                           `json:"selectAudience,omitempty"`
+	ProjectedIDFile   string                         `json:"projectedClientIdFile,omitempty"`
+	BootstrapAudience string                         `json:"bootstrapAudience"`
+	IdentityURL       string                         `json:"identityUrl"`
+	IdentityCAFile    string                         `json:"identityCaFile"`
+	Mint              KanameScopedPeer               `json:"mint"`
+	Edge              KanameScopedPeer               `json:"edge"`
+	OpenBao           *portalEnrollmentOpenBaoConfig `json:"openBao,omitempty"`
 	Kubernetes        struct {
 		Origin    string `json:"origin"`
 		CAFile    string `json:"caFile"`
 		TokenFile string `json:"tokenFile"`
 		Namespace string `json:"namespace"`
-		Secret    string `json:"secret"`
+		Secret    string `json:"secret,omitempty"`
+		Receipt   string `json:"receipt,omitempty"`
 		Release   string `json:"release,omitempty"`
 	} `json:"kubernetes"`
 }
 
-// EnrollPortalClient installs one confidential OAuth client using only the
-// configured Kaname bootstrap peers and the named Kubernetes delivery Secret.
-// The Deployment init container can resume from its sealed delivery receipt.
+// EnrollPortalClient installs or verifies one confidential OAuth client. The
+// version-two installation uses a dedicated OpenBao Agent and publishes only
+// a public, sealed ConfigMap receipt. Version one accepts the legacy delivery
+// configuration for the standalone portal.
 func EnrollPortalClient(ctx context.Context, path, receiptFile string) error {
 	if receiptFile != "" && !validMaterialPath(receiptFile) {
 		return errors.New("portal enrollment requires an absolute receipt file path")
@@ -54,8 +64,12 @@ func EnrollPortalClient(ctx context.Context, path, receiptFile string) error {
 	if err := decodeStrictJSON(raw, &cfg, "portal enrollment configuration"); err != nil {
 		return err
 	}
-	if cfg.Version != 1 || !exactHTTPSOrigin(cfg.PortalOrigin) || !exactHTTPSOrigin(cfg.Issuer) {
-		return errors.New("portal enrollment requires version 1 and exact HTTPS origins")
+	if (cfg.Version != 1 && cfg.Version != 2) || !exactHTTPSOrigin(cfg.PortalOrigin) || !exactHTTPSOrigin(cfg.Issuer) {
+		return errors.New("portal enrollment requires a supported version and exact HTTPS origins")
+	}
+	if cfg.Version == 1 && (cfg.OpenBao != nil || cfg.Kubernetes.Receipt != "") ||
+		cfg.Version == 2 && (cfg.OpenBao == nil || cfg.Kubernetes.Secret != "" || cfg.Kubernetes.Receipt == "") {
+		return errors.New("portal enrollment delivery settings do not match the configured version")
 	}
 	if cfg.ProjectedIDFile != "" && (receiptFile == "" || cfg.ProjectedIDFile == receiptFile || !validMaterialPath(cfg.ProjectedIDFile)) {
 		return errors.New("portal projection requires separate confirmed receipt and projected client ID paths")
@@ -74,17 +88,18 @@ func EnrollPortalClient(ctx context.Context, path, receiptFile string) error {
 		InstallationID: cfg.InstallationID, ClientName: cfg.ClientName, Issuer: cfg.Issuer, Audience: cfg.Audience, PortalOrigin: cfg.PortalOrigin,
 	}
 	var clientID string
-	if receiptFile != "" {
-		clientID, err = kubeobserve.ReadPortalEnrollmentClientID(ctx, delivery)
-		if err != nil {
-			return err
+	if cfg.Version == 2 {
+		clientID, err = cfg.enrollOpenBao(ctx, delivery)
+	} else {
+		if receiptFile != "" {
+			clientID, err = kubeobserve.ReadPortalEnrollmentClientID(ctx, delivery)
+		}
+		if err == nil && clientID == "" {
+			clientID, err = cfg.enroll(ctx, delivery)
 		}
 	}
-	if clientID == "" {
-		clientID, err = cfg.enroll(ctx, delivery)
-		if err != nil {
-			return err
-		}
+	if err != nil {
+		return err
 	}
 	if cfg.ProjectedIDFile != "" {
 		if err := awaitPortalEnrollmentProjection(ctx, cfg.ProjectedIDFile, clientID); err != nil {
@@ -117,17 +132,49 @@ func awaitPortalEnrollmentProjection(ctx context.Context, path, clientID string)
 }
 
 func (cfg portalEnrollmentConfig) enroll(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) (string, error) {
+	registrar, closeRegistrar, err := cfg.openRegistrar()
+	if err != nil {
+		return "", err
+	}
+	defer closeRegistrar()
+	return kubeobserve.EnrollPortalClient(ctx, delivery, registrar)
+}
+
+func (cfg portalEnrollmentConfig) enrollOpenBao(ctx context.Context, delivery kubeobserve.PortalEnrollmentConfig) (string, error) {
+	var mode platformsecrets.Mode
+	switch cfg.OpenBao.Mode {
+	case "install":
+		mode = platformsecrets.ModeBootstrap
+	case "verify":
+		mode = platformsecrets.ModeVerify
+	default:
+		return "", errors.New("portal OAuth enrollment requires explicit install or verify mode")
+	}
+	store, err := platformsecrets.OpenOAuthEnrollmentStore(cfg.OpenBao.Purpose, cfg.OpenBao.AgentSocket)
+	if err != nil {
+		return "", err
+	}
+	defer store.Close()
+	if err := store.AwaitReady(ctx); err != nil {
+		return "", err
+	}
+	return kubeobserve.EnsureOpenBaoPortalClient(ctx, kubeobserve.OpenBaoPortalEnrollmentConfig{
+		PortalEnrollmentConfig: delivery, ReceiptName: cfg.Kubernetes.Receipt, Purpose: cfg.OpenBao.Purpose, Mode: mode,
+	}, store, cfg.openRegistrar)
+}
+
+func (cfg portalEnrollmentConfig) openRegistrar() (kubeobserve.PortalClientRegistrar, func(), error) {
 	mint, _, _, err := cfg.Mint.load()
 	if err != nil {
-		return "", errors.New("cannot load the Kaname enrollment mint peer")
+		return nil, nil, errors.New("cannot load the Kaname enrollment mint peer")
 	}
 	edge, _, _, err := cfg.Edge.load()
 	if err != nil {
-		return "", errors.New("cannot load the Kaname enrollment edge peer")
+		return nil, nil, errors.New("cannot load the Kaname enrollment edge peer")
 	}
 	identityRoots, err := LoadRoots(cfg.IdentityCAFile)
 	if err != nil {
-		return "", errors.New("cannot load the Kaname enrollment identity CA")
+		return nil, nil, errors.New("cannot load the Kaname enrollment identity CA")
 	}
 	registrar, err := kanameauthority.OpenInteractiveClient(kanameauthority.InteractiveClientConfig{
 		Mint: mint, Edge: edge, EdgeNamespace: cfg.Kubernetes.Namespace,
@@ -135,8 +182,7 @@ func (cfg portalEnrollmentConfig) enroll(ctx context.Context, delivery kubeobser
 		IdentityTLS: &tls.Config{RootCAs: identityRoots, MinVersion: tls.VersionTLS12}, SelectAudience: cfg.SelectAudience,
 	})
 	if err != nil {
-		return "", errors.New("cannot open the configured Kaname enrollment peers")
+		return nil, nil, errors.New("cannot open the configured Kaname enrollment peers")
 	}
-	defer registrar.Close()
-	return kubeobserve.EnrollPortalClient(ctx, delivery, registrar)
+	return registrar, func() { _ = registrar.Close() }, nil
 }

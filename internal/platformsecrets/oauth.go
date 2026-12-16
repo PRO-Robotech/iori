@@ -1,0 +1,287 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package platformsecrets
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"regexp"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+	"github.com/PRO-Robotech/iori/internal/nativecreate"
+)
+
+const OAuthEnrollmentAgentSocket = "/var/run/iori/bao-agent/oauth-enrollment.sock"
+
+// OAuthEnrollmentPurpose selects one fixed credential pair on the installation's mount.
+type OAuthEnrollmentPurpose string
+
+const (
+	OAuthPrimary      OAuthEnrollmentPurpose = "primary"
+	OAuthRegistration OAuthEnrollmentPurpose = "registration"
+	OAuthVault        OAuthEnrollmentPurpose = "vault"
+)
+
+func (p OAuthEnrollmentPurpose) Valid() bool {
+	return p == OAuthPrimary || p == OAuthRegistration || p == OAuthVault
+}
+
+var (
+	oauthAttempt          = regexp.MustCompile(`^[0-9a-f]{32}$`)
+	oauthBinding          = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	errOAuthAgentNotReady = errors.New("OAuth enrollment Agent is not ready")
+)
+
+// OAuthEnrollmentClaim binds a single attempt to its public installation receipt.
+type OAuthEnrollmentClaim struct {
+	Attempt string
+	Binding string
+}
+
+func (c OAuthEnrollmentClaim) Valid() bool {
+	return oauthAttempt.MatchString(c.Attempt) && oauthBinding.MatchString(c.Binding)
+}
+
+// OAuthEnrollmentCredentials is the private version-one receipt. The caller
+// owns Client.ClientSecret and clears it after verifying or persisting it.
+type OAuthEnrollmentCredentials struct {
+	Claim  OAuthEnrollmentClaim
+	Client kanameauthority.InteractiveClientCredentials
+}
+
+func (r OAuthEnrollmentCredentials) Valid() bool {
+	return r.Claim.Valid() && kanameauthority.ValidInteractiveClientID(r.Client.ID) &&
+		kanameauthority.ValidInteractiveOAuthClientID(r.Client.ClientID) &&
+		kanameauthority.ValidInteractiveClientSecret(string(r.Client.ClientSecret))
+}
+
+// OAuthEnrollmentStore talks only to the dedicated auto-auth Agent for the
+// enrollment Job. Its policy grants read and create on the exact data paths,
+// and read on their metadata paths. No workload mounts this socket.
+type OAuthEnrollmentStore struct {
+	agent  agentStore
+	prefix string
+}
+
+func OpenOAuthEnrollmentStore(purpose OAuthEnrollmentPurpose, socket string) (*OAuthEnrollmentStore, error) {
+	if !purpose.Valid() || socket != OAuthEnrollmentAgentSocket {
+		return nil, errors.New("invalid OAuth enrollment Agent configuration")
+	}
+	return &OAuthEnrollmentStore{agent: newAgentStore(socket), prefix: "prt-iori/cli-oauth/" + string(purpose) + "/v1/"}, nil
+}
+
+func (s *OAuthEnrollmentStore) Close() { s.agent.client.CloseIdleConnections() }
+
+// AwaitReady lets the native Agent finish auto-auth before the Job makes any
+// changes. The probe does not supply bootstrap authorization.
+func (s *OAuthEnrollmentStore) AwaitReady(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		_, err := s.ReadClaim(ctx)
+		if err == nil || errors.Is(err, ErrNotFound) {
+			return nil
+		}
+		if !errors.Is(err, errOAuthAgentNotReady) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return errOAuthAgentNotReady
+		case <-ticker.C:
+		}
+	}
+}
+
+func (s *OAuthEnrollmentStore) ReadClaim(ctx context.Context) (OAuthEnrollmentClaim, error) {
+	data, err := s.read(ctx, "claim")
+	if err != nil {
+		return OAuthEnrollmentClaim{}, err
+	}
+	claim := parseOAuthClaim(data)
+	if len(data) != 2 || !claim.Valid() {
+		return OAuthEnrollmentClaim{}, errors.New("invalid OAuth enrollment KV claim")
+	}
+	return claim, nil
+}
+
+func (s *OAuthEnrollmentStore) ReadCredentials(ctx context.Context) (OAuthEnrollmentCredentials, error) {
+	data, err := s.read(ctx, "credentials")
+	if err != nil {
+		return OAuthEnrollmentCredentials{}, err
+	}
+	resourceID, _ := data["resource_id"].(string)
+	clientID, _ := data["client_id"].(string)
+	secret, _ := data["client_secret"].(string)
+	delete(data, "client_secret")
+	receipt := OAuthEnrollmentCredentials{
+		Claim: parseOAuthClaim(data),
+		Client: kanameauthority.InteractiveClientCredentials{
+			ID: resourceID, ClientID: clientID, ClientSecret: []byte(secret),
+		},
+	}
+	if len(data) != 4 || !receipt.Valid() {
+		clear(receipt.Client.ClientSecret)
+		return OAuthEnrollmentCredentials{}, errors.New("invalid OAuth enrollment KV credentials")
+	}
+	return receipt, nil
+}
+
+func parseOAuthClaim(data map[string]any) OAuthEnrollmentClaim {
+	attempt, _ := data["attempt"].(string)
+	binding, _ := data["binding"].(string)
+	return OAuthEnrollmentClaim{Attempt: attempt, Binding: binding}
+}
+
+func (s *OAuthEnrollmentStore) CreateClaim(ctx context.Context, claim OAuthEnrollmentClaim) error {
+	if !claim.Valid() {
+		return errors.New("invalid OAuth enrollment claim")
+	}
+	return s.create(ctx, "claim", claim, nil)
+}
+
+func (s *OAuthEnrollmentStore) CreateCredentials(ctx context.Context, receipt OAuthEnrollmentCredentials) error {
+	if !receipt.Valid() {
+		return errors.New("invalid OAuth enrollment credentials")
+	}
+	return s.create(ctx, "credentials", receipt.Claim, &receipt.Client)
+}
+
+func (s *OAuthEnrollmentStore) create(ctx context.Context, leaf string, claim OAuthEnrollmentClaim, client *kanameauthority.InteractiveClientCredentials) error {
+	// Every field has already passed its ASCII-only validator. Keep the only
+	// serialized copy of the request in a buffer owned by this invocation.
+	body := make([]byte, 0, 320)
+	body = append(body, `{"options":{"cas":0},"data":{"attempt":"`...)
+	body = append(body, claim.Attempt...)
+	body = append(body, `","binding":"`...)
+	body = append(body, claim.Binding...)
+	if client != nil {
+		body = append(body, `","resource_id":"`...)
+		body = append(body, client.ID...)
+		body = append(body, `","client_id":"`...)
+		body = append(body, client.ClientID...)
+		body = append(body, `","client_secret":"`...)
+		body = append(body, client.ClientSecret...)
+	}
+	body = append(body, `"}}`...)
+	defer clear(body)
+	data, err := s.call(ctx, "data", leaf, body)
+	if err != nil || data["version"] != json.Number("1") {
+		return errors.New("unconfirmed OAuth enrollment KV create")
+	}
+	return nil
+}
+
+func (s *OAuthEnrollmentStore) read(ctx context.Context, leaf string) (map[string]any, error) {
+	absent, err := s.metadataAbsent(ctx, leaf)
+	if err != nil {
+		return nil, err
+	}
+	reply, err := s.call(ctx, "data", leaf, nil)
+	if errors.Is(err, ErrNotFound) && absent {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return nil, errors.New("OAuth enrollment KV data missing for existing metadata")
+		}
+		return nil, err
+	}
+	metadata, _ := reply["metadata"].(map[string]any)
+	data, ok := reply["data"].(map[string]any)
+	if !ok || metadata["version"] != json.Number("1") || !liveOAuthKVVersion(metadata) {
+		return nil, errors.New("invalid OAuth enrollment KV data")
+	}
+	if absent {
+		// A writer may have committed between the metadata and data reads.
+		// Accept that record only after verifying its current metadata too.
+		absent, err = s.metadataAbsent(ctx, leaf)
+		if err != nil || absent {
+			return nil, errors.New("unconfirmed OAuth enrollment KV metadata")
+		}
+	}
+	return data, nil
+}
+
+func (s *OAuthEnrollmentStore) metadataAbsent(ctx context.Context, leaf string) (bool, error) {
+	data, err := s.call(ctx, "metadata", leaf, nil)
+	if errors.Is(err, ErrNotFound) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	versions, _ := data["versions"].(map[string]any)
+	current, _ := versions["1"].(map[string]any)
+	if data["current_version"] != json.Number("1") || len(versions) != 1 || !liveOAuthKVVersion(current) {
+		return false, errors.New("invalid OAuth enrollment KV version metadata")
+	}
+	return false, nil
+}
+
+func liveOAuthKVVersion(version map[string]any) bool {
+	return version["deletion_time"] == "" && version["destroyed"] == false
+}
+
+func (s *OAuthEnrollmentStore) call(ctx context.Context, section, leaf string, body []byte) (map[string]any, error) {
+	method := http.MethodGet
+	if body != nil {
+		method = http.MethodPost
+	}
+	request, err := http.NewRequestWithContext(ctx, method, "http://localhost/v1/"+Mount+"/"+section+"/"+s.prefix+leaf, bytes.NewReader(body))
+	if err != nil {
+		return nil, errors.New("invalid OAuth enrollment Agent request")
+	}
+	request.GetBody = nil
+	request.Header.Set("X-Vault-Request", "true")
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("Cache-Control", "no-store")
+	if body != nil {
+		request.Header.Set("Content-Type", "application/json")
+	}
+	response, err := s.agent.client.Do(request)
+	if err != nil {
+		return nil, errOAuthAgentNotReady
+	}
+	defer response.Body.Close()
+	if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnauthorized ||
+		response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500 {
+		return nil, errOAuthAgentNotReady
+	}
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || len(response.Header.Values("Content-Type")) != 1 ||
+		len(response.Header.Values("Content-Encoding")) != 0 ||
+		(response.StatusCode != http.StatusOK && response.StatusCode != http.StatusNotFound) {
+		return nil, errors.New("OAuth enrollment KV request rejected")
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxKVReply+1))
+	defer clear(raw)
+	if err != nil || len(raw) > maxKVReply {
+		return nil, errors.New("invalid OAuth enrollment KV reply")
+	}
+	reply, err := nativecreate.DecodeObject(raw)
+	if err != nil {
+		return nil, errors.New("malformed OAuth enrollment KV reply")
+	}
+	if response.StatusCode == http.StatusNotFound {
+		messages, ok := reply["errors"].([]any)
+		if method == http.MethodGet && len(reply) == 1 && ok && len(messages) == 0 {
+			return nil, ErrNotFound
+		}
+		return nil, errors.New("unconfirmed OAuth enrollment KV absence")
+	}
+	data, ok := reply["data"].(map[string]any)
+	if !ok || reply["errors"] != nil || reply["auth"] != nil || reply["wrap_info"] != nil {
+		return nil, errors.New("invalid OAuth enrollment KV envelope")
+	}
+	return data, nil
+}

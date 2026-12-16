@@ -109,6 +109,12 @@ extraObjects:
                   app.kubernetes.io/instance: iori-api
             - namespaceSelector:
                 matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-oauth-initializer
+            - namespaceSelector:
+                matchLabels:
                   kubernetes.io/metadata.name: prt-cert-manager
               podSelector:
                 matchLabels:

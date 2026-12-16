@@ -8,7 +8,7 @@
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
   {{- fail "bao-certificates.adapterImage must be pinned by sha256 digest" -}}
 {{- end -}}
-{{- $pkiKeys := list "root.crt" -}}
+{{- $pkiKeys := list "root.crt" "operator-client.ca.crt" -}}
 {{- range $inventory -}}
   {{- range $role, $cert := .certificates -}}
     {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $cert.authority) | uniq -}}
@@ -144,8 +144,10 @@ spec:
   duration: 24h
   renewBefore: 8h
   privateKey:
-    algorithm: ECDSA
+    algorithm: {{ $certificate.algorithm | default "ECDSA" }}
+    {{- if ne (default "ECDSA" $certificate.algorithm) "Ed25519" }}
     size: 256
+    {{- end }}
     encoding: PKCS8
     rotationPolicy: {{ if $certificate.persistent }}Never{{ else }}Always{{ end }}
   usages:

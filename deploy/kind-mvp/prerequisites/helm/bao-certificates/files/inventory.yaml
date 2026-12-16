@@ -52,6 +52,30 @@ prt-envoy:
   peerTrust: []
 prt-iori:
   certificates:
+    api-route-proof:
+      authority: iori-signing
+      commonName: api-route-proof
+      algorithm: Ed25519
+      persistent: true
+    vault-projection-proof-signing:
+      authority: iori-signing
+      commonName: vault-projection-proof-signing
+      algorithm: Ed25519
+      persistent: true
+    delivery-proof:
+      authority: iori-signing
+      commonName: delivery-proof
+      algorithm: Ed25519
+      persistent: true
+    workload-owner:
+      authority: iori-signing
+      commonName: workload-owner
+      algorithm: Ed25519
+      persistent: true
+    iori-oauth-mint:
+      authority: kaname-internal
+      usage: client auth
+      uris: [spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder]
     api:
       authority: backend-servers
       usage: server auth
@@ -384,6 +408,8 @@ prt-iori:
   peerTrust:
     - kaname-server
     - openbao-server
+    - public-gateway
+    - operator-client
 prt-kaname:
   certificates:
     kaname-postgres-server:

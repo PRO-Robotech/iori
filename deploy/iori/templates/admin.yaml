@@ -79,8 +79,12 @@
     {{- fail "admin requires the public key for this Kind service account issuer" -}}
   {{- end -}}
   {{- $public = dict "workload.pem" $fed.publicKeyPem -}}
+  {{- $trust := .Values.api.materialFiles -}}
+  {{- if .Values.api.baoCertificates.enabled -}}
+    {{- $trust = include "iori.apiBaoTrust" . | fromJson -}}
+  {{- end -}}
   {{- range $key := list "public-gateway-ca.crt" "kaname-ca.crt" -}}
-    {{- $pem := get $.Values.api.materialFiles $key -}}
+    {{- $pem := get $trust $key -}}
     {{- if not (regexMatch `^(-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+\n-----END CERTIFICATE-----\n?)+$` $pem) -}}
       {{- fail (printf "admin requires only public certificates in %s" $key) -}}
     {{- end -}}
@@ -196,7 +200,11 @@ spec:
             - {name: IORI_ADMIN_{{ upper $mode }}_ORIGIN, value: {{ $profile.origin | quote }}}
             - name: IORI_ADMIN_{{ upper $mode }}_CLIENT_ID
               valueFrom:
+                {{- if $profile.receiptName }}
+                configMapKeyRef: {name: {{ $profile.receiptName | quote }}, key: client-id}
+                {{- else }}
                 secretKeyRef: {name: {{ $profile.secretName | quote }}, key: client-id}
+                {{- end }}
             {{- end }}
           {{- end }}
           securityContext:

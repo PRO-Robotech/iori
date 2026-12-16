@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"net"
@@ -189,6 +190,9 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 	}
 	request.Header.Set("Authorization", "Bearer "+api.token)
 	request.Header.Set("Accept", "application/json")
+	if method == http.MethodGet && path == jwksPath {
+		request.Header.Set("Accept", "application/jwk-set+json, application/json")
+	}
 	switch method {
 	case http.MethodPatch:
 		request.Header.Set("Content-Type", "application/merge-patch+json")
@@ -211,7 +215,16 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 		expectedStatus = http.StatusCreated
 	}
 	if response.StatusCode != expectedStatus {
-		return errors.New("the pinned Kubernetes API rejected the Kind identity request")
+		operation := "resource"
+		switch path {
+		case discoveryPath:
+			operation = "issuer discovery"
+		case jwksPath:
+			operation = "JWKS"
+		case ConfigMapPath:
+			operation = "identity publication"
+		}
+		return fmt.Errorf("the pinned Kubernetes API rejected %s %s (HTTP %d)", operation, method, response.StatusCode)
 	}
 	if output == nil {
 		return nil

@@ -220,13 +220,14 @@ true
 {{- end -}}
 {{- if and (eq $mode "reconcile") (hasKey $jwt "humanTokenPolicies") -}}
   {{- $cli := include "iori.apiCLILogin" $ | fromJson -}}
-  {{- $humanPrimarySecret = dig "primary" "secretName" "" $cli -}}
+  {{- $recordKey := ternary "receiptName" "secretName" (not (empty $cli.openBao)) -}}
+  {{- $humanPrimarySecret = dig "primary" $recordKey "" $cli -}}
   {{- if not $humanPrimarySecret -}}
     {{- fail "human Vault projection requires the enrolled primary OAuth client" -}}
   {{- end -}}
   {{- $_ := set $config "humanPrimaryClientIdFile" (printf "%s/human-primary-client-id" $mount) -}}
   {{- if $readback.deferredHuman -}}
-    {{- $humanVaultSecret = dig "vault" "secretName" "" $cli -}}
+    {{- $humanVaultSecret = dig "vault" $recordKey "" $cli -}}
     {{- if not $humanVaultSecret -}}
       {{- fail "deferred human Vault projection requires the enrolled Vault OAuth client" -}}
     {{- end -}}
@@ -582,7 +583,7 @@ volumes:
             name: {{ .material }}
         {{- toYaml .projectedSources | nindent 8 }}
         {{- with .humanPrimarySecret }}
-        - secret:
+        - {{ if $.publicOAuthReceipts }}configMap{{ else }}secret{{ end }}:
             name: {{ . | quote }}
             items: [{key: client-id, path: human-primary-client-id}]
         {{- end }}
@@ -599,8 +600,13 @@ volumes:
 {{- if eq .mode "reconcile" }}
   {{- with .humanVaultSecret }}
   - name: verifier-vault-oauth
+    {{- if $.publicOAuthReceipts }}
+    configMap:
+      name: {{ . | quote }}
+    {{- else }}
     secret:
       secretName: {{ . | quote }}
+    {{- end }}
       defaultMode: 0440
       items: [{key: client-id, path: client-id}]
   {{- end }}

@@ -1,5 +1,6 @@
 {{- define "iori.apiCLILogin" -}}
 {{- $api := .Values.api -}}
+{{- $openBao := dig "baoCertificates" "enabled" false $api -}}
 {{- $option := $api.cliLogin | default dict -}}
 {{- if or (not (kindIs "map" $option)) (and (hasKey $option "enabled") (not (kindIs "bool" $option.enabled))) -}}
   {{- fail "api.cliLogin requires a boolean enabled flag" -}}
@@ -7,6 +8,9 @@
 {{- if not $option.enabled -}}
   {{- dict | toJson -}}
 {{- else -}}
+{{- if and $openBao (not (and (eq .Release.Name "iori") (eq .Release.Namespace "prt-iori"))) -}}
+  {{- fail "the OpenBao CLI login profile requires Helm release iori in prt-iori" -}}
+{{- end -}}
 {{- $edge := .Values.portalEdge | default dict -}}
 {{- $external := .Values.portal | default dict -}}
 {{- $postgres := $option.postgres | default dict -}}
@@ -44,10 +48,18 @@
 {{- if hasKey $cfg "registration" -}}
   {{- $modes = append $modes "registration" -}}
 {{- end -}}
-{{- $profiles := dict "postgres" ($postgres.enabled | default false) "modes" $modes -}}
+{{- if and $openBao (not (has "registration" $modes)) -}}
+  {{- fail "the OpenBao CLI login profile requires registration enrollment" -}}
+{{- end -}}
+{{- $profiles := dict "postgres" ($postgres.enabled | default false) "modes" $modes "openBao" $openBao -}}
 {{- $resources := concat (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret
                              "iori-vault-route-connection") $api.controllerEnrollmentSecrets -}}
 {{- $owned := list "iori-api-oauth-enrollment" -}}
+{{- $ownedKinds := list "Secret" "ServiceAccount" "Role" "RoleBinding" -}}
+{{- if $openBao -}}
+  {{- $owned = list "iori-oauth-initializer" -}}
+  {{- $ownedKinds = concat $ownedKinds (list "ConfigMap" "Job" "NetworkPolicy") -}}
+{{- end -}}
 {{- $origins := list -}}
 {{- $audiences := list -}}
 {{- $clients := list -}}
@@ -60,17 +72,25 @@
   {{- $kaname := $profile.kaname -}}
   {{- $name := printf "iori-api-oauth-%s" $mode -}}
   {{- $installSecret := printf "%s-install" $name -}}
-  {{- if not (and (kindIs "map" $values) (eq (len $values) 2) (kindIs "map" $values.enrollment)
-                   (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` ($values.secretName | default ""))
-                   (not (has $values.secretName $resources)) (not (has $installSecret $resources)) (ne $values.secretName $installSecret)) -}}
-    {{- fail (printf "api.cliLogin.%s requires a distinct Secret name and its own enrollment profile" $mode) -}}
+  {{- $receiptName := printf "%s-receipt" $name -}}
+  {{- if $openBao -}}
+    {{- if not (and (kindIs "map" $values) (eq (len $values) 1) (kindIs "map" $values.enrollment)) -}}
+      {{- fail (printf "api.cliLogin.%s accepts only enrollment values when OpenBao is enabled" $mode) -}}
+    {{- end -}}
+    {{- $owned = concat $owned (list $name $receiptName) -}}
+  {{- else -}}
+    {{- if not (and (kindIs "map" $values) (eq (len $values) 2) (kindIs "map" $values.enrollment)
+                     (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` ($values.secretName | default ""))
+                     (not (has $values.secretName $resources)) (not (has $installSecret $resources)) (ne $values.secretName $installSecret)) -}}
+      {{- fail (printf "api.cliLogin.%s requires a distinct Secret name and its own enrollment profile" $mode) -}}
+    {{- end -}}
+    {{- $resources = concat $resources (list $values.secretName $installSecret) -}}
+    {{- $owned = concat $owned (list $values.secretName $installSecret) -}}
   {{- end -}}
   {{- if not (and (kindIs "string" $values.enrollment.image)
                   (regexMatch `^([^@[:space:]]+/)?iori-adapter@sha256:[a-f0-9]{64}$` $values.enrollment.image)) -}}
     {{- fail (printf "api.cliLogin.%s.enrollment.image must pin the iori-adapter image by digest" $mode) -}}
   {{- end -}}
-  {{- $resources = concat $resources (list $values.secretName $installSecret) -}}
-  {{- $owned = concat $owned (list $values.secretName $installSecret) -}}
   {{- $_ := include "iori.publicGatewayHostname" (dict "origin" $profile.origin "field" (printf "cliLogin.%s.origin" $mode)) -}}
   {{- $audience := dig "publicKaname" "audience" "" $runtime -}}
   {{- if eq $mode "vault" -}}{{- $audience = $protected.kaname.audience -}}{{- end -}}
@@ -94,12 +114,18 @@
     {{- end -}}
   {{- end -}}
   {{- $mount := printf "/var/run/iori/api-oauth-%s" $mode -}}
-  {{- $_ := set $profiles $mode (dict "name" $name "origin" $profile.origin "secretName" $values.secretName "installSecret" $installSecret
-       "enrollment" $values.enrollment "kaname" $kaname "loginOnly" (ne $mode "primary") "mount" $mount "receiptMount" (printf "%s-receipt" $mount)) -}}
+  {{- $enrollment := dict "name" $name "origin" $profile.origin "enrollment" $values.enrollment "kaname" $kaname
+       "loginOnly" (ne $mode "primary") "mount" $mount "receiptMount" (printf "%s-receipt" $mount) -}}
+  {{- if $openBao -}}
+    {{- $_ := set $enrollment "receiptName" $receiptName -}}
+  {{- else -}}
+    {{- $_ := set $enrollment "secretName" $values.secretName -}}
+    {{- $_ := set $enrollment "installSecret" $installSecret -}}
+  {{- end -}}
+  {{- $_ := set $profiles $mode $enrollment -}}
 {{- end -}}
 {{- range .Values.components -}}
-  {{- if and (has .kind (list "Secret" "ServiceAccount" "Role" "RoleBinding"))
-             (has .metadata.name $owned) -}}
+  {{- if and (has .kind $ownedKinds) (has .metadata.name $owned) -}}
     {{- fail "native API OAuth enrollment and prepackaged enrollment resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}

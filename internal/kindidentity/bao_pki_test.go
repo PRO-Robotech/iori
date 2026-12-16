@@ -257,6 +257,11 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		{"envoy", "prt-envoy", "envoy-control", "", []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, []string{}},
 		{"envoy-rate-limit", "prt-envoy", "envoy-control", "", []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, []string{}},
 		{"public-gateway", "prt-envoy", "public-gateway", "", []string{"iori-api.prt-iori.svc.cluster.local", "iori-registration-login.prt-iori.svc.cluster.local", "iori-vault-portal.prt-iori.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"}, []string{}},
+		{"api-route-proof", "prt-iori", "iori-signing", "api-route-proof", []string{}, []string{}},
+		{"vault-projection-proof-signing", "prt-iori", "iori-signing", "vault-projection-proof-signing", []string{}, []string{}},
+		{"delivery-proof", "prt-iori", "iori-signing", "delivery-proof", []string{}, []string{}},
+		{"workload-owner", "prt-iori", "iori-signing", "workload-owner", []string{}, []string{}},
+		{"iori-oauth-mint", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"}},
 		{"api", "prt-iori", "backend-servers", "", []string{"iori-api.prt-iori.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-api"}},
 		{"api-private", "prt-iori", "backend-servers", "", []string{"iori-api-private.prt-iori.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-api-private"}},
 		{"api-projection", "prt-iori", "backend-servers", "", []string{"iori-api-projection.prt-iori.svc.cluster.local"}, []string{"spiffe://iori-kind.local/owners/iori-api-projection"}},
@@ -298,6 +303,7 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		{"controller-workload-observer-client", "prt-iori", "workload-observer-client", "", []string{}, []string{"spiffe://iori/assignment-controller/workload-observer"}},
 		{"controller-workload-readback-client", "prt-iori", "workload-readback-client", "", []string{}, []string{"spiffe://iori/assignment-controller/workload-readback"}},
 		{"api-workload-readback-client", "prt-iori", "workload-readback-client", "", []string{}, []string{"spiffe://iori/api/workload-readback"}},
+		{"", "", "operator-client", "", nil, nil},
 	} {
 		path := "pki-" + profile.authority
 		issuerName := "bao-" + profile.name
@@ -353,20 +359,27 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 				)
 			}
 		}
+		if profile.name == "" {
+			continue
+		}
 		server := len(profile.dns) != 0
 		dbUser := !server && strings.HasSuffix(profile.authority, "-postgres")
+		keyType, keyBits := "ec", 256
+		if profile.authority == "iori-signing" {
+			keyType, keyBits = "ed25519", 0
+		}
 		domains := profile.dns
 		if profile.cn != "" {
 			domains = []string{profile.cn}
 		}
 		steps = append(steps,
 			post(path+"/roles/"+profile.name, map[string]any{
-				"issuer_ref": signerID, "ttl": "24h", "max_ttl": "24h", "key_type": "ec", "key_bits": 256,
+				"issuer_ref": signerID, "ttl": "24h", "max_ttl": "24h", "key_type": keyType, "key_bits": keyBits,
 				"key_usage": []string{"DigitalSignature"}, "require_cn": profile.cn != "", "use_csr_common_name": false, "use_csr_sans": false,
 				"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false, "allow_bare_domains": len(domains) > 0,
 				"allowed_domains": domains, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": false,
 				"allow_wildcard_certificates": false, "enforce_hostnames": !dbUser, "allow_ip_sans": profile.name == "zot-server", "allowed_uri_sans": profile.uris,
-				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": profile.authority == "envoy-control" || !server && profile.name != "kaname-bootstrap-signer",
+				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": profile.authority == "envoy-control" || !server && (len(profile.uris) != 0 || dbUser),
 				"code_signing_flag": false, "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
 				"not_before_bound": "forbid", "not_after_bound": "forbid",
 			}, nil),

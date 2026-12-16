@@ -122,7 +122,8 @@ func TestWorkloadDeliveryOwnerRoutesPinMountAndSeparateClientIdentity(t *testing
 	ca, caKey := writeTLSFiles(t, dir)
 	clientA := effectTestCertificate(t, dir, ca, caKey, "dispatch-a", "spiffe://fixture.test/delivery/dispatch-a", x509.ExtKeyUsageClientAuth, 31)
 	clientB := effectTestCertificate(t, dir, ca, caKey, "dispatch-b", "spiffe://fixture.test/delivery/dispatch-b", x509.ExtKeyUsageClientAuth, 32)
-	seedA := writeFile(t, dir, "seed-a", bytes.Repeat([]byte{1}, ed25519.SeedSize), 0600)
+	keyA := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{1}, ed25519.SeedSize))
+	signingKeyA := writeFile(t, dir, "tls.key", signingKeyPEM(t, keyA), 0600)
 	seedB := writeFile(t, dir, "seed-b", bytes.Repeat([]byte{2}, ed25519.SeedSize), 0600)
 	cfg := workloadDeliveryOwnerConfiguration{InstallationID: "installation-a", ProfileID: "profile-a",
 		ProfileDigest: "sha256:" + strings.Repeat("a", 64), KanameIssuer: "https://kaname.test", Kaname: KanameAdmission{Audience: "https://vault.test"},
@@ -130,7 +131,7 @@ func TestWorkloadDeliveryOwnerRoutesPinMountAndSeparateClientIdentity(t *testing
 		ObservationVault: workloadDeliveryVault{Origin: "https://vault.test", Namespace: "team/iori", KVMount: "iori-kv"},
 		Routes: []workloadDeliveryGuardRoute{
 			{KVMount: "iori-kv", Guard: ReadOwner{Origin: "https://guard-a.test", PeerURI: "spiffe://fixture.test/guard/a", TLS: clientA},
-				ProofAudience: "iori:guard:a", Signer: effectSigner{Issuer: "delivery-a", KeyID: "proof-a", SeedFile: seedA}},
+				ProofAudience: "iori:guard:a", Signer: effectSigner{Issuer: "delivery-a", KeyID: "proof-a", SeedFile: signingKeyA}},
 			{KVMount: "database", Guard: ReadOwner{Origin: "https://guard-b.test", PeerURI: "spiffe://fixture.test/guard/b", TLS: clientB},
 				ProofAudience: "iori:guard:b", Signer: effectSigner{Issuer: "delivery-b", KeyID: "proof-b", SeedFile: seedB}},
 		}}

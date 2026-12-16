@@ -6,6 +6,7 @@ package kindidentity
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
@@ -173,7 +174,18 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		}
 		rest = bytes.TrimSpace(next)
 	}
-	if leaf == nil || leaf.IsCA || !kindPKIP256(leaf.PublicKey) || !kindPKISubject(leaf.RawSubject, role.commonName) ||
+	if leaf == nil {
+		return false
+	}
+	if role.ed25519 {
+		key, ok := leaf.PublicKey.(ed25519.PublicKey)
+		if !ok || len(key) != ed25519.PublicKeySize {
+			return false
+		}
+	} else if !kindPKIP256(leaf.PublicKey) {
+		return false
+	}
+	if leaf.IsCA || !kindPKISubject(leaf.RawSubject, role.commonName) ||
 		leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.UnknownExtKeyUsage) != 0 ||
 		leaf.SignatureAlgorithm != x509.ECDSAWithSHA256 || len(leaf.EmailAddresses) != 0 ||
 		leaf.NotAfter.Sub(leaf.NotBefore) > 24*time.Hour+2*time.Minute || leaf.NotAfter.After(issuer.NotAfter) ||

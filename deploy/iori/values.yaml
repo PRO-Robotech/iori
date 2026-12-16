@@ -66,6 +66,8 @@ assignmentController:
 
 api:
   enabled: false
+  baoCertificates:
+    enabled: false
   image: ""
   sourceRevision: ""
   imagePullSecrets: []

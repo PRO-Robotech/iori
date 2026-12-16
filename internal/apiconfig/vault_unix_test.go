@@ -49,10 +49,11 @@ func TestLoadVaultRuntimePinsProtectedFiles(t *testing.T) {
 
 	config.Platform.Vault.Timeout = Duration(2 * time.Second)
 	config.Platform.Vault.Namespace = "installation/iori"
-	config.Platform.Vault.MetadataKey.SeedFile = writeFile(t, dir, "different-seed", vaultConfigSeed(5), 0600)
+	newKey := ed25519.NewKeyFromSeed(vaultConfigSeed(5))
+	config.Platform.Vault.MetadataKey.SeedFile = writeFile(t, dir, "tls.key", signingKeyPEM(t, newKey), 0600)
 	changed, err := config.LoadVaultRuntime()
 	if err != nil || changed.Transport.Timeout != 2*time.Second || changed.Transport.Namespace != "installation/iori" ||
-		bytes.Equal(changed.MetadataKey.Key, vault.MetadataKey.Key) || !bytes.Equal(vault.MetadataKey.Key, metadata) {
+		!newKey.Equal(changed.MetadataKey.Key) || !metadata.Equal(vault.MetadataKey.Key) {
 		t.Fatalf("explicit profile or key pin isolation was lost: %v", err)
 	}
 }
@@ -133,6 +134,14 @@ func TestLoadVaultRuntimeSelectsProtectedOAuthWithoutExchange(t *testing.T) {
 		loaded.Protected.Admission.Audience != "vault-oauth" || !loaded.Protected.Admission.RequireDirectAudience ||
 		loaded.Grant.PublicKey != nil || loaded.Transport.RootCAs != nil || !bytes.Equal(loaded.Protected.BodyKey, vaultConfigSeed(7)) {
 		t.Fatal("loader did not select the dedicated protected profile")
+	}
+	wrongBodyKey := *cfg.Platform.Vault.Protected
+	pemKey := signingKeyPEM(t, ed25519.NewKeyFromSeed(vaultConfigSeed(7)))
+	wrongBodyKey.BodyKeyFile = writeFile(t, dir, "invalid-body.key", pemKey, 0400)
+	bad := cfg
+	bad.Platform.Vault.Protected = &wrongBodyKey
+	if _, err := bad.LoadVaultRuntime(); err == nil || !strings.Contains(err.Error(), "body key requires 32 raw bytes") {
+		t.Fatalf("PKCS#8 material was not rejected as a symmetric body key: %v", err)
 	}
 	for _, mutate := range []func(*VaultConfig){
 		func(v *VaultConfig) { v.Grant.Audience = "legacy-grant" },

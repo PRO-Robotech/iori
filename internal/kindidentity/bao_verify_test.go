@@ -4,6 +4,7 @@
 package kindidentity
 
 import (
+	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
 	"errors"
@@ -70,8 +71,16 @@ func TestBaoCertificateProjection(t *testing.T) {
 				spec.ExtKeyUsage[0] = x509.ExtKeyUsageClientAuth
 			}
 		}
+		var pub any = &kindPKITestKey(t).PublicKey
+		if role.ed25519 {
+			p, _, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub = p
+		}
 		issue := func(template *x509.Certificate) string {
-			raw, err := x509.CreateCertificate(rand.Reader, template, ca, &kindPKITestKey(t).PublicKey, key)
+			raw, err := x509.CreateCertificate(rand.Reader, template, ca, pub, key)
 			if err != nil {
 				t.Fatal(err)
 			}

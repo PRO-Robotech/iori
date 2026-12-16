@@ -7,7 +7,6 @@ package apiconfig
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
@@ -392,12 +391,10 @@ func (cfg workloadDeliveryOwnerConfiguration) openRoutes(budget time.Duration) (
 }
 
 func loadWorkloadDeliverySigner(signing effectSigner, profile workloadgrant.Config) (*workloadgrant.Signer, error) {
-	seed, err := readMaterial(signing.SeedFile, ed25519.SeedSize, true)
-	defer clear(seed)
-	if err != nil || len(seed) != ed25519.SeedSize {
-		return nil, errors.New("could not load the trusted workload delivery operation proof seed")
+	private, err := loadEd25519SigningKey(signing.SeedFile, true)
+	if err != nil {
+		return nil, errors.New("workload delivery operation proof requires a protected Ed25519 PKCS#8 PEM key or 32-byte raw seed")
 	}
-	private := ed25519.NewKeyFromSeed(seed)
 	defer clear(private)
 	return workloadgrant.NewSigner(profile, vaultgrant.SigningKey{Issuer: signing.Issuer, KeyID: signing.KeyID, Key: private})
 }

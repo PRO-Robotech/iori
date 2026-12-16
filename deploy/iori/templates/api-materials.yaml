@@ -1,4 +1,12 @@
 {{- $api := .Values.api }}
+{{- $bao := $api.baoCertificates | default dict }}
+{{- if not (and (kindIs "map" $bao) (eq (len $bao) 1) (kindIs "bool" $bao.enabled)) }}
+  {{- fail "api.baoCertificates accepts only a boolean enabled flag" }}
+{{- end }}
+{{- if $bao.enabled }}
+  {{- if not $api.enabled }}{{- fail "api.baoCertificates requires api.enabled" }}{{- end }}
+  {{- include "iori.validateApiBaoInputs" . }}
+{{- end }}
 {{- $publicationImage := $api.kanamePublicationImage }}
 {{- $generateRuntimeKeys := $api.generateRuntimeKeys }}
 {{- $openBaoVaultBodyKey := .Values.vaultRoute.enabled }}
@@ -79,14 +87,25 @@
   {{- end }}
   {{- $mount := "/var/run/iori/api/" }}
   {{- $fenceTLS := get $nativeFence "tls" | default dict }}
+  {{- $readbackFiles := deepCopy $files }}
+  {{- if $bao.enabled }}
+    {{- range $stem, $role := (include "iori.apiBaoLeaves" . | fromJson) }}
+      {{- range $suffix := list ".key" ".crt" }}
+        {{- $_ := set $readbackFiles (printf "%s%s" $stem $suffix) (printf "tls-%s%s" $role $suffix) }}
+      {{- end }}
+    {{- end }}
+    {{- range $file, $role := (include "iori.apiBaoAuthorities" . | fromJson) }}
+      {{- $_ := set $readbackFiles $file $role }}
+    {{- end }}
+  {{- end }}
   {{- range $key := list "caFile" "certificateFile" "keyFile" }}
     {{- $path := get $owner.tls $key }}
-    {{- if not (and (kindIs "string" $path) (hasPrefix $mount $path) (hasKey $files (trimPrefix $mount $path))) }}
+    {{- if not (and (kindIs "string" $path) (hasPrefix $mount $path) (hasKey $readbackFiles (trimPrefix $mount $path))) }}
       {{- fail "API initialWorkloadReadback TLS files must be in the read-only API materials" }}
     {{- end }}
     {{- $existing := get $fenceTLS $key }}
     {{- if and (ne $key "caFile") (kindIs "string" $existing) (hasPrefix $mount $existing)
-                (eq (get $files (trimPrefix $mount $path)) (get $files (trimPrefix $mount $existing))) }}
+                (eq (get $readbackFiles (trimPrefix $mount $path)) (get $readbackFiles (trimPrefix $mount $existing))) }}
       {{- fail "API initialWorkloadReadback requires a client certificate and key separate from the native workload fence" }}
     {{- end }}
   {{- end }}
@@ -229,6 +248,18 @@
   {{- end }}
   {{- $_ := set $files "config.json" ($config | mustToJson | b64enc) }}
 {{- end }}
+{{- if $bao.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-api-config
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  {{- range $name, $encoded := $files }}
+  {{ $name | quote }}: {{ $encoded | b64dec | quote }}
+  {{- end }}
+{{- else }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -246,4 +277,5 @@ data:
     {{- end }}
   {{ $name | quote }}: {{ $encoded | quote }}
   {{- end }}
+{{- end }}
 {{- end }}

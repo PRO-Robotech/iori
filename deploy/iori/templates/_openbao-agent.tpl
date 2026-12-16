@@ -57,6 +57,24 @@ template {
   backup = false
 }
 {{- end }}
+{{- $oauth := .oauth | default dict }}
+{{- if $oauth.openBao }}
+{{- range $purpose := $oauth.modes }}
+{{- $profile := get $oauth $purpose }}
+{{- $key := printf "platform-secrets/data/prt-iori/cli-oauth/%s/v1/credentials" $purpose }}
+{{- $validate := `{{ $data := .Data.data }}{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (not (sprig_regexMatch "^oic-[0-9abcdefghjkmnpqrstvwxyz]{17}$" $data.client_id)) (not (sprig_regexMatch "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$" $data.client_secret)) }}{{ sprig_fail "invalid OpenBao OAuth credentials" }}{{ end }}` }}
+{{- range $file, $field := dict "client-id" "client_id" "oauth-client-secret" "client_secret" }}
+template {
+  destination = {{ printf "%s/%s" $profile.mount $file | quote }}
+  contents = {{ printf "{{ with secret %q }}%s{{ $data.%s }}{{ end }}" $key $validate $field | quote }}
+  create_dest_dirs = false
+  error_on_missing_key = true
+  perms = "0400"
+  backup = false
+}
+{{- end }}
+{{- end }}
+{{- end }}
 {{- end -}}
 
 {{/* Return the public Agent configuration and the matching Pod wiring. Both
@@ -73,8 +91,8 @@ template {
 {{- $name := printf "%s-agent-%s" .role (toJson $data | sha256sum | trunc 12) -}}
 {{- $configMap := dict "apiVersion" "v1" "kind" "ConfigMap" "metadata" (dict "name" $name "namespace" $namespace)
                        "immutable" true "data" $data -}}
-{{- $container := include "iori.openBaoAgentContainer" $mount | fromYaml -}}
-{{- $volumes := include "iori.openBaoAgentVolumes" (dict "name" $name "role" .role) | fromYamlArray -}}
+{{- $container := include "iori.openBaoAgentContainer" (dict "mount" $mount "oauth" (.oauth | default dict)) | fromYaml -}}
+{{- $volumes := include "iori.openBaoAgentVolumes" (dict "name" $name "role" .role "oauth" (.oauth | default dict)) | fromYamlArray -}}
 {{- dict "configMap" $configMap "container" $container "volumes" $volumes
         "mount" (dict "name" "openbao-keys" "mountPath" $mount "readOnly" true) | toJson -}}
 {{- end -}}
@@ -95,7 +113,13 @@ resources:
 volumeMounts:
   - {name: openbao-agent, mountPath: /etc/iori-openbao-agent, readOnly: true}
   - {name: openbao-identity, mountPath: /etc/iori-openbao-identity, readOnly: true}
-  - {name: openbao-keys, mountPath: {{ . | quote }}}
+  - {name: openbao-keys, mountPath: {{ .mount | quote }}}
+  {{- if .oauth.openBao }}
+  {{- range $purpose := .oauth.modes }}
+  {{- $profile := get $.oauth $purpose }}
+  - {name: {{ $profile.name }}, mountPath: {{ $profile.mount | quote }}}
+  {{- end }}
+  {{- end }}
 {{- end -}}
 
 {{- define "iori.openBaoAgentVolumes" -}}
@@ -119,4 +143,11 @@ volumeMounts:
           items: [{key: phase, path: phase}]
 - name: openbao-keys
   emptyDir: {medium: Memory, sizeLimit: 1Mi}
+{{- if .oauth.openBao }}
+{{- range $purpose := .oauth.modes }}
+{{- $profile := get $.oauth $purpose }}
+- name: {{ $profile.name }}
+  emptyDir: {medium: Memory, sizeLimit: 1Mi}
+{{- end }}
+{{- end }}
 {{- end -}}

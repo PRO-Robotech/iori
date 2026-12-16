@@ -1,0 +1,309 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kubeobserve
+
+import (
+	"bytes"
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+	"github.com/PRO-Robotech/iori/internal/platformsecrets"
+)
+
+var fixturePortalOAuthSecret = strings.Repeat("A", 43)
+
+type portalOAuthFixture struct {
+	mu          sync.Mutex
+	marker      portalPublicReceipt
+	metadata    portalEnrollmentMetadata
+	store       portalOAuthFixtureKV
+	cfg         OpenBaoPortalEnrollmentConfig
+	updates     int
+	dropReply   bool
+	blockSeal   bool
+	createError error
+	creates     atomic.Int32
+}
+
+type portalOAuthFixtureKV struct {
+	mu          sync.Mutex
+	claim       platformsecrets.OAuthEnrollmentClaim
+	credentials platformsecrets.OAuthEnrollmentCredentials
+	claims      int
+	writes      int
+	dropWrite   bool
+}
+
+func (s *portalOAuthFixtureKV) ReadClaim(context.Context) (platformsecrets.OAuthEnrollmentClaim, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claim.Attempt == "" {
+		return s.claim, platformsecrets.ErrNotFound
+	}
+	return s.claim, nil
+}
+
+func (s *portalOAuthFixtureKV) ReadCredentials(context.Context) (platformsecrets.OAuthEnrollmentCredentials, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.credentials.Claim.Attempt == "" {
+		return s.credentials, platformsecrets.ErrNotFound
+	}
+	result := s.credentials
+	result.Client.ClientSecret = bytes.Clone(result.Client.ClientSecret)
+	return result, nil
+}
+
+func (s *portalOAuthFixtureKV) CreateClaim(_ context.Context, claim platformsecrets.OAuthEnrollmentClaim) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.claim.Attempt != "" {
+		return errors.New("fixture CAS mismatch")
+	}
+	s.claim = claim
+	s.claims++
+	return errors.New("fixture lost claim acknowledgement")
+}
+
+func (s *portalOAuthFixtureKV) CreateCredentials(_ context.Context, credentials platformsecrets.OAuthEnrollmentCredentials) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.credentials.Claim.Attempt != "" || !credentials.Valid() || s.claim != credentials.Claim {
+		return errors.New("fixture CAS mismatch")
+	}
+	if s.dropWrite {
+		s.dropWrite = false
+		return errors.New("fixture write never reached OpenBao")
+	}
+	s.credentials = credentials
+	s.credentials.Client.ClientSecret = bytes.Clone(credentials.Client.ClientSecret)
+	s.writes++
+	return errors.New("fixture lost credentials acknowledgement")
+}
+
+func (f *portalOAuthFixture) Create(_ context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.InteractiveClientCredentials, error) {
+	f.creates.Add(1)
+	if f.createError != nil {
+		return kanameauthority.InteractiveClientCredentials{}, f.createError
+	}
+	if spec.Name != f.cfg.ClientName || spec.RedirectURI != f.cfg.PortalOrigin+"/cli/v1/oauth/callback" ||
+		spec.Audience != f.cfg.Audience || spec.Labels["iori-receipt-uid"] != testPortalUID ||
+		spec.Labels["iori-enrollment-purpose"] != string(f.cfg.Purpose) {
+		return kanameauthority.InteractiveClientCredentials{}, errors.New("wrong fixture Kaname profile")
+	}
+	return kanameauthority.InteractiveClientCredentials{
+		ID: testPortalResourceID, ClientID: testPortalClientID, ClientSecret: []byte(fixturePortalOAuthSecret),
+	}, nil
+}
+
+func (*portalOAuthFixture) Verify(context.Context, kanameauthority.InteractiveClientSpec, string, string) error {
+	return errors.New("a sealed receipt must be reusable without Kaname bootstrap access")
+}
+
+func (f *portalOAuthFixture) openRegistrar() (PortalClientRegistrar, func(), error) {
+	return f, nil, nil
+}
+
+func newPortalOAuthFixture(t *testing.T) *portalOAuthFixture {
+	t.Helper()
+	f := &portalOAuthFixture{cfg: OpenBaoPortalEnrollmentConfig{
+		PortalEnrollmentConfig: PortalEnrollmentConfig{
+			Namespace: "prt-iori", ReleaseName: "iori-oauth", InstallationID: "iori-v1", ClientName: "iori-cli-primary",
+			Issuer: "https://kaname.test", Audience: "https://api.test", PortalOrigin: "https://login.test",
+			RequestTimeout: 3 * time.Second,
+			Credential:     func(context.Context) (string, error) { return "oauth-fixture-token", nil },
+		},
+		ReceiptName: "iori-oauth-primary", Purpose: platformsecrets.OAuthPrimary, Mode: platformsecrets.ModeBootstrap,
+	}}
+	f.metadata = portalEnrollmentMetadata{
+		Namespace: f.cfg.Namespace, Name: f.cfg.ReceiptName, UID: testPortalUID, ResourceVersion: "1",
+		Labels: map[string]string{portalInstallID: f.cfg.InstallationID, "app.kubernetes.io/managed-by": "Helm"},
+		Annotations: map[string]string{
+			"meta.helm.sh/release-name": f.cfg.ReleaseName, "meta.helm.sh/release-namespace": f.cfg.Namespace,
+			portalName: f.cfg.ClientName, portalIssuer: f.cfg.Issuer, portalAudience: f.cfg.Audience,
+			portalCallback: f.cfg.PortalOrigin + "/cli/v1/oauth/callback", portalPurpose: string(f.cfg.Purpose),
+		},
+	}
+	f.marker = portalPublicReceipt{APIVersion: "v1", Kind: "ConfigMap"}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.serve(t, w, r)
+	}))
+	t.Cleanup(server.Close)
+	f.cfg.KubernetesOrigin = server.URL
+	f.cfg.RootCAs = x509.NewCertPool()
+	f.cfg.RootCAs.AddCert(server.Certificate())
+	return f
+}
+
+func (f *portalOAuthFixture) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if r.URL.Path != "/api/v1/namespaces/"+f.cfg.Namespace+"/configmaps/"+f.cfg.ReceiptName || r.URL.RawQuery != "" ||
+		r.Header.Get("Authorization") != "Bearer oauth-fixture-token" {
+		t.Error("unexpected OAuth receipt request")
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodPut {
+		var next portalPublicReceipt
+		var meta portalEnrollmentMetadata
+		if json.NewDecoder(r.Body).Decode(&next) != nil || json.Unmarshal(next.Metadata, &meta) != nil ||
+			meta.UID != f.metadata.UID || next.Kind != "ConfigMap" || len(next.BinaryData) != 0 {
+			t.Error("malformed OAuth receipt mutation")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if meta.ResourceVersion != f.metadata.ResourceVersion || f.marker.Immutable {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		if next.Immutable {
+			if f.blockSeal {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			claim := platformsecrets.OAuthEnrollmentClaim{Attempt: next.Data[receiptAttemptKey], Binding: next.Data[receiptBindingKey]}
+			if len(next.Data) != 4 || next.Data[receiptAttemptKey] != f.marker.Data[receiptAttemptKey] ||
+				next.Data[portalClientIDKey] != testPortalClientID || next.Data[receiptResourceKey] != testPortalResourceID ||
+				!claim.Valid() {
+				t.Error("sealed receipt contains fields outside the public profile")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+		} else if len(f.marker.Data) != 0 || !next.pending(next.Data[receiptAttemptKey]) {
+			t.Error("pending receipt contains invalid fields")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.updates++
+		f.metadata.ResourceVersion = ResourceVersion(strconv.Itoa(f.updates + 1))
+		f.marker = next
+		if f.dropReply {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+	} else if r.Method != http.MethodGet {
+		t.Error("unexpected OAuth receipt method")
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		return
+	}
+	f.marker.Metadata, _ = json.Marshal(f.metadata)
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(f.marker)
+}
+
+func TestOpenBaoPortalEnrollmentVerifiesSealedReceiptAfterLostAcknowledgements(t *testing.T) {
+	f := newPortalOAuthFixture(t)
+	f.mu.Lock()
+	f.dropReply = true
+	f.mu.Unlock()
+	verify := f.cfg
+	verify.Mode = platformsecrets.ModeVerify
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), verify, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 0 {
+		t.Fatal("verify mode authorized an installation")
+	}
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); id != testPortalClientID || err != nil {
+		t.Fatalf("lost write acknowledgements could not be reconciled: %v", err)
+	}
+	for _, cfg := range []OpenBaoPortalEnrollmentConfig{verify, f.cfg} {
+		if id, err := EnsureOpenBaoPortalClient(t.Context(), cfg, &f.store, nil); id != testPortalClientID || err != nil {
+			t.Fatalf("sealed receipt required bootstrap credentials: %v", err)
+		}
+	}
+	f.mu.Lock()
+	sealed, updates := f.marker.Immutable, f.updates
+	f.mu.Unlock()
+	if f.creates.Load() != 1 || f.store.claims != 1 || f.store.writes != 1 || updates != 2 || !sealed {
+		t.Fatal("expected one registration, one write per KV record, and one immutable public receipt")
+	}
+	f.store.credentials = platformsecrets.OAuthEnrollmentCredentials{}
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 1 {
+		t.Fatal("a sealed public receipt with missing KV was treated as a new installation")
+	}
+}
+
+func TestOpenBaoPortalEnrollmentRecoversPublicationWithoutKaname(t *testing.T) {
+	f := newPortalOAuthFixture(t)
+	f.mu.Lock()
+	f.blockSeal = true
+	f.mu.Unlock()
+	f.store.dropWrite = true
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" {
+		t.Fatal("a failed seal returned the OAuth client ID")
+	}
+	verify := f.cfg
+	verify.Mode = platformsecrets.ModeVerify
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), verify, &f.store, nil); err == nil || id != "" {
+		t.Fatal("verify mode accepted an unsealed receipt")
+	}
+	f.mu.Lock()
+	f.blockSeal = false
+	f.mu.Unlock()
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, nil); err != nil || id != testPortalClientID || f.creates.Load() != 1 || f.store.writes != 1 {
+		t.Fatalf("restored Job could not seal a confirmed KV receipt: %v", err)
+	}
+}
+
+func TestOpenBaoPortalEnrollmentNeverReissuesAnUnconfirmedKanameAttempt(t *testing.T) {
+	f := newPortalOAuthFixture(t)
+	f.createError = errors.New("fixture private Kaname diagnostic")
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" ||
+		strings.Contains(err.Error(), f.createError.Error()) || f.store.writes != 0 {
+		t.Fatal("unconfirmed Kaname result was accepted or exposed")
+	}
+	f.createError = nil
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 1 {
+		t.Fatal("an earlier attempt without credentials authorized another registration")
+	}
+	f.mu.Lock()
+	f.marker.Data = nil
+	f.metadata.UID = "restored-marker-different-uid"
+	f.mu.Unlock()
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 1 {
+		t.Fatal("a recreated public marker bypassed the existing KV claim")
+	}
+}
+
+func TestOpenBaoPortalEnrollmentFencesTwoSimultaneousInstallers(t *testing.T) {
+	f := newPortalOAuthFixture(t)
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	openRegistrar := func() (PortalClientRegistrar, func(), error) {
+		entered <- struct{}{}
+		<-release
+		return f.openRegistrar()
+	}
+	results := make(chan string, 2)
+	for range 2 {
+		go func() {
+			id, _ := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, openRegistrar)
+			results <- id
+		}()
+	}
+	for range 2 {
+		select {
+		case <-entered:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatal("both installers must observe the pristine state before competing")
+		}
+	}
+	close(release)
+	first, second := <-results, <-results
+	if first != testPortalClientID && second != testPortalClientID || f.creates.Load() != 1 || f.store.claims != 1 || f.store.writes != 1 {
+		t.Fatal("concurrent installers did not converge on one OAuth registration")
+	}
+}

@@ -110,7 +110,13 @@ true
     {{- $profile := get $cliLogin $mode -}}
     {{- /* WAL genesis and the database fence release the API before it publishes these client IDs. */ -}}
     {{- $projection := dict "name" $profile.secretName "optional" true "items" (list (dict "key" "client-id" "path" (printf "%s-client-id" $mode))) -}}
-    {{- $sources = append $sources (dict "secret" $projection) -}}
+    {{- if $profile.receiptName -}}
+      {{- $_ := set $projection "name" $profile.receiptName -}}
+      {{- $_ := unset $projection "optional" -}}
+      {{- $sources = append $sources (dict "configMap" $projection) -}}
+    {{- else -}}
+      {{- $sources = append $sources (dict "secret" $projection) -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- $egress := list (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name))))

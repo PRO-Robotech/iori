@@ -1,0 +1,182 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package platformsecrets
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+)
+
+func TestOAuthAgentUsesExactCASPaths(t *testing.T) {
+	for _, purpose := range []OAuthEnrollmentPurpose{OAuthPrimary, OAuthRegistration, OAuthVault} {
+		t.Run(string(purpose), func(t *testing.T) {
+			store, err := OpenOAuthEnrollmentStore(purpose, OAuthEnrollmentAgentSocket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			claim := OAuthEnrollmentClaim{Attempt: strings.Repeat("a", 32), Binding: strings.Repeat("b", 64)}
+			credentials := OAuthEnrollmentCredentials{Claim: claim, Client: kanameauthority.InteractiveClientCredentials{
+				ID: "ic-00000000000000000", ClientID: "oic-00000000000000000", ClientSecret: []byte(strings.Repeat("A", 43)),
+			}}
+			defer clear(credentials.Client.ClientSecret)
+			var mu sync.Mutex
+			data := map[string]map[string]string{}
+			const root = "/v1/platform-secrets/"
+			const path = "/prt-iori/cli-oauth/"
+			store.agent = localAgent(t, func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if r.Host != "localhost" || r.URL.RawQuery != "" || r.Header.Get("X-Vault-Request") != "true" ||
+					r.Header.Get("Authorization") != "" || r.Header.Get("X-Vault-Token") != "" {
+					t.Error("request escaped the local Agent scope")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				relative, ok := strings.CutPrefix(r.URL.Path, root)
+				section, leaf, scoped := strings.Cut(relative, path+string(purpose)+"/v1/")
+				if !ok || !scoped || (leaf != "claim" && leaf != "credentials") {
+					t.Error("incorrect OpenBao OAuth enrollment path")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				switch {
+				case r.Method == http.MethodGet && section == "metadata":
+					if data[leaf] != nil {
+						fmt.Fprint(w, `{"data":{"current_version":1,"versions":{"1":{"destroyed":false,"deletion_time":""}}}}`)
+						return
+					}
+				case r.Method == http.MethodGet && section == "data":
+					if fields := data[leaf]; fields != nil {
+						raw, _ := json.Marshal(fields)
+						fmt.Fprintf(w, `{"data":{"metadata":{"version":1,"destroyed":false,"deletion_time":""},"data":%s}}`, raw)
+						return
+					}
+				case r.Method == http.MethodPost && section == "data":
+					var request struct {
+						Options map[string]int    `json:"options"`
+						Data    map[string]string `json:"data"`
+					}
+					decoder := json.NewDecoder(r.Body)
+					decoder.DisallowUnknownFields()
+					err := decoder.Decode(&request)
+					cas, present := request.Options["cas"]
+					if err != nil || !present || cas != 0 || len(request.Options) != 1 || data[leaf] != nil ||
+						request.Data["attempt"] != claim.Attempt || request.Data["binding"] != claim.Binding {
+						t.Error("OAuth enrollment was not an exact CAS-zero write")
+						w.WriteHeader(http.StatusConflict)
+						return
+					}
+					if leaf == "claim" && len(request.Data) != 2 || leaf == "credentials" && (len(request.Data) != 5 ||
+						request.Data["resource_id"] != credentials.Client.ID || request.Data["client_id"] != credentials.Client.ClientID ||
+						request.Data["client_secret"] != string(credentials.Client.ClientSecret)) {
+						t.Error("OAuth storage changed the credential envelope")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					data[leaf] = request.Data
+					w.WriteHeader(http.StatusBadGateway)
+					fmt.Fprint(w, `{"errors":["fixture private backing-store error"]}`)
+					return
+				default:
+					t.Error("unexpected method on an OAuth enrollment path")
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				w.WriteHeader(http.StatusNotFound)
+				fmt.Fprint(w, `{"errors":[]}`)
+			})
+			if _, err := store.ReadClaim(t.Context()); !errors.Is(err, ErrNotFound) {
+				t.Fatal("absent exact claim was not confirmed")
+			}
+			if _, err := store.ReadCredentials(t.Context()); !errors.Is(err, ErrNotFound) {
+				t.Fatal("absent exact credentials were not confirmed")
+			}
+			if err := store.CreateClaim(t.Context(), claim); err == nil || strings.Contains(err.Error(), "private") {
+				t.Fatal("unconfirmed write accepted or backing-store error exposed")
+			}
+			if observed, err := store.ReadClaim(t.Context()); err != nil || observed != claim {
+				t.Fatal("could not read back the exact stored claim")
+			}
+			if err := store.CreateCredentials(t.Context(), credentials); err == nil || strings.Contains(err.Error(), "private") {
+				t.Fatal("unconfirmed write accepted or backing-store error exposed")
+			}
+			observed, err := store.ReadCredentials(t.Context())
+			defer clear(observed.Client.ClientSecret)
+			if err != nil || observed.Claim != claim || observed.Client.ID != credentials.Client.ID ||
+				observed.Client.ClientID != credentials.Client.ClientID || !bytes.Equal(observed.Client.ClientSecret, credentials.Client.ClientSecret) {
+				t.Fatal("could not read back the exact stored credentials")
+			}
+		})
+	}
+}
+
+func TestOAuthAgentRejectsUnconfirmedAbsence(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		body string
+	}{
+		{"tombstone", 404, `{"errors":[],"data":{"metadata":{"version":1,"destroyed":true}}}`},
+		{"permission denied", 403, `{"errors":["fixture private backing-store error"]}`},
+		{"KV version two", 200, `{"data":{"current_version":2,"versions":{"1":{"destroyed":false,"deletion_time":""}}}}`},
+		{"scheduled deletion", 200, `{"data":{"current_version":1,"versions":{"1":{"destroyed":false,"deletion_time":"2026-12-16T00:00:00Z"}}}}`},
+		{"duplicate errors", 404, `{"errors":["fixture private backing-store error"],"errors":[]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, err := OpenOAuthEnrollmentStore(OAuthPrimary, OAuthEnrollmentAgentSocket)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			store.agent = localAgent(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/v1/platform-secrets/metadata/prt-iori/cli-oauth/primary/v1/claim" {
+					t.Error("unconfirmed metadata advanced to the data path")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.code)
+				fmt.Fprint(w, tc.body)
+			})
+			if _, err := store.ReadClaim(t.Context()); err == nil || errors.Is(err, ErrNotFound) || strings.Contains(err.Error(), "private") {
+				t.Fatal("invalid metadata reported as missing or exposed")
+			}
+		})
+	}
+}
+
+func TestOAuthAgentWaitsForReadOnlyAutoAuth(t *testing.T) {
+	store, err := OpenOAuthEnrollmentStore(OAuthPrimary, OAuthEnrollmentAgentSocket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	var requests atomic.Int32
+	store.agent = localAgent(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodGet || !strings.HasSuffix(r.URL.Path, "/primary/v1/claim") {
+			t.Error("Agent readiness attempted to mutate OAuth enrollment")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if requests.Add(1) == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		fmt.Fprint(w, `{"errors":[]}`)
+	})
+	if err := store.AwaitReady(t.Context()); err != nil || requests.Load() != 3 {
+		t.Fatalf("Agent readiness did not wait for a confirmed exact read: %v", err)
+	}
+}
