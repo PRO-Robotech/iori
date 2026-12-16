@@ -86,6 +86,10 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 	if err != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	_, changeDigest, err := workloadfence.NormalizeChange(change)
+	if err != nil {
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
 	reader := s.OrdinaryDeployment
 	object := reader.Object
 	serviceAccount := s.Key.Address.ApplicationID
@@ -106,7 +110,7 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 		Pair: workloadfence.Pair{Generation: plan.Scope.AssignmentGeneration, Revision: plan.Scope.SpecRevision,
 			TargetsDigest: plan.Scope.ProtectedTargetsDigest},
 		Object: object, OwnerID: s.Key.OwnerID, ControllerIdentity: reader.ControllerIdentity, ComponentID: s.ComponentID,
-		Replicas: change.Replicas, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest,
+		Replicas: change.Replicas, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest, ChangeDigest: changeDigest,
 		DeclaredImage: component.GetImage(), ManifestReference: reference,
 	}
 	opening, err := reader.Command.ReadInstalledDeployment(ctx, fence, installed)

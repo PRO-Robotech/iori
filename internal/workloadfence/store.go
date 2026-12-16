@@ -56,9 +56,22 @@ func (s *postgresJournal) read(ctx context.Context, key Key, commandID string, f
 // This also works for journals created before retirement commands supported
 // scale-to-zero, since the original command marker is retained in every event.
 func (s *PostgresStore) LatestCommitted(ctx context.Context, key Key, sequence int64) (*Command, error) {
+	return s.latestCommitted(ctx, key, sequence, true)
+}
+
+// LatestCommitted checks the command and its exact head using read-only WAL confirmation.
+func (s *PostgresReader) LatestCommitted(ctx context.Context, key Key, sequence int64) (*Command, error) {
+	return s.latestCommitted(ctx, key, sequence, false)
+}
+
+func (s *postgresJournal) latestCommitted(ctx context.Context, key Key, sequence int64, flush bool) (*Command, error) {
+	confirm := store.WithWAL
+	if flush {
+		confirm = store.WithWALLocalFlush
+	}
 	var result *Command
 	var stale bool
-	err := store.WithWALLocalFlush(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	err := confirm(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		current, err := readJournal(ctx, tx, key, "")
 		if err != nil {
 			return false, err

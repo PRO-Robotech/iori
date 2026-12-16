@@ -6,10 +6,12 @@ package effectreadback
 import (
 	"mime"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 type workloadProject struct{ accountID, projectID string }
@@ -17,6 +19,9 @@ type workloadProject struct{ accountID, projectID string }
 type workloadAccess struct {
 	installation, callerURI string
 	projects                map[workloadProject]map[string]struct{}
+	installationReaders     []string
+	targetID                string
+	allowsAddress           func(store.Address) bool
 }
 
 func compileWorkloadAccess(config WorkloadOwnerConfig) (*workloadAccess, error) {
@@ -44,8 +49,15 @@ func compileWorkloadAccess(config WorkloadOwnerConfig) (*workloadAccess, error) 
 }
 
 func (access *workloadAccess) allows(scope wireScope, target string) bool {
+	if scope.InstallationID != access.installation {
+		return false
+	}
+	if access.allowsAddress != nil {
+		address := scope.Address
+		return target == access.targetID && access.allowsAddress(store.Address(address))
+	}
 	_, permitted := access.projects[workloadProject{scope.Address.AccountID, scope.Address.ProjectID}][target]
-	return permitted && scope.InstallationID == access.installation
+	return permitted
 }
 
 func (access *workloadAccess) authenticated(request *http.Request) bool {
@@ -53,7 +65,13 @@ func (access *workloadAccess) authenticated(request *http.Request) bool {
 	if state == nil || !ownerhttp.PeerValidAt(*state, time.Now()) {
 		return false
 	}
-	return matchesOwnerPeer(state.PeerCertificates[0], access.callerURI)
+	peer := state.PeerCertificates[0]
+	if len(access.installationReaders) == 0 {
+		return matchesOwnerPeer(peer, access.callerURI)
+	}
+	return slices.ContainsFunc(access.installationReaders, func(uri string) bool {
+		return matchesOwnerPeer(peer, uri)
+	})
 }
 
 func workloadJSONRequest(request *http.Request) bool {

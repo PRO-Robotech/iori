@@ -54,6 +54,25 @@ func (s *SnapshotSampler) SampleAndPublish(ctx context.Context, publisher *effec
 func (s *SnapshotSampler) FinishAndPublish(ctx context.Context, window SnapshotWindow, at time.Time,
 	publisher *effectreadback.WorkloadPublishClient,
 ) (SnapshotReceipt, error) {
+	return s.finishAndRecord(ctx, window, at, func(ctx context.Context, snapshot effectreadback.WorkloadSnapshot) error {
+		return publishSnapshot(ctx, publisher, snapshot)
+	})
+}
+
+// FinishAndStore verifies the complete point and records it in the colocated
+// immutable store before releasing a receipt to the controller.
+func (s *SnapshotSampler) FinishAndStore(ctx context.Context, window SnapshotWindow, at time.Time,
+	writer effectreadback.WorkloadSnapshotWriter,
+) (SnapshotReceipt, error) {
+	if writer == nil {
+		return SnapshotReceipt{}, ErrLaunchUnavailable
+	}
+	return s.finishAndRecord(ctx, window, at, writer.PutWorkloadSnapshot)
+}
+
+func (s *SnapshotSampler) finishAndRecord(ctx context.Context, window SnapshotWindow, at time.Time,
+	record func(context.Context, effectreadback.WorkloadSnapshot) error,
+) (SnapshotReceipt, error) {
 	ctx, cancel := context.WithDeadline(ctx, window.ExpiresAt())
 	defer cancel()
 	snapshot, err := s.Finish(ctx, window, at)
@@ -63,8 +82,11 @@ func (s *SnapshotSampler) FinishAndPublish(ctx context.Context, window SnapshotW
 		}
 		return SnapshotReceipt{}, fmt.Errorf("finish native workload snapshot: %w", err)
 	}
-	if err := publishSnapshot(ctx, publisher, snapshot); err != nil {
+	if err := record(ctx, snapshot); err != nil {
 		return SnapshotReceipt{}, fmt.Errorf("publish native workload snapshot %s: %w", snapshot.SnapshotID, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return SnapshotReceipt{}, err
 	}
 	return SnapshotReceipt{
 		SnapshotID: snapshot.SnapshotID, ObservedAt: snapshot.ValidFrom, InstallationID: snapshot.InstallationID,

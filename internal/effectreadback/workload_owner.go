@@ -70,14 +70,45 @@ func NewWorkloadOwner(config WorkloadOwnerConfig, reader WorkloadSnapshotReader)
 	if err != nil {
 		return nil, err
 	}
-	profiles := make(map[string]WorkloadProfileReader, len(config.Profiles))
-	for target, profile := range config.Profiles {
+	return newWorkloadOwner(access, config.Timeout, reader, config.Profiles)
+}
+
+// NewInstallationWorkloadOwner serves the installed workloads target to its
+// API and controller readback identities. The installation address policy is
+// checked before any storage or profile lookup.
+func NewInstallationWorkloadOwner(installation, targetID string, callerURIs []string, timeout time.Duration,
+	allowsAddress func(store.Address) bool, reader WorkloadSnapshotReader, profile WorkloadProfileReader,
+) (http.Handler, error) {
+	if !wireIDPattern.MatchString(installation) || !referencePattern.MatchString(targetID) ||
+		timeout <= 0 || timeout > 3*time.Second || len(callerURIs) == 0 || len(callerURIs) > 4 ||
+		allowsAddress == nil || reader == nil {
+		return nil, errOwnerConfig
+	}
+	for i, uri := range callerURIs {
+		if !validOwnerPeerURI(uri) || slices.Contains(callerURIs[:i], uri) {
+			return nil, errOwnerConfig
+		}
+	}
+	access := &workloadAccess{installation: installation, installationReaders: slices.Clone(callerURIs),
+		targetID: targetID, allowsAddress: allowsAddress}
+	profiles := make(map[string]WorkloadProfileReader, 1)
+	if profile != nil {
+		profiles[targetID] = profile
+	}
+	return newWorkloadOwner(access, timeout, reader, profiles)
+}
+
+func newWorkloadOwner(access *workloadAccess, timeout time.Duration, reader WorkloadSnapshotReader,
+	config map[string]WorkloadProfileReader,
+) (http.Handler, error) {
+	profiles := make(map[string]WorkloadProfileReader, len(config))
+	for target, profile := range config {
 		if !referencePattern.MatchString(target) || profile == nil {
 			return nil, errOwnerConfig
 		}
 		profiles[target] = profile
 	}
-	return &workloadOwner{access: access, timeout: config.Timeout, reader: reader, profiles: profiles,
+	return &workloadOwner{access: access, timeout: timeout, reader: reader, profiles: profiles,
 		profileLimit: semaphore.NewWeighted(parallelProfileReads)}, nil
 }
 

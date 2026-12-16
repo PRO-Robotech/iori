@@ -21,7 +21,10 @@ import (
 // standalone command.
 type proxyOpenListener func(context.Context, string) (*http.Server, func() error, error)
 
-const workloadDeliveryMode = "workload-delivery"
+const (
+	workloadDeliveryMode        = "workload-delivery"
+	installationObservationMode = "installation-observation"
+)
 
 func proxyMode(mode string) proxyOpenListener {
 	switch mode {
@@ -93,7 +96,7 @@ func runProxy(ctx context.Context, path string) (err error) {
 		return err
 	}
 	for _, profile := range profiles {
-		if proxyMode(profile.Mode) == nil {
+		if profile.Mode != installationObservationMode && proxyMode(profile.Mode) == nil {
 			return fmt.Errorf("proxy listener %q requires a supported mode", profile.Name)
 		}
 	}
@@ -115,6 +118,26 @@ func runProxy(ctx context.Context, path string) (err error) {
 	for _, profile := range profiles {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if profile.Mode == installationObservationMode {
+			sample, reader, release, err := apiconfig.OpenInstallationObservation(ctx, profile.ConfigFile)
+			if err != nil {
+				return fmt.Errorf("open proxy listeners %q: %w", profile.Name, err)
+			}
+			listeners = append(listeners,
+				proxyListener{name: profile.Name + "-sample", server: sample},
+				proxyListener{name: profile.Name + "-readback", server: reader, release: func() error {
+					release()
+					return nil
+				}},
+			)
+			if err := validateProxyListener(profile, sample); err != nil {
+				return err
+			}
+			if err := validateProxyListener(profile, reader); err != nil {
+				return err
+			}
+			continue
 		}
 		server, release, err := proxyMode(profile.Mode)(ctx, profile.ConfigFile)
 		if err != nil {

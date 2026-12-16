@@ -13,8 +13,11 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
@@ -23,13 +26,51 @@ import (
 func NewOrdinarySampleHandler(pin OrdinarySamplePin, callerURI string, timeout time.Duration,
 	sampler *workloadobservation.SnapshotSampler, publisher *effectreadback.WorkloadPublishClient,
 ) (http.Handler, error) {
-	if sampler == nil || sampler.OrdinaryDeployment == nil || publisher == nil || sampler.Key.InstallationID != pin.InstallationID ||
-		sampler.Key.Address != pin.Address || sampler.ComponentID != pin.ComponentID || sampler.EvidenceTarget != pin.TargetID {
+	if !matchesOrdinarySampler(sampler, pin) || publisher == nil {
 		return nil, routeledger.ErrInvalid
 	}
 	return newOrdinarySampleHandler(pin, callerURI, timeout, func(ctx context.Context) (nativeSampleBracket, error) {
 		return beginSnapshotBracket(ctx, sampler, publisher)
 	})
+}
+
+// InstallationOrdinarySampler binds one incoming, authenticated selection to
+// the resolved native Deployment, approval, and live observation authority.
+type InstallationOrdinarySampler func(context.Context, OrdinarySamplePin, statusevidence.Scope) (*workloadobservation.SnapshotSampler, error)
+
+// NewInstallationOrdinarySampleHandler limits requests to the installed
+// workloads target. It creates each sampler from the active
+// tenant's trusted state and stores snapshots before acknowledging a point.
+func NewInstallationOrdinarySampleHandler(installation, targetID, callerURI string, timeout time.Duration,
+	allowsAddress func(store.Address) bool, sampler InstallationOrdinarySampler, writer effectreadback.WorkloadSnapshotWriter,
+) (http.Handler, error) {
+	if !jwsv1.ValidID(installation) || !jwsv1.ValidID(targetID) ||
+		allowsAddress == nil || sampler == nil || writer == nil {
+		return nil, routeledger.ErrInvalid
+	}
+	allows := func(pin OrdinarySamplePin) bool {
+		return pin.InstallationID == installation && pin.TargetID == targetID && allowsAddress(pin.Address)
+	}
+	return newScopedOrdinarySampleHandler(callerURI, timeout, allows,
+		func(ctx context.Context, pin OrdinarySamplePin, scope statusevidence.Scope) (nativeSampleBracket, error) {
+			active, err := sampler(ctx, pin, scope)
+			if err != nil || !matchesOrdinarySampler(active, pin) {
+				return nativeSampleBracket{}, routeledger.ErrUnavailable
+			}
+			window, err := active.Begin(ctx)
+			if err != nil {
+				return nativeSampleBracket{}, err
+			}
+			return nativeSampleBracket{scope: window.Scope(), notBefore: window.NotBefore(), expiresAt: window.ExpiresAt(),
+				instanceIDs: window.InstanceIDs(), finish: func(ctx context.Context, at time.Time) (workloadobservation.SnapshotReceipt, error) {
+					return active.FinishAndStore(ctx, window, at, writer)
+				}}, nil
+		})
+}
+
+func matchesOrdinarySampler(sampler *workloadobservation.SnapshotSampler, pin OrdinarySamplePin) bool {
+	return sampler != nil && sampler.OrdinaryDeployment != nil && sampler.Key.InstallationID == pin.InstallationID &&
+		sampler.Key.Address == pin.Address && sampler.ComponentID == pin.ComponentID && sampler.EvidenceTarget == pin.TargetID
 }
 
 type ordinarySampleEntry struct {
@@ -40,7 +81,7 @@ type ordinarySampleEntry struct {
 }
 
 type ordinarySampleHandler struct {
-	begin      func(context.Context) (nativeSampleBracket, error)
+	begin      func(context.Context, OrdinarySamplePin, statusevidence.Scope) (nativeSampleBracket, error)
 	mu         sync.Mutex
 	inProgress int
 	windows    map[string]*ordinarySampleEntry
@@ -52,13 +93,22 @@ func newOrdinarySampleHandler(pin OrdinarySamplePin, callerURI string, timeout t
 	if !pin.valid() || begin == nil {
 		return nil, routeledger.ErrInvalid
 	}
+	return newScopedOrdinarySampleHandler(callerURI, timeout, func(want OrdinarySamplePin) bool { return want == pin },
+		func(ctx context.Context, _ OrdinarySamplePin, _ statusevidence.Scope) (nativeSampleBracket, error) {
+			return begin(ctx)
+		})
+}
+
+func newScopedOrdinarySampleHandler(callerURI string, timeout time.Duration, allows func(OrdinarySamplePin) bool,
+	begin func(context.Context, OrdinarySamplePin, statusevidence.Scope) (nativeSampleBracket, error),
+) (http.Handler, error) {
 	s := &ordinarySampleHandler{begin: begin, windows: make(map[string]*ordinarySampleEntry)}
 	return newPeerHandler(callerURI, timeout, OrdinarySamplePath, maxSampleBytes, func(ctx context.Context, raw []byte) (any, error) {
 		var input ordinarySampleRequest
 		if !decodeWire(raw, &input) || !input.valid() {
 			return nil, routeledger.ErrInvalid
 		}
-		if input.Binding.pin() != pin {
+		if !allows(input.Binding.pin()) {
 			return nil, errForbidden
 		}
 		if input.WindowID == "" {
@@ -78,7 +128,7 @@ func (s *ordinarySampleHandler) openWindow(ctx context.Context, input ordinarySa
 	s.mu.Unlock()
 	defer s.complete()
 
-	bracket, err := s.begin(ctx)
+	bracket, err := s.begin(ctx, input.Binding.pin(), input.Binding.scope())
 	if err != nil || bracket.scope != input.Binding.scope() || bracket.finish == nil ||
 		!validNativeReadyIDs(bracket.instanceIDs, maxOrdinaryReadyInstances) {
 		return ordinarySampleReply{}, routeledger.ErrUnavailable

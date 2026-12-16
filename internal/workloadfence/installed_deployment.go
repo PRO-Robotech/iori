@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 // InstalledDeploymentQuery names an ordinary Deployment and the immutable
@@ -21,6 +22,7 @@ type InstalledDeploymentQuery struct {
 	ControllerIdentity, ComponentID  string
 	Replicas                         int32
 	LaunchPlanDigest, ProfileDigest  string
+	ChangeDigest                     string // Optional digest of the independently rendered complete change.
 	DeclaredImage, ManifestReference string
 }
 
@@ -34,12 +36,50 @@ type InstalledDeployment struct {
 // journal head. The caller brackets its independent Kubernetes read with
 // this method. This method only reads the WAL-confirmed journal.
 func (o *Owner) ReadInstalledDeployment(ctx context.Context, query InstalledDeploymentQuery) (InstalledDeployment, error) {
-	if o.routed != nil || query.OwnerID != o.key.OwnerID || query.Object != o.object || !query.Pair.valid() || query.Pair.Revision < 1 ||
-		!identityPattern.MatchString(query.ControllerIdentity) || !identityPattern.MatchString(query.ComponentID) ||
-		query.Replicas < 1 || !digestPattern.MatchString(query.LaunchPlanDigest) || !digestPattern.MatchString(query.ProfileDigest) {
+	if o == nil || o.routed != nil || query.OwnerID != o.key.OwnerID || query.Object != o.object {
 		return InstalledDeployment{}, ErrInvalid
 	}
-	first, err := o.read(ctx, "")
+	return readInstalledDeployment(ctx, o.read, o.journal, query)
+}
+
+// ControllerIdentity is the installation-pinned controller that can own the
+// workload command read by this observer.
+func (r *OpenFenceReader) ControllerIdentity() string { return r.controller }
+
+// ReadInstalledDeployment checks the exact command installed for an ordinary
+// tenant Deployment. The journal must support read-only command confirmation.
+func (r *OpenFenceReader) ReadInstalledDeployment(ctx context.Context, address store.Address, query InstalledDeploymentQuery) (InstalledDeployment, error) {
+	if r == nil || !r.AllowsAddress(address) || query.OwnerID != r.key.OwnerID ||
+		query.ControllerIdentity != r.controller || query.Object.ClusterID != r.cluster ||
+		query.Object.Namespace != address.AccountID || query.Object.Name != address.EnvironmentID || !validObject(query.Object) {
+		return InstalledDeployment{}, ErrInvalid
+	}
+	journal, ok := r.journal.(installedCommandReader)
+	if !ok {
+		return InstalledDeployment{}, ErrUnavailable
+	}
+	key := r.key
+	key.Address = address
+	read := func(ctx context.Context, id string) (Snapshot, error) {
+		result, err := r.journal.Read(ctx, key, id)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		return validateReadSnapshot(result, key, query.Object, nil, id)
+	}
+	return readInstalledDeployment(ctx, read, journal, query)
+}
+
+func readInstalledDeployment(ctx context.Context, read func(context.Context, string) (Snapshot, error),
+	journal installedCommandReader, query InstalledDeploymentQuery,
+) (InstalledDeployment, error) {
+	if ctx == nil || !query.Pair.valid() || query.Pair.Revision < 1 ||
+		!identityPattern.MatchString(query.ControllerIdentity) || !identityPattern.MatchString(query.ComponentID) ||
+		query.Replicas < 1 || !digestPattern.MatchString(query.LaunchPlanDigest) || !digestPattern.MatchString(query.ProfileDigest) ||
+		(query.ChangeDigest != "" && !digestPattern.MatchString(query.ChangeDigest)) {
+		return InstalledDeployment{}, ErrInvalid
+	}
+	first, err := read(ctx, "")
 	if err != nil {
 		return InstalledDeployment{}, err
 	}
@@ -49,7 +89,7 @@ func (o *Owner) ReadInstalledDeployment(ctx context.Context, query InstalledDepl
 		!fence.hasAdmission() || first.ReadAt.Before(fence.InstalledAt) {
 		return InstalledDeployment{}, ErrStale
 	}
-	command, err := o.latestInstalledCommand(ctx, *fence, query.ComponentID)
+	command, err := latestInstalledCommand(ctx, journal, *fence, query.ComponentID)
 	if err != nil {
 		return InstalledDeployment{}, err
 	}
@@ -58,7 +98,8 @@ func (o *Owner) ReadInstalledDeployment(ctx context.Context, query InstalledDepl
 		Pair: command.Pair, ChangeDigest: command.ChangeDigest}
 	if command.Pair != query.Pair || command.ControllerIdentity != query.ControllerIdentity ||
 		command.Rollout != nil || change.Retire || change.Deactivate || change.Replicas != query.Replicas ||
-		!request.valid() || command.Patch.Command != commandMarker(o.key, request, nil) {
+		(query.ChangeDigest != "" && command.ChangeDigest != query.ChangeDigest) ||
+		!request.valid() || command.Patch.Command != commandMarker(fence.Key, request, nil) {
 		return InstalledDeployment{}, ErrStale
 	}
 	if fence.TrustedAdmission != nil && (!command.TrustedImage.matches(*fence, *command) ||
@@ -69,7 +110,7 @@ func (o *Owner) ReadInstalledDeployment(ctx context.Context, query InstalledDepl
 	if err != nil || native != query.ManifestReference || !installedDeploymentTemplateMatches(change.Template, query) {
 		return InstalledDeployment{}, ErrStale
 	}
-	last, err := o.read(ctx, "")
+	last, err := read(ctx, "")
 	if err != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence ||
 		last.ReadAt.Before(first.ReadAt) || ctx.Err() != nil {
 		return InstalledDeployment{}, ErrUnavailable

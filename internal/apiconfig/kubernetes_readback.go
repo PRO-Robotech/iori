@@ -129,20 +129,11 @@ type deploymentObserver interface {
 // OpenKubernetesReadback serves an installed Deployment slot or the bootstrap
 // fence readback for an installation. Both paths are read-only.
 func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, func(), error) {
-	raw, err := readMaterial(path, maxConfigSize, false)
+	cfg, err := loadKubernetesReadbackConfiguration(path)
 	if err != nil {
-		return nil, nil, errors.New("could not read trusted Kubernetes readback configuration")
-	}
-	defer clear(raw)
-	var cfg deploymentReadbackConfiguration
-	if err := decodeStrictJSON(raw, &cfg, "Kubernetes readback configuration"); err != nil {
 		return nil, nil, err
 	}
 	timeout := cfg.Timeout.Value()
-	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.TargetID) ||
-		timeout <= 0 || timeout > 3*time.Second || !validMaterialPath(cfg.Kubernetes.TokenFile) {
-		return nil, nil, errors.New("Kubernetes readback requires version 1, installation, target, token file and a timeout up to 3s")
-	}
 	readerURIs, err := cfg.readerURIs()
 	if err != nil {
 		return nil, nil, err
@@ -213,6 +204,24 @@ func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, fun
 	return server, reader.CloseIdleConnections, nil
 }
 
+func loadKubernetesReadbackConfiguration(path string) (deploymentReadbackConfiguration, error) {
+	var cfg deploymentReadbackConfiguration
+	raw, err := readMaterial(path, maxConfigSize, false)
+	if err != nil {
+		return cfg, errors.New("could not read trusted Kubernetes readback configuration")
+	}
+	defer clear(raw)
+	if err := decodeStrictJSON(raw, &cfg, "Kubernetes readback configuration"); err != nil {
+		return cfg, err
+	}
+	timeout := cfg.Timeout.Value()
+	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.TargetID) ||
+		timeout <= 0 || timeout > 3*time.Second || !validMaterialPath(cfg.Kubernetes.TokenFile) {
+		return cfg, errors.New("Kubernetes readback requires version 1, installation, target, token file and a timeout up to 3s")
+	}
+	return cfg, nil
+}
+
 func (cfg deploymentReadbackConfiguration) readerURIs() ([]string, error) {
 	if cfg.Fence != nil {
 		// The Helm installation pins API, ACL, projection proof and workload guard readers.
@@ -248,7 +257,24 @@ func (cfg deploymentReadbackConfiguration) openFenceJournal(ctx context.Context)
 
 func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Context, roots *x509.CertPool,
 ) (http.Handler, func(), error) {
+	reader, release, err := cfg.openInstallationFenceReader(ctx, roots)
+	if err != nil {
+		return nil, nil, err
+	}
+	handler, err := effectreadback.NewInstallationOpenWorkloadFenceHandler(cfg.Fence.Install.ReaderURIs, reader, cfg.Timeout.Value())
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return handler, release, nil
+}
+
+func (cfg deploymentReadbackConfiguration) openInstallationFenceReader(ctx context.Context, roots *x509.CertPool,
+) (*workloadfence.OpenFenceReader, func(), error) {
 	fence, budget := cfg.Fence, cfg.Timeout.Value()
+	if fence == nil {
+		return nil, nil, errors.New("requires an installed Kubernetes fence")
+	}
 	install := fence.Install
 	backend, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
 		ClusterID: install.ClusterID, Origin: cfg.Kubernetes.Origin, RootCAs: roots,
@@ -272,12 +298,7 @@ func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Con
 		release()
 		return nil, nil, err
 	}
-	handler, err := effectreadback.NewInstallationOpenWorkloadFenceHandler(install.ReaderURIs, reader, budget)
-	if err != nil {
-		release()
-		return nil, nil, err
-	}
-	return handler, release, nil
+	return reader, release, nil
 }
 
 func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, reader deploymentObserver) http.Handler {

@@ -110,7 +110,15 @@ func (o *Owner) authorizeRetirement(ctx context.Context, request WorkRequest) er
 }
 
 func (o *Owner) latestInstalledCommand(ctx context.Context, fence Fence, component string) (*Command, error) {
-	command, err := o.journal.LatestCommitted(ctx, o.key, fence.Sequence)
+	return latestInstalledCommand(ctx, o.journal, fence, component)
+}
+
+type installedCommandReader interface {
+	LatestCommitted(context.Context, Key, int64) (*Command, error)
+}
+
+func latestInstalledCommand(ctx context.Context, journal installedCommandReader, fence Fence, component string) (*Command, error) {
+	command, err := journal.LatestCommitted(ctx, fence.Key, fence.Sequence)
 	if err != nil {
 		return nil, err
 	}
@@ -119,8 +127,8 @@ func (o *Owner) latestInstalledCommand(ctx context.Context, fence Fence, compone
 	}
 	if command.ComponentID != component || command.State != Committed || !command.Pair.valid() ||
 		command.Pair.Generation > fence.Pair.Generation || command.Pair.Revision > fence.Pair.Revision ||
-		command.Outcome == nil || command.Outcome.Object != o.object || command.Outcome.Command != fence.LastCommand ||
-		command.Patch.Before.Object != o.object || command.Patch.Command != fence.LastCommand || command.Patch.Workload == nil {
+		command.Outcome == nil || command.Outcome.Object != fence.Object || command.Outcome.Command != fence.LastCommand ||
+		command.Patch.Before.Object != fence.Object || command.Patch.Command != fence.LastCommand || command.Patch.Workload == nil {
 		return nil, ErrUnavailable
 	}
 	_, digest, err := NormalizeChange(*command.Patch.Workload)

@@ -159,6 +159,10 @@ func (config Config) openRuntime(ctx context.Context, owners InstalledAuthoritie
 		if err != nil {
 			return nil, nil, fmt.Errorf("configure Kubernetes status readback: %w", err)
 		}
+		statusEvidence, err = config.loadInitialWorkloadStatusReadback(statusEvidence, projection)
+		if err != nil {
+			return nil, nil, fmt.Errorf("configure initial workload status readback: %w", err)
+		}
 	}
 	loaded.ReferenceOwners, err = config.loadReferenceOwners()
 	if err != nil {

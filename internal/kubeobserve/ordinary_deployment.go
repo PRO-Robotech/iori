@@ -12,8 +12,10 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/podshape"
 	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 // OrdinaryDeploymentProof carries the trusted rendering of a route-free
@@ -33,18 +35,61 @@ func (r *RoutedDeploymentReader) Matches(clusterID, namespace string, namespaceU
 		*r.provenance.deployment == deployment && maps.Equal(r.provenance.matchLabels, labels)
 }
 
+// BindOrdinaryDeployment reuses the installation's pinned read-only client.
+// The scope comes from the active fence's independently checked native UIDs.
+func (r *ProfileIdentityReader) BindOrdinaryDeployment(key workloadfence.Key, object workloadfence.Object,
+	serviceAccountUID UID,
+) (*RoutedDeploymentReader, error) {
+	address := key.Address
+	if r == nil || r.http == nil || object.ClusterID != r.clusterID || object.Namespace != address.AccountID ||
+		object.Name != address.EnvironmentID || !kanameAccountID.MatchString(address.AccountID) ||
+		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
+		!jwsv1.ValidID(object.NamespaceUID) {
+		return nil, ErrInvalidConfig
+	}
+	pin := DeploymentProvenancePin{Name: object.Name, UID: UID(object.UID), ServiceAccountName: address.ApplicationID,
+		ServiceAccountUID: serviceAccountUID}
+	if !pin.valid() {
+		return nil, ErrInvalidConfig
+	}
+	labels := map[string]string{installationWorkloadEnvironmentLabel: object.Name}
+	selector, ok := equalitySelector(labels)
+	if !ok {
+		return nil, ErrInvalidConfig
+	}
+	provenance := &PodProvenanceReader{deployment: &pin, namespacedReader: namespacedReader{
+		origin: r.origin, http: r.http, namespace: object.Namespace, namespaceUID: UID(object.NamespaceUID),
+		matchLabels: labels, credentials: r.credentials, timeout: r.timeout,
+	}}
+	return &RoutedDeploymentReader{provenance: provenance, clusterID: r.clusterID, containerName: "app", selector: selector}, nil
+}
+
+// ListCandidatePods finds persisted Pods whose admission receipts may select
+// an approved plan. Observe must independently verify the complete cohort.
+func (r *RoutedDeploymentReader) ListCandidatePods(ctx context.Context) (Snapshot, error) {
+	if r == nil || r.provenance == nil {
+		return Snapshot{}, ErrInvalidConfig
+	}
+	reader := r.podCollectionReader()
+	return reader.List(ctx)
+}
+
 // ProvePodCollectionUnchanged uses the same Kubernetes origin, credential and
 // selection as Observe. Call only with LIST versions from a monotonic API.
 func (r *RoutedDeploymentReader) ProvePodCollectionUnchanged(ctx context.Context, from, through ResourceVersion) error {
 	if r == nil || r.provenance == nil {
 		return ErrInvalidConfig
 	}
+	reader := r.podCollectionReader()
+	return reader.ProvePodCollectionUnchanged(ctx, from, through)
+}
+
+func (r *RoutedDeploymentReader) podCollectionReader() Reader {
 	scope := r.provenance
 	endpoint := scope.origin
 	endpoint.Path = scope.coreNamespacePath() + "/pods"
-	reader := Reader{endpoint: endpoint, http: scope.http, matchLabels: scope.matchLabels, namespace: scope.namespace,
+	return Reader{endpoint: endpoint, http: scope.http, matchLabels: scope.matchLabels, namespace: scope.namespace,
 		selector: r.selector, credentials: scope.credentials, timeout: scope.timeout}
-	return reader.ProvePodCollectionUnchanged(ctx, from, through)
 }
 
 func matchesOrdinaryTemplate(observed, rendered json.RawMessage) bool {

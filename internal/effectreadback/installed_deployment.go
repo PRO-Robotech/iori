@@ -29,6 +29,7 @@ type installedDeploymentSelector struct {
 	Replicas          int32  `json:"replicas"`
 	LaunchPlanDigest  string `json:"launchPlanDigest"`
 	ProfileDigest     string `json:"profileDigest"`
+	ChangeDigest      string `json:"changeDigest,omitempty"`
 	DeclaredImage     string `json:"declaredImage"`
 	ManifestReference string `json:"manifestReference"`
 }
@@ -43,7 +44,8 @@ func (s installedDeploymentSelector) valid() bool {
 		referencePattern.MatchString(s.OwnerID) && referencePattern.MatchString(s.ControllerID) && componentIDPattern.MatchString(s.ComponentID) &&
 		referencePattern.MatchString(s.ClusterID) && referencePattern.MatchString(s.NamespaceUID) &&
 		referencePattern.MatchString(s.DeploymentName) && referencePattern.MatchString(s.DeploymentUID) &&
-		s.Replicas > 0 && wireDigestPattern.MatchString(s.LaunchPlanDigest) && wireDigestPattern.MatchString(s.ProfileDigest)
+		s.Replicas > 0 && wireDigestPattern.MatchString(s.LaunchPlanDigest) && wireDigestPattern.MatchString(s.ProfileDigest) &&
+		(s.ChangeDigest == "" || wireDigestPattern.MatchString(s.ChangeDigest))
 }
 
 type installedDeploymentData struct {
@@ -69,7 +71,7 @@ func (c *WorkloadFenceClient) ReadInstalledDeployment(ctx context.Context, query
 	}
 	sel := installedDeploymentSelector{OwnerID: want.OwnerID, ControllerID: want.ControllerIdentity, ComponentID: want.ComponentID,
 		ClusterID: want.Object.ClusterID, NamespaceUID: want.Object.NamespaceUID, DeploymentName: want.Object.Name, DeploymentUID: want.Object.UID,
-		Replicas: want.Replicas, LaunchPlanDigest: want.LaunchPlanDigest, ProfileDigest: want.ProfileDigest,
+		Replicas: want.Replicas, LaunchPlanDigest: want.LaunchPlanDigest, ProfileDigest: want.ProfileDigest, ChangeDigest: want.ChangeDigest,
 		DeclaredImage: want.DeclaredImage, ManifestReference: want.ManifestReference}
 	if !sel.valid() || want.Object.Namespace != query.Scope.Address.AccountID ||
 		want.Pair != (workloadfence.Pair{Generation: int64(scope.AssignmentGeneration), Revision: int64(scope.SpecRevision),
@@ -99,7 +101,7 @@ func (o workloadFenceOwner) observeInstalledDeployment(ctx context.Context, pair
 		Pair: pair, OwnerID: s.OwnerID, ControllerIdentity: s.ControllerID, ComponentID: s.ComponentID,
 		Object: workloadfence.Object{ClusterID: s.ClusterID, Namespace: o.owner.Key().Address.AccountID,
 			NamespaceUID: s.NamespaceUID, Name: s.DeploymentName, UID: s.DeploymentUID},
-		Replicas: s.Replicas, LaunchPlanDigest: s.LaunchPlanDigest, ProfileDigest: s.ProfileDigest,
+		Replicas: s.Replicas, LaunchPlanDigest: s.LaunchPlanDigest, ProfileDigest: s.ProfileDigest, ChangeDigest: s.ChangeDigest,
 		DeclaredImage: s.DeclaredImage, ManifestReference: s.ManifestReference,
 	})
 	if err != nil {

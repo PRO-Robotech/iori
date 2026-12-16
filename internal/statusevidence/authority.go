@@ -53,6 +53,7 @@ type CurrentWorkload struct {
 	Replicas                                                int32
 	ObservedAt                                              time.Time
 	Point                                                   ReadEvidence
+	InitialWorkloadPlacement                                bool
 }
 
 type Query struct {

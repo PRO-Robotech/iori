@@ -132,7 +132,7 @@ func Evaluate(ctx context.Context, authority Authority, query Query, report *ior
 				Scope: e.request.Scope, ProtectedTargets: e.request.ProtectedTargets, ControllerSubjectID: query.ControllerSubjectID,
 				ComponentID: item.input.GetComponentId(), RouteID: route.id, RouteVersion: route.version, RouteTarget: e.rows[item.route].Target,
 				DeclaredImage: item.spec.spec.GetImage(), Replicas: item.spec.spec.GetReplicas(),
-				ObservedAt: e.observedAt, Point: e.rows[item.instances],
+				ObservedAt: e.observedAt, Point: e.rows[item.instances], InitialWorkloadPlacement: query.InitialWorkloadPlacement,
 			})
 			if errors.Is(err, ErrCurrentWorkloadMismatch) {
 				return Result{}, invalid(item.field+"/readyInstances", "the live Kubernetes workload changed after observation")
