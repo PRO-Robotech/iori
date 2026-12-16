@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -195,19 +196,23 @@ func (p portalEnrollment) install(ctx context.Context, registrar PortalClientReg
 	result, err := registrar.Create(ctx, p.spec(current.UID, attempt))
 	defer clear(result.ClientSecret)
 	if err != nil {
+		var detail string
+		if code, ok := kanameauthority.InteractiveClientCreateStatus(err); ok {
+			detail = fmt.Sprintf(" (Create RPC %s)", code)
+		}
 		if errors.Is(err, kanameauthority.ErrInteractiveClientNotCreated) {
 			delete(current.Annotations, portalAttempt)
 			if p.update(ctx, claimed, current) == nil {
 				released, receipt, readErr := p.read(ctx)
-				if readErr == nil && !released.Immutable && len(released.Data) == 0 &&
-					receipt.UID == current.UID && receipt.ResourceVersion != current.ResourceVersion &&
-					receipt.Labels[portalReady] == "" && receipt.Annotations[portalAttempt] == "" {
-					return "", errors.New("Kaname was unavailable before portal client creation; the claim was released")
+				clear(released.Data[portalSecretKey])
+				if readErr == nil && pristinePortalEnrollment(released, receipt) &&
+					receipt.UID == current.UID && receipt.ResourceVersion != current.ResourceVersion {
+					return "", fmt.Errorf("Kaname portal client creation did not occur%s; the claim was released", detail)
 				}
 			}
-			return "", errors.New("portal client creation was not sent; claim release could not be confirmed")
+			return "", fmt.Errorf("Kaname portal client creation did not occur%s; claim release could not be confirmed", detail)
 		}
-		return "", errors.New("Kaname portal client creation is unconfirmed and requires recovery")
+		return "", fmt.Errorf("Kaname portal client creation is unconfirmed%s and requires recovery", detail)
 	}
 	claimed.Data = map[string][]byte{portalClientIDKey: []byte(result.ClientID), portalSecretKey: result.ClientSecret}
 	if !kanameauthority.ValidInteractiveClientID(result.ID) || !validPortalClientData(claimed.Data) {

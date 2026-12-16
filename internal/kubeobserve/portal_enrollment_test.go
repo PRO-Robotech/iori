@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const testPortalUID = "3372e65e-54e6-4f70-a021-911346fc4860"
@@ -49,18 +51,23 @@ func (f *portalEnrollmentFixtureRegistrar) Verify(_ context.Context, spec kaname
 
 func TestPortalEnrollmentSecretCAS(t *testing.T) {
 	for _, scenario := range []struct {
-		name       string
-		loseClaim  bool
-		loseFinish bool
-		failCreate bool
-		preCreate  bool
-		conflict   bool
+		name            string
+		loseClaim       bool
+		loseFinish      bool
+		createErr       error
+		releaseClaim    bool
+		claimConflict   bool
+		releaseConflict bool
 	}{
 		{name: "create then verify"},
 		{name: "both Kubernetes acknowledgements lost", loseClaim: true, loseFinish: true},
-		{name: "Kaname response lost", failCreate: true},
-		{name: "refusal before Create releases claim", preCreate: true},
-		{name: "claim has a concurrent writer", conflict: true},
+		{name: "Kaname response lost", createErr: errors.New("provider-sensitive-details")},
+		{name: "unclassified provider RPC refusal", createErr: status.Error(codes.PermissionDenied, "provider-sensitive-details")},
+		{name: "duplicate client name", createErr: kanameauthority.ErrInteractiveClientExists},
+		{name: "confirmed refusal releases claim",
+			createErr: errors.Join(kanameauthority.ErrInteractiveClientNotCreated, errors.New("provider-sensitive-details")), releaseClaim: true},
+		{name: "claim has a concurrent writer", claimConflict: true},
+		{name: "release CAS conflicts", createErr: kanameauthority.ErrInteractiveClientNotCreated, releaseClaim: true, releaseConflict: true},
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			cfg := PortalEnrollmentConfig{
@@ -103,39 +110,37 @@ func TestPortalEnrollmentSecretCAS(t *testing.T) {
 				}
 				var next portalEnrollmentSecret
 				var proposed portalEnrollmentMetadata
+				releasing := scenario.releaseClaim && updates == 1
+				claiming := updates == 0 || scenario.releaseClaim && updates == 2
 				if r.Method != http.MethodPut || json.NewDecoder(r.Body).Decode(&next) != nil ||
 					json.Unmarshal(next.Metadata, &proposed) != nil || proposed.UID != meta.UID ||
 					proposed.ResourceVersion != meta.ResourceVersion || secret.Immutable ||
 					proposed.Labels["helm-ownership"] != "preserve" ||
 					(!portalAttemptPattern.MatchString(proposed.Annotations[portalAttempt]) &&
-						!(scenario.preCreate && updates == 1 && proposed.Annotations[portalAttempt] == "")) {
+						!(releasing && proposed.Annotations[portalAttempt] == "")) {
 					t.Error("invalid conditional update")
 					w.WriteHeader(http.StatusBadRequest)
 					return
 				}
-				if scenario.conflict {
+				if scenario.claimConflict || releasing && scenario.releaseConflict {
 					w.WriteHeader(http.StatusConflict)
 					return
 				}
 				updates++
-				switch updates {
-				case 1:
+				switch {
+				case claiming:
 					if next.Immutable || len(next.Data) != 0 || proposed.Labels[portalReady] != "" {
 						t.Error("claim published data")
 					}
-				case 2:
-					if scenario.preCreate {
-						if next.Immutable || len(next.Data) != 0 || proposed.Labels[portalReady] != "" {
-							t.Error("releasing a claim published client data")
-						}
-						break
+				case releasing:
+					if !pristinePortalEnrollment(next, proposed) {
+						t.Error("releasing a claim changed more than the attempt")
 					}
+				default:
 					if !next.Immutable || !validPortalClientData(next.Data) || proposed.Labels[portalReady] != "true" ||
 						proposed.Annotations[portalAttempt] != meta.Annotations[portalAttempt] || proposed.Annotations[portalResourceID] != testPortalResourceID {
 						t.Error("invalid final receipt")
 					}
-				default:
-					t.Error("portal publisher sent an extra request")
 				}
 				proposed.ResourceVersion = ResourceVersion(strconv.Itoa(updates + 1))
 				next.Metadata, _ = json.Marshal(proposed)
@@ -156,25 +161,23 @@ func TestPortalEnrollmentSecretCAS(t *testing.T) {
 			cfg.KubernetesOrigin = server.URL
 			cfg.RootCAs = x509.NewCertPool()
 			cfg.RootCAs.AddCert(server.Certificate())
-			registrar := new(portalEnrollmentFixtureRegistrar)
-			if scenario.failCreate {
-				registrar.err = errors.New("provider-sensitive-details")
-			}
-			if scenario.preCreate {
-				registrar.err = kanameauthority.ErrInteractiveClientNotCreated
-			}
+			registrar := &portalEnrollmentFixtureRegistrar{err: scenario.createErr}
 			if id, err := ReadPortalEnrollmentClientID(t.Context(), cfg); err != nil || id != "" {
 				t.Fatal("a pristine Secret is awaiting native enrollment")
 			}
 			id, err := EnrollPortalClient(t.Context(), cfg, registrar)
 			switch {
-			case scenario.conflict:
+			case scenario.claimConflict:
 				if err == nil || id != "" || registrar.creates != 0 {
 					t.Fatal("losing a CAS allowed an OAuth registration")
 				}
-			case scenario.failCreate:
-				if err == nil || id != "" || strings.Contains(err.Error(), "provider-sensitive-details") {
-					t.Fatal("unknown provider outcome was accepted or exposed")
+			case scenario.createErr != nil && (!scenario.releaseClaim || scenario.releaseConflict):
+				want := "requires recovery"
+				if scenario.releaseConflict {
+					want = "claim release could not be confirmed"
+				}
+				if err == nil || id != "" || !strings.Contains(err.Error(), want) || strings.Contains(err.Error(), "provider-sensitive-details") {
+					t.Fatal("unresolved provider outcome or claim release was accepted or exposed")
 				}
 				registrar.err = nil
 				id, again := ReadPortalEnrollmentClientID(t.Context(), cfg)
@@ -185,9 +188,15 @@ func TestPortalEnrollmentSecretCAS(t *testing.T) {
 				if again == nil || id != "" || !strings.Contains(again.Error(), "previous attempt") || registrar.creates != 1 {
 					t.Fatal("an unresolved previous attempt allowed another registration")
 				}
-			case scenario.preCreate:
-				if err == nil || id != "" || !strings.Contains(err.Error(), "claim was released") {
-					t.Fatal("pre-Create refusal did not release the claim")
+			case scenario.releaseClaim:
+				if err == nil || id != "" || !strings.Contains(err.Error(), "claim was released") || strings.Contains(err.Error(), "provider-sensitive-details") {
+					t.Fatal("confirmed refusal did not safely release the claim")
+				}
+				attempt := registrar.receipt.Labels["iori-enrollment-attempt"]
+				registrar.err = nil
+				if id, err := EnrollPortalClient(t.Context(), cfg, registrar); err != nil || id != testPortalClientID ||
+					registrar.creates != 2 || registrar.receipt.Labels["iori-enrollment-attempt"] == attempt {
+					t.Fatal("released claim did not allow a new attempt")
 				}
 			default:
 				if err != nil || id != testPortalClientID {

@@ -50,6 +50,7 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 		name           string
 		mode           string
 		selectAudience bool
+		createCode     codes.Code
 		want           error
 		confirmation   int32
 		creates        int32
@@ -63,13 +64,20 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 		{name: "different authenticated actor", mode: "actor", want: errBootstrapIdentity, confirmation: 1},
 		{name: "authenticated without administrative relation", mode: "no admin", want: errBootstrapIdentity, confirmation: 1},
 		{name: "identity endpoint redirect", mode: "redirect", want: errBootstrapIdentity, confirmation: 1},
-		{name: "already existing name", mode: "exists", want: ErrInteractiveClientExists, confirmation: 1, creates: 1},
-		{name: "unavailable creation", mode: "rpc failure", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
+		{name: "already existing name", createCode: codes.AlreadyExists, want: ErrInteractiveClientExists, confirmation: 1, creates: 1},
+		{name: "permission refused", createCode: codes.PermissionDenied, want: ErrInteractiveClientNotCreated, confirmation: 1, creates: 1},
+		{name: "authentication refused", createCode: codes.Unauthenticated, want: ErrInteractiveClientNotCreated, confirmation: 1, creates: 1},
+		{name: "input refused", createCode: codes.InvalidArgument, want: ErrInteractiveClientNotCreated, confirmation: 1, creates: 1},
+		{name: "unavailable creation", createCode: codes.Unavailable, want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
+		{name: "canceled creation", createCode: codes.Canceled, want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
+		{name: "creation deadline", createCode: codes.DeadlineExceeded, want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
+		{name: "internal creation error", createCode: codes.Internal, want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
+		{name: "refusal in operation", mode: "failed operation", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
 		{name: "missing live response secret", mode: "empty secret", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
 		{name: "client changed before get", mode: "drift", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1, reads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config, wire := newInteractiveClientFixture(t, tc.mode, tc.selectAudience)
+			config, wire := newInteractiveClientFixture(t, tc.mode, tc.selectAudience, tc.createCode)
 			client, err := OpenInteractiveClient(config)
 			if err != nil {
 				t.Fatal(err)
@@ -82,6 +90,9 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 			defer clear(result.ClientSecret)
 			if !errors.Is(err, tc.want) || err != nil && strings.Contains(err.Error(), redactEnrollmentError) {
 				t.Fatalf("unexpected error class: %v", err)
+			}
+			if code, ok := InteractiveClientCreateStatus(err); code != tc.createCode || ok != (tc.createCode != codes.OK) {
+				t.Fatalf("unexpected Create RPC status: %v, %v", code, ok)
 			}
 			if tc.want != nil {
 				if result.ID != "" || result.ClientID != "" || len(result.ClientSecret) != 0 {
@@ -117,7 +128,7 @@ func TestInteractiveClientEnrollmentRejectsUntrustedConfiguration(t *testing.T) 
 		{name: "insecure identity TLS", change: func(c *InteractiveClientConfig) { c.IdentityTLS.InsecureSkipVerify = true }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			config, _ := newInteractiveClientFixture(t, "", false)
+			config, _ := newInteractiveClientFixture(t, "", false, codes.OK)
 			tc.change(&config)
 			client, err := OpenInteractiveClient(config)
 			if err == nil || client != nil {
@@ -135,10 +146,11 @@ type interactiveClientFixture struct {
 	issued                        *iamv1.MintBootstrapTokenResponse
 	mode                          string
 	selectedAudience              string
+	createCode                    codes.Code
 	confirmations, creates, reads atomic.Int32
 }
 
-func newInteractiveClientFixture(t *testing.T, mode string, selectAudience bool) (InteractiveClientConfig, *interactiveClientFixture) {
+func newInteractiveClientFixture(t *testing.T, mode string, selectAudience bool, createCode codes.Code) (InteractiveClientConfig, *interactiveClientFixture) {
 	t.Helper()
 	now := time.Now().Truncate(time.Second)
 	ca := newTestCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(1), IsCA: true, BasicConstraintsValid: true,
@@ -165,7 +177,7 @@ func newInteractiveClientFixture(t *testing.T, mode string, selectAudience bool)
 	if mode == "audience" {
 		audience = "https://different.test"
 	}
-	fixture := &interactiveClientFixture{T: t, mode: mode,
+	fixture := &interactiveClientFixture{T: t, mode: mode, createCode: createCode,
 		spec:   InteractiveClientSpec{Name: "iori-portal-test", RedirectURI: "https://portal.test/cli/v1/oauth/callback", Audience: testEnrollmentAudience, Labels: map[string]string{"iori-attempt": "test-attempt"}},
 		issued: testBootstrapToken(t, now, audience),
 	}
@@ -248,11 +260,13 @@ func (f *interactiveClientFixture) Create(ctx context.Context, req *iamv1.Create
 	if (req.Audience != nil) != (f.selectedAudience != "") || req.GetAudience() != f.selectedAudience {
 		f.Error("native create did not preserve the configured audience selection mode")
 	}
-	if f.mode == "exists" {
-		return nil, status.Error(codes.AlreadyExists, redactEnrollmentError)
+	if f.createCode != codes.OK {
+		return nil, status.Error(f.createCode, redactEnrollmentError)
 	}
-	if f.mode == "rpc failure" {
-		return nil, status.Error(codes.Unavailable, redactEnrollmentError)
+	if f.mode == "failed operation" {
+		return &operationpb.Operation{Id: "iop-fixture", Done: true, Result: &operationpb.Operation_Error{
+			Error: status.New(codes.PermissionDenied, redactEnrollmentError).Proto(),
+		}}, nil
 	}
 	secret := testEnrollmentSecret
 	if f.mode == "empty secret" {

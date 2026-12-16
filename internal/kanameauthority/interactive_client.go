@@ -42,9 +42,9 @@ var (
 	// ErrInteractiveClientOutcomeUnknown means Create was attempted without a
 	// confirmed, usable result. The caller must retain its pending enrollment.
 	ErrInteractiveClientOutcomeUnknown = errors.New("Kaname interactive client create outcome requires readback")
-	// ErrInteractiveClientNotCreated confirms that enrollment stopped before
-	// the Create RPC.
-	ErrInteractiveClientNotCreated = errors.New("Kaname interactive client create was not sent")
+	// ErrInteractiveClientNotCreated confirms that this attempt created no OAuth
+	// client and its enrollment claim can be released.
+	ErrInteractiveClientNotCreated = errors.New("Kaname interactive client creation did not occur")
 
 	errInteractiveClientSpec = errors.New("invalid Kaname interactive client enrollment profile")
 	errInteractiveClientRead = errors.New("Kaname interactive client readback did not match the enrollment profile")
@@ -53,6 +53,27 @@ var (
 )
 
 const interactiveCreateTimeout = 20 * time.Second
+
+type interactiveClientCreateError struct {
+	outcome error
+	code    codes.Code
+}
+
+func (e *interactiveClientCreateError) Error() string {
+	return fmt.Sprintf("%s (Create RPC %s)", e.outcome, e.code)
+}
+
+func (e *interactiveClientCreateError) Unwrap() error { return e.outcome }
+
+// InteractiveClientCreateStatus returns the code from the pinned Create RPC.
+// It does not expose upstream messages or details.
+func InteractiveClientCreateStatus(err error) (codes.Code, bool) {
+	var refusal *interactiveClientCreateError
+	if errors.As(err, &refusal) {
+		return refusal.code, true
+	}
+	return codes.OK, false
+}
 
 // InteractiveClientConfig is the installation operator's trust profile. Mint
 // and Edge pin the same internal Kaname endpoint and use separate client keys.
@@ -178,11 +199,18 @@ func (c *InteractiveClientProvisioner) Create(ctx context.Context, spec Interact
 	requestCtx, cancel := context.WithTimeout(actor, interactiveCreateTimeout)
 	op, err := iamv1.NewInternalInteractiveClientServiceClient(c.edge).Create(requestCtx, request)
 	cancel()
-	if status.Code(err) == codes.AlreadyExists {
-		return InteractiveClientCredentials{}, ErrInteractiveClientExists
-	}
 	if err != nil {
-		return InteractiveClientCredentials{}, fmt.Errorf("%w (%s)", ErrInteractiveClientOutcomeUnknown, status.Code(err))
+		code := status.Code(err)
+		outcome := ErrInteractiveClientOutcomeUnknown
+		switch code {
+		case codes.AlreadyExists:
+			outcome = ErrInteractiveClientExists
+		case codes.PermissionDenied, codes.Unauthenticated, codes.InvalidArgument:
+			// Kaname's native Create authenticates and authorizes the caller before
+			// creating a client. Invalid input fails validation or the atomic insert.
+			outcome = ErrInteractiveClientNotCreated
+		}
+		return InteractiveClientCredentials{}, &interactiveClientCreateError{outcome: outcome, code: code}
 	}
 	body := op.GetResponse()
 	if body != nil {
