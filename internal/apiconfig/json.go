@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"reflect"
 	"strings"
 	"unicode/utf8"
@@ -51,6 +52,13 @@ func checkValue(decoder *json.Decoder, shape reflect.Type, field string) error {
 		var duration Duration
 		if !ok || duration.UnmarshalText([]byte(value)) != nil {
 			return fmt.Errorf("%s requires a positive duration string", field)
+		}
+		return nil
+	}
+	if shape == reflect.TypeFor[netip.Addr]() {
+		address, ok := token.(string)
+		if _, err := netip.ParseAddr(address); !ok || err != nil {
+			return fmt.Errorf("%s requires a valid IP address string", field)
 		}
 		return nil
 	}
