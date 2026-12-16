@@ -141,7 +141,20 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 
 Для проверки OCI включите `registryOwner.enabled`, укажите `registryOwner.image` с digest `iori-adapter`, `sourceRevision`, `registryId`, `callerUri` и `profiles` штатного [владельца реестра](../../docs/deployment/platform.md#владелец-метаданных-oci). Передайте `tls.crt`, `tls.key` и `client-ca.crt` в `materialFiles`. Helm берёт `zot-ca` и `zot-iori-reader` из `prt-zot` и монтирует только необходимые поля. Процесс принимает mTLS на `iori-registry-owner.prt-iori.svc.cluster.local:443` и читает manifests у Zot. Политика пропускает Pod API, DNS и назначенный Zot. Проверка доверенного происхождения сборки дополнительно требует профиль с источником аттестаций.
 
-После подключения Account и Project передайте `registryOwner.projectScopes` с точными `accountId`, `projectId`, `profileId` и массивом разрешённых путей `repositories`. Новые App и Env этого Project используют ту же привязку. Для отдельных окружений есть `registryOwner.scopes`. Привязки Project и отдельного Environment в нём взаимно исключаются. Для первого запуска без разрешённых областей укажите `registryOwner.emptyScopes: true` и оставьте оба списка пустыми. Адаптер использует установленное TLS-удостоверение API и отклоняет проверку образа до обращения к Zot.
+В профиле Kind `registryOwner.applicationProfileId: amd64` разрешает точный
+путь `iori/apps/<accountId>/<projectId>/<applicationId>` для приложений,
+созданных после установки. Все окружения приложения используют его
+репозиторий. Iori проверяет `useImageRepository` через Kaname и сверяет
+родительскую цепочку. Proxy отдельно сверяет путь по адресу из mTLS-запроса
+API. Клиенту выдаётся доступ к конкретному Application штатной
+[привязкой Kaname](../kaname/README.md#выдачи).
+
+`registryOwner.projectScopes` задаёт дополнительные точные `accountId`,
+`projectId`, `profileId` и `repositories`. Для отдельных Environment
+используйте `registryOwner.scopes`. Эти статические списки действуют за
+пределами `iori/apps/`. Для установки, где доступ к образам закрыт,
+укажите `registryOwner.emptyScopes: true` с пустыми списками и без
+`applicationProfileId`.
 
 Для `platform.references.routes.owner` укажите `https://iori-route-reference.prt-iori.svc.cluster.local:443` с отдельным mTLS-профилем. Включите `routeReference.enabled` и задайте `image`, `sourceRevision`, `accountId`, `caller.{uri,spkiSha256}`, параметры Kubernetes API по образцу WAL и `kaname.{address,peerUri}`. `materialFiles` содержит `tls.crt`, `tls.key`, `client-ca.crt`, `kaname.crt`, `kaname.key` и `kaname-ca.crt`. Входящий сертификат API, сервер адаптера и исходящий клиент Kaname используют разные URI и ключи. Клиенту Kaname требуется право проверки исходного субъекта на `v_writespec` в указанных Environment.
 
