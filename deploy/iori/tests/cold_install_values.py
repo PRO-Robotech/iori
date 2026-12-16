@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
-"""Verify release values and the distinct startup-only API runtime keys."""
+"""Verify cold-install values and file-backed API runtime key configuration."""
 
 import base64
 import json
 from pathlib import Path
-import subprocess
 import unittest
 
 import yaml
 
+import proxy as fixture
+
 
 CHART = Path(__file__).resolve().parents[1]
 KIND = CHART.parent / "kind-mvp/prerequisites/iori-combined.yaml"
+OPENBAO_CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
+OPENBAO_CA = "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jYQ==\n-----END CERTIFICATE-----\n"
+KEY_MOUNT = "/var/run/iori/openbao-keys"
 RINGS = {
     "preconditionKeys": "preconditions-v1.key",
     "cursorKeys": "cursors-v1.key",
@@ -19,8 +23,8 @@ RINGS = {
 }
 
 
-def render_runtime_keys(config=None, binary=None, upgrade=False):
-    values = {
+def runtime_values(config=None, binary=None):
+    return {
         "postgresql": {"enabled": False},
         "walAdmission": {"enabled": False},
         "api": {
@@ -32,13 +36,18 @@ def render_runtime_keys(config=None, binary=None, upgrade=False):
             "materialBinaryFiles": binary or {},
         },
     }
-    args = ["helm", "template", "iori", str(CHART), "-n", "prt-iori", "--skip-crds", "-f", "-"]
-    if upgrade:
-        args.append("--is-upgrade")
-    return subprocess.run(args, input=json.dumps(values), capture_output=True, text=True, timeout=12)
 
 
-class ColdInstallValues(unittest.TestCase):
+def install_openbao_ca(test):
+    test.add_installed_resource("ConfigMap", {
+        "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+        "metadata": {"name": "openbao-ca", "namespace": "prt-openbao",
+                     "labels": {"app.kubernetes.io/managed-by": "Helm"}},
+        "data": {"ca.crt": OPENBAO_CA},
+    }, "openbao-materials")
+
+
+class ColdInstallValues(fixture.ProxyRenderTests):
     def test_combined_profile_starts_without_a_tenant_and_uses_admitted_database(self):
         values = yaml.safe_load(KIND.read_text(encoding="utf-8"))
         self.assertEqual(values["walAdmission"], {
@@ -57,7 +66,7 @@ class ColdInstallValues(unittest.TestCase):
         self.assertEqual(values["api"]["replicas"], 2)
         self.assertEqual(values["api"]["cliLogin"], {"enabled": True, "postgres": {"enabled": True}})
         self.assertTrue(values["api"]["generateRuntimeKeys"])
-        self.assertTrue(values["vaultRoute"]["generateBodyKey"])
+        self.assertNotIn("generateBodyKey", values["vaultRoute"])
         self.assertEqual(values["api"]["database"], {
             "kindGenesis": True, "connectionSecret": "iori-db-runtime-connection", "caSecret": "iori-postgres-ca",
         })
@@ -66,36 +75,31 @@ class ColdInstallValues(unittest.TestCase):
         self.assertEqual(values["registryOwner"]["scopes"], [])
         self.assertEqual(values["registryOwner"]["projectScopes"], [])
 
-    def test_generates_three_distinct_32_byte_keys_in_the_immutable_api_secret(self):
-        outcome = render_runtime_keys()
-        self.assertEqual(outcome.returncode, 0, outcome.stderr)
-        manifests = [resource for resource in yaml.safe_load_all(outcome.stdout) if resource]
-        material, = [r for r in manifests if r["kind"] == "Secret" and r["metadata"]["name"] == "iori-api-material"]
+    def test_reads_the_three_key_rings_from_openbao_agent_files(self):
+        install_openbao_ca(self)
+        resources = self.render(runtime_values(), release="iori")
+        material = resources["Secret", "iori-api-material"]
         self.assertTrue(material["immutable"])
         files = material["data"]
-        keys = [base64.b64decode(files[name], validate=True) for name in RINGS.values()]
-        self.assertEqual(len(set(keys)), 3)
-        self.assertTrue(all(len(key) == 32 for key in keys))
+        self.assertEqual(set(files), {"config.json"})
         cfg = json.loads(base64.b64decode(files["config.json"], validate=True))
         for field, filename in RINGS.items():
             with self.subTest(field=field):
                 self.assertEqual(cfg[field], {
-                    "active": "v1", "files": {"v1": f"/var/run/iori/api/{filename}"},
+                    "active": "v1", "files": {"v1": f"{KEY_MOUNT}/{filename}"},
                 })
-        api, = [r for r in manifests if r["kind"] == "Deployment" and r["metadata"]["name"] == "iori-api"]
-        init = api["spec"]["template"]["spec"]["initContainers"]
-        self.assertTrue(all(m["name"] != "material" for c in init for m in c["volumeMounts"]))
 
     def test_disallows_overwriting_existing_key_rings_files_or_upgrading(self):
-        for result, message in (
-            (render_runtime_keys(config={"version": 1, "cursorKeys": {}}), "owns cursorKeys"),
-            (render_runtime_keys(binary={"preconditions-v1.key": base64.b64encode(bytes(32)).decode()}),
-             "owns preconditionKeys"),
-            (render_runtime_keys(upgrade=True), "requires a fresh install"),
-        ):
-            with self.subTest(message=message):
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
+        install_openbao_ca(self)
+        self.render(runtime_values(config={"version": 1, "cursorKeys": {}}), release="iori", expected="owns cursorKeys")
+        binary = {"preconditions-v1.key": base64.b64encode(bytes(32)).decode()}
+        self.render(runtime_values(binary=binary), release="iori", expected="owns preconditionKeys")
+        self.render(runtime_values(), release="iori", upgrade=True, expected="requires a fresh install")
+
+
+def load_tests(loader, _tests, _pattern):
+    return unittest.TestSuite(ColdInstallValues(name) for name in loader.getTestCaseNames(ColdInstallValues)
+                              if name in ColdInstallValues.__dict__)
 
 
 if __name__ == "__main__":

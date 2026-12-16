@@ -1,6 +1,6 @@
 # Kaname в `prt-kaname`
 
-Профиль предназначен для новой установки Kaname в `prt-kaname`. Установка использует standalone-чарт Kaname из `f564026b1a9776b19a08a781a6ddbbd8fe239764` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, Deployment и Services Kaname. Начальная публикация завершается в Pod Deployment до запуска API. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+Профиль предназначен для новой установки Kaname в `prt-kaname`. Установка использует standalone-чарт Kaname из `f564026b1a9776b19a08a781a6ddbbd8fe239764` и официальный оператор CloudNativePG. Оператор наблюдает `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, Deployment и Services Kaname. Начальная публикация завершается в Pod Deployment до запуска API. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
 
 ## Артефакт чарта
 
@@ -12,6 +12,26 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 ```
 
 ## Входы установки
+
+### Kind
+
+Подготовьте OpenBao, выполните `bao-agent-keys` в `prt-kaname` и дождитесь выпуска сертификатов и публичного отпечатка релизом `bao-certificates` в том же namespace. Установите `iori-kind-identity` и передайте публичный профиль `deploy/kind-mvp/prerequisites/kind-kaname.yaml`, закреплённый образ Kaname и каталоги установки. Профиль включает `publication.kindIdentity`, раздельное доверие TLS, SMTP-релей `kaname-mailbox.prt-kaname.svc.cluster.local:2465` и аудитории приложения. Для подключения к PostgreSQL действует собственный контракт TLS.
+
+```bash
+helm install kaname "$artifact_directory/kaname-installation-0.1.9.tgz" \
+  --namespace prt-kaname --wait=watcher --timeout=12m \
+  -f "$iori_source/deploy/kind-mvp/prerequisites/kind-kaname.yaml" \
+  -f "$kaname_delivery_values" \
+  --set-string "publication.adapterImage=$iori_adapter_image"
+```
+
+Kaname монтирует листы `tls-kaname-server` и `tls-kaname-client` из cert-manager. Файлы `server/ca.crt`, `client/ca.crt` и `login-edge/ca.crt` поступают из неизменяемого `bao-certificates-trust`. Они закрепляют соответствующие промежуточные CA `kaname-server`, `kaname-internal` и `kaname-login-edge`. Серверный CA проверяет собственный REST-вызов Kaname и SMTP-релей. Слушатель регистрации и входа на `kaname-internal.prt-kaname.svc.cluster.local:9100` доверяет `kaname-login-edge`.
+
+Bootstrap signer поступает в контейнер Kaname из `tls-kaname-bootstrap-signer/tls.key`. Начальная публикация получает открытый SHA-256 точных байтов bootstrap public PEM из неизменяемого ConfigMap `bao-certificates-public`. Оставьте PEM-поля `tls` и `authnMaterial` пустыми.
+
+Init-контейнер OpenBao Agent использует публичный `prt-openbao/openbao-ca` и токен ServiceAccount `kaname` с аудиторией `iori://kind/kaname-reader`. После аутентификации Agent записывает ключи обёртки JWKS и второго фактора в tmpfs и завершает работу. Основной контейнер читает их из `/var/run/kaname/bao-keys` через бинарную обёртку из закреплённого образа `publication.adapterImage`.
+
+### Другие площадки
 
 Передайте приватный файл значений с проверенным `kaname.image` по digest, тремя разными паролями `database.passwords.{owner,runtime,roleWriter}`, `tls.server` и `tls.client`, а также `authnMaterial`. В каждом TLS-профиле передайте `certificate`, `privateKey`, `caCertificate` в PEM. Серверный лист включает `kaname.prt-kaname.svc.cluster.local`, `kaname-internal.prt-kaname.svc.cluster.local`, их короткие DNS и URI `spiffe://kaname.local/ns/prt-kaname/sa/kaname`. Лист внутреннего REST-клиента имеет отдельный ключ, назначение client authentication и URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname`.
 
@@ -30,7 +50,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.8.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.9.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --timeout=12m \
   -f "$private_kaname_values" \
@@ -42,6 +62,17 @@ helm install kaname "$artifact_directory/kaname-installation-0.1.8.tgz" \
 Храните приватные значения и полный Helm-рендер в каталоге с ограниченным доступом. Helm передаёт материал приложению через Secrets. Kaname получает пароль `kaname_runtime`. Мигратор и стадии публикации получают DSN владельца схемы. Стадии установки writer seats получают также `executor`, выделенный DSN логина `kaname_role_writer`.
 
 ## Первое федеративное удостоверение
+
+При установке на чистый Kind установите релиз `iori-kind-identity`
+в `prt-kaname` с закреплённым образом `iori-adapter`. Используйте
+`kind-kaname.yaml` при установке Kaname. Чарт прочитает
+открытый ключ издателя ServiceAccount и описание клиента из неизменяемого
+ConfigMap этого релиза. SHA-256 точных байтов проверяют и чарт, и процесс
+первой публикации в Pod Kaname. Установщик сверяет имя контроллера, аккаунт,
+субъект, аудиторию и срок. Укажите также манифест контроллера в поставке IAM.
+Файловые параметры федерации при таком выборе должны оставаться пустыми.
+
+### Явное описание клиента для другой площадки
 
 Для этого профиля соберите чарт и образ из одной ревизии Kaname с командой
 `stage-module-seed --initial-federation-file`. Передайте утверждённый JSON и
@@ -124,7 +155,7 @@ Sidecar `migrate` запускает `kaname-migrator up` при каждом с
 
 После миграции конечные init-контейнеры проверяют оба логина, закрепляют в ConfigMap `kaname-publication-receipt` идентичность PostgreSQL и отпечаток поставки, подготавливают исходный каталог и применяют объявленные системные роли командой `apply-module-roles --gen1` владельца миграций. Транзакция Gen1 выбирает схему `kaname` локально, поэтому DSN владельца миграций подходит для этого шага. Затем штатная команда `kaname-migrator authority-bundle bootstrap-publication` публикует первую редакцию. Следующие стадии устанавливают writer seats и подготавливают module seed. Контейнер `publish-receipt` сверяет `revision`, `digest` и `CatalogID` из `bootstrap-publication` и `verify-full --publication` с первой строкой журнала PostgreSQL. В запечатанной квитанции сохраняются эти три поля, `deliveryFingerprint`, `systemIdentifier` и `databaseOID`.
 
-Deployment, шаблон Pod и квитанция несут профиль `initial-full-pod-v1` и отпечаток `kaname.cloud/publication-delivery-fingerprint`. Запись привязки и запечатывание используют прочитанные `resourceVersion` и UID. После потери ответа повторное чтение подтверждает только тот же объект с ожидаемыми данными. При перезапуске незавершённая установка продолжает работу с той же базой и тем же отпечатком. Уже запечатанная квитанция переводит init-контейнеры в режим чтения. Они проверяют первую строку журнала и текущую активную редакцию. Kubernetes-токен смонтирован в `claim-receipt` и `publish-receipt`. Его роль даёт `get` и `update` только для этой квитанции.
+Deployment, шаблон Pod и квитанция несут профиль `initial-full-pod-v1` и отпечаток `kaname.cloud/publication-delivery-fingerprint`. Запись привязки и запечатывание используют прочитанные `resourceVersion` и UID. После потери ответа повторное чтение подтверждает только тот же объект с ожидаемыми данными. При перезапуске незавершённая установка продолжает работу с той же базой и тем же отпечатком. Уже запечатанная квитанция переводит init-контейнеры в режим чтения. Они проверяют первую строку журнала и текущую активную редакцию. Токен Kubernetes API смонтирован в `claim-receipt` и `publish-receipt`. Его роль даёт `get` и `update` только для этой квитанции.
 
 `helm install --wait=watcher` ждёт готовности Deployment с одной репликой. Для внешней проверки сопоставьте запечатанную квитанцию с `kaname-migrator authority-bundle verify-full --publication` из закреплённого образа и проверьте init-статусы готового Pod текущего ReplicaSet. Iori читает квитанцию и готовность Deployment перед включением admission.
 

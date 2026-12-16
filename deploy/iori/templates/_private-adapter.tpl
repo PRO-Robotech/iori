@@ -486,6 +486,13 @@ spec:
   {{- $volumes = append $volumes (dict "name" "openbao-readback" "configMap" $readback) -}}
   {{- $mounts = append $mounts (dict "name" "openbao-readback" "mountPath" "/run/iori/openbao-readback" "readOnly" true) -}}
 {{- end -}}
+{{- $openBaoAgent := $vaultRoute.openBaoAgent -}}
+{{- if $openBaoAgent -}}
+  {{- $mounts = append $mounts $openBaoAgent.mount -}}
+  {{- $volumes = concat $volumes $openBaoAgent.volumes }}
+---
+{{ $openBaoAgent.configMap | toYaml }}
+{{- end -}}
 {{- $config := dict "version" 1 "listeners" $listeners | toJson -}}
 {{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) -}}
 {{- $volumes = append $volumes (dict "name" "proxy-config" "configMap" (dict "name" $configName)) -}}
@@ -633,6 +640,9 @@ spec:
       {{- end }}
       {{- if $wal }}
       initContainers:
+        {{- if $openBaoAgent }}
+        {{- list $openBaoAgent.container | toYaml | nindent 8 }}
+        {{- end }}
         {{- include "iori.walGenesisContainer" $wal | nindent 8 }}
         {{- if include "iori.singleReleaseKindDatabase" . }}
         {{- include "iori.databaseClientsContainer" (dict "root" . "open" true) | nindent 8 }}

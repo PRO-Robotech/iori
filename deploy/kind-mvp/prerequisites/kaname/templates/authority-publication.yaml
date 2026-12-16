@@ -7,19 +7,35 @@
 {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .Values.database.image) -}}
 {{- fail "Initial publication requires the PostgreSQL client image by digest" -}}
 {{- end -}}
-{{- $keySHA256 := required "authnMaterial.bootstrapPublicKeySHA256 is required" .Values.authnMaterial.bootstrapPublicKeySHA256 -}}
-{{- if not (regexMatch "^[0-9a-f]{64}$" $keySHA256) -}}
-{{- fail "authnMaterial.bootstrapPublicKeySHA256 requires the SHA-256 of the bootstrap public PEM" -}}
+{{- $kindIdentity := .Values.publication.kindIdentity -}}
+{{- $keySHA256 := "" -}}
+{{- $adapterImage := .Values.publication.adapterImage -}}
+{{- if $kindIdentity -}}
+  {{- if not (and (kindIs "string" $adapterImage) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $adapterImage)) -}}
+    {{- fail "publication.adapterImage must be pinned by sha256 digest for Kind Kaname" -}}
+  {{- end -}}
+  {{- $public := include "kaname-installation.publicConfigMap" (list "prt-kaname" "bao-certificates-public" "bao-certificates") | fromJson -}}
+  {{- $keySHA256 = get $public "bootstrap-public.sha256" -}}
+  {{- if not (and (eq (len $public) 1) (regexMatch "^[0-9a-f]{64}$" $keySHA256)) -}}
+    {{- fail "ConfigMap prt-kaname/bao-certificates-public requires only the SHA-256 of the bootstrap public PEM" -}}
+  {{- end -}}
+{{- else -}}
+  {{- $keySHA256 = required "authnMaterial.bootstrapPublicKeySHA256 is required" .Values.authnMaterial.bootstrapPublicKeySHA256 -}}
+  {{- if not (regexMatch "^[0-9a-f]{64}$" $keySHA256) -}}
+    {{- fail "authnMaterial.bootstrapPublicKeySHA256 requires the SHA-256 of the bootstrap public PEM" -}}
+  {{- end -}}
 {{- end -}}
 {{- $publisherImage := "docker.io/library/python:3.13-alpine@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d" -}}
 {{- $profile := "initial-full-pod-v1" -}}
 {{- $receipt := "kaname-publication-receipt" -}}
+{{- $serviceAccount := ternary "kaname" $receipt $kindIdentity -}}
 {{- $ownerFiles := dict -}}
 {{- range $name := list "prepare-database.sh" "writer-seats.sql" "authority-runtime-role.sql" "migration-version" "publish.sh" "publish-receipt.py" -}}
   {{- $_ := set $ownerFiles $name (required (printf "publication asset files/%s is missing" $name) ($.Files.Get (printf "files/%s" $name))) -}}
 {{- end -}}
-{{- $initialFederation := .Values.publication.initialFederation -}}
-{{- $initialFederationSHA256 := .Values.publication.initialFederationSHA256 -}}
+{{- $federation := include "kaname-installation.federation" . | fromJson -}}
+{{- $initialFederation := $federation.document -}}
+{{- $initialFederationSHA256 := $federation.sha256 -}}
 {{- if not (kindIs "string" $initialFederation) -}}
   {{- fail "publication.initialFederation must be one JSON file supplied as a string" -}}
 {{- end -}}
@@ -37,8 +53,12 @@
 {{- else if $initialFederationSHA256 -}}
   {{- fail "publication.initialFederationSHA256 requires publication.initialFederation" -}}
 {{- end -}}
-{{- $fingerprint := printf "sha256:%s" (dict "profile" $profile "kanameImage" .Values.kaname.image "databaseImage" .Values.database.image
-    "publisherImage" $publisherImage "bootstrapKeySHA256" $keySHA256 "manifests" .Values.publication.manifests "ownerFiles" $ownerFiles | mustToJson | sha256sum) -}}
+{{- $delivery := dict "profile" $profile "kanameImage" .Values.kaname.image "databaseImage" .Values.database.image
+    "publisherImage" $publisherImage "bootstrapKeySHA256" $keySHA256 "manifests" .Values.publication.manifests "ownerFiles" $ownerFiles -}}
+{{- if $kindIdentity -}}
+  {{- $_ := set $delivery "adapterImage" $adapterImage -}}
+{{- end -}}
+{{- $fingerprint := printf "sha256:%s" ($delivery | mustToJson | sha256sum) -}}
 {{- $annotations := dict "kaname.cloud/publication-profile" $profile "kaname.cloud/publication-delivery-fingerprint" $fingerprint
     "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace -}}
 apiVersion: v1
@@ -64,7 +84,7 @@ metadata:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
-  name: {{ $receipt }}
+  name: {{ $serviceAccount }}
   namespace: {{ .Release.Namespace }}
 automountServiceAccountToken: false
 ---
@@ -86,10 +106,10 @@ metadata:
   namespace: {{ .Release.Namespace }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $receipt }}}
 subjects:
-  - {kind: ServiceAccount, name: {{ $receipt }}, namespace: {{ .Release.Namespace }}}
+  - {kind: ServiceAccount, name: {{ $serviceAccount }}, namespace: {{ .Release.Namespace }}}
 ---
-{{- $installation := dict "root" . "annotations" $annotations "receipt" $receipt
-    "keySHA256" $keySHA256 "publisherImage" $publisherImage -}}
+{{- $installation := dict "root" . "annotations" $annotations "serviceAccount" $serviceAccount
+    "keySHA256" $keySHA256 "publisherImage" $publisherImage "adapterImage" $adapterImage "kindIdentity" $kindIdentity -}}
 {{- $subchart := .Subcharts.kaname -}}
 {{- $template := dict "BasePath" (printf "%s/charts/kaname/templates" (trimSuffix "/templates" .Template.BasePath)) -}}
 {{ include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | nindent 0 }}

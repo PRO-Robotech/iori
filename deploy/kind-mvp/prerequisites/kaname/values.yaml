@@ -24,6 +24,9 @@ authnMaterial:
   secondFactorEncryptionKey: ""
 
 publication:
+  # Set by ../kind-kaname.yaml, alongside the issued material references.
+  kindIdentity: false
+  adapterImage: ""
   manifests: {}
   initialFederation: ""
   initialFederationSHA256: ""
@@ -98,6 +101,12 @@ kaname:
   secrets:
     KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM:
       secretKey: bootstrap-signer.pem
+      secretName: kaname-authn
+    KANAME_JWKS_ENC_KEY:
+      secretKey: jwks-encryption-key-hex
+      secretName: kaname-authn
+    KANAME_SECOND_FACTOR_ENC_KEY:
+      secretKey: second-factor-encryption-key-hex
       secretName: kaname-authn
     KANAME_ROLE_WRITER_PASSWORD:
       secretKey: password

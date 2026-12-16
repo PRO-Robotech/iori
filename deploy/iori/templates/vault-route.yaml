@@ -2,6 +2,9 @@
 {{- if and (hasKey $route "enabled") (not (kindIs "bool" $route.enabled)) -}}
 {{- fail "vaultRoute.enabled must be a boolean" -}}
 {{- end -}}
+{{- if or (hasKey $route "bodyKeyBase64") (hasKey $route "generateBodyKey") -}}
+{{- fail "remove vaultRoute.bodyKeyBase64 and vaultRoute.generateBodyKey because OpenBao provisions and serves the Vault route key" -}}
+{{- end -}}
 {{- if and $route.enabled (not (include "iori.vaultRouteInProxy" .)) -}}
-{{- include "iori.privateAdapter" (include "iori.vaultRouteProfile" . | fromJson) -}}
+{{- fail "vaultRoute requires the main prt-iori/iori Kind release with the iori-proxy OpenBao reader" -}}
 {{- end }}

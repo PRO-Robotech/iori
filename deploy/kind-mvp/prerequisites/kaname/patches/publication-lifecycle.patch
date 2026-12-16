@@ -17,31 +17,74 @@
    replicas: {{ .Values.replicas }}
    selector:
      matchLabels:
-@@ -130,6 +136,7 @@
+@@ -129,7 +135,11 @@
+     metadata:
        labels:
          app: {{ .Values.name }}
++        {{- if .Installation.kindIdentity }}
++        iori.pro-robotech.io/bao-key-reader: kaname
++        {{- end }}
        annotations:
 +        {{- .Installation.annotations | toYaml | nindent 8 }}
          # ПРИВЯЗКА ПОДА К СОДЕРЖИМОМУ ОБРАЗА — НЕОБЯЗАТЕЛЬНАЯ, И ЕЁ НАЗЫВАЕТ ТОТ,
          # КТО СТАВИТ.
          #
-@@ -221,6 +228,7 @@
+@@ -221,6 +231,7 @@
        # ServiceAccount в каждый под. Величина — литерал, а не ручка значений:
        # включать нечего, и ручка была бы лишней поверхностью без потребителя.
        automountServiceAccountToken: false
-+      serviceAccountName: {{ .Installation.receipt }}
++      serviceAccountName: {{ .Installation.serviceAccount }}
        # Hardened pod security context (trivy AVD-KSV-0118): run as a
        # non-root user, drop the default ambient context.
        securityContext:
-@@ -232,6 +240,7 @@
+@@ -232,6 +243,10 @@
            type: RuntimeDefault
        {{- $tls := .Values.tls | default dict }}
        volumes:
 +        {{- include "kaname-installation.publicationVolumes" .Installation | nindent 8 }}
++        {{- if .Installation.kindIdentity }}
++        {{- include "kaname-installation.kindBaoVolumes" .Installation | nindent 8 }}
++        {{- end }}
          {{- if .Values.db.caSecretName }}
          {{- include "kaname-svc.databaseCAVolume" . | nindent 8 }}
          {{- end }}
-@@ -396,6 +405,7 @@
+@@ -249,8 +264,12 @@
+         # Секрет не объявлен — том не заводится, и посадка остаётся прежней:
+         # dev-цепочка чарта материала TLS не называет.
+         - name: tls-server
++          {{- if .Installation.kindIdentity }}
++          {{- include "kaname-installation.kindTLSVolumeSource" (dict "secretName" $tls.secretName "caKey" "kaname-server.ca.crt") | nindent 10 }}
++          {{- else }}
+           secret:
+             secretName: {{ $tls.secretName | quote }}
++          {{- end }}
+         {{- end }}
+         {{- if $tls.clientSecretName }}
+         # МАТЕРИАЛ КЛИЕНТСКОЙ ЛИЧНОСТИ — ОТДЕЛЬНЫЙ ЛИСТ, А НЕ ТОТ ЖЕ САМЫЙ.
+@@ -265,8 +284,12 @@
+         # Секрет не объявлен — тома нет, посадка прежняя: dev-цепочка чарта
+         # материала TLS не называет вовсе.
+         - name: tls-client
++          {{- if .Installation.kindIdentity }}
++          {{- include "kaname-installation.kindTLSVolumeSource" (dict "secretName" $tls.clientSecretName "caKey" "kaname-internal.ca.crt") | nindent 10 }}
++          {{- else }}
+           secret:
+             secretName: {{ $tls.clientSecretName | quote }}
++          {{- end }}
+         {{- end }}
+         {{- if $mmList }}
+         # МАНИФЕСТЫ МОДУЛЕЙ (kaname#964): один том из перечисленных ConfigMap,
+@@ -293,6 +316,9 @@
+ done < /proc/1/cmdline
+ exit 1` }}
+       initContainers:
++        {{- if .Installation.kindIdentity }}
++        {{- include "kaname-installation.kindBaoInitContainers" .Installation | nindent 8 }}
++        {{- end }}
+         # A new migration container must succeed before it can announce startup.
+         # PID 1 changes to the completion command only after the migrator exits 0.
+         - name: migrate
+@@ -396,11 +422,17 @@
                    name: {{ .Values.db.migrationDSNSecretName | quote }}
                    key: {{ .Values.db.migrationDSNSecretKey | quote }}
          {{- end }}
@@ -49,7 +92,31 @@
        containers:
          - name: {{ .Values.name }}
            image: "{{ .Values.image }}"
-@@ -587,3 +597,4 @@
+           imagePullPolicy: {{ .Values.imagePullPolicy }}
++          {{- if .Installation.kindIdentity }}
++          command: [/var/run/iori/hook/iori-adapter]
++          args: [kaname-serve, serve]
++          {{- else }}
+           command: ["/usr/local/bin/kaname", "serve"]
++          {{- end }}
+           # ПРЕДЕЛЫ РЕСУРСОВ КОНТЕЙНЕРА СЛУЖБЫ — ОБЪЯВЛЯЕТ ПРОФИЛЬ, И ЭТО
+           # УСЛОВИЕ СТАРТА, А НЕ ЭКСПЛУАТАЦИОННОЕ УКРАШЕНИЕ.
+           #
+@@ -474,6 +506,13 @@
+               containerPort: {{ include "kaname-svc.surfacePort" .Values.apiServer.loginLaneEndpoint }}
+             {{- end }}
+           volumeMounts:
++            {{- if .Installation.kindIdentity }}
++            - {name: bao-keys, mountPath: /var/run/kaname/bao-keys, readOnly: true}
++            - {name: iori-hook, mountPath: /var/run/iori/hook, readOnly: true}
++            - name: tls-login-edge-ca
++              mountPath: /etc/kaname/tls/login-edge
++              readOnly: true
++            {{- end }}
+             - name: config
+               mountPath: /etc/kaname
+               readOnly: true
+@@ -587,3 +626,4 @@
                scheme: {{ $diagScheme }}
              initialDelaySeconds: 10
              periodSeconds: 30

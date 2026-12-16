@@ -35,7 +35,7 @@
   {{- end -}}
 {{- end -}}
 {{- if hasKey $cfg "postgres" -}}
-  {{- fail "omit cliLogin.postgres from config.json because Helm provisions a dedicated session key" -}}
+  {{- fail "omit cliLogin.postgres from config.json because the OpenBao reader provides the durable session key" -}}
 {{- end -}}
 {{- $modes := list "primary" "vault" -}}
 {{- if ne (hasKey $cfg "registration") (hasKey $option "registration") -}}
@@ -143,6 +143,7 @@ data:
   {{ $file | quote }}: {{ $value | b64enc | quote }}
   {{- end }}
 {{- end }}
+{{- if eq .serviceAccount "iori-api-oauth-enrollment" }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -150,6 +151,7 @@ metadata:
   name: iori-api-oauth-enrollment
   namespace: {{ $namespace | quote }}
 automountServiceAccountToken: false
+{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -169,6 +171,6 @@ metadata:
   namespace: {{ $namespace | quote }}
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-api-oauth-enrollment}
 subjects:
-  - {kind: ServiceAccount, name: iori-api-oauth-enrollment, namespace: {{ $namespace | quote }}}
+  - {kind: ServiceAccount, name: {{ .serviceAccount | quote }}, namespace: {{ $namespace | quote }}}
 {{ printf "\n---\n" -}}
 {{- end -}}

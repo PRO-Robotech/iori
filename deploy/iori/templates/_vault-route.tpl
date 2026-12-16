@@ -1,22 +1,3 @@
-{{- define "iori.generatedVaultBodyKey" -}}
-{{- $route := .Values.vaultRoute | default dict -}}
-{{- if and (hasKey $route "generateBodyKey") (not (kindIs "bool" $route.generateBodyKey)) -}}
-  {{- fail "vaultRoute.generateBodyKey must be a boolean" -}}
-{{- end -}}
-{{- if $route.generateBodyKey -}}
-  {{- if not (and .Release.IsInstall .Values.api.enabled $route.enabled (get .Values.api.materialFiles "config.json")) -}}
-    {{- fail "vaultRoute.generateBodyKey requires a fresh Iori API and Vault route install with Helm API materials" -}}
-  {{- end -}}
-  {{- if $route.bodyKeyBase64 -}}
-    {{- fail "vaultRoute.generateBodyKey owns bodyKeyBase64" -}}
-  {{- end -}}
-  {{- if eq .Values.api.materialSecret "iori-vault-request-key" -}}
-    {{- fail "Vault request key and API material must use different Secrets" -}}
-  {{- end -}}
-true
-{{- end -}}
-{{- end -}}
-
 {{- define "iori.vaultRouteInProxy" -}}
 {{- if and (.Values.vaultRoute | default dict).enabled (include "iori.singleReleaseKindDatabase" .) -}}
 true
@@ -35,7 +16,6 @@ true
 
 {{- define "iori.vaultRouteProfile" -}}
 {{- $route := .Values.vaultRoute -}}
-{{- $consolidated := include "iori.vaultRouteInProxy" . -}}
 {{- $name := "iori-vault-route" -}}
 {{- $namespace := .Release.Namespace -}}
 {{- range .Values.components -}}
@@ -57,10 +37,9 @@ true
 {{- $intake := dict "name" "iori-vault-route-ledger-init" "key" "attempts.sql" -}}
 {{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
 {{- $connection := lookup "v1" "Secret" $namespace "iori-vault-route-connection" -}}
-{{- $ca := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" -}}
 {{- if not (and (has $intake $dbRefs) $connection $connection.immutable (get ($connection.data | default dict) "dsn")
-                (not $connection.metadata.deletionTimestamp) $ca (not $ca.metadata.deletionTimestamp)) -}}
-{{- fail "vaultRoute requires the CNPG attempt ledger, its dedicated immutable DSN, and the OpenBao CA" -}}
+                (not $connection.metadata.deletionTimestamp)) -}}
+{{- fail "vaultRoute requires the CNPG attempt ledger and its dedicated immutable DSN" -}}
 {{- end -}}
 {{- $configText := required "vaultRoute.configurationJSON is required" $route.configurationJSON -}}
 {{- $config := mustFromJson $configText -}}
@@ -113,39 +92,24 @@ true
     {{- fail "vaultRoute.materialFiles requires tls.crt, tls.key and client-ca.crt" -}}
   {{- end -}}
 {{- end -}}
-{{- $generatedBodyKey := include "iori.generatedVaultBodyKey" . -}}
-{{- $binaryFiles := dict -}}
-{{- if $generatedBodyKey -}}
-  {{- if or (hasKey $config.proof "bodyKeyId") (hasKey $config.proof "bodyKeyFile") -}}
-    {{- fail "vaultRoute.generateBodyKey owns the route proof bodyKeyId and bodyKeyFile" -}}
-  {{- end -}}
-  {{- $_ := set $config.proof "bodyKeyId" "v1" -}}
-{{- else -}}
-{{- $bodyKey := required "vaultRoute.bodyKeyBase64 is required" $route.bodyKeyBase64 -}}
-{{- if not (and (regexMatch `^[A-Za-z0-9+/]{43}=$` $bodyKey) (eq (len (b64dec $bodyKey)) 32) (eq (b64enc (b64dec $bodyKey)) $bodyKey)) -}}
-{{- fail "vaultRoute.bodyKeyBase64 must encode exactly 32 bytes" -}}
+{{- if or (hasKey $config.proof "bodyKeyId") (hasKey $config.proof "bodyKeyFile") -}}
+  {{- fail "the OpenBao Vault route key owns proof.bodyKeyId and proof.bodyKeyFile" -}}
 {{- end -}}
-  {{- $_ := set $binaryFiles "body.key" $bodyKey -}}
-{{- end -}}
-{{- $_ := set $files "openbao-ca.crt" (required "openbao-ca lacks ca.crt" (get ($ca.data | default dict) "ca.crt")) -}}
+{{- $agent := include "iori.openBaoAgent" (dict "root" . "role" "iori-proxy-reader" "keys" (dict "vault-route-body/v1" "body.key")) | fromJson -}}
+{{- $_ := set $config.proof "bodyKeyId" "v1" -}}
+{{- $_ := set $config.proof "bodyKeyFile" (printf "%s/body.key" $agent.mount.mountPath) -}}
 {{- $_ := set $config "listen" (dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount)
                 "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
 {{- $_ := set $config "database" (dict "dsnFile" (printf "%s/route.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- $_ := set $config.vault "caFile" (printf "%s/openbao-ca.crt" $mount) -}}
-{{- $_ := set $config.proof "bodyKeyFile" (printf "%s/body.key" $mount) -}}
 {{- $sources := list (dict "secret" (dict "name" "iori-vault-route-connection" "items" (list (dict "key" "dsn" "path" "route.dsn"))))
-    (dict "secret" (dict "name" (printf "%s-ca" .Values.postgresql.name) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
-{{- if $generatedBodyKey -}}
-  {{- $sources = append $sources (dict "secret" (dict "name" "iori-vault-request-key" "items" (list (dict "key" "body.key" "path" "body.key")))) -}}
-{{- end -}}
+    (dict "secret" (dict "name" (printf "%s-ca" .Values.postgresql.name) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt"))))
+    (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
 {{- if $cliLogin -}}
   {{- range $mode := list "primary" "vault" -}}
     {{- $profile := get $cliLogin $mode -}}
-    {{- $projection := dict "name" $profile.secretName "items" (list (dict "key" "client-id" "path" (printf "%s-client-id" $mode))) -}}
-    {{- if $consolidated -}}
-      {{- /* WAL genesis and the database fence release the API before it publishes these client IDs. */ -}}
-      {{- $_ := set $projection "optional" true -}}
-    {{- end -}}
+    {{- /* WAL genesis and the database fence release the API before it publishes these client IDs. */ -}}
+    {{- $projection := dict "name" $profile.secretName "optional" true "items" (list (dict "key" "client-id" "path" (printf "%s-client-id" $mode))) -}}
     {{- $sources = append $sources (dict "secret" $projection) -}}
   {{- end -}}
 {{- end -}}
@@ -169,5 +133,5 @@ true
 {{- end -}}
 {{- dict "name" $name "namespace" $namespace "mode" "openbao-user" "mount" $mount
   "image" $image "revision" $revision "imagePullSecrets" $route.imagePullSecrets "config" $config "files" $files
-  "binaryFiles" $binaryFiles "projectedSources" $sources "egress" $egress | toJson -}}
+  "openBaoAgent" $agent "projectedSources" $sources "egress" $egress | toJson -}}
 {{- end -}}

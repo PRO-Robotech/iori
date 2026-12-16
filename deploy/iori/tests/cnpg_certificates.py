@@ -53,13 +53,12 @@ class CNPGCertificates(fixture.ProxyRenderTests):
         values["walOwner"]["allowedCallers"]["assignmentController"] = {
             "uri": "spiffe://fixture.test/ns/prt-iori/sa/iori-controller-wal", "spkiSha256": "f1" * 32,
         }
-        values["vaultRoute"].pop("bodyKeyBase64")
         docs = self.render(values, release="iori", base_values=fixture.KIND)
         checked = {}
         for (kind, name), obj in docs.items():
             if kind in {"Role", "ClusterRole"}:
                 for rule in obj.get("rules", []):
-                    if (set(rule["apiGroups"]) & {"", "*"} and set(rule["resources"]) & {"secrets", "*"}
+                    if (set(rule.get("apiGroups", [])) & {"", "*"} and set(rule.get("resources", [])) & {"secrets", "*"}
                             and set(rule["verbs"]) & {"get", "list", "watch", "*"}):
                         names = set(rule.get("resourceNames", []))
                         self.assertTrue(names and not names.intersection(PUBLIC_KEYS),

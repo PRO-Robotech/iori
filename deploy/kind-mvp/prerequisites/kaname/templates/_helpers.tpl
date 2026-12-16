@@ -49,7 +49,7 @@
     {{- if eq $step.phase "complete" }}
     - name: BOOTSTRAP_PUBLIC_KEY_SHA256
       value: {{ $keySHA256 | quote }}
-    {{- with $root.Values.publication.initialFederationSHA256 }}
+    {{- with (include "kaname-installation.federation" $root | fromJson).sha256 }}
     - name: INITIAL_FEDERATION_SHA256
       value: {{ . | quote }}
     {{- end }}
@@ -148,4 +148,50 @@
       - configMap:
           name: kube-root-ca.crt
           items: [{key: ca.crt, path: ca.crt}]
+{{- end -}}
+
+{{/* The publisher and the immutable owner bundle must consume one document.
+     A Kind identity is always fetched through a namespaced, read-only lookup. */}}
+{{- define "kaname-installation.federation" -}}
+{{- $p := .Values.publication -}}
+{{- if not (kindIs "bool" $p.kindIdentity) -}}
+  {{- fail "publication.kindIdentity must be a boolean" -}}
+{{- end -}}
+{{- $doc := $p.initialFederation -}}
+{{- $digest := $p.initialFederationSHA256 -}}
+{{- if $p.kindIdentity -}}
+  {{- if or $doc $digest -}}
+    {{- fail "publication.kindIdentity cannot be combined with a supplied federation or digest" -}}
+  {{- end -}}
+  {{- $record := lookup "v1" "ConfigMap" "prt-kaname" "iori-kind-identity" | default dict -}}
+  {{- $data := $record.data | default dict -}}
+  {{- if not (and $record.immutable (empty $record.binaryData) (eq (len $data) 3)
+             (dig "metadata" "uid" "" $record) (not (dig "metadata" "deletionTimestamp" "" $record))
+             (eq (dig "metadata" "labels" "app.kubernetes.io/managed-by" "" $record) "Helm")
+             (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $record) "iori-kind-identity")
+             (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $record) "prt-kaname")
+             (regexMatch `^[A-Za-z0-9_-]{43}$` (get $data "signer.kid"))) -}}
+    {{- fail "install iori-kind-identity in prt-kaname before the initial Kaname publication" -}}
+  {{- end -}}
+  {{- $doc = get $data "initial-federation.json" -}}
+  {{- $digest = get $data "initial-federation.sha256" -}}
+  {{- if or (empty $doc) (gt (len $doc) 16384) (ne ($doc | sha256sum) $digest) -}}
+    {{- fail "Kind federation digest does not match the installation record" -}}
+  {{- end -}}
+  {{- $fed := mustFromJson $doc -}}
+  {{- $now := now | unixEpoch | int64 -}}
+  {{- if not (and (kindIs "map" $fed) (eq (len $fed) 10)
+                  (eq $fed.issuer "https://kubernetes.default.svc.cluster.local")
+                  (eq $fed.keyAlgorithm "RS256")
+                  (regexMatch `^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PUBLIC KEY-----\n?$` ($fed.publicKeyPem | default ""))
+                  (eq $fed.module "iori-controller-installation") (eq $fed.accountId "acc1a18042d81fb438d6")
+                  (eq $fed.serviceAccountName "kacho-iori-controller")
+                  (eq $fed.subject "system:serviceaccount:prt-iori:iori-controller")
+                  (eq $fed.audience "https://iori-api-private.prt-iori.svc.cluster.local:9443")
+                  (regexMatch `^soc[0-9a-hjkmnp-tv-z]{17}$` ($fed.clientId | default ""))
+                  (gt (int64 $fed.expiresAt) $now) (le (int64 $fed.expiresAt) (add $now 172800))) -}}
+    {{- fail "Kind federation must bind the current issuer, controller, private API and allowed lifetime" -}}
+  {{- end -}}
+{{- end -}}
+{{- dict "document" $doc "sha256" $digest | mustToJson -}}
 {{- end -}}

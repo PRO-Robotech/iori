@@ -1,3 +1,121 @@
+{{- define "kaname-installation.kindCertificate" -}}
+{{- $name := printf "tls-%s" .role -}}
+{{- $issuer := printf "bao-%s" .role -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name | default dict -}}
+{{- $meta := $certificate.metadata | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $issuerRef := $spec.issuerRef | default dict -}}
+{{- if not (and (eq (get $meta "name") $name) (eq (get $meta "namespace") "prt-kaname")
+             $meta.uid $meta.generation (not $meta.deletionTimestamp)
+             (eq (get $spec "secretName") $name) (not $spec.isCA)
+             (eq (get $issuerRef "name") $issuer) (eq (get $issuerRef "kind") "Issuer")
+             (eq (get $issuerRef "group") "cert-manager.io")
+             (has .usage ($spec.usages | default list))) -}}
+  {{- fail (printf "Kind Kaname requires Certificate prt-kaname/%s for the expected Secret and Issuer" $name) -}}
+{{- end -}}
+{{- range $dns := .dns -}}
+  {{- if not (has $dns ($spec.dnsNames | default list)) -}}
+    {{- fail (printf "Kind Kaname Certificate prt-kaname/%s is missing a service DNS name" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .uri (not (deepEqual ($spec.uris | default list) (list .uri))) -}}
+  {{- fail (printf "Kind Kaname Certificate prt-kaname/%s has the wrong SPIFFE identity" $name) -}}
+{{- end -}}
+{{- if and .persistent (ne (dig "privateKey" "rotationPolicy" "" $spec) "Never") -}}
+  {{- fail (printf "Kind Kaname Certificate prt-kaname/%s requires a persistent key" $name) -}}
+{{- end -}}
+{{- $status := $certificate.status | default dict -}}
+{{- $ready := false -}}
+{{- range $status.conditions | default list -}}
+  {{- if and (eq .type "Ready") (eq .status "True") (eq (int64 .observedGeneration) (int64 $meta.generation)) -}}
+    {{- $ready = true -}}
+  {{- end -}}
+{{- end -}}
+{{- $format := "2006-01-02T15:04:05Z07:00" -}}
+{{- $now := now | unixEpoch | int64 -}}
+{{- $notBefore := toDate $format ($status.notBefore | default "") | unixEpoch | int64 -}}
+{{- $notAfter := toDate $format ($status.notAfter | default "") | unixEpoch | int64 -}}
+{{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
+  {{- fail (printf "Kind Kaname Certificate prt-kaname/%s must be Ready at its current generation with a valid lifetime" $name) -}}
+{{- end -}}
+{{- end -}}
+
+{{- if .Values.publication.kindIdentity -}}
+  {{- range $profile := .Values.tls -}}
+    {{- range $value := $profile -}}
+      {{- if $value -}}
+        {{- fail "Kind Kaname TLS comes from bao-certificates; leave tls PEM values empty" -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+  {{- range $value := .Values.authnMaterial -}}
+    {{- if $value -}}
+      {{- fail "Kind Kaname authn material comes from OpenBao and bao-certificates; leave authnMaterial empty" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $kaname := .Values.kaname -}}
+  {{- if not (and (eq $kaname.tls.secretName "tls-kaname-server")
+                  (eq $kaname.tls.clientSecretName "tls-kaname-client")
+                  (eq $kaname.tls.mountPath "/etc/kaname/tls")
+                  (deepEqual $kaname.authn.clientIssuers (list "internal=/etc/kaname/tls/client/ca.crt" "login-edge=/etc/kaname/tls/login-edge/ca.crt"))) -}}
+    {{- fail "Kind Kaname requires the cert-manager TLS and separate client trust settings from kind-kaname.yaml" -}}
+  {{- end -}}
+  {{- if not (deepEqual (get $kaname.secrets "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM") (dict "secretName" "tls-kaname-bootstrap-signer" "secretKey" "tls.key")) -}}
+    {{- fail "Kind Kaname requires tls-kaname-bootstrap-signer/tls.key for the bootstrap signer" -}}
+  {{- end -}}
+  {{- if hasKey $kaname.env "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM" -}}
+    {{- fail "Kind Kaname requires the bootstrap signer Secret reference" -}}
+  {{- end -}}
+  {{- range $env := list "KANAME_JWKS_ENC_KEY" "KANAME_SECOND_FACTOR_ENC_KEY"
+       "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_ENV"
+       "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_ENV"
+       "KANAME_AUTHN__BOOTSTRAP_MINT__SIGNING_KEY_ENV" -}}
+    {{- if or (hasKey $kaname.env $env) (hasKey $kaname.secrets $env) -}}
+      {{- fail (printf "Kind Kaname supplies %s through its authentication material wiring" $env) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $internalPath := "/etc/kaname/tls/client/ca.crt" -}}
+  {{- range $env, $path := dict
+       "KANAME_PUBLIC_SERVER_MTLS_CLIENTCAFILES" $internalPath
+       "KANAME_INTERNAL_SERVER_MTLS_CLIENTCAFILES" $internalPath
+       "KANAME_INTERNALREST_SERVER_MTLS_CLIENTCAFILES" $internalPath
+       "KANAME_REGISTRYTOKEN_SERVER_MTLS_CLIENTCAFILES" $internalPath
+       "KANAME_JWKSPROXY_SERVER_MTLS_CLIENTCAFILES" $internalPath
+       "KANAME_LOGINLANE_SERVER_MTLS_CLIENTCAFILES" "/etc/kaname/tls/login-edge/ca.crt"
+       "KANAME_REST_UPSTREAM_MTLS_CAFILES" "/etc/kaname/tls/server/ca.crt" -}}
+    {{- if or (ne (get $kaname.env $env) $path) (hasKey $kaname.secrets $env) -}}
+      {{- fail (printf "Kind Kaname requires the dedicated CA path for %s" $env) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or (hasKey $kaname.env "KANAME_AUTHN__CLIENT_ISSUERS") (hasKey $kaname.secrets "KANAME_AUTHN__CLIENT_ISSUERS") -}}
+    {{- fail "Kind Kaname client issuers are configured only in kaname.authn.clientIssuers" -}}
+  {{- end -}}
+  {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-server"
+       "usage" "server auth" "dns" (list "kaname.prt-kaname.svc.cluster.local" "kaname-internal.prt-kaname.svc.cluster.local")
+       "uri" "spiffe://kaname.local/ns/prt-kaname/sa/kaname") -}}
+  {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-client"
+       "usage" "client auth" "uri" "spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname") -}}
+  {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-login-edge"
+       "usage" "client auth" "uri" "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway") -}}
+  {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-bootstrap-signer"
+       "usage" "digital signature" "persistent" true) -}}
+  {{- $trust := include "kaname-installation.publicConfigMap" (list "prt-kaname" "bao-certificates-trust" "bao-certificates") | fromJson -}}
+  {{- $anchors := list -}}
+  {{- range $name := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" -}}
+    {{- $pem := trim (get $trust $name) -}}
+    {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----
+?
+([A-Za-z0-9+/=]+
+?
+)+-----END CERTIFICATE-----$` $pem) -}}
+      {{- fail (printf "Kind Kaname requires one public PEM certificate in prt-kaname/bao-certificates-trust key %s" $name) -}}
+    {{- end -}}
+    {{- $anchors = append $anchors (regexReplaceAll `\s+` $pem "") -}}
+  {{- end -}}
+  {{- if ne (len (uniq $anchors)) (len $anchors) -}}
+    {{- fail "Kind Kaname requires separate server, internal and login trust anchors" -}}
+  {{- end -}}
+{{- else -}}
 {{- range $side := list "server" "client" }}
 {{- $profile := index $.Values.tls $side }}
 ---
@@ -25,3 +143,4 @@ data:
   bootstrap-signer.pem: {{ required "authnMaterial.bootstrapSigner is required" .Values.authnMaterial.bootstrapSigner | b64enc | quote }}
   jwks-encryption-key-hex: {{ required "authnMaterial.jwksEncryptionKey is required" .Values.authnMaterial.jwksEncryptionKey | b64enc | quote }}
   second-factor-encryption-key-hex: {{ required "authnMaterial.secondFactorEncryptionKey is required" .Values.authnMaterial.secondFactorEncryptionKey | b64enc | quote }}
+{{- end }}

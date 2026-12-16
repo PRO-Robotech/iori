@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Verify the native API OpenBao reader and its Pod access boundaries."""
+
+from copy import deepcopy
+import json
+import re
+import unittest
+
+import yaml
+
+import proxy as fixture
+from cold_install_values import CHART, KEY_MOUNT, OPENBAO_CA, OPENBAO_CA_PATH, install_openbao_ca, runtime_values
+
+
+class BaoAPI(fixture.ProxyRenderTests):
+    def test_startup_reads_only_the_enabled_keys_with_a_dedicated_jwt(self):
+        install_openbao_ca(self)
+        docs = self.render(runtime_values(), release="iori")
+        pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "iori-api")
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertFalse(docs["ServiceAccount", "iori-api"]["automountServiceAccountToken"])
+        self.assertFalse({"Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"} & {kind for kind, _ in docs})
+
+        agent, migration = pod["initContainers"]
+        self.assertEqual(agent["name"], "openbao-agent")
+        self.assertEqual(migration["name"], "iori-migrate")
+        self.assertEqual(migration["restartPolicy"], "Always")
+        self.assertNotIn("restartPolicy", agent)
+        self.assertEqual(agent["command"], ["/usr/bin/bao"])
+        self.assertEqual(agent["args"], ["agent", "-config=/etc/iori-openbao-agent/agent.hcl"])
+        self.assertNotIn("env", agent)
+        self.assertNotIn("envFrom", agent)
+        image = yaml.safe_load((CHART.parent / "kind-mvp/prerequisites/openbao.yaml").read_text())["server"]["image"]
+        self.assertEqual(agent["image"], f'{image["registry"]}/{image["repository"]}:{image["tag"]}')
+        self.assertEqual(agent["securityContext"], {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
+        })
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        self.assertEqual(pod["securityContext"]["runAsUser"], 65532)
+        self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
+
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["openbao-keys"]["emptyDir"], {"medium": "Memory", "sizeLimit": "1Mi"})
+        self.assertEqual(volumes["openbao-identity"]["projected"], {
+            "defaultMode": 0o440, "sources": [{"serviceAccountToken": {
+                "audience": "iori://kind/iori-reader", "expirationSeconds": 600, "path": "token",
+            }}],
+        })
+        self.assertEqual(agent["volumeMounts"], [
+            {"name": "openbao-agent", "mountPath": "/etc/iori-openbao-agent", "readOnly": True},
+            {"name": "openbao-identity", "mountPath": "/etc/iori-openbao-identity", "readOnly": True},
+            {"name": "openbao-keys", "mountPath": KEY_MOUNT},
+        ])
+        self.assertEqual(migration["volumeMounts"], [
+            {"name": "migration-material", "mountPath": "/var/run/iori/migrate", "readOnly": True},
+        ])
+        application, = pod["containers"]
+        self.assertEqual(application["volumeMounts"], [
+            {"name": "material", "mountPath": "/var/run/iori/api", "readOnly": True},
+            {"name": "openbao-keys", "mountPath": KEY_MOUNT, "readOnly": True},
+        ])
+        self.assertEqual(volumes["material"]["projected"]["sources"], [{"secret": {"name": "iori-api-material"}}])
+        self.assertNotIn(("Secret", "iori-kind-runtime"), docs)
+        self.assertNotIn(("Secret", "iori-vault-request-key"), docs)
+
+        config_map = docs["ConfigMap", volumes["openbao-agent"]["configMap"]["name"]]
+        self.assertTrue(config_map["immutable"])
+        self.assertEqual(set(config_map["data"]), {"agent.hcl", "ca.crt"})
+        self.assertEqual(config_map["data"]["ca.crt"], OPENBAO_CA)
+        hcl = config_map["data"]["agent.hcl"]
+        for setting in (
+            "exit_after_auth = true", 'address = "https://openbao.prt-openbao.svc.cluster.local:8200"',
+            'ca_cert = "/etc/iori-openbao-agent/ca.crt"', 'method "kubernetes"', 'mount_path = "auth/k8s-kind"',
+            'role = "iori-reader"', 'token_path = "/etc/iori-openbao-identity/token"', "exit_on_retry_failure = true",
+        ):
+            self.assertIn(setting, hcl)
+        self.assertNotRegex(hcl, r"\b(sink|listener|cache|api_proxy|tls_skip_verify)\b")
+        blocks = re.findall(r"^template \{\n(.*?)^\}", hcl, re.MULTILINE | re.DOTALL)
+        templates = {}
+        for block in blocks:
+            settings = dict(line.strip().split(" = ", 1) for line in block.splitlines())
+            key = json.loads(settings.pop("destination"))
+            contents = json.loads(settings.pop("contents"))
+            templates[key] = contents
+            self.assertEqual(settings, {
+                "create_dest_dirs": "false", "error_on_missing_key": "true", "perms": '"0400"', "backup": "false",
+            })
+            self.assertIn("base64Decode .Data.data.value", contents)
+            self.assertIn("(len $raw) 32", contents)
+            self.assertTrue(contents.endswith("{{ $raw }}{{ end }}"))
+            self.assertNotIn("\n", contents)
+        self.assertEqual(set(templates), {f"{KEY_MOUNT}/{name}-v1.key" for name in (
+            "preconditions", "cursors", "vault-digests",
+        )})
+        for name in ("preconditions", "cursors", "vault-digests"):
+            self.assertIn(f'with secret "platform-secrets/data/prt-iori/{name}/v1"',
+                          templates[f"{KEY_MOUNT}/{name}-v1.key"])
+
+    def test_requires_public_immutable_ca_owned_by_openbao_materials(self):
+        ownership_error = "must be immutable and owned by Helm release openbao-materials"
+        self.render(runtime_values(), release="iori", expected=ownership_error)
+
+        install_openbao_ca(self)
+        source = self.server.documents[OPENBAO_CA_PATH]
+        variants = (
+            ("mutable", lambda ca: ca.update(immutable=False), ownership_error),
+            ("other release", lambda ca: ca["metadata"]["annotations"].update(
+                {"meta.helm.sh/release-name": "foreign"}), ownership_error),
+            ("private data", lambda ca: ca["data"].update({"ca.key": "private-key"}), "must contain only public PEM ca.crt"),
+            ("malformed", lambda ca: ca["data"].update({"ca.crt": "invalid"}), "must contain only public PEM ca.crt"),
+        )
+        for name, mutate, expected in variants:
+            with self.subTest(name=name):
+                self.server.documents[OPENBAO_CA_PATH] = ca = deepcopy(source)
+                mutate(ca)
+                self.render(runtime_values(), release="iori", expected=expected)
+
+    def test_disabled_key_profiles_do_not_mount_agent_or_require_ca(self):
+        values = runtime_values()
+        values["api"]["generateRuntimeKeys"] = False
+        docs = self.render(values, release="iori")
+        self.assertNotIn(("ServiceAccount", "iori-api"), docs)
+        pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        self.assertNotIn("serviceAccountName", pod)
+        self.assertEqual([init["name"] for init in pod["initContainers"]], ["iori-migrate"])
+        self.assertFalse(any(vol["name"].startswith("openbao") for vol in pod["volumes"]))
+
+
+def load_tests(loader, _tests, _pattern):
+    return unittest.TestSuite(BaoAPI(name) for name in loader.getTestCaseNames(BaoAPI)
+                              if name in BaoAPI.__dict__)
+
+
+if __name__ == "__main__":
+    unittest.main()

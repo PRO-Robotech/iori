@@ -26,6 +26,12 @@ NAMESPACE = "prt-iori"
 IMAGE = "fixture.test/iori-adapter@sha256:" + "a" * 64
 REVISION = "a" * 40
 UID = "10000000-1234-4234-8234-000000000000"
+KIND_RUNTIME_SECRET = "iori-kind-runtime"
+OPENBAO_KEY_DIR = "/var/run/iori/openbao-keys"
+OPENBAO_CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
+OPENBAO_KEY_FILES = (
+    "preconditions-v1.key", "cursors-v1.key", "vault-digests-v1.key", "cli-session-v1.key", "vault-route-body.key",
+)
 
 
 def discovery(group, items):
@@ -189,6 +195,7 @@ class ProxyRenderTests(unittest.TestCase):
         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]
         spec = pod["spec"]
         self.assertFalse(spec["automountServiceAccountToken"])
+        self.assertNotIn("initContainers", spec)
         self.assertEqual(spec["imagePullSecrets"], [{"name": "adapter"}])
         container, = spec["containers"]
         self.assertEqual(container["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
@@ -582,6 +589,8 @@ class ProxyRenderTests(unittest.TestCase):
             }
 
         def cert(name):
+            if name == "openbao-ca":
+                name = b64encode(name.encode()).decode()
             return f"-----BEGIN CERTIFICATE-----\n{name}\n-----END CERTIFICATE-----\n"
 
         def add_source(kind, name, release, data):
@@ -672,9 +681,12 @@ class ProxyRenderTests(unittest.TestCase):
             "projection": {"owner": {"origin": "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443"}},
         }
         values["vaultRoute"] = {"enabled": True, "image": IMAGE, "sourceRevision": REVISION,
-            "configurationJSON": json.dumps(route_config), "bodyKeyBase64": b64encode(bytes(range(32))).decode(),
+            "configurationJSON": json.dumps(route_config),
             "materialFiles": {"tls.crt": cert("vault-route"), "tls.key": "fixture-route-key", "client-ca.crt": cert("route-ca")},
         }
+        values["api"]["materialFiles"] = {"config.json": json.dumps({"platform": {"vault": {
+            "authMode": "protected-oauth", "protected": {"kaname": {"audience": origin}},
+        }}})}
         return values
 
     def enable_cli_login_fixture(self, values):
@@ -1382,7 +1394,8 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertTrue(all(template["metadata"]["labels"][key] == value for key, value in selector.items()))
         self.assertEqual(service["type"], "ClusterIP")
         self.assertEqual(service["ports"], [{"name": "https", "port": 443, "targetPort": "vault-proof", "protocol": "TCP"}])
-        self.assertEqual([container["name"] for container in pod["initContainers"]], ["genesis", "open-database-clients"])
+        self.assertEqual([container["name"] for container in pod["initContainers"]],
+                         ["openbao-agent", "genesis", "open-database-clients"])
         container, = pod["containers"]
         self.assertIn({"name": "vault-proof", "containerPort": 12443, "protocol": "TCP"}, container["ports"])
         for init in pod["initContainers"]:
@@ -1488,7 +1501,6 @@ class ProxyRenderTests(unittest.TestCase):
             "uri": "spiffe://fixture.test/ns/prt-iori/sa/iori-controller-wal", "spkiSha256": "f1" * 32,
         }
         values["walOwner"]["allowedCallers"]["assignmentController"] = wal_caller
-        values["vaultRoute"].pop("bodyKeyBase64")
         docs = self.render(values, release="iori", base_values=KIND)
         controller_peer = {"podSelector": {"matchLabels": {
             "app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller",
@@ -1541,30 +1553,31 @@ class ProxyRenderTests(unittest.TestCase):
         })
         self.assertTrue(all(pod["metadata"]["labels"][key] == value for key, value in service["selector"].items()))
         proxy = pod["spec"]
-        self.assertEqual([item["name"] for item in proxy["initContainers"]], ["genesis", "open-database-clients"])
+        self.assertEqual([item["name"] for item in proxy["initContainers"]],
+                         ["openbao-agent", "genesis", "open-database-clients"])
         for init in proxy["initContainers"]:
             self.assertNotIn("openbao-user", [mount["name"] for mount in init["volumeMounts"]])
         container, = proxy["containers"]
         self.assertIn({"name": "vault-route", "containerPort": 13443, "protocol": "TCP"}, container["ports"])
         self.assertIn({"name": "openbao-user", "mountPath": "/var/run/iori/vault-route", "readOnly": True}, container["volumeMounts"])
         volume = next(volume for volume in proxy["volumes"] if volume["name"] == "openbao-user")
-        sources = [source["secret"] for source in volume["projected"]["sources"]]
-        self.assertFalse(any(source.get("optional", False) for source in sources[:3]))
-        self.assertEqual(sources[1:3], [
+        sources = volume["projected"]["sources"]
+        self.assertFalse(any(source["secret"].get("optional", False) for source in sources[:3]))
+        self.assertEqual([source["secret"] for source in sources[1:3]], [
             {"name": "iori-vault-route-connection", "items": [{"key": "dsn", "path": "route.dsn"}]},
             {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]},
         ])
-        self.assertEqual(sources[3], {"name": "iori-vault-request-key", "items": [{"key": "body.key", "path": "body.key"}]})
-        shared_key = docs["Secret", "iori-vault-request-key"]
-        self.assertTrue(shared_key["immutable"])
-        shared_bytes = b64decode(shared_key["data"]["body.key"])
-        self.assertEqual(len(shared_bytes), 32)
-        self.assertNotEqual(shared_bytes, bytes(32))
-        for source, mode in zip(sources[4:], ("primary", "vault"), strict=True):
+        agent_volume = next(v for v in proxy["volumes"] if v["name"] == "openbao-agent")
+        self.assertEqual(sources[3], {"configMap": {"name": agent_volume["configMap"]["name"],
+                                                   "items": [{"key": "ca.crt", "path": "openbao-ca.crt"}]}})
+        self.assertNotIn(("Secret", "iori-vault-request-key"), docs)
+        self.assertNotIn(("Secret", KIND_RUNTIME_SECRET), docs)
+        for projected, mode in zip(sources[4:], ("primary", "vault"), strict=True):
+            source = projected["secret"]
             self.assertEqual(source, {"name": f"fixture-{mode}-oauth", "optional": True,
                                       "items": [{"key": "client-id", "path": f"{mode}-client-id"}]})
             self.assertNotIn("data", docs["Secret", source["name"]])
-        material = docs["Secret", sources[0]["name"]]
+        material = docs["Secret", sources[0]["secret"]["name"]]
         self.assertTrue(material["immutable"])
         self.assertNotIn("body.key", material["data"])
         self.assertEqual(b64decode(material["data"]["tls.key"]), b"fixture-route-key")
@@ -1572,7 +1585,7 @@ class ProxyRenderTests(unittest.TestCase):
         config = json.loads(b64decode(material["data"]["config.json"]))
         self.assertEqual(config["listen"]["address"], ":13443")
         self.assertEqual(config["proof"]["bodyKeyId"], "v1")
-        self.assertEqual(config["proof"]["bodyKeyFile"], "/var/run/iori/vault-route/body.key")
+        self.assertEqual(config["proof"]["bodyKeyFile"], f"{OPENBAO_KEY_DIR}/body.key")
         self.assertEqual(config["proof"]["cliClientBindingFiles"], {
             "primaryClientIdFile": "/var/run/iori/vault-route/primary-client-id",
             "vaultClientIdFile": "/var/run/iori/vault-route/vault-client-id",
@@ -1583,23 +1596,115 @@ class ProxyRenderTests(unittest.TestCase):
         api_files = docs["Secret", "iori-api-material"]["data"]
         api_config = json.loads(b64decode(api_files["config.json"]))
         self.assertEqual(api_config["cliLogin"]["postgres"]["keys"], {
-            "active": "v1", "files": {"v1": "/var/run/iori/api/cli-session-v1.key"},
+            "active": "v1", "files": {"v1": f"{OPENBAO_KEY_DIR}/cli-session-v1.key"},
         })
-        for name in ("preconditions-v1.key", "cursors-v1.key", "vault-digests-v1.key", "cli-session-v1.key"):
-            self.assertEqual(len(b64decode(api_files[name])), 32)
         api = api_deployment["template"]["spec"]
+        self.assertEqual(api["serviceAccountName"], "iori-api")
+        self.assertFalse(api["automountServiceAccountToken"])
+        for binding in ("iori-postgres-clients-reader", "iori-api-oauth-enrollment"):
+            self.assertEqual(docs["RoleBinding", binding]["subjects"], [
+                {"kind": "ServiceAccount", "name": "iori-api", "namespace": NAMESPACE},
+            ])
         protected = api_config["platform"]["vault"]["protected"]
         self.assertEqual(protected["bodyKeyId"], "v1")
-        self.assertEqual(protected["bodyKeyFile"], "/var/run/iori/api/vault-route-body.key")
-        material_sources = next(v["projected"]["sources"] for v in api["volumes"] if v["name"] == "material")
-        self.assertIn({"secret": {"name": "iori-vault-request-key", "items": [
-            {"key": "body.key", "path": "vault-route-body.key"},
-        ]}}, material_sources)
-        self.assertNotIn("vault-route-body.key", api_files)
-        self.assertTrue(all(b64decode(data) != shared_bytes for data in api_files.values()))
+        self.assertEqual(protected["bodyKeyFile"], f"{OPENBAO_KEY_DIR}/vault-route-body.key")
+        api_agent = next(v["configMap"]["name"] for v in api["volumes"] if v["name"] == "openbao-agent")
+        api_hcl = docs["ConfigMap", api_agent]["data"]["agent.hcl"]
+        self.assertIn("platform-secrets/data/prt-iori/vault-route-body/v1", api_hcl)
+        for filename in OPENBAO_KEY_FILES:
+            self.assertIn(f'{OPENBAO_KEY_DIR}/{filename}"', api_hcl)
+        self.assertTrue(set(OPENBAO_KEY_FILES).isdisjoint(api_files))
+        self.assertNotIn(KIND_RUNTIME_SECRET, json.dumps(api["volumes"]))
+        enrollment = docs["Role", "iori-api-oauth-enrollment"]["rules"]
+        self.assertFalse(any(KIND_RUNTIME_SECRET in rule.get("resourceNames", []) for rule in enrollment))
         self.assertEqual([init["name"] for init in api["initContainers"]], [
-            "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
+            "openbao-agent", "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
         ])
+
+    def test_vault_proxy_agent_has_only_the_body_key_and_init_only_identity(self):
+        docs = self.render(self.install_vault_fixture(), release="iori")
+        spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        self.assertEqual(spec["serviceAccountName"], "iori-proxy")
+        self.assertFalse(spec["automountServiceAccountToken"])
+        agent, *other_inits = spec["initContainers"]
+        self.assertEqual(agent["name"], "openbao-agent")
+        self.assertEqual(agent["command"], ["/usr/bin/bao"])
+        self.assertEqual(agent["args"], ["agent", "-config=/etc/iori-openbao-agent/agent.hcl"])
+        openbao = yaml.safe_load((KIND.parent / "openbao.yaml").read_text())["server"]["image"]
+        self.assertEqual(agent["image"], f"{openbao['registry']}/{openbao['repository']}:{openbao['tag']}")
+        self.assertNotIn("env", agent)
+        self.assertNotIn("envFrom", agent)
+        agent_mounts = {mount["name"]: mount for mount in agent["volumeMounts"]}
+        self.assertEqual(agent_mounts, {
+            "openbao-agent": {"name": "openbao-agent", "mountPath": "/etc/iori-openbao-agent", "readOnly": True},
+            "openbao-identity": {"name": "openbao-identity", "mountPath": "/etc/iori-openbao-identity", "readOnly": True},
+            "openbao-keys": {"name": "openbao-keys", "mountPath": OPENBAO_KEY_DIR},
+        })
+        self.assertIn(dict(agent_mounts["openbao-keys"], readOnly=True), spec["containers"][0]["volumeMounts"])
+        self.assertTrue({"openbao-agent", "openbao-identity"}.isdisjoint(
+            mount["name"] for container in spec["containers"] for mount in container["volumeMounts"]))
+        self.assertTrue(set(agent_mounts).isdisjoint(
+            mount["name"] for container in other_inits for mount in container["volumeMounts"]))
+        volumes = {volume["name"]: volume for volume in spec["volumes"]}
+        self.assertEqual(volumes["openbao-keys"]["emptyDir"]["medium"], "Memory")
+        self.assertEqual(volumes["openbao-identity"]["projected"]["sources"], [{"serviceAccountToken": {
+            "audience": "iori://kind/iori-proxy-reader", "expirationSeconds": 600, "path": "token",
+        }}])
+        config = docs["ConfigMap", volumes["openbao-agent"]["configMap"]["name"]]
+        self.assertTrue(config["immutable"])
+        self.assertEqual(set(config["data"]), {"agent.hcl", "ca.crt"})
+        self.assertEqual(config["data"]["ca.crt"], self.server.documents[OPENBAO_CA_PATH]["data"]["ca.crt"])
+        hcl = config["data"]["agent.hcl"]
+        self.assertEqual(hcl.count("template {"), 1)
+        for setting in ('exit_after_auth = true', 'method "kubernetes"', 'mount_path = "auth/k8s-kind"',
+                        'role = "iori-proxy-reader"', 'token_path = "/etc/iori-openbao-identity/token"',
+                        'ca_cert = "/etc/iori-openbao-agent/ca.crt"', 'error_on_missing_key = true',
+                        'base64Decode .Data.data.value', 'perms = "0400"', 'backup = false',
+                        'platform-secrets/data/prt-iori/vault-route-body/v1', f'destination = "{OPENBAO_KEY_DIR}/body.key"'):
+            self.assertIn(setting, hcl)
+        for stanza in ('sink ', 'listener ', 'api_proxy ', 'cache ', 'tls_skip_verify'):
+            self.assertNotIn(stanza, hcl)
+        egress = docs["NetworkPolicy", "iori-proxy"]["spec"]["egress"]
+        self.assertIn({"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-openbao"}},
+                              "podSelector": {"matchLabels": {"app.kubernetes.io/name": "openbao",
+                                  "app.kubernetes.io/instance": "openbao", "component": "server"}}}],
+                       "ports": [{"protocol": "TCP", "port": 8200}]}, egress)
+        self.assertIn({"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                              "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+                       "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}, egress)
+
+    def test_vault_proxy_rejects_inline_keys_and_untrusted_ca(self):
+        values = self.install_vault_fixture()
+        for option, contents in (("bodyKeyBase64", b64encode(bytes(range(32))).decode()), ("generateBodyKey", True)):
+            with self.subTest(option=option):
+                invalid = deepcopy(values)
+                invalid["vaultRoute"][option] = contents
+                self.render(invalid, release="iori", expected="remove vaultRoute.bodyKeyBase64 and vaultRoute.generateBodyKey")
+        invalid = deepcopy(values)
+        invalid["vaultRoute"]["materialFiles"]["body.key"] = "fixture-key"
+        self.render(invalid, release="iori", expected="must provide named text materials distinct from its projected files")
+        invalid = deepcopy(values)
+        config = json.loads(invalid["vaultRoute"]["configurationJSON"])
+        config["proof"]["bodyKeyFile"] = "/tmp/another-key"
+        invalid["vaultRoute"]["configurationJSON"] = json.dumps(config)
+        self.render(invalid, release="iori", expected="owns proof.bodyKeyId and proof.bodyKeyFile")
+        values["vaultProjection"]["enabled"] = False
+        trusted_ca = deepcopy(self.server.documents[OPENBAO_CA_PATH])
+        for fault in ("missing", "mutable", "wrong-owner", "extraneous-data"):
+            with self.subTest(fault=fault):
+                ca = deepcopy(trusted_ca)
+                self.server.documents[OPENBAO_CA_PATH] = ca
+                error = "must be immutable and owned by Helm release openbao-materials"
+                if fault == "missing":
+                    del self.server.documents[OPENBAO_CA_PATH]
+                elif fault == "mutable":
+                    ca["immutable"] = False
+                elif fault == "wrong-owner":
+                    ca["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other-release"
+                else:
+                    ca["data"]["ignored"] = "fixture extra"
+                    error = "must contain only public PEM ca.crt"
+                self.render(values, release="iori", expected=error)
 
     def enable_registration_login_fixture(self, values):
         self.enable_cli_login_fixture(values)
@@ -1660,7 +1765,6 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_fixture(workload_contracts=True)
         values["registryOwner"].pop("emptyScopes")
         config = self.enable_registration_login_fixture(values)
-        values["vaultRoute"].pop("bodyKeyBase64")
         docs = self.render(values, release="iori", base_values=KIND)
         admin = docs["StatefulSet", "iori-admin"]["spec"]["template"]["spec"]
         self.assertFalse(admin["automountServiceAccountToken"])
@@ -1744,7 +1848,7 @@ class ProxyRenderTests(unittest.TestCase):
             self.assertEqual(public_route["metadata"]["namespace"], namespace)
         pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
         self.assertEqual([container["name"] for container in pod["initContainers"]], [
-            "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
+            "openbao-agent", "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
             "enroll-iori-api-oauth-registration",
         ])
         grant = docs["Role", "iori-api-oauth-enrollment"]["rules"]
@@ -1872,6 +1976,9 @@ class ProxyRenderTests(unittest.TestCase):
                      "vault-route.yaml", "_vault-route.tpl", "_private-adapter.tpl", "_portal-api.tpl",
                      "wal/_database-clients.tpl", "wal/_genesis.tpl"):
             (chart / "templates" / Path(name).name).write_bytes((CHART / "templates" / name).read_bytes())
+        self.render(values, release="iori-api", chart=chart,
+                    expected="vaultRoute requires the main prt-iori/iori Kind release with the iori-proxy OpenBao reader")
+        values["vaultRoute"]["enabled"] = False
         docs = self.render(values, release="iori-api", chart=chart)
         proof = "iori-vault-projection-proof"
         self.assertIn(("Deployment", "iori-vault-projection-reconcile"), docs)
@@ -1883,9 +1990,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(docs["Service", proof]["spec"]["ports"], [
             {"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"},
         ])
-        route = docs["Deployment", "iori-vault-route"]["spec"]["template"]["spec"]
-        self.assertEqual(route["serviceAccountName"], "iori-vault-route")
-        self.assertEqual(route["containers"][0]["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        self.assertNotIn(("Deployment", "iori-vault-route"), docs)
 
     def test_vault_proxy_preserves_projection_and_route_gates(self):
         values = self.install_vault_fixture()

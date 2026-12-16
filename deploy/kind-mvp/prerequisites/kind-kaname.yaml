@@ -1,0 +1,52 @@
+publication:
+  kindIdentity: true
+
+kaname:
+  tls:
+    secretName: tls-kaname-server
+    clientSecretName: tls-kaname-client
+    mountPath: /etc/kaname/tls
+  authn:
+    trustDomain: kaname.local
+    trustedForwarderSANs:
+      - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
+      - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
+    clientIssuers:
+      - internal=/etc/kaname/tls/client/ca.crt
+      - login-edge=/etc/kaname/tls/login-edge/ca.crt
+    moduleIdentities:
+      - prt-kaname/kacho-api-gateway=edge@login-edge
+      - prt-kaname/kacho-kaname=edge@internal
+      - prt-iori/kacho-api-gateway=edge@internal
+      - prt-iori/kacho-iori=registration-reader@internal#svadb6b252c4ed0dc58f
+      - prt-iori/kacho-iori-api-public-edge=edge@internal
+      - prt-iori/kacho-iori-api-private-edge=edge@internal
+      - prt-iori/kacho-iori-api-vault-edge=edge@internal
+      - prt-iori/kacho-iori-api-projection-edge=edge@internal
+      - prt-iori/kacho-iori-vault-route-edge=edge@internal
+      - prt-iori/kacho-iori-workload-guard-edge=edge@internal
+      - prt-iori/kacho-iori-workload-delivery-edge=edge@internal
+    clientToken:
+      allowedAudiences: zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://openbao.prt-openbao.svc.cluster.local:8200
+    interactiveClient:
+      allowedAudiences:
+        - https://openbao.prt-openbao.svc.cluster.local:8200
+        - https://kaname.prt-kaname.svc.cluster.local:9096
+  env:
+    KANAME_INTERACTIVE_CLIENT_AUDIENCE: https://iori-api.prt-iori.svc.cluster.local
+    KANAME_PUBLIC_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_INTERNAL_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_INTERNALREST_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_REGISTRYTOKEN_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_LOGINLANE_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/login-edge/ca.crt
+    KANAME_JWKSPROXY_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_REST_UPSTREAM_MTLS_CAFILES: /etc/kaname/tls/server/ca.crt
+  inviteMail:
+    relay: kaname-mailbox.prt-kaname.svc.cluster.local:2465
+    from: kaname@kaname-helm.test
+  secrets:
+    KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM:
+      secretName: tls-kaname-bootstrap-signer
+      secretKey: tls.key
+    KANAME_JWKS_ENC_KEY: null
+    KANAME_SECOND_FACTOR_ENC_KEY: null

@@ -48,7 +48,7 @@ class PostgreSQLTLS(unittest.TestCase):
         # Render the current installation sources against the packaged patched Kaname dependency.
         cls.chart = work / "kaname-installation"
         packaged = (f"{cls.chart.name}/charts/kaname/", f"{cls.chart.name}/files/")
-        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.8.tgz")
+        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.9.tgz")
         with tarfile.open(package) as archive:
             archive.extractall(work, members=(entry for entry in archive if entry.name.startswith(packaged)), filter="data")
         for name in ("Chart.yaml", "values.yaml"):
@@ -84,7 +84,7 @@ class PostgreSQLTLS(unittest.TestCase):
         for (kind, name), doc in docs.items():
             if kind in {"Role", "ClusterRole"}:
                 for rule in doc.get("rules", []):
-                    if (set(rule["apiGroups"]) & {"", "*"} and set(rule["resources"]) & {"secrets", "*"}
+                    if (set(rule.get("apiGroups", [])) & {"", "*"} and set(rule.get("resources", [])) & {"secrets", "*"}
                             and set(rule["verbs"]) & {"get", "list", "watch", "*"}):
                         names = set(rule.get("resourceNames", []))
                         self.assertTrue(names and not names.intersection(CERTIFICATES.values()),

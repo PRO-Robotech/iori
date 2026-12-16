@@ -32,6 +32,7 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
+V52_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.9.tgz"
 V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
 V50_HELM_ADDITIONS = (
@@ -285,6 +286,7 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v51(self):
         self.assertEqual(self.metadata["version"], 52)
+        self.restore_kaname_chart(V52_KANAME_INSTALLATION, V45_KANAME_INSTALLATION)
         for asset in V52_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
             path = self.bundle / asset
@@ -1592,8 +1594,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("release requires the Vault human projection migration", rejected.stderr)
 
     def test_v52_pins_the_kaname_chart_and_every_stock_chart(self):
-        self.assertEqual(self.metadata["siteAssets"][V45_KANAME_INSTALLATION]["sha256"],
-                         "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4")
+        self.assertNotIn(V45_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        self.assertEqual(self.metadata["siteAssets"][V52_KANAME_INSTALLATION]["sha256"],
+                         "c7d9019b839531900945f699158e4b1ca0b23633beb70a50a37f4144a02f54ae")
         base = "deploy/kind-mvp/prerequisites"
         pins = (self.bundle / base / "artifacts.tsv").read_text().splitlines()
         expected = {line.split("\t")[0]: line.split("\t")[3] for line in pins
@@ -1605,6 +1608,8 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertEqual(self.metadata["siteAssets"][name]["sha256"], digest)
                 self.assertEqual(hashlib.sha256((self.bundle / name).read_bytes()).hexdigest(), digest)
         for name in ("deploy/iori/templates/_workload-observation.tpl", "deploy/iori/templates/workload-observation.yaml",
+                     "deploy/iori/templates/_openbao-agent.tpl", "deploy/iori/templates/_kind-runtime.tpl",
+                     "deploy/iori/tests/bao_api.py", f"{base}/kind-kaname.yaml", f"{base}/kaname/templates/bao-agent.yaml",
                      "deploy/iori/tests/assignment_controller.py", "deploy/iori/tests/workload_observation.py",
                      f"{base}/helm/bao-agent-keys/templates/initializer.yaml", f"{base}/openbao-kind.yaml",
                      f"{base}/helm/bao-certificates/templates/certificates.yaml",

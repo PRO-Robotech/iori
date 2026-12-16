@@ -5,6 +5,13 @@
 {{- $api := .Values.api }}
 {{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
+{{- $identity := dict "root" . "cliLogin" $cliLogin }}
+{{- $runtimeKeys := include "iori.apiOpenBaoKeys" $identity | fromJson }}
+{{- $serviceAccount := include "iori.apiServiceAccount" $identity }}
+{{- $agent := dict }}
+{{- if $runtimeKeys }}
+  {{- $agent = include "iori.openBaoAgent" (dict "root" . "role" "iori-reader" "keys" $runtimeKeys) | fromJson }}
+{{- end }}
 {{- $oauthInit := dict }}
 {{- if $cliLogin }}
   {{- range $mode := $cliLogin.modes }}
@@ -70,6 +77,9 @@
   {{- if and (has .kind (list "Deployment" "NetworkPolicy" "Service")) (has .metadata.name (list "iori-api" "iori-api-private" "iori-api-projection" "iori-api-maintenance")) }}
     {{- fail "native Iori API templates and prepackaged API resources cannot be enabled together" }}
   {{- end }}
+  {{- if and $agent (eq .kind "ServiceAccount") (eq .metadata.name $serviceAccount) }}
+    {{- fail "the OpenBao reader requires the native Iori API service account" }}
+  {{- end }}
 {{- end }}
 {{- $labels := dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api" }}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
@@ -106,7 +116,18 @@
   {{- end }}
 {{- end }}
 {{- if $cliLogin }}
-{{- include "iori.apiCLILoginResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit) }}
+{{- include "iori.apiCLILoginResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit "serviceAccount" $serviceAccount) }}
+{{- end }}
+{{- if $agent }}
+{{ $agent.configMap | toYaml }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $serviceAccount | quote }}
+  namespace: {{ .Release.Namespace | quote }}
+automountServiceAccountToken: false
+---
 {{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -144,10 +165,8 @@ spec:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $api.sourceRevision | quote }}
     spec:
-      {{- if $cliLogin }}
-      serviceAccountName: iori-api-oauth-enrollment
-      {{- else if $singleReleaseKind }}
-      serviceAccountName: iori-api-database-clients
+      {{- if $serviceAccount }}
+      serviceAccountName: {{ $serviceAccount | quote }}
       {{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
@@ -166,6 +185,9 @@ spec:
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
+        {{- if $agent }}
+        {{- list $agent.container | toYaml | nindent 8 }}
+        {{- end }}
         {{- if $singleReleaseKind }}
         {{- include "iori.databaseClientsContainer" (dict "root" . "open" false) | nindent 8 }}
         {{- end }}
@@ -228,6 +250,9 @@ spec:
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
+            {{- if $agent }}
+            {{- list $agent.mount | toYaml | nindent 12 }}
+            {{- end }}
             {{- if $cliLogin }}
             {{- range $mode := $cliLogin.modes }}
             {{- $profile := get $cliLogin $mode }}
@@ -265,6 +290,9 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
+        {{- if $agent }}
+        {{- $agent.volumes | toYaml | nindent 8 }}
+        {{- end }}
         {{- if $singleReleaseKind }}
         {{- include "iori.databaseClientsVolume" . | nindent 8 }}
         {{- end }}
@@ -301,12 +329,6 @@ spec:
             sources:
               - secret:
                   name: {{ $api.materialSecret | quote }}
-              {{- if include "iori.generatedVaultBodyKey" . }}
-              - secret:
-                  name: iori-vault-request-key
-                  items:
-                    - {key: body.key, path: vault-route-body.key}
-              {{- end }}
               {{- if $portalOAuthSecret }}
               - secret:
                   name: {{ $portalOAuthSecret | quote }}

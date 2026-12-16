@@ -6,7 +6,8 @@
 {{- $intake := mustFromJson (get ((lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake").data | default dict) "intake.json") -}}
 {{- $clientSelectors := include "iori.databaseClientsSelectors" . | fromJsonArray -}}
 {{- $mount := "/var/run/iori/database-clients" -}}
-{{- $apiAccount := ternary "iori-api-oauth-enrollment" "iori-api-database-clients" (not (empty (include "iori.apiCLILogin" . | fromJson))) -}}
+{{- $cliLogin := include "iori.apiCLILogin" . | fromJson -}}
+{{- $apiAccount := include "iori.apiServiceAccount" (dict "root" . "cliLogin" $cliLogin) -}}
 {{- $cluster := .Values.postgresql.name -}}
 {{- $intakeAnnotation := "iori.pro-robotech.io/wal-genesis-intake" -}}
 {{- $config := dict "origin" $owner.genesis.origin "caFile" (printf "%s/ca.crt" $mount) "tokenFile" (printf "%s/token" $mount)
