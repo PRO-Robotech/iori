@@ -277,6 +277,76 @@ func TestContourRequiresExplicitBinding(t *testing.T) {
 	}
 }
 
+func TestUserContourRequiresExactOperatorTrust(t *testing.T) {
+	for _, domain := range []string{"", "*.maintenance.test", "Maintenance.test", "maintenance.test.",
+		"maintenance..test", "maintenance.test:10443", "maintenance.test/path", strings.Repeat("a", 64) + ".test"} {
+		if _, err := NewUserContour(domain, "oic-0123456789abcdefg"); err == nil {
+			t.Errorf("accepted an invalid operator trust domain %q", domain)
+		}
+	}
+	if _, err := NewUserContour("maintenance.test", ""); err == nil {
+		t.Fatal("accepted a trust domain without an enrolled primary client")
+	}
+}
+
+func TestUserContourBindsVerifiedCertificateToOriginalActor(t *testing.T) {
+	const (
+		operatorID      = "usr0123456789abcdefg"
+		otherOperatorID = "usr1123456789abcdefg"
+		clientID        = "oic-0123456789abcdefg"
+		uriPrefix       = "spiffe://maintenance.test/iori/maintenance/users/"
+		uri             = uriPrefix + operatorID
+	)
+	contour, err := NewUserContour("maintenance.test", clientID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, key, roots := newCA(t)
+	otherCA, otherKey, _ := newCA(t)
+	expiry := time.Now().Add(time.Hour)
+	operator := access.Actor{SubjectID: "user:" + operatorID, ClientID: clientID}
+	wrongSubject, wrongClient, serviceAccount := operator, operator, operator
+	wrongSubject.SubjectID = "user:" + otherOperatorID
+	wrongClient.ClientID = "oic-1123456789abcdefg"
+	serviceAccount.SubjectID = "service_account:" + operatorID
+	for _, tc := range []struct {
+		name  string
+		cert  *x509.Certificate
+		actor access.Actor
+		want  bool
+	}{
+		{"same user", issueClient(t, ca, key, expiry, uri).Leaf, operator, true},
+		{"other user certificate", issueClient(t, ca, key, expiry, uriPrefix+otherOperatorID).Leaf, operator, false},
+		{"other user token", issueClient(t, ca, key, expiry, uri).Leaf, wrongSubject, false},
+		{"other OAuth client", issueClient(t, ca, key, expiry, uri).Leaf, wrongClient, false},
+		{"service account", issueClient(t, ca, key, expiry, uri).Leaf, serviceAccount, false},
+		{"foreign trust domain", issueClient(t, ca, key, expiry, strings.Replace(uri, "maintenance.test", "other.test", 1)).Leaf, operator, false},
+		{"foreign client CA", issueClient(t, otherCA, otherKey, expiry, uri).Leaf, operator, false},
+		{"ambiguous identity", issueClient(t, ca, key, expiry, uri, uriPrefix+otherOperatorID).Leaf, operator, false},
+		{"escaped user ID", issueClient(t, ca, key, expiry, uriPrefix+"%75"+operatorID[1:]).Leaf, operator, false},
+		{"noncanonical user ID", issueClient(t, ca, key, expiry, uriPrefix+"operator").Leaf, operator, false},
+		{"extra path segment", issueClient(t, ca, key, expiry, uri+"/other").Leaf, operator, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			verified, _ := tc.cert.Verify(x509.VerifyOptions{
+				Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+			})
+			peer, ok := contour.authenticate(&tls.ConnectionState{
+				HandshakeComplete: true, PeerCertificates: []*x509.Certificate{tc.cert}, VerifiedChains: verified,
+			}, time.Now())
+			if ok {
+				peer.environmentID, peer.intentID = "ien-test", "ior-test"
+				ctx := context.WithValue(t.Context(), credentialKey{}, peer)
+				_, err := contour.AdmitVaultIntentClose(ctx, tc.actor, peer.environmentID, peer.intentID)
+				ok = err == nil
+			}
+			if ok != tc.want {
+				t.Fatalf("operator admitted = %t, want %t", ok, tc.want)
+			}
+		})
+	}
+}
+
 func testContour(t *testing.T) *Contour {
 	t.Helper()
 	contour, err := NewContour([]Binding{allowedBinding})

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
+
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/service"
@@ -27,12 +29,17 @@ type Binding struct {
 
 // Contour binds verified connections to original operators for Vault intent closure.
 type Contour struct {
-	bindings map[string]Binding
+	bindings          map[string]Binding
+	operatorURIPrefix string
+	operatorClientID  string
 }
 
 var _ service.VaultMaintenanceAdmission = (*Contour)(nil)
 
-var actorID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+var (
+	actorID     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
+	trustDomain = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$`)
+)
 
 // NewContour creates an admission boundary for the configured SPIFFE identities.
 func NewContour(bindings []Binding) (*Contour, error) {
@@ -52,6 +59,37 @@ func NewContour(bindings []Binding) (*Contour, error) {
 		byURI[binding.CallerURI] = binding
 	}
 	return &Contour{bindings: byURI}, nil
+}
+
+// NewUserContour binds operator-CA-issued SPIFFE identities to exact Kaname
+// users and the installed primary OAuth client. The listener's client CA must
+// be an issuer dedicated to operator certificates.
+func NewUserContour(domain, clientID string) (*Contour, error) {
+	if len(domain) > 253 || !trustDomain.MatchString(domain) || !actorID.MatchString(clientID) {
+		return nil, errors.New("maintenance HTTPS requires a canonical operator trust domain and installed primary OAuth client")
+	}
+	return &Contour{
+		operatorURIPrefix: "spiffe://" + domain + "/iori/maintenance/users/",
+		operatorClientID:  clientID,
+	}, nil
+}
+
+// UsesOperatorTrustDomain identifies the human-only contour that requires
+// direct admission for the original Kaname token.
+func (c *Contour) UsesOperatorTrustDomain() bool {
+	return c.operatorURIPrefix != ""
+}
+
+func (c *Contour) bindingForURI(uri string) (Binding, bool) {
+	if !c.UsesOperatorTrustDomain() {
+		binding, ok := c.bindings[uri]
+		return binding, ok
+	}
+	id, ok := strings.CutPrefix(uri, c.operatorURIPrefix)
+	if !ok || !ids.IsValid(id, "usr") {
+		return Binding{}, false
+	}
+	return Binding{CallerURI: uri, SubjectID: "user:" + id, ClientID: c.operatorClientID}, true
 }
 
 type credentialKey struct{}
@@ -82,7 +120,7 @@ func (c *Contour) authenticate(state *tls.ConnectionState, now time.Time) (crede
 	if leaf == nil || len(leaf.URIs) != 1 || leaf.URIs[0] == nil {
 		return credential{}, false
 	}
-	binding, pinned := c.bindings[leaf.URIs[0].String()]
+	binding, pinned := c.bindingForURI(leaf.URIs[0].String())
 	if !pinned || !ownerhttp.MatchesPeerURI(leaf, binding.CallerURI) {
 		return credential{}, false
 	}

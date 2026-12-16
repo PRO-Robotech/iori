@@ -89,7 +89,7 @@ func (emptyReferenceCatalog) CheckBindings(context.Context, access.Actor, []serv
 	return nil, access.ErrUnavailable
 }
 
-// MaintenanceConfig supplies a dedicated mTLS listener and its operator bindings.
+// MaintenanceConfig supplies a dedicated mTLS listener and its operator admission.
 type MaintenanceConfig struct {
 	Listener *http.Server
 	Contour  *maintenancehttp.Contour
@@ -191,6 +191,7 @@ type Runtime struct {
 	public                  *access.Kaname
 	private                 controllerAdmission
 	vault                   *access.DirectKaname
+	maintenance             *access.Kaname
 	cliLogin                *cliportal.PublicLogin
 	closeCLILogin           func() error
 	closeWorkloadEnrollment func() error
@@ -327,11 +328,29 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			return nil, fmt.Errorf("configure workload enrollment: %w", err)
 		}
 	}
+	var maintenanceAuthority *access.Kaname
 	if maintenance := cfg.Maintenance; maintenance != nil {
 		if maintenance.Listener == nil || maintenance.Contour == nil || maintenance.Listener.Handler != nil {
 			return nil, errors.New("maintenance API requires a separate listener and operator contour")
 		}
-		closer, err := service.NewVaultMaintenance(repository, public, authorities.Registration, maintenance.Contour, cfg.VaultKeys)
+		operatorAuthority := public
+		if maintenance.Contour.UsesOperatorTrustDomain() {
+			admission := cfg.PublicKaname
+			admission.RequireDirectAudience = true
+			admission.ServiceAccountClients = nil
+			admission.VaultExchange = nil
+			maintenanceAuthority, err = access.NewKaname(admission)
+			if err != nil {
+				return nil, fmt.Errorf("configure direct Kaname maintenance operator admission: %w", err)
+			}
+			defer func() {
+				if err != nil {
+					_ = maintenanceAuthority.Close()
+				}
+			}()
+			operatorAuthority = maintenanceAuthority
+		}
+		closer, err := service.NewVaultMaintenance(repository, operatorAuthority, authorities.Registration, maintenance.Contour, cfg.VaultKeys)
 		if err != nil {
 			return nil, err
 		}
@@ -374,7 +393,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
-	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority,
+	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority, maintenance: maintenanceAuthority,
 		cliLogin: cliLogin, closeCLILogin: closeCLILogin, closeWorkloadEnrollment: closeWorkloadEnrollment}, nil
 }
 
@@ -402,6 +421,9 @@ func (r *Runtime) Close() error {
 	}
 	if r.vault != nil {
 		err = errors.Join(err, r.vault.Close())
+	}
+	if r.maintenance != nil {
+		err = errors.Join(err, r.maintenance.Close())
 	}
 	if r.closeWorkloadEnrollment != nil {
 		err = errors.Join(err, r.closeWorkloadEnrollment())

@@ -105,8 +105,18 @@
   {{- if .Values.admin.enabled }}
     {{- $maintenance := get $config "maintenance" | default dict }}
     {{- $listen := get $maintenance "listen" | default dict }}
-    {{- if or (ne (get $listen "address") "127.0.0.1:10443") (hasKey $maintenance "podAccess") (not (get $maintenance "bindings")) }}
-      {{- fail "admin requires the separate loopback maintenance profile and operator bindings in api.materialFiles.config.json" }}
+    {{- if or (ne (get $listen "address") "127.0.0.1:10443") (hasKey $maintenance "podAccess") }}
+      {{- fail "admin requires the separate loopback maintenance profile in api.materialFiles.config.json" }}
+    {{- end }}
+    {{- $bindings := get $maintenance "bindings" }}
+    {{- $domain := get $maintenance "operatorTrustDomain" }}
+    {{- if or (not (or $bindings $domain)) (and $bindings $domain) }}
+      {{- fail "admin maintenance requires one operator identity profile: bindings or operatorTrustDomain" }}
+    {{- end }}
+    {{- if and (hasKey $maintenance "operatorTrustDomain")
+          (not (and (kindIs "string" $domain) (le (len $domain) 253)
+                    (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$` $domain))) }}
+      {{- fail "admin maintenance requires a canonical operator trust domain" }}
     {{- end }}
     {{- $_ := set $listen "address" ":10443" }}
     {{- $_ := set $maintenance "podAccess" true }}

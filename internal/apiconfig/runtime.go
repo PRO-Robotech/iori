@@ -208,11 +208,6 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	if result.Listeners, err = c.LoadServer(); err != nil {
 		return apiruntime.Config{}, err
 	}
-	if c.Maintenance != nil {
-		if result.Maintenance, err = c.Maintenance.load(); err != nil {
-			return apiruntime.Config{}, fmt.Errorf("configure maintenance API: %w", err)
-		}
-	}
 	if result.Database, err = c.LoadDatabase(); err != nil {
 		return apiruntime.Config{}, err
 	}
@@ -274,6 +269,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	}
 	if result.PublicKaname, err = runtime.PublicKaname.load(runtime.KanameIssuer); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("load runtime.publicKaname: %w", err)
+	}
+	if c.Maintenance != nil {
+		if result.Maintenance, err = c.Maintenance.load(result.PublicKaname.PortalClientID); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("configure maintenance API: %w", err)
+		}
 	}
 	if !runtime.EmptyControllerCatalog {
 		if result.PrivateKaname, err = runtime.PrivateKaname.load(runtime.KanameIssuer); err != nil {

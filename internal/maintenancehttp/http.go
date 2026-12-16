@@ -45,7 +45,7 @@ type Closer interface {
 // server configured with dedicated ClientCAs, RequireAndVerifyClientCert and
 // bounded header reads. Construct the closer with this contour as its admission.
 func (c *Contour) Handler(closer Closer) (http.Handler, error) {
-	if c == nil || len(c.bindings) == 0 || closer == nil {
+	if c == nil || (len(c.bindings) == 0 && !c.UsesOperatorTrustDomain()) || closer == nil {
 		return nil, errors.New("maintenance HTTPS requires its contour and Vault intent closer")
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

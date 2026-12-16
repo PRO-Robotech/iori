@@ -17,6 +17,9 @@ PROXY_LABELS = {
     "gateway.envoyproxy.io/owning-gateway-name": "internal-gw",
     "gateway.envoyproxy.io/owning-gateway-namespace": NAMESPACE,
 }
+STATIC_OPERATOR = {
+    "bindings": [{"callerUri": "spiffe://test.example/operator", "subjectId": "user:operator", "clientId": "operator"}],
+}
 
 
 def peer(namespace, labels):
@@ -30,7 +33,7 @@ def port(number, protocol="TCP"):
     return {"port": number, "protocol": protocol}
 
 
-def render(admin):
+def render(admin, identity=STATIC_OPERATOR):
     values = {
         "api": {
             "enabled": True, "image": "example.test/iori-api@sha256:" + "1" * 64, "sourceRevision": REVISION,
@@ -40,7 +43,7 @@ def render(admin):
             "materialFiles": {"config.json": json.dumps({"maintenance": {
                 "listen": {"address": "127.0.0.1:10443", "certificateFile": "/var/run/iori/api/maintenance.crt",
                            "keyFile": "/var/run/iori/api/maintenance.key", "clientCAFile": "/var/run/iori/api/client-ca.crt"},
-                "bindings": [{"callerUri": "spiffe://test.example/operator", "subjectId": "user:operator", "clientId": "operator"}],
+                **identity,
             }})},
         },
         "admin": {
@@ -123,6 +126,25 @@ class InternalGatewayTests(unittest.TestCase):
         self.assertEqual(api_config["maintenance"]["listen"]["address"], ":10443")
         self.assertEqual(api_config["maintenance"]["listen"]["clientCAFile"], "/var/run/iori/api/client-ca.crt")
         self.assertEqual(api_config["maintenance"]["bindings"][0]["subjectId"], "user:operator")
+
+    def test_operator_trust_domain_installs_before_any_operator_registers(self):
+        docs = render(True, {"operatorTrustDomain": "operators.test"})
+        api_config = json.loads(b64decode(docs["Secret", NAMESPACE, "iori-api-material"]["data"]["config.json"]))
+        self.assertEqual(api_config["maintenance"]["operatorTrustDomain"], "operators.test")
+        self.assertNotIn("bindings", api_config["maintenance"])
+        self.assertEqual(api_config["maintenance"]["listen"]["address"], ":10443")
+        self.assertIn(("StatefulSet", NAMESPACE, "iori-admin"), docs)
+
+    def test_admin_requires_one_valid_operator_identity_profile(self):
+        for identity, reason in [
+            ({}, "one operator identity profile"),
+            ({"operatorTrustDomain": "operators.test", **STATIC_OPERATOR}, "one operator identity profile"),
+            ({"operatorTrustDomain": "*.operators.test"}, "canonical operator trust domain"),
+            ({"operatorTrustDomain": 123}, "canonical operator trust domain"),
+        ]:
+            with self.subTest(identity=identity), self.assertRaises(subprocess.CalledProcessError) as error:
+                render(True, identity)
+            self.assertIn(reason, error.exception.stderr)
 
 
 if __name__ == "__main__":
