@@ -20,7 +20,7 @@
 {{- $readiness := ternary "/var/run/iori/acl-controller-ops/reconcile.ready" "" (and (not (empty $consolidated)) (eq $mode "reconcile")) -}}
 {{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $profile.mount "material" $material
                  "cluster" $inputs.cluster "resources" $profile.resources "readback" $inputs.readback "release" $.Release.Name
-                 "readiness" $readiness "humanPrimarySecret" $profile.humanPrimarySecret -}}
+                 "readiness" $readiness "humanPrimarySecret" $profile.humanPrimarySecret "humanVaultSecret" $profile.humanVaultSecret -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
 kind: ServiceAccount

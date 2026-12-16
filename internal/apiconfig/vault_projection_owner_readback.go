@@ -19,6 +19,7 @@ const openBaoProjectionReadbackMount = "iori-projection-cert"
 var (
 	openBaoProjectionReadbackUUID = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 	openBaoProjectionJWTAccessor  = regexp.MustCompile(`^auth_jwt_[A-Za-z0-9_-]+$`)
+	openBaoProjectionOAuthClient  = regexp.MustCompile(`^oic-[0-9a-hjkmnp-tv-z]{17}$`)
 )
 
 type openBaoProjectionReadback struct {
@@ -31,6 +32,7 @@ type openBaoProjectionReadback struct {
 	JWTWorkloadMountAccessor string                                       `json:"jwtWorkloadMountAccessor"`
 	Subjects                 map[string]openBaoProjectionReadbackSubject  `json:"subjects"`
 	Workloads                map[string]openBaoProjectionReadbackWorkload `json:"workloads"`
+	HumanTokenPolicies       *vaultprojection.OpenBaoHumanTokenPolicies   `json:"humanTokenPolicies,omitempty"`
 }
 
 type openBaoProjectionReadbackSubject struct {
@@ -102,10 +104,26 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 		auth.ProfileRead.Role != workload.ProfileRead.Role || auth.ProfileRead.Policy != workload.ProfileRead.Policy {
 		return errors.New("OpenBao projection profile has different certificate roles for this owner")
 	}
+	human, observedHuman := jwt.HumanTokenPolicies, readback.HumanTokenPolicies
+	switch {
+	case human == nil:
+		if observedHuman != nil {
+			return errors.New("OpenBao projection receipt unexpectedly enables the human JWT profile")
+		}
+	case human.ClientID == "":
+		if observedHuman == nil || human.InstallationID != c.InstallationID || observedHuman.InstallationID != c.InstallationID ||
+			!openBaoProjectionOAuthClient.MatchString(observedHuman.ClientID) || len(entities) != 0 {
+			return errors.New("OpenBao projection receipt lacks an exact enrolled human JWT client")
+		}
+		human = observedHuman
+	case observedHuman != nil && *observedHuman != *human:
+		return errors.New("OpenBao projection receipt differs from the pinned human JWT client")
+	}
 	// All scope checks have passed. Keep the material paths from the trusted base
 	// configuration and the identities and certificate hashes from its receipt.
 	vault.SubjectEntityIDs, vault.subjectAliasIDs = entities, aliases
 	jwt.MountAccessor = readback.JWTMountAccessor
+	jwt.HumanTokenPolicies = human
 	workloadJWT := *jwt
 	workloadJWT.AuthMount = vaultprojection.OpenBaoWorkloadMount
 	workloadJWT.MountAccessor = readback.JWTWorkloadMountAccessor

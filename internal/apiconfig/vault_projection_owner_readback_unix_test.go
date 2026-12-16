@@ -89,6 +89,52 @@ func TestOpenBaoProjectionReadbackRequiresExplicitEmptySubjectInventory(t *testi
 	}
 }
 
+func TestOpenBaoProjectionReadbackBindsDeferredHumanClient(t *testing.T) {
+	const clientID = "oic-0123456789abcdefg"
+	for _, tc := range []struct {
+		name   string
+		change func(*vaultProjectionOwnerConfig, *openBaoProjectionReadback)
+	}{
+		{name: "enrolled client"},
+		{name: "missing receipt", change: func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			r.HumanTokenPolicies = nil
+		}},
+		{name: "different installation", change: func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			r.HumanTokenPolicies.InstallationID = "another-installation"
+		}},
+		{name: "malformed client", change: func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			r.HumanTokenPolicies.ClientID = "not-a-native-client"
+		}},
+		{name: "prior subjects", change: func(c *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			original, profile := projectionReadbackFixture("reconcile")
+			c.Vault.OpenBaoReadbackSubjects, r.Subjects = original.Vault.OpenBaoReadbackSubjects, profile.Subjects
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, profile := projectionReadbackFixture("reconcile")
+			cfg.Vault.OpenBaoReadbackSubjects = []string{}
+			clear(profile.Subjects)
+			cfg.Vault.OpenBao.HumanTokenPolicies = &vaultprojection.OpenBaoHumanTokenPolicies{InstallationID: cfg.InstallationID}
+			profile.HumanTokenPolicies = &vaultprojection.OpenBaoHumanTokenPolicies{InstallationID: cfg.InstallationID, ClientID: clientID}
+			if tc.change != nil {
+				tc.change(&cfg, &profile)
+			}
+			writeProjectionReadback(t, &cfg, profile)
+			err := cfg.loadOpenBaoReadback()
+			if tc.change != nil {
+				if err == nil {
+					t.Fatal("invalid human client receipt was accepted")
+				}
+				return
+			}
+			if err != nil || cfg.Vault.OpenBao.HumanTokenPolicies.ClientID != clientID ||
+				cfg.Vault.workloadOpenBao.HumanTokenPolicies != nil {
+				t.Fatalf("deferred human binding did not resolve the expected OAuth client: %v", err)
+			}
+		})
+	}
+}
+
 func TestOpenBaoProjectionReadbackRejectsScopeAndSourceChanges(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

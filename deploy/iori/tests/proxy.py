@@ -1728,9 +1728,13 @@ class ProxyRenderTests(unittest.TestCase):
         projection_path = "/api/v1/namespaces/prt-openbao/configmaps/"
         jwt_inputs = self.server.documents[projection_path + "openbao-iori-jwt-bootstrap"]["data"]
         installed = self.server.documents[projection_path + "openbao-iori-d5-bootstrap"]["data"]
-        installation = json.loads(installed["projection-cert-auth.json"])["installationId"]
+        original = installed["projection-cert-auth.json"]
+        expected = json.loads(original)
+        installation = expected["installationId"]
         human = {"installationId": installation, "clientId": "vault-fixture-client"}
         jwt_inputs["jwt-human-token-policies.json"] = json.dumps(human)
+        expected["humanIdentityLookup"] = True
+        installed["projection-cert-auth.json"] = json.dumps(expected)
         config["vaultProjectionAuthority"]["nativeWorkloads"]["proofCallerUri"] = "spiffe://fixture.test/acl-proof"
         native["api"]["materialFiles"]["config.json"] = json.dumps(config)
         human_docs = self.render(native, release="iori", base_values=KIND)
@@ -1749,7 +1753,25 @@ class ProxyRenderTests(unittest.TestCase):
         projected_secrets = next(volume["projected"]["sources"] for volume in volumes if volume["name"] == "material")
         self.assertIn({"secret": {"name": "fixture-primary-oauth",
                                   "items": [{"key": "client-id", "path": "human-primary-client-id"}]}}, projected_secrets)
+        deferred = {"installationId": installation, "deferred": True}
+        jwt_inputs["jwt-human-token-policies.json"] = json.dumps(deferred)
+        self.render(native, release="iori", base_values=KIND, expected="matching OpenBao human JWT and certificate activation modes")
+        expected["humanRoleActivation"] = True
+        installed["projection-cert-auth.json"] = json.dumps(expected)
+        deferred_docs = self.render(native, release="iori", base_values=KIND)
+        pod = deferred_docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]
+        identity_mount = {"name": "verifier-vault-oauth", "mountPath": "/etc/iori-vault-oauth", "readOnly": True}
+        self.assertIn(identity_mount, pod["initContainers"][0]["volumeMounts"])
+        self.assertFalse(any(identity_mount in container["volumeMounts"] for container in pod["containers"]))
+        identity_volume = next(volume["secret"] for volume in pod["volumes"] if volume["name"] == "verifier-vault-oauth")
+        self.assertEqual(identity_volume, {"secretName": "fixture-vault-oauth", "defaultMode": 0o440,
+                                          "items": [{"key": "client-id", "path": "client-id"}]})
+        material, = [doc for (kind, name), doc in deferred_docs.items()
+                     if kind == "Secret" and name.startswith("iori-vault-projection-reconcile-material-")]
+        writer = json.loads(b64decode(material["data"]["config.json"]))
+        self.assertEqual(writer["vault"]["openBao"]["humanTokenPolicies"], {"installationId": installation, "clientId": ""})
         del jwt_inputs["jwt-human-token-policies.json"]
+        installed["projection-cert-auth.json"] = original
         drifted = deepcopy(native)
         drifted["proxy"]["fence"]["clusterId"] = "another-cluster"
         self.render(drifted, release="iori", base_values=KIND, expected="the same proxy.fence cluster")
@@ -1835,13 +1857,18 @@ class ProxyRenderTests(unittest.TestCase):
         path = "/api/v1/namespaces/prt-openbao/configmaps/"
         inputs = self.server.documents[path + "openbao-iori-jwt-bootstrap"]["data"]
         projection = self.server.documents[path + "openbao-iori-d5-bootstrap"]["data"]
-        installation = json.loads(projection["projection-cert-auth.json"])["installationId"]
+        original = projection["projection-cert-auth.json"]
+        expected = json.loads(original)
+        installation = expected["installationId"]
+        expected["humanIdentityLookup"] = True
+        projection["projection-cert-auth.json"] = json.dumps(expected)
         human = {"installationId": installation, "clientId": "vault-fixture-client"}
         inputs["jwt-human-token-policies.json"] = json.dumps(human)
         self.render(values, release="iori", expected="human Vault projection requires the enrolled primary OAuth client")
         inputs["jwt-human-token-policies.json"] = json.dumps(dict(human, installationId="neighbor"))
         self.render(values, release="iori", expected="humanTokenPolicies requires the exact installation")
         del inputs["jwt-human-token-policies.json"]
+        projection["projection-cert-auth.json"] = original
         role = dict(json.loads(inputs["jwt-role.json"]), token_policies_template_claims=True)
         inputs["jwt-role.json"] = json.dumps(role)
         self.render(values, release="iori", expected="requires explicit authority for a nonempty OpenBao human JWT role")

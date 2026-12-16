@@ -214,6 +214,7 @@ true
 {{- $_ := set $vault "openBaoReadbackFile" "/run/iori/openbao-readback/profile.json" -}}
 {{- $_ := set $vault "openBaoReadbackSubjects" $subjects -}}
 {{- $humanPrimarySecret := "" -}}
+{{- $humanVaultSecret := "" -}}
 {{- if hasKey $config "humanPrimaryClientIdFile" -}}
   {{- fail "vaultProjection projects the enrolled primary OAuth client ID" -}}
 {{- end -}}
@@ -224,6 +225,12 @@ true
     {{- fail "human Vault projection requires the enrolled primary OAuth client" -}}
   {{- end -}}
   {{- $_ := set $config "humanPrimaryClientIdFile" (printf "%s/human-primary-client-id" $mount) -}}
+  {{- if $readback.deferredHuman -}}
+    {{- $humanVaultSecret = dig "vault" "secretName" "" $cli -}}
+    {{- if not $humanVaultSecret -}}
+      {{- fail "deferred human Vault projection requires the enrolled Vault OAuth client" -}}
+    {{- end -}}
+  {{- end -}}
 {{- end -}}
 {{- $authority := dig "candidateAuthority" "origin" "" $config -}}
 {{- if eq $mode "proof" -}}
@@ -373,7 +380,7 @@ true
 {{- $_ := set $profiles $mode (dict "name" $name "mode" (printf "vault-projection-%s" $mode) "config" $config
     "mount" $mount "image" $projection.image "revision" $projection.sourceRevision "imagePullSecrets" $projection.imagePullSecrets
     "files" $files "binaryFiles" $binary "resources" $input.resources "projectedSources" $sources
-    "ingressPeers" $ingress "egress" $egress "humanPrimarySecret" $humanPrimarySecret) -}}
+    "ingressPeers" $ingress "egress" $egress "humanPrimarySecret" $humanPrimarySecret "humanVaultSecret" $humanVaultSecret) -}}
 {{- end -}}
 {{- dict "profiles" $profiles "readback" $readback "cluster" $clusterName | toJson -}}
 {{- end -}}
@@ -518,6 +525,9 @@ initContainers:
       - {name: verifier-identity, mountPath: /etc/iori-verifier, readOnly: true}
       - {name: verifier-kubernetes, mountPath: /etc/iori-kube, readOnly: true}
       - {name: openbao-readback, mountPath: /run/iori/openbao-readback, readOnly: true}
+      {{- if .humanVaultSecret }}
+      - {name: verifier-vault-oauth, mountPath: /etc/iori-vault-oauth, readOnly: true}
+      {{- end }}
 {{- end }}
 containers:
   - name: iori-vault-projection-owner
@@ -578,6 +588,13 @@ volumes:
     emptyDir: {medium: Memory, sizeLimit: 1Mi}
 {{- end }}
 {{- if eq .mode "reconcile" }}
+  {{- with .humanVaultSecret }}
+  - name: verifier-vault-oauth
+    secret:
+      secretName: {{ . | quote }}
+      defaultMode: 0440
+      items: [{key: client-id, path: client-id}]
+  {{- end }}
   - name: verifier-scripts
     configMap:
       name: iori-vault-projection-readback-scripts

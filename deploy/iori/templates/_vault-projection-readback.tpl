@@ -61,6 +61,7 @@
                   "supportedAlgorithms" (list $jwtConfig.jwt_supported_algs)
                   "tokenTtlSeconds" (atoi (trimSuffix "s" $jwtRole.token_ttl)) "local" false -}}
 {{- $expected := mustFromJson (get $bootstrap.data "projection-cert-auth.json") -}}
+{{- $deferredHuman := false -}}
 {{- $verifierRole := "iori-projection-install-readback" -}}
 {{- if not (and (kindIs "map" $expected) (eq (toString $expected.version) "1") (eq $expected.authMount "iori-projection-cert")
                  (eq $expected.installationId .Values.installationId) (regexMatch `^sha256:[a-f0-9]{64}$` $expected.profileDigest)
@@ -75,15 +76,22 @@
 {{- end -}}
 {{- if hasKey $jwt.data "jwt-human-token-policies.json" -}}
   {{- $human := mustFromJson (get $jwt.data "jwt-human-token-policies.json") -}}
+  {{- $deferredHuman = and (kindIs "bool" (get $human "deferred")) (get $human "deferred") -}}
+  {{- $fixedHuman := and (kindIs "string" (get $human "clientId"))
+                        (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` (get $human "clientId")) -}}
   {{- if not (and (kindIs "map" $human) (eq (len $human) 2) (eq (get $human "installationId") $expected.installationId)
-                   (kindIs "string" (get $human "clientId"))
-                   (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` (get $human "clientId"))
-                   $expected.closedBootstrap (empty $expected.subjects)) -}}
+                   (or $fixedHuman $deferredHuman) $expected.closedBootstrap (empty $expected.subjects)) -}}
     {{- fail "vaultProjection humanTokenPolicies requires the exact installation and closed OpenBao subject bootstrap" -}}
   {{- end -}}
-  {{- $_ := set $jwtProfile "humanTokenPolicies" $human -}}
+  {{- $_ := set $jwtProfile "humanTokenPolicies" (dict "installationId" $human.installationId "clientId" (get $human "clientId")) -}}
 {{- else if or $jwtRole.token_policies_template_claims $jwtRole.token_policies $jwtRole.bound_claims -}}
   {{- fail "vaultProjection requires explicit authority for a nonempty OpenBao human JWT role" -}}
+{{- end -}}
+{{- if ne $deferredHuman ($expected.humanRoleActivation | default false) -}}
+  {{- fail "vaultProjection requires matching OpenBao human JWT and certificate activation modes" -}}
+{{- end -}}
+{{- if ne (hasKey $jwtProfile "humanTokenPolicies") ($expected.humanIdentityLookup | default false) -}}
+  {{- fail "vaultProjection requires matching human JWT and Identity lookup profiles" -}}
 {{- end -}}
 {{- $seenSubs := dict -}}
 {{- range $subject, $binding := $expected.subjects -}}
@@ -103,7 +111,7 @@
                          "expected.json" (get $bootstrap.data "projection-cert-auth.json")) $jwt.data -}}
 {{- $digest := printf "sha256:%s" (list $scripts $trust $bootstrap.uid $jwt.uid $ca.uid $serving.uid $verifier.uid | toJson | sha256sum) -}}
 {{- dict "expected" $expected "subjects" (keys $expected.subjects | sortAlpha) "trust" $trust "jwtProfile" $jwtProfile
-         "verifier" $verifier.data "scripts" $scripts "digest" $digest | toJson -}}
+         "verifier" $verifier.data "scripts" $scripts "digest" $digest "deferredHuman" $deferredHuman | toJson -}}
 {{- end -}}
 
 {{- define "iori.vaultProjectionReadbackResources" -}}
@@ -233,10 +241,13 @@ def receipt_profile(receipt):
     return None
 
 
-def validate_profile(profile, expected, server_pin):
+def validate_profile(profile, expected, server_pin, human):
     require = native.require
-    require(set(profile) == {"version", "authMount", "serverSpkiSha256", "installationId", "profileDigest",
-                             "jwtMountAccessor", "jwtWorkloadMountAccessor", "subjects", "workloads"}
+    fields = {"version", "authMount", "serverSpkiSha256", "installationId", "profileDigest",
+              "jwtMountAccessor", "jwtWorkloadMountAccessor", "subjects", "workloads"}
+    if human is not None:
+        fields.add("humanTokenPolicies")
+    require(set(profile) == fields and profile.get("humanTokenPolicies") == human
             and profile["version"] == 1 and profile["authMount"] == native.MOUNT
             and profile["serverSpkiSha256"] == server_pin and profile["installationId"] == expected["installationId"]
             and profile["profileDigest"] == expected["profileDigest"]
@@ -293,13 +304,16 @@ def main():
     headers = {"Authorization": "Bearer " + (KUBE / "token").read_text().strip()}
     receipt = read_receipt(host, kube_trust, headers, release, digest)
     serialized = receipt_profile(receipt)
+    jwt = verify_jwt_profile.load_expected(native.TRUST)
+    human = jwt.get("humanTokenPolicies") if expected.get("humanRoleActivation") is True else None
+    native.require(human is not None or expected.get("humanRoleActivation") is not True,
+                   "OpenBao role activation lacks the enrolled OAuth client")
     if serialized is None:
         trust = ssl.create_default_context(cafile=native.TRUST / "openbao-ca.crt")
         trust.minimum_version = ssl.TLSVersion.TLSv1_3
-        jwt = verify_jwt_profile.load_expected(native.TRUST)
         verify_jwt_profile.verify_live(jwt)
         profile = native.verify_openbao(expected, trust, leaf, server_pin, jwt_expected=jwt)
-        validate_profile(profile, expected, server_pin)
+        validate_profile(profile, expected, server_pin, human)
         serialized = json.dumps(profile, sort_keys=True, separators=(",", ":"))
         meta = receipt["metadata"]
         uid = meta["uid"]
@@ -311,7 +325,7 @@ def main():
         native.require(readback["metadata"]["uid"] == uid and receipt_profile(readback) == serialized,
                        "Kubernetes did not confirm the sealed projection receipt")
     else:
-        validate_profile(native.decode(serialized.encode()), expected, server_pin)
+        validate_profile(native.decode(serialized.encode()), expected, server_pin, human)
     wait_for_mount(serialized)
     print("Verified OpenBao projection receipt and its Kubernetes mount")
 
