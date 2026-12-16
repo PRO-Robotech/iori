@@ -104,14 +104,14 @@ func (h *projectionAuthorityHandler) serveProjectEnvironments(ctx context.Contex
 func (h *projectionAuthorityHandler) authorizeProjectionDiscovery(ctx context.Context, w http.ResponseWriter, peer string,
 	scope ProjectionIntentEnrollment, staticallyEnrolled bool,
 ) bool {
+	if h.isHumanReconciler(peer) && isHumanProjectionSubject(scope.SubjectID) {
+		return h.authorizeHumanProjection(ctx, w, scope)
+	}
 	projectEnrollments := h.projectEnrollments[peer]
 	if staticallyEnrolled && projectEnrollments == nil {
 		return true
 	}
 	if _, allowed := projectEnrollments[scope.projectScope()]; !allowed {
-		if h.isHumanReconciler(peer) {
-			return h.authorizeHumanProjection(ctx, w, scope)
-		}
 		projectionAuthorityError(w, http.StatusForbidden)
 		return false
 	}

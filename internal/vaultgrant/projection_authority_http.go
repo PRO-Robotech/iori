@@ -360,18 +360,17 @@ func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
-	if !h.allowsCandidate(peer, packet.Scope) {
-		if !h.isHumanReconciler(peer) && !h.isHumanProofPeer(peer) {
-			projectionAuthorityError(w, http.StatusForbidden)
-			return
-		}
-		scope := packet.Scope
+	scope := packet.Scope
+	if isHumanProjectionSubject(scope.SubjectID) && (h.isHumanReconciler(peer) || h.isHumanProofPeer(peer)) {
 		if !h.authorizeHumanProjection(ctx, w, ProjectionIntentEnrollment{
 			AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID,
 			EnvironmentID: scope.EnvironmentID, SubjectID: scope.SubjectID, PrimaryClientID: h.authority.vaultClients[scope.ClientID],
 		}) {
 			return
 		}
+	} else if !h.allowsCandidate(peer, scope) {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return
 	}
 	candidate, err := h.authority.ReadCandidate(ctx, packet.ProjectionCandidateRequest)
 	if errors.Is(err, vaultkv.ErrInvalid) {

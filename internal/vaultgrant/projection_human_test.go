@@ -179,3 +179,46 @@ func (f *humanProjectionFixture) ReadVaultHumanProjectionPage(_ context.Context,
 func (f *humanProjectionFixture) ReadVaultHumanProjectionScope(_ context.Context, primary string, scope store.VaultHumanProjectionScope) (bool, error) {
 	return primary == "portal" && slices.Contains(f.scopes, scope), nil
 }
+
+func TestHumanProjectionRequiresRosterWithStaticProjects(t *testing.T) {
+	fixture := newProjectProjectionFixture(t)
+	fixture.authorityConfig.HumanProjection = &humanProjectionFixture{scopes: []store.VaultHumanProjectionScope{}}
+	fixture.handlerConfig.HumanProjection = &HumanProjectionEnrollment{
+		CallerURI: projectReconcilerURI, ProofCallerURI: projectProofURI, PrimaryClientID: "portal",
+	}
+	for _, peer := range []string{projectReconcilerURI, projectProofURI} {
+		client, err := NewProjectionAuthorityClient(fixture.transport(t, peer))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if candidate, err := client.ReadCandidate(t.Context(), fixture.request); candidate != nil || !errors.Is(err, vaultkv.ErrUnavailable) {
+			t.Fatalf("static project bypassed roster for %s: %+v, %v", peer, candidate, err)
+		}
+	}
+	reconciler := fixture.transport(t, projectReconcilerURI)
+	pendingClient, err := NewPendingProjectionClient(reconciler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	query := fixture.query
+	if candidates, err := pendingClient.ReadPendingCandidates(t.Context(), PendingProjectionRequest{
+		InstallationID: query.InstallationID, ProfileDigest: query.ProfileDigest, AttemptID: query.AttemptID,
+		Scope: fixture.scope,
+	}); candidates != nil || !errors.Is(err, vaultkv.ErrUnavailable) {
+		t.Fatalf("static project bypassed roster for pending candidates: %+v, %v", candidates, err)
+	}
+	publishedClient, err := NewPublishedProjectionClient(reconciler)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if page, err := publishedClient.ReadPublishedVersions(t.Context(), PublishedProjectionRequest{
+		InstallationID: query.InstallationID, ProfileDigest: query.ProfileDigest, AttemptID: query.AttemptID,
+		Scope: fixture.scope, EpochOnly: true,
+	}); page != nil || !errors.Is(err, vaultkv.ErrUnavailable) {
+		t.Fatalf("static project bypassed roster for published inventory: %+v, %v", page, err)
+	}
+	if fixture.authorityConfig.PendingIntents.(*pendingProjectionFixture).reads.Load() != 0 ||
+		fixture.authorityConfig.Published.(*publishedProjectionFixture).reads.Load() != 0 {
+		t.Fatal("missing roster membership reached exact inventory")
+	}
+}

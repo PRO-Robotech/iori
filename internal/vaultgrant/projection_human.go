@@ -68,7 +68,11 @@ func (p HumanProjectionPage) Matches(after *ProjectionIntentEnrollment, primaryC
 }
 
 func validHumanProjectionScope(scope ProjectionIntentEnrollment) bool {
-	return strings.HasPrefix(scope.SubjectID, "user:") && scope.Valid()
+	return isHumanProjectionSubject(scope.SubjectID) && scope.Valid()
+}
+
+func isHumanProjectionSubject(subjectID string) bool {
+	return strings.HasPrefix(subjectID, "user:")
 }
 
 func compareHumanProjectionScopes(a, b ProjectionIntentEnrollment) int {
