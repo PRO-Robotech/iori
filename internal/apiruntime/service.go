@@ -48,7 +48,7 @@ func assembleService(repo *store.Store, public *access.Kaname, cfg Config, owner
 		}},
 		{"registration confirmations", func(s *service.Service) (*service.Service, error) {
 			return s.WithConfirmation(service.ConfirmationConfig{
-				Registry: owners.RegistrationFacts, Initiators: public, Proofs: cfg.Registration.Proofs,
+				Registry: owners.RegistrationFacts, Initiators: public, Proofs: cfg.Registration.Proofs, NativeOnly: cfg.Registration.NativeOnly,
 				Provisioners: cfg.Registration.Provisioners, CatalogRevision: cfg.Registration.CatalogRevision,
 				ModelRevision: cfg.Registration.ModelRevision, ModelDigest: cfg.Registration.ModelDigest,
 			})

@@ -34,19 +34,20 @@ import (
 )
 
 const (
-	confirmationToken        = "w2-test-provisioner"
-	confirmationSecondToken  = "w2-test-provisioner-second-session"
-	confirmationSubject      = "service_account:w2-provisioner"
-	confirmationClient       = "w2-provisioner-client"
-	confirmationCreator      = "user:dl01"
-	confirmationProfile      = "w2-fixture"
-	confirmationCatalog      = "catalog-fixture-1"
-	confirmationModel        = "rev-1"
-	confirmationModelDigest  = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	confirmationAudience     = "iori-w2-test"
-	confirmationIssuer       = "w2-test-attester"
-	confirmationKeyID        = "w2-test-key"
-	confirmationOtherProject = "prj-00000000000000002"
+	confirmationToken            = "w2-test-provisioner"
+	confirmationSecondToken      = "w2-test-provisioner-second-session"
+	confirmationOtherClientToken = "w2-test-native-other-client"
+	confirmationSubject          = "service_account:w2-provisioner"
+	confirmationClient           = "w2-provisioner-client"
+	confirmationCreator          = "user:dl01"
+	confirmationProfile          = "w2-fixture"
+	confirmationCatalog          = "catalog-fixture-1"
+	confirmationModel            = "rev-1"
+	confirmationModelDigest      = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	confirmationAudience         = "iori-w2-test"
+	confirmationIssuer           = "w2-test-attester"
+	confirmationKeyID            = "w2-test-key"
+	confirmationOtherProject     = "prj-00000000000000002"
 )
 
 type fixtureRegistrationState int32
@@ -61,6 +62,7 @@ const (
 	registrationUnknownOutcome
 	registrationIncompleteSnapshot
 	registrationIncompleteAncestors
+	registrationUnmatchedNativeCreator
 )
 
 type confirmationAuthority struct {
@@ -99,6 +101,11 @@ func (a *confirmationAuthority) Authenticate(ctx context.Context, bearer string)
 			SubjectID: confirmationSubject, ClientID: confirmationClient, AccountID: fixtureAccount,
 			ExpiresAt: time.Now().Add(time.Minute),
 		}, nil
+	}
+	if bearer == confirmationOtherClientToken {
+		actor, err := a.testAuthorities.Authenticate(ctx, fixtureToken)
+		actor.ClientID = "w2-other-client"
+		return actor, err
 	}
 	return a.testAuthorities.Authenticate(ctx, bearer)
 }
@@ -239,7 +246,7 @@ func (a *confirmationAuthority) CheckRegistration(_ context.Context, query servi
 		return service.RegistrationSnapshot{Outcome: service.RegistrationMismatch}, nil
 	}
 	snapshot = service.RegistrationSnapshot{RegistrationQuery: query, Outcome: service.RegistrationConfirmed, ObservedAt: a.now()}
-	snapshot.NativeCreatorMatched = a.native
+	snapshot.NativeCreatorMatched = a.native && state != registrationUnmatchedNativeCreator
 	switch state {
 	case registrationWrongSource:
 		snapshot.SourceVersion = target.createdAt.Add(-time.Second).UTC().Truncate(time.Second).Format(time.RFC3339)
@@ -328,15 +335,20 @@ func testW2ConfirmRegistration(t *testing.T, liveProject, native bool) {
 			Kinds:              []regproof.Kind{regproof.Application, regproof.Environment},
 		}
 	}
-	verifier, err := regproof.NewVerifier(confirmationAudience, []regproof.TrustedKey{trustedKey})
-	if err != nil {
-		t.Fatal(err)
-	}
 	confirmation := service.ConfirmationConfig{
-		Registry: authorities, Initiators: authorities, Proofs: verifier,
-		Provisioners:    []service.ProvisionerProfile{{SubjectID: confirmationSubject, ClientID: confirmationClient, Name: confirmationProfile}},
+		Registry: authorities, NativeOnly: native,
 		CatalogRevision: confirmationCatalog, ModelRevision: confirmationModel, ModelDigest: confirmationModelDigest,
 		Now: authorities.now,
+	}
+	if !native {
+		confirmation.Proofs, err = regproof.NewVerifier(confirmationAudience, []regproof.TrustedKey{trustedKey})
+		if err != nil {
+			t.Fatal(err)
+		}
+		confirmation.Initiators = authorities
+		confirmation.Provisioners = []service.ProvisionerProfile{{
+			SubjectID: confirmationSubject, ClientID: confirmationClient, Name: confirmationProfile,
+		}}
 	}
 	if liveProject {
 		for _, profiles := range [][]service.ProvisionerProfile{
@@ -402,8 +414,21 @@ func testW2ConfirmRegistration(t *testing.T, liveProject, native bool) {
 			return request(ctx, http.MethodPost, path,
 				fmt.Sprintf(`{"kanameSourceVersion":%q}`, version.Format(time.RFC3339Nano)), key, token)
 		}
+		proof := signRegistration(t, signing, target.app, target.createdAt, authorities.now(), uuid.NewString())
+		request(ctx, http.MethodPost, appPath,
+			fmt.Sprintf(`{"catalogRevision":%q,"registrationProof":%q}`, confirmationCatalog, proof),
+			appKey, confirmationToken).fail(t, 400, codes.InvalidArgument, "EVIDENCE_INVALID")
 		send(envPath, target.nativeEnv, envKey, fixtureToken).fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
 		send(appPath, target.nativeApp, appKey, confirmationToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		send(appPath, target.nativeApp, appKey, confirmationOtherClientToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		authorities.revokeEditor.Store(true)
+		send(appPath, target.nativeApp, appKey, fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		authorities.revokeEditor.Store(false)
+		for _, state := range []fixtureRegistrationState{registrationUnavailable, registrationUnmatchedNativeCreator} {
+			authorities.appRegistration.Store(int32(state))
+			send(appPath, target.nativeApp, appKey, fixtureToken).fail(t, 503, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")
+		}
+		authorities.appRegistration.Store(int32(registrationPresent))
 		send(appPath, target.nativeApp.Add(time.Microsecond), appKey, fixtureToken).fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
 		authorities.revokeAppOnRead.Store(true)
 		send(appPath, target.nativeApp, appKey, fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")

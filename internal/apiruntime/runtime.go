@@ -42,6 +42,7 @@ import (
 )
 
 type RegistrationPolicy struct {
+	NativeOnly      bool
 	CatalogRevision string
 	ModelRevision   string
 	ModelDigest     string
@@ -465,7 +466,11 @@ func validate(cfg Config, authorities Authorities) error {
 		return errors.New("API requires installed service accounts and profiles for controller admission")
 	case cfg.Preconditions == nil || cfg.Cursors == nil || cfg.VaultKeys == nil:
 		return errors.New("API requires dedicated precondition, cursor and Vault keyrings")
-	case cfg.Registration.Proofs == nil:
+	case cfg.Registration.NativeOnly && !configuredAuthority(authorities.KanameRegistration):
+		return errors.New("native-only registration requires a usable native Kaname registration reader")
+	case cfg.Registration.NativeOnly && (cfg.Registration.Proofs != nil || len(cfg.Registration.Provisioners) != 0):
+		return errors.New("native-only registration cannot configure signed proof verification")
+	case !cfg.Registration.NativeOnly && cfg.Registration.Proofs == nil:
 		return errors.New("API requires a registration proof verifier")
 	case !cfg.EmptyControllerCatalog && cfg.AssignmentProof == nil:
 		return errors.New("API requires an assignment proof verifier")

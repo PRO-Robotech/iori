@@ -105,4 +105,30 @@ func TestRuntimeRejectsTypedNilAuthorities(t *testing.T) {
 			t.Fatalf("validation with absent native registration owner = %v", err)
 		}
 	})
+
+	t.Run("native-only registration", func(t *testing.T) {
+		cfg := base
+		cfg.Registration.NativeOnly = true
+		cfg.Registration.Proofs = nil
+		cfg.Registration.Provisioners = nil
+		if err := validate(cfg, installed); err == nil || !strings.Contains(err.Error(), "usable native Kaname registration") {
+			t.Fatalf("validation with direct readers instead of native Kaname = %v", err)
+		}
+		authorities := installed
+		authorities.Registration, authorities.Reservations, authorities.RegistrationFacts = nil, nil, nil
+		authorities.VaultRegistration, authorities.Vault.Model = nil, nil
+		var missing *runtimeRegistrationReader
+		authorities.KanameRegistration = missing
+		if err := validate(cfg, authorities); err == nil || !strings.Contains(err.Error(), "usable native Kaname registration") {
+			t.Fatalf("validation with typed nil native registration reader = %v", err)
+		}
+		authorities.KanameRegistration = &runtimeRegistrationReader{}
+		if err := validate(cfg, authorities); err != nil {
+			t.Fatalf("validate native-only registration: %v", err)
+		}
+		cfg.Registration.Proofs = base.Registration.Proofs
+		if err := validate(cfg, authorities); err == nil || !strings.Contains(err.Error(), "signed proof verification") {
+			t.Fatalf("validation with signed proof verifier in native-only mode = %v", err)
+		}
+	})
 }

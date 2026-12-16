@@ -33,6 +33,43 @@ func TestLiveProjectRegistrationRequiresNativeKaname(t *testing.T) {
 	}
 }
 
+func TestNativeOnlyRegistrationRequiresNativeKaname(t *testing.T) {
+	fixture, err := Load(writeInstalledFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := fixture.Runtime.Registration
+	policy := RegistrationConfig{
+		NativeOnly: true, CatalogRevision: legacy.CatalogRevision,
+		ModelRevision: legacy.ModelRevision, ModelDigest: legacy.ModelDigest,
+	}
+	loaded, err := policy.load(true)
+	if err != nil || !loaded.NativeOnly || loaded.CatalogRevision != legacy.CatalogRevision ||
+		loaded.ModelRevision != legacy.ModelRevision || loaded.ModelDigest != legacy.ModelDigest ||
+		loaded.Proofs != nil || len(loaded.Provisioners) != 0 {
+		t.Fatalf("load native-only registration = %+v, %v", loaded, err)
+	}
+	if _, err := policy.load(false); err == nil || !strings.Contains(err.Error(), "native Kaname authority") {
+		t.Fatalf("load native-only registration without Kaname = %v", err)
+	}
+	for _, test := range []struct {
+		name   string
+		change func(*RegistrationConfig)
+	}{
+		{"audience", func(c *RegistrationConfig) { c.Audience = legacy.Audience }},
+		{"keys", func(c *RegistrationConfig) { c.Keys = legacy.Keys }},
+		{"provisioners", func(c *RegistrationConfig) { c.Provisioners = legacy.Provisioners }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			mixed := policy
+			test.change(&mixed)
+			if _, err := mixed.load(true); err == nil || !strings.Contains(err.Error(), "signed proof") {
+				t.Fatalf("load mixed registration profile = %v", err)
+			}
+		})
+	}
+}
+
 func TestLoadEmptyControllerCatalog(t *testing.T) {
 	cfg, err := Load(writeInstalledFixture(t))
 	if err != nil {

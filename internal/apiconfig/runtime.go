@@ -119,6 +119,7 @@ func (c KanameAdmission) load(issuer string) (access.KanameConfig, error) {
 }
 
 type RegistrationConfig struct {
+	NativeOnly      bool              `json:"nativeOnly,omitempty"`
 	CatalogRevision string            `json:"catalogRevision"`
 	ModelRevision   string            `json:"modelRevision"`
 	ModelDigest     string            `json:"modelDigest"`
@@ -288,7 +289,7 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 		return apiruntime.Config{}, err
 	}
 	if result.Registration, err = runtime.Registration.load(runtime.KanameAuthorities != nil); err != nil {
-		return apiruntime.Config{}, fmt.Errorf("configure registration proofs: %w", err)
+		return apiruntime.Config{}, fmt.Errorf("configure registration confirmation: %w", err)
 	}
 	if runtime.WorkloadEnrollment != nil {
 		if result.WorkloadEnrollment, err = runtime.WorkloadEnrollment.load(c.CLILogin); err != nil {
@@ -376,6 +377,19 @@ func loadRing[T any](c KeyRing, newRing func(string, map[string][]byte) (T, erro
 }
 
 func (c RegistrationConfig) load(nativeKaname bool) (apiruntime.RegistrationPolicy, error) {
+	policy := apiruntime.RegistrationPolicy{
+		NativeOnly: c.NativeOnly, CatalogRevision: c.CatalogRevision,
+		ModelRevision: c.ModelRevision, ModelDigest: c.ModelDigest,
+	}
+	if c.NativeOnly {
+		if !nativeKaname {
+			return apiruntime.RegistrationPolicy{}, errors.New("native-only registration requires the native Kaname authority")
+		}
+		if c.Audience != "" || len(c.Keys) != 0 || len(c.Provisioners) != 0 {
+			return apiruntime.RegistrationPolicy{}, errors.New("native-only registration cannot configure a signed proof audience, keys or provisioners")
+		}
+		return policy, nil
+	}
 	keys := make([]regproof.TrustedKey, 0, len(c.Keys))
 	for _, key := range c.Keys {
 		public, err := decodeProofKey(key.PublicKey)
@@ -404,10 +418,8 @@ func (c RegistrationConfig) load(nativeKaname bool) (apiruntime.RegistrationPoli
 	for _, provisioner := range c.Provisioners {
 		provisioners = append(provisioners, service.ProvisionerProfile(provisioner))
 	}
-	return apiruntime.RegistrationPolicy{
-		CatalogRevision: c.CatalogRevision, ModelRevision: c.ModelRevision,
-		ModelDigest: c.ModelDigest, Provisioners: provisioners, Proofs: proofs,
-	}, nil
+	policy.Provisioners, policy.Proofs = provisioners, proofs
+	return policy, nil
 }
 
 func (c AssignmentProof) load() (*fenceproof.Verifier, error) {

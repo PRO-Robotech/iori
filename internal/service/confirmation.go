@@ -77,6 +77,7 @@ type ProvisionerProfile struct {
 }
 
 type ConfirmationConfig struct {
+	NativeOnly      bool
 	Registry        RegistrationReader
 	Initiators      ProjectEditorReader
 	Proofs          *regproof.Verifier
@@ -102,14 +103,19 @@ type confirmation struct {
 	profiles map[provisionerIdentity]string
 }
 
-// WithConfirmation enables confirmation from an explicitly installed provisioner
-// profile and the read-only registration authority.
+// WithConfirmation enables confirmation through the read-only registration
+// authority. Signed confirmations also require installed provisioner profiles.
 func (s *Service) WithConfirmation(config ConfirmationConfig) (*Service, error) {
 	repo, ok := s.repo.(confirmationRepository)
-	if !ok || s.reservations == nil || config.Registry == nil || config.Initiators == nil || config.Proofs == nil ||
+	switch {
+	case !ok || s.reservations == nil || config.Registry == nil ||
 		!kanameIDPattern.MatchString(config.CatalogRevision) || !kanameIDPattern.MatchString(config.ModelRevision) ||
-		!sha256DigestPattern.MatchString(config.ModelDigest) || len(config.Provisioners) == 0 {
-		return nil, errors.New("registration confirmation requires a repository, pinned model, verifier and authorities")
+		!sha256DigestPattern.MatchString(config.ModelDigest):
+		return nil, errors.New("registration confirmation requires a repository, pinned model and registration authority")
+	case config.NativeOnly && (config.Proofs != nil || len(config.Provisioners) != 0):
+		return nil, errors.New("native-only registration cannot configure signed proof verification")
+	case !config.NativeOnly && (config.Initiators == nil || config.Proofs == nil || len(config.Provisioners) == 0):
+		return nil, errors.New("signed registration confirmation requires a verifier, provisioners and an initiator authority")
 	}
 	profiles := make(map[provisionerIdentity]string, len(config.Provisioners))
 	profileCounts := make(map[string]int, len(config.Provisioners))
@@ -123,9 +129,11 @@ func (s *Service) WithConfirmation(config ConfirmationConfig) (*Service, error) 
 		profiles[identity] = profile.Name
 		profileCounts[profile.Name]++
 	}
-	for _, name := range config.Proofs.LiveProjectProfiles() {
-		if profileCounts[name] != 1 {
-			return nil, errors.New("live Project registration key requires one installed provisioner subject and client for its profile")
+	if config.Proofs != nil {
+		for _, name := range config.Proofs.LiveProjectProfiles() {
+			if profileCounts[name] != 1 {
+				return nil, errors.New("live Project registration key requires one installed provisioner subject and client for its profile")
+			}
 		}
 	}
 	config.Provisioners = nil
@@ -159,6 +167,10 @@ func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input
 			return nil, apierror.Field(codes.InvalidArgument, "EVIDENCE_INVALID", "/kanameSourceVersion", "FORMAT", "invalid native registration evidence")
 		}
 		return s.confirmNativeRegistration(ctx, caller, rpc, id, version)
+	}
+	if s.confirmation != nil && s.confirmation.config.NativeOnly {
+		return nil, apierror.Field(codes.InvalidArgument, "EVIDENCE_INVALID", "/kanameSourceVersion", "REQUIRED",
+			"native registration requires kanameSourceVersion")
 	}
 	row, profile, err := s.authorizeConfirmation(ctx, caller, rpc, id)
 	if err != nil {
