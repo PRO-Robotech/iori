@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -109,7 +110,8 @@ func browserLogin(ctx context.Context, configured profile, options loginOptions,
 	defer transport.CloseIdleConnections()
 	ctx, cancel := context.WithTimeout(ctx, maxSessionDuration)
 	defer cancel()
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
+	callbackAddress := net.JoinHostPort("127.0.0.1", strconv.FormatUint(uint64(options.callbackPort), 10))
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", callbackAddress)
 	if err != nil {
 		if ctx.Err() != nil {
 			return storedCredential{}, ctx.Err()

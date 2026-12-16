@@ -29,7 +29,7 @@ import (
 
 const usage = `Usage:
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
-  iori auth login [--vault | --registration] [--profile NAME] [--acr ACR] [--no-browser]
+  iori auth login [--vault | --registration] [--profile NAME] [--acr ACR] [--no-browser [--callback-port PORT]]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]

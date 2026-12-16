@@ -25,6 +25,8 @@ import (
 
 const (
 	adminUsage = `Usage:
+  iori admin register --email EMAIL
+  iori admin console
   iori admin vault-intent close --env ID --intent ID --reason CODE --ticket ID --idempotency-key KEY
     --api-url HTTPS_ORIGIN --peer-uri SPIFFE_URI --ca-file PATH
     --client-cert-file PATH --client-key-file PATH --token-file PATH
@@ -51,6 +53,20 @@ type vaultIntentCloseOptions struct {
 var errOperatorTokenRead = errors.New("cannot read the protected Iori operator token file")
 
 func runAdmin(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) > 0 {
+		switch args[0] {
+		case "register":
+			return runAdminRegister(ctx, args[1:], stdin, stdout, stderr)
+		case "console":
+			return runAdminConsole(ctx, args[1:], stdin, stdout, stderr)
+		case "init-workspace":
+			if len(args) != 1 || prepareAdminWorkspace(adminWorkRoot) != nil {
+				fmt.Fprintln(stderr, "Cannot initialize the private Iori workspace.")
+				return 2
+			}
+			return 0
+		}
+	}
 	if len(args) == 1 && args[0] == "pod" {
 		// Keep the exec target available without opening a listener or loading credentials.
 		<-ctx.Done()

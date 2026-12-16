@@ -6,14 +6,14 @@
   <title>Kaname</title>
   <script src="/kaname-auth.js" defer></script>
 </head>
-<body>
+<body data-second-factor="KANAME_SECOND_FACTOR_ENABLED">
   <main>
     <h1 id="heading">Kaname</h1>
     <noscript>Для входа в Kaname требуется JavaScript.</noscript>
     <form id="credentials" method="post" hidden>
       <p><label>Электронная почта <input name="email" type="email" autocomplete="username" required></label></p>
       <p><label>Пароль <input name="password" type="password" autocomplete="current-password" required></label></p>
-      <p id="otp-field"><label>Код приложения-аутентификатора (если настроено) <input name="otp" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}"></label></p>
+      <p id="otp-field"><label>Код приложения-аутентификатора (если настроено) <input name="otp" type="password" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}"></label></p>
       <button id="credentials-submit" type="submit">Войти</button>
     </form>
     <form id="verification" method="post" hidden>
@@ -21,6 +21,25 @@
       <button type="submit">Подтвердить адрес</button>
       <button id="resend" type="button">Отправить новый код</button>
     </form>
+    <section id="second-factor-setup" hidden>
+      <p>Подключите приложение-аутентификатор для входа с паролем и одноразовым кодом.</p>
+      <button id="enroll-totp" type="button">Подключить приложение</button>
+      <button id="skip-totp" type="button">Позже</button>
+    </section>
+    <form id="totp-confirm" method="post" hidden>
+      <section id="totp-key" hidden>
+        <p>Добавьте Kaname в приложении-аутентификаторе. Выберите ручной ввод ключа и тип «По времени».</p>
+        <p>Ключ для настройки <code id="totp-secret"></code></p>
+      </section>
+      <p><label>Текущий код из приложения <input name="code" type="password" inputmode="numeric" autocomplete="off" pattern="[0-9]{6}" maxlength="6" required></label></p>
+      <button type="submit">Подтвердить код</button>
+    </form>
+    <section id="backup-codes" hidden>
+      <h2>Резервные коды восстановления</h2>
+      <p>Сохраните коды в менеджере паролей или другом защищённом месте. Kaname показывает их один раз. Каждый код можно использовать один раз, если приложение недоступно.</p>
+      <ul id="backup-code-list"></ul>
+      <button id="codes-saved" type="button">Коды сохранены, продолжить</button>
+    </section>
     <p id="status" role="status"></p>
     <p><a id="alternate" href="/login" hidden>Войти</a></p>
   </main>

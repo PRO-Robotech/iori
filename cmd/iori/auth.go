@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 
 type loginOptions struct {
 	acr          string
+	callbackPort uint16
 	noBrowser    bool
 	vault        bool
 	registration bool
@@ -46,6 +48,14 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 	if cmd.name == "auth login" {
 		flags.StringVar(&cmd.login.acr, "acr", "", "minimum Kaname authentication level")
 		flags.BoolVar(&cmd.login.noBrowser, "no-browser", false, "display the login URL without opening a browser")
+		flags.Func("callback-port", "fixed 127.0.0.1 callback port for --no-browser (1..65535)", func(value string) error {
+			port, err := strconv.ParseUint(value, 10, 16)
+			if err != nil || port == 0 || strconv.FormatUint(port, 10) != value {
+				return errors.New("expected a decimal port from 1 through 65535")
+			}
+			cmd.login.callbackPort = uint16(port)
+			return nil
+		})
 		flags.BoolVar(&cmd.login.vault, "vault", false, "save the separate Vault-audience credential")
 		flags.BoolVar(&cmd.login.registration, "registration", false, "save the separate Kaname registration credential")
 	} else {
@@ -85,6 +95,9 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 	}
 	if invalid || (cmd.name == "profile set" && (cmd.profileUpdate.apiURL == "" || cmd.profileUpdate.portalURL == "")) {
 		return *cmd, errors.New("invalid arguments for the Iori command")
+	}
+	if cmd.login.callbackPort != 0 && !cmd.login.noBrowser {
+		return *cmd, errors.New("Iori login --callback-port requires --no-browser")
 	}
 	return *cmd, nil
 }

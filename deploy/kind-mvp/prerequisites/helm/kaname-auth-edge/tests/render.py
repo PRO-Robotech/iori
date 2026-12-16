@@ -91,6 +91,28 @@ class AuthenticationEdgeRender(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "")
 
+    def test_browser_totp_uses_the_existing_second_factor_profiles(self):
+        for profile in (None, "membership", "projectGrants"):
+            with self.subTest(profile=profile):
+                args = () if profile is None else (
+                    "--set", f"{profile}.enabled=true", "--set-string",
+                    f"{profile}.audience=https://{HOST}:9096,{profile}.requiredAcr=2",
+                )
+                result = enabled(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                resources = list(yaml.safe_load_all(result.stdout))
+                form = next(r for r in resources if r["metadata"]["name"] == RELEASE + "-form")
+                reply = form["spec"]["directResponse"]
+                self.assertIn(f'data-second-factor="{str(profile is not None).lower()}"', reply["body"]["inline"])
+                headers = {header["name"]: header["value"] for header in reply["header"]["set"]}
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertIn("form-action 'none'", headers["Content-Security-Policy"])
+                self.assertIn("connect-src 'self'", headers["Content-Security-Policy"])
+                route = next(r for r in resources if r["kind"] == "HTTPRoute")
+                matches = {(match["method"], match["path"]["value"])
+                           for rule in route["spec"]["rules"] for match in rule["matches"]}
+                self.assertEqual(matches & STEP_UP, STEP_UP if profile is not None else set())
+
     def test_rejects_ambiguous_exposure(self):
         for args in (
             ("--set-string", "hostname=*.kaname-helm.test"),

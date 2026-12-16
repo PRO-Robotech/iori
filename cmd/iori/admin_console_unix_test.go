@@ -1,0 +1,183 @@
+//go:build unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/ioricred"
+)
+
+func TestAdminConsoleConfiguresTheThreeInstalledProfiles(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	der, err := x509.MarshalPKIXPublicKey(&key.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	spki := filepath.Join(dir, "issuer.pem")
+	writeFixture(t, spki, pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	x := base64.RawURLEncoding.EncodeToString(key.X.FillBytes(make([]byte, 32)))
+	y := base64.RawURLEncoding.EncodeToString(key.Y.FillBytes(make([]byte, 32)))
+	jwks := fmt.Sprintf(`{"keys":[{"kid":"current","alg":"ES256","use":"sig","kty":"EC","crv":"P-256","x":%q,"y":%q}]}`, x, y)
+	const path = "/.well-known/kaname/jwks.json"
+	service := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.RequestURI() != path || r.Header.Get("Authorization") != "" ||
+			r.Header.Get("Cookie") != "" || len(r.TLS.PeerCertificates) > 0 {
+			t.Error("unexpected credential or path on key discovery")
+		}
+		w.Header().Set("Content-Type", "application/jwk-set+json")
+		fmt.Fprint(w, jwks)
+	}))
+	defer service.Close()
+	ca := filepath.Join(dir, "ca.crt")
+	writeFixture(t, ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: service.Certificate().Raw}))
+	for k, v := range map[string]string{
+		"PRIMARY_ORIGIN": "https://iori.test", "PRIMARY_AUDIENCE": "https://iori.test", "PRIMARY_CLIENT_ID": "cli1",
+		"VAULT_ORIGIN": "https://vault.test", "VAULT_AUDIENCE": "https://openbao.test", "VAULT_CLIENT_ID": "cli2",
+		"REGISTRATION_ORIGIN": "https://register.test", "REGISTRATION_CLIENT_ID": "cli3", "KANAME_ORIGIN": "https://kaname.test:9096",
+		"KANAME_CA_FILE": ca, "CA_FILE": ca, "CLUSTER_ID": "kind-iori", "OIDC_ISSUER": "https://kubernetes.default.svc.cluster.local",
+		"OIDC_PUBLIC_KEY_FILE": spki, "WORKLOAD_AUDIENCE": "https://openbao.test/workload",
+	} {
+		t.Setenv("IORI_ADMIN_"+k, v)
+	}
+	p, err := adminLoginProfile(t.Context(), service.URL+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := filepath.Join(dir, "local.json")
+	writeFixture(t, saved, data)
+	p, err = loadProfile(saved)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = p.verifier(); err != nil || p.PortalClientID != "cli1" || p.Vault.PortalClientID != "cli2" ||
+		p.Registration.PortalClientID != "cli3" || p.Registration.WorkloadFederation.ClusterID != "kind-iori" {
+		t.Fatal("the installed profiles did not survive a file round trip")
+	}
+	p.Keys = []ioricred.KeyConfig{{ID: "extra"}}
+	if _, err = p.verifier(); err == nil {
+		t.Fatal("accepted mixed trust sources")
+	}
+	t.Setenv("IORI_ADMIN_VAULT_CLIENT_ID", "cli1")
+	if _, err = adminLoginProfile(t.Context(), service.URL+path); err == nil {
+		t.Fatal("accepted a reused OAuth client")
+	}
+}
+
+func TestAdminJWKSRejectsUnexpectedResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		mime, body string
+	}{
+		{"redirect", 302, "application/json", "{}"}, {"html", 200, "text/html", "{}"},
+		{"too large", 200, "application/json", strings.Repeat("x", 16385)}, {"empty", 200, "application/json", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			service := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/" {
+					t.Error("followed a redirect")
+				}
+				w.Header().Set("Content-Type", tc.mime)
+				w.Header().Set("Location", "/redirect")
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			}))
+			defer service.Close()
+			path := filepath.Join(protectedFixtureDir(t), "ca.pem")
+			writeFixture(t, path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: service.Certificate().Raw}))
+			if _, err := adminSigningKeys(t.Context(), service.URL, path); err == nil {
+				t.Error("accepted unexpected key set response")
+			}
+		})
+	}
+}
+
+func TestAdminSessionErasesCredentialsAndUserFiles(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	if err := prepareAdminWorkspace(dir); err != nil {
+		t.Fatal(err)
+	}
+	sessionRoot := filepath.Join(dir, "private")
+	if err := prepareAdminWorkspace(dir); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_STATE_HOME", dir)
+	for _, unset := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		t.Setenv(unset, "")
+		if err := os.Unsetenv(unset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		input  string
+		status int
+	}{
+		{"put config.json\n{\"v\":\"private-fixture-data\"}\n.\nhelp\nexit\n", 0},
+		{"put config.json\nprivate-fixture-data\n", 3}, {"put ../outside\n", 2}, {"admin pod\n", 2},
+	} {
+		var out, diagnostics bytes.Buffer
+		got := adminSession(t.Context(), sessionRoot, profile{}, strings.NewReader(tc.input), &out, &diagnostics)
+		if got != tc.status || os.Getenv("XDG_STATE_HOME") != dir || strings.Contains(out.String()+diagnostics.String(), "private-fixture-data") {
+			t.Errorf("console returned %d or leaked user data, want %d", got, tc.status)
+		}
+		if entries, err := os.ReadDir(sessionRoot); err != nil || len(entries) > 0 {
+			t.Error("session files outlived the console")
+		}
+	}
+	for _, sub := range []string{"register", "console"} {
+		var help bytes.Buffer
+		if code := runAdmin(t.Context(), []string{sub, "--help"}, nil, &help, io.Discard); code != 0 || !strings.Contains(help.String(), "iori admin "+sub) {
+			t.Errorf("missing %s command", sub)
+		}
+	}
+}
+
+func TestAdminPutCreatesOnlyPrivateNewFiles(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	path := filepath.Join(dir, "spec.json")
+	for i := 0; i < 2; i++ {
+		input := strings.NewReader("{\n}\n.\nexit\n")
+		reader := bufio.NewReader(input)
+		err := adminPut(t.Context(), input, reader, path, io.Discard)
+		if (i == 0) != (err == nil) {
+			t.Fatalf("unexpected file creation status on attempt %d", i)
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "{\n}\n" {
+			t.Error("incorrect file body")
+		}
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0600 {
+			t.Error("file is not private")
+		}
+		if next, err := reader.ReadString('\n'); err != nil || next != "exit\n" {
+			t.Error("input following the file was lost")
+		}
+	}
+}

@@ -30,6 +30,7 @@ type profile struct {
 	PortalClientID        string               `json:"portalClientId,omitempty"`
 	ServiceAccountClients map[string]string    `json:"serviceAccountClients,omitempty"`
 	Keys                  []ioricred.KeyConfig `json:"keys"`
+	KanameJWKS            json.RawMessage      `json:"kanameJwks,omitempty"`
 	Vault                 *vaultProfile        `json:"vault,omitempty"`
 	Registration          *registrationProfile `json:"registration,omitempty"`
 }
@@ -130,10 +131,17 @@ func loadProfile(path string) (profile, error) {
 }
 
 func (p profile) verifier() (*ioricred.Verifier, error) {
-	verification, err := ioricred.New(ioricred.Config{
+	config := ioricred.Config{
 		Issuer: p.Issuer, Audience: p.Audience, PortalClientID: p.PortalClientID,
 		ServiceAccountClients: p.ServiceAccountClients, Keys: p.Keys,
-	})
+	}
+	var verification *ioricred.Verifier
+	var err error
+	if len(p.KanameJWKS) > 0 {
+		verification, err = ioricred.NewKanameJWKSVerifier(config, p.KanameJWKS)
+	} else {
+		verification, err = ioricred.New(config)
+	}
 	if err != nil {
 		return nil, errors.New("Iori credential verification profile is invalid")
 	}

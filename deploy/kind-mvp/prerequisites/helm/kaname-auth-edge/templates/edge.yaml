@@ -301,6 +301,10 @@ spec:
     body:
       type: Inline
       inline: |-
-        {{- $.Files.Get $asset.file | trimSuffix "\n" | nindent 8 }}
+        {{- $body := $.Files.Get $asset.file | trimSuffix "\n" }}
+        {{- if eq $asset.name "form" }}
+          {{- $body = replace "KANAME_SECOND_FACTOR_ENABLED" (toString $stepUp) $body }}
+        {{- end }}
+        {{- $body | nindent 8 }}
 {{- end }}
 {{- end }}
