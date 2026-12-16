@@ -167,6 +167,14 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 			if verifiedKindLeaf([]byte(signed.Data.Certificate), role, issuer, root, time.Now()) == nil {
 				t.Error("incompatible OpenBao certificate")
 			}
+			if role.namespace == "prt-kyverno" {
+				// cert-manager omits the self-signed certificate when assembling
+				// tls.crt. Kyverno only accepts a single serving certificate.
+				anchor, err := sameKeyAnchor(issuer, signed.Data.IssuingCA, time.Now())
+				if err != nil || len(signed.Data.Chain) != 1 || !sameKindPKICert(signed.Data.Chain[0], anchor) {
+					t.Fatalf("unexpected Kyverno signing response: chain length %d, issuer check %v", len(signed.Data.Chain), err)
+				}
+			}
 		})
 	}
 }

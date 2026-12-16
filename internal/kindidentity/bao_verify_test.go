@@ -122,6 +122,9 @@ func TestBaoCertificateProjection(t *testing.T) {
 		if verifiedKindLeaf([]byte(leaf), role, ca, root, now) == nil || verifiedKindLeaf([]byte(public[role.name+".crt"]+public["root.crt"]), role, ca, root, now) == nil {
 			t.Fatalf("refused valid %s chain", role.name)
 		}
+		if role.namespace == "prt-kyverno" {
+			public[role.name+".crt"] = leaf
+		}
 		for _, edit := range []func(*x509.Certificate){
 			func(c *x509.Certificate) { c.Subject.CommonName = "arbitrary" },
 			func(c *x509.Certificate) { c.DNSNames = append(c.DNSNames, "*.svc") },
@@ -163,6 +166,14 @@ func TestBaoCertificateProjection(t *testing.T) {
 			return nil, errors.New("missing public file")
 		}
 		return []byte(value), nil
+	}
+	for _, name := range []string{"kyverno-admission", "kyverno-cleanup"} {
+		leaf := public[name+".crt"]
+		public[name+".crt"] += public[name+".issuer.crt"]
+		if _, err := verifiedPublications("prt-kyverno", now.Add(time.Hour), read); err == nil {
+			t.Fatalf("accepted a chain in the single-certificate Kyverno pair for %s", name)
+		}
+		public[name+".crt"] = leaf
 	}
 	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy", "prt-oci-publish", "prt-cnpg", "prt-kyverno", "prt-observability"} {
 		publications, err := verifiedPublications(ns, now.Add(time.Hour), read)

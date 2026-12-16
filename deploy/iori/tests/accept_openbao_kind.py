@@ -1,0 +1,644 @@
+#!/usr/bin/env python3
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+"""Accept the installed OpenBao Kind profile as a fresh synthetic user.
+
+Run on Linux with Python 3.10+, kubectl, Helm, the installed test mailbox,
+and the Iori client from the same unpacked package as the installation.
+The browser simulation uses verified HTTPS over local port-forwards.
+"""
+
+import argparse
+import base64
+from contextlib import ExitStack, contextmanager, suppress
+import hashlib
+import hmac
+import html
+import http.client
+import http.cookiejar
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from urllib import parse, request
+
+
+RELEASES = {
+    "prt-cert-manager": ("cert-manager",),
+    "prt-openbao": (
+        "iori-kind-certificates", "openbao-materials", "openbao", "bao-certificates",
+        "openbao-platform-controller", "openbao-jwt-authority",
+    ),
+    "prt-cnpg": ("bao-certificates", "cnpg"),
+    "prt-kaname": (
+        "bao-certificates", "bao-cnpg-profile", "kaname-mailbox", "iori-kind-identity",
+        "bao-agent-keys", "kaname", "kaname-auth-edge",
+    ),
+    "prt-iori": (
+        "bao-certificates", "bao-cnpg-profile", "iori-wal-record", "iori-postgres",
+        "bao-agent-keys", "iori",
+    ),
+    "prt-zot": ("bao-certificates", "zot-ca", "zot", "iori-launch-publisher"),
+    "prt-oci-publish": ("bao-certificates", "application-publisher"),
+    "prt-envoy": (
+        "gateway-api-crds", "envoy-crds", "bao-certificates", "bao-agent-keys",
+        "envoy", "envoy-class", "public-gw",
+    ),
+    "prt-observability": ("bao-certificates", "iori-victoria-operator", "iori-observability"),
+    "prt-kyverno": (
+        "bao-certificates", "bao-kyverno-profile", "iori-kyverno-rbac",
+        "iori-kyverno-zot-materials", "iori-kyverno",
+    ),
+}
+ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
+# The Kind publication and admin commands pin these Kaname subjects and roles.
+REGISTRATION_READER = "svadb6b252c4ed0dc58f"
+KIND_CONTROLLER = "svaf64f2e840c05dbaf8"
+APPLICATION_ROLES = {
+    "role02c272c55c094e54", "rol862867c9af78ae1ff", "rol125f4a663a1b4206d", "role154357b4cfd85be9",
+}
+WORKLOAD_USE_ROLE = "rol194df6dc521732ed8"
+KANAME = "https://kaname.prt-kaname.svc.cluster.local:9096"
+PORTALS = (
+    ("primary", "https://iori-api.prt-iori.svc.cluster.local"),
+    ("registration", "https://iori-registration-login.prt-iori.svc.cluster.local"),
+    ("vault", "https://iori-vault-portal.prt-iori.svc.cluster.local"),
+)
+CALLBACK_PORT = 48123  # The attached console's OAuth callback port is fixed.
+CALLBACK_ORIGIN = f"http://127.0.0.1:{CALLBACK_PORT}"
+
+FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]{1,5}) -> [0-9]{1,5}\r?\n")
+CONSOLE_PROMPT = re.compile(rb"(?m)^iori> ")
+PASSWORD_PROMPT = re.compile(rb"(?m)^Kaname password required on stdin\.\n")
+VERIFIED_EMAIL = re.compile(
+    rb"(?m)^Kaname registration complete\. Email verified: (iori-[a-f0-9]{32}@kaname-helm\.test)\n"
+)
+LOGIN_PROMPT = re.compile(
+    rb"(?m)^Open (https://\S+)\nConfirm the browser sign-in with code (\S+)\.\n"
+)
+PUT_PROMPT = re.compile(rb"(?m)^Enter file contents\. Finish with a single dot on its own line\.\n")
+CLI_REPLY_LIMIT = 256 * 1024
+HTTP_REPLY_LIMIT = 1024 * 1024
+
+
+class AcceptanceFailure(Exception):
+    """A diagnostic safe to show without exposing input or responses."""
+
+
+def require(condition, message):
+    if not condition:
+        raise AcceptanceFailure(message)
+
+
+def seconds_left(deadline, message):
+    remaining = deadline - time.monotonic()
+    require(remaining > 0, message)
+    return remaining
+
+
+def output(*args, timeout=20):
+    return subprocess.run(
+        args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=timeout, check=True,
+    ).stdout
+
+
+@contextmanager
+def running(args, *, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT):
+    process = subprocess.Popen(args, stdin=stdin, stdout=stdout, stderr=stderr, bufsize=0)
+    try:
+        yield process
+    finally:
+        try:
+            if process.poll() is None:
+                with suppress(ProcessLookupError):
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    with suppress(ProcessLookupError):
+                        process.kill()
+                    process.wait(timeout=5)
+        finally:
+            for pipe in (process.stdin, process.stdout):
+                if pipe is not None:
+                    pipe.close()
+
+
+@contextmanager
+def port_forward(kubectl, namespace, resource, remote_port, local_port=None):
+    ports = f"{local_port or ''}:{remote_port}"
+    # Use a temporary file so ongoing port-forward output cannot fill a pipe.
+    with tempfile.TemporaryFile() as messages, running(
+        (*kubectl, "port-forward", "-n", namespace, "--address=127.0.0.1", resource, ports),
+        stdin=subprocess.DEVNULL, stdout=messages, stderr=subprocess.DEVNULL,
+    ) as process:
+        deadline = time.monotonic() + 25
+        while True:
+            require(process.poll() is None, "local port-forward exited during startup")
+            match = FORWARD_READY.search(os.pread(messages.fileno(), 4096, 0))
+            if match:
+                bound_port = int(match[1])
+                require(local_port is None or bound_port == local_port, "wrong local port-forward port")
+                yield bound_port
+                return
+            time.sleep(min(0.1, seconds_left(deadline, "local port-forward did not become ready")))
+
+
+class AdminStream:
+    def __init__(self, process):
+        self.process = process
+        self.buffer = bytearray()
+        os.set_blocking(process.stdin.fileno(), False)
+
+    def send(self, text, timeout=15):
+        descriptor = self.process.stdin.fileno()
+        pending = memoryview((text + "\n").encode())
+        deadline = time.monotonic() + timeout
+        while pending:
+            message = "timed out sending CLI input"
+            _, writable, _ = select.select([], [descriptor], [], seconds_left(deadline, message))
+            require(writable, message)
+            try:
+                pending = pending[os.write(descriptor, pending):]
+            except BlockingIOError:
+                continue
+
+    def command(self, *words, timeout=15):
+        require(all(re.fullmatch(r"[a-zA-Z0-9_./:@=-]+", word) for word in words),
+                "invalid CLI argument in receipt")
+        self.send(" ".join(words), timeout=timeout)
+
+    def expect(self, pattern, timeout=25):
+        deadline = time.monotonic() + timeout
+        descriptor = self.process.stdout.fileno()
+        while True:
+            match = pattern.search(self.buffer)
+            prompt = CONSOLE_PROMPT.search(self.buffer)
+            require(prompt is None or (match is not None and match.start() <= prompt.start()),
+                    "console returned to its prompt before the expected reply")
+            if match:
+                require(match.end() <= CLI_REPLY_LIMIT, "CLI reply exceeded its size limit")
+                frame = bytes(self.buffer[:match.end()])
+                del self.buffer[:match.end()]
+                return frame
+            require(len(self.buffer) < CLI_REPLY_LIMIT, "CLI reply exceeded its size limit")
+            message = "timed out waiting for the CLI reply"
+            readable, _, _ = select.select([descriptor], [], [], seconds_left(deadline, message))
+            require(readable, message)
+            chunk = os.read(descriptor, 32768)
+            require(chunk, "CLI closed before the expected reply")
+            self.buffer.extend(chunk)
+
+    def reply(self, timeout=55):
+        frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
+        entries = [line for line in frame.splitlines() if line.startswith(b"{") and line.endswith(b"}")]
+        require(len(entries) == 1, "expected one JSON response from the console")
+        receipt = json.loads(entries[0])
+        require(isinstance(receipt, dict), "invalid console receipt")
+        return receipt
+
+    def put(self, name, document):
+        self.command("put", name)
+        self.expect(PUT_PROMPT)
+        self.send(json.dumps(document, separators=(",", ":")) + "\n.")
+        self.expect(CONSOLE_PROMPT)
+
+    def wait(self):
+        require(self.process.wait(timeout=10) == 0, "CLI returned a failing exit status")
+
+
+class Browser:
+    def __init__(self, ca, iori_port, kaname_port):
+        roots = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        roots.minimum_version = ssl.TLSVersion.TLSv1_2
+        roots.load_verify_locations(cadata=ca)
+        roots.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+        self.routes = {origin: (iori_port, roots) for _, origin in PORTALS}
+        self.routes[KANAME] = (kaname_port, roots)
+        self.routes[CALLBACK_ORIGIN] = (CALLBACK_PORT, None)
+        self.cookies = http.cookiejar.CookieJar()
+
+    def request(self, target, data=None, *, origin=None, form=False):
+        address = parse.urlsplit(target)
+        destination = f"{address.scheme}://{address.netloc}"
+        require(destination in self.routes and not address.fragment, "unexpected browser address")
+        port, roots = self.routes[destination]
+        headers = {"Host": address.netloc, "Connection": "close"}
+        body = None
+        if data is not None:
+            require(origin == destination and roots is not None, "unexpected form origin")
+            headers["Origin"] = origin
+            if form:
+                headers["Content-Type"] = "application/x-www-form-urlencoded"
+                body = parse.urlencode(data).encode()
+            else:
+                headers["Content-Type"] = "application/json"
+                body = json.dumps(data).encode()
+        req = request.Request(target, data=body, headers=headers)
+        self.cookies.add_cookie_header(req)
+        path = parse.urlunsplit(("", "", address.path, address.query, ""))
+        with ExitStack() as stack:
+            sock = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=20))
+            if roots is not None:
+                sock = stack.enter_context(roots.wrap_socket(sock, server_hostname=address.hostname))
+            client = http.client.HTTPConnection(address.hostname, address.port, timeout=20)
+            client.sock = sock
+            stack.callback(client.close)
+            client.request(req.get_method(), path, body, dict(req.header_items()))
+            reply = client.getresponse()
+            self.cookies.extract_cookies(reply, req)
+            raw = reply.read(HTTP_REPLY_LIMIT)
+            require(len(raw) < HTTP_REPLY_LIMIT, "browser response exceeded its size limit")
+            return reply.status, reply.getheader("Location"), raw
+
+    def kaname(self, path, data=None):
+        status, _, raw = self.request(KANAME + "/iam/v1/auth/" + path, data,
+                                      origin=KANAME if data is not None else None)
+        require(status == 200, f"Kaname authentication returned HTTP {status}")
+        return json.loads(raw)
+
+    def submit(self, path, form, **fields):
+        csrf = self.kaname("csrf?form=" + form)["csrfToken"]
+        return self.kaname(path, {**fields, "csrfToken": csrf})
+
+    def login(self, email, password):
+        status, _, page = self.request(KANAME + "/login")
+        require(status == 200 and b"second-factor-setup" in page, "Kaname login page unavailable")
+        result = self.submit("login", "login", email=email, password=password)
+        require(result["session"]["emailVerified"] is True, "new user is unverified")
+
+    def enroll_second_factor(self):
+        report = self.kaname("second-factor")
+        require(report["totp"]["enrolled"] is False, "fresh account already has an authenticator")
+        setup = self.submit("second-factor/enroll", "second-factor")
+        seed = base64.b32decode(setup["secret"])
+        csrf = self.kaname("csrf?form=second-factor")["csrfToken"]
+        # Generate a fresh code after the CSRF request, outside the last seconds of its window.
+        remaining = 30 - time.time() % 30
+        if remaining < 3:
+            time.sleep(remaining + 0.1)
+        digest = hmac.digest(seed, struct.pack(">Q", int(time.time()) // 30), hashlib.sha1)
+        offset = digest[-1] & 15
+        code = (int.from_bytes(digest[offset:offset + 4], "big") & 0x7fffffff) % 1000000
+        result = self.kaname("second-factor/confirm", {"code": f"{code:06d}", "csrfToken": csrf})
+        require(result["session"]["assuranceLevel"] == "2" and len(result["backupCodes"]) == 10,
+                "second factor enrollment did not reach ACR 2")
+
+    def approve(self, login_url, terminal_code, portal):
+        require(login_url.startswith(portal + "/cli/v1/sessions/"), "unexpected Iori login address")
+        current = login_url
+        for _ in range(8):
+            address = parse.urlsplit(current)
+            require(f"{address.scheme}://{address.netloc}" in (portal, KANAME), "unexpected OAuth origin")
+            status, location, raw = self.request(current)
+            if status == 200:
+                break
+            require(status in (302, 303) and location, f"OAuth redirect returned HTTP {status}")
+            current = parse.urljoin(current, location)
+        else:
+            raise AcceptanceFailure("OAuth redirect limit exceeded")
+        require(current == login_url, "approval page was not reached")
+        page = raw.decode()
+        require("<strong>" + html.escape(terminal_code) + "</strong>" in page, "approval codes differ")
+        action = re.search(r'<form method="post" action="([^"]+)">', page)
+        csrf = re.search(r'name="csrf" value="([^"]+)"', page)
+        approve_url = login_url + ":approve"
+        require(action and csrf and parse.urljoin(current, html.unescape(action[1])) == approve_url,
+                "unexpected approval form")
+        form = {"decision": "approve", "csrf": html.unescape(csrf[1])}
+        status, callback, _ = self.request(approve_url, form, origin=portal, form=True)
+        require(status == 303 and callback and callback.startswith(CALLBACK_ORIGIN + "/"),
+                "approval did not return the loopback callback")
+        require(self.request(callback)[0] == 200, "loopback OAuth callback failed")
+
+
+def worker_spec(image, *, bindings=None):
+    worker = {"componentId": "app", "kind": "worker", "replicas": 1, "image": image}
+    if bindings is None:
+        worker["command"] = {"values": ["/bin/sleep"]}
+        worker["args"] = {"values": ["3600"]}
+    else:
+        worker["bindings"] = bindings
+        worker["command"] = {"values": ["/bin/sh"]}
+        worker["args"] = {"values": ["-ec", (
+            'test "${#SMOKE_SECRET}" -eq 32 && test "${#SMOKE_CONFIG}" -eq 8 '
+            "&& echo iori-bindings-ok && exec /bin/sleep 3600"
+        )]}
+    return {"schemaVersion": "1", "components": [worker]}
+
+
+class Acceptance:
+    def __init__(self):
+        self.stage = "arguments"
+
+    def phase(self, name):
+        self.stage = name
+        print("CHECK", name, flush=True)
+
+    def read_kube(self, *args):
+        return json.loads(output(*self.kubectl, *args, "-o", "json"))
+
+    def command(self, console, phase, *args, timeout=75):
+        self.phase(phase)
+        console.command(*args)
+        receipt = console.reply(timeout=timeout)
+        require(not receipt.get("error") and not (receipt.get("operation") or {}).get("error"),
+                "user command returned an error")
+        return receipt
+
+    def run(self, context, client, registry):
+        self.kubectl = ("kubectl", "--context", context)
+        self.registry = registry
+        self.phase("verify the isolated Kind context")
+        current = output("kubectl", "config", "current-context").rstrip(b"\r\n")
+        require(current == context.encode(), "requested context differs from kubectl current-context")
+        self.phase("verify all 43 installed Helm releases")
+        releases = json.loads(output("helm", "--kube-context", context, "list", "-A", "-o", "json"))
+        expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
+        actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
+        require(len(releases) == 43 and actual == expected, "expected release inventory is not deployed")
+
+        with ExitStack() as stack:
+            self.phase("start loopback forwards to admin and public Envoy")
+            admin = (self.kubectl, "prt-iori", "pod/iori-admin-0")
+            gateway = (self.kubectl, "prt-envoy", "svc/public-gw-envoy")
+            admin_port = stack.enter_context(port_forward(*admin, 17240))
+            stack.enter_context(port_forward(*admin, CALLBACK_PORT, CALLBACK_PORT))
+            iori_port = stack.enter_context(port_forward(*gateway, 443))
+            kaname_port = stack.enter_context(port_forward(*gateway, 9096))
+            public = self.read_kube("-n", "prt-iori", "get", "configmap", "iori-admin-public")
+            browser = Browser(public["data"]["public-gateway-ca.crt"], iori_port, kaname_port)
+            attach = (str(client), "admin", "attach", "--port", str(admin_port))
+
+            self.phase("register a fresh user through admin")
+            password = secrets.token_urlsafe(26) + "!Qi7"
+            with running((*attach, "register", "--test-mailbox")) as process:
+                register = AdminStream(process)
+                register.expect(PASSWORD_PROMPT)
+                register.send(password)
+                self.phase("verify the email through the TLS test mailbox")
+                reply = register.expect(VERIFIED_EMAIL, timeout=105)
+                email = VERIFIED_EMAIL.search(reply)[1].decode()
+                register.wait()
+
+            self.phase("sign in on the public Kaname login page")
+            browser.login(email, password)
+            self.phase("enroll and verify the Kaname second factor at ACR 2")
+            browser.enroll_second_factor()
+
+            self.phase("open the private admin console")
+            with running((*attach, "console")) as process:
+                console = AdminStream(process)
+                console.expect(CONSOLE_PROMPT)
+                self.sign_in(console, browser)
+                projects = self.command(console, "read the personal default project", "project", "list")["projects"]
+                defaults = [project for project in projects if project["name"] == "default"]
+                require(len(defaults) == 1, "expected one personal default project")
+                self.deploy(console, defaults[0])
+                self.phase("close the private admin console")
+                console.command("exit")
+                console.wait()
+        print("PASS OpenBao Kind acceptance", flush=True)
+
+    def sign_in(self, console, browser):
+        for name, origin in PORTALS:
+            self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
+            options = () if name == "primary" else ("--" + name,)
+            console.command("auth", "login", "--acr", "2", *options)
+            prompt = LOGIN_PROMPT.search(console.expect(LOGIN_PROMPT))
+            browser.approve(prompt[1].decode(), prompt[2].decode(), origin)
+            receipt = console.reply()
+            require(receipt.get("profile") == "default" and receipt.get("expiresAt"), "sign-in was not saved")
+
+    def deploy(self, console, project):
+        project_id, account = project["projectId"], project["accountId"]
+        require(re.fullmatch(r"prj[a-z0-9]{17}", project_id) and re.fullmatch(r"acc[a-z0-9]{17}", account),
+                "unexpected project or account ID")
+        grant = ("project", "grant", "--project", project_id, "--confirm", project_id)
+        grants = self.command(console, "grant project view to the reader and controller", *grant)["grants"]
+        require(len(grants) == 2 and all(g["projectId"] == project_id and g["bindingId"] for g in grants)
+                and {g["subjectId"] for g in grants} == {REGISTRATION_READER, KIND_CONTROLLER},
+                "project grants differ from the installed Kind profile")
+        operation = self.command(
+            console, "reserve the application and environment", "app", "create", "--project", project_id,
+            "--name", "alpine-smoke", "--env-name", "staging", "--reserve-only", "--intent-file", "first.intent.json",
+        )["operation"]
+        created = operation["response"]
+        app, env = created["application"]["applicationId"], created["initialEnvironment"]["environmentId"]
+        require(re.fullmatch(r"iap-[a-z0-9]{17}", app) and re.fullmatch(r"ien-[a-z0-9]{17}", env),
+                "invalid application or environment ID")
+        require(all(item["accountId"] == account and item["projectId"] == project_id and item["applicationId"] == app
+                    for item in (created["application"], created["initialEnvironment"])), "reservation changed scope")
+        require(re.fullmatch(r"[a-zA-Z0-9_-]+", operation["id"]), "invalid reservation ID")
+        grants = self.command(console, "grant the reserved application scope", *grant,
+                              "--reservation", operation["id"])["grants"]
+        require(len(grants) == 4 and all(g["bindingId"] for g in grants)
+                and {g["roleId"] for g in grants} == APPLICATION_ROLES, "application grants are incomplete")
+        registration = self.command(
+            console, "register application, environment and workload identity", "resume", "--intent-file",
+            "first.intent.json", timeout=140,
+        )["operation"]["response"]
+        require(registration["result"] in ("confirmed", "already_confirmed"), "registration was not confirmed")
+        assignment = self.command(
+            console, "assign the environment for the first time", "env", "assign", "--env", env,
+            "--controller", KIND_CONTROLLER, "--expected-generation", "0", "--intent-file", "assignment.intent.json",
+        )["operation"]["response"]
+        require(assignment["generation"] == "1", "initial assignment did not reach generation 1")
+        source = f"{self.registry}/iori/imports/alpine@{ALPINE_DIGEST}"
+        image = self.command(console, "import and publish the signed OCI manifest", "image", "import",
+                             "--app", app, "--source", source, timeout=265)["image"]
+        require(image == f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{ALPINE_DIGEST}",
+                "published image address or digest differs")
+
+        self.phase("stage one worker in the private console")
+        console.put("spec.yaml", worker_spec(image))
+        spec = ("--env", env, "--spec", "spec.yaml")
+        valid = self.command(console, "validate the worker specification and image", "spec", "validate", *spec)
+        require(valid["valid"] is True, "invalid worker specification")
+        saved = self.command(console, "deploy the first revision", "deploy", *spec,
+                             "--intent-file", "deploy.intent.json", timeout=100)
+        revision = saved["revision"]
+        require(re.fullmatch(r"[1-9][0-9]*", revision), "invalid first revision")
+        self.observe(console, env, revision)
+
+        self.phase("verify the Deployment, workload identity, and available replica")
+        deployment = self.read_kube("-n", account, "get", "deployment", env)
+        template = deployment["spec"]["template"]["spec"]
+        require(deployment["status"].get("availableReplicas") == 1 and template["serviceAccountName"] == app
+                and any(container["image"] == image for container in template["containers"]),
+                "Deployment read-back differs from the accepted worker")
+        self.bindings_trial(console, account, app, env, image, revision)
+
+    def observe(self, console, env, revision):
+        self.phase("observe the desired worker revision")
+        deadline = time.monotonic() + 8 * 60
+        message = "worker revision did not become ready within eight minutes"
+        while True:
+            console.command("status", "--env", env, "--revision", revision,
+                            timeout=min(15, seconds_left(deadline, message)))
+            status = console.reply(timeout=min(30, seconds_left(deadline, message)))
+            state = status.get("result"), status.get("state")
+            require(all(value is None or (isinstance(value, str) and re.fullmatch(r"[a-z_]+", value))
+                        for value in state), "invalid worker revision status")
+            if state == ("ready", "ready"):
+                break
+            time.sleep(min(5, seconds_left(deadline, message)))
+        require(status["currentAssignmentGeneration"] == "1" and status["desiredRevision"] == revision
+                and status["revision"] == revision, "ready status refers to a different revision or assignment")
+
+    def item(self, console, env, kind, key, old_size, new_size):
+        self.phase("stage private " + kind + " input")
+        console.put(kind + "-v1.json", {key: secrets.token_hex(old_size // 2)})
+        created = self.command(
+            console, "create the " + kind + " in OpenBao", kind, "create", "--env", env, "--name", "smoke-" + kind,
+            "--values-file", kind + "-v1.json", "--intent-file", kind + "-v1.intent.json",
+        )["operation"]
+        item = created["response"]["item"]
+        item_id = item["id"]
+        prefix = "ise-" if kind == "secret" else "icf-"
+        require(re.fullmatch(prefix + r"[a-z0-9]{17}", item_id) and item["kind"] == kind
+                and item["version"] == "1" and item["keys"] == [key] and item["registration"] == "pending"
+                and "values" not in item, "unexpected creation receipt")
+        registered = self.command(console, "register the " + kind + " in Kaname", kind, "confirm-registration",
+                                  "--operation", created["id"])["operation"]["response"]
+        require(registered["itemId"] == item_id and registered["createOperationId"] == created["id"]
+                and registered["kind"] == kind, "unexpected registration receipt")
+        target = ("--app-intent", "first.intent.json", "--env", env, "--" + kind, item_id)
+        grant = self.command(console, "grant the " + kind + " to the enrolled workload", "workload", "grant", *target)
+        require(grant["environmentId"] == env and grant["roleId"] == WORKLOAD_USE_ROLE and grant["status"] == "ACTIVE"
+                and grant["target"]["id"] == item_id, "unexpected workload grant")
+        checked = self.command(console, "verify the exact " + kind + " grant", "workload", "grant", *target,
+                               "--binding", grant["bindingId"])
+        require(checked["bindingId"] == grant["bindingId"] and checked["serviceAccountId"] == grant["serviceAccountId"],
+                "workload grant read-back differs")
+        self.phase("stage version 2 of the " + kind)
+        console.put(kind + "-v2.json", {key: secrets.token_hex(new_size // 2)})
+        updated = self.command(
+            console, "advance the " + kind + " to version 2", kind, "update", "--" + kind, item_id,
+            "--expected-version", "1", "--values-file", kind + "-v2.json", "--intent-file", kind + "-v2.intent.json",
+        )["operation"]["response"]["item"]
+        require(updated["id"] == item_id and updated["version"] == "2" and updated["registration"] == "registered"
+                and updated["keys"] == [key] and "values" not in updated, "unexpected item update receipt")
+        binding = {"kind": kind, "envName": "SMOKE_" + kind.upper(), "ref": {"id": item_id, "version": "1"}, "key": key}
+        return binding, target, grant
+
+    def bindings_trial(self, console, account, app, env, image, first):
+        secret, secret_target, secret_grant = self.item(console, env, "secret", "token", 32, 48)
+        config, config_target, config_grant = self.item(console, env, "config", "marker", 8, 12)
+        require(secret_grant["serviceAccountId"] == config_grant["serviceAccountId"]
+                and secret_grant["bindingId"] != config_grant["bindingId"], "expected two grants for one workload")
+        self.phase("stage the worker with version 1 bindings")
+        console.put("bindings.yaml", worker_spec(image, bindings=[secret, config]))
+        spec = ("--env", env, "--spec", "bindings.yaml")
+        valid = self.command(console, "validate the pinned bindings", "spec", "validate", *spec)
+        require(valid["valid"] is True, "invalid worker bindings")
+        saved = self.command(console, "deploy the revision with pinned bindings", "deploy", *spec,
+                             "--intent-file", "bound.intent.json", timeout=110)
+        revision = saved["revision"]
+        require(int(revision) == int(first) + 1, "the bound revision was not committed")
+        self.observe(console, env, revision)
+        self.verify_delivery(account, app, image)
+
+        for kind, target, grant in (("secret", secret_target, secret_grant), ("config", config_target, config_grant)):
+            receipt = self.command(console, "revoke the exact " + kind + " grant", "workload", "revoke",
+                                   *target, "--binding", grant["bindingId"])
+            require(receipt["status"] == "REVOKED" and receipt["bindingId"] == grant["bindingId"],
+                    "unexpected revocation receipt")
+        rollback = self.command(console, "roll back to the worker without bindings", "rollback", "--env", env,
+                                "--to", first, "--intent-file", "revert.intent.json", timeout=105)
+        require(int(rollback["revision"]) == int(revision) + 1, "rollback did not create a new revision")
+        self.observe(console, env, rollback["revision"])
+
+    def verify_delivery(self, account, app, image):
+        self.phase("verify delivery identity and version 1 consumption")
+        pods = self.read_kube("-n", account, "get", "pods")["items"]
+        delivered = False
+        for pod in pods:
+            metadata, spec = pod["metadata"], pod["spec"]
+            if metadata.get("deletionTimestamp") or spec.get("serviceAccountName") != app:
+                continue
+            init = pod.get("status", {}).get("initContainerStatuses", [])
+            if not any(c["name"] == "iori-delivery" and c["state"].get("terminated", {}).get("exitCode") == 0
+                       for c in init):
+                continue
+            require(metadata.get("annotations", {}).get("iori.pro-robotech.io/vault-delivery") == "kaname-jwt"
+                    and not any("secret" in v for v in spec.get("volumes", [])), "unexpected delivery route")
+            workers = [c for c in spec["containers"] if c["image"] == image]
+            require(len(workers) == 1, "expected the worker container in the delivered Pod")
+            worker = workers[0]
+            require(all(e["name"] not in ("SMOKE_SECRET", "SMOKE_CONFIG") for e in worker.get("env", [])),
+                    "a binding surfaced in the Pod specification")
+            logs = output(*self.kubectl, "logs", "-n", account, metadata["name"], "-c", worker["name"], "--tail=8")
+            require(b"iori-bindings-ok" in logs.splitlines(), "worker did not verify version 1 of both bindings")
+            delivered = True
+        require(delivered, "no Pod successfully delivered the pinned bindings")
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse normally echoes malformed arguments, which may include private data.
+        raise AcceptanceFailure("specify --context, --package and --registry. See --help.")
+
+
+def arguments():
+    parser = ArgumentParser(description=__doc__.splitlines()[0], allow_abbrev=False)
+    parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
+    parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
+    parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
+    args = parser.parse_args()
+    require(re.fullmatch(r"kind-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", args.context),
+            "--context must name an isolated kind cluster")
+    address, _, port = args.registry.partition(":")
+    registry_error = "--registry must be a reachable IPv4:port authority"
+    try:
+        ip = ipaddress.IPv4Address(address)
+    except ipaddress.AddressValueError:
+        raise AcceptanceFailure(registry_error) from None
+    require(re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535
+            and ip.packed[0] != 0 and not (ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved),
+            registry_error)
+    package = args.package.resolve()
+    client = package / "bin" / "iori"
+    require((package / "SHA256SUMS").is_file() and client.is_file() and client.resolve() == client
+            and os.access(client, os.X_OK), "--package must contain its executable bin/iori and SHA256SUMS")
+    return args.context, client, args.registry
+
+
+def main():
+    acceptance = Acceptance()
+    try:
+        acceptance.run(*arguments())
+        return 0
+    except AcceptanceFailure as error:
+        reason = str(error)
+    except subprocess.TimeoutExpired:
+        reason = "timed out waiting for a local command to exit"
+    except subprocess.CalledProcessError:
+        reason = "a local read command failed"
+    except ssl.SSLCertVerificationError:
+        reason = "public TLS certificate verification failed"
+    except TimeoutError:
+        reason = "local I/O timed out"
+    except KeyboardInterrupt:
+        print("STOP", acceptance.stage, file=sys.stderr)
+        return 130
+    except Exception as error:
+        # Exception text can contain commands, private JSON, URLs and credentials.
+        reason = "unexpected " + type(error).__name__
+    print("FAIL", acceptance.stage, reason, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

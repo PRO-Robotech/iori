@@ -73,6 +73,8 @@ V52_HELM_ADDITIONS = (
     "deploy/iori/tests/bao_api.py",
     "deploy/iori/tests/bao_controller.py",
     "deploy/iori/tests/bao_install.py",
+    "deploy/iori/tests/accept_openbao_kind.py",
+    "deploy/iori/tests/test_accept_openbao_kind.py",
     "deploy/iori/tests/bao_delivery.py",
     "deploy/iori/tests/bao_projection.py",
     "deploy/iori/tests/bao_proxy.py",

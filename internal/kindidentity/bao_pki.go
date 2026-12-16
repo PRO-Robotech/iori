@@ -26,7 +26,7 @@ const (
 	kindPKIRootName        = "Iori Kind Root CA"
 	kindPKIRootTTL         = 365 * 24 * time.Hour
 	kindPKICATTL           = 90 * 24 * time.Hour
-	kindDatabaseAnchorTTL  = kindPKICATTL - 24*time.Hour
+	kindSameKeyAnchorTTL   = kindPKICATTL - 24*time.Hour
 	kindPKILeafTTL         = "24h"
 	kindPublisherNamespace = "prt-oci-publish"
 	kindPublisherServer    = "application-publisher-server"
@@ -182,6 +182,7 @@ type kindPKIIssuerData struct {
 	Certificate string          `json:"certificate"`
 	IssuingCA   string          `json:"issuing_ca"`
 	Chain       []string        `json:"ca_chain"`
+	Usage       string          `json:"usage"`
 	IssuerID    string          `json:"issuer_id"`
 	KeyID       string          `json:"key_id"`
 	PrivateKey  json.RawMessage `json:"private_key"`
@@ -233,11 +234,18 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 				return nil, fmt.Errorf("OpenBao Kind %s: %w", role.name, err)
 			}
 		}
-		if err := b.configureKindPKILeaf(ctx, token, mount, role, intermediate.IssuerID); err != nil {
+		signer := intermediate.IssuerID
+		if kyvernoLeafOnly(role) {
+			signer, err = b.kyvernoLeafIssuer(ctx, token, mount, intermediate, rootCA)
+			if err != nil {
+				return nil, fmt.Errorf("OpenBao Kind %s: %w", role.name, err)
+			}
+		}
+		if err := b.configureKindPKILeaf(ctx, token, mount, role, signer); err != nil {
 			return nil, err
 		}
 		anchors[role.authority+".ca.crt"] = intermediate.Certificate
-		issuers[role.authority] = intermediate.IssuerID
+		issuers[role.authority] = signer
 	}
 	// The maintenance listener must never accept workload certificates.
 	// Prepare its trust anchor without issuing an operator identity or giving
@@ -357,6 +365,47 @@ func isDatabaseIssuer(authority string) bool {
 	return authority == "kaname-postgres" || authority == "iori-postgres"
 }
 
+func kyvernoLeafOnly(role kindPKIRole) bool {
+	return role.namespace == "prt-kyverno" && role.name == role.authority &&
+		(role.name == "kyverno-admission" || role.name == "kyverno-cleanup")
+}
+
+// Kyverno v1.20.0 requires exactly one PEM block in the serving tls.crt.
+// cert-manager omits a self-signed end of the chain. Use a second certificate
+// for the SAME non-exportable issuing key, name and SKI. The trust distributed
+// to the webhooks remains the original platform-signed intermediate.
+func (b baoClient) kyvernoLeafIssuer(ctx context.Context, token, mount string, issuer kindPKIIssuerData, root *x509.Certificate) (string, error) {
+	authority := strings.TrimPrefix(mount, "pki-")
+	intermediate, err := kindIntermediate(root, issuer.Certificate, authority, time.Now())
+	if err != nil || (authority != "kyverno-admission" && authority != "kyverno-cleanup") {
+		return "", errors.New("invalid OpenBao Kyverno issuer")
+	}
+	anchor, id, err := b.sameKeyIssuer(ctx, token, mount, issuer, intermediate)
+	if err != nil {
+		return "", err
+	}
+	// Automatic discovery can include both representations of the same key.
+	// Limit only this issuer's presentation. Keep the default issuer intact.
+	if err := b.writeKindPKI(ctx, token, mount+"/issuer/"+id, map[string]any{
+		"manual_chain": []string{id}, "usage": []string{"issuing-certificates"},
+	}, nil); err != nil {
+		return "", err
+	}
+	var stored kindPKIResponse[kindPKIIssuerData]
+	if err := b.call(ctx, http.MethodGet, mount+"/issuer/"+id, token, nil, &stored); err != nil {
+		return "", err
+	}
+	defer clear(stored.Data.PrivateKey)
+	if stored.Data.Usage != "read-only,issuing-certificates" && stored.Data.Usage != "issuing-certificates" {
+		return "", errors.New("unexpected OpenBao Kyverno issuer usage")
+	}
+	if len(stored.Data.PrivateKey) != 0 || stored.Data.IssuerID != id || stored.Data.KeyID != issuer.KeyID ||
+		!sameKindPKICert(stored.Data.Certificate, anchor) || len(stored.Data.Chain) != 1 || !sameKindPKICert(stored.Data.Chain[0], anchor) {
+		return "", fmt.Errorf("unexpected OpenBao Kyverno issuer or chain length (%d certificates)", len(stored.Data.Chain))
+	}
+	return id, nil
+}
+
 // PostgreSQL uses OpenSSL without partial-chain verification. Publish the
 // self-signed representation of this database's issuing key for its trust
 // store. Never give PostgreSQL the platform root: both DBs use the same
@@ -367,24 +416,13 @@ func (b baoClient) databaseAnchor(ctx context.Context, token, mount string, issu
 	if err != nil || !isDatabaseIssuer(authority) {
 		return "", errors.New("invalid OpenBao database issuer")
 	}
-	var generated kindPKIResponse[kindPKIIssuerData]
-	if err := b.writeKindPKI(ctx, token, mount+"/root/generate/existing", map[string]any{
-		"common_name": intermediate.Subject.CommonName, "key_ref": issuer.KeyID, "format": "pem",
-		"ttl": kindDatabaseAnchorTTL.String(), "max_path_length": 0, "exclude_cn_from_sans": true,
-	}, &generated); err != nil {
+	anchor, id, err := b.sameKeyIssuer(ctx, token, mount, issuer, intermediate)
+	if err != nil {
 		return "", err
-	}
-	candidate := generated.Data
-	defer clear(candidate.PrivateKey)
-	anchor, err := kindDatabaseAnchor(intermediate, candidate.Certificate, time.Now())
-	if err != nil || len(candidate.PrivateKey) != 0 || candidate.KeyID != issuer.KeyID ||
-		!entityID.MatchString(candidate.IssuerID) || candidate.IssuerID == issuer.IssuerID ||
-		!sameKindPKICert(candidate.IssuingCA, anchor) || time.Until(anchor.NotAfter) < kindDatabaseAnchorTTL-2*time.Minute {
-		return "", errors.New("invalid OpenBao database trust anchor")
 	}
 	// The temporary issuer is never used to sign leaves. Remove only its
 	// certificate record and verify the shared key and original chain again.
-	if err := b.call(ctx, http.MethodDelete, mount+"/issuer/"+candidate.IssuerID, token, nil, nil); err != nil {
+	if err := b.call(ctx, http.MethodDelete, mount+"/issuer/"+id, token, nil, nil); err != nil {
 		return "", err
 	}
 	var stored kindPKIResponse[kindPKIIssuerData]
@@ -397,6 +435,25 @@ func (b baoClient) databaseAnchor(ctx context.Context, token, mount string, issu
 		return "", errors.New("unexpected OpenBao database issuing chain")
 	}
 	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: anchor.Raw})), nil
+}
+
+func (b baoClient) sameKeyIssuer(ctx context.Context, token, mount string, issuer kindPKIIssuerData, intermediate *x509.Certificate) (*x509.Certificate, string, error) {
+	var generated kindPKIResponse[kindPKIIssuerData]
+	if err := b.writeKindPKI(ctx, token, mount+"/root/generate/existing", map[string]any{
+		"common_name": intermediate.Subject.CommonName, "key_ref": issuer.KeyID, "format": "pem",
+		"ttl": kindSameKeyAnchorTTL.String(), "max_path_length": 0, "exclude_cn_from_sans": true,
+	}, &generated); err != nil {
+		return nil, "", err
+	}
+	candidate := generated.Data
+	defer clear(candidate.PrivateKey)
+	anchor, err := sameKeyAnchor(intermediate, candidate.Certificate, time.Now())
+	if err != nil || len(candidate.PrivateKey) != 0 || candidate.KeyID != issuer.KeyID ||
+		!entityID.MatchString(candidate.IssuerID) || candidate.IssuerID == issuer.IssuerID ||
+		!sameKindPKICert(candidate.IssuingCA, anchor) || time.Until(anchor.NotAfter) < kindSameKeyAnchorTTL-2*time.Minute {
+		return nil, "", errors.New("invalid OpenBao issuer certificate for the existing key")
+	}
+	return anchor, candidate.IssuerID, nil
 }
 
 func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string, role kindPKIRole, issuerID string) error {

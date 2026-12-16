@@ -36,7 +36,7 @@ func TestCNPGPublicAuthorityTrustsOnlyItsPostgresIssuer(t *testing.T) {
 		key := kindPKITestKey(t)
 		name := "Iori Kind " + authority + " CA"
 		issuer := kindPKITestCA(t, name, serial, 0, now, kindPKICATTL, key, root, rootKey)
-		anchor := kindPKITestCA(t, name, serial+1, 0, now, kindDatabaseAnchorTTL, key, nil, key)
+		anchor := kindPKITestCA(t, name, serial+1, 0, now, kindSameKeyAnchorTTL, key, nil, key)
 		return trustPair{issuer, anchor, cnpgTestLeaf(t, issuer, key, now, serial+2)}
 	}
 	iori := makePair("iori-postgres", 10)
@@ -65,7 +65,7 @@ func TestCNPGPublicAuthorityTrustsOnlyItsPostgresIssuer(t *testing.T) {
 				{rootPEM, issuerPEM, kindPKIPublicPEM(pair.foreign.anchor), now},
 				{rootPEM, issuerPEM, issuerPEM, now},
 				{rootPEM, issuerPEM, anchorPEM + rootPEM, now},
-				{rootPEM, issuerPEM, anchorPEM, now.Add(kindDatabaseAnchorTTL)},
+				{rootPEM, issuerPEM, anchorPEM, now.Add(kindSameKeyAnchorTTL)},
 			} {
 				if _, err := cnpgPublicAuthority([]byte(candidate.root), []byte(candidate.issuer), []byte(candidate.anchor), pair.authority, candidate.at); err == nil {
 					t.Fatal("accepted an invalid PostgreSQL CA chain")

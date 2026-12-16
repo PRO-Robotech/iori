@@ -355,21 +355,35 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 					"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
 				}},
 			)
-			if strings.HasSuffix(profile.authority, "-postgres") {
+			if strings.HasSuffix(profile.authority, "-postgres") || profile.namespace == "prt-kyverno" {
 				anchor := kindPKITestCA(t, caName, int64(500+i), 0, now, 89*24*time.Hour, key, nil, key)
 				anchorPEM := kindPKIPublicPEM(anchor)
 				anchorID := kindPKITestID(500 + i)
-				anchors[profile.authority+".anchor.crt"] = anchorPEM
 				steps = append(steps,
 					post(path+"/root/generate/existing", map[string]any{
 						"common_name": caName, "key_ref": keyID, "format": "pem",
 						"ttl": "2136h0m0s", "max_path_length": 0, "exclude_cn_from_sans": true,
 					}, map[string]any{"certificate": anchorPEM, "issuing_ca": anchorPEM, "issuer_id": anchorID, "key_id": keyID}),
-					kindPKITestStep{method: http.MethodDelete, path: path + "/issuer/" + anchorID},
-					kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
-						"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
-					}},
 				)
+				if profile.namespace == "prt-kyverno" {
+					steps = append(steps, post(path+"/issuer/"+anchorID, map[string]any{
+						"manual_chain": []string{anchorID}, "usage": []string{"issuing-certificates"},
+					}, nil))
+					steps = append(steps, kindPKITestStep{method: http.MethodGet, path: path + "/issuer/" + anchorID, reply: map[string]any{
+						"usage":       "read-only,issuing-certificates",
+						"certificate": anchorPEM, "ca_chain": []string{anchorPEM}, "issuer_id": anchorID, "key_id": keyID,
+					}})
+					signerID = anchorID
+					issuerIDs[profile.authority] = anchorID
+				} else {
+					anchors[profile.authority+".anchor.crt"] = anchorPEM
+					steps = append(steps,
+						kindPKITestStep{method: http.MethodDelete, path: path + "/issuer/" + anchorID},
+						kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
+							"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
+						}},
+					)
+				}
 			}
 		}
 		if profile.name == "" {

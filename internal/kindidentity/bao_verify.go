@@ -43,12 +43,16 @@ func kindDatabaseAnchor(intermediate *x509.Certificate, data string, now time.Ti
 	if intermediate == nil || (intermediate.Subject.CommonName != "Iori Kind kaname-postgres CA" && intermediate.Subject.CommonName != "Iori Kind iori-postgres CA") {
 		return nil, errors.New("unexpected database CA")
 	}
-	anchor, err := trustedKindCA(data, intermediate.Subject.CommonName, kindDatabaseAnchorTTL, 0, now)
+	return sameKeyAnchor(intermediate, data, now)
+}
+
+func sameKeyAnchor(intermediate *x509.Certificate, data string, now time.Time) (*x509.Certificate, error) {
+	anchor, err := trustedKindCA(data, intermediate.Subject.CommonName, kindSameKeyAnchorTTL, 0, now)
 	if err != nil || !bytes.Equal(anchor.RawIssuer, anchor.RawSubject) || anchor.CheckSignatureFrom(anchor) != nil ||
 		!bytes.Equal(anchor.RawSubject, intermediate.RawSubject) || !bytes.Equal(anchor.SubjectKeyId, intermediate.SubjectKeyId) ||
 		!bytes.Equal(anchor.RawSubjectPublicKeyInfo, intermediate.RawSubjectPublicKeyInfo) ||
 		anchor.NotBefore.Before(intermediate.NotBefore) || !anchor.NotAfter.Before(intermediate.NotAfter) {
-		return nil, errors.New("unexpected database CA public key, identity or lifetime")
+		return nil, errors.New("unexpected CA public key, identity or lifetime")
 	}
 	return anchor, nil
 }
@@ -233,6 +237,9 @@ func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, 
 		chain, err := read(role.name + ".crt")
 		if err != nil {
 			return nil, fmt.Errorf("missing %s leaf certificate", role.name)
+		}
+		if kyvernoLeafOnly(role) && len(decodeKindPKIPEM(string(chain), "CERTIFICATE")) == 0 {
+			return nil, fmt.Errorf("%s requires exactly one serving certificate", role.name)
 		}
 		leaf := verifiedKindLeaf(chain, role, issuer, root, now)
 		if leaf == nil {
