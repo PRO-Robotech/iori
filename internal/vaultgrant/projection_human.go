@@ -48,14 +48,17 @@ func (r HumanProjectionRequest) valid() bool {
 		jwsv1.ValidJTI(r.AttemptID) && (r.After == nil || validHumanProjectionScope(*r.After))
 }
 
-func (p HumanProjectionPage) valid(after *ProjectionIntentEnrollment, primary string) bool {
-	if p.Enrollments == nil || len(p.Enrollments) > store.MaxVaultHumanProjectionPage {
+// Matches verifies page boundaries and the bound primary client before a
+// reconciler uses or advances a metadata-only page.
+func (p HumanProjectionPage) Matches(after *ProjectionIntentEnrollment, primaryClientID string) bool {
+	if p.Enrollments == nil || len(p.Enrollments) > store.MaxVaultHumanProjectionPage ||
+		(after != nil && (!validHumanProjectionScope(*after) || after.PrimaryClientID != primaryClientID)) {
 		return false
 	}
 	previous := after
 	for i := range p.Enrollments {
 		scope := &p.Enrollments[i]
-		if !validHumanProjectionScope(*scope) || scope.PrimaryClientID != primary ||
+		if !validHumanProjectionScope(*scope) || scope.PrimaryClientID != primaryClientID ||
 			(previous != nil && compareHumanProjectionScopes(*scope, *previous) <= 0) {
 			return false
 		}

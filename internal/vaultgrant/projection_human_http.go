@@ -65,7 +65,7 @@ func (h *projectionAuthorityHandler) serveHumanProjection(ctx context.Context, w
 	if result.Next != nil {
 		page.Next = new(humanProjectionEnrollment(*result.Next, primary))
 	}
-	if !page.valid(packet.After, primary) {
+	if !page.Matches(packet.After, primary) {
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -141,7 +141,7 @@ func (c *HumanProjectionClient) ReadHumanProjectionPage(ctx context.Context, inp
 	} else if len(reply.Enrollments) != 0 {
 		primary = reply.Enrollments[0].PrimaryClientID
 	}
-	if !reply.HumanProjectionPage.valid(input.After, primary) {
+	if !reply.HumanProjectionPage.Matches(input.After, primary) {
 		return nil, vaultkv.ErrUnavailable
 	}
 	return &reply.HumanProjectionPage, nil
