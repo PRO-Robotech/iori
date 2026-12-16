@@ -95,6 +95,20 @@ extraObjects:
           from:
             - namespaceSelector:
                 matchLabels:
+                  kubernetes.io/metadata.name: prt-kaname
+              podSelector:
+                matchLabels:
+                  app: kaname
+                  iori.pro-robotech.io/bao-key-reader: kaname
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-api
+                  app.kubernetes.io/instance: iori-api
+            - namespaceSelector:
+                matchLabels:
                   kubernetes.io/metadata.name: prt-cert-manager
               podSelector:
                 matchLabels:

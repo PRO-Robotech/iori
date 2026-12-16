@@ -114,6 +114,9 @@ func (b baoClient) call(ctx context.Context, method, path, token string, body []
 		return fmt.Errorf("local OpenBao listener unavailable for %s", path)
 	}
 	defer res.Body.Close()
+	if method == http.MethodGet && path == FoundationKVConfigPath && res.StatusCode == http.StatusBadRequest {
+		return errFoundationNotReady
+	}
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("OpenBao %s returned HTTP %d", path, res.StatusCode)
 	}

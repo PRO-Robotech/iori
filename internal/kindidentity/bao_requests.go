@@ -110,6 +110,12 @@ func (b baoClient) accessor(ctx context.Context, token, mount, kind string) (str
 func (b baoClient) configure(ctx context.Context, plan []baoRequest, token string) error {
 	var jwtMount, certMount, entity, role string
 	for _, step := range plan {
+		if step.Path == FoundationKVConfigPath {
+			if err := b.requirePlatformCAS(ctx, token, step.Data); err != nil {
+				return err
+			}
+			continue
+		}
 		payload := step.Data
 		if bytes.Contains(payload, []byte(jwtAccessor)) {
 			payload = bytes.ReplaceAll(payload, []byte(jwtAccessor), []byte(jwtMount))

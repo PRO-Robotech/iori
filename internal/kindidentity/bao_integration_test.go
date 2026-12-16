@@ -18,8 +18,8 @@ import (
 	"time"
 )
 
-// TestOpenBaoNativeFoundation exercises the release daemon in memory on
-// loopback. No credentials or shares are written to disk or passed on argv.
+// TestOpenBaoNativeFoundation exercises the release daemon on loopback.
+// Only the encrypted database is stored in the temporary working directory.
 func TestOpenBaoNativeFoundation(t *testing.T) {
 	binary := os.Getenv("IORI_TEST_OPENBAO_2_7_3")
 	if binary == "" {
@@ -43,7 +43,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	ln.Close()
 	dir := t.TempDir()
 	config := filepath.Join(dir, "server.hcl")
-	raw := fmt.Sprintf("disable_mlock = true\napi_addr = \"http://%s\"\nstorage \"inmem\" {}\nlistener \"tcp\" {\n address = \"%s\"\n tls_disable = true\n}\n", addr, addr)
+	raw := fmt.Sprintf("disable_mlock = true\napi_addr = \"http://%s\"\nstorage \"pebbledb\" {\n path = %q\n}\nlistener \"tcp\" {\n address = \"%s\"\n tls_disable = true\n}\n", addr, filepath.Join(dir, "data"), addr)
 	if err := os.WriteFile(config, []byte(raw), 0600); err != nil {
 		t.Fatal(err)
 	}

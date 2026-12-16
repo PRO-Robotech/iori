@@ -19,9 +19,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
+	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller> | iori-adapter <verify-bao-certificates|initialize-platform-keys> NAMESPACE"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|install-kaname-hook> | iori-adapter <verify-bao-certificates|initialize-platform-keys> NAMESPACE | iori-adapter kaname-serve serve"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -72,13 +73,24 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if mode == "install-openbao-hook" || mode == "openbao-post-start" {
+	if mode == "kaname-serve" {
+		if len(args) != 2 || args[1] != "serve" {
+			fmt.Fprintln(stderr, "usage: iori-adapter kaname-serve serve")
+			return 2
+		}
+		if err := platformsecrets.ServeKaname(); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if mode == "install-openbao-hook" || mode == "install-kaname-hook" || mode == "openbao-post-start" {
 		if len(args) != 1 {
 			fmt.Fprintln(stderr, usage)
 			return 2
 		}
 		var err error
-		if mode == "install-openbao-hook" {
+		if mode == "install-openbao-hook" || mode == "install-kaname-hook" {
 			err = adapterstage.Install("/var/run/iori/hook")
 		} else {
 			attempt, cancel := context.WithTimeout(ctx, 4*time.Minute)

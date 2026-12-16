@@ -4,14 +4,64 @@
 package kindidentity
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
+
+var errFoundationNotReady = errors.New("OpenBao platform KV configuration is not readable (HTTP 400)")
+
+// OpenBao KV v2 performs a background upgrade on mount, even on a new
+// volume. It can return 400 during this window. Poll only the read, perform
+// the write once and confirm the setting before granting any application role.
+func (b baoClient) requirePlatformCAS(ctx context.Context, token string, body []byte) error {
+	wait, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	read := func(ctx context.Context) (bool, error) {
+		var cfg struct {
+			Data struct {
+				Required *bool `json:"cas_required"`
+			} `json:"data"`
+		}
+		if err := b.call(ctx, http.MethodGet, FoundationKVConfigPath, token, nil, &cfg); err != nil {
+			return false, err
+		}
+		if cfg.Data.Required == nil {
+			return false, errors.New("OpenBao KV v2 did not declare CAS support")
+		}
+		return *cfg.Data.Required, nil
+	}
+	for {
+		required, err := read(wait)
+		if err == nil {
+			if required {
+				return nil
+			}
+			break
+		}
+		if !errors.Is(err, errFoundationNotReady) {
+			return err
+		}
+		select {
+		case <-wait.Done():
+			return errors.Join(err, wait.Err())
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	writeErr := b.call(ctx, http.MethodPost, FoundationKVConfigPath, token, body, nil)
+	required, err := read(ctx)
+	if err != nil || !required {
+		return errors.Join(errors.New("could not confirm OpenBao KV v2 CAS enforcement"), writeErr, err)
+	}
+	return nil
+}
 
 const (
 	FoundationAuthMount            = "k8s-kind"
