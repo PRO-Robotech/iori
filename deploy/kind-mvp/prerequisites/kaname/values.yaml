@@ -57,10 +57,10 @@ kaname:
     presentedCredential:
       audience: https://kaname.prt-kaname.svc.cluster.local:9096
     moduleIdentities:
-      - prt-iori/kacho-api-gateway=edge@internal
+      - prt-kaname/kacho-api-gateway=edge@internal
       - prt-kaname/kacho-kaname=edge@internal
     trustedForwarderSANs:
-      - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
+      - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
       - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
   db:
     caSecretName: kaname-postgres-ca

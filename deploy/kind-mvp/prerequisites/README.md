@@ -177,6 +177,7 @@ helm install kaname-mailbox "$prereq/helm/kaname-test-mailbox" -n prt-kaname --c
 helm install kaname "$prereq/helm/kaname-installation-0.1.8.tgz" \
   -n prt-kaname --create-namespace --wait --timeout=12m \
   -f "$KANAME_VALUES" -f "$KANAME_LOGIN_EDGE_VALUES" \
+  --set-json 'kaname.authn.trustedForwarderSANs=["spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway","spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"]' \
   --set-literal "kaname.authn.clientToken.allowedAudiences=$KANAME_CLIENT_TOKEN_AUDIENCES" \
   --set-string kaname.authn.clientToken.tokenTtl=15m \
   --set-string "kaname.env.KANAME_INTERACTIVE_CLIENT_AUDIENCE=$IORI_PUBLIC_OAUTH_AUDIENCE" \
