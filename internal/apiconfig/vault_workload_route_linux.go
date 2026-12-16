@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"reflect"
 	"sync"
 	"time"
 
@@ -21,31 +22,35 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
 type vaultWorkloadRouteConfiguration struct {
-	Version            int                          `json:"version"`
-	InstallationID     string                       `json:"installationId"`
-	Listen             ControllerListener           `json:"listen"`
-	CallerURI          string                       `json:"callerUri"`
-	Timeout            Duration                     `json:"timeout"`
-	KanameIssuer       string                       `json:"kanameIssuer"`
-	Kaname             KanameAdmission              `json:"kaname"`
-	Vault              vaultRouteUpstream           `json:"vault"`
-	Proof              vaultWorkloadRouteProof      `json:"proof"`
-	Observation        protectedWorkloadObservation `json:"observation"`
-	ObservationKVMount string                       `json:"observationKvMount,omitempty"`
-	Database           Database                     `json:"database"`
-	WAL                WALConfig                    `json:"wal"`
-	ScopedObservation  *vaultWorkloadRemoteScope    `json:"scopedObservation,omitempty"`
+	Version            int                             `json:"version"`
+	InstallationID     string                          `json:"installationId"`
+	Listen             ControllerListener              `json:"listen"`
+	CallerURI          string                          `json:"callerUri"`
+	Timeout            Duration                        `json:"timeout"`
+	KanameIssuer       string                          `json:"kanameIssuer"`
+	Kaname             KanameAdmission                 `json:"kaname"`
+	Vault              vaultRouteUpstream              `json:"vault"`
+	Proof              vaultWorkloadRouteProof         `json:"proof"`
+	Observation        protectedWorkloadObservation    `json:"observation"`
+	ObservationKVMount string                          `json:"observationKvMount,omitempty"`
+	Database           Database                        `json:"database"`
+	WAL                WALConfig                       `json:"wal"`
+	ScopedObservation  *vaultWorkloadRemoteScope       `json:"scopedObservation,omitempty"`
+	NativeObservation  *nativeVaultWorkloadObservation `json:"nativeObservation,omitempty"`
 }
 
 type vaultWorkloadRouteProof struct {
-	ProfileID string       `json:"profileId"`
-	Audience  string       `json:"audience"`
-	Key       VaultRoleKey `json:"key"`
+	ClusterID     string       `json:"clusterId,omitempty"`
+	ProfileID     string       `json:"profileId"`
+	ProfileDigest string       `json:"profileDigest,omitempty"`
+	Audience      string       `json:"audience"`
+	Key           VaultRoleKey `json:"key"`
 }
 
 func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfiguration, error) {
@@ -65,6 +70,18 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 	}
 	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.valid() {
 		return vaultWorkloadRouteConfiguration{}, errors.New("Vault workload route OpenBao login requires a literal JWT mount and role")
+	}
+	if cfg.NativeObservation != nil {
+		if cfg.Vault.OpenBao == nil || cfg.ScopedObservation != nil || !reflect.ValueOf(cfg.Observation).IsZero() ||
+			cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 0 ||
+			!jwsv1.ValidID(cfg.Proof.ClusterID) || !jwsv1.ValidID(cfg.Proof.ProfileID) ||
+			!workloaddelivery.ValidMaterialDigest(cfg.Proof.ProfileDigest) {
+			return vaultWorkloadRouteConfiguration{}, errors.New("native Vault workload observation requires OpenBao, explicit plan profile pins and request-scoped Kaname clients")
+		}
+		return cfg, nil
+	}
+	if cfg.Proof.ClusterID != "" || cfg.Proof.ProfileDigest != "" {
+		return vaultWorkloadRouteConfiguration{}, errors.New("native Vault workload proof pins require native observation")
 	}
 	if !jwsv1.ValidID(cfg.Observation.ClientID) || !jwsv1.ValidID(cfg.Observation.ServiceAccountID) ||
 		cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 1 ||
@@ -114,6 +131,9 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	if (readback != nil || stock) != remote || (stock && readback != nil) || (remote && scoped != nil) {
 		return nil, nil, errors.New("remote scoped workload observation requires both its installed profile and owner readback")
 	}
+	if cfg.NativeObservation != nil && scoped != nil {
+		return nil, nil, errors.New("native Vault workload observation requires its installed resolver")
+	}
 	if (scoped != nil || remote) && cfg.Observation.Job != nil {
 		return nil, nil, errors.New("scoped workload observation requires a Deployment guard")
 	}
@@ -162,26 +182,35 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	}
 	var guardObservation vaultpath.WorkloadProjectionReader
 	var remoteObservation vaultpath.ScopedWorkloadProjectionReader
+	var nativeObservation vaultpath.NativeWorkloadScopeResolver
 	closeObservation := func() {}
-	if remote {
+	switch {
+	case cfg.NativeObservation != nil:
+		nativeObservation, closeObservation, err = cfg.openNativeGuardObservation(ctx, route.Endpoint, observationEndpoint, reservedPeers, identities)
+	case remote:
 		remoteObservation, closeObservation, err = cfg.openRemoteGuardObservation(route.Endpoint, observationEndpoint,
 			reservedPeers, identities, verifier, readback)
-	} else {
+	default:
 		guardObservation, closeObservation, err = cfg.openGuardObservation(route.Endpoint, observationEndpoint, reservedPeers, identities, scoped)
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	authority, err := access.NewDirectKaname(admission)
-	if err != nil {
-		closeObservation()
-		return nil, nil, errors.New("invalid Vault workload route Kaname admission configuration")
+	var authority *access.DirectKaname
+	closeAuthority := func() {}
+	if cfg.NativeObservation == nil {
+		authority, err = access.NewDirectKaname(admission)
+		if err != nil {
+			closeObservation()
+			return nil, nil, errors.New("invalid Vault workload route Kaname admission configuration")
+		}
+		closeAuthority = func() { _ = authority.Close() }
 	}
 	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	ledger, err := vaultgrant.OpenAttemptStore(startup, database, wal, cfg.InstallationID)
 	if err != nil {
-		_ = authority.Close()
+		closeAuthority()
 		closeObservation()
 		return nil, nil, err
 	}
@@ -194,12 +223,18 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	release := sync.OnceFunc(func() {
 		stopTiming()
 		ledger.Close()
-		_ = authority.Close()
+		closeAuthority()
 		closeObservation()
 	})
-	if remoteObservation != nil {
+	switch {
+	case cfg.NativeObservation != nil:
+		server.Handler, err = vaultpath.NewNativeWorkloadHandler(route, verifier, nativeObservation,
+			func(approval workloadgrant.Approval) (vaultpath.Authority, func(), error) {
+				return openNativeWorkloadKaname(admission, approval)
+			}, ledger)
+	case remoteObservation != nil:
 		server.Handler, err = vaultpath.NewScopedWorkloadHandler(route, authority, verifier, remoteObservation, ledger)
-	} else {
+	default:
 		server.Handler, err = vaultpath.NewWorkloadHandler(route, authority, verifier, guardObservation, ledger)
 	}
 	if err != nil {
@@ -207,6 +242,15 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 		return nil, nil, err
 	}
 	return server, release, nil
+}
+
+func openNativeWorkloadKaname(admission access.KanameConfig, approval workloadgrant.Approval) (vaultpath.Authority, func(), error) {
+	admission.ServiceAccountClients = map[string]string{approval.ClientID: approval.ServiceAccountID}
+	authority, err := access.NewDirectKaname(admission)
+	if err != nil {
+		return nil, nil, err
+	}
+	return authority, func() { _ = authority.Close() }, nil
 }
 
 func (cfg vaultWorkloadRouteConfiguration) openGuardObservation(guard, observation vaultkv.Endpoint,
@@ -276,9 +320,13 @@ func (cfg vaultWorkloadRouteConfiguration) proofTrust() (vaultpath.Config, *work
 	if err != nil {
 		return vaultpath.Config{}, nil, err
 	}
+	clusterID, profileDigest := cfg.Observation.Slot.ClusterID, cfg.Vault.ProfileDigest
+	if cfg.NativeObservation != nil {
+		clusterID, profileDigest = cfg.Proof.ClusterID, cfg.Proof.ProfileDigest
+	}
 	verifier, err := workloadgrant.NewVerifier(workloadgrant.Config{
-		InstallationID: cfg.InstallationID, ClusterID: cfg.Observation.Slot.ClusterID, ProfileID: cfg.Proof.ProfileID,
-		ProfileDigest: cfg.Vault.ProfileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
+		InstallationID: cfg.InstallationID, ClusterID: clusterID, ProfileID: cfg.Proof.ProfileID,
+		ProfileDigest: profileDigest, Audience: cfg.Proof.Audience, OAuthIssuer: cfg.KanameIssuer,
 		VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
 	}, vaultgrant.RoleKey{Issuer: cfg.Proof.Key.Issuer, KeyID: cfg.Proof.Key.KeyID, Key: proofKey})
 	if err != nil {

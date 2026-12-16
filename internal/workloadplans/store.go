@@ -82,20 +82,25 @@ func checkStoreAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const query = `SELECT current_user = session_user AND login.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, 'iori_workload_plan_runtime', 'USAGE')
 		AND plans.relkind = 'r' AND plans.relpersistence = 'p' AND NOT plans.relrowsecurity
+		AND receipts.relkind = 'r' AND receipts.relpersistence = 'p' AND NOT receipts.relrowsecurity
 		AND NOT EXISTS (
 			SELECT 1 FROM pg_catalog.pg_roles AS role
 			WHERE pg_catalog.pg_has_role(session_user, role.oid, 'MEMBER')
 			AND (role.rolsuper OR role.rolbypassrls OR role.rolcreaterole OR role.rolcreatedb OR role.rolreplication
 				OR role.rolname IN ('pg_database_owner', 'pg_read_all_data', 'pg_write_all_data',
 					'pg_read_server_files', 'pg_write_server_files', 'pg_execute_server_program')
-				OR role.oid IN (schema.nspowner, plans.relowner)
+				OR role.oid IN (schema.nspowner, plans.relowner, receipts.relowner)
 				OR pg_catalog.has_schema_privilege(role.oid, schema.oid, 'CREATE')
 				OR pg_catalog.has_table_privilege(role.oid, plans.oid, 'UPDATE, DELETE, TRUNCATE, TRIGGER')
 				OR pg_catalog.has_any_column_privilege(role.oid, plans.oid, 'UPDATE')
-				OR pg_catalog.has_column_privilege(role.oid, plans.oid, 'approved_at', 'INSERT'))
+				OR pg_catalog.has_column_privilege(role.oid, plans.oid, 'approved_at', 'INSERT')
+				OR pg_catalog.has_table_privilege(role.oid, receipts.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')
+				OR pg_catalog.has_any_column_privilege(role.oid, receipts.oid, 'UPDATE, REFERENCES'))
 		)
 		AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
 		AND pg_catalog.has_table_privilege(session_user, plans.oid, 'SELECT')
+		AND pg_catalog.has_table_privilege(session_user, receipts.oid, 'SELECT')
+		AND pg_catalog.has_table_privilege(session_user, receipts.oid, 'INSERT')
 		AND NOT EXISTS (
 			SELECT 1 FROM pg_catalog.unnest(ARRAY['installation_id', 'account_id', 'project_id',
 				'application_id', 'environment_id', 'assignment_generation', 'spec_revision',
@@ -104,13 +109,16 @@ func checkStoreAdmission(ctx context.Context, conn *pgx.Conn) error {
 		)
 		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
 		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
+		AND pg_catalog.current_setting('session_replication_role') = 'origin'
 		AND pg_catalog.current_setting('fsync') = 'on'
 		AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
 	FROM pg_catalog.pg_roles AS login
 	CROSS JOIN pg_catalog.pg_class AS plans
 	JOIN pg_catalog.pg_namespace AS schema ON schema.oid = plans.relnamespace
-	WHERE login.rolname = session_user AND schema.nspname = 'iori_workload_plan' AND plans.relname = 'approved_plans'`
+	JOIN pg_catalog.pg_class AS receipts ON receipts.relnamespace = schema.oid
+	WHERE login.rolname = session_user AND schema.nspname = 'iori_workload_plan'
+	AND plans.relname = 'approved_plans' AND receipts.relname = 'deployment_pod_admissions'`
 	var allowed bool
 	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed {
 		return errPlanStore
@@ -177,11 +185,16 @@ func (s *PostgresStore) PutApprovedWorkloadPlan(ctx context.Context, record effe
 // single approved primary snapshot. An omitted profile ID selects the only
 // approval for the protected component.
 func (s *PostgresStore) FindApprovedWorkloadPlan(ctx context.Context, selection effectreadback.WorkloadProfileQuery) (*effectreadback.ApprovedWorkloadPlan, error) {
+	return readApprovedWorkloadPlan(ctx, s.pool, s.authority, selection)
+}
+
+func readApprovedWorkloadPlan(ctx context.Context, pool *pgxpool.Pool, authority store.WALAuthority,
+	selection effectreadback.WorkloadProfileQuery) (*effectreadback.ApprovedWorkloadPlan, error) {
 	if err := effectreadback.ValidateWorkloadPlanSelection(selection); err != nil {
 		return nil, err
 	}
 	var result *effectreadback.ApprovedWorkloadPlan
-	err := store.WithWAL(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	err := store.WithWAL(ctx, pool, authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		var err error
 		result, err = findPlan(ctx, tx, selection)
 		return true, err

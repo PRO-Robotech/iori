@@ -10,8 +10,11 @@ import (
 	"slices"
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -29,6 +32,20 @@ type VaultProjectionAuthorityConfig struct {
 	PublishedEnrollments []vaultgrant.PublishedProjectionEnrollment `json:"publishedEnrollments,omitempty"`
 	ProjectEnrollments   []vaultgrant.ProjectProjectionEnrollment   `json:"projectEnrollments"`
 	WorkloadEnrollments  []vaultgrant.RuntimeBindingEnrollment      `json:"workloadEnrollments,omitempty"`
+	NativeWorkloads      *nativeVaultWorkloads                      `json:"nativeWorkloads,omitempty"`
+}
+
+type nativeVaultWorkloads struct {
+	CallerURI               string    `json:"callerUri"`
+	ProofCallerURI          string    `json:"proofCallerUri,omitempty"`
+	RuntimeCallerURI        string    `json:"runtimeCallerUri,omitempty"`
+	ControllerHomeAccountID string    `json:"controllerHomeAccountId"`
+	ControllerSubjectID     string    `json:"controllerSubjectId"`
+	TargetID                string    `json:"targetId"`
+	ComponentID             string    `json:"componentId"`
+	ProfileID               string    `json:"profileId"`
+	ProfileDigest           string    `json:"profileDigest"`
+	Fence                   ReadOwner `json:"fence"`
 }
 
 func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apiruntime.VaultProjectionAuthorityConfig, kanameauthority.Peer, error) {
@@ -83,7 +100,41 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 			return nil, kanameauthority.Peer{}, errors.New("Vault projection IAM identity must be separate from OAuth admission")
 		}
 	}
-	return &apiruntime.VaultProjectionAuthorityConfig{Listener: listener, Handler: vaultgrant.ProjectionAuthorityHandlerConfig{
+	var native *apiruntime.NativeWorkloadProjectionConfig
+	if configured := profile.NativeWorkloads; configured != nil {
+		if loaded.WorkloadEnrollment == nil || !slices.Contains(profile.CallerURIs, configured.CallerURI) ||
+			configured.Fence.PeerURI == uri || configured.Fence.PeerURI == configured.CallerURI || configured.Fence.PeerURI == effectURI ||
+			(configured.ProofCallerURI != "" && (!slices.Contains(profile.CallerURIs, configured.ProofCallerURI) ||
+				configured.CallerURI == configured.ProofCallerURI || configured.Fence.PeerURI == configured.ProofCallerURI)) {
+			return nil, kanameauthority.Peer{}, errors.New("native Vault workloads require the installed enrollment, ACL caller and separate Kubernetes fence reader")
+		}
+		reserved := append(slices.Clone(profile.CallerURIs), uri, effectURI)
+		if runtime := configured.RuntimeCallerURI; runtime != "" {
+			if !ownerhttp.ValidPeerURI(runtime) || slices.Contains(reserved, runtime) || configured.Fence.PeerURI == runtime {
+				return nil, kanameauthority.Peer{}, errors.New("native workload target requires a separate read-only runtime caller")
+			}
+			reserved = append(reserved, runtime)
+		}
+		fenceTransport, err := loadWorkloadOwnerTransport(configured.Fence, profile.Timeout.Value(), reserved...)
+		if err != nil {
+			return nil, kanameauthority.Peer{}, fmt.Errorf("load native workload fence TLS: %w", err)
+		}
+		fence, err := effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{
+			InstallationID: loaded.Vault.InstallationID, Target: store.FenceTarget{Kind: "workloads", TargetID: configured.TargetID},
+			Owner: fenceTransport,
+		})
+		if err != nil {
+			return nil, kanameauthority.Peer{}, fmt.Errorf("load native workload fence reader: %w", err)
+		}
+		native = &apiruntime.NativeWorkloadProjectionConfig{
+			Installation: service.VaultWorkloadInstallation{ControllerHomeAccountID: configured.ControllerHomeAccountID,
+				ControllerSubjectID: configured.ControllerSubjectID, TargetID: configured.TargetID},
+			CallerURI: configured.CallerURI, ProofCallerURI: configured.ProofCallerURI, RuntimeCallerURI: configured.RuntimeCallerURI,
+			ComponentID: configured.ComponentID, ProfileID: configured.ProfileID,
+			ProfileDigest: configured.ProfileDigest, Fence: fence,
+		}
+	}
+	return &apiruntime.VaultProjectionAuthorityConfig{Listener: listener, NativeWorkloads: native, Handler: vaultgrant.ProjectionAuthorityHandlerConfig{
 		CallerURIs: profile.CallerURIs, Projects: profile.Projects, Timeout: profile.Timeout.Value(),
 		ReconcilerURIs: profile.ReconcilerURIs, PendingEnrollments: profile.PendingEnrollments,
 		PublishedEnrollments: profile.PublishedEnrollments, ProjectEnrollments: profile.ProjectEnrollments,

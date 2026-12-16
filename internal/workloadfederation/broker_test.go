@@ -123,7 +123,7 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 				profile, federation = federation, profile
 			}
 			used := false
-			err := broker.withApproval(t.Context(), approval.Query, profile, federation,
+			err := broker.withApproval(t.Context(), approval.Query, profile, federation, nil,
 				func(_ context.Context, current DeliveryApproval, credential Credential) error {
 					if current.Approval != approval || reads != 2 {
 						t.Fatal("delivery did not receive rechecked approval")

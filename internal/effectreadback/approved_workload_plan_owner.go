@@ -20,6 +20,8 @@ import (
 
 const approvedPlanPublishPath = "/v1/workload-plans"
 
+var errWorkloadPlanMaterialMismatch = errors.New("workload delivery material does not match the plan")
+
 // WorkloadFenceReader observes the protected effect journal and confirms only
 // an open exact fence for its installed target.
 type WorkloadFenceReader interface {
@@ -164,60 +166,74 @@ func (o *approvedWorkloadPlanOwner) publish(ctx context.Context, w http.Response
 	}
 	selection := planOwnerSelection(packet.Scope, packet.Target, packet.ComponentID, packet.ProfileID)
 	record := ApprovedWorkloadPlan{Selection: selection, Data: packet.Data}
+	_, err := ApproveFencedWorkloadPlan(ctx, record, o.store, o.fences[selection.Target.TargetID], o.directMaterials[selection.Target.TargetID])
+	switch {
+	case err == nil:
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, errMalformedEvidence):
+		http.Error(w, "invalid plan publication", http.StatusBadRequest)
+	case errors.Is(err, errWorkloadPlanMaterialMismatch):
+		http.Error(w, "workload delivery material does not match the plan", http.StatusUnprocessableEntity)
+	case errors.Is(err, ErrWorkloadPlanConflict):
+		http.Error(w, "plan conflicts with an approved record", http.StatusConflict)
+	default:
+		planOwnerUnavailable(w)
+	}
+}
+
+// ApproveFencedWorkloadPlan installs an immutable plan through the durable
+// owner store. The caller authorizes the exact publication scope. The fence
+// reader and material verifier independently check their installed resources.
+func ApproveFencedWorkloadPlan(ctx context.Context, record ApprovedWorkloadPlan, storage ApprovedWorkloadPlanStore,
+	fence WorkloadFenceReader, verify WorkloadProfileVerifier,
+) (ApprovedWorkloadPlan, error) {
+	if ctx == nil || storage == nil || fence == nil {
+		return ApprovedWorkloadPlan{}, errOwnerConfig
+	}
+	selection := record.Selection
 	data, err := CanonicalApprovedWorkloadPlan(record)
 	if err != nil {
-		http.Error(w, "invalid plan publication", http.StatusBadRequest)
-		return
+		return ApprovedWorkloadPlan{}, errMalformedEvidence
 	}
 	planData, bindings, err := decodeWorkloadPlanData(data, selection.ProfileID)
 	if err != nil {
-		planOwnerUnavailable(w)
-		return
+		return ApprovedWorkloadPlan{}, errOwnerUnavailable
 	}
 	fenceQuery := selection.fenceQuery()
-	before, err := o.fence(ctx, fenceQuery)
+	before, err := readWorkloadFence(ctx, fenceQuery, fence)
 	if err != nil {
-		planOwnerUnavailable(w)
-		return
+		return ApprovedWorkloadPlan{}, err
 	}
 	plan := planData.workloadPlan(selection.Scope, selection.Target, selection.ComponentID, bindings)
-	matches, err := verifyWorkloadPlanMaterial(ctx, plan, o.directMaterials[selection.Target.TargetID])
+	matches, err := verifyWorkloadPlanMaterial(ctx, plan, verify)
 	if err != nil {
-		planOwnerUnavailable(w)
-		return
+		return ApprovedWorkloadPlan{}, errOwnerUnavailable
 	}
 	if plan.DirectDelivery != nil {
-		checked, err := o.fence(ctx, fenceQuery)
+		checked, err := readWorkloadFence(ctx, fenceQuery, fence)
 		if err != nil || before.InventoryDigest != checked.InventoryDigest {
-			planOwnerUnavailable(w)
-			return
+			return ApprovedWorkloadPlan{}, errOwnerUnavailable
 		}
 	}
 	if !matches {
-		http.Error(w, "workload delivery material does not match the plan", http.StatusUnprocessableEntity)
-		return
+		return ApprovedWorkloadPlan{}, errWorkloadPlanMaterialMismatch
 	}
-	record.Data = data
-	saved, outcome := o.store.PutApprovedWorkloadPlan(ctx, record)
+	saved, outcome := storage.PutApprovedWorkloadPlan(ctx, ApprovedWorkloadPlan{Selection: selection, Data: data})
 	if outcome != nil && !errors.Is(outcome, ErrWorkloadPlanConflict) {
-		planOwnerUnavailable(w)
-		return
+		return ApprovedWorkloadPlan{}, errOwnerUnavailable
 	}
-	after, err := o.fence(ctx, fenceQuery)
+	after, err := readWorkloadFence(ctx, fenceQuery, fence)
 	if err != nil || before.InventoryDigest != after.InventoryDigest || ctx.Err() != nil {
-		planOwnerUnavailable(w)
-		return
+		return ApprovedWorkloadPlan{}, errOwnerUnavailable
 	}
 	if outcome != nil {
-		http.Error(w, "plan conflicts with an approved record", http.StatusConflict)
-		return
+		return ApprovedWorkloadPlan{}, ErrWorkloadPlanConflict
 	}
 	if saved.Selection != selection || !bytes.Equal(saved.Data, data) || !validSnapshotTime(saved.ApprovedAt) ||
 		!validSnapshotTime(saved.ReadAt) || saved.ReadAt.Before(saved.ApprovedAt) {
-		planOwnerUnavailable(w)
-		return
+		return ApprovedWorkloadPlan{}, errOwnerUnavailable
 	}
-	w.WriteHeader(http.StatusNoContent)
+	return saved, nil
 }
 
 func (o *approvedWorkloadPlanOwner) read(ctx context.Context, w http.ResponseWriter, access *workloadAccess, body []byte) {
@@ -336,6 +352,10 @@ func (o *approvedWorkloadPlanOwner) fence(ctx context.Context, query WorkloadFen
 	if reader == nil {
 		return WorkloadFenceObservation{}, errUnresolvedTarget
 	}
+	return readWorkloadFence(ctx, query, reader)
+}
+
+func readWorkloadFence(ctx context.Context, query WorkloadFenceQuery, reader WorkloadFenceReader) (WorkloadFenceObservation, error) {
 	state, err := reader.ReadWorkloadFence(ctx, query)
 	if err != nil || !wireDigestPattern.MatchString(state.InventoryDigest) || ctx.Err() != nil {
 		return WorkloadFenceObservation{}, errOwnerUnavailable
@@ -403,7 +423,7 @@ func DecodeApprovedWorkloadPlanSnapshot(selection WorkloadProfileQuery, snapshot
 // observation for the supplied query. A nil plan and nil error mean confirmed
 // absence or mismatch after the closing fence.
 func ReadFencedApprovedWorkloadPlan(ctx context.Context, selection WorkloadProfileQuery,
-	storage ApprovedWorkloadPlanStore, verify WorkloadProfileVerifier,
+	storage ApprovedWorkloadPlanReader, verify WorkloadProfileVerifier,
 	before func(context.Context, WorkloadFenceQuery) (WorkloadFenceObservation, error),
 	after func(context.Context, WorkloadFenceQuery, WorkloadPlanMaterialObservation) (WorkloadFenceObservation, error),
 ) (*FencedApprovedWorkloadPlan, error) {

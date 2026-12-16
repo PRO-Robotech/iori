@@ -18,8 +18,10 @@ import (
 )
 
 // Each mode retains the handler, TLS policy and provider configuration of its
-// standalone command. Effect and enrollment commands have separate lifecycles.
+// standalone command.
 type proxyOpenListener func(context.Context, string) (*http.Server, func() error, error)
+
+const workloadDeliveryMode = "workload-delivery"
 
 func proxyMode(mode string) proxyOpenListener {
 	switch mode {
@@ -35,6 +37,8 @@ func proxyMode(mode string) proxyOpenListener {
 		return proxyOpener(apiconfig.OpenVaultRoute)
 	case "openbao-workload":
 		return proxyOpener(openWorkloadRoute)
+	case workloadDeliveryMode:
+		return proxyOpener(openWorkloadDelivery)
 	case "postgres-wal":
 		return apiconfig.OpenWALOwner
 	case "vault-projection-proof":
@@ -55,6 +59,25 @@ func proxyOpener(open openListener) proxyOpenListener {
 			return nil
 		}, err
 	}
+}
+
+func validateProxyListener(profile apiconfig.ProxyListener, server *http.Server) error {
+	if server == nil || server.Handler == nil || server.TLSConfig == nil || len(server.TLSConfig.Certificates) == 0 {
+		return fmt.Errorf("proxy listener %q requires a typed HTTPS handler and server certificate", profile.Name)
+	}
+	config := server.TLSConfig
+	if profile.Mode == workloadDeliveryMode {
+		// This mode uses the delivery owner's bound Pod tokens at /v1/prepare.
+		if config.ClientAuth != tls.NoClientCert || config.ClientCAs != nil ||
+			config.MinVersion != tls.VersionTLS13 || config.GetConfigForClient != nil {
+			return fmt.Errorf("proxy listener %q requires server-only TLS 1.3 for workload delivery", profile.Name)
+		}
+		return nil
+	}
+	if config.ClientAuth != tls.RequireAndVerifyClientCert || config.ClientCAs == nil || config.MinVersion < tls.VersionTLS12 {
+		return fmt.Errorf("proxy listener %q requires a typed handler and verified mTLS", profile.Name)
+	}
+	return nil
 }
 
 type proxyListener struct {
@@ -98,10 +121,8 @@ func runProxy(ctx context.Context, path string) (err error) {
 			return fmt.Errorf("open proxy listener %q: %w", profile.Name, err)
 		}
 		listeners = append(listeners, proxyListener{name: profile.Name, server: server, release: release})
-		if server == nil || server.Handler == nil || server.TLSConfig == nil ||
-			server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert || server.TLSConfig.ClientCAs == nil ||
-			server.TLSConfig.MinVersion < tls.VersionTLS12 || len(server.TLSConfig.Certificates) == 0 {
-			return fmt.Errorf("proxy listener %q requires a typed handler and verified mTLS", profile.Name)
+		if err := validateProxyListener(profile, server); err != nil {
+			return err
 		}
 	}
 

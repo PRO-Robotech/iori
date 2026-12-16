@@ -1,0 +1,95 @@
+{{- $base := .Values.imageAdmission.base -}}
+{{- if $base.enabled -}}
+{{- $publicKey := required "imageAdmission.base.publicKey is required" ($base.publicKey | trim) -}}
+{{- if not (and (hasPrefix "-----BEGIN PUBLIC KEY-----" $publicKey) (hasSuffix "-----END PUBLIC KEY-----" $publicKey)) -}}
+  {{- fail "imageAdmission.base.publicKey must be a PEM public key" -}}
+{{- end -}}
+{{- $trustedRoot := required "imageAdmission.base.trustedRoot is required" ($base.trustedRoot | trim) -}}
+{{- $tufRoot := required "imageAdmission.base.tufRoot is required" ($base.tufRoot | trim) -}}
+{{- range $field, $material := dict "trustedRoot" $trustedRoot "tufRoot" $tufRoot -}}
+  {{- if not (kindIs "map" ($material | mustFromJson)) -}}
+    {{- fail (printf "imageAdmission.base.%s must be a JSON object" $field) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $field, $url := dict "rekorURL" $base.rekorURL "tufMirror" $base.tufMirror -}}
+  {{- if not (regexMatch "^https://[^[:space:]]+$" $url) -}}
+    {{- fail (printf "imageAdmission.base.%s must be an HTTPS URL" $field) -}}
+  {{- end -}}
+{{- end -}}
+apiVersion: policies.kyverno.io/v1
+kind: ImageValidatingPolicy
+metadata:
+  name: iori-base-signed-images
+spec:
+  failurePolicy: Fail
+  validationActions: [Deny]
+  evaluation:
+    mode: Kubernetes
+    admission:
+      enabled: true
+    background:
+      enabled: false
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods]
+        operations: [CREATE, UPDATE]
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        resources: [pods/ephemeralcontainers]
+        operations: [UPDATE]
+  matchConditions:
+    - name: iori-account-namespace
+      expression: "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"
+  validationConfigurations:
+    mutateDigest: false
+    verifyDigest: true
+    required: true
+  credentials:
+    allowInsecureRegistry: false
+    {{- with $base.registrySecrets }}
+    secrets: {{- toYaml . | nindent 6 }}
+    {{- end }}
+  attestors:
+    - name: build
+      cosign:
+        key:
+          data: {{ $publicKey | quote }}
+        ctlog:
+          url: {{ $base.rekorURL | quote }}
+          insecureIgnoreTlog: false
+          insecureIgnoreSCT: false
+        trustedRoot:
+          value: {{ $trustedRoot | quote }}
+        tuf:
+          mirror: {{ $base.tufMirror | quote }}
+          root:
+            data: {{ $tufRoot | b64enc | quote }}
+  attestations:
+    - name: imageSignature
+      intoto:
+        type: https://sigstore.dev/cosign/sign/v1
+  variables:
+    - name: podImages
+      expression: >-
+        object.spec.containers.map(c, c.image)
+        + object.spec.?initContainers.orValue([]).map(c, c.image)
+        + object.spec.?ephemeralContainers.orValue([]).map(c, c.image)
+    - name: extractedImages
+      expression: >-
+        images.?containers.orValue([])
+        + images.?initContainers.orValue([])
+        + images.?ephemeralContainers.orValue([])
+  validations:
+    - message: Every Pod image must use an exact SHA-256 digest reference.
+      expression: >-
+        variables.podImages.size() > 0
+        && variables.podImages == variables.extractedImages
+        && variables.podImages.all(ref,
+          ref.matches('^[a-z0-9.-]+(:[0-9]+)?/[a-z0-9._-]+(/[a-z0-9._-]+)*@sha256:[0-9a-f]{64}$'))
+    - message: Every Pod image needs a trusted Cosign signature for its digest.
+      expression: >-
+        variables.podImages.all(ref,
+          verifyAttestationSignatures(ref, attestations.imageSignature, [attestors.build]) > 0)
+{{- end }}

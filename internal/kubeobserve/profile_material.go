@@ -6,6 +6,7 @@ package kubeobserve
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/gowebpki/jcs"
@@ -33,9 +34,7 @@ func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query 
 	if r == nil || r.http == nil {
 		return DeliveryMaterial{}, ErrInvalidConfig
 	}
-	if query.ClusterID != r.clusterID || !dnsLabel.MatchString(query.AccountID) ||
-		!dnsSubdomain(query.ApplicationID) || !visibleASCII(string(query.NamespaceUID), 512) ||
-		!visibleASCII(string(query.ServiceAccountUID), 512) || !workloaddelivery.ValidConfigMapName(configMap) {
+	if !r.validIdentityQuery(query) || !workloaddelivery.ValidConfigMapName(configMap) {
 		return DeliveryMaterial{}, ErrInvalidProfileIdentityQuery
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -82,9 +81,12 @@ func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query 
 	if accountErr != nil {
 		return DeliveryMaterial{}, accountErr
 	}
-	material, err := r.readConfigMapMaterial(ctx, credential, namespacePath, query.AccountID, configMap)
+	material, found, err := r.readConfigMapMaterial(ctx, credential, query.AccountID, configMap)
 	if err != nil {
 		return DeliveryMaterial{}, err
+	}
+	if !found {
+		return DeliveryMaterial{}, ErrProfileIdentityMismatch
 	}
 	if err := checkAccount(ctx); err != nil {
 		return DeliveryMaterial{}, err
@@ -95,20 +97,24 @@ func (r *ProfileIdentityReader) ReadDeliveryMaterial(ctx context.Context, query 
 	return material, nil
 }
 
-func (r *ProfileIdentityReader) readConfigMapMaterial(ctx context.Context, credential, namespacePath, namespace, name string) (DeliveryMaterial, error) {
+func (r *ProfileIdentityReader) readConfigMapMaterial(ctx context.Context, credential, namespace, name string) (DeliveryMaterial, bool, error) {
 	endpoint := r.origin
-	endpoint.Path = namespacePath + "/configmaps/" + name
+	endpoint.Path = "/api/v1/namespaces/" + namespace + "/configmaps/" + name
 	raw, status, err := readKubernetesJSONResponse(ctx, r.http, endpoint, credential, maxPageBytes, true)
 	if err != nil {
-		return DeliveryMaterial{}, err
+		return DeliveryMaterial{}, false, err
 	}
 	if ctx.Err() != nil {
-		return DeliveryMaterial{}, unavailable(ctx)
+		return DeliveryMaterial{}, false, unavailable(ctx)
 	}
 	if status == http.StatusNotFound {
-		return DeliveryMaterial{}, profileNotFound(raw, profileIdentityResource{resource: "configmaps", name: name})
+		if err := profileNotFound(raw, profileIdentityResource{resource: "configmaps", name: name}); !errors.Is(err, ErrProfileIdentityMismatch) {
+			return DeliveryMaterial{}, false, err
+		}
+		return DeliveryMaterial{}, false, nil
 	}
-	return decodeDeliveryMaterial(raw, namespace, name)
+	material, err := decodeDeliveryMaterial(raw, namespace, name)
+	return material, true, err
 }
 
 func decodeDeliveryMaterial(raw []byte, namespace, name string) (DeliveryMaterial, error) {

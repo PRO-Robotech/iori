@@ -31,6 +31,10 @@ type InitialWorkloadSlot struct {
 	TargetID string
 	Creator  *kubeobserve.WorkloadSlotCreator
 	Audit    kubeobserve.WorkloadSlotCreateAudit
+	Witness  kubeobserve.ReadCreateWitness
+	// PublishBinding lets the in-process workload owner open only after a
+	// completed creation record has been durably published.
+	PublishBinding bool
 }
 
 func (e Enrollment) initialSlotBinding() (string, error) {
@@ -71,12 +75,26 @@ func (b initialSlotBasis) assignmentDigest() (string, error) {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(raw)), nil
 }
 
+func (b initialSlotBasis) preparedCreateScope() kubeobserve.PreparedWorkloadCreateScope {
+	return kubeobserve.PreparedWorkloadCreateScope{
+		InstallationID: b.Scope.InstallationID, ControllerID: b.Scope.ControllerID,
+		Address: b.Scope.Address, TargetID: b.Scope.Target.TargetID, ComponentID: b.ComponentID,
+		Generation: b.Pair.Generation, Revision: b.Pair.Revision, TargetsDigest: b.Pair.Digest,
+		SpecDigest: b.SpecDigest, PolicyDigest: b.PolicyDigest,
+	}
+}
+
 type initialSlotRecord struct {
 	Version    int                                  `json:"version"`
 	Basis      initialSlotBasis                     `json:"basis"`
 	Intent     kubeobserve.WorkloadSlotCreateIntent `json:"intent"`
 	Dispatched bool                                 `json:"dispatched"`
 	Object     *ownercontrol.WorkloadSlotIdentity   `json:"object,omitempty"`
+	Prepared   kubeobserve.PreparedWorkloadCreate   `json:"prepared,omitzero"`
+}
+
+func initialSlotPath(directory, environmentID string) string {
+	return filepath.Join(directory, environmentID+"-initial-workload-slot.json")
 }
 
 func (c *Controller) reconcileInitialWorkloadSlot(ctx context.Context, enrollment Enrollment, current snapshot,
@@ -88,7 +106,7 @@ func (c *Controller) reconcileInitialWorkloadSlot(ctx context.Context, enrollmen
 	if err != nil {
 		return false, errInitialSlotEnrollment
 	}
-	path := filepath.Join(c.journal.directory, enrollment.Address.EnvironmentID+"-initial-workload-slot.json")
+	path := initialSlotPath(c.journal.directory, enrollment.Address.EnvironmentID)
 	record, err := c.journal.loadInitialSlot(path, enrollment, pin)
 	if err != nil {
 		return false, err
@@ -120,6 +138,21 @@ func (c *Controller) reconcileInitialWorkloadSlot(ctx context.Context, enrollmen
 	}
 	if err := slot.Creator.VerifyLifetime(ctx, deployment); err != nil {
 		return false, err
+	}
+	if slot.PublishBinding {
+		if err := c.recheck(ctx, enrollment, current); err != nil {
+			return false, err
+		}
+		native, err := slot.Creator.CreationReceipt(record.Intent, deployment)
+		if err != nil {
+			return false, err
+		}
+		receipt := InitialSlotReceipt{Version: initialSlotReceiptVersion, Scope: record.Basis.Scope,
+			ComponentID: record.Basis.ComponentID, Generation: record.Basis.Pair.Generation,
+			Revision: record.Basis.Pair.Revision, TargetsDigest: record.Basis.Pair.Digest, Native: native}
+		if err := c.journal.publishInitialSlotReceipt(receipt); err != nil {
+			return false, err
+		}
 	}
 	request := action("read-slot", current.pair)
 	request.ComponentID = owner.OrdinaryWorkloadComponentID
@@ -178,9 +211,17 @@ func (c *Controller) confirmInitialSlot(ctx context.Context, enrollment Enrollme
 	var observed workloadfence.ObjectState
 	var err error
 	if record.Dispatched {
-		observed, err = slot.Creator.RecoverCreated(ctx, record.Intent, slot.Audit)
+		if slot.Witness == nil {
+			observed, err = slot.Creator.RecoverCreated(ctx, record.Intent, slot.Audit)
+		} else {
+			uid, readErr := slot.Witness(ctx, record.Prepared)
+			if readErr != nil || uid == "" {
+				return nil, errRecoveryRequired
+			}
+			observed, err = slot.Creator.ReadCreated(ctx, record.Intent, uid)
+		}
 	} else {
-		authorize := func(ctx context.Context) error {
+		authorize := func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) error {
 			fresh, err := c.readTarget(ctx, enrollment)
 			if err != nil {
 				return err
@@ -193,22 +234,37 @@ func (c *Controller) confirmInitialSlot(ctx context.Context, enrollment Enrollme
 			if err != nil || authorized != basis {
 				return errTargetChanged
 			}
-			record.Dispatched = true
+			record.Dispatched, record.Prepared = true, prepared
 			if err := c.journal.saveInitialSlot(path, record); err != nil {
 				return err
 			}
 			if err := c.recheck(ctx, enrollment, current); err != nil {
 				// The dispatch callback still owns the unsent request.
 				record.Dispatched = false
+				record.Prepared = kubeobserve.PreparedWorkloadCreate{}
 				return errors.Join(err, c.journal.saveInitialSlot(path, record))
 			}
 			return nil
 		}
-		send, prepareErr := slot.Creator.Prepare(ctx, record.Intent, authorize)
+		var send func(context.Context) (workloadfence.ObjectState, error)
+		var prepareErr error
+		if enrollment.installationInitialWorkload {
+			send, prepareErr = slot.Creator.PrepareWithAdmission(ctx, record.Intent, basis.preparedCreateScope(), authorize)
+		} else {
+			send, prepareErr = slot.Creator.Prepare(ctx, record.Intent, func(ctx context.Context) error {
+				return authorize(ctx, kubeobserve.PreparedWorkloadCreate{})
+			})
+		}
 		if prepareErr != nil {
 			return nil, prepareErr
 		}
 		observed, err = send(ctx)
+		if err == nil && slot.Witness != nil {
+			uid, readErr := slot.Witness(ctx, record.Prepared)
+			if readErr != nil || string(uid) != observed.Object.UID {
+				return nil, errRecoveryRequired
+			}
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -234,32 +290,56 @@ func (j *Journal) loadInitialSlot(path string, enrollment Enrollment, pin worklo
 	if err != nil {
 		return nil, errJournal
 	}
+	record, err := decodeInitialSlotRecord(raw)
+	if err != nil {
+		return nil, err
+	}
+	basis, owner := record.Basis, enrollment.Owners[0]
+	if basis.Binding != enrollment.Binding || basis.Scope != owner.Scope || basis.ComponentID != owner.OrdinaryWorkloadComponentID {
+		return nil, errRecoveryRequired
+	}
+	if record.Prepared != (kubeobserve.PreparedWorkloadCreate{}) &&
+		(record.Prepared.Key.ClusterID != pin.ClusterID || record.Prepared.Key.Name != pin.Name ||
+			string(record.Prepared.NamespaceUID) != pin.NamespaceUID) {
+		return nil, errRecoveryRequired
+	}
+	if record.Object != nil {
+		pin.UID = record.Object.UID
+		if pin != workloadfence.Object(*record.Object) {
+			return nil, errRecoveryRequired
+		}
+	}
+	if err := j.syncDirectory(); err != nil {
+		return nil, err
+	}
+	return record, nil
+}
+
+func decodeInitialSlotRecord(raw []byte) (*initialSlotRecord, error) {
 	var record initialSlotRecord
 	if json.Unmarshal(raw, &record) != nil {
 		return nil, errRecoveryRequired
 	}
-	basis, owner := record.Basis, enrollment.Owners[0]
+	basis := record.Basis
 	digest, err := basis.assignmentDigest()
-	if err != nil || record.Version != initialSlotRecordVersion || basis.Binding != enrollment.Binding ||
-		basis.Scope != owner.Scope || basis.ComponentID != owner.OrdinaryWorkloadComponentID ||
+	if err != nil || record.Version != initialSlotRecordVersion ||
 		!basis.Pair.valid() || basis.Pair.Generation != 1 || basis.Pair.Revision <= 0 ||
 		!digestPattern.MatchString(basis.PolicyDigest) || !digestPattern.MatchString(basis.SpecDigest) ||
 		record.Intent.AssignmentDigest != digest || !jwsv1.ValidJTI(record.Intent.AuditID) ||
 		!digestPattern.MatchString("sha256:"+record.Intent.Secret) {
 		return nil, errRecoveryRequired
 	}
-	if record.Object != nil {
-		pin.UID = record.Object.UID
-		if !record.Dispatched || !jwsv1.ValidID(pin.UID) || pin != workloadfence.Object(*record.Object) {
-			return nil, errRecoveryRequired
-		}
-	}
-	encoded, err := json.Marshal(&record)
-	if err != nil || !bytes.Equal(raw, encoded) {
+	if record.Object != nil && (!record.Dispatched || !jwsv1.ValidID(record.Object.UID)) {
 		return nil, errRecoveryRequired
 	}
-	if err := j.syncDirectory(); err != nil {
-		return nil, err
+	if prepared := record.Prepared; prepared != (kubeobserve.PreparedWorkloadCreate{}) &&
+		(!record.Dispatched || prepared.Key.Kind != "Deployment" || prepared.Scope != basis.preparedCreateScope() ||
+			prepared.AuditID != record.Intent.AuditID || !prepared.Valid()) {
+		return nil, errRecoveryRequired
+	}
+	encoded, err := json.Marshal(record)
+	if err != nil || !bytes.Equal(raw, encoded) {
+		return nil, errRecoveryRequired
 	}
 	return &record, nil
 }

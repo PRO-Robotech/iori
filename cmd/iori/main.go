@@ -29,11 +29,11 @@ import (
 
 const usage = `Usage:
   iori profile set NAME --api-url HTTPS_ORIGIN --portal-url HTTPS_ORIGIN [--ca-file PATH] [--trust-file PATH]
-  iori auth login [--vault] [--profile NAME] [--acr ACR] [--no-browser]
+  iori auth login [--vault | --registration] [--profile NAME] [--acr ACR] [--no-browser]
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
-  iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH]
-  iori env create --app ID [--name NAME] [--intent-file PATH]
+  iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
+  iori env create --app ID [--name NAME] [--intent-file PATH] [--reserve-only]
   iori env assign --env ID --controller ID --expected-generation N [--intent-file PATH]
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
@@ -62,6 +62,7 @@ const usage = `Usage:
   iori admin --help
 
 Standard commands accept --profile NAME and --output json.
+For Kaname-backed registration, sign in with iori auth login and iori auth login --registration.
 For protected Vault requests, sign in with iori auth login and iori auth login --vault.
 For file credentials, set IORI_VAULT_TOKEN_FILE and IORI_VAULT_AUDIENCE.
 Set IORI_VAULT_CLIENT_ID if the Vault token uses a separate human OAuth client.`
@@ -76,6 +77,7 @@ type command struct {
 	rollbackTo, sourceRevision, vaultVersion                                 int64
 	pageSize                                                                 int
 	watch, wait, includeValues                                               bool
+	reserveOnly                                                              bool
 	timeout                                                                  time.Duration
 	login                                                                    loginOptions
 	logs                                                                     logOptions

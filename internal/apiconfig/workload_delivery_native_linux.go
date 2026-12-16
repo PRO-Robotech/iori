@@ -1,0 +1,135 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"net/http"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
+)
+
+func (cfg workloadDeliveryOwnerConfiguration) clusterID() string {
+	if cfg.NativeObservation != nil {
+		return cfg.ClusterID
+	}
+	return cfg.Observation.Slot.ClusterID
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) validateNative() error {
+	obs := cfg.NativeObservation
+	if !exactHTTPSOrigin(cfg.KanameIssuer) || !validMaterialPath(cfg.KanameTokenCAFile) ||
+		!workloaddelivery.ValidFederatedAudiences(obs.SubjectTokenAudience, cfg.KanameIssuer, cfg.Kaname.Audience) ||
+		cfg.Kaname.Timeout.Value() <= 0 || cfg.Kaname.Timeout.Value() > vaultkv.MaxOperationTime ||
+		cfg.Kaname.PortalClientID != "" || len(cfg.Kaname.ServiceAccountClients) != 0 ||
+		cfg.Observation.WorkloadOwnerID != "" || cfg.Observation.Slot.ClusterID != "" ||
+		cfg.Observation.ServiceAccountID != "" || cfg.Observation.ClientID != "" || cfg.Observation.Job != nil || cfg.JobIssuance != nil ||
+		!validMaterialPath(obs.Kubernetes.ReadTokenFile) ||
+		(cfg.TokenReview.CredentialFile != "" &&
+			(!validMaterialPath(cfg.TokenReview.CredentialFile) || cfg.TokenReview.CredentialFile == obs.Kubernetes.ReadTokenFile)) {
+		return errors.New("native workload delivery requires a Kubernetes credential, exact issuer and dynamic client admission")
+	}
+	return cfg.validateRoutes()
+}
+
+func (cfg workloadDeliveryOwnerConfiguration) installNative(ctx context.Context, server *http.Server) (func(), error) {
+	budget := cfg.Timeout.Value()
+	admission, err := cfg.Kaname.load(cfg.KanameIssuer)
+	if err != nil {
+		return nil, err
+	}
+	kanameRoots, err := LoadRoots(cfg.KanameTokenCAFile)
+	if err != nil {
+		return nil, err
+	}
+	routes, peers, identities, err := cfg.openRoutes(budget)
+	if err != nil {
+		return nil, err
+	}
+	identities = append(identities, vaultRouteIdentity{&server.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
+		vaultRouteIdentity{&admission.TLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth})
+	if admission.RevocationTLSConfig != nil {
+		identities = append(identities, vaultRouteIdentity{&admission.RevocationTLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth})
+	}
+	endpoint := cfg.ObservationVault.endpoint(cfg.ObservationVault.KVMount)
+	profile := protectedObservationProfile{ID: cfg.ProfileID, Digest: cfg.ProfileDigest, VaultAudience: cfg.Kaname.Audience}
+	observation, err := cfg.NativeObservation.open(ctx, cfg.InstallationID, cfg.ClusterID, cfg.KanameIssuer,
+		profile, endpoint, budget, peers, identities)
+	if err != nil {
+		return nil, err
+	}
+	// A stock proxy Pod uses one Kubernetes ServiceAccount for its point reads
+	// and TokenReviews. Installations with a dedicated reviewer can pin it.
+	readToken := observation.config.Kubernetes.ReadTokenFile
+	credential := effectTokenFile(readToken, true)
+	if cfg.TokenReview.CredentialFile != "" {
+		credential = distinctWorkloadReviewCredential(cfg.TokenReview.CredentialFile, readToken)
+	}
+	if token, err := credential(ctx); err != nil || token == "" {
+		observation.close()
+		return nil, errors.New("could not load the native workload Kubernetes TokenReview credential")
+	}
+	reviewer, err := workloadfederation.NewTokenReviewer(workloadfederation.TokenReviewConfig{
+		Origin: observation.config.Kubernetes.Origin, Issuer: cfg.TokenReview.Issuer,
+		RootCAs: observation.kubernetesCA, Credential: credential, Timeout: budget,
+	})
+	if err != nil {
+		observation.close()
+		return nil, err
+	}
+	tokenConfig := workloadfederation.TokenConfig{Origin: cfg.KanameIssuer, Audience: cfg.Kaname.Audience, RootCAs: kanameRoots, Timeout: budget}
+	server.Handler, err = workloadfederation.NewDynamicPrepareHandler(workloadfederation.DynamicPrepareConfig{
+		InstallationID: cfg.InstallationID, ClusterID: cfg.ClusterID, ProfileTokenAudience: observation.config.SubjectTokenAudience,
+		FederationTokenAudience: cfg.KanameIssuer, Reviewer: reviewer, Routes: routes,
+		Resolve: func(ctx context.Context, pod workloadfederation.PodBinding, query workloadfederation.ApprovalQuery) (workloadfederation.ResolvedDeploymentDelivery, error) {
+			return observation.resolveDelivery(ctx, pod, query, admission, tokenConfig)
+		},
+	})
+	if err != nil {
+		observation.close()
+		return nil, err
+	}
+	return observation.close, nil
+}
+
+func (o *nativeWorkloadObservation) resolveDelivery(ctx context.Context, pod workloadfederation.PodBinding, query workloadfederation.ApprovalQuery,
+	admission access.KanameConfig, tokenConfig workloadfederation.TokenConfig,
+) (workloadfederation.ResolvedDeploymentDelivery, error) {
+	var result workloadfederation.ResolvedDeploymentDelivery
+	read, err := o.resolve(ctx, pod.PodUID)
+	if err != nil {
+		return result, err
+	}
+	if read == nil {
+		return result, workloadfederation.ErrApprovalDenied
+	}
+	w := read.witness
+	q := w.Candidate.Query
+	if pod.Namespace != q.Namespace || pod.ServiceAccount != q.ServiceAccount || pod.ServiceAccountUID != w.ServiceAccountUID ||
+		pod.PodName != w.Candidate.PodName || query.ProfileID != q.ProfileID || query.LaunchPlanDigest != q.LaunchPlanDigest {
+		return result, workloadfederation.ErrApprovalDenied
+	}
+	result.Observer, err = read.observer()
+	if err != nil {
+		return result, err
+	}
+	result.Close = result.Observer.CloseIdleConnections
+	admission.ServiceAccountClients = map[string]string{w.KanameClientID: w.KanameServiceAccountID}
+	authority, err := access.NewDirectKaname(admission)
+	if err != nil {
+		return result, err
+	}
+	observer := result.Observer
+	result.Close = func() {
+		observer.CloseIdleConnections()
+		_ = authority.Close()
+	}
+	result.Token, err = workloadfederation.NewTokenClient(tokenConfig, authority)
+	return result, err
+}

@@ -126,15 +126,15 @@ func vaultAudienceProvider(source ioriclient.CredentialProvider, audience string
 		if err != nil {
 			return ioriclient.Credential{}, err
 		}
-		if !directVaultAudience(credential.Bearer, audience) {
+		if !directKanameAudience(credential.Bearer, audience) {
 			return ioriclient.Credential{}, ioricred.ErrCredential
 		}
 		return credential, nil
 	}
 }
 
-// directVaultAudience narrows an already verified Kaname token to one audience.
-func directVaultAudience(verifiedJWT, audience string) bool {
+// directKanameAudience narrows an already verified Kaname token to one audience.
+func directKanameAudience(verifiedJWT, audience string) bool {
 	segments := strings.SplitN(verifiedJWT, ".", 4)
 	if len(segments) != 3 {
 		return false

@@ -167,6 +167,79 @@ func TestAuthorityChecksFreshAssignmentAndApprovedRender(t *testing.T) {
 	}
 }
 
+func TestInstallationWorkloadAuthorityPinsHomeAndExactTarget(t *testing.T) {
+	const controller, home = "controller", "installation-account"
+	key := workloadfence.Key{InstallationID: "fixture", OwnerID: "owner", TargetID: "workload-slot",
+		Address: store.Address{AccountID: "personal-account", ProjectID: "project",
+			ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}}
+	object := workloadfence.Object{Namespace: key.Address.AccountID, NamespaceUID: "namespace-uid",
+		ClusterID: "cluster", Name: "worker", UID: "deployment-uid"}
+	_, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: key.TargetID}})
+	if !ok {
+		t.Fatal("invalid fixture owner")
+	}
+	pair := workloadfence.Pair{Generation: 1, Revision: 1, TargetsDigest: digest}
+	live := &ioriv1.ControllerTarget{
+		ProtectedTargets:       []*ioriv1.FenceTarget{{Kind: "workloads", TargetId: key.TargetID}},
+		ProtectedTargetsDigest: digest, PlanState: "usable",
+		Target: &ioriv1.ControllerTargetSummary{Generation: 1, Mode: "pending_barrier", Revision: proto.Int64(1),
+			Address: &ioriv1.EnvironmentAddress{AccountId: key.Address.AccountID, ProjectId: key.Address.ProjectID,
+				ApplicationId: key.Address.ApplicationID, EnvironmentId: key.Address.EnvironmentID}},
+		Current: &ioriv1.SpecSnapshot{Revision: 1, SpecDigest: digest, Spec: &ioriv1.ApplicationSpec{
+			Components: []*ioriv1.ComponentSpec{{ComponentId: "worker", Kind: "worker"}},
+		}},
+	}
+	reader := &targetFixture{Controller: controller, Account: home, reply: live}
+	config := AuthorityConfig{Key: key, Object: object, ControllerID: controller, ComponentID: "worker", Targets: reader,
+		Plans: fakePlanReader(func(context.Context, effectreadback.WorkloadPlanQuery) (*effectreadback.WorkloadPlan, error) {
+			t.Fatal("gate authorization reached the plan owner")
+			return nil, nil
+		}),
+		Renderer: fakeRenderer(func(context.Context, workloadfence.Key, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) (workloadfence.WorkloadChange, error) {
+			t.Fatal("gate authorization reached the renderer")
+			return workloadfence.WorkloadChange{}, nil
+		}),
+	}
+	if _, err := NewAuthority(config); !errors.Is(err, workloadfence.ErrInvalid) {
+		t.Fatalf("a foreign transport was implicitly accepted: %v", err)
+	}
+	config.ControllerHomeAccountID = home
+	authority, err := NewAuthority(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(got workloadfence.Key, generation workloadfence.Pair, want error) {
+		t.Helper()
+		if err := authority.AuthorizeGate(t.Context(), workloadfence.PrepareGate, got, generation, controller); !errors.Is(err, want) {
+			t.Fatalf("installation gate admission = %v, want %v", err, want)
+		}
+	}
+	check(key, pair, nil)
+
+	reader.Account = "different-home"
+	check(key, pair, workloadfence.ErrDenied)
+	reader.Account = home
+	reader.Controller = "another-controller"
+	check(key, pair, workloadfence.ErrDenied)
+	reader.Controller = controller
+	reader.err = status.Error(codes.NotFound, "grant revoked")
+	check(key, pair, workloadfence.ErrDenied)
+	reader.err = nil
+
+	other := key
+	other.Address.ProjectID = "other-project"
+	check(other, pair, workloadfence.ErrDenied)
+	reader.reply = proto.CloneOf(live)
+	reader.reply.Target.Address.AccountId = home
+	check(key, pair, workloadfence.ErrUnavailable)
+	reader.reply = proto.CloneOf(live)
+	reader.reply.Target.Revision = proto.Int64(2)
+	check(key, pair, workloadfence.ErrStale)
+	reader.reply = proto.CloneOf(live)
+	reader.reply.Current.Spec.Components = append(reader.reply.Current.Spec.Components, &ioriv1.ComponentSpec{ComponentId: "extra", Kind: "worker"})
+	check(key, pair, workloadfence.ErrDenied)
+}
+
 func TestAuthorityAllowsRetirementOnlyForTheAbsentInstalledComponent(t *testing.T) {
 	const controller = "sa-controller"
 	key := workloadfence.Key{InstallationID: "fixture", OwnerID: "owner", TargetID: "slot-owner",

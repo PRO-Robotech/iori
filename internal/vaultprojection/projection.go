@@ -1,8 +1,8 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package vaultprojection owns the external, metadata-only projection of IAM
-// permissions onto a pinned Vault identity.
+// Package vaultprojection owns the metadata-only projection of IAM permissions
+// into Vault policies for an installed identity or a federated workload key.
 package vaultprojection
 
 import (
@@ -33,13 +33,65 @@ func PolicyName(key ProjectionKey) string {
 	}, "\x00"))))
 }
 
+const (
+	workloadPolicyPrefix = "iori-workload-v1-"
+	emptyWorkloadPolicy  = `{"path":{}}`
+)
+
+func workloadPolicyName(clientID string) string {
+	if !ids.IsValid(clientID, "soc") {
+		return ""
+	}
+	return workloadPolicyPrefix + clientID
+}
+
+// validWorkloadClients accepts just one enrolled key per subject and never
+// allows two subjects to resolve to the same native policy.
+func validWorkloadClients(clients map[string]string) bool {
+	seen := make(map[string]bool, len(clients))
+	for subject, client := range clients {
+		if !validWorkloadClient(subject, client) || seen[client] {
+			return false
+		}
+		seen[client] = true
+	}
+	return true
+}
+
+func validWorkloadClient(subject, client string) bool {
+	id, ok := strings.CutPrefix(subject, "service_account:")
+	return ok && ids.IsValid(id, "sva") && workloadPolicyName(client) != ""
+}
+
+func validRetiredWorkloadClients(current map[string]string, retired map[string][]string) bool {
+	seen := make(map[string]bool, len(current))
+	for _, client := range current {
+		seen[client] = true
+	}
+	for subject, clients := range retired {
+		if current[subject] == "" || !slices.IsSorted(clients) {
+			return false
+		}
+		for _, client := range clients {
+			if !validWorkloadClient(subject, client) || seen[client] {
+				return false
+			}
+			seen[client] = true
+		}
+	}
+	return true
+}
+
 // Desired is a complete, authoritative snapshot for a subject. An empty Rules
 // slice is an explicit revocation of every rule. Read errors belong to the
 // source's error return, never to an empty snapshot.
 type Desired struct {
-	Key      ProjectionKey
-	EntityID string
-	Rules    []vaultgrant.ACLProfile
+	Key              ProjectionKey
+	EntityID         string
+	WorkloadClientID string
+	Rules            []vaultgrant.ACLProfile
+	// RetiredWorkloadClientIDs is the sorted, authoritative list of earlier keys.
+	RetiredWorkloadClientIDs []string
 }
 
 type policyRule struct {
@@ -56,12 +108,14 @@ type compiledProjection struct {
 }
 
 func compileProjection(desired Desired, mount string, databaseMounts ...string) (compiledProjection, bool) {
-	if !desired.Key.Valid() || !jwsv1.ValidID(desired.EntityID) {
+	workload := desired.WorkloadClientID != ""
+	if !desired.Key.Valid() || (!workload && !jwsv1.ValidID(desired.EntityID)) ||
+		(workload && (desired.EntityID != "" || !validWorkloadClient(desired.Key.SubjectID, desired.WorkloadClientID))) {
 		return compiledProjection{}, false
 	}
 	acl := aclPolicy{Paths: make(map[string]policyRule)}
 	for _, rule := range desired.Rules {
-		if !validProjectionRule(mount, databaseMounts, rule) {
+		if !validProjectionRule(mount, databaseMounts, rule) || (workload && !workloadReadRule(mount, rule)) {
 			return compiledProjection{}, false
 		}
 		entry := acl.Paths[rule.Path]
@@ -71,10 +125,10 @@ func compileProjection(desired Desired, mount string, databaseMounts ...string) 
 			acl.Paths[rule.Path] = entry
 		}
 	}
-	return encodeProjection(desired.Key, desired.EntityID, acl)
+	return encodeProjection(desired.Key, desired.EntityID, desired.WorkloadClientID, acl)
 }
 
-func encodeProjection(key ProjectionKey, entityID string, acl aclPolicy) (compiledProjection, bool) {
+func encodeProjection(key ProjectionKey, entityID, clientID string, acl aclPolicy) (compiledProjection, bool) {
 	wire, err := canonicalPolicy(acl)
 	if err != nil || len(wire) > maxProjectedVaultPolicy {
 		return compiledProjection{}, false
@@ -82,8 +136,26 @@ func encodeProjection(key ProjectionKey, entityID string, acl aclPolicy) (compil
 	// Bind the complete native policy, canonical Vault identity and install slot.
 	// Changing an alias target or reusing policy bytes in another scope changes
 	// the applied digest even when the set of paths is unchanged.
-	preimage := strings.Join([]string{"iori-vault-applied-projection-v1", PolicyName(key), entityID, wire}, "\x00")
+	fields := []string{"iori-vault-applied-projection-v1", PolicyName(key), entityID, wire}
+	if clientID != "" {
+		fields = []string{"iori-vault-applied-workload-projection-v1", key.InstallationID, key.ProfileDigest,
+			key.SubjectID, workloadPolicyName(clientID), wire}
+	}
+	preimage := strings.Join(fields, "\x00")
 	return compiledProjection{digest: fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(preimage))), policy: wire}, true
+}
+
+func workloadReadRule(mount string, rule vaultgrant.ACLProfile) bool {
+	return rule.Capability == "read" && !strings.HasPrefix(rule.Path, mount+"/subkeys/")
+}
+
+func workloadReadOnlyACL(mount string, acl aclPolicy) bool {
+	for path, rule := range acl.Paths {
+		if !slices.Equal(rule.Capabilities, []string{"read"}) || !workloadReadRule(mount, vaultgrant.ACLProfile{Path: path, Capability: "read"}) {
+			return false
+		}
+	}
+	return true
 }
 
 func canonicalPolicy(acl aclPolicy) (string, error) {

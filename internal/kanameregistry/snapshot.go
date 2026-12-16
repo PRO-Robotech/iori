@@ -94,7 +94,8 @@ func matchesObservation(query Query, result Result, started, finished time.Time)
 	fact := result.Snapshot
 	if fact == nil || fact.ObservedAt.IsZero() || fact.ObservedAt.Before(started) || fact.ObservedAt.After(finished) ||
 		fact.Object != query.Object || fact.ProjectID != query.ProjectID || fact.SourceVersion != query.SourceVersion ||
-		fact.Model != query.Model {
+		fact.Model != query.Model || fact.NativeCreatorMatched != (query.ExpectedNativeCreator != "") ||
+		(query.ExpectedNativeCreator != "" && result.Outcome != Confirmed) {
 		return false
 	}
 	if strings.HasPrefix(query.Object, "project:") {

@@ -108,7 +108,7 @@ func (o *Owner) AdvanceGate(ctx context.Context, controller string, desired Pair
 		// The current assignment may finish a superseded close, since a
 		// closed gate grants no workload admission. It then prepares its own
 		// pair against the durably settled state.
-		if !desired.succeeds(fence.Pair) || (desired.Generation == fence.Pair.Generation && controller != fence.ControllerIdentity) {
+		if !fence.permitsClose(desired, controller) {
 			return Snapshot{}, ErrDenied
 		}
 		if err := o.authority.AuthorizeGate(ctx, PrepareGate, o.key, desired, controller); err != nil {
@@ -156,7 +156,9 @@ func (o *Owner) AdvanceGate(ctx context.Context, controller string, desired Pair
 	// An exact gate seal can repeat. Its UID, version and both marker tests
 	// are fixed. A replacement seal requires proof the old version is stale.
 	dispatch := ctx
-	if fence.State == Opening {
+	if fence.State == Closing {
+		dispatch = o.closingDispatchContext(ctx, desired, controller)
+	} else {
 		var cancel context.CancelFunc
 		dispatch, cancel = context.WithDeadline(ctx, fence.BarrierExpiresAt)
 		defer cancel()
@@ -167,6 +169,10 @@ func (o *Owner) AdvanceGate(ctx context.Context, controller string, desired Pair
 		return Snapshot{}, err
 	}
 	return o.finishGate(ctx, fence, observed)
+}
+
+func (f Fence) permitsClose(desired Pair, controller string) bool {
+	return desired.succeeds(f.Pair) && (desired.Generation != f.Pair.Generation || controller == f.ControllerIdentity)
 }
 
 func (o *Owner) finishGate(ctx context.Context, fence Fence, observed ObjectState) (Snapshot, error) {

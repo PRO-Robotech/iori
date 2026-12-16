@@ -14,6 +14,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -217,8 +218,7 @@ func (a *ProjectionAuthority) readScope(ctx context.Context, request vaultkv.Gra
 }
 
 func projectionRegistrationSource(source string) (time.Time, bool) {
-	parsed, err := time.Parse(time.RFC3339, source)
-	return parsed, err == nil && validScopeInstant(parsed) && parsed.UTC().Format(time.RFC3339) == source
+	return registrationversion.Parse(source)
 }
 
 func (a *ProjectionAuthority) readCandidateItem(ctx context.Context, request *vaultkv.GrantRequest, address store.Address) (string, error) {

@@ -206,7 +206,8 @@ func projectionReadbackFixture(mode string) (vaultProjectionOwnerConfig, openBao
 	profile := openBaoProjectionReadback{
 		Version: 1, AuthMount: openBaoProjectionReadbackMount, ServerSPKISHA256: strings.Repeat("b", 64),
 		InstallationID: cfg.InstallationID, ProfileDigest: cfg.Vault.ProfileDigest, JWTMountAccessor: "auth_jwt_installed",
-		Subjects: map[string]openBaoProjectionReadbackSubject{},
+		JWTWorkloadMountAccessor: "auth_jwt_workload",
+		Subjects:                 map[string]openBaoProjectionReadbackSubject{},
 		Workloads: map[string]openBaoProjectionReadbackWorkload{
 			"proof":     {Metadata: role("proof", "metadata", 1), ProfileRead: role("proof", "profile", 2)},
 			"reconcile": {Metadata: role("reconcile", "metadata", 3), ProfileRead: role("reconcile", "profile", 4)},

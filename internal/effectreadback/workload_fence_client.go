@@ -9,6 +9,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 // WorkloadFenceQuery identifies the exact protected scope and installed target.
@@ -25,6 +26,8 @@ type WorkloadFenceObservation struct {
 	SnapshotID      string
 	MeasuredAt      time.Time
 	ReadAt          time.Time
+	// WorkloadIdentity is populated by installation fence readers.
+	WorkloadIdentity workloadfence.WorkloadIdentity
 }
 
 type WorkloadFenceClient struct {
@@ -58,10 +61,11 @@ func (c *WorkloadFenceClient) ReadWorkloadFence(ctx context.Context, query Workl
 }
 
 type profileFenceData struct {
-	InstalledFence  fenceData `json:"installedFence"`
-	State           string    `json:"state"`
-	InventoryDigest string    `json:"inventoryDigest"`
-	UnresolvedCount *int      `json:"unresolvedCount"`
+	InstalledFence   fenceData                       `json:"installedFence"`
+	State            string                          `json:"state"`
+	InventoryDigest  string                          `json:"inventoryDigest"`
+	UnresolvedCount  *int                            `json:"unresolvedCount"`
+	WorkloadIdentity *workloadfence.WorkloadIdentity `json:"workloadIdentity,omitempty"`
 }
 
 func (c *WorkloadPlanClient) readOpenWorkloadFence(ctx context.Context, scope wireScope) (WorkloadFenceObservation, error) {
@@ -74,23 +78,38 @@ func (c *WorkloadPlanClient) readOpenWorkloadFence(ctx context.Context, scope wi
 }
 
 func decodeOpenWorkloadFence(ctx context.Context, result wireResult, scope wireScope, started time.Time) (WorkloadFenceObservation, error) {
-	const clockTolerance = 5 * time.Second
 	value := result.Value
-	if result.Result != statusevidence.Confirmed || value == nil || !wireIDPattern.MatchString(value.SnapshotID) ||
-		value.MeasuredAt.IsZero() || value.ReadAt.Before(value.MeasuredAt.Time) || value.ValidFrom != nil || value.ValidThrough != nil ||
-		value.ReadAt.Before(started.Add(-clockTolerance)) || value.ReadAt.After(time.Now().Add(clockTolerance)) {
+	if result.Result != statusevidence.Confirmed || value == nil || value.ValidFrom != nil || value.ValidThrough != nil {
 		return WorkloadFenceObservation{}, errOwnerUnavailable
 	}
 	var data profileFenceData
 	if decodeObject(value.Data, &data) != nil || data.State != "open" || data.UnresolvedCount == nil || *data.UnresolvedCount != 0 ||
 		data.InstalledFence.Generation != scope.AssignmentGeneration || data.InstalledFence.Revision == nil ||
-		*data.InstalledFence.Revision != scope.SpecRevision || !wireDigestPattern.MatchString(data.InventoryDigest) || ctx.Err() != nil {
+		*data.InstalledFence.Revision != scope.SpecRevision {
 		return WorkloadFenceObservation{}, errOwnerUnavailable
 	}
-	return WorkloadFenceObservation{
+	observation := WorkloadFenceObservation{
 		InventoryDigest: data.InventoryDigest,
 		SnapshotID:      value.SnapshotID,
 		MeasuredAt:      value.MeasuredAt.Time,
 		ReadAt:          value.ReadAt.Time,
-	}, nil
+	}
+	if data.WorkloadIdentity != nil {
+		if !data.WorkloadIdentity.Valid() {
+			return WorkloadFenceObservation{}, errOwnerUnavailable
+		}
+		observation.WorkloadIdentity = *data.WorkloadIdentity
+	}
+	return checkFreshWorkloadFence(ctx, observation, started)
+}
+
+func checkFreshWorkloadFence(ctx context.Context, observation WorkloadFenceObservation, started time.Time) (WorkloadFenceObservation, error) {
+	const clockTolerance = 5 * time.Second
+	if ctx == nil || ctx.Err() != nil || !wireDigestPattern.MatchString(observation.InventoryDigest) ||
+		!wireIDPattern.MatchString(observation.SnapshotID) || observation.MeasuredAt.IsZero() ||
+		observation.ReadAt.Before(observation.MeasuredAt) ||
+		observation.ReadAt.Before(started.Add(-clockTolerance)) || observation.ReadAt.After(time.Now().Add(clockTolerance)) {
+		return WorkloadFenceObservation{}, errOwnerUnavailable
+	}
+	return observation, nil
 }

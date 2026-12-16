@@ -40,6 +40,14 @@ true
   {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" .)) -}}
   {{- end -}}
 {{- end -}}
+{{- if .proof.planPolicyCallerUri -}}
+  {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-controller"
+      "app.kubernetes.io/instance" "iori-controller"))) -}}
+{{- end -}}
+{{- if .proof.runtimePlanPolicyCallerUri -}}
+  {{- $labels := include "iori.workloadGuardLabels" .root | fromJson -}}
+  {{- $peers = append $peers (dict "podSelector" (dict "matchLabels" $labels)) -}}
+{{- end -}}
 {{- $peers | toJson -}}
 {{- end -}}
 
@@ -203,8 +211,55 @@ true
                    (or (not $config.proof.callers) (eq $authority $apiOrigin))) -}}
     {{- fail "vaultProjection.proof requires its proof profile and the projection API for actor candidates" -}}
   {{- end -}}
+  {{- if ne (empty $config.nativeWorkloads) (empty $config.proof.planPolicyCallerUri) -}}
+    {{- fail "vaultProjection.proof renders native workload discovery and its pinned plan caller together" -}}
+  {{- end -}}
+  {{- if hasKey $config.proof "runtimePlanPolicyCallerUri" -}}
+    {{- fail "proxy.workloadGuard supplies proof.runtimePlanPolicyCallerUri" -}}
+  {{- end -}}
+  {{- if $.Values.proxy.workloadGuard.enabled -}}
+    {{- $uris := include "iori.workloadGuardReaderURIs" $ | fromJson -}}
+    {{- $otherCallers := concat (list $config.proof.planPolicyCallerUri) ($config.proof.callers | default list)
+                 ($config.proof.workloadCallers | default list) -}}
+    {{- if not $config.nativeWorkloads -}}
+      {{- fail "proxy.workloadGuard requires native plan policy in vaultProjection.proof" -}}
+    {{- end -}}
+    {{- if or (has $uris.plan $otherCallers) (has $uris.target $otherCallers) -}}
+      {{- fail "proxy.workloadGuard runtime readers require identities separate from existing Vault proof callers" -}}
+    {{- end -}}
+    {{- $_ := set $config.proof "runtimePlanPolicyCallerUri" $uris.plan -}}
+  {{- end -}}
 {{- else if or $config.proof (ne $authority $apiOrigin) -}}
   {{- fail "vaultProjection.reconcile requires the projection API and one catalog, without a proof listener" -}}
+{{- end -}}
+{{- with $config.nativeWorkloads -}}
+  {{- $fenceProfile := $.Values.proxy.fence -}}
+  {{- $apiConfig := mustFromJson (default "{}" (get $.Values.api.materialFiles "config.json")) -}}
+  {{- $apiNative := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $apiConfig -}}
+  {{- if not $apiNative -}}
+    {{- fail "vaultProjection requires the API native workload profile in the same Helm release" -}}
+  {{- end -}}
+  {{- $readerRole := "aclController" -}}
+  {{- if eq $mode "proof" -}}
+    {{- $readerRole = "projectionProof" -}}
+    {{- if not (and $config.proof.planPolicyCallerUri $apiNative.proofCallerUri
+                    $.Values.assignmentController.enabled (include "iori.vaultProjectionProofInProxy" $)) -}}
+      {{- fail "native plan policy requires the controller and the Iori proxy with its pinned API reader" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (and (not $config.workloads) $.Values.api.enabled
+                  $fenceProfile.enabled (get $fenceProfile.readers $readerRole)
+                  (eq (dig "runtimeBindingAuthority" "origin" "" $config) $apiOrigin)) -}}
+    {{- fail "native ACL workload profiles require Iori runtime and their own proxy.fence reader" -}}
+  {{- end -}}
+  {{- $fence := .fence | default dict -}}
+  {{- if or (hasKey . "clusterId") (hasKey . "targetId") (hasKey $fence "origin") -}}
+    {{- fail "proxy.fence supplies the native ACL workload cluster, target and fence origin" -}}
+  {{- end -}}
+  {{- $_ := set . "clusterId" $fenceProfile.clusterId -}}
+  {{- $_ := set . "targetId" $fenceProfile.targetId -}}
+  {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" $) -}}
+  {{- $_ := set . "fence" $fence -}}
 {{- end -}}
 {{- $files := deepCopy $input.materialFiles -}}
 {{- $binary := $input.materialBinaryFiles -}}
@@ -271,7 +326,7 @@ true
   {{- $_ := set $config "catalogFile" (printf "%s/catalog.json" $mount) -}}
 {{- end -}}
 {{- $_ := set $files "openbao-ca.crt" (get $readback.trust "openbao-ca.crt") -}}
-{{- $extra := include "iori.vaultProjectionExtraEgress" (dict "config" $config "peers" $input.additionalEgressPeers "apiOrigin" $apiOrigin) | fromJsonArray -}}
+{{- $extra := include "iori.vaultProjectionExtraEgress" (dict "root" $ "mode" $mode "config" $config "peers" $input.additionalEgressPeers "apiOrigin" $apiOrigin) | fromJsonArray -}}
 {{- $network := dict "root" $ "mode" $mode "clusterName" $clusterName "extra" $extra -}}
 {{- $egress := include "iori.vaultProjectionEgressRules" $network | fromYamlArray -}}
 {{- $ingress := list -}}
@@ -306,10 +361,22 @@ true
 {{- define "iori.vaultProjectionExtraEgress" -}}
 {{- $origins := dict -}}
 {{- $owners := list .config.runtimeBindingAuthority .config.databaseBindingAuthority -}}
+{{- with .config.nativeWorkloads -}}
+  {{- $owners = concat $owners (list .fence .registry) -}}
+{{- end -}}
 {{- range .config.workloads -}}
   {{- $owners = append $owners .planOwner -}}
   {{- with .deployment -}}
-    {{- $owners = concat $owners (list .controller.connection .profileOwner .fenceOwner) -}}
+    {{- $owners = concat $owners (list .profileOwner .fenceOwner) -}}
+    {{- with .controller -}}
+      {{- $owners = append $owners .connection -}}
+    {{- end -}}
+    {{- with .managedAcl -}}
+      {{- if $.config.proof -}}
+        {{- fail "managed Deployment ACL belongs to the reconcile profile" -}}
+      {{- end -}}
+      {{- $owners = append $owners .registry -}}
+    {{- end -}}
   {{- end -}}
   {{- with .job -}}
     {{- $owners = append $owners .activeOwner -}}
@@ -329,6 +396,23 @@ true
   {{- end -}}
 {{- end -}}
 {{- $rules := list -}}
+{{- if and .root .root.Values.proxy.fence.enabled (or (eq .mode "reconcile") .config.nativeWorkloads) -}}
+  {{- $readbackOrigin := include "iori.workloadFenceReadbackOrigin" .root -}}
+  {{- $reader := ternary "projectionProof" "aclController" (eq .mode "proof") -}}
+  {{- $aclReader := hasKey .root.Values.proxy.fence.readers $reader -}}
+  {{- if and (hasKey $origins $readbackOrigin) (not $aclReader) -}}
+    {{- if eq .mode "reconcile" -}}
+      {{- fail "the ACL controller requires its exact proxy.fence reader role" -}}
+    {{- end -}}
+    {{- fail "the native ACL profile requires its exact proxy.fence reader role" -}}
+  {{- end -}}
+  {{- if $aclReader -}}
+    {{- $peer := dict "podSelector" (dict "matchLabels" (include "iori.workloadFenceReadbackLabels" .root | fromJson)) -}}
+    {{- $port := dict "protocol" "TCP" "port" (include "iori.workloadFenceReadbackPort" .root | int) -}}
+    {{- $rules = append $rules (dict "to" (list $peer) "ports" (list $port)) -}}
+    {{- $_ := unset $origins $readbackOrigin -}}
+  {{- end -}}
+{{- end -}}
 {{- if not (kindIs "slice" .peers) -}}
   {{- fail "vaultProjection.additionalEgressPeers must be a list" -}}
 {{- end -}}

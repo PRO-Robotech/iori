@@ -65,6 +65,25 @@ kubectl auth can-i delete "$webhooks/ivpol.validate.kyverno.svc-fail" "${admissi
 
 Штатная очистка в chart отключена в команде установки. В закреплённой версии pre-delete hook читает конфигурации validating webhook, но вызывает удаление другого типа ресурсов. Сначала передайте допуск замещающей политике или остановите workload writers и закройте им Kubernetes-запись. Затем удалите политики этого релиза и проверьте, какие конфигурации остались. Оператор с отдельным правом удаления снимает по имени лишь оставшиеся конфигурации этого релиза после сверки их UID и целевого сервиса. Проверьте, что после `helm uninstall` в кластере нет конфигураций со ссылкой на снятый сервис и что конфигурации других релизов сохранены. [Обработчик pre-delete](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/cmd/readiness-checker/main.go#L68-L84)
 
+## Базовый профиль для namespace аккаунтов
+
+Чарт Iori устанавливает один кластерный `ImageValidatingPolicy/iori-base-signed-images` при `imageAdmission.base.enabled=true`. Он охватывает текущие и будущие namespace с именем `acc[0-9a-hjkmnp-tv-z]{17}`. Kyverno передаёт условие по имени namespace в validating webhook. Политика проверяет точный SHA-256 digest и отдельную подпись `cosign sign` v3.1.6 у каждого образа в итоговом Pod, включая init, native sidecar и ephemeral. Проверка проходит при `CREATE` и `UPDATE` Pod, а также при `UPDATE` подресурса `pods/ephemeralcontainers`. [Регистрация условия в webhook](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/controllers/webhook/validating.go#L24-L78)
+
+До запуска workload writers установите и настройте Kyverno по инструкции выше. Передайте доверенный PEM-ключ издателя, тот же JSON корня доверия, который использует сборщик, приватные HTTPS URL Rekor и TUF и JSON bootstrap root TUF. Чарт кодирует bootstrap root для `cosign.tuf.root.data`. Для приватного реестра задайте `imageAdmission.base.registrySecrets` списком имён существующих read-only Secrets в namespace Kyverno. Kyverno использует ключи Rekor и CT из утверждённой ветки TUF. Приватный CA, доступ к реестру и отключение кеша проверки задаются в релизе Kyverno. [Доверенные материалы площадки](#доверенные-материалы-и-реальные-образы)
+
+Чистая установка Kind включает политику в основной релиз Iori. Для установки политики на отдельной площадке можно использовать тот же чарт как отдельный релиз. Пути `build_public_key`, `sigstore_trusted_root` и `tuf_bootstrap_root` указывают на публичные материалы площадки. Файл `base_values` содержит `imageAdmission.base.rekorURL`, `imageAdmission.base.tufMirror` и при необходимости `imageAdmission.base.registrySecrets`.
+
+```bash
+helm install iori-image-admission "$bundle_dir/deploy/iori" -n prt-iori --create-namespace --wait \
+  -f "$base_values" --skip-crds --set postgresql.enabled=false,walAdmission.enabled=false \
+  --set imageAdmission.base.enabled=true \
+  --set-file "imageAdmission.base.publicKey=$build_public_key" \
+  --set-file "imageAdmission.base.trustedRoot=$sigstore_trusted_root" \
+  --set-file "imageAdmission.base.tufRoot=$tuf_bootstrap_root"
+```
+
+Перед открытием записи workload дождитесь готовности политики и проверьте созданный webhook. Сверьте `failurePolicy: Fail`, обе записи для Pod, условие `iori-account-namespace` и отсутствие исключений для защищаемых namespace. Проверьте допуск подписанных образов, отказ для тега, неподписанного образа и подписи другого digest, включая ephemeral, и допуск контрольного Pod вне области политики. После недоступности реестра или webhook проверьте отказ на защищаемом запросе. В базовом профиле доверие к digest следует из подписи издателя площадки, а точную привязку образа к назначению подтверждает Iori. Для `trusted-build` применяйте политику для закреплённого namespace с проверкой ожидаемого provenance образа. [Договоры D4/D6](../../docs/product/production/integration-contracts.md)
+
 ## Доверенные материалы и реальные образы
 
 Владелец площадки задаёт `variables.profile` в самой кластерной политике для закреплённого namespace. Выберите CEL-строку `"base"` для базового допуска или `"trusted-build"` для окружения с обязательным подтверждением происхождения. Пустое и неизвестное значения закрывают запрос. Pod и его метки или аннотации не участвуют в выборе. Для каждой ссылки карта `approved` назначает точный утверждённый `attestor`. В `base` этой записи достаточно, а `trusted-build` дополнительно требует данные доказанной сборки.

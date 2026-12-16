@@ -57,9 +57,10 @@ type projectionWorkloadJob struct {
 }
 
 type projectionWorkloadDeployment struct {
-	Controller   effectController `json:"controller"`
-	ProfileOwner ReadOwner        `json:"profileOwner"`
-	FenceOwner   ReadOwner        `json:"fenceOwner"`
+	Controller   effectController                `json:"controller"`
+	ProfileOwner ReadOwner                       `json:"profileOwner"`
+	FenceOwner   ReadOwner                       `json:"fenceOwner"`
+	ManagedACL   *projectionManagedDeploymentACL `json:"managedAcl,omitempty"`
 }
 
 func (w projectionWorkloadSlot) slotPin() vaultprojection.WorkloadSlotConfig {
@@ -73,7 +74,7 @@ func (w projectionWorkloadSlot) slotPin() vaultprojection.WorkloadSlotConfig {
 }
 
 func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, bindings vaultprojection.RuntimeBindingAuthority,
-	database vaultprojection.DatabaseBindingAuthority, reserved []string, upstreamIdentities []vaultRouteIdentity,
+	database vaultprojection.DatabaseBindingAuthority, runtime ownerhttp.Config, reserved []string, upstreamIdentities []vaultRouteIdentity,
 	metadata *installedVaultProjectionMetadata,
 ) (*vaultprojection.WorkloadSlot, func(), error) {
 	config, pin := c.projectionConfig(), w.slotPin()
@@ -82,7 +83,13 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 	if c.Vault.OpenBao != nil {
 		issuer, audienceAllowed = c.Vault.OpenBao.Issuer, c.Vault.OpenBao.AllowsAudience(w.VaultAudience)
 	}
-	if (w.Job == nil) == (w.Deployment == nil) || c.Vault.SubjectEntityIDs["service_account:"+w.ServiceAccountID] == "" ||
+	subject := "service_account:" + w.ServiceAccountID
+	enrolled := c.Vault.SubjectEntityIDs[subject] != ""
+	if c.Vault.workloadOpenBao != nil && c.Vault.workloadOpenBao.AllowsAudience(w.VaultAudience) {
+		issuer, audienceAllowed = c.Vault.workloadOpenBao.Issuer, true
+		enrolled = w.ClientID != "" && c.Vault.workloadClients[subject] == w.ClientID
+	}
+	if (w.Job == nil) == (w.Deployment == nil) || !enrolled ||
 		issuer != w.FederationAudience || !audienceAllowed ||
 		material.VaultOrigin != config.Endpoint.Origin || material.VaultNamespace != config.Endpoint.Namespace ||
 		material.IoriKVMount != config.Endpoint.KVMount || material.ClusterID != w.ClusterID || material.Issuer != w.FederationAudience ||
@@ -94,8 +101,15 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 	if err != nil {
 		return nil, nil, err
 	}
+	managedACL := w.Deployment != nil && w.Deployment.ManagedACL != nil
 	owners := []ReadOwner{w.PlanOwner}
-	if w.Job != nil {
+	if managedACL {
+		if c.Proof != nil || w.PlanOwner != (ReadOwner{}) || w.Deployment.ProfileOwner != (ReadOwner{}) ||
+			w.Deployment.Controller != (effectController{}) {
+			return nil, nil, errors.New("managed Deployment ACL uses the installed projection authority and fence reader")
+		}
+		owners = []ReadOwner{w.Deployment.FenceOwner}
+	} else if w.Job != nil {
 		owners = append(owners, w.Job.ActiveOwner)
 	} else {
 		owners = append(owners, w.Deployment.Controller.Connection, w.Deployment.ProfileOwner, w.Deployment.FenceOwner)
@@ -157,6 +171,9 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 		return slot, plans.Close, nil
 	}
 	target := store.FenceTarget{Kind: "workloads", TargetID: pin.TargetID}
+	if managedACL {
+		return c.openManagedDeploymentACL(w, config, pin, target, runtime, connections[0], bindings, database)
+	}
 	plans, err := effectreadback.NewWorkloadPlanClient(effectreadback.WorkloadPlanConfig{
 		InstallationID: config.InstallationID, Target: target, Owner: connections[0]})
 	if err != nil {
@@ -172,14 +189,7 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 	if err != nil {
 		return nil, nil, err
 	}
-	if !validMaterialPath(w.Deployment.Controller.BearerFile) || w.Deployment.Controller.BearerFile == material.Kubernetes.ReadTokenFile {
-		return nil, nil, errors.New("Vault workload target reader requires a separate credential file")
-	}
-	conn := connections[1]
-	controller, err := controllertarget.Open(controllertarget.Config{Origin: conn.Origin, PeerURI: conn.PeerURI, RootCAs: conn.RootCAs,
-		ClientCertificate: conn.ClientCertificate, Timeout: c.Timeout.Value(), ControllerID: w.Deployment.Controller.ID,
-		PrivateAudience: w.Deployment.Controller.PrivateAudience, AccountID: pin.Address.AccountID,
-		Credential: effectTokenFile(w.Deployment.Controller.BearerFile, false)})
+	controller, err := c.openProjectionDeploymentTarget(w, connections[1])
 	if err != nil {
 		return nil, nil, err
 	}
@@ -189,6 +199,17 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 		return nil, nil, err
 	}
 	return slot, func() { _ = controller.Close() }, nil
+}
+
+func (c vaultProjectionOwnerConfig) openProjectionDeploymentTarget(w projectionWorkloadSlot, conn ownerhttp.Config) (*controllertarget.Client, error) {
+	controller := w.Deployment.Controller
+	if !validMaterialPath(controller.BearerFile) || controller.BearerFile == w.Material.Kubernetes.ReadTokenFile {
+		return nil, errors.New("Vault workload target reader requires a separate credential file")
+	}
+	return controllertarget.Open(controllertarget.Config{Origin: conn.Origin, PeerURI: conn.PeerURI, RootCAs: conn.RootCAs,
+		ClientCertificate: conn.ClientCertificate, Timeout: c.Timeout.Value(), ControllerID: controller.ID,
+		PrivateAudience: controller.PrivateAudience, AccountID: w.AccountID,
+		Credential: effectTokenFile(controller.BearerFile, false)})
 }
 
 type vaultProjectionMetadataOwner struct {

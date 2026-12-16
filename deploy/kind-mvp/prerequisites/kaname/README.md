@@ -1,6 +1,6 @@
 # Kaname в `prt-kaname`
 
-Профиль предназначен для новой установки Kaname в `prt-kaname`. Установка использует standalone-чарт Kaname из `5f65479bad8190bcb8323d01e03879434aa99f6f` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, Deployment и Services Kaname. Начальная публикация завершается в Pod Deployment до запуска API. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
+Профиль предназначен для новой установки Kaname в `prt-kaname`. Установка использует standalone-чарт Kaname из `f564026b1a9776b19a08a781a6ddbbd8fe239764` и официальный оператор CloudNativePG 1.31. Оператор должен наблюдать `prt-kaname`. Helm-релиз `kaname` создаёт PostgreSQL `kaname-postgres`, отдельные логины, TLS и IAM Secrets, Deployment и Services Kaname. Начальная публикация завершается в Pod Deployment до запуска API. PostgreSQL работает на закреплённом образе 16.16 с хранилищем 2 GiB. [Управление ролями CloudNativePG](https://cloudnative-pg.io/docs/1.31/declarative_role_management/) · [Сертификаты CloudNativePG](https://cloudnative-pg.io/docs/1.31/certificates/)
 
 ## Артефакт чарта
 
@@ -28,7 +28,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.6.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.8.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --timeout=12m \
   -f "$private_kaname_values" \
@@ -55,6 +55,25 @@ helm install kaname "$artifact_directory/kaname-installation-0.1.6.tgz" \
 новой служебной учётной записью. Значение `module` в JSON связывает решение
 владельца с этой доставкой.
 
+```yaml
+apiVersion: iam/v1
+module: iori-controller-installation
+revision: 1
+seed:
+  serviceAccounts:
+    - account: system
+      name: kacho-iori-controller
+      description: Iori installation controller identity
+```
+
+В решении используйте `module: iori-controller-installation`,
+`accountId: acc1a18042d81fb438d6` и
+`serviceAccountName: kacho-iori-controller`. Канонический ServiceAccount ID
+этого манифеста — `svaf64f2e840c05dbaf8`. Значение `clientId` выбирается
+при подготовке решения и затем передаётся в оба продукта. Поле `issuer`
+содержит точный issuer Kubernetes, `keyAlgorithm` — алгоритм его ключа,
+а `publicKeyPem` — соответствующий публичный SPKI PEM.
+
 Для прямого обмена контроллера Iori используйте точный внешний субъект
 `system:serviceaccount:prt-iori:iori-controller`, открытый SPKI ключ его issuer
 и приватную аудиторию токена Kaname из
@@ -71,7 +90,7 @@ helm install kaname "$artifact_directory/kaname-installation-0.1.6.tgz" \
 ## Профиль читателя регистрации
 
 Профиль `registration-reader` включает установщик. Используйте digest образа
-Kaname `5f65479bad8190bcb8323d01e03879434aa99f6f` в `kaname.image` и
+Kaname `f564026b1a9776b19a08a781a6ddbbd8fe239764` в `kaname.image` и
 `api.kanamePublicationImage`. Тот же SHA и хеш дескриптора
 `contracts/kaname-registration.pb` из описи поставки укажите в
 `runtime.kanameAuthorities.{sourceRevision,descriptorSha256}`.
@@ -101,7 +120,7 @@ Kaname. [Точная выдача на Project](../../../kaname/README.md#то�
 
 Sidecar `migrate` запускает `kaname-migrator up` при каждом старте контейнера. После успешной миграции он удаляет переменные подключения из окружения процесса и переводит PID 1 в режим ожидания. `startupProbe` проверяет точный аргумент этого процесса и только после успеха открывает запуск Kaname. При перезапуске sidecar проходит тот же цикл, а `readinessProbe` учитывает его готовность в статусе Pod. Нативные sidecar стабильны с Kubernetes 1.33. [Жизненный цикл sidecar Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
 
-После миграции конечные init-контейнеры проверяют оба логина, закрепляют в ConfigMap `kaname-publication-receipt` идентичность PostgreSQL и отпечаток поставки, подготавливают исходный каталог и публикуют первую редакцию штатными командами `kaname-migrator authority-bundle`. Следующие стадии устанавливают writer seats и подготавливают module seed. Контейнер `publish-receipt` сверяет `revision`, `digest` и `CatalogID` из `bootstrap-publication` и `verify-full --publication` с первой строкой журнала PostgreSQL. В запечатанной квитанции сохраняются эти три поля, `deliveryFingerprint`, `systemIdentifier` и `databaseOID`.
+После миграции конечные init-контейнеры проверяют оба логина, закрепляют в ConfigMap `kaname-publication-receipt` идентичность PostgreSQL и отпечаток поставки, подготавливают исходный каталог и применяют объявленные системные роли командой `apply-module-roles --gen1` владельца миграций. Транзакция Gen1 выбирает схему `kaname` локально, поэтому DSN владельца миграций подходит для этого шага. Затем штатная команда `kaname-migrator authority-bundle bootstrap-publication` публикует первую редакцию. Следующие стадии устанавливают writer seats и подготавливают module seed. Контейнер `publish-receipt` сверяет `revision`, `digest` и `CatalogID` из `bootstrap-publication` и `verify-full --publication` с первой строкой журнала PostgreSQL. В запечатанной квитанции сохраняются эти три поля, `deliveryFingerprint`, `systemIdentifier` и `databaseOID`.
 
 Deployment, шаблон Pod и квитанция несут профиль `initial-full-pod-v1` и отпечаток `kaname.cloud/publication-delivery-fingerprint`. Запись привязки и запечатывание используют прочитанные `resourceVersion` и UID. После потери ответа повторное чтение подтверждает только тот же объект с ожидаемыми данными. При перезапуске незавершённая установка продолжает работу с той же базой и тем же отпечатком. Уже запечатанная квитанция переводит init-контейнеры в режим чтения. Они проверяют первую строку журнала и текущую активную редакцию. Kubernetes-токен смонтирован в `claim-receipt` и `publish-receipt`. Его роль даёт `get` и `update` только для этой квитанции.
 

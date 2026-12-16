@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -29,11 +30,12 @@ var (
 
 // Registration contains immutable reservation metadata and the local confirmation flags.
 type Registration struct {
-	Address         Address
-	CreatedAt       time.Time
-	Creator         *Creator
-	Confirmed       bool
-	ParentConfirmed bool
+	Address             Address
+	CreatedAt           time.Time
+	Creator             *Creator
+	Confirmed           bool
+	ParentConfirmed     bool
+	NativeSourceVersion time.Time
 }
 
 // EnvironmentReservation identifies the immutable origin of an Environment reservation.
@@ -50,28 +52,30 @@ type ConfirmationRequest struct {
 	OwnerAccountID                                                string
 	RequestHash                                                   []byte
 	RuleVersion                                                   int64
+	NativeSourceVersion                                           time.Time
 }
 
-// ProofBinding identifies the verified, signed registration payload.
+// ProofBinding carries either a verified signed payload or the verified native
+// registration version. The two forms are exclusive.
 type ProofBinding struct {
-	Issuer, Type, JTI string
-	PayloadDigest     [32]byte
+	Issuer, Type, JTI   string
+	PayloadDigest       [32]byte
+	NativeSourceVersion time.Time
 }
 
 // GetRegistration resolves the exact reservation before authorization and proof verification.
 func (s *Store) GetRegistration(ctx context.Context, rpc, resourceID string) (Registration, error) {
 	switch rpc {
 	case ConfirmApplicationRPC:
-		app, err := s.GetApplication(ctx, resourceID)
-		if err != nil {
-			return Registration{}, err
-		}
-		return Registration{Address: app.Address, CreatedAt: app.CreatedAt, Creator: app.Creator,
-			Confirmed: app.Confirmed, ParentConfirmed: true}, nil
+		const query = `SELECT account_id, project_id, application_id, ''::text, created_at, confirmed, true,
+			creator_id, creator_kind, creator_client_id, (pg_catalog.to_jsonb(r)->>'native_source_version')::timestamptz
+			FROM iori.locate_application($1) AS r`
+		return scanRegistration(s.requestPool(ctx).QueryRow(ctx, query, resourceID))
 	case ConfirmEnvironmentRPC:
 		const query = `SELECT account_id, project_id, application_id, environment_id, created_at,
-			confirmed, parent_confirmed, creator_id, creator_kind, creator_client_id
-			FROM iori.locate_environment_registration($1)`
+			confirmed, parent_confirmed, creator_id, creator_kind, creator_client_id,
+			(pg_catalog.to_jsonb(r)->>'native_source_version')::timestamptz
+			FROM iori.locate_environment_registration($1) AS r`
 		return scanRegistration(s.requestPool(ctx).QueryRow(ctx, query, resourceID))
 	default:
 		return Registration{}, ErrNotFound
@@ -82,6 +86,9 @@ func (s *Store) GetRegistration(ctx context.Context, rpc, resourceID string) (Re
 func (s *Store) FindConfirmationReceipt(ctx context.Context, request ConfirmationRequest) (*Receipt, error) {
 	if !request.validAddress() {
 		return nil, ErrNotFound
+	}
+	if !request.validNativeVersion() {
+		return nil, ErrProofConflict
 	}
 	request.OwnerAccountID = receiptOwnerAccount(request.Address, request.OwnerAccountID)
 	var receipt *Receipt
@@ -138,6 +145,9 @@ func (s *Store) ConfirmRegistration(ctx context.Context, request ConfirmationReq
 	if !request.validAddress() {
 		return nil, ErrNotFound
 	}
+	if !request.validNativeVersion() {
+		return nil, ErrProofConflict
+	}
 	request.OwnerAccountID = receiptOwnerAccount(request.Address, request.OwnerAccountID)
 	var receipt *Receipt
 	err := s.protected(ctx, request.Address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
@@ -148,13 +158,22 @@ func (s *Store) ConfirmRegistration(ctx context.Context, request ConfirmationReq
 		if !registration.ParentConfirmed {
 			return false, ErrRegistrationParentUnconfirmed
 		}
+		if !request.NativeSourceVersion.IsZero() && !request.isNativeCreator(registration.Creator) {
+			return false, ErrNotFound
+		}
 		existing, err := findConfirmationReceipt(ctx, tx, request)
 		if err != nil {
 			return false, err
 		}
+		if registration.Confirmed && !registration.NativeSourceVersion.Equal(request.NativeSourceVersion) {
+			return false, ErrProofConflict
+		}
 		binding, err := decide(registration, existing)
 		if err != nil {
 			return false, err
+		}
+		if !binding.matchesVersion(request.NativeSourceVersion) {
+			return false, ErrProofConflict
 		}
 		if existing != nil {
 			receipt = existing
@@ -177,6 +196,24 @@ func (r ConfirmationRequest) validAddress() bool {
 		(r.RPC == ConfirmEnvironmentRPC && r.Address.EnvironmentID != "")
 }
 
+func (r ConfirmationRequest) validNativeVersion() bool {
+	at := r.NativeSourceVersion.UTC()
+	return at.IsZero() || (at.Year() >= 1 && at.Year() <= 9999 && at.Nanosecond()%1000 == 0)
+}
+
+func (r ConfirmationRequest) isNativeCreator(creator *Creator) bool {
+	subject, ok := strings.CutPrefix(r.SubjectID, "user:")
+	return ok && subject != "" && r.SubjectKind == "user" && creator != nil &&
+		*creator == (Creator{SubjectID: r.SubjectID, SubjectKind: r.SubjectKind, ClientID: r.ClientID})
+}
+
+func (p ProofBinding) matchesVersion(version time.Time) bool {
+	if !p.NativeSourceVersion.Equal(version) {
+		return false
+	}
+	return version.IsZero() || (p.Issuer == "" && p.Type == "" && p.JTI == "" && p.PayloadDigest == [32]byte{})
+}
+
 func findConfirmationReceipt(ctx context.Context, tx pgx.Tx, request ConfirmationRequest) (*Receipt, error) {
 	receipt, err := findReceipt(ctx, tx, request.Address, request.SubjectID, request.Key, request.OwnerAccountID, request.RPC)
 	if err != nil || receipt == nil {
@@ -186,18 +223,44 @@ func findConfirmationReceipt(ctx context.Context, tx pgx.Tx, request Confirmatio
 		!bytes.Equal(receipt.RequestHash, request.RequestHash) {
 		return nil, ErrIdempotencyConflict
 	}
+	const query = `SELECT (pg_catalog.to_jsonb(r)->>'native_source_version')::timestamptz
+		FROM iori.operation_receipts AS r WHERE operation_id = $1`
+	var version *time.Time
+	if err := tx.QueryRow(ctx, query, receipt.ID).Scan(&version); err != nil {
+		return nil, fmt.Errorf("read confirmation receipt version: %w", err)
+	}
+	if !versionOrZero(version).Equal(request.NativeSourceVersion) {
+		return nil, ErrIdempotencyConflict
+	}
+	if version != nil && receipt.ClientID != request.ClientID {
+		return nil, ErrNotFound
+	}
 	return receipt, nil
 }
 
+// The first confirmation receipt is the immutable version on a reservation.
+// JSON field projection also reads legacy layouts that had no version column.
+const firstConfirmationVersion = `SELECT (pg_catalog.to_jsonb(r)->>'native_source_version')::timestamptz
+	FROM iori.operation_receipts AS r
+	WHERE (r.account_id, r.project_id, r.application_id, r.environment_id) = `
+
+const applicationConfirmationVersion = `(` + firstConfirmationVersion + `(a.account_id, a.project_id, a.application_id, '')
+	AND r.rpc = '` + ConfirmApplicationRPC + `' AND r.result = 'confirmed')`
+
+const environmentConfirmationVersion = `(` + firstConfirmationVersion + `(e.account_id, e.project_id, e.application_id, e.environment_id)
+	AND r.rpc = '` + ConfirmEnvironmentRPC + `' AND r.result = 'confirmed')`
+
+const applicationRegistrationQuery = `SELECT a.account_id, a.project_id, a.application_id, ''::text, a.created_at, a.confirmed, true,
+		a.creator_id, a.creator_kind, a.creator_client_id, ` + applicationConfirmationVersion + `
+		FROM iori.applications AS a WHERE (a.account_id, a.project_id, a.application_id) = ($1, $2, $3)`
+
 func lockRegistration(ctx context.Context, tx pgx.Tx, request ConfirmationRequest) (Registration, error) {
-	lookup := `SELECT account_id, project_id, application_id, ''::text, created_at, confirmed, true,
-		creator_id, creator_kind, creator_client_id FROM iori.applications
-		WHERE (account_id, project_id, application_id) = ($1, $2, $3)`
+	lookup := applicationRegistrationQuery
 	lock := `SELECT 1 FROM iori.lock_application($1, $2, $3)`
 	args := request.Address.args()[:3]
 	if request.RPC == ConfirmEnvironmentRPC {
 		lookup = `SELECT e.account_id, e.project_id, e.application_id, e.environment_id, e.created_at,
-			e.confirmed, a.confirmed, e.creator_id, e.creator_kind, e.creator_client_id
+			e.confirmed, a.confirmed, e.creator_id, e.creator_kind, e.creator_client_id, ` + environmentConfirmationVersion + `
 			FROM iori.environments AS e JOIN iori.applications AS a USING (account_id, project_id, application_id)
 			WHERE (e.account_id, e.project_id, e.application_id, e.environment_id) = ($1, $2, $3, $4)`
 		lock = `SELECT 1 FROM iori.lock_environment($1, $2, $3, $4)`
@@ -217,9 +280,10 @@ func lockRegistration(ctx context.Context, tx pgx.Tx, request ConfirmationReques
 func scanRegistration(row pgx.Row) (Registration, error) {
 	var registration Registration
 	var creator creatorColumns
+	var version *time.Time
 	a := &registration.Address
 	err := row.Scan(&a.AccountID, &a.ProjectID, &a.ApplicationID, &a.EnvironmentID, &registration.CreatedAt,
-		&registration.Confirmed, &registration.ParentConfirmed, &creator.id, &creator.kind, &creator.clientID)
+		&registration.Confirmed, &registration.ParentConfirmed, &creator.id, &creator.kind, &creator.clientID, &version)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Registration{}, ErrNotFound
 	}
@@ -228,7 +292,15 @@ func scanRegistration(row pgx.Row) (Registration, error) {
 	}
 	registration.CreatedAt = registration.CreatedAt.UTC()
 	registration.Creator = creator.value()
+	registration.NativeSourceVersion = versionOrZero(version)
 	return registration, nil
+}
+
+func versionOrZero(version *time.Time) time.Time {
+	if version == nil {
+		return time.Time{}
+	}
+	return version.UTC()
 }
 
 func saveConfirmation(ctx context.Context, tx pgx.Tx, request ConfirmationRequest, registration Registration, binding ProofBinding) (*Receipt, error) {
@@ -246,12 +318,33 @@ func saveConfirmation(ctx context.Context, tx pgx.Tx, request ConfirmationReques
 		RequestHash: request.RequestHash, RuleVersion: request.RuleVersion, CommittedAt: committedAt,
 		OwnerAccountID: request.OwnerAccountID,
 	}
-	if err := writeReceipt(ctx, tx, receipt, request.RequestID, &binding); err != nil {
+	if binding.NativeSourceVersion.IsZero() {
+		err = writeReceipt(ctx, tx, receipt, request.RequestID, &binding)
+	} else {
+		err = writeNativeConfirmation(ctx, tx, receipt, request.RequestID, binding.NativeSourceVersion.UTC())
+	}
+	if err != nil {
 		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23514" && pgErr.ConstraintName == "registration_proof_binding" {
-			return nil, ErrProofConflict
+		if errors.As(err, &pgErr) && pgErr.Code == "23514" {
+			switch pgErr.ConstraintName {
+			case "registration_proof_binding", "registration_native_version_binding":
+				return nil, ErrProofConflict
+			case "registration_native_creator":
+				return nil, ErrNotFound
+			}
 		}
 		return nil, err
 	}
 	return &receipt, nil
+}
+
+func writeNativeConfirmation(ctx context.Context, tx pgx.Tx, receipt Receipt, requestID string, version time.Time) error {
+	const query = `SELECT iori.write_native_registration_confirmation(
+		$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)`
+	if _, err := tx.Exec(ctx, query, append(receipt.Address.args(), receipt.ID, receipt.Key,
+		receipt.SubjectID, receipt.SubjectKind, receipt.ClientID, receipt.RPC, receipt.RequestHash,
+		receipt.RuleVersion, receipt.CommittedAt, receipt.Result, receipt.OwnerAccountID, version, requestID)...); err != nil {
+		return fmt.Errorf("write native registration confirmation: %w", err)
+	}
+	return nil
 }

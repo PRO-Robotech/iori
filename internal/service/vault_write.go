@@ -20,6 +20,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -70,7 +71,14 @@ func (s *Service) createVaultItem(ctx context.Context, kind vaultKind, rpc strin
 	input := vaultinput.Input{Kind: kind.name, Operation: "create", TargetID: environment.Address.EnvironmentID,
 		Name: request.GetName(), Values: request.GetValues()}
 	return s.writeVaultItem(ctx, caller, kind, environment.Address, itemID, validate.NameOrDefault(request.GetName(), itemID), rpc,
-		environment.CreatedAt.UTC().Truncate(time.Second).Format(time.RFC3339), input)
+		vaultEnvironmentRegistrationVersion(environment), input)
+}
+
+func vaultEnvironmentRegistrationVersion(environment store.Environment) string {
+	if !environment.NativeSourceVersion.IsZero() {
+		return registrationversion.Format(environment.NativeSourceVersion)
+	}
+	return environment.CreatedAt.UTC().Truncate(time.Second).Format(time.RFC3339)
 }
 
 func (s *Service) updateVaultItem(ctx context.Context, kind vaultKind, rpc, id string, request *ioriv1.UpdateVaultItemInput) (*operation.Operation, error) {
@@ -195,7 +203,7 @@ func (s *Service) readmitVaultIntent(ctx context.Context, caller attempt, kind v
 		if err != nil {
 			return err
 		}
-		if environment.Address != intent.Address || environment.CreatedAt.UTC().Truncate(time.Second).Format(time.RFC3339) != registrationVersion {
+		if environment.Address != intent.Address || vaultEnvironmentRegistrationVersion(environment) != registrationVersion {
 			return apierror.NotFound()
 		}
 		return nil

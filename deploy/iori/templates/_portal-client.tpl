@@ -5,11 +5,11 @@
   {{- end -}}
 {{- end -}}
 {{- if not .loginOnly -}}
-  {{- dict "service" "iori-portal" "gateway" "iori-public-edge" | toJson -}}
+  {{- dict "service" "iori-portal" | toJson -}}
 {{- else if eq (.loginOnlyPurpose | default "vault") "kaname-catalog" -}}
-  {{- dict "service" "iori-kaname-portal" "gateway" "iori-kaname-login-edge" | toJson -}}
+  {{- dict "service" "iori-kaname-portal" | toJson -}}
 {{- else -}}
-  {{- dict "service" "iori-vault-portal" "gateway" "iori-vault-login-edge" | toJson -}}
+  {{- dict "service" "iori-vault-portal" | toJson -}}
 {{- end -}}
 {{- end -}}
 

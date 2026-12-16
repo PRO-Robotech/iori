@@ -68,11 +68,21 @@ type handler struct {
 // New creates the private handler. The dedicated TLS listener must require and
 // verify client certificates and bound its header, read, and write timeouts.
 func New(config Config, owner Owner, renderer Previewer) (http.Handler, error) {
-	if !identityPattern.MatchString(config.ControllerID) || !ownerhttp.ValidPeerURI(config.PeerURI) ||
-		!componentPattern.MatchString(config.ComponentID) || config.Timeout < 0 || nilPort(owner) || nilPort(renderer) {
+	if !ownerhttp.ValidPeerURI(config.PeerURI) || nilPort(owner) || nilPort(renderer) {
 		return nil, workloadfence.ErrInvalid
 	}
-	key := owner.Key()
+	h, err := newHandler(config, owner.Key())
+	if err != nil {
+		return nil, err
+	}
+	h.owner, h.renderer = owner, renderer
+	return h, nil
+}
+
+func newHandler(config Config, key workloadfence.Key) (*handler, error) {
+	if !identityPattern.MatchString(config.ControllerID) || !componentPattern.MatchString(config.ComponentID) || config.Timeout < 0 {
+		return nil, workloadfence.ErrInvalid
+	}
 	for _, part := range []string{key.InstallationID, key.OwnerID, key.TargetID, key.Address.AccountID,
 		key.Address.ProjectID, key.Address.ApplicationID, key.Address.EnvironmentID} {
 		if !identityPattern.MatchString(part) {
@@ -82,7 +92,7 @@ func New(config Config, owner Owner, renderer Previewer) (http.Handler, error) {
 	if config.Timeout == 0 {
 		config.Timeout = defaultTimeout
 	}
-	return &handler{config: config, key: key, owner: owner, renderer: renderer, scope: ownercontrol.Scope{
+	return &handler{config: config, key: key, scope: ownercontrol.Scope{
 		InstallationID: key.InstallationID, ControllerID: config.ControllerID, Address: fenceproof.Address(key.Address),
 		Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}}}, nil
 }

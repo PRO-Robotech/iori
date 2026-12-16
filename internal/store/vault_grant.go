@@ -29,7 +29,9 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 	const query = `SELECT w.state, w.action, w.version, w.expected_version, w.nonce, w.path,
 		w.owner_account_id, w.subject_id, w.subject_kind, w.client_id, w.keys, i.name, i.source_at, w.created_at,
 		w.rule_version, w.hmac_key_id, w.request_mac,
-		CASE WHEN w.action = 'create' THEN e.created_at ELSE i.source_at END,
+		CASE WHEN w.action = 'create'
+			THEN COALESCE(` + environmentConfirmationVersion + `, pg_catalog.date_trunc('second', e.created_at, 'UTC'))
+			ELSE i.source_at END,
 		i.deleted_at IS NULL AND NOT i.abandoned AND COALESCE(i.current_version, 0) = w.expected_version
 		FROM iori.vault_intents AS w JOIN iori.vault_items AS i
 		USING (account_id, project_id, application_id, environment_id, kind, item_id)
@@ -73,7 +75,7 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 			pending.CreatedAt = pending.CreatedAt.UTC()
 			result = VaultGrantIntent{
 				State: pending.State, Pending: &pending, Fingerprint: fingerprint,
-				RegistrationSourceVersion: registrationSource.UTC().Format(time.RFC3339),
+				RegistrationSourceVersion: registrationSource.UTC().Format(time.RFC3339Nano),
 			}
 		default:
 			return false, errors.New("invalid stored Vault grant intent state")

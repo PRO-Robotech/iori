@@ -1,28 +1,30 @@
 # Подготовка и развёртывание платформы Iori
 
-Эта инструкция для владельца установки. Она ведёт от проверки контракта и установки компонентов до допуска конкретного кандидата production v1. Для развёртывания полной платформы нужны образы API, мигратора и портала, декларации развёртывания и совместимый внешний контроллер. Допуск production требует подтверждённых D1–D6 и E1–E4 на этом кандидате. [Развёртывание приложения](README.md) · [Состав production v1](../product/production/README.md)
+Эта инструкция для владельца установки. На чистом Kind начните с закреплённой последовательности Helm. Профиль разворачивает `iori-api`, `iori-controller`, `iori-acl-controller`, `iori-proxy`, `iori-admin` и один CNPG Cluster Iori. Миграция и обработчики OAuth-входа находятся в Pod API, регистрацию пользователя обслуживает Kaname. Допуск production требует подтверждённых D1–D6, E1–E4 и применимых O01–O08 на том же кандидате. [Установка на чистый Kind](../../deploy/kind-mvp/prerequisites/README.md) · [Состав production v1](../product/production/implementation.md#7-целевая-поставка-iori)
 
 Приведённые настройки JWT login и Kubernetes login для Vault воспроизводят лабораторную установку. В production клиент получает штатный OAuth JWT Kaname. Защищённый маршрут проверяет текущее право и доказательство операции, а затем предъявляет тот же JWT Vault. Закрепите и проверьте выбранный профиль прямого доступа в D5 и D6 до допуска установки. [Контракт Vault](../product/production/vault-contract.md#роли-и-удостоверения) · [Текущая готовность](../product/production/readiness.md)
 
 ## 1. Собрать и проверить контракт локально
 
-Откройте корень репозитория в Bash. Нужны Go 1.26, Git, `tar`, `mktemp`, `cmp` и `sha256sum`. Рабочая машина должна иметь доступ на чтение к репозиторию Kaname по HTTPS и к закреплённым Go-модулям. Используйте штатную настройку доступа организации. Скрипт запускает Git без интерактивного запроса. [Версии Go-модулей](../../go.mod) · [Скрипт сборки](../../scripts/build-proto.sh)
+Откройте корень репозитория в Bash. Нужны Go 1.26.12, Python 3, `mktemp`, `cmp` и `sha256sum`. Скрипт берёт proto Kaname из версии Go-модуля в `go.mod` и проверяет исходные байты ZIP в свежем кэше по `go.sum`. Используйте доверенный Go-прокси вашей площадки. [Версии Go-модулей](../../go.mod) · [Скрипт сборки](../../scripts/build-proto.sh)
 
 ```bash
 (
   set -euo pipefail
   iori_contract_tmp=$(mktemp -d)
-  GOWORK=off go list -mod=readonly -m github.com/PRO-Robotech/corelib
+  GOWORK=off go list -mod=readonly -m github.com/PRO-Robotech/corelib github.com/PRO-Robotech/kaname
   GOWORK=off go test -mod=readonly ./internal/cmd/protocontract
-  ./scripts/build-proto.sh "$iori_contract_tmp/iori-a.pb"
-  ./scripts/build-proto.sh "$iori_contract_tmp/iori-b.pb"
-  test -s "$iori_contract_tmp/iori-a.pb"
-  cmp -- "$iori_contract_tmp/iori-a.pb" "$iori_contract_tmp/iori-b.pb"
-  sha256sum "$iori_contract_tmp/iori-a.pb" "$iori_contract_tmp/iori-b.pb"
+  ./scripts/build-proto.sh "$iori_contract_tmp/iori-a.pb" "$iori_contract_tmp/kaname-registration-a.pb"
+  ./scripts/build-proto.sh "$iori_contract_tmp/iori-b.pb" "$iori_contract_tmp/kaname-registration-b.pb"
+  for contract in iori kaname-registration; do
+    test -s "$iori_contract_tmp/$contract-a.pb"
+    cmp -- "$iori_contract_tmp/$contract-a.pb" "$iori_contract_tmp/$contract-b.pb"
+    sha256sum "$iori_contract_tmp/$contract-a.pb" "$iori_contract_tmp/$contract-b.pb"
+  done
 )
 ```
 
-Ожидайте `corelib v1.16.3`, успешную компиляцию `protocontract` и одинаковые SHA-256 двух дескрипторов. Дескрипторы остаются по путям в выводе. Они объединяют собственные `.proto` Iori, контракты Kaname на `979a77fc8f713938e019e0b34ee5e5b16e853ab3` и общие дескрипторы `corelib v1.16.3` на `113924b76ac95f09732584f3241054c9715b29a6`. Сверяйте **31 RPC Iori, 27 публичных HTTP-привязок, 4 приватных gRPC и 14 мутаций**. Общий `corelib.operation.OperationService` учитывается отдельно. Результат этого шага — собранный контракт для CI и клиентов. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
+Ожидайте `corelib v1.16.3`, Kaname `v0.0.0-20261215183205-f564026b1a97` для пакета Iori формата `45`, успешную проверку `protocontract` и совпадение каждой пары дескрипторов. Дескриптор Iori объединяет свои `.proto`, используемые контракты Kaname и общие дескрипторы corelib. Отдельный `kaname-registration` закрепляет контракт чтения регистрации для установки. Сверяйте **31 RPC Iori, 27 публичных HTTP-привязок, 4 приватных gRPC и 14 мутаций**. Общий `corelib.operation.OperationService` учитывается отдельно. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
 
 Дескриптор поставки включает `google.rpc.Status` и типы подробностей ошибки, включая `google.rpc.ErrorInfo` и `google.rpc.BadRequest`. Клиенты, которые читают набор дескрипторов во время выполнения, могут декодировать причину отказа и указания по повтору из `grpc-status-details-bin`.
 
@@ -146,6 +148,8 @@ python3 scripts/open-release-archive.py "$IORI_ARCHIVE" "$IORI_BUNDLE" \
 Пакет v28 включает чарт `deploy/observability`, пострендерер Envoy, примеры значений и проверки стенда. Опись выпуска закрепляет их пути, контрольные суммы и режимы запуска. Для установки используйте чарт из открытого подписанного пакета и примените каталог Kaname из того же пакета. [Установка наблюдаемости](../../deploy/observability/README.md) · [Чтение ingress логов](../product/production/ingress-logs.md)
 
 Начиная с v4 пакеты включают `contracts/kaname-installation.iam.yaml` для начальной доставки и `contracts/kaname-catalog.iam.yaml` для Plan/Apply. Начиная с v5 они включают `contracts/workload-readback.sql` для отдельной базы истории workload, с v7 — `bin/iori-launch`, с v8 — OCI `iori-launch-init`. Проверяющий сверяет байты внутри init-образа с `bin/iori-launch` и точку входа с `/iori-launch --install`. Пакет v9 добавляет OCI `iori-launch-admission`, v10 добавляет OCI `iori-workload-plan-owner` и `contracts/workload-plans.sql`. Для ранее собранного пакета без манифестов Kaname возьмите их из точной исходной редакции и проверьте по паспорту установки. [Манифесты Kaname](../../deploy/kaname/README.md) · [Установка webhook launcher](launcher-admission.md)
+
+Пакет формата 49 включает два шаблона чарта Iori для нативной доставки в Pod и guard OpenBao внутри одного `iori-proxy`. `release.json` перечисляет оба файла в `siteAssets`, а проверяющий требует их точные пути, контрольные суммы и режимы. Для установки используйте чарт `deploy/iori` из проверенного пакета. [Профиль нативной доставки](../../deploy/iori/README.md#нативная-доставка-значений-в-pod)
 
 ### Проверить подписанные материалы выпуска
 

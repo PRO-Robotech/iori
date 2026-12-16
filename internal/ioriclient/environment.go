@@ -260,6 +260,11 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		}
 		result.Description = "Request controller assignment"
 	case "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt":
+	case workloadEnrollmentReceiptType:
+		if _, err := parseWorkloadEnrollmentReceipt(result); err != nil || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
+			return nil, protocolError("invalid Iori workload enrollment receipt")
+		}
+		result.Description = "Enroll workload identity"
 	default:
 		return nil, protocolError("unsupported Iori operation receipt")
 	}

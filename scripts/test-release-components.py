@@ -29,6 +29,23 @@ V38_HELM_SITE_DIRECTORIES = HELM_INVENTORY.get("V38_HELM_SITE_DIRECTORIES", ())
 V37_KANAME_INSTALLATION = HELM_INVENTORY["V37_KANAME_INSTALLATION"]
 V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
+V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
+V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
+V49_HELM_ADDITIONS = (
+    "deploy/iori/templates/_workload-delivery.tpl",
+    "deploy/iori/templates/_workload-guard.tpl",
+)
+V46_HELM_ADDITIONS = tuple(f"deploy/kind-mvp/prerequisites/helm/public-gateway/{name}" for name in (
+    "Chart.yaml",
+    "README.md",
+    "values.yaml",
+    "templates/gateway.yaml",
+    "tests/render.py",
+)) + (
+    "deploy/iori/templates/image-admission.yaml",
+    "deploy/iori/templates/internal-gateway.yaml",
+    "deploy/iori/tests/internal_gateway.py",
+)
 V40_HELM_ADDITIONS = HELM_INVENTORY["V40_HELM_ADDITIONS"]
 V41_HELM_ADDITIONS = HELM_INVENTORY["V41_HELM_ADDITIONS"]
 V42_HELM_ADDITIONS = (
@@ -41,10 +58,14 @@ V43_HELM_ADDITIONS = (
     "deploy/iori/tests/cold_install_values.py",
     "deploy/kind-mvp/prerequisites/iori-combined.yaml",
 )
+V44_HELM_ADDITIONS = ("deploy/iori/tests/controller_installation_workload.py",)
 V42_CLI_LOGIN_MIGRATION = "20261215020000_cli_login_sessions.sql"
 CONTROLLER_DISCOVERY_MIGRATION = "20261215030000_controller_project_discovery.sql"
 INITIAL_WORKLOAD_PLACEMENT_MIGRATION = "20261215040000_initial_workload_placements.sql"
 INSTALLATION_CONTROLLER_PROJECTS_MIGRATION = "20261215050000_installation_controller_projects.sql"
+NATIVE_REGISTRATION_MIGRATION = "20261215060000_native_registration_confirmations.sql"
+WORKLOAD_ENROLLMENT_MIGRATION = "20261216010000_workload_enrollments.sql"
+WORKLOAD_ENROLLMENT_HISTORY_MIGRATION = "20261216020000_workload_enrollment_history.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -239,7 +260,78 @@ class ReleaseComponentsTest(unittest.TestCase):
         registry.write_bytes(source)
         migrations["registry"]["sha256"] = hashlib.sha256(source).hexdigest()
 
+    def restore_kaname_chart(self, current, historical):
+        del self.metadata["siteAssets"][current]
+        (self.bundle / current).unlink()
+        old_chart = self.bundle / historical
+        shutil.copyfile(SCRIPTS.parent / historical, old_chart)
+        old_chart.chmod(0o644)
+        self.metadata["siteAssets"][historical] = {
+            "path": historical, "sha256": hashlib.sha256(old_chart.read_bytes()).hexdigest(),
+        }
+
+    def downgrade_to_v48(self):
+        self.assertEqual(self.metadata["version"], 49)
+        for asset in V49_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
+        self.metadata["version"] = 48
+        self.update_bundle()
+
+    def downgrade_to_v47(self):
+        if self.metadata["version"] >= 49:
+            self.downgrade_to_v48()
+        self.assertEqual(self.metadata["version"], 48)
+        self.remove_last_migration(WORKLOAD_ENROLLMENT_HISTORY_MIGRATION, "workloadEnrollmentHistorySQL")
+        self.metadata["version"] = 47
+        self.update_bundle()
+
+    def downgrade_to_v46(self):
+        if self.metadata["version"] >= 48:
+            self.downgrade_to_v47()
+        self.assertEqual(self.metadata["version"], 47)
+        self.remove_last_migration(WORKLOAD_ENROLLMENT_MIGRATION, "workloadEnrollmentsSQL")
+        self.metadata["version"] = 46
+        self.update_bundle()
+
+    def downgrade_to_v45(self):
+        if self.metadata["version"] >= 47:
+            self.downgrade_to_v46()
+        self.assertEqual(self.metadata["version"], 46)
+        for asset in V46_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            path = self.bundle / asset
+            path.unlink()
+            for parent in path.parents:
+                if parent == self.bundle or any(parent.iterdir()):
+                    break
+                parent.rmdir()
+        self.metadata["version"] = 45
+        self.update_bundle()
+
+    def downgrade_to_v44(self):
+        if self.metadata["version"] >= 46:
+            self.downgrade_to_v45()
+        self.assertEqual(self.metadata["version"], 45)
+        self.restore_kaname_chart(V45_KANAME_INSTALLATION, V44_KANAME_INSTALLATION)
+        self.metadata["version"] = 44
+        self.update_bundle()
+
+    def downgrade_to_v43(self):
+        if self.metadata["version"] >= 45:
+            self.downgrade_to_v44()
+        self.assertEqual(self.metadata["version"], 44)
+        for asset in V44_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
+        self.restore_kaname_chart(V44_KANAME_INSTALLATION, V40_KANAME_INSTALLATION)
+        self.remove_last_migration(NATIVE_REGISTRATION_MIGRATION, "nativeRegistrationConfirmationsSQL")
+        self.metadata["version"] = 43
+        self.update_bundle()
+
     def downgrade_to_v42(self):
+        if self.metadata["version"] >= 44:
+            self.downgrade_to_v43()
         self.assertEqual(self.metadata["version"], 43)
         for asset in V43_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
@@ -251,7 +343,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v41(self):
-        if self.metadata["version"] == 43:
+        if self.metadata["version"] >= 43:
             self.downgrade_to_v42()
         self.assertEqual(self.metadata["version"], 42)
         for asset in V42_HELM_ADDITIONS:
@@ -1278,12 +1370,144 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v43_requires_the_combined_installation_assets(self):
+        self.downgrade_to_v43()
         self.assertEqual(self.metadata["version"], 43)
         self.assertEqual(set(self.metadata["components"]), set(V41_COMPONENTS))
         self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215050000")
+        self.assertIn(V40_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        self.assertNotIn(V44_KANAME_INSTALLATION, self.metadata["siteAssets"])
         wal = "deploy/postgresql/wal-genesis.sql"
         self.assertEqual((self.bundle / wal).read_bytes(), (SCRIPTS.parent / wal).read_bytes())
         self.assert_packaged_helm_assets(V43_HELM_ADDITIONS)
+
+    def test_v44_requires_the_pinned_kaname_chart_and_installation_workload_fixture(self):
+        self.downgrade_to_v44()
+        self.assertEqual(self.metadata["version"], 44)
+        self.assertEqual(set(self.metadata["components"]), set(V41_COMPONENTS))
+        chart = self.bundle / V44_KANAME_INSTALLATION
+        with tarfile.open(chart, "r:gz") as archive:
+            manifest = archive.extractfile("kaname-installation/Chart.yaml").read().decode("utf-8")
+        self.assertIn("appVersion: 6f7686e74f08a20e9884b226814a9fa5e7a22fae", manifest.splitlines())
+        self.assertIn("version: 0.1.7", manifest.splitlines())
+        self.assertEqual(self.metadata["siteAssets"][V44_KANAME_INSTALLATION]["sha256"],
+                         "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839")
+        self.assert_packaged_helm_assets((V44_KANAME_INSTALLATION, *V44_HELM_ADDITIONS))
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v44_rejects_a_rechecksummed_alternate_kaname_chart(self):
+        self.downgrade_to_v44()
+        chart = self.bundle / V44_KANAME_INSTALLATION
+        shutil.copyfile(SCRIPTS.parent / V40_KANAME_INSTALLATION, chart)
+        self.metadata["siteAssets"][V44_KANAME_INSTALLATION]["sha256"] = hashlib.sha256(chart.read_bytes()).hexdigest()
+        self.update_bundle()
+        self.assertIn("release requires the pinned Kaname installation chart", self.verify().stderr)
+
+    def test_v44_rejects_an_extra_older_kaname_chart(self):
+        self.downgrade_to_v44()
+        self.assertFalse((self.bundle / V40_KANAME_INSTALLATION).exists())
+        old_chart = self.bundle / V40_KANAME_INSTALLATION
+        shutil.copyfile(SCRIPTS.parent / V40_KANAME_INSTALLATION, old_chart)
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory: deploy/kind-mvp/prerequisites", self.verify().stderr)
+
+    def test_v44_requires_the_native_registration_confirmation_migration(self):
+        self.downgrade_to_v44()
+        entry = self.metadata["migrations"]["files"][-1]
+        source = SCRIPTS.parent / "internal/store/migrations" / NATIVE_REGISTRATION_MIGRATION
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261215060000")
+        self.assertEqual(entry["path"], f"migrations/{NATIVE_REGISTRATION_MIGRATION}")
+        self.assertEqual((self.bundle / entry["path"]).read_bytes(), source.read_bytes())
+        self.remove_last_migration(NATIVE_REGISTRATION_MIGRATION, "nativeRegistrationConfirmationsSQL")
+        self.update_bundle()
+        self.assertIn("release requires the native registration confirmation migration", self.verify().stderr)
+
+    def test_v45_requires_the_kaname_gen1_owner_chart(self):
+        self.downgrade_to_v45()
+        self.assertEqual(self.metadata["version"], 45)
+        chart = self.bundle / V45_KANAME_INSTALLATION
+        with tarfile.open(chart, "r:gz") as archive:
+            manifest = archive.extractfile("kaname-installation/Chart.yaml").read().decode("utf-8").splitlines()
+            provenance = archive.extractfile("kaname-installation/PROVENANCE").read().decode("utf-8").splitlines()
+            migration = archive.extractfile("kaname-installation/files/migration-version").read()
+        self.assertIn("appVersion: f564026b1a9776b19a08a781a6ddbbd8fe239764", manifest)
+        self.assertIn("version: 0.1.8", manifest)
+        self.assertIn("Kaname revision f564026b1a9776b19a08a781a6ddbbd8fe239764", provenance)
+        self.assertIn("Deployment tree 71be0a69e66e70a7137723524aff909d823e88a6", provenance)
+        self.assertEqual(migration, b"20261215124000\n")
+        self.assertEqual(self.metadata["siteAssets"][V45_KANAME_INSTALLATION]["sha256"],
+                         "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4")
+        self.assert_packaged_helm_assets((V45_KANAME_INSTALLATION, *V44_HELM_ADDITIONS))
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v45_rejects_the_older_chart_alongside_or_in_place_of_the_pin(self):
+        self.downgrade_to_v45()
+        old_chart = self.bundle / V44_KANAME_INSTALLATION
+        self.assertFalse(old_chart.exists())
+        shutil.copyfile(SCRIPTS.parent / V44_KANAME_INSTALLATION, old_chart)
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory: deploy/kind-mvp/prerequisites", self.verify().stderr)
+
+        chart = self.bundle / V45_KANAME_INSTALLATION
+        old_chart.replace(chart)
+        self.metadata["siteAssets"][V45_KANAME_INSTALLATION]["sha256"] = hashlib.sha256(chart.read_bytes()).hexdigest()
+        self.update_bundle()
+        self.assertIn("release requires the pinned Kaname installation chart", self.verify().stderr)
+
+    def test_v46_requires_the_shared_public_gateway_chart(self):
+        self.downgrade_to_v46()
+        self.assertEqual(self.metadata["version"], 46)
+        self.assert_packaged_helm_assets(V46_HELM_ADDITIONS)
+        self.assertIn(V45_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v47_requires_the_workload_enrollment_migration(self):
+        self.downgrade_to_v47()
+        entry = self.metadata["migrations"]["files"][-1]
+        source = SCRIPTS.parent / "internal/store/migrations" / WORKLOAD_ENROLLMENT_MIGRATION
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261216010000")
+        self.assertEqual(entry["path"], f"migrations/{WORKLOAD_ENROLLMENT_MIGRATION}")
+        self.assertEqual((self.bundle / entry["path"]).read_bytes(), source.read_bytes())
+        verified, rendered = self.verify(), self.render()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+        self.remove_last_migration(WORKLOAD_ENROLLMENT_MIGRATION, "workloadEnrollmentsSQL")
+        self.update_bundle()
+        self.assertIn("release requires the workload enrollment migration", self.verify().stderr)
+
+    def test_v48_requires_the_workload_enrollment_history_migration(self):
+        self.downgrade_to_v48()
+        entry = self.metadata["migrations"]["files"][-1]
+        source = SCRIPTS.parent / "internal/store/migrations" / WORKLOAD_ENROLLMENT_HISTORY_MIGRATION
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], "20261216020000")
+        self.assertEqual(entry["path"], f"migrations/{WORKLOAD_ENROLLMENT_HISTORY_MIGRATION}")
+        self.assertEqual((self.bundle / entry["path"]).read_bytes(), source.read_bytes())
+        verified, rendered = self.verify(), self.render()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+        self.remove_last_migration(WORKLOAD_ENROLLMENT_HISTORY_MIGRATION, "workloadEnrollmentHistorySQL")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("release requires the workload enrollment history migration", result.stderr)
+
+    def test_v49_requires_the_native_workload_proxy_templates(self):
+        self.assertEqual(self.metadata["version"], 49)
+        self.assert_packaged_helm_assets(V49_HELM_ADDITIONS)
+        self.assertIn(V45_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v48_rejects_stamping_the_new_helm_inventory_with_the_old_version(self):
+        self.metadata["version"] = 48
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release site asset inventory", result.stderr)
 
     def assert_packaged_helm_assets(self, names):
         result = self.verify()
@@ -1992,7 +2216,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (44, "43", 43.0, True):
+        for version in (50, "49", 49.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -3523,6 +3747,30 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v43_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v43()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v44_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v44()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v45_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v45()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v46_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v46()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v47_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v47()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v48_signed_evidence_requires_admin_sbom_and_provenance(self):
+        self.downgrade_to_v48()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v49_signed_evidence_requires_admin_sbom_and_provenance(self):
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
 

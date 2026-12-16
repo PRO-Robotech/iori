@@ -148,22 +148,22 @@ func TestAssignmentControllerColdStart(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			invalid := maps.Clone(config)
 			invalid[test.field] = test.value
-			if poll, _, closeAll, err := OpenAssignmentController(t.Context(), writeConfig(t, invalid), true); err == nil || poll != nil || closeAll != nil {
+			if runtime, err := OpenAssignmentController(t.Context(), writeConfig(t, invalid), true); err == nil || runtime != nil {
 				t.Fatalf("mixed or implicit cold start was accepted: %v", err)
 			}
 		})
 	}
 	path := writeConfig(t, config)
-	if _, _, _, err := OpenAssignmentController(t.Context(), path, false); err == nil || mintCalls.Load() != 0 {
+	if _, err := OpenAssignmentController(t.Context(), path, false); err == nil || mintCalls.Load() != 0 {
 		t.Fatalf("cold start bypassed explicit installation readiness: %v", err)
 	}
-	poll, interval, closeAll, err := OpenAssignmentController(t.Context(), path, true)
+	runtime, err := OpenAssignmentController(t.Context(), path, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(closeAll)
-	if interval != time.Second || mintCalls.Load() != 1 {
-		t.Fatalf("cold start did not verify native credential issuance: interval %v, requests %d", interval, mintCalls.Load())
+	t.Cleanup(runtime.Close)
+	if runtime.Interval != time.Second || mintCalls.Load() != 1 {
+		t.Fatalf("cold start did not verify native credential issuance: interval %v, requests %d", runtime.Interval, mintCalls.Load())
 	}
 	var observations int
 	emit := func(assignmentcontroller.Event) { t.Error("cold controller emitted an assignment event") }
@@ -173,25 +173,30 @@ func TestAssignmentControllerColdStart(t *testing.T) {
 			t.Error("cold controller reported successful target discovery")
 		}
 	}
-	if err := poll(t.Context(), emit, observe); err != nil || observations != 1 {
+	if err := runtime.Poll(t.Context(), emit, observe); err != nil || observations != 1 {
 		t.Fatalf("healthy cold poll did not report its discovery status: %v", err)
 	}
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := poll(cancelled, emit, observe); err == nil || observations != 1 {
+	if err := runtime.Poll(cancelled, emit, observe); err == nil || observations != 1 {
 		t.Fatalf("failed credential probe still reported readiness: %v", err)
 	}
 	denied.Store(true)
-	if _, _, _, err := OpenAssignmentController(t.Context(), path, true); err == nil || !strings.Contains(err.Error(), "live controller credential issuance") ||
+	if _, err := OpenAssignmentController(t.Context(), path, true); err == nil || !strings.Contains(err.Error(), "live controller credential issuance") ||
 		mintCalls.Load() != 2 || apiCalls.Load() != 0 {
 		t.Fatalf("failed native issuance did not gate startup or target API was contacted: %v, %d issuer requests, %d API requests", err, mintCalls.Load(), apiCalls.Load())
 	}
-	t.Run("AccountRuntimeDiscovery", func(t *testing.T) {
-		denied.Store(false)
-		apiTLS := &tls.Config{
-			Certificates: apiIdentity.Certificates, ClientCAs: apiIdentity.RootCAs,
-			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12,
-		}
-		testAssignmentControllerAccountRuntime(t, config, apiTLS, profile.PeerURI, apiPeer, bearer)
-	})
+	for _, tc := range []struct {
+		name                 string
+		installationProjects bool
+	}{{"AccountRuntimeDiscovery", false}, {"InstallationRuntimeDiscovery", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			denied.Store(false)
+			apiTLS := &tls.Config{
+				Certificates: apiIdentity.Certificates, ClientCAs: apiIdentity.RootCAs,
+				ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS12,
+			}
+			testAssignmentControllerAccountRuntime(t, config, apiTLS, profile.PeerURI, apiPeer, bearer, tc.installationProjects)
+		})
+	}
 }

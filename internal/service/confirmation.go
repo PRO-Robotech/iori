@@ -20,6 +20,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -33,19 +34,21 @@ var errRegistrationMismatch = errors.New("authoritative registration differs fro
 
 // RegistrationQuery names exactly the resource and version to read from Kaname.
 type RegistrationQuery struct {
-	Object        string
-	Address       store.Address
-	Ancestors     []string
-	SourceVersion string
-	ModelRevision string
-	ModelDigest   string
-	TraceID       string
+	Object                string
+	Address               store.Address
+	Ancestors             []string
+	SourceVersion         string
+	ModelRevision         string
+	ModelDigest           string
+	TraceID               string
+	ExpectedNativeCreator string
 }
 
 type RegistrationSnapshot struct {
 	RegistrationQuery
-	Outcome    RegistrationOutcome
-	ObservedAt time.Time
+	Outcome              RegistrationOutcome
+	ObservedAt           time.Time
+	NativeCreatorMatched bool
 }
 
 type RegistrationOutcome string
@@ -148,6 +151,14 @@ func (s *Service) confirmRegistration(ctx context.Context, rpc, id string, input
 	caller, err := publicMutationAttempt(ctx)
 	if err != nil {
 		return nil, err
+	}
+	if stamp := input.GetKanameSourceVersion(); stamp != nil {
+		version := stamp.AsTime()
+		if stamp.CheckValid() != nil || !registrationversion.Valid(version) ||
+			input.GetCatalogRevision() != "" || input.GetRegistrationProof() != "" {
+			return nil, apierror.Field(codes.InvalidArgument, "EVIDENCE_INVALID", "/kanameSourceVersion", "FORMAT", "invalid native registration evidence")
+		}
+		return s.confirmNativeRegistration(ctx, caller, rpc, id, version)
 	}
 	row, profile, err := s.authorizeConfirmation(ctx, caller, rpc, id)
 	if err != nil {
@@ -359,6 +370,7 @@ func (c *confirmation) checkRegistry(ctx context.Context, query RegistrationQuer
 		return errRegistrationMismatch
 	}
 	if response.Outcome != RegistrationConfirmed || response.ModelRevision != query.ModelRevision || response.ModelDigest != query.ModelDigest ||
+		response.NativeCreatorMatched != (query.ExpectedNativeCreator != "") ||
 		response.ObservedAt.IsZero() || response.ObservedAt.Before(started) || response.ObservedAt.After(c.config.Now()) ||
 		!completeRegistrationSnapshot(response.RegistrationQuery, query.Address.EnvironmentID != "") {
 		return apierror.Dependency()
@@ -372,8 +384,8 @@ func (c *confirmation) checkRegistry(ctx context.Context, query RegistrationQuer
 
 func completeRegistrationSnapshot(query RegistrationQuery, environment bool) bool {
 	address := query.Address
-	version, err := time.Parse(time.RFC3339, query.SourceVersion)
-	if err != nil || version.IsZero() || version.UTC().Format(time.RFC3339) != query.SourceVersion ||
+	_, validVersion := registrationversion.Parse(query.SourceVersion)
+	if !validVersion ||
 		!kanameIDPattern.MatchString(address.AccountID) || !kanameIDPattern.MatchString(address.ProjectID) ||
 		!applicationIDPattern.MatchString(address.ApplicationID) {
 		return false

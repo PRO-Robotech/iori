@@ -4,6 +4,8 @@
 package kubeobserve
 
 import (
+	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
@@ -95,6 +97,155 @@ func TestWorkloadFenceExactReadAndAtomicPatch(t *testing.T) {
 				t.Fatalf("Apply() = %v, calls = %d", err, count.Load())
 			}
 		})
+	}
+}
+
+func TestWorkloadFenceRegistersExactPatchCredentialAndReleases(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+		want error
+	}{
+		{"accepted", http.StatusOK, nil},
+		{"native conflict", http.StatusConflict, workloadfence.ErrStale},
+		{"lost response", 0, workloadfence.ErrUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			credential, actor := workloadUpdateCredential()
+			plan := testWorkloadFencePatch()
+			body, err := encodeWorkloadFencePatch(plan)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reads, dispatches, patches, registered, released atomic.Int32
+			_, cfg := testReader(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Authorization") != "Bearer "+credential {
+					t.Error("Kubernetes read or PATCH used a different credential")
+				}
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == workloadFenceNamespacePath:
+					reads.Add(1)
+					writeJSON(w, workloadFenceNamespace)
+				case r.Method == http.MethodGet && r.URL.Path == workloadFenceDeployPath:
+					reads.Add(1)
+					writeJSON(w, workloadFenceInitial)
+				case r.Method == http.MethodPatch && r.URL.Path == workloadFenceDeployPath:
+					patches.Add(1)
+					if registered.Load() != 1 || released.Load() != 0 {
+						t.Error("exact dispatch was not registered during PATCH")
+					}
+					manager, _, _ := strings.Cut(r.UserAgent(), "/")
+					got, err := io.ReadAll(r.Body)
+					if err != nil || string(got) != string(body) || r.URL.RawQuery != "" || manager != WorkloadUpdateFieldManager {
+						t.Error("Kubernetes PATCH changed after registration")
+					}
+					switch tc.code {
+					case http.StatusOK:
+						writeJSON(w, workloadFenceApplied(plan))
+					case http.StatusConflict:
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(tc.code)
+						_, _ = io.WriteString(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Conflict","code":409}`)
+					default:
+						panic(http.ErrAbortHandler)
+					}
+				default:
+					t.Errorf("unexpected Kubernetes request %s %s", r.Method, r.URL)
+					http.NotFound(w, r)
+				}
+			}, func(cfg *Config) {
+				cfg.Credentials = func(context.Context) (string, error) {
+					dispatches.Add(1)
+					return credential, nil
+				}
+			})
+			backend, err := NewWorkloadFence(WorkloadFenceConfig{Config: cfg, Object: plan.Before.Object,
+				BeginUpdate: func(_ context.Context, got workloadfence.Patch, writer PreparedWorkloadCreateActor) (func(), error) {
+					registered.Add(1)
+					if got.Before != plan.Before || got.Gate != plan.Gate || got.Command != plan.Command ||
+						got.Workload == nil || got.Workload.Replicas != plan.Workload.Replicas ||
+						string(got.Workload.Template) != string(plan.Workload.Template) || writer != actor || reads.Load() != 3 {
+						t.Fatal("registration did not contain the exact reserved effect and projected actor")
+					}
+					// A registration callback cannot mutate the original effect or the outgoing PATCH.
+					got.Workload.Template[0] = '['
+					return func() { released.Add(1) }, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := backend.Apply(t.Context(), plan); !errors.Is(err, tc.want) || patches.Load() != 1 || dispatches.Load() != 1 ||
+				registered.Load() != 1 || released.Load() != 1 || string(plan.Workload.Template) != workloadFenceTemplate {
+				t.Fatalf("Apply = %v, PATCH = %d, credentials = %d, registrations = %d, releases = %d",
+					err, patches.Load(), dispatches.Load(), registered.Load(), released.Load())
+			}
+		})
+	}
+}
+
+func TestWorkloadFenceDoesNotDispatchWithoutUpdateRegistration(t *testing.T) {
+	for _, mode := range []string{"invalid credential", "registration failure", "missing release", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			credential, _ := workloadUpdateCredential()
+			if mode == "invalid credential" {
+				credential = "test-reader"
+			}
+			var registered, released int
+			_, cfg := testReader(t, func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == workloadFenceNamespacePath:
+					writeJSON(w, workloadFenceNamespace)
+				case r.Method == http.MethodGet && r.URL.Path == workloadFenceDeployPath:
+					writeJSON(w, workloadFenceInitial)
+				default:
+					t.Errorf("Kubernetes received %s without successful registration", r.Method)
+					http.NotFound(w, r)
+				}
+			}, func(cfg *Config) { cfg.Credentials = func(context.Context) (string, error) { return credential, nil } })
+			plan := testWorkloadFencePatch()
+			backend, err := NewWorkloadFence(WorkloadFenceConfig{Config: cfg, Object: plan.Before.Object,
+				BeginUpdate: func(context.Context, workloadfence.Patch, PreparedWorkloadCreateActor) (func(), error) {
+					registered++
+					release := func() { released++ }
+					switch mode {
+					case "registration failure":
+						return release, errors.New("registration rejected")
+					case "missing release":
+						return nil, nil
+					case "canceled":
+						cancel()
+					}
+					return release, nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantRegistered, wantReleased := 1, 1
+			if mode == "invalid credential" {
+				wantRegistered = 0
+			}
+			if mode == "invalid credential" || mode == "missing release" {
+				wantReleased = 0
+			}
+			if err := backend.Apply(ctx, plan); !errors.Is(err, workloadfence.ErrUnavailable) || registered != wantRegistered || released != wantReleased {
+				t.Fatalf("Apply = %v, registrations = %d, releases = %d", err, registered, released)
+			}
+		})
+	}
+}
+
+func workloadUpdateCredential() (string, PreparedWorkloadCreateActor) {
+	const payload = `{"sub":"system:serviceaccount:iori-system:controller","jti":"33112233-4455-4677-8899-aabbccddeeff",` +
+		`"kubernetes.io":{"namespace":"iori-system","serviceaccount":{"name":"controller","uid":"11112233-4455-4677-8899-aabbccddeeff"},` +
+		`"pod":{"name":"controller-775f","uid":"22112233-4455-4677-8899-aabbccddeeff"}}}`
+	return "test." + base64.RawURLEncoding.EncodeToString([]byte(payload)) + ".signature", PreparedWorkloadCreateActor{
+		Username: "system:serviceaccount:iori-system:controller", Namespace: "iori-system", ServiceAccount: "controller",
+		UID: "11112233-4455-4677-8899-aabbccddeeff", PodName: "controller-775f", PodUID: "22112233-4455-4677-8899-aabbccddeeff",
+		CredentialID: "JTI=33112233-4455-4677-8899-aabbccddeeff",
 	}
 }
 

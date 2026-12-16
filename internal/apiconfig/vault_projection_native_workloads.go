@@ -1,0 +1,218 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/x509"
+	"errors"
+	"slices"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+)
+
+type projectionNativeWorkloads struct {
+	ClusterID            string                `json:"clusterId"`
+	TargetID             string                `json:"targetId"`
+	SubjectTokenAudience string                `json:"subjectTokenAudience"`
+	Render               effectRendering       `json:"render"`
+	Registry             registryOwnerUpstream `json:"registry"`
+	Fence                ReadOwner             `json:"fence"`
+}
+
+func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context, runtime ownerhttp.Config,
+	bindings vaultprojection.RuntimeBindingAuthority, database vaultprojection.DatabaseBindingAuthority,
+	peers []string, identities []vaultRouteIdentity,
+) ([]*vaultprojection.WorkloadSlot, func(), error) {
+	selected := c.NativeWorkloads
+	openBao := c.Vault.workloadOpenBao
+	if openBao == nil || len(openBao.Audiences) != 1 || !jwsv1.ValidID(selected.ClusterID) || !jwsv1.ValidID(selected.TargetID) ||
+		!workloaddelivery.ValidFederatedAudiences(selected.SubjectTokenAudience, openBao.Issuer, openBao.Audiences[0]) ||
+		!exactHTTPSOrigin(selected.Registry.Origin) || !exactHTTPSOrigin(selected.Fence.Origin) ||
+		slices.Contains([]string{c.Vault.Origin, runtime.Origin, c.Authority.Origin, selected.Fence.Origin}, selected.Registry.Origin) ||
+		slices.Contains([]string{c.Vault.Origin, runtime.Origin, c.Authority.Origin}, selected.Fence.Origin) ||
+		slices.Contains(peers, selected.Fence.PeerURI) ||
+		(selected.Registry.PasswordFile != "" && selected.Registry.PasswordFile == c.Database.DSNFile) ||
+		selected.Render.VaultAgentImage != "" {
+		return nil, nil, errors.New("native workload ACL requires the installed OpenBao profile and separate Iori, Kubernetes readback and OCI peers")
+	}
+	transport, err := loadWorkloadOwnerTransport(selected.Fence, c.Timeout.Value(), peers...)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := separateVaultRouteIdentities(append(peers, selected.Fence.PeerURI),
+		append(identities, vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth})); err != nil {
+		return nil, nil, err
+	}
+	owner := store.FenceTarget{Kind: "workloads", TargetID: selected.TargetID}
+	fence, err := effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{
+		InstallationID: c.InstallationID, Target: owner, Owner: transport,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	catalog, err := vaultgrant.NewNativeWorkloadCatalogClient(runtime, c.InstallationID, c.Vault.ProfileDigest)
+	if err != nil {
+		return nil, nil, err
+	}
+	scan, err := scanNativeWorkloads(ctx, catalog, selected.ClusterID, c.Vault.SubjectEntityIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	history, current, retired, err := loadNativeWorkloadKeyHistory(ctx, catalog, scan.clients, c.Vault.SubjectEntityIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.nativeKeyHistory = history
+	history.catalog, history.memberships = catalog, scan.memberships
+	c.Vault.workloadClients, c.Vault.retiredWorkloadClients = current, retired
+	if len(scan.candidates) == 0 {
+		return nil, func() {}, nil
+	}
+	images, err := selected.Registry.open(c.Timeout.Value())
+	if err != nil {
+		return nil, nil, err
+	}
+	config := c.projectionConfig()
+	slots := make([]*vaultprojection.WorkloadSlot, 0, len(scan.candidates))
+	for _, candidate := range scan.candidates {
+		identity := candidate.Identity
+		account := identity.AccountID
+		address := store.Address{AccountID: account, ProjectID: identity.ProjectID,
+			ApplicationID: identity.ApplicationID, EnvironmentID: identity.EnvironmentID}
+		sva, _ := strings.CutPrefix(identity.SubjectID, "service_account:")
+		pin := vaultprojection.WorkloadSlotConfig{Address: address, OwnerID: owner.TargetID, TargetID: owner.TargetID,
+			ClusterID: identity.ClusterID, ComponentID: identity.ComponentID, NamespaceUID: identity.NamespaceUID,
+			ServiceAccountUID: identity.ServiceAccountUID, ServiceAccountID: sva, ClientID: identity.ClientID,
+			ProfileID: identity.ProfileID, ProfileDigest: identity.ProfileDigest, VaultAudience: openBao.Audiences[0], FederationAudience: openBao.Issuer}
+		targets, err := vaultgrant.NewWorkloadTargetClient(runtime, config.InstallationID, config.ProfileDigest, identity, owner.TargetID)
+		if err != nil {
+			images.Close()
+			return nil, nil, err
+		}
+		effect := workloadEffectConfiguration{Render: selected.Render, Slot: effectSlot{
+			ComponentID: pin.ComponentID, ServiceAccountUID: pin.ServiceAccountUID,
+			SelectorLabels: map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID},
+		}}
+		key := workloadfence.Key{InstallationID: config.InstallationID, OwnerID: owner.TargetID, TargetID: owner.TargetID, Address: address}
+		object := workloadfence.Object{ClusterID: pin.ClusterID, Namespace: account, NamespaceUID: pin.NamespaceUID,
+			Name: address.EnvironmentID, UID: candidate.DeploymentUID}
+		slotConfig := config
+		slotConfig.WorkloadClients = map[string]string{identity.SubjectID: identity.ClientID}
+		slotConfig.RetiredWorkloadClients = nil
+		slot, err := vaultprojection.NewManagedDeploymentACLSlot(slotConfig, pin, bindings, targets, fence, nil,
+			effect.rendererConfig(key, object, images, nil), selected.SubjectTokenAudience, database)
+		if err != nil {
+			images.Close()
+			return nil, nil, err
+		}
+		slots = append(slots, slot)
+	}
+	return slots, images.Close, nil
+}
+
+type nativeWorkloadCatalogReader interface {
+	ReadNativeWorkloads(context.Context, string) (vaultgrant.NativeWorkloadPage, error)
+}
+
+type nativeWorkloadMembership struct {
+	cursor     string
+	candidates []vaultgrant.NativeWorkloadCandidate
+}
+
+type nativeWorkloadScan struct {
+	candidates  []vaultgrant.NativeWorkloadCandidate
+	clients     map[string]string
+	memberships map[string]nativeWorkloadMembership
+}
+
+// Every application's environments come from one Project page. Reject a
+// split incarnation before opening a reconciler for any subject.
+func scanNativeWorkloads(ctx context.Context, catalog nativeWorkloadCatalogReader, cluster string, actors map[string]string,
+) (nativeWorkloadScan, error) {
+	scan := nativeWorkloadScan{clients: make(map[string]string), memberships: make(map[string]nativeWorkloadMembership)}
+	apps := make(map[string]vaultgrant.RuntimeBindingIdentity)
+	unavailable := make(map[vaultgrant.NativeWorkloadApplication]bool)
+	for after := ""; ; {
+		page, err := catalog.ReadNativeWorkloads(ctx, after)
+		if err != nil || ctx.Err() != nil {
+			return nativeWorkloadScan{}, vaultprojection.ErrProjectionUnavailable
+		}
+		for _, app := range page.UnavailableApplications {
+			unavailable[app] = true
+		}
+		for _, candidate := range page.Candidates {
+			identity := candidate.Identity
+			prior, exists := apps[identity.SubjectID]
+			if identity.ClusterID != cluster || actors[identity.SubjectID] != "" ||
+				(exists && (prior.AccountID != identity.AccountID || prior.ProjectID != identity.ProjectID ||
+					prior.ApplicationID != identity.ApplicationID || prior.ClientID != identity.ClientID ||
+					prior.NamespaceUID != identity.NamespaceUID || prior.ServiceAccountUID != identity.ServiceAccountUID ||
+					prior.ProfileID != identity.ProfileID || prior.ProfileDigest != identity.ProfileDigest)) {
+				return nativeWorkloadScan{}, vaultprojection.ErrProjectionUnavailable
+			}
+			membership := scan.memberships[identity.SubjectID]
+			if exists && membership.cursor != after {
+				return nativeWorkloadScan{}, vaultprojection.ErrProjectionUnavailable
+			}
+			membership.cursor = after
+			membership.candidates = append(membership.candidates, candidate)
+			scan.memberships[identity.SubjectID] = membership
+			apps[identity.SubjectID] = identity
+			scan.clients[identity.SubjectID] = identity.ClientID
+			scan.candidates = append(scan.candidates, candidate)
+		}
+		if page.NextProjectID == "" {
+			scan.candidates = slices.DeleteFunc(scan.candidates, func(candidate vaultgrant.NativeWorkloadCandidate) bool {
+				identity := candidate.Identity
+				app := vaultgrant.NativeWorkloadApplication{
+					AccountID: identity.AccountID, ProjectID: identity.ProjectID, ApplicationID: identity.ApplicationID,
+				}
+				if !unavailable[app] {
+					return false
+				}
+				delete(scan.clients, identity.SubjectID)
+				delete(scan.memberships, identity.SubjectID)
+				return true
+			})
+			return scan, nil
+		}
+		if page.NextProjectID <= after {
+			return nativeWorkloadScan{}, vaultprojection.ErrProjectionUnavailable
+		}
+		after = page.NextProjectID
+	}
+}
+
+func (m nativeWorkloadMembership) verify(ctx context.Context, reader nativeWorkloadCatalogReader, subject string) error {
+	if len(m.candidates) == 0 {
+		return vaultprojection.ErrProjectionUnavailable
+	}
+	page, err := reader.ReadNativeWorkloads(ctx, m.cursor)
+	if err != nil || ctx.Err() != nil {
+		return vaultprojection.ErrProjectionUnavailable
+	}
+	identity := m.candidates[0].Identity
+	app := vaultgrant.NativeWorkloadApplication{
+		AccountID: identity.AccountID, ProjectID: identity.ProjectID, ApplicationID: identity.ApplicationID,
+	}
+	if slices.Contains(page.UnavailableApplications, app) {
+		return vaultprojection.ErrProjectionUnavailable
+	}
+	actual := slices.DeleteFunc(page.Candidates, func(candidate vaultgrant.NativeWorkloadCandidate) bool {
+		return candidate.Identity.SubjectID != subject
+	})
+	if !slices.Equal(m.candidates, actual) {
+		return vaultprojection.ErrProjectionUnavailable
+	}
+	return nil
+}

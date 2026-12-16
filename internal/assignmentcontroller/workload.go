@@ -68,7 +68,7 @@ func (j *Journal) reconcileWorkloads(ctx context.Context, target *ioriv1.Control
 			errs = append(errs, err)
 			break
 		}
-		found, err := j.reconcileOrdinaryWorkload(ctx, p, enrollment.Binding, workload, recoverOnly)
+		found, err := j.reconcileOrdinaryWorkload(ctx, target, p, enrollment.Binding, workload, recoverOnly)
 		recovered = recovered || found
 		if err != nil {
 			errs = append(errs, fmt.Errorf("workload %s: %w", workload.owner.OrdinaryWorkloadComponentID, err))
@@ -178,7 +178,9 @@ type workloadIntentRecord struct {
 	ChangeDigest string         `json:"changeDigest"`
 }
 
-func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, p pair, binding string, workload ordinaryWorkload, recoverOnly bool) (bool, error) {
+func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, target *ioriv1.ControllerTarget, p pair, binding string,
+	workload ordinaryWorkload, recoverOnly bool,
+) (bool, error) {
 	owner := workload.owner
 	intent := workloadIntent{Version: workloadIntentVersion, Binding: binding, Scope: owner.Scope, Pair: p,
 		ComponentID: owner.OrdinaryWorkloadComponentID, Fingerprint: workload.fingerprint}
@@ -204,6 +206,11 @@ func (j *Journal) reconcileOrdinaryWorkload(ctx context.Context, p pair, binding
 		return true, receipt.confirmed(commandID, changeDigest)
 	}
 	if changeDigest == "" {
+		if owner.PrepareOrdinaryWorkloadPlan != nil {
+			if err := owner.PrepareOrdinaryWorkloadPlan(ctx, proto.CloneOf(target)); err != nil {
+				return false, err
+			}
+		}
 		changeDigest, err = freezeWorkloadPreview(ctx, owner, path, intent)
 		if err != nil {
 			return false, err

@@ -18,6 +18,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -145,7 +146,7 @@ func targetPath(target Target) (string, error) {
 func validAccess(actor Access, target Target, purpose Purpose) bool {
 	principal, id, ok := strings.Cut(actor.Actor.SubjectID, ":")
 	if !ok || (principal != "user" && principal != "service_account") || !jwsv1.ValidID(id) ||
-		!jwsv1.ValidID(actor.Actor.ClientID) || actor.RegistrationSourceVersion.IsZero() {
+		!jwsv1.ValidID(actor.Actor.ClientID) || !registrationversion.Valid(actor.RegistrationSourceVersion) {
 		return false
 	}
 	switch purpose {

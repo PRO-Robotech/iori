@@ -6,19 +6,19 @@ package apiconfig
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"time"
 
-	"github.com/PRO-Robotech/iori/internal/ioricred"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 type assignmentControllerFederation struct {
 	ClientID       string                 `json:"clientId"`
-	TrustExpiresAt time.Time              `json:"trustExpiresAt"`
+	TrustExpiresAt string                 `json:"trustExpiresAt"`
 	Issuance       controllerHTTPSPeer    `json:"issuance"`
-	TokenKeys      []ioricred.KeyConfig   `json:"tokenKeys"`
+	JWKS           controllerHTTPSPeer    `json:"jwks"`
 	MaxTokenTTL    Duration               `json:"maxTokenTtl"`
 	Kubernetes     controllerTokenRequest `json:"kubernetes"`
 }
@@ -30,6 +30,8 @@ type controllerTokenRequest struct {
 	CAFile         string   `json:"caFile"`
 	TokenFile      string   `json:"tokenFile"`
 	Timeout        Duration `json:"timeout"`
+
+	apiCredential kubeobserve.CredentialProvider
 }
 
 func (cfg assignmentControllerIori) openFederatedCredential(peerURI string) (func(context.Context) (string, error), func(), error) {
@@ -37,18 +39,29 @@ func (cfg assignmentControllerIori) openFederatedCredential(peerURI string) (fun
 	if cfg.BearerFile != "" || cfg.EnrolledCredential != nil {
 		return nil, nil, errors.New("configure only the federated controller credential")
 	}
+	expires, err := time.Parse(time.RFC3339, federation.TrustExpiresAt)
+	if err != nil {
+		return nil, nil, errors.New("federated controller trust expiry must be an RFC3339 time")
+	}
 	issuer, err := federation.Issuance.load()
 	if err != nil {
 		return nil, nil, err
+	}
+	jwks, err := federation.JWKS.load()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load federated controller JWKS trust: %w", err)
 	}
 	kube := federation.Kubernetes
 	roots, err := LoadRoots(kube.CAFile)
 	if err != nil {
 		return nil, nil, err
 	}
-	credential, err := WALGenesisTokenFile(kube.TokenFile)
-	if err != nil {
-		return nil, nil, err
+	credential := kube.apiCredential
+	if credential == nil {
+		credential, err = WALGenesisTokenFile(kube.TokenFile)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	assertions, err := kubeobserve.NewControllerTokenIssuer(kubeobserve.ControllerTokenRequestConfig{
 		Config: kubeobserve.Config{Origin: kube.Origin, RootCAs: roots, Namespace: os.Getenv("IORI_CONTROLLER_POD_NAMESPACE"),
@@ -65,8 +78,7 @@ func (cfg assignmentControllerIori) openFederatedCredential(peerURI string) (fun
 			Issuer: issuer.Origin, Audience: cfg.PrivateAudience, ServiceAccountID: cfg.ControllerID,
 			AccountID: cfg.AccountID, PeerURI: peerURI, ClientID: federation.ClientID,
 		},
-		Issuance: issuer, TokenKeys: federation.TokenKeys, MaxTokenTTL: maxTTL, TrustExpiresAt: federation.TrustExpiresAt,
-		ReadTokenKey:   func(path string, limit int) ([]byte, error) { return readMaterial(path, limit, false) },
+		Issuance: issuer, JWKS: jwks, MaxTokenTTL: maxTTL, TrustExpiresAt: expires,
 		FreshAssertion: assertions.Issue,
 	})
 	if err != nil {

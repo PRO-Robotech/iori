@@ -30,11 +30,13 @@ var (
 )
 
 type accountDiscovery struct {
-	reader   AccountReader
-	template Enrollment
-	mu       sync.Mutex
-	scan     projectScan
-	ready    bool
+	reader          AccountReader
+	template        Enrollment
+	installation    installationAccountReader
+	workloadFactory *InstallationWorkloadFactory
+	mu              sync.Mutex
+	scan            projectScan
+	ready           bool
 }
 
 type projectScan struct {

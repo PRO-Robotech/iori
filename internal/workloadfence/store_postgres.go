@@ -15,13 +15,36 @@ import (
 )
 
 // PostgresStore is the external effect owner's durable command journal.
-type PostgresStore struct {
+type PostgresStore struct{ *postgresJournal }
+
+// PostgresReader reads WAL-confirmed snapshots from the journal.
+type PostgresReader struct{ *postgresJournal }
+
+type postgresJournal struct {
 	pool      *pgxpool.Pool
 	authority store.WALAuthority
 }
 
 // OpenPostgresStore admits runtime sessions to the journal's dedicated primary.
 func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*PostgresStore, error) {
+	journal, err := openPostgresJournal(ctx, config, authority, checkJournalAdmission)
+	if err != nil {
+		return nil, err
+	}
+	return &PostgresStore{journal}, nil
+}
+
+// OpenPostgresReader admits the read-only login to the journal's dedicated primary.
+func OpenPostgresReader(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*PostgresReader, error) {
+	journal, err := openPostgresJournal(ctx, config, authority, checkJournalReaderAdmission)
+	if err != nil {
+		return nil, err
+	}
+	return &PostgresReader{journal}, nil
+}
+
+func openPostgresJournal(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority,
+	admit func(context.Context, *pgx.Conn) error) (*postgresJournal, error) {
 	if config == nil || authority == nil {
 		return nil, ErrUnavailable
 	}
@@ -47,7 +70,7 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 				return err
 			}
 		}
-		return checkJournalAdmission(ctx, conn)
+		return admit(ctx, conn)
 	}
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
@@ -57,12 +80,49 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 		pool.Close()
 		return nil, store.WrapPostgresStartupError(ErrUnavailable, "connect to journal primary", err)
 	}
-	return &PostgresStore{pool: pool, authority: authority}, nil
+	return &postgresJournal{pool: pool, authority: authority}, nil
 }
 
-func (s *PostgresStore) Close() { s.pool.Close() }
+func (s *postgresJournal) Close() { s.pool.Close() }
 
 var _ Journal = (*PostgresStore)(nil)
+
+func checkJournalReaderAdmission(ctx context.Context, conn *pgx.Conn) error {
+	const query = `SELECT current_user = session_user AND login.rolcanlogin
+		AND NOT (login.rolsuper OR login.rolbypassrls OR login.rolcreaterole OR login.rolcreatedb OR login.rolreplication)
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_roles AS other
+			WHERE other.oid <> login.oid AND pg_catalog.pg_has_role(session_user, other.oid, 'MEMBER'))
+		AND login.oid <> database.datdba AND NOT pg_catalog.has_database_privilege(session_user, database.oid, 'CREATE')
+		AND login.oid <> schema.nspowner AND pg_catalog.has_schema_privilege(session_user, schema.oid, 'USAGE')
+		AND NOT pg_catalog.has_schema_privilege(session_user, schema.oid, 'CREATE')
+		AND pg_catalog.has_function_privilege(session_user, 'pg_catalog.pg_control_system()', 'EXECUTE')
+		AND pg_catalog.current_setting('server_encoding') = 'UTF8'
+		AND pg_catalog.current_setting('session_replication_role') = 'origin'
+		AND pg_catalog.current_setting('fsync') = 'on'
+		AND pg_catalog.current_setting('full_page_writes') = 'on'
+		AND pg_catalog.current_setting('synchronous_commit') IN ('on', 'remote_apply')
+		AND (SELECT count(*) = 2 FROM pg_catalog.pg_class AS relation
+			WHERE relation.relnamespace = schema.oid AND relation.relname IN ('heads', 'events')
+			AND relation.relkind = 'r' AND relation.relpersistence = 'p' AND NOT relation.relrowsecurity
+			AND relation.relowner <> login.oid
+			AND pg_catalog.has_table_privilege(session_user, relation.oid, 'SELECT')
+			AND NOT pg_catalog.has_table_privilege(session_user, relation.oid, 'DELETE, TRUNCATE, TRIGGER, MAINTAIN')
+			AND NOT pg_catalog.has_any_column_privilege(session_user, relation.oid, 'INSERT, UPDATE, REFERENCES'))
+		AND NOT EXISTS (SELECT FROM pg_catalog.pg_proc AS code WHERE code.pronamespace = schema.oid
+			AND (login.oid = code.proowner OR pg_catalog.has_function_privilege(session_user, code.oid, 'EXECUTE')))
+	FROM pg_catalog.pg_roles AS login CROSS JOIN pg_catalog.pg_namespace AS schema
+	CROSS JOIN pg_catalog.pg_database AS database
+	WHERE login.rolname = session_user AND login.rolname = 'iori_workload_fence_reader'
+	AND schema.nspname = 'iori_workload_fence' AND database.datname = pg_catalog.current_database()`
+	var allowed bool
+	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil {
+		return fmt.Errorf("%w: check journal reader privileges: %w", ErrUnavailable, err)
+	}
+	if !allowed {
+		return ErrUnavailable
+	}
+	return checkJournalLayout(ctx, conn)
+}
 
 func checkJournalAdmission(ctx context.Context, conn *pgx.Conn) error {
 	const query = `SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin

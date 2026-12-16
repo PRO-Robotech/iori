@@ -4,6 +4,7 @@
 package launchadmission
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"math"
@@ -176,10 +177,13 @@ func (p pod) sameDirectProfile(old pod) bool {
 	return true
 }
 
-func (h *handler) checkPod(p, old pod, req request, mutate bool) ([]patchOperation, error) {
+func (h *handler) checkPod(ctx context.Context, p, old pod, req request, mutate bool) ([]patchOperation, error) {
 	profile := p.profileKey()
 	if p.requestsDirect() {
 		approval, ok := h.directApprovals[profile][p.planKey()]
+		if !ok && h.deployments != nil {
+			return h.checkDeploymentApproval(ctx, p, old, req, mutate)
+		}
 		if !ok {
 			return nil, errors.New("direct workload delivery requires an installed approval")
 		}

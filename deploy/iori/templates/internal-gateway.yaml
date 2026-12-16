@@ -1,0 +1,86 @@
+{{- define "iori.internalGatewayProxyPeer" -}}
+{{- dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-envoy"))
+         "podSelector" (dict "matchLabels" (dict "gateway.envoyproxy.io/owning-gateway-name" "internal-gw"
+                                                "gateway.envoyproxy.io/owning-gateway-namespace" "prt-iori")) | toJson -}}
+{{- end -}}
+
+{{- if .Values.admin.enabled -}}
+{{- $hostname := "internal-gw.prt-envoy.svc.cluster.local" -}}
+{{- $proxy := include "iori.internalGatewayProxyPeer" . | fromJson -}}
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: internal-gw
+  namespace: prt-iori
+spec:
+  mergeType: StrategicMerge
+  provider:
+    type: Kubernetes
+    kubernetes:
+      useListenerPortAsContainerPort: true
+      envoyService:
+        name: internal-gw
+        type: ClusterIP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: internal-gw
+  namespace: prt-iori
+spec:
+  gatewayClassName: envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: internal-gw
+  listeners:
+    - name: maintenance-tls
+      hostname: {{ $hostname | quote }}
+      protocol: TLS
+      port: 10443
+      tls:
+        mode: Passthrough
+      allowedRoutes:
+        namespaces:
+          from: Same
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: TLSRoute
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: internal-gw
+  namespace: prt-iori
+spec:
+  parentRefs:
+    - name: internal-gw
+      sectionName: maintenance-tls
+  hostnames: [{{ $hostname | quote }}]
+  rules:
+    - backendRefs:
+        - group: ""
+          kind: Service
+          name: iori-api-maintenance
+          port: 10443
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-internal-gateway
+  namespace: prt-envoy
+spec:
+  podSelector: {{ $proxy.podSelector | toYaml | nindent 4 }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels:
+              {{- include "iori.adminLabels" . | fromJson | toYaml | nindent 14 }}
+              statefulset.kubernetes.io/pod-name: iori-admin-0
+      ports:
+        - {port: 10443, protocol: TCP}
+{{- end }}

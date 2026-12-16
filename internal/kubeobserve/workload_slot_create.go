@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/nativecreate"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/google/uuid"
@@ -137,6 +138,14 @@ func (r *WorkloadSlotCreator) EnrollmentBinding(accountID, applicationID string)
 	return r.object, r.slotBinding(), nil
 }
 
+// MatchesProfileIdentity confirms that the slot uses exactly the provisioned
+// Namespace and ServiceAccount lifetimes without requiring a Deployment UID.
+func (r *WorkloadSlotCreator) MatchesProfileIdentity(identity ProfileIdentityQuery) bool {
+	return r != nil && r.scope.http != nil && r.object.ClusterID == identity.ClusterID &&
+		r.object.Namespace == identity.AccountID && r.slot.ServiceAccount == identity.ApplicationID &&
+		r.scope.namespaceUID == identity.NamespaceUID && r.slot.ServiceAccountUID == string(identity.ServiceAccountUID)
+}
+
 func (r *WorkloadSlotCreator) slotBinding() string {
 	selector, _ := equalitySelector(r.slot.SelectorLabels)
 	material := strings.Join([]string{
@@ -144,6 +153,30 @@ func (r *WorkloadSlotCreator) slotBinding() string {
 		r.slot.ServiceAccount, r.slot.ServiceAccountUID, r.scope.origin.String(), selector, r.dormantImage,
 	}, "\x00")
 	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material)))
+}
+
+// WorkloadCreationReceipt carries the public creation marker and native
+// identities from the controller's completed creation record.
+type WorkloadCreationReceipt struct {
+	Object            workloadfence.Object `json:"object"`
+	ServiceAccountUID string               `json:"serviceAccountUid"`
+	AuditID           string               `json:"auditId"`
+	Marker            string               `json:"marker"`
+}
+
+// CreationReceipt projects the durable CREATE outcome without publishing the
+// intent secret. The effect owner still confirms these facts in Kubernetes.
+func (r *WorkloadSlotCreator) CreationReceipt(intent WorkloadSlotCreateIntent, object workloadfence.Object) (WorkloadCreationReceipt, error) {
+	marker, err := r.intentMarker(intent)
+	if err != nil {
+		return WorkloadCreationReceipt{}, err
+	}
+	expected := r.object
+	expected.UID = object.UID
+	if object != expected || !jwsv1.ValidID(object.UID) {
+		return WorkloadCreationReceipt{}, ErrInvalidConfig
+	}
+	return WorkloadCreationReceipt{Object: object, ServiceAccountUID: r.slot.ServiceAccountUID, AuditID: intent.AuditID, Marker: marker}, nil
 }
 
 // Prepare checks the two identity lifetimes and the exact Deployment vacancy.
@@ -156,6 +189,26 @@ func (r *WorkloadSlotCreator) Prepare(ctx context.Context, intent WorkloadSlotCr
 	if authorize == nil {
 		return nil, ErrInvalidConfig
 	}
+	return r.prepare(ctx, intent, PreparedWorkloadCreateScope{}, func(ctx context.Context, _ PreparedWorkloadCreate) error {
+		return authorize(ctx)
+	})
+}
+
+// PrepareWithAdmission extends the same one-shot CREATE with a prepared native
+// receipt. authorize must publish the receipt durably before returning.
+func (r *WorkloadSlotCreator) PrepareWithAdmission(ctx context.Context, intent WorkloadSlotCreateIntent, target PreparedWorkloadCreateScope,
+	authorize func(context.Context, PreparedWorkloadCreate) error,
+) (func(context.Context) (workloadfence.ObjectState, error), error) {
+	if authorize == nil || !target.valid() || r == nil || target.Address.AccountID != r.object.Namespace ||
+		target.Address.ApplicationID != r.slot.ServiceAccount || target.Address.EnvironmentID != r.object.Name {
+		return nil, ErrInvalidConfig
+	}
+	return r.prepare(ctx, intent, target, authorize)
+}
+
+func (r *WorkloadSlotCreator) prepare(ctx context.Context, intent WorkloadSlotCreateIntent, target PreparedWorkloadCreateScope,
+	authorize func(context.Context, PreparedWorkloadCreate) error,
+) (func(context.Context) (workloadfence.ObjectState, error), error) {
 	marker, err := r.intentMarker(intent)
 	if err != nil {
 		return nil, err
@@ -187,12 +240,12 @@ func (r *WorkloadSlotCreator) Prepare(ctx context.Context, intent WorkloadSlotCr
 		if !used.CompareAndSwap(false, true) {
 			return workloadfence.ObjectState{}, ErrWorkloadSlotUnconfirmed
 		}
-		return r.create(ctx, intent.AuditID, marker, body, authorize)
+		return r.create(ctx, intent.AuditID, marker, body, target, authorize)
 	}, nil
 }
 
 func (r *WorkloadSlotCreator) create(ctx context.Context, auditID, marker string, body []byte,
-	authorize func(context.Context) error,
+	target PreparedWorkloadCreateScope, authorize func(context.Context, PreparedWorkloadCreate) error,
 ) (workloadfence.ObjectState, error) {
 	ctx, cancel := context.WithTimeout(ctx, r.scope.timeout)
 	defer cancel()
@@ -212,7 +265,17 @@ func (r *WorkloadSlotCreator) create(ctx context.Context, auditID, marker string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Cache-Control", "no-cache, no-store")
 	req.Header.Set("Audit-ID", auditID)
-	if err := authorize(ctx); err != nil {
+	var prepared PreparedWorkloadCreate
+	if target != (PreparedWorkloadCreateScope{}) {
+		key := PreparedWorkloadCreateKey{ClusterID: r.object.ClusterID, Kind: "Deployment", Namespace: r.object.Namespace,
+			Name: r.object.Name, Marker: marker}
+		prepared, err = prepareWorkloadCreate(ctx, key, target, r.scope.namespaceUID, UID(r.slot.ServiceAccountUID), auditID, credential, body)
+		if err != nil {
+			return workloadfence.ObjectState{}, err
+		}
+		req.Header.Set("User-Agent", nativecreate.FieldManager)
+	}
+	if err := authorize(ctx, prepared); err != nil {
 		return workloadfence.ObjectState{}, err
 	}
 	resp, err := r.scope.http.Do(req)

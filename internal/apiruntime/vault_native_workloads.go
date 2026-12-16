@@ -1,0 +1,209 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiruntime
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/corelib/ids"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+// NativeWorkloadProjectionConfig pins the installation that the ACL controller
+// may inspect. Tenant and Kubernetes identities come from the authorities.
+type NativeWorkloadProjectionConfig struct {
+	Installation                     service.VaultWorkloadInstallation
+	CallerURI, ComponentID           string
+	ProofCallerURI, RuntimeCallerURI string
+	ProfileID, ProfileDigest         string
+	Fence                            effectreadback.WorkloadFenceReader
+}
+
+type vaultWorkloadAssignmentReader interface {
+	ListVaultWorkloadCandidates(context.Context, service.VaultWorkloadInstallation, string) (service.VaultWorkloadCandidatePage, error)
+	ReadInstallationVaultWorkloadTarget(context.Context, service.VaultWorkloadInstallation, store.Address, string) (*ioriv1.ControllerTarget, error)
+}
+
+type nativeWorkloadProjection struct {
+	config                            NativeWorkloadProjectionConfig
+	installationID, cluster, audience string
+	assignments                       vaultWorkloadAssignmentReader
+	enrollments                       vaultgrant.WorkloadEnrollmentReader
+	subjects                          vaultgrant.ProjectionSubjectChecker
+	historyStore                      nativeWorkloadHistoryStore
+}
+
+func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, error) {
+	pin := r.config.Installation
+	if !ids.IsValid(pin.ControllerHomeAccountID, "acc") || !ids.IsValid(pin.ControllerSubjectID, "sva") ||
+		!jwsv1.ValidID(pin.TargetID) || !jwsv1.ValidID(r.installationID) || !jwsv1.ValidID(r.cluster) ||
+		!ownerhttp.ValidPeerURI(r.config.CallerURI) || !jwsv1.ValidID(r.config.ComponentID) ||
+		!jwsv1.ValidID(r.config.ProfileID) || !workloaddelivery.ValidMaterialDigest(r.config.ProfileDigest) ||
+		!workloaddelivery.ValidSubjectTokenAudience(r.audience) || r.config.Fence == nil ||
+		r.assignments == nil || r.enrollments == nil || r.subjects == nil {
+		return nil, errors.New("native workload projection requires a pinned installation, enrollment, IAM and Kubernetes readback")
+	}
+	routes := &vaultgrant.NativeWorkloadRoutes{
+		CallerURI: r.config.CallerURI, ProofCallerURI: r.config.ProofCallerURI, RuntimeCallerURI: r.config.RuntimeCallerURI, TargetID: pin.TargetID, List: r.list, Read: r.read,
+	}
+	if r.historyStore != nil {
+		routes.History = r.history
+	}
+	return routes, nil
+}
+
+func (r nativeWorkloadProjection) list(ctx context.Context, after string) (vaultgrant.NativeWorkloadPage, error) {
+	page, err := r.assignments.ListVaultWorkloadCandidates(ctx, r.config.Installation, after)
+	if err != nil || ctx.Err() != nil || len(page.Candidates) > store.MaxControllerTargets {
+		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
+	}
+	resolved := make([]*vaultgrant.NativeWorkloadCandidate, len(page.Candidates))
+	unavailable := make([]bool, len(page.Candidates))
+	var readers errgroup.Group
+	readers.SetLimit(4)
+	for i, candidate := range page.Candidates {
+		readers.Go(func() error {
+			result, err := r.observe(ctx, candidate)
+			resolved[i] = result
+			unavailable[i] = err != nil
+			return nil
+		})
+	}
+	if readers.Wait() != nil || ctx.Err() != nil {
+		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
+	}
+	result := vaultgrant.NativeWorkloadPage{
+		Candidates: make([]vaultgrant.NativeWorkloadCandidate, 0, len(resolved)), NextProjectID: page.NextProjectID,
+	}
+	unknown := make(map[vaultgrant.NativeWorkloadApplication]bool)
+	for i, candidate := range resolved {
+		if unavailable[i] {
+			address := page.Candidates[i].Address
+			app := vaultgrant.NativeWorkloadApplication{
+				AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
+			}
+			if !unknown[app] {
+				unknown[app] = true
+				result.UnavailableApplications = append(result.UnavailableApplications, app)
+			}
+		}
+		if candidate != nil {
+			result.Candidates = append(result.Candidates, *candidate)
+		}
+	}
+	slices.SortFunc(result.UnavailableApplications, func(a, b vaultgrant.NativeWorkloadApplication) int {
+		return strings.Compare(a.ApplicationID, b.ApplicationID)
+	})
+	return result, nil
+}
+
+func (r nativeWorkloadProjection) read(ctx context.Context, identity vaultgrant.RuntimeBindingIdentity) (*ioriv1.ControllerTarget, error) {
+	if identity.AccountID == r.config.Installation.ControllerHomeAccountID ||
+		identity.ClusterID != r.cluster || identity.ComponentID != r.config.ComponentID ||
+		identity.ProfileID != r.config.ProfileID || identity.ProfileDigest != r.config.ProfileDigest {
+		return nil, nil
+	}
+	address := store.Address{AccountID: identity.AccountID, ProjectID: identity.ProjectID,
+		ApplicationID: identity.ApplicationID, EnvironmentID: identity.EnvironmentID}
+	target, err := r.assignments.ReadInstallationVaultWorkloadTarget(ctx, r.config.Installation, address, r.config.ComponentID)
+	if err != nil || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if target == nil || target.GetTarget().GetMode() != "active" || target.GetPlanState() != "usable" || target.GetCurrent() == nil {
+		return nil, nil
+	}
+	summary := target.GetTarget()
+	coordinates := summary.GetAddress()
+	if coordinates.GetAccountId() != address.AccountID || coordinates.GetProjectId() != address.ProjectID ||
+		coordinates.GetApplicationId() != address.ApplicationID || coordinates.GetEnvironmentId() != address.EnvironmentID ||
+		target.GetCurrent().GetRevision() != summary.GetRevision() ||
+		!slices.ContainsFunc(target.GetProtectedTargets(), func(t *ioriv1.FenceTarget) bool {
+			return t.GetKind() == "workloads" && t.GetTargetId() == r.config.Installation.TargetID
+		}) {
+		return nil, vaultkv.ErrUnavailable
+	}
+	proved, err := r.observe(ctx, service.VaultWorkloadCandidate{Address: address, Generation: summary.GetGeneration(),
+		Revision: summary.GetRevision(), TargetsDigest: target.GetProtectedTargetsDigest()})
+	if err != nil || proved == nil || proved.Identity != identity {
+		if err == nil && proved != nil {
+			err = vaultkv.ErrUnavailable
+		}
+		return nil, err
+	}
+	return target, nil
+}
+
+func (r nativeWorkloadProjection) observe(ctx context.Context, candidate service.VaultWorkloadCandidate,
+) (*vaultgrant.NativeWorkloadCandidate, error) {
+	address := candidate.Address
+	if ctx.Err() != nil || !ids.IsValid(address.AccountID, "acc") || !ids.IsValid(address.ProjectID, "prj") ||
+		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
+		candidate.Generation <= 0 || candidate.Revision <= 0 || !workloaddelivery.ValidMaterialDigest(candidate.TargetsDigest) {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if address.AccountID == r.config.Installation.ControllerHomeAccountID {
+		return nil, nil
+	}
+	application := address
+	application.EnvironmentID = ""
+	selection, err := r.enrollments.ReadWorkloadEnrollment(ctx, application, r.cluster)
+	if err != nil || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if selection == nil {
+		return nil, nil
+	}
+	if selection.Address != application || selection.ClusterID != r.cluster || selection.Audience != r.audience ||
+		!ids.IsValid(selection.ServiceAccountID, "sva") || !ids.IsValid(selection.ClientID, "soc") ||
+		!registrationversion.Valid(selection.NativeSourceVersion) || !registrationversion.Valid(selection.ExpiresAt) {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if !time.Now().Before(selection.ExpiresAt) {
+		return nil, nil
+	}
+	allowed, err := r.subjects.CheckSubject(ctx, "service_account:"+r.config.Installation.ControllerSubjectID,
+		"iori_environment:"+address.EnvironmentID, "v_readcontrollertarget")
+	if err != nil || ctx.Err() != nil {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if !allowed {
+		return nil, vaultkv.ErrUnavailable
+	}
+	fence, err := r.config.Fence.ReadWorkloadFence(ctx, effectreadback.WorkloadFenceQuery{
+		InstallationID: r.installationID, Target: store.FenceTarget{Kind: "workloads", TargetID: r.config.Installation.TargetID},
+		Scope: statusevidence.Scope{Address: address, AssignmentGeneration: candidate.Generation, SpecRevision: candidate.Revision,
+			ProtectedTargetsDigest: candidate.TargetsDigest},
+	})
+	identity := fence.WorkloadIdentity
+	if err != nil || ctx.Err() != nil || !identity.Valid() || identity.ClusterID != r.cluster ||
+		!jwsv1.ValidJTI(identity.NamespaceUID) || !jwsv1.ValidJTI(identity.ServiceAccountUID) || !jwsv1.ValidJTI(identity.DeploymentUID) {
+		return nil, vaultkv.ErrUnavailable
+	}
+	if !time.Now().Before(selection.ExpiresAt) {
+		return nil, nil
+	}
+	return &vaultgrant.NativeWorkloadCandidate{
+		Identity: vaultgrant.RuntimeBindingIdentity{AccountID: address.AccountID, ProjectID: address.ProjectID,
+			ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID, ClusterID: r.cluster, ComponentID: r.config.ComponentID,
+			ProfileID: r.config.ProfileID, ProfileDigest: r.config.ProfileDigest, NamespaceUID: identity.NamespaceUID,
+			ServiceAccountUID: identity.ServiceAccountUID, SubjectID: "service_account:" + selection.ServiceAccountID, ClientID: selection.ClientID},
+		DeploymentUID: identity.DeploymentUID, Generation: candidate.Generation, Revision: candidate.Revision,
+	}, nil
+}

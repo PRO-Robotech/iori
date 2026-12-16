@@ -140,3 +140,40 @@ func TestWorkloadFenceReadPinsOwnerAndChecksFreshEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkloadFenceRejectsIncompleteIdentity(t *testing.T) {
+	plan, _ := workloadPlanTestQuery(t)
+	scope, err := newWireFenceScope("test-installation", plan.Scope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	revision, unresolved := scope.SpecRevision, 0
+	data, err := json.Marshal(profileFenceData{
+		InstalledFence: fenceData{Generation: scope.AssignmentGeneration, Revision: &revision},
+		State:          "open", InventoryDigest: payloadTestPlan, UnresolvedCount: &unresolved,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, identity string }{
+		{"null", `null`},
+		{"empty", `{}`},
+		{"missing ServiceAccount UID", `{"clusterId":"cluster","namespaceUid":"ns","deploymentUid":"dep"}`},
+		{"invalid Deployment UID", `{"clusterId":"cluster","namespaceUid":"ns","deploymentUid":"/dep","serviceAccountUid":"sa"}`},
+		{"duplicate object UID", `{"clusterId":"cluster","namespaceUid":"ns","deploymentUid":"dep","serviceAccountUid":"dep"}`},
+		{"extra field", `{"clusterId":"cluster","namespaceUid":"ns","deploymentUid":"dep","serviceAccountUid":"sa","namespace":"account"}`},
+		{"repeated field", `{"clusterId":"cluster","namespaceUid":"ns","deploymentUid":"dep","serviceAccountUid":"sa","serviceAccountUid":"other"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := string(data[:len(data)-1]) + `,"workloadIdentity":` + tc.identity + "}"
+			result := wireResult{Result: statusevidence.Confirmed, Value: &wireValue{
+				SnapshotID: "native-fence", MeasuredAt: timestamp{now}, ReadAt: timestamp{now}, Data: json.RawMessage(wire),
+			}}
+			got, err := decodeOpenWorkloadFence(t.Context(), result, scope, now)
+			if got != (WorkloadFenceObservation{}) || !errors.Is(err, errOwnerUnavailable) {
+				t.Fatalf("invalid fence identity accepted: %+v, %v", got, err)
+			}
+		})
+	}
+}

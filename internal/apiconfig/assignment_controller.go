@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
@@ -64,7 +66,9 @@ type assignmentControllerProjectTemplate struct {
 }
 
 type assignmentControllerAccountTemplate struct {
-	Owners []assignmentControllerOwner `json:"owners"`
+	Owners               []assignmentControllerOwner               `json:"owners"`
+	InstallationProjects bool                                      `json:"installationProjects,omitempty"`
+	InstallationWorkload *assignmentControllerInstallationWorkload `json:"installationWorkload,omitempty"`
 }
 
 type assignmentControllerOrdinaryStatus struct {
@@ -109,11 +113,12 @@ type assignmentControllerRoutedStatus struct {
 }
 
 type assignmentControllerOwner struct {
-	Kind                string    `json:"kind"`
-	TargetID            string    `json:"targetId"`
-	WorkloadComponentID string    `json:"workloadComponentId,omitempty"`
-	JobComponentID      string    `json:"jobComponentId,omitempty"`
-	Control             ReadOwner `json:"control"`
+	Kind                string                      `json:"kind"`
+	TargetID            string                      `json:"targetId"`
+	WorkloadComponentID string                      `json:"workloadComponentId,omitempty"`
+	JobComponentID      string                      `json:"jobComponentId,omitempty"`
+	Control             ReadOwner                   `json:"control"`
+	EmbeddedWorkload    *assignmentEmbeddedWorkload `json:"embeddedWorkload,omitempty"`
 }
 
 type controllerEndpointPin struct {
@@ -123,44 +128,55 @@ type controllerEndpointPin struct {
 	ClientURI           string            `json:"clientUri"`
 	JobComponentID      string            `json:"jobComponentId,omitempty"`
 	WorkloadComponentID string            `json:"workloadComponentId,omitempty"`
+	EmbeddedBinding     string            `json:"embeddedBinding,omitempty"`
 }
 
 // AssignmentControllerPoll reports discovery through the optional observer and
 // returns an error when the installed runtime cannot continue.
 type AssignmentControllerPoll func(context.Context, func(assignmentcontroller.Event), func(error)) error
 
+// AssignmentControllerRuntime owns the polling clients and the optional native
+// admission listener. Drain the listener before closing the upstream clients.
+type AssignmentControllerRuntime struct {
+	Poll      AssignmentControllerPoll
+	Interval  time.Duration
+	Admission *http.Server
+	Close     func()
+}
+
 // OpenAssignmentController loads the operator's enrollment. Reconciliation
 // happens when the caller polls. Installation readiness verifies live
 // credential issuance independently of Iori. An enrolled Account starts the
 // same discovery loop even when it has no Projects with assignments yet.
-func OpenAssignmentController(ctx context.Context, path string, installationProbe bool) (AssignmentControllerPoll, time.Duration, func(), error) {
+func OpenAssignmentController(ctx context.Context, path string, installationProbe bool) (*AssignmentControllerRuntime, error) {
 	raw, err := readMaterial(path, 4<<20, false)
 	if err != nil {
-		return nil, 0, nil, errors.New("could not read trusted assignment controller configuration")
+		return nil, errors.New("could not read trusted assignment controller configuration")
 	}
+	defer clear(raw)
 	var cfg assignmentControllerConfig
 	if err := decodeStrictJSON(raw, &cfg, "assignment controller configuration"); err != nil {
-		return nil, 0, nil, err
+		return nil, err
 	}
 	budget := cfg.Timeout.Value()
 	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
-		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
+		return nil, errors.New("invalid assignment controller startup configuration")
 	}
 	if cfg.ColdStart {
 		return cfg.openColdStart(ctx, budget, installationProbe)
 	}
 	if !validMaterialPath(cfg.StateDirectory) {
-		return nil, 0, nil, errors.New("invalid assignment controller startup configuration")
+		return nil, errors.New("invalid assignment controller startup configuration")
 	}
 	if installationProbe && !cfg.Iori.hasNativeCredential() {
-		return nil, 0, nil, errors.New("controller installation readiness requires one native credential")
+		return nil, errors.New("controller installation readiness requires one native credential")
 	}
 	exact := len(cfg.Environments)
 	if template := cfg.AccountTemplate; template != nil {
 		if exact != 0 || len(cfg.ProjectTemplates) != 0 || len(template.Owners) == 0 ||
 			!cfg.Iori.hasNativeCredential() || cfg.Iori.BearerFile != "" {
-			return nil, 0, nil, errors.New("assignment controller Account template requires pinned owners and native enrollment without exact target enrollments")
+			return nil, errors.New("assignment controller Account template requires pinned owners and native enrollment without exact target enrollments")
 		}
 		cfg.Environments = []assignmentControllerEnvironment{{
 			Address: fenceproof.Address{AccountID: cfg.Iori.AccountID},
@@ -169,7 +185,7 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	}
 	for _, project := range cfg.ProjectTemplates {
 		if project.AccountID != cfg.Iori.AccountID {
-			return nil, 0, nil, errors.New("controller Project template must use the enrolled controller account")
+			return nil, errors.New("controller Project template must use the enrolled controller account")
 		}
 		cfg.Environments = append(cfg.Environments, assignmentControllerEnvironment{
 			Address: fenceproof.Address{AccountID: project.AccountID, ProjectID: project.ProjectID},
@@ -178,45 +194,77 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	}
 	verifier, err := cfg.Proofs.load()
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, err
 	}
 	trust, pin, err := loadControllerEndpoint(cfg.Iori.Connection, budget)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, err
 	}
-	enrollments, err := cfg.loadEnrollments(pin)
+	workload, err := cfg.loadInstallationWorkload(ctx, pin)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, err
+	}
+	var closeInstallationWorkload func()
+	started := false
+	if workload != nil {
+		closeInstallationWorkload = sync.OnceFunc(workload.embedded.close)
+		defer func() {
+			if !started {
+				closeInstallationWorkload()
+			}
+		}()
+		federation := *cfg.Iori.FederatedCredential
+		federation.Kubernetes.apiCredential = workload.federationCredential
+		cfg.Iori.FederatedCredential = &federation
 	}
 	credential, closeCredential, err := cfg.Iori.openCredential(cfg.InstallationID, pin.ClientURI)
 	if err != nil {
-		return nil, 0, nil, err
-	}
-	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
-	if err != nil {
-		closeCredential()
-		return nil, 0, nil, err
+		return nil, err
 	}
 	transport := controllerclient.Config{Origin: trust.Origin, PeerURI: trust.PeerURI,
 		RootCAs: trust.RootCAs, ClientCertificate: trust.ClientCertificate, Timeout: budget,
 		Credential: credential, ControllerID: cfg.Iori.ControllerID,
 		AccountID: cfg.Iori.AccountID, PrivateAudience: cfg.Iori.PrivateAudience}
+	var embedded []func()
+	closeEmbedded := func() {
+		for _, closeOwner := range embedded {
+			closeOwner()
+		}
+	}
+	enrollments, err := cfg.loadEnrollments(ctx, pin, transport, workload, func(closeOwner func()) { embedded = append(embedded, closeOwner) })
+	if err != nil {
+		closeEmbedded()
+		closeCredential()
+		return nil, err
+	}
+	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
+	if err != nil {
+		closeEmbedded()
+		closeCredential()
+		return nil, err
+	}
 	reader, err := controllerclient.OpenAccountReader(transport)
 	if err != nil {
 		_ = journal.Close()
+		closeEmbedded()
 		closeCredential()
-		return nil, 0, nil, err
+		return nil, err
 	}
 	reporter, err := controllerclient.OpenReporter(transport)
 	if err != nil {
 		_ = reader.Close()
 		_ = journal.Close()
+		closeEmbedded()
 		closeCredential()
-		return nil, 0, nil, err
+		return nil, err
 	}
 	closeAll := func() {
 		_ = reporter.Close()
 		_ = reader.Close()
+		closeEmbedded()
+		if closeInstallationWorkload != nil {
+			closeInstallationWorkload()
+		}
 		_ = journal.Close()
 		closeCredential()
 	}
@@ -233,21 +281,39 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 			enrollments[i].RecoverWorkloads = journal.RecoverOrdinaryWorkloads
 		}
 	}
+	var factories []assignmentcontroller.InstallationWorkloadFactory
+	if workload != nil {
+		factory, err := workload.factory(ctx, cfg, transport, journal, reader)
+		if err != nil {
+			closeAll()
+			return nil, err
+		}
+		factories = append(factories, factory)
+	}
 	var controller *assignmentcontroller.Controller
 	if cfg.AccountTemplate != nil {
-		controller, err = assignmentcontroller.NewForAccount(reader, reporter, journal, verifier, enrollments[0])
+		if cfg.AccountTemplate.InstallationProjects {
+			controller, err = assignmentcontroller.NewForInstallation(reader, reporter, journal, verifier, enrollments[0], factories...)
+		} else {
+			controller, err = assignmentcontroller.NewForAccount(reader, reporter, journal, verifier, enrollments[0])
+		}
 	} else {
 		controller, err = assignmentcontroller.New(reader, reporter, journal, verifier, enrollments[:exact], enrollments[exact:]...)
 	}
 	if err != nil {
 		closeAll()
-		return nil, 0, nil, err
+		return nil, err
 	}
 	if installationProbe {
 		if err := probeAssignmentControllerCredential(ctx, budget, credential); err != nil {
 			closeAll()
-			return nil, 0, nil, err
+			return nil, err
 		}
+	}
+	admission, err := workload.openNativeWorkloadAdmission(cfg, controller)
+	if err != nil {
+		closeAll()
+		return nil, err
 	}
 	poll := func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
 		if observe == nil {
@@ -257,29 +323,30 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 		}
 		return nil
 	}
-	return poll, cfg.PollInterval.Value(), closeAll, nil
+	started = true
+	return &AssignmentControllerRuntime{Poll: poll, Interval: cfg.PollInterval.Value(), Admission: admission, Close: closeAll}, nil
 }
 
-func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (AssignmentControllerPoll, time.Duration, func(), error) {
+func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (*AssignmentControllerRuntime, error) {
 	if len(cfg.Environments) != 0 || len(cfg.ProjectTemplates) != 0 || cfg.AccountTemplate != nil ||
 		len(cfg.Proofs.Keys) != 0 || cfg.Proofs.Audience != "" || cfg.StateDirectory != "" {
-		return nil, 0, nil, errors.New("assignment controller cold start requires empty target enrollments, no owner proofs and no effect journal")
+		return nil, errors.New("assignment controller cold start requires empty target enrollments, no owner proofs and no effect journal")
 	}
 	if !installationProbe || !cfg.Iori.hasNativeCredential() || cfg.Iori.BearerFile != "" {
-		return nil, 0, nil, errors.New("assignment controller cold start requires one native credential and installation readiness")
+		return nil, errors.New("assignment controller cold start requires one native credential and installation readiness")
 	}
 	// Cold start uses the client TLS pin only to bind the credential receipt.
 	_, pin, err := loadControllerEndpoint(cfg.Iori.Connection, budget)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, err
 	}
 	credential, closeCredential, err := cfg.Iori.openCredential(cfg.InstallationID, pin.ClientURI)
 	if err != nil {
-		return nil, 0, nil, err
+		return nil, err
 	}
 	if err := probeAssignmentControllerCredential(ctx, budget, credential); err != nil {
 		closeCredential()
-		return nil, 0, nil, err
+		return nil, err
 	}
 	poll := func(ctx context.Context, _ func(assignmentcontroller.Event), observe func(error)) error {
 		if err := probeAssignmentControllerCredential(ctx, budget, credential); err != nil {
@@ -290,7 +357,7 @@ func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget 
 		}
 		return nil
 	}
-	return poll, cfg.PollInterval.Value(), closeCredential, nil
+	return &AssignmentControllerRuntime{Poll: poll, Interval: cfg.PollInterval.Value(), Close: closeCredential}, nil
 }
 
 func probeAssignmentControllerCredential(ctx context.Context, budget time.Duration, credential func(context.Context) (string, error)) error {
@@ -302,7 +369,9 @@ func probeAssignmentControllerCredential(ctx context.Context, budget time.Durati
 	return nil
 }
 
-func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin) ([]assignmentcontroller.Enrollment, error) {
+func (cfg assignmentControllerConfig) loadEnrollments(ctx context.Context, iori controllerEndpointPin, transport controllerclient.Config,
+	workload *loadedAssignmentInstallationWorkload, addCleanup func(func()),
+) ([]assignmentcontroller.Enrollment, error) {
 	covered := make(map[store.FenceTarget]bool)
 	for _, key := range cfg.Proofs.Keys {
 		for _, scope := range key.Scopes {
@@ -321,6 +390,35 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 			target := store.FenceTarget{Kind: owner.Kind, TargetID: owner.TargetID}
 			if !covered[target] {
 				return nil, errors.New("enrolled target requires a pinned owner proof key")
+			}
+			if workload != nil {
+				scope := ownercontrol.Scope{InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
+					Address: env.Address, Target: target}
+				enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope,
+					OrdinaryWorkloadComponentID: owner.WorkloadComponentID})
+				pins = append(pins, workload.embedded.pin)
+				continue
+			}
+			if owner.EmbeddedWorkload != nil {
+				installed, err := cfg.loadEmbeddedWorkload(ctx, owner, origins, identities, nil)
+				if err != nil {
+					return nil, err
+				}
+				local, err := cfg.embeddedWorkloadOwner(env, owner, transport, installed, nil, nil)
+				if err != nil {
+					installed.close()
+					return nil, err
+				}
+				addCleanup(func() {
+					local.Close()
+					installed.close()
+				})
+				scope := ownercontrol.Scope{InstallationID: cfg.InstallationID, ControllerID: cfg.Iori.ControllerID,
+					Address: env.Address, Target: target}
+				enrollment.Owners = append(enrollment.Owners, assignmentcontroller.Owner{Scope: scope, Transport: local,
+					OrdinaryWorkloadComponentID: owner.WorkloadComponentID})
+				pins = append(pins, installed.pin)
+				continue
 			}
 			trust, pin, err := loadControllerEndpoint(owner.Control, cfg.Timeout.Value())
 			if err != nil {
@@ -357,10 +455,11 @@ func (cfg assignmentControllerConfig) loadEnrollments(iori controllerEndpointPin
 		}
 		enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256(binding))
 		if slot := env.InitialWorkloadSlot; slot != nil {
-			enrollment.InitialWorkloadSlot, err = slot.load(env.Address, cfg.Iori.FederatedCredential, cfg.Timeout.Value())
+			enrollment.InitialWorkloadSlot, err = slot.load(env.Address, cfg.Iori.FederatedCredential, cfg.Timeout.Value(), nil)
 			if err != nil {
 				return nil, err
 			}
+			enrollment.InitialWorkloadSlot.PublishBinding = len(env.Owners) == 1 && env.Owners[0].EmbeddedWorkload != nil
 		}
 		enrollment.OrdinaryStatus, err = cfg.loadOrdinaryStatus(env, origins, identities)
 		if err != nil {

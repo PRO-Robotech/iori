@@ -68,35 +68,47 @@ type Config struct {
 type Renderer struct{ config Config }
 
 func New(cfg Config) (*Renderer, error) {
+	if !identifier.MatchString(cfg.Object.UID) || cfg.ImageSource == nil {
+		return nil, denied("invalid installed Deployment slot or runtime")
+	}
+	if err := ValidateSlot(cfg); err != nil {
+		return nil, err
+	}
+	if cfg.ManagedRoute != nil {
+		route := *cfg.ManagedRoute
+		cfg.ManagedRoute = &route
+	}
+	cfg.Labels = maps.Clone(cfg.Labels)
+	return &Renderer{config: cfg}, nil
+}
+
+// ValidateSlot checks the exact installation and rendering inputs that are
+// available before the Deployment is created. New also requires its UID.
+func ValidateSlot(cfg Config) error {
 	address := cfg.Key.Address
 	if !identifier.MatchString(cfg.Key.InstallationID) || !identifier.MatchString(cfg.Key.OwnerID) ||
 		!identifier.MatchString(cfg.Key.TargetID) || !identifier.MatchString(address.ProjectID) ||
 		!identifier.MatchString(address.EnvironmentID) || !dnsLabel.MatchString(address.AccountID) ||
 		!dnsLabel.MatchString(address.ApplicationID) || cfg.Object.Namespace != address.AccountID ||
-		!identifier.MatchString(cfg.Object.UID) || !identifier.MatchString(cfg.Object.ClusterID) ||
+		!identifier.MatchString(cfg.Object.ClusterID) ||
 		!identifier.MatchString(cfg.Object.NamespaceUID) || !dnsSubdomain(cfg.Object.Name) ||
 		!dnsLabel.MatchString(cfg.ComponentID) || !identifier.MatchString(cfg.ServiceAccountUID) ||
 		cfg.RunAsUser < 1 || cfg.RunAsUser > 1<<31-1 || cfg.RunAsGroup < 1 || cfg.RunAsGroup > 1<<31-1 ||
-		cfg.ImageSource == nil || (cfg.RuntimeClassName != "" && !dnsSubdomain(cfg.RuntimeClassName)) || !validLabels(cfg.Labels) {
-		return nil, denied("invalid installed Deployment slot or runtime")
+		(cfg.RuntimeClassName != "" && !dnsSubdomain(cfg.RuntimeClassName)) || !validLabels(cfg.Labels) {
+		return denied("invalid installed Deployment slot or runtime")
 	}
 	if !validImageReference(cfg.CarrierImage) || (cfg.VaultAgentImage == "") != (cfg.VaultAddress == "") ||
 		(cfg.VaultAgentImage != "" && (!validImageReference(cfg.VaultAgentImage) || !validVaultOrigin(cfg.VaultAddress))) {
-		return nil, denied("invalid installed launcher image, Vault Agent image or Vault address")
+		return denied("invalid installed launcher image, Vault Agent image or Vault address")
 	}
 	if (cfg.VaultTLSSecret == "") != (cfg.VaultTLSCAFile == "") ||
 		(cfg.VaultTLSSecret != "" && (cfg.VaultAgentImage == "" || !dnsSubdomain(cfg.VaultTLSSecret) || !identifier.MatchString(cfg.VaultTLSCAFile))) {
-		return nil, denied("invalid installed Vault Agent TLS materials")
+		return denied("invalid installed Vault Agent TLS materials")
 	}
-	if cfg.ManagedRoute != nil {
-		route := *cfg.ManagedRoute
-		if !route.Valid() || route.InstallationID != cfg.Key.InstallationID || route.Address != address {
-			return nil, denied("invalid installed managed route scope")
-		}
-		cfg.ManagedRoute = &route
+	if route := cfg.ManagedRoute; route != nil && (!route.Valid() || route.InstallationID != cfg.Key.InstallationID || route.Address != address) {
+		return denied("invalid installed managed route scope")
 	}
-	cfg.Labels = maps.Clone(cfg.Labels)
-	return &Renderer{config: cfg}, nil
+	return nil
 }
 
 // Render selects the installed component from the authoritative GetTarget
@@ -115,30 +127,56 @@ func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *io
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, err
 	}
-	if component.Kind != "web" && component.Kind != "worker" {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("a Deployment slot requires a web or worker component")
-	}
-	if route := r.config.ManagedRoute; route != nil {
-		if ref := component.GetRoute(); component.GetKind() != "web" || ref.GetId() != route.RouteID || ref.GetVersion() != route.RouteVersion {
-			return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("the live web route does not match the installed managed route")
-		}
-	} else if component.Route != nil {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("a managed route requires the two-slot traffic rollout profile")
-	}
-	if !validImageReference(component.Image) {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("the declared image is not a fully qualified Kubernetes image reference")
-	}
-	entries, err := renderBindings(component.Bindings, plan)
+	launch, err := r.resolveLaunch(ctx, component, plan)
 	if err != nil {
 		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, err
 	}
+	if launch.digest != plan.LaunchPlanDigest {
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("derived launch plan does not match the approved digest")
+	}
+	body, err := json.Marshal(r.podTemplateConfig().template(component, plan, launch.image, launch.entries, launch.argv))
+	if err != nil {
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("cannot encode the approved Pod template")
+	}
+	change, _, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Replicas: component.GetReplicas(), Template: body})
+	if err != nil {
+		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved Pod template exceeds the supported format")
+	}
+	return change, launch.image, nil
+}
+
+type resolvedLaunch struct {
+	image   registry.LaunchImage
+	entries []effectreadback.WorkloadRenderBinding
+	argv    []string
+	digest  string
+}
+
+func (r *Renderer) resolveLaunch(ctx context.Context, component *ioriv1.ComponentSpec, plan *effectreadback.WorkloadPlan) (resolvedLaunch, error) {
+	if component.Kind != "web" && component.Kind != "worker" {
+		return resolvedLaunch{}, denied("a Deployment slot requires a web or worker component")
+	}
+	if route := r.config.ManagedRoute; route != nil {
+		if ref := component.GetRoute(); component.GetKind() != "web" || ref.GetId() != route.RouteID || ref.GetVersion() != route.RouteVersion {
+			return resolvedLaunch{}, denied("the live web route does not match the installed managed route")
+		}
+	} else if component.Route != nil {
+		return resolvedLaunch{}, denied("a managed route requires the two-slot traffic rollout profile")
+	}
+	if !validImageReference(component.Image) {
+		return resolvedLaunch{}, denied("the declared image is not a fully qualified Kubernetes image reference")
+	}
+	entries, err := renderBindings(component.Bindings, plan)
+	if err != nil {
+		return resolvedLaunch{}, err
+	}
 	image, err := r.config.ImageSource.ReadLaunchImage(ctx, component.Image, platform)
 	if err != nil || ctx.Err() != nil || image.Reference != component.Image || image.Platform != platform {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("verified OCI launch metadata is unavailable")
+		return resolvedLaunch{}, unavailable("verified OCI launch metadata is unavailable")
 	}
 	argv, err := registry.ResolveOCIArgv(image.Config, image.ConfigDigest, component.Command, component.Args)
 	if err != nil {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved OCI image cannot resolve a valid launcher argv")
+		return resolvedLaunch{}, unavailable("the approved OCI image cannot resolve a valid launcher argv")
 	}
 	var launchDigest string
 	switch direct := plan.DirectDelivery; {
@@ -149,21 +187,28 @@ func (r *Renderer) render(ctx context.Context, key workloadfence.Key, target *io
 	default:
 		launchDigest, err = FederatedLaunchPlanDigest(image, r.config.CarrierImage, entries, argv, *direct, plan.VaultAudience)
 	}
-	if err != nil || launchDigest != plan.LaunchPlanDigest {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, denied("derived launch plan does not match the approved digest")
-	}
-	body, err := json.Marshal(r.podTemplateConfig().template(component, plan, image, entries, argv))
 	if err != nil {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("cannot encode the approved Pod template")
+		return resolvedLaunch{}, denied("derived launch plan does not match the approved digest")
 	}
-	change, _, err := workloadfence.NormalizeChange(workloadfence.WorkloadChange{Replicas: component.GetReplicas(), Template: body})
-	if err != nil {
-		return workloadfence.WorkloadChange{}, registry.LaunchImage{}, unavailable("the approved Pod template exceeds the supported format")
-	}
-	return change, image, nil
+	return resolvedLaunch{image: image, entries: entries, argv: argv, digest: launchDigest}, nil
 }
 
 func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) (*ioriv1.ComponentSpec, error) {
+	scope, err := r.activeScope(target)
+	if err != nil {
+		return nil, err
+	}
+	expectedTarget := store.FenceTarget{Kind: "workloads", TargetID: r.config.Key.TargetID}
+	if plan == nil || plan.Scope != scope || plan.Target != expectedTarget || plan.ComponentID != r.config.ComponentID ||
+		plan.ClusterID != r.config.Object.ClusterID || plan.NamespaceUID != r.config.Object.NamespaceUID ||
+		plan.ServiceAccountUID != r.config.ServiceAccountUID || !profileID.MatchString(plan.ProfileID) ||
+		!validAudience(plan.VaultAudience) || !sha256Value.MatchString(plan.ProfileDigest) || !r.validDeliveryProfile(plan) {
+		return nil, denied("approved plan does not match the slot, ServiceAccount or Vault profile")
+	}
+	return r.declaredComponent(target.GetCurrent())
+}
+
+func (r *Renderer) activeScope(target *ioriv1.ControllerTarget) (statusevidence.Scope, error) {
 	address := r.config.Key.Address
 	summary, snapshot := target.GetTarget(), target.GetCurrent()
 	got := summary.GetAddress()
@@ -171,7 +216,7 @@ func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadba
 		snapshot.GetRevision() < 1 || summary.GetRevision() != snapshot.GetRevision() ||
 		got.GetAccountId() != address.AccountID || got.GetProjectId() != address.ProjectID ||
 		got.GetApplicationId() != address.ApplicationID || got.GetEnvironmentId() != address.EnvironmentID {
-		return nil, denied("GetTarget does not identify the active revision of this Deployment slot")
+		return statusevidence.Scope{}, denied("GetTarget does not identify the active revision of this Deployment slot")
 	}
 	targets := make([]store.FenceTarget, 0, len(target.GetProtectedTargets()))
 	for _, item := range target.GetProtectedTargets() {
@@ -180,25 +225,23 @@ func (r *Renderer) component(target *ioriv1.ControllerTarget, plan *effectreadba
 	targets, digest, ok := store.CanonicalFenceTargets(targets)
 	expectedTarget := store.FenceTarget{Kind: "workloads", TargetID: r.config.Key.TargetID}
 	if !ok || digest != target.GetProtectedTargetsDigest() || !slices.Contains(targets, expectedTarget) {
-		return nil, denied("the protected inventory does not contain this Deployment slot")
+		return statusevidence.Scope{}, denied("the protected inventory does not contain this Deployment slot")
 	}
 	if route := r.config.ManagedRoute; route != nil {
 		if !slices.Contains(targets, store.FenceTarget{Kind: "routes", TargetID: route.TargetID}) {
-			return nil, denied("the protected inventory does not contain the installed managed route")
+			return statusevidence.Scope{}, denied("the protected inventory does not contain the installed managed route")
 		}
 		for _, retired := range target.GetRouteRetirements() {
 			if ref := retired.GetRef(); ref.GetId() == route.RouteID && ref.GetVersion() == route.RouteVersion {
-				return nil, denied("the installed managed route has an open retirement")
+				return statusevidence.Scope{}, denied("the installed managed route has an open retirement")
 			}
 		}
 	}
-	scope := statusevidence.Scope{Address: address, AssignmentGeneration: summary.GetGeneration(), SpecRevision: snapshot.GetRevision(), ProtectedTargetsDigest: digest}
-	if plan == nil || plan.Scope != scope || plan.Target != expectedTarget || plan.ComponentID != r.config.ComponentID ||
-		plan.ClusterID != r.config.Object.ClusterID || plan.NamespaceUID != r.config.Object.NamespaceUID ||
-		plan.ServiceAccountUID != r.config.ServiceAccountUID || !profileID.MatchString(plan.ProfileID) ||
-		!validAudience(plan.VaultAudience) || !sha256Value.MatchString(plan.ProfileDigest) || !r.validDeliveryProfile(plan) {
-		return nil, denied("approved plan does not match the slot, ServiceAccount or Vault profile")
-	}
+	return statusevidence.Scope{Address: address, AssignmentGeneration: summary.GetGeneration(),
+		SpecRevision: snapshot.GetRevision(), ProtectedTargetsDigest: digest}, nil
+}
+
+func (r *Renderer) declaredComponent(snapshot *ioriv1.SpecSnapshot) (*ioriv1.ComponentSpec, error) {
 	normalized, err := spec.NormalizeV1(snapshot.GetSpec(), snapshot.GetNormalizationVersion())
 	if err != nil || normalized.Digest != snapshot.GetSpecDigest() {
 		return nil, denied("GetTarget declaration does not match its saved specification digest")

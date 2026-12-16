@@ -24,6 +24,12 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+type installationPlanFunc func(context.Context, service.AssignmentPlanQuery) (service.AssignmentPlan, error)
+
+func (f installationPlanFunc) PlanAssignment(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
+	return f(ctx, query)
+}
+
 func TestD6InstallationControllerProjects(t *testing.T) {
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -56,7 +62,13 @@ func TestD6InstallationControllerProjects(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	authorities.planner = planner
+	authorities.planner = installationPlanFunc(func(ctx context.Context, query service.AssignmentPlanQuery) (service.AssignmentPlan, error) {
+		if query.Address.EnvironmentID == secondEnvironment {
+			return service.AssignmentPlan{Address: query.Address, ControllerSubjectID: query.ControllerSubjectID,
+				Generation: query.Generation, Revision: query.Revision, Targets: targets}, nil
+		}
+		return planner.PlanAssignment(ctx, query)
+	})
 	authorities.controllerPermission = func(ctx context.Context, actor access.Actor, controller, project, environment string) (bool, error) {
 		if actor.SubjectID != "user:dl01" || actor.AccountID != "" || actor.ClientID != "dl01" ||
 			controller != controllerA || project != fixtureProject || environment != fixtureEnvironment {
@@ -195,4 +207,36 @@ func TestD6InstallationControllerProjects(t *testing.T) {
 	// Its Account index contains the foreign assignment in this Project.
 	authorities.installationHomeAccount.Store(nil)
 	requireProjects()
+
+	// The fixed planner supplies an ordinary legacy assignment in the same
+	// Project. The installation profile must see only its flagged assignment.
+	authorities.installationHomeAccount.Store(&home)
+	authorities.installationProjects.Store(true)
+	const legacyBody = `{"controllerSubjectId":"controller-a","expectedGeneration":"0"}`
+	callHTTP(ctx, public.Client(), public.URL, http.MethodPost, secondPath+":assignController", legacyBody,
+		"installation-neighbor-legacy-assignment", fixtureToken).decode(t, new(operation.Operation))
+	legacy := &ioriv1.GetTargetRequest{EnvironmentId: secondEnvironment}
+	page, err = controller.ListTargets(machine, project)
+	if err != nil || len(page.GetTargets()) != 1 || page.GetTargets()[0].GetAddress().GetEnvironmentId() != fixtureEnvironment {
+		t.Fatalf("installation profile exposed an ordinary legacy target: %v, %v", page, err)
+	}
+	if _, err := controller.GetTarget(machine, legacy); status.Code(err) != codes.NotFound {
+		t.Fatalf("installation GetTarget exposed an ordinary legacy target: %v", err)
+	}
+	legacyBarrier := &ioriv1.ReportAssignmentBarrierRequest{EnvironmentId: secondEnvironment}
+	if _, err := controller.ReportAssignmentBarrier(machine, legacyBarrier); status.Code(err) != codes.NotFound {
+		t.Fatalf("installation report reached an ordinary legacy target: %v", err)
+	}
+
+	authorities.installationProjects.Store(false)
+	page, err = controller.ListTargets(machine, project)
+	if err != nil || len(page.GetTargets()) != 1 || page.GetTargets()[0].GetAddress().GetEnvironmentId() != secondEnvironment {
+		t.Fatalf("ordinary profile lost its exact legacy target: %v, %v", page, err)
+	}
+	if target, err := controller.GetTarget(machine, legacy); err != nil || target.GetPlanState() != "usable" {
+		t.Fatalf("ordinary profile could not read its exact legacy target: %v, %v", target, err)
+	}
+	if _, err := controller.ReportAssignmentBarrier(machine, legacyBarrier); status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("ordinary profile did not reach legacy barrier validation: %v", err)
+	}
 }

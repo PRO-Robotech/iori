@@ -30,19 +30,33 @@
   {{- fail "api.cliLogin requires primary and Vault JSON profiles with protected OAuth and Helm-owned client projections" -}}
 {{- end -}}
 {{- range $key := keys $option -}}
-  {{- if not (has $key (list "enabled" "primary" "vault" "postgres")) -}}
+  {{- if not (has $key (list "enabled" "primary" "vault" "registration" "postgres")) -}}
     {{- fail "api.cliLogin has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
 {{- if hasKey $cfg "postgres" -}}
   {{- fail "omit cliLogin.postgres from config.json because Helm provisions a dedicated session key" -}}
 {{- end -}}
-{{- $profiles := dict "postgres" ($postgres.enabled | default false) -}}
+{{- $modes := list "primary" "vault" -}}
+{{- if ne (hasKey $cfg "registration") (hasKey $option "registration") -}}
+  {{- fail "registration CLI login requires both a config.json profile and Helm enrollment values" -}}
+{{- end -}}
+{{- if hasKey $cfg "registration" -}}
+  {{- $modes = append $modes "registration" -}}
+{{- end -}}
+{{- $profiles := dict "postgres" ($postgres.enabled | default false) "modes" $modes -}}
 {{- $resources := concat (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret
                              "iori-vault-route-connection") $api.controllerEnrollmentSecrets -}}
-{{- range $mode := list "primary" "vault" -}}
+{{- $owned := list "iori-api-oauth-enrollment" -}}
+{{- $origins := list -}}
+{{- $audiences := list -}}
+{{- $clients := list -}}
+{{- range $mode := $modes -}}
   {{- $values := get $option $mode -}}
   {{- $profile := get $cfg $mode -}}
+  {{- if not (kindIs "map" $profile) -}}
+    {{- fail (printf "cliLogin.%s must be a configuration map" $mode) -}}
+  {{- end -}}
   {{- $kaname := $profile.kaname -}}
   {{- $name := printf "iori-api-oauth-%s" $mode -}}
   {{- $installSecret := printf "%s-install" $name -}}
@@ -56,13 +70,24 @@
     {{- fail (printf "api.cliLogin.%s.enrollment.image must pin the iori-adapter image by digest" $mode) -}}
   {{- end -}}
   {{- $resources = concat $resources (list $values.secretName $installSecret) -}}
-  {{- $_ := include "iori.portalEdgeOrigin" (dict "origin" $profile.origin "field" (printf "cliLogin.%s.origin" $mode)) -}}
+  {{- $owned = concat $owned (list $values.secretName $installSecret) -}}
+  {{- $_ := include "iori.publicGatewayHostname" (dict "origin" $profile.origin "field" (printf "cliLogin.%s.origin" $mode)) -}}
   {{- $audience := dig "publicKaname" "audience" "" $runtime -}}
   {{- if eq $mode "vault" -}}{{- $audience = $protected.kaname.audience -}}{{- end -}}
+  {{- if eq $mode "registration" -}}{{- $audience = $runtime.kanameIssuer -}}{{- end -}}
   {{- if not (and (kindIs "map" $kaname) (eq $kaname.issuer $runtime.kanameIssuer) (eq $kaname.origin $runtime.kanameIssuer)
                   (kindIs "string" $audience) $audience (eq $kaname.audience $audience) (kindIs "slice" $profile.allowedAcrs) $profile.allowedAcrs) -}}
     {{- fail (printf "cliLogin.%s must use its installed Kaname issuer, admission audience and allowed ACRs" $mode) -}}
   {{- end -}}
+  {{- if and (eq $mode "registration") (or (not (has "2" $profile.allowedAcrs)) (without $profile.allowedAcrs "2" "3")) -}}
+    {{- fail "cliLogin.registration requires ACR 2 or higher" -}}
+  {{- end -}}
+  {{- if or (has $profile.origin $origins) (has $audience $audiences) (has $values.enrollment.clientName $clients) -}}
+    {{- fail "api.cliLogin requires different origins, audiences and Kaname client names" -}}
+  {{- end -}}
+  {{- $origins = append $origins $profile.origin -}}
+  {{- $audiences = append $audiences $audience -}}
+  {{- $clients = append $clients $values.enrollment.clientName -}}
   {{- range $field := list "clientId" "clientIdFile" "clientSecretFile" "enrollmentReceipt" -}}
     {{- if hasKey $kaname $field -}}
       {{- fail (printf "omit cliLogin.%s.kaname.%s because Helm projects the native enrollment" $mode $field) -}}
@@ -70,16 +95,11 @@
   {{- end -}}
   {{- $mount := printf "/var/run/iori/api-oauth-%s" $mode -}}
   {{- $_ := set $profiles $mode (dict "name" $name "origin" $profile.origin "secretName" $values.secretName "installSecret" $installSecret
-       "enrollment" $values.enrollment "kaname" $kaname "loginOnly" (eq $mode "vault") "mount" $mount "receiptMount" (printf "%s-receipt" $mount)) -}}
-{{- end -}}
-{{- if or (eq $profiles.primary.origin $profiles.vault.origin) (eq $profiles.primary.kaname.audience $profiles.vault.kaname.audience)
-          (eq $profiles.primary.enrollment.clientName $profiles.vault.enrollment.clientName) -}}
-  {{- fail "api.cliLogin requires different origins, audiences and Kaname client names" -}}
+       "enrollment" $values.enrollment "kaname" $kaname "loginOnly" (ne $mode "primary") "mount" $mount "receiptMount" (printf "%s-receipt" $mount)) -}}
 {{- end -}}
 {{- range .Values.components -}}
   {{- if and (has .kind (list "Secret" "ServiceAccount" "Role" "RoleBinding"))
-             (has .metadata.name (list "iori-api-oauth-enrollment" $profiles.primary.secretName $profiles.vault.secretName
-                                       $profiles.primary.installSecret $profiles.vault.installSecret)) -}}
+             (has .metadata.name $owned) -}}
     {{- fail "native API OAuth enrollment and prepackaged enrollment resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
@@ -90,7 +110,10 @@
 {{- define "iori.apiCLILoginResources" -}}
 {{- $namespace := .root.Release.Namespace -}}
 {{- $profiles := .profiles -}}
-{{- range $profile := list $profiles.primary $profiles.vault -}}
+{{- $names := list -}}
+{{- range $mode := $profiles.modes -}}
+{{- $profile := get $profiles $mode -}}
+{{- $names = append $names $profile.secretName -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
 kind: Secret
@@ -136,7 +159,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: [secrets]
-    resourceNames: [{{ $profiles.primary.secretName | quote }}, {{ $profiles.vault.secretName | quote }}]
+    resourceNames: {{ $names | toJson }}
     verbs: [get, update]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

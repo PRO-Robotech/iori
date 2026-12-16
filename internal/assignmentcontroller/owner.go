@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const ownerTimeLayout = "2006-01-02T15:04:05.000000000Z"
@@ -39,6 +40,9 @@ type Owner struct {
 	Transport OwnerTransport
 	// OrdinaryWorkloadComponentID enables ordinary effects and recovery for this installed component.
 	OrdinaryWorkloadComponentID string
+	// PrepareOrdinaryWorkloadPlan provides the installed owner an explicit
+	// approval step before the first preview for an accepted workload pair.
+	PrepareOrdinaryWorkloadPlan func(context.Context, *ioriv1.ControllerTarget) error
 	// JobComponentID enables start and settlement for this exact installed Job component.
 	JobComponentID string
 }

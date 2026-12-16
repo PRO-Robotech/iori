@@ -173,6 +173,83 @@ func TestRegistrationOwnerReplyFailsClosed(t *testing.T) {
 	}
 }
 
+func TestRegistrationPreservesExactKanameVersion(t *testing.T) {
+	query := registrationQuery()
+	version, err := time.Parse(time.RFC3339, query.SourceVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version = version.Add(123456 * time.Microsecond)
+	query.SourceVersion = version.Format(time.RFC3339Nano)
+	for _, tc := range []struct {
+		name   string
+		offset time.Duration
+	}{
+		{"exact", 0},
+		{"next microsecond", time.Microsecond},
+		{"sub-microsecond", time.Nanosecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := newTestAuthority(t, "", nil, func(ctx context.Context, request, reply *dynamicpb.Message) error {
+				assertCaller(t, ctx, fixtureRegistrationURI)
+				if sent := readTestTime(request, "source_version"); !sent.Equal(version) {
+					t.Errorf("source version on the wire = %s, want %s", sent, version)
+				}
+				makeSnapshot(reply, query, time.Now().UTC())
+				writeTime(snapshotOf(reply), "source_version", timestamppb.New(version.Add(tc.offset)))
+				return nil
+			}, nil)
+			result, err := client.CheckRegistration(t.Context(), query)
+			if tc.offset == 0 {
+				if err != nil || result.Outcome != kanameregistry.Confirmed || result.Snapshot == nil ||
+					result.Snapshot.SourceVersion != query.SourceVersion {
+					t.Fatalf("exact registration version = %+v, %v", result, err)
+				}
+			} else if result != (kanameregistry.Result{}) || !errors.Is(err, kanameregistry.ErrUnavailable) {
+				t.Fatalf("different registration version accepted: %+v, %v", result, err)
+			}
+		})
+	}
+}
+
+func TestNativeRegistrationRequiresCreatorWitness(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		creator   string
+		witness   bool
+		confirmed bool
+	}{
+		{name: "requested and present", creator: "user:usr-example", witness: true, confirmed: true},
+		{name: "old successful reply", creator: "user:usr-example"},
+		{name: "unsolicited creator witness", witness: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			query := registrationQuery()
+			query.ExpectedNativeCreator = test.creator
+			client := newTestAuthority(t, "", nil, func(_ context.Context, request, reply *dynamicpb.Message) error {
+				got := request.Get(wireField(request, "expected_native_creator_subject_id")).String()
+				if got != test.creator {
+					t.Errorf("expected creator = %q, want %q", got, test.creator)
+				}
+				makeSnapshot(reply, query, time.Now().UTC())
+				if test.witness {
+					snapshot := snapshotOf(reply)
+					snapshot.Set(wireField(snapshot, "native_creator_matched"), protoreflect.ValueOfBool(true))
+				}
+				return nil
+			}, nil)
+			got, err := client.CheckRegistration(t.Context(), query)
+			if test.confirmed {
+				if err != nil || got.Outcome != kanameregistry.Confirmed || got.Snapshot == nil || !got.Snapshot.NativeCreatorMatched {
+					t.Fatalf("native creator was not confirmed: %+v, %v", got, err)
+				}
+			} else if !errors.Is(err, kanameregistry.ErrUnavailable) || got.Snapshot != nil {
+				t.Fatalf("unproven native creator accepted: %+v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestVaultExchangeOwnerReplyFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

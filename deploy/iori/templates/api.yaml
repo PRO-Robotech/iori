@@ -7,7 +7,8 @@
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $oauthInit := dict }}
 {{- if $cliLogin }}
-  {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+  {{- range $mode := $cliLogin.modes }}
+    {{- $profile := get $cliLogin $mode }}
     {{- $enrollment := include "iori.portalEnrollment" (dict "root" $ "profile" $profile "secretName" $profile.secretName
           "requireInstalled" true "receiptMount" $profile.receiptMount "projectedID" (printf "%s/client-id" $profile.mount)) | fromJson }}
     {{- $_ := set $oauthInit $profile.name $enrollment }}
@@ -93,9 +94,12 @@
       {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" .) | fromJson }}
       {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" $labels)) }}
     {{- end }}
+    {{- if $.Values.proxy.workloadGuard.enabled }}
+      {{- $sources = append $sources (dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" $ | fromJson))) }}
+    {{- end }}
   {{- end }}
   {{- if and (eq .name "maintenance") $.Values.admin.enabled }}
-    {{- $sources = list (dict "podSelector" (dict "matchLabels" (include "iori.adminLabels" $ | fromJson))) }}
+    {{- $sources = list (include "iori.internalGatewayProxyPeer" $ | fromJson) }}
   {{- end }}
   {{- if $sources }}
     {{- $ingress = append $ingress (dict "ports" (list (dict "port" .port "protocol" "TCP")) "from" $sources) }}
@@ -195,7 +199,8 @@ spec:
               mountPath: /var/run/iori/migrate
               readOnly: true
         {{- if $cliLogin }}
-        {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+        {{- range $mode := $cliLogin.modes }}
+        {{- $profile := get $cliLogin $mode }}
         {{- $init := get $oauthInit $profile.name }}
         - name: enroll-{{ $profile.name }}
           image: {{ $profile.enrollment.image | quote }}
@@ -224,7 +229,8 @@ spec:
               mountPath: /var/run/iori/api
               readOnly: true
             {{- if $cliLogin }}
-            {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+            {{- range $mode := $cliLogin.modes }}
+            {{- $profile := get $cliLogin $mode }}
             - {name: {{ $profile.name }}, mountPath: {{ $profile.mount | quote }}, readOnly: true}
             - {name: {{ $profile.name }}-receipt, mountPath: {{ $profile.receiptMount | quote }}, readOnly: true}
             {{- end }}
@@ -271,7 +277,8 @@ spec:
                   name: kube-root-ca.crt
                   items: [{key: ca.crt, path: ca.crt}]
               - serviceAccountToken: {path: token, expirationSeconds: 600}
-        {{- range $profile := list $cliLogin.primary $cliLogin.vault }}
+        {{- range $mode := $cliLogin.modes }}
+        {{- $profile := get $cliLogin $mode }}
         - name: {{ $profile.name }}-install
           secret:
             secretName: {{ $profile.installSecret | quote }}

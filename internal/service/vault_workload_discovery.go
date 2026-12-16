@@ -1,0 +1,166 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package service
+
+import (
+	"context"
+	"slices"
+
+	"github.com/PRO-Robotech/corelib/ids"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/store"
+)
+
+// VaultWorkloadInstallation is supplied by the installed private runtime
+// profile. The controller subject is the canonical Kaname service account ID.
+type VaultWorkloadInstallation struct {
+	ControllerHomeAccountID string
+	ControllerSubjectID     string
+	TargetID                string
+}
+
+type VaultWorkloadCandidate struct {
+	Address              store.Address
+	Generation, Revision int64
+	TargetsDigest        string
+}
+
+// VaultWorkloadCandidatePage describes a scan of at most one assigned Project.
+// NextProjectID is an exclusive scan position and can accompany an empty page.
+// Candidate pages do not prove that any previously projected workload is absent.
+type VaultWorkloadCandidatePage struct {
+	Candidates    []VaultWorkloadCandidate
+	NextProjectID string
+}
+
+func (pin VaultWorkloadInstallation) valid() bool {
+	return ids.IsValid(pin.ControllerHomeAccountID, "acc") && ids.IsValid(pin.ControllerSubjectID, "sva") && jwsv1.ValidID(pin.TargetID)
+}
+
+func (pin VaultWorkloadInstallation) selects(state store.AssignmentState) (bool, error) {
+	record := state.Latest
+	if record == nil {
+		return false, nil
+	}
+	targets, digest, ok := store.CanonicalFenceTargets(record.Targets)
+	if !ok || record.Generation < 1 || !ids.IsValid(record.ControllerSubjectID, "sva") ||
+		(record.ControllerHomeAccountID != "" && !ids.IsValid(record.ControllerHomeAccountID, "acc")) ||
+		digest != record.TargetsDigest || !slices.Equal(targets, record.Targets) {
+		return false, apierror.Dependency()
+	}
+	home := pin.ControllerHomeAccountID
+	if state.Address.AccountID == home {
+		home = ""
+	}
+	target := store.FenceTarget{Kind: "workloads", TargetID: pin.TargetID}
+	return record.ControllerSubjectID == pin.ControllerSubjectID && record.ControllerHomeAccountID == home && slices.Contains(targets, target), nil
+}
+
+func validInstallationWorkloadProject(address store.Address) bool {
+	return ids.IsValid(address.AccountID, "acc") && ids.IsValid(address.ProjectID, "prj")
+}
+
+// ListVaultWorkloadCandidates discovers current registered workload candidates
+// for the pinned controller. Exact target admission must reread the candidate
+// before using its declaration or applying an effect.
+func (s *Service) ListVaultWorkloadCandidates(ctx context.Context, pin VaultWorkloadInstallation, afterProjectID string,
+) (VaultWorkloadCandidatePage, error) {
+	if !s.AssignmentsEnabled() || !pin.valid() || (afterProjectID != "" && !ids.IsValid(afterProjectID, "prj")) {
+		return VaultWorkloadCandidatePage{}, apierror.NotFound()
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return VaultWorkloadCandidatePage{}, apierror.Dependency()
+	}
+	projects, err := s.vaultWorkloadProjects(ctx, pin, afterProjectID)
+	if err != nil || len(projects) == 0 {
+		return VaultWorkloadCandidatePage{}, err
+	}
+	project := projects[0]
+	first, err := s.listControllerCandidates(ctx, project, pin.ControllerSubjectID)
+	if err != nil {
+		return VaultWorkloadCandidatePage{}, err
+	}
+	candidates, err := s.registeredVaultWorkloads(ctx, pin, first)
+	if err != nil {
+		return VaultWorkloadCandidatePage{}, err
+	}
+	latest, err := s.listControllerCandidates(ctx, project, pin.ControllerSubjectID)
+	if err != nil {
+		return VaultWorkloadCandidatePage{}, err
+	}
+	if !slices.EqualFunc(first, latest, sameAssignmentPlanBasis) {
+		return VaultWorkloadCandidatePage{}, apierror.Dependency()
+	}
+	currentProjects, err := s.vaultWorkloadProjects(ctx, pin, afterProjectID)
+	if err != nil {
+		return VaultWorkloadCandidatePage{}, err
+	}
+	if !slices.Equal(projects, currentProjects) {
+		return VaultWorkloadCandidatePage{}, apierror.Dependency()
+	}
+	page := VaultWorkloadCandidatePage{Candidates: candidates}
+	if len(projects) > 1 {
+		page.NextProjectID = project.ProjectID
+	}
+	return page, nil
+}
+
+func (s *Service) vaultWorkloadProjects(ctx context.Context, pin VaultWorkloadInstallation, afterProjectID string) ([]store.Address, error) {
+	const projectWindow = 2 // One Project to scan and one lookahead for the cursor.
+	projects, err := s.assignments.repo.ListInstallationControllerProjects(ctx, pin.ControllerHomeAccountID, pin.ControllerSubjectID, afterProjectID, projectWindow)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if ctx.Err() != nil || len(projects) > projectWindow {
+		return nil, apierror.Dependency()
+	}
+	for _, project := range projects {
+		if !validInstallationWorkloadProject(project) || project.ProjectID <= afterProjectID || project.ApplicationID != "" || project.EnvironmentID != "" {
+			return nil, apierror.Dependency()
+		}
+		afterProjectID = project.ProjectID
+	}
+	return projects, nil
+}
+
+func (s *Service) registeredVaultWorkloads(ctx context.Context, pin VaultWorkloadInstallation, states []store.AssignmentState) ([]VaultWorkloadCandidate, error) {
+	checks, checkCtx := errgroup.WithContext(ctx)
+	checks.SetLimit(controllerListParallelism)
+	registered := make([]bool, len(states))
+	for i, state := range states {
+		record, mode := currentControllerAssignment(state, pin.ControllerSubjectID)
+		if mode != "active" || assignmentRevision(state) < 1 {
+			continue
+		}
+		checks.Go(func() error {
+			selected, err := pin.selects(state)
+			if err != nil || !selected {
+				return err
+			}
+			if !sameStatusAssignment(record, state.Active) {
+				return apierror.Dependency()
+			}
+			current, err := s.registration.Confirmed(checkCtx, state.Address)
+			registered[i] = current
+			if err != nil {
+				return authorityError(err)
+			}
+			return nil
+		})
+	}
+	if err := checks.Wait(); err != nil {
+		return nil, err
+	}
+	var candidates []VaultWorkloadCandidate
+	for i, state := range states {
+		if registered[i] {
+			candidates = append(candidates, VaultWorkloadCandidate{Address: state.Address,
+				Generation: state.Latest.Generation, Revision: state.Current.Revision, TargetsDigest: state.Latest.TargetsDigest})
+		}
+	}
+	return candidates, nil
+}

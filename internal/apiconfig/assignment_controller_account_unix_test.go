@@ -34,7 +34,7 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, apiTLS *tls.Config, clientPeer, apiPeer, bearer string) {
+func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, apiTLS *tls.Config, clientPeer, apiPeer, bearer string, installationProjects bool) {
 	t.Helper()
 	const ownerPeer = "spiffe://iori.example/owners/initial-workload"
 	const targetID = "initial-workload"
@@ -46,6 +46,9 @@ func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, a
 	address := &ioriv1.EnvironmentAddress{
 		AccountId: iori["accountId"].(string), ProjectId: "prj0123456789abcdefg",
 		ApplicationId: "iap-00000000000000001", EnvironmentId: "ien-00000000000000001",
+	}
+	if installationProjects {
+		address.AccountId = "personal-account"
 	}
 	_, digest, ok := store.CanonicalFenceTargets([]store.FenceTarget{{Kind: "workloads", TargetID: targetID}})
 	if !ok {
@@ -103,7 +106,7 @@ func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, a
 		Issuer: "workload-owner", KeyID: "v1", PublicKey: base64.RawURLEncoding.EncodeToString(publicKey),
 		Scopes: []FenceScope{{Kind: "workloads", TargetID: targetID, Mechanism: "fenced_at_owner"}},
 	}}}
-	config["accountTemplate"] = assignmentControllerAccountTemplate{Owners: []assignmentControllerOwner{{
+	config["accountTemplate"] = assignmentControllerAccountTemplate{InstallationProjects: installationProjects, Owners: []assignmentControllerOwner{{
 		Kind: "workloads", TargetID: targetID, WorkloadComponentID: "web",
 		Control: ReadOwner{Origin: owner.URL, PeerURI: ownerPeer, TLS: ownerClient},
 	}}}
@@ -111,20 +114,23 @@ func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, a
 	if err != nil {
 		t.Fatal(err)
 	}
-	poll, interval, closeAll, err := OpenAssignmentController(t.Context(), writeFile(t, directory, "account-controller.json", raw, 0400), false)
-	if err != nil || interval != time.Second {
-		t.Fatalf("could not open enrolled Account runtime: %v, interval %v", err, interval)
+	runtime, err := OpenAssignmentController(t.Context(), writeFile(t, directory, "account-controller.json", raw, 0400), false)
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Cleanup(closeAll)
+	t.Cleanup(runtime.Close)
+	if runtime.Interval != time.Second {
+		t.Fatalf("enrolled Account runtime interval = %v", runtime.Interval)
+	}
 
-	pollOnce := func(wantEvents int) []assignmentcontroller.Event {
+	pollOnce := func(wantEvents int, wantDiscovery codes.Code) []assignmentcontroller.Event {
 		t.Helper()
 		var events []assignmentcontroller.Event
 		var observations int
-		err := poll(t.Context(), func(event assignmentcontroller.Event) { events = append(events, event) }, func(err error) {
+		err := runtime.Poll(t.Context(), func(event assignmentcontroller.Event) { events = append(events, event) }, func(err error) {
 			observations++
-			if err != nil {
-				t.Errorf("discovery failed: %v", err)
+			if status.Code(err) != wantDiscovery {
+				t.Errorf("discovery = %v, want %s", err, wantDiscovery)
 			}
 		})
 		if err != nil || observations != 1 || len(events) != wantEvents {
@@ -132,26 +138,36 @@ func testAssignmentControllerAccountRuntime(t *testing.T, base map[string]any, a
 		}
 		return events
 	}
-	pollOnce(0)
+	pollOnce(0, codes.OK)
 	if api.projectLists.Load() != 1 || api.targetLists.Load() != 0 || api.exactReads.Load() != 0 || ownerCalls.Load() != 0 {
 		t.Fatal("the initial empty Account did not remain an idle, successful discovery")
 	}
 
 	api.projectVisible.Store(true)
 	api.targetVisible.Store(true)
-	event := pollOnce(1)[0]
-	if event.Address.EnvironmentID != address.GetEnvironmentId() || event.Generation != 1 || event.Revision != 0 ||
-		event.Err == nil || ownerCalls.Load() != 1 {
-		t.Fatalf("first pending target did not reach its pinned owner: %+v, owner calls=%d", event, ownerCalls.Load())
+	var expectedOwnerCalls int32 = 1
+	withdrawnDiscovery := codes.OK
+	if installationProjects {
+		expectedOwnerCalls, withdrawnDiscovery = 0, codes.NotFound
+		pollOnce(0, codes.OK)
+		if api.exactReads.Load() != 1 || ownerCalls.Load() != 0 {
+			t.Fatal("the empty foreign assignment did not stop after its exact API read")
+		}
+	} else {
+		event := pollOnce(1, codes.OK)[0]
+		if event.Address.EnvironmentID != address.GetEnvironmentId() || event.Generation != 1 || event.Revision != 0 ||
+			event.Err == nil || ownerCalls.Load() != 1 {
+			t.Fatalf("first pending target did not reach its pinned owner: %+v, owner calls=%d", event, ownerCalls.Load())
+		}
 	}
 	api.targetVisible.Store(false)
-	event = pollOnce(1)[0]
-	if status.Code(event.Err) != codes.NotFound || ownerCalls.Load() != 1 || api.targetLists.Load() != 2 {
+	event := pollOnce(1, withdrawnDiscovery)[0]
+	if status.Code(event.Err) != codes.NotFound || ownerCalls.Load() != expectedOwnerCalls || api.targetLists.Load() != 2 {
 		t.Fatalf("exact target access withdrawal did not stop owner calls: %+v", event)
 	}
 	api.projectVisible.Store(false)
-	pollOnce(0)
-	if api.projectLists.Load() != 4 || api.targetLists.Load() != 2 || ownerCalls.Load() != 1 {
+	pollOnce(0, codes.OK)
+	if api.projectLists.Load() != 4 || api.targetLists.Load() != 2 || ownerCalls.Load() != expectedOwnerCalls {
 		t.Fatal("a revoked Project remained in the next discovery walk")
 	}
 }

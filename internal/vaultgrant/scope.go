@@ -20,6 +20,7 @@ import (
 	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -98,7 +99,7 @@ func Derive(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 func deriveScope(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 	if req.Endpoint.AuthMode != profile.AuthMode || !validScopeProfile(profile) ||
 		!jwsv1.ValidJTI(req.AttemptID) || !validScopeIdentity(req.Access.Actor.SubjectID, req.Access.Actor.ClientID) ||
-		!validScopeInstant(req.Access.RegistrationSourceVersion) {
+		!registrationversion.Valid(req.Access.RegistrationSourceVersion) {
 		return Scope{}, ErrScope
 	}
 	var kv vaultkv.Client
@@ -121,7 +122,7 @@ func deriveScope(req vaultkv.GrantRequest, profile Profile) (Scope, error) {
 		AuthzObject: primary.Object, Relation: primary.Relation, Authorizations: authorizations,
 		AccountID: req.Target.AccountID, ProjectID: req.Target.ProjectID, ApplicationID: req.Target.ApplicationID,
 		EnvironmentID: req.Target.EnvironmentID, Kind: string(req.Target.Kind), ResourceID: req.Target.ResourceID,
-		RegistrationSourceVersion: req.Access.RegistrationSourceVersion.UTC().Format(time.RFC3339),
+		RegistrationSourceVersion: registrationversion.Format(req.Access.RegistrationSourceVersion),
 		ExpectedVersion:           strconv.FormatInt(req.Access.ExpectedVersion, 10), Version: strconv.FormatInt(req.Target.Version, 10),
 		Purpose: req.Purpose, Operation: req.Operation, VaultPath: vaultPath, ACL: acl,
 		VaultProfileDigest: profile.VaultProfileDigest, VaultAudience: profile.VaultAudience,

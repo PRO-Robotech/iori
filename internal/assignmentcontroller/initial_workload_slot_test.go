@@ -6,9 +6,12 @@
 package assignmentcontroller
 
 import (
+	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -25,7 +28,9 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/nativecreate"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -49,6 +54,56 @@ func TestInitialWorkloadSlotWaitsForRevisionAndTheExactOwnerUID(t *testing.T) {
 	f.poll(nil)
 	if f.posts.Load() != 1 || len(f.reports) != 1 || !f.owners[0].open {
 		t.Fatalf("expected one native create and one ordinary barrier, got %d/%d", f.posts.Load(), len(f.reports))
+	}
+}
+
+func TestInitialWorkloadSlotPublishesOnlyConfirmedReceipt(t *testing.T) {
+	f := newSlotControllerFixture(t, slotControllerOptions{})
+	f.enrollment.InitialWorkloadSlot.PublishBinding = true
+	f.restartController()
+	scope := f.enrollment.Owners[0].Scope
+	component := f.enrollment.Owners[0].OrdinaryWorkloadComponentID
+	pair := workloadfence.Pair{Generation: 1, Revision: 1, TargetsDigest: f.live.GetProtectedTargetsDigest()}
+	receiptPath := initialSlotReceiptPath(f.directory, scope)
+	read := func() (kubeobserve.WorkloadCreationReceipt, error) {
+		return ReadInitialSlotReceipt(f.directory, scope, component, pair)
+	}
+	if _, err := read(); !errors.Is(err, workloadfence.ErrUnavailable) {
+		t.Fatalf("receipt existed before CREATE: %v", err)
+	}
+
+	f.ownerUID = "foreign-uid"
+	f.poll(errOwnerResponse)
+	receipt, err := read()
+	if err != nil || receipt.Object.UID != "deployment-a" || receipt.Object.NamespaceUID != "namespace-a" ||
+		receipt.ServiceAccountUID != "sa-a" || !digestPattern.MatchString(receipt.Marker) || receipt.AuditID != f.record().Intent.AuditID {
+		t.Fatalf("completed receipt = %+v, %v", receipt, err)
+	}
+	raw, err := os.ReadFile(receiptPath)
+	if err != nil || bytes.Contains(raw, []byte(f.record().Intent.Secret)) {
+		t.Fatalf("published receipt is unreadable or contains the private creation secret: %v", err)
+	}
+	wrong := scope
+	wrong.Address.ProjectID = "different-project"
+	if _, err := ReadInitialSlotReceipt(f.directory, wrong, component, pair); !errors.Is(err, errRecoveryRequired) {
+		t.Fatalf("receipt for a neighboring Project: %v", err)
+	}
+	if err := os.WriteFile(receiptPath, bytes.Replace(raw, []byte("deployment-a"), []byte("tampered-uid"), 1), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ownerReads := f.ownerReads
+	f.ownerUID = "deployment-a"
+	f.poll(errRecoveryRequired)
+	if f.ownerReads != ownerReads || len(f.reports) != 0 || f.posts.Load() != 1 {
+		t.Fatal("changed receipt reached the owner, barrier or Kubernetes CREATE")
+	}
+	if err := os.WriteFile(receiptPath, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.restartController()
+	f.poll(nil)
+	if !f.owners[0].open || len(f.reports) != 1 || f.posts.Load() != 1 {
+		t.Fatal("restoring the exact receipt did not open its original slot")
 	}
 }
 
@@ -86,6 +141,8 @@ func TestInitialWorkloadSlotRetainsUIDWhenRevisionAdvancesDuringCreate(t *testin
 
 func TestInitialWorkloadSlotLostReplyNeverRepeatsCreate(t *testing.T) {
 	f := newSlotControllerFixture(t, slotControllerOptions{loseResponse: true})
+	f.enrollment.InitialWorkloadSlot.PublishBinding = true
+	f.restartController()
 	f.poll(kubeobserve.ErrWorkloadSlotUnconfirmed)
 	previous := f.record()
 	f.restartController()
@@ -95,6 +152,9 @@ func TestInitialWorkloadSlotLostReplyNeverRepeatsCreate(t *testing.T) {
 		f.posts.Load() != 1 || f.ownerReads != 0 || len(f.reports) != 0 {
 		t.Fatal("unproven slot escaped the attempted record")
 	}
+	if _, err := os.Stat(initialSlotReceiptPath(f.directory, f.enrollment.Owners[0].Scope)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an unconfirmed CREATE published a receipt: %v", err)
+	}
 }
 
 type slotControllerOptions struct {
@@ -102,11 +162,14 @@ type slotControllerOptions struct {
 	advanceAfterCursor  bool
 	advanceAfterPOST    bool
 	loseResponse        bool
+	installationName    bool
 }
 
 type slotControllerFixture struct {
 	*fixture
 	creator              *kubeobserve.WorkloadSlotCreator
+	deploymentName       string
+	credential           string
 	ownerUID             string
 	ownerReads           int
 	posts                atomic.Int32
@@ -128,12 +191,17 @@ func newSlotControllerFixture(t *testing.T, options slotControllerOptions) *slot
 	roots := x509.NewCertPool()
 	roots.AddCert(server.Certificate())
 	address := f.enrollment.Address
+	f.deploymentName, f.credential = "worker", "creator-token"
+	if options.installationName {
+		f.deploymentName = address.EnvironmentID
+		f.credential = preparedCreateCredentialFixture(t)
+	}
 	creator, err := kubeobserve.NewWorkloadSlotCreator(kubeobserve.WorkloadSlotCreatorConfig{
 		Config: kubeobserve.Config{Origin: server.URL, RootCAs: roots, Namespace: address.AccountID,
 			MatchLabels: map[string]string{"app": "worker"}, Timeout: 3 * time.Second,
-			Credentials: func(context.Context) (string, error) { return "creator-token", nil }},
+			Credentials: func(context.Context) (string, error) { return f.credential, nil }},
 		ClusterID: "cluster", AccountID: address.AccountID, NamespaceUID: "namespace-a", ApplicationID: address.ApplicationID,
-		ServiceAccountUID: "sa-a", DeploymentName: "worker", DormantImage: "registry.example/dormant@" + testWorkloadDigest("c"),
+		ServiceAccountUID: "sa-a", DeploymentName: f.deploymentName, DormantImage: "registry.example/dormant@" + testWorkloadDigest("c"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -222,7 +290,7 @@ func (f *slotControllerFixture) serveKubernetes(w http.ResponseWriter, r *http.R
 	case r.Method == http.MethodGet && r.URL.Path == namespacePath+"/serviceaccounts/"+address.ApplicationID:
 		fmt.Fprintf(w, `{"kind":"ServiceAccount","apiVersion":"v1","metadata":{"name":%q,"namespace":%q,"uid":"sa-a","resourceVersion":"1"}}`,
 			address.ApplicationID, address.AccountID)
-	case r.Method == http.MethodGet && r.URL.Path == collectionPath+"/worker":
+	case r.Method == http.MethodGet && r.URL.Path == collectionPath+"/"+f.deploymentName:
 		if existing := f.stored.Load(); existing != nil {
 			fmt.Fprint(w, *existing)
 			return
@@ -231,7 +299,7 @@ func (f *slotControllerFixture) serveKubernetes(w http.ResponseWriter, r *http.R
 			f.advanced.Store(true)
 		}
 		w.WriteHeader(http.StatusNotFound)
-		fmt.Fprint(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"details":{"name":"worker","group":"apps","kind":"deployments"}}`)
+		fmt.Fprintf(w, `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404,"details":{"name":%q,"group":"apps","kind":"deployments"}}`, f.deploymentName)
 	case r.Method == http.MethodPost && r.URL.Path == collectionPath:
 		f.posts.Add(1)
 		record, err := f.readRecord()
@@ -239,12 +307,22 @@ func (f *slotControllerFixture) serveKubernetes(w http.ResponseWriter, r *http.R
 			record.Intent.AuditID != r.Header.Get("Audit-ID") {
 			f.t.Error("POST preceded its durable dispatch cursor")
 		}
-		if r.Header.Get("Authorization") != "Bearer creator-token" {
+		if r.Header.Get("Authorization") != "Bearer "+f.credential {
 			f.t.Error("POST used an unexpected credential")
 		}
 		raw, err := io.ReadAll(r.Body)
 		if err != nil {
 			f.t.Error(err)
+		}
+		if f.options.installationName {
+			key := record.Prepared.Key
+			prepared, err := ReadPreparedWorkloadCreate(r.Context(), f.directory, key)
+			gotDigest, digestErr := nativecreate.Digest(raw)
+			if err != nil || digestErr != nil || prepared != record.Prepared || prepared.ObjectDigest != gotDigest ||
+				prepared.Actor.PodUID != preparedFixturePodUID || key.Name != f.deploymentName || key.Namespace != address.AccountID ||
+				r.UserAgent() != nativecreate.FieldManager {
+				f.t.Errorf("CREATE lacked the independently readable exact receipt: digest %v, receipt %v", digestErr, err)
+			}
 		}
 		body := strings.Replace(string(raw), `"metadata":{`, `"metadata":{"uid":"deployment-a","resourceVersion":"41",`, 1)
 		f.stored.Store(&body)
@@ -280,8 +358,29 @@ func (s slotOwnerFixture) PostStatus(ctx context.Context, body []byte) ([]byte, 
 	}
 	f.ownerReads++
 	identity := ownercontrol.WorkloadSlotIdentity{ClusterID: "cluster", Namespace: owner.addr.AccountID,
-		NamespaceUID: "namespace-a", Name: "worker", UID: f.ownerUID}
+		NamespaceUID: "namespace-a", Name: f.deploymentName, UID: f.ownerUID}
 	reply, err := ownercontrol.Wrap(owner.scope, map[string]any{"version": 1, "action": request.Action,
 		"slot": identity, "pair": request.Pair, "componentId": request.ComponentID})
 	return reply, http.StatusOK, err
+}
+
+const preparedFixturePodUID = "0941802d-ac89-4ff9-a69b-18e6f697e313"
+
+func preparedCreateCredentialFixture(t *testing.T) string {
+	t.Helper()
+	// Only the synthetic Kubernetes endpoint in these tests receives the
+	// token. Production authenticates the projected JWT at the API server.
+	payload, err := json.Marshal(map[string]any{
+		"sub": "system:serviceaccount:prt-iori:iori-controller",
+		"jti": "aa565e63-9126-4576-9a05-11de62c1547c",
+		"kubernetes.io": map[string]any{
+			"namespace":      "prt-iori",
+			"serviceaccount": map[string]string{"name": "iori-controller", "uid": "a8cefd84-0d6f-4c81-a340-e53c4059838c"},
+			"pod":            map[string]string{"name": "iori-controller-pod", "uid": preparedFixturePodUID},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "eyJhbGciOiJFZERTQSJ9." + base64.RawURLEncoding.EncodeToString(payload) + ".fixture"
 }

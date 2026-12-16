@@ -32,6 +32,7 @@ type RuntimeConfig struct {
 	PrivateKaname             KanameAdmission                   `json:"privateKaname"`
 	KanameAuthorities         *KanameAuthorities                `json:"kanameAuthorities,omitempty"`
 	Registration              RegistrationConfig                `json:"registration"`
+	WorkloadEnrollment        *workloadEnrollmentConfig         `json:"workloadEnrollment,omitempty"`
 	AssignmentProof           AssignmentProof                   `json:"assignmentProof"`
 	TrustedBuildTransition    *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
 	ScopedObservation         *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
@@ -124,6 +125,29 @@ type RegistrationConfig struct {
 	Audience        string            `json:"audience"`
 	Provisioners    []Provisioner     `json:"provisioners"`
 	Keys            []RegistrationKey `json:"keys"`
+}
+
+type workloadEnrollmentConfig struct {
+	ClusterID        string `json:"clusterId"`
+	VaultAudience    string `json:"vaultAudience"`
+	KanameRESTOrigin string `json:"kanameRestOrigin"`
+	KanameRESTCAFile string `json:"kanameRestCaFile"`
+}
+
+func (c workloadEnrollmentConfig) load(login *CLILoginConfig) (*apiruntime.WorkloadEnrollment, error) {
+	if login == nil || login.Registration == nil {
+		return nil, errors.New("workload enrollment requires its installed CLI registration client")
+	}
+	clientID, err := login.Registration.Kaname.oauthClientID()
+	if err != nil {
+		return nil, err
+	}
+	roots, err := LoadRoots(c.KanameRESTCAFile)
+	if err != nil {
+		return nil, err
+	}
+	return &apiruntime.WorkloadEnrollment{ClusterID: c.ClusterID, VaultAudience: c.VaultAudience,
+		RegistrationClientID: clientID, KanameRESTOrigin: c.KanameRESTOrigin, KanameRESTRoots: roots}, nil
 }
 
 type RegistrationKey struct {
@@ -265,6 +289,11 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	}
 	if result.Registration, err = runtime.Registration.load(runtime.KanameAuthorities != nil); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("configure registration proofs: %w", err)
+	}
+	if runtime.WorkloadEnrollment != nil {
+		if result.WorkloadEnrollment, err = runtime.WorkloadEnrollment.load(c.CLILogin); err != nil {
+			return apiruntime.Config{}, fmt.Errorf("configure workload enrollment: %w", err)
+		}
 	}
 	if !runtime.EmptyControllerCatalog {
 		if result.AssignmentProof, err = runtime.AssignmentProof.load(); err != nil {

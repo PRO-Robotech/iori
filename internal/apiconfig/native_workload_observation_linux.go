@@ -1,0 +1,358 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/registry"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadfederation"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	"github.com/PRO-Robotech/iori/internal/workloadplanapproval"
+	"github.com/PRO-Robotech/iori/internal/workloadplans"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+type nativeVaultWorkloadObservation struct {
+	VaultProfileDigest   string                   `json:"vaultProfileDigest"`
+	TargetID             string                   `json:"targetId"`
+	Kubernetes           workloadKubernetesReader `json:"kubernetes"`
+	PlanDatabase         Database                 `json:"planDatabase"`
+	WAL                  WALConfig                `json:"wal"`
+	WitnessPublicKey     string                   `json:"witnessPublicKey"`
+	Fence                ReadOwner                `json:"fence"`
+	Target               ReadOwner                `json:"target"`
+	Projection           ReadOwner                `json:"projection"`
+	SubjectTokenAudience string                   `json:"subjectTokenAudience"`
+	DeliveryOrigin       string                   `json:"deliveryOrigin"`
+	DeliveryCAFile       string                   `json:"deliveryCaFile"`
+	Render               effectRendering          `json:"render"`
+	Registry             registryOwnerUpstream    `json:"registry"`
+	DatabaseMounts       []string                 `json:"databaseMounts,omitempty"`
+}
+
+type nativeWorkloadObservation struct {
+	config         nativeVaultWorkloadObservation
+	installation   string
+	cluster        string
+	issuer         string
+	vaultProfile   string
+	profile        protectedObservationProfile
+	endpoint       vaultkv.Endpoint
+	timeout        time.Duration
+	publicKey      ed25519.PublicKey
+	deliveryCA     []byte
+	kubernetesCA   *x509.CertPool
+	materialReader *kubeobserve.ProfileIdentityReader
+	plans          *workloadplans.PostgresDeploymentPodAdmissionReader
+	fence          *effectreadback.WorkloadFenceClient
+	target         ownerhttp.Config
+	projection     *vaultprojection.WorkloadPlanPolicyClient
+	images         *registry.OCIBackend
+}
+
+func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation, cluster, issuer string,
+	profile protectedObservationProfile, endpoint vaultkv.Endpoint, budget time.Duration,
+	reserved []string, identities []vaultRouteIdentity,
+) (*nativeWorkloadObservation, error) {
+	if !jwsv1.ValidID(installation) || !jwsv1.ValidID(cluster) || !jwsv1.ValidID(cfg.TargetID) ||
+		!jwsv1.ValidID(profile.ID) || !workloaddelivery.ValidMaterialDigest(profile.Digest) ||
+		!workloaddelivery.ValidMaterialDigest(cfg.VaultProfileDigest) ||
+		!workloaddelivery.ValidFederatedAudiences(cfg.SubjectTokenAudience, issuer, profile.VaultAudience) ||
+		endpoint.AuthMode != vaultkv.AuthProtectedOAuth || endpoint.Validate() != nil ||
+		!workloaddelivery.ValidDatabaseMounts(endpoint, cfg.DatabaseMounts) ||
+		!exactHTTPSOrigin(cfg.DeliveryOrigin) || cfg.DeliveryOrigin == issuer || cfg.DeliveryOrigin == endpoint.Origin ||
+		cfg.Render.VaultAgentImage != "" {
+		return nil, errors.New("native workload observation requires installed cluster, delivery and Vault profile pins")
+	}
+	publicKey, err := decodeProofKey(cfg.WitnessPublicKey)
+	if err != nil {
+		return nil, err
+	}
+	deliveryCA, err := readMaterial(cfg.DeliveryCAFile, 1<<20, false)
+	if err != nil {
+		return nil, errors.New("could not read native workload delivery CA")
+	}
+	if _, err := workloaddelivery.DecodeProtectedOwnerRoots(deliveryCA); err != nil {
+		return nil, errors.New("invalid native workload delivery CA")
+	}
+	kubernetesCA, err := LoadRoots(cfg.Kubernetes.CAFile)
+	if err != nil {
+		return nil, err
+	}
+	if !validMaterialPath(cfg.Kubernetes.ReadTokenFile) {
+		return nil, errors.New("invalid native Kubernetes workload identity token path")
+	}
+	materialReader, err := kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
+		ClusterID: cluster, Origin: cfg.Kubernetes.Origin, RootCAs: kubernetesCA, Timeout: budget,
+		Credentials: effectTokenFile(cfg.Kubernetes.ReadTokenFile, true),
+	})
+	if err != nil {
+		return nil, err
+	}
+	peers := slices.Clone(reserved)
+	for _, owner := range []ReadOwner{cfg.Fence, cfg.Target, cfg.Projection} {
+		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == endpoint.Origin || slices.Contains(peers, owner.PeerURI) {
+			return nil, errors.New("native workload observation requires exact independent reader peers")
+		}
+		peers = append(peers, owner.PeerURI)
+	}
+	identities = slices.Clone(identities)
+	var fenceTransport, targetTransport, projectionTransport ownerhttp.Config
+	for _, upstream := range []struct {
+		owner ReadOwner
+		out   *ownerhttp.Config
+	}{
+		{cfg.Fence, &fenceTransport}, {cfg.Target, &targetTransport}, {cfg.Projection, &projectionTransport},
+	} {
+		transport, err := loadWorkloadOwnerTransport(upstream.owner, budget, peers...)
+		if err != nil {
+			return nil, err
+		}
+		*upstream.out = transport
+		identities = append(identities, vaultRouteIdentity{&upstream.out.ClientCertificate, x509.ExtKeyUsageClientAuth})
+	}
+	if err := separateVaultRouteIdentities(peers, identities); err != nil {
+		return nil, err
+	}
+	fence, err := effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{
+		InstallationID: installation, Target: store.FenceTarget{Kind: "workloads", TargetID: cfg.TargetID}, Owner: fenceTransport,
+	})
+	if err != nil {
+		return nil, err
+	}
+	projection, err := vaultprojection.NewWorkloadPlanPolicyClient(projectionTransport, installation)
+	if err != nil {
+		return nil, err
+	}
+	wal, err := cfg.WAL.load(installation)
+	if err != nil {
+		return nil, err
+	}
+	database, err := cfg.PlanDatabase.Load()
+	if err != nil {
+		return nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	plans, err := workloadplans.OpenPostgresDeploymentPodAdmissionReader(startup, database, wal)
+	if err != nil {
+		return nil, err
+	}
+	images, err := cfg.Registry.open(budget)
+	if err != nil {
+		plans.Close()
+		return nil, err
+	}
+	return &nativeWorkloadObservation{config: cfg, installation: installation, cluster: cluster, issuer: issuer, vaultProfile: cfg.VaultProfileDigest,
+		profile: profile, endpoint: endpoint, timeout: budget, publicKey: publicKey, deliveryCA: deliveryCA, kubernetesCA: kubernetesCA,
+		materialReader: materialReader, plans: plans, fence: fence, target: targetTransport, projection: projection, images: images}, nil
+}
+
+func (o *nativeWorkloadObservation) close() {
+	o.plans.Close()
+	o.images.Close()
+}
+
+type nativeDeploymentRead struct {
+	*nativeWorkloadObservation
+	selection effectreadback.WorkloadProfileQuery
+	witness   launchadmission.DeploymentPodWitness
+	targets   *vaultgrant.WorkloadTargetClient
+	factory   *workloadplanapproval.MaterialFactory
+	renderer  *deploymentrender.Renderer
+	key       workloadfence.Key
+}
+
+func (o *nativeWorkloadObservation) resolve(ctx context.Context, podUID string) (*nativeDeploymentRead, error) {
+	record, err := o.plans.FindDeploymentPodAdmission(ctx, o.installation, o.cluster, podUID)
+	if record == nil || err != nil {
+		return nil, err
+	}
+	witness, err := launchadmission.VerifyDeploymentPodWitness(record.Data, o.publicKey)
+	if err != nil {
+		return nil, workloadfederation.ErrApprovalUnavailable
+	}
+	if !o.matchesWitness(record, witness, podUID) {
+		return nil, nil
+	}
+	read, err := o.bind(record.Selection, witness)
+	if err != nil {
+		return nil, err
+	}
+	if target, err := read.readCurrent(ctx); target == nil || err != nil {
+		return nil, err
+	}
+	return read, nil
+}
+
+func (o *nativeWorkloadObservation) matchesWitness(record *workloadplans.DeploymentPodAdmission, w launchadmission.DeploymentPodWitness, podUID string) bool {
+	selection, q := record.Selection, w.Candidate.Query
+	scope, address := selection.Scope, selection.Scope.Address
+	return selection.InstallationID == o.installation && w.InstallationID == o.installation &&
+		record.ClusterID == o.cluster && w.ClusterID == o.cluster && record.PodUID == podUID && w.Candidate.PodUID == podUID &&
+		selection.Target.Kind == "workloads" && selection.Target.TargetID == o.config.TargetID && w.TargetID == o.config.TargetID &&
+		selection.ProfileID == o.profile.ID && q.ProfileID == o.profile.ID && q.ProfileDigest == o.profile.Digest &&
+		q.Namespace == address.AccountID && w.ProjectID == address.ProjectID && q.ServiceAccount == address.ApplicationID &&
+		q.EnvironmentID == address.EnvironmentID && w.ComponentID == selection.ComponentID &&
+		w.ProtectedTargetsDigest == scope.ProtectedTargetsDigest &&
+		q.AssignmentGeneration == strconv.FormatInt(scope.AssignmentGeneration, 10) &&
+		q.Revision == strconv.FormatInt(scope.SpecRevision, 10)
+}
+
+func (o *nativeWorkloadObservation) bind(selection effectreadback.WorkloadProfileQuery, w launchadmission.DeploymentPodWitness) (*nativeDeploymentRead, error) {
+	address := selection.Scope.Address
+	key := workloadfence.Key{InstallationID: o.installation, TargetID: o.config.TargetID, OwnerID: o.config.TargetID, Address: address}
+	identity := vaultgrant.RuntimeBindingIdentity{AccountID: address.AccountID, ProjectID: address.ProjectID,
+		ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID, ComponentID: selection.ComponentID,
+		ClusterID: o.cluster, NamespaceUID: w.NamespaceUID, ServiceAccountUID: w.ServiceAccountUID, ProfileID: o.profile.ID,
+		ProfileDigest: o.profile.Digest, SubjectID: "service_account:" + w.KanameServiceAccountID, ClientID: w.KanameClientID}
+	targets, err := vaultgrant.NewWorkloadTargetClient(o.target, o.installation, o.vaultProfile, identity, key.TargetID)
+	if err != nil {
+		return nil, err
+	}
+	effect := workloadEffectConfiguration{Render: o.config.Render, Slot: effectSlot{ComponentID: identity.ComponentID,
+		ServiceAccountUID: identity.ServiceAccountUID, SelectorLabels: map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID}}}
+	object := workloadfence.Object{ClusterID: o.cluster, Namespace: address.AccountID, NamespaceUID: w.NamespaceUID,
+		Name: address.EnvironmentID, UID: w.DeploymentUID}
+	renderer, err := deploymentrender.New(effect.rendererConfig(key, object, o.images, nil))
+	if err != nil {
+		return nil, err
+	}
+	factory, err := workloadplanapproval.NewMaterialFactory(workloadplanapproval.MaterialConfig{
+		Key: key, ComponentID: identity.ComponentID, ProfileID: identity.ProfileID, ProfileDigest: identity.ProfileDigest,
+		Identity: kubeobserve.ProfileIdentityQuery{ClusterID: o.cluster, AccountID: address.AccountID, ApplicationID: address.ApplicationID,
+			NamespaceUID: kubeobserve.UID(w.NamespaceUID), ServiceAccountUID: kubeobserve.UID(w.ServiceAccountUID)},
+		SubjectID: identity.SubjectID, ClientID: identity.ClientID, KanameOrigin: o.issuer, SubjectTokenAudience: o.config.SubjectTokenAudience,
+		FederationTokenAudience: o.issuer, VaultAudience: o.profile.VaultAudience, Vault: o.endpoint, DatabaseMounts: o.config.DatabaseMounts,
+		OwnerOrigin: o.config.DeliveryOrigin, OwnerCADigest: fmt.Sprintf("sha256:%x", sha256.Sum256(o.deliveryCA)), OwnerCA: o.deliveryCA,
+		Renderer: renderer, Reader: o.materialReader,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &nativeDeploymentRead{nativeWorkloadObservation: o, selection: selection, witness: w,
+		targets: targets, factory: factory, renderer: renderer, key: key}, nil
+}
+
+func (r *nativeDeploymentRead) readCurrent(ctx context.Context) (*ioriv1.ControllerTarget, error) {
+	target, err := r.targets.GetTarget(ctx, r.key.Address.EnvironmentID)
+	if errors.Is(err, vaultgrant.ErrWorkloadTargetWithdrawn) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	scope, current := currentPreparationScope(r.key, target)
+	if !current || scope != r.selection.Scope {
+		return nil, nil
+	}
+	identity, err := currentWorkloadPreparationSelection(target, r.cluster, r.profile.VaultAudience)
+	if err != nil {
+		return nil, err
+	}
+	if identity.serviceAccountID != r.witness.KanameServiceAccountID || identity.clientID != r.witness.KanameClientID {
+		return nil, nil
+	}
+	return target, nil
+}
+
+func (r *nativeDeploymentRead) ReadWorkloadFence(ctx context.Context, q effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+	observation, err := r.fence.ReadWorkloadFence(ctx, q)
+	identity := workloadfence.WorkloadIdentity{ClusterID: r.cluster, NamespaceUID: r.witness.NamespaceUID,
+		DeploymentUID: r.witness.DeploymentUID, ServiceAccountUID: r.witness.ServiceAccountUID}
+	if err != nil || observation.WorkloadIdentity != identity {
+		return effectreadback.WorkloadFenceObservation{}, workloadfederation.ErrApprovalUnavailable
+	}
+	return observation, nil
+}
+
+func (r *nativeDeploymentRead) ObserveActiveLaunch(ctx context.Context, key workloadfence.Key, component, profile string,
+	observe func(context.Context, *ioriv1.ControllerTarget, *effectreadback.WorkloadPlan) error,
+) error {
+	if key != r.key || component != r.selection.ComponentID || (profile != "" && profile != r.profile.ID) {
+		return nil
+	}
+	target, err := r.readCurrent(ctx)
+	if target == nil || err != nil {
+		return err
+	}
+	verify := func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
+		if plan.LaunchPlanDigest != r.witness.Candidate.Query.LaunchPlanDigest {
+			return false, nil
+		}
+		return r.factory.Verify(ctx, plan)
+	}
+	checked, err := effectreadback.ReadFencedApprovedWorkloadPlan(ctx, r.selection, r.plans, verify, r.ReadWorkloadFence,
+		func(ctx context.Context, q effectreadback.WorkloadFenceQuery, _ effectreadback.WorkloadPlanMaterialObservation) (effectreadback.WorkloadFenceObservation, error) {
+			return r.ReadWorkloadFence(ctx, q)
+		})
+	if checked == nil || err != nil {
+		return err
+	}
+	plan, err := checked.Plan()
+	if err != nil {
+		return err
+	}
+	return observe(ctx, target, plan)
+}
+
+func (r *nativeDeploymentRead) ReadWorkloadProjection(ctx context.Context, q workloadfederation.WorkloadProjectionQuery) (*workloadfederation.WorkloadProjection, error) {
+	saved, err := r.plans.FindApprovedWorkloadPlan(ctx, r.selection)
+	if saved == nil || err != nil {
+		return nil, err
+	}
+	plan, err := effectreadback.DecodeApprovedWorkloadPlanSnapshot(r.selection, *saved)
+	if err != nil {
+		return nil, err
+	}
+	if q.Vault != r.endpoint || q.ServiceAccountID != r.witness.KanameServiceAccountID || q.ClientID != r.witness.KanameClientID ||
+		q.Scope.LaunchPlanDigest != plan.LaunchPlanDigest || q.Scope.ProfileDigest != plan.ProfileDigest ||
+		plan.DirectDelivery == nil || q.MaterialDigest != plan.DirectDelivery.MaterialDigest || q.ACLDigest != plan.ACLDigest {
+		return nil, nil
+	}
+	revision, err := r.projection.ReadAppliedRevision(ctx, plan)
+	if err != nil {
+		return nil, err
+	}
+	applied := vaultgrant.AppliedProjection{Revision: strconv.FormatInt(revision.Number, 10), Digest: revision.Digest}
+	return &workloadfederation.WorkloadProjection{Query: q, Expected: applied, Applied: applied}, nil
+}
+
+func (r *nativeDeploymentRead) observer() (*workloadfederation.ApprovalObserver, error) {
+	address, w := r.key.Address, r.witness
+	return workloadfederation.NewApprovalObserver(workloadfederation.ApprovalObserverConfig{
+		Key: r.key, ClusterID: r.cluster, ComponentID: r.selection.ComponentID,
+		ServiceAccountID: w.KanameServiceAccountID, ClientID: w.KanameClientID, FederationTokenAudience: r.issuer,
+		Vault: r.endpoint, Renderer: r.renderer, Authority: r, Targets: r.targets, Fence: r, Projection: r,
+		Kubernetes: kubeobserve.PodProvenanceConfig{
+			Config: kubeobserve.Config{Origin: r.config.Kubernetes.Origin, RootCAs: r.kubernetesCA,
+				Namespace: address.AccountID, MatchLabels: map[string]string{assignmentWorkloadEnvironmentLabel: address.EnvironmentID},
+				Credentials: effectTokenFile(r.config.Kubernetes.ReadTokenFile, true), Timeout: r.timeout},
+			NamespaceUID: kubeobserve.UID(w.NamespaceUID),
+			Deployment: &kubeobserve.DeploymentProvenancePin{Name: address.EnvironmentID, UID: kubeobserve.UID(w.DeploymentUID),
+				ServiceAccountName: address.ApplicationID, ServiceAccountUID: kubeobserve.UID(w.ServiceAccountUID)},
+		},
+		PodWitness: &workloadfederation.DeploymentPodWitnessConfig{Reader: r.plans, PublicKey: r.publicKey},
+	})
+}

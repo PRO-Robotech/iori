@@ -34,8 +34,10 @@
     "leaseSigner" "iori-openbao-binding-lease"
     "leaseManager" "iori-openbao-binding-lease-manager"
     "vaultRoute" "iori-vault-route"
+    "vaultWorkloadGuard" "iori-vault-workload-route"
     "projectionProof" "iori-vault-projection-proof"
-    "projectionReconciler" "iori-vault-projection-reconcile" -}}
+    "projectionReconciler" "iori-vault-projection-reconcile"
+    "workloadFenceReadback" "iori-workload-fence-readback" -}}
 {{- $additional := dict -}}
 {{- if hasKey $owner "allowedCallers" -}}
   {{- if not (kindIs "map" $owner.allowedCallers) -}}
@@ -61,6 +63,12 @@
     {{- $_ := set $seenPins $identity.spkiSha256 true -}}
     {{- $_ := set $additional $role $identity -}}
   {{- end -}}
+{{- end -}}
+{{- if and (hasKey $additional "workloadFenceReadback") (not (and (eq $workload "iori-proxy") .Values.proxy.fence.enabled)) -}}
+{{- fail "walOwner.allowedCallers.workloadFenceReadback requires the native proxy.fence profile" -}}
+{{- end -}}
+{{- if and (hasKey $additional "vaultWorkloadGuard") (not (and (eq $workload "iori-proxy") .Values.proxy.workloadGuard.enabled)) -}}
+{{- fail "walOwner.allowedCallers.vaultWorkloadGuard requires the native proxy.workloadGuard profile" -}}
 {{- end -}}
 {{- $installation := .Values.installationId -}}
 {{- $clusterName := .Values.postgresql.name -}}
@@ -215,6 +223,12 @@
 {{- $ingressPeers := list $apiPeer -}}
 {{- if hasKey $additional "vaultRoute" -}}
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.vaultRoutePeerLabels" . | fromJson))) -}}
+{{- end -}}
+{{- if hasKey $additional "workloadFenceReadback" -}}
+  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.workloadFenceReadbackLabels" . | fromJson))) -}}
+{{- end -}}
+{{- if hasKey $additional "vaultWorkloadGuard" -}}
+  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" . | fromJson))) -}}
 {{- end -}}
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}

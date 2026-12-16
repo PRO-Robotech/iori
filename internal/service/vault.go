@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -142,8 +143,8 @@ func (s *Service) vaultRegistration(ctx context.Context, item store.VaultItem) (
 }
 
 func parseVaultSourceVersion(value string) (time.Time, error) {
-	source, err := time.Parse(time.RFC3339, value)
-	if err != nil || source.IsZero() || source.UTC().Format(time.RFC3339) != value {
+	source, valid := registrationversion.Parse(value)
+	if !valid {
 		return time.Time{}, apierror.Dependency()
 	}
 	return source, nil

@@ -146,6 +146,13 @@ func readMap(decoder *json.Decoder, field protoreflect.FieldDescriptor, path str
 
 func readValue(decoder *json.Decoder, field protoreflect.FieldDescriptor, path string, depth int) error {
 	if field.Kind() == protoreflect.MessageKind {
+		if field.Message().FullName() == "google.protobuf.Timestamp" {
+			token, err := decoder.Token()
+			if _, ok := token.(string); err != nil || !ok {
+				return BadBody(path, "FORMAT", "expected an RFC 3339 timestamp")
+			}
+			return nil
+		}
 		return readObject(decoder, field.Message(), path, depth)
 	}
 	token, err := decoder.Token()

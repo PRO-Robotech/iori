@@ -1,0 +1,9 @@
+# ClusterIP supports the Kind installation. LoadBalancer and NodePort can expose the same Gateway on other platforms.
+serviceType: ClusterIP
+# Set hostname, tlsSecret, and optional port for each enabled listener.
+# Add tls.certificate and tls.privateKey to create the named TLS Secret in this release.
+listeners:
+  ioriApi: {}
+  ioriVaultLogin: {}
+  ioriRegistrationLogin: {}
+  kanameAuth: {}

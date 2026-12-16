@@ -148,6 +148,121 @@ spec:
     - {name: https, port: 443, targetPort: https, protocol: TCP}
 {{- end -}}
 
+{{- define "iori.workloadFenceReadbackLabels" -}}
+{{- $labels := include "iori.walOwnerLabels" "iori-proxy" | fromJson -}}
+{{- $_ := set $labels "iori.pro-robotech.io/workload-fence-readback" "true" -}}
+{{- $labels | toJson -}}
+{{- end -}}
+
+{{- define "iori.workloadFenceReadbackPort" -}}
+14443
+{{- end -}}
+
+{{- define "iori.workloadFenceReadbackOrigin" -}}
+https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443
+{{- end -}}
+
+{{- define "iori.workloadFenceReadbackProfile" -}}
+{{- $fence := .Values.proxy.fence -}}
+{{- $name := "iori-workload-fence-readback" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $walOwner := .Values.walOwner | default dict -}}
+{{- if not (and $walOwner.enabled (eq (include "iori.walOwnerWorkload" .) "iori-proxy")
+               (hasKey ($walOwner.allowedCallers | default dict) "workloadFenceReadback")) -}}
+  {{- fail "proxy.fence requires the local WAL owner and its dedicated pinned WAL caller workloadFenceReadback" -}}
+{{- end -}}
+{{- if ne .Values.postgresql.name "iori-postgres" -}}
+  {{- fail "proxy.fence requires the standard iori-postgres cluster" -}}
+{{- end -}}
+{{- range $key, $value := dict "targetId" $fence.targetId "controllerId" $fence.controllerId "clusterId" $fence.clusterId -}}
+  {{- if not (and (kindIs "string" $value) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` $value)) -}}
+    {{- fail (printf "proxy.fence.%s requires a canonical ID" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (regexMatch `^acc[0-9a-hjkmnp-tv-z]{17}$` $fence.systemAccountId) -}}
+  {{- fail "proxy.fence.systemAccountId requires the installation controller's exact Account namespace" -}}
+{{- end -}}
+{{- $revision := required "proxy.fence.sourceRevision is required" $fence.sourceRevision -}}
+{{- if not (regexMatch `^[a-f0-9]{40}$` $revision) -}}
+  {{- fail "proxy.fence.sourceRevision requires the full Git revision of the pinned image" -}}
+{{- end -}}
+{{- $peerPattern := `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` -}}
+{{- $walPeerURI := required "proxy.fence.walPeerUri is required" $fence.walPeerUri -}}
+{{- if or (not (regexMatch $peerPattern $walPeerURI)) (regexMatch `/\.{1,2}(/|$)` $walPeerURI) -}}
+  {{- fail "proxy.fence.walPeerUri requires the exact canonical WAL server SPIFFE URI" -}}
+{{- end -}}
+{{- if not (and (kindIs "map" $fence.readers) $fence.readers) -}}
+  {{- fail "proxy.fence.readers requires one or more exact reader roles" -}}
+{{- end -}}
+{{- $allowed := dict
+    "aclController" (dict "app.kubernetes.io/name" "iori-acl-controller" "app.kubernetes.io/instance" "iori-acl-controller"
+                          "app.kubernetes.io/component" "vault-projection-reconcile")
+    "projectionProof" (include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson)
+    "api" (include "iori.walOwnerLabels" "iori-api" | fromJson) -}}
+{{- if .Values.proxy.workloadGuard.enabled -}}
+  {{- $_ := set $allowed "workloadGuard" (include "iori.workloadGuardLabels" . | fromJson) -}}
+{{- end -}}
+{{- $readerURIs := list -}}
+{{- $ingressPeers := list -}}
+{{- range $role, $uri := $fence.readers -}}
+  {{- if not (hasKey $allowed $role) -}}
+    {{- fail "proxy.fence.readers permits only aclController, projectionProof, api or an enabled workloadGuard" -}}
+  {{- end -}}
+  {{- if not (and (kindIs "string" $uri) (regexMatch $peerPattern $uri) (not (regexMatch `/\.{1,2}(/|$)` $uri))
+                  (le (len $uri) 2048) (not (has $uri $readerURIs))) -}}
+    {{- fail (printf "proxy.fence.readers.%s requires its own distinct canonical SPIFFE URI" $role) -}}
+  {{- end -}}
+  {{- $readerURIs = append $readerURIs $uri -}}
+  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (get $allowed $role))) -}}
+{{- end -}}
+{{- $files := $fence.materialFiles -}}
+{{- $materialKeys := list "tls.crt" "tls.key" "client-ca.crt" "wal-client.crt" "wal-client.key" "wal-ca.crt" -}}
+{{- if not (and (kindIs "map" $files) (eq (len $files) (len $materialKeys))) -}}
+  {{- fail "proxy.fence.materialFiles requires the six dedicated listener and WAL client files" -}}
+{{- end -}}
+{{- range $key := $materialKeys -}}
+  {{- $value := get $files $key -}}
+  {{- if not (and (kindIs "string" $value) (not (empty (trim $value)))) -}}
+    {{- fail (printf "proxy.fence.materialFiles requires nonempty text in %s" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- if eq (index $files "tls.key" | trim) (index $files "wal-client.key" | trim) -}}
+  {{- fail "proxy.fence requires distinct listener and WAL client keys" -}}
+{{- end -}}
+{{- $dsn := "iori-workload-fence-reader-connection" -}}
+{{- $pgCA := "iori-postgres-ca" -}}
+{{- $connection := lookup "v1" "Secret" $namespace $dsn -}}
+{{- $ca := lookup "v1" "Secret" $namespace $pgCA -}}
+{{- if not (and $connection $connection.immutable (not $connection.metadata.deletionTimestamp) (get ($connection.data | default dict) "dsn")
+               $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
+  {{- fail "proxy.fence requires the installed read-only fence connection Secret and iori-postgres CA" -}}
+{{- end -}}
+{{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
+{{- $mount := "/var/run/iori/workload-fence-readback" -}}
+{{- $listen := dict "certificateFile" (printf "%s/tls.crt" $mount) "keyFile" (printf "%s/tls.key" $mount)
+                    "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
+{{- $kubernetes := dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount) "tokenFile" (printf "%s/kube-token" $mount) -}}
+{{- $db := dict "dsnFile" (printf "%s/fence.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount) -}}
+{{- $walTLS := dict "certificateFile" (printf "%s/wal-client.crt" $mount) "keyFile" (printf "%s/wal-client.key" $mount)
+                    "caFile" (printf "%s/wal-ca.crt" $mount) -}}
+{{- $wal := dict "profile" "kind-single-node" "timeout" "3s"
+                 "owner" (dict "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local:443" "peerUri" $walPeerURI "tls" $walTLS) -}}
+{{- $install := dict "clusterId" $fence.clusterId "systemAccountId" $fence.systemAccountId "readerUris" $readerURIs -}}
+{{- $cfg := dict "version" 1 "installationId" .Values.installationId "targetId" $fence.targetId "timeout" "3s"
+                  "kubernetes" $kubernetes "listener" (dict "listen" $listen)
+                  "fence" (dict "controllerId" $fence.controllerId "install" $install "database" $db "wal" $wal) -}}
+{{- $sources := list (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "fence.dsn"))))
+                      (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name)) -}}
+{{- $walPeer := dict "podSelector" (dict "matchLabels" (include "iori.workloadFenceReadbackLabels" . | fromJson)) -}}
+{{- $egress := concat $api.egress (list
+  (dict "to" (list $postgresPeer) "ports" (list (dict "protocol" "TCP" "port" 5432)))
+  (dict "to" (list $walPeer) "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" "iori-proxy" | int))))) -}}
+{{- dict "name" $name "mode" "kubernetes" "image" .Values.proxy.image "revision" $revision "mount" $mount
+          "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true
+          "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
+{{- end -}}
+
 {{- define "iori.proxy" -}}
 {{- $namespace := .Release.Namespace -}}
 {{- if ne $namespace "prt-iori" -}}
@@ -179,6 +294,27 @@ spec:
   {{- $proofLabels = include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson -}}
   {{- $_ := set $proof "image" .Values.proxy.image -}}
   {{- $profiles = append $profiles $proof -}}
+{{- end -}}
+{{- $fence := dict -}}
+{{- $fenceLabels := dict -}}
+{{- if (.Values.proxy.fence | default dict).enabled -}}
+  {{- $fence = include "iori.workloadFenceReadbackProfile" . | fromJson -}}
+  {{- $fenceLabels = include "iori.workloadFenceReadbackLabels" . | fromJson -}}
+  {{- $profiles = append $profiles $fence -}}
+{{- end -}}
+{{- $guard := dict -}}
+{{- $guardLabels := dict -}}
+{{- if .Values.proxy.workloadGuard.enabled -}}
+  {{- $guard = include "iori.workloadGuardProfile" . | fromJson -}}
+  {{- $guardLabels = include "iori.workloadGuardLabels" . | fromJson -}}
+  {{- $profiles = append $profiles $guard -}}
+{{- end -}}
+{{- $delivery := dict -}}
+{{- $deliveryLabels := dict -}}
+{{- if .Values.proxy.workloadDelivery.enabled -}}
+  {{- $delivery = include "iori.workloadDeliveryProfile" (dict "root" . "guard" $guard) | fromJson -}}
+  {{- $deliveryLabels = include "iori.workloadDeliveryLabels" . | fromJson -}}
+  {{- $profiles = append $profiles $delivery -}}
 {{- end -}}
 {{- $wal := dict -}}
 {{- if (.Values.walOwner | default dict).enabled -}}
@@ -213,12 +349,15 @@ spec:
   {{- $nativeNames = append $nativeNames .name -}}
 {{- end -}}
 {{- range .Values.components -}}
-  {{- if and (has .kind (list "ServiceAccount" "Deployment" "Service" "NetworkPolicy")) (has .metadata.name $nativeNames) -}}
+  {{- if and (has .kind (list "ServiceAccount" "Deployment" "Service" "NetworkPolicy" "ClusterRole" "ClusterRoleBinding" "Pod" "Job" "CronJob" "DaemonSet" "StatefulSet")) (has .metadata.name $nativeNames) -}}
     {{- fail "native proxy and prepackaged proxy provider resources cannot be enabled together" -}}
   {{- end -}}
 {{- end -}}
 {{- $portNumbers := dict "registry" 8443 "route-reference" 9443 "postgres-wal" (include "iori.walOwnerPort" $name | int)
-                        "vault-projection-proof" (include "iori.vaultProjectionProofPort" . | int) "openbao-user" 13443 -}}
+                        "vault-projection-proof" (include "iori.vaultProjectionProofPort" . | int) "openbao-user" 13443
+                        "kubernetes" (include "iori.workloadFenceReadbackPort" . | int)
+                        "openbao-workload" (include "iori.workloadGuardPort" . | int)
+                        "workload-delivery" (include "iori.workloadDeliveryPort" . | int) -}}
 {{- $portNames := list -}}
 {{- $ports := list -}}
 {{- $mounts := list (dict "name" "proxy-config" "mountPath" "/var/run/iori/proxy" "readOnly" true) -}}
@@ -243,11 +382,22 @@ spec:
   {{- else if eq $mode "openbao-user" -}}
     {{- $portName = "vault-route" -}}
     {{- $selector = $vaultRouteLabels -}}
+  {{- else if eq $mode "kubernetes" -}}
+    {{- $portName = "workload-fence" -}}
+    {{- $selector = $fenceLabels -}}
+    {{- $listen = $profile.config.listener.listen -}}
+  {{- else if eq $mode "openbao-workload" -}}
+    {{- $portName = "workload-guard" -}}
+    {{- $selector = $guardLabels -}}
+  {{- else if eq $mode "workload-delivery" -}}
+    {{- $portName = "workload-https" -}}
+    {{- $selector = $deliveryLabels -}}
   {{- end -}}
-  {{- range $label, $vaultProfile := dict "Vault projection proof" $proof "Vault route" $vaultRoute -}}
-    {{- if and $vaultProfile (ne $mode $vaultProfile.mode) -}}
+  {{- range $label, $dedicated := dict "Vault projection proof" $proof "Vault route" $vaultRoute "workload fence" $fence
+      "Vault workload guard" $guard "workload delivery" $delivery -}}
+    {{- if and $dedicated (ne $mode $dedicated.mode) -}}
       {{- range list "tls.crt" "tls.key" -}}
-        {{- if eq (get $vaultProfile.files . | trim) (get $profile.files . | trim) -}}
+        {{- if eq (get $dedicated.files . | trim) (get $profile.files . | trim) -}}
           {{- fail (printf "the proxy %s listener requires its own TLS certificate and private key" $label) -}}
         {{- end -}}
       {{- end -}}
@@ -263,7 +413,7 @@ spec:
   {{- $portNames = append $portNames $portName -}}
   {{- $pullSecrets = concat $pullSecrets ($profile.imagePullSecrets | default list) -}}
   {{- $egress = concat $egress $profile.egress -}}
-  {{- if not (has $mode (list "postgres-wal" "vault-projection-proof")) -}}
+  {{- if not (has $mode (list "postgres-wal" "vault-projection-proof" "kubernetes" "openbao-workload" "workload-delivery")) -}}
     {{- $ingressPorts = append $ingressPorts (dict "protocol" "TCP" "port" $portName) -}}
   {{- end }}
 ---
@@ -354,9 +504,27 @@ spec:
     - from: {{ $proof.ingressPeers | toYaml | nindent 8 }}
       ports: [{protocol: TCP, port: vault-proof}]
     {{- end }}
+    {{- if $fence }}
+    - from: {{ $fence.ingressPeers | toYaml | nindent 8 }}
+      ports: [{protocol: TCP, port: workload-fence}]
+    {{- end }}
+    {{- if $guard }}
+    - from:
+        - podSelector:
+            matchLabels: {{ ($deliveryLabels | default $guardLabels) | toYaml | nindent 14 }}
+      ports: [{protocol: TCP, port: workload-guard}]
+    {{- end }}
+    {{- if $delivery }}
+    - from:
+        - namespaceSelector: {}
+          podSelector:
+            matchExpressions:
+              - {key: iori.pro-robotech.io/environment-id, operator: Exists}
+      ports: [{protocol: TCP, port: workload-https}]
+    {{- end }}
   egress:
     {{- $egress | uniq | toYaml | nindent 4 }}
-    {{- if and $ingressPorts (not $proof) }}
+    {{- if and (or $ingressPorts $fence) (not $proof) }}
     - to:
         - namespaceSelector:
             matchLabels: {kubernetes.io/metadata.name: kube-system}
@@ -380,7 +548,7 @@ spec:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   template:
     metadata:
-      labels: {{ merge (deepCopy $labels) $proofLabels $vaultRouteLabels | toYaml | nindent 8 }}
+      labels: {{ merge (deepCopy $labels) $proofLabels $vaultRouteLabels $fenceLabels $guardLabels $deliveryLabels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $revision | quote }}
     spec:
       serviceAccountName: {{ $name }}
@@ -439,5 +607,46 @@ spec:
 {{- if $route }}
 ---
 {{ include "iori.routeReferenceRBAC" (dict "profile" $route "serviceAccount" $name) }}
+{{- end -}}
+{{- if $fence }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $fence.name }}
+rules:
+  - apiGroups: [""]
+    resources: {{ ternary "[namespaces, serviceaccounts, pods, configmaps]" "[namespaces, serviceaccounts]" (not (empty $guard)) }}
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: {{ ternary "[deployments, replicasets]" "[deployments]" (not (empty $guard)) }}
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $fence.name }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $fence.name }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+{{- end -}}
+{{- if $delivery }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: iori-workload-delivery-token-review
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: iori-workload-delivery-token-review
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-workload-delivery-token-review}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
 {{- end -}}
 {{- end -}}

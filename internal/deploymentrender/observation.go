@@ -4,6 +4,7 @@
 package deploymentrender
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -27,6 +28,7 @@ type ApprovedLaunch struct {
 	direct                        *launchadmission.DirectApproval
 	namespace, carrier, agent     string
 	deploymentName, deploymentUID string
+	deploymentTemplate            json.RawMessage
 	repository, manifest, config  string
 }
 
@@ -53,7 +55,19 @@ func (r *Renderer) RenderBaselineLaunch(ctx context.Context, key workloadfence.K
 		return workloadfence.WorkloadChange{}, nil, unavailable("could not read the approved launch shape")
 	}
 	launch.deploymentName, launch.deploymentUID = r.config.Object.Name, r.config.Object.UID
+	launch.deploymentTemplate = bytes.Clone(change.Template)
 	return change, launch, nil
+}
+
+// DirectDeploymentApproval returns the approved Pod-shape inputs and the
+// corresponding Deployment template before Pod admission adds delivery.
+func (a *ApprovedLaunch) DirectDeploymentApproval() (*launchadmission.DirectApproval, json.RawMessage) {
+	if a == nil || a.deploymentUID == "" || a.direct == nil || a.direct.Job != nil {
+		return nil, nil
+	}
+	approval := *a.direct
+	approval.ApplicationArgs = slices.Clone(approval.ApplicationArgs)
+	return &approval, bytes.Clone(a.deploymentTemplate)
 }
 
 func newApprovedPod(cfg podTemplateConfig, template json.RawMessage, plan *effectreadback.WorkloadPlan, image registry.LaunchImage) (*ApprovedLaunch, error) {

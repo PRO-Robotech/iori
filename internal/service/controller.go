@@ -103,7 +103,7 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 	if err := s.chargeRequest(ctx, caller, parent, false); err != nil {
 		return nil, err
 	}
-	candidates, err := c.listCandidates(ctx, parent, subject)
+	candidates, err := s.listControllerCandidates(ctx, parent, subject)
 	if err != nil {
 		return nil, err
 	}
@@ -115,7 +115,7 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 	// Permissions apply to the canonical Environment independently of generation.
 	// Reread ownership after the checks and retry the page if a new candidate
 	// changes its membership before we have checked that candidate.
-	current, err := c.listCandidates(ctx, parent, subject)
+	current, err := s.listControllerCandidates(ctx, parent, subject)
 	if err != nil {
 		return nil, err
 	}
@@ -124,7 +124,7 @@ func (c *Controller) ListTargets(ctx context.Context, request *ioriv1.ListTarget
 			continue
 		}
 		record, mode := currentControllerAssignment(state, subject)
-		if !caller.mayUseControllerAssignment(record) {
+		if !caller.mayUseControllerAssignment(state.Address, record) {
 			continue
 		}
 		admitted, checked := allowed[state.Address]
@@ -180,11 +180,11 @@ func (s *Service) checkControllerReportScope(ctx context.Context, caller attempt
 	if state.Address != address {
 		return apierror.NotFound()
 	}
-	if state.Latest == nil || state.Latest.ControllerHomeAccountID == "" {
+	if !caller.actor.InstallationController && (state.Latest == nil || state.Latest.ControllerHomeAccountID == "") {
 		return nil
 	}
-	if caller.actor.SubjectID != "service_account:"+state.Latest.ControllerSubjectID ||
-		!caller.mayUseControllerAssignment(state.Latest) {
+	if !caller.mayUseControllerAssignment(address, state.Latest) ||
+		caller.actor.SubjectID != "service_account:"+state.Latest.ControllerSubjectID {
 		return apierror.NotFound()
 	}
 	return s.checkCanonicalControllerProject(ctx, address)
@@ -219,8 +219,8 @@ func (s *Service) recheckControllerReport(ctx context.Context, caller attempt, a
 	return s.checkControllerReportScope(ctx, caller, address)
 }
 
-func (c *Controller) listCandidates(ctx context.Context, parent store.Address, subject string) ([]store.AssignmentState, error) {
-	states, err := c.service.assignments.repo.ListControllerTargets(ctx, parent, subject)
+func (s *Service) listControllerCandidates(ctx context.Context, parent store.Address, subject string) ([]store.AssignmentState, error) {
+	states, err := s.assignments.repo.ListControllerTargets(ctx, parent, subject)
 	if err != nil {
 		return nil, storageError(err)
 	}
@@ -249,7 +249,7 @@ func (c *Controller) admitTargetCandidates(ctx context.Context, caller attempt, 
 	results := make([]admission, len(candidates))
 	for i, state := range candidates {
 		record, _ := currentControllerAssignment(state, subject)
-		if state.Address.EnvironmentID <= after || !caller.mayUseControllerAssignment(record) {
+		if state.Address.EnvironmentID <= after || !caller.mayUseControllerAssignment(state.Address, record) {
 			continue
 		}
 		checks.Go(func() error {
@@ -311,11 +311,22 @@ func (c *Controller) GetTarget(ctx context.Context, request *ioriv1.GetTargetReq
 	if err := s.chargeRequest(ctx, caller, address, false); err != nil {
 		return nil, err
 	}
+	identity, err := s.controllerWorkloadIdentity(ctx, state, mode)
+	if err != nil {
+		return nil, err
+	}
 	current, planState, err := s.recheckControllerTarget(ctx, caller, subject, state, mode)
 	if err != nil {
 		return nil, err
 	}
-	return controllerTargetMessage(current, current.Latest, mode, planState)
+	target, err := controllerTargetMessage(current, current.Latest, mode, planState)
+	if err != nil {
+		return nil, err
+	}
+	if planState == "usable" && identity != nil && identity.GetExpiresAt().AsTime().After(time.Now()) {
+		target.LiveWorkloadIdentity = identity
+	}
+	return target, nil
 }
 
 func (s *Service) loadControllerTargetRead(ctx context.Context, caller attempt, subject, id string) (store.AssignmentState, string, error) {
@@ -339,7 +350,7 @@ func (s *Service) readRegisteredControllerAssignment(ctx context.Context, caller
 		return store.AssignmentState{}, "", storageError(err)
 	}
 	record, mode := currentControllerAssignment(state, subject)
-	if state.Address != address || !caller.mayUseControllerAssignment(record) {
+	if state.Address != address || !caller.mayUseControllerAssignment(address, record) {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
 	if err := s.checkControllerProject(ctx, caller, address.ProjectID); err != nil {
@@ -398,7 +409,7 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 		return store.AssignmentState{}, "", apierror.Dependency()
 	}
 	latest, latestMode := currentControllerAssignment(current, subject)
-	if current.Address != address || !caller.mayUseControllerAssignment(latest) {
+	if current.Address != address || !caller.mayUseControllerAssignment(address, latest) {
 		return store.AssignmentState{}, "", apierror.NotFound()
 	}
 	if latestMode != mode || !sameAssignmentPlanBasis(state, current) || !state.TrustedBuild.Equal(current.TrustedBuild) {
@@ -407,9 +418,14 @@ func (s *Service) recheckControllerTarget(ctx context.Context, caller attempt, s
 	return current, planState, nil
 }
 
-func (a attempt) mayUseControllerAssignment(record *store.AssignmentRecord) bool {
-	return record != nil && (record.ControllerHomeAccountID == "" ||
-		(a.actor.InstallationController && a.actor.AccountID == record.ControllerHomeAccountID))
+func (a attempt) mayUseControllerAssignment(address store.Address, record *store.AssignmentRecord) bool {
+	if record == nil {
+		return false
+	}
+	if record.ControllerHomeAccountID != "" {
+		return a.actor.InstallationController && a.actor.AccountID == record.ControllerHomeAccountID
+	}
+	return !a.actor.InstallationController || address.AccountID == a.actor.AccountID
 }
 
 func currentControllerAssignment(state store.AssignmentState, subject string) (*store.AssignmentRecord, string) {

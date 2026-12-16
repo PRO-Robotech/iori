@@ -1,0 +1,158 @@
+{{- if ne .Release.Namespace "prt-envoy" -}}
+  {{- fail "public-gateway must be installed in prt-envoy" -}}
+{{- end -}}
+{{- if not (has .Values.serviceType (list "ClusterIP" "NodePort" "LoadBalancer")) -}}
+  {{- fail "public-gateway serviceType must be ClusterIP, NodePort or LoadBalancer" -}}
+{{- end -}}
+{{- $settings := .Values.listeners -}}
+{{- if not (kindIs "map" $settings) -}}
+  {{- fail "public-gateway listeners must be a map" -}}
+{{- end -}}
+{{- $profiles := dict
+      "ioriApi" (dict "section" "iori-api" "namespace" "prt-iori" "required" true)
+      "ioriVaultLogin" (dict "section" "iori-vault-login" "namespace" "prt-iori")
+      "ioriRegistrationLogin" (dict "section" "iori-registration-login" "namespace" "prt-iori")
+      "kanameAuth" (dict "section" "kaname-auth" "namespace" "prt-kaname" "required" true) -}}
+{{- range $key := keys $settings -}}
+  {{- if not (hasKey $profiles $key) -}}
+    {{- fail (printf "public-gateway listeners.%s is not a platform listener" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $dns := `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$` -}}
+{{- $hosts := dict -}}
+{{- $inlineTLS := dict -}}
+{{- $listeners := list -}}
+{{- range $key, $profile := $profiles -}}
+  {{- $config := get $settings $key -}}
+  {{- $field := printf "public-gateway listeners.%s" $key -}}
+  {{- if not (kindIs "map" $config) -}}
+    {{- fail (printf "%s must be a map" $field) -}}
+  {{- end -}}
+  {{- if or $profile.required $config -}}
+    {{- range $key := keys $config -}}
+      {{- if not (has $key (list "hostname" "port" "tlsSecret" "tls")) -}}
+        {{- fail (printf "%s.%s is unsupported" $field $key) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $host := get $config "hostname" -}}
+    {{- if not (and (kindIs "string" $host) (le (len $host) 253) (contains "." $host)
+                    (regexMatch $dns $host) (not (regexMatch `^[0-9.]+$` $host))) -}}
+      {{- fail (printf "%s.hostname must be an exact DNS name" $field) -}}
+    {{- end -}}
+    {{- if hasKey $hosts $host -}}
+      {{- fail (printf "%s.hostname must be distinct from the other public listener hosts" $field) -}}
+    {{- end -}}
+    {{- $_ := set $hosts $host true -}}
+    {{- $tlsSecret := get $config "tlsSecret" -}}
+    {{- if not (and (kindIs "string" $tlsSecret) (le (len $tlsSecret) 253) (regexMatch $dns $tlsSecret)) -}}
+      {{- fail (printf "%s.tlsSecret must name a TLS Secret in prt-envoy" $field) -}}
+    {{- end -}}
+    {{- if hasKey $config "tls" -}}
+      {{- if hasKey $inlineTLS $tlsSecret -}}
+        {{- fail (printf "%s.tls repeats an inline TLS Secret name" $field) -}}
+      {{- end -}}
+      {{- include "publicGateway.validateInlineTLS" (dict "field" $field "tls" $config.tls) -}}
+      {{- $_ := set $inlineTLS $tlsSecret $config.tls -}}
+    {{- end -}}
+    {{- $port := 443 -}}
+    {{- if hasKey $config "port" -}}
+      {{- $rawPort := toString $config.port -}}
+      {{- $port = int $rawPort -}}
+      {{- if not (and (regexMatch `^[1-9][0-9]{0,4}$` $rawPort) (le $port 65535)) -}}
+        {{- fail (printf "%s.port must be an HTTPS port from 1 to 65535" $field) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $listeners = append $listeners (dict "hostname" $host "port" $port "tlsSecret" $tlsSecret
+                                          "section" $profile.section "namespace" $profile.namespace) -}}
+  {{- end -}}
+{{- end }}
+{{- range $name, $material := $inlineTLS }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $name | quote }}
+  namespace: prt-envoy
+type: kubernetes.io/tls
+immutable: true
+data:
+  tls.crt: {{ $material.certificate | b64enc | quote }}
+  tls.key: {{ $material.privateKey | b64enc | quote }}
+{{- end }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: public-gw
+  namespace: prt-envoy
+spec:
+  mergeType: StrategicMerge
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        name: public-gw-envoy
+        type: {{ .Values.serviceType }}
+  telemetry:
+    accessLog:
+      disable: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public-gw
+  namespace: prt-envoy
+spec:
+  gatewayClassName: envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: public-gw
+  listeners:
+    {{- range $listeners }}
+    - name: {{ .section }}
+      hostname: {{ .hostname | quote }}
+      protocol: HTTPS
+      port: {{ .port }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ .tlsSecret | quote }}
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace }}
+    {{- end }}
+
+{{- define "publicGateway.validateInlineTLS" -}}
+{{- $tls := .tls -}}
+{{- if not (and (kindIs "map" $tls) (eq (len $tls) 2)
+                (kindIs "string" (get $tls "certificate")) (kindIs "string" (get $tls "privateKey"))) -}}
+  {{- fail (printf "%s.tls requires a PEM certificate and privateKey" .field) -}}
+{{- end -}}
+{{- $certificate := trim $tls.certificate -}}
+{{- $key := trim $tls.privateKey -}}
+{{- $body := `(?:[A-Za-z0-9+/]+={0,2}\r?\n)+` -}}
+{{- $certBlock := printf `-----BEGIN CERTIFICATE-----\r?\n%s-----END CERTIFICATE-----` $body -}}
+{{- $certChain := printf `\A%s(?:\r?\n[[:space:]]*%s)*\z` $certBlock $certBlock -}}
+{{- $keyType := regexFind `^-----BEGIN (RSA |EC )?PRIVATE KEY-----` $key | trimPrefix "-----BEGIN " | trimSuffix "-----" -}}
+{{- $keyBlock := printf `\A-----BEGIN %s-----\r?\n%s-----END %s-----\z` $keyType $body $keyType -}}
+{{- if not (and (regexMatch $certChain $certificate) $keyType (regexMatch $keyBlock $key)) -}}
+  {{- fail (printf "%s.tls requires a PEM certificate chain and an unencrypted PEM private key" .field) -}}
+{{- end -}}
+{{- range $pem := append (regexFindAll $certBlock $certificate -1) $key -}}
+  {{- $content := regexReplaceAll `(?m)^-----(BEGIN|END) [A-Z ]+-----\r?$` $pem "" -}}
+  {{- $content = regexReplaceAll `[[:space:]]+` $content "" -}}
+  {{- if ne $content ($content | b64dec | b64enc) -}}
+    {{- fail (printf "%s.tls requires valid base64 in PEM blocks" $.field) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}

@@ -79,3 +79,74 @@ extraObjects:
             }
           }
         }
+  - apiVersion: networking.k8s.io/v1
+    kind: NetworkPolicy
+    metadata:
+      name: openbao-iori-ingress
+      namespace: prt-openbao
+    spec:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: openbao
+          app.kubernetes.io/instance: openbao
+          component: server
+      policyTypes: [Ingress]
+      ingress:
+        - ports:
+            - protocol: TCP
+              port: 8200
+          from:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-proxy
+                  app.kubernetes.io/instance: iori-proxy
+                  iori.pro-robotech.io/vault-route: "true"
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-proxy
+                  app.kubernetes.io/instance: iori-proxy
+                  iori.pro-robotech.io/vault-projection-proof: "true"
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-acl-controller
+                  app.kubernetes.io/instance: iori-acl-controller
+                  app.kubernetes.io/component: vault-projection-reconcile
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-vault-route
+                  app.kubernetes.io/instance: iori-vault-route
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-vault-route
+                  app.kubernetes.io/instance: iori-vault-workload-route
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-vault-projection-owner
+                  app.kubernetes.io/instance: iori-vault-projection-proof
+                  app.kubernetes.io/component: vault-projection-proof
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-iori
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: iori-vault-projection-owner
+                  app.kubernetes.io/instance: iori-vault-projection-reconcile
+                  app.kubernetes.io/component: vault-projection-reconcile

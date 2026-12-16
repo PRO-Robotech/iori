@@ -7,6 +7,31 @@ PREREQUISITES = HELM_SITE_DIRECTORIES[1]
 V37_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.4.tgz"
 V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
+V44_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.7.tgz"
+V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
+KANAME_INSTALLATION_SHA256 = {
+    V44_KANAME_INSTALLATION: "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839",
+    V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
+}
+V49_HELM_ADDITIONS = (
+    "deploy/iori/templates/_workload-delivery.tpl",
+    "deploy/iori/templates/_workload-guard.tpl",
+)
+
+V46_HELM_ADDITIONS = tuple(f"{PREREQUISITES}/helm/public-gateway/{name}" for name in (
+    "Chart.yaml",
+    "README.md",
+    "values.yaml",
+    "templates/gateway.yaml",
+    "tests/render.py",
+)) + (
+    "deploy/iori/templates/image-admission.yaml",
+    "deploy/iori/templates/internal-gateway.yaml",
+    "deploy/iori/tests/internal_gateway.py",
+)
+
+V44_HELM_ADDITIONS = ("deploy/iori/tests/controller_installation_workload.py",)
+
 V43_HELM_ADDITIONS = (
     "deploy/iori/templates/_vault-route.tpl",
     "deploy/iori/tests/cold_install_values.py",
@@ -183,12 +208,23 @@ HELM_ASSETS = (
 )
 
 
-def helm_assets_for_version(version):
+def kaname_installation_for_version(version):
+    if version >= 45:
+        return V45_KANAME_INSTALLATION
+    if version >= 44:
+        return V44_KANAME_INSTALLATION
     if version >= 40:
-        archive = V40_KANAME_INSTALLATION
+        return V40_KANAME_INSTALLATION
+    if version >= 39:
+        return V39_KANAME_INSTALLATION
+    return V37_KANAME_INSTALLATION
+
+
+def helm_assets_for_version(version):
+    archive = kaname_installation_for_version(version)
+    if version >= 40:
         assets = HELM_ASSETS + V40_HELM_ADDITIONS
     else:
-        archive = V39_KANAME_INSTALLATION if version >= 39 else V37_KANAME_INSTALLATION
         assets = HELM_ASSETS + LEGACY_HELM_INSTALLATION_ASSETS
     assets = tuple(archive if asset == V37_KANAME_INSTALLATION else asset for asset in assets)
     if version >= 38:
@@ -199,4 +235,10 @@ def helm_assets_for_version(version):
         assets += V42_HELM_ADDITIONS
     if version >= 43:
         assets += V43_HELM_ADDITIONS
+    if version >= 44:
+        assets += V44_HELM_ADDITIONS
+    if version >= 46:
+        assets += V46_HELM_ADDITIONS
+    if version >= 49:
+        assets += V49_HELM_ADDITIONS
     return assets

@@ -23,9 +23,10 @@ import (
 )
 
 type loginOptions struct {
-	acr       string
-	noBrowser bool
-	vault     bool
+	acr          string
+	noBrowser    bool
+	vault        bool
+	registration bool
 }
 
 type profileOptions struct {
@@ -46,6 +47,7 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 		flags.StringVar(&cmd.login.acr, "acr", "", "minimum Kaname authentication level")
 		flags.BoolVar(&cmd.login.noBrowser, "no-browser", false, "display the login URL without opening a browser")
 		flags.BoolVar(&cmd.login.vault, "vault", false, "save the separate Vault-audience credential")
+		flags.BoolVar(&cmd.login.registration, "registration", false, "save the separate Kaname registration credential")
 	} else {
 		if len(args) == 0 {
 			return *cmd, errors.New("Iori profile set requires a profile name")
@@ -75,6 +77,12 @@ func parseProfileCommand(cmd *command, flags *flag.FlagSet, args []string) (comm
 			invalid = invalid || cmd.name == "profile set"
 		}
 	})
+	if cmd.login.registration {
+		if cmd.login.acr == "" {
+			cmd.login.acr = registrationACR
+		}
+		invalid = invalid || cmd.login.vault || !acrlevel.Satisfies(cmd.login.acr, registrationACR)
+	}
 	if invalid || (cmd.name == "profile set" && (cmd.profileUpdate.apiURL == "" || cmd.profileUpdate.portalURL == "")) {
 		return *cmd, errors.New("invalid arguments for the Iori command")
 	}
@@ -131,6 +139,15 @@ func saveProfile(name string, options profileOptions) error {
 			return err
 		}
 	}
+	if configured.Registration != nil {
+		registration, err := configured.registrationLoginProfile()
+		if err != nil {
+			return err
+		}
+		if _, err := registration.verifier(); err != nil {
+			return err
+		}
+	}
 	transport, err := ioriclient.NewSingleExchangeTransport(configured.CAFile)
 	if err != nil {
 		return err
@@ -159,6 +176,9 @@ func runAuthLogin(ctx context.Context, cmd command, stdout, stderr io.Writer) in
 	}
 	if cmd.login.vault {
 		return runVaultLogin(ctx, cmd, configured, stdout, stderr)
+	}
+	if cmd.login.registration {
+		return runRegistrationLogin(ctx, cmd, configured, stdout, stderr)
 	}
 	path, err = credentialPath(cmd.profile)
 	if err != nil {
@@ -191,6 +211,10 @@ func runVaultLogin(ctx context.Context, cmd command, primary profile, stdout, st
 		fmt.Fprintln(stderr, err)
 		return 2
 	}
+	return runBoundBrowserLogin(ctx, cmd, primary, vault, path, "Vault", stdout, stderr)
+}
+
+func runBoundBrowserLogin(ctx context.Context, cmd command, primary, secondary profile, path, purpose string, stdout, stderr io.Writer) int {
 	primaryPath, err := credentialPath(cmd.profile)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -207,10 +231,10 @@ func runVaultLogin(ctx context.Context, cmd command, primary profile, stdout, st
 		if ctx.Err() != nil {
 			return ioriclient.ExitCode(ctx.Err())
 		}
-		fmt.Fprintln(stderr, "Iori Vault login requires a current Iori browser login for this profile")
+		fmt.Fprintf(stderr, "Iori %s login requires a current Iori browser login for this profile\n", purpose)
 		return 3
 	}
-	credential, err := browserLogin(ctx, vault, cmd.login, stderr)
+	credential, err := browserLogin(ctx, secondary, cmd.login, stderr)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -225,8 +249,8 @@ func runVaultLogin(ctx context.Context, cmd command, primary profile, stdout, st
 	if ctx.Err() != nil {
 		return ioriclient.ExitCode(ctx.Err())
 	}
-	if err != nil || current.SubjectID != initial.SubjectID || credential.SubjectID != current.SubjectID {
-		fmt.Fprintln(stderr, "Iori Vault login requires the same Kaname user as the current Iori browser login")
+	if err != nil || credentialActor(current) != credentialActor(initial) || credential.SubjectID != current.SubjectID {
+		fmt.Fprintf(stderr, "Iori %s login requires the same Kaname user as the current Iori browser login\n", purpose)
 		return 3
 	}
 	return writeLoginCredential(stdout, stderr, cmd.profile, path, credential)
@@ -243,41 +267,48 @@ func writeLoginCredential(stdout, stderr io.Writer, name, path string, credentia
 }
 
 func storedCredentialProvider(v *ioricred.Verifier, configured profile, path string, allowLegacyToken bool) ioriclient.CredentialProvider {
-	apiOrigin, portalOrigin, originErr := profileOrigins(configured.APIURL, configured.PortalURL)
+	source := verifiedStoredCredentialProvider(v, configured, path, allowLegacyToken)
 	return func(ctx context.Context) (ioriclient.Credential, error) {
+		verified, err := source(ctx)
+		return verified.Credential, err
+	}
+}
+
+func verifiedStoredCredentialProvider(v *ioricred.Verifier, configured profile, path string, allowLegacyToken bool) func(context.Context) (ioricred.Verified, error) {
+	apiOrigin, portalOrigin, originErr := profileOrigins(configured.APIURL, configured.PortalURL)
+	return func(ctx context.Context) (ioricred.Verified, error) {
 		if err := ctx.Err(); err != nil {
-			return ioriclient.Credential{}, err
+			return ioricred.Verified{}, err
 		}
 		raw, err := trustedfile.Read(path, 20<<10, true)
 		if err != nil {
-			return ioriclient.Credential{}, ioricred.ErrTokenFile
+			return ioricred.Verified{}, ioricred.ErrTokenFile
 		}
 		defer clear(raw)
 		if err := ctx.Err(); err != nil {
-			return ioriclient.Credential{}, err
+			return ioricred.Verified{}, err
 		}
 		if len(raw) == 0 || raw[0] != '{' {
 			if !allowLegacyToken {
-				return ioriclient.Credential{}, ioricred.ErrCredential
+				return ioricred.Verified{}, ioricred.ErrCredential
 			}
 			token, newline := bytes.CutSuffix(raw, []byte("\n"))
 			if newline {
 				token = bytes.TrimSuffix(token, []byte("\r"))
 			}
-			verified, err := v.Verify(string(token))
-			return verified.Credential, err
+			return v.Verify(string(token))
 		}
 		var saved storedCredential
 		if originErr != nil || !decodePortalJSON(raw, &saved, "apiOrigin", "portalOrigin", "accessToken", "subjectId", "clientId", "expiresAt") ||
 			saved.APIOrigin != apiOrigin || saved.PortalOrigin != portalOrigin {
-			return ioriclient.Credential{}, ioricred.ErrCredential
+			return ioricred.Verified{}, ioricred.ErrCredential
 		}
 		verified, err := v.Verify(saved.AccessToken)
 		if err != nil || verified.Credential.SubjectID != saved.SubjectID || verified.Credential.ClientID != saved.ClientID ||
 			verified.Credential.ClientID != configured.PortalClientID || !verified.ExpiresAt.Equal(saved.ExpiresAt) {
-			return ioriclient.Credential{}, ioricred.ErrCredential
+			return ioricred.Verified{}, ioricred.ErrCredential
 		}
-		return verified.Credential, nil
+		return verified, nil
 	}
 }
 

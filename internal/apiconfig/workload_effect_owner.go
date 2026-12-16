@@ -41,6 +41,7 @@ type workloadEffectConfiguration struct {
 	RetirementRuntimeOwner     *ReadOwner                        `json:"retirementRuntimeOwner,omitempty"`
 	Control                    ControllerListener                `json:"control"`
 	Controller                 effectController                  `json:"controller"`
+	ControllerHomeAccountID    string                            `json:"controllerHomeAccountId,omitempty"`
 	Slot                       effectSlot                        `json:"slot"`
 	Kubernetes                 effectKubernetes                  `json:"kubernetes"`
 	Render                     effectRendering                   `json:"render"`
@@ -56,6 +57,8 @@ type workloadEffectConfiguration struct {
 	TransitionSigner           *effectSigner                     `json:"transitionSigner,omitempty"`
 	Database                   Database                          `json:"database"`
 	WAL                        WALConfig                         `json:"wal"`
+
+	initialCreationMarker string
 }
 
 type effectRollout struct {
@@ -67,12 +70,15 @@ type effectRollout struct {
 }
 
 type workloadEffectClients struct {
-	targets             *controllertarget.Client
-	controllerTransport ownerhttp.Config
-	plans               *effectreadback.WorkloadPlanClient
-	runtime             *effectreadback.WorkloadRetirementRuntimeClient
-	permits             *rolloutbridge.PermitClient
-	wal                 *walauthority.Client
+	targets              *controllertarget.Client
+	controllerTransport  ownerhttp.Config
+	plans                controllertarget.PlanReader
+	runtime              *effectreadback.WorkloadRetirementRuntimeClient
+	permits              *rolloutbridge.PermitClient
+	wal                  *walauthority.Client
+	kubernetesCredential kubeobserve.CredentialProvider
+	beginUpdate          kubeobserve.BeginWorkloadUpdate
+	bindRenderer         func(*deploymentrender.Renderer)
 }
 
 type effectController struct {
@@ -244,7 +250,7 @@ func openWorkloadEffectOwner(ctx context.Context, path string, scoped *WorkloadE
 		}
 		metadata = &configured
 	}
-	owner, authority, release, err := cfg.openOwner(ctx, key, managedRoute, clients)
+	owner, authority, release, err := cfg.openOwner(ctx, key, managedRoute, clients, nil)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -351,7 +357,7 @@ func (cfg workloadEffectConfiguration) rolloutReader(reader http.Handler, scope 
 }
 
 func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key workloadfence.Key, managedRoute *routeledger.Scope,
-	clients workloadEffectClients) (*workloadfence.Owner, *controllertarget.Authority, func(), error) {
+	clients workloadEffectClients, initial *workloadfence.Pair) (*workloadfence.Owner, *controllertarget.Authority, func(), error) {
 	closeSteps := []func(){func() { _ = clients.targets.Close() }}
 	closed := func() {
 		for i := len(closeSteps) - 1; i >= 0; i-- {
@@ -364,7 +370,7 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 			closed()
 		}
 	}()
-	slot, render := cfg.Slot, cfg.Render
+	slot := cfg.Slot
 	object := workloadfence.Object{ClusterID: slot.ClusterID, Namespace: slot.AccountID, NamespaceUID: slot.NamespaceUID,
 		Name: slot.DeploymentName, UID: slot.DeploymentUID}
 	proofs, err := cfg.signerTrust()
@@ -376,11 +382,16 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	credential := clients.kubernetesCredential
+	if credential == nil {
+		credential = effectTokenFile(cfg.Kubernetes.TokenFile, true)
+	}
 	backend, err := kubeobserve.NewWorkloadFence(kubeobserve.WorkloadFenceConfig{
 		Config: kubeobserve.Config{Origin: cfg.Kubernetes.Origin, RootCAs: roots, Namespace: object.Namespace,
-			MatchLabels: slot.SelectorLabels, Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: budget},
-		Object: object, SlotIdentity: &kubeobserve.WorkloadSlotIdentity{
+			MatchLabels: slot.SelectorLabels, Credentials: credential, Timeout: budget},
+		Object: object, CreationMarker: cfg.initialCreationMarker, SlotIdentity: &kubeobserve.WorkloadSlotIdentity{
 			ServiceAccount: slot.ApplicationID, ServiceAccountUID: slot.ServiceAccountUID, SelectorLabels: slot.SelectorLabels},
+		BeginUpdate: clients.beginUpdate,
 	})
 	if err != nil {
 		return nil, nil, nil, err
@@ -406,14 +417,12 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 		return nil, nil, nil, err
 	}
 	closeSteps = append(closeSteps, images.Close)
-	renderer, err := deploymentrender.New(deploymentrender.Config{Key: key, Object: object, ComponentID: slot.ComponentID,
-		ServiceAccountUID: slot.ServiceAccountUID, CarrierImage: render.CarrierImage, VaultAgentImage: render.VaultAgentImage,
-		VaultAddress: render.VaultAddress, VaultTLSSecret: render.VaultTLSSecret, VaultTLSCAFile: render.VaultTLSCAFile,
-		RuntimeClassName: render.RuntimeClassName, ReadOnlyRootFilesystem: render.ReadOnlyRootFilesystem,
-		Labels: slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
-		ImageSource: images, ManagedRoute: managedRoute})
+	renderer, err := deploymentrender.New(cfg.rendererConfig(key, object, images, managedRoute))
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if clients.bindRenderer != nil {
+		clients.bindRenderer(renderer)
 	}
 	transitionProofs, err := loadWorkloadTransitionProofs(cfg.InstallationID, cfg.Proofs, cfg.TransitionProofs)
 	if err != nil {
@@ -430,11 +439,17 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 		trustedImages = trustedimage.New(registry)
 	}
 	authority, err := controllertarget.NewAuthority(controllertarget.AuthorityConfig{Key: key, Object: object,
-		ControllerID: cfg.Controller.ID, ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans,
+		ControllerID: cfg.Controller.ID, ControllerHomeAccountID: cfg.ControllerHomeAccountID,
+		ComponentID: slot.ComponentID, Targets: clients.targets, Plans: clients.plans,
 		Renderer: renderer, ManagedRoute: managedRoute, Barrier: proofs.Verifier, TransitionBarrier: transitionProofs,
 		TrustedImages: trustedImages})
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	if initial != nil {
+		if err := authority.AuthorizeGate(ctx, workloadfence.PrepareGate, key, *initial, cfg.Controller.ID); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	db, err := cfg.Database.Load()
 	if err != nil {
@@ -467,8 +482,28 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	if initial != nil {
+		if _, err := owner.Current(startup); err != nil {
+			return nil, nil, nil, err
+		}
+		if err := authority.AuthorizeGate(startup, workloadfence.PrepareGate, key, *initial, cfg.Controller.ID); err != nil {
+			return nil, nil, nil, err
+		}
+	}
 	ready = true
 	return owner, authority, closed, nil
+}
+
+func (cfg workloadEffectConfiguration) rendererConfig(key workloadfence.Key, object workloadfence.Object,
+	images deploymentrender.ImageSource, route *routeledger.Scope,
+) deploymentrender.Config {
+	slot, render := cfg.Slot, cfg.Render
+	return deploymentrender.Config{Key: key, Object: object, ComponentID: slot.ComponentID,
+		ServiceAccountUID: slot.ServiceAccountUID, CarrierImage: render.CarrierImage, VaultAgentImage: render.VaultAgentImage,
+		VaultAddress: render.VaultAddress, VaultTLSSecret: render.VaultTLSSecret, VaultTLSCAFile: render.VaultTLSCAFile,
+		RuntimeClassName: render.RuntimeClassName, ReadOnlyRootFilesystem: render.ReadOnlyRootFilesystem,
+		Labels: slot.SelectorLabels, RunAsUser: int64(render.RunAsUser), RunAsGroup: int64(render.RunAsGroup),
+		ImageSource: images, ManagedRoute: route}
 }
 
 func (cfg workloadEffectConfiguration) effectClients(budget time.Duration, scopedPeers ...string) (workloadEffectClients, error) {
@@ -559,9 +594,13 @@ func (cfg workloadEffectConfiguration) effectClients(budget time.Duration, scope
 			return clients, err
 		}
 	}
+	home := cfg.ControllerHomeAccountID
+	if home == "" {
+		home = cfg.Slot.AccountID
+	}
 	clients.targets, err = controllertarget.Open(controllertarget.Config{Origin: grpc.Origin, PeerURI: grpc.PeerURI, RootCAs: grpc.RootCAs,
 		ClientCertificate: grpc.ClientCertificate, Timeout: budget, Credential: effectTokenFile(cfg.Controller.BearerFile, false),
-		ControllerID: cfg.Controller.ID, AccountID: cfg.Slot.AccountID, PrivateAudience: cfg.Controller.PrivateAudience})
+		ControllerID: cfg.Controller.ID, AccountID: home, PrivateAudience: cfg.Controller.PrivateAudience})
 	clients.controllerTransport = grpc
 	return clients, err
 }

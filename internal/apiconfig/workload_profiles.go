@@ -160,23 +160,29 @@ func (cfg workloadKubernetesReader) load(cluster string, budget time.Duration) (
 	if !validMaterialPath(cfg.ReadTokenFile) {
 		return nil, errors.New("invalid Kubernetes workload identity reader credential path")
 	}
+	return cfg.loadWithCredential(cluster, budget, func(ctx context.Context) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		raw, err := readMaterial(cfg.ReadTokenFile, 16<<10, true)
+		defer clear(raw)
+		if err != nil {
+			return "", errors.New("cannot load workload profile Kubernetes reader credential")
+		}
+		return string(bytes.TrimSpace(raw)), nil
+	})
+}
+
+func (cfg workloadKubernetesReader) loadWithCredential(cluster string, budget time.Duration,
+	credential kubeobserve.CredentialProvider,
+) (*kubeobserve.ProfileIdentityReader, error) {
 	kubeRoots, err := LoadRoots(cfg.CAFile)
 	if err != nil {
 		return nil, errors.New("cannot load workload profile Kubernetes CA")
 	}
 	return kubeobserve.NewProfileIdentityReader(kubeobserve.ProfileIdentityConfig{
 		ClusterID: cluster, Origin: cfg.Origin, RootCAs: kubeRoots, Timeout: budget,
-		Credentials: func(ctx context.Context) (string, error) {
-			if err := ctx.Err(); err != nil {
-				return "", err
-			}
-			raw, err := readMaterial(cfg.ReadTokenFile, 16<<10, true)
-			defer clear(raw)
-			if err != nil {
-				return "", errors.New("cannot load workload profile Kubernetes reader credential")
-			}
-			return string(bytes.TrimSpace(raw)), nil
-		},
+		Credentials: credential,
 	})
 }
 

@@ -182,17 +182,48 @@ func (o *Operations) authorizeReceipt(ctx context.Context, caller attempt, scope
 		if app == expected {
 			return nil
 		}
+	case store.EnrollWorkloadIdentityRPC:
+		if !s.WorkloadEnrollmentEnabled() {
+			return apierror.NotFound()
+		}
+		row, err := s.authorizeWorkloadEnrollment(ctx, caller, expected.ApplicationID)
+		if err != nil {
+			return err
+		}
+		if row.Address == expected {
+			return nil
+		}
 	case store.ConfirmApplicationRPC, store.ConfirmEnvironmentRPC:
+		cfg := s.confirmation
+		if cfg == nil {
+			return apierror.NotFound()
+		}
 		id := expected.ApplicationID
 		if scope.RPC == store.ConfirmEnvironmentRPC {
 			id = expected.EnvironmentID
 		}
-		row, _, err := s.authorizeConfirmation(ctx, caller, scope.RPC, id)
+		row, err := cfg.repo.GetRegistration(ctx, scope.RPC, id)
+		if err != nil {
+			return storageError(err)
+		}
+		if row.Address != expected || !row.Confirmed || !row.ParentConfirmed {
+			return apierror.NotFound()
+		}
+		if !row.NativeSourceVersion.IsZero() {
+			if err := s.authorizeNativeConfirmation(ctx, caller, scope.RPC, row); err != nil {
+				return err
+			}
+			query := cfg.nativeRegistrationQuery(caller, scope.RPC, row, row.NativeSourceVersion)
+			if err := registrationReadError(cfg.checkRegistry(ctx, query), true); err != nil {
+				return err
+			}
+			return s.authorizeNativeConfirmation(ctx, caller, scope.RPC, row)
+		}
+		row, _, err = s.authorizeConfirmation(ctx, caller, scope.RPC, id)
 		if err != nil {
 			return err
 		}
 		if row.Address == expected && row.Confirmed && (scope.RPC == store.ConfirmApplicationRPC || row.ParentConfirmed) {
-			cfg := s.confirmation
 			query, _ := registrationQuery(scope.RPC, row, cfg.config.ModelRevision, cfg.config.ModelDigest, caller.requestID)
 			return registrationReadError(cfg.checkRegistry(ctx, query), true)
 		}
@@ -255,6 +286,13 @@ func operationMessage(receipt *store.Receipt) (*operation.Operation, error) {
 	case store.CreateEnvironmentRPC:
 		description = "Reserve environment"
 		result = &ioriv1.EnvironmentReservationReceipt{CommittedAt: at, Environment: environment}
+	case store.EnrollWorkloadIdentityRPC:
+		if receipt.Result != store.ResultWorkloadEnrolled || address.EnvironmentID != "" {
+			return nil, apierror.Dependency()
+		}
+		description = "Enroll application workload identity"
+		result = &ioriv1.WorkloadEnrollmentReceipt{CommittedAt: at, Result: receipt.Result,
+			Application: &ioriv1.ApplicationAddress{AccountId: address.AccountID, ProjectId: address.ProjectID, ApplicationId: address.ApplicationID}}
 	case store.ConfirmApplicationRPC, store.ConfirmEnvironmentRPC:
 		description = "Confirm resource registration"
 		registrationAddress := &ioriv1.RegistrationAddress{

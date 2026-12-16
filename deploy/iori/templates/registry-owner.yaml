@@ -74,6 +74,27 @@
 {{- if and (hasKey $proxy "enabled") (not (kindIs "bool" $proxy.enabled)) -}}
 {{- fail "proxy.enabled must be a boolean" -}}
 {{- end -}}
+{{- $fence := $proxy.fence | default dict -}}
+{{- if and (hasKey $fence "enabled") (not (kindIs "bool" $fence.enabled)) -}}
+{{- fail "proxy.fence.enabled must be a boolean" -}}
+{{- end -}}
+{{- if and $fence.enabled (not $proxy.enabled) -}}
+{{- fail "proxy.fence requires proxy.enabled" -}}
+{{- end -}}
+{{- $guard := $proxy.workloadGuard | default dict -}}
+{{- if and (hasKey $guard "enabled") (not (kindIs "bool" $guard.enabled)) -}}
+{{- fail "proxy.workloadGuard.enabled must be a boolean" -}}
+{{- end -}}
+{{- if and $guard.enabled (not $proxy.enabled) -}}
+{{- fail "proxy.workloadGuard requires proxy.enabled" -}}
+{{- end -}}
+{{- $delivery := $proxy.workloadDelivery | default dict -}}
+{{- if and (hasKey $delivery "enabled") (not (kindIs "bool" $delivery.enabled)) -}}
+{{- fail "proxy.workloadDelivery.enabled must be a boolean" -}}
+{{- end -}}
+{{- if and $delivery.enabled (not (and $proxy.enabled $guard.enabled)) -}}
+{{- fail "proxy.workloadDelivery requires the native proxy.workloadGuard profile" -}}
+{{- end -}}
 {{- if $proxy.enabled -}}
 {{- include "iori.proxy" . }}
 {{- else if $owner.enabled -}}

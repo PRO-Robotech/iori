@@ -34,20 +34,22 @@ import (
 )
 
 type workloadDeliveryOwnerConfiguration struct {
-	Version           int                          `json:"version"`
-	InstallationID    string                       `json:"installationId"`
-	Timeout           Duration                     `json:"timeout"`
-	Listen            HTTPSListener                `json:"listen"`
-	KanameIssuer      string                       `json:"kanameIssuer"`
-	Kaname            KanameAdmission              `json:"kaname"`
-	KanameTokenCAFile string                       `json:"kanameTokenCaFile"`
-	TokenReview       workloadDeliveryTokenReview  `json:"tokenReview"`
-	ProfileID         string                       `json:"profileId"`
-	ProfileDigest     string                       `json:"profileDigest"`
-	ObservationVault  workloadDeliveryVault        `json:"observationVault"`
-	Observation       protectedWorkloadObservation `json:"observation"`
-	Routes            []workloadDeliveryGuardRoute `json:"routes"`
-	JobIssuance       *jobIssuanceConfiguration    `json:"jobIssuance,omitempty"`
+	Version           int                             `json:"version"`
+	InstallationID    string                          `json:"installationId"`
+	Timeout           Duration                        `json:"timeout"`
+	Listen            HTTPSListener                   `json:"listen"`
+	KanameIssuer      string                          `json:"kanameIssuer"`
+	Kaname            KanameAdmission                 `json:"kaname"`
+	KanameTokenCAFile string                          `json:"kanameTokenCaFile"`
+	TokenReview       workloadDeliveryTokenReview     `json:"tokenReview"`
+	ProfileID         string                          `json:"profileId"`
+	ProfileDigest     string                          `json:"profileDigest"`
+	ObservationVault  workloadDeliveryVault           `json:"observationVault"`
+	Observation       protectedWorkloadObservation    `json:"observation"`
+	Routes            []workloadDeliveryGuardRoute    `json:"routes"`
+	JobIssuance       *jobIssuanceConfiguration       `json:"jobIssuance,omitempty"`
+	ClusterID         string                          `json:"clusterId,omitempty"`
+	NativeObservation *nativeVaultWorkloadObservation `json:"nativeObservation,omitempty"`
 }
 
 type jobIssuanceConfiguration struct {
@@ -85,6 +87,13 @@ func OpenWorkloadDeliveryOwner(ctx context.Context, path string) (*http.Server, 
 	if err != nil {
 		return nil, nil, err
 	}
+	if cfg.NativeObservation != nil {
+		release, err := cfg.installNative(ctx, server)
+		if err != nil {
+			return nil, nil, err
+		}
+		return server, release, nil
+	}
 	release, err := cfg.install(ctx, server)
 	if err != nil {
 		return nil, nil, err
@@ -109,10 +118,16 @@ func loadWorkloadDeliveryOwnerConfiguration(path string) (workloadDeliveryOwnerC
 }
 
 func (cfg workloadDeliveryOwnerConfiguration) validate() error {
-	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.Observation.Slot.ClusterID) ||
+	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.clusterID()) ||
 		!jwsv1.ValidID(cfg.ProfileID) || !workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) ||
 		cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > vaultkv.MaxOperationTime {
 		return errors.New("workload delivery owner requires version 1, exact installation and profile pins, and an upstream timeout up to 3s")
+	}
+	if cfg.NativeObservation != nil {
+		return cfg.validateNative()
+	}
+	if cfg.ClusterID != "" {
+		return errors.New("native cluster and Vault profile pins require native workload observation")
 	}
 	if !exactHTTPSOrigin(cfg.KanameIssuer) || !validMaterialPath(cfg.KanameTokenCAFile) ||
 		!workloaddelivery.ValidSubjectTokenAudience(cfg.Kaname.Audience) || cfg.Kaname.Audience == cfg.KanameIssuer ||
@@ -362,7 +377,7 @@ func (cfg workloadDeliveryOwnerConfiguration) openRoutes(budget time.Duration) (
 			return nil, nil, nil, err
 		}
 		signer, err := loadWorkloadDeliverySigner(route.Signer, workloadgrant.Config{
-			InstallationID: cfg.InstallationID, ClusterID: cfg.Observation.Slot.ClusterID,
+			InstallationID: cfg.InstallationID, ClusterID: cfg.clusterID(),
 			ProfileID: cfg.ProfileID, ProfileDigest: cfg.ProfileDigest, Audience: route.ProofAudience,
 			OAuthIssuer: cfg.KanameIssuer, VaultAudience: cfg.Kaname.Audience, Endpoint: endpoint, JobTargetID: cfg.Observation.jobTargetID(),
 		})

@@ -9,12 +9,23 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 )
 
 var errReservationWait = errors.New("Iori reservations do not wait for an application revision")
+
+type nativeRegistrationDriver struct {
+	pin                     cliintent.NativeRegistrationPin
+	registerChild           func(context.Context, ioriclient.NativeRegistrationWrite, string) (time.Time, ioriclient.ResponseMeta, error)
+	unavailable             error
+	workloadIdentity        *workloadIdentityRegistration
+	workloadIdentityErr     error
+	registrationCredentials ioriclient.CredentialProvider
+}
 
 func parseRegistrationCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
 	var input ioriclient.ReservationInput
@@ -26,6 +37,7 @@ func parseRegistrationCommand(cmd *command, flags *flag.FlagSet, args []string) 
 	}
 	flags.StringVar(&input.Name, "name", "", "resource name")
 	flags.StringVar(&cmd.intentFile, "intent-file", "", "reservation recovery file")
+	flags.BoolVar(&cmd.reserveOnly, "reserve-only", false, "return the reserved IDs before registering with Kaname")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
 		return *cmd, err
 	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" {
@@ -46,12 +58,27 @@ func parseRegistrationCommand(cmd *command, flags *flag.FlagSet, args []string) 
 }
 
 func reserve(ctx context.Context, session profileSession, cmd command, stderr io.Writer) (mutationResult, error) {
+	if driver := session.nativeRegistration; driver != nil {
+		if driver.unavailable != nil {
+			return mutationResult{}, driver.unavailable
+		}
+		if cmd.name == "app create" && driver.workloadIdentityErr != nil {
+			return mutationResult{}, driver.workloadIdentityErr
+		}
+	}
 	journal, err := cliintent.CreateReservation(ctx, cmd.intentFile, session.client.Origin(), session.actor, cmd.reservation)
 	if err != nil {
 		return mutationResult{}, err
 	}
 	defer journal.Close()
-	return applyReservation(ctx, session, journal, cmd.reservation, stderr)
+	if err := bindNativeRegistration(session.nativeRegistration, journal); err != nil {
+		return mutationResult{}, err
+	}
+	result, err := applyReservation(ctx, session, journal, cmd.reservation, stderr)
+	if cmd.reserveOnly {
+		return result, err
+	}
+	return finishReservation(ctx, session, journal, result, err)
 }
 
 func applyReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
@@ -79,6 +106,16 @@ func applyReservation(ctx context.Context, session profileSession, journal *clii
 func resumeReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
 	record cliintent.Record, stderr io.Writer,
 ) (mutationResult, error) {
+	if err := bindNativeRegistration(session.nativeRegistration, journal); err != nil {
+		return mutationResult{}, err
+	}
+	result, err := recoverReservation(ctx, session, journal, record, stderr)
+	return finishReservation(ctx, session, journal, result, err)
+}
+
+func recoverReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
+	record cliintent.Record, stderr io.Writer,
+) (mutationResult, error) {
 	write, err := record.ReservationRequest()
 	if err != nil {
 		return mutationResult{}, err
@@ -99,4 +136,105 @@ func resumeReservation(ctx context.Context, session profileSession, journal *cli
 			fmt.Errorf("%w (%s)", errSavedConflict, record.Attempt.Conflict)
 	}
 	return applyReservation(ctx, session, journal, write, stderr)
+}
+
+func bindNativeRegistration(driver *nativeRegistrationDriver, journal *cliintent.Journal) error {
+	if driver == nil {
+		if journal.Record().NativeRegistration != nil {
+			return fmt.Errorf("%w: this Iori intent requires its Kaname registration profile", cliintent.ErrIdentityMismatch)
+		}
+		return nil
+	}
+	if driver.unavailable != nil {
+		return driver.unavailable
+	}
+	if driver.registerChild == nil {
+		return cliintent.ErrInvalidRecord
+	}
+	record := journal.Record()
+	pin := driver.pin
+	if record.Kind == cliintent.ReserveApplication {
+		if driver.workloadIdentityErr != nil {
+			return driver.workloadIdentityErr
+		}
+		if workload := driver.workloadIdentity; workload != nil {
+			pin.WorkloadTrustDigest = workload.trustDigest
+			pin.WorkloadClusterID = workload.clusterID
+		}
+	}
+	return journal.PinNativeRegistration(pin)
+}
+
+func finishReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
+	result mutationResult, err error,
+) (mutationResult, error) {
+	if session.nativeRegistration == nil {
+		return result, err
+	}
+	if err != nil {
+		return mutationResult{meta: result.meta}, err
+	}
+	record := journal.Record()
+	if record.Receipt == nil || record.NativeRegistration == nil {
+		return mutationResult{}, cliintent.ErrInvalidRecord
+	}
+	if record.Kind == cliintent.ReserveApplication && record.NativeRegistration.Application.OperationID == "" {
+		result, err := confirmNativeStage(ctx, session, journal, cliintent.NativeApplication)
+		if err != nil {
+			return result, err
+		}
+	}
+	// This repeats the exact final confirmation for a completed intent.
+	// The Iori server rechecks current access and the live Kaname registration.
+	result, err = confirmNativeStage(ctx, session, journal, cliintent.NativeEnvironment)
+	if err != nil || record.Kind != cliintent.ReserveApplication || session.nativeRegistration.workloadIdentity == nil {
+		return result, err
+	}
+	if meta, err := session.nativeRegistration.workloadIdentity.register(ctx, journal, session.actor.SubjectID); err != nil {
+		result.meta = meta
+		return result, err
+	}
+	if meta, err := enrollWorkloadIdentity(ctx, journal, session.client, session.nativeRegistration.registrationCredentials); err != nil {
+		result.meta = meta
+		return result, err
+	}
+	return result, nil
+}
+
+func confirmNativeStage(ctx context.Context, session profileSession, journal *cliintent.Journal,
+	stage cliintent.NativeStage,
+) (mutationResult, error) {
+	record := journal.Record()
+	application := stage == cliintent.NativeApplication
+	write, err := ioriclient.PrepareNativeRegistration(record.Receipt.ReservationTarget.Address(), application)
+	if err != nil {
+		return mutationResult{}, err
+	}
+	progress := record.NativeRegistration.Environment
+	if application {
+		progress = record.NativeRegistration.Application
+	}
+	version, saved := registrationversion.Parse(progress.Version)
+	if !saved {
+		var meta ioriclient.ResponseMeta
+		version, meta, err = session.nativeRegistration.registerChild(ctx, write, session.actor.SubjectID)
+		if err != nil {
+			return mutationResult{meta: meta}, err
+		}
+		if err := journal.SaveNativeRegistrationVersion(stage, version); err != nil {
+			return mutationResult{meta: meta}, err
+		}
+	}
+	key, err := journal.Record().NativeRegistrationKey(stage)
+	if err != nil {
+		return mutationResult{}, err
+	}
+	op, meta, err := session.client.ConfirmRegistration(ctx, write, version, key, session.actor.SubjectID)
+	if err != nil {
+		return mutationResult{meta: meta}, err
+	}
+	if err := journal.SaveNativeRegistrationConfirmation(stage, op.GetId(), meta.RequestID); err != nil {
+		return mutationResult{meta: meta}, err
+	}
+	return mutationResult{operation: op, meta: meta}, nil
 }

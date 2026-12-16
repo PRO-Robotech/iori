@@ -8,14 +8,31 @@ true
 
 {{- define "iori.databaseClientsSelectors" -}}
 {{- $clients := list (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api") -}}
+{{- with (include "iori.workloadJournalPeerLabels" .) -}}
+  {{- $clients = append $clients (. | fromJson) -}}
+{{- end -}}
 {{- if .Values.vaultRoute.enabled -}}
   {{- $clients = append $clients (include "iori.vaultRoutePeerLabels" . | fromJson) -}}
+{{- end -}}
+{{- $proxy := .Values.proxy | default dict -}}
+{{- if ($proxy.fence | default dict).enabled -}}
+  {{- $clients = append $clients (include "iori.workloadFenceReadbackLabels" . | fromJson) -}}
+{{- end -}}
+{{- if ($proxy.workloadGuard | default dict).enabled -}}
+  {{- $clients = append $clients (include "iori.workloadGuardLabels" . | fromJson) -}}
 {{- end -}}
 {{- $callers := (.Values.walOwner | default dict).allowedCallers | default dict -}}
 {{- range (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $callers) | fromJsonArray) -}}
   {{- $clients = append $clients .podSelector.matchLabels -}}
 {{- end -}}
 {{- $clients | toJson -}}
+{{- end -}}
+
+{{- define "iori.workloadJournalPeerLabels" -}}
+{{- $controller := .Values.assignmentController | default dict -}}
+{{- if and $controller.enabled ($controller.workloadJournal | default dict).enabled -}}
+  {{- dict "app.kubernetes.io/name" "iori-controller" "app.kubernetes.io/instance" "iori-controller" | toJson -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "iori.databaseClientsContainer" -}}

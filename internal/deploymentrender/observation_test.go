@@ -104,6 +104,17 @@ func verifyAdmittedDirectDelivery(t *testing.T, federated bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	approval, template := launch.DirectDeploymentApproval()
+	if approval == nil || approval.Namespace != cfg.Object.Namespace || approval.LaunchPlanDigest != plan.LaunchPlanDigest ||
+		!bytes.Equal(template, change.Template) {
+		t.Fatal("the Deployment approval did not carry the same rendered template")
+	}
+	template[0] = 0
+	approval.ApplicationArgs[0] = "changed"
+	again, sealed := launch.DirectDeploymentApproval()
+	if !bytes.Equal(sealed, change.Template) || again.ApplicationArgs[0] == "changed" {
+		t.Fatal("the returned approval exposed the renderer's state")
+	}
 	var pod map[string]any
 	if err := json.Unmarshal(change.Template, &pod); err != nil {
 		t.Fatal(err)

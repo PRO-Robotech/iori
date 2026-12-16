@@ -7,6 +7,7 @@ package publication
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,9 +15,14 @@ import (
 	"testing"
 
 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/modulecatalog"
+	"github.com/PRO-Robotech/kaname/internal/apps/kaname/moduleroles"
+	"github.com/PRO-Robotech/kaname/internal/apps/kaname/seed"
 	"github.com/PRO-Robotech/kaname/internal/authzmodel"
 	"github.com/PRO-Robotech/kaname/internal/authzplan"
+	"github.com/PRO-Robotech/kaname/internal/catalog"
+	"github.com/PRO-Robotech/kaname/internal/domain"
 	"github.com/PRO-Robotech/kaname/internal/manifest"
+	"github.com/PRO-Robotech/kaname/internal/servicemanifest"
 	"gopkg.in/yaml.v3"
 )
 
@@ -64,16 +70,17 @@ type openAPIDocument struct {
 }
 
 type resourcePolicy struct {
-	name    string
-	pointer string
-	parent  string
+	name        string
+	pointer     string
+	parent      string
+	maxChildren int32
 }
 
 var resources = map[string]resourcePolicy{
-	"iori_application": {"application", "project", "project"},
-	"iori_environment": {"environment", "parent", "iori_application"},
-	"iori_secret":      {"secret", "parent", "iori_environment"},
-	"iori_config":      {"config", "parent", "iori_environment"},
+	"iori_application": {"application", "parent", "project", 500},
+	"iori_environment": {"environment", "parent", "iori_application", 100},
+	"iori_secret":      {"secret", "parent", "iori_environment", 0},
+	"iori_config":      {"config", "parent", "iori_environment", 0},
 }
 
 type verbKey struct {
@@ -95,17 +102,35 @@ func TestIoriPublication(t *testing.T) {
 	t.Run("installation registration identities", checkInstallationIdentities)
 
 	data := readIoriFile(t, "deploy/kaname/iori.iam.yaml")
-	module, err := modulecatalog.ParseCatalogPublicationDocument("iori", data, 1<<20)
+	module, err := manifest.Load(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 4 {
-		t.Fatalf("expected Iori action catalog revision 4, got %d", revision)
+	if revision, declared := module.Revision(); !declared || revision != 6 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 6, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("owner role definitions", func(t *testing.T) { checkDeclaredRoles(t, module, rowset) })
+	t.Run("resource publication excludes owner roles", func(t *testing.T) {
+		if _, err := modulecatalog.ParseCatalogPublicationDocument("iori", data, 1<<20); err == nil || !strings.Contains(err.Error(), "roles:") {
+			t.Fatalf("expected the resource publication API to reject the owner role section, got %v", err)
+		}
+		var actionOnly map[string]any
+		if err := yaml.Unmarshal(data, &actionOnly); err != nil {
+			t.Fatal(err)
+		}
+		delete(actionOnly, "roles")
+		document, err := yaml.Marshal(actionOnly)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := modulecatalog.ParseCatalogPublicationDocument("iori", document, 1<<20); err != nil {
+			t.Fatal(err)
+		}
+	})
 	part, err := modulecatalog.NewBaselinePublishedPart("iori", data)
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +153,70 @@ func TestIoriPublication(t *testing.T) {
 	expected := expectedVerbs(t, policy, plans)
 	checkCatalog(t, module, rowset, expected, plans)
 	t.Logf("compared %d HTTP paths, %d private RPCs, %d catalog types and %d exact actor grants", len(api.Paths), len(api.Private), len(rowset.Resources), len(expected))
+}
+
+func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecatalog.Declared) {
+	t.Helper()
+	if module.Seed != nil {
+		t.Fatal("Iori role delivery must contain definitions without seed grants")
+	}
+	registry, err := seed.LoadPermissionRegistry(t.Context(), slog.New(slog.DiscardHandler))
+	if err != nil {
+		t.Fatal(err)
+	}
+	iam, err := servicemanifest.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	iamRows, err := modulecatalog.RowsOf(iam)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rights, _, _, err := moduleroles.BuildCatalogRightsExport(catalog.Rows{
+		Modules:   []string{iamRows.Module, rows.Module},
+		Resources: append(iamRows.Resources, rows.Resources...),
+		Verbs:     append(iamRows.Verbs, rows.Verbs...),
+	}, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roles, skipped, err := moduleroles.CompileClusterRoles(module, "iori", rights)
+	if err != nil || skipped != 0 || len(roles) != 2 {
+		t.Fatalf("expected two compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
+	}
+	byName := make(map[domain.RoleName]domain.Role, len(roles))
+	for _, role := range roles {
+		if !role.IsSystem || role.ClusterID != domain.ClusterSingletonID || role.OwnerModule != "iori" {
+			t.Fatalf("unexpected definition tier or owner for %s", role.Name)
+		}
+		byName[role.Name] = role
+	}
+	operator := byName["iori.operator"]
+	controller := byName["iori.controller"]
+	if operator.ID != "role02c272c55c094e54" || controller.ID != "rol862867c9af78ae1ff" {
+		t.Fatalf("unexpected canonical role IDs: operator=%q controller=%q", operator.ID, controller.ID)
+	}
+	checkRules := func(role domain.Role, expected []domain.Rule) {
+		t.Helper()
+		if !slices.EqualFunc(role.Rules, expected, func(a, b domain.Rule) bool { return a.Fingerprint() == b.Fingerprint() }) {
+			t.Errorf("unexpected compiled rules for %s: %+v", role.Name, role.Rules)
+		}
+	}
+	checkRules(operator, []domain.Rule{
+		{Module: "iori", Resources: []string{"application"}, Verbs: []string{
+			"confirmapplicationregistration", "confirmenvironmentregistration", "listenvironments", "readapplication", "readdraft", "reserveenvironment",
+		}},
+		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{
+			"assigncontroller", "createconfig", "createsecret", "listconfigs", "listsecrets", "readapplicationlogs", "readassignment", "readaudit",
+			"readbuildlogs", "readdatabaselogs", "readenvironment", "readingresslogs", "readrevisionstatus", "readspechistory", "requestdatabase", "writespec",
+		}, Children: []domain.Rule{
+			{Resources: []string{"secret"}, Verbs: []string{"deletesecret", "readsecret", "readsecretvalue", "updatesecret", "usesecret"}},
+			{Resources: []string{"config"}, Verbs: []string{"deleteconfig", "readconfig", "readconfigvalues", "updateconfig", "useconfig"}},
+		}},
+	})
+	checkRules(controller, []domain.Rule{
+		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{"readcontrollertarget", "reportassignmentbarrier", "reportstatus"}},
+	})
 }
 
 func checkInstallationIdentities(t *testing.T) {
@@ -403,10 +492,19 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 			t.Errorf("unexpected module resource or registration hierarchy: %s (%s)", resource.Name, resource.ObjectType)
 			continue
 		}
-		if resource.BaseRoles || resource.PassesPublicRead() || resource.ChildRegistration != nil || len(resource.Writes) != 0 ||
+		if resource.BaseRoles || resource.PassesPublicRead() || len(resource.Writes) != 0 ||
 			len(resource.Relations) != 0 || len(resource.Cascade) != 0 || len(resource.Tiers) != 0 ||
 			len(resource.ContainerVerbs) != 0 || len(resource.GrantVerbs) != 0 || len(resource.Subjects) != 0 {
 			t.Errorf("%s has unexpected additional grant, inheritance, or registration policy", resource.ObjectType)
+		}
+		rule := resource.ChildRegistration
+		if spec.maxChildren == 0 {
+			if rule != nil {
+				t.Errorf("%s unexpectedly permits direct native registration", resource.ObjectType)
+			}
+		} else if rule == nil || !rule.ProjectScoped || rule.MaxChildren != spec.maxChildren ||
+			rule.MaxCreates != 20 || rule.WindowSeconds != 60 || rule.Verb != "" || rule.ParentSegments != 0 {
+			t.Errorf("%s must declare bounded registration in its canonical Project", resource.ObjectType)
 		}
 		for _, verb := range resource.Verbs {
 			key := verbKey{resource.ObjectType, verb.Name}

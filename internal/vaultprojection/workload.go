@@ -35,8 +35,10 @@ const (
 )
 
 func NewWorkloadReader(slot *WorkloadSlot, applied *Reader) (*WorkloadReader, error) {
-	if slot == nil || applied == nil || slot.config.InstallationID != applied.config.InstallationID ||
+	if slot == nil || applied == nil || (slot.deploy != nil && slot.deploy.managedACL != nil) ||
+		slot.config.InstallationID != applied.config.InstallationID ||
 		slot.config.ProfileDigest != applied.config.ProfileDigest || slot.config.Endpoint != applied.config.Endpoint ||
+		slot.config.WorkloadClients[slot.key.SubjectID] != applied.config.WorkloadClients[slot.key.SubjectID] ||
 		!slices.Equal(slot.config.DatabaseMounts, applied.config.DatabaseMounts) {
 		return nil, ErrProjectionUnavailable
 	}
@@ -139,7 +141,7 @@ type WorkloadInventory struct {
 }
 
 func NewWorkloadInventory(base DesiredSource, slots ...*WorkloadSlot) (*WorkloadInventory, error) {
-	if base == nil || len(slots) == 0 {
+	if len(slots) == 0 {
 		return nil, ErrProjectionUnavailable
 	}
 	inventory := &WorkloadInventory{base: base, slots: make(map[ProjectionKey][]*WorkloadSlot)}
@@ -159,6 +161,10 @@ func NewWorkloadInventory(base DesiredSource, slots ...*WorkloadSlot) (*Workload
 		if _, exists := seen[where]; exists {
 			return nil, ErrProjectionUnavailable
 		}
+		if siblings := inventory.slots[slot.key]; len(siblings) != 0 &&
+			siblings[0].config.WorkloadClients[slot.key.SubjectID] != slot.config.WorkloadClients[slot.key.SubjectID] {
+			return nil, ErrProjectionUnavailable
+		}
 		seen[where] = struct{}{}
 		inventory.slots[slot.key] = append(inventory.slots[slot.key], slot)
 	}
@@ -166,26 +172,56 @@ func NewWorkloadInventory(base DesiredSource, slots ...*WorkloadSlot) (*Workload
 }
 
 func (s *WorkloadInventory) ReadDesired(ctx context.Context, key ProjectionKey) (Desired, error) {
-	desired, err := s.base.ReadDesired(ctx, key)
-	if err != nil || desired.Key != key || ctx.Err() != nil {
+	return s.readDesired(ctx, key, nil)
+}
+
+func (s *WorkloadInventory) readDesired(ctx context.Context, key ProjectionKey, excluded *WorkloadSlot) (Desired, error) {
+	if ctx.Err() != nil {
 		return Desired{}, ErrProjectionUnavailable
 	}
-	desired.Rules = slices.Clone(desired.Rules)
-	for _, slot := range s.slots[key] {
-		current, err := slot.current(ctx)
+	slots := s.slots[key]
+	desired := Desired{Key: key}
+	if len(slots) != 0 {
+		desired.WorkloadClientID = slots[0].config.WorkloadClients[key.SubjectID]
+	}
+	if desired.WorkloadClientID == "" {
+		if s.base == nil {
+			return Desired{}, ErrProjectionUnavailable
+		}
+		var err error
+		desired, err = s.base.ReadDesired(ctx, key)
+		if err != nil || desired.Key != key || desired.WorkloadClientID != "" || ctx.Err() != nil {
+			return Desired{}, ErrProjectionUnavailable
+		}
+		desired.Rules = slices.Clone(desired.Rules)
+	}
+	for _, slot := range slots {
+		if slot == excluded {
+			continue
+		}
+		rules, err := slot.reconcileRules(ctx)
 		if err != nil {
 			return Desired{}, err
 		}
-		if current == nil {
-			continue
-		}
-		allowed, _, err := slot.authorize(ctx, current)
-		if err != nil || ctx.Err() != nil {
-			return Desired{}, ErrProjectionUnavailable
-		}
-		if allowed {
-			desired.Rules = append(desired.Rules, current.rules...)
-		}
+		desired.Rules = append(desired.Rules, rules...)
 	}
 	return desired, nil
+}
+
+func (s *WorkloadSlot) reconcileRules(ctx context.Context) ([]vaultgrant.ACLProfile, error) {
+	if s.deploy != nil && s.deploy.managedACL != nil {
+		return s.managedDeploymentRules(ctx)
+	}
+	current, err := s.current(ctx)
+	if err != nil || current == nil {
+		return nil, err
+	}
+	allowed, _, err := s.authorize(ctx, current)
+	if err != nil || ctx.Err() != nil {
+		return nil, ErrProjectionUnavailable
+	}
+	if !allowed {
+		return nil, nil
+	}
+	return current.rules, nil
 }

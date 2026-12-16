@@ -14,7 +14,7 @@ import yaml
 
 
 HERE = Path(__file__).resolve().parent
-REVISION = "5f65479bad8190bcb8323d01e03879434aa99f6f"
+REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 CHART_TREE = "71be0a69e66e70a7137723524aff909d823e88a6"
 
 
@@ -41,6 +41,9 @@ def normalize_package(package, destination):
 
 
 def assemble(repository, output):
+    chart = yaml.safe_load((HERE / "Chart.yaml").read_text())
+    if chart["appVersion"] != REVISION:
+        raise ValueError("Chart appVersion differs from the pinned Kaname revision")
     git = ["git", "-C", str(repository)]
     tree = subprocess.check_output(git + ["rev-parse", f"{REVISION}:deploy"], text=True).strip()
     if tree != CHART_TREE:

@@ -31,9 +31,12 @@ type requestError struct {
 	message   string
 	code      int
 	ambiguous bool
+	cause     error
 }
 
 func (e *requestError) Error() string { return e.message }
+
+func (e *requestError) Unwrap() error { return e.cause }
 
 func (e *requestError) Is(target error) bool {
 	return e.ambiguous && target == ErrAmbiguous

@@ -6,6 +6,7 @@ package apiconfig
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"io"
@@ -16,11 +17,13 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 const deploymentReadbackPath = "/v1/kubernetes/deployment:observe"
@@ -48,10 +51,24 @@ type deploymentReadbackConfiguration struct {
 	Version        int                      `json:"version"`
 	InstallationID string                   `json:"installationId"`
 	TargetID       string                   `json:"targetId"`
-	Slot           effectSlot               `json:"slot"`
+	Slot           *effectSlot              `json:"slot,omitempty"`
 	Kubernetes     samplerKubernetes        `json:"kubernetes"`
 	Timeout        Duration                 `json:"timeout"`
 	Listener       workloadReadbackListener `json:"listener"`
+	Fence          *deploymentFenceReadback `json:"fence,omitempty"`
+}
+
+type deploymentFenceReadback struct {
+	ControllerID string                    `json:"controllerId"`
+	Database     Database                  `json:"database"`
+	WAL          WALConfig                 `json:"wal"`
+	Install      installationFenceReadback `json:"install"`
+}
+
+type installationFenceReadback struct {
+	ClusterID       string   `json:"clusterId"`
+	SystemAccountID string   `json:"systemAccountId"`
+	ReaderURIs      []string `json:"readerUris"`
 }
 
 type deploymentReadbackRequest struct {
@@ -109,9 +126,9 @@ type deploymentObserver interface {
 	Observe(context.Context, kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error)
 }
 
-// OpenKubernetesReadback serves read-only observations for one installed
-// Deployment slot. It has neither Kubernetes writer nor effect journal access.
-func OpenKubernetesReadback(_ context.Context, path string) (*http.Server, func(), error) {
+// OpenKubernetesReadback serves an installed Deployment slot or the bootstrap
+// fence readback for an installation. Both paths are read-only.
+func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, func(), error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return nil, nil, errors.New("could not read trusted Kubernetes readback configuration")
@@ -121,36 +138,59 @@ func OpenKubernetesReadback(_ context.Context, path string) (*http.Server, func(
 	if err := decodeStrictJSON(raw, &cfg, "Kubernetes readback configuration"); err != nil {
 		return nil, nil, err
 	}
-	slot := cfg.Slot
 	timeout := cfg.Timeout.Value()
-	scope := deploymentReadbackScope{
-		InstallationID: cfg.InstallationID, TargetID: cfg.TargetID, AccountID: slot.AccountID,
-		ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID,
-		ComponentID: slot.ComponentID, ClusterID: slot.ClusterID,
+	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !jwsv1.ValidID(cfg.TargetID) ||
+		timeout <= 0 || timeout > 3*time.Second || !validMaterialPath(cfg.Kubernetes.TokenFile) {
+		return nil, nil, errors.New("Kubernetes readback requires version 1, installation, target, token file and a timeout up to 3s")
 	}
-	if cfg.Version != 1 || !scope.valid() || timeout <= 0 || timeout > 3*time.Second ||
-		!validMaterialPath(cfg.Kubernetes.TokenFile) || !ownerhttp.ValidPeerURI(cfg.Listener.CallerURI) {
-		return nil, nil, errors.New("Kubernetes readback requires version 1, an exact slot and peer, a token file and a timeout up to 3s")
+	readerURIs, err := cfg.readerURIs()
+	if err != nil {
+		return nil, nil, err
 	}
 	server, err := ownerListener(cfg.Listener.Listen, "Kubernetes readback", timeout)
 	if err != nil {
 		return nil, nil, err
 	}
 	leaf := server.TLSConfig.Certificates[0].Leaf
-	if leaf == nil || len(leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(leaf.URIs[0].String()) || leaf.URIs[0].String() == cfg.Listener.CallerURI {
+	if leaf == nil || len(leaf.URIs) != 1 || !ownerhttp.ValidPeerURI(leaf.URIs[0].String()) {
 		return nil, nil, errors.New("Kubernetes readback requires a dedicated listener identity")
 	}
 	server.TLSConfig.MinVersion = tls.VersionTLS13
+	peers := make(map[string]bool, len(readerURIs))
+	for _, uri := range readerURIs {
+		if !ownerhttp.ValidPeerURI(uri) || uri == leaf.URIs[0].String() {
+			return nil, nil, errors.New("Kubernetes readback requires distinct reader and listener identities")
+		}
+		peers[uri] = true
+	}
 	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
 		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 ||
-			!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], cfg.Listener.CallerURI) {
-			return errors.New("Kubernetes readback requires the installed API identity")
+			len(state.PeerCertificates[0].URIs) != 1 || !peers[state.PeerCertificates[0].URIs[0].String()] ||
+			!ownerhttp.MatchesPeerURI(state.PeerCertificates[0], state.PeerCertificates[0].URIs[0].String()) {
+			return errors.New("Kubernetes readback requires an installed reader identity")
 		}
 		return nil
 	}
 	roots, err := LoadRoots(cfg.Kubernetes.CAFile)
 	if err != nil {
 		return nil, nil, err
+	}
+	if cfg.Fence != nil {
+		handler, release, err := cfg.openInstallationFence(ctx, roots)
+		if err != nil {
+			return nil, nil, err
+		}
+		server.Handler = handler
+		return server, release, nil
+	}
+	slot := cfg.Slot
+	scope := deploymentReadbackScope{
+		InstallationID: cfg.InstallationID, TargetID: cfg.TargetID, AccountID: slot.AccountID,
+		ProjectID: slot.ProjectID, ApplicationID: slot.ApplicationID, EnvironmentID: slot.EnvironmentID,
+		ComponentID: slot.ComponentID, ClusterID: slot.ClusterID,
+	}
+	if !scope.valid() {
+		return nil, nil, errors.New("Kubernetes readback requires an exact workload slot")
 	}
 	reader, err := kubeobserve.NewRoutedDeploymentReader(kubeobserve.RoutedDeploymentConfig{
 		ClusterID: slot.ClusterID, ContainerName: "app",
@@ -171,6 +211,72 @@ func OpenKubernetesReadback(_ context.Context, path string) (*http.Server, func(
 	}
 	server.Handler = deploymentReadbackHandler(scope, cfg.Listener.CallerURI, reader)
 	return server, reader.CloseIdleConnections, nil
+}
+
+func (cfg deploymentReadbackConfiguration) readerURIs() ([]string, error) {
+	if cfg.Fence != nil {
+		if cfg.Slot != nil || cfg.Listener.CallerURI != "" ||
+			len(cfg.Fence.Install.ReaderURIs) == 0 || len(cfg.Fence.Install.ReaderURIs) > 2 {
+			return nil, errors.New("installation fence readback requires one or two installed peers with no static workload slot")
+		}
+		return cfg.Fence.Install.ReaderURIs, nil
+	}
+	if cfg.Slot == nil || !ownerhttp.ValidPeerURI(cfg.Listener.CallerURI) {
+		return nil, errors.New("Kubernetes readback requires an installed workload slot and API reader")
+	}
+	return []string{cfg.Listener.CallerURI}, nil
+}
+
+func (cfg deploymentReadbackConfiguration) openFenceJournal(ctx context.Context) (*workloadfence.PostgresReader, error) {
+	database, err := cfg.Fence.Database.Load()
+	if err != nil {
+		return nil, err
+	}
+	if database.ConnConfig.User != "iori_workload_fence_reader" || database.ConnConfig.Database != "iori" ||
+		len(database.ConnConfig.Fallbacks) != 0 {
+		return nil, errors.New("Kubernetes fence readback requires the read-only Iori journal login")
+	}
+	wal, err := cfg.Fence.WAL.load(cfg.InstallationID)
+	if err != nil {
+		return nil, err
+	}
+	startup, cancel := context.WithTimeout(ctx, cfg.Timeout.Value())
+	defer cancel()
+	return workloadfence.OpenPostgresReader(startup, database, wal)
+}
+
+func (cfg deploymentReadbackConfiguration) openInstallationFence(ctx context.Context, roots *x509.CertPool,
+) (http.Handler, func(), error) {
+	fence, budget := cfg.Fence, cfg.Timeout.Value()
+	install := fence.Install
+	backend, err := kubeobserve.NewInstallationWorkloadFenceReader(kubeobserve.ProfileIdentityConfig{
+		ClusterID: install.ClusterID, Origin: cfg.Kubernetes.Origin, RootCAs: roots,
+		Credentials: effectTokenFile(cfg.Kubernetes.TokenFile, true), Timeout: budget,
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	journal, err := cfg.openFenceJournal(ctx)
+	if err != nil {
+		backend.CloseIdleConnections()
+		return nil, nil, err
+	}
+	release := func() {
+		backend.CloseIdleConnections()
+		journal.Close()
+	}
+	reader, err := workloadfence.NewInstallationOpenFenceReader(cfg.InstallationID, cfg.TargetID, fence.ControllerID,
+		install.ClusterID, install.SystemAccountID, journal, backend.Read)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	handler, err := effectreadback.NewInstallationOpenWorkloadFenceHandler(install.ReaderURIs, reader, budget)
+	if err != nil {
+		release()
+		return nil, nil, err
+	}
+	return handler, release, nil
 }
 
 func deploymentReadbackHandler(scope deploymentReadbackScope, peerURI string, reader deploymentObserver) http.Handler {

@@ -265,7 +265,7 @@ func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkl
 		binding := item.Binding
 		fact := DatabaseWorkloadBinding{Selector: item.Selector, Vault: vaultkv.Endpoint(binding.Vault), Reference: binding.Reference,
 			SourceRevision: binding.SourceRevision, SourceDigest: binding.SourceDigest}
-		if !validDatabaseWorkloadBinding(fact, c.vault, c.mounts) {
+		if !fact.ValidFor(c.vault, c.mounts) {
 			return nil, access.ErrUnavailable
 		}
 		bindings[position] = fact
@@ -276,7 +276,8 @@ func (c *DatabaseWorkloadClient) matchWorkloadBindings(selectors []DatabaseWorkl
 	return bindings, nil
 }
 
-func validDatabaseWorkloadBinding(binding DatabaseWorkloadBinding, expected vaultkv.Endpoint, mounts []string) bool {
+// ValidFor checks the exact owner endpoint, physical version and source witness.
+func (binding DatabaseWorkloadBinding) ValidFor(expected vaultkv.Endpoint, mounts []string) bool {
 	endpoint := binding.Vault
 	expected.KVMount = endpoint.KVMount
 	revision, err := strconv.ParseInt(binding.SourceRevision, 10, 64)

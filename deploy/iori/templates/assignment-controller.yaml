@@ -9,6 +9,7 @@
 {{- $certificateMount := "/var/run/iori/controller-credential" -}}
 {{- $enrollmentMount := "/var/run/iori/controller-enrollment" -}}
 {{- $kubeMount := "/var/run/iori/kubernetes" -}}
+{{- $journalMount := "/var/run/iori/workload-journal" -}}
 {{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $profile.image)
                  (regexMatch `^[a-f0-9]{40}$` $profile.sourceRevision)) }}
   {{- fail "assignmentController requires a digest-pinned controller image and source revision" }}
@@ -38,6 +39,19 @@
                   (regexMatch `^soc[0-9a-hjkmnp-tv-z]{17}$` (get $federation "clientId" | default ""))) -}}
     {{- fail "assignmentController federation requires the exact controller ServiceAccount, projected Kubernetes credential and Kaname client" -}}
   {{- end -}}
+  {{- $jwks := get $federation "jwks" -}}
+  {{- if or (hasKey $federation "tokenKeys") (not (kindIs "map" $jwks)) -}}
+    {{- fail "assignmentController federation requires the Kaname JWKS peer" -}}
+  {{- end -}}
+  {{- $jwksCA := get $jwks "caFile" -}}
+  {{- $peerMount := printf "%s/" $mount -}}
+  {{- if not (and (eq (len $jwks) 3) (regexMatch `^https://[^/[:space:]?#@]+$` (get $jwks "origin" | default ""))
+                  (ne (get $jwks "origin") $fedIssuer)
+                  (kindIs "string" $jwksCA) (hasPrefix $peerMount $jwksCA)
+                  (hasKey $profile.materialFiles (trimPrefix $peerMount $jwksCA))
+                  (regexMatch `^[a-f0-9]{64}$` (get $jwks "spkiSha256" | default ""))) -}}
+    {{- fail "assignmentController federation requires a distinct trusted Kaname JWKS HTTPS peer and mounted CA" -}}
+  {{- end -}}
   {{- if not (and (kindIs "map" $kubePeer)
                   (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}/32$|^[0-9a-fA-F:]+/128$` (get $kubePeer "cidr" | default ""))
                   (regexMatch `^[1-9][0-9]{0,4}$` (toString (get $kubePeer "port")))
@@ -53,6 +67,10 @@
 {{- $environments := $config.environments | default list -}}
 {{- $projects := $config.projectTemplates | default list -}}
 {{- $hasAccountTemplate := hasKey $config "accountTemplate" -}}
+{{- $installationKubeAudience := "" -}}
+{{- $localWorkloadPlan := false -}}
+{{- $prepareDeliveryMaterial := false -}}
+{{- $nativeCreate := dict -}}
 {{- $coldStart := false -}}
 {{- if hasKey $config "coldStart" -}}
   {{- if not (kindIs "bool" $config.coldStart) -}}
@@ -75,15 +93,66 @@
 {{- else -}}
   {{- if $hasAccountTemplate -}}
     {{- $account := get $config "accountTemplate" -}}
-    {{- if not (and (kindIs "map" $account) (eq (len $account) 1) (kindIs "slice" (get $account "owners"))
+    {{- if not (and (kindIs "map" $account) (kindIs "slice" (get $account "owners"))
                      (get $account "owners") (not $environments) (not $projects)) -}}
       {{- fail "assignmentController accountTemplate requires pinned owners without exact target enrollments" -}}
+    {{- end -}}
+    {{- range $key := keys $account -}}
+      {{- if not (has $key (list "owners" "installationProjects" "installationWorkload")) -}}
+        {{- fail "assignmentController accountTemplate contains an unsupported setting" -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if and (hasKey $account "installationProjects") (not (kindIs "bool" (get $account "installationProjects"))) -}}
+      {{- fail "assignmentController accountTemplate installationProjects must be a boolean" -}}
+    {{- end -}}
+    {{- if hasKey $account "installationWorkload" -}}
+      {{- $installationKubeAudience = include "iori.controllerInstallationWorkloadAudience" (dict
+        "account" $account "federated" $isFederated "kubeMount" $kubeMount "kube" $fedKube
+        "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $profile.materialFiles) -}}
+      {{- $workload := get $account "installationWorkload" -}}
+      {{- if hasKey $workload "nativeAdmission" -}}
+        {{- $nativeCreate = include "iori.controllerNativeCreate" (dict
+          "config" $workload.nativeAdmission "values" $profile.nativeAdmission
+          "mount" $mount "materialFiles" $profile.materialFiles) | mustFromJson -}}
+      {{- end -}}
+      {{- $embedded := (index $account.owners 0).embeddedWorkload -}}
+      {{- $localWorkloadPlan = hasKey $embedded "localPlan" -}}
+      {{- $plan := get $embedded "localPlan" -}}
+      {{- $prepareDeliveryMaterial = and (kindIs "map" $plan) (kindIs "map" (get $plan "preparation")) -}}
     {{- end -}}
   {{- end -}}
   {{- if not (and (eq $config.stateDirectory (printf "%s/journal" $state)) (or $environments $projects $hasAccountTemplate)) -}}
     {{- fail "assignmentController requires a protected journal and exact target enrollments or accountTemplate unless coldStart is true" -}}
   {{- end -}}
 {{- end }}
+{{- if and $profile.nativeAdmission (not $nativeCreate) -}}
+  {{- fail "assignmentController.nativeAdmission requires installationWorkload.nativeAdmission in config.json" -}}
+{{- end -}}
+{{- if not (and (kindIs "map" $profile.workloadJournal) (kindIs "bool" (get $profile.workloadJournal "enabled"))) -}}
+  {{- fail "assignmentController.workloadJournal.enabled must be a boolean" -}}
+{{- end -}}
+{{- $workloadJournal := $profile.workloadJournal.enabled -}}
+{{- if and $localWorkloadPlan (not $workloadJournal) -}}
+  {{- fail "assignmentController embeddedWorkload.localPlan requires the installed CNPG workload journal" -}}
+{{- end -}}
+{{- $materialFiles := $profile.materialFiles -}}
+{{- if $workloadJournal -}}
+  {{- if not (and $nativeCreate (eq .Values.postgresql.name "iori-postgres")) -}}
+    {{- fail "assignmentController.workloadJournal requires the native installation workload and iori-postgres" -}}
+  {{- end -}}
+  {{- $owner := index $config.accountTemplate.owners 0 -}}
+  {{- if hasKey $owner.embeddedWorkload "database" -}}
+    {{- fail "omit embeddedWorkload.database when using the installed CNPG workload journal" -}}
+  {{- end -}}
+  {{- $_ := set $owner.embeddedWorkload "database" (dict
+        "dsnFile" (printf "%s/dsn" $journalMount) "caFile" (printf "%s/ca.crt" $journalMount)) -}}
+  {{- if $localWorkloadPlan -}}
+    {{- $_ := set $owner.embeddedWorkload.localPlan "database" (dict
+          "dsnFile" (printf "%s/plan.dsn" $journalMount) "caFile" (printf "%s/ca.crt" $journalMount)) -}}
+  {{- end -}}
+  {{- $materialFiles = deepCopy $materialFiles -}}
+  {{- $_ := set $materialFiles "config.json" ($config | toJson) -}}
+{{- end -}}
 {{- $enrollment := $profile.enrollmentRelease | default "" -}}
 {{- $installationReadiness := or $enrollment $coldStart -}}
 {{- $probeInstallation := and $installationReadiness (not $hasAccountTemplate) -}}
@@ -135,9 +204,31 @@
                     "podSelector" (dict "matchLabels" $peer.podLabels)))
     "ports" (list (dict "protocol" "TCP" "port" (int $peer.port)))) }}
 {{- end }}
+{{- if $prepareDeliveryMaterial -}}
+  {{- $plan := (index $config.accountTemplate.owners 0).embeddedWorkload.localPlan -}}
+  {{- $origin := printf "https://iori-vault-projection-proof.%s.svc.cluster.local:443" .Release.Namespace -}}
+  {{- if ne $plan.preparation.policyOwner.origin $origin -}}
+    {{- fail "assignmentController localPlan preparation requires the Iori projection proof Service origin" -}}
+  {{- end -}}
+  {{- if .Values.vaultProjection.enabled -}}
+    {{- $proof := mustFromJson (default "{}" .Values.vaultProjection.proof.configurationJSON) -}}
+    {{- $apiConfig := mustFromJson (default "{}" (get .Values.api.materialFiles "config.json")) -}}
+    {{- $native := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $apiConfig -}}
+    {{- if not (and (include "iori.vaultProjectionProofInProxy" .) $proof.nativeWorkloads
+                    (dig "proof" "planPolicyCallerUri" "" $proof)
+                    (eq $plan.profileId (get $native "profileId"))
+                    (eq $plan.preparation.profileDigest (get $native "profileDigest"))
+                    (eq $plan.preparation.subjectTokenAudience (get $proof.nativeWorkloads "subjectTokenAudience"))) -}}
+      {{- fail "assignmentController localPlan preparation requires the matching native plan policy in the Iori proxy" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $peer := include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson -}}
+  {{- $egress = append $egress (dict "to" (list (dict "podSelector" (dict "matchLabels" $peer)))
+      "ports" (list (dict "protocol" "TCP" "port" (include "iori.vaultProjectionProofPort" . | int)))) -}}
+{{- end }}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
 {{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
-{{- $material := printf "%s-material-%s" $name ($profile.materialFiles | toJson | sha256sum | trunc 16) -}}
+{{- $material := printf "%s-material-%s" $name ($materialFiles | toJson | sha256sum | trunc 16) -}}
 {{- if eq $material $credential }}
   {{- fail "assignment controller configuration and credential must use separate Secrets" }}
 {{- end }}
@@ -153,7 +244,7 @@ metadata:
 type: Opaque
 immutable: true
 data:
-  {{- range $key, $value := $profile.materialFiles }}
+  {{- range $key, $value := $materialFiles }}
     {{- if not (and (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$` $key) (kindIs "string" $value) $value) }}
       {{- fail "assignmentController materials require simple filenames and nonempty text" }}
     {{- end }}
@@ -185,13 +276,27 @@ spec:
   podSelector:
     matchLabels: {{ $labels | toYaml | nindent 6 }}
   policyTypes: [Ingress, Egress]
+  {{- if $nativeCreate }}
+  ingress:
+    - from:
+        - ipBlock: {cidr: {{ $nativeCreate.apiServerCIDR | quote }}}
+      ports: [{protocol: TCP, port: {{ $nativeCreate.port }}}]
+  {{- else }}
   ingress: []
+  {{- end }}
   egress:
     {{- $egress | toYaml | nindent 4 }}
     {{- if $isFederated }}
     - to:
         - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
       ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
+    {{- end }}
+    {{- if $workloadJournal }}
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ .Values.postgresql.name | quote }}
+      ports: [{protocol: TCP, port: 5432}]
     {{- end }}
     - to:
         - namespaceSelector:
@@ -201,6 +306,175 @@ spec:
       ports:
         - {protocol: UDP, port: 53}
         - {protocol: TCP, port: 53}
+{{- if $nativeCreate }}
+{{- $webhook := printf "%s-native-create" $name }}
+{{- $writer := printf "system:serviceaccount:%s:%s" .Release.Namespace $name }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $webhook }}
+  namespace: {{ .Release.Namespace | quote }}
+spec:
+  type: ClusterIP
+  # Workload readiness can depend on the CREATE request served by this listener.
+  publishNotReadyAddresses: true
+  selector: {{ $labels | toYaml | nindent 4 }}
+  ports:
+    - {name: https, protocol: TCP, port: 443, targetPort: native-create}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ $webhook }}
+webhooks:
+  - name: native-create.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: NoneOnDryRun
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      caBundle: {{ $nativeCreate.caBundle | quote }}
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /validate/native-create
+        port: 443
+    matchConditions:
+      - name: controller-or-reserved-name
+        expression: >-
+          request.userInfo.username == {{ $writer | toJson }} ||
+          (request.resource.resource == 'namespaces' && object.metadata.name.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')) ||
+          (has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
+           ((request.resource.resource == 'serviceaccounts' && object.metadata.name.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$')) ||
+            (request.resource.resource == 'deployments' && object.metadata.name.matches('^ien-[0-9a-hjkmnp-tv-z]{17}$'))))
+    rules:
+      - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [namespaces], scope: Cluster}
+      - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [serviceaccounts], scope: Namespaced}
+      - {operations: [CREATE], apiGroups: [apps], apiVersions: [v1], resources: [deployments], scope: Namespaced}
+  - name: native-update.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      caBundle: {{ $nativeCreate.caBundle | quote }}
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /validate/native-update
+        port: 443
+    matchConditions:
+      - name: controller-or-reserved-workload
+        expression: >-
+          request.userInfo.username == {{ $writer | toJson }} ||
+          (request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
+           request.name.matches('^ien-[0-9a-hjkmnp-tv-z]{17}$'))
+    rules:
+      - {operations: [UPDATE], apiGroups: [apps], apiVersions: [v1], resources: [deployments], scope: Namespaced}
+      # Use the same admission decision to reject writes around the main resource.
+      - {operations: [UPDATE], apiGroups: [apps], apiVersions: [v1], resources: [deployments/scale], scope: Namespaced}
+  {{- if $prepareDeliveryMaterial }}
+  {{- $deploymentPod := "has(%[1]s.spec.serviceAccountName) && %[1]s.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$') && has(%[1]s.metadata.ownerReferences) && %[1]s.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet')" }}
+  - name: native-material-create.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      caBundle: {{ $nativeCreate.caBundle | quote }}
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /validate/native-material-create
+        port: 443
+    matchConditions:
+      - name: controller-or-reserved-material
+        expression: >-
+          request.userInfo.username == {{ $writer | toJson }} ||
+          (request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
+           object.metadata.name.startsWith('iori-delivery.'))
+    rules:
+      - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [configmaps], scope: Namespaced}
+  - name: native-pod.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: NoneOnDryRun
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      caBundle: {{ $nativeCreate.caBundle | quote }}
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /validate
+        port: 443
+    matchConditions:
+      - name: account-namespace
+        expression: "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"
+      - name: application-deployment
+        expression: >-
+          ({{ printf $deploymentPod "object" }}) ||
+          (request.operation == 'UPDATE' && {{ printf $deploymentPod "oldObject" }})
+    rules:
+      - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
+      - {operations: [UPDATE], apiGroups: [""], apiVersions: [v1], resources: [pods/ephemeralcontainers], scope: Namespaced}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: {{ $webhook }}
+webhooks:
+  - name: native-pod.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      caBundle: {{ $nativeCreate.caBundle | quote }}
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /mutate
+        port: 443
+    matchConditions:
+      - name: account-namespace
+        expression: "request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')"
+      - name: application-deployment
+        expression: {{ printf $deploymentPod "object" | quote }}
+    rules:
+      - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [pods], scope: Namespaced}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $webhook }}
+rules:
+  - {apiGroups: [""], resources: [namespaces, serviceaccounts], verbs: [get, create]}
+  - {apiGroups: [apps], resources: [deployments], verbs: [get, create, patch]}
+  {{- if $prepareDeliveryMaterial }}
+  - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
+  - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $webhook }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $webhook }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ .Release.Namespace | quote }}
+{{- end }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -273,6 +547,10 @@ spec:
           args: [reconcile, --config, {{ printf "%s/config.json" $mount | quote }}, --readiness-file, {{ $readiness | quote }}
                  {{- if $installationReadiness }}, --install-readiness-file, {{ $installReadiness | quote }}{{- end }}]
           securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
+          {{- if $nativeCreate }}
+          ports:
+            - {name: native-create, protocol: TCP, containerPort: {{ $nativeCreate.port }}}
+          {{- end }}
           readinessProbe:
             exec:
               {{- if $probeInstallation }}
@@ -296,6 +574,9 @@ spec:
           {{- end }}
           volumeMounts:
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
+            {{- if $workloadJournal }}
+            - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
+            {{- end }}
             {{- if $isFederated }}
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
             {{- else }}
@@ -314,6 +595,23 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: material
           secret: {secretName: {{ $material | quote }}, defaultMode: 0440}
+        {{- if $workloadJournal }}
+        - name: workload-journal
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: iori-workload-fence-connection
+                  items: [{key: dsn, path: dsn}]
+              {{- if $localWorkloadPlan }}
+              - secret:
+                  name: iori-workload-plan-connection
+                  items: [{key: dsn, path: plan.dsn}]
+              {{- end }}
+              - secret:
+                  name: iori-postgres-ca
+                  items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
         {{- if $isFederated }}
         - name: controller-kubernetes
           projected:
@@ -325,6 +623,17 @@ spec:
               - serviceAccountToken:
                   path: token
                   expirationSeconds: 600
+                  {{- with $installationKubeAudience }}
+                  audience: {{ . | quote }}
+                  {{- end }}
+              {{- if $installationKubeAudience }}
+              {{- range $path := list "identity-token" "deployment-token" "effect-token" }}
+              - serviceAccountToken:
+                  path: {{ $path | quote }}
+                  expirationSeconds: 600
+                  audience: {{ $installationKubeAudience | quote }}
+              {{- end }}
+              {{- end }}
         {{- else }}
         - name: credential
           secret:
@@ -430,4 +739,196 @@ metadata:
 spec:
   policyName: {{ $policy | quote }}
   validationActions: [Deny]
+{{- end -}}
+
+{{- define "iori.controllerInstallationWorkloadAudience" -}}
+{{- $owners := get .account "owners" -}}
+{{- $workload := get .account "installationWorkload" -}}
+{{- if not (and .federated (get .account "installationProjects") (eq (len $owners) 1)
+                (kindIs "map" $workload) (eq (len $workload) (ternary 6 5 (hasKey $workload "nativeAdmission")))) -}}
+  {{- fail "assignmentController installationWorkload requires federated installation Projects and one installation-wide owner" -}}
+{{- end -}}
+{{- $audience := get $workload "kubernetesAudience" -}}
+{{- $privateAudience := get .iori "privateAudience" -}}
+{{- if not (and (kindIs "string" $audience) (regexMatch `^[!-~]{1,512}$` $audience)
+                (kindIs "string" $privateAudience) $privateAudience
+                (ne $audience .kanameIssuer) (ne $audience $privateAudience)) -}}
+  {{- fail "assignmentController installationWorkload requires the Kubernetes API audience, distinct from Kaname and Iori" -}}
+{{- end -}}
+{{- $cluster := get $workload "clusterId" -}}
+{{- $dormant := get $workload "dormantImage" -}}
+{{- if not (and (kindIs "string" $cluster) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` $cluster)
+                (kindIs "string" $dormant) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $dormant)) -}}
+  {{- fail "assignmentController installationWorkload requires a cluster ID and digest-pinned dormant image" -}}
+{{- end -}}
+{{- $owner := index $owners 0 -}}
+{{- if not (kindIs "map" $owner) -}}
+  {{- fail "assignmentController installationWorkload requires one exact workloads owner" -}}
+{{- end -}}
+{{- $target := get $owner "targetId" -}}
+{{- $component := get $owner "workloadComponentId" -}}
+{{- $embedded := get $owner "embeddedWorkload" -}}
+{{- $control := get $owner "control" | default dict -}}
+{{- if not (kindIs "map" $control) -}}
+  {{- fail "assignmentController installationWorkload requires an embedded owner without external control" -}}
+{{- end -}}
+{{- $controlTLS := get $control "tls" | default dict -}}
+{{- if not (and (eq (get $owner "kind") "workloads") (kindIs "string" $target)
+                (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` $target) (kindIs "string" $component)
+                (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` $component)
+                (not (get $owner "jobComponentId")) (kindIs "map" $embedded) (kindIs "map" $controlTLS)
+                (not (get $control "origin")) (not (get $control "peerUri"))
+                (not (get $controlTLS "certificateFile")) (not (get $controlTLS "keyFile")) (not (get $controlTLS "caFile"))) -}}
+  {{- fail "assignmentController installationWorkload requires one exact embedded workloads owner with no external control" -}}
+{{- end -}}
+{{- if not (and (eq (get $workload "identityTokenFile") (printf "%s/identity-token" .kubeMount))
+                (eq (get $workload "deploymentTokenFile") (printf "%s/deployment-token" .kubeMount))
+                (eq (get $embedded "kubernetesTokenFile") (printf "%s/effect-token" .kubeMount))) -}}
+  {{- fail "assignmentController installationWorkload requires exact separate Kubernetes identity, deployment and effect token files" -}}
+{{- end -}}
+{{- $wal := get $embedded "wal" -}}
+{{- if not (kindIs "map" $wal) -}}
+  {{- fail "assignmentController installationWorkload requires an installed WAL owner" -}}
+{{- end -}}
+{{- $kubeOrigin := get .kube "origin" -}}
+{{- $kubeIssuer := get .kube "issuer" -}}
+{{- if not (and (kindIs "string" $kubeOrigin) (regexMatch `^https://[^/[:space:]]+$` $kubeOrigin)
+                (kindIs "string" $kubeIssuer) (regexMatch `^https://[^/[:space:]]+$` $kubeIssuer)
+                (ne $kubeOrigin .kanameIssuer) (ne $kubeIssuer .kanameIssuer)) -}}
+  {{- fail "assignmentController installationWorkload requires the pinned Kubernetes API origin and token issuer" -}}
+{{- end -}}
+{{- $peers := list (get .iori "connection") (get $wal "owner") -}}
+{{- if hasKey $embedded "localPlan" -}}
+  {{- $plan := get $embedded "localPlan" -}}
+  {{- if or (hasKey $embedded "planOwner") (not (kindIs "map" $plan)) -}}
+    {{- fail "assignmentController installationWorkload requires exactly one of localPlan or planOwner" -}}
+  {{- end -}}
+  {{- $material := get $plan "material" -}}
+  {{- $prepare := hasKey $plan "preparation" -}}
+  {{- if not (and (eq (len $plan) (ternary 3 2 $prepare)) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` (get $plan "profileId" | toString))
+                (kindIs "map" $material) (eq (get $material "clusterId") $cluster)) -}}
+    {{- fail "assignmentController localPlan requires a profile and matching Kubernetes material scope" -}}
+  {{- end -}}
+  {{- $reader := get $material "kubernetes" -}}
+  {{- if not (and (kindIs "map" $reader) (eq (get $reader "origin") $kubeOrigin)
+                (eq (get $reader "caFile") (printf "%s/ca.crt" .kubeMount))) -}}
+    {{- fail "assignmentController localPlan material must use the installed Kubernetes API and trust" -}}
+  {{- end -}}
+  {{- $prefix := printf "%s/" .mount -}}
+  {{- if or (not $prepare) (hasKey $reader "readTokenFile") -}}
+    {{- $token := get $reader "readTokenFile" -}}
+    {{- if not (and (kindIs "string" $token) (hasPrefix $prefix $token) (hasKey .materialFiles (trimPrefix $prefix $token))) -}}
+      {{- fail "assignmentController localPlan requires its scoped material reader token in the controller materials" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $prepare -}}
+    {{- $preparation := get $plan "preparation" -}}
+    {{- if not (and (hasKey $workload "nativeAdmission") (kindIs "map" $preparation) (eq (len $preparation) 5)) -}}
+      {{- fail "assignmentController localPlan preparation requires the native admission webhook and material profile" -}}
+    {{- end -}}
+    {{- $subject := get $preparation "subjectTokenAudience" -}}
+    {{- $vault := get $preparation "vaultAudience" -}}
+    {{- $ca := get $preparation "protectedOwnerCaFile" -}}
+    {{- if not (and (regexMatch `^sha256:[a-f0-9]{64}$` (get $preparation "profileDigest" | toString))
+                    (kindIs "string" $subject) (regexMatch `^[!-~]{1,512}$` $subject) (ne $subject .kanameIssuer)
+                    (kindIs "string" $vault) (regexMatch `^[!-~]{1,512}$` $vault) (ne $vault .kanameIssuer) (ne $vault $subject)
+                    (kindIs "string" $ca) (hasPrefix $prefix $ca) (hasKey .materialFiles (trimPrefix $prefix $ca))) -}}
+      {{- fail "assignmentController localPlan preparation requires exact issuer audiences, a profile digest and mounted delivery owner CA" -}}
+    {{- end -}}
+    {{- $peers = append $peers (get $preparation "policyOwner") -}}
+  {{- end -}}
+{{- else -}}
+  {{- $peers = append $peers (get $embedded "planOwner") -}}
+{{- end -}}
+{{- range $peer := $peers -}}
+  {{- if not (kindIs "map" $peer) -}}
+    {{- fail "assignmentController installationWorkload requires pinned Iori, WorkloadPlan and WAL mTLS peers" -}}
+  {{- end -}}
+  {{- $origin := get $peer "origin" -}}
+  {{- $peerURI := get $peer "peerUri" -}}
+  {{- $tls := get $peer "tls" -}}
+  {{- if not (and (kindIs "string" $origin) (regexMatch `^https://[^/[:space:]]+$` $origin)
+                  (kindIs "string" $peerURI) (regexMatch `^spiffe://[^/[:space:]]+/[^[:space:]]+$` $peerURI)
+                  (kindIs "map" $tls) (ne $origin $kubeOrigin)) -}}
+    {{- fail "assignmentController installationWorkload requires pinned Iori, WorkloadPlan and WAL mTLS peers" -}}
+  {{- end -}}
+  {{- range $key := list "caFile" "certificateFile" "keyFile" -}}
+    {{- $path := get $tls $key -}}
+    {{- $prefix := printf "%s/" $.mount -}}
+    {{- if not (and (kindIs "string" $path)
+                    (or (and (hasPrefix $prefix $path) (hasKey $.materialFiles (trimPrefix $prefix $path)))
+                        (and (eq $key "caFile") (eq $path (printf "%s/ca.crt" $.kubeMount))))) -}}
+      {{- fail "assignmentController installationWorkload mTLS peer files must be in the read-only controller materials" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $audience -}}
+{{- end -}}
+
+{{- define "iori.controllerNativeCreate" -}}
+{{- $config := .config -}}
+{{- $listen := dict -}}
+{{- if and (kindIs "map" $config) (eq (len $config) 2) -}}
+  {{- $listen = get $config "listen" -}}
+{{- end -}}
+{{- if not (and (kindIs "map" $listen) (eq (len $listen) 4)) -}}
+  {{- fail "assignmentController nativeAdmission requires the controller listener and exact kube-apiserver callerUri" -}}
+{{- end -}}
+{{- $callerURI := get $config "callerUri" -}}
+{{- if not (and (kindIs "string" $callerURI) (le (len $callerURI) 2048)
+                (regexMatch `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` $callerURI)
+                (not (regexMatch `/\.{1,2}(/|$)` $callerURI))) -}}
+  {{- fail "assignmentController nativeAdmission requires the exact kube-apiserver SPIFFE callerUri" -}}
+{{- end -}}
+{{- $address := get $listen "address" -}}
+{{- $port := int (trimPrefix ":" (toString $address)) -}}
+{{- if not (and (kindIs "string" $address) (regexMatch `^:[1-9][0-9]{3,4}$` $address)
+                (ge $port 1024) (le $port 65535)) -}}
+  {{- fail "assignmentController nativeAdmission requires an unprivileged :port listener address" -}}
+{{- end -}}
+{{- $values := .values -}}
+{{- if not (and (kindIs "map" $values) (eq (len $values) 2)) -}}
+  {{- fail "assignmentController.nativeAdmission requires apiServerCIDR and caBundleFile" -}}
+{{- end -}}
+{{- $apiServerCIDR := get $values "apiServerCIDR" -}}
+{{- if not (and (kindIs "string" $apiServerCIDR)
+                (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}/32$|^[0-9a-fA-F:]+/128$` $apiServerCIDR)) -}}
+  {{- fail "assignmentController.nativeAdmission.apiServerCIDR must be an exact API server host CIDR" -}}
+{{- end -}}
+{{- $serverCAFile := get $values "caBundleFile" -}}
+{{- $materialNames := list $serverCAFile -}}
+{{- $prefix := printf "%s/" .mount -}}
+{{- range $key := list "certificateFile" "keyFile" "clientCAFile" -}}
+  {{- $path := get $listen $key -}}
+  {{- if not (and (kindIs "string" $path) (hasPrefix $prefix $path)) -}}
+    {{- fail "assignmentController nativeAdmission TLS files must be in the read-only controller materials" -}}
+  {{- end -}}
+  {{- $materialNames = append $materialNames (trimPrefix $prefix $path) -}}
+{{- end -}}
+{{- range $file := $materialNames -}}
+  {{- if not (and (kindIs "string" $file) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$` $file)
+                  (ne $file "config.json") (hasKey $.materialFiles $file)) -}}
+    {{- fail "assignmentController nativeAdmission TLS files must be in the read-only controller materials" -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne (len (uniq $materialNames)) (len $materialNames) -}}
+  {{- fail "assignmentController nativeAdmission requires distinct TLS material files" -}}
+{{- end -}}
+{{- $serverCA := get .materialFiles $serverCAFile -}}
+{{- $clientCA := get .materialFiles (trimPrefix $prefix $listen.clientCAFile) -}}
+{{- $pemCertificate := `-----BEGIN CERTIFICATE-----[[:space:]]+[A-Za-z0-9+/=[:space:]]+-----END CERTIFICATE-----` -}}
+{{- $pemBundle := printf `\A[[:space:]]*(%s[[:space:]]*)+\z` $pemCertificate -}}
+{{- if not (and (kindIs "string" $serverCA) (kindIs "string" $clientCA)
+                (regexMatch $pemBundle $serverCA) (regexMatch $pemBundle $clientCA)) -}}
+  {{- fail "assignmentController nativeAdmission requires public PEM certificate bundles for server and client trust" -}}
+{{- end -}}
+{{- $clientCertificates := regexFindAll $pemCertificate $clientCA -1 -}}
+{{- range $serverCertificate := regexFindAll $pemCertificate $serverCA -1 -}}
+  {{- range $clientCertificate := $clientCertificates -}}
+    {{- if eq (regexReplaceAll `[[:space:]]+` $serverCertificate "") (regexReplaceAll `[[:space:]]+` $clientCertificate "") -}}
+      {{- fail "assignmentController nativeAdmission server caBundle cannot include a client CA certificate" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- dict "apiServerCIDR" $apiServerCIDR "port" $port "caBundle" ($serverCA | b64enc) | toJson -}}
 {{- end -}}

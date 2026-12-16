@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 )
@@ -15,12 +16,13 @@ import (
 // VaultProjectionAuthorityConfig supplies the dedicated projector listener and
 // its independently installed current IAM reader.
 type VaultProjectionAuthorityConfig struct {
-	Listener *http.Server
-	Handler  vaultgrant.ProjectionAuthorityHandlerConfig
-	Subjects vaultgrant.ProjectionSubjectChecker
+	Listener        *http.Server
+	Handler         vaultgrant.ProjectionAuthorityHandlerConfig
+	Subjects        vaultgrant.ProjectionSubjectChecker
+	NativeWorkloads *NativeWorkloadProjectionConfig
 }
 
-func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaultgrant.ModelReader) (*http.Server, error) {
+func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaultgrant.ModelReader, svc *service.Service) (*http.Server, error) {
 	cfg, profile := c.VaultProjectionAuthority, c.Vault
 	if cfg.Listener == nil || cfg.Listener.Handler != nil || profile.Protected == nil {
 		return nil, errors.New("Vault projection authority requires a dedicated listener and protected Vault OAuth")
@@ -36,6 +38,32 @@ func (c Config) openVaultProjectionAuthority(repository *store.Store, model vaul
 	}
 	handlerConfig := cfg.Handler
 	handlerConfig.WorkloadVaultNamespace = profile.Transport.Namespace
+	if c.WorkloadEnrollment != nil {
+		for _, enrollment := range handlerConfig.WorkloadEnrollments {
+			if enrollment.Identity.ClusterID != c.WorkloadEnrollment.ClusterID {
+				return nil, errors.New("Vault projection workload cluster must match the native enrollment profile")
+			}
+		}
+		handlerConfig.NativeWorkloadAudience = c.WorkloadEnrollment.VaultAudience
+		handlerConfig.NativeWorkloadEnrollments = repository
+	}
+	if svc.AssignmentsEnabled() {
+		handlerConfig.WorkloadTargets = svc
+	}
+	if cfg.NativeWorkloads != nil {
+		if c.WorkloadEnrollment == nil || !svc.AssignmentsEnabled() {
+			return nil, errors.New("native workload projection requires application enrollment and Iori assignments")
+		}
+		resolver := nativeWorkloadProjection{
+			config: *cfg.NativeWorkloads, installationID: profile.InstallationID, cluster: c.WorkloadEnrollment.ClusterID,
+			audience: c.WorkloadEnrollment.VaultAudience, assignments: svc, enrollments: repository, subjects: cfg.Subjects,
+			historyStore: repository,
+		}
+		handlerConfig.NativeWorkloads, err = resolver.routes()
+		if err != nil {
+			return nil, err
+		}
+	}
 	handler, err := vaultgrant.NewProjectionAuthorityHandler(authority, handlerConfig)
 	if err != nil {
 		return nil, fmt.Errorf("configure Vault projection authority listener: %w", err)

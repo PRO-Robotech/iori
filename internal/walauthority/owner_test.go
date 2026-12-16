@@ -342,6 +342,7 @@ func TestWALOwnerRejectsInvalidAdditionalCallers(t *testing.T) {
 	route := OwnerCaller{URI: "spiffe://infra.example/vault-route", SPKISHA256: sha256.Sum256([]byte("route key"))}
 	proof := OwnerCaller{URI: "spiffe://infra.example/projection-proof", SPKISHA256: sha256.Sum256([]byte("proof key"))}
 	reconciler := OwnerCaller{URI: "spiffe://infra.example/projection-reconcile", SPKISHA256: sha256.Sum256([]byte("reconcile key"))}
+	fence := OwnerCaller{URI: "spiffe://infra.example/workload-fence-readback", SPKISHA256: sha256.Sum256([]byte("fence key"))}
 	other := OwnerCaller{URI: "spiffe://infra.example/other", SPKISHA256: sha256.Sum256([]byte("other key"))}
 	for name, callers := range map[string][]OwnerCaller{
 		"missing pin":       {{URI: reader.URI}},
@@ -349,7 +350,7 @@ func TestWALOwnerRejectsInvalidAdditionalCallers(t *testing.T) {
 		"reuse initial URI": {{URI: testOwnerCaller, SPKISHA256: reader.SPKISHA256}},
 		"duplicate URI":     {reader, {URI: reader.URI, SPKISHA256: signer.SPKISHA256}},
 		"duplicate pin":     {reader, {URI: signer.URI, SPKISHA256: reader.SPKISHA256}},
-		"too many callers":  {reader, signer, manager, route, proof, reconciler, other},
+		"too many callers":  {reader, signer, manager, route, proof, reconciler, fence, other},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := testOwnerConfig()

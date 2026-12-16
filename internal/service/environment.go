@@ -79,23 +79,24 @@ func (r SpecRules) writeVersion(input *ioriv1.ApplicationSpec) int64 {
 
 type Service struct {
 	ioriv1.UnimplementedEnvironmentServiceServer
-	repo          Repository
-	authority     access.Authority
-	registration  Registration
-	manifests     ManifestChecker
-	routes        RouteAuthority
-	bindings      BindingAuthority
-	preconditions *PreconditionKeys
-	rules         SpecRules
-	reservations  *reservations
-	confirmation  *confirmation
-	catalog       *catalog
-	history       *history
-	audit         *audit
-	assignments   *assignments
-	barriers      *assignmentBarriers
-	statuses      *statusReports
-	statusReads   RevisionStatusRepository
+	repo               Repository
+	authority          access.Authority
+	registration       Registration
+	manifests          ManifestChecker
+	routes             RouteAuthority
+	bindings           BindingAuthority
+	preconditions      *PreconditionKeys
+	rules              SpecRules
+	reservations       *reservations
+	confirmation       *confirmation
+	workloadEnrollment *workloadEnrollmentService
+	catalog            *catalog
+	history            *history
+	audit              *audit
+	assignments        *assignments
+	barriers           *assignmentBarriers
+	statuses           *statusReports
+	statusReads        RevisionStatusRepository
 
 	applicationMetrics ApplicationMetricsReader
 	ingressLogs        IngressLogsReader

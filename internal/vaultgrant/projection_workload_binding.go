@@ -35,8 +35,9 @@ type RuntimeBinding struct {
 	PhysicalVersion string `json:"physicalVersion"`
 }
 
-// RuntimeBindingRequest carries the complete binding set selected by a sealed
-// workload plan. The answer is bound to that scope and a fresh challenge.
+// RuntimeBindingRequest carries the exact managed binding set for a workload
+// selected by trusted projection or plan authorities. The reply binds the
+// supplied scope and a fresh challenge. It is not a plan or fence attestation.
 type RuntimeBindingRequest struct {
 	InstallationID     string                 `json:"installationId"`
 	VaultProfileDigest string                 `json:"vaultProfileDigest"`
@@ -47,8 +48,8 @@ type RuntimeBindingRequest struct {
 	Bindings           []RuntimeBinding       `json:"bindings"`
 }
 
-// RuntimeBindingIdentity is the installed workload identity. The external
-// plan owner supplies the current assignment generation and launch digest.
+// RuntimeBindingIdentity is the installed workload identity. The caller
+// supplies the assignment generation and launch digest.
 type RuntimeBindingIdentity struct {
 	AccountID         string `json:"accountId"`
 	ProjectID         string `json:"projectId"`
@@ -67,6 +68,7 @@ type RuntimeBindingIdentity struct {
 type RuntimeBindingEnrollment struct {
 	Identity   RuntimeBindingIdentity `json:"identity"`
 	CallerURIs []string               `json:"callerUris"`
+	TargetID   string                 `json:"targetId,omitempty"`
 }
 
 func (i RuntimeBindingIdentity) valid() bool {

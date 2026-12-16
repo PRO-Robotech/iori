@@ -6,6 +6,7 @@ package vaultprojection
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 type WorkloadSlotConfig struct {
@@ -44,8 +46,8 @@ type WorkloadSlotConfig struct {
 type RuntimeBinding = vaultgrant.RuntimeBinding
 
 // RuntimeBindingAuthority freshly authorizes the exact installed workload
-// identity for the physical bindings derived from an approved plan. Each
-// answer must cover the complete set, including current registration.
+// identity for a complete set of exact physical bindings, including current
+// registration. The caller must establish the live workload scope separately.
 type RuntimeBindingAuthority interface {
 	AuthorizeRuntimeBindings(context.Context, vaultgrant.RuntimeBindingRequest) (bool, error)
 }
@@ -82,10 +84,11 @@ type jobProjectionDependencies struct {
 }
 
 type deploymentProjectionDependencies struct {
-	targets  workloadfederation.ActiveTargetReader
-	plans    approvedWorkloadPlanReader
-	profiles effectreadback.WorkloadProfileReader
-	fence    effectreadback.WorkloadFenceReader
+	targets    workloadfederation.ActiveTargetReader
+	plans      approvedWorkloadPlanReader
+	profiles   effectreadback.WorkloadProfileReader
+	fence      effectreadback.WorkloadFenceReader
+	managedACL *managedDeploymentACL
 }
 
 type approvedWorkloadPlanReader interface {
@@ -119,6 +122,8 @@ func newWorkloadSlot(config Config, pin WorkloadSlotConfig, bindings RuntimeBind
 	key := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: "service_account:" + pin.ServiceAccountID}
 	a := pin.Address
 	if !key.Valid() || config.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || config.Endpoint.Validate() != nil ||
+		!validWorkloadClients(config.WorkloadClients) ||
+		(config.WorkloadClients[key.SubjectID] != "" && config.WorkloadClients[key.SubjectID] != pin.ClientID) ||
 		!workloaddelivery.ValidDatabaseMounts(config.Endpoint, config.DatabaseMounts) || (len(config.DatabaseMounts) == 0) != (database == nil) ||
 		!jwsv1.ValidID(pin.OwnerID) || !jwsv1.ValidID(pin.TargetID) || !jwsv1.ValidID(pin.ServiceAccountID) || !jwsv1.ValidID(pin.ClientID) ||
 		!jwsv1.ValidID(a.AccountID) || !jwsv1.ValidID(a.ProjectID) || !jwsv1.ValidApplicationID(a.ApplicationID) || !jwsv1.ValidEnvironmentID(a.EnvironmentID) ||
@@ -129,6 +134,7 @@ func newWorkloadSlot(config Config, pin WorkloadSlotConfig, bindings RuntimeBind
 		return nil
 	}
 	config.DatabaseMounts = slices.Clone(config.DatabaseMounts)
+	config.WorkloadClients = maps.Clone(config.WorkloadClients)
 	return &WorkloadSlot{config: config, pin: pin, key: key, bindings: bindings, database: database}
 }
 
@@ -158,9 +164,19 @@ func (s *WorkloadSlot) current(ctx context.Context) (*workloadCurrent, error) {
 	return s.currentDeployment(ctx)
 }
 
-func (s *WorkloadSlot) currentDeployment(ctx context.Context) (*workloadCurrent, error) {
-	pin, deps := s.pin, s.deploy
-	target, err := deps.targets.GetTarget(ctx, pin.Address.EnvironmentID)
+type deploymentSelection struct {
+	target    *ioriv1.ControllerTarget
+	scope     statusevidence.Scope
+	protected []store.FenceTarget
+	workload  store.FenceTarget
+}
+
+func (s *WorkloadSlot) selectDeployment(ctx context.Context) (*deploymentSelection, error) {
+	pin := s.pin
+	target, err := s.deploy.targets.GetTarget(ctx, pin.Address.EnvironmentID)
+	if s.deploy.managedACL != nil && errors.Is(err, vaultgrant.ErrWorkloadTargetWithdrawn) && ctx.Err() == nil {
+		return nil, nil
+	}
 	if err != nil || ctx.Err() != nil {
 		return nil, ErrProjectionUnavailable
 	}
@@ -192,20 +208,34 @@ func (s *WorkloadSlot) currentDeployment(ctx context.Context) (*workloadCurrent,
 		!workloaddelivery.ValidMaterialDigest(snapshot.GetSpecDigest()) {
 		return nil, ErrProjectionUnavailable
 	}
-	scope := statusevidence.Scope{Address: pin.Address, AssignmentGeneration: summary.GetGeneration(),
-		SpecRevision: summary.GetRevision(), ProtectedTargetsDigest: digest}
+	return &deploymentSelection{target: target, protected: protected, workload: want, scope: statusevidence.Scope{
+		Address: pin.Address, AssignmentGeneration: summary.GetGeneration(), SpecRevision: summary.GetRevision(),
+		ProtectedTargetsDigest: digest,
+	}}, nil
+}
+
+func (s *WorkloadSlot) currentDeployment(ctx context.Context) (*workloadCurrent, error) {
+	pin, deps := s.pin, s.deploy
+	if deps.plans == nil || deps.profiles == nil {
+		return nil, ErrProjectionUnavailable
+	}
+	selection, err := s.selectDeployment(ctx)
+	if err != nil || selection == nil {
+		return nil, err
+	}
+	scope := selection.scope
 	var approved, live *effectreadback.WorkloadPlan
 	group, read := errgroup.WithContext(ctx)
 	group.Go(func() error {
 		plan, err := deps.plans.ReadWorkloadPlan(read, effectreadback.WorkloadPlanQuery{
-			Scope: scope, ProtectedTargets: protected, ComponentID: pin.ComponentID, ProfileID: pin.ProfileID,
+			Scope: scope, ProtectedTargets: selection.protected, ComponentID: pin.ComponentID, ProfileID: pin.ProfileID,
 		})
 		approved = plan
 		return err
 	})
 	group.Go(func() error {
 		plan, err := deps.profiles.ReadWorkloadProfile(read, effectreadback.WorkloadProfileQuery{
-			InstallationID: s.key.InstallationID, Scope: scope, Target: want, ComponentID: pin.ComponentID, ProfileID: pin.ProfileID,
+			InstallationID: s.key.InstallationID, Scope: scope, Target: selection.workload, ComponentID: pin.ComponentID, ProfileID: pin.ProfileID,
 		})
 		live = plan
 		return err
@@ -271,6 +301,13 @@ func (s *WorkloadSlot) currentJob(ctx context.Context) (*workloadCurrent, error)
 }
 
 func (s *WorkloadSlot) fromPlan(plan *effectreadback.WorkloadPlan, kind string) (*workloadCurrent, error) {
+	if plan != nil && !workloaddelivery.ValidMaterialDigest(plan.ACLDigest) {
+		return nil, ErrProjectionUnavailable
+	}
+	return s.projectionForPlan(plan, kind)
+}
+
+func (s *WorkloadSlot) projectionForPlan(plan *effectreadback.WorkloadPlan, kind string) (*workloadCurrent, error) {
 	pin := s.pin
 	if plan == nil {
 		return nil, nil
@@ -281,36 +318,42 @@ func (s *WorkloadSlot) fromPlan(plan *effectreadback.WorkloadPlan, kind string) 
 		plan.VaultRole != "" || plan.VaultAuthMount != "" || plan.VaultAudience != pin.VaultAudience || plan.DirectDelivery == nil ||
 		plan.DirectDelivery.FederationTokenAudience != pin.FederationAudience ||
 		!workloaddelivery.ValidFederatedAudiences(plan.DirectDelivery.SubjectTokenAudience, pin.FederationAudience, pin.VaultAudience) ||
-		!workloaddelivery.ValidMaterialDigest(plan.Scope.ProtectedTargetsDigest) || !workloaddelivery.ValidMaterialDigest(plan.ACLDigest) ||
+		!workloaddelivery.ValidMaterialDigest(plan.Scope.ProtectedTargetsDigest) ||
 		!workloaddelivery.ValidMaterialDigest(plan.DirectDelivery.MaterialDigest) {
 		return nil, ErrProjectionUnavailable
 	}
-	address := pin.Address
-	scope := workloaddelivery.Scope{InstallationID: s.key.InstallationID, ClusterID: pin.ClusterID, AccountID: address.AccountID,
-		ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
-		ComponentID: pin.ComponentID, NamespaceUID: pin.NamespaceUID, ServiceAccountUID: pin.ServiceAccountUID, ProfileID: pin.ProfileID,
-		ProfileDigest: pin.ProfileDigest, LaunchPlanDigest: plan.LaunchPlanDigest, VaultNamespace: s.config.Endpoint.Namespace,
-		AssignmentGeneration: strconv.FormatInt(plan.Scope.AssignmentGeneration, 10), Revision: strconv.FormatInt(plan.Scope.SpecRevision, 10)}
+	scope := s.deliveryScope(plan.Scope, plan.LaunchPlanDigest)
 	current := &workloadCurrent{scope: scope, placement: plan.Scope, target: plan.Target,
 		material: plan.DirectDelivery.MaterialDigest, acl: plan.ACLDigest}
-	if !scope.Valid() || !readWorkloadRules(current, address, s.config, plan) {
+	if !scope.Valid() || !readWorkloadRules(current, s.pin.Address, s.config, plan.Bindings, plan.Render) {
 		return nil, ErrProjectionUnavailable
 	}
 	return current, nil
 }
 
-func readWorkloadRules(current *workloadCurrent, address store.Address, config Config, plan *effectreadback.WorkloadPlan) bool {
-	if plan.Render == nil || plan.Bindings == nil || len(plan.Render) != len(plan.Bindings) {
+func (s *WorkloadSlot) deliveryScope(scope statusevidence.Scope, launchDigest string) workloaddelivery.Scope {
+	pin, address := s.pin, scope.Address
+	return workloaddelivery.Scope{InstallationID: s.key.InstallationID, ClusterID: pin.ClusterID, AccountID: address.AccountID,
+		ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
+		ComponentID: pin.ComponentID, NamespaceUID: pin.NamespaceUID, ServiceAccountUID: pin.ServiceAccountUID, ProfileID: pin.ProfileID,
+		ProfileDigest: pin.ProfileDigest, LaunchPlanDigest: launchDigest, VaultNamespace: s.config.Endpoint.Namespace,
+		AssignmentGeneration: strconv.FormatInt(scope.AssignmentGeneration, 10), Revision: strconv.FormatInt(scope.SpecRevision, 10)}
+}
+
+func readWorkloadRules(current *workloadCurrent, address store.Address, config Config,
+	bindings []statusevidence.Binding, rendered []effectreadback.WorkloadRenderBinding,
+) bool {
+	if rendered == nil || bindings == nil || len(rendered) != len(bindings) {
 		return false
 	}
-	bySlot := make(map[string]statusevidence.Binding, len(plan.Bindings))
-	for _, binding := range plan.Bindings {
+	bySlot := make(map[string]statusevidence.Binding, len(bindings))
+	for _, binding := range bindings {
 		if _, exists := bySlot[binding.Slot]; exists {
 			return false
 		}
 		bySlot[binding.Slot] = binding
 	}
-	for _, render := range plan.Render {
+	for _, render := range rendered {
 		binding, exists := bySlot[render.Slot]
 		reference := workloaddelivery.Reference{Path: render.VaultDataPath, Version: strconv.FormatInt(int64(render.VaultKVVersion), 10)}
 		if !exists || !workloaddelivery.ValidBinding(workloaddelivery.Binding{
@@ -347,15 +390,12 @@ func readWorkloadRules(current *workloadCurrent, address store.Address, config C
 }
 
 func (s *WorkloadSlot) authorize(ctx context.Context, current *workloadCurrent) (bool, []referencemeta.DatabaseWorkloadBinding, error) {
-	if len(current.bindings) != 0 {
-		attempt, err := uuid.NewRandom()
-		if err != nil {
-			return false, nil, ErrProjectionUnavailable
-		}
-		allowed, err := s.bindings.AuthorizeRuntimeBindings(ctx, vaultgrant.RuntimeBindingRequest{
-			InstallationID: s.key.InstallationID, VaultProfileDigest: s.key.ProfileDigest, AttemptID: attempt.String(),
-			Scope: current.scope, SubjectID: s.key.SubjectID, ClientID: s.pin.ClientID, Bindings: slices.Clone(current.bindings),
-		})
+	return s.authorizePlan(ctx, current, false)
+}
+
+func (s *WorkloadSlot) authorizePlan(ctx context.Context, current *workloadCurrent, requireEnrollment bool) (bool, []referencemeta.DatabaseWorkloadBinding, error) {
+	if requireEnrollment || len(current.bindings) != 0 {
+		allowed, err := s.authorizeManagedBindings(ctx, current)
 		if err != nil || !allowed {
 			return false, nil, err
 		}
@@ -395,6 +435,19 @@ func (s *WorkloadSlot) authorize(ctx context.Context, current *workloadCurrent) 
 		}
 	}
 	return matchesPlan, observed, nil
+}
+
+func (s *WorkloadSlot) authorizeManagedBindings(ctx context.Context, current *workloadCurrent) (bool, error) {
+	attempt, err := uuid.NewRandom()
+	if err != nil {
+		return false, ErrProjectionUnavailable
+	}
+	bindings := make([]RuntimeBinding, len(current.bindings))
+	copy(bindings, current.bindings)
+	return s.bindings.AuthorizeRuntimeBindings(ctx, vaultgrant.RuntimeBindingRequest{
+		InstallationID: s.key.InstallationID, VaultProfileDigest: s.key.ProfileDigest, AttemptID: attempt.String(),
+		Scope: current.scope, SubjectID: s.key.SubjectID, ClientID: s.pin.ClientID, Bindings: bindings,
+	})
 }
 
 func (s *WorkloadSlot) active(ctx context.Context, current *workloadCurrent, q workloadfederation.WorkloadProjectionQuery) (bool, error) {

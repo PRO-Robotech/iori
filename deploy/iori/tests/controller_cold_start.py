@@ -37,10 +37,11 @@ class ControllerColdStartTests(unittest.TestCase):
     def render(self, config, error=None, kubeconfig=None, overrides=None):
         profile = {
             "enabled": True, "image": IMAGE, "sourceRevision": REVISION,
-            "enrollmentSecret": SECRET, "materialFiles": {"config.json": json.dumps(config)},
+            "enrollmentSecret": SECRET, "materialFiles": {},
             "egressPeers": [{"namespace": "prt-kaname", "podLabels": {"app": "kaname"}, "port": 9096}],
         }
         profile.update(overrides or {})
+        profile["materialFiles"] = {**profile["materialFiles"], "config.json": json.dumps(config)}
         args = ["--dry-run=client"]
         if kubeconfig is not None:
             profile["enrollmentRelease"] = ENROLLMENT
@@ -153,6 +154,8 @@ class ControllerColdStartTests(unittest.TestCase):
         config = deepcopy(CONFIG)
         config["iori"]["federatedCredential"] = {
             "issuance": {"origin": ISSUER},
+            "jwks": {"origin": "https://kaname-internal.fixture.test:9097",
+                     "caFile": "/var/run/iori/controller/kaname-ca.pem", "spkiSha256": "a" * 64},
             "clientId": "soc0123456789abcdefg",
             "kubernetes": {
                 "origin": "https://kubernetes.default.svc",
@@ -163,7 +166,8 @@ class ControllerColdStartTests(unittest.TestCase):
             },
         }
         del config["iori"]["enrolledCredential"]
-        values = {"enrollmentSecret": "", "federationAPIServer": {"cidr": "10.96.0.1/32", "port": 443}}
+        values = {"enrollmentSecret": "", "federationAPIServer": {"cidr": "10.96.0.1/32", "port": 443},
+                  "materialFiles": {"kaname-ca.pem": "fixture CA"}}
         docs = self.render(config, overrides=values)
         self.assertEqual(docs["Role"]["rules"], [{
             "apiGroups": [""], "resources": ["serviceaccounts/token"], "resourceNames": ["iori-controller"],
@@ -249,12 +253,13 @@ class ControllerColdStartTests(unittest.TestCase):
 
         for changed in (
             {"accountTemplate": {"owners": []}},
-            {"accountTemplate": {**account, "accountId": "other-account"}},
             {"environments": [{}]},
             {"projectTemplates": [{}]},
         ):
             with self.subTest(changed=changed):
                 self.render({**config, **changed}, error="accountTemplate requires pinned owners without exact target enrollments")
+        self.render({**config, "accountTemplate": {**account, "accountId": "other-account"}},
+                    error="accountTemplate contains an unsupported setting")
         self.render({**config, "stateDirectory": ""}, error="requires a protected journal")
 
 

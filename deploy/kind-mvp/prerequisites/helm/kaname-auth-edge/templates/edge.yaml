@@ -4,6 +4,12 @@
 {{- if not (kindIs "bool" .Values.catalogReadsEnabled) }}
   {{- fail "kaname-auth-edge.catalogReadsEnabled must be a boolean" }}
 {{- end }}
+{{- if not (kindIs "bool" .Values.childRegistrationEnabled) }}
+  {{- fail "kaname-auth-edge.childRegistrationEnabled must be a boolean" }}
+{{- end }}
+{{- if and .Values.childRegistrationEnabled (not .Values.enabled) }}
+  {{- fail "kaname-auth-edge.childRegistrationEnabled requires the enabled Auth Edge" }}
+{{- end }}
 {{- $membership := .Values.membership }}
 {{- if not (and (kindIs "map" $membership) (kindIs "bool" (get $membership "enabled"))) }}
   {{- fail "kaname-auth-edge.membership.enabled must be a boolean" }}
@@ -22,7 +28,7 @@
 {{- if ne .Release.Namespace "prt-kaname" }}
   {{- fail "kaname-auth-edge must be installed in prt-kaname" }}
 {{- end }}
-{{- $gateway := .Release.Name }}
+{{- $name := .Release.Name }}
 {{- $hostname := required "hostname is the exact browser-facing Kaname issuer host" .Values.hostname }}
 {{- $port := toString .Values.port }}
 {{- if not (has $port (list "443" "9096")) }}
@@ -49,11 +55,10 @@
 {{- end }}
 {{- $catalogReads := or .Values.catalogReadsEnabled $projectGrants.enabled }}
 {{- $stepUp := or $membership.enabled $projectGrants.enabled }}
-{{- $nativeREST := or $catalogReads $membership.enabled }}
-{{- $publicTLS := required "publicTLSSecret is required" .Values.publicTLSSecret }}
+{{- $nativeREST := or $catalogReads $membership.enabled .Values.childRegistrationEnabled }}
 {{- $loginTLS := required "loginClientTLSSecret is required" .Values.loginClientTLSSecret }}
 {{- $serverCA := required "kanameServerCAConfigMap is required" .Values.kanameServerCAConfigMap }}
-{{- if or (eq $publicTLS $loginTLS) (has $loginTLS (list "kaname-client-tls" "kaname-server-tls")) }}
+{{- if has $loginTLS (list "kaname-client-tls" "kaname-server-tls") }}
   {{- fail "loginClientTLSSecret must be dedicated to the Envoy login lane" }}
 {{- end }}
 {{- $identityHeaders := list "X-Kacho-Principal-Type" "X-Kacho-Principal-Id" "X-Kacho-Principal-Display-Name"
@@ -61,52 +66,6 @@
 {{- $loginRemove := concat (list "Authorization" "Forwarded" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
 {{- $restRemove := concat (list "Cookie" "Forwarded" "X-Forwarded-For" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
 {{- $physicalIP := "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%" }}
-apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: EnvoyProxy
-metadata:
-  name: {{ $gateway }}
-  namespace: {{ .Release.Namespace }}
-spec:
-  mergeType: StrategicMerge
-  provider:
-    type: Kubernetes
-    kubernetes:
-      envoyService:
-        name: {{ $gateway }}-envoy
-        type: ClusterIP
-  telemetry:
-    accessLog:
-      disable: true
----
-apiVersion: gateway.networking.k8s.io/v1
-kind: Gateway
-metadata:
-  name: {{ $gateway }}
-  namespace: {{ .Release.Namespace }}
-spec:
-  gatewayClassName: {{ required "gatewayClassName is required" .Values.gatewayClassName | quote }}
-  infrastructure:
-    parametersRef:
-      group: gateway.envoyproxy.io
-      kind: EnvoyProxy
-      name: {{ $gateway }}
-  listeners:
-    - name: https
-      protocol: HTTPS
-      port: {{ int $port }}
-      hostname: {{ $hostname | quote }}
-      tls:
-        mode: Terminate
-        certificateRefs:
-          - group: ""
-            kind: Secret
-            name: {{ $publicTLS | quote }}
-      allowedRoutes:
-        namespaces:
-          from: Same
-        kinds:
-          - group: gateway.networking.k8s.io
-            kind: HTTPRoute
 {{- $backends := list (dict "name" "login" "service" "kaname-internal" "port" 9100)
                      (dict "name" "issuer" "service" "kaname" "port" 9096) }}
 {{- if $nativeREST }}
@@ -117,7 +76,7 @@ spec:
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: Backend
 metadata:
-  name: {{ $gateway }}-{{ $backend.name }}
+  name: {{ $name }}-{{ $backend.name }}
   namespace: {{ $.Release.Namespace }}
 spec:
   type: KubernetesService
@@ -141,12 +100,13 @@ spec:
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
 metadata:
-  name: {{ $gateway }}
+  name: {{ $name }}
   namespace: {{ .Release.Namespace }}
 spec:
   parentRefs:
-    - name: {{ $gateway }}
-      sectionName: https
+    - name: public-gw
+      namespace: prt-envoy
+      sectionName: kaname-auth
   hostnames: [{{ $hostname | quote }}]
   rules:
     - matches:
@@ -166,7 +126,7 @@ spec:
       backendRefs:
         - group: gateway.envoyproxy.io
           kind: Backend
-          name: {{ $gateway }}-login
+          name: {{ $name }}-login
     {{- if $stepUp }}
     - matches:
         - method: GET
@@ -191,7 +151,7 @@ spec:
       backendRefs:
         - group: gateway.envoyproxy.io
           kind: Backend
-          name: {{ $gateway }}-login
+          name: {{ $name }}-login
     {{- end }}
     - matches:
         - method: GET
@@ -203,7 +163,7 @@ spec:
       backendRefs:
         - group: gateway.envoyproxy.io
           kind: Backend
-          name: {{ $gateway }}-issuer
+          name: {{ $name }}-issuer
     {{- if $nativeREST }}
     - matches:
         {{- if $catalogReads }}
@@ -218,7 +178,22 @@ spec:
         - method: GET
           path: {type: Exact, value: /iam/v1/me/memberships}
         {{- end }}
-        {{- if $stepUp }}
+        {{- if $.Values.childRegistrationEnabled }}
+        {{- range $route := list (dict "type" "Exact" "value" "/iam/v1/childRegistrations:register")
+              (dict "type" "Exact" "value" "/iam/v1/serviceAccounts")
+              (dict "type" "RegularExpression" "value" `^/iam/v1/serviceAccounts/sva[0-9a-hjkmnp-tv-z]{17}/keys$`) }}
+        - method: POST
+          path: {{ $route | toJson }}
+          headers:
+            - {type: Exact, name: Content-Type, value: application/json}
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        {{- end }}
+        - method: GET
+          path: {type: RegularExpression, value: '^/iam/v1/serviceAccounts/sva[0-9a-hjkmnp-tv-z]{17}$'}
+          headers:
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        {{- end }}
+        {{- if or $stepUp $.Values.childRegistrationEnabled }}
         - method: GET
           path: {type: RegularExpression, value: '^/operations/iop[0-9a-hjkmnp-tv-z]{17}$'}
         {{- end }}
@@ -233,11 +208,16 @@ spec:
       backendRefs:
         - group: gateway.envoyproxy.io
           kind: Backend
-          name: {{ $gateway }}-catalog
+          name: {{ $name }}-catalog
     {{- end }}
     {{- if $projectGrants.enabled }}
     - name: project-grants
       matches:
+        - method: GET
+          path: {type: RegularExpression, value: '^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}$'}
+          headers:
+            - {type: Exact, name: Origin, value: {{ $origin | quote }}}
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
         {{- range $route := list (dict "type" "Exact" "value" "/iam/v1/accessBindings")
               (dict "type" "RegularExpression" "value" `^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}:revoke$`) }}
         - method: POST
@@ -258,7 +238,7 @@ spec:
       backendRefs:
         - group: gateway.envoyproxy.io
           kind: Backend
-          name: {{ $gateway }}-catalog
+          name: {{ $name }}-catalog
     {{- end }}
     - matches:
         {{- range $path := list "/login" "/registration" "/verification" }}
@@ -270,7 +250,7 @@ spec:
           extensionRef:
             group: gateway.envoyproxy.io
             kind: HTTPRouteFilter
-            name: {{ $gateway }}-form
+            name: {{ $name }}-form
     - matches:
         - method: GET
           path: {type: Exact, value: /kaname-auth.js}
@@ -279,19 +259,19 @@ spec:
           extensionRef:
             group: gateway.envoyproxy.io
             kind: HTTPRouteFilter
-            name: {{ $gateway }}-script
+            name: {{ $name }}-script
 {{- if $projectGrants.enabled }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: BackendTrafficPolicy
 metadata:
-  name: {{ $gateway }}-project-grants
+  name: {{ $name }}-project-grants
   namespace: {{ .Release.Namespace }}
 spec:
   targetRefs:
     - group: gateway.networking.k8s.io
       kind: HTTPRoute
-      name: {{ $gateway }}
+      name: {{ $name }}
       sectionName: project-grants
   requestBuffer:
     mode: BufferAndLimit
@@ -303,7 +283,7 @@ spec:
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: HTTPRouteFilter
 metadata:
-  name: {{ $gateway }}-{{ $asset.name }}
+  name: {{ $name }}-{{ $asset.name }}
   namespace: {{ $.Release.Namespace }}
 spec:
   directResponse:

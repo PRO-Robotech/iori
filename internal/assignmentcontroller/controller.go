@@ -54,6 +54,12 @@ type Enrollment struct {
 	// RecoverWorkloads can settle a previously submitted ordinary command by
 	// reading the native outcome. It must never initiate a native mutation.
 	RecoverWorkloads func(context.Context, *ioriv1.ControllerTarget, Enrollment) (bool, error)
+
+	// installationPair binds a foreign enrollment to the snapshot confirmed in
+	// this discovery pass. The journal binding separately pins the native slot.
+	installationPair            pair
+	installationInitialWorkload bool
+	releaseInstallationOwner    func()
 }
 
 type Reader interface {
@@ -248,14 +254,17 @@ func (c *Controller) PollWithDiscovery(ctx context.Context, emit func(Event), ob
 		observe(discoveryErr)
 	}
 	for _, enrollment := range discovered {
-		if ctx.Err() != nil {
-			return
-		}
 		c.reconcileTarget(ctx, enrollment, emit)
 	}
 }
 
 func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment, emit func(Event)) {
+	if enrollment.releaseInstallationOwner != nil {
+		defer enrollment.releaseInstallationOwner()
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	p, completed, err := c.reconcile(ctx, enrollment)
 	if completed || err != nil {
 		emit(Event{Address: enrollment.Address, Generation: p.Generation, Revision: p.Revision, Err: err})
@@ -320,7 +329,19 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 				continue
 			}
 			if address.AccountID != scope.AccountID {
-				outsideAccount = address.AccountID
+				if c.account == nil || c.account.installation == nil {
+					outsideAccount = address.AccountID
+					continue
+				}
+				enrollment, ready, err := c.discoverInstallationTarget(ctx, address, candidate)
+				if err != nil {
+					onError(Event{Address: address, Generation: candidate.GetGeneration(), Revision: candidate.GetRevision(), Err: err})
+					continue
+				}
+				seen[address.EnvironmentID] = true
+				if ready {
+					visit(enrollment)
+				}
 				continue
 			}
 			matchedAccount = true
@@ -331,6 +352,12 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 				}
 			} else if enrolled.template != nil && jwsv1.ValidApplicationID(address.ApplicationID) &&
 				jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+				if c.account != nil && c.account.workloadFactory != nil {
+					if _, unbound := enrolled.template.Owners[0].Transport.(unboundInstallationWorkload); unbound {
+						onError(Event{Address: address, Generation: candidate.GetGeneration(), Revision: candidate.GetRevision(), Err: errInstallationEnrollment})
+						continue
+					}
+				}
 				enrollment = bindProjectTemplate(*enrolled.template, address)
 			} else {
 				continue
@@ -398,6 +425,9 @@ func (c *Controller) readTarget(ctx context.Context, enrollment Enrollment) (sna
 		result.GetPlanState() != "usable" || (target.GetMode() != activeMode && target.GetMode() != pendingMode) {
 		return snapshot{}, errTargetChanged
 	}
+	if enrollment.installationInitialWorkload && !c.acceptsInstallationWorkloadTarget(enrollment, result) {
+		return snapshot{}, errTargetChanged
+	}
 	revision := target.GetRevision()
 	if revision < 0 || (target.Revision == nil && result.GetCurrent() != nil) ||
 		(target.Revision != nil && (revision <= 0 || result.GetCurrent().GetRevision() != revision)) {
@@ -423,8 +453,11 @@ func (c *Controller) readTarget(ctx context.Context, enrollment Enrollment) (sna
 		policy.GetPolicyDigest() != "" || len(policy.GetRequiredPlatforms()) == 0 {
 		return snapshot{}, errors.New("assignment controller requires an ordinary base admission policy")
 	}
-	return snapshot{pair: pair{Generation: target.GetGeneration(), Revision: revision, Digest: digest},
-		mode: target.GetMode(), policy: policy, target: result}, nil
+	basis := pair{Generation: target.GetGeneration(), Revision: revision, Digest: digest}
+	if enrollment.installationPair.Generation != 0 && enrollment.installationPair != basis {
+		return snapshot{}, errTargetChanged
+	}
+	return snapshot{pair: basis, mode: target.GetMode(), policy: policy, target: result}, nil
 }
 
 func (c *Controller) recheck(ctx context.Context, enrollment Enrollment, expected snapshot) error {
@@ -433,7 +466,8 @@ func (c *Controller) recheck(ctx context.Context, enrollment Enrollment, expecte
 		return err
 	}
 	if fresh.pair != expected.pair || fresh.mode != expected.mode || !proto.Equal(fresh.policy, expected.policy) ||
-		(enrollment.InitialWorkloadSlot != nil && !proto.Equal(fresh.target.GetCurrent(), expected.target.GetCurrent())) {
+		((enrollment.InitialWorkloadSlot != nil || enrollment.installationPair.Generation != 0) &&
+			!proto.Equal(fresh.target.GetCurrent(), expected.target.GetCurrent())) {
 		return errTargetChanged
 	}
 	return nil

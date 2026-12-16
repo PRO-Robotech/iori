@@ -61,10 +61,14 @@ type VaultMetadataConfig struct {
 	ProfileDigest    string
 	Profile          VaultOAuthProfile
 	OpenBao          *OpenBaoJWTProfile
+	OpenBaoWorkload  *OpenBaoJWTProfile
+	WorkloadClients  map[string]string
 	CertificateAuth  *OpenBaoCertificateAuth
 	SubjectEntityIDs map[string]string
 	// SubjectAliasIDs optionally pins each OpenBao JWT alias from a native readback.
 	SubjectAliasIDs map[string]string
+	// RetiredWorkloadClients pins policy names that can only be cleared with CAS.
+	RetiredWorkloadClients map[string][]string
 }
 
 // VaultMetadataClient uses native ACL and identity management APIs for a fixed
@@ -81,9 +85,12 @@ type VaultMetadataClient struct {
 	http             *http.Client
 	profile          VaultOAuthProfile
 	openBao          *OpenBaoJWTProfile
+	openBaoWorkload  *OpenBaoJWTProfile
 	subjectEntityIDs map[string]string
 	subjectAliasIDs  map[string]string
 	policyNames      map[string]struct{}
+
+	retiredPolicyNames map[string]struct{}
 }
 
 var _ NativeWriter = (*VaultMetadataClient)(nil)
@@ -95,6 +102,11 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		digest := vaultkv.OpenBaoProfileDigest(cfg.Endpoint, profile.AuthMount, profile.Role, profile.RevisionDigest)
 		validProfile = reflect.ValueOf(cfg.Profile).IsZero() && profile.valid(cfg.Endpoint.Namespace) &&
 			digest != "" && cfg.ProfileDigest == digest
+	}
+	if !validWorkloadClients(cfg.WorkloadClients) || !validRetiredWorkloadClients(cfg.WorkloadClients, cfg.RetiredWorkloadClients) ||
+		(len(cfg.WorkloadClients) != 0 && cfg.OpenBaoWorkload == nil) ||
+		(cfg.OpenBaoWorkload != nil && !validOpenBaoWorkloadProfile(cfg.Endpoint.Namespace, cfg.OpenBao, cfg.OpenBaoWorkload)) {
+		return nil, errVaultMetadataConfig
 	}
 	if !key.Valid() || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!workloaddelivery.ValidDatabaseMounts(cfg.Endpoint, cfg.DatabaseMounts) ||
@@ -129,8 +141,10 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		certCredentials:  credentials,
 		subjectEntityIDs: make(map[string]string, len(cfg.SubjectEntityIDs)),
 		subjectAliasIDs:  make(map[string]string, len(cfg.SubjectAliasIDs)),
-		policyNames:      make(map[string]struct{}, len(cfg.SubjectEntityIDs)),
+		policyNames:      make(map[string]struct{}, len(cfg.SubjectEntityIDs)+len(cfg.WorkloadClients)),
 		http:             newVaultMetadataHTTPClient(trust, timeout),
+
+		retiredPolicyNames: make(map[string]struct{}),
 	}
 	client.profile.SupportedAlgorithms = slices.Clone(cfg.Profile.SupportedAlgorithms)
 	slices.Sort(client.profile.SupportedAlgorithms)
@@ -140,6 +154,23 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		profile.Audiences = sortedCopy(profile.Audiences)
 		profile.SupportedAlgorithms = sortedCopy(profile.SupportedAlgorithms)
 		client.openBao = &profile
+	}
+	if cfg.OpenBaoWorkload != nil {
+		profile := *cfg.OpenBaoWorkload
+		profile.Audiences = slices.Clone(profile.Audiences)
+		profile.SupportedAlgorithms = sortedCopy(profile.SupportedAlgorithms)
+		client.openBaoWorkload = &profile
+	}
+	for subject, keyID := range cfg.WorkloadClients {
+		if _, exists := cfg.SubjectEntityIDs[subject]; exists {
+			return nil, errVaultMetadataConfig
+		}
+		client.policyNames[workloadPolicyName(keyID)] = struct{}{}
+	}
+	for _, retired := range cfg.RetiredWorkloadClients {
+		for _, keyID := range retired {
+			client.retiredPolicyNames[workloadPolicyName(keyID)] = struct{}{}
+		}
 	}
 	seenEntityIDs := make(map[string]bool, len(cfg.SubjectEntityIDs))
 	seenOAuthSubjects := make(map[string]bool, len(cfg.SubjectEntityIDs))
@@ -248,7 +279,12 @@ func (c *VaultMetadataClient) WritePolicy(ctx context.Context, previous NativePo
 	if !c.isManagedPolicy(previous.Name) || len(policy) > maxProjectedVaultPolicy || !utf8.ValidString(policy) {
 		return NativePolicy{}, errVaultMetadataScope
 	}
-	if _, ok := decodeNativePolicy(policy, c.mount, c.databaseMounts...); !ok {
+	if _, retired := c.retiredPolicyNames[previous.Name]; retired &&
+		(c.openBaoWorkload == nil || c.openBao == nil || !previous.Found || previous.Version <= 0 || policy != emptyWorkloadPolicy) {
+		return NativePolicy{}, errVaultMetadataScope
+	}
+	if acl, ok := decodeNativePolicy(policy, c.mount, c.databaseMounts...); !ok ||
+		(strings.HasPrefix(previous.Name, workloadPolicyPrefix) && !workloadReadOnlyACL(c.mount, acl)) {
 		return NativePolicy{}, errVaultMetadataScope
 	}
 	write := struct {
@@ -281,7 +317,7 @@ func (c *VaultMetadataClient) WritePolicy(ctx context.Context, previous NativePo
 }
 
 func (c *VaultMetadataClient) DeletePolicy(ctx context.Context, name string) error {
-	if !c.isManagedPolicy(name) {
+	if !c.isManagedPolicy(name) || strings.HasPrefix(name, workloadPolicyPrefix) {
 		return errVaultMetadataScope
 	}
 	return c.mutatePolicy(ctx, http.MethodDelete, name, nil)
@@ -291,8 +327,9 @@ func (c *VaultMetadataClient) isManagedPolicy(name string) bool {
 	if c == nil {
 		return false
 	}
-	_, ok := c.policyNames[name]
-	return ok
+	_, active := c.policyNames[name]
+	_, retired := c.retiredPolicyNames[name]
+	return active || retired
 }
 
 func (c *VaultMetadataClient) mutatePolicy(ctx context.Context, method, name string, payload []byte) error {

@@ -22,14 +22,15 @@ var (
 )
 
 type openBaoProjectionReadback struct {
-	Version          int                                          `json:"version"`
-	AuthMount        string                                       `json:"authMount"`
-	ServerSPKISHA256 string                                       `json:"serverSpkiSha256"`
-	InstallationID   string                                       `json:"installationId"`
-	ProfileDigest    string                                       `json:"profileDigest"`
-	JWTMountAccessor string                                       `json:"jwtMountAccessor"`
-	Subjects         map[string]openBaoProjectionReadbackSubject  `json:"subjects"`
-	Workloads        map[string]openBaoProjectionReadbackWorkload `json:"workloads"`
+	Version                  int                                          `json:"version"`
+	AuthMount                string                                       `json:"authMount"`
+	ServerSPKISHA256         string                                       `json:"serverSpkiSha256"`
+	InstallationID           string                                       `json:"installationId"`
+	ProfileDigest            string                                       `json:"profileDigest"`
+	JWTMountAccessor         string                                       `json:"jwtMountAccessor"`
+	JWTWorkloadMountAccessor string                                       `json:"jwtWorkloadMountAccessor"`
+	Subjects                 map[string]openBaoProjectionReadbackSubject  `json:"subjects"`
+	Workloads                map[string]openBaoProjectionReadbackWorkload `json:"workloads"`
 }
 
 type openBaoProjectionReadbackSubject struct {
@@ -78,7 +79,9 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	if readback.Version != 1 || !jwsv1.ValidID(c.InstallationID) || readback.InstallationID != c.InstallationID ||
 		digest == "" || digest != vault.ProfileDigest || readback.ProfileDigest != digest ||
 		readback.AuthMount != openBaoProjectionReadbackMount || jwt.AuthMount == readback.AuthMount ||
-		!openBaoProjectionJWTAccessor.MatchString(readback.JWTMountAccessor) || pinErr != nil || serverPin == ([sha256.Size]byte{}) {
+		!openBaoProjectionJWTAccessor.MatchString(readback.JWTMountAccessor) ||
+		!openBaoProjectionJWTAccessor.MatchString(readback.JWTWorkloadMountAccessor) ||
+		readback.JWTMountAccessor == readback.JWTWorkloadMountAccessor || pinErr != nil || serverPin == ([sha256.Size]byte{}) {
 		return errors.New("OpenBao projection profile does not match the installed identity and JWT revision")
 	}
 
@@ -103,10 +106,43 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	// configuration and the identities and certificate hashes from its receipt.
 	vault.SubjectEntityIDs, vault.subjectAliasIDs = entities, aliases
 	jwt.MountAccessor = readback.JWTMountAccessor
+	workloadJWT := *jwt
+	workloadJWT.AuthMount = vaultprojection.OpenBaoWorkloadMount
+	workloadJWT.MountAccessor = readback.JWTWorkloadMountAccessor
+	workloadJWT.Audiences = []string{vault.Origin + "/workload"}
+	clients, err := c.enrolledWorkloadClients(workloadJWT, entities)
+	if err != nil {
+		return err
+	}
+	vault.workloadOpenBao, vault.workloadClients = &workloadJWT, clients
 	auth.AuthMount, auth.ServerSPKISHA256 = readback.AuthMount, readback.ServerSPKISHA256
 	auth.Metadata.EntityID, auth.Metadata.certificatePEMSHA256 = workload.Metadata.EntityID, workload.Metadata.CertificatePEMSHA256
 	auth.ProfileRead.EntityID, auth.ProfileRead.certificatePEMSHA256 = workload.ProfileRead.EntityID, workload.ProfileRead.CertificatePEMSHA256
 	return nil
+}
+
+func (c vaultProjectionOwnerConfig) enrolledWorkloadClients(profile vaultprojection.OpenBaoJWTProfile, entities map[string]string) (map[string]string, error) {
+	clients := make(map[string]string)
+	applications := make(map[string]vaultprojection.WorkloadSlotConfig)
+	for _, slot := range c.Workloads {
+		if !profile.AllowsAudience(slot.VaultAudience) {
+			continue
+		}
+		subject := "service_account:" + slot.ServiceAccountID
+		if _, exists := entities[subject]; exists {
+			return nil, errors.New("workload JWT subject cannot share a provisioned identity policy")
+		}
+		pin := slot.slotPin()
+		prior, exists := applications[subject]
+		if exists && (prior.ClientID != slot.ClientID || prior.ClusterID != slot.ClusterID ||
+			prior.Address.AccountID != slot.AccountID || prior.Address.ProjectID != slot.ProjectID ||
+			prior.Address.ApplicationID != slot.ApplicationID || prior.NamespaceUID != slot.NamespaceUID || prior.ServiceAccountUID != slot.ServiceAccountUID) {
+			return nil, errors.New("workload JWT policy requires one enrolled key for the exact application and Kubernetes identity")
+		}
+		applications[subject] = pin
+		clients[subject] = slot.ClientID
+	}
+	return clients, nil
 }
 
 func (r openBaoProjectionReadback) subjectIdentities(expected []string, ids map[string]bool) (map[string]string, map[string]string, error) {

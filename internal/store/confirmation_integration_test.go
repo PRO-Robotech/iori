@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 func TestW2StoreConfirmationBoundaries(t *testing.T) {
@@ -232,6 +233,121 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 			t.Fatalf("upgraded audit changed outcomes: %v", results)
 		}
 		assertReservationCount(t, runtime, 0, `SELECT count(event_id) FROM iori.audit_events`)
+	})
+
+	t.Run("native_confirmation_pins_microseconds_and_creator", func(t *testing.T) {
+		ctx := t.Context()
+		old, err := repo.GetRegistration(ctx, app.RPC, app.Address.ApplicationID)
+		if err != nil || !old.Confirmed || !old.NativeSourceVersion.IsZero() {
+			t.Fatalf("legacy confirmation changed after migration: %+v, %v", old, err)
+		}
+		reservation := fixtureReservation("native-project", "native-app", "native-env", "reserve-native")
+		reservation.SubjectID = "user:native-creator"
+		if _, err := repo.ReserveApplication(ctx, reservation); err != nil {
+			t.Fatal(err)
+		}
+		nativeRequest := func(address Address, rpc, key string, version time.Time) ConfirmationRequest {
+			request := confirmationFixtureRequest(address, rpc, key)
+			request.SubjectID, request.SubjectKind, request.ClientID = reservation.SubjectID, reservation.SubjectKind, reservation.ClientID
+			request.OwnerAccountID = reservation.Address.AccountID
+			request.NativeSourceVersion = version
+			return request
+		}
+		bind := func(version time.Time) func(Registration, *Receipt) (ProofBinding, error) {
+			return func(Registration, *Receipt) (ProofBinding, error) {
+				return ProofBinding{NativeSourceVersion: version}, nil
+			}
+		}
+		address := reservation.Address
+		address.EnvironmentID = ""
+		appVersion := time.Date(2026, 12, 15, 12, 1, 2, 123456000, time.UTC)
+		envVersion := appVersion.Add(time.Microsecond)
+		app := nativeRequest(address, ConfirmApplicationRPC, "native-confirm-app", appVersion)
+		env := nativeRequest(reservation.Address, ConfirmEnvironmentRPC, "native-confirm-env", envVersion)
+
+		if _, err := repo.ConfirmRegistration(ctx, env, bind(envVersion)); !errors.Is(err, ErrRegistrationParentUnconfirmed) {
+			t.Fatalf("native Environment confirmed before Application: %v", err)
+		}
+		foreign := app
+		foreign.ClientID = "other-client"
+		if _, err := repo.ConfirmRegistration(ctx, foreign, bind(appVersion)); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("native confirmation attributed to another client: %v", err)
+		}
+		err = repo.protected(ctx, address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+			err := writeNativeConfirmation(ctx, tx, Receipt{
+				Address: address, ID: foreign.OperationID, Key: foreign.Key, RPC: foreign.RPC,
+				SubjectID: foreign.SubjectID, SubjectKind: foreign.SubjectKind, ClientID: foreign.ClientID,
+				RequestHash: foreign.RequestHash, RuleVersion: foreign.RuleVersion, CommittedAt: appVersion,
+				Result: ResultConfirmed, OwnerAccountID: foreign.OwnerAccountID,
+			}, foreign.RequestID, appVersion)
+			return true, err
+		})
+		assertReservationSQLState(t, err, "23514")
+		if _, err := repo.ConfirmRegistration(ctx, app, bind(envVersion)); !errors.Is(err, ErrProofConflict) {
+			t.Fatalf("untrusted request version replaced the callback version: %v", err)
+		}
+		if _, err := repo.ConfirmRegistration(ctx, app, func(Registration, *Receipt) (ProofBinding, error) {
+			mixed := appProof
+			mixed.NativeSourceVersion = appVersion
+			return mixed, nil
+		}); !errors.Is(err, ErrProofConflict) {
+			t.Fatalf("accepted mixed native and signed evidence: %v", err)
+		}
+		badAudit := app
+		badAudit.RequestID = ""
+		_, err = repo.ConfirmRegistration(ctx, badAudit, bind(appVersion))
+		assertReservationSQLState(t, err, "23514")
+		unconfirmed, err := repo.GetRegistration(ctx, app.RPC, address.ApplicationID)
+		if err != nil || unconfirmed.Confirmed || !unconfirmed.NativeSourceVersion.IsZero() {
+			t.Fatalf("native version survived audit rollback: %+v, %v", unconfirmed, err)
+		}
+		if receipt, err := repo.FindConfirmationReceipt(ctx, app); err != nil || receipt != nil {
+			t.Fatalf("native receipt survived audit rollback: %+v, %v", receipt, err)
+		}
+
+		first, err := repo.ConfirmRegistration(ctx, app, bind(appVersion))
+		if err != nil || first == nil || first.Result != ResultConfirmed {
+			t.Fatalf("first native confirmation: %+v, %v", first, err)
+		}
+		retry := app
+		retry.OperationID += "-retried"
+		replayed, err := repo.ConfirmRegistration(ctx, retry, bind(appVersion))
+		if err != nil || replayed == nil || replayed.ID != first.ID || !replayed.CommittedAt.Equal(first.CommittedAt) {
+			t.Fatalf("native replay changed receipt: %+v, %v", replayed, err)
+		}
+		changed := app
+		changed.NativeSourceVersion = envVersion
+		if _, err := repo.FindConfirmationReceipt(ctx, changed); !errors.Is(err, ErrIdempotencyConflict) {
+			t.Fatalf("same key accepted changed native version: %v", err)
+		}
+		changed = nativeRequest(address, app.RPC, "change-native-pin", envVersion)
+		if _, err := repo.ConfirmRegistration(ctx, changed, bind(envVersion)); !errors.Is(err, ErrProofConflict) {
+			t.Fatalf("new key changed the first native version: %v", err)
+		}
+		if _, err := repo.ConfirmRegistration(ctx, env, bind(envVersion)); err != nil {
+			t.Fatal(err)
+		}
+		got, err := repo.GetRegistration(ctx, env.RPC, env.Address.EnvironmentID)
+		if err != nil || !got.Confirmed || !got.NativeSourceVersion.Equal(envVersion) {
+			t.Fatalf("Environment confirmation lost version precision: %+v, %v", got, err)
+		}
+		environment, err := repo.GetEnvironment(ctx, env.Address.EnvironmentID)
+		if err != nil || !environment.NativeSourceVersion.Equal(envVersion) {
+			t.Fatalf("Environment lookup omitted native version: %+v, %v", environment, err)
+		}
+		projected, err := repo.ReadVaultProjectionEnvironment(ctx, env.Address)
+		if err != nil || !projected.ApplicationVersion.Equal(appVersion) || !projected.EnvironmentVersion.Equal(envVersion) {
+			t.Fatalf("Vault projection lost registration versions: %+v, %v", projected, err)
+		}
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.operation_receipts WHERE native_source_version IS NOT NULL
+			AND proof_issuer IS NULL AND proof_type IS NULL AND proof_jti IS NULL AND proof_digest IS NULL`)
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.registration_proofs`)
+		assertReservationCount(t, admin, 2, `SELECT count(*) FROM iori.audit_events a JOIN iori.operation_receipts r USING (operation_id)
+			WHERE r.native_source_version IS NOT NULL`)
+		_, err = runtime.Exec(ctx, `INSERT INTO iori.operation_receipts (native_source_version) VALUES ($1)`, appVersion)
+		assertReservationSQLState(t, err, "42501")
+		_, err = runtime.Exec(ctx, `UPDATE iori.operation_receipts SET native_source_version = $1`, envVersion)
+		assertReservationSQLState(t, err, "42501")
 	})
 
 	if err := Rollback(ctx, admin); err != nil {

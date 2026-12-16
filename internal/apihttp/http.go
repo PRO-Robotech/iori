@@ -40,7 +40,7 @@ var (
 	envRecordsPath    = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/(specRevisions|auditEvents)(?:/([^/:]+))?$`)
 	envAssignmentPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
 	envStatusPath     = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
-	appPath           = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration))?$`)
+	appPath           = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration|enrollWorkloadIdentity))?$`)
 	vaultItemPath     = regexp.MustCompile(`^/iori/v1/(secrets|configs)/[^/:]+(?::(readValue))?$`)
 	opPath            = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
@@ -99,27 +99,29 @@ func NewObservedWithVaultCredential(svc *service.Service, authority access.Autho
 		next: mux, authority: authority, ceremonyAvailable: ceremonyAvailable, accepting: accepting, metrics: metrics,
 		vaultCredentials: vaultCredentials, observability: svc,
 		reservationsEnabled: applications != nil, confirmationEnabled: svc.ConfirmationEnabled(), catalogEnabled: svc.CatalogEnabled(),
-		historyEnabled: svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
+		workloadEnrollmentEnabled: svc.WorkloadEnrollmentEnabled(),
+		historyEnabled:            svc.HistoryEnabled(), auditEnabled: svc.AuditEnabled(), assignmentsEnabled: svc.AssignmentsEnabled(),
 		statusEnabled: svc.StatusEnabled(), vaultEnabled: secrets != nil && configs != nil,
 	}, nil
 }
 
 type edge struct {
-	next                http.Handler
-	observability       *service.Service
-	authority           access.Authority
-	accepting           func() bool
-	metrics             *Metrics
-	ceremonyAvailable   bool
-	reservationsEnabled bool
-	confirmationEnabled bool
-	catalogEnabled      bool
-	historyEnabled      bool
-	auditEnabled        bool
-	assignmentsEnabled  bool
-	statusEnabled       bool
-	vaultEnabled        bool
-	vaultCredentials    VaultCredentialBinder
+	next                      http.Handler
+	observability             *service.Service
+	authority                 access.Authority
+	accepting                 func() bool
+	metrics                   *Metrics
+	ceremonyAvailable         bool
+	reservationsEnabled       bool
+	confirmationEnabled       bool
+	workloadEnrollmentEnabled bool
+	catalogEnabled            bool
+	historyEnabled            bool
+	auditEnabled              bool
+	assignmentsEnabled        bool
+	statusEnabled             bool
+	vaultEnabled              bool
+	vaultCredentials          VaultCredentialBinder
 }
 
 func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -226,6 +228,14 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if finishVault != nil {
 		defer finishVault()
 	}
+	if rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName {
+		registrationBearer, ok := bearerHeader(r.Header.Values(wirejson.RegistrationAuthorizationHeader))
+		if !ok || len(registrationBearer) > 16<<10 {
+			writeError(w, apierror.Authentication())
+			return
+		}
+		authorized = service.WithWorkloadEnrollmentCredential(authorized, registrationBearer)
+	}
 	raw, err := readBody(bodyWriter, r, shape)
 	if err != nil {
 		writeError(w, err)
@@ -234,7 +244,8 @@ func (e *edge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var key string
 	if (r.Method == http.MethodPost && (r.URL.Path == "/iori/v1/applications" || r.URL.Path == "/iori/v1/environments" ||
 		strings.HasSuffix(r.URL.Path, ":replaceSpec") || strings.HasSuffix(r.URL.Path, ":confirmRegistration") ||
-		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) {
+		strings.HasSuffix(r.URL.Path, ":assignController"))) || e.vaultMutation(r.Method, r.URL.Path) ||
+		rpc == ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName {
 		values := r.Header.Values("Idempotency-Key")
 		if len(values) == 1 {
 			key = values[0]
@@ -299,8 +310,11 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 		}
 	}
 	if match := appPath.FindStringSubmatch(path); match != nil {
-		if match[1] == "confirmRegistration" {
+		switch match[1] {
+		case "confirmRegistration":
 			return (*ioriv1.ConfirmRegistrationInput)(nil).ProtoReflect().Descriptor(), ioriv1.ApplicationService_ConfirmRegistration_FullMethodName, e.confirmationEnabled && method == http.MethodPost
+		case "enrollWorkloadIdentity":
+			return (*ioriv1.EnrollWorkloadIdentityInput)(nil).ProtoReflect().Descriptor(), ioriv1.ApplicationService_EnrollWorkloadIdentity_FullMethodName, e.workloadEnrollmentEnabled && method == http.MethodPost
 		}
 		return nil, ioriv1.ApplicationService_Get_FullMethodName, e.catalogEnabled && method == http.MethodGet
 	}

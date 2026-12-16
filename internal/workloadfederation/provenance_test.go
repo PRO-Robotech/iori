@@ -241,6 +241,7 @@ type provenanceFixture struct {
 	replicaSetParentUID                                                                   string
 	unscopedAudit, unapprovedImage                                                        bool
 	auditUnavailable                                                                      bool
+	forbidPodList, podDeleting                                                            bool
 	projectionMismatch, foreignProjection, projectionChanges, fenceChanges, targetChanges bool
 	projectionReads, fenceReads                                                           int
 }
@@ -334,7 +335,11 @@ func (f *provenanceFixture) config(t *testing.T) ApprovalObserverConfig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	podName := pod["metadata"].(map[string]any)["name"].(string)
+	metadata := pod["metadata"].(map[string]any)
+	if f.podDeleting {
+		metadata["deletionTimestamp"] = "2026-12-06T12:30:00Z"
+	}
+	podName := metadata["name"].(string)
 	podList := "/api/v1/namespaces/" + address.AccountID + "/pods"
 	apps := "/apis/apps/v1/namespaces/" + address.AccountID
 	annotation := podshape.AuditAnnotationKeyForPod(brokerUID("1"))
@@ -368,7 +373,7 @@ func (f *provenanceFixture) config(t *testing.T) ApprovalObserverConfig {
 	}
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		response, exists := responses[r.URL.Path]
-		if !exists || r.Header.Get("Authorization") != "Bearer read-only-kube" {
+		if !exists || (f.forbidPodList && r.URL.Path == podList) || r.Header.Get("Authorization") != "Bearer read-only-kube" {
 			t.Errorf("unexpected Kubernetes request %s", r.URL.Path)
 			http.NotFound(w, r)
 			return

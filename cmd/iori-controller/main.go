@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"syscall"
@@ -18,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"golang.org/x/sync/errgroup"
 )
 
 const usage = "usage: iori-controller [reconcile] --config PATH [--readiness-file PATH] [--install-readiness-file PATH]\n" +
@@ -138,11 +140,30 @@ func reconcile(ctx context.Context, path, readinessPath, installationPath string
 		}
 		defer func() { _ = clearDiscoveryReadiness(marker) }()
 	}
-	poll, interval, closeAll, err := apiconfig.OpenAssignmentController(ctx, path, installationPath != "")
+	runtime, err := apiconfig.OpenAssignmentController(ctx, path, installationPath != "")
 	if err != nil {
 		return err
 	}
-	defer closeAll()
+	defer runtime.Close()
+	if runtime.Admission == nil {
+		return reconcileLoop(ctx, runtime, readinessPath, installationPath)
+	}
+
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", runtime.Admission.Addr)
+	if err != nil {
+		return fmt.Errorf("could not bind the native create admission listener: %w", err)
+	}
+	group, runCtx := errgroup.WithContext(ctx)
+	group.Go(func() error {
+		return apiserver.ServeBoundOwner(runCtx, listener, runtime.Admission, "native create admission")
+	})
+	group.Go(func() error {
+		return reconcileLoop(runCtx, runtime, readinessPath, installationPath)
+	})
+	return group.Wait()
+}
+
+func reconcileLoop(ctx context.Context, runtime *apiconfig.AssignmentControllerRuntime, readinessPath, installationPath string) error {
 	emit := func(event assignmentcontroller.Event) {
 		fields := []any{"project", event.Address.ProjectID, "environment", event.Address.EnvironmentID,
 			"generation", event.Generation, "revision", event.Revision}
@@ -154,13 +175,13 @@ func reconcile(ctx context.Context, path, readinessPath, installationPath string
 	}
 	for ctx.Err() == nil {
 		if readinessPath == "" && installationPath == "" {
-			if err := poll(ctx, emit, nil); err != nil {
+			if err := runtime.Poll(ctx, emit, nil); err != nil {
 				return err
 			}
 		} else {
 			pollCtx, cancel := context.WithCancel(ctx)
 			var markerErr error
-			pollErr := poll(pollCtx, emit, func(discoveryErr error) {
+			pollErr := runtime.Poll(pollCtx, emit, func(discoveryErr error) {
 				markerErr = updateLoopReadiness(pollCtx, readinessPath, installationPath, discoveryErr)
 				if markerErr != nil {
 					cancel()
@@ -174,7 +195,7 @@ func reconcile(ctx context.Context, path, readinessPath, installationPath string
 				return pollErr
 			}
 		}
-		timer := time.NewTimer(interval)
+		timer := time.NewTimer(runtime.Interval)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

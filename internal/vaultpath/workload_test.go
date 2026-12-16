@@ -30,6 +30,7 @@ type workloadRouteFixture struct {
 	request       workloadgrant.Request
 	allow         bool
 	projectionErr error
+	proof         string
 }
 
 func (f *workloadRouteFixture) Verify(_ time.Time, compact string, token vaultgrant.ProtectedToken) (workloadgrant.Request, error) {
@@ -46,7 +47,11 @@ func (f *workloadRouteFixture) Verify(_ time.Time, compact string, token vaultgr
 func (f *workloadRouteFixture) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, digest string) (bool, error) {
 	f.seen = append(f.seen, "workload projection")
 	tokenDigest := sha256.Sum256([]byte(handlerToken))
-	proofDigest := sha256.Sum256([]byte(handlerProof))
+	proof := f.proof
+	if proof == "" {
+		proof = handlerProof
+	}
+	proofDigest := sha256.Sum256([]byte(proof))
 	verifiedToken := vaultgrant.ProtectedToken{Actor: f.actor, Issuer: f.Issuer(), Audience: f.Audience(), Digest: tokenDigest}
 	if ctx.Err() != nil || req.AttemptID != f.request.AttemptID || req.Reference != f.request.Reference ||
 		req.Approval != f.request.Approval || req.Endpoint != f.request.Endpoint || !req.Deadline.Equal(f.request.Deadline) ||

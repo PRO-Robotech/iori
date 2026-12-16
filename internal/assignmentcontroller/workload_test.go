@@ -63,6 +63,35 @@ func TestOrdinaryWorkloadReplayUsesFrozenPreviewAfterRestart(t *testing.T) {
 	}
 }
 
+func TestOrdinaryWorkloadPreparesPlanBeforeFirstPreview(t *testing.T) {
+	f := newOrdinaryWorkloadFixture(t)
+	blocked := errors.New("workload plan authority unavailable")
+	calls := 0
+	f.enrollment.Owners[0].PrepareOrdinaryWorkloadPlan = func(_ context.Context, target *ioriv1.ControllerTarget) error {
+		calls++
+		if target == f.target || !proto.Equal(target, f.target) || len(f.owner.requests) != 0 {
+			t.Fatal("plan preparation must use the exact accepted scope before preview")
+		}
+		if calls == 1 {
+			return blocked
+		}
+		return nil
+	}
+	if found, err := f.journal.RecoverOrdinaryWorkloads(t.Context(), f.target, f.enrollment); found || err != nil || calls != 0 {
+		t.Fatalf("read-only recovery attempted to prepare a plan: %t, %v, %d", found, err, calls)
+	}
+	if err := f.reconcile(); !errors.Is(err, blocked) || len(f.owner.requests) != 0 {
+		t.Fatalf("plan refusal reached the effect owner: %v, %+v", err, f.owner.requests)
+	}
+	if err := f.reconcile(); err != nil || calls != 2 || len(f.owner.requests) != 2 {
+		t.Fatalf("accepted plan produced %d calls and %d effects: %v", calls, len(f.owner.requests), err)
+	}
+	f.restartJournal()
+	if err := f.reconcile(); err != nil || calls != 2 || len(f.owner.requests) != 3 {
+		t.Fatalf("replay of a frozen intent prepared the plan again: %d, %v", calls, err)
+	}
+}
+
 func TestOrdinaryWorkloadRecoveryRequiresAnExactPreviouslyFrozenIntent(t *testing.T) {
 	f := newOrdinaryWorkloadFixture(t)
 	recover := func() (bool, error) {

@@ -4,6 +4,18 @@ walAdmission:
   name: iori-mvp
   ownerWorkload: iori-wal-owner
 
+imageAdmission:
+  base:
+    enabled: false
+    # Public trust material, supplied by the site operator from verified files.
+    publicKey: ""
+    trustedRoot: ""
+    rekorURL: ""
+    tufMirror: ""
+    tufRoot: ""
+    # Existing read-only registry Secrets in the Kyverno namespace.
+    registrySecrets: []
+
 postgresql:
   enabled: true
   name: iori-postgres
@@ -17,7 +29,10 @@ postgresql:
   walObservationSQL: ""
   walGenesisSQL: ""
   vaultRouteAttemptSQL: ""
+  vaultWorkloadGuardCredentials: false
   vaultProjectionJournalSQL: ""
+  workloadFenceSQL: ""
+  workloadPlansSQL: ""
   resources:
     requests:
       cpu: 100m
@@ -33,8 +48,15 @@ assignmentController:
   imagePullSecrets: []
   enrollmentSecret: ""
   federationAPIServer: {}
+  # Set apiServerCIDR and caBundleFile (a public server CA from materialFiles)
+  # for the kube-apiserver CREATE and UPDATE webhooks when
+  # config.json enables accountTemplate.installationWorkload.nativeAdmission.
+  nativeAdmission: {}
+  workloadJournal:
+    enabled: false
   storageClass: standard
   storage: 1Gi
+  # config.json may opt into the federated accountTemplate.installationWorkload profile.
   materialFiles: {}
   egressPeers: []
   resources:
@@ -85,6 +107,28 @@ admin:
 proxy:
   enabled: false
   image: ""
+  workloadDelivery:
+    enabled: false
+    configurationJSON: ""
+    materialFiles: {}
+    materialBinaryFiles: {}
+  workloadGuard:
+    enabled: false
+    planPolicyCallerUri: ""
+    targetCallerUri: ""
+    configurationJSON: ""
+    materialFiles: {}
+  fence:
+    enabled: false
+    sourceRevision: ""
+    targetId: ""
+    controllerId: ""
+    clusterId: ""
+    systemAccountId: ""
+    readers: {}
+    kubernetes: {}
+    walPeerUri: ""
+    materialFiles: {}
 
 routeReference:
   enabled: false

@@ -1,0 +1,150 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package ioriclient
+
+import (
+	"bytes"
+	"context"
+	"io"
+	"mime"
+	"net/http"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const (
+	workloadEnrollmentReceiptType = "type.googleapis.com/kacho.cloud.iori.v1.WorkloadEnrollmentReceipt"
+	maxWorkloadEnrollmentReply    = 16 << 10
+)
+
+// WorkloadEnrollmentInput binds the verified Kaname issuance to an exact Iori
+// Application. An empty ExpectedClientID requests the initial binding.
+type WorkloadEnrollmentInput struct {
+	AccountID, ProjectID, ApplicationID, ClusterID                  string
+	ServiceAccountID, ClientID, KanameOperationID, ExpectedClientID string
+	ExpiresAt                                                       time.Time
+}
+
+// EnrollWorkloadIdentity submits one request to the pinned Iori origin. The
+// registration credential provider must verify the dedicated human Kaname
+// profile for the original user.
+func (c *Client) EnrollWorkloadIdentity(ctx context.Context, input WorkloadEnrollmentInput, key, expectedSubjectID string,
+	registrationCredentials CredentialProvider,
+) (*operation.Operation, ResponseMeta, error) {
+	if !input.valid() || !idempotency.MatchString(key) || !registrationUser(expectedSubjectID) || registrationCredentials == nil {
+		return nil, ResponseMeta{}, inputError("invalid Iori workload enrollment")
+	}
+	body, err := protojson.Marshal(&ioriv1.EnrollWorkloadIdentityInput{
+		ClusterId: input.ClusterID, ServiceAccountId: input.ServiceAccountID, ClientId: input.ClientID,
+		KanameOperationId: input.KanameOperationID, ExpiresAt: timestamppb.New(input.ExpiresAt),
+		ExpectedClientId: input.ExpectedClientID,
+	})
+	if err != nil {
+		return nil, ResponseMeta{}, inputError("cannot encode Iori workload enrollment")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, min(c.timeout, defaultRequestTimeout))
+	defer cancel()
+	primary, err := c.credentials(ctx)
+	if ctx.Err() != nil {
+		return nil, ResponseMeta{}, transportError(ctx.Err(), false)
+	}
+	if err != nil || primary.SubjectID != expectedSubjectID || !kanameID.MatchString(primary.ClientID) ||
+		len(primary.Bearer) > 16<<10 || !bearerToken.MatchString(primary.Bearer) {
+		return nil, ResponseMeta{}, &requestError{message: "Iori credential verification failed", code: 3}
+	}
+	registration, err := registrationCredentials(ctx)
+	if ctx.Err() != nil {
+		return nil, ResponseMeta{}, transportError(ctx.Err(), false)
+	}
+	if err != nil || registration.SubjectID != expectedSubjectID || !kanameID.MatchString(registration.ClientID) ||
+		registration.ClientID == primary.ClientID || registration.Bearer == primary.Bearer ||
+		len(registration.Bearer) > 16<<10 || !compactJWT.MatchString(registration.Bearer) {
+		return nil, ResponseMeta{}, &requestError{message: "Kaname registration credential verification failed", code: 3}
+	}
+
+	endpoint := c.origin
+	endpoint.Path = applicationListPath + "/" + input.ApplicationID + ":enrollWorkloadIdentity"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return nil, ResponseMeta{}, inputError("cannot build Iori workload enrollment request")
+	}
+	req.GetBody = nil
+	req.Close = true
+	req.Header.Set("Authorization", "Bearer "+primary.Bearer)
+	req.Header.Set(wirejson.RegistrationAuthorizationHeader, "Bearer "+registration.Bearer)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Idempotency-Key", key)
+
+	response, err := c.writes.RoundTrip(req)
+	if err != nil {
+		return nil, ResponseMeta{}, transportError(err, true)
+	}
+	defer response.Body.Close()
+	meta := responseMetadata(response.Header, response.StatusCode)
+	if response.StatusCode >= 300 && response.StatusCode < 400 {
+		return nil, meta, ambiguousMutation()
+	}
+	raw, err := io.ReadAll(io.LimitReader(response.Body, maxWorkloadEnrollmentReply+1))
+	defer clear(raw)
+	if err != nil {
+		return nil, meta, transportError(err, true)
+	}
+	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if len(raw) > maxWorkloadEnrollmentReply || err != nil || mediaType != "application/json" || response.Header.Get("Content-Encoding") != "" {
+		return nil, meta, unexpectedResponse(response.StatusCode, true)
+	}
+	if response.StatusCode != http.StatusOK {
+		return nil, meta, parseAPIError(raw, response.StatusCode, meta.Challenge, true)
+	}
+	op, err := readOperation(raw)
+	if err != nil || "user:"+op.GetPrincipalId() != expectedSubjectID {
+		return nil, meta, ambiguousMutation()
+	}
+	receipt, err := parseWorkloadEnrollmentReceipt(op)
+	address := receipt.GetApplication()
+	if err != nil || address.GetAccountId() != input.AccountID || address.GetProjectId() != input.ProjectID ||
+		address.GetApplicationId() != input.ApplicationID {
+		return nil, meta, ambiguousMutation()
+	}
+	return op, meta, nil
+}
+
+func (input WorkloadEnrollmentInput) valid() bool {
+	return ids.IsValid(input.AccountID, "acc") && kanameID.MatchString(input.ProjectID) &&
+		applicationID.MatchString(input.ApplicationID) && kanameID.MatchString(input.ClusterID) &&
+		ids.IsValid(input.ServiceAccountID, "sva") && ids.IsValid(input.ClientID, "soc") &&
+		ids.IsValid(input.KanameOperationID, "iop") && registrationversion.Valid(input.ExpiresAt) &&
+		(input.ExpectedClientID == "" || (ids.IsValid(input.ExpectedClientID, "soc") && input.ExpectedClientID != input.ClientID))
+}
+
+func parseWorkloadEnrollmentReceipt(op *operation.Operation) (*ioriv1.WorkloadEnrollmentReceipt, error) {
+	invalid := protocolError("invalid Iori workload enrollment receipt")
+	response := op.GetResponse()
+	if !validOperationEnvelope(op) || op.GetPrincipalType() != "user" || !kanameID.MatchString(op.GetPrincipalId()) ||
+		op.GetCreatedBy() != op.GetPrincipalId() || response.GetTypeUrl() != workloadEnrollmentReceiptType {
+		return nil, invalid
+	}
+	receipt := new(ioriv1.WorkloadEnrollmentReceipt)
+	if response.UnmarshalTo(receipt) != nil || receipt.GetCommittedAt().CheckValid() != nil || receipt.GetResult() != "enrolled" {
+		return nil, invalid
+	}
+	at := receipt.GetCommittedAt().AsTime()
+	address := receipt.GetApplication()
+	if !at.Equal(op.GetCreatedAt().AsTime()) || !at.Equal(op.GetModifiedAt().AsTime()) ||
+		!ids.IsValid(address.GetAccountId(), "acc") || !kanameID.MatchString(address.GetProjectId()) ||
+		!applicationID.MatchString(address.GetApplicationId()) {
+		return nil, invalid
+	}
+	return receipt, nil
+}

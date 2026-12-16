@@ -1,7 +1,7 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ модуля `iori` редакции 4 для Kaname
-`5f65479bad8190bcb8323d01e03879434aa99f6f`. [`policy-targets.json`](policy-targets.json)
+[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 6.
+Он объявляет каталог действий и системные роли Iori. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
 [контракту интеграции](../../docs/product/production/integration-contracts.md).
@@ -43,8 +43,9 @@ OpenAPI, разбирает публикацию парсером Kaname, стр
 `kacho-iori-registration-reader` ID `svadb6b252c4ed0dc58f`. Посев создаёт только
 идентичности. После применения каталога доставки оператор выполняет
 `kaname-migrate authority-bundle bootstrap-publication
---manifest-dir <каталог-доставки>`. Для последующих Plan/Apply используется
-отдельный [`iori.iam.yaml`](iori.iam.yaml).
+--manifest-dir <каталог-доставки>`. Для последующих Plan/Apply каталога действий
+Kaname принимает документ с типами и действиями. Раздел `roles` манифеста
+доставки применяет владелец Kaname.
 
 Участник с активной публикацией Kaname выбирает соответствующие ей доставленные
 манифесты. После применения ролей он выполняет подписанный посев. Для работающей
@@ -87,6 +88,21 @@ OAuth-удостоверением для публичного IAM Kaname и п�
 открывает `GET /iam/v1/me` и `GET /iam/v1/projects`. [Подключение mTLS читателя](../kind-mvp/prerequisites/kaname/README.md#профиль-читателя-регистрации)
 
 ## Выдачи
+
+Владелец Project создаёт привязки штатным `POST /iam/v1/accessBindings` с
+`scopeType: iam.project` и `scopeId` своего Project.
+
+| Роль | Канонический `roleId` | Субъект и элементы `target.resources.resources` |
+|---|---|---|
+| `iori.operator` | `role02c272c55c094e54` | Пользователь. `iori.application:APP_ID` и `iori.environment:ENV_ID`. |
+| `iori.controller` | `rol862867c9af78ae1ff` | Сервисный аккаунт контроллера. `iori.environment:ENV_ID`. |
+
+Указывайте тип и ID отдельными полями каждого элемента цели. Обе команды
+подтверждения регистрации относятся к Application. Вложенные правила роли
+`iori.operator` дают доступ к зарегистрированным Secret и Config внутри
+выбранного Environment, включая созданные позже. Для чтения Project
+контроллер получает отдельную точную выдачу `iam.project.view`, как и читатель
+регистрации.
 
 Перечисляйте точные строчные токены действий в `Role.rules` и регистрируйте
 объект под его исходным Project. Например, право CI на запись декларации и

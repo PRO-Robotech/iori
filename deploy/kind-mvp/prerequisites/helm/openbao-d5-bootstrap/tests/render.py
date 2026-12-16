@@ -19,6 +19,10 @@ import yaml
 CHART = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CHART / "files"))
 SLOT = "iori-prj-v1-" + "a" * 64
+WORKLOAD_POLICY_PATH = "sys/policies/acl/iori-workload-v1-soc*"
+PROFILE_PATHS = {path: {"capabilities": ["read"]} for mount in ("iori-kind", "iori-workload") for path in (
+    f"sys/mounts/auth/{mount}", f"auth/{mount}/config", f"auth/{mount}/role/kaname",
+)}
 ENTITY = "f0112300-62ae-44f4-89b5-7309213cdb17"
 ALIAS = "e0112300-62ae-44f4-89b5-7309213cdb17"
 INSTALLATION = "kind-example"
@@ -49,6 +53,15 @@ def projection_values(temp):
 def render_chart(release, *arguments):
     return subprocess.run(["helm", "template", release, str(CHART), "-n", "prt-openbao", *arguments],
                           text=True, capture_output=True)
+
+
+def rendered_policy(initializer, role):
+    request = initializer.split(f'request "{role}_policy" {{', 1)[1].split('request "', 1)[0]
+    for line in request.splitlines():
+        key, _, data = line.strip().partition(" = ")
+        if key in ("policy", "template") and data.startswith('"'):
+            return json.loads(json.loads(data))["path"]
+    raise AssertionError(f"missing ACL document for {role}")
 
 
 def export_native_fixture(temp):
@@ -97,22 +110,38 @@ class ChartTest(unittest.TestCase):
             for module in ("verify-projection.py", "verify_jwt_profile.py"):
                 self.assertEqual(bootstrap["data"][module], (CHART / "files" / module).read_text().rstrip("\n"))
             prepared = json.loads(bootstrap["data"]["projection-cert-auth.json"])
+            verify.check_subject_inventory(prepared)
             pubkeys = set()
             for workload, roles in prepared["workloads"].items():
                 allowed = ["read"] if workload == "proof" else ["read", "create", "update"]
                 self.assertEqual(roles["metadata"]["paths"], {
                     f"sys/policies/acl/{SLOT}": {"capabilities": allowed},
+                    WORKLOAD_POLICY_PATH: {"capabilities": allowed},
                     f"identity/entity/id/{ENTITY}": {"capabilities": ["read"]},
                     f"identity/entity-alias/id/{ALIAS}": {"capabilities": ["read"]},
                 })
-                self.assertEqual(set(roles["profileRead"]["paths"]),
-                                 {"sys/mounts/auth/iori-kind", "auth/iori-kind/config", "auth/iori-kind/role/kaname"})
+                self.assertEqual(roles["profileRead"]["paths"], PROFILE_PATHS)
                 for purpose, profile in roles.items():
+                    self.assertEqual(rendered_policy(bootstrap["data"]["iori-d5.hcl"], profile["role"]),
+                                     profile["paths"])
                     pubkeys.add(verify.check_leaf(profile["certificate"], profile["commonName"]))
                     self.check_certificate_readback(workload, purpose, profile)
             self.assertEqual(len(pubkeys), 4)
             self.assertNotIn(verify.check_leaf(prepared["verifier"]["certificate"].strip(),
                                                prepared["verifier"]["commonName"]), pubkeys)
+            verifier_paths = rendered_policy(bootstrap["data"]["iori-d5.hcl"], prepared["verifier"]["role"])
+            self.assertNotIn(WORKLOAD_POLICY_PATH, verifier_paths)
+            for path in PROFILE_PATHS:
+                self.assertEqual(verifier_paths[path]["capabilities"], ["read"])
+                self.assertIn("expiration", verifier_paths[path])
+            self.assertEqual(len({rule["expiration"] for rule in verifier_paths.values()}), 1)
+
+            broad = copy.deepcopy(prepared)
+            broad["workloads"]["reconcile"]["metadata"]["paths"][f"identity/entity-alias/id/{ALIAS}"] = {
+                "capabilities": ["update"],
+            }
+            with self.assertRaises(verify.Failure):
+                verify.check_subject_inventory(broad)
 
             inputs["certificates"]["proofProfileRead"] = inputs["certificates"]["proofMetadata"]
             values.write_text(yaml.safe_dump({"projectionCertificateAuth": inputs}))
@@ -164,7 +193,7 @@ class ChartTest(unittest.TestCase):
                     self.assertNotEqual(rejected.returncode, 0)
                     self.assertIn(message, rejected.stderr)
 
-    def test_closed_bootstrap_renders_and_verifies_no_tenant_metadata_capabilities(self):
+    def test_closed_bootstrap_allows_only_workload_acl_metadata_and_exact_profile_reads(self):
         with tempfile.TemporaryDirectory() as directory:
             temp = Path(directory)
             inputs = projection_values(temp)
@@ -179,11 +208,11 @@ class ChartTest(unittest.TestCase):
             self.assertNotIn("projection_subject_jwt_mount", data["iori-d5.hcl"])
             self.assertNotIn("iori_subject_id", data["iori-d5.hcl"])
             for workload, roles in expected["workloads"].items():
-                metadata = roles["metadata"]
-                self.assertEqual(metadata["paths"], {})
-                policy_body = data["iori-d5.hcl"].split(f'path = "sys/policies/acl/{metadata["policy"]}"', 1)[1]
-                self.assertIn(r'policy = "{\"path\":{}}"', policy_body.split('request "', 1)[0])
+                allowed = ["read"] if workload == "proof" else ["read", "create", "update"]
+                self.assertEqual(roles["metadata"]["paths"], {WORKLOAD_POLICY_PATH: {"capabilities": allowed}})
+                self.assertEqual(roles["profileRead"]["paths"], PROFILE_PATHS)
                 for purpose, role in roles.items():
+                    self.assertEqual(rendered_policy(data["iori-d5.hcl"], role["role"]), role["paths"])
                     self.check_certificate_readback(workload, purpose, role)
 
             for changed, message in (
@@ -207,17 +236,25 @@ class ChartTest(unittest.TestCase):
         missing_subjects = {key: value for key, value in expected.items() if key != "subjects"}
         with self.assertRaises(verify.Failure):
             verify.check_subject_inventory(missing_subjects)
-        for purpose in ("metadata", "profileRead"):
+        verify.check_subject_inventory(expected)
+        for workload, purpose, path, capabilities in (
+            ("reconcile", "metadata", "sys/policies/acl/iori-workload-v1-*", ["read", "create", "update"]),
+            ("reconcile", "metadata", f"identity/entity/id/{ENTITY}", ["update"]),
+            ("reconcile", "metadata", WORKLOAD_POLICY_PATH, ["read", "create", "update", "delete"]),
+            ("proof", "metadata", WORKLOAD_POLICY_PATH, ["read", "update"]),
+            ("proof", "profileRead", "auth/iori-workload/role/*", ["read"]),
+            ("reconcile", "profileRead", "auth/iori-workload/role/kaname", ["update"]),
+        ):
             broad = copy.deepcopy(expected)
-            broad["workloads"]["reconcile"][purpose]["paths"]["*"] = {"capabilities": ["read"]}
-            with self.subTest(purpose=purpose), self.assertRaises(verify.Failure):
+            broad["workloads"][workload][purpose]["paths"][path] = {"capabilities": capabilities}
+            with self.subTest(workload=workload, purpose=purpose, path=path), self.assertRaises(verify.Failure):
                 verify.check_subject_inventory(broad)
 
         mount = {"accessor": "auth_cert_fixture", "type": "cert", "local": False,
                  "config": {"case_sensitive_alias": True, "token_type": "service"}}
         roles = [{"entityId": str(index)} for index in range(4)]
         with mock.patch.object(verify, "verifier_login", return_value="fixture"), \
-                mock.patch.object(verify.verify_jwt_profile, "verify_local", return_value="auth_jwt_fixture"), \
+                mock.patch.object(verify.verify_jwt_profile, "verify_local", return_value=("auth_jwt_fixture", "auth_jwt_workload")), \
                 mock.patch.object(verify, "check_role", side_effect=roles) as checked, \
                 mock.patch.object(verify, "request", side_effect=[{"data": mount}, None]) as request:
             profile = verify.verify_openbao(expected, None, b"fixture", "a" * 64, jwt_expected={})
@@ -225,9 +262,11 @@ class ChartTest(unittest.TestCase):
             self.assertEqual([call.args[3:5] for call in request.call_args_list], [
                 ("GET", "/v1/sys/mounts/auth/iori-projection-cert"), ("POST", "/v1/auth/token/revoke-self"),
             ])
-        self.assertEqual({key: profile[key] for key in ("installationId", "profileDigest", "jwtMountAccessor", "subjects")},
+        self.assertEqual({key: profile[key] for key in ("installationId", "profileDigest", "jwtMountAccessor",
+                                                        "jwtWorkloadMountAccessor", "subjects")},
                          {"installationId": INSTALLATION, "profileDigest": PROFILE,
-                          "jwtMountAccessor": "auth_jwt_fixture", "subjects": {}})
+                          "jwtMountAccessor": "auth_jwt_fixture", "jwtWorkloadMountAccessor": "auth_jwt_workload",
+                          "subjects": {}})
 
     def test_readback_requires_the_exact_subject_alias_and_empty_managed_policy(self):
         accessor = "auth_jwt_fixture"
@@ -274,24 +313,61 @@ class ChartTest(unittest.TestCase):
         result = subprocess.run(["helm", "template", "openbao-jwt-authority", str(chart), "-n", "prt-openbao",
                                  "-f", "-"], input=yaml.safe_dump({"kanameCaPem": ca}), text=True, capture_output=True)
         obj, = self.objects(result).values()
+        human = json.loads(obj["data"]["jwt-role.json"])
+        workload = json.loads(obj["data"]["jwt-workload-role.json"])
+        self.assertEqual(workload, dict(human,
+            user_claim="kaname_sa_key_id",
+            bound_audiences=jwt.AUDIENCE + "/workload",
+            bound_claims_type="string",
+            bound_claims={"kaname_principal_type": "service_account"},
+            token_policies_template_claims=True,
+            token_policies=["iori-workload-v1-{{.kaname_sa_key_id}}"],
+        ))
+        bootstrap = obj["data"]["zz-jwt-authority.hcl"]
+        mount_at = bootstrap.index('path = "sys/auth/iori-workload"')
+        config_at = bootstrap.index('path = "auth/iori-workload/config"')
+        role_at = bootstrap.index('path = "auth/iori-workload/role/kaname"')
+        self.assertLess(mount_at, config_at)
+        self.assertLess(config_at, role_at)
+        self.assertRegex(bootstrap[role_at:], r'bound_claims = \{\s+kaname_principal_type = "service_account"\s+\}')
         with tempfile.TemporaryDirectory() as directory:
-            for filename in ("kaname-ca.crt", "jwt-config.json", "jwt-role.json"):
+            for filename in ("kaname-ca.crt", "jwt-config.json", "jwt-role.json", "jwt-workload-role.json"):
                 (Path(directory) / filename).write_text(obj["data"][filename])
             expected = jwt.load_expected(directory)
+            workload_path = Path(directory) / "jwt-workload-role.json"
+            workload_path.write_text(json.dumps(dict(workload, token_policies=["default"])))
+            with self.assertRaises(jwt.Failure):
+                jwt.load_expected(directory)
         mount = {"accessor": "auth_jwt_fixture", "type": "jwt", "local": False,
                  "config": {"case_sensitive_alias": True, "token_type": "service"}}
         config = dict(expected["config"], jwt_supported_algs=["ES256"])
         role = dict(expected["role"], bound_audiences=[jwt.AUDIENCE], token_policies=[], token_ttl=5,
                     token_explicit_max_ttl=5, token_max_ttl=5, token_period=0,
                     clock_skew_leeway=-1, expiration_leeway=-1, not_before_leeway=-1)
-        paths = {"sys/mounts/auth/iori-kind": mount, "auth/iori-kind/config": config, "auth/iori-kind/role/kaname": role}
+        workload_mount = dict(mount, accessor="auth_jwt_workload")
+        workload_config = dict(config)
+        workload_role = dict(role, user_claim="kaname_sa_key_id", bound_audiences=[jwt.AUDIENCE + "/workload"],
+                             bound_claims_type="string", bound_claims={"kaname_principal_type": "service_account"},
+                             token_policies_template_claims=True, token_policies=["iori-workload-v1-{{.kaname_sa_key_id}}"])
+        paths = {"sys/mounts/auth/iori-kind": mount, "auth/iori-kind/config": config, "auth/iori-kind/role/kaname": role,
+                 "sys/mounts/auth/iori-workload": workload_mount, "auth/iori-workload/config": workload_config,
+                 "auth/iori-workload/role/kaname": workload_role}
         with mock.patch.object(jwt, "request_json", side_effect=AssertionError("local verification reached the issuer")):
             read = mock.Mock(side_effect=paths.__getitem__)
-            self.assertEqual(jwt.verify_local(read, expected), "auth_jwt_fixture")
+            self.assertEqual(jwt.verify_local(read, expected), ("auth_jwt_fixture", "auth_jwt_workload"))
             self.assertEqual(read.call_args_list, [mock.call(path) for path in paths])
             for document, key, bad in ((mount, "local", True), (config, "jwks_url", "https://foreign.test/jwks"),
                                        (config, "jwt_validation_pubkeys", ["foreign"]), (role, "user_claim", "email"),
-                                       (role, "token_policies", ["default"]), (role, "token_max_ttl", 7)):
+                                       (role, "token_policies", ["default"]), (role, "token_max_ttl", 7),
+                                       (workload_mount, "accessor", mount["accessor"]),
+                                       (workload_config, "jwks_url", "https://foreign.test/jwks"),
+                                       (workload_role, "bound_audiences", [jwt.AUDIENCE]),
+                                       (workload_role, "bound_claims_type", "glob"),
+                                       (workload_role, "bound_claims", {"kaname_principal_type": "user"}),
+                                       (workload_role, "user_claim", "sub"),
+                                       (workload_role, "token_policies_template_claims", False),
+                                       (workload_role, "token_policies", ["default"]),
+                                       (workload_role, "token_no_default_policy", False)):
                 with self.subTest(key=key):
                     original = document.get(key)
                     document[key] = bad

@@ -117,7 +117,7 @@ func (c *VaultMetadataClient) VerifyProfile(ctx context.Context) error {
 		return errVaultMetadataIO
 	}
 	if c.openBao != nil {
-		return c.verifyOpenBaoProfile(ctx)
+		return c.verifyOpenBaoProfile(ctx, c.openBao, false)
 	}
 	want := c.profile
 	var got vaultOAuthProfileData

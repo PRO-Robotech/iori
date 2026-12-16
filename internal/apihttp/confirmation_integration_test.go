@@ -75,11 +75,13 @@ type confirmationAuthority struct {
 	revokeAppAction atomic.Bool
 	revokeEnvAction atomic.Bool
 	revokeAppOnRead atomic.Bool
+	native          bool
 }
 
 type confirmationTarget struct {
-	app, env  store.Address
-	createdAt time.Time
+	app, env             store.Address
+	createdAt            time.Time
+	nativeApp, nativeEnv time.Time
 }
 
 type confirmationReserverGate struct {
@@ -103,13 +105,21 @@ func (a *confirmationAuthority) Authenticate(ctx context.Context, bearer string)
 
 func (a *confirmationAuthority) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
 	if actor.SubjectID == confirmationCreator && object == "project:"+fixtureProject {
-		return relation == "viewer" || (relation == "editor" && !a.revokeEditor.Load()), nil
+		return relation == "viewer" || ((relation == "editor" || (a.native && relation == "admin")) && !a.revokeEditor.Load()), nil
 	}
 	target := a.target.Load()
 	if target != nil && actor.SubjectID == confirmationCreator && object == "iori_environment:"+target.env.EnvironmentID {
 		return relation == "v_readaudit", nil
 	}
 	if target != nil && actor.SubjectID == confirmationCreator && object == "iori_application:"+target.app.ApplicationID {
+		if a.native {
+			switch relation {
+			case "v_confirmapplicationregistration":
+				return !a.revokeAppAction.Load(), nil
+			case "v_confirmenvironmentregistration":
+				return !a.revokeEnvAction.Load(), nil
+			}
+		}
 		return relation == "v_readapplication" || (relation == "v_reserveenvironment" && !a.revokeReserver.Load()), nil
 	}
 	if actor.SubjectID != confirmationSubject || actor.ClientID != confirmationClient ||
@@ -187,8 +197,19 @@ func (a *confirmationAuthority) CheckEnvironmentReserver(ctx context.Context, pr
 func (a *confirmationAuthority) CheckRegistration(_ context.Context, query service.RegistrationQuery) (service.RegistrationSnapshot, error) {
 	target := a.target.Load()
 	var snapshot service.RegistrationSnapshot
-	if target == nil || query.SourceVersion != target.createdAt.UTC().Truncate(time.Second).Format(time.RFC3339) ||
-		query.ModelRevision != confirmationModel || query.ModelDigest != confirmationModelDigest {
+	if target == nil || query.ModelRevision != confirmationModel || query.ModelDigest != confirmationModelDigest {
+		return snapshot, nil
+	}
+	expected := target.createdAt.UTC().Truncate(time.Second)
+	if a.native {
+		expected = target.nativeApp
+		if query.Address == target.env {
+			expected = target.nativeEnv
+		}
+		if query.ExpectedNativeCreator != confirmationCreator || query.SourceVersion != expected.Format(time.RFC3339Nano) {
+			return service.RegistrationSnapshot{Outcome: service.RegistrationMismatch}, nil
+		}
+	} else if query.SourceVersion != expected.Format(time.RFC3339Nano) {
 		return snapshot, nil
 	}
 	var state fixtureRegistrationState
@@ -218,6 +239,7 @@ func (a *confirmationAuthority) CheckRegistration(_ context.Context, query servi
 		return service.RegistrationSnapshot{Outcome: service.RegistrationMismatch}, nil
 	}
 	snapshot = service.RegistrationSnapshot{RegistrationQuery: query, Outcome: service.RegistrationConfirmed, ObservedAt: a.now()}
+	snapshot.NativeCreatorMatched = a.native
 	switch state {
 	case registrationWrongSource:
 		snapshot.SourceVersion = target.createdAt.Add(-time.Second).UTC().Truncate(time.Second).Format(time.RFC3339)
@@ -239,14 +261,18 @@ func (a *confirmationAuthority) CheckRegistration(_ context.Context, query servi
 }
 
 func TestW2ConfirmRegistration(t *testing.T) {
-	testW2ConfirmRegistration(t, false)
+	testW2ConfirmRegistration(t, false, false)
 }
 
 func TestW2LiveProjectConfirmRegistration(t *testing.T) {
-	testW2ConfirmRegistration(t, true)
+	testW2ConfirmRegistration(t, true, false)
 }
 
-func testW2ConfirmRegistration(t *testing.T, liveProject bool) {
+func TestW2NativeConfirmRegistration(t *testing.T) {
+	testW2ConfirmRegistration(t, false, true)
+}
+
+func testW2ConfirmRegistration(t *testing.T, liveProject, native bool) {
 	t.Helper()
 	socket := os.Getenv("IORI_DL01_SOCKET")
 	if socket == "" {
@@ -257,11 +283,14 @@ func testW2ConfirmRegistration(t *testing.T, liveProject bool) {
 	if liveProject {
 		database, runtimeRole = "iori_w2_live_registration_test", "iori_w2_live_registration_runtime"
 	}
+	if native {
+		database, runtimeRole = "iori_w2_native_registration_test", "iori_w2_native_registration_runtime"
+	}
 	admin := newTestDatabase(t, socket, database)
 	mustExec(t, admin, "CREATE ROLE "+runtimeRole+" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION")
 	mustExec(t, admin, "GRANT iori_runtime TO "+runtimeRole)
 	base := new(testAuthorities)
-	authorities := &confirmationAuthority{testAuthorities: base}
+	authorities := &confirmationAuthority{testAuthorities: base, native: native}
 	authorities.epoch.Store(time.Now().Unix())
 	repo, err := store.New(testPoolInDB(t, socket, runtimeRole, database), base)
 	if err != nil {
@@ -354,6 +383,11 @@ func testW2ConfirmRegistration(t *testing.T, liveProject bool) {
 		},
 		createdAt: reservation.GetCommittedAt().AsTime(),
 	}
+	if native {
+		base := target.createdAt.UTC().Truncate(time.Second)
+		target.nativeApp = base.Add(123456 * time.Microsecond)
+		target.nativeEnv = base.Add(234567 * time.Microsecond)
+	}
 	authorities.target.Store(target)
 	assertConfirmationState(t, admin, target, false, false, 1)
 	auditPath := "/iori/v1/environments/" + target.env.EnvironmentID + "/auditEvents"
@@ -363,6 +397,53 @@ func testW2ConfirmRegistration(t *testing.T, liveProject bool) {
 	envPath := "/iori/v1/environments/" + target.env.EnvironmentID + ":confirmRegistration"
 	const appKey = "w2-confirm-app-key"
 	const envKey = "w2-confirm-env-key"
+	if native {
+		send := func(path string, version time.Time, key, token string) httpResult {
+			return request(ctx, http.MethodPost, path,
+				fmt.Sprintf(`{"kanameSourceVersion":%q}`, version.Format(time.RFC3339Nano)), key, token)
+		}
+		send(envPath, target.nativeEnv, envKey, fixtureToken).fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+		send(appPath, target.nativeApp, appKey, confirmationToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		send(appPath, target.nativeApp.Add(time.Microsecond), appKey, fixtureToken).fail(t, 400, codes.FailedPrecondition, "PROVISIONING_INCOMPLETE")
+		authorities.revokeAppOnRead.Store(true)
+		send(appPath, target.nativeApp, appKey, fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		authorities.revokeAppAction.Store(false)
+		assertConfirmationState(t, admin, target, false, false, 1)
+
+		app, replay := new(operation.Operation), new(operation.Operation)
+		send(appPath, target.nativeApp, appKey, fixtureToken).decode(t, app)
+		send(appPath, target.nativeApp, appKey, fixtureToken).decode(t, replay)
+		if !app.GetDone() || !proto.Equal(app, replay) {
+			t.Fatalf("changed native confirmation receipt on replay: %v vs %v", app, replay)
+		}
+		operationPath := "/operations/" + app.GetId()
+		get := new(operation.Operation)
+		request(ctx, http.MethodGet, operationPath, "", "", fixtureToken).decode(t, get)
+		if !proto.Equal(app, get) {
+			t.Fatalf("native confirmation operation read changed receipt: %v vs %v", app, get)
+		}
+		authorities.revokeAppAction.Store(true)
+		request(ctx, http.MethodGet, operationPath, "", "", fixtureToken).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+		authorities.revokeAppAction.Store(false)
+		env := new(operation.Operation)
+		send(envPath, target.nativeEnv, envKey, fixtureToken).decode(t, env)
+		if !env.GetDone() {
+			t.Fatal("native Environment confirmation did not commit")
+		}
+		for _, item := range []struct {
+			rpc, id string
+			want    time.Time
+		}{
+			{store.ConfirmApplicationRPC, target.app.ApplicationID, target.nativeApp},
+			{store.ConfirmEnvironmentRPC, target.env.EnvironmentID, target.nativeEnv},
+		} {
+			got, err := repo.GetRegistration(ctx, item.rpc, item.id)
+			if err != nil || !got.Confirmed || !got.NativeSourceVersion.Equal(item.want) {
+				t.Fatalf("confirmed registration = %+v, %v, want exact version %s", got, err, item.want)
+			}
+		}
+		return
+	}
 	appJTI, envJTI := uuid.NewString(), uuid.NewString()
 	proofTime := authorities.now()
 	appProof := signRegistration(t, signing, target.app, target.createdAt, proofTime, appJTI)

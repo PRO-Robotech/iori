@@ -87,12 +87,32 @@ func NewPodProvenanceReader(cfg PodProvenanceConfig) (*PodProvenanceReader, erro
 	return &PodProvenanceReader{namespacedReader: scope, deployment: deployment}, nil
 }
 
+// CloseIdleConnections releases the transport of a request-local reader.
+func (r *PodProvenanceReader) CloseIdleConnections() {
+	r.http.CloseIdleConnections()
+}
+
 // Get brackets Most Recent reads with exact Namespace and ServiceAccount
 // identity checks under one credential and deadline. When a Deployment is
 // pinned, the reader also verifies both live controller links and rechecks
 // the object versions. Otherwise the returned controller is Pod metadata.
 func (r *PodProvenanceReader) Get(ctx context.Context, query PodProvenanceQuery) (PodProvenance, error) {
 	return r.get(ctx, query, nil)
+}
+
+// VerifyPersistedDeploymentPod verifies a known CREATE shape and the
+// independently approved launch against the same live Deployment-owned Pod.
+// The caller authenticates the CREATE evidence before supplying its identity.
+func (r *PodProvenanceReader) VerifyPersistedDeploymentPod(ctx context.Context, query PodProvenanceQuery,
+	verify func(json.RawMessage) error,
+) (PodProvenance, error) {
+	if r == nil || r.deployment == nil {
+		return PodProvenance{}, ErrInvalidConfig
+	}
+	if query.FinalCreateDigest == "" || verify == nil {
+		return PodProvenance{}, ErrInvalidPodProvenanceQuery
+	}
+	return r.get(ctx, query, verify)
 }
 
 // SameCollection verifies that UID-specific reads and the complete inventory

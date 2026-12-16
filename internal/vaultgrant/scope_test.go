@@ -211,8 +211,8 @@ func TestDeriveVaultGrantRejectsBroaderOrMalformedScope(t *testing.T) {
 		"invalid actor":     func(r *vaultkv.GrantRequest, _ *Profile) { r.Access.Actor.SubjectID = "untrusted:subject" },
 		"invalid client":    func(r *vaultkv.GrantRequest, _ *Profile) { r.Access.Actor.ClientID = "client/other" },
 		"expired zero date": func(r *vaultkv.GrantRequest, _ *Profile) { r.Access.Actor.ExpiresAt = time.Time{} },
-		"subsecond registration": func(r *vaultkv.GrantRequest, _ *Profile) {
-			r.Access.RegistrationSourceVersion = r.Access.RegistrationSourceVersion.Add(time.Millisecond)
+		"sub-microsecond registration": func(r *vaultkv.GrantRequest, _ *Profile) {
+			r.Access.RegistrationSourceVersion = r.Access.RegistrationSourceVersion.Add(time.Nanosecond)
 		},
 		"untrusted mount":    func(_ *vaultkv.GrantRequest, p *Profile) { p.KVMount = "auth/other" },
 		"mount traversal":    func(_ *vaultkv.GrantRequest, p *Profile) { p.KVMount = "iori/../other" },

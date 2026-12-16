@@ -38,6 +38,31 @@ type reviewer interface {
 	Review(context.Context, []byte, string, PodBinding) (ReviewedToken, error)
 }
 
+type podAssertionReviews struct {
+	pod                                 PodBinding
+	profileAudience, federationAudience string
+	expiresAt, federationExpiresAt      time.Time
+}
+
+func reviewPodAssertions(ctx context.Context, r reviewer, pod PodBinding, profileAssertion, federationAssertion []byte,
+	profileAudience, federationAudience string,
+) (podAssertionReviews, error) {
+	profile, err := r.Review(ctx, profileAssertion, profileAudience, pod)
+	if err != nil {
+		return podAssertionReviews{}, err
+	}
+	federation, err := r.Review(ctx, federationAssertion, federationAudience, pod)
+	if err != nil {
+		return podAssertionReviews{}, err
+	}
+	expires := earlierTokenDeadline(profile.ExpiresAt, federation.ExpiresAt)
+	if profile.JWTID == "" || federation.JWTID == "" || profile.JWTID == federation.JWTID || !time.Now().Before(expires) {
+		return podAssertionReviews{}, ErrApprovalDenied
+	}
+	return podAssertionReviews{pod: pod, profileAudience: profileAudience, federationAudience: federationAudience,
+		expiresAt: expires, federationExpiresAt: federation.ExpiresAt}, nil
+}
+
 type exchanger interface {
 	Issuer() string
 	Audience() string
@@ -68,7 +93,7 @@ func NewBroker(installationID, clusterID string, reviewer *TokenReviewer, token 
 // approval and bindings before handing them to the caller. Empty approved
 // sets need no exchange, so only that callback receives a zero credential.
 func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileAssertion, federationAssertion []byte,
-	use func(context.Context, DeliveryApproval, Credential) error) error {
+	reviews *podAssertionReviews, use func(context.Context, DeliveryApproval, Credential) error) error {
 	if b == nil || b.reviewer == nil || b.token == nil || b.observe == nil || use == nil || ctx == nil || ctx.Err() != nil {
 		return ErrApprovalUnavailable
 	}
@@ -92,22 +117,20 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		Namespace: approved.Scope.AccountID, ServiceAccount: approved.Scope.ApplicationID,
 		ServiceAccountUID: approved.Scope.ServiceAccountUID, PodName: query.PodName, PodUID: query.PodUID,
 	}
-	profile, err := b.reviewer.Review(ctx, profileAssertion, approved.ProfileTokenAudience, pod)
-	if err != nil {
-		return err
+	if reviews == nil {
+		checked, err := reviewPodAssertions(ctx, b.reviewer, pod, profileAssertion, federationAssertion, approved.ProfileTokenAudience, b.token.Issuer())
+		if err != nil {
+			return err
+		}
+		reviews = &checked
 	}
-	federation, err := b.reviewer.Review(ctx, federationAssertion, b.token.Issuer(), pod)
-	if err != nil {
-		return err
-	}
-	if profile.JWTID == "" || federation.JWTID == "" || profile.JWTID == federation.JWTID {
+	if reviews.pod != pod || reviews.profileAudience != approved.ProfileTokenAudience || reviews.federationAudience != b.token.Issuer() {
 		return ErrApprovalDenied
 	}
 	deadline, _ := ctx.Deadline()
-	for _, expires := range []time.Time{profile.ExpiresAt, federation.ExpiresAt} {
-		if expires.Before(deadline) {
-			deadline = expires
-		}
+	deadline = earlierTokenDeadline(deadline, reviews.expiresAt)
+	if !approved.enrollmentExpiresAt.IsZero() {
+		deadline = earlierTokenDeadline(deadline, approved.enrollmentExpiresAt)
 	}
 	if !time.Now().Before(deadline) {
 		return ErrApprovalDenied
@@ -119,7 +142,8 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		if err != nil {
 			return err
 		}
-		if current.Approval != approved.Approval || !slices.Equal(current.Bindings, approved.Bindings) ||
+		if current.Approval != approved.Approval || current.enrollmentExpiresAt != approved.enrollmentExpiresAt ||
+			!slices.Equal(current.Bindings, approved.Bindings) || ctx.Err() != nil ||
 			!time.Now().Before(expiresAt) {
 			return ErrApprovalDenied
 		}
@@ -130,7 +154,7 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	}
 	return b.token.Exchange(ctx, federationAssertion, TokenIdentity{
 		ServiceAccountID: approved.ServiceAccountID, ClientID: approved.ClientID, AccountID: approved.Scope.AccountID,
-		Deadline: deadline, AssertionExpiresAt: federation.ExpiresAt,
+		Deadline: deadline, AssertionExpiresAt: reviews.federationExpiresAt,
 	}, func(ctx context.Context, credential Credential) error {
 		return confirm(ctx, credential, credential.ExpiresAt)
 	})
@@ -151,5 +175,7 @@ func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (Deliver
 		approval.ProfileTokenAudience == b.token.Issuer() || approval.ProfileTokenAudience == approval.VaultAudience {
 		return DeliveryApproval{}, ErrApprovalDenied
 	}
-	return DeliveryApproval{Approval: approval.Approval, Bindings: slices.Clone(approval.Bindings)}, nil
+	verified := *approval
+	verified.Bindings = slices.Clone(verified.Bindings)
+	return verified, nil
 }

@@ -27,8 +27,21 @@ func journalArgs(key Key) []any {
 // Read returns the current fence and, when requested, the latest evidence for
 // the exact command ID. An absent fence or command is also WAL-confirmed.
 func (s *PostgresStore) Read(ctx context.Context, key Key, commandID string) (Snapshot, error) {
+	return s.read(ctx, key, commandID, true)
+}
+
+// Read confirms the observed WAL boundary without emitting a flush marker.
+func (s *PostgresReader) Read(ctx context.Context, key Key, commandID string) (Snapshot, error) {
+	return s.read(ctx, key, commandID, false)
+}
+
+func (s *postgresJournal) read(ctx context.Context, key Key, commandID string, flush bool) (Snapshot, error) {
+	confirm := store.WithWAL
+	if flush {
+		confirm = store.WithWALLocalFlush
+	}
 	var result Snapshot
-	err := store.WithWALLocalFlush(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+	err := confirm(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		var err error
 		result, err = readJournal(ctx, tx, key, commandID)
 		return true, err

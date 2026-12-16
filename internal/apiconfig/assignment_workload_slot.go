@@ -23,7 +23,7 @@ type assignmentControllerInitialSlot struct {
 }
 
 func (cfg assignmentControllerInitialSlot) load(address fenceproof.Address, federation *assignmentControllerFederation,
-	timeout time.Duration,
+	timeout time.Duration, credential kubeobserve.CredentialProvider,
 ) (*assignmentcontroller.InitialWorkloadSlot, error) {
 	if federation == nil {
 		return nil, errors.New("initial workload slot requires the federated controller's projected Kubernetes identity")
@@ -33,9 +33,11 @@ func (cfg assignmentControllerInitialSlot) load(address fenceproof.Address, fede
 	if err != nil {
 		return nil, err
 	}
-	credential, err := WALGenesisTokenFile(kube.TokenFile)
-	if err != nil {
-		return nil, err
+	if credential == nil {
+		credential, err = WALGenesisTokenFile(kube.TokenFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	creator, err := kubeobserve.NewWorkloadSlotCreator(kubeobserve.WorkloadSlotCreatorConfig{
 		Config: kubeobserve.Config{Origin: kube.Origin, RootCAs: roots, Namespace: address.AccountID,

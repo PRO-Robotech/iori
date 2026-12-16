@@ -25,7 +25,7 @@ import (
 
 const (
 	confirmCatchupBudget  = 300 * time.Millisecond
-	maxPinnedOwnerCallers = 6
+	maxPinnedOwnerCallers = 7
 )
 
 // OwnerConfig scopes read-only verification to an installation and trusted

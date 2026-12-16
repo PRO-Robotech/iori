@@ -4,6 +4,13 @@
 {{- fail "postgresql.image must be pinned by SHA-256 digest" }}
 {{- end }}
 {{- $orderBootstrap := ($.Values.databaseOrder | default dict).bootstrap }}
+{{- $workloadContracts := dict "fence" .workloadFenceSQL "plan" .workloadPlansSQL }}
+{{- $workloadUsers := list }}
+{{- range $name, $sql := $workloadContracts }}
+  {{- if $sql }}
+    {{- $workloadUsers = append $workloadUsers (printf "iori_workload_%s" $name) }}
+  {{- end }}
+{{- end }}
 {{- $genesis := dict }}
 {{- if .walGenesisSQL }}
 {{- $genesis = include "iori.walGenesisIntake" $ | fromJson }}
@@ -58,7 +65,16 @@ spec:
         - CREATE ROLE iori_wal_observer LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
         - GRANT CONNECT ON DATABASE iori TO iori_wal_observer
         {{- end }}
-      {{- if or $orderBootstrap .walObservationSQL .vaultRouteAttemptSQL .vaultProjectionJournalSQL }}
+        {{- range $role := $workloadUsers }}
+        - CREATE ROLE {{ $role }}_owner NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - CREATE ROLE {{ $role }}_runtime NOLOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO {{ $role }}_runtime
+        {{- end }}
+        {{- if .workloadFenceSQL }}
+        - CREATE ROLE iori_workload_fence_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS
+        - GRANT CONNECT ON DATABASE iori TO iori_workload_fence_reader
+        {{- end }}
+      {{- if or $orderBootstrap .walObservationSQL .vaultRouteAttemptSQL .vaultProjectionJournalSQL $workloadUsers }}
       postInitApplicationSQLRefs:
         configMapRefs:
           {{- if $orderBootstrap }}
@@ -81,6 +97,12 @@ spec:
           - name: iori-vault-projection-ledger-init
             key: journal.sql
           {{- end }}
+          {{- range $name, $sql := $workloadContracts }}
+          {{- if $sql }}
+          - name: iori-workload-{{ $name }}-init
+            key: contract.sql
+          {{- end }}
+          {{- end }}
       {{- end }}
   managed:
     roles:
@@ -97,6 +119,19 @@ spec:
         passwordSecret:
           name: iori-vault-route-login
       {{- end }}
+      {{- if .vaultWorkloadGuardCredentials }}
+      - name: iori_vault_workload_guard
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        inRoles: [iori_vault_route_runtime]
+        passwordSecret:
+          name: iori-vault-workload-guard-login
+      {{- end }}
       {{- if .vaultProjectionJournalSQL }}
       - name: iori_vault_projection_proof
         login: true
@@ -110,6 +145,33 @@ spec:
         inRoles: [iori_vault_projection_runtime]
         passwordSecret:
           name: iori-vault-projection-reconcile-login
+      {{- end }}
+      {{- range $name, $sql := $workloadContracts }}
+      {{- if $sql }}
+      - name: iori_workload_{{ $name }}
+        login: true
+        inherit: true
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        inRoles: [iori_workload_{{ $name }}_runtime]
+        passwordSecret:
+          name: iori-workload-{{ $name }}-login
+      {{- end }}
+      {{- end }}
+      {{- if .workloadFenceSQL }}
+      - name: iori_workload_fence_reader
+        login: true
+        inherit: false
+        superuser: false
+        createdb: false
+        createrole: false
+        replication: false
+        bypassrls: false
+        passwordSecret:
+          name: iori-workload-fence-reader-login
       {{- end }}
       {{- if .walObservationSQL }}
       - name: iori_wal_observer
@@ -134,6 +196,14 @@ spec:
   postgresql:
     pg_hba:
       - hostnossl all all all reject
+      {{- if $workloadUsers }}
+      {{- $allowed := $workloadUsers }}
+      {{- if .workloadFenceSQL }}
+        {{- $allowed = append $allowed "iori_workload_fence_reader" }}
+      {{- end }}
+      - {{ printf "hostssl iori %s all scram-sha-256" (join "," $allowed) | quote }}
+      - {{ printf "host all %s all reject" (join "," $allowed) | quote }}
+      {{- end }}
       {{- if $orderBootstrap }}
       {{- $orderUsers := list "iori_db_order_installer" }}
       {{- range (include "iori.databaseOrderGroups" $ | fromJsonArray) }}
@@ -147,6 +217,36 @@ spec:
     {{- with .synchronous }}
     synchronous: {{ toYaml . | nindent 6 }}
     {{- end }}
+{{- range $name, $sql := $workloadContracts }}
+{{- if $sql }}
+{{- $body := regexReplaceAll `(?m)^(BEGIN|COMMIT);[ \t]*\r?$` $sql "" }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-workload-{{ $name }}-init
+  namespace: {{ $.Release.Namespace | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+immutable: true
+data:
+  contract.sql: |-
+    BEGIN;
+    SET LOCAL search_path = pg_catalog, pg_temp;
+    GRANT CREATE ON DATABASE iori TO iori_workload_{{ $name }}_owner;
+    SET LOCAL ROLE iori_workload_{{ $name }}_owner;
+    {{- $body | trim | nindent 4 }}
+    RESET ROLE;
+    REVOKE CREATE ON DATABASE iori FROM iori_workload_{{ $name }}_owner;
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_{{ $name }}_runtime;
+    {{- if eq $name "fence" }}
+    GRANT USAGE ON SCHEMA iori_workload_fence TO iori_workload_fence_reader;
+    GRANT SELECT ON iori_workload_fence.heads, iori_workload_fence.events TO iori_workload_fence_reader;
+    GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_fence_reader;
+    {{- end }}
+    COMMIT;
+{{- end }}
+{{- end }}
 {{- if .walObservationSQL }}
 ---
 apiVersion: v1

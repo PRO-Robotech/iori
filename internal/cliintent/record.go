@@ -168,9 +168,10 @@ type Attempt struct {
 
 type Record struct {
 	Intent
-	Receipt    *Receipt `json:"receipt,omitempty"`
-	Attempt    *Attempt `json:"attempt,omitempty"`
-	RecordHMAC string   `json:"recordHmac,omitempty"`
+	Receipt            *Receipt            `json:"receipt,omitempty"`
+	Attempt            *Attempt            `json:"attempt,omitempty"`
+	RecordHMAC         string              `json:"recordHmac,omitempty"`
+	NativeRegistration *NativeRegistration `json:"nativeRegistration,omitempty"`
 }
 
 // New prepares the immutable metadata from the verified identity and the exact
@@ -334,6 +335,9 @@ func (r Record) clone() Record {
 	if r.Attempt != nil {
 		r.Attempt = new(*r.Attempt)
 	}
+	if r.NativeRegistration != nil {
+		r.NativeRegistration = new(*r.NativeRegistration)
+	}
 	return r
 }
 
@@ -413,6 +417,7 @@ func fingerprint(body []byte) string {
 func encode(record Record) ([]byte, error) {
 	if !record.Intent.valid() || (record.Receipt != nil && !record.Receipt.valid(record.Intent)) ||
 		(record.Attempt != nil && !record.Attempt.valid(record.Intent)) ||
+		(record.NativeRegistration != nil && !record.NativeRegistration.valid(record)) ||
 		(record.Version == vaultVersion && !vaultDigest.MatchString(record.RecordHMAC)) ||
 		(record.Version != vaultVersion && record.RecordHMAC != "") {
 		return nil, ErrInvalidRecord

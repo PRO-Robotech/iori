@@ -36,7 +36,7 @@ const (
 var (
 	dnsLabel      = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
 	bearerToken   = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
-	vaultJWT      = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+	compactJWT    = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
 	environmentID = regexp.MustCompile(`^ien-[0-9a-hjkmnp-tv-z]{17}$`)
 	applicationID = regexp.MustCompile(`^iap-[0-9a-hjkmnp-tv-z]{17}$`)
 	kanameID      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
@@ -220,17 +220,17 @@ func (c *Client) CloseIdleConnections() {
 func (c *Client) do(
 	ctx context.Context, method, path string, query url.Values, input []byte, key string,
 ) ([]byte, ResponseMeta, error) {
-	return c.doRequest(ctx, method, path, query, input, key, nil)
+	return c.doRequest(ctx, method, path, query, input, key, nil, "")
 }
 
 func (c *Client) doVault(
 	ctx context.Context, method, path string, query url.Values, input []byte, key string,
 ) ([]byte, ResponseMeta, error) {
-	return c.doRequest(ctx, method, path, query, input, key, c.vaultCredentials)
+	return c.doRequest(ctx, method, path, query, input, key, c.vaultCredentials, "")
 }
 
 func (c *Client) doRequest(
-	ctx context.Context, method, path string, query url.Values, input []byte, key string, vaultCredentials CredentialProvider,
+	ctx context.Context, method, path string, query url.Values, input []byte, key string, vaultCredentials CredentialProvider, expectedSubjectID string,
 ) ([]byte, ResponseMeta, error) {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -242,6 +242,7 @@ func (c *Client) doRequest(
 		return nil, ResponseMeta{}, transportError(ctx.Err(), false)
 	}
 	if err != nil || credential.SubjectID == "" || credential.ClientID == "" ||
+		(expectedSubjectID != "" && credential.SubjectID != expectedSubjectID) ||
 		len(credential.Bearer) > 16<<10 || !bearerToken.MatchString(credential.Bearer) {
 		return nil, ResponseMeta{}, &requestError{message: "Iori credential verification failed", code: 3}
 	}
@@ -253,7 +254,7 @@ func (c *Client) doRequest(
 		}
 		if err != nil || vault.SubjectID != credential.SubjectID || vault.ClientID == "" ||
 			vault.Bearer == credential.Bearer || len(vault.Bearer) > MaxOriginalBearerBytes ||
-			!vaultJWT.MatchString(vault.Bearer) {
+			!compactJWT.MatchString(vault.Bearer) {
 			return nil, ResponseMeta{}, &requestError{message: "Iori Vault credential verification failed", code: 3}
 		}
 		vaultBearer = vault.Bearer

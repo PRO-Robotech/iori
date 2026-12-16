@@ -95,6 +95,15 @@ var initialWorkloadPlacementsSQL string
 //go:embed migrations/20261215050000_installation_controller_projects.sql
 var installationControllerProjectsSQL string
 
+//go:embed migrations/20261215060000_native_registration_confirmations.sql
+var nativeRegistrationConfirmationsSQL string
+
+//go:embed migrations/20261216010000_workload_enrollments.sql
+var workloadEnrollmentsSQL string
+
+//go:embed migrations/20261216020000_workload_enrollment_history.sql
+var workloadEnrollmentHistorySQL string
+
 const (
 	migrationLock                    int64 = 0x694f52494d494752
 	vaultPublishedInventoryVersion         = 20261207130000
@@ -137,6 +146,9 @@ var migrations = []migration{
 	{20261215030000, controllerProjectDiscoverySQL},
 	{20261215040000, initialWorkloadPlacementsSQL},
 	{20261215050000, installationControllerProjectsSQL},
+	{20261215060000, nativeRegistrationConfirmationsSQL},
+	{20261216010000, workloadEnrollmentsSQL},
+	{20261216020000, workloadEnrollmentHistorySQL},
 }
 
 // Migrate applies pending embedded schema migrations using an administrative connection.

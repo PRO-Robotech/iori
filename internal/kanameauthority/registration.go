@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -16,6 +15,7 @@ import (
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
 
@@ -69,21 +69,28 @@ func writeRegistrationRequest(request *dynamicpb.Message, query kanameregistry.Q
 		return false
 	}
 	if query.Object == "project:"+query.ProjectID {
-		if query.AccountID != "" || query.SourceVersion != "" || len(query.Ancestors) != 0 {
+		if query.AccountID != "" || query.SourceVersion != "" || len(query.Ancestors) != 0 || query.ExpectedNativeCreator != "" {
 			return false
 		}
 	} else {
-		version, err := time.Parse(time.RFC3339, query.SourceVersion)
-		if err != nil || version.IsZero() || version.UTC().Format(time.RFC3339) != query.SourceVersion ||
-			query.AccountID == "" || len(query.Ancestors) == 0 {
+		version, valid := registrationversion.Parse(query.SourceVersion)
+		timestamp := timestamppb.New(version)
+		if !valid || timestamp.CheckValid() != nil || query.AccountID == "" || len(query.Ancestors) == 0 {
 			return false
 		}
-		set(request, "source_version", protoreflect.ValueOfMessage(timestamppb.New(version).ProtoReflect()))
+		set(request, "source_version", protoreflect.ValueOfMessage(timestamp.ProtoReflect()))
 		set(request, "account_id", protoreflect.ValueOfString(query.AccountID))
 		ancestors := request.Mutable(field(request, "ancestors")).List()
 		for _, ancestor := range query.Ancestors {
 			ancestors.Append(protoreflect.ValueOfString(ancestor))
 		}
+	}
+	if query.ExpectedNativeCreator != "" {
+		creator := request.Descriptor().Fields().ByName(registrationCreatorRequest.name)
+		if creator == nil {
+			return false
+		}
+		request.Set(creator, protoreflect.ValueOfString(query.ExpectedNativeCreator))
 	}
 	set(request, "object", protoreflect.ValueOfString(query.Object))
 	set(request, "project_id", protoreflect.ValueOfString(query.ProjectID))
@@ -95,22 +102,23 @@ func writeRegistrationRequest(request *dynamicpb.Message, query kanameregistry.Q
 
 func readRegistrationSnapshot(message protoreflect.Message) *kanameregistry.Snapshot {
 	observed, ok := readTimestamp(message, "observed_at")
-	if !ok || !onlyMappedFields(message, registrationSnapshot) {
+	if !ok || !onlyMappedFields(message, registrationSnapshotFields) {
 		return nil
 	}
 	version := ""
 	if message.Has(field(message, "source_version")) {
 		instant, ok := readTimestamp(message, "source_version")
-		if !ok || instant.Nanosecond() != 0 {
+		if !ok || !registrationversion.Valid(instant) {
 			return nil
 		}
-		version = instant.Format(time.RFC3339)
+		version = registrationversion.Format(instant)
 	}
 	wireAncestors := get(message, "ancestors").List()
 	ancestors := make([]string, wireAncestors.Len())
 	for i := range ancestors {
 		ancestors[i] = wireAncestors.Get(i).String()
 	}
+	matched := message.Descriptor().Fields().ByName(registrationCreatorMatch.name)
 	return &kanameregistry.Snapshot{
 		Object: get(message, "object").String(), AccountID: get(message, "account_id").String(), ProjectID: get(message, "project_id").String(),
 		Ancestors: ancestors, SourceVersion: version, ObservedAt: observed,
@@ -118,12 +126,15 @@ func readRegistrationSnapshot(message protoreflect.Message) *kanameregistry.Snap
 			Revision: strconv.FormatInt(get(message, "model_revision").Int(), 10), Digest: get(message, "model_digest").String(),
 		},
 		Active: get(message, "active").Bool(), HistoryComplete: get(message, "history_complete").Bool(),
+		NativeCreatorMatched: matched != nil && message.Get(matched).Bool(),
 	}
 }
 
 func matchesRegistration(query kanameregistry.Query, outcome kanameregistry.Outcome, snapshot *kanameregistry.Snapshot) bool {
 	if snapshot == nil || snapshot.Object != query.Object || snapshot.ProjectID != query.ProjectID ||
-		snapshot.SourceVersion != query.SourceVersion || snapshot.Model != query.Model {
+		snapshot.SourceVersion != query.SourceVersion || snapshot.Model != query.Model ||
+		snapshot.NativeCreatorMatched != (query.ExpectedNativeCreator != "") ||
+		(query.ExpectedNativeCreator != "" && outcome != kanameregistry.Confirmed) {
 		return false
 	}
 	if query.Object == "project:"+query.ProjectID {

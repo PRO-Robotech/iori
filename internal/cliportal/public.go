@@ -11,19 +11,29 @@ import (
 	"time"
 )
 
-// PublicLogin mounts the two CLI audiences on the API's existing HTTPS listener.
-// The Vault origin serves sign-in only.
+// PublicLogin mounts CLI audiences on the API's existing HTTPS listener.
+// Additional origins serve sign-in only.
 type PublicLogin struct {
-	primary *Handler
-	vault   *Handler
+	primary   *Handler
+	loginOnly map[string]*Handler
 }
 
-func NewPublicLogin(primary, vault *Handler) (*PublicLogin, error) {
-	if primary == nil || !isCanonicalHTTPSOrigin(primary.origin) ||
-		(vault != nil && (!isCanonicalHTTPSOrigin(vault.origin) || vault.origin == primary.origin || vault.revisions != nil)) {
-		return nil, errors.New("public CLI login requires a primary handler and a distinct login-only Vault origin")
+func NewPublicLogin(primary *Handler, additional ...*Handler) (*PublicLogin, error) {
+	if primary == nil || !isCanonicalHTTPSOrigin(primary.origin) {
+		return nil, errors.New("public CLI login requires a primary HTTPS handler")
 	}
-	return &PublicLogin{primary: primary, vault: vault}, nil
+	login := &PublicLogin{primary: primary, loginOnly: make(map[string]*Handler, len(additional))}
+	for _, handler := range additional {
+		if handler == nil {
+			continue
+		}
+		if !isCanonicalHTTPSOrigin(handler.origin) || handler.origin == primary.origin ||
+			handler.revisions != nil || login.loginOnly[handler.origin] != nil {
+			return nil, errors.New("CLI sign-in requires distinct HTTPS origins for login-only handlers")
+		}
+		login.loginOnly[handler.origin] = handler
+	}
+	return login, nil
 }
 
 func (c *PublicLogin) Mount(api http.Handler, accepting func() bool) http.Handler {
@@ -38,9 +48,10 @@ func (c *PublicLogin) Mount(api http.Handler, accepting func() bool) http.Handle
 				return
 			}
 			login = c.primary
-		case c.vault != nil && origin == c.vault.origin && signIn:
-			login = c.vault
-		default:
+		case signIn:
+			login = c.loginOnly[origin]
+		}
+		if login == nil {
 			w.Header().Set("Cache-Control", "no-store")
 			writeSessionError(w, ErrSessionNotFound)
 			return
@@ -58,7 +69,7 @@ func (c *PublicLogin) Mount(api http.Handler, accepting func() bool) http.Handle
 }
 
 // RunCleanup prunes expired rows on the serving API lifecycle. The PostgreSQL
-// function handles both login scopes, with at most one batch per call.
+// function handles every login scope, with at most one batch per call.
 func (c *PublicLogin) RunCleanup(ctx context.Context) {
 	if c.primary.sessions.binding == nil {
 		return

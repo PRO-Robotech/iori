@@ -1,25 +1,23 @@
 {{- if .Values.enabled }}
-{{- range $material := list (dict "name" $.Values.publicTLSSecret "values" $.Values.materials.publicTLS "profile" "publicTLS")
-                            (dict "name" $.Values.loginClientTLSSecret "values" $.Values.materials.loginClientTLS "profile" "loginClientTLS") }}
-{{- $pair := $material.values }}
+{{- $pair := .Values.materials.loginClientTLS }}
+{{- $name := .Values.loginClientTLSSecret }}
 {{- if or $pair.certificate $pair.privateKey }}
-  {{- if has $material.name (list "kaname-client-tls" "kaname-server-tls") }}
+  {{- if has $name (list "kaname-client-tls" "kaname-server-tls") }}
     {{- fail "edge materials require their own TLS Secret names" }}
   {{- end }}
   {{- if not (and $pair.certificate $pair.privateKey) }}
-    {{- fail (printf "materials.%s requires both certificate and privateKey" $material.profile) }}
+    {{- fail "materials.loginClientTLS requires both certificate and privateKey" }}
   {{- end }}
 ---
 apiVersion: v1
 kind: Secret
 metadata:
-  name: {{ $material.name | quote }}
+  name: {{ $name | quote }}
   namespace: {{ $.Release.Namespace }}
 type: kubernetes.io/tls
 data:
   tls.crt: {{ $pair.certificate | b64enc | quote }}
   tls.key: {{ $pair.privateKey | b64enc | quote }}
-{{- end }}
 {{- end }}
 {{- with .Values.materials.kanameServerCA }}
 ---

@@ -31,6 +31,23 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+func TestValidateSlotBeforeDeploymentCreation(t *testing.T) {
+	cfg, _, _ := renderFixture(t)
+	source := cfg.ImageSource
+	cfg.Object.UID, cfg.ImageSource = "", nil
+	if err := ValidateSlot(cfg); err != nil {
+		t.Fatalf("valid rendering inputs before CREATE: %v", err)
+	}
+	cfg.ImageSource = source
+	if renderer, err := New(cfg); err == nil || renderer != nil {
+		t.Fatalf("initialized a renderer without a native UID: %v", err)
+	}
+	cfg.CarrierImage = "invalid-image"
+	if err := ValidateSlot(cfg); err == nil {
+		t.Fatal("an invalid static renderer profile survived preflight")
+	}
+}
+
 func TestRenderApprovedSlot(t *testing.T) {
 	cfg, target, plan := renderFixture(t)
 	cfg.ReadOnlyRootFilesystem = true
@@ -195,6 +212,62 @@ func setFederatedLaunchDigest(t *testing.T, cfg Config, plan *effectreadback.Wor
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestDeriveNativeLaunchPlanBeforeMaterialIsSealed(t *testing.T) {
+	cfg, target, plan := directRenderFixture(t)
+	setFederatedLaunchDigest(t, cfg, plan)
+	approved := plan.LaunchPlanDigest
+	renderer, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := NativeLaunchInputs{
+		Bindings: plan.Bindings, Render: plan.Render, VaultAudience: plan.VaultAudience,
+		SubjectTokenAudience:    plan.DirectDelivery.SubjectTokenAudience,
+		FederationTokenAudience: plan.DirectDelivery.FederationTokenAudience,
+	}
+	scope, digest, err := renderer.DeriveNativeLaunchPlan(t.Context(), cfg.Key, target, input)
+	if err != nil || scope != plan.Scope || digest != approved {
+		t.Fatalf("derived launch scope or digest differs from the matching approval: %v", err)
+	}
+	plan.LaunchPlanDigest = digest
+	if _, err := renderer.Render(t.Context(), cfg.Key, target, plan); err != nil {
+		t.Fatalf("renderer refused a sealed plan with the derived digest: %v", err)
+	}
+	plan.DirectDelivery.MaterialDigest = ""
+	if _, err := renderer.Render(t.Context(), cfg.Key, target, plan); !errors.Is(err, workloadfence.ErrDenied) {
+		t.Fatalf("renderer accepted missing material: %v", err)
+	}
+
+	t.Run("binding version", func(t *testing.T) {
+		wrong := input
+		wrong.Bindings = slices.Clone(input.Bindings)
+		wrong.Bindings[0].Version = "6"
+		if _, _, err := renderer.DeriveNativeLaunchPlan(t.Context(), cfg.Key, target, wrong); !errors.Is(err, workloadfence.ErrDenied) {
+			t.Fatalf("derivation accepted a binding outside the accepted spec: %v", err)
+		}
+	})
+	t.Run("spec digest", func(t *testing.T) {
+		amended := proto.CloneOf(target)
+		amended.Current.SpecDigest = testDigest("2")
+		if _, _, err := renderer.DeriveNativeLaunchPlan(t.Context(), cfg.Key, amended, input); !errors.Is(err, workloadfence.ErrDenied) {
+			t.Fatalf("derivation accepted a revision with a different saved spec digest: %v", err)
+		}
+	})
+	t.Run("OCI reference", func(t *testing.T) {
+		wrong := cfg.ImageSource.(testImageSource)
+		wrong.image.Reference = "registry.test/other/web@" + testDigest("b")
+		cfg := cfg
+		cfg.ImageSource = wrong
+		renderer, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := renderer.DeriveNativeLaunchPlan(t.Context(), cfg.Key, target, input); !errors.Is(err, workloadfence.ErrUnavailable) {
+			t.Fatalf("derivation accepted OCI metadata for another image: %v", err)
+		}
+	})
 }
 
 func TestRenderDirectDeliveryWithoutBindings(t *testing.T) {

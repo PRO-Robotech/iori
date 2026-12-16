@@ -12,6 +12,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -129,9 +130,9 @@ func (c protectedProofClaims) request(profile *protectedProofProfile, now time.T
 		return vaultkv.GrantRequest{}, false
 	}
 
-	source, err := time.Parse(time.RFC3339, c.Target.RegistrationSourceVersion)
+	source, validSource := registrationversion.Parse(c.Target.RegistrationSourceVersion)
 	version, canonicalVersion := protectedVersion(c.Target.LogicalVersion)
-	if err != nil || source.UTC().Format(time.RFC3339) != c.Target.RegistrationSourceVersion || !canonicalVersion {
+	if !validSource || !canonicalVersion {
 		return vaultkv.GrantRequest{}, false
 	}
 	request := vaultkv.GrantRequest{
@@ -158,7 +159,8 @@ func (c protectedProofClaims) request(profile *protectedProofProfile, now time.T
 		request.Access.IntentID, request.Access.ExpectedVersion, request.MarkerDigest = c.Intent.ID, expected, c.Intent.MarkerDigest
 	}
 	var client vaultkv.Client
-	request.Path, err = client.Path(request.Target)
+	path, err := client.Path(request.Target)
+	request.Path = path
 	return request, err == nil
 }
 

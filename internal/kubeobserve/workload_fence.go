@@ -26,10 +26,18 @@ import (
 const (
 	WorkloadGateAnnotation    = "iori.pro-robotech.io/workload-gate"
 	WorkloadCommandAnnotation = "iori.pro-robotech.io/workload-command"
+	// WorkloadUpdateFieldManager is the default Kubernetes field manager for
+	// the workload PATCH, derived from net/http's User-Agent.
+	WorkloadUpdateFieldManager = "Go-http-client"
 
 	workloadGatePath    = "/metadata/annotations/iori.pro-robotech.io~1workload-gate"
 	workloadCommandPath = "/metadata/annotations/iori.pro-robotech.io~1workload-command"
 )
+
+// BeginWorkloadUpdate registers the exact in-flight PATCH and the authenticated
+// principal expected from its projected credential. The callback receives no
+// bearer and must return a release function for every successful registration.
+type BeginWorkloadUpdate func(context.Context, workloadfence.Patch, PreparedWorkloadCreateActor) (release func(), err error)
 
 // WorkloadFenceConfig pins the write credential to the scope of one existing
 // apps/v1 Deployment. RBAC grants GET on the named Namespace and GET and PATCH
@@ -39,6 +47,9 @@ type WorkloadFenceConfig struct {
 	Config
 	Object       workloadfence.Object
 	SlotIdentity *WorkloadSlotIdentity
+	// CreationMarker is the proof published after the exact initial CREATE.
+	CreationMarker string
+	BeginUpdate    BeginWorkloadUpdate
 }
 
 // WorkloadSlotIdentity pins the provisioned ServiceAccount lifetime and the
@@ -50,17 +61,20 @@ type WorkloadSlotIdentity struct {
 }
 
 type WorkloadFence struct {
-	scope  namespacedReader
-	object workloadfence.Object
-	path   string
-	slot   *WorkloadSlotIdentity
+	scope          namespacedReader
+	object         workloadfence.Object
+	path           string
+	slot           *WorkloadSlotIdentity
+	creationMarker string
+	beginUpdate    BeginWorkloadUpdate
 }
 
 type ownedDeployment struct {
-	state    workloadfence.ObjectState
-	replicas int32
-	template json.RawMessage
-	raw      []byte
+	state       workloadfence.ObjectState
+	replicas    int32
+	template    json.RawMessage
+	annotations podLabels
+	raw         []byte
 }
 
 var _ workloadfence.Backend = (*WorkloadFence)(nil)
@@ -70,7 +84,8 @@ var _ workloadfence.ApplicationImageReader = (*WorkloadFence)(nil)
 func NewWorkloadFence(cfg WorkloadFenceConfig) (*WorkloadFence, error) {
 	object := cfg.Object
 	if cfg.Namespace != object.Namespace || !dnsSubdomain(object.Name) || !visibleASCII(object.ClusterID, 512) ||
-		!visibleASCII(object.UID, 512) {
+		!visibleASCII(object.UID, 512) ||
+		(cfg.CreationMarker != "" && (cfg.SlotIdentity == nil || !validWorkloadMarker(cfg.CreationMarker, "sha256:"))) {
 		return nil, ErrInvalidConfig
 	}
 	var slot *WorkloadSlotIdentity
@@ -88,7 +103,8 @@ func NewWorkloadFence(cfg WorkloadFenceConfig) (*WorkloadFence, error) {
 		return nil, err
 	}
 	path := "/apis/apps/v1/namespaces/" + object.Namespace + "/deployments/" + object.Name
-	return &WorkloadFence{scope: scope, object: object, path: path, slot: slot}, nil
+	return &WorkloadFence{scope: scope, object: object, path: path, slot: slot,
+		creationMarker: cfg.CreationMarker, beginUpdate: cfg.BeginUpdate}, nil
 }
 
 // Read obtains the current owner markers on the exact Deployment using Most
@@ -212,7 +228,7 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 	if plan.BeforeTemplateDigest != "" && !current.matchesTemplateDigest(plan.BeforeTemplateDigest) {
 		return workloadFenceUnavailable(ErrInvalidResponse)
 	}
-	raw, err := r.patch(ctx, credential, body)
+	raw, err := r.patch(ctx, credential, body, plan)
 	if err != nil {
 		return err
 	}
@@ -293,15 +309,32 @@ func (r *WorkloadFence) verifyServiceAccount(ctx context.Context, credential str
 }
 
 func (r *WorkloadFence) decodeDeployment(raw []byte) (ownedDeployment, error) {
+	deployment, err := decodeOwnedDeployment(raw, r.object, r.scope.matchLabels, r.slot)
+	if err != nil {
+		return ownedDeployment{}, err
+	}
+	annotations := deployment.annotations
+	if r.creationMarker != "" && (annotations[WorkloadSlotIntentAnnotation] != r.creationMarker ||
+		annotations[WorkloadSlotNamespaceUIDAnnotation] != r.object.NamespaceUID ||
+		annotations[WorkloadSlotServiceAccountUIDAnnotation] != r.slot.ServiceAccountUID) {
+		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	if r.slot != nil && !r.slot.matchesTemplate(deployment.template, deployment.replicas == 0 && deployment.state.Command == "none") {
+		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
+	}
+	return deployment, nil
+}
+
+func decodeOwnedDeployment(raw []byte, object workloadfence.Object, wantLabels map[string]string, slot *WorkloadSlotIdentity) (ownedDeployment, error) {
 	var kind, version, name, namespace, uid string
 	var metadata, spec, selector, template json.RawMessage
 	var labels, annotations podLabels
 	var deletionTimestamp *time.Time
 	var resourceVersion ResourceVersion
 	var replicas *int32
-	state := workloadfence.ObjectState{Object: r.object}
+	state := workloadfence.ObjectState{Object: object}
 	specFields := map[string]any{"replicas": &replicas}
-	if r.slot != nil {
+	if slot != nil {
 		specFields["selector"] = &selector
 		specFields["template"] = &template
 	}
@@ -312,8 +345,8 @@ func (r *WorkloadFence) decodeDeployment(raw []byte) (ownedDeployment, error) {
 		readObject(metadata, map[string]any{
 			"name": &name, "namespace": &namespace, "uid": &uid, "resourceVersion": &resourceVersion,
 			"deletionTimestamp": &deletionTimestamp, "annotations": &annotations, "labels": &labels,
-		}) != nil || name != r.object.Name || namespace != r.object.Namespace || uid != r.object.UID ||
-		deletionTimestamp != nil || !matchesLabels(labels, r.scope.matchLabels) || !validVersion(resourceVersion) ||
+		}) != nil || name != object.Name || namespace != object.Namespace || uid != object.UID ||
+		deletionTimestamp != nil || !matchesLabels(labels, wantLabels) || !validVersion(resourceVersion) ||
 		readObject(spec, specFields) != nil || replicas == nil || *replicas < 0 {
 		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
 	}
@@ -323,10 +356,10 @@ func (r *WorkloadFence) decodeDeployment(raw []byte) (ownedDeployment, error) {
 	if !validWorkloadGate(state.Gate) || !validWorkloadCommand(state.Command) {
 		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
 	}
-	if r.slot != nil && (!r.slot.matchesSelector(selector) || !r.slot.matchesTemplate(template, *replicas == 0 && state.Command == "none")) {
+	if slot != nil && !slot.matchesSelector(selector) {
 		return ownedDeployment{}, workloadFenceUnavailable(ErrInvalidResponse)
 	}
-	return ownedDeployment{state: state, replicas: *replicas, template: template, raw: raw}, nil
+	return ownedDeployment{state: state, replicas: *replicas, template: template, annotations: annotations, raw: raw}, nil
 }
 
 func (d ownedDeployment) templateDigest() (string, error) {
@@ -488,7 +521,7 @@ func validWorkloadFenceTemplate(template json.RawMessage) bool {
 	return err == nil
 }
 
-func (r *WorkloadFence) patch(ctx context.Context, credential string, body []byte) ([]byte, error) {
+func (r *WorkloadFence) patch(ctx context.Context, credential string, body []byte, plan workloadfence.Patch) ([]byte, error) {
 	endpoint := r.scope.origin
 	endpoint.Path = r.path
 	req, err := http.NewRequestWithContext(ctx, http.MethodPatch, endpoint.String(), bytes.NewReader(body))
@@ -503,6 +536,24 @@ func (r *WorkloadFence) patch(ctx context.Context, credential string, body []byt
 	req.Header.Set("Cache-Control", "no-cache, no-store")
 	req.Header.Set("Content-Type", "application/json-patch+json")
 
+	if r.beginUpdate != nil {
+		actor, err := preparedWorkloadCreateActor(credential)
+		if err != nil {
+			return nil, workloadFenceUnavailable(ErrInvalidConfig)
+		}
+		if plan.Workload != nil {
+			change := *plan.Workload
+			change.Template = bytes.Clone(change.Template)
+			plan.Workload = &change
+		}
+		release, err := r.beginUpdate(ctx, plan, actor)
+		if release != nil {
+			defer release()
+		}
+		if err != nil || release == nil || ctx.Err() != nil {
+			return nil, workloadFenceUnavailable(ErrUnavailable)
+		}
+	}
 	resp, err := r.scope.http.Do(req)
 	if err != nil {
 		return nil, workloadFenceUnavailable(unavailable(ctx))

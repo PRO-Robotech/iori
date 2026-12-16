@@ -82,7 +82,8 @@ func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 	}
 	query := WorkloadFenceQuery{InstallationID: installation, Scope: report, Target: target}
 	first, err := client.ReadWorkloadFence(t.Context(), query)
-	if err != nil || first.InventoryDigest == "" || first.MeasuredAt.IsZero() || first.ReadAt.Before(first.MeasuredAt) {
+	if err != nil || first.InventoryDigest == "" || first.MeasuredAt.IsZero() || first.ReadAt.Before(first.MeasuredAt) ||
+		first.WorkloadIdentity != (workloadfence.WorkloadIdentity{}) {
 		t.Fatalf("fence over mTLS: %+v, %v", first, err)
 	}
 	next, err := client.ReadWorkloadFence(t.Context(), query)
@@ -128,6 +129,158 @@ func TestWorkloadFenceOwnerMTLS(t *testing.T) {
 			handler.ServeHTTP(recorder, request)
 			if recorder.Code != tc.want {
 				t.Fatalf("HTTP %d, want %d: %s", recorder.Code, tc.want, recorder.Body)
+			}
+		})
+	}
+}
+
+type passiveFenceJournal func(context.Context, workloadfence.Key, string) (workloadfence.Snapshot, error)
+
+func (f passiveFenceJournal) Read(ctx context.Context, key workloadfence.Key, command string) (workloadfence.Snapshot, error) {
+	return f(ctx, key, command)
+}
+
+func TestInstallationFenceFindsDeploymentFromJournal(t *testing.T) {
+	const installation = "test-installation"
+	const caller = "spiffe://d6.test/reader/acl"
+	const systemAccount = "acc00000000000000001"
+	const controller = "controller"
+	plan, target := workloadPlanTestQuery(t)
+	address := store.Address{AccountID: "acc00000000000000002", ProjectID: "project",
+		ApplicationID: "iap-00000000000000002", EnvironmentID: "ien-00000000000000002"}
+	second := store.Address{AccountID: "acc00000000000000003", ProjectID: "project",
+		ApplicationID: "iap-00000000000000003", EnvironmentID: "ien-00000000000000003"}
+	unverified := second
+	unverified.EnvironmentID = "ien-00000000000000004"
+	objects := map[store.Address]workloadfence.Object{
+		address: {ClusterID: "cluster", Namespace: address.AccountID, NamespaceUID: "namespace-a",
+			Name: address.EnvironmentID, UID: "deployment-a"},
+		second: {ClusterID: "cluster", Namespace: second.AccountID, NamespaceUID: "namespace-b",
+			Name: second.EnvironmentID, UID: "deployment-b"},
+		unverified: {ClusterID: "cluster", Namespace: unverified.AccountID, NamespaceUID: "namespace-b",
+			Name: unverified.EnvironmentID, UID: "deployment-c"},
+	}
+	serviceAccounts := map[store.Address]string{address: "sa-a", second: "sa-b"}
+	pair := workloadfence.Pair{Generation: plan.Scope.AssignmentGeneration, Revision: plan.Scope.SpecRevision,
+		TargetsDigest: plan.Scope.ProtectedTargetsDigest}
+	now := time.Now().UTC()
+	var databaseReads, kubernetesReads int
+	var alterFence func(int, *workloadfence.Fence)
+	journal := passiveFenceJournal(func(_ context.Context, key workloadfence.Key, command string) (workloadfence.Snapshot, error) {
+		databaseReads++
+		if key.InstallationID != installation || key.OwnerID != target.TargetID || key.TargetID != target.TargetID || command != "" {
+			t.Fatalf("unexpected journal read: %+v %q", key, command)
+		}
+		snapshot := workloadfence.Snapshot{ReadAt: now}
+		object, found := objects[key.Address]
+		if found {
+			snapshot.Fence = &workloadfence.Fence{Key: key, Pair: pair, Object: object, Sequence: 2, Epoch: 1,
+				ControllerIdentity: controller, Gate: "gate", LastCommand: "none", State: workloadfence.Open,
+				InstalledAt: now.Add(-time.Minute), BarrierExpiresAt: now.Add(time.Minute), BarrierDigest: pair.TargetsDigest}
+			if alterFence != nil {
+				alterFence(databaseReads, snapshot.Fence)
+			}
+		}
+		return snapshot, nil
+	})
+	reader, err := workloadfence.NewInstallationOpenFenceReader(installation, target.TargetID, controller, "cluster", systemAccount,
+		journal, func(_ context.Context, key workloadfence.Key, object workloadfence.Object) (workloadfence.ObjectState, error) {
+			kubernetesReads++
+			if object != objects[key.Address] {
+				t.Fatalf("Kubernetes discovery lost WAL object binding: %+v", object)
+			}
+			return workloadfence.ObjectState{Object: object, ResourceVersion: "4", Gate: "gate", Command: "none",
+				ServiceAccountUID: serviceAccounts[key.Address]}, nil
+		})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := NewInstallationOpenWorkloadFenceHandler([]string{caller}, reader, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := newTransportTestCA(t)
+	unknown := second
+	unknown.ApplicationID = address.ApplicationID
+	system := address
+	system.AccountID = systemAccount
+	badTarget := target
+	badTarget.TargetID = "foreign-target"
+	for _, tc := range []struct {
+		name, install, peer string
+		address             store.Address
+		target              store.FenceTarget
+		code                int
+		result              string
+		walReads, kubeReads int
+		alter               func(int, *workloadfence.Fence)
+	}{
+		{"first application after startup", installation, caller, address, target, 200, "confirmed", 2, 1, nil},
+		{"second account without config change", installation, caller, second, target, 200, "confirmed", 2, 1, nil},
+		{"native read missing ServiceAccount evidence", installation, caller, unverified, target, 200, "unavailable", 1, 1, nil},
+		{"unregistered address", installation, caller, unknown, target, 200, "unavailable", 1, 0, nil},
+		{"system account", installation, caller, system, target, 403, "", 0, 0, nil},
+		{"foreign installation", "other-installation", caller, address, target, 403, "", 0, 0, nil},
+		{"foreign target", installation, caller, address, badTarget, 403, "", 0, 0, nil},
+		{"other trusted client", installation, "spiffe://d6.test/reader/other", address, target, 403, "", 0, 0, nil},
+		{"pending mutation", installation, caller, address, target, 200, "unavailable", 1, 0,
+			func(_ int, fence *workloadfence.Fence) { fence.Pending = &workloadfence.Command{} }},
+		{"foreign journal object", installation, caller, address, target, 200, "unavailable", 1, 0,
+			func(_ int, fence *workloadfence.Fence) { fence.Object = objects[second] }},
+		{"controller moved", installation, caller, address, target, 200, "unavailable", 1, 0,
+			func(_ int, fence *workloadfence.Fence) { fence.ControllerIdentity = "other-controller" }},
+		{"sequence advanced during read", installation, caller, address, target, 200, "unavailable", 2, 1,
+			func(reads int, fence *workloadfence.Fence) {
+				if reads == 2 {
+					fence.Sequence++
+				}
+			}},
+		{"Deployment lifetime changed during read", installation, caller, address, target, 200, "unavailable", 2, 1,
+			func(reads int, fence *workloadfence.Fence) {
+				if reads == 2 {
+					fence.Object.UID = "different-deployment"
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			databaseReads, kubernetesReads = 0, 0
+			alterFence = tc.alter
+			report := plan.Scope
+			report.Address = tc.address
+			scope, err := newWireFenceScope(tc.install, report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			packet := wireRequest{Version: 1, RequestID: "install-read", Scope: scope,
+				Items: []wireItem{{ItemID: "fence", Target: tc.target, Kind: "fence", Selector: struct{}{}}}}
+			request := httptest.NewRequest(http.MethodPost, workloadReadbackPath, bytes.NewReader(workloadTestBody(t, packet)))
+			request.Header.Set("Content-Type", "application/json")
+			request.TLS = workloadTestVerifiedPeer(t, ca, tc.peer)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if response.Code != tc.code || databaseReads != tc.walReads || kubernetesReads != tc.kubeReads {
+				t.Fatalf("HTTP %d with WAL/Kubernetes reads %d/%d: %s", response.Code, databaseReads, kubernetesReads, response.Body)
+			}
+			if tc.result != "" {
+				var decoded wireResponse
+				if err := decodeObject(response.Body.Bytes(), &decoded); err != nil || len(decoded.Results) != 1 ||
+					string(decoded.Results[0].Result) != tc.result {
+					t.Fatalf("unexpected fence result %s (%v)", response.Body, err)
+				}
+				result := decoded.Results[0]
+				if tc.result != string(statusevidence.Confirmed) {
+					if result.Value != nil {
+						t.Fatalf("unconfirmed fence included identity evidence: %s", response.Body)
+					}
+					return
+				}
+				object := objects[tc.address]
+				want := workloadfence.WorkloadIdentity{ClusterID: object.ClusterID, NamespaceUID: object.NamespaceUID,
+					DeploymentUID: object.UID, ServiceAccountUID: serviceAccounts[tc.address]}
+				observation, err := decodeOpenWorkloadFence(t.Context(), result, scope, now)
+				if err != nil || observation.WorkloadIdentity != want {
+					t.Fatalf("identity = %+v, want %+v: %v", observation.WorkloadIdentity, want, err)
+				}
 			}
 		})
 	}

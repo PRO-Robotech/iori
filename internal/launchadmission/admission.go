@@ -19,12 +19,15 @@ import (
 	"strings"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/distribution/reference"
 
 	"github.com/PRO-Robotech/iori/internal/podshape"
 )
 
 const (
+	MutatePath    = "/mutate"
+	ValidatePath  = "/validate"
 	reviewVersion = "admission.k8s.io/v1"
 	maxReviewSize = 3 << 20
 	reviewTimeout = 5 * time.Second
@@ -33,19 +36,26 @@ const (
 // Config selects the managed namespaces, carrier image and approved launch profiles.
 // An empty VaultAgentImage disables the stock Vault Injector profile.
 type Config struct {
-	Namespaces      []string
-	CarrierImage    string
-	VaultAgentImage string
-	DirectApprovals []DirectApproval
-	JobPodRegistrar JobPodRegistrar
+	Namespaces                []string
+	CarrierImage              string
+	VaultAgentImage           string
+	DirectApprovals           []DirectApproval
+	ResolveDirectDeployment   DirectDeploymentApprovalResolver
+	AuthorizeDeploymentCreate func(ctx context.Context, username, uid string) error
+	RegisterDeploymentPod     func(context.Context, DeploymentPodCandidate) error
+	JobPodRegistrar           JobPodRegistrar
 }
 
 type handler struct {
 	namespaces      map[string]struct{}
+	accountScopes   bool
 	carrierImage    string
 	vaultAgentImage string
 	directApprovals map[directProfileKey]map[directPlanKey]DirectApproval
 	directWorkloads map[directWorkloadKey]struct{}
+	deployments     DirectDeploymentApprovalResolver
+	deploymentActor func(ctx context.Context, username, uid string) error
+	deploymentPods  func(context.Context, DeploymentPodCandidate) error
 	jobPods         JobPodRegistrar
 }
 
@@ -56,13 +66,22 @@ func New(cfg Config) (http.Handler, error) {
 	if !pinnedImage(cfg.CarrierImage) {
 		return nil, errors.New("carrier image must be a canonical sha256-pinned reference")
 	}
-	if (cfg.VaultAgentImage != "" || len(cfg.DirectApprovals) == 0) && !pinnedImage(cfg.VaultAgentImage) {
+	if (cfg.VaultAgentImage != "" || (len(cfg.DirectApprovals) == 0 && cfg.ResolveDirectDeployment == nil)) &&
+		!pinnedImage(cfg.VaultAgentImage) {
 		return nil, errors.New("Vault Agent image must be a canonical sha256-pinned reference")
 	}
 	if cfg.JobPodRegistrar != nil && cfg.VaultAgentImage != "" {
 		return nil, errors.New("Job Pod registration requires a direct-only launch profile")
 	}
-	if len(cfg.Namespaces) == 0 {
+	accountScopes := len(cfg.Namespaces) == 0 && cfg.ResolveDirectDeployment != nil &&
+		len(cfg.DirectApprovals) == 0 && cfg.VaultAgentImage == "" && cfg.JobPodRegistrar == nil
+	if accountScopes && cfg.AuthorizeDeploymentCreate == nil {
+		return nil, errors.New("account-wide admission requires a verified Deployment Pod creator")
+	}
+	if cfg.RegisterDeploymentPod != nil && (cfg.ResolveDirectDeployment == nil || cfg.AuthorizeDeploymentCreate == nil) {
+		return nil, errors.New("Deployment Pod registration requires an approved launch and verified creator")
+	}
+	if len(cfg.Namespaces) == 0 && !accountScopes {
 		return nil, errors.New("at least one managed namespace is required")
 	}
 	namespaces := make(map[string]struct{}, len(cfg.Namespaces))
@@ -73,9 +92,11 @@ func New(cfg Config) (http.Handler, error) {
 		namespaces[namespace] = struct{}{}
 	}
 	h := &handler{
-		namespaces: namespaces, carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage,
+		namespaces: namespaces, accountScopes: accountScopes, carrierImage: cfg.CarrierImage, vaultAgentImage: cfg.VaultAgentImage,
 		directApprovals: make(map[directProfileKey]map[directPlanKey]DirectApproval),
-		directWorkloads: make(map[directWorkloadKey]struct{}), jobPods: cfg.JobPodRegistrar,
+		directWorkloads: make(map[directWorkloadKey]struct{}),
+		deployments:     cfg.ResolveDirectDeployment, deploymentActor: cfg.AuthorizeDeploymentCreate, jobPods: cfg.JobPodRegistrar,
+		deploymentPods: cfg.RegisterDeploymentPod,
 	}
 	for _, approval := range cfg.DirectApprovals {
 		if h.jobPods != nil && approval.Job != nil && approval.Job.CreatorUID == "" {
@@ -212,8 +233,8 @@ type patchOperation struct {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	mutate := r.URL.Path == "/mutate"
-	if !mutate && r.URL.Path != "/validate" {
+	mutate := r.URL.EscapedPath() == MutatePath
+	if !mutate && r.URL.EscapedPath() != ValidatePath {
 		http.NotFound(w, r)
 		return
 	}
@@ -269,7 +290,7 @@ func (h *handler) evaluate(ctx context.Context, req request, mutate bool) respon
 		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "unsupported admission operation"}
 		return out
 	}
-	if _, ok := h.namespaces[req.Namespace]; !ok {
+	if _, ok := h.namespaces[req.Namespace]; !ok && !(h.accountScopes && ids.IsValid(req.Namespace, "acc")) {
 		out.Status = denied("namespace is outside the managed profile")
 		return out
 	}
@@ -292,7 +313,7 @@ func (h *handler) evaluate(ctx context.Context, req request, mutate bool) respon
 		out.Status = denied("direct workload Pod must be unbound at creation")
 		return out
 	}
-	patch, err := h.checkPod(p, old, req, mutate)
+	patch, err := h.checkPod(ctx, p, old, req, mutate)
 	if err != nil {
 		out.Status = denied(err.Error())
 		return out
@@ -314,6 +335,10 @@ func (h *handler) evaluate(ctx context.Context, req request, mutate bool) respon
 			return out
 		}
 		if err == nil {
+			if rejected := h.registerDeploymentPod(ctx, req, p, digest); rejected != nil {
+				out.Status = rejected
+				return out
+			}
 			if rejected := h.registerJobPod(ctx, req, p, digest); rejected != nil {
 				out.Status = rejected
 				return out

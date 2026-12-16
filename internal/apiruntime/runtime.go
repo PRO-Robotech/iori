@@ -105,6 +105,7 @@ type Config struct {
 	Controllers              apigrpc.ControllerProfileReader
 	ControllerDiscoveryPeers []string
 	Registration             RegistrationPolicy
+	WorkloadEnrollment       *WorkloadEnrollment
 	AssignmentProof          *fenceproof.Verifier
 	TrustedBuildTransition   *TrustedBuildTransitionConfig
 	Preconditions            *service.PreconditionKeys
@@ -184,13 +185,14 @@ type Authorities struct {
 }
 
 type Runtime struct {
-	server        *apiserver.Server
-	pools         *runtimePools
-	public        *access.Kaname
-	private       controllerAdmission
-	vault         *access.DirectKaname
-	cliLogin      *cliportal.PublicLogin
-	closeCLILogin func() error
+	server                  *apiserver.Server
+	pools                   *runtimePools
+	public                  *access.Kaname
+	private                 controllerAdmission
+	vault                   *access.DirectKaname
+	cliLogin                *cliportal.PublicLogin
+	closeCLILogin           func() error
+	closeWorkloadEnrollment func() error
 }
 
 // New validates and assembles the dependency graph before binding any port.
@@ -307,6 +309,23 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 	if err != nil {
 		return nil, err
 	}
+	var closeWorkloadEnrollment func() error
+	if cfg.WorkloadEnrollment != nil {
+		var enrollment service.WorkloadEnrollmentConfig
+		enrollment, closeWorkloadEnrollment, err = cfg.WorkloadEnrollment.open(cfg.PublicKaname)
+		if err != nil {
+			return nil, fmt.Errorf("configure workload enrollment: %w", err)
+		}
+		defer func() {
+			if err != nil {
+				err = errors.Join(err, closeWorkloadEnrollment())
+			}
+		}()
+		svc, err = svc.WithWorkloadEnrollment(enrollment)
+		if err != nil {
+			return nil, fmt.Errorf("configure workload enrollment: %w", err)
+		}
+	}
 	if maintenance := cfg.Maintenance; maintenance != nil {
 		if maintenance.Listener == nil || maintenance.Contour == nil || maintenance.Listener.Handler != nil {
 			return nil, errors.New("maintenance API requires a separate listener and operator contour")
@@ -323,7 +342,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		cfg.Listeners.Maintenance = maintenance.Listener
 	}
 	if cfg.VaultProjectionAuthority != nil {
-		listener, err := cfg.openVaultProjectionAuthority(repository, authorities.Vault.Model)
+		listener, err := cfg.openVaultProjectionAuthority(repository, authorities.Vault.Model, svc)
 		if err != nil {
 			return nil, err
 		}
@@ -355,7 +374,7 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 		return nil, err
 	}
 	return &Runtime{server: host, pools: pools, public: public, private: private, vault: vaultAuthority,
-		cliLogin: cliLogin, closeCLILogin: closeCLILogin}, nil
+		cliLogin: cliLogin, closeCLILogin: closeCLILogin, closeWorkloadEnrollment: closeWorkloadEnrollment}, nil
 }
 
 func (r *Runtime) Run(ctx context.Context) error {
@@ -382,6 +401,9 @@ func (r *Runtime) Close() error {
 	}
 	if r.vault != nil {
 		err = errors.Join(err, r.vault.Close())
+	}
+	if r.closeWorkloadEnrollment != nil {
+		err = errors.Join(err, r.closeWorkloadEnrollment())
 	}
 	return err
 }

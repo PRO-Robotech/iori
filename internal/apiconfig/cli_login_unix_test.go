@@ -39,6 +39,7 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 	const issuer = "https://kaname.test"
 	const primaryID = "oic-00000000000000000"
 	const vaultID = "oic-00000000000000001"
+	const registrationID = "oic-00000000000000002"
 	const primaryAudience = "https://iori.test"
 	const vaultAudience = "https://openbao.test:8200"
 	dir := protectedFixtureDir(t)
@@ -55,6 +56,8 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 	}
 	primary := newProfile(primaryAudience, primaryAudience, "primary", primaryID)
 	vault := newProfile("https://vault-login.test", vaultAudience, "vault", vaultID)
+	registration := newProfile("https://registration-login.test", issuer, "registration", registrationID)
+	registration.AllowedACRs = []string{"2", "3"}
 	base := CLILoginConfig{Primary: primary, Vault: &vault, RevisionAPICAFile: cert}
 	loaded := apiruntime.Config{
 		PublicKaname: access.KanameConfig{Issuer: issuer, Audience: primaryAudience, PortalClientID: primaryID},
@@ -77,6 +80,17 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 		}
 	}
 	sameSecretDifferentFile := writeFile(t, dir, "copied.secret", []byte("synthetic-primary-secret\r\n"), 0600)
+	t.Run("installation with native registration login", func(t *testing.T) {
+		cfg := base
+		cfg.Registration = &registration
+		login, closeLogin, err := cfg.open(loaded)
+		if err != nil || login == nil || closeLogin == nil {
+			t.Fatalf("could not open registration CLI login: %v", err)
+		}
+		if err := closeLogin(); err != nil {
+			t.Fatal(err)
+		}
+	})
 	for _, test := range []struct {
 		name   string
 		mutate func(*CLILoginConfig, *apiruntime.Config)
@@ -95,9 +109,23 @@ func TestOpenPublicCLILoginUsesBoundKanameClients(t *testing.T) {
 		{"duplicate secret bytes", func(c *CLILoginConfig, _ *apiruntime.Config) {
 			c.Vault.Kaname.ClientSecretFile = sameSecretDifferentFile
 		}, "reuses the primary client"},
+		{"registration audience", func(c *CLILoginConfig, _ *apiruntime.Config) {
+			c.Registration.Kaname.Audience = vaultAudience
+		}, "native Kaname audience"},
+		{"registration step-up", func(c *CLILoginConfig, _ *apiruntime.Config) {
+			c.Registration.AllowedACRs = []string{"1", "2"}
+		}, "ACR 2 or higher"},
+		{"registration duplicates Vault origin", func(c *CLILoginConfig, _ *apiruntime.Config) {
+			c.Registration.Origin = c.Vault.Origin
+		}, "separate HTTPS origin"},
+		{"registration duplicates primary secret", func(c *CLILoginConfig, _ *apiruntime.Config) {
+			c.Registration.Kaname.ClientSecretFile = sameSecretDifferentFile
+		}, "dedicated confidential OAuth client"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			cfg, api, candidateVault, protected := base, loaded, vault, *loaded.Vault.Protected
+			candidateRegistration := registration
+			cfg.Registration = &candidateRegistration
 			cfg.Vault, api.Vault.Protected = &candidateVault, &protected
 			test.mutate(&cfg, &api)
 			login, closeLogin, err := cfg.open(api)

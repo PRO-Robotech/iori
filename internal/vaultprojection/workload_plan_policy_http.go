@@ -1,0 +1,220 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package vaultprojection
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net/http"
+	"slices"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+)
+
+// WorkloadPlanPolicyPath is reserved to installed workload plan and runtime ACL readers.
+const WorkloadPlanPolicyPath = "/v1/read-workload-plan-policy"
+
+const (
+	workloadPolicyWireVersion = 2
+	maxWorkloadPolicyRequest  = 128 << 10
+	maxWorkloadPolicyReply    = 1024
+	maxWorkloadPolicyBindings = 32
+)
+
+type workloadPolicyRequest struct {
+	Version        int                         `json:"version"`
+	InstallationID string                      `json:"installationId"`
+	AttemptID      string                      `json:"attemptId"`
+	Plan           effectreadback.WorkloadPlan `json:"plan"`
+}
+
+type workloadPolicyReply struct {
+	Version       int    `json:"version"`
+	AttemptID     string `json:"attemptId"`
+	RequestDigest string `json:"requestDigest"`
+	Revision      int64  `json:"revision,string"`
+	ACLDigest     string `json:"aclDigest"`
+	ScopedDigest  string `json:"scopedDigest"`
+}
+
+func (p workloadPolicyRequest) valid() bool {
+	plan := &p.Plan
+	lookup := effectreadback.WorkloadProfileQuery{InstallationID: p.InstallationID,
+		Scope: plan.Scope, Target: plan.Target, ComponentID: plan.ComponentID, ProfileID: plan.ProfileID}
+	return p.Version == workloadPolicyWireVersion && jwsv1.ValidJTI(p.AttemptID) &&
+		effectreadback.ValidateWorkloadPlanSelection(lookup) == nil && plan.ProfileID != "" &&
+		plan.DirectDelivery != nil && plan.DirectDelivery.FederationTokenAudience != "" && plan.VaultRole == "" && plan.VaultAuthMount == "" &&
+		workloaddelivery.ValidConfigMapName(plan.DirectDelivery.ConfigMap) && workloaddelivery.ValidMaterialDigest(plan.DirectDelivery.MaterialDigest) &&
+		workloaddelivery.ValidMaterialDigest(plan.LaunchPlanDigest) && workloaddelivery.ValidMaterialDigest(plan.ProfileDigest) &&
+		(plan.ACLDigest == "" || workloaddelivery.ValidMaterialDigest(plan.ACLDigest)) &&
+		plan.Bindings != nil && plan.Render != nil && len(plan.Bindings) == len(plan.Render) && len(plan.Bindings) <= maxWorkloadPolicyBindings
+}
+
+// NewWorkloadPlanPolicyHandler verifies only applied ACLs. The caller's
+// certificate and a fresh challenge bind an uncommitted candidate to the reply.
+func NewWorkloadPlanPolicyHandler(installation string, callers []string, timeout time.Duration,
+	read func(context.Context, *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error),
+) (http.Handler, error) {
+	if !jwsv1.ValidID(installation) || len(callers) == 0 || timeout <= 0 || timeout > 3*time.Second || read == nil {
+		return nil, ErrProjectionUnavailable
+	}
+	for i, caller := range callers {
+		if !ownerhttp.ValidPeerURI(caller) || slices.Contains(callers[:i], caller) {
+			return nil, ErrProjectionUnavailable
+		}
+	}
+	callers = slices.Clone(callers)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.URL.EscapedPath() != WorkloadPlanPolicyPath || r.URL.ForceQuery || r.URL.RawQuery != "" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.TLS == nil || r.TLS.Version != tls.VersionTLS13 || len(r.TLS.VerifiedChains) == 0 ||
+			len(r.TLS.PeerCertificates) == 0 || !slices.ContainsFunc(callers, func(caller string) bool { return ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], caller) }) ||
+			len(r.Header.Values("Authorization")) != 0 || len(r.Header.Values("X-Vault-Token")) != 0 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+		if err != nil || media != "application/json" || len(r.Header.Values("Content-Type")) != 1 ||
+			len(r.Header.Values("Content-Encoding")) != 0 {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
+		defer cancel()
+		deadline, _ := ctx.Deadline()
+		if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxWorkloadPolicyRequest))
+		var oversized *http.MaxBytesError
+		if errors.As(err, &oversized) {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+		var request workloadPolicyRequest
+		if err != nil || !decodeWorkloadPolicyJSON(raw, &request) || !request.valid() {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if request.InstallationID != installation {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		evidence, err := read(ctx, &request.Plan)
+		if err != nil || ctx.Err() != nil || !evidence.valid() || !evidence.matchesPlanSeal(request.Plan.ACLDigest) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		body, err := json.Marshal(workloadPolicyReply{Version: request.Version, AttemptID: request.AttemptID,
+			RequestDigest: workloadPolicyRequestDigest(raw), Revision: evidence.Applied.Number, ACLDigest: evidence.Applied.Digest,
+			ScopedDigest: evidence.ScopedDigest})
+		if err != nil || ctx.Err() != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
+	}), nil
+}
+
+type WorkloadPlanPolicyClient struct {
+	installation string
+	owner        *ownerhttp.Client
+}
+
+func NewWorkloadPlanPolicyClient(transport ownerhttp.Config, installationID string) (*WorkloadPlanPolicyClient, error) {
+	if !jwsv1.ValidID(installationID) || transport.Timeout <= 0 || transport.Timeout > 3*time.Second {
+		return nil, ErrProjectionUnavailable
+	}
+	transport.Path, transport.MinTLSVersion = WorkloadPlanPolicyPath, tls.VersionTLS13
+	transport.RequestLimit, transport.ResponseLimit = maxWorkloadPolicyRequest, maxWorkloadPolicyReply
+	client, err := ownerhttp.New(transport)
+	if err != nil {
+		return nil, err
+	}
+	return &WorkloadPlanPolicyClient{installation: installationID, owner: client}, nil
+}
+
+// ReadAppliedDigest returns the verified workload slot seal.
+func (c *WorkloadPlanPolicyClient) ReadAppliedDigest(ctx context.Context, plan *effectreadback.WorkloadPlan) (string, error) {
+	evidence, err := c.ReadAppliedEvidence(ctx, plan)
+	return evidence.ScopedDigest, err
+}
+
+// ReadAppliedRevision returns the current WAL-confirmed application-wide OpenBao revision.
+func (c *WorkloadPlanPolicyClient) ReadAppliedRevision(ctx context.Context, plan *effectreadback.WorkloadPlan) (Revision, error) {
+	evidence, err := c.ReadAppliedEvidence(ctx, plan)
+	return evidence.Applied, err
+}
+
+// ReadAppliedEvidence confirms the required slot ACL and returns the current
+// application-wide revision from the same request.
+func (c *WorkloadPlanPolicyClient) ReadAppliedEvidence(ctx context.Context, plan *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error) {
+	if c == nil || c.owner == nil || plan == nil || ctx == nil || ctx.Err() != nil {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	attempt, err := uuid.NewRandom()
+	if err != nil {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	request := workloadPolicyRequest{Version: workloadPolicyWireVersion,
+		InstallationID: c.installation, AttemptID: attempt.String(), Plan: *plan}
+	if !request.valid() {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	body, err := json.Marshal(request)
+	if err != nil || len(body) > maxWorkloadPolicyRequest {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	raw, err := c.owner.Post(ctx, body)
+	var reply workloadPolicyReply
+	if err != nil || ctx.Err() != nil || !decodeWorkloadPolicyJSON(raw, &reply) || reply.Version != request.Version ||
+		reply.AttemptID != request.AttemptID || reply.RequestDigest != workloadPolicyRequestDigest(body) {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	evidence := WorkloadPlanPolicyEvidence{
+		Applied: Revision{Number: reply.Revision, Digest: reply.ACLDigest}, ScopedDigest: reply.ScopedDigest,
+	}
+	if !evidence.valid() || !evidence.matchesPlanSeal(request.Plan.ACLDigest) {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	return evidence, nil
+}
+
+// The typed Go encoding preserves all int64 generations and revisions. Use
+// that exact encoding on both sides of this private Iori-to-Iori transport.
+func decodeWorkloadPolicyJSON(raw []byte, target any) bool {
+	if json.Unmarshal(raw, target) != nil {
+		return false
+	}
+	encoded, err := json.Marshal(target)
+	return err == nil && bytes.Equal(raw, encoded)
+}
+
+func workloadPolicyRequestDigest(raw []byte) string {
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:])
+}

@@ -74,6 +74,18 @@ service ApplicationService {
     option (corelib.authz.v1.scope_filtered) = true;
     option (corelib.authz.v1.required_acr_min) = "1";
   }
+
+  // Связать приложение с проверенной выдачей федеративного ключа Kaname.
+  rpc EnrollWorkloadIdentity(EnrollWorkloadIdentityRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/applications/{application_id}:enrollWorkloadIdentity"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "WorkloadEnrollmentReceipt"};
+    option (corelib.authz.v1.permission) = "iori.applications.enrollWorkloadIdentity";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
 }
 
 service EnvironmentService {
@@ -424,6 +436,11 @@ message GetApplicationRequest {
 message ConfirmApplicationRegistrationRequest {
   string application_id = 1;
   ConfirmRegistrationInput input = 2;
+}
+
+message EnrollWorkloadIdentityRequest {
+  string application_id = 1;
+  EnrollWorkloadIdentityInput input = 2;
 }
 
 message ListEnvironmentsRequest {

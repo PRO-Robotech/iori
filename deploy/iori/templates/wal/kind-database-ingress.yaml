@@ -107,16 +107,9 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
+        {{- range (include "iori.databaseClientsSelectors" . | fromJsonArray) }}
         - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: iori-api
-              app.kubernetes.io/instance: iori-api
-        {{- if .Values.vaultRoute.enabled }}
-        - podSelector:
-            matchLabels: {{ include "iori.vaultRoutePeerLabels" . | fromJson | toYaml | nindent 14 }}
-        {{- end }}
-        {{- with (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" ($walOwner.allowedCallers | default dict)) | fromJsonArray) }}
-        {{- . | toYaml | nindent 8 }}
+            matchLabels: {{ . | toYaml | nindent 14 }}
         {{- end }}
       ports:
         - {protocol: TCP, port: 5432}

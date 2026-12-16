@@ -1,6 +1,7 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from pathlib import Path
 import subprocess
 import tarfile
@@ -16,7 +17,8 @@ SOURCE = Path(__file__).resolve().parents[1]
 class RegistrationWriterConfigTest(unittest.TestCase):
     def test_installation_profile_retires_the_cluster_writer(self):
         chart = yaml.safe_load((SOURCE / "Chart.yaml").read_text())
-        package = SOURCE.parent / "helm" / f'{chart["name"]}-{chart["version"]}.tgz'
+        package = Path(os.environ.get("KANAME_INSTALLATION_CHART")
+                       or SOURCE.parent / "helm" / f'{chart["name"]}-{chart["version"]}.tgz')
         dependency = f'{chart["name"]}/charts/kaname'
         profile = yaml.safe_load((SOURCE / "values.yaml").read_text())["kaname"]
         profile["image"] = "example.test/kaname@sha256:" + "a" * 64

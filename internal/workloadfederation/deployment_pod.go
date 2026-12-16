@@ -14,8 +14,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
-// DeploymentPodObserver joins the installed Kubernetes LIST and point readers
-// with the independently trusted Metadata CREATE audit source.
+// DeploymentPodObserver joins the installed Kubernetes reads with one trusted
+// source of Pod CREATE evidence.
 type DeploymentPodObserver struct {
 	namespace        string
 	namespaceUID     kubeobserve.UID
@@ -25,13 +25,30 @@ type DeploymentPodObserver struct {
 	audit            PodCreateAuditReader
 	selector         *kubeobserve.MetadataPodCreateSelector
 	webhook, creator string
+	witness          *DeploymentPodWitnessConfig
 }
 
 func NewDeploymentPodObserver(kube kubeobserve.PodProvenanceConfig, audit PodCreateAuditReader, webhook, creator string) (*DeploymentPodObserver, error) {
+	if !installedApprovalReaders(audit) {
+		return nil, ErrApprovalUnavailable
+	}
+	observer, err := newDeploymentPodObserver(kube)
+	if err != nil {
+		return nil, err
+	}
+	selector, err := kubeobserve.NewMetadataPodCreateSelector(webhook, kube.Namespace, creator)
+	if err != nil {
+		return nil, ErrApprovalUnavailable
+	}
+	observer.audit, observer.selector, observer.webhook, observer.creator = audit, selector, webhook, creator
+	return observer, nil
+}
+
+func newDeploymentPodObserver(kube kubeobserve.PodProvenanceConfig) (*DeploymentPodObserver, error) {
 	if kube.Deployment == nil || !jwsv1.ValidJTI(string(kube.NamespaceUID)) ||
 		!jwsv1.ValidApplicationID(kube.Deployment.ServiceAccountName) ||
 		!jwsv1.ValidJTI(string(kube.Deployment.ServiceAccountUID)) ||
-		!jwsv1.ValidJTI(string(kube.Deployment.UID)) || !installedApprovalReaders(audit) {
+		!jwsv1.ValidJTI(string(kube.Deployment.UID)) {
 		return nil, ErrApprovalUnavailable
 	}
 	list, err := kubeobserve.New(kube.Config)
@@ -42,12 +59,8 @@ func NewDeploymentPodObserver(kube kubeobserve.PodProvenanceConfig, audit PodCre
 	if err != nil || !pods.SameCollection(list) {
 		return nil, ErrApprovalUnavailable
 	}
-	selector, err := kubeobserve.NewMetadataPodCreateSelector(webhook, kube.Namespace, creator)
-	if err != nil {
-		return nil, ErrApprovalUnavailable
-	}
 	return &DeploymentPodObserver{namespace: kube.Namespace, namespaceUID: kube.NamespaceUID, deployment: *kube.Deployment,
-		list: list, pods: pods, audit: audit, selector: selector, webhook: webhook, creator: creator}, nil
+		list: list, pods: pods}, nil
 }
 
 // MatchesLaunch checks that the renderer selected this exact collection and
@@ -62,7 +75,7 @@ func (o *DeploymentPodObserver) MatchesLaunch(approved *deploymentrender.Approve
 // A missing or mismatched Pod returns nil. An uncertain read returns an error.
 func (o *DeploymentPodObserver) Observe(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
 ) (*kubeobserve.AdmittedPodProvenance, error) {
-	if ctx == nil || ctx.Err() != nil || !o.MatchesLaunch(approved) {
+	if ctx == nil || ctx.Err() != nil || !o.MatchesLaunch(approved) || o.audit == nil || o.selector == nil {
 		return nil, ErrApprovalUnavailable
 	}
 	if !validReviewDNS(query.PodName) || !jwsv1.ValidJTI(query.PodUID) {

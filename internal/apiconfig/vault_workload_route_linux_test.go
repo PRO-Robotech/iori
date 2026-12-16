@@ -60,6 +60,45 @@ func TestVaultWorkloadRouteConfigurationSelectsExactServiceAccount(t *testing.T)
 	}
 }
 
+func TestVaultWorkloadRouteConfigurationSelectsNativeObservation(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	const observation = `"nativeObservation":{}`
+	const native = `{
+		"version":1,
+		"installationId":"fixture",
+		"timeout":"2s",
+		"callerUri":"spiffe://fixture.test/delivery",
+		"vault":{"openBao":{"authMount":"jwt","role":"workload"}},
+		"proof":{"clusterId":"cluster-1","profileId":"production",
+			"profileDigest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		"kaname":{},
+		` + observation + `
+	}`
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		allowed bool
+	}{
+		{"native mode", native, true},
+		{"missing Plan profile digest", strings.Replace(native, "sha256:", "", 1), false},
+		{"missing cluster", strings.Replace(native, `"cluster-1"`, `""`, 1), false},
+		{"generic Vault", strings.Replace(native, `"openBao":{"authMount":"jwt","role":"workload"}`, "", 1), false},
+		{"static service account", strings.Replace(native, `"kaname":{}`,
+			`"kaname":{"serviceAccountClients":{"key":"account"}}`, 1), false},
+		{"portal client", strings.Replace(native, `"kaname":{}`, `"kaname":{"portalClientId":"portal"}`, 1), false},
+		{"static observation", strings.Replace(native, observation, `"observation":{"targetId":"target"},`+observation, 1), false},
+		{"scoped remote observation", strings.Replace(native, observation, `"scopedObservation":{},`+observation, 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeFile(t, dir, "native-vault-workload-route.json", []byte(tc.raw), 0600)
+			_, err := loadVaultWorkloadRouteConfiguration(path)
+			if (err == nil) != tc.allowed {
+				t.Fatalf("configuration accepted = %t, expected %t: %v", err == nil, tc.allowed, err)
+			}
+		})
+	}
+}
+
 func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 	dir := protectedFixtureDir(t)
 	ca, key := writeTLSFiles(t, dir)
@@ -149,6 +188,19 @@ func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 	observation, err = cfg.observationEndpoint(route.Endpoint)
 	if err != nil || observation != want || verifier.Endpoint() != endpoint {
 		t.Fatalf("canonical observation changed the effect mount: %+v, %v", observation, err)
+	}
+	native := cfg
+	native.Observation = protectedWorkloadObservation{}
+	native.NativeObservation = &nativeVaultWorkloadObservation{}
+	native.Proof.ClusterID = "cluster-1"
+	native.Proof.ProfileDigest = "sha256:" + strings.Repeat("d", 64)
+	route, verifier, err = native.proofTrust()
+	if err != nil || route.OpenBao == nil || *route.OpenBao != login || verifier.Endpoint() != endpoint {
+		t.Fatalf("native plan profile changed the pinned OpenBao login: %v", err)
+	}
+	native.Proof.ProfileDigest = ""
+	if _, _, err := native.proofTrust(); err == nil {
+		t.Fatal("native proof accepted an absent Plan profile digest")
 	}
 	cfg.ObservationKVMount = "sys/unsafe"
 	if _, err := cfg.observationEndpoint(route.Endpoint); err == nil {

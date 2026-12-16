@@ -77,6 +77,51 @@ func TestWorkloadFencePinsNamespaceAndServiceAccountAroundDeployment(t *testing.
 	}
 }
 
+func TestWorkloadFenceRequiresTheExactCreationMarkerBeforePatch(t *testing.T) {
+	plan := pinnedFencePlan()
+	marker := "sha256:" + strings.Repeat("a", 64)
+	provenance := func(deployment string) string {
+		fields := `"annotations":{"` + WorkloadSlotIntentAnnotation + `":"` + marker + `","` +
+			WorkloadSlotNamespaceUIDAnnotation + `":"` + plan.Before.Object.NamespaceUID + `","` +
+			WorkloadSlotServiceAccountUIDAnnotation + `":"sa-a",`
+		return strings.Replace(pinnedFenceDeployment(deployment), `"annotations":{`, fields, 1)
+	}
+	live := provenance(workloadFenceInitial)
+	for _, tc := range []struct {
+		name, deployment string
+		wantPatch        int32
+	}{
+		{"confirmed creation", live, 1},
+		{"same name and replacement UID", strings.Replace(live, `"uid":"deployment-a"`, `"uid":"replacement"`, 1), 0},
+		{"different creation intent", strings.Replace(live, marker, "sha256:"+strings.Repeat("b", 64), 1), 0},
+		{"wrong creation namespace", strings.Replace(live, WorkloadSlotNamespaceUIDAnnotation+`":"`+plan.Before.Object.NamespaceUID, WorkloadSlotNamespaceUIDAnnotation+`":"other-ns`, 1), 0},
+		{"wrong creation ServiceAccount", strings.Replace(live, WorkloadSlotServiceAccountUIDAnnotation+`":"sa-a`, WorkloadSlotServiceAccountUIDAnnotation+`":"other-sa`, 1), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var patches atomic.Int32
+			_, config := testReader(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPatch {
+					patches.Add(1)
+					checkWorkloadFenceRequest(t, r, http.MethodPatch, workloadFenceDeployPath)
+					writeJSON(w, provenance(workloadFenceApplied(plan)))
+					return
+				}
+				servePinnedFenceRead(t, w, r, pinnedFenceAccount, tc.deployment)
+			}, nil)
+			backend, err := NewWorkloadFence(WorkloadFenceConfig{Config: config, Object: plan.Before.Object,
+				SlotIdentity: pinnedFenceSlot(), CreationMarker: marker})
+			if err != nil {
+				t.Fatal(err)
+			}
+			err = backend.Apply(t.Context(), plan)
+			if (tc.wantPatch == 0 && !errors.Is(err, workloadfence.ErrUnavailable)) ||
+				(tc.wantPatch != 0 && err != nil) || patches.Load() != tc.wantPatch {
+				t.Fatalf("protected patch outcome = %v, patches=%d, want %d patches", err, patches.Load(), tc.wantPatch)
+			}
+		})
+	}
+}
+
 func TestWorkloadFenceRejectsChangedSlotBeforePatch(t *testing.T) {
 	active := pinnedFenceDeployment(workloadFenceInitial)
 	for _, tc := range []struct {

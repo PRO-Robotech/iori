@@ -18,3 +18,7 @@ func OpenDirectory(string) (*os.File, error) {
 func WritePrivate(string, []byte) error {
 	return ErrUnsafe
 }
+
+func CreatePrivate(string, []byte) error {
+	return ErrUnsafe
+}

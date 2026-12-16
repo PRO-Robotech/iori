@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 )
 
 const (
@@ -24,6 +26,7 @@ const (
 var (
 	identityPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 	digestPattern   = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	accountPattern  = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
 )
 
 type GateAction string
@@ -98,14 +101,15 @@ func (o *Owner) ReadSlotIdentity(ctx context.Context, pair Pair, controller stri
 }
 
 type Observation struct {
-	State           FenceState
-	InventoryDigest string
-	SnapshotID      string
-	MeasuredAt      time.Time
-	ReadAt          time.Time
-	InstalledAt     time.Time
-	evidenceRef     string
-	checkpoint      [sha256.Size]byte
+	State            FenceState
+	InventoryDigest  string
+	SnapshotID       string
+	MeasuredAt       time.Time
+	ReadAt           time.Time
+	InstalledAt      time.Time
+	WorkloadIdentity WorkloadIdentity
+	evidenceRef      string
+	checkpoint       [sha256.Size]byte
 }
 
 type Progress struct {
@@ -184,6 +188,103 @@ func (r *ScopedObservationReader) Observe(ctx context.Context, key Key, pair Pai
 }
 
 func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) error) (Observation, error) {
+	return observeFence(ctx, pair, o.read, o.observeObject, authorize)
+}
+
+type fenceSnapshotReader interface {
+	Read(context.Context, Key, string) (Snapshot, error)
+}
+
+// OpenFenceReader checks native workload state using the same WAL/Kubernetes
+// bracket as the writer. It holds no write capability.
+type OpenFenceReader struct {
+	key           Key
+	cluster       string
+	controller    string
+	systemAccount string
+	journal       fenceSnapshotReader
+	physical      func(context.Context, Key, Object) (ObjectState, error)
+}
+
+// NewInstallationOpenFenceReader takes the tenant object's UID from the
+// existing WAL-confirmed journal. Only the installation and cluster are
+// configured at startup. The native Deployment name is its Environment ID.
+func NewInstallationOpenFenceReader(installation, target, controller, cluster, systemAccount string,
+	journal fenceSnapshotReader, physical func(context.Context, Key, Object) (ObjectState, error),
+) (*OpenFenceReader, error) {
+	if !jwsv1.ValidID(installation) || !jwsv1.ValidID(target) || !jwsv1.ValidID(controller) ||
+		!jwsv1.ValidID(cluster) || !accountPattern.MatchString(systemAccount) || journal == nil || physical == nil {
+		return nil, ErrInvalid
+	}
+	return &OpenFenceReader{
+		key: Key{InstallationID: installation, OwnerID: target, TargetID: target}, cluster: cluster,
+		controller: controller, systemAccount: systemAccount, journal: journal, physical: physical,
+	}, nil
+}
+
+func (r *OpenFenceReader) Key() Key { return r.key }
+
+func (r *OpenFenceReader) AllowsAddress(address store.Address) bool {
+	return accountPattern.MatchString(address.AccountID) && address.AccountID != r.systemAccount &&
+		jwsv1.ValidID(address.ProjectID) && jwsv1.ValidApplicationID(address.ApplicationID) &&
+		jwsv1.ValidEnvironmentID(address.EnvironmentID)
+}
+
+// Observe validates facts only. The ACL reconciler independently verifies the
+// live assignment and Kaname decision before it can apply any permissions.
+func (r *OpenFenceReader) Observe(ctx context.Context, address store.Address, pair Pair) (Observation, error) {
+	if r == nil || ctx == nil || ctx.Err() != nil {
+		return Observation{}, ErrUnavailable
+	}
+	if !r.AllowsAddress(address) {
+		return Observation{}, ErrDenied
+	}
+	key := r.key
+	key.Address = address
+	var object Object
+	var identity WorkloadIdentity
+	read := func(ctx context.Context, command string) (Snapshot, error) {
+		result, err := r.journal.Read(ctx, key, command)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		if object.UID == "" && result.Fence != nil {
+			live := result.Fence.Object
+			if !validObject(live) || live.ClusterID != r.cluster || live.Namespace != address.AccountID ||
+				live.Name != address.EnvironmentID || result.Fence.ControllerIdentity != r.controller {
+				return Snapshot{}, ErrDenied
+			}
+			object = live
+		}
+		return validateReadSnapshot(result, key, object, nil, command)
+	}
+	physical := func(ctx context.Context) (ObjectState, error) {
+		result, err := r.physical(ctx, key, object)
+		identity = WorkloadIdentity{
+			ClusterID: object.ClusterID, NamespaceUID: object.NamespaceUID,
+			DeploymentUID: object.UID, ServiceAccountUID: result.ServiceAccountUID,
+		}
+		if err != nil || !validObjectState(result, object) || !identity.Valid() {
+			return ObjectState{}, ErrUnavailable
+		}
+		return result, nil
+	}
+	observation, err := observeFence(ctx, pair, read, physical, func(fence Fence) error {
+		if fence.State != Open || fence.ControllerIdentity != r.controller || ctx.Err() != nil {
+			return ErrUnavailable
+		}
+		return nil
+	})
+	if err != nil {
+		return Observation{}, err
+	}
+	observation.WorkloadIdentity = identity
+	return observation, nil
+}
+
+func observeFence(ctx context.Context, pair Pair, read func(context.Context, string) (Snapshot, error),
+	observeObject func(context.Context) (ObjectState, error), authorize func(Fence) error,
+) (Observation, error) {
 	if !pair.valid() {
 		return Observation{}, ErrInvalid
 	}
@@ -191,7 +292,7 @@ func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) er
 	if mark != nil {
 		mark(ObservationOpeningWAL)
 	}
-	first, err := o.read(ctx, "")
+	first, err := read(ctx, "")
 	if err != nil {
 		return Observation{}, err
 	}
@@ -203,7 +304,7 @@ func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) er
 	if mark != nil {
 		mark(ObservationKubernetes)
 	}
-	physical, err := o.observeObject(ctx)
+	physical, err := observeObject(ctx)
 	if err != nil || physical.Gate != fence.Gate || physical.Command != fence.LastCommand {
 		return Observation{}, ErrUnavailable
 	}
@@ -213,8 +314,8 @@ func (o *Owner) observe(ctx context.Context, pair Pair, authorize func(Fence) er
 	if mark != nil {
 		mark(ObservationClosingWAL)
 	}
-	last, err := o.read(ctx, "")
-	if err != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence || last.ReadAt.Before(first.ReadAt) {
+	last, err := read(ctx, "")
+	if err != nil || ctx.Err() != nil || last.Fence == nil || last.Fence.Sequence != fence.Sequence || last.ReadAt.Before(first.ReadAt) {
 		return Observation{}, ErrUnavailable
 	}
 	digest := "sha256:" + hashIdentity(fence)
@@ -259,12 +360,16 @@ func (o *Owner) read(ctx context.Context, id string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	return validateReadSnapshot(result, o.key, o.object, o.routeScope(), id)
+}
+
+func validateReadSnapshot(result Snapshot, key Key, object Object, route *routeledger.Scope, id string) (Snapshot, error) {
 	if result.ReadAt.IsZero() ||
-		(result.Fence != nil && (result.Fence.Key != o.key || result.Fence.Object != o.object || result.Fence.Sequence <= 0)) ||
+		(result.Fence != nil && (result.Fence.Key != key || result.Fence.Object != object || result.Fence.Sequence <= 0)) ||
 		(result.Command != nil && (result.Command.ID != id || id == "" || result.Fence == nil)) {
 		return Snapshot{}, ErrUnavailable
 	}
-	if result.Fence != nil && !sameRouteScope(result.Fence.RouteScope, o.routeScope()) {
+	if result.Fence != nil && !sameRouteScope(result.Fence.RouteScope, route) {
 		return Snapshot{}, ErrDenied
 	}
 	return result, nil
@@ -304,7 +409,11 @@ func (o *Owner) observeObject(ctx context.Context) (ObjectState, error) {
 }
 
 func (o *Owner) validObjectState(state ObjectState) bool {
-	return state.Object == o.object && state.ResourceVersion != "" && len(state.ResourceVersion) <= 128 &&
+	return validObjectState(state, o.object)
+}
+
+func validObjectState(state ObjectState, object Object) bool {
+	return state.Object == object && state.ResourceVersion != "" && len(state.ResourceVersion) <= 128 &&
 		identityPattern.MatchString(state.Gate) && identityPattern.MatchString(state.Command)
 }
 

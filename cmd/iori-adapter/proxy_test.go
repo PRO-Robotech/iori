@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -143,7 +144,7 @@ func TestProxyRollsBackFailedBind(t *testing.T) {
 
 func TestProxyRejectsNonServingModesBeforeOpeningAnyProvider(t *testing.T) {
 	dir := proxyFixtureDir(t)
-	for _, mode := range []string{"workload-delivery", "portal-enroll", "openbao-binding-enrollment", "proxy"} {
+	for _, mode := range []string{"portal-enroll", "controller-enroll", "openbao-binding-lease", "openbao-binding-enrollment", "proxy"} {
 		path := proxyFixtureConfig(t, dir, apiconfig.ProxyListener{
 			Name: "registry", Mode: "registry", ConfigFile: filepath.Join(dir, "registry-unavailable"),
 		}, apiconfig.ProxyListener{
@@ -153,6 +154,51 @@ func TestProxyRejectsNonServingModesBeforeOpeningAnyProvider(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), `proxy listener "unexpected" requires a supported mode`) {
 			t.Fatalf("proxy opened a provider before rejecting %q: %v", mode, err)
 		}
+	}
+}
+
+func TestProxyWorkloadDeliveryUsesNativeOwner(t *testing.T) {
+	dir := proxyFixtureDir(t)
+	owner := proxyJSONFile(t, dir, "delivery.json", map[string]int{"version": 1})
+	path := proxyFixtureConfig(t, dir, apiconfig.ProxyListener{
+		Name: "delivery", Mode: workloadDeliveryMode, ConfigFile: owner,
+	})
+	want := `open proxy listener "delivery": workload delivery owner requires version 1, exact installation and profile pins`
+	if runtime.GOOS != "linux" {
+		want = `open proxy listener "delivery": the protected workload delivery requires Linux`
+	}
+	if err := runProxy(t.Context(), path); err == nil || !strings.Contains(err.Error(), want) {
+		t.Fatalf("proxy did not use the protected workload delivery owner: %v", err)
+	}
+}
+
+func TestProxyWorkloadDeliveryTLSIsModeSpecific(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		version    uint16
+		auth       tls.ClientAuthType
+		clientCA   bool
+		want       bool
+	}{
+		{"Pod TLS", workloadDeliveryMode, tls.VersionTLS13, tls.NoClientCert, false, true},
+		{"obsolete Pod TLS", workloadDeliveryMode, tls.VersionTLS12, tls.NoClientCert, false, false},
+		{"Pod TLS with optional client credentials", workloadDeliveryMode, tls.VersionTLS13, tls.VerifyClientCertIfGiven, true, false},
+		{"Pod TLS with client trust roots", workloadDeliveryMode, tls.VersionTLS13, tls.NoClientCert, true, false},
+		{"registry still requires mTLS", "registry", tls.VersionTLS13, tls.NoClientCert, false, false},
+		{"registry mTLS", "registry", tls.VersionTLS12, tls.RequireAndVerifyClientCert, true, true},
+		{"readback still requires mTLS", "kubernetes", tls.VersionTLS13, tls.VerifyClientCertIfGiven, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := &tls.Config{MinVersion: tc.version, ClientAuth: tc.auth, Certificates: []tls.Certificate{{}}}
+			if tc.clientCA {
+				config.ClientCAs = x509.NewCertPool()
+			}
+			server := &http.Server{Handler: http.NotFoundHandler(), TLSConfig: config}
+			profile := apiconfig.ProxyListener{Name: "fixture", Mode: tc.mode}
+			if err := validateProxyListener(profile, server); (err == nil) != tc.want {
+				t.Fatalf("TLS policy accepted = %t, want %t: %v", err == nil, tc.want, err)
+			}
+		})
 	}
 }
 

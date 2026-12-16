@@ -30,12 +30,13 @@ var (
 // process lock. All instances of that enrollment must use the same durable
 // directory. The journal has no volatile fallback.
 type Journal struct {
-	directory     string
-	lock          *os.File
-	workloads     sync.Mutex
-	initialSlots  sync.Mutex
-	routed        sync.Mutex
-	statusReports sync.Mutex
+	directory          string
+	lock               *os.File
+	workloads          sync.Mutex
+	initialSlots       sync.Mutex
+	routed             sync.Mutex
+	statusReports      sync.Mutex
+	workloadIdentities chan struct{}
 }
 
 func OpenJournal(directory string) (*Journal, error) {
@@ -46,10 +47,22 @@ func OpenJournal(directory string) (*Journal, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Journal{directory: directory, lock: lock}, nil
+	return &Journal{directory: directory, lock: lock, workloadIdentities: make(chan struct{}, 1)}, nil
 }
 
-func (j *Journal) Close() error { return j.lock.Close() }
+func (j *Journal) Close() error {
+	if j == nil || j.workloadIdentities == nil {
+		return os.ErrInvalid
+	}
+	j.workloadIdentities <- struct{}{}
+	defer j.unlockWorkloadIdentity()
+	if j.lock == nil {
+		return os.ErrClosed
+	}
+	err := j.lock.Close()
+	j.lock = nil
+	return err
+}
 
 func (j *Journal) syncDirectory() error {
 	dir, err := trustedfile.OpenDirectory(j.directory)

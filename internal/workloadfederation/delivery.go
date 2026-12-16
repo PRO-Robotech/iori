@@ -54,8 +54,8 @@ type ObservationInstallation struct {
 }
 
 type workloadRouteObserver struct {
-	endpoint    vaultkv.Endpoint
-	observation DeliveryObservation
+	endpoint vaultkv.Endpoint
+	observe  ObserveDelivery
 }
 
 // NewWorkloadRouteObserver binds an effect guard to its exact KV mount while
@@ -64,11 +64,23 @@ func NewWorkloadRouteObserver(endpoint vaultkv.Endpoint, observation DeliveryObs
 	if !installedApprovalReaders(observation) || !matchesGuardEndpoint(endpoint, observation.Installation().Vault) {
 		return nil, ErrApprovalUnavailable
 	}
-	return &workloadRouteObserver{endpoint: endpoint, observation: observation}, nil
+	return &workloadRouteObserver{endpoint: endpoint, observe: observation.ObserveDelivery}, nil
+}
+
+// NewNativeWorkloadRouteObserver also requires a fresh Kaname enrollment for
+// the installation's exact audience before allowing the protected read.
+func NewNativeWorkloadRouteObserver(endpoint vaultkv.Endpoint, observation *ApprovalObserver, audience string) (vaultpath.WorkloadProjectionReader, error) {
+	if observation == nil || !workloaddelivery.ValidSubjectTokenAudience(audience) ||
+		!matchesGuardEndpoint(endpoint, observation.Installation().Vault) {
+		return nil, ErrApprovalUnavailable
+	}
+	return &workloadRouteObserver{endpoint: endpoint, observe: func(ctx context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
+		return observation.observeDelivery(ctx, query, audience)
+	}}, nil
 }
 
 func (o *workloadRouteObserver) ConfirmWorkloadRead(ctx context.Context, req workloadgrant.Request, proofDigest string) (bool, error) {
-	return confirmWorkloadRead(ctx, req, proofDigest, o.endpoint, o.observation.ObserveDelivery)
+	return confirmWorkloadRead(ctx, req, proofDigest, o.endpoint, o.observe)
 }
 
 func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []ProtectedReadRoute,
@@ -104,6 +116,11 @@ func NewDeliveryOwner(broker *Broker, observer DeliveryObservation, routes []Pro
 // reads afresh.
 func (o *DeliveryOwner) Prepare(ctx context.Context, request workloaddelivery.PrepareRequest,
 ) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+	return o.prepare(ctx, request, nil)
+}
+
+func (o *DeliveryOwner) prepare(ctx context.Context, request workloaddelivery.PrepareRequest, reviews *podAssertionReviews,
+) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
 	if o == nil || o.broker == nil {
 		return nil, nil, ErrApprovalUnavailable
 	}
@@ -118,7 +135,7 @@ func (o *DeliveryOwner) Prepare(ctx context.Context, request workloaddelivery.Pr
 	}
 	var prepared []workloaddelivery.Value
 	var acknowledgement *workloaddelivery.JobPrepareAcknowledgement
-	err := o.broker.withApproval(ctx, request.Pod, request.ProfileAssertion, request.FederationAssertion,
+	err := o.broker.withApproval(ctx, request.Pod, request.ProfileAssertion, request.FederationAssertion, reviews,
 		func(ctx context.Context, current DeliveryApproval, credential Credential) error {
 			if !current.Approval.MatchesJob(o.jobTargetID) ||
 				(job && current.Approval.FenceTargetID != o.jobTargetID) ||

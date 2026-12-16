@@ -10,7 +10,9 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/PRO-Robotech/corelib/acrlevel"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
@@ -23,6 +25,7 @@ import (
 type CLILoginConfig struct {
 	Primary           CLILoginProfile   `json:"primary"`
 	Vault             *CLILoginProfile  `json:"vault,omitempty"`
+	Registration      *CLILoginProfile  `json:"registration,omitempty"`
 	RevisionAPICAFile string            `json:"revisionApiCaFile,omitempty"`
 	Postgres          *CLILoginPostgres `json:"postgres,omitempty"`
 }
@@ -67,6 +70,14 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 		}
 		defer clear(vaultClient.secret)
 	}
+	var registrationClient portalOAuthClient
+	if c.Registration != nil {
+		registrationClient, err = c.loadRegistrationClient(primaryClient, vaultClient)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer clear(registrationClient.secret)
+	}
 	var revisionRoots *x509.CertPool
 	if c.RevisionAPICAFile != "" {
 		revisionRoots, err = LoadRoots(c.RevisionAPICAFile)
@@ -80,10 +91,15 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 	}
 	var vault *cliportal.Handler
 	var closeVault func() error
+	var registration *cliportal.Handler
+	var closeRegistration func() error
 	closeLogin := func() error {
 		err := closePrimary()
 		if closeVault != nil {
 			err = errors.Join(err, closeVault())
+		}
+		if closeRegistration != nil {
+			err = errors.Join(err, closeRegistration())
 		}
 		return err
 	}
@@ -98,11 +114,44 @@ func (c CLILoginConfig) openWithSessions(runtime apiruntime.Config, create cliSe
 			return nil, nil, fmt.Errorf("open Vault CLI login: %w", err)
 		}
 	}
-	login, err := cliportal.NewPublicLogin(primary, vault)
+	if c.Registration != nil {
+		registration, closeRegistration, err = c.Registration.open(c.Primary.Origin, registrationClient, false, nil, create)
+		if err != nil {
+			return nil, nil, fmt.Errorf("open Kaname registration CLI login: %w", err)
+		}
+	}
+	login, err := cliportal.NewPublicLogin(primary, vault, registration)
 	if err != nil {
 		return nil, nil, err
 	}
 	return login, closeLogin, nil
+}
+
+func (c CLILoginConfig) loadRegistrationClient(primary, vault portalOAuthClient) (portalOAuthClient, error) {
+	profile := c.Registration.Kaname
+	issuer := c.Primary.Kaname.Issuer
+	if !exactHTTPSOrigin(c.Registration.Origin) || c.Registration.Origin == c.Primary.Origin ||
+		profile.Issuer != issuer || profile.Origin != issuer || profile.Audience != issuer ||
+		profile.Audience == c.Primary.Kaname.Audience ||
+		(c.Vault != nil && (c.Registration.Origin == c.Vault.Origin || profile.Audience == c.Vault.Kaname.Audience)) ||
+		!slices.Contains(c.Registration.AllowedACRs, "2") {
+		return portalOAuthClient{}, errors.New("registration CLI login requires a separate HTTPS origin, the native Kaname audience and ACR 2")
+	}
+	for _, level := range c.Registration.AllowedACRs {
+		if !acrlevel.Satisfies(level, "2") {
+			return portalOAuthClient{}, errors.New("registration CLI login requires ACR 2 or higher")
+		}
+	}
+	client, err := profile.loadOAuthClient()
+	if err != nil {
+		return portalOAuthClient{}, fmt.Errorf("load Kaname registration CLI client: %w", err)
+	}
+	if client.id == "" || client.id == primary.id || client.id == vault.id ||
+		bytes.Equal(client.secret, primary.secret) || bytes.Equal(client.secret, vault.secret) {
+		clear(client.secret)
+		return portalOAuthClient{}, errors.New("registration CLI login requires a dedicated confidential OAuth client")
+	}
+	return client, nil
 }
 
 func (c CLILoginConfig) loadVaultClient(runtime apiruntime.Config, primary portalOAuthClient) (portalOAuthClient, error) {

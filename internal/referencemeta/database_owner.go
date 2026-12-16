@@ -395,7 +395,7 @@ func (h *databaseOwnerHandler) workloadReplyItems(selectors []DatabaseWorkloadSe
 		return nil, false
 	}
 	for i, binding := range bindings {
-		if binding.Selector != selectors[i] || !validDatabaseWorkloadBinding(binding, h.config.Vault, h.config.Mounts) {
+		if binding.Selector != selectors[i] || !binding.ValidFor(h.config.Vault, h.config.Mounts) {
 			return nil, false
 		}
 		items[i] = databaseWorkloadItem{Selector: binding.Selector, Result: confirmed, Binding: &databaseWorkloadBinding{

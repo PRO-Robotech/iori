@@ -39,7 +39,14 @@ type ProjectionAuthorityHandlerConfig struct {
 	PublishedEnrollments   []PublishedProjectionEnrollment
 	ProjectEnrollments     []ProjectProjectionEnrollment
 	WorkloadEnrollments    []RuntimeBindingEnrollment
+	WorkloadTargets        WorkloadTargetReader
 	WorkloadVaultNamespace string
+
+	// When enabled, every workload on this listener must match the current
+	// selection in the Store and the installation's federation key audience.
+	NativeWorkloadAudience    string
+	NativeWorkloadEnrollments WorkloadEnrollmentReader
+	NativeWorkloads           *NativeWorkloadRoutes
 }
 
 type projectionAuthorityHandler struct {
@@ -52,7 +59,12 @@ type projectionAuthorityHandler struct {
 	projectEnrollments     projectProjectionAccess
 	projectReconcilers     map[string]struct{}
 	workloads              runtimeBindingAccess
+	workloadTargets        WorkloadTargetReader
 	workloadVaultNamespace string
+
+	nativeWorkloadAudience    string
+	nativeWorkloadEnrollments WorkloadEnrollmentReader
+	nativeWorkloads           *NativeWorkloadRoutes
 }
 
 type projectionAuthorityRequest struct {
@@ -73,8 +85,12 @@ type projectionAuthorityReply struct {
 // An explicit empty Projects list starts the listener with no authorized scope.
 func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg ProjectionAuthorityHandlerConfig) (http.Handler, error) {
 	invalid := errors.New("invalid Vault projection authority listener configuration")
+	nativeEnrollment := cfg.NativeWorkloadAudience != ""
 	if authority == nil || !validScopeProfile(authority.profile) || cfg.Timeout <= 0 || cfg.Timeout > maxWindow ||
-		len(cfg.CallerURIs) == 0 || cfg.Projects == nil {
+		len(cfg.CallerURIs) == 0 || cfg.Projects == nil ||
+		nativeEnrollment != (cfg.NativeWorkloadEnrollments != nil) ||
+		(nativeEnrollment && (!validNativeWorkloadAudience(cfg.NativeWorkloadAudience) || !protectedDependencies(cfg.NativeWorkloadEnrollments))) ||
+		(cfg.WorkloadTargets != nil && !protectedDependencies(cfg.WorkloadTargets)) {
 		return nil, invalid
 	}
 	peers := make(map[string]struct{}, len(cfg.CallerURIs))
@@ -126,7 +142,7 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 	if !ok {
 		return nil, invalid
 	}
-	workloads, ok := configuredRuntimeBindings(peers, projects, cfg.WorkloadEnrollments)
+	workloads, ok := configuredRuntimeBindings(peers, projects, cfg.WorkloadEnrollments, nativeEnrollment)
 	if !ok {
 		return nil, invalid
 	}
@@ -135,10 +151,35 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 			return nil, invalid
 		}
 	}
+	var nativeWorkloads *NativeWorkloadRoutes
+	if cfg.NativeWorkloads != nil {
+		routes := *cfg.NativeWorkloads
+		_, allowed := peers[routes.CallerURI]
+		_, reconciles := reconcilers[routes.CallerURI]
+		if !nativeEnrollment || !allowed || reconciles || workloads[routes.CallerURI] != nil ||
+			!jwsv1.ValidID(routes.TargetID) || routes.List == nil || routes.Read == nil {
+			return nil, invalid
+		}
+		if proof := routes.ProofCallerURI; proof != "" {
+			_, allowed := peers[proof]
+			_, reconciles := reconcilers[proof]
+			if !allowed || proof == routes.CallerURI || reconciles || workloads[proof] != nil {
+				return nil, invalid
+			}
+		}
+		if runtime := routes.RuntimeCallerURI; runtime != "" {
+			if _, reserved := peers[runtime]; reserved || !ownerhttp.ValidPeerURI(runtime) {
+				return nil, invalid
+			}
+			peers[runtime] = struct{}{}
+		}
+		nativeWorkloads = &routes
+	}
 	return &projectionAuthorityHandler{
 		authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout, discovery: discovery,
 		published: published, projectEnrollments: projectEnrollments, projectReconcilers: projectReconcilers,
-		workloads: workloads, workloadVaultNamespace: cfg.WorkloadVaultNamespace,
+		workloads: workloads, nativeWorkloadAudience: cfg.NativeWorkloadAudience, nativeWorkloadEnrollments: cfg.NativeWorkloadEnrollments,
+		workloadTargets: cfg.WorkloadTargets, workloadVaultNamespace: cfg.WorkloadVaultNamespace, nativeWorkloads: nativeWorkloads,
 	}, nil
 }
 
@@ -155,13 +196,32 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		http.NotFound(w, r)
 		return
 	}
-	if h.workloads[peer] != nil && path != RuntimeBindingPath {
+	native := h.isNativeWorkloadPeer(peer)
+	targetReader := h.isWorkloadTargetReader(peer)
+	if targetReader && path != WorkloadTargetPath {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
+	if native && path != NativeWorkloadCatalogPath && path != NativeWorkloadHistoryPath && path != RuntimeBindingPath && path != WorkloadTargetPath {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
+	if h.workloads[peer] != nil && path != RuntimeBindingPath && path != WorkloadTargetPath {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
 	dynamic := h.projectEnrollments[peer] != nil
 	switch path {
 	case ProjectionAuthorityPath:
+	case NativeWorkloadCatalogPath, NativeWorkloadHistoryPath:
+		if h.nativeWorkloads == nil || (path == NativeWorkloadHistoryPath && h.nativeWorkloads.History == nil) {
+			http.NotFound(w, r)
+			return
+		}
+		if !native {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
 	case PendingProjectionPath:
 		if len(h.discovery.peers) == 0 && h.projectReconcilers == nil {
 			http.NotFound(w, r)
@@ -172,11 +232,20 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			return
 		}
 	case RuntimeBindingPath:
-		if len(h.workloads) == 0 {
+		if len(h.workloads) == 0 && h.nativeWorkloads == nil {
 			http.NotFound(w, r)
 			return
 		}
-		if h.workloads[peer] == nil {
+		if !native && h.workloads[peer] == nil {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+	case WorkloadTargetPath:
+		if !native && !targetReader && h.workloadTargets == nil {
+			http.NotFound(w, r)
+			return
+		}
+		if !native && !targetReader && h.workloads[peer] == nil {
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}
@@ -231,10 +300,16 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		return
 	}
 	switch path {
+	case NativeWorkloadCatalogPath:
+		h.serveNativeWorkloadCatalog(ctx, w, r.TLS, raw)
+	case NativeWorkloadHistoryPath:
+		h.serveNativeWorkloadHistory(ctx, w, r.TLS, raw)
 	case PendingProjectionPath:
 		h.servePendingCandidates(ctx, w, r.TLS, peer, raw)
 	case RuntimeBindingPath:
 		h.serveRuntimeBindings(ctx, w, r.TLS, peer, raw)
+	case WorkloadTargetPath:
+		h.serveWorkloadTarget(ctx, w, r.TLS, peer, raw)
 	case PublishedProjectionPath:
 		h.servePublishedVersions(ctx, w, r.TLS, peer, raw)
 	case ProjectProjectionPath:
@@ -338,10 +413,16 @@ func newProjectionAuthorityTransport(cfg ownerhttp.Config, path string, response
 }
 
 func projectionAuthorityRequestLimit(path string) int {
-	if path == RuntimeBindingPath {
+	switch path {
+	case NativeWorkloadCatalogPath, NativeWorkloadHistoryPath:
+		return maxNativeWorkloadCatalogRequest
+	case RuntimeBindingPath:
 		return maxRuntimeBindingRequest
+	case WorkloadTargetPath:
+		return maxWorkloadTargetRequest
+	default:
+		return maxRoleOwnerRequest
 	}
-	return maxRoleOwnerRequest
 }
 
 // ReadCandidate returns nil without error only for an explicit negative

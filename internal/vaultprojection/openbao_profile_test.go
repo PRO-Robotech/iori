@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -51,6 +52,64 @@ func TestOpenBaoReadsInstalledRoleAndExactAlias(t *testing.T) {
 			want := []string{"ancestor-policy", "direct-policy", name}
 			if err != nil || !found || got.EntityID != metadataFixtureEntityID || !slices.Equal(got.EffectivePolicies, want) {
 				t.Fatalf("subject = %+v, %v, %v, want %v", got, found, err, want)
+			}
+		})
+	}
+}
+
+func TestOpenBaoReadsTheDedicatedWorkloadRole(t *testing.T) {
+	const (
+		mount    = "/v1/sys/mounts/auth/iori-workload"
+		config   = "/v1/auth/iori-workload/config"
+		role     = "/v1/auth/iori-workload/role/kaname"
+		audience = "urn:vault:dedicated-workload"
+	)
+	for _, tc := range []struct {
+		name, path, field string
+		value             any
+	}{
+		{name: "exact workload role"},
+		{"replaced mount", mount, "accessor", "auth_jwt_replaced"},
+		{"other issuer", config, "bound_issuer", "https://foreign.example"},
+		{"browser audience", role, "bound_audiences", []string{"urn:vault:human"}},
+		{"browser principal", role, "bound_claims", map[string]string{"kaname_principal_type": "user"}},
+		{"shared principal key", role, "token_policies", []string{"iori-workload-v1-{{.sub}}"}},
+		{"static token policy", role, "token_policies_template_claims", false},
+		{"default policy", role, "token_no_default_policy", false},
+		{"nonliteral bound claim", role, "bound_claims_type", "glob"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, _ := openBaoMetadataFixture(t, "", "user:alice", func(replies map[string]map[string]any) {
+				replies[mount] = maps.Clone(replies[openBaoFixtureMount])
+				replies[mount]["accessor"] = "auth_jwt_workload"
+				replies[config] = maps.Clone(replies[openBaoFixtureConfig])
+				replies[role] = maps.Clone(replies[openBaoFixtureRole])
+				replies[role]["bound_audiences"] = []string{audience}
+				replies[role]["user_claim"] = "kaname_sa_key_id"
+				replies[role]["bound_claims"] = map[string]string{"kaname_principal_type": "service_account"}
+				replies[role]["bound_claims_type"] = "string"
+				replies[role]["token_policies_template_claims"] = true
+				replies[role]["token_policies"] = []string{"iori-workload-v1-{{.kaname_sa_key_id}}"}
+				if tc.path != "" {
+					replies[tc.path][tc.field] = tc.value
+				}
+			})
+			profile := *cfg.OpenBao
+			profile.AuthMount, profile.Role, profile.MountAccessor = "iori-workload", "kaname", "auth_jwt_workload"
+			profile.Audiences = []string{audience}
+			cfg.OpenBaoWorkload = &profile
+			cfg.WorkloadClients = map[string]string{"service_account:sva0123456789abcdefg": "soc0123456789abcdefg"}
+			client, err := NewVaultMetadataClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Close)
+			if err := client.VerifyWorkloadProfile(t.Context()); (tc.path == "" && err != nil) ||
+				(tc.path != "" && !errors.Is(err, errVaultMetadataDrift)) {
+				t.Fatalf("invalid native workload read-back result: %v", err)
+			}
+			if err := client.DeletePolicy(t.Context(), "iori-workload-v1-soc0123456789abcdefg"); !errors.Is(err, errVaultMetadataScope) {
+				t.Fatalf("workload policy deletion escaped the write boundary: %v", err)
 			}
 		})
 	}
@@ -183,7 +242,8 @@ func openBaoMetadataFixture(t *testing.T, namespace, subject string, change func
 	var replies map[string]map[string]any
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		wantToken := metadataToken
-		if r.URL.Path == openBaoFixtureMount || r.URL.Path == openBaoFixtureConfig || r.URL.Path == openBaoFixtureRole {
+		if r.URL.Path == openBaoFixtureMount || r.URL.Path == openBaoFixtureConfig || r.URL.Path == openBaoFixtureRole ||
+			r.URL.Path == "/v1/sys/mounts/auth/iori-workload" || strings.HasPrefix(r.URL.Path, "/v1/auth/iori-workload/") {
 			wantToken = profileToken
 		}
 		data, ok := replies[r.URL.Path]

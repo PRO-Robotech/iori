@@ -28,6 +28,27 @@ func TestProfileIdentityChecksLiveExactPair(t *testing.T) {
 	}
 }
 
+func TestProfileIdentityChecksExactParentBeforeChildExists(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		uid  UID
+		body string
+		want error
+	}{
+		{name: "live parent", uid: "namespace-a", body: profileNamespace},
+		{name: "different lifetime", uid: "namespace-b", body: profileNamespace, want: ErrProfileIdentityMismatch},
+		{name: "terminating", uid: "namespace-a", body: strings.Replace(profileNamespace, "Active", "Terminating", 1), want: ErrProfileIdentityMismatch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reader, requests, _ := profileIdentityFixture(t, []provenanceResponse{{path: provenanceNamespacePath, body: test.body}})
+			err := reader.CheckNamespace(t.Context(), "cluster-a", "account-a", test.uid)
+			if !errors.Is(err, test.want) || requests.Load() != 1 {
+				t.Fatalf("namespace check error = %v, want %v, requests = %d", err, test.want, requests.Load())
+			}
+		})
+	}
+}
+
 func TestProfileIdentitySeparatesMismatchFromUnavailability(t *testing.T) {
 	for _, test := range []struct {
 		name   string

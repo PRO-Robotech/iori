@@ -71,6 +71,12 @@ COMPONENTS = {
     41: V32_COMPONENTS | {"iori-admin"},
     42: V32_COMPONENTS | {"iori-admin"},
     43: V32_COMPONENTS | {"iori-admin"},
+    44: V32_COMPONENTS | {"iori-admin"},
+    45: V32_COMPONENTS | {"iori-admin"},
+    46: V32_COMPONENTS | {"iori-admin"},
+    47: V32_COMPONENTS | {"iori-admin"},
+    48: V32_COMPONENTS | {"iori-admin"},
+    49: V32_COMPONENTS | {"iori-admin"},
 }
 POLICY_FIELDS = {
     "version", "sourceUri", "builderId", "buildType", "externalParameters",

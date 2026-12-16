@@ -41,6 +41,7 @@ type pod struct {
 		Name        string              `json:"name,omitempty"`
 		Namespace   string              `json:"namespace"`
 		UID         string              `json:"uid"`
+		Labels      map[string]string   `json:"labels,omitempty"`
 		Annotations map[string]string   `json:"annotations"`
 		Owners      []podOwnerReference `json:"ownerReferences,omitempty"`
 	} `json:"metadata"`

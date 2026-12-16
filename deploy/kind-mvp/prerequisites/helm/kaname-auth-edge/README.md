@@ -1,12 +1,12 @@
 # Браузерный вход Kaname через Envoy
 
-Чарт размещает формы регистрации, подтверждения почты и входа на том же HTTPS origin, что и OAuth Kaname. Envoy Gateway обслуживает HTTPS, статические формы и точные маршруты. Учётную запись, сессию, проверку почты и OAuth-токены создаёт Kaname. Установочный профиль закрепляет Kaname `ee086fc06352939e1e9a13771b0b98f1c66ccd51` и Envoy Gateway v1.10.1 с включённым `Backend`. [Контракт Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/docs/content/api/auth-lane.mdx#L147-L171) · [Backend Envoy](https://gateway.envoyproxy.io/v1.10/tasks/traffic/backend/) · [Статические ответы Envoy](https://gateway.envoyproxy.io/v1.10/tasks/traffic/direct-response/)
+Чарт размещает формы регистрации, подтверждения почты и входа на том же HTTPS origin, что и OAuth Kaname. Общий `prt-envoy/public-gw` обслуживает HTTPS. Секция `kaname-auth` принимает точечный HTTPRoute из `prt-kaname` с браузерным входом и OAuth issuer. Учётную запись, сессию, проверку почты и OAuth-токены создаёт Kaname. Используйте ревизию Kaname из установочного профиля и Envoy Gateway v1.10.1 с включённым `Backend`. [Пины установки](../../README.md) · [Контракт Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/docs/content/api/auth-lane.mdx#L147-L171) · [Backend Envoy](https://gateway.envoyproxy.io/v1.10/tasks/traffic/backend/) · [Статические ответы Envoy](https://gateway.envoyproxy.io/v1.10/tasks/traffic/direct-response/)
 
 ## Профиль доверия
 
 Чарт создаёт эти три ресурса в `prt-kaname` из явно переданных файлов:
 
-- `publicTLSSecret` содержит серверную цепочку и ключ с SAN публичного `hostname`.
+- Секция `kaname-auth` общего Gateway использует TLS-сертификат с SAN публичного `hostname`. [Профиль общего Gateway](../public-gateway/README.md)
 - `kanameServerCAConfigMap` содержит ключ `ca.crt` с корнем обоих серверных endpoint Kaname. Envoy сверяет имена `kaname-internal.prt-kaname.svc.cluster.local` и `kaname.prt-kaname.svc.cluster.local`.
 - `loginClientTLSSecret` содержит клиентский ключ и лист `clientAuth` с URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway` для штатного trust domain Kaname. Выпустите его от отдельного корня только для полосы входа. Закрепите этот корень в публичных материалах Kaname и в перечне issuer модульной личности.
 
@@ -36,7 +36,7 @@ kaname:
 
 ## Установка на Kind
 
-Для одного Kind используйте текущий issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Внутри кластера это имя штатного Service Kaname для портала и OpenBao. На машине браузера только это имя через локальную DNS-настройку ведёт в туннель Envoy. Имя Envoy Service в namespace контроллера `prt-envoy` закрепляет `EnvoyProxy`; это имя релиза с суффиксом `-envoy`. Сохраните один HTTPS origin при подготовке OpenBao, установке Kaname и выпуске настроек портала. Для текущего штатного профиля Envoy Gateway специальный переключатель DirectResponse не требуется. [Подготовка OpenBao](../openbao-jwt-bootstrap/README.md) · [Профиль Kaname](../../kaname/README.md) · [Статические ответы Envoy v1.10](https://gateway.envoyproxy.io/v1.10/tasks/traffic/direct-response/)
+Для одного Kind используйте текущий issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Внутри кластера это имя штатного Service Kaname для портала и OpenBao. На машине браузера только это имя через локальную DNS-настройку ведёт в туннель Envoy. Входной Service — `public-gw-envoy` в `prt-envoy`. Сохраните один HTTPS origin при подготовке OpenBao, установке Kaname и выпуске настроек портала. Для текущего штатного профиля Envoy Gateway специальный переключатель DirectResponse не требуется. [Подготовка OpenBao](../openbao-jwt-bootstrap/README.md) · [Профиль Kaname](../../kaname/README.md) · [Статические ответы Envoy v1.10](https://gateway.envoyproxy.io/v1.10/tasks/traffic/direct-response/)
 
 1. Подготовьте сертификат входа с SAN `kaname.prt-kaname.svc.cluster.local`, отдельную CA входа и подписанный ею лист Envoy. Установите Envoy Gateway и прочие предпосылки. При установке `openbao-jwt-authority` передайте `kanameIssuer=https://kaname.prt-kaname.svc.cluster.local:9096`. OpenBao использует отдельные внутренние адреса discovery и JWKS; документ discovery формируется Kaname по заданному issuer.
 2. Установите Mailpit и Kaname штатными Helm-релизами. Добавьте YAML выше к значениям Kaname, передайте отдельный корень командой `--set-file "tls.client.caCertificate=$PKI/login-edge-ca.crt"` и сохраните существующие входы TLS, паролей и каталога. Проверьте публикацию Kaname и доступность discovery и JWKS по внутренним адресам.
@@ -47,10 +47,8 @@ helm install kaname-auth-edge ./deploy/kind-mvp/prerequisites/helm/kaname-auth-e
   --namespace prt-kaname --wait \
   --set enabled=true,port=9096 \
   --set-string hostname=kaname.prt-kaname.svc.cluster.local \
-  --set-string publicTLSSecret=kaname-edge-tls,kanameServerCAConfigMap=kaname-server-ca \
+  --set-string kanameServerCAConfigMap=kaname-server-ca \
   --set-string loginClientTLSSecret=kaname-login-edge-client \
-  --set-file "materials.publicTLS.certificate=$PKI/edge.crt" \
-  --set-file "materials.publicTLS.privateKey=$PKI/edge.key" \
   --set-file "materials.kanameServerCA=$PKI/kaname-ca.crt" \
   --set-file "materials.loginClientTLS.certificate=$PKI/login-edge.crt" \
   --set-file "materials.loginClientTLS.privateKey=$PKI/login-edge.key"
@@ -61,7 +59,7 @@ helm install kaname-auth-edge ./deploy/kind-mvp/prerequisites/helm/kaname-auth-e
 Для локального браузера сохраните исходный hostname и порт, направив это единственное имя через изолированную тестовую DNS-настройку на 127.0.0.1. Проверка HTTPS использует CA публичного листа Envoy. Локальный туннель к существующему Service служит только транспортом для проверки.
 
 ```sh
-kubectl -n prt-envoy port-forward --address=127.0.0.1 service/kaname-auth-edge-envoy 9096:9096
+kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 9096:9096
 ```
 
 ```sh
@@ -74,15 +72,15 @@ curl --fail --cacert "$PKI/edge-ca.crt" \
 
 ### Профиль с отдельным DNS-именем issuer
 
-При отдельном HTTPS origin задайте его в `kanameIssuer` при подготовке OpenBao, в `kaname.authn.tokenSigning.issuer` и в профилях портала/Iori. Укажите этот hostname и порт в чарте и выпустите TLS-лист с соответствующим SAN. Порталу и браузеру нужен маршрут к этому имени. В Kind можно выбрать DNS закреплённого Envoy Service `kaname-auth-edge-envoy.prt-envoy.svc.cluster.local` и локально направить только его в туннель. Подключения OpenBao к внутреннему discovery и JWKS продолжают использовать штатные Service Kaname. [Профиль OpenBao](../openbao-jwt-bootstrap/README.md)
+При отдельном HTTPS origin задайте его в `kanameIssuer` при подготовке OpenBao, в `kaname.authn.tokenSigning.issuer` и в профилях портала/Iori. Укажите этот hostname и порт в чарте и выпустите TLS-лист с соответствующим SAN. Порталу и браузеру нужен маршрут к этому имени. В Kind можно выбрать DNS закреплённого Envoy Service `public-gw-envoy.prt-envoy.svc.cluster.local` и локально направить только его в туннель. Подключения OpenBao к внутреннему discovery и JWKS продолжают использовать штатные Service Kaname. [Профиль OpenBao](../openbao-jwt-bootstrap/README.md)
 
-Допускайте создание маршрутов и изменение материалов в `prt-kaname` только доверенным операторам. Этот профиль принимает маршруты из одного namespace и использует отдельный Gateway с выключенным access log. Source для полосы входа заменяется физическим адресом TCP-пира Envoy. Применяйте это на прямом входе, сохраняющем адрес клиента. Любой внешний TCP relay или port-forward станет видимым источником для всех запросов через это соединение. Не переносите настройки доверия входящему XFF из другого Gateway. [Подстановка адреса Envoy](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/advanced/substitution_formatter#config-access-log-format-strings) · [Модификатор заголовков](https://gateway.envoyproxy.io/v1.10/tasks/traffic/http-request-headers/)
+Допускайте создание маршрутов и изменение материалов в `prt-kaname` только доверенным операторам. Общий Gateway допускает к секции `kaname-auth` маршруты только из `prt-kaname`. Source для полосы входа заменяется физическим адресом TCP-пира Envoy. Применяйте это на прямом входе, сохраняющем адрес клиента. Любой внешний TCP relay или port-forward станет видимым источником для всех запросов через это соединение. Не переносите настройки доверия входящему XFF из другого Gateway. [Подстановка адреса Envoy](https://www.envoyproxy.io/docs/envoy/v1.40.2/configuration/advanced/substitution_formatter#config-access-log-format-strings) · [Модификатор заголовков](https://gateway.envoyproxy.io/v1.10/tasks/traffic/http-request-headers/)
 
 ## Граница входа и проверка
 
 `/registration` и `/verification` работают с формами Kaname и кодом из тестового Mailpit. `/login?returnTo=…` продолжает только к `/iam/v1/authorize` того же origin. Для зарегистрированного фактора форма допускает обычный вход с TOTP. Самостоятельная настройка второго фактора и чтение браузерного `/iam/v1/auth/me` находятся за этой границей. Последний требует отдельного адаптера к приватным `InternalHumanSessionService.Resolve` и отзыву сессий Kaname. Для проверки личности после завершённого OAuth используйте штатный публичный REST Kaname с валидным Bearer нужной аудитории. [Контракт разрешения сессии](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/proto/kaname/cloud/iam/v1/human_session_service.proto#L13-L53)
 
-После установки проверьте принятые Gateway, HTTPRoute и Backend. С доверенным CA проверьте OAuth Discovery на том же origin, регистрацию с уникальным адресом `@kaname-helm.test`, доставку кода, подтверждение и OAuth-возврат за одним идентификатором клиента. Внесите в проверку отказ приватного URI, неверного HTTP-метода, внешнего `returnTo`, повторной авторизации после выхода и поддельного входящего XFF. Цепочка `iori auth login` требует отдельно установленного портала и его клиента Kaname.
+После установки проверьте принятые Gateway, HTTPRoute и Backend. С доверенным CA проверьте OAuth Discovery на том же origin, регистрацию с уникальным адресом `@kaname-helm.test`, доставку кода, подтверждение и OAuth-возврат за одним идентификатором клиента. Внесите в проверку отказ приватного URI, неверного HTTP-метода, внешнего `returnTo`, повторной авторизации после выхода и поддельного входящего XFF. Для `iori auth login` используйте публичный API Iori с установленным OAuth-профилем CLI. [Приёмка общего входа](../../README.md#приёмка-после-последнего-helm-install)
 
 ## Чтение своего Account и Project
 
@@ -108,7 +106,7 @@ membership:
 
 ## Выдача доступа в первый Project
 
-При самостоятельной регистрации Kaname создаёт личный Account, Project `default` и выдачу владельца. Профиль `projectGrants` включает чтение своего Account и Project, штатную церемонию повышения уровня и узкие маршруты создания и отзыва выдачи. [Создание личных ресурсов при регистрации](https://github.com/PRO-Robotech/kaname/blob/5f65479bad8190bcb8323d01e03879434aa99f6f/internal/apps/kaname/api/user/mirror_tx.go#L240-L302)
+При самостоятельной регистрации Kaname создаёт личный Account, Project `default` и выдачу владельца. Профиль `projectGrants` включает чтение своего Account и Project, штатную церемонию повышения уровня и узкие маршруты создания, чтения по известному ID и отзыва выдачи. [Создание личных ресурсов при регистрации](https://github.com/PRO-Robotech/kaname/blob/5f65479bad8190bcb8323d01e03879434aa99f6f/internal/apps/kaname/api/user/mirror_tx.go#L240-L302)
 
 ```yaml
 projectGrants:
@@ -120,3 +118,7 @@ projectGrants:
 После входа возьмите ID личного Account из `GET /iam/v1/me`, затем ID `default` из `GET /iam/v1/projects?accountId=<ID>`. Для выдачи читателю Iori передайте нативному `POST /iam/v1/accessBindings` точную [выдачу на Project](../../../../kaname/README.md#точная-выдача-читателю-на-project). Для отзыва вызовите `POST /iam/v1/accessBindings/{id}:revoke` с ID из результата выдачи. Отправляйте эти запросы с исходным пользовательским Bearer нужной аудитории, точным `Origin` этого HTTPS-адреса и `Content-Type: application/json`. Envoy ограничивает тело 8 КиБ, убирает Cookie и входящие заголовки идентичности, а ответ помечает `Cache-Control: no-store`. Штатный Kaname на `:9098` проверяет токен, требует у пользователя ACR 2 и применяет обычную авторизацию роли, субъекта и области. [Нативное создание и отзыв выдачи](https://github.com/PRO-Robotech/kaname/blob/5f65479bad8190bcb8323d01e03879434aa99f6f/proto/kaname/cloud/iam/v1/access_binding_service.proto)
 
 Читайте состояние выданного ID операции через `GET /operations/{id}` с тем же Bearer. Этот маршрут проверяет формат ID, а доступ к операции определяет Kaname. Для приёмки проверьте отказ ACR 1, токена чужой аудитории, пользователя без права на чужой Project, неверных `Origin` и `Content-Type` и тела больше 8 КиБ. После успешной выдачи и после её отзыва проверьте чтение регистрации от имени точного reader SA.
+
+`GET /iam/v1/accessBindings/{id}` с исходным Bearer и точным `Origin` читает одну известную выдачу. Сверьте Project, роль, субъектов, цели и статус, возвращённые Kaname. Для регистрации App и Env включите `childRegistrationEnabled` на этом же Gateway. Штатный клиент передаёт пользовательское удостоверение в точный `POST /iam/v1/childRegistrations:register`, а Канаме проверяет право владельца Project и возвращает версию регистрации.
+
+При включённом `childRegistrationEnabled` штатный клиент также может создать сервисный аккаунт через `POST /iam/v1/serviceAccounts`, прочитать его через `GET /iam/v1/serviceAccounts/{id}`, запросить выпуск federated-ключа через `POST /iam/v1/serviceAccounts/{id}/keys` и дождаться результата через `GET /operations/{id}`. Маршруты принимают точные методы и канонические ID `sva` и `iop`. Envoy передаёт исходный Bearer по проверенному TLS на `kaname:9098`. Канаме проверяет право пользователя на каждую операцию.

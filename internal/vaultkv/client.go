@@ -315,7 +315,7 @@ func (c *Client) execute(ctx context.Context, actor Access, target Target, purpo
 	if err != nil {
 		return nil, ErrUnavailable
 	}
-	actor.RegistrationSourceVersion = actor.RegistrationSourceVersion.UTC().Truncate(time.Second)
+	actor.RegistrationSourceVersion = actor.RegistrationSourceVersion.UTC()
 	request := GrantRequest{
 		Access: actor, Target: target, Path: relativePath, Endpoint: c.endpoint, AttemptID: attempt.String(),
 		StartedAt: started, Deadline: deadline,

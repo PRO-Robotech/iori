@@ -14,6 +14,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -23,18 +24,20 @@ import (
 )
 
 type vaultProjectionOwnerConfig struct {
-	Version        int                      `json:"version"`
-	InstallationID string                   `json:"installationId"`
-	Timeout        Duration                 `json:"timeout"`
-	Database       Database                 `json:"database"`
-	WAL            WALConfig                `json:"wal"`
-	Authority      ReadOwner                `json:"candidateAuthority"`
-	Runtime        *ReadOwner               `json:"runtimeBindingAuthority,omitempty"`
-	DatabaseOwner  *ReadOwner               `json:"databaseBindingAuthority,omitempty"`
-	Vault          projectionOwnerVault     `json:"vault"`
-	Proof          *projectionOwnerProof    `json:"proof,omitempty"`
-	CatalogFile    string                   `json:"catalogFile,omitempty"`
-	Workloads      []projectionWorkloadSlot `json:"workloads,omitempty"`
+	Version          int                        `json:"version"`
+	InstallationID   string                     `json:"installationId"`
+	Timeout          Duration                   `json:"timeout"`
+	Database         Database                   `json:"database"`
+	WAL              WALConfig                  `json:"wal"`
+	Authority        ReadOwner                  `json:"candidateAuthority"`
+	Runtime          *ReadOwner                 `json:"runtimeBindingAuthority,omitempty"`
+	DatabaseOwner    *ReadOwner                 `json:"databaseBindingAuthority,omitempty"`
+	Vault            projectionOwnerVault       `json:"vault"`
+	Proof            *projectionOwnerProof      `json:"proof,omitempty"`
+	CatalogFile      string                     `json:"catalogFile,omitempty"`
+	Workloads        []projectionWorkloadSlot   `json:"workloads,omitempty"`
+	NativeWorkloads  *projectionNativeWorkloads `json:"nativeWorkloads,omitempty"`
+	nativeKeyHistory *nativeWorkloadKeyHistory
 }
 
 type projectionOwnerVault struct {
@@ -53,16 +56,21 @@ type projectionOwnerVault struct {
 	OpenBaoReadbackSubjects []string                           `json:"openBaoReadbackSubjects,omitempty"`
 	SubjectEntityIDs        map[string]string                  `json:"subjectEntityIds"`
 	subjectAliasIDs         map[string]string
+	workloadOpenBao         *vaultprojection.OpenBaoJWTProfile
+	workloadClients         map[string]string
+	retiredWorkloadClients  map[string][]string
 }
 
 type projectionOwnerProof struct {
-	Listen             ControllerListener            `json:"listen"`
-	Audience           string                        `json:"audience"`
-	Callers            []string                      `json:"callers"`
-	SigningKey         VaultMetadataKey              `json:"signingKey"`
-	WorkloadCallers    []string                      `json:"workloadCallers,omitempty"`
-	ScopedObservation  *scopedVaultProjectionOwner   `json:"scopedObservation,omitempty"`
-	ProjectionMetadata *vaultProjectionMetadataOwner `json:"projectionMetadata,omitempty"`
+	Listen                  ControllerListener            `json:"listen"`
+	Audience                string                        `json:"audience"`
+	Callers                 []string                      `json:"callers"`
+	SigningKey              VaultMetadataKey              `json:"signingKey"`
+	WorkloadCallers         []string                      `json:"workloadCallers,omitempty"`
+	PlanPolicyCaller        string                        `json:"planPolicyCallerUri,omitempty"`
+	RuntimePlanPolicyCaller string                        `json:"runtimePlanPolicyCallerUri,omitempty"`
+	ScopedObservation       *scopedVaultProjectionOwner   `json:"scopedObservation,omitempty"`
+	ProjectionMetadata      *vaultProjectionMetadataOwner `json:"projectionMetadata,omitempty"`
 }
 
 // OpenVaultProjectionProofOwner opens only the read-only service and its
@@ -80,7 +88,7 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 		len(cfg.Workloads) != 1 || cfg.Workloads[0].Deployment == nil || cfg.Workloads[0].Job != nil) {
 		return nil, nil, errors.New("Vault projection metadata requires the stock listener and one exact Deployment workload slot")
 	}
-	if proof.ScopedObservation == nil && (len(proof.Callers)+len(proof.WorkloadCallers) == 0 ||
+	if proof.ScopedObservation == nil && (len(proof.Callers)+len(proof.WorkloadCallers) == 0 && proof.PlanPolicyCaller == "" ||
 		(len(proof.Callers) == 0 && (proof.Audience != "" || proof.SigningKey != (VaultMetadataKey{}) || cfg.Authority != (ReadOwner{}))) ||
 		(len(proof.WorkloadCallers) == 0 && len(cfg.Workloads) != 0) || (len(proof.WorkloadCallers) != 0 && len(cfg.Workloads) != 1)) {
 		return nil, nil, errors.New("Vault projection proof owner must pin its configured readers and exact workload slot")
@@ -137,7 +145,7 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 		}
 		return server, closeOwner, nil
 	}
-	handler, closeUpstreams, err := cfg.openProofHandlers(ctx, reader, &server.TLSConfig.Certificates[0])
+	handler, closeUpstreams, err := cfg.openProofHandlers(ctx, reader, journal, &server.TLSConfig.Certificates[0])
 	if err != nil {
 		closeOwner()
 		return nil, nil, err
@@ -147,10 +155,18 @@ func OpenVaultProjectionProofOwner(ctx context.Context, path string) (*http.Serv
 }
 
 func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reader *vaultprojection.Reader,
-	listener *tls.Certificate,
+	journal vaultprojection.AppliedJournal, listener *tls.Certificate,
 ) (http.Handler, func(), error) {
 	proof := c.Proof
 	reserved := append(slices.Clone(proof.Callers), proof.WorkloadCallers...)
+	var planCallers []string
+	if proof.PlanPolicyCaller != "" {
+		planCallers = append(planCallers, proof.PlanPolicyCaller)
+	}
+	if proof.RuntimePlanPolicyCaller != "" {
+		planCallers = append(planCallers, proof.RuntimePlanPolicyCaller)
+	}
+	reserved = append(reserved, planCallers...)
 	mux := http.NewServeMux()
 	var actorTransport *ownerhttp.Config
 	if len(proof.Callers) != 0 {
@@ -164,6 +180,17 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 			return nil, nil, err
 		}
 		mux.Handle("/", handler)
+	}
+	if proof.PlanPolicyCaller != "" {
+		read := func(ctx context.Context, plan *effectreadback.WorkloadPlan) (vaultprojection.WorkloadPlanPolicyEvidence, error) {
+			return c.readNativePlanPolicy(ctx, journal, reserved, actorTransport, listener, plan)
+		}
+		handler, err := vaultprojection.NewWorkloadPlanPolicyHandler(c.InstallationID, planCallers, c.Timeout.Value(), read)
+		if err != nil {
+			return nil, nil, err
+		}
+		mux.Handle(vaultprojection.WorkloadPlanPolicyPath, handler)
+		return mux, func() {}, nil
 	}
 	if len(proof.WorkloadCallers) == 0 {
 		if c.Runtime != nil {
@@ -180,7 +207,7 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 			return nil, nil, err
 		}
 	}
-	slots, closeSlots, err := c.openWorkloadSlots(reserved, actorTransport, listener, metadata)
+	slots, closeSlots, err := c.openWorkloadSlots(ctx, reserved, actorTransport, listener, metadata)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -268,6 +295,11 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &transport, nil, nil)
+	if err != nil {
+		return err
+	}
+	defer closeSlots()
 	config := cfg.projectionConfig()
 	source, err := vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery, published, projects)
 	if err != nil {
@@ -294,16 +326,15 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	}
 	defer journal.Close()
 	var desired vaultprojection.DesiredSource = source
-	slots, closeSlots, err := cfg.openWorkloadSlots(nil, &transport, nil, nil)
-	if err != nil {
-		return err
-	}
-	defer closeSlots()
 	if len(slots) != 0 {
 		desired, err = vaultprojection.NewWorkloadInventory(source, slots...)
 		if err != nil {
 			return err
 		}
+	}
+	if cfg.nativeKeyHistory != nil && len(config.WorkloadClients) != 0 {
+		cfg.nativeKeyHistory.base = desired
+		desired = cfg.nativeKeyHistory
 	}
 	writer, err := vaultprojection.NewReconciler(config, journal, native, desired)
 	if err != nil {
@@ -325,10 +356,51 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	if cfg.Version != 1 || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > 3*time.Second {
 		return cfg, errors.New("Vault projection owner requires version 1 and a timeout up to 3s")
 	}
+	if cfg.NativeWorkloads != nil && len(cfg.Workloads) != 0 {
+		return cfg, errors.New("native workload discovery requires a profile without static workloads")
+	}
+	if proof := cfg.Proof; proof != nil {
+		runtime := proof.RuntimePlanPolicyCaller
+		if runtime != "" && (!ownerhttp.ValidPeerURI(runtime) || proof.PlanPolicyCaller == "" ||
+			runtime == proof.PlanPolicyCaller || slices.Contains(proof.Callers, runtime)) {
+			return cfg, errors.New("runtime workload policy requires a separate read-only caller")
+		}
+		if (cfg.NativeWorkloads != nil) != (proof.PlanPolicyCaller != "") ||
+			(proof.PlanPolicyCaller != "" && (!ownerhttp.ValidPeerURI(proof.PlanPolicyCaller) ||
+				proof.ScopedObservation != nil || len(proof.WorkloadCallers) != 0 || slices.Contains(proof.Callers, proof.PlanPolicyCaller) ||
+				cfg.Runtime == nil || cfg.Vault.OpenBaoCertificateAuth == nil)) {
+			return cfg, errors.New("native workload proof requires a dedicated plan reader and OpenBao certificate authentication")
+		}
+	}
 	if err := cfg.loadOpenBaoReadback(); err != nil {
 		return cfg, err
 	}
 	return cfg, nil
+}
+
+func (c vaultProjectionOwnerConfig) readNativePlanPolicy(ctx context.Context, journal vaultprojection.AppliedJournal,
+	reserved []string, actors *ownerhttp.Config, listener *tls.Certificate, plan *effectreadback.WorkloadPlan,
+) (vaultprojection.WorkloadPlanPolicyEvidence, error) {
+	slots, closeSlots, err := c.openWorkloadSlots(ctx, reserved, actors, listener, nil)
+	if err != nil {
+		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
+	}
+	defer closeSlots()
+	inventory, err := vaultprojection.NewWorkloadInventory(nil, slots...)
+	if err != nil || c.nativeKeyHistory == nil {
+		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
+	}
+	c.nativeKeyHistory.base = inventory
+	native, err := c.openNative()
+	if err != nil {
+		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
+	}
+	defer native.Close()
+	reader, err := vaultprojection.NewReader(c.projectionConfig(), journal, native)
+	if err != nil {
+		return vaultprojection.WorkloadPlanPolicyEvidence{}, err
+	}
+	return inventory.ReadManagedPlanPolicy(ctx, reader, c.nativeKeyHistory, plan)
 }
 
 func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []string) (ownerhttp.Config, error) {
@@ -348,10 +420,10 @@ func (c vaultProjectionOwnerConfig) projectionAuthorityTransport(owner ReadOwner
 	return loadWorkloadOwnerTransport(owner, c.Timeout.Value(), append(slices.Clone(reserved), walCert.Leaf.URIs[0].String())...)
 }
 
-func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors *ownerhttp.Config, listener *tls.Certificate,
+func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, reserved []string, actors *ownerhttp.Config, listener *tls.Certificate,
 	metadata *installedVaultProjectionMetadata,
 ) ([]*vaultprojection.WorkloadSlot, func(), error) {
-	if len(c.Workloads) == 0 {
+	if len(c.Workloads) == 0 && c.NativeWorkloads == nil {
 		if c.Runtime != nil || c.DatabaseOwner != nil || len(c.Vault.DatabaseKVMounts) != 0 {
 			return nil, nil, errors.New("Vault binding authorities and database mounts require an installed workload slot")
 		}
@@ -411,6 +483,9 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors 
 	if err != nil {
 		return nil, nil, err
 	}
+	if c.NativeWorkloads != nil {
+		return c.openNativeWorkloadSlots(ctx, transport, bindings, database, peers, identities)
+	}
 	slots := make([]*vaultprojection.WorkloadSlot, 0, len(c.Workloads))
 	var closers []func()
 	closeSlots := func() {
@@ -419,7 +494,7 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors 
 		}
 	}
 	for _, w := range c.Workloads {
-		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, database, peers, identities, metadata)
+		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, database, transport, peers, identities, metadata)
 		if err != nil {
 			closeSlots()
 			return nil, nil, err
@@ -433,7 +508,7 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlots(reserved []string, actors 
 func (c vaultProjectionOwnerConfig) projectionConfig() vaultprojection.Config {
 	return vaultprojection.Config{InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest,
 		Endpoint:       vaultkv.Endpoint{Origin: c.Vault.Origin, Namespace: c.Vault.Namespace, KVMount: c.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth},
-		DatabaseMounts: c.Vault.DatabaseKVMounts}
+		DatabaseMounts: c.Vault.DatabaseKVMounts, WorkloadClients: c.Vault.workloadClients, RetiredWorkloadClients: c.Vault.retiredWorkloadClients}
 }
 
 func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadataClient, error) {
@@ -445,6 +520,7 @@ func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadata
 	config := vaultprojection.VaultMetadataConfig{
 		Endpoint: profile.Endpoint, DatabaseMounts: profile.DatabaseMounts, RootCAs: ca, Timeout: c.Timeout.Value(),
 		InstallationID: profile.InstallationID, ProfileDigest: profile.ProfileDigest, Profile: c.Vault.Profile, OpenBao: c.Vault.OpenBao,
+		OpenBaoWorkload: c.Vault.workloadOpenBao, WorkloadClients: profile.WorkloadClients, RetiredWorkloadClients: profile.RetiredWorkloadClients,
 		SubjectEntityIDs: c.Vault.SubjectEntityIDs, SubjectAliasIDs: c.Vault.subjectAliasIDs,
 	}
 	if c.Vault.OpenBaoCertificateAuth != nil {

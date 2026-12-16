@@ -109,6 +109,12 @@ IMAGES = {
     41: (*V32_IMAGES, "iori-admin"),
     42: (*V32_IMAGES, "iori-admin"),
     43: (*V32_IMAGES, "iori-admin"),
+    44: (*V32_IMAGES, "iori-admin"),
+    45: (*V32_IMAGES, "iori-admin"),
+    46: (*V32_IMAGES, "iori-admin"),
+    47: (*V32_IMAGES, "iori-admin"),
+    48: (*V32_IMAGES, "iori-admin"),
+    49: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -136,6 +142,12 @@ NATIVE_COMPONENTS = {
     41: ("iori", "iori-launch", "iori-runtime-guard"),
     42: ("iori", "iori-launch", "iori-runtime-guard"),
     43: ("iori", "iori-launch", "iori-runtime-guard"),
+    44: ("iori", "iori-launch", "iori-runtime-guard"),
+    45: ("iori", "iori-launch", "iori-runtime-guard"),
+    46: ("iori", "iori-launch", "iori-runtime-guard"),
+    47: ("iori", "iori-launch", "iori-runtime-guard"),
+    48: ("iori", "iori-launch", "iori-runtime-guard"),
+    49: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -157,6 +169,9 @@ VAULT_ROUTE_ATTEMPTS_CONTRACT = "contracts/vault-route-attempts.sql"
 VAULT_PROJECTION_JOURNAL_CONTRACT = "contracts/vault-projection-journal.sql"
 MIGRATION = r"([0-9]{14})_[a-z0-9_]+\.sql"
 CLI_LOGIN_MIGRATION = ("20261215020000_cli_login_sessions.sql", "20261215020000")
+NATIVE_REGISTRATION_MIGRATION = ("20261215060000_native_registration_confirmations.sql", "20261215060000")
+WORKLOAD_ENROLLMENT_MIGRATION = ("20261216010000_workload_enrollments.sql", "20261216010000")
+WORKLOAD_ENROLLMENT_HISTORY_MIGRATION = ("20261216020000_workload_enrollment_history.sql", "20261216020000")
 # Keep the site asset paths and executable modes in sync with build-release-oci.py.
 V24_SITE_ASSETS = {
     "deploy/database-example/Chart.yaml",
@@ -372,6 +387,10 @@ def verify_site_assets(root, assets, checksums, version):
         executables |= V38_HELM_EXECUTABLES
         helm_directories = (*helm_directories, *V38_HELM_SITE_DIRECTORIES)
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
+    if version >= 44:
+        chart = HELM_INVENTORY["kaname_installation_for_version"](version)
+        require(checksums.get(chart) == HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart],
+                "release requires the pinned Kaname installation chart")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
                 f"unexpected release site asset metadata: {name}")
@@ -468,6 +487,13 @@ def verify_migrations(root, migrations, checksums, version):
             "invalid embedded schema migration inventory")
     if version >= 42:
         require(CLI_LOGIN_MIGRATION in expected, "release requires the durable CLI login migration")
+    if version >= 44:
+        require(NATIVE_REGISTRATION_MIGRATION in expected, "release requires the native registration confirmation migration")
+    if version >= 47:
+        require(WORKLOAD_ENROLLMENT_MIGRATION in expected, "release requires the workload enrollment migration")
+    if version >= 48:
+        require(WORKLOAD_ENROLLMENT_HISTORY_MIGRATION in expected,
+                "release requires the workload enrollment history migration")
     files = migrations["files"]
     require(len(files) == len(expected) and migrations["latestVersion"] == expected[-1][1],
             "release schema version does not match the migration inventory")

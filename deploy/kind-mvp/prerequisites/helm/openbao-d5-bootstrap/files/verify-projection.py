@@ -16,6 +16,7 @@ VERIFIER = Path("/etc/iori-verifier")
 OPENBAO = "openbao.prt-openbao.svc.cluster.local"
 MOUNT = "iori-projection-cert"
 JWT_MOUNT = "iori-kind"
+WORKLOAD_POLICY_PATH = "sys/policies/acl/iori-workload-v1-soc*"
 MAX_RESPONSE = 1 << 20
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}"
@@ -164,18 +165,28 @@ def no_memberships(entity):
 def check_subject_inventory(expected):
     closed = expected.get("closedBootstrap", False)
     require(type(closed) is bool, "invalid closed projection bootstrap mode")
-    if "subjects" not in expected:
+    if "subjects" in expected:
+        subjects = expected["subjects"]
+        require(isinstance(subjects, dict) and closed == (not subjects), "invalid projection bootstrap subject inventory")
+    else:
         require(not closed, "closed projection bootstrap requires an explicit subject map")
-        return
-    subjects = expected["subjects"]
-    require(isinstance(subjects, dict) and closed == (not subjects), "invalid projection bootstrap subject inventory")
-    if closed:
-        profile_paths = {path: {"capabilities": ["read"]} for path in (
-            f"sys/mounts/auth/{JWT_MOUNT}", f"auth/{JWT_MOUNT}/config", f"auth/{JWT_MOUNT}/role/kaname",
-        )}
-        for pair in expected["workloads"].values():
-            require(pair["metadata"]["paths"] == {} and pair["profileRead"]["paths"] == profile_paths,
-                    "closed projection bootstrap requires empty metadata ACLs and exact JWT profile reads")
+
+    read = {"capabilities": ["read"]}
+    profile_paths = {path: read for mount in (JWT_MOUNT, "iori-workload") for path in (
+        f"sys/mounts/auth/{mount}", f"auth/{mount}/config", f"auth/{mount}/role/kaname",
+    )}
+    for workload, pair in expected["workloads"].items():
+        require(pair["profileRead"]["paths"] == profile_paths, "expected only exact JWT profile reads")
+        metadata = pair["metadata"]["paths"]
+        require(isinstance(metadata, dict) and WORKLOAD_POLICY_PATH in metadata
+                and (not closed or len(metadata) == 1), "invalid workload policy metadata scope")
+        policy_acl = {"capabilities": ["read", "create", "update"]} if workload == "reconcile" else read
+        for path, acl in metadata.items():
+            if path == WORKLOAD_POLICY_PATH or re.fullmatch(r"sys/policies/acl/iori-prj-v1-[0-9a-f]{64}", path):
+                require(acl == policy_acl, "unexpected managed policy ACL capabilities")
+            else:
+                require(acl == read and re.fullmatch(rf"identity/(entity|entity-alias|group)/id/{UUID.pattern}", path),
+                        "expected only exact projection identity reads")
 
 
 def check_role(read, expected, workload, purpose, accessor):
@@ -294,7 +305,7 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
         return readback_data(path, result)
 
     try:
-        jwt_accessor = verify_jwt_profile.verify_local(read, jwt_expected)
+        jwt_accessor, workload_accessor = verify_jwt_profile.verify_local(read, jwt_expected)
         mount = read(f"sys/mounts/auth/{MOUNT}")
         accessor = mount.get("accessor")
         require(isinstance(accessor, str) and re.fullmatch(r"auth_cert_[a-zA-Z0-9_-]+", accessor)
@@ -308,7 +319,8 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
         if "subjects" in expected:
             subjects, entities = check_subjects(read, expected, jwt_accessor)
             native = {"installationId": expected["installationId"], "profileDigest": expected["profileDigest"],
-                      "jwtMountAccessor": jwt_accessor, "subjects": subjects}
+                      "jwtMountAccessor": jwt_accessor, "jwtWorkloadMountAccessor": workload_accessor,
+                      "subjects": subjects}
             for subject in subjects.values():
                 subject_paths[f'identity/entity/id/{subject["entityId"]}'] = {"capabilities": ["read"]}
                 subject_paths[f'identity/entity-alias/id/{subject["aliasId"]}'] = {"capabilities": ["read"]}

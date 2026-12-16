@@ -72,7 +72,7 @@ func validEffectQuestion(object, relation string) bool {
 	switch kind {
 	case "iori_environment":
 		return jwsv1.ValidEnvironmentID(id) &&
-			(relation == "v_writespec" || relation == "v_createconfig" || relation == "v_createsecret")
+			(relation == "v_writespec" || relation == "v_createconfig" || relation == "v_createsecret" || relation == "v_readcontrollertarget")
 	case "iori_config":
 		return vaultinput.ValidItemID("config", id) &&
 			(relation == "v_readconfig" || relation == "v_readconfigvalues" || relation == "v_useconfig" ||

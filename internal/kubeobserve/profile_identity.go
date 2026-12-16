@@ -24,8 +24,9 @@ var (
 )
 
 // ProfileIdentityConfig pins one trusted cluster and Kubernetes API origin.
-// Use a dedicated read credential with get access to the exact Namespaces and
-// ServiceAccounts covered by the workload owner.
+// Use a dedicated read credential for observation of the exact Namespaces and
+// ServiceAccounts covered by the workload owner. EnsureDeliveryMaterial uses
+// a separate credential authorized for its scoped create.
 type ProfileIdentityConfig struct {
 	ClusterID   string
 	Origin      string
@@ -91,16 +92,12 @@ func (r *ProfileIdentityReader) VerifyServerVersion(ctx context.Context, expecte
 	return ctx.Err()
 }
 
-// Check verifies a live ServiceAccount between Most Recent reads of the exact
-// active Namespace. All reads share one credential and deadline. A positive
-// result is a point observation and needs a fresh check for a later decision.
-func (r *ProfileIdentityReader) Check(ctx context.Context, query ProfileIdentityQuery) error {
+// CheckNamespace verifies the parent lifetime before creating its ServiceAccount.
+func (r *ProfileIdentityReader) CheckNamespace(ctx context.Context, clusterID, accountID string, uid UID) error {
 	if r == nil || r.http == nil {
 		return ErrInvalidConfig
 	}
-	if query.ClusterID != r.clusterID || !dnsLabel.MatchString(query.AccountID) ||
-		!dnsSubdomain(query.ApplicationID) || !visibleASCII(string(query.NamespaceUID), 512) ||
-		!visibleASCII(string(query.ServiceAccountUID), 512) {
+	if clusterID != r.clusterID || !dnsLabel.MatchString(accountID) || !visibleASCII(string(uid), 512) {
 		return ErrInvalidProfileIdentityQuery
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -109,6 +106,60 @@ func (r *ProfileIdentityReader) Check(ctx context.Context, query ProfileIdentity
 	if err != nil {
 		return err
 	}
+	_, err = r.checkResource(ctx, credential, "/api/v1/namespaces/"+accountID, profileIdentityResource{
+		kind: "Namespace", resource: "namespaces", name: accountID, uid: uid,
+	})
+	return err
+}
+
+// CheckServiceAccount verifies the lifetime of a Kubernetes ServiceAccount
+// using the UID from an authenticated request.
+func (r *ProfileIdentityReader) CheckServiceAccount(ctx context.Context, namespace, name string, uid UID) error {
+	if r == nil || r.http == nil {
+		return ErrInvalidConfig
+	}
+	if !dnsLabel.MatchString(namespace) || !dnsSubdomain(name) || !visibleASCII(string(uid), 512) {
+		return ErrInvalidProfileIdentityQuery
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return err
+	}
+	path := "/api/v1/namespaces/" + namespace + "/serviceaccounts/" + name
+	_, err = r.checkResource(ctx, credential, path, profileIdentityResource{
+		kind: "ServiceAccount", resource: "serviceaccounts", name: name, namespace: namespace, uid: uid,
+	})
+	return err
+}
+
+// Check verifies a live ServiceAccount between Most Recent reads of the exact
+// active Namespace. All reads share one credential and deadline. A positive
+// result is a point observation and needs a fresh check for a later decision.
+func (r *ProfileIdentityReader) Check(ctx context.Context, query ProfileIdentityQuery) error {
+	if r == nil || r.http == nil {
+		return ErrInvalidConfig
+	}
+	if !r.validIdentityQuery(query) {
+		return ErrInvalidProfileIdentityQuery
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, r.credentials)
+	if err != nil {
+		return err
+	}
+	return r.checkProfileIdentity(ctx, credential, query)
+}
+
+func (r *ProfileIdentityReader) validIdentityQuery(query ProfileIdentityQuery) bool {
+	return query.ClusterID == r.clusterID && dnsLabel.MatchString(query.AccountID) &&
+		dnsSubdomain(query.ApplicationID) && visibleASCII(string(query.NamespaceUID), 512) &&
+		visibleASCII(string(query.ServiceAccountUID), 512)
+}
+
+func (r *ProfileIdentityReader) checkProfileIdentity(ctx context.Context, credential string, query ProfileIdentityQuery) error {
 	namespacePath := "/api/v1/namespaces/" + query.AccountID
 	namespace := profileIdentityResource{
 		kind: "Namespace", resource: "namespaces", name: query.AccountID, uid: query.NamespaceUID,
@@ -122,7 +173,7 @@ func (r *ProfileIdentityReader) Check(ctx context.Context, query ProfileIdentity
 	if _, err := r.checkResource(ctx, credential, namespacePath+"/serviceaccounts/"+query.ApplicationID, account); err != nil {
 		return err
 	}
-	_, err = r.checkResource(ctx, credential, namespacePath, namespace)
+	_, err := r.checkResource(ctx, credential, namespacePath, namespace)
 	return err
 }
 

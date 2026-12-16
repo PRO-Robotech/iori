@@ -37,17 +37,20 @@ type Renderer interface {
 }
 
 type AuthorityConfig struct {
-	Key               workloadfence.Key
-	Object            workloadfence.Object
-	ControllerID      string
-	ComponentID       string
-	Targets           TargetReader // Bound to the exact controller mTLS and Kaname credentials.
-	Plans             PlanReader   // Bound to the separate workload-plan renderer credentials.
-	Renderer          Renderer
-	ManagedRoute      *routeledger.Scope
-	Barrier           *fenceproof.Verifier
-	TransitionBarrier *fenceproof.TransitionVerifier
-	TrustedImages     TrustedImageValidator
+	Key          workloadfence.Key
+	Object       workloadfence.Object
+	ControllerID string
+	// ControllerHomeAccountID opts an exact ordinary workload owner into the
+	// installation controller transport. The effect key retains its own Account.
+	ControllerHomeAccountID string
+	ComponentID             string
+	Targets                 TargetReader // Bound to the exact controller mTLS and Kaname credentials.
+	Plans                   PlanReader   // Bound to the separate workload-plan renderer credentials.
+	Renderer                Renderer
+	ManagedRoute            *routeledger.Scope
+	Barrier                 *fenceproof.Verifier
+	TransitionBarrier       *fenceproof.TransitionVerifier
+	TrustedImages           TrustedImageValidator
 }
 
 // Authority is installed in the trusted part of one controller. The reader
@@ -74,8 +77,15 @@ func NewAuthority(cfg AuthorityConfig) (*Authority, error) {
 		cfg.Object.ClusterID == "" || cfg.Object.Name == "" || cfg.Object.UID == "" {
 		return nil, workloadfence.ErrInvalid
 	}
+	home := cfg.Key.Address.AccountID
+	if cfg.ControllerHomeAccountID != "" {
+		if !subjectPattern.MatchString(cfg.ControllerHomeAccountID) || cfg.ControllerHomeAccountID == home || cfg.ManagedRoute != nil {
+			return nil, workloadfence.ErrInvalid
+		}
+		home = cfg.ControllerHomeAccountID
+	}
 	controller, account := cfg.Targets.BoundController()
-	if controller != cfg.ControllerID || account != cfg.Key.Address.AccountID {
+	if controller != cfg.ControllerID || account != home {
 		return nil, workloadfence.ErrInvalid
 	}
 	if cfg.ManagedRoute != nil {
@@ -270,6 +280,12 @@ func (a *Authority) freshTarget(ctx context.Context, action workloadfence.GateAc
 		pair.Generation < 1 || pair.Revision < 0 || !digestPattern.MatchString(pair.TargetsDigest) {
 		return nil, nil, workloadfence.ErrInvalid
 	}
+	if home := a.cfg.ControllerHomeAccountID; home != "" {
+		boundController, boundHome := a.cfg.Targets.BoundController()
+		if boundController != controller || boundHome != home || pair.Generation != 1 || pair.Revision == 0 {
+			return nil, nil, workloadfence.ErrDenied
+		}
+	}
 	target, err := a.cfg.Targets.GetTarget(ctx, key.Address.EnvironmentID)
 	if err != nil || ctx.Err() != nil {
 		switch status.Code(err) {
@@ -309,6 +325,13 @@ func (a *Authority) freshTarget(ctx context.Context, action workloadfence.GateAc
 	inventory, digest, valid := store.CanonicalFenceTargets(inventory)
 	if !valid || digest != pair.TargetsDigest || !slices.Contains(inventory, store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}) {
 		return nil, nil, workloadfence.ErrUnavailable
+	}
+	if a.cfg.ControllerHomeAccountID != "" {
+		components := current.GetSpec().GetComponents()
+		if len(inventory) != 1 || len(components) != 1 || components[0].GetComponentId() != a.cfg.ComponentID ||
+			components[0].GetRoute() != nil || (components[0].GetKind() != "web" && components[0].GetKind() != "worker") {
+			return nil, nil, workloadfence.ErrDenied
+		}
 	}
 	return target, inventory, nil
 }

@@ -83,7 +83,7 @@ func (c *Controller) ReportAssignmentBarrier(ctx context.Context, request *ioriv
 		return nil, storageError(err)
 	}
 	record, mode := currentControllerAssignment(state, subject)
-	if state.Address != address || !caller.mayUseControllerAssignment(record) {
+	if state.Address != address || !caller.mayUseControllerAssignment(address, record) {
 		return nil, apierror.NotFound()
 	}
 	barrier := request.GetBarrier()

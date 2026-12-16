@@ -49,7 +49,7 @@ var (
 	ErrControllerEnrollmentClaimed   = errors.New("controller credential enrollment destination already claimed")
 	ErrControllerEnrollmentUncertain = errors.New("controller credential Secret write could not be confirmed")
 	controllerEnrollmentAttempt      = regexp.MustCompile(`^[a-z2-7]{26}$`)
-	controllerEnrollmentAccountID    = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
+	kanameAccountID                  = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
 	controllerEnrollmentSAID         = regexp.MustCompile(`^sva[0-9a-hjkmnp-tv-z]{17}$`)
 	controllerEnrollmentClientID     = regexp.MustCompile(`^soc[0-9a-hjkmnp-tv-z]{17}$`)
 )
@@ -97,7 +97,7 @@ func NewControllerEnrollmentSecretFence(cfg ControllerEnrollmentSecretConfig) (*
 	if err != nil || issuer != intent.Issuer || !visibleASCII(intent.Audience, 512) || issuer == intent.Audience ||
 		!dnsLabel.MatchString(cfg.Namespace) || !dnsSubdomain(cfg.SecretName) || !genesisUID(cfg.SecretUID) ||
 		!dnsLabel.MatchString(intent.InstallationID) || !dnsLabel.MatchString(intent.KeyName) || intent.Attempt != "" ||
-		!controllerEnrollmentAccountID.MatchString(intent.AccountID) || !controllerEnrollmentSAID.MatchString(intent.ServiceAccountID) ||
+		!kanameAccountID.MatchString(intent.AccountID) || !controllerEnrollmentSAID.MatchString(intent.ServiceAccountID) ||
 		!ownerhttp.ValidPeerURI(intent.PeerURI) {
 		return nil, ErrInvalidConfig
 	}
@@ -371,7 +371,7 @@ func DecodeControllerEnrollmentReceipt(raw []byte) (ControllerEnrollmentReceipt,
 	profile := receipt.Profile
 	issuer, err := ioriclient.NormalizeOrigin(profile.Issuer)
 	if err != nil || issuer != profile.Issuer || !visibleASCII(profile.Audience, 512) || issuer == profile.Audience ||
-		!ownerhttp.ValidPeerURI(profile.PeerURI) || !controllerEnrollmentAccountID.MatchString(profile.AccountID) ||
+		!ownerhttp.ValidPeerURI(profile.PeerURI) || !kanameAccountID.MatchString(profile.AccountID) ||
 		!controllerEnrollmentSAID.MatchString(profile.ServiceAccountID) || !controllerEnrollmentClientID.MatchString(profile.ClientID) ||
 		receipt.Version != 1 || !dnsLabel.MatchString(receipt.InstallationID) ||
 		receipt.KeyExpiresAt.IsZero() || receipt.KeyExpiresAt.Location() != time.UTC {

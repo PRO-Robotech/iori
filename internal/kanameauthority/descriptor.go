@@ -58,7 +58,10 @@ var (
 		fieldShape{name: "active", kind: protoreflect.BoolKind},
 		fieldShape{name: "history_complete", kind: protoreflect.BoolKind},
 	)
-	exchangeRequest = []fieldShape{
+	registrationCreatorRequest = fieldShape{name: "expected_native_creator_subject_id", kind: protoreflect.StringKind}
+	registrationCreatorMatch   = fieldShape{name: "native_creator_matched", kind: protoreflect.BoolKind}
+	registrationSnapshotFields = append(slices.Clone(registrationSnapshot), registrationCreatorMatch)
+	exchangeRequest            = []fieldShape{
 		{name: "access_token", kind: protoreflect.BytesKind},
 		{name: "iori_metadata_jws", kind: protoreflect.BytesKind},
 		{name: "vault_role_jws", kind: protoreflect.BytesKind},
@@ -88,7 +91,16 @@ func bindRegistration(files *protoregistry.Files) (registrationContract, error) 
 		return registrationContract{}, errDescriptor
 	}
 	reply := method.Output().Fields()
-	if !matchesShape(reply.ByName("snapshot").Message(), registrationSnapshot) {
+	snapshot := reply.ByName("snapshot").Message()
+	if !matchesShape(snapshot, registrationSnapshot) {
+		return registrationContract{}, errDescriptor
+	}
+	creator := method.Input().Fields().ByName(registrationCreatorRequest.name)
+	matched := snapshot.Fields().ByName(registrationCreatorMatch.name)
+	if (creator != nil || matched != nil) && (creator == nil || matched == nil ||
+		creator.Number() != 9 || matched.Number() != 11 ||
+		!matchesShape(method.Input(), []fieldShape{registrationCreatorRequest}) ||
+		!matchesShape(snapshot, []fieldShape{registrationCreatorMatch})) {
 		return registrationContract{}, errDescriptor
 	}
 	outcomes := bindOutcomes(reply.ByName("outcome").Enum())

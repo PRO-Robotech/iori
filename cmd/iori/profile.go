@@ -31,11 +31,13 @@ type profile struct {
 	ServiceAccountClients map[string]string    `json:"serviceAccountClients,omitempty"`
 	Keys                  []ioricred.KeyConfig `json:"keys"`
 	Vault                 *vaultProfile        `json:"vault,omitempty"`
+	Registration          *registrationProfile `json:"registration,omitempty"`
 }
 
 type profileSession struct {
-	client *ioriclient.Client
-	actor  cliintent.Actor
+	client             *ioriclient.Client
+	actor              cliintent.Actor
+	nativeRegistration *nativeRegistrationDriver
 }
 
 func profileClient(ctx context.Context, name string, bindActor bool) (profileSession, int, error) {
@@ -75,6 +77,10 @@ func profileClient(ctx context.Context, name string, bindActor bool) (profileSes
 		}
 		session.actor = credentialActor(credential)
 		provider = actorProvider(provider, session.actor)
+		session.nativeRegistration, err = configured.newNativeRegistrationDriver(name, session.actor, verification, provided)
+		if err != nil {
+			return session, 2, err
+		}
 	}
 	session.client, err = ioriclient.New(ioriclient.Config{
 		Origin: configured.APIURL, CAFile: configured.CAFile, Credentials: provider, VaultCredentials: vaultProvider,
@@ -115,6 +121,10 @@ func loadProfile(path string) (profile, error) {
 	configured.CAFile = profileFile(directory, configured.CAFile)
 	for index := range configured.Keys {
 		configured.Keys[index].PEMFile = profileFile(directory, configured.Keys[index].PEMFile)
+	}
+	if configured.Registration != nil && configured.Registration.WorkloadFederation != nil {
+		federation := configured.Registration.WorkloadFederation
+		federation.PublicKeyFile = profileFile(directory, federation.PublicKeyFile)
 	}
 	return configured, nil
 }

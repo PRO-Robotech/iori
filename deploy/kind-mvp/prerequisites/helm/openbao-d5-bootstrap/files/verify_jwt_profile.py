@@ -58,6 +58,7 @@ def load_expected(trust_dir):
     directory = Path(trust_dir)
     config = decode_object((directory / "jwt-config.json").read_bytes())
     role = decode_object((directory / "jwt-role.json").read_bytes())
+    workload = decode_object((directory / "jwt-workload-role.json").read_bytes())
     issuer = config.get("bound_issuer")
     require(valid_issuer(issuer) and config == {
         "bound_issuer": issuer, "jwks_url": JWKS_URL, "jwks_ca_pem": (directory / "kaname-ca.crt").read_text(),
@@ -70,12 +71,23 @@ def load_expected(trust_dir):
         "token_period": "0s", "clock_skew_leeway": "-1", "expiration_leeway": "-1", "not_before_leeway": "-1",
         "verbose_oidc_logging": False,
     }, "bootstrap input has an unexpected OpenBao JWT role")
-    return {"config": config, "role": role}
+    require(workload == dict(role, user_claim="kaname_sa_key_id", bound_audiences=AUDIENCE + "/workload",
+                            bound_claims_type="string", bound_claims={"kaname_principal_type": "service_account"},
+                            token_policies_template_claims=True, token_policies=["iori-workload-v1-{{.kaname_sa_key_id}}"]),
+            "bootstrap input has an unexpected OpenBao workload JWT role")
+    return {"config": config, "role": role, "workload": workload}
 
 
 def verify_local(read, expected):
     """Read the native OpenBao configuration while Kaname may still be unavailable."""
-    mount = read("sys/mounts/auth/iori-kind")
+    user_accessor = verify_mount(read, "iori-kind", expected["config"], expected["role"])
+    workload_accessor = verify_mount(read, "iori-workload", expected["config"], expected["workload"])
+    require(user_accessor != workload_accessor, "user and workload JWT roles must use separate mounts")
+    return user_accessor, workload_accessor
+
+
+def verify_mount(read, name, expected_config, expected_role):
+    mount = read(f"sys/mounts/auth/{name}")
     settings = mount.get("config", {})
     accessor = mount.get("accessor")
     require(isinstance(accessor, str) and re.fullmatch(r"auth_jwt_[A-Za-z0-9_-]+", accessor) and isinstance(settings, dict)
@@ -83,20 +95,23 @@ def verify_local(read, expected):
             and settings.get("case_sensitive_alias") is True
             and settings.get("token_type") in ("default-service", "service")
             and not settings.get("audit_non_hmac_request_keys") and not settings.get("audit_non_hmac_response_keys"),
-            "native OpenBao JWT mount differs from the prepared profile")
-    config = read("auth/iori-kind/config")
-    want_config = dict(expected["config"], jwt_supported_algs=["ES256"])
+            f"OpenBao JWT mount {name} differs from the prepared profile")
+    config = read(f"auth/{name}/config")
+    want_config = dict(expected_config, jwt_supported_algs=["ES256"])
     alternate = ("jwt_validation_pubkeys", "jwks_pairs", "oidc_discovery_url", "oidc_discovery_ca_pem",
                  "oidc_client_id", "provider_config", "override_allowed_server_names")
     require(all(config.get(key) == value for key, value in want_config.items())
-            and not any(config.get(key) for key in alternate), "native OpenBao JWT configuration differs from the prepared trust")
-    role = read("auth/iori-kind/role/kaname")
-    want_role = dict(expected["role"], bound_audiences=[AUDIENCE], token_policies=[], token_ttl=5,
+            and not any(config.get(key) for key in alternate), f"OpenBao JWT configuration {name} differs from the prepared trust")
+    role = read(f"auth/{name}/role/kaname")
+    want_role = dict(expected_role, bound_audiences=[expected_role["bound_audiences"]],
+                     token_policies=expected_role.get("token_policies", []), token_ttl=5,
                      token_explicit_max_ttl=5, token_max_ttl=5, token_period=0,
                      clock_skew_leeway=-1, expiration_leeway=-1, not_before_leeway=-1)
-    alternate = ("bound_subject", "bound_claims", "claim_mappings", "oauth2_metadata", "token_bound_cidrs")
+    alternate = ("bound_subject", "claim_mappings", "oauth2_metadata", "token_bound_cidrs")
     require(all(role.get(key) == value for key, value in want_role.items())
-            and not any(role.get(key) for key in alternate), "native OpenBao JWT role differs from the prepared role")
+            and not any(role.get(key) for key in alternate)
+            and ("bound_claims" in want_role or not role.get("bound_claims")),
+            f"OpenBao JWT role {name}/kaname differs from the prepared role")
     return accessor
 
 

@@ -53,13 +53,18 @@ type ScopedWorkloadProjectionReader interface {
 // WorkloadHandler admits one exact version read on a listener that requires the
 // configured delivery owner's mTLS identity.
 type WorkloadHandler struct {
-	config      Config
-	origin      url.URL
+	config   Config
+	origin   url.URL
+	access   workloadAccess
+	native   *nativeWorkloadAccess
+	verifier WorkloadProofVerifier
+	attempts AttemptConsumer
+	upstream *http.Client
+}
+
+type workloadAccess struct {
 	authority   Authority
-	verifier    WorkloadProofVerifier
 	confirmRead func(context.Context, workloadgrant.Request, string) (bool, error)
-	attempts    AttemptConsumer
-	upstream    *http.Client
 }
 
 func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier, projection WorkloadProjectionReader,
@@ -67,7 +72,7 @@ func NewWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofV
 	if !concrete(projection) {
 		return nil, errRouteConfig
 	}
-	return newWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
+	return newFixedWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
 		digest := sha256.Sum256([]byte(proof))
 		return projection.ConfirmWorkloadRead(ctx, req, "sha256:"+hex.EncodeToString(digest[:]))
 	}, attempts)
@@ -80,21 +85,36 @@ func NewScopedWorkloadHandler(cfg Config, authority Authority, verifier Workload
 	if !concrete(projection) {
 		return nil, errRouteConfig
 	}
-	return newWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
+	return newFixedWorkloadHandler(cfg, authority, verifier, func(ctx context.Context, req workloadgrant.Request, proof string) (bool, error) {
 		req.Keys = slices.Clone(req.Keys)
 		return projection.ConfirmScopedWorkloadRead(ctx, req, proof)
 	}, attempts)
 }
 
-func newWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier,
+func newFixedWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofVerifier,
 	confirmRead func(context.Context, workloadgrant.Request, string) (bool, error), attempts AttemptConsumer,
 ) (*WorkloadHandler, error) {
+	if !validWorkloadAuthority(authority) {
+		return nil, errRouteConfig
+	}
+	handler, err := newWorkloadHandler(cfg, verifier, attempts)
+	if err != nil {
+		return nil, err
+	}
+	handler.access = workloadAccess{authority: authority, confirmRead: confirmRead}
+	return handler, nil
+}
+
+func validWorkloadAuthority(authority Authority) bool {
+	return concrete(authority) && authority.Issuer() != "" && authority.Audience() != ""
+}
+
+func newWorkloadHandler(cfg Config, verifier WorkloadProofVerifier, attempts AttemptConsumer) (*WorkloadHandler, error) {
 	inline, ok := cfg.OpenBao.pinned()
 	if !ok || cfg.Endpoint.AuthMode != vaultkv.AuthProtectedOAuth || cfg.Endpoint.Validate() != nil ||
 		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.RootCAs == nil || cfg.RootCAs.Equal(x509.NewCertPool()) ||
 		cfg.Timeout <= 0 || cfg.Timeout > vaultkv.MaxOperationTime ||
-		!concrete(authority) || !concrete(verifier) || !concrete(attempts) ||
-		authority.Issuer() == "" || authority.Audience() == "" || verifier.Endpoint() != cfg.Endpoint {
+		!concrete(verifier) || !concrete(attempts) || verifier.Endpoint() != cfg.Endpoint {
 		return nil, errRouteConfig
 	}
 	origin, err := url.Parse(cfg.Endpoint.Origin)
@@ -102,8 +122,8 @@ func newWorkloadHandler(cfg Config, authority Authority, verifier WorkloadProofV
 		return nil, errRouteConfig
 	}
 	cfg.OpenBao = inline
-	return &WorkloadHandler{config: cfg, origin: *origin, authority: authority, verifier: verifier,
-		confirmRead: confirmRead, attempts: attempts, upstream: upstreamClient(cfg.Timeout, cfg.RootCAs)}, nil
+	return &WorkloadHandler{config: cfg, origin: *origin, verifier: verifier,
+		attempts: attempts, upstream: upstreamClient(cfg.Timeout, cfg.RootCAs)}, nil
 }
 
 type workloadReceipt struct {
@@ -149,7 +169,27 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(ctx, h.config.Timeout)
 	defer cancel()
 	guardtiming.Enter(ctx, guardtiming.Authenticate)
-	actor, err := h.authority.Authenticate(ctx, original)
+	selected := h.access
+	if h.native != nil {
+		metadata, err := h.native.verifier.VerifySignedMetadata(time.Now(), compact)
+		if _, matches := h.matchRead(r, metadata.Endpoint(), metadata.Reference(), metadata.AttemptID(), metadata.Deadline()); err != nil || !matches {
+			reject(http.StatusForbidden)
+			return
+		}
+		var finish context.CancelFunc
+		ctx, finish = context.WithDeadline(ctx, metadata.Deadline())
+		defer finish()
+		var closeScope func()
+		selected, closeScope, err = h.native.open(ctx, metadata)
+		if closeScope != nil {
+			defer closeScope()
+		}
+		if err != nil || ctx.Err() != nil {
+			reject(failureStatus(err))
+			return
+		}
+	}
+	actor, err := selected.authority.Authenticate(ctx, original)
 	if err != nil {
 		reject(failureStatus(err))
 		return
@@ -157,16 +197,15 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	guardtiming.Enter(ctx, guardtiming.Proof)
 	digest := sha256.Sum256([]byte(original))
 	req, err := h.verifier.Verify(time.Now(), compact, vaultgrant.ProtectedToken{Actor: actor,
-		Issuer: h.authority.Issuer(), Audience: h.authority.Audience(), Digest: digest})
-	route, allowed := workloadRoute(h.config.Endpoint, req.Reference)
-	if err != nil || req.Endpoint != h.config.Endpoint || !allowed || route.Path != r.URL.Path || route.RawQuery != r.URL.RawQuery ||
-		!jwsv1.ValidJTI(req.AttemptID) || !time.Now().Before(req.Deadline) {
+		Issuer: selected.authority.Issuer(), Audience: selected.authority.Audience(), Digest: digest})
+	route, matches := h.matchRead(r, req.Endpoint, req.Reference, req.AttemptID, req.Deadline)
+	if err != nil || !matches {
 		reject(http.StatusForbidden)
 		return
 	}
 	ctx, finish := context.WithDeadline(ctx, req.Deadline)
 	defer finish()
-	values, err := h.read(ctx, r, req, route, compact, actor, digest)
+	values, err := h.read(ctx, r, selected, req, route, compact, actor, digest)
 	defer clear(values)
 	if err != nil || ctx.Err() != nil {
 		reject(failureStatus(err))
@@ -222,6 +261,14 @@ func (h *WorkloadHandler) validRequest(r *http.Request) bool {
 		len(r.Header.Values("Content-Type")) == 0 && matchesNamespace(r.Header.Values(NamespaceHeader), h.config.Endpoint.Namespace)
 }
 
+func (h *WorkloadHandler) matchRead(r *http.Request, endpoint vaultkv.Endpoint, ref workloaddelivery.Reference,
+	attemptID string, deadline time.Time,
+) (vaultkv.Route, bool) {
+	route, ok := workloadRoute(h.config.Endpoint, ref)
+	return route, ok && endpoint == h.config.Endpoint && route.Path == r.URL.Path && route.RawQuery == r.URL.RawQuery &&
+		jwsv1.ValidJTI(attemptID) && time.Now().Before(deadline)
+}
+
 func workloadRoute(endpoint vaultkv.Endpoint, ref workloaddelivery.Reference) (vaultkv.Route, bool) {
 	if !strings.HasPrefix(ref.Path, endpoint.KVMount+"/data/") || !ref.Valid() {
 		return vaultkv.Route{}, false
@@ -229,13 +276,13 @@ func workloadRoute(endpoint vaultkv.Endpoint, ref workloaddelivery.Reference) (v
 	return vaultkv.Route{Method: http.MethodGet, Path: "/v1/" + ref.Path, RawQuery: "version=" + ref.Version}, true
 }
 
-func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, req workloadgrant.Request,
+func (h *WorkloadHandler) read(ctx context.Context, request *http.Request, selected workloadAccess, req workloadgrant.Request,
 	route vaultkv.Route, proof string, actor access.Actor, digest [sha256.Size]byte) ([]string, error) {
 	var values []string
 	guardtiming.Enter(ctx, guardtiming.LiveCredential)
-	err := h.authority.WithOriginalCredential(ctx, actor, digest, func(ctx context.Context) error {
+	err := selected.authority.WithOriginalCredential(ctx, actor, digest, func(ctx context.Context) error {
 		guardtiming.Enter(ctx, guardtiming.Observation)
-		allowed, err := h.confirmRead(ctx, req, proof)
+		allowed, err := selected.confirmRead(ctx, req, proof)
 		if err != nil || ctx.Err() != nil || !validCaller(request.TLS, h.config.CallerURI) {
 			return vaultkv.ErrUnavailable
 		}

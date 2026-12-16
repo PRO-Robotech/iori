@@ -51,6 +51,7 @@ type Environment struct {
 	TrustedBuild             TrustedBuildPolicy
 	TrustedBuildGeneration   int64
 	TrustedBuildPolicyDigest string
+	NativeSourceVersion      time.Time
 }
 
 type Application struct {
@@ -158,10 +159,11 @@ func (s *Store) GetApplication(ctx context.Context, applicationID string) (Appli
 
 // GetEnvironment resolves metadata for authorization. Use ReadEnvironment for a response.
 func (s *Store) GetEnvironment(ctx context.Context, environmentID string) (Environment, error) {
-	const query = `SELECT account_id, project_id, application_id, environment_id,
-		name, created_at, confirmed, required_platforms, creator_id, creator_kind, creator_client_id,
-		trusted_build_policy_id, trusted_build_policy_revision, trusted_build_generation, trusted_build_policy_digest
-		FROM iori.locate_environment($1) CROSS JOIN iori.locate_environment_trusted_build_epoch($1)`
+	const query = `SELECT e.account_id, e.project_id, e.application_id, e.environment_id,
+		e.name, e.created_at, e.confirmed, e.required_platforms, e.creator_id, e.creator_kind, e.creator_client_id,
+		trusted_build_policy_id, trusted_build_policy_revision, trusted_build_generation, trusted_build_policy_digest,
+		(pg_catalog.to_jsonb(e)->>'native_source_version')::timestamptz
+		FROM iori.locate_environment($1) AS e CROSS JOIN iori.locate_environment_trusted_build_epoch($1)`
 	env, err := scanEnvironment(s.requestPool(ctx).QueryRow(ctx, query, environmentID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Environment{}, ErrNotFound
@@ -181,7 +183,8 @@ func (s *Store) ReadEnvironment(ctx context.Context, address Address) (Environme
 		const query = `SELECT e.account_id, e.project_id, e.application_id, e.environment_id,
 			e.name, e.created_at, e.confirmed AND a.confirmed, e.required_platforms,
 			e.creator_id, e.creator_kind, e.creator_client_id,
-			e.trusted_build_policy_id, e.trusted_build_policy_revision, e.trusted_build_generation, e.trusted_build_policy_digest
+				e.trusted_build_policy_id, e.trusted_build_policy_revision, e.trusted_build_generation, e.trusted_build_policy_digest,
+				` + environmentConfirmationVersion + `
 			FROM iori.environments AS e JOIN iori.applications AS a USING (account_id, project_id, application_id)
 			WHERE (e.account_id, e.project_id, e.application_id, e.environment_id) = ($1, $2, $3, $4)`
 		var err error
@@ -209,11 +212,13 @@ func (s *Store) GetCurrent(ctx context.Context, address Address) (*Snapshot, err
 func scanEnvironment(row pgx.Row) (Environment, error) {
 	var env Environment
 	var creator creatorColumns
+	var version *time.Time
 	err := row.Scan(&env.Address.AccountID, &env.Address.ProjectID, &env.Address.ApplicationID,
 		&env.Address.EnvironmentID, &env.Name, &env.CreatedAt, &env.Confirmed, &env.Platforms,
-		&creator.id, &creator.kind, &creator.clientID, &env.TrustedBuild.ID, &env.TrustedBuild.Revision, &env.TrustedBuildGeneration, &env.TrustedBuildPolicyDigest)
+		&creator.id, &creator.kind, &creator.clientID, &env.TrustedBuild.ID, &env.TrustedBuild.Revision, &env.TrustedBuildGeneration, &env.TrustedBuildPolicyDigest, &version)
 	env.CreatedAt = env.CreatedAt.UTC()
 	env.Creator = creator.value()
+	env.NativeSourceVersion = versionOrZero(version)
 	return env, err
 }
 

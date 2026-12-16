@@ -11,6 +11,7 @@ import (
 	"golang.org/x/sync/errgroup"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
@@ -84,8 +85,8 @@ func validProjectProjectionEnvironments(environments []ProjectProjectionEnvironm
 
 func (e ProjectProjectionEnvironment) valid() bool {
 	return jwsv1.ValidApplicationID(e.ApplicationID) && jwsv1.ValidEnvironmentID(e.EnvironmentID) &&
-		validScopeInstant(e.ApplicationVersion) && e.ApplicationVersion == e.ApplicationVersion.UTC() &&
-		validScopeInstant(e.EnvironmentVersion) && e.EnvironmentVersion == e.EnvironmentVersion.UTC()
+		registrationversion.Valid(e.ApplicationVersion) && e.ApplicationVersion == e.ApplicationVersion.UTC() &&
+		registrationversion.Valid(e.EnvironmentVersion) && e.EnvironmentVersion == e.EnvironmentVersion.UTC()
 }
 
 func projectProjectionFromStore(row store.VaultProjectionEnvironment) ProjectProjectionEnvironment {
@@ -200,9 +201,9 @@ func (s ProjectProjectionScope) environmentAddress(environment ProjectProjection
 
 func (a *ProjectionAuthority) observeProjectionApplication(ctx context.Context, address store.Address, version time.Time) (bool, error) {
 	address.EnvironmentID = ""
-	return a.readRegistration(ctx, address, "iori_application:"+address.ApplicationID, version.Format(time.RFC3339))
+	return a.readRegistration(ctx, address, "iori_application:"+address.ApplicationID, registrationversion.Format(version))
 }
 
 func (a *ProjectionAuthority) observeProjectionEnvironment(ctx context.Context, address store.Address, version time.Time) (bool, error) {
-	return a.readRegistration(ctx, address, "iori_environment:"+address.EnvironmentID, version.Format(time.RFC3339))
+	return a.readRegistration(ctx, address, "iori_environment:"+address.EnvironmentID, registrationversion.Format(version))
 }

@@ -33,8 +33,8 @@ api:
     public:
       - namespace: prt-envoy
         podLabels:
-          gateway.envoyproxy.io/owning-gateway-name: iori-public-edge
-          gateway.envoyproxy.io/owning-gateway-namespace: prt-iori
+          gateway.envoyproxy.io/owning-gateway-name: public-gw
+          gateway.envoyproxy.io/owning-gateway-namespace: prt-envoy
     private:
       - namespace: prt-iori
         podLabels:

@@ -319,6 +319,103 @@ func TestPostgresWorkloadFenceStartupRedactsConnectionError(t *testing.T) {
 	}
 }
 
+func TestPostgresWorkloadFenceReader(t *testing.T) {
+	ctx := t.Context()
+	writerConfig, owner := journalTestConfigWithOwner(t)
+	authority := new(journalTestWAL)
+	writer, err := OpenPostgresStore(ctx, writerConfig, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if reader, err := OpenPostgresReader(ctx, writerConfig, authority); !errors.Is(err, ErrUnavailable) {
+		if reader != nil {
+			reader.Close()
+		}
+		t.Fatalf("reader admitted the writer credential: %v", err)
+	}
+	const setup = `CREATE ROLE iori_workload_fence_reader LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
+		GRANT USAGE ON SCHEMA iori_workload_fence TO iori_workload_fence_reader;
+		GRANT SELECT ON iori_workload_fence.heads, iori_workload_fence.events TO iori_workload_fence_reader;
+		GRANT EXECUTE ON FUNCTION pg_catalog.pg_control_system() TO iori_workload_fence_reader;`
+	if _, err := owner.Exec(ctx, setup, pgx.QueryExecModeSimpleProtocol); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := owner.Exec(context.Background(), `DROP OWNED BY iori_workload_fence_reader;
+			DROP ROLE iori_workload_fence_reader`, pgx.QueryExecModeSimpleProtocol); err != nil {
+			t.Error(err)
+		}
+	})
+	readerConfig := writerConfig.Copy()
+	readerConfig.ConnConfig.User = "iori_workload_fence_reader"
+	fence := Fence{Key: Key{InstallationID: "installation", OwnerID: "owner", TargetID: "slot", Address: store.Address{
+		AccountID: "account", ProjectID: "project", ApplicationID: "iap-00000000000000011", EnvironmentID: "ien-00000000000000021",
+	}}, Pair: Pair{Generation: 1, Revision: 1, TargetsDigest: "sha256:" + strings.Repeat("a", 64)},
+		Object: Object{ClusterID: "cluster", Namespace: "account", NamespaceUID: "namespace-uid", Name: "deployment", UID: "deployment-uid"},
+		Epoch:  1, Sequence: 1, State: Closing, Gate: "gate", ControllerIdentity: "controller"}
+	reader, err := OpenPostgresReader(ctx, readerConfig, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reader.Close)
+	if got, err := reader.Read(ctx, fence.Key, ""); err != nil || got.Fence != nil || got.ReadAt.IsZero() || authority.confirmed.Load() != 1 {
+		t.Fatalf("missing fence did not confirm WAL: %+v, %v", got, err)
+	}
+	if _, err := writer.CompareAndSwap(ctx, 0, fence, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := reader.Read(ctx, fence.Key, ""); err != nil || got.Fence == nil || got.Fence.Sequence != fence.Sequence || authority.confirmed.Load() != 3 {
+		t.Fatalf("existing fence did not confirm WAL: %+v, %v", got, err)
+	}
+	authority.reject.Store(true)
+	if got, err := reader.Read(ctx, fence.Key, ""); !errors.Is(err, ErrUnavailable) || got != (Snapshot{}) {
+		t.Fatalf("reader released unconfirmed evidence: %+v, %v", got, err)
+	}
+	conn, err := pgx.ConnectConfig(ctx, readerConfig.ConnConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	for _, query := range []string{
+		`INSERT INTO iori_workload_fence.heads DEFAULT VALUES`,
+		`INSERT INTO iori_workload_fence.events DEFAULT VALUES`,
+		`UPDATE iori_workload_fence.heads SET pending = false`,
+		`UPDATE iori_workload_fence.events SET command = NULL`,
+	} {
+		var denied *pgconn.PgError
+		if _, err := conn.Exec(ctx, query); !errors.As(err, &denied) || denied.Code != "42501" {
+			t.Fatalf("reader SQL did not fail for insufficient privilege: %s: %v", query, err)
+		}
+	}
+	for _, scenario := range []struct{ name, revoke, restore string }{
+		{"missing SELECT", `REVOKE SELECT ON iori_workload_fence.events FROM iori_workload_fence_reader`,
+			`GRANT SELECT ON iori_workload_fence.events TO iori_workload_fence_reader`},
+		{"unexpected column INSERT", `GRANT INSERT (command) ON iori_workload_fence.events TO iori_workload_fence_reader`,
+			`REVOKE INSERT (command) ON iori_workload_fence.events FROM iori_workload_fence_reader`},
+		{"settable writer role", `GRANT iori_workload_fence_runtime TO iori_workload_fence_reader WITH INHERIT FALSE, SET TRUE`,
+			`REVOKE iori_workload_fence_runtime FROM iori_workload_fence_reader`},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			if _, err := owner.Exec(t.Context(), scenario.revoke); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := owner.Exec(context.Background(), scenario.restore); err != nil {
+					t.Error(err)
+				}
+			})
+			reader, err := OpenPostgresReader(t.Context(), readerConfig, authority)
+			if reader != nil {
+				reader.Close()
+			}
+			if !errors.Is(err, ErrUnavailable) {
+				t.Fatalf("reader admitted misconfigured privileges: %v", err)
+			}
+		})
+	}
+}
+
 type journalTestWAL struct {
 	confirmed atomic.Uint32
 	reject    atomic.Bool

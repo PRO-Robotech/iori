@@ -1,6 +1,5 @@
 """Offline Helm and pinned Envoy CRD checks for the bounded authentication edge."""
 
-from copy import deepcopy
 from pathlib import Path
 import re
 import subprocess
@@ -12,7 +11,6 @@ import yaml
 
 
 CHART = Path(__file__).resolve().parents[1]
-IORI_CHART = CHART.parents[3] / "iori"
 RELEASE = "kaname-auth-edge"
 NAMESPACE = "prt-kaname"
 HOST = "auth.kaname-helm.test"
@@ -37,10 +35,19 @@ STEP_UP = {
     ("POST", "/iam/v1/auth/step-up"),
 }
 IAM_OPERATION_PATH = r"^/operations/iop[0-9a-hjkmnp-tv-z]{17}$"
+SERVICE_ACCOUNT_PATH = r"^/iam/v1/serviceAccounts/sva[0-9a-hjkmnp-tv-z]{17}$"
+SERVICE_ACCOUNT_KEY_PATH = r"^/iam/v1/serviceAccounts/sva[0-9a-hjkmnp-tv-z]{17}/keys$"
+REGISTRATION = {
+    ("POST", "/iam/v1/childRegistrations:register"),
+    ("POST", "/iam/v1/serviceAccounts"),
+    ("GET", SERVICE_ACCOUNT_PATH),
+    ("POST", SERVICE_ACCOUNT_KEY_PATH),
+}
 MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", "/iam/v1/me/memberships"),
               ("GET", IAM_OPERATION_PATH)}
 GRANT_REVOKE_PATH = r"^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}:revoke$"
-PROJECT_GRANTS = {("POST", "/iam/v1/accessBindings"), ("POST", GRANT_REVOKE_PATH)}
+GRANT_READ_PATH = r"^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}$"
+PROJECT_GRANTS = {("POST", "/iam/v1/accessBindings"), ("POST", GRANT_REVOKE_PATH), ("GET", GRANT_READ_PATH)}
 
 
 def template(*args, namespace=NAMESPACE):
@@ -56,7 +63,7 @@ def enabled(*args, namespace=NAMESPACE):
     return template(
         "--set", "enabled=true",
         "--set-string", f"hostname={HOST}",
-        "--set-string", "publicTLSSecret=edge-public,kanameServerCAConfigMap=kaname-ca,loginClientTLSSecret=edge-login",
+        "--set-string", "kanameServerCAConfigMap=kaname-ca,loginClientTLSSecret=edge-login",
         *args,
         namespace=namespace,
     )
@@ -89,7 +96,6 @@ class AuthenticationEdgeRender(unittest.TestCase):
             ("--set-string", "hostname=*.kaname-helm.test"),
             ("--set-string", "hostname=" + "a" * 64 + ".kaname-helm.test"),
             ("--set", "port=80"),
-            ("--set-string", "loginClientTLSSecret=edge-public"),
             ("--set-string", "loginClientTLSSecret=kaname-client-tls"),
             ("--set-string", "materials.loginClientTLS.certificate=certificate"),
             ("--set-string", "catalogReadsEnabled=true"),
@@ -102,14 +108,14 @@ class AuthenticationEdgeRender(unittest.TestCase):
         result = enabled()
         self.assertEqual(result.returncode, 0, result.stderr)
         resources = list(yaml.safe_load_all(result.stdout))
-        self.assertEqual(len(resources), 7)
+        self.assertEqual(len(resources), 5)
         self.assertTrue(all(resource["metadata"]["namespace"] == NAMESPACE for resource in resources))
         by_kind = {resource["kind"]: resource for resource in resources}
-        gateway = by_kind["Gateway"]["spec"]
-        self.assertEqual(gateway["listeners"][0]["hostname"], HOST)
-        self.assertEqual(gateway["listeners"][0]["protocol"], "HTTPS")
-        self.assertEqual(gateway["listeners"][0]["allowedRoutes"]["namespaces"]["from"], "Same")
-        self.assertTrue(by_kind["EnvoyProxy"]["spec"]["telemetry"]["accessLog"]["disable"])
+        self.assertNotIn("Gateway", by_kind)
+        self.assertNotIn("EnvoyProxy", by_kind)
+        route = by_kind["HTTPRoute"]["spec"]
+        self.assertEqual(route["parentRefs"], [{"name": "public-gw", "namespace": "prt-envoy", "sectionName": "kaname-auth"}])
+        self.assertEqual(route["hostnames"], [HOST])
 
         backends = {resource["metadata"]["name"]: resource["spec"] for resource in resources if resource["kind"] == "Backend"}
         login, issuer = backends[RELEASE + "-login"], backends[RELEASE + "-issuer"]
@@ -146,7 +152,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
         result = enabled("--set", "catalogReadsEnabled=true")
         self.assertEqual(result.returncode, 0, result.stderr)
         resources = list(yaml.safe_load_all(result.stdout))
-        self.assertEqual(len(resources), 8)
+        self.assertEqual(len(resources), 6)
         validate_pinned_crds(resources)
         catalog_name = RELEASE + "-catalog"
         catalog = next(r["spec"] for r in resources if r["metadata"]["name"] == catalog_name)
@@ -267,6 +273,91 @@ class AuthenticationEdgeRender(unittest.TestCase):
         self.assertNotEqual(template("--set", "projectGrants.enabled=true").returncode, 0)
         self.assertNotEqual(enabled("--set-string", "projectGrants.enabled=true").returncode, 0)
 
+    def test_child_registration_only_opens_the_native_registration_lifecycle(self):
+        self.assertNotEqual(template("--set", "childRegistrationEnabled=true").returncode, 0)
+        self.assertNotEqual(enabled("--set-string", "childRegistrationEnabled=true").returncode, 0)
+        result = enabled("--set", "childRegistrationEnabled=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resources = list(yaml.safe_load_all(result.stdout))
+        validate_pinned_crds(resources)
+        route = next(r["spec"] for r in resources if r["kind"] == "HTTPRoute")
+        catalog_name = RELEASE + "-catalog"
+        rule, = [r for r in route["rules"] if any(ref["name"] == catalog_name for ref in r.get("backendRefs", []))]
+        self.assertEqual(rule["backendRefs"], [{"group": "gateway.envoyproxy.io", "kind": "Backend", "name": catalog_name}])
+        backend = next(r["spec"] for r in resources if r["metadata"]["name"] == catalog_name)
+        self.assertEqual(backend, {"type": "KubernetesService", "kubernetesService": {"name": "kaname", "port": 9098},
+                                   "tls": {"sni": "kaname.prt-kaname.svc.cluster.local",
+                                           "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}]}})
+        self.assertCountEqual([(m["method"], m["path"]["value"]) for m in rule["matches"]],
+                              REGISTRATION | {("GET", IAM_OPERATION_PATH)})
+        regex_paths = (SERVICE_ACCOUNT_PATH, SERVICE_ACCOUNT_KEY_PATH, IAM_OPERATION_PATH)
+        for match in rule["matches"]:
+            path = match["path"]
+            self.assertEqual(path["type"], "RegularExpression" if path["value"] in regex_paths else "Exact")
+            if path["value"] == IAM_OPERATION_PATH:
+                self.assertNotIn("headers", match)
+                continue
+            headers = {h["name"]: (h["type"], h["value"]) for h in match["headers"]}
+            if match["method"] == "POST":
+                self.assertEqual(headers.pop("Content-Type"), ("Exact", "application/json"))
+            self.assertEqual(set(headers), {"Authorization"})
+            match_type, bearer = headers["Authorization"]
+            self.assertEqual(match_type, "RegularExpression")
+            self.assertIsNotNone(re.fullmatch(bearer, "Bearer a.b.c"))
+            self.assertIsNone(re.fullmatch(bearer, "Basic a.b.c"))
+        removed = rule["filters"][0]["requestHeaderModifier"]["remove"]
+        self.assertIn("Cookie", removed)
+        self.assertIn("X-Kacho-Principal-Id", removed)
+        self.assertNotIn("Authorization", removed)
+        self.assertEqual(rule["filters"][1], {"type": "ResponseHeaderModifier", "responseHeaderModifier": {
+            "set": [{"name": "Cache-Control", "value": "no-store"}],
+        }})
+
+        def allows(method, path):
+            for match in rule["matches"]:
+                if match["method"] != method:
+                    continue
+                rule_path = match["path"]
+                if rule_path["type"] == "Exact" and path == rule_path["value"]:
+                    return True
+                if rule_path["type"] == "RegularExpression" and re.fullmatch(rule_path["value"], path):
+                    return True
+            return False
+
+        collection = "/iam/v1/serviceAccounts"
+        service_account = f"{collection}/sva0123456789abcdefg"
+        key = service_account + "/keys"
+        operation = "/operations/iop0123456789abcdefg"
+        for method, path in (("POST", collection), ("GET", service_account), ("POST", key), ("GET", operation)):
+            self.assertTrue(allows(method, path), (method, path))
+        for method, path in (("GET", collection), ("GET", key), ("PATCH", service_account),
+                             ("DELETE", key + "/soc00000000000000001"), ("POST", operation),
+                             ("POST", service_account), ("POST", key + "/"), ("GET", operation + ":cancel")):
+            self.assertFalse(allows(method, path), (method, path))
+        for invalid_id in ("sva0123456789abcdefi", "sva0123456789abcdefU", "soc0123456789abcdefg",
+                           "sva0123456789abcdef", "sva0123456789abcdefgh"):
+            self.assertFalse(allows("GET", f"{collection}/{invalid_id}"), invalid_id)
+            self.assertFalse(allows("POST", f"{collection}/{invalid_id}/keys"), invalid_id)
+        for invalid_operation in ("iop0123456789abcdefl", "IOP0123456789abcdefg", "sva0123456789abcdefg",
+                                  "iop0123456789abcdef", "iop0123456789abcdefgh"):
+            self.assertFalse(allows("GET", f"/operations/{invalid_operation}"), invalid_operation)
+
+    def test_child_registration_preserves_existing_routes_with_step_up(self):
+        audience = f"https://{HOST}:9096"
+        args = ("--set", "membership.enabled=true,projectGrants.enabled=true",
+                "--set-string", f"membership.audience={audience},membership.requiredAcr=2,"
+                                f"projectGrants.audience={audience},projectGrants.requiredAcr=2")
+        baseline = enabled(*args)
+        self.assertEqual(baseline.returncode, 0, baseline.stderr)
+        result = enabled(*args, "--set", "childRegistrationEnabled=true")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        resources = list(yaml.safe_load_all(result.stdout))
+        validate_pinned_crds(resources)
+        route = next(r["spec"] for r in resources if r["kind"] == "HTTPRoute")
+        for rule in route["rules"]:
+            rule["matches"] = [m for m in rule["matches"] if (m["method"], m["path"]["value"]) not in REGISTRATION]
+        self.assertEqual(resources, list(yaml.safe_load_all(baseline.stdout)))
+
     def test_project_grants_open_only_the_native_grant_lifecycle(self):
         for port, origin, membership in ((9096, f"https://{HOST}:9096", False), (443, f"https://{HOST}", True)):
             with self.subTest(port=port, membership=membership):
@@ -286,7 +377,8 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 for rule in rules:
                     for match in rule["matches"]:
                         path = match["path"]
-                        self.assertEqual(path["type"], "RegularExpression" if path["value"] in (IAM_OPERATION_PATH, GRANT_REVOKE_PATH) else "Exact")
+                        regex_paths = (IAM_OPERATION_PATH, GRANT_REVOKE_PATH, GRANT_READ_PATH)
+                        self.assertEqual(path["type"], "RegularExpression" if path["value"] in regex_paths else "Exact")
                 grant, = [r for r in rules if r.get("name") == "project-grants"]
                 catalog, = [r for r in rules if any(m["path"]["value"] == "/iam/v1/me" for m in r["matches"])]
                 self.assertEqual(grant["backendRefs"], catalog["backendRefs"])
@@ -298,15 +390,21 @@ class AuthenticationEdgeRender(unittest.TestCase):
                                                    "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}]}})
                 for match in grant["matches"]:
                     headers = {h["name"]: (h["type"], h["value"]) for h in match["headers"]}
-                    self.assertEqual(set(headers), {"Origin", "Content-Type", "Authorization"})
+                    expected = {"Origin", "Authorization"}
+                    if match["method"] == "POST":
+                        expected.add("Content-Type")
+                        self.assertEqual(headers["Content-Type"], ("Exact", "application/json"))
+                    self.assertEqual(set(headers), expected)
                     self.assertEqual(headers["Origin"], ("Exact", origin))
-                    self.assertEqual(headers["Content-Type"], ("Exact", "application/json"))
                     self.assertEqual(headers["Authorization"][0], "RegularExpression")
                     bearer = headers["Authorization"][1]
                     self.assertIsNotNone(re.fullmatch(bearer, "Bearer abc.def_1.gh-i"))
                     for invalid in ("", "Basic abc", "Bearer abc,Bearer def", "Bearer abc def"):
                         self.assertIsNone(re.fullmatch(bearer, invalid))
                 self.assertIsNotNone(re.fullmatch(GRANT_REVOKE_PATH, "/iam/v1/accessBindings/acb00000000000000001:revoke"))
+                self.assertIsNotNone(re.fullmatch(GRANT_READ_PATH, "/iam/v1/accessBindings/acb00000000000000001"))
+                self.assertIsNone(re.fullmatch(GRANT_READ_PATH, "/iam/v1/accessBindings"))
+                self.assertIsNone(re.fullmatch(GRANT_READ_PATH, "/iam/v1/accessBindings/acb00000000000000001/operations"))
                 for suffix in ("", ":revoke/", ":delete", ":revokeNext"):
                     self.assertIsNone(re.fullmatch(GRANT_REVOKE_PATH, "/iam/v1/accessBindings/acb00000000000000001" + suffix))
                 policy, = [r for r in resources if r["kind"] == "BackendTrafficPolicy"]
@@ -316,75 +414,8 @@ class AuthenticationEdgeRender(unittest.TestCase):
                     "requestBuffer": {"mode": "BufferAndLimit", "limit": "8Ki"},
                 })
 
-    def test_catalog_login_portal_can_coexist_with_vault_login_portal(self):
-        issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"
-        gateway = "iori-kaname-login-edge"
-        peers = {
-            "ingress": {"namespace": "prt-envoy", "podLabels": {
-                "gateway.envoyproxy.io/owning-gateway-name": gateway,
-                "gateway.envoyproxy.io/owning-gateway-namespace": "prt-iori",
-            }},
-        }
-        for lane, port in (("oauth", 9096), ("introspection", 9097), ("iam", 9091)):
-            peers[lane] = {"namespace": NAMESPACE, "podLabels": {"app.kubernetes.io/name": "kaname"}, "port": port}
-        materials = {
-            f: {"secretName": "iori-kaname-portal-transport", "key": f}
-            for f in ("tls.crt", "tls.key", "oauth-ca.pem", "inspection.crt", "inspection.key", "inspection-ca.pem")
-        }
-        materials["oauth-client-secret"] = {"secretName": "iori-kaname-portal-oauth", "key": "oauth-client-secret"}
-        values = {
-            "postgresql": {"enabled": False}, "walAdmission": {"enabled": False},
-            "portal": {
-                "enabled": True, "loginOnly": True, "loginOnlyPurpose": "kaname-catalog",
-                "image": "registry.example.test/iori/portal@sha256:" + "a" * 64,
-                "sourceRevision": "a" * 40,
-                "origin": "https://iori-kaname-portal.prt-iori.svc.cluster.local:8445",
-                "apiOrigin": "https://iori-api.prt-iori.svc.cluster.local",
-                "kaname": {
-                    "origin": issuer, "issuer": issuer, "audience": issuer, "clientId": "oic-catalog",
-                    "introspectionUrl": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect",
-                    "iamAddress": "kaname-internal.prt-kaname.svc.cluster.local:9091",
-                },
-                "materialFiles": materials,
-                "peers": peers,
-            },
-            "portalEdge": {"enabled": True, "tlsSecret": "iori-kaname-portal-edge-tls",
-                           "backendCAConfigMap": "iori-kaname-portal-ca"},
-        }
-        command = ["helm", "template", "iori-kaname-portal", str(IORI_CHART), "-n", "prt-iori", "-f", "-"]
-        result = subprocess.run(command, input=yaml.safe_dump(values), capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        resources = [r for r in yaml.safe_load_all(result.stdout) if r]
-        service = "iori-kaname-portal"
-        self.assertIn(("Deployment", service), {(r["kind"], r["metadata"]["name"]) for r in resources})
-        self.assertIn(("Gateway", gateway), {(r["kind"], r["metadata"]["name"]) for r in resources})
-        route = next(r["spec"] for r in resources if r["kind"] == "HTTPRoute")
-        self.assertEqual(route["rules"][0]["matches"], [{"path": {"type": "PathPrefix", "value": "/cli/v1"}}])
-        self.assertEqual(route["rules"][0]["backendRefs"][0]["name"], service)
-        vault = deepcopy(values)
-        del vault["portal"]["loginOnlyPurpose"]
-        vault["portal"]["origin"] = "https://iori-vault-portal.prt-iori.svc.cluster.local:8444"
-        vault["portal"]["kaname"]["audience"] = "https://openbao.prt-openbao.svc.cluster.local:8200"
-        vault["portal"]["peers"]["ingress"]["podLabels"]["gateway.envoyproxy.io/owning-gateway-name"] = "iori-vault-login-edge"
-        result = subprocess.run(command, input=yaml.safe_dump(vault), capture_output=True, text=True, check=False)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        vault_names = {(r["kind"], r["metadata"]["name"]) for r in yaml.safe_load_all(result.stdout) if r}
-        self.assertIn(("Deployment", "iori-vault-portal"), vault_names)
-        self.assertIn(("Gateway", "iori-vault-login-edge"), vault_names)
-        self.assertFalse(vault_names & {(r["kind"], r["metadata"]["name"]) for r in resources})
-        for rejected, error in (
-            ("portal.kaname.audience=https://openbao.prt-openbao.svc.cluster.local:8200", "native REST audience"),
-            ("portal.loginOnly=false", "loginOnlyPurpose requires loginOnly"),
-        ):
-            with self.subTest(setting=rejected):
-                result = subprocess.run(command + ["--set", rejected], input=yaml.safe_dump(values),
-                                        capture_output=True, text=True, check=False)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(error, result.stderr)
-
     def test_materials_can_be_owned_by_the_same_helm_install(self):
         result = enabled(
-            "--set-string", "materials.publicTLS.certificate=edge-cert,materials.publicTLS.privateKey=edge-key",
             "--set-string", "materials.loginClientTLS.certificate=login-cert,materials.loginClientTLS.privateKey=login-key",
             "--set-string", "materials.kanameServerCA=server-ca",
         )
@@ -392,8 +423,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
         resources = list(yaml.safe_load_all(result.stdout))
         materials = {resource["metadata"]["name"]: resource for resource in resources
                      if resource["kind"] in ("Secret", "ConfigMap")}
-        self.assertEqual(set(materials), {"edge-public", "edge-login", "kaname-ca"})
-        self.assertEqual(materials["edge-public"]["data"], {"tls.crt": "ZWRnZS1jZXJ0", "tls.key": "ZWRnZS1rZXk="})
+        self.assertEqual(set(materials), {"edge-login", "kaname-ca"})
         self.assertEqual(materials["edge-login"]["data"], {"tls.crt": "bG9naW4tY2VydA==", "tls.key": "bG9naW4ta2V5"})
         self.assertEqual(materials["kaname-ca"]["data"], {"ca.crt": "server-ca"})
 

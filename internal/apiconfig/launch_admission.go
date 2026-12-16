@@ -120,13 +120,17 @@ func OpenLaunchAdmission(path string) (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server.Handler = kubeAPIServerAdmission(cfg.CallerURI, admission)
+	return server, nil
+}
+
+func kubeAPIServerAdmission(callerURI string, handler http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
-			!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], cfg.CallerURI) {
+			!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], callerURI) {
 			http.Error(w, "kube-apiserver peer required", http.StatusForbidden)
 			return
 		}
-		admission.ServeHTTP(w, r)
+		handler.ServeHTTP(w, r)
 	})
-	return server, nil
 }

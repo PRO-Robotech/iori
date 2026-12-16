@@ -213,7 +213,7 @@ func TestControllerEnrollmentReadyReplaySkipsAuthorityInputs(t *testing.T) {
 				t.Fatalf("ready replay or fenced Secret returned unexpected result: %v, reads %d", err, reads.Load())
 			}
 			if state == "ready" {
-				projection := t.TempDir()
+				projection := protectedFixtureDir(t)
 				writeFile(t, projection, kubeobserve.ControllerCredentialProfileKey, public, 0440)
 				writeFile(t, projection, kubeobserve.ControllerCredentialPKCS8Key, data[kubeobserve.ControllerCredentialPKCS8Key], 0400)
 				if err := EnrollProjectedControllerCredential(t.Context(), path, projection); err != nil || reads.Load() != 2 {

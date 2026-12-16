@@ -39,6 +39,9 @@ publish)
             printf '%s\n' 'Activation returned an error; the publication transaction must confirm the exact active authority' >&2
             "$migrator" authority-bundle verify --manifest-dir "$DELIVERY" >/dev/null
         fi
+        # The owner role writer requires the exact Gen1 bundle and an empty
+        # publication journal. A retry can reapply the same role definitions.
+        "$migrator" authority-bundle apply-module-roles --gen1 --manifest-dir "$DELIVERY"
     fi
     # This transaction rejects a merely prepared authority and checks exact manifests
     # and identity. An identical, active revision 1 is verified without publishing again.

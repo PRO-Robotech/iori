@@ -1,5 +1,29 @@
 # Чтение фактического состояния Deployment
 
+## Проверка открытого fence при синхронизации ACL
+
+Включите `proxy.enabled` и `proxy.fence.enabled` в релизе Iori. Профиль задаёт установку, кластер, ID контроллера и его домашний Account, доверие к kube-apiserver и mTLS-удостоверения читателей. В `proxy.fence.readers.aclController` укажите URI ACL-контроллера. В `walOwner.allowedCallers.workloadFenceReadback` закрепите URI и SHA-256 SPKI отдельного клиентского сертификата для чтения WAL. Используйте образ `iori-adapter` того же SHA и digest, что и остальные адаптеры в `iori-proxy`.
+
+Читатель доступен внутри `prt-iori` по адресу `https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443`. ACL-контроллер использует этот адрес в `deployment.fenceOwner.origin`. Установка не требует заранее созданных приложений. При запросе прокси берёт точный UID Deployment из подтверждённого снимка в `iori-postgres`. Он сверяет Namespace аккаунта, Deployment окружения и ServiceAccount приложения с Kubernetes. Если ограждение закрыто, есть незавершённая запись или снимок изменился во время чтения, прокси возвращает, что состояние подтвердить не удалось.
+
+Для чтения используются отдельная роль PostgreSQL `iori_workload_fence_reader` и проецируемый токен ServiceAccount прокси с правом `get` на Namespace, Deployment и ServiceAccount. Синхронизацию прав выполняет ACL-контроллер после проверки текущего назначения и решения Kaname.
+
+Для `deployment.managedAcl` контроллер ACL читает декларацию через свой существующий mTLS-клиент `runtime`. Приватный `POST /v1/read-workload-vault-target` проверяет зарегистрированную область workload и `targetId` в `workloadEnrollments`. Iori перепроверяет регистрацию Kaname и текущую ревизию назначения. Доверенный клиент получает каноническую декларацию только своего закреплённого Environment, сверяет её дайджест и выбирает зарегистрированный компонент. Допуск субъекта workload к значениям по-прежнему решается через проверку конкретных привязок в Kaname.
+
+При включённом `runtime.workloadEnrollment` оба приватных маршрута workload дополнительно проверяют текущую запись приложения в PostgreSQL. Кластер и аудитория берутся из этого же профиля. Iori сверяет ID учётки Kaname, ID ключа и срок действия записи. Замена ключа, истечение срока или подтверждённое отсутствие записи закрывают прежний допуск. Ошибка чтения возвращает `503`, чтобы контроллер ACL мог повторить проверку.
+
+### Обнаружение приложений для ACL-контроллера
+
+Для динамического профиля укажите `vaultProjectionAuthority.nativeWorkloads` в конфигурации API. Закрепите `callerUri` выделенного клиента ACL-контроллера, `controllerSubjectId` выделенной учётки Kaname и профиль доставки. В `fence` укажите TLS-материалы читателя API с URI из `proxy.fence.readers.api` и ожидаемый URI сервера прокси.
+
+В `vaultProjection.reconcile.configurationJSON` задайте `nativeWorkloads` с настройками рендера, реестра образов, аудиторией токена Pod и TLS-материалами читателя ACL с URI из `proxy.fence.readers.aclController`. Закрепите отдельные mTLS-удостоверения для `runtimeBindingAuthority` и чтения пользовательской проекции. Helm берёт общий кластер, цель, домашний Account и адрес прокси из `proxy.fence`. Параметры Namespace, ServiceAccount, Deployment и ключа Kaname приходят из Iori во время сверки.
+
+ACL-контроллер собирает окружения одного приложения в общий набор правил для текущего ключа. Недоступность каталога или смена UID останавливает запись неполной политики. Снятие старой политики требует отдельного подтверждения по истории ключей. Пустая страница списка активных окружений такого подтверждения не даёт.
+
+При ожидающем или устаревшем назначении ответ содержит координаты и состояние без декларации. Подтверждённое удаление регистрации или назначения возвращается отдельным результатом. ACL-контроллер снимает правила при таком ответе и обрабатывает недоступность источника как ошибку чтения.
+
+## Наблюдение закреплённого Deployment
+
 `iori-adapter kubernetes --config /var/run/iori/kubernetes/config.json` запускает отдельный read-only процесс. У него собственный ServiceAccount, удостоверение mTLS и сетевой доступ к kube-apiserver. Вход разрешён только удостоверению Iori API, закреплённому в `listener.callerUri`.
 
 Конфигурация версии 1 закрепляет `installationId`, `targetId`, таймаут до `3s`, адрес и TLS-материалы в `listener.listen`, а также `kubernetes.origin`, `caFile` и абсолютный `tokenFile`. В `slot` укажите точные `accountId`, `projectId`, `applicationId`, `environmentId`, `componentId`, `clusterId`, `namespaceUid`, `serviceAccountUid`, `deploymentName`, `deploymentUid` и `selectorLabels`. Имя namespace равно ID аккаунта, имя ServiceAccount приклада равно ID приложения. В качестве Kubernetes-учётных данных адаптера используйте отдельный проецируемый токен с аудиторией kube-apiserver. Выдайте адаптеру `get` для закреплённых Namespace, ServiceAccount и Deployment и `list` для ReplicaSet и Pod в этом namespace.

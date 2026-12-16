@@ -20,10 +20,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	ApplicationService_List_FullMethodName                = "/kacho.cloud.iori.v1.ApplicationService/List"
-	ApplicationService_Create_FullMethodName              = "/kacho.cloud.iori.v1.ApplicationService/Create"
-	ApplicationService_Get_FullMethodName                 = "/kacho.cloud.iori.v1.ApplicationService/Get"
-	ApplicationService_ConfirmRegistration_FullMethodName = "/kacho.cloud.iori.v1.ApplicationService/ConfirmRegistration"
+	ApplicationService_List_FullMethodName                   = "/kacho.cloud.iori.v1.ApplicationService/List"
+	ApplicationService_Create_FullMethodName                 = "/kacho.cloud.iori.v1.ApplicationService/Create"
+	ApplicationService_Get_FullMethodName                    = "/kacho.cloud.iori.v1.ApplicationService/Get"
+	ApplicationService_ConfirmRegistration_FullMethodName    = "/kacho.cloud.iori.v1.ApplicationService/ConfirmRegistration"
+	ApplicationService_EnrollWorkloadIdentity_FullMethodName = "/kacho.cloud.iori.v1.ApplicationService/EnrollWorkloadIdentity"
 )
 
 // ApplicationServiceClient is the client API for ApplicationService service.
@@ -34,6 +35,7 @@ type ApplicationServiceClient interface {
 	Create(ctx context.Context, in *CreateApplicationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Get(ctx context.Context, in *GetApplicationRequest, opts ...grpc.CallOption) (*Application, error)
 	ConfirmRegistration(ctx context.Context, in *ConfirmApplicationRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
+	EnrollWorkloadIdentity(ctx context.Context, in *EnrollWorkloadIdentityRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 }
 
 type applicationServiceClient struct {
@@ -84,6 +86,16 @@ func (c *applicationServiceClient) ConfirmRegistration(ctx context.Context, in *
 	return out, nil
 }
 
+func (c *applicationServiceClient) EnrollWorkloadIdentity(ctx context.Context, in *EnrollWorkloadIdentityRequest, opts ...grpc.CallOption) (*operation.Operation, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(operation.Operation)
+	err := c.cc.Invoke(ctx, ApplicationService_EnrollWorkloadIdentity_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // ApplicationServiceServer is the server API for ApplicationService service.
 // All implementations must embed UnimplementedApplicationServiceServer
 // for forward compatibility.
@@ -92,6 +104,7 @@ type ApplicationServiceServer interface {
 	Create(context.Context, *CreateApplicationRequest) (*operation.Operation, error)
 	Get(context.Context, *GetApplicationRequest) (*Application, error)
 	ConfirmRegistration(context.Context, *ConfirmApplicationRegistrationRequest) (*operation.Operation, error)
+	EnrollWorkloadIdentity(context.Context, *EnrollWorkloadIdentityRequest) (*operation.Operation, error)
 	mustEmbedUnimplementedApplicationServiceServer()
 }
 
@@ -113,6 +126,9 @@ func (UnimplementedApplicationServiceServer) Get(context.Context, *GetApplicatio
 }
 func (UnimplementedApplicationServiceServer) ConfirmRegistration(context.Context, *ConfirmApplicationRegistrationRequest) (*operation.Operation, error) {
 	return nil, status.Error(codes.Unimplemented, "method ConfirmRegistration not implemented")
+}
+func (UnimplementedApplicationServiceServer) EnrollWorkloadIdentity(context.Context, *EnrollWorkloadIdentityRequest) (*operation.Operation, error) {
+	return nil, status.Error(codes.Unimplemented, "method EnrollWorkloadIdentity not implemented")
 }
 func (UnimplementedApplicationServiceServer) mustEmbedUnimplementedApplicationServiceServer() {}
 func (UnimplementedApplicationServiceServer) testEmbeddedByValue()                            {}
@@ -207,6 +223,24 @@ func _ApplicationService_ConfirmRegistration_Handler(srv interface{}, ctx contex
 	return interceptor(ctx, in, info, handler)
 }
 
+func _ApplicationService_EnrollWorkloadIdentity_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EnrollWorkloadIdentityRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ApplicationServiceServer).EnrollWorkloadIdentity(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ApplicationService_EnrollWorkloadIdentity_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ApplicationServiceServer).EnrollWorkloadIdentity(ctx, req.(*EnrollWorkloadIdentityRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // ApplicationService_ServiceDesc is the grpc.ServiceDesc for ApplicationService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -229,6 +263,10 @@ var ApplicationService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ConfirmRegistration",
 			Handler:    _ApplicationService_ConfirmRegistration_Handler,
+		},
+		{
+			MethodName: "EnrollWorkloadIdentity",
+			Handler:    _ApplicationService_EnrollWorkloadIdentity_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

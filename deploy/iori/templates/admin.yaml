@@ -90,11 +90,7 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
-    - to:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: iori-api
-              app.kubernetes.io/instance: iori-api
+    - to: {{ list (include "iori.internalGatewayProxyPeer" . | fromJson) | toYaml | nindent 8 }}
       ports:
         - {port: 10443, protocol: TCP}
     - to:

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -44,6 +45,7 @@ type Query struct {
 	Object, AccountID, ProjectID string
 	Ancestors                    []string
 	SourceVersion                string
+	ExpectedNativeCreator        string
 	Model                        ModelPin
 	TraceID                      string
 }
@@ -68,6 +70,7 @@ type Snapshot struct {
 	ObservedAt                   time.Time
 	Active                       bool
 	HistoryComplete              bool
+	NativeCreatorMatched         bool
 }
 
 type Result struct {
@@ -176,10 +179,21 @@ func (a *Adapter) CheckRegistration(ctx context.Context, input service.Registrat
 	if err != nil {
 		return service.RegistrationSnapshot{}, err
 	}
-	if !found || source != input.SourceVersion {
+	if !found {
 		return service.RegistrationSnapshot{}, unavailable()
 	}
-	query.SourceVersion, query.TraceID = source, input.TraceID
+	if input.ExpectedNativeCreator == "" {
+		if source != input.SourceVersion {
+			return service.RegistrationSnapshot{}, unavailable()
+		}
+	} else {
+		userID, isUser := strings.CutPrefix(input.ExpectedNativeCreator, "user:")
+		if !isUser || !kanameID.MatchString(userID) || !validVersion(input.SourceVersion) {
+			return service.RegistrationSnapshot{}, unavailable()
+		}
+	}
+	query.SourceVersion, query.TraceID = input.SourceVersion, input.TraceID
+	query.ExpectedNativeCreator = input.ExpectedNativeCreator
 	result, err := a.read(ctx, query)
 	if err != nil {
 		return service.RegistrationSnapshot{}, err
@@ -189,7 +203,7 @@ func (a *Adapter) CheckRegistration(ctx context.Context, input service.Registrat
 	}
 	fact := result.Snapshot
 	return service.RegistrationSnapshot{
-		Outcome: service.RegistrationConfirmed, ObservedAt: fact.ObservedAt,
+		Outcome: service.RegistrationConfirmed, ObservedAt: fact.ObservedAt, NativeCreatorMatched: fact.NativeCreatorMatched,
 		RegistrationQuery: service.RegistrationQuery{
 			Object: fact.Object, Address: input.Address, Ancestors: slices.Clone(fact.Ancestors),
 			SourceVersion: fact.SourceVersion, ModelRevision: fact.Model.Revision, ModelDigest: fact.Model.Digest, TraceID: query.TraceID,
@@ -290,6 +304,9 @@ func (a *Adapter) reservationVersion(ctx context.Context, kind string, address s
 		return "", false, nil
 	}
 	version := row.CreatedAt.UTC().Truncate(time.Second).Format(time.RFC3339)
+	if !row.NativeSourceVersion.IsZero() {
+		version = registrationversion.Format(row.NativeSourceVersion)
+	}
 	if !validVersion(version) {
 		return "", false, apierror.DependencyFor(apierror.SourcePostgreSQL, errReservation)
 	}
@@ -297,6 +314,6 @@ func (a *Adapter) reservationVersion(ctx context.Context, kind string, address s
 }
 
 func validVersion(value string) bool {
-	at, err := time.Parse(time.RFC3339, value)
-	return err == nil && !at.IsZero() && at.UTC().Format(time.RFC3339) == value
+	_, valid := registrationversion.Parse(value)
+	return valid
 }

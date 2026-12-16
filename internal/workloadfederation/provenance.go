@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
@@ -77,9 +78,9 @@ type WorkloadProjectionReader interface {
 	ReadWorkloadProjection(context.Context, WorkloadProjectionQuery) (*WorkloadProjection, error)
 }
 
-// ApprovalObserverConfig pins one installed Deployment slot. Authority,
-// Targets, Fence, Projection and Audit must all be installed trusted readers.
-// Kubernetes pins the same API and namespace for both the LIST and point reads.
+// ApprovalObserverConfig pins one installed Deployment slot and its trusted
+// readers. Set either PodWitness or the Metadata CREATE audit source and its
+// AuditWebhook and PodCreator. Kubernetes pins the native identity reads.
 type ApprovalObserverConfig struct {
 	Key                        workloadfence.Key
 	ClusterID, ComponentID     string
@@ -94,6 +95,7 @@ type ApprovalObserverConfig struct {
 	Projection                 WorkloadProjectionReader
 	Audit                      PodCreateAuditReader
 	AuditWebhook, PodCreator   string
+	PodWitness                 *DeploymentPodWitnessConfig
 }
 
 // DeliveryApproval includes the exact authoritative plan bindings for the
@@ -101,7 +103,8 @@ type ApprovalObserverConfig struct {
 // Bindings is a fresh request-local slice, including for an empty plan.
 type DeliveryApproval struct {
 	Approval
-	Bindings []workloaddelivery.Binding
+	Bindings            []workloaddelivery.Binding
+	enrollmentExpiresAt time.Time
 }
 
 // ApprovalObserver joins current placement, ACL and pre-start Pod evidence.
@@ -123,14 +126,28 @@ func NewApprovalObserver(cfg ApprovalObserverConfig) (*ApprovalObserver, error) 
 		kube.Namespace != address.AccountID || !jwsv1.ValidJTI(string(kube.NamespaceUID)) || kube.Deployment == nil ||
 		kube.Deployment.ServiceAccountName != address.ApplicationID || !jwsv1.ValidJTI(string(kube.Deployment.ServiceAccountUID)) ||
 		!jwsv1.ValidJTI(string(kube.Deployment.UID)) || cfg.Renderer == nil ||
-		!installedApprovalReaders(cfg.Authority, cfg.Targets, cfg.Fence, cfg.Projection, cfg.Audit) {
+		!installedApprovalReaders(cfg.Authority, cfg.Targets, cfg.Fence, cfg.Projection) {
 		return nil, ErrApprovalUnavailable
 	}
-	pods, err := NewDeploymentPodObserver(kube, cfg.Audit, cfg.AuditWebhook, cfg.PodCreator)
+	var pods *DeploymentPodObserver
+	var err error
+	if cfg.PodWitness == nil {
+		pods, err = NewDeploymentPodObserver(kube, cfg.Audit, cfg.AuditWebhook, cfg.PodCreator)
+	} else {
+		if cfg.Audit != nil || cfg.AuditWebhook != "" || cfg.PodCreator != "" {
+			return nil, ErrApprovalUnavailable
+		}
+		pods, err = newDeploymentPodWitnessObserver(kube, *cfg.PodWitness)
+	}
 	if err != nil {
 		return nil, err
 	}
 	return &ApprovalObserver{cfg: cfg, pods: pods}, nil
+}
+
+// CloseIdleConnections releases the request-local Kubernetes connections.
+func (o *ApprovalObserver) CloseIdleConnections() {
+	o.pods.pods.CloseIdleConnections()
 }
 
 func installedApprovalReaders(readers ...any) bool {
@@ -150,6 +167,10 @@ func installedApprovalReaders(readers ...any) bool {
 // ObserveDelivery accepts a locator and independently verifies the active
 // scoped plan, exact applied ACL, authentic Pod birth and native owner chain.
 func (o *ApprovalObserver) ObserveDelivery(ctx context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
+	return o.observeDelivery(ctx, query, "")
+}
+
+func (o *ApprovalObserver) observeDelivery(ctx context.Context, query ApprovalQuery, enrollmentAudience string) (*DeliveryApproval, error) {
 	if o == nil || o.pods == nil || ctx == nil || ctx.Err() != nil {
 		return nil, ErrApprovalUnavailable
 	}
@@ -161,6 +182,7 @@ func (o *ApprovalObserver) ObserveDelivery(ctx context.Context, query ApprovalQu
 	defer cancel()
 	var result *DeliveryApproval
 	var targetPin observedApprovalTarget
+	var enrollmentExpiresAt time.Time
 	// Resolve the current profile with an empty hint. The Pod's profile ID
 	// only becomes a comparison after the installed owner selects its plan.
 	err := o.cfg.Authority.ObserveActiveLaunch(ctx, o.cfg.Key, o.cfg.ComponentID, "",
@@ -170,6 +192,12 @@ func (o *ApprovalObserver) ObserveDelivery(ctx context.Context, query ApprovalQu
 			targetPin, ok = currentApprovalTarget(target, o.cfg.Key)
 			if !ok {
 				return nil
+			}
+			if enrollmentAudience != "" {
+				enrollmentExpiresAt = o.enrollmentExpiry(target, enrollmentAudience)
+				if !time.Now().Before(enrollmentExpiresAt) {
+					return nil
+				}
 			}
 			result, err = o.observeLaunch(ctx, query, targetPin.scope, target, plan)
 			return err
@@ -190,7 +218,25 @@ func (o *ApprovalObserver) ObserveDelivery(ctx context.Context, query ApprovalQu
 		recordPrepareFailure(ctx, prepareStageClosingTarget)
 		return nil, nil
 	}
+	if enrollmentAudience != "" && (o.enrollmentExpiry(current, enrollmentAudience) != enrollmentExpiresAt ||
+		!time.Now().Before(enrollmentExpiresAt)) {
+		recordPrepareFailure(ctx, prepareStageClosingTarget)
+		return nil, nil
+	}
+	result.enrollmentExpiresAt = enrollmentExpiresAt
 	return result, nil
+}
+
+func (o *ApprovalObserver) enrollmentExpiry(target *ioriv1.ControllerTarget, audience string) time.Time {
+	identity := target.GetLiveWorkloadIdentity()
+	expires := identity.GetExpiresAt()
+	if identity == nil || len(identity.ProtoReflect().GetUnknown()) != 0 || expires == nil || expires.CheckValid() != nil ||
+		identity.GetClusterId() != o.cfg.ClusterID || identity.GetAudience() != audience ||
+		!ids.IsValid(identity.GetServiceAccountId(), "sva") || identity.GetServiceAccountId() != o.cfg.ServiceAccountID ||
+		!ids.IsValid(identity.GetClientId(), "soc") || identity.GetClientId() != o.cfg.ClientID {
+		return time.Time{}
+	}
+	return expires.AsTime()
 }
 
 func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuery, active statusevidence.Scope, target *ioriv1.ControllerTarget,
@@ -264,7 +310,7 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	if !projection.Valid() {
 		return nil, nil
 	}
-	birth, err := o.pods.Observe(ctx, query, approved)
+	birth, err := o.pods.observeForDelivery(ctx, query, approved, projectionQuery)
 	if err != nil || birth == nil {
 		recordPrepareFailure(ctx, prepareStagePod)
 		return nil, err
@@ -284,8 +330,8 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 		return nil, nil
 	}
 	return &DeliveryApproval{Approval: Approval{
-		Query: query, Scope: scope, AuditID: birth.AuditID, PodOwnerUID: string(birth.Controller.UID),
-		RootControllerUID: string(birth.Deployment.UID), FenceTargetID: key.TargetID,
+		Query: query, Scope: scope, AuditID: birth.correlationID, PodOwnerUID: birth.replicaSetUID,
+		RootControllerUID: birth.deploymentUID, FenceTargetID: key.TargetID,
 		ProtectedTargetsDigest: plan.Scope.ProtectedTargetsDigest, FenceInventoryDigest: before.InventoryDigest,
 		ACLDigest: plan.ACLDigest, Projection: projection, ProfileTokenAudience: plan.DirectDelivery.SubjectTokenAudience,
 		VaultAudience: plan.VaultAudience, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID,

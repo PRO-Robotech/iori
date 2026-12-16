@@ -1,25 +1,27 @@
 apiVersion: iam/v1
 module: iori
-revision: 4
+revision: 6
 resources:
   - name: application
     objectType: iori_application
-    parents: [project]
+    parents: [{name: parent, type: project}]
     producer: authored
     permanentProject: true
+    childRegistration: {projectScoped: true, maxChildren: 500, maxCreates: 20, windowSeconds: 60}
     verbs:
-      - {name: confirmApplicationRegistration, class: confirmapplicationregistration, from: [project], subjects: [user, service_account]}
-      - {name: confirmEnvironmentRegistration, class: confirmenvironmentregistration, from: [project], subjects: [user, service_account]}
-      - {name: listEnvironments, class: listenvironments, from: [project]}
-      - {name: readApplication, class: readapplication, from: [project]}
-      - {name: readDraft, class: readdraft, from: [project]}
-      - {name: reserveEnvironment, class: reserveenvironment, from: [project]}
-      - {name: supportDraft, class: supportdraft, from: [project]}
+      - {name: confirmApplicationRegistration, class: confirmapplicationregistration, from: [parent], subjects: [user, service_account]}
+      - {name: confirmEnvironmentRegistration, class: confirmenvironmentregistration, from: [parent], subjects: [user, service_account]}
+      - {name: listEnvironments, class: listenvironments, from: [parent]}
+      - {name: readApplication, class: readapplication, from: [parent]}
+      - {name: readDraft, class: readdraft, from: [parent]}
+      - {name: reserveEnvironment, class: reserveenvironment, from: [parent]}
+      - {name: supportDraft, class: supportdraft, from: [parent]}
   - name: environment
     objectType: iori_environment
     parents: [{name: parent, type: iori_application}]
     producer: authored
     permanentProject: true
+    childRegistration: {projectScoped: true, maxChildren: 100, maxCreates: 20, windowSeconds: 60}
     verbs:
       - {name: assignController, class: assigncontroller, from: [parent]}
       - {name: closeVaultIntent, class: closevaultintent, from: [parent]}
@@ -63,3 +65,48 @@ resources:
       - {name: readConfigValues, class: readconfigvalues, from: [parent]}
       - {name: updateConfig, class: updateconfig, from: [parent]}
       - {name: useConfig, class: useconfig, from: [parent]}
+roles:
+  - id: iori.operator
+    description: Manage selected applications and environments
+    tier: {tierType: iam.cluster, tierId: cluster_root}
+    rules:
+      - module: iori
+        resources: [application]
+        classes:
+          - confirmapplicationregistration
+          - confirmenvironmentregistration
+          - listenvironments
+          - readapplication
+          - readdraft
+          - reserveenvironment
+      - module: iori
+        resources: [environment]
+        classes:
+          - assigncontroller
+          - createconfig
+          - createsecret
+          - listconfigs
+          - listsecrets
+          - readapplicationlogs
+          - readassignment
+          - readaudit
+          - readbuildlogs
+          - readdatabaselogs
+          - readenvironment
+          - readingresslogs
+          - readrevisionstatus
+          - readspechistory
+          - requestdatabase
+          - writespec
+        children:
+          - resources: [secret]
+            classes: [deletesecret, readsecret, readsecretvalue, updatesecret, usesecret]
+          - resources: [config]
+            classes: [deleteconfig, readconfig, readconfigvalues, updateconfig, useconfig]
+  - id: iori.controller
+    description: Read an assigned environment target and report reconciliation
+    tier: {tierType: iam.cluster, tierId: cluster_root}
+    rules:
+      - module: iori
+        resources: [environment]
+        classes: [readcontrollertarget, reportassignmentbarrier, reportstatus]

@@ -8,6 +8,10 @@ import (
 	"crypto/tls"
 	"errors"
 	"net/http"
+	"strconv"
+	"time"
+
+	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
@@ -22,7 +26,7 @@ const (
 	maxRuntimeBindingResponse = 2 << 10
 )
 
-type runtimeBindingAccess map[string]map[RuntimeBindingIdentity]struct{}
+type runtimeBindingAccess map[string]map[RuntimeBindingIdentity]string
 
 type runtimeBindingPacket struct {
 	Version int `json:"version"`
@@ -37,13 +41,18 @@ type runtimeBindingReply struct {
 }
 
 func configuredRuntimeBindings(peers map[string]struct{}, projects map[RoleProject]struct{}, enrollments []RuntimeBindingEnrollment,
+	nativeEnrollment bool,
 ) (runtimeBindingAccess, bool) {
 	access := make(runtimeBindingAccess)
 	seen := make(map[RuntimeBindingIdentity]struct{}, len(enrollments))
 	for _, enrollment := range enrollments {
 		identity := enrollment.Identity
 		_, allowed := projects[RoleProject{AccountID: identity.AccountID, ProjectID: identity.ProjectID}]
-		if _, duplicate := seen[identity]; duplicate || !allowed || !identity.valid() || len(enrollment.CallerURIs) == 0 {
+		if _, duplicate := seen[identity]; duplicate || !allowed || !identity.valid() || len(enrollment.CallerURIs) == 0 ||
+			(enrollment.TargetID != "" && !jwsv1.ValidID(enrollment.TargetID)) {
+			return nil, false
+		}
+		if nativeEnrollment && !validNativeWorkload(identity) {
 			return nil, false
 		}
 		seen[identity] = struct{}{}
@@ -52,12 +61,12 @@ func configuredRuntimeBindings(peers map[string]struct{}, projects map[RoleProje
 				return nil, false
 			}
 			if access[caller] == nil {
-				access[caller] = make(map[RuntimeBindingIdentity]struct{})
+				access[caller] = make(map[RuntimeBindingIdentity]string)
 			}
 			if _, duplicate := access[caller][identity]; duplicate {
 				return nil, false
 			}
-			access[caller][identity] = struct{}{}
+			access[caller][identity] = enrollment.TargetID
 		}
 	}
 	return access, true
@@ -71,12 +80,25 @@ func (h *projectionAuthorityHandler) serveRuntimeBindings(ctx context.Context, w
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
-	if _, allowed := h.workloads[peer][packet.identity()]; !allowed || packet.InstallationID != h.authority.profile.InstallationID ||
+	identity := packet.identity()
+	_, allowed := h.workloads[peer][identity]
+	native := h.isNativeWorkloadPeer(peer)
+	if native {
+		allowed = validNativeRuntimeIdentity(identity)
+	}
+	if !allowed || packet.InstallationID != h.authority.profile.InstallationID ||
 		packet.VaultProfileDigest != h.authority.profile.VaultProfileDigest || packet.Scope.VaultNamespace != h.workloadVaultNamespace {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
-	allowed, err := h.authority.authorizeRuntimeBindings(ctx, packet.RuntimeBindingRequest)
+	expiresAt, current, err := h.checkWorkloadEnrollment(ctx, identity)
+	if err == nil && current && native {
+		current, err = h.checkNativeBindingTarget(ctx, packet.RuntimeBindingRequest, identity)
+	}
+	allowed = false
+	if err == nil && current {
+		allowed, err = h.authority.authorizeRuntimeBindings(ctx, packet.RuntimeBindingRequest)
+	}
 	if errors.Is(err, vaultkv.ErrInvalid) {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
@@ -86,12 +108,32 @@ func (h *projectionAuthorityHandler) serveRuntimeBindings(ctx context.Context, w
 		return
 	}
 	result := projectionAuthorityDenied
-	if allowed {
+	if allowed && (expiresAt.IsZero() || time.Now().Before(expiresAt)) {
 		result = projectionAuthorityEligible
 	}
 	h.writeReply(ctx, w, state, runtimeBindingReply{
 		Version: packet.Version, AttemptID: packet.AttemptID, RequestDigest: taggedSHA256(raw), Result: result,
 	}, maxRuntimeBindingResponse)
+}
+
+func (h *projectionAuthorityHandler) checkNativeBindingTarget(ctx context.Context, input RuntimeBindingRequest, identity RuntimeBindingIdentity) (bool, error) {
+	target, err := h.nativeWorkloads.Read(ctx, identity)
+	if err != nil || ctx.Err() != nil {
+		return false, vaultkv.ErrUnavailable
+	}
+	if target == nil {
+		return false, nil
+	}
+	request := workloadTargetRequest{Identity: identity, TargetID: h.nativeWorkloads.TargetID}
+	if proto.Size(target) > maxWorkloadTargetProto || !validWorkloadTarget(target, request) {
+		return false, vaultkv.ErrUnavailable
+	}
+	summary := target.GetTarget()
+	if strconv.FormatInt(summary.GetGeneration(), 10) != input.Scope.AssignmentGeneration ||
+		strconv.FormatInt(summary.GetRevision(), 10) != input.Scope.Revision {
+		return false, vaultkv.ErrUnavailable
+	}
+	return summary.GetMode() == "active" && target.GetPlanState() == "usable" && target.GetCurrent() != nil, nil
 }
 
 // RuntimeBindingClient obtains a fresh decision for the entire sealed set over

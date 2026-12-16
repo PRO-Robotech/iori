@@ -41,8 +41,47 @@
   {{- end }}
   {{- $_ := set $files $name $encoded }}
 {{- end }}
-{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled $generateRuntimeKeys $generateVaultBodyKey }}
-  {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
+{{- $config := mustFromJson (get $api.materialFiles "config.json") }}
+{{- $nativeWorkloads := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $config }}
+{{- if and .Values.proxy.workloadGuard.enabled (not $nativeWorkloads) }}
+  {{- fail "proxy.workloadGuard requires the API native workload projection profile" }}
+{{- end }}
+{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled $generateRuntimeKeys $generateVaultBodyKey $nativeWorkloads }}
+  {{- if and (dig "runtime" "workloadEnrollment" (dict) $config) (not (dig "registration" "mount" "" $cliLogin)) }}
+    {{- fail "runtime.workloadEnrollment requires the Helm-enrolled CLI registration profile" }}
+  {{- end }}
+  {{- if $nativeWorkloads }}
+    {{- if hasKey $nativeWorkloads "runtimeCallerUri" }}
+      {{- fail "proxy.workloadGuard supplies nativeWorkloads.runtimeCallerUri" }}
+    {{- end }}
+    {{- if .Values.proxy.workloadGuard.enabled }}
+      {{- $uris := include "iori.workloadGuardReaderURIs" . | fromJson }}
+      {{- $otherCallers := concat (list (get $nativeWorkloads "callerUri") (get $nativeWorkloads "proofCallerUri"))
+               (dig "vaultProjectionAuthority" "callerUris" (list) $config) }}
+      {{- if or (has $uris.plan $otherCallers) (has $uris.target $otherCallers) }}
+        {{- fail "proxy.workloadGuard runtime readers require identities separate from existing API projection callers" }}
+      {{- end }}
+      {{- $_ := set $nativeWorkloads "runtimeCallerUri" $uris.target }}
+    {{- end }}
+    {{- $workloadEnrollment := dig "runtime" "workloadEnrollment" (dict) $config }}
+    {{- $proxy := .Values.proxy.fence }}
+    {{- $writer := mustFromJson (default "{}" .Values.vaultProjection.reconcile.configurationJSON) }}
+    {{- if not (and .Values.vaultProjection.enabled $writer.nativeWorkloads) }}
+      {{- fail "the API native workload profile requires the native ACL controller in the same Helm release" }}
+    {{- end }}
+    {{- if not (and $workloadEnrollment .Values.proxy.enabled $proxy.enabled (get $proxy.readers "api")
+                    (eq (get $workloadEnrollment "clusterId") $proxy.clusterId)) }}
+      {{- fail "native Vault workloads require workload enrollment, the API projection listener and the same proxy.fence cluster with an API reader" }}
+    {{- end }}
+    {{- $fence := get $nativeWorkloads "fence" | default dict }}
+    {{- if or (hasKey $nativeWorkloads "targetId") (hasKey $nativeWorkloads "controllerHomeAccountId") (hasKey $fence "origin") }}
+      {{- fail "proxy.fence supplies the native Vault workload target, controller home Account and fence origin" }}
+    {{- end }}
+    {{- $_ := set $nativeWorkloads "targetId" $proxy.targetId }}
+    {{- $_ := set $nativeWorkloads "controllerHomeAccountId" $proxy.systemAccountId }}
+    {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" .) }}
+    {{- $_ := set $nativeWorkloads "fence" $fence }}
+  {{- end }}
   {{- if $generateRuntimeKeys }}
     {{- range $field, $file := dict "preconditionKeys" "preconditions-v1.key" "cursorKeys" "cursors-v1.key" "vaultDigestKeys" "vault-digests-v1.key" }}
       {{- if or (hasKey $config $field) (hasKey $files $file) }}
@@ -106,7 +145,7 @@
       {{- $_ := set $files $key (randBytes 32) }}
       {{- $_ := set $config.cliLogin "postgres" (dict "keys" (dict "active" "v1" "files" (dict "v1" (printf "/var/run/iori/api/%s" $key)))) }}
     {{- end }}
-    {{- range $mode := list "primary" "vault" }}
+    {{- range $mode := $cliLogin.modes }}
       {{- $profile := get $cliLogin $mode }}
       {{- $kaname := (get $config.cliLogin $mode).kaname }}
       {{- $_ := set $kaname "clientIdFile" (printf "%s/client-id" $profile.mount) }}

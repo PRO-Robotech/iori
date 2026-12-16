@@ -54,7 +54,7 @@ D2 использует общий реестр IAM. Контракт `CheckRegi
 
 | Метод и сообщение | Поля дескриптора установки |
 |---|---|
-| `CheckRegistration`, запрос | Строки `object`, `account_id`, `project_id`, `model_digest`, `trace_id`. Повторяемая строка `ancestors`. `source_version` типа `google.protobuf.Timestamp`. `model_revision` типа `int64`. |
+| `CheckRegistration`, запрос | Строки `object`, `account_id`, `project_id`, `model_digest`, `trace_id`. Повторяемая строка `ancestors`. `source_version` типа `google.protobuf.Timestamp` передаёт точную версию Kaname с точностью до микросекунды. `model_revision` типа `int64`. |
 | `CheckRegistration`, ответ | Enum `outcome` и сообщение `snapshot`. Снимок содержит координаты и модель из запроса, без `trace_id`, а также `observed_at` типа `Timestamp` и булевы `active`, `history_complete`. |
 
 Для `CheckRegistration` используется отдельный канал чтения. Ошибка TLS, несовместимый ответ или недоступность метода сохраняют защищённый вызов закрытым.

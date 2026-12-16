@@ -45,8 +45,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		switch mode {
 		case "openbao-binding-lease":
 			open = proxyOpener(apiconfig.OpenOpenBaoBindingLeaseOwner)
-		case "workload-delivery":
-			open = proxyOpener(openWorkloadDelivery)
 		case "proxy", "portal-enroll", "controller-enroll", "openbao-binding-enrollment":
 		default:
 			fmt.Fprintln(stderr, usage)

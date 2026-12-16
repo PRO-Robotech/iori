@@ -81,6 +81,45 @@ export IORI_PROFILE=demo
 
 Сессия действует до 5 минут, выданный код — до 60 секунд и в пределах срока сессии. ID и коды криптографически случайны. После пяти неуспешных погашений сессия закрывается. Портал ограничивает создание сессий и даёт `429` с `Retry-After`. Ошибка формы даёт `400`, просроченный, неизвестный или непригодный code — нейтральный `404`, недоступность обязательной проверки — `503`. Успешные и ошибочные ответы сессии запрещают кэширование. Callback и страницы входа запрещают передачу referrer. Токены, callback code, verifier и CSRF исключаются из URL-журналов и диагностики. При `insufficient_user_authentication` CLI показывает допустимый ACR из challenge. Пользователь повторяет `iori auth login --acr ACR` с новой церемонией, а сохранённую мутацию продолжает по тому же намерению под той же парой субъект/клиент.
 
+### Федеративная учётка приложения
+
+Оператор может включить выпуск учётки workload при `iori app create`. Для этого в доверенном профиле CLI задаются портал Kaname и открытый ключ издателя целевого Kubernetes.
+
+```json
+{
+  "registration": {
+    "portalUrl": "https://registration.example.org",
+    "portalClientId": "kaname-registration-client",
+    "workloadFederation": {
+      "clusterId": "kind-iori",
+      "oidcIssuer": "https://kubernetes.example.org",
+      "publicKeyFile": "kubernetes-issuer.pub",
+      "vaultAudience": "urn:iori:vault:workload",
+      "ttlSeconds": 2592000
+    }
+  }
+}
+```
+
+`publicKeyFile` содержит SPKI PEM и разрешается относительно файла профиля. Издатель и ключ должны совпадать с учётными данными кластера. Аудитория берётся из установленного профиля доставки workload, а срок укладывается в политику Kaname.
+
+Войдите через `iori auth login` и `iori auth login --registration --acr 2` под одним пользователем. После подтверждения приложения и его первого окружения CLI создаёт учётку Kaname с именем `iori-<applicationId>` и выпускает ключ `FEDERATED` для точного `system:serviceaccount:<accountId>:<applicationId>` и одной аудитории. Приложение использует штатную пару имени Namespace и ServiceAccount. Дополнительные среды этого приложения используют ту же нативную идентичность.
+
+CLI сохраняет ID обеих операций Kaname в журнале до опроса. После завершения выдачи он вызывает `ApplicationService.EnrollWorkloadIdentity` в Iori. Команда завершается после сохранения ID этой операции. `iori resume --intent-file PATH` продолжает под тем же пользователем с исходными ключами идемпотентности. Если Kaname явно отклонил отправку из-за допуска, после восстановления прав та же команда продолжает журнал. Если ответ Kaname пропал до получения ID, CLI сообщает неопределённый исход. Для повторной выдачи требуется подтверждение состояния этой операции. Журнал содержит публичные ID учётки и ключа, срок действия и дайджест запроса.
+
+Для Kind включите профиль Helm `api.cliLogin.registration` и задайте в материалах Iori API `runtime.workloadEnrollment` с тем же `clusterId` и `vaultAudience`:
+
+```json
+{
+  "clusterId": "kind-iori",
+  "vaultAudience": "https://openbao.prt-openbao.svc.cluster.local:8200/workload",
+  "kanameRestOrigin": "https://kaname.prt-kaname.svc.cluster.local:9098",
+  "kanameRestCaFile": "/var/run/iori/api/kaname-ca.crt"
+}
+```
+
+API читает ID регистрационного OAuth-клиента из существующей квитанции его Helm-инициализации. Bearer проверяется на аудиторию issuer Kaname. Файл CA нужен для двух точных чтений на внутреннем REST-порту Kaname. Выдача конфигурации Pod отдельно проверяет живую федерацию и действующую ACL. [API привязки](../product/production/api-contract.md#методы-клиентов-и-настройки)
+
 ### Браузерный вход для Vault
 
 Для установки с `protected-oauth` оператор добавляет секцию `vault` в доверенный JSON профиля.

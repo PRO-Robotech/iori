@@ -1,0 +1,189 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apihttp_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apihttp"
+	"github.com/PRO-Robotech/iori/internal/regproof"
+	"github.com/PRO-Robotech/iori/internal/service"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/wirejson"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
+	socket := os.Getenv("IORI_DL01_SOCKET")
+	if socket == "" {
+		t.Skip("run scripts/test-dl01.sh to start the isolated PostgreSQL fixture")
+	}
+	const database, role = "iori_workload_api", "iori_workload_api_runtime"
+	const cluster, audience = "workload-cluster", "https://openbao.example/workload"
+	admin := newTestDatabase(t, socket, database)
+	mustExec(t, admin, "CREATE ROLE "+role+" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION")
+	mustExec(t, admin, "GRANT iori_runtime TO "+role)
+	base := new(testAuthorities)
+	actor := access.Actor{SubjectID: "user:" + ids.NewID("usr"), AccountID: ids.NewID("acc"), ClientID: "primary",
+		Level: 1, ExpiresAt: time.Now().Add(time.Hour)}
+	auth := &workloadEnrollmentAuthority{confirmationAuthority: &confirmationAuthority{testAuthorities: base}, actor: actor,
+		project: ids.NewID("prj"), version: time.Now().UTC().Truncate(time.Microsecond)}
+	repo, err := store.New(testPoolInDB(t, socket, role, database), base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys, err := service.NewPreconditionKeys("enrollment", map[string][]byte{"enrollment": bytes.Repeat([]byte{1}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := service.New(repo, auth, auth, testManifest{base}, keys, service.SpecRules{CurrentVersion: spec.Version1, Normalize: spec.NormalizeDL01})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithReservations(repo, auth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := regproof.NewVerifier("test-audience", []regproof.TrustedKey{{Issuer: "approver", KeyID: "test-key",
+		PublicKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey),
+		Scopes:    []regproof.Scope{{Kind: regproof.Application, AccountID: actor.AccountID, ProjectID: auth.project, ProvisionerProfile: "test-profile"}},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithConfirmation(service.ConfirmationConfig{Registry: auth, Initiators: auth, Proofs: verifier, CatalogRevision: "catalog",
+		ModelRevision: "model", ModelDigest: "sha256:" + strings.Repeat("0", 64),
+		Provisioners: []service.ProvisionerProfile{{SubjectID: "service_account:provisioner", ClientID: "test-key", Name: "test-profile"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	workload := store.WorkloadEnrollment{ClusterID: cluster, Audience: audience, NativeSourceVersion: auth.version,
+		ExpiresAt: auth.version.Add(time.Hour), ServiceAccountID: ids.NewID("sva"), ClientID: ids.NewID("soc"), KanameOperationID: ids.NewID("iop")}
+	verifications := 0
+	svc, err = svc.WithWorkloadEnrollment(service.WorkloadEnrollmentConfig{ClusterID: cluster, Audience: audience,
+		Authenticate: func(_ context.Context, raw string) (access.Actor, error) {
+			registration := actor
+			registration.ClientID, registration.Level = "registration", 2
+			if raw == "foreign-registration" {
+				registration.SubjectID = "user:" + ids.NewID("usr")
+			} else if raw != "original-registration" {
+				return access.Actor{}, access.ErrUnauthenticated
+			}
+			return registration, nil
+		}, Verify: func(_ context.Context, got store.WorkloadEnrollment, candidate access.Actor, raw string) error {
+			verifications++
+			if candidate.SubjectID != actor.SubjectID || raw != "original-registration" || got != workload {
+				return service.ErrWorkloadIssuanceRejected
+			}
+			return nil
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler, err := apihttp.New(svc, auth, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, body, key, credential string) httpResult {
+		r := httptest.NewRequest(method, path, strings.NewReader(body))
+		r.Header.Set("Authorization", "Bearer primary-token")
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Idempotency-Key", key)
+		if credential != "" {
+			r.Header.Set(wirejson.RegistrationAuthorizationHeader, "Bearer "+credential)
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		return httpResult{status: w.Code, header: w.Header(), body: w.Body.Bytes()}
+	}
+	op := new(operation.Operation)
+	call(http.MethodPost, "/iori/v1/applications", fmt.Sprintf(`{"projectId":%q}`, auth.project), ids.NewID("ior"), "").decode(t, op)
+	app := new(ioriv1.ApplicationReservationReceipt)
+	if !op.GetDone() || op.GetResponse().UnmarshalTo(app) != nil {
+		t.Fatal("invalid Application reservation")
+	}
+	workload.Address = store.Address{AccountID: actor.AccountID, ProjectID: auth.project, ApplicationID: app.GetApplication().GetApplicationId()}
+	auth.application = workload.Address.ApplicationID
+	path := "/iori/v1/applications/" + auth.application
+	call(http.MethodPost, path+":confirmRegistration", fmt.Sprintf(`{"kanameSourceVersion":%q}`, auth.version.Format(time.RFC3339Nano)),
+		ids.NewID("ior"), "").decode(t, new(operation.Operation))
+	input := fmt.Sprintf(`{"clusterId":%q,"serviceAccountId":%q,"clientId":%q,"kanameOperationId":%q,"expiresAt":%q}`,
+		cluster, workload.ServiceAccountID, workload.ClientID, workload.KanameOperationID, workload.ExpiresAt.Format(time.RFC3339Nano))
+	path += ":enrollWorkloadIdentity"
+	key := ids.NewID("ior")
+	call(http.MethodPost, path, input, key, "").fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+	call(http.MethodPost, path, input, key, "foreign-registration").fail(t, 401, codes.Unauthenticated, "AUTHN_REQUIRED")
+	wrongKey := strings.Replace(input, workload.ClientID, ids.NewID("soc"), 1)
+	call(http.MethodPost, path, wrongKey, key, "original-registration").fail(t, 400, codes.InvalidArgument, "EVIDENCE_INVALID")
+	if saved, err := repo.ReadWorkloadEnrollment(t.Context(), workload.Address, cluster); err != nil || saved != nil {
+		t.Fatalf("rejected issuance persisted an enrollment: %+v, %v", saved, err)
+	}
+	first, replay, recovered := new(operation.Operation), new(operation.Operation), new(operation.Operation)
+	call(http.MethodPost, path, input, key, "original-registration").decode(t, first)
+	call(http.MethodPost, path, input, key, "original-registration").decode(t, replay)
+	call(http.MethodGet, "/operations/"+first.GetId(), "", "", "").decode(t, recovered)
+	receipt := new(ioriv1.WorkloadEnrollmentReceipt)
+	if verifications != 2 || !first.GetDone() || first.GetMetadata() != nil || first.GetResponse().UnmarshalTo(receipt) != nil ||
+		receipt.GetApplication().GetApplicationId() != auth.application || receipt.GetResult() != store.ResultWorkloadEnrolled ||
+		!proto.Equal(first, replay) || !proto.Equal(first, recovered) {
+		t.Fatal("enrollment did not preserve an exact terminal operation across replay and GET")
+	}
+	if saved, err := repo.ReadWorkloadEnrollment(t.Context(), workload.Address, cluster); err != nil || saved == nil || *saved != workload {
+		t.Fatalf("committed enrollment scope differs: %+v, %v", saved, err)
+	}
+	auth.denied = true
+	call(http.MethodGet, "/operations/"+first.GetId(), "", "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+}
+
+type workloadEnrollmentAuthority struct {
+	*confirmationAuthority
+	actor       access.Actor
+	project     string
+	application string
+	version     time.Time
+	denied      bool
+}
+
+func (a *workloadEnrollmentAuthority) Authenticate(_ context.Context, token string) (access.Actor, error) {
+	if token != "primary-token" {
+		return access.Actor{}, access.ErrUnauthenticated
+	}
+	return a.actor, nil
+}
+
+func (a *workloadEnrollmentAuthority) ResolveProject(_ context.Context, id string) (service.ProjectReference, bool, error) {
+	return service.ProjectReference{AccountID: a.actor.AccountID, ProjectID: a.project}, id == a.project, nil
+}
+
+func (a *workloadEnrollmentAuthority) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
+	allowed := object == "project:"+a.project && (relation == "viewer" || relation == "editor" || relation == "admin") ||
+		object == "iori_application:"+a.application && relation == "v_confirmapplicationregistration"
+	return !a.denied && actor.SubjectID == a.actor.SubjectID && allowed, nil
+}
+
+func (a *workloadEnrollmentAuthority) CheckRegistration(_ context.Context, query service.RegistrationQuery) (service.RegistrationSnapshot, error) {
+	if query.Object != "iori_application:"+a.application || query.SourceVersion != a.version.Format(time.RFC3339Nano) ||
+		query.ExpectedNativeCreator != a.actor.SubjectID {
+		return service.RegistrationSnapshot{Outcome: service.RegistrationMismatch}, nil
+	}
+	return service.RegistrationSnapshot{RegistrationQuery: query, Outcome: service.RegistrationConfirmed,
+		ObservedAt: time.Now().UTC(), NativeCreatorMatched: true}, nil
+}

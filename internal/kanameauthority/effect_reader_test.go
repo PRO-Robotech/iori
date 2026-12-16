@@ -64,6 +64,17 @@ type effectIAMFixture struct {
 	calls atomic.Int32
 }
 
+func TestEffectQuestionRequiresExactWorkloadEnvironment(t *testing.T) {
+	if !validEffectQuestion("iori_environment:ien-00000000000000001", "v_readcontrollertarget") {
+		t.Fatal("the native workload controller permission was not forwarded to IAM")
+	}
+	for _, object := range []string{"iori_environment:*", "iori_application:iap-00000000000000001", "project:prj00000000000000001"} {
+		if validEffectQuestion(object, "v_readcontrollertarget") {
+			t.Fatalf("effect reader accepted a different workload resource %s", object)
+		}
+	}
+}
+
 func (f *effectIAMFixture) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
 	assertCaller(f.t, ctx, fixtureExchangeURI)
 	if req.GetSubjectId() != "user:alice" || req.GetObject() != "iori_secret:ise-0123456789abcdefg" ||

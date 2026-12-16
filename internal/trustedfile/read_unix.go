@@ -103,10 +103,22 @@ func openDirectory(path string, create bool) (*os.File, error) {
 
 // WritePrivate атомарно публикует файл с правами 0600 в доверенном каталоге.
 func WritePrivate(path string, raw []byte) error {
+	return publishPrivate(path, raw, true)
+}
+
+// CreatePrivate durably publishes a private file in an existing trusted
+// directory without replacing any entry.
+// It synchronizes the directory even on ErrExists so a concurrent publication
+// made through CreatePrivate can be checked immediately for the same record.
+func CreatePrivate(path string, raw []byte) error {
+	return publishPrivate(path, raw, false)
+}
+
+func publishPrivate(path string, raw []byte, replace bool) error {
 	if !filepath.IsAbs(path) || path == "/" || filepath.Clean(path) != path || len(path) > 4096 {
 		return ErrUnsafe
 	}
-	directory, err := openDirectory(filepath.Dir(path), true)
+	directory, err := openDirectory(filepath.Dir(path), replace)
 	if err != nil {
 		return ErrUnsafe
 	}
@@ -118,13 +130,15 @@ func WritePrivate(path string, raw []byte) error {
 		return ErrUnsafe
 	}
 	name := filepath.Base(path)
-	err = unix.Fstatat(dirFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
-	if err == nil {
-		if stat.Mode&unix.S_IFMT != unix.S_IFREG || int(stat.Uid) != euid || stat.Mode&0022 != 0 || stat.Nlink != 1 {
+	if replace {
+		err = unix.Fstatat(dirFD, name, &stat, unix.AT_SYMLINK_NOFOLLOW)
+		if err == nil {
+			if stat.Mode&unix.S_IFMT != unix.S_IFREG || int(stat.Uid) != euid || stat.Mode&0022 != 0 || stat.Nlink != 1 {
+				return ErrUnsafe
+			}
+		} else if !errors.Is(err, unix.ENOENT) {
 			return ErrUnsafe
 		}
-	} else if !errors.Is(err, unix.ENOENT) {
-		return ErrUnsafe
 	}
 	var nonce [16]byte
 	rand.Read(nonce[:])
@@ -143,8 +157,22 @@ func WritePrivate(path string, raw []byte) error {
 		writeErr = file.Sync()
 	}
 	closeErr := file.Close()
-	if writeErr != nil || closeErr != nil || unix.Renameat(dirFD, stage, dirFD, name) != nil || directory.Sync() != nil {
+	if writeErr != nil || closeErr != nil {
 		return ErrUnsafe
+	}
+	if replace {
+		if unix.Renameat(dirFD, stage, dirFD, name) != nil || directory.Sync() != nil {
+			return ErrUnsafe
+		}
+		return nil
+	}
+	// Expose only the synced file. A competing link cannot replace the winner.
+	linkErr := linkPrivateAt(dirFD, stage, name)
+	if unix.Unlinkat(dirFD, stage, 0) != nil || (linkErr != nil && !errors.Is(linkErr, unix.EEXIST)) || directory.Sync() != nil {
+		return ErrUnsafe
+	}
+	if linkErr != nil {
+		return ErrExists
 	}
 	return nil
 }

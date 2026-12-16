@@ -16,6 +16,10 @@ github.com/PRO-Robotech/kaname v0.0.0-20261215055331-30c03a2dbbf7 h1:fJcyNkTXeGp
 github.com/PRO-Robotech/kaname v0.0.0-20261215055331-30c03a2dbbf7/go.mod h1:ZgZz3kuzGzHE2mT6iHUvWfJ14b6X+14OCEXV8ztml8U=
 github.com/PRO-Robotech/kaname v0.0.0-20261215103548-5f65479bad81 h1:Qc0JK6Qsk9O0H8uQECrHTuM7gIzawTU8/B1ec1f4ILI=
 github.com/PRO-Robotech/kaname v0.0.0-20261215103548-5f65479bad81/go.mod h1:ZgZz3kuzGzHE2mT6iHUvWfJ14b6X+14OCEXV8ztml8U=
+github.com/PRO-Robotech/kaname v0.0.0-20261215173736-6f7686e74f08 h1:3GYYswisJplbX9b/V4vl+n3+N1nAIPMvRGUKSOrn8x0=
+github.com/PRO-Robotech/kaname v0.0.0-20261215173736-6f7686e74f08/go.mod h1:ZgZz3kuzGzHE2mT6iHUvWfJ14b6X+14OCEXV8ztml8U=
+github.com/PRO-Robotech/kaname v0.0.0-20261215183205-f564026b1a97 h1:PNjX4PvGGj2DraT+y/cZLwUfZNmGVWMiG2/uPI3Jvgc=
+github.com/PRO-Robotech/kaname v0.0.0-20261215183205-f564026b1a97/go.mod h1:ZgZz3kuzGzHE2mT6iHUvWfJ14b6X+14OCEXV8ztml8U=
 github.com/beorn7/perks v1.0.1 h1:VlbKKnNfV8bJzeqoa4cOKqO6bYr3WgKZxO8Z16+hsOM=
 github.com/beorn7/perks v1.0.1/go.mod h1:G2ZrVWU2WbWT9wwq4/hrbKbnv/1ERSJQ0ibhJ6rlkpw=
 github.com/bufbuild/protocompile v0.14.1 h1:iA73zAf/fyljNjQKwYzUHD6AD4R8KMasmwa/FBatYVw=

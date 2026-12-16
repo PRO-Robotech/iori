@@ -38,7 +38,7 @@
 {{- $bootstrap := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-d5-bootstrap" "release" "openbao-d5-bootstrap"
                      "keys" (list "projection-cert-auth.json" "verify-projection.py" "verify_jwt_profile.py")) | fromJson -}}
 {{- $jwt := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap" "release" "openbao-jwt-authority"
-               "keys" (list "jwt-config.json" "jwt-role.json" "kaname-ca.crt")) | fromJson -}}
+               "keys" (list "jwt-config.json" "jwt-role.json" "jwt-workload-role.json" "kaname-ca.crt")) | fromJson -}}
 {{- $expected := mustFromJson (get $bootstrap.data "projection-cert-auth.json") -}}
 {{- $verifierRole := "iori-projection-install-readback" -}}
 {{- if not (and (kindIs "map" $expected) (eq (toString $expected.version) "1") (eq $expected.authMount "iori-projection-cert")
@@ -202,11 +202,13 @@ def receipt_profile(receipt):
 def validate_profile(profile, expected, server_pin):
     require = native.require
     require(set(profile) == {"version", "authMount", "serverSpkiSha256", "installationId", "profileDigest",
-                             "jwtMountAccessor", "subjects", "workloads"}
+                             "jwtMountAccessor", "jwtWorkloadMountAccessor", "subjects", "workloads"}
             and profile["version"] == 1 and profile["authMount"] == native.MOUNT
             and profile["serverSpkiSha256"] == server_pin and profile["installationId"] == expected["installationId"]
             and profile["profileDigest"] == expected["profileDigest"]
             and re.fullmatch(r"auth_jwt_[A-Za-z0-9_-]+", profile["jwtMountAccessor"])
+            and re.fullmatch(r"auth_jwt_[A-Za-z0-9_-]+", profile["jwtWorkloadMountAccessor"])
+            and profile["jwtWorkloadMountAccessor"] != profile["jwtMountAccessor"]
             and isinstance(profile["subjects"], dict) and set(profile["subjects"]) == set(expected["subjects"])
             and set(profile["workloads"]) == set(expected["workloads"]),
             "projection receipt scope differs from the installed bootstrap")

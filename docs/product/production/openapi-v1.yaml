@@ -285,6 +285,59 @@ paths:
           $ref: '#/components/responses/Status500'
         '503':
           $ref: '#/components/responses/Status503'
+  /applications/{application_id}:enrollWorkloadIdentity:
+    post:
+      operationId: ApplicationService_EnrollWorkloadIdentity
+      summary: Привязать выданный Kaname федеративный ключ к приложению
+      x-proto-rpc: kacho.cloud.iori.v1.ApplicationService/EnrollWorkloadIdentity
+      x-kaname-action: confirmApplicationRegistration
+      x-kaname-permission: iori.applications.enrollWorkloadIdentity
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_application
+      x-user-journey: [F05]
+      x-acceptance-case: V06
+      x-operation-response: kacho.cloud.iori.v1.WorkloadEnrollmentReceipt
+      description: Iori проверяет исходную выдачу и действующий ServiceAccount в Kaname от имени создателя приложения и сохраняет выбранный ключ для кластера.
+      parameters:
+      - $ref: '#/components/parameters/application_id'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/RegistrationBearer'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnrollWorkloadIdentityInput'
+      responses:
+        '200':
+          description: Привязка и квитанция сохранены одной завершённой операцией.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkloadEnrollmentReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '413':
+          $ref: '#/components/responses/Status413'
+        '415':
+          $ref: '#/components/responses/Status415'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '503':
+          $ref: '#/components/responses/Status503'
   /environments:
     get:
       operationId: EnvironmentService_List
@@ -1789,6 +1842,12 @@ components:
       description: Значение Bearer с OAuth JWT Kaname для выделенной Vault-аудитории того же субъекта.
         В профиле protected-oauth заголовок обязателен для мутаций Secret и Config, чтения значений
         и проверки KV-ссылок в декларации.
+    RegistrationBearer:
+      in: header
+      name: X-Iori-Registration-Authorization
+      required: true
+      schema: {type: string}
+      description: Bearer Kaname того же пользователя, выпущенный для аудитории Kaname через клиент регистрации с ACR2.
     application_id:
       in: path
       name: application_id
@@ -2281,9 +2340,15 @@ components:
     ConfirmRegistrationInput:
       type: object
       additionalProperties: false
-      required:
-      - catalogRevision
-      - registrationProof
+      oneOf:
+      - required: [catalogRevision, registrationProof]
+        not:
+          required: [kanameSourceVersion]
+      - required: [kanameSourceVersion]
+        not:
+          anyOf:
+          - required: [catalogRevision]
+          - required: [registrationProof]
       properties:
         catalogRevision:
           type: string
@@ -2292,6 +2357,35 @@ components:
           pattern: ^[A-Za-z0-9._~-]+$
         registrationProof:
           $ref: '#/components/schemas/Attestation'
+        kanameSourceVersion:
+          type: string
+          format: date-time
+          description: Точная версия регистрации с точностью до микросекунды из ответа Kaname. Вызывающий должен быть автором резерва Iori и регистрации Kaname.
+    EnrollWorkloadIdentityInput:
+      type: object
+      additionalProperties: false
+      required: [clusterId, serviceAccountId, clientId, kanameOperationId, expiresAt]
+      properties:
+        clusterId:
+          type: string
+          pattern: ^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$
+        serviceAccountId:
+          type: string
+          pattern: ^sva[0-9a-hjkmnp-tv-z]{17}$
+        clientId:
+          type: string
+          pattern: ^soc[0-9a-hjkmnp-tv-z]{17}$
+        kanameOperationId:
+          type: string
+          pattern: ^iop[0-9a-hjkmnp-tv-z]{17}$
+        expiresAt:
+          type: string
+          format: date-time
+          description: Точный срок действия ключа из результата операции Kaname.
+        expectedClientId:
+          type: string
+          pattern: ^(soc[0-9a-hjkmnp-tv-z]{17})?$
+          description: Действующий ключ при замене. Пустое значение обозначает первую привязку.
     ApplicationReservationReceipt:
       type: object
       additionalProperties: false
@@ -4148,6 +4242,24 @@ components:
                 enum:
                 - confirmed
                 - already_confirmed
+    WorkloadEnrollmentReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required: ['@type', committedAt, application, result]
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.WorkloadEnrollmentReceipt
+              committedAt:
+                type: string
+                format: date-time
+              application:
+                $ref: '#/components/schemas/ApplicationAddress'
+              result:
+                const: enrolled
     ApplicationReservationReceiptOperation:
       allOf:
       - $ref: '#/components/schemas/TerminalOperation'
@@ -4578,6 +4690,7 @@ components:
                       - OBSERVATION_CONFLICT
                       - OBSERVATION_OUT_OF_ORDER
                       - VAULT_VERSION_CONFLICT
+                      - WORKLOAD_ENROLLMENT_CONFLICT
     Status413:
       allOf:
       - $ref: '#/components/schemas/GoogleRpcStatus'

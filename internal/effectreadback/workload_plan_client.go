@@ -90,6 +90,11 @@ type WorkloadRenderBinding struct {
 	FileName       string  `json:"fileName"`
 }
 
+// NewWorkloadRenderBinding preserves the full physical KV version on the wire.
+func NewWorkloadRenderBinding(slot, path string, version int64, key, file string) WorkloadRenderBinding {
+	return WorkloadRenderBinding{Slot: slot, EnvName: slot, VaultDataPath: path, VaultKVVersion: decimal(version), Key: key, FileName: file}
+}
+
 type workloadPlanSelector struct {
 	ComponentID string `json:"componentId"`
 	ProfileID   string `json:"profileId,omitempty"`

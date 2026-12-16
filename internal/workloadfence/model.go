@@ -10,6 +10,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
@@ -51,6 +52,23 @@ type ObjectState struct {
 	ResourceVersion string
 	Gate            string
 	Command         string
+	// ServiceAccountUID is set by the installation reader after a live check.
+	ServiceAccountUID string `json:",omitempty"`
+}
+
+// WorkloadIdentity describes the Kubernetes object lifetimes in an
+// installation fence observation.
+type WorkloadIdentity struct {
+	ClusterID         string `json:"clusterId"`
+	NamespaceUID      string `json:"namespaceUid"`
+	DeploymentUID     string `json:"deploymentUid"`
+	ServiceAccountUID string `json:"serviceAccountUid"`
+}
+
+func (i WorkloadIdentity) Valid() bool {
+	return jwsv1.ValidID(i.ClusterID) && jwsv1.ValidID(i.NamespaceUID) && jwsv1.ValidID(i.DeploymentUID) &&
+		jwsv1.ValidID(i.ServiceAccountUID) && i.NamespaceUID != i.DeploymentUID &&
+		i.NamespaceUID != i.ServiceAccountUID && i.DeploymentUID != i.ServiceAccountUID
 }
 
 type WorkloadChange struct {

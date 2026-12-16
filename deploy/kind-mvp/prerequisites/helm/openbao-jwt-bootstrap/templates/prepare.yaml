@@ -26,6 +26,13 @@
     "clock_skew_leeway" "-1" "expiration_leeway" "-1" "not_before_leeway" "-1"
     "verbose_oidc_logging" false
 -}}
+{{- $workloadRole := mergeOverwrite (deepCopy $role) (dict
+    "user_claim" "kaname_sa_key_id"
+    "bound_audiences" "https://openbao.prt-openbao.svc.cluster.local:8200/workload"
+    "bound_claims_type" "string"
+    "bound_claims" (dict "kaname_principal_type" "service_account")
+    "token_policies_template_claims" true
+    "token_policies" (list `iori-workload-v1-{{.kaname_sa_key_id}}`)) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -36,11 +43,22 @@ data:
   kaname-ca.crt: {{ $kanameCA | quote }}
   jwt-config.json: {{ $config | toJson | quote }}
   jwt-role.json: {{ $role | toJson | quote }}
+  jwt-workload-role.json: {{ $workloadRole | toJson | quote }}
   zz-jwt-authority.hcl: |
     initialize "iori_jwt_profile" {
-      request "config" {
+      request "workload_mount" {
         operation = "update"
-        path = "auth/iori-kind/config"
+        path = "sys/auth/iori-workload"
+        data = {
+          type = "jwt"
+          local = false
+          config = { case_sensitive_alias = true, token_type = "service" }
+        }
+      }
+      {{- range $mount, $mountedRole := dict "iori-kind" $role "iori-workload" $workloadRole }}
+      request {{ printf "%s_config" $mount | quote }} {
+        operation = "update"
+        path = {{ printf "auth/%s/config" $mount | quote }}
         data = {
           {{- range $field, $value := omit $config "jwks_ca_pem" }}
           {{ $field }} = {{ $value | toJson }}
@@ -53,13 +71,21 @@ data:
           skip_jwks_validation = true
         }
       }
-      request "role" {
+      request {{ printf "%s_role" $mount | quote }} {
         operation = "update"
-        path = "auth/iori-kind/role/kaname"
+        path = {{ printf "auth/%s/role/kaname" $mount | quote }}
         data = {
-          {{- range $field, $value := $role }}
+          {{- range $field, $value := omit $mountedRole "bound_claims" }}
           {{ $field }} = {{ $value | toJson }}
+          {{- end }}
+          {{- with $mountedRole.bound_claims }}
+          bound_claims = {
+            {{- range $claim, $value := . }}
+            {{ $claim }} = {{ $value | toJson }}
+            {{- end }}
+          }
           {{- end }}
         }
       }
+      {{- end }}
     }

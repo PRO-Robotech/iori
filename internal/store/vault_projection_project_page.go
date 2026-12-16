@@ -46,9 +46,13 @@ type VaultProjectionEnvironmentPage struct {
 const vaultProjectionRoster = `
 	FROM iori.environments AS e JOIN iori.applications AS a
 	USING (account_id, project_id, application_id)
+	CROSS JOIN LATERAL (SELECT ` + applicationConfirmationVersion + ` AS application_version,
+		` + environmentConfirmationVersion + ` AS environment_version) AS native
 	WHERE e.account_id = $1 AND e.project_id = $2 AND a.confirmed AND e.confirmed`
 
-const vaultProjectionEnvironmentFields = `SELECT e.application_id, e.environment_id, a.created_at, e.created_at`
+const vaultProjectionEnvironmentFields = `SELECT e.application_id, e.environment_id,
+	COALESCE(native.application_version, pg_catalog.date_trunc('second', a.created_at, 'UTC')),
+	COALESCE(native.environment_version, pg_catalog.date_trunc('second', e.created_at, 'UTC'))`
 
 // ReadVaultProjectionEnvironment reads one confirmed Environment and its
 // confirmed parent. An absent target also requires WAL confirmation.
@@ -79,13 +83,15 @@ func (s *Store) ReadVaultProjectionEnvironment(ctx context.Context, address Addr
 }
 
 // ReadVaultProjectionProjectEpoch fingerprints the ordered local roster and its
-// second-precision registration versions. The count and digest share one SQL snapshot.
+// exact registration versions. The count and digest share one SQL snapshot.
 func (s *Store) ReadVaultProjectionProjectEpoch(ctx context.Context, accountID, projectID string) (VaultProjectionProjectEpoch, error) {
 	const query = `SELECT count(*), 'sha256:' || pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(
 		COALESCE(pg_catalog.json_agg(pg_catalog.json_build_array(
 			e.application_id, e.environment_id,
-			EXTRACT(EPOCH FROM pg_catalog.date_trunc('second', a.created_at, 'UTC'))::bigint,
-			EXTRACT(EPOCH FROM pg_catalog.date_trunc('second', e.created_at, 'UTC'))::bigint
+				COALESCE(EXTRACT(EPOCH FROM native.application_version),
+					EXTRACT(EPOCH FROM pg_catalog.date_trunc('second', a.created_at, 'UTC'))::bigint),
+				COALESCE(EXTRACT(EPOCH FROM native.environment_version),
+					EXTRACT(EPOCH FROM pg_catalog.date_trunc('second', e.created_at, 'UTC'))::bigint)
 		) ORDER BY e.application_id COLLATE pg_catalog."C", e.environment_id COLLATE pg_catalog."C")::text, '[]'),
 		'UTF8')), 'hex')` + vaultProjectionRoster
 	address := Address{AccountID: accountID, ProjectID: projectID}
@@ -161,8 +167,8 @@ func scanVaultProjectionEnvironment(row pgx.Row) (VaultProjectionEnvironment, er
 		&environment.ApplicationVersion, &environment.EnvironmentVersion); err != nil {
 		return VaultProjectionEnvironment{}, err
 	}
-	environment.ApplicationVersion = environment.ApplicationVersion.UTC().Truncate(time.Second)
-	environment.EnvironmentVersion = environment.EnvironmentVersion.UTC().Truncate(time.Second)
+	environment.ApplicationVersion = environment.ApplicationVersion.UTC()
+	environment.EnvironmentVersion = environment.EnvironmentVersion.UTC()
 	return environment, nil
 }
 

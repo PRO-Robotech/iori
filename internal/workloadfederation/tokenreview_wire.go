@@ -80,12 +80,8 @@ func (status tokenReviewStatus) verify(assertion, issuer, audience string, pod P
 
 	// The native review authenticates the exact bytes. Its audience list is an
 	// intersection, so inspect those authenticated claims for a single audience.
-	_, payload, _ := strings.Cut(assertion, ".")
-	payload, _, _ = strings.Cut(payload, ".")
-	raw, err := base64.RawURLEncoding.Strict().DecodeString(payload)
-	defer clear(raw)
-	var claims nativeReviewClaims
-	if err != nil || !decodeUniqueReviewJSON(raw, &claims) ||
+	claims, ok := decodeNativeReviewClaims(assertion)
+	if !ok ||
 		claims.Issuer != issuer || claims.Subject != status.User.Username || !soleReviewValue(claims.Audiences, audience) ||
 		!jwsv1.ValidJTI(claims.JWTID) || !soleReviewValue(status.User.Extra[reviewCredentialID], "JTI="+claims.JWTID) ||
 		claims.Kubernetes.Namespace != pod.Namespace ||
@@ -96,6 +92,18 @@ func (status tokenReviewStatus) verify(assertion, issuer, audience string, pod P
 		return ReviewedToken{}, ErrTokenReviewDenied
 	}
 	return ReviewedToken{JWTID: claims.JWTID, ExpiresAt: time.Unix(claims.ExpiresAt, 0).UTC()}, nil
+}
+
+func decodeNativeReviewClaims(assertion string) (nativeReviewClaims, bool) {
+	_, payload, _ := strings.Cut(assertion, ".")
+	payload, _, _ = strings.Cut(payload, ".")
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(payload)
+	defer clear(raw)
+	var claims nativeReviewClaims
+	if err != nil || !decodeUniqueReviewJSON(raw, &claims) {
+		return nativeReviewClaims{}, false
+	}
+	return claims, true
 }
 
 func soleReviewValue(values []string, expected string) bool {

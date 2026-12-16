@@ -38,9 +38,13 @@ type ApprovedWorkloadPlan struct {
 // scope and component. Retry can only recover the identical approval.
 var ErrWorkloadPlanConflict = errors.New("approved workload plan conflicts with the saved scope")
 
-type ApprovedWorkloadPlanStore interface {
-	PutApprovedWorkloadPlan(context.Context, ApprovedWorkloadPlan) (ApprovedWorkloadPlan, error)
+type ApprovedWorkloadPlanReader interface {
 	FindApprovedWorkloadPlan(context.Context, WorkloadProfileQuery) (*ApprovedWorkloadPlan, error)
+}
+
+type ApprovedWorkloadPlanStore interface {
+	ApprovedWorkloadPlanReader
+	PutApprovedWorkloadPlan(context.Context, ApprovedWorkloadPlan) (ApprovedWorkloadPlan, error)
 }
 
 // ValidateWorkloadPlanSelection accepts an optional profile ID for a lookup.
@@ -58,6 +62,37 @@ func validateWorkloadPlanScope(query WorkloadProfileQuery) error {
 		return errMalformedEvidence
 	}
 	return nil
+}
+
+// NewWorkloadPlanApproval encodes a local plan for the same approval and readback
+// contract as the HTTP publisher. The store supplies both receipt timestamps.
+func NewWorkloadPlanApproval(installation string, plan WorkloadPlan) (ApprovedWorkloadPlan, error) {
+	if plan.Bindings == nil || plan.Render == nil {
+		return ApprovedWorkloadPlan{}, errMalformedEvidence
+	}
+	bindings := make([]bindingData, len(plan.Bindings))
+	for i, binding := range plan.Bindings {
+		bindings[i] = bindingData{Kind: binding.Kind, ID: binding.ID, Version: binding.Version, Slot: binding.Slot}
+	}
+	raw, err := json.Marshal(workloadPlanData{
+		ProfileID: plan.ProfileID, ClusterID: plan.ClusterID, NamespaceUID: plan.NamespaceUID, ServiceAccountUID: plan.ServiceAccountUID,
+		VaultAuthMount: plan.VaultAuthMount, VaultRole: plan.VaultRole, VaultAudience: plan.VaultAudience,
+		ACLDigest: plan.ACLDigest, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest,
+		Bindings: bindings, Render: plan.Render, DirectDelivery: plan.DirectDelivery,
+	})
+	if err != nil {
+		return ApprovedWorkloadPlan{}, errMalformedEvidence
+	}
+	record := ApprovedWorkloadPlan{
+		Selection: WorkloadProfileQuery{InstallationID: installation, Scope: plan.Scope, Target: plan.Target,
+			ComponentID: plan.ComponentID, ProfileID: plan.ProfileID},
+		Data: raw,
+	}
+	record.Data, err = CanonicalApprovedWorkloadPlan(record)
+	if err != nil {
+		return ApprovedWorkloadPlan{}, err
+	}
+	return record, nil
 }
 
 // CanonicalApprovedWorkloadPlan compares plans by their exact logical data.

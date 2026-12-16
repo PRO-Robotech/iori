@@ -13,8 +13,10 @@
   {{- fail "empty projection subjects require projectionCertificateAuth.closedBootstrap" -}}
 {{- end -}}
 {{- $read := dict "capabilities" (list "read") -}}
-{{- $metadata := dict -}}
-{{- $writer := dict -}}
+{{- $workloadPolicy := "sys/policies/acl/iori-workload-v1-soc*" -}}
+{{- $policyWrite := dict "capabilities" (list "read" "create" "update") -}}
+{{- $metadata := dict $workloadPolicy $read -}}
+{{- $writer := dict $workloadPolicy $policyWrite -}}
 {{- $seen := dict -}}
 {{- $native := dict -}}
 {{- $seenSub := dict -}}
@@ -53,7 +55,7 @@
     {{- fail "projection managed policies must be distinct" -}}
   {{- end -}}
   {{- $_ := set $metadata $policy $read -}}
-  {{- $_ := set $writer $policy (dict "capabilities" (list "read" "create" "update")) -}}
+  {{- $_ := set $writer $policy $policyWrite -}}
 {{- end -}}
 {{- range $group := .groupIds -}}
   {{- if not (and (kindIs "string" $group) (regexMatch $uuid $group) (ne $group "00000000-0000-0000-0000-000000000000")
@@ -64,7 +66,8 @@
   {{- $_ := set $metadata (printf "identity/group/id/%s" $group) $read -}}
 {{- end -}}
 {{- $writer = mergeOverwrite (deepCopy $metadata) $writer -}}
-{{- $profileRead := dict "sys/mounts/auth/iori-kind" $read "auth/iori-kind/config" $read "auth/iori-kind/role/kaname" $read -}}
+{{- $profileRead := dict "sys/mounts/auth/iori-kind" $read "auth/iori-kind/config" $read "auth/iori-kind/role/kaname" $read
+                         "sys/mounts/auth/iori-workload" $read "auth/iori-workload/config" $read "auth/iori-workload/role/kaname" $read -}}
 {{- $mount := "iori-projection-cert" -}}
 {{- $workloads := dict -}}
 {{- $verifierPaths := merge (dict (printf "sys/mounts/auth/%s" $mount) $read) (deepCopy $profileRead) -}}

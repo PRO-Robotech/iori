@@ -107,11 +107,12 @@ func (ControllerAccessToken) Format(state fmt.State, _ rune) {
 type ControllerCredentialMinter struct {
 	profile   ControllerCredentialProfile
 	client    *http.Client
+	jwks      *http.Client
 	key       *ecdsa.PrivateKey
 	federated func(context.Context) ([]byte, error)
 	keyExpiry time.Time
 	maxTTL    time.Duration
-	verifier  *ioricred.Verifier
+	verify    func(context.Context, string) (ioricred.Verified, error)
 }
 
 func (*ControllerCredentialMinter) Format(state fmt.State, _ rune) {
@@ -129,27 +130,27 @@ func OpenControllerCredentialMinter(cfg ControllerCredentialMinterConfig) (*Cont
 			return nil, errControllerConfiguration
 		}
 	}
-	minter, err := newControllerTokenMinter(cfg.Profile, cfg.Issuance, cfg.TokenKeys, cfg.ReadTokenKey, cfg.KeyExpiresAt, cfg.MaxTokenTTL)
+	minter, err := newControllerTokenMinter(cfg.Profile, cfg.Issuance, cfg.KeyExpiresAt, cfg.MaxTokenTTL)
 	if err != nil {
 		return nil, err
 	}
+	verification := controllerVerificationProfile(cfg.Profile)
+	verification.Keys, verification.ReadKeyPEM = cfg.TokenKeys, cfg.ReadTokenKey
+	verifier, err := ioricred.New(verification)
+	if err != nil {
+		minter.Close()
+		return nil, errControllerConfiguration
+	}
+	minter.verify = func(_ context.Context, bearer string) (ioricred.Verified, error) { return verifier.Verify(bearer) }
 	minter.key = key
 	return minter, nil
 }
 
-func newControllerTokenMinter(profile ControllerCredentialProfile, issuance ControllerEnrollmentHTTPSPeer, keys []ioricred.KeyConfig,
-	readKey func(string, int) ([]byte, error), expiresAt time.Time, maxTTL time.Duration,
+func newControllerTokenMinter(profile ControllerCredentialProfile, issuance ControllerEnrollmentHTTPSPeer, expiresAt time.Time, maxTTL time.Duration,
 ) (*ControllerCredentialMinter, error) {
 	if !profile.valid() || issuance.Origin != profile.Issuer ||
 		maxTTL < time.Second || maxTTL > controllerMaximumTTL || maxTTL%time.Second != 0 ||
 		!expiresAt.After(time.Now()) {
-		return nil, errControllerConfiguration
-	}
-	verifier, err := ioricred.New(ioricred.Config{
-		Issuer: profile.Issuer, Audience: profile.Audience, Keys: keys, ReadKeyPEM: readKey,
-		ServiceAccountClients: map[string]string{profile.ClientID: profile.ServiceAccountID},
-	})
-	if err != nil {
 		return nil, errControllerConfiguration
 	}
 	client, err := newControllerHTTPSClient(issuance)
@@ -157,10 +158,20 @@ func newControllerTokenMinter(profile ControllerCredentialProfile, issuance Cont
 		return nil, err
 	}
 	return &ControllerCredentialMinter{profile: profile, client: client,
-		keyExpiry: expiresAt, maxTTL: maxTTL, verifier: verifier}, nil
+		keyExpiry: expiresAt, maxTTL: maxTTL}, nil
 }
 
-func (m *ControllerCredentialMinter) Close() { m.client.CloseIdleConnections() }
+func controllerVerificationProfile(profile ControllerCredentialProfile) ioricred.Config {
+	return ioricred.Config{Issuer: profile.Issuer, Audience: profile.Audience,
+		ServiceAccountClients: map[string]string{profile.ClientID: profile.ServiceAccountID}}
+}
+
+func (m *ControllerCredentialMinter) Close() {
+	m.client.CloseIdleConnections()
+	if m.jwks != nil {
+		m.jwks.CloseIdleConnections()
+	}
+}
 
 // Mint presents one fresh assertion to native Kaname for the exact profile
 // audience and verifies the signed result before use.
@@ -179,7 +190,7 @@ func (m *ControllerCredentialMinter) Mint(ctx context.Context) (ControllerAccess
 		return ControllerAccessToken{}, errControllerExchange
 	}
 	defer clear(raw)
-	return m.verifyAccessToken(raw, started)
+	return m.verifyAccessToken(ctx, raw, started)
 }
 
 func (m *ControllerCredentialMinter) credentialForm(ctx context.Context, started time.Time) (url.Values, error) {
@@ -231,7 +242,7 @@ func (m *ControllerCredentialMinter) clientAssertion(issuedAt time.Time) (string
 	return payload + "." + encoding.EncodeToString(signature[:]), nil
 }
 
-func (m *ControllerCredentialMinter) verifyAccessToken(raw []byte, started time.Time) (ControllerAccessToken, error) {
+func (m *ControllerCredentialMinter) verifyAccessToken(ctx context.Context, raw []byte, started time.Time) (ControllerAccessToken, error) {
 	var response struct {
 		AccessToken string `json:"access_token"`
 		TokenType   string `json:"token_type"`
@@ -242,7 +253,7 @@ func (m *ControllerCredentialMinter) verifyAccessToken(raw []byte, started time.
 		response.ExpiresIn <= 0 || response.ExpiresIn > int64(m.maxTTL/time.Second) {
 		return ControllerAccessToken{}, errControllerExchange
 	}
-	verified, err := m.verifier.Verify(response.AccessToken)
+	verified, err := m.verify(ctx, response.AccessToken)
 	if err != nil || verified.Credential.SubjectID != m.profile.SubjectID() || verified.Credential.ClientID != m.profile.ClientID ||
 		!verified.ExpiresAt.After(time.Now()) || verified.ExpiresAt.After(m.keyExpiry) {
 		return ControllerAccessToken{}, errControllerExchange
@@ -254,8 +265,14 @@ func (m *ControllerCredentialMinter) verifyAccessToken(raw []byte, started time.
 		ExpiresAt int64    `json:"exp"`
 	}
 	// The same compact token above has already passed signature and strict JSON verification.
+	// Select exact claim names, as the signature verifier does.
 	parts := strings.SplitN(response.AccessToken, ".", 3)
-	if !decodeBootstrapPart(parts[1], &claims) || !slices.Equal(claims.Audience, []string{m.profile.Audience}) ||
+	var fields map[string]json.RawMessage
+	if !decodeBootstrapPart(parts[1], &fields) ||
+		json.Unmarshal(fields["aud"], &claims.Audience) != nil ||
+		json.Unmarshal(fields["kaname_account_id"], &claims.AccountID) != nil ||
+		json.Unmarshal(fields["iat"], &claims.IssuedAt) != nil || json.Unmarshal(fields["exp"], &claims.ExpiresAt) != nil ||
+		!slices.Equal(claims.Audience, []string{m.profile.Audience}) ||
 		claims.AccountID != m.profile.AccountID || claims.IssuedAt < started.Add(-30*time.Second).Unix() ||
 		claims.IssuedAt > time.Now().Add(30*time.Second).Unix() || claims.ExpiresAt-claims.IssuedAt != response.ExpiresIn {
 		return ControllerAccessToken{}, errControllerExchange

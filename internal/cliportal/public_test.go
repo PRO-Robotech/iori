@@ -17,9 +17,13 @@ import (
 func TestPublicCLILoginIsolation(t *testing.T) {
 	const primaryOrigin = "https://iori.example.test"
 	const vaultOrigin = "https://vault-login.example.test:8445"
+	const registrationOrigin = "https://registration-login.example.test"
 	expires := time.Now().Add(4 * time.Minute)
 	primaryBackend, vaultBackend := newBridgeBackend("fixture-primary", expires), newBridgeBackend("fixture-vault", expires)
 	vaultBackend.grant.Identity.ClientID, vaultBackend.grant.Identity.Audience = "fixture-vault-client", "https://vault.example.test"
+	registrationBackend := newBridgeBackend("fixture-registration", expires)
+	registrationBackend.grant.Identity.ClientID = "fixture-registration-client"
+	registrationBackend.grant.Identity.Audience = "https://kaname.portal.test"
 	newStore := func(origin string) *SessionStore {
 		t.Helper()
 		store, err := NewSessionStore(SessionConfig{PortalOrigin: origin, APIOrigins: []string{primaryOrigin}, AllowedACRs: []string{"2"}})
@@ -37,7 +41,14 @@ func TestPublicCLILoginIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	login, err := NewPublicLogin(primary, vault)
+	registration, err := NewLoginHandler(registrationOrigin, newStore(registrationOrigin), registrationBackend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPublicLogin(primary, vault, registration, vault); err == nil {
+		t.Fatal("duplicate login-only origin was accepted")
+	}
+	login, err := NewPublicLogin(primary, vault, registration)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,12 +81,13 @@ func TestPublicCLILoginIsolation(t *testing.T) {
 	for _, path := range []string{"/iori/v1/applications", "/operations/test", revisionScriptPath,
 		"/environments/ien-00000000000000000/revisions/1", "/cli/v10/sessions", "/cli/v1/unknown"} {
 		request(http.MethodGet, vaultOrigin+path, "", nil, http.StatusNotFound)
+		request(http.MethodGet, registrationOrigin+path, "", nil, http.StatusNotFound)
 	}
 	request(http.MethodGet, "https://other.example.test/iori/v1/applications", "", nil, http.StatusNotFound)
 	request(http.MethodPost, "https://other.example.test"+sessionsPath, "", nil, http.StatusNotFound)
 	request(http.MethodPost, "http://iori.example.test"+sessionsPath, "", nil, http.StatusNotFound)
 	request(http.MethodPost, vaultOrigin+"/cli/v1/%73essions", "", nil, http.StatusNotFound)
-	for _, pair := range [][2]string{{primaryOrigin, vaultOrigin}, {vaultOrigin, primaryOrigin}} {
+	for _, pair := range [][2]string{{primaryOrigin, registrationOrigin}, {vaultOrigin, primaryOrigin}, {registrationOrigin, vaultOrigin}} {
 		origin, other := pair[0], pair[1]
 		data := fmt.Sprintf(`{"apiOrigin":%q,"callback":%q,"state":%q,"codeChallenge":%q,"acr":"2"}`,
 			primaryOrigin, "http://127.0.0.1:12345/iori-cli/"+s256("callback"), s256("state"), s256("challenge"))
@@ -100,7 +112,7 @@ func TestPublicCLILoginIsolation(t *testing.T) {
 		request(http.MethodGet, origin+callback, "", cookies[0], http.StatusSeeOther)
 		request(http.MethodGet, origin+callback, "", cookies[0], http.StatusNotFound)
 	}
-	if primaryBackend.exchanges.Load() != 1 || vaultBackend.exchanges.Load() != 1 {
+	if primaryBackend.exchanges.Load() != 1 || vaultBackend.exchanges.Load() != 1 || registrationBackend.exchanges.Load() != 1 {
 		t.Fatal("the authorization code reached the wrong client or was exchanged more than once")
 	}
 }

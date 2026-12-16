@@ -80,10 +80,27 @@ message CreateEnvironmentRequest {
   optional string name = 2;
 }
 
-// Компактное свидетельство сверяется с канонической целью и живой регистрацией Kaname.
+// Клиент передаёт либо подписанное свидетельство, либо точную версию своей регистрации в Kaname.
 message ConfirmRegistrationInput {
   string catalog_revision = 1;
   string registration_proof = 2;
+  google.protobuf.Timestamp kaname_source_version = 3;
+}
+
+message EnrollWorkloadIdentityInput {
+  string cluster_id = 1;
+  string service_account_id = 2;
+  string client_id = 3;
+  string kaname_operation_id = 4;
+  google.protobuf.Timestamp expires_at = 5;
+  // Пустой идентификатор означает первую привязку. При замене укажите текущий ключ.
+  string expected_client_id = 6;
+}
+
+message WorkloadEnrollmentReceipt {
+  google.protobuf.Timestamp committed_at = 1;
+  ApplicationAddress application = 2;
+  string result = 3;
 }
 
 message ApplicationReservationReceipt {
@@ -266,6 +283,18 @@ message ControllerTarget {
   TrustedBuildState trusted_build_state = 9;
   // The accepted proof set for the exact active trusted-build transition.
   TrustedBuildBarrierActivation active_trusted_build_barrier = 10;
+  // Current federation metadata for the authenticated controller's active target.
+  LiveWorkloadIdentity live_workload_identity = 11;
+}
+
+// Credential identifiers from the installation's application enrollment.
+// The Kubernetes object's identity and proof of token possession are separate.
+message LiveWorkloadIdentity {
+  string cluster_id = 1;
+  string service_account_id = 2;
+  string client_id = 3;
+  string audience = 4;
+  google.protobuf.Timestamp expires_at = 5;
 }
 
 message TrustedBuildState {

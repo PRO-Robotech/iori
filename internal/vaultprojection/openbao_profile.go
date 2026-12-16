@@ -17,6 +17,11 @@ import (
 
 const maxOpenBaoTokenTTLSeconds = 60
 
+const (
+	OpenBaoWorkloadMount = "iori-workload"
+	openBaoWorkloadClaim = "kaname_sa_key_id"
+)
+
 // OpenBaoJWTProfile pins a one-shot JWT role and the native mount used by
 // guarded inline authentication. Effective policies come from provisioned
 // identities and the verified ACL projection.
@@ -56,6 +61,15 @@ func (p OpenBaoJWTProfile) valid(namespace string) bool {
 		}
 	}
 	return true
+}
+
+func validOpenBaoWorkloadProfile(namespace string, user, workload *OpenBaoJWTProfile) bool {
+	return user != nil && workload.valid(namespace) && workload.AuthMount == OpenBaoWorkloadMount &&
+		user.AuthMount != OpenBaoWorkloadMount && workload.Role == "kaname" && !workload.Local &&
+		user.MountAccessor != workload.MountAccessor && user.NamespaceID == workload.NamespaceID &&
+		user.Issuer == workload.Issuer && user.JWKSURL == workload.JWKSURL && user.JWKSCAPEM == workload.JWKSCAPEM &&
+		slices.Equal(sortedCopy(user.SupportedAlgorithms), sortedCopy(workload.SupportedAlgorithms)) &&
+		len(workload.Audiences) == 1 && !user.AllowsAudience(workload.Audiences[0])
 }
 
 func sortedCopy(values []string) []string {
@@ -98,6 +112,7 @@ type openBaoJWTRoleData struct {
 	BoundAudiences        []string                   `json:"bound_audiences"`
 	BoundSubject          string                     `json:"bound_subject"`
 	BoundClaims           map[string]json.RawMessage `json:"bound_claims"`
+	BoundClaimsType       string                     `json:"bound_claims_type"`
 	GroupsClaim           *string                    `json:"groups_claim"`
 	ClaimMappings         map[string]string          `json:"claim_mappings"`
 	OAuthMetadata         []string                   `json:"oauth2_metadata"`
@@ -115,8 +130,16 @@ type openBaoJWTRoleData struct {
 	VerboseOIDCLogging    bool                       `json:"verbose_oidc_logging"`
 }
 
-func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context) error {
-	p := c.openBao
+// VerifyWorkloadProfile opens only the exact role and issuer readback. A native
+// workload policy does not require creating an Identity entity or alias first.
+func (c *VaultMetadataClient) VerifyWorkloadProfile(ctx context.Context) error {
+	if c == nil || c.openBaoWorkload == nil {
+		return errVaultMetadataConfig
+	}
+	return c.verifyOpenBaoProfile(ctx, c.openBaoWorkload, true)
+}
+
+func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context, p *OpenBaoJWTProfile, workload bool) error {
 	var mount openBaoAuthMountData
 	found, err := c.readData(ctx, "/v1/sys/mounts/auth/"+p.AuthMount, vaultProfileRead, &mount)
 	if err != nil {
@@ -147,14 +170,24 @@ func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if !found || role.RoleType != "jwt" || role.UserClaim != "sub" || role.UserClaimPointer == nil || *role.UserClaimPointer ||
-		!slices.Equal(sortedCopy(role.BoundAudiences), p.Audiences) || role.BoundSubject != "" || len(role.BoundClaims) != 0 ||
+	if !found || role.RoleType != "jwt" || role.UserClaimPointer == nil || *role.UserClaimPointer ||
+		!slices.Equal(sortedCopy(role.BoundAudiences), p.Audiences) || role.BoundSubject != "" ||
 		role.GroupsClaim == nil || *role.GroupsClaim != "" || len(role.ClaimMappings) != 0 || len(role.OAuthMetadata) != 0 ||
-		role.TokenPolicies == nil || len(role.TokenPolicies) != 0 || role.TemplateTokenPolicies == nil || *role.TemplateTokenPolicies ||
+		role.TokenPolicies == nil || role.TemplateTokenPolicies == nil || *role.TemplateTokenPolicies != workload ||
 		!role.NoDefaultPolicy || role.TokenType != "service" || role.TokenTTL != p.TokenTTLSeconds ||
 		role.TokenExplicitMaxTTL != p.TokenTTLSeconds || role.TokenMaxTTL == nil ||
 		(*role.TokenMaxTTL != 0 && *role.TokenMaxTTL != p.TokenTTLSeconds) || role.TokenPeriod == nil || *role.TokenPeriod != 0 ||
 		role.ClockSkewLeeway != -1 || role.ExpirationLeeway != -1 || role.NotBeforeLeeway != -1 || role.VerboseOIDCLogging {
+		return errVaultMetadataDrift
+	}
+	if workload {
+		var principal string
+		if role.UserClaim != openBaoWorkloadClaim || role.BoundClaimsType != "string" || len(role.BoundClaims) != 1 ||
+			json.Unmarshal(role.BoundClaims["kaname_principal_type"], &principal) != nil || principal != "service_account" ||
+			!slices.Equal(role.TokenPolicies, []string{workloadPolicyPrefix + "{{." + openBaoWorkloadClaim + "}}"}) {
+			return errVaultMetadataDrift
+		}
+	} else if role.UserClaim != "sub" || len(role.BoundClaims) != 0 || len(role.TokenPolicies) != 0 {
 		return errVaultMetadataDrift
 	}
 	return nil

@@ -165,7 +165,8 @@ func browserLogin(ctx context.Context, configured profile, options loginOptions,
 		!strings.HasPrefix(verified.Credential.SubjectID, "user:") || verified.Credential.ClientID != configured.PortalClientID ||
 		!acrlevel.Satisfies(verified.ACR, options.acr) ||
 		(options.vault && (len(receipt.AccessToken) > ioriclient.MaxOriginalBearerBytes ||
-			!directVaultAudience(receipt.AccessToken, configured.Audience))) {
+			!directKanameAudience(receipt.AccessToken, configured.Audience))) ||
+		(options.registration && !directKanameAudience(receipt.AccessToken, configured.Audience)) {
 		return storedCredential{}, errPortalIdentity
 	}
 	return storedCredential{APIOrigin: apiOrigin, PortalOrigin: portalOrigin, AccessToken: receipt.AccessToken,
