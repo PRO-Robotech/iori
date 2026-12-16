@@ -283,7 +283,7 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	}
 	var factories []assignmentcontroller.InstallationWorkloadFactory
 	if workload != nil {
-		factory, err := workload.factory(ctx, cfg, transport, journal, reader)
+		factory, err := workload.factory(ctx, cfg, transport, journal, reader, reporter)
 		if err != nil {
 			closeAll()
 			return nil, err
@@ -592,16 +592,9 @@ func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControlle
 ) ([]assignmentcontroller.OrdinaryStatusProfile, error) {
 	profiles := make([]assignmentcontroller.OrdinaryStatusProfile, 0, len(env.OrdinaryStatus))
 	for _, status := range env.OrdinaryStatus {
-		observerTrust, observerPin, err := loadControllerEndpoint(status.Observer, min(cfg.Timeout.Value(), 15*time.Second))
+		observerTrust, readbackTrust, err := loadOrdinaryStatusTransports(status.Observer, status.Readback, cfg.Timeout.Value(), origins, identities)
 		if err != nil {
 			return nil, err
-		}
-		readbackTrust, readbackPin, err := loadControllerEndpoint(status.Readback, min(cfg.Timeout.Value(), 3*time.Second))
-		if err != nil {
-			return nil, err
-		}
-		if !claimControllerEndpoint(observerPin, origins, identities) || !claimControllerEndpoint(readbackPin, origins, identities) {
-			return nil, errors.New("ordinary status requires distinct observer and readback origins and mTLS identities")
 		}
 		observer, err := newOrdinaryStatusObserver(observerTrust, cfg.InstallationID,
 			store.Address(env.Address), status.EvidenceTargetID, status.ComponentID)
@@ -619,6 +612,23 @@ func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControlle
 		})
 	}
 	return profiles, nil
+}
+
+func loadOrdinaryStatusTransports(observer, readback ReadOwner, budget time.Duration,
+	origins, identities map[string]bool,
+) (ownerhttp.Config, ownerhttp.Config, error) {
+	observerTrust, observerPin, err := loadControllerEndpoint(observer, min(budget, 15*time.Second))
+	if err != nil {
+		return ownerhttp.Config{}, ownerhttp.Config{}, err
+	}
+	readbackTrust, readbackPin, err := loadControllerEndpoint(readback, min(budget, 3*time.Second))
+	if err != nil {
+		return ownerhttp.Config{}, ownerhttp.Config{}, err
+	}
+	if !claimControllerEndpoint(observerPin, origins, identities) || !claimControllerEndpoint(readbackPin, origins, identities) {
+		return ownerhttp.Config{}, ownerhttp.Config{}, errors.New("ordinary status requires distinct observer and readback origins and mTLS identities")
+	}
+	return observerTrust, readbackTrust, nil
 }
 
 func bindControllerNativeSampler(bound *rolloutbridge.SampleClient, boundPin controllerEndpointPin, native ReadOwner,

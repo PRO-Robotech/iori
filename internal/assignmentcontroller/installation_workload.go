@@ -10,6 +10,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/rolloutsampler"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -30,10 +31,20 @@ type InstallationWorkloadFactory struct {
 // OwnerBinding pins the installed owner configuration independently of its
 // Deployment UID. An optional Release closes this enrollment's resources.
 type InstallationWorkloadEnrollment struct {
-	Slot         InitialWorkloadSlot
-	Owner        Owner
-	OwnerBinding string
-	Release      func()
+	Slot           InitialWorkloadSlot
+	Owner          Owner
+	OwnerBinding   string
+	StatusReporter StatusReporter
+	Status         *InstallationWorkloadStatus
+	Release        func()
+}
+
+// InstallationWorkloadStatus provides the observer and snapshot reader for the
+// exact enrollment. The controller pins the native lifetimes from its durable
+// creation receipt, after the slot and owner gates have been confirmed.
+type InstallationWorkloadStatus struct {
+	Observer OrdinaryStatusObserver
+	Readback rolloutsampler.RuntimeReader
 }
 
 // The installation template can describe a logical owner without an endpoint.
@@ -83,6 +94,16 @@ func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment En
 	if prepared.Slot.TargetID != owner.Target.TargetID || !prepared.Slot.Creator.MatchesProfileIdentity(identity) {
 		return Enrollment{}, errInitialSlotEnrollment
 	}
+	if prepared.StatusReporter != nil {
+		enrollment.StatusReporter = prepared.StatusReporter
+	}
+	if prepared.Status != nil {
+		if enrollment.StatusReporter == nil || prepared.Status.Observer == nil || prepared.Status.Readback == nil {
+			return Enrollment{}, errOrdinaryStatusEvidence
+		}
+		status := *prepared.Status
+		enrollment.installationStatus = &status
+	}
 	prepared.Slot.PublishBinding = true
 	material := "iori/installation-initial-workload/v1\x00" + enrollment.Binding + "\x00" + prepared.OwnerBinding
 	enrollment.Binding = fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(material)))
@@ -98,6 +119,34 @@ func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment En
 	keep = true
 	enrollment.releaseInstallationOwner = prepared.Release
 	return enrollment, nil
+}
+
+func (c *Controller) installationStatusProfile(enrollment Enrollment, p pair) (OrdinaryStatusProfile, error) {
+	if !enrollment.installationInitialWorkload || enrollment.installationPair != p || len(enrollment.Owners) != 1 ||
+		enrollment.InitialWorkloadSlot == nil || enrollment.installationStatus == nil {
+		return OrdinaryStatusProfile{}, errOrdinaryStatusEvidence
+	}
+	owner := enrollment.Owners[0]
+	receipt, err := ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
+		workloadfence.Pair{Generation: p.Generation, Revision: p.Revision, TargetsDigest: p.Digest})
+	if err != nil {
+		return OrdinaryStatusProfile{}, err
+	}
+	creator := enrollment.InitialWorkloadSlot.Creator
+	object := receipt.Object
+	pin, _, err := creator.EnrollmentBinding(owner.Address.AccountID, owner.Address.ApplicationID)
+	pin.UID = object.UID
+	identity := kubeobserve.ProfileIdentityQuery{ClusterID: object.ClusterID, AccountID: object.Namespace,
+		ApplicationID: owner.Address.ApplicationID, NamespaceUID: kubeobserve.UID(object.NamespaceUID),
+		ServiceAccountUID: kubeobserve.UID(receipt.ServiceAccountUID)}
+	if err != nil || object != pin || !creator.MatchesProfileIdentity(identity) {
+		return OrdinaryStatusProfile{}, errOrdinaryStatusEvidence
+	}
+	return OrdinaryStatusProfile{
+		ComponentID: owner.OrdinaryWorkloadComponentID, EvidenceTargetID: owner.Target.TargetID,
+		ClusterID: object.ClusterID, NamespaceUID: object.NamespaceUID, DeploymentUID: object.UID,
+		Observer: enrollment.installationStatus.Observer, Readback: enrollment.installationStatus.Readback,
+	}, nil
 }
 
 func (c *Controller) installationWorkloadIdentity(ctx context.Context, enrollment Enrollment, live snapshot) (kubeobserve.ProfileIdentityQuery, error) {

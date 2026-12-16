@@ -62,6 +62,16 @@ func TestAssignmentControllerInstallationWorkloadStartsWithoutTenantEnrollments(
 		{name: "wrong WAL endpoint", edit: func(c *assignmentControllerConfig) {
 			c.AccountTemplate.Owners[0].EmbeddedWorkload.WAL.Owner.Origin = c.Iori.Connection.Origin
 		}, want: "distinct pinned endpoints and mTLS identities"},
+		{name: "shared status origin", edit: func(c *assignmentControllerConfig) {
+			profile := installationWorkloadStatusConfig(t)
+			profile.Readback.Origin = profile.Observer.Origin
+			c.AccountTemplate.InstallationWorkload.OrdinaryStatus = profile
+		}, want: "distinct observer and readback origins and mTLS identities"},
+		{name: "shared status client identity", edit: func(c *assignmentControllerConfig) {
+			profile := installationWorkloadStatusConfig(t)
+			profile.Readback.TLS = profile.Observer.TLS
+			c.AccountTemplate.InstallationWorkload.OrdinaryStatus = profile
+		}, want: "distinct observer and readback origins and mTLS identities"},
 		{name: "invalid federation time", edit: func(c *assignmentControllerConfig) {
 			c.Iori.FederatedCredential.TrustExpiresAt = "next year"
 		}, want: "trust expiry must be an RFC3339 time"},
@@ -140,9 +150,19 @@ func TestAssignmentControllerInstallationWorkloadFactoryUsesConfirmedLifetimes(t
 	if err != nil {
 		t.Fatal(err)
 	}
+	baseline, err := cfg.loadInstallationWorkload(t.Context(), pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(baseline.embedded.close)
+	cfg.AccountTemplate.InstallationWorkload.OrdinaryStatus = installationWorkloadStatusConfig(t)
 	profile, err := cfg.loadInstallationWorkload(t.Context(), pin)
 	if err != nil {
 		t.Fatal(err)
+	}
+	t.Cleanup(profile.embedded.close)
+	if profile.embedded.pin.EmbeddedBinding != baseline.embedded.pin.EmbeddedBinding {
+		t.Fatal("enabling observation changed the durable slot binding")
 	}
 	journal, err := assignmentcontroller.OpenJournal(cfg.StateDirectory)
 	if err != nil {
@@ -150,7 +170,7 @@ func TestAssignmentControllerInstallationWorkloadFactoryUsesConfirmedLifetimes(t
 	}
 	t.Cleanup(func() { _ = journal.Close() })
 	factory, err := profile.factory(t.Context(), cfg,
-		controllerclient.Config{ControllerID: cfg.Iori.ControllerID, AccountID: cfg.Iori.AccountID}, journal, nil)
+		controllerclient.Config{ControllerID: cfg.Iori.ControllerID, AccountID: cfg.Iori.AccountID}, journal, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +183,8 @@ func TestAssignmentControllerInstallationWorkloadFactoryUsesConfirmedLifetimes(t
 	component := profile.owner.WorkloadComponentID
 	built, err := factory.Build(t.Context(), scope, component, identity)
 	if err != nil || built.Release == nil || !built.Slot.Creator.MatchesProfileIdentity(identity) || built.Owner.Scope != scope ||
-		built.OwnerBinding != profile.embedded.pin.EmbeddedBinding {
+		built.OwnerBinding != profile.embedded.pin.EmbeddedBinding || built.Status == nil ||
+		built.Status.Observer == nil || built.Status.Readback == nil {
 		t.Fatalf("could not build the exact dormant slot for the proven pair: %+v %v", built.Owner, err)
 	}
 	defer built.Release()
@@ -189,6 +210,20 @@ func TestAssignmentControllerInstallationWorkloadFactoryUsesConfirmedLifetimes(t
 	if _, err := factory.Build(t.Context(), scope, component, identity); err == nil {
 		t.Fatal("foreign native identity built the protected owner")
 	}
+}
+
+func installationWorkloadStatusConfig(t *testing.T) *assignmentInstallationStatus {
+	t.Helper()
+	dir := protectedFixtureDir(t)
+	caFile, caKey := writeTLSFiles(t, dir)
+	endpoint := func(name string, serial int64) ReadOwner {
+		return ReadOwner{
+			Origin: "https://" + name + ".fixture.test", PeerURI: "spiffe://fixture.test/" + name + "/server",
+			TLS: effectTestCertificate(t, dir, caFile, caKey, name+"-client", "spiffe://fixture.test/"+name+"/client",
+				x509.ExtKeyUsageClientAuth, serial),
+		}
+	}
+	return &assignmentInstallationStatus{Observer: endpoint("observer", 5), Readback: endpoint("readback", 6)}
 }
 
 func TestAssignmentControllerInstallationWorkloadCredentialChecksRotation(t *testing.T) {

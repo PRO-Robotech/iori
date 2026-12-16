@@ -10,15 +10,192 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+func TestInstallationWorkloadReportsPendingWithoutEvidence(t *testing.T) {
+	f := newInstallationWorkloadFixture(t)
+	reports := 0
+	f.template.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+		reports++
+		report := request.GetReport()
+		if request.GetEnvironmentId() != f.enrollment.Address.EnvironmentID || report.GetAssignmentGeneration() != 1 ||
+			report.GetSpecRevision() != 1 || report.GetSequence() != 1 || len(report.GetComponents()) != 1 {
+			t.Fatalf("first installation status was not bound to the activated declaration: %v", request)
+		}
+		row := report.GetComponents()[0]
+		if row.GetComponentId() != "worker" || row.GetState() != "pending" || len(row.GetReadyInstances()) != 0 || row.GetRoute() != nil ||
+			len(report.GetDiagnostics()) != 1 || report.GetDiagnostics()[0].GetStage() != "verify_instances" {
+			t.Fatalf("installation claimed evidence without an observer: %v", report)
+		}
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		result, err := statusevidence.Evaluate(t.Context(), nil, statusevidence.Query{
+			Address: store.Address(f.enrollment.Address), Spec: f.live.GetCurrent(), DesiredRevision: 1,
+			InitialWorkloadPlacement: true, Now: now,
+		}, report)
+		if err != nil || result.Complete || result.Terminal || result.Observation == nil {
+			t.Fatalf("service evidence contract rejected protected pending status: result=%+v error=%v", result, err)
+		}
+		return statusReply(t, f.fixture, request, now, store.ResultAccepted, nil), nil
+	})
+	f.open()
+	f.poll(nil)
+	if reports != 1 || len(f.reports) != 1 || f.posts.Load() != 1 {
+		t.Fatalf("expected one pending observation after native creation and activation: status reports=%d, barriers=%d, creates=%d",
+			reports, len(f.reports), f.posts.Load())
+	}
+}
+
+func TestInstallationWorkloadReportsReadyAndReplaysAfterRestart(t *testing.T) {
+	f := newInstallationWorkloadFixture(t)
+	observer := installationStatusFixture(f)
+	var original *ioriv1.ReportStatusRequest
+	var originalKey string
+	attempts := 0
+	reporter := statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
+		attempts++
+		if original == nil {
+			report := request.GetReport()
+			row := routedReportComponent(t, report, "worker")
+			if report.GetSequence() != 1 || report.GetAssignmentGeneration() != 1 || report.GetSpecRevision() != 1 ||
+				!report.GetObservedAt().AsTime().Equal(observer.at) || row.GetState() != "ready" || row.GetRoute() != nil ||
+				len(row.GetReadyInstances()) != 1 || row.GetReadyInstances()[0].GetInstanceId() != "installation-pod" ||
+				len(report.GetDiagnostics()) != 0 {
+				t.Fatalf("unexpected ready report: %v", report)
+			}
+			if !f.owners[0].open || len(f.reports) != 1 || f.record().Object.UID != "deployment-a" {
+				t.Fatal("observation escaped the native receipt or activation boundary")
+			}
+			original, originalKey = proto.CloneOf(request), key
+			return nil, errTransportLost
+		}
+		if key != originalKey || !proto.Equal(request, original) {
+			t.Fatal("restart did not reuse the frozen status intent")
+		}
+		return statusReply(t, f.fixture, request, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
+	})
+	f.editEnrollment = func(prepared *InstallationWorkloadEnrollment) {
+		prepared.StatusReporter = reporter
+		prepared.Status = &InstallationWorkloadStatus{Observer: observer, Readback: observer}
+	}
+	f.open()
+	f.poll(errTransportLost)
+	observer.beginErr = errOrdinaryStatusEvidence
+	f.restart()
+	f.open()
+	f.controller.Poll(t.Context(), func(event Event) { t.Fatalf("unexpected resume event: %+v", event) })
+	if attempts != 2 || observer.begins != 1 || observer.finishes != 1 || observer.reads != 1 || f.posts.Load() != 1 {
+		t.Fatalf("restart resampled or recreated the slot: attempts=%d, begins=%d, finishes=%d, reads=%d, creates=%d",
+			attempts, observer.begins, observer.finishes, observer.reads, f.posts.Load())
+	}
+	owner := f.enrollment.Owners[0]
+	if query := observer.query; query.InstallationID != owner.InstallationID || query.TargetID != owner.Target.TargetID ||
+		query.ComponentID != owner.OrdinaryWorkloadComponentID || query.Scope.Address != store.Address(owner.Address) ||
+		query.Scope.AssignmentGeneration != 1 || query.Scope.SpecRevision != 1 || query.Scope.ProtectedTargetsDigest != f.live.ProtectedTargetsDigest {
+		t.Fatalf("observer received another scope: %+v", query)
+	}
+}
+
+func TestInstallationWorkloadNeverInitializesStatusFromAnActiveAssignment(t *testing.T) {
+	f := newInstallationWorkloadFixture(t)
+	f.open()
+	f.poll(nil)
+	f.restart()
+	observer := installationStatusFixture(f)
+	f.editEnrollment = func(prepared *InstallationWorkloadEnrollment) {
+		prepared.Status = &InstallationWorkloadStatus{Observer: observer, Readback: observer}
+		prepared.StatusReporter = statusReportFunc(func(context.Context, *ioriv1.ReportStatusRequest, string) (*operation.Operation, error) {
+			t.Fatal("active assignment without a protected status cursor submitted a report")
+			return nil, nil
+		})
+	}
+	f.open()
+	f.poll(errStatusRecovery)
+	if observer.begins != 0 || len(f.reports) != 1 || f.posts.Load() != 1 {
+		t.Fatal("recovery without a status cursor sampled, reactivated or recreated the workload")
+	}
+}
+
+func TestInstallationWorkloadRefusesUnverifiedOrWithdrawnEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		change func(*installationWorkloadFixture, *ordinaryStatusFixture)
+		want   error
+		posts  int
+	}{
+		{"observer unavailable", func(_ *installationWorkloadFixture, observer *ordinaryStatusFixture) {
+			observer.beginErr = errOrdinaryStatusEvidence
+		}, errOrdinaryStatusEvidence, 1},
+		{"different Deployment lifetime", func(_ *installationWorkloadFixture, observer *ordinaryStatusFixture) {
+			mutate := observer.changeFacts
+			observer.changeFacts = func(input *effectreadback.NativeWorkloadSnapshotInput) {
+				mutate(input)
+				input.Instances[0].WorkloadUID = "foreign-deployment"
+			}
+		}, errOrdinaryStatusEvidence, 1},
+		{"different assignment generation", func(f *installationWorkloadFixture, observer *ordinaryStatusFixture) {
+			observer.changeSnapshot = func(_ *effectreadback.WorkloadSnapshot) {
+				f.live.Target.Generation++
+				f.live.TrustedBuildState.AssignmentGeneration++
+			}
+		}, errTargetChanged, 0},
+		{"different declaration revision", func(f *installationWorkloadFixture, observer *ordinaryStatusFixture) {
+			observer.changeSnapshot = func(_ *effectreadback.WorkloadSnapshot) {
+				f.setRevision(2)
+				f.live.Target.Mode = activeMode
+			}
+		}, errTargetChanged, 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newInstallationWorkloadFixture(t)
+			observer := installationStatusFixture(f)
+			test.change(f, observer)
+			attempts := 0
+			f.editEnrollment = func(prepared *InstallationWorkloadEnrollment) {
+				prepared.Status = &InstallationWorkloadStatus{Observer: observer, Readback: observer}
+				prepared.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+					attempts++
+					report := request.GetReport()
+					row := routedReportComponent(t, report, "worker")
+					if row.GetState() != "pending" || len(row.GetReadyInstances()) != 0 || len(report.GetDiagnostics()) != 1 {
+						t.Fatalf("unverified evidence was reported: %v", report)
+					}
+					return statusReply(t, f.fixture, request, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
+				})
+			}
+			f.open()
+			f.poll(test.want)
+			if attempts != test.posts || observer.begins != 1 {
+				t.Fatalf("native observation crossed the wrong reporting boundary: posts=%d, begins=%d", attempts, observer.begins)
+			}
+		})
+	}
+}
+
+func installationStatusFixture(f *installationWorkloadFixture) *ordinaryStatusFixture {
+	return &ordinaryStatusFixture{fixture: f.fixture, instanceIDs: []string{"installation-pod"},
+		changeFacts: func(input *effectreadback.NativeWorkloadSnapshotInput) {
+			input.ClusterID, input.NamespaceUID = f.identity.ClusterID, string(f.identity.NamespaceUID)
+			instance := &input.Instances[0]
+			instance.Backend.ClusterID, instance.Backend.NamespaceUID = input.ClusterID, input.NamespaceUID
+			instance.WorkloadUID = "deployment-a"
+			instance.ImageDigest = testWorkloadDigest("b")
+		},
+	}
+}
 
 func TestInstallationWorkloadFactoryCreatesBeforeOwnerReadAndResumes(t *testing.T) {
 	f := newInstallationWorkloadFixture(t)

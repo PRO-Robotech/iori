@@ -23,12 +23,22 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	if err != nil {
 		return err
 	}
-	if enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) > 0 {
+	hasWorkloadStatus := enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) > 0 || enrollment.installationInitialWorkload
+	if hasWorkloadStatus {
 		if _, attempted, err := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now()); attempted || err != nil {
 			return err
 		}
 	}
+	var profileErr error
+	if enrollment.installationStatus != nil {
+		var profile OrdinaryStatusProfile
+		profile, profileErr = c.installationStatusProfile(enrollment, fresh.pair)
+		if profileErr == nil {
+			enrollment.OrdinaryStatus = []OrdinaryStatusProfile{profile}
+		}
+	}
 	at, workloads, observationErr := c.collectWorkloadRows(ctx, enrollment, fresh.target)
+	observationErr = errors.Join(profileErr, observationErr)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -39,14 +49,14 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 		}
 		at, workloads = c.now().UTC().Truncate(time.Millisecond), nil
 	}
-	if enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) > 0 {
+	if hasWorkloadStatus {
 		fresh, err = c.readSameActiveRevision(ctx, enrollment, fresh)
 		if err != nil {
 			return err
 		}
 	}
 	var report *ioriv1.StatusReport
-	if len(outcomes) > 0 || len(workloads) > 0 || len(enrollment.OrdinaryStatus) > 0 {
+	if len(outcomes) > 0 || len(workloads) > 0 || len(enrollment.OrdinaryStatus) > 0 || enrollment.installationInitialWorkload {
 		report, err = jobObservation(fresh.target, enrollment, outcomes, at)
 		if err != nil {
 			return err
@@ -60,6 +70,12 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 			return errTargetChanged
 		}
 		report.Components[index] = workload
+	}
+	if enrollment.installationInitialWorkload && len(workloads) == 0 {
+		report.Diagnostics = []*ioriv1.Diagnostic{{
+			ComponentId: proto.String(enrollment.Owners[0].OrdinaryWorkloadComponentID),
+			Code:        "CAUSE_UNKNOWN", Stage: "verify_instances", Source: "controller", NextAction: "wait_for_reconciliation",
+		}}
 	}
 	// A nil candidate still allows replay of a durable report. When we do
 	// have a candidate, the journal retries any prior exact intent first.

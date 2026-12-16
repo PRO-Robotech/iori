@@ -11,12 +11,15 @@ import (
 	"fmt"
 
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/nativeadmission"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -35,6 +38,12 @@ type assignmentControllerInstallationWorkload struct {
 	IdentityTokenFile   string                           `json:"identityTokenFile"`
 	DeploymentTokenFile string                           `json:"deploymentTokenFile"`
 	NativeAdmission     *assignmentNativeCreateAdmission `json:"nativeAdmission,omitempty"`
+	OrdinaryStatus      *assignmentInstallationStatus    `json:"ordinaryStatus,omitempty"`
+}
+
+type assignmentInstallationStatus struct {
+	Observer ReadOwner `json:"observer"`
+	Readback ReadOwner `json:"readback"`
 }
 
 type loadedAssignmentInstallationWorkload struct {
@@ -48,6 +57,8 @@ type loadedAssignmentInstallationWorkload struct {
 	deploymentCredential kubeobserve.CredentialProvider
 	effectCredential     kubeobserve.CredentialProvider
 	federationCredential kubeobserve.CredentialProvider
+	statusObserver       ownerhttp.Config
+	statusReadback       *effectreadback.WorkloadSnapshotClient
 }
 
 func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Context, iori controllerEndpointPin,
@@ -102,17 +113,34 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	embedded, err := cfg.loadEmbeddedWorkload(ctx, owner,
-		map[string]bool{iori.Origin: true, kubeOrigin: true, federation.Issuance.Origin: true},
-		map[string]bool{iori.PeerURI: true, iori.ClientURI: true}, tokens[profile.IdentityTokenFile])
+	origins := map[string]bool{iori.Origin: true, kubeOrigin: true, federation.Issuance.Origin: true}
+	identities := map[string]bool{iori.PeerURI: true, iori.ClientURI: true}
+	var statusObserver ownerhttp.Config
+	var statusReadback *effectreadback.WorkloadSnapshotClient
+	if status := profile.OrdinaryStatus; status != nil {
+		observer, readback, err := loadOrdinaryStatusTransports(status.Observer, status.Readback, cfg.Timeout.Value(), origins, identities)
+		if err != nil {
+			return nil, err
+		}
+		statusObserver = observer
+		statusReadback, err = effectreadback.NewWorkloadSnapshotClient(cfg.InstallationID, owner.TargetID, readback)
+		if err != nil {
+			return nil, err
+		}
+	}
+	embedded, err := cfg.loadEmbeddedWorkload(ctx, owner, origins, identities, tokens[profile.IdentityTokenFile])
 	if err != nil {
 		return nil, err
 	}
+	// Keep the native creation binding stable across observer enrollment and
+	// rotation. The status transport has its own independent trust pins.
+	creationProfile := profile
+	creationProfile.OrdinaryStatus = nil
 	material, err := json.Marshal(struct {
 		Owner      controllerEndpointPin
 		Native     assignmentControllerInstallationWorkload
 		Kubernetes controllerTokenRequest
-	}{embedded.pin, profile, kube})
+	}{embedded.pin, creationProfile, kube})
 	if err != nil {
 		embedded.close()
 		return nil, err
@@ -128,11 +156,12 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 			Credentials: tokens[profile.IdentityTokenFile], Timeout: cfg.Timeout.Value()},
 		federationCredential: tokens[kube.TokenFile], deploymentCredential: tokens[profile.DeploymentTokenFile],
 		effectCredential: tokens[owner.EmbeddedWorkload.KubernetesTokenFile],
+		statusObserver:   statusObserver, statusReadback: statusReadback,
 	}, nil
 }
 
 func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg assignmentControllerConfig, transport controllerclient.Config,
-	journal *assignmentcontroller.Journal, targets workloadfederation.ActiveTargetReader,
+	journal *assignmentcontroller.Journal, targets workloadfederation.ActiveTargetReader, reporter assignmentcontroller.StatusReporter,
 ) (assignmentcontroller.InstallationWorkloadFactory, error) {
 	var witness kubeobserve.ReadCreateWitness
 	if w.config.NativeAdmission != nil {
@@ -202,6 +231,14 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 				preparation = &assignmentWorkloadPreparationHook{publish: materialPublisher}
 				workloadOwner.PrepareOrdinaryWorkloadPlan = preparation.prepare
 			}
+			var status *assignmentcontroller.InstallationWorkloadStatus
+			if w.statusReadback != nil {
+				observer, err := newOrdinaryStatusObserver(w.statusObserver, scope.InstallationID, store.Address(address), scope.Target.TargetID, component)
+				if err != nil {
+					return empty, err
+				}
+				status = &assignmentcontroller.InstallationWorkloadStatus{Observer: observer, Readback: w.statusReadback}
+			}
 			local, err := cfg.bindEmbeddedWorkloadOwner(env, w.owner, transport, w.embedded, w.effectCredential, w.updates, preparation)
 			if err != nil {
 				return empty, err
@@ -209,6 +246,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 			workloadOwner.Transport = local
 			return assignmentcontroller.InstallationWorkloadEnrollment{
 				Slot: *slot, Owner: workloadOwner,
+				StatusReporter: reporter, Status: status,
 				OwnerBinding: w.embedded.pin.EmbeddedBinding, Release: local.Close,
 			}, nil
 		},

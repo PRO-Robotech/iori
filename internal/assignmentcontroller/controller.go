@@ -59,6 +59,7 @@ type Enrollment struct {
 	// this discovery pass. The journal binding separately pins the native slot.
 	installationPair            pair
 	installationInitialWorkload bool
+	installationStatus          *InstallationWorkloadStatus
 	releaseInstallationOwner    func()
 }
 
@@ -724,7 +725,8 @@ func (c *Controller) readSameActiveRevision(ctx context.Context, enrollment Enro
 }
 
 func (e Enrollment) hasActiveEffects() bool {
-	return e.ActiveRevision != nil || e.RoutedBootstrap != nil || len(e.OrdinaryStatus) > 0 || slices.ContainsFunc(e.Owners, func(owner Owner) bool {
+	return e.ActiveRevision != nil || e.RoutedBootstrap != nil || len(e.OrdinaryStatus) > 0 ||
+		(e.installationInitialWorkload && e.StatusReporter != nil) || slices.ContainsFunc(e.Owners, func(owner Owner) bool {
 		return owner.JobComponentID != ""
 	})
 }
