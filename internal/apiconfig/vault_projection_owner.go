@@ -10,8 +10,10 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -176,7 +178,7 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 			return nil, nil, err
 		}
 		actorTransport = &transport
-		handler, err := c.openActorProof(reader, transport)
+		handler, err := c.openActorProof(reader, transport, reserved)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -238,10 +240,22 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 	return mux, closeSlots, nil
 }
 
-func (c vaultProjectionOwnerConfig) openActorProof(reader *vaultprojection.Reader, transport ownerhttp.Config) (http.Handler, error) {
-	candidates, err := vaultgrant.NewProjectionAuthorityClient(transport)
+func (c vaultProjectionOwnerConfig) openActorProof(reader *vaultprojection.Reader, transport ownerhttp.Config, reserved []string) (http.Handler, error) {
+	candidate, err := vaultgrant.NewProjectionAuthorityClient(transport)
 	if err != nil {
 		return nil, err
+	}
+	var candidates vaultgrant.ProjectionCandidateSource = candidate
+	if c.projectionConfig().HumanPolicies {
+		humanTransport, err := c.humanProjectionTransport(transport, reserved)
+		if err != nil {
+			return nil, err
+		}
+		human, err := vaultgrant.NewProjectionAuthorityClient(humanTransport)
+		if err != nil {
+			return nil, err
+		}
+		candidates = projectionCandidateSourceBySubject{defaultSource: candidate, humanSource: human}
 	}
 	proof := c.Proof
 	seed, err := readMaterial(proof.SigningKey.SeedFile, ed25519.SeedSize, true)
@@ -255,6 +269,18 @@ func (c vaultProjectionOwnerConfig) openActorProof(reader *vaultprojection.Reade
 		InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest, Audience: proof.Audience,
 		Callers: proof.Callers, SigningKey: vaultgrant.SigningKey{Issuer: proof.SigningKey.Issuer, KeyID: proof.SigningKey.KeyID, Key: key},
 	}, candidates, reader)
+}
+
+type projectionCandidateSourceBySubject struct {
+	defaultSource vaultgrant.ProjectionCandidateSource
+	humanSource   vaultgrant.ProjectionCandidateSource
+}
+
+func (s projectionCandidateSourceBySubject) ReadCandidate(ctx context.Context, request vaultgrant.ProjectionCandidateRequest) (*vaultgrant.ProjectionCandidate, error) {
+	if strings.HasPrefix(request.Scope.SubjectID, "user:") {
+		return s.humanSource.ReadCandidate(ctx, request)
+	}
+	return s.defaultSource.ReadCandidate(ctx, request)
 }
 
 // ReconcileVaultProjection applies one complete catalog from the external
@@ -276,9 +302,17 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err := decodeStrictJSON(raw, &catalog, "Vault projection candidate catalog"); err != nil {
 		return err
 	}
-	transport, err := cfg.candidateAuthorityTransport(nil)
+	candidateTransport, err := cfg.candidateAuthorityTransport(nil)
 	if err != nil {
 		return err
+	}
+	config := cfg.projectionConfig()
+	transport := candidateTransport
+	if config.HumanPolicies {
+		transport, err = cfg.humanProjectionTransport(candidateTransport, nil)
+		if err != nil {
+			return err
+		}
 	}
 	candidateAuthority, err := vaultgrant.NewProjectionAuthorityClient(transport)
 	if err != nil {
@@ -292,16 +326,11 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	projects, err := vaultgrant.NewProjectProjectionClient(transport)
-	if err != nil {
-		return err
-	}
-	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &transport, nil, nil)
+	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &candidateTransport, nil, nil)
 	if err != nil {
 		return err
 	}
 	defer closeSlots()
-	config := cfg.projectionConfig()
 	var source *vaultprojection.CatalogSource
 	if config.HumanPolicies {
 		if catalog.Version != 1 || catalog.Subjects == nil || len(catalog.Subjects) != 0 {
@@ -318,13 +347,17 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 		source, err = vaultprojection.NewHumanCatalogSource(ctx, config, string(bytes.TrimSpace(primary)),
 			cfg.Vault.OpenBao.HumanTokenPolicies.ClientID, human, candidateAuthority, discovery, published)
 		if err != nil {
-			return err
+			return fmt.Errorf("read human Vault projection catalog: %w", err)
 		}
 	} else {
+		projects, err := vaultgrant.NewProjectProjectionClient(transport)
+		if err != nil {
+			return err
+		}
 		source, err = vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery, published, projects)
-	}
-	if err != nil {
-		return err
+		if err != nil {
+			return err
+		}
 	}
 	database, err := cfg.Database.Load()
 	if err != nil {
@@ -433,6 +466,26 @@ func (c vaultProjectionOwnerConfig) readNativePlanPolicy(ctx context.Context, jo
 
 func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []string) (ownerhttp.Config, error) {
 	return c.projectionAuthorityTransport(c.Authority, reserved)
+}
+
+// The installed API grants dynamic human projection reads to the pinned native
+// workload peer. Static candidate reads retain their separate credential.
+func (c vaultProjectionOwnerConfig) humanProjectionTransport(candidate ownerhttp.Config, reserved []string) (ownerhttp.Config, error) {
+	if c.NativeWorkloads == nil || c.Runtime == nil || !exactHTTPSOrigin(c.Runtime.Origin) ||
+		c.Runtime.Origin != candidate.Origin || c.Runtime.PeerURI != candidate.PeerURI || c.Runtime.Origin == c.Vault.Origin {
+		return ownerhttp.Config{}, errors.New("human Vault projection requires the native runtime identity at the pinned API")
+	}
+	runtime, err := c.projectionAuthorityTransport(*c.Runtime, reserved)
+	if err != nil {
+		return ownerhttp.Config{}, err
+	}
+	if err := separateVaultRouteIdentities([]string{candidate.PeerURI, c.WAL.Owner.PeerURI}, []vaultRouteIdentity{
+		{&candidate.ClientCertificate, x509.ExtKeyUsageClientAuth},
+		{&runtime.ClientCertificate, x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return ownerhttp.Config{}, err
+	}
+	return runtime, nil
 }
 
 func (c vaultProjectionOwnerConfig) projectionAuthorityTransport(owner ReadOwner, reserved []string) (ownerhttp.Config, error) {
