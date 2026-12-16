@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,6 +26,47 @@ type deploymentObserverFunc func(context.Context, kubeobserve.RoutedDeploymentQu
 
 func (f deploymentObserverFunc) Observe(ctx context.Context, query kubeobserve.RoutedDeploymentQuery) (kubeobserve.RoutedDeploymentObservation, error) {
 	return f(ctx, query)
+}
+
+func TestInstallationFenceReadbackPreservesReaderPins(t *testing.T) {
+	peers := []string{
+		"spiffe://test/ns/prt-iori/sa/iori-api",
+		"spiffe://test/ns/prt-iori/sa/iori-vault-projection-reconcile",
+		"spiffe://test/ns/prt-iori/sa/iori-vault-projection-proof",
+		"spiffe://test/ns/prt-iori/sa/iori-vault-workload-route",
+		"spiffe://test/ns/prt-iori/sa/other",
+	}
+	for _, tc := range []struct {
+		name   string
+		count  int
+		slot   *effectSlot
+		caller string
+		allow  bool
+	}{
+		{name: "one reader", count: 1, allow: true},
+		{name: "two readers", count: 2, allow: true},
+		{name: "four installed readers", count: 4, allow: true},
+		{name: "no readers"},
+		{name: "extra reader", count: 5},
+		{name: "static slot", count: 4, slot: &effectSlot{}},
+		{name: "static caller", count: 4, caller: peers[0]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pins := peers[:tc.count]
+			cfg := deploymentReadbackConfiguration{
+				Slot: tc.slot, Listener: workloadReadbackListener{CallerURI: tc.caller},
+				Fence: &deploymentFenceReadback{Install: installationFenceReadback{ReaderURIs: pins}},
+			}
+			got, err := cfg.readerURIs()
+			if tc.allow {
+				if err != nil || !slices.Equal(got, pins) {
+					t.Fatalf("installed reader pins were rejected or altered: %v, %v", got, err)
+				}
+			} else if err == nil || got != nil {
+				t.Fatalf("invalid installation reader configuration was accepted: %v, %v", got, err)
+			}
+		})
+	}
 }
 
 func TestKubernetesReadbackBindsCallerScopeAndImage(t *testing.T) {

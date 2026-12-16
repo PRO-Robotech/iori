@@ -215,9 +215,10 @@ func OpenKubernetesReadback(ctx context.Context, path string) (*http.Server, fun
 
 func (cfg deploymentReadbackConfiguration) readerURIs() ([]string, error) {
 	if cfg.Fence != nil {
+		// The Helm installation pins API, ACL, projection proof and workload guard readers.
 		if cfg.Slot != nil || cfg.Listener.CallerURI != "" ||
-			len(cfg.Fence.Install.ReaderURIs) == 0 || len(cfg.Fence.Install.ReaderURIs) > 2 {
-			return nil, errors.New("installation fence readback requires one or two installed peers with no static workload slot")
+			len(cfg.Fence.Install.ReaderURIs) == 0 || len(cfg.Fence.Install.ReaderURIs) > 4 {
+			return nil, errors.New("installation fence readback requires one to four installed peers with no static workload slot")
 		}
 		return cfg.Fence.Install.ReaderURIs, nil
 	}
