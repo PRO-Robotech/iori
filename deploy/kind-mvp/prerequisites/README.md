@@ -10,7 +10,6 @@
 | `envoy` | `prt-envoy` | `gateway-helm` v1.10.1 | Envoy Gateway v1.10.1 |
 | `iori-victoria-operator` | `prt-observability` | `victoria-metrics-operator` 0.69.0 | VictoriaMetrics Operator v0.76.0 |
 | `iori-kyverno` | `prt-kyverno` | `kyverno` 3.10.0 | Kyverno v1.20.0 |
-| `rekor-tiles` (опционально) | `prt-rekor` | `rekor-tiles` 1.3.3 | Rekor POSIX v2.4.2 |
 
 Zot chart по умолчанию указывает v2.1.21. В профиле закреплён образ v2.1.24 для Linux amd64 по digest из официального пакета. Envoy Gateway использует Gateway API Standard v1.6.1 и собственные CRD релиза v1.10.1. OCI manifest чарта Envoy Gateway имеет digest `sha256:5f9c690878489c3560d841a73a9d1228ed6616bbb4e40844aee9a853e0fdee9a`. Скрипт сверяет SHA-256 полученного архивного слоя. [Образы Zot для Linux amd64](https://github.com/project-zot/zot/pkgs/container/zot-linux-amd64/versions)
 
@@ -185,7 +184,7 @@ namespace Account и ServiceAccount Application с OCI username
 
 ### Установка зависимостей
 
-Для закрытого профиля подписей подготовьте [Rekor и доверие к приватной ветке TUF](helm/provider-materials/README.md#приватный-rekor-и-tuf). Установите Rekor перед Kyverno и воспользуйтесь командами профиля для двух релизов Kyverno ниже.
+Для проверки образов подготовьте открытый PEM-ключ издателя и CA реестра. Издатель подписывает точный OCI digest, Zot хранит подпись, Kyverno проверяет её по закреплённому ключу. [Базовый профиль допуска образов](../../kyverno-admission/README.md#базовый-профиль-для-namespace-аккаунтов)
 
 В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата, точный `installationId` и digest профиля. Для холодного профиля используйте `projectionCertificateAuth.closedBootstrap=true` и пустые массивы `subjects` и `groupIds`. Начальная сверка ACL-синхронизатора Iori читает их после запуска issuer Kaname. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
 
@@ -223,7 +222,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 Для одноузлового Kind чарт `envoy-materials` доставляет TLS для управляющих соединений и ключ OIDC. У Kyverno профиль чистой установки отключает перенос существующих CRD и проверку прежних политик. Применяйте эту последовательность к пустому кластеру. [Материалы Envoy Gateway](helm/provider-materials/README.md)
 
-В `IORI_IMAGE_TRUST_VALUES` передайте параметры `imageAdmission.base` для базовой проверки подписей. Укажите открытый ключ издателя, корень Sigstore, bootstrap root и HTTPS-адреса TUF и Rekor. Для закрытого Zot задайте `imageAdmission.base.registrySecrets: [iori-zot-admission-read]`. Релиз `iori-kyverno-zot-materials` доставляет этот Secret и открытый CA Zot из уже установленных материалов `prt-zot`. Последний релиз Iori сам установит политику для namespace аккаунтов. [Профиль проверки подписей](../../kyverno-admission/README.md#базовый-профиль-для-namespace-аккаунтов)
+В `IORI_IMAGE_TRUST_VALUES` включите `imageAdmission.base.enabled` и передайте PEM-ключ издателя в `imageAdmission.base.publicKey`. Для закрытого Zot задайте `imageAdmission.base.registrySecrets: [iori-zot-admission-read]`. Релиз `iori-kyverno-zot-materials` доставляет этот Secret и открытый CA Zot из установленных материалов `prt-zot`. Последний релиз Iori установит политику для namespace аккаунтов. [Профиль проверки подписей](../../kyverno-admission/README.md#базовый-профиль-для-namespace-аккаунтов)
 
 В `PUBLIC_GW_VALUES` задайте точные HTTPS-имена и сертификаты `ioriApi`, `kanameAuth` и включённых `ioriVaultLogin` и `ioriRegistrationLogin`. Для чистого Kind передайте PEM в `listeners.<профиль>.tls`, и Helm создаст секреты слушателей. Для публичной площадки используйте Service `LoadBalancer` и направьте HTTPS-имена на его адрес. Оба продукта подключают HTTPRoute к одному `prt-envoy/public-gw`, TLS к backend проверяется политикой соответствующего продукта. Административный API использует отдельный `internal-gw` с ClusterIP. [Чарт общего входа](helm/public-gateway/README.md)
 

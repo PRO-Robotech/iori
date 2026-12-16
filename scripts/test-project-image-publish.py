@@ -42,6 +42,11 @@ elif tool == "skopeo" and "copy" in args:
     digest = os.environ["PUBLISH_TEST_DIGEST"] if outcome != "wrong-copy" else "sha256:" + "0" * 64
     Path(args[args.index("--digestfile") + 1]).write_text(digest + "\\n")
     print("progress")
+elif tool == "cosign" and args[0] in ("signing-config", "trusted-root"):
+    assert len(args) == 4 and args[1:3] == ["create", "--out"]
+    if outcome == args[0] + "-failed":
+        sys.exit(1)
+    Path(args[3]).write_text("{}")
 elif tool == "cosign" and args[0] == "sign":
     print("signature publication")
     sys.exit(1 if outcome == "sign-failed" else 0)
@@ -154,12 +159,16 @@ class PublishImageTest(unittest.TestCase):
         result = self.call()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, SUBJECT + "\n")
-        inspect, copy, sign, verify = self.calls()
+        inspect, create_config, create_root, copy, sign, verify = self.calls()
         self.assertEqual(inspect[-3:], ["inspect", "--raw", f"oci-archive:{self.archive}"])
+        self.assertEqual(create_config[:4], ["cosign", "signing-config", "create", "--out"])
+        self.assertEqual(create_root[:4], ["cosign", "trusted-root", "create", "--out"])
         self.assertIn("--preserve-digests", copy)
         self.assertEqual(copy[-2:], [f"oci-archive:{self.archive}", f"docker://{IMAGE}"])
-        self.assertEqual(sign, ["cosign", "sign", "--yes", "--key", "kms://build-key", SUBJECT])
-        self.assertEqual(verify, ["cosign", "verify", "--key", str(self.key), SUBJECT])
+        self.assertEqual(sign, ["cosign", "sign", "--yes", "--key", "kms://build-key",
+                                "--signing-config", create_config[-1], "--trusted-root", create_root[-1], SUBJECT])
+        self.assertEqual(verify, ["cosign", "verify", "--key", str(self.key), "--trusted-root", create_root[-1],
+                                  "--insecure-ignore-tlog=true", "--insecure-ignore-sct=true", SUBJECT])
 
     def test_mismatched_commit_or_repository_refuses_any_registry_call(self):
         for arguments in ({"revision": "b" * 40}, {"image": "registry.example.org/demo/other:build-123"}):
@@ -186,7 +195,7 @@ class PublishImageTest(unittest.TestCase):
         self.assertEqual(complete.stdout, SUBJECT + "\n")
         _, _, sign, verify = self.calls()
         self.assertEqual(sign[-5:], ["--signing-config", str(config), "--trusted-root", str(root), SUBJECT])
-        self.assertEqual(verify[-3:], ["--trusted-root", str(root), SUBJECT])
+        self.assertEqual(verify, ["cosign", "verify", "--key", str(self.key), "--trusted-root", str(root), SUBJECT])
 
     def trusted_inputs(self):
         config = self.root / "signing config.json"
@@ -222,6 +231,9 @@ class PublishImageTest(unittest.TestCase):
         self.assertEqual(sign[-1], SUBJECT)
         self.assertEqual(verify[-1], SUBJECT)
         self.assertEqual(attest[:2], ["cosign", "attest-blob"])
+        self.assertNotEqual(sign[sign.index("--signing-config") + 1], inputs["signing_config"])
+        self.assertNotEqual(sign[sign.index("--trusted-root") + 1], inputs["trusted_root"])
+        self.assertNotEqual(verify[verify.index("--key") + 1], str(self.key))
         self.assertEqual(attest[attest.index("--key") + 1], sign[sign.index("--key") + 1])
         self.assertEqual(attest[attest.index("--signing-config") + 1], sign[sign.index("--signing-config") + 1])
         for call in (sign, attest, verify, local_proof, remote_proof):
@@ -236,6 +248,26 @@ class PublishImageTest(unittest.TestCase):
         self.assertEqual(manifest[:3], ["oras", "manifest", "fetch"])
         self.assertEqual(blob[:3], ["oras", "blob", "fetch"])
         self.assertTrue(remote_proof[remote_proof.index("--bundle") + 1].endswith("/remote-provenance.bundle.json"))
+
+    def test_trusted_profile_accepts_key_only_signing_by_default(self):
+        inputs = self.trusted_inputs()
+        del inputs["signing_config"], inputs["trusted_root"]
+        result = self.call(**inputs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, SUBJECT + "\n")
+        _, create_config, create_root, _, sign, verify, attest, local_proof, *_, remote_proof = self.calls()
+        for call in (sign, attest):
+            self.assertEqual(call[call.index("--signing-config") + 1], create_config[-1])
+        for call in (sign, verify, attest, local_proof, remote_proof):
+            self.assertEqual(call[call.index("--trusted-root") + 1], create_root[-1])
+        staged_key = verify[verify.index("--key") + 1]
+        self.assertNotEqual(staged_key, str(self.key))
+        for call in (verify, local_proof, remote_proof):
+            self.assertEqual(call[call.index("--key") + 1], staged_key)
+            self.assertIn("--insecure-ignore-tlog=true", call)
+            self.assertIn("--insecure-ignore-sct=true", call)
+        self.assertEqual(self.trace.with_name("staged-statement.json").read_bytes(),
+                         Path(inputs["statement"]).read_bytes())
 
     def test_trusted_profile_rejects_input_conflicts_before_using_the_registry(self):
         for field, value in (("profile", ""), ("profile", "unknown"), ("statement", ""),
@@ -285,8 +317,8 @@ class PublishImageTest(unittest.TestCase):
 
     def test_failure_returns_no_reference_and_stops_at_the_failing_step(self):
         for outcome, status, calls in (
-            ("wrong-archive", 3, 1), ("copy-failed", 4, 2), ("wrong-copy", 4, 2),
-            ("sign-failed", 5, 3), ("verify-failed", 6, 4),
+            ("wrong-archive", 3, 1), ("signing-config-failed", 2, 2), ("trusted-root-failed", 2, 3),
+            ("copy-failed", 4, 4), ("wrong-copy", 4, 4), ("sign-failed", 5, 5), ("verify-failed", 6, 6),
         ):
             with self.subTest(outcome=outcome):
                 self.trace.unlink(missing_ok=True)

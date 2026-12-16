@@ -7,18 +7,6 @@
 {{- if not (and (hasPrefix "-----BEGIN PUBLIC KEY-----" $publicKey) (hasSuffix "-----END PUBLIC KEY-----" $publicKey)) -}}
   {{- fail "imageAdmission.base.publicKey must be a PEM public key" -}}
 {{- end -}}
-{{- $trustedRoot := required "imageAdmission.base.trustedRoot is required" ($base.trustedRoot | trim) -}}
-{{- $tufRoot := required "imageAdmission.base.tufRoot is required" ($base.tufRoot | trim) -}}
-{{- range $field, $material := dict "trustedRoot" $trustedRoot "tufRoot" $tufRoot -}}
-  {{- if not (kindIs "map" ($material | mustFromJson)) -}}
-    {{- fail (printf "imageAdmission.base.%s must be a JSON object" $field) -}}
-  {{- end -}}
-{{- end -}}
-{{- range $field, $url := dict "rekorURL" $base.rekorURL "tufMirror" $base.tufMirror -}}
-  {{- if not (regexMatch "^https://[^[:space:]]+$" $url) -}}
-    {{- fail (printf "imageAdmission.base.%s must be an HTTPS URL" $field) -}}
-  {{- end -}}
-{{- end -}}
 apiVersion: policies.kyverno.io/v1
 kind: ImageValidatingPolicy
 metadata:
@@ -63,15 +51,8 @@ spec:
         key:
           data: {{ $publicKey | quote }}
         ctlog:
-          url: {{ $base.rekorURL | quote }}
-          insecureIgnoreTlog: false
-          insecureIgnoreSCT: false
-        trustedRoot:
-          value: {{ $trustedRoot | quote }}
-        tuf:
-          mirror: {{ $base.tufMirror | quote }}
-          root:
-            data: {{ $tufRoot | b64enc | quote }}
+          insecureIgnoreTlog: true
+          insecureIgnoreSCT: true
   attestations:
     - name: imageSignature
       intoto:

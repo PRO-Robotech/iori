@@ -170,12 +170,9 @@ def verify_admission(archive, certificate, root, private_sigstore):
 
     public_key = subprocess.run(["openssl", "x509", "-pubkey", "-noout"], input=certificate.encode(),
                                 capture_output=True, check=True, timeout=10).stdout.decode()
-    rekor_url = f"https://{REKOR_HOST}" if private_sigstore else "https://rekor.example.test"
-    tuf_mirror = "https://tuf.example.test/private"
     values = root / "image-trust.values.json"
     values.write_text(json.dumps({"imageAdmission": {"base": {
-        "enabled": True, "publicKey": public_key, "trustedRoot": "{}", "tufRoot": "{}",
-        "rekorURL": rekor_url, "tufMirror": tuf_mirror,
+        "enabled": True, "publicKey": public_key,
         "registrySecrets": [READER_SECRET],
     }}}))
     policy, = render("iori", PREREQUISITES.parents[1] / "iori", "-n", "prt-iori", "-f", values,
@@ -183,15 +180,17 @@ def verify_admission(archive, certificate, root, private_sigstore):
                      "--show-only", "templates/image-admission.yaml")
     spec = policy["spec"]
     cosign = spec["attestors"][0]["cosign"]
-    ctlog = cosign["ctlog"]
-    require(ctlog["url"] == rekor_url and cosign["tuf"]["mirror"] == tuf_mirror
-            and decode(cosign["tuf"]["root"]["data"]) == b"{}"
-            and cosign["trustedRoot"]["value"] == "{}",
-            "Kyverno must preserve the exact endpoints and trust material")
+    require(cosign == {
+        "key": {"data": public_key.strip()},
+        "ctlog": {"insecureIgnoreTlog": True, "insecureIgnoreSCT": True},
+    }, "admission must use the pinned signing key without a Sigstore service dependency")
     require(spec["failurePolicy"] == "Fail" and spec["validationActions"] == ["Deny"]
             and spec["credentials"] == {"allowInsecureRegistry": False, "secrets": [READER_SECRET]}
-            and not ctlog["insecureIgnoreTlog"] and not ctlog["insecureIgnoreSCT"],
-            "the policy must require signature and transparency checks with trusted registry TLS")
+            and spec["validationConfigurations"] == {"mutateDigest": False, "verifyDigest": True, "required": True}
+            and spec["attestations"] == [{"name": "imageSignature", "intoto": {"type": "https://sigstore.dev/cosign/sign/v1"}}]
+            and any("verifyAttestationSignatures(ref, attestations.imageSignature, [attestors.build]) > 0" in v["expression"]
+                    for v in spec["validations"]),
+            "the policy must require a signature for an exact digest and preserve registry TLS verification")
 
     admin = "fixture.test/iori-admin@sha256:" + "a" * 64
     overlay = ("-f", PREREQUISITES / "kyverno-zot-workload-identity.yaml", "--set-string",

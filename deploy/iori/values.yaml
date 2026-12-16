@@ -7,12 +7,8 @@ walAdmission:
 imageAdmission:
   base:
     enabled: false
-    # Public trust material, supplied by the site operator from verified files.
+    # Pinned PEM public key of the image signer, supplied by the site operator.
     publicKey: ""
-    trustedRoot: ""
-    rekorURL: ""
-    tufMirror: ""
-    tufRoot: ""
     # Existing read-only registry Secrets in the Kyverno namespace.
     registrySecrets: []
     registryCredentialHelper: false

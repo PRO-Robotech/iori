@@ -80,7 +80,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --wait \
   --set crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false
 ```
 
-В `IORI_IMAGE_TRUST_VALUES` задайте `imageAdmission.base.enabled: true`, `rekorURL: https://rekor-tiles.prt-rekor.svc.cluster.local`, `tufMirror` утверждённого зеркала, открытый `publicKey` издателя, `trustedRoot` и `tufRoot`, а также `registrySecrets: [iori-zot-admission-read]`. Используйте тот же `trusted_root.json` у издателя, в ветке TUF и в политике. Проверки журнала и SCT остаются включёнными.
+Отдельная политика площадки, которая проверяет журнал, получает `ctlog.url`, `tuf.mirror`, закреплённый `tuf.root` и открытый ключ издателя. Используйте тот же `trusted_root.json` у издателя, в ветке TUF и в такой политике. Базовый чарт Iori проверяет подпись по закреплённому ключу. [Базовый профиль Iori](../../../../kyverno-admission/README.md#базовый-профиль-для-namespace-аккаунтов)
 
 Для приёмки профиля включите CNI с поддержкой NetworkPolicy и закройте публичный egress у издателя и Kyverno. Проверьте доступ к приватным Zot, TUF и Rekor и отказ запроса к журналу из постороннего namespace. Подпишите тестовый образ в Zot. Проверьте, что допуск принимает его digest и отклоняет образ без подписи либо из другой доверенной ветки. Сетевой профиль Rekor разрешает вход издателю и Kyverno и закрывает исходящий трафик журнала.
 

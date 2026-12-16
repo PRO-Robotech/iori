@@ -39,13 +39,8 @@ spec:
             MCowBQYDK2VwAyEA8xZYU0EytpIq1Zd0RNChPYLtXJbUuKhqzCc5dwJ5f48=
             -----END PUBLIC KEY-----
         ctlog:
-          url: https://rekor.iori.invalid
-          insecureIgnoreTlog: false
-          insecureIgnoreSCT: false
-        tuf:
-          mirror: https://tuf.iori.invalid
-          root:
-            path: /var/run/iori-kyverno-fixture/tuf-root.json
+          insecureIgnoreTlog: true
+          insecureIgnoreSCT: true
   attestations:
     - name: imageSignature
       intoto:

@@ -45,28 +45,11 @@ esac
 
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
-sign_options=()
-verify_options=()
 signing_config=${IORI_IMAGE_SIGNING_CONFIG:-}
 trusted_root=${IORI_IMAGE_TRUSTED_ROOT:-}
-if [[ -n $signing_config || -n $trusted_root ]]; then
-    if [[ ! -f $signing_config || ! -r $signing_config || ! -f $trusted_root || ! -r $trusted_root ]]; then
-        fail 2 "Set both IORI_IMAGE_SIGNING_CONFIG and IORI_IMAGE_TRUSTED_ROOT to readable files"
-    fi
-    if [[ $profile == trusted-build ]]; then
-        if ! cp -- "$signing_config" "$work/signing-config.json" ||
-            ! cp -- "$trusted_root" "$work/trusted-root.json" ||
-            ! cp -- "$public_key" "$work/build.pub"; then
-            fail 2 "Could not stage trusted-build signing and verification materials"
-        fi
-        signing_config="$work/signing-config.json"
-        trusted_root="$work/trusted-root.json"
-        public_key="$work/build.pub"
-    fi
-    sign_options+=(--signing-config "$signing_config" --trusted-root "$trusted_root")
-    verify_options+=(--trusted-root "$trusted_root")
-elif [[ $profile == trusted-build ]]; then
-    fail 2 "trusted-build requires IORI_IMAGE_SIGNING_CONFIG and IORI_IMAGE_TRUSTED_ROOT"
+if [[ -n $signing_config || -n $trusted_root ]] &&
+    [[ ! -f $signing_config || ! -r $signing_config || ! -f $trusted_root || ! -r $trusted_root ]]; then
+    fail 2 "Set both IORI_IMAGE_SIGNING_CONFIG and IORI_IMAGE_TRUSTED_ROOT to readable files"
 fi
 
 if ! digest=$(python3 - "$build/receipt.json" "$revision" "$image" \
@@ -174,6 +157,34 @@ if [[ $digest != "sha256:${archive_hash%% *}" ]]; then
     fail 3 "OCI archive digest differs from the build receipt"
 fi
 
+# Admission resolves signature referrers in the subject's own repository.
+unset COSIGN_REPOSITORY
+verify_options=()
+if [[ -z $signing_config ]]; then
+    signing_config="$work/signing-config.json"
+    trusted_root="$work/trusted-root.json"
+    if ! cosign signing-config create --out "$signing_config" >&2 ||
+        ! cosign trusted-root create --out "$trusted_root" >&2; then
+        fail 2 "Could not create key-only Cosign signing and verification materials"
+    fi
+    verify_options+=(--insecure-ignore-tlog=true --insecure-ignore-sct=true)
+elif [[ $profile == trusted-build ]]; then
+    if ! cp -- "$signing_config" "$work/signing-config.json" ||
+        ! cp -- "$trusted_root" "$work/trusted-root.json"; then
+        fail 2 "Could not stage trusted-build signing and verification materials"
+    fi
+    signing_config="$work/signing-config.json"
+    trusted_root="$work/trusted-root.json"
+fi
+if [[ $profile == trusted-build ]]; then
+    if ! cp -- "$public_key" "$work/build.pub"; then
+        fail 2 "Could not stage the trusted-build verification key"
+    fi
+    public_key="$work/build.pub"
+fi
+sign_options=(--signing-config "$signing_config" --trusted-root "$trusted_root")
+verify_options=(--trusted-root "$trusted_root" "${verify_options[@]}")
+
 copied_digest="$work/copied-digest"
 if ! "${skopeo_platform[@]}" copy --preserve-digests --digestfile "$copied_digest" "$archive" "docker://$image" >&2; then
     fail 4 "Could not publish the OCI image"
@@ -183,8 +194,6 @@ if [[ $(cat -- "$copied_digest") != "$digest" ]]; then
 fi
 
 subject="${image%:*}@$digest"
-# Admission resolves signature referrers in the subject's own repository.
-unset COSIGN_REPOSITORY
 if ! cosign sign --yes --key "$signing_key" "${sign_options[@]}" "$subject" >&2; then
     fail 5 "Could not sign the published OCI image"
 fi
