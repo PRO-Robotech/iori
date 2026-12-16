@@ -43,60 +43,82 @@ def decode(data):
     return base64.b64decode(data, validate=True)
 
 
-def verify_openbao_shamir(documents, render_args, values, objects):
+def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
     resources = {(item["kind"], item["metadata"]["name"]): item for item in documents}
     name = "openbao-shamir"
     namespace = "prt-openbao"
-    require(len(documents) == 4 and set(resources) == {
-        ("ConfigMap", "openbao-ca"), ("Secret", name), ("Role", name), ("RoleBinding", name),
+    policy_name = "iori-openbao-shamir-create"
+    require(len(documents) == 5 and set(resources) == {
+        ("ConfigMap", "openbao-ca"), ("Role", name), ("RoleBinding", name),
+        ("ValidatingAdmissionPolicy", policy_name), ("ValidatingAdmissionPolicyBinding", policy_name),
     }, "unexpected OpenBao provider materials")
-    shamir = resources["Secret", name]
+    ca = resources["ConfigMap", "openbao-ca"]
     ownership = {
         "meta.helm.sh/release-name": "openbao-materials",
         "meta.helm.sh/release-namespace": namespace,
-        "helm.sh/resource-policy": "keep",
     }
-    require(shamir["type"] == "Opaque" and shamir["data"] == {} and not shamir.get("immutable")
-            and shamir["metadata"]["annotations"] == ownership
-            and shamir["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "Helm"},
-            "first install must create an empty writable Secret with explicit ownership and retention")
+    require(not ca.get("data") and not ca.get("immutable") and ca["metadata"]["annotations"] == ownership
+            and ca["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "Helm"},
+            "first install must reserve an empty public CA ConfigMap")
     role, binding = resources["Role", name], resources["RoleBinding", name]
-    api_group = "rbac.authorization.k8s.io"
-    require(all(item["metadata"]["namespace"] == namespace for item in (shamir, role, binding))
-            and role["rules"] == [{"apiGroups": [""], "resources": ["secrets"],
-                                  "resourceNames": [name], "verbs": ["get", "patch"]}]
-            and binding["roleRef"] == {"apiGroup": api_group, "kind": "Role", "name": name}
+    require(all(item["metadata"]["namespace"] == namespace for item in (ca, role, binding))
+            and role["rules"] == [
+                {"apiGroups": [""], "resources": ["secrets"], "resourceNames": [name], "verbs": ["get", "patch"]},
+                {"apiGroups": [""], "resources": ["secrets"], "verbs": ["create"]},
+                {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-ca"], "verbs": ["get", "patch"]},
+            ]
+            and binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}
             and binding["subjects"] == [{"kind": "ServiceAccount", "name": "openbao", "namespace": namespace}],
-            "OpenBao may only get and patch the named Secret in its own namespace")
+            "OpenBao runtime rights must be limited to the named material and a guarded Secret create")
+    admit = resources["ValidatingAdmissionPolicy", policy_name]["spec"]
+    require(admit["failurePolicy"] == "Fail" and admit["matchConstraints"] == {
+        "matchPolicy": "Exact", "resourceRules": [
+            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["secrets"], "scope": "Namespaced"},
+        ],
+    } and admit["matchConditions"] == [{
+        "name": "exact-openbao-service-account",
+        "expression": "request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao'",
+    }] and resources["ValidatingAdmissionPolicyBinding", policy_name]["spec"] == {
+        "policyName": policy_name, "validationActions": ["Deny"],
+    }, "the OpenBao ServiceAccount must fail closed when creating other Secrets")
+    identity, shape = [rule["expression"] for rule in admit["validations"]]
+    require(all(subject in identity for subject in (
+        "request.namespace == 'prt-openbao'", "object.metadata.namespace == 'prt-openbao'",
+        "object.metadata.name == 'openbao-shamir'", "object.metadata.generateName",
+        "object.metadata.ownerReferences", "object.metadata.finalizers",
+    )) and all(field in shape for field in (
+        "object.type == 'Opaque'", "!object.immutable", "size(object.data) == 0", "size(object.stringData) == 0",
+        "size(object.metadata.labels) == 1", "size(object.metadata.annotations) == 1",
+        "object.metadata.labels['app.kubernetes.io/managed-by'] == 'iori-openbao'",
+        "object.metadata.annotations['iori.pro-robotech.io/shamir-format'] == '1'",
+    )), "admission must accept only the empty, writable, exact runtime reservation")
 
-    for populated in (False, True):
-        retained = deepcopy(shamir)
-        retained["metadata"]["uid"] = "fixture-shamir-uid"
-        if populated:
-            retained["immutable"] = True
-            retained["data"] = {"fixture": base64.b64encode(b"synthetic retained payload").decode()}
-        values.write_text(json.dumps({"lookupFixture": dict(objects, shamir=retained)}))
-        reused = {(item["kind"], item["metadata"]["name"]): item for item in render(*render_args)}
-        require(reused == {key: item for key, item in resources.items() if key != ("Secret", name)},
-                "reinstall must preserve the retained Secret without rendering any of its data")
+    retained = deepcopy(ca)
+    retained["metadata"].update({"uid": "fixture-ca-uid", "resourceVersion": "2"})
+    retained["immutable"] = True
+    retained["data"] = {"ca.crt": ca_pem}
+    values.write_text(json.dumps({"lookupFixture": dict(objects, ca=retained)}))
+    reused = {(item["kind"], item["metadata"]["name"]): item for item in render(*render_args)}
+    expected = deepcopy(resources)
+    expected["ConfigMap", "openbao-ca"].update({"immutable": True, "data": {"ca.crt": ca_pem}})
+    require(reused == expected, "reinstall must preserve the immutable public CA without any Secret lookup")
 
-    for invalid_field, message in (("owner", "expected ownership and retention"),
-                                   ("retention", "expected ownership and retention"),
-                                   ("deleting", "expected ownership and retention"),
-                                   ("mutable-payload", "writable empty or an immutable populated"),
-                                   ("immutable-empty", "writable empty or an immutable populated")):
+    for invalid_field, message in (
+        ("owner", "without its OpenBao materials owner"),
+        ("deleting", "without its OpenBao materials owner"),
+        ("mutable-payload", "empty reservation or an immutable public CA"),
+        ("immutable-empty", "empty reservation or an immutable public CA"),
+    ):
         invalid = deepcopy(retained)
         if invalid_field == "owner":
             invalid["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other-release"
-        elif invalid_field == "retention":
-            del invalid["metadata"]["annotations"]["helm.sh/resource-policy"]
         elif invalid_field == "deleting":
             invalid["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
         elif invalid_field == "mutable-payload":
             del invalid["immutable"]
         else:
             invalid["data"] = {}
-        values.write_text(json.dumps({"lookupFixture": dict(objects, shamir=invalid)}))
+        values.write_text(json.dumps({"lookupFixture": dict(objects, ca=invalid)}))
         render(*render_args, refusal=message)
 
 
@@ -111,7 +133,7 @@ def verify_provider_tls(root):
     for lookup, field in (
         ('lookup "cert-manager.io/v1" "Certificate" $namespace $name', "certificate"),
         ('lookup "v1" "Secret" $namespace $tlsName', "secret"),
-        ('lookup "v1" "Secret" "prt-openbao" "openbao-shamir"', "shamir"),
+        ('lookup "v1" "ConfigMap" .Release.Namespace "openbao-ca"', "ca"),
     ):
         require(body.count(lookup) == 1, "the scoped provider TLS lookup changed")
         body = body.replace(lookup, "get .Values.lookupFixture " + json.dumps(field))
@@ -142,6 +164,12 @@ def verify_provider_tls(root):
         volumes = overlay["extraVolumes"] if profile == "zot" else overlay["server"]["volumes"]
         require(any(volume.get("secret", {}).get("secretName") == tls for volume in volumes),
                 "upstream workload does not mount the issued TLS Secret directly")
+        if profile == "openbao":
+            bootstrap = next(volume for volume in volumes if volume["name"] == "bootstrap")
+            configmaps = [source["configMap"] for source in bootstrap["projected"]["sources"]]
+            require({item["name"] for item in configmaps} == {"openbao-iori-jwt-bootstrap", "openbao-iori-d5-bootstrap"}
+                    and all(item.get("optional") is True for item in configmaps),
+                    "bootstrap plans must be optional mounts so an initialized OpenBao can unseal")
 
         ca_key, ca_pem = root / f"{profile}-fixture-ca.key", root / f"{profile}-fixture-ca.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
@@ -174,26 +202,32 @@ def verify_provider_tls(root):
                   "cert-manager.io/issuer-group": "cert-manager.io"}}, "data": {
                       key: base64.b64encode(file.read_bytes()).decode() for key, file in
                       (("ca.crt", ca_pem), ("tls.crt", leaf), ("tls.key", leaf_key))}}
-        objects = {"certificate": certificate, "secret": secret}
+        objects = {"certificate": certificate}
+        if profile == "zot":
+            objects["secret"] = secret
         values = root / f"{profile}-observed.json"
         values.write_text(json.dumps({"lookupFixture": objects}))
         args = (f"{profile}-materials", fixture, "-n", namespace, "--set", f"profile={profile}", "-f", values)
         documents = render(*args)
         resources = {item["metadata"]["name"]: item for item in documents}
         ca = resources[f"{profile}-ca"]
-        require(tls not in resources and ca["immutable"] and ca["data"] == {"ca.crt": ca_pem.read_text()},
-                "provider TLS must project only the matching public CA")
+        require(tls not in resources, "provider TLS must use cert-manager's serving Secret")
+        if profile == "zot":
+            require(ca["immutable"] and ca["data"] == {"ca.crt": ca_pem.read_text()},
+                    "Zot must project only the matching public CA")
         require(not any(secret["data"]["tls.key"] in json.dumps(item) for item in documents),
                 "provider material projections contain a TLS key")
         if profile == "openbao":
-            verify_openbao_shamir(documents, args, values, objects)
+            verify_openbao_shamir(documents, args, values, objects, ca_pem.read_text())
         projections[profile] = resources
 
-        for case, message in (("not-ready", "current generation"), ("expired", "valid lifetime"),
-                              ("wrong-secret", "exact TLS Secret"), ("wrong-owner", "cert-manager TLS Secret"),
-                              ("wrong-dns", "service DNS name"), ("immutable-secret", "cert-manager TLS Secret")):
+        cases = [("not-ready", "current generation"), ("expired", "valid lifetime"),
+                 ("wrong-secret", "exact TLS Secret"), ("wrong-dns", "service DNS name")]
+        if profile == "zot":
+            cases.extend([("wrong-owner", "cert-manager TLS Secret"), ("immutable-secret", "cert-manager TLS Secret")])
+        for case, message in cases:
             invalid = deepcopy(objects)
-            cert, tls_secret = invalid["certificate"], invalid["secret"]
+            cert, tls_secret = invalid["certificate"], invalid.get("secret")
             if case == "not-ready":
                 cert["status"]["conditions"][0]["observedGeneration"] = 1
             elif case == "expired":

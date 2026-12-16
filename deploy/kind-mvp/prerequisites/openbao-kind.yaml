@@ -47,10 +47,12 @@ server:
         sources:
           - configMap:
               name: openbao-iori-jwt-bootstrap
+              optional: true
               items:
                 - {key: bootstrap-requests.json, path: jwt.json}
           - configMap:
               name: openbao-iori-d5-bootstrap
+              optional: true
               items:
                 - {key: bootstrap-requests.json, path: d5.json}
   volumeMounts:

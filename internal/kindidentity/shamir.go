@@ -6,7 +6,7 @@ package kindidentity
 import (
 	"bytes"
 	"context"
-	"crypto/x509"
+	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -21,11 +21,18 @@ import (
 )
 
 const (
-	shamirPath    = "/api/v1/namespaces/prt-openbao/secrets/openbao-shamir"
-	shamirPhase   = "iori.pro-robotech.io/shamir-bootstrap"
-	shamirCluster = "iori.pro-robotech.io/openbao-cluster"
-	shares        = 5
-	threshold     = 3
+	openBaoNamespace = "prt-openbao"
+	shamirName       = "openbao-shamir"
+	secretCollection = "/api/v1/namespaces/" + openBaoNamespace + "/secrets"
+	shamirPath       = secretCollection + "/" + shamirName
+	shamirOwnerLabel = "app.kubernetes.io/managed-by"
+	shamirOwner      = "iori-openbao"
+	shamirVersion    = "iori.pro-robotech.io/shamir-format"
+	shamirPhase      = "iori.pro-robotech.io/shamir-bootstrap"
+	shamirAttempt    = "iori.pro-robotech.io/shamir-attempt"
+	shamirCluster    = "iori.pro-robotech.io/openbao-cluster"
+	shares           = 5
+	threshold        = 3
 )
 
 type baoClient struct {
@@ -56,17 +63,21 @@ func OpenBaoPostStart(ctx context.Context) error {
 	}
 	defer api.client.CloseIdleConnections()
 	ca, err := readProjected("/etc/iory-tls/ca.crt")
-	roots := x509.NewCertPool()
-	if err != nil || !roots.AppendCertsFromPEM(ca) {
+	if err != nil {
 		return errors.New("invalid OpenBao TLS trust root")
 	}
-	bao := baoClient{"https://127.0.0.1:8200", newAPIClient(roots, "openbao.prt-openbao.svc.cluster.local")}
-	defer bao.http.CloseIdleConnections()
-	plan, err := readBootstrapPlan("/etc/iori-bootstrap")
+	roots, err := openBaoCARoots(ca, time.Now())
 	if err != nil {
 		return err
 	}
-	return bao.start(ctx, api, plan)
+	bao := baoClient{"https://127.0.0.1:8200", newAPIClient(roots, "openbao.prt-openbao.svc.cluster.local")}
+	defer bao.http.CloseIdleConnections()
+	if err := bao.start(ctx, api, func() ([]baoRequest, error) {
+		return readBootstrapPlan("/etc/iori-bootstrap")
+	}); err != nil {
+		return err
+	}
+	return api.publishOpenBaoCA(ctx, ca)
 }
 
 // Never return the HTTP payload or transport diagnostics. The init and
@@ -114,17 +125,67 @@ func (b baoClient) status(ctx context.Context) (baoStatus, error) {
 func (api *kubernetesAPI) readShares(ctx context.Context) (projectionSecret, error) {
 	var s projectionSecret
 	if err := api.get(ctx, shamirPath, &s); err != nil {
-		return s, err
+		s.Data.wipe()
+		return projectionSecret{}, err
 	}
 	m := s.Metadata
-	if s.Kind != "Secret" || s.APIVersion != "v1" || s.Type != "Opaque" || m.Name != "openbao-shamir" || m.Namespace != "prt-openbao" ||
-		m.UID == "" || m.ResourceVersion == "" || m.DeletionTimestamp != nil || m.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
-		m.Annotations["meta.helm.sh/release-name"] != "openbao-materials" || m.Annotations["meta.helm.sh/release-namespace"] != "prt-openbao" ||
-		m.Annotations["helm.sh/resource-policy"] != "keep" {
+	if s.Kind != "Secret" || s.APIVersion != "v1" || s.Type != "Opaque" || m.Name != shamirName || m.Namespace != openBaoNamespace ||
+		m.UID == "" || m.ResourceVersion == "" || m.DeletionTimestamp != nil || m.Labels[shamirOwnerLabel] != shamirOwner ||
+		m.Annotations[shamirVersion] != "1" || len(m.OwnerReferences) != 0 {
 		s.Data.wipe()
-		return projectionSecret{}, errors.New("unexpected owner or type for the OpenBao Shamir Secret")
+		return projectionSecret{}, errors.New("unexpected owner, type or version for the OpenBao Shamir Secret")
 	}
 	return s, nil
+}
+
+func (api *kubernetesAPI) reserveShares(ctx context.Context) (projectionSecret, error) {
+	payload, err := json.Marshal(map[string]any{
+		"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+		"metadata": map[string]any{
+			"name": shamirName, "namespace": openBaoNamespace,
+			"labels":      map[string]string{shamirOwnerLabel: shamirOwner},
+			"annotations": map[string]string{shamirVersion: "1"},
+		},
+	})
+	if err != nil {
+		return projectionSecret{}, errors.New("could not prepare the Shamir Secret reservation")
+	}
+	var created projectionSecret
+	writeErr := api.request(ctx, http.MethodPost, secretCollection, payload, &created)
+	defer created.Data.wipe()
+	// Read back even on a create conflict or if the server committed before disconnecting.
+	saved, err := api.readShares(ctx)
+	if err != nil || (writeErr == nil && saved.Metadata.UID != created.Metadata.UID) {
+		saved.Data.wipe()
+		return projectionSecret{}, errors.Join(errors.New("could not confirm the Shamir Secret reservation"), writeErr, err)
+	}
+	return saved, nil
+}
+
+func (api *kubernetesAPI) claimShares(ctx context.Context, current projectionSecret) (projectionSecret, error) {
+	if current.Immutable || len(current.Data) != 0 || current.Metadata.Annotations[shamirPhase] != "" ||
+		current.Metadata.Annotations[shamirAttempt] != "" || current.Metadata.Annotations[shamirCluster] != "" {
+		return projectionSecret{}, errors.New("refusing to initialize OpenBao over an existing or claimed Shamir Secret")
+	}
+	var id [16]byte
+	rand.Read(id[:])
+	attempt := hex.EncodeToString(id[:])
+	payload, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"uid": current.Metadata.UID, "resourceVersion": current.Metadata.ResourceVersion,
+		"annotations": map[string]string{shamirPhase: "initializing", shamirAttempt: attempt},
+	}})
+	if err != nil {
+		return projectionSecret{}, errors.New("could not prepare the Shamir Secret claim")
+	}
+	writeErr := api.request(ctx, http.MethodPatch, shamirPath, payload, nil)
+	saved, err := api.readShares(ctx)
+	if err != nil || saved.Metadata.UID != current.Metadata.UID || saved.Metadata.ResourceVersion == current.Metadata.ResourceVersion ||
+		saved.Immutable || len(saved.Data) != 0 || saved.Metadata.Annotations[shamirPhase] != "initializing" ||
+		saved.Metadata.Annotations[shamirAttempt] != attempt || saved.Metadata.Annotations[shamirCluster] != "" {
+		saved.Data.wipe()
+		return projectionSecret{}, errors.Join(errors.New("could not confirm exclusive OpenBao initialization"), writeErr, err)
+	}
+	return saved, nil
 }
 
 func shareName(i int) string { return fmt.Sprintf("share-%d", i+1) }
@@ -178,15 +239,20 @@ func (api *kubernetesAPI) recordShares(ctx context.Context, current projectionSe
 				s.Data.wipe()
 				return projectionSecret{}, errors.New("OpenBao Shamir Secret was replaced")
 			}
-			if s.Immutable && s.Metadata.Annotations[shamirPhase] == phase && s.Metadata.Annotations[shamirCluster] == cluster && maps.EqualFunc(s.Data, data, bytes.Equal) {
+			if s.Immutable && s.Metadata.ResourceVersion != current.Metadata.ResourceVersion &&
+				s.Metadata.Annotations[shamirPhase] == phase && s.Metadata.Annotations[shamirCluster] == cluster &&
+				s.Metadata.Annotations[shamirAttempt] == current.Metadata.Annotations[shamirAttempt] && maps.EqualFunc(s.Data, data, bytes.Equal) {
 				return s, nil
 			}
-			unmodified := s.Immutable == current.Immutable && s.Metadata.Annotations[shamirPhase] == current.Metadata.Annotations[shamirPhase] && maps.EqualFunc(s.Data, current.Data, bytes.Equal)
+			unmodified := s.Immutable == current.Immutable && maps.Equal(s.Metadata.Annotations, current.Metadata.Annotations) &&
+				maps.Equal(s.Metadata.Labels, current.Metadata.Labels) && maps.EqualFunc(s.Data, current.Data, bytes.Equal)
 			s.Data.wipe()
 			if !unmodified {
 				return projectionSecret{}, errors.New("contradictory Shamir Secret update")
 			}
 			current.Metadata.ResourceVersion = s.Metadata.ResourceVersion
+		} else if errors.Is(err, errKubernetesNotFound) {
+			return projectionSecret{}, errors.New("OpenBao Shamir Secret disappeared")
 		}
 		select {
 		case <-ctx.Done():
@@ -227,7 +293,7 @@ func (b baoClient) unseal(ctx context.Context, data projectedFiles) (baoStatus, 
 	return s, nil
 }
 
-func (b baoClient) start(ctx context.Context, api *kubernetesAPI, plan []baoRequest) error {
+func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func() ([]baoRequest, error)) error {
 	var s baoStatus
 	var err error
 	for {
@@ -242,12 +308,17 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, plan []baoRequ
 		}
 	}
 	rec, err := api.readShares(ctx)
-	if err != nil {
+	missing := errors.Is(err, errKubernetesNotFound)
+	if err != nil && !missing {
 		return err
 	}
 	defer rec.Data.wipe()
 	if s.Initialized {
-		if !rec.Immutable || !validShares(rec.Data) || rec.Metadata.Annotations[shamirPhase] != "ready" || rec.Metadata.Annotations[shamirCluster] == "" {
+		if missing {
+			return errors.New("initialized OpenBao requires its original Shamir Secret, which is missing")
+		}
+		if !rec.Immutable || !validShares(rec.Data) || rec.Metadata.Annotations[shamirPhase] != "ready" ||
+			rec.Metadata.Annotations[shamirAttempt] == "" || rec.Metadata.Annotations[shamirCluster] == "" {
 			return errors.New("initialized OpenBao requires its original completed Shamir Secret")
 		}
 		unsealed, err := b.unseal(ctx, rec.Data)
@@ -259,15 +330,44 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, plan []baoRequ
 		}
 		return nil
 	}
-	if !s.Sealed || rec.Immutable || len(rec.Data) != 0 || rec.Metadata.Annotations[shamirPhase] != "" || rec.Metadata.Annotations[shamirCluster] != "" {
-		return errors.New("refusing to initialize OpenBao over an existing Shamir Secret")
+	plan, err := prepare()
+	if err != nil {
+		return err
+	}
+	// Confirm the storage state immediately before attempting any write.
+	s, err = b.status(ctx)
+	if err != nil {
+		return err
+	}
+	if missing && s.Initialized {
+		return errors.New("initialized OpenBao requires its original Shamir Secret, which is missing")
+	}
+	if s.Initialized || !s.Sealed {
+		return errors.New("OpenBao changed seal status during Shamir reservation")
+	}
+	if missing {
+		rec, err = api.reserveShares(ctx)
+		if err != nil {
+			return err
+		}
+		defer rec.Data.wipe()
+	}
+	claimed, err := api.claimShares(ctx, rec)
+	if err != nil {
+		return err
 	}
 	var init struct {
 		Keys [][]byte `json:"keys_base64"`
 		Root string   `json:"root_token"`
 	}
+	defer func() {
+		for _, share := range init.Keys {
+			clear(share)
+		}
+		init.Root = ""
+	}()
 	if err := b.call(ctx, http.MethodPut, "sys/init", "", []byte(`{"secret_shares":5,"secret_threshold":3}`), &init); err != nil {
-		return err
+		return errors.Join(errors.New("OpenBao initialization could not be confirmed. The Shamir reservation remains claimed"), err)
 	}
 	data := projectedFiles{}
 	defer data.wipe()
@@ -277,7 +377,9 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, plan []baoRequ
 	if !validShares(data) {
 		return errors.New("invalid Shamir share set from local OpenBao")
 	}
-	saved, err := api.recordShares(ctx, rec, data, "")
+	saveCtx, cancelSave := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	saved, err := api.recordShares(saveCtx, claimed, data, "")
+	cancelSave()
 	if err != nil {
 		return err
 	}

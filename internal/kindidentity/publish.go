@@ -34,6 +34,8 @@ type kubernetesAPI struct {
 	token  string
 }
 
+var errKubernetesNotFound = errors.New("the pinned Kubernetes API resource was not found")
+
 // Publish reads the projected Pod credential and public issuer documents,
 // then seals the chart's single precreated ConfigMap.
 func Publish(ctx context.Context, cfg Config) error {
@@ -48,8 +50,7 @@ func Publish(ctx context.Context, cfg Config) error {
 	return api.publish(ctx, cfg)
 }
 
-// The two one-shot releases mount different short-lived ServiceAccount tokens
-// at the same paths. Each role is scoped to exactly one existing object.
+// openAPI uses the short-lived ServiceAccount credential projected for the calling Pod.
 func openAPI(serviceIP string) (*kubernetesAPI, error) {
 	bearer, err := readProjected(tokenPath)
 	if err != nil {
@@ -115,6 +116,7 @@ type configMetadata struct {
 	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
 	Annotations       map[string]string `json:"annotations,omitempty"`
 	Labels            map[string]string `json:"labels,omitempty"`
+	OwnerReferences   []json.RawMessage `json:"ownerReferences,omitempty"`
 }
 
 func (api *kubernetesAPI) readDestination(ctx context.Context) (publishedConfigMap, error) {
@@ -187,15 +189,28 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 	}
 	request.Header.Set("Authorization", "Bearer "+api.token)
 	request.Header.Set("Accept", "application/json")
-	if method == http.MethodPatch {
+	switch method {
+	case http.MethodPatch:
 		request.Header.Set("Content-Type", "application/merge-patch+json")
+	case http.MethodPost:
+		request.Header.Set("Content-Type", "application/json")
 	}
 	response, err := api.client.Do(request)
 	if err != nil {
 		return errors.New("the pinned Kubernetes API is unavailable")
 	}
 	defer response.Body.Close()
-	if response.StatusCode != http.StatusOK || response.Request.URL.String() != endpoint.String() {
+	if response.Request.URL.String() != endpoint.String() {
+		return errors.New("the pinned Kubernetes API rejected the Kind identity request")
+	}
+	if response.StatusCode == http.StatusNotFound && method == http.MethodGet {
+		return errKubernetesNotFound
+	}
+	expectedStatus := http.StatusOK
+	if method == http.MethodPost {
+		expectedStatus = http.StatusCreated
+	}
+	if response.StatusCode != expectedStatus {
 		return errors.New("the pinned Kubernetes API rejected the Kind identity request")
 	}
 	if output == nil {

@@ -1,4 +1,4 @@
-{{- define "provider-materials.kindServerCA" -}}
+{{- define "provider-materials.kindServerCertificate" -}}
 {{- $profile := .Values.profile -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $name := printf "iori-kind-%s" $profile -}}
@@ -39,6 +39,13 @@
 {{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
   {{- fail (printf "Provider Certificate %s/%s must be Ready at its current generation with a valid lifetime." $namespace $name) -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "provider-materials.zotServerCA" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $name := "iori-kind-zot" -}}
+{{- $issuer := "iori-kind-zot-ca" -}}
+{{- $tlsName := "zot-tls" -}}
 {{- $secret := lookup "v1" "Secret" $namespace $tlsName | default dict -}}
 {{- $secretMeta := $secret.metadata | default dict -}}
 {{- $annotations := $secretMeta.annotations | default dict -}}
@@ -68,38 +75,137 @@
 {{- if not .Release.IsInstall -}}
 {{- fail "Provider materials are install-only and are generated once per release." -}}
 {{- end -}}
-{{- $caName := printf "%s-ca" $profile -}}
+{{- if and (eq $profile "openbao") (ne .Release.Name "openbao-materials") -}}
+  {{- fail "The openbao profile must be installed as release openbao-materials." -}}
+{{- end -}}
+{{- $_ := include "provider-materials.kindServerCertificate" . -}}
+{{- if eq $profile "openbao" -}}
+{{- if not (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
+  {{- fail "The openbao profile requires Kubernetes 1.30 for the Shamir admission policy." -}}
+{{- end -}}
+{{- $ca := lookup "v1" "ConfigMap" .Release.Namespace "openbao-ca" | default dict -}}
+{{- $stored := $ca.data | default dict -}}
+{{- with $ca -}}
+  {{- $metadata := .metadata | default dict -}}
+  {{- $annotations := $metadata.annotations | default dict -}}
+  {{- $labels := $metadata.labels | default dict -}}
+  {{- if not (and (eq $metadata.name "openbao-ca") (eq $metadata.namespace "prt-openbao")
+                  $metadata.uid $metadata.resourceVersion (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
+                  (eq (get $annotations "meta.helm.sh/release-name") "openbao-materials")
+                  (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")
+                  (eq (get $labels "app.kubernetes.io/managed-by") "Helm") (empty .binaryData)) -}}
+    {{- fail "Cannot reuse ConfigMap prt-openbao/openbao-ca without its OpenBao materials owner." -}}
+  {{- end -}}
+  {{- if or (and .immutable (not (and (eq (len $stored) 1) (hasPrefix "-----BEGIN CERTIFICATE-----\n" (get $stored "ca.crt")))))
+            (and (not .immutable) (not (empty $stored))) -}}
+    {{- fail "ConfigMap prt-openbao/openbao-ca must be an empty reservation or an immutable public CA." -}}
+  {{- end -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-ca
+  namespace: prt-openbao
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: openbao-materials
+    meta.helm.sh/release-namespace: prt-openbao
+{{- if $ca.immutable }}
+immutable: true
+data:
+  ca.crt: {{ get $stored "ca.crt" | quote }}
+{{- end }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-openbao-shamir-create
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE]
+        resources: [secrets]
+        scope: Namespaced
+  matchConditions:
+    - name: exact-openbao-service-account
+      expression: "request.userInfo.username == 'system:serviceaccount:prt-openbao:openbao'"
+  validations:
+    - expression: >-
+        request.namespace == 'prt-openbao' &&
+        object.metadata.namespace == 'prt-openbao' &&
+        object.metadata.name == 'openbao-shamir' &&
+        (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
+        (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+        (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)
+      message: OpenBao may create only its exact Shamir Secret reservation.
+      reason: Forbidden
+    - expression: >-
+        object.type == 'Opaque' &&
+        (!has(object.immutable) || !object.immutable) &&
+        (!has(object.data) || size(object.data) == 0) &&
+        (!has(object.stringData) || size(object.stringData) == 0) &&
+        has(object.metadata.labels) && size(object.metadata.labels) == 1 &&
+        'app.kubernetes.io/managed-by' in object.metadata.labels &&
+        object.metadata.labels['app.kubernetes.io/managed-by'] == 'iori-openbao' &&
+        has(object.metadata.annotations) && size(object.metadata.annotations) == 1 &&
+        'iori.pro-robotech.io/shamir-format' in object.metadata.annotations &&
+        object.metadata.annotations['iori.pro-robotech.io/shamir-format'] == '1'
+      message: OpenBao may create only an empty writable Shamir Secret with its runtime owner and format.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-openbao-shamir-create
+spec:
+  policyName: iori-openbao-shamir-create
+  validationActions: [Deny]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-shamir
+  namespace: prt-openbao
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [openbao-shamir]
+    verbs: [get, patch]
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [openbao-ca]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-shamir
+  namespace: prt-openbao
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openbao-shamir
+subjects:
+  - kind: ServiceAccount
+    name: openbao
+    namespace: prt-openbao
+{{- else -}}
+{{- $caName := "zot-ca" -}}
 {{- $accounts := dict "zot-iori-reader" "iori-reader" "zot-iori-publisher" "iori-publisher" -}}
 {{- $secrets := dict -}}
-{{- $shamir := dict -}}
-{{- if eq $profile "openbao" -}}
-  {{- if ne .Release.Name "openbao-materials" -}}
-    {{- fail "The openbao profile must be installed as release openbao-materials." -}}
-  {{- end -}}
-  {{- $shamir = lookup "v1" "Secret" "prt-openbao" "openbao-shamir" | default dict -}}
-  {{- with $shamir -}}
-    {{- $meta := .metadata | default dict -}}
-    {{- $annotations := $meta.annotations | default dict -}}
-    {{- $labels := $meta.labels | default dict -}}
-    {{- if not (and (eq .type "Opaque") (eq $meta.name "openbao-shamir") (eq $meta.namespace "prt-openbao")
-                    $meta.uid (not $meta.deletionTimestamp)
-                    (eq (get $annotations "meta.helm.sh/release-name") "openbao-materials")
-                    (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")
-                    (eq (get $annotations "helm.sh/resource-policy") "keep")
-                    (eq (get $labels "app.kubernetes.io/managed-by") "Helm")) -}}
-      {{- fail "Cannot reuse Secret prt-openbao/openbao-shamir: expected ownership and retention from openbao-materials." -}}
-    {{- end -}}
-    {{- if ne (not (empty .data)) (.immutable | default false) -}}
-      {{- fail "Cannot reuse Secret prt-openbao/openbao-shamir: only a writable empty or an immutable populated Secret is valid." -}}
-    {{- end -}}
-  {{- end -}}
-{{- else -}}
 {{- $_ := set $secrets "zot-htpasswd" (dict "type" "Opaque" "keys" (list "htpasswd")) -}}
 {{- range $name, $_ := $accounts -}}
 {{- $_ := set $secrets $name (dict "type" "kubernetes.io/basic-auth" "keys" (list "username" "password")) -}}
 {{- end -}}
-{{- end -}}
-{{- $caCertificate := include "provider-materials.kindServerCA" . -}}
+{{- $caCertificate := include "provider-materials.zotServerCA" . -}}
 {{- $data := dict -}}
 {{- range $name, $spec := $secrets -}}
 {{- with lookup "v1" "Secret" $.Release.Namespace $name -}}
@@ -139,14 +245,12 @@
 {{- if ne $caCertificate (get $stored "ca.crt") -}}
 {{- fail "Cannot reuse provider materials with a different cert-manager CA." -}}
 {{- end -}}
-{{- if eq $profile "zot" -}}
 {{- range $name, $account := $accounts -}}
 {{- if ne (get (index $data $name) "username" | b64dec) $account -}}
 {{- fail (printf "Cannot reuse Secret %s: unexpected account." $name) -}}
 {{- end -}}
 {{- end -}}
-{{- end -}}
-{{- else if eq $profile "zot" -}}
+{{- else -}}
 {{- $passwords := list -}}
 {{- range $name, $account := $accounts -}}
 {{- $password := randBytes 32 -}}
@@ -163,49 +267,6 @@ metadata:
 immutable: true
 data:
   ca.crt: {{ $caCertificate | quote }}
-{{- if eq $profile "openbao" }}
-{{- if not $shamir }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: openbao-shamir
-  namespace: prt-openbao
-  labels:
-    app.kubernetes.io/managed-by: Helm
-  annotations:
-    meta.helm.sh/release-name: openbao-materials
-    meta.helm.sh/release-namespace: prt-openbao
-    helm.sh/resource-policy: keep
-type: Opaque
-data: {}
-{{- end }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: openbao-shamir
-  namespace: prt-openbao
-rules:
-  - apiGroups: [""]
-    resources: [secrets]
-    resourceNames: [openbao-shamir]
-    verbs: [get, patch]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: openbao-shamir
-  namespace: prt-openbao
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: openbao-shamir
-subjects:
-  - kind: ServiceAccount
-    name: openbao
-    namespace: prt-openbao
-{{- end }}
 {{ range $name, $spec := $secrets }}
 ---
 apiVersion: v1
@@ -232,5 +293,6 @@ subjects:
   - apiGroup: rbac.authorization.k8s.io
     kind: User
     name: system:anonymous
+{{- end }}
 {{- end }}
 {{- end }}
