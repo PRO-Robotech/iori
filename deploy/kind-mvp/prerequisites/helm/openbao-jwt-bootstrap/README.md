@@ -44,7 +44,7 @@ helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" \
 
 OpenBao может стартовать до Kaname. `skip_jwks_validation` относится к первичной записи конфигурации. При входе OpenBao проверяет подпись по закреплённым JWKS, issuer и аудиторию `https://openbao.prt-openbao.svc.cluster.local:8200`. Роль выдаёт токен на срок до 5 секунд без политики `default`. [Конфигурация JWT в OpenBao 2.7.3](https://github.com/openbao/openbao/blob/v2.7.3/internal/builtin/credential/jwt/path_config.go#L302-L405)
 
-Неизменяемый ConfigMap `openbao-iori-jwt-bootstrap` содержит публичные `kaname-ca.crt`, `jwt-config.json` и `jwt-role.json`. Проверка локальной конфигурации OpenBao читает по ним точный mount, config и role. Отдельная проверка готовности Kaname читает discovery и ES256 JWKS после запуска issuer. [Профиль проекции](../openbao-d5-bootstrap/README.md)
+Неизменяемый ConfigMap `openbao-iori-jwt-bootstrap` содержит публичные `kaname-ca.crt`, `jwt-config.json` и `jwt-role.json`. Проверка локальной конфигурации OpenBao читает по ним точный mount, config и role. Отдельная проверка готовности Kaname читает discovery и ES256 JWKS после запуска issuer. [Профиль проекции](../../../../iori/README.md#нативная-проекция-vault)
 
 Для нативных пользовательских политик задайте `humanTokenPolicies.installationId`
 и `humanTokenPolicies.clientId` из подтверждённой регистрации OAuth-клиента
@@ -63,7 +63,7 @@ Init `openbao-readback` получает только `client-id` из неиз�
 регистрации Vault OAuth по пути `/etc/iori-vault-oauth/client-id`. Он создаёт
 отсутствующую роль, читает её и записывает проверенную пару `installationId` и
 `clientId` в `profile.json`. При повторном запуске он сверяет установленную роль.
-[Профиль проекции](../openbao-d5-bootstrap/README.md)
+[Профиль проекции](../../../../iori/README.md#нативная-проекция-vault)
 
 OpenBao проверяет наличие закреплённой аудитории. Проверку единственной
 аудитории, прямого пользовательского токена и точного клиента выполняет

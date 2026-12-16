@@ -124,34 +124,42 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	pin := scope.deployment
 	ctx, cancel := context.WithTimeout(ctx, scope.timeout)
 	defer cancel()
+	query.Ordinary.reportStep("kubernetes_credential")
 	credential, err := readCredential(ctx, scope.credentials)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
+	query.Ordinary.reportStep("kubernetes_namespace_open")
 	if err := scope.verifyNamespace(ctx, credential); err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
+	query.Ordinary.reportStep("kubernetes_service_account_open")
 	if err := scope.verifyServiceAccount(ctx, credential, pin.ServiceAccountName, pin.ServiceAccountUID); err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
+	query.Ordinary.reportStep("kubernetes_deployment_open")
 	deployment, err := r.readDeployment(ctx, credential, query)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
+	query.Ordinary.reportStep("kubernetes_replica_sets_open")
 	replicaSets, err := r.readRoutedReplicaSets(ctx, credential, query, deployment)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
+	query.Ordinary.reportStep("kubernetes_pods_open")
 	pods, err := r.readRoutedPods(ctx, credential, query, deployment, replicaSets.current)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
 	if query.Ordinary != nil {
+		query.Ordinary.reportStep("kubernetes_nodes")
 		if err := r.readOrdinaryNodes(ctx, credential, pods.ready); err != nil {
 			return RoutedDeploymentObservation{}, err
 		}
 	}
 	observedAt := time.Now().UTC()
+	query.Ordinary.reportStep("kubernetes_pods_close")
 	recheckedPods, err := r.readRoutedPods(ctx, credential, query, deployment, replicaSets.current)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
@@ -159,6 +167,7 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	if !slices.Equal(pods.cohort, recheckedPods.cohort) {
 		return RoutedDeploymentObservation{}, ErrPodProvenanceMismatch
 	}
+	query.Ordinary.reportStep("kubernetes_replica_sets_close")
 	recheckedSets, err := r.readRoutedReplicaSets(ctx, credential, query, deployment)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
@@ -166,6 +175,7 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	if recheckedSets.current != replicaSets.current || !maps.Equal(recheckedSets.versions, replicaSets.versions) {
 		return RoutedDeploymentObservation{}, ErrPodProvenanceMismatch
 	}
+	query.Ordinary.reportStep("kubernetes_deployment_close")
 	recheckedDeployment, err := r.readDeployment(ctx, credential, query)
 	if err != nil {
 		return RoutedDeploymentObservation{}, err
@@ -173,9 +183,11 @@ func (r *RoutedDeploymentReader) Observe(ctx context.Context, query RoutedDeploy
 	if recheckedDeployment.version != deployment.version || recheckedDeployment.ready != deployment.ready {
 		return RoutedDeploymentObservation{}, ErrPodProvenanceMismatch
 	}
+	query.Ordinary.reportStep("kubernetes_service_account_close")
 	if err := scope.verifyServiceAccount(ctx, credential, pin.ServiceAccountName, pin.ServiceAccountUID); err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
+	query.Ordinary.reportStep("kubernetes_namespace_close")
 	if err := scope.verifyNamespace(ctx, credential); err != nil {
 		return RoutedDeploymentObservation{}, err
 	}
@@ -366,7 +378,7 @@ func (r *RoutedDeploymentReader) readRoutedPods(ctx context.Context, credential 
 				container.RunningSince.IsZero() || !visibleASCII(container.ContainerID, 512) {
 				return "", "", ErrPodProvenanceMismatch
 			}
-			if query.ManifestReference != "" && !matchesRuntimeImage(container, query.ManifestReference, query.Ordinary) {
+			if query.ManifestReference != "" && !matchesApplicationRuntimeImage(container, query.ManifestReference, query.Ordinary) {
 				return "", "", ErrPodProvenanceMismatch
 			}
 			if query.Ordinary != nil && !ordinaryPodReady(raw, pod.Pod, container, query.Ordinary) {

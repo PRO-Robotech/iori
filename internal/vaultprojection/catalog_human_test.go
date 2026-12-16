@@ -126,3 +126,77 @@ func TestHumanCatalogDiscoversNewScopeAndRetainsItAfterRevocation(t *testing.T) 
 		t.Fatalf("inventory admitted another portal: %v", err)
 	}
 }
+
+func TestHumanCatalogRecoversSettledProjectionUsingFreshAuthority(t *testing.T) {
+	ctx := t.Context()
+	config, project, _, environment := projectCatalogFixture()
+	config.HumanPolicies = true
+	scope := vaultgrant.ProjectionIntentEnrollment{
+		AccountID: project.AccountID, ProjectID: project.ProjectID, ApplicationID: environment.ApplicationID, EnvironmentID: environment.EnvironmentID,
+		SubjectID: "user:usr0123456789abcdefg", PrimaryClientID: project.PrimaryClientID,
+	}
+	available, allowed := false, true
+	candidates := catalogCandidateReader(func(_ context.Context, q vaultgrant.ProjectionCandidateRequest) (*vaultgrant.ProjectionCandidate, error) {
+		if !available {
+			return nil, errors.New("upstream error containing " + scope.SubjectID)
+		}
+		if !allowed {
+			return nil, nil
+		}
+		return &vaultgrant.ProjectionCandidate{Scope: q.Scope, ACL: catalogFixtureACL(config.Endpoint.KVMount, q.Scope)}, nil
+	})
+	list := humanCatalogReader(func(context.Context, vaultgrant.HumanProjectionRequest) (*vaultgrant.HumanProjectionPage, error) {
+		return &vaultgrant.HumanProjectionPage{Enrollments: []vaultgrant.ProjectionIntentEnrollment{scope}}, nil
+	})
+	pending := pendingCatalogReader(func(context.Context, vaultgrant.PendingProjectionRequest) ([]vaultgrant.ProjectionCandidateSelector, error) {
+		return projectTestPending(scope), nil
+	})
+	published := publishedCatalogReader(func(context.Context, vaultgrant.PublishedProjectionRequest) (*vaultgrant.PublishedProjectionPage, error) {
+		return projectTestPublished("0", false), nil
+	})
+	catalog, err := NewHumanCatalogSource(ctx, config, scope.PrimaryClientID, "vault-client", list, candidates, pending, published)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := catalog.Keys()[0]
+	journal := &reconcileTestJournal{}
+	native := &humanCatalogTestVault{&reconcileTestVault{versioned: true}}
+	writer, err := NewReconciler(config, journal, native, catalog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.ReconcileCatalog(ctx, catalog); !errors.Is(err, ErrProjectionUnavailable) ||
+		!strings.Contains(err.Error(), "subject_kind=user: stage=read_desired") || strings.Contains(err.Error(), scope.SubjectID) ||
+		journal.revision != (Revision{}) || len(native.writes) != 0 {
+		t.Fatalf("unavailable desired state changed the projection or disclosed its subject: %v", err)
+	}
+
+	available = true
+	native.afterWrite = func() { allowed = false }
+	if err := writer.ReconcileCatalog(ctx, catalog); !errors.Is(err, ErrProjectionSettledWithoutProof) ||
+		!strings.Contains(err.Error(), "stage=recheck_desired_before_publish") || strings.Contains(err.Error(), scope.SubjectID) ||
+		!journal.disabled || journal.pending || journal.revision.Number != 1 || len(native.writes) != 1 {
+		t.Fatalf("changed authorization did not close the exact first revision: %v, journal=%+v, writes=%v", err, journal, native.writes)
+	}
+	rule := catalogFixtureACL(config.Endpoint.KVMount, projectTestPending(scope)[0])
+	if _, err := writer.reader.ReadVerified(ctx, key, []vaultgrant.ACLProfile{rule}); !errors.Is(err, ErrProjectionNotReady) {
+		t.Fatalf("a disabled head returned a protected proof: %v", err)
+	}
+
+	if err := writer.ReconcileCatalog(ctx, catalog); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := writer.reader.ReadVerified(ctx, key, nil); err != nil || got.Number != 2 ||
+		journal.disabled || journal.pending || !slices.Equal(native.writeVersions, []int{-1, 1}) || native.policy != `{"path":{}}` {
+		t.Fatalf("fresh reconciliation did not publish a newer empty ACL: %+v, %v, writes=%v", got, err, native.writes)
+	}
+	if _, err := writer.reader.ReadVerified(ctx, key, []vaultgrant.ACLProfile{rule}); !errors.Is(err, ErrProjectionNotReady) {
+		t.Fatalf("the recovered revision re-granted the revoked right: %v", err)
+	}
+}
+
+type humanCatalogTestVault struct{ *reconcileTestVault }
+
+func (*humanCatalogTestVault) VerifyHumanProjectionIdentity(context.Context, string) error {
+	return nil
+}

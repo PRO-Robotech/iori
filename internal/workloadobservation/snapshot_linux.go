@@ -212,9 +212,11 @@ func (s *SnapshotSampler) read(ctx context.Context, profileHint string, listPods
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	if ordinary := s.OrdinaryDeployment; ordinary != nil {
+		MarkOrdinaryProofStep(ctx, "sampler_config")
 		if ordinary.Kubernetes == nil || ordinary.Command == nil || s.Kubernetes != nil || s.Pods != nil || s.Audit != nil || len(s.Nodes) > 0 {
 			return snapshotRead{}, ErrLaunchUnavailable
 		}
+		MarkOrdinaryProofStep(ctx, "active_launch")
 	} else if s.Kubernetes == nil || s.Pods == nil || s.Audit == nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
@@ -231,6 +233,12 @@ func (s *SnapshotSampler) read(ctx context.Context, profileHint string, listPods
 		return err
 	})
 	if err != nil || ctx.Err() != nil {
+		MarkOrdinaryProofFailure(ctx, err)
+		return snapshotRead{}, ErrLaunchUnavailable
+	}
+	// An ordinary authority can confirm that there is no current approved
+	// launch without running the observation. That does not open a window.
+	if s.OrdinaryDeployment != nil && len(sample.instances) == 0 {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	return sample, nil

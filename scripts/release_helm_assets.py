@@ -17,7 +17,21 @@ V54_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.13.tgz"
 V55_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.14.tgz"
 V56_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.15.tgz"
 V57_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.16.tgz"
+V57_HELM_ADDITIONS = (
+    "deploy/iori/tests/controller_issued.py",
+    "deploy/iori/tests/standalone_portal.py",
+)
 V57_HELM_REMOVALS = (
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/Chart.yaml",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/README.md",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/files/verify-projection.py",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/files/verify_jwt_profile.py",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/openbao-values.yaml",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/templates/_projection.tpl",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/templates/_subject.tpl",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/templates/initialize.yaml",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/tests/render.py",
+    f"{PREREQUISITES}/helm/openbao-d5-bootstrap/values.yaml",
     f"{PREREQUISITES}/helm/kaname-controller-enrollment/Chart.yaml",
     f"{PREREQUISITES}/helm/kaname-controller-enrollment/README.md",
     f"{PREREQUISITES}/helm/kaname-controller-enrollment/templates/_scope.tpl",
@@ -528,7 +542,7 @@ def helm_assets_for_version(version):
     if version >= 56:
         assets = tuple(asset for asset in assets if asset not in V56_HELM_REMOVALS)
     if version >= 57:
-        assets = tuple(asset for asset in assets if asset not in V57_HELM_REMOVALS)
+        assets = tuple(asset for asset in assets if asset not in V57_HELM_REMOVALS) + V57_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

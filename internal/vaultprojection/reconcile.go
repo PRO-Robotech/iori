@@ -119,7 +119,7 @@ func (r *Reader) ReadVerified(ctx context.Context, key ProjectionKey, required [
 	}
 	before, err := r.journal.ReadApplied(ctx, key)
 	if err != nil {
-		return Revision{}, err
+		return Revision{}, fmt.Errorf("step=read_opening_head: %w", err)
 	}
 	return r.readVerifiedFromApplied(ctx, key, required, before)
 }
@@ -192,7 +192,7 @@ func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey,
 	}
 	acl, actual, err := r.readNative(ctx, key, "", nil)
 	if err != nil {
-		return Revision{}, err
+		return Revision{}, fmt.Errorf("step=verify_native: %w", err)
 	}
 	if before.Number < 1 || before.Digest != actual.digest {
 		return Revision{}, ErrProjectionNotReady
@@ -204,10 +204,10 @@ func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey,
 	}
 	after, err := r.journal.ReadApplied(ctx, key)
 	if err != nil {
-		return Revision{}, err
+		return Revision{}, fmt.Errorf("step=read_closing_head: %w", err)
 	}
 	if after != before || ctx.Err() != nil {
-		return Revision{}, ErrProjectionUnavailable
+		return Revision{}, fmt.Errorf("step=confirm_head: %w", ErrProjectionUnavailable)
 	}
 	return after, nil
 }
@@ -373,16 +373,26 @@ func (s *Reconciler) ReconcileCatalog(ctx context.Context, catalog *CatalogSourc
 			break
 		}
 		if _, err := s.Reconcile(ctx, key); err != nil {
-			failures = append(failures, fmt.Errorf("Vault projection for %s: %w", key.SubjectID, err))
+			kind := "service_account"
+			if strings.HasPrefix(key.SubjectID, "user:") {
+				kind = "user"
+			}
+			failures = append(failures, fmt.Errorf("subject_kind=%s: %w", kind, err))
 		}
 	}
 	return errors.Join(append(failures, ctx.Err())...)
 }
 
-func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision, error) {
+func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revision, err error) {
 	if s == nil || !s.reader.accepts(ctx, key) {
 		return Revision{}, ErrProjectionUnavailable
 	}
+	stage := "read_desired"
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("stage=%s: %w", stage, err)
+		}
+	}()
 	desired, initial, err := s.compileDesired(ctx, key)
 	if err != nil {
 		return Revision{}, err
@@ -390,20 +400,24 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision
 	// A healthy unchanged policy keeps its revision so that a concurrent
 	// admission can still verify two identical observations of that revision.
 	retired := s.reader.config.RetiredWorkloadClients[key.SubjectID]
+	stage = "verify_current_projection"
 	applied, err := s.reader.ReadVerified(ctx, key, nil)
 	if err == nil && applied.Digest == initial.digest {
 		if len(retired) == 0 {
 			return applied, nil
 		}
+		stage = "verify_retired_policies"
 		cleared, err := s.retiredWorkloadPoliciesEmpty(ctx, retired)
 		if err != nil {
 			return Revision{}, err
 		}
 		if cleared {
+			stage = "recheck_desired"
 			_, fresh, err := s.compileDesired(ctx, key)
 			if err != nil || fresh != initial {
 				return Revision{}, ErrProjectionUnavailable
 			}
+			stage = "confirm_unchanged_head"
 			latest, err := s.journal.ReadApplied(ctx, key)
 			if err != nil || latest != applied || ctx.Err() != nil {
 				return Revision{}, ErrProjectionUnavailable
@@ -414,34 +428,43 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision
 	if err != nil && !errors.Is(err, ErrProjectionNotReady) {
 		return Revision{}, err
 	}
+	stage = "confirm_pending_fence"
 	return s.journal.Apply(ctx, key, initial.digest, func(ctx context.Context) (string, error) {
+		stage = "recheck_fenced_desired"
 		_, current, err := s.compileDesired(ctx, key)
 		if err != nil || current != initial {
 			return "", ErrProjectionUnchanged
 		}
+		stage = "verify_fenced_identity"
 		if _, err := s.reader.verifyIdentity(ctx, key, desired.EntityID); err != nil {
 			return "", ErrProjectionUnchanged
 		}
+		stage = "clear_retired_policies"
 		retiredChanged, err := s.clearRetiredWorkloadPolicies(ctx, retired)
 		if err != nil {
 			return "", err
 		}
 		if len(retired) != 0 {
+			stage = "recheck_fenced_desired"
 			_, fresh, err := s.compileDesired(ctx, key)
 			if err != nil || fresh != initial {
 				return "", settledProjectionFailure(retiredChanged)
 			}
+			stage = "verify_fenced_identity"
 			if _, err := s.reader.verifyIdentity(ctx, key, desired.EntityID); err != nil {
 				return "", settledProjectionFailure(retiredChanged)
 			}
 		}
+		stage = "read_policy_before_write"
 		actual, err := s.native.ReadPolicy(ctx, s.reader.policyName(key))
 		if err != nil || ctx.Err() != nil {
 			return "", settledProjectionFailure(retiredChanged)
 		}
+		stage = "write_policy"
 		expected, changed, err := s.applyPolicy(ctx, actual, initial.policy)
 		if err != nil {
 			if errors.Is(err, ErrProjectionSettledWithoutProof) {
+				stage = "verify_narrowed_policy"
 				return "", err
 			}
 			if errors.Is(err, errVaultMetadataScope) {
@@ -451,11 +474,17 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision
 			// A write may have reached Vault. The journal retains the fence.
 			return "", ErrProjectionUnavailable
 		}
-		_, compared, readErr := s.reader.readNative(ctx, key, desired.EntityID, &expected)
-		_, newest, sourceErr := s.compileDesired(ctx, key)
-		if readErr != nil || sourceErr != nil || compared != initial || newest != initial || ctx.Err() != nil {
+		stage = "verify_written_policy"
+		_, compared, err := s.reader.readNative(ctx, key, desired.EntityID, &expected)
+		if err != nil || compared != initial {
 			return "", settledProjectionFailure(retiredChanged || changed)
 		}
+		stage = "recheck_desired_before_publish"
+		_, newest, err := s.compileDesired(ctx, key)
+		if err != nil || newest != initial || ctx.Err() != nil {
+			return "", settledProjectionFailure(retiredChanged || changed)
+		}
+		stage = "publish_applied_revision"
 		return compared.digest, nil
 	})
 }

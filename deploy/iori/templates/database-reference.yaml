@@ -1,3 +1,75 @@
+{{- define "iori.d5RejectInlineMaterial" -}}
+{{- range $field := list "materialFiles" "materialBinaryFiles" -}}
+  {{- if hasKey $.owner $field -}}
+    {{- $value := get $.owner $field -}}
+    {{- if not (and (kindIs "map" $value) (empty $value)) -}}
+      {{- fail (printf "%s.%s rejects inline material. Use OpenBao Agent or the enrolled Certificates" $.name $field) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.d5CertificatePins" -}}
+{{- include "iori.baoPinRecord" (dict "namespace" "prt-iori" "name" "iori-d5-certificates-public"
+      "tls" (list "d5-reference-api-client" "d5-lease-server" "d5-lease-client" "d5-reference-wal" "d5-signer-wal" "d5-manager-wal")
+      "signing" (list)) -}}
+{{- end -}}
+
+{{- define "iori.d5WALRoles" -}}
+{{- dict "databaseReader" "d5-reference-wal" "leaseSigner" "d5-signer-wal" "leaseManager" "d5-manager-wal" | toJson -}}
+{{- end -}}
+
+{{- define "iori.d5ReadyObject" -}}
+{{- $ready := false -}}
+{{- range $condition := dig "status" "conditions" (list) .object -}}
+  {{- if and (eq $condition.type "Ready") (eq $condition.status "True")
+             (eq (int64 $condition.observedGeneration) (int64 $.objectGeneration)) -}}
+    {{- $ready = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if not $ready -}}
+  {{- fail (printf "D5 requires Ready %s/%s at its current generation" .object.kind .object.metadata.name) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.d5CertAuthProjection" -}}
+{{- $namespace := "prt-iori" -}}
+{{- $name := printf "tls-%s" .roleId -}}
+{{- $issuerName := printf "bao-%s" .roleId -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" $namespace $name | default dict -}}
+{{- $meta := $certificate.metadata | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $key := $spec.privateKey | default dict -}}
+{{- if not (and (eq $certificate.apiVersion "cert-manager.io/v1") (eq $certificate.kind "Certificate")
+                (eq $meta.name $name) (eq $meta.namespace $namespace) $meta.uid $meta.generation
+                (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+                (eq $spec.secretName $name) (eq $spec.commonName .commonName) (not $spec.isCA)
+                (empty $spec.subject) (empty $spec.literalSubject) (empty $spec.dnsNames) (empty $spec.ipAddresses)
+                (empty $spec.uris) (empty $spec.emailAddresses) (empty $spec.otherNames)
+                (deepEqual ($spec.usages | default list) (list "digital signature" "client auth"))
+                (eq $key.algorithm "ECDSA") (eq (int $key.size) 256)
+                (eq $key.encoding "PKCS8") (eq $key.rotationPolicy "Never")
+                (deepEqual $spec.issuerRef (dict "group" "cert-manager.io" "kind" "Issuer" "name" $issuerName))) -}}
+  {{- fail (printf "D5 requires its exact ClientAuth Certificate %s for %s" $name .name) -}}
+{{- end -}}
+{{- include "iori.d5ReadyObject" (dict "object" $certificate "objectGeneration" $meta.generation) -}}
+{{- $issuer := lookup "cert-manager.io/v1" "Issuer" $namespace $issuerName | default dict -}}
+{{- $meta = $issuer.metadata | default dict -}}
+{{- $spec = $issuer.spec | default dict -}}
+{{- $vault := $spec.vault | default dict -}}
+{{- $auth := dict "kubernetes" (dict "mountPath" "/v1/auth/k8s-kind" "role" $issuerName "serviceAccountRef" (dict "name" $issuerName)) -}}
+{{- if not (and (eq $issuer.apiVersion "cert-manager.io/v1") (eq $issuer.kind "Issuer")
+                (eq $meta.name $issuerName) (eq $meta.namespace $namespace) $meta.uid $meta.generation
+                (not $meta.deletionTimestamp) (empty $meta.ownerReferences) (eq (len $spec) 1)
+                (eq (len $vault) 4) (eq $vault.server "https://openbao.prt-openbao.svc.cluster.local:8200")
+                (eq $vault.path (printf "pki-d5-binding-client/sign/%s" .roleId))
+                (eq $vault.caBundle (.serverCA | b64enc)) (deepEqual $vault.auth $auth)) -}}
+  {{- fail (printf "D5 requires its exact OpenBao Issuer %s for %s" $issuerName .name) -}}
+{{- end -}}
+{{- include "iori.d5ReadyObject" (dict "object" $issuer "objectGeneration" $meta.generation) -}}
+{{- dict .name .roleId | toJson -}}
+{{- end -}}
+
 {{- define "iori.databaseReferenceCertProfile" -}}
 {{- $profile := .profile | default dict -}}
 {{- if not (and (regexMatch `^[a-z0-9][a-z0-9_-]{0,127}$` ($profile.role | default ""))
@@ -8,6 +80,7 @@
   {{- fail (printf "databaseReference requires the exact role, policy and OpenBao entity for %s" .name) -}}
 {{- end -}}
 {{- dict "role" $profile.role "policy" $profile.policy "entityId" $profile.entityId
+         "certificateCommonName" .commonName "certificateCAFile" (printf "%s/d5-binding-client-ca.crt" .mount)
          "certificateFile" (printf "%s/%s.crt" .mount .name) "keyFile" (printf "%s/%s.key" .mount .name) | toJson -}}
 {{- end -}}
 
@@ -131,8 +204,6 @@ data: {{- .agent.data | toYaml | nindent 2 }}
   {{- $pullSecrets = uniq (concat $pullSecrets $orderInstaller.imagePullSecrets) -}}
 {{- end -}}
 {{- $dns := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
-{{- $sha := `^[a-f0-9]{64}$` -}}
-{{- $spiffe := `^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$` -}}
 {{- if not (and (eq .namespace "prt-iori") (eq .walProfile "kind-single-node")
                  (not .postgresEnabled) (not .walAdmissionEnabled)
                  (regexMatch $dns .clusterName) (le (len .clusterName) 60)) -}}
@@ -144,30 +215,24 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- end -}}
 {{- $image := $owner.image -}}
 {{- $revision := $owner.sourceRevision -}}
-{{- $caller := $owner.caller | default dict -}}
 {{- $wal := $owner.wal | default dict -}}
+{{- $walPeer := "spiffe://iori-kind.local/owners/iori-wal-owner" -}}
 {{- $timeout := $owner.timeout | default "3s" -}}
-{{- if not (and (has $timeout (list "1s" "2s" "3s")) (regexMatch $spiffe ($wal.peerUri | default ""))) -}}
+{{- if not (and (has $timeout (list "1s" "2s" "3s")) (eq ($wal.peerUri | default $walPeer) $walPeer)) -}}
   {{- fail (printf "%s requires a pinned WAL peer and bounded timeout" .name) -}}
 {{- end -}}
-{{- if and (not .job) (not (and (regexMatch $spiffe ($caller.uri | default ""))
-                 (regexMatch $sha ($caller.spkiSha256 | default ""))
-                 (ne ($caller.spkiSha256 | default "") (repeat 64 "0")))) -}}
-  {{- fail (printf "%s requires a pinned caller" .name) -}}
-{{- end -}}
-{{- $files := $owner.materialFiles | default dict -}}
-{{- $keys := concat (list "wal.crt" "wal.key" "wal-ca.crt") .materialKeys -}}
+{{- $caller := dict -}}
+{{- $leaves := merge (dict "wal" .walLeaf) (.leaves | default dict) -}}
+{{- $authorities := merge (dict "wal-ca.crt" "backend-servers") (.authorities | default dict) -}}
 {{- if not .job -}}
-  {{- $keys = concat (list "tls.crt" "tls.key" "client-ca.crt") $keys -}}
-{{- end -}}
-{{- if not (and (kindIs "map" $files) (eq (len $files) (len $keys))) -}}
-  {{- fail (printf "%s.materialFiles must contain exactly the enrolled certificate and key files" .name) -}}
-{{- end -}}
-{{- range $key := $keys -}}
-  {{- if not (and (kindIs "string" (get $files $key)) (not (empty (get $files $key)))) -}}
-    {{- fail (printf "%s.materialFiles requires %s" $.name $key) -}}
+  {{- $caller = dict "uri" .callerUri "spkiSha256" .callerPin -}}
+  {{- if and $owner.caller (not (deepEqual $owner.caller $caller)) -}}
+    {{- fail (printf "%s caller differs from the issued D5 certificate" .name) -}}
   {{- end -}}
+  {{- $_ := set $leaves "tls" .servingLeaf -}}
+  {{- $_ := set $authorities "client-ca.crt" .clientAuthority -}}
 {{- end -}}
+{{- $tlsSources := include "iori.baoProxyTLS" (dict "root" .root "leaves" $leaves "authorities" $authorities) | fromJsonArray -}}
 {{- $labels := dict "app.kubernetes.io/name" .name "app.kubernetes.io/instance" .releaseName -}}
 {{- $podSelector := deepCopy $labels -}}
 {{- with .job -}}
@@ -187,7 +252,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $listen := dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" .mount)
                     "keyFile" (printf "%s/tls.key" .mount) "clientCAFile" (printf "%s/client-ca.crt" .mount) -}}
 {{- $walTLS := dict "certificateFile" (printf "%s/wal.crt" .mount) "keyFile" (printf "%s/wal.key" .mount) "caFile" (printf "%s/wal-ca.crt" .mount) -}}
-{{- $walProfile := dict "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local" "peerUri" $wal.peerUri "tls" $walTLS -}}
+{{- $walProfile := dict "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local" "peerUri" $walPeer "tls" $walTLS -}}
 {{- $config := merge (dict "version" 1 "installationId" .installationId "database" $database
                           "wal" (dict "owner" $walProfile "timeout" $timeout "profile" .walProfile)) .config -}}
 {{- if not .job -}}
@@ -196,9 +261,21 @@ data: {{- .agent.data | toYaml | nindent 2 }}
   {{- $_ := set $config "timeout" $timeout -}}
 {{- end -}}
 {{- $dsn := printf "postgresql://%s@%s:5432/%s?sslmode=verify-full&connect_timeout=3&sslcert=%s/postgres-client.crt&sslkey=%s/postgres-client.key" .dbUser $dbHost $dbName .mount .mount -}}
-{{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $files (.additionalFiles | default dict) -}}
-{{- $secret := printf "%s-material-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 12) -}}
+{{- $public := .additionalFiles | default dict -}}
+{{- include "iori.baoAdapterPublicMaterial" (dict "name" .name "config" $config "files" $public) -}}
+{{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $public -}}
+{{- $material := printf "%s-config-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 10) -}}
 {{- $serverCA := printf "%s-ca" .clusterName -}}
+{{- $publicItems := list -}}
+{{- range $key := keys $payload | sortAlpha -}}
+  {{- $publicItems = append $publicItems (dict "key" $key "path" $key) -}}
+{{- end -}}
+{{- $sources := concat (list
+    (dict "configMap" (dict "name" $material "items" $publicItems))
+    (dict "secret" (dict "name" $serverCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt"))))
+    (dict "secret" (dict "name" (include "iori.databaseOrderCertificateSecret" .dbUser) "items" (list
+      (dict "key" "tls.crt" "path" "postgres-client.crt") (dict "key" "tls.key" "path" "postgres-client.key"))))) $tlsSources -}}
+{{- include "iori.baoAdapterProjection" (dict "profile" . "sources" $sources) -}}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 {{- with $keyAgent }}
 {{ include "iori.d5LeaseKeyAgentConfig" (dict "agent" . "namespace" $.namespace) }}
@@ -214,16 +291,12 @@ automountServiceAccountToken: false
 ---
 {{- end }}
 apiVersion: v1
-kind: Secret
+kind: ConfigMap
 metadata:
-  name: {{ $secret }}
+  name: {{ $material }}
   namespace: {{ .namespace }}
-type: Opaque
 immutable: true
-data:
-  {{- range $key, $value := $payload }}
-  {{ $key }}: {{ $value | b64enc | quote }}
-  {{- end }}
+data: {{- $payload | toYaml | nindent 2 }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -392,15 +465,7 @@ spec:
         - name: material
           projected:
             defaultMode: 0440
-            sources:
-              - secret:
-                  name: {{ $secret }}
-              - secret:
-                  name: {{ $serverCA }}
-                  items: [{key: ca.crt, path: postgres-ca.crt}]
-              - secret:
-                  name: {{ include "iori.databaseOrderCertificateSecret" .dbUser }}
-                  items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
+            sources: {{- $sources | toYaml | nindent 14 }}
         {{- if $keyAgent }}
         {{- include "iori.d5LeaseKeyAgentVolumes" $keyAgent | nindent 8 }}
         - name: d5-key-receipt
@@ -425,6 +490,7 @@ spec:
 {{- end -}}
 
 {{- $owner := .Values.databaseReference | default dict -}}
+{{- include "iori.d5RejectInlineMaterial" (dict "owner" $owner "name" "databaseReference") -}}
 {{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
   {{- fail "databaseReference.enabled must be a boolean" -}}
 {{- end -}}
@@ -432,7 +498,6 @@ spec:
 {{- $address := $owner.address | default dict -}}
 {{- $id := `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` -}}
 {{- $sha := `^[a-f0-9]{64}$` -}}
-{{- $spiffe := `^spiffe://[a-z0-9._-]+(/[A-Za-z0-9._-]+)+$` -}}
 {{- $dns := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
 {{- $uuid := `^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$` -}}
 {{- if not (and (regexMatch $id .Values.installationId) (regexMatch $id ($address.accountId | default ""))
@@ -442,22 +507,27 @@ spec:
                  (regexMatch $id ($owner.clusterId | default "")) (regexMatch $uuid ($owner.namespaceUid | default ""))) -}}
   {{- fail "databaseReference requires one canonical installation, Environment, cluster and namespace UID" -}}
 {{- end -}}
+{{- $pins := include "iori.d5CertificatePins" . | fromJson -}}
 {{- $kaname := $owner.kaname | default dict -}}
+{{- $kanamePeerURI := "spiffe://kaname.local/ns/prt-kaname/sa/kaname" -}}
 {{- $openBao := $owner.openBao | default dict -}}
 {{- $signer := $openBao.leaseSigner | default dict -}}
+{{- $signerPeerURI := "spiffe://iori-kind.local/owners/iori-openbao-binding-lease" -}}
+{{- $signerPin := get $pins "d5-lease-server.spki.sha256" -}}
 {{- $signerEnabled := (.Values.openBaoBindingLease | default dict).enabled -}}
 {{- $signerRelease := $signer.releaseName | default .Release.Name -}}
-{{- if not (and (regexMatch $spiffe ($kaname.peerUri | default "")) (regexMatch $spiffe ($signer.peerUri | default ""))
-                 (regexMatch $sha ($signer.peerSpkiSha256 | default "")) (ne ($signer.peerSpkiSha256 | default "") (repeat 64 "0"))
+{{- if not (and (eq ($kaname.peerUri | default $kanamePeerURI) $kanamePeerURI)
+                 (eq ($signer.peerUri | default $signerPeerURI) $signerPeerURI)
+                 (eq ($signer.peerSpkiSha256 | default $signerPin) $signerPin)
                  (regexMatch $dns $signerRelease) (or (not $signerEnabled) (eq $signerRelease .Release.Name))) -}}
   {{- fail "databaseReference requires the exact Kaname peer and lease signer identity and release" -}}
 {{- end -}}
 {{- $path := `^[A-Za-z0-9][A-Za-z0-9._~-]*(/[A-Za-z0-9][A-Za-z0-9._~-]*)*$` -}}
 {{- $kv := $openBao.kvMount | default "" -}}
 {{- $prefix := $openBao.dataPathPrefix | default "" -}}
-{{- $namespace := $openBao.namespace | default "" -}}
+{{- $baoNamespace := $openBao.namespace | default "" -}}
 {{- if not (and (regexMatch $path $kv) (regexMatch $path $prefix) (hasPrefix (printf "%s/data/" $kv) $prefix)
-                 (or (not $namespace) (regexMatch $path $namespace))
+                 (or (not $baoNamespace) (regexMatch $path $baoNamespace))
                  (regexMatch `^[a-z0-9][a-z0-9_-]{0,127}$` ($openBao.authMount | default ""))
                  (ne $openBao.authMount "token") (regexMatch `^[a-z0-9][a-z0-9_-]{0,127}$` ($openBao.mountAccessor | default ""))
                  (regexMatch $uuid ($openBao.generation | default "")) (regexMatch $sha ($openBao.serverSpkiSha256 | default ""))
@@ -468,8 +538,23 @@ spec:
 {{- $mount := "/var/run/iori/database-reference" -}}
 {{- $orders := list -}}
 {{- $seen := dict -}}
-{{- $files := list "kaname.crt" "kaname.key" "kaname-ca.crt" "openbao-ca.crt" "openbao-serving.crt"
-                        "lease-serving.crt" "lease-client.crt" "lease-client.key" "mount-read.crt" "mount-read.key" -}}
+{{- $openBaoCA := include "iori.openBaoAgentCA" . -}}
+{{- $public := dict -}}
+{{- range $key, $leaf := dict "openbao-serving.crt" $openBao.servingCertificate "lease-serving.crt" $signer.servingCertificate -}}
+  {{- if not (and (kindIs "string" $leaf) (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` (trim $leaf))) -}}
+    {{- fail (printf "D5 requires one public serving leaf certificate for %s" $key) -}}
+  {{- end -}}
+  {{- $_ := set $public $key $leaf -}}
+{{- end -}}
+{{- $leaves := dict "kaname" "d5-reference-kaname" "lease-client" "d5-lease-client" -}}
+{{- $mountRead := include "iori.databaseReferenceCertProfile" (dict "profile" $openBao.mountRead "mount" $mount
+      "name" "mount-read" "commonName" "d5-mount-read") | fromJson -}}
+{{- $_ := merge $leaves (include "iori.d5CertAuthProjection" (dict "name" "mount-read" "roleId" "d5-mount-read"
+      "commonName" "d5-mount-read" "serverCA" $openBaoCA) | fromJson) -}}
+{{- $nativeRoles := dict $mountRead.role true -}}
+{{- $purposes := dict "roleRead" "role-read" "policyRead" "policy-read" "issue" "issue" -}}
+{{- $certScope := list .Values.installationId $owner.clusterId $owner.namespaceUid
+      $address.accountId $address.projectId $address.applicationId $address.environmentId $openBao.generation -}}
 {{- range $order := (required "databaseReference.orders requires the exact published order IDs" $owner.orders) -}}
   {{- $request := $order.requestId | default "" -}}
   {{- if or (not (regexMatch $dns $request)) (hasKey $seen $request)
@@ -491,27 +576,34 @@ spec:
   {{- end -}}
   {{- $entry := dict "requestId" $request "role" $order.role "policy" $order.policy "policyVersion" $order.policyVersion
                      "policyExpiresAt" ($order.policyExpiresAt | default "") "tokenExplicitMaxTtl" $order.tokenExplicitMaxTtl "selectors" $selectors -}}
-  {{- range $kind := list "roleRead" "policyRead" "issue" -}}
+  {{- $suffix := concat $certScope (list $request) | mustToJson | sha256sum | trunc 24 -}}
+  {{- range $kind, $purpose := $purposes -}}
     {{- $name := printf "order-%s-%s" $request $kind -}}
-    {{- $login := include "iori.databaseReferenceCertProfile" (dict "profile" (get $order $kind) "mount" $mount "name" $name) | fromJson -}}
+    {{- $roleId := printf "d5-%s-%s" $purpose $suffix -}}
+    {{- $login := include "iori.databaseReferenceCertProfile" (dict "profile" (get $order $kind)
+          "mount" $mount "name" $name "commonName" $roleId) | fromJson -}}
+    {{- if hasKey $nativeRoles $login.role -}}
+      {{- fail "D5 requires separate native cert-auth roles for each order and operation" -}}
+    {{- end -}}
+    {{- $_ := set $nativeRoles $login.role true -}}
     {{- $_ := set $entry $kind $login -}}
-    {{- $files = concat $files (list (printf "%s.crt" $name) (printf "%s.key" $name)) -}}
+    {{- $_ := merge $leaves (include "iori.d5CertAuthProjection" (dict "name" $name "roleId" $roleId
+          "commonName" $roleId "serverCA" $openBaoCA) | fromJson) -}}
   {{- end -}}
   {{- $orders = append $orders $entry -}}
 {{- end -}}
-{{- $mountRead := include "iori.databaseReferenceCertProfile" (dict "profile" $openBao.mountRead "mount" $mount "name" "mount-read") | fromJson -}}
-{{- $signerTLS := dict "origin" "https://iori-openbao-binding-lease.prt-iori.svc.cluster.local" "peerUri" $signer.peerUri
-                      "peerSpkiSha256" $signer.peerSpkiSha256 "servingCertificateFile" (printf "%s/lease-serving.crt" $mount)
+{{- $signerTLS := dict "origin" "https://iori-openbao-binding-lease.prt-iori.svc.cluster.local" "peerUri" $signerPeerURI
+                      "peerSpkiSha256" $signerPin "servingCertificateFile" (printf "%s/lease-serving.crt" $mount)
                       "clientCertificateFile" (printf "%s/lease-client.crt" $mount) "clientKeyFile" (printf "%s/lease-client.key" $mount) -}}
 {{- $kanameTLS := dict "certificateFile" (printf "%s/kaname.crt" $mount) "keyFile" (printf "%s/kaname.key" $mount) "caFile" (printf "%s/kaname-ca.crt" $mount) -}}
-{{- $bao := dict "origin" "https://openbao.prt-openbao.svc.cluster.local:8200" "namespace" $namespace "kvMount" $kv "dataPathPrefix" $prefix
+{{- $bao := dict "origin" "https://openbao.prt-openbao.svc.cluster.local:8200" "namespace" $baoNamespace "kvMount" $kv "dataPathPrefix" $prefix
                   "caFile" (printf "%s/openbao-ca.crt" $mount) "servingCertificateFile" (printf "%s/openbao-serving.crt" $mount)
                   "serverSpkiSha256" $openBao.serverSpkiSha256 "generation" $openBao.generation "mountAccessor" $openBao.mountAccessor
                   "leasePublicKey" ($openBao.leasePublicKey | default "")
                   "leasePublicKeyFile" "/var/run/iori/d5-agent/ed25519.bin" "leaseReceiptKeyFile" "/var/run/iori/d5-key-receipt/ed25519"
                   "authMount" $openBao.authMount "mountRead" $mountRead "leaseSigner" $signerTLS -}}
 {{- $config := dict "address" $address "clusterId" $owner.clusterId "namespaceUid" $owner.namespaceUid "orders" $orders
-                    "kaname" (dict "address" "kaname-internal.prt-kaname.svc.cluster.local:9091" "peerUri" $kaname.peerUri "tls" $kanameTLS) "openBao" $bao -}}
+                    "kaname" (dict "address" "kaname-internal.prt-kaname.svc.cluster.local:9091" "peerUri" $kanamePeerURI "tls" $kanameTLS) "openBao" $bao -}}
 {{- $api := dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api" -}}
 {{- $signerPeer := dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-openbao-binding-lease" "app.kubernetes.io/instance" $signerRelease)) -}}
 {{- $kanamePeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-kaname")) "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
@@ -521,11 +613,15 @@ spec:
                     (dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091)))
                     (dict "to" (list $openBaoPeer) "ports" (list (dict "protocol" "TCP" "port" 8200))) -}}
 {{- $keyAgent := include "iori.d5LeaseKeyAgentInputs" (dict "role" "iori-d5-lease-public-reader" "file" "ed25519.bin"
-    "path" "platform-secrets/data/prt-iori/d5-lease-signing-public/v1" "ca" (include "iori.openBaoAgentCA" .)) | fromJson -}}
-{{- include "iori.databaseReferenceAdapter" (dict "owner" $owner "name" "iori-database-reference-owner" "mode" "database-reference" "mount" $mount
+    "path" "platform-secrets/data/prt-iori/d5-lease-signing-public/v1" "ca" $openBaoCA) | fromJson -}}
+{{- include "iori.databaseReferenceAdapter" (dict "root" . "owner" $owner "name" "iori-database-reference-owner" "mode" "database-reference" "mount" $mount
+    "callerUri" "spiffe://iori-kind.local/api/database-reference" "callerPin" (get $pins "d5-reference-api-client.spki.sha256")
+    "servingLeaf" "d5-reference-server" "clientAuthority" "d5-reference-client" "walLeaf" "d5-reference-wal"
+    "leaves" $leaves "authorities" (dict "kaname-ca.crt" "kaname-server" "openbao-ca.crt" "openbao-server"
+      "d5-binding-client-ca.crt" "d5-binding-client") "additionalFiles" $public
     "namespace" .Release.Namespace "releaseName" .Release.Name "clusterName" .Values.postgresql.name
     "postgresEnabled" .Values.postgresql.enabled "walAdmissionEnabled" .Values.walAdmission.enabled
     "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .) "installationId" .Values.installationId
-    "dbUser" "iori_db_order_reader" "config" $config "materialKeys" $files
+    "dbUser" "iori_db_order_reader" "config" $config
     "ingress" $api "extraEgress" $egress "d5KeyAgent" $keyAgent) }}
 {{- end }}

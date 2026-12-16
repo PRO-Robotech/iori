@@ -55,7 +55,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			usage = "code signing"
 		} else if len(role.dns) > 0 {
 			usage = "server auth"
-		} else if role.commonName != "" && !role.databaseUser && role.authority != "projection-client" {
+		} else if role.commonName != "" && !role.databaseUser && !kindCommonNameClient(role) {
 			usage = ""
 		}
 		if c.Authority != role.authority || !slices.Equal(c.DNS, role.dns) ||
@@ -73,7 +73,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		if c.Algorithm != algorithm || c.OperatorCertificate != (role.name == "victoria-webhook") {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
-		if c.Persistent != (role.codeSigning || role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
+		if c.Persistent != (strings.HasPrefix(role.name, "d5-") || role.codeSigning || role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{

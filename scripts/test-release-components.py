@@ -230,6 +230,16 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertEqual(len(assets), len(set(assets)))
         self.assertEqual(set(inventory(56)) - set(assets), {
             V56_KANAME_INSTALLATION,
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/Chart.yaml",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/README.md",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/files/verify-projection.py",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/files/verify_jwt_profile.py",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/openbao-values.yaml",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/templates/_projection.tpl",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/templates/_subject.tpl",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/templates/initialize.yaml",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/tests/render.py",
+            "deploy/kind-mvp/prerequisites/helm/openbao-d5-bootstrap/values.yaml",
             "deploy/kind-mvp/prerequisites/helm/provider-materials/templates/envoy.yaml",
             "deploy/kind-mvp/prerequisites/helm/kaname-controller-enrollment/Chart.yaml",
             "deploy/kind-mvp/prerequisites/helm/kaname-controller-enrollment/README.md",
@@ -238,7 +248,10 @@ class HelmAssetInventoryTest(unittest.TestCase):
             "deploy/kind-mvp/prerequisites/helm/kaname-controller-enrollment/templates/seed.yaml",
             "deploy/kind-mvp/prerequisites/helm/kaname-controller-enrollment/values.yaml",
         })
-        self.assertEqual(set(assets) - set(inventory(56)), {V57_KANAME_INSTALLATION})
+        self.assertEqual(set(assets) - set(inventory(56)), {
+            V57_KANAME_INSTALLATION, "deploy/iori/tests/controller_issued.py",
+            "deploy/iori/tests/standalone_portal.py",
+        })
 
     def test_v56_removes_the_password_zot_profile_and_binds_mail_issuance(self):
         inventory = HELM_INVENTORY["helm_assets_for_version"]
@@ -394,6 +407,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.replace_site_asset(runbook, (self.bundle / runbook).read_bytes().replace(
             Path(V57_KANAME_INSTALLATION).name.encode("ascii"), Path(V56_KANAME_INSTALLATION).name.encode("ascii"),
         ))
+        for asset in HELM_INVENTORY["V57_HELM_ADDITIONS"]:
+            (self.bundle / asset).unlink()
+            del self.metadata["siteAssets"][asset]
         for path in HELM_INVENTORY["V57_HELM_REMOVALS"]:
             data = f"historical installation fixture {path}\n".encode()
             old = self.bundle / path

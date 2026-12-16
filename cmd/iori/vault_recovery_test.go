@@ -158,6 +158,21 @@ func TestAdminVaultRecoveryStopsOnChangedInputOrActor(t *testing.T) {
 	}
 }
 
+func TestAdminVaultRecoveryScheduleFitsTheConsoleDeadline(t *testing.T) {
+	// Include time spent on prior exchanges. The final delay must be reachable
+	// before the client reserves a complete HTTP request for the next try.
+	var elapsed time.Duration
+	for i, pause := range adminVaultRecovery.pauses {
+		elapsed += time.Second + pause
+		if pause <= 0 || pause > 20*time.Second || elapsed+requestTimeout >= adminVaultRecovery.budget {
+			t.Fatalf("retry %d cannot fit after %v with a full request in reserve", i+1, elapsed)
+		}
+	}
+	if elapsed < 80*time.Second || len(adminVaultRecovery.pauses) > 6 {
+		t.Fatalf("ACL reconciliation window or retry count changed: %v", adminVaultRecovery.pauses)
+	}
+}
+
 func TestAdminVaultRecoveryRetryPolicyIsBounded(t *testing.T) {
 	tests := []struct {
 		name          string

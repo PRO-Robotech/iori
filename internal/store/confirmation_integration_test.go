@@ -45,7 +45,6 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 			t.Errorf("remove fixture runtime role: %v", err)
 		}
 	})
-	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_w2_store_confirm_runtime`)
 	admin := reservationFixturePool(t, socket, adminRole, database)
 	beforeAudit, err := admin.Begin(ctx)
 	if err != nil {
@@ -67,6 +66,7 @@ func TestW2StoreConfirmationBoundaries(t *testing.T) {
 	if err := beforeAudit.Commit(ctx); err != nil {
 		t.Fatal(err)
 	}
+	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_w2_store_confirm_runtime`)
 	runtime := reservationFixturePool(t, socket, runtimeRole, database)
 	repo, err := New(runtime, reservationFixtureWAL{})
 	if err != nil {

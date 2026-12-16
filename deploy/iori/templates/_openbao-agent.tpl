@@ -58,7 +58,7 @@ template {
 }
 {{- end }}
 {{- $oauth := .oauth | default dict }}
-{{- if $oauth.openBao }}
+{{- if $oauth }}
 {{- range $purpose := $oauth.modes }}
 {{- $profile := get $oauth $purpose }}
 {{- $key := printf "platform-secrets/data/prt-iori/cli-oauth/%s/v1/credentials" $purpose }}
@@ -114,7 +114,7 @@ volumeMounts:
   - {name: openbao-agent, mountPath: /etc/iori-openbao-agent, readOnly: true}
   - {name: openbao-identity, mountPath: /etc/iori-openbao-identity, readOnly: true}
   - {name: openbao-keys, mountPath: {{ .mount | quote }}}
-  {{- if .oauth.openBao }}
+  {{- if .oauth }}
   {{- range $purpose := .oauth.modes }}
   {{- $profile := get $.oauth $purpose }}
   - {name: {{ $profile.name }}, mountPath: {{ $profile.mount | quote }}}
@@ -143,7 +143,7 @@ volumeMounts:
           items: [{key: phase, path: phase}]
 - name: openbao-keys
   emptyDir: {medium: Memory, sizeLimit: 1Mi}
-{{- if .oauth.openBao }}
+{{- if .oauth }}
 {{- range $purpose := .oauth.modes }}
 {{- $profile := get $.oauth $purpose }}
 - name: {{ $profile.name }}

@@ -9,13 +9,16 @@ import unittest
 import yaml
 
 import proxy as fixture
-from cold_install_values import CHART, KEY_MOUNT, OPENBAO_CA, OPENBAO_CA_PATH, install_openbao_ca, runtime_values
+from cold_install_values import (
+    CHART, KEY_MOUNT, OPENBAO_CA, OPENBAO_CA_PATH, install_api_runtime_fixture, install_openbao_ca,
+)
 
 
 class BaoAPI(fixture.ProxyRenderTests):
     def test_startup_reads_only_the_enabled_keys_with_a_dedicated_jwt(self):
+        values = install_api_runtime_fixture(self)
         install_openbao_ca(self)
-        docs = self.render(runtime_values(), release="iori")
+        docs = self.render(values, release="iori")
         pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "iori-api")
         self.assertFalse(pod["automountServiceAccountToken"])
@@ -61,9 +64,11 @@ class BaoAPI(fixture.ProxyRenderTests):
             {"name": "material", "mountPath": "/var/run/iori/api", "readOnly": True},
             {"name": "openbao-keys", "mountPath": KEY_MOUNT, "readOnly": True},
         ])
-        self.assertEqual(volumes["material"]["projected"]["sources"], [{"secret": {"name": "iori-api-material"}}])
-        self.assertNotIn(("Secret", "iori-kind-runtime"), docs)
-        self.assertNotIn(("Secret", "iori-vault-request-key"), docs)
+        self.assertIn({"configMap": {"name": "iori-api-config",
+                                     "items": [{"key": "config.json", "path": "config.json"}]}},
+                      volumes["material"]["projected"]["sources"])
+        self.assertFalse([name for kind, name in docs if kind == "Secret"])
+        self.assertFalse([path for path in self.server.requests if "/secrets/" in path])
 
         config_map = docs["ConfigMap", volumes["openbao-agent"]["configMap"]["name"]]
         self.assertTrue(config_map["immutable"])
@@ -99,8 +104,9 @@ class BaoAPI(fixture.ProxyRenderTests):
                           templates[f"{KEY_MOUNT}/{name}-v1.key"])
 
     def test_requires_public_immutable_ca_owned_by_openbao_materials(self):
+        values = install_api_runtime_fixture(self)
         ownership_error = "must be immutable and owned by Helm release openbao-materials"
-        self.render(runtime_values(), release="iori", expected=ownership_error)
+        self.render(values, release="iori", expected=ownership_error)
 
         install_openbao_ca(self)
         source = self.server.documents[OPENBAO_CA_PATH]
@@ -115,17 +121,24 @@ class BaoAPI(fixture.ProxyRenderTests):
             with self.subTest(name=name):
                 self.server.documents[OPENBAO_CA_PATH] = ca = deepcopy(source)
                 mutate(ca)
-                self.render(runtime_values(), release="iori", expected=expected)
+                self.render(values, release="iori", expected=expected)
 
-    def test_disabled_key_profiles_do_not_mount_agent_or_require_ca(self):
-        values = runtime_values()
+    def test_disabling_required_certificates_or_agent_keys_fails(self):
+        values = install_api_runtime_fixture(self)
+        values["api"]["baoCertificates"]["enabled"] = False
+        self.render(values, release="iori", expected="api.enabled requires api.baoCertificates.enabled")
+        values["api"]["baoCertificates"]["enabled"] = True
         values["api"]["generateRuntimeKeys"] = False
+        self.render(values, release="iori", expected="public JSON configuration and Agent keys")
+        values["api"]["enabled"] = False
+        values["api"]["database"]["kindGenesis"] = False
+        values["walOwner"]["enabled"] = False
+        self.render(values, release="iori", expected="api.baoCertificates requires api.enabled")
+        values["api"]["baoCertificates"]["enabled"] = False
         docs = self.render(values, release="iori")
-        self.assertNotIn(("ServiceAccount", "iori-api"), docs)
-        pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
-        self.assertNotIn("serviceAccountName", pod)
-        self.assertEqual([init["name"] for init in pod["initContainers"]], ["iori-migrate"])
-        self.assertFalse(any(vol["name"].startswith("openbao") for vol in pod["volumes"]))
+        self.assertNotIn(("Deployment", "iori-api"), docs)
+        self.assertNotIn(("ConfigMap", "iori-api-config"), docs)
+        self.assertFalse([name for kind, name in docs if kind == "Secret"])
 
 
 def load_tests(loader, _tests, _pattern):

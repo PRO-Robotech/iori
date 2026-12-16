@@ -1,11 +1,12 @@
 {{- $owner := .Values.openBaoBindingLease | default dict -}}
+{{- include "iori.d5RejectInlineMaterial" (dict "owner" $owner "name" "openBaoBindingLease") -}}
 {{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
   {{- fail "openBaoBindingLease.enabled must be a boolean" -}}
 {{- end -}}
-{{- if $owner.enabled -}}
 {{- if hasKey $owner "signingSeedBase64" -}}
   {{- fail "openBaoBindingLease.signingSeedBase64 is retired; the D5 initializer and OpenBao Agent supply the signing key" -}}
 {{- end -}}
+{{- if $owner.enabled -}}
 {{- if not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version) -}}
   {{- fail "the D5 lease key initializer requires Kubernetes 1.29 or later for the OpenBao Agent sidecar" -}}
 {{- end -}}
@@ -21,6 +22,7 @@
 {{- $orderInstaller := include "iori.databaseOrderInstallMaterial" (dict "root" . "releaseName" $orderRelease "readerRelease" $readerRelease) | fromJson -}}
 {{- $ingress := dict "app.kubernetes.io/name" "iori-database-reference-owner" "app.kubernetes.io/instance" $readerRelease -}}
 {{- $ca := include "iori.openBaoAgentCA" . -}}
+{{- $pins := include "iori.d5CertificatePins" . | fromJson -}}
 {{- $keyAgent := include "iori.d5LeaseKeyAgentInputs" (dict "role" "iori-d5-lease-signer" "file" "signing.seed"
     "path" "platform-secrets/data/prt-iori/d5-lease-signing-seed/v1" "ca" $ca) | fromJson -}}
 {{- $config := dict "signingSeedFile" "/var/run/iori/d5-agent/signing.seed" "signingPublicKeyFile" "/var/run/iori/d5-key-receipt/ed25519" -}}
@@ -31,12 +33,14 @@
 {{- end -}}
 {{- include "iori.d5LeaseKeyBootstrap" (dict "root" . "owner" $owner "ca" $ca "pin" $pin) }}
 ---
-{{- include "iori.databaseReferenceAdapter" (dict "owner" $owner "name" "iori-openbao-binding-lease" "mode" "openbao-binding-lease"
+{{- include "iori.databaseReferenceAdapter" (dict "root" . "owner" $owner "name" "iori-openbao-binding-lease" "mode" "openbao-binding-lease"
+    "callerUri" "spiffe://iori-kind.local/database-reference/lease" "callerPin" (get $pins "d5-lease-client.spki.sha256")
+    "servingLeaf" "d5-lease-server" "clientAuthority" "d5-lease-client" "walLeaf" "d5-signer-wal"
     "mount" "/var/run/iori/openbao-binding-lease" "namespace" .Release.Namespace "releaseName" .Release.Name
     "clusterName" .Values.postgresql.name "postgresEnabled" .Values.postgresql.enabled
     "walAdmissionEnabled" .Values.walAdmission.enabled "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .)
     "installationId" .Values.installationId "dbUser" "iori_db_order_lease"
-    "config" $config "materialKeys" (list) "d5KeyAgent" $keyAgent "ingress" $ingress
+    "config" $config "d5KeyAgent" $keyAgent "ingress" $ingress
     "databaseOrderInstall" $orderInstaller) }}
 {{- end }}
 

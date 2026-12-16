@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/routeledger"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -175,6 +176,52 @@ func TestInstallationOrdinarySampleBoundsOpeningAndRedactsRejections(t *testing.
 	}
 	if calls.Load() != 3 {
 		t.Fatalf("factory called %d times", calls.Load())
+	}
+}
+
+func TestOrdinaryOpeningProofLogsOnlyClassifiedDetails(t *testing.T) {
+	nativeScope, request := nativeSampleFixture()
+	bracket := nativeBracketFixture(nativeScope, request)
+	pin := OrdinarySamplePin{InstallationID: nativeScope.Route.InstallationID, Address: nativeScope.Route.Address,
+		TargetID: nativeScope.EvidenceTargetID, ComponentID: nativeScope.ComponentID}
+	const private = "private upstream template contents"
+	handler, err := newOrdinarySampleHandler(pin, controller, 0, func(ctx context.Context) (nativeSampleBracket, error) {
+		workloadobservation.MarkOrdinaryProofStep(ctx, "kubernetes_pods_open")
+		upstream := errors.Join(kubeobserve.ErrPodShapeMismatch, errors.New(private))
+		workloadobservation.MarkOrdinaryProofFailure(ctx, upstream)
+		return nativeSampleBracket{}, upstream
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := make(ordinaryTestLog, 8)
+	originalLogger := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(originalLogger) })
+
+	material := testCredentials(t)
+	server := material.serve(t, material.observer, handler, 0)
+	client, err := NewOrdinarySampleClient(material.config(server, observerPeer, material.controller), pin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if window, err := client.Begin(t.Context(), pin, bracket.scope); window.ID != "" ||
+		!errors.Is(err, ErrOrdinaryOpeningUnavailable) || strings.Contains(err.Error(), private) ||
+		strings.Contains(err.Error(), "kubernetes_pods_open") {
+		t.Fatalf("opening returned window %q, error %v", window.ID, err)
+	}
+	select {
+	case line := <-logs:
+		for _, label := range []string{"phase=begin", "stage=opening_proof", "proof_step=kubernetes_pods_open", "proof_step_ms=", "proof_reason=shape_mismatch"} {
+			if !strings.Contains(line, label) {
+				t.Fatalf("missing %q in diagnostic %q", label, line)
+			}
+		}
+		if strings.Contains(line, private) || strings.Contains(line, pin.Address.ProjectID) {
+			t.Fatal("ordinary proof diagnostic contained private material")
+		}
+	default:
+		t.Fatal("missing ordinary proof diagnostic")
 	}
 }
 

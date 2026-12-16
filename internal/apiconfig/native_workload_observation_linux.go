@@ -28,6 +28,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 	"github.com/PRO-Robotech/iori/internal/workloadplanapproval"
 	"github.com/PRO-Robotech/iori/internal/workloadplans"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -263,17 +264,21 @@ func (o *nativeWorkloadObservation) bind(selection effectreadback.WorkloadProfil
 }
 
 func (r *nativeDeploymentRead) readCurrent(ctx context.Context) (*ioriv1.ControllerTarget, error) {
+	workloadobservation.MarkOrdinaryProofStep(ctx, "active_target_read")
 	target, err := r.targets.GetTarget(ctx, r.key.Address.EnvironmentID)
 	if errors.Is(err, vaultgrant.ErrWorkloadTargetWithdrawn) {
+		workloadobservation.MarkOrdinaryProofStep(ctx, "active_target_withdrawn")
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	workloadobservation.MarkOrdinaryProofStep(ctx, "active_target_scope")
 	scope, current := currentPreparationScope(r.key, target)
 	if !current || scope != r.selection.Scope {
 		return nil, nil
 	}
+	workloadobservation.MarkOrdinaryProofStep(ctx, "active_target_identity")
 	identity, err := currentWorkloadPreparationSelection(target, r.cluster, r.profile.VaultAudience)
 	if err != nil {
 		return nil, err
@@ -289,6 +294,7 @@ func (r *nativeDeploymentRead) ReadWorkloadFence(ctx context.Context, q effectre
 	identity := workloadfence.WorkloadIdentity{ClusterID: r.cluster, NamespaceUID: r.witness.NamespaceUID,
 		DeploymentUID: r.witness.DeploymentUID, ServiceAccountUID: r.witness.ServiceAccountUID}
 	if err != nil || observation.WorkloadIdentity != identity {
+		workloadobservation.MarkOrdinaryProofFailure(ctx, err)
 		return effectreadback.WorkloadFenceObservation{}, workloadfederation.ErrApprovalUnavailable
 	}
 	return observation, nil
@@ -304,19 +310,45 @@ func (r *nativeDeploymentRead) ObserveActiveLaunch(ctx context.Context, key work
 	if target == nil || err != nil {
 		return err
 	}
+	unconfirmed := "approved_plan_unverified"
 	verify := func(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {
+		workloadobservation.MarkOrdinaryProofStep(ctx, "approved_plan_witness")
 		if plan.LaunchPlanDigest != r.witness.Candidate.Query.LaunchPlanDigest {
+			unconfirmed = "approved_plan_witness_mismatch"
 			return false, nil
 		}
-		return r.factory.Verify(ctx, plan)
+		unconfirmed = "approved_delivery_material_mismatch"
+		workloadobservation.MarkOrdinaryProofStep(ctx, "approved_delivery_material")
+		verified, err := r.factory.Verify(ctx, plan)
+		workloadobservation.MarkOrdinaryProofFailure(ctx, err)
+		return verified, err
 	}
-	checked, err := effectreadback.ReadFencedApprovedWorkloadPlan(ctx, r.selection, r.plans, verify, r.ReadWorkloadFence,
-		func(ctx context.Context, q effectreadback.WorkloadFenceQuery, _ effectreadback.WorkloadPlanMaterialObservation) (effectreadback.WorkloadFenceObservation, error) {
+	before := func(ctx context.Context, q effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+		workloadobservation.MarkOrdinaryProofStep(ctx, "approved_plan_fence_open")
+		fence, err := r.ReadWorkloadFence(ctx, q)
+		if err == nil {
+			workloadobservation.MarkOrdinaryProofStep(ctx, "approved_plan_wal_read")
+		}
+		return fence, err
+	}
+	var planFound bool
+	checked, err := effectreadback.ReadFencedApprovedWorkloadPlan(ctx, r.selection, r.plans, verify, before,
+		func(ctx context.Context, q effectreadback.WorkloadFenceQuery, material effectreadback.WorkloadPlanMaterialObservation) (effectreadback.WorkloadFenceObservation, error) {
+			planFound = material.SnapshotID != ""
+			workloadobservation.MarkOrdinaryProofStep(ctx, "approved_plan_fence_close")
 			return r.ReadWorkloadFence(ctx, q)
 		})
-	if checked == nil || err != nil {
+	if err != nil {
 		return err
 	}
+	if checked == nil {
+		if !planFound {
+			unconfirmed = "approved_plan_missing"
+		}
+		workloadobservation.MarkOrdinaryProofStep(ctx, unconfirmed)
+		return nil
+	}
+	workloadobservation.MarkOrdinaryProofStep(ctx, "approved_plan_result")
 	plan, err := checked.Plan()
 	if err != nil {
 		return err

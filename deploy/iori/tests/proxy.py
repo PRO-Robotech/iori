@@ -3,19 +3,15 @@
 
 from base64 import b64decode, b64encode
 from copy import deepcopy
-from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-import runpy
 import subprocess
-import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
-from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import yaml
@@ -39,6 +35,50 @@ ZOT_TOKEN = {"serviceAccountToken": {
 OPENBAO_KEY_FILES = (
     "preconditions-v1.key", "cursors-v1.key", "vault-digests-v1.key", "cli-session-v1.key", "vault-route-body.key",
 )
+
+
+OPENBAO = "https://openbao.prt-openbao.svc.cluster.local:8200"
+KANAME = "https://kaname.prt-kaname.svc.cluster.local:9096"
+KANAME_JWKS = "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json"
+API = "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
+WAL = "https://iori-wal-owner.prt-iori.svc.cluster.local:443"
+DOMAIN = "spiffe://iori-kind.local"
+PROJECTION_RECEIPT = "openbao-iori-projection-cert-profile"
+JWT_BOOTSTRAP_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-iori-jwt-bootstrap"
+
+
+def projection_jwt_inputs(installation):
+    from cold_install_values import OPENBAO_CA
+
+    config = json.dumps({
+        "bound_issuer": KANAME, "jwks_url": KANAME_JWKS, "jwks_ca_pem": OPENBAO_CA,
+        "jwt_supported_algs": "ES256", "default_role": "",
+    })
+    ttl = {"role_type": "jwt", "token_type": "service", "token_ttl": "5s", "token_max_ttl": "5s",
+           "token_explicit_max_ttl": "5s", "token_period": "0s", "token_no_default_policy": True}
+    role = json.dumps({**ttl, "bound_audiences": OPENBAO, "user_claim": "sub"})
+    workload = json.dumps({
+        **ttl, "bound_audiences": OPENBAO + "/workload", "user_claim": "kaname_sa_key_id",
+        "token_policies_template_claims": True, "bound_claims": {"kaname_principal_type": "service_account"},
+    })
+    human = json.dumps({"installationId": installation, "deferred": True})
+    data = {
+        "jwt-config.json": config, "jwt-role.json": role, "jwt-workload-role.json": workload,
+        "jwt-human-token-policies.json": human, "kaname-ca.crt": OPENBAO_CA,
+    }
+    annotations = {}
+    for prefix, auth, profile, policy in (
+        ("", "iori-kind", role, human), ("workload-", "iori-workload", workload, ""),
+    ):
+        revision = "sha256:" + sha256("\0".join((
+            "iori-openbao-jwt-profile-input-v1", auth, config, profile, policy,
+        )).encode()).hexdigest()
+        digest = "sha256:" + sha256("\0".join((
+            "iori-openbao-profile-v1", OPENBAO, "", auth, "kaname", revision,
+        )).encode()).hexdigest()
+        annotations[f"iori.pro-robotech.io/{prefix}jwt-revision-digest"] = revision
+        annotations[f"iori.pro-robotech.io/openbao-{prefix}profile-digest"] = digest
+    return data, annotations
 
 
 def discovery(group, items):
@@ -418,6 +458,7 @@ class ProxyRenderTests(unittest.TestCase):
             "WALAdmission": "waladmissions", "Cluster": "clusters", "ConfigMap": "configmaps",
             "Pod": "pods", "PersistentVolumeClaim": "persistentvolumeclaims",
             "Service": "services", "Deployment": "deployments", "Secret": "secrets", "Certificate": "certificates",
+            "Issuer": "issuers",
         }[kind]
         prefix = "/api/v1" if document["apiVersion"] == "v1" else "/apis/" + document["apiVersion"]
         meta = document["metadata"]
@@ -597,6 +638,20 @@ class ProxyRenderTests(unittest.TestCase):
             "superuser": False, "createdb": False, "createrole": False, "replication": False, "bypassrls": False,
             "disablePassword": True})
 
+    def assert_installed_postgres(self, files, sources, role, path, mount, leaf="postgres-client"):
+        user = "iori_" + role.replace("-", "_")
+        address = urlsplit(files[path])
+        self.assertEqual((address.scheme, address.username, address.password), ("postgresql", user, None))
+        self.assertEqual((address.hostname, address.port, address.path), ("iori-postgres-rw.prt-iori.svc", 5432, "/iori"))
+        self.assertEqual(parse_qs(address.query), {
+            "sslmode": ["verify-full"], "sslcert": [f"{mount}/{leaf}.crt"], "sslkey": [f"{mount}/{leaf}.key"],
+        })
+        self.assertIn({"secret": {"name": f"tls-iori-postgres-{role}", "items": [
+            {"key": "tls.crt", "path": leaf + ".crt"}, {"key": "tls.key", "path": leaf + ".key"},
+        ]}}, sources)
+        self.assertIn({"configMap": {"name": "bao-certificates-trust",
+                                  "items": [{"key": "iori-postgres.anchor.crt", "path": "postgres-ca.crt"}]}}, sources)
+
     def assert_postgres_projection(self, sources, connection, user, path, mount, leaf="postgres-client", ca=True):
         key = f"{connection}.dsn"
         expected = [
@@ -621,140 +676,112 @@ class ProxyRenderTests(unittest.TestCase):
         self.render({"postgresql": {"workloadFenceSQL": "SELECT 1"}}, server=False,
                     expected="workload PostgreSQL contracts require the initial PostgreSQL release")
 
-    def install_vault_fixture(self, workload_contracts=False, workload_guard=False):
+    def install_vault_oauth_fixture(self, workload_contracts=False, workload_guard=False):
         values, _, _, _ = self.install_wal_fixture(vault=True, workload_contracts=workload_contracts,
                                                    workload_guard=workload_guard)
         values["api"] = {"enabled": True, "image": IMAGE, "sourceRevision": REVISION, "database": {"kindGenesis": True}}
-        values["routeReference"]["enabled"] = True
-        for role, name, pin in (("vaultRoute", "iori-vault-route", "b"), ("projectionProof", "iori-vault-projection-proof", "c"),
-                                ("projectionReconciler", "iori-vault-projection-reconcile", "d")):
-            values["walOwner"].setdefault("allowedCallers", {})[role] = {
-                "uri": f"spiffe://fixture.test/ns/{NAMESPACE}/sa/{name}", "spkiSha256": pin * 64,
-            }
+        from bao_materials import install_bao_adapter_materials
 
-        def cert(name):
-            if name == "openbao-ca":
-                name = b64encode(name.encode()).decode()
-            return f"-----BEGIN CERTIFICATE-----\n{name}\n-----END CERTIFICATE-----\n"
-
-        def add_source(kind, name, release, data):
-            secret = kind == "Secret"
-            document = {"apiVersion": "v1", "kind": kind, "immutable": True,
-                "metadata": {"name": name, "namespace": "prt-openbao", "uid": UID, "resourceVersion": "1",
-                             "labels": {"app.kubernetes.io/managed-by": "Helm"}},
-                "data": {key: b64encode(value.encode()).decode() for key, value in data.items()} if secret else data,
-            }
-            if secret:
-                document["type"] = "kubernetes.io/tls"
-            self.add_installed_resource(kind, document, release)
-
-        origin = "https://openbao.prt-openbao.svc.cluster.local:8200"
-        jwt = {"authMount": "iori-kind", "role": "kaname", "revisionDigest": "sha256:" + "e" * 64}
-        digest = "sha256:" + sha256("\0".join(("iori-openbao-profile-v1", origin, "", jwt["authMount"],
-                                             jwt["role"], jwt["revisionDigest"])).encode()).hexdigest()
-        verifier = "iori-projection-install-readback"
-        expected = {"version": 1, "authMount": "iori-projection-cert", "installationId": "iori-mvp", "profileDigest": digest,
-                    "closedBootstrap": True, "subjects": {}, "workloads": {},
-                    "verifier": {"role": verifier, "policy": verifier, "commonName": verifier, "certificate": cert(verifier)}}
-        add_source("ConfigMap", "openbao-ca", "openbao-materials", {"ca.crt": cert("openbao-ca")})
-        now = datetime.now(timezone.utc)
-        self.add_installed_resource("Certificate", {
-            "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
-            "metadata": {"name": "iori-kind-openbao", "namespace": "prt-openbao", "uid": UID, "generation": 2},
-            "spec": {"secretName": "openbao-tls", "dnsNames": ["openbao.prt-openbao.svc.cluster.local"],
-                     "usages": ["server auth"],
-                     "issuerRef": {"name": "iori-kind-openbao-ca", "kind": "Issuer", "group": "cert-manager.io"}},
-            "status": {"notBefore": (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       "notAfter": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
-                       "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]},
-        }, "iori-kind-certificates")
-        self.add_installed_resource("Secret", {
-            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
-            "metadata": {"name": "openbao-tls", "namespace": "prt-openbao", "uid": UID, "resourceVersion": "1",
-                         "annotations": {"cert-manager.io/certificate-name": "iori-kind-openbao",
-                                         "cert-manager.io/issuer-name": "iori-kind-openbao-ca",
-                                         "cert-manager.io/issuer-kind": "Issuer", "cert-manager.io/issuer-group": "cert-manager.io"}},
-            "data": {key: b64encode(value.encode()).decode() for key, value in {
-                "ca.crt": cert("openbao-ca"), "tls.crt": cert("openbao"), "tls.key": "fixture-serving-key-must-not-project",
-            }.items()},
-        }, None)
-        add_source("Secret", "openbao-iori-projection-verifier", "openbao-d5-bootstrap",
-                   {"tls.crt": cert(verifier), "tls.key": "fixture-verifier-key"})
-        add_source("ConfigMap", "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", {
-            "jwt-config.json": json.dumps({
-                "bound_issuer": "https://kaname.fixture.test",
-                "jwks_url": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json",
-                "jwks_ca_pem": cert("kaname-ca"), "jwt_supported_algs": "ES256", "default_role": "",
-            }),
-            "jwt-role.json": json.dumps({"bound_audiences": origin, "token_ttl": "5s"}),
-            "jwt-workload-role.json": json.dumps({
-                "bound_audiences": origin + "/workload", "bound_claims": {"kaname_principal_type": "service_account"},
-            }),
-            "kaname-ca.crt": cert("kaname-ca"),
+        self.enable_cli_login_fixture(values)
+        pins = install_bao_adapter_materials(self, values)
+        data, annotations = projection_jwt_inputs("iori-mvp")
+        self.add_installed_resource("ConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
+            "metadata": {"name": "openbao-iori-jwt-bootstrap", "namespace": "prt-openbao",
+                         "uid": UID, "resourceVersion": "1", "annotations": annotations},
+        }, "openbao-jwt-authority")
+        self.server.documents[OPENBAO_CA_PATH]["metadata"].update(uid=UID, resourceVersion="1")
+        self.server.documents["/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"]["data"].update({
+            name + ".ca.crt": data["kaname-ca.crt"] for name in (
+                "proof-client", "projection-client", "workload-observer-client", "workload-readback-client",
+            )
         })
-        vault = {"origin": origin, "profileDigest": digest, "openBao": jwt}
-        wal = {"profile": "kind-single-node", "owner": {"origin": "https://iori-wal-owner.prt-iori.svc.cluster.local:443"}}
-        authority = {"origin": "https://iori-api-projection.prt-iori.svc.cluster.local:11443"}
-        config = {"version": 1, "installationId": "iori-mvp", "candidateAuthority": authority, "vault": vault, "wal": wal}
-        values["vaultProjection"] = {"enabled": True, "image": "fixture.test/iori-vault-projection-owner@sha256:" + "f" * 64,
-                                     "sourceRevision": REVISION, "readback": {"apiServerIP": "10.96.0.1"}}
-        for mode in ("proof", "reconcile"):
-            roles, files = {}, {}
-            for field, purpose in (("metadata", "metadata"), ("profileRead", "profile")):
-                role = f"iori-projection-{mode}-{purpose}"
-                roles[field] = {"role": role, "policy": role, "commonName": role, "certificate": cert(role)}
-                files[f"{purpose}.crt"] = cert(role)
-                files[f"{purpose}.key"] = f"fixture-{role}-key"
-            expected["workloads"][mode] = roles
-            mode_config = dict(config)
-            if mode == "proof":
-                mode_config["proof"] = {"callers": [f"spiffe://fixture.test/ns/{NAMESPACE}/sa/iori-vault-route"]}
-                files.update({"tls.crt": cert("projection-proof"), "tls.key": "fixture-proof-key", "client-ca.crt": cert("proof-ca")})
-            else:
-                files["catalog.json"] = '{"version":1,"subjects":[]}'
-            values["vaultProjection"][mode] = {"configurationJSON": json.dumps(mode_config), "materialFiles": files}
-        scripts = CHART.parent / "kind-mvp/prerequisites/helm/openbao-d5-bootstrap/files"
-        add_source("ConfigMap", "openbao-iori-d5-bootstrap", "openbao-d5-bootstrap", {
-            "projection-cert-auth.json": json.dumps(expected),
-            "verify-projection.py": (scripts / "verify-projection.py").read_text(),
-            "verify_jwt_profile.py": (scripts / "verify_jwt_profile.py").read_text(),
-        })
-        route_config = {"version": 1, "installationId": "iori-mvp", "vault": vault, "wal": wal, "proof": {},
-            "kaname": {"iamAddress": "kaname-internal.prt-kaname.svc.cluster.local:9091", "audience": origin,
+        jwt = {"authMount": "iori-kind", "role": "kaname",
+               "revisionDigest": annotations["iori.pro-robotech.io/jwt-revision-digest"]}
+        vault = {"origin": OPENBAO, "kvMount": "iori-kv", "openBao": jwt,
+                 "profileDigest": annotations["iori.pro-robotech.io/openbao-profile-digest"]}
+        wal = {"profile": "kind-single-node", "owner": {"origin": WAL, "peerUri": DOMAIN + "/owners/iori-wal-owner"}}
+        signer = {"issuer": "iori-projection-proof", "keyId": "installation-v1"}
+        route = {
+            "version": 1, "installationId": "iori-mvp", "vault": vault, "wal": wal, "kanameIssuer": KANAME,
+            "kaname": {"iamAddress": "kaname-internal.prt-kaname.svc.cluster.local:9091", "audience": OPENBAO,
                        "introspectionUrl": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect"},
-            "projection": {"owner": {"origin": "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443"}},
+            "proof": {"key": {"publicKey": pins["api-route-proof.ed25519"]}},
+            "projection": {"owner": {"origin": "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443"},
+                           "key": {**signer, "publicKey": pins["vault-projection-proof-signing.ed25519"]}},
         }
-        values["vaultRoute"] = {"enabled": True, "image": IMAGE, "sourceRevision": REVISION,
-            "configurationJSON": json.dumps(route_config),
-            "materialFiles": {"tls.crt": cert("vault-route"), "tls.key": "fixture-route-key", "client-ca.crt": cert("route-ca")},
+        values["vaultRoute"] = {
+            "enabled": True, "image": IMAGE, "sourceRevision": REVISION, "configurationJSON": json.dumps(route),
         }
-        values["api"]["materialFiles"] = {"config.json": json.dumps({"platform": {"vault": {
-            "authMode": "protected-oauth", "protected": {"kaname": {"audience": origin}},
-        }}})}
+        values["api"].update(baoCertificates={"enabled": True}, generateRuntimeKeys=True, replicas=2)
+        values["walOwner"]["allowedCallers"] = {}
+        values["walOwner"]["allowedCallers"]["vaultRoute"] = {
+            "uri": f"{DOMAIN}/ns/{NAMESPACE}/sa/iori-vault-route",
+            "spkiSha256": pins["route-to-wal.spki.sha256"],
+        }
+        return values
+
+    def install_vault_fixture(self, workload_contracts=True, workload_guard=False):
+        from bao_materials import PUBLIC_PINS
+
+        values = self.install_vault_oauth_fixture(workload_contracts=workload_contracts, workload_guard=workload_guard)
+        pins = self.server.documents[PUBLIC_PINS]["data"]
+        route = json.loads(values["vaultRoute"]["configurationJSON"])
+        for role, leaf in (("projectionProof", "proof-to-wal"), ("projectionReconciler", "reconcile-to-wal")):
+            suffix = leaf.removesuffix("-to-wal")
+            values["walOwner"]["allowedCallers"][role] = {
+                "uri": f"{DOMAIN}/ns/{NAMESPACE}/sa/iori-vault-projection-{suffix}", "spkiSha256": pins[f"{leaf}.spki.sha256"],
+            }
+        projection = {"enabled": True, "image": "fixture.test/iori-vault-projection-owner@sha256:" + "f" * 64,
+                      "sourceRevision": REVISION}
+        for mode in ("proof", "reconcile"):
+            config = {"version": 1, "installationId": "iori-mvp", "timeout": "3s", "vault": route["vault"], "wal": route["wal"],
+                      "candidateAuthority": {"origin": API, "peerUri": DOMAIN + "/owners/iori-api-projection"}}
+            if mode == "proof":
+                config["proof"] = {"callers": [DOMAIN + "/api/vault-projection-proof"],
+                                   "audience": "iori-kind-vault-projection", "signingKey": {
+                                       key: route["projection"]["key"][key] for key in ("issuer", "keyId")
+                                   }}
+            projection[mode] = {"configurationJSON": json.dumps(config)}
+        values["vaultProjection"] = projection
+        self.enable_fence_profile(values)
+        self.enable_native_acl_profile(values)
+        files = values["api"]["materialFiles"]
+        api = json.loads(files["config.json"])
+        api["runtime"]["workloadEnrollment"] = {"clusterId": values["proxy"]["fence"]["clusterId"]}
+        api["vaultProjectionAuthority"] = {"nativeWorkloads": {
+            "callerUri": DOMAIN + "/ns/prt-iori/sa/iori-acl-runtime-reader",
+            "proofCallerUri": DOMAIN + "/ns/prt-iori/sa/iori-proof-runtime-reader",
+        }}
+        files["config.json"] = json.dumps(api)
         return values
 
     def enable_cli_login_fixture(self, values):
-        issuer = "https://kaname.fixture.test"
+        issuer = KANAME
         primary_audience = "https://iori.fixture.test"
         bootstrap = "https://kaname.fixture.test/bootstrap"
-        route = json.loads(values["vaultRoute"]["configurationJSON"])
-        vault_audience = route["kaname"]["audience"]
-        route["kanameIssuer"] = issuer
-        values["vaultRoute"]["configurationJSON"] = json.dumps(route)
-        runtime, options = {}, {"enabled": True}
+        version = {"groupVersion": "batch/v1", "version": "v1"}
+        self.server.documents["/apis"]["groups"].append({
+            "name": "batch", "versions": [version], "preferredVersion": version,
+        })
+        self.server.documents["/apis/batch/v1"] = discovery("batch/v1", [("jobs", "Job", True)])
+        vault_audience = OPENBAO
+        runtime, options = {}, {"enabled": True, "postgres": {"enabled": True}}
         for mode, origin, audience in (("primary", primary_audience, primary_audience),
                                        ("vault", "https://vault.fixture.test", vault_audience)):
             runtime[mode] = {"origin": origin, "allowedAcrs": ["fixture-acr"],
                              "kaname": {"issuer": issuer, "origin": issuer, "audience": audience}}
-            options[mode] = {"secretName": f"fixture-{mode}-oauth", "enrollment": {
+            options[mode] = {"enrollment": {
                 "image": IMAGE, "clientName": f"fixture-cli-{mode}", "kanameNamespace": "prt-kaname",
-                "kanameTrustDomain": "fixture.test", "bootstrapAudience": bootstrap, "kubernetes": {"apiServerIP": "10.96.0.1"},
-                "materialFiles": {"kaname-ca.pem": "-----BEGIN CERTIFICATE-----\nfixture-ca\n",
-                                  "mint.crt": "-----BEGIN CERTIFICATE-----\nfixture-mint\n",
-                                  "edge.crt": "-----BEGIN CERTIFICATE-----\nfixture-edge\n",
-                                  "mint.key": "-----BEGIN PRIVATE KEY-----\nfixture-mint\n",
-                                  "edge.key": "-----BEGIN PRIVATE KEY-----\nfixture-edge\n"},
+                "kanameTrustDomain": "kaname.local", "bootstrapAudience": bootstrap,
+                "kubernetes": {"apiServerIP": "10.96.0.1"},
             }}
+        options["registration"] = deepcopy(options["vault"])
+        options["registration"]["enrollment"]["clientName"] = "fixture-cli-registration"
+        runtime["registration"] = {
+            "origin": "https://registration.fixture.test", "allowedAcrs": ["2", "3"],
+            "kaname": {"issuer": issuer, "origin": issuer, "audience": issuer},
+        }
         config = {"cliLogin": runtime, "runtime": {"kanameIssuer": issuer, "publicKaname": {"audience": primary_audience}},
                   "platform": {"vault": {"authMode": "protected-oauth", "protected": {"kaname": {"audience": vault_audience}}}}}
         values["api"].update(cliLogin=options, materialFiles={"config.json": json.dumps(config)}, peers={"public": [{
@@ -764,7 +791,7 @@ class ProxyRenderTests(unittest.TestCase):
         values["portalEdge"] = {"enabled": True, "backendCAConfigMap": "fixture-api-ca"}
         meta = {"name": "kaname", "namespace": "prt-kaname", "labels": {"app.kubernetes.io/managed-by": "Helm"}}
         self.add_installed_resource("Deployment", {"apiVersion": "apps/v1", "kind": "Deployment",
-            "metadata": {**meta, "generation": 1},
+            "metadata": {**meta, "generation": 1, "uid": UID},
             "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "kaname", "env": [
                 {"name": "KANAME_CONFIG_PATH", "value": "/etc/kaname/config.yaml"},
                 {"name": "KANAME_INTERACTIVE_CLIENT_AUDIENCE", "value": primary_audience},
@@ -775,63 +802,28 @@ class ProxyRenderTests(unittest.TestCase):
         }, "kaname")
         self.add_installed_resource("ConfigMap", {"apiVersion": "v1", "kind": "ConfigMap",
             "metadata": {**meta, "name": "kaname-config"},
-            "data": {"config.yaml": yaml.safe_dump({"authn": {"interactive-client": {"allowed-audiences": [primary_audience, vault_audience]}}})},
+            "data": {"config.yaml": yaml.safe_dump({"authn": {"interactive-client": {"allowed-audiences": [primary_audience, vault_audience, issuer]}}})},
         }, "kaname")
 
-    def enable_admin_and_cold_controller_fixture(self, values):
-        api = values["api"]["materialFiles"]
-        config = json.loads(api["config.json"])
-        maintenance_mount = "/var/run/iori/api"
-        config["maintenance"] = {
-            "listen": {"address": "127.0.0.1:10443", "certificateFile": f"{maintenance_mount}/maintenance.crt",
-                       "keyFile": f"{maintenance_mount}/maintenance.key", "clientCAFile": f"{maintenance_mount}/maintenance-ca.crt"},
-            "bindings": [{"callerUri": "spiffe://fixture.test/maintenance/operator", "subjectId": "user:fixture-operator",
-                          "clientId": "fixture-operator-client"}],
-        }
-        api.update({"config.json": json.dumps(config), "maintenance.crt": "fixture-admin-certificate",
-                    "maintenance.key": "fixture-admin-key", "maintenance-ca.crt": "fixture-admin-client-ca"})
-        values["admin"] = {"enabled": True, "userScenarios": {"enabled": False}, "image": "fixture.test/iori-admin@sha256:" + "2" * 64,
-                           "sourceRevision": REVISION, "operatorGroup": "fixture-operators"}
+    def enable_cold_controller_fixture(self, values):
+        import controller_issued as issued
 
-        release = "iori-controller-enrollment"
-        credential = "iori-controller-credential"
         image = "fixture.test/iori-controller@sha256:" + "3" * 64
-        mount = "/var/run/iori/controller"
-        credentials = "/var/run/iori/controller-credential"
-        kubernetes = "/var/run/iori/kubernetes"
         account_id, controller_id = "acc0123456789abcdefg", "sva0123456789abcdefg"
-        issuance = "https://kaname-internal.prt-kaname.svc.cluster.local:9096"
-        audience = "https://iori-private.fixture.test"
-        prepared = {
-            "version": 1, "installationId": "iori-mvp", "accountId": account_id, "serviceAccountId": controller_id,
-            "audience": audience, "issuance": {"origin": issuance}, "kubernetes": {
-                "namespace": NAMESPACE, "secret": credential, "caFile": f"{kubernetes}/ca.crt", "tokenFile": f"{kubernetes}/token",
-            },
-        }
-        self.add_installed_resource("ConfigMap", {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
-            "metadata": {"name": release, "namespace": NAMESPACE, "labels": {"app.kubernetes.io/managed-by": "Helm"},
-                         "annotations": {"iori.pro-robotech.io/controller-enrollment-mode": "prepare"}},
-            "data": {"config.json": json.dumps(prepared), "controllerImage": image, "sourceRevision": REVISION,
-                     "kubernetesTokenAudience": "fixture-kube-audience"},
-        }, release)
+        issued.public_map(self.server.documents, "prt-kaname", "kaname-server-public",
+                          {"kaname-server.spki.sha256": issued.SERVER_SPKI})
+        trust = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/bao-certificates-trust"]
+        trust["data"]["backend-servers.ca.crt"] = issued.SERVER_CA
         config = {"version": 1, "installationId": "iori-mvp", "coldStart": True, "pollInterval": "5s", "timeout": "3s",
                   "environments": [], "projectTemplates": [], "iori": {
-            "accountId": account_id, "controllerId": controller_id, "privateAudience": audience,
-            "connection": {"origin": "https://iori-api-private.prt-iori.svc.cluster.local:9443",
-                           "peerUri": "spiffe://fixture.test/iori/api-private", "tls": {
-                               "certificateFile": f"{mount}/client.crt", "keyFile": f"{mount}/client.key", "caFile": f"{mount}/api-ca.crt",
-                           }},
-            "enrolledCredential": {"receiptFile": f"{credentials}/profile.json", "privateKeyFile": f"{credentials}/private-key.pem",
-                                   "issuance": {"origin": issuance, "caFile": f"{mount}/issuer-ca.crt", "spkiSha256": "b" * 64},
-                                   "tokenKeys": [{"id": "fixture-key", "algorithm": "ES256", "pemFile": f"{mount}/issuer.pem"}],
-                                   "maxTokenTtl": "1m"},
+            "accountId": account_id, "controllerId": controller_id, "privateAudience": issued.IORI_ORIGIN,
+            "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api-private", "controller"),
+            "federatedCredential": issued.federation(),
         }}
-        files = {name: f"fixture-controller-{name}" for name in ("client.crt", "client.key", "api-ca.crt", "issuer-ca.crt", "issuer.pem")}
-        peers = [{"namespace": "prt-kaname", "podLabels": {"app": "kaname"}, "port": port} for port in (9091, 9096, 9097, 9098)]
-        peers.append({"namespace": "kube-system", "podLabels": {"component": "kube-apiserver"}, "port": 6443})
-        values["assignmentController"] = {"enabled": True, "image": image, "sourceRevision": REVISION,
-            "enrollmentRelease": release, "enrollmentSecret": credential, "materialFiles": {**files, "config.json": json.dumps(config)},
-            "egressPeers": peers,
+        values["assignmentController"] = {
+            "enabled": True, "image": image, "sourceRevision": REVISION,
+            "federationAPIServer": {"cidr": "10.96.0.1/32", "port": 443},
+            "materialFiles": {"config.json": json.dumps(config)}, "egressPeers": issued.ISSUED_EGRESS,
         }
 
     def test_proxy_render_consumes_the_exact_wal_record_and_separates_mounts(self):
@@ -914,8 +906,12 @@ class ProxyRenderTests(unittest.TestCase):
         self.render(values, release=name, expected="requires immutable prt-iori/bao-certificates-trust")
 
     def enable_fence_profile(self, values):
+        from bao_materials import PUBLIC_PINS
+
+        public = values.get("api", {}).get("baoCertificates", {}).get("enabled")
+        pin = self.server.documents[PUBLIC_PINS]["data"]["fence-to-wal.spki.sha256"] if public else "8" * 64
         values["walOwner"].setdefault("allowedCallers", {})["workloadFenceReadback"] = {
-            "uri": "spiffe://fixture.test/ns/prt-iori/sa/iori-workload-fence-readback", "spkiSha256": "8" * 64,
+            "uri": f"{DOMAIN if public else 'spiffe://fixture.test'}/ns/prt-iori/sa/iori-workload-fence-readback", "spkiSha256": pin,
         }
         values["proxy"]["fence"] = {
             "enabled": True, "sourceRevision": REVISION, "targetId": "workloads", "controllerId": "installation-controller",
@@ -925,7 +921,7 @@ class ProxyRenderTests(unittest.TestCase):
             "walPeerUri": "spiffe://fixture.test/wal-owner",
             "materialFiles": {key: f"fence {key}" for key in (
                 "tls.crt", "tls.key", "client-ca.crt", "wal-client.crt", "wal-client.key", "wal-ca.crt",
-            )},
+            )} if not public else {},
         }
 
     def enable_native_acl_profile(self, values):
@@ -1037,7 +1033,8 @@ class ProxyRenderTests(unittest.TestCase):
 
     def enable_workload_guard(self, values):
         self.enable_fence_profile(values)
-        api_config = self.enable_registration_login_fixture(values)
+        self.enable_cold_controller_fixture(values)
+        api_config = json.loads(values["api"]["materialFiles"]["config.json"])
         self.enable_native_acl_profile(values)
         fence = values["proxy"]["fence"]
         fence["clusterId"] = api_config["runtime"]["workloadEnrollment"]["clusterId"]
@@ -1063,54 +1060,21 @@ class ProxyRenderTests(unittest.TestCase):
         proof_config["proof"]["planPolicyCallerUri"] = "spiffe://fixture.test/controller-plan-policy"
         proof_options["configurationJSON"] = json.dumps(proof_config)
         proof_options["additionalEgressPeers"] = deepcopy(reconcile_options["additionalEgressPeers"])
-        wal_callers = values["walOwner"]["allowedCallers"]
-        wal_callers["vaultWorkloadGuard"] = {
-            "uri": f"spiffe://fixture.test/ns/{NAMESPACE}/sa/iori-vault-workload-route", "spkiSha256": "0a" * 32,
+        from bao_materials import PUBLIC_PINS
+        pins = self.server.documents[PUBLIC_PINS]["data"]
+        values["walOwner"]["allowedCallers"]["vaultWorkloadGuard"] = {
+            "uri": f"{DOMAIN}/ns/{NAMESPACE}/sa/iori-vault-workload-route",
+            "spkiSha256": pins["guard-to-wal.spki.sha256"],
         }
-        mount = "/var/run/iori/vault-workload-route"
-        origin = "https://openbao.prt-openbao.svc.cluster.local:8200"
-        issuer = "https://kaname.fixture.test"
-        def tls(name):
-            return {key: f"{mount}/{name}.{suffix}" for key, suffix in (
-                ("certificateFile", "crt"), ("keyFile", "key"), ("caFile", "ca"),
-            )}
-
-        def owner(name):
-            return {"peerUri": f"spiffe://fixture.test/{name}", "tls": tls(name)}
-
-        files = {name: f"guard {name}" for name in ("tls.crt", "tls.key", "client-ca.crt", "delivery-ca.crt")}
-        for name in ("kaname", "wal", "projection", "fence", "target"):
-            files.update({f"{name}.{suffix}": f"guard {name}.{suffix}" for suffix in ("crt", "key", "ca")})
-        public_key = "a" * 43
-        config = {
-            "version": 1, "installationId": values.get("installationId", "iori-mvp"), "timeout": "3s",
-            "callerUri": f"spiffe://fixture.test/ns/{NAMESPACE}/sa/iori-workload-delivery-owner",
-            "kanameIssuer": issuer,
-            "kaname": {
-                "introspectionUrl": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect",
-                "iamAddress": "kaname-internal.prt-kaname.svc.cluster.local:9091", "audience": origin + "/workload",
-                "tls": tls("kaname"), "timeout": "3s",
-            },
-            "vault": {"origin": origin, "kvMount": "iori", "openBao": {
-                "authMount": "iori-workload", "role": "kaname", "revisionDigest": "sha256:" + "9" * 64,
-            }},
-            "wal": {"profile": "kind-single-node", "timeout": "3s", "owner": {
-                "origin": "https://iori-wal-owner.prt-iori.svc.cluster.local:443", **owner("wal"),
-            }},
-            "proof": {
-                "profileId": "protected", "profileDigest": "sha256:" + "8" * 64,
-                "audience": "https://iori-vault-workload-route.prt-iori.svc.cluster.local:443",
-                "key": {"publicKey": public_key, "issuer": "delivery", "keyId": "delivery-v1"},
-            },
-            "nativeObservation": {
-                "witnessPublicKey": public_key, "subjectTokenAudience": "urn:iori:workload",
-                "deliveryCaFile": f"{mount}/delivery-ca.crt",
-                "fence": owner("fence"), "target": owner("target"), "projection": owner("projection"),
-                "render": {"readOnlyRootFilesystem": True},
-            },
-        }
+        config = yaml.safe_load((CHART / "files/kind/workload-guard.yaml").read_text())
+        config["nativeObservation"]["render"].pop("carrierImage")
+        config["nativeObservation"]["witnessPublicKey"] = pins["workload-owner.ed25519"]
+        config["proof"]["key"]["publicKey"] = pins["delivery-proof.ed25519"]
+        config["proof"]["profileDigest"] = "sha256:" + "8" * 64
+        config["vault"]["openBao"]["revisionDigest"] = self.server.documents[JWT_BOOTSTRAP_PATH]["metadata"]["annotations"][
+            "iori.pro-robotech.io/workload-jwt-revision-digest"]
         values["proxy"]["workloadGuard"] = {
-            "enabled": True, "configurationJSON": json.dumps(config), "materialFiles": files,
+            "enabled": True, "configurationJSON": json.dumps(config), "materialFiles": {},
             "planPolicyCallerUri": "spiffe://fixture.test/workload-guard-plan-policy",
             "targetCallerUri": "spiffe://fixture.test/workload-guard-target",
         }
@@ -1130,15 +1094,16 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(proxy["serviceAccountName"], "iori-proxy")
         self.assertFalse(proxy["automountServiceAccountToken"])
         guard = next(volume["projected"]["sources"] for volume in proxy["volumes"] if volume["name"] == "openbao-workload")
-        secret, *database, zot_token, token, kube_ca = guard
+        material, *database_and_tls, zot_token, token, kube_ca = guard
+        files = docs["ConfigMap", material["configMap"]["name"]]["data"]
         mount = "/var/run/iori/vault-workload-route"
-        self.assert_postgres_projection(database[:3], "guard", "iori_vault_workload_guard", "attempt.dsn", mount)
-        self.assert_postgres_projection(database[3:], "guard-witness", "iori_workload_fence_reader", "witness.dsn",
-                                        mount, leaf="witness-postgres", ca=False)
+        self.assert_installed_postgres(files, database_and_tls, "vault-workload-guard", "attempt.dsn", mount)
+        self.assert_installed_postgres(files, database_and_tls, "workload-fence-reader", "witness.dsn",
+                                       mount, leaf="witness-postgres")
         self.assertEqual(zot_token, ZOT_TOKEN)
         self.assertEqual(token, {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}})
         self.assertEqual(kube_ca["configMap"]["name"], "kube-root-ca.crt")
-        config = json.loads(b64decode(docs["Secret", secret["secret"]["name"]]["data"]["config.json"]))
+        config = json.loads(files["config.json"])
         self.assertEqual(config["listen"]["address"], ":15443")
         self.assertNotEqual(config["proof"]["profileDigest"], config["vault"]["profileDigest"])
         self.assertEqual(config["proof"]["profileDigest"], original["proof"]["profileDigest"])
@@ -1164,15 +1129,15 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn(selector, json.loads(docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])["clients"])
         readers = values["proxy"]["workloadGuard"]
         volumes_by_name = {volume["name"]: volume for volume in proxy["volumes"]}
-        proof_secret = volumes_by_name["vault-projection-proof"]["projected"]["sources"][0]["secret"]["name"]
-        proof = json.loads(b64decode(docs["Secret", proof_secret]["data"]["config.json"]))["proof"]
+        proof_map = volumes_by_name["vault-projection-proof"]["projected"]["sources"][0]["configMap"]["name"]
+        proof = json.loads(docs["ConfigMap", proof_map]["data"]["config.json"])["proof"]
         self.assertEqual(proof["planPolicyCallerUri"], "spiffe://fixture.test/controller-plan-policy")
         self.assertEqual(proof["runtimePlanPolicyCallerUri"], readers["planPolicyCallerUri"])
         self.assertNotIn(readers["planPolicyCallerUri"], proof["callers"])
         proof_ingress = next(rule for rule in docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
                              if rule["ports"] == [{"protocol": "TCP", "port": "vault-proof"}])
         self.assertIn({"podSelector": {"matchLabels": selector}}, proof_ingress["from"])
-        api = json.loads(b64decode(docs["Secret", "iori-api-material"]["data"]["config.json"]))
+        api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         authority = api["vaultProjectionAuthority"]
         self.assertEqual(authority["nativeWorkloads"]["runtimeCallerUri"], readers["targetCallerUri"])
         self.assertNotIn(readers["targetCallerUri"], authority["callerUris"])
@@ -1197,9 +1162,15 @@ class ProxyRenderTests(unittest.TestCase):
                 self.assertEqual(pod["serviceAccountName"], account)
                 self.assertFalse(pod["automountServiceAccountToken"])
                 sources = next(item["projected"]["sources"] for item in pod["volumes"] if item["name"] == volume)
-                material = docs["Secret", sources[0]["secret"]["name"]]["data"]
-                config = json.loads(b64decode(material["config.json"]))[field]
-                self.assert_zot_reader(config.get("registry", config), material, sources, mount)
+                material = docs["ConfigMap", sources[0]["configMap"]["name"]]["data"]
+                config = json.loads(material["config.json"])[field]
+                registry = config.get("registry", config)
+                self.assertEqual(registry, {"origin": ZOT_ORIGIN, "caFile": f"{mount}/zot-ca.crt",
+                                            "bearerTokenFile": f"{mount}/zot-registry-token"})
+                self.assertEqual(material["zot-ca.crt"], self.server.documents[ZOT_CA_PATH]["data"]["ca.crt"])
+                self.assertIn(ZOT_TOKEN, sources)
+                self.assertNotIn("zot-registry-token", material)
+                self.assertNotIn("zot-password", material)
                 self.assertIn({"name": volume, "mountPath": mount, "readOnly": True}, pod["containers"][0]["volumeMounts"])
         peers = docs["NetworkPolicy", "iori-vault-projection-reconcile"]["spec"]["egress"]
         self.assertIn({"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
@@ -1228,36 +1199,15 @@ class ProxyRenderTests(unittest.TestCase):
         values["proxy"]["workloadGuard"]["targetCallerUri"] = "spiffe://fixture.test/proof-api"
         self.render(values, release="iori", expected="separate from existing API projection callers")
 
-    def enable_workload_delivery(self, values, guard):
-        mount = "/var/run/iori/workload-delivery-owner"
-        files = {key: f"delivery {key}" for key in ("tls.crt", "tls.key")}
-
-        def tls(name):
-            result = {}
-            for key, suffix in (("certificateFile", "crt"), ("keyFile", "key"), ("caFile", "ca")):
-                filename = f"{name}.{suffix}"
-                files[filename] = f"delivery {filename}"
-                result[key] = f"{mount}/{filename}"
-            return result
-
-        config = {
-            "version": 1, "installationId": guard["installationId"], "timeout": guard["timeout"],
-            "kanameIssuer": guard["kanameIssuer"], "kaname": {**guard["kaname"], "tls": tls("kaname")},
-            "tokenReview": {"issuer": "https://kubernetes.default.svc.cluster.local"},
-            "guard": {"peerUri": "spiffe://fixture.test/workload-guard", "tls": tls("guard")},
-            "signer": {"issuer": guard["proof"]["key"]["issuer"], "keyId": guard["proof"]["key"]["keyId"],
-                       "seedFile": f"{mount}/proof.seed"},
-        }
-        values["proxy"]["workloadDelivery"] = {
-            "enabled": True, "configurationJSON": json.dumps(config), "materialFiles": files,
-            "materialBinaryFiles": {"proof.seed": b64encode(bytes(range(32))).decode()},
-        }
+    def enable_workload_delivery(self, values):
+        config = yaml.safe_load((CHART / "files/kind/workload-delivery.yaml").read_text())
+        values["proxy"]["workloadDelivery"] = {"enabled": True, "configurationJSON": json.dumps(config)}
         return config
 
     def test_native_workload_delivery_and_guard_share_the_existing_proxy(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
-        guard = self.enable_workload_guard(values)
-        self.enable_workload_delivery(values, guard)
+        self.enable_workload_guard(values)
+        self.enable_workload_delivery(values)
         runtime_class = yaml.safe_load(KIND.read_text())["nativeWorkloadRuntimeClass"]
         values["nativeWorkloadRuntimeClass"] = runtime_class
         docs = self.render(values, release="iori")
@@ -1273,27 +1223,27 @@ class ProxyRenderTests(unittest.TestCase):
         config_name = volumes["proxy-config"]["configMap"]["name"]
         config = json.loads(docs["ConfigMap", config_name]["data"]["config.json"])
         self.assertEqual({listener["mode"] for listener in config["listeners"]}, {
-            "registry", "route-reference", "openbao-user", "vault-projection-proof", "kubernetes",
+            "registry", "openbao-user", "vault-projection-proof", "kubernetes",
             "openbao-workload", "workload-delivery", "postgres-wal",
         })
 
         def material(mode):
-            name = volumes[mode]["projected"]["sources"][0]["secret"]["name"]
-            return docs["Secret", name]["data"]
+            name = volumes[mode]["projected"]["sources"][0]["configMap"]["name"]
+            return docs["ConfigMap", name]["data"]
 
         delivery_files = material("workload-delivery")
         guard_files = material("openbao-workload")
-        delivery = json.loads(b64decode(delivery_files["config.json"]))
-        guard_config = json.loads(b64decode(guard_files["config.json"]))
+        delivery = json.loads(delivery_files["config.json"])
+        guard_config = json.loads(guard_files["config.json"])
         self.assertEqual(delivery["nativeObservation"], guard_config["nativeObservation"])
         expected_render = {"readOnlyRootFilesystem": True, "runtimeClassName": runtime_class["name"]}
-        self.assertEqual(delivery["nativeObservation"]["render"], expected_render)
+        self.assertEqual(delivery["nativeObservation"]["render"], {**expected_render, "runAsGroup": 1000, "runAsUser": 1000})
         for mode in ("proof", "reconcile"):
             with self.subTest(mode=mode):
                 prefix = f"iori-vault-projection-{mode}-material-"
                 files, = [doc["data"] for (kind, name), doc in docs.items()
-                          if kind == "Secret" and name.startswith(prefix)]
-                config = json.loads(b64decode(files["config.json"]))
+                          if kind == "ConfigMap" and name.startswith(prefix)]
+                config = json.loads(files["config.json"])
                 self.assertEqual(config["nativeWorkloads"]["render"], expected_render)
         self.assertEqual(delivery["nativeObservation"]["deliveryOrigin"],
                          "https://iori-workload-delivery-owner.prt-iori.svc.cluster.local")
@@ -1305,9 +1255,12 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(delivery["observationVault"]["kvMount"], guard_config["vault"]["kvMount"])
         self.assertEqual(delivery["tokenReview"], {"issuer": "https://kubernetes.default.svc.cluster.local"})
         self.assertEqual(delivery["listen"]["address"], ":16443")
-        self.assertEqual(b64decode(delivery_files["proof.seed"]), bytes(range(32)))
+        self.assertNotIn("proof.seed", delivery_files)
         self.assertNotIn("proof.seed", guard_files)
-        self.assertEqual(len(volumes["workload-delivery"]["projected"]["sources"]), 1)
+        self.assertIn({"secret": {"name": "tls-delivery-proof", "items": [{"key": "tls.key", "path": "proof.seed"}]}},
+                      volumes["workload-delivery"]["projected"]["sources"])
+        self.assertFalse([item for item in volumes["openbao-workload"]["projected"]["sources"]
+                          if item.get("secret", {}).get("name") == "tls-delivery-proof"])
         authority = "iori-workload-delivery-token-review"
         self.assertEqual(docs["ClusterRole", authority]["rules"], [
             {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]},
@@ -1342,11 +1295,11 @@ class ProxyRenderTests(unittest.TestCase):
 
     def test_native_workload_delivery_rejects_a_replaced_guard_identity(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
-        guard = self.enable_workload_guard(values)
-        config = self.enable_workload_delivery(values, guard)
-        config["signer"]["keyId"] = "different"
+        self.enable_workload_guard(values)
+        config = self.enable_workload_delivery(values)
+        config["signer"] = {"keyId": "different"}
         values["proxy"]["workloadDelivery"]["configurationJSON"] = json.dumps(config)
-        self.render(values, release="iori", expected="its pinned signer issuer and key ID")
+        self.render(values, release="iori", expected="accepts only public installation, Kaname and TokenReview settings")
 
     def test_native_workload_guard_rejects_missing_dedicated_material(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=False)
@@ -1369,7 +1322,7 @@ class ProxyRenderTests(unittest.TestCase):
         volumes = {v["name"]: v for v in pod["volumes"]}
         proxy_config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"]
         self.assertEqual({item["mode"] for item in json.loads(proxy_config)["listeners"]}, {
-            "registry", "route-reference", "openbao-user", "vault-projection-proof", "kubernetes", "postgres-wal",
+            "registry", "openbao-user", "vault-projection-proof", "kubernetes", "postgres-wal",
         })
         selector = docs["Service", "iori-workload-fence-readback"]["spec"]["selector"]
         network = docs["NetworkPolicy", "iori-vault-projection-reconcile"]["spec"]
@@ -1388,12 +1341,15 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn(("Deployment", "iori-workload-fence-readback"), proof_docs)
 
         native = deepcopy(values)
-        self.enable_native_acl_profile(native)
+        api = json.loads(native["api"]["materialFiles"]["config.json"])
+        del api["vaultProjectionAuthority"]
+        native["api"]["materialFiles"]["config.json"] = json.dumps(api)
         self.render(native, release="iori", expected="requires the API native workload profile")
 
         del values["proxy"]["fence"]["readers"]["aclController"]
         reconcile = values["vaultProjection"]["reconcile"]
         config = json.loads(reconcile["configurationJSON"])
+        config.pop("nativeWorkloads")
         config["workloads"] = [{"deployment": {"fenceOwner": {
             "origin": "https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443",
         }}}]
@@ -1401,17 +1357,22 @@ class ProxyRenderTests(unittest.TestCase):
         self.render(values, release="iori", expected="ACL controller requires its exact proxy.fence reader role")
 
     def test_one_iori_release_creates_closed_clients_and_orders_both_pods(self):
+        from bao_materials import install_bao_adapter_materials
+        from cold_install_values import runtime_values
+
         values, _, admission, intake = self.install_wal_fixture()
-        values["api"] = {"enabled": True, "image": IMAGE, "sourceRevision": REVISION,
-                         "database": {"kindGenesis": True}}
+        values["registryOwner"]["enabled"] = False
+        values["api"] = runtime_values()["api"]
+        install_bao_adapter_materials(self, values)
         docs = self.render(values, release="iori")
         self.assertFalse(admission["spec"]["active"], "fixture must not publish a previous WAL receipt")
         self.assertFalse({kind for kind, _ in docs} & {"Job", "CronJob", "Pod"})
         proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         api = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
         self.assertEqual([c["name"] for c in proxy["initContainers"]], ["genesis", "open-database-clients"])
-        self.assertEqual([c["name"] for c in api["initContainers"]], ["wait-database-clients", "iori-migrate"])
-        self.assertNotIn("--open", api["initContainers"][0]["args"])
+        self.assertEqual([c["name"] for c in api["initContainers"]],
+                         ["openbao-agent", "wait-database-clients", "iori-migrate"])
+        self.assertNotIn("--open", api["initContainers"][1]["args"])
         self.assertIn("--open", proxy["initContainers"][1]["args"])
         for pod in api, proxy:
             for container in pod["containers"]:
@@ -1424,6 +1385,9 @@ class ProxyRenderTests(unittest.TestCase):
             rule = docs["Role", f"iori-postgres-clients-{role}"]["rules"][0]
             self.assertEqual(rule, {"apiGroups": ["networking.k8s.io"], "resources": ["networkpolicies"],
                                     "resourceNames": ["iori-postgres-clients"], "verbs": verbs})
+        reader = docs["RoleBinding", "iori-postgres-clients-reader"]
+        self.assertEqual(reader["subjects"], [{"kind": "ServiceAccount", "name": api["serviceAccountName"],
+                                                "namespace": NAMESPACE}])
         binding = docs["ValidatingAdmissionPolicyBinding", "iori-kind-database-clients"]["spec"]
         self.assertEqual(binding["paramRef"], {"name": "iori-mvp", "namespace": NAMESPACE,
                                                "parameterNotFoundAction": "Deny"})
@@ -1434,43 +1398,31 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn("!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0", conditions)
         self.assertIn("object.spec.ingress[0].ports[0].port == 5432", conditions)
 
-    def test_openbao_readback_publisher_reads_kubernetes_credentials_from_mount(self):
+    def test_openbao_authorization_controller_mounts_its_kubernetes_credentials(self):
         docs = self.render(self.install_vault_fixture(), release="iori")
-        scripts = docs["ConfigMap", "iori-vault-projection-readback-scripts"]["data"]
-        readback, = docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]["initContainers"]
-        mounts = {mount["name"]: mount["mountPath"] for mount in readback["volumeMounts"]}
-        env = {entry["name"]: entry["value"] for entry in readback["env"]}
-        with TemporaryDirectory(dir=self.work.name) as directory:
-            root = Path(directory)
-            run, trust, kube = (root / name for name in ("run", "trust", "kube"))
-            for mount in (run, trust, kube):
-                mount.mkdir()
-            for name in ("verify-projection.py", "verify_jwt_profile.py"):
-                (run / name).write_text(scripts[name])
-            (trust / "expected.json").write_text("{}")
-            (trust / "openbao.crt").write_text("-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n")
-            (kube / "token").write_text("fixture-token\n")
-            source = scripts["publish.py"].replace(mounts["verifier-scripts"], str(run))
-            source = source.replace(mounts["verifier-kubernetes"], str(kube))
-            publisher = {"__name__": "publication_fixture"}
-            with patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules), patch.dict(os.environ, env):
-                exec(source, publisher)
-                native = publisher["native"]
-                context = object()
-                receipt_read = Mock(side_effect=StopIteration)
-                with (
-                    patch.object(native, "TRUST", trust),
-                    patch.object(native, "certificate_parts", return_value=(None, b"fixture", None)),
-                    patch.object(publisher["ssl"], "create_default_context", return_value=context) as trust_from,
-                    patch.dict(publisher, {"read_receipt": receipt_read}),
-                ):
-                    with self.assertRaises(StopIteration):
-                        publisher["main"]()
-                trust_from.assert_called_once_with(cafile=kube / "ca.crt")
-                receipt_read.assert_called_once_with(
-                    env["IORI_PROJECTION_KUBE_IP"], context, {"Authorization": "Bearer fixture-token"},
-                    env["IORI_PROJECTION_RELEASE"], env["IORI_PROJECTION_INPUT_DIGEST"],
-                )
+        name = "openbao-authorization-controller"
+        job = docs["Job", name]
+        self.assertEqual(job["metadata"]["namespace"], "prt-openbao")
+        pod = job["spec"]["template"]["spec"]
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], name)
+        agent, = pod["initContainers"]
+        controller, = pod["containers"]
+        self.assertEqual(agent["restartPolicy"], "Always")
+        self.assertEqual(controller["args"], [name])
+        mounts = {item["name"]: item for item in controller["volumeMounts"]}
+        self.assertEqual(mounts["kube-api"], {"name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes",
+                                             "readOnly": True})
+        self.assertTrue(mounts["agent-socket"]["readOnly"])
+        self.assertNotIn("agent-auth", mounts)
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertEqual(volumes["kube-api"]["projected"]["sources"], [
+            {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+            {"serviceAccountToken": {"expirationSeconds": 600, "path": "token"}},
+        ])
+        self.assertEqual(volumes["agent-auth"]["projected"]["sources"], [
+            {"serviceAccountToken": {"audience": f"iori://kind/{name}", "expirationSeconds": 600, "path": "token"}},
+        ])
 
     def test_one_iori_release_serves_vault_proof_after_genesis_and_keeps_acl_separate(self):
         values = self.install_vault_fixture()
@@ -1480,7 +1432,9 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn(("Deployment", proof), docs)
         self.assertNotIn(("ServiceAccount", proof), docs)
         self.assertNotIn(("NetworkPolicy", proof), docs)
-        self.assertFalse({kind for kind, _ in docs} & {"Pod", "Job", "CronJob"})
+        self.assertEqual({name for kind, name in docs if kind in {"Pod", "Job", "CronJob"}},
+                         {"openbao-authorization-controller", *(f"iori-api-oauth-{purpose}" for purpose in
+                                                               ("primary", "vault", "registration"))})
         template = docs["Deployment", "iori-proxy"]["spec"]["template"]
         pod = template["spec"]
         selector = {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
@@ -1507,28 +1461,30 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(mounts["vault-projection-proof"]["mountPath"], "/run/iori/vault-projection-proof")
         self.assertTrue(mounts["vault-projection-proof"]["readOnly"])
         sources = volumes["vault-projection-proof"]["projected"]["sources"]
-        self.assert_postgres_projection(sources[1:], "projection-proof", "iori_vault_projection_proof", "projection.dsn",
-                                        "/run/iori/vault-projection-proof")
-        material = docs["Secret", sources[0]["secret"]["name"]]
+        material = docs["ConfigMap", sources[0]["configMap"]["name"]]
         self.assertTrue(material["immutable"])
-        self.assertEqual(b64decode(material["data"]["tls.key"]), b"fixture-proof-key")
-        config = json.loads(b64decode(material["data"]["config.json"]))
+        self.assertNotIn("tls.key", material["data"])
+        self.assertIn({"secret": {"name": "tls-projection-proof", "items": [
+            {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+        ]}}, sources)
+        self.assert_installed_postgres(material["data"], sources, "vault-projection-proof", "projection.dsn",
+                                       "/run/iori/vault-projection-proof")
+        config = json.loads(material["data"]["config.json"])
         self.assertEqual(config["proof"]["listen"]["address"], ":12443")
         self.assertEqual(config["vault"]["openBaoReadbackFile"], "/run/iori/openbao-readback/profile.json")
         self.assertEqual(config["vault"]["openBaoReadbackSubjects"], [])
         self.assertNotIn("catalogFile", config)
-        jwt_profile = {
-            "authMount": "iori-kind", "role": "kaname", "revisionDigest": "sha256:" + "e" * 64,
-            "namespaceId": "root", "issuer": "https://kaname.fixture.test",
-            "jwksUrl": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json",
-            "jwksCaPem": "-----BEGIN CERTIFICATE-----\nkaname-ca\n-----END CERTIFICATE-----\n",
-            "audiences": ["https://openbao.prt-openbao.svc.cluster.local:8200"],
-            "supportedAlgorithms": ["ES256"], "tokenTtlSeconds": 5, "local": False,
-        }
+        jwt_profile = json.loads(values["vaultProjection"]["proof"]["configurationJSON"])["vault"]["openBao"]
+        jwt_profile.update({
+            "namespaceId": "root", "issuer": KANAME, "jwksUrl": KANAME_JWKS,
+            "jwksCaPem": self.server.documents[JWT_BOOTSTRAP_PATH]["data"]["kaname-ca.crt"],
+            "audiences": [OPENBAO], "supportedAlgorithms": ["ES256"], "tokenTtlSeconds": 5, "local": False,
+            "humanTokenPolicies": {"installationId": "iori-mvp", "clientId": ""},
+        })
         self.assertEqual(config["vault"]["openBao"], jwt_profile)
         proxy_config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"]
         listeners = {item["mode"]: item for item in json.loads(proxy_config)["listeners"]}
-        self.assertEqual(list(listeners), ["registry", "route-reference", "openbao-user", "vault-projection-proof", "postgres-wal"])
+        self.assertEqual(list(listeners), ["registry", "openbao-user", "vault-projection-proof", "kubernetes", "postgres-wal"])
         self.assertEqual(listeners["vault-projection-proof"]["configFile"], "/run/iori/vault-projection-proof/config.json")
 
         acl_spec = docs["Deployment", "iori-acl-controller"]["spec"]
@@ -1539,30 +1495,20 @@ class ProxyRenderTests(unittest.TestCase):
         acl = acl_spec["template"]["spec"]
         self.assertNotIn(("ServiceAccount", "iori-acl-controller"), docs)
         self.assertEqual(acl["serviceAccountName"], reconciler)
-        readback, = acl["initContainers"]
-        self.assertEqual(readback["name"], "openbao-readback")
-        self.assertEqual(readback["command"], ["python3", "-IB", "/etc/iori-run/publish.py"])
-        self.assertIn({"name": "verifier-kubernetes", "mountPath": "/etc/iori-kube", "readOnly": True}, readback["volumeMounts"])
-        self.assertIn({"name": "verifier-identity", "mountPath": "/etc/iori-verifier", "readOnly": True}, readback["volumeMounts"])
-        self.assertNotIn("verifier-kubernetes", [item["name"] for item in acl["containers"][0]["volumeMounts"]])
-        self.assertNotIn("verifier-identity", [item["name"] for item in acl["containers"][0]["volumeMounts"]])
-        acl_material = next(item for item in acl["volumes"] if item["name"] == "material")["projected"]["sources"]
-        self.assertTrue(acl_material[0]["secret"]["name"].startswith(f"{reconciler}-material-"))
-        self.assert_postgres_projection(acl_material[1:], "projection-reconcile", "iori_vault_projection_reconcile",
-                                        "projection.dsn", "/run/iori/vault-projection-reconcile")
-        acl_secret = docs["Secret", acl_material[0]["secret"]["name"]]
-        acl_config = json.loads(b64decode(acl_secret["data"]["config.json"]))
+        self.assertFalse(acl.get("initContainers"))
+        acl_volumes = {item["name"]: item for item in acl["volumes"]}
+        self.assertFalse(acl_volumes["openbao-readback"]["configMap"]["optional"])
+        acl_material = acl_volumes["material"]["projected"]["sources"]
+        acl_map = docs["ConfigMap", acl_material[0]["configMap"]["name"]]
+        self.assertTrue(acl_map["metadata"]["name"].startswith(f"{reconciler}-material-"))
+        self.assert_installed_postgres(acl_map["data"], acl_material, "vault-projection-reconcile", "projection.dsn",
+                                       "/run/iori/vault-projection-reconcile")
+        acl_config = json.loads(acl_map["data"]["config.json"])
         self.assertEqual(acl_config["vault"]["openBao"], jwt_profile)
-        self.assertEqual(docs["Role", "iori-vault-projection-readback"]["rules"], [{"apiGroups": [""], "resources": ["configmaps"],
-            "resourceNames": ["openbao-iori-projection-cert-profile"], "verbs": ["get", "update"],
-        }])
-        self.assertEqual(docs["RoleBinding", "iori-vault-projection-readback"]["subjects"], [
-            {"kind": "ServiceAccount", "name": reconciler, "namespace": NAMESPACE},
-        ])
-        self.assertNotIn("data", docs["ConfigMap", "openbao-iori-projection-cert-profile"])
-        receipt_labels = docs["ConfigMap", "openbao-iori-projection-cert-profile"]["metadata"]["labels"]
-        self.assertEqual(receipt_labels["iori.pro-robotech.io/openbao-projection-ready"], "false")
-        self.assertEqual(receipt_labels["app.kubernetes.io/instance"], reconciler)
+        self.assertNotIn(("Role", "iori-vault-projection-readback"), docs)
+        receipt = docs["ConfigMap", PROJECTION_RECEIPT]
+        self.assertNotIn("data", receipt)
+        self.assertEqual(receipt["metadata"]["labels"]["iori.pro-robotech.io/installation-id"], "iori-mvp")
 
         ingress = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
         proof_ingress = next(rule for rule in ingress if rule["ports"] == [{"protocol": "TCP", "port": "vault-proof"}])
@@ -1583,137 +1529,12 @@ class ProxyRenderTests(unittest.TestCase):
                                "podSelector": {"matchLabels": selector}}],
                        "ports": [{"protocol": "TCP", "port": 12443}]}, route_egress)
         database_clients = json.loads(docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])["clients"]
-        self.assertEqual(database_clients, [api_selector, route_selector, selector, acl_selector])
+        fence_selector = docs["Service", "iori-workload-fence-readback"]["spec"]["selector"]
+        self.assertCountEqual(database_clients, [api_selector, route_selector, selector, acl_selector, fence_selector])
         admission = docs["ValidatingAdmissionPolicy", "iori-kind-database-clients"]["spec"]
         for peer in (selector, route_selector, acl_selector):
             exact_selector = json.dumps(peer, separators=(",", ":"), sort_keys=True)
             self.assertTrue(any(exact_selector in item["expression"] for item in admission["validations"]))
-
-    def test_one_iori_release_has_five_workloads_and_projects_only_cli_ids_to_proxy_main(self):
-        values = self.install_vault_fixture()
-        values["registryOwner"].pop("emptyScopes")
-        self.enable_cli_login_fixture(values)
-        self.enable_admin_and_cold_controller_fixture(values)
-        wal_caller = {
-            "uri": "spiffe://fixture.test/ns/prt-iori/sa/iori-controller-wal", "spkiSha256": "f1" * 32,
-        }
-        values["walOwner"]["allowedCallers"]["assignmentController"] = wal_caller
-        docs = self.render(values, release="iori", base_values=KIND)
-        controller_peer = {"podSelector": {"matchLabels": {
-            "app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller",
-        }}}
-        proxy_peer = {"podSelector": {"matchLabels": {
-            "app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
-        }}}
-        proxy_ingress = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
-        wal_ingress, = [rule for rule in proxy_ingress if rule["ports"] == [{"port": "postgres-wal", "protocol": "TCP"}]]
-        self.assertIn(controller_peer, wal_ingress["from"])
-        controller_egress = docs["NetworkPolicy", "iori-controller"]["spec"]["egress"]
-        self.assertIn({"to": [proxy_peer], "ports": [{"protocol": "TCP", "port": 10443}]}, controller_egress)
-        volumes = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["volumes"]
-        wal_material = next(volume["projected"]["sources"][0]["configMap"]["name"] for volume in volumes
-                            if volume["name"] == "postgres-wal")
-        wal_config = json.loads(docs["ConfigMap", wal_material]["data"]["config.json"])
-        self.assertEqual(wal_config["allowedCallers"]["assignmentController"], wal_caller)
-        route = "iori-vault-route"
-        for kind in ("Deployment", "ServiceAccount", "NetworkPolicy"):
-            self.assertNotIn((kind, route), docs)
-        controller_kinds = {"Deployment", "StatefulSet", "DaemonSet", "ReplicaSet", "Pod", "Job", "CronJob"}
-        self.assertEqual({(kind, name) for kind, name in docs if kind in controller_kinds}, {
-            ("Deployment", "iori-api"), ("Deployment", "iori-controller"), ("Deployment", "iori-acl-controller"),
-            ("Deployment", "iori-proxy"), ("StatefulSet", "iori-admin"),
-        })
-        self.assertNotIn(("PersistentVolumeClaim", "iori-controller-state"), docs)
-        controller = docs["Deployment", "iori-controller"]["spec"]["template"]["spec"]
-        self.assertEqual([item["name"] for item in controller["initContainers"]], ["enroll"])
-        self.assertFalse(controller["automountServiceAccountToken"])
-        self.assertEqual(controller["serviceAccountName"], "iori-controller-enrollment")
-        controller_main, = controller["containers"]
-        self.assertIn("installation", controller_main["readinessProbe"]["exec"]["command"])
-        self.assertEqual({mount["name"] for mount in controller_main["volumeMounts"]}, {"material", "credential", "ops"})
-        admin = docs["StatefulSet", "iori-admin"]["spec"]["template"]["spec"]
-        self.assertEqual(admin["serviceAccountName"], "iori-admin")
-        self.assertFalse(admin["automountServiceAccountToken"])
-        self.assertNotIn("volumes", admin)
-        admin_permissions = docs["Role", "iori-admin-exec"]["rules"]
-        self.assertEqual([rule["resourceNames"] for rule in admin_permissions], [["iori-admin-0"], ["iori-admin-0"]])
-        maintenance = json.loads(b64decode(docs["Secret", "iori-api-material"]["data"]["config.json"]))["maintenance"]
-        self.assertEqual(maintenance["listen"]["address"], ":10443")
-        self.assertTrue(maintenance["podAccess"])
-        self.assertEqual(docs["Service", "iori-api-maintenance"]["spec"]["ports"][0]["port"], 10443)
-        pod = docs["Deployment", "iori-proxy"]["spec"]["template"]
-        service = docs["Service", route]["spec"]
-        self.assertEqual(service, {"type": "ClusterIP",
-            "selector": {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
-                         "iori.pro-robotech.io/vault-route": "true"},
-            "ports": [{"name": "https", "port": 443, "targetPort": "vault-route", "protocol": "TCP"}],
-        })
-        self.assertTrue(all(pod["metadata"]["labels"][key] == value for key, value in service["selector"].items()))
-        proxy = pod["spec"]
-        self.assertEqual([item["name"] for item in proxy["initContainers"]],
-                         ["openbao-agent", "genesis", "open-database-clients"])
-        for init in proxy["initContainers"]:
-            self.assertNotIn("openbao-user", [mount["name"] for mount in init["volumeMounts"]])
-        container, = proxy["containers"]
-        self.assertIn({"name": "vault-route", "containerPort": 13443, "protocol": "TCP"}, container["ports"])
-        self.assertIn({"name": "openbao-user", "mountPath": "/var/run/iori/vault-route", "readOnly": True}, container["volumeMounts"])
-        volume = next(volume for volume in proxy["volumes"] if volume["name"] == "openbao-user")
-        sources = volume["projected"]["sources"]
-        self.assertFalse(any(source.get("secret", {}).get("optional", False) for source in sources[:4]))
-        self.assert_postgres_projection(sources[1:4], "route", "iori_vault_route", "route.dsn", "/var/run/iori/vault-route")
-        agent_volume = next(v for v in proxy["volumes"] if v["name"] == "openbao-agent")
-        self.assertEqual(sources[4], {"configMap": {"name": agent_volume["configMap"]["name"],
-                                                   "items": [{"key": "ca.crt", "path": "openbao-ca.crt"}]}})
-        self.assertNotIn(("Secret", "iori-vault-request-key"), docs)
-        self.assertNotIn(("Secret", KIND_RUNTIME_SECRET), docs)
-        for projected, mode in zip(sources[5:], ("primary", "vault"), strict=True):
-            source = projected["secret"]
-            self.assertEqual(source, {"name": f"fixture-{mode}-oauth", "optional": True,
-                                      "items": [{"key": "client-id", "path": f"{mode}-client-id"}]})
-            self.assertNotIn("data", docs["Secret", source["name"]])
-        material = docs["Secret", sources[0]["secret"]["name"]]
-        self.assertTrue(material["immutable"])
-        self.assertNotIn("body.key", material["data"])
-        self.assertEqual(b64decode(material["data"]["tls.key"]), b"fixture-route-key")
-        self.assertFalse({"primary-client-id", "vault-client-id", "oauth-client-secret", "route.dsn"} & set(material["data"]))
-        config = json.loads(b64decode(material["data"]["config.json"]))
-        self.assertEqual(config["listen"]["address"], ":13443")
-        self.assertEqual(config["proof"]["bodyKeyId"], "v1")
-        self.assertEqual(config["proof"]["bodyKeyFile"], f"{OPENBAO_KEY_DIR}/body.key")
-        self.assertEqual(config["proof"]["cliClientBindingFiles"], {
-            "primaryClientIdFile": "/var/run/iori/vault-route/primary-client-id",
-            "vaultClientIdFile": "/var/run/iori/vault-route/vault-client-id",
-        })
-        api_deployment = docs["Deployment", "iori-api"]["spec"]
-        self.assertEqual(api_deployment["replicas"], 2)
-        self.assertEqual(api_deployment["strategy"]["type"], "RollingUpdate")
-        api_files = docs["Secret", "iori-api-material"]["data"]
-        api_config = json.loads(b64decode(api_files["config.json"]))
-        self.assertEqual(api_config["cliLogin"]["postgres"]["keys"], {
-            "active": "v1", "files": {"v1": f"{OPENBAO_KEY_DIR}/cli-session-v1.key"},
-        })
-        api = api_deployment["template"]["spec"]
-        self.assertEqual(api["serviceAccountName"], "iori-api")
-        self.assertFalse(api["automountServiceAccountToken"])
-        for binding in ("iori-postgres-clients-reader", "iori-api-oauth-enrollment"):
-            self.assertEqual(docs["RoleBinding", binding]["subjects"], [
-                {"kind": "ServiceAccount", "name": "iori-api", "namespace": NAMESPACE},
-            ])
-        protected = api_config["platform"]["vault"]["protected"]
-        self.assertEqual(protected["bodyKeyId"], "v1")
-        self.assertEqual(protected["bodyKeyFile"], f"{OPENBAO_KEY_DIR}/vault-route-body.key")
-        api_agent = next(v["configMap"]["name"] for v in api["volumes"] if v["name"] == "openbao-agent")
-        api_hcl = docs["ConfigMap", api_agent]["data"]["agent.hcl"]
-        self.assertIn("platform-secrets/data/prt-iori/vault-route-body/v1", api_hcl)
-        for filename in OPENBAO_KEY_FILES:
-            self.assertIn(f'{OPENBAO_KEY_DIR}/{filename}"', api_hcl)
-        self.assertTrue(set(OPENBAO_KEY_FILES).isdisjoint(api_files))
-        self.assertNotIn(KIND_RUNTIME_SECRET, json.dumps(api["volumes"]))
-        enrollment = docs["Role", "iori-api-oauth-enrollment"]["rules"]
-        self.assertFalse(any(KIND_RUNTIME_SECRET in rule.get("resourceNames", []) for rule in enrollment))
-        self.assertEqual([init["name"] for init in api["initContainers"]], [
-            "openbao-agent", "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
-        ])
 
     def test_vault_proxy_agent_has_only_the_body_key_and_init_only_identity(self):
         docs = self.render(self.install_vault_fixture(), release="iori")
@@ -1768,21 +1589,20 @@ class ProxyRenderTests(unittest.TestCase):
                        "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]}, egress)
 
     def test_vault_proxy_rejects_inline_keys_and_untrusted_ca(self):
-        values = self.install_vault_fixture()
+        values = self.install_vault_oauth_fixture()
         for option, contents in (("bodyKeyBase64", b64encode(bytes(range(32))).decode()), ("generateBodyKey", True)):
             with self.subTest(option=option):
                 invalid = deepcopy(values)
                 invalid["vaultRoute"][option] = contents
                 self.render(invalid, release="iori", expected="remove vaultRoute.bodyKeyBase64 and vaultRoute.generateBodyKey")
         invalid = deepcopy(values)
-        invalid["vaultRoute"]["materialFiles"]["body.key"] = "fixture-key"
+        invalid["vaultRoute"]["materialFiles"] = {"body.key": "fixture-key"}
         self.render(invalid, release="iori", expected="must provide named text materials distinct from its projected files")
         invalid = deepcopy(values)
         config = json.loads(invalid["vaultRoute"]["configurationJSON"])
         config["proof"]["bodyKeyFile"] = "/tmp/another-key"
         invalid["vaultRoute"]["configurationJSON"] = json.dumps(config)
         self.render(invalid, release="iori", expected="owns proof.bodyKeyId and proof.bodyKeyFile")
-        values["vaultProjection"]["enabled"] = False
         trusted_ca = deepcopy(self.server.documents[OPENBAO_CA_PATH])
         for fault in ("missing", "mutable", "wrong-owner", "extraneous-data"):
             with self.subTest(fault=fault):
@@ -1800,330 +1620,78 @@ class ProxyRenderTests(unittest.TestCase):
                     error = "must contain only public PEM ca.crt"
                 self.render(values, release="iori", expected=error)
 
-    def enable_registration_login_fixture(self, values):
-        self.enable_cli_login_fixture(values)
-        self.enable_admin_and_cold_controller_fixture(values)
-        values["admin"].pop("userScenarios")
-        self.add_installed_resource("Service", {
-            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "public-gw-envoy", "namespace": "prt-envoy"},
-            "spec": {"type": "ClusterIP", "clusterIP": "10.96.51.17", "selector": {
-                "gateway.envoyproxy.io/owning-gateway-name": "public-gw",
-                "gateway.envoyproxy.io/owning-gateway-namespace": "prt-envoy",
-            }, "ports": [{"port": 443, "targetPort": 10443}, {"port": 9096, "targetPort": 9096}]},
-        }, None)
-        self.add_installed_resource("ConfigMap", {
-            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
-            "metadata": {"name": "kaname-publication-owner", "namespace": "prt-kaname",
-                         "labels": {"app.kubernetes.io/managed-by": "Helm"}},
-            "data": {"initial-federation.json": json.dumps({
-                "issuer": "https://kubernetes.default.svc.cluster.local",
-                "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nZml4dHVyZQ==\n-----END PUBLIC KEY-----\n",
-                "clientId": "not-admin-material",
-            })},
-        }, "kaname")
-        options = values["api"]["cliLogin"]
-        enrollment = deepcopy(options["vault"]["enrollment"])
-        enrollment["clientName"] = "fixture-cli-registration"
-        options["registration"] = {"secretName": "fixture-registration-oauth", "enrollment": enrollment}
-        material = values["api"]["materialFiles"]
-        config = json.loads(material["config.json"])
-        for name in ("kaname-ca.crt", "public-gateway-ca.crt"):
-            material[name] = "-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n"
-        issuer = "https://kaname.fixture.test:9096"
-        config["runtime"]["kanameIssuer"] = issuer
-        config["platform"]["placement"] = {"initialWorkload": {"controllerId": "sva00000000000000001"}}
-        for mode in ("primary", "vault"):
-            config["cliLogin"][mode]["kaname"].update(issuer=issuer, origin=issuer)
-        route = json.loads(values["vaultRoute"]["configurationJSON"])
-        route["kanameIssuer"] = issuer
-        values["vaultRoute"]["configurationJSON"] = json.dumps(route)
-        config["cliLogin"]["registration"] = {
-            "origin": "https://registration.fixture.test", "allowedAcrs": ["2", "3"],
-            "kaname": {"issuer": issuer, "origin": issuer, "audience": issuer},
-        }
-        config["runtime"]["workloadEnrollment"] = {
-            "clusterId": "kind-iori",
-            "vaultAudience": "https://openbao.prt-openbao.svc.cluster.local:8200/workload",
-            "kanameRestOrigin": "https://kaname.prt-kaname.svc.cluster.local:9098",
-            "kanameRestCaFile": "/var/run/iori/api/kaname-ca.crt",
-        }
-        material["config.json"] = json.dumps(config)
-        configmap = self.server.documents["/api/v1/namespaces/prt-kaname/configmaps/kaname-config"]
-        kaname = yaml.safe_load(configmap["data"]["config.yaml"])
-        allowed = kaname["authn"]["interactive-client"]["allowed-audiences"]
-        allowed.append(issuer)
-        configmap["data"]["config.yaml"] = yaml.safe_dump(kaname)
-        return config
-
-    def test_registration_login_shares_the_api_pod_and_serves_only_login(self):
+    def test_native_acl_uses_registered_public_oauth_receipts(self):
         values = self.install_vault_fixture(workload_contracts=True)
-        values["registryOwner"].pop("emptyScopes")
-        config = self.enable_registration_login_fixture(values)
-        docs = self.render(values, release="iori", base_values=KIND)
-        admin = docs["StatefulSet", "iori-admin"]["spec"]["template"]["spec"]
-        self.assertFalse(admin["automountServiceAccountToken"])
-        self.assertEqual(admin["hostAliases"], [{"ip": "10.96.51.17", "hostnames": [
-            "iori.fixture.test", "registration.fixture.test", "vault.fixture.test", "kaname.fixture.test"]}])
-        main, = admin["containers"]
-        self.assertTrue(main["securityContext"]["readOnlyRootFilesystem"])
-        self.assertEqual(admin["initContainers"][0]["command"], ["/iori", "admin", "init-workspace"])
-        self.assertEqual(admin["volumes"][0]["emptyDir"], {"medium": "Memory", "sizeLimit": "16Mi"})
-        self.assertFalse(any("secret" in v or "projected" in v for v in admin["volumes"]))
-        mailbox_ca = next(v["configMap"] for v in admin["volumes"] if v["name"] == "mailbox-ca")
-        self.assertEqual(mailbox_ca, {"name": "bao-certificates-trust", "defaultMode": 0o444, "optional": True,
-                                      "items": [{"key": "kaname-server.ca.crt", "path": "kaname-server.ca.crt"}]})
-        self.assertIn({"name": "mailbox-ca", "mountPath": "/etc/iori-admin-mailbox", "readOnly": True},
-                      main["volumeMounts"])
-        env = {entry["name"]: entry["value"] for entry in main["env"] if "value" in entry}
-        self.assertEqual(env["IORI_ADMIN_MAILBOX_ORIGIN"], "https://kaname-mailbox.prt-kaname.svc.cluster.local")
-        self.assertEqual(env["IORI_ADMIN_MAILBOX_CA_FILE"], "/etc/iori-admin-mailbox/kaname-server.ca.crt")
-        self.assertEqual(main["volumeMounts"][0]["subPath"], "private")
-        refs = [env["valueFrom"]["secretKeyRef"] for env in main["env"] if "valueFrom" in env]
-        self.assertEqual(refs, [{"name": f"fixture-{mode}-oauth", "key": "client-id"}
-                                for mode in ("primary", "vault", "registration")])
-        public = docs["ConfigMap", "iori-admin-public"]
-        self.assertTrue(public["immutable"])
-        self.assertEqual(set(public["data"]), {"kaname-ca.crt", "public-gateway-ca.crt", "workload.pem"})
-        self.assertNotIn("not-admin-material", str(public))
-        egress = docs["NetworkPolicy", "iori-admin"]["spec"]["egress"]
-        self.assertEqual([[port["port"] for port in rule["ports"]] for rule in egress],
-                         [[10443, 9096], [9097], [8025], [10443], [53, 53]])
-        self.assertEqual(egress[2], {
-            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-kaname"}},
-                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "kaname-mailbox",
-                                                    "app.kubernetes.io/instance": "kaname-mailbox"}}}],
-            "ports": [{"port": 8025, "protocol": "TCP"}],
-        })
-        rules = docs["Role", "iori-admin-exec"]["rules"]
-        self.assertEqual([rule["resources"] for rule in rules], [["pods"], ["pods/exec"], ["pods/portforward"]])
-        self.assertTrue(all(rule["resourceNames"] == ["iori-admin-0"] for rule in rules))
-        wrong_key = deepcopy(values)
-        wrong_key["api"]["materialFiles"]["kaname-ca.crt"] += "-----BEGIN PRIVATE KEY-----\n"
-        self.render(wrong_key, release="iori", base_values=KIND, expected="admin requires only public certificates")
-        public_gateway = self.server.documents["/api/v1/namespaces/prt-envoy/services/public-gw-envoy"]["spec"]
-        public_gateway["ports"][0]["targetPort"] = 443
-        self.render(values, release="iori", base_values=KIND, expected="installed prt-envoy/public-gw-envoy")
-        public_gateway["ports"][0]["targetPort"] = 10443
-        rendered = json.loads(b64decode(docs["Secret", "iori-api-material"]["data"]["config.json"]))
-        self.assertEqual(rendered["runtime"]["workloadEnrollment"], config["runtime"]["workloadEnrollment"])
-        login = rendered["cliLogin"]["registration"]["kaname"]
-        self.assertEqual(login["clientIdFile"], "/var/run/iori/api-oauth-registration/client-id")
-        self.assertEqual(login["enrollmentReceipt"], "/var/run/iori/api-oauth-registration-receipt/client-id")
-        self.assertFalse(any(kind == "Gateway" and name != "internal-gw" for kind, name in docs))
-        for section in ("iori-api", "iori-vault-login", "iori-registration-login"):
-            public_route = docs["HTTPRoute", section]["spec"]
-            self.assertEqual(public_route["parentRefs"], [{"name": "public-gw", "namespace": "prt-envoy", "sectionName": section}])
-            self.assertEqual([backend["name"] for rule in public_route["rules"] for backend in rule["backendRefs"]],
-                             ["iori-api"])
-        policy = docs["BackendTLSPolicy", "iori-api"]["spec"]
-        self.assertEqual(policy["targetRefs"], [{"group": "", "kind": "Service", "name": "iori-api", "sectionName": "public"}])
-        charts = KIND.parent / "helm"
-        gateway_values = {"listeners": {
-            key: {"hostname": host, "tlsSecret": "fixture-public-cert"}
-            for key, host in (
-                ("ioriApi", "iori.fixture.test"), ("ioriVaultLogin", "vault.fixture.test"),
-                ("ioriRegistrationLogin", "registration.fixture.test"), ("kanameAuth", "kaname.fixture.test"),
-            )
-        }}
-        public = subprocess.run([
-            "helm", "template", "public-gw", str(charts / "public-gateway"), "-n", "prt-envoy", "-f", "-",
-        ], input=json.dumps(gateway_values), text=True, capture_output=True, timeout=15)
-        self.assertEqual(public.returncode, 0, public.stderr)
-        trust = runpy.run_path(str(charts / "kaname-auth-edge/tests/render.py"))["trust_fixture"]()
-        certs = "/apis/cert-manager.io/v1/namespaces/prt-kaname/certificates"
-        for key in ("login", "server"):
-            certificate = trust[key]
-            self.server.documents[f"{certs}/{certificate['metadata']['name']}"] = {
-                "apiVersion": "cert-manager.io/v1", "kind": "Certificate", **certificate,
-            }
-        self.server.documents["/api/v1/namespaces/prt-kaname/configmaps/bao-certificates-trust"] = {
-            "apiVersion": "v1", "kind": "ConfigMap", **trust["trust"],
-        }
-        group = "gateway.envoyproxy.io/v1alpha1"
-        self.server.documents[f"/apis/{group}"]["resources"].extend(discovery(group, [
-            ("backends", "Backend", True), ("backendtrafficpolicies", "BackendTrafficPolicy", True),
-            ("httproutefilters", "HTTPRouteFilter", True),
-        ])["resources"])
-        kaname = subprocess.run([
-            "helm", "template", "kaname-auth-edge", str(charts / "kaname-auth-edge"), "-n", "prt-kaname",
-            "--set", "enabled=true,port=443", "--set-string", "hostname=kaname.fixture.test",
-            "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
-        ], text=True, capture_output=True, timeout=15)
-        self.assertEqual(kaname.returncode, 0, kaname.stderr)
-        resources = list(docs.values()) + [doc for doc in yaml.safe_load_all(public.stdout) if doc]
-        resources += [doc for doc in yaml.safe_load_all(kaname.stdout) if doc]
-        self.assertEqual({
-            (r["metadata"]["namespace"], r["metadata"]["name"]) for r in resources if r["kind"] == "Gateway"
-        }, {("prt-envoy", "public-gw"), ("prt-iori", "internal-gw")})
-        gateway = next(r for r in resources if r["kind"] == "Gateway" and r["metadata"]["name"] == "public-gw")
-        listeners = {
-            listener["name"]: (listener["hostname"], listener["allowedRoutes"]["namespaces"]["selector"]["matchLabels"]
-                                             ["kubernetes.io/metadata.name"])
-            for listener in gateway["spec"]["listeners"]
-        }
-        routes = [r for r in resources if r["kind"] == "HTTPRoute"]
-        self.assertEqual(len(routes), 4)
-        for public_route in routes:
-            section, = public_route["spec"]["parentRefs"]
-            self.assertEqual((section["namespace"], section["name"]), ("prt-envoy", "public-gw"))
-            host, namespace = listeners[section["sectionName"]]
-            self.assertEqual(public_route["spec"]["hostnames"], [host])
-            self.assertEqual(public_route["metadata"]["namespace"], namespace)
-        pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
-        self.assertEqual([container["name"] for container in pod["initContainers"]], [
-            "openbao-agent", "wait-database-clients", "iori-migrate", "enroll-iori-api-oauth-primary", "enroll-iori-api-oauth-vault",
-            "enroll-iori-api-oauth-registration",
-        ])
-        grant = docs["Role", "iori-api-oauth-enrollment"]["rules"]
-        self.assertEqual(grant, [{"apiGroups": [""], "resources": ["secrets"], "verbs": ["get", "update"],
-                                  "resourceNames": ["fixture-primary-oauth", "fixture-vault-oauth", "fixture-registration-oauth"]}])
-        route = docs["HTTPRoute", "iori-registration-login"]["spec"]
-        self.assertEqual(route["hostnames"], ["registration.fixture.test"])
-        rule, = route["rules"]
-        self.assertEqual(rule["matches"], [{"path": {"type": "PathPrefix", "value": "/cli/v1"}}])
-        self.assertEqual(rule["backendRefs"], [{"group": "", "kind": "Service", "name": "iori-api", "port": 443}])
-        self.assertNotIn(("BackendTLSPolicy", "iori-registration-login"), docs)
-        self.assertFalse(any("registration" in name and kind in {"Deployment", "StatefulSet", "Job", "Pod"} for kind, name in docs))
-
-        invalid = deepcopy(values)
-        weak = deepcopy(config)
-        weak["cliLogin"]["registration"]["allowedAcrs"] = ["1", "2"]
-        invalid["api"]["materialFiles"]["config.json"] = json.dumps(weak)
-        self.render(invalid, release="iori", base_values=KIND, expected="cliLogin.registration requires ACR 2 or higher")
-        missing = deepcopy(values)
-        del missing["api"]["cliLogin"]["registration"]
-        no_login = deepcopy(config)
-        del no_login["cliLogin"]["registration"]
-        missing["api"]["materialFiles"]["config.json"] = json.dumps(no_login)
-        self.render(missing, release="iori", base_values=KIND,
-                    expected="runtime.workloadEnrollment requires the Helm-enrolled CLI registration profile")
-        own_tls = deepcopy(values)
-        own_tls["portalEdge"]["tlsSecret"] = "fixture-local-cert"
-        self.render(own_tls, release="iori", base_values=KIND, expected="shared public-gw")
-        peer = deepcopy(values)
-        peer["api"]["peers"]["public"][0]["podLabels"]["gateway.envoyproxy.io/owning-gateway-name"] = "unexpected"
-        self.render(peer, release="iori", base_values=KIND, expected="only the proxy of prt-envoy/public-gw")
-
         native = deepcopy(values)
-        self.enable_fence_profile(native)
-        self.enable_native_acl_profile(native)
+        config = json.loads(native["api"]["materialFiles"]["config.json"])
         native["proxy"]["fence"]["clusterId"] = config["runtime"]["workloadEnrollment"]["clusterId"]
         config["vaultProjectionAuthority"] = {"nativeWorkloads": {
-            "callerUri": "spiffe://fixture.test/acl-runtime", "controllerSubjectId": "sva00000000000000001",
+            "callerUri": "spiffe://fixture.test/acl-runtime", "proofCallerUri": "spiffe://fixture.test/acl-proof",
+            "controllerSubjectId": "sva00000000000000001",
             "componentId": "app", "profileId": "fixture-workload", "profileDigest": "sha256:" + "a" * 64,
             "fence": {"peerUri": "spiffe://fixture.test/proxy-fence", "tls": {
-                "certificateFile": "/var/run/iori/api/fence-client.crt", "keyFile": "/var/run/iori/api/fence-client.key",
-                "caFile": "/var/run/iori/api/fence-ca.crt",
+                "certificateFile": "/var/run/iori/api/api-to-fence.crt", "keyFile": "/var/run/iori/api/api-to-fence.key",
+                "caFile": "/var/run/iori/api/backend-servers-ca.crt",
             }},
         }}
         native["api"]["materialFiles"]["config.json"] = json.dumps(config)
-        native_docs = self.render(native, release="iori", base_values=KIND)
-        rendered = json.loads(b64decode(native_docs["Secret", "iori-api-material"]["data"]["config.json"]))
+        native_docs = self.render(native, release="iori")
+        rendered = json.loads(native_docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         native_config = rendered["vaultProjectionAuthority"]["nativeWorkloads"]
         self.assertEqual(native_config["targetId"], native["proxy"]["fence"]["targetId"])
         self.assertEqual(native_config["controllerHomeAccountId"], native["proxy"]["fence"]["systemAccountId"])
         self.assertEqual(native_config["fence"]["origin"], "https://iori-workload-fence-readback.prt-iori.svc.cluster.local")
         self.assertIn(("Service", "iori-workload-fence-readback"), native_docs)
         self.assertNotIn(("Deployment", "iori-workload-fence-readback"), native_docs)
-        material, = [doc for (kind, name), doc in native_docs.items()
-                     if kind == "Secret" and name.startswith("iori-vault-projection-reconcile-material-")]
-        profile = json.loads(b64decode(material["data"]["config.json"]))["nativeWorkloads"]
-        self.assertEqual(profile["targetId"], native_config["targetId"])
-        self.assertEqual(profile["clusterId"], config["runtime"]["workloadEnrollment"]["clusterId"])
-        self.assertEqual(profile["fence"]["origin"], native_config["fence"]["origin"])
         self.assertIn(("Deployment", "iori-acl-controller"), native_docs)
-        self.assertFalse(any(kind in {"Job", "CronJob", "Pod"} for kind, _ in native_docs))
-        projection_path = "/api/v1/namespaces/prt-openbao/configmaps/"
-        jwt_inputs = self.server.documents[projection_path + "openbao-iori-jwt-bootstrap"]["data"]
-        installed = self.server.documents[projection_path + "openbao-iori-d5-bootstrap"]["data"]
-        original = installed["projection-cert-auth.json"]
-        expected = json.loads(original)
-        installation = expected["installationId"]
-        human = {"installationId": installation, "clientId": "vault-fixture-client"}
-        jwt_inputs["jwt-human-token-policies.json"] = json.dumps(human)
-        expected["humanIdentityLookup"] = True
-        installed["projection-cert-auth.json"] = json.dumps(expected)
-        config["vaultProjectionAuthority"]["nativeWorkloads"]["proofCallerUri"] = "spiffe://fixture.test/acl-proof"
-        native["api"]["materialFiles"]["config.json"] = json.dumps(config)
-        human_docs = self.render(native, release="iori", base_values=KIND)
-        projected = json.loads(b64decode(human_docs["Secret", "iori-api-material"]["data"]["config.json"]))
+        self.assertEqual({name for kind, name in native_docs if kind in {"Job", "CronJob", "Pod"}},
+                         {"openbao-authorization-controller", *(f"iori-api-oauth-{purpose}" for purpose in
+                                                               ("primary", "registration", "vault"))})
+        human_docs = native_docs
+        projected = json.loads(human_docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertEqual(projected["vaultProjectionAuthority"]["humanProjection"], {
             "callerUri": "spiffe://fixture.test/acl-runtime", "proofCallerUri": "spiffe://fixture.test/acl-proof",
         })
-        trust = human_docs["ConfigMap", "iori-vault-projection-readback-trust"]["data"]
-        self.assertEqual(json.loads(trust["jwt-human-token-policies.json"]), human)
-        material, = [doc for (kind, name), doc in human_docs.items()
-                     if kind == "Secret" and name.startswith("iori-vault-projection-reconcile-material-")]
-        writer = json.loads(b64decode(material["data"]["config.json"]))
-        self.assertEqual(writer["vault"]["openBao"]["humanTokenPolicies"], human)
+        pod = human_docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]
+        sources = next(volume["projected"]["sources"] for volume in pod["volumes"] if volume["name"] == "material")
+        writer = json.loads(human_docs["ConfigMap", sources[0]["configMap"]["name"]]["data"]["config.json"])
+        profile = writer["nativeWorkloads"]
+        self.assertEqual(profile["targetId"], native_config["targetId"])
+        self.assertEqual(profile["clusterId"], config["runtime"]["workloadEnrollment"]["clusterId"])
+        self.assertEqual(profile["fence"]["origin"], native_config["fence"]["origin"])
+        self.assertEqual(writer["vault"]["openBao"]["humanTokenPolicies"], {"installationId": "iori-mvp", "clientId": ""})
         self.assertEqual(writer["humanPrimaryClientIdFile"], "/run/iori/vault-projection-reconcile/human-primary-client-id")
-        volumes = human_docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]["volumes"]
-        projected_secrets = next(volume["projected"]["sources"] for volume in volumes if volume["name"] == "material")
-        self.assertIn({"secret": {"name": "fixture-primary-oauth",
-                                  "items": [{"key": "client-id", "path": "human-primary-client-id"}]}}, projected_secrets)
-        deferred = {"installationId": installation, "deferred": True}
-        jwt_inputs["jwt-human-token-policies.json"] = json.dumps(deferred)
-        self.render(native, release="iori", base_values=KIND, expected="matching OpenBao human JWT and certificate activation modes")
-        expected["humanRoleActivation"] = True
-        installed["projection-cert-auth.json"] = json.dumps(expected)
-        deferred_docs = self.render(native, release="iori", base_values=KIND)
-        pod = deferred_docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]
-        identity_mount = {"name": "verifier-vault-oauth", "mountPath": "/etc/iori-vault-oauth", "readOnly": True}
-        self.assertIn(identity_mount, pod["initContainers"][0]["volumeMounts"])
-        self.assertFalse(any(identity_mount in container["volumeMounts"] for container in pod["containers"]))
-        identity_volume = next(volume["secret"] for volume in pod["volumes"] if volume["name"] == "verifier-vault-oauth")
-        self.assertEqual(identity_volume, {"secretName": "fixture-vault-oauth", "defaultMode": 0o440,
-                                          "items": [{"key": "client-id", "path": "client-id"}]})
-        material, = [doc for (kind, name), doc in deferred_docs.items()
-                     if kind == "Secret" and name.startswith("iori-vault-projection-reconcile-material-")]
-        writer = json.loads(b64decode(material["data"]["config.json"]))
-        self.assertEqual(writer["vault"]["openBao"]["humanTokenPolicies"], {"installationId": installation, "clientId": ""})
-        del jwt_inputs["jwt-human-token-policies.json"]
-        installed["projection-cert-auth.json"] = original
+        self.assertIn({"configMap": {"name": "iori-api-oauth-primary-receipt",
+                                  "items": [{"key": "client-id", "path": "human-primary-client-id"}]}}, sources)
+        self.assertEqual(human_docs["Role", "openbao-authorization-controller"]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"],
+             "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
+            {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"],
+             "resourceNames": [PROJECTION_RECEIPT]},
+        ])
         drifted = deepcopy(native)
         drifted["proxy"]["fence"]["clusterId"] = "another-cluster"
-        self.render(drifted, release="iori", base_values=KIND, expected="the same proxy.fence cluster")
+        self.render(drifted, release="iori", expected="the same proxy.fence cluster")
         api_only = deepcopy(native)
-        api_only["vaultProjection"]["reconcile"] = deepcopy(values["vaultProjection"]["reconcile"])
-        self.render(api_only, release="iori", base_values=KIND, expected="requires the native ACL controller")
+        reconcile = api_only["vaultProjection"]["reconcile"]
+        writer = json.loads(reconcile["configurationJSON"])
+        del writer["nativeWorkloads"]
+        reconcile["configurationJSON"] = json.dumps(writer)
+        self.render(api_only, release="iori", expected="requires the native ACL controller")
 
-    def test_separate_vault_projection_retains_its_service_and_required_readback(self):
+    def test_vault_projection_requires_the_pki_installation(self):
         values = self.install_vault_fixture()
-        values["proxy"]["enabled"] = False
-        chart = Path(self.work.name) / "vault-projection"
-        chart.mkdir()
-        (chart / "templates").mkdir()
-        (chart / "Chart.yaml").write_text("apiVersion: v2\nname: vault-projection\nversion: 0.1.0\n")
-        (chart / "values.yaml").write_bytes((CHART / "values.yaml").read_bytes())
-        for name in ("vault-projection.yaml", "_vault-projection.tpl", "_vault-projection-readback.tpl",
-                     "vault-route.yaml", "_vault-route.tpl", "_private-adapter.tpl", "_portal-api.tpl",
-                     "wal/_database-clients.tpl", "wal/_genesis.tpl", "_api-postgres.tpl", "_bao-proxy.tpl",
-                     "postgresql.yaml", "wal-owner.yaml"):
-            (chart / "templates" / Path(name).name).write_bytes((CHART / "templates" / name).read_bytes())
-        self.render(values, release="iori-api", chart=chart,
-                    expected="vaultRoute requires the main prt-iori/iori Kind release with the iori-proxy OpenBao reader")
-        values["vaultRoute"]["enabled"] = False
-        docs = self.render(values, release="iori-api", chart=chart)
-        proof = "iori-vault-projection-proof"
-        self.assertIn(("Deployment", "iori-vault-projection-reconcile"), docs)
-        self.assertNotIn(("Deployment", "iori-acl-controller"), docs)
-        pod = docs["Deployment", proof]["spec"]["template"]["spec"]
-        self.assertEqual(pod["serviceAccountName"], proof)
-        volume = next(volume for volume in pod["volumes"] if volume["name"] == "openbao-readback")
-        self.assertFalse(volume["configMap"]["optional"])
-        self.assertEqual(docs["Service", proof]["spec"]["ports"], [
-            {"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"},
-        ])
-        self.assertNotIn(("Deployment", "iori-vault-route"), docs)
+        values["api"]["baoCertificates"]["enabled"] = False
+        self.render(values, release="iori", expected="vaultProjection requires OpenBao PKI, the platform controller and cert-manager")
 
     def test_vault_proxy_preserves_projection_and_route_gates(self):
         values = self.install_vault_fixture()
         duplicate = deepcopy(values)
-        duplicate["vaultProjection"]["proof"]["materialFiles"]["tls.key"] = values["registryOwner"]["materialFiles"]["tls.key"]
-        self.render(duplicate, release="iori", expected="proof listener requires its own TLS certificate and private key")
+        duplicate["vaultProjection"]["proof"]["materialFiles"] = {"tls.key": "fixture-private-key"}
+        self.render(duplicate, release="iori", expected="vaultProjection.proof requires projected certificates")
         duplicate = deepcopy(values)
-        duplicate["vaultRoute"]["materialFiles"]["tls.key"] = values["registryOwner"]["materialFiles"]["tls.key"]
-        self.render(duplicate, release="iori", expected="Vault route listener requires its own TLS certificate and private key")
+        duplicate["vaultRoute"]["materialFiles"] = {"tls.key": "fixture-private-key"}
+        self.render(duplicate, release="iori", expected="OpenBao vaultRoute requires the installed signing keys, public OAuth receipts and no inline materials")
         packaged = deepcopy(values)
         packaged["components"] = [{"apiVersion": "batch/v1", "kind": "Job",
                                    "metadata": {"name": "iori-vault-route", "namespace": NAMESPACE}}]
@@ -2136,10 +1704,6 @@ class ProxyRenderTests(unittest.TestCase):
         config["projection"]["owner"]["origin"] = "https://iori-proxy.prt-iori.svc.cluster.local:12443"
         invalid["vaultRoute"]["configurationJSON"] = json.dumps(config)
         self.render(invalid, release="iori", expected="must pin the installed OpenBao, internal Kaname, projection owner and Kind WAL endpoints")
-        published = "/api/v1/namespaces/prt-iori/configmaps/openbao-iori-projection-cert-profile"
-        self.server.documents[published] = {"apiVersion": "v1", "kind": "ConfigMap",
-                                            "metadata": {"name": "openbao-iori-projection-cert-profile", "namespace": NAMESPACE}}
-        self.render(values, release="iori", expected="readback destination already exists")
 
     def test_vault_projection_requires_consistent_installed_jwt_profile(self):
         values = self.install_vault_fixture()
@@ -2153,7 +1717,7 @@ class ProxyRenderTests(unittest.TestCase):
                 else:
                     config[field] = value
                 source["jwt-config.json"] = json.dumps(config)
-                self.render(values, release="iori", expected="from the installed OpenBao JWT profile")
+                self.render(values, release="iori", expected="OpenBao requires the installed Kaname issuer, exact service audience and deferred user binding")
         source["jwt-config.json"] = original
 
         reconcile = values["vaultProjection"]["reconcile"]
@@ -2162,62 +1726,41 @@ class ProxyRenderTests(unittest.TestCase):
         reconcile["configurationJSON"] = json.dumps(config)
         self.render(values, release="iori", expected="reconcile openBao.tokenTtlSeconds differs from the installed OpenBao JWT profile")
 
-    def test_vault_projection_uses_only_the_current_cert_manager_serving_identity(self):
+    def test_vault_projection_uses_only_public_openbao_trust(self):
         values = self.install_vault_fixture()
-        certificate_path = "/apis/cert-manager.io/v1/namespaces/prt-openbao/certificates/iori-kind-openbao"
-        secret_path = "/api/v1/namespaces/prt-openbao/secrets/openbao-tls"
-        certificate = deepcopy(self.server.documents[certificate_path])
-        secret = deepcopy(self.server.documents[secret_path])
-        rendered = self.render(values, release="iori")
-        rendered_text = json.dumps(list(rendered.values()))
-        self.assertNotIn("fixture-serving-key-must-not-project", rendered_text)
-        self.assertNotIn(secret["data"]["tls.key"], rendered_text)
-
-        for fault, message in (
-            ("stale", "Ready current OpenBao serving Certificate"),
-            ("expired", "valid lifetime"),
-            ("other-secret", "exact OpenBao serving Certificate and Issuer"),
-            ("other-issuer", "matching OpenBao serving Secret"),
-            ("other-ca", "exact installed OpenBao certificate and subject profile"),
-        ):
+        self.server.requests.clear()
+        docs = self.render(values, release="iori")
+        self.assertFalse([request for request in self.server.requests if "/secrets/" in request])
+        self.assertFalse([name for kind, name in docs if kind == "Secret"])
+        identity = self.server.documents[OPENBAO_CA_PATH]
+        for fault in ("mutable", "wrong-owner", "missing-ca"):
             with self.subTest(fault=fault):
-                bad_certificate, bad_secret = deepcopy(certificate), deepcopy(secret)
-                if fault == "stale":
-                    bad_certificate["status"]["conditions"][0]["observedGeneration"] = 1
-                elif fault == "expired":
-                    bad_certificate["status"]["notAfter"] = "2000-01-01T00:00:00Z"
-                elif fault == "other-secret":
-                    bad_certificate["spec"]["secretName"] = "other"
-                elif fault == "other-issuer":
-                    bad_secret["metadata"]["annotations"]["cert-manager.io/issuer-name"] = "other"
+                bad = deepcopy(identity)
+                if fault == "mutable":
+                    bad["immutable"] = False
+                elif fault == "wrong-owner":
+                    bad["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other"
                 else:
-                    bad_secret["data"]["ca.crt"] = b64encode(b"different CA").decode()
-                self.server.documents[certificate_path] = bad_certificate
-                self.server.documents[secret_path] = bad_secret
-                self.render(values, release="iori", expected=message)
-        self.server.documents[certificate_path] = certificate
-        self.server.documents[secret_path] = secret
+                    del bad["data"]["ca.crt"]
+                self.server.documents[OPENBAO_CA_PATH] = bad
+                self.render(values, release="iori", expected="openbao-ca")
+        self.server.documents[OPENBAO_CA_PATH] = identity
 
     def test_vault_projection_uses_only_the_installed_human_policy_profile(self):
         values = self.install_vault_fixture()
-        path = "/api/v1/namespaces/prt-openbao/configmaps/"
-        inputs = self.server.documents[path + "openbao-iori-jwt-bootstrap"]["data"]
-        projection = self.server.documents[path + "openbao-iori-d5-bootstrap"]["data"]
-        original = projection["projection-cert-auth.json"]
-        expected = json.loads(original)
-        installation = expected["installationId"]
-        expected["humanIdentityLookup"] = True
-        projection["projection-cert-auth.json"] = json.dumps(expected)
-        human = {"installationId": installation, "clientId": "vault-fixture-client"}
-        inputs["jwt-human-token-policies.json"] = json.dumps(human)
-        self.render(values, release="iori", expected="human Vault projection requires the enrolled primary OAuth client")
-        inputs["jwt-human-token-policies.json"] = json.dumps(dict(human, installationId="neighbor"))
-        self.render(values, release="iori", expected="humanTokenPolicies requires the exact installation")
-        del inputs["jwt-human-token-policies.json"]
-        projection["projection-cert-auth.json"] = original
-        role = dict(json.loads(inputs["jwt-role.json"]), token_policies_template_claims=True)
-        inputs["jwt-role.json"] = json.dumps(role)
-        self.render(values, release="iori", expected="requires explicit authority for a nonempty OpenBao human JWT role")
+        inputs = self.server.documents[JWT_BOOTSTRAP_PATH]["data"]
+        original = deepcopy(inputs)
+        for key, altered in (
+            ("jwt-human-token-policies.json", {"installationId": "iori-mvp", "clientId": "fixture-prebound"}),
+            ("jwt-human-token-policies.json", {"installationId": "neighbor", "deferred": True}),
+            ("jwt-role.json", dict(json.loads(original["jwt-role.json"]), token_policies_template_claims=True)),
+        ):
+            with self.subTest(key=key, altered=altered):
+                inputs[key] = json.dumps(altered)
+                self.render(values, release="iori", expected="exact service audience and deferred user binding")
+                inputs[key] = original[key]
+        inputs["jwt-human-token-policies.json"] = json.dumps(json.loads(original["jwt-human-token-policies.json"]), indent=2)
+        self.render(values, release="iori", expected="the observed human JWT configuration differs from its published digests")
 
     def test_database_ingress_requires_published_wal_and_ready_proxy(self):
         values, _, admission, intake = self.install_wal_fixture()

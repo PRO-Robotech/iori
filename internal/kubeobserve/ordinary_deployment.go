@@ -14,6 +14,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/podshape"
+	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
@@ -25,6 +26,14 @@ type OrdinaryDeploymentProof struct {
 	VerifyPod           func(json.RawMessage) error
 	VerifyImageConfig   func(reference, digest string) bool
 	AllowUnprobedWorker bool
+	// ReportStep receives fixed diagnostic labels for the ordinary read.
+	ReportStep func(string)
+}
+
+func (proof *OrdinaryDeploymentProof) reportStep(step string) {
+	if proof != nil && proof.ReportStep != nil {
+		proof.ReportStep(step)
+	}
 }
 
 // Matches checks the entire installed binding before requesting an observation.
@@ -207,6 +216,28 @@ func matchesRuntimeImage(status ContainerStatus, reference string, proof *Ordina
 	}
 	return status.Image == reference || (proof != nil && proof.VerifyImageConfig != nil &&
 		status.Image != "" && proof.VerifyImageConfig(reference, status.Image))
+}
+
+// containerd can report the first local repo digest for identical content
+// pulled from two different application repositories. Only the main container
+// of a verified, sealed ordinary Pod may use this evidence. The Pod spec and
+// approval still name the exact requested repository. No lookup, permission or
+// subsequent action can be derived from the name returned in status.
+func matchesApplicationRuntimeImage(status ContainerStatus, reference string, proof *OrdinaryDeploymentProof) bool {
+	if strings.TrimPrefix(status.ImageID, "docker-pullable://") == reference {
+		return matchesRuntimeImage(status, reference, proof)
+	}
+	if proof == nil || proof.VerifyImageConfig == nil || !strings.HasPrefix(status.ContainerID, "containerd://") ||
+		!strings.HasPrefix(status.Image, "sha256:") {
+		return false
+	}
+	want, err := spec.ParseImage(reference)
+	if err != nil || !registry.IsCanonicalApplicationRepository(want.Repository) {
+		return false
+	}
+	seen, err := spec.ParseImage(status.ImageID)
+	return err == nil && seen.Registry == want.Registry && seen.Digest == want.Digest &&
+		registry.IsCanonicalApplicationRepository(seen.Repository) && proof.VerifyImageConfig(reference, status.Image)
 }
 
 func ordinaryPodReady(raw json.RawMessage, pod Pod, app ContainerStatus, proof *OrdinaryDeploymentProof) bool {

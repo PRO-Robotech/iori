@@ -73,6 +73,7 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 	selection effectreadback.WorkloadProfileQuery,
 ) (ordinaryInstallationBinding, error) {
 	var empty ordinaryInstallationBinding
+	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_selection")
 	if o == nil || fence == nil || selection.InstallationID != o.installation ||
 		selection.Target != (store.FenceTarget{Kind: "workloads", TargetID: o.config.TargetID}) ||
 		selection.ProfileID != "" && selection.ProfileID != o.profile.ID ||
@@ -85,17 +86,21 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 	}
 	key.Address = selection.Scope.Address
 	address := key.Address
+	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_open_fence")
 	observed, err := fence.Observe(ctx, address, ordinaryObservationPair(selection.Scope))
 	identity := observed.WorkloadIdentity
 	if err != nil || observed.State != workloadfence.Open || identity.ClusterID != o.cluster {
+		workloadobservation.MarkOrdinaryProofFailure(ctx, err)
 		return empty, workloadobservation.ErrLaunchUnavailable
 	}
 	object := workloadfence.Object{ClusterID: identity.ClusterID, Namespace: address.AccountID,
 		NamespaceUID: identity.NamespaceUID, Name: address.EnvironmentID, UID: identity.DeploymentUID}
+	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_deployment")
 	kubernetes, err := o.materialReader.BindOrdinaryDeployment(key, object, kubeobserve.UID(identity.ServiceAccountUID))
 	if err != nil {
 		return empty, err
 	}
+	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_candidates")
 	candidates, err := kubernetes.ListCandidatePods(ctx)
 	if err != nil {
 		return empty, err
@@ -107,6 +112,7 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 			continue
 		}
 		hasReady = true
+		workloadobservation.MarkOrdinaryProofStep(ctx, "binding_admission_witness")
 		launch, err := o.resolve(ctx, string(pod.UID))
 		if err != nil {
 			return empty, err
@@ -120,6 +126,7 @@ func (o *nativeWorkloadObservation) bindOrdinaryObservation(ctx context.Context,
 	if !hasReady {
 		return empty, rolloutbridge.ErrOrdinaryNoReadyInstance
 	}
+	workloadobservation.MarkOrdinaryProofStep(ctx, "binding_witness_scope")
 	return empty, workloadobservation.ErrLaunchUnavailable
 }
 

@@ -1,5 +1,8 @@
 {{- $seen := dict }}
 {{- range .Values.components }}
+  {{- if or (eq .kind "Secret") (hasSuffix "List" .kind) }}
+    {{- fail "components cannot deliver Secrets or resource lists; use OpenBao or a Certificate" }}
+  {{- end }}
   {{- $namespace := .metadata.namespace | default "" }}
   {{- $rbac := and (eq .apiVersion "rbac.authorization.k8s.io/v1") (has .kind (list "Role" "RoleBinding" "ClusterRole" "ClusterRoleBinding")) }}
   {{- if and (ne $namespace $.Release.Namespace) (not $rbac) }}

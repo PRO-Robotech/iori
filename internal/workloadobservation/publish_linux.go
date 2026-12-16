@@ -82,6 +82,7 @@ func (s *SnapshotSampler) finishAndRecord(ctx context.Context, window SnapshotWi
 		}
 		return SnapshotReceipt{}, fmt.Errorf("finish native workload snapshot: %w", err)
 	}
+	MarkOrdinaryProofStep(ctx, "snapshot_record")
 	if err := record(ctx, snapshot); err != nil {
 		return SnapshotReceipt{}, fmt.Errorf("publish native workload snapshot %s: %w", snapshot.SnapshotID, err)
 	}

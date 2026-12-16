@@ -37,3 +37,18 @@ func WorkloadApplicationRepository(accountID, applicationID string) (string, boo
 func IsApplicationRepository(repository string) bool {
 	return strings.HasPrefix(repository, applicationRepositoryPrefix)
 }
+
+// IsCanonicalApplicationRepository accepts only complete native repository
+// names. It does not grant access or determine which application owns a Pod.
+func IsCanonicalApplicationRepository(repository string) bool {
+	suffix, ok := strings.CutPrefix(repository, applicationRepositoryPrefix)
+	if !ok {
+		return false
+	}
+	account, app, ok := strings.Cut(suffix, "--")
+	if !ok {
+		return false
+	}
+	want, valid := WorkloadApplicationRepository(account, app)
+	return valid && want == repository
+}

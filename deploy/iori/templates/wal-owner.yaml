@@ -53,6 +53,8 @@
     "projectionReconciler" "iori-vault-projection-reconcile"
     "workloadFenceReadback" "iori-workload-fence-readback" -}}
 {{- $additional := dict -}}
+{{- $d5Roles := include "iori.d5WALRoles" . | fromJson -}}
+{{- $d5Pins := dict -}}
 {{- if hasKey $owner "allowedCallers" -}}
   {{- if not (kindIs "map" $owner.allowedCallers) -}}
     {{- fail "walOwner.allowedCallers must map exact caller roles to identities" -}}
@@ -72,6 +74,16 @@
     {{- end -}}
     {{- if or (hasKey $seenURIs $identity.uri) (hasKey $seenPins $identity.spkiSha256) -}}
       {{- fail "walOwner.allowedCallers requires unique URI and SPKI pins" -}}
+    {{- end -}}
+    {{- if hasKey $d5Roles $role -}}
+      {{- if not $d5Pins -}}
+        {{- $d5Pins = include "iori.d5CertificatePins" $ | fromJson -}}
+      {{- end -}}
+      {{- $pin := get $d5Pins (printf "%s.spki.sha256" (get $d5Roles $role)) -}}
+      {{- $uri := printf "spiffe://iori-kind.local/ns/%s/sa/%s" $namespace (get $callerRoles $role) -}}
+      {{- if not (and (eq $identity.uri $uri) (eq $identity.spkiSha256 $pin)) -}}
+        {{- fail (printf "WAL pin or SPIFFE URI differs from the installed D5 client for %s" $role) -}}
+      {{- end -}}
     {{- end -}}
     {{- $_ := set $seenURIs $identity.uri true -}}
     {{- $_ := set $seenPins $identity.spkiSha256 true -}}
@@ -104,9 +116,11 @@
   {{- $leaf := dict "assignmentController" "controller-wal" "projectionProof" "proof-to-wal" "projectionReconciler" "reconcile-to-wal"
                    "vaultRoute" "route-to-wal" "vaultWorkloadGuard" "guard-to-wal" "workloadFenceReadback" "fence-to-wal" -}}
   {{- range $role, $identity := $additional -}}
-    {{- $pin := get $pins (printf "%s.spki.sha256" (get $leaf $role)) -}}
-    {{- if or (not $pin) (ne $pin $identity.spkiSha256) -}}
-      {{- fail (printf "WAL pin differs from the installed client for %s" $role) -}}
+    {{- if not (hasKey $d5Roles $role) -}}
+      {{- $pin := get $pins (printf "%s.spki.sha256" (get $leaf $role)) -}}
+      {{- if or (not $pin) (ne $pin $identity.spkiSha256) -}}
+        {{- fail (printf "WAL pin differs from the installed client for %s" $role) -}}
+      {{- end -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}

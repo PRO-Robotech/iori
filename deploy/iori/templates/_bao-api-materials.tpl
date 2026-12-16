@@ -36,8 +36,26 @@
 {{- $files | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.apiD5Owner" -}}
+{{- $config := get .Values.api.materialFiles "config.json" | mustFromJson -}}
+{{- $owner := dig "platform" "references" "databases" "owner" (dict) $config | default dict -}}
+{{- if eq (trimSuffix ":443" ($owner.origin | default "")) "https://iori-database-reference-owner.prt-iori.svc.cluster.local" -}}
+  {{- $tls := dict "certificateFile" "/var/run/iori/api/d5-reference-api-client.crt"
+                  "keyFile" "/var/run/iori/api/d5-reference-api-client.key"
+                  "caFile" "/var/run/iori/api/backend-servers-ca.crt" -}}
+  {{- if not (and (eq $owner.peerUri "spiffe://iori-kind.local/owners/iori-database-reference-owner")
+                  (deepEqual $owner.tls $tls)) -}}
+    {{- fail "the API D5 owner requires the exact SPIFFE URI and its dedicated OpenBao-issued client and server trust" -}}
+  {{- end -}}
+  {{- "enabled" -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.apiBaoLeaves" -}}
 {{- $leaves := dict "workload-readback-client" "api-workload-readback-client" -}}
+{{- if include "iori.apiD5Owner" . -}}
+  {{- $_ := set $leaves "d5-reference-api-client" "d5-reference-api-client" -}}
+{{- end -}}
 {{- if (.Values.kindApplication | default dict).enabled -}}
   {{- $_ := set $leaves "api-to-publisher" "application-publisher-client" -}}
 {{- end -}}
@@ -80,17 +98,53 @@
 
 {{- define "iori.validateApiBaoInputs" -}}
 {{- $api := .Values.api -}}
-{{- if not (and (eq .Release.Namespace "prt-iori") (eq .Release.Name "iori") $api.generateRuntimeKeys
-                (empty $api.materialBinaryFiles) (empty $api.controllerEnrollmentSecrets)
-                (get $api.materialFiles "config.json") (include "iori.apiPostgresCertificateAuthentication" .)) -}}
+{{- if not (and (eq .Release.Namespace "prt-iori") (eq .Release.Name "iori")
+                (kindIs "bool" $api.generateRuntimeKeys) $api.generateRuntimeKeys
+                (kindIs "bool" $api.database.kindGenesis) $api.database.kindGenesis) -}}
   {{- fail "the OpenBao API requires the iori release, mTLS PostgreSQL, public JSON configuration and Agent keys" -}}
 {{- end -}}
+{{- if not .Release.IsInstall -}}
+  {{- fail "api.generateRuntimeKeys requires a fresh install with Helm-owned API config.json" -}}
+{{- end -}}
+{{- if not (and (kindIs "map" $api.materialFiles) (get $api.materialFiles "config.json")) -}}
+  {{- fail "api.materialFiles requires public config.json" -}}
+{{- end -}}
+{{- $_ := include "iori.apiPostgresCertificateAuthentication" . -}}
 {{- $_ := include "iori.apiBaoTrust" . -}}
+{{- end -}}
+
+{{- define "iori.validateApiLegacyMaterialOptions" -}}
+{{- $api := .Values.api -}}
+{{- if or (and $api.materialSecret (ne (toString $api.materialSecret) "iori-api-material"))
+          (and $api.migrationSecret (ne (toString $api.migrationSecret) "iori-migrate-material"))
+          $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret -}}
+  {{- fail "the OpenBao API does not accept legacy API or PostgreSQL Secret settings" -}}
+{{- end -}}
+{{- if not (and (or (not (hasKey $api "materialBinaryFiles"))
+                    (and (kindIs "map" $api.materialBinaryFiles) (empty $api.materialBinaryFiles)))
+                (or (not (hasKey $api "controllerEnrollmentSecrets"))
+                    (and (kindIs "slice" $api.controllerEnrollmentSecrets) (empty $api.controllerEnrollmentSecrets)))) -}}
+  {{- fail "the OpenBao API does not accept api.materialBinaryFiles or api.controllerEnrollmentSecrets" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.validateApiPublicFiles" -}}
+{{- $api := .Values.api -}}
+{{- if not (kindIs "map" $api.materialFiles) -}}
+  {{- fail "api.materialFiles must map filenames to public JSON" -}}
+{{- end -}}
 {{- range $name, $text := $api.materialFiles -}}
   {{- if not (and (has $name (list "config.json" "controller-profiles.json")) (kindIs "string" $text)) -}}
     {{- fail "the OpenBao API accepts only config.json and controller-profiles.json" -}}
   {{- end -}}
-  {{- $json := mustFromJson $text | mustToJson -}}
+  {{- if ne $text (get (fromJson (toJson (dict "text" $text))) "text") -}}
+    {{- fail (printf "api.materialFiles entry %q must be valid UTF-8 text" $name) -}}
+  {{- end -}}
+  {{- $decoded := mustFromJson $text -}}
+  {{- if and (eq $name "config.json") (not (kindIs "map" $decoded)) -}}
+    {{- fail "API config.json must contain a public JSON object" -}}
+  {{- end -}}
+  {{- $json := mustToJson $decoded -}}
   {{- if regexMatch `(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"(password|secret|client[_-]?secret|private[_-]?key|seed|token|bearer|access[_-]?token|refresh[_-]?token|dsn)"\s*:|://[^/\s"]+:[^/\s"]+@)` $json -}}
     {{- fail "inline credentials are forbidden in public API configuration" -}}
   {{- end -}}

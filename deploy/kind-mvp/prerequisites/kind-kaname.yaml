@@ -24,6 +24,7 @@ kaname:
       - prt-iori/kacho-iori-api-vault-edge=edge@internal
       - prt-iori/kacho-iori-api-projection-edge=edge@internal
       - prt-iori/kacho-iori-vault-route-edge=edge@internal
+      - prt-iori/kacho-iori-database-reference=edge@internal
       - prt-iori/kacho-iori-workload-guard-edge=edge@internal
       - prt-iori/kacho-iori-workload-delivery-edge=edge@internal
     clientToken:

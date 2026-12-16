@@ -1,4 +1,7 @@
 {{- $profile := .Values.assignmentController -}}
+{{- if or $profile.enrollmentSecret $profile.enrollmentRelease -}}
+  {{- fail "assignmentController rejects enrollmentSecret and enrollmentRelease. Use native Kubernetes federation" -}}
+{{- end -}}
 {{- if $profile.enabled -}}
 {{- $name := "iori-controller" -}}
 {{- $mount := "/var/run/iori/controller" -}}
@@ -6,8 +9,6 @@
 {{- $ops := "/var/run/iori/controller-ops" -}}
 {{- $readiness := printf "%s/targets.ready" $ops -}}
 {{- $installReadiness := printf "%s/installation.ready" $ops -}}
-{{- $certificateMount := "/var/run/iori/controller-credential" -}}
-{{- $enrollmentMount := "/var/run/iori/controller-enrollment" -}}
 {{- $kubeMount := "/var/run/iori/kubernetes" -}}
 {{- $journalMount := "/var/run/iori/workload-journal" -}}
 {{- $planJournalMount := "/var/run/iori/workload-plan-journal" -}}
@@ -20,57 +21,46 @@
 {{- end }}
 {{- $configFile := required "assignmentController.materialFiles requires config.json" (get $profile.materialFiles "config.json") -}}
 {{- $config := mustFromJson $configFile -}}
-{{- $bao := .Values.api.baoCertificates.enabled -}}
-{{- $baoMaterials := dict -}}
-{{- $availableMaterial := $profile.materialFiles -}}
-{{- if $bao -}}
-  {{- $baoMaterials = include "iori.assignmentBaoMaterials" (dict "root" . "profile" $profile "config" $config "mount" $mount) | fromJson -}}
-  {{- $availableMaterial = $baoMaterials.files -}}
-{{- end -}}
 {{- $iori := get $config "iori" | default dict -}}
-{{- $enrolled := get $iori "enrolledCredential" | default dict -}}
-{{- $isFederated := hasKey $iori "federatedCredential" -}}
+{{- if or (hasKey $iori "enrolledCredential") (hasKey $iori "bearerFile") -}}
+  {{- fail "assignmentController rejects enrolledCredential and bearerFile. Use native Kubernetes federation" -}}
+{{- end -}}
+{{- if not (kindIs "map" (get $iori "federatedCredential")) -}}
+  {{- fail "assignmentController requires a native federatedCredential" -}}
+{{- end -}}
+{{- $strictKind := (.Values.kindApplication | default dict).enabled | default false -}}
+{{- $baoMaterials := include "iori.assignmentBaoMaterials" (dict "root" . "profile" $profile "config" $config "mount" $mount "strictKind" $strictKind) | fromJson -}}
+{{- $availableMaterial := $baoMaterials.files -}}
 {{- $federation := get $iori "federatedCredential" | default dict -}}
 {{- $fedKube := get $federation "kubernetes" | default dict -}}
 {{- $fedIssuer := get (get $federation "issuance" | default dict) "origin" | default "" -}}
 {{- $kubePeer := $profile.federationAPIServer | default dict -}}
-{{- $credential := "" -}}
-{{- if $isFederated -}}
-  {{- if or (hasKey $iori "enrolledCredential") $profile.enrollmentSecret $profile.enrollmentRelease -}}
-    {{- fail "assignmentController requires exactly one native credential mode" -}}
-  {{- end -}}
-  {{- if not (and (eq .Release.Namespace "prt-iori") (kindIs "map" $federation) (kindIs "map" $fedKube)
-                  (eq $fedKube.serviceAccount $name)
-                  (eq $fedKube.caFile (printf "%s/ca.crt" $kubeMount))
-                  (eq $fedKube.tokenFile (printf "%s/token" $kubeMount))
-                  (regexMatch `^https://[^/[:space:]]+$` $fedIssuer)
-                  (regexMatch `^soc[0-9a-hjkmnp-tv-z]{17}$` (get $federation "clientId" | default ""))) -}}
-    {{- fail "assignmentController federation requires the exact controller ServiceAccount, projected Kubernetes credential and Kaname client" -}}
-  {{- end -}}
-  {{- $jwks := get $federation "jwks" -}}
-  {{- if or (hasKey $federation "tokenKeys") (not (kindIs "map" $jwks)) -}}
-    {{- fail "assignmentController federation requires the Kaname JWKS peer" -}}
-  {{- end -}}
-  {{- $jwksCA := get $jwks "caFile" -}}
-  {{- $peerMount := printf "%s/" $mount -}}
-  {{- if not (and (eq (len $jwks) 3) (regexMatch `^https://[^/[:space:]?#@]+$` (get $jwks "origin" | default ""))
-                  (ne (get $jwks "origin") $fedIssuer)
-                  (kindIs "string" $jwksCA) (hasPrefix $peerMount $jwksCA)
-                  (hasKey $availableMaterial (trimPrefix $peerMount $jwksCA))
-                  (regexMatch `^[a-f0-9]{64}$` (get $jwks "spkiSha256" | default ""))) -}}
-    {{- fail "assignmentController federation requires a distinct trusted Kaname JWKS HTTPS peer and mounted CA" -}}
-  {{- end -}}
-  {{- if not (and (kindIs "map" $kubePeer)
-                  (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}/32$|^[0-9a-fA-F:]+/128$` (get $kubePeer "cidr" | default ""))
-                  (regexMatch `^[1-9][0-9]{0,4}$` (toString (get $kubePeer "port")))
-                  (le (int (get $kubePeer "port")) 65535)) -}}
-    {{- fail "assignmentController federationAPIServer requires an exact IP CIDR and TCP port" -}}
-  {{- end -}}
-{{- else -}}
-  {{- $credential = required "assignmentController.enrollmentSecret is required" $profile.enrollmentSecret -}}
-  {{- if not (and (le (len $credential) 253) (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $credential)) -}}
-    {{- fail "assignmentController.enrollmentSecret must name the exact installed credential Secret" -}}
-  {{- end -}}
+{{- if not (and (eq .Release.Namespace "prt-iori") (kindIs "map" $federation) (kindIs "map" $fedKube)
+                (eq $fedKube.serviceAccount $name)
+                (eq $fedKube.caFile (printf "%s/ca.crt" $kubeMount))
+                (eq $fedKube.tokenFile (printf "%s/token" $kubeMount))
+                (regexMatch `^https://[^/[:space:]]+$` $fedIssuer)
+                (regexMatch `^soc[0-9a-hjkmnp-tv-z]{17}$` (get $federation "clientId" | default ""))) -}}
+  {{- fail "assignmentController federation requires the exact controller ServiceAccount, projected Kubernetes credential and Kaname client" -}}
+{{- end -}}
+{{- $jwks := get $federation "jwks" -}}
+{{- if or (hasKey $federation "tokenKeys") (not (kindIs "map" $jwks)) -}}
+  {{- fail "assignmentController federation requires the Kaname JWKS peer" -}}
+{{- end -}}
+{{- $jwksCA := get $jwks "caFile" -}}
+{{- $peerMount := printf "%s/" $mount -}}
+{{- if not (and (eq (len $jwks) 3) (regexMatch `^https://[^/[:space:]?#@]+$` (get $jwks "origin" | default ""))
+                (ne (get $jwks "origin") $fedIssuer)
+                (kindIs "string" $jwksCA) (hasPrefix $peerMount $jwksCA)
+                (hasKey $availableMaterial (trimPrefix $peerMount $jwksCA))
+                (regexMatch `^[a-f0-9]{64}$` (get $jwks "spkiSha256" | default ""))) -}}
+  {{- fail "assignmentController federation requires a distinct trusted Kaname JWKS HTTPS peer and mounted CA" -}}
+{{- end -}}
+{{- if not (and (kindIs "map" $kubePeer)
+                (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}/32$|^[0-9a-fA-F:]+/128$` (get $kubePeer "cidr" | default ""))
+                (regexMatch `^[1-9][0-9]{0,4}$` (toString (get $kubePeer "port")))
+                (le (int (get $kubePeer "port")) 65535)) -}}
+  {{- fail "assignmentController federationAPIServer requires an exact IP CIDR and TCP port" -}}
 {{- end -}}
 {{- $environments := $config.environments | default list -}}
 {{- $projects := $config.projectTemplates | default list -}}
@@ -89,10 +79,8 @@
 {{- end -}}
 {{- if not (and (eq (toString $config.version) "1") (eq $config.installationId .Values.installationId)
                  (or (not (hasKey $config "environments")) (kindIs "slice" $config.environments))
-                 (or (not (hasKey $config "projectTemplates")) (kindIs "slice" $config.projectTemplates))
-                 (not $iori.bearerFile) (or $isFederated (and (eq $enrolled.receiptFile (printf "%s/profile.json" $certificateMount))
-                 (eq $enrolled.privateKeyFile (printf "%s/private-key.pem" $certificateMount))))) }}
-  {{- fail "assignmentController requires the exact installation, target enrollment lists and the projected key profile" }}
+                 (or (not (hasKey $config "projectTemplates")) (kindIs "slice" $config.projectTemplates))) }}
+  {{- fail "assignmentController requires the exact installation and target enrollment lists" }}
 {{- end }}
 {{- if $coldStart -}}
   {{- $proofs := $config.proofs | default dict -}}
@@ -116,15 +104,12 @@
     {{- end -}}
     {{- if hasKey $account "installationWorkload" -}}
       {{- $installationKubeAudience = include "iori.controllerInstallationWorkloadAudience" (dict
-        "account" $account "federated" $isFederated "kubeMount" $kubeMount "kube" $fedKube
+        "account" $account "kubeMount" $kubeMount "kube" $fedKube
         "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $availableMaterial "root" .) -}}
       {{- $workload := get $account "installationWorkload" -}}
       {{- $ordinaryWorkloadStatus = hasKey $workload "ordinaryStatus" -}}
       {{- if hasKey $workload "nativeAdmission" -}}
-        {{- $nativeValues := $profile.nativeAdmission -}}
-        {{- if $bao -}}
-          {{- $nativeValues = omit $nativeValues "clientCASha256" -}}
-        {{- end -}}
+        {{- $nativeValues := omit $profile.nativeAdmission "clientCASha256" -}}
         {{- $nativeCreate = include "iori.controllerNativeCreate" (dict
           "config" $workload.nativeAdmission "values" $nativeValues
           "mount" $mount "materialFiles" $availableMaterial) | mustFromJson -}}
@@ -149,7 +134,6 @@
 {{- if and $localWorkloadPlan (not $workloadJournal) -}}
   {{- fail "assignmentController embeddedWorkload.localPlan requires the installed CNPG workload journal" -}}
 {{- end -}}
-{{- $materialFiles := $profile.materialFiles -}}
 {{- $journalConnections := dict -}}
 {{- if $workloadJournal -}}
   {{- if not (and $nativeCreate (eq .Values.postgresql.name "iori-postgres")) -}}
@@ -162,14 +146,11 @@
   {{- $_ := set $owner.embeddedWorkload "database" (dict
         "dsnFile" (printf "%s/dsn" $journalMount) "caFile" (printf "%s/ca.crt" $journalMount)) -}}
   {{- if $localWorkloadPlan -}}
-    {{- $planMount := ternary $planJournalMount $journalMount $bao -}}
     {{- $_ := set $owner.embeddedWorkload.localPlan "database" (dict
-          "dsnFile" (printf "%s/plan.dsn" $planMount) "caFile" (printf "%s/ca.crt" $planMount)) -}}
+          "dsnFile" (printf "%s/plan.dsn" $planJournalMount) "caFile" (printf "%s/ca.crt" $planJournalMount)) -}}
   {{- end -}}
-  {{- if $bao -}}
-    {{- $journalConnections = include "iori.assignmentBaoJournal" (dict "root" . "fenceMount" $journalMount
-          "planMount" $planJournalMount "localPlan" $localWorkloadPlan) | fromJson -}}
-  {{- end -}}
+  {{- $journalConnections = include "iori.assignmentBaoJournal" (dict "root" . "fenceMount" $journalMount
+        "planMount" $planJournalMount "localPlan" $localWorkloadPlan) | fromJson -}}
 {{- end -}}
 {{- $bindRuntimeClass := and $nativeCreate .Values.nativeWorkloadRuntimeClass -}}
 {{- if and $prepareDeliveryMaterial (not $bindRuntimeClass) -}}
@@ -179,49 +160,8 @@
   {{- $embedded := (index $config.accountTemplate.owners 0).embeddedWorkload -}}
   {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" . "config" $embedded "profile" "assignmentController embeddedWorkload") -}}
 {{- end -}}
-{{- if $bao -}}
-  {{- $materialFiles = $baoMaterials.public -}}
-  {{- $_ := set $materialFiles "config.json" ($config | toJson) -}}
-{{- else if or $workloadJournal $bindRuntimeClass -}}
-  {{- $materialFiles = deepCopy $materialFiles -}}
-  {{- $_ := set $materialFiles "config.json" ($config | toJson) -}}
-{{- end -}}
-{{- $enrollment := $profile.enrollmentRelease | default "" -}}
-{{- $installationReadiness := or $enrollment $coldStart -}}
-{{- $probeInstallation := and $installationReadiness (not $hasAccountTemplate) -}}
-{{- $tokenAudience := "" -}}
-{{- if $enrollment -}}
-  {{- if not (and (eq .Release.Namespace "prt-iori") (kindIs "string" $enrollment)
-                   (regexMatch `^[a-z0-9]([a-z0-9-]{0,51}[a-z0-9])?$` $enrollment)) }}
-    {{- fail "assignmentController.enrollmentRelease requires the prepared enrollment release in prt-iori" }}
-  {{- end }}
-  {{- $prepared := lookup "v1" "ConfigMap" .Release.Namespace $enrollment -}}
-  {{- $metadata := $prepared.metadata | default dict -}}
-  {{- $annotations := $metadata.annotations | default dict -}}
-  {{- $labels := $metadata.labels | default dict -}}
-  {{- $data := $prepared.data | default dict -}}
-  {{- if not (and $prepared $prepared.immutable (not $metadata.deletionTimestamp)
-                   (eq $metadata.name $enrollment) (eq $metadata.namespace .Release.Namespace)
-                   (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
-                   (eq (get $annotations "meta.helm.sh/release-name") $enrollment)
-                   (eq (get $annotations "meta.helm.sh/release-namespace") .Release.Namespace)
-                   (eq (get $annotations "iori.pro-robotech.io/controller-enrollment-mode") "prepare")
-                   (eq (get $data "controllerImage") $profile.image)
-                   (eq (get $data "sourceRevision") $profile.sourceRevision)) }}
-    {{- fail "assignmentController requires the immutable Helm preparation for its exact controller build" }}
-  {{- end }}
-  {{- $setup := mustFromJson (get $data "config.json") -}}
-  {{- $dest := $setup.kubernetes | default dict -}}
-  {{- if not (and (eq (toString $setup.version) "1") (eq $setup.installationId $config.installationId)
-                   (eq $setup.accountId $iori.accountId) (eq $setup.serviceAccountId $iori.controllerId)
-                   (eq $setup.audience $iori.privateAudience) (eq $setup.issuance.origin $enrolled.issuance.origin)
-                   (eq $dest.namespace .Release.Namespace) (eq $dest.secret $credential)
-                   (eq $dest.caFile (printf "%s/ca.crt" $kubeMount))
-                   (eq $dest.tokenFile (printf "%s/token" $kubeMount))) }}
-    {{- fail "prepared controller enrollment does not match the runtime scope and credential destination" }}
-  {{- end }}
-  {{- $tokenAudience = get $data "kubernetesTokenAudience" -}}
-{{- end }}
+{{- $materialFiles := set $baoMaterials.public "config.json" ($config | toJson) -}}
+{{- $installationReadiness := $coldStart -}}
 {{- if not (and (kindIs "slice" $profile.egressPeers) $profile.egressPeers) }}
   {{- fail "assignmentController requires exact egress peers" }}
 {{- end }}
@@ -243,25 +183,23 @@
       (dict "protocol" "TCP" "port" (include "iori.workloadObservationPort" . | int))
       (dict "protocol" "TCP" "port" (include "iori.workloadStatusReadbackPort" . | int)))) -}}
 {{- end -}}
-{{- if $bao -}}
-  {{- $expected := list (dict "namespace" "prt-kaname" "podLabels" (dict "app" "kaname") "port" 9096)
-                       (dict "namespace" "prt-kaname" "podLabels" (dict "app" "kaname") "port" 9097) -}}
-  {{- if not $coldStart -}}
-    {{- $expected = append $expected (dict "namespace" "prt-iori" "podLabels"
-          (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api") "port" 9443) -}}
-    {{- $expected = append $expected (dict "namespace" "prt-zot" "podLabels"
-          (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot") "port" 5000) -}}
+{{- $expected := list (dict "namespace" "prt-kaname" "podLabels" (dict "app" "kaname") "port" 9096)
+                     (dict "namespace" "prt-kaname" "podLabels" (dict "app" "kaname") "port" 9097) -}}
+{{- if not $coldStart -}}
+  {{- $expected = append $expected (dict "namespace" "prt-iori" "podLabels"
+        (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api") "port" 9443) -}}
+  {{- $expected = append $expected (dict "namespace" "prt-zot" "podLabels"
+        (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot") "port" 5000) -}}
+{{- end -}}
+{{- range $required := $expected -}}
+  {{- $found := false -}}
+  {{- range $peer := $profile.egressPeers -}}
+    {{- if and (eq $peer.namespace $required.namespace) (eq (int $peer.port) $required.port) (deepEqual $peer.podLabels $required.podLabels) -}}
+      {{- $found = true -}}
+    {{- end -}}
   {{- end -}}
-  {{- range $required := $expected -}}
-    {{- $found := false -}}
-    {{- range $peer := $profile.egressPeers -}}
-      {{- if and (eq $peer.namespace $required.namespace) (eq (int $peer.port) $required.port) (deepEqual $peer.podLabels $required.podLabels) -}}
-        {{- $found = true -}}
-      {{- end -}}
-    {{- end -}}
-    {{- if not $found -}}
-      {{- fail (printf "OpenBao assignmentController requires the installed egress peer %s TCP %d" $required.namespace $required.port) -}}
-    {{- end -}}
+  {{- if not $found -}}
+    {{- fail (printf "OpenBao assignmentController requires the installed egress peer %s TCP %d" $required.namespace $required.port) -}}
   {{- end -}}
 {{- end -}}
 {{- $walOwner := .Values.walOwner | default dict -}}
@@ -301,14 +239,8 @@
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
 {{- $containerSecurity := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 {{- $material := printf "%s-material-%s" $name ($materialFiles | toJson | sha256sum | trunc 16) -}}
-{{- if eq $material $credential }}
-  {{- fail "assignment controller configuration and credential must use separate Secrets" }}
-{{- end }}
-{{- if $isFederated }}
 {{- include "iori.controllerFederationRBAC" (dict "namespace" .Release.Namespace "name" $name "audience" $fedIssuer) }}
 ---
-{{- end }}
-{{- if $bao }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -325,22 +257,6 @@ metadata:
   namespace: {{ $.Release.Namespace | quote }}
 immutable: true
 data: {{ . | toYaml | nindent 2 }}
-{{- end }}
-{{- else }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $material }}
-  namespace: {{ .Release.Namespace | quote }}
-type: Opaque
-immutable: true
-data:
-  {{- range $key, $value := $materialFiles }}
-    {{- if not (and (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$` $key) (kindIs "string" $value) $value) }}
-      {{- fail "assignmentController materials require simple filenames and nonempty text" }}
-    {{- end }}
-  {{ $key }}: {{ $value | b64enc | quote }}
-  {{- end }}
 {{- end }}
 {{- if not $coldStart }}
 ---
@@ -378,11 +294,9 @@ spec:
   {{- end }}
   egress:
     {{- $egress | toYaml | nindent 4 }}
-    {{- if $isFederated }}
     - to:
         - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
       ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
-    {{- end }}
     {{- if $workloadJournal }}
     - to:
         - podSelector:
@@ -583,16 +497,9 @@ spec:
     metadata:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $profile.sourceRevision | quote }}
-        {{- if $enrollment }}
-        iori.pro-robotech.io/controller-enrollment: {{ $enrollment | quote }}
-        {{- end }}
     spec:
       automountServiceAccountToken: false
-      {{- if $isFederated }}
       serviceAccountName: {{ $name | quote }}
-      {{- else if $enrollment }}
-      serviceAccountName: {{ $enrollment | quote }}
-      {{- end }}
       enableServiceLinks: false
       nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
       securityContext:
@@ -605,9 +512,8 @@ spec:
       {{- with $profile.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or (not $coldStart) $enrollment }}
+      {{- if not $coldStart }}
       initContainers:
-        {{- if not $coldStart }}
         - name: prepare-state
           image: {{ $profile.image | quote }}
           args: [prepare-state, --volume, /var/lib/iori-controller-bootstrap]
@@ -617,21 +523,6 @@ spec:
             limits: {cpu: 150m, memory: 64Mi}
           volumeMounts:
             - {name: state, mountPath: /var/lib/iori-controller-bootstrap}
-        {{- end }}
-        {{- if $enrollment }}
-        - name: enroll
-          image: {{ $profile.image | quote }}
-          args: [enroll, --config, {{ printf "%s/config.json" $enrollmentMount | quote }},
-                 --projection, {{ $certificateMount | quote }}]
-          securityContext: {{ $containerSecurity | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 50m, memory: 32Mi}
-            limits: {cpu: 300m, memory: 96Mi}
-          volumeMounts:
-            - {name: enrollment, mountPath: {{ $enrollmentMount | quote }}, readOnly: true}
-            - {name: enrollment-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
-            - {name: credential, mountPath: {{ $certificateMount | quote }}, readOnly: true}
-        {{- end }}
       {{- end }}
       containers:
         - name: {{ $name }}
@@ -645,7 +536,7 @@ spec:
           {{- end }}
           readinessProbe:
             exec:
-              {{- if $probeInstallation }}
+              {{- if $installationReadiness }}
               command: ["/iori-controller", readiness, --signal, installation, --file, {{ $installReadiness | quote }}, --max-age, "2m"]
               {{- else }}
               command: ["/iori-controller", readiness, --file, {{ $readiness | quote }}, --max-age, "2m"]
@@ -655,7 +546,6 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 1
           resources: {{ $profile.resources | toYaml | nindent 12 }}
-          {{- if $isFederated }}
           env:
             - name: IORI_CONTROLLER_POD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
@@ -663,20 +553,15 @@ spec:
               valueFrom: {fieldRef: {fieldPath: metadata.name}}
             - name: IORI_CONTROLLER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
-          {{- end }}
           volumeMounts:
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
             {{- if $workloadJournal }}
             - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
-            {{- if and $bao $localWorkloadPlan }}
+            {{- if $localWorkloadPlan }}
             - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
             {{- end }}
             {{- end }}
-            {{- if $isFederated }}
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
-            {{- else }}
-            - {name: credential, mountPath: {{ $certificateMount | quote }}, readOnly: true}
-            {{- end }}
             {{- if not $coldStart }}
             - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
             {{- end }}
@@ -689,41 +574,18 @@ spec:
         - name: ops
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: material
-          {{- if $bao }}
           projected:
             defaultMode: 0440
             sources:
               - configMap:
                   name: {{ $material | quote }}
               {{- $baoMaterials.sources | toYaml | nindent 14 }}
-          {{- else }}
-          secret: {secretName: {{ $material | quote }}, defaultMode: 0440}
-          {{- end }}
         {{- if $workloadJournal }}
-        {{- if $bao }}
         {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-journal" "dsn" "dsn" "leaf" "tls-iori-postgres-workload-fence") | nindent 8 }}
         {{- if $localWorkloadPlan }}
         {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-plan-journal" "dsn" "plan.dsn" "leaf" "tls-iori-postgres-workload-plan") | nindent 8 }}
         {{- end }}
-        {{- else }}
-        - name: workload-journal
-          projected:
-            defaultMode: 0440
-            sources:
-              - secret:
-                  name: iori-workload-fence-connection
-                  items: [{key: dsn, path: dsn}]
-              {{- if $localWorkloadPlan }}
-              - secret:
-                  name: iori-workload-plan-connection
-                  items: [{key: dsn, path: plan.dsn}]
-              {{- end }}
-              - secret:
-                  name: iori-postgres-ca
-                  items: [{key: ca.crt, path: ca.crt}]
         {{- end }}
-        {{- end }}
-        {{- if $isFederated }}
         - name: controller-kubernetes
           projected:
             defaultMode: 0440
@@ -745,40 +607,8 @@ spec:
                   audience: {{ $installationKubeAudience | quote }}
               {{- end }}
               {{- end }}
-        {{- else }}
-        - name: credential
-          secret:
-            secretName: {{ $credential | quote }}
-            defaultMode: 0440
-            {{- if $enrollment }}
-            optional: true
-            {{- end }}
-            items: [{key: profile.json, path: profile.json}, {key: private-key.pem, path: private-key.pem}]
-        {{- end }}
-        {{- if $enrollment }}
-        - name: enrollment
-          projected:
-            defaultMode: 0440
-            sources:
-              - configMap:
-                  name: {{ $enrollment | quote }}
-                  items: [{key: config.json, path: config.json}]
-              - secret: {name: {{ printf "%s-material" $enrollment | quote }}, optional: true}
-        - name: enrollment-kubernetes
-          projected:
-            defaultMode: 0440
-            sources:
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-              - serviceAccountToken:
-                  path: token
-                  expirationSeconds: 600
-                  {{- with $tokenAudience }}
-                  audience: {{ . | quote }}
-                  {{- end }}
-        {{- end }}
-{{- end }}
+{{- end -}}
+
 {{- define "iori.controllerFederationRBAC" -}}
 {{- $policy := printf "%s-federation" .name -}}
 {{- $subject := printf "system:serviceaccount:%s:%s" .namespace .name -}}
@@ -855,7 +685,7 @@ spec:
 {{- define "iori.controllerInstallationWorkloadAudience" -}}
 {{- $owners := get .account "owners" -}}
 {{- $workload := get .account "installationWorkload" -}}
-{{- if not (and .federated (get .account "installationProjects") (eq (len $owners) 1) (kindIs "map" $workload)) -}}
+{{- if not (and (get .account "installationProjects") (eq (len $owners) 1) (kindIs "map" $workload)) -}}
   {{- fail "assignmentController installationWorkload requires federated installation Projects and one installation-wide owner" -}}
 {{- end -}}
 {{- range $key := keys $workload -}}
@@ -919,8 +749,7 @@ spec:
     {{- fail "assignmentController installationWorkload requires exactly one of localPlan or planOwner" -}}
   {{- end -}}
   {{- $material := get $plan "material" -}}
-  {{- $prepare := hasKey $plan "preparation" -}}
-  {{- if not (and (eq (len $plan) (ternary 3 2 $prepare)) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` (get $plan "profileId" | toString))
+  {{- if not (and (eq (len $plan) 3) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` (get $plan "profileId" | toString))
                 (kindIs "map" $material) (eq (get $material "clusterId") $cluster)) -}}
     {{- fail "assignmentController localPlan requires a profile and matching Kubernetes material scope" -}}
   {{- end -}}
@@ -930,28 +759,20 @@ spec:
     {{- fail "assignmentController localPlan material must use the installed Kubernetes API and trust" -}}
   {{- end -}}
   {{- $prefix := printf "%s/" .mount -}}
-  {{- if or (not $prepare) (hasKey $reader "readTokenFile") -}}
-    {{- $token := get $reader "readTokenFile" -}}
-    {{- if not (and (kindIs "string" $token) (hasPrefix $prefix $token) (hasKey .materialFiles (trimPrefix $prefix $token))) -}}
-      {{- fail "assignmentController localPlan requires its scoped material reader token in the controller materials" -}}
-    {{- end -}}
+  {{- $preparation := get $plan "preparation" -}}
+  {{- if not (and (hasKey $workload "nativeAdmission") (kindIs "map" $preparation) (eq (len $preparation) 5)) -}}
+    {{- fail "assignmentController localPlan preparation requires the native admission webhook and material profile" -}}
   {{- end -}}
-  {{- if $prepare -}}
-    {{- $preparation := get $plan "preparation" -}}
-    {{- if not (and (hasKey $workload "nativeAdmission") (kindIs "map" $preparation) (eq (len $preparation) 5)) -}}
-      {{- fail "assignmentController localPlan preparation requires the native admission webhook and material profile" -}}
-    {{- end -}}
-    {{- $subject := get $preparation "subjectTokenAudience" -}}
-    {{- $vault := get $preparation "vaultAudience" -}}
-    {{- $ca := get $preparation "protectedOwnerCaFile" -}}
-    {{- if not (and (regexMatch `^sha256:[a-f0-9]{64}$` (get $preparation "profileDigest" | toString))
-                    (kindIs "string" $subject) (regexMatch `^[!-~]{1,512}$` $subject) (ne $subject .kanameIssuer)
-                    (kindIs "string" $vault) (regexMatch `^[!-~]{1,512}$` $vault) (ne $vault .kanameIssuer) (ne $vault $subject)
-                    (kindIs "string" $ca) (hasPrefix $prefix $ca) (hasKey .materialFiles (trimPrefix $prefix $ca))) -}}
-      {{- fail "assignmentController localPlan preparation requires exact issuer audiences, a profile digest and mounted delivery owner CA" -}}
-    {{- end -}}
-    {{- $peers = append $peers (get $preparation "policyOwner") -}}
+  {{- $subject := get $preparation "subjectTokenAudience" -}}
+  {{- $vault := get $preparation "vaultAudience" -}}
+  {{- $ca := get $preparation "protectedOwnerCaFile" -}}
+  {{- if not (and (regexMatch `^sha256:[a-f0-9]{64}$` (get $preparation "profileDigest" | toString))
+                  (kindIs "string" $subject) (regexMatch `^[!-~]{1,512}$` $subject) (ne $subject .kanameIssuer)
+                  (kindIs "string" $vault) (regexMatch `^[!-~]{1,512}$` $vault) (ne $vault .kanameIssuer) (ne $vault $subject)
+                  (kindIs "string" $ca) (hasPrefix $prefix $ca) (hasKey .materialFiles (trimPrefix $prefix $ca))) -}}
+    {{- fail "assignmentController localPlan preparation requires exact issuer audiences, a profile digest and mounted delivery owner CA" -}}
   {{- end -}}
+  {{- $peers = append $peers (get $preparation "policyOwner") -}}
 {{- else -}}
   {{- $peers = append $peers (get $embedded "planOwner") -}}
 {{- end -}}

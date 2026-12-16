@@ -20,7 +20,7 @@
     {{- fail "the Kind PostgreSQL profile must authenticate iori_api by certificate and grant iori_runtime" -}}
   {{- end -}}
   {{- range list "runtime.dsn" "pg-ca.crt" "postgres-client.crt" "postgres-client.key" -}}
-    {{- if or (hasKey $.Values.api.materialFiles .) (hasKey $.Values.api.materialBinaryFiles .) -}}
+    {{- if or (hasKey $.Values.api.materialFiles .) (hasKey ($.Values.api.materialBinaryFiles | default dict) .) -}}
       {{- fail (printf "API materials must omit %q when Kind PostgreSQL certificates are projected" .) -}}
     {{- end -}}
   {{- end -}}

@@ -183,6 +183,15 @@ type baoAuditTestRole struct {
 }
 
 var baoAuditTestRoles = map[string]baoAuditTestRole{
+	"bao-d5-reference-server":                      {"bao-d5-reference-server", "bao-d5-reference-server", "prt-iori", "vault://prt-iori/bao-d5-reference-server", 60},
+	"bao-d5-reference-api-client":                  {"bao-d5-reference-api-client", "bao-d5-reference-api-client", "prt-iori", "vault://prt-iori/bao-d5-reference-api-client", 60},
+	"bao-d5-lease-server":                          {"bao-d5-lease-server", "bao-d5-lease-server", "prt-iori", "vault://prt-iori/bao-d5-lease-server", 60},
+	"bao-d5-lease-client":                          {"bao-d5-lease-client", "bao-d5-lease-client", "prt-iori", "vault://prt-iori/bao-d5-lease-client", 60},
+	"bao-d5-reference-wal":                         {"bao-d5-reference-wal", "bao-d5-reference-wal", "prt-iori", "vault://prt-iori/bao-d5-reference-wal", 60},
+	"bao-d5-signer-wal":                            {"bao-d5-signer-wal", "bao-d5-signer-wal", "prt-iori", "vault://prt-iori/bao-d5-signer-wal", 60},
+	"bao-d5-manager-wal":                           {"bao-d5-manager-wal", "bao-d5-manager-wal", "prt-iori", "vault://prt-iori/bao-d5-manager-wal", 60},
+	"bao-d5-reference-kaname":                      {"bao-d5-reference-kaname", "bao-d5-reference-kaname", "prt-iori", "vault://prt-iori/bao-d5-reference-kaname", 60},
+	"bao-d5-mount-read":                            {"bao-d5-mount-read", "bao-d5-mount-read", "prt-iori", "vault://prt-iori/bao-d5-mount-read", 60},
 	"iori-reader":                                  {"iori-reader", "iori-api", "prt-iori", "iori://kind/iori-reader", 300},
 	"iori-initializer":                             {"iori-initializer", "iori-api-initializer", "prt-iori", "iori://kind/iori-initializer", 300},
 	"kaname-reader":                                {"kaname-reader", "kaname", "prt-kaname", "iori://kind/kaname-reader", 300},
@@ -276,6 +285,8 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-api-to-route":                             {"bao-api-to-route", "bao-api-to-route", "prt-iori", "vault://prt-iori/bao-api-to-route", 60},
 	"bao-api-to-wal":                               {"bao-api-to-wal", "bao-api-to-wal", "prt-iori", "vault://prt-iori/bao-api-to-wal", 60},
 	"bao-controller":                               {"bao-controller", "bao-controller", "prt-iori", "vault://prt-iori/bao-controller", 60},
+	"bao-controller-owner-control":                 {"bao-controller-owner-control", "bao-controller-owner-control", "prt-iori", "vault://prt-iori/bao-controller-owner-control", 60},
+	"bao-controller-plan-owner":                    {"bao-controller-plan-owner", "bao-controller-plan-owner", "prt-iori", "vault://prt-iori/bao-controller-plan-owner", 60},
 	"bao-controller-plan-policy":                   {"bao-controller-plan-policy", "bao-controller-plan-policy", "prt-iori", "vault://prt-iori/bao-controller-plan-policy", 60},
 	"bao-controller-wal":                           {"bao-controller-wal", "bao-controller-wal", "prt-iori", "vault://prt-iori/bao-controller-wal", 60},
 	"bao-fence-to-wal":                             {"bao-fence-to-wal", "bao-fence-to-wal", "prt-iori", "vault://prt-iori/bao-fence-to-wal", 60},

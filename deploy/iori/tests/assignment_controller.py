@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Check the installation controller's two protected status connections."""
 
-import base64
 from copy import deepcopy
 from hashlib import sha256
 from http.server import ThreadingHTTPServer
@@ -17,6 +16,7 @@ import yaml
 
 import controller_installation_workload as installation
 import proxy as fixture
+import controller_issued as issued
 from controller_installation_workload import (
     CHART,
     CONTROLLER,
@@ -24,7 +24,7 @@ from controller_installation_workload import (
     MATERIAL,
     NAMESPACE,
     NATIVE_CLIENT_CA,
-    NATIVE_MATERIAL,
+    ISSUED_NATIVE_VALUES,
     NATIVE_SERVER_CA,
     NATIVE_VALUES,
     REVISION,
@@ -33,7 +33,7 @@ from controller_installation_workload import (
 KANAME_ISSUER = "https://kaname.prt-kaname.svc.cluster.local:9096"
 KANAME_JWKS = "https://kaname-internal.prt-kaname.svc.cluster.local:9097"
 SERVER_SPKI = sha256(b"Kaname server").hexdigest()
-CLIENT_URI = "spiffe://iori.local/kubernetes/kube-apiserver"
+CLIENT_URI = issued.APISERVER_CALLER
 
 
 def controller_peer(origin, uri, name):
@@ -59,12 +59,12 @@ def bao_values(cold=False):
     fed["maxTokenTtl"] = "5m"
     fed["kubernetes"]["timeout"] = "3s"
     config.update(pollInterval="5s", timeout="3s")
-    controller["egressPeers"] += [{"namespace": "prt-kaname", "podLabels": {"app": "kaname"}, "port": 9097}]
     values["api"] = {"enabled": True, "baoCertificates": {"enabled": True},
                      "database": {"kindGenesis": True}}
     if cold:
-        del config["accountTemplate"], config["stateDirectory"]
+        del config["accountTemplate"], config["stateDirectory"], config["proofs"]
         del controller["nativeAdmission"]
+        controller["workloadJournal"] = {"enabled": False}
         config["coldStart"] = True
     else:
         account = config["accountTemplate"]
@@ -99,18 +99,13 @@ def bao_values(cold=False):
         controller["nativeAdmission"] = {**NATIVE_VALUES, "caBundleFile": "native-admission-server-ca.crt",
                                          "clientCASha256": sha256(NATIVE_CLIENT_CA.encode()).hexdigest()}
         controller["workloadJournal"] = {"enabled": True}
-        controller["egressPeers"] += [
-            {"namespace": "prt-iori", "port": 9443,
-             "podLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}},
-            {"namespace": "prt-zot", "port": 5000,
-             "podLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}},
-        ]
         values["nativeWorkloadRuntimeClass"] = {"name": "iori-native-workload", "handler": "runc"}
         values["walOwner"] = {"enabled": True, "allowedCallers": {"assignmentController": {
             "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal",
             "spkiSha256": sha256(b"controller-wal").hexdigest(),
         }}}
     controller["materialFiles"] = {"config.json": json.dumps(config)}
+    del controller["externalPeerTrust"]
     return values
 
 
@@ -134,23 +129,18 @@ def status_values():
         "observer": status_peer("observer"),
         "readback": status_peer("readback"),
     }
-    files = {
-        **NATIVE_MATERIAL,
-        "workload-status-ca.crt": "fixture status CA",
-        "workload-observer-client.crt": "fixture observer certificate",
-        "workload-observer-client.key": "fixture observer key",
-        "workload-readback-client.crt": "fixture readback certificate",
-        "workload-readback-client.key": "fixture readback key",
-    }
     return {
         "assignmentController": {
             "enabled": True,
             "image": IMAGE,
             "sourceRevision": REVISION,
             "federationAPIServer": {"cidr": "192.0.2.4/32", "port": 6443},
-            "nativeAdmission": NATIVE_VALUES,
-            "materialFiles": {**files, "config.json": json.dumps(config)},
-            "egressPeers": [{"namespace": "prt-kaname", "podLabels": {"app": "kaname"}, "port": 9096}],
+            "nativeAdmission": ISSUED_NATIVE_VALUES,
+            "workloadJournal": {"enabled": True},
+            "externalPeerTrust": {"planOwner": {"configMap": "fixture-plan-owner-trust",
+                                                "caSha256": sha256(issued.EXTERNAL_CA.encode()).hexdigest()}},
+            "materialFiles": {"config.json": json.dumps(config)},
+            "egressPeers": [*issued.ISSUED_EGRESS, *issued.WORKLOAD_EGRESS],
         },
         "proxy": {
             "enabled": True,
@@ -163,6 +153,8 @@ def status_values():
                 "systemAccountId": config["iori"]["accountId"],
             },
         },
+        "api": {"database": {"kindGenesis": True}},
+        "walOwner": {"enabled": True, "allowedCallers": {"assignmentController": issued.WAL_CALLER}},
         "postgresql": {"enabled": False},
         "walAdmission": {"enabled": False},
     }
@@ -221,53 +213,17 @@ class AssignmentControllerStatusTests(unittest.TestCase):
         ])
         self.server.documents[f"/apis/{admission_api}"]["resources"].extend(webhooks["resources"])
         self.server.requests = []
-
-    def public_map(self, namespace, name, data):
-        resource = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
-                    "metadata": {"name": name, "namespace": namespace, "uid": fixture.UID,
-                                 "labels": {"app.kubernetes.io/managed-by": "Helm"},
-                                 "annotations": {"meta.helm.sh/release-name": "bao-certificates",
-                                                 "meta.helm.sh/release-namespace": namespace}}}
-        self.server.documents[f"/api/v1/namespaces/{namespace}/configmaps/{name}"] = resource
-        return resource
+        self.install_bao_inputs()
 
     def install_bao_inputs(self):
-        self.public_map("prt-kaname", "kaname-server-public", {"kaname-server.spki.sha256": SERVER_SPKI})
-        self.public_map(NAMESPACE, "bao-certificates-trust", {
-            authority + ".ca.crt": NATIVE_SERVER_CA for authority in (
-                "backend-servers", "kaname-server", "native-admission-server", "workload-status")
-        })
-        self.public_map(NAMESPACE, "iori-controller-apiserver-trust", {"ca.crt": NATIVE_CLIENT_CA, "callerUri": CLIENT_URI})
-        self.signers = self.public_map(NAMESPACE, "iori-certificates-public", {
-            **{role + ".ed25519": base64.urlsafe_b64encode(sha256(role.encode()).digest()).decode().rstrip("=")
-               for role in ("api-route-proof", "vault-projection-proof-signing", "delivery-proof", "workload-owner")},
-            **{role + ".spki.sha256": sha256(role.encode()).hexdigest()
-               for role in ("api-to-wal", "controller-wal", "fence-to-wal", "guard-to-wal", "proof-to-wal",
-                            "reconcile-to-wal", "route-to-wal")},
-        })
-        self.server.documents[fixture.ZOT_CA_PATH]["data"]["ca.crt"] = NATIVE_SERVER_CA
-        self.cluster = {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
-                        "metadata": {"name": "iori-postgres", "namespace": NAMESPACE}, "spec": {
-                            "bootstrap": {"initdb": {"database": "iori", "owner": "iori_migrate",
-                                                     "secret": {"name": "iori-cnpg-owner"}}},
-                            "certificates": {"clientCASecret": "iori-postgres-ca", "serverCASecret": "iori-postgres-ca",
-                                             "serverTLSSecret": "tls-iori-postgres-server",
-                                             "replicationTLSSecret": "tls-iori-postgres-replication"},
-                            "managed": {"roles": [
-                                {"name": role, "login": True, "disablePassword": True, "inRoles": [group]}
-                                for role, group in (("iori_api", "iori_runtime"),
-                                                    ("iori_workload_fence", "iori_workload_fence_runtime"),
-                                                    ("iori_workload_plan", "iori_workload_plan_runtime"))
-                            ]},
-                        }}
-        self.server.documents["/apis/postgresql.cnpg.io/v1/namespaces/prt-iori/clusters/iori-postgres"] = self.cluster
+        self.signers, self.cluster = issued.install_public_inputs(self.server.documents)
+        issued.external_trust(self.server.documents, "planOwner")
 
     def render(self, values, error=None):
-        server = values.get("api", {}).get("baoCertificates", {}).get("enabled", False)
         result = subprocess.run([
             "helm", "template", "iori", str(self.chart), "--namespace", NAMESPACE, "--values", "-",
             "--skip-crds", "--disable-openapi-validation", "--kubeconfig", str(self.kubeconfig),
-            f"--dry-run={'server' if server else 'client'}",
+            "--dry-run=server",
         ], input=json.dumps(values), capture_output=True, text=True, check=False, timeout=15)
         if error is not None:
             self.assertNotEqual(result.returncode, 0, result.stdout)
@@ -298,8 +254,8 @@ class AssignmentControllerStatusTests(unittest.TestCase):
                          {k: v for k, v in previous.items() if k[0] in rbac})
 
         material, = [resource for (kind, name), resource in current.items()
-                     if kind == "Secret" and name.startswith(f"{CONTROLLER}-material-")]
-        profile = json.loads(base64.b64decode(material["data"]["config.json"]))["accountTemplate"]
+                     if kind == "ConfigMap" and name.startswith(f"{CONTROLLER}-material-")]
+        profile = json.loads(material["data"]["config.json"])["accountTemplate"]
         self.assertEqual(profile["installationWorkload"]["ordinaryStatus"], {
             "observer": status_peer("observer"), "readback": status_peer("readback"),
         })
@@ -327,14 +283,31 @@ class AssignmentControllerStatusTests(unittest.TestCase):
         self.assertIn("installation", pod["containers"][0]["readinessProbe"]["exec"]["command"])
         self.assertFalse(any("/secrets/" in path for path in self.server.requests))
 
-    def test_bao_native_workload_projects_dedicated_registry_and_cnpg_identities(self):
+    def test_kind_native_workload_projects_dedicated_registry_and_cnpg_identities(self):
         self.install_bao_inputs()
-        docs = self.render(bao_values())
+        values = bao_values()
+        values["kindApplication"] = {"enabled": True}
+        configmaps = f"/api/v1/namespaces/{NAMESPACE}/configmaps"
+        receipt = self.server.documents[f"{configmaps}/iori-controller-apiserver-trust"]
+        receipt["metadata"]["resourceVersion"] = "1"
+        trust = self.server.documents[f"{configmaps}/bao-certificates-trust"]["data"]
+        trust["native-admission-client.ca.crt"] = NATIVE_CLIENT_CA
+        docs = self.render(values)
         self.assertFalse(any(kind == "Secret" for kind, _ in docs))
         pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
         sources = volumes["material"]["projected"]["sources"]
         self.assertIn(fixture.ZOT_TOKEN, sources)
+        self.assertEqual(pod["serviceAccountName"], CONTROLLER)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertEqual(volumes["controller-kubernetes"]["projected"]["sources"][1:], [
+            {"serviceAccountToken": {"path": path, "expirationSeconds": 600, "audience": installation.API_AUDIENCE}}
+            for path in ("token", "identity-token", "deployment-token", "effect-token")
+        ])
+        self.assertEqual({item["secret"]["name"] for item in sources if "secret" in item}, {
+            "tls-controller", "tls-controller-wal", "tls-controller-plan-policy", "tls-native-admission",
+            "tls-controller-workload-observer-client", "tls-controller-workload-readback-client", "tls-workload-owner",
+        })
         self.assertIn({"secret": {"name": "tls-workload-owner",
                                   "items": [{"key": "tls.key", "path": "workload-owner.seed"}]}}, sources)
         for volume, leaf in (("workload-journal", "tls-iori-postgres-workload-fence"),
@@ -362,6 +335,12 @@ class AssignmentControllerStatusTests(unittest.TestCase):
         values = bao_values()
         edit_config(values, lambda c, _: c["iori"]["federatedCredential"]["jwks"].update(spkiSha256="f" * 64))
         self.render(values, error="must use the published Kaname origin, CA and SPKI")
+        values = bao_values()
+        values["walOwner"]["allowedCallers"]["assignmentController"]["spkiSha256"] = "f" * 64
+        self.render(values, error="requires the installed WAL owner and issued controller-wal caller pin")
+        values = bao_values()
+        edit_config(values, lambda c, _: c["proofs"]["keys"][0].update(publicKey="F" * 42 + "A"))
+        self.render(values, error="verification key must match the issued signing key")
         self.cluster["spec"]["managed"]["roles"][2]["disablePassword"] = False
         self.render(bao_values(), error="requires certificate-only role iori_workload_plan")
         del self.server.documents["/api/v1/namespaces/prt-iori/configmaps/iori-controller-apiserver-trust"]
@@ -385,12 +364,12 @@ class AssignmentControllerStatusTests(unittest.TestCase):
     def test_status_rejects_unpinned_services_and_incomplete_connections(self):
         cases = (
             ("missing reader", lambda status: status.pop("readback"), "requires one observer and one readback"),
-            ("other origin", lambda status: status["observer"].update(origin="https://other.invalid"), "exact HTTPS Service origin"),
+            ("other origin", lambda status: status["observer"].update(origin="https://other.invalid"), "requires its exact installed endpoint"),
             ("direct proxy port", lambda status: status["readback"].update(origin=status["readback"]["origin"] + ":18443"),
-             "exact HTTPS Service origin on port 443"),
-            ("wildcard peer", lambda status: status["observer"].update(peerUri="spiffe://iori/workload-observer/*"), "canonical SPIFFE peerUri"),
-            ("proxy for both roles", lambda status: status["readback"].update(peerUri=status["observer"]["peerUri"]), "distinct endpoints, SPIFFE peers"),
-            ("unmounted key", lambda status: status["observer"]["tls"].update(keyFile="/var/run/foreign/key"), "read-only controller materials"),
+             "requires its exact installed endpoint"),
+            ("wildcard peer", lambda status: status["observer"].update(peerUri="spiffe://iori/workload-observer/*"), "requires its exact installed endpoint"),
+            ("proxy for both roles", lambda status: status["readback"].update(peerUri=status["observer"]["peerUri"]), "requires its exact installed endpoint"),
+            ("unmounted key", lambda status: status["observer"]["tls"].update(keyFile="/var/run/foreign/key"), "requires its exact installed endpoint"),
         )
         for name, modify, error in cases:
             with self.subTest(case=name):
@@ -398,14 +377,15 @@ class AssignmentControllerStatusTests(unittest.TestCase):
                 edit_config(values, lambda _, status: modify(status))
                 self.render(values, error=error)
 
-    def test_status_rejects_reused_client_material_under_different_filenames(self):
-        for filename, duplicate in (("workload-observer-client.crt", "wal.crt"),
-                                    ("workload-readback-client.key", "workload-observer-client.key")):
-            with self.subTest(filename=filename):
+    def test_status_rejects_reused_or_inline_client_material(self):
+        for field, reused in (("certificateFile", "controller-wal.crt"), ("keyFile", "workload-observer-client.key")):
+            with self.subTest(field=field):
                 values = status_values()
-                files = values["assignmentController"]["materialFiles"]
-                files[filename] = files[duplicate]
-                self.render(values, error="distinct endpoints, SPIFFE peers and client certificates and keys")
+                edit_config(values, lambda _, status: status["readback"]["tls"].update({field: f"{MATERIAL}/{reused}"}))
+                self.render(values, error="requires its exact installed endpoint")
+        values = status_values()
+        values["assignmentController"]["materialFiles"]["workload-observer-client.key"] = "fixture"
+        self.render(values, error="config.json only")
 
 
 if __name__ == "__main__":

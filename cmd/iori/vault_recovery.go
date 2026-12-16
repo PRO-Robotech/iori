@@ -24,7 +24,8 @@ type vaultRecoveryPolicy struct {
 
 var adminVaultRecovery = vaultRecoveryPolicy{
 	budget: 115 * time.Second,
-	pauses: []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 30 * time.Second, 45 * time.Second},
+	// Keep a full request in reserve even after two delayed ACL passes.
+	pauses: []time.Duration{5 * time.Second, 10 * time.Second, 20 * time.Second, 20 * time.Second, 20 * time.Second, 20 * time.Second},
 }
 
 const vaultRecoveryNotice = "Iori Vault retrying the saved intent"

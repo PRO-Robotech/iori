@@ -139,6 +139,7 @@ func (s *ordinarySampleHandler) openWindow(ctx context.Context, input ordinarySa
 	s.mu.Unlock()
 	defer s.complete()
 
+	ctx = workloadobservation.WithOrdinaryProofDiagnostic(ctx)
 	bracket, stage, err := s.begin(ctx, input.Binding.pin(), input.Binding.scope())
 	if err != nil || ctx.Err() != nil {
 		return ordinarySampleServerFailure(ctx, "begin", stage, started, err)
@@ -189,6 +190,7 @@ func (s *ordinarySampleHandler) finishWindow(ctx context.Context, input ordinary
 
 	ctx, cancel := context.WithDeadline(ctx, entry.window.ExpiresAt)
 	defer cancel()
+	ctx = workloadobservation.WithOrdinaryProofDiagnostic(ctx)
 	receipt, err := entry.bracket.finish(ctx, at)
 	if err != nil || ctx.Err() != nil {
 		return ordinarySampleServerFailure(ctx, "finish", "closing_proof_or_store", started, err)
@@ -209,17 +211,26 @@ func (s *ordinarySampleHandler) finishWindow(ctx context.Context, input ordinary
 
 func ordinarySampleServerFailure(ctx context.Context, phase, stage string, started time.Time, err error) (ordinarySampleReply, error) {
 	reason, level := "unavailable", slog.LevelWarn
+	proofStep, proofReason, proofElapsed := workloadobservation.OrdinaryProofDiagnostic(ctx)
 	switch {
-	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded):
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded), proofReason == "deadline":
 		reason = "deadline"
-	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled):
+	case errors.Is(ctx.Err(), context.Canceled), errors.Is(err, context.Canceled), proofReason == "canceled":
 		reason, level = "canceled", slog.LevelDebug
 	case errors.Is(err, ErrOrdinaryNoReadyInstance):
 		reason, level = "no_ready", slog.LevelDebug
 	}
-	slog.LogAttrs(ctx, level, "ordinary workload sampler failed",
+	attrs := []slog.Attr{
 		slog.String("phase", phase), slog.String("stage", stage), slog.String("reason", reason),
-		slog.Int64("elapsed_ms", time.Since(started).Milliseconds()))
+		slog.Int64("elapsed_ms", time.Since(started).Milliseconds()),
+	}
+	if proofStep != "" && (stage == "binding" || stage == "opening_proof" || stage == "closing_proof_or_store") {
+		attrs = append(attrs, slog.String("proof_step", proofStep), slog.Int64("proof_step_ms", proofElapsed.Milliseconds()))
+		if proofReason != "" {
+			attrs = append(attrs, slog.String("proof_reason", proofReason))
+		}
+	}
+	slog.LogAttrs(ctx, level, "ordinary workload sampler failed", attrs...)
 	return ordinarySampleReply{}, routeledger.ErrUnavailable
 }
 

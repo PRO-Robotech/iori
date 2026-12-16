@@ -1,6 +1,6 @@
 # Установка Iori
 
-На чистом Kind сначала установите инфраструктуру и дождитесь готовности операторов. Затем установите Iori в `prt-iori`. Чарт управляет ресурсами Iori и создаёт PostgreSQL через CloudNativePG. [Порядок Helm-релизов](../kind-mvp/prerequisites/)
+На чистом Kind сначала установите инфраструктуру и дождитесь готовности операторов. Затем установите Iori в `prt-iori`. Чарт управляет ресурсами Iori и создаёт PostgreSQL через CloudNativePG. [Закреплённые Helm-релизы и приёмка](../../docs/deployment/openbao-kind.md)
 
 ## Допуск образов приложений
 
@@ -53,24 +53,15 @@ kubectl -n prt-iori get waladmission iori-mvp -o json |
 
 ## API через values
 
-Для профиля Kind установите основной релиз `iori` с готовыми values поставки на Kubernetes 1.33 или новее. Укажите `api.enabled: true`, полный OCI reference по digest в `api.image` и исходный Git SHA в `api.sourceRevision`. Для PostgreSQL чарт отдельно монтирует сертификаты мигратора и API. В `api.peers.public`, `api.peers.private` и `api.peers.projection` укажите нужные пары `namespace` и `podLabels`. Пустой список закрывает доступ к этому порту. При заданных peers проекции чарт открывает отдельный Service на 11443.
+Для профиля Kind установите релиз `iori` в `prt-iori` с готовыми values поставки на Kubernetes 1.33 или новее. Профиль включает `api.enabled`, `api.baoCertificates.enabled`, `api.generateRuntimeKeys` и `api.database.kindGenesis`. Укажите образ API по digest и полный Git SHA в `api.sourceRevision`. В `api.peers.public`, `api.peers.private` и `api.peers.projection` укажите нужные пары `namespace` и `podLabels`. Пустой список закрывает доступ к этому порту. При заданных peers проекции чарт открывает отдельный Service на 11443.
 
-Для холодного профиля укажите `api.generateRuntimeKeys=true`. OpenBao Agent получает независимые ключи предпосылок, курсоров и дайджестов Vault и записывает их в память Pod. Опустите соответствующие разделы в API JSON и ключи из материалов площадки.
+OpenBao Agent получает независимые ключи предпосылок, курсоров и дайджестов Vault и записывает их в память Pod. Cert-manager получает TLS-пары через Issuer OpenBao. API и мигратор используют отдельные пары и DSN без пароля. Доверенные CA и параметры PostgreSQL проецируются при запуске.
 
 В каждом Pod API запускается `iori-migrate` с тем же образом по digest. Он применяет миграции и закрывает PostgreSQL-подключение. Затем он отвечает на внутреннюю проверку готовности kubelet и остаётся в Pod до его остановки. Если миграция завершится ошибкой, kubelet перезапустит sidecar. API запустится после успешной стартовой проверки.
 
-В готовом профиле Kind чарт монтирует публичный дескриптор CheckRegistration из своего пакета. При установке прежним набором values используйте `contracts/kaname-registration.pb` из того же пакета Iori. Укажите в `runtime.kanameAuthorities` путь `/var/run/iori/api/kaname-api.pb`, SHA-256 из `contracts.kanameRegistration.sha256` в `release.json` и полный Git SHA установленного Kaname из `PROVENANCE` его Helm-архива. Поле `api.materialBinaryFiles` принимает только `kaname-api.pb` в base64 с побайтовым совпадением с упакованным дескриптором. Манифест использует дескриптор из чарта. Экранируйте точки в именах файлов при передаче через `--set-file`.
+Профиль монтирует публичный дескриптор CheckRegistration из пакета чарта. В `runtime.kanameAuthorities` укажите путь `/var/run/iori/api/kaname-api.pb`, SHA-256 из `contracts.kanameRegistration.sha256` в `release.json` и полный Git SHA установленного Kaname из `PROVENANCE` его Helm-архива.
 
-```bash
-base64 -w0 "$IORI_BUNDLE/contracts/kaname-registration.pb" > "$IORI_API_MATERIAL/kaname-api.pb.b64"
-helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds \
-  -f "$IORI_VALUES" \
-  --set postgresql.enabled=false,walAdmission.enabled=false \
-  --set-file "api.materialFiles.config\.json=$IORI_API_MATERIAL/config.json" \
-  --set-file "api.materialBinaryFiles.kaname-api\.pb=$IORI_API_MATERIAL/kaname-api.pb.b64"
-```
-
-Передайте таким же способом остальные файлы, указанные в конфигурации API. Для Kind PostgreSQL чарт отдельно проецирует `pg-ca.crt`, `runtime.dsn`, `postgres-client.crt` и `postgres-client.key`. Эти имена зарезервированы при `api.database.kindGenesis=true`. Держите приватные values и файлы с ключами в закрытом каталоге и ограничьте доступ к Secret релиза Helm.
+В `api.materialFiles` допустимы публичные `config.json` и `controller-profiles.json`. Helm размещает их в неизменяемом `ConfigMap/iori-api-config`. Для передачи конфигурации из файла используйте `--set-file "api.materialFiles.config\.json=$IORI_API_CONFIG"` и экранируйте точку в имени файла.
 
 Укажите в `api.kanamePublicationImage` образ по digest из Deployment `kaname` в `prt-kaname`. Helm сверяет готовый Deployment, цепочку init-контейнеров публикации и неизменяемый `ConfigMap/kaname-publication-receipt` этого релиза. Из квитанции чарт добавляет `modelRevision`, `modelDigest` и `catalogRevision` в `runtime.registration`. Для чистого Kind задайте в исходном API JSON `runtime.registration` со значением `{"nativeOnly":true}` и передайте `runtime.kanameAuthorities` с дескриптором и TLS-профилем читателя регистрации. Iori сверяет подтверждаемую версию и исходного пользователя через штатный `CheckRegistration` Kaname. Владелец Project после регистрации выдаёт читателю доступ только к своему Project. [Выдача доступа](../kind-mvp/prerequisites/helm/kaname-auth-edge/README.md#выдача-доступа-в-первый-project)
 
@@ -106,11 +97,11 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 
 В `walOwner.allowedCallers.projectionProof` и `walOwner.allowedCallers.projectionReconciler` передайте отдельные SPIFFE URI и SHA-256 SPKI сертификатов для WAL. URI оканчиваются на `/ns/prt-iori/sa/iori-vault-projection-proof` и `/ns/prt-iori/sa/iori-vault-projection-reconcile`. В конфигурации API настройте `vaultProjectionAuthority` на `:11443` и разрешите её mTLS-профилем точные идентичности проекции. Чарт добавит их Pod в политику порта 11443. В `proof.callers` передайте SPIFFE URI допущенных клиентов доказательств, включая сертификат `iori-vault-route`, когда маршрут включён. Серверный сертификат доказательств должен покрывать `iori-vault-projection-proof.prt-iori.svc.cluster.local`.
 
-Для каждого режима передайте `configurationJSON` версии 1, `materialFiles` с PEM и другими текстовыми файлами и, при необходимости, `materialBinaryFiles` с необработанными материалами в base64. Используйте отдельные директории `/run/iori/vault-projection-proof` и `/run/iori/vault-projection-reconcile` в путях конфигурации. Профиль OpenBao JWT остаётся в `vault.openBao`. Укажите `vault.origin=https://openbao.prt-openbao.svc.cluster.local:8200`, `wal.profile=kind-single-node`, `wal.owner.origin=https://iori-wal-owner.prt-iori.svc.cluster.local:443` и `candidateAuthority.origin=https://iori-api-projection.prt-iori.svc.cluster.local:11443` для чтения кандидатов. Для каждого режима передайте свои `metadata.crt`, `metadata.key`, `profile.crt` и `profile.key`. Для proof передайте также `tls.crt`, `tls.key` и `client-ca.crt`, а для reconcile — `catalog.json`.
+Для `proof` и `reconcile` задайте `configurationJSON` версии 1. Включите `api.baoCertificates.enabled`. Открытые CA и параметры подключения поступают из публичного профиля. Рабочие пары выдаёт cert-manager через отдельные Issuer. Закрытые ключи, PEM и двоичные материалы в values не допускаются. Единственный допустимый файл режима `reconcile` — `catalog.json` с публичными данными. Если он не задан, при запуске используется пустой список субъектов.
 
-Синхронизатор сверяет нативный профиль OpenBao с закреплёнными средствами установки и публикует неизменяемую квитанцию в `prt-iori/openbao-iori-projection-cert-profile`. Оба процесса получают UUID, JWT accessor и данные certificate auth из смонтированного `profile.json`. Проверочный ключ и токен Kubernetes монтируются только в init. Приватные рабочие ключи хранятся в отдельных неизменяемых Secret. Для подключения к PostgreSQL процессы используют разные клиентские сертификаты выпуска cert-manager и публичный CA базы.
+[Контроллер OpenBao](../kind-mvp/prerequisites/helm/bao-platform-controller) сверяет профиль доступа и публикует публичную квитанцию v2 в `prt-iori/openbao-iori-projection-cert-profile`. Проверка прав и их применение выполняются под отдельными удостоверениями. Оба процесса требуют `profile.json` при запуске. В `iori` нет копии закрытого ключа установщика OpenBao и нет локального издателя квитанции.
 
-В обоих `configurationJSON` задайте идентичный `vault.profileDigest`, JWT mount `iori-kind`, роль `kaname` и закреплённую `vault.openBao.revisionDigest`. Чарт закрепляет список исходных JWT-субъектов из установленного профиля. В `catalog.json` перечислите те же зарегистрированные `subjectId` с точными кандидатами. Пустой массив кандидатов сохраняет возможность отзыва ранее применённой ACL. [Регистрация в OpenBao](../kind-mvp/prerequisites/helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
+В обеих конфигурациях задайте одинаковый `vault.profileDigest`, JWT mount `iori-kind`, роль `kaname` и закреплённую `vault.openBao.revisionDigest`. Начальный список субъектов в профиле v2 пуст. Контроллер применяет права по записям подтверждённого журнала и перечитывает действующий профиль OpenBao. Для входа пользователя используется публичная квитанция OAuth. [Проверки профиля](tests/bao_projection.py) охватывают выпуск отдельных сертификатов, чтение квитанции и отказ при передаче закрытых данных в Helm.
 
 Для автоматического обнаружения App и Env добавьте в `api.materialFiles.config.json` область `vaultProjectionAuthority.projectEnrollments[].scope` и SPIFFE URI провижионера `callerUri`. Ту же область укажите в `catalog.json` под `subjects[].projectEnrollments` с `candidates: []`. После установки известного Project и субъекта новые App и Env обнаруживаются без переустановки релиза. [Подключение Project и ограничения снимка](../../docs/deployment/platform.md#защищённый-маршрут-vault)
 
@@ -118,13 +109,13 @@ helm install iori deploy/iori -n prt-iori --create-namespace --wait --skip-crds 
 
 ### Портал входа
 
-Для встроенного входа включите `api.cliLogin.enabled`, `vaultRoute.enabled` и `portalEdge.enabled` в релизе API. В `api.cliLogin.primary` и `api.cliLogin.vault` задайте разные `secretName` и `enrollment`. В `api.materialFiles.config.json` передайте `cliLogin.primary` и `cliLogin.vault` с разными HTTPS origins и аудиториями API и OpenBao. Оба профиля используют один issuer Kaname. Init-контейнеры API регистрируют клиентов и сверяют их `client-id` с запечатанными квитанциями. Пути к материалам обоих клиентов подставляет Helm. Защищённый маршрут OpenBao получает только идентификаторы клиентов.
+Для встроенного входа включите `api.cliLogin.enabled`, `vaultRoute.enabled` и `portalEdge.enabled` в релизе API. В `api.cliLogin.primary` и `api.cliLogin.vault` задайте только публичные параметры `enrollment` каждого клиента. OpenBao хранит материал клиента, а Agent передаёт его в Pod. В `api.materialFiles.config.json` передайте `cliLogin.primary` и `cliLogin.vault` с разными HTTPS origins и аудиториями API и OpenBao. Оба профиля используют один issuer Kaname. Init-контейнеры API регистрируют клиентов и сверяют их `client-id` с запечатанными квитанциями. Пути к материалам обоих клиентов подставляет Helm. Защищённый маршрут OpenBao получает только идентификаторы клиентов.
 
 Iori подключается к `prt-envoy/public-gw` через секции `iori-api`, `iori-vault-login` и `iori-registration-login`. Публичные сертификаты задаются в чарте общего Gateway. `portalEdge.backendCAConfigMap` и `portalEdge.backendHostname` закрепляют TLS от Envoy до Service `iori-api`. [Чарт общего Gateway](../kind-mvp/prerequisites/helm/public-gateway/README.md)
 
-Для регистрации App и Env под исходным пользователем задайте `api.cliLogin.registration` со своим `secretName` и `enrollment`. В JSON-конфигурации API добавьте `cliLogin.registration` с отдельным HTTPS origin, `allowedAcrs: ["2", "3"]` и аудиторией, равной issuer публичного Kaname REST. На этом origin Envoy пропускает `/cli/v1` в тот же Pod API. Операторский профиль CLI использует `registration.portalUrl` и `registration.portalClientId`. Пользователь получает это удостоверение командой `iori auth login --registration`.
+Для регистрации App и Env под исходным пользователем задайте `api.cliLogin.registration` с отдельным `enrollment`. В JSON-конфигурации API добавьте `cliLogin.registration` с отдельным HTTPS origin, `allowedAcrs: ["2", "3"]` и аудиторией, равной issuer публичного Kaname REST. На этом origin Envoy пропускает `/cli/v1` в тот же Pod API. Операторский профиль CLI использует `registration.portalUrl` и `registration.portalClientId`. Пользователь получает это удостоверение командой `iori auth login --registration`.
 
-Через основной origin доступны API и CLI-вход, а через Vault origin доступен только `/cli/v1`. Для нескольких реплик включите `api.cliLogin.postgres.enabled` и задайте `api.replicas`. Чарт добавляет отдельный ключ сессий в неизменяемый API Secret. Реплики используют общий журнал PostgreSQL, а подтверждённая выдача требует допуска WAL. Сессии основного и Vault-входа разделены по OAuth-профилю. Для профиля RAM оставьте одну реплику со стратегией `Recreate`.
+Через основной origin доступны API и CLI-вход, а через Vault origin доступен только `/cli/v1`. Для нескольких реплик включите `api.cliLogin.postgres.enabled` и задайте `api.replicas`. При первом запуске ключ сессий создаётся в OpenBao по пути `prt-iori/cli-session/v1`. Реплики получают одну и ту же версию через Agent. Реплики используют общий журнал PostgreSQL, а подтверждённая выдача требует допуска WAL. Сессии основного и Vault-входа разделены по OAuth-профилю. Для профиля RAM оставьте одну реплику со стратегией `Recreate`.
 
 ### Приватные адаптеры установки
 
@@ -173,11 +164,25 @@ helm install iori-db-order deploy/iori -n prt-iori --create-namespace --wait --s
   --set-file databaseOrder.leaseSQL=deploy/postgresql/openbao-binding-leases.sql
 ```
 
-Включите `databaseReference.enabled` и `openBaoBindingLease.enabled` в релизе адаптеров. `databaseOrder.signerReleaseName` закрепляет имя релиза подписанта, а `openBaoBindingLease.databaseOrderReleaseName` указывает на подготовленный релиз SQL. Передайте разные TLS-ключи чтения заказов, подтверждения OpenBao и исходящих подключений. Оба адаптера используют один закреплённый образ `iori-adapter` и разные логины CNPG. Для WAL добавьте отдельные пары SPIFFE URI и SHA-256 SPKI в `walOwner.allowedCallers`. Укажите `https://iori-database-reference-owner.prt-iori.svc.cluster.local:443` для `platform.references.databases.owner`. Читатель проверяет допуск исходного субъекта в Kaname и запрашивает подтверждение точной привязки у `iori-openbao-binding-lease` по mTLS.
+Включите `databaseReference.enabled` и `openBaoBindingLease.enabled` в релизе адаптеров. `databaseOrder.signerReleaseName` закрепляет имя релиза подписанта, а `openBaoBindingLease.databaseOrderReleaseName` указывает на подготовленный релиз SQL. Адаптеры используют закреплённый образ `iori-adapter` и разные логины CNPG. OpenBao Agent доставляет подписанту ключ из KV v2. Остальные закрытые ключи доставляет cert-manager. Helm хранит публичную конфигурацию и ссылается на выпущенные пары по имени.
+
+Укажите `https://iori-database-reference-owner.prt-iori.svc.cluster.local:443` как `platform.references.databases.owner.origin` и `spiffe://iori-kind.local/owners/iori-database-reference-owner` как `peerUri`. В `tls` используйте файлы `/var/run/iori/api/d5-reference-api-client.crt`, `/var/run/iori/api/d5-reference-api-client.key` и `/var/run/iori/api/backend-servers-ca.crt`. Читатель проверяет допуск исходного субъекта в Kaname отдельным клиентским удостоверением и запрашивает подтверждение точной привязки у подписанта по mTLS. Передайте только публичные текущие листы в `databaseReference.openBao.servingCertificate` и `databaseReference.openBao.leaseSigner.servingCertificate`. Для обоих соединений сохраняется привязка к точному листу. При замене листа согласуйте новое закрепление с состоянием поколения привязки.
+
+Для WAL зарегистрируйте три независимых удостоверения в `walOwner.allowedCallers`. SPIFFE URI находится в сертификате соответствующего клиента, а его SHA-256 SPKI опубликован в `prt-iori/iori-d5-certificates-public`.
+
+| Роль WAL | Ключ публичного отпечатка | Суффикс URI после `spiffe://iori-kind.local/ns/prt-iori/sa/` |
+| --- | --- | --- |
+| `databaseReader` | `d5-reference-wal.spki.sha256` | `iori-database-reference-owner` |
+| `leaseSigner` | `d5-signer-wal.spki.sha256` | `iori-openbao-binding-lease` |
+| `leaseManager` | `d5-manager-wal.spki.sha256` | `iori-openbao-binding-lease-manager` |
+
+Во время регистрации заказа его владелец добавляет три отдельные роли выпуска сертификатов `d5-role-read-<digest>`, `d5-policy-read-<digest>` и `d5-issue-<digest>`. `digest` содержит первые 24 hex-символа SHA-256 от компактного JSON массива `[installationId, clusterId, namespaceUid, accountId, projectId, applicationId, environmentId, generation, requestId]`. Для каждого имени `<role>` выпустите в `prt-iori` Certificate `tls-<role>` с таким же `secretName`, CN `<role>`, ECDSA P-256 PKCS8, `rotationPolicy: Never` и назначениями `digital signature` и `client auth`. Issuer `bao-<role>` использует `/v1/auth/k8s-kind` с отдельной учётной записью `bao-<role>`. Разрешите контроллеру cert-manager TokenRequest для этой записи. Роль Kubernetes auth связывает только `prt-iori/bao-<role>` с аудиторией `vault://prt-iori/bao-<role>` и разрешает подпись исключительно на `pki-d5-binding-client/sign/<role>`. Промежуточный CA создаётся из общего корня OpenBao. Ограничьте каждую роль подписи её CN и ClientAuth. Уже выпущенная пара `tls-d5-mount-read` доставляет отдельное удостоверение чтения mount.
+
+При регистрации cert auth свяжите эти сертификаты с отдельными нативными ролями, ACL и entities, указанными в `openBao.mountRead` и `orders[].roleRead`, `orders[].policyRead`, `orders[].issue`. Чтение mount, чтение роли, чтение ACL и выпуск нативного токена сохраняют свои отдельные неизменные разрешения. Читатель ожидает Ready Certificate и Issuer с точной связью по имени, пути, учётной записи и CA. При запуске он проверяет CN, назначение и CA выпущенной пары.
 
 Подписант выпускает подтверждение только после записи срока действия в PostgreSQL и независимого подтверждения WAL. Привязка включает проверенные параметры конкретной роли и ACL OpenBao. За предельное время действия отвечает запись поколения, за неизменность нативной роли, ACL и mount отвечает установочный владелец OpenBao. Ключ подписанта, материал чтения метаданных и учётные данные для изменений OpenBao имеют раздельные назначения.
 
-Для действий установочного владельца включите `databaseOrder.leaseManagerEnabled` при создании реестра и задайте `walOwner.allowedCallers.leaseManager`. Для каждого действия используйте отдельное имя Helm-релиза. При активации передайте `openBaoBindingEnrollment.enrollmentsJSON` как файл. В массиве точных запросов `challenge` заполнен нулями. Передайте фактический mount accessor, отпечаток TLS OpenBao, установленные имена роли и ACL и параметры их действия. Файл с материалами менеджера должен содержать отдельные `wal.crt`, `wal.key` и `wal-ca.crt` в `openBaoBindingEnrollment.materialFiles`. Перед активацией требуется готовая нативная настройка OpenBao.
+Для действий установочного владельца включите `databaseOrder.leaseManagerEnabled` при создании реестра и задайте `walOwner.allowedCallers.leaseManager`. Для каждого действия используйте отдельное имя Helm-релиза. При активации передайте `openBaoBindingEnrollment.enrollmentsJSON` как файл. В массиве точных запросов `challenge` заполнен нулями. Передайте фактический mount accessor, отпечаток TLS OpenBao, установленные имена роли и ACL и параметры их действия. Менеджер получает свою пару WAL из `tls-d5-manager-wal`. Перед активацией требуется готовая нативная настройка OpenBao.
 
 ```bash
 helm install iori-ob-activate-first deploy/iori -n prt-iori --create-namespace --wait --wait-for-jobs --skip-crds \
@@ -214,22 +219,7 @@ helm install iori-proxy deploy/iori -n prt-iori --create-namespace --wait --skip
 
 Применяйте NetworkPolicy через сетевой плагин кластера. Создание и изменение Pod, сетевых политик и Gateway API в системных namespace `prt-iori` и `prt-envoy` доступны доверенным субъектам площадки. Группе операторов обслуживания достаточно доступа к именованному Pod и его `pods/exec`.
 
-Оператор передаёт личный токен и материалы mTLS одной команде через stdin. JSON содержит поля `ca`, `certificate`, `privateKey` и `token` со значениями в base64. Материалы остаются в памяти команды. Для диагностики синтаксиса из уже установленного Pod выполните:
-
-```bash
-kubectl -n prt-iori exec iori-admin-0 -- /iori admin --help
-```
-
-Для закрытия намерения передайте защищённый локальный JSON в stdin следующей команды:
-
-```bash
-kubectl -n prt-iori exec -i iori-admin-0 -- /iori admin vault-intent close \
-  --env "$ENV_ID" --intent "$INTENT_ID" --reason incident_stop --ticket "$TICKET_ID" \
-  --idempotency-key "$RETRY_KEY" --api-url https://internal-gw.prt-envoy.svc.cluster.local:10443 \
-  --peer-uri "$MAINTENANCE_SPIFFE_URI" --credentials-stdin < "$OPERATOR_CREDENTIALS_JSON"
-```
-
-Повтор использует тот же ключ и те же поля исходного запроса. Разрешение Kaname и запись аудита относятся к исходному оператору. [Контракт закрытия намерения](../../docs/deployment/platform.md#закрыть-зависшее-намерение-vault) · [RBAC для именованного Pod](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
+Аварийное закрытие намерения относится к [обслуживанию](../../docs/deployment/platform.md#закрыть-зависшее-намерение-vault). В приёмке чистого Kind оно не используется. Пользовательские операции выполняются через подключение к работающей консоли, без передачи закрытых ключей оператору.
 
 ### Пользовательская консоль в iori-admin-0
 
@@ -250,11 +240,11 @@ Pod направляет эти имена на установленный `Clus
 
 ## Контроллер назначений
 
-Релиз запускает `iori-controller reconcile` с отдельным ключом OAuth и mTLS. В `assignmentController` укажите закреплённый образ и его исходную ревизию, а в `enrollmentRelease` и `enrollmentSecret` передайте имена подготовительного Helm-релиза и начального Secret. Init-контейнер рабочей реплики выпускает ключ и проверяет проекцию неизменяемой квитанции. При перезапуске он проверяет тот же Secret и использует выпущенное удостоверение. Для входа контроллера в API включите его селектор в `api.peers.private`.
+Релиз запускает `iori-controller reconcile` в `prt-iori`. Укажите образ с digest и исходную ревизию. Контроллер использует свою ServiceAccount, короткоживущий токен Pod и `iori.federatedCredential`. Kaname проверяет привязку к Pod и выпускает удостоверение. Для mTLS используется отдельный клиентский сертификат. Чарт отклоняет `enrollmentRelease`, `enrollmentSecret`, `enrolledCredential` и `bearerFile`.
 
-В `assignmentController.materialFiles` передайте конфигурацию и файлы доверия. Укажите точные `environments` или `projectTemplates` с уже выданными Kaname Account и Project и профилями владельцев. Контроллер использует `stateDirectory=/var/lib/iori-controller/journal` и читает ключ и квитанцию из `/var/run/iori/controller-credential`. Поля `issuance` с `origin`, `caFile` и `spkiSha256`, `tokenKeys` и `maxTokenTtl` закрепляют выпуск короткоживущих удостоверений. Нативный init готовит закрытый каталог журнала в PVC. Helm ждёт готовности этого процесса и штатного выпуска ключа. Наблюдение успешно обработанных целей проверяется отдельно.
+В `assignmentController.materialFiles` передайте только открытый `config.json`. Сертификаты монтируются из выпусков cert-manager. Укажите точные `environments` или `projectTemplates` с идентификаторами Kaname и профилями владельцев. Состояние журнала хранится в `stateDirectory=/var/lib/iori-controller/journal`. Для получения удостоверения и чтения JWKS укажите отдельные адреса Kaname с закреплёнными CA и SPKI. Удалённый WorkloadPlan и операции управления владельцем используют отдельные клиентские сертификаты и URI.
 
-Для контроллера, который должен принять первое назначение без повторной установки, задайте `accountTemplate.owners` при пустых `environments` и `projectTemplates`. Профиль принимает `iori.enrolledCredential` или `iori.federatedCredential` и использует ключи доказательств владельцев и PVC журнала. В API укажите тот же Account, ServiceAccount, OAuth client ID и mTLS URI в `runtime.controllerProfilesFile` или установленной квитанции. При использовании файла профилей свяжите этот client ID с ID ServiceAccount в `runtime.privateKaname.serviceAccountClients`. В `runtime.controllerDiscoveryPeers` укажите точный URI SAN координатора. Установка содержит известный контроллер, поэтому `runtime.emptyControllerCatalog` и `coldStart` опустите.
+Для контроллера, который должен принять первое назначение без повторной установки, задайте `accountTemplate.owners` при пустых `environments` и `projectTemplates`. Профиль принимает `iori.federatedCredential` и использует ключи доказательств владельцев и PVC журнала. В API укажите тот же Account, ServiceAccount, OAuth client ID и mTLS URI в `runtime.controllerProfilesFile` или установленной квитанции. При использовании файла профилей свяжите этот client ID с ID ServiceAccount в `runtime.privateKaname.serviceAccountClients`. В `runtime.controllerDiscoveryPeers` укажите точный URI SAN координатора. Установка содержит известный контроллер, поэтому `runtime.emptyControllerCatalog` и `coldStart` опустите.
 
 Контроллер готов по первому успешному `ListAssignedProjects`, даже если ответ пуст. В каждом обходе он получает Project с собственным доступным назначением, читает `ListTargets` и перепроверяет цель через `GetTarget` перед обращением к владельцу. Kaname проверяет `v_get` на каждом Project и `readControllerTarget` на каждом Environment. Первое `pending_barrier` уже появляется в обходе. Отзыв проектного права убирает Project, а отзыв права на Environment закрывает чтение цели в доступном Project. Имя или ID будущего Project в values не требуется.
 
@@ -294,26 +284,10 @@ helm install iori-controller deploy/iori -n prt-iori --create-namespace --wait -
   --set-string walAdmission.profile=kind-single-node
 ```
 
-Для допуска профиля проверьте вызов приватного API с выпущенным токеном, обновление токена при продолжении работы и восстановление обработки назначения с того же PVC. [Регистрация с помощью Helm](../kind-mvp/prerequisites/helm/kaname-controller-enrollment/README.md)
+Для допуска профиля проверьте вызов приватного API с выпущенным токеном, обновление токена при продолжении работы и восстановление обработки назначения с того же PVC. [Установка через Helm](../../docs/deployment/openbao-kind.md)
 
 ## Один релиз для компонентов Iori
 
-Опишите выбранные роли в JSON в виде объекта «роль рендерера → список аргументов». Образы берутся из проверенного паспорта выпуска, параметры площадки задаются отдельно. Ниже пример для API и портала в Kind. Добавьте `controller` и адаптеры с конфигурациями вашей установки по [порядку установки платформы](../../docs/deployment/platform.md). Имя и namespace используемых Secret, PVC, RBAC и сетевых пиров должны совпадать с подготовленными ресурсами.
+Для чистого Kind используйте [последовательность установки и проверки стенда](../../docs/deployment/openbao-kind.md). В финальном релизе `prt-iori/iori` штатные шаблоны создают API, контроллер назначений, прокси, контроллер прав и Pod `admin`. Список `components` остаётся пустым. Чарт отклоняет объекты `Secret` и списки ресурсов в этом поле.
 
-```json
-{
-  "api": ["--image-repository", "localhost/iori/iori-api", "--secret", "iori-api-material", "--replicas", "1"],
-  "portal": ["--image-repository", "localhost/iori/iori-portal", "--secret", "iori-portal-material"]
-}
-```
-
-```bash
-python3 deploy/iori/render-values.py --release "$IORI_BUNDLE/release.json" \
-  --namespace iory-system profiles.json > iori-components.json
-helm upgrade --install iori deploy/iori --namespace iory-system --create-namespace \
-  -f iori-components.json --wait --timeout 5m
-kubectl -n iory-system logs deployment/iori-api -c iori-migrate
-kubectl -n iory-system rollout status deployment/iori-api
-```
-
-`iori-migrate` запускается первым в Pod API с тем же образом по digest. Он монтирует отдельный Secret, применяет миграции и завершается. При ошибке миграции Kubernetes повторяет запуск init-контейнера. Основной контейнер подключается к базе только после его успешного завершения.
+В Pod API Agent подготавливает материалы в памяти. Init-контейнер `iori-migrate` из того же образа, что и API, подключается к CNPG с отдельным клиентским сертификатом. Ошибка миграции блокирует запуск API. Права записи требуют действующего `WALAdmission`. После последней команды установки переходите к проверке через `admin`.

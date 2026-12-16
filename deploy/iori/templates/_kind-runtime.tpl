@@ -21,8 +21,6 @@
 {{- define "iori.apiServiceAccount" -}}
 {{- if (include "iori.apiOpenBaoKeys" . | fromJson) -}}
 iori-api
-{{- else if .cliLogin -}}
-iori-api-oauth-enrollment
 {{- else if include "iori.singleReleaseKindDatabase" .root -}}
 iori-api-database-clients
 {{- end -}}

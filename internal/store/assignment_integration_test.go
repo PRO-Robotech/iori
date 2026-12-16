@@ -48,12 +48,12 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 			t.Errorf("remove assignment fixture role: %v", err)
 		}
 	})
-	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_w4_store_runtime`)
 	admin := reservationFixturePool(t, socket, adminRole, database)
 	seedDL01ReservationFixture(t, admin)
 	if err := Migrate(ctx, admin); err != nil {
 		t.Fatal(err)
 	}
+	reservationFixtureExec(t, cluster, `GRANT iori_runtime TO iori_w4_store_runtime`)
 	reservationFixtureExec(t, admin, `
 		INSERT INTO iori.applications (account_id, project_id, application_id, name, confirmed)
 		VALUES ('fixture-account','assignment-project','assignment-app','assignment-app',true),

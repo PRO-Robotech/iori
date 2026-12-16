@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify cold-install values and file-backed API runtime key configuration."""
 
-import base64
+from base64 import b64encode
 import json
 from pathlib import Path
 import unittest
@@ -23,7 +23,7 @@ RINGS = {
 }
 
 
-def runtime_values(config=None, binary=None):
+def runtime_values(config=None):
     return {
         "postgresql": {"enabled": False},
         "walAdmission": {"enabled": False},
@@ -32,8 +32,9 @@ def runtime_values(config=None, binary=None):
             "image": "registry.example.test/iori-api@sha256:" + "a" * 64,
             "sourceRevision": "b" * 40,
             "generateRuntimeKeys": True,
+            "baoCertificates": {"enabled": True},
+            "database": {"kindGenesis": True},
             "materialFiles": {"config.json": json.dumps(config if config is not None else {"version": 1})},
-            "materialBinaryFiles": binary or {},
         },
     }
 
@@ -45,6 +46,34 @@ def install_openbao_ca(test):
                      "labels": {"app.kubernetes.io/managed-by": "Helm"}},
         "data": {"ca.crt": OPENBAO_CA},
     }, "openbao-materials")
+
+
+def install_api_issuer_trust(test):
+    test.add_installed_resource("ConfigMap", {
+        "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+        "metadata": {"name": "bao-certificates-trust", "namespace": fixture.NAMESPACE},
+        "data": {issuer + ".ca.crt": OPENBAO_CA for issuer in (
+            "kaname-server", "public-gateway", "backend-servers", "candidate-client",
+            "controller-client", "operator-client", "workload-status", "wal-client",
+        )},
+    }, "bao-certificates")
+
+
+def install_api_runtime_fixture(test, config=None):
+    wal, _, admission, intake = test.install_wal_fixture(owner="iori-wal-owner")
+    wal["proxy"]["enabled"] = False
+    wal["registryOwner"]["enabled"] = False
+    docs = test.render(wal, release="iori-wal-owner")
+    deployment = docs["Deployment", "iori-wal-owner"]
+    deployment["metadata"]["generation"] = 1
+    deployment["status"] = {"observedGeneration": 1, "replicas": 1, "readyReplicas": 1,
+                            "updatedReplicas": 1, "availableReplicas": 1}
+    test.add_installed_resource("Deployment", deployment, "iori-wal-owner")
+    admission["metadata"].update(generation=2, resourceVersion="12")
+    admission["spec"].update(active=True, generation="1",
+                             genesisIntakeIdentity=json.loads(intake["data"]["intake.json"])["identity"])
+    install_api_issuer_trust(test)
+    return {**runtime_values(config), "walAdmission": wal["walAdmission"], "walOwner": wal["walOwner"]}
 
 
 class ColdInstallValues(fixture.ProxyRenderTests):
@@ -76,13 +105,15 @@ class ColdInstallValues(fixture.ProxyRenderTests):
         self.assertEqual(values["registryOwner"]["projectScopes"], [])
 
     def test_reads_the_three_key_rings_from_openbao_agent_files(self):
+        values = install_api_runtime_fixture(self)
         install_openbao_ca(self)
-        resources = self.render(runtime_values(), release="iori")
-        material = resources["Secret", "iori-api-material"]
+        resources = self.render(values, release="iori")
+        self.assertFalse([name for kind, name in resources if kind == "Secret"])
+        material = resources["ConfigMap", "iori-api-config"]
         self.assertTrue(material["immutable"])
         files = material["data"]
         self.assertEqual(set(files), {"config.json"})
-        cfg = json.loads(base64.b64decode(files["config.json"], validate=True))
+        cfg = json.loads(files["config.json"])
         for field, filename in RINGS.items():
             with self.subTest(field=field):
                 self.assertEqual(cfg[field], {
@@ -90,31 +121,39 @@ class ColdInstallValues(fixture.ProxyRenderTests):
                 })
 
     def test_disallows_overwriting_existing_key_rings_files_or_upgrading(self):
+        values = install_api_runtime_fixture(self, {"version": 1, "cursorKeys": {}})
         install_openbao_ca(self)
-        self.render(runtime_values(config={"version": 1, "cursorKeys": {}}), release="iori", expected="owns cursorKeys")
-        values = runtime_values()
-        values["api"]["materialFiles"]["preconditions-v1.key"] = "fixture"
-        self.render(values, release="iori", expected="owns preconditionKeys")
-        self.render(runtime_values(), release="iori", upgrade=True, expected="requires a fresh install")
+        files = values["api"]["materialFiles"]
+        self.render(values, release="iori", expected="owns cursorKeys")
+        files["config.json"] = '{"version":1}'
+        files["preconditions-v1.key"] = "fixture"
+        self.render(values, release="iori", expected="accepts only config.json and controller-profiles.json")
+        del files["preconditions-v1.key"]
+        self.render(values, release="iori", upgrade=True, expected="requires a fresh install")
 
-    def test_binary_material_can_only_name_the_packaged_public_registration_descriptor(self):
+    def test_binary_material_comes_from_the_chart(self):
+        values = install_api_runtime_fixture(self)
         install_openbao_ca(self)
         descriptor = (CHART / "files/kind/kaname-registration.pb").read_bytes()
-        encoded = base64.b64encode(descriptor).decode()
-        docs = self.render(runtime_values(binary={"kaname-api.pb": encoded}), release="iori")
-        data = docs["Secret", "iori-api-material"]["data"]
-        self.assertEqual(base64.b64decode(data["kaname-api.pb"], validate=True), descriptor)
-        arbitrary = base64.b64encode(b"synthetic-private-input").decode()
-        for name in ("preconditions-v1.key", "other.pb", "kaname-api.pb"):
-            with self.subTest(name=name):
-                expected = "must match the public descriptor" if name == "kaname-api.pb" else "accepts only the packaged public"
-                self.render(runtime_values(binary={name: arbitrary}), release="iori", expected=expected)
-        disabled = runtime_values(binary={"other.pb": arbitrary})
-        disabled["api"]["enabled"] = False
-        self.render(disabled, release="iori", server=False, expected="accepts only the packaged public")
-        inline_descriptor = runtime_values()
-        inline_descriptor["api"]["materialFiles"]["kaname-api.pb"] = "synthetic-private-input"
-        self.render(inline_descriptor, release="iori", expected="rejects an inline Kaname registration descriptor")
+        pinned = b64encode(descriptor).decode()
+        arbitrary = b64encode(b"synthetic-private-input").decode()
+        for name, contents in (("preconditions-v1.key", arbitrary), ("other.pb", arbitrary),
+                               ("kaname-api.pb", arbitrary), ("kaname-api.pb", pinned)):
+            with self.subTest(name=name, matches_packaged_descriptor=contents == pinned):
+                values["api"]["materialBinaryFiles"] = {name: contents}
+                self.render(values, release="iori", expected="does not accept api.materialBinaryFiles")
+        del values["api"]["materialBinaryFiles"]
+        values["api"]["materialFiles"]["kaname-api.pb"] = "synthetic-private-input"
+        self.render(values, release="iori", expected="accepts only config.json and controller-profiles.json")
+
+    def test_disabled_api_rejects_private_material_in_release_values(self):
+        values = runtime_values()
+        values["api"].update(enabled=False, baoCertificates={"enabled": False}, database={"kindGenesis": False},
+                             materialBinaryFiles={"other.pb": b64encode(b"fixture").decode()})
+        self.render(values, release="iori", server=False, expected="does not accept api.materialBinaryFiles")
+        del values["api"]["materialBinaryFiles"]
+        values["api"]["materialFiles"]["config.json"] = '{"nested":{"clientSecret":"fixture"}}'
+        self.render(values, release="iori", server=False, expected="inline credentials are forbidden")
 
 
 def load_tests(loader, _tests, _pattern):

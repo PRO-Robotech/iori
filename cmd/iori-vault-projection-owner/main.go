@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -78,6 +79,7 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		}
 		defer func() { _ = clearReadiness(readiness) }()
 	}
+	fastRetry := false
 	for ctx.Err() == nil {
 		// This pass covers every hint received before it starts.
 		select {
@@ -96,7 +98,15 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		if reconcileErr != nil {
 			report(reconcileErr)
 		}
-		if !waitForReconcile(ctx, interval, wakeups) {
+		// These outcomes confirm that the journal closed the fence. A fresh
+		// full pass can recover promptly even if no other wakeup arrives.
+		fastRetry = !fastRetry && (errors.Is(reconcileErr, vaultprojection.ErrProjectionUnchanged) ||
+			errors.Is(reconcileErr, vaultprojection.ErrProjectionSettledWithoutProof))
+		delay := interval
+		if fastRetry {
+			delay = min(delay, reconcileWakeupDelay)
+		}
+		if !waitForReconcile(ctx, delay, wakeups) {
 			return nil
 		}
 	}

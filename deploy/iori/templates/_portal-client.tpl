@@ -14,78 +14,52 @@
 {{- end -}}
 
 {{- define "iori.portalClientID" -}}
-{{- $root := index . 0 -}}
-{{- $name := index . 1 -}}
-{{- $issuer := index . 2 -}}
-{{- $audience := index . 3 -}}
-{{- $origin := index . 4 -}}
-{{- $owner := "" -}}
-{{- $apiOrigin := "" -}}
-{{- if gt (len .) 5 -}}
-  {{- $owner = index . 5 -}}
-  {{- $apiOrigin = index . 6 -}}
-{{- end -}}
+{{- $root := .root -}}
+{{- $name := .receipt -}}
 {{- $namespace := $root.Release.Namespace -}}
-{{- $dns := `^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$` -}}
-{{- if not (and (kindIs "string" $name) (regexMatch $dns $name) (le (len $name) 253)) -}}
-{{- fail "portal OAuth enrollment lookup requires one exact Secret name in the release namespace" -}}
+{{- if not (and (kindIs "string" $name) (regexMatch `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` $name)
+                .issuer .audience .origin .apiOrigin .release $root.Values.installationId) -}}
+  {{- fail "portal OAuth requires a public receipt name and exact installation, release, issuer, audience and origins" -}}
 {{- end -}}
-{{- if not (and (kindIs "string" $issuer) $issuer (kindIs "string" $audience) $audience
-                (kindIs "string" $origin) $origin $root.Values.installationId) -}}
-{{- fail "portal OAuth enrollment lookup requires the installed issuer, audience and portal origin" -}}
+{{- $receipt := lookup "v1" "ConfigMap" $namespace $name | default dict -}}
+{{- $meta := $receipt.metadata | default dict -}}
+{{- $data := $receipt.data | default dict -}}
+{{- $annotations := $meta.annotations | default dict -}}
+{{- if not (and (eq $receipt.apiVersion "v1") (eq $receipt.kind "ConfigMap") $receipt.immutable
+                (eq $meta.name $name) (eq $meta.namespace $namespace) $meta.uid (not $meta.deletionTimestamp)
+                (empty $receipt.binaryData) (eq (len $data) 1)
+                (eq (get ($meta.labels | default dict) "iori.pro-robotech.io/installation-id") $root.Values.installationId)
+                (eq (get $annotations "iori.pro-robotech.io/portal-release") .release)
+                (eq (get $annotations "iori.pro-robotech.io/kaname-issuer") .issuer)
+                (eq (get $annotations "iori.pro-robotech.io/kaname-audience") .audience)
+                (eq (get $annotations "iori.pro-robotech.io/portal-oauth-callback") (printf "%s/cli/v1/oauth/callback" .origin))
+                (eq (get $annotations "iori.pro-robotech.io/portal-api-origin") .apiOrigin)
+                (regexMatch `^oic-[0-9abcdefghjkmnpqrstvwxyz]{17}$` (get $data "client-id"))) -}}
+  {{- fail "portal OAuth requires an immutable public receipt bound to this installation, release, issuer, audience and callback" -}}
 {{- end -}}
-{{- /* The bootstrap release owns enrollment and Secret publication. Read only the exact projected Secret. */ -}}
-{{- $enrollment := lookup "v1" "Secret" $namespace $name -}}
-{{- if not $enrollment -}}
-{{- fail "portal OAuth enrollment Secret is missing: install the bootstrap release first and enable server lookup, or provide the explicit confidential client ID" -}}
-{{- end -}}
-{{- $metadata := $enrollment.metadata | default dict -}}
-{{- $annotations := $metadata.annotations | default dict -}}
-{{- $labels := $metadata.labels | default dict -}}
-{{- $data := $enrollment.data | default dict -}}
-{{- if not (and (eq $enrollment.apiVersion "v1") (eq $enrollment.kind "Secret") (eq $enrollment.type "Opaque")
-  (kindIs "bool" $enrollment.immutable) $enrollment.immutable
-  (eq $metadata.name $name) (eq $metadata.namespace $namespace) (not $metadata.deletionTimestamp)
-  (eq (get $labels "iori.pro-robotech.io/portal-client-ready") "true")
-  (eq (get $labels "iori.pro-robotech.io/installation-id") $root.Values.installationId)
-  (eq (get $annotations "iori.pro-robotech.io/kaname-issuer") $issuer)
-  (eq (get $annotations "iori.pro-robotech.io/kaname-audience") $audience)
-  (eq (get $annotations "iori.pro-robotech.io/portal-oauth-callback") (printf "%s/cli/v1/oauth/callback" $origin))
-  (eq (len $data) 2) (kindIs "string" (get $data "client-id")) (not (empty (get $data "client-id")))
-  (kindIs "string" (get $data "oauth-client-secret")) (not (empty (get $data "oauth-client-secret")))) -}}
-{{- fail "portal OAuth enrollment Secret must be ready, immutable and scoped to this installation, issuer, audience and callback" -}}
-{{- end -}}
-{{- if and $owner (not (and (eq (get $annotations "meta.helm.sh/release-name") $owner)
-    (eq (get $annotations "meta.helm.sh/release-namespace") $namespace) (eq (get $labels "app.kubernetes.io/managed-by") "Helm"))) -}}
-  {{- fail "public OAuth enrollment Secret must belong to the installed portal release" -}}
-{{- end -}}
-{{- if and $owner (or (not $apiOrigin) (ne (get $annotations "iori.pro-robotech.io/portal-api-origin") $apiOrigin)) -}}
-  {{- fail "public OAuth enrollment Secret must match the installed portal API origin" -}}
-{{- end -}}
-{{- $encoded := get $data "client-id" -}}
-{{- $clientID := $encoded | b64dec -}}
-{{- if not (and (regexMatch `^oic-[0-9a-hjkmnp-tv-z]{17}$` $clientID) (eq ($clientID | b64enc) $encoded)) -}}
-{{- fail "portal OAuth enrollment Secret contains an invalid confidential client ID" -}}
-{{- end -}}
-{{- $clientID -}}
+{{- get $data "client-id" -}}
 {{- end -}}
 
 {{- define "iori.vaultPortalClientIDs" -}}
 {{- $root := .root -}}
 {{- $enrollment := $root.Values.vaultRoute.portalEnrollment -}}
 {{- $portal := $root.Values.portal | default dict -}}
-{{- if not (and $root.Values.vaultRoute.enabled (kindIs "map" $enrollment) (eq (len $enrollment) 2)
-                (hasKey $enrollment "secretName") (hasKey $enrollment "portalOrigin")
-                $portal.enabled (not $portal.loginOnly) (not $portal.kaname.clientId)) -}}
-  {{- fail "vaultRoute.portalEnrollment requires the primary portal with an enrolled client and the distinct Vault portal Secret and origin" -}}
+{{- if not (and $root.Values.vaultRoute.enabled (kindIs "map" $enrollment) (eq (len $enrollment) 3)
+                $enrollment.receiptName $enrollment.portalOrigin $enrollment.portalRelease
+                $portal.enabled (not $portal.loginOnly) $portal.oauthReceipt) -}}
+  {{- fail "vaultRoute.portalEnrollment requires distinct public receipts and origins for the primary and Vault portals" -}}
 {{- end -}}
-{{- $publicSecret := (index $portal.materialFiles "oauth-client-secret").secretName -}}
+{{- $publicRelease := $portal.externalRelease | default $root.Release.Name -}}
 {{- if not (and (eq $portal.kaname.issuer .issuer) (ne $portal.kaname.audience .audience)
-                (ne $portal.origin $enrollment.portalOrigin) (ne $publicSecret $enrollment.secretName)) -}}
-  {{- fail "the two portal enrollments must use the same issuer with distinct origins, audiences and Secrets" -}}
+                (ne $portal.origin $enrollment.portalOrigin) (ne $portal.oauthReceipt $enrollment.receiptName)
+                (ne $publicRelease $enrollment.portalRelease)) -}}
+  {{- fail "the two portal enrollments must use the same issuer with distinct releases, origins, audiences and receipts" -}}
 {{- end -}}
-{{- $public := include "iori.portalClientID" (list $root $publicSecret .issuer $portal.kaname.audience $portal.origin ($portal.externalRelease | default "") $portal.apiOrigin) -}}
-{{- $vault := include "iori.portalClientID" (list $root $enrollment.secretName .issuer .audience $enrollment.portalOrigin) -}}
+{{- $common := dict "root" $root "issuer" .issuer "apiOrigin" $portal.apiOrigin -}}
+{{- $public := include "iori.portalClientID" (merge (dict "receipt" $portal.oauthReceipt "audience" $portal.kaname.audience
+      "origin" $portal.origin "release" $publicRelease) $common) -}}
+{{- $vault := include "iori.portalClientID" (merge (dict "receipt" $enrollment.receiptName "audience" .audience
+      "origin" $enrollment.portalOrigin "release" $enrollment.portalRelease) $common) -}}
 {{- if eq $public $vault -}}
   {{- fail "the two enrollments must have independent OAuth client IDs" -}}
 {{- end -}}
@@ -112,10 +86,11 @@
 {{- $portal := .Values.portal -}}
 {{- $release := $portal.externalRelease -}}
 {{- $namespace := .Release.Namespace -}}
-{{- if not (and $portal.enabled .Values.api.enabled (not $portal.loginOnly) (not (hasKey $portal "enrollment"))
-                (not (hasKey $portal "transportFiles")) (kindIs "string" $release) (ne $release .Release.Name)
+{{- if not (and $portal.enabled .Values.api.enabled (not $portal.loginOnly)
+                (not (hasKey $portal "certificates")) (not (hasKey $portal "publicFiles"))
+                (kindIs "string" $release) (ne $release .Release.Name)
                 (regexMatch `^[a-z0-9]([a-z0-9-]{0,51}[a-z0-9])?$` $release)
-                (kindIs "map" $portal.kaname) (not $portal.kaname.clientId)) -}}
+                (kindIs "map" $portal.kaname) (not (hasKey $portal.kaname "clientId"))) -}}
   {{- fail "portal.externalRelease requires an API release and the separately installed public portal profile" -}}
 {{- end -}}
 {{- $name := "iori-portal" -}}
@@ -148,9 +123,98 @@
                 (eq (dig "namespaceSelector" "matchLabels" "kubernetes.io/metadata.name" "" $source) $peer.namespace)) -}}
   {{- fail "portal.externalRelease must accept traffic from the configured Gateway proxy" -}}
 {{- end -}}
-{{- $client := dig "materialFiles" "oauth-client-secret" (dict) $portal -}}
-{{- if ne ($client.key | default "") "oauth-client-secret" -}}
-  {{- fail "portal.externalRelease requires the public portal enrollment Secret" -}}
+{{- $_ := include "iori.portalClientID" (dict "root" . "receipt" $portal.oauthReceipt "issuer" $portal.kaname.issuer
+    "audience" $portal.kaname.audience "origin" $portal.origin "apiOrigin" $portal.apiOrigin "release" $release) -}}
 {{- end -}}
-{{- $_ := include "iori.portalClientID" (list . $client.secretName $portal.kaname.issuer $portal.kaname.audience $portal.origin $release $portal.apiOrigin) -}}
+
+{{- define "iori.standalonePortalCertificate" -}}
+{{- $name := .name -}}
+{{- $lane := .lane -}}
+{{- $label := `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$` -}}
+{{- if not (and (kindIs "string" $name) (regexMatch $label $name)) -}}
+  {{- fail (printf "portal.certificates.%s requires a Certificate name" $lane) -}}
+{{- end -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" .namespace $name | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $issuerRef := $spec.issuerRef | default dict -}}
+{{- $usage := ternary "server auth" "client auth" (eq $lane "https") -}}
+{{- $oppositeUsage := ternary "client auth" "server auth" (eq $lane "https") -}}
+{{- if not (and (eq $certificate.apiVersion "cert-manager.io/v1") (eq $certificate.kind "Certificate")
+                (eq (dig "metadata" "name" "" $certificate) $name) (eq (dig "metadata" "namespace" "" $certificate) .namespace)
+                (dig "metadata" "uid" "" $certificate) (not (dig "metadata" "deletionTimestamp" "" $certificate))
+                (regexMatch $label ($spec.secretName | default ""))
+                (eq (dig "privateKey" "rotationPolicy" "" $spec) "Always")
+                (kindIs "slice" $spec.usages) (has $usage $spec.usages) (not (has $oppositeUsage $spec.usages))
+                (not $spec.isCA) (eq $issuerRef.kind "Issuer") (eq $issuerRef.group "cert-manager.io")
+                (regexMatch $label ($issuerRef.name | default ""))) -}}
+  {{- fail (printf "portal.certificates.%s requires a cert-manager Certificate with a dedicated %s key and rotationPolicy Always" $lane $usage) -}}
+{{- end -}}
+{{- $issuer := lookup "cert-manager.io/v1" "Issuer" .namespace $issuerRef.name | default dict -}}
+{{- $vault := dig "spec" "vault" (dict) $issuer -}}
+{{- if not (and (eq $issuer.apiVersion "cert-manager.io/v1") (eq $issuer.kind "Issuer")
+                (eq (dig "metadata" "name" "" $issuer) $issuerRef.name) (eq (dig "metadata" "namespace" "" $issuer) .namespace)
+                (dig "metadata" "uid" "" $issuer) (not (dig "metadata" "deletionTimestamp" "" $issuer))
+                (eq $vault.server "https://openbao.prt-openbao.svc.cluster.local:8200")
+                (regexMatch `^pki-[a-z0-9-]+/sign/[a-z0-9-]+$` ($vault.path | default ""))
+                (eq (dig "auth" "kubernetes" "mountPath" "" $vault) "/v1/auth/k8s-kind")
+                (dig "auth" "kubernetes" "serviceAccountRef" "name" "" $vault)) -}}
+  {{- fail (printf "portal.certificates.%s requires an installed OpenBao-backed cert-manager Issuer" $lane) -}}
+{{- end -}}
+{{- dict "secretName" $spec.secretName | toJson -}}
+{{- end -}}
+
+{{- define "iori.standalonePortalAgentHCL" -}}
+log_level = "warn"
+exit_after_auth = true
+
+vault {
+  address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+  ca_cert = "/etc/iori-openbao-agent/ca.crt"
+}
+
+auto_auth {
+  method "kubernetes" {
+    mount_path = "auth/k8s-kind"
+    config = {
+      role = {{ printf "%s-reader" .name | quote }}
+      token_path = "/etc/iori-openbao-identity/token"
+    }
+  }
+}
+
+template_config {
+  exit_on_retry_failure = true
+}
+
+{{- $path := printf "platform-secrets/data/prt-iori/standalone-portal/%s/v1/credentials" .name }}
+{{- $check := printf `{{ $credential := .Data.data }}{{ if or (ne (printf "%%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (ne $credential.client_id %q) (not (sprig_regexMatch "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$" $credential.client_secret)) }}{{ sprig_fail "OpenBao credentials do not match the standalone portal receipt" }}{{ end }}{{ $credential.client_secret }}` .clientID }}
+template {
+  destination = {{ printf "%s/oauth-client-secret" .mount | quote }}
+  contents = {{ printf "{{ with secret %q }}%s{{ end }}" $path $check | quote }}
+  create_dest_dirs = false
+  error_on_missing_key = true
+  perms = "0400"
+  backup = false
+}
+{{- end -}}
+
+{{- define "iori.standalonePortalAgent" -}}
+{{- $role := printf "%s-reader" .name -}}
+{{- $data := dict "agent.hcl" (include "iori.standalonePortalAgentHCL" .) "ca.crt" (include "iori.openBaoAgentCA" .root) -}}
+{{- $name := printf "%s-agent-%s" $role (toJson $data | sha256sum | trunc 12) -}}
+{{- $config := dict "apiVersion" "v1" "kind" "ConfigMap" "metadata" (dict "name" $name "namespace" .root.Release.Namespace)
+                    "immutable" true "data" $data -}}
+{{- $mount := include "iori.openBaoKeysMount" . -}}
+{{- $container := include "iori.openBaoAgentContainer" (dict "mount" $mount "oauth" (dict)) | fromYaml -}}
+{{- $mounts := list -}}
+{{- range $container.volumeMounts -}}
+  {{- if ne .name "openbao-keys" -}}{{- $mounts = append $mounts . -}}{{- end -}}
+{{- end -}}
+{{- $_ := set $container "volumeMounts" (append $mounts (dict "name" "portal-oauth" "mountPath" .mount)) -}}
+{{- $volumes := list -}}
+{{- range (include "iori.openBaoAgentVolumes" (dict "name" $name "role" $role "oauth" (dict)) | fromYamlArray) -}}
+  {{- if ne .name "openbao-keys" -}}{{- $volumes = append $volumes . -}}{{- end -}}
+{{- end -}}
+{{- $volumes = append $volumes (dict "name" "portal-oauth" "emptyDir" (dict "medium" "Memory" "sizeLimit" "1Mi")) -}}
+{{- dict "configMap" $config "container" $container "volumes" $volumes | toJson -}}
 {{- end -}}

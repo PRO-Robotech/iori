@@ -203,6 +203,27 @@ func (noSnapshotAudit) ReadPodCreateAudit(context.Context, kubeobserve.UID) ([]b
 	return nil, ErrLaunchUnavailable
 }
 
+type unusedOrdinaryCommandReader struct{ InstalledDeploymentReader }
+
+func TestOrdinarySnapshotRequiresAConfirmedLaunch(t *testing.T) {
+	ctx := WithOrdinaryProofDiagnostic(t.Context())
+	sampler := &SnapshotSampler{
+		Renderer: &deploymentrender.Renderer{},
+		OrdinaryDeployment: &OrdinaryDeploymentObservation{
+			Kubernetes: &kubeobserve.RoutedDeploymentReader{},
+			Command:    unusedOrdinaryCommandReader{},
+		},
+		Authority: snapshotAuthorityFunc(func(context.Context, workloadfence.Key, string, string) error { return nil }),
+	}
+	window, err := sampler.Begin(ctx)
+	if !errors.Is(err, ErrLaunchUnavailable) || !window.NotBefore().IsZero() || !window.ExpiresAt().IsZero() {
+		t.Fatalf("missing approved launch opened an ordinary window: %v, %v", window.NotBefore(), err)
+	}
+	if step, _, _ := OrdinaryProofDiagnostic(ctx); step != "active_launch" {
+		t.Fatalf("ordinary proof step = %q", step)
+	}
+}
+
 func TestClosingSnapshotCancelsHistoryWhenFreshLaunchFails(t *testing.T) {
 	watchStarted := make(chan struct{})
 	watchStopped := make(chan struct{})

@@ -157,6 +157,17 @@ func TestDatabaseReferenceInstalledAuthoritiesLoadDedicatedIdentities(t *testing
 	if err := databaseReferenceSeparateIdentities(reserved, caller, plan.leaseKey, clientIdentity, overlap); err == nil {
 		t.Fatal("lease client key was accepted as a different installation identity")
 	}
+	issued := cfg.Orders[0].Issue
+	cfg.Orders[0].Issue.CertificateCommonName = "unrelated-identity"
+	if _, err := cfg.installedAuthorities(plan); err == nil {
+		t.Fatal("installed profile accepted a certificate with a different enrollment CN")
+	}
+	foreignCA, _ := writeTLSFiles(t, protectedFixtureDir(t))
+	cfg.Orders[0].Issue = issued
+	cfg.Orders[0].Issue.CertificateCAFile = foreignCA
+	if _, err := cfg.installedAuthorities(plan); err == nil {
+		t.Fatal("installed profile accepted an enrolled CN signed by a different CA")
+	}
 	cfg.Orders[0].Issue = cfg.Orders[0].RoleRead
 	if _, err := cfg.installedAuthorities(plan); err == nil {
 		t.Fatal("installed profile accepted one OpenBao identity for multiple paths")
@@ -218,7 +229,11 @@ func (a databaseReferenceTestAuthority) credential(t *testing.T, name string, se
 		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Minute),
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}
-	raw, err := x509.CreateCertificate(rand.Reader, leaf, leaf, public, private)
+	ca, err := tls.LoadX509KeyPair(a.ca, a.caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := x509.CreateCertificate(rand.Reader, leaf, ca.Leaf, public, ca.PrivateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,6 +242,7 @@ func (a databaseReferenceTestAuthority) credential(t *testing.T, name string, se
 		t.Fatal(err)
 	}
 	return databaseReferenceCertificate{Role: name, Policy: "policy-" + name, EntityID: entity,
+		CertificateCommonName: name, CertificateCAFile: a.ca,
 		CertificateFile: writeFile(t, a.dir, name+".crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw}), 0644),
 		KeyFile:         writeFile(t, a.dir, name+".key", pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600)}
 }

@@ -99,6 +99,11 @@ COMMAND_NOTICE = re.compile(
 # The CLI has a 115-second recovery budget. Leave time for preparing a command,
 # opening the private journal, and delivering its final console frame.
 VAULT_MUTATION_TIMEOUT = 135
+VAULT_RECOVERY_UNAVAILABLE = re.compile(
+    rb"Iori Vault recovery stopped after ([1-9][0-9]?) request\(s\), "
+    rb"(?:another full request does not fit in the remaining time|attempt limit reached|time budget reached)"
+    rb": Iori request failed \(HTTP 503, DEPENDENCY_UNAVAILABLE\)"
+)
 VAULT_MUTATION_NOTICE = re.compile(COMMAND_NOTICE.pattern + rb"|Iori Vault retrying the saved intent")
 ASSIGNMENT_INTENT = "assignment.intent.json"
 ASSIGNMENT_INTENT_NOTICE = re.compile(rb"Iori intent file /\S*/assignment\.intent\.json")
@@ -284,6 +289,12 @@ class AdminStream:
             failure = lines[0]
             if status_read and failure in STATUS_TRANSPORT_ERRORS:
                 raise StatusUnavailable("worker status read is temporarily unavailable")
+            if notices is VAULT_MUTATION_NOTICE:
+                exhausted = VAULT_RECOVERY_UNAVAILABLE.fullmatch(failure)
+                if exhausted:
+                    raise AcceptanceFailure(
+                        f"Vault dependency still unavailable after {int(exhausted.group(1))} requests (HTTP 503)"
+                    )
             if failure in CONSOLE_FAILURES:
                 raise AcceptanceFailure(CONSOLE_FAILURES[failure])
         entries = [line for line in lines if line.startswith(b"{") and line.endswith(b"}")]
@@ -422,10 +433,17 @@ def worker_spec(image, *, bindings=None):
         worker["args"] = {"values": ["3600"]}
     else:
         worker["bindings"] = bindings
+        worker["readinessProbe"] = {"port": 8080, "path": "/ready"}
         worker["command"] = {"values": ["/bin/sh"]}
+        # The pinned Alpine image includes BusyBox nc. Serve a fixed, empty
+        # HTTP response only after checking both pinned values. Never pass
+        # bindings to the listener or copy a request into the container log.
         worker["args"] = {"values": ["-ec", (
-            'test "${#SMOKE_SECRET}" -eq 32 && test "${#SMOKE_CONFIG}" -eq 8 '
-            "&& echo iori-bindings-ok && exec /bin/sleep 3600"
+            'test "${#SMOKE_SECRET}" -eq 32; test "${#SMOKE_CONFIG}" -eq 8; '
+            "unset SMOKE_SECRET SMOKE_CONFIG; echo iori-bindings-ok; "
+            "while true; do "
+            r"printf 'HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "
+            "| /usr/bin/nc -l -p 8080 -w 2 >/dev/null 2>&1 || sleep 1; done"
         )]}
     return {"schemaVersion": "1", "components": [worker]}
 

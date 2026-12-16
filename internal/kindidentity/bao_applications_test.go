@@ -12,6 +12,89 @@ import (
 	"testing"
 )
 
+func TestProjectionPlanPreparesD5DatabaseMounts(t *testing.T) {
+	plan := nativeApplicationTestPlan(t)
+	want := []struct {
+		path string
+		data map[string]any
+	}{
+		{"sys/mounts/iori-d5-kv", map[string]any{"type": "kv", "options": map[string]any{"version": "2"}}},
+		{"sys/auth/iori-d5-cert", map[string]any{"type": "cert", "local": false, "config": map[string]any{
+			"case_sensitive_alias": true, "token_type": "service", "default_lease_ttl": "30s", "max_lease_ttl": "30s",
+		}}},
+	}
+	start := 6 // The application KV mount and five JWT requests precede the D5 mounts.
+	if len(plan) < start+len(want) {
+		t.Fatal("native bootstrap omitted D5 database mount requests")
+	}
+	for i, expected := range want {
+		request := plan[start+i]
+		var data map[string]any
+		if request.Path != expected.path || json.Unmarshal(request.Data, &data) != nil || !reflect.DeepEqual(data, expected.data) {
+			t.Fatalf("unexpected D5 bootstrap request at %s", expected.path)
+		}
+	}
+}
+
+func TestProjectionPlanGrantsOnlyClosedProjectionACLs(t *testing.T) {
+	read := map[string]any{"capabilities": []any{"read"}}
+	reconcile := map[string]any{"capabilities": []any{"read", "create", "update"}}
+	profile := map[string]any{
+		"sys/mounts/auth/iori-kind":      read,
+		"auth/iori-kind/config":          read,
+		"auth/iori-kind/role/kaname":     read,
+		"sys/mounts/auth/iori-workload":  read,
+		"auth/iori-workload/config":      read,
+		"auth/iori-workload/role/kaname": read,
+		"identity/lookup/entity": map[string]any{
+			"capabilities":        []any{"update"},
+			"required_parameters": []any{"alias_mount_accessor", "alias_name"},
+			"allowed_parameters": map[string]any{
+				"alias_mount_accessor": []any{"{{iori:auth-accessor:iori-kind}}"}, "alias_name": []any{"usr*"},
+			},
+		},
+	}
+	const workload = "sys/policies/acl/iori-workload-v1-soc*"
+	human := "sys/policies/acl/iori-human-v1-" + digest([]byte("iori-mvp")) + "-usr*"
+	want := map[string]map[string]any{
+		"proof-metadata":     {workload: read, human: read},
+		"reconcile-metadata": {workload: reconcile, human: reconcile},
+		"proof-profile":      profile,
+		"reconcile-profile":  profile,
+	}
+	got := make(map[string]map[string]any)
+	for _, request := range nativeApplicationTestPlan(t) {
+		role, projection := strings.CutPrefix(request.Path, "sys/policies/acl/iori-projection-")
+		if !projection {
+			continue
+		}
+		var body map[string]string
+		var acl map[string]map[string]any
+		if got[role] != nil || json.Unmarshal(request.Data, &body) != nil || len(body) != 1 ||
+			json.Unmarshal([]byte(body["policy"]), &acl) != nil || len(acl) != 1 || acl["path"] == nil {
+			t.Fatalf("invalid or repeated projection policy for %s", role)
+		}
+		got[role] = acl["path"]
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("native bootstrap must grant exactly the closed projection ACLs, got %v", got)
+	}
+}
+
+func nativeApplicationTestPlan(t *testing.T) []baoRequest {
+	t.Helper()
+	ca := platformLoginTestCA(t)
+	jwt, err := platformJWTPlan(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := projectionPlan(jwt, ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return plan
+}
+
 func checkOpenBaoApplicationBootstrap(t *testing.T, ctx context.Context, b baoClient, token string, anchors map[string]string) {
 	t.Helper()
 	read := func(path string) map[string]any {

@@ -4,12 +4,8 @@
 {{- end -}}
 {{- if $projection.enabled -}}
 {{- $namespace := .Release.Namespace -}}
-{{- $bao := .Values.api.baoCertificates.enabled -}}
 {{- $inputs := include "iori.vaultProjectionProfiles" . | fromJson -}}
 {{- $consolidated := include "iori.vaultProjectionProofInProxy" . -}}
-{{- if not $bao -}}
-{{- include "iori.vaultProjectionReadbackResources" (dict "root" . "readback" $inputs.readback) -}}
-{{- end -}}
 {{- range $mode := list "proof" "reconcile" -}}
 {{- if not (and $consolidated (eq $mode "proof")) -}}
 {{- $profile := get $inputs.profiles $mode -}}
@@ -18,17 +14,13 @@
 {{- $workload := get $labels "app.kubernetes.io/instance" -}}
 {{- $materialLabels := include "iori.vaultProjectionLabels" $mode | fromJson -}}
 {{- $material := include "iori.privateAdapterMaterial" $profile | fromJson -}}
-{{- if not $bao -}}
-  {{- $_ := set $material "name" (printf "%s-material-%s" $name (list $material.files $material.binaryFiles | toJson | sha256sum | trunc 16)) -}}
-{{- end -}}
 {{- $materialResource := include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" $namespace) | fromYaml -}}
 {{- $_ := set $materialResource.metadata "labels" $materialLabels -}}
 {{- $sources := include "iori.privateAdapterSources" (dict "profile" $profile "material" $material) | fromJsonArray -}}
 {{- $readiness := ternary "/var/run/iori/acl-controller-ops/reconcile.ready" "" (and (not (empty $consolidated)) (eq $mode "reconcile")) -}}
 {{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $profile.mount
                  "projectedSources" $sources "resources" $profile.resources "readback" $inputs.readback "release" $.Release.Name
-                 "readiness" $readiness "humanPrimarySecret" $profile.humanPrimarySecret "humanVaultSecret" $profile.humanVaultSecret
-                 "openBaoReadback" $bao -}}
+                 "readiness" $readiness -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
 kind: ServiceAccount

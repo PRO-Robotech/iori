@@ -15,6 +15,28 @@ from unittest.mock import Mock, patch
 import accept_openbao_kind as acceptance
 
 
+class WorkerSpecTest(unittest.TestCase):
+    def test_first_revision_runs_without_delivery(self):
+        worker, = acceptance.worker_spec("image")["components"]
+        self.assertNotIn("bindings", worker)
+        self.assertNotIn("readinessProbe", worker)
+        self.assertEqual(worker["command"]["values"], ["/bin/sleep"])
+
+    def test_delivery_requires_both_versions_before_serving_readiness(self):
+        bindings = [{"envName": name} for name in ("SMOKE_SECRET", "SMOKE_CONFIG")]
+        worker, = acceptance.worker_spec("image", bindings=bindings)["components"]
+        self.assertEqual(worker["bindings"], bindings)
+        self.assertEqual(worker["readinessProbe"], {"port": 8080, "path": "/ready"})
+        self.assertEqual(worker["command"]["values"], ["/bin/sh"])
+        flags, script = worker["args"]["values"]
+        self.assertEqual(flags, "-ec")
+        checks, listener = script.split("unset SMOKE_SECRET SMOKE_CONFIG; ")
+        self.assertIn('test "${#SMOKE_SECRET}" -eq 32;', checks)
+        self.assertIn('test "${#SMOKE_CONFIG}" -eq 8;', checks)
+        self.assertNotIn("SMOKE_", listener)
+        self.assertLess(listener.index("iori-bindings-ok"), listener.index("nc -l -p 8080"))
+
+
 class AdminStreamTest(unittest.TestCase):
     def stream(self):
         streams = ExitStack()
@@ -99,6 +121,23 @@ class AdminStreamTest(unittest.TestCase):
                 with self.assertRaises(acceptance.AcceptanceFailure) as error:
                     stream.reply(notices=notices)
                 self.assertNotIn("private response", str(error.exception))
+
+    def test_recovery_reports_bounded_503_without_exposing_console_contents(self):
+        failure = (b"Iori Vault recovery stopped after 5 request(s), "
+                   b"another full request does not fit in the remaining time: "
+                   b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)")
+        for suffix in (b"", b" private response", b"\nunexpected"):
+            with self.subTest(suffix=suffix):
+                stream, writer = self.stream()
+                writer.write(b"Iori intent file /workspace/session/original.intent.json\n"
+                             b"Iori Vault retrying the saved intent\n" + failure + suffix +
+                             b"\nIori request ID 00000000-0000-4000-8000-000000000000\niori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(notices=acceptance.VAULT_MUTATION_NOTICE)
+                message = str(error.exception)
+                self.assertNotIn("private response", message)
+                self.assertNotIn("/workspace", message)
+                self.assertEqual("after 5 requests (HTTP 503)" in message, not suffix)
 
     def test_assignment_unavailability_requires_exact_saved_intent_and_frame(self):
         stream, writer = self.stream()

@@ -135,9 +135,10 @@ func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, e
 	out := make(map[string]map[string]string)
 	pins := make(map[string]string)
 	identities := make(map[string]string)
+	d5Pins := make(map[string]string)
 	seen := make(map[string]bool)
 	for _, role := range kindPKIRoles {
-		if role.namespace != ns || !(role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
+		if role.namespace != ns || !(role.ed25519 || role.d5Pin || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
 			continue
 		}
 		cert := leaves[role.name]
@@ -152,6 +153,8 @@ func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, e
 			out[kanamePublicMap] = map[string]string{kanamePublicDigest: digest(pub)}
 		case role.name == "kaname-server":
 			out[kanameServerMap] = map[string]string{kanameServerDigest: hash}
+		case role.d5Pin:
+			d5Pins[role.name+".spki.sha256"] = hash
 		case role.authority == "projection-client":
 			identities[role.name+".spki.sha256"] = hash
 		case role.ed25519:
@@ -161,11 +164,12 @@ func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, e
 		}
 	}
 	if ns == "prt-iori" {
-		if !validIoriPins(pins) || !validProjectionPins(identities) {
+		if !validIoriPins(pins) || !validProjectionPins(identities) || !validD5CertificatePins(d5Pins) {
 			return nil, errors.New("invalid pin inventory for Iori")
 		}
 		out[ioriPublicMap] = pins
 		out[projectionPublicMap] = identities
+		out[d5CertificatePublicMap] = d5Pins
 	}
 	return out, nil
 }
@@ -185,7 +189,7 @@ func validProjectionPins(data map[string]string) bool {
 func validIoriPins(data map[string]string) bool {
 	seen := make(map[string]bool)
 	for _, role := range kindPKIRoles {
-		if role.namespace != "prt-iori" || !(role.ed25519 || role.authority == "wal-client") {
+		if role.namespace != "prt-iori" || role.d5Pin || !(role.ed25519 || role.authority == "wal-client") {
 			continue
 		}
 		value := data[role.name+".spki.sha256"]
@@ -204,6 +208,21 @@ func validIoriPins(data map[string]string) bool {
 		seen[value] = true
 	}
 	return len(data) == len(seen) && len(seen) != 0
+}
+
+func validD5CertificatePins(data map[string]string) bool {
+	seen := make(map[string]bool)
+	for _, role := range kindPKIRoles {
+		if !role.d5Pin {
+			continue
+		}
+		hash := data[role.name+".spki.sha256"]
+		if !validSPKIHash(hash) || seen[hash] {
+			return false
+		}
+		seen[hash] = true
+	}
+	return len(seen) == len(data)
 }
 
 func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, error)) (map[string]*x509.Certificate, error) {
@@ -327,7 +346,7 @@ func verifiedKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certifi
 	case role.codeSigning:
 		usage = x509.ExtKeyUsageCodeSigning
 		expected = []x509.ExtKeyUsage{usage}
-	case role.commonName != "" && !role.databaseUser && role.authority != "projection-client":
+	case role.commonName != "" && !role.databaseUser && !kindCommonNameClient(role):
 		usage = x509.ExtKeyUsageAny
 	default:
 		usage = x509.ExtKeyUsageServerAuth

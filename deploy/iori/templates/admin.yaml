@@ -205,11 +205,7 @@ spec:
             - {name: IORI_ADMIN_{{ upper $mode }}_ORIGIN, value: {{ $profile.origin | quote }}}
             - name: IORI_ADMIN_{{ upper $mode }}_CLIENT_ID
               valueFrom:
-                {{- if $profile.receiptName }}
                 configMapKeyRef: {name: {{ $profile.receiptName | quote }}, key: client-id}
-                {{- else }}
-                secretKeyRef: {name: {{ $profile.secretName | quote }}, key: client-id}
-                {{- end }}
             {{- end }}
           {{- end }}
           securityContext:

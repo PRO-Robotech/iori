@@ -9,6 +9,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -26,6 +27,8 @@ func TestKanameJWKSUsesPinnedTLSAndExpiresTheCache(t *testing.T) {
 		"x": coordinate.EncodeToString(params.Gx.FillBytes(make([]byte, 32))),
 		"y": coordinate.EncodeToString(params.Gy.FillBytes(make([]byte, 32))),
 	}
+	wrongAlgorithm := maps.Clone(valid)
+	wrongAlgorithm["alg"] = "RS256"
 	var requests atomic.Int32
 	var mode atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
@@ -40,6 +43,8 @@ func TestKanameJWKSUsesPinnedTLSAndExpiresTheCache(t *testing.T) {
 			http.Redirect(w, request, "/surprise", http.StatusTemporaryRedirect)
 		case 2:
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{valid, valid}})
+		case 3:
+			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{wrongAlgorithm}})
 		default:
 			_ = json.NewEncoder(w).Encode(map[string]any{"keys": []any{valid}})
 		}
@@ -64,12 +69,12 @@ func TestKanameJWKSUsesPinnedTLSAndExpiresTheCache(t *testing.T) {
 	if a != b || err != nil || requests.Load() != 1 {
 		t.Fatal("JWKS cache did not reuse the authenticated key set")
 	}
-	for failure := int32(1); failure <= 2; failure++ {
-		mode.Store(failure)
+	for index, failure := range []string{"redirect", "duplicate key", "wrong algorithm"} {
+		mode.Store(int32(index + 1))
 		source.refresh = time.Time{}
 		before := requests.Load()
 		if verifier, err := source.verifier(t.Context()); verifier != nil || err != ErrKanameUnavailable {
-			t.Fatal("expired verifier, redirect or duplicate key escaped the JWKS boundary")
+			t.Fatalf("expired verifier or invalid JWKS accepted after %s", failure)
 		}
 		if requests.Load() != before+1 {
 			t.Fatal("JWKS request followed a redirect")

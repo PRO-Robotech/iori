@@ -1,69 +1,14 @@
+{{- if .Values.api.enabled }}
 {{- $api := .Values.api }}
-{{- $bao := $api.baoCertificates | default dict }}
-{{- if not (and (kindIs "map" $bao) (eq (len $bao) 1) (kindIs "bool" $bao.enabled)) }}
-  {{- fail "api.baoCertificates accepts only a boolean enabled flag" }}
-{{- end }}
-{{- if $bao.enabled }}
-  {{- if not $api.enabled }}{{- fail "api.baoCertificates requires api.enabled" }}{{- end }}
-  {{- include "iori.validateApiBaoInputs" . }}
-{{- end }}
-{{- $binary := $api.materialBinaryFiles }}
-{{- if not (kindIs "map" $binary) }}
-  {{- fail "api.materialBinaryFiles must map filenames to file contents" }}
-{{- end }}
-{{- $descriptor := .Files.Get "files/kind/kaname-registration.pb" | b64enc }}
-{{- range $name, $encoded := $binary }}
-  {{- if ne $name "kaname-api.pb" }}
-    {{- fail "api.materialBinaryFiles accepts only the packaged public Kaname registration descriptor" }}
-  {{- end }}
-  {{- if not (and $descriptor (kindIs "string" $encoded) (eq $encoded $descriptor)) }}
-    {{- fail "api.materialBinaryFiles.kaname-api.pb must match the public descriptor packaged in this chart" }}
-  {{- end }}
-{{- end }}
 {{- $publicationImage := $api.kanamePublicationImage }}
-{{- $generateRuntimeKeys := $api.generateRuntimeKeys }}
 {{- $openBaoVaultBodyKey := .Values.vaultRoute.enabled }}
-{{- if and $api.enabled (not (kindIs "bool" $generateRuntimeKeys)) }}
-  {{- fail "api.generateRuntimeKeys must be a boolean" }}
-{{- end }}
-{{- if and $api.enabled $generateRuntimeKeys (or (not .Release.IsInstall) (not (get $api.materialFiles "config.json"))) }}
-  {{- fail "api.generateRuntimeKeys requires a fresh install with Helm-owned API config.json" }}
-{{- end }}
-{{- if and $api.enabled $openBaoVaultBodyKey (not (get $api.materialFiles "config.json")) }}
-  {{- fail "vaultRoute requires Helm-owned API config.json for the OpenBao body key" }}
-{{- end }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $keyMount := include "iori.openBaoKeysMount" . }}
-{{- if and $api.enabled $publicationImage (not (get $api.materialFiles "config.json")) }}
-  {{- fail "api.kanamePublicationImage requires Helm-owned API config.json" }}
-{{- end }}
-{{- if and $api.enabled (or $api.materialFiles $binary) }}
-{{- if not (kindIs "map" $api.materialFiles) }}
-  {{- fail "api.materialFiles must map filenames to file contents" }}
-{{- end }}
-{{- if not (get $api.materialFiles "config.json") }}
-  {{- fail "api.materialFiles requires config.json" }}
-{{- end }}
-{{- if and (not $cliLogin) (hasKey (fromJson (get $api.materialFiles "config.json")) "cliLogin") }}
+{{- $files := deepCopy $api.materialFiles }}
+{{- $config := mustFromJson (get $files "config.json") }}
+{{- if and (not $cliLogin) (hasKey $config "cliLogin") }}
   {{- fail "cliLogin in the API configuration requires the api.cliLogin Helm profile" }}
 {{- end }}
-{{- $files := dict }}
-{{- range $name, $contents := $api.materialFiles }}
-  {{- if eq $name "kaname-api.pb" }}
-    {{- fail "api.materialFiles rejects an inline Kaname registration descriptor. Use the packaged public descriptor" }}
-  {{- end }}
-  {{- if or (not (kindIs "string" $contents)) (empty $contents) }}
-    {{- fail (printf "api.materialFiles entry %q must contain nonempty text" $name) }}
-  {{- end }}
-  {{- if ne $contents (get (fromJson (toJson (dict "text" $contents))) "text") }}
-    {{- fail (printf "api.materialFiles entry %q must be valid UTF-8 text" $name) }}
-  {{- end }}
-  {{- $_ := set $files $name ($contents | b64enc) }}
-{{- end }}
-{{- if hasKey $binary "kaname-api.pb" }}
-  {{- $_ := set $files "kaname-api.pb" $descriptor }}
-{{- end }}
-{{- $config := mustFromJson (get $api.materialFiles "config.json") }}
 {{- $nativeWorkloads := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $config }}
 {{- $platform := get $config "platform" | default dict }}
 {{- $evidence := get $platform "evidence" | default dict }}
@@ -98,15 +43,13 @@
   {{- $mount := "/var/run/iori/api/" }}
   {{- $fenceTLS := get $nativeFence "tls" | default dict }}
   {{- $readbackFiles := deepCopy $files }}
-  {{- if $bao.enabled }}
-    {{- range $stem, $role := (include "iori.apiBaoLeaves" . | fromJson) }}
-      {{- range $suffix := list ".key" ".crt" }}
-        {{- $_ := set $readbackFiles (printf "%s%s" $stem $suffix) (printf "tls-%s%s" $role $suffix) }}
-      {{- end }}
+  {{- range $stem, $role := (include "iori.apiBaoLeaves" . | fromJson) }}
+    {{- range $suffix := list ".key" ".crt" }}
+      {{- $_ := set $readbackFiles (printf "%s%s" $stem $suffix) (printf "tls-%s%s" $role $suffix) }}
     {{- end }}
-    {{- range $file, $role := (include "iori.apiBaoAuthorities" . | fromJson) }}
-      {{- $_ := set $readbackFiles $file $role }}
-    {{- end }}
+  {{- end }}
+  {{- range $file, $role := (include "iori.apiBaoAuthorities" . | fromJson) }}
+    {{- $_ := set $readbackFiles $file $role }}
   {{- end }}
   {{- range $key := list "caFile" "certificateFile" "keyFile" }}
     {{- $path := get $owner.tls $key }}
@@ -136,164 +79,134 @@
 {{- if and .Values.proxy.workloadGuard.enabled (not $nativeWorkloads) }}
   {{- fail "proxy.workloadGuard requires the API native workload projection profile" }}
 {{- end }}
-{{- if or $publicationImage .Values.vaultRoute.portalEnrollment $cliLogin .Values.admin.enabled $generateRuntimeKeys $openBaoVaultBodyKey $nativeWorkloads }}
-  {{- if and (dig "runtime" "workloadEnrollment" (dict) $config) (not (dig "registration" "mount" "" $cliLogin)) }}
-    {{- fail "runtime.workloadEnrollment requires the Helm-enrolled CLI registration profile" }}
-  {{- end }}
-  {{- if $nativeWorkloads }}
-    {{- if hasKey $nativeWorkloads "runtimeCallerUri" }}
-      {{- fail "proxy.workloadGuard supplies nativeWorkloads.runtimeCallerUri" }}
-    {{- end }}
-    {{- if .Values.proxy.workloadGuard.enabled }}
-      {{- $uris := include "iori.workloadGuardReaderURIs" . | fromJson }}
-      {{- $otherCallers := concat (list (get $nativeWorkloads "callerUri") (get $nativeWorkloads "proofCallerUri"))
-               (dig "vaultProjectionAuthority" "callerUris" (list) $config) }}
-      {{- if or (has $uris.plan $otherCallers) (has $uris.target $otherCallers) }}
-        {{- fail "proxy.workloadGuard runtime readers require identities separate from existing API projection callers" }}
-      {{- end }}
-      {{- $_ := set $nativeWorkloads "runtimeCallerUri" $uris.target }}
-    {{- end }}
-    {{- $workloadEnrollment := dig "runtime" "workloadEnrollment" (dict) $config }}
-    {{- $proxy := .Values.proxy.fence }}
-    {{- $writer := mustFromJson (default "{}" .Values.vaultProjection.reconcile.configurationJSON) }}
-    {{- if not (and .Values.vaultProjection.enabled $writer.nativeWorkloads) }}
-      {{- fail "the API native workload profile requires the native ACL controller in the same Helm release" }}
-    {{- end }}
-    {{- if not (and $workloadEnrollment .Values.proxy.enabled $proxy.enabled (get $proxy.readers "api")
-                    (eq (get $workloadEnrollment "clusterId") $proxy.clusterId)) }}
-      {{- fail "native Vault workloads require workload enrollment, the API projection listener and the same proxy.fence cluster with an API reader" }}
-    {{- end }}
-    {{- $fence := get $nativeWorkloads "fence" | default dict }}
-    {{- if or (hasKey $nativeWorkloads "targetId") (hasKey $nativeWorkloads "controllerHomeAccountId") (hasKey $fence "origin") }}
-      {{- fail "proxy.fence supplies the native Vault workload target, controller home Account and fence origin" }}
-    {{- end }}
-    {{- $_ := set $nativeWorkloads "targetId" $proxy.targetId }}
-    {{- $_ := set $nativeWorkloads "controllerHomeAccountId" $proxy.systemAccountId }}
-    {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" .) }}
-    {{- $_ := set $nativeWorkloads "fence" $fence }}
-  {{- end }}
-  {{- if $generateRuntimeKeys }}
-    {{- range $field, $key := include "iori.kindRuntimeRings" . | fromJson }}
-      {{- $file := printf "%s-v1.key" $key }}
-      {{- if or (hasKey $config $field) (hasKey $files $file) }}
-        {{- fail (printf "api.generateRuntimeKeys owns %s and %s" $field $file) }}
-      {{- end }}
-      {{- $_ := set $config $field (dict "active" "v1" "files" (dict "v1" (printf "%s/%s" $keyMount $file))) }}
-    {{- end }}
-  {{- end }}
-  {{- if $openBaoVaultBodyKey }}
-    {{- $protected := dig "platform" "vault" "protected" (dict) $config }}
-    {{- if not (and (kindIs "map" $protected) $protected (eq (dig "platform" "vault" "authMode" "" $config) "protected-oauth")) }}
-      {{- fail "vaultRoute requires the protected OAuth API profile" }}
-    {{- end }}
-    {{- if or (hasKey $protected "bodyKeyId") (hasKey $protected "bodyKeyFile") (hasKey $files "vault-route-body.key") }}
-      {{- fail "vaultRoute supplies the protected API bodyKeyId and bodyKeyFile from OpenBao" }}
-    {{- end }}
-    {{- $_ := set $protected "bodyKeyId" "v1" }}
-    {{- $_ := set $protected "bodyKeyFile" (printf "%s/vault-route-body.key" $keyMount) }}
-  {{- end }}
-  {{- if .Values.admin.enabled }}
-    {{- $maintenance := get $config "maintenance" | default dict }}
-    {{- $listen := get $maintenance "listen" | default dict }}
-    {{- if or (ne (get $listen "address") "127.0.0.1:10443") (hasKey $maintenance "podAccess") }}
-      {{- fail "admin requires the separate loopback maintenance profile in api.materialFiles.config.json" }}
-    {{- end }}
-    {{- $bindings := get $maintenance "bindings" }}
-    {{- $domain := get $maintenance "operatorTrustDomain" }}
-    {{- if or (not (or $bindings $domain)) (and $bindings $domain) }}
-      {{- fail "admin maintenance requires one operator identity profile: bindings or operatorTrustDomain" }}
-    {{- end }}
-    {{- if and (hasKey $maintenance "operatorTrustDomain")
-          (not (and (kindIs "string" $domain) (le (len $domain) 253)
-                    (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$` $domain))) }}
-      {{- fail "admin maintenance requires a canonical operator trust domain" }}
-    {{- end }}
-    {{- $_ := set $listen "address" ":10443" }}
-    {{- $_ := set $maintenance "podAccess" true }}
-  {{- end }}
-  {{- if $publicationImage }}
-    {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
-    {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" }}
-    {{- $input := dict "image" $publicationImage "receipt" $receipt "deployment" $deployment }}
-    {{- if (.Values.kindApplication | default dict).enabled }}
-      {{- $_ := set $input "adapter" .Values.kindApplication.images.adapter }}
-    {{- end }}
-    {{- $pins := include "iori.kanamePublicationPins" $input | fromJson }}
-    {{- $registration := dig "runtime" "registration" (dict) $config }}
-    {{- if not (and (kindIs "map" $registration) $registration) }}
-      {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
-    {{- end }}
-    {{- range $name, $value := $pins }}
-      {{- if hasKey $registration $name }}
-        {{- fail (printf "omit runtime.registration.%s when using the Kaname publication receipt" $name) }}
-      {{- end }}
-      {{- $_ := set $registration $name $value }}
-    {{- end }}
-  {{- end }}
-  {{- if .Values.vaultRoute.portalEnrollment }}
-    {{- if not (and (kindIs "map" $config) $config.runtime $config.platform.vault.protected (eq $config.platform.vault.authMode "protected-oauth")
-                    (eq $config.runtime.publicKaname.audience .Values.portal.kaname.audience)
-                    (eq $config.runtime.publicPortalClientIdFile "/var/run/iori/api/kaname-portal-client-id")) }}
-      {{- fail "vaultRoute.portalEnrollment requires protected-oauth and the projected public portal client ID in api.materialFiles.config.json" }}
-    {{- end }}
-    {{- $protected := $config.platform.vault.protected }}
-    {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.runtime.kanameIssuer "audience" $protected.kaname.audience) | fromJson }}
-    {{- include "iori.bindVaultPortalClient" (dict "kaname" $protected.kaname "bindings" $protected "clientIDs" $clientIDs) }}
-  {{- end }}
-  {{- if $cliLogin }}
-    {{- if $cliLogin.postgres }}
-      {{- $key := "cli-session-v1.key" }}
-      {{- if hasKey $files $key }}
-        {{- fail "the durable CLI session key comes from OpenBao" }}
-      {{- end }}
-      {{- $_ := set $config.cliLogin "postgres" (dict "keys" (dict "active" "v1" "files" (dict "v1" (printf "%s/%s" $keyMount $key)))) }}
-    {{- end }}
-    {{- range $mode := $cliLogin.modes }}
-      {{- $profile := get $cliLogin $mode }}
-      {{- $kaname := (get $config.cliLogin $mode).kaname }}
-      {{- $_ := set $kaname "clientIdFile" (printf "%s/client-id" $profile.mount) }}
-      {{- $_ := set $kaname "clientSecretFile" (printf "%s/oauth-client-secret" $profile.mount) }}
-      {{- $_ := set $kaname "enrollmentReceipt" (printf "%s/client-id" $profile.receiptMount) }}
-    {{- end }}
-    {{- $primaryID := printf "%s/client-id" $cliLogin.primary.mount }}
-    {{- $vaultID := printf "%s/client-id" $cliLogin.vault.mount }}
-    {{- $_ := set $config.runtime "publicPortalClientIdFile" $primaryID }}
-    {{- $_ := set $config.platform.vault.protected "cliClientBindingFiles" (dict "primaryClientIdFile" $primaryID "vaultClientIdFile" $vaultID) }}
-  {{- end }}
-  {{- $_ := set $files "config.json" ($config | mustToJson | b64enc) }}
+{{- if and (dig "runtime" "workloadEnrollment" (dict) $config) (not (dig "registration" "mount" "" $cliLogin)) }}
+  {{- fail "runtime.workloadEnrollment requires the Helm-enrolled CLI registration profile" }}
 {{- end }}
-{{- if $bao.enabled }}
+{{- if $nativeWorkloads }}
+  {{- if hasKey $nativeWorkloads "runtimeCallerUri" }}
+    {{- fail "proxy.workloadGuard supplies nativeWorkloads.runtimeCallerUri" }}
+  {{- end }}
+  {{- if .Values.proxy.workloadGuard.enabled }}
+    {{- $uris := include "iori.workloadGuardReaderURIs" . | fromJson }}
+    {{- $otherCallers := concat (list (get $nativeWorkloads "callerUri") (get $nativeWorkloads "proofCallerUri"))
+             (dig "vaultProjectionAuthority" "callerUris" (list) $config) }}
+    {{- if or (has $uris.plan $otherCallers) (has $uris.target $otherCallers) }}
+      {{- fail "proxy.workloadGuard runtime readers require identities separate from existing API projection callers" }}
+    {{- end }}
+    {{- $_ := set $nativeWorkloads "runtimeCallerUri" $uris.target }}
+  {{- end }}
+  {{- $workloadEnrollment := dig "runtime" "workloadEnrollment" (dict) $config }}
+  {{- $proxy := .Values.proxy.fence }}
+  {{- $writer := mustFromJson (default "{}" .Values.vaultProjection.reconcile.configurationJSON) }}
+  {{- if not (and .Values.vaultProjection.enabled $writer.nativeWorkloads) }}
+    {{- fail "the API native workload profile requires the native ACL controller in the same Helm release" }}
+  {{- end }}
+  {{- if not (and $workloadEnrollment .Values.proxy.enabled $proxy.enabled (get $proxy.readers "api")
+                  (eq (get $workloadEnrollment "clusterId") $proxy.clusterId)) }}
+    {{- fail "native Vault workloads require workload enrollment, the API projection listener and the same proxy.fence cluster with an API reader" }}
+  {{- end }}
+  {{- $fence := get $nativeWorkloads "fence" | default dict }}
+  {{- if or (hasKey $nativeWorkloads "targetId") (hasKey $nativeWorkloads "controllerHomeAccountId") (hasKey $fence "origin") }}
+    {{- fail "proxy.fence supplies the native Vault workload target, controller home Account and fence origin" }}
+  {{- end }}
+  {{- $_ := set $nativeWorkloads "targetId" $proxy.targetId }}
+  {{- $_ := set $nativeWorkloads "controllerHomeAccountId" $proxy.systemAccountId }}
+  {{- $_ := set $fence "origin" (include "iori.workloadFenceReadbackOrigin" .) }}
+  {{- $_ := set $nativeWorkloads "fence" $fence }}
+{{- end }}
+{{- range $field, $key := include "iori.kindRuntimeRings" . | fromJson }}
+  {{- $file := printf "%s-v1.key" $key }}
+  {{- if hasKey $config $field }}
+    {{- fail (printf "api.generateRuntimeKeys owns %s and %s" $field $file) }}
+  {{- end }}
+  {{- $_ := set $config $field (dict "active" "v1" "files" (dict "v1" (printf "%s/%s" $keyMount $file))) }}
+{{- end }}
+{{- if $openBaoVaultBodyKey }}
+  {{- $protected := dig "platform" "vault" "protected" (dict) $config }}
+  {{- if not (and (kindIs "map" $protected) $protected (eq (dig "platform" "vault" "authMode" "" $config) "protected-oauth")) }}
+    {{- fail "vaultRoute requires the protected OAuth API profile" }}
+  {{- end }}
+  {{- if or (hasKey $protected "bodyKeyId") (hasKey $protected "bodyKeyFile") (hasKey $files "vault-route-body.key") }}
+    {{- fail "vaultRoute supplies the protected API bodyKeyId and bodyKeyFile from OpenBao" }}
+  {{- end }}
+  {{- $_ := set $protected "bodyKeyId" "v1" }}
+  {{- $_ := set $protected "bodyKeyFile" (printf "%s/vault-route-body.key" $keyMount) }}
+{{- end }}
+{{- if .Values.admin.enabled }}
+  {{- $maintenance := get $config "maintenance" | default dict }}
+  {{- $listen := get $maintenance "listen" | default dict }}
+  {{- if or (ne (get $listen "address") "127.0.0.1:10443") (hasKey $maintenance "podAccess") }}
+    {{- fail "admin requires the separate loopback maintenance profile in api.materialFiles.config.json" }}
+  {{- end }}
+  {{- $bindings := get $maintenance "bindings" }}
+  {{- $domain := get $maintenance "operatorTrustDomain" }}
+  {{- if or (not (or $bindings $domain)) (and $bindings $domain) }}
+    {{- fail "admin maintenance requires one operator identity profile: bindings or operatorTrustDomain" }}
+  {{- end }}
+  {{- if and (hasKey $maintenance "operatorTrustDomain")
+        (not (and (kindIs "string" $domain) (le (len $domain) 253)
+                  (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$` $domain))) }}
+    {{- fail "admin maintenance requires a canonical operator trust domain" }}
+  {{- end }}
+  {{- $_ := set $listen "address" ":10443" }}
+  {{- $_ := set $maintenance "podAccess" true }}
+{{- end }}
+{{- if $publicationImage }}
+  {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
+  {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" }}
+  {{- $input := dict "image" $publicationImage "receipt" $receipt "deployment" $deployment }}
+  {{- if (.Values.kindApplication | default dict).enabled }}
+    {{- $_ := set $input "adapter" .Values.kindApplication.images.adapter }}
+  {{- end }}
+  {{- $pins := include "iori.kanamePublicationPins" $input | fromJson }}
+  {{- $registration := dig "runtime" "registration" (dict) $config }}
+  {{- if not (and (kindIs "map" $registration) $registration) }}
+    {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
+  {{- end }}
+  {{- range $name, $value := $pins }}
+    {{- if hasKey $registration $name }}
+      {{- fail (printf "omit runtime.registration.%s when using the Kaname publication receipt" $name) }}
+    {{- end }}
+    {{- $_ := set $registration $name $value }}
+  {{- end }}
+{{- end }}
+{{- if .Values.vaultRoute.portalEnrollment }}
+  {{- if not (and (kindIs "map" $config) $config.runtime $config.platform.vault.protected (eq $config.platform.vault.authMode "protected-oauth")
+                  (eq $config.runtime.publicKaname.audience .Values.portal.kaname.audience)
+                  (eq $config.runtime.publicPortalClientIdFile "/var/run/iori/api/kaname-portal-client-id")) }}
+    {{- fail "vaultRoute.portalEnrollment requires protected-oauth and the projected public portal client ID in api.materialFiles.config.json" }}
+  {{- end }}
+  {{- $protected := $config.platform.vault.protected }}
+  {{- $clientIDs := include "iori.vaultPortalClientIDs" (dict "root" . "issuer" $config.runtime.kanameIssuer "audience" $protected.kaname.audience) | fromJson }}
+  {{- include "iori.bindVaultPortalClient" (dict "kaname" $protected.kaname "bindings" $protected "clientIDs" $clientIDs) }}
+{{- end }}
+{{- if $cliLogin }}
+  {{- if $cliLogin.postgres }}
+    {{- $key := "cli-session-v1.key" }}
+    {{- $_ := set $config.cliLogin "postgres" (dict "keys" (dict "active" "v1" "files" (dict "v1" (printf "%s/%s" $keyMount $key)))) }}
+  {{- end }}
+  {{- range $mode := $cliLogin.modes }}
+    {{- $profile := get $cliLogin $mode }}
+    {{- $kaname := (get $config.cliLogin $mode).kaname }}
+    {{- $_ := set $kaname "clientIdFile" (printf "%s/client-id" $profile.mount) }}
+    {{- $_ := set $kaname "clientSecretFile" (printf "%s/oauth-client-secret" $profile.mount) }}
+    {{- $_ := set $kaname "enrollmentReceipt" (printf "%s/client-id" $profile.receiptMount) }}
+  {{- end }}
+  {{- $primaryID := printf "%s/client-id" $cliLogin.primary.mount }}
+  {{- $vaultID := printf "%s/client-id" $cliLogin.vault.mount }}
+  {{- $_ := set $config.runtime "publicPortalClientIdFile" $primaryID }}
+  {{- $_ := set $config.platform.vault.protected "cliClientBindingFiles" (dict "primaryClientIdFile" $primaryID "vaultClientIdFile" $vaultID) }}
+{{- end }}
+{{- $_ := set $files "config.json" ($config | mustToJson) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: iori-api-config
-  namespace: {{ .Release.Namespace }}
+  namespace: {{ .Release.Namespace | quote }}
 immutable: true
-data:
-  {{- range $name, $encoded := $files }}
-  {{ $name | quote }}: {{ $encoded | b64dec | quote }}
-  {{- end }}
+data: {{ $files | toYaml | nindent 2 }}
 {{- if (.Values.kindApplication | default dict).enabled }}
 binaryData:
-  kaname-api.pb: {{ $descriptor | quote }}
-{{- end }}
-{{- else }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $api.materialSecret | quote }}
-  namespace: {{ .Release.Namespace | quote }}
-type: Opaque
-immutable: true
-data:
-  {{- range $name, $encoded := $files }}
-    {{- if not (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$` $name) }}
-      {{- fail (printf "invalid API material filename %q" $name) }}
-    {{- end }}
-    {{- if and $api.database.connectionSecret (has $name (list "runtime.dsn" "pg-ca.crt")) }}
-      {{- fail (printf "API materials must omit %q when CNPG database materials are projected" $name) }}
-    {{- end }}
-  {{ $name | quote }}: {{ $encoded | quote }}
-  {{- end }}
+  kaname-api.pb: {{ .Files.Get "files/kind/kaname-registration.pb" | b64enc | quote }}
 {{- end }}
 {{- end }}

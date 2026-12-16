@@ -72,7 +72,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		if role.commonName != "" {
 			spec.Subject.CommonName = role.commonName
 			spec.ExtKeyUsage = nil
-			if role.databaseUser || role.authority == "projection-client" {
+			if role.databaseUser || kindCommonNameClient(role) {
 				spec.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 			}
 			if role.codeSigning {
@@ -130,7 +130,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 			func(c *x509.Certificate) { c.DNSNames = append(c.DNSNames, "*.svc") },
 			func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageAny} },
 			func(c *x509.Certificate) {
-				if role.databaseUser || role.authority == "projection-client" {
+				if role.databaseUser || kindCommonNameClient(role) {
 					c.ExtKeyUsage = nil
 				} else {
 					c.IsCA = true
@@ -183,8 +183,17 @@ func TestBaoCertificateProjection(t *testing.T) {
 		switch ns {
 		case "prt-iori":
 			pins := publications[ioriPublicMap]
-			if len(publications) != 2 || !validProjectionPins(publications[projectionPublicMap]) || len(pins) != 11 || !validIoriPins(pins) {
+			if len(publications) != 3 || !validProjectionPins(publications[projectionPublicMap]) || len(pins) != 11 || !validIoriPins(pins) {
 				t.Fatal("expected seven WAL SPKIs and four public signing keys")
+			}
+			d5Pins := publications[d5CertificatePublicMap]
+			if len(d5Pins) != 6 || !validD5CertificatePins(d5Pins) {
+				t.Fatal("expected six D5 transport pins")
+			}
+			wrongD5 := maps.Clone(d5Pins)
+			wrongD5["d5-signer-wal.spki.sha256"] = wrongD5["d5-reference-wal.spki.sha256"]
+			if validD5CertificatePins(wrongD5) {
+				t.Fatal("accepted the same key for distinct D5 transport identities")
 			}
 			for _, change := range []func(map[string]string){
 				func(m map[string]string) { delete(m, "controller-wal.spki.sha256") },

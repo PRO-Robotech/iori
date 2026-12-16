@@ -14,6 +14,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,11 +93,13 @@ type databaseReferenceOrder struct {
 }
 
 type databaseReferenceCertificate struct {
-	Role            string `json:"role"`
-	Policy          string `json:"policy"`
-	EntityID        string `json:"entityId"`
-	CertificateFile string `json:"certificateFile"`
-	KeyFile         string `json:"keyFile"`
+	Role                  string `json:"role"`
+	Policy                string `json:"policy"`
+	EntityID              string `json:"entityId"`
+	CertificateFile       string `json:"certificateFile"`
+	KeyFile               string `json:"keyFile"`
+	CertificateCommonName string `json:"certificateCommonName,omitempty"`
+	CertificateCAFile     string `json:"certificateCAFile,omitempty"`
 }
 
 type databaseReferenceLeaseSigner struct {
@@ -407,6 +410,19 @@ func (c databaseReferenceCertificate) load() (dborderowner.OpenBaoBindingCertifi
 	pair, err := loadKeyPair(c.CertificateFile, c.KeyFile)
 	if err != nil || pair.Leaf == nil {
 		return dborderowner.OpenBaoBindingCertificate{}, errors.New("database reference requires a protected OpenBao cert-auth identity")
+	}
+	if c.CertificateCommonName != "" || c.CertificateCAFile != "" {
+		roots, err := LoadRoots(c.CertificateCAFile)
+		leaf := pair.Leaf
+		if err != nil || c.CertificateCommonName == "" || leaf.Subject.CommonName != c.CertificateCommonName ||
+			leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.UnknownExtKeyUsage) != 0 ||
+			!slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}) ||
+			len(leaf.DNSNames)+len(leaf.IPAddresses)+len(leaf.EmailAddresses)+len(leaf.URIs) != 0 {
+			return dborderowner.OpenBaoBindingCertificate{}, errors.New("invalid issued OpenBao cert-auth identity")
+		}
+		if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+			return dborderowner.OpenBaoBindingCertificate{}, errors.New("OpenBao cert-auth identity differs from its enrolled issuer")
+		}
 	}
 	return dborderowner.OpenBaoBindingCertificate{Role: c.Role, Policy: c.Policy, EntityID: c.EntityID, Certificate: pair}, nil
 }

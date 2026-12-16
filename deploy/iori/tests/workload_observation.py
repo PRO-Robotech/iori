@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Verify that the installation observer uses two listeners on the native proxy."""
 
-from base64 import b64decode, b64encode
 from copy import deepcopy
 import json
 import unittest
@@ -27,11 +26,6 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         values["proxy"]["workloadObservation"] = {
             "enabled": True,
             "configurationJSON": json.dumps(configs),
-            "materialFiles": {name: f"observation certificate fixture {name}" for name in (
-                "sampler.crt", "sampler.key", "sampler-client-ca.crt",
-                "readback.crt", "readback.key", "readback-client-ca.crt",
-            )},
-            "materialBinaryFiles": {"example.bin": b64encode(bytes((0, 255))).decode()},
         }
         return values
 
@@ -41,12 +35,10 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.assertEqual([container["name"] for container in spec["containers"]], ["iori-proxy"])
         self.assertEqual(spec["containers"][0]["args"], ["proxy", "--config", "/var/run/iori/proxy/config.json"])
         volume = next(volume for volume in spec["volumes"] if volume["name"] == "installation-observation")
-        profile, *database = volume["projected"]["sources"]
-        self.assert_postgres_projection(database, "readback", "iori_workload_readback", "readback.dsn", MOUNT)
-        material = docs["Secret", profile["secret"]["name"]]["data"]
-        self.assertEqual(b64decode(material["example.bin"]), bytes((0, 255)))
-        self.assertNotIn("readback.dsn", material)
-        installed = json.loads(b64decode(material["config.json"]))
+        profile, *sources = volume["projected"]["sources"]
+        material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
+        self.assert_installed_postgres(material, sources, "workload-readback", "readback.dsn", MOUNT)
+        installed = json.loads(material["config.json"])
         self.assertEqual(installed["database"], {"dsnFile": f"{MOUNT}/readback.dsn", "caFile": f"{MOUNT}/postgres-ca.crt"})
         self.assertEqual(installed["fenceConfigFile"], "/var/run/iori/workload-fence-readback/config.json")
         self.assertEqual(installed["workloadGuardConfigFile"], "/var/run/iori/vault-workload-route/config.json")
@@ -54,6 +46,11 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
             ("sampler", "iori-workload-observer", 17443, "workload-sample", [SAMPLE_URI]),
             ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),
         ):
+            leaf = "workload-observer" if role == "sampler" else "workload-readback"
+            self.assertIn({"secret": {"name": f"tls-{leaf}", "items": [
+                {"key": "tls.crt", "path": role + ".crt"}, {"key": "tls.key", "path": role + ".key"},
+            ]}}, sources)
+            self.assertNotIn(role + ".key", material)
             listener = installed[role]
             self.assertEqual(listener["callerUris"], peers)
             self.assertEqual(listener["listen"], {
@@ -102,9 +99,14 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         observer["configurationJSON"] = json.dumps(cfg)
         self.render(reused, release="iori", expected="requires distinct sampler and readback identities")
 
-        connections = self.server.documents[f"/api/v1/namespaces/{fixture.NAMESPACE}/configmaps/{fixture.ADAPTER_CONNECTIONS}"]
-        del connections["data"]["readback.dsn"]
-        self.render(values, release="iori", expected=f"requires the installed immutable mTLS connection {fixture.ADAPTER_CONNECTIONS}/readback.dsn")
+        inline = deepcopy(values)
+        inline["proxy"]["workloadObservation"]["materialFiles"] = {"sampler.key": "fixture-private-key"}
+        self.render(inline, release="iori", expected="accepts only installed cert-manager identities")
+
+        cluster = self.server.documents["/apis/postgresql.cnpg.io/v1/namespaces/prt-iori/clusters/iori-postgres"]
+        reader = next(role for role in cluster["spec"]["managed"]["roles"] if role["name"] == "iori_workload_readback")
+        reader["inRoles"] = ["iori_workload_fence_runtime"]
+        self.render(values, release="iori", expected="expected the installed certificate-only CNPG role and grants")
 
 
 def load_tests(loader, _tests, _pattern):

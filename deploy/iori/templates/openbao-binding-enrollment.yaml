@@ -1,4 +1,5 @@
 {{- $owner := .Values.openBaoBindingEnrollment | default dict -}}
+{{- include "iori.d5RejectInlineMaterial" (dict "owner" $owner "name" "openBaoBindingEnrollment") -}}
 {{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
   {{- fail "openBaoBindingEnrollment.enabled must be a boolean" -}}
 {{- end -}}
@@ -40,10 +41,11 @@
   {{- fail "openBaoBindingEnrollment.enrollmentsJSON is only allowed for activate" -}}
 {{- end -}}
 {{- $job := printf "iori-ob-enrollment-%s-%s" $action (.Release.Name | sha256sum | trunc 12) -}}
-{{- include "iori.databaseReferenceAdapter" (dict "owner" $owner "name" "iori-openbao-binding-lease-manager" "mode" "openbao-binding-enrollment"
+{{- include "iori.databaseReferenceAdapter" (dict "root" . "owner" $owner "name" "iori-openbao-binding-lease-manager" "mode" "openbao-binding-enrollment"
+    "walLeaf" "d5-manager-wal"
     "job" $job "mount" $mount "namespace" .Release.Namespace "releaseName" .Release.Name
     "clusterName" .Values.postgresql.name "postgresEnabled" .Values.postgresql.enabled
     "walAdmissionEnabled" .Values.walAdmission.enabled "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .)
     "installationId" .Values.installationId "dbUser" "iori_db_order_lease_manager"
- "config" $config "materialKeys" (list) "additionalFiles" $inputs) }}
+    "config" $config "additionalFiles" $inputs) }}
 {{- end }}

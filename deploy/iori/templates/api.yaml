@@ -1,65 +1,42 @@
-{{- if .Values.api.enabled }}
+{{- $api := .Values.api }}
+{{- $bao := $api.baoCertificates | default dict }}
+{{- if not (and (kindIs "map" $bao) (eq (len $bao) 1) (kindIs "bool" $bao.enabled)) }}
+  {{- fail "api.baoCertificates accepts only a boolean enabled flag" }}
+{{- end }}
+{{- if and $bao.enabled (not $api.enabled) }}
+  {{- fail "api.baoCertificates requires api.enabled" }}
+{{- end }}
+{{- include "iori.validateApiLegacyMaterialOptions" . }}
+{{- if $api.enabled }}
+{{- if not $bao.enabled }}
+  {{- fail "api.enabled requires api.baoCertificates.enabled and OpenBao Agent" }}
+{{- end }}
 {{- if not (semverCompare ">=1.33.0-0" .Capabilities.KubeVersion.Version) }}
   {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
 {{- end }}
-{{- $api := .Values.api }}
-{{- $baoMaterials := dig "baoCertificates" "enabled" false $api }}
-{{- $certificatePostgres := include "iori.apiPostgresCertificateAuthentication" . }}
+{{- include "iori.validateApiBaoInputs" . }}
+{{- end }}
+{{- include "iori.validateApiPublicFiles" . }}
+{{- if $api.enabled }}
 {{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $identity := dict "root" . "cliLogin" $cliLogin }}
 {{- $runtimeKeys := include "iori.apiOpenBaoKeys" $identity | fromJson }}
 {{- $serviceAccount := include "iori.apiServiceAccount" $identity }}
-{{- $agent := dict }}
-{{- if $runtimeKeys }}
-  {{- $agent = include "iori.openBaoAgent" (dict "root" . "role" "iori-reader" "keys" $runtimeKeys "oauth" $cliLogin) | fromJson }}
-{{- end }}
+{{- $agent := include "iori.openBaoAgent" (dict "root" . "role" "iori-reader" "keys" $runtimeKeys "oauth" $cliLogin) | fromJson }}
 {{- $oauthInit := dict }}
 {{- if $cliLogin }}
   {{- range $mode := $cliLogin.modes }}
     {{- $profile := get $cliLogin $mode }}
-    {{- $settings := dict "root" $ "profile" $profile "requireInstalled" true "receiptMount" $profile.receiptMount }}
-    {{- if $cliLogin.openBao }}
-      {{- $_ := set $settings "purpose" $mode }}
-    {{- else }}
-      {{- $_ := set $settings "secretName" $profile.secretName }}
-      {{- $_ := set $settings "projectedID" (printf "%s/client-id" $profile.mount) }}
-    {{- end }}
+    {{- $settings := dict "root" $ "profile" $profile "receiptMount" $profile.receiptMount "purpose" $mode }}
     {{- $enrollment := include "iori.portalEnrollment" $settings | fromJson }}
     {{- $_ := set $oauthInit $profile.name $enrollment }}
   {{- end }}
 {{- end }}
-{{- if not (kindIs "slice" $api.controllerEnrollmentSecrets) }}
-  {{- fail "api.controllerEnrollmentSecrets must be a list of enrolled Secret names" }}
-{{- end }}
-{{- $controllerEnrollmentSecrets := $api.controllerEnrollmentSecrets }}
-{{- if or (gt (len $controllerEnrollmentSecrets) 512) (ne (len $controllerEnrollmentSecrets) (len (uniq $controllerEnrollmentSecrets))) }}
-  {{- fail "api.controllerEnrollmentSecrets must contain at most 512 distinct names" }}
-{{- end }}
-{{- $portalOAuthSecret := "" }}
-{{- $portal := .Values.portal | default dict }}
-{{- if $portal.enabled }}
-  {{- $portalSecret := (index $portal.materialFiles "oauth-client-secret").secretName }}
-  {{- if has $portalSecret $controllerEnrollmentSecrets }}
-    {{- fail "the portal credential Secret must be separate from controller enrollment Secrets" }}
-  {{- end }}
-  {{- if has $portalSecret (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret) }}
-    {{- fail "the portal credential Secret must be separate from API and migration material" }}
-  {{- end }}
-  {{- if not $portal.kaname.clientId }}
-    {{- $portalOAuthSecret = $portalSecret }}
-    {{- if or (hasKey $api.materialFiles "kaname-portal-client-id") (hasKey $api.materialBinaryFiles "kaname-portal-client-id") }}
-      {{- fail "the public Kaname portal client ID is projected by the enrollment Secret" }}
-    {{- end }}
-  {{- end }}
-{{- end }}
-{{- range $secret := $controllerEnrollmentSecrets }}
-  {{- if not (and (kindIs "string" $secret) (le (len $secret) 253)
-              (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $secret)) }}
-    {{- fail "api.controllerEnrollmentSecrets requires Kubernetes Secret names" }}
-  {{- end }}
-  {{- if has $secret (list $api.materialSecret $api.migrationSecret $api.migrationCASecret $api.database.connectionSecret $api.database.caSecret $portalOAuthSecret) }}
-    {{- fail "controller enrollment Secrets must be separate from API, portal and database materials" }}
+{{- $portalOAuthReceipt := "" }}
+{{- with .Values.portal }}
+  {{- if .enabled }}
+    {{- $portalOAuthReceipt = .oauthReceipt }}
   {{- end }}
 {{- end }}
 {{- $image := required "api.image is required" $api.image }}
@@ -71,20 +48,6 @@
 {{- end }}
 {{- if not (regexMatch `^[1-9]$` (toString $api.replicas)) }}
   {{- fail "api.replicas must be between 1 and 9" }}
-{{- end }}
-{{- if and $certificatePostgres (not $api.materialSecret) (not $baoMaterials) }}
-  {{- fail "api.materialSecret must name the API material Secret" }}
-{{- end }}
-{{- if not $certificatePostgres }}
-  {{- if or (not $api.materialSecret) (not $api.migrationSecret) (eq $api.materialSecret $api.migrationSecret) }}
-    {{- fail "api.materialSecret and api.migrationSecret must name different Secrets" }}
-  {{- end }}
-  {{- if ne (empty $api.database.connectionSecret) (empty $api.database.caSecret) }}
-    {{- fail "api.database.connectionSecret and api.database.caSecret are required together" }}
-  {{- end }}
-  {{- if and $api.database.connectionSecret (has $api.database.connectionSecret (list $api.materialSecret $api.migrationSecret)) }}
-    {{- fail "the runtime database connection must use its own Secret" }}
-  {{- end }}
 {{- end }}
 {{- range .Values.components }}
   {{- if and (has .kind (list "Deployment" "NetworkPolicy" "Service")) (has .metadata.name (list "iori-api" "iori-api-private" "iori-api-projection" "iori-api-maintenance")) }}
@@ -128,16 +91,11 @@
     {{- $ingress = append $ingress (dict "ports" (list (dict "port" .port "protocol" "TCP")) "from" $sources) }}
   {{- end }}
 {{- end }}
-{{- if $certificatePostgres }}
 {{ include "iori.apiPostgresConnections" . }}
 ---
-{{- end }}
-{{- if $cliLogin.openBao }}
+{{- if $cliLogin }}
 {{- include "iori.apiBaoOAuthResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit) }}
-{{- else if $cliLogin }}
-{{- include "iori.apiCLILoginResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit "serviceAccount" $serviceAccount) }}
 {{- end }}
-{{- if $agent }}
 {{ $agent.configMap | toYaml }}
 ---
 apiVersion: v1
@@ -147,7 +105,6 @@ metadata:
   namespace: {{ .Release.Namespace | quote }}
 automountServiceAccountToken: false
 ---
-{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -184,9 +141,7 @@ spec:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $api.sourceRevision | quote }}
     spec:
-      {{- if $serviceAccount }}
       serviceAccountName: {{ $serviceAccount | quote }}
-      {{- end }}
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 30
@@ -204,9 +159,7 @@ spec:
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
-        {{- if $agent }}
         {{- list $agent.container | toYaml | nindent 8 }}
-        {{- end }}
         {{- if $singleReleaseKind }}
         {{- include "iori.databaseClientsContainer" (dict "root" . "open" false) | nindent 8 }}
         {{- end }}
@@ -239,25 +192,6 @@ spec:
             - name: migration-material
               mountPath: /var/run/iori/migrate
               readOnly: true
-        {{- if and $cliLogin (not $cliLogin.openBao) }}
-        {{- range $mode := $cliLogin.modes }}
-        {{- $profile := get $cliLogin $mode }}
-        {{- $init := get $oauthInit $profile.name }}
-        - name: enroll-{{ $profile.name }}
-          image: {{ $profile.enrollment.image | quote }}
-          imagePullPolicy: IfNotPresent
-          args: [portal-enroll, --config, {{ printf "%s/enrollment.json" $init.mount | quote }}, --receipt-file, {{ printf "%s/client-id" $init.receiptMount | quote }}]
-          securityContext: {{ $security | toYaml | nindent 12 }}
-          resources:
-            requests: {cpu: 50m, memory: 32Mi}
-            limits: {cpu: 300m, memory: 96Mi}
-          volumeMounts:
-            - {name: {{ $profile.name }}-install, mountPath: {{ $init.mount | quote }}, readOnly: true}
-            - {name: api-oauth-kubernetes, mountPath: {{ $init.tokenMount | quote }}, readOnly: true}
-            - {name: {{ $profile.name }}, mountPath: {{ $profile.mount | quote }}, readOnly: true}
-            - {name: {{ $profile.name }}-receipt, mountPath: {{ $init.receiptMount | quote }}}
-        {{- end }}
-        {{- end }}
       containers:
         - name: iori-api
           image: {{ $image | quote }}
@@ -269,20 +203,13 @@ spec:
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
-            {{- if $agent }}
             {{- list $agent.mount | toYaml | nindent 12 }}
-            {{- end }}
             {{- if $cliLogin }}
             {{- range $mode := $cliLogin.modes }}
             {{- $profile := get $cliLogin $mode }}
             - {name: {{ $profile.name }}, mountPath: {{ $profile.mount | quote }}, readOnly: true}
             - {name: {{ $profile.name }}-receipt, mountPath: {{ $profile.receiptMount | quote }}, readOnly: true}
             {{- end }}
-            {{- end }}
-            {{- if $controllerEnrollmentSecrets }}
-            - name: controller-enrollment
-              mountPath: /var/run/iori/controller-enrollment
-              readOnly: true
             {{- end }}
           ports:
             {{- range $lanes }}
@@ -309,13 +236,11 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
-        {{- if $agent }}
         {{- $agent.volumes | toYaml | nindent 8 }}
-        {{- end }}
         {{- if $singleReleaseKind }}
         {{- include "iori.databaseClientsVolume" . | nindent 8 }}
         {{- end }}
-        {{- if $cliLogin.openBao }}
+        {{- if $cliLogin }}
         {{- range $mode := $cliLogin.modes }}
         {{- $profile := get $cliLogin $mode }}
         - name: {{ $profile.receiptName }}
@@ -325,99 +250,24 @@ spec:
             items:
               - {key: client-id, path: client-id}
         {{- end }}
-        {{- else if $cliLogin }}
-        - name: api-oauth-kubernetes
-          projected:
-            defaultMode: 288
-            sources:
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-              - serviceAccountToken: {path: token, expirationSeconds: 600}
-        {{- range $mode := $cliLogin.modes }}
-        {{- $profile := get $cliLogin $mode }}
-        - name: {{ $profile.name }}-install
-          secret:
-            secretName: {{ $profile.installSecret | quote }}
-            defaultMode: 288
-        - name: {{ $profile.name }}
-          secret:
-            secretName: {{ $profile.secretName | quote }}
-            optional: true
-            defaultMode: 288
-            items:
-              - {key: client-id, path: client-id}
-              - {key: oauth-client-secret, path: oauth-client-secret}
-        - name: {{ $profile.name }}-receipt
-          emptyDir: {medium: Memory, sizeLimit: 1Mi}
-        {{- end }}
         {{- end }}
         - name: material
           projected:
             defaultMode: 288
             sources:
-              {{- if $baoMaterials }}
               {{- include "iori.apiBaoMaterialSources" . | nindent 14 }}
-              {{- else }}
-              - secret:
-                  name: {{ $api.materialSecret | quote }}
-              {{- end }}
-              {{- if $portalOAuthSecret }}
-              - secret:
-                  name: {{ $portalOAuthSecret | quote }}
+              {{- if $portalOAuthReceipt }}
+              - configMap:
+                  name: {{ $portalOAuthReceipt | quote }}
                   items:
                     - {key: client-id, path: kaname-portal-client-id}
               {{- end }}
-              {{- if $certificatePostgres }}
               {{- include "iori.apiPostgresSources" (dict "dsn" "runtime.dsn" "ca" "pg-ca.crt" "certificate" "tls-iori-postgres-api") | nindent 14 }}
-              {{- else if $api.database.connectionSecret }}
-              - secret:
-                  name: {{ $api.database.connectionSecret | quote }}
-                  items:
-                    - {key: runtime.dsn, path: runtime.dsn}
-              - secret:
-                  name: {{ $api.database.caSecret | quote }}
-                  items:
-                    - {key: ca.crt, path: pg-ca.crt}
-              {{- end }}
-        {{- if $controllerEnrollmentSecrets }}
-        - name: controller-enrollment
-          projected:
-            defaultMode: 288
-            sources:
-              {{- range $index, $secret := $controllerEnrollmentSecrets }}
-              - secret:
-                  name: {{ $secret | quote }}
-                  items:
-                    - {key: profile.json, path: {{ printf "%d.json" $index | quote }}}
-              {{- end }}
-        {{- end }}
         - name: migration-material
-          {{- if $certificatePostgres }}
           projected:
             defaultMode: 288
             sources:
               {{- include "iori.apiPostgresSources" (dict "dsn" "dsn" "ca" "ca.crt" "certificate" "tls-iori-postgres-migrate") | nindent 14 }}
-          {{- else if $api.migrationCASecret }}
-          projected:
-            defaultMode: 288
-            sources:
-              - secret:
-                  name: {{ $api.migrationSecret | quote }}
-                  items:
-                    - {key: dsn, path: dsn}
-              - secret:
-                  name: {{ $api.migrationCASecret | quote }}
-                  items:
-                    - {key: ca.crt, path: ca.crt}
-          {{- else }}
-          secret:
-            secretName: {{ $api.migrationSecret | quote }}
-            defaultMode: 288
-            items:
-              - {key: dsn, path: dsn}
-              - {key: ca.crt, path: ca.crt}
-          {{- end }}
 {{- range $lanes }}
 ---
 apiVersion: v1

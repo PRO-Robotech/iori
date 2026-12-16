@@ -4,7 +4,7 @@
 {{- fail "portal must be an object" -}}
 {{- end -}}
 {{- range $key := keys $portal -}}
-  {{- if not (has $key (list "enabled" "loginOnly" "loginOnlyPurpose" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "materialFiles" "transportFiles" "peers" "enrollment" "externalRelease")) -}}
+  {{- if not (has $key (list "enabled" "loginOnly" "loginOnlyPurpose" "image" "sourceRevision" "origin" "apiOrigin" "allowedAcrs" "imagePullSecrets" "kaname" "publicFiles" "certificates" "peers" "oauthReceipt" "externalRelease")) -}}
   {{- fail "portal has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
@@ -23,7 +23,11 @@
 {{- $names := include "iori.portalNames" $portal | fromJson -}}
 {{- $name := $names.service -}}
 {{- $namespace := .Release.Namespace -}}
+{{- if ne $namespace "prt-iori" -}}
+  {{- fail "standalone portals require the OpenBao Agent and Certificate issuers in prt-iori" -}}
+{{- end -}}
 {{- $mount := "/var/run/iori/portal" -}}
+{{- $oauthMount := "/var/run/iori/portal-oauth" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
 {{- $image := $portal.image -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
@@ -48,7 +52,7 @@
 {{- fail "portal.kaname must be an object" -}}
 {{- end -}}
 {{- range $key := keys $kaname -}}
-  {{- if not (has $key (list "origin" "issuer" "audience" "clientId" "introspectionUrl" "iamAddress" "keys" "sessionRevocationAddress")) -}}
+  {{- if not (has $key (list "origin" "issuer" "audience" "introspectionUrl" "iamAddress" "keys" "sessionRevocationAddress")) -}}
   {{- fail "portal.kaname has an unsupported option" -}}
   {{- end -}}
 {{- end -}}
@@ -70,13 +74,6 @@
 {{- if ne $kaname.origin $kaname.issuer -}}
 {{- fail "portal.kaname origin must equal the enrolled issuer" -}}
 {{- end -}}
-{{- $clientID := "" -}}
-{{- if hasKey $kaname "clientId" -}}
-  {{- if not (and (kindIs "string" $kaname.clientId) (or (eq $kaname.clientId "") (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` $kaname.clientId))) -}}
-  {{- fail "portal.kaname.clientId must be the exact confidential client ID when provided" -}}
-  {{- end -}}
-  {{- $clientID = $kaname.clientId -}}
-{{- end -}}
 {{- if not (and (kindIs "string" $kaname.audience) (regexMatch `^[!-~]+$` $kaname.audience) (le (len $kaname.audience) 2048)) -}}
 {{- fail "portal.kaname.audience requires the enrolled Iori audience" -}}
 {{- end -}}
@@ -88,16 +85,17 @@
 {{- end -}}
 {{- $addresses := dict "iamAddress" $kaname.iamAddress -}}
 {{- $peerNames := list "ingress" "oauth" "introspection" "iam" -}}
-{{- $transportNames := list "tls.crt" "tls.key" "oauth-ca.pem" "inspection.crt" "inspection.key" "inspection-ca.pem" -}}
+{{- $publicFiles := list "oauth-ca.pem" "inspection-ca.pem" -}}
+{{- $certificateLanes := list "https" "inspection" -}}
 {{- if not $portal.loginOnly -}}
   {{- $peerNames = append $peerNames "api" -}}
-  {{- $transportNames = append $transportNames "api-ca.pem" -}}
+  {{- $publicFiles = append $publicFiles "api-ca.pem" -}}
 {{- end -}}
-{{- $requiredFiles := append $transportNames "oauth-client-secret" -}}
 {{- if hasKey $kaname "sessionRevocationAddress" -}}
   {{- $_ := set $addresses "sessionRevocationAddress" $kaname.sessionRevocationAddress -}}
   {{- $peerNames = append $peerNames "revocation" -}}
-  {{- $requiredFiles = concat $requiredFiles (list "revocation.crt" "revocation.key" "revocation-ca.pem") -}}
+  {{- $publicFiles = append $publicFiles "revocation-ca.pem" -}}
+  {{- $certificateLanes = append $certificateLanes "revocation" -}}
 {{- end -}}
 {{- range $field, $address := $addresses -}}
   {{- if not (and (kindIs "string" $address) (regexMatch $authorityPattern $address) (le (len $address) 261)) -}}
@@ -133,50 +131,48 @@
                  (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` $key.file) (ne $key.file "portal.json")) -}}
   {{- fail "portal.kaname.keys requires a supported algorithm, exact key ID and projected filename" -}}
   {{- end -}}
-  {{- if or (hasKey $seenKids $key.id) (has $key.file $requiredFiles) -}}
+  {{- if or (hasKey $seenKids $key.id) (or (has $key.file $publicFiles) (has $key.file (list "tls.crt" "tls.key" "inspection.crt" "inspection.key" "revocation.crt" "revocation.key"))) -}}
   {{- fail "portal.kaname.keys must use distinct key IDs and dedicated projected files" -}}
   {{- end -}}
   {{- $_ := set $seenKids $key.id true -}}
-  {{- $requiredFiles = append $requiredFiles $key.file -}}
+  {{- $publicFiles = append $publicFiles $key.file -}}
   {{- $keys = append $keys (dict "id" $key.id "algorithm" $key.algorithm "pemFile" (printf "%s/%s" $mount $key.file)) -}}
 {{- end -}}
-{{- $materials := $portal.materialFiles -}}
-{{- if not (and (kindIs "map" $materials) (eq (len $materials) (len $requiredFiles))) -}}
-{{- fail "portal.materialFiles must reference exactly the required projected files" -}}
+{{- $public := $portal.publicFiles -}}
+{{- if not (and (kindIs "map" $public) (eq (len $public) (len $publicFiles))) -}}
+  {{- fail "portal.publicFiles must reference exactly the required public ConfigMap files" -}}
 {{- end -}}
-{{- range $file := $requiredFiles -}}
-  {{- $ref := get $materials $file -}}
-  {{- if not (and (kindIs "map" $ref) (eq (len $ref) 2) (kindIs "string" $ref.secretName) (kindIs "string" $ref.key)
-                (regexMatch (printf "^%s$" $dns) $ref.secretName) (le (len $ref.secretName) 253)
-                (regexMatch `^[A-Za-z0-9._-]{1,253}$` $ref.key)) -}}
-  {{- fail (printf "portal.materialFiles.%s requires an external secretName and key" $file) -}}
+{{- $sources := list -}}
+{{- range $file := $publicFiles -}}
+  {{- $ref := get $public $file -}}
+  {{- if not (and (kindIs "map" $ref) (eq (len $ref) 2) (kindIs "string" $ref.configMap) (kindIs "string" $ref.key)
+                  (regexMatch (printf "^%s$" $dns) $ref.configMap) (le (len $ref.configMap) 253)
+                  (regexMatch `^[A-Za-z0-9._-]{1,253}$` $ref.key)) -}}
+    {{- fail (printf "portal.publicFiles.%s requires a ConfigMap name and key" $file) -}}
   {{- end -}}
+  {{- $sources = append $sources (dict "configMap" (dict "name" $ref.configMap
+                    "items" (list (dict "key" $ref.key "path" $file)))) -}}
 {{- end -}}
-{{- $clientSecret := get $materials "oauth-client-secret" -}}
-{{- range $file, $ref := $materials -}}
-  {{- if and (ne $file "oauth-client-secret") (eq $ref.secretName $clientSecret.secretName) -}}
-  {{- fail "portal OAuth client credentials require a dedicated external Secret" -}}
-  {{- end -}}
+{{- $certificates := $portal.certificates -}}
+{{- if not (and (kindIs "map" $certificates) (eq (len $certificates) (len $certificateLanes))) -}}
+  {{- fail "portal.certificates requires one dedicated Certificate for each configured TLS lane" -}}
 {{- end -}}
-{{- $enrollment := dict -}}
-{{- $enrollmentTLS := "" -}}
-{{- if hasKey $portal "enrollment" -}}
-  {{- if or $clientID (ne $clientSecret.key "oauth-client-secret") -}}
-    {{- fail "portal.enrollment requires the canonical OAuth Secret key and a client ID from enrollment" -}}
+{{- $namesInUse := list -}}
+{{- range $lane := $certificateLanes -}}
+  {{- $ref := get $certificates $lane -}}
+  {{- $certificate := include "iori.standalonePortalCertificate" (dict "namespace" $namespace "name" $ref "lane" $lane) | fromJson -}}
+  {{- if has $certificate.secretName $namesInUse -}}
+    {{- fail "portal TLS lanes require distinct Certificate Secrets" -}}
   {{- end -}}
-  {{- $enrollment = include "iori.portalEnrollment" (dict "root" . "secretName" $clientSecret.secretName) | fromJson -}}
-  {{- $enrollmentTLS = printf "%s-enrollment-tls-%s" $name ($portal.enrollment.materialFiles | toJson | sha256sum | trunc 16) -}}
-  {{- range $ref := $materials -}}
-    {{- if eq $ref.secretName $enrollmentTLS -}}
-      {{- fail "portal enrollment TLS credentials require a dedicated init-container Secret" -}}
-    {{- end -}}
-  {{- end -}}
-{{- else if not $clientID -}}
-  {{- if ne $clientSecret.key "oauth-client-secret" -}}
-  {{- fail "portal OAuth enrollment lookup requires the oauth-client-secret key in the projected Secret" -}}
-  {{- end -}}
-  {{- $clientID = include "iori.portalClientID" (list . $clientSecret.secretName $kaname.issuer $kaname.audience $portal.origin) -}}
+  {{- $namesInUse = append $namesInUse $certificate.secretName -}}
+  {{- $prefix := ternary "tls" $lane (eq $lane "https") -}}
+  {{- $items := list (dict "key" "tls.crt" "path" (printf "%s.crt" $prefix))
+                     (dict "key" "tls.key" "path" (printf "%s.key" $prefix)) -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" $certificate.secretName "items" $items)) -}}
 {{- end -}}
+{{- $clientID := include "iori.portalClientID" (dict "root" . "receipt" $portal.oauthReceipt
+    "issuer" $kaname.issuer "audience" $kaname.audience "origin" $portal.origin "apiOrigin" $portal.apiOrigin "release" .Release.Name) -}}
+{{- $agent := include "iori.standalonePortalAgent" (dict "root" . "name" $name "mount" $oauthMount "clientID" $clientID) | fromJson -}}
 {{- $peers := $portal.peers -}}
 {{- if not (and (kindIs "map" $peers) (eq (len $peers) (len $peerNames))) -}}
 {{- fail "portal.peers requires exactly the configured ingress and egress lanes" -}}
@@ -210,9 +206,9 @@
 {{- $dnsPeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "kube-system"))
                  "podSelector" (dict "matchLabels" (dict "k8s-app" "kube-dns")) -}}
 {{- $egress = append $egress (dict "to" (list $dnsPeer) "ports" (list (dict "protocol" "UDP" "port" 53) (dict "protocol" "TCP" "port" 53))) -}}
-{{- if $enrollment -}}
-  {{- $egress = concat $egress $enrollment.egress -}}
-{{- end -}}
+{{- $openBao := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-openbao"))
+    "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "openbao" "app.kubernetes.io/instance" "openbao" "component" "server")) -}}
+{{- $egress = append $egress (dict "to" (list $openBao) "ports" (list (dict "protocol" "TCP" "port" 8200))) -}}
 {{- $pullSecrets := list -}}
 {{- if hasKey $portal "imagePullSecrets" -}}
   {{- if not (kindIs "slice" $portal.imagePullSecrets) -}}
@@ -229,14 +225,8 @@
 {{- $inspection := dict "certificateFile" (printf "%s/inspection.crt" $mount) "keyFile" (printf "%s/inspection.key" $mount)
                       "caFile" (printf "%s/inspection-ca.pem" $mount) -}}
 {{- $identity := dict "origin" $kaname.origin "issuer" $kaname.issuer "audience" $kaname.audience
-  "clientSecretFile" (printf "%s/oauth-client-secret" $mount) "oauthCaFile" (printf "%s/oauth-ca.pem" $mount)
+  "clientId" $clientID "clientSecretFile" (printf "%s/oauth-client-secret" $oauthMount) "oauthCaFile" (printf "%s/oauth-ca.pem" $mount)
   "keys" $keys "introspectionUrl" $kaname.introspectionUrl "iamAddress" $kaname.iamAddress "inspectionTls" $inspection "timeout" "5s" -}}
-{{- if $enrollment -}}
-  {{- $_ := set $identity "clientIdFile" (printf "%s/oauth-client-id" $mount) -}}
-  {{- $_ := set $identity "enrollmentReceipt" (printf "%s/client-id" $enrollment.receiptMount) -}}
-{{- else -}}
-  {{- $_ := set $identity "clientId" $clientID -}}
-{{- end -}}
 {{- if $useIssuerJWKS -}}
   {{- $_ := set $identity "useIssuerJwks" true -}}
 {{- end -}}
@@ -253,81 +243,9 @@
   {{- $_ := set $settings "apiCaFile" (printf "%s/api-ca.pem" $mount) -}}
 {{- end -}}
 {{- $config := $settings | mustToJson -}}
-{{- $configName := printf "%s-config-%s" $name ((print $config (get $enrollment "config")) | sha256sum | trunc 16) -}}
-{{- if hasKey $portal "transportFiles" -}}
-{{- $transportFiles := $portal.transportFiles -}}
-{{- $transportSecret := (index $materials "tls.crt").secretName -}}
-{{- if not (and (kindIs "map" $transportFiles) (eq (len $transportFiles) (len $transportNames))) -}}
-  {{- fail "portal.transportFiles must contain the exact PEM files of the dedicated transport Secret" -}}
-{{- end -}}
-{{- $payload := dict -}}
-{{- range $file := $transportNames -}}
-  {{- $ref := index $materials $file -}}
-  {{- $value := index $transportFiles $file -}}
-  {{- if not (and (eq $ref.secretName $transportSecret) (eq $ref.key $file) (kindIs "string" $value) (hasPrefix "-----BEGIN " $value)) -}}
-    {{- fail (printf "portal.transportFiles requires a PEM file and exact transport Secret projection for %s" $file) -}}
-  {{- end -}}
-  {{- $_ := set $payload $file ($value | b64enc) -}}
-{{- end }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $transportSecret | quote }}
-  namespace: {{ $namespace | quote }}
-type: Opaque
-immutable: true
-data: {{ $payload | toYaml | nindent 2 }}
+{{- $configName := printf "%s-config-%s" $name ($config | sha256sum | trunc 16) }}
+{{ $agent.configMap | toYaml }}
 ---
-{{ end -}}
-{{- if $enrollment }}
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $clientSecret.secretName | quote }}
-  namespace: {{ $namespace | quote }}
-  labels:
-    iori.pro-robotech.io/installation-id: {{ .Values.installationId | quote }}
-  annotations:
-    iori.pro-robotech.io/portal-client-name: {{ $portal.enrollment.clientName | quote }}
-    iori.pro-robotech.io/kaname-issuer: {{ $kaname.issuer | quote }}
-    iori.pro-robotech.io/kaname-audience: {{ $kaname.audience | quote }}
-    iori.pro-robotech.io/portal-oauth-callback: {{ printf "%s/cli/v1/oauth/callback" $portal.origin | quote }}
-    iori.pro-robotech.io/portal-api-origin: {{ $portal.apiOrigin | quote }}
-type: Opaque
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $enrollmentTLS | quote }}
-  namespace: {{ $namespace | quote }}
-type: Opaque
-immutable: true
-data:
-  {{- range $file, $value := $portal.enrollment.materialFiles }}
-  {{ $file | quote }}: {{ $value | b64enc | quote }}
-  {{- end }}
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace | quote }}
-rules:
-  - apiGroups: [""]
-    resources: [secrets]
-    resourceNames: [{{ $clientSecret.secretName | quote }}]
-    verbs: [get, update]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: {{ $name }}
-  namespace: {{ $namespace | quote }}
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
-subjects:
-  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace | quote }}}
----
-{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -338,10 +256,6 @@ immutable: true
 data:
   portal.json: |-
     {{ $config }}
-  {{- if $enrollment }}
-  enrollment.json: |-
-    {{ $enrollment.config }}
-  {{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -397,24 +311,8 @@ spec:
       {{- with $pullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
-      {{- if $enrollment }}
       initContainers:
-        - name: enroll-oauth-client
-          image: {{ $portal.enrollment.image | quote }}
-          imagePullPolicy: IfNotPresent
-          args: [portal-enroll, --config, {{ printf "%s/enrollment.json" $enrollment.mount | quote }}, --receipt-file, {{ printf "%s/client-id" $enrollment.receiptMount | quote }}]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities: {drop: [ALL]}
-          resources:
-            requests: {cpu: 50m, memory: 32Mi}
-            limits: {cpu: 300m, memory: 96Mi}
-          volumeMounts:
-            - {name: enrollment, mountPath: {{ $enrollment.mount | quote }}, readOnly: true}
-            - {name: enrollment-kubernetes, mountPath: {{ $enrollment.tokenMount | quote }}, readOnly: true}
-            - {name: enrollment-receipt, mountPath: {{ $enrollment.receiptMount | quote }}}
-      {{- end }}
+        {{- list $agent.container | toYaml | nindent 8 }}
       containers:
         - name: {{ $name }}
           image: {{ $image | quote }}
@@ -442,50 +340,17 @@ spec:
             limits: {cpu: 500m, memory: 256Mi}
           volumeMounts:
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
-            {{- if $enrollment }}
-            - {name: enrollment-receipt, mountPath: {{ $enrollment.receiptMount | quote }}, readOnly: true}
-            {{- end }}
+            - {name: portal-oauth, mountPath: {{ $oauthMount | quote }}, readOnly: true}
       volumes:
-        {{- if $enrollment }}
-        - name: enrollment
-          projected:
-            defaultMode: 288
-            sources:
-              - configMap:
-                  name: {{ $configName }}
-                  items: [{key: enrollment.json, path: enrollment.json}]
-              - secret: {name: {{ $enrollmentTLS | quote }}, optional: true}
-        - name: enrollment-kubernetes
-          projected:
-            defaultMode: 288
-            sources:
-              - configMap:
-                  name: kube-root-ca.crt
-                  items: [{key: ca.crt, path: ca.crt}]
-              - serviceAccountToken: {path: token, expirationSeconds: 600}
-        - name: enrollment-receipt
-          emptyDir: {medium: Memory, sizeLimit: 1Mi}
-        {{- end }}
+        {{- $agent.volumes | toYaml | nindent 8 }}
         - name: material
           projected:
             defaultMode: 288
             sources:
               - configMap:
                   name: {{ $configName }}
-                  items:
-                    - {key: portal.json, path: portal.json}
-              {{- range $file, $ref := $materials }}
-              - secret:
-                  name: {{ $ref.secretName | quote }}
-                  {{- if and $enrollment (eq $file "oauth-client-secret") }}
-                  optional: true
-                  {{- end }}
-                  items:
-                    - {key: {{ $ref.key | quote }}, path: {{ $file | quote }}}
-                    {{- if and $enrollment (eq $file "oauth-client-secret") }}
-                    - {key: client-id, path: oauth-client-id}
-                    {{- end }}
-              {{- end }}
+                  items: [{key: portal.json, path: portal.json}]
+              {{- $sources | toYaml | nindent 14 }}
 ---
 apiVersion: v1
 kind: Service

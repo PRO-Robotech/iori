@@ -89,7 +89,7 @@ true
 {{- $public := dict -}}
 {{- if $bao -}}
   {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
-  {{- if or $files $route.materialBinaryFiles (not $cliLogin.openBao)
+  {{- if or $files $route.materialBinaryFiles (not $cliLogin)
             (ne $config.proof.key.publicKey (get $pins "api-route-proof.ed25519"))
             (ne $config.projection.key.publicKey (get $pins "vault-projection-proof-signing.ed25519")) -}}
     {{- fail "OpenBao vaultRoute requires the installed signing keys, public OAuth receipts and no inline materials" -}}
@@ -128,14 +128,8 @@ true
   {{- range $mode := list "primary" "vault" -}}
     {{- $profile := get $cliLogin $mode -}}
     {{- /* WAL genesis and the database fence release the API before it publishes these client IDs. */ -}}
-    {{- $projection := dict "name" $profile.secretName "optional" true "items" (list (dict "key" "client-id" "path" (printf "%s-client-id" $mode))) -}}
-    {{- if $profile.receiptName -}}
-      {{- $_ := set $projection "name" $profile.receiptName -}}
-      {{- $_ := unset $projection "optional" -}}
-      {{- $sources = append $sources (dict "configMap" $projection) -}}
-    {{- else -}}
-      {{- $sources = append $sources (dict "secret" $projection) -}}
-    {{- end -}}
+    {{- $projection := dict "name" $profile.receiptName "items" (list (dict "key" "client-id" "path" (printf "%s-client-id" $mode))) -}}
+    {{- $sources = append $sources (dict "configMap" $projection) -}}
   {{- end -}}
 {{- end -}}
 {{- $egress := list (dict "to" (list (dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name))))

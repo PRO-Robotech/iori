@@ -223,6 +223,21 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertTrue(trust["immutable"])
         self.assertEqual(trust["data"]["wal-client.ca.crt"], public_pem("wal-client.ca.crt"))
 
+    def test_remote_controller_peers_have_separate_issuers_and_identities(self):
+        docs = self.render(IORI_NAMESPACE)
+        for name, authority in (("controller-plan-owner", "plan-owner-client"), ("controller-owner-control", "owner-control-client")):
+            with self.subTest(name=name):
+                identity = "bao-" + name
+                certificate = docs["Certificate", "tls-" + name]["spec"]
+                self.assertEqual(certificate["secretName"], "tls-" + name)
+                self.assertEqual(certificate["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": identity})
+                self.assertEqual(certificate["usages"], ["digital signature", "client auth"])
+                self.assertEqual(certificate["uris"], [f"spiffe://iori-kind.local/ns/prt-iori/sa/iori-{name}"])
+                self.assertNotIn("dnsNames", certificate)
+                issuer = docs["Issuer", identity]["spec"]["vault"]
+                self.assertEqual(issuer["path"], f"pki-{authority}/sign/{name}")
+                self.assertEqual(issuer["auth"]["kubernetes"]["role"], identity)
+
     def test_launch_publisher_gets_only_its_code_signing_identity(self):
         docs = self.render("prt-zot")
         self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-zot-server", "tls-launch-publisher"})

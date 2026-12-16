@@ -46,7 +46,6 @@ assignmentController:
   image: ""
   sourceRevision: ""
   imagePullSecrets: []
-  enrollmentSecret: ""
   federationAPIServer: {}
   # Set apiServerCIDR and caBundleFile (a public server CA from materialFiles)
   # for the kube-apiserver CREATE and UPDATE webhooks when
@@ -75,17 +74,10 @@ api:
     enabled: false
     postgres:
       enabled: false
-  materialSecret: iori-api-material
   generateRuntimeKeys: false
   kanamePublicationImage: ""
   materialFiles: {}
-  materialBinaryFiles: {}
-  controllerEnrollmentSecrets: []
-  migrationSecret: iori-migrate-material
-  migrationCASecret: ""
   database:
-    connectionSecret: ""
-    caSecret: ""
     kindGenesis: false
   peers:
     public: []

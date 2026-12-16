@@ -7,10 +7,7 @@ import json
 import re
 import unittest
 
-import yaml
-
 import proxy as fixture
-from bao_materials import install_bao_adapter_materials
 
 
 ACCOUNT = "iori-oauth-initializer"
@@ -21,56 +18,8 @@ SOCKET = "/var/run/iori/bao-agent/oauth-enrollment.sock"
 
 
 class BaoOAuthTests(fixture.ProxyRenderTests):
-    def setUp(self):
-        super().setUp()
-        version = {"groupVersion": "batch/v1", "version": "v1"}
-        self.server.documents["/apis"]["groups"].append({
-            "name": "batch", "versions": [version], "preferredVersion": version,
-        })
-        self.server.documents["/apis/batch/v1"] = fixture.discovery("batch/v1", [("jobs", "Job", True)])
-
-    def oauth_values(self, workload_contracts=False):
-        values = self.install_vault_fixture(workload_contracts=workload_contracts)
-        self.enable_cli_login_fixture(values)
-        material = values["api"]["materialFiles"]
-        config = json.loads(material["config.json"])
-        issuer = config["runtime"]["kanameIssuer"]
-        config["cliLogin"]["registration"] = {
-            "origin": "https://registration.fixture.test",
-            "allowedAcrs": ["2", "3"],
-            "kaname": {"issuer": issuer, "origin": issuer, "audience": issuer},
-        }
-        material["config.json"] = json.dumps(config)
-        options = values["api"]["cliLogin"]
-        options["registration"] = deepcopy(options["vault"])
-        options["registration"]["enrollment"]["clientName"] = "fixture-cli-registration"
-        for purpose in PURPOSES:
-            options[purpose].pop("secretName")
-            enrollment = options[purpose]["enrollment"]
-            enrollment.pop("materialFiles")
-            enrollment["kanameTrustDomain"] = "kaname.local"
-        options["postgres"] = {"enabled": True}
-        values["api"].update(baoCertificates={"enabled": True}, generateRuntimeKeys=True, replicas=2)
-
-        pins = install_bao_adapter_materials(self, values)
-        values["routeReference"] = {"enabled": False}
-        values["vaultProjection"] = {"enabled": False}
-        values["walOwner"]["allowedCallers"] = {"vaultRoute": {
-            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route",
-            "spkiSha256": pins["route-to-wal.spki.sha256"],
-        }}
-        values["vaultRoute"]["materialFiles"] = {}
-        route = json.loads(values["vaultRoute"]["configurationJSON"])
-        route["proof"]["key"] = {"publicKey": pins["api-route-proof.ed25519"]}
-        route["projection"]["key"] = {"publicKey": pins["vault-projection-proof-signing.ed25519"]}
-        values["vaultRoute"]["configurationJSON"] = json.dumps(route)
-        deployment = self.server.documents["/apis/apps/v1/namespaces/prt-kaname/deployments/kaname"]
-        deployment["metadata"]["uid"] = fixture.UID
-        configmap = self.server.documents["/api/v1/namespaces/prt-kaname/configmaps/kaname-config"]
-        kaname = yaml.safe_load(configmap["data"]["config.yaml"])
-        kaname["authn"]["interactive-client"]["allowed-audiences"].append(issuer)
-        configmap["data"]["config.yaml"] = yaml.safe_dump(kaname)
-        return values
+    def oauth_values(self):
+        return self.install_vault_oauth_fixture()
 
     def job(self, docs, purpose):
         return docs["Job", f"iori-api-oauth-{purpose}"]
@@ -215,6 +164,31 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         del primary["secretName"]
         primary["enrollment"]["materialFiles"] = {"mint.key": "private"}
         self.render(values, release="iori", expected="portal.enrollment has an unsupported option")
+
+    def test_cli_login_requires_the_installed_openbao_trust(self):
+        values = self.oauth_values()
+        self.server.documents[fixture.OPENBAO_CA_PATH]["immutable"] = False
+        self.render(values, release="iori", expected="must be immutable and owned by Helm release openbao-materials")
+
+    def test_registration_rejects_weaker_acr_and_requires_workload_enrollment_profile(self):
+        values = self.oauth_values()
+        files = values["api"]["materialFiles"]
+        config = json.loads(files["config.json"])
+        config["cliLogin"]["registration"]["allowedAcrs"] = ["1", "2"]
+        files["config.json"] = json.dumps(config)
+        self.render(values, release="iori", expected="cliLogin.registration requires ACR 2 or higher")
+        del values["api"]["cliLogin"]["registration"]
+        del config["cliLogin"]["registration"]
+        files["config.json"] = json.dumps(config)
+        self.render(values, release="iori", expected="the OpenBao CLI login profile requires registration enrollment")
+
+    def test_cli_routes_reject_release_owned_public_tls_and_a_wrong_gateway_peer(self):
+        values = self.oauth_values()
+        values["portalEdge"]["tlsSecret"] = "fixture-local-cert"
+        self.render(values, release="iori", expected="shared public-gw")
+        del values["portalEdge"]["tlsSecret"]
+        values["api"]["peers"]["public"][0]["podLabels"]["gateway.envoyproxy.io/owning-gateway-name"] = "unexpected"
+        self.render(values, release="iori", expected="only the proxy of prt-envoy/public-gw")
 
 
 def load_tests(loader, _tests, _pattern):

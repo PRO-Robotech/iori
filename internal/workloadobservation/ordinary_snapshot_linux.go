@@ -53,21 +53,32 @@ type ordinaryDeploymentIdentity struct {
 
 func (s *SnapshotSampler) readClosingOrdinary(ctx context.Context, first snapshotRead) (snapshotRead, error) {
 	last, err := s.read(ctx, first.profileID, nil)
-	if err != nil || !first.sameWorkload(last) {
+	if err != nil {
+		return snapshotRead{}, err
+	}
+	MarkOrdinaryProofStep(ctx, "closing_workload_identity")
+	if !first.sameWorkload(last) {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	MarkOrdinaryProofStep(ctx, "pod_collection_continuity")
 	from, through := first.ordinary.podListOpening, last.resourceVersion
 	if from == "" || through == "" {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
-	if from != through && (!s.ProvePodCollectionContinuity ||
-		s.OrdinaryDeployment.Kubernetes.ProvePodCollectionUnchanged(ctx, from, through) != nil) {
-		return snapshotRead{}, ErrLaunchUnavailable
+	if from != through {
+		if !s.ProvePodCollectionContinuity {
+			return snapshotRead{}, ErrLaunchUnavailable
+		}
+		if err := s.OrdinaryDeployment.Kubernetes.ProvePodCollectionUnchanged(ctx, from, through); err != nil {
+			MarkOrdinaryProofFailure(ctx, err)
+			return snapshotRead{}, ErrLaunchUnavailable
+		}
 	}
 	return last, nil
 }
 
 func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.ControllerTarget, plan *effectreadback.WorkloadPlan) (snapshotRead, error) {
+	MarkOrdinaryProofStep(ctx, "declared_workload")
 	if plan == nil || plan.ComponentID != s.ComponentID || !hasEvidenceTarget(target, s.EvidenceTarget) {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
@@ -78,18 +89,22 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 	// Without an app probe the kubelet can mark the launcher Ready before it
 	// loads the selected values. Its Running state suffices only for an
 	// unbound worker whose declaration omits readiness.
+	MarkOrdinaryProofStep(ctx, "readiness_contract")
 	unprobedWorker := component.GetReadinessProbe() == nil && component.GetKind() == "worker" && len(component.GetBindings()) == 0
 	if component.GetReadinessProbe() == nil && !unprobedWorker {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	MarkOrdinaryProofStep(ctx, "rendered_launch")
 	change, approved, err := s.Renderer.RenderBaselineLaunch(ctx, s.Key, target, plan)
 	if err != nil {
+		MarkOrdinaryProofFailure(ctx, err)
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
 	_, changeDigest, err := workloadfence.NormalizeChange(change)
 	if err != nil {
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	MarkOrdinaryProofStep(ctx, "installed_deployment_binding")
 	reader := s.OrdinaryDeployment
 	object := reader.Object
 	serviceAccount := s.Key.Address.ApplicationID
@@ -113,10 +128,13 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 		Replicas: change.Replicas, LaunchPlanDigest: plan.LaunchPlanDigest, ProfileDigest: plan.ProfileDigest, ChangeDigest: changeDigest,
 		DeclaredImage: component.GetImage(), ManifestReference: reference,
 	}
+	MarkOrdinaryProofStep(ctx, "installed_command_open")
 	opening, err := reader.Command.ReadInstalledDeployment(ctx, fence, installed)
 	if err != nil || opening.Sequence <= 0 || opening.Marker == "" {
+		MarkOrdinaryProofFailure(ctx, err)
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	MarkOrdinaryProofStep(ctx, "kubernetes_proof_query")
 	observation, err := reader.Kubernetes.Observe(ctx, kubeobserve.RoutedDeploymentQuery{
 		CommandMarker: opening.Marker, Replicas: change.Replicas, ManifestReference: reference,
 		Annotations: map[string]string{
@@ -128,15 +146,20 @@ func (s *SnapshotSampler) observeOrdinary(ctx context.Context, target *ioriv1.Co
 		},
 		Ordinary: &kubeobserve.OrdinaryDeploymentProof{RenderedTemplate: change.Template, VerifyPod: approved.VerifyPod,
 			VerifyImageConfig:   s.Renderer.ConfigVerifier(ctx, approved),
-			AllowUnprobedWorker: unprobedWorker},
+			AllowUnprobedWorker: unprobedWorker,
+			ReportStep:          func(step string) { MarkOrdinaryProofStep(ctx, step) }},
 	})
 	if err != nil {
+		MarkOrdinaryProofFailure(ctx, err)
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	MarkOrdinaryProofStep(ctx, "installed_command_close")
 	closing, err := reader.Command.ReadInstalledDeployment(ctx, fence, installed)
 	if err != nil || closing != opening || ctx.Err() != nil {
+		MarkOrdinaryProofFailure(ctx, err)
 		return snapshotRead{}, ErrLaunchUnavailable
 	}
+	MarkOrdinaryProofStep(ctx, "native_instance_result")
 	population := make([]snapshotPod, 0, len(observation.Cohort))
 	for _, pod := range observation.Cohort {
 		condition := kubeobserve.ReadyFalse

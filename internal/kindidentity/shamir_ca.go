@@ -24,6 +24,7 @@ const kanamePublicDigest = "bootstrap-public.sha256"
 const kanameServerMap = "kaname-server-public"
 const kanameServerDigest = "kaname-server.spki.sha256"
 const ioriPublicMap = "iori-certificates-public"
+const d5CertificatePublicMap = "iori-d5-certificates-public"
 const projectionPublicMap = "iori-projection-public"
 const projectionProfileMap = "openbao-iori-projection-cert-profile"
 const vaultReceiptMap = "iori-api-oauth-vault-receipt"
@@ -42,7 +43,7 @@ func publicTrustTarget(name string) (namespace, release, path string) {
 		return openBaoNamespace, "openbao-materials", openBaoConfigMaps + name
 	case kanamePublicMap, kanameServerMap:
 		return "prt-kaname", "bao-certificates", "/api/v1/namespaces/prt-kaname/configmaps/" + name
-	case ioriPublicMap, projectionPublicMap:
+	case ioriPublicMap, projectionPublicMap, d5CertificatePublicMap:
 		return "prt-iori", "bao-certificates", "/api/v1/namespaces/prt-iori/configmaps/" + name
 	case applicationPublisherPublicMap:
 		return kindPublisherNamespace, "bao-certificates", "/api/v1/namespaces/" + kindPublisherNamespace + "/configmaps/" + name
@@ -122,6 +123,10 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 	} else if name == projectionProfileMap {
 		if len(data) != 1 || !validAuthorizationProfile(data["profile.json"]) {
 			return errors.New("invalid OpenBao profile receipt")
+		}
+	} else if name == d5CertificatePublicMap {
+		if !validD5CertificatePins(data) {
+			return errors.New("invalid public D5 certificate pins")
 		}
 	} else if name == ioriPublicMap {
 		if !validIoriPins(data) {

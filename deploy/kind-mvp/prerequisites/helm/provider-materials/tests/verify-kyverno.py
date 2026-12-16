@@ -123,6 +123,41 @@ def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
         render(*render_args, refusal=message)
 
 
+def verify_openbao_server(namespace, tls):
+    image = "registry.example.test/iori-adapter@sha256:" + "a" * 64
+    args = ("openbao", CHART.parent / "openbao-0.30.8.tgz", "-n", namespace, "--dry-run=client",
+            "-f", PREREQUISITES / "openbao.yaml", "-f", PREREQUISITES / "openbao-kind.yaml")
+    documents = render(*args, "--set-string", f"ioriAdapterImage={image}")
+    require(not any(item["kind"] == "Secret" for item in documents), "the OpenBao chart must not create Secrets")
+    resources = {(item["kind"], item["metadata"]["name"]): item for item in documents}
+    statefulset = resources["StatefulSet", "openbao"]["spec"]
+    require(statefulset["updateStrategy"]["type"] == "RollingUpdate", "Helm must wait for a ready OpenBao Pod")
+    pod = statefulset["template"]["spec"]
+    install, = [container for container in pod["initContainers"] if container["name"] == "install-openbao-hook"]
+    require(install["image"] == image and install["args"] == ["install-openbao-hook"]
+            and install["volumeMounts"] == [{"name": "iori-hook", "mountPath": "/var/run/iori/hook"}],
+            "the postStart installer must run the pinned adapter in the shared hook volume")
+    server, = [container for container in pod["containers"] if container["name"] == "openbao"]
+    require(server["lifecycle"]["postStart"]["exec"]["command"] == [
+        "/var/run/iori/hook/iori-adapter", "openbao-post-start",
+    ], "the stock container must run the native Shamir postStart hook")
+    mounts = {mount["name"]: mount for mount in server["volumeMounts"]}
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    require(mounts["iori-hook"] == {"name": "iori-hook", "mountPath": "/var/run/iori/hook", "readOnly": True}
+            and "emptyDir" in volumes["iori-hook"] and "bootstrap" not in mounts
+            and "bootstrap" not in volumes and "seal-key" not in volumes,
+            "the Shamir hook must use its read-only executable without projected bootstrap requests or a static seal key")
+    require(any(volume.get("secret", {}).get("secretName") == tls for volume in volumes.values()),
+            "OpenBao must mount the issued TLS Secret directly")
+    require(resources["ClusterRole", "prt-openbao-token-review"]["rules"] == [
+        {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]},
+    ] and resources["ClusterRoleBinding", "prt-openbao-token-review"]["subjects"] == [
+        {"kind": "ServiceAccount", "name": "openbao", "namespace": namespace},
+    ], "OpenBao requires limited Kubernetes TokenReview access")
+    render(*args, "--set-string", "ioriAdapterImage=registry.example.test/iori-adapter:latest",
+           refusal="ioriAdapterImage must be pinned by digest")
+
+
 def verify_openbao_tls(root):
     declarations = root / "cert-manager-declarations"
     # The readiness Job requires live API discovery, which its own tests model.
@@ -158,17 +193,7 @@ def verify_openbao_tls(root):
     require(any(item["kind"] == "Issuer" and item["metadata"]["name"] == issuer
                 and item["spec"]["ca"]["secretName"] == issuer for item in all_certificates),
             "OpenBao issuer missing")
-    overlay = yaml.safe_load((PREREQUISITES / "openbao-kind.yaml").read_bytes())
-    volumes = overlay["server"]["volumes"]
-    require(any(volume.get("secret", {}).get("secretName") == tls for volume in volumes),
-            "OpenBao must mount the issued TLS Secret directly")
-    require(not any(v["name"] == "bootstrap" for v in volumes), "initial root must not consume application plans")
-    reviewer = {obj["kind"]: obj for obj in overlay["extraObjects"] if obj["metadata"]["name"] == "prt-openbao-token-review"}
-    require(reviewer["ClusterRole"]["rules"] == [
-        {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]},
-    ] and reviewer["ClusterRoleBinding"]["subjects"] == [
-        {"kind": "ServiceAccount", "name": "openbao", "namespace": namespace},
-    ], "OpenBao requires limited Kubernetes TokenReview access")
+    verify_openbao_server(namespace, tls)
 
     ca_key, ca_pem = root / "openbao-fixture-ca.key", root / "openbao-fixture-ca.pem"
     subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
@@ -300,11 +325,17 @@ def verify_admission(archive, certificate, root):
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("upstream_chart", type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("upstream_chart", nargs="?", type=Path)
+    mode.add_argument("--openbao-only", action="store_true", help="verify bootstrap TLS and Shamir without the Kyverno chart")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="iori-kyverno-materials.") as directory:
         root = Path(directory)
-        verify_admission(args.upstream_chart, verify_openbao_tls(root), root)
+        ca = verify_openbao_tls(root)
+        if args.openbao_only:
+            print("OpenBao bootstrap TLS and native Shamir renders passed")
+            return
+        verify_admission(args.upstream_chart, ca, root)
     print("OpenBao bootstrap TLS, Kyverno workload identity and fail-closed admission renders passed")
 
 

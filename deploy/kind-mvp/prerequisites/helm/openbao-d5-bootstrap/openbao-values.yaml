@@ -1,5 +1,0 @@
-# The stock server uses native Shamir. The first-start hook configures only
-# the platform. Application policies must be reconciled after Kaname is ready.
-server:
-  extraArgs: ""
-  extraVolumes: []

@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
 
 func TestReconcileLoopRetriesAndStopsOnCancellation(t *testing.T) {
@@ -75,4 +77,44 @@ func TestReconcileWakeupCoalescesAndKeepsPeriodicPass(t *testing.T) {
 			t.Fatalf("reconciliation starts = %v, want %v (%v)", passes, want, err)
 		}
 	})
+}
+
+func TestReconcileKnownSettlementRetriesOnceBeforeRegularInterval(t *testing.T) {
+	const interval = 30 * time.Second
+	for _, test := range []struct {
+		name  string
+		err   error
+		delay time.Duration
+	}{
+		{"disabled after mutation", errors.Join(errors.New("another subject failed"), vaultprojection.ErrProjectionSettledWithoutProof), reconcileWakeupDelay},
+		{"disabled without mutation", vaultprojection.ErrProjectionUnchanged, reconcileWakeupDelay},
+		{"pending fence", vaultprojection.ErrProjectionPending, interval},
+		{"unknown outcome", vaultprojection.ErrProjectionUnavailable, interval},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				start := time.Now()
+				var passes []time.Duration
+				reports := 0
+				err := reconcileLoop(ctx, interval, func(context.Context) error {
+					passes = append(passes, time.Since(start))
+					if len(passes) == 3 {
+						stop()
+					}
+					return test.err
+				}, func(err error) {
+					if err != test.err {
+						t.Errorf("reported %v, want %v", err, test.err)
+					}
+					reports++
+				}, "", nil)
+				want := []time.Duration{0, test.delay, test.delay + interval}
+				if err != nil || reports != 2 || !slices.Equal(passes, want) {
+					t.Fatalf("passes=%v, want %v, reports=%d, loop error=%v", passes, want, reports, err)
+				}
+			})
+		})
+	}
 }

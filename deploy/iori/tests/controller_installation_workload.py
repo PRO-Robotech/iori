@@ -4,11 +4,15 @@
 import base64
 from copy import deepcopy
 import json
+from hashlib import sha256
 from pathlib import Path
 import subprocess
 import unittest
 
 import yaml
+
+import controller_issued as issued
+import proxy as fixture
 
 
 CHART = Path(__file__).resolve().parents[1]
@@ -17,63 +21,29 @@ CONTROLLER = "iori-controller"
 MATERIAL = "/var/run/iori/controller"
 KUBERNETES = "/var/run/iori/kubernetes"
 API_AUDIENCE = "https://kubernetes.default.svc"
-KANAME_ORIGIN = "https://kaname.fixture.test"
-IORI_ORIGIN = "https://iori.fixture.test"
+KANAME_ORIGIN = issued.KANAME_ISSUER
 IMAGE = f"fixture.test/iori-controller@sha256:{'a' * 64}"
 REVISION = "b" * 40
-TLS_MATERIAL = {"ca.pem": "fixture CA"}
-for peer in ("iori", "plan", "wal"):
-    TLS_MATERIAL[f"{peer}.crt"] = "fixture client certificate"
-    TLS_MATERIAL[f"{peer}.key"] = "fixture client key"
-
 NATIVE_SERVICE = "iori-controller-native-create"
 NATIVE_SERVER_CA = "-----BEGIN CERTIFICATE-----\nU2VydmVyIENB\n-----END CERTIFICATE-----\n"
 NATIVE_CLIENT_CA = "-----BEGIN CERTIFICATE-----\nQ2xpZW50IENB\n-----END CERTIFICATE-----\n"
-NATIVE_VALUES = {"apiServerCIDR": "192.0.2.9/32", "caBundleFile": "native-server-ca.pem"}
-NATIVE_MATERIAL = {
-    **TLS_MATERIAL,
-    "native-server-ca.pem": NATIVE_SERVER_CA,
-    "native-client-ca.pem": NATIVE_CLIENT_CA,
-    "native.crt": "fixture server certificate",
-    "native.key": "fixture server key",
-}
-
-
-def peer(name, origin):
-    return {
-        "origin": origin,
-        "peerUri": f"spiffe://fixture.test/owner/{name}",
-        "tls": {
-            "caFile": f"{MATERIAL}/ca.pem",
-            "certificateFile": f"{MATERIAL}/{name}.crt",
-            "keyFile": f"{MATERIAL}/{name}.key",
-        },
-    }
+NATIVE_VALUES = {"apiServerCIDR": "192.0.2.9/32"}
 
 
 CONFIG = {
     "version": 1,
     "installationId": "iori-mvp",
     "stateDirectory": "/var/lib/iori-controller/journal",
+    "pollInterval": "5s",
+    "timeout": "3s",
     "environments": [],
     "projectTemplates": [],
     "iori": {
         "accountId": "installation-account",
         "controllerId": "sva0123456789abcdefg",
-        "privateAudience": IORI_ORIGIN,
-        "connection": peer("iori", IORI_ORIGIN),
-        "federatedCredential": {
-            "clientId": "soc0123456789abcdefg",
-            "issuance": {"origin": KANAME_ORIGIN},
-            "jwks": {"origin": "https://kaname-internal.fixture.test:9097", "caFile": f"{MATERIAL}/ca.pem", "spkiSha256": "a" * 64},
-            "kubernetes": {
-                "origin": "https://kube.fixture.test",
-                "issuer": API_AUDIENCE,
-                "serviceAccount": CONTROLLER,
-                "caFile": f"{KUBERNETES}/ca.crt",
-                "tokenFile": f"{KUBERNETES}/token",
-            },
-        },
+        "privateAudience": issued.IORI_ORIGIN,
+        "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api-private", "controller"),
+        "federatedCredential": issued.federation(kube_origin="https://kube.fixture.test", kube_issuer=API_AUDIENCE),
     },
     "accountTemplate": {
         "installationProjects": True,
@@ -90,17 +60,53 @@ CONFIG = {
             "workloadComponentId": "worker",
             "embeddedWorkload": {
                 "kubernetesTokenFile": f"{KUBERNETES}/effect-token",
-                "planOwner": peer("plan", "https://plan.fixture.test"),
-                "wal": {"owner": peer("wal", "https://wal.fixture.test")},
+                "signer": {"issuer": "iori-workload-owner", "keyId": "v1"},
+                "planOwner": issued.peer("https://plan.fixture.test", "spiffe://fixture.test/owner/plan",
+                                         "controller-plan-owner", "plan-owner-ca.crt"),
+                "wal": {"owner": issued.peer("https://iori-wal-owner.prt-iori.svc.cluster.local:443",
+                                             "spiffe://iori-kind.local/owners/iori-wal-owner", "controller-wal")},
             },
         }],
     },
+    "proofs": {"audience": "iori-assignment", "keys": [{
+        "issuer": "iori-workload-owner", "keyId": "v1",
+        "scopes": [{"kind": "workloads", "targetId": "initial-workload", "mechanism": "fenced_at_owner"}],
+    }]},
 }
 
 
+ISSUED_NATIVE_VALUES = {**NATIVE_VALUES, "caBundleFile": "native-admission-server-ca.crt",
+                        "clientCASha256": sha256(NATIVE_CLIENT_CA.encode()).hexdigest()}
+
+
 class InstallationWorkloadTests(unittest.TestCase):
-    def render(self, config, error=None, materials=None, native_values=None, workload_journal=False, runtime_class=None):
-        material_files = dict(TLS_MATERIAL if materials is None else materials)
+    @classmethod
+    def setUpClass(cls):
+        fixture.ProxyRenderTests.setUpClass.__func__(cls)
+        cls.chart = Path(cls.work.name) / "controller-chart"
+        issued.controller_only_chart(CHART, cls.chart)
+
+    def setUp(self):
+        self.server.documents = fixture.kube_documents()
+        group = "admissionregistration.k8s.io/v1"
+        self.server.documents[f"/apis/{group}"]["resources"].extend(fixture.discovery(group, [
+            ("mutatingwebhookconfigurations", "MutatingWebhookConfiguration", False),
+            ("validatingwebhookconfigurations", "ValidatingWebhookConfiguration", False),
+        ])["resources"])
+        self.server.requests = []
+        self.signers, self.cluster = issued.install_public_inputs(self.server.documents)
+        self.external = {purpose: issued.external_trust(self.server.documents, purpose)
+                         for purpose in ("planOwner", "ownerControl")}
+
+    @staticmethod
+    def material_resource(pod, resources):
+        volume = next(volume for volume in pod["volumes"] if volume["name"] == "material")
+        name = volume["projected"]["sources"][0]["configMap"]["name"]
+        return next(doc for doc in resources.get("ConfigMaps", [resources["ConfigMap"]]) if doc["metadata"]["name"] == name)
+
+    def render(self, config, error=None, materials=None, native_values=None, workload_journal=False, runtime_class=None,
+               external=None):
+        material_files = dict(materials or {})
         material_files["config.json"] = json.dumps(config)
         values = {
             "assignmentController": {
@@ -109,11 +115,12 @@ class InstallationWorkloadTests(unittest.TestCase):
                 "sourceRevision": REVISION,
                 "federationAPIServer": {"cidr": "192.0.2.4/32", "port": 6443},
                 "workloadJournal": {"enabled": workload_journal},
+                "externalPeerTrust": self.external if external is None else external,
                 "materialFiles": material_files,
-                "egressPeers": [{
-                    "namespace": "prt-kaname", "podLabels": {"app": "kaname"}, "port": 9096,
-                }],
+                "egressPeers": [*issued.ISSUED_EGRESS, *issued.WORKLOAD_EGRESS],
             },
+            "api": {"database": {"kindGenesis": True}},
+            "walOwner": {"enabled": True, "allowedCallers": {"assignmentController": issued.WAL_CALLER}},
             "postgresql": {"enabled": False},
             "walAdmission": {"enabled": False},
         }
@@ -122,16 +129,21 @@ class InstallationWorkloadTests(unittest.TestCase):
         if runtime_class is not None:
             values["nativeWorkloadRuntimeClass"] = runtime_class
         result = subprocess.run([
-            "helm", "template", "iori", str(CHART), "--namespace", NAMESPACE, "--values", "-",
+            "helm", "template", "iori", str(self.chart), "--namespace", NAMESPACE, "--values", "-",
             "--show-only", "templates/assignment-controller.yaml", "--skip-crds",
-            "--disable-openapi-validation", "--dry-run=client",
+            "--disable-openapi-validation", "--dry-run=server", "--kubeconfig", str(self.kubeconfig),
         ], input=json.dumps(values), capture_output=True, text=True, check=False, timeout=15)
         if error is not None:
-            self.assertNotEqual(result.returncode, 0, result.stdout)
+            self.assertNotEqual(result.returncode, 0, "render accepted an invalid controller profile")
             self.assertIn(error, result.stderr)
             return None
         self.assertEqual(result.returncode, 0, result.stderr)
-        return {doc["kind"]: doc for doc in yaml.safe_load_all(result.stdout) if doc is not None}
+        docs = [doc for doc in yaml.safe_load_all(result.stdout) if doc is not None]
+        result = {doc["kind"]: doc for doc in docs}
+        config_maps = [doc for doc in docs if doc["kind"] == "ConfigMap"]
+        if len(config_maps) > 1:
+            result["ConfigMaps"] = config_maps
+        return result
 
     @staticmethod
     def kubernetes_volume(pod):
@@ -142,20 +154,25 @@ class InstallationWorkloadTests(unittest.TestCase):
         config = deepcopy(CONFIG)
         config["accountTemplate"]["installationWorkload"]["nativeAdmission"] = {
             "listen": {
-                "address": ":9444",
-                "certificateFile": f"{MATERIAL}/native.crt",
-                "keyFile": f"{MATERIAL}/native.key",
-                "clientCAFile": f"{MATERIAL}/native-client-ca.pem",
+                "address": ":9444", "certificateFile": f"{MATERIAL}/native-admission.crt",
+                "keyFile": f"{MATERIAL}/native-admission.key", "clientCAFile": f"{MATERIAL}/kube-apiserver-client-ca.crt",
             },
-            "callerUri": "spiffe://fixture.test/kube-apiserver",
+            "callerUri": issued.APISERVER_CALLER,
         }
         return config
+
+    def material(self, docs):
+        pod = docs["Deployment"]["spec"]["template"]["spec"]
+        return self.material_resource(pod, docs)
+
+    def decoded_config(self, docs):
+        return json.loads(self.material(docs)["data"]["config.json"])
 
     def test_installation_profile_projects_exact_api_tokens_without_effect_grants(self):
         rendered = self.render(CONFIG)
         self.assertEqual(set(rendered), {
             "ServiceAccount", "Role", "RoleBinding", "ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding",
-            "Secret", "PersistentVolumeClaim", "NetworkPolicy", "Deployment",
+            "ConfigMap", "PersistentVolumeClaim", "NetworkPolicy", "Deployment",
         })
         deployment = rendered["Deployment"]
         self.assertEqual(deployment["spec"]["replicas"], 1)
@@ -185,12 +202,18 @@ class InstallationWorkloadTests(unittest.TestCase):
         rule, = rendered["ValidatingAdmissionPolicy"]["spec"]["matchConstraints"]["resourceRules"]
         self.assertEqual(rule["resources"], ["serviceaccounts/token"])
         self.assertIn(KANAME_ORIGIN, rendered["ValidatingAdmissionPolicy"]["spec"]["validations"][0]["expression"])
-        self.assertEqual(json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"])), CONFIG)
+        decoded = self.decoded_config(rendered)
+        self.assertEqual(decoded["iori"], CONFIG["iori"])
+        self.assertEqual(self.material(rendered)["data"]["plan-owner-ca.crt"], issued.EXTERNAL_CA)
+        volume, = [value for value in pod["volumes"] if value["name"] == "material"]
+        projected = {source["secret"]["name"] for source in volume["projected"]["sources"] if "secret" in source}
+        self.assertEqual(projected, {"tls-controller", "tls-controller-wal", "tls-controller-plan-owner", "tls-workload-owner"})
+        self.assertFalse(any("/secrets/" in path for path in self.server.requests))
         self.assertEqual(rendered["NetworkPolicy"]["spec"]["ingress"], [])
 
     def test_native_create_webhook_has_exact_transport_and_scope(self):
         config = self.native_config()
-        rendered = self.render(config, materials=NATIVE_MATERIAL, native_values=NATIVE_VALUES)
+        rendered = self.render(config, native_values=ISSUED_NATIVE_VALUES)
         service = rendered["Service"]
         self.assertEqual(service["metadata"]["name"], NATIVE_SERVICE)
         self.assertEqual(service["metadata"]["namespace"], NAMESPACE)
@@ -255,7 +278,8 @@ class InstallationWorkloadTests(unittest.TestCase):
                 for resource in ("deployments", "deployments/scale")
             ],
         })
-        self.assertEqual(json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"])), config)
+        self.assertEqual(self.decoded_config(rendered)["accountTemplate"]["installationWorkload"],
+                         config["accountTemplate"]["installationWorkload"])
         role = rendered["ClusterRole"]
         self.assertEqual(role["metadata"]["name"], NATIVE_SERVICE)
         self.assertEqual(role["rules"], [
@@ -272,46 +296,51 @@ class InstallationWorkloadTests(unittest.TestCase):
 
     def test_native_create_webhook_rejects_incomplete_or_broad_transport(self):
         config = self.native_config()
-        self.render(config, materials=NATIVE_MATERIAL, error="requires apiServerCIDR and caBundleFile")
-        self.render(CONFIG, materials=NATIVE_MATERIAL, native_values=NATIVE_VALUES,
+        self.render(config, error="requires apiServerCIDR and caBundleFile")
+        self.render(CONFIG, native_values=ISSUED_NATIVE_VALUES,
                     error="requires installationWorkload.nativeAdmission in config.json")
-        self.render(config, materials=NATIVE_MATERIAL, native_values={**NATIVE_VALUES, "apiServerCIDR": "192.0.2.0/24"},
+        self.render(config, native_values={**ISSUED_NATIVE_VALUES, "apiServerCIDR": "192.0.2.0/24"},
                     error="must be an exact API server host CIDR")
 
         config["accountTemplate"]["installationWorkload"]["nativeAdmission"]["callerUri"] = "spiffe://fixture.test/*"
-        self.render(config, materials=NATIVE_MATERIAL, native_values=NATIVE_VALUES,
-                    error="requires the exact kube-apiserver SPIFFE callerUri")
+        self.render(config, native_values=ISSUED_NATIVE_VALUES,
+                    error="requires the immutable iori-controller-apiserver-trust receipt")
 
     def test_federated_profile_requires_separate_installed_key_set_trust(self):
         config = deepcopy(CONFIG)
         federation = config["iori"]["federatedCredential"]
-        keys = federation.pop("jwks")
-        self.render(config, error="requires the Kaname JWKS peer")
+        keys = dict(federation["jwks"])
+        path = f"/api/v1/namespaces/prt-kaname/configmaps/kaname-server-public"
+        public = self.server.documents.pop(path)
+        self.render(config, error="expected immutable public pins")
+        self.server.documents[path] = public
         federation["jwks"] = {**keys, "origin": KANAME_ORIGIN}
-        self.render(config, error="requires a distinct trusted Kaname JWKS HTTPS peer and mounted CA")
+        self.render(config, error="must use the published Kaname origin, CA and SPKI")
         federation["jwks"] = {**keys, "caFile": f"{MATERIAL}/missing-ca.pem"}
-        self.render(config, error="requires a distinct trusted Kaname JWKS HTTPS peer and mounted CA")
+        self.render(config, error="must use the published Kaname origin, CA and SPKI")
         federation["jwks"] = keys
         federation["tokenKeys"] = []
         self.render(config, error="requires the Kaname JWKS peer")
 
     def test_native_create_webhook_rejects_shared_or_private_ca_material(self):
         config = self.native_config()
-        shared_ca = {**NATIVE_MATERIAL, "native-server-ca.pem": NATIVE_SERVER_CA + NATIVE_CLIENT_CA}
-        self.render(config, materials=shared_ca, native_values=NATIVE_VALUES,
+        trust = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/bao-certificates-trust"]["data"]
+        trust["native-admission-server.ca.crt"] = NATIVE_CLIENT_CA
+        self.render(config, native_values=ISSUED_NATIVE_VALUES,
                     error="server caBundle cannot include a client CA certificate")
-        private_ca = {**NATIVE_MATERIAL, "native-server-ca.pem": NATIVE_SERVER_CA +
-                      "-----BEGIN PRIVATE KEY-----\nRml4dHVyZQ==\n-----END PRIVATE KEY-----\n"}
-        self.render(config, materials=private_ca, native_values=NATIVE_VALUES,
-                    error="requires public PEM certificate bundles")
+        trust["native-admission-server.ca.crt"] = NATIVE_SERVER_CA + (
+            "-----BEGIN PRIVATE KEY-----\nRml4dHVyZQ==\n-----END PRIVATE KEY-----\n"
+        )
+        self.render(config, native_values=ISSUED_NATIVE_VALUES,
+                    error="requires public issuer CA")
 
     def test_native_workload_uses_the_installed_cnpg_journal(self):
         config = self.native_config()
-        options = {"materials": NATIVE_MATERIAL, "native_values": NATIVE_VALUES}
+        options = {"native_values": ISSUED_NATIVE_VALUES}
         default = self.render(config, **options)
         rendered = self.render(config, workload_journal=True, **options)
-        self.assertNotEqual(rendered["Secret"]["metadata"]["name"], default["Secret"]["metadata"]["name"])
-        material = json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"]))
+        self.assertNotEqual(self.material(rendered)["metadata"]["name"], self.material(default)["metadata"]["name"])
+        material = self.decoded_config(rendered)
         owner = material["accountTemplate"]["owners"][0]["embeddedWorkload"]
         self.assertEqual(owner["database"], {
             "dsnFile": "/var/run/iori/workload-journal/dsn",
@@ -322,8 +351,11 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(volume["projected"], {
             "defaultMode": 0o440,
             "sources": [
-                {"secret": {"name": "iori-workload-fence-connection", "items": [{"key": "dsn", "path": "dsn"}]}},
+                {"configMap": {"name": "iori-controller-postgres-connections", "items": [{"key": "dsn", "path": "dsn"}]}},
                 {"secret": {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+                {"secret": {"name": "tls-iori-postgres-workload-fence", "items": [
+                    {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
+                ]}},
             ],
         })
         mount, = [mount for mount in pod["containers"][0]["volumeMounts"] if mount["name"] == "workload-journal"]
@@ -340,12 +372,12 @@ class InstallationWorkloadTests(unittest.TestCase):
         config = self.native_config()
         owner = config["accountTemplate"]["owners"][0]["embeddedWorkload"]
         owner["render"] = {"readOnlyRootFilesystem": True}
-        options = {"materials": NATIVE_MATERIAL, "native_values": NATIVE_VALUES}
+        options = {"native_values": ISSUED_NATIVE_VALUES}
         runtime_class = {"name": "iori-native-workload", "handler": "runc"}
         previous = self.render(config, **options)
         rendered = self.render(config, runtime_class=runtime_class, **options)
-        self.assertNotEqual(rendered["Secret"]["metadata"]["name"], previous["Secret"]["metadata"]["name"])
-        material = json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"]))
+        self.assertNotEqual(self.material(rendered)["metadata"]["name"], self.material(previous)["metadata"]["name"])
+        material = self.decoded_config(rendered)
         self.assertEqual(material["accountTemplate"]["owners"][0]["embeddedWorkload"]["render"], {
             "readOnlyRootFilesystem": True, "runtimeClassName": runtime_class["name"],
         })
@@ -369,43 +401,45 @@ class InstallationWorkloadTests(unittest.TestCase):
                 self.render(CONFIG, runtime_class=runtime_class,
                             error="nativeWorkloadRuntimeClass requires only a DNS subdomain name and a DNS label handler")
 
-    def test_native_workload_can_use_local_plan_login_without_remote_peer(self):
+    def test_local_plan_rejects_legacy_scoped_reader_material(self):
+        config = self.native_config()
+        embedded = config["accountTemplate"]["owners"][0]["embeddedWorkload"]
+        external = embedded.pop("planOwner")
+        reader = {"origin": "https://kube.fixture.test", "caFile": f"{KUBERNETES}/ca.crt",
+                  "readTokenFile": f"{MATERIAL}/plan-material-reader"}
+        embedded["localPlan"] = {"profileId": "workload-profile", "material": {
+            "clusterId": "cluster-fixture", "kubernetes": reader,
+        }}
+        inputs = {"native_values": ISSUED_NATIVE_VALUES, "workload_journal": True}
+        self.render(config, materials={"plan-material-reader": "scoped reader credential"},
+                    **inputs, error="config.json only")
+        for path in (f"{MATERIAL}/plan-material-reader", f"{MATERIAL}/absent", None):
+            with self.subTest(path=path):
+                if path is None:
+                    reader.pop("readTokenFile")
+                else:
+                    reader["readTokenFile"] = path
+                self.render(config, **inputs, error="requires installed preparation")
+        embedded["planOwner"] = external
+        self.render(config, **inputs, error="requires exactly one of localPlan or planOwner")
+
+    def test_prepared_local_plan_retains_runtime_class_and_admission_guards(self):
         config = self.native_config()
         embedded = config["accountTemplate"]["owners"][0]["embeddedWorkload"]
         external = embedded.pop("planOwner")
         embedded["localPlan"] = {"profileId": "workload-profile", "material": {
             "clusterId": "cluster-fixture",
-            "kubernetes": {"origin": "https://kube.fixture.test", "caFile": f"{KUBERNETES}/ca.crt",
-                           "readTokenFile": f"{MATERIAL}/plan-material-reader"},
+            "kubernetes": {"origin": "https://kube.fixture.test", "caFile": f"{KUBERNETES}/ca.crt"},
         }}
-        materials = {name: value for name, value in NATIVE_MATERIAL.items() if not name.startswith("plan.")}
-        materials["plan-material-reader"] = "scoped reader credential"
-        inputs = {"materials": materials, "native_values": NATIVE_VALUES}
-        rendered = self.render(config, workload_journal=True, **inputs)
-        data = json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"]))
-        owner = data["accountTemplate"]["owners"][0]["embeddedWorkload"]
-        self.assertNotIn("planOwner", owner)
-        self.assertEqual(owner["localPlan"]["database"], {
-            "dsnFile": "/var/run/iori/workload-journal/plan.dsn", "caFile": "/var/run/iori/workload-journal/ca.crt",
-        })
-        volumes = rendered["Deployment"]["spec"]["template"]["spec"]["volumes"]
-        journal, = [volume for volume in volumes if volume["name"] == "workload-journal"]
-        self.assertIn({"secret": {"name": "iori-workload-plan-connection", "items": [{"key": "dsn", "path": "plan.dsn"}]}},
-                      journal["projected"]["sources"])
-        self.assertTrue(all("configmaps" not in rule["resources"] for rule in rendered["ClusterRole"]["rules"]))
         embedded["localPlan"]["preparation"] = {
             "profileDigest": f"sha256:{'a' * 64}",
             "subjectTokenAudience": "urn:subject",
             "vaultAudience": "urn:vault",
-            "protectedOwnerCaFile": f"{MATERIAL}/delivery-owner-ca.pem",
-            "policyOwner": peer("policy", f"https://iori-vault-projection-proof.{NAMESPACE}.svc.cluster.local:443"),
+            "protectedOwnerCaFile": f"{MATERIAL}/backend-servers-ca.crt",
+            "policyOwner": issued.peer(f"https://iori-vault-projection-proof.{NAMESPACE}.svc.cluster.local:443",
+                                       "spiffe://iori-kind.local/owners/iori-vault-projection-proof", "controller-plan-policy"),
         }
-        preparation_inputs = {**inputs, "materials": {
-            **materials,
-            "delivery-owner-ca.pem": NATIVE_SERVER_CA,
-            "policy.crt": "policy client certificate",
-            "policy.key": "policy client key",
-        }}
+        preparation_inputs = {"native_values": ISSUED_NATIVE_VALUES}
         embedded["render"] = {"readOnlyRootFilesystem": True}
         self.render(config, workload_journal=True, **preparation_inputs,
                     error="localPlan preparation requires nativeWorkloadRuntimeClass")
@@ -413,8 +447,23 @@ class InstallationWorkloadTests(unittest.TestCase):
             (CHART.parent / "kind-mvp/prerequisites/iori-combined.yaml").read_text()
         )["nativeWorkloadRuntimeClass"]
         rendered = self.render(config, workload_journal=True, **preparation_inputs)
-        prepared = json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"]))
-        self.assertEqual(prepared["accountTemplate"]["owners"][0]["embeddedWorkload"]["render"], {
+        self.assertNotIn("Secret", rendered)
+        prepared = self.decoded_config(rendered)
+        owner = prepared["accountTemplate"]["owners"][0]["embeddedWorkload"]
+        self.assertNotIn("planOwner", owner)
+        self.assertEqual(owner["localPlan"]["database"], {
+            "dsnFile": "/var/run/iori/workload-plan-journal/plan.dsn", "caFile": "/var/run/iori/workload-plan-journal/ca.crt",
+        })
+        pod = rendered["Deployment"]["spec"]["template"]["spec"]
+        plan_volume = next(volume for volume in pod["volumes"] if volume["name"] == "workload-plan-journal")
+        self.assertEqual(plan_volume["projected"]["sources"], [
+            {"configMap": {"name": "iori-controller-postgres-connections", "items": [{"key": "plan.dsn", "path": "plan.dsn"}]}},
+            {"secret": {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+            {"secret": {"name": "tls-iori-postgres-workload-plan", "items": [
+                {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
+            ]}},
+        ])
+        self.assertEqual(owner["render"], {
             "readOnlyRootFilesystem": True, "runtimeClassName": "iori-native-workload",
         })
         create, _, material, validate_pod = rendered["ValidatingWebhookConfiguration"]["webhooks"]
@@ -482,38 +531,26 @@ class InstallationWorkloadTests(unittest.TestCase):
             }}}],
             "ports": [{"protocol": "TCP", "port": 8443}],
         }, rendered["NetworkPolicy"]["spec"]["egress"])
-        reader = embedded["localPlan"]["material"]["kubernetes"]
-        read_token = reader.pop("readTokenFile")
-        projected_inputs = {**preparation_inputs, "materials": dict(preparation_inputs["materials"])}
-        del projected_inputs["materials"]["plan-material-reader"]
-        projected = self.render(config, workload_journal=True, **projected_inputs)
-        projected_material = projected["Secret"]["data"]
-        self.assertNotIn("plan-material-reader", projected_material)
-        projected_config = json.loads(base64.b64decode(projected_material["config.json"]))
-        projected_plan = projected_config["accountTemplate"]["owners"][0]["embeddedWorkload"]["localPlan"]
-        self.assertNotIn("readTokenFile", projected_plan["material"]["kubernetes"])
-        self.assertEqual(projected["ClusterRole"]["rules"], rendered["ClusterRole"]["rules"])
-        self.assertEqual(self.kubernetes_volume(projected["Deployment"]["spec"]["template"]["spec"]),
-                         self.kubernetes_volume(rendered["Deployment"]["spec"]["template"]["spec"]))
-        del embedded["localPlan"]["preparation"]
-        self.render(config, workload_journal=True, **inputs, error="requires its scoped material reader token")
-        reader["readTokenFile"] = read_token
-        self.render(config, **inputs, error="requires the installed CNPG workload journal")
+        reader = prepared["accountTemplate"]["owners"][0]["embeddedWorkload"]["localPlan"]["material"]["kubernetes"]
+        self.assertNotIn("readTokenFile", reader)
+        embedded["localPlan"]["material"]["kubernetes"]["readTokenFile"] = f"{MATERIAL}/old-reader"
+        self.render(config, workload_journal=True, **preparation_inputs, error="runtime Kubernetes credential")
+        del embedded["localPlan"]["material"]["kubernetes"]["readTokenFile"]
+        self.render(config, **preparation_inputs, error="requires the installed CNPG workload journal")
         embedded["planOwner"] = external
-        self.render(config, workload_journal=True, **inputs, error="requires exactly one of localPlan or planOwner")
-        del embedded["planOwner"]
-        embedded["localPlan"]["material"]["kubernetes"]["readTokenFile"] = f"{MATERIAL}/absent"
-        self.render(config, workload_journal=True, **inputs, error="requires its scoped material reader token")
+        self.render(config, workload_journal=True, **preparation_inputs, error="requires exactly one of localPlan or planOwner")
 
-    def test_ordinary_federated_profile_keeps_its_legacy_projection(self):
+    def test_ordinary_federated_profile_uses_its_own_issued_owner_control_credential(self):
         config = deepcopy(CONFIG)
         del config["accountTemplate"]["installationWorkload"]
         config["accountTemplate"]["owners"][0] = {
             "kind": "workloads", "targetId": "initial-workload", "workloadComponentId": "worker",
-            "control": peer("plan", "https://plan.fixture.test"),
+            "control": issued.peer("https://control.fixture.test", "spiffe://fixture.test/owner/control",
+                                   "controller-owner-control", "owner-control-ca.crt"),
         }
         rendered = self.render(config)
         pod = rendered["Deployment"]["spec"]["template"]["spec"]
+        self.assertEqual(self.material(rendered)["data"]["owner-control-ca.crt"], issued.EXTERNAL_CA)
         self.assertEqual(self.kubernetes_volume(pod)["projected"]["sources"][1:], [
             {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
         ])
@@ -523,7 +560,7 @@ class InstallationWorkloadTests(unittest.TestCase):
             ("identityTokenFile", f"{KUBERNETES}/token", "exact separate Kubernetes"),
             ("deploymentTokenFile", f"{KUBERNETES}/../deployment-token", "exact separate Kubernetes"),
             ("kubernetesAudience", KANAME_ORIGIN, "requires the Kubernetes API audience"),
-            ("kubernetesAudience", IORI_ORIGIN, "requires the Kubernetes API audience"),
+            ("kubernetesAudience", issued.IORI_ORIGIN, "requires the Kubernetes API audience"),
             ("kubernetesAudience", "contains whitespace", "requires the Kubernetes API audience"),
             ("dormantImage", "fixture.test/dormant:latest", "digest-pinned dormant image"),
         ):
@@ -542,12 +579,19 @@ class InstallationWorkloadTests(unittest.TestCase):
 
         config = deepcopy(CONFIG)
         config["accountTemplate"]["owners"].append(deepcopy(config["accountTemplate"]["owners"][0]))
-        self.render(config, error="one installation-wide owner")
+        self.render(config, error="requires one installation workload owner")
 
-    def test_profile_requires_installed_peer_material(self):
-        materials = deepcopy(TLS_MATERIAL)
-        del materials["plan.key"]
-        self.render(CONFIG, materials=materials, error="mTLS peer files must be in the read-only controller materials")
+    def test_remote_plan_rejects_wrong_trust_and_reused_service_credential(self):
+        self.render(CONFIG, external={}, error="externalPeerTrust.planOwner requires a public ConfigMap")
+        trust = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/fixture-plan-owner-trust"]
+        trust["data"]["ca.crt"] = NATIVE_SERVER_CA
+        self.render(CONFIG, error="requires the installed immutable ConfigMap and matching public ca.crt")
+        trust["data"]["ca.crt"] = issued.EXTERNAL_CA
+        config = deepcopy(CONFIG)
+        remote = config["accountTemplate"]["owners"][0]["embeddedWorkload"]["planOwner"]
+        remote["tls"]["keyFile"] = f"{MATERIAL}/controller-wal.key"
+        self.render(config, error="requires its external HTTPS origin, SPIFFE peer and dedicated issued TLS paths")
+        self.render(CONFIG, materials={"plan.key": "synthetic-key"}, error="config.json only")
 
 
 if __name__ == "__main__":

@@ -4,10 +4,12 @@
 {{- $config := .config -}}
 {{- $mount := .mount -}}
 {{- $prefix := printf "%s/" $mount -}}
-{{- if not (and (eq $root.Release.Name "iori") (eq $root.Release.Namespace "prt-iori") $root.Values.api.enabled
-                 (eq (len $profile.materialFiles) 1) (kindIs "map" $config)
-                 (not $profile.enrollmentRelease) (not $profile.enrollmentSecret)) -}}
-  {{- fail "OpenBao assignmentController requires the iori release, config.json only and Kubernetes federation" -}}
+{{- if not (and (has $root.Release.Name (list "iori" "iori-controller")) (eq $root.Release.Namespace "prt-iori")
+                 (eq (len $profile.materialFiles) 1) (kindIs "map" $config)) -}}
+  {{- fail "OpenBao assignmentController requires the iori or iori-controller release in prt-iori, config.json only and Kubernetes federation" -}}
+{{- end -}}
+{{- if and .strictKind (not (and (eq $root.Release.Name "iori") $root.Values.api.enabled $root.Values.api.baoCertificates.enabled)) -}}
+  {{- fail "the native Iori installation requires the API with its OpenBao certificate profile" -}}
 {{- end -}}
 {{- if regexMatch `(?i)(-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|"(password|secret|client[_-]?secret|private[_-]?key|seed|token|bearer|access[_-]?token|refresh[_-]?token|dsn)"[[:space:]]*:|://[^/[:space:]"]+:[^/[:space:]"]+@)` ($config | mustToJson) -}}
   {{- fail "inline credentials are forbidden in OpenBao assignmentController config.json" -}}
@@ -49,7 +51,29 @@
 {{- $registry := dict -}}
 {{- $signer := dict -}}
 {{- $account := get $config "accountTemplate" | default dict -}}
-{{- if and (not (get $config "coldStart")) (not (get $account "installationWorkload")) -}}
+{{- $scopes := list $account -}}
+{{- range $field := list "environments" "projectTemplates" -}}
+  {{- $scoped := get $config $field -}}
+  {{- if kindIs "slice" $scoped -}}
+    {{- $scopes = concat $scopes $scoped -}}
+  {{- end -}}
+{{- end -}}
+{{- $externalControl := false -}}
+{{- range $scope := $scopes -}}
+  {{- if and (kindIs "map" $scope) (kindIs "slice" (get $scope "owners")) (not (get $scope "installationWorkload")) -}}
+    {{- range $owner := $scope.owners -}}
+      {{- if and (kindIs "map" $owner) (get $owner "control") -}}
+        {{- include "iori.assignmentExternalPeer" (dict "peer" $owner.control "purpose" "ownerControl" "prefix" $prefix) -}}
+        {{- $externalControl = true -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if $externalControl -}}
+  {{- $_ := set $public "owner-control-ca.crt" (include "iori.assignmentExternalTrust" (dict "root" $root "profile" $profile "purpose" "ownerControl")) -}}
+  {{- $_ := set $leaves "controller-owner-control" "controller-owner-control" -}}
+{{- end -}}
+{{- if and .strictKind (not (get $config "coldStart")) (not (get $account "installationWorkload")) -}}
   {{- fail "OpenBao assignmentController requires coldStart or the native installation workload profile" -}}
 {{- end -}}
 {{- if $account.installationWorkload -}}
@@ -59,22 +83,38 @@
   {{- end -}}
   {{- $owner := index $owners 0 -}}
   {{- $embedded := get $owner "embeddedWorkload" | default dict -}}
+  {{- if eq (hasKey $embedded "localPlan") (hasKey $embedded "planOwner") -}}
+    {{- fail "assignmentController installationWorkload requires exactly one of localPlan or planOwner" -}}
+  {{- end -}}
   {{- $preparation := dig "localPlan" "preparation" (dict) $embedded -}}
-  {{- if not (and $profile.workloadJournal.enabled $preparation (not (hasKey $embedded "planOwner"))) -}}
+  {{- $remotePlan := get $embedded "planOwner" | default dict -}}
+  {{- if and (hasKey $embedded "localPlan") (empty $preparation) -}}
+    {{- fail "OpenBao assignmentController localPlan requires installed preparation and its runtime Kubernetes credential" -}}
+  {{- end -}}
+  {{- if and $preparation (not $profile.workloadJournal.enabled) -}}
+    {{- fail "OpenBao assignmentController localPlan preparation requires the installed CNPG workload journal" -}}
+  {{- end -}}
+  {{- if and .strictKind (not $preparation) -}}
     {{- fail "OpenBao assignmentController requires the CNPG workload journal and installed local plan preparation" -}}
   {{- end -}}
   {{- include "iori.assignmentBaoPinPeer" (dict "peer" (dig "wal" "owner" (dict) $embedded) "name" "WAL owner"
         "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local:443" "uri" "spiffe://iori-kind.local/owners/iori-wal-owner"
         "prefix" $prefix "ca" "backend-servers-ca.crt" "leaf" "controller-wal") -}}
-  {{- include "iori.assignmentBaoPinPeer" (dict "peer" (get $preparation "policyOwner") "name" "plan policy"
+  {{- if $preparation -}}
+    {{- include "iori.assignmentBaoPinPeer" (dict "peer" (get $preparation "policyOwner") "name" "plan policy"
         "origin" "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443" "uri" "spiffe://iori-kind.local/owners/iori-vault-projection-proof"
         "prefix" $prefix "ca" "backend-servers-ca.crt" "leaf" "controller-plan-policy") -}}
-  {{- if or (ne (get $preparation "protectedOwnerCaFile") (printf "%sbackend-servers-ca.crt" $prefix))
+    {{- if or (ne (get $preparation "protectedOwnerCaFile") (printf "%sbackend-servers-ca.crt" $prefix))
             (hasKey (dig "localPlan" "material" "kubernetes" (dict) $embedded) "readTokenFile") -}}
-    {{- fail "OpenBao assignmentController plan preparation requires the issued backend CA and its runtime Kubernetes credential" -}}
+      {{- fail "OpenBao assignmentController plan preparation requires the issued backend CA and its runtime Kubernetes credential" -}}
+    {{- end -}}
+    {{- $_ := set $leaves "controller-plan-policy" "controller-plan-policy" -}}
+  {{- else -}}
+    {{- include "iori.assignmentExternalPeer" (dict "peer" $remotePlan "purpose" "planOwner" "prefix" $prefix) -}}
+    {{- $_ := set $public "plan-owner-ca.crt" (include "iori.assignmentExternalTrust" (dict "root" $root "profile" $profile "purpose" "planOwner")) -}}
+    {{- $_ := set $leaves "controller-plan-owner" "controller-plan-owner" -}}
   {{- end -}}
   {{- $_ := set $leaves "controller-wal" "controller-wal" -}}
-  {{- $_ := set $leaves "controller-plan-policy" "controller-plan-policy" -}}
   {{- $registry = include "iori.nativeZotRegistry" (dict "namespace" $root.Release.Namespace "mount" $mount) | fromJson -}}
   {{- $oldRegistry := get $embedded "registry" | default dict -}}
   {{- range $key, $value := $oldRegistry -}}
@@ -116,6 +156,9 @@
   {{- end -}}
   {{- $workload := $account.installationWorkload -}}
   {{- with $workload.ordinaryStatus -}}
+    {{- if not (and (kindIs "map" .) (eq (len .) 2) (hasKey . "observer") (hasKey . "readback")) -}}
+      {{- fail "assignmentController ordinaryStatus requires one observer and one readback" -}}
+    {{- end -}}
     {{- $_ := set $authorities "workload-status-ca.crt" "workload-status" -}}
     {{- range $role := list "observer" "readback" -}}
       {{- $leaf := printf "workload-%s-client" $role -}}
@@ -127,6 +170,9 @@
   {{- end -}}
   {{- with $workload.nativeAdmission -}}
     {{- $admission := $profile.nativeAdmission | default dict -}}
+    {{- if not $admission -}}
+      {{- fail "assignmentController.nativeAdmission requires apiServerCIDR and caBundleFile" -}}
+    {{- end -}}
     {{- $ca := include "iori.assignmentBaoAdmissionTrust" (dict "root" $root "sha" (get $admission "clientCASha256")
           "caller" .callerUri) -}}
     {{- if not (and (eq $admission.caBundleFile "native-admission-server-ca.crt")
@@ -166,6 +212,56 @@
   {{- $sources = concat $sources $registry.projectedSources -}}
 {{- end -}}
 {{- dict "files" $files "public" $public "sources" $sources | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.assignmentExternalPeer" -}}
+{{- $names := include "iori.assignmentExternalPeerFiles" .purpose | fromJson -}}
+{{- $peer := .peer -}}
+{{- if not (kindIs "map" $peer) -}}
+  {{- fail (printf "assignmentController %s requires a pinned external HTTPS peer" .purpose) -}}
+{{- end -}}
+{{- $tls := dict "caFile" (printf "%s%s" .prefix $names.ca)
+                 "certificateFile" (printf "%s%s.crt" .prefix $names.leaf) "keyFile" (printf "%s%s.key" .prefix $names.leaf) -}}
+{{- if not (and (regexMatch `^https://[^/[:space:]?#@]+$` (get $peer "origin" | toString))
+                (regexMatch `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` (get $peer "peerUri" | toString))
+                (not (regexMatch `/\.{1,2}(/|$)` (get $peer "peerUri" | toString))) (deepEqual (get $peer "tls") $tls)) -}}
+  {{- fail (printf "assignmentController %s requires its external HTTPS origin, SPIFFE peer and dedicated issued TLS paths" .purpose) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.assignmentExternalPeerFiles" -}}
+{{- if eq . "planOwner" -}}
+  {{- dict "leaf" "controller-plan-owner" "ca" "plan-owner-ca.crt" | mustToJson -}}
+{{- else if eq . "ownerControl" -}}
+  {{- dict "leaf" "controller-owner-control" "ca" "owner-control-ca.crt" | mustToJson -}}
+{{- else -}}
+  {{- fail "unknown assignmentController external peer" -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.assignmentExternalTrust" -}}
+{{- $namespace := .root.Release.Namespace -}}
+{{- $profile := get .profile "externalPeerTrust" | default dict -}}
+{{- $binding := get $profile .purpose | default dict -}}
+{{- $name := get $binding "configMap" | default "" -}}
+{{- $digest := get $binding "caSha256" | default "" -}}
+{{- if not (and (eq (len $binding) 2) (kindIs "string" $name) (le (len $name) 253)
+                (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $name)
+                (kindIs "string" $digest) (regexMatch `^[a-f0-9]{64}$` $digest)) -}}
+  {{- fail (printf "assignmentController externalPeerTrust.%s requires a public ConfigMap and pinned CA SHA-256" .purpose) -}}
+{{- end -}}
+{{- $resource := lookup "v1" "ConfigMap" $namespace $name | default dict -}}
+{{- $meta := $resource.metadata | default dict -}}
+{{- $data := $resource.data | default dict -}}
+{{- $ca := get $data "ca.crt" -}}
+{{- if not (and (eq $resource.apiVersion "v1") (eq $resource.kind "ConfigMap")
+                (kindIs "bool" $resource.immutable) $resource.immutable (eq $meta.namespace $namespace) (eq $meta.name $name)
+                (not $meta.deletionTimestamp) (empty $resource.binaryData) (eq (len $data) 1) (kindIs "string" $ca)
+                (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` $ca)
+                (eq ($ca | sha256sum) $digest)) -}}
+  {{- fail (printf "assignmentController externalPeerTrust.%s requires the installed immutable ConfigMap and matching public ca.crt" .purpose) -}}
+{{- end -}}
+{{- $ca -}}
 {{- end -}}
 
 {{- define "iori.assignmentBaoPinPeer" -}}

@@ -30,6 +30,7 @@ const (
 	kindPKILeafTTL         = "24h"
 	kindPublisherNamespace = "prt-oci-publish"
 	kindPublisherServer    = "application-publisher-server"
+	kindD5BindingClientCA  = "d5-binding-client"
 )
 
 type kindPKIRole struct {
@@ -41,6 +42,7 @@ type kindPKIRole struct {
 	dualTLS                    bool
 	ed25519                    bool
 	codeSigning                bool
+	d5Pin                      bool
 	// The pinned Victoria operator owns its Certificate and uses cert-manager's RSA default.
 	operatorRSA bool
 }
@@ -138,7 +140,18 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "api-to-registry", namespace: "prt-iori", authority: "registry-client", uri: "spiffe://iori-kind.local/api/registry"},
 	{name: "api-to-route", namespace: "prt-iori", authority: "route-client", uri: "spiffe://iori-kind.local/api/vault-route"},
 	{name: "api-to-wal", namespace: "prt-iori", authority: "wal-client", uri: "spiffe://iori-kind.local/api/wal"},
+	{name: "d5-reference-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-database-reference-owner.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-database-reference-owner"},
+	{name: "d5-reference-api-client", namespace: "prt-iori", authority: "d5-reference-client", uri: "spiffe://iori-kind.local/api/database-reference", d5Pin: true},
+	{name: "d5-lease-server", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-openbao-binding-lease.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-openbao-binding-lease", d5Pin: true},
+	{name: "d5-lease-client", namespace: "prt-iori", authority: "d5-lease-client", uri: "spiffe://iori-kind.local/database-reference/lease", d5Pin: true},
+	{name: "d5-reference-wal", namespace: "prt-iori", authority: "wal-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner", d5Pin: true},
+	{name: "d5-signer-wal", namespace: "prt-iori", authority: "wal-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease", d5Pin: true},
+	{name: "d5-manager-wal", namespace: "prt-iori", authority: "wal-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease-manager", d5Pin: true},
+	{name: "d5-reference-kaname", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-database-reference"},
+	{name: "d5-mount-read", namespace: "prt-iori", authority: kindD5BindingClientCA, commonName: "d5-mount-read"},
 	{name: "controller", namespace: "prt-iori", authority: "controller-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller"},
+	{name: "controller-owner-control", namespace: "prt-iori", authority: "owner-control-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-owner-control"},
+	{name: "controller-plan-owner", namespace: "prt-iori", authority: "plan-owner-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-owner"},
 	{name: "controller-plan-policy", namespace: "prt-iori", authority: "proof-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-policy"},
 	{name: "controller-wal", namespace: "prt-iori", authority: "wal-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal"},
 	{name: "fence-to-wal", namespace: "prt-iori", authority: "wal-client", uri: "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback"},
@@ -482,7 +495,7 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		domains = append(domains, role.commonName)
 	}
 	server := len(role.dns) != 0
-	client := role.dualTLS || !server && (role.uri != "" || role.databaseUser || role.authority == "projection-client")
+	client := role.dualTLS || !server && (role.uri != "" || role.databaseUser || kindCommonNameClient(role))
 	if err := b.writeKindPKI(ctx, token, mount+"/roles/"+role.name, map[string]any{
 		"issuer_ref": issuerID, "ttl": kindPKILeafTTL, "max_ttl": kindPKILeafTTL,
 		"key_type": keyType, "key_bits": keyBits, "key_usage": []string{"DigitalSignature"},
@@ -511,6 +524,10 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		"audience": "vault://" + role.namespace + "/" + name, "token_policies": []string{name},
 		"token_type": "batch", "token_ttl": "1m", "token_max_ttl": "1m", "token_no_default_policy": true,
 	}, nil)
+}
+
+func kindCommonNameClient(role kindPKIRole) bool {
+	return role.authority == "projection-client" || role.authority == kindD5BindingClientCA
 }
 
 // cert-manager sends CSR names separately. Validate those fields in the ACL

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Render the Kind CloudNativePG release with its complete public SQL bootstrap."""
 
-from base64 import b64decode
+from base64 import b64encode
+from hashlib import sha256
 import json
 import re
 import subprocess
@@ -34,6 +35,12 @@ CERTIFICATES = {
 }
 RELEASE = "iori-postgres"
 WAL = {"profile": "kind-single-node", "ownerWorkload": "iori-proxy"}
+D5_PIN_ROLES = (
+    "d5-reference-api-client", "d5-lease-server", "d5-lease-client",
+    "d5-reference-wal", "d5-signer-wal", "d5-manager-wal",
+)
+PUBLIC_PEM = "-----BEGIN CERTIFICATE-----\nZHVtbXk=\n-----END CERTIFICATE-----\n"
+
 ORDER_LOGINS = {"iori_db_order_installer", "iori_db_order_reader", "iori_db_order_lease", "iori_db_order_lease_manager"}
 
 
@@ -248,6 +255,74 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                                      f"postgresql://iori_wal_{role}@{RELEASE}-{service}.{fixture.NAMESPACE}.svc:5432/iori"
                                      f"?sslmode=verify-full&sslcert={identity}.crt&sslkey={identity}.key")
 
+    def install_d5_certificate_profile(self, request_id):
+        install_openbao_ca(self)
+        pins = {f"{role}.spki.sha256": sha256(role.encode()).hexdigest() for role in D5_PIN_ROLES}
+        self.add_installed_resource("ConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+            "metadata": {"name": "iori-d5-certificates-public", "namespace": fixture.NAMESPACE, "uid": fixture.UID},
+            "data": pins,
+        }, "bao-certificates")
+        self.add_installed_resource("ConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+            "metadata": {"name": "bao-certificates-trust", "namespace": fixture.NAMESPACE, "uid": fixture.UID},
+            "data": {f"{authority}.ca.crt": PUBLIC_PEM for authority in (
+                "backend-servers", "openbao-server", "kaname-server", "d5-reference-client",
+                "d5-lease-client", "d5-binding-client", "wal-client",
+            )},
+        }, "bao-certificates")
+        scope = ["iori-mvp", "fixture", fixture.UID, "account-fixture", "project-fixture",
+                 "iap-0123456789abcdefg", "ien-0123456789abcdefg", fixture.UID, request_id]
+        suffix = sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:24]
+        roles = {purpose: f"d5-{stage}-{suffix}" for purpose, stage in
+                 {"roleRead": "role-read", "policyRead": "policy-read", "issue": "issue"}.items()}
+        ready = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
+        bao_ca = self.server.documents["/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"]["data"]["ca.crt"]
+        for role in ["d5-mount-read", *roles.values()]:
+            name = f"tls-{role}"
+            issuer = f"bao-{role}"
+            self.add_installed_resource("Certificate", {
+                "apiVersion": "cert-manager.io/v1", "kind": "Certificate", "status": ready,
+                "metadata": {"name": name, "namespace": fixture.NAMESPACE, "uid": fixture.UID, "generation": 1},
+                "spec": {"secretName": name, "commonName": role, "usages": ["digital signature", "client auth"],
+                         "privateKey": {"algorithm": "ECDSA", "encoding": "PKCS8", "size": 256, "rotationPolicy": "Never"},
+                         "issuerRef": {"kind": "Issuer", "group": "cert-manager.io", "name": issuer}},
+            }, "bao-certificates")
+            self.server.documents[f"/apis/cert-manager.io/v1/namespaces/{fixture.NAMESPACE}/issuers/{issuer}"] = {
+                "apiVersion": "cert-manager.io/v1", "kind": "Issuer", "status": ready,
+                "metadata": {"name": issuer, "namespace": fixture.NAMESPACE, "uid": fixture.UID, "generation": 1},
+                "spec": {"vault": {
+                    "server": "https://openbao.prt-openbao.svc.cluster.local:8200",
+                    "path": f"pki-d5-binding-client/sign/{role}", "caBundle": b64encode(bao_ca.encode()).decode(),
+                    "auth": {"kubernetes": {"mountPath": "/v1/auth/k8s-kind", "role": issuer,
+                                            "serviceAccountRef": {"name": issuer}}},
+                }},
+            }
+        return roles, pins
+
+    def test_wal_accepts_only_published_d5_pins(self):
+        name = "iori-wal-owner"
+        fixture_values, _, _, _ = self.install_wal_fixture(owner=name)
+        values = {key: fixture_values[key] for key in ("walOwner", "walAdmission", "postgresql")}
+        _, pins = self.install_d5_certificate_profile("notes-db")
+        callers = {}
+        for role, leaf, service in (
+            ("databaseReader", "d5-reference-wal", "iori-database-reference-owner"),
+            ("leaseSigner", "d5-signer-wal", "iori-openbao-binding-lease"),
+            ("leaseManager", "d5-manager-wal", "iori-openbao-binding-lease-manager"),
+        ):
+            callers[role] = {
+                "uri": f"spiffe://iori-kind.local/ns/{fixture.NAMESPACE}/sa/{service}",
+                "spkiSha256": pins[f"{leaf}.spki.sha256"],
+            }
+        values["walOwner"]["allowedCallers"] = callers
+        docs = self.render(values, release=name)
+        config = next(doc for (kind, resource), doc in docs.items()
+                      if kind == "ConfigMap" and resource.startswith(name + "-config-"))
+        self.assertEqual(json.loads(config["data"]["config.json"])["allowedCallers"], callers)
+        callers["leaseManager"]["spkiSha256"] = "f" * 64
+        self.render(values, release=name, expected="WAL pin or SPIFFE URI differs from the installed D5 client for leaseManager")
+
     def test_database_order_roles_installer_and_adapters_use_separate_certificates(self):
         resources = self.install_kind_database()
         cluster = resources["Cluster", RELEASE]
@@ -286,18 +361,13 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         order_config["metadata"]["uid"] = "30000000-1234-4234-8234-000000000000"
         self.add_installed_resource("ConfigMap", order_config, "iori-db-order")
 
-        peer = {"uri": "spiffe://fixture.test/api/db-order", "spkiSha256": "a" * 64}
-        common_adapter = {
-            "enabled": True, "image": fixture.IMAGE, "sourceRevision": fixture.REVISION,
-            "wal": {"peerUri": peer["uri"]},
-        }
-        wal_keys = ("wal.crt", "wal.key", "wal-ca.crt")
-        server_keys = (*wal_keys, "tls.crt", "tls.key", "client-ca.crt")
-        signer_values = {
-            **common_adapter, "caller": peer, "bootstrapKubernetes": {"apiServerIP": "10.96.0.1"},
-            "materialFiles": {key: f"fixture {key}" for key in server_keys},
-        }
-        install_openbao_ca(self)
+        self.server.documents = RequestLog(self.server.documents)
+        roles, pins = self.install_d5_certificate_profile("notes-db")
+        common_adapter = {"enabled": True, "image": fixture.IMAGE, "sourceRevision": fixture.REVISION}
+        signer_values = {**common_adapter, "bootstrapKubernetes": {"apiServerIP": "10.96.0.1"}}
+        for profile in ("databaseReference", "openBaoBindingLease", "openBaoBindingEnrollment"):
+            self.render({**common, profile: {"materialFiles": {"tls.key": "forbidden sample"}}},
+                        release="iori-api", expected=f"{profile}.materialFiles rejects inline material")
         self.render({**common, "openBaoBindingLease": {**signer_values, "signingSeedBase64": "obsolete"}},
                     release="iori-api", expected="signingSeedBase64 is retired")
         signer = self.render({**common, "openBaoBindingLease": signer_values}, release="iori-api")
@@ -309,7 +379,13 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                          ["iori-postgres-ca", "tls-iori-postgres-db-order-installer", "tls-iori-postgres-db-order-reader"])
         self.assertEqual([mount["name"] for mount in signer_pod["containers"][0]["volumeMounts"]],
                          ["material", "d5-agent-output", "d5-key-receipt"])
-        self.assertFalse([name for kind, name in signer if kind == "Secret" and "-seed-" in name])
+        signer_cfg, signer_files = self.adapter_material(signer, signer_pod)
+        self.assertEqual(signer_cfg["caller"], {
+            "uri": "spiffe://iori-kind.local/database-reference/lease",
+            "spkiSha256": pins["d5-lease-client.spki.sha256"],
+        })
+        self.assertEqual(signer_files["tls.key"], "tls-d5-lease-server")
+        self.assertEqual(signer_files["wal.key"], "tls-d5-signer-wal")
         signer_agent = next(volume for volume in signer_pod["volumes"] if volume["name"] == "d5-agent-config")["configMap"]
         hcl = signer["ConfigMap", signer_agent["name"]]["data"]["agent.hcl"]
         self.assertIn("d5-lease-signing-seed/v1", hcl)
@@ -322,16 +398,12 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.assertEqual(signer["Role", "iori-d5-lease-key-initializer"]["rules"], [{
             "apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-d5-lease-key"], "verbs": ["get", "patch"],
         }])
-        reader_keys = (*server_keys, "kaname.crt", "kaname.key", "kaname-ca.crt", "openbao-ca.crt", "openbao-serving.crt",
-                       "lease-serving.crt", "lease-client.crt", "lease-client.key", "mount-read.crt", "mount-read.key",
-                       *(f"order-notes-db-{purpose}.{ext}" for purpose in ("roleRead", "policyRead", "issue") for ext in ("crt", "key")))
-        reader = self.render({**common, "databaseReference": {
-            **common_adapter, "caller": peer, "address": scope, "clusterId": "fixture", "namespaceUid": fixture.UID,
-            "kaname": {"peerUri": peer["uri"]},
+        reader_values = {**common_adapter, "address": scope, "clusterId": "fixture", "namespaceUid": fixture.UID,
             "openBao": {
                 "kvMount": "iori-d5-kv", "dataPathPrefix": "iori-d5-kv/data/notes", "authMount": "d5-certs",
                 "mountAccessor": "kv-fixture", "generation": fixture.UID, "serverSpkiSha256": "b" * 64,
-                "leaseSigner": {"peerUri": "spiffe://fixture.test/d5/signer", "peerSpkiSha256": "c" * 64},
+                "leaseSigner": {"servingCertificate": PUBLIC_PEM},
+                "servingCertificate": PUBLIC_PEM,
                 "mountRead": {"role": "mount-read", "policy": "mount-read", "entityId": fixture.UID},
             },
             "orders": [{
@@ -339,43 +411,87 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                 "tokenExplicitMaxTtl": "15s",
                 "selectors": [{"componentId": "notes", "envName": "DATABASE_URL", "key": "dsn"}],
                 **{purpose: {"role": "reader-" + purpose.lower(), "policy": "reader-" + purpose.lower(),
-                             "entityId": fixture.UID} for purpose in ("roleRead", "policyRead", "issue")},
+                             "entityId": fixture.UID[:-1] + str(index)}
+                   for index, purpose in enumerate(("roleRead", "policyRead", "issue"), 1)},
             }],
-            "materialFiles": {key: f"fixture {key}" for key in reader_keys},
-        }}, release="iori-api")
+        }
+        reader = self.render({**common, "databaseReference": reader_values}, release="iori-api")
         reader_pod = self.assert_adapter_certificate(reader, "Deployment", "iori-database-reference-owner", "reader")
         reader_agent = next(volume for volume in reader_pod["volumes"] if volume["name"] == "d5-agent-config")["configMap"]
         reader_hcl = reader["ConfigMap", reader_agent["name"]]["data"]["agent.hcl"]
         self.assertIn("d5-lease-signing-public/v1", reader_hcl)
         self.assertNotIn("d5-lease-signing-seed/v1", reader_hcl)
+        config, reader_files = self.adapter_material(reader, reader_pod)
+        self.assertEqual(config["caller"]["spkiSha256"], pins["d5-reference-api-client.spki.sha256"])
+        self.assertEqual(config["openBao"]["leaseSigner"]["peerSpkiSha256"], pins["d5-lease-server.spki.sha256"])
+        self.assertEqual({key: value for key, value in reader_files.items() if key.endswith(".key")}, {
+            "tls.key": "tls-d5-reference-server", "postgres-client.key": "tls-iori-postgres-db-order-reader",
+            "wal.key": "tls-d5-reference-wal", "kaname.key": "tls-d5-reference-kaname",
+            "lease-client.key": "tls-d5-lease-client", "mount-read.key": "tls-d5-mount-read",
+            **{f"order-notes-db-{purpose}.key": f"tls-{role}" for purpose, role in roles.items()},
+        })
+        for purpose, role in roles.items():
+            self.assertEqual(config["orders"][0][purpose]["certificateCommonName"], role)
+        self.assertEqual(reader_files["d5-binding-client-ca.crt"], "bao-certificates-trust")
+        self.assertEqual(reader_files["openbao-serving.crt"], reader_files["lease-serving.crt"])
 
-        enrollment = self.render({**common, "openBaoBindingEnrollment": {
-            **common_adapter, "action": "retire", "generation": fixture.UID,
-            "materialFiles": {key: f"fixture {key}" for key in wal_keys},
-        }}, release="iori-binding-retire")
-        job = next(name for kind, name in enrollment if kind == "Job")
-        manager_pod = self.assert_adapter_certificate(enrollment, "Job", job, "lease-manager")
-        self.assertNotIn("initContainers", manager_pod)
+        cert_path = f"/apis/cert-manager.io/v1/namespaces/{fixture.NAMESPACE}/certificates/tls-{roles['issue']}"
+        cert = self.server.documents[cert_path]
+        cert["spec"]["secretName"] = "tls-d5-lease-client"
+        self.render({**common, "databaseReference": reader_values}, release="iori-api",
+                    expected=f"D5 requires its exact ClientAuth Certificate tls-{roles['issue']}")
+        cert["spec"]["secretName"] = f"tls-{roles['issue']}"
+        issuer_path = f"/apis/cert-manager.io/v1/namespaces/{fixture.NAMESPACE}/issuers/bao-{roles['issue']}"
+        self.server.documents[issuer_path]["spec"]["vault"]["path"] = "pki-d5-binding-client/sign/d5-mount-read"
+        self.render({**common, "databaseReference": reader_values}, release="iori-api",
+                    expected=f"D5 requires its exact OpenBao Issuer bao-{roles['issue']}")
+
+        for action in ("activate", "drain", "retire"):
+            with self.subTest(action=action):
+                order_data = {}
+                if action == "activate":
+                    order_data["enrollmentsJSON"] = '[{"challenge":[0],"scope":"public-render-fixture"}]'
+                enrollment = self.render({**common, "openBaoBindingEnrollment": {
+                    **common_adapter, "action": action, "generation": fixture.UID, **order_data,
+                }}, release=f"iori-binding-{action}")
+                job = next(name for kind, name in enrollment if kind == "Job")
+                manager_pod = self.assert_adapter_certificate(enrollment, "Job", job, "lease-manager")
+                self.assertNotIn("initContainers", manager_pod)
+                config, files = self.adapter_material(enrollment, manager_pod)
+                self.assertEqual(config["action"], action)
+                self.assertEqual(files["wal.key"], "tls-d5-manager-wal")
+                self.assertEqual("enrollments.json" in files, action == "activate")
+        self.assertFalse([path for path in self.server.documents.requests if "/secrets/" in path])
 
     def assert_adapter_certificate(self, docs, kind, name, role):
         pod = docs[kind, name]["spec"]["template"]["spec"]
         material = next(volume for volume in pod["volumes"] if volume["name"] == "material")
         self.assertFalse({volume["name"] for volume in pod["volumes"]} & {"database-login", "postgres-auth"})
-        sources = [source["secret"] for source in material["projected"]["sources"]]
-        self.assertEqual(sources[1], {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]})
-        self.assertEqual(sources[2], {
+        self.assertFalse([name for kind, name in docs if kind == "Secret"])
+        sources = material["projected"]["sources"]
+        self.assertEqual(sources[1]["secret"], {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]})
+        self.assertEqual(sources[2]["secret"], {
             "name": f"tls-iori-postgres-db-order-{role}",
             "items": [{"key": "tls.crt", "path": "postgres-client.crt"},
                       {"key": "tls.key", "path": "postgres-client.key"}],
         })
-        secret = docs["Secret", sources[0]["name"]]["data"]
-        cert_path = json.loads(b64decode(secret["config.json"]))["database"]["dsnFile"].removesuffix("/database.dsn")
-        dsn = b64decode(secret["database.dsn"]).decode()
+        public = docs["ConfigMap", sources[0]["configMap"]["name"]]
+        self.assertIs(public["immutable"], True)
+        cert_path = json.loads(public["data"]["config.json"])["database"]["dsnFile"].removesuffix("/database.dsn")
+        dsn = public["data"]["database.dsn"]
         user = f"iori_db_order_{role.replace('-', '_')}"
         self.assertEqual(dsn, f"postgresql://{user}@iori-postgres-rw.prt-iori.svc:5432/iori"
                               f"?sslmode=verify-full&connect_timeout=3&sslcert={cert_path}/postgres-client.crt"
                               f"&sslkey={cert_path}/postgres-client.key")
         return pod
+
+    def adapter_material(self, docs, pod):
+        material = next(volume for volume in pod["volumes"] if volume["name"] == "material")
+        sources = material["projected"]["sources"]
+        files = {item["path"]: source["name"] for projection in sources
+                 for source in projection.values() for item in source["items"]}
+        config = json.loads(docs["ConfigMap", files["config.json"]]["data"]["config.json"])
+        return config, files
 
 
 def load_tests(loader, _tests, _pattern):
