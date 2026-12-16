@@ -1,12 +1,12 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `56120f41`
+## Статус ревизии `7cb6d250`
 
-16 декабря 2026 года на `56120f41f692825d0f5f5561cab735ad156087ca` **установлены все 40 релизов** из одного проверенного пакета. Приёмка пользовательского пути остановилась на получении тестового письма. Ревизия остаётся инженерной. При дефекте установки исправьте поставку и повторите последовательность с чистого Kind.
+16 декабря 2026 года на `7cb6d250d1d8fc74501eb87189d6300f03dcde66` завершены все 40 установок. **Стенд не принят.** Новый пользователь дошёл до сохранения первой ревизии. У приложения осталось ноль реплик, контроллер ACL потерял готовность. Порядок и пины ниже служат для воспроизведения. После исправления требуется чистый Kind.
 
 ## Входы установки
 
-* Для этого пакета SHA-256 файла `SHA256SUMS` равен `629b0e515b3ebd28c50591ff193117459c5032c7fb59d2e6de669b6b4691b8eb`. Это контрольная сумма для идентификации среза. Подпись production v1 ещё не проверена.
+* Для этого пакета SHA-256 файла `SHA256SUMS` равен `d6b91122a3f78d0d4d65ec13a76e951ceca36c4736ce4a4402a09d6e2ef41c2f`. Это контрольная сумма для идентификации среза. Подпись production v1 ещё не проверена.
 * Kind 0.32.0, Helm 4.2.4, один узел `kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5`. Используйте [профиль создания Kind](../../deploy/kind-mvp/prerequisites/kind-openbao.yaml) из **собранного пакета**. Он включает каталог `node` с настройкой kubelet для этого digest служебного образа, каталог `admission` для API-сервера и исполняемые файлы из `bin`. Системные DNS, CNI и StorageClass предоставляет Kind. Service CIDR равен `10.96.0.0/16`, адрес `10.96.0.50` выделен Zot.
 * [Опись чартов](../../deploy/kind-mvp/prerequisites/artifacts.tsv) фиксирует источники, версии и SHA-256. Зафиксированы cert-manager 1.21.3, CNPG 0.30.0 с оператором 1.31.0, OpenBao 0.30.8 с сервером 2.7.3, Zot 0.1.124 с образом 2.1.24, Envoy Gateway 1.10.1, Victoria Metrics Operator 0.69.0 и Kyverno 3.10.0. У Zot поле appVersion в архиве отличается от запускаемого образа. Образ закреплён в values.
 * Kaname закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. Чарт `kaname-installation-0.1.12.tgz` имеет SHA-256 `d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541`. Сборка этого чарта из исходников повторена побайтово. Публикацию модели выполняют типизированные команды адаптера и штатный мигратор Kaname.
@@ -14,21 +14,21 @@
 
 | Переменная | Репозиторий и digest linux/amd64 |
 |---|---|
-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:7a276eef304914dd5fc3ba9ee73c221f875e7eb02f65f52094b536c215eea3d5` |
-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:f0ab33bafd13a6e0ef2d45048d9884d75b6be485547987f8f4bfe83df1e9b1fa` |
-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:834fa9ba7d9f3c9a79d420982ebf124a1cef35df6c777bd56bc34c69b5c396db` |
-| `IORI_API_IMAGE` | `iori/iori-api@sha256:6e8c5d17252ebc3128b5270027c77430439a37315a729715fa26fb8d00dc074c` |
-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:c2a045ea03b3cb7da39a801d02b1b6c9ca2194bda9b541ada5ac2dea9d351165` |
-| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:0e0a31579e3b35fb810f8e3113f4fbf0b0dc0b36b53a9f28a27c7f059f76a9dc` |
-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:bb6a2d11a12b2c9b0e15acc7e0e32727190af0907106d5c8a3cd8eaf45f5fbc8` |
+| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:9010f3dac18bcd3cbb5e6cf7ebe9559ea73b5ccbf36ee71175d1199239c2e93c` |
+| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:c649efad6d226effe757a36108c96876de348914c3435dae51c56ca70dcdeec7` |
+| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:8fa9497f22e2247a1bd84b6db19ce022e0f5aba4ed095731e5b153fd7522700f` |
+| `IORI_API_IMAGE` | `iori/iori-api@sha256:cfacb1f0cac83afb940a44302cca50e4a2a8d69ad82a477fc00fd36d05d4bd24` |
+| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:ecf4a48df3619f9c9e0f1660e0fae272c1d5e96f091e73f9c5ab934662c26169` |
+| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:2924ed1d8fbd30f7a212b6b08b6fec5458d2215d839513c7882322aaf2bdff50` |
+| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:51e09327647ef67a0264e0ce8c4e2b609fda24710fdb5a58658c2dcb21652ebf` |
 | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 | `KANAME_IMAGE` | `iori/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b` |
 
 Для проверки пользовательского импорта в тестовом реестре подготовлен одноархитектурный образ `iori/imports/alpine@sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395`. К ссылке добавляется тот же адрес реестра. Для запуска системных служб этот тестовый образ не требуется.
 
-## Последовательность для ревизии `56120f41`
+## Последовательность для ревизии `7cb6d250`
 
-Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind в этом испытании использована команда `kind create cluster --config kind-openbao.yaml --name iori-bao17-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
+Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind в этом испытании использована команда `kind create cluster --config kind-openbao.yaml --name iori-bao18-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
 
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
@@ -70,7 +70,7 @@ helm install --create-namespace --wait --timeout 5m kaname-auth-edge helm/kaname
 helm install --create-namespace --wait --timeout 10m iori-launch-publisher helm/launch-publisher -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.image="$IORI_CARRIER_IMAGE" --set-string source.ip="$IORI_BOOTSTRAP_REGISTRY_IP" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m application-publisher helm/application-publisher -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m bao-agent-keys helm/bao-agent-keys -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE"
-helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=56120f41f692825d0f5f5561cab735ad156087ca --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
+helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=7cb6d250d1d8fc74501eb87189d6300f03dcde66 --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
 
 У Envoy параметр `--no-hooks` отключает штатное создание закрытых ключей в Helm. Имена TLS Secret заполняет cert-manager. Для PostgreSQL и API Iori параметр `--skip-crds` позволяет использовать уже установленные CRD релиза `iori-wal-record`. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. Разрешение перехода к записи зависит от владельца `WALAdmission`.
@@ -81,14 +81,14 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 
 | Проверка на этой ревизии | Наблюдение |
 |---|---|
-| Helm и готовность | Все 40 релизов имеют статус `deployed`. После проверки перезапуска готовы все 31 работающий Pod в системных пространствах `prt-*`, ещё 8 успешно завершены |
+| Helm и готовность | Статус всех 40 релизов `deployed`. Во время подготовки первой ревизии `iori-acl-controller` перешёл в `0/1`. Обе реплики API, основной контроллер и прокси оставались готовы |
 | Секреты и сертификаты | В манифестах и хуках 40 релизов отсутствуют ресурсы Secret. В них и в сохранённых входных значениях не обнаружены маркеры закрытого ключа и начального root-токена. Готовы 110 из 110 Certificate и 108 из 108 Issuer |
 | PostgreSQL и допуск | В `prt-iori` один Cluster и два готовых экземпляра. У primary ожидаемое и фактическое число синхронных реплик 1. Одна потоковая реплика, один активный физический слот. У `WALAdmission/iori-mvp` установлено `spec.active=true` |
 | Подпись платформенного образа | Завершён Job публикации. Он проверил digest и подпись при чтении из Zot и запечатал `ConfigMap/iori-launch-publisher` |
-| Повторный запуск | После замены Pod OpenBao снял печать на прежнем PVC. Идентификаторы и версии долей Shamir и открытого доверия PKI не изменились. После замены Pod Kaname прежними остались квитанции и отпечаток JWKS по HTTPS |
-| Iori | Обе реплики API заменены последовательно. В каждом новом Pod Agent завершился с кодом 0, а миграционный init-контейнер с `restartPolicy: Always` стал готов. Квитанции трёх OAuth-клиентов и создания ключей не изменились. У `iori-controller` на холодном старте было два перезапуска при недоступности хранилища планов |
-| Публичный вход | Страницы регистрации, входа и OAuth discovery ответили HTTP 200 через Envoy с проверкой сертификата. Регистрация через `admin attach` дошла до запроса кода из письма. Mailpit слушает только IP Pod. Попытка открыть его интерфейс через локальный проброс порта не дошла до TLS |
-| Открыто | Подтверждение адреса, MFA, три входа, пользовательские права, импорт образа, доставка значений через инжектор Iori, развёртывание и состояние ревизии. Состояние `deployed` этих результатов не подтверждает |
+| Миграция Iori | В обоих Pod API готовы init-контейнеры `openbao-agent`, `wait-database-clients` и `iori-migrate`. У контроллера на первом старте было два перезапуска |
+| Вход и права | Команда `iori admin attach register --test-mailbox` успешно подтвердила адрес через Mailpit. Через Envoy с проверкой TLS пройдены вход, настройка TOTP, ACR 2, три входа OAuth с PKCE и чтение личного проекта. В консоли выданы проектные роли, зарегистрированы приложение и окружение, завершена привязка удостоверения приложения. Первое назначение получило поколение 1 |
+| Импорт и запуск | `image import` вернул адрес в Zot с тем же digest Alpine. Спецификация одного worker без привязок принята. Созданы Namespace с ID аккаунта, ServiceAccount с ID приложения, Deployment и ReplicaSet. Реплик осталось ноль. Наблюдались `handoff`, `waiting_first_report`, затем `reconciling`. Контроллер не получил подтверждение политики OpenBao |
+| Непроверенные этапы | Доставка выбранных версий Secret и Config, отзыв и откат не достигнуты. Envoy Gateway сообщил об отсутствующем `envoy-oidc-hmac`. Успешный HTTPS не подтверждает чтение HMAC. Повторный запуск проверялся на [предыдущем срезе](https://github.com/PRO-Robotech/iori/blob/b9eef9fd483fd05da862bace50630e4d35e9e321/docs/deployment/openbao-kind.md) |
 
 Шаги 37 и 38 разделяют издателей служебного и прикладного образов. Сервис импорта ожидает решение Kaname для конкретного пользователя и приложения. [Контракт импорта](../product/production/image-import.md) · [Приёмка из Pod admin](cli.md#работа-через-iori-admin-0)
 
