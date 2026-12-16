@@ -31,6 +31,16 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
+V50_HELM_ADDITIONS = (
+    "deploy/iori/templates/native-workload-runtime-class.yaml",
+    "deploy/kind-mvp/prerequisites/helm/provider-materials/templates/kyverno.yaml",
+    "deploy/kind-mvp/prerequisites/helm/provider-materials/templates/rekor.yaml",
+    "deploy/kind-mvp/prerequisites/helm/provider-materials/tests/verify-kyverno.py",
+    "deploy/kind-mvp/prerequisites/kyverno-private-sigstore.yaml",
+    "deploy/kind-mvp/prerequisites/rekor-posix.yaml",
+    "deploy/kind-mvp/prerequisites/zot-workload-identity.md",
+    "deploy/kind-mvp/prerequisites/zot-workload-identity.yaml",
+)
 V49_HELM_ADDITIONS = (
     "deploy/iori/templates/_workload-delivery.tpl",
     "deploy/iori/templates/_workload-guard.tpl",
@@ -270,7 +280,17 @@ class ReleaseComponentsTest(unittest.TestCase):
             "path": historical, "sha256": hashlib.sha256(old_chart.read_bytes()).hexdigest(),
         }
 
+    def downgrade_to_v49(self):
+        self.assertEqual(self.metadata["version"], 50)
+        for asset in V50_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
+        self.metadata["version"] = 49
+        self.update_bundle()
+
     def downgrade_to_v48(self):
+        if self.metadata["version"] >= 50:
+            self.downgrade_to_v49()
         self.assertEqual(self.metadata["version"], 49)
         for asset in V49_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
@@ -1495,7 +1515,25 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("release requires the workload enrollment history migration", result.stderr)
 
+    def test_v50_requires_the_current_kind_helm_assets(self):
+        self.assertEqual(self.metadata["version"], 50)
+        helm_prefixes = tuple(directory + "/" for directory in HELM_SITE_DIRECTORIES)
+        packaged = {path for path in self.metadata["siteAssets"] if path.startswith(helm_prefixes)}
+        previous = {path for path in HELM_INVENTORY["helm_assets_for_version"](49) if path.startswith(helm_prefixes)}
+        self.assertEqual(packaged, previous | set(V50_HELM_ADDITIONS))
+        self.assert_packaged_helm_assets(V50_HELM_ADDITIONS)
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v49_rejects_stamping_the_v50_helm_inventory_with_the_old_version(self):
+        self.metadata["version"] = 49
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release site asset inventory", result.stderr)
+
     def test_v49_requires_the_native_workload_proxy_templates(self):
+        self.downgrade_to_v49()
         self.assertEqual(self.metadata["version"], 49)
         self.assert_packaged_helm_assets(V49_HELM_ADDITIONS)
         self.assertIn(V45_KANAME_INSTALLATION, self.metadata["siteAssets"])
@@ -1503,6 +1541,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v48_rejects_stamping_the_new_helm_inventory_with_the_old_version(self):
+        self.downgrade_to_v49()
         self.metadata["version"] = 48
         self.update_bundle()
         result = self.verify()
@@ -2216,7 +2255,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (50, "49", 49.0, True):
+        for version in (51, "50", 50.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -3756,6 +3795,10 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def test_v45_signed_evidence_requires_admin_sbom_and_provenance(self):
         self.downgrade_to_v45()
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v50_signed_evidence_keeps_the_v49_component_set(self):
+        self.assertEqual(self.metadata["version"], 50)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v46_signed_evidence_requires_admin_sbom_and_provenance(self):

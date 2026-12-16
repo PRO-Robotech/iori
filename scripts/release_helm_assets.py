@@ -13,6 +13,16 @@ KANAME_INSTALLATION_SHA256 = {
     V44_KANAME_INSTALLATION: "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839",
     V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
 }
+V50_HELM_ADDITIONS = (
+    "deploy/iori/templates/native-workload-runtime-class.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/templates/kyverno.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/templates/rekor.yaml",
+    f"{PREREQUISITES}/helm/provider-materials/tests/verify-kyverno.py",
+    f"{PREREQUISITES}/kyverno-private-sigstore.yaml",
+    f"{PREREQUISITES}/rekor-posix.yaml",
+    f"{PREREQUISITES}/zot-workload-identity.md",
+    f"{PREREQUISITES}/zot-workload-identity.yaml",
+)
 V49_HELM_ADDITIONS = (
     "deploy/iori/templates/_workload-delivery.tpl",
     "deploy/iori/templates/_workload-guard.tpl",
@@ -241,4 +251,6 @@ def helm_assets_for_version(version):
         assets += V46_HELM_ADDITIONS
     if version >= 49:
         assets += V49_HELM_ADDITIONS
+    if version >= 50:
+        assets += V50_HELM_ADDITIONS
     return assets
