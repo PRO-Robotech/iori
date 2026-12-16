@@ -22,7 +22,11 @@ kaname:
       - login-edge=/etc/kaname/tls/client/ca.crt
     moduleIdentities:
       - prt-kaname/kacho-api-gateway=edge@login-edge
+      - prt-iori/kacho-api-gateway=edge@internal
       - prt-kaname/kacho-kaname=edge@internal
+    trustedForwarderSANs:
+      - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
+      - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
     tokenSigning:
       issuer: https://kaname.prt-kaname.svc.cluster.local:9096
   env:
@@ -32,7 +36,7 @@ kaname:
     caBundleFile: /etc/kaname/tls/server/ca.crt
 ```
 
-Сохраните существующие необходимые записи `moduleIdentities`, корни и значения окружения. В данном профиле `tls.client.certificate` и `tls.client.privateKey` продолжают задавать штатный исходящий лист самой службы. Файлу `tls.client.caCertificate` соответствует только новый публичный корень входа. Проверьте на закреплённой ревизии, что лист Envoy проходит к `:9100` и отвергается на `:9091`, `:9099` и `:9096` при его явном предъявлении. В обычном соединении к `:9096` Envoy проверяет только серверную сторону. [Проверка issuer](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/internal/moduleidentity/moduleidentity.go#L350-L387) · [TLS-профили Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/deploy/values.prod.yaml#L656-L691)
+Сохраните существующие необходимые записи `moduleIdentities`, корни и значения окружения. Init-контейнер Iori регистрирует OAuth-клиентов с отдельным листом `prt-iori/kacho-api-gateway`. Kaname проверяет этот лист по внутреннему корню и принимает переданного субъекта только при точном совпадении SAN в `trustedForwarderSANs`. Для браузерного листа действует отдельный корень `login-edge` и допуск к `:9100`. В данном профиле `tls.client.certificate` и `tls.client.privateKey` задают штатный исходящий лист самой службы. Файлу `tls.client.caCertificate` соответствует публичный корень входа. Проверьте на закреплённой ревизии, что лист Envoy проходит к `:9100` и отвергается на `:9091`, `:9099` и `:9096` при его явном предъявлении. В обычном соединении к `:9096` Envoy проверяет только серверную сторону. [Проверка issuer](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/internal/moduleidentity/moduleidentity.go#L350-L387) · [TLS-профили Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/deploy/values.prod.yaml#L656-L691)
 
 ## Установка на Kind
 

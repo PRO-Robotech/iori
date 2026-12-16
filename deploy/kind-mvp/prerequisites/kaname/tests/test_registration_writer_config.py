@@ -15,7 +15,7 @@ SOURCE = Path(__file__).resolve().parents[1]
 
 
 class RegistrationWriterConfigTest(unittest.TestCase):
-    def test_installation_profile_retires_the_cluster_writer(self):
+    def test_installation_profile_retires_the_cluster_writer_and_pins_bootstrap_forwarders(self):
         chart = yaml.safe_load((SOURCE / "Chart.yaml").read_text())
         package = Path(os.environ.get("KANAME_INSTALLATION_CHART")
                        or SOURCE.parent / "helm" / f'{chart["name"]}-{chart["version"]}.tgz')
@@ -40,7 +40,14 @@ class RegistrationWriterConfigTest(unittest.TestCase):
             ], text=True)
         config, = (doc for doc in yaml.safe_load_all(rendered)
                    if doc and doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "kaname-config")
-        writers = yaml.safe_load(config["data"]["config.yaml"])["registration-account-writers"]
+        settings = yaml.safe_load(config["data"]["config.yaml"])
+        writers = settings["registration-account-writers"]
         self.assertIs(writers.get("retire-cluster-writer"), True)
         self.assertNotIn("retireClusterWriter", writers)
         self.assertEqual(writers["assignments"], [])
+        authn = settings["authn"]
+        self.assertIn("prt-iori/kacho-api-gateway=edge@internal", authn["module-identities"])
+        self.assertCountEqual(authn["trusted-forwarder-sans"], [
+            "spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway",
+            "spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname",
+        ])
