@@ -135,7 +135,11 @@ Helm назначает конкретному kubelet один дополнит
 Сохраняйте Node authorization и NodeRestriction, которые связывают
 запрос токена с назначенным на этот узел Pod. Credential provider передаёт
 выданный kubelet JWT реестру для точного repository. Zot проверяет
-подпись Kubernetes, audience, Pod, subject и область доступа.
+подпись Kubernetes, audience, Pod, subject и область доступа. Для
+получения OIDC-метаданных и открытых ключей Zot Helm использует штатную
+роль Kubernetes `system:service-account-issuer-discovery` для
+`system:anonymous`. Роль разрешает только GET документа discovery и JWKS.
+Профиль Zot проверяет TLS issuer по CA Kubernetes.
 
 ```yaml
 registryOwner:

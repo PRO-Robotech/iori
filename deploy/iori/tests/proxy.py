@@ -284,7 +284,9 @@ class ProxyRenderTests(unittest.TestCase):
         values = provider_values()
         registry = values["registryOwner"]
         registry.update(applicationProfileId="amd64", emptyScopes=False)
-        self.assertNotIn(("ClusterRole", role), self.render(values, release="iori"))
+        default = self.render(values, release="iori")
+        self.assertNotIn(("ClusterRole", role), default)
+        self.assertNotIn(("ClusterRoleBinding", "iori-zot-issuer-discovery"), default)
         audience = "https://registry.fixture.test:5000/runtime"
         registry["kubeletPull"] = {"nodeName": "iori-control-plane", "audience": audience}
         docs = self.render(values, release="iori")
@@ -297,6 +299,15 @@ class ProxyRenderTests(unittest.TestCase):
         })
         self.assertEqual(binding["subjects"], [{
             "apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "system:node:iori-control-plane",
+        }])
+
+        discover = docs["ClusterRoleBinding", "iori-zot-issuer-discovery"]
+        self.assertEqual(discover["roleRef"], {
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole",
+            "name": "system:service-account-issuer-discovery",
+        })
+        self.assertEqual(discover["subjects"], [{
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "system:anonymous",
         }])
 
     def test_kubelet_pull_rejects_scope_widening_or_wrong_release(self):
