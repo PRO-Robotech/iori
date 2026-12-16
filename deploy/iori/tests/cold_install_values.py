@@ -45,6 +45,9 @@ class ColdInstallValues(unittest.TestCase):
             "enabled": False, "name": "iori-mvp", "profile": "kind-single-node", "ownerWorkload": "iori-proxy",
         })
         self.assertEqual(values["postgresql"], {"enabled": False, "name": "iori-postgres"})
+        self.assertEqual(values.get("nativeWorkloadRuntimeClass"), {
+            "name": "iori-native-workload", "handler": "runc",
+        })
         for field in (
             "walOwner", "api", "assignmentController", "proxy", "registryOwner", "vaultRoute", "vaultProjection",
             "portalEdge", "admin",

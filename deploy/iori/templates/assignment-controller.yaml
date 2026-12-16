@@ -152,6 +152,9 @@
   {{- end -}}
 {{- end -}}
 {{- $bindRuntimeClass := and $nativeCreate .Values.nativeWorkloadRuntimeClass -}}
+{{- if and $prepareDeliveryMaterial (not $bindRuntimeClass) -}}
+  {{- fail "assignmentController localPlan preparation requires nativeWorkloadRuntimeClass for delivery and ACL verification" -}}
+{{- end -}}
 {{- if $bindRuntimeClass -}}
   {{- $embedded := (index $config.accountTemplate.owners 0).embeddedWorkload -}}
   {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" . "config" $embedded "profile" "assignmentController embeddedWorkload") -}}

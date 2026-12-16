@@ -215,7 +215,7 @@ helm install iori-victoria-operator "$cache/victoria-metrics-operator-0.69.0.tgz
 helm install iori-observability "$prereq/../../observability" -n prt-observability --create-namespace --wait -f "$prereq/observability.yaml" --set-string clusterId="$IORI_CLUSTER_ID"
 
 helm install iori-kyverno-rbac "$prereq/helm/kyverno-admission-rbac" -n prt-kyverno --create-namespace --wait
-helm install iori-kyverno-zot-materials "$prereq/helm/provider-materials" -n prt-kyverno --wait --set profile=kyverno
+helm install iori-kyverno-zot-materials "$prereq/helm/provider-materials" -n prt-kyverno --create-namespace --wait --set profile=kyverno
 helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-namespace --wait \
   -f "$prereq/kyverno.yaml" --set crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false
 ```
@@ -258,13 +258,10 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 В `IORI_INSTALL_VALUES` передайте материалы двух профилей существующего прокси. `proxy.workloadDelivery` принимает исходные токены Pod, `proxy.workloadGuard` подтверждает текущее состояние и обращается к OpenBao. Подготовьте соответствие профиля плана, ключа webhook и TLS-удостоверений, как описано в инструкции чарта. Для проверки двух окружений привяжите разные конфиги к одному приложению, измените ACL второго окружения, дождитесь сверки и перезапустите реплику первого. Сверьте версию конфига и отказ при попытке получить значение второго окружения из первого. [Профили нативной доставки](../../iori/README.md#нативная-доставка-значений-в-pod)
 
-Для запуска нативных Deployment добавьте класс нагрузки в `IORI_INSTALL_VALUES` одноузлового Kind.
-
-```yaml
-nativeWorkloadRuntimeClass:
-  name: iori-native-workload
-  handler: runc
-```
+Для одноузлового Kind [профиль Iori](iori-combined.yaml) закрепляет `RuntimeClass/iori-native-workload`
+с обработчиком `runc`. Его создаёт релиз `iori`. Контроллер, оба читателя профиля ACL
+и прокси используют один класс и `readOnlyRootFilesystem=true`. Пустой класс при
+подготовке материалов первого приложения останавливает установку.
 
 В `KANAME_VALUES` передайте `authnMaterial.bootstrapSigner` как приватный ключ ECDSA P‑256 в PEM PKCS#8. Kaname подписывает им установочный допуск с алгоритмом ES256. В `authnMaterial.bootstrapPublicKeySHA256` укажите SHA-256 точных байтов публичного PEM. Этот отпечаток связывает допуск с публикацией модели. [Входы чарта Kaname](kaname/README.md)
 

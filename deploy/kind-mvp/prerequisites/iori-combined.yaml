@@ -2,6 +2,11 @@
 # Apply the exact OCI digests, trust material and site identities in a second values file.
 installationId: iori-mvp
 
+# The same class is bound to launch, ACL reconciliation and independent readback.
+nativeWorkloadRuntimeClass:
+  name: iori-native-workload
+  handler: runc
+
 walAdmission:
   enabled: false
   name: iori-mvp

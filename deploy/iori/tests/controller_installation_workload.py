@@ -406,7 +406,17 @@ class InstallationWorkloadTests(unittest.TestCase):
             "policy.crt": "policy client certificate",
             "policy.key": "policy client key",
         }}
+        embedded["render"] = {"readOnlyRootFilesystem": True}
+        self.render(config, workload_journal=True, **preparation_inputs,
+                    error="localPlan preparation requires nativeWorkloadRuntimeClass")
+        preparation_inputs["runtime_class"] = yaml.safe_load(
+            (CHART.parent / "kind-mvp/prerequisites/iori-combined.yaml").read_text()
+        )["nativeWorkloadRuntimeClass"]
         rendered = self.render(config, workload_journal=True, **preparation_inputs)
+        prepared = json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"]))
+        self.assertEqual(prepared["accountTemplate"]["owners"][0]["embeddedWorkload"]["render"], {
+            "readOnlyRootFilesystem": True, "runtimeClassName": "iori-native-workload",
+        })
         create, _, material, validate_pod = rendered["ValidatingWebhookConfiguration"]["webhooks"]
         self.assertEqual(material["name"], "native-material-create.iori.pro-robotech.io")
         self.assertEqual(material["clientConfig"], {

@@ -1126,7 +1126,7 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         guard = self.enable_workload_guard(values)
         self.enable_workload_delivery(values, guard)
-        runtime_class = {"name": "iori-native-workload", "handler": "runc"}
+        runtime_class = yaml.safe_load(KIND.read_text())["nativeWorkloadRuntimeClass"]
         values["nativeWorkloadRuntimeClass"] = runtime_class
         docs = self.render(values, release="iori")
         self.assertEqual([doc for (kind, _), doc in docs.items() if kind == "RuntimeClass"], [{
