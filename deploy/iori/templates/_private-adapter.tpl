@@ -177,7 +177,7 @@ spec:
 {{- end -}}
 
 {{- define "iori.workloadFenceReadbackOrigin" -}}
-https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443
+https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- end -}}
 
 {{- define "iori.workloadFenceReadbackProfile" -}}

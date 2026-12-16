@@ -48,7 +48,7 @@
   {{- fail "proxy.workloadDelivery requires its primary observation mount on the installed workload guard" -}}
 {{- end -}}
 {{- $receiver := $cfg.guard -}}
-{{- $_ := set $receiver "origin" $guard.proof.audience -}}
+{{- $_ := set $receiver "origin" (trimSuffix ":443" $guard.proof.audience) -}}
 {{- $_ := unset $cfg "guard" -}}
 {{- $signer := $cfg.signer -}}
 {{- $_ := unset $cfg "signer" -}}

@@ -911,6 +911,9 @@ class ProxyRenderTests(unittest.TestCase):
     def test_native_workload_guard_uses_the_proxy_and_dedicated_ledger(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         original = self.enable_workload_guard(values)
+        original["nativeObservation"]["fence"]["origin"] = "https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443"
+        original["nativeObservation"]["projection"]["origin"] = "https://iori-vault-projection-proof.prt-iori.svc.cluster.local"
+        values["proxy"]["workloadGuard"]["configurationJSON"] = json.dumps(original)
         docs = self.render(values, release="iori")
         proxy = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertEqual([container["name"] for container in proxy["containers"]], ["iori-proxy"])
@@ -935,7 +938,9 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(config["nativeObservation"]["target"]["origin"],
                          "https://iori-api-projection.prt-iori.svc.cluster.local:11443")
         self.assertEqual(config["nativeObservation"]["fence"]["origin"],
-                         "https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443")
+                         "https://iori-workload-fence-readback.prt-iori.svc.cluster.local")
+        self.assertEqual(config["nativeObservation"]["projection"]["origin"],
+                         "https://iori-vault-projection-proof.prt-iori.svc.cluster.local")
         selector = docs["Service", "iori-vault-workload-route"]["spec"]["selector"]
         guard_ports = [{"protocol": "TCP", "port": "workload-guard"}]
         guard_ingress = [rule for rule in docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
@@ -1066,7 +1071,8 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotEqual(delivery["nativeObservation"]["vaultProfileDigest"], guard_config["vault"]["profileDigest"])
         route, = delivery["routes"]
         self.assertEqual(route["proofAudience"], guard_config["proof"]["audience"])
-        self.assertEqual(route["guard"]["origin"], guard_config["proof"]["audience"])
+        self.assertEqual(route["proofAudience"], "https://iori-vault-workload-route.prt-iori.svc.cluster.local:443")
+        self.assertEqual(route["guard"]["origin"], "https://iori-vault-workload-route.prt-iori.svc.cluster.local")
         self.assertEqual(delivery["observationVault"]["kvMount"], guard_config["vault"]["kvMount"])
         self.assertEqual(delivery["tokenReview"], {"issuer": "https://kubernetes.default.svc.cluster.local"})
         self.assertEqual(delivery["listen"]["address"], ":16443")
@@ -1592,7 +1598,7 @@ class ProxyRenderTests(unittest.TestCase):
         native_config = rendered["vaultProjectionAuthority"]["nativeWorkloads"]
         self.assertEqual(native_config["targetId"], native["proxy"]["fence"]["targetId"])
         self.assertEqual(native_config["controllerHomeAccountId"], native["proxy"]["fence"]["systemAccountId"])
-        self.assertEqual(native_config["fence"]["origin"], "https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443")
+        self.assertEqual(native_config["fence"]["origin"], "https://iori-workload-fence-readback.prt-iori.svc.cluster.local")
         self.assertIn(("Service", "iori-workload-fence-readback"), native_docs)
         self.assertNotIn(("Deployment", "iori-workload-fence-readback"), native_docs)
         material, = [doc for (kind, name), doc in native_docs.items()

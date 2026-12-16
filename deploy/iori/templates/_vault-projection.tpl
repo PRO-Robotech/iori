@@ -418,9 +418,10 @@ true
 {{- $rules := list -}}
 {{- if and .root .root.Values.proxy.fence.enabled (or (eq .mode "reconcile") .config.nativeWorkloads) -}}
   {{- $readbackOrigin := include "iori.workloadFenceReadbackOrigin" .root -}}
+  {{- $explicitPortOrigin := printf "%s:443" $readbackOrigin -}}
   {{- $reader := ternary "projectionProof" "aclController" (eq .mode "proof") -}}
   {{- $aclReader := hasKey .root.Values.proxy.fence.readers $reader -}}
-  {{- if and (hasKey $origins $readbackOrigin) (not $aclReader) -}}
+  {{- if and (or (hasKey $origins $readbackOrigin) (hasKey $origins $explicitPortOrigin)) (not $aclReader) -}}
     {{- if eq .mode "reconcile" -}}
       {{- fail "the ACL controller requires its exact proxy.fence reader role" -}}
     {{- end -}}
@@ -431,6 +432,7 @@ true
     {{- $port := dict "protocol" "TCP" "port" (include "iori.workloadFenceReadbackPort" .root | int) -}}
     {{- $rules = append $rules (dict "to" (list $peer) "ports" (list $port)) -}}
     {{- $_ := unset $origins $readbackOrigin -}}
+    {{- $_ := unset $origins $explicitPortOrigin -}}
   {{- end -}}
 {{- end -}}
 {{- if not (kindIs "slice" .peers) -}}

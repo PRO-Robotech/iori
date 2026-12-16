@@ -31,7 +31,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 
 {{- define "iori.nativeWorkloadObservationEndpoints" -}}
 {{- dict
-    "fence" (include "iori.workloadFenceReadbackOrigin" .)
+    "fence" (printf "%s:443" (include "iori.workloadFenceReadbackOrigin" .))
     "target" "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
     "projection" "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443"
     "registry" "https://zot.prt-zot.svc.cluster.local:5000"
@@ -48,10 +48,11 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- range $name, $origin := include "iori.nativeWorkloadObservationEndpoints" $root | fromJson -}}
   {{- $peer := get $native $name -}}
-  {{- if not (and (kindIs "map" $peer) (or (not $peer.origin) (eq $peer.origin $origin))) -}}
+  {{- $transportOrigin := trimSuffix ":443" $origin -}}
+  {{- if not (and (kindIs "map" $peer) (or (not $peer.origin) (eq $peer.origin $origin) (eq $peer.origin $transportOrigin))) -}}
     {{- fail (printf "nativeObservation.%s must use the installed Kind endpoint" $name) -}}
   {{- end -}}
-  {{- $_ := set $peer "origin" $origin -}}
+  {{- $_ := set $peer "origin" $transportOrigin -}}
 {{- end -}}
 {{- range $key := list "targetId" "kubernetes" "planDatabase" "wal" "deliveryOrigin" "vaultProfileDigest" -}}
   {{- if hasKey $native $key -}}
