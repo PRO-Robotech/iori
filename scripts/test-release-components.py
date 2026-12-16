@@ -1510,7 +1510,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         for name in HELM_ASSETS:
             with self.subTest(asset=name):
                 source_name = V39_KANAME_INSTALLATION if name == V37_KANAME_INSTALLATION else name
-                if name in LEGACY_HELM_INSTALLATION_ASSETS or name in HELM_INVENTORY["V52_HELM_REMOVALS"]:
+                if (name in LEGACY_HELM_INSTALLATION_ASSETS
+                        or name in HELM_INVENTORY["V52_HELM_REMOVALS"]
+                        or name in HELM_INVENTORY["V56_HELM_REMOVALS"]):
                     original = f"historical installation fixture {name}\n".encode()
                 else:
                     original = (SCRIPTS.parent / source_name).read_bytes()
