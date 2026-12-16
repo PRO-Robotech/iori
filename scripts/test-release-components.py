@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import runpy
 import shutil
 import subprocess
@@ -32,15 +33,11 @@ V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
-V52_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/helm/private-rekor/Chart.yaml",)
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
     "deploy/iori/templates/registry-kubelet-pull.yaml",
     "deploy/kind-mvp/prerequisites/helm/provider-materials/templates/kyverno.yaml",
-    "deploy/kind-mvp/prerequisites/helm/provider-materials/templates/rekor.yaml",
     "deploy/kind-mvp/prerequisites/helm/provider-materials/tests/verify-kyverno.py",
-    "deploy/kind-mvp/prerequisites/kyverno-private-sigstore.yaml",
-    "deploy/kind-mvp/prerequisites/rekor-posix.yaml",
     "deploy/kind-mvp/prerequisites/zot-workload-identity.md",
     "deploy/kind-mvp/prerequisites/zot-workload-identity.yaml",
 )
@@ -288,12 +285,6 @@ class ReleaseComponentsTest(unittest.TestCase):
     def downgrade_to_v51(self):
         self.assertEqual(self.metadata["version"], 52)
         self.remove_last_migration(VAULT_HUMAN_PROJECTION_MIGRATION, "vaultHumanProjectionSQL")
-        for asset in V52_HELM_ADDITIONS:
-            del self.metadata["siteAssets"][asset]
-            artifact = self.bundle / asset
-            artifact.unlink()
-            if not any(artifact.parent.iterdir()):
-                artifact.parent.rmdir()
         self.metadata["version"] = 51
         self.update_bundle()
 
@@ -1591,8 +1582,22 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("release requires the Vault human projection migration", rejected.stderr)
 
-    def test_v52_packages_the_private_rekor_chart(self):
-        self.assert_packaged_helm_assets(V52_HELM_ADDITIONS)
+    def test_v52_kind_release_excludes_hosted_signature_services(self):
+        self.assert_packaged_helm_assets(V50_HELM_ADDITIONS + V51_HELM_ADDITIONS)
+        prerequisites = "deploy/kind-mvp/prerequisites/"
+        service_assets = re.compile(r"(?:^|[/._-])(?:rekor|tuf|private-sigstore)(?:$|[/._-])", re.IGNORECASE)
+        for path in self.metadata["siteAssets"]:
+            if path.startswith(prerequisites):
+                self.assertNotRegex(path, service_assets)
+
+        pins = (self.bundle / prerequisites / "artifacts.tsv").read_text()
+        entries = [line.split("\t") for line in pins.splitlines() if not line.startswith("#")]
+        self.assertTrue(entries)
+        for entry in entries:
+            self.assertEqual(len(entry), 4)
+            filename, _, url, _ = entry
+            self.assertNotRegex(filename, service_assets)
+            self.assertNotRegex(url, service_assets)
 
     def test_v50_rejects_stamping_the_v51_helm_inventory_with_the_old_version(self):
         self.metadata["version"] = 50

@@ -10,10 +10,6 @@
 {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` $certificate) -}}
 {{- fail "The Zot CA ConfigMap must contain a single public PEM certificate." -}}
 {{- end -}}
-{{- $sigstoreCA := .Values.sigstoreCABundle | default "" | trim -}}
-{{- if and (hasKey .Values "sigstoreCABundle") (not (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[[:space:]]*)+$` $sigstoreCA)) -}}
-{{- fail "The private Sigstore CA bundle must contain public PEM certificates." -}}
-{{- end -}}
 {{- if not .Values.kyvernoWorkloadIdentity -}}
 {{- $reader := lookup "v1" "Secret" "prt-zot" "zot-iori-reader" -}}
 {{- if not (and $reader (eq $reader.type "kubernetes.io/basic-auth") (not $reader.metadata.deletionTimestamp)) -}}
@@ -47,8 +43,5 @@ data:
   ca.crt: {{ printf "%s\n" $certificate | quote }}
   {{- if .Values.kyvernoWorkloadIdentity }}
   docker-config.json: {{ dict "credHelpers" (dict "zot.prt-zot.svc.cluster.local:5000" "iori-zot") | toJson | quote }}
-  {{- end }}
-  {{- if $sigstoreCA }}
-  sigstore-ca.crt: {{ printf "%s\n%s\n" $certificate $sigstoreCA | quote }}
   {{- end }}
 {{- end }}

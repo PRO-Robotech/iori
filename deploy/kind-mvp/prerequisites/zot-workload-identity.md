@@ -21,17 +21,6 @@ Issuer Kubernetes `https://kubernetes.default.svc.cluster.local` проверя�
 
 Для Kyverno установите профиль материалов `kyverno` с `--set kyvernoWorkloadIdentity=true`. Helm доставит открытый CA Zot и Docker-конфигурацию с точной записью `credHelpers`. При установке Kyverno добавьте `kyverno-zot-workload-identity.yaml` после `kyverno.yaml`. Передайте digest существующего образа `iori-admin` из того же проверенного пакета через `--set-string "admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE"`. Этот образ должен быть доступен узлам до запуска Kyverno. Init-контейнер копирует helper из `/iori` в `emptyDir`. Admission controller читает его и конфигурацию с read-only томов. Kubelet выдаёт и обновляет 10-минутный Pod-bound JWT с audience `/verifier` из таблицы, helper читает текущую проекцию при каждом запросе Docker. В values Iori задайте `imageAdmission.base.registryCredentialHelper: true` и `imageAdmission.base.registrySecrets: []`. Тогда `ImageValidatingPolicy` выбирает `providers: [default]`. При недоступной проверке подписи admission закрывается. [Доступ Kyverno к приватному OCI](https://kyverno.io/docs/policy-types/image-validating-policy/#credentials)
 
-При совместной установке с приватным Sigstore список `extraVolumeMounts` задаёт последний файл values. После `kyverno-zot-workload-identity.yaml` передайте следующие параметры вместо отдельного `kyverno-private-sigstore.yaml`. В профиль материалов передайте `sigstoreCABundle` с CA приватных HTTPS endpoints.
-
-```bash
-helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --wait \
-  -f "$prereq/kyverno.yaml" -f "$prereq/kyverno-zot-workload-identity.yaml" \
-  --set-string "admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE" \
-  --set-string 'admissionController.container.extraEnvVars[2].name=SSL_CERT_FILE,admissionController.container.extraEnvVars[2].value=/etc/iori/kyverno/sigstore-ca.crt' \
-  --set-string 'admissionController.extraVolumeMounts[4].name=iori-zot-admission-ca,admissionController.extraVolumeMounts[4].mountPath=/etc/iori/kyverno/sigstore-ca.crt,admissionController.extraVolumeMounts[4].subPath=sigstore-ca.crt' \
-  --set 'admissionController.extraVolumeMounts[4].readOnly=true,crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false'
-```
-
 В узловой конфигурации credential provider задайте audience `/runtime` из таблицы. Если в workload используется carrier, передайте в `iori kubelet-credential-provider --carrier-image` точную закреплённую ссылку на `zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@sha256:…`. На этапе подготовки площадки у этого репозитория должны быть доступны carrier и подпись, подтверждаемая действующей политикой Kyverno. ACL профиля даёт приложениям право читать carrier.
 
 Для другой площадки скопируйте overlay и согласованно замените Service IP, TLS-адрес токенов, OCI `service`, три audience в списках и проверках CEL, issuer и его доверенный CA. Сохраните префикс управляемых OCI-репозиториев, точный репозиторий carrier и соответствие namespace/ServiceAccount правилам профиля. Выдача `writeSpec` и `useImageRepository` идёт через штатные Iori и Kaname. [Правила OCI в Iori](../../iori/README.md#приватные-адаптеры-установки)

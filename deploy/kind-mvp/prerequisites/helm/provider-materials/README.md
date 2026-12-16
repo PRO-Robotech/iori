@@ -42,53 +42,6 @@ Helm читает штатные `prt-zot/zot-ca` и `prt-zot/zot-iori-reader`, 
 
 В режиме `kyvernoWorkloadIdentity=true` профиль `kyverno` читает только открытый `prt-zot/zot-ca`. В тот же ConfigMap он кладёт Docker-конфигурацию для точного адреса Zot. Admission controller получает текущий токен из штатной проекции kubelet. [Установка профиля с удостоверением ServiceAccount](../../zot-workload-identity.md)
 
-## Приватный Rekor и TUF
-
-Профиль Kind использует один экземпляр официального чарта Rekor Tiles 1.3.3 с POSIX v2.4.2. Служба доступна по `https://rekor-tiles.prt-rekor.svc.cluster.local` через ClusterIP. Укажите этот DNS SAN в сертификате сервера и тот же DNS без схемы и порта в origin при подготовке корня доверия Sigstore. Плитки и checkpoint хранятся в PVC `rekor-tiles-storage` класса `standard`. При замене Pod тот же релиз использует прежний журнал и ключ. При плановой смене чарта сначала остановите прежний экземпляр Rekor и сохраните релиз материалов с PVC и ключом.
-
-Площадка предоставляет готовое приватное HTTPS-зеркало TUF и проверенный bootstrap root. Зеркало раздаёт подписанные метаданные ролей root, timestamp, snapshot и targets, а также `trusted_root.json`. Корень Sigstore содержит ключи Rekor и CT и сертификат Fulcio, которые текущий Kyverno загружает при инициализации даже для подписи ключом издателя. Для этого профиля подписи издатель использует свой ключ и приватный Rekor v2. В конфигурации Cosign 3.1.6 задайте единственный Rekor URL, `api-version=2` и `--rekor-config=ANY`. Передайте конфигурацию и корень доверия явными флагами `--signing-config` и `--trusted-root` при подписи digest в Zot. [Материалы Cosign](https://github.com/sigstore/cosign/blob/v3.1.6/cmd/cosign/cli/trustedroot/trustedroot.go#L184-L199) · [Проверка TUF и журнала в Kyverno](https://github.com/kyverno/kyverno/blob/f666af06e9bd310c7e730f1523c0430e90371a89/pkg/image/verifiers/ivpol/cosign/opts.go#L359-L405)
-
-Задайте в защищённом файле `REKOR_PUBLISHER_VALUES` только параметры доступа издателя. Используйте namespace площадки с контролируемым созданием Pod и точные метки Pod издателя.
-
-```yaml
-provider-materials:
-  rekor:
-    publisher:
-      namespace: prt-build
-      podLabels:
-        app.kubernetes.io/name: image-publisher
-```
-
-Подготовьте PEM сертификата и ключа TLS и отдельный ECDSA P‑256 PEM-ключ журнала. Передайте их из файлов с закрытым доступом. `SIGSTORE_TRANSPORT_CA_BUNDLE` содержит открытые CA для TLS Rekor и TUF. Helm добавит их к CA Zot в `iori-zot-admission-ca`, а конфигурация Kyverno подключит общий файл через `SSL_CERT_FILE`. Значения площадки и рендер Secrets обрабатывайте в защищённом контуре.
-
-Релиз `rekor-tiles` содержит штатный чарт и материалы площадки. Helm создаёт PVC и Deployment в одном релизе, после чего планировщик выбирает узел для `WaitForFirstConsumer`. При удалении релиза Helm сохраняет PVC с журналом. Перед установкой Kyverno уже должны быть готовы его RBAC и Zot.
-
-```bash
-"$prereq/install.sh" fetch "$cache" --private-sigstore
-
-rekor_chart=$("$prereq/install.sh" prepare-rekor "$cache" --private-sigstore)
-helm install rekor-tiles "$rekor_chart" -n prt-rekor --create-namespace --wait \
-  -f "$prereq/rekor-posix.yaml" -f "$REKOR_PUBLISHER_VALUES" \
-  --set-file "provider-materials.rekor.tlsCertificate=$REKOR_TLS_CERT" \
-  --set-file "provider-materials.rekor.tlsPrivateKey=$REKOR_TLS_KEY" \
-  --set-file "provider-materials.rekor.signingPrivateKey=$REKOR_CHECKPOINT_KEY"
-
-helm install iori-kyverno-zot-materials "$prereq/helm/provider-materials" -n prt-kyverno --wait \
-  --set profile=kyverno --set-file "sigstoreCABundle=$SIGSTORE_TRANSPORT_CA_BUNDLE"
-helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --wait \
-  -f "$prereq/kyverno.yaml" -f "$prereq/kyverno-private-sigstore.yaml" \
-  --set crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false
-```
-
-Отдельная политика площадки, которая проверяет журнал, получает `ctlog.url`, `tuf.mirror`, закреплённый `tuf.root` и открытый ключ издателя. Используйте тот же `trusted_root.json` у издателя, в ветке TUF и в такой политике. Базовый чарт Iori проверяет подпись по закреплённому ключу. [Базовый профиль Iori](../../../../kyverno-admission/README.md#базовый-профиль-для-namespace-аккаунтов)
-
-Для приёмки профиля включите CNI с поддержкой NetworkPolicy и закройте публичный egress у издателя и Kyverno. Проверьте доступ к приватным Zot, TUF и Rekor и отказ запроса к журналу из постороннего namespace. Подпишите тестовый образ в Zot. Проверьте, что допуск принимает его digest и отклоняет образ без подписи либо из другой доверенной ветки. Сетевой профиль Rekor разрешает вход издателю и Kyverno и закрывает исходящий трафик журнала.
-
-```bash
-python3 -B "$prereq/helm/provider-materials/tests/verify-kyverno.py" \
-  "$cache/kyverno-3.10.0.tgz" --rekor-chart "$cache/rekor-tiles-1.3.3.tgz"
-```
-
 ## Envoy Gateway 1.10.1
 
 Для одноузлового Kind после установки зависимостей Gateway API и Envoy Gateway CRD выполните команды из каталога `deploy/kind-mvp/prerequisites`. `UPSTREAM_CHARTS` указывает на каталог с проверенным официальным архивом из [artifacts.tsv](../../artifacts.tsv).
