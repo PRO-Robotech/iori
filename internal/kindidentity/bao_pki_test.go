@@ -48,6 +48,19 @@ func TestPrepareKindPKI(t *testing.T) {
 	}
 }
 
+func TestKyvernoIssuerUsage(t *testing.T) {
+	for _, usage := range []string{"issuing-certificates", "issuing-certificates,read-only", "read-only,issuing-certificates"} {
+		if !issuingOnly(usage) {
+			t.Fatalf("rejected issuing usage %q", usage)
+		}
+	}
+	for _, usage := range []string{"", "read-only", "crl-signing,issuing-certificates,read-only", "issuing-certificates,ocsp-signing", "issuing-certificates,other"} {
+		if issuingOnly(usage) {
+			t.Fatalf("accepted unexpected usage %q", usage)
+		}
+	}
+}
+
 func TestPrepareKindPKIStopsOnInvalidCA(t *testing.T) {
 	tests := []struct {
 		name string
@@ -370,7 +383,7 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 						"manual_chain": []string{anchorID}, "usage": []string{"issuing-certificates"},
 					}, nil))
 					steps = append(steps, kindPKITestStep{method: http.MethodGet, path: path + "/issuer/" + anchorID, reply: map[string]any{
-						"usage":       "read-only,issuing-certificates",
+						"usage":       "issuing-certificates,read-only",
 						"certificate": anchorPEM, "ca_chain": []string{anchorPEM}, "issuer_id": anchorID, "key_id": keyID,
 					}})
 					signerID = anchorID

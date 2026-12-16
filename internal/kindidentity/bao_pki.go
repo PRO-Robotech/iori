@@ -396,7 +396,7 @@ func (b baoClient) kyvernoLeafIssuer(ctx context.Context, token, mount string, i
 		return "", err
 	}
 	defer clear(stored.Data.PrivateKey)
-	if stored.Data.Usage != "read-only,issuing-certificates" && stored.Data.Usage != "issuing-certificates" {
+	if !issuingOnly(stored.Data.Usage) {
 		return "", errors.New("unexpected OpenBao Kyverno issuer usage")
 	}
 	if len(stored.Data.PrivateKey) != 0 || stored.Data.IssuerID != id || stored.Data.KeyID != issuer.KeyID ||
@@ -404,6 +404,16 @@ func (b baoClient) kyvernoLeafIssuer(ctx context.Context, token, mount string, i
 		return "", fmt.Errorf("unexpected OpenBao Kyverno issuer or chain length (%d certificates)", len(stored.Data.Chain))
 	}
 	return id, nil
+}
+
+func issuingOnly(usage string) bool {
+	// OpenBao also reports read-only, which carries no additional permission.
+	switch usage {
+	case "issuing-certificates", "issuing-certificates,read-only", "read-only,issuing-certificates":
+		return true
+	default:
+		return false
+	}
 }
 
 // PostgreSQL uses OpenSSL without partial-chain verification. Publish the
