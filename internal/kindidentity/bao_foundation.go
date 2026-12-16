@@ -126,6 +126,31 @@ func FoundationAuditor() FoundationRole {
 	return FoundationRole{Name: name, Namespace: "prt-openbao", ServiceAccount: name}
 }
 
+func foundationOAuthInitializer() FoundationRole {
+	const name = "iori-oauth-initializer"
+	return FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: name}
+}
+
+// A client is registered once by a separate workload. The API can read the
+// result, but cannot reserve an enrollment, inspect metadata or write it.
+func foundationOAuthRules(initialize bool) []foundationACLRule {
+	var rules []foundationACLRule
+	for _, purpose := range []string{"primary", "registration", "vault"} {
+		base := "prt-iori/cli-oauth/" + purpose + "/v1/"
+		if !initialize {
+			rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + base + "credentials"})
+			continue
+		}
+		for _, suffix := range []string{"claim", "credentials"} {
+			rules = append(rules,
+				foundationACLRule{path: platformsecrets.Mount + "/data/" + base + suffix, allowCreate: true},
+				foundationACLRule{path: platformsecrets.Mount + "/metadata/" + base + suffix},
+			)
+		}
+	}
+	return rules
+}
+
 // FoundationIssuerRoleNames returns the technical roles installed by the Issuer configuration.
 func FoundationIssuerRoleNames() []string {
 	names := make([]string, 0, len(kindPKIRoles))
@@ -186,6 +211,9 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 		if err != nil {
 			return nil, err
 		}
+		if consumer.Reader.Name == "iori-reader" {
+			readerRules = append(readerRules, foundationOAuthRules(false)...)
+		}
 		writes = append(writes, foundationRoleWrites(consumer.Reader, readerRules)...)
 		writes = append(writes, foundationRoleWrites(consumer.Initializer, initializerRules)...)
 		auditRules = append(auditRules,
@@ -201,6 +229,9 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	}
 	writes = append(writes, foundationRoleWrites(proxy.Role, proxyRules)...)
 	auditRules = append(auditRules, foundationACLRule{path: proxy.Role.Path()})
+	oauth := foundationOAuthInitializer()
+	writes = append(writes, foundationRoleWrites(oauth, foundationOAuthRules(true))...)
+	auditRules = append(auditRules, foundationACLRule{path: oauth.Path()})
 	for _, name := range FoundationIssuerRoleNames() {
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + name})
 	}

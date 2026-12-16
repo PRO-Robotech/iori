@@ -32,7 +32,7 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
-V52_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.10.tgz"
+V52_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.11.tgz"
 V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
 V50_HELM_ADDITIONS = (
@@ -1603,7 +1603,7 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v52_pins_the_kaname_chart_and_every_stock_chart(self):
         self.assertNotIn(V45_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertEqual(self.metadata["siteAssets"][V52_KANAME_INSTALLATION]["sha256"],
-                         "2e8a8b975a9bf4060ffe6ca33b0ed351a1c326e447c68ddcd90bb96d3c0cde79")
+                         "a1b9edf07530fb4f41133253bc5c04d0e8e1533a2350199740b0b2a820d2282a")
         self.assertNotIn(HELM_INVENTORY["V51_MAILBOX_FORWARD"], self.metadata["siteAssets"])
         base = "deploy/kind-mvp/prerequisites"
         pins = (self.bundle / base / "artifacts.tsv").read_text().splitlines()

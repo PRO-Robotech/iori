@@ -52,6 +52,190 @@ prt-envoy:
   peerTrust: []
 prt-iori:
   certificates:
+    api:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-api.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-api]
+    api-private:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-api-private.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-api-private]
+    api-projection:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-api-projection.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-api-projection]
+    wal-owner:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-wal-owner.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-wal-owner]
+    registry-owner:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-registry-owner.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-registry-owner]
+    workload-fence:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-workload-fence-readback.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-workload-fence-readback]
+    workload-guard:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-vault-workload-route.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-vault-workload-route]
+    workload-delivery:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-workload-delivery-owner.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-workload-delivery-owner]
+    projection-proof:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-vault-projection-proof.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-vault-projection-proof]
+    vault-route:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [iori-vault-route.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-vault-route]
+    api-maintenance:
+      authority: backend-servers
+      usage: server auth
+      dnsNames: [internal-gw.prt-envoy.svc.cluster.local]
+      uris: [spiffe://iori-kind.local/owners/iori-api-maintenance]
+    native-admission:
+      authority: native-admission-server
+      usage: server auth
+      dnsNames: [iori-controller-native-create.prt-iori.svc, iori-controller-native-create.prt-iori.svc.cluster.local]
+    workload-observer:
+      authority: workload-status
+      usage: server auth
+      dnsNames: [iori-workload-observer.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori/workload-observer/server]
+    workload-readback:
+      authority: workload-status
+      usage: server auth
+      dnsNames: [iori-workload-readback.prt-iori.svc.cluster.local]
+      uris: [spiffe://iori/workload-readback/server]
+    api-to-fence:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-fence-reader]
+    api-to-proof:
+      authority: proof-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/api/vault-projection-proof]
+    api-to-registry:
+      authority: registry-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/api/registry]
+    api-to-route:
+      authority: route-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/api/vault-route]
+    api-to-wal:
+      authority: wal-client
+      usage: client auth
+      persistent: true
+      uris: [spiffe://iori-kind.local/api/wal]
+    controller:
+      authority: controller-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller]
+    controller-plan-policy:
+      authority: proof-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-policy]
+    controller-wal:
+      authority: wal-client
+      usage: client auth
+      persistent: true
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal]
+    fence-to-wal:
+      authority: wal-client
+      usage: client auth
+      persistent: true
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback]
+    delivery-to-guard:
+      authority: route-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner]
+    guard-to-fence:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-fence-reader]
+    guard-to-policy:
+      authority: proof-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-plan-policy]
+    guard-to-target:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-target-reader]
+    guard-to-wal:
+      authority: wal-client
+      usage: client auth
+      persistent: true
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-workload-route]
+    proof-to-candidate:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/vault-projection-proof/authority]
+    proof-to-fence:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-fence-reader]
+    proof-to-runtime:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-runtime-reader]
+    proof-to-wal:
+      authority: wal-client
+      usage: client auth
+      persistent: true
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-proof]
+    reconcile-to-candidate:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/vault-projection-reconcile/authority]
+    reconcile-to-fence:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-fence-reader]
+    reconcile-to-runtime:
+      authority: candidate-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-runtime-reader]
+    reconcile-to-wal:
+      authority: wal-client
+      usage: client auth
+      persistent: true
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile]
+    route-to-proof:
+      authority: proof-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/vault-route/vault-projection-proof]
+    route-to-wal:
+      authority: wal-client
+      usage: client auth
+      persistent: true
+      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route]
+    controller-workload-observer-client:
+      authority: workload-observer-client
+      usage: client auth
+      uris: [spiffe://iori/assignment-controller/workload-observer]
+    controller-workload-readback-client:
+      authority: workload-readback-client
+      usage: client auth
+      uris: [spiffe://iori/assignment-controller/workload-readback]
+    api-workload-readback-client:
+      authority: workload-readback-client
+      usage: client auth
+      uris: [spiffe://iori/api/workload-readback]
     iori-postgres-server:
       authority: iori-postgres
       usage: server auth

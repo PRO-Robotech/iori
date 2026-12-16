@@ -44,7 +44,7 @@ class PostgreSQLTLS(unittest.TestCase):
         # Render the current installation sources against the packaged patched Kaname dependency.
         cls.chart = work / "kaname-installation"
         packaged = (f"{cls.chart.name}/charts/kaname/", f"{cls.chart.name}/files/")
-        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.10.tgz")
+        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.11.tgz")
         with tarfile.open(package) as archive:
             archive.extractall(work, members=(entry for entry in archive if entry.name.startswith(packaged)), filter="data")
         for name in ("Chart.yaml", "values.yaml"):

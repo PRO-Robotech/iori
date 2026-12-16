@@ -3,6 +3,7 @@
   {{- fail "the Iori API migration sidecar requires Kubernetes 1.33 or newer" }}
 {{- end }}
 {{- $api := .Values.api }}
+{{- $certificatePostgres := include "iori.apiPostgresCertificateAuthentication" . }}
 {{- $singleReleaseKind := include "iori.singleReleaseKindDatabase" . }}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson }}
 {{- $identity := dict "root" . "cliLogin" $cliLogin }}
@@ -64,14 +65,19 @@
 {{- if not (regexMatch `^[1-9]$` (toString $api.replicas)) }}
   {{- fail "api.replicas must be between 1 and 9" }}
 {{- end }}
-{{- if or (not $api.materialSecret) (not $api.migrationSecret) (eq $api.materialSecret $api.migrationSecret) }}
-  {{- fail "api.materialSecret and api.migrationSecret must name different Secrets" }}
+{{- if and $certificatePostgres (not $api.materialSecret) (not (dig "baoCertificates" "enabled" false $api)) }}
+  {{- fail "api.materialSecret must name the API material Secret" }}
 {{- end }}
-{{- if ne (empty $api.database.connectionSecret) (empty $api.database.caSecret) }}
-  {{- fail "api.database.connectionSecret and api.database.caSecret are required together" }}
-{{- end }}
-{{- if and $api.database.connectionSecret (has $api.database.connectionSecret (list $api.materialSecret $api.migrationSecret)) }}
-  {{- fail "the runtime database connection must use its own Secret" }}
+{{- if not $certificatePostgres }}
+  {{- if or (not $api.materialSecret) (not $api.migrationSecret) (eq $api.materialSecret $api.migrationSecret) }}
+    {{- fail "api.materialSecret and api.migrationSecret must name different Secrets" }}
+  {{- end }}
+  {{- if ne (empty $api.database.connectionSecret) (empty $api.database.caSecret) }}
+    {{- fail "api.database.connectionSecret and api.database.caSecret are required together" }}
+  {{- end }}
+  {{- if and $api.database.connectionSecret (has $api.database.connectionSecret (list $api.materialSecret $api.migrationSecret)) }}
+    {{- fail "the runtime database connection must use its own Secret" }}
+  {{- end }}
 {{- end }}
 {{- range .Values.components }}
   {{- if and (has .kind (list "Deployment" "NetworkPolicy" "Service")) (has .metadata.name (list "iori-api" "iori-api-private" "iori-api-projection" "iori-api-maintenance")) }}
@@ -114,6 +120,10 @@
   {{- if $sources }}
     {{- $ingress = append $ingress (dict "ports" (list (dict "port" .port "protocol" "TCP")) "from" $sources) }}
   {{- end }}
+{{- end }}
+{{- if $certificatePostgres }}
+{{ include "iori.apiPostgresConnections" . }}
+---
 {{- end }}
 {{- if $cliLogin }}
 {{- include "iori.apiCLILoginResources" (dict "root" . "profiles" $cliLogin "init" $oauthInit "serviceAccount" $serviceAccount) }}
@@ -335,7 +345,9 @@ spec:
                   items:
                     - {key: client-id, path: kaname-portal-client-id}
               {{- end }}
-              {{- if $api.database.connectionSecret }}
+              {{- if $certificatePostgres }}
+              {{- include "iori.apiPostgresSources" (dict "dsn" "runtime.dsn" "ca" "pg-ca.crt" "certificate" "tls-iori-postgres-api") | nindent 14 }}
+              {{- else if $api.database.connectionSecret }}
               - secret:
                   name: {{ $api.database.connectionSecret | quote }}
                   items:
@@ -358,7 +370,12 @@ spec:
               {{- end }}
         {{- end }}
         - name: migration-material
-          {{- if $api.migrationCASecret }}
+          {{- if $certificatePostgres }}
+          projected:
+            defaultMode: 288
+            sources:
+              {{- include "iori.apiPostgresSources" (dict "dsn" "dsn" "ca" "ca.crt" "certificate" "tls-iori-postgres-migrate") | nindent 14 }}
+          {{- else if $api.migrationCASecret }}
           projected:
             defaultMode: 288
             sources:

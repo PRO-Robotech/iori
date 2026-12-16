@@ -113,6 +113,10 @@ volumeMounts:
           audience: {{ printf "iori://kind/%s" .role | quote }}
           expirationSeconds: 600
           path: token
+      # The initializer publishes phase only after every KV entry is verified.
+      - configMap:
+          name: bao-agent-keys-state
+          items: [{key: phase, path: phase}]
 - name: openbao-keys
   emptyDir: {medium: Memory, sizeLimit: 1Mi}
 {{- end -}}

@@ -1690,7 +1690,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(volumes["openbao-keys"]["emptyDir"]["medium"], "Memory")
         self.assertEqual(volumes["openbao-identity"]["projected"]["sources"], [{"serviceAccountToken": {
             "audience": "iori://kind/iori-proxy-reader", "expirationSeconds": 600, "path": "token",
-        }}])
+        }}, {"configMap": {"name": "bao-agent-keys-state", "items": [{"key": "phase", "path": "phase"}]}}])
         config = docs["ConfigMap", volumes["openbao-agent"]["configMap"]["name"]]
         self.assertTrue(config["immutable"])
         self.assertEqual(set(config["data"]), {"agent.hcl", "ca.crt"})

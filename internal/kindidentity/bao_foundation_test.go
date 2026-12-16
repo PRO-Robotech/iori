@@ -24,8 +24,8 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 20 {
-		t.Fatalf("got %d foundation requests, want 20", len(plan))
+	if len(plan) != 22 {
+		t.Fatalf("got %d foundation requests, want 22", len(plan))
 	}
 
 	checkFoundationRequest(t, plan[0], "sys/auth/k8s-kind", `{"type":"kubernetes"}`)
@@ -56,6 +56,11 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 			initializer["platform-secrets/data/"+path] = `"create", "read"`
 			initializer["platform-secrets/metadata/"+path] = `"read"`
 		}
+		if service.name == "iori" {
+			for _, purpose := range []string{"primary", "registration", "vault"} {
+				reader["platform-secrets/data/prt-iori/cli-oauth/"+purpose+"/v1/credentials"] = `"read"`
+			}
+		}
 
 		t.Run(service.name, func(t *testing.T) {
 			start := 4 + i*4
@@ -68,7 +73,17 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	checkFoundationRole(t, plan[16:18], "iori-proxy-reader", "prt-iori", "iori-proxy", map[string]string{
 		"platform-secrets/data/prt-iori/vault-route-body/v1": `"read"`,
 	})
-	checkFoundationRole(t, plan[18:20], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
+	oauth := make(map[string]string)
+	for _, purpose := range []string{"primary", "registration", "vault"} {
+		for _, record := range []string{"claim", "credentials"} {
+			path := "prt-iori/cli-oauth/" + purpose + "/v1/" + record
+			oauth["platform-secrets/data/"+path] = `"create", "read"`
+			oauth["platform-secrets/metadata/"+path] = `"read"`
+		}
+	}
+	checkFoundationRole(t, plan[18:20], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
+	checkFoundationRole(t, plan[20:22], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
+		"auth/k8s-kind/role/iori-oauth-initializer":                       `"read"`,
 		"platform-secrets/config":                                         `"read"`,
 		"auth/k8s-kind/role/iori-reader":                                  `"read"`,
 		"auth/k8s-kind/role/iori-initializer":                             `"read"`,
@@ -122,6 +137,47 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-envoy":                                    `"read"`,
 		"auth/k8s-kind/role/bao-envoy-rate-limit":                         `"read"`,
 		"auth/k8s-kind/role/bao-public-gateway":                           `"read"`,
+		"auth/k8s-kind/role/bao-api":                                      `"read"`,
+		"auth/k8s-kind/role/bao-api-private":                              `"read"`,
+		"auth/k8s-kind/role/bao-api-projection":                           `"read"`,
+		"auth/k8s-kind/role/bao-wal-owner":                                `"read"`,
+		"auth/k8s-kind/role/bao-registry-owner":                           `"read"`,
+		"auth/k8s-kind/role/bao-workload-fence":                           `"read"`,
+		"auth/k8s-kind/role/bao-workload-guard":                           `"read"`,
+		"auth/k8s-kind/role/bao-workload-delivery":                        `"read"`,
+		"auth/k8s-kind/role/bao-projection-proof":                         `"read"`,
+		"auth/k8s-kind/role/bao-vault-route":                              `"read"`,
+		"auth/k8s-kind/role/bao-api-maintenance":                          `"read"`,
+		"auth/k8s-kind/role/bao-native-admission":                         `"read"`,
+		"auth/k8s-kind/role/bao-workload-observer":                        `"read"`,
+		"auth/k8s-kind/role/bao-workload-readback":                        `"read"`,
+		"auth/k8s-kind/role/bao-api-to-fence":                             `"read"`,
+		"auth/k8s-kind/role/bao-api-to-proof":                             `"read"`,
+		"auth/k8s-kind/role/bao-api-to-registry":                          `"read"`,
+		"auth/k8s-kind/role/bao-api-to-route":                             `"read"`,
+		"auth/k8s-kind/role/bao-api-to-wal":                               `"read"`,
+		"auth/k8s-kind/role/bao-controller":                               `"read"`,
+		"auth/k8s-kind/role/bao-controller-plan-policy":                   `"read"`,
+		"auth/k8s-kind/role/bao-controller-wal":                           `"read"`,
+		"auth/k8s-kind/role/bao-fence-to-wal":                             `"read"`,
+		"auth/k8s-kind/role/bao-delivery-to-guard":                        `"read"`,
+		"auth/k8s-kind/role/bao-guard-to-fence":                           `"read"`,
+		"auth/k8s-kind/role/bao-guard-to-policy":                          `"read"`,
+		"auth/k8s-kind/role/bao-guard-to-target":                          `"read"`,
+		"auth/k8s-kind/role/bao-guard-to-wal":                             `"read"`,
+		"auth/k8s-kind/role/bao-proof-to-candidate":                       `"read"`,
+		"auth/k8s-kind/role/bao-proof-to-fence":                           `"read"`,
+		"auth/k8s-kind/role/bao-proof-to-runtime":                         `"read"`,
+		"auth/k8s-kind/role/bao-proof-to-wal":                             `"read"`,
+		"auth/k8s-kind/role/bao-reconcile-to-candidate":                   `"read"`,
+		"auth/k8s-kind/role/bao-reconcile-to-fence":                       `"read"`,
+		"auth/k8s-kind/role/bao-reconcile-to-runtime":                     `"read"`,
+		"auth/k8s-kind/role/bao-reconcile-to-wal":                         `"read"`,
+		"auth/k8s-kind/role/bao-route-to-proof":                           `"read"`,
+		"auth/k8s-kind/role/bao-route-to-wal":                             `"read"`,
+		"auth/k8s-kind/role/bao-controller-workload-observer-client":      `"read"`,
+		"auth/k8s-kind/role/bao-controller-workload-readback-client":      `"read"`,
+		"auth/k8s-kind/role/bao-api-workload-readback-client":             `"read"`,
 	})
 }
 

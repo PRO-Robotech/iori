@@ -240,6 +240,114 @@ func TestPlatformKeyAgentStartupRetriesVerificationOnly(t *testing.T) {
 	})
 }
 
+func TestPlatformKeyWaitUsesCurrentReplicaBeforeReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newPlatformKeyFixture(t, FoundationConsumers()[0])
+		deployment := f.deployment
+		f.onDeploymentRead = func() {
+			switch f.deploymentGets {
+			case 1:
+				f.deployment = platformKeyDeployment{}
+			case 2:
+				f.deployment = deployment
+				f.deployment.Status.Replicas = 0
+			case 3:
+				f.deployment = deployment
+				f.deployment.Metadata.Generation++
+			case 4:
+				f.deployment = deployment
+				f.deployment.Status.UpdatedReplicas = 0
+			case 5:
+				f.deployment = deployment
+			default:
+				t.Fatal("did not accept a current replica")
+			}
+		}
+		api := f.api()
+		if err := api.waitForPlatformKeyConsumer(t.Context(), f.consumer.Reader); err != nil {
+			t.Fatal(err)
+		}
+		if f.deploymentGets != 5 || f.gets != 0 || f.patches != 0 {
+			t.Fatal("waiter did not restrict itself to the consumer Deployment")
+		}
+	})
+}
+
+func TestPlatformKeyWaitTimesOutWithoutReplica(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newPlatformKeyFixture(t, FoundationConsumers()[2])
+		f.deployment.Status.Replicas = 0
+		api := f.api()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*platformKeyPollPeriod)
+		defer cancel()
+		if err := api.waitForPlatformKeyConsumer(ctx, f.consumer.Reader); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("unexpected wait result: %v", err)
+		}
+		if f.deploymentGets < 2 || f.gets != 0 || f.patches != 0 {
+			t.Fatal("waiter did not poll only the Envoy Deployment")
+		}
+	})
+}
+
+func TestPlatformKeyInitializationRejectsUnqualifiedConsumer(t *testing.T) {
+	for name, mutate := range map[string]func(*platformKeyDeployment){
+		"wrong API version":     func(d *platformKeyDeployment) { d.APIVersion = "apps/v1beta1" },
+		"wrong kind":            func(d *platformKeyDeployment) { d.Kind = "StatefulSet" },
+		"wrong name":            func(d *platformKeyDeployment) { d.Metadata.Name = "other" },
+		"wrong namespace":       func(d *platformKeyDeployment) { d.Metadata.Namespace = "other" },
+		"missing UID":           func(d *platformKeyDeployment) { d.Metadata.UID = "" },
+		"missing version":       func(d *platformKeyDeployment) { d.Metadata.ResourceVersion = "" },
+		"missing generation":    func(d *platformKeyDeployment) { d.Metadata.Generation = 0 },
+		"deleting":              func(d *platformKeyDeployment) { now := time.Now(); d.Metadata.DeletionTimestamp = &now },
+		"foreign release":       func(d *platformKeyDeployment) { d.Metadata.Annotations["meta.helm.sh/release-name"] = "other" },
+		"foreign manager":       func(d *platformKeyDeployment) { d.Metadata.Labels["app.kubernetes.io/managed-by"] = "other" },
+		"foreign namespace":     func(d *platformKeyDeployment) { d.Metadata.Annotations["meta.helm.sh/release-namespace"] = "other" },
+		"wrong service account": func(d *platformKeyDeployment) { d.Spec.Template.Spec.ServiceAccount = "other" },
+		"wrong agent image":     func(d *platformKeyDeployment) { d.Spec.Template.Spec.InitContainers[0].Image = "other" },
+		"wrong agent mode":      func(d *platformKeyDeployment) { d.Spec.Template.Spec.InitContainers[0].Args = []string{"version"} },
+		"missing agent":         func(d *platformKeyDeployment) { d.Spec.Template.Spec.InitContainers = nil },
+		"no reported replicas":  func(d *platformKeyDeployment) { d.Status.Replicas = 0 },
+		"only old replicas":     func(d *platformKeyDeployment) { d.Status.UpdatedReplicas = 0 },
+		"stale status":          func(d *platformKeyDeployment) { d.Status.ObservedGeneration-- },
+		"scaled to zero":        func(d *platformKeyDeployment) { d.Spec.Replicas = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPlatformKeyFixture(t, FoundationConsumers()[0])
+			mutate(&f.deployment)
+			if err := f.run(t.Context(), func(context.Context, platformsecrets.Key, platformsecrets.Mode) error {
+				t.Fatal("Agent called without a qualifying consumer")
+				return nil
+			}); err == nil || f.patches != 0 {
+				t.Fatalf("unqualified consumer accepted: %v", err)
+			}
+		})
+	}
+	t.Run("wrong Envoy container", func(t *testing.T) {
+		f := newPlatformKeyFixture(t, FoundationConsumers()[2])
+		f.deployment.Spec.Template.Spec.Containers[0].Name = "other"
+		if err := f.run(t.Context(), func(context.Context, platformsecrets.Key, platformsecrets.Mode) error {
+			t.Fatal("Agent called without stock Envoy")
+			return nil
+		}); err == nil || f.patches != 0 {
+			t.Fatalf("unqualified Envoy accepted: %v", err)
+		}
+	})
+}
+
+func TestPlatformKeyInitializationRechecksConsumerAfterAgentStarts(t *testing.T) {
+	f := newPlatformKeyFixture(t, FoundationConsumers()[1])
+	err := f.run(t.Context(), func(_ context.Context, _ platformsecrets.Key, mode platformsecrets.Mode) error {
+		if mode != platformsecrets.ModeVerify {
+			t.Fatal("bootstrap permitted after the observed Deployment was replaced")
+		}
+		f.deployment.Metadata.UID = "replacement"
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "replaced during bootstrap") || f.patches != 0 {
+		t.Fatalf("replacement accepted: %v", err)
+	}
+}
+
 func TestInitializePlatformKeysRejectsUnpinnedInputs(t *testing.T) {
 	t.Setenv("KUBERNETES_SERVICE_HOST", "kubernetes.example.test")
 	if err := InitializePlatformKeys(t.Context(), "default"); err == nil || !strings.Contains(err.Error(), "namespace") {
@@ -247,6 +355,9 @@ func TestInitializePlatformKeysRejectsUnpinnedInputs(t *testing.T) {
 	}
 	if err := InitializePlatformKeys(t.Context(), FoundationConsumers()[0].Initializer.Namespace); err == nil || !strings.Contains(err.Error(), "Service IP") {
 		t.Fatal("unexpected result for a DNS hostname")
+	}
+	if err := WaitForPlatformKeyConsumer(t.Context(), FoundationConsumers()[0].Initializer.Namespace); err == nil || !strings.Contains(err.Error(), "Service IP") {
+		t.Fatal("waiter accepted a DNS hostname")
 	}
 }
 
@@ -256,18 +367,22 @@ type platformKeyCall struct {
 }
 
 type platformKeyFixture struct {
-	t        *testing.T
-	consumer FoundationConsumer
-	state    publishedConfigMap
-	gets     int
-	patches  int
-	onPatch  func() (int, error)
+	t                *testing.T
+	consumer         FoundationConsumer
+	state            publishedConfigMap
+	deployment       platformKeyDeployment
+	deploymentGets   int
+	gets             int
+	patches          int
+	onDeploymentRead func()
+	onPatch          func() (int, error)
 }
 
 func newPlatformKeyFixture(t *testing.T, consumer FoundationConsumer) *platformKeyFixture {
 	namespace := consumer.Initializer.Namespace
 	f := &platformKeyFixture{
 		t: t, consumer: consumer,
+		deployment: newPlatformKeyDeployment(consumer.Reader),
 		state: publishedConfigMap{
 			Kind: "ConfigMap", APIVersion: "v1",
 			Metadata: configMetadata{
@@ -286,6 +401,38 @@ func newPlatformKeyFixture(t *testing.T, consumer FoundationConsumer) *platformK
 	return f
 }
 
+func newPlatformKeyDeployment(reader FoundationRole) platformKeyDeployment {
+	d := platformKeyDeployment{Kind: "Deployment", APIVersion: "apps/v1"}
+	d.Metadata.configMetadata = configMetadata{
+		Name: reader.ServiceAccount, Namespace: reader.Namespace, UID: "deployment-uid", ResourceVersion: "5",
+		Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+		Annotations: map[string]string{
+			"meta.helm.sh/release-name": strings.TrimPrefix(reader.Namespace, "prt-"), "meta.helm.sh/release-namespace": reader.Namespace,
+		},
+	}
+	d.Metadata.Generation = 2
+	d.Spec.Replicas = 1
+	d.Status.Replicas = 1
+	d.Status.UpdatedReplicas = 1
+	d.Status.ObservedGeneration = 2
+	d.Spec.Template.Spec.ServiceAccount = reader.ServiceAccount
+	switch reader.Namespace {
+	case "prt-envoy":
+		d.Spec.Template.Spec.Containers = []platformKeyContainer{{
+			Name: "envoy-gateway", Image: platformEnvoyImage, Args: []string{"server", "--config-path=/config/envoy-gateway.yaml"},
+		}}
+	case "prt-kaname":
+		d.Spec.Template.Spec.InitContainers = []platformKeyContainer{{
+			Name: "openbao-agent", Image: platformReaderAgentImage, Command: []string{"/usr/bin/bao"}, Args: []string{"agent", "-config=/etc/iori/bao-agent/agent.hcl"},
+		}}
+	case "prt-iori":
+		d.Spec.Template.Spec.InitContainers = []platformKeyContainer{{
+			Name: "openbao-agent", Image: platformReaderAgentImage, Command: []string{"/usr/bin/bao"}, Args: []string{"agent", "-config=/etc/iori-openbao-agent/agent.hcl"},
+		}}
+	}
+	return d
+}
+
 func (f *platformKeyFixture) markReady() {
 	f.state.Immutable = true
 	f.state.Data = map[string]string{"phase": "ready", "format": "1"}
@@ -293,18 +440,40 @@ func (f *platformKeyFixture) markReady() {
 }
 
 func (f *platformKeyFixture) run(ctx context.Context, ensure ensurePlatformKey) error {
-	api := kubernetesAPI{
+	api := f.api()
+	return api.initializePlatformKeys(ctx, f.consumer, ensure)
+}
+
+func (f *platformKeyFixture) api() kubernetesAPI {
+	return kubernetesAPI{
 		origin: url.URL{Scheme: "https", Host: "kubernetes.test:443"},
 		client: &http.Client{Transport: f},
 		token:  "fixture",
 	}
-	return api.initializePlatformKeys(ctx, f.consumer.Initializer.Namespace, f.consumer.Keys, ensure)
 }
 
 func (f *platformKeyFixture) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer fixture" {
+		f.t.Fatal("unexpected Kubernetes request query or identity")
+	}
+	deploymentPath := "/apis/apps/v1/namespaces/" + f.consumer.Reader.Namespace + "/deployments/" + f.consumer.Reader.ServiceAccount
+	if r.URL.Path == deploymentPath {
+		if r.Method != http.MethodGet {
+			f.t.Fatal("unexpected operation on the platform key consumer Deployment")
+		}
+		f.deploymentGets++
+		if f.onDeploymentRead != nil {
+			f.onDeploymentRead()
+		}
+		status := http.StatusOK
+		if f.deployment.Kind == "" {
+			status = http.StatusNotFound
+		}
+		return f.response(r, status, f.deployment)
+	}
 	path := "/api/v1/namespaces/" + f.consumer.Initializer.Namespace + "/configmaps/bao-agent-keys-state"
-	if r.URL.Path != path || r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer fixture" {
-		f.t.Fatal("unexpected Kubernetes reservation request destination or identity")
+	if r.URL.Path != path {
+		f.t.Fatal("unexpected Kubernetes state request destination")
 	}
 	status := http.StatusOK
 	switch r.Method {
@@ -335,7 +504,11 @@ func (f *platformKeyFixture) RoundTrip(r *http.Request) (*http.Response, error) 
 	default:
 		f.t.Fatal("unexpected operation for the platform key reservation")
 	}
-	body, err := json.Marshal(f.state)
+	return f.response(r, status, f.state)
+}
+
+func (f *platformKeyFixture) response(r *http.Request, status int, object any) (*http.Response, error) {
+	body, err := json.Marshal(object)
 	if err != nil {
 		return nil, err
 	}

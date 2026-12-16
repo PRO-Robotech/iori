@@ -203,7 +203,7 @@ class KindBaoTest(unittest.TestCase):
                   for container in containers.values()}
         self.assertEqual(volumes["bao-agent-auth"]["projected"]["sources"], [{"serviceAccountToken": {
             "audience": "iori://kind/kaname-reader", "path": "token", "expirationSeconds": 600,
-        }}])
+        }}, {"configMap": {"name": "bao-agent-keys-state", "items": [{"key": "phase", "path": "phase"}]}}])
         self.assertEqual(volumes["bao-keys"]["emptyDir"]["medium"], "Memory")
         for mount, consumers in {
             "bao-agent-auth": ["openbao-agent"], "bao-agent-config": ["openbao-agent"],

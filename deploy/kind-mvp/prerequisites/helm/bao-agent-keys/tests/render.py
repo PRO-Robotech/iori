@@ -24,9 +24,9 @@ CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 PEM = "-----BEGIN CERTIFICATE-----\nY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n"
 IMAGE = "fixture.test/iori-adapter@sha256:" + "a" * 64
 PROFILES = {
-    "prt-iori": ("iori-initializer", "iori-api-initializer"),
-    "prt-kaname": ("kaname-initializer", "kaname-initializer"),
-    "prt-envoy": ("envoy-initializer", "envoy-gateway-initializer"),
+    "prt-iori": ("iori-initializer", "iori-api"),
+    "prt-kaname": ("kaname-initializer", "kaname"),
+    "prt-envoy": ("envoy-initializer", "envoy-gateway"),
 }
 
 
@@ -105,8 +105,9 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
     def test_install_profiles_and_runtime_isolation(self):
         registry = yaml.safe_load((CHART.parents[1] / "openbao.yaml").read_text())["server"]["image"]
         expected_agent = "{registry}/{repository}:{tag}".format(**registry)
-        for namespace, (role, account) in PROFILES.items():
+        for namespace, (role, deployment) in PROFILES.items():
             with self.subTest(namespace=namespace):
+                account = f"{deployment}-initializer"
                 docs = self.render(namespace)
                 self.assertEqual(set(docs), {("ConfigMap", STATE), ("ConfigMap", f"{NAME}-config"),
                                             ("ServiceAccount", account), ("Role", NAME),
@@ -117,8 +118,12 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertNotIn("immutable", state)
                 self.assertEqual(state["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
                 self.assertFalse(docs["ServiceAccount", account]["automountServiceAccountToken"])
-                self.assertEqual(docs["Role", NAME]["rules"], [{"apiGroups": [""], "resources": ["configmaps"],
-                                                               "resourceNames": [STATE], "verbs": ["get", "patch"]}])
+                self.assertEqual(docs["Role", NAME]["rules"], [
+                    {"apiGroups": [""], "resources": ["configmaps"],
+                     "resourceNames": [STATE], "verbs": ["get", "patch"]},
+                    {"apiGroups": ["apps"], "resources": ["deployments"],
+                     "resourceNames": [deployment], "verbs": ["get"]},
+                ])
                 self.assertEqual(docs["RoleBinding", NAME]["subjects"], [
                     {"kind": "ServiceAccount", "name": account, "namespace": namespace},
                 ])
@@ -139,7 +144,11 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertIn('listener "unix"', hcl)
                 self.assertNotRegex(hcl, r"\b(sink|template|exec|cache|tls_skip_verify)\s*[^\n]*[={]")
                 job = docs["Job", NAME]
-                self.assertEqual(job["metadata"]["annotations"]["helm.sh/hook"], "post-install")
+                annotations = job["metadata"].get("annotations", {})
+                if namespace == "prt-envoy":
+                    self.assertEqual(annotations["helm.sh/hook"], "post-install")
+                else:
+                    self.assertNotIn("helm.sh/hook", annotations)
                 self.assertEqual((job["spec"]["completions"], job["spec"]["parallelism"]), (2, 1))
                 pod = job["spec"]["template"]
                 self.assertEqual(pod["metadata"]["labels"], {"app.kubernetes.io/name": NAME})
@@ -147,8 +156,15 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertEqual(spec["serviceAccountName"], account)
                 self.assertFalse(spec["automountServiceAccountToken"])
                 self.assertTrue(spec["securityContext"]["runAsNonRoot"])
-                agent, = spec["initContainers"]
+                wait, agent = spec["initContainers"]
                 adapter, = spec["containers"]
+                self.assertEqual(wait["name"], "wait-for-consumer")
+                self.assertEqual(wait["image"], IMAGE)
+                self.assertEqual(wait["args"], ["wait-platform-key-consumer", namespace])
+                kube_api_mount = {
+                    "name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes", "readOnly": True,
+                }
+                self.assertEqual(wait["volumeMounts"], [kube_api_mount])
                 self.assertEqual(agent["restartPolicy"], "Always")
                 self.assertEqual(agent["image"], expected_agent)
                 self.assertEqual(agent["command"], ["/usr/bin/bao"])
@@ -158,7 +174,7 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertEqual({m["name"] for m in agent["volumeMounts"]}, {"agent-config", "agent-auth", "agent-socket"})
                 self.assertEqual(adapter["volumeMounts"], [
                     {"name": "agent-socket", "mountPath": "/var/run/iori/bao-agent", "readOnly": True},
-                    {"name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes", "readOnly": True},
+                    kube_api_mount,
                 ])
                 volumes = {v["name"]: v for v in spec["volumes"]}
                 self.assertEqual(volumes["agent-socket"]["emptyDir"], {"medium": "Memory", "sizeLimit": "1Mi"})
@@ -175,15 +191,19 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertEqual(foreign_requests, {CA_PATH})
 
     def test_preserves_owned_ready_state_on_install_and_upgrade(self):
-        path = f"/api/v1/namespaces/prt-iori/configmaps/{STATE}"
         ready = {"phase": "ready", "format": "1"}
-        self.server.documents[path] = configmap("prt-iori", STATE, NAME, ready)
-        for upgrade in (False, True):
-            with self.subTest(upgrade=upgrade):
-                docs = self.render(upgrade=upgrade)
-                self.assertTrue(docs["ConfigMap", STATE]["immutable"])
-                self.assertEqual(docs["ConfigMap", STATE]["data"], ready)
-                self.assertEqual(docs["Job", NAME]["metadata"]["annotations"]["helm.sh/hook"], "post-install")
+        for namespace in PROFILES:
+            path = f"/api/v1/namespaces/{namespace}/configmaps/{STATE}"
+            self.server.documents[path] = configmap(namespace, STATE, NAME, ready)
+            for upgrade in (False, True):
+                with self.subTest(namespace=namespace, upgrade=upgrade):
+                    docs = self.render(namespace=namespace, upgrade=upgrade)
+                    self.assertTrue(docs["ConfigMap", STATE]["immutable"])
+                    self.assertEqual(docs["ConfigMap", STATE]["data"], ready)
+                    if namespace == "prt-envoy":
+                        self.assertEqual(docs["Job", NAME]["metadata"]["annotations"]["helm.sh/hook"], "post-install")
+                    else:
+                        self.assertEqual(("Job", NAME) in docs, not upgrade)
 
     def test_rejects_missing_upgrade_state_and_other_existing_states(self):
         self.render(upgrade=True, error="is required on upgrade")

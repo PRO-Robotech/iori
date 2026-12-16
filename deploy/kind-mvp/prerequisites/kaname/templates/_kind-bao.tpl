@@ -57,6 +57,10 @@
     defaultMode: 0440
     sources:
       - serviceAccountToken: {audience: "iori://kind/kaname-reader", path: token, expirationSeconds: 600}
+      # Keep the reader blocked until the complete key set has been verified.
+      - configMap:
+          name: bao-agent-keys-state
+          items: [{key: phase, path: phase}]
 - name: bao-keys
   emptyDir: {medium: Memory, sizeLimit: 1Mi}
 - name: iori-hook

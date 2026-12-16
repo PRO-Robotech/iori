@@ -6,23 +6,49 @@
 `ConfigMap/openbao-ca` в `prt-openbao`. Источником CA служит неизменяемый
 ConfigMap релиза `openbao-materials`.
 
-Каждая установка запускает Job `bao-agent-keys` с двумя последовательными Pod.
-Первый создаёт недостающие записи при первом запуске и закрывает инициализацию.
-Второй с новым входом проверяет уже сохранённые версии в режиме только чтения.
-OpenBao Agent выполняет
-Kubernetes auto-auth по выделенному JWT и обслуживает адаптер через Unix-сокет
-в памяти Pod. Адаптер использует отдельный Kubernetes JWT для чтения и записи
-состояния `ConfigMap/bao-agent-keys-state` в своём namespace. Job завершается
-вместе с адаптером, Kubernetes останавливает Agent по завершении Job.
+## Порядок установки
+
+В `prt-iori` и `prt-kaname` подготовьте материалы приложения и установите
+`bao-agent-keys` непосредственно перед соответствующим Helm-релизом.
+Используйте `--wait` без `--wait-for-jobs`. Обычный Job ожидает первый Pod
+приложения, пока Helm завершает установку подготовительного релиза.
+
+```bash
+helm install --create-namespace --wait bao-agent-keys "$prereq/helm/bao-agent-keys" -n prt-kaname \
+  --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
+# Затем helm install kaname в prt-kaname.
+
+helm install --create-namespace --wait bao-agent-keys "$prereq/helm/bao-agent-keys" -n prt-iori \
+  --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
+# Затем helm install iori в prt-iori.
+```
+
+После установки приложения проверьте завершение Job `bao-agent-keys` в его
+namespace. В `prt-envoy` сначала установите штатный релиз `envoy` и дождитесь
+его готовности. Затем установите `bao-agent-keys` той же командой для
+`prt-envoy`. Helm дождётся завершения Job с аннотацией `post-install`.
+
+## Выпуск и повторное использование ключей
+
+Init-контейнер Job использует Kubernetes JWT и читает только заданный
+Deployment в своём namespace. Он сверяет владельца Helm и ServiceAccount
+приложения, шаблон контейнера и наличие реплики в текущем поколении
+Deployment. На одну попытку ожидания отведено до четырёх минут.
+
+Затем OpenBao Agent выполняет Kubernetes auto-auth по отдельному JWT и
+обслуживает адаптер через Unix-сокет в памяти Pod. Первый Pod Job создаёт
+недостающие записи через CAS 0 и закрывает инициализацию. Второй Pod с новым
+входом проверяет сохранённые версии в режиме чтения. Kubernetes останавливает
+Agent при завершении основного контейнера Job.
 [OpenBao Agent](https://openbao.org/docs/agent-and-proxy/agent/apiproxy/)
 [Native sidecars в Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
 
 При первой установке Helm создаёт пустой ConfigMap состояния. После проверки
 ключей адаптер сохраняет `phase: ready`, `format: "1"` и делает ConfigMap
 неизменяемым. Helm сохраняет состояние при удалении релиза. Повторная установка
-при наличии этого состояния запускает проверку существующих ключей. Заранее
-существующий пустой, изменяемый, повреждённый или чужой ConfigMap останавливает
-рендеринг.
+с этим состоянием проверяет существующие ключи. Обновление релиза проверяет
+ConfigMap при рендеринге. Заранее существующий пустой, изменяемый, повреждённый
+или чужой ConfigMap останавливает рендеринг.
 
 Проверка рендеринга на локальном имитаторе Kubernetes API запускается из корня
 репозитория командой `python3 deploy/kind-mvp/prerequisites/helm/bao-agent-keys/tests/render.py`.

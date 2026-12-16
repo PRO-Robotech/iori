@@ -9,16 +9,18 @@ V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
 V44_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
-V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.10.tgz"
+V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.11.tgz"
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KANAME_INSTALLATION_SHA256 = {
     V44_KANAME_INSTALLATION: "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839",
     V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
-    V52_KANAME_INSTALLATION: "2e8a8b975a9bf4060ffe6ca33b0ed351a1c326e447c68ddcd90bb96d3c0cde79",
+    V52_KANAME_INSTALLATION: "a1b9edf07530fb4f41133253bc5c04d0e8e1533a2350199740b0b2a820d2282a",
 }
 V52_HELM_ADDITIONS = (
     "deploy/iori/templates/_kind-runtime.tpl",
     "deploy/iori/templates/_openbao-agent.tpl",
+    "deploy/iori/templates/_api-postgres.tpl",
+    "deploy/iori/tests/api_postgres.py",
     "deploy/iori/tests/bao_api.py",
     "deploy/iori/templates/_workload-observation.tpl",
     "deploy/iori/templates/workload-observation.yaml",

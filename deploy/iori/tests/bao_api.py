@@ -46,7 +46,7 @@ class BaoAPI(fixture.ProxyRenderTests):
         self.assertEqual(volumes["openbao-identity"]["projected"], {
             "defaultMode": 0o440, "sources": [{"serviceAccountToken": {
                 "audience": "iori://kind/iori-reader", "expirationSeconds": 600, "path": "token",
-            }}],
+            }}, {"configMap": {"name": "bao-agent-keys-state", "items": [{"key": "phase", "path": "phase"}]}}],
         })
         self.assertEqual(agent["volumeMounts"], [
             {"name": "openbao-agent", "mountPath": "/etc/iori-openbao-agent", "readOnly": True},

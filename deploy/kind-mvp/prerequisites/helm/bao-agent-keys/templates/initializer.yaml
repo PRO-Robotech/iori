@@ -2,11 +2,13 @@
 {{- $stateName := "bao-agent-keys-state" -}}
 {{- $configName := "bao-agent-keys-config" -}}
 {{- $namespace := .Release.Namespace -}}
-{{- $accounts := dict "prt-iori" "iori-api-initializer" "prt-kaname" "kaname-initializer" "prt-envoy" "envoy-gateway-initializer" -}}
-{{- $serviceAccount := get $accounts $namespace -}}
-{{- if not (and (eq .Release.Name $name) $serviceAccount) -}}
+{{- $consumers := dict "prt-iori" "iori-api" "prt-kaname" "kaname" "prt-envoy" "envoy-gateway" -}}
+{{- $deployment := get $consumers $namespace -}}
+{{- if not (and (eq .Release.Name $name) $deployment) -}}
   {{- fail "bao-agent-keys requires release bao-agent-keys in prt-iori, prt-kaname or prt-envoy" -}}
 {{- end -}}
+{{- $serviceAccount := printf "%s-initializer" $deployment -}}
+{{- $envoy := eq $namespace "prt-envoy" -}}
 {{- $image := .Values.adapterImage -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
   {{- fail "bao-agent-keys.adapterImage must be pinned by sha256 digest" -}}
@@ -123,6 +125,10 @@ rules:
     resources: [configmaps]
     resourceNames: [{{ $stateName }}]
     verbs: [get, patch]
+  - apiGroups: [apps]
+    resources: [deployments]
+    resourceNames: [{{ $deployment }}]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -137,6 +143,7 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ $name }}
+{{- if or .Release.IsInstall $envoy }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -145,16 +152,18 @@ metadata:
   namespace: {{ $namespace }}
   labels:
     app.kubernetes.io/name: {{ $name }}
+  {{- if $envoy }}
   annotations:
     helm.sh/hook: post-install
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+  {{- end }}
 spec:
   # The second Pod receives a new Agent login and verifies the completed
   # reservation without creating any record or advancing a KV version.
   completions: 2
   parallelism: 1
-  activeDeadlineSeconds: 300
-  backoffLimit: 0
+  activeDeadlineSeconds: {{ ternary 300 600 $envoy }}
+  backoffLimit: 2
   template:
     metadata:
       labels:
@@ -172,6 +181,26 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
+        - name: wait-for-consumer
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [wait-platform-key-consumer, {{ $namespace | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: kube-api
+              mountPath: /var/run/iori/kind-identity/kubernetes
+              readOnly: true
         - name: openbao-agent
           image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
           imagePullPolicy: IfNotPresent
@@ -251,3 +280,4 @@ spec:
                   items:
                     - key: ca.crt
                       path: ca.crt
+{{- end }}

@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
@@ -19,42 +21,168 @@ import (
 const (
 	platformKeyRelease       = "bao-agent-keys"
 	platformKeyState         = platformKeyRelease + "-state"
+	platformKeyPollPeriod    = time.Second
 	platformAgentStartup     = time.Minute
 	platformAgentProbePeriod = time.Second
+	platformReaderAgentImage = "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+	platformEnvoyImage       = "docker.io/envoyproxy/gateway:v1.10.1@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd"
 )
 
 type ensurePlatformKey func(context.Context, platformsecrets.Key, platformsecrets.Mode) error
+
+var errPlatformKeyConsumerPending = errors.New("the platform key consumer Deployment has no current replica")
 
 // InitializePlatformKeys runs in the system installation Job. The Helm
 // reservation grants bootstrap for this namespace until the keys are verified
 // and the reservation becomes immutable.
 func InitializePlatformKeys(ctx context.Context, namespace string) error {
-	var keys []platformsecrets.Key
-	for _, consumer := range FoundationConsumers() {
-		if consumer.Initializer.Namespace == namespace {
-			keys = consumer.Keys
-			break
-		}
+	consumer, err := platformKeyConsumer(namespace)
+	if err != nil {
+		return err
 	}
-	if len(keys) == 0 {
-		return errors.New("invalid namespace for platform key initialization")
-	}
-	host := os.Getenv("KUBERNETES_SERVICE_HOST")
-	addr, err := netip.ParseAddr(host)
-	if err != nil || addr.String() != host || !usableAPIAddress(addr) {
-		return errors.New("invalid Kubernetes Service IP for platform key initialization")
-	}
-	api, err := openAPI(host)
+	api, err := openPlatformKeyAPI()
 	if err != nil {
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	return api.initializePlatformKeys(ctx, namespace, keys, platformsecrets.EnsureWithAgent)
+	return api.initializePlatformKeys(ctx, consumer, platformsecrets.EnsureWithAgent)
 }
 
-func (api *kubernetesAPI) initializePlatformKeys(ctx context.Context, namespace string, keys []platformsecrets.Key, ensure ensurePlatformKey) error {
+// WaitForPlatformKeyConsumer runs before the Job's OpenBao Agent starts.
+// A replica can be present while the application's init containers await keys.
+func WaitForPlatformKeyConsumer(ctx context.Context, namespace string) error {
+	consumer, err := platformKeyConsumer(namespace)
+	if err != nil {
+		return err
+	}
+	api, err := openPlatformKeyAPI()
+	if err != nil {
+		return err
+	}
+	defer api.client.CloseIdleConnections()
+	return api.waitForPlatformKeyConsumer(ctx, consumer.Reader)
+}
+
+func platformKeyConsumer(namespace string) (FoundationConsumer, error) {
+	for _, consumer := range FoundationConsumers() {
+		if consumer.Initializer.Namespace == namespace {
+			return consumer, nil
+		}
+	}
+	return FoundationConsumer{}, errors.New("invalid namespace for platform key initialization")
+}
+
+func openPlatformKeyAPI() (*kubernetesAPI, error) {
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.String() != host || !usableAPIAddress(addr) {
+		return nil, errors.New("invalid Kubernetes Service IP for platform key initialization")
+	}
+	return openAPI(host)
+}
+
+func (api *kubernetesAPI) waitForPlatformKeyConsumer(ctx context.Context, reader FoundationRole) error {
+	probe := time.NewTicker(platformKeyPollPeriod)
+	defer probe.Stop()
+	for {
+		_, err := api.platformKeyConsumerUID(ctx, reader)
+		if !errors.Is(err, errPlatformKeyConsumerPending) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for platform key consumer Deployment %s/%s: %w", reader.Namespace, reader.ServiceAccount, ctx.Err())
+		case <-probe.C:
+		}
+	}
+}
+
+type platformKeyContainer struct {
+	Name          string   `json:"name"`
+	Image         string   `json:"image"`
+	Command       []string `json:"command"`
+	Args          []string `json:"args"`
+	RestartPolicy string   `json:"restartPolicy"`
+}
+
+type platformKeyDeployment struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		configMetadata
+		Generation int64 `json:"generation"`
+	} `json:"metadata"`
+	Spec struct {
+		Replicas int32 `json:"replicas"`
+		Template struct {
+			Spec struct {
+				ServiceAccount string                 `json:"serviceAccountName"`
+				InitContainers []platformKeyContainer `json:"initContainers"`
+				Containers     []platformKeyContainer `json:"containers"`
+			} `json:"spec"`
+		} `json:"template"`
+	} `json:"spec"`
+	Status struct {
+		ObservedGeneration int64 `json:"observedGeneration"`
+		Replicas           int32 `json:"replicas"`
+		UpdatedReplicas    int32 `json:"updatedReplicas"`
+	} `json:"status"`
+}
+
+func (api *kubernetesAPI) platformKeyConsumerUID(ctx context.Context, reader FoundationRole) (string, error) {
+	namespace, name := reader.Namespace, reader.ServiceAccount
+	// Each catalog reader's ServiceAccount has the same name as its Deployment.
+	path := "/apis/apps/v1/namespaces/" + namespace + "/deployments/" + name
+	var deployment platformKeyDeployment
+	if err := api.get(ctx, path, &deployment); err != nil {
+		if errors.Is(err, errKubernetesNotFound) {
+			return "", errPlatformKeyConsumerPending
+		}
+		return "", fmt.Errorf("could not read platform key consumer Deployment %s/%s: %w", namespace, name, errors.Join(err, ctx.Err()))
+	}
+	release := strings.TrimPrefix(namespace, "prt-")
+	m := deployment.Metadata
+	if deployment.APIVersion != "apps/v1" || deployment.Kind != "Deployment" ||
+		m.Name != name || m.Namespace != namespace || m.UID == "" || m.ResourceVersion == "" || m.Generation < 1 ||
+		m.DeletionTimestamp != nil || len(m.OwnerReferences) != 0 ||
+		m.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
+		m.Annotations["meta.helm.sh/release-name"] != release || m.Annotations["meta.helm.sh/release-namespace"] != namespace ||
+		deployment.Spec.Template.Spec.ServiceAccount != reader.ServiceAccount || !deployment.hasPlatformKeyConsumerContainer(namespace) {
+		return "", fmt.Errorf("unexpected installation for platform key consumer Deployment %s/%s", namespace, name)
+	}
+	if deployment.Spec.Replicas < 1 || deployment.Status.ObservedGeneration != m.Generation ||
+		deployment.Status.Replicas < 1 || deployment.Status.UpdatedReplicas < 1 {
+		return "", errPlatformKeyConsumerPending
+	}
+	return m.UID, nil
+}
+
+func (d *platformKeyDeployment) hasPlatformKeyConsumerContainer(namespace string) bool {
+	pod := d.Spec.Template.Spec
+	if namespace == "prt-envoy" {
+		return slices.ContainsFunc(pod.Containers, func(c platformKeyContainer) bool {
+			return c.Name == "envoy-gateway" && c.Image == platformEnvoyImage && len(c.Command) == 0 &&
+				slices.Equal(c.Args, []string{"server", "--config-path=/config/envoy-gateway.yaml"})
+		})
+	}
+	configPath := "-config=/etc/iori-openbao-agent/agent.hcl"
+	if namespace == "prt-kaname" {
+		configPath = "-config=/etc/iori/bao-agent/agent.hcl"
+	}
+	return slices.ContainsFunc(pod.InitContainers, func(c platformKeyContainer) bool {
+		return c.Name == "openbao-agent" && c.Image == platformReaderAgentImage && c.RestartPolicy == "" &&
+			slices.Equal(c.Command, []string{"/usr/bin/bao"}) && slices.Equal(c.Args, []string{"agent", configPath})
+	})
+}
+
+func (api *kubernetesAPI) initializePlatformKeys(ctx context.Context, consumer FoundationConsumer, ensure ensurePlatformKey) error {
+	namespace, keys := consumer.Initializer.Namespace, consumer.Keys
 	path := "/api/v1/namespaces/" + namespace + "/configmaps/" + platformKeyState
 	current, err := api.readPlatformKeyState(ctx, path, namespace)
+	if err != nil {
+		return err
+	}
+	consumerUID, err := api.platformKeyConsumerUID(ctx, consumer.Reader)
 	if err != nil {
 		return err
 	}
@@ -86,6 +214,13 @@ func (api *kubernetesAPI) initializePlatformKeys(ctx context.Context, namespace 
 			}
 			if saved.Immutable || changed {
 				return errors.New("the platform key reservation changed during bootstrap")
+			}
+			uid, err := api.platformKeyConsumerUID(ctx, consumer.Reader)
+			if err != nil {
+				return err
+			}
+			if uid != consumerUID {
+				return errors.New("the platform key consumer Deployment was replaced during bootstrap")
 			}
 			if err := ensure(ctx, key, platformsecrets.ModeBootstrap); err != nil {
 				return errors.Join(fmt.Errorf("could not initialize platform key %s", key), ctx.Err())

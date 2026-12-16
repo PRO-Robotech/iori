@@ -36,6 +36,8 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"controller flags", []string{"openbao-platform-controller", "--config", cfg}, 2, "usage: iori-adapter openbao-platform-controller"},
 		{"certificate namespace", []string{"verify-bao-certificates", "other"}, 1, "unsupported OpenBao certificate namespace"},
 		{"key namespace", []string{"initialize-platform-keys", "other"}, 1, "invalid namespace for platform key initialization"},
+		{"key consumer namespace", []string{"wait-platform-key-consumer", "other"}, 1, "invalid namespace for platform key initialization"},
+		{"key consumer flags", []string{"wait-platform-key-consumer", "prt-iori", "--config", cfg}, 2, "usage: iori-adapter wait-platform-key-consumer NAMESPACE"},
 		{"database profile namespace", []string{"publish-cnpg-profile", "prt-openbao"}, 1, "unsupported CNPG profile namespace"},
 		{"database profile flags", []string{"publish-cnpg-profile", "prt-iori", "--config", cfg}, 2, "usage: iori-adapter publish-cnpg-profile NAMESPACE"},
 		{"key flags", []string{"initialize-platform-keys", "prt-iori", "--config", cfg}, 2, "usage: iori-adapter initialize-platform-keys NAMESPACE"},

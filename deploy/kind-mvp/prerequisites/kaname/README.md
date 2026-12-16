@@ -18,7 +18,7 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 Подготовьте OpenBao, выполните `bao-agent-keys` в `prt-kaname` и дождитесь выпуска сертификатов и публичного отпечатка релизом `bao-certificates` в том же namespace. Установите `iori-kind-identity` и передайте публичный профиль `deploy/kind-mvp/prerequisites/kind-kaname.yaml`, закреплённый образ Kaname и каталоги установки. Профиль включает `publication.kindIdentity`, раздельное доверие TLS, SMTP-релей `kaname-mailbox.prt-kaname.svc.cluster.local:2465` и аудитории приложения.
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.10.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.11.tgz" \
   --namespace prt-kaname --create-namespace --wait --timeout=12m \
   -f "$iori_source/deploy/kind-mvp/prerequisites/kind-kaname.yaml" \
   -f "$kaname_delivery_values" \
@@ -58,7 +58,7 @@ kaname:
 ```
 
 ```bash
-helm install kaname "$artifact_directory/kaname-installation-0.1.10.tgz" \
+helm install kaname "$artifact_directory/kaname-installation-0.1.11.tgz" \
   --namespace prt-kaname --create-namespace \
   --wait=watcher --timeout=12m \
   -f "$private_kaname_values" \

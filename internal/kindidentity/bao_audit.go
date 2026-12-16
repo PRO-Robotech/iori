@@ -92,6 +92,8 @@ func baoFoundationAuditRoles() []baoAuditRole {
 	}
 	proxy := FoundationProxyReader().Role
 	roles = append(roles, baoAuditRole{proxy, proxy.Audience(), FoundationTokenTTLSeconds})
+	oauth := foundationOAuthInitializer()
+	roles = append(roles, baoAuditRole{oauth, oauth.Audience(), FoundationTokenTTLSeconds})
 	for _, issuer := range kindPKIRoles {
 		name := "bao-" + issuer.name
 		role := FoundationRole{Name: name, Namespace: issuer.namespace, ServiceAccount: name}
