@@ -25,7 +25,6 @@ V53_HELM_ADDITIONS = (
     "docs/product/production/reviews.md",
     "docs/product/production/openbao-platform.md",
     "docs/product/production/image-import.md",
-    "scripts/build-kind-envoy-oci.py",
 )
 KIND_IMAGES = {
     "IORI_ADAPTER_IMAGE": "iori-adapter",
@@ -464,4 +463,6 @@ def helm_assets_for_version(version):
         assets += V52_HELM_ADDITIONS + (KIND_KUBELET_CONFIG,)
     if version >= 53:
         assets += V53_HELM_ADDITIONS
+        if len(assets) != len(set(assets)):
+            raise ValueError("duplicate release Helm asset")
     return assets
