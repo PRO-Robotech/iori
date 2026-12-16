@@ -263,10 +263,13 @@ func TestReadKindWALGenesisInventoryRequiresTheBoundProxyFence(t *testing.T) {
 }
 
 func TestReadKindWALGenesisInventoryHelmSQLRefs(t *testing.T) {
+	order := genesisTestObject{"name": "iori-db-order-bootstrap", "key": "application.sql"}
 	observation := genesisTestObject{"name": "iori-wal-observation-sql", "key": "observation.sql"}
 	genesis := genesisTestObject{"name": "iori-wal-genesis-intake", "key": "genesis.sql"}
 	route := genesisTestObject{"name": "iori-vault-route-ledger-init", "key": "attempts.sql"}
 	projection := genesisTestObject{"name": "iori-vault-projection-ledger-init", "key": "journal.sql"}
+	fence := genesisTestObject{"name": "iori-workload-fence-init", "key": "contract.sql"}
+	plan := genesisTestObject{"name": "iori-workload-plan-init", "key": "contract.sql"}
 	unknown := genesisTestObject{"name": "another-init", "key": "attempts.sql"}
 	wrongKey := genesisTestObject{"name": "iori-vault-route-ledger-init", "key": "journal.sql"}
 	for _, test := range []struct {
@@ -279,9 +282,15 @@ func TestReadKindWALGenesisInventoryHelmSQLRefs(t *testing.T) {
 		{name: "route ledger", refs: []genesisTestObject{observation, genesis, route}},
 		{name: "projection ledger", refs: []genesisTestObject{observation, genesis, projection}},
 		{name: "both ledgers", refs: []genesisTestObject{observation, genesis, route, projection}},
+		{name: "combined Kind profile", refs: []genesisTestObject{order, observation, genesis, route, projection, fence, plan}},
+		{name: "optional subsets", refs: []genesisTestObject{order, observation, genesis, plan}},
 		{name: "missing genesis", refs: []genesisTestObject{observation, route, projection}, wantReject: true},
 		{name: "ledger before genesis", refs: []genesisTestObject{observation, route, genesis}, wantReject: true},
+		{name: "database order between WAL refs", refs: []genesisTestObject{observation, order, genesis}, wantReject: true},
+		{name: "duplicate database order", refs: []genesisTestObject{order, order, observation, genesis}, wantReject: true},
 		{name: "reordered ledgers", refs: []genesisTestObject{observation, genesis, projection, route}, wantReject: true},
+		{name: "reordered workload contracts", refs: []genesisTestObject{order, observation, genesis, route, plan, fence}, wantReject: true},
+		{name: "duplicate workload contract", refs: []genesisTestObject{order, observation, genesis, fence, plan, plan}, wantReject: true},
 		{name: "duplicate ledger", refs: []genesisTestObject{observation, genesis, route, route}, wantReject: true},
 		{name: "duplicate WAL ref", refs: []genesisTestObject{observation, genesis, genesis}, wantReject: true},
 		{name: "unknown ConfigMap", refs: []genesisTestObject{observation, genesis, route, unknown}, wantReject: true},

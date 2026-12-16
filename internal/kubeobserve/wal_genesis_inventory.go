@@ -281,6 +281,11 @@ func genesisConditionTrue(conditions []genesisCondition, name, reason string, ge
 type genesisSQLRef struct{ Name, Key string }
 
 func validGenesisSQLRefs(refs []genesisSQLRef) bool {
+	// The database order bootstrap, when configured, precedes the WAL pair.
+	order := genesisSQLRef{Name: "iori-db-order-bootstrap", Key: "application.sql"}
+	if len(refs) > 0 && refs[0] == order {
+		refs = refs[1:]
+	}
 	required := []genesisSQLRef{
 		{Name: "iori-wal-observation-sql", Key: "observation.sql"},
 		{Name: "iori-wal-genesis-intake", Key: "genesis.sql"},
@@ -289,10 +294,12 @@ func validGenesisSQLRefs(refs []genesisSQLRef) bool {
 		return false
 	}
 	refs = refs[len(required):]
-	// The Helm chart appends each enabled Vault ledger in this order.
+	// The Helm chart appends the enabled Vault ledgers and workload contracts in this order.
 	for _, optional := range []genesisSQLRef{
 		{Name: "iori-vault-route-ledger-init", Key: "attempts.sql"},
 		{Name: "iori-vault-projection-ledger-init", Key: "journal.sql"},
+		{Name: "iori-workload-fence-init", Key: "contract.sql"},
+		{Name: "iori-workload-plan-init", Key: "contract.sql"},
 	} {
 		if len(refs) > 0 && refs[0] == optional {
 			refs = refs[1:]
