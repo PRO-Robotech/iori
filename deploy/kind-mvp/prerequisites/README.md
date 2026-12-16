@@ -80,9 +80,26 @@ users:
 Для профиля приватного OCI подключите стандартный exec provider kubelet при
 создании Kind. Из проверенного пакета возьмите `bin/iori`. Поместите его и
 конфигурацию provider в один каталог площадки и смонтируйте этот каталог
-`extraMounts` только для чтения в `/etc/kubernetes/iori-registry`. Registry
-должен быть доступен по одному приватному имени из Pod и с самого узла.
-Настройте CA этого имени в профиле containerd до создания Kind.
+`extraMounts` только для чтения в `/etc/kubernetes/iori-registry`.
+
+Профиль Zot закрепляет ClusterIP `10.96.0.50` в стандартной сервисной сети
+Kind. Ссылки на образы используют приватное DNS-имя Zot, а containerd
+использует ClusterIP для HTTPS. До создания Kind смонтируйте отдельный
+каталог с `hosts.toml` и публичным `ca.crt` в
+`/etc/containerd/certs.d/zot.prt-zot.svc.cluster.local_5000_`.
+Для containerd 2.x установите `config_path = "/etc/containerd/certs.d"` в
+`plugins."io.containerd.cri.v1.images".registry` через
+`containerdConfigPatches`, сохраняя настройки остальных реестров.
+[Registry hosts containerd](https://github.com/containerd/containerd/blob/v2.3.1/docs/hosts.md#registry-host-namespace)
+
+```toml
+server = "https://10.96.0.50:5000"
+capabilities = ["pull", "resolve"]
+ca = "ca.crt"
+```
+
+При установке Zot используйте тот же CA и сертификат с DNS и IP SAN.
+[Установка TLS материалов Zot](helm/provider-materials/README.md)
 
 В `/etc/kubernetes/iori-registry/credentials.yaml` используйте фактическое
 имя registry и точную аудиторию runtime. Для общего launcher используйте

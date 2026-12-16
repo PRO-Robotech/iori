@@ -18,6 +18,18 @@
 {{- $_ := set $secrets $name (dict "type" "kubernetes.io/basic-auth" "keys" (list "username" "password")) -}}
 {{- end -}}
 {{- end -}}
+{{- $siteTLS := .Values.zotTLS -}}
+{{- $siteTLSData := dict -}}
+{{- if $siteTLS -}}
+{{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $siteTLS.caCertificate)
+                (hasPrefix "-----BEGIN CERTIFICATE-----" $siteTLS.certificate)
+                (regexMatch `^-----BEGIN (RSA |EC )?PRIVATE KEY-----` $siteTLS.privateKey)) -}}
+{{- fail "zotTLS requires a PEM CA, serving certificate and private key" -}}
+{{- end -}}
+{{- $siteTLSData = dict "tls.crt" ($siteTLS.certificate | b64enc)
+                         "tls.key" ($siteTLS.privateKey | b64enc)
+                         "ca.crt" ($siteTLS.caCertificate | b64enc) -}}
+{{- end -}}
 {{- $data := dict -}}
 {{- range $name, $spec := $secrets -}}
 {{- with lookup "v1" "Secret" $.Release.Namespace $name -}}
@@ -59,6 +71,9 @@
 {{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $caCertificate) (eq (b64enc $caCertificate) (get (index $data $tlsName) "ca.crt"))) -}}
 {{- fail "Cannot reuse provider materials with mismatched CA certificates." -}}
 {{- end -}}
+{{- if and $siteTLS (not (deepEqual $siteTLSData (get $data $tlsName))) -}}
+{{- fail "Cannot reuse Zot TLS material that differs from the installed key and certificates." -}}
+{{- end -}}
 {{- if eq $profile "openbao" -}}
 {{- if ne (len (get (index $data "openbao-seal") "key" | b64dec)) 32 -}}
 {{- fail "Cannot reuse openbao-seal: expected a 32-byte key." -}}
@@ -71,12 +86,17 @@
 {{- end -}}
 {{- end -}}
 {{- else -}}
+{{- if $siteTLS -}}
+{{- $caCertificate = $siteTLS.caCertificate -}}
+{{- $_ := set $data $tlsName $siteTLSData -}}
+{{- else -}}
 {{- $shortDNS := printf "%s.%s.svc" $profile .Release.Namespace -}}
 {{- $fqdn := printf "%s.cluster.local" $shortDNS -}}
 {{- $issuer := genCA (printf "%s Kind local CA" $profile) 365 -}}
 {{- $certificate := genSignedCert $fqdn nil (list $profile $shortDNS $fqdn) 365 $issuer -}}
 {{- $caCertificate = $issuer.Cert -}}
 {{- $_ := set $data $tlsName (dict "tls.crt" ($certificate.Cert | b64enc) "tls.key" ($certificate.Key | b64enc) "ca.crt" ($caCertificate | b64enc)) -}}
+{{- end -}}
 {{- if eq $profile "openbao" -}}
 {{- $_ := set $data "openbao-seal" (dict "key" (randBytes 32)) -}}
 {{- else -}}

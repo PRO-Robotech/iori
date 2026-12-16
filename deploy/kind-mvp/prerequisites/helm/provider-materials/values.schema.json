@@ -64,6 +64,29 @@
     "sigstoreCABundle": {
       "type": "string",
       "minLength": 1
+    },
+    "zotTLS": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "caCertificate",
+        "certificate",
+        "privateKey"
+      ],
+      "properties": {
+        "caCertificate": {
+          "type": "string",
+          "minLength": 1
+        },
+        "certificate": {
+          "type": "string",
+          "minLength": 1
+        },
+        "privateKey": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
     }
   },
   "allOf": [
@@ -98,6 +121,20 @@
         "properties": {
           "profile": {
             "const": "kyverno"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "zotTLS"
+        ]
+      },
+      "then": {
+        "properties": {
+          "profile": {
+            "const": "zot"
           }
         }
       }

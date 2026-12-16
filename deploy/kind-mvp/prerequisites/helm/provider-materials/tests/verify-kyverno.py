@@ -51,6 +51,22 @@ def verify_materials(root, sigstore_ca):
     zot = {doc["metadata"]["name"]: doc for doc in
            render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot")}
     source = {"reader": zot["zot-iori-reader"], "ca": zot["zot-ca"]}
+    site_tls = zot["zot-tls"]["data"]
+    supplied = []
+    for option, key in (("caCertificate", "ca.crt"), ("certificate", "tls.crt"), ("privateKey", "tls.key")):
+        data = root / ("site-" + key)
+        data.write_bytes(decode(site_tls[key]))
+        data.chmod(0o600)
+        supplied.extend(["--set-file", f"zotTLS.{option}={data}"])
+    imported = {document["metadata"]["name"]: document for document in
+                render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot", *supplied)}
+    require(imported["zot-tls"]["data"] == site_tls, "changed supplied Zot TLS material")
+    require(imported["zot-tls"]["immutable"] and imported["zot-ca"]["immutable"]
+            and imported["zot-ca"]["data"] == zot["zot-ca"]["data"], "changed pinned Zot CA")
+    render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot",
+           *supplied[:2], refusal="certificate")
+    render("openbao-materials", CHART, "-n", "prt-openbao", "--set", "profile=openbao",
+           *supplied, refusal="zot")
     fixture = root / "provider-materials"
     shutil.copytree(CHART, fixture, ignore=shutil.ignore_patterns("tests"))
     template = fixture / "templates/kyverno.yaml"
