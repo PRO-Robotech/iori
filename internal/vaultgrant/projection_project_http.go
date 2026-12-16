@@ -105,13 +105,13 @@ func (h *projectionAuthorityHandler) authorizeProjectionDiscovery(ctx context.Co
 	scope ProjectionIntentEnrollment, staticallyEnrolled bool,
 ) bool {
 	projectEnrollments := h.projectEnrollments[peer]
-	if projectEnrollments == nil {
-		if !staticallyEnrolled {
-			projectionAuthorityError(w, http.StatusForbidden)
-		}
-		return staticallyEnrolled
+	if staticallyEnrolled && projectEnrollments == nil {
+		return true
 	}
 	if _, allowed := projectEnrollments[scope.projectScope()]; !allowed {
+		if h.isHumanReconciler(peer) {
+			return h.authorizeHumanProjection(ctx, w, scope)
+		}
 		projectionAuthorityError(w, http.StatusForbidden)
 		return false
 	}

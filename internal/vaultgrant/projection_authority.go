@@ -77,6 +77,7 @@ type ProjectionAuthorityConfig struct {
 	PendingIntents   PendingProjectionStore
 	Published        PublishedProjectionStore
 	ProjectInventory ProjectProjectionStore
+	HumanProjection  HumanProjectionStore
 }
 
 type ProjectionAuthority struct {
@@ -88,6 +89,7 @@ type ProjectionAuthority struct {
 	pending          PendingProjectionStore
 	published        PublishedProjectionStore
 	projectInventory ProjectProjectionStore
+	humanProjection  HumanProjectionStore
 }
 
 func NewProjectionAuthority(cfg ProjectionAuthorityConfig, snapshot SnapshotStore, model ModelReader,
@@ -113,7 +115,7 @@ func NewProjectionAuthority(cfg ProjectionAuthorityConfig, snapshot SnapshotStor
 	return &ProjectionAuthority{
 		resourceVerification: resourceVerification{store: snapshot, model: model, modelRevision: cfg.ModelRevision, modelDigest: cfg.ModelDigest},
 		profile:              cfg.Profile, clientBindings: maps.Clone(cfg.ClientBindings), vaultClients: vaultClients, subjects: subjects,
-		pending: cfg.PendingIntents, published: cfg.Published, projectInventory: cfg.ProjectInventory,
+		pending: cfg.PendingIntents, published: cfg.Published, projectInventory: cfg.ProjectInventory, humanProjection: cfg.HumanProjection,
 	}, nil
 }
 

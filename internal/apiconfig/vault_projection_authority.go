@@ -31,6 +31,7 @@ type VaultProjectionAuthorityConfig struct {
 	PendingEnrollments   []vaultgrant.ProjectionIntentEnrollment    `json:"pendingEnrollments,omitempty"`
 	PublishedEnrollments []vaultgrant.PublishedProjectionEnrollment `json:"publishedEnrollments,omitempty"`
 	ProjectEnrollments   []vaultgrant.ProjectProjectionEnrollment   `json:"projectEnrollments"`
+	HumanProjection      *vaultgrant.HumanProjectionEnrollment      `json:"humanProjection,omitempty"`
 	WorkloadEnrollments  []vaultgrant.RuntimeBindingEnrollment      `json:"workloadEnrollments,omitempty"`
 	NativeWorkloads      *nativeVaultWorkloads                      `json:"nativeWorkloads,omitempty"`
 }
@@ -138,6 +139,6 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 		CallerURIs: profile.CallerURIs, Projects: profile.Projects, Timeout: profile.Timeout.Value(),
 		ReconcilerURIs: profile.ReconcilerURIs, PendingEnrollments: profile.PendingEnrollments,
 		PublishedEnrollments: profile.PublishedEnrollments, ProjectEnrollments: profile.ProjectEnrollments,
-		WorkloadEnrollments: profile.WorkloadEnrollments,
+		WorkloadEnrollments: profile.WorkloadEnrollments, HumanProjection: profile.HumanProjection,
 	}}, peer, nil
 }

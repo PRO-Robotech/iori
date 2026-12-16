@@ -38,6 +38,7 @@ type ProjectionAuthorityHandlerConfig struct {
 	PendingEnrollments     []ProjectionIntentEnrollment
 	PublishedEnrollments   []PublishedProjectionEnrollment
 	ProjectEnrollments     []ProjectProjectionEnrollment
+	HumanProjection        *HumanProjectionEnrollment
 	WorkloadEnrollments    []RuntimeBindingEnrollment
 	WorkloadTargets        WorkloadTargetReader
 	WorkloadVaultNamespace string
@@ -58,6 +59,7 @@ type projectionAuthorityHandler struct {
 	published              publishedProjectionAccess
 	projectEnrollments     projectProjectionAccess
 	projectReconcilers     map[string]struct{}
+	humanProjection        *HumanProjectionEnrollment
 	workloads              runtimeBindingAccess
 	workloadTargets        WorkloadTargetReader
 	workloadVaultNamespace string
@@ -151,9 +153,23 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 			return nil, invalid
 		}
 	}
+	var humanProjection *HumanProjectionEnrollment
+	if cfg.HumanProjection != nil {
+		binding := *cfg.HumanProjection
+		_, proofReconciles := reconcilers[binding.ProofCallerURI]
+		if !configuredHumanProjection(authority, peers, binding) || proofReconciles || workloads[binding.CallerURI] != nil ||
+			workloads[binding.ProofCallerURI] != nil {
+			return nil, invalid
+		}
+		humanProjection = &binding
+	}
 	var nativeWorkloads *NativeWorkloadRoutes
 	if cfg.NativeWorkloads != nil {
 		routes := *cfg.NativeWorkloads
+		if humanProjection != nil && (humanProjection.ProofCallerURI == routes.CallerURI ||
+			humanProjection.CallerURI == routes.ProofCallerURI) {
+			return nil, invalid
+		}
 		_, allowed := peers[routes.CallerURI]
 		_, reconciles := reconcilers[routes.CallerURI]
 		if !nativeEnrollment || !allowed || reconciles || workloads[routes.CallerURI] != nil ||
@@ -177,7 +193,7 @@ func NewProjectionAuthorityHandler(authority *ProjectionAuthority, cfg Projectio
 	}
 	return &projectionAuthorityHandler{
 		authority: authority, peers: peers, projects: projects, timeout: cfg.Timeout, discovery: discovery,
-		published: published, projectEnrollments: projectEnrollments, projectReconcilers: projectReconcilers,
+		published: published, projectEnrollments: projectEnrollments, projectReconcilers: projectReconcilers, humanProjection: humanProjection,
 		workloads: workloads, nativeWorkloadAudience: cfg.NativeWorkloadAudience, nativeWorkloadEnrollments: cfg.NativeWorkloadEnrollments,
 		workloadTargets: cfg.WorkloadTargets, workloadVaultNamespace: cfg.WorkloadVaultNamespace, nativeWorkloads: nativeWorkloads,
 	}, nil
@@ -202,7 +218,11 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
-	if native && path != NativeWorkloadCatalogPath && path != NativeWorkloadHistoryPath && path != RuntimeBindingPath && path != WorkloadTargetPath {
+	humanReconciler := h.isHumanReconciler(peer)
+	humanPath := humanReconciler && (path == HumanProjectionPath || path == PendingProjectionPath || path == PublishedProjectionPath)
+	humanCandidate := path == ProjectionAuthorityPath && (humanReconciler || h.isHumanProofPeer(peer))
+	if native && path != NativeWorkloadCatalogPath && path != NativeWorkloadHistoryPath && path != RuntimeBindingPath &&
+		path != WorkloadTargetPath && !humanPath && !humanCandidate {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
@@ -213,6 +233,15 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	dynamic := h.projectEnrollments[peer] != nil
 	switch path {
 	case ProjectionAuthorityPath:
+	case HumanProjectionPath:
+		if h.humanProjection == nil {
+			http.NotFound(w, r)
+			return
+		}
+		if !humanReconciler {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
 	case NativeWorkloadCatalogPath, NativeWorkloadHistoryPath:
 		if h.nativeWorkloads == nil || (path == NativeWorkloadHistoryPath && h.nativeWorkloads.History == nil) {
 			http.NotFound(w, r)
@@ -223,11 +252,11 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			return
 		}
 	case PendingProjectionPath:
-		if len(h.discovery.peers) == 0 && h.projectReconcilers == nil {
+		if len(h.discovery.peers) == 0 && h.projectReconcilers == nil && h.humanProjection == nil {
 			http.NotFound(w, r)
 			return
 		}
-		if _, allowed := h.discovery.peers[peer]; !allowed && !dynamic {
+		if _, allowed := h.discovery.peers[peer]; !allowed && !dynamic && !humanReconciler {
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}
@@ -250,11 +279,11 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			return
 		}
 	case PublishedProjectionPath:
-		if len(h.published) == 0 && h.projectReconcilers == nil {
+		if len(h.published) == 0 && h.projectReconcilers == nil && h.humanProjection == nil {
 			http.NotFound(w, r)
 			return
 		}
-		if h.published[peer] == nil && !dynamic {
+		if h.published[peer] == nil && !dynamic && !humanReconciler {
 			projectionAuthorityError(w, http.StatusForbidden)
 			return
 		}
@@ -300,6 +329,8 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 		return
 	}
 	switch path {
+	case HumanProjectionPath:
+		h.serveHumanProjection(ctx, w, r.TLS, raw)
 	case NativeWorkloadCatalogPath:
 		h.serveNativeWorkloadCatalog(ctx, w, r.TLS, raw)
 	case NativeWorkloadHistoryPath:
@@ -325,11 +356,22 @@ func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
-	project := RoleProject{AccountID: packet.Scope.AccountID, ProjectID: packet.Scope.ProjectID}
-	if _, ok := h.projects[project]; !ok || !h.allowsCandidate(peer, packet.Scope) || packet.InstallationID != h.authority.profile.InstallationID ||
-		packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
+	if packet.InstallationID != h.authority.profile.InstallationID || packet.ProfileDigest != h.authority.profile.VaultProfileDigest {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
+	}
+	if !h.allowsCandidate(peer, packet.Scope) {
+		if !h.isHumanReconciler(peer) && !h.isHumanProofPeer(peer) {
+			projectionAuthorityError(w, http.StatusForbidden)
+			return
+		}
+		scope := packet.Scope
+		if !h.authorizeHumanProjection(ctx, w, ProjectionIntentEnrollment{
+			AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID,
+			EnvironmentID: scope.EnvironmentID, SubjectID: scope.SubjectID, PrimaryClientID: h.authority.vaultClients[scope.ClientID],
+		}) {
+			return
+		}
 	}
 	candidate, err := h.authority.ReadCandidate(ctx, packet.ProjectionCandidateRequest)
 	if errors.Is(err, vaultkv.ErrInvalid) {
@@ -349,8 +391,12 @@ func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.
 }
 
 func (h *projectionAuthorityHandler) allowsCandidate(peer string, selector ProjectionCandidateSelector) bool {
+	project := RoleProject{AccountID: selector.AccountID, ProjectID: selector.ProjectID}
+	if _, installed := h.projects[project]; !installed || h.isNativeWorkloadPeer(peer) {
+		return false
+	}
 	if _, scoped := h.projectReconcilers[peer]; !scoped {
-		return true
+		return !h.isHumanReconciler(peer)
 	}
 	_, allowed := h.projectEnrollments[peer][ProjectProjectionScope{AccountID: selector.AccountID, ProjectID: selector.ProjectID,
 		SubjectID: selector.SubjectID, PrimaryClientID: h.authority.vaultClients[selector.ClientID]}]

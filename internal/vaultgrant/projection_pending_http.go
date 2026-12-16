@@ -84,7 +84,8 @@ func (h *projectionAuthorityHandler) servePendingCandidates(ctx context.Context,
 		return
 	}
 	_, staticallyEnrolled := h.discovery.enrollments[packet.Scope]
-	if !h.authorizeProjectionDiscovery(ctx, w, peer, packet.Scope, staticallyEnrolled) {
+	_, staticPeer := h.discovery.peers[peer]
+	if !h.authorizeProjectionDiscovery(ctx, w, peer, packet.Scope, staticPeer && staticallyEnrolled) {
 		return
 	}
 	candidates, err := h.authority.readPendingCandidates(ctx, packet.PendingProjectionRequest)
