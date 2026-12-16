@@ -48,8 +48,8 @@ def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
     name = "openbao-shamir"
     namespace = "prt-openbao"
     policy_name = "iori-openbao-shamir-create"
-    require(len(documents) == 5 and set(resources) == {
-        ("ConfigMap", "openbao-ca"), ("Role", name), ("RoleBinding", name),
+    require(len(documents) == 6 and set(resources) == {
+        ("ConfigMap", "openbao-ca"), ("ConfigMap", "openbao-pki"), ("Role", name), ("RoleBinding", name),
         ("ValidatingAdmissionPolicy", policy_name), ("ValidatingAdmissionPolicyBinding", policy_name),
     }, "unexpected OpenBao provider materials")
     ca = resources["ConfigMap", "openbao-ca"]
@@ -60,12 +60,15 @@ def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
     require(not ca.get("data") and not ca.get("immutable") and ca["metadata"]["annotations"] == ownership
             and ca["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "Helm"},
             "first install must reserve an empty public CA ConfigMap")
+    pki = resources["ConfigMap", "openbao-pki"]
+    require(not pki.get("data") and not pki.get("immutable") and pki["metadata"]["annotations"] == ownership
+            and pki["metadata"]["namespace"] == namespace, "first install must reserve an empty PKI ConfigMap")
     role, binding = resources["Role", name], resources["RoleBinding", name]
     require(all(item["metadata"]["namespace"] == namespace for item in (ca, role, binding))
             and role["rules"] == [
                 {"apiGroups": [""], "resources": ["secrets"], "resourceNames": [name], "verbs": ["get", "patch"]},
                 {"apiGroups": [""], "resources": ["secrets"], "verbs": ["create"]},
-                {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-ca"], "verbs": ["get", "patch"]},
+                {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-ca", "openbao-pki"], "verbs": ["get", "patch"]},
             ]
             and binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}
             and binding["subjects"] == [{"kind": "ServiceAccount", "name": "openbao", "namespace": namespace}],
@@ -133,10 +136,13 @@ def verify_provider_tls(root):
     for lookup, field in (
         ('lookup "cert-manager.io/v1" "Certificate" $namespace $name', "certificate"),
         ('lookup "v1" "Secret" $namespace $tlsName', "secret"),
-        ('lookup "v1" "ConfigMap" .Release.Namespace "openbao-ca"', "ca"),
+        ('lookup "v1" "ConfigMap" $.Release.Namespace $name', "ca"),
     ):
         require(body.count(lookup) == 1, "the scoped provider TLS lookup changed")
-        body = body.replace(lookup, "get .Values.lookupFixture " + json.dumps(field))
+        if field == "ca":
+            body = body.replace(lookup, 'get $.Values.lookupFixture (ternary "ca" "pki" (eq $name "openbao-ca"))')
+        else:
+            body = body.replace(lookup, "get .Values.lookupFixture " + json.dumps(field))
     template.write_text(body)
     schema = fixture / "values.schema.json"
     parameters = json.loads(schema.read_bytes())
@@ -165,11 +171,13 @@ def verify_provider_tls(root):
         require(any(volume.get("secret", {}).get("secretName") == tls for volume in volumes),
                 "upstream workload does not mount the issued TLS Secret directly")
         if profile == "openbao":
-            bootstrap = next(volume for volume in volumes if volume["name"] == "bootstrap")
-            configmaps = [source["configMap"] for source in bootstrap["projected"]["sources"]]
-            require({item["name"] for item in configmaps} == {"openbao-iori-jwt-bootstrap", "openbao-iori-d5-bootstrap"}
-                    and all(item.get("optional") is True for item in configmaps),
-                    "bootstrap plans must be optional mounts so an initialized OpenBao can unseal")
+            require(not any(v["name"] == "bootstrap" for v in volumes), "initial root must not consume application plans")
+            reviewer = {obj["kind"]: obj for obj in overlay["extraObjects"] if obj["metadata"]["name"] == "prt-openbao-token-review"}
+            require(reviewer["ClusterRole"]["rules"] == [
+                {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]},
+            ] and reviewer["ClusterRoleBinding"]["subjects"] == [
+                {"kind": "ServiceAccount", "name": "openbao", "namespace": "prt-openbao"},
+            ], "OpenBao requires limited Kubernetes TokenReview access")
 
         ca_key, ca_pem = root / f"{profile}-fixture-ca.key", root / f"{profile}-fixture-ca.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",

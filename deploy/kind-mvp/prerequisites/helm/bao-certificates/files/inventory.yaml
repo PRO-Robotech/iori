@@ -1,0 +1,40 @@
+prt-iori:
+  certificates:
+    kaname-internal:
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
+    iori-server:
+      usage: server auth
+      dnsNames:
+        - iori-api
+        - iori-api.prt-iori.svc
+        - iori-api.prt-iori.svc.cluster.local
+  peerTrust:
+    - kaname-server
+    - openbao-server
+prt-kaname:
+  certificates:
+    kaname-server:
+      usage: server auth
+      dnsNames:
+        - kaname
+        - kaname.prt-kaname.svc
+        - kaname.prt-kaname.svc.cluster.local
+    kaname-login-edge:
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
+  peerTrust:
+    - kaname-internal
+    - openbao-server
+prt-openbao:
+  certificates:
+    openbao-server:
+      usage: server auth
+      dnsNames:
+        - openbao
+        - openbao.prt-openbao.svc
+        - openbao.prt-openbao.svc.cluster.local
+  peerTrust:
+    - kaname-server

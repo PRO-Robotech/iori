@@ -65,7 +65,7 @@ func TestOpenBaoPostStartInitializesPersistsAndRestarts(t *testing.T) {
 			if !bound {
 				t.Fatal("the five original shares were not sealed to the actual storage identity")
 			}
-			if err := bao.start(t.Context(), api, func() ([]baoRequest, error) {
+			if err := bao.start(t.Context(), api, func() (initialSetup, error) {
 				t.Fatal("starting from persisted shares must not read application setup")
 				return nil, nil
 			}); err != nil {
@@ -145,9 +145,9 @@ func TestOpenBaoPostStartDoesNotCreateAfterAnInvalidSecretRead(t *testing.T) {
 	}
 }
 
-func TestOpenBaoPostStartRequiresTheApplicationPlanForFirstInit(t *testing.T) {
+func TestOpenBaoPostStartValidatesTheFoundationBeforeFirstInit(t *testing.T) {
 	f, bao, api := newShamirFixture(t)
-	err := bao.start(t.Context(), api, func() ([]baoRequest, error) {
+	err := bao.start(t.Context(), api, func() (initialSetup, error) {
 		return nil, errors.New("bootstrap plan unavailable")
 	})
 	f.checkError(t, err, "bootstrap plan unavailable")
@@ -217,9 +217,7 @@ func TestOpenBaoPostStartRevokesRootWithCanceledConfigurationContext(t *testing.
 	f.failPath = "sys/mounts/iori-kv"
 	f.cancelConfiguration = cancel
 	f.mu.Unlock()
-	f.checkError(t, bao.start(ctx, api, func() ([]baoRequest, error) {
-		return fixtureBaoRequests(), nil
-	}), "local OpenBao listener unavailable")
+	f.checkError(t, bao.start(ctx, api, fixtureSetup(bao, fixtureBaoRequests())), "local OpenBao listener unavailable")
 	f.checkEvents(t, []string{"create", "patch initializing", "read initializing", "init", "patch pending", "read pending", "unseal 1", "unseal 2", "unseal 3", "POST sys/mounts/iori-kv", "revoke"})
 }
 
@@ -227,7 +225,13 @@ func runBaoStart(t *testing.T, bao baoClient, api *kubernetesAPI, plan []baoRequ
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	return bao.start(ctx, api, func() ([]baoRequest, error) { return plan, nil })
+	return bao.start(ctx, api, fixtureSetup(bao, plan))
+}
+
+func fixtureSetup(bao baoClient, plan []baoRequest) func() (initialSetup, error) {
+	return func() (initialSetup, error) {
+		return func(ctx context.Context, token string) error { return bao.configure(ctx, plan, token) }, nil
+	}
 }
 
 type shamirFixture struct {

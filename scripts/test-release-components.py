@@ -32,12 +32,7 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
-V52_HELM_ADDITIONS = (
-    "deploy/iori/templates/_workload-observation.tpl",
-    "deploy/iori/templates/workload-observation.yaml",
-    "deploy/iori/tests/assignment_controller.py",
-    "deploy/iori/tests/workload_observation.py",
-)
+V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
@@ -292,7 +287,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.metadata["version"], 52)
         for asset in V52_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
-            (self.bundle / asset).unlink()
+            path = self.bundle / asset
+            path.unlink()
+            for directory in path.parents:
+                if directory == self.bundle or any(directory.iterdir()):
+                    break
+                directory.rmdir()
         self.remove_last_migration(VAULT_HUMAN_PROJECTION_MIGRATION, "vaultHumanProjectionSQL")
         self.metadata["version"] = 51
         self.update_bundle()
@@ -1590,6 +1590,28 @@ class ReleaseComponentsTest(unittest.TestCase):
         rejected = self.verify()
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("release requires the Vault human projection migration", rejected.stderr)
+
+    def test_v52_pins_the_kaname_chart_and_every_stock_chart(self):
+        self.assertEqual(self.metadata["siteAssets"][V45_KANAME_INSTALLATION]["sha256"],
+                         "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4")
+        base = "deploy/kind-mvp/prerequisites"
+        pins = (self.bundle / base / "artifacts.tsv").read_text().splitlines()
+        expected = {line.split("\t")[0]: line.split("\t")[3] for line in pins
+                    if not line.startswith("#") and line.split("\t")[0].endswith(".tgz")}
+        self.assertEqual(len(expected), 7)
+        for filename, digest in expected.items():
+            name = f"{base}/helm/{filename}"
+            with self.subTest(chart=filename):
+                self.assertEqual(self.metadata["siteAssets"][name]["sha256"], digest)
+                self.assertEqual(hashlib.sha256((self.bundle / name).read_bytes()).hexdigest(), digest)
+        for name in ("deploy/iori/templates/_workload-observation.tpl", "deploy/iori/templates/workload-observation.yaml",
+                     "deploy/iori/tests/assignment_controller.py", "deploy/iori/tests/workload_observation.py",
+                     f"{base}/helm/bao-agent-keys/templates/initializer.yaml", f"{base}/openbao-kind.yaml",
+                     f"{base}/helm/bao-certificates/templates/certificates.yaml",
+                     f"{base}/helm/kind-certificates/files/inventory.yaml", f"{base}/helm/jetstack.gpg",
+                     f"{base}/helm/cert-manager-v1.21.3.tgz.prov"):
+            self.assertIn(name, self.metadata["siteAssets"])
+        self.assertEqual(self.verify().returncode, 0)
 
     def test_v52_kind_release_excludes_hosted_signature_services(self):
         self.assert_packaged_helm_assets(V50_HELM_ADDITIONS + V51_HELM_ADDITIONS + V52_HELM_ADDITIONS)

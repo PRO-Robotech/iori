@@ -1,0 +1,151 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"encoding/json"
+	"fmt"
+	"maps"
+	"reflect"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/platformsecrets"
+)
+
+func TestOpenBaoFoundationPlan(t *testing.T) {
+	plan, err := foundationPlan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan) != 20 {
+		t.Fatalf("got %d foundation requests, want 20", len(plan))
+	}
+
+	checkFoundationRequest(t, plan[0], "sys/auth/k8s-kind", `{"type":"kubernetes"}`)
+	checkFoundationRequest(t, plan[1], "auth/k8s-kind/config",
+		`{"kubernetes_host":"https://kubernetes.default.svc:443","disable_local_ca_jwt":false}`)
+	checkFoundationRequest(t, plan[2], "sys/mounts/platform-secrets", `{"type":"kv","options":{"version":"2"}}`)
+	checkFoundationRequest(t, plan[3], "platform-secrets/config", `{"cas_required":true}`)
+
+	services := []struct {
+		name           string
+		serviceAccount string
+		paths          []string
+	}{
+		{"iori", "iori-api", []string{
+			"prt-iori/preconditions/v1", "prt-iori/cursors/v1", "prt-iori/vault-digests/v1",
+			"prt-iori/cli-session/v1", "prt-iori/vault-route-body/v1",
+		}},
+		{"kaname", "kaname", []string{
+			"prt-kaname/jwks-encryption/v1", "prt-kaname/second-factor-encryption/v1",
+		}},
+		{"envoy", "envoy-gateway", []string{"prt-envoy/envoy-oidc/v1"}},
+	}
+	for i, service := range services {
+		reader := make(map[string]string)
+		initializer := make(map[string]string)
+		for _, path := range service.paths {
+			reader["platform-secrets/data/"+path] = `"read"`
+			initializer["platform-secrets/data/"+path] = `"create", "read"`
+			initializer["platform-secrets/metadata/"+path] = `"read"`
+		}
+
+		t.Run(service.name, func(t *testing.T) {
+			start := 4 + i*4
+			namespace := "prt-" + service.name
+			checkFoundationRole(t, plan[start:start+2], service.name+"-reader", namespace, service.serviceAccount, reader)
+			checkFoundationRole(t, plan[start+2:start+4], service.name+"-initializer", namespace, service.serviceAccount+"-initializer", initializer)
+		})
+	}
+
+	checkFoundationRole(t, plan[16:18], "iori-proxy-reader", "prt-iori", "iori-proxy", map[string]string{
+		"platform-secrets/data/prt-iori/vault-route-body/v1": `"read"`,
+	})
+	checkFoundationRole(t, plan[18:20], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
+		"platform-secrets/config":                  `"read"`,
+		"auth/k8s-kind/role/iori-reader":           `"read"`,
+		"auth/k8s-kind/role/iori-initializer":      `"read"`,
+		"auth/k8s-kind/role/kaname-reader":         `"read"`,
+		"auth/k8s-kind/role/kaname-initializer":    `"read"`,
+		"auth/k8s-kind/role/envoy-reader":          `"read"`,
+		"auth/k8s-kind/role/envoy-initializer":     `"read"`,
+		"auth/k8s-kind/role/iori-proxy-reader":     `"read"`,
+		"auth/k8s-kind/role/bao-kaname-server":     `"read"`,
+		"auth/k8s-kind/role/bao-kaname-internal":   `"read"`,
+		"auth/k8s-kind/role/bao-kaname-login-edge": `"read"`,
+		"auth/k8s-kind/role/bao-iori-server":       `"read"`,
+		"auth/k8s-kind/role/bao-openbao-server":    `"read"`,
+	})
+}
+
+func checkFoundationRequest(t *testing.T, request baoRequest, path, payload string) {
+	t.Helper()
+	if request.Path != path {
+		t.Fatalf("got request path %q, want %q", request.Path, path)
+	}
+
+	var got, want map[string]any
+	if err := json.Unmarshal(request.Data, &got); err != nil {
+		t.Fatalf("decode %s payload: %v", path, err)
+	}
+	if err := json.Unmarshal([]byte(payload), &want); err != nil {
+		t.Fatalf("decode expected %s payload: %v", path, err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %s payload %s, want %s", path, request.Data, payload)
+	}
+}
+
+var foundationTestACLRule = regexp.MustCompile(`^path "([a-z0-9/-]+)" \{ capabilities = \[("read"|"create", "read")\] \}$`)
+
+func checkFoundationRole(t *testing.T, requests []baoRequest, name, namespace, serviceAccount string, allowed map[string]string) {
+	t.Helper()
+	policyPath := "sys/policies/acl/" + name
+	if requests[0].Path != policyPath {
+		t.Fatalf("got policy path %q, want %q", requests[0].Path, policyPath)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(requests[0].Data, &payload); err != nil || len(payload) != 1 || payload["policy"] == "" {
+		t.Fatalf("invalid %s payload: %s", policyPath, requests[0].Data)
+	}
+
+	rules := make(map[string]string)
+	for _, line := range strings.Split(strings.TrimSuffix(payload["policy"], "\n"), "\n") {
+		match := foundationTestACLRule.FindStringSubmatch(line)
+		if len(match) != 3 {
+			t.Fatalf("unexpected %s ACL rule %q", policyPath, line)
+		}
+		path, capabilities := match[1], match[2]
+		if _, exists := rules[path]; exists {
+			t.Fatalf("duplicate %s ACL path %s", policyPath, path)
+		}
+		rules[path] = capabilities
+	}
+	if !maps.Equal(rules, allowed) {
+		t.Errorf("got %s ACL %v, want %v", policyPath, rules, allowed)
+	}
+
+	checkFoundationRequest(t, requests[1], "auth/k8s-kind/role/"+name, fmt.Sprintf(`{
+		"bound_service_account_names":[%q],
+		"bound_service_account_namespaces":[%q],
+		"audience":%q,
+		"alias_name_source":"serviceaccount_uid",
+		"token_policies":[%q],
+		"token_no_default_policy":true,
+		"token_ttl":300,
+		"token_max_ttl":300,
+		"token_type":"batch"
+	}`, serviceAccount, namespace, "iori://kind/"+name, name))
+}
+
+func TestOpenBaoFoundationRejectsUnknownAndForeignCatalogKeys(t *testing.T) {
+	for _, key := range []platformsecrets.Key{"prt-iori/*", platformsecrets.KanameJWKSEncryption} {
+		role := FoundationProxyReader().Role
+		if rules, err := foundationSecretRules(role, []platformsecrets.Key{key}, false); err == nil || rules != nil {
+			t.Errorf("role %q accepted unallowed key %q with rules %v", role.Name, key, rules)
+		}
+	}
+}

@@ -1,0 +1,110 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"crypto/rand"
+	"crypto/x509"
+	"errors"
+	"maps"
+	"math/big"
+	"net/url"
+	"testing"
+	"time"
+)
+
+func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
+	_, anchors := kindPKIFixture(t)
+	now := time.Now()
+	if err := validateKindAnchors(anchors, now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if validateKindAnchors(anchors, now.Add(kindPKICATTL)) == nil {
+		t.Fatal("accepted expired issuer")
+	}
+	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "other.pem"} {
+		bad := maps.Clone(anchors)
+		bad[key] = anchors["iori-server.ca.crt"]
+		if validateKindAnchors(bad, now) == nil {
+			t.Fatalf("accepted wrong CA %q", key)
+		}
+	}
+}
+
+func TestBaoCertificateProjection(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	rootKey := kindPKITestKey(t)
+	root := kindPKITestCA(t, kindPKIRootName, 1, 1, now, kindPKIRootTTL, rootKey, nil, rootKey)
+	public := map[string]string{"root.crt": kindPKIPublicPEM(root)}
+	for i, role := range kindPKIRoles {
+		key := kindPKITestKey(t)
+		ca := kindPKITestCA(t, "Iori Kind "+role.name+" CA", int64(10+i), 0, now, kindPKICATTL, key, root, rootKey)
+		public[role.name+".issuer.crt"] = kindPKIPublicPEM(ca)
+		spec := &x509.Certificate{
+			SerialNumber: big.NewInt(100), NotBefore: now.Add(-30 * time.Second), NotAfter: now.Add(24 * time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		}
+		if role.service != "" {
+			dns := role.service + "." + role.namespace + ".svc"
+			spec.DNSNames = []string{dns + ".cluster.local", role.service, dns}
+		} else {
+			u, err := url.Parse(role.uri)
+			if err != nil {
+				t.Fatal(err)
+			}
+			spec.URIs = []*url.URL{u}
+			spec.ExtKeyUsage[0] = x509.ExtKeyUsageClientAuth
+		}
+		issue := func(template *x509.Certificate) string {
+			raw, err := x509.CreateCertificate(rand.Reader, template, ca, &kindPKITestKey(t).PublicKey, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cert, err := x509.ParseCertificate(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return kindPKIPublicPEM(cert)
+		}
+		leaf := issue(spec)
+		public[role.name+".crt"] = leaf + kindPKIPublicPEM(ca)
+		if !validKindLeaf([]byte(leaf), role, ca, root, now) || !validKindLeaf([]byte(public[role.name+".crt"]+public["root.crt"]), role, ca, root, now) {
+			t.Fatalf("refused valid %s chain", role.name)
+		}
+		for _, edit := range []func(*x509.Certificate){
+			func(c *x509.Certificate) { c.Subject.CommonName = "arbitrary" },
+			func(c *x509.Certificate) { c.DNSNames = append(c.DNSNames, "*.svc") },
+			func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageAny} },
+			func(c *x509.Certificate) { c.NotAfter = now.Add(48 * time.Hour) },
+			func(c *x509.Certificate) { c.EmailAddresses = []string{"other@example.com"} },
+		} {
+			bad := *spec
+			edit(&bad)
+			if validKindLeaf([]byte(issue(&bad)), role, ca, root, now) {
+				t.Fatalf("accepted invalid %s identity", role.name)
+			}
+		}
+		for _, bad := range []string{leaf + "garbage", leaf + public["root.crt"], leaf + leaf, "-----BEGIN CERTIFICATE-----\n" + leaf} {
+			if validKindLeaf([]byte(bad), role, ca, root, now) {
+				t.Fatalf("accepted malformed %s chain", role.name)
+			}
+		}
+	}
+	read := func(name string) ([]byte, error) {
+		value, ok := public[name]
+		if !ok {
+			return nil, errors.New("missing public file")
+		}
+		return []byte(value), nil
+	}
+	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao"} {
+		if err := verifyBaoCertificates(ns, now.Add(time.Hour), read); err != nil {
+			t.Fatal(err)
+		}
+	}
+	public["kaname-internal.issuer.crt"] = public["kaname-login-edge.issuer.crt"]
+	if verifyBaoCertificates("prt-iori", now, read) == nil || verifyBaoCertificates("foreign", now, read) == nil {
+		t.Fatal("wrong boundary accepted")
+	}
+}

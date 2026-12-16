@@ -83,28 +83,36 @@
 {{- if not (semverCompare ">=1.30.0-0" .Capabilities.KubeVersion.Version) -}}
   {{- fail "The openbao profile requires Kubernetes 1.30 for the Shamir admission policy." -}}
 {{- end -}}
-{{- $ca := lookup "v1" "ConfigMap" .Release.Namespace "openbao-ca" | default dict -}}
+{{- $pkiKeys := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" "iori-server.ca.crt" "openbao-server.ca.crt" -}}
+{{- range $name, $keys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
+{{- $ca := lookup "v1" "ConfigMap" $.Release.Namespace $name | default dict -}}
 {{- $stored := $ca.data | default dict -}}
 {{- with $ca -}}
   {{- $metadata := .metadata | default dict -}}
   {{- $annotations := $metadata.annotations | default dict -}}
   {{- $labels := $metadata.labels | default dict -}}
-  {{- if not (and (eq $metadata.name "openbao-ca") (eq $metadata.namespace "prt-openbao")
+  {{- if not (and (eq $metadata.name $name) (eq $metadata.namespace "prt-openbao")
                   $metadata.uid $metadata.resourceVersion (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
                   (eq (get $annotations "meta.helm.sh/release-name") "openbao-materials")
                   (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")
                   (eq (get $labels "app.kubernetes.io/managed-by") "Helm") (empty .binaryData)) -}}
-    {{- fail "Cannot reuse ConfigMap prt-openbao/openbao-ca without its OpenBao materials owner." -}}
+    {{- fail (printf "Cannot reuse ConfigMap prt-openbao/%s without its OpenBao materials owner." $name) -}}
   {{- end -}}
-  {{- if or (and .immutable (not (and (eq (len $stored) 1) (hasPrefix "-----BEGIN CERTIFICATE-----\n" (get $stored "ca.crt")))))
-            (and (not .immutable) (not (empty $stored))) -}}
-    {{- fail "ConfigMap prt-openbao/openbao-ca must be an empty reservation or an immutable public CA." -}}
+  {{- if or (and .immutable (ne (len $stored) (len $keys))) (and (not .immutable) (not (empty $stored))) -}}
+    {{- fail (printf "ConfigMap prt-openbao/%s must be an empty reservation or an immutable public CA." $name) -}}
+  {{- end -}}
+  {{- if .immutable -}}
+    {{- range $key := $keys -}}
+      {{- if not (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` (get $stored $key | trim)) -}}
+        {{- fail (printf "Expected public CA in prt-openbao/%s %s." $name $key) -}}
+      {{- end -}}
+    {{- end -}}
   {{- end -}}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: openbao-ca
+  name: {{ $name }}
   namespace: prt-openbao
   labels:
     app.kubernetes.io/managed-by: Helm
@@ -114,9 +122,12 @@ metadata:
 {{- if $ca.immutable }}
 immutable: true
 data:
-  ca.crt: {{ get $stored "ca.crt" | quote }}
+  {{- range $key := $keys }}
+  {{ $key }}: {{ get $stored $key | quote }}
+  {{- end }}
 {{- end }}
 ---
+{{ end -}}
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -181,7 +192,7 @@ rules:
     verbs: [create]
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [openbao-ca]
+    resourceNames: [openbao-ca, openbao-pki]
     verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

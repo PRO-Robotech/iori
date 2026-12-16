@@ -72,8 +72,21 @@ func OpenBaoPostStart(ctx context.Context) error {
 	}
 	bao := baoClient{"https://127.0.0.1:8200", newAPIClient(roots, "openbao.prt-openbao.svc.cluster.local")}
 	defer bao.http.CloseIdleConnections()
-	if err := bao.start(ctx, api, func() ([]baoRequest, error) {
-		return readBootstrapPlan("/etc/iori-bootstrap")
+	if err := bao.start(ctx, api, func() (initialSetup, error) {
+		plan, err := foundationPlan()
+		if err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, token string) error {
+			if err := bao.configure(ctx, plan, token); err != nil {
+				return err
+			}
+			anchors, err := bao.prepareKindPKI(ctx, token)
+			if err != nil {
+				return err
+			}
+			return api.publishPublicTrust(ctx, "openbao-pki", anchors)
+		}, nil
 	}); err != nil {
 		return err
 	}
@@ -293,7 +306,9 @@ func (b baoClient) unseal(ctx context.Context, data projectedFiles) (baoStatus, 
 	return s, nil
 }
 
-func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func() ([]baoRequest, error)) error {
+type initialSetup func(context.Context, string) error
+
+func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func() (initialSetup, error)) error {
 	var s baoStatus
 	var err error
 	for {
@@ -330,9 +345,12 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func()
 		}
 		return nil
 	}
-	plan, err := prepare()
+	setup, err := prepare()
 	if err != nil {
 		return err
+	}
+	if setup == nil {
+		return errors.New("missing OpenBao foundation")
 	}
 	// Confirm the storage state immediately before attempting any write.
 	s, err = b.status(ctx)
@@ -391,7 +409,7 @@ func (b baoClient) start(ctx context.Context, api *kubernetesAPI, prepare func()
 	if init.Root == "" || strings.ContainsAny(init.Root, " \t\n\r") {
 		return errors.New("no initial OpenBao configuration authority")
 	}
-	setupErr := b.configure(ctx, plan, init.Root)
+	setupErr := setup(ctx, init.Root)
 	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	revokeErr := b.call(revokeCtx, http.MethodPost, "auth/token/revoke-self", init.Root, []byte("{}"), nil)

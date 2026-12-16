@@ -1,0 +1,6 @@
+apiVersion: v2
+name: bao-agent-keys
+description: First-start initialization of platform keys in OpenBao for the Iori Kind installation
+type: application
+version: 0.1.0
+kubeVersion: ">=1.29.0-0"

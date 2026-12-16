@@ -236,13 +236,16 @@ class ChartTest(unittest.TestCase):
                          ["/var/run/iori/hook/iori-adapter", "openbao-post-start"])
         mounts = {volume["name"]: volume for volume in server["volumeMounts"]}
         self.assertEqual(mounts["iori-hook"], {"name": "iori-hook", "mountPath": "/var/run/iori/hook", "readOnly": True})
-        self.assertEqual(mounts["bootstrap"], {"name": "bootstrap", "mountPath": "/etc/iori-bootstrap", "readOnly": True})
+        self.assertNotIn("bootstrap", mounts)
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
         self.assertIn("emptyDir", volumes["iori-hook"])
         self.assertNotIn("seal-key", volumes)
-        self.assertEqual(volumes["bootstrap"]["projected"]["sources"], [
-            {"configMap": {"name": "openbao-iori-jwt-bootstrap", "items": [{"key": "bootstrap-requests.json", "path": "jwt.json"}]}},
-            {"configMap": {"name": "openbao-iori-d5-bootstrap", "items": [{"key": "bootstrap-requests.json", "path": "d5.json"}]}},
+        self.assertNotIn("bootstrap", volumes)
+        self.assertEqual(resources["ClusterRole", "prt-openbao-token-review"]["rules"], [{
+            "apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"],
+        }])
+        self.assertEqual(resources["ClusterRoleBinding", "prt-openbao-token-review"]["subjects"], [
+            {"kind": "ServiceAccount", "namespace": "prt-openbao", "name": "openbao"},
         ])
 
         tag_only = subprocess.run([*args, "ioriAdapterImage=registry.example.test/iori-adapter:latest"],

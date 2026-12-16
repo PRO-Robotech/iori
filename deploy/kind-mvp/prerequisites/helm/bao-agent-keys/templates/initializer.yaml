@@ -1,0 +1,249 @@
+{{- $name := "bao-agent-keys" -}}
+{{- $stateName := "bao-agent-keys-state" -}}
+{{- $configName := "bao-agent-keys-config" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $accounts := dict "prt-iori" "iori-api-initializer" "prt-kaname" "kaname-initializer" "prt-envoy" "envoy-gateway-initializer" -}}
+{{- $serviceAccount := get $accounts $namespace -}}
+{{- if not (and (eq .Release.Name $name) $serviceAccount) -}}
+  {{- fail "bao-agent-keys requires release bao-agent-keys in prt-iori, prt-kaname or prt-envoy" -}}
+{{- end -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "bao-agent-keys.adapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+{{- $ca := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" | default dict -}}
+{{- $caMeta := $ca.metadata | default dict -}}
+{{- $caAnnotations := $caMeta.annotations | default dict -}}
+{{- $caLabels := $caMeta.labels | default dict -}}
+{{- if not (and $ca.immutable (eq $caMeta.name "openbao-ca") (eq $caMeta.namespace "prt-openbao")
+                (not $caMeta.deletionTimestamp) (empty $caMeta.ownerReferences) (empty $ca.binaryData)
+                (eq (get $caAnnotations "meta.helm.sh/release-name") "openbao-materials")
+                (eq (get $caAnnotations "meta.helm.sh/release-namespace") "prt-openbao")
+                (eq (get $caLabels "app.kubernetes.io/managed-by") "Helm")) -}}
+  {{- fail "ConfigMap prt-openbao/openbao-ca must be immutable and owned by Helm release openbao-materials" -}}
+{{- end -}}
+{{- $caData := $ca.data | default dict -}}
+{{- $pem := get $caData "ca.crt" -}}
+{{- if not (and (eq (len $caData) 1) (kindIs "string" $pem)
+                (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` (trim $pem))) -}}
+  {{- fail "ConfigMap prt-openbao/openbao-ca must contain only public PEM ca.crt" -}}
+{{- end -}}
+{{- $state := lookup "v1" "ConfigMap" $namespace $stateName | default dict -}}
+{{- if $state -}}
+  {{- $metadata := $state.metadata | default dict -}}
+  {{- $annotations := $metadata.annotations | default dict -}}
+  {{- $labels := $metadata.labels | default dict -}}
+  {{- $data := $state.data | default dict -}}
+  {{- if not (and $state.immutable (eq $metadata.name $stateName) (eq $metadata.namespace $namespace)
+                  (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences) (empty $state.binaryData)
+                  (eq (get $annotations "meta.helm.sh/release-name") $name)
+                  (eq (get $annotations "meta.helm.sh/release-namespace") $namespace)
+                  (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
+                  (deepEqual $data (dict "phase" "ready" "format" "1"))) -}}
+    {{- fail (printf "ConfigMap %s/%s must be an immutable ready state owned by Helm release %s" $namespace $stateName $name) -}}
+  {{- end -}}
+{{- else if not .Release.IsInstall -}}
+  {{- fail (printf "ConfigMap %s/%s is required on upgrade" $namespace $stateName) -}}
+{{- end -}}
+{{- $role := printf "%s-initializer" (trimPrefix "prt-" $namespace) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $stateName }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ $name }}
+    meta.helm.sh/release-namespace: {{ $namespace }}
+    helm.sh/resource-policy: keep
+{{- if $state }}
+immutable: true
+data:
+  phase: ready
+  format: "1"
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $configName }}
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  ca.crt: {{ $pem | quote }}
+  agent.hcl: |
+    log_level = "warn"
+
+    vault {
+      address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+      ca_cert = "/etc/iori/bao-agent/ca.crt"
+      retry {
+        num_retries = -1
+      }
+    }
+
+    auto_auth {
+      method "kubernetes" {
+        mount_path = "auth/k8s-kind"
+        config = {
+          role = {{ $role | quote }}
+          token_path = "/var/run/iori/bao-agent-auth/token"
+        }
+      }
+    }
+
+    api_proxy {
+      use_auto_auth_token = "force"
+    }
+
+    listener "unix" {
+      address = "/var/run/iori/bao-agent/initializer.sock"
+      socket_mode = "0600"
+      socket_user = "65532"
+      socket_group = "65532"
+      tls_disable = true
+      require_request_header = true
+    }
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $serviceAccount }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $stateName }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $serviceAccount }}
+    namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/name: {{ $name }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: {{ $name }}
+    spec:
+      serviceAccountName: {{ $serviceAccount }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: openbao-agent
+          image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+          imagePullPolicy: IfNotPresent
+          command: [/usr/bin/bao]
+          args: [agent, -config=/etc/iori/bao-agent/agent.hcl]
+          restartPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: /etc/iori/bao-agent
+              readOnly: true
+            - name: agent-auth
+              mountPath: /var/run/iori/bao-agent-auth
+              readOnly: true
+            - name: agent-socket
+              mountPath: /var/run/iori/bao-agent
+      containers:
+        - name: initializer
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [initialize-platform-keys, {{ $namespace | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-socket
+              mountPath: /var/run/iori/bao-agent
+              readOnly: true
+            - name: kube-api
+              mountPath: /var/run/iori/kind-identity/kubernetes
+              readOnly: true
+      volumes:
+        - name: agent-socket
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: agent-config
+          configMap:
+            name: {{ $configName }}
+        - name: agent-auth
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: {{ printf "iori://kind/%s" $role | quote }}
+                  expirationSeconds: 600
+                  path: token
+        - name: kube-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  expirationSeconds: 600
+                  path: token
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt

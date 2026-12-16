@@ -41,20 +41,6 @@ server:
               name: kube-root-ca.crt
               items:
                 - {key: ca.crt, path: ca.crt}
-    - name: bootstrap
-      projected:
-        defaultMode: 0440
-        sources:
-          - configMap:
-              name: openbao-iori-jwt-bootstrap
-              optional: true
-              items:
-                - {key: bootstrap-requests.json, path: jwt.json}
-          - configMap:
-              name: openbao-iori-d5-bootstrap
-              optional: true
-              items:
-                - {key: bootstrap-requests.json, path: d5.json}
   volumeMounts:
     - name: mvp-tls
       mountPath: /etc/iory-tls
@@ -67,11 +53,26 @@ server:
     - name: hook-access
       mountPath: /var/run/iori/kind-identity/kubernetes
       readOnly: true
-    - name: bootstrap
-      mountPath: /etc/iori-bootstrap
-      readOnly: true
 
 extraObjects:
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRole
+    metadata:
+      name: prt-openbao-token-review
+    rules:
+      - apiGroups: [authentication.k8s.io]
+        resources: [tokenreviews]
+        verbs: [create]
+  - apiVersion: rbac.authorization.k8s.io/v1
+    kind: ClusterRoleBinding
+    metadata:
+      name: prt-openbao-token-review
+    roleRef:
+      apiGroup: rbac.authorization.k8s.io
+      kind: ClusterRole
+      name: prt-openbao-token-review
+    subjects:
+      - {kind: ServiceAccount, name: openbao, namespace: prt-openbao}
   - apiVersion: networking.k8s.io/v1
     kind: NetworkPolicy
     metadata:
@@ -89,6 +90,27 @@ extraObjects:
             - protocol: TCP
               port: 8200
           from:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-cert-manager
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: cert-manager
+                  app.kubernetes.io/instance: cert-manager
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-openbao
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: openbao-platform-controller
+            - namespaceSelector:
+                matchExpressions:
+                  - key: kubernetes.io/metadata.name
+                    operator: In
+                    values: [prt-iori, prt-kaname, prt-envoy]
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: bao-agent-keys
             - namespaceSelector:
                 matchLabels:
                   kubernetes.io/metadata.name: prt-iori

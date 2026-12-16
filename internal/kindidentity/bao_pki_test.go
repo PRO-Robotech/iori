@@ -1,0 +1,372 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const kindPKITestToken = "first-initialization-credential"
+
+type kindPKITestStep struct {
+	method string
+	path   string
+	fields map[string]any
+	reply  map[string]any
+}
+
+func TestPrepareKindPKI(t *testing.T) {
+	steps, want := kindPKIFixture(t)
+	bao, calls := serveKindPKIFixture(t, steps)
+	anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(anchors, want) {
+		t.Fatalf("unexpected public trust anchors: got %d, want %d", len(anchors), len(want))
+	}
+	if got := calls.Load(); got != int32(len(steps)) {
+		t.Fatalf("OpenBao requests = %d, want %d", got, len(steps))
+	}
+}
+
+func TestPrepareKindPKIStopsOnInvalidCA(t *testing.T) {
+	tests := []struct {
+		name string
+		step int
+		edit func([]kindPKITestStep)
+		want string
+	}{
+		{
+			name: "private key returned", step: 1, want: "invalid OpenBao Kind root CA",
+			edit: func(steps []kindPKITestStep) { steps[1].reply["private_key"] = "unexpected-private-key" },
+		},
+		{
+			name: "invalid issuer reference", step: 1, want: "invalid OpenBao Kind root CA",
+			edit: func(steps []kindPKITestStep) { steps[1].reply["issuer_id"] = "../foreign" },
+		},
+		{
+			name: "CSR for different subject", step: 3, want: "invalid intermediate CA certificate request",
+			edit: func(steps []kindPKITestStep) { steps[3].reply["csr"] = steps[12].reply["csr"] },
+		},
+		{
+			name: "unverified CSR signature", step: 3, want: "invalid intermediate CA certificate request",
+			edit: func(steps []kindPKITestStep) {
+				block, _ := pem.Decode([]byte(steps[3].reply["csr"].(string)))
+				block.Bytes[len(block.Bytes)-1] ^= 1
+				steps[3].reply["csr"] = string(pem.EncodeToMemory(block))
+			},
+		},
+		{
+			name: "signed CA chain switched", step: 4, want: "invalid signed intermediate CA certificate",
+			edit: func(steps []kindPKITestStep) {
+				intermediate := steps[4].reply["certificate"].(string)
+				steps[4].reply["ca_chain"] = []string{intermediate, intermediate}
+			},
+		},
+		{
+			name: "unsigned CA instead of intermediate", step: 4, want: "invalid signed intermediate CA certificate",
+			edit: func(steps []kindPKITestStep) { steps[4].reply["certificate"] = steps[1].reply["certificate"] },
+		},
+		{
+			name: "issuer attached to foreign key", step: 5, want: "unexpected imported CA issuer binding",
+			edit: func(steps []kindPKITestStep) {
+				steps[5].reply["mapping"].(map[string]string)[kindPKITestID(103)] = kindPKITestID(108)
+			},
+		},
+		{
+			name: "different enabled issuer", step: 7, want: "unexpected persisted intermediate CA",
+			edit: func(steps []kindPKITestStep) { steps[7].reply["issuer_id"] = kindPKITestID(108) },
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			steps, _ := kindPKIFixture(t)
+			tt.edit(steps)
+			bao, calls := serveKindPKIFixture(t, steps[:tt.step+1])
+			anchors, err := bao.prepareKindPKI(t.Context(), kindPKITestToken)
+			if anchors != nil || err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatal("invalid PKI did not fail closed at the expected step")
+			}
+			if strings.Contains(err.Error(), kindPKITestToken) || strings.Contains(err.Error(), "unexpected-private-key") {
+				t.Fatal("OpenBao PKI error contains a credential")
+			}
+			if got := calls.Load(); got != int32(tt.step+1) {
+				t.Fatalf("OpenBao requests = %d, want %d", got, tt.step+1)
+			}
+		})
+	}
+}
+
+func TestKindPKICAVerifiesPathLengthAndLifetime(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		certTTL time.Duration
+		pathLen int
+	}{
+		{name: "unlimited CA delegation", certTTL: 90 * 24 * time.Hour, pathLen: -1},
+		{name: "can sign another CA", certTTL: 90 * 24 * time.Hour, pathLen: 1},
+		{name: "expires too soon", certTTL: 24 * time.Hour, pathLen: 0},
+		{name: "expires too late", certTTL: 365 * 24 * time.Hour, pathLen: 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			key := kindPKITestKey(t)
+			now := time.Now()
+			cert := kindPKITestCA(t, "Iori Kind Test CA", 100, tt.pathLen, now, tt.certTTL, key, nil, key)
+			if _, err := parseKindPKICA(kindPKIPublicPEM(cert), "Iori Kind Test CA", 90*24*time.Hour, 0); err == nil {
+				t.Fatal("CA accepted with unexpected lifetime or path length")
+			}
+		})
+	}
+}
+
+func serveKindPKIFixture(t *testing.T, steps []kindPKITestStep) (baoClient, *atomic.Int32) {
+	t.Helper()
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		index := int(calls.Add(1)) - 1
+		if index >= len(steps) {
+			t.Errorf("unexpected OpenBao request after failed or completed step")
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		step := steps[index]
+		if r.URL.Path != "/v1/"+step.path || r.URL.RawQuery != "" || r.Method != step.method ||
+			r.Header.Get("X-Vault-Token") != kindPKITestToken || r.Header.Get("Content-Type") != "application/json" {
+			t.Errorf("OpenBao step %d did not use %s /v1/%s with the initialization token", index, step.method, step.path)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if step.fields != nil {
+			var got map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+				t.Errorf("invalid JSON request at %s", step.path)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if strings.HasPrefix(step.path, "sys/policies/acl/") {
+				verifyKindPKITestPolicy(t, step.fields, got)
+			} else {
+				gotJSON, _ := json.Marshal(got)
+				wantJSON, _ := json.Marshal(step.fields)
+				if !bytes.Equal(gotJSON, wantJSON) {
+					t.Errorf("request fields did not match OpenBao %s contract", step.path)
+				}
+			}
+		} else if r.ContentLength != 0 {
+			t.Errorf("read request for %s had an unexpected payload", step.path)
+		}
+		if step.reply == nil {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if err := json.NewEncoder(w).Encode(map[string]any{"data": step.reply}); err != nil {
+			t.Errorf("could not encode OpenBao fixture response: %v", err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return baoClient{origin: server.URL, http: server.Client()}, &calls
+}
+
+func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
+	t.Helper()
+	now := time.Now().UTC()
+	rootKey := kindPKITestKey(t)
+	root := kindPKITestCA(t, "Iori Kind Root CA", 1, 1, now, 365*24*time.Hour, rootKey, nil, rootKey)
+	rootPEM := kindPKIPublicPEM(root)
+	anchors := map[string]string{"root.crt": rootPEM}
+	post := func(path string, fields, reply map[string]any) kindPKITestStep {
+		return kindPKITestStep{method: http.MethodPost, path: path, fields: fields, reply: reply}
+	}
+	mount := func(name, ttl string) kindPKITestStep {
+		return post("sys/mounts/"+name, map[string]any{"type": "pki", "config": map[string]string{"max_lease_ttl": ttl}}, nil)
+	}
+	rootID := kindPKITestID(1)
+	steps := []kindPKITestStep{
+		mount("pki-root", "8760h0m0s"),
+		post("pki-root/root/generate/internal", map[string]any{
+			"common_name": "Iori Kind Root CA", "issuer_name": "kind-root", "key_type": "ec", "key_bits": 256,
+			"format": "pem", "ttl": "8760h0m0s", "max_path_length": 1, "exclude_cn_from_sans": true,
+		}, map[string]any{"certificate": rootPEM, "issuing_ca": rootPEM, "issuer_id": rootID, "key_id": kindPKITestID(2)}),
+	}
+	for i, profile := range []struct {
+		name      string
+		namespace string
+		dns       []string
+		uris      []string
+	}{
+		{"kaname-server", "prt-kaname", []string{"kaname", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, []string{}},
+		{"kaname-internal", "prt-iori", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"}},
+		{"kaname-login-edge", "prt-kaname", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"}},
+		{"iori-server", "prt-iori", []string{"iori-api", "iori-api.prt-iori.svc", "iori-api.prt-iori.svc.cluster.local"}, []string{}},
+		{"openbao-server", "prt-openbao", []string{"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"}, []string{}},
+	} {
+		path := "pki-" + profile.name
+		issuerName := "bao-" + profile.name
+		caName := "Iori Kind " + profile.name + " CA"
+		key := kindPKITestKey(t)
+		csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: caName}}, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		csr := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+		cert := kindPKITestCA(t, caName, int64(i+2), 0, now, 90*24*time.Hour, key, root, rootKey)
+		intermediatePEM := kindPKIPublicPEM(cert)
+		anchors[profile.name+".ca.crt"] = intermediatePEM
+		caChain := []string{intermediatePEM, rootPEM}
+		keyID := kindPKITestID(100 + i*5)
+		signerID := kindPKITestID(103 + i*5)
+		parentID := kindPKITestID(104 + i*5)
+		server := len(profile.dns) != 0
+		steps = append(steps,
+			mount(path, "2160h0m0s"),
+			post(path+"/intermediate/generate/internal", map[string]any{
+				"common_name": caName, "key_type": "ec", "key_bits": 256, "format": "pem", "exclude_cn_from_sans": true,
+			}, map[string]any{"csr": csr, "key_id": keyID}),
+			post("pki-root/issuer/"+rootID+"/sign-intermediate", map[string]any{
+				"csr": csr, "common_name": caName, "use_csr_values": false, "exclude_cn_from_sans": true,
+				"format": "pem", "ttl": "2160h0m0s", "max_path_length": 0,
+			}, map[string]any{"certificate": intermediatePEM, "issuing_ca": rootPEM, "ca_chain": caChain}),
+			post(path+"/intermediate/set-signed", map[string]any{"certificate": intermediatePEM + rootPEM}, map[string]any{
+				"imported_issuers": []string{parentID, signerID}, "imported_keys": []string{}, "existing_issuers": []string{},
+				"mapping": map[string]string{parentID: "", signerID: keyID},
+			}),
+			post(path+"/config/issuers", map[string]any{"default": signerID, "default_follows_latest_issuer": false}, nil),
+			kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
+				"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
+			}},
+			post(path+"/roles/"+profile.name, map[string]any{
+				"issuer_ref": signerID, "ttl": "24h", "max_ttl": "24h", "key_type": "ec", "key_bits": 256,
+				"key_usage": []string{"DigitalSignature"}, "require_cn": false, "use_csr_common_name": false, "use_csr_sans": false,
+				"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false, "allow_bare_domains": server,
+				"allowed_domains": profile.dns, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": false,
+				"allow_wildcard_certificates": false, "enforce_hostnames": true, "allow_ip_sans": false, "allowed_uri_sans": profile.uris,
+				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": !server,
+				"code_signing_flag": false, "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
+				"not_before_bound": "forbid", "not_after_bound": "forbid",
+			}, nil),
+			post("sys/policies/acl/"+issuerName, map[string]any{
+				"sign": path + "/sign/" + profile.name, "dns": profile.dns, "uris": profile.uris,
+			}, nil),
+			post("auth/k8s-kind/role/"+issuerName, map[string]any{
+				"bound_service_account_names": []string{issuerName}, "bound_service_account_namespaces": []string{profile.namespace},
+				"audience": "vault://" + profile.namespace + "/" + issuerName, "token_policies": []string{issuerName},
+				"token_type": "batch", "token_ttl": "1m", "token_max_ttl": "1m", "token_no_default_policy": true,
+			}, nil),
+		)
+	}
+	return steps, anchors
+}
+
+func verifyKindPKITestPolicy(t *testing.T, fixture, request map[string]any) {
+	t.Helper()
+	type aclRule struct {
+		Capabilities []string            `json:"capabilities"`
+		Required     []string            `json:"required_parameters"`
+		Allowed      map[string][]string `json:"allowed_parameters"`
+	}
+	var acl struct {
+		Paths map[string]aclRule `json:"path"`
+	}
+	policy, ok := request["policy"].(string)
+	dec := json.NewDecoder(strings.NewReader(policy))
+	dec.DisallowUnknownFields()
+	if !ok || len(request) != 1 || dec.Decode(&acl) != nil || len(acl.Paths) != 2 {
+		t.Error("invalid minimal Issuer ACL")
+		return
+	}
+	health := acl.Paths["sys/health"]
+	if !slices.Equal(health.Capabilities, []string{"read"}) || len(health.Required) != 0 || len(health.Allowed) != 0 {
+		t.Error("Issuer health access exceeded read")
+	}
+	sign := acl.Paths[fixture["sign"].(string)]
+	if !slices.Equal(sign.Capabilities, []string{"update"}) {
+		t.Error("Issuer signing access differed from update")
+	}
+	want := map[string][]string{"csr": {}, "ttl": {}, "common_name": {""}, "ip_sans": {""}, "exclude_cn_from_sans": {"true"}}
+	dns, uris := fixture["dns"].([]string), fixture["uris"].([]string)
+	required := "uri_sans"
+	if len(dns) != 0 {
+		required = "alt_names"
+		want["uri_sans"] = []string{""}
+		want["alt_names"] = []string{
+			dns[0], dns[1], dns[2],
+			dns[0] + "," + dns[1], dns[0] + "," + dns[2], dns[1] + "," + dns[0],
+			dns[1] + "," + dns[2], dns[2] + "," + dns[0], dns[2] + "," + dns[1],
+			strings.Join(dns, ","), strings.Join([]string{dns[0], dns[2], dns[1]}, ","),
+			strings.Join([]string{dns[1], dns[0], dns[2]}, ","), strings.Join([]string{dns[1], dns[2], dns[0]}, ","),
+			strings.Join([]string{dns[2], dns[0], dns[1]}, ","), strings.Join([]string{dns[2], dns[1], dns[0]}, ","),
+		}
+	} else {
+		want["alt_names"] = []string{""}
+		want["uri_sans"] = uris
+	}
+	for _, values := range want {
+		slices.Sort(values)
+	}
+	for _, values := range sign.Allowed {
+		slices.Sort(values)
+	}
+	if !slices.Equal(sign.Required, []string{"csr", required}) || !reflect.DeepEqual(sign.Allowed, want) {
+		t.Error("Issuer signing ACL did not enforce the exact cert-manager request fields and names")
+	}
+}
+
+func kindPKITestCA(t *testing.T, name string, serial int64, pathLen int, now time.Time, ttl time.Duration,
+	key *ecdsa.PrivateKey, parent *x509.Certificate, signer *ecdsa.PrivateKey,
+) *x509.Certificate {
+	t.Helper()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(serial), Subject: pkix.Name{CommonName: name},
+		NotBefore: now.Add(-30 * time.Second), NotAfter: now.Add(ttl),
+		BasicConstraintsValid: true, IsCA: true, MaxPathLen: pathLen, MaxPathLenZero: pathLen == 0,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	if parent == nil {
+		parent = template
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, &key.PublicKey, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func kindPKITestKey(t *testing.T) *ecdsa.PrivateKey {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return key
+}
+
+func kindPKIPublicPEM(cert *x509.Certificate) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw}))
+}
+
+func kindPKITestID(n int) string {
+	return fmt.Sprintf("00000000-0000-4000-8000-%012d", n)
+}

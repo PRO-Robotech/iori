@@ -1,0 +1,159 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/asn1"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+)
+
+func kindRoot(data string, now time.Time) (*x509.Certificate, error) {
+	root, err := trustedKindCA(data, kindPKIRootName, kindPKIRootTTL, 1, now)
+	if err != nil || !bytes.Equal(root.RawIssuer, root.RawSubject) || root.CheckSignatureFrom(root) != nil {
+		return nil, errors.New("invalid OpenBao platform root")
+	}
+	return root, nil
+}
+
+func kindIntermediate(root *x509.Certificate, data, role string, now time.Time) (*x509.Certificate, error) {
+	issuer, err := trustedKindCA(data, "Iori Kind "+role+" CA", kindPKICATTL, 0, now)
+	if err != nil || !bytes.Equal(issuer.RawIssuer, root.RawSubject) || !bytes.Equal(issuer.AuthorityKeyId, root.SubjectKeyId) ||
+		issuer.NotBefore.Before(root.NotBefore) || !issuer.NotAfter.Before(root.NotAfter) ||
+		bytes.Equal(issuer.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) || issuer.CheckSignatureFrom(root) != nil {
+		return nil, fmt.Errorf("invalid OpenBao %s issuer", role)
+	}
+	return issuer, nil
+}
+
+func validateKindAnchors(data map[string]string, now time.Time) error {
+	if len(data) != len(kindPKIRoles)+1 {
+		return errors.New("unexpected OpenBao public PKI inventory")
+	}
+	root, err := kindRoot(data["root.crt"], now)
+	if err != nil {
+		return err
+	}
+	seen := make(map[[sha256.Size]byte]bool)
+	for _, role := range kindPKIRoles {
+		issuer, err := kindIntermediate(root, data[role.name+".ca.crt"], role.name, now)
+		if err != nil {
+			return err
+		}
+		key := sha256.Sum256(issuer.RawSubjectPublicKeyInfo)
+		if seen[key] {
+			return errors.New("OpenBao issuing key shared across roles")
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+// VerifyBaoCertificates runs in a tokenless post-install Job. Only public
+// certificate files are projected. The issuer is pinned independently of the
+// chain supplied by cert-manager.
+func VerifyBaoCertificates(namespace string) error {
+	return verifyBaoCertificates(namespace, time.Now(), func(name string) ([]byte, error) {
+		return readProjected("/var/run/iori/bao-certificates/" + name)
+	})
+}
+
+func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, error)) error {
+	var roles []kindPKIRole
+	for _, role := range kindPKIRoles {
+		if role.namespace == ns {
+			roles = append(roles, role)
+		}
+	}
+	if len(roles) == 0 {
+		return errors.New("unsupported OpenBao certificate namespace")
+	}
+	rootPEM, err := read("root.crt")
+	if err != nil {
+		return errors.New("missing OpenBao platform root")
+	}
+	root, err := kindRoot(string(rootPEM), now)
+	if err != nil {
+		return err
+	}
+	for _, role := range roles {
+		pinned, err := read(role.name + ".issuer.crt")
+		if err != nil {
+			return fmt.Errorf("missing %s issuer", role.name)
+		}
+		issuer, err := kindIntermediate(root, string(pinned), role.name, now)
+		if err != nil {
+			return err
+		}
+		chain, err := read(role.name + ".crt")
+		if err != nil || !validKindLeaf(chain, role, issuer, root, now) {
+			return fmt.Errorf("invalid %s leaf certificate or issuer chain", role.name)
+		}
+	}
+	return nil
+}
+
+func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificate, now time.Time) bool {
+	var leaf *x509.Certificate
+	for index, rest := 0, bytes.TrimSpace(chain); len(rest) != 0; index++ {
+		if index > 2 || !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----\n")) {
+			return false
+		}
+		block, next := pem.Decode(rest)
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			bytes.Count(rest[:len(rest)-len(next)], []byte("-----BEGIN")) != 1 {
+			return false
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || index == 1 && !issuer.Equal(cert) || index == 2 && !root.Equal(cert) {
+			return false
+		}
+		if index == 0 {
+			leaf = cert
+		}
+		rest = bytes.TrimSpace(next)
+	}
+	if leaf == nil || leaf.IsCA || !kindPKIP256(leaf.PublicKey) || !kindPKISubject(leaf.RawSubject, "") ||
+		leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.ExtKeyUsage) != 1 || len(leaf.UnknownExtKeyUsage) != 0 ||
+		leaf.SignatureAlgorithm != x509.ECDSAWithSHA256 || len(leaf.IPAddresses)+len(leaf.EmailAddresses) != 0 ||
+		leaf.NotAfter.Sub(leaf.NotBefore) > 24*time.Hour+2*time.Minute || leaf.NotAfter.After(issuer.NotAfter) ||
+		bytes.Equal(leaf.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) ||
+		bytes.Equal(leaf.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) || !exactKindSANs(leaf, role) {
+		return false
+	}
+	usage := x509.ExtKeyUsageServerAuth
+	if role.uri != "" {
+		usage = x509.ExtKeyUsageClientAuth
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(issuer)
+	chains, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{usage}})
+	return leaf.ExtKeyUsage[0] == usage && err == nil && len(chains) == 1 && len(chains[0]) == 2 && chains[0][1].Equal(issuer)
+}
+
+func exactKindSANs(cert *x509.Certificate, role kindPKIRole) bool {
+	// Reject GeneralName types that x509.ParseCertificate otherwise ignores.
+	for _, ext := range cert.Extensions {
+		if !ext.Id.Equal(asn1.ObjectIdentifier{2, 5, 29, 17}) {
+			continue
+		}
+		var names []asn1.RawValue
+		if rest, err := asn1.Unmarshal(ext.Value, &names); err != nil || len(rest) != 0 || len(names) != len(cert.DNSNames)+len(cert.URIs) {
+			return false
+		}
+	}
+	if role.uri != "" {
+		return len(cert.DNSNames) == 0 && len(cert.URIs) == 1 && cert.URIs[0].String() == role.uri
+	}
+	service := role.service + "." + role.namespace + ".svc"
+	dns := slices.Clone(cert.DNSNames)
+	slices.Sort(dns)
+	return len(cert.URIs) == 0 && slices.Equal(dns, []string{role.service, service, service + ".cluster.local"})
+}

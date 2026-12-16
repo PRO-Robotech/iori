@@ -1,0 +1,207 @@
+{{- $namespace := .Release.Namespace -}}
+{{- $inventory := .Files.Get "files/inventory.yaml" | fromYaml -}}
+{{- $profile := get $inventory $namespace -}}
+{{- if not (and (eq .Release.Name "bao-certificates") $profile) -}}
+  {{- fail "bao-certificates requires release bao-certificates in prt-iori, prt-kaname or prt-openbao" -}}
+{{- end -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "bao-certificates.adapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+{{- $pkiKeys := list "root.crt" -}}
+{{- range $inventory -}}
+  {{- range $role, $_ := .certificates -}}
+    {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $role) -}}
+  {{- end -}}
+{{- end -}}
+{{- $bundles := dict -}}
+{{- range $name, $keys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
+  {{- $ca := lookup "v1" "ConfigMap" "prt-openbao" $name | default dict -}}
+  {{- $metadata := $ca.metadata | default dict -}}
+  {{- $annotations := $metadata.annotations | default dict -}}
+  {{- $labels := $metadata.labels | default dict -}}
+  {{- if not (and $ca.immutable (eq $metadata.name $name) (eq $metadata.namespace "prt-openbao")
+                  (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
+                  (eq (get $annotations "meta.helm.sh/release-name") "openbao-materials")
+                  (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")
+                  (eq (get $labels "app.kubernetes.io/managed-by") "Helm") (empty $ca.binaryData)) -}}
+    {{- fail (printf "ConfigMap prt-openbao/%s must be immutable and owned by Helm release openbao-materials" $name) -}}
+  {{- end -}}
+  {{- $data := $ca.data | default dict -}}
+  {{- if ne (len $data) (len $keys) -}}
+    {{- fail (printf "ConfigMap prt-openbao/%s has unexpected public CA keys" $name) -}}
+  {{- end -}}
+  {{- range $key := $keys -}}
+    {{- if not (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` (get $data $key | trim)) -}}
+      {{- fail (printf "ConfigMap prt-openbao/%s requires a public PEM certificate in %s" $name $key) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $_ := set $bundles $name $data -}}
+{{- end -}}
+{{- $transportCA := get (get $bundles "openbao-ca") "ca.crt" | b64enc -}}
+{{- $pki := get $bundles "openbao-pki" -}}
+{{- $trustName := "bao-certificates-trust" -}}
+{{- $verifyName := "bao-certificates-verify" -}}
+{{- $roles := keys $profile.certificates | sortAlpha -}}
+{{- $trustRoles := concat $roles $profile.peerTrust | sortAlpha -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $trustName }}
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  root.crt: {{ get $pki "root.crt" | quote }}
+  {{- range $role := $trustRoles }}
+  {{- $key := printf "%s.ca.crt" $role }}
+  {{ $key }}: {{ get $pki $key | quote }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bao-certificates-tokenrequest
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    verbs: [create]
+    resourceNames:
+      {{- range $role := $roles }}
+      - bao-{{ $role }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bao-certificates-tokenrequest
+  namespace: {{ $namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: cert-manager
+    namespace: prt-cert-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bao-certificates-tokenrequest
+{{- range $role := $roles }}
+{{- $certificate := get $profile.certificates $role }}
+{{- $identity := printf "bao-%s" $role }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $identity }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $identity }}
+  namespace: {{ $namespace }}
+spec:
+  vault:
+    server: https://openbao.prt-openbao.svc.cluster.local:8200
+    path: pki-{{ $role }}/sign/{{ $role }}
+    caBundle: {{ $transportCA | quote }}
+    auth:
+      kubernetes:
+        mountPath: /v1/auth/k8s-kind
+        role: {{ $identity }}
+        serviceAccountRef:
+          name: {{ $identity }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: tls-{{ $role }}
+  namespace: {{ $namespace }}
+spec:
+  secretName: tls-{{ $role }}
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: {{ $identity }}
+  duration: 24h
+  renewBefore: 8h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+    rotationPolicy: Always
+  usages:
+    - digital signature
+    - {{ $certificate.usage }}
+  {{- with $certificate.dnsNames }}
+  dnsNames: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $certificate.uris }}
+  uris: {{ toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $verifyName }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $verifyName }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 0
+  template:
+    spec:
+      serviceAccountName: {{ $verifyName }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: verify
+          image: {{ $image | quote }}
+          args: [verify-bao-certificates, {{ $namespace | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: certificates
+              mountPath: /var/run/iori/bao-certificates
+              readOnly: true
+      volumes:
+        - name: certificates
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: {{ $trustName }}
+                  items:
+                    - key: root.crt
+                      path: root.crt
+                    {{- range $role := $roles }}
+                    - key: {{ $role }}.ca.crt
+                      path: {{ $role }}.issuer.crt
+                    {{- end }}
+              {{- range $role := $roles }}
+              - secret:
+                  name: tls-{{ $role }}
+                  items:
+                    - key: tls.crt
+                      path: {{ $role }}.crt
+              {{- end }}

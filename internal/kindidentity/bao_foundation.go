@@ -1,0 +1,202 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/PRO-Robotech/iori/internal/platformsecrets"
+)
+
+const (
+	FoundationAuthMount            = "k8s-kind"
+	FoundationKubernetesHost       = "https://kubernetes.default.svc:443"
+	FoundationKubernetesConfigPath = "auth/" + FoundationAuthMount + "/config"
+	FoundationKubernetesRolePrefix = "auth/" + FoundationAuthMount + "/role/"
+	FoundationKVConfigPath         = platformsecrets.Mount + "/config"
+	FoundationTokenTTLSeconds      = 300
+	FoundationTokenType            = "batch"
+	FoundationTokenAliasSource     = "serviceaccount_uid"
+)
+
+type FoundationRole struct {
+	Name           string
+	Namespace      string
+	ServiceAccount string
+}
+
+func (role FoundationRole) Audience() string { return "iori://kind/" + role.Name }
+func (role FoundationRole) Path() string     { return FoundationKubernetesRolePrefix + role.Name }
+
+type FoundationConsumer struct {
+	Reader      FoundationRole
+	Initializer FoundationRole
+	Keys        []platformsecrets.Key
+}
+
+type FoundationKeyReader struct {
+	Role FoundationRole
+	Keys []platformsecrets.Key
+}
+
+func FoundationConsumers() []FoundationConsumer {
+	return []FoundationConsumer{
+		foundationConsumer("prt-iori", "iori-api",
+			platformsecrets.IoriPreconditions, platformsecrets.IoriCursors, platformsecrets.IoriVaultDigests,
+			platformsecrets.IoriCLISession, platformsecrets.IoriVaultRouteBody),
+		foundationConsumer("prt-kaname", "kaname",
+			platformsecrets.KanameJWKSEncryption, platformsecrets.KanameSecondFactorEncryption),
+		foundationConsumer("prt-envoy", "envoy-gateway", platformsecrets.EnvoyOIDCHMAC),
+	}
+}
+
+func foundationConsumer(namespace, serviceAccount string, keys ...platformsecrets.Key) FoundationConsumer {
+	service := strings.TrimPrefix(namespace, "prt-")
+	return FoundationConsumer{
+		Reader:      FoundationRole{Name: service + "-reader", Namespace: namespace, ServiceAccount: serviceAccount},
+		Initializer: FoundationRole{Name: service + "-initializer", Namespace: namespace, ServiceAccount: serviceAccount + "-initializer"},
+		Keys:        keys,
+	}
+}
+
+func FoundationProxyReader() FoundationKeyReader {
+	return FoundationKeyReader{
+		Role: FoundationRole{Name: "iori-proxy-reader", Namespace: "prt-iori", ServiceAccount: "iori-proxy"},
+		Keys: []platformsecrets.Key{platformsecrets.IoriVaultRouteBody},
+	}
+}
+
+func FoundationAuditor() FoundationRole {
+	const name = "openbao-platform-controller"
+	return FoundationRole{Name: name, Namespace: "prt-openbao", ServiceAccount: name}
+}
+
+// FoundationIssuerRoleNames returns the technical roles installed by the Issuer configuration.
+func FoundationIssuerRoleNames() []string {
+	return []string{"bao-kaname-server", "bao-kaname-internal", "bao-kaname-login-edge", "bao-iori-server", "bao-openbao-server"}
+}
+
+type foundationRoleConfig struct {
+	Names                []string `json:"bound_service_account_names"`
+	Namespaces           []string `json:"bound_service_account_namespaces"`
+	Audience             string   `json:"audience"`
+	AliasNameSource      string   `json:"alias_name_source"`
+	TokenPolicies        []string `json:"token_policies"`
+	TokenNoDefaultPolicy bool     `json:"token_no_default_policy"`
+	TokenTTL             int      `json:"token_ttl"`
+	TokenMaxTTL          int      `json:"token_max_ttl"`
+	TokenType            string   `json:"token_type"`
+}
+
+type foundationWrite struct {
+	path string
+	data any
+}
+
+type foundationACLRule struct {
+	path        string
+	allowCreate bool
+}
+
+func foundationPlan() ([]baoRequest, error) {
+	writes := []foundationWrite{
+		{"sys/auth/" + FoundationAuthMount, map[string]string{"type": "kubernetes"}},
+		// OpenBao reads the projected reviewer token and CA from its own Pod.
+		{FoundationKubernetesConfigPath, map[string]any{
+			"kubernetes_host":      FoundationKubernetesHost,
+			"disable_local_ca_jwt": false,
+		}},
+		{"sys/mounts/" + platformsecrets.Mount, map[string]any{
+			"type": "kv", "options": map[string]string{"version": "2"},
+		}},
+		{FoundationKVConfigPath, map[string]bool{"cas_required": true}},
+	}
+
+	auditRules := []foundationACLRule{{path: FoundationKVConfigPath}}
+	for _, consumer := range FoundationConsumers() {
+		readerRules, err := foundationSecretRules(consumer.Reader, consumer.Keys, false)
+		if err != nil {
+			return nil, err
+		}
+		initializerRules, err := foundationSecretRules(consumer.Initializer, consumer.Keys, true)
+		if err != nil {
+			return nil, err
+		}
+		writes = append(writes, foundationRoleWrites(consumer.Reader, readerRules)...)
+		writes = append(writes, foundationRoleWrites(consumer.Initializer, initializerRules)...)
+		auditRules = append(auditRules,
+			foundationACLRule{path: consumer.Reader.Path()},
+			foundationACLRule{path: consumer.Initializer.Path()},
+		)
+	}
+
+	proxy := FoundationProxyReader()
+	proxyRules, err := foundationSecretRules(proxy.Role, proxy.Keys, false)
+	if err != nil {
+		return nil, err
+	}
+	writes = append(writes, foundationRoleWrites(proxy.Role, proxyRules)...)
+	auditRules = append(auditRules, foundationACLRule{path: proxy.Role.Path()})
+	for _, name := range FoundationIssuerRoleNames() {
+		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + name})
+	}
+	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
+
+	plan := make([]baoRequest, 0, len(writes))
+	for _, write := range writes {
+		payload, err := json.Marshal(write.data)
+		if err != nil {
+			return nil, fmt.Errorf("encode OpenBao foundation request for %s: %w", write.path, err)
+		}
+		plan = append(plan, baoRequest{Path: write.path, Data: payload})
+	}
+	return plan, nil
+}
+
+var foundationRelativeKey = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*/v1$`)
+
+func foundationSecretRules(role FoundationRole, keys []platformsecrets.Key, initialize bool) ([]foundationACLRule, error) {
+	var rules []foundationACLRule
+	for _, key := range keys {
+		path, ok := key.Path()
+		relative, sameNamespace := strings.CutPrefix(path, role.Namespace+"/")
+		if !ok || !sameNamespace || !foundationRelativeKey.MatchString(relative) {
+			return nil, fmt.Errorf("invalid platform key %q for OpenBao role %s", key, role.Name)
+		}
+		rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + path, allowCreate: initialize})
+		if initialize {
+			rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/metadata/" + path})
+		}
+	}
+	return rules, nil
+}
+
+func foundationRoleWrites(role FoundationRole, rules []foundationACLRule) []foundationWrite {
+	var policy strings.Builder
+	for _, rule := range rules {
+		capabilities := `"read"`
+		if rule.allowCreate {
+			capabilities = `"create", "read"`
+		}
+		fmt.Fprintf(&policy, "path %q { capabilities = [%s] }\n", rule.path, capabilities)
+	}
+
+	return []foundationWrite{
+		{"sys/policies/acl/" + role.Name, map[string]string{"policy": policy.String()}},
+		{role.Path(), foundationRoleConfig{
+			Names:                []string{role.ServiceAccount},
+			Namespaces:           []string{role.Namespace},
+			Audience:             role.Audience(),
+			AliasNameSource:      FoundationTokenAliasSource,
+			TokenPolicies:        []string{role.Name},
+			TokenNoDefaultPolicy: true,
+			TokenTTL:             FoundationTokenTTLSeconds,
+			TokenMaxTTL:          FoundationTokenTTLSeconds,
+			TokenType:            FoundationTokenType,
+		}},
+	}
+}
