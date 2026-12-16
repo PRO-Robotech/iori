@@ -149,6 +149,10 @@ metadata:
     helm.sh/hook: post-install
     helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
+  # The second Pod receives a new Agent login and verifies the completed
+  # reservation without creating any record or advancing a KV version.
+  completions: 2
+  parallelism: 1
   activeDeadlineSeconds: 300
   backoffLimit: 0
   template:

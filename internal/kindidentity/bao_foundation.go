@@ -128,7 +128,11 @@ func FoundationAuditor() FoundationRole {
 
 // FoundationIssuerRoleNames returns the technical roles installed by the Issuer configuration.
 func FoundationIssuerRoleNames() []string {
-	return []string{"bao-kaname-server", "bao-kaname-internal", "bao-kaname-login-edge", "bao-iori-server", "bao-openbao-server"}
+	names := make([]string, 0, len(kindPKIRoles))
+	for _, role := range kindPKIRoles {
+		names = append(names, "bao-"+role.name)
+	}
+	return names
 }
 
 type foundationRoleConfig struct {

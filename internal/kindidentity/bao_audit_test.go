@@ -59,7 +59,7 @@ func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seen) != 13 || seen[baoAuditTestKVPath] != 1 {
+	if len(seen) != 25 || seen[baoAuditTestKVPath] != 1 {
 		t.Fatalf("unexpected audited paths %v", seen)
 	}
 	for name := range baoAuditTestRoles {
@@ -177,18 +177,30 @@ type baoAuditTestRole struct {
 }
 
 var baoAuditTestRoles = map[string]baoAuditTestRole{
-	"iori-reader":           {"iori-reader", "iori-api", "prt-iori", "iori://kind/iori-reader", 300},
-	"iori-initializer":      {"iori-initializer", "iori-api-initializer", "prt-iori", "iori://kind/iori-initializer", 300},
-	"kaname-reader":         {"kaname-reader", "kaname", "prt-kaname", "iori://kind/kaname-reader", 300},
-	"kaname-initializer":    {"kaname-initializer", "kaname-initializer", "prt-kaname", "iori://kind/kaname-initializer", 300},
-	"envoy-reader":          {"envoy-reader", "envoy-gateway", "prt-envoy", "iori://kind/envoy-reader", 300},
-	"envoy-initializer":     {"envoy-initializer", "envoy-gateway-initializer", "prt-envoy", "iori://kind/envoy-initializer", 300},
-	"iori-proxy-reader":     {"iori-proxy-reader", "iori-proxy", "prt-iori", "iori://kind/iori-proxy-reader", 300},
-	"bao-kaname-server":     {"bao-kaname-server", "bao-kaname-server", "prt-kaname", "vault://prt-kaname/bao-kaname-server", 60},
-	"bao-kaname-internal":   {"bao-kaname-internal", "bao-kaname-internal", "prt-iori", "vault://prt-iori/bao-kaname-internal", 60},
-	"bao-kaname-login-edge": {"bao-kaname-login-edge", "bao-kaname-login-edge", "prt-kaname", "vault://prt-kaname/bao-kaname-login-edge", 60},
-	"bao-iori-server":       {"bao-iori-server", "bao-iori-server", "prt-iori", "vault://prt-iori/bao-iori-server", 60},
-	"bao-openbao-server":    {"bao-openbao-server", "bao-openbao-server", "prt-openbao", "vault://prt-openbao/bao-openbao-server", 60},
+	"iori-reader":                        {"iori-reader", "iori-api", "prt-iori", "iori://kind/iori-reader", 300},
+	"iori-initializer":                   {"iori-initializer", "iori-api-initializer", "prt-iori", "iori://kind/iori-initializer", 300},
+	"kaname-reader":                      {"kaname-reader", "kaname", "prt-kaname", "iori://kind/kaname-reader", 300},
+	"kaname-initializer":                 {"kaname-initializer", "kaname-initializer", "prt-kaname", "iori://kind/kaname-initializer", 300},
+	"envoy-reader":                       {"envoy-reader", "envoy-gateway", "prt-envoy", "iori://kind/envoy-reader", 300},
+	"envoy-initializer":                  {"envoy-initializer", "envoy-gateway-initializer", "prt-envoy", "iori://kind/envoy-initializer", 300},
+	"iori-proxy-reader":                  {"iori-proxy-reader", "iori-proxy", "prt-iori", "iori://kind/iori-proxy-reader", 300},
+	"bao-kaname-server":                  {"bao-kaname-server", "bao-kaname-server", "prt-kaname", "vault://prt-kaname/bao-kaname-server", 60},
+	"bao-kaname-internal":                {"bao-kaname-internal", "bao-kaname-internal", "prt-iori", "vault://prt-iori/bao-kaname-internal", 60},
+	"bao-kaname-login-edge":              {"bao-kaname-login-edge", "bao-kaname-login-edge", "prt-kaname", "vault://prt-kaname/bao-kaname-login-edge", 60},
+	"bao-iori-server":                    {"bao-iori-server", "bao-iori-server", "prt-iori", "vault://prt-iori/bao-iori-server", 60},
+	"bao-openbao-server":                 {"bao-openbao-server", "bao-openbao-server", "prt-openbao", "vault://prt-openbao/bao-openbao-server", 60},
+	"bao-kaname-bootstrap-signer":        {"bao-kaname-bootstrap-signer", "bao-kaname-bootstrap-signer", "prt-kaname", "vault://prt-kaname/bao-kaname-bootstrap-signer", 60},
+	"bao-kaname-client":                  {"bao-kaname-client", "bao-kaname-client", "prt-kaname", "vault://prt-kaname/bao-kaname-client", 60},
+	"bao-kaname-bootstrap-seeder":        {"bao-kaname-bootstrap-seeder", "bao-kaname-bootstrap-seeder", "prt-kaname", "vault://prt-kaname/bao-kaname-bootstrap-seeder", 60},
+	"bao-kaname-mailbox":                 {"bao-kaname-mailbox", "bao-kaname-mailbox", "prt-kaname", "vault://prt-kaname/bao-kaname-mailbox", 60},
+	"bao-kaname-registration-reader":     {"bao-kaname-registration-reader", "bao-kaname-registration-reader", "prt-iori", "vault://prt-iori/bao-kaname-registration-reader", 60},
+	"bao-iori-api-public-edge":           {"bao-iori-api-public-edge", "bao-iori-api-public-edge", "prt-iori", "vault://prt-iori/bao-iori-api-public-edge", 60},
+	"bao-iori-api-private-edge":          {"bao-iori-api-private-edge", "bao-iori-api-private-edge", "prt-iori", "vault://prt-iori/bao-iori-api-private-edge", 60},
+	"bao-iori-api-projection-edge":       {"bao-iori-api-projection-edge", "bao-iori-api-projection-edge", "prt-iori", "vault://prt-iori/bao-iori-api-projection-edge", 60},
+	"bao-iori-api-vault-edge":            {"bao-iori-api-vault-edge", "bao-iori-api-vault-edge", "prt-iori", "vault://prt-iori/bao-iori-api-vault-edge", 60},
+	"bao-iori-workload-delivery-edge":    {"bao-iori-workload-delivery-edge", "bao-iori-workload-delivery-edge", "prt-iori", "vault://prt-iori/bao-iori-workload-delivery-edge", 60},
+	"bao-iori-vault-workload-guard-edge": {"bao-iori-vault-workload-guard-edge", "bao-iori-vault-workload-guard-edge", "prt-iori", "vault://prt-iori/bao-iori-vault-workload-guard-edge", 60},
+	"bao-iori-vault-route-edge":          {"bao-iori-vault-route-edge", "bao-iori-vault-route-edge", "prt-iori", "vault://prt-iori/bao-iori-vault-route-edge", 60},
 }
 
 func (r baoAuditTestRole) data() map[string]any {

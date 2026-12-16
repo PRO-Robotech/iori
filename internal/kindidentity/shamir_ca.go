@@ -12,11 +12,28 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"regexp"
 	"time"
 )
 
 const openBaoConfigMaps = "/api/v1/namespaces/" + openBaoNamespace + "/configmaps/"
 const openBaoCAPath = openBaoConfigMaps + "openbao-ca"
+
+const kanamePublicMap = "bao-certificates-public"
+const kanamePublicDigest = "bootstrap-public.sha256"
+
+var kanamePublicDigestPattern = regexp.MustCompile("^[a-f0-9]{64}$")
+
+func publicTrustTarget(name string) (namespace, release, path string) {
+	switch name {
+	case "openbao-ca", "openbao-pki":
+		return openBaoNamespace, "openbao-materials", openBaoConfigMaps + name
+	case kanamePublicMap:
+		return "prt-kaname", "bao-certificates", "/api/v1/namespaces/prt-kaname/configmaps/" + name
+	default:
+		return "", "", ""
+	}
+}
 
 func openBaoCARoots(bundle []byte, now time.Time) (*x509.CertPool, error) {
 	roots := x509.NewCertPool()
@@ -50,17 +67,18 @@ func openBaoCARoots(bundle []byte, now time.Time) (*x509.CertPool, error) {
 
 func (api *kubernetesAPI) readPublicTrust(ctx context.Context, name string) (publishedConfigMap, error) {
 	var cm publishedConfigMap
-	if name != "openbao-ca" && name != "openbao-pki" {
+	namespace, release, path := publicTrustTarget(name)
+	if path == "" {
 		return publishedConfigMap{}, errors.New("invalid public trust destination")
 	}
-	if err := api.get(ctx, openBaoConfigMaps+name, &cm); err != nil {
+	if err := api.get(ctx, path, &cm); err != nil {
 		return publishedConfigMap{}, err
 	}
 	m := cm.Metadata
-	if cm.Kind != "ConfigMap" || cm.APIVersion != "v1" || m.Name != name || m.Namespace != openBaoNamespace ||
+	if cm.Kind != "ConfigMap" || cm.APIVersion != "v1" || m.Name != name || m.Namespace != namespace ||
 		m.UID == "" || m.ResourceVersion == "" || m.DeletionTimestamp != nil || len(m.OwnerReferences) != 0 ||
-		m.Labels["app.kubernetes.io/managed-by"] != "Helm" || m.Annotations["meta.helm.sh/release-name"] != "openbao-materials" ||
-		m.Annotations["meta.helm.sh/release-namespace"] != openBaoNamespace || len(cm.BinaryData) != 0 {
+		m.Labels["app.kubernetes.io/managed-by"] != "Helm" || m.Annotations["meta.helm.sh/release-name"] != release ||
+		m.Annotations["meta.helm.sh/release-namespace"] != namespace || len(cm.BinaryData) != 0 {
 		return publishedConfigMap{}, errors.New("unexpected owner or type for the OpenBao public CA ConfigMap")
 	}
 	return cm, nil
@@ -71,17 +89,18 @@ func (api *kubernetesAPI) publishOpenBaoCA(ctx context.Context, bundle []byte) e
 }
 
 func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, data map[string]string) error {
-	if name == "openbao-pki" {
+	if name == kanamePublicMap {
+		if len(data) != 1 || !kanamePublicDigestPattern.MatchString(data[kanamePublicDigest]) {
+			return errors.New("invalid public Kaname key digest")
+		}
+	} else if name == "openbao-pki" {
 		if err := validateKindAnchors(data, time.Now()); err != nil {
 			return err
 		}
 	} else if name != "openbao-ca" || len(data) != 1 || data["ca.crt"] == "" {
 		return errors.New("invalid public trust publication")
-	}
-	for _, bundle := range data {
-		if _, err := openBaoCARoots([]byte(bundle), time.Now()); err != nil {
-			return err
-		}
+	} else if _, err := openBaoCARoots([]byte(data["ca.crt"]), time.Now()); err != nil {
+		return err
 	}
 	current, err := api.readPublicTrust(ctx, name)
 	if err != nil {
@@ -104,7 +123,8 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 	if err != nil {
 		return errors.New("could not prepare the OpenBao public CA publication")
 	}
-	writeErr := api.request(ctx, http.MethodPatch, openBaoConfigMaps+name, payload, nil)
+	_, _, path := publicTrustTarget(name)
+	writeErr := api.request(ctx, http.MethodPatch, path, payload, nil)
 	saved, err := api.readPublicTrust(ctx, name)
 	if err != nil || saved.Metadata.UID != current.Metadata.UID || saved.Metadata.ResourceVersion == current.Metadata.ResourceVersion || !matches(saved) {
 		return errors.Join(errors.New("could not confirm the OpenBao public CA publication"), writeErr, err)

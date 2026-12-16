@@ -6,7 +6,10 @@
 `ConfigMap/openbao-ca` в `prt-openbao`. Источником CA служит неизменяемый
 ConfigMap релиза `openbao-materials`.
 
-Каждая установка запускает Job `bao-agent-keys`. Его OpenBao Agent выполняет
+Каждая установка запускает Job `bao-agent-keys` с двумя последовательными Pod.
+Первый создаёт недостающие записи при первом запуске и закрывает инициализацию.
+Второй с новым входом проверяет уже сохранённые версии в режиме только чтения.
+OpenBao Agent выполняет
 Kubernetes auto-auth по выделенному JWT и обслуживает адаптер через Unix-сокет
 в памяти Pod. Адаптер использует отдельный Kubernetes JWT для чтения и записи
 состояния `ConfigMap/bao-agent-keys-state` в своём namespace. Job завершается

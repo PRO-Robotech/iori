@@ -39,22 +39,26 @@ func TestBaoCertificateProjection(t *testing.T) {
 	public := map[string]string{"root.crt": kindPKIPublicPEM(root)}
 	for i, role := range kindPKIRoles {
 		key := kindPKITestKey(t)
-		ca := kindPKITestCA(t, "Iori Kind "+role.name+" CA", int64(10+i), 0, now, kindPKICATTL, key, root, rootKey)
+		ca := kindPKITestCA(t, "Iori Kind "+role.authority+" CA", int64(10+i), 0, now, kindPKICATTL, key, root, rootKey)
 		public[role.name+".issuer.crt"] = kindPKIPublicPEM(ca)
 		spec := &x509.Certificate{
 			SerialNumber: big.NewInt(100), NotBefore: now.Add(-30 * time.Second), NotAfter: now.Add(24 * time.Hour),
 			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		}
-		if role.service != "" {
-			dns := role.service + "." + role.namespace + ".svc"
-			spec.DNSNames = []string{dns + ".cluster.local", role.service, dns}
-		} else {
+		spec.DNSNames = role.dns
+		if role.commonName != "" {
+			spec.Subject.CommonName = role.commonName
+			spec.ExtKeyUsage = nil
+		}
+		if role.uri != "" {
 			u, err := url.Parse(role.uri)
 			if err != nil {
 				t.Fatal(err)
 			}
 			spec.URIs = []*url.URL{u}
-			spec.ExtKeyUsage[0] = x509.ExtKeyUsageClientAuth
+			if len(role.dns) == 0 {
+				spec.ExtKeyUsage[0] = x509.ExtKeyUsageClientAuth
+			}
 		}
 		issue := func(template *x509.Certificate) string {
 			raw, err := x509.CreateCertificate(rand.Reader, template, ca, &kindPKITestKey(t).PublicKey, key)

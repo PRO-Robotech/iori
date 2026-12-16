@@ -140,6 +140,7 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertNotRegex(hcl, r"\b(sink|template|exec|cache|tls_skip_verify)\s*[^\n]*[={]")
                 job = docs["Job", NAME]
                 self.assertEqual(job["metadata"]["annotations"]["helm.sh/hook"], "post-install")
+                self.assertEqual((job["spec"]["completions"], job["spec"]["parallelism"]), (2, 1))
                 pod = job["spec"]["template"]
                 self.assertEqual(pod["metadata"]["labels"], {"app.kubernetes.io/name": NAME})
                 spec = pod["spec"]

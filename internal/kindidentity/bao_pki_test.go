@@ -207,64 +207,85 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 			"format": "pem", "ttl": "8760h0m0s", "max_path_length": 1, "exclude_cn_from_sans": true,
 		}, map[string]any{"certificate": rootPEM, "issuing_ca": rootPEM, "issuer_id": rootID, "key_id": kindPKITestID(2)}),
 	}
+	issuerIDs := map[string]string{}
 	for i, profile := range []struct {
-		name      string
-		namespace string
-		dns       []string
-		uris      []string
+		name, namespace, authority, cn string
+		dns, uris                      []string
 	}{
-		{"kaname-server", "prt-kaname", []string{"kaname", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, []string{}},
-		{"kaname-internal", "prt-iori", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"}},
-		{"kaname-login-edge", "prt-kaname", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"}},
-		{"iori-server", "prt-iori", []string{"iori-api", "iori-api.prt-iori.svc", "iori-api.prt-iori.svc.cluster.local"}, []string{}},
-		{"openbao-server", "prt-openbao", []string{"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"}, []string{}},
+		{"kaname-server", "prt-kaname", "kaname-server", "", []string{"kaname", "kaname-internal", "kaname-internal.prt-kaname.svc", "kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kaname"}},
+		{"kaname-internal", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"}},
+		{"kaname-login-edge", "prt-kaname", "kaname-login-edge", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"}},
+		{"iori-server", "prt-iori", "iori-server", "", []string{"iori-api", "iori-api-maintenance", "iori-api-maintenance.prt-iori.svc", "iori-api-maintenance.prt-iori.svc.cluster.local", "iori-api-private", "iori-api-private.prt-iori.svc", "iori-api-private.prt-iori.svc.cluster.local", "iori-api-projection", "iori-api-projection.prt-iori.svc", "iori-api-projection.prt-iori.svc.cluster.local", "iori-api.prt-iori.svc", "iori-api.prt-iori.svc.cluster.local"}, []string{}},
+		{"openbao-server", "prt-openbao", "openbao-server", "", []string{"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"}, []string{}},
+		{"kaname-bootstrap-signer", "prt-kaname", "kaname-bootstrap-signer", "kaname-bootstrap-signer", []string{}, []string{}},
+		{"kaname-client", "prt-kaname", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"}},
+		{"kaname-bootstrap-seeder", "prt-kaname", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"}},
+		{"kaname-mailbox", "prt-kaname", "kaname-server", "", []string{"kaname-mailbox", "kaname-mailbox.prt-kaname.svc", "kaname-mailbox.prt-kaname.svc.cluster.local"}, []string{}},
+		{"kaname-registration-reader", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"}},
+		{"iori-api-public-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-public-edge"}},
+		{"iori-api-private-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-private-edge"}},
+		{"iori-api-projection-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-projection-edge"}},
+		{"iori-api-vault-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-vault-edge"}},
+		{"iori-workload-delivery-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-workload-delivery-edge"}},
+		{"iori-vault-workload-guard-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-workload-guard-edge"}},
+		{"iori-vault-route-edge", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-route-edge"}},
 	} {
-		path := "pki-" + profile.name
+		path := "pki-" + profile.authority
 		issuerName := "bao-" + profile.name
-		caName := "Iori Kind " + profile.name + " CA"
-		key := kindPKITestKey(t)
-		csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: caName}}, key)
-		if err != nil {
-			t.Fatal(err)
+		signerID := issuerIDs[profile.authority]
+		if signerID == "" {
+			caName := "Iori Kind " + profile.authority + " CA"
+			key := kindPKITestKey(t)
+			csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{Subject: pkix.Name{CommonName: caName}}, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			csr := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
+			cert := kindPKITestCA(t, caName, int64(i+2), 0, now, 90*24*time.Hour, key, root, rootKey)
+			intermediatePEM := kindPKIPublicPEM(cert)
+			anchors[profile.authority+".ca.crt"] = intermediatePEM
+			caChain := []string{intermediatePEM, rootPEM}
+			keyID := kindPKITestID(100 + i*5)
+			signerID = kindPKITestID(103 + i*5)
+			issuerIDs[profile.authority] = signerID
+			parentID := kindPKITestID(104 + i*5)
+			steps = append(steps,
+				mount(path, "2160h0m0s"),
+				post(path+"/intermediate/generate/internal", map[string]any{
+					"common_name": caName, "key_type": "ec", "key_bits": 256, "format": "pem", "exclude_cn_from_sans": true,
+				}, map[string]any{"csr": csr, "key_id": keyID}),
+				post("pki-root/issuer/"+rootID+"/sign-intermediate", map[string]any{
+					"csr": csr, "common_name": caName, "use_csr_values": false, "exclude_cn_from_sans": true,
+					"format": "pem", "ttl": "2160h0m0s", "max_path_length": 0,
+				}, map[string]any{"certificate": intermediatePEM, "issuing_ca": rootPEM, "ca_chain": caChain}),
+				post(path+"/intermediate/set-signed", map[string]any{"certificate": intermediatePEM + rootPEM}, map[string]any{
+					"imported_issuers": []string{parentID, signerID}, "imported_keys": []string{}, "existing_issuers": []string{},
+					"mapping": map[string]string{parentID: "", signerID: keyID},
+				}),
+				post(path+"/config/issuers", map[string]any{"default": signerID, "default_follows_latest_issuer": false}, nil),
+				kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
+					"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
+				}},
+			)
 		}
-		csr := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}))
-		cert := kindPKITestCA(t, caName, int64(i+2), 0, now, 90*24*time.Hour, key, root, rootKey)
-		intermediatePEM := kindPKIPublicPEM(cert)
-		anchors[profile.name+".ca.crt"] = intermediatePEM
-		caChain := []string{intermediatePEM, rootPEM}
-		keyID := kindPKITestID(100 + i*5)
-		signerID := kindPKITestID(103 + i*5)
-		parentID := kindPKITestID(104 + i*5)
 		server := len(profile.dns) != 0
+		domains := profile.dns
+		if profile.cn != "" {
+			domains = []string{profile.cn}
+		}
 		steps = append(steps,
-			mount(path, "2160h0m0s"),
-			post(path+"/intermediate/generate/internal", map[string]any{
-				"common_name": caName, "key_type": "ec", "key_bits": 256, "format": "pem", "exclude_cn_from_sans": true,
-			}, map[string]any{"csr": csr, "key_id": keyID}),
-			post("pki-root/issuer/"+rootID+"/sign-intermediate", map[string]any{
-				"csr": csr, "common_name": caName, "use_csr_values": false, "exclude_cn_from_sans": true,
-				"format": "pem", "ttl": "2160h0m0s", "max_path_length": 0,
-			}, map[string]any{"certificate": intermediatePEM, "issuing_ca": rootPEM, "ca_chain": caChain}),
-			post(path+"/intermediate/set-signed", map[string]any{"certificate": intermediatePEM + rootPEM}, map[string]any{
-				"imported_issuers": []string{parentID, signerID}, "imported_keys": []string{}, "existing_issuers": []string{},
-				"mapping": map[string]string{parentID: "", signerID: keyID},
-			}),
-			post(path+"/config/issuers", map[string]any{"default": signerID, "default_follows_latest_issuer": false}, nil),
-			kindPKITestStep{method: http.MethodGet, path: path + "/issuer/default", reply: map[string]any{
-				"certificate": intermediatePEM, "ca_chain": caChain, "issuer_id": signerID, "key_id": keyID,
-			}},
 			post(path+"/roles/"+profile.name, map[string]any{
 				"issuer_ref": signerID, "ttl": "24h", "max_ttl": "24h", "key_type": "ec", "key_bits": 256,
-				"key_usage": []string{"DigitalSignature"}, "require_cn": false, "use_csr_common_name": false, "use_csr_sans": false,
-				"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false, "allow_bare_domains": server,
-				"allowed_domains": profile.dns, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": false,
+				"key_usage": []string{"DigitalSignature"}, "require_cn": profile.cn != "", "use_csr_common_name": false, "use_csr_sans": false,
+				"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false, "allow_bare_domains": len(domains) > 0,
+				"allowed_domains": domains, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": false,
 				"allow_wildcard_certificates": false, "enforce_hostnames": true, "allow_ip_sans": false, "allowed_uri_sans": profile.uris,
-				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": !server,
+				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": !server && profile.cn == "",
 				"code_signing_flag": false, "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
 				"not_before_bound": "forbid", "not_after_bound": "forbid",
 			}, nil),
 			post("sys/policies/acl/"+issuerName, map[string]any{
-				"sign": path + "/sign/" + profile.name, "dns": profile.dns, "uris": profile.uris,
+				"sign": path + "/sign/" + profile.name, "dns": profile.dns, "uris": profile.uris, "cn": profile.cn,
 			}, nil),
 			post("auth/k8s-kind/role/"+issuerName, map[string]any{
 				"bound_service_account_names": []string{issuerName}, "bound_service_account_namespaces": []string{profile.namespace},
@@ -303,21 +324,18 @@ func verifyKindPKITestPolicy(t *testing.T, fixture, request map[string]any) {
 	}
 	want := map[string][]string{"csr": {}, "ttl": {}, "common_name": {""}, "ip_sans": {""}, "exclude_cn_from_sans": {"true"}}
 	dns, uris := fixture["dns"].([]string), fixture["uris"].([]string)
-	required := "uri_sans"
+	required := []string{"csr"}
+	want["alt_names"] = []string{strings.Join(dns, ",")}
+	want["uri_sans"] = []string{strings.Join(uris, ",")}
 	if len(dns) != 0 {
-		required = "alt_names"
-		want["uri_sans"] = []string{""}
-		want["alt_names"] = []string{
-			dns[0], dns[1], dns[2],
-			dns[0] + "," + dns[1], dns[0] + "," + dns[2], dns[1] + "," + dns[0],
-			dns[1] + "," + dns[2], dns[2] + "," + dns[0], dns[2] + "," + dns[1],
-			strings.Join(dns, ","), strings.Join([]string{dns[0], dns[2], dns[1]}, ","),
-			strings.Join([]string{dns[1], dns[0], dns[2]}, ","), strings.Join([]string{dns[1], dns[2], dns[0]}, ","),
-			strings.Join([]string{dns[2], dns[0], dns[1]}, ","), strings.Join([]string{dns[2], dns[1], dns[0]}, ","),
-		}
-	} else {
-		want["alt_names"] = []string{""}
-		want["uri_sans"] = uris
+		required = append(required, "alt_names")
+	}
+	if len(uris) != 0 {
+		required = append(required, "uri_sans")
+	}
+	if cn := fixture["cn"].(string); cn != "" {
+		required = append(required, "common_name", "exclude_cn_from_sans")
+		want["common_name"] = []string{cn}
 	}
 	for _, values := range want {
 		slices.Sort(values)
@@ -325,7 +343,7 @@ func verifyKindPKITestPolicy(t *testing.T, fixture, request map[string]any) {
 	for _, values := range sign.Allowed {
 		slices.Sort(values)
 	}
-	if !slices.Equal(sign.Required, []string{"csr", required}) || !reflect.DeepEqual(sign.Allowed, want) {
+	if !slices.Equal(sign.Required, required) || !reflect.DeepEqual(sign.Allowed, want) {
 		t.Error("Issuer signing ACL did not enforce the exact cert-manager request fields and names")
 	}
 }

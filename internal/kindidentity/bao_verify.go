@@ -5,12 +5,15 @@ package kindidentity
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"net/netip"
+	"os"
 	"slices"
 	"time"
 )
@@ -34,7 +37,7 @@ func kindIntermediate(root *x509.Certificate, data, role string, now time.Time) 
 }
 
 func validateKindAnchors(data map[string]string, now time.Time) error {
-	if len(data) != len(kindPKIRoles)+1 {
+	if len(data) != len(kindPKIAuthorities())+1 {
 		return errors.New("unexpected OpenBao public PKI inventory")
 	}
 	root, err := kindRoot(data["root.crt"], now)
@@ -42,8 +45,8 @@ func validateKindAnchors(data map[string]string, now time.Time) error {
 		return err
 	}
 	seen := make(map[[sha256.Size]byte]bool)
-	for _, role := range kindPKIRoles {
-		issuer, err := kindIntermediate(root, data[role.name+".ca.crt"], role.name, now)
+	for _, authority := range kindPKIAuthorities() {
+		issuer, err := kindIntermediate(root, data[authority+".ca.crt"], authority, now)
 		if err != nil {
 			return err
 		}
@@ -56,13 +59,41 @@ func validateKindAnchors(data map[string]string, now time.Time) error {
 	return nil
 }
 
-// VerifyBaoCertificates runs in a tokenless post-install Job. Only public
-// certificate files are projected. The issuer is pinned independently of the
-// chain supplied by cert-manager.
-func VerifyBaoCertificates(namespace string) error {
-	return verifyBaoCertificates(namespace, time.Now(), func(name string) ([]byte, error) {
-		return readProjected("/var/run/iori/bao-certificates/" + name)
+// VerifyBaoCertificates only handles the public part of each certificate.
+// The Kaname verifier also publishes the fingerprint of the verified signing
+// key for enrollment. Only that namespace has a scoped API token.
+func VerifyBaoCertificates(ctx context.Context, namespace string) error {
+	var signingLeaf []byte
+	err := verifyBaoCertificates(namespace, time.Now(), func(name string) ([]byte, error) {
+		data, err := readProjected("/var/run/iori/bao-certificates/" + name)
+		if name == "kaname-bootstrap-signer.crt" {
+			signingLeaf = data
+		}
+		return data, err
 	})
+	if err != nil || namespace != "prt-kaname" {
+		return err
+	}
+	block, _ := pem.Decode(signingLeaf)
+	if block == nil {
+		return errors.New("missing verified Kaname signing certificate")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return errors.New("invalid Kaname signing certificate")
+	}
+	host := os.Getenv("KUBERNETES_SERVICE_HOST")
+	ip, err := netip.ParseAddr(host)
+	if err != nil || ip.String() != host || !usableAPIAddress(ip) {
+		return errors.New("invalid Kubernetes Service IP for Kaname public key publication")
+	}
+	api, err := openAPI(host)
+	if err != nil {
+		return err
+	}
+	defer api.client.CloseIdleConnections()
+	pub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: cert.RawSubjectPublicKeyInfo})
+	return api.publishPublicTrust(ctx, kanamePublicMap, map[string]string{kanamePublicDigest: digest(pub)})
 }
 
 func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, error)) error {
@@ -88,7 +119,7 @@ func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, 
 		if err != nil {
 			return fmt.Errorf("missing %s issuer", role.name)
 		}
-		issuer, err := kindIntermediate(root, string(pinned), role.name, now)
+		issuer, err := kindIntermediate(root, string(pinned), role.authority, now)
 		if err != nil {
 			return err
 		}
@@ -120,8 +151,8 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		}
 		rest = bytes.TrimSpace(next)
 	}
-	if leaf == nil || leaf.IsCA || !kindPKIP256(leaf.PublicKey) || !kindPKISubject(leaf.RawSubject, "") ||
-		leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.ExtKeyUsage) != 1 || len(leaf.UnknownExtKeyUsage) != 0 ||
+	if leaf == nil || leaf.IsCA || !kindPKIP256(leaf.PublicKey) || !kindPKISubject(leaf.RawSubject, role.commonName) ||
+		leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.UnknownExtKeyUsage) != 0 ||
 		leaf.SignatureAlgorithm != x509.ECDSAWithSHA256 || len(leaf.IPAddresses)+len(leaf.EmailAddresses) != 0 ||
 		leaf.NotAfter.Sub(leaf.NotBefore) > 24*time.Hour+2*time.Minute || leaf.NotAfter.After(issuer.NotAfter) ||
 		bytes.Equal(leaf.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) ||
@@ -129,13 +160,23 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		return false
 	}
 	usage := x509.ExtKeyUsageServerAuth
-	if role.uri != "" {
-		usage = x509.ExtKeyUsageClientAuth
+	if role.commonName != "" {
+		if len(leaf.ExtKeyUsage) != 0 {
+			return false
+		}
+		usage = x509.ExtKeyUsageAny
+	} else {
+		if len(role.dns) == 0 {
+			usage = x509.ExtKeyUsageClientAuth
+		}
+		if !slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{usage}) {
+			return false
+		}
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(issuer)
 	chains, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{usage}})
-	return leaf.ExtKeyUsage[0] == usage && err == nil && len(chains) == 1 && len(chains[0]) == 2 && chains[0][1].Equal(issuer)
+	return err == nil && len(chains) == 1 && len(chains[0]) == 2 && chains[0][1].Equal(issuer)
 }
 
 func exactKindSANs(cert *x509.Certificate, role kindPKIRole) bool {
@@ -150,10 +191,13 @@ func exactKindSANs(cert *x509.Certificate, role kindPKIRole) bool {
 		}
 	}
 	if role.uri != "" {
-		return len(cert.DNSNames) == 0 && len(cert.URIs) == 1 && cert.URIs[0].String() == role.uri
+		if len(cert.URIs) != 1 || cert.URIs[0].String() != role.uri {
+			return false
+		}
+	} else if len(cert.URIs) != 0 {
+		return false
 	}
-	service := role.service + "." + role.namespace + ".svc"
 	dns := slices.Clone(cert.DNSNames)
 	slices.Sort(dns)
-	return len(cert.URIs) == 0 && slices.Equal(dns, []string{role.service, service, service + ".cluster.local"})
+	return slices.Equal(dns, role.dns)
 }

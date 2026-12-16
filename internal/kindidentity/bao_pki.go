@@ -30,18 +30,41 @@ const (
 )
 
 type kindPKIRole struct {
-	name      string
-	namespace string
-	service   string
-	uri       string
+	name, namespace, authority string
+	dns                        []string
+	uri, commonName            string
 }
 
 var kindPKIRoles = [...]kindPKIRole{
-	{name: "kaname-server", namespace: "prt-kaname", service: "kaname"},
-	{name: "kaname-internal", namespace: "prt-iori", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"},
-	{name: "kaname-login-edge", namespace: "prt-kaname", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"},
-	{name: "iori-server", namespace: "prt-iori", service: "iori-api"},
-	{name: "openbao-server", namespace: "prt-openbao", service: "openbao"},
+	{name: "kaname-server", namespace: "prt-kaname", authority: "kaname-server", dns: []string{"kaname", "kaname-internal", "kaname-internal.prt-kaname.svc", "kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, uri: "spiffe://kaname.local/ns/prt-kaname/sa/kaname"},
+	{name: "kaname-internal", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"},
+	{name: "kaname-login-edge", namespace: "prt-kaname", authority: "kaname-login-edge", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"},
+	{name: "iori-server", namespace: "prt-iori", authority: "iori-server", dns: []string{"iori-api", "iori-api-maintenance", "iori-api-maintenance.prt-iori.svc", "iori-api-maintenance.prt-iori.svc.cluster.local", "iori-api-private", "iori-api-private.prt-iori.svc", "iori-api-private.prt-iori.svc.cluster.local", "iori-api-projection", "iori-api-projection.prt-iori.svc", "iori-api-projection.prt-iori.svc.cluster.local", "iori-api.prt-iori.svc", "iori-api.prt-iori.svc.cluster.local"}},
+	{name: "openbao-server", namespace: "prt-openbao", authority: "openbao-server", dns: []string{"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"}},
+	{name: "kaname-bootstrap-signer", namespace: "prt-kaname", authority: "kaname-bootstrap-signer", commonName: "kaname-bootstrap-signer"},
+	{name: "kaname-client", namespace: "prt-kaname", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"},
+	{name: "kaname-bootstrap-seeder", namespace: "prt-kaname", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"},
+	{name: "kaname-mailbox", namespace: "prt-kaname", authority: "kaname-server", dns: []string{"kaname-mailbox", "kaname-mailbox.prt-kaname.svc", "kaname-mailbox.prt-kaname.svc.cluster.local"}},
+	{name: "kaname-registration-reader", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"},
+	{name: "iori-api-public-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-public-edge"},
+	{name: "iori-api-private-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-private-edge"},
+	{name: "iori-api-projection-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-projection-edge"},
+	{name: "iori-api-vault-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-vault-edge"},
+	{name: "iori-workload-delivery-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-workload-delivery-edge"},
+	{name: "iori-vault-workload-guard-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-workload-guard-edge"},
+	{name: "iori-vault-route-edge", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-route-edge"},
+}
+
+func kindPKIAuthorities() []string {
+	var result []string
+	seen := map[string]bool{}
+	for _, role := range kindPKIRoles {
+		if !seen[role.authority] {
+			result = append(result, role.authority)
+			seen[role.authority] = true
+		}
+	}
+	return result
 }
 
 type kindPKIResponse[T any] struct {
@@ -81,8 +104,15 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 	rootPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: rootCA.Raw}))
 	anchors := map[string]string{"root.crt": rootPEM}
 	keys := map[[sha256.Size]byte]bool{sha256.Sum256(rootCA.RawSubjectPublicKeyInfo): true}
+	issuers := make(map[string]string)
 	for _, role := range kindPKIRoles {
-		mount := "pki-" + role.name
+		mount := "pki-" + role.authority
+		if id := issuers[role.authority]; id != "" {
+			if err := b.configureKindPKILeaf(ctx, token, mount, role, id); err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err := b.mountKindPKI(ctx, token, mount, kindPKICATTL); err != nil {
 			return nil, err
 		}
@@ -93,7 +123,8 @@ func (b baoClient) prepareKindPKI(ctx context.Context, token string) (map[string
 		if err := b.configureKindPKILeaf(ctx, token, mount, role, intermediate.IssuerID); err != nil {
 			return nil, err
 		}
-		anchors[role.name+".ca.crt"] = intermediate.Certificate
+		anchors[role.authority+".ca.crt"] = intermediate.Certificate
+		issuers[role.authority] = intermediate.IssuerID
 	}
 	return anchors, nil
 }
@@ -198,29 +229,30 @@ func (b baoClient) prepareKindIntermediate(
 }
 
 func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string, role kindPKIRole, issuerID string) error {
-	dnsNames, uris := []string{}, []string{}
-	if role.service != "" {
-		serviceName := role.service + "." + role.namespace + ".svc"
-		dnsNames = []string{role.service, serviceName, serviceName + ".cluster.local"}
-	} else {
-		uris = []string{role.uri}
+	domains := append([]string{}, role.dns...)
+	uris := []string{}
+	if role.uri != "" {
+		uris = append(uris, role.uri)
+	}
+	if role.commonName != "" {
+		domains = append(domains, role.commonName)
 	}
 	if err := b.writeKindPKI(ctx, token, mount+"/roles/"+role.name, map[string]any{
 		"issuer_ref": issuerID, "ttl": kindPKILeafTTL, "max_ttl": kindPKILeafTTL,
 		"key_type": "ec", "key_bits": 256, "key_usage": []string{"DigitalSignature"},
-		"require_cn": false, "use_csr_common_name": false, "use_csr_sans": false,
+		"require_cn": role.commonName != "", "use_csr_common_name": false, "use_csr_sans": false,
 		"allow_any_name": false, "allow_localhost": false, "allow_token_displayname": false,
-		"allow_bare_domains": len(dnsNames) != 0, "allowed_domains": dnsNames, "allowed_domains_template": false,
+		"allow_bare_domains": len(domains) != 0, "allowed_domains": domains, "allowed_domains_template": false,
 		"allow_subdomains": false, "allow_glob_domains": false, "allow_wildcard_certificates": false, "enforce_hostnames": true,
 		"allow_ip_sans": false, "allowed_uri_sans": uris, "allowed_uri_sans_template": false, "allowed_other_sans": []string{},
-		"server_flag": role.service != "", "client_flag": role.service == "", "code_signing_flag": false, "email_protection_flag": false,
+		"server_flag": len(role.dns) != 0, "client_flag": len(role.dns) == 0 && role.uri != "", "code_signing_flag": false, "email_protection_flag": false,
 		"basic_constraints_valid_for_non_ca": true, "generate_lease": false, "not_before_bound": "forbid", "not_after_bound": "forbid",
 	}, nil); err != nil {
 		return err
 	}
 
 	name := "bao-" + role.name
-	policy, err := kindPKIIssuerPolicy(mount+"/sign/"+role.name, dnsNames, role.uri)
+	policy, err := kindPKIIssuerPolicy(mount+"/sign/"+role.name, role)
 	if err != nil {
 		return err
 	}
@@ -236,7 +268,7 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 
 // cert-manager sends CSR names separately. Validate those fields in the ACL
 // because a legacy PKI role matches email SAN domains against allowed_domains.
-func kindPKIIssuerPolicy(path string, dnsNames []string, uri string) (string, error) {
+func kindPKIIssuerPolicy(path string, role kindPKIRole) (string, error) {
 	type rule struct {
 		Capabilities []string            `json:"capabilities"`
 		Required     []string            `json:"required_parameters,omitempty"`
@@ -246,18 +278,27 @@ func kindPKIIssuerPolicy(path string, dnsNames []string, uri string) (string, er
 		"csr": {}, "ttl": {}, "common_name": {""}, "ip_sans": {""},
 		"alt_names": {""}, "uri_sans": {""}, "exclude_cn_from_sans": {"true"},
 	}
-	requiredName := "uri_sans"
-	if len(dnsNames) != 0 {
-		requiredName = "alt_names"
-		allowed["alt_names"] = kindPKIDNSLists(dnsNames)
-	} else {
-		allowed["uri_sans"] = []string{uri}
+	required := []string{"csr"}
+	if len(role.dns) > 0 {
+		required = append(required, "alt_names")
+		allowed["alt_names"] = []string{strings.Join(role.dns, ",")}
+	}
+	if role.uri != "" {
+		required = append(required, "uri_sans")
+		allowed["uri_sans"] = []string{role.uri}
+	}
+	if role.commonName != "" {
+		required = append(required, "common_name", "exclude_cn_from_sans")
+		allowed["common_name"] = []string{role.commonName}
+	}
+	if len(required) == 1 {
+		return "", errors.New("OpenBao certificate identity must not be empty")
 	}
 	policy := struct {
 		Paths map[string]rule `json:"path"`
 	}{
 		Paths: map[string]rule{
-			path:         {Capabilities: []string{"update"}, Required: []string{"csr", requiredName}, Allowed: allowed},
+			path:         {Capabilities: []string{"update"}, Required: required, Allowed: allowed},
 			"sys/health": {Capabilities: []string{"read"}},
 		},
 	}
@@ -266,28 +307,6 @@ func kindPKIIssuerPolicy(path string, dnsNames []string, uri string) (string, er
 		return "", errors.New("cannot encode OpenBao Kind PKI policy")
 	}
 	return string(data), nil
-}
-
-// OpenBao's ACL matches the literal comma-separated value. The Certificate
-// spec may request any nonempty subset of the three approved names in any order.
-func kindPKIDNSLists(names []string) []string {
-	var lists []string
-	for _, first := range names {
-		lists = append(lists, first)
-		for _, second := range names {
-			if second == first {
-				continue
-			}
-			pair := first + "," + second
-			lists = append(lists, pair)
-			for _, third := range names {
-				if third != first && third != second {
-					lists = append(lists, pair+","+third)
-				}
-			}
-		}
-	}
-	return lists
 }
 
 func (b baoClient) writeKindPKI(ctx context.Context, token, path string, fields map[string]any, out any) error {

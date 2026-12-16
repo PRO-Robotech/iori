@@ -5,15 +5,21 @@ package kindidentity
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -102,5 +108,41 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	}
 	if err := validateKindAnchors(anchors, time.Now()); err != nil {
 		t.Fatal(err)
+	}
+	root, err := kindRoot(anchors["root.crt"], time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, role := range kindPKIRoles {
+		t.Run(role.name, func(t *testing.T) {
+			issuer, err := kindIntermediate(root, anchors[role.authority+".ca.crt"], role.authority, time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			csr := &x509.CertificateRequest{Subject: pkix.Name{CommonName: role.commonName}, DNSNames: role.dns}
+			if role.uri != "" {
+				u, err := url.Parse(role.uri)
+				if err != nil {
+					t.Fatal(err)
+				}
+				csr.URIs = []*url.URL{u}
+			}
+			der, err := x509.CreateCertificateRequest(rand.Reader, csr, kindPKITestKey(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := map[string]any{
+				"common_name": role.commonName, "alt_names": strings.Join(role.dns, ","), "uri_sans": role.uri, "ip_sans": "",
+				"ttl": "24h0m0s", "exclude_cn_from_sans": "true",
+				"csr": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: der})),
+			}
+			var signed kindPKIResponse[kindPKIIssuerData]
+			if err := bao.writeKindPKI(ctx, init.Root, "pki-"+role.authority+"/sign/"+role.name, req, &signed); err != nil {
+				t.Fatal(err)
+			}
+			if !validKindLeaf([]byte(signed.Data.Certificate), role, issuer, root, time.Now()) {
+				t.Error("incompatible OpenBao certificate")
+			}
+		})
 	}
 }

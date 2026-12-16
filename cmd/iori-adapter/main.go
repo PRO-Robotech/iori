@@ -65,7 +65,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			defer cancel()
 			err = kindidentity.InitializePlatformKeys(attempt, args[1])
 		} else {
-			err = kindidentity.VerifyBaoCertificates(args[1])
+			err = kindidentity.VerifyBaoCertificates(ctx, args[1])
 		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)

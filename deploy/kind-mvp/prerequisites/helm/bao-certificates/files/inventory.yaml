@@ -1,36 +1,116 @@
 prt-iori:
   certificates:
     kaname-internal:
+      authority: kaname-internal
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
     iori-server:
+      authority: iori-server
       usage: server auth
       dnsNames:
         - iori-api
+        - iori-api-maintenance
+        - iori-api-maintenance.prt-iori.svc
+        - iori-api-maintenance.prt-iori.svc.cluster.local
+        - iori-api-private
+        - iori-api-private.prt-iori.svc
+        - iori-api-private.prt-iori.svc.cluster.local
+        - iori-api-projection
+        - iori-api-projection.prt-iori.svc
+        - iori-api-projection.prt-iori.svc.cluster.local
         - iori-api.prt-iori.svc
         - iori-api.prt-iori.svc.cluster.local
+    kaname-registration-reader:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori
+    iori-api-public-edge:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-public-edge
+    iori-api-private-edge:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-private-edge
+    iori-api-projection-edge:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-projection-edge
+    iori-api-vault-edge:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-vault-edge
+    iori-workload-delivery-edge:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-workload-delivery-edge
+    iori-vault-workload-guard-edge:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-workload-guard-edge
+    iori-vault-route-edge:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-route-edge
   peerTrust:
     - kaname-server
     - openbao-server
 prt-kaname:
   certificates:
     kaname-server:
+      authority: kaname-server
       usage: server auth
+      persistent: true
       dnsNames:
         - kaname
+        - kaname-internal
+        - kaname-internal.prt-kaname.svc
+        - kaname-internal.prt-kaname.svc.cluster.local
         - kaname.prt-kaname.svc
         - kaname.prt-kaname.svc.cluster.local
+      uris:
+        - spiffe://kaname.local/ns/prt-kaname/sa/kaname
     kaname-login-edge:
+      authority: kaname-login-edge
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
+    kaname-bootstrap-signer:
+      authority: kaname-bootstrap-signer
+      commonName: kaname-bootstrap-signer
+      persistent: true
+    kaname-client:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
+    kaname-bootstrap-seeder:
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder
+    kaname-mailbox:
+      authority: kaname-server
+      usage: server auth
+      dnsNames:
+        - kaname-mailbox
+        - kaname-mailbox.prt-kaname.svc
+        - kaname-mailbox.prt-kaname.svc.cluster.local
   peerTrust:
-    - kaname-internal
     - openbao-server
 prt-openbao:
   certificates:
     openbao-server:
+      authority: openbao-server
       usage: server auth
       dnsNames:
         - openbao

@@ -10,8 +10,8 @@
 {{- end -}}
 {{- $pkiKeys := list "root.crt" -}}
 {{- range $inventory -}}
-  {{- range $role, $_ := .certificates -}}
-    {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $role) -}}
+  {{- range $role, $cert := .certificates -}}
+    {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $cert.authority) | uniq -}}
   {{- end -}}
 {{- end -}}
 {{- $bundles := dict -}}
@@ -43,7 +43,10 @@
 {{- $trustName := "bao-certificates-trust" -}}
 {{- $verifyName := "bao-certificates-verify" -}}
 {{- $roles := keys $profile.certificates | sortAlpha -}}
-{{- $trustRoles := concat $roles $profile.peerTrust | sortAlpha -}}
+{{- $trustRoles := $profile.peerTrust -}}
+{{- range $cert := $profile.certificates -}}
+  {{- $trustRoles = append $trustRoles $cert.authority | uniq | sortAlpha -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -103,7 +106,7 @@ metadata:
 spec:
   vault:
     server: https://openbao.prt-openbao.svc.cluster.local:8200
-    path: pki-{{ $role }}/sign/{{ $role }}
+    path: pki-{{ $certificate.authority }}/sign/{{ $role }}
     caBundle: {{ $transportCA | quote }}
     auth:
       kubernetes:
@@ -129,10 +132,15 @@ spec:
     algorithm: ECDSA
     size: 256
     encoding: PKCS8
-    rotationPolicy: Always
+    rotationPolicy: {{ if $certificate.persistent }}Never{{ else }}Always{{ end }}
   usages:
     - digital signature
+    {{- if $certificate.usage }}
     - {{ $certificate.usage }}
+    {{- end }}
+  {{- with $certificate.commonName }}
+  commonName: {{ . | quote }}
+  {{- end }}
   {{- with $certificate.dnsNames }}
   dnsNames: {{ toYaml . | nindent 4 }}
   {{- end }}
@@ -141,6 +149,39 @@ spec:
   {{- end }}
 {{- end }}
 ---
+{{ if eq $namespace "prt-kaname" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bao-certificates-public
+  namespace: prt-kaname
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $verifyName }}
+  namespace: prt-kaname
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [bao-certificates-public]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $verifyName }}
+  namespace: prt-kaname
+subjects:
+  - kind: ServiceAccount
+    name: {{ $verifyName }}
+    namespace: prt-kaname
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $verifyName }}
+---
+{{ end -}}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -169,6 +210,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        fsGroup: 65532
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -184,7 +226,23 @@ spec:
             - name: certificates
               mountPath: /var/run/iori/bao-certificates
               readOnly: true
+            {{- if eq $namespace "prt-kaname" }}
+            - name: publisher-api
+              mountPath: /var/run/iori/kind-identity/kubernetes
+              readOnly: true
+            {{- end }}
       volumes:
+        {{- if eq $namespace "prt-kaname" }}
+        - name: publisher-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+        {{- end }}
         - name: certificates
           projected:
             defaultMode: 0444
@@ -195,7 +253,7 @@ spec:
                     - key: root.crt
                       path: root.crt
                     {{- range $role := $roles }}
-                    - key: {{ $role }}.ca.crt
+                    - key: {{ (get $profile.certificates $role).authority }}.ca.crt
                       path: {{ $role }}.issuer.crt
                     {{- end }}
               {{- range $role := $roles }}
