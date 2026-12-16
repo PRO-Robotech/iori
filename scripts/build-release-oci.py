@@ -15,7 +15,7 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-RELEASE_VERSION = 54
+RELEASE_VERSION = 55
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 

@@ -164,6 +164,11 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 				"reason", workloadProjectionFailureReason(err, ctx.Err()), "elapsed_ms", time.Since(started).Milliseconds())
 		}
 	}()
+	if !p.applied.accepts(ctx, key) {
+		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+	}
+	prefetched := p.applied.prefetchAppliedHead(ctx, key)
+	defer prefetched.stop()
 	snapshot := &managedPlanSnapshot{policy: p}
 	inventory, err := current(ctx, key, snapshot)
 	if err != nil {
@@ -198,7 +203,11 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
 	stage = "applied-policy"
-	applied, err := p.applied.ReadVerified(ctx, key, candidate.rules)
+	head, err := prefetched.readAuthorized(ctx)
+	if err != nil {
+		return WorkloadPlanPolicyEvidence{}, err
+	}
+	applied, err := p.applied.readVerifiedFromApplied(ctx, key, candidate.rules, head)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
 	}

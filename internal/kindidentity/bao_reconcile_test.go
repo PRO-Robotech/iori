@@ -33,6 +33,8 @@ func TestBaoRoleReconcile(t *testing.T) {
 		{"permission denied on read", "iori-reader", 403, true, 0, 0, "HTTP 403"},
 		{"CAS unavailable", "iori-reader", 404, false, 0, 0, "cas_required"},
 		{"missing role outside writer policy", "iori-proxy-reader", 404, true, 0, 0, "HTTP 404"},
+		{"missing Kaname Agent role", "kaname-signing", 404, true, 0, 0, "auth/k8s-kind/role/kaname-signing: HTTP 404"},
+		{"Kaname Agent audience drift", "kaname-signing", 200, true, 0, 0, "audience"},
 		{"create unconfirmed", "iori-reader", 404, true, 500, 1, "role creation HTTP 500"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -55,8 +57,11 @@ func TestBaoRoleReconcile(t *testing.T) {
 						return
 					}
 					data := expected.data()
-					if tc.name == "role drift" {
+					switch tc.name {
+					case "role drift":
 						data["audience"] = "changed"
+					case "Kaname Agent audience drift":
+						data["audience"] = "iori://kind/kaname-reader"
 					}
 					writeBaoAuditTestRole(w, data)
 				default:

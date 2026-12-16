@@ -82,7 +82,10 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	}
 	checkFoundationRole(t, plan[12:14], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
 	checkFoundationRole(t, plan[14:16], "kaname-signing", "prt-kaname", "kaname", map[string]string{
-		"platform-secrets/data/prt-kaname/signing/+": `"create", "read"`,
+		"platform-secrets/data/prt-kaname/signing/+":  `"create", "read"`,
+		"platform-secrets/data/prt-kaname/totp/+":     `"create", "read"`,
+		"platform-secrets/metadata/prt-kaname/totp/+": `"read"`,
+		"platform-secrets/destroy/prt-kaname/totp/+":  `"update"`,
 	})
 	checkFoundationRoleWriterPolicy(t, plan[16], plan[17])
 	checkFoundationRole(t, plan[18:20], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
@@ -222,7 +225,7 @@ func checkFoundationRequest(t *testing.T, request baoRequest, path, payload stri
 	}
 }
 
-var foundationTestACLRule = regexp.MustCompile(`^path "([a-z0-9/-]+(?:/\+)?)" \{ capabilities = \[("read"|"create", "read")\] \}$`)
+var foundationTestACLRule = regexp.MustCompile(`^path "([a-z0-9/-]+(?:/\+)?)" \{ capabilities = \[("read"|"create", "read"|"update")\] \}$`)
 
 func checkFoundationRole(t *testing.T, requests []baoRequest, name, namespace, serviceAccount string, allowed map[string]string) {
 	t.Helper()

@@ -163,7 +163,7 @@ func foundationOAuthRules(initialize bool) []foundationACLRule {
 		}
 		for _, suffix := range []string{"claim", "credentials"} {
 			rules = append(rules,
-				foundationACLRule{path: platformsecrets.Mount + "/data/" + base + suffix, allowCreate: true},
+				foundationACLRule{path: platformsecrets.Mount + "/data/" + base + suffix, capabilities: foundationCreateRead},
 				foundationACLRule{path: platformsecrets.Mount + "/metadata/" + base + suffix},
 			)
 		}
@@ -197,9 +197,15 @@ type foundationWrite struct {
 	data any
 }
 
+const (
+	foundationRead       = `"read"`
+	foundationCreateRead = `"create", "read"`
+	foundationUpdate     = `"update"`
+)
+
 type foundationACLRule struct {
-	path        string
-	allowCreate bool
+	path         string
+	capabilities string
 }
 
 func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
@@ -252,11 +258,15 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	oauth := foundationOAuthInitializer()
 	writes = append(writes, foundationRoleWrites(oauth, foundationOAuthRules(true))...)
 	auditRules = append(auditRules, foundationACLRule{path: oauth.Path()})
-	// Every kid has its own immutable KV record. The Agent can create a
-	// new record and read it back, but cannot replace, list or destroy keys.
+	// The Agent creates and reads immutable signing records and TOTP
+	// generations. Retirement destroys only TOTP data and preserves metadata
+	// so a delayed CAS-zero write cannot recreate a retired generation.
 	signing := foundationKanameSigning()
 	writes = append(writes, foundationRoleWrites(signing, []foundationACLRule{
-		{path: platformsecrets.Mount + "/data/prt-kaname/signing/+", allowCreate: true},
+		{path: platformsecrets.Mount + "/data/prt-kaname/signing/+", capabilities: foundationCreateRead},
+		{path: platformsecrets.Mount + "/data/prt-kaname/totp/+", capabilities: foundationCreateRead},
+		{path: platformsecrets.Mount + "/metadata/prt-kaname/totp/+"},
+		{path: platformsecrets.Mount + "/destroy/prt-kaname/totp/+", capabilities: foundationUpdate},
 	})...)
 	auditRules = append(auditRules, foundationACLRule{path: signing.Path()})
 	auditRules = append(auditRules, foundationACLRule{path: authorizationControllerRole().Path()})
@@ -286,13 +296,17 @@ var foundationRelativeKey = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*/v1$`)
 
 func foundationSecretRules(role FoundationRole, keys []platformsecrets.Key, initialize bool) ([]foundationACLRule, error) {
 	var rules []foundationACLRule
+	capabilities := foundationRead
+	if initialize {
+		capabilities = foundationCreateRead
+	}
 	for _, key := range keys {
 		path, ok := key.Path()
 		relative, sameNamespace := strings.CutPrefix(path, role.Namespace+"/")
 		if !ok || !sameNamespace || !foundationRelativeKey.MatchString(relative) {
 			return nil, fmt.Errorf("invalid platform key %q for OpenBao role %s", key, role.Name)
 		}
-		rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + path, allowCreate: initialize})
+		rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/data/" + path, capabilities: capabilities})
 		if initialize {
 			rules = append(rules, foundationACLRule{path: platformsecrets.Mount + "/metadata/" + path})
 		}
@@ -307,9 +321,9 @@ func foundationRoleWrites(role FoundationRole, rules []foundationACLRule) []foun
 func foundationRolePolicyWrite(role FoundationRole, rules []foundationACLRule) foundationWrite {
 	var policy strings.Builder
 	for _, rule := range rules {
-		capabilities := `"read"`
-		if rule.allowCreate {
-			capabilities = `"create", "read"`
+		capabilities := rule.capabilities
+		if capabilities == "" {
+			capabilities = foundationRead
 		}
 		fmt.Fprintf(&policy, "path %q { capabilities = [%s] }\n", rule.path, capabilities)
 	}

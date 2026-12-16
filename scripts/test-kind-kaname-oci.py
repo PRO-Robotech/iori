@@ -111,6 +111,19 @@ class KanameSourceTest(unittest.TestCase):
                 BUILD.apply_source_patch(source, patch)
             self.assertEqual(sample.read_text(), ORIGINAL)
 
+    def test_only_the_pinned_new_migration_is_allowed(self):
+        source = self.scratch / "source"
+        source.mkdir()
+        path = BUILD.TOTP_MIGRATION
+        create = (b"diff --git a/" + path + b" b/" + path +
+                  b"\nnew file mode 100644\n--- /dev/null\n+++ b/" + path + b"\n@@ -0,0 +1 @@\n+SELECT 1;\n")
+        with self.assertRaisesRegex(ValueError, "may only touch"):
+            BUILD.apply_source_patch(source, create.replace(path, b"internal/migrations/other.sql"))
+        with self.assertRaisesRegex(ValueError, "may only be added once"):
+            BUILD.apply_source_patch(source, MODIFICATION.replace(b"internal/sample.go", path))
+        BUILD.apply_source_patch(source, create)
+        self.assertEqual((source / path.decode("ascii")).read_bytes(), b"SELECT 1;\n")
+
     def test_rejects_outside_paths_and_nonregular_updates(self):
         source = self.scratch / "source"
         (source / "internal").mkdir(parents=True)

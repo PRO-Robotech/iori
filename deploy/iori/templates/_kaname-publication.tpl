@@ -38,14 +38,16 @@
   {{- if and (has $container.name (list "migrate" "publish-catalog" "complete-publication")) (ne $container.image $.image) -}}
     {{- fail "Kaname publication must run on the expected Kaname image" -}}
   {{- end -}}
-  {{- if and (ne $container.name "migrate") (not (empty $container.restartPolicy)) -}}
+  {{- $privateAgent := and $.adapter (eq $container.name "openbao-private-agent") -}}
+  {{- if and (ne $container.name "migrate") (not $privateAgent) (not (empty $container.restartPolicy)) -}}
     {{- fail "Kaname publication must complete before the service starts" -}}
   {{- end -}}
 {{- end -}}
 {{- $lifecycle := list "migrate" "inspect-database" "claim-receipt" "prepare-database" "publish-catalog"
                        "enroll-writer-seats" "complete-publication" "confirm-database" "publish-receipt" -}}
 {{- if .adapter -}}
-  {{- $lifecycle = concat (list "openbao-agent" "install-kaname-hook") $lifecycle -}}
+  {{- $lifecycle = concat (list "openbao-agent" "install-kaname-hook" "openbao-private-agent") $lifecycle -}}
+  {{- $agentImage := "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b" -}}
   {{- $stages := dict
         "install-kaname-hook" (list "install-kaname-hook")
         "migrate" (list "kaname-migrate")
@@ -58,7 +60,19 @@
         "confirm-database" (list "kaname-publication-database" "confirm")
         "publish-receipt" (list "kaname-publication-receipt" "seal") -}}
   {{- range $container := $podSpec.initContainers -}}
-    {{- if hasKey $stages $container.name -}}
+    {{- if has $container.name (list "openbao-agent" "openbao-private-agent") -}}
+      {{- $sidecar := eq $container.name "openbao-private-agent" -}}
+      {{- $config := ternary "bao-private-agent" "bao-agent" $sidecar -}}
+      {{- if not (and (eq $container.image $agentImage)
+                       (deepEqual $container.command (list "/usr/bin/bao"))
+                       (deepEqual $container.args (list "agent" (printf "-config=/etc/iori/%s/agent.hcl" $config)))
+                       (eq ($container.restartPolicy | default "") (ternary "Always" "" $sidecar))) -}}
+        {{- fail (printf "Kaname requires the pinned OpenBao image, command and lifecycle for %s" $container.name) -}}
+      {{- end -}}
+    {{- else if hasKey $stages $container.name -}}
+      {{- if and (eq $container.name "migrate") (ne ($container.restartPolicy | default "") "Always") -}}
+        {{- fail "Kaname requires the migration sidecar" -}}
+      {{- end -}}
       {{- $native := has $container.name (list "migrate" "publish-catalog" "complete-publication") -}}
       {{- $command := ternary (list "/var/run/iori/hook/iori-adapter") (list) $native -}}
       {{- if not (and (eq $container.image (ternary $.image $.adapter $native))
@@ -67,12 +81,6 @@
         {{- fail (printf "Kaname requires the pinned binary and arguments for %s" $container.name) -}}
       {{- end -}}
     {{- end -}}
-  {{- end -}}
-  {{- if not (and (deepEqual $initNames $lifecycle)
-                  (eq (index $podSpec.initContainers 0).image "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b")
-                  (eq (index $podSpec.initContainers 1).image .adapter)
-                  (eq (index $podSpec.initContainers 2).restartPolicy "Always")) -}}
-    {{- fail "Kaname requires the pinned platform Agent, this release's adapter and the migration sidecar" -}}
   {{- end -}}
 {{- end -}}
 {{- if not (deepEqual $initNames $lifecycle) -}}

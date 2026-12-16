@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
@@ -125,6 +126,149 @@ func TestNativeWorkloadProjectionUsesCurrentAssignmentEnrollmentAndKubernetes(t 
 			if (target != nil) != tc.exact || !errors.Is(err, wantReadErr) {
 				t.Fatalf("read = %v, %v", target != nil, err)
 			}
+		})
+	}
+}
+
+func TestNativeWorkloadProjectionJoinsCurrentIAMAndFence(t *testing.T) {
+	failed := errors.New("backend unavailable")
+	for _, tc := range []struct {
+		name                        string
+		iamErr, fenceErr, wantErr   error
+		iamDenied, badFence, cancel bool
+		expireBefore, expireDuring  bool
+		wantCandidate               bool
+	}{
+		{name: "both checks succeed", wantCandidate: true},
+		{name: "IAM denies", iamDenied: true, wantErr: vaultkv.ErrUnavailable},
+		{name: "IAM unavailable", iamErr: failed, wantErr: vaultkv.ErrUnavailable},
+		{name: "Effect unavailable", fenceErr: failed, wantErr: vaultkv.ErrUnavailable},
+		{name: "Effect returns invalid identity", badFence: true, wantErr: vaultkv.ErrUnavailable},
+		{name: "caller cancels", cancel: true, wantErr: vaultkv.ErrUnavailable},
+		{name: "enrollment expired before checks", expireBefore: true},
+		{name: "enrollment expires while checks run", expireDuring: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const cluster, audience = "kind-iori", "urn:iori:workload"
+				address := store.Address{AccountID: "acc00000000000000001", ProjectID: "prj00000000000000001",
+					ApplicationID: "iap-00000000000000001", EnvironmentID: "ien-00000000000000001"}
+				application := address
+				application.EnvironmentID = ""
+				digest := "sha256:" + strings.Repeat("a", 64)
+				candidate := service.VaultWorkloadCandidate{Address: address, Generation: 7, Revision: 15, TargetsDigest: digest}
+				now := time.Now().Truncate(time.Microsecond)
+				selection := store.WorkloadEnrollment{Address: application, ClusterID: cluster, Audience: audience,
+					ServiceAccountID: "sva00000000000000001", ClientID: "soc00000000000000001",
+					NativeSourceVersion: now, ExpiresAt: now.Add(time.Second)}
+				if tc.expireBefore {
+					selection.ExpiresAt = now
+				}
+				identity := workloadfence.WorkloadIdentity{ClusterID: cluster, NamespaceUID: "68f4a635-5506-4d6f-84d9-7d0f290638f4",
+					ServiceAccountUID: "404baf6e-f2dc-4da7-afaf-762059235fab", DeploymentUID: "dc82d9d7-7284-4e25-8888-14193a610339"}
+				if tc.badFence {
+					identity.DeploymentUID = ""
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				enrollmentStarted, releaseEnrollment := make(chan struct{}), make(chan struct{})
+				iamStarted, releaseIAM := make(chan struct{}), make(chan struct{})
+				fenceStarted, releaseFence := make(chan struct{}), make(chan struct{})
+				iamDone, fenceDone := make(chan error, 1), make(chan error, 1)
+				wait := func(ctx context.Context, started, release chan struct{}) {
+					close(started)
+					select {
+					case <-release:
+					case <-ctx.Done():
+					}
+				}
+				resolver := nativeWorkloadProjection{
+					installationID: "iori", cluster: cluster, audience: audience,
+					config: NativeWorkloadProjectionConfig{
+						Installation: service.VaultWorkloadInstallation{ControllerSubjectID: "sva00000000000000002",
+							ControllerHomeAccountID: "acc00000000000000002", TargetID: "assigned-workloads"},
+						ComponentID: "app", ProfileID: "profile", ProfileDigest: digest,
+						Fence: nativeFenceReader(func(ctx context.Context, _ effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {
+							wait(ctx, fenceStarted, releaseFence)
+							fenceDone <- ctx.Err()
+							return effectreadback.WorkloadFenceObservation{WorkloadIdentity: identity}, tc.fenceErr
+						}),
+					},
+					enrollments: nativeEnrollmentReader(func(ctx context.Context, _ store.Address, _ string) (*store.WorkloadEnrollment, error) {
+						wait(ctx, enrollmentStarted, releaseEnrollment)
+						return &selection, nil
+					}),
+					subjects: nativeSubjectChecker(func(ctx context.Context, _, _, _ string) (bool, error) {
+						wait(ctx, iamStarted, releaseIAM)
+						iamDone <- ctx.Err()
+						return !tc.iamDenied, tc.iamErr
+					}),
+				}
+				type result struct {
+					candidate *vaultgrant.NativeWorkloadCandidate
+					err       error
+				}
+				results := make(chan result, 1)
+				go func() {
+					got, err := resolver.observe(ctx, candidate)
+					results <- result{got, err}
+				}()
+				signaled := func(ch <-chan struct{}) bool {
+					select {
+					case <-ch:
+						return true
+					default:
+						return false
+					}
+				}
+				synctest.Wait()
+				if !signaled(enrollmentStarted) || signaled(iamStarted) || signaled(fenceStarted) {
+					t.Fatal("a live check started before enrollment returned")
+				}
+				close(releaseEnrollment)
+				synctest.Wait()
+				if signaled(iamStarted) != !tc.expireBefore || signaled(fenceStarted) != !tc.expireBefore {
+					t.Fatal("both live checks must start together after a current enrollment")
+				}
+
+				switch {
+				case tc.expireBefore:
+				case tc.cancel:
+					cancel()
+				case tc.fenceErr != nil || tc.badFence:
+					close(releaseFence)
+				default:
+					close(releaseIAM)
+					if !tc.iamDenied && tc.iamErr == nil {
+						synctest.Wait()
+						if len(results) != 0 {
+							t.Fatal("projection returned before the fence check completed")
+						}
+						if tc.expireDuring {
+							time.Sleep(time.Until(selection.ExpiresAt))
+						}
+						close(releaseFence)
+					}
+				}
+				synctest.Wait()
+				select {
+				case got := <-results:
+					if (got.candidate != nil) != tc.wantCandidate || !errors.Is(got.err, tc.wantErr) {
+						t.Fatalf("projection = %+v, %v", got.candidate, got.err)
+					}
+				default:
+					t.Fatal("projection did not finish after the required checks resolved")
+				}
+				if !tc.expireBefore {
+					if iamCanceled := <-iamDone; (iamCanceled != nil) != (tc.cancel || tc.fenceErr != nil || tc.badFence) {
+						t.Errorf("IAM cancellation = %v", iamCanceled)
+					}
+					if fenceCanceled := <-fenceDone; (fenceCanceled != nil) != (tc.cancel || tc.iamDenied || tc.iamErr != nil) {
+						t.Errorf("Effect cancellation = %v", fenceCanceled)
+					}
+				}
+			})
 		})
 	}
 }

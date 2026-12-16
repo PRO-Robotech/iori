@@ -31,7 +31,7 @@ func authorizationControllerRole() FoundationRole {
 
 func authorizationControllerRules() []foundationACLRule {
 	rules := []foundationACLRule{
-		{path: platformHumanRolePath, allowCreate: true},
+		{path: platformHumanRolePath, capabilities: foundationCreateRead},
 		{path: platformWorkloadRolePath},
 		{path: "auth/" + platformLoginHumanMount + "/config"},
 		{path: "auth/" + platformLoginWorkloadMount + "/config"},

@@ -178,24 +178,36 @@ func (r nativeWorkloadProjection) observe(ctx context.Context, candidate service
 	if !time.Now().Before(selection.ExpiresAt) {
 		return nil, nil
 	}
-	allowed, err := r.subjects.CheckSubject(ctx, "service_account:"+r.config.Installation.ControllerSubjectID,
-		"iori_environment:"+address.EnvironmentID, "v_readcontrollertarget")
-	if err != nil || ctx.Err() != nil {
-		return nil, vaultkv.ErrUnavailable
-	}
-	if !allowed {
-		return nil, vaultkv.ErrUnavailable
-	}
-	fence, err := r.config.Fence.ReadWorkloadFence(ctx, effectreadback.WorkloadFenceQuery{
-		InstallationID: r.installationID, Target: store.FenceTarget{Kind: "workloads", TargetID: r.config.Installation.TargetID},
-		Scope: statusevidence.Scope{Address: address, AssignmentGeneration: candidate.Generation, SpecRevision: candidate.Revision,
-			ProtectedTargetsDigest: candidate.TargetsDigest},
+	// The Effect owner reads the pinned scope with its own read-only authority.
+	// The caller only receives a candidate when both independent checks succeed.
+	checks, checkCtx := errgroup.WithContext(ctx)
+	checks.Go(func() error {
+		allowed, err := r.subjects.CheckSubject(checkCtx, "service_account:"+r.config.Installation.ControllerSubjectID,
+			"iori_environment:"+address.EnvironmentID, "v_readcontrollertarget")
+		if err != nil || !allowed {
+			return vaultkv.ErrUnavailable
+		}
+		return nil
 	})
-	identity := fence.WorkloadIdentity
-	if err != nil || ctx.Err() != nil || !identity.Valid() || identity.ClusterID != r.cluster ||
-		!jwsv1.ValidJTI(identity.NamespaceUID) || !jwsv1.ValidJTI(identity.ServiceAccountUID) || !jwsv1.ValidJTI(identity.DeploymentUID) {
+	var fence effectreadback.WorkloadFenceObservation
+	checks.Go(func() error {
+		observed, err := r.config.Fence.ReadWorkloadFence(checkCtx, effectreadback.WorkloadFenceQuery{
+			InstallationID: r.installationID, Target: store.FenceTarget{Kind: "workloads", TargetID: r.config.Installation.TargetID},
+			Scope: statusevidence.Scope{Address: address, AssignmentGeneration: candidate.Generation, SpecRevision: candidate.Revision,
+				ProtectedTargetsDigest: candidate.TargetsDigest},
+		})
+		identity := observed.WorkloadIdentity
+		if err != nil || !identity.Valid() || identity.ClusterID != r.cluster ||
+			!jwsv1.ValidJTI(identity.NamespaceUID) || !jwsv1.ValidJTI(identity.ServiceAccountUID) || !jwsv1.ValidJTI(identity.DeploymentUID) {
+			return vaultkv.ErrUnavailable
+		}
+		fence = observed
+		return nil
+	})
+	if checks.Wait() != nil || ctx.Err() != nil {
 		return nil, vaultkv.ErrUnavailable
 	}
+	identity := fence.WorkloadIdentity
 	if !time.Now().Before(selection.ExpiresAt) {
 		return nil, nil
 	}

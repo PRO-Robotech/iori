@@ -124,6 +124,9 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkOpenBaoFoundationRoleWriter(t, ctx, bao, init.Root)
+	t.Run("Kaname Agent TOTP", func(t *testing.T) {
+		checkOpenBaoKanameTOTP(t, ctx, bao, init.Root)
+	})
 	anchors, err = bao.prepareKindPKI(ctx, init.Root)
 	if err != nil {
 		t.Fatal(err)
@@ -199,4 +202,89 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 			}
 		})
 	}
+}
+
+func checkOpenBaoKanameTOTP(t *testing.T, ctx context.Context, bao baoClient, root string) {
+	t.Helper()
+	var token struct {
+		Auth struct {
+			ClientToken string `json:"client_token"`
+		} `json:"auth"`
+	}
+	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root,
+		[]byte(`{"policies":["kaname-signing"],"no_default_policy":true,"ttl":"1m","type":"batch"}`), &token); err != nil {
+		t.Fatal(err)
+	}
+	if token.Auth.ClientToken == "" {
+		t.Fatal("OpenBao did not issue the scoped Kaname Agent token")
+	}
+	call := func(t *testing.T, method, path, body string, out any, status int) {
+		t.Helper()
+		err := bao.call(ctx, method, "platform-secrets/"+path, token.Auth.ClientToken, []byte(body), out)
+		if status == 0 && err == nil {
+			return
+		}
+		if status != 0 && err != nil && strings.HasSuffix(err.Error(), fmt.Sprintf("HTTP %d", status)) {
+			return
+		}
+		t.Fatalf("%s %s: expected status %d (0 for success), got %v", method, path, status, err)
+	}
+	const (
+		seed      = `{"options":{"cas":0},"data":{"wrapped":"fixture"}}`
+		marker    = `{"options":{"cas":0},"data":{}}`
+		destroyV1 = `{"versions":[1]}`
+	)
+	for _, tc := range []struct {
+		name, generation, payload string
+	}{
+		{"published generation", "00000000000000000000000000000001", seed},
+		{"absent generation", "00000000000000000000000000000002", marker},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := "prt-kaname/totp/" + tc.generation
+			data, metadata, destroy := "data/"+path, "metadata/"+path, "destroy/"+path
+			call(t, http.MethodGet, metadata, "", nil, http.StatusNotFound)
+			call(t, http.MethodPost, data, `{"data":{"wrapped":"fixture"}}`, nil, http.StatusBadRequest)
+			call(t, http.MethodPost, data, tc.payload, nil, 0)
+			var record struct {
+				Data struct {
+					Values   map[string]string `json:"data"`
+					Metadata struct {
+						Version int `json:"version"`
+					} `json:"metadata"`
+				} `json:"data"`
+			}
+			call(t, http.MethodGet, data, "", &record, 0)
+			if record.Data.Metadata.Version != 1 ||
+				(tc.payload == seed && record.Data.Values["wrapped"] != "fixture") ||
+				(tc.payload == marker && len(record.Data.Values) != 0) {
+				t.Fatal("KV data did not confirm the created version 1")
+			}
+			call(t, http.MethodPost, data, `{"options":{"cas":1},"data":{"wrapped":"replacement"}}`, nil, http.StatusForbidden)
+			call(t, http.MethodDelete, data, "", nil, http.StatusForbidden)
+			call(t, http.MethodDelete, metadata, "", nil, http.StatusForbidden)
+			call(t, http.MethodPut, "delete/"+path, destroyV1, nil, http.StatusForbidden)
+			call(t, http.MethodPut, destroy, destroyV1, nil, 0)
+			var retired struct {
+				Data struct {
+					CurrentVersion int `json:"current_version"`
+					Versions       map[string]struct {
+						Destroyed bool `json:"destroyed"`
+					} `json:"versions"`
+				} `json:"data"`
+			}
+			call(t, http.MethodGet, metadata, "", &retired, 0)
+			if retired.Data.CurrentVersion != 1 || len(retired.Data.Versions) != 1 || !retired.Data.Versions["1"].Destroyed {
+				t.Fatal("KV metadata did not confirm destruction of version 1")
+			}
+			call(t, http.MethodGet, data, "", nil, http.StatusNotFound)
+			call(t, http.MethodPost, data, seed, nil, http.StatusForbidden)
+		})
+	}
+	call(t, "LIST", "metadata/prt-kaname/totp/", "", nil, http.StatusForbidden)
+	call(t, http.MethodPost, "data/prt-kaname/totp/nested/generation", seed, nil, http.StatusForbidden)
+	call(t, http.MethodGet, "metadata/prt-kaname/totp/nested/generation", "", nil, http.StatusForbidden)
+	call(t, http.MethodPut, "destroy/prt-kaname/totp/nested/generation", destroyV1, nil, http.StatusForbidden)
+	call(t, http.MethodPut, "destroy/prt-kaname/signing/kaname-fixture", destroyV1, nil, http.StatusForbidden)
+	call(t, http.MethodGet, "data/prt-kaname/second-factor-encryption/v1", "", nil, http.StatusForbidden)
 }

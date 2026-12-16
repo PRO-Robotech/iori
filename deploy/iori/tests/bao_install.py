@@ -2,11 +2,14 @@
 """Render the complete Kind OpenBao application against installed public inputs."""
 
 from base64 import b64decode, b64encode, urlsafe_b64encode
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import re
+import sys
 import unittest
+from unittest.mock import patch
 from uuid import NAMESPACE_DNS, uuid5
 
 import yaml
@@ -24,8 +27,7 @@ INSTALLATION = "iori-mvp"
 NAMESPACE = "prt-iori"
 KANAME_NAMESPACE = "prt-kaname"
 OPENBAO_NAMESPACE = "prt-openbao"
-KANAME_IMAGE = "registry.kind/iori/kaname@sha256:88ca39f30967694ce583acb9f465b6e05b7131b7f205b5d7d16da3df45d4502c"
-AGENT_IMAGE = "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+KANAME_IMAGE = "registry.kind/iori/kaname@sha256:e0bbdcc49c41c9dbcd25b5446fcfddf90bec7c94d915069c709111757eac7df9"
 KUBE_ISSUER = "https://kubernetes.default.svc.cluster.local"
 ADMISSION_CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
 DORMANT_IMAGE = "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c"
@@ -81,6 +83,33 @@ def secret_sources(spec, name):
 
 
 class BaoInstallTests(CNPGMutualTLS):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        # Use the same packaged producer as the Kind install. Only the live
+        # Kubernetes status and the database publication receipt are simulated.
+        with patch.object(sys, "path", [str(PREREQUISITES / "kaname/tests"), *sys.path]):
+            import test_kind_bao as producer
+
+        cls.server.documents = producer.fixture_documents()
+        cls.server.requests = []
+        metadata = yaml.safe_load((PREREQUISITES / "kaname/Chart.yaml").read_text())
+        chart = PREREQUISITES / "helm" / f'{metadata["name"]}-{metadata["version"]}.tgz'
+        contracts = fixture.CHART.parent / "kaname"
+        rendered = producer.helm(
+            "kaname", chart, KANAME_NAMESPACE, "--dry-run=server", "--disable-openapi-validation",
+            "--kubeconfig", str(cls.kubeconfig), "-f", str(PREREQUISITES / "kind-kaname.yaml"),
+            "-f", str(PREREQUISITES / "helm/kind-identity/kaname-publication.yaml"),
+            "--set-string", f"kaname.image={KANAME_IMAGE}",
+            "--set-string", f'publication.adapterImage={IMAGES["adapter"]}',
+            "--set-file", rf"publication.manifests.iori\.iam\.yaml={contracts}/iori.iam.yaml",
+            "--set-file", rf"publication.manifests.iori-installation\.iam\.yaml={contracts}/iori-installation.iam.yaml",
+        )
+        if rendered.returncode != 0:
+            raise AssertionError(rendered.stderr)
+        cls.kaname_deployment, = [doc for doc in producer.resources(rendered)
+                                  if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "kaname"]
+
     def setUp(self):
         super().setUp()
         group = "admissionregistration.k8s.io/v1"
@@ -148,7 +177,8 @@ class BaoInstallTests(CNPGMutualTLS):
         }, None)
 
     def install_kaname(self):
-        fingerprint = "sha256:" + sha256(KANAME_IMAGE.encode()).hexdigest()
+        deployment = deepcopy(self.kaname_deployment)
+        fingerprint = deployment["metadata"]["annotations"]["kaname.cloud/publication-delivery-fingerprint"]
         annotations = {"kaname.cloud/publication-profile": "initial-full-pod-v1",
                        "kaname.cloud/publication-delivery-fingerprint": fingerprint}
         self.public_map(KANAME_NAMESPACE, "kaname-publication-receipt", "kaname", {
@@ -159,38 +189,11 @@ class BaoInstallTests(CNPGMutualTLS):
         self.public_map(KANAME_NAMESPACE, "kaname-config", "kaname", {"config.yaml": yaml.safe_dump({
             "authn": {"interactive-client": {"allowed-audiences": [primary, KANAME, OPENBAO]}},
         })})
-        init_containers = [
-            {"name": "openbao-agent", "image": AGENT_IMAGE},
-            {"name": "install-kaname-hook", "image": IMAGES["adapter"], "args": ["install-kaname-hook"]},
-            {"name": "migrate", "image": KANAME_IMAGE, "restartPolicy": "Always",
-             "command": ["/var/run/iori/hook/iori-adapter"], "args": ["kaname-migrate"]},
-            *({"name": name, "args": ["kaname-publication-" + mode, phase],
-               **({"image": KANAME_IMAGE, "command": ["/var/run/iori/hook/iori-adapter"]}
-                  if mode == "catalog" else {"image": IMAGES["adapter"]})}
-              for name, mode, phase in (
-                ("inspect-database", "database", "inspect"), ("claim-receipt", "receipt", "claim"),
-                ("prepare-database", "database", "prepare"), ("publish-catalog", "catalog", "publish"),
-                ("enroll-writer-seats", "database", "seats"), ("complete-publication", "catalog", "complete"),
-                ("confirm-database", "database", "confirm"), ("publish-receipt", "receipt", "seal"),
-            )),
-        ]
-        self.add_installed_resource("Deployment", {
-            "apiVersion": "apps/v1", "kind": "Deployment",
-            "metadata": {**public_metadata(KANAME_NAMESPACE, "kaname", annotations), "generation": 1},
-            "spec": {"replicas": 1, "strategy": {"type": "Recreate"}, "template": {
-                "metadata": {"annotations": annotations, "labels": {"app": "kaname"}},
-                "spec": {"initContainers": init_containers,
-                         "containers": [{"name": "kaname", "image": KANAME_IMAGE,
-                                         "env": [{"name": name, "value": value} for name, value in (
-                                             ("KANAME_CONFIG_PATH", "/etc/kaname/config.yaml"),
-                                             ("KANAME_INTERACTIVE_CLIENT_AUDIENCE", primary),
-                                             ("KANAME_BOOTSTRAP_TOKEN_AUDIENCE", KANAME),
-                                         )],
-                                         "volumeMounts": [{"name": "config", "mountPath": "/etc/kaname", "readOnly": True}]}],
-                         "volumes": [{"name": "config", "configMap": {"name": "kaname-config"}}]},
-            }},
-            "status": {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1, "readyReplicas": 1, "availableReplicas": 1},
-        }, "kaname")
+        deployment["metadata"].update(public_metadata(KANAME_NAMESPACE, "kaname", deployment["metadata"]["annotations"]),
+                                      generation=1)
+        deployment["status"] = {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1,
+                                "readyReplicas": 1, "availableReplicas": 1}
+        self.add_installed_resource("Deployment", deployment, "kaname")
         self.public_map(KANAME_NAMESPACE, "kaname-server-public", "bao-certificates", {
             "kaname-server.spki.sha256": sha256(b"Kaname server").hexdigest(),
         })
@@ -484,6 +487,38 @@ class BaoInstallTests(CNPGMutualTLS):
                     "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
                     "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION,
                                         "images": IMAGES, "kanameImage": image},
+                }, release="iori", base_values=VALUES, expected=reason)
+
+    def test_kind_pins_both_agents_and_the_complete_publication_sequence(self):
+        self.ready_database()
+        self.install_public_identity()
+        self.install_kaname()
+        self.install_public_trust()
+        path = "/apis/apps/v1/namespaces/prt-kaname/deployments/kaname"
+        installed = self.server.documents[path]
+        for name, field, value, reason in (
+            ("openbao-private-agent", None, None, "complete initial publication lifecycle"),
+            ("openbao-private-agent", "restartPolicy", None, "pinned OpenBao"),
+            ("openbao-private-agent", "image", IMAGES["adapter"], "pinned OpenBao"),
+            ("openbao-private-agent", "args", ["agent", "-config=/other"], "pinned OpenBao"),
+            ("openbao-agent", "restartPolicy", "Always", "must complete before"),
+            ("migrate", "restartPolicy", None, "migration sidecar"),
+            ("publish-receipt", "restartPolicy", "Always", "must complete before"),
+        ):
+            with self.subTest(name=name, field=field):
+                deployment = self.server.documents[path] = deepcopy(installed)
+                init = deployment["spec"]["template"]["spec"]["initContainers"]
+                selected, = [item for item in init if item["name"] == name]
+                if field is None:
+                    init.remove(selected)
+                elif value is None:
+                    del selected[field]
+                else:
+                    selected[field] = value
+                self.render({
+                    "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
+                    "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION,
+                                        "images": IMAGES, "kanameImage": KANAME_IMAGE},
                 }, release="iori", base_values=VALUES, expected=reason)
 
     def test_kind_rejects_native_admission_client_ca_mismatch(self):
