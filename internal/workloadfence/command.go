@@ -6,6 +6,7 @@ package workloadfence
 import (
 	"context"
 	"encoding/json"
+	"log/slog"
 	"time"
 
 	"github.com/gowebpki/jcs"
@@ -29,10 +30,18 @@ type WorkRequest struct {
 
 // Execute admits one dispatch for a new command after durable reservation
 // and fresh authorization. Exact replays only observe the existing command.
-func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, error) {
+func (o *Owner) Execute(ctx context.Context, request WorkRequest) (_ Command, err error) {
 	if !request.valid() {
 		return Command{}, ErrInvalid
 	}
+	start, stage := time.Now(), "read"
+	defer func() {
+		if err != nil {
+			// Never log the patch, the image, raw upstream errors or headers.
+			slog.WarnContext(ctx, "workload command failed", "stage", stage,
+				"elapsed_ms", time.Since(start).Milliseconds(), "context_done", ctx.Err() != nil)
+		}
+	}()
 	if request.Deactivate && o.routed == nil {
 		return Command{}, ErrDenied
 	}
@@ -41,6 +50,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		return Command{}, err
 	}
 	if current.Command != nil {
+		stage = "existing"
 		if current.Command.ControllerIdentity != request.ControllerIdentity {
 			return Command{}, ErrDenied
 		}
@@ -57,6 +67,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	if !fence.hasAdmission() {
 		return Command{}, ErrUnavailable
 	}
+	stage = "render"
 	change, err := o.loadChange(ctx, request)
 	if err != nil {
 		return Command{}, err
@@ -72,6 +83,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		}
 	}
 	preserveTemplate := request.Deactivate || (request.Retire && fence.TrustedAdmission != nil)
+	stage = "preconditions"
 	observed, templateDigest, err := o.workloadPreconditions(ctx, preserveTemplate)
 	if err != nil || observed.Gate != fence.Gate || observed.Command != fence.LastCommand {
 		return Command{}, ErrUnavailable
@@ -84,6 +96,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		Workload: &change, BeforeTemplateDigest: templateDigest}
 	command := Command{ID: request.ID, ControllerIdentity: request.ControllerIdentity, ComponentID: request.ComponentID,
 		Pair: request.Pair, ChangeDigest: request.ChangeDigest, Patch: patch, State: Reserved, Rollout: reservation}
+	stage = "admission"
 	decision, err := o.authorizeDispatch(ctx, fence, request, command)
 	if err != nil {
 		return Command{}, err
@@ -93,6 +106,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	if err != nil {
 		return Command{}, ErrInvalid
 	}
+	stage = "reservation"
 	fence.Pending = &command
 	prepared, err := o.commit(ctx, fence.Sequence, fence, &command)
 	if err != nil {
@@ -100,6 +114,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	}
 	// Recheck the frozen command after its reservation becomes durable.
 	// A fresh check can shorten the recorded lease but cannot extend it.
+	stage = "confirm-admission"
 	dispatch := ctx
 	var deadline time.Time
 	if decision != nil {
@@ -124,6 +139,7 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 		dispatch, cancel = context.WithDeadline(dispatch, deadline)
 		defer cancel()
 	}
+	stage = "confirm-reservation"
 	verified, err := o.read(dispatch, "")
 	if err != nil {
 		return Command{}, err
@@ -138,7 +154,10 @@ func (o *Owner) Execute(ctx context.Context, request WorkRequest) (Command, erro
 	}
 	// Native success, stale version and a lost response all go through the
 	// same point read. An existing reservation cannot dispatch again.
-	_ = o.backend.Apply(dispatch, patch)
+	stage = "readback"
+	if applyErr := o.backend.Apply(dispatch, patch); applyErr != nil {
+		stage = "apply-and-readback"
+	}
 	return o.replay(ctx, command, request)
 }
 

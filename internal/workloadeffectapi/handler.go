@@ -36,6 +36,9 @@ type Config struct {
 	PeerURI      string
 	ComponentID  string
 	Timeout      time.Duration
+	// LocalPlanTimeout bounds the complete preview or execution of a locally
+	// approved plan. All external calls retain their own shorter timeouts.
+	LocalPlanTimeout time.Duration
 }
 
 type Owner interface {
@@ -68,7 +71,7 @@ type handler struct {
 // New creates the private handler. The dedicated TLS listener must require and
 // verify client certificates and bound its header, read, and write timeouts.
 func New(config Config, owner Owner, renderer Previewer) (http.Handler, error) {
-	if !ownerhttp.ValidPeerURI(config.PeerURI) || nilPort(owner) || nilPort(renderer) {
+	if !ownerhttp.ValidPeerURI(config.PeerURI) || config.LocalPlanTimeout != 0 || nilPort(owner) || nilPort(renderer) {
 		return nil, workloadfence.ErrInvalid
 	}
 	h, err := newHandler(config, owner.Key())

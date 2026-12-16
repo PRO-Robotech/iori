@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
@@ -17,6 +18,62 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadeffectapi"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
+
+type timedOwner struct {
+	*fakeOwner
+	deadline time.Time
+}
+
+func (o *timedOwner) Execute(ctx context.Context, command workloadfence.WorkRequest) (workloadfence.Command, error) {
+	o.deadline, _ = ctx.Deadline()
+	return o.fakeOwner.Execute(ctx, command)
+}
+
+func TestEmbeddedPlanCommandHonorsCallerAndHasItsOwnBudget(t *testing.T) {
+	cfg := config()
+	cfg.PeerURI, cfg.Timeout, cfg.LocalPlanTimeout = "", 3*time.Second, 21*time.Second
+	scope := ownercontrol.Scope{InstallationID: key.InstallationID, ControllerID: cfg.ControllerID,
+		Address: fenceproof.Address(key.Address), Target: store.FenceTarget{Kind: "workloads", TargetID: key.TargetID}}
+	owner := &timedOwner{fakeOwner: &fakeOwner{t: t}}
+	bind := func(context.Context, workloadfence.Pair) (workloadeffectapi.Owner, workloadeffectapi.Previewer, func(), error) {
+		return owner, owner, func() {}, nil
+	}
+	local, err := workloadeffectapi.NewLocal(cfg, key, bind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	fields := `,"pair":` + pairJSON + `,"componentId":"bound-component"`
+	post := func(ctx context.Context, action, parts string) {
+		t.Helper()
+		raw, err := ownercontrol.Wrap(scope, json.RawMessage(packet(action, parts)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, status, err := local.PostStatus(ctx, raw); err != nil || status != http.StatusOK {
+			t.Fatalf("%s: status %d, error %v", action, status, err)
+		}
+	}
+	post(t.Context(), "read-slot", fields)
+	command := fields + `,"commandId":"exact-1","changeDigest":"` + digest + `"`
+	start := time.Now()
+	post(t.Context(), "execute", command)
+	if owner.deadline.Before(start.Add(cfg.LocalPlanTimeout)) || owner.deadline.After(time.Now().Add(cfg.LocalPlanTimeout)) {
+		t.Fatal("local execution did not receive the complete plan budget")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	post(ctx, "execute", command)
+	if deadline, _ := ctx.Deadline(); !owner.deadline.Equal(deadline) {
+		t.Fatal("local plan extended the parent deadline")
+	}
+	for _, invalid := range []time.Duration{-1, 31 * time.Second} {
+		cfg.LocalPlanTimeout = invalid
+		if _, err := workloadeffectapi.NewLocal(cfg, key, bind); !errors.Is(err, workloadfence.ErrInvalid) {
+			t.Fatal("accepted an invalid plan timeout")
+		}
+	}
+}
 
 func TestLocalControlBindsBeforeAnyWorkloadEffect(t *testing.T) {
 	cfg := config()

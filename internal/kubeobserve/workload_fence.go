@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"mime"
 	"net/http"
@@ -191,7 +192,14 @@ func (r *WorkloadFence) ReadRetirement(ctx context.Context, expected workloadfen
 
 // Apply sends one immutable CAS against the reserved resourceVersion. The
 // caller resolves the admitted command from authoritative Read and its journal.
-func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) error {
+func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) (err error) {
+	started, stage := time.Now(), "validate"
+	defer func() {
+		if err != nil {
+			slog.WarnContext(ctx, "deployment write failed", "stage", stage, "workload", plan.Workload != nil,
+				"elapsed_ms", time.Since(started).Milliseconds(), "deadline", ctx.Err() == context.DeadlineExceeded)
+		}
+	}()
 	if r == nil || r.scope.http == nil {
 		return ErrInvalidConfig
 	}
@@ -209,12 +217,14 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 		return err
 	}
 
+	stage = "credential"
 	ctx, cancel := context.WithTimeout(ctx, r.scope.timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, r.scope.credentials)
 	if err != nil {
 		return workloadFenceUnavailable(err)
 	}
+	stage = "preconditions"
 	current, err := r.readOwnedDeployment(ctx, credential)
 	if err != nil {
 		return err
@@ -228,11 +238,13 @@ func (r *WorkloadFence) Apply(ctx context.Context, plan workloadfence.Patch) err
 	if plan.BeforeTemplateDigest != "" && !current.matchesTemplateDigest(plan.BeforeTemplateDigest) {
 		return workloadFenceUnavailable(ErrInvalidResponse)
 	}
+	stage = "patch"
 	raw, err := r.patch(ctx, credential, body, plan)
 	if err != nil {
 		return err
 	}
 
+	stage = "response"
 	applied, err := r.decodeDeployment(raw)
 	if err != nil {
 		return err
@@ -559,6 +571,9 @@ func (r *WorkloadFence) patch(ctx context.Context, credential string, body []byt
 		return nil, workloadFenceUnavailable(unavailable(ctx))
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		slog.WarnContext(ctx, "deployment patch rejected", "status", resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusConflict &&
 		resp.StatusCode != http.StatusUnprocessableEntity {
 		return nil, workloadFenceUnavailable(ErrUnavailable)

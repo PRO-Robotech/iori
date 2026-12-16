@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"sync"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -26,7 +27,7 @@ type LocalControl struct {
 }
 
 func NewLocal(config Config, key workloadfence.Key, bind BindOwner) (*LocalControl, error) {
-	if config.PeerURI != "" || bind == nil {
+	if config.PeerURI != "" || bind == nil || config.LocalPlanTimeout < 0 || config.LocalPlanTimeout > 30*time.Second {
 		return nil, workloadfence.ErrInvalid
 	}
 	h, err := newHandler(config, key)
@@ -34,6 +35,15 @@ func NewLocal(config Config, key workloadfence.Key, bind BindOwner) (*LocalContr
 		return nil, err
 	}
 	return &LocalControl{handler: h, bind: bind}, nil
+}
+
+func (c Config) localTimeout(action string) time.Duration {
+	switch action {
+	case "preview", "execute":
+		return max(c.Timeout, c.LocalPlanTimeout)
+	default:
+		return c.Timeout
+	}
 }
 
 func (l *LocalControl) PostStatus(ctx context.Context, raw []byte) ([]byte, int, error) {
@@ -52,7 +62,7 @@ func (l *LocalControl) PostStatus(ctx context.Context, raw []byte) ([]byte, int,
 	if request.componentID != "" && request.componentID != h.config.ComponentID {
 		return nil, 0, workloadfence.ErrDenied
 	}
-	ctx, cancel := context.WithTimeout(ctx, h.config.Timeout)
+	ctx, cancel := context.WithTimeout(ctx, h.config.localTimeout(request.action))
 	defer cancel()
 
 	l.mu.Lock()

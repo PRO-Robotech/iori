@@ -20,6 +20,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/nativeupdate"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 	"github.com/PRO-Robotech/iori/internal/workloadeffectapi"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -282,7 +283,15 @@ func (cfg assignmentControllerConfig) bindEmbeddedWorkloadOwner(env assignmentCo
 		return local, authority, release, nil
 	}
 
+	var localPlanTimeout time.Duration
+	if preparation != nil {
+		// One proof can consume the entire policy exchange budget. Leave
+		// separate time for reservation, the fresh admission and native CAS.
+		// The caller's deadline and the signed image expiry still take priority.
+		localPlanTimeout = vaultprojection.WorkloadPlanPolicyTimeout + 3*min(cfg.Timeout.Value(), 3*time.Second)
+	}
 	return workloadeffectapi.NewLocal(workloadeffectapi.Config{
 		ControllerID: scope.ControllerID, ComponentID: owner.WorkloadComponentID, Timeout: cfg.Timeout.Value(),
+		LocalPlanTimeout: localPlanTimeout,
 	}, key, bind)
 }
