@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 )
 
 const (
@@ -32,6 +34,8 @@ func VaultRPC(kind, action string) string {
 	switch action {
 	case "create":
 		method = "Create"
+	case "confirm-registration":
+		method = "ConfirmRegistration"
 	case "update":
 		method = "Update"
 	case "delete":
@@ -62,16 +66,19 @@ func (s *Store) LocateVaultItem(ctx context.Context, kind, itemID string) (*Vaul
 	if err != nil {
 		return nil, fmt.Errorf("locate Vault item: %w", err)
 	}
-	item.SourceVersion = source.UTC().Format(time.RFC3339)
+	item.SourceVersion = registrationversion.Format(source)
 	return &item, nil
 }
 
+const vaultRegistrationJoin = ` LEFT JOIN iori.vault_registration_receipts AS r
+	USING (account_id, project_id, application_id, environment_id, kind, item_id)`
+const vaultRegistrationSource = `COALESCE(r.native_source_version, i.source_at)`
 const vaultItemColumns = `i.account_id, i.project_id, i.application_id, i.environment_id, i.kind, i.item_id, i.name,
-	i.source_at, i.created_at, i.deleted_at, i.creator_id, i.creator_kind, i.creator_client_id, v.version, v.path,
+	` + vaultRegistrationSource + `, i.created_at, i.deleted_at, i.creator_id, i.creator_kind, i.creator_client_id, v.version, v.path,
 	v.keys, v.created_at`
 const vaultItemFrom = ` FROM iori.vault_items AS i JOIN iori.vault_versions AS v
 	USING (account_id, project_id, application_id, environment_id, kind, item_id)
-	JOIN iori.vault_intents AS w USING (account_id, project_id, application_id, environment_id, kind, item_id, operation_id)`
+	JOIN iori.vault_intents AS w USING (account_id, project_id, application_id, environment_id, kind, item_id, operation_id)` + vaultRegistrationJoin
 const vaultItemScoped = ` (i.account_id, i.project_id, i.application_id, i.environment_id) = ($1, $2, $3, $4)
 	AND i.kind = $5 AND w.state = 'COMMITTED'`
 const vaultVersionScoped = vaultItemScoped + `
@@ -85,7 +92,7 @@ func scanVaultItem(row pgx.Row) (VaultItem, error) {
 		&item.Address.EnvironmentID, &item.Kind, &item.ID, &item.Name, &source, &item.CreatedAt, &item.DeletedAt,
 		&item.Creator.SubjectID, &item.Creator.SubjectKind, &item.Creator.ClientID, &item.Version, &item.Path,
 		&item.Keys, &item.UpdatedAt)
-	item.SourceVersion = source.UTC().Format(time.RFC3339)
+	item.SourceVersion = registrationversion.Format(source)
 	item.CreatedAt, item.UpdatedAt = item.CreatedAt.UTC(), item.UpdatedAt.UTC()
 	if item.DeletedAt != nil {
 		deletedAt := item.DeletedAt.UTC()

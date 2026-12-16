@@ -49,8 +49,8 @@ func TestMetricRoutesFollowPublicRPCDescriptors(t *testing.T) {
 			}
 		}
 	}
-	if count != 30 {
-		t.Fatalf("checked %d bindings, want 28 Iori and 2 common operation bindings", count)
+	if count != 32 {
+		t.Fatalf("checked %d bindings, want 30 Iori and 2 common operation bindings", count)
 	}
 }
 

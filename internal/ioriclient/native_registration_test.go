@@ -15,6 +15,13 @@ import (
 	"testing"
 	"time"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
+	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -34,6 +41,79 @@ func nativeWrite(t *testing.T, application bool) NativeRegistrationWrite {
 		t.Fatal(err)
 	}
 	return write
+}
+
+func TestVaultRegistrationClientBindsBothCallsToTheCreateReceipt(t *testing.T) {
+	for _, fixture := range []struct {
+		name, kind, id string
+		otherVersion   bool
+	}{
+		{"config", "config", "icf-00000000000000001", false},
+		{"secret", "secret", "ise-00000000000000001", false},
+		{"different version in receipt", "secret", "ise-00000000000000001", true},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			at := timestamppb.New(time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC))
+			version := time.Date(2026, 12, 15, 12, 4, 5, 120040000, time.UTC)
+			operationFor := func(id string, receipt proto.Message) *operation.Operation {
+				t.Helper()
+				body, err := anypb.New(receipt)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return &operation.Operation{Id: id, Done: true, CreatedAt: at, ModifiedAt: at, CreatedBy: "usr-test",
+					PrincipalId: "usr-test", PrincipalType: "user", Result: &operation.Operation_Response{Response: body}}
+			}
+			createID, confirmID := ids.NewID("ior"), ids.NewID("ior")
+			address := &ioriv1.EnvironmentAddress{AccountId: "acc-test", ProjectId: "prj-test", ApplicationId: testApp, EnvironmentId: testEnv}
+			origin := operationFor(createID, &ioriv1.VaultItemMutationReceipt{
+				Item: &ioriv1.VaultItemMetadata{Address: address, Kind: fixture.kind, Id: fixture.id, Name: "example",
+					Version: 1, Registration: "pending", CreatedAt: at, UpdatedAt: at, Keys: []string{"EXAMPLE"}},
+				Result: "created", CommittedAt: at,
+			})
+			write, err := PrepareNativeVaultRegistration(origin, fixture.kind, nativeUser)
+			if err != nil {
+				t.Fatal(err)
+			}
+			child := write.Child.child
+			if child.GetResourceType() != "iori."+fixture.kind || child.GetResourceId() != fixture.id ||
+				child.GetParentId() != testEnv || child.GetProjectId() != address.GetProjectId() {
+				t.Fatal("native child registration escaped the Create receipt")
+			}
+			registered := version
+			if fixture.otherVersion {
+				registered = registered.Add(time.Microsecond)
+			}
+			reply, err := protojson.Marshal(operationFor(confirmID, &ioriv1.VaultItemRegistrationReceipt{
+				Address: address, Kind: fixture.kind, ItemId: fixture.id, CreateOperationId: createID,
+				KanameSourceVersion: timestamppb.New(registered), CommittedAt: at,
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			client := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+				var body map[string]string
+				path := "/iori/v1/" + fixture.kind + "s/" + fixture.id + ":confirmRegistration"
+				if r.Method != http.MethodPost || r.URL.RequestURI() != path ||
+					r.Header.Get("Authorization") != "Bearer "+testBearer || r.Header.Get("Idempotency-Key") != createID ||
+					json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 2 ||
+					body["createOperationId"] != createID || body["kanameSourceVersion"] != nativeStamp {
+					t.Error("Iori confirmation changed the original Create, actor or exact native version")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write(reply)
+			})
+			t.Cleanup(client.CloseIdleConnections)
+			result, _, err := client.ConfirmVaultRegistration(t.Context(), write, version, nativeUser)
+			if fixture.otherVersion {
+				if !errors.Is(err, ErrAmbiguous) || result != nil {
+					t.Fatal("client accepted a retargeted native version")
+				}
+			} else if err != nil || result.GetId() != confirmID {
+				t.Fatalf("client failed to return the exact confirmation operation: %v", err)
+			}
+		})
+	}
 }
 
 func TestRegisterChildUsesPinnedBoundary(t *testing.T) {

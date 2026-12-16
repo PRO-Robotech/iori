@@ -23,6 +23,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultinput"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -403,6 +404,14 @@ func completeRegistrationSnapshot(query RegistrationQuery, environment bool) boo
 		return false
 	}
 	ancestors := query.Ancestors
+	if environment && len(ancestors) == 4 {
+		kind, itemID, _ := strings.Cut(strings.TrimPrefix(query.Object, "iori_"), ":")
+		if !strings.HasPrefix(query.Object, "iori_") || !vaultinput.ValidItemID(kind, itemID) ||
+			!registrationObject(ancestors[0], "iori_environment:", environmentIDPattern) {
+			return false
+		}
+		query.Object, ancestors = ancestors[0], ancestors[1:]
+	}
 	if environment {
 		if len(ancestors) != 3 || !environmentIDPattern.MatchString(address.EnvironmentID) ||
 			!registrationObject(query.Object, "iori_environment:", environmentIDPattern) ||

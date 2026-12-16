@@ -303,6 +303,8 @@ func (s *Service) getVaultOperation(ctx context.Context, caller attempt, scope *
 		return nil, apierror.NotFound()
 	}
 	switch scope.RPC {
+	case store.VaultRPC(kind.name, "confirm-registration"):
+		return s.getVaultRegistrationOperation(ctx, caller, kind, scope)
 	case store.VaultRPC(kind.name, "create"):
 		environment, err := s.authorizedEnvironment(ctx, caller, scope.Address.EnvironmentID, kind.create, false)
 		if err != nil {

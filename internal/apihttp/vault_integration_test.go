@@ -107,6 +107,8 @@ func (a *w3VaultAuthority) Check(ctx context.Context, actor access.Actor, object
 			return false, nil
 		}
 		switch relation {
+		case "admin":
+			return object == "project:"+fixtureProject, nil
 		case "v_createsecret", "v_listsecrets", "v_createconfig":
 			return object == "iori_environment:"+fixtureEnvironment, nil
 		case "v_closevaultintent", "v_readaudit":
@@ -144,7 +146,7 @@ func (a *w3VaultAuthority) register(kind, id string, source time.Time) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.registrations[id] = service.VaultRegistrationQuery{
-		Address: w3VaultAddress, Kind: kind, ItemID: id, SourceVersion: source.UTC().Format(time.RFC3339),
+		Address: w3VaultAddress, Kind: kind, ItemID: id, SourceVersion: source.UTC().Format(time.RFC3339Nano),
 	}
 }
 
@@ -165,7 +167,8 @@ func (w *w3VaultWAL) Confirm(ctx context.Context, approval store.WALApproval, bo
 	// The independent fixture connection sees the committed intent before denying confirmation.
 	var committed bool
 	if err := w.admin.QueryRow(ctx, `SELECT EXISTS (SELECT FROM iori.vault_intents
-		WHERE idempotency_key = $1 AND state = 'COMMITTED')`, *key).Scan(&committed); err != nil {
+		WHERE idempotency_key = $1 AND state = 'COMMITTED')
+		OR EXISTS (SELECT FROM iori.vault_registration_receipts WHERE idempotency_key = $1)`, *key).Scan(&committed); err != nil {
 		return err
 	}
 	if committed {
@@ -971,6 +974,9 @@ func TestW3VaultHTTPS(t *testing.T) {
 		authorities.deleteItems = true
 		authorities.mu.Unlock()
 		testW3VaultOperationReceipts(t, request, authorities, owner, wal)
+	})
+	t.Run("native-registration", func(t *testing.T) {
+		testNativeVaultRegistration(t, svc, repo, authorities, owner, wal)
 	})
 }
 

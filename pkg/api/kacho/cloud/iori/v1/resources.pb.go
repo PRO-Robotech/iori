@@ -5446,6 +5446,142 @@ func (x *VaultItemMutationReceipt) GetCommittedAt() *timestamppb.Timestamp {
 	return nil
 }
 
+type ConfirmVaultRegistrationInput struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	CreateOperationId   string                 `protobuf:"bytes,1,opt,name=create_operation_id,json=createOperationId,proto3" json:"create_operation_id,omitempty"`
+	KanameSourceVersion *timestamppb.Timestamp `protobuf:"bytes,2,opt,name=kaname_source_version,json=kanameSourceVersion,proto3" json:"kaname_source_version,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *ConfirmVaultRegistrationInput) Reset() {
+	*x = ConfirmVaultRegistrationInput{}
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[74]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ConfirmVaultRegistrationInput) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ConfirmVaultRegistrationInput) ProtoMessage() {}
+
+func (x *ConfirmVaultRegistrationInput) ProtoReflect() protoreflect.Message {
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[74]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ConfirmVaultRegistrationInput.ProtoReflect.Descriptor instead.
+func (*ConfirmVaultRegistrationInput) Descriptor() ([]byte, []int) {
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{74}
+}
+
+func (x *ConfirmVaultRegistrationInput) GetCreateOperationId() string {
+	if x != nil {
+		return x.CreateOperationId
+	}
+	return ""
+}
+
+func (x *ConfirmVaultRegistrationInput) GetKanameSourceVersion() *timestamppb.Timestamp {
+	if x != nil {
+		return x.KanameSourceVersion
+	}
+	return nil
+}
+
+type VaultItemRegistrationReceipt struct {
+	state               protoimpl.MessageState `protogen:"open.v1"`
+	Address             *EnvironmentAddress    `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
+	Kind                string                 `protobuf:"bytes,2,opt,name=kind,proto3" json:"kind,omitempty"`
+	ItemId              string                 `protobuf:"bytes,3,opt,name=item_id,json=itemId,proto3" json:"item_id,omitempty"`
+	CreateOperationId   string                 `protobuf:"bytes,4,opt,name=create_operation_id,json=createOperationId,proto3" json:"create_operation_id,omitempty"`
+	KanameSourceVersion *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=kaname_source_version,json=kanameSourceVersion,proto3" json:"kaname_source_version,omitempty"`
+	CommittedAt         *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=committed_at,json=committedAt,proto3" json:"committed_at,omitempty"`
+	unknownFields       protoimpl.UnknownFields
+	sizeCache           protoimpl.SizeCache
+}
+
+func (x *VaultItemRegistrationReceipt) Reset() {
+	*x = VaultItemRegistrationReceipt{}
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[75]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *VaultItemRegistrationReceipt) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*VaultItemRegistrationReceipt) ProtoMessage() {}
+
+func (x *VaultItemRegistrationReceipt) ProtoReflect() protoreflect.Message {
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[75]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use VaultItemRegistrationReceipt.ProtoReflect.Descriptor instead.
+func (*VaultItemRegistrationReceipt) Descriptor() ([]byte, []int) {
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{75}
+}
+
+func (x *VaultItemRegistrationReceipt) GetAddress() *EnvironmentAddress {
+	if x != nil {
+		return x.Address
+	}
+	return nil
+}
+
+func (x *VaultItemRegistrationReceipt) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *VaultItemRegistrationReceipt) GetItemId() string {
+	if x != nil {
+		return x.ItemId
+	}
+	return ""
+}
+
+func (x *VaultItemRegistrationReceipt) GetCreateOperationId() string {
+	if x != nil {
+		return x.CreateOperationId
+	}
+	return ""
+}
+
+func (x *VaultItemRegistrationReceipt) GetKanameSourceVersion() *timestamppb.Timestamp {
+	if x != nil {
+		return x.KanameSourceVersion
+	}
+	return nil
+}
+
+func (x *VaultItemRegistrationReceipt) GetCommittedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.CommittedAt
+	}
+	return nil
+}
+
 type VaultIntentCloseReceipt struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Address       *EnvironmentAddress    `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
@@ -5464,7 +5600,7 @@ type VaultIntentCloseReceipt struct {
 
 func (x *VaultIntentCloseReceipt) Reset() {
 	*x = VaultIntentCloseReceipt{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[74]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5476,7 +5612,7 @@ func (x *VaultIntentCloseReceipt) String() string {
 func (*VaultIntentCloseReceipt) ProtoMessage() {}
 
 func (x *VaultIntentCloseReceipt) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[74]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5489,7 +5625,7 @@ func (x *VaultIntentCloseReceipt) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VaultIntentCloseReceipt.ProtoReflect.Descriptor instead.
 func (*VaultIntentCloseReceipt) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{74}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *VaultIntentCloseReceipt) GetAddress() *EnvironmentAddress {
@@ -5573,7 +5709,7 @@ type WorkloadRetirementObservation struct {
 
 func (x *WorkloadRetirementObservation) Reset() {
 	*x = WorkloadRetirementObservation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[75]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5585,7 +5721,7 @@ func (x *WorkloadRetirementObservation) String() string {
 func (*WorkloadRetirementObservation) ProtoMessage() {}
 
 func (x *WorkloadRetirementObservation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[75]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5598,7 +5734,7 @@ func (x *WorkloadRetirementObservation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WorkloadRetirementObservation.ProtoReflect.Descriptor instead.
 func (*WorkloadRetirementObservation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{75}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *WorkloadRetirementObservation) GetComponentId() string {
@@ -5633,7 +5769,7 @@ type TrustedBuildBarrierActivation struct {
 
 func (x *TrustedBuildBarrierActivation) Reset() {
 	*x = TrustedBuildBarrierActivation{}
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[76]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5645,7 +5781,7 @@ func (x *TrustedBuildBarrierActivation) String() string {
 func (*TrustedBuildBarrierActivation) ProtoMessage() {}
 
 func (x *TrustedBuildBarrierActivation) ProtoReflect() protoreflect.Message {
-	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[76]
+	mi := &file_kacho_cloud_iori_v1_resources_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5658,7 +5794,7 @@ func (x *TrustedBuildBarrierActivation) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedBuildBarrierActivation.ProtoReflect.Descriptor instead.
 func (*TrustedBuildBarrierActivation) Descriptor() ([]byte, []int) {
-	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{76}
+	return file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *TrustedBuildBarrierActivation) GetOperationId() string {
@@ -6244,7 +6380,17 @@ const file_kacho_cloud_iori_v1_resources_proto_rawDesc = "" +
 	"\x18VaultItemMutationReceipt\x12:\n" +
 	"\x04item\x18\x01 \x01(\v2&.kacho.cloud.iori.v1.VaultItemMetadataR\x04item\x12\x16\n" +
 	"\x06result\x18\x02 \x01(\tR\x06result\x12=\n" +
-	"\fcommitted_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\xc0\x02\n" +
+	"\fcommitted_at\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\x9f\x01\n" +
+	"\x1dConfirmVaultRegistrationInput\x12.\n" +
+	"\x13create_operation_id\x18\x01 \x01(\tR\x11createOperationId\x12N\n" +
+	"\x15kaname_source_version\x18\x02 \x01(\v2\x1a.google.protobuf.TimestampR\x13kanameSourceVersion\"\xcd\x02\n" +
+	"\x1cVaultItemRegistrationReceipt\x12A\n" +
+	"\aaddress\x18\x01 \x01(\v2'.kacho.cloud.iori.v1.EnvironmentAddressR\aaddress\x12\x12\n" +
+	"\x04kind\x18\x02 \x01(\tR\x04kind\x12\x17\n" +
+	"\aitem_id\x18\x03 \x01(\tR\x06itemId\x12.\n" +
+	"\x13create_operation_id\x18\x04 \x01(\tR\x11createOperationId\x12N\n" +
+	"\x15kaname_source_version\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\x13kanameSourceVersion\x12=\n" +
+	"\fcommitted_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\vcommittedAt\"\xc0\x02\n" +
 	"\x17VaultIntentCloseReceipt\x12A\n" +
 	"\aaddress\x18\x01 \x01(\v2'.kacho.cloud.iori.v1.EnvironmentAddressR\aaddress\x12\x1b\n" +
 	"\tintent_id\x18\x02 \x01(\tR\bintentId\x12\x12\n" +
@@ -6279,7 +6425,7 @@ func file_kacho_cloud_iori_v1_resources_proto_rawDescGZIP() []byte {
 	return file_kacho_cloud_iori_v1_resources_proto_rawDescData
 }
 
-var file_kacho_cloud_iori_v1_resources_proto_msgTypes = make([]protoimpl.MessageInfo, 80)
+var file_kacho_cloud_iori_v1_resources_proto_msgTypes = make([]protoimpl.MessageInfo, 82)
 var file_kacho_cloud_iori_v1_resources_proto_goTypes = []any{
 	(*ApplicationAddress)(nil),            // 0: kacho.cloud.iori.v1.ApplicationAddress
 	(*EnvironmentAddress)(nil),            // 1: kacho.cloud.iori.v1.EnvironmentAddress
@@ -6355,31 +6501,33 @@ var file_kacho_cloud_iori_v1_resources_proto_goTypes = []any{
 	(*GetConfigResponse)(nil),             // 71: kacho.cloud.iori.v1.GetConfigResponse
 	(*UpdateVaultItemInput)(nil),          // 72: kacho.cloud.iori.v1.UpdateVaultItemInput
 	(*VaultItemMutationReceipt)(nil),      // 73: kacho.cloud.iori.v1.VaultItemMutationReceipt
-	(*VaultIntentCloseReceipt)(nil),       // 74: kacho.cloud.iori.v1.VaultIntentCloseReceipt
-	(*WorkloadRetirementObservation)(nil), // 75: kacho.cloud.iori.v1.WorkloadRetirementObservation
-	(*TrustedBuildBarrierActivation)(nil), // 76: kacho.cloud.iori.v1.TrustedBuildBarrierActivation
-	nil,                                   // 77: kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
-	nil,                                   // 78: kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
-	nil,                                   // 79: kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
-	(*timestamppb.Timestamp)(nil),         // 80: google.protobuf.Timestamp
+	(*ConfirmVaultRegistrationInput)(nil), // 74: kacho.cloud.iori.v1.ConfirmVaultRegistrationInput
+	(*VaultItemRegistrationReceipt)(nil),  // 75: kacho.cloud.iori.v1.VaultItemRegistrationReceipt
+	(*VaultIntentCloseReceipt)(nil),       // 76: kacho.cloud.iori.v1.VaultIntentCloseReceipt
+	(*WorkloadRetirementObservation)(nil), // 77: kacho.cloud.iori.v1.WorkloadRetirementObservation
+	(*TrustedBuildBarrierActivation)(nil), // 78: kacho.cloud.iori.v1.TrustedBuildBarrierActivation
+	nil,                                   // 79: kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
+	nil,                                   // 80: kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
+	nil,                                   // 81: kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
+	(*timestamppb.Timestamp)(nil),         // 82: google.protobuf.Timestamp
 }
 var file_kacho_cloud_iori_v1_resources_proto_depIdxs = []int32{
-	80,  // 0: kacho.cloud.iori.v1.Application.created_at:type_name -> google.protobuf.Timestamp
-	80,  // 1: kacho.cloud.iori.v1.Environment.created_at:type_name -> google.protobuf.Timestamp
+	82,  // 0: kacho.cloud.iori.v1.Application.created_at:type_name -> google.protobuf.Timestamp
+	82,  // 1: kacho.cloud.iori.v1.Environment.created_at:type_name -> google.protobuf.Timestamp
 	3,   // 2: kacho.cloud.iori.v1.EnvironmentView.environment:type_name -> kacho.cloud.iori.v1.Environment
 	26,  // 3: kacho.cloud.iori.v1.EnvironmentView.current:type_name -> kacho.cloud.iori.v1.SpecSnapshot
 	2,   // 4: kacho.cloud.iori.v1.ListApplicationsResponse.applications:type_name -> kacho.cloud.iori.v1.Application
 	3,   // 5: kacho.cloud.iori.v1.ListEnvironmentsResponse.environments:type_name -> kacho.cloud.iori.v1.Environment
-	80,  // 6: kacho.cloud.iori.v1.ConfirmRegistrationInput.kaname_source_version:type_name -> google.protobuf.Timestamp
-	80,  // 7: kacho.cloud.iori.v1.EnrollWorkloadIdentityInput.expires_at:type_name -> google.protobuf.Timestamp
-	80,  // 8: kacho.cloud.iori.v1.WorkloadEnrollmentReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 6: kacho.cloud.iori.v1.ConfirmRegistrationInput.kaname_source_version:type_name -> google.protobuf.Timestamp
+	82,  // 7: kacho.cloud.iori.v1.EnrollWorkloadIdentityInput.expires_at:type_name -> google.protobuf.Timestamp
+	82,  // 8: kacho.cloud.iori.v1.WorkloadEnrollmentReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	0,   // 9: kacho.cloud.iori.v1.WorkloadEnrollmentReceipt.application:type_name -> kacho.cloud.iori.v1.ApplicationAddress
-	80,  // 10: kacho.cloud.iori.v1.ApplicationReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 10: kacho.cloud.iori.v1.ApplicationReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	0,   // 11: kacho.cloud.iori.v1.ApplicationReservationReceipt.application:type_name -> kacho.cloud.iori.v1.ApplicationAddress
 	1,   // 12: kacho.cloud.iori.v1.ApplicationReservationReceipt.initial_environment:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 13: kacho.cloud.iori.v1.EnvironmentReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 13: kacho.cloud.iori.v1.EnvironmentReservationReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	1,   // 14: kacho.cloud.iori.v1.EnvironmentReservationReceipt.environment:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 15: kacho.cloud.iori.v1.RegistrationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 15: kacho.cloud.iori.v1.RegistrationReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	65,  // 16: kacho.cloud.iori.v1.RegistrationReceipt.address:type_name -> kacho.cloud.iori.v1.RegistrationAddress
 	16,  // 17: kacho.cloud.iori.v1.EnvBinding.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
 	63,  // 18: kacho.cloud.iori.v1.ApplicationSpec.components:type_name -> kacho.cloud.iori.v1.ComponentSpec
@@ -6387,16 +6535,16 @@ var file_kacho_cloud_iori_v1_resources_proto_depIdxs = []int32{
 	19,  // 20: kacho.cloud.iori.v1.ReplaceSpecInput.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
 	19,  // 21: kacho.cloud.iori.v1.ValidateSpecReply.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
 	1,   // 22: kacho.cloud.iori.v1.ReplaceSpecReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 23: kacho.cloud.iori.v1.ReplaceSpecReceipt.committed_at:type_name -> google.protobuf.Timestamp
-	80,  // 24: kacho.cloud.iori.v1.SpecRevisionSummary.created_at:type_name -> google.protobuf.Timestamp
+	82,  // 23: kacho.cloud.iori.v1.ReplaceSpecReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 24: kacho.cloud.iori.v1.SpecRevisionSummary.created_at:type_name -> google.protobuf.Timestamp
 	23,  // 25: kacho.cloud.iori.v1.ListSpecRevisionsResponse.spec_revisions:type_name -> kacho.cloud.iori.v1.SpecRevisionSummary
-	80,  // 26: kacho.cloud.iori.v1.SpecSnapshot.created_at:type_name -> google.protobuf.Timestamp
+	82,  // 26: kacho.cloud.iori.v1.SpecSnapshot.created_at:type_name -> google.protobuf.Timestamp
 	19,  // 27: kacho.cloud.iori.v1.SpecSnapshot.spec:type_name -> kacho.cloud.iori.v1.ApplicationSpec
 	25,  // 28: kacho.cloud.iori.v1.SpecSnapshot.component_fingerprints:type_name -> kacho.cloud.iori.v1.ComponentFingerprint
-	80,  // 29: kacho.cloud.iori.v1.AssignmentEntry.requested_at:type_name -> google.protobuf.Timestamp
-	80,  // 30: kacho.cloud.iori.v1.AssignmentEntry.activated_at:type_name -> google.protobuf.Timestamp
+	82,  // 29: kacho.cloud.iori.v1.AssignmentEntry.requested_at:type_name -> google.protobuf.Timestamp
+	82,  // 30: kacho.cloud.iori.v1.AssignmentEntry.activated_at:type_name -> google.protobuf.Timestamp
 	1,   // 31: kacho.cloud.iori.v1.AssignmentReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 32: kacho.cloud.iori.v1.AssignmentReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 32: kacho.cloud.iori.v1.AssignmentReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	1,   // 33: kacho.cloud.iori.v1.AssignmentView.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
 	28,  // 34: kacho.cloud.iori.v1.AssignmentView.pending:type_name -> kacho.cloud.iori.v1.AssignmentEntry
 	28,  // 35: kacho.cloud.iori.v1.AssignmentView.active:type_name -> kacho.cloud.iori.v1.AssignmentEntry
@@ -6409,52 +6557,52 @@ var file_kacho_cloud_iori_v1_resources_proto_depIdxs = []int32{
 	26,  // 42: kacho.cloud.iori.v1.ControllerTarget.current:type_name -> kacho.cloud.iori.v1.SpecSnapshot
 	36,  // 43: kacho.cloud.iori.v1.ControllerTarget.workload_retirements:type_name -> kacho.cloud.iori.v1.WorkloadRetirement
 	39,  // 44: kacho.cloud.iori.v1.ControllerTarget.trusted_build_state:type_name -> kacho.cloud.iori.v1.TrustedBuildState
-	76,  // 45: kacho.cloud.iori.v1.ControllerTarget.active_trusted_build_barrier:type_name -> kacho.cloud.iori.v1.TrustedBuildBarrierActivation
+	78,  // 45: kacho.cloud.iori.v1.ControllerTarget.active_trusted_build_barrier:type_name -> kacho.cloud.iori.v1.TrustedBuildBarrierActivation
 	38,  // 46: kacho.cloud.iori.v1.ControllerTarget.live_workload_identity:type_name -> kacho.cloud.iori.v1.LiveWorkloadIdentity
-	80,  // 47: kacho.cloud.iori.v1.LiveWorkloadIdentity.expires_at:type_name -> google.protobuf.Timestamp
+	82,  // 47: kacho.cloud.iori.v1.LiveWorkloadIdentity.expires_at:type_name -> google.protobuf.Timestamp
 	41,  // 48: kacho.cloud.iori.v1.TrustedBuildState.transition:type_name -> kacho.cloud.iori.v1.TrustedBuildTransition
 	40,  // 49: kacho.cloud.iori.v1.TrustedBuildTransition.previous_policy:type_name -> kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
 	40,  // 50: kacho.cloud.iori.v1.TrustedBuildTransition.next_policy:type_name -> kacho.cloud.iori.v1.TrustedBuildPolicyEpoch
 	34,  // 51: kacho.cloud.iori.v1.FenceProof.target:type_name -> kacho.cloud.iori.v1.FenceTarget
-	80,  // 52: kacho.cloud.iori.v1.BarrierRequest.observed_at:type_name -> google.protobuf.Timestamp
+	82,  // 52: kacho.cloud.iori.v1.BarrierRequest.observed_at:type_name -> google.protobuf.Timestamp
 	42,  // 53: kacho.cloud.iori.v1.BarrierRequest.proofs:type_name -> kacho.cloud.iori.v1.FenceProof
 	1,   // 54: kacho.cloud.iori.v1.BarrierReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 55: kacho.cloud.iori.v1.BarrierReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 55: kacho.cloud.iori.v1.BarrierReceipt.committed_at:type_name -> google.protobuf.Timestamp
 	16,  // 56: kacho.cloud.iori.v1.RouteEvidence.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
 	45,  // 57: kacho.cloud.iori.v1.RouteEvidence.active_destinations:type_name -> kacho.cloud.iori.v1.InstanceEvidence
 	47,  // 58: kacho.cloud.iori.v1.Diagnostic.binding:type_name -> kacho.cloud.iori.v1.DiagnosticBinding
-	80,  // 59: kacho.cloud.iori.v1.PreviousJobResult.completed_at:type_name -> google.protobuf.Timestamp
+	82,  // 59: kacho.cloud.iori.v1.PreviousJobResult.completed_at:type_name -> google.protobuf.Timestamp
 	16,  // 60: kacho.cloud.iori.v1.RouteRetirementObservation.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
-	80,  // 61: kacho.cloud.iori.v1.StatusReport.observed_at:type_name -> google.protobuf.Timestamp
+	82,  // 61: kacho.cloud.iori.v1.StatusReport.observed_at:type_name -> google.protobuf.Timestamp
 	64,  // 62: kacho.cloud.iori.v1.StatusReport.components:type_name -> kacho.cloud.iori.v1.ComponentObservation
 	48,  // 63: kacho.cloud.iori.v1.StatusReport.diagnostics:type_name -> kacho.cloud.iori.v1.Diagnostic
 	50,  // 64: kacho.cloud.iori.v1.StatusReport.route_retirements:type_name -> kacho.cloud.iori.v1.RouteRetirementObservation
-	75,  // 65: kacho.cloud.iori.v1.StatusReport.workload_retirements:type_name -> kacho.cloud.iori.v1.WorkloadRetirementObservation
+	77,  // 65: kacho.cloud.iori.v1.StatusReport.workload_retirements:type_name -> kacho.cloud.iori.v1.WorkloadRetirementObservation
 	1,   // 66: kacho.cloud.iori.v1.StatusReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 67: kacho.cloud.iori.v1.StatusReceipt.committed_at:type_name -> google.protobuf.Timestamp
-	80,  // 68: kacho.cloud.iori.v1.UserObservation.observed_at:type_name -> google.protobuf.Timestamp
-	80,  // 69: kacho.cloud.iori.v1.UserObservation.received_at:type_name -> google.protobuf.Timestamp
+	82,  // 67: kacho.cloud.iori.v1.StatusReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 68: kacho.cloud.iori.v1.UserObservation.observed_at:type_name -> google.protobuf.Timestamp
+	82,  // 69: kacho.cloud.iori.v1.UserObservation.received_at:type_name -> google.protobuf.Timestamp
 	56,  // 70: kacho.cloud.iori.v1.UserObservation.components:type_name -> kacho.cloud.iori.v1.ComponentStatus
 	55,  // 71: kacho.cloud.iori.v1.ComponentStatus.observed_images:type_name -> kacho.cloud.iori.v1.ObservedImage
 	54,  // 72: kacho.cloud.iori.v1.ComponentStatus.route:type_name -> kacho.cloud.iori.v1.RouteStatus
-	80,  // 73: kacho.cloud.iori.v1.ComponentStatus.job_completed_at:type_name -> google.protobuf.Timestamp
+	82,  // 73: kacho.cloud.iori.v1.ComponentStatus.job_completed_at:type_name -> google.protobuf.Timestamp
 	16,  // 74: kacho.cloud.iori.v1.RouteServingObservation.ref:type_name -> kacho.cloud.iori.v1.ExternalRef
-	80,  // 75: kacho.cloud.iori.v1.RouteServingObservation.observed_at:type_name -> google.protobuf.Timestamp
-	80,  // 76: kacho.cloud.iori.v1.RouteServingObservation.received_at:type_name -> google.protobuf.Timestamp
-	80,  // 77: kacho.cloud.iori.v1.RecordedFailure.observed_at:type_name -> google.protobuf.Timestamp
+	82,  // 75: kacho.cloud.iori.v1.RouteServingObservation.observed_at:type_name -> google.protobuf.Timestamp
+	82,  // 76: kacho.cloud.iori.v1.RouteServingObservation.received_at:type_name -> google.protobuf.Timestamp
+	82,  // 77: kacho.cloud.iori.v1.RecordedFailure.observed_at:type_name -> google.protobuf.Timestamp
 	1,   // 78: kacho.cloud.iori.v1.RevisionStatus.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 79: kacho.cloud.iori.v1.RevisionStatus.evaluated_at:type_name -> google.protobuf.Timestamp
+	82,  // 79: kacho.cloud.iori.v1.RevisionStatus.evaluated_at:type_name -> google.protobuf.Timestamp
 	48,  // 80: kacho.cloud.iori.v1.RevisionStatus.diagnostics:type_name -> kacho.cloud.iori.v1.Diagnostic
 	58,  // 81: kacho.cloud.iori.v1.RevisionStatus.recorded_outcome:type_name -> kacho.cloud.iori.v1.RecordedFailure
-	80,  // 82: kacho.cloud.iori.v1.RevisionStatus.assignment_requested_at:type_name -> google.protobuf.Timestamp
-	80,  // 83: kacho.cloud.iori.v1.RevisionStatus.first_observation_started_at:type_name -> google.protobuf.Timestamp
-	80,  // 84: kacho.cloud.iori.v1.RevisionStatus.first_observation_due_at:type_name -> google.protobuf.Timestamp
-	80,  // 85: kacho.cloud.iori.v1.RevisionStatus.fresh_until:type_name -> google.protobuf.Timestamp
+	82,  // 82: kacho.cloud.iori.v1.RevisionStatus.assignment_requested_at:type_name -> google.protobuf.Timestamp
+	82,  // 83: kacho.cloud.iori.v1.RevisionStatus.first_observation_started_at:type_name -> google.protobuf.Timestamp
+	82,  // 84: kacho.cloud.iori.v1.RevisionStatus.first_observation_due_at:type_name -> google.protobuf.Timestamp
+	82,  // 85: kacho.cloud.iori.v1.RevisionStatus.fresh_until:type_name -> google.protobuf.Timestamp
 	53,  // 86: kacho.cloud.iori.v1.RevisionStatus.last_observation:type_name -> kacho.cloud.iori.v1.UserObservation
 	53,  // 87: kacho.cloud.iori.v1.RevisionStatus.contradicting_observation:type_name -> kacho.cloud.iori.v1.UserObservation
 	57,  // 88: kacho.cloud.iori.v1.RevisionStatus.latest_serving_observations:type_name -> kacho.cloud.iori.v1.RouteServingObservation
 	53,  // 89: kacho.cloud.iori.v1.RevisionStatus.last_verified:type_name -> kacho.cloud.iori.v1.UserObservation
-	80,  // 90: kacho.cloud.iori.v1.AuditEvent.event_at:type_name -> google.protobuf.Timestamp
+	82,  // 90: kacho.cloud.iori.v1.AuditEvent.event_at:type_name -> google.protobuf.Timestamp
 	1,   // 91: kacho.cloud.iori.v1.AuditEvent.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
 	60,  // 92: kacho.cloud.iori.v1.ListAuditEventsResponse.audit_events:type_name -> kacho.cloud.iori.v1.AuditEvent
 	62,  // 93: kacho.cloud.iori.v1.ComponentSpec.command:type_name -> kacho.cloud.iori.v1.StringValues
@@ -6464,28 +6612,32 @@ var file_kacho_cloud_iori_v1_resources_proto_depIdxs = []int32{
 	16,  // 97: kacho.cloud.iori.v1.ComponentSpec.route:type_name -> kacho.cloud.iori.v1.ExternalRef
 	45,  // 98: kacho.cloud.iori.v1.ComponentObservation.ready_instances:type_name -> kacho.cloud.iori.v1.InstanceEvidence
 	46,  // 99: kacho.cloud.iori.v1.ComponentObservation.route:type_name -> kacho.cloud.iori.v1.RouteEvidence
-	80,  // 100: kacho.cloud.iori.v1.ComponentObservation.completed_at:type_name -> google.protobuf.Timestamp
+	82,  // 100: kacho.cloud.iori.v1.ComponentObservation.completed_at:type_name -> google.protobuf.Timestamp
 	49,  // 101: kacho.cloud.iori.v1.ComponentObservation.previous_result:type_name -> kacho.cloud.iori.v1.PreviousJobResult
 	1,   // 102: kacho.cloud.iori.v1.VaultItemMetadata.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 103: kacho.cloud.iori.v1.VaultItemMetadata.created_at:type_name -> google.protobuf.Timestamp
-	80,  // 104: kacho.cloud.iori.v1.VaultItemMetadata.updated_at:type_name -> google.protobuf.Timestamp
-	80,  // 105: kacho.cloud.iori.v1.VaultItemMetadata.deleted_at:type_name -> google.protobuf.Timestamp
+	82,  // 103: kacho.cloud.iori.v1.VaultItemMetadata.created_at:type_name -> google.protobuf.Timestamp
+	82,  // 104: kacho.cloud.iori.v1.VaultItemMetadata.updated_at:type_name -> google.protobuf.Timestamp
+	82,  // 105: kacho.cloud.iori.v1.VaultItemMetadata.deleted_at:type_name -> google.protobuf.Timestamp
 	66,  // 106: kacho.cloud.iori.v1.ListSecretsResponse.secrets:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
 	66,  // 107: kacho.cloud.iori.v1.ListConfigsResponse.configs:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
 	66,  // 108: kacho.cloud.iori.v1.ReadSecretValueResponse.secret:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	77,  // 109: kacho.cloud.iori.v1.ReadSecretValueResponse.values:type_name -> kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
+	79,  // 109: kacho.cloud.iori.v1.ReadSecretValueResponse.values:type_name -> kacho.cloud.iori.v1.ReadSecretValueResponse.ValuesEntry
 	66,  // 110: kacho.cloud.iori.v1.GetConfigResponse.config:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	78,  // 111: kacho.cloud.iori.v1.GetConfigResponse.values:type_name -> kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
-	79,  // 112: kacho.cloud.iori.v1.UpdateVaultItemInput.values:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
+	80,  // 111: kacho.cloud.iori.v1.GetConfigResponse.values:type_name -> kacho.cloud.iori.v1.GetConfigResponse.ValuesEntry
+	81,  // 112: kacho.cloud.iori.v1.UpdateVaultItemInput.values:type_name -> kacho.cloud.iori.v1.UpdateVaultItemInput.ValuesEntry
 	66,  // 113: kacho.cloud.iori.v1.VaultItemMutationReceipt.item:type_name -> kacho.cloud.iori.v1.VaultItemMetadata
-	80,  // 114: kacho.cloud.iori.v1.VaultItemMutationReceipt.committed_at:type_name -> google.protobuf.Timestamp
-	1,   // 115: kacho.cloud.iori.v1.VaultIntentCloseReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
-	80,  // 116: kacho.cloud.iori.v1.TrustedBuildBarrierActivation.expires_at:type_name -> google.protobuf.Timestamp
-	117, // [117:117] is the sub-list for method output_type
-	117, // [117:117] is the sub-list for method input_type
-	117, // [117:117] is the sub-list for extension type_name
-	117, // [117:117] is the sub-list for extension extendee
-	0,   // [0:117] is the sub-list for field type_name
+	82,  // 114: kacho.cloud.iori.v1.VaultItemMutationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	82,  // 115: kacho.cloud.iori.v1.ConfirmVaultRegistrationInput.kaname_source_version:type_name -> google.protobuf.Timestamp
+	1,   // 116: kacho.cloud.iori.v1.VaultItemRegistrationReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
+	82,  // 117: kacho.cloud.iori.v1.VaultItemRegistrationReceipt.kaname_source_version:type_name -> google.protobuf.Timestamp
+	82,  // 118: kacho.cloud.iori.v1.VaultItemRegistrationReceipt.committed_at:type_name -> google.protobuf.Timestamp
+	1,   // 119: kacho.cloud.iori.v1.VaultIntentCloseReceipt.address:type_name -> kacho.cloud.iori.v1.EnvironmentAddress
+	82,  // 120: kacho.cloud.iori.v1.TrustedBuildBarrierActivation.expires_at:type_name -> google.protobuf.Timestamp
+	121, // [121:121] is the sub-list for method output_type
+	121, // [121:121] is the sub-list for method input_type
+	121, // [121:121] is the sub-list for extension type_name
+	121, // [121:121] is the sub-list for extension extendee
+	0,   // [0:121] is the sub-list for field type_name
 }
 
 func init() { file_kacho_cloud_iori_v1_resources_proto_init() }
@@ -6527,7 +6679,7 @@ func file_kacho_cloud_iori_v1_resources_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_kacho_cloud_iori_v1_resources_proto_rawDesc), len(file_kacho_cloud_iori_v1_resources_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   80,
+			NumMessages:   82,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

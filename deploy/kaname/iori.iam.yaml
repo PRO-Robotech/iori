@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 7
+revision: 8
 resources:
   - name: application
     objectType: iori_application
@@ -49,6 +49,7 @@ resources:
     parents: [{name: parent, type: iori_environment}]
     producer: authored
     permanentProject: true
+    childRegistration: {projectScoped: true, maxChildren: 100, maxCreates: 20, windowSeconds: 60}
     verbs:
       - {name: deleteSecret, class: deletesecret, from: [parent]}
       - {name: readSecret, class: readsecret, from: [parent]}
@@ -60,6 +61,7 @@ resources:
     parents: [{name: parent, type: iori_environment}]
     producer: authored
     permanentProject: true
+    childRegistration: {projectScoped: true, maxChildren: 100, maxCreates: 20, windowSeconds: 60}
     verbs:
       - {name: deleteConfig, class: deleteconfig, from: [parent]}
       - {name: readConfig, class: readconfig, from: [parent]}

@@ -1466,6 +1466,57 @@ paths:
           $ref: '#/components/responses/Status500'
         '503':
           $ref: '#/components/responses/Status503'
+  /secrets/{item_id}:confirmRegistration:
+    post:
+      operationId: SecretService_ConfirmRegistration
+      summary: Подтвердить регистрацию секрета в Kaname
+      x-proto-rpc: kacho.cloud.iori.v1.SecretService/ConfirmRegistration
+      x-kaname-action: createSecret
+      x-kaname-permission: iori.secrets.confirmRegistration
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_environment
+      x-operation-response: kacho.cloud.iori.v1.VaultItemRegistrationReceipt
+      description: Исходный создатель с правом admin в Project подтверждает ту же операцию Create и точную версию объекта в Kaname. Повтор с тем же ключом возвращает сохранённую квитанцию.
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema: {type: string, pattern: '^ise-[0-9a-hjkmnp-tv-z]{17}$'}
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmVaultRegistrationInput'
+      responses:
+        '200':
+          description: Подтверждение сохранено.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VaultItemRegistrationReceiptOperation'
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
   /secrets/{secret_id}:readValue:
     post:
       operationId: SecretService_ReadValue
@@ -1801,6 +1852,57 @@ paths:
                           properties:
                             kind:
                               const: config
+        '400':
+          $ref: '#/components/responses/Status400'
+        '401':
+          $ref: '#/components/responses/Status401'
+        '403':
+          $ref: '#/components/responses/Status403'
+        '404':
+          $ref: '#/components/responses/Status404'
+        '409':
+          $ref: '#/components/responses/Status409'
+        '429':
+          $ref: '#/components/responses/Status429'
+        '500':
+          $ref: '#/components/responses/Status500'
+        '503':
+          $ref: '#/components/responses/Status503'
+  /configs/{item_id}:confirmRegistration:
+    post:
+      operationId: ConfigService_ConfirmRegistration
+      summary: Подтвердить регистрацию конфигурации в Kaname
+      x-proto-rpc: kacho.cloud.iori.v1.ConfigService/ConfirmRegistration
+      x-kaname-action: createConfig
+      x-kaname-permission: iori.configs.confirmRegistration
+      x-authz-lane: scope_filtered
+      x-kaname-resource: iori_environment
+      x-operation-response: kacho.cloud.iori.v1.VaultItemRegistrationReceipt
+      description: Исходный создатель с правом admin в Project подтверждает ту же операцию Create и точную версию объекта в Kaname. Повтор с тем же ключом возвращает сохранённую квитанцию.
+      parameters:
+      - name: item_id
+        in: path
+        required: true
+        schema: {type: string, pattern: '^icf-[0-9a-hjkmnp-tv-z]{17}$'}
+      - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmVaultRegistrationInput'
+      responses:
+        '200':
+          description: Подтверждение сохранено.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/RequestId'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VaultItemRegistrationReceiptOperation'
         '400':
           $ref: '#/components/responses/Status400'
         '401':
@@ -5067,6 +5169,44 @@ components:
               properties:
                 registration:
                   const: registered
+    ConfirmVaultRegistrationInput:
+      type: object
+      additionalProperties: false
+      required: [createOperationId, kanameSourceVersion]
+      properties:
+        createOperationId:
+          type: string
+          description: Идентификатор успешно завершённой операции Create для этого объекта.
+        kanameSourceVersion:
+          type: string
+          format: date-time
+          description: Точная версия из ответа Kaname ChildRegistration с точностью до микросекунды.
+    VaultItemRegistrationReceiptOperation:
+      allOf:
+      - $ref: '#/components/schemas/TerminalOperation'
+      - properties:
+          response:
+            type: object
+            additionalProperties: false
+            required: ['@type', address, kind, itemId, createOperationId, kanameSourceVersion, committedAt]
+            properties:
+              '@type':
+                const: type.googleapis.com/kacho.cloud.iori.v1.VaultItemRegistrationReceipt
+              address:
+                $ref: '#/components/schemas/EnvironmentAddress'
+              kind:
+                type: string
+                enum: [config, secret]
+              itemId:
+                type: string
+              createOperationId:
+                type: string
+              kanameSourceVersion:
+                type: string
+                format: date-time
+              committedAt:
+                type: string
+                format: date-time
     VaultItemMutationReceipt:
       type: object
       additionalProperties: false

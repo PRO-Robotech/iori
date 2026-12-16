@@ -41,7 +41,7 @@ var (
 	envAssignmentPath = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/controllerAssignment$`)
 	envStatusPath     = regexp.MustCompile(`^/iori/v1/environments/[^/:]+/status$`)
 	appPath           = regexp.MustCompile(`^/iori/v1/applications/[^/:]+(?::(confirmRegistration|enrollWorkloadIdentity))?$`)
-	vaultItemPath     = regexp.MustCompile(`^/iori/v1/(secrets|configs)/[^/:]+(?::(readValue))?$`)
+	vaultItemPath     = regexp.MustCompile(`^/iori/v1/(secrets|configs)/[^/:]+(?::(readValue|confirmRegistration))?$`)
 	opPath            = regexp.MustCompile(`^/operations/[^/:]+(?::(cancel))?$`)
 )
 
@@ -290,6 +290,9 @@ func (e *edge) route(method, path string) (protoreflect.MessageDescriptor, strin
 	}
 	if e.vaultEnabled {
 		if shape, rpc, matched := vaultRoute(method, path); matched {
+			if strings.HasSuffix(path, ":confirmRegistration") && !e.confirmationEnabled {
+				return nil, "", false
+			}
 			return shape, rpc, true
 		}
 	}
@@ -436,13 +439,15 @@ func (e *edge) vaultMutation(method, path string) bool {
 		((method == http.MethodPatch || method == http.MethodDelete) && vaultItemPath.MatchString(path)))
 }
 
-type vaultRPCs struct{ list, create, get, update, delete string }
+type vaultRPCs struct{ list, create, confirm, get, update, delete string }
 
 var vaultMethods = map[string]vaultRPCs{
 	"secrets": {ioriv1.SecretService_List_FullMethodName, ioriv1.SecretService_Create_FullMethodName,
-		ioriv1.SecretService_Get_FullMethodName, ioriv1.SecretService_Update_FullMethodName, ioriv1.SecretService_Delete_FullMethodName},
+		ioriv1.SecretService_ConfirmRegistration_FullMethodName, ioriv1.SecretService_Get_FullMethodName,
+		ioriv1.SecretService_Update_FullMethodName, ioriv1.SecretService_Delete_FullMethodName},
 	"configs": {ioriv1.ConfigService_List_FullMethodName, ioriv1.ConfigService_Create_FullMethodName,
-		ioriv1.ConfigService_Get_FullMethodName, ioriv1.ConfigService_Update_FullMethodName, ioriv1.ConfigService_Delete_FullMethodName},
+		ioriv1.ConfigService_ConfirmRegistration_FullMethodName, ioriv1.ConfigService_Get_FullMethodName,
+		ioriv1.ConfigService_Update_FullMethodName, ioriv1.ConfigService_Delete_FullMethodName},
 }
 
 func vaultRoute(method, path string) (protoreflect.MessageDescriptor, string, bool) {
@@ -457,11 +462,14 @@ func vaultRoute(method, path string) (protoreflect.MessageDescriptor, string, bo
 	if match == nil {
 		return nil, "", false
 	}
-	if match[2] != "" {
+	rpcs := vaultMethods[match[1]]
+	switch match[2] {
+	case "readValue":
 		return (*ioriv1.ReadSecretValueInput)(nil).ProtoReflect().Descriptor(), ioriv1.SecretService_ReadValue_FullMethodName,
 			match[1] == "secrets" && method == http.MethodPost
+	case "confirmRegistration":
+		return (*ioriv1.ConfirmVaultRegistrationInput)(nil).ProtoReflect().Descriptor(), rpcs.confirm, method == http.MethodPost
 	}
-	rpcs := vaultMethods[match[1]]
 	switch method {
 	case http.MethodPatch:
 		return (*ioriv1.UpdateVaultItemInput)(nil).ProtoReflect().Descriptor(), rpcs.update, true

@@ -163,19 +163,27 @@ func (a *Adapter) confirmed(ctx context.Context, kind string, address store.Addr
 	return result.Outcome == Confirmed, err
 }
 
-// CheckRegistration checks the exact reservation even when it is awaiting
-// confirmation. The service separately verifies the provisioner's evidence.
+// CheckRegistration checks the exact reservation or native Vault child.
+// A Vault child requires an independently confirmed Environment.
 func (a *Adapter) CheckRegistration(ctx context.Context, input service.RegistrationQuery) (service.RegistrationSnapshot, error) {
 	kind := "application"
 	if input.Address.EnvironmentID != "" {
 		kind = "environment"
 	}
 	query, ok := scopedQuery(kind, input.Address, "")
+	objectType, itemID, _ := strings.Cut(input.Object, ":")
+	vaultChild := objectType == "iori_config" || objectType == "iori_secret"
+	if vaultChild {
+		if input.ExpectedNativeCreator == "" {
+			return service.RegistrationSnapshot{}, unavailable()
+		}
+		query, ok = vaultQuery(strings.TrimPrefix(objectType, "iori_"), input.Address, itemID)
+	}
 	if !ok || query.Object != input.Object || !slices.Equal(query.Ancestors, input.Ancestors) ||
 		!a.matchesPin(input.ModelRevision, input.ModelDigest) || !kanameID.MatchString(input.TraceID) {
 		return service.RegistrationSnapshot{}, unavailable()
 	}
-	source, found, err := a.reservationVersion(ctx, kind, input.Address, false)
+	source, found, err := a.reservationVersion(ctx, kind, input.Address, vaultChild)
 	if err != nil {
 		return service.RegistrationSnapshot{}, err
 	}

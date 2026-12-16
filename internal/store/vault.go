@@ -13,6 +13,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/PRO-Robotech/iori/internal/registrationversion"
 )
 
 const (
@@ -102,11 +104,11 @@ func lockVaultEnvironment(ctx context.Context, tx pgx.Tx, address Address) error
 
 func readVaultIntent(ctx context.Context, tx pgx.Tx, address Address, predicate string, args ...any) (*savedVaultIntent, error) {
 	const selectIntent = `SELECT w.operation_id, w.kind, w.action, w.state, w.item_id, w.nonce, w.path,
-		i.name, i.source_at, w.version, w.expected_version, w.keys, w.created_at, w.committed_at,
+		i.name, ` + vaultRegistrationSource + `, w.version, w.expected_version, w.keys, w.created_at, w.committed_at,
 		w.owner_account_id, w.subject_id, w.subject_kind, w.client_id, w.rule_version, w.hmac_key_id,
 		w.request_mac, COALESCE(w.request_id, ''), COALESCE(w.audit_id::text, '')
 		FROM iori.vault_intents AS w JOIN iori.vault_items AS i
-		USING (account_id, project_id, application_id, environment_id, kind, item_id)
+		USING (account_id, project_id, application_id, environment_id, kind, item_id)` + vaultRegistrationJoin + `
 		WHERE ` + vaultIntentScope
 	var saved savedVaultIntent
 	saved.Address = address
@@ -124,7 +126,7 @@ func readVaultIntent(ctx context.Context, tx pgx.Tx, address Address, predicate 
 	if err != nil {
 		return nil, fmt.Errorf("read Vault intent: %w", err)
 	}
-	saved.SourceVersion = source.UTC().Format(time.RFC3339)
+	saved.SourceVersion = registrationversion.Format(source)
 	saved.CreatedAt = saved.CreatedAt.UTC()
 	if committedAt != nil {
 		saved.CommittedAt = committedAt.UTC()

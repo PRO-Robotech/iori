@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/PRO-Robotech/corelib/ids"
+
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
@@ -36,14 +38,18 @@ func catalogFlags(flags *flag.FlagSet, page *ioriclient.CatalogPage) {
 
 func parseVaultCommand(cmd *command, flags *flag.FlagSet, args []string, kind, action string) (command, error) {
 	var version string
-	if action == "list" || action == "create" {
+	switch action {
+	case "list", "create":
 		flags.StringVar(&cmd.envID, "env", "", "environment ID")
-	} else {
+	case "confirm-registration":
+		flags.StringVar(&cmd.operationID, "operation", "", "successful Create operation ID")
+	default:
 		flags.StringVar(&cmd.vaultID, kind, "", "Vault item ID")
 	}
 	switch action {
 	case "list":
 		catalogFlags(flags, &cmd.catalogPage)
+	case "confirm-registration":
 	case "get":
 		if kind == "config" {
 			flags.BoolVar(&cmd.includeValues, "include-values", false, "read exact Config values")
@@ -81,6 +87,12 @@ func parseVaultCommand(cmd *command, flags *flag.FlagSet, args []string, kind, a
 	})
 	if emptyFile {
 		return *cmd, errors.New("an explicit Iori file flag requires a path")
+	}
+	if action == "confirm-registration" {
+		if !ids.IsValid(cmd.operationID, "ior") {
+			return *cmd, errors.New("invalid Iori Create operation ID")
+		}
+		return *cmd, nil
 	}
 	if (action == "list" || action == "create") && !validPromotionEnvironmentID(cmd.envID) {
 		return *cmd, errors.New("invalid Iori environment ID")

@@ -243,6 +243,11 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 		}
 		// Vault output contains the documented receipt and fixed description.
 		result.Description = "Write Vault item"
+	case vaultRegistrationReceiptType:
+		if _, err := parseVaultRegistrationReceipt(result); err != nil || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
+			return nil, protocolError("invalid Iori Vault registration receipt")
+		}
+		result.Description = "Confirm Vault item registration"
 	case applicationReservationReceiptType, environmentReservationReceiptType:
 		if _, err := parseReservationReceipt(result); err != nil || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
 			return nil, protocolError("invalid Iori reservation receipt")

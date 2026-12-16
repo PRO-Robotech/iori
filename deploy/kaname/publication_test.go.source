@@ -79,8 +79,8 @@ type resourcePolicy struct {
 var resources = map[string]resourcePolicy{
 	"iori_application": {"application", "parent", "project", 500},
 	"iori_environment": {"environment", "parent", "iori_application", 100},
-	"iori_secret":      {"secret", "parent", "iori_environment", 0},
-	"iori_config":      {"config", "parent", "iori_environment", 0},
+	"iori_secret":      {"secret", "parent", "iori_environment", 100},
+	"iori_config":      {"config", "parent", "iori_environment", 100},
 }
 
 type verbKey struct {
@@ -106,8 +106,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 7 || module.Module != "iori" {
-		t.Fatalf("expected Iori delivery revision 7, got module %q revision %d", module.Module, revision)
+	if revision, declared := module.Revision(); !declared || revision != 8 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 8, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -411,8 +411,10 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 			{"new_database_request", "iori_environment", "requestDatabase"},
 		},
 		"SecretService/List":                    {{"item", "iori_secret", "readSecret"}},
+		"SecretService/ConfirmRegistration":     {{"native_registration_creator", "project", "admin"}},
 		"ConfigService/List":                    {{"item", "iori_config", "readConfig"}},
 		"ConfigService/Get":                     {{"include_values", "iori_config", "readConfigValues"}},
+		"ConfigService/ConfirmRegistration":     {{"native_registration_creator", "project", "admin"}},
 		"InternalControllerService/ListTargets": {{"item", "iori_environment", "readControllerTarget"}},
 	}
 	for _, row := range policy.RPCs {
@@ -508,11 +510,7 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 			t.Errorf("%s has unexpected additional grant, inheritance, or registration policy", resource.ObjectType)
 		}
 		rule := resource.ChildRegistration
-		if spec.maxChildren == 0 {
-			if rule != nil {
-				t.Errorf("%s unexpectedly permits direct native registration", resource.ObjectType)
-			}
-		} else if rule == nil || !rule.ProjectScoped || rule.MaxChildren != spec.maxChildren ||
+		if rule == nil || !rule.ProjectScoped || rule.MaxChildren != spec.maxChildren ||
 			rule.MaxCreates != 20 || rule.WindowSeconds != 60 || rule.Verb != "" || rule.ParentSegments != 0 {
 			t.Errorf("%s must declare bounded registration in its canonical Project", resource.ObjectType)
 		}

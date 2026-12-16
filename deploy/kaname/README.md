@@ -1,6 +1,6 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 7.
+[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 8.
 Он объявляет каталог действий и системные роли Iori. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
@@ -86,6 +86,18 @@ OAuth-удостоверением для публичного IAM Kaname и п�
 операции. Следующее чтение тем же читателем закрывается. Для выдачи и отзыва
 нужен HTTPS-доступ к штатному публичному IAM Kaname. Профиль Kind для каталога
 открывает `GET /iam/v1/me` и `GET /iam/v1/projects`. [Подключение mTLS читателя](../kind-mvp/prerequisites/kaname/README.md#профиль-читателя-регистрации)
+
+### Нативная регистрация Config и Secret
+
+После успешного Create исходный пользователь выполняет
+`iori config confirm-registration --operation ID` или
+`iori secret confirm-registration --operation ID` с той же учётной записью
+Iori и сеансом `iori auth login --registration`. Команда читает квитанцию
+Create, регистрирует объект в его Environment через
+`POST /iam/v1/childRegistrations:register` и передаёт Iori точную версию Kaname.
+Нужны `admin` в этом Project и `createConfig` или `createSecret` на этом
+Environment. При потере ответа повторите ту же команду. По ID подтверждения
+квитанцию возвращает `iori operation get --id ID`.
 
 ## Выдачи
 

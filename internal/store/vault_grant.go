@@ -27,14 +27,14 @@ type VaultGrantIntent struct {
 // authorization and the eventual publication must use the existing commit CAS.
 func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind, itemID, operationID string) (VaultGrantIntent, error) {
 	const query = `SELECT w.state, w.action, w.version, w.expected_version, w.nonce, w.path,
-		w.owner_account_id, w.subject_id, w.subject_kind, w.client_id, w.keys, i.name, i.source_at, w.created_at,
+		w.owner_account_id, w.subject_id, w.subject_kind, w.client_id, w.keys, i.name, ` + vaultRegistrationSource + `, w.created_at,
 		w.rule_version, w.hmac_key_id, w.request_mac,
 		CASE WHEN w.action = 'create'
 			THEN COALESCE(` + environmentConfirmationVersion + `, pg_catalog.date_trunc('second', e.created_at, 'UTC'))
-			ELSE i.source_at END,
+			ELSE ` + vaultRegistrationSource + ` END,
 		i.deleted_at IS NULL AND NOT i.abandoned AND COALESCE(i.current_version, 0) = w.expected_version
 		FROM iori.vault_intents AS w JOIN iori.vault_items AS i
-		USING (account_id, project_id, application_id, environment_id, kind, item_id)
+		USING (account_id, project_id, application_id, environment_id, kind, item_id)` + vaultRegistrationJoin + `
 		JOIN iori.environments AS e USING (account_id, project_id, application_id, environment_id)
 		JOIN iori.applications AS a USING (account_id, project_id, application_id)
 		WHERE ` + vaultIntentScope + ` AND (w.kind, w.item_id, w.operation_id) = ($5, $6, $7)
@@ -71,7 +71,7 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 				return false, errors.New("invalid stored Vault intent fingerprint")
 			}
 			copy(fingerprint.MAC[:], mac)
-			pending.SourceVersion = itemSource.UTC().Format(time.RFC3339)
+			pending.SourceVersion = itemSource.UTC().Format(time.RFC3339Nano)
 			pending.CreatedAt = pending.CreatedAt.UTC()
 			result = VaultGrantIntent{
 				State: pending.State, Pending: &pending, Fingerprint: fingerprint,

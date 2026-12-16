@@ -55,6 +55,8 @@ const usage = `Usage:
   iori config get --config ID [--include-values --out-file PATH]
   iori secret create --env ID [--name NAME] --values-file FILE [--intent-file PATH]
   iori config create --env ID [--name NAME] --values-file FILE [--intent-file PATH]
+  iori secret confirm-registration --operation ID
+  iori config confirm-registration --operation ID
   iori secret update --secret ID --expected-version N --values-file FILE [--intent-file PATH]
   iori config update --config ID --expected-version N --values-file FILE [--intent-file PATH]
   iori secret delete --secret ID --expected-version N [--intent-file PATH]
@@ -131,6 +133,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runVaultRead(ctx, cmd, stdout, stderr)
 	case "secret create", "config create", "secret update", "config update", "secret delete", "config delete":
 		return runVaultWrite(ctx, cmd, stdout, stderr)
+	case "secret confirm-registration", "config confirm-registration":
+		return runVaultRegistration(ctx, cmd, stdout, stderr)
 	}
 	var revision *int64
 	if cmd.revision != "" {

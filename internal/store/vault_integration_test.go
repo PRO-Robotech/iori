@@ -71,6 +71,12 @@ func TestW3StoreVaultIntent(t *testing.T) {
 		t.Fatalf("set legacy Environment source time: %v", err)
 	}
 	migrateFixtureBefore(t, admin, vaultPublishedInventoryVersion)
+	// This fixture publishes data with the current Store against the old
+	// inventory schema, before any native receipt storage has been installed.
+	reservationFixtureExec(t, admin, `CREATE VIEW iori.vault_registration_receipts AS
+		SELECT account_id, project_id, application_id, environment_id, kind, item_id,
+			NULL::timestamptz AS native_source_version FROM iori.vault_items WHERE false;
+		GRANT SELECT ON iori.vault_registration_receipts TO iori_runtime`)
 	reservationFixtureExec(t, cluster, `CREATE ROLE iori_vault_runtime LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION;
 		GRANT iori_runtime TO iori_vault_runtime`)
 	t.Cleanup(func() {
@@ -217,6 +223,7 @@ func TestW3StoreVaultIntent(t *testing.T) {
 
 	created := commit(pending)
 	// This version was committed by the schema without an inventory epoch.
+	reservationFixtureExec(t, admin, `DROP VIEW iori.vault_registration_receipts`)
 	if err := Migrate(ctx, admin); err != nil {
 		t.Fatalf("upgrade an existing Vault inventory: %v", err)
 	}

@@ -660,6 +660,21 @@ message VaultItemMutationReceipt {
   google.protobuf.Timestamp committed_at = 3;
 }
 
+message ConfirmVaultRegistrationInput {
+  string create_operation_id = 1;
+  google.protobuf.Timestamp kaname_source_version = 2;
+}
+
+// Неизменяемая привязка к нативной регистрации объекта. Только метаданные.
+message VaultItemRegistrationReceipt {
+  EnvironmentAddress address = 1;
+  string kind = 2;
+  string item_id = 3;
+  string create_operation_id = 4;
+  google.protobuf.Timestamp kaname_source_version = 5;
+  google.protobuf.Timestamp committed_at = 6;
+}
+
 // Квитанция отдельного контура обслуживания. Содержит только метаданные.
 message VaultIntentCloseReceipt {
   EnvironmentAddress address = 1;

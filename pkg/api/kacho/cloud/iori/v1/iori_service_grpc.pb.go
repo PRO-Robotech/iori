@@ -1049,12 +1049,13 @@ var InternalControllerService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	SecretService_List_FullMethodName      = "/kacho.cloud.iori.v1.SecretService/List"
-	SecretService_Create_FullMethodName    = "/kacho.cloud.iori.v1.SecretService/Create"
-	SecretService_Get_FullMethodName       = "/kacho.cloud.iori.v1.SecretService/Get"
-	SecretService_Update_FullMethodName    = "/kacho.cloud.iori.v1.SecretService/Update"
-	SecretService_Delete_FullMethodName    = "/kacho.cloud.iori.v1.SecretService/Delete"
-	SecretService_ReadValue_FullMethodName = "/kacho.cloud.iori.v1.SecretService/ReadValue"
+	SecretService_List_FullMethodName                = "/kacho.cloud.iori.v1.SecretService/List"
+	SecretService_Create_FullMethodName              = "/kacho.cloud.iori.v1.SecretService/Create"
+	SecretService_ConfirmRegistration_FullMethodName = "/kacho.cloud.iori.v1.SecretService/ConfirmRegistration"
+	SecretService_Get_FullMethodName                 = "/kacho.cloud.iori.v1.SecretService/Get"
+	SecretService_Update_FullMethodName              = "/kacho.cloud.iori.v1.SecretService/Update"
+	SecretService_Delete_FullMethodName              = "/kacho.cloud.iori.v1.SecretService/Delete"
+	SecretService_ReadValue_FullMethodName           = "/kacho.cloud.iori.v1.SecretService/ReadValue"
 )
 
 // SecretServiceClient is the client API for SecretService service.
@@ -1063,6 +1064,7 @@ const (
 type SecretServiceClient interface {
 	List(ctx context.Context, in *ListVaultItemsRequest, opts ...grpc.CallOption) (*ListSecretsResponse, error)
 	Create(ctx context.Context, in *CreateVaultItemRequest, opts ...grpc.CallOption) (*operation.Operation, error)
+	ConfirmRegistration(ctx context.Context, in *ConfirmVaultItemRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Get(ctx context.Context, in *GetSecretRequest, opts ...grpc.CallOption) (*VaultItemMetadata, error)
 	Update(ctx context.Context, in *UpdateSecretRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Delete(ctx context.Context, in *DeleteSecretRequest, opts ...grpc.CallOption) (*operation.Operation, error)
@@ -1091,6 +1093,16 @@ func (c *secretServiceClient) Create(ctx context.Context, in *CreateVaultItemReq
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(operation.Operation)
 	err := c.cc.Invoke(ctx, SecretService_Create_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *secretServiceClient) ConfirmRegistration(ctx context.Context, in *ConfirmVaultItemRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(operation.Operation)
+	err := c.cc.Invoke(ctx, SecretService_ConfirmRegistration_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1143,6 +1155,7 @@ func (c *secretServiceClient) ReadValue(ctx context.Context, in *ReadSecretValue
 type SecretServiceServer interface {
 	List(context.Context, *ListVaultItemsRequest) (*ListSecretsResponse, error)
 	Create(context.Context, *CreateVaultItemRequest) (*operation.Operation, error)
+	ConfirmRegistration(context.Context, *ConfirmVaultItemRegistrationRequest) (*operation.Operation, error)
 	Get(context.Context, *GetSecretRequest) (*VaultItemMetadata, error)
 	Update(context.Context, *UpdateSecretRequest) (*operation.Operation, error)
 	Delete(context.Context, *DeleteSecretRequest) (*operation.Operation, error)
@@ -1162,6 +1175,9 @@ func (UnimplementedSecretServiceServer) List(context.Context, *ListVaultItemsReq
 }
 func (UnimplementedSecretServiceServer) Create(context.Context, *CreateVaultItemRequest) (*operation.Operation, error) {
 	return nil, status.Error(codes.Unimplemented, "method Create not implemented")
+}
+func (UnimplementedSecretServiceServer) ConfirmRegistration(context.Context, *ConfirmVaultItemRegistrationRequest) (*operation.Operation, error) {
+	return nil, status.Error(codes.Unimplemented, "method ConfirmRegistration not implemented")
 }
 func (UnimplementedSecretServiceServer) Get(context.Context, *GetSecretRequest) (*VaultItemMetadata, error) {
 	return nil, status.Error(codes.Unimplemented, "method Get not implemented")
@@ -1228,6 +1244,24 @@ func _SecretService_Create_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(SecretServiceServer).Create(ctx, req.(*CreateVaultItemRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _SecretService_ConfirmRegistration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConfirmVaultItemRegistrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(SecretServiceServer).ConfirmRegistration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: SecretService_ConfirmRegistration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(SecretServiceServer).ConfirmRegistration(ctx, req.(*ConfirmVaultItemRegistrationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1320,6 +1354,10 @@ var SecretService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _SecretService_Create_Handler,
 		},
 		{
+			MethodName: "ConfirmRegistration",
+			Handler:    _SecretService_ConfirmRegistration_Handler,
+		},
+		{
 			MethodName: "Get",
 			Handler:    _SecretService_Get_Handler,
 		},
@@ -1341,11 +1379,12 @@ var SecretService_ServiceDesc = grpc.ServiceDesc{
 }
 
 const (
-	ConfigService_List_FullMethodName   = "/kacho.cloud.iori.v1.ConfigService/List"
-	ConfigService_Create_FullMethodName = "/kacho.cloud.iori.v1.ConfigService/Create"
-	ConfigService_Get_FullMethodName    = "/kacho.cloud.iori.v1.ConfigService/Get"
-	ConfigService_Update_FullMethodName = "/kacho.cloud.iori.v1.ConfigService/Update"
-	ConfigService_Delete_FullMethodName = "/kacho.cloud.iori.v1.ConfigService/Delete"
+	ConfigService_List_FullMethodName                = "/kacho.cloud.iori.v1.ConfigService/List"
+	ConfigService_Create_FullMethodName              = "/kacho.cloud.iori.v1.ConfigService/Create"
+	ConfigService_ConfirmRegistration_FullMethodName = "/kacho.cloud.iori.v1.ConfigService/ConfirmRegistration"
+	ConfigService_Get_FullMethodName                 = "/kacho.cloud.iori.v1.ConfigService/Get"
+	ConfigService_Update_FullMethodName              = "/kacho.cloud.iori.v1.ConfigService/Update"
+	ConfigService_Delete_FullMethodName              = "/kacho.cloud.iori.v1.ConfigService/Delete"
 )
 
 // ConfigServiceClient is the client API for ConfigService service.
@@ -1354,6 +1393,7 @@ const (
 type ConfigServiceClient interface {
 	List(ctx context.Context, in *ListVaultItemsRequest, opts ...grpc.CallOption) (*ListConfigsResponse, error)
 	Create(ctx context.Context, in *CreateVaultItemRequest, opts ...grpc.CallOption) (*operation.Operation, error)
+	ConfirmRegistration(ctx context.Context, in *ConfirmVaultItemRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Get(ctx context.Context, in *GetConfigRequest, opts ...grpc.CallOption) (*GetConfigResponse, error)
 	Update(ctx context.Context, in *UpdateConfigRequest, opts ...grpc.CallOption) (*operation.Operation, error)
 	Delete(ctx context.Context, in *DeleteConfigRequest, opts ...grpc.CallOption) (*operation.Operation, error)
@@ -1381,6 +1421,16 @@ func (c *configServiceClient) Create(ctx context.Context, in *CreateVaultItemReq
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(operation.Operation)
 	err := c.cc.Invoke(ctx, ConfigService_Create_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *configServiceClient) ConfirmRegistration(ctx context.Context, in *ConfirmVaultItemRegistrationRequest, opts ...grpc.CallOption) (*operation.Operation, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(operation.Operation)
+	err := c.cc.Invoke(ctx, ConfigService_ConfirmRegistration_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1423,6 +1473,7 @@ func (c *configServiceClient) Delete(ctx context.Context, in *DeleteConfigReques
 type ConfigServiceServer interface {
 	List(context.Context, *ListVaultItemsRequest) (*ListConfigsResponse, error)
 	Create(context.Context, *CreateVaultItemRequest) (*operation.Operation, error)
+	ConfirmRegistration(context.Context, *ConfirmVaultItemRegistrationRequest) (*operation.Operation, error)
 	Get(context.Context, *GetConfigRequest) (*GetConfigResponse, error)
 	Update(context.Context, *UpdateConfigRequest) (*operation.Operation, error)
 	Delete(context.Context, *DeleteConfigRequest) (*operation.Operation, error)
@@ -1441,6 +1492,9 @@ func (UnimplementedConfigServiceServer) List(context.Context, *ListVaultItemsReq
 }
 func (UnimplementedConfigServiceServer) Create(context.Context, *CreateVaultItemRequest) (*operation.Operation, error) {
 	return nil, status.Error(codes.Unimplemented, "method Create not implemented")
+}
+func (UnimplementedConfigServiceServer) ConfirmRegistration(context.Context, *ConfirmVaultItemRegistrationRequest) (*operation.Operation, error) {
+	return nil, status.Error(codes.Unimplemented, "method ConfirmRegistration not implemented")
 }
 func (UnimplementedConfigServiceServer) Get(context.Context, *GetConfigRequest) (*GetConfigResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Get not implemented")
@@ -1504,6 +1558,24 @@ func _ConfigService_Create_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(ConfigServiceServer).Create(ctx, req.(*CreateVaultItemRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _ConfigService_ConfirmRegistration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ConfirmVaultItemRegistrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(ConfigServiceServer).ConfirmRegistration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: ConfigService_ConfirmRegistration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(ConfigServiceServer).ConfirmRegistration(ctx, req.(*ConfirmVaultItemRegistrationRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1576,6 +1648,10 @@ var ConfigService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Create",
 			Handler:    _ConfigService_Create_Handler,
+		},
+		{
+			MethodName: "ConfirmRegistration",
+			Handler:    _ConfigService_ConfirmRegistration_Handler,
 		},
 		{
 			MethodName: "Get",

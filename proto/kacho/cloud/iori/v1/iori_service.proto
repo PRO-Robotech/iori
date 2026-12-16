@@ -277,6 +277,18 @@ service SecretService {
     option (corelib.authz.v1.required_acr_min) = "1";
   }
 
+  // Привязать завершённый Create к точной версии регистрации в Kaname.
+  rpc ConfirmRegistration(ConfirmVaultItemRegistrationRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/secrets/{item_id}:confirmRegistration"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "VaultItemRegistrationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.secrets.confirmRegistration";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
   // V25 · Вернуть метаданные и имена ключей точного секрета.
   rpc Get(GetSecretRequest) returns (VaultItemMetadata) {
     option (google.api.http) = {get: "/iori/v1/secrets/{secret_id}"};
@@ -344,6 +356,18 @@ service ConfigService {
     option (corelib.authz.v1.required_acr_min) = "1";
   }
 
+  // Привязать завершённый Create к точной версии регистрации в Kaname.
+  rpc ConfirmRegistration(ConfirmVaultItemRegistrationRequest) returns (corelib.operation.Operation) {
+    option (google.api.http) = {
+      post: "/iori/v1/configs/{item_id}:confirmRegistration"
+      body: "input"
+    };
+    option (corelib.api.v1.operation) = {response: "VaultItemRegistrationReceipt"};
+    option (corelib.authz.v1.permission) = "iori.configs.confirmRegistration";
+    option (corelib.authz.v1.scope_filtered) = true;
+    option (corelib.authz.v1.required_acr_min) = "1";
+  }
+
   // V30 · Вернуть метаданные конфигурации или её значения после отдельной проверки.
   rpc Get(GetConfigRequest) returns (GetConfigResponse) {
     option (google.api.http) = {get: "/iori/v1/configs/{config_id}"};
@@ -386,6 +410,11 @@ message CreateVaultItemRequest {
   optional string name = 2;
   // Полный непустой документ. Значения передаются в Vault и исключены из журналов и аудита.
   map<string, string> values = 3;
+}
+
+message ConfirmVaultItemRegistrationRequest {
+  string item_id = 1;
+  ConfirmVaultRegistrationInput input = 2;
 }
 
 message GetSecretRequest {
