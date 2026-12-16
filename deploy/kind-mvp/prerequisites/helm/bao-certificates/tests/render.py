@@ -77,6 +77,38 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
         return docs
 
+    def test_postgres_leaves_share_only_their_own_openbao_authority(self):
+        for app in ("iori", "kaname"):
+            namespace, database = f"prt-{app}", f"{app}-postgres"
+            with self.subTest(database=database):
+                docs = self.render(namespace)
+                trust = docs["ConfigMap", "bao-certificates-trust"]["data"]
+                for key in ("root.crt", f"{database}.ca.crt", f"{database}.anchor.crt"):
+                    self.assertEqual(trust[key], public_pem(key))
+                for purpose, usage in (("server", "server auth"), ("replication", "client auth")):
+                    role = f"{database}-{purpose}"
+                    identity = f"bao-{role}"
+                    leaf = docs["Certificate", f"tls-{role}"]["spec"]
+                    self.assertFalse(leaf.get("isCA", False))
+                    self.assertEqual(leaf["secretName"], f"tls-{role}")
+                    self.assertEqual(leaf["secretTemplate"]["labels"]["cnpg.io/reload"], "true")
+                    self.assertEqual(leaf["privateKey"]["rotationPolicy"], "Always")
+                    self.assertEqual(leaf["usages"], ["digital signature", usage])
+                    self.assertEqual(leaf["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": identity})
+                    issuer = docs["Issuer", identity]["spec"]["vault"]
+                    self.assertEqual(issuer["path"], f"pki-{database}/sign/{role}")
+                    self.assertEqual(issuer["auth"]["kubernetes"], {
+                        "mountPath": "/v1/auth/k8s-kind", "role": identity, "serviceAccountRef": {"name": identity},
+                    })
+                    self.assertFalse(docs["ServiceAccount", identity]["automountServiceAccountToken"])
+                    if purpose == "server":
+                        self.assertNotIn("commonName", leaf)
+                        for service in ("rw", "ro", "r"):
+                            self.assertIn(f"{database}-{service}.{namespace}.svc", leaf["dnsNames"])
+                    else:
+                        self.assertEqual(leaf["commonName"], "streaming_replica")
+                        self.assertNotIn("dnsNames", leaf)
+
     def test_admission_certificate_uses_the_single_namespaced_client_role(self):
         docs = self.render(OPENBAO_NAMESPACE)
         self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-openbao-server", CERTIFICATE_NAME})

@@ -3,10 +3,8 @@
 
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import tarfile
-from tempfile import TemporaryDirectory
 import unittest
 
 import yaml
@@ -15,12 +13,6 @@ import yaml
 SOURCE = Path(__file__).resolve().parents[1]
 PREREQUISITES = SOURCE.parent
 PACKAGES = PREREQUISITES / "helm"
-CERTIFICATES = {
-    "serverCASecret": "kaname-postgres-ca",
-    "serverTLSSecret": "kaname-postgres-server",
-    "clientCASecret": "kaname-postgres-ca",
-    "replicationTLSSecret": "kaname-postgres-replication",
-}
 
 
 def helm(release, chart, namespace, *args):
@@ -50,45 +42,27 @@ class PostgreSQLTLS(unittest.TestCase):
 
 
 class CNPGOperatorTLS(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        scratch = TemporaryDirectory(prefix="cnpg-certificate-inventory.")
-        cls.addClassCleanup(scratch.cleanup)
-        cls.chart = Path(scratch.name)
-        source = PACKAGES / "kind-certificates"
-        for name in ("Chart.yaml", "values.yaml", "files/inventory.yaml", "templates/certificates.yaml"):
-            path = cls.chart / name
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source / name, path)
-
-    def inventory(self, namespace):
-        result = helm("iori-kind-certificates", self.chart, namespace)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return {doc["metadata"]["name"]: doc["spec"] for doc in resources(result) if doc["kind"] == "Certificate"}
-
     def test_postgres_inventory_serves_cnpg_and_the_wal_genesis_certificate_pins(self):
-        for namespace, database in (("prt-iori", "iori-postgres"), ("prt-kaname", "kaname-postgres")):
+        inventory = yaml.safe_load((PACKAGES / "bao-certificates/files/inventory.yaml").read_text())
+        for app, other in (("iori", "kaname"), ("kaname", "iori")):
+            namespace, database = f"prt-{app}", f"{app}-postgres"
             with self.subTest(database=database):
-                certs = self.inventory(namespace)
-                ca = certs[f"iori-kind-{database}-ca"]
-                server = certs[f"iori-kind-{database}-server"]
-                replica = certs[f"iori-kind-{database}-replication"]
-                self.assertTrue(ca["isCA"])
-                for role, cert in (("ca", ca), ("server", server), ("replication", replica)):
-                    self.assertEqual(cert["secretName"], f"{database}-{role}")
-                self.assertEqual(server["issuerRef"]["name"], replica["issuerRef"]["name"])
-                self.assertEqual(server["issuerRef"]["name"], f"iori-kind-{database}-ca")
-                self.assertEqual(server["usages"], ["digital signature", "server auth"])
-                self.assertEqual(replica["usages"], ["digital signature", "client auth"])
+                certs = inventory[namespace]["certificates"]
+                server = certs[f"{database}-server"]
+                replica = certs[f"{database}-replication"]
+                for role, leaf in (("server", server), ("replication", replica)):
+                    self.assertEqual(leaf["authority"], database)
+                    self.assertNotIn(f"{other}-postgres-{role}", certs)
+                    self.assertNotIn("operatorCertificate", leaf)
+                    self.assertNotIn("persistent", leaf)
+                self.assertEqual(server["usage"], "server auth")
+                self.assertNotIn("commonName", server)
+                self.assertEqual(replica["usage"], "client auth")
                 self.assertEqual(replica["commonName"], "streaming_replica")
-                for leaf in (server, replica):
-                    self.assertEqual(leaf["secretTemplate"]["labels"]["cnpg.io/reload"], "true")
-                for service in ("rw", "ro", "r"):
-                    self.assertIn(f"{database}-{service}.{namespace}.svc", server["dnsNames"])
-                if namespace == "prt-iori":
-                    self.assertEqual(ca["literalSubject"], "CN=iori-postgres,OU=prt-iori")
-                    self.assertNotIn("commonName", ca)
-                    self.assertEqual(server["commonName"], "iori-postgres-rw")
+                self.assertNotIn("dnsNames", replica)
+                names = {f"{database}-{service}{suffix}" for service in ("rw", "ro", "r")
+                         for suffix in ("", f".{namespace}", f".{namespace}.svc", f".{namespace}.svc.cluster.local")}
+                self.assertCountEqual(server["dnsNames"], names)
 
 
 if __name__ == "__main__":
