@@ -3,6 +3,37 @@
 {{- if not (regexMatch `^[^@\s]+@sha256:[0-9a-f]{64}$` .image) }}
 {{- fail "postgresql.image must be pinned by SHA-256 digest" }}
 {{- end }}
+{{- $databaseTLS := dict }}
+{{- if hasKey . "certificates" }}
+  {{- $databaseTLS = get . "certificates" }}
+  {{- if not (kindIs "map" $databaseTLS) }}
+    {{- fail "postgresql.certificates must contain the four CNPG Secret names" }}
+  {{- end }}
+{{- end }}
+{{- $kindDatabase := and (eq $.Release.Namespace "prt-iori") (eq .name "iori-postgres") }}
+{{- if $kindDatabase }}
+  {{- $kindTLS := dict "serverCASecret" "iori-postgres-ca" "serverTLSSecret" "iori-postgres-server"
+                        "clientCASecret" "iori-postgres-ca" "replicationTLSSecret" "iori-postgres-replication" }}
+  {{- if and $databaseTLS (not (deepEqual $databaseTLS $kindTLS)) }}
+    {{- fail "Kind postgresql.certificates must use the installed iori-postgres cert-manager Secrets" }}
+  {{- end }}
+  {{- $databaseTLS = $kindTLS }}
+{{- end }}
+{{- if $databaseTLS }}
+  {{- if ne (len $databaseTLS) 4 }}
+    {{- fail "postgresql.certificates requires serverCASecret, serverTLSSecret, clientCASecret and replicationTLSSecret" }}
+  {{- end }}
+  {{- range $key := list "serverCASecret" "serverTLSSecret" "clientCASecret" "replicationTLSSecret" }}
+    {{- $name := get $databaseTLS $key }}
+    {{- if not (and (kindIs "string" $name) (le (len $name) 253)
+                     (regexMatch `^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$` $name)) }}
+      {{- fail (printf "postgresql.certificates.%s requires a Kubernetes Secret name" $key) }}
+    {{- end }}
+  {{- end }}
+  {{- if eq $databaseTLS.serverTLSSecret $databaseTLS.replicationTLSSecret }}
+    {{- fail "postgresql.certificates requires separate PostgreSQL server and streaming_replica keypairs" }}
+  {{- end }}
+{{- end }}
 {{- $orderBootstrap := ($.Values.databaseOrder | default dict).bootstrap }}
 {{- $workloadContracts := dict "fence" .workloadFenceSQL "plan" .workloadPlansSQL "readback" .workloadReadbackSQL }}
 {{- $workloadUsers := list }}
@@ -29,6 +60,9 @@ spec:
   instances: {{ .instances }}
   enableSuperuserAccess: false
   imageName: {{ .image | quote }}
+  {{- with $databaseTLS }}
+  certificates: {{ . | toYaml | nindent 4 }}
+  {{- end }}
   bootstrap:
     initdb:
       database: iori

@@ -9,8 +9,32 @@ config:
 additionalEnv:
   - name: WATCH_NAMESPACE
     value: prt-iori,prt-kaname
+  - name: WEBHOOK_CERT_DIR
+    value: /run/secrets/cnpg.io/webhook-external
+  - name: MANAGE_WEBHOOK_CONFIGURATIONS
+    value: "false"
+additionalVolumes:
+  - name: cert-manager-webhook
+    secret:
+      secretName: cnpg-webhook-cert
+      defaultMode: 0440
+      items:
+        - key: tls.crt
+          path: apiserver.crt
+        - key: tls.key
+          path: apiserver.key
+additionalVolumeMounts:
+  - name: cert-manager-webhook
+    mountPath: /run/secrets/cnpg.io/webhook-external
+    readOnly: true
+podSecurityContext:
+  fsGroup: 10001
+commonAnnotations:
+  cert-manager.io/inject-ca-from: prt-cnpg/iori-kind-cnpg-webhook
 rbac:
   aggregateClusterRoles: false
+  annotations:
+    cert-manager.io/inject-ca-from: prt-cnpg/iori-kind-cnpg-webhook
 crds:
   create: true
 replicaCount: 1
