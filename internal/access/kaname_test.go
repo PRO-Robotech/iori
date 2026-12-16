@@ -212,6 +212,39 @@ func TestKanameRevalidateOriginalActor(t *testing.T) {
 	}
 }
 
+func TestKanameRevalidateInstallationController(t *testing.T) {
+	config, fixture := testAuthorityConfig(t, testJWT(t, serviceAccountClaims()))
+	config.ServiceAccountClients = map[string]string{"sack1": "sva1"}
+	authority := openTestAuthority(t, config)
+	actor, err := authority.Authenticate(t.Context(), fixture.bearer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The private listener adds this flag after matching the verified peer profile.
+	actor.InstallationController = true
+	if err := authority.Revalidate(t.Context(), actor); err != nil || fixture.introspections.Load() != 2 {
+		t.Fatalf("installation controller did not revalidate its original credential: %v", err)
+	}
+	for _, tc := range []struct {
+		name   string
+		change func(*Actor)
+	}{
+		{"subject", func(a *Actor) { a.SubjectID = "service_account:sva2" }},
+		{"client", func(a *Actor) { a.ClientID = "sack2" }},
+		{"account", func(a *Actor) { a.AccountID = "acc2" }},
+		{"level", func(a *Actor) { a.Level++ }},
+		{"expiry", func(a *Actor) { a.ExpiresAt = a.ExpiresAt.Add(time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			changed := actor
+			tc.change(&changed)
+			if err := authority.Revalidate(t.Context(), changed); !errors.Is(err, ErrUnauthenticated) || fixture.introspections.Load() != 2 {
+				t.Fatalf("altered Kaname identity reached introspection: %v", err)
+			}
+		})
+	}
+}
+
 func vaultPreflightOK(context.Context) error { return nil }
 
 func TestKanameWithOriginalCredentialRequiresDirectAudience(t *testing.T) {

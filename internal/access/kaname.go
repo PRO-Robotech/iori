@@ -562,6 +562,8 @@ func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, objec
 func (k *Kaname) verificationFor(actor Actor) (*actorVerification, error) {
 	verification := actor.verification
 	actor.verification = nil
+	// Private mTLS admission sets this field independently of Kaname.
+	actor.InstallationController = false
 	if k == nil || verification == nil || verification.authority != k || verification.actor != actor || !time.Now().Before(actor.ExpiresAt) {
 		return nil, ErrUnauthenticated
 	}
