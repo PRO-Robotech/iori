@@ -22,10 +22,8 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
-	"net/url"
 	"regexp"
 	"strconv"
-	"strings"
 	"time"
 )
 
@@ -36,6 +34,7 @@ const (
 
 	discoveryPath     = "/.well-known/openid-configuration"
 	jwksPath          = "/openid/v1/jwks"
+	kubernetesIssuer  = "https://kubernetes.default.svc.cluster.local"
 	controllerSubject = "system:serviceaccount:prt-iori:iori-controller"
 	maxTrust          = 48 * time.Hour
 	initialTrust      = 46 * time.Hour
@@ -45,10 +44,8 @@ const (
 )
 
 var (
-	resourceName = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	accountID    = regexp.MustCompile(`^acc[0-9a-hjkmnp-tv-z]{17}$`)
-	clientID     = regexp.MustCompile(`^soc[0-9a-hjkmnp-tv-z]{17}$`)
-	idEncoding   = base32.NewEncoding("0123456789abcdefghjkmnpqrstvwxyz").WithPadding(base32.NoPadding)
+	clientID   = regexp.MustCompile(`^soc[0-9a-hjkmnp-tv-z]{17}$`)
+	idEncoding = base32.NewEncoding("0123456789abcdefghjkmnpqrstvwxyz").WithPadding(base32.NoPadding)
 )
 
 // Config contains the live server pins rendered by the prerequisite chart and
@@ -76,9 +73,15 @@ func (c Config) validate() error {
 		service.String() != c.APIServiceIP || endpoint.String() != c.APIEndpointIP || service == endpoint || c.APIEndpointPort == 0 {
 		return errors.New("invalid Kind Kubernetes API Service and single backend pins")
 	}
-	if !resourceName.MatchString(c.Federation.Module) || !accountID.MatchString(c.Federation.AccountID) ||
-		!resourceName.MatchString(c.Federation.ServiceAccountName) || !validHTTPS(c.Federation.Audience) {
-		return errors.New("invalid Kind federation manifest, account, service account or audience")
+	// The Kind Kaname chart accepts this one installation identity.
+	expected := Selection{
+		Module:             "iori-controller-installation",
+		AccountID:          "acc1a18042d81fb438d6",
+		ServiceAccountName: "kacho-iori-controller",
+		Audience:           "https://iori-api-private.prt-iori.svc.cluster.local:9443",
+	}
+	if c.Federation != expected {
+		return errors.New("Kind federation must match the Kaname installation controller identity and audience")
 	}
 	return nil
 }
@@ -86,23 +89,6 @@ func (c Config) validate() error {
 func usableAPIAddress(ip netip.Addr) bool {
 	return ip.IsValid() && ip.Zone() == "" && !ip.IsLoopback() && !ip.IsUnspecified() &&
 		!ip.IsMulticast() && !ip.Is4In6()
-}
-
-func validHTTPS(raw string) bool {
-	if len(raw) < len("https://a") || len(raw) > 512 || strings.ContainsAny(raw, "\\?#") ||
-		strings.ContainsFunc(raw, func(r rune) bool { return r < '!' || r > '~' }) {
-		return false
-	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || strings.HasSuffix(u.Host, ":") ||
-		u.RawPath != "" || u.String() != raw {
-		return false
-	}
-	if u.Port() != "" {
-		port, err := strconv.ParseUint(u.Port(), 10, 16)
-		return err == nil && port != 0
-	}
-	return true
 }
 
 func (c Config) advertisedJWKS() string {
@@ -198,7 +184,7 @@ func (api *kubernetesAPI) observeIdentity(ctx context.Context, cfg Config) (publ
 	if err := api.get(ctx, discoveryPath, &start); err != nil {
 		return identity, err
 	}
-	if !validHTTPS(start.Issuer) || start.Issuer == cfg.Federation.Audience || start.JWKSURI != cfg.advertisedJWKS() {
+	if start.Issuer != kubernetesIssuer || start.JWKSURI != cfg.advertisedJWKS() {
 		return identity, errors.New("Kubernetes OIDC discovery has an invalid issuer or JWKS endpoint")
 	}
 	// The pinned Service and the advertised single backend are the same API.

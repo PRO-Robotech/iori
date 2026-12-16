@@ -69,7 +69,7 @@
   {{- end -}}
 {{- end -}}
 {{- $mount := "/var/run/iori/registry-owner" -}}
-{{- $zot := include "iori.nativeZotRegistry" $mount | fromJson -}}
+{{- $zot := include "iori.nativeZotRegistry" (dict "mount" $mount "namespace" .Release.Namespace) | fromJson -}}
 {{- $files = mergeOverwrite $files $zot.files -}}
 {{- $config := dict "version" 1 "installationId" .Values.installationId "registryId" $registry "callerUri" $caller
   "timeout" "3s" "profiles" $profiles "emptyScopes" $owner.emptyScopes "scopes" $scopes "projectScopes" $projectScopes
@@ -79,11 +79,12 @@
 {{- if $applicationProfile -}}
 {{- $_ := set $config "applicationProfileId" $applicationProfile -}}
 {{- end -}}
-{{- $zot := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-zot"))
+{{- $zotPeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-zot"))
                  "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot")) -}}
-{{- $egress := list (dict "to" (list $zot) "ports" (list (dict "protocol" "TCP" "port" 5000))) -}}
+{{- $egress := list (dict "to" (list $zotPeer) "ports" (list (dict "protocol" "TCP" "port" 5000))) -}}
 {{- dict "name" $name "namespace" .Release.Namespace "mode" "registry" "mount" $mount
-  "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files "egress" $egress | toJson -}}
+  "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files
+  "projectedSources" $zot.projectedSources "egress" $egress | toJson -}}
 {{- end -}}
 
 {{- $owner := .Values.registryOwner | default dict -}}

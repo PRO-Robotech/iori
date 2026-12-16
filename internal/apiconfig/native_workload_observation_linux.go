@@ -71,6 +71,12 @@ type nativeWorkloadObservation struct {
 	images         *registry.OCIBackend
 }
 
+func (cfg nativeVaultWorkloadObservation) registryMaterialFiles() []string {
+	return registryMaterialTLS([]string{cfg.Kubernetes.CAFile, cfg.Kubernetes.ReadTokenFile, cfg.DeliveryCAFile,
+		cfg.PlanDatabase.DSNFile, cfg.PlanDatabase.CAFile, cfg.Render.VaultTLSCAFile},
+		cfg.WAL.Owner.TLS, cfg.Fence.TLS, cfg.Target.TLS, cfg.Projection.TLS)
+}
+
 func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation, cluster, issuer string,
 	profile protectedObservationProfile, endpoint vaultkv.Endpoint, budget time.Duration,
 	reserved []string, identities []vaultRouteIdentity,
@@ -159,7 +165,7 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 	if err != nil {
 		return nil, err
 	}
-	images, err := cfg.Registry.open(budget)
+	images, err := cfg.Registry.open(budget, cfg.registryMaterialFiles()...)
 	if err != nil {
 		plans.Close()
 		return nil, err

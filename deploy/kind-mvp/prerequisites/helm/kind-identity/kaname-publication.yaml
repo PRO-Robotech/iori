@@ -1,0 +1,20 @@
+kaname:
+  moduleManifests:
+    configMaps:
+      - name: kaname-authority-delivery
+        keys:
+          - iori.iam.yaml
+          - iori-installation.iam.yaml
+          - iori-controller.iam.yaml
+
+publication:
+  manifests:
+    iori-controller.iam.yaml: |
+      apiVersion: iam/v1
+      module: iori-controller-installation
+      revision: 1
+      seed:
+        serviceAccounts:
+          - account: system
+            name: kacho-iori-controller
+            description: Iori installation controller identity

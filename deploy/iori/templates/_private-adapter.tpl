@@ -1,19 +1,34 @@
 {{- define "iori.nativeZotRegistry" -}}
+{{- if ne .namespace "prt-iori" -}}
+{{- fail "the installed Zot reader identities require the prt-iori namespace" -}}
+{{- end -}}
 {{- $ca := lookup "v1" "ConfigMap" "prt-zot" "zot-ca" -}}
-{{- $reader := lookup "v1" "Secret" "prt-zot" "zot-iori-reader" -}}
-{{- if not (and $ca $reader (eq $reader.type "kubernetes.io/basic-auth")
-                 (not $ca.metadata.deletionTimestamp) (not $reader.metadata.deletionTimestamp)) -}}
-{{- fail "install the Zot CA and scoped reader through Helm before enabling the Iori registry readers" -}}
+{{- if not (and $ca (eq $ca.apiVersion "v1") (eq $ca.kind "ConfigMap") (kindIs "bool" $ca.immutable) $ca.immutable
+                 (eq $ca.metadata.name "zot-ca") (eq $ca.metadata.namespace "prt-zot") (not $ca.metadata.deletionTimestamp)
+                 (eq (get ($ca.metadata.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
+                 (eq (get ($ca.metadata.annotations | default dict) "meta.helm.sh/release-name") "zot-ca")
+                 (eq (get ($ca.metadata.annotations | default dict) "meta.helm.sh/release-namespace") "prt-zot")) -}}
+{{- fail "install the immutable Helm-managed Zot CA prt-zot/zot-ca before enabling the Iori registry readers" -}}
 {{- end -}}
-{{- $trust := required "the Zot ConfigMap has no CA certificate" (get ($ca.data | default dict) "ca.crt") -}}
-{{- $username := required "the Zot reader Secret has no username" (get ($reader.data | default dict) "username") | b64dec -}}
-{{- $password := required "the Zot reader Secret has no password" (get ($reader.data | default dict) "password") | b64dec -}}
-{{- if not (and (eq $username "iori-reader") $password) -}}
-{{- fail "the registry owner requires the installed read-only Zot identity" -}}
+{{- $trust := get ($ca.data | default dict) "ca.crt" -}}
+{{- if not (and (eq (len ($ca.data | default dict)) 1) (not $ca.binaryData) (kindIs "string" $trust) (not (empty (trim $trust)))) -}}
+{{- fail "the Zot CA must contain only ca.crt" -}}
 {{- end -}}
-{{- dict "config" (dict "origin" "https://zot.prt-zot.svc.cluster.local:5000" "caFile" (printf "%s/zot-ca.crt" .)
-       "username" $username "passwordFile" (printf "%s/zot-password" .))
-       "files" (dict "zot-ca.crt" $trust "zot-password" $password) | toJson -}}
+{{- $origin := "https://zot.prt-zot.svc.cluster.local:5000" -}}
+{{- $path := "zot-registry-token" -}}
+{{- dict "config" (dict "origin" $origin "caFile" (printf "%s/zot-ca.crt" .mount) "bearerTokenFile" (printf "%s/%s" .mount $path))
+       "files" (dict "zot-ca.crt" $trust) "projectedSources" (list (dict "serviceAccountToken"
+           (dict "audience" (printf "%s/registry-read" $origin) "expirationSeconds" 600 "path" $path))) | toJson -}}
+{{- end -}}
+
+{{- define "iori.checkNativeZotMaterialPath" -}}
+{{- if or (kindIs "map" .value) (kindIs "slice" .value) -}}
+  {{- range .value -}}
+    {{- include "iori.checkNativeZotMaterialPath" (dict "value" . "tokenFile" $.tokenFile) -}}
+  {{- end -}}
+{{- else if and (kindIs "string" .value) (eq (clean .value) .tokenFile) -}}
+  {{- fail "the Zot projected bearer token requires a separate material path" -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "iori.privateAdapterMaterial" -}}

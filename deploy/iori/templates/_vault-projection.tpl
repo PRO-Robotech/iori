@@ -263,9 +263,15 @@ true
 {{- $zot := dict -}}
 {{- with $config.nativeWorkloads -}}
   {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" $ "config" . "profile" (printf "vaultProjection.%s nativeWorkloads" $mode)) -}}
-  {{- if and (include "iori.singleReleaseKindDatabase" $) (not (hasKey . "registry")) -}}
-    {{- $zot = include "iori.nativeZotRegistry" $mount | fromJson -}}
+  {{- if include "iori.singleReleaseKindDatabase" $ -}}
+    {{- if hasKey . "registry" -}}
+      {{- fail "Helm supplies nativeWorkloads.registry for the Kind Vault projection" -}}
+    {{- end -}}
+    {{- $zot = include "iori.nativeZotRegistry" (dict "mount" $mount "namespace" $.Release.Namespace) | fromJson -}}
+    {{- include "iori.checkNativeZotMaterialPath" (dict "value" $config "tokenFile" $zot.config.bearerTokenFile) -}}
     {{- $_ := set . "registry" $zot.config -}}
+  {{- else if regexMatch `^https://zot\.prt-zot\.svc\.cluster\.local(:[0-9]+)?$` (dig "registry" "origin" "" .) -}}
+    {{- fail "the installed Zot reader for Vault projection requires the native Iori release" -}}
   {{- end -}}
   {{- $fenceProfile := $.Values.proxy.fence -}}
   {{- $apiConfig := mustFromJson (default "{}" (get $.Values.api.materialFiles "config.json")) -}}
@@ -302,7 +308,7 @@ true
 {{- end -}}
 {{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "projection.dsn" -}}
 {{- if $zot -}}
-  {{- $reserved = concat $reserved (keys $zot.files) -}}
+  {{- $reserved = concat $reserved (list "zot-ca.crt" "zot-password" "zot-registry-token") -}}
 {{- end -}}
 {{- $filename := `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` -}}
 {{- range $key, $value := $files -}}
@@ -377,6 +383,9 @@ true
   {{- $ingress = include "iori.vaultProjectionProofPeers" (dict "root" $ "proof" $config.proof) | fromJsonArray -}}
 {{- end -}}
 {{- $sources := include "iori.vaultProjectionDatabaseSources" (dict "name" $name "cluster" $clusterName) | fromJsonArray -}}
+{{- if $zot -}}
+  {{- $sources = concat $sources $zot.projectedSources -}}
+{{- end -}}
 {{- $_ := set $profiles $mode (dict "name" $name "mode" (printf "vault-projection-%s" $mode) "config" $config
     "mount" $mount "image" $projection.image "revision" $projection.sourceRevision "imagePullSecrets" $projection.imagePullSecrets
     "files" $files "binaryFiles" $binary "resources" $input.resources "projectedSources" $sources
@@ -571,7 +580,7 @@ volumes:
       sources:
         - secret:
             name: {{ .material }}
-        {{- include "iori.vaultProjectionDatabaseSources" . | fromJsonArray | toYaml | nindent 8 }}
+        {{- toYaml .projectedSources | nindent 8 }}
         {{- with .humanPrimarySecret }}
         - secret:
             name: {{ . | quote }}

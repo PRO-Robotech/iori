@@ -10,11 +10,14 @@ import unittest
 
 import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "iori" / "tests"))
-import proxy as fixture
-
-
 CHART = Path(__file__).resolve().parents[1]
+PREREQUISITES = CHART.parents[1]
+SOURCE = PREREQUISITES.parents[2]
+sys.path.insert(0, str(SOURCE / "deploy" / "iori" / "tests"))
+sys.path.insert(0, str(PREREQUISITES / "kaname" / "tests"))
+import proxy as fixture
+import test_kind_bao as kaname_fixture
+
 NAME = "iori-kind-identity"
 NAMESPACE = "prt-kaname"
 SLICE_PATH = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices"
@@ -27,6 +30,7 @@ class KindIdentityRenderTest(unittest.TestCase):
 
     def setUp(self):
         self.server.documents = fixture.kube_documents()
+        self.server.requests = []
         discovery = self.server.documents
         discovery["/api/v1/namespaces/default/services/kubernetes"] = {
             "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"},
@@ -44,10 +48,10 @@ class KindIdentityRenderTest(unittest.TestCase):
             }],
         }
 
-    def render(self, expected=None):
+    def render(self, *args, expected=None):
         command = [
             "helm", "template", NAME, str(CHART), "-n", NAMESPACE, "--kubeconfig", str(self.kubeconfig),
-            "--dry-run=server", "--disable-openapi-validation", "--set-string", f"image={fixture.IMAGE}",
+            "--dry-run=server", "--disable-openapi-validation", "--set-string", f"image={fixture.IMAGE}", *args,
         ]
         result = subprocess.run(command, text=True, capture_output=True, timeout=15)
         if expected is not None:
@@ -82,6 +86,58 @@ class KindIdentityRenderTest(unittest.TestCase):
         egress = docs["NetworkPolicy", NAME]["spec"]["egress"]
         self.assertCountEqual([(rule["to"][0]["ipBlock"]["cidr"], rule["ports"][0]["port"]) for rule in egress],
                               [("10.96.0.1/32", 443), ("172.19.0.2/32", 6443)])
+
+    def test_rejects_federation_overrides_the_kaname_profile_cannot_accept(self):
+        self.render("--set-string", "federation.module=some-other-module",
+                    expected="requires the fixed Kaname installation controller identity and audience")
+
+    def test_packaged_kaname_renders_with_the_shipped_publication_values(self):
+        self.server.documents = kaname_fixture.fixture_documents()
+        contracts = SOURCE / "contracts"
+        if contracts.is_dir():
+            catalog = contracts / "kaname-catalog.iam.yaml"
+            installation = contracts / "kaname-installation.iam.yaml"
+        else:
+            catalog = SOURCE / "deploy" / "kaname" / "iori.iam.yaml"
+            installation = SOURCE / "deploy" / "kaname" / "iori-installation.iam.yaml"
+        command = [
+            "helm", "template", "kaname", str(CHART.parent / "kaname-installation-0.1.10.tgz"),
+            "-n", NAMESPACE, "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
+            "-f", str(PREREQUISITES / "kind-kaname.yaml"), "-f", str(CHART / "kaname-publication.yaml"),
+            "--set-string", f"kaname.image=fixture.test/kaname@sha256:{kaname_fixture.DIGEST}",
+            "--set-string", f"publication.adapterImage={fixture.IMAGE}",
+            "--set-file", rf"publication.manifests.iori\.iam\.yaml={catalog}",
+            "--set-file", rf"publication.manifests.iori-installation\.iam\.yaml={installation}",
+        ]
+        rendered = subprocess.run(command, text=True, capture_output=True, timeout=15)
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        docs = {(item["kind"], item["metadata"]["name"]): item for item in yaml.safe_load_all(rendered.stdout) if item}
+        self.assertTrue(all(kind != "Secret" for kind, _name in docs))
+        self.assertFalse(any("/secrets/" in path for path in self.server.requests))
+
+        lookup_path = f"{kaname_fixture.NAMESPACE}/configmaps/{NAME}"
+        public_identity = self.server.documents[lookup_path]["data"]
+        intent = json.loads(public_identity["initial-federation.json"])
+        owner = docs["ConfigMap", "kaname-publication-owner"]
+        self.assertEqual(owner["data"]["initial-federation.json"], public_identity["initial-federation.json"])
+
+        delivery = docs["ConfigMap", "kaname-authority-delivery"]["data"]
+        self.assertCountEqual(delivery, ["iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"])
+        self.assertEqual(delivery["iori.iam.yaml"], catalog.read_text())
+        self.assertEqual(delivery["iori-installation.iam.yaml"], installation.read_text())
+        self.assertEqual(yaml.safe_load(delivery["iori-controller.iam.yaml"]), {
+            "apiVersion": "iam/v1", "module": intent["module"], "revision": 1,
+            "seed": {"serviceAccounts": [{
+                "account": "system", "name": intent["serviceAccountName"],
+                "description": "Iori installation controller identity",
+            }]},
+        })
+
+        pod = docs["Deployment", "kaname"]["spec"]["template"]["spec"]
+        complete = next(container for container in pod["initContainers"] if container["name"] == "complete-publication")
+        self.assertIn({"name": "INITIAL_FEDERATION_SHA256", "value": public_identity["initial-federation.sha256"]},
+                      complete["env"])
+        self.assertIn({"name": "BOOTSTRAP_PUBLIC_KEY_SHA256", "value": kaname_fixture.DIGEST}, complete["env"])
 
     def test_requires_one_ready_active_backend(self):
         source = self.server.documents[SLICE_PATH]

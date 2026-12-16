@@ -203,15 +203,13 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
                            "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
 {{- $_ := set $cfg "database" (dict "dsnFile" (printf "%s/attempt.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- $files := deepCopy $guard.materialFiles -}}
-{{- $zot := dict -}}
-{{- if not (hasKey $cfg.nativeObservation "registry") -}}
-  {{- $zot = include "iori.nativeZotRegistry" $mount | fromJson -}}
-  {{- $_ := set $cfg.nativeObservation "registry" $zot.config -}}
+{{- if hasKey $cfg.nativeObservation "registry" -}}
+  {{- fail "Helm supplies nativeObservation.registry for the Kind workload guard" -}}
 {{- end -}}
-{{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "attempt.dsn" "witness.dsn" "kube-token" "kube-ca.crt" -}}
-{{- if $zot -}}
-  {{- $reserved = concat $reserved (keys $zot.files) -}}
-{{- end -}}
+{{- $zot := include "iori.nativeZotRegistry" (dict "mount" $mount "namespace" $namespace) | fromJson -}}
+{{- $_ := set $cfg.nativeObservation "registry" $zot.config -}}
+{{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "attempt.dsn" "witness.dsn" "kube-token" "kube-ca.crt"
+    "zot-ca.crt" "zot-password" "zot-registry-token" -}}
 {{- if not (kindIs "map" $files) -}}
   {{- fail "proxy.workloadGuard.materialFiles must map filenames to contents" -}}
 {{- end -}}
@@ -226,16 +224,18 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
     {{- fail "proxy.workloadGuard.materialFiles requires tls.crt, tls.key and client-ca.crt" -}}
   {{- end -}}
 {{- end -}}
-{{- if $zot -}}
-  {{- $files = mergeOverwrite $files $zot.files -}}
-{{- end -}}
+{{- $files = mergeOverwrite $files $zot.files -}}
 {{- $_ := set $cfg "nativeObservation" (include "iori.nativeWorkloadObservation" (dict "root" . "config" $cfg.nativeObservation "mount" $mount "wal" $cfg.wal) | fromJson) -}}
 {{- $_ := set $files "openbao-ca.crt" (get $baoCA.data "ca.crt") -}}
-{{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $cfg "mount" $mount "paths" (concat (keys $files) (without $reserved "config.json"))) -}}
+{{- $materialConfig := deepCopy $cfg -}}
+{{- $_ := unset $materialConfig.nativeObservation.registry "bearerTokenFile" -}}
+{{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
+    "paths" (concat (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
 {{- $sources := list
     (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "attempt.dsn"))))
     (dict "secret" (dict "name" $witnessDSN "items" (list (dict "key" "dsn" "path" "witness.dsn"))))
     (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- $sources = concat $sources $zot.projectedSources -}}
 {{- $api := include "iori.kubernetesAPI" .Values.proxy.fence.kubernetes | fromJson -}}
 {{- $egress := $api.egress -}}
 {{- range list

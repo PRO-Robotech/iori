@@ -29,6 +29,11 @@ UID = "10000000-1234-4234-8234-000000000000"
 KIND_RUNTIME_SECRET = "iori-kind-runtime"
 OPENBAO_KEY_DIR = "/var/run/iori/openbao-keys"
 OPENBAO_CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
+ZOT_CA_PATH = "/api/v1/namespaces/prt-zot/configmaps/zot-ca"
+ZOT_ORIGIN = "https://zot.prt-zot.svc.cluster.local:5000"
+ZOT_TOKEN = {"serviceAccountToken": {
+    "audience": ZOT_ORIGIN + "/registry-read", "expirationSeconds": 600, "path": "zot-registry-token",
+}}
 OPENBAO_KEY_FILES = (
     "preconditions-v1.key", "cursors-v1.key", "vault-digests-v1.key", "cli-session-v1.key", "vault-route-body.key",
 )
@@ -50,14 +55,11 @@ def kube_documents():
             ("persistentvolumeclaims", "PersistentVolumeClaim"),
         ]]),
         "/version": {"major": "1", "minor": "36", "gitVersion": "v1.36.1"},
-        "/api/v1/namespaces/prt-zot/configmaps/zot-ca": {
-            "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "zot-ca", "namespace": "prt-zot"},
+        ZOT_CA_PATH: {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+            "metadata": {"name": "zot-ca", "namespace": "prt-zot", "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                         "annotations": {"meta.helm.sh/release-name": "zot-ca", "meta.helm.sh/release-namespace": "prt-zot"}},
             "data": {"ca.crt": "fixture-zot-ca"},
-        },
-        "/api/v1/namespaces/prt-zot/secrets/zot-iori-reader": {
-            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/basic-auth",
-            "metadata": {"name": "zot-iori-reader", "namespace": "prt-zot"},
-            "data": {"username": "aW9yaS1yZWFkZXI=", "password": "Zml4dHVyZS1wYXNzd29yZA=="},
         },
     }
     groups = []
@@ -90,7 +92,9 @@ def kube_documents():
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
-        doc = self.server.documents.get(urlsplit(self.path).path)
+        path = urlsplit(self.path).path
+        self.server.requests.append(path)
+        doc = self.server.documents.get(path)
         self.send_response(200 if doc is not None else 404)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -163,6 +167,7 @@ class ProxyRenderTests(unittest.TestCase):
 
     def setUp(self):
         self.server.documents = kube_documents()
+        self.server.requests = []
 
     def render(self, values, expected=None, server=True, release="iori-proxy", chart=CHART, base_values=None, upgrade=False):
         inputs = Path(self.work.name) / "values.json"
@@ -186,6 +191,14 @@ class ProxyRenderTests(unittest.TestCase):
         by_key = {(resource["kind"], resource["metadata"]["name"]): resource for resource in docs}
         self.assertEqual(len(by_key), len(docs), "duplicate rendered object")
         return by_key
+
+    def assert_zot_reader(self, config, material, sources, mount):
+        self.assertEqual(config, {"origin": ZOT_ORIGIN, "caFile": f"{mount}/zot-ca.crt",
+                                  "bearerTokenFile": f"{mount}/zot-registry-token"})
+        self.assertEqual(b64decode(material["zot-ca.crt"]), b"fixture-zot-ca")
+        self.assertNotIn("zot-password", material)
+        self.assertNotIn("zot-registry-token", material)
+        self.assertEqual(sources.count(ZOT_TOKEN), 1)
 
     def test_consolidated_listeners_preserve_scope_and_credentials(self):
         docs = self.render(provider_values())
@@ -224,15 +237,16 @@ class ProxyRenderTests(unittest.TestCase):
             self.assertEqual(b64decode(material["data"]["tls.key"]).decode(),
                              f"{'registry' if mode == 'registry' else 'route'} tls.key")
             if mode == "registry":
-                self.assertEqual(len(sources), 1)
-                self.assertEqual(own["upstream"]["username"], "iori-reader")
-                self.assertEqual(b64decode(material["data"]["zot-password"]), b"fixture-password")
+                self.assertEqual(sources[1:], [ZOT_TOKEN])
+                self.assert_zot_reader(own["upstream"], material["data"], sources, "/var/run/iori/registry-owner")
                 self.assertNotIn("kaname.key", material["data"])
             else:
                 self.assertEqual(sources[1]["serviceAccountToken"]["path"], "kube-token")
                 self.assertEqual(sources[2]["configMap"]["name"], "kube-root-ca.crt")
                 self.assertEqual(own["bindings"][0]["httpRoute"]["uid"], UID)
                 self.assertNotIn("zot-password", material["data"])
+        self.assertIn(ZOT_CA_PATH, self.server.requests)
+        self.assertFalse([path for path in self.server.requests if path.startswith("/api/v1/namespaces/prt-zot/secrets")])
         for kind, name in (("RoleBinding", "iori-route-reference"), ("ClusterRoleBinding", "iori-route-reference-prt-iori")):
             self.assertEqual(docs[kind, name]["subjects"], [
                 {"kind": "ServiceAccount", "name": "iori-proxy", "namespace": NAMESPACE},
@@ -268,6 +282,11 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn(("Deployment", "iori-registry-owner"), standalone)
         self.assertIn(("Deployment", "iori-route-reference"), standalone)
         self.assertNotIn(("Deployment", "iori-proxy"), standalone)
+        pod = standalone["Deployment", "iori-registry-owner"]["spec"]["template"]["spec"]
+        self.assertEqual(pod["serviceAccountName"], "iori-registry-owner")
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertIn(ZOT_TOKEN, pod["volumes"][0]["projected"]["sources"])
+        self.assertNotIn(("RoleBinding", "iori-registry-owner"), standalone)
         self.assertEqual(standalone["RoleBinding", "iori-route-reference"]["subjects"][0]["name"], "iori-route-reference")
 
     def test_application_registry_profile_preserves_the_read_only_proxy(self):
@@ -285,7 +304,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertFalse(config["emptyScopes"])
         self.assertEqual(config["scopes"], [])
         self.assertEqual(config["projectScopes"], [])
-        self.assertEqual(config["upstream"]["username"], "iori-reader")
+        self.assert_zot_reader(config["upstream"], material["data"], sources, "/var/run/iori/registry-owner")
         self.assertNotIn(("Deployment", "iori-registry-owner"), docs)
 
     def test_kubelet_pull_grants_one_audience_to_the_kind_node(self):
@@ -357,7 +376,25 @@ class ProxyRenderTests(unittest.TestCase):
         self.render(mismatch, expected="same pinned adapter image and source revision")
         empty = {"proxy": {"enabled": True}}
         self.render(empty, expected="at least one enabled registryOwner or routeReference", server=False)
-        self.render(values, expected="install the Zot CA and scoped reader", server=False)
+        self.render(values, expected="install the immutable Helm-managed Zot CA", server=False)
+
+    def test_registry_readers_require_the_exact_immutable_zot_ca(self):
+        valid = deepcopy(self.server.documents[ZOT_CA_PATH])
+        for name, change, expected in (
+            ("mutable", lambda config: config.update(immutable=False), "immutable Helm-managed Zot CA"),
+            ("wrong release", lambda config: config["metadata"]["annotations"].update({
+                "meta.helm.sh/release-name": "other",
+            }), "immutable Helm-managed Zot CA"),
+            ("wrong managed-by", lambda config: config["metadata"]["labels"].clear(), "immutable Helm-managed Zot CA"),
+            ("extra data", lambda config: config["data"].update({"other.crt": "unexpected"}), "contain only ca.crt"),
+            ("binary data", lambda config: config.update(binaryData={"other.crt": "eA=="}), "contain only ca.crt"),
+            ("empty CA", lambda config: config["data"].update({"ca.crt": " "}), "contain only ca.crt"),
+        ):
+            with self.subTest(name=name):
+                config = deepcopy(valid)
+                change(config)
+                self.server.documents[ZOT_CA_PATH] = config
+                self.render(provider_values(), expected=expected)
 
     def test_refuses_prepackaged_provider_and_foreign_route_scope(self):
         values = provider_values()
@@ -846,18 +883,14 @@ class ProxyRenderTests(unittest.TestCase):
     def enable_native_acl_profile(self, values):
         reconcile = values["vaultProjection"]["reconcile"]
         config = json.loads(reconcile["configurationJSON"])
-        registry = "https://zot.prt-zot.svc.cluster.local:443"
         config["runtimeBindingAuthority"] = deepcopy(config["candidateAuthority"])
         config["nativeWorkloads"] = {
             "subjectTokenAudience": "urn:iori:pod",
-            "registry": {"origin": registry},
             "fence": {"peerUri": "spiffe://fixture.test/proxy-fence"},
             "render": {"readOnlyRootFilesystem": True},
         }
         reconcile["configurationJSON"] = json.dumps(config)
-        reconcile["additionalEgressPeers"] = [
-            {"origin": registry, "namespace": "prt-zot", "podLabels": {"app.kubernetes.io/name": "zot"}},
-        ]
+        reconcile["additionalEgressPeers"] = []
 
     def test_proxy_fence_profile_uses_only_installed_read_authority(self):
         values, _, _, _ = self.install_wal_fixture(workload_contracts=True)
@@ -992,7 +1025,6 @@ class ProxyRenderTests(unittest.TestCase):
         files = {name: f"guard {name}" for name in ("tls.crt", "tls.key", "client-ca.crt", "delivery-ca.crt")}
         for name in ("kaname", "wal", "projection", "fence", "target"):
             files.update({f"{name}.{suffix}": f"guard {name}.{suffix}" for suffix in ("crt", "key", "ca")})
-        files["zot-ca.crt"] = "fixture zot CA"
         public_key = "a" * 43
         config = {
             "version": 1, "installationId": values.get("installationId", "iori-mvp"), "timeout": "3s",
@@ -1018,7 +1050,7 @@ class ProxyRenderTests(unittest.TestCase):
                 "witnessPublicKey": public_key, "subjectTokenAudience": "urn:iori:workload",
                 "deliveryCaFile": f"{mount}/delivery-ca.crt",
                 "fence": owner("fence"), "target": owner("target"), "projection": owner("projection"),
-                "render": {"readOnlyRootFilesystem": True}, "registry": {"caFile": f"{mount}/zot-ca.crt"},
+                "render": {"readOnlyRootFilesystem": True},
             },
         }
         values["proxy"]["workloadGuard"] = {
@@ -1042,10 +1074,11 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(proxy["serviceAccountName"], "iori-proxy")
         self.assertFalse(proxy["automountServiceAccountToken"])
         guard = next(volume["projected"]["sources"] for volume in proxy["volumes"] if volume["name"] == "openbao-workload")
-        secret, attempt, readback, postgres_ca, token, kube_ca = guard
+        secret, attempt, readback, postgres_ca, zot_token, token, kube_ca = guard
         self.assertEqual(attempt["secret"]["name"], "iori-vault-workload-guard-connection")
         self.assertEqual(readback["secret"]["name"], "iori-workload-fence-reader-connection")
         self.assertEqual(postgres_ca["secret"]["name"], "iori-postgres-ca")
+        self.assertEqual(zot_token, ZOT_TOKEN)
         self.assertEqual(token, {"serviceAccountToken": {"expirationSeconds": 600, "path": "kube-token"}})
         self.assertEqual(kube_ca["configMap"]["name"], "kube-root-ca.crt")
         config = json.loads(b64decode(docs["Secret", secret["secret"]["name"]]["data"]["config.json"]))
@@ -1090,40 +1123,44 @@ class ProxyRenderTests(unittest.TestCase):
                                   if rule["ports"] == [{"protocol": "TCP", "port": 11443}])
         self.assertIn({"podSelector": {"matchLabels": selector}}, projection_ingress["from"])
 
-    def test_native_workload_profiles_use_the_installed_zot_reader(self):
+    def test_native_workload_profiles_project_distinct_zot_token_paths(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         guard = self.enable_workload_guard(values)
-        guard["nativeObservation"].pop("registry")
         guard_values = values["proxy"]["workloadGuard"]
-        guard_values["configurationJSON"] = json.dumps(guard)
-        guard_values["materialFiles"].pop("zot-ca.crt")
-        for lane in ("proof", "reconcile"):
-            selected = values["vaultProjection"][lane]
-            config = json.loads(selected["configurationJSON"])
-            config["nativeWorkloads"].pop("registry")
-            selected["configurationJSON"] = json.dumps(config)
-            selected["additionalEgressPeers"] = []
-
         docs = self.render(values, release="iori")
-        for mode in ("iori-vault-workload-route", "iori-vault-projection-proof", "iori-vault-projection-reconcile"):
-            with self.subTest(mode=mode):
-                material, = [doc["data"] for (kind, name), doc in docs.items()
-                             if kind == "Secret" and name.startswith(mode + "-material-")]
-                self.assertEqual(b64decode(material["zot-password"]), b"fixture-password")
-                self.assertEqual(b64decode(material["zot-ca.crt"]), b"fixture-zot-ca")
-                config = json.loads(b64decode(material["config.json"]))
-                native = config.get("nativeObservation", config.get("nativeWorkloads"))
-                self.assertEqual(native["registry"]["origin"], "https://zot.prt-zot.svc.cluster.local:5000")
-                self.assertEqual(native["registry"]["username"], "iori-reader")
-                self.assertTrue(native["registry"]["passwordFile"].endswith("/zot-password"))
+        for deployment, account, volume, mount, field in (
+            ("iori-proxy", "iori-proxy", "registry", "/var/run/iori/registry-owner", "upstream"),
+            ("iori-proxy", "iori-proxy", "openbao-workload", "/var/run/iori/vault-workload-route", "nativeObservation"),
+            ("iori-proxy", "iori-proxy", "vault-projection-proof", "/run/iori/vault-projection-proof", "nativeWorkloads"),
+            ("iori-acl-controller", "iori-vault-projection-reconcile", "material",
+             "/run/iori/vault-projection-reconcile", "nativeWorkloads"),
+        ):
+            with self.subTest(volume=volume):
+                pod = docs["Deployment", deployment]["spec"]["template"]["spec"]
+                self.assertEqual(pod["serviceAccountName"], account)
+                self.assertFalse(pod["automountServiceAccountToken"])
+                sources = next(item["projected"]["sources"] for item in pod["volumes"] if item["name"] == volume)
+                material = docs["Secret", sources[0]["secret"]["name"]]["data"]
+                config = json.loads(b64decode(material["config.json"]))[field]
+                self.assert_zot_reader(config.get("registry", config), material, sources, mount)
+                self.assertIn({"name": volume, "mountPath": mount, "readOnly": True}, pod["containers"][0]["volumeMounts"])
         peers = docs["NetworkPolicy", "iori-vault-projection-reconcile"]["spec"]["egress"]
         self.assertIn({"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
                                "podSelector": {"matchLabels": {
                                    "app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot",
                                }}}], "ports": [{"port": 5000, "protocol": "TCP"}]}, peers)
 
-        guard_values["materialFiles"]["zot-password"] = "unexpected"
-        self.render(values, release="iori", expected="nonempty text in simple non-reserved files")
+        for filename in ("zot-password", "zot-registry-token"):
+            guard_values["materialFiles"][filename] = "unexpected"
+            self.render(values, release="iori", expected="nonempty text in simple non-reserved files")
+            guard_values["materialFiles"].pop(filename)
+
+        guard["nativeObservation"]["deliveryCaFile"] = "/var/run/iori/vault-workload-route/zot-registry-token"
+        guard_values["configurationJSON"] = json.dumps(guard)
+        self.render(values, release="iori", expected="deliveryCaFile must select a file in its dedicated proxy material volume")
+        guard["nativeObservation"]["registry"] = {"origin": ZOT_ORIGIN, "username": "legacy", "passwordFile": "/old"}
+        guard_values["configurationJSON"] = json.dumps(guard)
+        self.render(values, release="iori", expected="Helm supplies nativeObservation.registry")
 
     def test_native_workload_guard_rejects_reader_identity_reuse(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)

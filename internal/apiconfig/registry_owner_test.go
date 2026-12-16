@@ -12,14 +12,108 @@ import (
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/registry"
 )
+
+func TestRegistryUpstreamReadsRotatedProjectedBearerToken(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	mount := filepath.Join(dir, "registry")
+	if err := os.Mkdir(mount, 0700); err != nil {
+		t.Fatal(err)
+	}
+	const filename = "zot-registry-token"
+	link(t, "..data/"+filename, filepath.Join(mount, filename))
+	rotate := func(generation, token string) {
+		t.Helper()
+		if err := os.Mkdir(filepath.Join(mount, generation), 0700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(mount, generation), filename, []byte(token), 0400)
+		next := filepath.Join(mount, "..data_tmp")
+		link(t, generation, next)
+		if err := os.Rename(next, filepath.Join(mount, "..data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rotate(testGeneration, "header.initial.signature")
+
+	observed := make(chan string, 3)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		observed <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"errors":[{"code":"MANIFEST_UNKNOWN"}]}`))
+	}))
+	defer server.Close()
+	ca := writeFile(t, dir, "zot-ca.crt", pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600)
+	upstream := registryOwnerUpstream{Origin: server.URL, CAFile: ca, BearerTokenFile: filepath.Join(mount, filename)}
+	backend, err := upstream.open(time.Second, filepath.Join(mount, "kube-token"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	ref := backend.Host() + "/tenant/app@sha256:" + strings.Repeat("a", 64)
+	read := func(expected string) {
+		t.Helper()
+		if _, err := backend.ReadLaunchImage(t.Context(), ref, "linux/amd64"); !errors.Is(err, registry.ErrInvalidLaunch) {
+			t.Fatalf("OCI read returned %v", err)
+		}
+		select {
+		case received := <-observed:
+			if received != "Bearer "+expected {
+				t.Fatal("OCI request did not use the current JWT")
+			}
+		default:
+			t.Fatal("OCI upstream did not receive the request")
+		}
+	}
+	read("header.initial.signature")
+	rotate("..2026_12_04_04_05_07.139125793", "header.rotated.signature")
+	read("header.rotated.signature")
+	if err := os.Remove(filepath.Join(mount, "..data")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := backend.ReadLaunchImage(t.Context(), ref, "linux/amd64"); !errors.Is(err, registry.ErrUnavailable) || len(observed) != 0 {
+		t.Fatal("OCI read used a stale JWT after the projection became unreadable")
+	}
+}
+
+func TestRegistryUpstreamRejectsMixedAndOverlappingBearerMaterials(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca := writeFile(t, dir, "ca.crt", []byte("fixture-ca"), 0600)
+	alias := filepath.Join(dir, "alias-token")
+	link(t, ca, alias)
+	for _, tt := range []struct {
+		name, token, username, password, other, want string
+	}{
+		{name: "relative path", token: "token", want: "valid projected bearer token path"},
+		{name: "unclean path", token: dir + "/subdir/../token", want: "valid projected bearer token path"},
+		{name: "projection control link", token: filepath.Join(dir, "..data"), want: "valid projected bearer token path"},
+		{name: "same CA path", token: ca, want: "separate projected bearer token file"},
+		{name: "same CA file", token: alias, want: "separate projected bearer token file"},
+		{name: "shared Kubernetes credential", token: dir + "/kube-token", other: dir + "/kube-token", want: "separate projected bearer token file"},
+		{name: "trusted attestations directory", token: dir + "/attest/token", other: dir + "/attest", want: "separate projected bearer token file"},
+		{name: "mixed auth", token: dir + "/token", username: "reader", password: dir + "/password", want: "single authentication method"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			upstream := registryOwnerUpstream{CAFile: ca, BearerTokenFile: tt.token, Username: tt.username, PasswordFile: tt.password}
+			if err := upstream.validateBearerMaterial(tt.other); err == nil || !strings.Contains(err.Error(), tt.want) {
+				t.Fatalf("credential validation returned %v, want %q", err, tt.want)
+			}
+		})
+	}
+}
 
 func TestOpenRegistryOwnerScopeProfiles(t *testing.T) {
 	directory := protectedFixtureDir(t)

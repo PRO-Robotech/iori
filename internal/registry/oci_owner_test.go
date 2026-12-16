@@ -7,14 +7,88 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestOCIBackendBearerDoesNotFollowRedirects(t *testing.T) {
+	var targetCalls atomic.Int32
+	target := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	const token = "header.payload.signature"
+	var sourceCalls atomic.Int32
+	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sourceCalls.Add(1)
+		if r.URL.Path == "/redirect" || r.Method != http.MethodGet ||
+			!slices.Equal(r.Header.Values("Authorization"), []string{"Bearer " + token}) {
+			t.Error("unexpected OCI bearer request")
+		}
+		location := "/redirect"
+		if strings.Contains(r.URL.Path, "/blobs/") {
+			location = target.URL + "/redirect"
+		}
+		http.Redirect(w, r, location, http.StatusTemporaryRedirect)
+	}))
+	defer source.Close()
+	roots := x509.NewCertPool()
+	roots.AddCert(source.Certificate())
+	roots.AddCert(target.Certificate())
+	config := OCIConfig{Origin: source.URL, RootCAs: roots, BearerToken: func(context.Context) (string, error) { return token, nil }}
+	backend, err := NewOCIBackend(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	for _, kind := range []string{"manifests", "blobs"} {
+		if _, _, result := backend.read(t.Context(), testOCIRepo, kind, ociDescriptor{digest: testOCILayerDigest}); result != ociUnavailable {
+			t.Errorf("redirect from %s returned %q", kind, result)
+		}
+	}
+	if targetCalls.Load() != 0 || sourceCalls.Load() != 2 {
+		t.Fatal("the backend followed a redirect")
+	}
+	wrongHost := strings.TrimPrefix(target.URL, "https://")
+	if _, err := backend.ReadLaunchImage(t.Context(), wrongHost+"/"+testOCIRepo+"@"+testOCILayerDigest, "linux/amd64"); !errors.Is(err, ErrInvalidLaunch) {
+		t.Fatalf("unconfigured origin returned %v", err)
+	}
+	if targetCalls.Load() != 0 || sourceCalls.Load() != 2 {
+		t.Fatal("the backend sent a request for an unconfigured origin")
+	}
+
+	for _, credentials := range []struct {
+		token string
+		err   error
+	}{
+		{"", io.EOF}, {"", nil}, {"header.payload.signature\r\nInjected", nil},
+		{strings.Repeat("a", maxBearerTokenSize) + ".p.s", nil},
+	} {
+		config.BearerToken = func(context.Context) (string, error) { return credentials.token, credentials.err }
+		invalid, err := NewOCIBackend(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, result := invalid.read(t.Context(), testOCIRepo, "manifests", ociDescriptor{digest: testOCILayerDigest})
+		invalid.Close()
+		if result != ociUnavailable || sourceCalls.Load() != 2 {
+			t.Fatal("an invalid bearer credential allowed a request")
+		}
+	}
+	config.Username, config.Password = "restricted", "fixture-read-only"
+	if backend, err := NewOCIBackend(config); backend != nil || err == nil {
+		t.Fatal("the backend accepted Basic and Bearer authentication together")
+	}
+}
 
 func TestOCIBackendResolvesIndexedPlatformsAndLaunch(t *testing.T) {
 	f := newOCIFixture(t)

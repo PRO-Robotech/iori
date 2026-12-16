@@ -290,6 +290,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         historical = HELM_INVENTORY["V51_MAILBOX_FORWARD"]
         old_template = self.bundle / historical
         old_template.write_text("# Historical port-forward template fixture\n")
+        old_template.chmod(0o644)
         self.metadata["siteAssets"][historical] = {
             "path": historical, "sha256": hashlib.sha256(old_template.read_bytes()).hexdigest(),
         }
@@ -1619,6 +1620,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                      "deploy/iori/tests/bao_api.py", f"{base}/kind-kaname.yaml", f"{base}/kaname/templates/bao-agent.yaml",
                      f"{base}/kaname/patches/postgres-mtls.patch", f"{base}/helm/bao-cnpg-profile/templates/profile.yaml",
                      f"{base}/helm/kaname-test-mailbox/values.schema.json",
+                     f"{base}/helm/kind-identity/kaname-publication.yaml",
                      "deploy/iori/tests/assignment_controller.py", "deploy/iori/tests/workload_observation.py",
                      f"{base}/helm/bao-agent-keys/templates/initializer.yaml", f"{base}/openbao-kind.yaml",
                      f"{base}/helm/bao-certificates/templates/certificates.yaml",

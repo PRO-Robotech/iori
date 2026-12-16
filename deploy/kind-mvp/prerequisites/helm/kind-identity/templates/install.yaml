@@ -8,13 +8,10 @@
   {{- fail "kind-identity.image must pin iori-adapter by digest" -}}
 {{- end -}}
 {{- $selection := .Values.federation -}}
-{{- $namePattern := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
-{{- if not (and (kindIs "map" $selection) (eq (len $selection) 4)
-    (regexMatch $namePattern (get $selection "module" | toString))
-    (regexMatch `^acc[0-9a-hjkmnp-tv-z]{17}$` (get $selection "accountId" | toString))
-    (regexMatch $namePattern (get $selection "serviceAccountName" | toString))
-    (regexMatch `^https://[^[:space:]?#@\\]+$` (get $selection "audience" | toString))) -}}
-  {{- fail "kind-identity requires the exact seeded Kaname module, account, service account and HTTPS audience" -}}
+{{- $expected := dict "module" "iori-controller-installation" "accountId" "acc1a18042d81fb438d6"
+                      "serviceAccountName" "kacho-iori-controller" "audience" "https://iori-api-private.prt-iori.svc.cluster.local:9443" -}}
+{{- if not (deepEqual $selection $expected) -}}
+  {{- fail "kind-identity requires the fixed Kaname installation controller identity and audience" -}}
 {{- end -}}
 {{- $api := lookup "v1" "Service" "default" "kubernetes" -}}
 {{- $serviceIP := dig "spec" "clusterIP" "" $api -}}

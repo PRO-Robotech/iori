@@ -11,7 +11,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -53,10 +55,11 @@ type registryOwnerAttestation struct {
 }
 
 type registryOwnerUpstream struct {
-	Origin       string `json:"origin"`
-	CAFile       string `json:"caFile"`
-	Username     string `json:"username,omitempty"`
-	PasswordFile string `json:"passwordFile,omitempty"`
+	Origin          string `json:"origin"`
+	CAFile          string `json:"caFile"`
+	Username        string `json:"username,omitempty"`
+	PasswordFile    string `json:"passwordFile,omitempty"`
+	BearerTokenFile string `json:"bearerTokenFile,omitempty"`
 }
 
 type registryOwnerScope struct {
@@ -88,6 +91,10 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 	}
 	if cfg.Timeout.Value() <= 0 {
 		return nil, nil, errors.New("registry owner configuration requires a positive timeout")
+	}
+	materials := []string{path, cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile}
+	for _, policy := range cfg.Attestations {
+		materials = append(materials, policy.PublicKeyFile, policy.ExternalParametersFile, policy.AttestationDir)
 	}
 	server, err := ownerListener(cfg.Listen, "registry owner", cfg.Timeout.Value())
 	if err != nil {
@@ -136,7 +143,7 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 			return nil, nil, errors.New("registry owner requires installed attestations for each trusted-build profile")
 		}
 	}
-	backend, err := cfg.Upstream.open(cfg.Timeout.Value())
+	backend, err := cfg.Upstream.open(cfg.Timeout.Value(), materials...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -188,9 +195,52 @@ func (p registryOwnerAttestation) load() (registry.OwnerAttestationPolicy, error
 	}, nil
 }
 
-func (upstream registryOwnerUpstream) open(timeout time.Duration) (*registry.OCIBackend, error) {
+func (upstream registryOwnerUpstream) validateBearerMaterial(materials ...string) error {
+	path := upstream.BearerTokenFile
+	if path == "" {
+		return nil
+	}
+	if upstream.Username != "" || upstream.PasswordFile != "" {
+		return errors.New("registry upstream requires a single authentication method")
+	}
+	if !validMaterialPath(path) || filepath.Dir(path) == string(filepath.Separator) || strings.HasPrefix(filepath.Base(path), "..") {
+		return errors.New("registry upstream requires a valid projected bearer token path")
+	}
+	credential, _ := os.Stat(path)
+	for _, other := range append([]string{upstream.CAFile}, materials...) {
+		if other == "" {
+			continue
+		}
+		other = filepath.Clean(other)
+		separator := string(filepath.Separator)
+		if path == other || strings.HasPrefix(path, other+separator) || strings.HasPrefix(other, path+separator) {
+			return errors.New("registry upstream requires a separate projected bearer token file")
+		}
+		if credential != nil {
+			if info, err := os.Stat(other); err == nil && os.SameFile(credential, info) {
+				return errors.New("registry upstream requires a separate projected bearer token file")
+			}
+		}
+	}
+	return nil
+}
+
+func registryMaterialTLS(paths []string, peers ...MTLS) []string {
+	for _, peer := range peers {
+		paths = append(paths, peer.CertificateFile, peer.KeyFile, peer.CAFile)
+	}
+	return paths
+}
+
+func (upstream registryOwnerUpstream) open(timeout time.Duration, materials ...string) (*registry.OCIBackend, error) {
 	if (upstream.Username == "") != (upstream.PasswordFile == "") {
 		return nil, errors.New("registry upstream requires both a username and a password file")
+	}
+	if upstream.BearerTokenFile != "" && len(materials) == 0 {
+		return nil, errors.New("registry upstream projected bearer token requires an isolated material profile")
+	}
+	if err := upstream.validateBearerMaterial(materials...); err != nil {
+		return nil, err
 	}
 	ca, err := LoadRoots(upstream.CAFile)
 	if err != nil {
@@ -209,7 +259,21 @@ func (upstream registryOwnerUpstream) open(timeout time.Duration) (*registry.OCI
 		}
 		password = string(value)
 	}
-	return registry.NewOCIBackend(registry.OCIConfig{
+	cfg := registry.OCIConfig{
 		Origin: upstream.Origin, RootCAs: ca, Timeout: timeout, Username: upstream.Username, Password: password,
-	})
+	}
+	if path := upstream.BearerTokenFile; path != "" {
+		cfg.BearerToken = func(ctx context.Context) (string, error) {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+			raw, err := readProjectedKubernetesToken(path, 16<<10)
+			defer clear(raw)
+			if err != nil {
+				return "", errors.New("could not read the projected registry bearer token")
+			}
+			return string(raw), nil
+		}
+	}
+	return registry.NewOCIBackend(cfg)
 }

@@ -29,6 +29,20 @@ type projectionNativeWorkloads struct {
 	Fence                ReadOwner             `json:"fence"`
 }
 
+func (c vaultProjectionOwnerConfig) nativeRegistryMaterialFiles() []string {
+	selected := c.NativeWorkloads
+	paths := []string{c.Database.DSNFile, c.Database.CAFile, c.CatalogFile, c.HumanPrimaryClientIDFile,
+		c.Vault.CAFile, c.Vault.OpenBaoReadbackFile, selected.Render.VaultTLSCAFile}
+	paths = append(paths, c.Vault.nativeCredentialFiles()...)
+	if p := c.Vault.OpenBaoCertificateAuth; p != nil {
+		paths = append(paths, p.Metadata.CertificateFile, p.ProfileRead.CertificateFile)
+	}
+	if p := c.Proof; p != nil {
+		paths = append(paths, p.Listen.ClientCAFile, p.SigningKey.SeedFile)
+	}
+	return registryMaterialTLS(paths, append(c.projectionAuthorityTLS(), selected.Fence.TLS)...)
+}
+
 func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context, runtime ownerhttp.Config,
 	bindings vaultprojection.RuntimeBindingAuthority, database vaultprojection.DatabaseBindingAuthority,
 	peers []string, identities []vaultRouteIdentity,
@@ -78,7 +92,7 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 	if len(scan.candidates) == 0 {
 		return nil, func() {}, nil
 	}
-	images, err := selected.Registry.open(c.Timeout.Value())
+	images, err := selected.Registry.open(c.Timeout.Value(), c.nativeRegistryMaterialFiles()...)
 	if err != nil {
 		return nil, nil, err
 	}

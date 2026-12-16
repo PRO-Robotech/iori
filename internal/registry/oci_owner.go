@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -21,21 +22,25 @@ import (
 )
 
 const (
-	ociConfigType = "application/vnd.oci.image.config.v1+json"
-	maxOCIBody    = 4 << 20
+	ociConfigType      = "application/vnd.oci.image.config.v1+json"
+	maxOCIBody         = 4 << 20
+	maxBearerTokenSize = 16 << 10
 
 	ociConfirmed   = "confirmed"
 	ociMismatch    = "missing_or_mismatch"
 	ociUnavailable = "unavailable"
 )
 
-// OCIConfig configures a read-only connection to one OCI registry. Basic
-// credentials, if supplied, must be scoped to the repos served by the owner.
+var ociBearerJWT = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+
+// OCIConfig configures a read-only connection to one OCI registry. BearerToken
+// reads the current projected JWT and is mutually exclusive with Basic auth.
 type OCIConfig struct {
 	Origin             string
 	RootCAs            *x509.CertPool
 	Timeout            time.Duration
 	Username, Password string
+	BearerToken        func(context.Context) (string, error)
 }
 
 type OCIBackend struct {
@@ -43,6 +48,7 @@ type OCIBackend struct {
 	http               *http.Client
 	timeout            time.Duration
 	username, password string
+	bearerToken        func(context.Context) (string, error)
 }
 
 func NewOCIBackend(cfg OCIConfig) (*OCIBackend, error) {
@@ -65,8 +71,11 @@ func NewOCIBackend(cfg OCIConfig) (*OCIBackend, error) {
 		len(cfg.Username) > 1024 || len(cfg.Password) > 4096 {
 		return nil, errors.New("OCI metadata requires a complete Basic credential")
 	}
+	if cfg.BearerToken != nil && cfg.Username != "" {
+		return nil, errors.New("OCI metadata requires a single authentication method")
+	}
 	return &OCIBackend{
-		origin: *origin, timeout: cfg.Timeout, username: cfg.Username, password: cfg.Password,
+		origin: *origin, timeout: cfg.Timeout, username: cfg.Username, password: cfg.Password, bearerToken: cfg.BearerToken,
 		http: &http.Client{
 			Transport: &http.Transport{
 				TLSClientConfig:   &tls.Config{RootCAs: cfg.RootCAs.Clone(), MinVersion: tls.VersionTLS12},
@@ -233,6 +242,12 @@ func (o *OCIBackend) read(ctx context.Context, repo, kind string, descriptor oci
 	}
 	if o.username != "" {
 		req.SetBasicAuth(o.username, o.password)
+	} else if o.bearerToken != nil {
+		token, err := o.bearerToken(ctx)
+		if err != nil || len(token) > maxBearerTokenSize || !ociBearerJWT.MatchString(token) {
+			return nil, "", ociUnavailable
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	response, err := o.http.Do(req)

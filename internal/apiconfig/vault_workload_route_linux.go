@@ -78,6 +78,14 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 			!workloaddelivery.ValidMaterialDigest(cfg.Proof.ProfileDigest) {
 			return vaultWorkloadRouteConfiguration{}, errors.New("native Vault workload observation requires OpenBao, explicit plan profile pins and request-scoped Kaname clients")
 		}
+		materials := registryMaterialTLS([]string{path, cfg.Listen.CertificateFile, cfg.Listen.KeyFile, cfg.Listen.ClientCAFile,
+			cfg.Vault.CAFile, cfg.Database.DSNFile, cfg.Database.CAFile}, cfg.Kaname.TLS, cfg.WAL.Owner.TLS)
+		if revocation := cfg.Kaname.SessionRevocation; revocation != nil {
+			materials = registryMaterialTLS(materials, revocation.TLS)
+		}
+		if err := cfg.NativeObservation.Registry.validateBearerMaterial(append(materials, cfg.NativeObservation.registryMaterialFiles()...)...); err != nil {
+			return vaultWorkloadRouteConfiguration{}, err
+		}
 		return cfg, nil
 	}
 	if cfg.Proof.ClusterID != "" || cfg.Proof.ProfileDigest != "" {

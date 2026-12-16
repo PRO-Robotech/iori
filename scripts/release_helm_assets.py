@@ -29,6 +29,7 @@ V52_HELM_ADDITIONS = (
     *(f"{PREREQUISITES}/{name}" for name in (
         "cert-manager.yaml",
         "kind-kaname.yaml",
+        "helm/kind-identity/kaname-publication.yaml",
         "kaname/templates/_kind-bao.tpl",
         "kaname/templates/_postgres.tpl",
         "kaname/patches/postgres-mtls.patch",

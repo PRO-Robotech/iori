@@ -59,6 +59,7 @@ func TestKindIdentityRejectsForeignDiscoveryKeyAndDestination(t *testing.T) {
 		change func(*apiFixture)
 	}{
 		{"foreign issuer scheme", func(f *apiFixture) { f.discovery.Issuer = "http://issuer.fixture.test" }},
+		{"foreign HTTPS issuer", func(f *apiFixture) { f.discovery.Issuer = "https://issuer.fixture.test" }},
 		{"issuer fragment", func(f *apiFixture) { f.discovery.Issuer += "#" }},
 		{"issuer equals audience", func(f *apiFixture) { f.discovery.Issuer = cfg.Federation.Audience }},
 		{"foreign JWKS host", func(f *apiFixture) { f.discovery.JWKSURI = "https://external.fixture.test" + jwksPath }},
@@ -122,10 +123,30 @@ func TestKindIdentityRecoversWithoutReplacingAConcurrentSeal(t *testing.T) {
 	}
 }
 
+func TestKindIdentityRejectsUnexpectedFederationSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*Selection)
+	}{
+		{"module", func(s *Selection) { s.Module = "another-module" }},
+		{"account", func(s *Selection) { s.AccountID = "acc0123456789abcdefg" }},
+		{"service account", func(s *Selection) { s.ServiceAccountName = "another-controller" }},
+		{"audience", func(s *Selection) { s.Audience = "https://other-api.fixture.test:9443" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := fixtureConfig()
+			tc.change(&cfg.Federation)
+			if err := cfg.validate(); err == nil {
+				t.Fatal("unexpected federation selection was accepted")
+			}
+		})
+	}
+}
+
 func fixtureConfig() Config {
 	return Config{Version: 1, APIServiceIP: "10.96.0.1", APIEndpointIP: "172.19.0.2", APIEndpointPort: 6443,
-		Federation: Selection{Module: "fixture-module", AccountID: "acc0123456789abcdefg", ServiceAccountName: "controller-account",
-			Audience: "https://api.fixture.test:9443"}}
+		Federation: Selection{Module: "iori-controller-installation", AccountID: "acc1a18042d81fb438d6", ServiceAccountName: "kacho-iori-controller",
+			Audience: "https://iori-api-private.prt-iori.svc.cluster.local:9443"}}
 }
 
 type apiFixture struct {

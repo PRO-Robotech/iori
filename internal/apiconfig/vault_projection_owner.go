@@ -426,6 +426,11 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 			return cfg, errors.New("native workload proof requires a dedicated plan reader and OpenBao certificate authentication")
 		}
 	}
+	if cfg.NativeWorkloads != nil {
+		if err := cfg.NativeWorkloads.Registry.validateBearerMaterial(append(cfg.nativeRegistryMaterialFiles(), path)...); err != nil {
+			return cfg, err
+		}
+	}
 	if err := cfg.loadOpenBaoReadback(); err != nil {
 		return cfg, err
 	}
