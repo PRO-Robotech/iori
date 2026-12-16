@@ -85,6 +85,22 @@ def export_native_fixture(temp):
 
 
 class ChartTest(unittest.TestCase):
+    def test_openbao_first_start_orders_bootstrap_files(self):
+        base = yaml.safe_load((CHART.parents[1] / "openbao-kind.yaml").read_text())["server"]
+        overlay = yaml.safe_load((CHART / "openbao-values.yaml").read_text())["server"]
+        jwt_bootstrap = [
+            "-config=/etc/iori-bootstrap/openbao.hcl",
+            "-config=/etc/iori-bootstrap/zz-jwt-authority.hcl",
+        ]
+        self.assertEqual(base["extraArgs"].split(), jwt_bootstrap)
+        self.assertEqual(overlay["extraArgs"].split(), jwt_bootstrap + [
+            "-config=/openbao/userconfig/openbao-iori-d5-bootstrap/iori-d5.hcl",
+        ])
+        bootstrap, = [volume for volume in base["volumes"] if volume["name"] == "bootstrap"]
+        jwt_config, = [source["configMap"] for source in bootstrap["projected"]["sources"]
+                       if source["configMap"]["name"] == "openbao-iori-jwt-bootstrap"]
+        self.assertFalse(jwt_config.get("optional", False))
+
     def objects(self, render):
         self.assertEqual(render.returncode, 0, render.stderr)
         return {(item["kind"], item["metadata"]["name"]): item for item in yaml.safe_load_all(render.stdout) if item}

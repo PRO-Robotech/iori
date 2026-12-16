@@ -2,7 +2,9 @@
 server:
   ha:
     apiAddr: https://openbao.prt-openbao.svc.cluster.local:8200
-  extraArgs: "-config=/etc/iori-bootstrap"
+  extraArgs: >-
+    -config=/etc/iori-bootstrap/openbao.hcl
+    -config=/etc/iori-bootstrap/zz-jwt-authority.hcl
   volumes:
     - name: mvp-tls
       secret:
@@ -24,7 +26,6 @@ server:
               name: openbao-kind-bootstrap
           - configMap:
               name: openbao-iori-jwt-bootstrap
-              optional: true
               items:
                 - {key: zz-jwt-authority.hcl, path: zz-jwt-authority.hcl}
                 - {key: kaname-ca.crt, path: kaname-ca.crt}
