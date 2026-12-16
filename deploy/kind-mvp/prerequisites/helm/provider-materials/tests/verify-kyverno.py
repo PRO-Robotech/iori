@@ -48,6 +48,11 @@ def decode(data):
 
 
 def verify_materials(root, sigstore_ca):
+    registry_values = yaml.safe_load((PREREQUISITES / "zot-workload-identity.yaml").read_bytes())
+    bearer = json.loads(registry_values["configFiles"]["config.json"])["http"]["auth"]["bearer"]
+    require(bearer["realm"] == f"https://{REGISTRY}/zot/auth/token"
+            and bearer["service"] == REGISTRY.split(":")[0],
+            "the Zot token endpoint must share the registry's canonical HTTPS authority")
     zot = {doc["metadata"]["name"]: doc for doc in
            render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot")}
     source = {"reader": zot["zot-iori-reader"], "ca": zot["zot-ca"]}

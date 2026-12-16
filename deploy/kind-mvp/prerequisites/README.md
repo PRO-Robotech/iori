@@ -85,8 +85,10 @@ users:
 `extraMounts` только для чтения в `/etc/kubernetes/iori-registry`.
 
 Профиль Zot закрепляет ClusterIP `10.96.0.50` в стандартной сервисной сети
-Kind. Ссылки на образы используют приватное DNS-имя Zot, а containerd
-использует ClusterIP для HTTPS. До создания Kind смонтируйте отдельный
+Kind. До создания Kind настройте разрешение
+`zot.prt-zot.svc.cluster.local` в этот адрес в сетевом окружении узла.
+Ссылки на образы, HTTPS endpoint containerd и адрес токенов Zot используют
+одно DNS-имя. До создания Kind смонтируйте отдельный
 каталог с `hosts.toml` и публичным `ca.crt` в
 `/etc/containerd/certs.d/zot.prt-zot.svc.cluster.local_5000_`.
 Для containerd 2.x установите `config_path = "/etc/containerd/certs.d"` в
@@ -95,7 +97,7 @@ Kind. Ссылки на образы используют приватное DNS
 [Registry hosts containerd](https://github.com/containerd/containerd/blob/v2.3.1/docs/hosts.md#registry-host-namespace)
 
 ```toml
-server = "https://10.96.0.50:5000"
+server = "https://zot.prt-zot.svc.cluster.local:5000"
 capabilities = ["pull", "resolve"]
 ca = "ca.crt"
 ```
