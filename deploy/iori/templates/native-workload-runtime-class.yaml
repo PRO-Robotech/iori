@@ -1,0 +1,40 @@
+{{- define "iori.nativeWorkloadRuntimeClass" -}}
+{{- $class := .Values.nativeWorkloadRuntimeClass -}}
+{{- if not (kindIs "map" $class) -}}
+  {{- fail "nativeWorkloadRuntimeClass must map name and handler" -}}
+{{- end -}}
+{{- if $class -}}
+  {{- $name := get $class "name" -}}
+  {{- $handler := get $class "handler" -}}
+  {{- $label := `[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?` -}}
+  {{- if not (and (eq (len $class) 2) (kindIs "string" $name) (le (len $name) 253)
+                  (regexMatch (printf `^%s(\.%s)*$` $label $label) $name)
+                  (kindIs "string" $handler) (regexMatch (printf `^%s$` $label) $handler)) -}}
+    {{- fail "nativeWorkloadRuntimeClass requires only a DNS subdomain name and a DNS label handler" -}}
+  {{- end -}}
+{{- end -}}
+{{- $class | toJson -}}
+{{- end -}}
+
+{{- define "iori.bindNativeWorkloadRuntimeClass" -}}
+{{- $class := include "iori.nativeWorkloadRuntimeClass" .root | mustFromJson -}}
+{{- if $class -}}
+  {{- $render := get .config "render" -}}
+  {{- if not (and (kindIs "map" $render) (deepEqual (get $render "readOnlyRootFilesystem") true)) -}}
+    {{- fail (printf "%s requires render.readOnlyRootFilesystem=true" .profile) -}}
+  {{- end -}}
+  {{- if and (hasKey $render "runtimeClassName") (not (deepEqual (get $render "runtimeClassName") $class.name)) -}}
+    {{- fail (printf "%s render.runtimeClassName must match nativeWorkloadRuntimeClass.name" .profile) -}}
+  {{- end -}}
+  {{- $_ := set $render "runtimeClassName" $class.name -}}
+{{- end -}}
+{{- end -}}
+
+{{- $class := include "iori.nativeWorkloadRuntimeClass" . | mustFromJson -}}
+{{- if and $class (include "iori.singleReleaseKindDatabase" .) }}
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: {{ $class.name | quote }}
+handler: {{ $class.handler | quote }}
+{{- end }}

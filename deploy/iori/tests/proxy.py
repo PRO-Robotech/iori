@@ -57,6 +57,7 @@ def kube_documents():
     for group, resources in {
         "apps/v1": [("deployments", "Deployment", True), ("statefulsets", "StatefulSet", True)],
         "networking.k8s.io/v1": [("networkpolicies", "NetworkPolicy", True)],
+        "node.k8s.io/v1": [("runtimeclasses", "RuntimeClass", False)],
         "admissionregistration.k8s.io/v1": [
             ("validatingadmissionpolicies", "ValidatingAdmissionPolicy", False),
             ("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", False),
@@ -182,7 +183,7 @@ class ProxyRenderTests(unittest.TestCase):
         docs = self.render(provider_values())
         self.assertEqual([name for kind, name in docs if kind == "Deployment"], ["iori-proxy"])
         self.assertEqual([name for kind, name in docs if kind == "ServiceAccount"], ["iori-proxy"])
-        self.assertFalse({kind for kind, _ in docs} & {"Job", "CronJob", "Pod"})
+        self.assertFalse({kind for kind, _ in docs} & {"Job", "CronJob", "Pod", "RuntimeClass"})
         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]
         spec = pod["spec"]
         self.assertFalse(spec["automountServiceAccountToken"])
@@ -769,6 +770,7 @@ class ProxyRenderTests(unittest.TestCase):
             "subjectTokenAudience": "urn:iori:pod",
             "registry": {"origin": registry},
             "fence": {"peerUri": "spiffe://fixture.test/proxy-fence"},
+            "render": {"readOnlyRootFilesystem": True},
         }
         reconcile["configurationJSON"] = json.dumps(config)
         reconcile["additionalEgressPeers"] = [
@@ -1080,7 +1082,13 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         guard = self.enable_workload_guard(values)
         self.enable_workload_delivery(values, guard)
+        runtime_class = {"name": "iori-native-workload", "handler": "runc"}
+        values["nativeWorkloadRuntimeClass"] = runtime_class
         docs = self.render(values, release="iori")
+        self.assertEqual([doc for (kind, _), doc in docs.items() if kind == "RuntimeClass"], [{
+            "apiVersion": "node.k8s.io/v1", "kind": "RuntimeClass",
+            "metadata": {"name": runtime_class["name"]}, "handler": runtime_class["handler"],
+        }])
         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         self.assertEqual([container["name"] for container in pod["containers"]], ["iori-proxy"])
         self.assertNotIn(("Deployment", "iori-workload-delivery-owner"), docs)
@@ -1102,6 +1110,15 @@ class ProxyRenderTests(unittest.TestCase):
         delivery = json.loads(b64decode(delivery_files["config.json"]))
         guard_config = json.loads(b64decode(guard_files["config.json"]))
         self.assertEqual(delivery["nativeObservation"], guard_config["nativeObservation"])
+        expected_render = {"readOnlyRootFilesystem": True, "runtimeClassName": runtime_class["name"]}
+        self.assertEqual(delivery["nativeObservation"]["render"], expected_render)
+        for mode in ("proof", "reconcile"):
+            with self.subTest(mode=mode):
+                prefix = f"iori-vault-projection-{mode}-material-"
+                files, = [doc["data"] for (kind, name), doc in docs.items()
+                          if kind == "Secret" and name.startswith(prefix)]
+                config = json.loads(b64decode(files["config.json"]))
+                self.assertEqual(config["nativeWorkloads"]["render"], expected_render)
         self.assertEqual(delivery["nativeObservation"]["deliveryOrigin"],
                          "https://iori-workload-delivery-owner.prt-iori.svc.cluster.local")
         self.assertNotEqual(delivery["nativeObservation"]["vaultProfileDigest"], guard_config["vault"]["profileDigest"])
@@ -1129,6 +1146,23 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn({"from": [{"namespaceSelector": {}, "podSelector": {"matchExpressions": [
                            {"key": "iori.pro-robotech.io/environment-id", "operator": "Exists"},
                        ]}}], "ports": [{"protocol": "TCP", "port": "workload-https"}]}, ingress)
+
+        resource = deepcopy(docs["RuntimeClass", runtime_class["name"]])
+        resource["metadata"]["annotations"] = {"meta.helm.sh/release-name": "another-release",
+                                                 "meta.helm.sh/release-namespace": NAMESPACE}
+        resource["metadata"]["labels"] = {"app.kubernetes.io/managed-by": "Helm"}
+        self.server.documents[f"/apis/node.k8s.io/v1/runtimeclasses/{runtime_class['name']}"] = resource
+        self.render(values, release="iori", expected="invalid ownership metadata")
+
+    def test_preparatory_and_split_releases_cannot_own_the_site_runtime_class(self):
+        values = {
+            "nativeWorkloadRuntimeClass": {"name": "iori-native-workload", "handler": "runc"},
+            "walAdmission": {"enabled": False},
+            "postgresql": {"enabled": False},
+        }
+        for release in ("iori-wal-record", "iori-postgres", "iori-controller", "iori-proxy"):
+            with self.subTest(release=release):
+                self.assertFalse(any(kind == "RuntimeClass" for kind, _ in self.render(values, release=release, server=False)))
 
     def test_native_workload_delivery_rejects_a_replaced_guard_identity(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)

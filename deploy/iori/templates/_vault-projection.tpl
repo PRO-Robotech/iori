@@ -240,6 +240,7 @@ true
 {{- end -}}
 {{- $zot := dict -}}
 {{- with $config.nativeWorkloads -}}
+  {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" $ "config" . "profile" (printf "vaultProjection.%s nativeWorkloads" $mode)) -}}
   {{- if and (include "iori.singleReleaseKindDatabase" $) (not (hasKey . "registry")) -}}
     {{- $zot = include "iori.nativeZotRegistry" $mount | fromJson -}}
     {{- $_ := set . "registry" $zot.config -}}

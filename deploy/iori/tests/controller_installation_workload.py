@@ -99,7 +99,7 @@ CONFIG = {
 
 
 class InstallationWorkloadTests(unittest.TestCase):
-    def render(self, config, error=None, materials=None, native_values=None, workload_journal=False):
+    def render(self, config, error=None, materials=None, native_values=None, workload_journal=False, runtime_class=None):
         material_files = dict(TLS_MATERIAL if materials is None else materials)
         material_files["config.json"] = json.dumps(config)
         values = {
@@ -119,6 +119,8 @@ class InstallationWorkloadTests(unittest.TestCase):
         }
         if native_values is not None:
             values["assignmentController"]["nativeAdmission"] = native_values
+        if runtime_class is not None:
+            values["nativeWorkloadRuntimeClass"] = runtime_class
         result = subprocess.run([
             "helm", "template", "iori", str(CHART), "--namespace", NAMESPACE, "--values", "-",
             "--show-only", "templates/assignment-controller.yaml", "--skip-crds",
@@ -333,6 +335,39 @@ class InstallationWorkloadTests(unittest.TestCase):
         config["accountTemplate"]["owners"][0]["embeddedWorkload"]["database"] = {"dsnFile": "/outside/dsn"}
         self.render(config, workload_journal=True, **options, error="omit embeddedWorkload.database")
         self.render(CONFIG, workload_journal=True, error="requires the native installation workload")
+
+    def test_native_admission_pins_the_site_runtime_class_in_controller_material(self):
+        config = self.native_config()
+        owner = config["accountTemplate"]["owners"][0]["embeddedWorkload"]
+        owner["render"] = {"readOnlyRootFilesystem": True}
+        options = {"materials": NATIVE_MATERIAL, "native_values": NATIVE_VALUES}
+        runtime_class = {"name": "iori-native-workload", "handler": "runc"}
+        previous = self.render(config, **options)
+        rendered = self.render(config, runtime_class=runtime_class, **options)
+        self.assertNotEqual(rendered["Secret"]["metadata"]["name"], previous["Secret"]["metadata"]["name"])
+        material = json.loads(base64.b64decode(rendered["Secret"]["data"]["config.json"]))
+        self.assertEqual(material["accountTemplate"]["owners"][0]["embeddedWorkload"]["render"], {
+            "readOnlyRootFilesystem": True, "runtimeClassName": runtime_class["name"],
+        })
+        self.assertEqual(previous["ClusterRole"]["rules"], rendered["ClusterRole"]["rules"])
+
+        owner["render"]["runtimeClassName"] = "another-class"
+        self.render(config, runtime_class=runtime_class, **options,
+                    error="assignmentController embeddedWorkload render.runtimeClassName must match nativeWorkloadRuntimeClass.name")
+        owner["render"] = {"readOnlyRootFilesystem": False}
+        self.render(config, runtime_class=runtime_class, **options,
+                    error="assignmentController embeddedWorkload requires render.readOnlyRootFilesystem=true")
+
+    def test_site_runtime_class_requires_a_valid_name_and_handler(self):
+        for runtime_class in (
+            {"name": "iori-native-workload"},
+            {"name": "a" * 64, "handler": "runc"},
+            {"name": "iori-native-workload", "handler": "io.containerd.runc.v2"},
+            {"name": "iori-native-workload", "handler": "runc", "scheduling": {}},
+        ):
+            with self.subTest(runtime_class=runtime_class):
+                self.render(CONFIG, runtime_class=runtime_class,
+                            error="nativeWorkloadRuntimeClass requires only a DNS subdomain name and a DNS label handler")
 
     def test_native_workload_can_use_local_plan_login_without_remote_peer(self):
         config = self.native_config()

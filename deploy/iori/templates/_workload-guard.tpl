@@ -46,6 +46,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
     (regexMatch `^[A-Za-z0-9_-]{43}$` (get $native "witnessPublicKey" | toString))) -}}
   {{- fail "nativeObservation requires the workload renderer, token audience and Ed25519 witness public key" -}}
 {{- end -}}
+{{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" $root "config" $native "profile" "proxy.workloadGuard nativeObservation") -}}
 {{- range $name, $origin := include "iori.nativeWorkloadObservationEndpoints" $root | fromJson -}}
   {{- $peer := get $native $name -}}
   {{- $transportOrigin := trimSuffix ":443" $origin -}}

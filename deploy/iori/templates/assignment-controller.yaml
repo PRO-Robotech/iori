@@ -150,6 +150,13 @@
     {{- $_ := set $owner.embeddedWorkload.localPlan "database" (dict
           "dsnFile" (printf "%s/plan.dsn" $journalMount) "caFile" (printf "%s/ca.crt" $journalMount)) -}}
   {{- end -}}
+{{- end -}}
+{{- $bindRuntimeClass := and $nativeCreate .Values.nativeWorkloadRuntimeClass -}}
+{{- if $bindRuntimeClass -}}
+  {{- $embedded := (index $config.accountTemplate.owners 0).embeddedWorkload -}}
+  {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" . "config" $embedded "profile" "assignmentController embeddedWorkload") -}}
+{{- end -}}
+{{- if or $workloadJournal $bindRuntimeClass -}}
   {{- $materialFiles = deepCopy $materialFiles -}}
   {{- $_ := set $materialFiles "config.json" ($config | toJson) -}}
 {{- end -}}

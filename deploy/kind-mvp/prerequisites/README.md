@@ -148,6 +148,14 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 В `IORI_INSTALL_VALUES` передайте материалы двух профилей существующего прокси. `proxy.workloadDelivery` принимает исходные токены Pod, `proxy.workloadGuard` подтверждает текущее состояние и обращается к OpenBao. Подготовьте соответствие профиля плана, ключа webhook и TLS-удостоверений, как описано в инструкции чарта. Для проверки двух окружений привяжите разные конфиги к одному приложению, измените ACL второго окружения, дождитесь сверки и перезапустите реплику первого. Сверьте версию конфига и отказ при попытке получить значение второго окружения из первого. [Профили нативной доставки](../../iori/README.md#нативная-доставка-значений-в-pod)
 
+Для запуска нативных Deployment добавьте класс нагрузки в `IORI_INSTALL_VALUES` одноузлового Kind.
+
+```yaml
+nativeWorkloadRuntimeClass:
+  name: iori-native-workload
+  handler: runc
+```
+
 В `KANAME_VALUES` передайте `authnMaterial.bootstrapSigner` как приватный ключ ECDSA P‑256 в PEM PKCS#8. Kaname подписывает им установочный допуск с алгоритмом ES256. В `authnMaterial.bootstrapPublicKeySHA256` укажите SHA-256 точных байтов публичного PEM. Этот отпечаток связывает допуск с публикацией модели. [Входы чарта Kaname](kaname/README.md)
 
 ```bash
