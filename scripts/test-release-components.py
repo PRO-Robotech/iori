@@ -31,6 +31,7 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
+V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
     "deploy/iori/templates/registry-kubelet-pull.yaml",
@@ -281,7 +282,17 @@ class ReleaseComponentsTest(unittest.TestCase):
             "path": historical, "sha256": hashlib.sha256(old_chart.read_bytes()).hexdigest(),
         }
 
+    def downgrade_to_v50(self):
+        self.assertEqual(self.metadata["version"], 51)
+        for asset in V51_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
+        self.metadata["version"] = 50
+        self.update_bundle()
+
     def downgrade_to_v49(self):
+        if self.metadata["version"] >= 51:
+            self.downgrade_to_v50()
         self.assertEqual(self.metadata["version"], 50)
         for asset in V50_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
@@ -1516,7 +1527,21 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("release requires the workload enrollment history migration", result.stderr)
 
+    def test_v51_requires_the_kyverno_credential_provider_overlay(self):
+        self.assertEqual(self.metadata["version"], 51)
+        self.assert_packaged_helm_assets(V51_HELM_ADDITIONS)
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
+    def test_v50_rejects_stamping_the_v51_helm_inventory_with_the_old_version(self):
+        self.metadata["version"] = 50
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release site asset inventory", result.stderr)
+
     def test_v50_requires_the_current_kind_helm_assets(self):
+        self.downgrade_to_v50()
         self.assertEqual(self.metadata["version"], 50)
         helm_prefixes = tuple(directory + "/" for directory in HELM_SITE_DIRECTORIES)
         packaged = {path for path in self.metadata["siteAssets"] if path.startswith(helm_prefixes)}
@@ -2256,7 +2281,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (51, "50", 50.0, True):
+        for version in (52, "51", 51.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -3798,7 +3823,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.downgrade_to_v45()
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
+    def test_v51_signed_evidence_keeps_the_v50_component_set(self):
+        self.assertEqual(self.metadata["version"], 51)
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
     def test_v50_signed_evidence_keeps_the_v49_component_set(self):
+        self.downgrade_to_v50()
         self.assertEqual(self.metadata["version"], 50)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
