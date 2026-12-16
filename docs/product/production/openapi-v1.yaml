@@ -2,7 +2,7 @@ openapi: 3.1.1
 info:
   title: Iori Public API
   version: 1.0.0
-  description: 27 публичных HTTP/JSON операций Iori по protobuf-привязкам и отдельные HTTP-запросы метрик и журналов ingress. Пять внутренних RPC и общий OperationService
+  description: 30 публичных HTTP/JSON операций Iori по protobuf-привязкам и пять отдельных HTTP-запросов метрик и журналов. Пять внутренних RPC и общий OperationService
     перечислены отдельно. Приложения принадлежат нативным Project Kaname. Каждый вызов Vault для секрета или конфигурации
     использует краткоживущее полномочие проверенного инициатора на точное действие, объект и версию.
 servers:
@@ -295,7 +295,7 @@ paths:
       x-authz-lane: scope_filtered
       x-kaname-resource: iori_application
       x-user-journey: [F05]
-      x-acceptance-case: V06
+      x-acceptance-case: V35
       x-operation-response: kacho.cloud.iori.v1.WorkloadEnrollmentReceipt
       description: Iori проверяет исходную выдачу и действующий ServiceAccount в Kaname от имени создателя приложения и сохраняет выбранный ключ для кластера.
       parameters:
@@ -1469,6 +1469,7 @@ paths:
   /secrets/{item_id}:confirmRegistration:
     post:
       operationId: SecretService_ConfirmRegistration
+      x-acceptance-case: V36
       summary: Подтвердить регистрацию секрета в Kaname
       x-proto-rpc: kacho.cloud.iori.v1.SecretService/ConfirmRegistration
       x-kaname-action: createSecret
@@ -1871,6 +1872,7 @@ paths:
   /configs/{item_id}:confirmRegistration:
     post:
       operationId: ConfigService_ConfirmRegistration
+      x-acceptance-case: V37
       summary: Подтвердить регистрацию конфигурации в Kaname
       x-proto-rpc: kacho.cloud.iori.v1.ConfigService/ConfirmRegistration
       x-kaname-action: createConfig

@@ -24,7 +24,7 @@
 )
 ```
 
-Ожидайте `corelib v1.16.3`, Kaname `v0.0.0-20261215183205-f564026b1a97` для пакета Iori формата `45`, успешную проверку `protocontract` и совпадение каждой пары дескрипторов. Дескриптор Iori объединяет свои `.proto`, используемые контракты Kaname и общие дескрипторы corelib. Отдельный `kaname-registration` закрепляет контракт чтения регистрации для установки. Сверяйте **31 RPC Iori, 27 публичных HTTP-привязок, 4 приватных gRPC и 14 мутаций**. Общий `corelib.operation.OperationService` учитывается отдельно. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
+Ожидайте `corelib v1.16.3`, Kaname `v0.0.0-20261215183205-f564026b1a97` для пакета Iori формата `52`, успешную проверку `protocontract` и совпадение каждой пары дескрипторов. Дескриптор Iori объединяет свои `.proto`, используемые контракты Kaname и общие дескрипторы corelib. Отдельный `kaname-registration` закрепляет контракт чтения регистрации для установки. Сверяйте **35 RPC Iori, 30 публичных HTTP-привязок, 5 приватных gRPC и 17 мутаций**. Пять HTTP-запросов к метрикам и журналам идут сверх этих 30 привязок. Общий `corelib.operation.OperationService` учитывается отдельно. [Владение protobuf](../product/production/README.md#владение-protobuf-и-сборка) · [OpenAPI v1](../product/production/openapi-v1.yaml)
 
 Дескриптор поставки включает `google.rpc.Status` и типы подробностей ошибки, включая `google.rpc.ErrorInfo` и `google.rpc.BadRequest`. Клиенты, которые читают набор дескрипторов во время выполнения, могут декодировать причину отказа и указания по повтору из `grpc-status-details-bin`.
 

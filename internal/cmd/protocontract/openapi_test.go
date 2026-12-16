@@ -1,0 +1,106 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+	"testing"
+
+	apiv1 "github.com/PRO-Robotech/corelib/api/corelib/api/v1"
+	authzv1 "github.com/PRO-Robotech/corelib/api/corelib/authz/v1"
+	"go.yaml.in/yaml/v3"
+	"google.golang.org/protobuf/proto"
+)
+
+type openAPIOperation struct {
+	ID         string `yaml:"operationId"`
+	Method     string `yaml:"x-proto-rpc"`
+	Permission string `yaml:"x-kaname-permission"`
+	Response   string `yaml:"x-operation-response"`
+	Case       string `yaml:"x-acceptance-case"`
+}
+
+func TestIoriOpenAPITracksProtoAndAcceptance(t *testing.T) {
+	const dir = "../../../docs/product/production/"
+	data, err := os.ReadFile(dir + "openapi-v1.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Paths   map[string]map[string]openAPIOperation `yaml:"paths"`
+		Private []openAPIOperation                     `yaml:"x-private-grpc"`
+	}
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	quality, err := os.ReadFile(dir + "quality.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	methods := sourceMethods(t)
+	seen := map[string]string{}
+	public, mutations := 0, 0
+	check := func(binding string, op openAPIOperation) {
+		t.Helper()
+		name := "/" + op.Method
+		md, ok := methods[name]
+		if !ok {
+			t.Errorf("%s: unexpected or duplicate RPC %q", binding, name)
+			return
+		}
+		delete(methods, name)
+		opts := methodOptions(t, md)
+		if got := descriptorEndpoint(opts); got != binding {
+			t.Errorf("%s: binding %q, expected %q", name, binding, got)
+		}
+		if p := proto.GetExtension(opts, authzv1.E_Permission); op.Permission == "" || op.Permission != p {
+			t.Errorf("%s: permission %q, expected %q", name, op.Permission, p)
+		}
+		response := ""
+		if proto.HasExtension(opts, apiv1.E_Operation) {
+			response = "kacho.cloud.iori.v1." + proto.GetExtension(opts, apiv1.E_Operation).(*apiv1.Operation).GetResponse()
+			mutations++
+		}
+		if op.Response != response {
+			t.Errorf("%s: operation response %q, expected %q", name, op.Response, response)
+		}
+		if prior, ok := seen[op.Case]; ok {
+			t.Errorf("acceptance case %q shared by %s and %s", op.Case, prior, name)
+		}
+		seen[op.Case] = name
+		row := fmt.Sprintf("| %s | %s", op.Case, "`"+strings.TrimPrefix(string(md.FullName()), "kacho.cloud.iori.v1.")+"`")
+		if op.Case == "" || strings.Count(string(quality), row) != 1 {
+			t.Errorf("%s: expected one matching acceptance row %q", name, row)
+		}
+	}
+	httpOnly := map[string]string{
+		"ApplicationMetrics_Read": "metrics", "IngressLogs_Read": "ingressLogs", "BuildLogs_Read": "buildLogs",
+		"ApplicationLogs_Read": "applicationLogs", "DatabaseLogs_Read": "databaseLogs",
+	}
+	for path, ops := range doc.Paths {
+		for verb, op := range ops {
+			if op.Method == "" {
+				leaf, known := httpOnly[op.ID]
+				if !known || verb != "get" || path != "/environments/{environment_id}/"+leaf {
+					t.Errorf("unexpected HTTP-only operation %s %s", verb, path)
+				}
+				delete(httpOnly, op.ID)
+				continue
+			}
+			check(strings.ToUpper(verb)+" "+path, op)
+			public++
+		}
+	}
+	for _, op := range doc.Private {
+		check("private-grpc", op)
+	}
+	for name := range methods {
+		t.Errorf("RPC missing from OpenAPI: %s", name)
+	}
+	if public != 30 || len(doc.Private) != 5 || mutations != 17 || len(httpOnly) > 0 {
+		t.Errorf("public=%d private=%d mutations=%d missing observability routes=%v", public, len(doc.Private), mutations, httpOnly)
+	}
+}
