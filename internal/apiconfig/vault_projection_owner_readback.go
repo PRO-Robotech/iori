@@ -110,6 +110,7 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	workloadJWT.AuthMount = vaultprojection.OpenBaoWorkloadMount
 	workloadJWT.MountAccessor = readback.JWTWorkloadMountAccessor
 	workloadJWT.Audiences = []string{vault.Origin + "/workload"}
+	workloadJWT.HumanTokenPolicies = nil
 	clients, err := c.enrolledWorkloadClients(workloadJWT, entities)
 	if err != nil {
 		return err

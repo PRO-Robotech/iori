@@ -6,11 +6,17 @@ package vaultprojection
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"maps"
+	"mime"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
+
+	"github.com/gowebpki/jcs"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
@@ -181,6 +187,98 @@ type vaultIdentityGroupData struct {
 	Policies        json.RawMessage `json:"policies"`
 	MemberEntityIDs json.RawMessage `json:"member_entity_ids"`
 	ParentGroupIDs  json.RawMessage `json:"parent_group_ids"`
+}
+
+// VerifyHumanProjectionIdentity checks the native role and the exact alias
+// in its installed mount. OpenBao's lookup only observes Identity, so a
+// first-use subject can prove absence without logging in or creating an alias.
+func (c *VaultMetadataClient) VerifyHumanProjectionIdentity(ctx context.Context, subjectID string) error {
+	if c == nil || c.openBao == nil || c.openBao.HumanTokenPolicies == nil || ctx == nil || ctx.Err() != nil {
+		return errVaultMetadataConfig
+	}
+	p := c.openBao
+	if OpenBaoHumanPolicyName(p.HumanTokenPolicies.InstallationID, subjectID) == "" || len(c.subjectEntityIDs) != 0 {
+		return errVaultMetadataScope
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	if err := c.VerifyProfile(ctx); err != nil {
+		return err
+	}
+	sub, _ := strings.CutPrefix(subjectID, "user:")
+	selector := struct {
+		Name     string `json:"alias_name"`
+		Accessor string `json:"alias_mount_accessor"`
+	}{Name: sub, Accessor: p.MountAccessor}
+	raw, err := json.Marshal(selector)
+	if err != nil {
+		return errVaultMetadataIO
+	}
+	// This stock endpoint uses POST for its two-parameter lookup.
+	resp, err := c.request(ctx, http.MethodPost, "/v1/identity/lookup/entity", vaultProfileRead, raw)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	data, err := readHumanIdentity(ctx, resp)
+	if err != nil || data == nil {
+		return err
+	}
+	return p.verifyHumanIdentity(data, sub)
+}
+
+func readHumanIdentity(ctx context.Context, resp *http.Response) (map[string]json.RawMessage, error) {
+	if resp.Header.Get("Content-Encoding") != "" || resp.ContentLength > maxVaultMetadataResponse ||
+		(resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent) {
+		return nil, errVaultMetadataIO
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxVaultMetadataResponse+1))
+	if err != nil || len(raw) > maxVaultMetadataResponse || ctx.Err() != nil || !utf8.Valid(raw) {
+		return nil, errVaultMetadataIO
+	}
+	if resp.StatusCode == http.StatusNoContent && len(raw) == 0 {
+		return nil, nil
+	}
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || resp.StatusCode != http.StatusOK {
+		return nil, errVaultMetadataIO
+	}
+	if _, err := jcs.Transform(raw); err != nil {
+		return nil, errVaultMetadataIO
+	}
+	fields, ok := vaultMetadataObject(raw)
+	if !ok || fields["errors"] != nil || vaultMetadataPresent(fields["auth"]) || vaultMetadataPresent(fields["wrap_info"]) ||
+		(vaultMetadataPresent(fields["warnings"]) && !vaultMetadataEmptyArray(fields["warnings"])) {
+		return nil, errVaultMetadataIO
+	}
+	data, ok := vaultMetadataObject(fields["data"])
+	if !ok {
+		return nil, errVaultMetadataIO
+	}
+	return data, nil
+}
+
+func (p OpenBaoJWTProfile) verifyHumanIdentity(data map[string]json.RawMessage, sub string) error {
+	for _, field := range []string{"policies", "group_ids", "direct_group_ids", "inherited_group_ids", "merged_entity_ids"} {
+		if value := data[field]; string(value) != "null" && !vaultMetadataEmptyArray(value) {
+			return errVaultMetadataDrift
+		}
+	}
+	var id, namespace string
+	var disabled *bool
+	var aliases []openBaoAliasData
+	if json.Unmarshal(data["id"], &id) != nil || !vaultMetadataUUID.MatchString(id) ||
+		json.Unmarshal(data["namespace_id"], &namespace) != nil || namespace != p.NamespaceID ||
+		json.Unmarshal(data["disabled"], &disabled) != nil || disabled == nil || *disabled ||
+		json.Unmarshal(data["aliases"], &aliases) != nil || len(aliases) != 1 {
+		return errVaultMetadataDrift
+	}
+	alias := aliases[0]
+	if !vaultMetadataUUID.MatchString(alias.ID) || !p.matchesAlias(alias, id, sub) ||
+		(alias.NamespaceID != "" && alias.NamespaceID != p.NamespaceID) {
+		return errVaultMetadataDrift
+	}
+	return nil
 }
 
 // ReadSubject reads the pinned entity, its single alias and complete group

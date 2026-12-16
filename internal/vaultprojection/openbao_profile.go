@@ -5,11 +5,15 @@ package vaultprojection
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/PRO-Robotech/corelib/ids"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -23,21 +27,42 @@ const (
 )
 
 // OpenBaoJWTProfile pins a one-shot JWT role and the native mount used by
-// guarded inline authentication. Effective policies come from provisioned
-// identities and the verified ACL projection.
+// guarded inline authentication.
 type OpenBaoJWTProfile struct {
-	AuthMount           string   `json:"authMount"`
-	MountAccessor       string   `json:"mountAccessor"`
-	NamespaceID         string   `json:"namespaceId"`
-	Role                string   `json:"role"`
-	Issuer              string   `json:"issuer"`
-	JWKSURL             string   `json:"jwksUrl"`
-	JWKSCAPEM           string   `json:"jwksCaPem"`
-	RevisionDigest      string   `json:"revisionDigest"`
-	Audiences           []string `json:"audiences"`
-	SupportedAlgorithms []string `json:"supportedAlgorithms"`
-	TokenTTLSeconds     int      `json:"tokenTtlSeconds"`
-	Local               bool     `json:"local"`
+	AuthMount           string                     `json:"authMount"`
+	MountAccessor       string                     `json:"mountAccessor"`
+	NamespaceID         string                     `json:"namespaceId"`
+	Role                string                     `json:"role"`
+	Issuer              string                     `json:"issuer"`
+	JWKSURL             string                     `json:"jwksUrl"`
+	JWKSCAPEM           string                     `json:"jwksCaPem"`
+	RevisionDigest      string                     `json:"revisionDigest"`
+	Audiences           []string                   `json:"audiences"`
+	SupportedAlgorithms []string                   `json:"supportedAlgorithms"`
+	TokenTTLSeconds     int                        `json:"tokenTtlSeconds"`
+	Local               bool                       `json:"local"`
+	HumanTokenPolicies  *OpenBaoHumanTokenPolicies `json:"humanTokenPolicies,omitempty"`
+}
+
+// OpenBaoHumanTokenPolicies selects the native subject template for one
+// installation and its own Kaname Vault OAuth client.
+type OpenBaoHumanTokenPolicies struct {
+	InstallationID string `json:"installationId"`
+	ClientID       string `json:"clientId"`
+}
+
+func openBaoHumanPolicyPrefix(installationID string) string {
+	return fmt.Sprintf("iori-human-v1-%x-", sha256.Sum256([]byte(installationID)))
+}
+
+// OpenBaoHumanPolicyName identifies the single native policy slot for a
+// canonical Kaname user in an installation.
+func OpenBaoHumanPolicyName(installationID, subject string) string {
+	sub, human := strings.CutPrefix(subject, "user:")
+	if !jwsv1.ValidID(installationID) || !human || !ids.IsValid(sub, "usr") {
+		return ""
+	}
+	return openBaoHumanPolicyPrefix(installationID) + sub
 }
 
 // AllowsAudience reports whether the exact audience is installed for this role.
@@ -52,6 +77,11 @@ func (p OpenBaoJWTProfile) valid(namespace string) bool {
 		!x509.NewCertPool().AppendCertsFromPEM([]byte(p.JWKSCAPEM)) ||
 		len(p.Audiences) == 0 || len(p.SupportedAlgorithms) == 0 || !validJWTSigningAlgorithms(p.SupportedAlgorithms) ||
 		p.TokenTTLSeconds <= 0 || p.TokenTTLSeconds > maxOpenBaoTokenTTLSeconds {
+		return false
+	}
+	if human := p.HumanTokenPolicies; human != nil &&
+		(!jwsv1.ValidID(human.InstallationID) || !jwsv1.ValidID(human.ClientID) ||
+			p.AuthMount == OpenBaoWorkloadMount || p.Local || len(p.Audiences) != 1) {
 		return false
 	}
 	audiences := sortedCopy(p.Audiences)
@@ -173,7 +203,8 @@ func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context, p *OpenB
 	if !found || role.RoleType != "jwt" || role.UserClaimPointer == nil || *role.UserClaimPointer ||
 		!slices.Equal(sortedCopy(role.BoundAudiences), p.Audiences) || role.BoundSubject != "" ||
 		role.GroupsClaim == nil || *role.GroupsClaim != "" || len(role.ClaimMappings) != 0 || len(role.OAuthMetadata) != 0 ||
-		role.TokenPolicies == nil || role.TemplateTokenPolicies == nil || *role.TemplateTokenPolicies != workload ||
+		role.TokenPolicies == nil || role.TemplateTokenPolicies == nil ||
+		*role.TemplateTokenPolicies != (workload || p.HumanTokenPolicies != nil) ||
 		!role.NoDefaultPolicy || role.TokenType != "service" || role.TokenTTL != p.TokenTTLSeconds ||
 		role.TokenExplicitMaxTTL != p.TokenTTLSeconds || role.TokenMaxTTL == nil ||
 		(*role.TokenMaxTTL != 0 && *role.TokenMaxTTL != p.TokenTTLSeconds) || role.TokenPeriod == nil || *role.TokenPeriod != 0 ||
@@ -181,16 +212,27 @@ func (c *VaultMetadataClient) verifyOpenBaoProfile(ctx context.Context, p *OpenB
 		return errVaultMetadataDrift
 	}
 	if workload {
-		var principal string
 		if role.UserClaim != openBaoWorkloadClaim || role.BoundClaimsType != "string" || len(role.BoundClaims) != 1 ||
-			json.Unmarshal(role.BoundClaims["kaname_principal_type"], &principal) != nil || principal != "service_account" ||
+			!openBaoBoundClaim(role.BoundClaims, "kaname_principal_type", "service_account") ||
 			!slices.Equal(role.TokenPolicies, []string{workloadPolicyPrefix + "{{." + openBaoWorkloadClaim + "}}"}) {
+			return errVaultMetadataDrift
+		}
+	} else if human := p.HumanTokenPolicies; human != nil {
+		if role.UserClaim != "sub" || role.BoundClaimsType != "string" || len(role.BoundClaims) != 2 ||
+			!openBaoBoundClaim(role.BoundClaims, "kaname_principal_type", "user") ||
+			!openBaoBoundClaim(role.BoundClaims, "client_id", human.ClientID) ||
+			!slices.Equal(role.TokenPolicies, []string{openBaoHumanPolicyPrefix(human.InstallationID) + "{{.sub}}"}) {
 			return errVaultMetadataDrift
 		}
 	} else if role.UserClaim != "sub" || len(role.BoundClaims) != 0 || len(role.TokenPolicies) != 0 {
 		return errVaultMetadataDrift
 	}
 	return nil
+}
+
+func openBaoBoundClaim(claims map[string]json.RawMessage, key, expected string) bool {
+	var value string
+	return json.Unmarshal(claims[key], &value) == nil && value == expected
 }
 
 type openBaoAliasData struct {
@@ -204,15 +246,16 @@ type openBaoAliasData struct {
 	Local         *bool  `json:"local"`
 }
 
+func (p *OpenBaoJWTProfile) matchesAlias(alias openBaoAliasData, entityID, externalID string) bool {
+	return alias.Name == externalID && alias.CanonicalID == entityID && alias.MountAccessor == p.MountAccessor &&
+		alias.MountPath == "auth/"+p.AuthMount+"/" && alias.MountType == "jwt" && alias.Local != nil && *alias.Local == p.Local
+}
+
 func (c *VaultMetadataClient) verifyOpenBaoAlias(ctx context.Context, entity vaultEntityData, externalID string) error {
 	p := c.openBao
-	matches := func(alias openBaoAliasData) bool {
-		return alias.Name == externalID && alias.CanonicalID == entity.ID && alias.MountAccessor == p.MountAccessor &&
-			alias.MountPath == "auth/"+p.AuthMount+"/" && alias.MountType == "jwt" && alias.Local != nil && *alias.Local == p.Local
-	}
 	var listed, alias openBaoAliasData
 	if _, ok := vaultMetadataObject(entity.Aliases[0]); !ok || json.Unmarshal(entity.Aliases[0], &listed) != nil ||
-		!vaultMetadataUUID.MatchString(listed.ID) || !matches(listed) ||
+		!vaultMetadataUUID.MatchString(listed.ID) || !p.matchesAlias(listed, entity.ID, externalID) ||
 		(listed.NamespaceID != "" && listed.NamespaceID != p.NamespaceID) {
 		return errVaultMetadataDrift
 	}
@@ -223,7 +266,7 @@ func (c *VaultMetadataClient) verifyOpenBaoAlias(ctx context.Context, entity vau
 	if err != nil {
 		return err
 	}
-	if !found || alias.ID != listed.ID || alias.NamespaceID != p.NamespaceID || !matches(alias) {
+	if !found || alias.ID != listed.ID || alias.NamespaceID != p.NamespaceID || !p.matchesAlias(alias, entity.ID, externalID) {
 		return errVaultMetadataDrift
 	}
 	return nil

@@ -57,6 +57,63 @@ func TestOpenBaoReadsInstalledRoleAndExactAlias(t *testing.T) {
 	}
 }
 
+func TestOpenBaoReadsTheExactHumanPolicyRole(t *testing.T) {
+	const audience = "urn:vault:human"
+	const clientID = "vault-fixture-client"
+	installation := metadataFixtureKey().InstallationID
+	for _, test := range []struct {
+		name, field string
+		value       any
+	}{
+		{name: "exact template"},
+		{"other installation policy", "token_policies", []string{openBaoHumanPolicyPrefix("neighbor") + "{{.sub}}"}},
+		{"mutable claim", "token_policies", []string{openBaoHumanPolicyPrefix(installation) + "{{.email}}"}},
+		{"additional policy", "token_policies", []string{openBaoHumanPolicyPrefix(installation) + "{{.sub}}", "another"}},
+		{"other client", "bound_claims", map[string]string{"client_id": "another", "kaname_principal_type": "user"}},
+		{"other principal", "bound_claims", map[string]string{"client_id": clientID, "kaname_principal_type": "service_account"}},
+		{"wildcard claims", "bound_claims_type", "glob"},
+		{"additional audience", "bound_audiences", []string{audience, "urn:vault:other"}},
+		{"default policy", "token_no_default_policy", false},
+		{"legacy role", "token_policies_template_claims", false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cfg, _ := openBaoMetadataFixture(t, "", "user:alice", func(replies map[string]map[string]any) {
+				role := replies[openBaoFixtureRole]
+				role["bound_audiences"] = []string{audience}
+				role["bound_claims_type"] = "string"
+				role["bound_claims"] = map[string]string{"client_id": clientID, "kaname_principal_type": "user"}
+				role["token_policies_template_claims"] = true
+				role["token_policies"] = []string{openBaoHumanPolicyPrefix(installation) + "{{.sub}}"}
+				if test.field != "" {
+					role[test.field] = test.value
+				}
+			})
+			cfg.OpenBao.Audiences = []string{audience}
+			cfg.OpenBao.HumanTokenPolicies = &OpenBaoHumanTokenPolicies{InstallationID: installation, ClientID: clientID}
+			cfg.SubjectEntityIDs = nil
+			client, err := NewVaultMetadataClient(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(client.Close)
+			if err := client.VerifyProfile(t.Context()); (test.field == "" && err != nil) ||
+				(test.field != "" && !errors.Is(err, errVaultMetadataDrift)) {
+				t.Fatalf("unexpected human role readback result: %v", err)
+			}
+			if _, found, err := client.ReadSubject(t.Context(), "user:usr00000000000000001"); found || err != nil {
+				t.Fatal("role readback established an unverified identity")
+			}
+		})
+	}
+	const id = "usr00000000000000001"
+	if got := OpenBaoHumanPolicyName("fixture", "user:"+id); got != openBaoHumanPolicyPrefix("fixture")+id ||
+		OpenBaoHumanPolicyName("fixture", "service_account:"+id) != "" ||
+		OpenBaoHumanPolicyName("fixture", "user:email@example.test") != "" ||
+		OpenBaoHumanPolicyName("", "user:"+id) != "" {
+		t.Fatal("native human policy accepted a different installation or subject shape")
+	}
+}
+
 func TestOpenBaoReadsTheDedicatedWorkloadRole(t *testing.T) {
 	const (
 		mount    = "/v1/sys/mounts/auth/iori-workload"
