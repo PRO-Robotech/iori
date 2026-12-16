@@ -1,12 +1,12 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `2bdeed2b`
+## Статус ревизии `643f1f7a`
 
-Исходники стенда закреплены на `2bdeed2baf4be8feade32b3a90ab4e9f8858a9a5`. Состав пакета проверен. Ниже опубликованы 43 команды установки для нового чистого Kind. **Приёмка ещё не завершена.** После последней команды установки разрешены только приёмочные проверки.
+Исходники стенда закреплены на `643f1f7ae03d0fa584606d76c68d57799164319c`. Состав пакета проверен. Ниже опубликованы 43 команды установки для нового чистого Kind. **Приёмка ещё не завершена.** После последней команды установки разрешены только приёмочные проверки.
 
 ## Входы установки
 
-* Для этого пакета SHA-256 файла `SHA256SUMS` равен `fe2a50991f1e80bb67baa67a20fa584a9619e6b01ae43fe47b61c7ff712020e0`. Это контрольная сумма для идентификации среза. Подпись production v1 ещё не проверена.
+* Для этого пакета SHA-256 файла `SHA256SUMS` равен `0dc6d2d497d44832eb7845349b56a3d2a5530c3e38f50de2deabd234dc98a84b`. Это контрольная сумма для идентификации среза. Подпись production v1 ещё не проверена.
 
 <!-- package:inputs -->
 * Kind 0.32.0, Helm 4.2.4, один узел `kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5`. Используйте [профиль создания Kind](../../deploy/kind-mvp/prerequisites/kind-openbao.yaml) из **собранного пакета**. Он включает каталог `node` с настройкой kubelet для этого digest служебного образа, каталог `admission` для API-сервера и исполняемые файлы из `bin`. Системные DNS, CNI и StorageClass предоставляет Kind. Service CIDR равен `10.96.0.0/16`, адрес `10.96.0.50` выделен Zot.
@@ -18,13 +18,13 @@
 | Переменная | Репозиторий и digest linux/amd64 |
 |---|---|
 | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:1c21bc5a86ba583201209122401fd948656de6b67259b35a899c29d7d80f1b6a` |
-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:d5c610049b98f194febc3dcf6a3f76e298dceb678e06c9f33fdcb2c517dfe315` |
-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:47e7093b4dbf9beafbfc8e9eea3f94c87ae15428d13de65096b0534080b989f0` |
-| `IORI_API_IMAGE` | `iori/iori-api@sha256:135a182beded710f646f0dccdb94596d5ddbd9e2c4a0bb96bf4e0b7f73b1378e` |
-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:6542e1b8562774e8d426039c22018b4ed2d80d3b0afd499b04c07647c9bc1483` |
-| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:58db74db4f4484917f84b665ce9c50e9c46a82024fe9527c29a9040f8808e9c2` |
-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:10a39777fbc9f95a85bef6d96531fdc574100cd4aa663e9e42ac54ca835dce0b` |
+| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:f34191374fc7d9c068ce7937757a319e0c1b75b28321ecd84690e74d14724b4e` |
+| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:7037cb39a19cd5fbbf59fef42538c2f7ef6113494f878036dbce89c3ebffacf5` |
+| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:094096b0e6f3a0c2797985546b0586bc449a659cdac18746f628d948e2b3d896` |
+| `IORI_API_IMAGE` | `iori/iori-api@sha256:21fa47355fcfbe018289c4796c65b57cbea8073b49dc68233f51f3dacb8f0116` |
+| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:61cb17f1de9037777e795e7a8ca58f3a08eb762abd2324d5a3334728a3672026` |
+| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:820556ebfe1a1cc698c7c7ff9b277e8eefcb9bed9424f9cb5f86afd0e786ce88` |
+| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:bc574e279c3818dd5ee61975c640b559ff8d7257efae6df31e3c46d983b6b876` |
 | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 | `KANAME_IMAGE` | `iori/kaname@sha256:e0bbdcc49c41c9dbcd25b5446fcfddf90bec7c94d915069c709111757eac7df9` |
 
@@ -77,7 +77,7 @@ helm install --create-namespace --wait --timeout 5m kaname-auth-edge helm/kaname
 helm install --create-namespace --wait --timeout 10m iori-launch-publisher helm/launch-publisher -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.image="$IORI_CARRIER_IMAGE" --set-string source.ip="$IORI_BOOTSTRAP_REGISTRY_IP" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m application-publisher helm/application-publisher -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m bao-agent-keys helm/bao-agent-keys -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE"
-helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=2bdeed2baf4be8feade32b3a90ab4e9f8858a9a5 --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
+helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=643f1f7ae03d0fa584606d76c68d57799164319c --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
 
 У Envoy параметр `--no-hooks` отключает штатное создание закрытых ключей в Helm. Имена TLS Secret заполняет cert-manager. Для PostgreSQL и API Iori параметр `--skip-crds` позволяет использовать уже установленные CRD релиза `iori-wal-record`. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. Разрешение перехода к записи зависит от владельца `WALAdmission`.
@@ -95,6 +95,10 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 <!-- package:end -->
 
 ## Свидетельства и недостающие проверки
+
+[Поставка `2bdeed2b`](https://github.com/PRO-Robotech/iori/blob/c530bbf6dda6dacafc5cd16fbd1e7433b820724d/docs/deployment/openbao-kind.md) дважды собралась с одинаковым содержимым всех 501 файлов. В чистом Kind завершились 42 установки. В обоих кластерах PostgreSQL проверены готовность, отсутствие пароля в метаданных владельца и требование клиентского сертификата для прикладных ролей. После замены OpenBao и Kaname прежние том, доли Shamir и квитанции загрузки сохранились. Agent подписи работал в новом Pod, а публичный JWKS по TLS вернул тот же отпечаток.
+
+**Шаг 43 на `2bdeed2b` завершился отказом.** Проверка в Iori приняла постоянный Agent подписи за незавершённый этап публикации. Пользовательские проверки Iori на этом стенде не начинались. Текущая версия различает одноразовый Agent, постоянный Agent для Unix-сокета и мигратор. Остальные стадии публикации должны завершаться. Тест установки Iori читает Deployment из закреплённого чарта Kaname и проверяет отказы при нарушении порядка и параметров запуска.
 
 На чистом Kind из [поставки `ad504e01`](https://github.com/PRO-Robotech/iori/blob/e8e46d393c90b6117ecc7c02c707c6e17c4524b6/docs/deployment/openbao-kind.md) прошли все 43 установки. Две сборки совпали по 498 файлам. Среди манифестов и хуков Helm отсутствовали объявления Secret. Из 106 готовых сертификатов 104 связаны с общим корнем OpenBao через 32 промежуточных CA, два обеспечивают первоначальный запуск. Подтверждены чтение записанных меток VictoriaMetrics и VictoriaLogs, программирование обоих шлюзов, доверие Kyverno, повторное снятие печати OpenBao, неизменный публичный JWKS Kaname и возврат обеих реплик API с активным WALAdmission после последовательной замены Pod.
 
