@@ -16,6 +16,8 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 [CloudNativePG Helm](https://github.com/cloudnative-pg/charts) · [OpenBao Helm](https://openbao.org/docs/platform/k8s/helm/run/) · [Zot Helm](https://github.com/project-zot/helm-charts) · [Envoy Gateway Helm](https://gateway.envoyproxy.io/v1.10/install/install-helm/) · [VictoriaMetrics Operator Helm](https://docs.victoriametrics.com/helm/victoria-metrics-operator/) · [Kyverno Helm](https://github.com/kyverno/kyverno/tree/main/charts/kyverno)
 
+Для закрытого OCI с токенами ServiceAccount добавьте [opt-in профиль Zot](zot-workload-identity.md) к штатному релизу `zot`.
+
 ## Чистый Kind
 
 Последовательность ниже задаёт холодный профиль одного релиза Iori. Подготовьте доверенные значения площадки и точные ссылки на образы из одного проверенного пакета. Полный прогон команд на чистом Kind и путь от регистрации до Ready входят в приёмку.

@@ -1,0 +1,141 @@
+# Opt-in overlay for the stock Zot chart, applied after zot.yaml.
+# Helm replaces volume lists and the JSON config string, so include the base TLS and htpasswd mounts.
+extraVolumes:
+  - name: zot-tls
+    secret:
+      secretName: zot-tls
+      defaultMode: 0440
+  - name: zot-htpasswd
+    secret:
+      secretName: zot-htpasswd
+      defaultMode: 0440
+  - name: kubernetes-issuer-ca
+    configMap:
+      name: kube-root-ca.crt
+      items:
+        - key: ca.crt
+          path: ca.crt
+extraVolumeMounts:
+  - name: zot-tls
+    mountPath: /etc/iory-tls
+    readOnly: true
+  - name: zot-htpasswd
+    mountPath: /etc/iory-auth
+    readOnly: true
+  - name: kubernetes-issuer-ca
+    mountPath: /etc/iory-kube-ca
+    readOnly: true
+configFiles:
+  config.json: |
+    {
+      "distSpecVersion": "1.1.1",
+      "storage": {
+        "rootDirectory": "/var/lib/registry",
+        "gc": false,
+        "dedupe": false
+      },
+      "http": {
+        "address": "0.0.0.0",
+        "port": "5000",
+        "tls": {
+          "cert": "/etc/iory-tls/tls.crt",
+          "key": "/etc/iory-tls/tls.key"
+        },
+        "auth": {
+          "htpasswd": { "path": "/etc/iory-auth/htpasswd" },
+          "failDelay": 1,
+          "bearer": {
+            "realm": "https://zot.prt-zot.svc.cluster.local:5000/zot/auth/token",
+            "service": "zot.prt-zot.svc.cluster.local",
+            "oidc": [
+              {
+                "issuer": "https://kubernetes.default.svc.cluster.local",
+                "audiences": ["https://zot.prt-zot.svc.cluster.local:5000/runtime"],
+                "certificateAuthorityFile": "/etc/iory-kube-ca/ca.crt",
+                "claimMapping": {
+                  "variables": [
+                    { "name": "kube", "expression": "claims['kubernetes.io']" },
+                    { "name": "ns", "expression": "vars.kube.namespace" },
+                    { "name": "sa", "expression": "vars.kube.serviceaccount.name" }
+                  ],
+                  "validations": [
+                    { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/runtime']", "message": "require exact audience" },
+                    { "expression": "vars.ns.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && vars.sa.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$')", "message": "require canonical workload name" },
+                    { "expression": "claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", "message": "require exact Kubernetes subject" },
+                    { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
+                  ],
+                  "username": "vars.ns + '--' + vars.sa",
+                  "groups": "['iori-runtime']"
+                }
+              },
+              {
+                "issuer": "https://kubernetes.default.svc.cluster.local",
+                "audiences": ["https://zot.prt-zot.svc.cluster.local:5000/publisher"],
+                "certificateAuthorityFile": "/etc/iory-kube-ca/ca.crt",
+                "claimMapping": {
+                  "variables": [
+                    { "name": "kube", "expression": "claims['kubernetes.io']" },
+                    { "name": "ns", "expression": "vars.kube.namespace" },
+                    { "name": "sa", "expression": "vars.kube.serviceaccount.name" }
+                  ],
+                  "validations": [
+                    { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/publisher']", "message": "require exact audience" },
+                    { "expression": "vars.ns == 'prt-oci-publish' && vars.sa.matches('^acc[0-9a-hjkmnp-tv-z]{17}--iap-[0-9a-hjkmnp-tv-z]{17}$')", "message": "require canonical publisher name" },
+                    { "expression": "claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", "message": "require exact Kubernetes subject" },
+                    { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
+                  ],
+                  "username": "vars.sa",
+                  "groups": "['iori-publisher']"
+                }
+              },
+              {
+                "issuer": "https://kubernetes.default.svc.cluster.local",
+                "audiences": ["https://zot.prt-zot.svc.cluster.local:5000/verifier"],
+                "certificateAuthorityFile": "/etc/iory-kube-ca/ca.crt",
+                "claimMapping": {
+                  "variables": [
+                    { "name": "kube", "expression": "claims['kubernetes.io']" },
+                    { "name": "ns", "expression": "vars.kube.namespace" },
+                    { "name": "sa", "expression": "vars.kube.serviceaccount.name" }
+                  ],
+                  "validations": [
+                    { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/verifier']", "message": "require exact audience" },
+                    { "expression": "vars.ns == 'prt-kyverno' && vars.sa == 'kyverno-admission-controller'", "message": "require Kyverno admission identity" },
+                    { "expression": "claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", "message": "require exact Kubernetes subject" },
+                    { "expression": "claims.exp > claims.iat && claims.exp - claims.iat <= 900", "message": "require a short verifier token lifetime" },
+                    { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
+                  ],
+                  "username": "'iori-kyverno-verifier'",
+                  "groups": "['iori-verifier']"
+                }
+              }
+            ]
+          }
+        },
+        "accessControl": {
+          "disableAnonymousCatalog": true,
+          "repositories": {
+            "**": { "defaultPolicy": [] },
+            "iori/apps/${username}": {
+              "policies": [
+                { "groups": ["iori-runtime"], "actions": ["read"] },
+                { "groups": ["iori-publisher"], "actions": ["read", "create", "update"] }
+              ]
+            },
+            "iori/apps/**": {
+              "policies": [
+                { "users": ["iori-reader"], "actions": ["read"] },
+                { "groups": ["iori-verifier"], "actions": ["read"] }
+              ]
+            },
+            "iori/system/iori-launch-init": {
+              "policies": [
+                { "users": ["iori-reader"], "actions": ["read"] },
+                { "groups": ["iori-runtime", "iori-verifier"], "actions": ["read"] }
+              ]
+            }
+          }
+        }
+      },
+      "log": { "level": "info" }
+    }
