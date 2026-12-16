@@ -294,6 +294,9 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
     if jwt_expected is None:
         jwt_expected = verify_jwt_profile.load_expected(TRUST)
     verify_jwt_profile.verify_human_bootstrap(jwt_expected, expected)
+    human_lookup = jwt_expected.get("humanTokenPolicies") is not None
+    require(expected.get("humanIdentityLookup", False) is human_lookup,
+            "OpenBao Human Identity lookup and JWT profile must be enabled together")
     keys = {spki, check_leaf(expected["verifier"]["certificate"].strip(), expected["verifier"]["commonName"])}
     require(len(keys) == 2, "OpenBao serving and verifier certificate keys must be distinct")
     require(set(expected["workloads"]) == {"proof", "reconcile"}, "missing projection certificate workloads")
@@ -341,7 +344,7 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
             for purpose, profile in pair.items():
                 if purpose == "metadata":
                     profile = {**profile, "paths": {**profile["paths"], **subject_paths}}
-                elif jwt_expected.get("humanTokenPolicies") is not None:
+                elif human_lookup:
                     profile = {**profile, "paths": {
                         **profile["paths"], HUMAN_IDENTITY_LOOKUP: human_identity_lookup_rule(jwt_accessor),
                     }}

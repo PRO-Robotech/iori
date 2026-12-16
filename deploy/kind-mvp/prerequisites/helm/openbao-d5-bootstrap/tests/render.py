@@ -234,6 +234,9 @@ class ChartTest(unittest.TestCase):
             for changed, message in (
                 ({"closedBootstrap": False}, "empty projection subjects require"),
                 ({"closedBootstrap": "true"}, "requires an explicit boolean mode"),
+                ({"closedBootstrap": False, "humanIdentityLookup": True}, "humanIdentityLookup requires closedBootstrap"),
+                ({"humanIdentityLookup": "true"}, "humanIdentityLookup must be a boolean"),
+                ({"enabled": False, "humanIdentityLookup": True}, "humanIdentityLookup requires enabled"),
                 ({"subjects": [{"subjectId": SUBJECT, "jwtSub": JWT_SUB}]}, "requires empty subjects and groupIds"),
                 ({"groupIds": [ENTITY]}, "requires empty subjects and groupIds"),
                 ({"installationId": ""}, "requires the Iori installationId and profileDigest"),
@@ -270,11 +273,16 @@ class ChartTest(unittest.TestCase):
                  "config": {"case_sensitive_alias": True, "token_type": "service"}}
         roles = [{"entityId": str(index)} for index in range(4)]
         for human in ({}, {"humanTokenPolicies": {"installationId": INSTALLATION, "clientId": "vault-client"}}):
-            with self.subTest(human=bool(human)), mock.patch.object(verify, "verifier_login", return_value="fixture"), \
-                    mock.patch.object(verify.verify_jwt_profile, "verify_local", return_value=("auth_jwt_fixture", "auth_jwt_workload")), \
-                    mock.patch.object(verify, "check_role", side_effect=roles) as checked, \
-                    mock.patch.object(verify, "request", side_effect=[{"data": mount}, None]) as request:
-                profile = verify.verify_openbao(expected, None, b"fixture", "a" * 64, jwt_expected=human)
+            with self.subTest(human=bool(human)):
+                with mock.patch.object(verify, "verifier_login", return_value="fixture"), \
+                        mock.patch.object(verify.verify_jwt_profile, "verify_local", return_value=("auth_jwt_fixture", "auth_jwt_workload")), \
+                        mock.patch.object(verify, "check_role", side_effect=roles) as checked, \
+                        mock.patch.object(verify, "request", side_effect=[{"data": mount}, None]) as request:
+                    with self.assertRaisesRegex(verify.Failure, "lookup and JWT profile must be enabled together"):
+                        verify.verify_openbao(expected | {"humanIdentityLookup": not bool(human)}, None,
+                                              b"fixture", "a" * 64, jwt_expected=human)
+                    projection = expected | {"humanIdentityLookup": True} if human else expected
+                    profile = verify.verify_openbao(projection, None, b"fixture", "a" * 64, jwt_expected=human)
                 self.assertEqual(checked.call_count, 4)
                 self.assertEqual([call.args[3:5] for call in request.call_args_list], [
                     ("GET", "/v1/sys/mounts/auth/iori-projection-cert"), ("POST", "/v1/auth/token/revoke-self"),
@@ -294,6 +302,36 @@ class ChartTest(unittest.TestCase):
                          {"installationId": INSTALLATION, "profileDigest": PROFILE,
                           "jwtMountAccessor": "auth_jwt_fixture", "jwtWorkloadMountAccessor": "auth_jwt_workload",
                           "subjects": {}})
+
+    def test_human_identity_lookup_uses_the_native_user_mount_response(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            inputs = projection_values(temp)
+            inputs.update(closedBootstrap=True, humanIdentityLookup=True, installationId=INSTALLATION,
+                          profileDigest=PROFILE, subjects=[], groupIds=[])
+            values = temp / "values.yaml"
+            values.write_text(yaml.safe_dump({"projectionCertificateAuth": inputs}))
+            resources = self.objects(render_chart("openbao-d5-bootstrap", "-f", str(values)))
+        data = resources["ConfigMap", "openbao-iori-d5-bootstrap"]["data"]
+        expected = json.loads(data["projection-cert-auth.json"])
+        self.assertIs(expected["humanIdentityLookup"], True)
+        initializer = data["iori-d5.hcl"]
+        request = initializer.split('request "projection_subject_jwt_mount" {', 1)[1].split('}', 1)[0]
+        self.assertIn('operation = "read"', request)
+        self.assertIn('path = "sys/mounts/auth/iori-kind"', request)
+        self.assertNotIn("iori_subject_id", initializer)
+        for roles in expected["workloads"].values():
+            metadata, reader = roles["metadata"], roles["profileRead"]
+            self.assertEqual(rendered_policy(initializer, metadata["role"]), metadata["paths"])
+            self.assertEqual(reader["paths"], PROFILE_PATHS)
+            self.assertEqual(rendered_policy(initializer, reader["role"]), PROFILE_PATHS | {"identity/lookup/entity": {
+                "capabilities": ["update"], "required_parameters": ["alias_mount_accessor", "alias_name"],
+                "allowed_parameters": {"alias_name": ["usr*"], "alias_mount_accessor": [
+                    "{{ .responses.iori_projection_certificates.projection_subject_jwt_mount.data.accessor }}",
+                ]},
+            }})
+        verifier_paths = rendered_policy(initializer, expected["verifier"]["role"])
+        self.assertNotIn("identity/lookup/entity", verifier_paths)
 
     def test_readback_requires_the_exact_subject_alias_and_empty_managed_policy(self):
         accessor = "auth_jwt_fixture"

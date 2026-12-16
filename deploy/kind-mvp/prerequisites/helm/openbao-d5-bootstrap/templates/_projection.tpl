@@ -4,6 +4,9 @@
                 (kindIs "map" .certificates) (eq (len .certificates) 4)) -}}
   {{- fail "projectionCertificateAuth requires an explicit boolean mode, four public certificates and exact subjects and groupIds arrays" -}}
 {{- end -}}
+{{- if and .humanIdentityLookup (not .closedBootstrap) -}}
+  {{- fail "projectionCertificateAuth.humanIdentityLookup requires closedBootstrap" -}}
+{{- end -}}
 {{- if .closedBootstrap -}}
   {{- if or .subjects .groupIds -}}
     {{- fail "projectionCertificateAuth.closedBootstrap requires empty subjects and groupIds" -}}
@@ -113,7 +116,8 @@
 {{- $verifier := dict "role" $verifierName "policy" $verifierName "commonName" $verifierName
       "certificate" $verifierCert.Cert "key" $verifierCert.Key "paths" $verifierPaths "expiration" $expiration -}}
 {{- dict "authMount" $mount "workloads" $workloads "verifier" $verifier "subjects" $native
-      "installationId" .installationId "profileDigest" .profileDigest "closedBootstrap" .closedBootstrap | mustToJson -}}
+      "installationId" .installationId "profileDigest" .profileDigest "closedBootstrap" .closedBootstrap
+      "humanIdentityLookup" .humanIdentityLookup | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.openbaoProjectionPublicProfiles" -}}
@@ -124,20 +128,23 @@
 {{- if .closedBootstrap -}}
   {{- $_ := set $expected "closedBootstrap" true -}}
 {{- end -}}
+{{- if .humanIdentityLookup -}}
+  {{- $_ := set $expected "humanIdentityLookup" true -}}
+{{- end -}}
 {{- $expected | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.openbaoProjectionInitialize" -}}
 {{- $mount := .authMount -}}
 initialize "iori_projection_certificates" {
-  {{- if .subjects }}
+  {{- if or .subjects .humanIdentityLookup }}
   request "projection_subject_jwt_mount" {
     operation = "read"
     path = "sys/mounts/auth/iori-kind"
   }
+  {{- end }}
   {{- range $subjectID, $entry := .subjects }}
   {{- include "iori.openbaoProjectionSubjectInitialize" (dict "subjectId" $subjectID "entry" $entry) | nindent 2 }}
-  {{- end }}
   {{- end }}
   request "projection_cert_mount" {
     operation = "update"
@@ -161,7 +168,8 @@ initialize "iori_projection_certificates" {
   {{- range $workload, $pair := .workloads }}
   {{- range $purpose, $profile := $pair }}
   {{- $subjects := ternary $.subjects dict (eq $purpose "metadata") }}
-  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" $profile "subjects" $subjects) | nindent 2 }}
+  {{- $humanLookup := and $.humanIdentityLookup (eq $purpose "profileRead") }}
+  {{- include "iori.openbaoProjectionRole" (dict "mount" $mount "profile" $profile "subjects" $subjects "humanIdentityLookup" $humanLookup) | nindent 2 }}
   request {{ printf "%s_entity" $profile.role | quote }} {
     operation = "update"
     path = {{ printf "identity/entity/name/%s" $profile.role | quote }}
@@ -207,8 +215,14 @@ request {{ printf "%s_policy" $profile.role | quote }} {
   operation = "update"
   path = {{ printf "sys/policies/acl/%s" $profile.policy | quote }}
   data = {
-    {{- if .subjects }}
+    {{- if or .subjects .humanIdentityLookup }}
     {{- $paths := deepCopy $profile.paths }}
+    {{- if .humanIdentityLookup }}
+      {{- $accessor := `{{ .responses.iori_projection_certificates.projection_subject_jwt_mount.data.accessor }}` }}
+      {{- $_ := set $paths "identity/lookup/entity" (dict "capabilities" (list "update")
+        "required_parameters" (list "alias_mount_accessor" "alias_name")
+        "allowed_parameters" (dict "alias_mount_accessor" (list $accessor) "alias_name" (list "usr*"))) }}
+    {{- end }}
     {{- $read := dict "capabilities" (list "read") }}
     {{- if $profile.expiration }}
       {{- $_ := set $read "expiration" $profile.expiration }}
