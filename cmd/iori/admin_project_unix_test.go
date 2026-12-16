@@ -42,21 +42,32 @@ const (
 )
 
 func TestAdminProjectRequiresExactConfirmationAndAllowedArguments(t *testing.T) {
+	const reservation = "ior00000000000000001"
+	grant := []string{"grant", "--project", adminProjectFixtureID, "--confirm", adminProjectFixtureID}
 	for _, args := range [][]string{
 		{"list", "--account", adminProjectAccount},
 		{"grant", "--project", adminProjectFixtureID},
 		{"grant", "--project", adminProjectFixtureID, "--confirm", "prj00000000000000002"},
-		{"grant", "--project", adminProjectFixtureID, "--confirm", adminProjectFixtureID, "--role", "other"},
-		{"grant", "--project", adminProjectFixtureID, "--confirm", adminProjectFixtureID, "--reservation="},
-		{"grant", "--project", adminProjectFixtureID, "--confirm", adminProjectFixtureID, "--reservation", adminProjectOperation},
+		append(grant, "--role", "other"),
+		append(grant, "--reservation="),
+		append(grant, "--reservation", adminProjectOperation),
+		append(grant, "--app", reservationApp),
+		append(grant, "--reservation", reservation, "--app="),
+		append(grant, "--reservation", reservation, "--app", reservationEnv),
 	} {
 		if _, err := parseAdminProject(args); err == nil {
 			t.Fatalf("accepted invalid project arguments %q", args)
 		}
 	}
-	valid := []string{"grant", "--project", adminProjectFixtureID, "--confirm", adminProjectFixtureID, "--reservation", "ior00000000000000001"}
-	if parsed, err := parseAdminProject(valid); err != nil || parsed.project != adminProjectFixtureID || parsed.reservation == "" {
-		t.Fatal("did not accept the selected Project and corresponding reservation coordinate")
+	appGrant := append(grant, "--reservation", reservation)
+	if parsed, err := parseAdminProject(appGrant); err != nil || parsed.project != adminProjectFixtureID ||
+		parsed.reservation != reservation || parsed.application != "" {
+		t.Fatal("did not accept the exact Application reservation")
+	}
+	envGrant := append(appGrant, "--app", reservationApp)
+	if parsed, err := parseAdminProject(envGrant); err != nil || parsed.project != adminProjectFixtureID ||
+		parsed.reservation != reservation || parsed.application != reservationApp {
+		t.Fatal("did not accept the exact Environment reservation and its parent Application")
 	}
 }
 
@@ -184,20 +195,42 @@ func TestAdminProjectListsVisibleProjectsAndReusesVerifiedGrantReceipt(t *testin
 
 func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *testing.T) {
 	const reservation = "ior00000000000000001"
+	const secondEnv = "ien-0123456789abcdefh"
 	project := ioriclient.KanameProject{ID: adminProjectFixtureID, AccountID: adminProjectAccount}
+	app := &iamv1.ResourceRef{Type: "iori.application", Id: reservationApp}
+	first := &iamv1.ResourceRef{Type: "iori.environment", Id: reservationEnv}
+	second := &iamv1.ResourceRef{Type: "iori.environment", Id: secondEnv}
+	user := &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: adminProjectUserID}
+	controller := &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_SERVICE_ACCOUNT, Id: adminProjectControl}
+	appGrants := []ioriclient.KanameProjectGrant{
+		{ProjectID: project.ID, RoleID: "role02c272c55c094e54", Subject: user, Targets: []*iamv1.ResourceRef{app, first}},
+		{ProjectID: project.ID, RoleID: "rol862867c9af78ae1ff", Subject: controller, Targets: []*iamv1.ResourceRef{first}},
+		{ProjectID: project.ID, RoleID: "rol125f4a663a1b4206d", Subject: user, Targets: []*iamv1.ResourceRef{app}},
+	}
+	envGrants := []ioriclient.KanameProjectGrant{
+		{ProjectID: project.ID, RoleID: "role02c272c55c094e54", Subject: user, Targets: []*iamv1.ResourceRef{second}},
+		{ProjectID: project.ID, RoleID: "rol862867c9af78ae1ff", Subject: controller, Targets: []*iamv1.ResourceRef{second}},
+	}
 	for _, tc := range []struct {
-		name, kind, operationID, projectID, accountID, principal string
+		name, kind, parentApp, operationID, projectID, accountID, principal string
+		want                                                                []ioriclient.KanameProjectGrant
 	}{
-		{"exact", "app", reservation, project.ID, project.AccountID, adminProjectUserID},
-		{"foreign-user", "app", reservation, project.ID, project.AccountID, "usr00000000000000002"},
-		{"foreign-project", "app", reservation, "prj00000000000000002", project.AccountID, adminProjectUserID},
-		{"foreign-account", "app", reservation, project.ID, "acc00000000000000002", adminProjectUserID},
-		{"different-operation", "app", "ior00000000000000002", project.ID, project.AccountID, adminProjectUserID},
-		{"environment-only", "env", reservation, project.ID, project.AccountID, adminProjectUserID},
+		{"exact-app", "app", "", reservation, project.ID, project.AccountID, adminProjectUserID, appGrants},
+		{"exact-second-env", "env", reservationApp, reservation, project.ID, project.AccountID, adminProjectUserID, envGrants},
+		{"foreign-user", "env", reservationApp, reservation, project.ID, project.AccountID, "usr00000000000000002", nil},
+		{"foreign-project", "env", reservationApp, reservation, "prj00000000000000002", project.AccountID, adminProjectUserID, nil},
+		{"foreign-account", "env", reservationApp, reservation, project.ID, "acc00000000000000002", adminProjectUserID, nil},
+		{"different-operation", "env", reservationApp, "ior00000000000000002", project.ID, project.AccountID, adminProjectUserID, nil},
+		{"different-parent-app", "env", "iap-0123456789abcdefh", reservation, project.ID, project.AccountID, adminProjectUserID, nil},
+		{"missing-parent-app", "env", "", reservation, project.ID, project.AccountID, adminProjectUserID, nil},
+		{"parent-app-on-app-receipt", "app", reservationApp, reservation, project.ID, project.AccountID, adminProjectUserID, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			receipt := reservationOperation(tc.kind, tc.operationID, tc.projectID, reservationApp, tc.principal)
 			receipt = strings.ReplaceAll(receipt, `"accountId":"account"`, `"accountId":"`+tc.accountID+`"`)
+			if tc.kind == "env" {
+				receipt = strings.Replace(receipt, reservationEnv, secondEnv, 1)
+			}
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodGet || r.URL.Path != "/operations/"+reservation ||
 					r.Header.Get("Authorization") != "Bearer "+adminProjectToken {
@@ -215,24 +248,17 @@ func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *t
 				return ioriclient.Credential{SubjectID: adminProjectSubject, ClientID: "fixture-client", Bearer: adminProjectToken}, nil
 			}
 			grants, err := adminProjectReservationGrants(t.Context(), profile{APIURL: server.URL, CAFile: ca},
-				credential, adminProjectUserID, project, reservation, adminProjectControl)
-			if tc.name != "exact" {
+				credential, adminProjectUserID, project, reservation, tc.parentApp, adminProjectControl)
+			if tc.want == nil {
 				if err == nil || len(grants) != 0 {
-					t.Fatal("returned grants for a receipt outside the exact application reservation")
+					t.Fatal("returned grants for a receipt outside the exact reservation")
 				}
 				return
 			}
-			if err != nil || len(grants) != 3 {
-				t.Fatalf("wanted three exact grants, received %d: %v", len(grants), err)
+			if err != nil || len(grants) != len(tc.want) {
+				t.Fatalf("wanted %d exact grants, received %d: %v", len(tc.want), len(grants), err)
 			}
-			app := &iamv1.ResourceRef{Type: "iori.application", Id: reservationApp}
-			env := &iamv1.ResourceRef{Type: "iori.environment", Id: reservationEnv}
-			user := &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: adminProjectUserID}
-			for i, want := range []ioriclient.KanameProjectGrant{
-				{ProjectID: project.ID, RoleID: "role02c272c55c094e54", Subject: user, Targets: []*iamv1.ResourceRef{app, env}},
-				{ProjectID: project.ID, RoleID: "rol862867c9af78ae1ff", Subject: adminProjectServiceAccount(adminProjectControl), Targets: []*iamv1.ResourceRef{env}},
-				{ProjectID: project.ID, RoleID: "rol125f4a663a1b4206d", Subject: user, Targets: []*iamv1.ResourceRef{app}},
-			} {
+			for i, want := range tc.want {
 				have := grants[i]
 				if have.ProjectID != want.ProjectID || have.RoleID != want.RoleID || !proto.Equal(have.Subject, want.Subject) ||
 					len(have.Targets) != len(want.Targets) {

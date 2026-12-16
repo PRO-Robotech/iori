@@ -133,20 +133,30 @@ func TestCatalogPublishesAndCompletesTheFirstRevision(t *testing.T) {
 	catalogTestCheckFile(t, config.workDir, catalogPublicationFile, catalogTestBootstrap)
 
 	const federation = "{\"module\":\"iori-controller-installation\"}\n"
-	config.federationSHA = catalogTestPin(federation)
-	catalogTestWrite(t, config.ownerDir, catalogFederationFile, federation)
-	complete := catalogTestRunner(t, false,
-		catalogTestEnroll("enroll-service-account-writers", "--bootstrap-pem-sha256", config.bootstrapSHA),
-		catalogTestEnroll("enroll-module-seed"),
-		catalogTestCommand{args: []string{"stage-module-seed", "--full", "--publication", "--expected-revision", "1",
-			"--expected-digest", catalogTestDigest, "--initial-federation-file", filepath.Join(config.ownerDir, catalogFederationFile),
-			"--manifest-dir", config.delivery}},
-		catalogTestCommand{args: []string{"verify-full", "--publication"}, stdout: verified},
-	)
-	if err := runCatalog(t.Context(), []string{"complete"}, config, complete); err != nil {
-		t.Fatal(err)
+	for _, mode := range []string{"disabled", "pinned"} {
+		t.Run(mode, func(t *testing.T) {
+			config := catalogTestConfig(t, "unpublished")
+			catalogTestWrite(t, config.workDir, catalogPublicationFile, catalogTestBootstrap)
+			stageArgs := []string{"stage-module-seed", "--full", "--publication", "--expected-revision", "1",
+				"--expected-digest", catalogTestDigest}
+			if mode == "pinned" {
+				config.federationSHA = catalogTestPin(federation)
+				catalogTestWrite(t, config.ownerDir, catalogFederationFile, federation)
+				stageArgs = append(stageArgs, "--initial-federation-file", filepath.Join(config.ownerDir, catalogFederationFile))
+			}
+			stageArgs = append(stageArgs, "--manifest-dir", config.delivery)
+			complete := catalogTestRunner(t, false,
+				catalogTestEnroll("enroll-service-account-writers", "--bootstrap-pem-sha256", config.bootstrapSHA),
+				catalogTestEnroll("enroll-module-seed"),
+				catalogTestCommand{args: stageArgs},
+				catalogTestCommand{args: []string{"verify-full", "--publication"}, stdout: verified},
+			)
+			if err := runCatalog(t.Context(), []string{"complete"}, config, complete); err != nil {
+				t.Fatal(err)
+			}
+			catalogTestCheckFile(t, config.workDir, catalogVerifiedFile, verified)
+		})
 	}
-	catalogTestCheckFile(t, config.workDir, catalogVerifiedFile, verified)
 }
 
 func TestCatalogRetriesUseTheCommittedPublication(t *testing.T) {
@@ -170,6 +180,9 @@ func TestCatalogRetriesUseTheCommittedPublication(t *testing.T) {
 	t.Run("sealed", func(t *testing.T) {
 		config := catalogTestConfig(t, "sealed")
 		config.executorDSN = ""
+		const federation = "{\"module\":\"iori-controller-installation\"}\n"
+		config.federationSHA = catalogTestPin(federation)
+		catalogTestWrite(t, config.ownerDir, catalogFederationFile, federation)
 		if err := runCatalog(t.Context(), []string{"publish"}, config, catalogTestRunner(t, true)); err != nil {
 			t.Fatal(err)
 		}
@@ -194,17 +207,22 @@ func TestCatalogChecksFederationBeforeRunningMigrator(t *testing.T) {
 		{"malformed", duplicate, catalogTestPin(duplicate)},
 		{"oversized", oversized, catalogTestPin(oversized)},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			config := catalogTestConfig(t, "sealed")
-			config.federationSHA = c.pin
-			if c.body != "" {
-				catalogTestWrite(t, config.ownerDir, catalogFederationFile, c.body)
-			}
-			if err := runCatalog(t.Context(), []string{"complete"}, config, catalogTestRunner(t, true)); err == nil {
-				t.Fatal("accepted unapproved federation")
-			}
-			catalogTestAbsent(t, config.workDir, catalogVerifiedFile)
-		})
+		for _, mode := range []string{"published", "sealed"} {
+			t.Run(mode+"/"+c.name, func(t *testing.T) {
+				config := catalogTestConfig(t, mode)
+				config.federationSHA = c.pin
+				if mode == "published" {
+					catalogTestWrite(t, config.workDir, catalogPublicationFile, catalogTestBootstrap)
+				}
+				if c.body != "" {
+					catalogTestWrite(t, config.ownerDir, catalogFederationFile, c.body)
+				}
+				if err := runCatalog(t.Context(), []string{"complete"}, config, catalogTestRunner(t, mode == "sealed")); err == nil || !strings.Contains(err.Error(), "initial federation") {
+					t.Fatalf("expected federation check to prevent owner commands, got %v", err)
+				}
+				catalogTestAbsent(t, config.workDir, catalogVerifiedFile)
+			})
+		}
 	}
 }
 

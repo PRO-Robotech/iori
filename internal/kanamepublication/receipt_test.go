@@ -148,22 +148,22 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
-			if puts == 1 {
-				metadata["resourceVersion"] = "211"
-				w.WriteHeader(http.StatusConflict)
-				return
-			}
+			sealing := puts > 2
 			want := receiptFixtureBinding.data()
-			if puts == 3 {
+			if sealing {
 				want = receiptFixtureOrigin.data(receiptFixtureBinding)
 			}
-			if !maps.Equal(proposed.Data, want) || proposed.Immutable != (puts == 3) {
+			if !maps.Equal(proposed.Data, want) || proposed.Immutable != sealing {
 				t.Error("invalid receipt update")
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+			metadata["resourceVersion"] = fmt.Sprint(210 + puts)
+			if puts == 1 || puts == 3 {
+				w.WriteHeader(http.StatusConflict)
+				return
+			}
 			data, sealed = proposed.Data, proposed.Immutable
-			metadata["resourceVersion"] = "212"
 			// Simulate a write that succeeded but whose reply could not confirm it.
 			w.WriteHeader(http.StatusServiceUnavailable)
 		default:
@@ -179,6 +179,26 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 	if err != nil || string(mode) != "unpublished\n" || receiptReadJSON(work, "intent.json", &intent) != nil ||
 		intent.Mode != "unpublished" || intent.UID != receiptFixtureUID || intent.receiptBinding != receiptFixtureBinding {
 		t.Fatal("claim did not publish the confirmed local intent")
+	}
+	for _, resumed := range []struct {
+		phase  string
+		head   int64
+		origin *receiptOrigin
+		mode   string
+	}{
+		{"prepared", 0, nil, "unpublished"},
+		{"active", 1, &receiptFixtureOrigin, "published"},
+	} {
+		receiptFixtureWitness(t, work, "inspect.json", resumed.phase, resumed.head, resumed.origin)
+		if err := kube.run(ctx, work, "claim", receiptFixtureBinding.Fingerprint); err != nil {
+			t.Fatal(err)
+		}
+		if err := receiptReadJSON(work, "intent.json", &intent); err != nil {
+			t.Fatal(err)
+		}
+		if intent.Mode != resumed.mode || intent.UID != receiptFixtureUID || intent.receiptBinding != receiptFixtureBinding {
+			t.Fatalf("claim from %s did not reuse the receipt in %s mode", resumed.phase, resumed.mode)
+		}
 	}
 	receiptFixtureWitness(t, work, "confirm.json", "active", 1, &receiptFixtureOrigin)
 	receiptFixtureWrite(t, work, "publication.json", receiptBootstrap{Action: "bootstrap-publication", Revision: 1,
@@ -208,13 +228,17 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if gets != 7 || puts != 3 {
+	if gets != 10 || puts != 4 {
 		t.Fatalf("unexpected request counts: GET=%d PUT=%d", gets, puts)
 	}
 }
 
 func TestReceiptRefusesDrift(t *testing.T) {
-	for _, name := range []string{"wrong owner", "wrong fingerprint", "conflicting claim", "claimed replacement", "binary data"} {
+	for _, name := range []string{
+		"wrong owner", "wrong profile", "wrong fingerprint", "conflicting claim", "claimed replacement", "binary data",
+		"unclaimed prepared database", "unclaimed published database", "unclaimed advanced database",
+		"sealed origin changed", "sealed database identity changed",
+	} {
 		t.Run(name, func(t *testing.T) {
 			work := receiptFixtureWork(t)
 			receiptFixtureWitness(t, work, "inspect.json", "uninitialized", 0, nil)
@@ -224,12 +248,29 @@ func TestReceiptRefusesDrift(t *testing.T) {
 			switch name {
 			case "wrong owner":
 				annotations["meta.helm.sh/release-name"] = "foreign"
+			case "wrong profile":
+				annotations["kaname.cloud/publication-profile"] = "initial-full-v1"
 			case "wrong fingerprint":
 				annotations["kaname.cloud/publication-delivery-fingerprint"] = receiptFixtureOrigin.Digest
 			case "conflicting claim":
 				object["data"] = map[string]string{"unexpected": "claim"}
 			case "binary data":
 				object["binaryData"] = map[string]string{"unexpected": "AQ=="}
+			case "unclaimed prepared database":
+				receiptFixtureWitness(t, work, "inspect.json", "prepared", 0, nil)
+			case "unclaimed published database":
+				receiptFixtureWitness(t, work, "inspect.json", "active", 1, &receiptFixtureOrigin)
+			case "unclaimed advanced database":
+				receiptFixtureWitness(t, work, "inspect.json", "active", 2, &receiptFixtureOrigin)
+			case "sealed origin changed", "sealed database identity changed":
+				receiptFixtureWitness(t, work, "inspect.json", "active", 2, &receiptFixtureOrigin)
+				sealed := receiptFixtureOrigin.data(receiptFixtureBinding)
+				if name == "sealed origin changed" {
+					sealed["digest"] = receiptFixtureBinding.Fingerprint
+				} else {
+					sealed["databaseOID"] = "42"
+				}
+				object["data"], object["immutable"] = sealed, true
 			}
 			var puts int
 			var mu sync.Mutex
@@ -289,13 +330,17 @@ func TestReceiptRejectsInvalidInputBeforeKubernetes(t *testing.T) {
 }
 
 func TestReceiptRejectsSealWitnessDriftBeforeKubernetes(t *testing.T) {
-	for _, name := range []string{"database changed", "bootstrap digest changed", "verification catalog changed", "unsealed advanced head"} {
+	for _, name := range []string{
+		"database changed", "bootstrap digest changed", "verification catalog changed", "verification digest changed",
+		"wrong verification action", "wrong verification revision", "boolean verification revision", "unsealed advanced head",
+	} {
 		t.Run(name, func(t *testing.T) {
 			work := receiptFixtureWork(t)
 			intent := receiptIntent{receiptBinding: receiptFixtureBinding, UID: receiptFixtureUID, Mode: "published"}
 			bootstrap := receiptBootstrap{Action: "bootstrap-publication", Revision: 1,
 				Digest: receiptFixtureOrigin.Digest, Catalog: receiptFixtureOrigin.Catalog}
-			catalog := receiptFixtureOrigin.Catalog
+			action, digest, catalog := "verify-full", receiptFixtureOrigin.Digest, receiptFixtureOrigin.Catalog
+			var revision any = 1
 			var head int64 = 1
 			switch name {
 			case "database changed":
@@ -304,6 +349,14 @@ func TestReceiptRejectsSealWitnessDriftBeforeKubernetes(t *testing.T) {
 				bootstrap.Digest = receiptFixtureBinding.Fingerprint
 			case "verification catalog changed":
 				catalog = strings.Repeat("e", 64)
+			case "verification digest changed":
+				digest = receiptFixtureBinding.Fingerprint
+			case "wrong verification action":
+				action = "stage-full"
+			case "wrong verification revision":
+				revision = 2
+			case "boolean verification revision":
+				revision = true
 			case "unsealed advanced head":
 				head = 2
 			}
@@ -311,11 +364,71 @@ func TestReceiptRejectsSealWitnessDriftBeforeKubernetes(t *testing.T) {
 			receiptFixtureWrite(t, work, "intent.json", intent)
 			receiptFixtureWrite(t, work, "publication.json", bootstrap)
 			receiptFixtureWrite(t, work, "verified-publication.json", map[string]any{
-				"action": "verify-full", "revision": 1, "digest": receiptFixtureOrigin.Digest,
+				"action": action, "revision": revision, "digest": digest,
 				"identity": map[string]string{"CatalogID": catalog},
 			})
 			if err := (receiptKube{}).run(t.Context(), work, "seal", receiptFixtureBinding.Fingerprint); err == nil {
 				t.Fatal("seal accepted a drifting witness")
+			}
+		})
+	}
+}
+
+func TestReceiptSealRefusesReplacementAndConflictingData(t *testing.T) {
+	for _, name := range []string{"replacement", "conflicting claim", "conflicting sealed receipt"} {
+		t.Run(name, func(t *testing.T) {
+			work := receiptFixtureWork(t)
+			receiptFixtureWitness(t, work, "confirm.json", "active", 1, &receiptFixtureOrigin)
+			receiptFixtureWrite(t, work, "intent.json", receiptIntent{
+				receiptBinding: receiptFixtureBinding, UID: receiptFixtureUID, Mode: "published",
+			})
+			receiptFixtureWrite(t, work, "publication.json", receiptBootstrap{
+				Action: "bootstrap-publication", Revision: 1, Digest: receiptFixtureOrigin.Digest, Catalog: receiptFixtureOrigin.Catalog,
+			})
+			receiptFixtureWrite(t, work, "verified-publication.json", map[string]any{
+				"action": "verify-full", "revision": 1, "digest": receiptFixtureOrigin.Digest,
+				"identity": map[string]string{"CatalogID": receiptFixtureOrigin.Catalog},
+			})
+			metadata := receiptFixtureMetadata()
+			object := map[string]any{
+				"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata, "data": receiptFixtureBinding.data(),
+			}
+			if name == "conflicting claim" {
+				object["data"] = map[string]string{"unexpected": "claim"}
+			}
+			if name == "conflicting sealed receipt" {
+				data := receiptFixtureOrigin.data(receiptFixtureBinding)
+				data["catalogId"] = strings.Repeat("e", 64)
+				object["data"], object["immutable"] = data, true
+			}
+			var puts int
+			var mu sync.Mutex
+			kube := receiptFixtureTLS(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodPut {
+					puts++
+					if name != "replacement" || puts != 1 {
+						t.Error("attempted to overwrite a conflicting receipt")
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					metadata["uid"] = "4548aa96-d0b8-4f9b-8cbc-638dd81ab77b"
+					object["data"], object["immutable"] = receiptFixtureOrigin.data(receiptFixtureBinding), true
+					w.WriteHeader(http.StatusServiceUnavailable)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(object)
+			}))
+			err := kube.run(t.Context(), work, "seal", receiptFixtureBinding.Fingerprint)
+			if err == nil {
+				t.Fatal("seal accepted a conflicting receipt")
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			if name == "replacement" && (puts != 1 || !strings.Contains(err.Error(), "replaced")) {
+				t.Fatalf("seal did not reject the replacement after the update: %v", err)
 			}
 		})
 	}
