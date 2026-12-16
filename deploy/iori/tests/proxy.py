@@ -958,6 +958,41 @@ class ProxyRenderTests(unittest.TestCase):
                                   if rule["ports"] == [{"protocol": "TCP", "port": 11443}])
         self.assertIn({"podSelector": {"matchLabels": selector}}, projection_ingress["from"])
 
+    def test_native_workload_profiles_use_the_installed_zot_reader(self):
+        values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
+        guard = self.enable_workload_guard(values)
+        guard["nativeObservation"].pop("registry")
+        guard_values = values["proxy"]["workloadGuard"]
+        guard_values["configurationJSON"] = json.dumps(guard)
+        guard_values["materialFiles"].pop("zot-ca.crt")
+        for lane in ("proof", "reconcile"):
+            selected = values["vaultProjection"][lane]
+            config = json.loads(selected["configurationJSON"])
+            config["nativeWorkloads"].pop("registry")
+            selected["configurationJSON"] = json.dumps(config)
+            selected["additionalEgressPeers"] = []
+
+        docs = self.render(values, release="iori")
+        for mode in ("iori-vault-workload-route", "iori-vault-projection-proof", "iori-vault-projection-reconcile"):
+            with self.subTest(mode=mode):
+                material, = [doc["data"] for (kind, name), doc in docs.items()
+                             if kind == "Secret" and name.startswith(mode + "-material-")]
+                self.assertEqual(b64decode(material["zot-password"]), b"fixture-password")
+                self.assertEqual(b64decode(material["zot-ca.crt"]), b"fixture-zot-ca")
+                config = json.loads(b64decode(material["config.json"]))
+                native = config.get("nativeObservation", config.get("nativeWorkloads"))
+                self.assertEqual(native["registry"]["origin"], "https://zot.prt-zot.svc.cluster.local:5000")
+                self.assertEqual(native["registry"]["username"], "iori-reader")
+                self.assertTrue(native["registry"]["passwordFile"].endswith("/zot-password"))
+        peers = docs["NetworkPolicy", "iori-vault-projection-reconcile"]["spec"]["egress"]
+        self.assertIn({"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
+                               "podSelector": {"matchLabels": {
+                                   "app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot",
+                               }}}], "ports": [{"port": 5000, "protocol": "TCP"}]}, peers)
+
+        guard_values["materialFiles"]["zot-password"] = "unexpected"
+        self.render(values, release="iori", expected="nonempty text in simple non-reserved files")
+
     def test_native_workload_guard_rejects_reader_identity_reuse(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         self.enable_workload_guard(values)

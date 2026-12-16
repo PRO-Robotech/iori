@@ -1,3 +1,21 @@
+{{- define "iori.nativeZotRegistry" -}}
+{{- $ca := lookup "v1" "ConfigMap" "prt-zot" "zot-ca" -}}
+{{- $reader := lookup "v1" "Secret" "prt-zot" "zot-iori-reader" -}}
+{{- if not (and $ca $reader (eq $reader.type "kubernetes.io/basic-auth")
+                 (not $ca.metadata.deletionTimestamp) (not $reader.metadata.deletionTimestamp)) -}}
+{{- fail "install the Zot CA and scoped reader through Helm before enabling the Iori registry readers" -}}
+{{- end -}}
+{{- $trust := required "the Zot ConfigMap has no CA certificate" (get ($ca.data | default dict) "ca.crt") -}}
+{{- $username := required "the Zot reader Secret has no username" (get ($reader.data | default dict) "username") | b64dec -}}
+{{- $password := required "the Zot reader Secret has no password" (get ($reader.data | default dict) "password") | b64dec -}}
+{{- if not (and (eq $username "iori-reader") $password) -}}
+{{- fail "the registry owner requires the installed read-only Zot identity" -}}
+{{- end -}}
+{{- dict "config" (dict "origin" "https://zot.prt-zot.svc.cluster.local:5000" "caFile" (printf "%s/zot-ca.crt" .)
+       "username" $username "passwordFile" (printf "%s/zot-password" .))
+       "files" (dict "zot-ca.crt" $trust "zot-password" $password) | toJson -}}
+{{- end -}}
+
 {{- define "iori.privateAdapterMaterial" -}}
 {{- $files := merge (dict "config.json" (.config | toJson)) .files -}}
 {{- $secretDigest := $files | toJson | sha256sum -}}

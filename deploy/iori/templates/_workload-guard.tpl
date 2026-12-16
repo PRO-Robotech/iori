@@ -152,7 +152,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local:443
   {{- fail "proxy.workloadGuard requires the installed Kaname workload-only OpenBao JWT role" -}}
 {{- end -}}
 {{- $cfg := mustFromJson (required "proxy.workloadGuard.configurationJSON is required" $guard.configurationJSON) -}}
-{{- if not (and (kindIs "map" $cfg) (kindIs "map" $cfg.kaname) (kindIs "map" $cfg.vault)
+{{- if not (and (kindIs "map" $cfg) (kindIs "map" $cfg.kaname) (kindIs "map" $cfg.vault) (kindIs "map" $cfg.nativeObservation)
     (kindIs "map" $cfg.proof) (kindIs "map" $cfg.wal) (kindIs "map" $cfg.wal.owner)
     (not (hasKey $cfg "database")) (not (hasKey $cfg "listen"))
     (not (hasKey $cfg "observation")) (not (hasKey $cfg "scopedObservation"))) -}}
@@ -200,10 +200,16 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local:443
 {{- $_ := set $cfg "listen" (dict "certificateFile" (printf "%s/tls.crt" $mount) "keyFile" (printf "%s/tls.key" $mount)
                            "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
 {{- $_ := set $cfg "database" (dict "dsnFile" (printf "%s/attempt.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
-{{- $_ := set $cfg "nativeObservation" (include "iori.nativeWorkloadObservation" (dict "root" . "config" $cfg.nativeObservation "mount" $mount "wal" $cfg.wal) | fromJson) -}}
-
 {{- $files := deepCopy $guard.materialFiles -}}
+{{- $zot := dict -}}
+{{- if not (hasKey $cfg.nativeObservation "registry") -}}
+  {{- $zot = include "iori.nativeZotRegistry" $mount | fromJson -}}
+  {{- $_ := set $cfg.nativeObservation "registry" $zot.config -}}
+{{- end -}}
 {{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "attempt.dsn" "witness.dsn" "kube-token" "kube-ca.crt" -}}
+{{- if $zot -}}
+  {{- $reserved = concat $reserved (keys $zot.files) -}}
+{{- end -}}
 {{- if not (kindIs "map" $files) -}}
   {{- fail "proxy.workloadGuard.materialFiles must map filenames to contents" -}}
 {{- end -}}
@@ -218,6 +224,10 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local:443
     {{- fail "proxy.workloadGuard.materialFiles requires tls.crt, tls.key and client-ca.crt" -}}
   {{- end -}}
 {{- end -}}
+{{- if $zot -}}
+  {{- $files = mergeOverwrite $files $zot.files -}}
+{{- end -}}
+{{- $_ := set $cfg "nativeObservation" (include "iori.nativeWorkloadObservation" (dict "root" . "config" $cfg.nativeObservation "mount" $mount "wal" $cfg.wal) | fromJson) -}}
 {{- $_ := set $files "openbao-ca.crt" (get $baoCA.data "ca.crt") -}}
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $cfg "mount" $mount "paths" (concat (keys $files) (without $reserved "config.json"))) -}}
 {{- $sources := list

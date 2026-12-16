@@ -232,7 +232,12 @@ true
 {{- else if or $config.proof (ne $authority $apiOrigin) -}}
   {{- fail "vaultProjection.reconcile requires the projection API and one catalog, without a proof listener" -}}
 {{- end -}}
+{{- $zot := dict -}}
 {{- with $config.nativeWorkloads -}}
+  {{- if and (include "iori.singleReleaseKindDatabase" $) (not (hasKey . "registry")) -}}
+    {{- $zot = include "iori.nativeZotRegistry" $mount | fromJson -}}
+    {{- $_ := set . "registry" $zot.config -}}
+  {{- end -}}
   {{- $fenceProfile := $.Values.proxy.fence -}}
   {{- $apiConfig := mustFromJson (default "{}" (get $.Values.api.materialFiles "config.json")) -}}
   {{- $apiNative := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $apiConfig -}}
@@ -267,6 +272,9 @@ true
   {{- fail "vaultProjection materialFiles and materialBinaryFiles must map filenames to contents" -}}
 {{- end -}}
 {{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "projection.dsn" -}}
+{{- if $zot -}}
+  {{- $reserved = concat $reserved (keys $zot.files) -}}
+{{- end -}}
 {{- $filename := `^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$` -}}
 {{- range $key, $value := $files -}}
   {{- if not (and (regexMatch $filename $key) (not (has $key $reserved)) (kindIs "string" $value) (not (empty $value))) -}}
@@ -326,7 +334,13 @@ true
   {{- $_ := set $config "catalogFile" (printf "%s/catalog.json" $mount) -}}
 {{- end -}}
 {{- $_ := set $files "openbao-ca.crt" (get $readback.trust "openbao-ca.crt") -}}
-{{- $extra := include "iori.vaultProjectionExtraEgress" (dict "root" $ "mode" $mode "config" $config "peers" $input.additionalEgressPeers "apiOrigin" $apiOrigin) | fromJsonArray -}}
+{{- $egressPeers := $input.additionalEgressPeers -}}
+{{- if $zot -}}
+  {{- $files = mergeOverwrite $files $zot.files -}}
+  {{- $egressPeers = append $egressPeers (dict "origin" $zot.config.origin "namespace" "prt-zot"
+      "podLabels" (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot")) -}}
+{{- end -}}
+{{- $extra := include "iori.vaultProjectionExtraEgress" (dict "root" $ "mode" $mode "config" $config "peers" $egressPeers "apiOrigin" $apiOrigin) | fromJsonArray -}}
 {{- $network := dict "root" $ "mode" $mode "clusterName" $clusterName "extra" $extra -}}
 {{- $egress := include "iori.vaultProjectionEgressRules" $network | fromYamlArray -}}
 {{- $ingress := list -}}
