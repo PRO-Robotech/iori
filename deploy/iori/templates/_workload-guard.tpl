@@ -26,7 +26,7 @@
 {{- end -}}
 
 {{- define "iori.workloadDeliveryOrigin" -}}
-https://iori-workload-delivery-owner.prt-iori.svc.cluster.local:443
+https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 
 {{- define "iori.nativeWorkloadObservationEndpoints" -}}

@@ -1058,7 +1058,7 @@ class ProxyRenderTests(unittest.TestCase):
         guard_config = json.loads(b64decode(guard_files["config.json"]))
         self.assertEqual(delivery["nativeObservation"], guard_config["nativeObservation"])
         self.assertEqual(delivery["nativeObservation"]["deliveryOrigin"],
-                         "https://iori-workload-delivery-owner.prt-iori.svc.cluster.local:443")
+                         "https://iori-workload-delivery-owner.prt-iori.svc.cluster.local")
         self.assertNotEqual(delivery["nativeObservation"]["vaultProfileDigest"], guard_config["vault"]["profileDigest"])
         route, = delivery["routes"]
         self.assertEqual(route["proofAudience"], guard_config["proof"]["audience"])
