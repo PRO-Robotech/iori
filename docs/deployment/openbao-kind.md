@@ -1,12 +1,12 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `3288abe1`
+## Статус ревизии `358df737`
 
-Исходники стенда закреплены на `3288abe1c48dd63eadb284110e78cbdf3dad507c`. Состав пакета проверен. Ниже опубликованы 43 команды установки для нового чистого Kind. **Приёмка ещё не завершена.** После последней команды установки разрешены только приёмочные проверки.
+Исходники стенда закреплены на `358df7372a81757447552814f989441f2a90f7a1`. Состав пакета проверен. Ниже опубликованы 43 команды установки для нового чистого Kind. **Приёмка ещё не завершена.** После последней команды установки разрешены только приёмочные проверки.
 
 ## Входы установки
 
-* Для этого пакета SHA-256 файла `SHA256SUMS` равен `33a809f46bbc3a121a14c423db13f7c825957adcf4aa60c98b616e2a1cc93cab`. Это контрольная сумма для идентификации среза. Подпись production v1 ещё не проверена.
+* Для этого пакета SHA-256 файла `SHA256SUMS` равен `2e2733f16eff4f1a41e4bebec150eb4f11de2ded428360cded64117dffcc7ec5`. Это контрольная сумма для идентификации среза. Подпись production v1 ещё не проверена.
 
 <!-- package:inputs -->
 * Kind 0.32.0, Helm 4.2.4, один узел `kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5`. Используйте [профиль создания Kind](../../deploy/kind-mvp/prerequisites/kind-openbao.yaml) из **собранного пакета**. Он включает каталог `node` с настройкой kubelet для этого digest служебного образа, каталог `admission` для API-сервера и исполняемые файлы из `bin`. Системные DNS, CNI и StorageClass предоставляет Kind. Service CIDR равен `10.96.0.0/16`, адрес `10.96.0.50` выделен Zot.
@@ -20,13 +20,13 @@
 | Переменная | Репозиторий и digest linux/amd64 |
 |---|---|
 | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:9f9459b0dd4e92c01dcfadae94c31787148206a5365801228c09ca0c5cd8aa1b` |
-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:be79b4130f95a58c1cfdd2a66f03242b1ceec736e1396bf42439cd3af8299fe8` |
-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:6f089c092a504c834cbfd88b8cf7501e9d2d073b3efda395ffe41828838b568d` |
-| `IORI_API_IMAGE` | `iori/iori-api@sha256:f54b64dd2061c541632f4f36e5a6e1930fe676385278bfc405e3eace5d9857df` |
-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:69bb8183aa7912f7d0f6140d3d65df0cb02bb89b7abbaaa34aa78941736806e9` |
-| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:f25d68c9cc080364c80a221a369024c9b2f7ecd8ea2fa7de5325e06e142e02e8` |
-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:9c535cbb2e18f50286982d010af24d46e9abab713b05388f0301a64e627f2124` |
+| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:61ae1e12d78c49f62763cb2f4a0ff4f0e9b29ab593a051c56ba1e21fa292c6e7` |
+| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:ff3957287b908cc063ff7d9fc7f7df2aa2b3dc188307f4a08832ccada65c04b8` |
+| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:eee5177c835cdeb1ef6e0126d32e94ae7fc350ab8ac3c8237830d90cd9486f88` |
+| `IORI_API_IMAGE` | `iori/iori-api@sha256:7249a0c9a2490446ae829c84699fd32a1c7e0d9b9ce47b1b620238e0acbdb987` |
+| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:e0a537b41d2fccdd2ecfa5a2b30bed4a497632f20dcf916e2db1107d140370e3` |
+| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:374ff15261dd070d0ea9ea7a60b61f3a004dd6c1e89c687ffb2ba0e68bbaef2c` |
+| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:07ff62914666cb5c025bd0817fbf59699bdbed9221def80bbfc057815978cfd5` |
 | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 | `KANAME_IMAGE` | `iori/kaname@sha256:05847d6f21319fdb0dbe0fb938c69cfe37edd6c019f31b538647c88409ce71ab` |
 
@@ -34,7 +34,7 @@
 
 ## Последовательность установки
 
-Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao28-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
+Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao29-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
 
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
@@ -79,7 +79,7 @@ helm install --create-namespace --wait --timeout 5m kaname-auth-edge helm/kaname
 helm install --create-namespace --wait --timeout 10m iori-launch-publisher helm/launch-publisher -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.image="$IORI_CARRIER_IMAGE" --set-string source.ip="$IORI_BOOTSTRAP_REGISTRY_IP" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m application-publisher helm/application-publisher -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m bao-agent-keys helm/bao-agent-keys -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE"
-helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=3288abe1c48dd63eadb284110e78cbdf3dad507c --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
+helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=358df7372a81757447552814f989441f2a90f7a1 --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
 
 У Envoy параметр `--no-hooks` отключает штатное создание закрытых ключей в Helm. Имена TLS Secret заполняет cert-manager. Для PostgreSQL и API Iori параметр `--skip-crds` позволяет использовать уже установленные CRD релиза `iori-wal-record`. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. Разрешение перехода к записи зависит от владельца `WALAdmission`.
@@ -89,7 +89,7 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 После установки сохраните текущий контекст этого Kind. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
 
 ```sh
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao28-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao29-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
 ```
 
 [Сценарий](../../deploy/iori/tests/accept_openbao_kind.py) проверяет состав и статус 43 релизов до начала регистрации. Встроенный почтовый ящик разрешён только этому профилю. Тест использует TLS, TOTP и OAuth с PKCE, затем проверяет первую ревизию worker и её назначение, выдачу двух объектов, выбор закреплённой версии при наличии более новой, отзыв обеих выдач и откат. Секреты тестового пользователя и тела ответов не печатаются. Подтверждение результата требует успешного выхода теста. Публичный web, БД приложения и задания проверяются отдельно.
@@ -97,6 +97,10 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 <!-- package:end -->
 
 ## Свидетельства и недостающие проверки
+
+На `3288abe1` две сборки совпали по 492 файлам. SHA-256 списка контрольных сумм равен `33a809f46bbc3a121a14c423db13f7c825957adcf4aa60c98b616e2a1cc93cab`. В новом Kind готовы все 43 релиза, 106 Certificate и 106 Issuer. Манифесты и хуки не содержали Secret. У Iori подтверждены один CNPG Cluster с двумя экземплярами, синхронная репликация, допуск WAL, запуск мигратора внутри Pod API и подключение клиентов по сертификатам. Проверены HTTPS-службы, запись и чтение метрик и журналов.
+
+**Приёмка `3288abe1` не пройдена.** Первый пользователь через Pod `admin` зарегистрировался и получил готовую первую ревизию приложения. При создании секрета клиент исчерпал повторы до подтверждения прав. В отдельном диагностическом запуске второй пользователь импортировал тот же образ в свой репозиторий. Kubernetes сообщил о готовности Pod, но за восемь минут Iori её не подтвердил. Для обоих Pod совпали digest manifest и конфигурации. В `imageID` второго Pod containerd указал первый репозиторий. Эта проверка не дошла до выдачи привязок или второй ревизии.
 
 На `b82f4431` две сборки из одного исходника совпали по всем 499 файлам. SHA-256 списка контрольных сумм равен `691492b08d2a76d21e430ca9042d264ba5635e5a295e6c2142927861c41c8e4b`. На чистом Kind завершились 43 установки. В манифестах и хуках этих релизов нет объектов Secret. Проверены 106 сертификатов, из них 104 через 32 промежуточных CA до единого корня OpenBao и два для начальной загрузки. Один Cluster Iori имеет два готовых экземпляра PostgreSQL, один из которых синхронный резервный. У обеих реплик API успешен мигратор в том же Pod. После перезапуска OpenBao и Kaname сохранились квитанции, JWKS, вход с зарегистрированным ранее TOTP и доступ к проекту. После замены обеих реплик API сохранялся допуск WAL. При замене Envoy сохранились версия HMAC и готовность обоих Gateway.
 
