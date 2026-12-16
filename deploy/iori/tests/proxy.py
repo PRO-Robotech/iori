@@ -1725,6 +1725,31 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(profile["fence"]["origin"], native_config["fence"]["origin"])
         self.assertIn(("Deployment", "iori-acl-controller"), native_docs)
         self.assertFalse(any(kind in {"Job", "CronJob", "Pod"} for kind, _ in native_docs))
+        projection_path = "/api/v1/namespaces/prt-openbao/configmaps/"
+        jwt_inputs = self.server.documents[projection_path + "openbao-iori-jwt-bootstrap"]["data"]
+        installed = self.server.documents[projection_path + "openbao-iori-d5-bootstrap"]["data"]
+        installation = json.loads(installed["projection-cert-auth.json"])["installationId"]
+        human = {"installationId": installation, "clientId": "vault-fixture-client"}
+        jwt_inputs["jwt-human-token-policies.json"] = json.dumps(human)
+        config["vaultProjectionAuthority"]["nativeWorkloads"]["proofCallerUri"] = "spiffe://fixture.test/acl-proof"
+        native["api"]["materialFiles"]["config.json"] = json.dumps(config)
+        human_docs = self.render(native, release="iori", base_values=KIND)
+        projected = json.loads(b64decode(human_docs["Secret", "iori-api-material"]["data"]["config.json"]))
+        self.assertEqual(projected["vaultProjectionAuthority"]["humanProjection"], {
+            "callerUri": "spiffe://fixture.test/acl-runtime", "proofCallerUri": "spiffe://fixture.test/acl-proof",
+        })
+        trust = human_docs["ConfigMap", "iori-vault-projection-readback-trust"]["data"]
+        self.assertEqual(json.loads(trust["jwt-human-token-policies.json"]), human)
+        material, = [doc for (kind, name), doc in human_docs.items()
+                     if kind == "Secret" and name.startswith("iori-vault-projection-reconcile-material-")]
+        writer = json.loads(b64decode(material["data"]["config.json"]))
+        self.assertEqual(writer["vault"]["openBao"]["humanTokenPolicies"], human)
+        self.assertEqual(writer["humanPrimaryClientIdFile"], "/run/iori/vault-projection-reconcile/human-primary-client-id")
+        volumes = human_docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]["volumes"]
+        projected_secrets = next(volume["projected"]["sources"] for volume in volumes if volume["name"] == "material")
+        self.assertIn({"secret": {"name": "fixture-primary-oauth",
+                                  "items": [{"key": "client-id", "path": "human-primary-client-id"}]}}, projected_secrets)
+        del jwt_inputs["jwt-human-token-policies.json"]
         drifted = deepcopy(native)
         drifted["proxy"]["fence"]["clusterId"] = "another-cluster"
         self.render(drifted, release="iori", base_values=KIND, expected="the same proxy.fence cluster")
@@ -1813,14 +1838,7 @@ class ProxyRenderTests(unittest.TestCase):
         installation = json.loads(projection["projection-cert-auth.json"])["installationId"]
         human = {"installationId": installation, "clientId": "vault-fixture-client"}
         inputs["jwt-human-token-policies.json"] = json.dumps(human)
-        docs = self.render(values, release="iori")
-        trust = docs["ConfigMap", "iori-vault-projection-readback-trust"]["data"]
-        self.assertEqual(json.loads(trust["jwt-human-token-policies.json"]), human)
-        for mode in ("proof", "reconcile"):
-            material, = [doc["data"] for (kind, name), doc in docs.items()
-                         if kind == "Secret" and name.startswith(f"iori-vault-projection-{mode}-material-")]
-            profile = json.loads(b64decode(material["config.json"]))["vault"]["openBao"]
-            self.assertEqual(profile["humanTokenPolicies"], human)
+        self.render(values, release="iori", expected="human Vault projection requires the enrolled primary OAuth client")
         inputs["jwt-human-token-policies.json"] = json.dumps(dict(human, installationId="neighbor"))
         self.render(values, release="iori", expected="humanTokenPolicies requires the exact installation")
         del inputs["jwt-human-token-policies.json"]
