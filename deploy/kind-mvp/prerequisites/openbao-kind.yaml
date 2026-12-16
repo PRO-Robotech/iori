@@ -2,9 +2,25 @@
 server:
   ha:
     apiAddr: https://openbao.prt-openbao.svc.cluster.local:8200
-  extraArgs: >-
-    -config=/etc/iori-bootstrap/openbao.hcl
-    -config=/etc/iori-bootstrap/zz-jwt-authority.hcl
+  # The stock chart evaluates extraInitContainers as a Helm template.
+  # Only the signed candidate's adapter executable enters the shared volume.
+  extraInitContainers:
+    - name: install-openbao-hook
+      image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) }}{{ fail "ioriAdapterImage must be pinned by digest" }}{{ end }}{{ $image }}'
+      imagePullPolicy: IfNotPresent
+      args: [install-openbao-hook]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        - {name: iori-hook, mountPath: /var/run/iori/hook}
+  postStart:
+    - /var/run/iori/hook/iori-adapter
+    - openbao-post-start
   volumes:
     - name: mvp-tls
       secret:
@@ -13,73 +29,47 @@ server:
     - name: mvp-tmp
       emptyDir:
         sizeLimit: 64Mi
-    - name: seal-key
-      secret:
-        secretName: openbao-seal
+    - name: iori-hook
+      emptyDir:
+        sizeLimit: 128Mi
+    - name: hook-access
+      projected:
         defaultMode: 0440
-        items:
-          - {key: key, path: key}
+        sources:
+          - serviceAccountToken: {path: token, expirationSeconds: 600}
+          - configMap:
+              name: kube-root-ca.crt
+              items:
+                - {key: ca.crt, path: ca.crt}
     - name: bootstrap
       projected:
+        defaultMode: 0440
         sources:
-          - configMap:
-              name: openbao-kind-bootstrap
           - configMap:
               name: openbao-iori-jwt-bootstrap
               items:
-                - {key: zz-jwt-authority.hcl, path: zz-jwt-authority.hcl}
-                - {key: kaname-ca.crt, path: kaname-ca.crt}
+                - {key: bootstrap-requests.json, path: jwt.json}
+          - configMap:
+              name: openbao-iori-d5-bootstrap
+              items:
+                - {key: bootstrap-requests.json, path: d5.json}
   volumeMounts:
     - name: mvp-tls
       mountPath: /etc/iory-tls
       readOnly: true
     - name: mvp-tmp
       mountPath: /tmp
-    - name: seal-key
-      mountPath: /etc/iori-seal
+    - name: iori-hook
+      mountPath: /var/run/iori/hook
+      readOnly: true
+    - name: hook-access
+      mountPath: /var/run/iori/kind-identity/kubernetes
       readOnly: true
     - name: bootstrap
       mountPath: /etc/iori-bootstrap
       readOnly: true
 
 extraObjects:
-  - apiVersion: v1
-    kind: ConfigMap
-    metadata:
-      name: openbao-kind-bootstrap
-      namespace: prt-openbao
-    data:
-      openbao.hcl: |
-        seal "static" {
-          current_key_id = "iori-kind-v1"
-          current_key = "file:///etc/iori-seal/key"
-        }
-
-        initialize "iori" {
-          request "kv" {
-            operation = "update"
-            path = "sys/mounts/iori-kv"
-            data = {
-              type = "kv"
-              options = {
-                version = "2"
-              }
-            }
-          }
-
-          request "kaname" {
-            operation = "update"
-            path = "sys/auth/iori-kind"
-            data = {
-              type = "jwt"
-              local = false
-              config = {
-                case_sensitive_alias = true
-                token_type = "service"
-              }
-            }
-          }
-        }
   - apiVersion: networking.k8s.io/v1
     kind: NetworkPolicy
     metadata:

@@ -112,7 +112,10 @@
   {{- $_ := set $workloads $workload $pair -}}
 {{- end -}}
 {{- $verifierName := "iori-projection-install-readback" -}}
-{{- $verifierCert := genSelfSignedCert $verifierName nil nil 1 -}}
+{{- $issued := include "iori.openbaoD5Certificate" (dict "namespace" "prt-iori" "role" $verifierName
+                "issuer" "openbao-projection-client-ca" "keys" (list "tls.crt" "tls.key")) | mustFromJson -}}
+{{- $verifierCert := $issued.files -}}
+{{- $_ := buildCustomCert (b64enc (get $verifierCert "tls.crt")) (b64enc (get $verifierCert "tls.key")) -}}
 {{- $expiration := dateInZone "2006-01-02T15:04:05Z" (dateModify "1h" now) "UTC" -}}
 {{- range $path := keys $verifierPaths -}}
   {{- $_ := set $verifierPaths $path (dict "capabilities" (list "read") "expiration" $expiration) -}}
@@ -122,7 +125,7 @@
 {{- end -}}
 {{- $_ := set $verifierPaths "auth/token/revoke-self" (dict "capabilities" (list "update") "expiration" $expiration) -}}
 {{- $verifier := dict "role" $verifierName "policy" $verifierName "commonName" $verifierName
-      "certificate" $verifierCert.Cert "key" $verifierCert.Key "paths" $verifierPaths "expiration" $expiration -}}
+      "certificate" (get $verifierCert "tls.crt") "key" (get $verifierCert "tls.key") "paths" $verifierPaths "expiration" $expiration -}}
 {{- dict "authMount" $mount "workloads" $workloads "verifier" $verifier "subjects" $native
       "installationId" .installationId "profileDigest" .profileDigest "closedBootstrap" .closedBootstrap
       "humanIdentityLookup" .humanIdentityLookup "humanRoleActivation" .humanRoleActivation | mustToJson -}}
@@ -227,12 +230,12 @@ request {{ printf "%s_policy" $profile.role | quote }} {
   path = {{ printf "sys/policies/acl/%s" $profile.policy | quote }}
   data = {
     {{- if or .subjects .humanIdentityLookup }}
-    {{- $paths := deepCopy $profile.paths }}
+    {{- $paths := $profile.paths }}
     {{- if .humanIdentityLookup }}
       {{- $accessor := `{{ .responses.iori_projection_certificates.projection_subject_jwt_mount.data.accessor }}` }}
-      {{- $_ := set $paths "identity/lookup/entity" (dict "capabilities" (list "update")
-        "required_parameters" (list "alias_mount_accessor" "alias_name")
-        "allowed_parameters" (dict "alias_mount_accessor" (list $accessor) "alias_name" (list "usr*"))) }}
+      {{- $paths = include "iori.openbaoProjectionLookupPaths" (dict "paths" $paths "accessor" $accessor) | mustFromJson }}
+    {{- else }}
+      {{- $paths = deepCopy $paths }}
     {{- end }}
     {{- $read := dict "capabilities" (list "read") }}
     {{- if $profile.expiration }}
@@ -258,16 +261,52 @@ request {{ printf "%s_role" $profile.role | quote }} {
   operation = "update"
   path = {{ printf "auth/%s/certs/%s" .mount $profile.role | quote }}
   data = {
-    certificate = {{ $profile.certificate | quote }}
-    allowed_common_names = [{{ $profile.commonName | quote }}]
-    token_policies = [{{ $profile.policy | quote }}]
-    token_type = "service"
-    token_num_uses = 0
-    token_no_default_policy = true
-    token_ttl = 30
-    token_max_ttl = 30
-    token_explicit_max_ttl = 30
-    token_period = 0
+    {{- range $field, $value := include "iori.openbaoProjectionCertData" $profile | mustFromJson }}
+    {{ $field }} = {{ $value | mustToJson }}
+    {{- end }}
   }
 }
+{{- end -}}
+
+{{- define "iori.openbaoProjectionLookupPaths" -}}
+{{- $paths := deepCopy .paths -}}
+{{- $_ := set $paths "identity/lookup/entity" (dict "capabilities" (list "update")
+      "required_parameters" (list "alias_mount_accessor" "alias_name")
+      "allowed_parameters" (dict "alias_mount_accessor" (list .accessor) "alias_name" (list "usr*"))) -}}
+{{- $paths | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.openbaoProjectionCertData" -}}
+{{- dict "certificate" .certificate "allowed_common_names" (list .commonName) "token_policies" (list .policy)
+      "token_type" "service" "token_num_uses" 0 "token_no_default_policy" true "token_ttl" 30 "token_max_ttl" 30
+      "token_explicit_max_ttl" 30 "token_period" 0 | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.openbaoProjectionWriteRequests" -}}
+{{- $profile := .profile -}}
+{{- $paths := $profile.paths -}}
+{{- if .humanIdentityLookup -}}
+  {{- $paths = include "iori.openbaoProjectionLookupPaths" (dict "paths" $paths "accessor" `{{iori:auth-accessor:iori-kind}}`) | mustFromJson -}}
+{{- end -}}
+{{- list (dict "path" (printf "sys/policies/acl/%s" $profile.policy) "data" (dict "policy" (dict "path" $paths | mustToJson)))
+      (dict "path" (printf "auth/%s/certs/%s" .mount $profile.role) "data" (include "iori.openbaoProjectionCertData" $profile | mustFromJson)) | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.openbaoProjectionRequests" -}}
+{{- $mount := .authMount -}}
+{{- $requests := list (dict "path" (printf "sys/auth/%s" $mount) "data" (dict "type" "cert" "local" false
+      "description" "Iori projection owner certificate identities" "config" (dict "case_sensitive_alias" true
+        "token_type" "service" "default_lease_ttl" "30s" "max_lease_ttl" "30s"))) -}}
+{{- range $workload, $pair := .workloads -}}
+  {{- range $purpose, $profile := $pair -}}
+    {{- $lookup := and $.humanIdentityLookup (eq $purpose "profileRead") -}}
+    {{- $requests = concat $requests (include "iori.openbaoProjectionWriteRequests" (dict "mount" $mount "profile" $profile
+      "humanIdentityLookup" $lookup) | mustFromJson) -}}
+    {{- $requests = append $requests (dict "path" (printf "identity/entity/name/%s" $profile.role)
+      "data" (dict "policies" (list) "disabled" false "metadata" (dict "iori_workload" $workload "iori_purpose" $purpose))) -}}
+    {{- $requests = append $requests (dict "path" "identity/entity-alias" "data" (dict "name" $profile.commonName
+      "canonical_id" (printf "{{iori:entity-id:%s}}" $profile.role) "mount_accessor" `{{iori:auth-accessor:iori-projection-cert}}`)) -}}
+  {{- end -}}
+{{- end -}}
+{{- concat $requests (include "iori.openbaoProjectionWriteRequests" (dict "mount" $mount "profile" .verifier) | mustFromJson) | mustToJson -}}
 {{- end -}}

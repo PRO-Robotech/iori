@@ -1,5 +1,7 @@
 crds:
   enabled: false
+topologyInjector:
+  enabled: false
 global:
   images:
     envoyGateway:
@@ -12,6 +14,9 @@ config:
       controllerName: gateway.envoyproxy.io/prt-envoy
     provider:
       type: Kubernetes
+      kubernetes:
+        proxyTopologyInjector:
+          disabled: true
     extensionApis:
       enableBackend: true
     envoyProxy:

@@ -4,7 +4,21 @@
 {{- if hasKey .Values "phase" -}}
 {{- fail "The OpenBao ACL readback now runs in the Iori reconciler init." -}}
 {{- end -}}
+{{- if not (kindIs "bool" .Values.kindMaterials) -}}
+{{- fail "openbao-d5-bootstrap kindMaterials must be a boolean" -}}
+{{- end -}}
 {{- $projection := .Values.projectionCertificateAuth -}}
+{{- $materials := dict -}}
+{{- if .Values.kindMaterials -}}
+  {{- range $certificate := values $projection.certificates -}}
+    {{- if $certificate -}}{{- fail "openbao-d5-bootstrap kindMaterials supplies the four public projection certificates" -}}{{- end -}}
+  {{- end -}}
+  {{- if or (ne .Release.Name "openbao-d5-bootstrap") $projection.installationId $projection.profileDigest $projection.subjects $projection.groupIds -}}
+    {{- fail "openbao-d5-bootstrap kindMaterials requires its canonical release and supplies the closed bootstrap profile" -}}
+  {{- end -}}
+  {{- $materials = include "iori.openbaoD5KindMaterials" . | mustFromJson -}}
+  {{- $projection = mergeOverwrite (deepCopy $projection) $materials.projection -}}
+{{- end -}}
 {{- if not (kindIs "bool" $projection.enabled) -}}
 {{- fail "projectionCertificateAuth.enabled must be a boolean" -}}
 {{- end -}}
@@ -27,13 +41,28 @@
   {{- end -}}
   {{- $profiles = include "iori.openbaoProjectionProfiles" $projection | fromJson -}}
 {{- end -}}
+{{- $bootstrap := list
+      (dict "path" "sys/mounts/iori-d5-kv" "data" (dict "type" "kv" "description" "Iori database order bindings" "options" (dict "version" "2")))
+      (dict "path" "sys/auth/iori-d5-cert" "data" (dict "type" "cert" "description" "Iori database binding certificate identities"
+        "config" (dict "token_type" "service" "default_lease_ttl" "30s" "max_lease_ttl" "30s"))) -}}
+{{- if and $profiles $projection.closedBootstrap -}}
+  {{- $bootstrap = concat $bootstrap (include "iori.openbaoProjectionRequests" $profiles | mustFromJson) -}}
+{{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: openbao-iori-d5-bootstrap
   namespace: {{ .Release.Namespace }}
+  {{- if $materials }}
+  annotations:
+    iori.pro-robotech.io/kaname-ca-secret-uid: {{ $materials.materialUID | quote }}
+    iori.pro-robotech.io/jwt-profile-uid: {{ $materials.jwtUID | quote }}
+  {{- end }}
 immutable: true
 data:
+  {{- if or (not $profiles) $projection.closedBootstrap }}
+  bootstrap-requests.json: {{ $bootstrap | mustToJson | quote }}
+  {{- end }}
   iori-d5.hcl: |
     initialize "iori_d5" {
       request "d5_kv_mount" {
@@ -81,3 +110,120 @@ data:
   tls.crt: {{ $profiles.verifier.certificate | b64enc | quote }}
   tls.key: {{ $profiles.verifier.key | b64enc | quote }}
   {{- end }}
+
+{{- define "iori.openbaoD5KindMaterials" -}}
+{{- $uidPattern := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
+{{- $zeroUID := "00000000-0000-0000-0000-000000000000" -}}
+{{- $ca := include "iori.openbaoD5Certificate" (dict "namespace" "prt-kaname" "role" "kaname-server-ca"
+                 "issuer" "selfsigned" "ca" true "keys" (list "tls.crt")) | mustFromJson -}}
+{{- $jwt := lookup "v1" "ConfigMap" "prt-openbao" "openbao-iori-jwt-bootstrap" -}}
+{{- $jwtMetadata := $jwt.metadata | default dict -}}
+{{- $jwtAnnotations := $jwtMetadata.annotations | default dict -}}
+{{- $jwtLabels := $jwtMetadata.labels | default dict -}}
+{{- if not (and $jwt (eq $jwt.apiVersion "v1") (eq $jwt.kind "ConfigMap")
+                (kindIs "bool" $jwt.immutable) $jwt.immutable (kindIs "map" $jwt.data)
+                (eq $jwtMetadata.name "openbao-iori-jwt-bootstrap") (eq $jwtMetadata.namespace "prt-openbao") (not $jwtMetadata.deletionTimestamp)
+                (regexMatch $uidPattern ($jwtMetadata.uid | default "")) (ne $jwtMetadata.uid $zeroUID)
+                (eq (get $jwtLabels "app.kubernetes.io/managed-by") "Helm")
+                (eq (get $jwtAnnotations "meta.helm.sh/release-name") "openbao-jwt-authority")
+                (eq (get $jwtAnnotations "meta.helm.sh/release-namespace") "prt-openbao")
+                (eq (get $jwtAnnotations "iori.pro-robotech.io/kaname-ca-secret-uid") $ca.uid)) -}}
+  {{- fail "openbao-d5-bootstrap kindMaterials requires the immutable Helm-owned JWT bootstrap of the same installation material" -}}
+{{- end -}}
+{{- range $key := list "jwt-config.json" "jwt-role.json" "jwt-workload-role.json" "jwt-human-token-policies.json" "kaname-ca.crt" -}}
+  {{- $value := get $jwt.data $key -}}
+  {{- if not (and (kindIs "string" $value) (trim $value)) -}}
+    {{- fail (printf "openbao-d5-bootstrap kindMaterials requires %s in the JWT bootstrap" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $config := get $jwt.data "jwt-config.json" -}}
+{{- $role := get $jwt.data "jwt-role.json" -}}
+{{- $workload := get $jwt.data "jwt-workload-role.json" -}}
+{{- $human := get $jwt.data "jwt-human-token-policies.json" -}}
+{{- $issuer := mustFromJson $config -}}
+{{- $humanConfig := mustFromJson $human -}}
+{{- $kanameCA := get $jwt.data "kaname-ca.crt" -}}
+{{- if not (and (kindIs "map" $issuer) (eq (get $issuer "jwks_ca_pem") $kanameCA)
+                (eq (b64enc $kanameCA) (get $ca.files "tls.crt" | b64enc))
+                (kindIs "map" $humanConfig) (eq (len $humanConfig) 2) (kindIs "bool" (get $humanConfig "deferred"))
+                (get $humanConfig "deferred") (kindIs "string" (get $humanConfig "installationId"))) -}}
+  {{- fail "openbao-d5-bootstrap kindMaterials requires the installed Kaname CA and deferred human JWT profile" -}}
+{{- end -}}
+{{- $revision := printf "sha256:%s" (printf "iori-openbao-jwt-profile-input-v1\x00iori-kind\x00%s\x00%s\x00%s" $config $role $human | sha256sum) -}}
+{{- $workloadRevision := printf "sha256:%s" (printf "iori-openbao-jwt-profile-input-v1\x00iori-workload\x00%s\x00%s\x00" $config $workload | sha256sum) -}}
+{{- $profileDigest := printf "sha256:%s" (printf "iori-openbao-profile-v1\x00https://openbao.prt-openbao.svc.cluster.local:8200\x00\x00iori-kind\x00kaname\x00%s" $revision | sha256sum) -}}
+{{- $workloadDigest := printf "sha256:%s" (printf "iori-openbao-profile-v1\x00https://openbao.prt-openbao.svc.cluster.local:8200\x00\x00iori-workload\x00kaname\x00%s" $workloadRevision | sha256sum) -}}
+{{- if not (and (eq $revision (get $jwtAnnotations "iori.pro-robotech.io/jwt-revision-digest"))
+                (eq $profileDigest (get $jwtAnnotations "iori.pro-robotech.io/openbao-profile-digest"))
+                (eq $workloadRevision (get $jwtAnnotations "iori.pro-robotech.io/workload-jwt-revision-digest"))
+                (eq $workloadDigest (get $jwtAnnotations "iori.pro-robotech.io/openbao-workload-profile-digest"))) -}}
+  {{- fail "openbao-d5-bootstrap kindMaterials requires matching digests for the installed human and workload JWT profiles" -}}
+{{- end -}}
+{{- $certificates := dict -}}
+{{- range $key, $role := dict "proofMetadata" "iori-projection-proof-metadata" "proofProfileRead" "iori-projection-proof-profile"
+                             "reconcileMetadata" "iori-projection-reconcile-metadata" "reconcileProfileRead" "iori-projection-reconcile-profile" -}}
+  {{- $issued := include "iori.openbaoD5Certificate" (dict "namespace" "prt-iori" "role" $role
+                        "issuer" "openbao-projection-client-ca" "keys" (list "tls.crt")) | mustFromJson -}}
+  {{- $_ := set $certificates $key (get $issued.files "tls.crt") -}}
+{{- end -}}
+{{- $projection := dict "enabled" true "closedBootstrap" true "humanIdentityLookup" true "humanRoleActivation" true
+                       "installationId" (get $humanConfig "installationId") "profileDigest" $profileDigest "certificates" $certificates -}}
+{{- dict "projection" $projection "materialUID" $ca.uid "jwtUID" $jwtMetadata.uid | toJson -}}
+{{- end -}}
+
+
+{{- define "iori.openbaoD5Certificate" -}}
+{{- $name := printf "iori-kind-%s" .role -}}
+{{- $issuer := printf "iori-kind-%s" .issuer -}}
+{{- $namespace := .namespace -}}
+{{- $uidPattern := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
+{{- $zeroUID := "00000000-0000-0000-0000-000000000000" -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" $namespace $name -}}
+{{- $certMetadata := $certificate.metadata | default dict -}}
+{{- $certAnnotations := $certMetadata.annotations | default dict -}}
+{{- $certLabels := $certMetadata.labels | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $issuerRef := get $spec "issuerRef" | default dict -}}
+{{- $ready := false -}}
+{{- range $condition := (dig "status" "conditions" (list) $certificate) -}}
+  {{- if and (eq $condition.type "Ready") (eq $condition.status "True")
+              (or (not (hasKey $condition "observedGeneration")) (eq (toString $condition.observedGeneration) (toString $certMetadata.generation))) -}}
+    {{- $ready = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and $ready (eq $certificate.apiVersion "cert-manager.io/v1") (eq $certificate.kind "Certificate")
+                (eq $certMetadata.name $name) (eq $certMetadata.namespace $namespace) (not $certMetadata.deletionTimestamp)
+                (regexMatch $uidPattern ($certMetadata.uid | default "")) (ne $certMetadata.uid $zeroUID)
+                (eq (get $certLabels "app.kubernetes.io/managed-by") "Helm")
+                (eq (get $certAnnotations "meta.helm.sh/release-name") "iori-kind-certificates")
+                (eq (get $certAnnotations "meta.helm.sh/release-namespace") $namespace)
+                (eq (get $spec "secretName") $name) (eq (get $spec "commonName") .role)
+                (eq ($spec.isCA | default false) (.ca | default false))
+                (eq $issuerRef.name $issuer) (eq $issuerRef.kind "Issuer") (eq $issuerRef.group "cert-manager.io")) -}}
+  {{- fail (printf "openbao-d5-bootstrap requires Ready Helm-owned Certificate %s/%s" $namespace $name) -}}
+{{- end -}}
+{{- $secret := lookup "v1" "Secret" $namespace $name -}}
+{{- $metadata := $secret.metadata | default dict -}}
+{{- $annotations := $metadata.annotations | default dict -}}
+{{- if not (and $secret (eq $secret.apiVersion "v1") (eq $secret.kind "Secret") (eq $secret.type "kubernetes.io/tls")
+                (kindIs "map" $secret.data) (eq $metadata.name $name) (eq $metadata.namespace $namespace) (not $metadata.deletionTimestamp)
+                (regexMatch $uidPattern ($metadata.uid | default "")) (ne $metadata.uid $zeroUID)
+                (eq (get $annotations "cert-manager.io/certificate-name") $name)
+                (eq (get $annotations "cert-manager.io/issuer-name") $issuer)
+                (eq (get $annotations "cert-manager.io/issuer-kind") "Issuer")
+                (eq (get $annotations "cert-manager.io/issuer-group") "cert-manager.io")
+                (eq (get $annotations "iori.pro-robotech.io/certificate-role") .role)
+                (eq (get $annotations "iori.pro-robotech.io/certificate-release") "iori-kind-certificates")
+                (eq (get $annotations "iori.pro-robotech.io/certificate-namespace") $namespace)) -}}
+  {{- fail (printf "openbao-d5-bootstrap requires cert-manager TLS Secret %s/%s" $namespace $name) -}}
+{{- end -}}
+{{- $files := dict -}}
+{{- range $key := .keys -}}
+  {{- $encoded := get $secret.data $key -}}
+  {{- if not (and (kindIs "string" $encoded) $encoded (eq $encoded (b64enc (b64dec $encoded)))) -}}
+    {{- fail (printf "openbao-d5-bootstrap requires canonical %s in %s/%s" $key $namespace $name) -}}
+  {{- end -}}
+  {{- $_ := set $files $key (b64dec $encoded) -}}
+{{- end -}}
+{{- dict "uid" $metadata.uid "files" $files | toJson -}}
+{{- end -}}

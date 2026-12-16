@@ -1,0 +1,277 @@
+{{- $name := "iori-launch-publisher" -}}
+{{- $signer := printf "%s-signer" $name -}}
+{{- $issuer := printf "%s-selfsigned" $name -}}
+{{- $namespace := "prt-zot" -}}
+{{- if not (and .Release.IsInstall (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
+  {{- fail "Carrier publication requires a fresh iori-launch-publisher release in prt-zot" -}}
+{{- end -}}
+{{- $adapter := required "launch-publisher.adapterImage is required" .Values.adapterImage -}}
+{{- $tooling := required "launch-publisher.toolingImage is required" .Values.toolingImage -}}
+{{- range list $adapter $tooling -}}
+  {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` .) -}}
+    {{- fail "launch-publisher adapter and tooling images must be pinned by digest" -}}
+  {{- end -}}
+{{- end -}}
+{{- $source := required "launch-publisher.source.image is required" .Values.source.image -}}
+{{- if not (regexMatch `^[a-z0-9.-]+:[1-9][0-9]{0,4}/iori/iori-launch-init@sha256:[a-f0-9]{64}$` $source) -}}
+  {{- fail "launch-publisher requires the exact digest-pinned carrier in a trusted bootstrap OCI registry" -}}
+{{- end -}}
+{{- $authority := first (splitList "/" $source) -}}
+{{- $host := first (splitList ":" $authority) -}}
+{{- $sourcePort := last (splitList ":" $authority) | int -}}
+{{- if or (eq $authority "zot.prt-zot.svc.cluster.local:5000") (gt $sourcePort 65535) -}}
+  {{- fail "launch-publisher requires a separate bootstrap registry and a valid TLS port" -}}
+{{- end -}}
+{{- $sourceIP := required "launch-publisher.source.ip requires the bootstrap registry's egress IP" .Values.source.ip -}}
+{{- $sourceCA := required "launch-publisher.source.caPEM is required" .Values.source.caPEM -}}
+{{- if not (contains "-----BEGIN CERTIFICATE-----" $sourceCA) -}}
+  {{- fail "launch-publisher.source.caPEM must contain the bootstrap registry's public PEM CA" -}}
+{{- end -}}
+{{- $zotCA := lookup "v1" "ConfigMap" $namespace "zot-ca" -}}
+{{- if not (and $zotCA (not $zotCA.metadata.deletionTimestamp) (get ($zotCA.data | default dict) "ca.crt")) -}}
+  {{- fail "launch-publisher requires the installed public Zot CA" -}}
+{{- end -}}
+{{- $kube := lookup "v1" "Service" "default" "kubernetes" -}}
+{{- $apiIP := dig "spec" "clusterIP" "" $kube -}}
+{{- $apiPort := 0 -}}
+{{- range (dig "spec" "ports" (list) $kube) -}}
+  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
+    {{- $apiPort = int .targetPort -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and $apiIP (gt $apiPort 0)) -}}
+  {{- fail "launch-publisher requires the installed default/kubernetes HTTPS Service" -}}
+{{- end -}}
+{{- $apiBackends := dict -}}
+{{- $slices := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "" -}}
+{{- range $slices.items -}}
+  {{- if and (eq (dig "metadata" "labels" "kubernetes.io/service-name" "" .) "kubernetes") (not .metadata.deletionTimestamp) -}}
+    {{- $validPort := false -}}
+    {{- range .ports -}}
+      {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) $apiPort) -}}
+        {{- $validPort = true -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if $validPort -}}
+      {{- range .endpoints -}}
+        {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+          {{- range .addresses -}}
+            {{- $_ := set $apiBackends . $apiPort -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne (len $apiBackends) 1 -}}
+  {{- fail "launch-publisher requires exactly one Ready Kubernetes Service backend" -}}
+{{- end -}}
+{{- $zot := lookup "v1" "Service" $namespace "zot" -}}
+{{- $zotIP := dig "spec" "clusterIP" "" $zot -}}
+{{- if not $zotIP -}}
+  {{- fail "launch-publisher requires the installed prt-zot/zot Service" -}}
+{{- end -}}
+{{- $targets := list (dict "ip" $sourceIP "port" $sourcePort) (dict "ip" $apiIP "port" 443)
+                      (dict "ip" (first (keys $apiBackends)) "port" $apiPort) (dict "ip" $zotIP "port" 5000) -}}
+{{- $egress := list -}}
+{{- range $target := $targets -}}
+  {{- $bits := 32 -}}
+  {{- if and (contains ":" $target.ip) (regexMatch `^[0-9a-f:]+$` $target.ip) -}}
+    {{- $bits = 128 -}}
+  {{- else if not (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}$` $target.ip) -}}
+    {{- fail "launch-publisher egress pins must be literal IP addresses" -}}
+  {{- end -}}
+  {{- $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" (printf "%s/%d" $target.ip $bits))))
+      "ports" (list (dict "protocol" "TCP" "port" $target.port))) -}}
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuer }}
+  namespace: {{ $namespace }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $signer }}
+  namespace: {{ $namespace }}
+spec:
+  secretName: {{ $signer }}
+  issuerRef: {group: cert-manager.io, kind: Issuer, name: {{ $issuer }}}
+  commonName: {{ $signer }}
+  privateKey: {algorithm: ECDSA, size: 256, encoding: PKCS8, rotationPolicy: Never}
+  usages: [digital signature, code signing]
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ $name }}
+    meta.helm.sh/release-namespace: {{ $namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  install.json: {{ dict "version" 1 "action" "install-binary" | mustToJson | quote }}
+  publish.json: {{ dict "version" 1 "action" "publish" "source" $source "apiServiceIp" $apiIP | mustToJson | quote }}
+  source-ca.crt: {{ $sourceCA | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $name }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    {{- $egress | toYaml | nindent 4 }}
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: zot, app.kubernetes.io/instance: zot}
+      ports: [{protocol: TCP, port: 5000}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 540
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: {{ $name }}}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      hostAliases:
+        - {ip: {{ $sourceIP | quote }}, hostnames: [{{ $host | quote }}]}
+      nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: stage-adapter
+          image: {{ $adapter | quote }}
+          args: [kind-publisher, --config, /inputs/config/install.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: config, mountPath: /inputs/config, readOnly: true}
+            - {name: work, mountPath: /work}
+      containers:
+        - name: publisher
+          image: {{ $tooling | quote }}
+          command: [/work/iori-adapter]
+          args: [kind-publisher, --config, /inputs/config/publish.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 384Mi}
+          volumeMounts:
+            - {name: config, mountPath: /inputs/config, readOnly: true}
+            - {name: source-ca, mountPath: /inputs/source, readOnly: true}
+            - {name: zot-ca, mountPath: /inputs/zot, readOnly: true}
+            - {name: signer, mountPath: /inputs/signer, readOnly: true}
+            - {name: zot-identity, mountPath: /inputs/zot-identity, readOnly: true}
+            - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
+            - {name: work, mountPath: /work}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+            defaultMode: 0440
+            items: [{key: install.json, path: install.json}, {key: publish.json, path: publish.json}]
+        - name: source-ca
+          configMap:
+            name: {{ $name }}-config
+            items: [{key: source-ca.crt, path: ca.crt}]
+        - name: zot-ca
+          configMap:
+            name: zot-ca
+            items: [{key: ca.crt, path: ca.crt}]
+        - name: signer
+          secret:
+            secretName: {{ $signer }}
+            defaultMode: 0440
+            items: [{key: tls.key, path: tls.key}, {key: tls.crt, path: tls.crt}]
+        - name: zot-identity
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: https://zot.prt-zot.svc.cluster.local:5000/platform-publisher
+                  expirationSeconds: 600
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        - name: work
+          emptyDir: {medium: Memory, sizeLimit: 256Mi}

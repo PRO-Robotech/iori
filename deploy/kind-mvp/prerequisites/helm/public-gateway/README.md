@@ -9,6 +9,16 @@
 | `ioriRegistrationLogin` | `iori-registration-login` | `prt-iori` |
 | `kanameAuth` | `kaname-auth` | `prt-kaname` |
 
+На Kind сначала установите `iori-kind-certificates` в `prt-envoy` и дождитесь `Ready` у `Certificate/iori-kind-public-gateway`. Затем установите Gateway с общим TLS Secret того же имени для трёх HTTPS-слушателей Iori на `443` и issuer Kaname на `9096`.
+
+```bash
+helm install public-gw "$prereq/helm/public-gateway" -n prt-envoy --wait --set kindMaterials=true
+```
+
+Чарт сверяет четыре DNS-имени установленного Certificate с каноническими именами Kind. Закрытый ключ читает Envoy из TLS Secret cert-manager по `certificateRefs`.
+
+## Другие установки
+
 Задайте `hostname` и `tlsSecret` для Iori API и Kaname. Для отдельных адресов входа заполните соответствующие параметры Iori. Используйте разные DNS-имена. Укажите `port`, если опубликованный HTTPS origin использует порт, отличный от `443`. Для профиля Kind порт issuer Kaname равен `9096`.
 
 ```yaml

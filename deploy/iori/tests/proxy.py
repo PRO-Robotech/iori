@@ -3,6 +3,7 @@
 
 from base64 import b64decode, b64encode
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -64,6 +65,7 @@ def kube_documents():
         ],
         "iori.pro-robotech.io/v1alpha1": [("waladmissions", "WALAdmission", True)],
         "postgresql.cnpg.io/v1": [("clusters", "Cluster", True)],
+        "cert-manager.io/v1": [("certificates", "Certificate", True), ("issuers", "Issuer", True)],
         "gateway.envoyproxy.io/v1alpha1": [("envoyproxies", "EnvoyProxy", True)],
         "gateway.networking.k8s.io/v1": [("gateways", "Gateway", True), ("httproutes", "HTTPRoute", True), ("tlsroutes", "TLSRoute", True),
                                          ("backendtlspolicies", "BackendTLSPolicy", True)],
@@ -366,7 +368,7 @@ class ProxyRenderTests(unittest.TestCase):
             "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings",
             "WALAdmission": "waladmissions", "Cluster": "clusters", "ConfigMap": "configmaps",
             "Pod": "pods", "PersistentVolumeClaim": "persistentvolumeclaims",
-            "Service": "services", "Deployment": "deployments", "Secret": "secrets",
+            "Service": "services", "Deployment": "deployments", "Secret": "secrets", "Certificate": "certificates",
         }[kind]
         prefix = "/api/v1" if document["apiVersion"] == "v1" else "/apis/" + document["apiVersion"]
         meta = document["metadata"]
@@ -602,7 +604,27 @@ class ProxyRenderTests(unittest.TestCase):
                     "closedBootstrap": True, "subjects": {}, "workloads": {},
                     "verifier": {"role": verifier, "policy": verifier, "commonName": verifier, "certificate": cert(verifier)}}
         add_source("ConfigMap", "openbao-ca", "openbao-materials", {"ca.crt": cert("openbao-ca")})
-        add_source("Secret", "openbao-tls", "openbao-materials", {"ca.crt": cert("openbao-ca"), "tls.crt": cert("openbao")})
+        now = datetime.now(timezone.utc)
+        self.add_installed_resource("Certificate", {
+            "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
+            "metadata": {"name": "iori-kind-openbao", "namespace": "prt-openbao", "uid": UID, "generation": 2},
+            "spec": {"secretName": "openbao-tls", "dnsNames": ["openbao.prt-openbao.svc.cluster.local"],
+                     "usages": ["server auth"],
+                     "issuerRef": {"name": "iori-kind-openbao-ca", "kind": "Issuer", "group": "cert-manager.io"}},
+            "status": {"notBefore": (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "notAfter": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                       "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]},
+        }, "iori-kind-certificates")
+        self.add_installed_resource("Secret", {
+            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
+            "metadata": {"name": "openbao-tls", "namespace": "prt-openbao", "uid": UID, "resourceVersion": "1",
+                         "annotations": {"cert-manager.io/certificate-name": "iori-kind-openbao",
+                                         "cert-manager.io/issuer-name": "iori-kind-openbao-ca",
+                                         "cert-manager.io/issuer-kind": "Issuer", "cert-manager.io/issuer-group": "cert-manager.io"}},
+            "data": {key: b64encode(value.encode()).decode() for key, value in {
+                "ca.crt": cert("openbao-ca"), "tls.crt": cert("openbao"), "tls.key": "fixture-serving-key-must-not-project",
+            }.items()},
+        }, None)
         add_source("Secret", "openbao-iori-projection-verifier", "openbao-d5-bootstrap",
                    {"tls.crt": cert(verifier), "tls.key": "fixture-verifier-key"})
         add_source("ConfigMap", "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", {
@@ -1910,6 +1932,42 @@ class ProxyRenderTests(unittest.TestCase):
         config["vault"]["openBao"]["tokenTtlSeconds"] = 10
         reconcile["configurationJSON"] = json.dumps(config)
         self.render(values, release="iori", expected="reconcile openBao.tokenTtlSeconds differs from the installed OpenBao JWT profile")
+
+    def test_vault_projection_uses_only_the_current_cert_manager_serving_identity(self):
+        values = self.install_vault_fixture()
+        certificate_path = "/apis/cert-manager.io/v1/namespaces/prt-openbao/certificates/iori-kind-openbao"
+        secret_path = "/api/v1/namespaces/prt-openbao/secrets/openbao-tls"
+        certificate = deepcopy(self.server.documents[certificate_path])
+        secret = deepcopy(self.server.documents[secret_path])
+        rendered = self.render(values, release="iori")
+        rendered_text = json.dumps(list(rendered.values()))
+        self.assertNotIn("fixture-serving-key-must-not-project", rendered_text)
+        self.assertNotIn(secret["data"]["tls.key"], rendered_text)
+
+        for fault, message in (
+            ("stale", "Ready current OpenBao serving Certificate"),
+            ("expired", "valid lifetime"),
+            ("other-secret", "exact OpenBao serving Certificate and Issuer"),
+            ("other-issuer", "matching OpenBao serving Secret"),
+            ("other-ca", "exact installed OpenBao certificate and subject profile"),
+        ):
+            with self.subTest(fault=fault):
+                bad_certificate, bad_secret = deepcopy(certificate), deepcopy(secret)
+                if fault == "stale":
+                    bad_certificate["status"]["conditions"][0]["observedGeneration"] = 1
+                elif fault == "expired":
+                    bad_certificate["status"]["notAfter"] = "2000-01-01T00:00:00Z"
+                elif fault == "other-secret":
+                    bad_certificate["spec"]["secretName"] = "other"
+                elif fault == "other-issuer":
+                    bad_secret["metadata"]["annotations"]["cert-manager.io/issuer-name"] = "other"
+                else:
+                    bad_secret["data"]["ca.crt"] = b64encode(b"different CA").decode()
+                self.server.documents[certificate_path] = bad_certificate
+                self.server.documents[secret_path] = bad_secret
+                self.render(values, release="iori", expected=message)
+        self.server.documents[certificate_path] = certificate
+        self.server.documents[secret_path] = secret
 
     def test_vault_projection_uses_only_the_installed_human_policy_profile(self):
         values = self.install_vault_fixture()

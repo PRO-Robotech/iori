@@ -4,6 +4,7 @@
 import argparse
 import base64
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -17,6 +18,8 @@ import yaml
 
 CHART = Path(__file__).resolve().parents[1]
 ENVOY_VALUES = CHART.parents[1] / "envoy-gateway.yaml"
+CERTIFICATES = CHART.parent / "kind-certificates"
+CA_NAME = "iori-kind-envoy-ca"
 ARCHIVE_DIGEST = "dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc3148"
 CONTROLLER_IMAGE = "docker.io/envoyproxy/gateway:v1.10.1@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd"
 PROXY_IMAGE = "docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
@@ -48,87 +51,180 @@ def rendered(*args):
     return [doc for doc in yaml.safe_load_all(run("helm", "template", *args)) if doc]
 
 
-def verify_materials(objects, path):
-    require(all(doc["kind"] == "Secret" and doc["metadata"]["namespace"] == NAMESPACE
-                and doc["metadata"]["labels"]["control-plane"] == "envoy-gateway"
-                and doc["immutable"] is True for doc in objects), "unexpected Envoy materials object")
-    secrets = {doc["metadata"]["name"]: doc for doc in objects}
-    require(len(objects) == 4 and secrets.keys() == TLS_SECRETS | {HMAC_SECRET}, "wrong Envoy Secret names")
-    hmac = secrets[HMAC_SECRET]
-    require(hmac["type"] == "Opaque" and set(hmac["data"]) == {"hmac-secret"}
-            and len(base64.b64decode(hmac["data"]["hmac-secret"], validate=True)) == 32, "wrong OIDC HMAC shape")
-    ca = path / "ca.crt"
-    common_ca = secrets["envoy-gateway"]["data"]["ca.crt"]
-    ca.write_bytes(base64.b64decode(common_ca, validate=True))
+def ready_status():
+    now = datetime.now(timezone.utc)
+    return {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
+            "notBefore": (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "notAfter": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def encode(files):
+    return {name: base64.b64encode(file.read_bytes()).decode() for name, file in files.items()}
+
+
+def cert_manager_fixture(path):
+    # The separate readiness Job needs live Kubernetes discovery. Keep the
+    # actual Certificate declarations and their inventory for this offline render.
+    declarations = path / "cert-manager-declarations"
+    shutil.copytree(CERTIFICATES, declarations, ignore=shutil.ignore_patterns("tests", "readiness.yaml"))
+    objects = rendered("iori-kind-certificates", declarations, "-n", NAMESPACE)
+    certificates = {doc["metadata"]["name"]: doc for doc in objects if doc["kind"] == "Certificate"}
+    issuer = next(doc for doc in objects if doc["kind"] == "Issuer" and doc["metadata"]["name"] == CA_NAME)
+    require(issuer["metadata"]["namespace"] == NAMESPACE and issuer["spec"] == {"ca": {"secretName": CA_NAME}},
+            "Envoy has a different cert-manager CA Issuer")
+    require(certificates[CA_NAME]["spec"]["isCA"] is True and
+            set(certificates[CA_NAME]["spec"]["usages"]) == {"cert sign", "crl sign", "server auth", "client auth"} and
+            certificates[CA_NAME]["spec"]["issuerRef"]["name"] == "iori-kind-selfsigned" and
+            certificates[CA_NAME]["spec"]["secretName"] == CA_NAME,
+            "the released Envoy root does not authorize server and client TLS")
+    ca_config = path / "ca.cnf"
+    ca_config.write_text("""[req]
+  prompt = no
+  distinguished_name = dn
+  x509_extensions = ca
+[dn]
+  CN = envoy-ca
+[ca]
+  basicConstraints = critical, CA:TRUE
+  keyUsage = critical, keyCertSign, cRLSign
+  extendedKeyUsage = serverAuth, clientAuth
+  subjectKeyIdentifier = hash
+  authorityKeyIdentifier = keyid:always
+""")
+    ca, ca_key = path / "ca.pem", path / "ca.key"
+    run("openssl", "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        "-noenc", "-days", "2", "-config", ca_config, "-keyout", ca_key, "-out", ca)
     run("openssl", "verify", "-x509_strict", "-check_ss_sig", "-CAfile", ca, ca)
-    keys = set()
-    for name in TLS_SECRETS:
-        material = secrets[name]
-        require(material["type"] == "kubernetes.io/tls" and set(material["data"]) == TLS_KEYS
-                and material["data"]["ca.crt"] == common_ca, f"wrong shared CA or TLS shape for {name}")
-        certificate, private_key = path / f"{name}.crt", path / f"{name}.key"
-        for file, field in ((certificate, "tls.crt"), (private_key, "tls.key")):
-            file.write_bytes(base64.b64decode(material["data"][field], validate=True))
-        names = run("openssl", "x509", "-in", certificate, "-noout", "-ext", "subjectAltName").decode()
-        actual = {value.strip() for value in "".join(names.splitlines()[1:]).split(",")}
-        expected = CONTROLLER_NAMES if name == "envoy-gateway" else {"*.prt-envoy"}
-        require(actual == {f"DNS:{host}" for host in expected}, f"unexpected DNS SANs for {name}")
-        if name == "envoy-gateway":
-            for host in sorted(expected):
-                run("openssl", "verify", "-x509_strict", "-CAfile", ca, "-purpose", "sslserver",
-                    "-verify_hostname", host, certificate)
+
+    secrets = {}
+    for index, secret in enumerate([CA_NAME, *sorted(TLS_SECRETS)], 2):
+        name = CA_NAME if secret == CA_NAME else f"iori-kind-{secret}"
+        certificate = certificates[name]
+        certificate["metadata"].update(uid=f"certificate-fixture-{index}", generation=2)
+        certificate["status"] = ready_status()
+        spec = certificate["spec"]
+        issuer_ref = spec["issuerRef"]
+        require(issuer_ref == {"name": "iori-kind-selfsigned" if secret == CA_NAME else CA_NAME,
+                               "kind": "Issuer", "group": "cert-manager.io"} and
+                spec["secretName"] == secret and certificate["metadata"]["namespace"] == NAMESPACE,
+                f"incorrect released Certificate identity for {secret}")
+        template = spec["secretTemplate"]
+        metadata = {"name": secret, "namespace": NAMESPACE, "uid": f"secret-fixture-{index}",
+                    "labels": template.get("labels", {}), "annotations": dict(template["annotations"], **{
+                        "cert-manager.io/certificate-name": name, "cert-manager.io/issuer-name": issuer_ref["name"],
+                        "cert-manager.io/issuer-kind": issuer_ref["kind"], "cert-manager.io/issuer-group": issuer_ref["group"],
+                    })}
+        if secret == CA_NAME:
+            material = encode({"tls.crt": ca, "tls.key": ca_key})
         else:
-            run("openssl", "verify", "-x509_strict", "-CAfile", ca, "-purpose", "sslclient", certificate)
-        public_key = run("openssl", "pkey", "-in", private_key, "-pubout")
-        require(public_key == run("openssl", "x509", "-in", certificate, "-noout", "-pubkey"), f"wrong TLS key for {name}")
-        keys.add(public_key)
-    require(len(keys) == len(TLS_SECRETS), "Envoy roles reuse a TLS key")
-    return secrets
+            expected = CONTROLLER_NAMES if secret == "envoy-gateway" else {"*.prt-envoy"}
+            common_name = "envoy-gateway" if secret == "envoy-gateway" else "*"
+            require(set(spec["dnsNames"]) == expected and spec["commonName"] == common_name and
+                    set(spec["usages"]) == {"digital signature", "server auth", "client auth"} and
+                    metadata["labels"].get("control-plane") == "envoy-gateway", f"wrong names or purposes for {secret}")
+            leaf, key, csr, config = (path / f"{secret}.{suffix}" for suffix in ("crt", "key", "csr", "cnf"))
+            config.write_text("basicConstraints = critical, CA:FALSE\nkeyUsage = critical, digitalSignature\n"
+                              "extendedKeyUsage = serverAuth, clientAuth\nsubjectKeyIdentifier = hash\n"
+                              "authorityKeyIdentifier = keyid:always\nsubjectAltName = " +
+                              ",".join(f"DNS:{dns}" for dns in sorted(expected)) + "\n")
+            run("openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc",
+                "-subj", f"/CN={common_name}", "-keyout", key, "-out", csr)
+            run("openssl", "x509", "-req", "-in", csr, "-CA", ca, "-CAkey", ca_key,
+                "-set_serial", str(index), "-days", "1", "-extfile", config, "-out", leaf)
+            detail = run("openssl", "x509", "-in", leaf, "-noout", "-ext", "subjectAltName").decode()
+            actual = {part.strip() for part in "".join(detail.splitlines()[1:]).split(",")}
+            require(actual == {f"DNS:{dns}" for dns in expected}, f"unexpected TLS SANs for {secret}")
+            if secret == "envoy-gateway":
+                for dns in sorted(expected):
+                    run("openssl", "verify", "-x509_strict", "-CAfile", ca, "-purpose", "sslserver",
+                        "-verify_hostname", dns, leaf)
+            else:
+                run("openssl", "verify", "-x509_strict", "-CAfile", ca, "-purpose", "sslserver", leaf)
+            run("openssl", "verify", "-x509_strict", "-CAfile", ca, "-purpose", "sslclient", leaf)
+            require(run("openssl", "pkey", "-in", key, "-pubout") == run("openssl", "x509", "-in", leaf, "-noout", "-pubkey"),
+                    f"wrong TLS key for {secret}")
+            material = encode({"tls.crt": leaf, "tls.key": key, "ca.crt": ca})
+        secrets[secret] = {"apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls",
+                           "metadata": metadata, "data": material}
+    require(len({secrets[name]["data"]["tls.key"] for name in TLS_SECRETS | {CA_NAME}}) == 4 and
+            all(set(secrets[name]["data"]) == TLS_KEYS for name in TLS_SECRETS), "Envoy TLS key or field inventory changed")
+
+    issuer["metadata"].update(uid="issuer-fixture", generation=2)
+    issuer["status"] = ready_status()
+    secrets[HMAC_SECRET] = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque", "immutable": True,
+        "metadata": {"name": HMAC_SECRET, "namespace": NAMESPACE, "uid": "hmac-fixture",
+                     "labels": {"app.kubernetes.io/managed-by": "Helm", "control-plane": "envoy-gateway"},
+                     "annotations": {"meta.helm.sh/release-name": "iori-kind-certificates",
+                                     "meta.helm.sh/release-namespace": NAMESPACE,
+                                     "iori.pro-robotech.io/key-source": "cert-manager.io"}},
+        "data": {"hmac-secret": base64.b64encode(bytes(range(32))).decode()},
+    }
+    return {"certificates": certificates, "secrets": secrets, "issuer": issuer}
 
 
-def verify_reuse(secrets, path):
-    # Helm's client-only renderer has no lookup backend. Substitute the four
-    # GET responses in a temporary copy of the provider chart to exercise the
-    # unchanged readback and refusal logic with the actual generated materials.
+def verify_provider(snapshot, path):
+    # A temporary copy replaces only the API lookups with these API objects.
     fixture_chart = path / "lookup-fixture"
     shutil.copytree(CHART, fixture_chart, ignore=shutil.ignore_patterns("tests"))
     template = fixture_chart / "templates/envoy.yaml"
     source = template.read_text()
-    lookup = 'lookup "v1" "Secret" $.Release.Namespace $name'
-    require(source.count(lookup) == 1, "Envoy Secret lookup changed")
-    template.write_text(source.replace(lookup, "get $.Values.lookupFixture $name"))
+    for lookup, replacement in (
+        ('lookup "cert-manager.io/v1" "Certificate" "prt-envoy" $name', 'get .fixture.certificates $name'),
+        ('lookup "cert-manager.io/v1" "Issuer" "prt-envoy" $caName', '$.Values.lookupFixture.issuer'),
+        ('lookup "v1" "Secret" "prt-envoy" $secret', 'get $.Values.lookupFixture.secrets $secret'),
+        ('lookup "v1" "Secret" "prt-envoy" $hmacName', 'get $.Values.lookupFixture.secrets $hmacName'),
+    ):
+        require(source.count(lookup) == 1, "the scoped Envoy resource lookup changed")
+        source = source.replace(lookup, replacement)
+    source = source.replace('(dict "name" $caName', '(dict "fixture" $.Values.lookupFixture "name" $caName')
+    source = source.replace('(dict "name" $certificateName', '(dict "fixture" $.Values.lookupFixture "name" $certificateName')
+    template.write_text(source)
     schema = fixture_chart / "values.schema.json"
     config = json.loads(schema.read_bytes())
     config["properties"]["lookupFixture"] = {"type": "object"}
     schema.write_text(json.dumps(config))
-    snapshot = deepcopy(secrets)
-    for item in snapshot.values():
-        meta = item["metadata"]
-        meta["uid"] = "48f55f2e-bd04-43ad-b008-96eca896ae26"
-        meta["labels"]["app.kubernetes.io/managed-by"] = "Helm"
-        meta["annotations"]["meta.helm.sh/release-name"] = RELEASE
-        meta["annotations"]["meta.helm.sh/release-namespace"] = NAMESPACE
     values = path / "lookup-fixture.private.json"
-    values.write_text(json.dumps({"lookupFixture": snapshot}))
     args = (RELEASE, fixture_chart, "-n", NAMESPACE, "--set", "profile=envoy", "-f", values)
-    reused = {doc["metadata"]["name"]: doc for doc in rendered(*args)}
-    require(reused == secrets, "reuse changed the installed Envoy credentials")
+    values.write_text(json.dumps({"lookupFixture": snapshot}))
+    require(rendered(*args) == [], "Envoy materials must validate installed credentials without creating or copying them")
 
-    cases = ("foreign", "partial", "cross-signed", "changed-key")
-    for case in cases:
+    for case, error in (
+        ("foreign", "cert-manager-owned TLS Secret"), ("partial", "immutable 32-byte"),
+        ("cross-signed", "shared cert-manager CA"), ("changed-key", "separate private keys"),
+        ("wrong-issuer", "exact cert-manager Issuer"), ("stale-issuer", "CA Issuer to be Ready"),
+        ("stale-certificate", "at its current generation"), ("expired", "valid lifetime"),
+        ("wrong-san", "exact Secret, Issuer, SANs and key usages"),
+        ("wrong-usage", "exact Secret, Issuer, SANs and key usages"),
+        ("short-hmac", "immutable 32-byte"), ("hmac-owner", "immutable 32-byte"),
+    ):
         incompatible = deepcopy(snapshot)
+        controller = incompatible["certificates"]["iori-kind-envoy-gateway"]
+        envoy = incompatible["secrets"]["envoy"]
+        hmac = incompatible["secrets"][HMAC_SECRET]
         if case == "foreign":
-            incompatible["envoy"]["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other-release"
-            error = "expected immutable material owned by this release"
+            envoy["metadata"]["annotations"]["iori.pro-robotech.io/certificate-release"] = "other-release"
         elif case == "partial":
-            del incompatible[HMAC_SECRET]
-            error = "Cannot reuse an incomplete set"
+            del incompatible["secrets"][HMAC_SECRET]
         elif case == "cross-signed":
-            incompatible["envoy"]["data"]["ca.crt"] = snapshot["envoy-gateway"]["data"]["tls.crt"]
-            error = "expected the shared CA"
-        else:
-            incompatible["envoy"]["data"]["tls.key"] = snapshot["envoy-rate-limit"]["data"]["tls.key"]
-            error = "differ from the sealed v1.10.1 set"
+            envoy["data"]["ca.crt"] = snapshot["secrets"]["envoy-gateway"]["data"]["tls.crt"]
+        elif case == "changed-key":
+            envoy["data"]["tls.key"] = snapshot["secrets"]["envoy-rate-limit"]["data"]["tls.key"]
+        elif case == "wrong-issuer":
+            incompatible["issuer"]["spec"]["ca"]["secretName"] = "other-ca"
+        elif case == "stale-issuer":
+            incompatible["issuer"]["status"]["conditions"][0]["observedGeneration"] = 1
+        elif case == "stale-certificate":
+            controller["status"]["conditions"][0]["observedGeneration"] = 1
+        elif case == "expired":
+            controller["status"]["notAfter"] = "2000-01-01T00:00:00Z"
+        elif case == "wrong-san":
+            controller["spec"]["dnsNames"] = ["wrong.example"]
+        elif case == "wrong-usage":
+            controller["spec"]["usages"] = ["server auth"]
+        elif case == "short-hmac":
+            hmac["data"]["hmac-secret"] = base64.b64encode(b"short").decode()
+        elif case == "hmac-owner":
+            hmac["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other-release"
         values.write_text(json.dumps({"lookupFixture": incompatible}))
         run("helm", "template", *args, expected_error=error)
 
@@ -139,8 +235,8 @@ def verify_upstream(archive):
     hooks = rendered(*args)
     require(any(doc["kind"] == "Job" and "pre-install" in doc["metadata"]["annotations"]["helm.sh/hook"]
                 for doc in hooks), "the expected upstream certgen hook has changed")
-    objects = rendered(*args, "--no-hooks", "--set",
-                       "topologyInjector.enabled=false,config.envoyGateway.provider.kubernetes.proxyTopologyInjector.disabled=true")
+    # The install uses the same values plus the standard Helm --no-hooks flag.
+    objects = rendered(*args, "--no-hooks")
     require(all(doc["kind"] not in {"Job", "CronJob", "MutatingWebhookConfiguration"}
                 and "helm.sh/hook" not in doc["metadata"].get("annotations", {})
                 and "-certgen" not in doc["metadata"]["name"] for doc in objects),
@@ -166,13 +262,13 @@ def main():
     with tempfile.TemporaryDirectory(prefix="iori-envoy-materials.") as directory:
         path = Path(directory)
         materials = (RELEASE, CHART, "-n", NAMESPACE, "--set", "profile=envoy")
-        secrets = verify_materials(rendered(*materials), path)
-        verify_reuse(secrets, path)
+        run("helm", "template", *materials, expected_error="Envoy requires Certificate")
+        verify_provider(cert_manager_fixture(path), path)
         verify_upstream(args.upstream_chart)
         run("helm", "template", *materials, "--is-upgrade", expected_error="require an install in prt-envoy")
         run("helm", "template", RELEASE, CHART, "-n", "default", "--set", "profile=envoy",
             expected_error="require an install in prt-envoy")
-    print("Envoy TLS, HMAC, material reuse and upstream Helm render passed")
+    print("Envoy cert-manager TLS, projected HMAC and upstream Helm render passed")
 
 
 if __name__ == "__main__":

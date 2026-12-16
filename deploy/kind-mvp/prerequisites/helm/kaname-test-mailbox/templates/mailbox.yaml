@@ -1,5 +1,51 @@
+{{- define "kaname-test-mailbox.checkKindCertificate" -}}
+{{- $name := .name -}}
+{{- $issuer := .issuer -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name | default dict -}}
+{{- $meta := $certificate.metadata | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $issuerRef := $spec.issuerRef | default dict -}}
+{{- if not (and (eq ($meta.name | default "") $name) (eq ($meta.namespace | default "") "prt-kaname")
+                $meta.uid $meta.generation (not $meta.deletionTimestamp) (eq ($spec.secretName | default "") $name)
+                (eq ($issuerRef.name | default "") $issuer) (eq ($issuerRef.kind | default "Issuer") "Issuer")
+                (eq ($issuerRef.group | default "cert-manager.io") "cert-manager.io")) -}}
+  {{- fail (printf "Kind TLS requires Certificate prt-kaname/%s for its exact Secret and Issuer." $name) -}}
+{{- end -}}
+{{- $status := $certificate.status | default dict -}}
+{{- $ready := false -}}
+{{- range $condition := $status.conditions | default list -}}
+  {{- if and (eq $condition.type "Ready") (eq $condition.status "True")
+             (eq (int64 $condition.observedGeneration) (int64 $meta.generation)) -}}
+    {{- $ready = true -}}
+  {{- end -}}
+{{- end -}}
+{{- $format := "2006-01-02T15:04:05Z07:00" -}}
+{{- $now := now | unixEpoch | int64 -}}
+{{- $notBefore := toDate $format ($status.notBefore | default "") | unixEpoch | int64 -}}
+{{- $notAfter := toDate $format ($status.notAfter | default "") | unixEpoch | int64 -}}
+{{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
+  {{- fail (printf "Kind TLS Certificate prt-kaname/%s must be Ready at its current generation with a valid lifetime." $name) -}}
+{{- end -}}
+{{- $secret := lookup "v1" "Secret" "prt-kaname" $name | default dict -}}
+{{- $secretMeta := $secret.metadata | default dict -}}
+{{- $annotations := $secretMeta.annotations | default dict -}}
+{{- if not (and (eq ($secret.type | default "") "kubernetes.io/tls") (not $secret.immutable)
+                (eq ($secretMeta.name | default "") $name) (eq ($secretMeta.namespace | default "") "prt-kaname")
+                $secretMeta.uid (not $secretMeta.deletionTimestamp)
+                (eq (get $annotations "cert-manager.io/certificate-name") $name)
+                (eq (get $annotations "cert-manager.io/issuer-name") $issuer)
+                (eq (get $annotations "cert-manager.io/issuer-kind" | default "Issuer") "Issuer")
+                (eq (get $annotations "cert-manager.io/issuer-group" | default "cert-manager.io") "cert-manager.io")
+                (kindIs "map" $secret.data) (get $secret.data "tls.crt") (get $secret.data "tls.key") (get $secret.data "ca.crt")) -}}
+  {{- fail (printf "Kind TLS requires the cert-manager TLS Secret prt-kaname/%s with a certificate, key and CA." $name) -}}
+{{- end -}}
+{{- end -}}
+
 {{- if not (kindIs "bool" .Values.enabled) -}}
 {{- fail "The synthetic mailbox requires a boolean enabled value." -}}
+{{- end -}}
+{{- if not (kindIs "bool" .Values.kindMaterials) -}}
+{{- fail "The synthetic mailbox requires a boolean kindMaterials value." -}}
 {{- end -}}
 {{- if .Values.enabled -}}
 {{- if ne .Release.Namespace "prt-kaname" -}}
@@ -9,18 +55,30 @@
 {{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
 {{- fail "Mailpit image must be pinned by SHA-256 digest." -}}
 {{- end -}}
-{{- $certificate := required "tls.certificate is required for implicit SMTP TLS." .Values.tls.certificate -}}
-{{- $key := required "tls.privateKey is required for implicit SMTP TLS." .Values.tls.privateKey -}}
+{{- $certificate := .Values.tls.certificate -}}
+{{- $key := .Values.tls.privateKey -}}
+{{- if .Values.kindMaterials -}}
+  {{- if or $certificate $key -}}
+    {{- fail "Mailbox kindMaterials cannot be combined with manually supplied TLS material." -}}
+  {{- end -}}
+  {{- $_ := include "kaname-test-mailbox.checkKindCertificate" (dict "name" "iori-kind-mailbox" "issuer" "iori-kind-kaname-server-ca") -}}
+{{- else -}}
+  {{- $certificate = required "tls.certificate is required for implicit SMTP TLS." $certificate -}}
+  {{- $key = required "tls.privateKey is required for implicit SMTP TLS." $key -}}
+{{- end -}}
 {{- $labels := dict "app.kubernetes.io/name" "kaname-mailbox" "app.kubernetes.io/instance" .Release.Name -}}
+{{- $secret := ternary "kaname-mailbox-send-api" "kaname-mailbox-tls" .Values.kindMaterials -}}
 apiVersion: v1
 kind: Secret
 metadata:
-  name: kaname-mailbox-tls
+  name: {{ $secret }}
   namespace: {{ .Release.Namespace }}
-type: kubernetes.io/tls
+type: {{ ternary "Opaque" "kubernetes.io/tls" .Values.kindMaterials }}
 data:
+  {{- if not .Values.kindMaterials }}
   tls.crt: {{ $certificate | b64enc | quote }}
   tls.key: {{ $key | b64enc | quote }}
+  {{- end }}
   # An undistributed password prevents API injection while preserving inbox reads.
   send-api.htpasswd: {{ htpasswd "mailbox-ingest" (randAlphaNum 48) | b64enc | quote }}
 ---
@@ -136,9 +194,24 @@ spec:
             - {name: tmp, mountPath: /tmp}
       volumes:
         - name: tls
-          secret:
-            secretName: kaname-mailbox-tls
+          {{- if .Values.kindMaterials }}
+          projected:
             defaultMode: 0440
+            sources:
+              - secret:
+                  name: iori-kind-mailbox
+                  items:
+                    - {key: tls.crt, path: tls.crt}
+                    - {key: tls.key, path: tls.key}
+              - secret:
+                  name: {{ $secret }}
+                  items:
+                    - {key: send-api.htpasswd, path: send-api.htpasswd}
+          {{- else }}
+          secret:
+            secretName: {{ $secret }}
+            defaultMode: 0440
+          {{- end }}
         - name: data
           emptyDir:
             sizeLimit: 64Mi

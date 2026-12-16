@@ -1,6 +1,9 @@
 {{- if not (kindIs "bool" .Values.enabled) }}
   {{- fail "kaname-auth-edge.enabled must be a boolean" }}
 {{- end }}
+{{- if not (kindIs "bool" .Values.kindMaterials) }}
+  {{- fail "kaname-auth-edge.kindMaterials must be a boolean" }}
+{{- end }}
 {{- if not (kindIs "bool" .Values.catalogReadsEnabled) }}
   {{- fail "kaname-auth-edge.catalogReadsEnabled must be a boolean" }}
 {{- end }}
@@ -56,8 +59,9 @@
 {{- $catalogReads := or .Values.catalogReadsEnabled $projectGrants.enabled }}
 {{- $stepUp := or $membership.enabled $projectGrants.enabled }}
 {{- $nativeREST := or $catalogReads $membership.enabled .Values.childRegistrationEnabled }}
-{{- $loginTLS := required "loginClientTLSSecret is required" .Values.loginClientTLSSecret }}
-{{- $serverCA := required "kanameServerCAConfigMap is required" .Values.kanameServerCAConfigMap }}
+{{- $materials := include "kaname-auth-edge.materialNames" . | fromJson }}
+{{- $loginTLS := required "loginClientTLSSecret is required" $materials.loginTLS }}
+{{- $serverCA := required "kanameServerCAConfigMap is required" $materials.serverCA }}
 {{- if has $loginTLS (list "kaname-client-tls" "kaname-server-tls") }}
   {{- fail "loginClientTLSSecret must be dedicated to the Envoy login lane" }}
 {{- end }}
@@ -87,7 +91,7 @@ spec:
     sni: {{ printf "%s.%s.svc.cluster.local" $backend.service $.Release.Namespace | quote }}
     caCertificateRefs:
       - group: ""
-        kind: ConfigMap
+        kind: {{ $materials.serverCAKind }}
         name: {{ $serverCA | quote }}
     {{- if eq $backend.name "login" }}
     clientCertificateRef:

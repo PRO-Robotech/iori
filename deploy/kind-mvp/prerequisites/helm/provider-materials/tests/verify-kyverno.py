@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Verify pinned Kind Kyverno admission and Zot materials offline."""
+"""Verify pinned Kind Kyverno admission and OpenBao/Zot materials offline."""
 
 import argparse
 import base64
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import os
@@ -41,25 +43,193 @@ def decode(data):
     return base64.b64decode(data, validate=True)
 
 
+def verify_openbao_shamir(documents, render_args, values, objects):
+    resources = {(item["kind"], item["metadata"]["name"]): item for item in documents}
+    name = "openbao-shamir"
+    namespace = "prt-openbao"
+    require(len(documents) == 4 and set(resources) == {
+        ("ConfigMap", "openbao-ca"), ("Secret", name), ("Role", name), ("RoleBinding", name),
+    }, "unexpected OpenBao provider materials")
+    shamir = resources["Secret", name]
+    ownership = {
+        "meta.helm.sh/release-name": "openbao-materials",
+        "meta.helm.sh/release-namespace": namespace,
+        "helm.sh/resource-policy": "keep",
+    }
+    require(shamir["type"] == "Opaque" and shamir["data"] == {} and not shamir.get("immutable")
+            and shamir["metadata"]["annotations"] == ownership
+            and shamir["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "Helm"},
+            "first install must create an empty writable Secret with explicit ownership and retention")
+    role, binding = resources["Role", name], resources["RoleBinding", name]
+    api_group = "rbac.authorization.k8s.io"
+    require(all(item["metadata"]["namespace"] == namespace for item in (shamir, role, binding))
+            and role["rules"] == [{"apiGroups": [""], "resources": ["secrets"],
+                                  "resourceNames": [name], "verbs": ["get", "patch"]}]
+            and binding["roleRef"] == {"apiGroup": api_group, "kind": "Role", "name": name}
+            and binding["subjects"] == [{"kind": "ServiceAccount", "name": "openbao", "namespace": namespace}],
+            "OpenBao may only get and patch the named Secret in its own namespace")
+
+    for populated in (False, True):
+        retained = deepcopy(shamir)
+        retained["metadata"]["uid"] = "fixture-shamir-uid"
+        if populated:
+            retained["immutable"] = True
+            retained["data"] = {"fixture": base64.b64encode(b"synthetic retained payload").decode()}
+        values.write_text(json.dumps({"lookupFixture": dict(objects, shamir=retained)}))
+        reused = {(item["kind"], item["metadata"]["name"]): item for item in render(*render_args)}
+        require(reused == {key: item for key, item in resources.items() if key != ("Secret", name)},
+                "reinstall must preserve the retained Secret without rendering any of its data")
+
+    for invalid_field, message in (("owner", "expected ownership and retention"),
+                                   ("retention", "expected ownership and retention"),
+                                   ("deleting", "expected ownership and retention"),
+                                   ("mutable-payload", "writable empty or an immutable populated"),
+                                   ("immutable-empty", "writable empty or an immutable populated")):
+        invalid = deepcopy(retained)
+        if invalid_field == "owner":
+            invalid["metadata"]["annotations"]["meta.helm.sh/release-name"] = "other-release"
+        elif invalid_field == "retention":
+            del invalid["metadata"]["annotations"]["helm.sh/resource-policy"]
+        elif invalid_field == "deleting":
+            invalid["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+        elif invalid_field == "mutable-payload":
+            del invalid["immutable"]
+        else:
+            invalid["data"] = {}
+        values.write_text(json.dumps({"lookupFixture": dict(objects, shamir=invalid)}))
+        render(*render_args, refusal=message)
+
+
+def verify_provider_tls(root):
+    declarations = root / "cert-manager-declarations"
+    # The readiness Job requires live API discovery, which its own tests model.
+    shutil.copytree(CHART.parent / "kind-certificates", declarations, ignore=shutil.ignore_patterns("tests", "readiness.yaml"))
+    fixture = root / "cert-manager-observed"
+    shutil.copytree(CHART, fixture, ignore=shutil.ignore_patterns("tests"))
+    template = fixture / "templates/materials.yaml"
+    body = template.read_text()
+    for lookup, field in (
+        ('lookup "cert-manager.io/v1" "Certificate" $namespace $name', "certificate"),
+        ('lookup "v1" "Secret" $namespace $tlsName', "secret"),
+        ('lookup "v1" "Secret" "prt-openbao" "openbao-shamir"', "shamir"),
+    ):
+        require(body.count(lookup) == 1, "the scoped provider TLS lookup changed")
+        body = body.replace(lookup, "get .Values.lookupFixture " + json.dumps(field))
+    template.write_text(body)
+    schema = fixture / "values.schema.json"
+    parameters = json.loads(schema.read_bytes())
+    parameters["properties"]["lookupFixture"] = {"type": "object"}
+    schema.write_text(json.dumps(parameters))
+
+    projections = {}
+    for profile in ("openbao", "zot"):
+        namespace = f"prt-{profile}"
+        name = f"iori-kind-{profile}"
+        issuer = f"{name}-ca"
+        tls = f"{profile}-tls"
+        dns = {profile, f"{profile}.{namespace}.svc", f"{profile}.{namespace}.svc.cluster.local"}
+        all_certificates = render("iori-kind-certificates", declarations, "-n", namespace)
+        certificate = next(item for item in all_certificates if item["kind"] == "Certificate" and item["metadata"]["name"] == name)
+        spec = certificate["spec"]
+        require(certificate["metadata"]["namespace"] == namespace and spec["secretName"] == tls and
+                spec["issuerRef"] == {"name": issuer, "kind": "Issuer", "group": "cert-manager.io"} and
+                set(spec["dnsNames"]) == dns and "server auth" in spec["usages"] and
+                spec.get("ipAddresses", []) == (["10.96.0.50"] if profile == "zot" else []),
+                "provider Certificate and service TLS contract differ")
+        require(any(item["kind"] == "Issuer" and item["metadata"]["name"] == issuer and
+                    item["spec"]["ca"]["secretName"] == issuer for item in all_certificates), "provider issuer missing")
+        overlay = yaml.safe_load((PREREQUISITES / ("zot.yaml" if profile == "zot" else "openbao-kind.yaml")).read_bytes())
+        volumes = overlay["extraVolumes"] if profile == "zot" else overlay["server"]["volumes"]
+        require(any(volume.get("secret", {}).get("secretName") == tls for volume in volumes),
+                "upstream workload does not mount the issued TLS Secret directly")
+
+        ca_key, ca_pem = root / f"{profile}-fixture-ca.key", root / f"{profile}-fixture-ca.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-noenc", "-subj", f"/CN={profile}-fixture-root", "-days", "2", "-keyout", str(ca_key),
+                        "-out", str(ca_pem)], capture_output=True, check=True, timeout=10)
+        leaf_key, csr, leaf = (root / f"{profile}-fixture.{suffix}" for suffix in ("key", "csr", "pem"))
+        sans = [f"DNS:{host}" for host in sorted(dns)] + [f"IP:{ip}" for ip in spec.get("ipAddresses", [])]
+        subprocess.run(["openssl", "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-noenc",
+                        "-subj", f"/CN={profile}", "-addext", "subjectAltName=" + ",".join(sans),
+                        "-addext", "extendedKeyUsage=serverAuth", "-keyout", str(leaf_key), "-out", str(csr)],
+                       capture_output=True, check=True, timeout=10)
+        subprocess.run(["openssl", "x509", "-req", "-in", str(csr), "-CA", str(ca_pem), "-CAkey", str(ca_key),
+                        "-set_serial", "1", "-days", "1", "-copy_extensions", "copy", "-out", str(leaf)],
+                       capture_output=True, check=True, timeout=10)
+        for option, value in [("-verify_hostname", host) for host in sorted(dns)] + [
+                ("-verify_ip", ip) for ip in spec.get("ipAddresses", [])]:
+            subprocess.run(["openssl", "verify", "-CAfile", str(ca_pem), "-purpose", "sslserver", option, value, str(leaf)],
+                           capture_output=True, check=True, timeout=10)
+
+        now = datetime.now(timezone.utc)
+        certificate["metadata"].update({"uid": f"fixture-{profile}-certificate", "generation": 2})
+        certificate["status"] = {
+            "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
+            "notBefore": (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "notAfter": (now + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+        secret = {"type": "kubernetes.io/tls", "metadata": {"name": tls, "namespace": namespace,
+                  "uid": f"fixture-{profile}-secret", "annotations": {"cert-manager.io/certificate-name": name,
+                  "cert-manager.io/issuer-name": issuer, "cert-manager.io/issuer-kind": "Issuer",
+                  "cert-manager.io/issuer-group": "cert-manager.io"}}, "data": {
+                      key: base64.b64encode(file.read_bytes()).decode() for key, file in
+                      (("ca.crt", ca_pem), ("tls.crt", leaf), ("tls.key", leaf_key))}}
+        objects = {"certificate": certificate, "secret": secret}
+        values = root / f"{profile}-observed.json"
+        values.write_text(json.dumps({"lookupFixture": objects}))
+        args = (f"{profile}-materials", fixture, "-n", namespace, "--set", f"profile={profile}", "-f", values)
+        documents = render(*args)
+        resources = {item["metadata"]["name"]: item for item in documents}
+        ca = resources[f"{profile}-ca"]
+        require(tls not in resources and ca["immutable"] and ca["data"] == {"ca.crt": ca_pem.read_text()},
+                "provider TLS must project only the matching public CA")
+        require(not any(secret["data"]["tls.key"] in json.dumps(item) for item in documents),
+                "provider material projections contain a TLS key")
+        if profile == "openbao":
+            verify_openbao_shamir(documents, args, values, objects)
+        projections[profile] = resources
+
+        for case, message in (("not-ready", "current generation"), ("expired", "valid lifetime"),
+                              ("wrong-secret", "exact TLS Secret"), ("wrong-owner", "cert-manager TLS Secret"),
+                              ("wrong-dns", "service DNS name"), ("immutable-secret", "cert-manager TLS Secret")):
+            invalid = deepcopy(objects)
+            cert, tls_secret = invalid["certificate"], invalid["secret"]
+            if case == "not-ready":
+                cert["status"]["conditions"][0]["observedGeneration"] = 1
+            elif case == "expired":
+                cert["status"]["notAfter"] = (now - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            elif case == "wrong-secret":
+                cert["spec"]["secretName"] = "foreign"
+            elif case == "wrong-owner":
+                tls_secret["metadata"]["annotations"]["cert-manager.io/certificate-name"] = "foreign"
+            elif case == "wrong-dns":
+                cert["spec"]["dnsNames"] = ["unrelated.example"]
+            else:
+                tls_secret["immutable"] = True
+            values.write_text(json.dumps({"lookupFixture": invalid}))
+            render(*args, refusal=message)
+        values.write_text(json.dumps({"lookupFixture": objects}))
+        if profile == "zot":
+            workload = {item["metadata"]["name"]: item for item in render(*args, "--set", "zotWorkloadIdentity=true")}
+            require(workload["zot-ca"]["data"] == ca["data"] and tls not in workload, "workload overlay changed the Zot TLS trust")
+            projections["zot-workload"] = workload
+            missing_ip = deepcopy(objects)
+            missing_ip["certificate"]["spec"].pop("ipAddresses")
+            values.write_text(json.dumps({"lookupFixture": missing_ip}))
+            render(*args, "--set", "zotWorkloadIdentity=true", refusal="10.96.0.50")
+    return projections
+
+
 def verify_materials(root):
     registry_values = yaml.safe_load((PREREQUISITES / "zot-workload-identity.yaml").read_bytes())
     bearer = json.loads(registry_values["configFiles"]["config.json"])["http"]["auth"]["bearer"]
     require(bearer["realm"] == f"https://{REGISTRY}/zot/auth/token"
             and bearer["service"] == REGISTRY.split(":")[0],
             "the Zot token endpoint must share the registry's canonical HTTPS authority")
-    zot = {doc["metadata"]["name"]: doc for doc in
-           render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot")}
+    providers = verify_provider_tls(root)
+    zot, imported = providers["zot"], providers["zot-workload"]
     source = {"reader": zot["zot-iori-reader"], "ca": zot["zot-ca"]}
     require("iori-zot-issuer-discovery" not in zot, "default Zot exposes no anonymous issuer read")
-    site_tls = zot["zot-tls"]["data"]
-    supplied = []
-    for option, key in (("caCertificate", "ca.crt"), ("certificate", "tls.crt"), ("privateKey", "tls.key")):
-        data = root / ("site-" + key)
-        data.write_bytes(decode(site_tls[key]))
-        data.chmod(0o600)
-        supplied.extend(["--set-file", f"zotTLS.{option}={data}"])
-    imported = {document["metadata"]["name"]: document for document in
-                render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot,zotWorkloadIdentity=true", *supplied)}
     issuer = imported["iori-zot-issuer-discovery"]
     require(issuer["kind"] == "ClusterRoleBinding" and issuer["roleRef"] == {
             "kind": "ClusterRole", "apiGroup": "rbac.authorization.k8s.io",
@@ -68,14 +238,13 @@ def verify_materials(root):
             "kind": "User", "apiGroup": "rbac.authorization.k8s.io", "name": "system:anonymous",
         }], "Zot materials must expose only the public issuer discovery role")
     render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot,zotWorkloadIdentity=true",
+           refusal="requires Certificate")
+    render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot,zotTLS.privateKey=unused",
            refusal="zotTLS")
-    require(imported["zot-tls"]["data"] == site_tls, "changed supplied Zot TLS material")
-    require(imported["zot-tls"]["immutable"] and imported["zot-ca"]["immutable"]
-            and imported["zot-ca"]["data"] == zot["zot-ca"]["data"], "changed pinned Zot CA")
-    render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot",
-           *supplied[:2], refusal="certificate")
-    render("openbao-materials", CHART, "-n", "prt-openbao", "--set", "profile=openbao",
-           *supplied, refusal="zot")
+    render("openbao-materials", CHART, "-n", "prt-openbao", "--set", "profile=openbao,zotTLS.privateKey=unused",
+           refusal="zotTLS")
+    render("other-openbao", CHART, "-n", "prt-openbao", "--set", "profile=openbao", refusal="release openbao-materials")
+    render("openbao-materials", CHART, "-n", "prt-zot", "--set", "profile=openbao", refusal="installed in prt-openbao")
     fixture = root / "provider-materials"
     shutil.copytree(CHART, fixture, ignore=shutil.ignore_patterns("tests"))
     template = fixture / "templates/kyverno.yaml"

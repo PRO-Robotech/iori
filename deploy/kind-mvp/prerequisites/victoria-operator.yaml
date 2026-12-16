@@ -2,6 +2,17 @@ watchNamespaces:
   - prt-observability
 operator:
   disable_prometheus_converter: true
+admissionWebhooks:
+  certManager:
+    enabled: true
+    ca:
+      duration: 8760h
+    cert:
+      duration: 2160h
+  # Chart 0.69.0 evaluates its legacy TLS helper during rendering. With certManager
+  # enabled it does not render a TLS Secret from the helper. Once the Certificate
+  # is Ready, the helper reads the cert-manager Secret instead of creating a pair.
+  keepTLSSecret: true
 resources:
   requests:
     cpu: 80m

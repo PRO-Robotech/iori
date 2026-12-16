@@ -43,6 +43,10 @@ class PublicGatewayTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
+    def test_kind_materials_requires_a_ready_certificate(self):
+        self.render({"kindMaterials": True}, error="requires the Ready Helm-owned public Gateway Certificate")
+        self.render({**VALUES, "kindMaterials": True}, error="kindMaterials supplies listeners.")
+
     def test_one_gateway_with_exact_platform_listener_boundaries(self):
         proxy, gateway = self.render(VALUES)
         self.assertEqual(proxy["kind"], "EnvoyProxy")

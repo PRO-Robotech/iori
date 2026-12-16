@@ -1,25 +1,36 @@
 # Пустые разделы OpenBao для ссылок на БД
 
-На новом PVC OpenBao 2.7.3 создаёт в корневом пространстве имён KV v2 `iori-d5-kv` и cert auth `iori-d5-cert` со сроком действия сервисных токенов до 30 секунд. Установка создаёт только неизменяемый ConfigMap. Политики, сертификаты, роли и записи заказов добавляются при отдельной регистрации. OpenBao выполняет эти операции при нативной самоинициализации с ключом автозапечатывания и отзывает временный root-токен. [Самоинициализация OpenBao](https://openbao.org/docs/configuration/self-init/)
+На новом PVC OpenBao 2.7.3 создаёт KV v2 `iori-d5-kv` и cert auth `iori-d5-cert` в корневом пространстве имён. Сервисные токены D5 действуют до 30 секунд. Политики и записи отдельных заказов добавляются при регистрации заказов.
 
-После Helm-релизов материалов OpenBao и подготовки JWT выполните команды до первого запуска OpenBao на новом PVC. `OPENBAO_CHART` указывает на закреплённый архив `openbao-0.30.8.tgz`.
+В Kind `postStart` инициализирует Shamir с порогом три из пяти, сохраняет доли в `prt-openbao/openbao-shamir`, распечатывает сервер и применяет запросы JWT и D5. Затем он отзывает начальный root-токен. При повторном запуске с тем же PVC обработчик распечатывает сервер сохранёнными долями.
+
+Установите Helm-релизы сертификатов, материалов OpenBao и JWT перед запуском OpenBao. `IORI_ADAPTER_IMAGE` содержит ссылку по digest на образ адаптера из того же релиза Iori.
 
 ```bash
 prereq="$PWD/deploy/kind-mvp/prerequisites"
 d5="$prereq/helm/openbao-d5-bootstrap"
 
-helm install openbao-d5-bootstrap "$d5" -n prt-openbao --create-namespace --wait
-helm install openbao "$OPENBAO_CHART" -n prt-openbao --create-namespace --wait \
-  -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" -f "$d5/openbao-values.yaml"
+helm install openbao-d5-bootstrap "$d5" -n prt-openbao --wait --set kindMaterials=true
+helm install openbao "$prereq/helm/openbao-0.30.8.tgz" -n prt-openbao --wait \
+  -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" -f "$d5/openbao-values.yaml" \
+  --set-string "ioriAdapterImage=$IORI_ADAPTER_IMAGE"
 ```
 
-Сервер монтирует ConfigMap как обязательный том. Нативная настройка JWT входит в первоначальную установку OpenBao. Init ACL-синхронизатора проверяет доступность доверенного issuer после установки Kaname. На уже инициализированном PVC новая конфигурация `initialize` не выполняется.
+Сервер монтирует оба JSON как обязательные файлы. Init ACL-синхронизатора проверяет доступность доверенного issuer после установки Kaname.
 
 До регистрации заказов запустите API с `platform.references.databases.emptyCatalog: true`. После разрешённого заказа владелец конфигурации OpenBao регистрирует точный KV-путь, отдельные роли и политики выпуска и проверки. Контроллер публикует значение по этому пути с `cas: 0` и правом только на создание. Для включения чтения ссылок требуется фактический `accessor` этого KV mount и остальные закреплённые данные заказа. Регистрация владельца, политика аудита запросов записи и активация подписанной аренды выполняются отдельно. [Запись в KV v2](https://openbao.org/docs/api/secret/kv/kv-v2/#createupdate-secret)
 
 ## Удостоверения владельцев проекции
 
-Для чистого Kind передайте в первый релиз `openbao-d5-bootstrap` файл `PROJECTION_CERT_VALUES` с `projectionCertificateAuth.enabled: true`. В `projectionCertificateAuth.certificates` передайте четыре публичных PEM-листа c ClientAuth и разными ключами. CN должен соответствовать имени роли.
+В Kind статус `Ready` требуется у четырёх рабочих сертификатов `iori-kind-iori-projection-*` и у `Certificate/iori-kind-iori-projection-install-readback` в `prt-iori`. D5 сверяет JWT ConfigMap релиза `openbao-jwt-authority`, установленного с `kindMaterials=true`.
+
+Этот режим берёт четыре публичных листа проекции из cert-manager, сверяет обе пары digest с установленным JWT ConfigMap и готовит закрытый каталог с отложенной активацией пользовательской роли. Пару проверяющего удостоверения чарт монтирует через `Secret/openbao-iori-projection-verifier` для init-контейнера Iori. Helm использует уже выпущенный cert-manager ключ проверяющего удостоверения во всех режимах с включённой проекцией.
+
+ConfigMap `openbao-iori-d5-bootstrap` содержит `bootstrap-requests.json` для закрытого профиля. Сначала массив задаёт D5 KV и cert auth, затем mount проекции, её точные ACL, роли, entities, aliases и временное проверяющее удостоверение. Каждый элемент содержит `path` и `data`. Для ACL и привязок установщик подставляет только фактически полученные от OpenBao accessors и ID в указанные поля. JSON публикует публичные сертификаты и параметры доступа. `iori-d5.hcl` сохраняется для профилей с нативной самоинициализацией.
+
+### Внешние профили с предварительно выпущенными сертификатами
+
+Внешний профиль включает `projectionCertificateAuth.enabled` и передаёт через `projectionCertificateAuth.certificates` четыре публичных PEM-сертификата c ClientAuth и разными ключами. CN каждого сертификата соответствует его роли.
 
 | Ключ values | CN, роль cert auth и имя ACL |
 | --- | --- |
@@ -38,7 +49,7 @@ Init ACL-синхронизатора проверяет эти ACL и дове�
 
 При отложенной регистрации Vault OAuth включите также `projectionCertificateAuth.humanRoleActivation: true`. Проверяющее удостоверение получает `create` и `read` для точного пути `auth/iori-kind/role/kaname` на срок установочного ACL. После подтверждения настроек обоих JWT mount и ACL читателей init проверяет существующую роль либо создаёт её по смонтированному `client-id`, затем читает результат. В запечатанной квитанции `humanTokenPolicies` содержит ID установки и подтверждённый ID клиента. [Отложенная регистрация](../openbao-jwt-bootstrap/README.md)
 
-### Старт с уже зарегистрированными субъектами
+### Внешний HCL-профиль с зарегистрированными субъектами
 
 Для регистрации на новом PVC установочный владелец указывает `installationId`, `profileDigest` и точные пары `subjectId` и `jwtSub` в `projectionCertificateAuth`. Возьмите `subjectId` из каталога Iori, `jwtSub` из утверждённой идентичности Kaname и `profileDigest` из профиля того же релиза Iori. Для пользователя с `sub=usr-0123456789abcdefg` пара выглядит так.
 
@@ -50,18 +61,11 @@ subjects:
 
 Тип субъекта в каталоге Iori входит в ключ политики. Суффикс `subjectId` после двоеточия должен совпадать с JWT `sub` с учётом регистра. Роли и выдачу токенов определяет Kaname. OpenBao создаёт пустую политику со стабильным именем Iori, назначает её новой entity и связывает entity с точным JWT alias. ACL чтения использует UUID из ответов самоинициализации. Для уже выделенных координат поддерживаются записи с `entityId`, `aliasId` и точным именем `policy` формата `iori-prj-v1-<64 hex>`. UUID групп для чтения их метаданных перечисляются в `groupIds`.
 
-Передайте файл `openbao-values.yaml` последним в установку штатного OpenBao. Он передаёт три отдельных `-config` в порядке зависимостей. `openbao.hcl` создаёт KV и JWT mount `iori-kind`, `zz-jwt-authority.hcl` настраивает вход пользователей и приложений, `iori-d5.hcl` читает accessor `iori-kind` и регистрирует aliases из каталога. Порядок аргументов сохраняется при любом порядке файлов в Kubernetes volume. Init-контейнер `openbao-readback` в `iori-acl-controller` сверяет оба JWT mount, их настройки и роли по публичному профилю. Проверочному удостоверению разрешено чтение трёх точных путей каждого JWT mount. [Профиль JWT](../openbao-jwt-bootstrap/README.md)
+Во внешнем HCL-профиле `zz-jwt-authority.hcl` настраивает JWT после создания `iori-kind`, затем `iori-d5.hcl` получает его accessor и регистрирует aliases из каталога. Init-контейнер `openbao-readback` в `iori-acl-controller` сверяет настройки и роли обоих JWT mount по публичному профилю. Проверочному удостоверению разрешено чтение трёх точных путей каждого JWT mount. [Профиль JWT](../openbao-jwt-bootstrap/README.md)
 
 Для зарегистрированных субъектов читатель также получает чтение точных объектов из каталога. Синхронизатор дополнительно получает создание и обновление их управляемых ACL. OpenBao выдаёт сервисные токены с явным максимумом 30 секунд без `default`. Приватные рабочие ключи передаются только релизу нагрузки Iori в `prt-iori`. [Вход по сертификату](https://openbao.org/docs/api/auth/cert/)
 
 Управляемая ACL нового субъекта создаётся с обязательным CAS. Провижионер использует версию прочитанной политики при каждом обновлении и подтверждает новую версию до публикации квитанции. Политика с положительной версией получает обязательный CAS при первой сверке. Для политики с версией `0` нужна отдельная миграция. После включения обязательного CAS OpenBao отклоняет записи предыдущего провижионера, который не передаёт версию. [CAS политик OpenBao](https://openbao.org/docs/api/system/policies/#createupdatepatch-acl-policy)
-
-```bash
-helm install openbao-d5-bootstrap "$d5" -n prt-openbao --create-namespace --wait \
-  -f "$PROJECTION_CERT_VALUES"
-helm install openbao "$OPENBAO_CHART" -n prt-openbao --create-namespace --wait \
-  -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml" -f "$d5/openbao-values.yaml"
-```
 
 Init-контейнер `iori-vault-projection-reconcile` проверяет cert mount, четыре роли, entity, aliases и документы политик. Запустите его в течение часа после подготовки bootstrap, пока действует проверочный ACL. Он отзывает проверочный токен и запечатывает `profile.json` в `prt-iori/openbao-iori-projection-cert-profile`. Для JWT-субъектов квитанция содержит `jwtSub`, `entityId`, `aliasId` и `policy` для каждого `subjectId`. Передайте адрес Kubernetes API в `vaultProjection.readback.apiServerIP`. При проверке CNI после DNAT укажите также `apiServerNodeIP` и `apiServerNodePort`. [Установка проекции Iori](../../../../iori/README.md#нативная-проекция-vault)
 

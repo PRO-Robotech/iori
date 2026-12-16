@@ -1,6 +1,19 @@
 # JWT-профиль OpenBao для Iori
 
-До первого запуска OpenBao 2.7.3 на новом PVC установите материалы провайдера и этот чарт. OpenBao создаёт JWT mount по `openbao-kind.yaml` и применяет `auth/iori-kind/config` своим `initialize`. В обычном профиле тот же шаг создаёт `auth/iori-kind/role/kaname`. [Самоинициализация OpenBao](https://openbao.org/docs/configuration/self-init/)
+Установите материалы провайдера и этот чарт до запуска OpenBao 2.7.3 на новом PVC. В Kind обработчик первого запуска `postStart` распечатывает OpenBao с Shamir, применяет JWT и D5 и отзывает начальный root-токен. [Установка OpenBao](../openbao-d5-bootstrap/README.md)
+
+Для Kind дождитесь `Ready` у `Certificate/iori-kind-kaname-server-ca` в `prt-kaname`. Чарт берёт из его Secret только публичный `tls.crt`, закрепляет стандартный issuer и подготавливает отложенный человеческий профиль и отдельный workload JWT-профиль.
+
+```bash
+helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" \
+  -n prt-openbao --wait --set kindMaterials=true
+```
+
+ConfigMap `openbao-iori-jwt-bootstrap` публикует обе пары digest. Для `platform.vault`, подготовки плана и `vaultProjection` используйте `iori.pro-robotech.io/jwt-revision-digest` и `iori.pro-robotech.io/openbao-profile-digest` из аннотаций профиля `iori-kind`. Для `proxy.workloadGuard` используйте `iori.pro-robotech.io/workload-jwt-revision-digest` и `iori.pro-robotech.io/openbao-workload-profile-digest` для `iori-workload`. Digest привязаны к точным данным JWT ConfigMap.
+
+`bootstrap-requests.json` содержит упорядоченный массив записей с полями `path` и `data` для настройки после распечатывания Shamir. Сначала создаются два JWT mount, затем записываются их конфигурации с публичным CA Kaname и предусмотренные профилем роли. Профиль с отложенной активацией публикует только workload-роль. `zz-jwt-authority.hcl` остаётся доступным для профилей, использующих нативный `initialize`.
+
+## Установка с внешним публичным CA
 
 ```bash
 prereq="$PWD/deploy/kind-mvp/prerequisites"
@@ -8,8 +21,6 @@ helm install openbao-materials "$prereq/helm/provider-materials" \
   -n prt-openbao --create-namespace --wait --set profile=openbao
 helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" \
   -n prt-openbao --wait --set-file kanameCaPem="$KANAME_CA"
-helm install openbao "$OPENBAO_CHART" -n prt-openbao --wait \
-  -f "$prereq/openbao.yaml" -f "$prereq/openbao-kind.yaml"
 ```
 
 Передайте один публичный CA в OpenBao и установку Kaname. Проверьте цепочку и оба имени служб с `openssl verify -x509_strict`. При отдельном HTTPS origin передайте `--set-string "kanameIssuer=$KANAME_OAUTH_ISSUER"`. Используйте то же значение в `kaname.authn.tokenSigning.issuer`. [Расширения сертификатов OpenSSL](https://docs.openssl.org/3.4/man5/x509v3_config/)
@@ -47,4 +58,4 @@ accessor его mount. Для этой проверки профильному �
 `alias_name` и `alias_mount_accessor`. Самоинициализация D5 устанавливает
 этот ACL по accessor, который вернул `iori-kind`.
 
-Тот же `initialize` создаёт отдельный JWT mount `iori-workload` с ролью `kaname` для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200/workload`. Роль принимает только `kaname_principal_type=service_account` и выбирает политику `iori-workload-v1-<kaname_sa_key_id>` по подписанному ID ключа. Определение роли хранится в `jwt-workload-role.json`. Доступ к значению появится после публикации соответствующей ACL контроллером. Политики и привязки для приложений при установке отсутствуют. [Шаблоны политик JWT в OpenBao](https://openbao.org/docs/api/auth/jwt/#acl-policy-templating-examples)
+JWT bootstrap создаёт mount `iori-workload` с ролью `kaname` для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200/workload`. Роль принимает только `kaname_principal_type=service_account` и выбирает политику `iori-workload-v1-<kaname_sa_key_id>` по подписанному ID ключа. Определение роли хранится в `jwt-workload-role.json`. Доступ к значению появится после публикации соответствующей ACL контроллером. Политики и привязки для приложений при установке отсутствуют. [Шаблоны политик JWT в OpenBao](https://openbao.org/docs/api/auth/jwt/#acl-policy-templating-examples)

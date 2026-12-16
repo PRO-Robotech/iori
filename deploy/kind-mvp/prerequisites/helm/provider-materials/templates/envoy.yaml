@@ -1,87 +1,129 @@
-{{- if eq .Values.profile "envoy" -}}
-{{- if not (and .Release.IsInstall (eq .Release.Namespace "prt-envoy")) -}}
-{{- fail "Envoy Gateway materials require an install in prt-envoy." -}}
+{{- define "provider-materials.envoyCheckCertificate" -}}
+{{- $name := .name -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-envoy" $name | default dict -}}
+{{- $metadata := $certificate.metadata | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $issuer := $spec.issuerRef | default dict -}}
+{{- if not (and (eq ($metadata.name | default "") $name) (eq ($metadata.namespace | default "") "prt-envoy")
+                $metadata.uid $metadata.generation (not $metadata.deletionTimestamp)
+                (eq ($spec.secretName | default "") .secret) (eq ($issuer.name | default "") .issuer)
+                (eq ($issuer.kind | default "Issuer") "Issuer") (eq ($issuer.group | default "cert-manager.io") "cert-manager.io")
+                (eq ($spec.isCA | default false) .isCA) (eq ($spec.commonName | default "") .commonName)
+                (eq (join "," (sortAlpha ($spec.dnsNames | default list))) .dns)
+                (empty $spec.ipAddresses) (empty $spec.uris) (empty $spec.emailAddresses)
+                (eq (join "," (sortAlpha ($spec.usages | default list))) .usages)) -}}
+  {{- fail (printf "Envoy requires Certificate prt-envoy/%s for its exact Secret, Issuer, SANs and key usages." $name) -}}
 {{- end -}}
-{{- $profile := "envoy-gateway-v1.10.1" -}}
-{{- $digestAnnotation := "iori.pro-robotech.io/envoy-material-digest" -}}
-{{- $tls := dict "type" "kubernetes.io/tls" "keys" (list "ca.crt" "tls.crt" "tls.key") -}}
-{{- $secrets := dict "envoy-gateway" $tls "envoy" $tls "envoy-rate-limit" $tls
-                   "envoy-oidc-hmac" (dict "type" "Opaque" "keys" (list "hmac-secret")) -}}
-{{- $existing := dict -}}
-{{- $data := dict -}}
-{{- range $name, $spec := $secrets -}}
-  {{- with lookup "v1" "Secret" $.Release.Namespace $name -}}
-    {{- $metadata := .metadata | default dict -}}
-    {{- $annotations := $metadata.annotations | default dict -}}
-    {{- $labels := $metadata.labels | default dict -}}
-    {{- $stored := .data | default dict -}}
-    {{- if not (and $metadata.uid (not $metadata.deletionTimestamp)
-                    (eq (get $annotations "meta.helm.sh/release-name") $.Release.Name)
-                    (eq (get $annotations "meta.helm.sh/release-namespace") $.Release.Namespace)
-                    (eq (get $labels "app.kubernetes.io/managed-by") $.Release.Service)
-                    (eq (get $labels "control-plane") "envoy-gateway")
-                    .immutable (eq .type $spec.type) (eq (len $stored) (len $spec.keys))) -}}
-      {{- fail (printf "Cannot reuse Envoy Gateway Secret %s: expected immutable material owned by this release." $name) -}}
-    {{- end -}}
-    {{- range $key := $spec.keys -}}
-      {{- $encoded := get $stored $key -}}
-      {{- if not (and (kindIs "string" $encoded) $encoded (eq ($encoded | b64dec | b64enc) $encoded)) -}}
-        {{- fail (printf "Cannot reuse Envoy Gateway Secret %s: invalid %s." $name $key) -}}
-      {{- end -}}
-    {{- end -}}
-    {{- $_ := set $existing $name (get $annotations $digestAnnotation) -}}
-    {{- $_ := set $data $name $stored -}}
+{{- $status := $certificate.status | default dict -}}
+{{- $ready := false -}}
+{{- range $condition := $status.conditions | default list -}}
+  {{- if and (eq $condition.type "Ready") (eq $condition.status "True")
+             (eq (int64 $condition.observedGeneration) (int64 $metadata.generation)) -}}
+    {{- $ready = true -}}
   {{- end -}}
+{{- end -}}
+{{- $format := "2006-01-02T15:04:05Z07:00" -}}
+{{- $now := now | unixEpoch | int64 -}}
+{{- $notBefore := toDate $format ($status.notBefore | default "") | unixEpoch | int64 -}}
+{{- $notAfter := toDate $format ($status.notAfter | default "") | unixEpoch | int64 -}}
+{{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
+  {{- fail (printf "Envoy Certificate prt-envoy/%s must be Ready at its current generation with a valid lifetime." $name) -}}
+{{- end -}}
 {{- end -}}
 
-{{- if $existing -}}
-  {{- if ne (len $existing) (len $secrets) -}}
-    {{- fail "Cannot reuse an incomplete set of Envoy Gateway materials." -}}
+{{- if eq .Values.profile "envoy" -}}
+{{- if not (and .Release.IsInstall (eq .Release.Namespace "prt-envoy")) -}}
+  {{- fail "Envoy Gateway materials require an install in prt-envoy." -}}
+{{- end -}}
+{{- $caName := "iori-kind-envoy-ca" -}}
+{{- $_ := include "provider-materials.envoyCheckCertificate" (dict "name" $caName "secret" $caName
+    "issuer" "iori-kind-selfsigned" "isCA" true "commonName" "envoy-ca" "dns" "" "usages" "cert sign,client auth,crl sign,server auth") -}}
+{{- $authority := lookup "cert-manager.io/v1" "Issuer" "prt-envoy" $caName | default dict -}}
+{{- $authorityMetadata := $authority.metadata | default dict -}}
+{{- if not (and (eq ($authorityMetadata.name | default "") $caName) (eq ($authorityMetadata.namespace | default "") "prt-envoy")
+                $authorityMetadata.uid $authorityMetadata.generation (not $authorityMetadata.deletionTimestamp)
+                (eq (dig "spec" "ca" "secretName" "" $authority) $caName)) -}}
+  {{- fail "Envoy requires the exact cert-manager Issuer for its shared CA." -}}
+{{- end -}}
+{{- $issuerReady := false -}}
+{{- range $condition := dig "status" "conditions" (list) $authority -}}
+  {{- if and (eq $condition.type "Ready") (eq $condition.status "True")
+             (eq (int64 $condition.observedGeneration) (int64 $authorityMetadata.generation)) -}}
+    {{- $issuerReady = true -}}
   {{- end -}}
-  {{- $ca := get (index $data "envoy-gateway") "ca.crt" -}}
-  {{- if ne (len (get (index $data "envoy-oidc-hmac") "hmac-secret" | b64dec)) 32 -}}
-    {{- fail "Cannot reuse Envoy Gateway OIDC material: expected a 32-byte HMAC key." -}}
+{{- end -}}
+{{- if not $issuerReady -}}
+  {{- fail "Envoy requires its shared CA Issuer to be Ready at its current generation." -}}
+{{- end -}}
+{{- $tlsMaterials := dict -}}
+{{- $keyDigests := dict -}}
+{{- $names := dict "envoy-gateway" "envoy-gateway,envoy-gateway.prt-envoy,envoy-gateway.prt-envoy.svc,envoy-gateway.prt-envoy.svc.cluster.local"
+                  "envoy" "*.prt-envoy" "envoy-rate-limit" "*.prt-envoy" -}}
+{{- range $secret := list $caName "envoy-gateway" "envoy" "envoy-rate-limit" -}}
+  {{- $isCA := eq $secret $caName -}}
+  {{- $certificateName := ternary $caName (printf "iori-kind-%s" $secret) $isCA -}}
+  {{- $role := ternary "envoy-ca" $secret $isCA -}}
+  {{- if not $isCA -}}
+    {{- $commonName := ternary "envoy-gateway" "*" (eq $secret "envoy-gateway") -}}
+    {{- $_ := include "provider-materials.envoyCheckCertificate" (dict "name" $certificateName "secret" $secret
+        "issuer" $caName "isCA" false "commonName" $commonName "dns" (get $names $secret)
+        "usages" "client auth,digital signature,server auth") -}}
   {{- end -}}
-  {{- range $name := list "envoy-gateway" "envoy" "envoy-rate-limit" -}}
-    {{- $material := index $data $name -}}
-    {{- if not (and (eq (get $material "ca.crt") $ca)
-                    (hasPrefix "-----BEGIN CERTIFICATE-----" ($ca | b64dec))
-                    (hasPrefix "-----BEGIN CERTIFICATE-----" (get $material "tls.crt" | b64dec))
-                    (hasPrefix "-----BEGIN RSA PRIVATE KEY-----" (get $material "tls.key" | b64dec))) -}}
-      {{- fail (printf "Cannot reuse Envoy Gateway TLS material %s: expected the shared CA and RSA PEM pair." $name) -}}
+  {{- $record := lookup "v1" "Secret" "prt-envoy" $secret | default dict -}}
+  {{- $metadata := $record.metadata | default dict -}}
+  {{- $annotations := $metadata.annotations | default dict -}}
+  {{- $labels := $metadata.labels | default dict -}}
+  {{- $data := $record.data | default dict -}}
+  {{- if not (and (eq ($metadata.name | default "") $secret) (eq ($metadata.namespace | default "") "prt-envoy")
+                  $metadata.uid (not $metadata.deletionTimestamp) (eq ($record.type | default "") "kubernetes.io/tls")
+                  (not $record.immutable) (or $isCA (eq (get $labels "control-plane") "envoy-gateway"))
+                  (eq (get $annotations "cert-manager.io/certificate-name") $certificateName)
+                  (eq (get $annotations "cert-manager.io/issuer-name") (ternary "iori-kind-selfsigned" $caName $isCA))
+                  (eq (get $annotations "cert-manager.io/issuer-kind" | default "Issuer") "Issuer")
+                  (eq (get $annotations "cert-manager.io/issuer-group" | default "cert-manager.io") "cert-manager.io")
+                  (eq (get $annotations "iori.pro-robotech.io/certificate-release") "iori-kind-certificates")
+                  (eq (get $annotations "iori.pro-robotech.io/certificate-namespace") "prt-envoy")
+                  (eq (get $annotations "iori.pro-robotech.io/certificate-role") $role)) -}}
+    {{- fail (printf "Envoy requires the cert-manager-owned TLS Secret prt-envoy/%s." $secret) -}}
+  {{- end -}}
+  {{- $fields := ternary (list "tls.crt" "tls.key") (list "tls.crt" "tls.key" "ca.crt") $isCA -}}
+  {{- range $key := $fields -}}
+    {{- $encoded := get $data $key -}}
+    {{- if not (and (kindIs "string" $encoded) $encoded (eq ($encoded | b64dec | b64enc) $encoded)) -}}
+      {{- fail (printf "Envoy TLS Secret prt-envoy/%s has invalid or missing %s." $secret $key) -}}
+    {{- end -}}
+    {{- $pem := $encoded | b64dec -}}
+    {{- if or (and (eq $key "tls.key") (not (regexMatch `^-----BEGIN (RSA |EC )?PRIVATE KEY-----\n` $pem)))
+              (and (ne $key "tls.key") (not (hasPrefix "-----BEGIN CERTIFICATE-----\n" $pem))) -}}
+      {{- fail (printf "Envoy TLS Secret prt-envoy/%s has invalid PEM in %s." $secret $key) -}}
     {{- end -}}
   {{- end -}}
-{{- else -}}
-  {{- $ca := genCA "Envoy Gateway prt-envoy CA" 1826 -}}
-  {{- $controllerDNS := list "envoy-gateway" "envoy-gateway.prt-envoy"
-                             "envoy-gateway.prt-envoy.svc" "envoy-gateway.prt-envoy.svc.cluster.local" -}}
-  {{- $clientDNS := list "*.prt-envoy" -}}
-  {{- range $name, $dns := dict "envoy-gateway" $controllerDNS "envoy" $clientDNS "envoy-rate-limit" $clientDNS -}}
-    {{- $commonName := ternary "envoy-gateway" "*" (eq $name "envoy-gateway") -}}
-    {{- $leaf := genSignedCert $commonName nil $dns 1825 $ca -}}
-    {{- $_ := set $data $name (dict "ca.crt" ($ca.Cert | b64enc) "tls.crt" ($leaf.Cert | b64enc) "tls.key" ($leaf.Key | b64enc)) -}}
+  {{- $keyDigest := get $data "tls.key" | b64dec | sha256sum -}}
+  {{- if hasKey $keyDigests $keyDigest -}}
+    {{- fail "Envoy TLS materials must use separate private keys." -}}
   {{- end -}}
-  {{- $_ := set $data "envoy-oidc-hmac" (dict "hmac-secret" (randBytes 32)) -}}
+  {{- $_ := set $keyDigests $keyDigest true -}}
+  {{- $publicCA := ternary (get $data "tls.crt") (get $data "ca.crt") $isCA -}}
+  {{- $_ := set $tlsMaterials $secret $publicCA -}}
 {{- end -}}
-{{- $digest := printf "sha256:%s" (dict "profile" $profile "namespace" .Release.Namespace "data" $data | mustToJson | sha256sum) -}}
-{{- range $name, $previous := $existing -}}
-  {{- if ne $previous $digest -}}
-    {{- fail (printf "Cannot reuse Envoy Gateway Secret %s: installed materials differ from the sealed v1.10.1 set." $name) -}}
+{{- range $_, $publicCA := $tlsMaterials -}}
+  {{- if ne $publicCA (get $tlsMaterials $caName) -}}
+    {{- fail "Envoy requires the shared cert-manager CA in all TLS Secrets." -}}
   {{- end -}}
 {{- end -}}
-{{- range $name, $spec := $secrets }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $name }}
-  namespace: {{ $.Release.Namespace }}
-  labels:
-    control-plane: envoy-gateway
-  annotations:
-    {{ $digestAnnotation }}: {{ $digest | quote }}
-type: {{ $spec.type }}
-immutable: true
-data: {{- toYaml (index $data $name) | nindent 2 }}
-{{- end }}
-{{- end }}
+{{- $hmacName := "envoy-oidc-hmac" -}}
+{{- $hmac := lookup "v1" "Secret" "prt-envoy" $hmacName | default dict -}}
+{{- $meta := $hmac.metadata | default dict -}}
+{{- $data := $hmac.data | default dict -}}
+{{- $key := get $data "hmac-secret" -}}
+{{- if not (and (eq ($meta.name | default "") $hmacName) (eq ($meta.namespace | default "") "prt-envoy")
+                $meta.uid (not $meta.deletionTimestamp) (eq ($hmac.type | default "") "Opaque") $hmac.immutable
+                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+                (eq (dig "labels" "control-plane" "" $meta) "envoy-gateway")
+                (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) "iori-kind-certificates")
+                (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) "prt-envoy")
+                (eq (dig "annotations" "iori.pro-robotech.io/key-source" "" $meta) "cert-manager.io")
+                (eq (len $data) 1) (kindIs "string" $key) (eq ($key | b64dec | b64enc) $key) (eq (len ($key | b64dec)) 32)) -}}
+  {{- fail "Envoy requires the immutable 32-byte prt-envoy/envoy-oidc-hmac Secret published by iori-kind-certificates." -}}
+{{- end -}}
+{{- end -}}

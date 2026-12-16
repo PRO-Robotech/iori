@@ -1,0 +1,5 @@
+apiVersion: v2
+name: kind-certificates
+description: Scoped cert-manager issuers and certificates for the Iori Kind installation
+type: application
+version: 0.1.0

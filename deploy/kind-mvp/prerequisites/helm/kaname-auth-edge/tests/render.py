@@ -1,9 +1,14 @@
 """Offline Helm and pinned Envoy CRD checks for the bounded authentication edge."""
 
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import json
 import re
+import shutil
 import subprocess
 import tarfile
+from tempfile import TemporaryDirectory
 import unittest
 
 from jsonschema import Draft202012Validator
@@ -86,6 +91,102 @@ def validate_pinned_crds(resources):
 
 
 class AuthenticationEdgeRender(unittest.TestCase):
+    def test_kind_cert_manager_uses_only_the_exact_ready_tls_secrets(self):
+        for chart, template_path, names in (
+            (CHART, "materials.yaml", {"iori-kind-kaname-server": "iori-kind-kaname-server-ca",
+                                        "iori-kind-kaname-gateway-login": "iori-kind-kaname-login-edge-ca"}),
+            (CHART.parent / "kaname-test-mailbox", "mailbox.yaml", {"iori-kind-mailbox": "iori-kind-kaname-server-ca"}),
+        ):
+            with self.subTest(chart=chart.name), TemporaryDirectory() as temporary:
+                fixture_chart = Path(temporary) / "chart"
+                shutil.copytree(chart, fixture_chart, ignore=shutil.ignore_patterns("tests"))
+                path = fixture_chart / "templates" / template_path
+                source = path.read_text()
+                for lookup, replacement in (
+                    ('lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name', 'get .fixture.certificates $name'),
+                    ('lookup "v1" "Secret" "prt-kaname" $name', 'get .fixture.secrets $name'),
+                    ('(dict "name"', '(dict "fixture" $.Values.certificateFixture "name"'),
+                ):
+                    self.assertIn(lookup, source)
+                    source = source.replace(lookup, replacement)
+                path.write_text(source)
+                fixture = {"certificates": {}, "secrets": {}}
+                now = datetime.now(timezone.utc)
+                timestamp = lambda value: value.strftime("%Y-%m-%dT%H:%M:%SZ")
+                for name, issuer in names.items():
+                    fixture["certificates"][name] = {
+                        "metadata": {"name": name, "namespace": NAMESPACE, "uid": "fixture-certificate-uid", "generation": 2},
+                        "spec": {"secretName": name, "issuerRef": {"name": issuer, "kind": "Issuer", "group": "cert-manager.io"}},
+                        "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
+                                   "notBefore": timestamp(now - timedelta(days=1)), "notAfter": timestamp(now + timedelta(days=1))},
+                    }
+                    fixture["secrets"][name] = {
+                        "metadata": {"name": name, "namespace": NAMESPACE, "uid": "fixture-secret-uid",
+                                     "annotations": {"cert-manager.io/certificate-name": name, "cert-manager.io/issuer-name": issuer,
+                                                     "cert-manager.io/issuer-kind": "Issuer", "cert-manager.io/issuer-group": "cert-manager.io"}},
+                        "type": "kubernetes.io/tls", "data": {"tls.crt": "ZmFrZQ==", "tls.key": "ZmFrZQ==", "ca.crt": "ZmFrZQ=="},
+                    }
+                args = ["helm", "template", chart.name, str(fixture_chart), "-n", NAMESPACE, "--set", "enabled=true,kindMaterials=true"]
+                if chart != CHART:
+                    args += ["--set-string", "portForwardUser=selected-mailbox-user"]
+                values = Path(temporary) / "fixture.json"
+
+                def render(data):
+                    values.write_text(json.dumps({"certificateFixture": data}))
+                    return subprocess.run([*args, "-f", str(values)], check=False, capture_output=True, text=True)
+
+                ok = render(fixture)
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                resources = list(yaml.safe_load_all(ok.stdout))
+                if chart == CHART:
+                    backends = {resource["metadata"]["name"]: resource["spec"] for resource in resources if resource["kind"] == "Backend"}
+                    for backend in backends.values():
+                        self.assertEqual(backend["tls"]["caCertificateRefs"],
+                                         [{"group": "", "kind": "Secret", "name": "iori-kind-kaname-server"}])
+                    self.assertEqual(backends[RELEASE + "-login"]["tls"]["clientCertificateRef"],
+                                     {"group": "", "kind": "Secret", "name": "iori-kind-kaname-gateway-login"})
+                    self.assertFalse(any(resource["kind"] in {"Secret", "ConfigMap"} for resource in resources))
+                    validate_pinned_crds(resources)
+                else:
+                    pod = next(resource for resource in resources if resource["kind"] == "StatefulSet")
+                    volumes = pod["spec"]["template"]["spec"]["volumes"]
+                    sources = next(volume["projected"]["sources"] for volume in volumes if volume["name"] == "tls")
+                    self.assertEqual(sources[0]["secret"], {"name": "iori-kind-mailbox", "items": [
+                        {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+                    ]})
+                    secrets = [resource for resource in resources if resource["kind"] == "Secret"]
+                    self.assertEqual(len(secrets), 1)
+                    self.assertEqual(secrets[0]["metadata"]["name"], "kaname-mailbox-send-api")
+                    self.assertEqual(set(secrets[0]["data"]), {"send-api.htpasswd"})
+                    binding = next(resource for resource in resources if resource["kind"] == "RoleBinding")
+                    self.assertEqual(binding["subjects"][0]["name"], "selected-mailbox-user")
+
+                name = next(iter(names))
+                for fault in ("absent", "stale", "expired", "different-secret", "different-issuer", "foreign-secret", "no-ca", "immutable"):
+                    with self.subTest(fault=fault):
+                        invalid = deepcopy(fixture)
+                        certificate, secret = invalid["certificates"][name], invalid["secrets"][name]
+                        if fault == "absent":
+                            del invalid["certificates"][name]
+                        elif fault == "stale":
+                            certificate["status"]["conditions"][0]["observedGeneration"] = 1
+                        elif fault == "expired":
+                            certificate["status"]["notAfter"] = timestamp(now - timedelta(seconds=1))
+                        elif fault == "different-secret":
+                            certificate["spec"]["secretName"] = "foreign"
+                        elif fault == "different-issuer":
+                            certificate["spec"]["issuerRef"]["name"] = "foreign"
+                        elif fault == "foreign-secret":
+                            secret["metadata"]["annotations"]["cert-manager.io/certificate-name"] = "foreign"
+                        elif fault == "no-ca":
+                            del secret["data"]["ca.crt"]
+                        else:
+                            secret["immutable"] = True
+                        failed = render(invalid)
+                        self.assertNotEqual(failed.returncode, 0)
+                        self.assertIn("Kind TLS", failed.stderr)
+                        self.assertNotIn("ZmFrZQ==", failed.stderr)
+
     def test_disabled_has_no_resources(self):
         result = template()
         self.assertEqual(result.returncode, 0, result.stderr)

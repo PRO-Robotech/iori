@@ -1,9 +1,5 @@
-# Apply last to the pinned stock OpenBao 0.30.8 chart for a fresh D5 install.
+# The stock server uses its native Shamir seal. The Kind overlay mounts both
+# bootstrap-requests.json files and invokes the fixed postStart entrypoint.
 server:
-  extraArgs: >-
-    -config=/etc/iori-bootstrap/openbao.hcl
-    -config=/etc/iori-bootstrap/zz-jwt-authority.hcl
-    -config=/openbao/userconfig/openbao-iori-d5-bootstrap/iori-d5.hcl
-  extraVolumes:
-    - type: configMap
-      name: openbao-iori-d5-bootstrap
+  extraArgs: ""
+  extraVolumes: []

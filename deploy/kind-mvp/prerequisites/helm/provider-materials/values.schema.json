@@ -22,29 +22,6 @@
     "kyvernoWorkloadIdentity": {
       "type": "boolean"
     },
-    "zotTLS": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "caCertificate",
-        "certificate",
-        "privateKey"
-      ],
-      "properties": {
-        "caCertificate": {
-          "type": "string",
-          "minLength": 1
-        },
-        "certificate": {
-          "type": "string",
-          "minLength": 1
-        },
-        "privateKey": {
-          "type": "string",
-          "minLength": 1
-        }
-      }
-    },
     "zotWorkloadIdentity": {
       "type": "boolean"
     }
@@ -67,20 +44,6 @@
     {
       "if": {
         "required": [
-          "zotTLS"
-        ]
-      },
-      "then": {
-        "properties": {
-          "profile": {
-            "const": "zot"
-          }
-        }
-      }
-    },
-    {
-      "if": {
-        "required": [
           "zotWorkloadIdentity"
         ],
         "properties": {
@@ -90,9 +53,6 @@
         }
       },
       "then": {
-        "required": [
-          "zotTLS"
-        ],
         "properties": {
           "profile": {
             "const": "zot"

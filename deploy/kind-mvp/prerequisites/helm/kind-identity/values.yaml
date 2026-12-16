@@ -1,0 +1,7 @@
+image: ""
+imagePullSecrets: []
+federation:
+  module: iori-controller-installation
+  accountId: acc1a18042d81fb438d6
+  serviceAccountName: kacho-iori-controller
+  audience: https://iori-api-private.prt-iori.svc.cluster.local:9443

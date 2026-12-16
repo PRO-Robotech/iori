@@ -92,6 +92,27 @@ configFiles:
               },
               {
                 "issuer": "https://kubernetes.default.svc.cluster.local",
+                "audiences": ["https://zot.prt-zot.svc.cluster.local:5000/platform-publisher"],
+                "certificateAuthorityFile": "/etc/iory-kube-ca/ca.crt",
+                "claimMapping": {
+                  "variables": [
+                    { "name": "kube", "expression": "claims['kubernetes.io']" },
+                    { "name": "ns", "expression": "vars.kube.namespace" },
+                    { "name": "sa", "expression": "vars.kube.serviceaccount.name" }
+                  ],
+                  "validations": [
+                    { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/platform-publisher']", "message": "require exact carrier publisher audience" },
+                    { "expression": "vars.ns == 'prt-zot' && vars.sa == 'iori-launch-publisher'", "message": "require the dedicated carrier publisher" },
+                    { "expression": "claims.sub == 'system:serviceaccount:prt-zot:iori-launch-publisher'", "message": "require exact carrier publisher subject" },
+                    { "expression": "claims.exp > claims.iat && claims.exp - claims.iat <= 900", "message": "require a short carrier publisher token lifetime" },
+                    { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
+                  ],
+                  "username": "'iori-launch-publisher'",
+                  "groups": "['iori-platform-publisher']"
+                }
+              },
+              {
+                "issuer": "https://kubernetes.default.svc.cluster.local",
                 "audiences": ["https://zot.prt-zot.svc.cluster.local:5000/verifier"],
                 "certificateAuthorityFile": "/etc/iory-kube-ca/ca.crt",
                 "claimMapping": {
@@ -133,7 +154,8 @@ configFiles:
             "iori/system/iori-launch-init": {
               "policies": [
                 { "users": ["iori-reader"], "actions": ["read"] },
-                { "groups": ["iori-runtime", "iori-verifier"], "actions": ["read"] }
+                { "groups": ["iori-runtime", "iori-verifier"], "actions": ["read"] },
+                { "groups": ["iori-platform-publisher"], "actions": ["read", "create", "update"] }
               ]
             }
           }

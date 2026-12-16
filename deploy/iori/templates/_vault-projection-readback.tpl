@@ -30,14 +30,62 @@
 {{- dict "uid" $meta.uid "data" $selected | toJson -}}
 {{- end -}}
 
+{{- define "iori.vaultProjectionOpenBaoServing" -}}
+{{- $name := "iori-kind-openbao" -}}
+{{- $issuer := "iori-kind-openbao-ca" -}}
+{{- $secretName := "openbao-tls" -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-openbao" $name | default dict -}}
+{{- $meta := $certificate.metadata | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $issuerRef := $spec.issuerRef | default dict -}}
+{{- if not (and (eq ($meta.name | default "") $name) (eq ($meta.namespace | default "") "prt-openbao")
+                $meta.uid $meta.generation (not $meta.deletionTimestamp) (eq ($spec.secretName | default "") $secretName)
+                (eq ($issuerRef.name | default "") $issuer) (eq ($issuerRef.kind | default "Issuer") "Issuer")
+                (eq ($issuerRef.group | default "cert-manager.io") "cert-manager.io") (not $spec.isCA)
+                (has "openbao.prt-openbao.svc.cluster.local" ($spec.dnsNames | default list))
+                (has "server auth" ($spec.usages | default list))) -}}
+  {{- fail "vaultProjection requires the exact OpenBao serving Certificate and Issuer from cert-manager" -}}
+{{- end -}}
+{{- $status := $certificate.status | default dict -}}
+{{- $ready := false -}}
+{{- range $condition := $status.conditions | default list -}}
+  {{- if and (eq $condition.type "Ready") (eq $condition.status "True")
+             (eq (int64 $condition.observedGeneration) (int64 $meta.generation)) -}}
+    {{- $ready = true -}}
+  {{- end -}}
+{{- end -}}
+{{- $format := "2006-01-02T15:04:05Z07:00" -}}
+{{- $now := now | unixEpoch | int64 -}}
+{{- $notBefore := toDate $format ($status.notBefore | default "") | unixEpoch | int64 -}}
+{{- $notAfter := toDate $format ($status.notAfter | default "") | unixEpoch | int64 -}}
+{{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
+  {{- fail "vaultProjection requires a Ready current OpenBao serving Certificate with a valid lifetime" -}}
+{{- end -}}
+{{- $secret := lookup "v1" "Secret" "prt-openbao" $secretName | default dict -}}
+{{- $identity := $secret.metadata | default dict -}}
+{{- $annotations := $identity.annotations | default dict -}}
+{{- $data := $secret.data | default dict -}}
+{{- if not (and (eq ($secret.type | default "") "kubernetes.io/tls") (not $secret.immutable)
+                (eq ($identity.name | default "") $secretName) (eq ($identity.namespace | default "") "prt-openbao")
+                (regexMatch `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` ($identity.uid | default ""))
+                (ne $identity.uid "00000000-0000-0000-0000-000000000000") $identity.resourceVersion (not $identity.deletionTimestamp)
+                (eq (get $annotations "cert-manager.io/certificate-name") $name)
+                (eq (get $annotations "cert-manager.io/issuer-name") $issuer)
+                (eq (get $annotations "cert-manager.io/issuer-kind" | default "Issuer") "Issuer")
+                (eq (get $annotations "cert-manager.io/issuer-group" | default "cert-manager.io") "cert-manager.io")
+                (get $data "tls.crt") (get $data "tls.key") (get $data "ca.crt")) -}}
+  {{- fail "vaultProjection requires the matching OpenBao serving Secret from cert-manager" -}}
+{{- end -}}
+{{- dict "uid" $identity.uid "data" (pick $data "tls.crt" "ca.crt") | toJson -}}
+{{- end -}}
+
 {{- define "iori.vaultProjectionReadbackInputs" -}}
 {{- if lookup "v1" "ConfigMap" .Release.Namespace "openbao-iori-projection-cert-profile" -}}
   {{- fail "vaultProjection readback destination already exists" -}}
 {{- end -}}
 {{- $ca := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-ca" "release" "openbao-materials"
               "keys" (list "ca.crt")) | fromJson -}}
-{{- $serving := include "iori.vaultProjectionReadbackSource" (dict "kind" "Secret" "name" "openbao-tls" "release" "openbao-materials"
-                   "keys" (list "tls.crt" "ca.crt")) | fromJson -}}
+{{- $serving := include "iori.vaultProjectionOpenBaoServing" . | fromJson -}}
 {{- $verifier := include "iori.vaultProjectionReadbackSource" (dict "kind" "Secret" "name" "openbao-iori-projection-verifier" "release" "openbao-d5-bootstrap"
                     "keys" (list "tls.crt" "tls.key")) | fromJson -}}
 {{- $bootstrap := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-d5-bootstrap" "release" "openbao-d5-bootstrap"

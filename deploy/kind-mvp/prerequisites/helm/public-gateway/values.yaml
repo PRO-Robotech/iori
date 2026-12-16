@@ -1,5 +1,7 @@
 # ClusterIP supports the Kind installation. LoadBalancer and NodePort can expose the same Gateway on other platforms.
 serviceType: ClusterIP
+# Use the installed cert-manager public Gateway certificate for the four Kind hosts.
+kindMaterials: false
 # Set hostname, tlsSecret, and optional port for each enabled listener.
 # Add tls.certificate and tls.privateKey to create the named TLS Secret in this release.
 listeners:

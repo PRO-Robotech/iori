@@ -1,0 +1,204 @@
+prt-iori:
+  authorities:
+    backend-servers-ca: server
+    candidate-client-ca: client
+    controller-client-ca: client
+    native-admission-server-ca: server
+    proof-client-ca: client
+    registry-client-ca: client
+    route-client-ca: client
+    wal-client-ca: client
+    workload-status-ca: server
+    workload-observer-client-ca: client
+    workload-readback-client-ca: client
+    openbao-projection-client-ca: client
+    iori-signing-ca: signing
+    iori-postgres-ca:
+      usage: tls
+      secretName: iori-postgres-ca
+      literalSubject: CN=iori-postgres,OU=prt-iori
+  servers:
+    api: [backend-servers-ca, iori-api]
+    api-private: [backend-servers-ca, iori-api-private]
+    api-projection: [backend-servers-ca, iori-api-projection]
+    wal-owner: [backend-servers-ca, iori-wal-owner]
+    registry-owner: [backend-servers-ca, iori-registry-owner]
+    workload-fence: [backend-servers-ca, iori-workload-fence-readback]
+    workload-guard: [backend-servers-ca, iori-vault-workload-route]
+    workload-delivery: [backend-servers-ca, iori-workload-delivery-owner]
+    projection-proof: [backend-servers-ca, iori-vault-projection-proof]
+    vault-route: [backend-servers-ca, iori-vault-route]
+  listeners:
+    api-maintenance:
+      issuer: backend-servers-ca
+      dns: [internal-gw.prt-envoy.svc.cluster.local]
+      uri: spiffe://iori-kind.local/owners/iori-api-maintenance
+    native-admission:
+      issuer: native-admission-server-ca
+      dns: [iori-controller-native-create.prt-iori.svc, iori-controller-native-create.prt-iori.svc.cluster.local]
+    workload-observer:
+      issuer: workload-status-ca
+      dns: [iori-workload-observer.prt-iori.svc.cluster.local]
+      uri: spiffe://iori/workload-observer/server
+    workload-readback:
+      issuer: workload-status-ca
+      dns: [iori-workload-readback.prt-iori.svc.cluster.local]
+      uri: spiffe://iori/workload-readback/server
+    iori-postgres-server:
+      issuer: iori-postgres-ca
+      secretName: iori-postgres-server
+      commonName: iori-postgres-rw
+      persistentKey: true
+      dns: [iori-postgres-rw, iori-postgres-rw.prt-iori, iori-postgres-rw.prt-iori.svc, iori-postgres-rw.prt-iori.svc.cluster.local, iori-postgres-ro, iori-postgres-ro.prt-iori, iori-postgres-ro.prt-iori.svc, iori-postgres-ro.prt-iori.svc.cluster.local, iori-postgres-r, iori-postgres-r.prt-iori, iori-postgres-r.prt-iori.svc, iori-postgres-r.prt-iori.svc.cluster.local]
+      labels: {cnpg.io/reload: "true"}
+  clients:
+    api-to-fence: [candidate-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-fence-reader]
+    api-to-proof: [proof-client-ca, spiffe://iori-kind.local/api/vault-projection-proof]
+    api-to-registry: [registry-client-ca, spiffe://iori-kind.local/api/registry]
+    api-to-route: [route-client-ca, spiffe://iori-kind.local/api/vault-route]
+    api-to-wal: [wal-client-ca, spiffe://iori-kind.local/api/wal]
+    controller: [controller-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller]
+    controller-plan-policy: [proof-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-policy]
+    controller-wal: [wal-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal]
+    fence-to-wal: [wal-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback]
+    delivery-to-guard: [route-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner]
+    guard-to-fence: [candidate-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-fence-reader]
+    guard-to-policy: [proof-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-plan-policy]
+    guard-to-target: [candidate-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-target-reader]
+    guard-to-wal: [wal-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-workload-route]
+    proof-to-candidate: [candidate-client-ca, spiffe://iori-kind.local/vault-projection-proof/authority]
+    proof-to-fence: [candidate-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-fence-reader]
+    proof-to-runtime: [candidate-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-runtime-reader]
+    proof-to-wal: [wal-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-proof]
+    reconcile-to-candidate: [candidate-client-ca, spiffe://iori-kind.local/vault-projection-reconcile/authority]
+    reconcile-to-fence: [candidate-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-fence-reader]
+    reconcile-to-runtime: [candidate-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-runtime-reader]
+    reconcile-to-wal: [wal-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile]
+    route-to-proof: [proof-client-ca, spiffe://iori-kind.local/vault-route/vault-projection-proof]
+    route-to-wal: [wal-client-ca, spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route]
+    controller-workload-observer-client: [workload-observer-client-ca, spiffe://iori/assignment-controller/workload-observer]
+    controller-workload-readback-client: [workload-readback-client-ca, spiffe://iori/assignment-controller/workload-readback]
+    api-workload-readback-client: [workload-readback-client-ca, spiffe://iori/api/workload-readback]
+    iori-projection-proof-metadata: [openbao-projection-client-ca]
+    iori-projection-proof-profile: [openbao-projection-client-ca]
+    iori-projection-reconcile-metadata: [openbao-projection-client-ca]
+    iori-projection-reconcile-profile: [openbao-projection-client-ca]
+    iori-projection-install-readback: [openbao-projection-client-ca]
+    iori-postgres-replication:
+      issuer: iori-postgres-ca
+      secretName: iori-postgres-replication
+      commonName: streaming_replica
+      persistentKey: true
+      labels: {cnpg.io/reload: "true"}
+  signers:
+    api-route-proof: [iori-signing-ca, Ed25519]
+    vault-projection-proof-signing: [iori-signing-ca, Ed25519]
+    delivery-proof: [iori-signing-ca, Ed25519]
+    workload-owner: [iori-signing-ca, Ed25519]
+    preconditions: [iori-signing-ca, Ed25519]
+    cursors: [iori-signing-ca, Ed25519]
+    vault-digests: [iori-signing-ca, Ed25519]
+    cli-session: [iori-signing-ca, Ed25519]
+    vault-route-body: [iori-signing-ca, Ed25519]
+prt-kaname:
+  authorities:
+    kaname-server-ca: server
+    kaname-internal-client-ca: client
+    kaname-login-edge-ca: client
+    kaname-signing-ca: signing
+    kaname-postgres-ca: {usage: tls, secretName: kaname-postgres-ca}
+  listeners:
+    kaname-server:
+      issuer: kaname-server-ca
+      persistentKey: true
+      dns: [kaname, kaname.prt-kaname, kaname.prt-kaname.svc, kaname.prt-kaname.svc.cluster.local, kaname-internal, kaname-internal.prt-kaname, kaname-internal.prt-kaname.svc, kaname-internal.prt-kaname.svc.cluster.local]
+      uri: spiffe://kaname.local/ns/prt-kaname/sa/kaname
+    mailbox:
+      issuer: kaname-server-ca
+      dns: [kaname-mailbox.prt-kaname.svc.cluster.local]
+    kaname-postgres-server:
+      issuer: kaname-postgres-ca
+      secretName: kaname-postgres-server
+      dns: [kaname-postgres-rw, kaname-postgres-rw.prt-kaname, kaname-postgres-rw.prt-kaname.svc, kaname-postgres-rw.prt-kaname.svc.cluster.local, kaname-postgres-ro, kaname-postgres-ro.prt-kaname, kaname-postgres-ro.prt-kaname.svc, kaname-postgres-ro.prt-kaname.svc.cluster.local, kaname-postgres-r, kaname-postgres-r.prt-kaname, kaname-postgres-r.prt-kaname.svc, kaname-postgres-r.prt-kaname.svc.cluster.local]
+      labels: {cnpg.io/reload: "true"}
+  clients:
+    kaname-client: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname]
+    kaname-bootstrap-seeder: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder]
+    kaname-registration-reader: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori]
+    kaname-gateway-internal: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway]
+    kaname-gateway-login: [kaname-login-edge-ca, spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway]
+    iori-api-public-edge: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-public-edge]
+    iori-api-private-edge: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-private-edge]
+    iori-api-projection-edge: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-projection-edge]
+    iori-api-vault-edge: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-vault-edge]
+    iori-workload-delivery-edge: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-workload-delivery-edge]
+    iori-vault-workload-guard-edge: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-workload-guard-edge]
+    iori-vault-route-edge: [kaname-internal-client-ca, spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-route-edge]
+    kaname-postgres-replication:
+      issuer: kaname-postgres-ca
+      secretName: kaname-postgres-replication
+      commonName: streaming_replica
+      labels: {cnpg.io/reload: "true"}
+  signers:
+    kaname-bootstrap-signer: [kaname-signing-ca, ECDSA]
+    jwks-encryption: [kaname-signing-ca, Ed25519]
+    second-factor-encryption: [kaname-signing-ca, Ed25519]
+prt-envoy:
+  authorities:
+    public-gateway-ca: server
+    envoy-ca: tls
+    envoy-signing-ca: signing
+  listeners:
+    public-gateway:
+      issuer: public-gateway-ca
+      dns: [iori-api.prt-iori.svc.cluster.local, iori-vault-portal.prt-iori.svc.cluster.local, iori-registration-login.prt-iori.svc.cluster.local, kaname.prt-kaname.svc.cluster.local]
+    envoy-gateway:
+      issuer: envoy-ca
+      secretName: envoy-gateway
+      dns: [envoy-gateway, envoy-gateway.prt-envoy, envoy-gateway.prt-envoy.svc, envoy-gateway.prt-envoy.svc.cluster.local]
+      usages: [digital signature, server auth, client auth]
+      labels: {control-plane: envoy-gateway}
+    envoy:
+      issuer: envoy-ca
+      secretName: envoy
+      commonName: '*'
+      dns: ['*.prt-envoy']
+      usages: [digital signature, server auth, client auth]
+      labels: {control-plane: envoy-gateway}
+    envoy-rate-limit:
+      issuer: envoy-ca
+      secretName: envoy-rate-limit
+      commonName: '*'
+      dns: ['*.prt-envoy']
+      usages: [digital signature, server auth, client auth]
+      labels: {control-plane: envoy-gateway}
+  signers:
+    envoy-oidc: [envoy-signing-ca, Ed25519]
+prt-openbao:
+  authorities:
+    openbao-ca: server
+  listeners:
+    openbao:
+      issuer: openbao-ca
+      secretName: openbao-tls
+      commonName: openbao.prt-openbao.svc.cluster.local
+      persistentKey: true
+      dns: [openbao, openbao.prt-openbao.svc, openbao.prt-openbao.svc.cluster.local]
+prt-zot:
+  authorities:
+    zot-ca: server
+  listeners:
+    zot:
+      issuer: zot-ca
+      secretName: zot-tls
+      commonName: zot.prt-zot.svc.cluster.local
+      dns: [zot, zot.prt-zot.svc, zot.prt-zot.svc.cluster.local]
+      ip: [10.96.0.50]
+prt-cnpg:
+  authorities:
+    cnpg-webhook-ca: server
+  listeners:
+    cnpg-webhook:
+      issuer: cnpg-webhook-ca
+      secretName: cnpg-webhook-cert
+      dns: [cnpg-webhook-service.prt-cnpg.svc, cnpg-webhook-service.prt-cnpg.svc.cluster.local]

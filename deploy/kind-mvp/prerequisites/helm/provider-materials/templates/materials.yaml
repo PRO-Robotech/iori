@@ -1,3 +1,65 @@
+{{- define "provider-materials.kindServerCA" -}}
+{{- $profile := .Values.profile -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $name := printf "iori-kind-%s" $profile -}}
+{{- $issuer := printf "%s-ca" $name -}}
+{{- $tlsName := printf "%s-tls" $profile -}}
+{{- $certificate := lookup "cert-manager.io/v1" "Certificate" $namespace $name | default dict -}}
+{{- $meta := $certificate.metadata | default dict -}}
+{{- $spec := $certificate.spec | default dict -}}
+{{- $issuerRef := $spec.issuerRef | default dict -}}
+{{- if not (and (eq ($meta.name | default "") $name) (eq ($meta.namespace | default "") $namespace)
+                $meta.uid $meta.generation (not $meta.deletionTimestamp) (eq ($spec.secretName | default "") $tlsName)
+                (eq ($issuerRef.name | default "") $issuer) (eq ($issuerRef.kind | default "Issuer") "Issuer")
+                (eq ($issuerRef.group | default "cert-manager.io") "cert-manager.io") (not $spec.isCA)
+                (has "server auth" ($spec.usages | default list))) -}}
+  {{- fail (printf "Provider TLS requires Certificate %s/%s for its exact TLS Secret and Issuer." $namespace $name) -}}
+{{- end -}}
+{{- $service := printf "%s.%s.svc" $profile $namespace -}}
+{{- range $dns := list $profile $service (printf "%s.cluster.local" $service) -}}
+  {{- if not (has $dns ($spec.dnsNames | default list)) -}}
+    {{- fail (printf "Provider Certificate %s/%s is missing the service DNS name %s." $namespace $name $dns) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $profile "zot") .Values.zotWorkloadIdentity (not (has "10.96.0.50" ($spec.ipAddresses | default list))) -}}
+  {{- fail "The Zot workload identity certificate must cover the Kind service IP 10.96.0.50." -}}
+{{- end -}}
+{{- $status := $certificate.status | default dict -}}
+{{- $ready := false -}}
+{{- range $condition := $status.conditions | default list -}}
+  {{- if and (eq $condition.type "Ready") (eq $condition.status "True")
+             (eq (int64 $condition.observedGeneration) (int64 $meta.generation)) -}}
+    {{- $ready = true -}}
+  {{- end -}}
+{{- end -}}
+{{- $format := "2006-01-02T15:04:05Z07:00" -}}
+{{- $now := now | unixEpoch | int64 -}}
+{{- $notBefore := toDate $format ($status.notBefore | default "") | unixEpoch | int64 -}}
+{{- $notAfter := toDate $format ($status.notAfter | default "") | unixEpoch | int64 -}}
+{{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
+  {{- fail (printf "Provider Certificate %s/%s must be Ready at its current generation with a valid lifetime." $namespace $name) -}}
+{{- end -}}
+{{- $secret := lookup "v1" "Secret" $namespace $tlsName | default dict -}}
+{{- $secretMeta := $secret.metadata | default dict -}}
+{{- $annotations := $secretMeta.annotations | default dict -}}
+{{- if not (and (eq ($secret.type | default "") "kubernetes.io/tls") (not $secret.immutable)
+                (eq ($secretMeta.name | default "") $tlsName) (eq ($secretMeta.namespace | default "") $namespace)
+                $secretMeta.uid (not $secretMeta.deletionTimestamp)
+                (eq (get $annotations "cert-manager.io/certificate-name") $name)
+                (eq (get $annotations "cert-manager.io/issuer-name") $issuer)
+                (eq (get $annotations "cert-manager.io/issuer-kind" | default "Issuer") "Issuer")
+                (eq (get $annotations "cert-manager.io/issuer-group" | default "cert-manager.io") "cert-manager.io")
+                (kindIs "map" $secret.data) (get $secret.data "tls.crt") (get $secret.data "tls.key") (get $secret.data "ca.crt")) -}}
+  {{- fail (printf "Provider TLS requires the cert-manager TLS Secret %s/%s with a key, certificate and CA." $namespace $tlsName) -}}
+{{- end -}}
+{{- $ca := get $secret.data "ca.crt" -}}
+{{- if not (and (kindIs "string" $ca) (eq ($ca | b64dec | b64enc) $ca)
+                (hasPrefix "-----BEGIN CERTIFICATE-----\n" ($ca | b64dec))) -}}
+  {{- fail (printf "Provider TLS Secret %s/%s has an invalid public CA." $namespace $tlsName) -}}
+{{- end -}}
+{{- $ca | b64dec -}}
+{{- end -}}
+
 {{- if has .Values.profile (list "openbao" "zot") -}}
 {{- $profile := .Values.profile -}}
 {{- if ne .Release.Namespace (printf "prt-%s" $profile) -}}
@@ -6,30 +68,38 @@
 {{- if not .Release.IsInstall -}}
 {{- fail "Provider materials are install-only and are generated once per release." -}}
 {{- end -}}
-{{- $tlsName := printf "%s-tls" $profile -}}
 {{- $caName := printf "%s-ca" $profile -}}
 {{- $accounts := dict "zot-iori-reader" "iori-reader" "zot-iori-publisher" "iori-publisher" -}}
-{{- $secrets := dict $tlsName (dict "type" "kubernetes.io/tls" "keys" (list "tls.crt" "tls.key" "ca.crt")) -}}
+{{- $secrets := dict -}}
+{{- $shamir := dict -}}
 {{- if eq $profile "openbao" -}}
-{{- $_ := set $secrets "openbao-seal" (dict "type" "Opaque" "keys" (list "key")) -}}
+  {{- if ne .Release.Name "openbao-materials" -}}
+    {{- fail "The openbao profile must be installed as release openbao-materials." -}}
+  {{- end -}}
+  {{- $shamir = lookup "v1" "Secret" "prt-openbao" "openbao-shamir" | default dict -}}
+  {{- with $shamir -}}
+    {{- $meta := .metadata | default dict -}}
+    {{- $annotations := $meta.annotations | default dict -}}
+    {{- $labels := $meta.labels | default dict -}}
+    {{- if not (and (eq .type "Opaque") (eq $meta.name "openbao-shamir") (eq $meta.namespace "prt-openbao")
+                    $meta.uid (not $meta.deletionTimestamp)
+                    (eq (get $annotations "meta.helm.sh/release-name") "openbao-materials")
+                    (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")
+                    (eq (get $annotations "helm.sh/resource-policy") "keep")
+                    (eq (get $labels "app.kubernetes.io/managed-by") "Helm")) -}}
+      {{- fail "Cannot reuse Secret prt-openbao/openbao-shamir: expected ownership and retention from openbao-materials." -}}
+    {{- end -}}
+    {{- if ne (not (empty .data)) (.immutable | default false) -}}
+      {{- fail "Cannot reuse Secret prt-openbao/openbao-shamir: only a writable empty or an immutable populated Secret is valid." -}}
+    {{- end -}}
+  {{- end -}}
 {{- else -}}
 {{- $_ := set $secrets "zot-htpasswd" (dict "type" "Opaque" "keys" (list "htpasswd")) -}}
 {{- range $name, $_ := $accounts -}}
 {{- $_ := set $secrets $name (dict "type" "kubernetes.io/basic-auth" "keys" (list "username" "password")) -}}
 {{- end -}}
 {{- end -}}
-{{- $siteTLS := .Values.zotTLS -}}
-{{- $siteTLSData := dict -}}
-{{- if $siteTLS -}}
-{{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $siteTLS.caCertificate)
-                (hasPrefix "-----BEGIN CERTIFICATE-----" $siteTLS.certificate)
-                (regexMatch `^-----BEGIN (RSA |EC )?PRIVATE KEY-----` $siteTLS.privateKey)) -}}
-{{- fail "zotTLS requires a PEM CA, serving certificate and private key" -}}
-{{- end -}}
-{{- $siteTLSData = dict "tls.crt" ($siteTLS.certificate | b64enc)
-                         "tls.key" ($siteTLS.privateKey | b64enc)
-                         "ca.crt" ($siteTLS.caCertificate | b64enc) -}}
-{{- end -}}
+{{- $caCertificate := include "provider-materials.kindServerCA" . -}}
 {{- $data := dict -}}
 {{- range $name, $spec := $secrets -}}
 {{- with lookup "v1" "Secret" $.Release.Namespace $name -}}
@@ -52,7 +122,6 @@
 {{- end -}}
 {{- end -}}
 {{- $ca := lookup "v1" "ConfigMap" .Release.Namespace $caName -}}
-{{- $caCertificate := "" -}}
 {{- if or $ca (gt (len $data) 0) -}}
 {{- if not (and $ca (eq (len $data) (len $secrets))) -}}
 {{- fail "Cannot reuse an incomplete set of provider materials." -}}
@@ -67,39 +136,17 @@
 {{- if not (and $owned $ca.immutable (eq (len $stored) 1) (empty $ca.binaryData)) -}}
 {{- fail (printf "Cannot reuse ConfigMap %s: expected immutable CA owned by this release." $caName) -}}
 {{- end -}}
-{{- $caCertificate = get $stored "ca.crt" -}}
-{{- if not (and (hasPrefix "-----BEGIN CERTIFICATE-----" $caCertificate) (eq (b64enc $caCertificate) (get (index $data $tlsName) "ca.crt"))) -}}
-{{- fail "Cannot reuse provider materials with mismatched CA certificates." -}}
+{{- if ne $caCertificate (get $stored "ca.crt") -}}
+{{- fail "Cannot reuse provider materials with a different cert-manager CA." -}}
 {{- end -}}
-{{- if and $siteTLS (not (deepEqual $siteTLSData (get $data $tlsName))) -}}
-{{- fail "Cannot reuse Zot TLS material that differs from the installed key and certificates." -}}
-{{- end -}}
-{{- if eq $profile "openbao" -}}
-{{- if ne (len (get (index $data "openbao-seal") "key" | b64dec)) 32 -}}
-{{- fail "Cannot reuse openbao-seal: expected a 32-byte key." -}}
-{{- end -}}
-{{- else -}}
+{{- if eq $profile "zot" -}}
 {{- range $name, $account := $accounts -}}
 {{- if ne (get (index $data $name) "username" | b64dec) $account -}}
 {{- fail (printf "Cannot reuse Secret %s: unexpected account." $name) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
-{{- else -}}
-{{- if $siteTLS -}}
-{{- $caCertificate = $siteTLS.caCertificate -}}
-{{- $_ := set $data $tlsName $siteTLSData -}}
-{{- else -}}
-{{- $shortDNS := printf "%s.%s.svc" $profile .Release.Namespace -}}
-{{- $fqdn := printf "%s.cluster.local" $shortDNS -}}
-{{- $issuer := genCA (printf "%s Kind local CA" $profile) 365 -}}
-{{- $certificate := genSignedCert $fqdn nil (list $profile $shortDNS $fqdn) 365 $issuer -}}
-{{- $caCertificate = $issuer.Cert -}}
-{{- $_ := set $data $tlsName (dict "tls.crt" ($certificate.Cert | b64enc) "tls.key" ($certificate.Key | b64enc) "ca.crt" ($caCertificate | b64enc)) -}}
-{{- end -}}
-{{- if eq $profile "openbao" -}}
-{{- $_ := set $data "openbao-seal" (dict "key" (randBytes 32)) -}}
-{{- else -}}
+{{- else if eq $profile "zot" -}}
 {{- $passwords := list -}}
 {{- range $name, $account := $accounts -}}
 {{- $password := randBytes 32 -}}
@@ -107,7 +154,6 @@
 {{- $passwords = append $passwords (htpasswd $account $password) -}}
 {{- end -}}
 {{- $_ := set $data "zot-htpasswd" (dict "htpasswd" (printf "%s\n" (join "\n" $passwords) | b64enc)) -}}
-{{- end -}}
 {{- end }}
 apiVersion: v1
 kind: ConfigMap
@@ -117,6 +163,49 @@ metadata:
 immutable: true
 data:
   ca.crt: {{ $caCertificate | quote }}
+{{- if eq $profile "openbao" }}
+{{- if not $shamir }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: openbao-shamir
+  namespace: prt-openbao
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: openbao-materials
+    meta.helm.sh/release-namespace: prt-openbao
+    helm.sh/resource-policy: keep
+type: Opaque
+data: {}
+{{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-shamir
+  namespace: prt-openbao
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: [openbao-shamir]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-shamir
+  namespace: prt-openbao
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openbao-shamir
+subjects:
+  - kind: ServiceAccount
+    name: openbao
+    namespace: prt-openbao
+{{- end }}
 {{ range $name, $spec := $secrets }}
 ---
 apiVersion: v1

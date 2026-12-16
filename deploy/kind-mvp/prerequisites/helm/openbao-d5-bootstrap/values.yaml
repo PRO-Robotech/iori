@@ -1,3 +1,4 @@
+kindMaterials: false
 projectionCertificateAuth:
   enabled: false
   closedBootstrap: false

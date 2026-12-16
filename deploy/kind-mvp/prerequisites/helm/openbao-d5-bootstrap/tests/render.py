@@ -6,10 +6,12 @@ import copy
 import hashlib
 import importlib.util
 import json
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from threading import Thread
 import unittest
 from unittest import mock
 
@@ -18,6 +20,9 @@ import yaml
 
 CHART = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(CHART / "files"))
+sys.path.insert(0, str(CHART.parents[3] / "iori" / "tests"))
+import proxy as kubernetes_fixture
+
 SLOT = "iori-prj-v1-" + "a" * 64
 WORKLOAD_POLICY_PATH = "sys/policies/acl/iori-workload-v1-soc*"
 PROFILE_PATHS = {path: {"capabilities": ["read"]} for mount in ("iori-kind", "iori-workload") for path in (
@@ -37,23 +42,81 @@ verify = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(verify)
 
 
+def certificate_pair(temp, name, ca=False):
+    certificate, key = temp / (name + ".crt"), temp / (name + ".key")
+    extensions = ["-addext", "basicConstraints=critical,CA:TRUE"] if ca else [
+        "-addext", "basicConstraints=critical,CA:FALSE", "-addext", "extendedKeyUsage=clientAuth",
+    ]
+    subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+                    "-noenc", "-days", "1", "-subj", f"/CN={name}", *extensions,
+                    "-out", str(certificate), "-keyout", str(key)], check=True, capture_output=True, timeout=10)
+    return certificate.read_text(), key.read_text()
+
+
 def projection_values(temp):
     certs = {}
     for workload in ("proof", "reconcile"):
         for suffix, field in (("metadata", "Metadata"), ("profile", "ProfileRead")):
             name = f"iori-projection-{workload}-{suffix}"
-            cert = temp / (name + ".crt")
-            subprocess.run(["openssl", "req", "-new", "-x509", "-newkey", "ed25519", "-noenc", "-days", "1",
-                            "-subj", f"/CN={name}", "-addext", "basicConstraints=critical,CA:FALSE",
-                            "-addext", "extendedKeyUsage=clientAuth", "-out", str(cert),
-                            "-keyout", str(temp / (name + ".key"))], check=True, capture_output=True)
-            certs[workload + field] = cert.read_text()
+            certs[workload + field], _ = certificate_pair(temp, name)
     return {"enabled": True, "certificates": certs, "subjects": [{"policy": SLOT, "entityId": ENTITY, "aliasId": ALIAS}]}
 
 
-def render_chart(release, *arguments):
-    return subprocess.run(["helm", "template", release, str(CHART), "-n", "prt-openbao", *arguments],
-                          text=True, capture_output=True)
+def certificate_objects(namespace, role, cert, key=None, ca=False):
+    name = f"iori-kind-{role}"
+    issuer = "iori-kind-selfsigned" if ca else "iori-kind-openbao-projection-client-ca"
+    data = {"tls.crt": base64.b64encode(cert.encode()).decode()}
+    if key is not None:
+        data["tls.key"] = base64.b64encode(key.encode()).decode()
+    return {
+        f"/apis/cert-manager.io/v1/namespaces/{namespace}/certificates/{name}": {
+            "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
+            "metadata": {"name": name, "namespace": namespace, "uid": kubernetes_fixture.UID, "generation": 1,
+                         "labels": {"app.kubernetes.io/managed-by": "Helm"}, "annotations": {
+                             "meta.helm.sh/release-name": "iori-kind-certificates",
+                             "meta.helm.sh/release-namespace": namespace,
+                         }},
+            "spec": {"secretName": name, "commonName": role, "isCA": ca,
+                     "issuerRef": {"name": issuer, "kind": "Issuer", "group": "cert-manager.io"}},
+            "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]},
+        },
+        f"/api/v1/namespaces/{namespace}/secrets/{name}": {
+            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/tls", "data": data,
+            "metadata": {"name": name, "namespace": namespace, "uid": "20000000-1234-4234-8234-000000000000",
+                         "annotations": {"cert-manager.io/certificate-name": name, "cert-manager.io/issuer-name": issuer,
+                                         "cert-manager.io/issuer-kind": "Issuer", "cert-manager.io/issuer-group": "cert-manager.io",
+                                         "iori.pro-robotech.io/certificate-role": role,
+                                         "iori.pro-robotech.io/certificate-release": "iori-kind-certificates",
+                                         "iori.pro-robotech.io/certificate-namespace": namespace}},
+        },
+    }
+
+
+def render_chart(release, *arguments, chart=CHART, documents=None):
+    with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), kubernetes_fixture.Fixture) as server:
+        temp = Path(directory)
+        server.documents = kubernetes_fixture.kube_documents()
+        role = "iori-projection-install-readback"
+        cert, key = certificate_pair(temp, role)
+        server.documents.update(certificate_objects("prt-iori", role, cert, key))
+        server.documents.update(documents or {})
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        thread.start()
+        try:
+            kubeconfig = temp / "kubeconfig"
+            kubeconfig.write_text(yaml.safe_dump({
+                "apiVersion": "v1", "kind": "Config", "current-context": "fixture",
+                "clusters": [{"name": "fixture", "cluster": {"server": f"http://127.0.0.1:{server.server_port}"}}],
+                "contexts": [{"name": "fixture", "context": {"cluster": "fixture", "user": "fixture"}}],
+                "users": [{"name": "fixture", "user": {}}],
+            }))
+            kubeconfig.chmod(0o600)
+            return subprocess.run(["helm", "template", release, str(chart), "-n", "prt-openbao",
+                                   "--kubeconfig", str(kubeconfig), "--dry-run=server", "--disable-openapi-validation", *arguments],
+                                  text=True, capture_output=True, timeout=25)
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 def rendered_policy(initializer, role):
@@ -86,21 +149,106 @@ def export_native_fixture(temp):
 
 
 class ChartTest(unittest.TestCase):
-    def test_openbao_first_start_orders_bootstrap_files(self):
-        base = yaml.safe_load((CHART.parents[1] / "openbao-kind.yaml").read_text())["server"]
-        overlay = yaml.safe_load((CHART / "openbao-values.yaml").read_text())["server"]
-        jwt_bootstrap = [
-            "-config=/etc/iori-bootstrap/openbao.hcl",
-            "-config=/etc/iori-bootstrap/zz-jwt-authority.hcl",
-        ]
-        self.assertEqual(base["extraArgs"].split(), jwt_bootstrap)
-        self.assertEqual(overlay["extraArgs"].split(), jwt_bootstrap + [
-            "-config=/openbao/userconfig/openbao-iori-d5-bootstrap/iori-d5.hcl",
+    def test_kind_bootstrap_requires_cert_manager_objects(self):
+        for release, chart, message in (
+            ("openbao-jwt-authority", CHART.parent / "openbao-jwt-bootstrap", "requires the Ready Helm-owned Kaname serving CA Certificate"),
+            ("openbao-d5-bootstrap", CHART, "requires Ready Helm-owned Certificate prt-kaname/iori-kind-kaname-server-ca"),
+        ):
+            with self.subTest(release=release):
+                result = subprocess.run(["helm", "template", release, str(chart), "-n", "prt-openbao",
+                                         "--set", "kindMaterials=true", "--dry-run=client"],
+                                        text=True, capture_output=True, timeout=15)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+
+    def test_kind_bootstrap_uses_the_installed_jwt_profiles_and_ordered_requests(self):
+        roles = ("iori-projection-proof-metadata", "iori-projection-proof-profile",
+                 "iori-projection-reconcile-metadata", "iori-projection-reconcile-profile")
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            ca, _ = certificate_pair(temp, "kaname-server-ca", ca=True)
+            documents = certificate_objects("prt-kaname", "kaname-server-ca", ca, ca=True)
+            for role in roles:
+                cert, _ = certificate_pair(temp, role)
+                documents.update(certificate_objects("prt-iori", role, cert))
+
+            jwt, = self.objects(render_chart("openbao-jwt-authority", "--set", "kindMaterials=true",
+                                             chart=CHART.parent / "openbao-jwt-bootstrap", documents=documents)).values()
+            jwt_requests = json.loads(jwt["data"]["bootstrap-requests.json"])
+            self.assertEqual([entry["path"] for entry in jwt_requests], [
+                "sys/auth/iori-kind", "sys/auth/iori-workload", "auth/iori-kind/config", "auth/iori-workload/config",
+                "auth/iori-workload/role/kaname",
+            ])
+            for config in (jwt_requests[2]["data"], jwt_requests[3]["data"]):
+                self.assertEqual(config, json.loads(jwt["data"]["jwt-config.json"]) | {"skip_jwks_validation": True})
+            self.assertEqual(jwt_requests[4]["data"], json.loads(jwt["data"]["jwt-workload-role.json"]))
+            jwt["metadata"].update(uid=kubernetes_fixture.UID, labels={"app.kubernetes.io/managed-by": "Helm"})
+            annotations = jwt["metadata"]["annotations"]
+            annotations.update({"meta.helm.sh/release-name": "openbao-jwt-authority", "meta.helm.sh/release-namespace": "prt-openbao"})
+            documents["/api/v1/namespaces/prt-openbao/configmaps/openbao-iori-jwt-bootstrap"] = jwt
+
+            rendered = self.objects(render_chart("openbao-d5-bootstrap", "--set", "kindMaterials=true", documents=documents))
+            data = rendered["ConfigMap", "openbao-iori-d5-bootstrap"]["data"]
+            expected = json.loads(data["projection-cert-auth.json"])
+            self.assertEqual(expected["profileDigest"], annotations["iori.pro-robotech.io/openbao-profile-digest"])
+            requests = json.loads(data["bootstrap-requests.json"])
+            expected_paths = ["sys/mounts/iori-d5-kv", "sys/auth/iori-d5-cert", "sys/auth/iori-projection-cert"]
+            for role in roles:
+                expected_paths += [f"sys/policies/acl/{role}", f"auth/iori-projection-cert/certs/{role}",
+                                   f"identity/entity/name/{role}", "identity/entity-alias"]
+            expected_paths += ["sys/policies/acl/iori-projection-install-readback",
+                               "auth/iori-projection-cert/certs/iori-projection-install-readback"]
+            self.assertEqual([entry["path"] for entry in requests], expected_paths)
+            for index, role in enumerate(roles):
+                acl, cert, entity, alias = requests[3 + 4 * index:7 + 4 * index]
+                policy = json.loads(acl["data"]["policy"])["path"]
+                if role.endswith("-profile"):
+                    self.assertEqual(policy["identity/lookup/entity"]["allowed_parameters"]["alias_mount_accessor"],
+                                     ["{{iori:auth-accessor:iori-kind}}"])
+                else:
+                    self.assertNotIn("identity/lookup/entity", policy)
+                self.assertEqual(cert["data"]["allowed_common_names"], [role])
+                self.assertEqual(entity["data"]["policies"], [])
+                self.assertEqual(alias["data"], {"name": role, "canonical_id": "{{iori:entity-id:" + role + "}}",
+                                                "mount_accessor": "{{iori:auth-accessor:iori-projection-cert}}"})
+            self.assertNotIn("PRIVATE KEY", data["bootstrap-requests.json"])
+
+            annotations["iori.pro-robotech.io/openbao-workload-profile-digest"] = "sha256:" + "0" * 64
+            invalid = render_chart("openbao-d5-bootstrap", "--set", "kindMaterials=true", documents=documents)
+            self.assertNotEqual(invalid.returncode, 0)
+            self.assertIn("requires matching digests", invalid.stderr)
+
+    def test_openbao_first_start_mounts_the_shamir_bootstrap(self):
+        prereq = CHART.parents[1]
+        args = ["helm", "template", "openbao", str(CHART.parent / "openbao-0.30.8.tgz"), "-n", "prt-openbao",
+                "-f", str(prereq / "openbao.yaml"), "-f", str(prereq / "openbao-kind.yaml"),
+                "-f", str(CHART / "openbao-values.yaml"), "--set-string"]
+        image = "registry.example.test/iori-adapter@sha256:" + "a" * 64
+        result = subprocess.run([*args, f"ioriAdapterImage={image}"], text=True, capture_output=True, timeout=15)
+        resources = self.objects(result)
+        pod = resources["StatefulSet", "openbao"]["spec"]["template"]["spec"]
+        install, = [container for container in pod["initContainers"] if container["name"] == "install-openbao-hook"]
+        self.assertEqual(install["image"], image)
+        self.assertEqual(install["args"], ["install-openbao-hook"])
+        self.assertEqual(install["volumeMounts"], [{"name": "iori-hook", "mountPath": "/var/run/iori/hook"}])
+        server, = [container for container in pod["containers"] if container["name"] == "openbao"]
+        self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"],
+                         ["/var/run/iori/hook/iori-adapter", "openbao-post-start"])
+        mounts = {volume["name"]: volume for volume in server["volumeMounts"]}
+        self.assertEqual(mounts["iori-hook"], {"name": "iori-hook", "mountPath": "/var/run/iori/hook", "readOnly": True})
+        self.assertEqual(mounts["bootstrap"], {"name": "bootstrap", "mountPath": "/etc/iori-bootstrap", "readOnly": True})
+        volumes = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertIn("emptyDir", volumes["iori-hook"])
+        self.assertNotIn("seal-key", volumes)
+        self.assertEqual(volumes["bootstrap"]["projected"]["sources"], [
+            {"configMap": {"name": "openbao-iori-jwt-bootstrap", "items": [{"key": "bootstrap-requests.json", "path": "jwt.json"}]}},
+            {"configMap": {"name": "openbao-iori-d5-bootstrap", "items": [{"key": "bootstrap-requests.json", "path": "d5.json"}]}},
         ])
-        bootstrap, = [volume for volume in base["volumes"] if volume["name"] == "bootstrap"]
-        jwt_config, = [source["configMap"] for source in bootstrap["projected"]["sources"]
-                       if source["configMap"]["name"] == "openbao-iori-jwt-bootstrap"]
-        self.assertFalse(jwt_config.get("optional", False))
+
+        tag_only = subprocess.run([*args, "ioriAdapterImage=registry.example.test/iori-adapter:latest"],
+                                  text=True, capture_output=True, timeout=15)
+        self.assertNotEqual(tag_only.returncode, 0)
+        self.assertIn("ioriAdapterImage must be pinned by digest", tag_only.stderr)
 
     def objects(self, render):
         self.assertEqual(render.returncode, 0, render.stderr)
@@ -109,7 +257,7 @@ class ChartTest(unittest.TestCase):
     def test_default_only_prepares_database_mounts(self):
         resources = self.objects(render_chart("openbao-d5-bootstrap"))
         bootstrap, = resources.values()
-        self.assertEqual(set(bootstrap["data"]), {"iori-d5.hcl"})
+        self.assertEqual(set(bootstrap["data"]), {"iori-d5.hcl", "bootstrap-requests.json"})
         self.assertIn('"sys/auth/iori-d5-cert"', bootstrap["data"]["iori-d5.hcl"])
 
     def test_projection_certificate_profiles_and_readback(self):

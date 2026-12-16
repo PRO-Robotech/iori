@@ -1,0 +1,200 @@
+{{- $name := "iori-kind-identity" -}}
+{{- $namespace := "prt-kaname" -}}
+{{- if not (and .Release.IsInstall (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
+  {{- fail (printf "Kind identity requires a fresh %s release in %s" $name $namespace) -}}
+{{- end -}}
+{{- $image := required "kind-identity.image is required" .Values.image -}}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
+  {{- fail "kind-identity.image must pin iori-adapter by digest" -}}
+{{- end -}}
+{{- $selection := .Values.federation -}}
+{{- $namePattern := `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` -}}
+{{- if not (and (kindIs "map" $selection) (eq (len $selection) 4)
+    (regexMatch $namePattern (get $selection "module" | toString))
+    (regexMatch `^acc[0-9a-hjkmnp-tv-z]{17}$` (get $selection "accountId" | toString))
+    (regexMatch $namePattern (get $selection "serviceAccountName" | toString))
+    (regexMatch `^https://[^[:space:]?#@\\]+$` (get $selection "audience" | toString))) -}}
+  {{- fail "kind-identity requires the exact seeded Kaname module, account, service account and HTTPS audience" -}}
+{{- end -}}
+{{- $api := lookup "v1" "Service" "default" "kubernetes" -}}
+{{- $serviceIP := dig "spec" "clusterIP" "" $api -}}
+{{- $apiPorts := dig "spec" "ports" (list) $api -}}
+{{- $servicePort := dict -}}
+{{- range $apiPorts -}}
+  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
+    {{- $servicePort = . -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and $serviceIP $servicePort) -}}
+  {{- fail "kind-identity needs the live default/kubernetes HTTPS Service on port 443" -}}
+{{- end -}}
+{{- $backends := dict -}}
+{{- $slices := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "" -}}
+{{- range $slices.items -}}
+  {{- if and (eq (dig "metadata" "labels" "kubernetes.io/service-name" "" .) "kubernetes")
+             (not .metadata.deletionTimestamp) (has .addressType (list "IPv4" "IPv6")) -}}
+    {{- $port := 0 -}}
+    {{- range .ports -}}
+      {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) (int $servicePort.targetPort)) -}}
+        {{- $port = int .port -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if gt $port 0 -}}
+      {{- range .endpoints -}}
+        {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+          {{- range .addresses -}}
+            {{- $_ := set $backends . $port -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne (len $backends) 1 -}}
+  {{- fail "kind-identity requires exactly one Ready Kubernetes Service backend" -}}
+{{- end -}}
+{{- $endpointIP := first (keys $backends) -}}
+{{- $endpointPort := get $backends $endpointIP | int -}}
+{{- $egress := list -}}
+{{- range $ip, $port := dict $serviceIP 443 $endpointIP $endpointPort -}}
+  {{- $bits := 32 -}}
+  {{- if and (contains ":" $ip) (regexMatch `^[0-9a-f:]+$` $ip) -}}
+    {{- $bits = 128 -}}
+  {{- else if not (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}$` $ip) -}}
+    {{- fail "kind-identity Kubernetes API addresses must be literal IPs" -}}
+  {{- end -}}
+  {{- $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" (printf "%s/%d" $ip $bits))))
+                              "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
+{{- end -}}
+{{- $config := dict "version" 1 "apiServiceIp" $serviceIP "apiEndpointIp" $endpointIP "apiEndpointPort" $endpointPort "federation" $selection -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: {{ $name }}
+    meta.helm.sh/release-namespace: {{ $namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  config.json: {{ $config | mustToJson | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $name }}
+rules:
+  - nonResourceURLs: [/.well-known/openid-configuration, /openid/v1/jwks]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $name }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $name }}}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $name }}]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: {{ $egress | toYaml | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 120
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: {{ $name }}}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: seed
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [kind-identity, --config, /var/run/iori/kind-identity/config.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          volumeMounts:
+            - {name: config, mountPath: /var/run/iori/kind-identity, readOnly: true}
+            - {name: kubernetes, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+            defaultMode: 0440
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {expirationSeconds: 600, path: token}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]

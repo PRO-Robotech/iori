@@ -1,0 +1,217 @@
+{{- $name := "iori-kind-key-projection" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $profile := get (.Files.Get "files/inventory.yaml" | fromYaml) $namespace -}}
+{{- if not (and .Release.IsInstall (eq .Release.Name "iori-kind-certificates") $profile) -}}
+  {{- fail "kind-certificates requires a fresh release in a supported namespace" -}}
+{{- end -}}
+{{- $image := required "kind-certificates.adapterImage is required" .Values.adapterImage -}}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
+  {{- fail "kind-certificates requires the release iori-adapter image by digest" -}}
+{{- end -}}
+{{- $sources := list -}}
+{{- $extra := dict -}}
+{{- if and (eq $namespace "prt-iori") .Values.operatorSPIFFE -}}
+  {{- $extra = dict "operator-client-ca" true "operator" true -}}
+{{- end -}}
+{{- range $section := list "authorities" "servers" "listeners" "clients" "signers" "extra" -}}
+  {{- $roles := ternary $extra (get $profile $section | default dict) (eq $section "extra") -}}
+  {{- range $role, $spec := $roles -}}
+    {{- $secret := printf "iori-kind-%s" $role -}}
+    {{- if kindIs "map" $spec -}}
+      {{- $secret = get $spec "secretName" | default $secret -}}
+    {{- end -}}
+    {{- $items := list (dict "key" "tls.crt" "path" (printf "%s.crt" $role)) -}}
+    {{- if and (eq $section "signers") (eq (index $spec 1) "Ed25519") -}}
+      {{- $items = append $items (dict "key" "tls.key" "path" (printf "%s.key" $role)) -}}
+    {{- end -}}
+    {{- $sources = append $sources (dict "secret" (dict "name" $secret "items" $items)) -}}
+  {{- end -}}
+{{- end -}}
+{{- $destinations := get (dict
+      "prt-iori" (list "iori-kind-runtime" "iori-kind-api-route-proof-seed" "iori-kind-vault-projection-proof-signing-seed" "iori-kind-delivery-proof-seed" "iori-kind-workload-owner-seed")
+      "prt-kaname" (list "kaname-authn") "prt-envoy" (list "envoy-oidc-hmac")) $namespace | default list -}}
+{{- $api := lookup "v1" "Service" "default" "kubernetes" -}}
+{{- $serviceIP := dig "spec" "clusterIP" "" $api -}}
+{{- $apiPorts := dig "spec" "ports" (list) $api -}}
+{{- $servicePort := dict -}}
+{{- range $apiPorts -}}
+  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
+    {{- $servicePort = . -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and $serviceIP $servicePort) -}}
+  {{- fail "kind-certificates needs the live default/kubernetes HTTPS Service on port 443" -}}
+{{- end -}}
+{{- $backends := dict -}}
+{{- $slices := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "" -}}
+{{- range $slices.items -}}
+  {{- if and (eq (dig "metadata" "labels" "kubernetes.io/service-name" "" .) "kubernetes")
+             (not .metadata.deletionTimestamp) (has .addressType (list "IPv4" "IPv6")) -}}
+    {{- $port := 0 -}}
+    {{- range .ports -}}
+      {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) (int $servicePort.targetPort)) -}}
+        {{- $port = int .port -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if gt $port 0 -}}
+      {{- range .endpoints -}}
+        {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+          {{- range .addresses -}}
+            {{- $_ := set $backends . $port -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if ne (len $backends) 1 -}}
+  {{- fail "kind-certificates requires exactly one Ready Kubernetes Service backend" -}}
+{{- end -}}
+{{- $endpointIP := first (keys $backends) -}}
+{{- $endpointPort := get $backends $endpointIP | int -}}
+{{- $egress := list -}}
+{{- range $ip, $port := dict $serviceIP 443 $endpointIP $endpointPort -}}
+  {{- $bits := 32 -}}
+  {{- if and (contains ":" $ip) (regexMatch `^[0-9a-f:]+$` $ip) -}}
+    {{- $bits = 128 -}}
+  {{- else if not (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}$` $ip) -}}
+    {{- fail "kind-certificates Kubernetes API addresses must be literal IPs" -}}
+  {{- end -}}
+  {{- $egress = append $egress (dict "to" (list (dict "ipBlock" (dict "cidr" (printf "%s/%d" $ip $bits))))
+                              "ports" (list (dict "protocol" "TCP" "port" $port))) -}}
+{{- end -}}
+{{- $config := dict "version" 1 "apiServiceIp" $serviceIP "namespace" $namespace -}}
+{{- range $dest := $destinations }}
+---
+apiVersion: v1
+kind: Secret
+type: Opaque
+metadata:
+  name: {{ $dest }}
+  namespace: {{ $namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+    {{- if eq $dest "envoy-oidc-hmac" }}
+    control-plane: envoy-gateway
+    {{- end }}
+  annotations:
+    meta.helm.sh/release-name: {{ $.Release.Name }}
+    meta.helm.sh/release-namespace: {{ $namespace }}
+    iori.pro-robotech.io/key-source: cert-manager.io
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  config.json: {{ $config | mustToJson | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+{{- if $destinations }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    resourceNames: {{ $destinations | toJson }}
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: {{ ternary $egress (list) (not (empty $destinations)) | toYaml | nindent 4 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: {{ $name }}}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: project
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [kind-key-projection, --config, /var/run/iori/kind-identity/config.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          volumeMounts:
+            - {name: config, mountPath: /var/run/iori/kind-identity, readOnly: true}
+            - {name: issued, mountPath: /var/run/iori/issued, readOnly: true}
+            {{- if $destinations }}
+            - {name: kubernetes, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: issued
+          projected:
+            defaultMode: 0440
+            sources: {{ $sources | toYaml | nindent 14 }}
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+            defaultMode: 0440
+        {{- if $destinations }}
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {expirationSeconds: 600, path: token}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
