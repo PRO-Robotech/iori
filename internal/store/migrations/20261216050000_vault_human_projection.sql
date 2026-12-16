@@ -1,8 +1,8 @@
 -- +goose Up
 SET LOCAL ROLE iori_owner;
 
--- Keep one immutable scope per initiator. Closing an intent or retiring its
--- item must not hide a scope that could still have ACL to withdraw.
+-- Keep one immutable scope per authorized human. Closing an intent or
+-- retiring an item must not hide a scope that could still have ACL to withdraw.
 CREATE TABLE iori.vault_human_projection_scopes (
     client_id text COLLATE pg_catalog."C" NOT NULL,
     account_id text COLLATE pg_catalog."C" NOT NULL,
@@ -89,10 +89,50 @@ AS $function$
 $function$;
 -- +goose StatementEnd
 
+-- The protected executor has already checked the original paired actor and
+-- each exact Kaname grant. The write rechecks the live published resource in
+-- the scoped transaction and stores only the same six columns as reservation.
+-- +goose StatementBegin
+CREATE FUNCTION iori.record_vault_human_projection_read(
+    primary_client text, human_subject text, target_kind text, target_item text,
+    target_version bigint, registration_source timestamptz, require_head boolean
+) RETURNS boolean
+LANGUAGE sql VOLATILE STRICT SECURITY DEFINER SET search_path = pg_catalog
+AS $function$
+    WITH target AS MATERIALIZED (
+        SELECT i.account_id, i.project_id, i.application_id, i.environment_id
+        FROM iori.vault_items AS i
+        JOIN iori.vault_versions AS v USING (account_id, project_id, application_id, environment_id, kind, item_id)
+        JOIN iori.vault_intents AS w USING (account_id, project_id, application_id, environment_id, kind, item_id, operation_id)
+        JOIN iori.applications AS a USING (account_id, project_id, application_id)
+        JOIN iori.environments AS e USING (account_id, project_id, application_id, environment_id)
+        LEFT JOIN iori.vault_registration_receipts AS r USING (account_id, project_id, application_id, environment_id, kind, item_id)
+        WHERE (i.account_id, i.project_id, i.application_id, i.environment_id) =
+              (pg_catalog.current_setting('iori.account_id', true), pg_catalog.current_setting('iori.project_id', true),
+               pg_catalog.current_setting('iori.application_id', true), pg_catalog.current_setting('iori.environment_id', true))
+          AND primary_client COLLATE pg_catalog."C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+          AND human_subject COLLATE pg_catalog."C" ~ '^user:[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+          AND (i.kind, i.item_id, v.version) = (target_kind, target_item, target_version)
+          AND COALESCE(r.native_source_version, i.source_at) = registration_source
+          AND a.confirmed AND e.confirmed AND w.state = 'COMMITTED'
+          AND i.current_version IS NOT NULL AND i.deleted_at IS NULL AND NOT i.abandoned
+          AND (NOT require_head OR i.current_version = target_version)
+    ), retained AS (
+        INSERT INTO iori.vault_human_projection_scopes
+            (client_id, account_id, project_id, application_id, environment_id, subject_id)
+        SELECT primary_client, account_id, project_id, application_id, environment_id, human_subject FROM target
+        ON CONFLICT DO NOTHING
+    )
+    SELECT EXISTS (SELECT FROM target);
+$function$;
+-- +goose StatementEnd
+
 REVOKE ALL ON FUNCTION iori.vault_human_projection_page(text, text, text, text, text, text, integer),
-    iori.vault_human_projection_scope(text, text) FROM PUBLIC;
+    iori.vault_human_projection_scope(text, text),
+    iori.record_vault_human_projection_read(text, text, text, text, bigint, timestamptz, boolean) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION iori.vault_human_projection_page(text, text, text, text, text, text, integer),
-    iori.vault_human_projection_scope(text, text) TO iori_runtime;
+    iori.vault_human_projection_scope(text, text),
+    iori.record_vault_human_projection_read(text, text, text, text, bigint, timestamptz, boolean) TO iori_runtime;
 
 -- +goose Down
 SET LOCAL ROLE iori_owner;
@@ -102,4 +142,5 @@ DROP TRIGGER record_vault_human_projection_scope ON iori.vault_intents;
 DROP FUNCTION iori.record_vault_human_projection_scope();
 DROP FUNCTION iori.vault_human_projection_page(text, text, text, text, text, text, integer);
 DROP FUNCTION iori.vault_human_projection_scope(text, text);
+DROP FUNCTION iori.record_vault_human_projection_read(text, text, text, text, bigint, timestamptz, boolean);
 DROP TABLE iori.vault_human_projection_scopes;

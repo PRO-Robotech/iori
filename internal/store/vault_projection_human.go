@@ -6,6 +6,7 @@ package store
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -13,7 +14,7 @@ import (
 // MaxVaultHumanProjectionPage bounds one read of the durable human roster.
 const MaxVaultHumanProjectionPage = 32
 
-// VaultHumanProjectionScope is retained from an authenticated Vault intent.
+// VaultHumanProjectionScope is retained from a human Vault operation.
 // It carries neither a grant nor any reference to the item that enrolled it.
 type VaultHumanProjectionScope struct {
 	Address   Address
@@ -80,4 +81,32 @@ func (s *Store) ReadVaultHumanProjectionScope(ctx context.Context, primaryClient
 		return true, nil
 	})
 	return exists && err == nil, err
+}
+
+// VaultHumanProjectionRead identifies an already authorized current resource.
+// The resource coordinate is used for validation and is not retained.
+type VaultHumanProjectionRead struct {
+	Scope              VaultHumanProjectionScope
+	PrimaryClientID    string
+	Kind, ItemID       string
+	Version            int64
+	RegistrationSource time.Time
+	RequireHead        bool
+}
+
+// RecordVaultHumanProjectionRead confirms that a scope for an authorized
+// value read or reference has been retained, including on exact retry.
+func (s *Store) RecordVaultHumanProjectionRead(ctx context.Context, read VaultHumanProjectionRead) error {
+	return s.protected(ctx, read.Scope.Address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
+		var retained bool
+		err := tx.QueryRow(ctx, `SELECT iori.record_vault_human_projection_read($1, $2, $3, $4, $5, $6, $7)`,
+			read.PrimaryClientID, read.Scope.SubjectID, read.Kind, read.ItemID, read.Version, read.RegistrationSource, read.RequireHead).Scan(&retained)
+		if err != nil {
+			return false, fmt.Errorf("retain Vault human read projection scope: %w", err)
+		}
+		if !retained {
+			return false, ErrNotFound
+		}
+		return true, nil
+	})
 }

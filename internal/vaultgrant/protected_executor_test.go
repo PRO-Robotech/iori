@@ -214,21 +214,23 @@ func executorTestFingerprint(digest vaultinput.Digest) store.VaultFingerprint {
 }
 
 type protectedExecutorFixture struct {
-	t             *testing.T
-	executor      *ProtectedExecutor
-	proof         protectedProofFixture
-	operation     vaultkv.ProtectedOperation
-	pending       store.VaultGrantIntent
-	item          store.VaultItem
-	calls         []string
-	original      string
-	registered    bool
-	primaryErr    error
-	vaultErr      error
-	snapshotErr   error
-	projectionErr error
-	onProjection  func()
-	onDispatch    func()
+	t                   *testing.T
+	executor            *ProtectedExecutor
+	proof               protectedProofFixture
+	operation           vaultkv.ProtectedOperation
+	pending             store.VaultGrantIntent
+	item                store.VaultItem
+	calls               []string
+	original            string
+	registered          bool
+	primaryErr          error
+	vaultErr            error
+	snapshotErr         error
+	deniedHumanRelation string
+	humanReadDecisions  []Authorization
+	projectionErr       error
+	onProjection        func()
+	onDispatch          func()
 }
 
 func newProtectedExecutorFixture(t *testing.T, purpose vaultkv.Purpose) *protectedExecutorFixture {
@@ -316,6 +318,16 @@ func (a executorTestAuthority) Revalidate(_ context.Context, actor access.Actor)
 		f.t.Fatal("wrong original Iori actor at revalidation")
 	}
 	return f.primaryErr
+}
+
+func (a executorTestAuthority) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
+	f := a.f
+	if actor != f.operation.Request.Access.Actor || a.audience != "iori-api" {
+		f.t.Fatal("wrong actor for the exact human read grant")
+	}
+	f.calls = append(f.calls, "human-grant")
+	f.humanReadDecisions = append(f.humanReadDecisions, Authorization{Object: object, Relation: relation})
+	return f.deniedHumanRelation != relation, nil
 }
 
 func (a executorTestAuthority) Authenticate(_ context.Context, bearer string) (access.Actor, error) {

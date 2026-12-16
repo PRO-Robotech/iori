@@ -30,12 +30,16 @@ type ProtectedExecutorConfig struct {
 	ModelRevision string
 	ModelDigest   string
 	Keys          *vaultinput.KeyRing
+
+	HumanProjectionPrimaryClientID string
+	HumanProjectionReads           HumanProjectionReadStore
 }
 
 type primaryCredentialAuthority interface {
 	Audience() string
 	Issuer() string
 	Revalidate(context.Context, access.Actor) error
+	Check(context.Context, access.Actor, string, string) (bool, error)
 }
 
 type vaultCredentialAuthority interface {
@@ -44,6 +48,13 @@ type vaultCredentialAuthority interface {
 	Authenticate(context.Context, string) (access.Actor, error)
 	WithOriginalCredential(context.Context, access.Actor, [sha256.Size]byte,
 		func(context.Context) error, func(context.Context, []byte) error) error
+}
+
+// HumanProjectionReadStore retains discovery scopes for already authorized
+// human readers. It receives neither their credentials nor resource values.
+type HumanProjectionReadStore interface {
+	ReadVaultHumanProjectionScope(context.Context, string, store.VaultHumanProjectionScope) (bool, error)
+	RecordVaultHumanProjectionRead(context.Context, store.VaultHumanProjectionRead) error
 }
 
 // ProtectedProjectionReader fetches the latest applied ACL for the exact scope.
@@ -66,6 +77,9 @@ type ProtectedExecutor struct {
 	signer     *ProtectedProofSigner
 	dispatcher ProtectedDispatcher
 	keys       *vaultinput.KeyRing
+
+	humanProjectionPrimaryClientID string
+	humanProjectionReads           HumanProjectionReadStore
 }
 
 var _ vaultkv.ProtectedExecutor = (*ProtectedExecutor)(nil)
@@ -78,12 +92,16 @@ func NewProtectedExecutor(cfg ProtectedExecutorConfig, primary primaryCredential
 		signer.profile.profile.AuthMode != vaultkv.AuthProtectedOAuth ||
 		vault.Audience() != signer.profile.profile.VaultAudience || vault.Issuer() != signer.profile.oauthIssuer ||
 		primary.Issuer() != vault.Issuer() || primary.Audience() == "" || primary.Audience() == vault.Audience() ||
-		!validModelRevision(cfg.ModelRevision) || !sha256Tag.MatchString(cfg.ModelDigest) {
+		!validModelRevision(cfg.ModelRevision) || !sha256Tag.MatchString(cfg.ModelDigest) ||
+		(cfg.HumanProjectionPrimaryClientID == "") != (cfg.HumanProjectionReads == nil) ||
+		(cfg.HumanProjectionPrimaryClientID != "" && (!protectedDependencies(cfg.HumanProjectionReads) ||
+			signer.profile.clientBindings[cfg.HumanProjectionPrimaryClientID] == "")) {
 		return nil, errProtectedExecutorConfig
 	}
 	return &ProtectedExecutor{
 		resourceVerification: resourceVerification{store: snapshot, model: model, modelRevision: cfg.ModelRevision, modelDigest: cfg.ModelDigest},
 		primary:              primary, vault: vault, projection: projection, signer: signer, dispatcher: dispatcher, keys: cfg.Keys,
+		humanProjectionPrimaryClientID: cfg.HumanProjectionPrimaryClientID, humanProjectionReads: cfg.HumanProjectionReads,
 	}, nil
 }
 
@@ -194,6 +212,9 @@ func (e *ProtectedExecutor) Execute(ctx context.Context, operation vaultkv.Prote
 	}
 	if err := e.checkSnapshot(ctx, request, scope); err != nil {
 		return vaultkv.ProtectedResponse{}, err
+	}
+	if err := e.retainHumanReadProjection(ctx, bound.primary, scope, request); err != nil {
+		return vaultkv.ProtectedResponse{}, protectedExecutionError(ctx, err)
 	}
 	projection, err := e.readProjection(ctx, projectionScope, bound.token)
 	if err != nil {

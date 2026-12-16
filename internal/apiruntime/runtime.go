@@ -296,8 +296,13 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 				_ = vaultAuthority.Close()
 			}
 		}()
+		var humanProjectionPrimaryClientID string
+		if cfg.VaultProjectionAuthority != nil && cfg.VaultProjectionAuthority.Handler.HumanProjection != nil {
+			humanProjectionPrimaryClientID = cfg.VaultProjectionAuthority.Handler.HumanProjection.PrimaryClientID
+		}
 		var executor *vaultgrant.ProtectedExecutor
-		vault, executor, err = cfg.Vault.openProtected(cfg.Registration, authorities.Vault, public, vaultAuthority, repository, cfg.VaultKeys)
+		vault, executor, err = cfg.Vault.openProtected(cfg.Registration, authorities.Vault, public, vaultAuthority, repository, cfg.VaultKeys,
+			humanProjectionPrimaryClientID)
 		if err == nil {
 			vaultCredentials = executor
 		}

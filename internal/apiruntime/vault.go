@@ -123,6 +123,7 @@ func checkVaultConfig(cfg Config, owners VaultAuthorities, hasNativeRegistration
 
 func (c VaultConfig) openProtected(registration RegistrationPolicy, owners VaultAuthorities,
 	public *access.Kaname, vaultAuthority *access.DirectKaname, repository *store.Store, keys *vaultinput.KeyRing,
+	humanProjectionPrimaryClientID string,
 ) (*vaultkv.Client, *vaultgrant.ProtectedExecutor, error) {
 	signer, err := vaultgrant.NewProtectedProofSigner(vaultgrant.ProtectedProofConfig{
 		Profile: vaultgrant.Profile{AuthMode: vaultkv.AuthProtectedOAuth, InstallationID: c.InstallationID,
@@ -133,9 +134,14 @@ func (c VaultConfig) openProtected(registration RegistrationPolicy, owners Vault
 	if err != nil {
 		return nil, nil, err
 	}
-	executor, err := vaultgrant.NewProtectedExecutor(vaultgrant.ProtectedExecutorConfig{
+	executorConfig := vaultgrant.ProtectedExecutorConfig{
 		ModelRevision: registration.ModelRevision, ModelDigest: registration.ModelDigest, Keys: keys,
-	}, public, vaultAuthority, repository, owners.Model, owners.Projection, signer, owners.Route)
+	}
+	if humanProjectionPrimaryClientID != "" {
+		executorConfig.HumanProjectionPrimaryClientID = humanProjectionPrimaryClientID
+		executorConfig.HumanProjectionReads = repository
+	}
+	executor, err := vaultgrant.NewProtectedExecutor(executorConfig, public, vaultAuthority, repository, owners.Model, owners.Projection, signer, owners.Route)
 	if err != nil {
 		return nil, nil, err
 	}

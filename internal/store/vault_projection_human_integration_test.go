@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 func TestVaultHumanProjectionRoster(t *testing.T) {
@@ -66,7 +67,8 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	if page := read(primary, nil); len(page.Scopes) != 1 || page.Scopes[0] != firstScope {
 		t.Fatalf("first confirmed reservation omitted: %+v", page)
 	}
-	if _, err := repo.CommitVaultIntent(ctx, *intent); err != nil {
+	committed, err := repo.CommitVaultIntent(ctx, *intent)
+	if err != nil {
 		t.Fatal(err)
 	}
 	closer := Creator{SubjectID: "user:operator", SubjectKind: "user", ClientID: primary}
@@ -121,6 +123,44 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	tail := read(primary, page.Next)
 	if len(tail.Scopes) != 1 || tail.Next != nil || tail.Scopes[0].SubjectID != "user:person-031" {
 		t.Fatalf("invalid continuation: %+v", tail)
+	}
+
+	source, err := time.Parse(time.RFC3339Nano, committed.Item.SourceVersion)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstRead := VaultHumanProjectionRead{
+		Scope: VaultHumanProjectionScope{Address: target, SubjectID: "user:invited-reader"}, PrimaryClientID: primary,
+		Kind: committed.Kind, ItemID: committed.ItemID, Version: committed.Version, RegistrationSource: source, RequireHead: true,
+	}
+	for _, change := range []func(*VaultHumanProjectionRead){
+		func(read *VaultHumanProjectionRead) { read.Version++ },
+		func(read *VaultHumanProjectionRead) { read.RegistrationSource = source.Add(time.Second) },
+		func(read *VaultHumanProjectionRead) { read.Scope.Address.ProjectID = "foreign-project" },
+		func(read *VaultHumanProjectionRead) { read.Scope.SubjectID = "service_account:probe" },
+	} {
+		bad := firstRead
+		change(&bad)
+		if err := repo.RecordVaultHumanProjectionRead(ctx, bad); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unavailable read target enrolled: %v", err)
+		}
+	}
+	if found, err := repo.ReadVaultHumanProjectionScope(ctx, primary, firstRead.Scope); found || err != nil {
+		t.Fatalf("unsuccessful read enrolled the invited human: %t, %v", found, err)
+	}
+	wal.reject.Store(true)
+	if err := repo.RecordVaultHumanProjectionRead(ctx, firstRead); !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed enrollment returned success: %v", err)
+	}
+	if found, err := repo.ReadVaultHumanProjectionScope(ctx, primary, firstRead.Scope); found || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed read enrollment became usable: %t, %v", found, err)
+	}
+	wal.reject.Store(false)
+	if err := repo.RecordVaultHumanProjectionRead(ctx, firstRead); err != nil {
+		t.Fatalf("retry retain read-only participant: %v", err)
+	}
+	if found, err := repo.ReadVaultHumanProjectionScope(ctx, primary, firstRead.Scope); !found || err != nil {
+		t.Fatalf("ready-to-reconcile read scope was lost: %t, %v", found, err)
 	}
 
 	tx, err := admin.Begin(ctx)
