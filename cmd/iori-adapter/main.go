@@ -15,11 +15,13 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/adapterstage"
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll> --config PATH"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start>"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -40,12 +42,31 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	mode := args[0]
+	if mode == "install-openbao-hook" || mode == "openbao-post-start" {
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		var err error
+		if mode == "install-openbao-hook" {
+			err = adapterstage.Install("/var/run/iori/hook")
+		} else {
+			attempt, cancel := context.WithTimeout(ctx, 4*time.Minute)
+			defer cancel()
+			err = kindidentity.OpenBaoPostStart(attempt)
+		}
+		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
 	open := proxyMode(mode)
 	if open == nil {
 		switch mode {
 		case "openbao-binding-lease":
 			open = proxyOpener(apiconfig.OpenOpenBaoBindingLeaseOwner)
-		case "proxy", "portal-enroll", "controller-enroll", "openbao-binding-enrollment":
+		case "proxy", "portal-enroll", "controller-enroll", "openbao-binding-enrollment", "kind-identity", "kind-key-projection", "kind-publisher":
 		default:
 			fmt.Fprintln(stderr, usage)
 			return 2
@@ -74,6 +95,28 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
+		return 0
+	}
+	if mode == "kind-publisher" {
+		if err := runKindPublisher(ctx, *path); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if mode == "kind-key-projection" {
+		if err := projectKindKeys(ctx, *path); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if mode == "kind-identity" {
+		if err := publishKindIdentity(ctx, *path); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		fmt.Fprintln(stdout, "Kind federation intent sealed")
 		return 0
 	}
 	if mode == "portal-enroll" {

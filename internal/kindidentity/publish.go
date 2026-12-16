@@ -1,0 +1,215 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"time"
+)
+
+const (
+	tokenPath        = "/var/run/iori/kind-identity/kubernetes/token"
+	caPath           = "/var/run/iori/kind-identity/kubernetes/ca.crt"
+	kubernetesServer = "kubernetes.default.svc"
+	maxJSON          = 64 << 10
+	apiTimeout       = 5 * time.Second
+)
+
+type kubernetesAPI struct {
+	client *http.Client
+	origin url.URL
+	token  string
+}
+
+// Publish reads the projected Pod credential and public issuer documents,
+// then seals the chart's single precreated ConfigMap.
+func Publish(ctx context.Context, cfg Config) error {
+	if err := cfg.validate(); err != nil {
+		return err
+	}
+	api, err := openAPI(cfg.APIServiceIP)
+	if err != nil {
+		return err
+	}
+	defer api.client.CloseIdleConnections()
+	return api.publish(ctx, cfg)
+}
+
+// The two one-shot releases mount different short-lived ServiceAccount tokens
+// at the same paths. Each role is scoped to exactly one existing object.
+func openAPI(serviceIP string) (*kubernetesAPI, error) {
+	bearer, err := readProjected(tokenPath)
+	if err != nil {
+		return nil, errors.New("could not read the Kind identity ServiceAccount token")
+	}
+	defer clear(bearer)
+	token := strings.TrimSpace(string(bearer))
+	if token == "" || strings.ContainsFunc(token, func(r rune) bool { return r < '!' || r > '~' }) {
+		return nil, errors.New("invalid projected Kind identity ServiceAccount token")
+	}
+	ca, err := readProjected(caPath)
+	if err != nil {
+		return nil, errors.New("could not read the Kind identity Kubernetes CA")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ca) {
+		return nil, errors.New("invalid Kind identity Kubernetes CA")
+	}
+	origin := url.URL{Scheme: "https", Host: net.JoinHostPort(serviceIP, "443")}
+	client := newAPIClient(roots, kubernetesServer)
+	return &kubernetesAPI{client: client, origin: origin, token: token}, nil
+}
+
+func readProjected(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	body, err := io.ReadAll(io.LimitReader(file, maxJSON+1))
+	if err != nil || len(body) > maxJSON || len(body) == 0 {
+		return nil, errors.New("invalid projected file")
+	}
+	return body, nil
+}
+
+func newAPIClient(roots *x509.CertPool, serverName string) *http.Client {
+	return &http.Client{
+		Timeout: apiTimeout,
+		Transport: &http.Transport{
+			DialContext:         (&net.Dialer{Timeout: apiTimeout}).DialContext,
+			TLSClientConfig:     &tls.Config{RootCAs: roots, ServerName: serverName, MinVersion: tls.VersionTLS12},
+			TLSHandshakeTimeout: apiTimeout, DisableCompression: true, MaxResponseHeaderBytes: 16 << 10,
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+}
+
+type publishedConfigMap struct {
+	APIVersion string            `json:"apiVersion"`
+	Kind       string            `json:"kind"`
+	Metadata   configMetadata    `json:"metadata"`
+	Immutable  bool              `json:"immutable,omitempty"`
+	Data       map[string]string `json:"data,omitempty"`
+	BinaryData map[string]string `json:"binaryData,omitempty"`
+}
+
+type configMetadata struct {
+	Name              string            `json:"name"`
+	Namespace         string            `json:"namespace"`
+	UID               string            `json:"uid"`
+	ResourceVersion   string            `json:"resourceVersion"`
+	DeletionTimestamp *time.Time        `json:"deletionTimestamp,omitempty"`
+	Annotations       map[string]string `json:"annotations,omitempty"`
+	Labels            map[string]string `json:"labels,omitempty"`
+}
+
+func (api *kubernetesAPI) readDestination(ctx context.Context) (publishedConfigMap, error) {
+	var result publishedConfigMap
+	if err := api.get(ctx, ConfigMapPath, &result); err != nil {
+		return result, err
+	}
+	meta := result.Metadata
+	if result.APIVersion != "v1" || result.Kind != "ConfigMap" || meta.Namespace != Namespace || meta.Name != ConfigMapName ||
+		meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil || len(result.BinaryData) != 0 ||
+		meta.Annotations["meta.helm.sh/release-name"] != ConfigMapName || meta.Annotations["meta.helm.sh/release-namespace"] != Namespace ||
+		meta.Labels["app.kubernetes.io/managed-by"] != "Helm" {
+		return publishedConfigMap{}, errors.New("invalid Kind identity publication ConfigMap")
+	}
+	return result, nil
+}
+
+func (api *kubernetesAPI) publish(ctx context.Context, cfg Config) error {
+	identity, err := api.observeIdentity(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	current, err := api.readDestination(ctx)
+	if err != nil {
+		return err
+	}
+	if current.Immutable {
+		if identity.matches(current.Data, cfg.Federation, time.Now()) {
+			return nil
+		}
+		return errors.New("the sealed Kind federation intent differs from the live issuer or installation selection")
+	}
+	if len(current.Data) != 0 {
+		return errors.New("the mutable Kind identity ConfigMap must have no data before publication")
+	}
+	data, err := identity.initialData(cfg.Federation, time.Now())
+	if err != nil {
+		return err
+	}
+
+	payload, err := json.Marshal(struct {
+		Metadata  map[string]string `json:"metadata"`
+		Immutable bool              `json:"immutable"`
+		Data      map[string]string `json:"data"`
+	}{Metadata: map[string]string{"uid": current.Metadata.UID, "resourceVersion": current.Metadata.ResourceVersion}, Immutable: true, Data: data})
+	if err != nil {
+		return errors.New("could not prepare the Kind identity ConfigMap update")
+	}
+	// Confirm through a fresh read even if the update response was lost, or a
+	// concurrent attempt won the same compare-and-swap.
+	writeErr := api.request(ctx, http.MethodPatch, ConfigMapPath, payload, nil)
+	saved, err := api.readDestination(ctx)
+	if err != nil || saved.Metadata.UID != current.Metadata.UID || !saved.Immutable ||
+		!identity.matches(saved.Data, cfg.Federation, time.Now()) {
+		return errors.Join(errors.New("could not confirm the sealed Kind identity ConfigMap"), writeErr, err)
+	}
+	return nil
+}
+
+func (api *kubernetesAPI) get(ctx context.Context, path string, output any) error {
+	return api.request(ctx, http.MethodGet, path, nil, output)
+}
+
+func (api *kubernetesAPI) request(ctx context.Context, method, path string, payload []byte, output any) error {
+	endpoint := api.origin
+	endpoint.Path = path
+	request, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(payload))
+	if err != nil {
+		return errors.New("could not build the pinned Kubernetes API request")
+	}
+	request.Header.Set("Authorization", "Bearer "+api.token)
+	request.Header.Set("Accept", "application/json")
+	if method == http.MethodPatch {
+		request.Header.Set("Content-Type", "application/merge-patch+json")
+	}
+	response, err := api.client.Do(request)
+	if err != nil {
+		return errors.New("the pinned Kubernetes API is unavailable")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK || response.Request.URL.String() != endpoint.String() {
+		return errors.New("the pinned Kubernetes API rejected the Kind identity request")
+	}
+	if output == nil {
+		return nil
+	}
+	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
+	if err != nil || (media != "application/json" && (path != jwksPath || media != "application/jwk-set+json")) {
+		return errors.New("invalid Kubernetes API response content type")
+	}
+	limit := maxJSON
+	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(limit+1)))
+	defer clear(raw)
+	if err != nil || len(raw) > limit || json.Unmarshal(raw, output) != nil {
+		return errors.New("invalid bounded Kubernetes API JSON")
+	}
+	return ctx.Err()
+}
