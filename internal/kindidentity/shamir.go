@@ -71,9 +71,14 @@ func OpenBaoPostStart(ctx context.Context) error {
 		return err
 	}
 	bao := baoClient{"https://127.0.0.1:8200", newAPIClient(roots, "openbao.prt-openbao.svc.cluster.local")}
+	bao.http.Timeout = 20 * time.Second
 	defer bao.http.CloseIdleConnections()
 	if err := bao.start(ctx, api, func() (initialSetup, error) {
-		plan, err := foundationPlan()
+		kubernetesCA, err := readProjected(caPath)
+		if err != nil {
+			return nil, errors.New("missing Kubernetes trust for OpenBao")
+		}
+		plan, err := foundationPlan(string(kubernetesCA))
 		if err != nil {
 			return nil, err
 		}
@@ -106,7 +111,7 @@ func (b baoClient) call(ctx context.Context, method, path, token string, body []
 	request.Header.Set("Content-Type", "application/json")
 	res, err := b.http.Do(request)
 	if err != nil {
-		return errors.New("local OpenBao listener unavailable")
+		return fmt.Errorf("local OpenBao listener unavailable for %s", path)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK && res.StatusCode != http.StatusNoContent {

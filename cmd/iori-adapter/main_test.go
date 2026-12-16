@@ -33,6 +33,10 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 	}{
 		{"choose a mode", nil, 2, usage},
 		{"help", []string{"--help"}, 0, usage},
+		{"controller flags", []string{"openbao-platform-controller", "--config", cfg}, 2, "usage: iori-adapter openbao-platform-controller"},
+		{"certificate namespace", []string{"verify-bao-certificates", "other"}, 1, "unsupported OpenBao certificate namespace"},
+		{"key namespace", []string{"initialize-platform-keys", "other"}, 1, "invalid namespace for platform key initialization"},
+		{"key flags", []string{"initialize-platform-keys", "prt-iori", "--config", cfg}, 2, "usage: iori-adapter initialize-platform-keys NAMESPACE"},
 		{"proxy", []string{"proxy", "--config", cfg}, 1, "proxy configuration has an unknown JSON property"},
 		{"registry", []string{"registry", "--config", cfg}, 1, "registry owner configuration has an unknown JSON property"},
 		{"kubernetes", []string{"kubernetes", "--config", cfg}, 1, "Kubernetes readback configuration has an unknown JSON property"},

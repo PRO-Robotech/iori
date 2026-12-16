@@ -1,5 +1,8 @@
 # Apply after openbao.yaml for the isolated Kind installation.
 server:
+  # Helm considers an OnDelete StatefulSet ready as soon as it is observed.
+  # Wait for this Pod's postStart and health probe before issuing certificates.
+  updateStrategyType: RollingUpdate
   ha:
     apiAddr: https://openbao.prt-openbao.svc.cluster.local:8200
   # The stock chart evaluates extraInitContainers as a Helm template.

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: bao-platform-controller
+description: Read-only reconciliation of the OpenBao platform foundation for the Iori Kind installation
+type: application
+version: 0.1.0
+kubeVersion: ">=1.29.0-0"

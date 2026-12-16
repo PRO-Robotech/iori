@@ -226,7 +226,9 @@ class ChartTest(unittest.TestCase):
         image = "registry.example.test/iori-adapter@sha256:" + "a" * 64
         result = subprocess.run([*args, f"ioriAdapterImage={image}"], text=True, capture_output=True, timeout=15)
         resources = self.objects(result)
-        pod = resources["StatefulSet", "openbao"]["spec"]["template"]["spec"]
+        statefulset = resources["StatefulSet", "openbao"]["spec"]
+        self.assertEqual(statefulset["updateStrategy"]["type"], "RollingUpdate")
+        pod = statefulset["template"]["spec"]
         install, = [container for container in pod["initContainers"] if container["name"] == "install-openbao-hook"]
         self.assertEqual(install["image"], image)
         self.assertEqual(install["args"], ["install-openbao-hook"])

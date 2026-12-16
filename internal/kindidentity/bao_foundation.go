@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
@@ -102,12 +103,17 @@ type foundationACLRule struct {
 	allowCreate bool
 }
 
-func foundationPlan() ([]baoRequest, error) {
+func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
+	if _, err := openBaoCARoots([]byte(kubernetesCA), time.Now()); err != nil {
+		return nil, fmt.Errorf("invalid Kubernetes trust for OpenBao: %w", err)
+	}
 	writes := []foundationWrite{
 		{"sys/auth/" + FoundationAuthMount, map[string]string{"type": "kubernetes"}},
-		// OpenBao reads the projected reviewer token and CA from its own Pod.
+		// Use the same public trust as the hook. OpenBao rereads its own
+		// rotating reviewer token instead of persisting a JWT in the config.
 		{FoundationKubernetesConfigPath, map[string]any{
 			"kubernetes_host":      FoundationKubernetesHost,
+			"kubernetes_ca_cert":   kubernetesCA,
 			"disable_local_ca_jwt": false,
 		}},
 		{"sys/mounts/" + platformsecrets.Mount, map[string]any{

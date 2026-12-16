@@ -16,7 +16,11 @@ import (
 )
 
 func TestOpenBaoFoundationPlan(t *testing.T) {
-	plan, err := foundationPlan()
+	if _, err := foundationPlan(""); err == nil {
+		t.Fatal("missing Kubernetes CA accepted")
+	}
+	_, anchors := kindPKIFixture(t)
+	plan, err := foundationPlan(anchors["root.crt"])
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -26,7 +30,7 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 
 	checkFoundationRequest(t, plan[0], "sys/auth/k8s-kind", `{"type":"kubernetes"}`)
 	checkFoundationRequest(t, plan[1], "auth/k8s-kind/config",
-		`{"kubernetes_host":"https://kubernetes.default.svc:443","disable_local_ca_jwt":false}`)
+		fmt.Sprintf(`{"kubernetes_host":"https://kubernetes.default.svc:443","kubernetes_ca_cert":%q,"disable_local_ca_jwt":false}`, anchors["root.crt"]))
 	checkFoundationRequest(t, plan[2], "sys/mounts/platform-secrets", `{"type":"kv","options":{"version":"2"}}`)
 	checkFoundationRequest(t, plan[3], "platform-secrets/config", `{"cas_required":true}`)
 
