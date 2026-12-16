@@ -60,6 +60,7 @@ const usage = `Usage:
   iori secret delete --secret ID --expected-version N [--intent-file PATH]
   iori config delete --config ID --expected-version N [--intent-file PATH]
   iori admin --help
+  iori kubelet-credential-provider --registry HOST[:PORT] [--carrier-image IMAGE@sha256:DIGEST]
 
 Standard commands accept --profile NAME and --output json.
 For Kaname-backed registration, sign in with iori auth login and iori auth login --registration.
@@ -95,8 +96,13 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
-	if len(args) > 0 && args[0] == "admin" {
-		return runAdmin(ctx, args[1:], os.Stdin, stdout, stderr)
+	if len(args) > 0 {
+		switch args[0] {
+		case "admin":
+			return runAdmin(ctx, args[1:], os.Stdin, stdout, stderr)
+		case "kubelet-credential-provider":
+			return runKubeletCredentialProvider(args[1:], os.Stdin, stdout, stderr)
+		}
 	}
 	cmd, err := parseCommand(args)
 	if errors.Is(err, flag.ErrHelp) {

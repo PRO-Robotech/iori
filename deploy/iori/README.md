@@ -158,6 +158,16 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 укажите `registryOwner.emptyScopes: true` с пустыми списками и без
 `applicationProfileId`.
 
+Для загрузки образов через Kubernetes exec credential provider укажите
+исполняемый файл `iori` и аргументы `kubelet-credential-provider --registry HOST[:PORT]`.
+Для служебного carrier в том же реестре добавьте `--carrier-image REPOSITORY@sha256:DIGEST`
+с полным именем реестра, путём репозитория и digest. Настройте выделенную audience
+токена ServiceAccount в kubelet и Zot. Процесс передаёт kubelet токен только для
+канонического репозитория приложения или указанного репозитория carrier, без
+кеширования. Zot проверяет подлинность токена и право чтения репозитория. Kubelet
+передаёт имя репозитория без тега и digest, поэтому точный digest образа
+проверяется при допуске Pod. [Протокол Kubernetes v1.36](https://v1-36.docs.kubernetes.io/docs/reference/config-api/kubelet-credentialprovider.v1/)
+
 Для `platform.references.routes.owner` укажите `https://iori-route-reference.prt-iori.svc.cluster.local:443` с отдельным mTLS-профилем. Включите `routeReference.enabled` и задайте `image`, `sourceRevision`, `accountId`, `caller.{uri,spkiSha256}`, параметры Kubernetes API по образцу WAL и `kaname.{address,peerUri}`. `materialFiles` содержит `tls.crt`, `tls.key`, `client-ca.crt`, `kaname.crt`, `kaname.key` и `kaname-ca.crt`. Входящий сертификат API, сервер адаптера и исходящий клиент Kaname используют разные URI и ключи. Клиенту Kaname требуется право проверки исходного субъекта на `v_writespec` в указанных Environment.
 
 Передайте `routeReference.bindings` из разрешённых оператором маршрутов. Каждый элемент содержит `address.{accountId,projectId,applicationId,environmentId}`, `componentId`, `routeId`, `routeVersion`, `httpRoute`, `gateway`, `gatewayClass`, `service`, `controllerName`, `listenerName`, `hostname`, `tlsSecretName`, `backendProtocol` и `servicePort`. Ссылки на объекты содержат `name`, `namespace` и `uid`. У GatewayClass namespace пуст. Если UID опущен, Helm считывает точный объект во время установки и закрепляет UID в неизменяемой конфигурации. Профиль проверяет HTTPS listener и локальный HTTP Service. Он разрешает только именованные чтения и проверяет текущие статусы, UID и неизменившуюся версию Kubernetes до положительного ответа. Логическая `routeVersion` задаётся оператором. Мутации маршрутов и проверка реального трафика принадлежат отдельным этапам.

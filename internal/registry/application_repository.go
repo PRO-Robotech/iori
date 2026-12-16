@@ -17,11 +17,19 @@ const applicationRepositoryPrefix = "iori/apps/"
 // ApplicationRepository identifies the one repository shared by all
 // environments of the application at a canonical native address.
 func ApplicationRepository(address store.Address) (string, bool) {
-	if !ids.IsValid(address.AccountID, "acc") || !ids.IsValid(address.ProjectID, "prj") ||
-		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+	if !ids.IsValid(address.ProjectID, "prj") || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
 		return "", false
 	}
-	return applicationRepositoryPrefix + address.AccountID + "--" + address.ApplicationID, true
+	return WorkloadApplicationRepository(address.AccountID, address.ApplicationID)
+}
+
+// WorkloadApplicationRepository derives the repository from the account
+// namespace and application ServiceAccount of a Kubernetes workload.
+func WorkloadApplicationRepository(accountID, applicationID string) (string, bool) {
+	if !ids.IsValid(accountID, "acc") || !jwsv1.ValidApplicationID(applicationID) {
+		return "", false
+	}
+	return applicationRepositoryPrefix + accountID + "--" + applicationID, true
 }
 
 // IsApplicationRepository reports whether a path is in the reserved native
