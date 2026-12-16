@@ -1,0 +1,4 @@
+# Private Docker address of the isolated release node.
+registryAddress: ""
+# bcrypt htpasswd record for the OCI build publisher. No password is stored here.
+publisherHTPasswd: ""

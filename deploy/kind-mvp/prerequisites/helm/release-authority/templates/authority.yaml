@@ -1,0 +1,78 @@
+{{- if not (and .Release.IsInstall (eq .Release.Name "iori-release-authority") (eq .Release.Namespace "prt-iori-release")) -}}
+  {{- fail "install iori-release-authority in the separate prt-iori-release namespace" -}}
+{{- end -}}
+{{- if not (regexMatch `^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$` .Values.registryAddress) -}}
+  {{- fail "the staging registry requires a private IPv4 address" -}}
+{{- end -}}
+{{- $auth := trim .Values.publisherHTPasswd -}}
+{{- if not (regexMatch `^iori-build:\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$` $auth) -}}
+  {{- fail "supply a bcrypt htpasswd record for iori-build" -}}
+{{- end -}}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: zot-htpasswd
+  namespace: prt-iori-release
+type: Opaque
+immutable: true
+data:
+  htpasswd: {{ printf "%s\n" $auth | b64enc | quote }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: iori-release-selfsigned
+  namespace: prt-iori-release
+spec:
+  selfSigned: {}
+{{- range $name, $usage := dict "staging" "server auth" "admission" "client auth" "artifacts" "code signing" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: iori-{{ $name }}-ca
+  namespace: prt-iori-release
+spec:
+  secretName: iori-{{ $name }}-ca
+  commonName: Iori {{ $name }} CA
+  isCA: true
+  duration: 8760h
+  renewBefore: 720h
+  privateKey: {algorithm: ECDSA, size: 256, encoding: PKCS8, rotationPolicy: Never}
+  usages: [cert sign, crl sign, {{ $usage | quote }}]
+  issuerRef: {kind: Issuer, name: iori-release-selfsigned}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: iori-{{ $name }}-ca
+  namespace: prt-iori-release
+spec:
+  ca:
+    secretName: iori-{{ $name }}-ca
+{{- end }}
+{{- range $name, $kind := dict "zot-tls" "staging" "iori-apiserver-client" "admission" "iori-build-signing" "artifacts" "iori-release-signing" "artifacts" }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $name }}
+  namespace: prt-iori-release
+spec:
+  secretName: {{ $name }}
+  commonName: {{ $name }}
+  duration: 2160h
+  renewBefore: 360h
+  privateKey: {algorithm: ECDSA, size: 256, encoding: PKCS8, rotationPolicy: Never}
+  issuerRef: {kind: Issuer, name: iori-{{ $kind }}-ca}
+  {{- if eq $kind "staging" }}
+  usages: [digital signature, server auth]
+  dnsNames: [zot, zot.prt-iori-release.svc, zot.prt-iori-release.svc.cluster.local]
+  ipAddresses: [{{ $.Values.registryAddress | quote }}]
+  {{- else if eq $kind "admission" }}
+  usages: [digital signature, client auth]
+  uris: ["spiffe://iori.local/kubernetes/kube-apiserver"]
+  {{- else }}
+  usages: [digital signature, code signing]
+  {{- end }}
+{{- end }}

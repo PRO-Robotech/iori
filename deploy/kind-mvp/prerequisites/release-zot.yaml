@@ -1,0 +1,26 @@
+# Build input registry on the isolated release Kind. Do not expose this
+# NodePort outside the local Docker network. Clients consume OCI digests.
+service:
+  type: NodePort
+  nodePort: 30555
+configFiles:
+  config.json: |
+    {
+      "distSpecVersion": "1.1.1",
+      "storage": {"rootDirectory": "/var/lib/registry", "gc": false, "dedupe": false},
+      "http": {
+        "address": "0.0.0.0", "port": "5000",
+        "tls": {"cert": "/etc/iory-tls/tls.crt", "key": "/etc/iory-tls/tls.key"},
+        "auth": {"htpasswd": {"path": "/etc/iory-auth/htpasswd"}, "failDelay": 1},
+        "accessControl": {
+          "repositories": {
+            "**": {"defaultPolicy": []},
+            "iori/**": {
+              "anonymousPolicy": ["read"],
+              "policies": [{"users": ["iori-build"], "actions": ["read", "create", "update"]}]
+            }
+          }
+        }
+      },
+      "log": {"level": "info"}
+    }

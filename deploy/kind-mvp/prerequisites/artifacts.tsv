@@ -1,4 +1,5 @@
 # filename	version	upstream	sha256
+cert-manager-v1.21.3.tgz	v1.21.3	oci://quay.io/jetstack/charts/cert-manager	9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17
 openbao-0.30.8.tgz	0.30.8	https://github.com/openbao/openbao-helm/releases/download/openbao-0.30.8/openbao-0.30.8.tgz	a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b
 zot-0.1.124.tgz	0.1.124	https://github.com/project-zot/helm-charts/releases/download/zot-0.1.124/zot-0.1.124.tgz	5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965
 cloudnative-pg-0.30.0.tgz	0.30.0	https://github.com/cloudnative-pg/charts/releases/download/cloudnative-pg-v0.30.0/cloudnative-pg-0.30.0.tgz	993da831f6ef8dd38b8d22da88a4c21fc4d5a520c02a1ceee4cde4f593e77c3c
