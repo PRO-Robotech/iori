@@ -74,6 +74,88 @@ users:
 
 Этот профиль даёт ServiceAccount `prt-iori/iori-controller` доступ `get` и `create` к Namespace, ServiceAccount и Deployment, а также `patch` основного ресурса Deployment. Admission принимает вызовы kube-apiserver через один внутренний Service. CREATE проверяет сохранённое намерение, назначение Iori и UID родителей, а также попытки других Kubernetes-субъектов занять имена Account, App и Environment. UPDATE проверяет подготовленное изменение Deployment, его UID и `resourceVersion` для запросов контроллера и всех изменений канонического Deployment в namespace аккаунта. Попытка изменить его через `/scale` получает отказ. Для обычных записей Kubernetes в `deployments/status` действует штатный путь. При включённом `localPlan.preparation` тот же Service принимает запросы на инъекцию и проверку Pod в namespace аккаунтов. Обработчики используют утверждённый план и точечное чтение ReplicaSet. Для приёмки проверьте штатный PATCH, отказ для неподготовленного PATCH и `/scale`, отказ без клиентского сертификата kube-apiserver, запрос контроллера в системный namespace, столкновение имён и создание системного `default` ServiceAccount. [Ограничения имён в RBAC](https://v1-36.docs.kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources) · [Условия отбора webhook](https://v1-36.docs.kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#matching-requests-matchconditions)
 
+### Pull образов приложения по идентичности Pod
+
+Для профиля приватного OCI подключите стандартный exec provider kubelet при
+создании Kind. Из проверенного пакета возьмите `bin/iori`. Поместите его и
+конфигурацию provider в один каталог площадки и смонтируйте этот каталог
+`extraMounts` только для чтения в `/etc/kubernetes/iori-registry`. Registry
+должен быть доступен по одному приватному имени из Pod и с самого узла.
+Настройте CA этого имени в профиле containerd до создания Kind.
+
+В `/etc/kubernetes/iori-registry/credentials.yaml` используйте фактическое
+имя registry и точную аудиторию runtime. Для общего launcher используйте
+второй точный repository в `matchImages` и его ссылку с OCI digest в
+`--carrier-image`. Для своего registry проверьте те же имя, порт и audience
+в profile Zot, в конфигурации провайдера и в values основного релиза Iori.
+
+```yaml
+apiVersion: kubelet.config.k8s.io/v1
+kind: CredentialProviderConfig
+providers:
+  - name: iori
+    apiVersion: credentialprovider.kubelet.k8s.io/v1
+    defaultCacheDuration: "0s"
+    matchImages:
+      - "zot.prt-zot.svc.cluster.local:5000/iori/apps"
+      - "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init"
+    args:
+      - kubelet-credential-provider
+      - --registry
+      - zot.prt-zot.svc.cluster.local:5000
+      - --carrier-image
+      - "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@sha256:<DIGEST>"
+    tokenAttributes:
+      serviceAccountTokenAudience: "https://zot.prt-zot.svc.cluster.local:5000/runtime"
+      cacheType: Token
+      requireServiceAccount: true
+```
+
+Подставьте фактический digest launch-init из того же пакета, который
+использует план запуска. В `kubeadmConfigPatches` узла добавьте два
+аргумента kubelet и проверку credentials для локального кеша образов.
+
+```yaml
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+nodeRegistration:
+  kubeletExtraArgs:
+    - name: image-credential-provider-bin-dir
+      value: /etc/kubernetes/iori-registry
+    - name: image-credential-provider-config
+      value: /etc/kubernetes/iori-registry/credentials.yaml
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+imagePullCredentialsVerificationPolicy: AlwaysVerify
+```
+
+В `IORI_INSTALL_VALUES` передайте разрешение для единственного узла.
+Helm назначает конкретному kubelet один дополнительный audience.
+Сохраняйте Node authorization и NodeRestriction, которые связывают
+запрос токена с назначенным на этот узел Pod. Credential provider передаёт
+выданный kubelet JWT реестру для точного repository. Zot проверяет
+подпись Kubernetes, audience, Pod, subject и область доступа.
+
+```yaml
+registryOwner:
+  applicationProfileId: amd64
+  kubeletPull:
+    nodeName: iori-control-plane
+    audience: "https://zot.prt-zot.svc.cluster.local:5000/runtime"
+```
+
+При установке штатного чарта Zot передайте профиль с
+`http.auth.bearer.oidc` и проверяемым Kubernetes issuer. Сопоставьте
+namespace Account и ServiceAccount Application с OCI username
+`<accountId>--<applicationId>`. Политика runtime даёт `read` на
+`iori/apps/${username}` и разрешённый репозиторий launch-init. Издатель
+использует выделенную аудиторию и отдельный ServiceAccount. Скопируйте
+допуски чтения OCI метаданных и подписи в соответствующие доверенные
+профили proxy и Kyverno. При приёмке проверьте pull своего digest на
+пустом узле и отказ чужому ServiceAccount после успешного прогрева кеша.
+[Провайдер kubelet](https://v1-36.docs.kubernetes.io/docs/tasks/administer-cluster/kubelet-credential-provider/) · [Ограничение audience](https://v1-36.docs.kubernetes.io/docs/reference/access-authn-authz/node/#allowing-additional-audiences-with-rbac) · [OIDC в Zot](https://zotregistry.dev/v2.1.24/articles/authn-authz/#oidc-bearer-workload-identity)
+
 ### Установка зависимостей
 
 В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата, точный `installationId` и digest профиля. Для холодного профиля используйте `projectionCertificateAuth.closedBootstrap=true` и пустые массивы `subjects` и `groupIds`. Начальная сверка ACL-синхронизатора Iori читает их после запуска issuer Kaname. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)

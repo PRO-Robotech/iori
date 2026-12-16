@@ -140,6 +140,8 @@ registryOwner:
   enabled: false
   emptyScopes: false
   applicationProfileId: ""
+  # Optional audience grant for the single Kind kubelet.
+  kubeletPull: {}
   scopes: []
   projectScopes: []
 

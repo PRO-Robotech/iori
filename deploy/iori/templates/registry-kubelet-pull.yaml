@@ -1,0 +1,40 @@
+{{- $pull := .Values.registryOwner.kubeletPull -}}
+{{- if not (kindIs "map" $pull) -}}
+  {{- fail "registryOwner.kubeletPull must map nodeName and audience" -}}
+{{- end -}}
+{{- if $pull -}}
+  {{- if not (and (eq .Release.Namespace "prt-iori") (eq .Release.Name "iori")
+                  .Values.registryOwner.enabled .Values.registryOwner.applicationProfileId) -}}
+    {{- fail "registryOwner.kubeletPull requires the main prt-iori/iori release with an application registry profile" -}}
+  {{- end -}}
+  {{- $node := get $pull "nodeName" -}}
+  {{- $audience := get $pull "audience" -}}
+  {{- $label := `[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?` -}}
+  {{- if not (and (eq (len $pull) 2) (kindIs "string" $node) (le (len $node) 253)
+                  (regexMatch (printf `^%s(\.%s)*$` $label $label) $node)
+                  (kindIs "string" $audience)
+                  (regexMatch (printf `^https://%s(\.%s)*(:[0-9]{1,5})?/runtime$` $label $label) $audience)) -}}
+    {{- fail "registryOwner.kubeletPull requires one canonical nodeName and the concrete HTTPS registry /runtime audience" -}}
+  {{- end -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: iori-kubelet-registry-audience
+rules:
+  - apiGroups: [""]
+    resources: [{{ $audience | quote }}]
+    verbs: ["request-serviceaccounts-token-audience"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: iori-kubelet-registry-audience
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: iori-kubelet-registry-audience
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: {{ printf "system:node:%s" $node | quote }}
+{{- end }}

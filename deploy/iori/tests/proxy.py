@@ -279,6 +279,46 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(config["upstream"]["username"], "iori-reader")
         self.assertNotIn(("Deployment", "iori-registry-owner"), docs)
 
+    def test_kubelet_pull_grants_one_audience_to_the_kind_node(self):
+        role = "iori-kubelet-registry-audience"
+        values = provider_values()
+        registry = values["registryOwner"]
+        registry.update(applicationProfileId="amd64", emptyScopes=False)
+        self.assertNotIn(("ClusterRole", role), self.render(values, release="iori"))
+        audience = "https://registry.fixture.test:5000/runtime"
+        registry["kubeletPull"] = {"nodeName": "iori-control-plane", "audience": audience}
+        docs = self.render(values, release="iori")
+        self.assertEqual(docs["ClusterRole", role]["rules"], [{
+            "apiGroups": [""], "resources": [audience], "verbs": ["request-serviceaccounts-token-audience"],
+        }])
+        binding = docs["ClusterRoleBinding", role]
+        self.assertEqual(binding["roleRef"], {
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": role,
+        })
+        self.assertEqual(binding["subjects"], [{
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "system:node:iori-control-plane",
+        }])
+
+    def test_kubelet_pull_rejects_scope_widening_or_wrong_release(self):
+        values = provider_values()
+        registry = values["registryOwner"]
+        registry.update(applicationProfileId="amd64", emptyScopes=False)
+        audience = "https://registry.fixture.test:5000/runtime"
+        for inputs in (
+            {"nodeName": "*", "audience": audience},
+            {"nodeName": "iori-control-plane", "audience": "*"},
+            {"nodeName": "iori-control-plane", "audience": "https://openbao.fixture.test/workload"},
+            {"nodeName": "iori-control-plane", "audience": audience, "group": "system:nodes"},
+            {"nodeName": ["iori-control-plane"], "audience": audience},
+        ):
+            with self.subTest(inputs=inputs):
+                registry["kubeletPull"] = inputs
+                self.render(values, release="iori", expected="requires one canonical nodeName")
+        registry["kubeletPull"] = {"nodeName": "iori-control-plane", "audience": audience}
+        self.render(values, release="iori-proxy", expected="requires the main prt-iori/iori release")
+        registry.update(applicationProfileId="", emptyScopes=True)
+        self.render(values, release="iori", expected="with an application registry profile")
+
     def test_application_registry_profile_rejects_conflicts_and_reserved_repositories(self):
         for profile, empty, expected in (
             ("amd64", True, "explicit emptyScopes without either"),
