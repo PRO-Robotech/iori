@@ -103,7 +103,7 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		validProfile = reflect.ValueOf(cfg.Profile).IsZero() && profile.valid(cfg.Endpoint.Namespace) &&
 			digest != "" && cfg.ProfileDigest == digest
 		if human := profile.HumanTokenPolicies; human != nil &&
-			(human.InstallationID != cfg.InstallationID || len(cfg.SubjectEntityIDs) != 0 || cfg.CertificateAuth == nil) {
+			(human.InstallationID != cfg.InstallationID || len(cfg.SubjectEntityIDs) != 0) {
 			return nil, errVaultMetadataConfig
 		}
 	}

@@ -135,10 +135,21 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 			ProfileDigest: configured.ProfileDigest, Fence: fence,
 		}
 	}
+	human := profile.HumanProjection
+	if human != nil {
+		enrollment := *human
+		if enrollment.PrimaryClientID == "" {
+			enrollment.PrimaryClientID = loaded.PublicKaname.PortalClientID
+		}
+		if enrollment.PrimaryClientID == "" || loaded.Vault.Protected.ClientBindings[enrollment.PrimaryClientID] == "" {
+			return nil, kanameauthority.Peer{}, errors.New("human Vault projection requires an installed OAuth client pair")
+		}
+		human = &enrollment
+	}
 	return &apiruntime.VaultProjectionAuthorityConfig{Listener: listener, NativeWorkloads: native, Handler: vaultgrant.ProjectionAuthorityHandlerConfig{
 		CallerURIs: profile.CallerURIs, Projects: profile.Projects, Timeout: profile.Timeout.Value(),
 		ReconcilerURIs: profile.ReconcilerURIs, PendingEnrollments: profile.PendingEnrollments,
 		PublishedEnrollments: profile.PublishedEnrollments, ProjectEnrollments: profile.ProjectEnrollments,
-		WorkloadEnrollments: profile.WorkloadEnrollments, HumanProjection: profile.HumanProjection,
+		WorkloadEnrollments: profile.WorkloadEnrollments, HumanProjection: human,
 	}}, peer, nil
 }

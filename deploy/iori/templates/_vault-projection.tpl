@@ -213,6 +213,18 @@ true
 {{- end -}}
 {{- $_ := set $vault "openBaoReadbackFile" "/run/iori/openbao-readback/profile.json" -}}
 {{- $_ := set $vault "openBaoReadbackSubjects" $subjects -}}
+{{- $humanPrimarySecret := "" -}}
+{{- if hasKey $config "humanPrimaryClientIdFile" -}}
+  {{- fail "vaultProjection projects the enrolled primary OAuth client ID" -}}
+{{- end -}}
+{{- if and (eq $mode "reconcile") (hasKey $jwt "humanTokenPolicies") -}}
+  {{- $cli := include "iori.apiCLILogin" $ | fromJson -}}
+  {{- $humanPrimarySecret = dig "primary" "secretName" "" $cli -}}
+  {{- if not $humanPrimarySecret -}}
+    {{- fail "human Vault projection requires the enrolled primary OAuth client" -}}
+  {{- end -}}
+  {{- $_ := set $config "humanPrimaryClientIdFile" (printf "%s/human-primary-client-id" $mount) -}}
+{{- end -}}
 {{- $authority := dig "candidateAuthority" "origin" "" $config -}}
 {{- if eq $mode "proof" -}}
   {{- if not (and (kindIs "map" $config.proof) $config.proof (not $config.catalogFile)
@@ -361,7 +373,7 @@ true
 {{- $_ := set $profiles $mode (dict "name" $name "mode" (printf "vault-projection-%s" $mode) "config" $config
     "mount" $mount "image" $projection.image "revision" $projection.sourceRevision "imagePullSecrets" $projection.imagePullSecrets
     "files" $files "binaryFiles" $binary "resources" $input.resources "projectedSources" $sources
-    "ingressPeers" $ingress "egress" $egress) -}}
+    "ingressPeers" $ingress "egress" $egress "humanPrimarySecret" $humanPrimarySecret) -}}
 {{- end -}}
 {{- dict "profiles" $profiles "readback" $readback "cluster" $clusterName | toJson -}}
 {{- end -}}
@@ -550,6 +562,11 @@ volumes:
         - secret:
             name: {{ .material }}
         {{- include "iori.vaultProjectionDatabaseSources" . | fromJsonArray | toYaml | nindent 8 }}
+        {{- with .humanPrimarySecret }}
+        - secret:
+            name: {{ . | quote }}
+            items: [{key: client-id, path: human-primary-client-id}]
+        {{- end }}
   - name: openbao-readback
     configMap:
       name: openbao-iori-projection-cert-profile

@@ -397,6 +397,9 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 		return cfg, err
 	}
 	human := cfg.Vault.OpenBao != nil && cfg.Vault.OpenBao.HumanTokenPolicies != nil
+	if human && cfg.Vault.OpenBaoCertificateAuth == nil {
+		return cfg, errors.New("dynamic human Vault projection requires OpenBao certificate authentication")
+	}
 	if (cfg.HumanPrimaryClientIDFile != "") != (human && cfg.Proof == nil) {
 		return cfg, errors.New("only the dynamic human Vault projection writer requires the primary OAuth client ID file")
 	}
