@@ -321,7 +321,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         for historical in HELM_INVENTORY["V52_HELM_REMOVALS"]:
             old_template = self.bundle / historical
             old_template.parent.mkdir(parents=True, exist_ok=True)
-            old_template.write_text("# Historical v51 asset fixture\n")
+            old_template.write_bytes(f"historical installation fixture {historical}\n".encode())
             old_template.chmod(0o644)
             self.metadata["siteAssets"][historical] = {
                 "path": historical, "sha256": hashlib.sha256(old_template.read_bytes()).hexdigest(),
@@ -1391,8 +1391,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         for name in HELM_ASSETS:
             with self.subTest(asset=name):
                 source_name = V39_KANAME_INSTALLATION if name == V37_KANAME_INSTALLATION else name
-                original = (f"historical installation fixture {name}\n".encode()
-                            if name in LEGACY_HELM_INSTALLATION_ASSETS else (SCRIPTS.parent / source_name).read_bytes())
+                if name in LEGACY_HELM_INSTALLATION_ASSETS or name in HELM_INVENTORY["V52_HELM_REMOVALS"]:
+                    original = f"historical installation fixture {name}\n".encode()
+                else:
+                    original = (SCRIPTS.parent / source_name).read_bytes()
                 artifact = self.bundle / name
                 self.assertEqual(artifact.read_bytes(), original)
                 self.assertEqual(artifact.stat().st_mode & 0o777, 0o755 if name in HELM_EXECUTABLES else 0o644)
