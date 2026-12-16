@@ -88,6 +88,7 @@ func validRetiredWorkloadClients(current map[string]string, retired map[string][
 type Desired struct {
 	Key              ProjectionKey
 	EntityID         string
+	HumanPolicy      bool
 	WorkloadClientID string
 	Rules            []vaultgrant.ACLProfile
 	// RetiredWorkloadClientIDs is the sorted, authoritative list of earlier keys.
@@ -109,9 +110,22 @@ type compiledProjection struct {
 
 func compileProjection(desired Desired, mount string, databaseMounts ...string) (compiledProjection, bool) {
 	workload := desired.WorkloadClientID != ""
-	if !desired.Key.Valid() || (!workload && !jwsv1.ValidID(desired.EntityID)) ||
-		(workload && (desired.EntityID != "" || !validWorkloadClient(desired.Key.SubjectID, desired.WorkloadClientID))) {
+	if !desired.Key.Valid() {
 		return compiledProjection{}, false
+	}
+	switch {
+	case desired.HumanPolicy:
+		if workload || desired.EntityID != "" || OpenBaoHumanPolicyName(desired.Key.InstallationID, desired.Key.SubjectID) == "" {
+			return compiledProjection{}, false
+		}
+	case workload:
+		if desired.EntityID != "" || !validWorkloadClient(desired.Key.SubjectID, desired.WorkloadClientID) {
+			return compiledProjection{}, false
+		}
+	default:
+		if !jwsv1.ValidID(desired.EntityID) {
+			return compiledProjection{}, false
+		}
 	}
 	acl := aclPolicy{Paths: make(map[string]policyRule)}
 	for _, rule := range desired.Rules {
@@ -125,10 +139,10 @@ func compileProjection(desired Desired, mount string, databaseMounts ...string) 
 			acl.Paths[rule.Path] = entry
 		}
 	}
-	return encodeProjection(desired.Key, desired.EntityID, desired.WorkloadClientID, acl)
+	return encodeProjection(desired.Key, desired.EntityID, desired.WorkloadClientID, desired.HumanPolicy, acl)
 }
 
-func encodeProjection(key ProjectionKey, entityID, clientID string, acl aclPolicy) (compiledProjection, bool) {
+func encodeProjection(key ProjectionKey, entityID, clientID string, human bool, acl aclPolicy) (compiledProjection, bool) {
 	wire, err := canonicalPolicy(acl)
 	if err != nil || len(wire) > maxProjectedVaultPolicy {
 		return compiledProjection{}, false
@@ -137,7 +151,10 @@ func encodeProjection(key ProjectionKey, entityID, clientID string, acl aclPolic
 	// Changing an alias target or reusing policy bytes in another scope changes
 	// the applied digest even when the set of paths is unchanged.
 	fields := []string{"iori-vault-applied-projection-v1", PolicyName(key), entityID, wire}
-	if clientID != "" {
+	if human {
+		fields = []string{"iori-vault-applied-human-projection-v1", key.InstallationID, key.ProfileDigest,
+			key.SubjectID, OpenBaoHumanPolicyName(key.InstallationID, key.SubjectID), wire}
+	} else if clientID != "" {
 		fields = []string{"iori-vault-applied-workload-projection-v1", key.InstallationID, key.ProfileDigest,
 			key.SubjectID, workloadPolicyName(clientID), wire}
 	}

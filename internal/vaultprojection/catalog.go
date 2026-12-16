@@ -30,13 +30,14 @@ type CatalogSubject struct {
 }
 
 type CatalogSource struct {
-	authority    vaultgrant.ProjectionCandidateSource
-	discovery    vaultgrant.PendingProjectionSource
-	published    vaultgrant.PublishedProjectionSource
-	projects     vaultgrant.ProjectProjectionSource
-	primaryMount string
-	subjects     map[ProjectionKey]catalogEntry
-	keys         []ProjectionKey
+	authority        vaultgrant.ProjectionCandidateSource
+	discovery        vaultgrant.PendingProjectionSource
+	published        vaultgrant.PublishedProjectionSource
+	projects         vaultgrant.ProjectProjectionSource
+	primaryMount     string
+	subjects         map[ProjectionKey]catalogEntry
+	keys             []ProjectionKey
+	humanVaultClient string
 }
 
 type catalogEntry struct {
@@ -118,15 +119,19 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 	if !ok || ctx.Err() != nil {
 		return Desired{}, ErrProjectionUnavailable
 	}
+	pendingEnrollments, publishedEnrollments := entry.pendingEnrollments, entry.publishedEnrollments
 	dynamic, projects, err := s.readProjectEnrollments(ctx, key, entry.projectEnrollments)
 	if err != nil {
 		return Desired{}, err
 	}
-	pendingEnrollments, publishedEnrollments := entry.pendingEnrollments, entry.publishedEnrollments
 	projectCatalog := len(entry.projectEnrollments) != 0
 	if projectCatalog {
 		pendingEnrollments, publishedEnrollments = dynamic, dynamic
+	} else if s.humanVaultClient != "" {
+		dynamic = pendingEnrollments
 	}
+	human := s.humanVaultClient != ""
+	recheckPending := projectCatalog || human
 	pendingSnapshots := make([][]vaultgrant.ProjectionCandidateSelector, len(dynamic))
 	selectors := slices.Clone(entry.candidates)
 	for i, enrollment := range pendingEnrollments {
@@ -134,12 +139,12 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 		if err != nil {
 			return Desired{}, err
 		}
-		if projectCatalog {
+		if recheckPending {
 			pendingSnapshots[i] = slices.Clone(pending)
 		}
 		selectors = append(selectors, pending...)
 	}
-	desired := Desired{Key: key, EntityID: entry.entityID}
+	desired := Desired{Key: key, EntityID: entry.entityID, HumanPolicy: human}
 	seen := make(map[vaultgrant.ProjectionCandidateSelector]struct{}, len(selectors))
 	for _, selector := range selectors {
 		if _, duplicate := seen[selector]; duplicate {
@@ -156,8 +161,11 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 		if err != nil {
 			return Desired{}, err
 		}
-		if projectCatalog {
-			if inventory.vaultClientID == "" {
+		if recheckPending {
+			if inventory.vaultClientID == "" && (!human || len(pendingSnapshots[i]) != 0) {
+				return Desired{}, ErrProjectionUnavailable
+			}
+			if inventory.vaultClientID != "" && human && inventory.vaultClientID != s.humanVaultClient {
 				return Desired{}, ErrProjectionUnavailable
 			}
 			for _, selector := range pendingSnapshots[i] {

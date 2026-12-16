@@ -102,6 +102,10 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		digest := vaultkv.OpenBaoProfileDigest(cfg.Endpoint, profile.AuthMount, profile.Role, profile.RevisionDigest)
 		validProfile = reflect.ValueOf(cfg.Profile).IsZero() && profile.valid(cfg.Endpoint.Namespace) &&
 			digest != "" && cfg.ProfileDigest == digest
+		if human := profile.HumanTokenPolicies; human != nil &&
+			(human.InstallationID != cfg.InstallationID || len(cfg.SubjectEntityIDs) != 0 || cfg.CertificateAuth == nil) {
+			return nil, errVaultMetadataConfig
+		}
 	}
 	if !validWorkloadClients(cfg.WorkloadClients) || !validRetiredWorkloadClients(cfg.WorkloadClients, cfg.RetiredWorkloadClients) ||
 		(len(cfg.WorkloadClients) != 0 && cfg.OpenBaoWorkload == nil) ||
@@ -153,6 +157,10 @@ func NewVaultMetadataClient(cfg VaultMetadataConfig) (*VaultMetadataClient, erro
 		profile := *cfg.OpenBao
 		profile.Audiences = sortedCopy(profile.Audiences)
 		profile.SupportedAlgorithms = sortedCopy(profile.SupportedAlgorithms)
+		if profile.HumanTokenPolicies != nil {
+			human := *profile.HumanTokenPolicies
+			profile.HumanTokenPolicies = &human
+		}
 		client.openBao = &profile
 	}
 	if cfg.OpenBaoWorkload != nil {
@@ -320,6 +328,10 @@ func (c *VaultMetadataClient) DeletePolicy(ctx context.Context, name string) err
 	if !c.isManagedPolicy(name) || strings.HasPrefix(name, workloadPolicyPrefix) {
 		return errVaultMetadataScope
 	}
+	if c.openBao != nil && c.openBao.HumanTokenPolicies != nil &&
+		strings.HasPrefix(name, openBaoHumanPolicyPrefix(c.openBao.HumanTokenPolicies.InstallationID)) {
+		return errVaultMetadataScope
+	}
 	return c.mutatePolicy(ctx, http.MethodDelete, name, nil)
 }
 
@@ -329,7 +341,15 @@ func (c *VaultMetadataClient) isManagedPolicy(name string) bool {
 	}
 	_, active := c.policyNames[name]
 	_, retired := c.retiredPolicyNames[name]
-	return active || retired
+	if active || retired {
+		return true
+	}
+	if c.openBao == nil || c.openBao.HumanTokenPolicies == nil {
+		return false
+	}
+	installation := c.openBao.HumanTokenPolicies.InstallationID
+	subject, human := strings.CutPrefix(name, openBaoHumanPolicyPrefix(installation))
+	return human && name == OpenBaoHumanPolicyName(installation, "user:"+subject)
 }
 
 func (c *VaultMetadataClient) mutatePolicy(ctx context.Context, method, name string, payload []byte) error {

@@ -23,6 +23,7 @@ type Config struct {
 	Endpoint        vaultkv.Endpoint
 	DatabaseMounts  []string
 	WorkloadClients map[string]string
+	HumanPolicies   bool
 	// RetiredWorkloadClients pins the earlier SOC IDs for each workload subject.
 	RetiredWorkloadClients map[string][]string
 }
@@ -64,6 +65,10 @@ type nativeWorkloadProfile interface {
 	VerifyWorkloadProfile(context.Context) error
 }
 
+type nativeHumanProjection interface {
+	VerifyHumanProjectionIdentity(context.Context, string) error
+}
+
 type NativeWriter interface {
 	NativeReader
 	// WritePolicy returns the state expected after a successful write. The
@@ -94,6 +99,9 @@ func NewReader(config Config, journal AppliedJournal, native NativeReader) (*Rea
 		return nil, ErrProjectionUnavailable
 	}
 	if _, ok := native.(nativeWorkloadProfile); !ok && len(config.WorkloadClients) != 0 {
+		return nil, ErrProjectionUnavailable
+	}
+	if _, ok := native.(nativeHumanProjection); !ok && config.HumanPolicies {
 		return nil, ErrProjectionUnavailable
 	}
 	config.DatabaseMounts = slices.Clone(config.DatabaseMounts)
@@ -247,8 +255,9 @@ func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID str
 		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
 	}
 	clientID := r.config.WorkloadClients[key.SubjectID]
+	human := r.humanPolicy(key)
 	if !policy.Found || (policy.Version > 0 && !policy.CASRequired) ||
-		(clientID != "" && (policy.Version <= 0 || policy.Name != name)) ||
+		((clientID != "" || human) && (policy.Version <= 0 || policy.Name != name)) ||
 		(expected != nil && expected.Version != 0 && policy != *expected) {
 		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
 	}
@@ -256,7 +265,7 @@ func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID str
 	if !ok || (clientID != "" && !workloadReadOnlyACL(r.config.Endpoint.KVMount, acl)) {
 		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
 	}
-	compiled, ok := encodeProjection(key, entity, clientID, acl)
+	compiled, ok := encodeProjection(key, entity, clientID, human, acl)
 	if !ok {
 		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
 	}
@@ -267,13 +276,27 @@ func (r *Reader) policyName(key ProjectionKey) string {
 	if clientID := r.config.WorkloadClients[key.SubjectID]; clientID != "" {
 		return workloadPolicyName(clientID)
 	}
+	if r.humanPolicy(key) {
+		return OpenBaoHumanPolicyName(key.InstallationID, key.SubjectID)
+	}
 	return PolicyName(key)
+}
+
+func (r *Reader) humanPolicy(key ProjectionKey) bool {
+	return r.config.HumanPolicies && OpenBaoHumanPolicyName(key.InstallationID, key.SubjectID) != ""
 }
 
 func (r *Reader) verifyIdentity(ctx context.Context, key ProjectionKey, entityID string) (string, error) {
 	if r.config.WorkloadClients[key.SubjectID] != "" {
 		native, ok := r.native.(nativeWorkloadProfile)
 		if !ok || entityID != "" || native.VerifyWorkloadProfile(ctx) != nil || ctx.Err() != nil {
+			return "", ErrProjectionUnavailable
+		}
+		return "", nil
+	}
+	if r.humanPolicy(key) {
+		native, ok := r.native.(nativeHumanProjection)
+		if !ok || entityID != "" || native.VerifyHumanProjectionIdentity(ctx, key.SubjectID) != nil || ctx.Err() != nil {
 			return "", ErrProjectionUnavailable
 		}
 		return "", nil
@@ -439,6 +462,7 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision
 func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Desired, compiledProjection, error) {
 	desired, err := s.source.ReadDesired(ctx, key)
 	if err != nil || desired.Key != key || desired.WorkloadClientID != s.reader.config.WorkloadClients[key.SubjectID] ||
+		desired.HumanPolicy != s.reader.humanPolicy(key) ||
 		!slices.Equal(desired.RetiredWorkloadClientIDs, s.reader.config.RetiredWorkloadClients[key.SubjectID]) || ctx.Err() != nil {
 		return Desired{}, compiledProjection{}, ErrProjectionUnavailable
 	}

@@ -24,20 +24,21 @@ import (
 )
 
 type vaultProjectionOwnerConfig struct {
-	Version          int                        `json:"version"`
-	InstallationID   string                     `json:"installationId"`
-	Timeout          Duration                   `json:"timeout"`
-	Database         Database                   `json:"database"`
-	WAL              WALConfig                  `json:"wal"`
-	Authority        ReadOwner                  `json:"candidateAuthority"`
-	Runtime          *ReadOwner                 `json:"runtimeBindingAuthority,omitempty"`
-	DatabaseOwner    *ReadOwner                 `json:"databaseBindingAuthority,omitempty"`
-	Vault            projectionOwnerVault       `json:"vault"`
-	Proof            *projectionOwnerProof      `json:"proof,omitempty"`
-	CatalogFile      string                     `json:"catalogFile,omitempty"`
-	Workloads        []projectionWorkloadSlot   `json:"workloads,omitempty"`
-	NativeWorkloads  *projectionNativeWorkloads `json:"nativeWorkloads,omitempty"`
-	nativeKeyHistory *nativeWorkloadKeyHistory
+	Version                  int                        `json:"version"`
+	InstallationID           string                     `json:"installationId"`
+	Timeout                  Duration                   `json:"timeout"`
+	Database                 Database                   `json:"database"`
+	WAL                      WALConfig                  `json:"wal"`
+	Authority                ReadOwner                  `json:"candidateAuthority"`
+	Runtime                  *ReadOwner                 `json:"runtimeBindingAuthority,omitempty"`
+	DatabaseOwner            *ReadOwner                 `json:"databaseBindingAuthority,omitempty"`
+	Vault                    projectionOwnerVault       `json:"vault"`
+	Proof                    *projectionOwnerProof      `json:"proof,omitempty"`
+	CatalogFile              string                     `json:"catalogFile,omitempty"`
+	HumanPrimaryClientIDFile string                     `json:"humanPrimaryClientIdFile,omitempty"`
+	Workloads                []projectionWorkloadSlot   `json:"workloads,omitempty"`
+	NativeWorkloads          *projectionNativeWorkloads `json:"nativeWorkloads,omitempty"`
+	nativeKeyHistory         *nativeWorkloadKeyHistory
 }
 
 type projectionOwnerVault struct {
@@ -301,7 +302,27 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	}
 	defer closeSlots()
 	config := cfg.projectionConfig()
-	source, err := vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery, published, projects)
+	var source *vaultprojection.CatalogSource
+	if config.HumanPolicies {
+		if catalog.Version != 1 || catalog.Subjects == nil || len(catalog.Subjects) != 0 {
+			return errors.New("dynamic human Vault projection requires a closed static catalog")
+		}
+		primary, err := readMaterial(cfg.HumanPrimaryClientIDFile, 1024, false)
+		if err != nil {
+			return errors.New("could not read the enrolled human primary OAuth client ID")
+		}
+		human, err := vaultgrant.NewHumanProjectionClient(transport)
+		if err != nil {
+			return err
+		}
+		source, err = vaultprojection.NewHumanCatalogSource(ctx, config, string(bytes.TrimSpace(primary)),
+			cfg.Vault.OpenBao.HumanTokenPolicies.ClientID, human, candidateAuthority, discovery, published)
+		if err != nil {
+			return err
+		}
+	} else {
+		source, err = vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery, published, projects)
+	}
 	if err != nil {
 		return err
 	}
@@ -374,6 +395,10 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	}
 	if err := cfg.loadOpenBaoReadback(); err != nil {
 		return cfg, err
+	}
+	human := cfg.Vault.OpenBao != nil && cfg.Vault.OpenBao.HumanTokenPolicies != nil
+	if (cfg.HumanPrimaryClientIDFile != "") != (human && cfg.Proof == nil) {
+		return cfg, errors.New("only the dynamic human Vault projection writer requires the primary OAuth client ID file")
 	}
 	return cfg, nil
 }
@@ -508,7 +533,8 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 func (c vaultProjectionOwnerConfig) projectionConfig() vaultprojection.Config {
 	return vaultprojection.Config{InstallationID: c.InstallationID, ProfileDigest: c.Vault.ProfileDigest,
 		Endpoint:       vaultkv.Endpoint{Origin: c.Vault.Origin, Namespace: c.Vault.Namespace, KVMount: c.Vault.KVMount, AuthMode: vaultkv.AuthProtectedOAuth},
-		DatabaseMounts: c.Vault.DatabaseKVMounts, WorkloadClients: c.Vault.workloadClients, RetiredWorkloadClients: c.Vault.retiredWorkloadClients}
+		DatabaseMounts: c.Vault.DatabaseKVMounts, WorkloadClients: c.Vault.workloadClients, RetiredWorkloadClients: c.Vault.retiredWorkloadClients,
+		HumanPolicies: c.Vault.OpenBao != nil && c.Vault.OpenBao.HumanTokenPolicies != nil}
 }
 
 func (c vaultProjectionOwnerConfig) openNative() (*vaultprojection.VaultMetadataClient, error) {
