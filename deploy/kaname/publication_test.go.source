@@ -106,8 +106,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 6 || module.Module != "iori" {
-		t.Fatalf("expected Iori delivery revision 6, got module %q revision %d", module.Module, revision)
+	if revision, declared := module.Revision(); !declared || revision != 7 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 7, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -181,8 +181,8 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 		t.Fatal(err)
 	}
 	roles, skipped, err := moduleroles.CompileClusterRoles(module, "iori", rights)
-	if err != nil || skipped != 0 || len(roles) != 2 {
-		t.Fatalf("expected two compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
+	if err != nil || skipped != 0 || len(roles) != 3 {
+		t.Fatalf("expected three compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
 	}
 	byName := make(map[domain.RoleName]domain.Role, len(roles))
 	for _, role := range roles {
@@ -213,6 +213,13 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 			{Resources: []string{"secret"}, Verbs: []string{"deletesecret", "readsecret", "readsecretvalue", "updatesecret", "usesecret"}},
 			{Resources: []string{"config"}, Verbs: []string{"deleteconfig", "readconfig", "readconfigvalues", "updateconfig", "useconfig"}},
 		}},
+	})
+	imageUser := byName["iori.image_user"]
+	if imageUser.ID != "rol125f4a663a1b4206d" {
+		t.Fatalf("unexpected canonical image user role ID %q", imageUser.ID)
+	}
+	checkRules(imageUser, []domain.Rule{
+		{Module: "iori", Resources: []string{"application"}, Verbs: []string{"useimagerepository"}},
 	})
 	checkRules(controller, []domain.Rule{
 		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{"readcontrollertarget", "reportassignmentbarrier", "reportstatus"}},
@@ -378,7 +385,8 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		"ApplicationService/Get": {
 			{"draft_creator", "project", "editor"}, {"draft_support", "project", "admin"},
 		},
-		"ApplicationService/ConfirmRegistration": {{"reservation_initiator", "project", "editor"}},
+		"ApplicationService/ConfirmRegistration":    {{"reservation_initiator", "project", "editor"}},
+		"ApplicationService/EnrollWorkloadIdentity": {{"reservation_initiator", "project", "admin"}},
 		"EnvironmentService/List": {
 			{"item", "iori_environment", "readEnvironment"},
 			{"draft_creator", "iori_application", "readDraft"},
@@ -393,10 +401,12 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 			{"additional_environment_initiator", "iori_application", "reserveEnvironment"},
 		},
 		"EnvironmentService/ValidateSpec": {
+			{"application_image_repository", "iori_application", "useImageRepository"},
 			{"secret_reference", "iori_secret", "useSecret"}, {"config_reference", "iori_config", "useConfig"},
 			{"new_database_request", "iori_environment", "requestDatabase"},
 		},
 		"EnvironmentService/ReplaceSpec": {
+			{"application_image_repository", "iori_application", "useImageRepository"},
 			{"secret_reference", "iori_secret", "useSecret"}, {"config_reference", "iori_config", "useConfig"},
 			{"new_database_request", "iori_environment", "requestDatabase"},
 		},

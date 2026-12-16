@@ -32,6 +32,9 @@ type OwnerConfig struct {
 	Environments   map[store.Address]OwnerScope
 	Projects       map[OwnerProject]OwnerScope
 	Attestations   map[TrustedBuildPolicy]OwnerAttestationPolicy
+
+	// ApplicationProfileID enables the canonical application repository namespace.
+	ApplicationProfileID string
 }
 
 // OwnerAttestationPolicy binds the installed policy to its detached evidence source.
@@ -80,6 +83,8 @@ type manifestOwner struct {
 	environments   map[wireAddress]ownerScope
 	projects       map[OwnerProject]ownerScope
 	backend        ownerBackend
+
+	applicationScope ownerScope
 }
 
 // NewOwner constructs the read-only CheckManifest HTTP handler. The server must
@@ -96,9 +101,9 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 		cfg.Timeout <= 0 || len(cfg.Profiles) == 0 {
 		return nil, errors.New("manifest owner requires an installation, caller URI, registry ID, timeout and profiles")
 	}
-	hasScopes := len(cfg.Environments) > 0 || len(cfg.Projects) > 0
+	hasScopes := len(cfg.Environments) > 0 || len(cfg.Projects) > 0 || cfg.ApplicationProfileID != ""
 	if cfg.EmptyScopes == hasScopes {
-		return nil, errors.New("manifest owner requires scopes or explicit emptyScopes, exclusively")
+		return nil, errors.New("manifest owner requires scopes, applicationProfileId, or explicit emptyScopes without either")
 	}
 	profiles := make(map[string]PlatformProfile, len(cfg.Profiles))
 	for id, profile := range cfg.Profiles {
@@ -138,6 +143,13 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 		environments: make(map[wireAddress]ownerScope, len(cfg.Environments)),
 		projects:     make(map[OwnerProject]ownerScope, len(cfg.Projects)),
 	}
+	if cfg.ApplicationProfileID != "" {
+		scope, err := resolveOwnerProfile(cfg.ApplicationProfileID, profiles, attestations)
+		if err != nil {
+			return nil, err
+		}
+		owner.applicationScope = scope
+	}
 	registryHost := backend.Host()
 	for project, scope := range cfg.Projects {
 		if !resourceID.MatchString(project.AccountID) || !resourceID.MatchString(project.ProjectID) {
@@ -168,22 +180,37 @@ func newManifestOwner(cfg OwnerConfig, backend ownerBackend) (*manifestOwner, er
 
 func resolveOwnerScope(scope OwnerScope, registryHost string, profiles map[string]PlatformProfile,
 	attestations map[TrustedBuildPolicy]*ownerAttestation) (ownerScope, error) {
-	profile, known := profiles[scope.PlatformProfileID]
-	if !known || len(scope.Repositories) == 0 {
-		return ownerScope{}, errors.New("manifest owner scope requires a known platform profile and repositories")
+	resolved, err := resolveOwnerProfile(scope.PlatformProfileID, profiles, attestations)
+	if err != nil {
+		return ownerScope{}, err
 	}
-	repositories := make(map[string]struct{}, len(scope.Repositories))
+	if len(scope.Repositories) == 0 {
+		return ownerScope{}, errors.New("manifest owner scope requires repositories")
+	}
+	resolved.repositories = make(map[string]struct{}, len(scope.Repositories))
 	for _, repository := range scope.Repositories {
+		if IsApplicationRepository(repository) {
+			return ownerScope{}, errors.New("manifest owner reserves iori/apps/ for application repositories")
+		}
 		image, err := spec.ParseImage(registryHost + "/" + repository + "@sha256:" + strings.Repeat("0", 64))
 		if err != nil || image.Registry != registryHost || image.Repository != repository {
 			return ownerScope{}, errors.New("manifest owner scope requires exact OCI repository paths")
 		}
-		if _, duplicate := repositories[repository]; duplicate {
+		if _, duplicate := resolved.repositories[repository]; duplicate {
 			return ownerScope{}, errors.New("manifest owner scope repeats a repository path")
 		}
-		repositories[repository] = struct{}{}
+		resolved.repositories[repository] = struct{}{}
 	}
-	resolved := ownerScope{profileID: scope.PlatformProfileID, profile: profile, repositories: repositories}
+	return resolved, nil
+}
+
+func resolveOwnerProfile(profileID string, profiles map[string]PlatformProfile,
+	attestations map[TrustedBuildPolicy]*ownerAttestation) (ownerScope, error) {
+	profile, known := profiles[profileID]
+	if !known {
+		return ownerScope{}, errors.New("manifest owner scope requires a known platform profile")
+	}
+	resolved := ownerScope{profileID: profileID, profile: profile}
 	if profile.TrustedBuild != nil {
 		resolved.attestation = attestations[*profile.TrustedBuild]
 		if profile.TrustedBuildDigest != "" && (resolved.attestation == nil ||
@@ -196,6 +223,26 @@ func resolveOwnerScope(scope OwnerScope, registryHost string, profiles map[strin
 
 func (a wireAddress) project() OwnerProject {
 	return OwnerProject{AccountID: a.AccountID, ProjectID: a.ProjectID}
+}
+
+func (o *manifestOwner) requestScope(request manifestRequest) (ownerScope, bool) {
+	if IsApplicationRepository(request.Items[0].Repository) {
+		repository, valid := ApplicationRepository(store.Address(request.Address))
+		if !valid || o.applicationScope.profileID == "" {
+			return ownerScope{}, false
+		}
+		for _, item := range request.Items {
+			if item.Repository != repository {
+				return ownerScope{}, false
+			}
+		}
+		return o.applicationScope, true
+	}
+	scope, known := o.environments[request.Address]
+	if !known {
+		scope, known = o.projects[request.Address.project()]
+	}
+	return scope, known && scope.allows(request.Items)
 }
 
 func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -235,12 +282,9 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid manifest request", http.StatusBadRequest)
 		return
 	}
-	scope, known := o.environments[request.Address]
-	if !known {
-		scope, known = o.projects[request.Address.project()]
-	}
+	scope, known := o.requestScope(request)
 	if request.InstallationID != o.installationID || request.RegistryID != o.registryID ||
-		!known || request.PlatformProfileID != scope.profileID || !scope.allows(request.Items) {
+		!known || request.PlatformProfileID != scope.profileID {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}

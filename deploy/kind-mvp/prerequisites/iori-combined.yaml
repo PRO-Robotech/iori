@@ -50,7 +50,7 @@ proxy:
 registryOwner:
   enabled: true
   registryId: zot
-  emptyScopes: true
+  applicationProfileId: amd64
   scopes: []
   projectScopes: []
   profiles:

@@ -32,6 +32,8 @@ type registryOwnerConfiguration struct {
 	Scopes         []registryOwnerScope       `json:"scopes"`
 	ProjectScopes  []registryOwnerProject     `json:"projectScopes,omitempty"`
 	Attestations   []registryOwnerAttestation `json:"trustedBuildPolicies,omitempty"`
+
+	ApplicationProfileID string `json:"applicationProfileId,omitempty"`
 }
 
 type registryOwnerAttestation struct {
@@ -141,7 +143,8 @@ func OpenRegistryOwner(path string) (*http.Server, func(), error) {
 	handler, err := registry.NewOwner(registry.OwnerConfig{
 		InstallationID: cfg.InstallationID, CallerURI: cfg.CallerURI, RegistryID: cfg.RegistryID,
 		Timeout: cfg.Timeout.Value(), Profiles: profiles, EmptyScopes: cfg.EmptyScopes,
-		Environments: scopes, Projects: projects, Attestations: attestations,
+		ApplicationProfileID: cfg.ApplicationProfileID,
+		Environments:         scopes, Projects: projects, Attestations: attestations,
 	}, backend)
 	if err != nil {
 		backend.Close()

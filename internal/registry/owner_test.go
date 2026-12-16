@@ -345,6 +345,102 @@ func TestManifestOwnerProjectScopes(t *testing.T) {
 	}
 }
 
+func TestManifestOwnerApplicationRepositories(t *testing.T) {
+	address := store.Address{AccountID: "acc0123456789abcdefg", ProjectID: "prj0123456789abcdefg",
+		ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg"}
+	const repo = "iori/apps/acc0123456789abcdefg/prj0123456789abcdefg/iap-0123456789abcdefg"
+	const legacyRepo = "iori/apps-fixture/image"
+	legacyAddress := address
+	legacyAddress.EnvironmentID = "ien-1123456789abcdefg"
+	config := ownerConfiguration()
+	config.ApplicationProfileID = "initial"
+	config.Profiles["other"] = PlatformProfile{Platforms: []string{"linux/amd64"}}
+	config.Environments = map[store.Address]OwnerScope{
+		legacyAddress: {PlatformProfileID: "initial", Repositories: []string{legacyRepo}},
+	}
+	var reads int
+	backend := ownerBackendFixture{check: func(_ context.Context, item manifestItem, profile PlatformProfile) manifestResult {
+		reads++
+		if !slices.Equal(profile.Platforms, []string{"linux/amd64"}) {
+			t.Fatal("OCI read used the wrong platform profile")
+		}
+		return manifestResult{ItemID: item.ItemID, Result: ociMismatch}
+	}}
+	handler, err := newManifestOwner(config, backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verified := ownerVerifiedTLS(t, ownerCaller)
+	for _, test := range []struct {
+		name   string
+		change func(*manifestRequest)
+		want   int
+	}{
+		{name: "new environment", want: http.StatusOK},
+		{name: "other new environment of same application", want: http.StatusOK, change: func(r *manifestRequest) {
+			r.Address.EnvironmentID = "ien-2123456789abcdefg"
+		}},
+		{name: "same address with existing legacy scope", want: http.StatusOK, change: func(r *manifestRequest) {
+			r.Address = addressFromStore(legacyAddress)
+		}},
+		{name: "separate legacy repository", want: http.StatusOK, change: func(r *manifestRequest) {
+			r.Address = addressFromStore(legacyAddress)
+			r.Items[0].Repository = legacyRepo
+		}},
+		{name: "another account", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address.AccountID = "acc1123456789abcdefg"
+		}},
+		{name: "another project", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address.ProjectID = "prj1123456789abcdefg"
+		}},
+		{name: "another application", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address.ApplicationID = "iap-1123456789abcdefg"
+		}},
+		{name: "non-native environment ID", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address.EnvironmentID = "legacy-env"
+		}},
+		{name: "wrong platform profile", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.PlatformProfileID = "other"
+		}},
+		{name: "noncanonical repository suffix", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Items[0].Repository += "/child"
+		}},
+		{name: "legacy item after native item", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address = addressFromStore(legacyAddress)
+			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: legacyRepo, Digest: requestedDigest})
+		}},
+		{name: "native item after legacy item", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address = addressFromStore(legacyAddress)
+			r.Items[0].Repository = legacyRepo
+			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: repo, Digest: requestedDigest})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := ownerManifestRequest()
+			request.Address = addressFromStore(address)
+			request.Items[0].Repository = repo
+			if test.change != nil {
+				test.change(&request)
+			}
+			reads = 0
+			w := serveManifestOwner(t, handler, ownerRequestJSON(t, request), verified)
+			if w.Code != test.want {
+				t.Fatalf("manifest owner returned %d, want %d", w.Code, test.want)
+			}
+			if test.want != http.StatusOK {
+				if reads != 0 {
+					t.Fatalf("denied batch read %d OCI manifests", reads)
+				}
+				return
+			}
+			response, err := decodeReply(w.Body.Bytes())
+			if reads != len(request.Items) || err != nil || response.Address != request.Address {
+				t.Fatalf("application response lost exact OCI reads or address: %d reads, %v, %v", reads, response.Address, err)
+			}
+		})
+	}
+}
+
 func TestManifestOwnerExplicitEmptyScopes(t *testing.T) {
 	backend := ownerBackendFixture{check: func(context.Context, manifestItem, PlatformProfile) manifestResult {
 		t.Fatal("empty manifest scope reached the OCI reader")
@@ -376,6 +472,23 @@ func TestManifestOwnerRejectsInvalidScopes(t *testing.T) {
 			c.Environments = nil
 			c.Projects = map[OwnerProject]OwnerScope{project: scope}
 			c.EmptyScopes = true
+		}},
+		{"empty mode with application profile", func(c *OwnerConfig) {
+			c.Environments = nil
+			c.ApplicationProfileID, c.EmptyScopes = "initial", true
+		}},
+		{"unknown application profile", func(c *OwnerConfig) {
+			c.ApplicationProfileID = "other"
+		}},
+		{"malformed application profile", func(c *OwnerConfig) {
+			c.ApplicationProfileID = "initial/other"
+		}},
+		{"reserved repository in environment scope", func(c *OwnerConfig) {
+			c.Environments[testAddress] = OwnerScope{PlatformProfileID: "initial", Repositories: []string{"iori/apps/example"}}
+		}},
+		{"reserved repository in project scope", func(c *OwnerConfig) {
+			c.Environments = nil
+			c.Projects = map[OwnerProject]OwnerScope{project: {PlatformProfileID: "initial", Repositories: []string{"iori/apps/example"}}}
 		}},
 		{"overlapping environment and project", func(c *OwnerConfig) {
 			c.Projects = map[OwnerProject]OwnerScope{project: scope}

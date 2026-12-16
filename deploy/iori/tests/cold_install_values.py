@@ -58,7 +58,8 @@ class ColdInstallValues(unittest.TestCase):
         self.assertEqual(values["api"]["database"], {
             "kindGenesis": True, "connectionSecret": "iori-db-runtime-connection", "caSecret": "iori-postgres-ca",
         })
-        self.assertTrue(values["registryOwner"]["emptyScopes"])
+        self.assertNotIn("emptyScopes", values["registryOwner"])
+        self.assertEqual(values["registryOwner"]["applicationProfileId"], "amd64")
         self.assertEqual(values["registryOwner"]["scopes"], [])
         self.assertEqual(values["registryOwner"]["projectScopes"], [])
 

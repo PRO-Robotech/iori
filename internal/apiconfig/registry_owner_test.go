@@ -26,15 +26,21 @@ func TestOpenRegistryOwnerScopeProfiles(t *testing.T) {
 	certificate, key := writeTLSFiles(t, directory)
 	project := registryOwnerProject{AccountID: "account", ProjectID: "project", ProfileID: "default", Repositories: []string{"team/image"}}
 	for _, test := range []struct {
-		name     string
-		empty    bool
-		projects []registryOwnerProject
-		wantErr  string
+		name        string
+		empty       bool
+		application any
+		projects    []registryOwnerProject
+		wantErr     string
 	}{
 		{name: "empty owner", empty: true},
 		{name: "project owner", projects: []registryOwnerProject{project}},
+		{name: "application owner", application: "default"},
+		{name: "application and project owner", application: "default", projects: []registryOwnerProject{project}},
 		{name: "missing scopes", wantErr: "explicit emptyScopes"},
 		{name: "conflicting empty mode", empty: true, projects: []registryOwnerProject{project}, wantErr: "explicit emptyScopes"},
+		{name: "conflicting empty and application profile", empty: true, application: "default", wantErr: "explicit emptyScopes"},
+		{name: "unknown application profile", application: "other", wantErr: "known platform profile"},
+		{name: "non-string application profile", application: 10, wantErr: "applicationProfileId has an invalid JSON type"},
 		{name: "duplicate project", projects: []registryOwnerProject{project, project}, wantErr: "unique project scopes"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -47,6 +53,9 @@ func TestOpenRegistryOwnerScopeProfiles(t *testing.T) {
 			}
 			if test.empty {
 				input["emptyScopes"] = true
+			}
+			if test.application != nil {
+				input["applicationProfileId"] = test.application
 			}
 			if test.projects != nil {
 				input["projectScopes"] = test.projects

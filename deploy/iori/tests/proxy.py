@@ -260,6 +260,42 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn(("Deployment", "iori-proxy"), standalone)
         self.assertEqual(standalone["RoleBinding", "iori-route-reference"]["subjects"][0]["name"], "iori-route-reference")
 
+    def test_application_registry_profile_preserves_the_read_only_proxy(self):
+        values = provider_values()
+        registry = values["registryOwner"]
+        registry.pop("emptyScopes")
+        registry["applicationProfileId"] = "amd64"
+        docs = self.render(values)
+        spec = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
+        volumes = {volume["name"]: volume for volume in spec["volumes"]}
+        sources = volumes["registry"]["projected"]["sources"]
+        material = docs["Secret", sources[0]["secret"]["name"]]
+        config = json.loads(b64decode(material["data"]["config.json"]))
+        self.assertEqual(config["applicationProfileId"], "amd64")
+        self.assertFalse(config["emptyScopes"])
+        self.assertEqual(config["scopes"], [])
+        self.assertEqual(config["projectScopes"], [])
+        self.assertEqual(config["upstream"]["username"], "iori-reader")
+        self.assertNotIn(("Deployment", "iori-registry-owner"), docs)
+
+    def test_application_registry_profile_rejects_conflicts_and_reserved_repositories(self):
+        for profile, empty, expected in (
+            ("amd64", True, "explicit emptyScopes without either"),
+            ("unknown", False, "known platform profile"),
+            ("amd64/other", False, "valid profile ID"),
+            (42, False, "must be a string"),
+        ):
+            with self.subTest(profile=profile, empty=empty):
+                values = provider_values()
+                values["registryOwner"].update(applicationProfileId=profile, emptyScopes=empty)
+                self.render(values, expected=expected, server=False)
+        for scopes in ("scopes", "projectScopes"):
+            with self.subTest(scopes=scopes):
+                values = provider_values()
+                values["registryOwner"].update(applicationProfileId="amd64", emptyScopes=False)
+                values["registryOwner"][scopes] = [{"repositories": ["iori/apps/foreign"]}]
+                self.render(values, expected="reserves iori/apps/ for application repositories", server=False)
+
     def test_refuses_mixed_images_empty_proxy_or_missing_zot(self):
         values = provider_values()
         mismatch = deepcopy(values)
@@ -1343,6 +1379,7 @@ class ProxyRenderTests(unittest.TestCase):
 
     def test_one_iori_release_has_five_workloads_and_projects_only_cli_ids_to_proxy_main(self):
         values = self.install_vault_fixture()
+        values["registryOwner"].pop("emptyScopes")
         self.enable_cli_login_fixture(values)
         self.enable_admin_and_cold_controller_fixture(values)
         wal_caller = {
@@ -1492,6 +1529,7 @@ class ProxyRenderTests(unittest.TestCase):
 
     def test_registration_login_shares_the_api_pod_and_serves_only_login(self):
         values = self.install_vault_fixture(workload_contracts=True)
+        values["registryOwner"].pop("emptyScopes")
         config = self.enable_registration_login_fixture(values)
         values["vaultRoute"].pop("bodyKeyBase64")
         docs = self.render(values, release="iori", base_values=KIND)

@@ -14,15 +14,45 @@
 {{- if not (kindIs "bool" $owner.emptyScopes) -}}
 {{- fail "registryOwner.emptyScopes must be a boolean" -}}
 {{- end -}}
+{{- $applicationProfile := $owner.applicationProfileId -}}
+{{- if not (kindIs "string" $applicationProfile) -}}
+{{- fail "registryOwner.applicationProfileId must be a string" -}}
+{{- end -}}
+{{- if and $applicationProfile (not (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` $applicationProfile)) -}}
+{{- fail "registryOwner.applicationProfileId must be a valid profile ID" -}}
+{{- end -}}
 {{- if not (and (kindIs "slice" $owner.scopes) (kindIs "slice" $owner.projectScopes)) -}}
 {{- fail "registryOwner.scopes and registryOwner.projectScopes must be lists" -}}
 {{- end -}}
 {{- $scopes := $owner.scopes -}}
 {{- $projectScopes := $owner.projectScopes -}}
-{{- if eq $owner.emptyScopes (or (gt (len $scopes) 0) (gt (len $projectScopes) 0)) -}}
-{{- fail "registryOwner requires scopes or projectScopes, or explicit emptyScopes with both lists empty" -}}
+{{- $hasScopes := or (ne $applicationProfile "") (gt (len $scopes) 0) (gt (len $projectScopes) 0) -}}
+{{- if eq $owner.emptyScopes $hasScopes -}}
+{{- fail "registryOwner requires scopes, applicationProfileId, or explicit emptyScopes without either" -}}
 {{- end -}}
 {{- $profiles := required "registryOwner.profiles are required" $owner.profiles -}}
+{{- if not (kindIs "map" $profiles) -}}
+{{- fail "registryOwner.profiles must be a map" -}}
+{{- end -}}
+{{- if and $applicationProfile (not (hasKey $profiles $applicationProfile)) -}}
+{{- fail "registryOwner.applicationProfileId requires a known platform profile" -}}
+{{- end -}}
+{{- range $scope := concat $scopes $projectScopes -}}
+  {{- if not (kindIs "map" $scope) -}}
+  {{- fail "registryOwner static scopes must be objects" -}}
+  {{- end -}}
+  {{- if not (kindIs "slice" $scope.repositories) -}}
+  {{- fail "registryOwner static scopes require a list of repositories" -}}
+  {{- end -}}
+  {{- range $repository := $scope.repositories -}}
+    {{- if not (kindIs "string" $repository) -}}
+    {{- fail "registryOwner static repositories must be strings" -}}
+    {{- end -}}
+    {{- if hasPrefix "iori/apps/" $repository -}}
+    {{- fail "registryOwner reserves iori/apps/ for application repositories" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $files := deepCopy ($owner.materialFiles | default dict) -}}
 {{- $keys := list "tls.crt" "tls.key" "client-ca.crt" -}}
 {{- if not (and (kindIs "map" $files) (eq (len $files) (len $keys))) -}}
@@ -46,6 +76,9 @@
   "listen" (dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $mount)
       "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount))
   "upstream" $zot.config -}}
+{{- if $applicationProfile -}}
+{{- $_ := set $config "applicationProfileId" $applicationProfile -}}
+{{- end -}}
 {{- $zot := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-zot"))
                  "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot")) -}}
 {{- $egress := list (dict "to" (list $zot) "ports" (list (dict "protocol" "TCP" "port" 5000))) -}}

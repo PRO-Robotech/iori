@@ -26,15 +26,17 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 const (
-	readEnvironment = "v_readenvironment"
-	writeSpec       = "v_writespec"
-	requestDatabase = "v_requestdatabase"
+	readEnvironment    = "v_readenvironment"
+	writeSpec          = "v_writespec"
+	requestDatabase    = "v_requestdatabase"
+	useImageRepository = "v_useimagerepository"
 )
 
 var (
@@ -523,6 +525,9 @@ func (s *Service) authorizeDatabaseRequests(ctx context.Context, actor access.Ac
 func (s *Service) validateSpecReferences(ctx context.Context, actor access.Actor, env store.Environment, input, normalized *ioriv1.ApplicationSpec,
 	rpc, prefix string,
 ) (time.Time, error) {
+	if err := s.authorizeApplicationImages(ctx, actor, env.Address, normalized); err != nil {
+		return time.Time{}, err
+	}
 	usableUntil, err := s.checkImages(ctx, env, input, normalized, prefix)
 	if err != nil {
 		return time.Time{}, err
@@ -537,6 +542,37 @@ func (s *Service) validateSpecReferences(ctx context.Context, actor access.Actor
 		return time.Time{}, apierror.Dependency()
 	}
 	return usableUntil, nil
+}
+
+// authorizeApplicationImages runs on the normalized spec and the confirmed
+// environment address, before requesting any manifest metadata.
+func (s *Service) authorizeApplicationImages(ctx context.Context, actor access.Actor, address store.Address, normalized *ioriv1.ApplicationSpec) error {
+	repository, valid := registry.ApplicationRepository(address)
+	needsAccess := false
+	for _, component := range normalized.GetComponents() {
+		image, err := spec.ParseImage(component.GetImage())
+		if err != nil {
+			return apierror.Internal()
+		}
+		if !registry.IsApplicationRepository(image.Repository) {
+			continue
+		}
+		if !valid || image.Repository != repository {
+			return apierror.Forbidden()
+		}
+		needsAccess = true
+	}
+	if !needsAccess {
+		return nil
+	}
+	allowed, err := s.authority.Check(ctx, actor, "iori_application:"+address.ApplicationID, useImageRepository)
+	if err != nil {
+		return authorityErrorFrom(err, apierror.SourceKaname)
+	}
+	if !allowed {
+		return apierror.Forbidden()
+	}
+	return nil
 }
 
 func (s *Service) compareReceipt(address store.Address, input *ioriv1.ReplaceSpecInput, receipt *store.Receipt) error {

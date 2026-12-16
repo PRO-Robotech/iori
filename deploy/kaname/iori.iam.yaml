@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 6
+revision: 7
 resources:
   - name: application
     objectType: iori_application
@@ -16,6 +16,7 @@ resources:
       - {name: readDraft, class: readdraft, from: [parent]}
       - {name: reserveEnvironment, class: reserveenvironment, from: [parent]}
       - {name: supportDraft, class: supportdraft, from: [parent]}
+      - {name: useImageRepository, class: useimagerepository, from: [parent]}
   - name: environment
     objectType: iori_environment
     parents: [{name: parent, type: iori_application}]
@@ -103,6 +104,13 @@ roles:
             classes: [deletesecret, readsecret, readsecretvalue, updatesecret, usesecret]
           - resources: [config]
             classes: [deleteconfig, readconfig, readconfigvalues, updateconfig, useconfig]
+  - id: iori.image_user
+    description: Use images from a selected application repository
+    tier: {tierType: iam.cluster, tierId: cluster_root}
+    rules:
+      - module: iori
+        resources: [application]
+        classes: [useimagerepository]
   - id: iori.controller
     description: Read an assigned environment target and report reconciliation
     tier: {tierType: iam.cluster, tierId: cluster_root}

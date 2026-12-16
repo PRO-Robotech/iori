@@ -538,7 +538,10 @@ paths:
     post:
       operationId: EnvironmentService_ValidateSpec
       summary: Проверить декларацию без сохранения
-      description: Новая заявка на БД требует доступного класса и права requestDatabase на этом Environment.
+      description: >
+        Образ из управляемого OCI-репозитория требует useImageRepository на
+        Application этого Environment. Новая заявка на БД требует доступного
+        класса и права requestDatabase на этом Environment.
       x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ValidateSpec
       x-kaname-action: writeSpec
       x-kaname-permission: iori.environments.validateSpec
@@ -592,7 +595,12 @@ paths:
     post:
       operationId: EnvironmentService_ReplaceSpec
       summary: Условно сохранить декларацию и квитанцию
-      description: Новая заявка на БД требует доступного класса и права requestDatabase на этом Environment. Сохранение ранее принятых заявок требует обычного права записи декларации.
+      description: >
+        Перед сохранением нового намерения ссылка на управляемый OCI-репозиторий
+        требует useImageRepository на Application этого Environment. Новая
+        заявка на БД требует доступного класса и права requestDatabase на этом
+        Environment. Сохранение ранее принятых заявок требует обычного права
+        записи декларации.
       x-proto-rpc: kacho.cloud.iori.v1.EnvironmentService/ReplaceSpec
       x-kaname-action: writeSpec
       x-kaname-permission: iori.environments.replaceSpec
