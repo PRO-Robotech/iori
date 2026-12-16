@@ -6,6 +6,10 @@
     "profile"
   ],
   "properties": {
+    "global": {
+      "type": "object",
+      "maxProperties": 0
+    },
     "profile": {
       "type": "string",
       "enum": [
