@@ -153,6 +153,7 @@ import time
 
 
 RUN = Path("/etc/iori-run")
+KUBE = Path("/etc/iori-kube")
 sys.path.insert(0, str(RUN))
 import verify_jwt_profile
 
@@ -255,8 +256,8 @@ def main():
     release = os.environ["IORI_PROJECTION_RELEASE"]
     digest = os.environ["IORI_PROJECTION_INPUT_DIGEST"]
     host = os.environ["IORI_PROJECTION_KUBE_IP"]
-    kube_trust = ssl.create_default_context(cafile=native.KUBE / "ca.crt")
-    headers = {"Authorization": "Bearer " + (native.KUBE / "token").read_text().strip()}
+    kube_trust = ssl.create_default_context(cafile=KUBE / "ca.crt")
+    headers = {"Authorization": "Bearer " + (KUBE / "token").read_text().strip()}
     receipt = read_receipt(host, kube_trust, headers, release, digest)
     serialized = receipt_profile(receipt)
     if serialized is None:

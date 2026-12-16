@@ -6,11 +6,14 @@ from copy import deepcopy
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 import unittest
+from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 
 import yaml
@@ -1174,6 +1177,44 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn("params.spec.generation == '1' && params.spec.active", conditions)
         self.assertIn("!has(oldObject.spec.ingress) || size(oldObject.spec.ingress) == 0", conditions)
         self.assertIn("object.spec.ingress[0].ports[0].port == 5432", conditions)
+
+    def test_openbao_readback_publisher_reads_kubernetes_credentials_from_mount(self):
+        docs = self.render(self.install_vault_fixture(), release="iori")
+        scripts = docs["ConfigMap", "iori-vault-projection-readback-scripts"]["data"]
+        readback, = docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]["initContainers"]
+        mounts = {mount["name"]: mount["mountPath"] for mount in readback["volumeMounts"]}
+        env = {entry["name"]: entry["value"] for entry in readback["env"]}
+        with TemporaryDirectory(dir=self.work.name) as directory:
+            root = Path(directory)
+            run, trust, kube = (root / name for name in ("run", "trust", "kube"))
+            for mount in (run, trust, kube):
+                mount.mkdir()
+            for name in ("verify-projection.py", "verify_jwt_profile.py"):
+                (run / name).write_text(scripts[name])
+            (trust / "expected.json").write_text("{}")
+            (trust / "openbao.crt").write_text("-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n")
+            (kube / "token").write_text("fixture-token\n")
+            source = scripts["publish.py"].replace(mounts["verifier-scripts"], str(run))
+            source = source.replace(mounts["verifier-kubernetes"], str(kube))
+            publisher = {"__name__": "publication_fixture"}
+            with patch.object(sys, "path", sys.path.copy()), patch.dict(sys.modules), patch.dict(os.environ, env):
+                exec(source, publisher)
+                native = publisher["native"]
+                context = object()
+                receipt_read = Mock(side_effect=StopIteration)
+                with (
+                    patch.object(native, "TRUST", trust),
+                    patch.object(native, "certificate_parts", return_value=(None, b"fixture", None)),
+                    patch.object(publisher["ssl"], "create_default_context", return_value=context) as trust_from,
+                    patch.dict(publisher, {"read_receipt": receipt_read}),
+                ):
+                    with self.assertRaises(StopIteration):
+                        publisher["main"]()
+                trust_from.assert_called_once_with(cafile=kube / "ca.crt")
+                receipt_read.assert_called_once_with(
+                    env["IORI_PROJECTION_KUBE_IP"], context, {"Authorization": "Bearer fixture-token"},
+                    env["IORI_PROJECTION_RELEASE"], env["IORI_PROJECTION_INPUT_DIGEST"],
+                )
 
     def test_one_iori_release_serves_vault_proof_after_genesis_and_keeps_acl_separate(self):
         values = self.install_vault_fixture()
