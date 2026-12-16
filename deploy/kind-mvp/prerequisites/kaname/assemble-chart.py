@@ -77,7 +77,8 @@ def assemble(repository, output):
                                   ("Migration sidecar", "migration-sidecar.patch"),
                                   ("Publication lifecycle", "publication-lifecycle.patch"),
                                   ("Kind PostgreSQL mTLS", "postgres-mtls.patch"),
-                                  ("Native migration readiness", "native-migration.patch")):
+                                  ("Native migration readiness", "native-migration.patch"),
+                                  ("Kind signing Agent socket", "private-agent-socket.patch")):
             patch = HERE / "patches" / filename
             subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)

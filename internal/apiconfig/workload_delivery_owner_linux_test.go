@@ -85,8 +85,13 @@ func TestWorkloadDeliveryOwnerPodListenerUsesServerOnlyTLS13(t *testing.T) {
 		server.TLSConfig.ClientCAs != nil || !server.TLSConfig.SessionTicketsDisabled ||
 		!server.Protocols.HTTP1() || server.Protocols.HTTP2() || server.Protocols.UnencryptedHTTP2() ||
 		server.MaxHeaderBytes != 8<<10 || server.ReadHeaderTimeout <= 0 || server.ReadTimeout != workloaddelivery.MaxPrepareDuration ||
-		server.WriteTimeout <= server.ReadTimeout {
+		server.WriteTimeout != workloaddelivery.MaxPrepareDuration+2*time.Second {
 		t.Fatal("unexpected workload delivery listener bounds")
+	}
+	cfg.NativeObservation = &nativeVaultWorkloadObservation{}
+	native, err := cfg.listener()
+	if err != nil || native.ReadTimeout != server.ReadTimeout || native.WriteTimeout != workloaddelivery.MaxDeploymentPrepareDuration+2*time.Second {
+		t.Fatal("native delivery must budget both approvals without extending the request body deadline")
 	}
 	server.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if len(r.TLS.PeerCertificates) != 0 {

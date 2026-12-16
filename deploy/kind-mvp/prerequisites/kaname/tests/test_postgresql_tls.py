@@ -35,7 +35,9 @@ def resources(result):
 
 class PostgreSQLTLS(unittest.TestCase):
     def test_current_chart_has_no_inline_login_or_tls_generation(self):
-        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.12.tgz")
+        chart = yaml.safe_load((SOURCE / "Chart.yaml").read_text())
+        package = Path(os.environ.get("KANAME_INSTALLATION_CHART")
+                       or PACKAGES / f'{chart["name"]}-{chart["version"]}.tgz')
         with tarfile.open(package) as archive:
             names = archive.getnames()
             self.assertFalse([name for name in names if name.endswith((".sh", ".py"))])

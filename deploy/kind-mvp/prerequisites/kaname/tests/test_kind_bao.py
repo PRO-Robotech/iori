@@ -213,6 +213,9 @@ class KindBaoTest(unittest.TestCase):
         self.assertEqual(volumes["bao-keys"]["emptyDir"]["medium"], "Memory")
         for mount, consumers in {
             "bao-agent-auth": ["openbao-agent"], "bao-agent-config": ["openbao-agent"],
+            "bao-private-agent-auth": ["openbao-private-agent"],
+            "bao-private-agent-config": ["openbao-private-agent"],
+            "bao-private": ["openbao-private-agent", "kaname"],
             "receipt-kube": ["claim-receipt", "publish-receipt"], "bao-keys": ["openbao-agent", "kaname"],
             "iori-hook": ["install-kaname-hook", "migrate", "publish-catalog", "complete-publication", "kaname"],
         }.items():
@@ -252,6 +255,66 @@ class KindBaoTest(unittest.TestCase):
         for name in ("jwks-encryption", "second-factor-encryption"):
             self.assertIn(f'contents = "{{{{ with secret \\"platform-secrets/data/prt-kaname/{name}/v1\\" }}}}{{{{ .Data.data.value }}}}{{{{ end }}}}"', hcl)
             self.assertIn(f'destination = "/var/run/kaname/bao-keys/{name}.key"', hcl)
+
+    def test_signing_agent_uses_only_the_private_socket_and_its_own_token(self):
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        docs = {(doc["kind"], doc["metadata"]["name"]): doc for doc in resources(rendered)}
+        spec = docs["Deployment", "kaname"]["spec"]["template"]["spec"]
+        agents = {container["name"]: container for container in spec["initContainers"]}
+        reader = agents["openbao-agent"]
+        signing_agent = agents["openbao-private-agent"]
+        self.assertNotIn("restartPolicy", reader)
+        self.assertEqual(signing_agent["restartPolicy"], "Always")
+        self.assertEqual(signing_agent["image"], reader["image"])
+        self.assertEqual(signing_agent["command"], ["/usr/bin/bao"])
+        self.assertEqual(signing_agent["args"], ["agent", "-config=/etc/iori/bao-private-agent/agent.hcl"])
+        self.assertEqual(signing_agent["securityContext"], {
+            "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+            "capabilities": {"drop": ["ALL"]},
+        })
+        self.assertTrue(spec["securityContext"]["runAsNonRoot"])
+        self.assertFalse(spec.get("shareProcessNamespace", False))
+        self.assertFalse({"ports", "startupProbe", "readinessProbe", "livenessProbe"} & signing_agent.keys())
+        volumes = {volume["name"]: volume for volume in spec["volumes"]}
+        self.assertEqual(volumes["bao-private-agent-auth"]["projected"], {
+            "defaultMode": 0o440, "sources": [{"serviceAccountToken": {
+                "audience": "iori://kind/kaname-signing", "path": "token", "expirationSeconds": 600,
+            }}],
+        })
+        self.assertEqual(volumes["bao-private-agent-config"]["projected"]["sources"], [
+            {"configMap": {"name": "kaname-bao-private-agent-config",
+                           "items": [{"key": "agent.hcl", "path": "agent.hcl"}]}},
+            {"configMap": {"name": "kaname-bao-agent-config",
+                           "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
+        ])
+        self.assertEqual(volumes["bao-private"]["emptyDir"], {"medium": "Memory", "sizeLimit": "1Mi"})
+        self.assertCountEqual(signing_agent["volumeMounts"], [
+            {"name": "bao-private-agent-config", "mountPath": "/etc/iori/bao-private-agent", "readOnly": True},
+            {"name": "bao-private-agent-auth", "mountPath": "/var/run/iori/bao-private-agent-auth", "readOnly": True},
+            {"name": "bao-private", "mountPath": "/var/run/kaname/bao-private"},
+        ])
+        kaname = next(container for container in spec["containers"] if container["name"] == "kaname")
+        self.assertIn({"name": "bao-private", "mountPath": "/var/run/kaname/bao-private", "readOnly": True},
+                      kaname["volumeMounts"])
+        self.assertEqual(kaname["readinessProbe"]["httpGet"]["path"], "/readyz")
+        config = docs["ConfigMap", "kaname-bao-private-agent-config"]
+        self.assertTrue(config["immutable"])
+        self.assertEqual(set(config["data"]), {"agent.hcl"})
+        hcl = config["data"]["agent.hcl"]
+        self.assertEqual(hcl.count('listener "'), 1)
+        for setting in (
+            'log_level = "error"', 'address = "https://openbao.prt-openbao.svc.cluster.local:8200"',
+            'ca_cert = "/etc/iori/bao-private-agent/ca.crt"', "tls_skip_verify = false", "num_retries = -1",
+            'method "kubernetes"', 'mount_path = "auth/k8s-kind"', 'role = "kaname-signing"',
+            'token_path = "/var/run/iori/bao-private-agent-auth/token"', 'use_auto_auth_token = "force"',
+            'listener "unix"', 'address = "/var/run/kaname/bao-private/agent.sock"',
+            'socket_mode = "0600"', 'socket_user = "65532"', 'socket_group = "65532"',
+            "tls_disable = true", "require_request_header = true",
+        ):
+            self.assertIn(setting, hcl)
+        for setting in ("sink ", "cache ", "template ", "exit_after_auth", "enable_quit"):
+            self.assertNotIn(setting, hcl)
 
     def check_postgres_dsn(self, dsn, role):
         uri = urlsplit(dsn)

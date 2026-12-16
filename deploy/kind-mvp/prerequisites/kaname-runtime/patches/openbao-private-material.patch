@@ -1,0 +1,1333 @@
+diff --git a/cmd/kaname/signing.go b/cmd/kaname/signing.go
+index 45c94499f2ab40f29b670d56cfdc60ee791d0d2b..9d5da8150879acbd7955b8e4642a030c60d7dcb1 100644
+--- a/cmd/kaname/signing.go
++++ b/cmd/kaname/signing.go
+@@ -21,6 +21,7 @@ import (
+ 	"github.com/PRO-Robotech/corelib/tokenpolicy"
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/api/signingkeys"
+ 	"github.com/PRO-Robotech/kaname/internal/apps/kaname/config"
++	"github.com/PRO-Robotech/kaname/internal/baokeys"
+ 	"github.com/PRO-Robotech/kaname/internal/domain"
+ 	"github.com/PRO-Robotech/kaname/internal/keywrap"
+ 	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
+@@ -76,7 +77,7 @@ func buildTokenSigningAt(
+ 	// уже записанное, и на несовпадении ОТКАЗЫВАЕТ В СТАРТЕ (задача kacho#1062).
+ 	// Имя ручки приписывается тут, а не в ключнице: use-case конфигурации не
+ 	// знает, а оператору без имени ручки чинить нечего.
+-	if err := keystore.EnsureSigningKey(ctx); err != nil {
++	if err := kanamepg.WithSigningBootstrap(ctx, pool, keystore.EnsureSigningKey); err != nil {
+ 		return nil, nil, signingKeyStartupRefusal(cfg.AuthN, err)
+ 	}
+ 
+@@ -151,8 +152,9 @@ func buildKeystoreAt(
+ 
+ 	repo := kanamepg.NewSigningKeyRepo(pool)
+ 	keystore, err := signingkeys.New(signingkeys.Config{
+-		Algorithm:   alg,
+-		KeyLifetime: ts.KeyLifetime,
++		PrivateStore: baokeys.New(),
++		Algorithm:    alg,
++		KeyLifetime:  ts.KeyLifetime,
+ 		// Отсрочка снятия ВЫЧИСЛЕНА из объявленных слагаемых, а не выбрана
+ 		// здесь: смена любого из них без пересмотра отсрочки роняет гейт.
+ 		RemovalGrace:  tokenpolicy.KeyRemovalGrace,
+diff --git a/internal/apps/kaname/api/signingkeys/bao_store_test.go b/internal/apps/kaname/api/signingkeys/bao_store_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..3554ec7e574fa64d64843710076b40d4730656f9
+--- /dev/null
++++ b/internal/apps/kaname/api/signingkeys/bao_store_test.go
+@@ -0,0 +1,125 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package signingkeys_test
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"errors"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/stretchr/testify/require"
++
++	"github.com/PRO-Robotech/corelib/tokenpolicy"
++	"github.com/PRO-Robotech/kaname/internal/apps/kaname/api/signingkeys"
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	"github.com/PRO-Robotech/kaname/internal/keywrap"
++)
++
++type privateRecords struct {
++	records     map[string][]byte
++	forgotten   map[string]bool
++	unavailable bool
++	rejectRead  bool
++}
++
++func recordID(wrapped []byte) []byte {
++	return fmt.Appendf(nil, "bao:jwt:v1:%x", sha256.Sum256(wrapped))
++}
++
++func (s *privateRecords) Put(_ context.Context, kid string, wrapped []byte) ([]byte, error) {
++	if s.unavailable || len(s.records[kid]) != 0 {
++		return nil, errors.New("fixture write refused")
++	}
++	s.records[kid] = bytes.Clone(wrapped)
++	return recordID(wrapped), nil
++}
++
++func (s *privateRecords) Get(_ context.Context, kid string, reference []byte) ([]byte, error) {
++	wrapped := s.records[kid]
++	if s.unavailable || s.rejectRead || len(wrapped) == 0 || !bytes.Equal(recordID(wrapped), reference) {
++		return nil, errors.New("fixture read refused")
++	}
++	return bytes.Clone(wrapped), nil
++}
++func (s *privateRecords) Forget(kid string) { s.forgotten[kid] = true }
++
++func withPrivateRecords(t *testing.T, db *memStore, records *privateRecords, seed byte) *signingkeys.Keystore {
++	t.Helper()
++	wrapper, err := keywrap.New(bytes.Repeat([]byte{seed}, keywrap.KeySize))
++	require.NoError(t, err)
++	ks, err := signingkeys.New(signingkeys.Config{
++		PrivateStore: records, Algorithm: domain.SigningAlgES256, KeyLifetime: 90 * 24 * time.Hour,
++		RemovalGrace: tokenpolicy.KeyRemovalGrace, RotationLead: time.Minute, HandoverLimit: time.Minute,
++		StrandedAfter: 2 * time.Minute, Clock: time.Now,
++	}, db, db, wrapper)
++	require.NoError(t, err)
++	return ks
++}
++
++func TestNeverPublishWithoutOpeningTheNewLocator(t *testing.T) {
++	db := newMemStore()
++	records := &privateRecords{records: map[string][]byte{}, forgotten: map[string]bool{}, rejectRead: true}
++	first := withPrivateRecords(t, db, records, 1)
++	require.ErrorIs(t, first.EnsureSigningKey(t.Context()), signingkeys.ErrPrivateStore)
++	require.Empty(t, db.rows)
++	require.Len(t, records.records, 1)
++	require.Len(t, records.forgotten, 1)
++}
++
++func TestPrivateSigningRecordsLifecycle(t *testing.T) {
++	ctx := t.Context()
++	db := newMemStore()
++	records := &privateRecords{records: map[string][]byte{}, forgotten: map[string]bool{}}
++	first := withPrivateRecords(t, db, records, 1)
++	records.unavailable = true
++	require.ErrorIs(t, first.EnsureSigningKey(ctx), signingkeys.ErrPrivateStore)
++	require.Empty(t, db.rows)
++	records.unavailable = false
++	db.activeErr = errors.New("cannot read active signer")
++	require.ErrorIs(t, first.EnsureSigningKey(ctx), db.activeErr)
++	require.Empty(t, records.records)
++	db.activeErr = nil
++	require.NoError(t, first.EnsureSigningKey(ctx))
++	kid := db.activeKID()
++	require.NotEmpty(t, kid)
++	require.Len(t, records.records, 1)
++	require.True(t, bytes.Equal(db.rows[kid].PrivateKeyWrapped, recordID(records.records[string(kid)])))
++	original, err := first.ActiveSigningKey(ctx)
++	require.NoError(t, err)
++	defer clear(original.PrivateKeyPEM)
++	require.NotEmpty(t, original.PrivateKeyPEM)
++	require.False(t, bytes.Contains(records.records[string(kid)], original.PrivateKeyPEM))
++	next := withPrivateRecords(t, db, records, 1)
++	require.NoError(t, next.EnsureSigningKey(ctx))
++	same, err := next.ActiveSigningKey(ctx)
++	require.NoError(t, err)
++	defer clear(same.PrivateKeyPEM)
++	require.Equal(t, kid, same.KID)
++	require.True(t, bytes.Equal(same.PrivateKeyPEM, original.PrivateKeyPEM))
++	require.Len(t, records.records, 1)
++	records.unavailable = true
++	require.ErrorIs(t, next.EnsureSigningKey(ctx), signingkeys.ErrPrivateStore)
++	require.Equal(t, kid, db.activeKID())
++	records.unavailable = false
++	require.ErrorIs(t, withPrivateRecords(t, db, records, 2).EnsureSigningKey(ctx), signingkeys.ErrWrappingKeyMismatch)
++	pub, err := next.Rotate(ctx)
++	require.NoError(t, err)
++	require.NotEqual(t, kid, pub.KID)
++	require.Len(t, records.records, 2)
++	actual := db.rows[pub.KID]
++	mismatch := actual
++	mismatch.PublicKeyPEM = db.rows[kid].PublicKeyPEM
++	db.rows[pub.KID] = mismatch
++	_, err = next.ActiveSigningKey(ctx)
++	require.ErrorIs(t, err, signingkeys.ErrPrivateStore)
++	db.rows[pub.KID] = actual
++	_, err = next.Compromise(ctx, kid, "test-owner")
++	require.NoError(t, err)
++	require.True(t, records.forgotten[string(kid)])
++	require.Equal(t, pub.KID, db.activeKID())
++}
+diff --git a/internal/apps/kaname/api/signingkeys/keystore.go b/internal/apps/kaname/api/signingkeys/keystore.go
+index bc7f8278a3b1e695585454b4e95027e339082550..988dd70a2a9fe5dd44c8911e51f43d46f54067da 100644
+--- a/internal/apps/kaname/api/signingkeys/keystore.go
++++ b/internal/apps/kaname/api/signingkeys/keystore.go
+@@ -27,8 +27,11 @@ package signingkeys
+ 
+ import (
+ 	"context"
++	"crypto"
+ 	"crypto/rand"
++	"crypto/x509"
+ 	"encoding/base32"
++	"encoding/pem"
+ 	"errors"
+ 	"fmt"
+ 	"log/slog"
+@@ -105,8 +108,19 @@ type Wrapper interface {
+ 	Unwrap(wrapped []byte) ([]byte, error)
+ }
+ 
+-// Config — настройка ключницы. Каждое поле обязательно.
++// PrivateStore stores only wrapped material. PostgreSQL retains the public
++// record and an opaque locator. Its ACTIVE selection remains authoritative.
++type PrivateStore interface {
++	Put(context.Context, string, []byte) ([]byte, error)
++	Get(context.Context, string, []byte) ([]byte, error)
++	Forget(string)
++}
++
++var ErrPrivateStore = errors.New("signingkeys: private signing material unavailable")
++
++// Config задаёт параметры ключницы.
+ type Config struct {
++	PrivateStore PrivateStore
+ 	// Algorithm — алгоритм подписи, закрепляемый за порождаемым ключом.
+ 	Algorithm domain.SigningAlgorithm
+ 	// KeyLifetime — срок ключа.
+@@ -254,6 +268,9 @@ func (k *Keystore) Generate(ctx context.Context) (domain.PublishedKey, error) {
+ 		k.failures.Add(1)
+ 		return domain.PublishedKey{}, err
+ 	}
++	if k.cfg.PrivateStore != nil {
++		defer clear(mat.PrivateKeyPEM)
++	}
+ 	if err := signingkeygen.CheckStrength(k.cfg.Algorithm, mat.PublicKeyPEM); err != nil {
+ 		k.failures.Add(1)
+ 		return domain.PublishedKey{}, err
+@@ -264,11 +281,22 @@ func (k *Keystore) Generate(ctx context.Context) (domain.PublishedKey, error) {
+ 		// Причина обёртки наружу не пересказывается: она о материале.
+ 		return domain.PublishedKey{}, fmt.Errorf("signingkeys: wrap generated key: %w", err)
+ 	}
++	if k.cfg.PrivateStore != nil {
++		defer clear(wrapped)
++	}
+ 	kid, err := newKeyID()
+ 	if err != nil {
+ 		k.failures.Add(1)
+ 		return domain.PublishedKey{}, err
+ 	}
++	if storage := k.cfg.PrivateStore; storage != nil {
++		reference, err := storage.Put(ctx, string(kid), wrapped)
++		if err != nil || len(reference) == 0 || ctx.Err() != nil {
++			k.failures.Add(1)
++			return domain.PublishedKey{}, ErrPrivateStore
++		}
++		wrapped = reference
++	}
+ 	now := k.now()
+ 	rec := domain.SigningKeyRecord{
+ 		KID:               kid,
+@@ -279,7 +307,21 @@ func (k *Keystore) Generate(ctx context.Context) (domain.PublishedKey, error) {
+ 		CreatedAt:         now,
+ 		NotAfter:          now.Add(k.cfg.KeyLifetime),
+ 	}
++	if storage := k.cfg.PrivateStore; storage != nil {
++		// Confirm that the assigned locator opens the right private key before
++		// publishing its public half or handing over token issuance.
++		plain, err := k.privateKey(ctx, rec)
++		clear(plain)
++		if err != nil || ctx.Err() != nil {
++			storage.Forget(string(kid))
++			k.failures.Add(1)
++			return domain.PublishedKey{}, ErrPrivateStore
++		}
++	}
+ 	if err := k.writer.Insert(ctx, rec); err != nil {
++		if storage := k.cfg.PrivateStore; storage != nil {
++			storage.Forget(string(kid))
++		}
+ 		k.failures.Add(1)
+ 		return domain.PublishedKey{}, fmt.Errorf("signingkeys: store generated key: %w", err)
+ 	}
+@@ -536,6 +578,9 @@ func (k *Keystore) Compromise(ctx context.Context, kid domain.KeyID, decidedBy s
+ 		k.logger.Warn("signing key declared compromised — it leaves the key set immediately",
+ 			"kid", string(kid), "decided_by", decidedBy)
+ 	}
++	if storage := k.cfg.PrivateStore; storage != nil {
++		storage.Forget(string(kid))
++	}
+ 
+ 	_, aerr := k.reader.Active(ctx)
+ 	switch {
+@@ -672,6 +717,9 @@ func (k *Keystore) SweepRemovable(ctx context.Context) (int, error) {
+ 			return n, err
+ 		}
+ 		k.removed.Add(1)
++		if storage := k.cfg.PrivateStore; storage != nil {
++			storage.Forget(string(rec.KID))
++		}
+ 		n++
+ 		k.logger.Info("signing key removed from the key set", "kid", string(rec.KID))
+ 	}
+@@ -723,9 +771,22 @@ func (k *Keystore) EnsureSigningKey(ctx context.Context) error {
+ 
+ 	rec, aerr := k.reader.Active(ctx)
+ 	if aerr == nil {
++		if k.cfg.PrivateStore != nil {
++			// Read the current row after checking the set. Concurrent rotation
++			// or eviction from a large retired set must not leave the signer cold.
++			plain, err := k.privateKey(ctx, rec)
++			clear(plain)
++			if err != nil {
++				k.failures.Add(1)
++				return err
++			}
++		}
+ 		k.logger.Info("signing key already present", "kid", string(rec.KID))
+ 		return nil
+ 	}
++	if !errors.Is(aerr, iamerr.ErrFailedPrecondition) {
++		return fmt.Errorf("signingkeys: read the active key: %w", aerr)
++	}
+ 	pub, gerr := k.Rotate(ctx)
+ 	if gerr != nil {
+ 		return fmt.Errorf("signingkeys: no signing key and none could be created: %w", gerr)
+@@ -748,7 +809,7 @@ func (k *Keystore) VerifyWrappingKey(ctx context.Context) error {
+ 		k.failures.Add(1)
+ 		return fmt.Errorf("signingkeys: read the key set: %w", err)
+ 	}
+-	if err := k.assertWrappingKeyOpens(set); err != nil {
++	if err := k.assertWrappingKeyOpens(ctx, set); err != nil {
+ 		return err
+ 	}
+ 	// Величина печатается ВСЕГДА, включая ноль: «ключ обёртки проверен на нуле
+@@ -770,10 +831,16 @@ func (k *Keystore) VerifyWrappingKey(ctx context.Context) error {
+ //
+ // Отказ называет ВСЕ нечитаемые ключи и их долю: одно имя из десяти читается
+ // как единичная поломка, тогда как предмет — смена ключа обёртки целиком.
+-func (k *Keystore) assertWrappingKeyOpens(set []domain.SigningKeyRecord) error {
++func (k *Keystore) assertWrappingKeyOpens(ctx context.Context, set []domain.SigningKeyRecord) error {
+ 	var unreadable []string
+ 	for _, rec := range set {
+-		if _, err := k.wrapper.Unwrap(rec.PrivateKeyWrapped); err != nil {
++		plain, err := k.privateKey(ctx, rec)
++		clear(plain)
++		if errors.Is(err, ErrPrivateStore) {
++			k.failures.Add(1)
++			return ErrPrivateStore
++		}
++		if err != nil {
+ 			unreadable = append(unreadable, string(rec.KID))
+ 		}
+ 	}
+@@ -819,7 +886,7 @@ func (k *Keystore) ActiveSigningKey(ctx context.Context) (tokensigner.SigningMat
+ 		k.failures.Add(1)
+ 		return tokensigner.SigningMaterial{}, err
+ 	}
+-	plain, err := k.wrapper.Unwrap(rec.PrivateKeyWrapped)
++	plain, err := k.privateKey(ctx, rec)
+ 	if err != nil {
+ 		k.failures.Add(1)
+ 		// Текст не несёт ни байта материала и не называет, чем именно
+@@ -836,6 +903,43 @@ func (k *Keystore) ActiveSigningKey(ctx context.Context) (tokensigner.SigningMat
+ 
+ var _ tokensigner.KeyProvider = (*Keystore)(nil)
+ 
++func (k *Keystore) privateKey(ctx context.Context, rec domain.SigningKeyRecord) ([]byte, error) {
++	storage := k.cfg.PrivateStore
++	if storage == nil {
++		return k.wrapper.Unwrap(rec.PrivateKeyWrapped)
++	}
++	wrapped, err := storage.Get(ctx, string(rec.KID), rec.PrivateKeyWrapped)
++	if err != nil || ctx.Err() != nil {
++		clear(wrapped)
++		return nil, ErrPrivateStore
++	}
++	defer clear(wrapped)
++	plain, err := k.wrapper.Unwrap(wrapped)
++	if err != nil {
++		return nil, ErrWrappingKeyMismatch
++	}
++	if !matchesPublicKey(plain, rec) {
++		clear(plain)
++		return nil, ErrPrivateStore
++	}
++	return plain, nil
++}
++
++func matchesPublicKey(plain []byte, rec domain.SigningKeyRecord) bool {
++	block, rest := pem.Decode(plain)
++	if block == nil || block.Type != "PRIVATE KEY" || len(rest) != 0 || len(block.Headers) != 0 {
++		return false
++	}
++	defer clear(block.Bytes)
++	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
++	signer, ok := key.(crypto.Signer)
++	if err != nil || !ok || signingkeygen.CheckStrength(rec.Algorithm, rec.PublicKeyPEM) != nil {
++		return false
++	}
++	pub, err := x509.MarshalPKIXPublicKey(signer.Public())
++	return err == nil && string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub})) == rec.PublicKeyPEM
++}
++
+ func (k *Keystore) now() time.Time { return k.cfg.Clock().UTC().Truncate(time.Second) }
+ 
+ // newKeyID порождает идентификатор ключа объявленной формы.
+diff --git a/internal/baokeys/store.go b/internal/baokeys/store.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..dbdcf737f9577d026501fb8766fa8d6123c98e59
+--- /dev/null
++++ b/internal/baokeys/store.go
+@@ -0,0 +1,345 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++// Package baokeys stores wrapped JWT signing keys through a dedicated OpenBao Agent.
++package baokeys
++
++import (
++	"bytes"
++	"container/list"
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"strings"
++	"sync"
++	"time"
++)
++
++const (
++	agentSocket     = "/var/run/kaname/bao-private/agent.sock"
++	signingURL      = "http://openbao-agent/v1/platform-secrets/data/prt-kaname/signing/"
++	kidPrefix       = "kaname-"
++	referencePrefix = "bao:jwt:v1:"
++	operationLimit  = 3 * time.Second
++	writeLimit      = operationLimit / 2
++	autoAuthDelay   = 200 * time.Millisecond
++	maxWrapped      = 16 << 10
++	maxResponse     = 64 << 10
++	maxHeader       = 16 << 10
++	maxCached       = 16
++)
++
++var (
++	errKeyID          = errors.New("baokeys: invalid signing key ID")
++	errReference      = errors.New("baokeys: invalid signing key reference")
++	errWrapped        = errors.New("baokeys: invalid wrapped signing key")
++	errWriteRejected  = errors.New("baokeys: OpenBao rejected create")
++	errReadFailed     = errors.New("baokeys: OpenBao read failed")
++	errInvalidVersion = errors.New("baokeys: invalid or unavailable signing key version")
++	errInvalidated    = errors.New("baokeys: signing key read invalidated")
++)
++
++type cacheEntry struct {
++	kid     string
++	wrapped []byte
++}
++
++type pendingReads struct {
++	count int
++}
++
++// Store is a create-only OpenBao KV v2 adapter with a bounded ciphertext cache.
++// The caller must authorize each read against the current signing-key state.
++type Store struct {
++	transport *http.Transport
++
++	mu      sync.Mutex
++	cache   map[string]*list.Element
++	order   list.List
++	pending map[string]*pendingReads
++}
++
++// New uses the dedicated UNIX listener. The Agent supplies its auto-auth token.
++func New() *Store { return newStore(agentSocket) }
++
++func newStore(socket string) *Store {
++	dialer := &net.Dialer{}
++	return &Store{
++		transport: &http.Transport{
++			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++				return dialer.DialContext(ctx, "unix", socket)
++			},
++			DisableCompression:     true,
++			DisableKeepAlives:      true,
++			MaxResponseHeaderBytes: maxHeader,
++		},
++		cache:   make(map[string]*list.Element, maxCached),
++		pending: make(map[string]*pendingReads),
++	}
++}
++
++// Put creates the entry with CAS zero and returns its locator after a fresh read
++// confirms that the current version is exactly the intended live v1 entry.
++func (s *Store) Put(ctx context.Context, kid string, wrapped []byte) ([]byte, error) {
++	if !validKID(kid) {
++		return nil, errKeyID
++	}
++	if len(wrapped) == 0 || len(wrapped) > maxWrapped {
++		return nil, errWrapped
++	}
++	ctx, cancel := context.WithTimeout(ctx, operationLimit)
++	defer cancel()
++
++	digest := sha256.Sum256(wrapped)
++	body, err := json.Marshal(struct {
++		Options map[string]int    `json:"options"`
++		Data    map[string][]byte `json:"data"`
++	}{
++		Options: map[string]int{"cas": 0},
++		Data:    map[string][]byte{"wrapped": wrapped},
++	})
++	if err != nil {
++		return nil, errWrapped
++	}
++
++	// Reserve part of the operation budget for readback if the POST times out.
++	writeCtx, cancelWrite := context.WithTimeout(ctx, writeLimit)
++	resp, postErr := s.request(writeCtx, http.MethodPost, kid, body)
++	if resp != nil {
++		resp.Body.Close()
++	}
++	cancelWrite()
++	if postErr == nil && !allowReadback(resp.StatusCode) {
++		return nil, errWriteRejected
++	}
++	// A transport failure can occur after OpenBao committed the create. Read
++	// back directly even if this process already has the kid cached.
++	confirmed, err := s.read(ctx, kid, digest)
++	if err != nil {
++		return nil, err
++	}
++	if !bytes.Equal(confirmed, wrapped) {
++		return nil, errInvalidVersion
++	}
++	return hex.AppendEncode([]byte(referencePrefix), digest[:]), nil
++}
++
++func allowReadback(status int) bool {
++	// KV v2 can report a CAS conflict as 400. A retry succeeds only if
++	// readback proves the same immutable entry was already created.
++	switch status {
++	case http.StatusOK, http.StatusNoContent, http.StatusBadRequest, http.StatusConflict, http.StatusRequestTimeout:
++		return true
++	default:
++		return status >= 500 && status <= 599
++	}
++}
++
++// Get returns a private copy of the wrapped bytes bound to kid and reference.
++func (s *Store) Get(ctx context.Context, kid string, reference []byte) ([]byte, error) {
++	if !validKID(kid) {
++		return nil, errKeyID
++	}
++	digest, err := parseReference(reference)
++	if err != nil {
++		return nil, err
++	}
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++
++	wrapped, pending, err := s.startRead(kid, digest)
++	if pending == nil {
++		return wrapped, err
++	}
++	ctx, cancel := context.WithTimeout(ctx, operationLimit)
++	defer cancel()
++	wrapped, err = s.read(ctx, kid, digest)
++	if err := s.finishRead(kid, pending, wrapped, err); err != nil {
++		return nil, err
++	}
++	return wrapped, nil
++}
++
++// Forget removes the kid from the cache and invalidates its in-flight reads.
++func (s *Store) Forget(kid string) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if cached := s.cache[kid]; cached != nil {
++		s.evict(cached)
++	}
++	delete(s.pending, kid)
++}
++
++func (s *Store) startRead(kid string, digest [sha256.Size]byte) ([]byte, *pendingReads, error) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if cached := s.cache[kid]; cached != nil {
++		wrapped := cached.Value.(cacheEntry).wrapped
++		if sha256.Sum256(wrapped) != digest {
++			return nil, nil, errInvalidVersion
++		}
++		s.order.MoveToFront(cached)
++		return bytes.Clone(wrapped), nil, nil
++	}
++	pending := s.pending[kid]
++	if pending == nil {
++		pending = &pendingReads{}
++		s.pending[kid] = pending
++	}
++	pending.count++
++	return nil, pending, nil
++}
++
++func (s *Store) finishRead(kid string, pending *pendingReads, wrapped []byte, readErr error) error {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.pending[kid] != pending {
++		return errInvalidated
++	}
++	pending.count--
++	if pending.count == 0 {
++		delete(s.pending, kid)
++	}
++	if readErr != nil {
++		return readErr
++	}
++	if cached := s.cache[kid]; cached != nil {
++		if !bytes.Equal(cached.Value.(cacheEntry).wrapped, wrapped) {
++			return errInvalidVersion
++		}
++		s.order.MoveToFront(cached)
++		return nil
++	}
++	if len(s.cache) == maxCached {
++		s.evict(s.order.Back())
++	}
++	s.cache[kid] = s.order.PushFront(cacheEntry{kid: kid, wrapped: bytes.Clone(wrapped)})
++	return nil
++}
++
++func (s *Store) evict(element *list.Element) {
++	entry := s.order.Remove(element).(cacheEntry)
++	clear(entry.wrapped)
++	delete(s.cache, entry.kid)
++}
++
++func (s *Store) read(ctx context.Context, kid string, digest [sha256.Size]byte) ([]byte, error) {
++	// Read the latest version. Selecting version=1 would conceal a later write.
++	resp, err := s.request(ctx, http.MethodGet, kid, nil)
++	if err != nil {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		return nil, errReadFailed
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK {
++		return nil, errReadFailed
++	}
++	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponse+1))
++	if err != nil || len(body) > maxResponse {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		return nil, errReadFailed
++	}
++
++	var result struct {
++		Data struct {
++			Values   map[string]string `json:"data"`
++			Metadata struct {
++				Version      int     `json:"version"`
++				DeletionTime *string `json:"deletion_time"`
++				Destroyed    *bool   `json:"destroyed"`
++			} `json:"metadata"`
++		} `json:"data"`
++	}
++	if err := json.Unmarshal(body, &result); err != nil {
++		return nil, errInvalidVersion
++	}
++	metadata := result.Data.Metadata
++	if metadata.Version != 1 || metadata.DeletionTime == nil || *metadata.DeletionTime != "" ||
++		metadata.Destroyed == nil || *metadata.Destroyed || len(result.Data.Values) != 1 {
++		return nil, errInvalidVersion
++	}
++	encoded := result.Data.Values["wrapped"]
++	if encoded == "" || len(encoded) > base64.StdEncoding.EncodedLen(maxWrapped) {
++		return nil, errInvalidVersion
++	}
++	wrapped, err := base64.StdEncoding.Strict().DecodeString(encoded)
++	if err != nil || len(wrapped) > maxWrapped || base64.StdEncoding.EncodedLen(len(wrapped)) != len(encoded) || sha256.Sum256(wrapped) != digest {
++		return nil, errInvalidVersion
++	}
++	return wrapped, nil
++}
++
++func (s *Store) request(ctx context.Context, method, kid string, body []byte) (*http.Response, error) {
++	resp, err := s.roundTrip(ctx, method, kid, body)
++	if err != nil || (resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden) {
++		return resp, err
++	}
++	resp.Body.Close()
++	// The listener can become ready before auto-auth. Retry one definite auth
++	// rejection within the original deadline, using exactly the same body.
++	timer := time.NewTimer(autoAuthDelay)
++	defer timer.Stop()
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case <-timer.C:
++		return s.roundTrip(ctx, method, kid, body)
++	}
++}
++
++func (s *Store) roundTrip(ctx context.Context, method, kid string, body []byte) (*http.Response, error) {
++	req, err := http.NewRequestWithContext(ctx, method, signingURL+kid, bytes.NewReader(body))
++	if err != nil {
++		return nil, err
++	}
++	req.Header.Set("X-Vault-Request", "true")
++	req.Header.Set("Cache-Control", "no-cache")
++	if body != nil {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	// RoundTrip sends exactly one request without following redirects. This
++	// transport never looks at environment proxies or resolves the HTTP host.
++	return s.transport.RoundTrip(req)
++}
++
++func validKID(kid string) bool {
++	// signingkeys.newKeyID uses lower-case, unpadded base32 of 10 random bytes.
++	if len(kid) != len(kidPrefix)+16 || !strings.HasPrefix(kid, kidPrefix) {
++		return false
++	}
++	for i := len(kidPrefix); i < len(kid); i++ {
++		c := kid[i]
++		if (c < 'a' || c > 'z') && (c < '2' || c > '7') {
++			return false
++		}
++	}
++	return true
++}
++
++func parseReference(reference []byte) ([sha256.Size]byte, error) {
++	var digest [sha256.Size]byte
++	if len(reference) != len(referencePrefix)+hex.EncodedLen(len(digest)) || !bytes.HasPrefix(reference, []byte(referencePrefix)) {
++		return digest, errReference
++	}
++	suffix := reference[len(referencePrefix):]
++	var canonical [2 * sha256.Size]byte
++	if _, err := hex.Decode(digest[:], suffix); err != nil {
++		return digest, errReference
++	}
++	hex.Encode(canonical[:], digest[:])
++	if !bytes.Equal(suffix, canonical[:]) {
++		return digest, errReference
++	}
++	return digest, nil
++}
+diff --git a/internal/baokeys/store_test.go b/internal/baokeys/store_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e184504cf9bdea9f2a9e75bb11de832f9b31147d
+--- /dev/null
++++ b/internal/baokeys/store_test.go
+@@ -0,0 +1,386 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package baokeys
++
++import (
++	"bytes"
++	"context"
++	"crypto/ed25519"
++	"crypto/sha256"
++	"encoding/base64"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/http"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/PRO-Robotech/kaname/internal/keywrap"
++)
++
++const (
++	testKID     = "kaname-abcdefghijklmnop"
++	otherKID    = "kaname-bcdefghijklmnopq"
++	wrappedText = "synthetic-ciphertext"
++)
++
++func fakeAgent(t *testing.T, handler http.HandlerFunc) (*Store, func()) {
++	t.Helper()
++	socket := filepath.Join(t.TempDir(), "agent.sock")
++	listener, err := net.Listen("unix", socket)
++	if err != nil {
++		t.Fatal(err)
++	}
++	server := &http.Server{Handler: handler}
++	go func() { _ = server.Serve(listener) }()
++	closeAgent := func() { _ = server.Close() }
++	t.Cleanup(closeAgent)
++	return newStore(socket), closeAgent
++}
++
++func testReference(ciphertext string) []byte {
++	return fmt.Appendf(nil, "bao:jwt:v1:%x", sha256.Sum256([]byte(ciphertext)))
++}
++
++func secretVersion(ciphertext string, version int, deletionTime string, destroyed bool) string {
++	return fmt.Sprintf(`{"data":{"data":{"wrapped":%q},"metadata":{"version":%d,"deletion_time":%q,"destroyed":%t}}}`,
++		base64.StdEncoding.EncodeToString([]byte(ciphertext)), version, deletionTime, destroyed)
++}
++
++func TestPutCreatesAndConfirmsThroughAgent(t *testing.T) {
++	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
++	t.Setenv("NO_PROXY", "")
++	t.Setenv("BAO_ADDR", "http://127.0.0.1:2")
++	t.Setenv("BAO_TOKEN", "synthetic-bao-token")
++	t.Setenv("VAULT_TOKEN", "synthetic-vault-token")
++	var calls atomic.Int32
++	store, _ := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.RequestURI() != "/v1/platform-secrets/data/prt-kaname/signing/"+testKID {
++			t.Errorf("unexpected API path %q", r.URL.RequestURI())
++		}
++		if r.Header.Get("X-Vault-Request") != "true" || r.Header.Get("Authorization") != "" ||
++			r.Header.Get("X-Vault-Token") != "" || r.Header.Get("X-OpenBao-Token") != "" {
++			t.Error("request does not use tokenless Agent access")
++		}
++		switch calls.Add(1) {
++		case 1:
++			if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" {
++				t.Error("expected a JSON create request")
++			}
++			body, err := io.ReadAll(r.Body)
++			want := fmt.Sprintf(`{"options":{"cas":0},"data":{"wrapped":%q}}`, base64.StdEncoding.EncodeToString([]byte(wrappedText)))
++			if err != nil || string(body) != want {
++				t.Error("create request must contain only CAS zero and wrapped ciphertext")
++			}
++			w.WriteHeader(http.StatusNoContent)
++		case 2:
++			if r.Method != http.MethodGet || r.Header.Get("Cache-Control") != "no-cache" {
++				t.Error("expected a fresh readback")
++			}
++			_, _ = io.WriteString(w, secretVersion(wrappedText, 1, "", false))
++		default:
++			t.Error("unexpected extra request")
++		}
++	})
++	reference, err := store.Put(t.Context(), testKID, []byte(wrappedText))
++	if err != nil || !bytes.Equal(reference, testReference(wrappedText)) || calls.Load() != 2 {
++		t.Fatalf("Put did not confirm the immutable entry: %v", err)
++	}
++}
++
++func TestPutReadback(t *testing.T) {
++	live := secretVersion(wrappedText, 1, "", false)
++	for _, tc := range []struct {
++		name     string
++		status   int
++		readback string
++		wantOK   bool
++	}{
++		{name: "lost response", readback: live, wantOK: true},
++		{name: "upstream error", status: http.StatusBadGateway, readback: live, wantOK: true},
++		{name: "matching CAS conflict", status: http.StatusBadRequest, readback: live, wantOK: true},
++		{name: "different CAS conflict", status: http.StatusBadRequest, readback: secretVersion("changed", 1, "", false)},
++		{name: "later version", status: http.StatusOK, readback: secretVersion(wrappedText, 2, "", false)},
++		{name: "soft deleted", status: http.StatusOK, readback: secretVersion(wrappedText, 1, "2026-12-16T00:00:00Z", false)},
++		{name: "destroyed", status: http.StatusOK, readback: secretVersion(wrappedText, 1, "", true)},
++		{name: "absent", status: http.StatusOK},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var writes, reads atomic.Int32
++			store, _ := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
++				if r.Method == http.MethodPost {
++					writes.Add(1)
++					if tc.status == 0 {
++						conn, _, err := w.(http.Hijacker).Hijack()
++						if err != nil {
++							t.Error(err)
++							return
++						}
++						_ = conn.Close()
++						return
++					}
++					http.Error(w, "echo of "+wrappedText, tc.status)
++					return
++				}
++				reads.Add(1)
++				if tc.readback == "" {
++					http.Error(w, "echo of "+wrappedText, http.StatusNotFound)
++					return
++				}
++				_, _ = io.WriteString(w, tc.readback)
++			})
++			reference, err := store.Put(t.Context(), testKID, []byte(wrappedText))
++			if tc.wantOK {
++				if err != nil || !bytes.Equal(reference, testReference(wrappedText)) {
++					t.Fatalf("matching v1 should confirm creation: %v", err)
++				}
++			} else if err == nil || reference != nil || strings.Contains(err.Error(), wrappedText) {
++				t.Fatal("invalid readback must return a sanitized error and no locator")
++			}
++			if writes.Load() != 1 || reads.Load() != 1 {
++				t.Fatalf("wanted one create and one readback, got %d and %d", writes.Load(), reads.Load())
++			}
++		})
++	}
++}
++
++func TestPutRetriesDefiniteAuthRejection(t *testing.T) {
++	var writes atomic.Int32
++	firstBody := make(chan string, 1)
++	store, _ := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/v1/platform-secrets/data/prt-kaname/signing/"+testKID {
++			t.Error("retry changed the key ID")
++		}
++		if r.Method == http.MethodPost {
++			body, _ := io.ReadAll(r.Body)
++			switch writes.Add(1) {
++			case 1:
++				firstBody <- string(body)
++				w.WriteHeader(http.StatusForbidden)
++			case 2:
++				if <-firstBody != string(body) {
++					t.Error("retry changed the request body")
++				}
++				w.WriteHeader(http.StatusNoContent)
++			default:
++				t.Error("unexpected extra create")
++			}
++			return
++		}
++		_, _ = io.WriteString(w, secretVersion(wrappedText, 1, "", false))
++	})
++	if _, err := store.Put(t.Context(), testKID, []byte(wrappedText)); err != nil || writes.Load() != 2 {
++		t.Fatalf("one auth retry should allow creation: %v", err)
++	}
++}
++
++func TestWarmCacheSupportsSigningWithAgentDown(t *testing.T) {
++	public, private, err := ed25519.GenerateKey(nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	wrapper, err := keywrap.New(make([]byte, keywrap.KeySize))
++	if err != nil {
++		t.Fatal(err)
++	}
++	ciphertext, err := wrapper.Wrap(private)
++	clear(private)
++	if err != nil {
++		t.Fatal(err)
++	}
++	store, stop := fakeAgent(t, func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = io.WriteString(w, secretVersion(string(ciphertext), 1, "", false))
++	})
++	reference := testReference(string(ciphertext))
++	first, err := store.Get(t.Context(), testKID, reference)
++	if err != nil || !bytes.Equal(first, ciphertext) {
++		t.Fatalf("initial read failed: %v", err)
++	}
++	clear(first)
++	stop()
++
++	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"EdDSA","kid":"` + testKID + `"}`))
++	claims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"synthetic-principal"}`))
++	signingInput := []byte(header + "." + claims)
++	for range 2 {
++		cached, err := store.Get(t.Context(), testKID, reference)
++		if err != nil || !bytes.Equal(cached, ciphertext) {
++			t.Fatalf("warm read during Agent outage failed: %v", err)
++		}
++		plain, err := wrapper.Unwrap(cached)
++		clear(cached)
++		if err != nil {
++			t.Fatal(err)
++		}
++		signature := ed25519.Sign(ed25519.PrivateKey(plain), signingInput)
++		clear(plain)
++		if !ed25519.Verify(public, signingInput, signature) {
++			t.Fatal("warm cache did not provide the active signing material")
++		}
++	}
++	if _, err := store.Get(t.Context(), testKID, testReference("different")); err == nil {
++		t.Error("cache must reject a different digest")
++	}
++	if _, err := store.Get(t.Context(), otherKID, reference); err == nil {
++		t.Error("cache must not return a different kid")
++	}
++	store.Forget(testKID)
++	if _, err := store.Get(t.Context(), testKID, reference); err == nil {
++		t.Error("a forgotten kid must require a fresh OpenBao read")
++	}
++}
++
++func TestForgetInvalidatesInFlightRead(t *testing.T) {
++	started := make(chan struct{}, 1)
++	release := make(chan struct{})
++	store, stop := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
++		started <- struct{}{}
++		select {
++		case <-release:
++			_, _ = io.WriteString(w, secretVersion(wrappedText, 1, "", false))
++		case <-r.Context().Done():
++		}
++	})
++	result := make(chan error, 1)
++	reference := testReference(wrappedText)
++	go func() {
++		_, err := store.Get(t.Context(), testKID, reference)
++		result <- err
++	}()
++	select {
++	case <-started:
++	case <-time.After(operationLimit):
++		t.Fatal("read did not reach the Agent")
++	}
++	store.Forget(testKID)
++	close(release)
++	if err := <-result; !errors.Is(err, errInvalidated) {
++		t.Fatalf("read already in flight at Forget returned %v", err)
++	}
++	stop()
++	if _, err := store.Get(t.Context(), testKID, reference); err == nil {
++		t.Fatal("in-flight response restored an evicted key")
++	}
++}
++
++func TestPutReadbackBypassesWarmCache(t *testing.T) {
++	var deleted atomic.Bool
++	store, _ := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
++		if r.Method == http.MethodPost {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		if deleted.Load() {
++			w.WriteHeader(http.StatusNotFound)
++			return
++		}
++		_, _ = io.WriteString(w, secretVersion(wrappedText, 1, "", false))
++	})
++	if _, err := store.Get(t.Context(), testKID, testReference(wrappedText)); err != nil {
++		t.Fatal(err)
++	}
++	deleted.Store(true)
++	if reference, err := store.Put(t.Context(), testKID, []byte(wrappedText)); err == nil || reference != nil {
++		t.Fatal("create verification accepted a stale cache entry")
++	}
++}
++
++func TestCacheIsBounded(t *testing.T) {
++	store, stop := fakeAgent(t, func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = io.WriteString(w, secretVersion(wrappedText, 1, "", false))
++	})
++	reference := testReference(wrappedText)
++	for i := range maxCached + 1 {
++		kid := fmt.Sprintf("kaname-aaaaaaaaaaaaaaa%c", 'a'+i)
++		if _, err := store.Get(t.Context(), kid, reference); err != nil {
++			t.Fatal(err)
++		}
++	}
++	stop()
++	if _, err := store.Get(t.Context(), "kaname-aaaaaaaaaaaaaaaa", reference); err == nil {
++		t.Fatal("oldest entry survived cache capacity limit")
++	}
++	if _, err := store.Get(t.Context(), "kaname-aaaaaaaaaaaaaaaq", reference); err != nil {
++		t.Fatalf("most recent entry was not cached: %v", err)
++	}
++}
++
++func TestGetRejectsInvalidAgentResponses(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		body string
++	}{
++		{name: "oversized body", body: strings.Repeat(" ", maxResponse) + secretVersion(wrappedText, 1, "", false)},
++		{name: "malformed JSON", body: wrappedText},
++		{name: "missing deletion metadata", body: `{"data":{"data":{"wrapped":"eA=="},"metadata":{"version":1,"destroyed":false}}}`},
++		{name: "missing destroyed metadata", body: `{"data":{"data":{"wrapped":"eA=="},"metadata":{"version":1,"deletion_time":""}}}`},
++		{name: "nonbase64 wrapped", body: `{"data":{"data":{"wrapped":"$"},"metadata":{"version":1,"deletion_time":"","destroyed":false}}}`},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			store, _ := fakeAgent(t, func(w http.ResponseWriter, _ *http.Request) {
++				_, _ = io.WriteString(w, tc.body)
++			})
++			wrapped, err := store.Get(t.Context(), testKID, testReference("x"))
++			if wrapped != nil || err == nil || strings.Contains(err.Error(), wrappedText) {
++				t.Fatal("invalid Agent response must return a sanitized error and no material")
++			}
++		})
++	}
++}
++
++func TestRedirectIsNotFollowed(t *testing.T) {
++	var requests atomic.Int32
++	store, _ := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
++		requests.Add(1)
++		http.Redirect(w, r, "/outside-signing-path", http.StatusTemporaryRedirect)
++	})
++	if _, err := store.Put(t.Context(), testKID, []byte(wrappedText)); err == nil {
++		t.Error("redirecting write unexpectedly succeeded")
++	}
++	if _, err := store.Get(t.Context(), testKID, testReference(wrappedText)); err == nil {
++		t.Error("redirecting read unexpectedly succeeded")
++	}
++	if requests.Load() != 2 {
++		t.Fatal("redirect led to another request")
++	}
++}
++
++func TestGetRespectsCallerDeadline(t *testing.T) {
++	store, _ := fakeAgent(t, func(w http.ResponseWriter, r *http.Request) {
++		w.WriteHeader(http.StatusOK)
++		w.(http.Flusher).Flush()
++		<-r.Context().Done()
++	})
++	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
++	defer cancel()
++	if _, err := store.Get(ctx, testKID, testReference(wrappedText)); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("Get did not return the caller deadline: %v", err)
++	}
++}
++
++func TestValidatesInputsBeforeNetwork(t *testing.T) {
++	store := &Store{}
++	for _, kid := range []string{"kaname-ABCDEFGHIJKLMNOQ", "kaname-aaaaaaaaaaaaaaa8", "kaname-aaaaaaaaaaaaa%2f", "../" + testKID} {
++		if _, err := store.Put(t.Context(), kid, []byte(wrappedText)); !errors.Is(err, errKeyID) {
++			t.Error("invalid kid accepted by Put")
++		}
++		if _, err := store.Get(t.Context(), kid, testReference(wrappedText)); !errors.Is(err, errKeyID) {
++			t.Error("invalid kid accepted by Get")
++		}
++	}
++	for _, ref := range [][]byte{nil, []byte("bao:jwt:v2:" + strings.Repeat("a", 64)), []byte("bao:jwt:v1:" + strings.Repeat("A", 64))} {
++		if _, err := store.Get(t.Context(), testKID, ref); !errors.Is(err, errReference) {
++			t.Error("invalid reference accepted by Get")
++		}
++	}
++	for _, wrapped := range [][]byte{nil, make([]byte, maxWrapped+1)} {
++		if _, err := store.Put(t.Context(), testKID, wrapped); !errors.Is(err, errWrapped) {
++			t.Error("invalid ciphertext size accepted by Put")
++		}
++	}
++}
+diff --git a/internal/repo/kaname/pg/signing_bootstrap_integration_test.go b/internal/repo/kaname/pg/signing_bootstrap_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..f37dd6e80b1a4750d1fe7df01fa0ab4467c793aa
+--- /dev/null
++++ b/internal/repo/kaname/pg/signing_bootstrap_integration_test.go
+@@ -0,0 +1,85 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package pg_test
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/jackc/pgx/v5/pgxpool"
++	"github.com/stretchr/testify/require"
++
++	"github.com/PRO-Robotech/corelib/pgtest"
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	iamerr "github.com/PRO-Robotech/kaname/internal/errors"
++	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
++	"github.com/PRO-Robotech/kaname/internal/signingkeygen"
++)
++
++func TestSigningBootstrapUsesOneConnectionAndOneWinner(t *testing.T) {
++	if testing.Short() {
++		t.Skip("requires PostgreSQL")
++	}
++	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
++	defer cancel()
++	dsn := setupTestDB(t)
++	var pools []*pgxpool.Pool
++	for range 3 {
++		cfg, err := pgxpool.ParseConfig(dsn)
++		require.NoError(t, err)
++		cfg.MaxConns = 1
++		pool, err := pgxpool.NewWithConfig(ctx, cfg)
++		require.NoError(t, err)
++		pgtest.ClosePoolAtEnd(t, pool)
++		pools = append(pools, pool)
++	}
++	now := time.Now().UTC().Truncate(time.Second)
++	key, err := signingkeygen.Generate(domain.SigningAlgES256)
++	require.NoError(t, err)
++	clear(key.PrivateKeyPEM)
++	var created atomic.Int32
++	start := make(chan struct{})
++	results := make(chan error, len(pools))
++	var wg sync.WaitGroup
++	for i, pool := range pools {
++		wg.Go(func() {
++			<-start
++			repo := kanamepg.NewSigningKeyRepo(pool)
++			results <- kanamepg.WithSigningBootstrap(ctx, pool, func(ctx context.Context) error {
++				if _, err := repo.KeySet(ctx); err != nil {
++					return err
++				}
++				if _, err := repo.Active(ctx); !errors.Is(err, iamerr.ErrFailedPrecondition) {
++					return err
++				}
++				created.Add(1)
++				rec := domain.SigningKeyRecord{
++					KID: domain.KeyID(fmt.Sprintf("kaname-boot-%d", i)), Algorithm: domain.SigningAlgES256,
++					State: domain.SigningKeyPublished, PublicKeyPEM: key.PublicKeyPEM,
++					PrivateKeyWrapped: []byte("bao:jwt:v1:synthetic-reference"), CreatedAt: now, NotAfter: now.Add(time.Hour),
++				}
++				if err := repo.Insert(ctx, rec); err != nil {
++					return err
++				}
++				return repo.Activate(ctx, rec.KID, now)
++			})
++		})
++	}
++	close(start)
++	wg.Wait()
++	close(results)
++	for err := range results {
++		require.NoError(t, err)
++	}
++	require.EqualValues(t, 1, created.Load())
++	rows, err := kanamepg.NewSigningKeyRepo(pools[0]).KeySet(ctx)
++	require.NoError(t, err)
++	require.Len(t, rows, 1)
++	require.Equal(t, domain.SigningKeyActive, rows[0].State)
++}
+diff --git a/internal/repo/kaname/pg/signing_key_repo.go b/internal/repo/kaname/pg/signing_key_repo.go
+index 4217f20515f47ed2509393499d73f6793a838184..3f5eedbd47e94a645befca62cb8a4609b8cca20a 100644
+--- a/internal/repo/kaname/pg/signing_key_repo.go
++++ b/internal/repo/kaname/pg/signing_key_repo.go
+@@ -10,6 +10,7 @@ import (
+ 	"time"
+ 
+ 	"github.com/jackc/pgx/v5"
++	"github.com/jackc/pgx/v5/pgconn"
+ 	"github.com/jackc/pgx/v5/pgxpool"
+ 
+ 	"github.com/PRO-Robotech/kaname/internal/domain"
+@@ -39,6 +40,43 @@ func NewSigningKeyRepo(pool *pgxpool.Pool) *SigningKeyRepo {
+ 	return &SigningKeyRepo{pool: pool}
+ }
+ 
++type bootstrapSigningTx struct {
++	pool *pgxpool.Pool
++	tx   pgx.Tx
++}
++type bootstrapSigningContextKey struct{}
++
++type signingExecutor interface {
++	Begin(context.Context) (pgx.Tx, error)
++	Exec(context.Context, string, ...any) (pgconn.CommandTag, error)
++	Query(context.Context, string, ...any) (pgx.Rows, error)
++	QueryRow(context.Context, string, ...any) pgx.Row
++}
++
++func (r *SigningKeyRepo) executor(ctx context.Context) signingExecutor {
++	if b, ok := ctx.Value(bootstrapSigningContextKey{}).(bootstrapSigningTx); ok && b.pool == r.pool {
++		return b.tx
++	}
++	return r.pool
++}
++
++// WithSigningBootstrap serializes cold starts before the first key-set read.
++// All steps use the locked connection, including Activate's nested savepoint.
++// Read Committed lets a waiting replica observe the previous winner's commit.
++func WithSigningBootstrap(ctx context.Context, pool *pgxpool.Pool, ensure func(context.Context) error) error {
++	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
++	defer cancel()
++	if _, inRequest := requestTx(ctx); inRequest {
++		return errors.New("invalid signing bootstrap context")
++	}
++	return pgx.BeginTxFunc(ctx, pool, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
++		if _, err := tx.Exec(ctx, `SELECT pg_catalog.pg_advisory_xact_lock(1262569292, 1936287598)`); err != nil {
++			return fmt.Errorf("acquire signing bootstrap lock: %w", err)
++		}
++		return ensure(context.WithValue(ctx, bootstrapSigningContextKey{}, bootstrapSigningTx{pool: pool, tx: tx}))
++	})
++}
++
+ // signingKeyColumns — проекция чтения. Перечень выписан ОДИН раз: две копии
+ // разошлись бы, и разошлись бы молча — на колонке, которую забыли выбрать.
+ const signingKeyColumns = `kid, algorithm, state, public_key_pem, private_key_wrapped,
+@@ -53,7 +91,7 @@ func (r *SigningKeyRepo) Insert(ctx context.Context, rec domain.SigningKeyRecord
+ 		(kid, algorithm, state, public_key_pem, private_key_wrapped,
+ 		 created_at, not_after, activated_at, retired_at, removed_at, compromised_at)
+ 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`
+-	_, err := r.pool.Exec(ctx, q,
++	_, err := r.executor(ctx).Exec(ctx, q,
+ 		string(rec.KID), string(rec.Algorithm), string(rec.State),
+ 		rec.PublicKeyPEM, rec.PrivateKeyWrapped,
+ 		rec.CreatedAt, rec.NotAfter,
+@@ -67,7 +105,7 @@ func (r *SigningKeyRepo) Insert(ctx context.Context, rec domain.SigningKeyRecord
+ // Get читает строку по идентификатору ключа.
+ func (r *SigningKeyRepo) Get(ctx context.Context, kid domain.KeyID) (domain.SigningKeyRecord, error) {
+ 	q := `SELECT ` + signingKeyColumns + ` FROM kaname.token_signing_keys WHERE kid = $1`
+-	row := r.pool.QueryRow(ctx, q, string(kid))
++	row := r.executor(ctx).QueryRow(ctx, q, string(kid))
+ 	rec, err := scanSigningKey(row)
+ 	if errors.Is(err, pgx.ErrNoRows) {
+ 		return domain.SigningKeyRecord{}, fmt.Errorf("%w: SigningKey %s", iamerr.ErrNotFound, kid)
+@@ -99,7 +137,7 @@ func (r *SigningKeyRepo) Active(ctx context.Context) (domain.SigningKeyRecord, e
+ 	if tx, inRequest := requestTx(ctx); inRequest {
+ 		row = tx.QueryRow(ctx, q)
+ 	} else {
+-		row = r.pool.QueryRow(ctx, q)
++		row = r.executor(ctx).QueryRow(ctx, q)
+ 	}
+ 	rec, err := scanSigningKey(row)
+ 	if errors.Is(err, pgx.ErrNoRows) {
+@@ -119,7 +157,7 @@ func (r *SigningKeyRepo) KeySet(ctx context.Context) ([]domain.SigningKeyRecord,
+ 	q := `SELECT ` + signingKeyColumns + ` FROM kaname.token_signing_keys
+ 		WHERE state IN ('PUBLISHED','ACTIVE','RETIRED')
+ 		ORDER BY created_at, kid`
+-	rows, err := r.pool.Query(ctx, q)
++	rows, err := r.executor(ctx).Query(ctx, q)
+ 	if err != nil {
+ 		return nil, wrapPgErr(err, "SigningKey", "")
+ 	}
+@@ -148,7 +186,7 @@ func (r *SigningKeyRepo) KeySet(ctx context.Context) ([]domain.SigningKeyRecord,
+ // переход в подпись из REMOVED и COMPROMISED не выражается ни здесь, ни в
+ // машине состояний домена.
+ func (r *SigningKeyRepo) Activate(ctx context.Context, kid domain.KeyID, at time.Time) error {
+-	tx, err := r.pool.Begin(ctx)
++	tx, err := r.executor(ctx).Begin(ctx)
+ 	if err != nil {
+ 		return wrapPgErr(err, "SigningKey", string(kid))
+ 	}
+@@ -198,7 +236,7 @@ func (r *SigningKeyRepo) Activate(ctx context.Context, kid domain.KeyID, at time
+ // Инвариант «подписывает ровно один» по-прежнему держит частичный
+ // уникальный индекс; условие здесь — про то, КОГО сменяем.
+ func (r *SigningKeyRepo) ReplaceActive(ctx context.Context, next, expected domain.KeyID, at time.Time) error {
+-	tx, err := r.pool.Begin(ctx)
++	tx, err := r.executor(ctx).Begin(ctx)
+ 	if err != nil {
+ 		return wrapPgErr(err, "SigningKey", string(next))
+ 	}
+@@ -265,7 +303,7 @@ func (r *SigningKeyRepo) Compromise(ctx context.Context, kid domain.KeyID, at ti
+ 
+ func (r *SigningKeyRepo) transition(ctx context.Context, kid domain.KeyID, q string, at time.Time) error {
+ 	var got string
+-	if err := r.pool.QueryRow(ctx, q, at, string(kid)).Scan(&got); err != nil {
++	if err := r.executor(ctx).QueryRow(ctx, q, at, string(kid)).Scan(&got); err != nil {
+ 		if errors.Is(err, pgx.ErrNoRows) {
+ 			return fmt.Errorf("%w: SigningKey %s cannot take this transition", iamerr.ErrFailedPrecondition, kid)
+ 		}

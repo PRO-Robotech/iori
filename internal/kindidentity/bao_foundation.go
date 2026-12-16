@@ -147,6 +147,10 @@ func foundationOAuthInitializer() FoundationRole {
 	return FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: name}
 }
 
+func foundationKanameSigning() FoundationRole {
+	return FoundationRole{Name: "kaname-signing", Namespace: "prt-kaname", ServiceAccount: "kaname"}
+}
+
 // A client is registered once by a separate workload. The API can read the
 // result, but cannot reserve an enrollment, inspect metadata or write it.
 func foundationOAuthRules(initialize bool) []foundationACLRule {
@@ -248,6 +252,13 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	oauth := foundationOAuthInitializer()
 	writes = append(writes, foundationRoleWrites(oauth, foundationOAuthRules(true))...)
 	auditRules = append(auditRules, foundationACLRule{path: oauth.Path()})
+	// Every kid has its own immutable KV record. The Agent can create a
+	// new record and read it back, but cannot replace, list or destroy keys.
+	signing := foundationKanameSigning()
+	writes = append(writes, foundationRoleWrites(signing, []foundationACLRule{
+		{path: platformsecrets.Mount + "/data/prt-kaname/signing/+", allowCreate: true},
+	})...)
+	auditRules = append(auditRules, foundationACLRule{path: signing.Path()})
 	auditRules = append(auditRules, foundationACLRule{path: authorizationControllerRole().Path()})
 	for _, name := range FoundationIssuerRoleNames() {
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + name})

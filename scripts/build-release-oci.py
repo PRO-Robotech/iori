@@ -15,7 +15,7 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-RELEASE_VERSION = 53
+RELEASE_VERSION = 54
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -243,6 +243,15 @@ def main():
     epoch = int(source_epoch)
     created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
+    kubelet_config = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
+    site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS if name != kubelet_config}
+    chart = HELM_INVENTORY["kaname_installation_for_version"](RELEASE_VERSION)
+    if site[chart]["sha256"] != HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart]:
+        raise ValueError("release requires the pinned Kaname installation chart")
+    HELM_INVENTORY["verify_kaname_runtime_patch"](
+        bundle / HELM_INVENTORY["KANAME_RUNTIME_BUILDER"], site[HELM_INVENTORY["KANAME_RUNTIME_PATCH"]]["sha256"],
+    )
+
     (bundle / "bin").mkdir()
     components = {
         name: copy_evidence(binaries, bundle, name, f"bin/{name}") for name in NATIVE_COMPONENTS
@@ -271,11 +280,9 @@ def main():
     for descriptor in (protobuf, kaname_registration):
         if not descriptor.is_file() or descriptor.stat().st_size == 0:
             raise ValueError(f"Expected the generated protobuf descriptor: {descriptor.name}")
-    kubelet_config = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
     runbook = HELM_INVENTORY["KIND_RUNBOOK"]
-    site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS if name != kubelet_config}
     instructions = HELM_INVENTORY["kind_runbook"](
-        (bundle / runbook).read_text(encoding="utf-8"), revision, components,
+        (bundle / runbook).read_text(encoding="utf-8"), revision, components, RELEASE_VERSION,
     )
     (bundle / runbook).write_text(instructions, encoding="utf-8")
     site[runbook] = evidence(bundle, bundle / runbook)

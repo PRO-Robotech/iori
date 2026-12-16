@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -21,6 +22,10 @@ import (
 type prepareStage string
 
 const (
+	prepareStageTokenReview       prepareStage = "token-review"
+	prepareStageResolve           prepareStage = "deployment-resolution"
+	prepareStageOpeningApproval   prepareStage = "opening-approval"
+	prepareStageClosingApproval   prepareStage = "closing-approval"
 	prepareStageOpeningProjection prepareStage = "opening-projection"
 	prepareStagePod               prepareStage = "pod-observation"
 	prepareStageClosingProjection prepareStage = "closing-projection"
@@ -50,11 +55,11 @@ func NewPrepareHandler(owner *DeliveryOwner) (http.Handler, error) {
 		return nil, ErrApprovalUnavailable
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		servePrepare(w, r, owner.Prepare)
+		servePrepare(w, r, workloaddelivery.MaxPrepareDuration, owner.Prepare)
 	}), nil
 }
 
-func servePrepare(w http.ResponseWriter, r *http.Request,
+func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 	prepare func(context.Context, workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error)) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -75,9 +80,12 @@ func servePrepare(w http.ResponseWriter, r *http.Request,
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), workloaddelivery.MaxPrepareDuration)
+	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
+	if limit := time.Now().Add(workloaddelivery.MaxPrepareDuration); deadline.After(limit) {
+		deadline = limit
+	}
 	if err := http.NewResponseController(w).SetReadDeadline(deadline); err != nil && !errors.Is(err, http.ErrNotSupported) {
 		http.Error(w, "Service Unavailable", http.StatusServiceUnavailable)
 		return

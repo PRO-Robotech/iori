@@ -44,7 +44,7 @@ func TestPrepareProtectedHTTPSConfinesDeliveryToSealedFileSet(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				servePrepare(w, r, func(_ context.Context, req workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+				servePrepare(w, r, workloaddelivery.MaxPrepareDuration, func(_ context.Context, req workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
 					if !jwsv1.ValidJTI(req.AttemptID) || req.Pod != approval.Query || req.JobPrepareVersion != 0 ||
 						string(req.ProfileAssertion) != "projected.profile.jwt" || string(req.FederationAssertion) != "projected.federation.jwt" {
 						t.Error("delivery owner did not receive its exact locator and two assertions")
@@ -193,7 +193,7 @@ func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
 			request.TLS = &tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13}
 			request.Header.Set("Content-Type", "application/json")
 			response := httptest.NewRecorder()
-			servePrepare(response, request, func(ctx context.Context, req workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+			servePrepare(response, request, workloaddelivery.MaxPrepareDuration, func(ctx context.Context, req workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
 				if req.AttemptID != brokerUID("8") || req.JobPrepareVersion != 0 {
 					t.Fatal("owner did not receive the exact Prepare attempt")
 				}

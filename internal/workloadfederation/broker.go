@@ -107,10 +107,16 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	federationAssertion = bytes.Clone(federationAssertion)
 	defer clear(profileAssertion)
 	defer clear(federationAssertion)
-	ctx, cancel := context.WithTimeout(ctx, workloaddelivery.MaxPrepareDuration)
+	budget := workloaddelivery.MaxPrepareDuration
+	if reviews != nil {
+		// Only native Prepare enters with both Pod assertions already reviewed.
+		budget = workloaddelivery.MaxDeploymentPrepareDuration
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	approved, err := b.readApproval(ctx, query)
 	if err != nil {
+		recordPrepareFailure(ctx, prepareStageOpeningApproval)
 		return err
 	}
 	pod := PodBinding{
@@ -140,6 +146,7 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	confirm := func(ctx context.Context, credential Credential, expiresAt time.Time) error {
 		current, err := b.readApproval(ctx, query)
 		if err != nil {
+			recordPrepareFailure(ctx, prepareStageClosingApproval)
 			return err
 		}
 		if current.Approval != approved.Approval || current.enrollmentExpiresAt != approved.enrollmentExpiresAt ||

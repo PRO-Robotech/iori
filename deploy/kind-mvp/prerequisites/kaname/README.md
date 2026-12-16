@@ -18,7 +18,7 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 К моменту установки должны быть готовы CNPG, OpenBao, cert-manager, почтовый ретранслятор и релизы `bao-certificates`, `bao-cnpg-profile`, `iori-kind-identity` и `bao-agent-keys` в `prt-kaname`. Последний ждёт создания Deployment перед первой записью ключей. Выполните команду из каталога `deploy/kind-mvp/prerequisites` проверенного пакета. Оба образа передаются по digest.
 
 ```bash
-helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.12.tgz -n prt-kaname \
+helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.13.tgz -n prt-kaname \
   -f kind-kaname.yaml -f helm/kind-identity/kaname-publication.yaml \
   --set-string "kaname.image=$KANAME_IMAGE" \
   --set-string "publication.adapterImage=$IORI_ADAPTER_IMAGE" \
@@ -33,6 +33,10 @@ Kaname монтирует листы `tls-kaname-server` и `tls-kaname-client` 
 Bootstrap signer поступает в контейнер Kaname из `tls-kaname-bootstrap-signer/tls.key`. Начальная публикация получает открытый SHA-256 точных байтов bootstrap public PEM из неизменяемого ConfigMap `bao-certificates-public`.
 
 Init-контейнер OpenBao Agent использует публичный `prt-openbao/openbao-ca` и токен ServiceAccount `kaname` с аудиторией `iori://kind/kaname-reader`. После аутентификации Agent записывает ключи обёртки JWKS и второго фактора в tmpfs и завершает работу. Основной контейнер читает их из `/var/run/kaname/bao-keys` через бинарную обёртку из закреплённого образа `publication.adapterImage`.
+
+Нативный sidecar `openbao-private-agent` обслуживает закрытые части подписных ключей JWT через `/var/run/kaname/bao-private/agent.sock`. Сокет с правами `0600` лежит в отдельном tmpfs и доступен Agent и основному контейнеру Kaname с UID/GID `65532`. Kaname монтирует том только для чтения. Agent проверяет TLS OpenBao тем же публичным CA и обновляет токен роли `kaname-signing`, используя отдельную проекцию токена с аудиторией `iori://kind/kaname-signing`. Токен OpenBao хранится в памяти Agent. Роль должна разрешать чтение и создание записей в `platform-secrets/data/prt-kaname/signing/*`. [OpenBao Agent API Proxy](https://openbao.org/docs/agent-and-proxy/agent/apiproxy/)
+
+Kaname отправляет `X-Vault-Request: true` и проверяет доступ к подписному материалу через сокет при старте. Agent принимает соединения ещё до завершения аутентификации, поэтому открытый сокет сам по себе не служит проверкой готовности. Установка использует штатную HTTP-проверку `/readyz` основного процесса Kaname. После перезапуска Agent очищает прежний путь сокета и аутентифицируется заново. [Нативные sidecar-контейнеры Kubernetes](https://kubernetes.io/docs/concepts/workloads/pods/sidecar-containers/)
 
 #### PostgreSQL в Kind
 

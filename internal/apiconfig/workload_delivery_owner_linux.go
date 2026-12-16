@@ -194,12 +194,16 @@ func (cfg workloadDeliveryOwnerConfiguration) listener() (*http.Server, error) {
 	}
 	protocols := new(http.Protocols)
 	protocols.SetHTTP1(true)
+	budget := workloaddelivery.MaxPrepareDuration
+	if cfg.NativeObservation != nil {
+		budget = workloaddelivery.MaxDeploymentPrepareDuration
+	}
 	server := &http.Server{
 		Addr: cfg.Listen.Address, Protocols: protocols,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS13,
 			ClientAuth: tls.NoClientCert, SessionTicketsDisabled: true},
 		ReadHeaderTimeout: 2 * time.Second, ReadTimeout: workloaddelivery.MaxPrepareDuration,
-		WriteTimeout: workloaddelivery.MaxPrepareDuration + 2*time.Second, MaxHeaderBytes: 8 << 10,
+		WriteTimeout: budget + 2*time.Second, MaxHeaderBytes: 8 << 10,
 		ErrorLog: log.New(io.Discard, "", 0),
 	}
 	server.SetKeepAlivesEnabled(false)

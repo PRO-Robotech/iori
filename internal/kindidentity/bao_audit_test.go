@@ -186,6 +186,7 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"iori-reader":                                  {"iori-reader", "iori-api", "prt-iori", "iori://kind/iori-reader", 300},
 	"iori-initializer":                             {"iori-initializer", "iori-api-initializer", "prt-iori", "iori://kind/iori-initializer", 300},
 	"kaname-reader":                                {"kaname-reader", "kaname", "prt-kaname", "iori://kind/kaname-reader", 300},
+	"kaname-signing":                               {"kaname-signing", "kaname", "prt-kaname", "iori://kind/kaname-signing", 300},
 	"kaname-initializer":                           {"kaname-initializer", "kaname-initializer", "prt-kaname", "iori://kind/kaname-initializer", 300},
 	"envoy-reader":                                 {"envoy-reader", "envoy-gateway", "prt-envoy", "iori://kind/envoy-reader", 300},
 	"envoy-initializer":                            {"envoy-initializer", "envoy-gateway-initializer", "prt-envoy", "iori://kind/envoy-initializer", 300},

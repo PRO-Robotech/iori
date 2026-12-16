@@ -178,7 +178,7 @@ func (o *ApprovalObserver) observeDelivery(ctx context.Context, query ApprovalQu
 		!workloaddelivery.ValidMaterialDigest(query.LaunchPlanDigest) || !workloaddelivery.ValidMaterialDigest(query.MaterialDigest) {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, workloaddelivery.MaxPrepareDuration)
 	defer cancel()
 	var result *DeliveryApproval
 	var targetPin observedApprovalTarget

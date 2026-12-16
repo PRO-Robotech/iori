@@ -77,7 +77,7 @@ func baoFoundationAuditRoles() []baoAuditRole {
 	for _, role := range foundationConsumerRoles() {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds, createIfAbsent: true})
 	}
-	for _, role := range []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), authorizationControllerRole()} {
+	for _, role := range []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), foundationKanameSigning(), authorizationControllerRole()} {
 		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds})
 	}
 	for _, issuer := range kindPKIRoles {

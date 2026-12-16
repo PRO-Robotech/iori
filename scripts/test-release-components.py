@@ -33,6 +33,9 @@ V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
 V52_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.12.tgz"
+V54_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.13.tgz"
+KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
+KANAME_RUNTIME_PATCH = "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
 V50_HELM_ADDITIONS = (
@@ -203,6 +206,35 @@ class HelmAssetInventoryTest(unittest.TestCase):
         for name in additions:
             self.assertTrue((SCRIPTS.parent / name).is_file(), name)
 
+    def test_v54_replaces_the_chart_and_adds_the_runtime_and_chart_sources(self):
+        inventory = HELM_INVENTORY["helm_assets_for_version"]
+        assets = inventory(54)
+        self.assertEqual(len(assets), len(set(assets)))
+        self.assertEqual(set(inventory(53)) - set(assets), {V52_KANAME_INSTALLATION})
+        self.assertEqual(set(assets) - set(inventory(53)), {
+            V54_KANAME_INSTALLATION,
+            KANAME_RUNTIME_PATCH,
+            "deploy/kind-mvp/prerequisites/kaname/patches/private-agent-socket.patch",
+            "deploy/kind-mvp/prerequisites/kaname/templates/bao-private-agent.yaml",
+        })
+        for version in (52, 53, 54):
+            with self.subTest(version=version):
+                self.assertIn(KANAME_RUNTIME_BUILDER, inventory(version))
+
+    def test_kaname_patch_pin_is_a_literal_read_without_executing_builder(self):
+        verify_patch = HELM_INVENTORY["verify_kaname_runtime_patch"]
+        digest = "f" * 64
+        pin = f'PATCH_DIGEST = "sha256:{digest}"\n'
+        with tempfile.TemporaryDirectory() as directory:
+            builder = Path(directory) / "builder.py"
+            builder.write_text(f'{pin}raise RuntimeError("builder ran")\n', encoding="utf-8")
+            verify_patch(builder, digest)
+            for source in (f"# {pin}", 'PATCH_DIGEST = "sha256:" + "f" * 64\n', pin * 2):
+                with self.subTest(source=source):
+                    builder.write_text(source, encoding="utf-8")
+                    with self.assertRaisesRegex(ValueError, "does not match the builder's PATCH_DIGEST"):
+                        verify_patch(builder, digest)
+
 
 class ReleaseComponentsTest(unittest.TestCase):
     def setUp(self):
@@ -316,7 +348,32 @@ class ReleaseComponentsTest(unittest.TestCase):
             "path": historical, "sha256": hashlib.sha256(old_chart.read_bytes()).hexdigest(),
         }
 
+    def replace_site_asset(self, name, data):
+        (self.bundle / name).write_bytes(data)
+        self.metadata["siteAssets"][name]["sha256"] = hashlib.sha256(data).hexdigest()
+
+    def downgrade_to_v53(self):
+        self.assertEqual(self.metadata["version"], 54)
+        self.restore_kaname_chart(V54_KANAME_INSTALLATION, V52_KANAME_INSTALLATION)
+        for asset in HELM_INVENTORY["V54_HELM_ADDITIONS"]:
+            del self.metadata["siteAssets"][asset]
+            path = self.bundle / asset
+            path.unlink()
+            for directory in path.parents:
+                if directory == self.bundle or any(directory.iterdir()):
+                    break
+                directory.rmdir()
+        runbook = HELM_INVENTORY["KIND_RUNBOOK"]
+        instructions = (self.bundle / runbook).read_bytes().replace(
+            Path(V54_KANAME_INSTALLATION).name.encode("ascii"), Path(V52_KANAME_INSTALLATION).name.encode("ascii"),
+        )
+        self.replace_site_asset(runbook, instructions)
+        self.metadata["version"] = 53
+        self.update_bundle()
+
     def downgrade_to_v52(self):
+        if self.metadata["version"] == 54:
+            self.downgrade_to_v53()
         self.assertEqual(self.metadata["version"], 53)
         del self.metadata["contracts"]["imageImportOpenapi"]
         (self.bundle / IMAGE_IMPORT_OPENAPI).unlink()
@@ -327,7 +384,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v51(self):
-        if self.metadata["version"] == 53:
+        if self.metadata["version"] >= 53:
             self.downgrade_to_v52()
         self.assertEqual(self.metadata["version"], 52)
         self.restore_kaname_chart(V52_KANAME_INSTALLATION, V45_KANAME_INSTALLATION)
@@ -1739,7 +1796,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn("unexpected release site asset inventory", result.stderr)
 
-    def test_v53_kind_instructions_match_this_release_and_resolve_local_links(self):
+    def test_v54_kind_instructions_match_this_release_and_resolve_local_links(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         path = self.bundle / name
         body = path.read_text(encoding="utf-8")
@@ -1747,6 +1804,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("kindApplication.sourceRevision=" + REVISION, body)
         self.assertNotIn("SHA256SUMS", body)
         self.assertIn("--timeout 15m iori-kyverno helm/kyverno-", body)
+        self.assertIn(f" kaname helm/{Path(V54_KANAME_INSTALLATION).name} ", body)
         for variable, image in HELM_INVENTORY["KIND_IMAGES"].items():
             digest = self.metadata["components"][image]["digest"]
             self.assertEqual(body.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)
@@ -1757,7 +1815,46 @@ class ReleaseComponentsTest(unittest.TestCase):
                 local = (doc.parent / link.split("#")[0]).resolve()
                 self.assertTrue(local.is_relative_to(self.bundle) and local.is_file(), link)
 
+    def test_v54_packages_the_new_chart_builder_and_patch(self):
+        self.assertEqual(self.metadata["version"], 54)
+        self.assertNotIn(V52_KANAME_INSTALLATION, self.metadata["siteAssets"])
+        self.assertFalse((self.bundle / V52_KANAME_INSTALLATION).exists())
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+        self.assert_packaged_helm_assets((
+            V54_KANAME_INSTALLATION, KANAME_RUNTIME_BUILDER, *HELM_INVENTORY["V54_HELM_ADDITIONS"],
+        ))
+
+    def test_v54_rejects_a_rechecksummed_alternate_kaname_chart(self):
+        self.replace_site_asset(V54_KANAME_INSTALLATION, (SCRIPTS.parent / V52_KANAME_INSTALLATION).read_bytes())
+        self.update_bundle()
+        self.assertIn("release requires the pinned Kaname installation chart", self.verify().stderr)
+
+    def test_v54_rejects_a_rechecksummed_kaname_runtime_patch(self):
+        original = (self.bundle / KANAME_RUNTIME_PATCH).read_bytes()
+        self.replace_site_asset(KANAME_RUNTIME_PATCH, original + b"\n# changed after packaging\n")
+        self.update_bundle()
+        self.assertIn("Kaname runtime patch does not match the builder's PATCH_DIGEST", self.verify().stderr)
+
+    def test_v54_rejects_rechecksummed_instructions_for_the_old_kaname_chart(self):
+        runbook = HELM_INVENTORY["KIND_RUNBOOK"]
+        instructions = (self.bundle / runbook).read_bytes().replace(
+            Path(V54_KANAME_INSTALLATION).name.encode("ascii"), Path(V52_KANAME_INSTALLATION).name.encode("ascii"),
+        )
+        self.replace_site_asset(runbook, instructions)
+        self.update_bundle()
+        self.assertIn("Kind instructions must install the pinned Kaname chart", self.verify().stderr)
+
+    def test_v53_accepts_the_historical_kaname_builder_without_a_patch_pin(self):
+        self.downgrade_to_v53()
+        self.replace_site_asset(KANAME_RUNTIME_BUILDER, b"# historical builder fixture\n")
+        self.update_bundle()
+        self.assertFalse((self.bundle / KANAME_RUNTIME_PATCH).exists())
+        result = self.verify()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_v53_rejects_stale_helm_pins_even_if_the_instructions_are_rehashed(self):
+        self.downgrade_to_v53()
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         path = self.bundle / name
         original = path.read_text(encoding="utf-8")
@@ -1769,6 +1866,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertIn("Kind instructions must match", self.verify().stderr)
 
     def test_v53_packages_and_verifies_the_image_import_openapi(self):
+        self.downgrade_to_v53()
         self.assertEqual(self.metadata["version"], 53)
         contract = self.bundle / IMAGE_IMPORT_OPENAPI
         data = contract.read_bytes()
@@ -1783,6 +1881,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v53_requires_both_the_image_import_openapi_file_and_evidence(self):
+        self.downgrade_to_v53()
         contract = self.bundle / IMAGE_IMPORT_OPENAPI
         data = contract.read_bytes()
         entry = self.metadata["contracts"].pop("imageImportOpenapi")
@@ -1803,6 +1902,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
 
     def test_v53_rejects_changed_image_import_openapi_path_or_digest(self):
+        self.downgrade_to_v53()
         contract = self.bundle / IMAGE_IMPORT_OPENAPI
         entry = self.metadata["contracts"]["imageImportOpenapi"]
         entry["path"] = self.metadata["contracts"]["openapi"]["path"]
@@ -1819,6 +1919,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn(f"release evidence does not match bundle: {IMAGE_IMPORT_OPENAPI}", self.verify().stderr)
 
     def test_v52_rejects_a_v53_image_import_openapi_inventory(self):
+        self.downgrade_to_v53()
         self.metadata["version"] = 52
         self.update_bundle()
         self.assertIn("unexpected release contract inventory", self.verify().stderr)
@@ -2574,7 +2675,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (54, "53", 53.0, True):
+        for version in (55, "54", 54.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -4121,7 +4222,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v53_signed_evidence_keeps_the_v52_component_set(self):
+        self.downgrade_to_v53()
         self.assertEqual(self.metadata["version"], 53)
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
+    def test_v54_signed_evidence_keeps_the_v53_component_set(self):
+        self.assertEqual(self.metadata["version"], 54)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v50_signed_evidence_keeps_the_v49_component_set(self):

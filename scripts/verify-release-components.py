@@ -119,6 +119,7 @@ IMAGES = {
     51: (*V32_IMAGES, "iori-admin"),
     52: (*V32_IMAGES, "iori-admin"),
     53: (*V32_IMAGES, "iori-admin"),
+    54: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -156,6 +157,7 @@ NATIVE_COMPONENTS = {
     51: ("iori", "iori-launch", "iori-runtime-guard"),
     52: ("iori", "iori-launch", "iori-runtime-guard"),
     53: ("iori", "iori-launch", "iori-runtime-guard"),
+    54: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -409,6 +411,10 @@ def verify_site_assets(root, assets, checksums, version):
         if name in mode_checked:
             mode = 0o755 if name in executables else 0o644
             require(stat.S_IMODE((root / name).stat().st_mode) == mode, f"invalid site asset mode: {name}")
+    if version >= 54:
+        HELM_INVENTORY["verify_kaname_runtime_patch"](
+            root / HELM_INVENTORY["KANAME_RUNTIME_BUILDER"], checksums[HELM_INVENTORY["KANAME_RUNTIME_PATCH"]],
+        )
 
     files = {root / name for name in expected}
     directories = {parent for path in files for parent in path.parents}
@@ -568,7 +574,7 @@ def verify(root, revision):
                 "kubelet must use the exact release carrier and workload ServiceAccount audience")
     if version >= 53:
         instructions = (root / HELM_INVENTORY["KIND_RUNBOOK"]).read_bytes()
-        expected = HELM_INVENTORY["kind_runbook"](instructions.decode("utf-8"), revision, components)
+        expected = HELM_INVENTORY["kind_runbook"](instructions.decode("utf-8"), revision, components, version)
         require(instructions == expected.encode("utf-8"), "Kind instructions must match the release revision and images")
     return components
 

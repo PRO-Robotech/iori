@@ -15,7 +15,7 @@ helm install iori-kind-identity "$prerequisites/helm/kind-identity" \
   --namespace prt-kaname --create-namespace --wait --timeout 4m \
   --set-string "image=$IORI_ADAPTER_IMAGE"
 
-helm install kaname "$prerequisites/helm/kaname-installation-0.1.12.tgz" \
+helm install kaname "$prerequisites/helm/kaname-installation-0.1.13.tgz" \
   --namespace prt-kaname --create-namespace --wait --timeout 12m \
   -f "$prerequisites/kind-kaname.yaml" \
   -f "$prerequisites/helm/kind-identity/kaname-publication.yaml" \

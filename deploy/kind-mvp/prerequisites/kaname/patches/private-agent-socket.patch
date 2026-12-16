@@ -1,0 +1,10 @@
+--- a/templates/deployment.yaml
++++ b/templates/deployment.yaml
+@@ -506,6 +506,7 @@
+           volumeMounts:
+             {{- if .Installation.kindIdentity }}
+             - {name: bao-keys, mountPath: /var/run/kaname/bao-keys, readOnly: true}
++            - {name: bao-private, mountPath: /var/run/kaname/bao-private, readOnly: true}
+             - {name: iori-hook, mountPath: /var/run/iori/hook, readOnly: true}
+             {{- include "kaname-installation.kindPostgresClientMount" "runtime" | nindent 12 }}
+             - name: tls-login-edge-ca

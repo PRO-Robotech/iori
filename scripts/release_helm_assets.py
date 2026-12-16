@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Site assets introduced by the Helm installation profile."""
 
+import ast
 import re
 
 HELM_SITE_DIRECTORIES = ("deploy/iori", "deploy/kind-mvp/prerequisites")
@@ -12,6 +13,9 @@ V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
 V44_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
 V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.12.tgz"
+V54_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.13.tgz"
+KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
+KANAME_RUNTIME_PATCH = f"{PREREQUISITES}/kaname-runtime/patches/openbao-private-material.patch"
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
@@ -26,6 +30,11 @@ V53_HELM_ADDITIONS = (
     "docs/product/production/openbao-platform.md",
     "docs/product/production/image-import.md",
 )
+V54_HELM_ADDITIONS = (
+    KANAME_RUNTIME_PATCH,
+    f"{PREREQUISITES}/kaname/patches/private-agent-socket.patch",
+    f"{PREREQUISITES}/kaname/templates/bao-private-agent.yaml",
+)
 KIND_IMAGES = {
     "IORI_ADAPTER_IMAGE": "iori-adapter",
     "IORI_ADMIN_IMAGE": "iori-admin",
@@ -37,7 +46,7 @@ KIND_IMAGES = {
 }
 
 
-def kind_runbook(document, revision, components):
+def kind_runbook(document, revision, components, version):
     """Bind the published Helm instructions to the actual images in this package.
 
     The checksum of SHA256SUMS and the results of a run are external evidence.
@@ -52,6 +61,13 @@ def kind_runbook(document, revision, components):
         not line.startswith("helm install --create-namespace --wait ") for line in commands
     ):
         raise ValueError("expected the 43 ordered Kind installs")
+    if version >= 54:
+        chart = kaname_installation_for_version(version).removeprefix(f"{PREREQUISITES}/")
+        kaname_charts = [
+            match[1] for command in commands if (match := re.search(r"(?<!\S)kaname\s+(helm/\S+)", command))
+        ]
+        if kaname_charts != [chart]:
+            raise ValueError("Kind instructions must install the pinned Kaname chart")
     for variable, image in KIND_IMAGES.items():
         prefix = f"| `{variable}` | `iori/{image}@"
         body, count = re.subn(re.escape(prefix) + r"sha256:[a-f0-9]{64}` \|",
@@ -87,6 +103,22 @@ def kubelet_provider_config(carrier_digest):
     }
 
 
+def verify_kaname_runtime_patch(builder, patch_sha256):
+    """Check the builder's literal patch pin without executing the bundled script."""
+    try:
+        module = ast.parse(builder.read_bytes(), filename=str(builder))
+    except SyntaxError as error:
+        raise ValueError("invalid Kaname runtime builder syntax") from error
+    pins = [
+        statement.value for statement in module.body
+        if isinstance(statement, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "PATCH_DIGEST" for target in statement.targets
+        )
+    ]
+    if len(pins) != 1 or not isinstance(pins[0], ast.Constant) or pins[0].value != f"sha256:{patch_sha256}":
+        raise ValueError("Kaname runtime patch does not match the builder's PATCH_DIGEST")
+
+
 V52_HELM_REMOVALS = (
     V51_MAILBOX_FORWARD,
     f"{PREREQUISITES}/helm/kaname-auth-edge/templates/materials.yaml",
@@ -99,9 +131,10 @@ KANAME_INSTALLATION_SHA256 = {
     V44_KANAME_INSTALLATION: "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839",
     V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
     V52_KANAME_INSTALLATION: "d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541",
+    V54_KANAME_INSTALLATION: "4d5b2d3d94ce4fb10a4e84decb968dca732ef1179b5b66b0880970a88ddf1965",
 }
 V52_HELM_ADDITIONS = (
-    "scripts/build-kind-kaname-oci.py",
+    KANAME_RUNTIME_BUILDER,
     "scripts/build-kind-envoy-oci.py",
     f"{PREREQUISITES}/envoy/patches/oidc-hmac-from-openbao-agent.patch",
     f"{PREREQUISITES}/iori-openbao.yaml",
@@ -420,6 +453,8 @@ HELM_ASSETS = (
 
 
 def kaname_installation_for_version(version):
+    if version >= 54:
+        return V54_KANAME_INSTALLATION
     if version >= 52:
         return V52_KANAME_INSTALLATION
     if version >= 45:
@@ -463,6 +498,8 @@ def helm_assets_for_version(version):
         assets += V52_HELM_ADDITIONS + (KIND_KUBELET_CONFIG,)
     if version >= 53:
         assets += V53_HELM_ADDITIONS
-        if len(assets) != len(set(assets)):
-            raise ValueError("duplicate release Helm asset")
+    if version >= 54:
+        assets += V54_HELM_ADDITIONS
+    if version >= 53 and len(assets) != len(set(assets)):
+        raise ValueError("duplicate release Helm asset")
     return assets

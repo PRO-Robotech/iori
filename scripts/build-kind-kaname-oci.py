@@ -4,7 +4,8 @@
 
 """Build the pinned Kaname Kind image as a local linux/amd64 OCI layout.
 
-Use a local Go 1.26.12 toolchain and prepopulated Go module cache.
+Use a local Kaname Git repository, Go 1.26.12 toolchain, and prepopulated
+Go module cache. The pinned Kaname source receives a verified Iori patch.
 Supply an OCI archive from `docker image save alpine:3` containing the
 pinned Alpine index and its linux/amd64 image. This tool validates the
 archive and checks the uncompressed root filesystem layer.
@@ -18,11 +19,20 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tarfile
 import tempfile
 
 REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
+PATCH = Path(__file__).resolve().parent.parent / (
+    "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
+)
+PATCH_DIGEST = "sha256:1f9deee699727f8a16d39bc3aab38ead42fc48b50420ce56d146a51b1716f58a"
+PATCH_LABEL = "io.iori.kaname.patch.digest"
+PATCH_TARGET = re.compile(
+    rb"(?:cmd/kaname|internal)/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.go"
+)
 GO_VERSION = "go1.26.12"
 ALPINE_REPO_DIGEST = "sha256:294b683cb724975bec92580e1e685676bd4b50bda910ddb8c51d4cabeaec77e6"
 ALPINE_MANIFEST_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
@@ -94,9 +104,36 @@ def extract_alpine_layer(docker_archive, destination):
     destination.write_bytes(contents)
 
 
-def build_binaries(repository, go, scratch):
-    git = ["git", "-C", str(repository)]
-    git_env = {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+def git_environment(home):
+    return {
+        "PATH": os.defpath,
+        "LC_ALL": "C",
+        "HOME": str(home),
+        "GIT_ALLOW_PROTOCOL": "",
+        "GIT_ATTR_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_NO_LAZY_FETCH": "1",
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_OPTIONAL_LOCKS": "0",
+    }
+
+
+def export_source(repository, scratch):
+    git_env = git_environment(scratch)
+    objects = subprocess.check_output(
+        ["git", "-C", str(repository), "rev-parse", "--path-format=absolute", "--git-path", "objects"], env=git_env,
+    )
+    # Use only the object store from Kaname. In particular, git archive would
+    # also read info/attributes from the checkout's Git directory.
+    archive_repository = scratch / "archive.git"
+    subprocess.run(["git", "init", "--bare", "--quiet", "--object-format=sha1", "--template=", str(archive_repository)],
+                   env=git_env, check=True)
+    git_env["GIT_OBJECT_DIRECTORY"] = os.fsdecode(objects.removesuffix(b"\n"))
+    # The published source object can be obtained with a single-commit fetch.
+    # Git must not try to follow its parents in this temporary bare view.
+    (archive_repository / "shallow").write_text(REVISION + "\n", encoding="ascii")
+    git = ["git", f"--git-dir={archive_repository}", "-c", "tar.umask=0000"]
     epoch = int(subprocess.check_output(git + ["show", "-s", "--format=%ct", REVISION], env=git_env))
     source = scratch / "source"
     source.mkdir()
@@ -104,24 +141,84 @@ def build_binaries(repository, go, scratch):
     with archive.open("wb") as output:
         subprocess.run(git + ["archive", "--format=tar", REVISION], stdout=output, env=git_env, check=True)
     with tarfile.open(archive, "r:") as snapshot:
-        snapshot.extractall(source, filter="data")
+        members = snapshot.getmembers()
+        if any(".git" in Path(member.name.lower()).parts for member in members):
+            raise ValueError("Git metadata in the Kaname source archive")
+        snapshot.extractall(source, members, filter="data")
     archive.unlink()
+    return source, epoch
 
+
+def apply_source_patch(source, patch):
+    # An explicit absent Git directory prevents discovery of a parent checkout.
+    git_env = {**git_environment(source.parent), "GIT_DIR": str(source.parent / "absent.git")}
+    git = ["git", "apply", "-p1", "--no-unsafe-paths", "--no-ignore-whitespace", "--whitespace=nowarn"]
+    stats = subprocess.check_output(git + ["--numstat", "-z", "--summary", "-"],
+                                    cwd=source, env=git_env, input=patch)
+    records, separator, summary = stats.rpartition(b"\0")
+    paths = [record.split(b"\t", 2)[-1] for record in records.split(b"\0")]
+    if not separator or any(not PATCH_TARGET.fullmatch(path) for path in paths):
+        raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/")
+    permitted = {b" " + action + b" mode 100644 " + path
+                 for action in (b"create", b"delete") for path in paths}
+    if any(line not in permitted for line in summary.splitlines()):
+        raise ValueError("The Kaname patch may only change regular files in place, create them, or delete them")
+    for path in paths:
+        target = source
+        for component in path.split(b"/"):
+            target /= os.fsdecode(component)
+            if target.is_symlink():
+                raise ValueError(f"Symbolic link in Kaname patch path: {target.relative_to(source)}")
+
+    # Git requires the complete context by default but can still relocate a
+    # hunk. Accept only the exact paths and diagnostics for unshifted hunks.
+    check = subprocess.run(git + ["--verbose", "--check", "-"], cwd=source, env=git_env,
+                           input=patch, capture_output=True)
+    expected = b"".join(b"Checking patch " + path + b"...\n" for path in paths)
+    if check.returncode or check.stdout or check.stderr != expected:
+        details = check.stderr.decode("ascii", errors="backslashreplace").strip()
+        raise ValueError(f"The Kaname patch does not apply exactly to the pinned source:\n{details}")
+    subprocess.run(git + ["-"], cwd=source, env=git_env, input=patch, check=True)
+
+
+def prepare_source(repository, scratch):
+    patch = PATCH.read_bytes()
+    actual = sha256(io.BytesIO(patch))
+    if actual != PATCH_DIGEST:
+        raise ValueError(f"Unexpected digest for {PATCH.name}: expected {PATCH_DIGEST}, got {actual}")
+    source, epoch = export_source(repository, scratch)
+    apply_source_patch(source, patch)
+    return source, epoch
+
+
+def build_binaries(repository, go, scratch):
+    source, epoch = prepare_source(repository, scratch)
+
+    # Keep the caller's local cache locations available for the offline build.
     go_env = {
-        **os.environ,
+        **{name: os.environ[name] for name in ("HOME", "GOMODCACHE", "GOPATH", "GOCACHE", "XDG_CACHE_HOME")
+           if name in os.environ},
+        "PATH": os.defpath,
+        "LC_ALL": "C",
+        "TMPDIR": str(scratch),
         "CGO_ENABLED": "0",
         "GOAMD64": "v1",
         "GOARCH": PLATFORM["architecture"],
+        "GOCACHEPROG": "",
         "GOENV": "off",
         "GOEXPERIMENT": "",
+        "GOFIPS140": "off",
         "GOFLAGS": "",
         "GONOPROXY": "none",
         "GOOS": PLATFORM["os"],
         "GOPROXY": "off",
+        "GOSUMDB": "off",
+        "GOTELEMETRYDIR": str(scratch / "telemetry"),
         "GOTOOLCHAIN": "local",
+        "GOVCS": "*:off",
         "GOWORK": "off",
+        "SOURCE_DATE_EPOCH": str(epoch),
     }
-    go_env.pop("GOROOT", None)
     go = str(go)
     version = subprocess.check_output([go, "version"], cwd=source, env=go_env, text=True).strip()
     if not version.startswith(f"go version {GO_VERSION} "):
@@ -192,6 +289,7 @@ def assemble(layout, base, app, epoch):
         "org.opencontainers.image.revision": REVISION,
         "org.opencontainers.image.title": "kaname",
         "org.opencontainers.image.version": REVISION[:8],
+        PATCH_LABEL: PATCH_DIGEST,
     }
     created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     config = put_json_blob(layout, blobs, CONFIG_TYPE, {

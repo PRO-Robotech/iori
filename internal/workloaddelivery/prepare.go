@@ -25,6 +25,11 @@ const (
 	MaxPrepareResponse = 64 << 20
 	MaxPrepareDuration = 15 * time.Second
 
+	// Native Deployment Prepare covers two approvals, two TokenReviews,
+	// resolution and, for nonempty plans, exchange and protected reads.
+	// Each approval, credential and signed read retains its own shorter bound.
+	MaxDeploymentPrepareDuration = 3 * MaxPrepareDuration
+
 	DurableJobPrepareVersion    = 1
 	DurableJobPrepareAnnotation = "iori.pro-robotech.io/job-prepare"
 	DurableJobPrepareProfile    = "v1"
@@ -217,7 +222,11 @@ func prepareProtectedBatch(ctx context.Context, config Config, ownerOrigin strin
 	if err != nil || len(wire) > MaxPrepareRequest {
 		return ProtectedBatch{}, ErrConfig
 	}
-	ctx, cancel := context.WithTimeout(ctx, MaxPrepareDuration)
+	budget := MaxPrepareDuration
+	if jobPrepareVersion == 0 {
+		budget = MaxDeploymentPrepareDuration
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, ownerOrigin+PreparePath, bytes.NewReader(wire))
 	if err != nil {

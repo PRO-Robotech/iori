@@ -44,7 +44,7 @@ func NewDynamicPrepareHandler(cfg DynamicPrepareConfig) (http.Handler, error) {
 	}
 	cfg.Routes = slices.Clone(cfg.Routes)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		servePrepare(w, r, cfg.prepare)
+		servePrepare(w, r, workloaddelivery.MaxDeploymentPrepareDuration, cfg.prepare)
 	}), nil
 }
 
@@ -60,6 +60,7 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 	reviews, err := reviewPodAssertions(ctx, cfg.Reviewer, pod, request.ProfileAssertion, request.FederationAssertion,
 		cfg.ProfileTokenAudience, cfg.FederationTokenAudience)
 	if err != nil {
+		recordPrepareFailure(ctx, prepareStageTokenReview)
 		return nil, nil, err
 	}
 	ctx, cancel := context.WithDeadline(ctx, reviews.expiresAt)
@@ -72,6 +73,7 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 		defer selected.Close()
 	}
 	if err != nil {
+		recordPrepareFailure(ctx, prepareStageResolve)
 		return nil, nil, err
 	}
 	observer, token := selected.Observer, selected.Token

@@ -25,8 +25,8 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 18 {
-		t.Fatalf("got %d foundation requests, want 18", len(plan))
+	if len(plan) != 20 {
+		t.Fatalf("got %d foundation requests, want 20", len(plan))
 	}
 
 	checkFoundationRequest(t, plan[0], "sys/auth/k8s-kind", `{"type":"kubernetes"}`)
@@ -81,8 +81,12 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		}
 	}
 	checkFoundationRole(t, plan[12:14], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
-	checkFoundationRoleWriterPolicy(t, plan[14], plan[15])
-	checkFoundationRole(t, plan[16:18], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
+	checkFoundationRole(t, plan[14:16], "kaname-signing", "prt-kaname", "kaname", map[string]string{
+		"platform-secrets/data/prt-kaname/signing/+": `"create", "read"`,
+	})
+	checkFoundationRoleWriterPolicy(t, plan[16], plan[17])
+	checkFoundationRole(t, plan[18:20], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
+		"auth/k8s-kind/role/kaname-signing":                               `"read"`,
 		"auth/k8s-kind/role/iori-oauth-initializer":                       `"read"`,
 		"auth/k8s-kind/role/openbao-authorization-controller":             `"read"`,
 		"platform-secrets/config":                                         `"read"`,
@@ -218,7 +222,7 @@ func checkFoundationRequest(t *testing.T, request baoRequest, path, payload stri
 	}
 }
 
-var foundationTestACLRule = regexp.MustCompile(`^path "([a-z0-9/-]+)" \{ capabilities = \[("read"|"create", "read")\] \}$`)
+var foundationTestACLRule = regexp.MustCompile(`^path "([a-z0-9/-]+(?:/\+)?)" \{ capabilities = \[("read"|"create", "read")\] \}$`)
 
 func checkFoundationRole(t *testing.T, requests []baoRequest, name, namespace, serviceAccount string, allowed map[string]string) {
 	t.Helper()

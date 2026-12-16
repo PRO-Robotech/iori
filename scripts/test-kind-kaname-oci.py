@@ -2,23 +2,154 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verify two built Kaname OCI layouts against each other and reference binaries."""
+"""Verify the pinned Kaname source patch and compare two built OCI layouts."""
 
 import argparse
 import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
+import subprocess
 import tarfile
+import tempfile
 import unittest
+from unittest import mock
+
+SPEC = importlib.util.spec_from_file_location(
+    "build_kind_kaname_oci", Path(__file__).with_name("build-kind-kaname-oci.py")
+)
+BUILD = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(BUILD)
 
 REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
+PATCH_LABEL = "io.iori.kaname.patch.digest"
 ALPINE_DIFF_ID = "sha256:74d97c428c51a828f9051a7a40a53ff1fc99e54fc30323ce36760701b0b7f711"
 PLATFORM = {"os": "linux", "architecture": "amd64"}
+ORIGINAL = 'package sample\n\nvar value = "before"\n'
+UPDATED = ORIGINAL.replace('"before"', '"after"')
+MODIFICATION = (
+    b"diff --git a/internal/sample.go b/internal/sample.go\n"
+    b"--- a/internal/sample.go\n"
+    b"+++ b/internal/sample.go\n"
+    b"@@ -1,3 +1,3 @@\n"
+    b" package sample\n"
+    b" \n"
+    b'-var value = "before"\n'
+    b'+var value = "after"\n'
+)
 
 
 def digest(path):
     with path.open("rb") as source:
         return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+class KanameSourceTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="kaname-source-test-")))
+        self.scratch = self.root / "scratch"
+        self.scratch.mkdir()
+
+    def git(self, repository, *args):
+        return subprocess.check_output(["git", "-C", str(repository), *args], env=BUILD.git_environment(self.root))
+
+    def test_verified_patch_applies_to_linked_worktree_export(self):
+        repository = self.root / "kaname"
+        repository.mkdir()
+        (repository / "internal").mkdir()
+        (repository / "internal/sample.go").write_text(ORIGINAL)
+        self.git(repository, "init", "--quiet", "--object-format=sha1", "--template=")
+        self.git(repository, "add", "internal/sample.go")
+        self.git(repository, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+        revision = self.git(repository, "rev-parse", "HEAD").decode().strip()
+        epoch = int(self.git(repository, "show", "-s", "--format=%ct", revision))
+        worktree = self.root / "linked"
+        self.git(repository, "worktree", "add", "--quiet", "--detach", str(worktree), revision)
+        (worktree / "internal/sample.go").write_text(UPDATED)
+        (worktree / "internal/added.go").write_text("package sample\n")
+        self.git(worktree, "add", "-N", "internal/added.go")
+        patch = self.root / "fixture.patch"
+        patch.write_bytes(self.git(worktree, "diff", "--binary", revision))
+
+        (repository / ".git/info").mkdir(exist_ok=True)
+        (repository / ".git/info/attributes").write_text("internal/sample.go export-ignore\n")
+        (worktree / "internal/sample.go").write_text("dirty checkout\n")
+        hostile_env = {
+            "GIT_DIR": str(self.root / "incorrect.git"),
+            "GIT_WORK_TREE": str(repository),
+            "GIT_OBJECT_DIRECTORY": str(self.root / "incorrect-objects"),
+            "PATH": str(self.root),
+        }
+        with (
+            mock.patch.multiple(BUILD, REVISION=revision, PATCH=patch, PATCH_DIGEST="sha256:" + digest(patch)),
+            mock.patch.dict(os.environ, hostile_env),
+        ):
+            source, actual_epoch = BUILD.prepare_source(worktree, self.scratch)
+        self.assertEqual(actual_epoch, epoch)
+        self.assertEqual((source / "internal/sample.go").read_text(), UPDATED)
+        self.assertEqual((source / "internal/added.go").read_text(), "package sample\n")
+        self.assertFalse((source / ".git").exists())
+        self.assertEqual((worktree / "internal/sample.go").read_text(), "dirty checkout\n")
+
+    def test_digest_mismatch_stops_before_export(self):
+        patch = self.root / "changed.patch"
+        patch.write_bytes(MODIFICATION)
+        with mock.patch.object(BUILD, "PATCH", patch), mock.patch.object(BUILD, "export_source") as export:
+            with self.assertRaisesRegex(ValueError, r"Unexpected digest for changed\.patch"):
+                BUILD.prepare_source(self.root, self.scratch)
+            export.assert_not_called()
+
+    def test_rejects_a_shifted_hunk_and_diverged_context(self):
+        source = self.scratch / "source"
+        (source / "internal").mkdir(parents=True)
+        sample = source / "internal/sample.go"
+        sample.write_text(ORIGINAL)
+        for patch in (MODIFICATION.replace(b"@@ -1,3 +1,3 @@", b"@@ -2,3 +2,3 @@"),
+                      MODIFICATION.replace(b" package sample", b" package other")):
+            with self.assertRaisesRegex(ValueError, "does not apply exactly"):
+                BUILD.apply_source_patch(source, patch)
+            self.assertEqual(sample.read_text(), ORIGINAL)
+
+    def test_rejects_outside_paths_and_nonregular_updates(self):
+        source = self.scratch / "source"
+        (source / "internal").mkdir(parents=True)
+        sample = source / "internal/sample.go"
+        sample.write_text(ORIGINAL)
+        (source / "sample.go").write_text(ORIGINAL)
+        (source / "internal/existing.go").symlink_to("../sample.go")
+        symlink = b"""diff --git a/internal/link.go b/internal/link.go
+new file mode 120000
+--- /dev/null
++++ b/internal/link.go
+@@ -0,0 +1 @@
++sample.go
+"""
+        for patch, error in (
+            (MODIFICATION.replace(b"internal/sample.go", b"sample.go"), "may only touch Go files"),
+            (MODIFICATION.replace(b"internal/sample.go", b"internal/../sample.go"), "may only touch Go files"),
+            (MODIFICATION.replace(b"a/internal/sample.go", b"a/sample.go"), "does not apply exactly"),
+            (MODIFICATION.replace(b"internal/sample.go", b"internal/existing.go"), "Symbolic link in Kaname patch path"),
+            (symlink, "may only change regular files"),
+        ):
+            with self.subTest(patch=patch), self.assertRaisesRegex(ValueError, error):
+                BUILD.apply_source_patch(source, patch)
+            self.assertEqual(sample.read_text(), ORIGINAL)
+            self.assertEqual((source / "sample.go").read_text(), ORIGINAL)
+            self.assertFalse((source / "internal/link.go").is_symlink())
+
+    def test_patch_digest_in_oci_config_and_manifest(self):
+        base, app = self.root / "base", self.root / "app"
+        base.write_bytes(b"base")
+        app.write_bytes(b"app")
+        layout = self.root / "oci"
+        manifest_digest = BUILD.assemble(layout, base, app, 0)
+        blobs = layout / "blobs/sha256"
+        manifest = json.loads((blobs / manifest_digest.removeprefix("sha256:")).read_bytes())
+        config = json.loads((blobs / manifest["config"]["digest"].removeprefix("sha256:")).read_bytes())
+        self.assertRegex(BUILD.PATCH_DIGEST, r"^sha256:[0-9a-f]{64}$")
+        self.assertEqual(manifest["annotations"][PATCH_LABEL], BUILD.PATCH_DIGEST)
+        self.assertEqual(config["config"]["Labels"][PATCH_LABEL], BUILD.PATCH_DIGEST)
 
 
 class KanameImageTest(unittest.TestCase):
@@ -44,6 +175,7 @@ class KanameImageTest(unittest.TestCase):
         self.assertEqual(app_config["Entrypoint"], ["/usr/local/bin/kaname"])
         self.assertEqual(app_config["Labels"]["org.opencontainers.image.revision"], REVISION)
         self.assertEqual(app_config["Labels"]["org.opencontainers.image.version"], REVISION[:8])
+        self.assertEqual(app_config["Labels"][PATCH_LABEL], BUILD.PATCH_DIGEST)
         self.assertEqual(app_config["Labels"], self.manifest["annotations"])
         self.assertEqual({key: self.config[key] for key in PLATFORM}, PLATFORM)
 
@@ -81,11 +213,19 @@ class KanameImageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("layout", type=Path)
-    parser.add_argument("repeat", type=Path)
-    parser.add_argument("reference", type=Path)
+    parser.add_argument("layout", type=Path, nargs="?")
+    parser.add_argument("repeat", type=Path, nargs="?")
+    parser.add_argument("reference", type=Path, nargs="?")
+    parser.add_argument("--source-only", action="store_true", help="run synthetic checks without built images")
     args = parser.parse_args()
-    KanameImageTest.layout = args.layout
-    KanameImageTest.repeat = args.repeat
-    KanameImageTest.reference = args.reference
-    unittest.main(argv=[parser.prog], verbosity=2)
+    image_args = (args.layout, args.repeat, args.reference)
+    selection = ["KanameSourceTest"]
+    if args.source_only:
+        if any(image_args):
+            parser.error("--source-only takes no layout or reference directories")
+    else:
+        if not all(image_args):
+            parser.error("layout, repeat, and reference are required without --source-only")
+        KanameImageTest.layout, KanameImageTest.repeat, KanameImageTest.reference = image_args
+        selection.append("KanameImageTest")
+    unittest.main(argv=[parser.prog, *selection], verbosity=2)

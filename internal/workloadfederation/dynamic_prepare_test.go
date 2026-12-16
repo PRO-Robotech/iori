@@ -95,8 +95,12 @@ func TestDynamicPrepareBindsReviewedPodToCurrentDeployment(t *testing.T) {
 				InstallationID: fixture.key.InstallationID, ClusterID: observerConfig.ClusterID,
 				ProfileTokenAudience: profile.Audiences[0], FederationTokenAudience: federation.Audiences[0],
 				Reviewer: reviewer, Routes: []ProtectedReadRoute{route},
-				Resolve: func(_ context.Context, reviewed PodBinding, query ApprovalQuery) (ResolvedDeploymentDelivery, error) {
+				Resolve: func(ctx context.Context, reviewed PodBinding, query ApprovalQuery) (ResolvedDeploymentDelivery, error) {
 					resolves++
+					deadline, ok := ctx.Deadline()
+					if remaining := time.Until(deadline); !ok || remaining <= workloaddelivery.MaxPrepareDuration || remaining > workloaddelivery.MaxDeploymentPrepareDuration {
+						t.Fatalf("native Prepare aggregate deadline %v", remaining)
+					}
 					if reviews.Load() != 2 || reviewed != pod || query != fixture.query {
 						t.Fatal("scope resolved without both reviews of the exact Pod")
 					}
