@@ -555,6 +555,11 @@ def verify(root, revision):
     verify_migrations(root, release["migrations"], checksums, version)
     if version >= 24:
         verify_site_assets(root, release.get("siteAssets"), checksums, version)
+    if version >= 52:
+        profile = HELM_INVENTORY["kubelet_provider_config"](components[LAUNCH_INIT]["digest"])
+        expected = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        require((root / HELM_INVENTORY["KIND_KUBELET_CONFIG"]).read_bytes() == expected,
+                "kubelet must use the exact release carrier and workload ServiceAccount audience")
     return components
 
 

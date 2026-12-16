@@ -1,8 +1,10 @@
 {{- if (.Values.kindApplication | default dict).enabled -}}
 {{- $values := include "iori.kindApplicationValues" . | mustFromJson -}}
 {{- $root := merge (dict "Values" $values) (omit . "Values") -}}
-{{- range $resource := list "admin" "api-materials" "api" "assignment-controller" "bao-projection-controller"
-                            "internal-gateway" "native-workload-runtime-class" "portal-edge" "registry-owner"
+{{- $wal := include "iori.kindWALOwnerProfile" $root | mustFromJson -}}
+{{- $_ := set $values.registryOwner "kubeletPull" (dict "nodeName" $wal.node "audience" "https://zot.prt-zot.svc.cluster.local:5000/runtime") -}}
+{{- range $resource := list "admin" "api-materials" "api" "assignment-controller" "bao-projection-controller" "image-admission"
+                            "internal-gateway" "native-workload-runtime-class" "portal-edge" "registry-owner" "registry-kubelet-pull"
                             "vault-projection" "vault-route" "wal-owner" "workload-observation" "wal/database-clients" -}}
   {{- $content := include (printf "%s/%s.yaml" $.Template.BasePath $resource) $root | trim -}}
   {{- if $content }}

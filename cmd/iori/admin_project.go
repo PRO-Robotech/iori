@@ -22,18 +22,21 @@ import (
 
 const adminProjectUsage = `Usage in iori admin console:
   project list
-  project grant --project PROJECT_ID --confirm PROJECT_ID [--reservation OPERATION_ID]`
+  project grant --project PROJECT_ID --confirm PROJECT_ID [--reservation APP_OPERATION_ID]
+  project grant --project PROJECT_ID --confirm PROJECT_ID --reservation ENV_OPERATION_ID --app APP_ID`
 
 const (
 	adminProjectViewerRole     = "rol7ad445624b1d0e9a1"
 	adminProjectOperatorRole   = "role02c272c55c094e54"
 	adminProjectControllerRole = "rol862867c9af78ae1ff"
+	adminProjectImageUserRole  = "rol125f4a663a1b4206d"
 )
 
 type adminProjectOptions struct {
 	grant       bool
 	project     string
 	reservation string
+	application string
 }
 
 func parseAdminProject(args []string) (adminProjectOptions, error) {
@@ -48,11 +51,18 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 		options.grant = true
 		flags.StringVar(&options.project, "project", "", "exact Kaname Project ID")
 		flags.StringVar(&confirm, "confirm", "", "repeat the exact Project ID to confirm the grant")
-		flags.Func("reservation", "exact Iori Application reservation operation", func(value string) error {
+		flags.Func("reservation", "exact Iori reservation operation", func(value string) error {
 			if !ids.IsValid(value, "ior") {
 				return errors.New("expected a canonical Iori operation ID")
 			}
 			options.reservation = value
+			return nil
+		})
+		flags.Func("app", "exact parent Application ID for an Environment reservation", func(value string) error {
+			if _, err := ioriclient.PrepareReservation(ioriclient.ReservationInput{ApplicationID: value}); err != nil {
+				return errors.New("expected a canonical Iori application ID")
+			}
+			options.application = value
 			return nil
 		})
 	} else if args[0] != "list" {
@@ -65,6 +75,9 @@ func parseAdminProject(args []string) (adminProjectOptions, error) {
 	}
 	if options.grant && (!ids.IsValid(options.project, "prj") || confirm != options.project) {
 		return options, errors.New("repeat the same canonical Project ID in --project and --confirm")
+	}
+	if options.application != "" && options.reservation == "" {
+		return options, errors.New("--app requires an Environment operation ID in --reservation")
 	}
 	return options, nil
 }
@@ -158,12 +171,12 @@ func executeAdminProject(ctx context.Context, options adminProjectOptions, stdou
 	project := projects[index]
 	grants := adminProjectReadGrants(project.ID, reader, controller)
 	if options.reservation != "" {
-		applicationGrants, err := adminProjectReservationGrants(ctx, primary, actorProvider(primaryCredentials, actor),
-			actor.SubjectID, userID, project, options.reservation, controller)
+		reservationGrants, err := adminProjectReservationGrants(ctx, primary, actorProvider(primaryCredentials, actor),
+			userID, project, options.reservation, options.application, controller)
 		if err != nil {
 			return err
 		}
-		grants = applicationGrants
+		grants = reservationGrants
 	}
 	state, err := ioriStateDir()
 	if err != nil {
@@ -181,31 +194,43 @@ func adminProjectReadGrants(project, reader, controller string) []ioriclient.Kan
 }
 
 func adminProjectReservationGrants(ctx context.Context, primary profile, credentials ioriclient.CredentialProvider,
-	subject, user string, project ioriclient.KanameProject, reservation, controller string,
+	userID string, project ioriclient.KanameProject, reservation, application, controller string,
 ) ([]ioriclient.KanameProjectGrant, error) {
+	input := ioriclient.ReservationInput{ProjectID: project.ID}
+	if application != "" {
+		input = ioriclient.ReservationInput{ApplicationID: application}
+	}
+	write, err := ioriclient.PrepareReservation(input)
+	if err != nil {
+		return nil, err
+	}
 	client, err := ioriclient.New(ioriclient.Config{Origin: primary.APIURL, CAFile: primary.CAFile, Credentials: credentials})
 	if err != nil {
 		return nil, err
 	}
 	defer client.CloseIdleConnections()
-	write, err := ioriclient.PrepareReservation(ioriclient.ReservationInput{ProjectID: project.ID})
-	if err != nil {
-		return nil, err
-	}
 	operation, _, err := client.GetOperation(ctx, reservation)
 	if err != nil {
 		return nil, err
 	}
-	address, err := write.DecodeReceipt(operation, subject)
+	address, err := write.DecodeReceipt(operation, "user:"+userID)
 	if err != nil || address.GetAccountId() != project.AccountID || address.GetProjectId() != project.ID {
 		return nil, errors.New("the Iori reservation is not for this user and selected Project")
 	}
 	env := &iamv1.ResourceRef{Type: "iori.environment", Id: address.GetEnvironmentId()}
-	app := &iamv1.ResourceRef{Type: "iori.application", Id: address.GetApplicationId()}
-	return []ioriclient.KanameProjectGrant{
-		{ProjectID: project.ID, RoleID: adminProjectOperatorRole, Subject: &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: user}, Targets: []*iamv1.ResourceRef{app, env}},
+	user := &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: userID}
+	grants := []ioriclient.KanameProjectGrant{
+		{ProjectID: project.ID, RoleID: adminProjectOperatorRole, Subject: user, Targets: []*iamv1.ResourceRef{env}},
 		{ProjectID: project.ID, RoleID: adminProjectControllerRole, Subject: adminProjectServiceAccount(controller), Targets: []*iamv1.ResourceRef{env}},
-	}, nil
+	}
+	if application == "" {
+		app := &iamv1.ResourceRef{Type: "iori.application", Id: address.GetApplicationId()}
+		grants[0].Targets = []*iamv1.ResourceRef{app, env}
+		grants = append(grants, ioriclient.KanameProjectGrant{
+			ProjectID: project.ID, RoleID: adminProjectImageUserRole, Subject: user, Targets: []*iamv1.ResourceRef{app},
+		})
+	}
+	return grants, nil
 }
 
 func adminProjectServiceAccount(id string) *iamv1.Subject {

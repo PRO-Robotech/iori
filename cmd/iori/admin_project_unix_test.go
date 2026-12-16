@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -22,6 +23,7 @@ import (
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
@@ -177,5 +179,127 @@ func TestAdminProjectListsVisibleProjectsAndReusesVerifiedGrantReceipt(t *testin
 	}
 	if posts.Load() != 1 || polls.Load() != 1 || reads.Load() != 1 {
 		t.Fatal("the repeated command did not reuse the exact existing grant")
+	}
+}
+
+func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *testing.T) {
+	const reservation = "ior00000000000000001"
+	project := ioriclient.KanameProject{ID: adminProjectFixtureID, AccountID: adminProjectAccount}
+	for _, tc := range []struct {
+		name, kind, operationID, projectID, accountID, principal string
+	}{
+		{"exact", "app", reservation, project.ID, project.AccountID, adminProjectUserID},
+		{"foreign-user", "app", reservation, project.ID, project.AccountID, "usr00000000000000002"},
+		{"foreign-project", "app", reservation, "prj00000000000000002", project.AccountID, adminProjectUserID},
+		{"foreign-account", "app", reservation, project.ID, "acc00000000000000002", adminProjectUserID},
+		{"different-operation", "app", "ior00000000000000002", project.ID, project.AccountID, adminProjectUserID},
+		{"environment-only", "env", reservation, project.ID, project.AccountID, adminProjectUserID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			receipt := reservationOperation(tc.kind, tc.operationID, tc.projectID, reservationApp, tc.principal)
+			receipt = strings.ReplaceAll(receipt, `"accountId":"account"`, `"accountId":"`+tc.accountID+`"`)
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/operations/"+reservation ||
+					r.Header.Get("Authorization") != "Bearer "+adminProjectToken {
+					t.Error("Iori did not receive the exact read with the current caller's credential")
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, receipt)
+			}))
+			t.Cleanup(server.Close)
+			ca := filepath.Join(protectedTestDirectory(t), "ca.pem")
+			if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0644); err != nil {
+				t.Fatal(err)
+			}
+			credential := func(context.Context) (ioriclient.Credential, error) {
+				return ioriclient.Credential{SubjectID: adminProjectSubject, ClientID: "fixture-client", Bearer: adminProjectToken}, nil
+			}
+			grants, err := adminProjectReservationGrants(t.Context(), profile{APIURL: server.URL, CAFile: ca},
+				credential, adminProjectUserID, project, reservation, adminProjectControl)
+			if tc.name != "exact" {
+				if err == nil || len(grants) != 0 {
+					t.Fatal("returned grants for a receipt outside the exact application reservation")
+				}
+				return
+			}
+			if err != nil || len(grants) != 3 {
+				t.Fatalf("wanted three exact grants, received %d: %v", len(grants), err)
+			}
+			app := &iamv1.ResourceRef{Type: "iori.application", Id: reservationApp}
+			env := &iamv1.ResourceRef{Type: "iori.environment", Id: reservationEnv}
+			user := &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: adminProjectUserID}
+			for i, want := range []ioriclient.KanameProjectGrant{
+				{ProjectID: project.ID, RoleID: "role02c272c55c094e54", Subject: user, Targets: []*iamv1.ResourceRef{app, env}},
+				{ProjectID: project.ID, RoleID: "rol862867c9af78ae1ff", Subject: adminProjectServiceAccount(adminProjectControl), Targets: []*iamv1.ResourceRef{env}},
+				{ProjectID: project.ID, RoleID: "rol125f4a663a1b4206d", Subject: user, Targets: []*iamv1.ResourceRef{app}},
+			} {
+				have := grants[i]
+				if have.ProjectID != want.ProjectID || have.RoleID != want.RoleID || !proto.Equal(have.Subject, want.Subject) ||
+					len(have.Targets) != len(want.Targets) {
+					t.Fatalf("grant %d has unexpected scope, role, subject or number of targets: %+v", i, have)
+				}
+				for j, target := range want.Targets {
+					if !proto.Equal(have.Targets[j], target) {
+						t.Fatalf("grant %d has unexpected target %v", i, have.Targets[j])
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestAdminProjectImageGrantDoesNotResubmitAfterAmbiguousResponse(t *testing.T) {
+	var posts atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		posts.Add(1)
+		var request iamv1.CreateAccessBindingRequest
+		body, err := io.ReadAll(r.Body)
+		if err != nil || protojson.Unmarshal(body, &request) != nil {
+			t.Error("could not decode the image grant")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		targets := request.GetTarget().GetResources().GetResources()
+		if r.Method != http.MethodPost || r.URL.Path != "/iam/v1/accessBindings" ||
+			len(targets) != 1 || targets[0].GetType() != "iori.application" || targets[0].GetId() != reservationApp ||
+			request.GetRoleId() != "rol125f4a663a1b4206d" || request.GetScopeType() != "iam.project" ||
+			request.GetScopeId() != adminProjectFixtureID || len(request.GetSubjects()) != 1 ||
+			request.GetSubjects()[0].GetType() != iamv1.SubjectType_SUBJECT_TYPE_USER ||
+			request.GetSubjects()[0].GetId() != adminProjectUserID {
+			t.Error("image grant used a different subject, role, or target")
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	t.Cleanup(server.Close)
+	dir := protectedTestDirectory(t)
+	ca := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0644); err != nil {
+		t.Fatal(err)
+	}
+	client, err := ioriclient.NewChildRegistrationClient(ioriclient.ChildRegistrationConfig{
+		Origin: server.URL, CAFile: ca,
+		Credentials: func(context.Context) (ioriclient.Credential, error) {
+			return ioriclient.Credential{SubjectID: adminProjectSubject, ClientID: "fixture-client", Bearer: adminProjectToken}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	grant := ioriclient.KanameProjectGrant{ProjectID: adminProjectFixtureID, RoleID: adminProjectImageUserRole,
+		Subject: &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: adminProjectUserID},
+		Targets: []*iamv1.ResourceRef{{Type: "iori.application", Id: reservationApp}}}
+	var stdout, stderr bytes.Buffer
+	if err := applyAdminProjectGrants(t.Context(), client, server.URL, dir, adminProjectSubject,
+		[]ioriclient.KanameProjectGrant{grant}, &stdout, &stderr); !errors.Is(err, ioriclient.ErrAmbiguous) {
+		t.Fatalf("first attempt should report an ambiguous response: %v", err)
+	}
+	if err := applyAdminProjectGrants(t.Context(), client, server.URL, dir, adminProjectSubject,
+		[]ioriclient.KanameProjectGrant{grant}, &stdout, &stderr); err == nil ||
+		!strings.Contains(err.Error(), "earlier grant outcome is unknown") {
+		t.Fatalf("retry should preserve the unknown grant state: %v", err)
+	}
+	if posts.Load() != 1 || stdout.Len() != 0 {
+		t.Fatal("retry resubmitted a possibly applied grant or published a success")
 	}
 }

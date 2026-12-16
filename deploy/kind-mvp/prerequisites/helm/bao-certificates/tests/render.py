@@ -121,7 +121,13 @@ class BaoCertificateRenderTests(unittest.TestCase):
         site = CHART.parents[1]
         config = yaml.safe_load((site / "kind-openbao.yaml").read_text())
         node, = config["nodes"]
-        api = yaml.safe_load(node["kubeadmConfigPatches"][0])["apiServer"]
+        patches = {item["kind"]: item for item in map(yaml.safe_load, node["kubeadmConfigPatches"])}
+        self.assertEqual(patches["KubeletConfiguration"]["imagePullCredentialsVerificationPolicy"], "AlwaysVerify")
+        self.assertEqual(patches["InitConfiguration"]["nodeRegistration"]["kubeletExtraArgs"], [
+            {"name": "image-credential-provider-bin-dir", "value": "/opt/iori/bin"},
+            {"name": "image-credential-provider-config", "value": "/etc/kubernetes/iori-registry/credentials.json"},
+        ])
+        api = patches["ClusterConfiguration"]["apiServer"]
         self.assertTrue(all(mount["readOnly"] for mount in node["extraMounts"] + api["extraVolumes"]))
         self.assertFalse(any(output in str(mount) for mount in node["extraMounts"]))
         self.assertEqual(api["extraVolumes"][1]["mountPath"], output)
@@ -149,6 +155,22 @@ class BaoCertificateRenderTests(unittest.TestCase):
     def test_trust_configmap_refuses_more_than_the_client_intermediate(self):
         self.server.documents[PKI_PATH]["data"][CA_KEY] += public_pem("root.crt")
         self.render(IORI_NAMESPACE, error="requires a single native-admission-client CA certificate")
+
+    def test_launch_publisher_gets_only_its_code_signing_identity(self):
+        docs = self.render("prt-zot")
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-zot-server", "tls-launch-publisher"})
+        cert = docs["Certificate", "tls-launch-publisher"]["spec"]
+        self.assertEqual(cert["secretName"], "tls-launch-publisher")
+        self.assertEqual(cert["commonName"], "iori-launch-publisher-signer")
+        self.assertEqual(cert["usages"], ["digital signature", "code signing"])
+        self.assertEqual(cert["privateKey"], {"algorithm": "ECDSA", "size": 256, "encoding": "PKCS8", "rotationPolicy": "Never"})
+        self.assertTrue({"dnsNames", "ipAddresses", "uris", "emailAddresses", "otherNames"}.isdisjoint(cert))
+        self.assertEqual(cert["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": "bao-launch-publisher"})
+        issuer = docs["Issuer", "bao-launch-publisher"]["spec"]["vault"]
+        self.assertEqual(issuer["path"], "pki-image-signing/sign/launch-publisher")
+        self.assertEqual(issuer["auth"]["kubernetes"], {"mountPath": "/v1/auth/k8s-kind", "role": "bao-launch-publisher",
+                                                        "serviceAccountRef": {"name": "bao-launch-publisher"}})
+        self.assertEqual(docs["ConfigMap", "bao-certificates-trust"]["data"]["image-signing.ca.crt"], public_pem("image-signing.ca.crt"))
 
 
 if __name__ == "__main__":

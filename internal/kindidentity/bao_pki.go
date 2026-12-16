@@ -38,6 +38,12 @@ type kindPKIRole struct {
 	ip                         string
 	dualTLS                    bool
 	ed25519                    bool
+	codeSigning                bool
+}
+
+var kindLaunchPublisherRole = kindPKIRole{
+	name: "launch-publisher", namespace: "prt-zot", authority: "image-signing",
+	commonName: "iori-launch-publisher-signer", codeSigning: true,
 }
 
 var kindPKIRoles = [...]kindPKIRole{
@@ -83,6 +89,7 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-postgres-db-order-lease", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_lease", databaseUser: true},
 	{name: "iori-postgres-db-order-lease-manager", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_lease_manager", databaseUser: true},
 	{name: "zot-server", namespace: "prt-zot", authority: "zot-server", dns: []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, ip: "10.96.0.50"},
+	kindLaunchPublisherRole,
 	{name: "envoy-gateway", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-gateway", "envoy-gateway.prt-envoy", "envoy-gateway.prt-envoy.svc", "envoy-gateway.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "envoy", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "envoy-rate-limit", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, dualTLS: true},
@@ -389,6 +396,8 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 	if role.commonName != "" {
 		domains = append(domains, role.commonName)
 	}
+	server := len(role.dns) != 0
+	client := role.dualTLS || !server && (role.uri != "" || role.databaseUser || role.authority == "projection-client")
 	if err := b.writeKindPKI(ctx, token, mount+"/roles/"+role.name, map[string]any{
 		"issuer_ref": issuerID, "ttl": kindPKILeafTTL, "max_ttl": kindPKILeafTTL,
 		"key_type": keyType, "key_bits": keyBits, "key_usage": []string{"DigitalSignature"},
@@ -397,7 +406,8 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		"allow_bare_domains": len(domains) != 0, "allowed_domains": domains, "allowed_domains_template": false,
 		"allow_subdomains": false, "allow_glob_domains": false, "allow_wildcard_certificates": false, "enforce_hostnames": !role.databaseUser,
 		"allow_ip_sans": role.ip != "", "allowed_uri_sans": uris, "allowed_uri_sans_template": false, "allowed_other_sans": []string{},
-		"server_flag": len(role.dns) != 0, "client_flag": role.dualTLS || len(role.dns) == 0 && (role.uri != "" || role.databaseUser || role.authority == "projection-client"), "code_signing_flag": false, "email_protection_flag": false,
+		"server_flag": server && !role.codeSigning, "client_flag": client && !role.codeSigning,
+		"code_signing_flag": role.codeSigning, "email_protection_flag": false,
 		"basic_constraints_valid_for_non_ca": true, "generate_lease": false, "not_before_bound": "forbid", "not_after_bound": "forbid",
 	}, nil); err != nil {
 		return err

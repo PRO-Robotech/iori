@@ -25,7 +25,7 @@ func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	if validateKindAnchors(anchors, now.Add(kindPKICATTL)) == nil {
 		t.Fatal("accepted expired issuer")
 	}
-	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
+	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-client.ca.crt", "image-signing.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
 		bad[key] = anchors["iori-server.ca.crt"]
 		if validateKindAnchors(bad, now) == nil {
@@ -59,6 +59,9 @@ func TestBaoCertificateProjection(t *testing.T) {
 			spec.ExtKeyUsage = nil
 			if role.databaseUser || role.authority == "projection-client" {
 				spec.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+			}
+			if role.codeSigning {
+				spec.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}
 			}
 		}
 		if role.uri != "" {

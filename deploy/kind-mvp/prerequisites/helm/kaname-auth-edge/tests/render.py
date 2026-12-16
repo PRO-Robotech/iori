@@ -1,5 +1,6 @@
 """Offline Helm and pinned Envoy CRD checks for the bounded authentication edge."""
 
+from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -8,6 +9,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+from shlex import split
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -20,6 +22,12 @@ MAILBOX_CHART = CHART.parent / "kaname-test-mailbox"
 RELEASE = "kaname-auth-edge"
 NAMESPACE = "prt-kaname"
 HOST = "auth.kaname-helm.test"
+CA_NAME = RELEASE + "-ca"
+CA = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
+LOGIN_CERT = "tls-kaname-login-edge"
+LOGIN_URI = "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"
+SERVER_CERT = "tls-kaname-server"
+SERVICE_DNS_NAMES = ["kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"]
 MAILBOX_HOST = "kaname-mailbox.prt-kaname.svc.cluster.local"
 PROTECTED = {
     ("GET", "/iam/v1/auth/csrf"),
@@ -57,23 +65,72 @@ GRANT_READ_PATH = r"^/iam/v1/accessBindings/acb[0-9a-hjkmnp-tv-z]{17}$"
 PROJECT_GRANTS = {("POST", "/iam/v1/accessBindings"), ("POST", GRANT_REVOKE_PATH), ("GET", GRANT_READ_PATH)}
 
 
-def template(*args, namespace=NAMESPACE):
+def timestamp(value):
+    return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def metadata(name):
+    return {"name": name, "namespace": NAMESPACE, "uid": "fixture-" + name,
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {"meta.helm.sh/release-name": "bao-certificates",
+                            "meta.helm.sh/release-namespace": NAMESPACE}}
+
+
+def certificate(name, now, **spec):
+    return {"metadata": {**metadata(name), "generation": 2},
+            "spec": {"secretName": name, "issuerRef": {"name": name.replace("tls-", "bao-", 1),
+                                                       "kind": "Issuer", "group": "cert-manager.io"}, **spec},
+            "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
+                       "notBefore": timestamp(now - timedelta(days=1)), "notAfter": timestamp(now + timedelta(days=1))}}
+
+
+def trust_fixture():
+    now = datetime.now(timezone.utc)
+    return {
+        "trust": {"immutable": True, "metadata": metadata("bao-certificates-trust"),
+                  "data": {"kaname-server.ca.crt": CA, "root.crt": "unrelated fixture"}},
+        "server": certificate(SERVER_CERT, now, dnsNames=SERVICE_DNS_NAMES, usages=["digital signature", "server auth"]),
+        "login": certificate(LOGIN_CERT, now, uris=[LOGIN_URI], usages=["digital signature", "client auth"]),
+    }
+
+
+@contextmanager
+def fixture_chart(fixture):
+    with TemporaryDirectory() as temporary:
+        chart = Path(temporary) / "chart"
+        shutil.copytree(CHART, chart, ignore=shutil.ignore_patterns("tests"))
+        helper = chart / "templates" / "_trust.tpl"
+        source = helper.read_text()
+        trust_lookup = 'lookup "v1" "ConfigMap" "prt-kaname" "bao-certificates-trust"'
+        certificate_lookup = 'lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name'
+        if source.count(trust_lookup) != 1 or source.count(certificate_lookup) != 1:
+            raise RuntimeError("The chart must read the Helm-owned public trust and Certificate metadata")
+        source = source.replace(trust_lookup, '(.Files.Get "fixture.json" | fromJson).trust')
+        source = source.replace(certificate_lookup, '(get .certificates $name)')
+        helper.write_text(source)
+        edge = chart / "templates" / "edge.yaml"
+        source = edge.read_text().replace('(dict "role"', '(dict "certificates" $certificates "role"')
+        source = source.replace('{{- $serverCA :=', '''{{- $fixture := .Files.Get "fixture.json" | fromJson }}
+{{- $certificates := dict "tls-kaname-server" $fixture.server "tls-kaname-login-edge" $fixture.login }}
+{{- $serverCA :=''')
+        edge.write_text(source)
+        (chart / "fixture.json").write_text(json.dumps(fixture))
+        yield chart
+
+
+def template(*args, chart=CHART, namespace=NAMESPACE, release=RELEASE):
     return subprocess.run(
-        ["helm", "template", RELEASE, str(CHART), "--namespace", namespace, *args],
+        ["helm", "template", release, str(chart), "--namespace", namespace, *args],
         check=False,
         capture_output=True,
         text=True,
     )
 
 
-def enabled(*args, namespace=NAMESPACE):
-    return template(
-        "--set", "enabled=true",
-        "--set-string", f"hostname={HOST}",
-        "--set-string", "kanameServerCAConfigMap=kaname-ca,loginClientTLSSecret=edge-login",
-        *args,
-        namespace=namespace,
-    )
+def enabled(*args, namespace=NAMESPACE, release=RELEASE, fixture=None):
+    with fixture_chart(trust_fixture() if fixture is None else fixture) as chart:
+        return template("--set", "enabled=true", "--set-string", f"hostname={HOST}", *args,
+                        chart=chart, namespace=namespace, release=release)
 
 
 def validate_pinned_crds(resources):
@@ -89,115 +146,92 @@ def validate_pinned_crds(resources):
                         key = (crd["spec"]["group"] + "/" + version["name"], crd["spec"]["names"]["kind"])
                         schemas[key] = version["schema"]["openAPIV3Schema"]
     for resource in resources:
+        if resource["apiVersion"] == "v1":
+            continue
         Draft202012Validator(schemas[(resource["apiVersion"], resource["kind"])]).validate(resource)
 
 
 class AuthenticationEdgeRender(unittest.TestCase):
-    def test_kind_cert_manager_uses_only_the_exact_ready_tls_secrets(self):
-        for chart, template_path, names in (
-            (CHART, "materials.yaml", {"iori-kind-kaname-server": "iori-kind-kaname-server-ca",
-                                        "iori-kind-kaname-gateway-login": "iori-kind-kaname-login-edge-ca"}),
-            (MAILBOX_CHART, "mailbox.yaml", {"tls-kaname-mailbox": "bao-kaname-mailbox"}),
-        ):
-            with self.subTest(chart=chart.name), TemporaryDirectory() as temporary:
-                is_mailbox = chart == MAILBOX_CHART
-                fixture_chart = Path(temporary) / "chart"
-                shutil.copytree(chart, fixture_chart, ignore=shutil.ignore_patterns("tests"))
-                path = fixture_chart / "templates" / template_path
-                source = path.read_text()
-                certificate_lookup = 'lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name'
-                secret_lookup = 'lookup "v1" "Secret" "prt-kaname" $name'
-                if is_mailbox:
-                    self.assertNotIn(secret_lookup, source)
-                    replacements = ((certificate_lookup, 'get ((.Files.Get "fixture.json" | fromJson).certificates) $name'),)
-                else:
-                    replacements = ((certificate_lookup, 'get .fixture.certificates $name'),
-                                    (secret_lookup, 'get .fixture.secrets $name'),
-                                    ('(dict "name"', '(dict "fixture" $.Values.certificateFixture "name"'))
-                for lookup, replacement in replacements:
-                    self.assertIn(lookup, source)
-                    source = source.replace(lookup, replacement)
-                path.write_text(source)
-                fixture = {"certificates": {}, "secrets": {}}
-                now = datetime.now(timezone.utc)
-                timestamp = lambda value: value.strftime("%Y-%m-%dT%H:%M:%SZ")
-                for name, issuer in names.items():
-                    fixture["certificates"][name] = {
-                        "metadata": {"name": name, "namespace": NAMESPACE, "uid": "fixture-certificate-uid", "generation": 2},
-                        "spec": {"secretName": name, "issuerRef": {"name": issuer, "kind": "Issuer", "group": "cert-manager.io"}},
-                        "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
-                                   "notBefore": timestamp(now - timedelta(days=1)), "notAfter": timestamp(now + timedelta(days=1))},
-                    }
-                    if is_mailbox:
-                        metadata = fixture["certificates"][name]["metadata"]
-                        metadata["labels"] = {"app.kubernetes.io/managed-by": "Helm"}
-                        metadata["annotations"] = {"meta.helm.sh/release-name": "bao-certificates",
-                                                   "meta.helm.sh/release-namespace": NAMESPACE}
-                        fixture["certificates"][name]["spec"]["dnsNames"] = [MAILBOX_HOST]
-                        continue
-                    fixture["secrets"][name] = {
-                        "metadata": {"name": name, "namespace": NAMESPACE, "uid": "fixture-secret-uid",
-                                     "annotations": {"cert-manager.io/certificate-name": name, "cert-manager.io/issuer-name": issuer,
-                                                     "cert-manager.io/issuer-kind": "Issuer", "cert-manager.io/issuer-group": "cert-manager.io"}},
-                        "type": "kubernetes.io/tls", "data": {"tls.crt": "ZmFrZQ==", "tls.key": "ZmFrZQ==", "ca.crt": "ZmFrZQ=="},
-                    }
-                release = "kaname-mailbox" if is_mailbox else RELEASE
-                args = ["helm", "template", release, str(fixture_chart), "-n", NAMESPACE, "--set", "enabled=true"]
-                values = Path(temporary) / "fixture.json"
+    def test_bao_trust_requires_the_exact_current_namespaced_certificates(self):
+        changes = {
+            "absent": lambda f: f.pop("login"),
+            "stale": lambda f: f["login"]["status"]["conditions"][0].update(observedGeneration=1),
+            "expired": lambda f: f["login"]["status"].update(notAfter="2020-01-01T00:00:00Z"),
+            "different-secret": lambda f: f["login"]["spec"].update(secretName="foreign"),
+            "different-issuer": lambda f: f["login"]["spec"]["issuerRef"].update(name="foreign"),
+            "different-owner": lambda f: f["login"]["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"}),
+            "different-namespace": lambda f: f["login"]["metadata"].update(namespace="foreign"),
+            "foreign-identity": lambda f: f["login"]["spec"].update(uris=[LOGIN_URI, "spiffe://foreign.test/edge"]),
+            "different-usage": lambda f: f["login"]["spec"].update(usages=["server auth"]),
+            "public-service-san": lambda f: f["server"]["spec"].update(dnsNames=SERVICE_DNS_NAMES[:1]),
+            "internal-service-san": lambda f: f["server"]["spec"].update(dnsNames=SERVICE_DNS_NAMES[1:]),
+        }
+        for fault, change in changes.items():
+            with self.subTest(fault=fault):
+                fixture = trust_fixture()
+                change(fixture)
+                result = enabled(fixture=fixture)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Certificate prt-kaname/tls-kaname-", result.stderr)
+                self.assertNotIn("ZmFrZQ==", result.stderr)
 
-                def render(data):
-                    if is_mailbox:
-                        (fixture_chart / "fixture.json").write_text(json.dumps(data))
-                        return subprocess.run(args, check=False, capture_output=True, text=True)
-                    values.write_text(json.dumps({"certificateFixture": data}))
-                    return subprocess.run([*args, "--set", "kindMaterials=true", "-f", str(values)],
-                                          check=False, capture_output=True, text=True)
+    def test_bao_trust_requires_an_immutable_public_configmap(self):
+        changes = {
+            "absent": lambda f: f.pop("trust"),
+            "mutable": lambda f: f["trust"].update(immutable=False),
+            "binary-data": lambda f: f["trust"].update(binaryData={"unrelated": "ZmFrZQ=="}),
+            "different-owner": lambda f: f["trust"]["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"}),
+            "different-release-namespace": lambda f: f["trust"]["metadata"]["annotations"].update({"meta.helm.sh/release-namespace": "foreign"}),
+            "deleting": lambda f: f["trust"]["metadata"].update(deletionTimestamp="2020-01-01T00:00:00Z"),
+            "missing-ca": lambda f: f["trust"]["data"].pop("kaname-server.ca.crt"),
+            "invalid-ca": lambda f: f["trust"]["data"].update({"kaname-server.ca.crt": "ZmFrZQ=="}),
+            "mixed-ca": lambda f: f["trust"]["data"].update({"kaname-server.ca.crt": CA + "-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----"}),
+        }
+        for fault, change in changes.items():
+            with self.subTest(fault=fault):
+                fixture = trust_fixture()
+                change(fixture)
+                result = enabled(fixture=fixture)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("bao-certificates-trust", result.stderr)
+                self.assertNotIn("ZmFrZQ==", result.stderr)
 
-                ok = render(fixture)
-                self.assertEqual(ok.returncode, 0, ok.stderr)
-                resources = list(yaml.safe_load_all(ok.stdout))
-                if is_mailbox:
-                    self.assert_mailbox_resources(resources)
-                else:
-                    backends = {resource["metadata"]["name"]: resource["spec"] for resource in resources if resource["kind"] == "Backend"}
-                    for backend in backends.values():
-                        self.assertEqual(backend["tls"]["caCertificateRefs"],
-                                         [{"group": "", "kind": "Secret", "name": "iori-kind-kaname-server"}])
-                    self.assertEqual(backends[RELEASE + "-login"]["tls"]["clientCertificateRef"],
-                                     {"group": "", "kind": "Secret", "name": "iori-kind-kaname-gateway-login"})
-                    self.assertFalse(any(resource["kind"] in {"Secret", "ConfigMap"} for resource in resources))
-                    validate_pinned_crds(resources)
-                name = next(iter(names))
-                faults = ("absent", "stale", "expired", "different-secret", "different-issuer")
-                faults += ("different-owner", "different-dns") if is_mailbox else ("foreign-secret", "no-ca", "immutable")
-                for fault in faults:
-                    with self.subTest(fault=fault):
-                        invalid = deepcopy(fixture)
-                        certificate = invalid["certificates"][name]
-                        if fault == "absent":
-                            del invalid["certificates"][name]
-                        elif fault == "stale":
-                            certificate["status"]["conditions"][0]["observedGeneration"] = 1
-                        elif fault == "expired":
-                            certificate["status"]["notAfter"] = timestamp(now - timedelta(seconds=1))
-                        elif fault == "different-secret":
-                            certificate["spec"]["secretName"] = "foreign"
-                        elif fault == "different-issuer":
-                            certificate["spec"]["issuerRef"]["name"] = "foreign"
-                        elif fault == "different-owner":
-                            certificate["metadata"]["annotations"]["meta.helm.sh/release-name"] = "foreign"
-                        elif fault == "different-dns":
-                            certificate["spec"]["dnsNames"] = ["foreign.test"]
-                        elif fault == "foreign-secret":
-                            invalid["secrets"][name]["metadata"]["annotations"]["cert-manager.io/certificate-name"] = "foreign"
-                        elif fault == "no-ca":
-                            del invalid["secrets"][name]["data"]["ca.crt"]
-                        else:
-                            invalid["secrets"][name]["immutable"] = True
-                        failed = render(invalid)
-                        self.assertNotEqual(failed.returncode, 0)
-                        self.assertIn("Mailbox TLS" if is_mailbox else "Kind TLS", failed.stderr)
-                        self.assertNotIn("ZmFrZQ==", failed.stderr)
+    def test_mailbox_uses_only_the_exact_ready_certificate(self):
+        name = "tls-kaname-mailbox"
+        with TemporaryDirectory() as temporary:
+            chart = Path(temporary) / "chart"
+            shutil.copytree(MAILBOX_CHART, chart, ignore=shutil.ignore_patterns("tests"))
+            path = chart / "templates" / "mailbox.yaml"
+            source = path.read_text()
+            certificate_lookup = 'lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name'
+            self.assertIn(certificate_lookup, source)
+            self.assertNotIn('lookup "v1" "Secret"', source)
+            path.write_text(source.replace(certificate_lookup, '(.Files.Get "fixture.json" | fromJson)'))
+            now = datetime.now(timezone.utc)
+            fixture = certificate(name, now, dnsNames=[MAILBOX_HOST])
+
+            def render(data):
+                (chart / "fixture.json").write_text(json.dumps(data))
+                return template("--set", "enabled=true", chart=chart, release="kaname-mailbox")
+
+            result = render(fixture)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_mailbox_resources(list(yaml.safe_load_all(result.stdout)))
+            for fault, change in {
+                "absent": lambda c: c.clear(),
+                "stale": lambda c: c["status"]["conditions"][0].update(observedGeneration=1),
+                "expired": lambda c: c["status"].update(notAfter=timestamp(now - timedelta(seconds=1))),
+                "different-secret": lambda c: c["spec"].update(secretName="foreign"),
+                "different-issuer": lambda c: c["spec"]["issuerRef"].update(name="foreign"),
+                "different-owner": lambda c: c["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"}),
+                "different-dns": lambda c: c["spec"].update(dnsNames=["foreign.test"]),
+            }.items():
+                with self.subTest(fault=fault):
+                    invalid = deepcopy(fixture)
+                    change(invalid)
+                    failed = render(invalid)
+                    self.assertNotEqual(failed.returncode, 0)
+                    self.assertIn("Mailbox TLS", failed.stderr)
 
     def assert_mailbox_resources(self, resources):
         indexed = {(r["kind"], r["metadata"]["name"]): r["spec"] for r in resources}
@@ -299,12 +333,13 @@ class AuthenticationEdgeRender(unittest.TestCase):
             with self.subTest(args=args):
                 self.assertNotEqual(enabled(*args).returncode, 0)
         self.assertNotEqual(enabled(namespace="elsewhere").returncode, 0)
+        self.assertNotEqual(enabled(release="elsewhere").returncode, 0)
 
     def test_routes_keep_the_login_key_on_its_exact_backend(self):
         result = enabled()
         self.assertEqual(result.returncode, 0, result.stderr)
         resources = list(yaml.safe_load_all(result.stdout))
-        self.assertEqual(len(resources), 5)
+        self.assertEqual(len(resources), 6)
         self.assertTrue(all(resource["metadata"]["namespace"] == NAMESPACE for resource in resources))
         by_kind = {resource["kind"]: resource for resource in resources}
         self.assertNotIn("Gateway", by_kind)
@@ -316,11 +351,11 @@ class AuthenticationEdgeRender(unittest.TestCase):
         backends = {resource["metadata"]["name"]: resource["spec"] for resource in resources if resource["kind"] == "Backend"}
         login, issuer = backends[RELEASE + "-login"], backends[RELEASE + "-issuer"]
         self.assertEqual(login["kubernetesService"], {"name": "kaname-internal", "port": 9100})
-        self.assertEqual(login["tls"]["clientCertificateRef"], {"group": "", "kind": "Secret", "name": "edge-login"})
+        self.assertEqual(login["tls"]["clientCertificateRef"], {"group": "", "kind": "Secret", "name": LOGIN_CERT})
         self.assertEqual(issuer["kubernetesService"], {"name": "kaname", "port": 9096})
         self.assertNotIn("clientCertificateRef", issuer["tls"])
         for backend in backends.values():
-            self.assertEqual(backend["tls"]["caCertificateRefs"], [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}])
+            self.assertEqual(backend["tls"]["caCertificateRefs"], [{"group": "", "kind": "ConfigMap", "name": CA_NAME}])
             self.assertEqual(backend["tls"]["sni"], backend["kubernetesService"]["name"] + ".prt-kaname.svc.cluster.local")
 
         for rule in by_kind["HTTPRoute"]["spec"]["rules"]:
@@ -348,14 +383,14 @@ class AuthenticationEdgeRender(unittest.TestCase):
         result = enabled("--set", "catalogReadsEnabled=true")
         self.assertEqual(result.returncode, 0, result.stderr)
         resources = list(yaml.safe_load_all(result.stdout))
-        self.assertEqual(len(resources), 6)
+        self.assertEqual(len(resources), 7)
         validate_pinned_crds(resources)
         catalog_name = RELEASE + "-catalog"
         catalog = next(r["spec"] for r in resources if r["metadata"]["name"] == catalog_name)
         self.assertEqual(catalog["kubernetesService"], {"name": "kaname", "port": 9098})
         self.assertEqual(catalog["tls"], {
             "sni": "kaname.prt-kaname.svc.cluster.local",
-            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}],
+            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": CA_NAME}],
         })
         routes = next(r["spec"]["rules"] for r in resources if r["kind"] == "HTTPRoute")
         catalog_rules = [r for r in routes if any(ref["name"] == catalog_name for ref in r.get("backendRefs", []))]
@@ -383,7 +418,6 @@ class AuthenticationEdgeRender(unittest.TestCase):
             ("--set-string", f"membership.audience=https://{HOST}:9096/,membership.requiredAcr=2"),
             ("--set-string", f"membership.audience=https://{HOST}:9096,membership.requiredAcr=1"),
             ("--set-string", f"membership.audience=https://{HOST}:9096", "--set", "membership.requiredAcr=2"),
-            ("--set-string", f"membership.audience=https://{HOST}:9096,membership.requiredAcr=2,membership.extra=x"),
         ):
             with self.subTest(args=args):
                 result = enabled("--set", "membership.enabled=true", *args)
@@ -422,7 +456,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 self.assertEqual(set(actual), baseline_matches | STEP_UP | MEMBERSHIP)
                 backends = {r["metadata"]["name"]: r["spec"] for r in resources if r["kind"] == "Backend"}
                 self.assertEqual(backends[RELEASE + "-login"]["kubernetesService"], {"name": "kaname-internal", "port": 9100})
-                self.assertEqual(backends[RELEASE + "-login"]["tls"]["clientCertificateRef"]["name"], "edge-login")
+                self.assertEqual(backends[RELEASE + "-login"]["tls"]["clientCertificateRef"]["name"], LOGIN_CERT)
                 self.assertEqual(backends[RELEASE + "-catalog"]["kubernetesService"], {"name": "kaname", "port": 9098})
                 self.assertNotIn("clientCertificateRef", backends[RELEASE + "-catalog"]["tls"])
 
@@ -483,7 +517,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
         backend = next(r["spec"] for r in resources if r["metadata"]["name"] == catalog_name)
         self.assertEqual(backend, {"type": "KubernetesService", "kubernetesService": {"name": "kaname", "port": 9098},
                                    "tls": {"sni": "kaname.prt-kaname.svc.cluster.local",
-                                           "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}]}})
+                                           "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": CA_NAME}]}})
         self.assertCountEqual([(m["method"], m["path"]["value"]) for m in rule["matches"]],
                               REGISTRATION | {("GET", IAM_OPERATION_PATH)})
         regex_paths = (SERVICE_ACCOUNT_PATH, SERVICE_ACCOUNT_KEY_PATH, IAM_OPERATION_PATH)
@@ -583,7 +617,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 backend = next(r["spec"] for r in resources if r["metadata"]["name"] == RELEASE + "-catalog")
                 self.assertEqual(backend, {"type": "KubernetesService", "kubernetesService": {"name": "kaname", "port": 9098},
                                            "tls": {"sni": "kaname.prt-kaname.svc.cluster.local",
-                                                   "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "kaname-ca"}]}})
+                                                   "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": CA_NAME}]}})
                 for match in grant["matches"]:
                     headers = {h["name"]: (h["type"], h["value"]) for h in match["headers"]}
                     expected = {"Origin", "Authorization"}
@@ -610,18 +644,56 @@ class AuthenticationEdgeRender(unittest.TestCase):
                     "requestBuffer": {"mode": "BufferAndLimit", "limit": "8Ki"},
                 })
 
-    def test_materials_can_be_owned_by_the_same_helm_install(self):
-        result = enabled(
-            "--set-string", "materials.loginClientTLS.certificate=login-cert,materials.loginClientTLS.privateKey=login-key",
-            "--set-string", "materials.kanameServerCA=server-ca",
-        )
+    def test_removed_values_cannot_be_stored_in_the_release(self):
+        for value in ("kindMaterials=true", "kanameServerCAConfigMap=other", "loginClientTLSSecret=other",
+                      "materials.loginClientTLS.privateKey=fixture", "materials.kanameServerCA=fixture",
+                      "password=fixture"):
+            with self.subTest(value=value):
+                result = template("--set-string", value)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("accepts only hostname, port and route profile settings", result.stderr)
+                self.assertNotIn(value, result.stderr)
+
+    def test_unsupported_profile_values_are_always_rejected(self):
+        for profile in ("membership", "projectGrants"):
+            for state in ("true", "false"):
+                with self.subTest(profile=profile, enabled=state):
+                    result = template("--set", f"enabled={state}", "--set-string", f"{profile}.password=fixture-not-a-password")
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"{profile} accepts only enabled, audience and requiredAcr", result.stderr)
+                    self.assertNotIn("fixture-not-a-password", result.stderr)
+
+    def test_documented_kind_install_enables_all_admin_routes(self):
+        readme = (CHART / "README.md").read_text()
+        command = next(script for script in readme.split("```") if script.startswith("sh\nhelm install kaname-auth-edge"))
+        args = split(command.removeprefix("sh\n").replace("\\\n", " "))
+        self.assertEqual(args[:7], ["helm", "install", RELEASE, "./deploy/kind-mvp/prerequisites/helm/kaname-auth-edge",
+                                    "--namespace", NAMESPACE, "--create-namespace"])
+        self.assertEqual(args[7], "--wait")
+        with fixture_chart(trust_fixture()) as chart:
+            result = template(*args[8:], chart=chart)
         self.assertEqual(result.returncode, 0, result.stderr)
         resources = list(yaml.safe_load_all(result.stdout))
-        materials = {resource["metadata"]["name"]: resource for resource in resources
-                     if resource["kind"] in ("Secret", "ConfigMap")}
-        self.assertEqual(set(materials), {"edge-login", "kaname-ca"})
-        self.assertEqual(materials["edge-login"]["data"], {"tls.crt": "bG9naW4tY2VydA==", "tls.key": "bG9naW4ta2V5"})
-        self.assertEqual(materials["kaname-ca"]["data"], {"ca.crt": "server-ca"})
+        validate_pinned_crds(resources)
+        self.assertNotIn("Secret", {r["kind"] for r in resources})
+        ca, = (r for r in resources if r["kind"] == "ConfigMap")
+        self.assertEqual(ca["metadata"], {"namespace": NAMESPACE, "name": CA_NAME})
+        self.assertIs(ca["immutable"], True)
+        self.assertEqual(ca["data"], {"ca.crt": CA})
+        route = next(r for r in resources if r["kind"] == "HTTPRoute")
+        self.assertEqual(route["spec"]["hostnames"], ["kaname.prt-kaname.svc.cluster.local"])
+        matches = {(match["method"], match["path"]["value"])
+                   for rule in route["spec"]["rules"] for match in rule["matches"]}
+        self.assertEqual(matches, PROTECTED | ISSUING | CATALOG | STEP_UP | MEMBERSHIP | PROJECT_GRANTS | REGISTRATION |
+                         {("GET", path) for path in ("/login", "/registration", "/verification", "/kaname-auth.js")})
+
+    def test_live_lookups_never_fetch_a_secret(self):
+        source = "\n".join(path.read_text() for path in (CHART / "templates").iterdir())
+        self.assertNotIn('lookup "v1" "Secret"', source)
+        self.assertNotIn("kind: Secret\nmetadata:", source)
+        result = template("--set", "enabled=true")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("immutable ConfigMap prt-kaname/bao-certificates-trust", result.stderr)
 
 
 if __name__ == "__main__":

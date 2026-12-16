@@ -228,6 +228,7 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-iori-postgres-db-order-lease":             {"bao-iori-postgres-db-order-lease", "bao-iori-postgres-db-order-lease", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-lease", 60},
 	"bao-iori-postgres-db-order-lease-manager":     {"bao-iori-postgres-db-order-lease-manager", "bao-iori-postgres-db-order-lease-manager", "prt-iori", "vault://prt-iori/bao-iori-postgres-db-order-lease-manager", 60},
 	"bao-zot-server":                               {"bao-zot-server", "bao-zot-server", "prt-zot", "vault://prt-zot/bao-zot-server", 60},
+	"bao-launch-publisher":                         {"bao-launch-publisher", "bao-launch-publisher", "prt-zot", "vault://prt-zot/bao-launch-publisher", 60},
 	"bao-envoy-gateway":                            {"bao-envoy-gateway", "bao-envoy-gateway", "prt-envoy", "vault://prt-envoy/bao-envoy-gateway", 60},
 	"bao-envoy":                                    {"bao-envoy", "bao-envoy", "prt-envoy", "vault://prt-envoy/bao-envoy", 60},
 	"bao-envoy-rate-limit":                         {"bao-envoy-rate-limit", "bao-envoy-rate-limit", "prt-envoy", "vault://prt-envoy/bao-envoy-rate-limit", 60},

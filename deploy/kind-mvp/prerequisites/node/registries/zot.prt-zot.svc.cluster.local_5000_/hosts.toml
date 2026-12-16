@@ -1,0 +1,3 @@
+server = "https://zot.prt-zot.svc.cluster.local:5000"
+capabilities = ["pull", "resolve"]
+ca = "/run/iori-zot-trust/ca.crt"

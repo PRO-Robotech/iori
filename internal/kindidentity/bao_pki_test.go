@@ -254,6 +254,7 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		{"iori-postgres-db-order-lease", "prt-iori", "iori-postgres", "iori_db_order_lease", []string{}, []string{}},
 		{"iori-postgres-db-order-lease-manager", "prt-iori", "iori-postgres", "iori_db_order_lease_manager", []string{}, []string{}},
 		{"zot-server", "prt-zot", "zot-server", "", []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, []string{}},
+		{"launch-publisher", "prt-zot", "image-signing", "iori-launch-publisher-signer", []string{}, []string{}},
 		{"envoy-gateway", "prt-envoy", "envoy-control", "", []string{"envoy-gateway", "envoy-gateway.prt-envoy", "envoy-gateway.prt-envoy.svc", "envoy-gateway.prt-envoy.svc.cluster.local"}, []string{}},
 		{"envoy", "prt-envoy", "envoy-control", "", []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, []string{}},
 		{"envoy-rate-limit", "prt-envoy", "envoy-control", "", []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, []string{}},
@@ -385,7 +386,7 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 				"allowed_domains": domains, "allowed_domains_template": false, "allow_subdomains": false, "allow_glob_domains": false,
 				"allow_wildcard_certificates": false, "enforce_hostnames": !dbUser, "allow_ip_sans": profile.name == "zot-server", "allowed_uri_sans": profile.uris,
 				"allowed_uri_sans_template": false, "allowed_other_sans": []string{}, "server_flag": server, "client_flag": profile.authority == "envoy-control" || !server && (len(profile.uris) != 0 || dbUser || profile.authority == "projection-client"),
-				"code_signing_flag": false, "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
+				"code_signing_flag": profile.authority == "image-signing", "email_protection_flag": false, "basic_constraints_valid_for_non_ca": true, "generate_lease": false,
 				"not_before_bound": "forbid", "not_after_bound": "forbid",
 			}, nil),
 			post("sys/policies/acl/"+issuerName, map[string]any{

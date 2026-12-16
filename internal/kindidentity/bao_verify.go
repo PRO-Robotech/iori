@@ -241,6 +241,23 @@ func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, 
 	return nil
 }
 
+// VerifyLaunchPublisherCertificate checks the carrier signer against the exact
+// image-signing intermediate, its Kind root, and the installed leaf profile.
+func VerifyLaunchPublisherCertificate(chain []byte, intermediatePEM, rootPEM string, now time.Time) error {
+	root, err := kindRoot(rootPEM, now)
+	if err != nil {
+		return err
+	}
+	issuer, err := kindIntermediate(root, intermediatePEM, kindLaunchPublisherRole.authority, now)
+	if err != nil {
+		return err
+	}
+	if !validKindLeaf(chain, kindLaunchPublisherRole, issuer, root, now) {
+		return errors.New("invalid OpenBao carrier publisher signing certificate")
+	}
+	return nil
+}
+
 func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificate, now time.Time) bool {
 	var leaf *x509.Certificate
 	for index, rest := 0, bytes.TrimSpace(chain); len(rest) != 0; index++ {
@@ -280,23 +297,26 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		bytes.Equal(leaf.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) || !exactKindSANs(leaf, role) {
 		return false
 	}
-	usage := x509.ExtKeyUsageServerAuth
-	if role.commonName != "" && !role.databaseUser && role.authority != "projection-client" {
-		if len(leaf.ExtKeyUsage) != 0 {
-			return false
-		}
+	var usage x509.ExtKeyUsage
+	var expected []x509.ExtKeyUsage
+	switch {
+	case role.codeSigning:
+		usage = x509.ExtKeyUsageCodeSigning
+		expected = []x509.ExtKeyUsage{usage}
+	case role.commonName != "" && !role.databaseUser && role.authority != "projection-client":
 		usage = x509.ExtKeyUsageAny
-	} else {
+	default:
+		usage = x509.ExtKeyUsageServerAuth
 		if len(role.dns) == 0 {
 			usage = x509.ExtKeyUsageClientAuth
 		}
-		expected := []x509.ExtKeyUsage{usage}
+		expected = []x509.ExtKeyUsage{usage}
 		if role.dualTLS {
 			expected = append(expected, x509.ExtKeyUsageClientAuth)
 		}
-		if !slices.Equal(leaf.ExtKeyUsage, expected) {
-			return false
-		}
+	}
+	if !slices.Equal(leaf.ExtKeyUsage, expected) {
+		return false
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(issuer)

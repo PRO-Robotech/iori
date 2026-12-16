@@ -11,8 +11,31 @@ V44_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
 V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.12.tgz"
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
+KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
+
+
+def kubelet_provider_config(carrier_digest):
+    """Bind the kubelet to the same immutable launch image as the release."""
+    registry = "zot.prt-zot.svc.cluster.local:5000"
+    carrier = registry + "/iori/system/iori-launch-init"
+    return {
+        "apiVersion": "kubelet.config.k8s.io/v1", "kind": "CredentialProviderConfig",
+        "providers": [{
+            "name": "iori", "apiVersion": "credentialprovider.kubelet.k8s.io/v1",
+            "defaultCacheDuration": "0s", "matchImages": [registry + "/iori/apps", carrier],
+            "args": ["kubelet-credential-provider", "--registry", registry,
+                     "--carrier-image", f"{carrier}@{carrier_digest}"],
+            "tokenAttributes": {
+                "serviceAccountTokenAudience": f"https://{registry}/runtime",
+                "cacheType": "Token", "requireServiceAccount": True,
+            },
+        }],
+    }
+
+
 V52_HELM_REMOVALS = (
     V51_MAILBOX_FORWARD,
+    f"{PREREQUISITES}/helm/kaname-auth-edge/templates/materials.yaml",
     *(f"{PREREQUISITES}/kaname/{name}" for name in (
         "files/prepare-database.sh", "files/publish-receipt.py", "files/publish.sh",
         "files/writer-seats.sql", "tests/test_publication_receipt.py",
@@ -67,8 +90,13 @@ V52_HELM_ADDITIONS = (
         "kind-openbao.yaml",
         "admission/admission.yaml",
         "admission/webhook.kubeconfig",
+        "node/hosts",
+        "node/registries/zot.prt-zot.svc.cluster.local_5000_/hosts.toml",
+        "helm/bao-certificates/templates/kind-zot.yaml",
+        "helm/bao-certificates/tests/zot.py",
         "helm/bao-certificates/templates/kind-admission.yaml",
         "helm/bao-certificates/tests/render.py",
+        "helm/kaname-auth-edge/templates/_trust.tpl",
         "helm/kaname-test-mailbox/values.schema.json",
         "helm/openbao-jwt-bootstrap/tests/render.py",
         "helm/provider-materials/templates/zot-public.yaml",
@@ -364,5 +392,5 @@ def helm_assets_for_version(version):
         assets += V51_HELM_ADDITIONS
     if version >= 52:
         assets = tuple(asset for asset in assets if asset not in V52_HELM_REMOVALS)
-        assets += V52_HELM_ADDITIONS
+        assets += V52_HELM_ADDITIONS + (KIND_KUBELET_CONFIG,)
     return assets

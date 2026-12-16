@@ -16,7 +16,7 @@ api:
   replicas: 2
   generateRuntimeKeys: true
   baoCertificates: {enabled: true}
-  kanamePublicationImage: 172.18.0.2:30555/iori/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b
+  kanamePublicationImage: {$ref: kaname.image}
   database: {kindGenesis: true}
   peers:
     public:

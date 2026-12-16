@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render the complete Kind OpenBao application against installed public inputs."""
 
-from base64 import b64decode, urlsafe_b64encode
+from base64 import b64decode, b64encode, urlsafe_b64encode
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -24,7 +24,7 @@ INSTALLATION = "iori-mvp"
 NAMESPACE = "prt-iori"
 KANAME_NAMESPACE = "prt-kaname"
 OPENBAO_NAMESPACE = "prt-openbao"
-KANAME_IMAGE = "172.18.0.2:30555/iori/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b"
+KANAME_IMAGE = "registry.kind/iori/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b"
 AGENT_IMAGE = "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 KUBE_ISSUER = "https://kubernetes.default.svc.cluster.local"
 ADMISSION_CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
@@ -39,6 +39,23 @@ IMAGES = {
         ("carrier", "launch-init", "6"), ("wal", "wal-owner", "7"),
     )
 }
+
+
+CARRIER = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" + IMAGES["carrier"].split("@")[1]
+SIGNER = "-----BEGIN PUBLIC KEY-----\nZml4dHVyZQ==\n-----END PUBLIC KEY-----\n"
+
+
+def carrier_record(digest=CARRIER.split("sha256:")[1]):
+    statement = {"_type": "https://in-toto.io/Statement/v1", "predicateType": "https://sigstore.dev/cosign/sign/v1",
+                 "subject": [{"digest": {"sha256": digest}}]}
+    return {
+        "carrier-image": CARRIER, "publisher-public.pem": SIGNER, "publisher-key.sha256": sha256(SIGNER.encode()).hexdigest(),
+        "signature-bundle.json": json.dumps({
+            "mediaType": "application/vnd.dev.sigstore.bundle.v0.3+json", "verificationMaterial": {"publicKey": {"hint": "fixture"}},
+            "dsseEnvelope": {"payloadType": "application/vnd.in-toto+json", "signatures": [{"sig": "fixture"}],
+                             "payload": b64encode(json.dumps(statement).encode()).decode()},
+        }),
+    }
 
 
 def public_metadata(namespace, name, annotations=None):
@@ -179,6 +196,7 @@ class BaoInstallTests(CNPGMutualTLS):
 
     def install_public_trust(self):
         install_openbao_ca(self)
+        self.public_map("prt-zot", "iori-launch-publisher", "iori-launch-publisher", carrier_record())
         self.server.documents[fixture.OPENBAO_CA_PATH]["metadata"].update(uid=fixture.UID, resourceVersion="1")
         jwt, annotations = projection_jwt_inputs(INSTALLATION)
         self.public_map(OPENBAO_NAMESPACE, "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", jwt, annotations)
@@ -245,10 +263,23 @@ class BaoInstallTests(CNPGMutualTLS):
         self.server.requests.clear()
         docs = self.render({
             "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
-            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES},
+            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES, "kanameImage": KANAME_IMAGE},
         }, release="iori", base_values=VALUES)
 
         self.assertFalse([name for kind, name in docs if kind == "Secret"])
+        audience_role = "iori-kubelet-registry-audience"
+        policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
+        self.assertEqual(policy["credentials"], {"allowInsecureRegistry": False, "providers": ["default"]})
+        self.assertEqual(policy["attestors"][0]["cosign"]["key"]["data"], SIGNER.strip())
+        self.assertIn(CARRIER, policy["validations"][-1]["expression"])
+        self.assertNotIn(IMAGES["carrier"], json.dumps(list(docs.values())))
+        self.assertEqual(docs["ClusterRoleBinding", audience_role]["subjects"], [{
+            "apiGroup": "rbac.authorization.k8s.io", "kind": "User", "name": "system:node:iori-control-plane",
+        }])
+        self.assertEqual(docs["ClusterRole", audience_role]["rules"], [{
+            "apiGroups": [""], "resources": ["https://zot.prt-zot.svc.cluster.local:5000/runtime"],
+            "verbs": ["request-serviceaccounts-token-audience"],
+        }])
         self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
         self.assertTrue({
             "/api/v1/namespaces/default/services/kubernetes",
@@ -389,6 +420,43 @@ class BaoInstallTests(CNPGMutualTLS):
             "ports": [{"protocol": "TCP", "port": 5000}],
         }, network["egress"])
 
+    def test_kind_rejects_unsealed_or_inconsistent_carrier_records(self):
+        self.ready_database()
+        self.install_public_identity()
+        self.install_kaname()
+        self.install_public_trust()
+        path = "/api/v1/namespaces/prt-zot/configmaps/iori-launch-publisher"
+        for sealed, change, reason in (
+            (False, {}, "missing immutable public record"),
+            (True, {"carrier-image": IMAGES["carrier"]}, "invalid Kind carrier publication"),
+            (True, {"publisher-key.sha256": "0" * 64}, "invalid Kind carrier publication"),
+            (True, {"signature-bundle.json": "{}"}, "invalid Kind carrier signature bundle"),
+            (True, carrier_record("a" * 64), "signature subject does not match"),
+        ):
+            with self.subTest(reason=reason, fields=tuple(change)):
+                self.server.documents[path].update(immutable=sealed, data=carrier_record() | change)
+                self.render({
+                    "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
+                    "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION,
+                                        "images": IMAGES, "kanameImage": KANAME_IMAGE},
+                }, release="iori", base_values=VALUES, expected=reason)
+
+    def test_kind_rejects_kaname_image_or_publication_drift(self):
+        self.ready_database()
+        self.install_public_identity()
+        self.install_kaname()
+        self.install_public_trust()
+        for image, reason in (
+            (KANAME_IMAGE.split("@")[0] + "@sha256:" + "b" * 64, "approved digest"),
+            (KANAME_IMAGE.replace("registry.kind", "another.kind"), "expected Kaname image"),
+        ):
+            with self.subTest(image=image):
+                self.render({
+                    "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
+                    "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION,
+                                        "images": IMAGES, "kanameImage": image},
+                }, release="iori", base_values=VALUES, expected=reason)
+
     def test_kind_rejects_native_admission_client_ca_mismatch(self):
         self.ready_database()
         self.install_public_identity()
@@ -398,7 +466,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.server.documents[path]["data"]["ca.crt"] = NATIVE_SERVER_CA
         self.render({
             "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
-            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES},
+            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES, "kanameImage": KANAME_IMAGE},
         }, release="iori", base_values=VALUES,
            expected="Kind native admission client CA differs from native-admission-client.ca.crt")
 

@@ -1,8 +1,8 @@
+{{- if omit .Values "enabled" "hostname" "port" "catalogReadsEnabled" "childRegistrationEnabled" "membership" "projectGrants" }}
+  {{- fail "kaname-auth-edge accepts only hostname, port and route profile settings." }}
+{{- end }}
 {{- if not (kindIs "bool" .Values.enabled) }}
   {{- fail "kaname-auth-edge.enabled must be a boolean" }}
-{{- end }}
-{{- if not (kindIs "bool" .Values.kindMaterials) }}
-  {{- fail "kaname-auth-edge.kindMaterials must be a boolean" }}
 {{- end }}
 {{- if not (kindIs "bool" .Values.catalogReadsEnabled) }}
   {{- fail "kaname-auth-edge.catalogReadsEnabled must be a boolean" }}
@@ -27,9 +27,15 @@
 {{- if and $projectGrants.enabled (not .Values.enabled) }}
   {{- fail "kaname-auth-edge.projectGrants requires the enabled Auth Edge" }}
 {{- end }}
+{{- $profiles := dict "membership" $membership "projectGrants" $projectGrants }}
+{{- range $name, $profile := $profiles }}
+  {{- if omit $profile "enabled" "audience" "requiredAcr" }}
+    {{- fail (printf "kaname-auth-edge.%s accepts only enabled, audience and requiredAcr." $name) }}
+  {{- end }}
+{{- end }}
 {{- if .Values.enabled }}
-{{- if ne .Release.Namespace "prt-kaname" }}
-  {{- fail "kaname-auth-edge must be installed in prt-kaname" }}
+{{- if not (and (eq .Release.Name "kaname-auth-edge") (eq .Release.Namespace "prt-kaname")) }}
+  {{- fail "Install Auth Edge as release kaname-auth-edge in prt-kaname." }}
 {{- end }}
 {{- $name := .Release.Name }}
 {{- $hostname := required "hostname is the exact browser-facing Kaname issuer host" .Values.hostname }}
@@ -49,8 +55,9 @@
 {{- if ne $port "443" }}
   {{- $origin = printf "%s:%s" $origin $port }}
 {{- end }}
-{{- range $name, $profile := dict "membership" $membership "projectGrants" $projectGrants }}
-  {{- if and $profile.enabled (not (and (eq (len $profile) 3) (kindIs "string" $profile.audience)
+{{- range $name, $profile := $profiles }}
+  {{- if and (or $profile.enabled $profile.audience $profile.requiredAcr)
+             (not (and (kindIs "string" $profile.audience)
                        (eq $profile.audience $origin) (kindIs "string" $profile.requiredAcr)
                        (eq $profile.requiredAcr "2"))) }}
     {{- fail (printf "kaname-auth-edge.%s requires the exact native REST audience and requiredAcr string 2" $name) }}
@@ -59,22 +66,32 @@
 {{- $catalogReads := or .Values.catalogReadsEnabled $projectGrants.enabled }}
 {{- $stepUp := or $membership.enabled $projectGrants.enabled }}
 {{- $nativeREST := or $catalogReads $membership.enabled .Values.childRegistrationEnabled }}
-{{- $materials := include "kaname-auth-edge.materialNames" . | fromJson }}
-{{- $loginTLS := required "loginClientTLSSecret is required" $materials.loginTLS }}
-{{- $serverCA := required "kanameServerCAConfigMap is required" $materials.serverCA }}
-{{- if has $loginTLS (list "kaname-client-tls" "kaname-server-tls") }}
-  {{- fail "loginClientTLSSecret must be dedicated to the Envoy login lane" }}
-{{- end }}
 {{- $identityHeaders := list "X-Kacho-Principal-Type" "X-Kacho-Principal-Id" "X-Kacho-Principal-Display-Name"
                               "X-Kacho-Token-Acr" "X-Kacho-Token-Session-Id" }}
 {{- $loginRemove := concat (list "Authorization" "Forwarded" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
 {{- $restRemove := concat (list "Cookie" "Forwarded" "X-Forwarded-For" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
 {{- $physicalIP := "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%" }}
-{{- $backends := list (dict "name" "login" "service" "kaname-internal" "port" 9100)
-                     (dict "name" "issuer" "service" "kaname" "port" 9096) }}
+{{- $loginDNS := "kaname-internal.prt-kaname.svc.cluster.local" }}
+{{- $kanameDNS := "kaname.prt-kaname.svc.cluster.local" }}
+{{- $serverCA := include "kaname-auth-edge.serverCA" . }}
+{{- include "kaname-auth-edge.checkCertificate" (dict "role" "kaname-server" "usage" "server auth"
+                                                      "dnsNames" (list $loginDNS $kanameDNS)) }}
+{{- include "kaname-auth-edge.checkCertificate" (dict "role" "kaname-login-edge" "usage" "client auth"
+                                                      "clientURI" "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway") }}
+{{- $backends := list (dict "name" "login" "service" "kaname-internal" "port" 9100 "sni" $loginDNS)
+                     (dict "name" "issuer" "service" "kaname" "port" 9096 "sni" $kanameDNS) }}
 {{- if $nativeREST }}
-  {{- $backends = append $backends (dict "name" "catalog" "service" "kaname" "port" 9098) }}
+  {{- $backends = append $backends (dict "name" "catalog" "service" "kaname" "port" 9098 "sni" $kanameDNS) }}
 {{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-ca
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  ca.crt: {{ $serverCA | quote }}
 {{- range $backend := $backends }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -88,16 +105,16 @@ spec:
     name: {{ $backend.service }}
     port: {{ $backend.port }}
   tls:
-    sni: {{ printf "%s.%s.svc.cluster.local" $backend.service $.Release.Namespace | quote }}
+    sni: {{ $backend.sni | quote }}
     caCertificateRefs:
       - group: ""
-        kind: {{ $materials.serverCAKind }}
-        name: {{ $serverCA | quote }}
+        kind: ConfigMap
+        name: {{ $name }}-ca
     {{- if eq $backend.name "login" }}
     clientCertificateRef:
       group: ""
       kind: Secret
-      name: {{ $loginTLS | quote }}
+      name: tls-kaname-login-edge
     {{- end }}
 {{- end }}
 ---

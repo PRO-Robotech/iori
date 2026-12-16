@@ -27,7 +27,7 @@ kaname:
       - prt-iori/kacho-iori-workload-guard-edge=edge@internal
       - prt-iori/kacho-iori-workload-delivery-edge=edge@internal
     clientToken:
-      allowedAudiences: zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://openbao.prt-openbao.svc.cluster.local:8200
+      allowedAudiences: zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://openbao.prt-openbao.svc.cluster.local:8200,https://openbao.prt-openbao.svc.cluster.local:8200/workload
     interactiveClient:
       allowedAudiences:
         - https://openbao.prt-openbao.svc.cluster.local:8200

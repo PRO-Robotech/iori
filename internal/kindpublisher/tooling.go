@@ -51,7 +51,15 @@ func openTooling() (result tooling, release func(), err error) {
 	if err != nil {
 		return result, nil, errors.New("could not read the cert-manager carrier publisher certificate")
 	}
-	publicKey, err := publicSigner(key, certificate, time.Now())
+	issuer, err := readLocal(signerIssuerPath, 16<<10)
+	if err != nil {
+		return result, nil, errors.New("could not read the OpenBao image-signing intermediate")
+	}
+	root, err := readLocal(signerRootPath, 16<<10)
+	if err != nil {
+		return result, nil, errors.New("could not read the OpenBao carrier publisher root")
+	}
+	publicKey, err := publicSigner(key, certificate, issuer, root, time.Now())
 	if err != nil {
 		return result, nil, err
 	}
@@ -78,6 +86,11 @@ func openTooling() (result tooling, release func(), err error) {
 		if err := os.WriteFile(filepath.Join(dir, name), content, 0600); err != nil {
 			return result, nil, errors.New("could not stage the public carrier verification profile")
 		}
+	}
+	// Cosign reads the same key bytes verified against the certificate, even
+	// if cert-manager updates the projected volume during publication.
+	if err := os.WriteFile(filepath.Join(dir, "publisher.key"), key, 0600); err != nil {
+		return result, nil, errors.New("could not stage the carrier signing key in private publisher memory")
 	}
 	token, err := readLocal(zotTokenPath, 16<<10)
 	if err != nil {
@@ -148,7 +161,7 @@ func (t tooling) copyAndSign(ctx context.Context, expected subject) (map[string]
 		return nil, err
 	}
 	bundlePath := t.path("signature.json")
-	if _, err := t.command(ctx, "sign the Zot carrier", t.cosign, 0, "sign", "--yes", "--key", privateKeyPath,
+	if _, err := t.command(ctx, "sign the Zot carrier", t.cosign, 0, "sign", "--yes", "--key", t.path("publisher.key"),
 		"--signing-config", t.path("signing.json"), "--trusted-root", t.path("trusted.json"), "--bundle", bundlePath, expected.image); err != nil {
 		return nil, err
 	}

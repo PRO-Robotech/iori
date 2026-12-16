@@ -78,5 +78,8 @@ spec:
     - message: Every Pod image needs a trusted Cosign signature for its digest.
       expression: >-
         variables.podImages.all(ref,
+          {{- with $base.carrierReference }}
+          ref == {{ . | quote }} &&
+          {{- end }}
           verifyAttestationSignatures(ref, attestations.imageSignature, [attestors.build]) > 0)
 {{- end }}

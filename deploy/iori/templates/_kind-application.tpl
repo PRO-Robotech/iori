@@ -1,17 +1,48 @@
 {{/* Resolve only the fixed public inputs to the Kind installation. */}}
 {{- define "iori.kindPublicConfig" -}}
-{{- $cm := lookup "v1" "ConfigMap" "prt-kaname" .name | default dict -}}
+{{- $ns := .namespace | default "prt-kaname" -}}
+{{- $cm := lookup "v1" "ConfigMap" $ns .name | default dict -}}
 {{- $m := $cm.metadata | default dict -}}
 {{- $a := $m.annotations | default dict -}}
 {{- if not (and (eq $cm.kind "ConfigMap") (eq $cm.apiVersion "v1") $cm.immutable
-                (eq $m.name .name) (eq $m.namespace "prt-kaname") $m.uid $m.resourceVersion
+                (eq $m.name .name) (eq $m.namespace $ns) $m.uid $m.resourceVersion
                 (not $m.deletionTimestamp) (empty $m.ownerReferences) (empty $cm.binaryData)
                 (eq (get ($m.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
                 (eq (get $a "meta.helm.sh/release-name") .release)
-                (eq (get $a "meta.helm.sh/release-namespace") "prt-kaname")) -}}
-  {{- fail (printf "missing public Kaname publication %s" .name) -}}
+                (eq (get $a "meta.helm.sh/release-namespace") $ns)) -}}
+  {{- fail (printf "missing immutable public record %s/%s" $ns .name) -}}
 {{- end -}}
 {{- $cm.data | mustToJson -}}
+{{- end -}}
+
+{{/* The publisher seals its receipt only after verifying both Zot and the offline signature. */}}
+{{- define "iori.kindCarrier" -}}
+{{- $record := include "iori.kindPublicConfig" (dict "namespace" "prt-zot" "name" "iori-launch-publisher" "release" "iori-launch-publisher") | mustFromJson -}}
+{{- $digest := last (splitList "@" .source) -}}
+{{- $target := printf "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@%s" $digest -}}
+{{- $public := get $record "publisher-public.pem" -}}
+{{- $raw := get $record "signature-bundle.json" -}}
+{{- if not (and (eq (len $record) 4) (eq (get $record "carrier-image") $target)
+                (regexMatch "^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PUBLIC KEY-----\n$" $public)
+                (eq (sha256sum $public) (get $record "publisher-key.sha256")) $raw (le (len $raw) 32768)) -}}
+  {{- fail "invalid Kind carrier publication or signer" -}}
+{{- end -}}
+{{- $bundle := mustFromJson $raw -}}
+{{- $envelope := $bundle.dsseEnvelope | default dict -}}
+{{- if not (and (eq $bundle.mediaType "application/vnd.dev.sigstore.bundle.v0.3+json")
+                (eq $envelope.payloadType "application/vnd.in-toto+json") $envelope.payload
+                (eq (len ($envelope.signatures | default list)) 1) (first $envelope.signatures).sig
+                (dig "verificationMaterial" "publicKey" "hint" "" $bundle)) -}}
+  {{- fail "invalid Kind carrier signature bundle" -}}
+{{- end -}}
+{{- $statement := $envelope.payload | b64dec | mustFromJson -}}
+{{- if not (and (eq $statement._type "https://in-toto.io/Statement/v1")
+                (eq $statement.predicateType "https://sigstore.dev/cosign/sign/v1")
+                (eq (len ($statement.subject | default list)) 1)
+                (deepEqual (first $statement.subject).digest (dict "sha256" (trimPrefix "sha256:" $digest)))) -}}
+  {{- fail "Kind carrier signature subject does not match the release" -}}
+{{- end -}}
+{{- dict "image" $target "publicKey" $public | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.kindApplicationBindings" -}}
@@ -82,6 +113,10 @@
 {{- $_ := set $bindings "kaname.sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" -}}
 {{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
 {{- $release := .Values.kindApplication -}}
+{{- if not (regexMatch "^[^@[:space:]]+/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b$" ($release.kanameImage | default "")) -}}
+  {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
+{{- end -}}
+{{- $_ := set $bindings "kaname.image" $release.kanameImage -}}
 {{- if not (and (eq (len $release.images) 7) (regexMatch "^[0-9a-f]{40}$" $release.sourceRevision)) -}}
   {{- fail "Kind requires a complete release with one source revision and seven image digests" -}}
 {{- end -}}
@@ -93,10 +128,13 @@
   {{- end -}}
   {{- $_ := set $bindings (printf "images.%s" $key) $image -}}
 {{- end -}}
+{{- $carrier := include "iori.kindCarrier" (dict "source" $release.images.carrier) | mustFromJson -}}
+{{- $_ := set $bindings "images.carrier" $carrier.image -}}
+{{- $_ := set $bindings "signing.carrier" $carrier.publicKey -}}
 {{/* Digest of pause 3.10.1 from Kubernetes' registry promotion inventory. */}}
 {{- $_ := set $bindings "images.dormant" "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c" -}}
 {{- $profile := list "iori-kind-protected-delivery-v1" .Values.installationId "iori-kind" "protected" "urn:iori:workload"
-                     $release.images.carrier $login.digests.workloadProfileDigest $deliveryCA (get $bindings "signing.workloadDelivery") -}}
+                     $carrier.image $login.digests.workloadProfileDigest $deliveryCA (get $bindings "signing.workloadDelivery") -}}
 {{- $_ := set $bindings "workload.profileDigest" (printf "sha256:%s" (sha256sum (mustToJson $profile))) -}}
 {{- $bindings | mustToJson -}}
 {{- end -}}
@@ -118,6 +156,8 @@
 {{- $values := required "missing public Kind values" (.Files.Get "files/kind/helm-values.yaml") | fromYaml -}}
 {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
 {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
+{{- $_ := set $result.imageAdmission "base" (dict "enabled" true "registryCredentialHelper" true "registrySecrets" (list)
+      "publicKey" (get $bindings "signing.carrier") "carrierReference" (get $bindings "images.carrier")) -}}
 {{- range $component, $image := dict "api" "api" "assignmentController" "controller" "admin" "admin" "proxy" "adapter"
       "vaultProjection" "projection" "walOwner" "wal" "vaultRoute" "adapter" "registryOwner" "adapter" -}}
   {{- $profile := get $result $component -}}

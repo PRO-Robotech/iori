@@ -6,7 +6,7 @@ networking:
 containerdConfigPatches:
   - |-
     [plugins."io.containerd.cri.v1.images".registry]
-      config_path = "/etc/containerd/certs.d"
+      config_path = "/etc/kubernetes/iori-registry/registries:/etc/containerd/certs.d"
 nodes:
   - role: control-plane
     image: kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5
@@ -18,7 +18,30 @@ nodes:
       - hostPath: ./admission
         containerPath: /etc/kubernetes/iori-admission
         readOnly: true
+      # The node uses Zot both as registry and as HTTPS bearer-token realm.
+      - hostPath: ./node/hosts
+        containerPath: /etc/hosts
+        readOnly: true
+      - hostPath: ./node
+        containerPath: /etc/kubernetes/iori-registry
+        readOnly: true
+      - hostPath: ../../../bin
+        containerPath: /opt/iori/bin
+        readOnly: true
     kubeadmConfigPatches:
+      - |-
+        apiVersion: kubeadm.k8s.io/v1beta4
+        kind: InitConfiguration
+        nodeRegistration:
+          kubeletExtraArgs:
+            - name: image-credential-provider-bin-dir
+              value: /opt/iori/bin
+            - name: image-credential-provider-config
+              value: /etc/kubernetes/iori-registry/credentials.json
+      - |-
+        apiVersion: kubelet.config.k8s.io/v1beta1
+        kind: KubeletConfiguration
+        imagePullCredentialsVerificationPolicy: AlwaysVerify
       - |-
         apiVersion: kubeadm.k8s.io/v1beta4
         kind: ClusterConfiguration

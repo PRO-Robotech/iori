@@ -4,6 +4,7 @@
 package kindpublisher
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -19,39 +20,86 @@ import (
 )
 
 func TestCarrierPublisherValidatesCertManagerSigningIdentity(t *testing.T) {
-	now := time.Now()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		t.Fatal(err)
+	now := time.Now().Truncate(time.Second)
+	newKey := func() *ecdsa.PrivateKey {
+		t.Helper()
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return key
 	}
+	issue := func(t *testing.T, template, issuer *x509.Certificate, key, signingKey *ecdsa.PrivateKey) (*x509.Certificate, []byte) {
+		t.Helper()
+		raw, err := x509.CreateCertificate(rand.Reader, template, issuer, &key.PublicKey, signingKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cert, err := x509.ParseCertificate(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: raw})
+	}
+	rootKey, issuerKey, foreignKey, key := newKey(), newKey(), newKey(), newKey()
+	rootSpec := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "Iori Kind Root CA"},
+		NotBefore: now.Add(-2 * time.Hour), NotAfter: now.Add(364 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true, MaxPathLen: 1,
+	}
+	root, rootPEM := issue(t, rootSpec, rootSpec, rootKey, rootKey)
+	issuerSpec := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Iori Kind image-signing CA"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(89 * 24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true, MaxPathLenZero: true,
+	}
+	issuer, issuerPEM := issue(t, issuerSpec, root, issuerKey, rootKey)
+	foreignSpec := *issuerSpec
+	foreignSpec.SerialNumber = big.NewInt(3)
+	foreignSpec.Subject.CommonName = "Iori Kind zot-server CA"
+	foreign, foreignPEM := issue(t, &foreignSpec, root, foreignKey, rootKey)
 	credential, err := x509.MarshalPKCS8PrivateKey(key)
 	if err != nil {
 		t.Fatal(err)
 	}
 	private := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: credential})
 	for _, tc := range []struct {
-		name   string
-		change func(*x509.Certificate)
+		name       string
+		change     func(*x509.Certificate)
+		issuer     *x509.Certificate
+		signingKey *ecdsa.PrivateKey
+		certChain  []byte
+		allowed    bool
 	}{
-		{"cert-manager signing certificate", nil},
-		{"wrong signer name", func(c *x509.Certificate) { c.Subject.CommonName = "foreign" }},
-		{"TLS usage instead of code signing", func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth} }},
-		{"expired cert-manager keypair", func(c *x509.Certificate) { c.NotAfter = now.Add(-time.Second) }},
+		{name: "OpenBao-issued leaf", issuer: issuer, signingKey: issuerKey, allowed: true},
+		{name: "cert-manager chain with intermediate", issuer: issuer, signingKey: issuerKey, certChain: issuerPEM, allowed: true},
+		{name: "cert-manager full chain", issuer: issuer, signingKey: issuerKey, certChain: append(bytes.Clone(issuerPEM), rootPEM...), allowed: true},
+		{name: "wrong signer name", issuer: issuer, signingKey: issuerKey, change: func(c *x509.Certificate) { c.Subject.CommonName = "foreign" }},
+		{name: "extra SAN", issuer: issuer, signingKey: issuerKey, change: func(c *x509.Certificate) { c.DNSNames = []string{"example.test"} }},
+		{name: "code signing with TLS usage", issuer: issuer, signingKey: issuerKey, change: func(c *x509.Certificate) {
+			c.ExtKeyUsage = append(c.ExtKeyUsage, x509.ExtKeyUsageClientAuth)
+		}},
+		{name: "expired cert-manager keypair", issuer: issuer, signingKey: issuerKey, change: func(c *x509.Certificate) {
+			c.NotAfter = now.Add(-time.Second)
+		}},
+		{name: "foreign issuing CA under the same Kind root", issuer: foreign, signingKey: foreignKey, certChain: foreignPEM},
+		{name: "wrong intermediate appended to valid leaf", issuer: issuer, signingKey: issuerKey, certChain: foreignPEM},
+		{name: "self-signed leaf", signingKey: key},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: signerName},
+			template := &x509.Certificate{SerialNumber: big.NewInt(4), Subject: pkix.Name{CommonName: "iori-launch-publisher-signer"},
 				NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
 				KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}}
 			if tc.change != nil {
 				tc.change(template)
 			}
-			certificate, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-			if err != nil {
-				t.Fatal(err)
+			parent := tc.issuer
+			if parent == nil {
+				parent = template
 			}
-			encoded := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: certificate})
-			public, err := publicSigner(private, encoded, now)
-			if tc.change != nil {
+			_, encoded := issue(t, template, parent, key, tc.signingKey)
+			public, err := publicSigner(private, append(encoded, tc.certChain...), issuerPEM, rootPEM, now)
+			if !tc.allowed {
 				if err == nil {
 					t.Fatal("an unauthorized signer was accepted")
 				}

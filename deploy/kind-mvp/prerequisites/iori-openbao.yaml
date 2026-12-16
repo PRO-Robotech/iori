@@ -6,4 +6,5 @@ postgresql:
 kindApplication:
   enabled: true
   sourceRevision: ""
+  kanameImage: ""
   images: {}

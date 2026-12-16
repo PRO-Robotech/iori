@@ -271,6 +271,11 @@ def main():
     for descriptor in (protobuf, kaname_registration):
         if not descriptor.is_file() or descriptor.stat().st_size == 0:
             raise ValueError(f"Expected the generated protobuf descriptor: {descriptor.name}")
+    kubelet_config = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
+    site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS if name != kubelet_config}
+    profile = bundle / kubelet_config
+    write_json(profile, HELM_INVENTORY["kubelet_provider_config"](components[LAUNCH_INIT]["digest"]))
+    site[kubelet_config] = evidence(bundle, profile)
     write_json(bundle / "release.json", {
         "version": RELEASE_VERSION,
         "artifact": "iori-release-components",
@@ -333,7 +338,7 @@ def main():
             "goSum": copy_evidence(source, bundle, "go.sum", "evidence/go.sum"),
         },
         "migrations": copy_migrations(source, bundle),
-        "siteAssets": {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS},
+        "siteAssets": site,
     })
     write_checksums(bundle, epoch)
 

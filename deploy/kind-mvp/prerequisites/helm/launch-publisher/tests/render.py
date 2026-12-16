@@ -17,9 +17,11 @@ import proxy as fixture
 CHART = Path(__file__).resolve().parents[1]
 NAME = "iori-launch-publisher"
 NAMESPACE = "prt-zot"
-SIGNER = NAME + "-signer"
+SIGNER = "tls-launch-publisher"
 SOURCE = "bootstrap.fixture.test:5055/iori/iori-launch-init@sha256:" + "b" * 64
 AUDIENCE = "https://zot.prt-zot.svc.cluster.local:5000/platform-publisher"
+CA = "-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n"
+TRUST_PATH = "/api/v1/namespaces/prt-zot/configmaps/bao-certificates-trust"
 
 
 class LaunchPublisherRenderTest(unittest.TestCase):
@@ -29,7 +31,13 @@ class LaunchPublisherRenderTest(unittest.TestCase):
 
     def setUp(self):
         self.server.documents = fixture.kube_documents()
+        self.server.requests = []
         docs = self.server.documents
+        docs[TRUST_PATH] = {"apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "metadata": {
+            "name": "bao-certificates-trust", "namespace": NAMESPACE,
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {"meta.helm.sh/release-name": "bao-certificates", "meta.helm.sh/release-namespace": NAMESPACE},
+        }, "data": {"root.crt": CA, "image-signing.ca.crt": CA}}
         docs["/api/v1/namespaces/default/services/kubernetes"] = {
             "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"},
             "spec": {"clusterIP": "10.96.0.1", "ports": [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 6443}]},
@@ -50,13 +58,10 @@ class LaunchPublisherRenderTest(unittest.TestCase):
             }],
         }
 
-    def render(self, source=SOURCE, expected=None):
+    def render(self, source=SOURCE, expected=None, *, source_ip="172.30.251.17", source_ca=CA):
         values = {
             "adapterImage": fixture.IMAGE, "toolingImage": fixture.IMAGE.replace("iori-adapter", "tooling"),
-            "source": {"image": source, "ip": "172.30.251.17", "caPEM": """-----BEGIN CERTIFICATE-----
-fixture
------END CERTIFICATE-----
-"""},
+            "source": {"image": source, "ip": source_ip, "caPEM": source_ca},
         }
         path = Path(self.work.name) / "publisher.json"
         path.write_text(json.dumps(values))
@@ -72,14 +77,10 @@ fixture
         self.assertEqual(result.returncode, 0, result.stderr)
         return {(item["kind"], item["metadata"]["name"]): item for item in yaml.safe_load_all(result.stdout) if item}
 
-    def test_certificate_hook_and_dedicated_output_volume(self):
+    def test_hook_mounts_the_issued_signer_and_the_two_public_certificates(self):
         docs = self.render()
-        self.assertEqual(docs["Issuer", NAME + "-selfsigned"]["spec"], {"selfSigned": {}})
-        signer = docs["Certificate", SIGNER]["spec"]
-        self.assertEqual(signer["privateKey"], {"algorithm": "ECDSA", "size": 256, "encoding": "PKCS8", "rotationPolicy": "Never"})
-        self.assertEqual(signer["usages"], ["digital signature", "code signing"])
-        self.assertEqual(signer["secretName"], SIGNER)
-        self.assertNotIn(("Secret", SIGNER), docs)
+        self.assertFalse({"Issuer", "Certificate", "Secret"} & {kind for kind, _ in docs})
+        self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
         job = docs["Job", NAME]
         self.assertEqual(job["metadata"]["annotations"]["helm.sh/hook"], "post-install")
         pod = job["spec"]["template"]["spec"]
@@ -91,11 +92,29 @@ fixture
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
         self.assertEqual(volumes["work"]["emptyDir"]["medium"], "Memory")
         self.assertEqual(volumes["signer"]["secret"]["secretName"], SIGNER)
+        self.assertEqual(volumes["signer-trust"]["configMap"], {
+            "name": "bao-certificates-trust",
+            "items": [{"key": "root.crt", "path": "root.crt"}, {"key": "image-signing.ca.crt", "path": "ca.crt"}],
+        })
         self.assertEqual(volumes["zot-identity"]["projected"]["sources"][0]["serviceAccountToken"]["audience"], AUDIENCE)
         self.assertEqual(docs["Role", NAME]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [NAME], "verbs": ["get", "patch"]},
         ])
         self.assertNotIn("data", docs["ConfigMap", NAME])
+
+    def test_literal_source_ip_is_pinned_as_egress_without_a_hostname_alias(self):
+        source = SOURCE.replace("bootstrap.fixture.test:5055", "172.18.0.2:30555")
+        docs = self.render(source, source_ip="172.18.0.2")
+        self.assertNotIn("hostAliases", docs["Job", NAME]["spec"]["template"]["spec"])
+        self.assertIn({"to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 30555}]},
+                      docs["NetworkPolicy", NAME]["spec"]["egress"])
+        self.render(source, expected="source.ip must match the literal registry IP")
+
+    def test_needs_the_exact_public_signing_authority(self):
+        self.server.documents[TRUST_PATH]["data"]["image-signing.ca.crt"] += CA
+        self.render(expected="requires one public PEM certificate in bao-certificates-trust/image-signing.ca.crt")
+        key = "-----BEGIN PRIVATE KEY-----\nZmFrZQ==\n-----END PRIVATE KEY-----\n"
+        self.render(expected="source.caPEM must contain the bootstrap registry's public PEM CA", source_ca=CA + key)
 
     def test_requires_pinned_upstream_and_scopes_zot_write_to_carrier(self):
         self.render(SOURCE.split("@")[0] + ":latest", expected="requires the exact digest-pinned carrier")

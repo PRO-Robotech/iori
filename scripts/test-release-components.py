@@ -326,7 +326,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.metadata["siteAssets"][historical] = {
                 "path": historical, "sha256": hashlib.sha256(old_template.read_bytes()).hexdigest(),
             }
-        for asset in V52_HELM_ADDITIONS:
+        for asset in V52_HELM_ADDITIONS + (HELM_INVENTORY["KIND_KUBELET_CONFIG"],):
             del self.metadata["siteAssets"][asset]
             path = self.bundle / asset
             path.unlink()
@@ -1660,6 +1660,25 @@ class ReleaseComponentsTest(unittest.TestCase):
                      f"{base}/helm/cert-manager-v1.21.3.tgz.prov"):
             self.assertIn(name, self.metadata["siteAssets"])
         self.assertEqual(self.verify().returncode, 0)
+
+    def test_v52_rejects_a_different_kubelet_carrier_even_with_rehashed_assets(self):
+        path = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
+        file = self.bundle / path
+        config = json.loads(file.read_bytes())
+        provider, = config["providers"]
+        self.assertEqual(provider["args"][-1], "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" +
+                         self.metadata["components"][LAUNCH_INIT]["digest"])
+        self.assertEqual(provider["tokenAttributes"], {
+            "cacheType": "Token", "requireServiceAccount": True,
+            "serviceAccountTokenAudience": "https://zot.prt-zot.svc.cluster.local:5000/runtime",
+        })
+        provider["args"][-1] = provider["args"][-1].split("@")[0] + "@sha256:" + "e" * 64
+        file.write_text(json.dumps(config, sort_keys=True, separators=(",", ":")))
+        self.metadata["siteAssets"][path]["sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("kubelet must use the exact release carrier", result.stderr)
 
     def test_v52_kind_release_excludes_hosted_signature_services(self):
         self.assert_packaged_helm_assets(V50_HELM_ADDITIONS + V51_HELM_ADDITIONS + V52_HELM_ADDITIONS)

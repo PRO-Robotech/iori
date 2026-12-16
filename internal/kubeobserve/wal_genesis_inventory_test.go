@@ -270,6 +270,8 @@ func TestReadKindWALGenesisInventoryHelmSQLRefs(t *testing.T) {
 	projection := genesisTestObject{"name": "iori-vault-projection-ledger-init", "key": "journal.sql"}
 	fence := genesisTestObject{"name": "iori-workload-fence-init", "key": "contract.sql"}
 	plan := genesisTestObject{"name": "iori-workload-plan-init", "key": "contract.sql"}
+	readback := genesisTestObject{"name": "iori-workload-readback-init", "key": "contract.sql"}
+	wrongReadback := genesisTestObject{"name": "iori-workload-readback-init", "key": "other.sql"}
 	unknown := genesisTestObject{"name": "another-init", "key": "attempts.sql"}
 	wrongKey := genesisTestObject{"name": "iori-vault-route-ledger-init", "key": "journal.sql"}
 	for _, test := range []struct {
@@ -282,7 +284,10 @@ func TestReadKindWALGenesisInventoryHelmSQLRefs(t *testing.T) {
 		{name: "route ledger", refs: []genesisTestObject{observation, genesis, route}},
 		{name: "projection ledger", refs: []genesisTestObject{observation, genesis, projection}},
 		{name: "both ledgers", refs: []genesisTestObject{observation, genesis, route, projection}},
-		{name: "combined Kind profile", refs: []genesisTestObject{order, observation, genesis, route, projection, fence, plan}},
+		{name: "combined Kind profile", refs: []genesisTestObject{order, observation, genesis, route, projection, fence, plan, readback}},
+		{name: "readback before plan", refs: []genesisTestObject{observation, genesis, readback, plan}, wantReject: true},
+		{name: "duplicate readback", refs: []genesisTestObject{observation, genesis, plan, readback, readback}, wantReject: true},
+		{name: "unapproved readback key", refs: []genesisTestObject{observation, genesis, wrongReadback}, wantReject: true},
 		{name: "optional subsets", refs: []genesisTestObject{order, observation, genesis, plan}},
 		{name: "missing genesis", refs: []genesisTestObject{observation, route, projection}, wantReject: true},
 		{name: "ledger before genesis", refs: []genesisTestObject{observation, route, genesis}, wantReject: true},

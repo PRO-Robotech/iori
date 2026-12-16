@@ -1,9 +1,6 @@
 enabled: false
-kindMaterials: false
 hostname: kaname.prt-kaname.svc.cluster.local
 port: 9096
-kanameServerCAConfigMap: ""
-loginClientTLSSecret: ""
 catalogReadsEnabled: false
 childRegistrationEnabled: false
 membership:
@@ -14,8 +11,3 @@ projectGrants:
   enabled: false
   audience: ""
   requiredAcr: ""
-materials:
-  kanameServerCA: ""
-  loginClientTLS:
-    certificate: ""
-    privateKey: ""

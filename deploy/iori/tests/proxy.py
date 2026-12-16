@@ -9,6 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -67,6 +68,7 @@ def kube_documents():
         "apps/v1": [("deployments", "Deployment", True), ("statefulsets", "StatefulSet", True)],
         "networking.k8s.io/v1": [("networkpolicies", "NetworkPolicy", True)],
         "node.k8s.io/v1": [("runtimeclasses", "RuntimeClass", False)],
+        "policies.kyverno.io/v1": [("imagevalidatingpolicies", "ImageValidatingPolicy", False)],
         "admissionregistration.k8s.io/v1": [
             ("validatingadmissionpolicies", "ValidatingAdmissionPolicy", False),
             ("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", False),
@@ -1876,10 +1878,25 @@ class ProxyRenderTests(unittest.TestCase):
             "helm", "template", "public-gw", str(charts / "public-gateway"), "-n", "prt-envoy", "-f", "-",
         ], input=json.dumps(gateway_values), text=True, capture_output=True, timeout=15)
         self.assertEqual(public.returncode, 0, public.stderr)
+        trust = runpy.run_path(str(charts / "kaname-auth-edge/tests/render.py"))["trust_fixture"]()
+        certs = "/apis/cert-manager.io/v1/namespaces/prt-kaname/certificates"
+        for key in ("login", "server"):
+            certificate = trust[key]
+            self.server.documents[f"{certs}/{certificate['metadata']['name']}"] = {
+                "apiVersion": "cert-manager.io/v1", "kind": "Certificate", **certificate,
+            }
+        self.server.documents["/api/v1/namespaces/prt-kaname/configmaps/bao-certificates-trust"] = {
+            "apiVersion": "v1", "kind": "ConfigMap", **trust["trust"],
+        }
+        group = "gateway.envoyproxy.io/v1alpha1"
+        self.server.documents[f"/apis/{group}"]["resources"].extend(discovery(group, [
+            ("backends", "Backend", True), ("backendtrafficpolicies", "BackendTrafficPolicy", True),
+            ("httproutefilters", "HTTPRouteFilter", True),
+        ])["resources"])
         kaname = subprocess.run([
             "helm", "template", "kaname-auth-edge", str(charts / "kaname-auth-edge"), "-n", "prt-kaname",
-            "--set", "enabled=true,port=443", "--set-string",
-            "hostname=kaname.fixture.test,kanameServerCAConfigMap=kaname-ca,loginClientTLSSecret=kaname-login-tls",
+            "--set", "enabled=true,port=443", "--set-string", "hostname=kaname.fixture.test",
+            "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
         ], text=True, capture_output=True, timeout=15)
         self.assertEqual(kaname.returncode, 0, kaname.stderr)
         resources = list(docs.values()) + [doc for doc in yaml.safe_load_all(public.stdout) if doc]

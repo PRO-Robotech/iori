@@ -182,6 +182,12 @@ class KindBaoTest(unittest.TestCase):
                     "--kubeconfig", str(self.kubeconfig), "-f", str(SOURCE.parent / "kind-kaname.yaml"),
                     "-f", str(self.values), *args)
 
+    def test_workload_audience_is_scoped_to_machine_credentials(self):
+        profile = yaml.safe_load((SOURCE.parent / "kind-kaname.yaml").read_text())["kaname"]["authn"]
+        workload = "https://openbao.prt-openbao.svc.cluster.local:8200/workload"
+        self.assertEqual(profile["clientToken"]["allowedAudiences"].split(",").count(workload), 1)
+        self.assertNotIn(workload, profile["interactiveClient"]["allowedAudiences"])
+
     def test_separates_secrets_tokens_and_tls_trust(self):
         rendered = self.render()
         self.assertEqual(rendered.returncode, 0, rendered.stderr)

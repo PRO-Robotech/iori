@@ -4,61 +4,47 @@
 
 ## Профиль доверия
 
-Чарт создаёт эти три ресурса в `prt-kaname` из явно переданных файлов:
+Секция `kaname-auth` существующего `prt-envoy/public-gw` завершает внешний TLS. Для Kind её имя — `kaname.prt-kaname.svc.cluster.local`, порт — `9096`. TLS на стороне Envoy обеспечивает установленный профиль общего шлюза. [Профиль общего Gateway](../public-gateway/README.md)
 
-- Секция `kaname-auth` общего Gateway использует TLS-сертификат с SAN публичного `hostname`. [Профиль общего Gateway](../public-gateway/README.md)
-- `kanameServerCAConfigMap` содержит ключ `ca.crt` с корнем обоих серверных endpoint Kaname. Envoy сверяет имена `kaname-internal.prt-kaname.svc.cluster.local` и `kaname.prt-kaname.svc.cluster.local`.
-- `loginClientTLSSecret` содержит клиентский ключ и лист `clientAuth` с URI `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway` для штатного trust domain Kaname. Выпустите его от отдельного корня только для полосы входа. Закрепите этот корень в публичных материалах Kaname и в перечне issuer модульной личности.
+Auth Edge читает `kaname-server.ca.crt` из неизменяемого публичного ConfigMap `prt-kaname/bao-certificates-trust`, проверяет принадлежность релизу `bao-certificates` и публикует только этот сертификат под ключом `ca.crt` в `kaname-auth-edge-ca`. Envoy использует его для проверки `kaname-internal.prt-kaname.svc.cluster.local:9100` и `kaname.prt-kaname.svc.cluster.local` на портах `9096` и `9098`. Чарт сверяет имена обоих Service с SAN готового `Certificate/tls-kaname-server`.
 
-Эта принадлежность края также распознаётся на привилегированном gRPC-слушателе. Его пул клиентских CA, остальные внутренние пулы и пулы выдачи должны исключать корень листа входа. В имеющемся standalone-пакете `tls.client.caCertificate` монтируется как `/etc/kaname/tls/client/ca.crt`. Его можно использовать для **отдельного публичного корня полосы входа**, а CA исходящего gRPC-вызова REST-фронта задать явной ссылкой на исходный внутренний корень:
+Для входа и регистрации на `:9100` Envoy предъявляет cert-manager Secret `prt-kaname/tls-kaname-login-edge`. Готовый `Certificate` того же имени из релиза `bao-certificates` указывает namespaced `Issuer/bao-kaname-login-edge` и клиентскую идентичность `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway`. Cert-manager получает сертификаты от OpenBao. В `kind-kaname.yaml` полоса входа использует свой CA `login-edge`, а внутренние слушатели проверяют CA `internal`. [Сертификаты OpenBao](../bao-certificates/README.md) · [Профиль Kaname](../../kind-kaname.yaml)
+
+Фрагмент профиля Kaname. Для установки используйте полный файл `kind-kaname.yaml`.
 
 ```yaml
 kaname:
   authn:
-    login:
-      cookieDomain: none
     clientIssuers:
-      - internal=/etc/kaname/tls/server/ca.crt
-      - login-edge=/etc/kaname/tls/client/ca.crt
+      - internal=/etc/kaname/tls/client/ca.crt
+      - login-edge=/etc/kaname/tls/login-edge/ca.crt
     moduleIdentities:
       - prt-kaname/kacho-api-gateway=edge@login-edge
-      - prt-iori/kacho-api-gateway=edge@internal
       - prt-kaname/kacho-kaname=edge@internal
+      - prt-iori/kacho-api-gateway=edge@internal
     trustedForwarderSANs:
       - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
       - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
-    tokenSigning:
-      issuer: https://kaname.prt-kaname.svc.cluster.local:9096
   env:
-    KANAME_LOGINLANE_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_LOGINLANE_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/login-edge/ca.crt
     KANAME_REST_UPSTREAM_MTLS_CAFILES: /etc/kaname/tls/server/ca.crt
-  inviteMail:
-    caBundleFile: /etc/kaname/tls/server/ca.crt
 ```
-
-Сохраните существующие необходимые записи `moduleIdentities`, корни и значения окружения. Init-контейнер Iori регистрирует OAuth-клиентов с отдельным листом `prt-iori/kacho-api-gateway`. Kaname проверяет этот лист по внутреннему корню и принимает переданного субъекта только при точном совпадении SAN в `trustedForwarderSANs`. Для браузерного листа действует отдельный корень `login-edge` и допуск к `:9100`. В данном профиле `tls.client.certificate` и `tls.client.privateKey` задают штатный исходящий лист самой службы. Файлу `tls.client.caCertificate` соответствует публичный корень входа. Проверьте на закреплённой ревизии, что лист Envoy проходит к `:9100` и отвергается на `:9091`, `:9099` и `:9096` при его явном предъявлении. В обычном соединении к `:9096` Envoy проверяет только серверную сторону. [Проверка issuer](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/internal/moduleidentity/moduleidentity.go#L350-L387) · [TLS-профили Kaname](https://github.com/PRO-Robotech/kaname/blob/ee086fc06352939e1e9a13771b0b98f1c66ccd51/deploy/values.prod.yaml#L656-L691)
 
 ## Установка на Kind
 
-Для одного Kind используйте текущий issuer `https://kaname.prt-kaname.svc.cluster.local:9096`. Внутри кластера это имя штатного Service Kaname для портала и OpenBao. На машине браузера только это имя через локальную DNS-настройку ведёт в туннель Envoy. Входной Service — `public-gw-envoy` в `prt-envoy`. Сохраните один HTTPS origin при подготовке OpenBao, установке Kaname и выпуске настроек портала. Для текущего штатного профиля Envoy Gateway специальный переключатель DirectResponse не требуется. [Подготовка OpenBao](../openbao-jwt-bootstrap/README.md) · [Профиль Kaname](../../kaname/README.md) · [Статические ответы Envoy v1.10](https://gateway.envoyproxy.io/v1.10/tasks/traffic/direct-response/)
+Команда использует установленные Helm-релизы `prt-kaname/bao-certificates`, Kaname с [профилем Kind](../../kind-kaname.yaml) и `prt-envoy/public-gw`. Тестовые адреса `@kaname-helm.test` обслуживает [ящик Mailpit](../kaname-test-mailbox/README.md). Сохраните `https://kaname.prt-kaname.svc.cluster.local:9096` как issuer для Kaname, OpenBao и профилей входа Iori.
 
-1. Подготовьте сертификат входа с SAN `kaname.prt-kaname.svc.cluster.local`, отдельную CA входа и подписанный ею лист Envoy. Установите Envoy Gateway и прочие предпосылки. При установке `openbao-jwt-authority` передайте `kanameIssuer=https://kaname.prt-kaname.svc.cluster.local:9096`. OpenBao использует отдельные внутренние адреса discovery и JWKS; документ discovery формируется Kaname по заданному issuer.
-2. Установите Mailpit и Kaname штатными Helm-релизами. Добавьте YAML выше к значениям Kaname, передайте отдельный корень командой `--set-file "tls.client.caCertificate=$PKI/login-edge-ca.crt"` и сохраните существующие входы TLS, паролей и каталога. Проверьте публикацию Kaname и доступность discovery и JWKS по внутренним адресам.
-3. Установите эти маршруты и их материалы одним Helm-релизом. Передайте в `PKI` каталог с закрытыми ключами и публичными сертификатами установки.
+Из корня исходного дерева выполните:
 
 ```sh
 helm install kaname-auth-edge ./deploy/kind-mvp/prerequisites/helm/kaname-auth-edge \
-  --namespace prt-kaname --wait \
-  --set enabled=true,port=9096 \
-  --set-string hostname=kaname.prt-kaname.svc.cluster.local \
-  --set-string kanameServerCAConfigMap=kaname-server-ca \
-  --set-string loginClientTLSSecret=kaname-login-edge-client \
-  --set-file "materials.kanameServerCA=$PKI/kaname-ca.crt" \
-  --set-file "materials.loginClientTLS.certificate=$PKI/login-edge.crt" \
-  --set-file "materials.loginClientTLS.privateKey=$PKI/login-edge.key"
+  --namespace prt-kaname --create-namespace --wait \
+  --set enabled=true,catalogReadsEnabled=true,childRegistrationEnabled=true,membership.enabled=true,projectGrants.enabled=true \
+  --set-string membership.audience=https://kaname.prt-kaname.svc.cluster.local:9096,membership.requiredAcr=2 \
+  --set-string projectGrants.audience=https://kaname.prt-kaname.svc.cluster.local:9096,projectGrants.requiredAcr=2
 ```
 
-`edge.crt` и `edge.key` задают публичный TLS Envoy. `kaname-ca.crt` — исходный корень серверов Kaname. `login-edge.crt` и `login-edge.key` задают клиентский mTLS только к полосе входа. Публичный `login-edge-ca.crt` передаётся Kaname отдельно. Корневые приватные ключи остаются у владельца PKI. Helm хранит переданные приватные значения в материалах релиза; ограничьте доступ к ним и к Secret. При уже установленной и отдельно управляемой PKI допускаются ссылки на готовые ресурсы без `materials`.
+Команда включает регистрацию и подтверждение почты, OAuth discovery и обмен кода, TOTP и повышение до ACR 2, каталог пользователя и проектов, членство, проектные выдачи, регистрацию App и Env, создание сервисных аккаунтов и выдачу федеративного ключа. Для `iori admin console` установите также три профиля входа Iori (основной, регистрация и Vault) и федерацию workload. Для начальной загрузки консоль читает внутренний JWKS Kaname по `kaname-internal.prt-kaname.svc.cluster.local:9097`. [Админский Pod Iori](../../../../iori/README.md#админский-pod)
 
 Для локального браузера сохраните исходный hostname и порт, направив это единственное имя через изолированную тестовую DNS-настройку на 127.0.0.1. Проверка HTTPS использует CA публичного листа Envoy. Локальный туннель к существующему Service служит только транспортом для проверки.
 
@@ -67,7 +53,7 @@ kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 90
 ```
 
 ```sh
-curl --fail --cacert "$PKI/edge-ca.crt" \
+curl --fail --cacert "$PUBLIC_GATEWAY_CA" \
   --resolve kaname.prt-kaname.svc.cluster.local:9096:127.0.0.1 \
   https://kaname.prt-kaname.svc.cluster.local:9096/.well-known/oauth-authorization-server
 ```
@@ -96,7 +82,7 @@ curl --fail --cacert "$PKI/edge-ca.crt" \
 
 При следующем входе введите пароль и текущий код приложения. Если OAuth запрашивает уровень 2 и пользователь уже ввёл пароль, страница попросит текущий код для штатного повышения уровня. Канаме показывает ключ настройки и набор резервных кодов один раз. Страница не записывает их в адрес или хранилище браузера и очищает их при выходе со страницы. [Контракт форм Kaname](https://github.com/PRO-Robotech/kaname/blob/f564026b1a9776b19a08a781a6ddbbd8fe239764/docs/content/api/auth-lane.mdx#заведение-подтверждение-снятие-перечеканка)
 
-Для проверки рендера и поведения форм запустите `python3 -B tests/render.py` и `node --test tests/browser.cjs` из каталога чарта. В развёрнутой установке проверьте подключение TOTP новым пользователем и OAuth-вход того же пользователя на уровне 2.
+Проверка `tests/render.py` рендерит документированную команду с синтетическими материалами и запускает тесты форм. В развёрнутой установке проверьте подключение TOTP новым пользователем и OAuth-вход того же пользователя на уровне 2.
 
 ## Чтение своего Account и Project
 

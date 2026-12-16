@@ -135,6 +135,7 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-iori-postgres-db-order-lease":             `"read"`,
 		"auth/k8s-kind/role/bao-iori-postgres-db-order-lease-manager":     `"read"`,
 		"auth/k8s-kind/role/bao-zot-server":                               `"read"`,
+		"auth/k8s-kind/role/bao-launch-publisher":                         `"read"`,
 		"auth/k8s-kind/role/bao-envoy-gateway":                            `"read"`,
 		"auth/k8s-kind/role/bao-envoy":                                    `"read"`,
 		"auth/k8s-kind/role/bao-envoy-rate-limit":                         `"read"`,

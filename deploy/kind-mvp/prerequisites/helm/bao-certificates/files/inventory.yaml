@@ -8,6 +8,11 @@ prt-zot:
         - zot
         - zot.prt-zot.svc
         - zot.prt-zot.svc.cluster.local
+    launch-publisher:
+      authority: image-signing
+      usage: code signing
+      commonName: iori-launch-publisher-signer
+      persistent: true
   peerTrust: []
 prt-envoy:
   certificates:

@@ -50,7 +50,9 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		names[role.name] = true
 		delete(inventory[role.namespace].Certificates, role.name)
 		usage := "client auth"
-		if len(role.dns) > 0 {
+		if role.codeSigning {
+			usage = "code signing"
+		} else if len(role.dns) > 0 {
 			usage = "server auth"
 		} else if role.commonName != "" && !role.databaseUser && role.authority != "projection-client" {
 			usage = ""
@@ -64,7 +66,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		if (role.ed25519 && c.Algorithm != "Ed25519") || (!role.ed25519 && c.Algorithm != "") {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
-		if c.Persistent != (role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer") {
+		if c.Persistent != (role.codeSigning || role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		if c.Secret != "" && (!role.dualTLS || c.Secret != role.name) {

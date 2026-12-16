@@ -22,18 +22,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/adapterstage"
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/spec"
 )
 
 const (
 	namespace        = "prt-zot"
 	publicationName  = "iori-launch-publisher"
-	signerName       = publicationName + "-signer"
 	destinationHost  = "zot.prt-zot.svc.cluster.local:5000"
 	destinationRepo  = destinationHost + "/iori/system/iori-launch-init"
 	sourceRepository = "iori/iori-launch-init"
@@ -41,6 +40,8 @@ const (
 	adapterPath      = workMount + "/iori-adapter"
 	privateKeyPath   = "/inputs/signer/tls.key"
 	certificatePath  = "/inputs/signer/tls.crt"
+	signerIssuerPath = "/inputs/signer-trust/ca.crt"
+	signerRootPath   = "/inputs/signer-trust/root.crt"
 	sourceCA         = "/inputs/source/ca.crt"
 	zotCA            = "/inputs/zot/ca.crt"
 	zotTokenPath     = "/inputs/zot-identity/token"
@@ -135,8 +136,8 @@ func publish(ctx context.Context, destination *destination, expected subject) er
 	return nil
 }
 
-func publicSigner(rawKey, rawCertificate []byte, now time.Time) ([]byte, error) {
-	invalid := errors.New("the carrier publisher requires a matching cert-manager P-256 PKCS#8 code signing identity")
+func publicSigner(rawKey, rawCertificate, issuer, root []byte, now time.Time) ([]byte, error) {
+	invalid := errors.New("the carrier publisher requires a matching OpenBao-issued P-256 PKCS#8 code signing identity")
 	block, rest := pem.Decode(rawKey)
 	if block == nil || len(bytes.TrimSpace(rest)) != 0 || block.Type != "PRIVATE KEY" || len(block.Headers) != 0 {
 		return nil, invalid
@@ -151,17 +152,13 @@ func publicSigner(rawKey, rawCertificate []byte, now time.Time) ([]byte, error) 
 		return nil, invalid
 	}
 	pair, err := tls.X509KeyPair(rawCertificate, rawKey)
-	if err != nil || pair.Leaf == nil || len(pair.Certificate) != 1 {
+	if err != nil || pair.Leaf == nil {
 		return nil, invalid
 	}
-	leaf := pair.Leaf
-	if leaf.Subject.CommonName != signerName || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature ||
-		!slices.Equal(leaf.ExtKeyUsage, []x509.ExtKeyUsage{x509.ExtKeyUsageCodeSigning}) ||
-		now.Before(leaf.NotBefore) || !now.Before(leaf.NotAfter) || !bytes.Equal(leaf.RawIssuer, leaf.RawSubject) ||
-		leaf.CheckSignature(leaf.SignatureAlgorithm, leaf.RawTBSCertificate, leaf.Signature) != nil {
-		return nil, invalid
+	if err := kindidentity.VerifyLaunchPublisherCertificate(rawCertificate, string(issuer), string(root), now); err != nil {
+		return nil, err
 	}
-	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: leaf.RawSubjectPublicKeyInfo}), nil
+	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pair.Leaf.RawSubjectPublicKeyInfo}), nil
 }
 
 func writeDockerCredential(work string, token []byte) error {

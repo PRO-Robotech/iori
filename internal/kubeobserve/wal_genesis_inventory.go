@@ -300,6 +300,7 @@ func validGenesisSQLRefs(refs []genesisSQLRef) bool {
 		{Name: "iori-vault-projection-ledger-init", Key: "journal.sql"},
 		{Name: "iori-workload-fence-init", Key: "contract.sql"},
 		{Name: "iori-workload-plan-init", Key: "contract.sql"},
+		{Name: "iori-workload-readback-init", Key: "contract.sql"},
 	} {
 		if len(refs) > 0 && refs[0] == optional {
 			refs = refs[1:]

@@ -1,8 +1,8 @@
 # Публикация carrier Iori в Zot
 
 Установите чарт после готовности Zot с профилем
-`zot-workload-identity.yaml` и cert-manager, перед включением Iori workload
-admission и запуском tenant Pod.
+`zot-workload-identity.yaml` и релиза `bao-certificates` в `prt-zot`, перед
+включением Iori workload admission и запуском tenant Pod.
 
 ```bash
 helm install iori-launch-publisher ./launch-publisher \
@@ -18,15 +18,19 @@ helm install iori-launch-publisher ./launch-publisher \
 `skopeo` и Cosign `v3.1.6`. Оба образа должны быть доступны kubelet при
 создании Job. Источник carrier имеет вид
 `registry:port/iori/iori-launch-init@sha256:…`. `source.ip` закрепляет
-адрес источника для Pod. Можно использовать адрес доверенного bootstrap OCI
-registry на Docker bridge, если тот доступен из Kind. Helm связывает имя
-источника с IP через `hostAliases`, а TLS проверяет это имя с заданным CA.
+адрес источника для Pod. Для DNS-имени Helm добавляет `hostAliases`, а издатель
+проверяет TLS-сертификат реестра по этому имени и заданному CA. Для адреса вида `172.18.0.2:30555` укажите тот же
+IP в `source.ip` и IP SAN в сертификате реестра. Такой адрес должен быть
+доступен из Kind по Docker bridge.
 Загрузка образов Job самим kubelet использует разрешение имён и доверие узла.
 
-В `prt-zot` cert-manager выпускает самоподписанный сертификат
-`iori-launch-publisher-signer` для подписи кода. Ключ ECDSA P-256 в формате
-PKCS#8 монтируется только в основной контейнер Job. Init-контейнер переносит
-статический исполняемый файл Iori в том в памяти. Тот же том хранит
+Релиз `bao-certificates` запрашивает через cert-manager сертификат
+`tls-launch-publisher` у OpenBao `pki-image-signing/sign/launch-publisher`.
+Издатель проверяет назначение сертификата и цепочку до выделенного CA
+`image-signing` под общим корнем Kind. Ключ ECDSA P-256 в формате PKCS#8
+получает только основной контейнер Job. Cosign использует те же байты ключа,
+которые издатель сверил с сертификатом. Init-контейнер переносит статический
+исполняемый файл Iori в том в памяти. Тот же том хранит материалы подписи,
 краткоживущие registry credentials, рабочие файлы и результаты Cosign.
 Чарт даёт Job право читать и запечатывать один ConfigMap. Удостоверение
 Zot действует для одного репозитория carrier.
