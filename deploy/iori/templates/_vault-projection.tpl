@@ -202,6 +202,12 @@ true
 {{- if or (hasKey $vault "subjectEntityIds") (hasKey $jwt "mountAccessor") -}}
   {{- fail "vaultProjection obtains subject entity IDs and the JWT accessor from the verified OpenBao profile" -}}
 {{- end -}}
+{{- range $field, $value := $readback.jwtProfile -}}
+  {{- if and (hasKey $jwt $field) (ne (toJson (get $jwt $field)) (toJson $value)) -}}
+    {{- fail (printf "vaultProjection.%s openBao.%s differs from the installed OpenBao JWT profile" $mode $field) -}}
+  {{- end -}}
+  {{- $_ := set $jwt $field $value -}}
+{{- end -}}
 {{- $_ := set $vault "openBaoReadbackFile" "/run/iori/openbao-readback/profile.json" -}}
 {{- $_ := set $vault "openBaoReadbackSubjects" $subjects -}}
 {{- $authority := dig "candidateAuthority" "origin" "" $config -}}

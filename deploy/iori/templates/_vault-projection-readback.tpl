@@ -39,6 +39,21 @@
                      "keys" (list "projection-cert-auth.json" "verify-projection.py" "verify_jwt_profile.py")) | fromJson -}}
 {{- $jwt := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap" "release" "openbao-jwt-authority"
                "keys" (list "jwt-config.json" "jwt-role.json" "jwt-workload-role.json" "kaname-ca.crt")) | fromJson -}}
+{{- $jwtConfig := mustFromJson (get $jwt.data "jwt-config.json") -}}
+{{- $jwtRole := mustFromJson (get $jwt.data "jwt-role.json") -}}
+{{- if not (and (kindIs "map" $jwtConfig) (kindIs "map" $jwtRole)
+                 (kindIs "string" $jwtConfig.bound_issuer) $jwtConfig.bound_issuer
+                 (kindIs "string" $jwtConfig.jwks_url) $jwtConfig.jwks_url
+                 (kindIs "string" $jwtConfig.jwks_ca_pem) (eq $jwtConfig.jwks_ca_pem (get $jwt.data "kaname-ca.crt"))
+                 (kindIs "string" $jwtConfig.jwt_supported_algs) $jwtConfig.jwt_supported_algs
+                 (kindIs "string" $jwtRole.bound_audiences) $jwtRole.bound_audiences
+                 (kindIs "string" $jwtRole.token_ttl) (regexMatch `^[1-9][0-9]?s$` $jwtRole.token_ttl)) -}}
+  {{- fail "vaultProjection requires issuer, JWKS trust, audience, signing algorithm and TTL from the installed OpenBao JWT profile" -}}
+{{- end -}}
+{{- $jwtProfile := dict "namespaceId" "root" "issuer" $jwtConfig.bound_issuer "jwksUrl" $jwtConfig.jwks_url
+                  "jwksCaPem" $jwtConfig.jwks_ca_pem "audiences" (list $jwtRole.bound_audiences)
+                  "supportedAlgorithms" (list $jwtConfig.jwt_supported_algs)
+                  "tokenTtlSeconds" (atoi (trimSuffix "s" $jwtRole.token_ttl)) "local" false -}}
 {{- $expected := mustFromJson (get $bootstrap.data "projection-cert-auth.json") -}}
 {{- $verifierRole := "iori-projection-install-readback" -}}
 {{- if not (and (kindIs "map" $expected) (eq (toString $expected.version) "1") (eq $expected.authMount "iori-projection-cert")
@@ -69,7 +84,7 @@
 {{- $trust := merge (dict "openbao-ca.crt" (get $ca.data "ca.crt") "openbao.crt" (b64dec (get $serving.data "tls.crt"))
                          "expected.json" (get $bootstrap.data "projection-cert-auth.json")) $jwt.data -}}
 {{- $digest := printf "sha256:%s" (list $scripts $trust $bootstrap.uid $jwt.uid $ca.uid $serving.uid $verifier.uid | toJson | sha256sum) -}}
-{{- dict "expected" $expected "subjects" (keys $expected.subjects | sortAlpha) "trust" $trust
+{{- dict "expected" $expected "subjects" (keys $expected.subjects | sortAlpha) "trust" $trust "jwtProfile" $jwtProfile
          "verifier" $verifier.data "scripts" $scripts "digest" $digest | toJson -}}
 {{- end -}}
 

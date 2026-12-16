@@ -523,8 +523,12 @@ class ProxyRenderTests(unittest.TestCase):
         add_source("Secret", "openbao-iori-projection-verifier", "openbao-d5-bootstrap",
                    {"tls.crt": cert(verifier), "tls.key": "fixture-verifier-key"})
         add_source("ConfigMap", "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", {
-            "jwt-config.json": json.dumps({"bound_issuer": "https://kaname.fixture.test"}),
-            "jwt-role.json": "{}",
+            "jwt-config.json": json.dumps({
+                "bound_issuer": "https://kaname.fixture.test",
+                "jwks_url": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json",
+                "jwks_ca_pem": cert("kaname-ca"), "jwt_supported_algs": "ES256", "default_role": "",
+            }),
+            "jwt-role.json": json.dumps({"bound_audiences": origin, "token_ttl": "5s"}),
             "jwt-workload-role.json": json.dumps({
                 "bound_audiences": origin + "/workload", "bound_claims": {"kaname_principal_type": "service_account"},
             }),
@@ -1260,6 +1264,15 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(config["vault"]["openBaoReadbackFile"], "/run/iori/openbao-readback/profile.json")
         self.assertEqual(config["vault"]["openBaoReadbackSubjects"], [])
         self.assertNotIn("catalogFile", config)
+        jwt_profile = {
+            "authMount": "iori-kind", "role": "kaname", "revisionDigest": "sha256:" + "e" * 64,
+            "namespaceId": "root", "issuer": "https://kaname.fixture.test",
+            "jwksUrl": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json",
+            "jwksCaPem": "-----BEGIN CERTIFICATE-----\nkaname-ca\n-----END CERTIFICATE-----\n",
+            "audiences": ["https://openbao.prt-openbao.svc.cluster.local:8200"],
+            "supportedAlgorithms": ["ES256"], "tokenTtlSeconds": 5, "local": False,
+        }
+        self.assertEqual(config["vault"]["openBao"], jwt_profile)
         proxy_config = docs["ConfigMap", volumes["proxy-config"]["configMap"]["name"]]["data"]["config.json"]
         listeners = {item["mode"]: item for item in json.loads(proxy_config)["listeners"]}
         self.assertEqual(list(listeners), ["registry", "route-reference", "openbao-user", "vault-projection-proof", "postgres-wal"])
@@ -1283,6 +1296,9 @@ class ProxyRenderTests(unittest.TestCase):
         acl_material = next(item for item in acl["volumes"] if item["name"] == "material")["projected"]["sources"]
         self.assertTrue(acl_material[0]["secret"]["name"].startswith(f"{reconciler}-material-"))
         self.assertEqual(acl_material[1]["secret"]["name"], f"{reconciler}-connection")
+        acl_secret = docs["Secret", acl_material[0]["secret"]["name"]]
+        acl_config = json.loads(b64decode(acl_secret["data"]["config.json"]))
+        self.assertEqual(acl_config["vault"]["openBao"], jwt_profile)
         self.assertEqual(docs["Role", "iori-vault-projection-readback"]["rules"], [{"apiGroups": [""], "resources": ["configmaps"],
             "resourceNames": ["openbao-iori-projection-cert-profile"], "verbs": ["get", "update"],
         }])
@@ -1645,6 +1661,27 @@ class ProxyRenderTests(unittest.TestCase):
         self.server.documents[published] = {"apiVersion": "v1", "kind": "ConfigMap",
                                             "metadata": {"name": "openbao-iori-projection-cert-profile", "namespace": NAMESPACE}}
         self.render(values, release="iori", expected="readback destination already exists")
+
+    def test_vault_projection_requires_consistent_installed_jwt_profile(self):
+        values = self.install_vault_fixture()
+        source = self.server.documents["/api/v1/namespaces/prt-openbao/configmaps/openbao-iori-jwt-bootstrap"]["data"]
+        original = source["jwt-config.json"]
+        for field, value in (("jwks_url", None), ("jwks_ca_pem", source["kaname-ca.crt"].strip())):
+            with self.subTest(field=field):
+                config = json.loads(original)
+                if value is None:
+                    del config[field]
+                else:
+                    config[field] = value
+                source["jwt-config.json"] = json.dumps(config)
+                self.render(values, release="iori", expected="from the installed OpenBao JWT profile")
+        source["jwt-config.json"] = original
+
+        reconcile = values["vaultProjection"]["reconcile"]
+        config = json.loads(reconcile["configurationJSON"])
+        config["vault"]["openBao"]["tokenTtlSeconds"] = 10
+        reconcile["configurationJSON"] = json.dumps(config)
+        self.render(values, release="iori", expected="reconcile openBao.tokenTtlSeconds differs from the installed OpenBao JWT profile")
 
     def test_database_ingress_requires_published_wal_and_ready_proxy(self):
         values, _, admission, intake = self.install_wal_fixture()
