@@ -30,6 +30,7 @@
 {{- end -}}
 {{- $caller := required "walOwner.callerUri is required" $owner.callerUri -}}
 {{- $callerRoles := dict
+    "assignmentController" "iori-controller-wal"
     "databaseReader" "iori-database-reference-owner"
     "leaseSigner" "iori-openbao-binding-lease"
     "leaseManager" "iori-openbao-binding-lease-manager"
@@ -63,6 +64,9 @@
     {{- $_ := set $seenPins $identity.spkiSha256 true -}}
     {{- $_ := set $additional $role $identity -}}
   {{- end -}}
+{{- end -}}
+{{- if and (hasKey $additional "assignmentController") (not .Values.assignmentController.enabled) -}}
+{{- fail "walOwner.allowedCallers.assignmentController requires the installed assignmentController" -}}
 {{- end -}}
 {{- if and (hasKey $additional "workloadFenceReadback") (not (and (eq $workload "iori-proxy") .Values.proxy.fence.enabled)) -}}
 {{- fail "walOwner.allowedCallers.workloadFenceReadback requires the native proxy.fence profile" -}}
@@ -221,6 +225,9 @@
 {{- end -}}
 {{- $apiPeer := dict "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api")) -}}
 {{- $ingressPeers := list $apiPeer -}}
+{{- if hasKey $additional "assignmentController" -}}
+  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-controller" | fromJson))) -}}
+{{- end -}}
 {{- if hasKey $additional "vaultRoute" -}}
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.vaultRoutePeerLabels" . | fromJson))) -}}
 {{- end -}}

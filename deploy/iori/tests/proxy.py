@@ -1247,8 +1247,28 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_fixture()
         self.enable_cli_login_fixture(values)
         self.enable_admin_and_cold_controller_fixture(values)
+        wal_caller = {
+            "uri": "spiffe://fixture.test/ns/prt-iori/sa/iori-controller-wal", "spkiSha256": "f1" * 32,
+        }
+        values["walOwner"]["allowedCallers"]["assignmentController"] = wal_caller
         values["vaultRoute"].pop("bodyKeyBase64")
         docs = self.render(values, release="iori", base_values=KIND)
+        controller_peer = {"podSelector": {"matchLabels": {
+            "app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller",
+        }}}
+        proxy_peer = {"podSelector": {"matchLabels": {
+            "app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
+        }}}
+        proxy_ingress = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
+        wal_ingress, = [rule for rule in proxy_ingress if rule["ports"] == [{"port": "postgres-wal", "protocol": "TCP"}]]
+        self.assertIn(controller_peer, wal_ingress["from"])
+        controller_egress = docs["NetworkPolicy", "iori-controller"]["spec"]["egress"]
+        self.assertIn({"to": [proxy_peer], "ports": [{"protocol": "TCP", "port": 10443}]}, controller_egress)
+        volumes = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["volumes"]
+        wal_secret = next(volume["projected"]["sources"][0]["secret"]["name"] for volume in volumes
+                          if volume["name"] == "postgres-wal")
+        wal_config = json.loads(b64decode(docs["Secret", wal_secret]["data"]["config.json"]))
+        self.assertEqual(wal_config["allowedCallers"]["assignmentController"], wal_caller)
         route = "iori-vault-route"
         for kind in ("Deployment", "ServiceAccount", "NetworkPolicy"):
             self.assertNotIn((kind, route), docs)
