@@ -1805,6 +1805,27 @@ class ProxyRenderTests(unittest.TestCase):
         reconcile["configurationJSON"] = json.dumps(config)
         self.render(values, release="iori", expected="reconcile openBao.tokenTtlSeconds differs from the installed OpenBao JWT profile")
 
+    def test_vault_projection_uses_only_the_installed_human_policy_profile(self):
+        values = self.install_vault_fixture()
+        path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-iori-jwt-bootstrap"
+        inputs = self.server.documents[path]["data"]
+        human = {"installationId": values["installationId"], "clientId": "vault-fixture-client"}
+        inputs["jwt-human-token-policies.json"] = json.dumps(human)
+        docs = self.render(values, release="iori")
+        trust = docs["ConfigMap", "iori-vault-projection-readback-trust"]["data"]
+        self.assertEqual(json.loads(trust["jwt-human-token-policies.json"]), human)
+        for mode in ("proof", "reconcile"):
+            material, = [doc["data"] for (kind, name), doc in docs.items()
+                         if kind == "Secret" and name.startswith(f"iori-vault-projection-{mode}-material-")]
+            profile = json.loads(b64decode(material["config.json"]))["vault"]["openBao"]
+            self.assertEqual(profile["humanTokenPolicies"], human)
+        inputs["jwt-human-token-policies.json"] = json.dumps(dict(human, installationId="neighbor"))
+        self.render(values, release="iori", expected="humanTokenPolicies requires the exact installation")
+        del inputs["jwt-human-token-policies.json"]
+        role = dict(json.loads(inputs["jwt-role.json"]), token_policies_template_claims=True)
+        inputs["jwt-role.json"] = json.dumps(role)
+        self.render(values, release="iori", expected="requires explicit authority for a nonempty OpenBao human JWT role")
+
     def test_database_ingress_requires_published_wal_and_ready_proxy(self):
         values, _, admission, intake = self.install_wal_fixture()
         proxy = self.render(values)

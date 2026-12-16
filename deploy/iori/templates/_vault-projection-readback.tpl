@@ -19,6 +19,11 @@
   {{- end -}}
   {{- $_ := set $selected $key (get $data $key) -}}
 {{- end -}}
+{{- range $key := .optionalKeys -}}
+  {{- if hasKey $data $key -}}
+    {{- $_ := set $selected $key (get $data $key) -}}
+  {{- end -}}
+{{- end -}}
 {{- if and (eq .kind "Secret") (ne $source.type "kubernetes.io/tls") -}}
   {{- fail (printf "vaultProjection OpenBao source %s requires a TLS Secret" .name) -}}
 {{- end -}}
@@ -38,7 +43,8 @@
 {{- $bootstrap := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-d5-bootstrap" "release" "openbao-d5-bootstrap"
                      "keys" (list "projection-cert-auth.json" "verify-projection.py" "verify_jwt_profile.py")) | fromJson -}}
 {{- $jwt := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap" "release" "openbao-jwt-authority"
-               "keys" (list "jwt-config.json" "jwt-role.json" "jwt-workload-role.json" "kaname-ca.crt")) | fromJson -}}
+               "keys" (list "jwt-config.json" "jwt-role.json" "jwt-workload-role.json" "kaname-ca.crt")
+               "optionalKeys" (list "jwt-human-token-policies.json")) | fromJson -}}
 {{- $jwtConfig := mustFromJson (get $jwt.data "jwt-config.json") -}}
 {{- $jwtRole := mustFromJson (get $jwt.data "jwt-role.json") -}}
 {{- if not (and (kindIs "map" $jwtConfig) (kindIs "map" $jwtRole)
@@ -66,6 +72,18 @@
                  (eq $expected.verifier.commonName $verifierRole)
                  (eq (trim (b64dec (get $verifier.data "tls.crt"))) (trim $expected.verifier.certificate))) -}}
   {{- fail "vaultProjection requires the exact installed OpenBao certificate and subject profile" -}}
+{{- end -}}
+{{- if hasKey $jwt.data "jwt-human-token-policies.json" -}}
+  {{- $human := mustFromJson (get $jwt.data "jwt-human-token-policies.json") -}}
+  {{- if not (and (kindIs "map" $human) (eq (len $human) 2) (eq (get $human "installationId") $expected.installationId)
+                   (kindIs "string" (get $human "clientId"))
+                   (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` (get $human "clientId"))
+                   $expected.closedBootstrap (empty $expected.subjects)) -}}
+    {{- fail "vaultProjection humanTokenPolicies requires the exact installation and closed OpenBao subject bootstrap" -}}
+  {{- end -}}
+  {{- $_ := set $jwtProfile "humanTokenPolicies" $human -}}
+{{- else if or $jwtRole.token_policies_template_claims $jwtRole.token_policies $jwtRole.bound_claims -}}
+  {{- fail "vaultProjection requires explicit authority for a nonempty OpenBao human JWT role" -}}
 {{- end -}}
 {{- $seenSubs := dict -}}
 {{- range $subject, $binding := $expected.subjects -}}

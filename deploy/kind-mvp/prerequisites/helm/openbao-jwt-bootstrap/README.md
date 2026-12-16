@@ -18,4 +18,23 @@ OpenBao может стартовать до Kaname. `skip_jwks_validation` от
 
 Неизменяемый ConfigMap `openbao-iori-jwt-bootstrap` содержит публичные `kaname-ca.crt`, `jwt-config.json` и `jwt-role.json`. Проверка локальной конфигурации OpenBao читает по ним точный mount, config и role. Отдельная проверка готовности Kaname читает discovery и ES256 JWKS после запуска issuer. [Профиль проекции](../openbao-d5-bootstrap/README.md)
 
+Для нативных пользовательских политик задайте `humanTokenPolicies.installationId`
+и `humanTokenPolicies.clientId` из подтверждённой регистрации OAuth-клиента
+Kaname для Vault. Этот профиль применяется с закрытым стартовым каталогом
+проекции без заданных Identity-субъектов. Роль допускает подписанные
+`client_id` закреплённого клиента и `kaname_principal_type=user`. Единственная
+политика токена выводится как `iori-human-v1-<sha256(installationId)>-{{.sub}}`.
+Роль устанавливает `token_no_default_policy=true`.
+
+OpenBao проверяет наличие закреплённой аудитории. Проверку единственной
+аудитории, прямого пользовательского токена и точного клиента выполняет
+защищённый маршрут Iori до передачи JWT в OpenBao. [Проверка логина OpenBao 2.7.3](https://github.com/openbao/openbao/blob/v2.7.3/internal/builtin/credential/jwt/path_login.go#L126-L175)
+
+Политики Identity проверяются по конкретному alias и удостоверенному
+accessor его mount. Для этой проверки профильному читателю нужен отдельный
+допуск к логической операции `identity/lookup/entity` с обязательными
+`alias_name` и `alias_mount_accessor`. Такой допуск устанавливается отдельно,
+после получения accessor. При штатном OAuth enrollment на старте API для
+активации роли также требуется подтверждённый `client-id` из результата enrollment.
+
 Тот же `initialize` создаёт отдельный JWT mount `iori-workload` с ролью `kaname` для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200/workload`. Роль принимает только `kaname_principal_type=service_account` и выбирает политику `iori-workload-v1-<kaname_sa_key_id>` по подписанному ID ключа. Определение роли хранится в `jwt-workload-role.json`. Доступ к значению появится после публикации соответствующей ACL контроллером. Политики и привязки для приложений при установке отсутствуют. [Шаблоны политик JWT в OpenBao](https://openbao.org/docs/api/auth/jwt/#acl-policy-templating-examples)

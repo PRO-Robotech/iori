@@ -202,6 +202,9 @@ true
 {{- if or (hasKey $vault "subjectEntityIds") (hasKey $jwt "mountAccessor") -}}
   {{- fail "vaultProjection obtains subject entity IDs and the JWT accessor from the verified OpenBao profile" -}}
 {{- end -}}
+{{- if and (hasKey $jwt "humanTokenPolicies") (not (hasKey $readback.jwtProfile "humanTokenPolicies")) -}}
+  {{- fail "vaultProjection humanTokenPolicies must come from the installed OpenBao JWT bootstrap" -}}
+{{- end -}}
 {{- range $field, $value := $readback.jwtProfile -}}
   {{- if and (hasKey $jwt $field) (ne (toJson (get $jwt $field)) (toJson $value)) -}}
     {{- fail (printf "vaultProjection.%s openBao.%s differs from the installed OpenBao JWT profile" $mode $field) -}}

@@ -282,6 +282,7 @@ def readback_data(path, result):
 def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
     if jwt_expected is None:
         jwt_expected = verify_jwt_profile.load_expected(TRUST)
+    verify_jwt_profile.verify_human_bootstrap(jwt_expected, expected)
     keys = {spki, check_leaf(expected["verifier"]["certificate"].strip(), expected["verifier"]["commonName"])}
     require(len(keys) == 2, "OpenBao serving and verifier certificate keys must be distinct")
     require(set(expected["workloads"]) == {"proof", "reconcile"}, "missing projection certificate workloads")

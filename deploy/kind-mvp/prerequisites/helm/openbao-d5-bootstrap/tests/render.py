@@ -391,6 +391,53 @@ class ChartTest(unittest.TestCase):
                         jwt.verify_local(paths.__getitem__, expected)
                     document[key] = original
 
+    def test_native_human_jwt_profile_requires_exact_client_and_policy(self):
+        jwt = verify.verify_jwt_profile
+        chart = CHART.parent / "openbao-jwt-bootstrap"
+        ca = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n"
+        human = {"installationId": INSTALLATION, "clientId": "vault-fixture-client"}
+        values = {"kanameCaPem": ca, "humanTokenPolicies": human}
+        result = subprocess.run(["helm", "template", "openbao-jwt-authority", str(chart), "-n", "prt-openbao",
+                                 "-f", "-"], input=yaml.safe_dump(values), text=True, capture_output=True)
+        obj, = self.objects(result).values()
+        data = obj["data"]
+        role = json.loads(data["jwt-role.json"])
+        workload = json.loads(data["jwt-workload-role.json"])
+        want = "iori-human-v1-" + hashlib.sha256(INSTALLATION.encode()).hexdigest() + "-{{.sub}}"
+        self.assertEqual(role.get("token_policies"), [want])
+        self.assertEqual(role["bound_claims"], {"client_id": human["clientId"], "kaname_principal_type": "user"})
+        self.assertEqual(role["bound_claims_type"], "string")
+        self.assertIs(role["token_policies_template_claims"], True)
+        self.assertIs(role["token_no_default_policy"], True)
+        self.assertEqual(role["bound_audiences"], jwt.AUDIENCE)
+        self.assertEqual(workload["bound_claims"], {"kaname_principal_type": "service_account"})
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory)
+            for filename, content in data.items():
+                (fixture / filename).write_text(content)
+            expected = jwt.load_expected(fixture)
+            self.assertEqual(expected["humanTokenPolicies"], human)
+            projection = {"installationId": INSTALLATION, "closedBootstrap": True, "subjects": {}}
+            jwt.verify_human_bootstrap(expected, projection)
+            for change in ({"installationId": "neighbor"}, {"closedBootstrap": False}, {"subjects": {SUBJECT: {}}}):
+                with self.subTest(change=change), self.assertRaises(jwt.Failure):
+                    jwt.verify_human_bootstrap(expected, dict(projection, **change))
+            for change in (
+                {"token_policies": ["default"]},
+                {"token_policies": [want + "-extra"]},
+                {"bound_claims": {"client_id": "other", "kaname_principal_type": "user"}},
+                {"bound_audiences": jwt.AUDIENCE + "/other"},
+                {"token_no_default_policy": False},
+            ):
+                with self.subTest(change=change):
+                    (fixture / "jwt-role.json").write_text(json.dumps(dict(role, **change)))
+                    with self.assertRaises(jwt.Failure):
+                        jwt.load_expected(fixture)
+            (fixture / "jwt-role.json").write_text(data["jwt-role.json"])
+            (fixture / "jwt-human-token-policies.json").unlink()
+            with self.assertRaises(jwt.Failure):
+                jwt.load_expected(fixture)
+
     def test_live_jwt_verification_requires_pinned_discovery_and_es256_jwks(self):
         jwt = verify.verify_jwt_profile
         issuer = "https://kaname.prt-kaname.svc.cluster.local:9096"
