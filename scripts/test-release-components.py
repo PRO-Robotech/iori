@@ -33,6 +33,7 @@ V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
+    "deploy/iori/templates/registry-kubelet-pull.yaml",
     "deploy/kind-mvp/prerequisites/helm/provider-materials/templates/kyverno.yaml",
     "deploy/kind-mvp/prerequisites/helm/provider-materials/templates/rekor.yaml",
     "deploy/kind-mvp/prerequisites/helm/provider-materials/tests/verify-kyverno.py",

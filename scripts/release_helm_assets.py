@@ -15,6 +15,7 @@ KANAME_INSTALLATION_SHA256 = {
 }
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
+    "deploy/iori/templates/registry-kubelet-pull.yaml",
     f"{PREREQUISITES}/helm/provider-materials/templates/kyverno.yaml",
     f"{PREREQUISITES}/helm/provider-materials/templates/rekor.yaml",
     f"{PREREQUISITES}/helm/provider-materials/tests/verify-kyverno.py",
