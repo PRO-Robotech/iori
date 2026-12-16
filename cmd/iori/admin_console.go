@@ -205,9 +205,19 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 			return exit
 		case "help":
 			fmt.Fprintln(stdout, adminProjectUsage)
+			if attached {
+				fmt.Fprintln(stdout, adminWorkloadUsage)
+			}
 			fmt.Fprintln(stdout, usage)
 		case "project":
 			exit = runAdminProject(ctx, args[1:], stdout, stderr)
+		case "workload":
+			if !attached {
+				fmt.Fprintln(stderr, "Workload commands require iori admin attach console.")
+				exit = 2
+				continue
+			}
+			exit = runAdminWorkload(ctx, p, args[1:], stdout, stderr)
 		case "put":
 			if len(args) != 2 || !profileName.MatchString(args[1]) || args[1] == "iori" {
 				fmt.Fprintln(stderr, "Specify a new file name in this session.")

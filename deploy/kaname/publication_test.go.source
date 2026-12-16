@@ -21,6 +21,8 @@ import (
 	"github.com/PRO-Robotech/kaname/internal/authzplan"
 	"github.com/PRO-Robotech/kaname/internal/catalog"
 	"github.com/PRO-Robotech/kaname/internal/domain"
+	"github.com/PRO-Robotech/kaname/internal/grantcoverage"
+	"github.com/PRO-Robotech/kaname/internal/granteffect"
 	"github.com/PRO-Robotech/kaname/internal/manifest"
 	"github.com/PRO-Robotech/kaname/internal/servicemanifest"
 	"gopkg.in/yaml.v3"
@@ -106,14 +108,13 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 9 || module.Module != "iori" {
-		t.Fatalf("expected Iori delivery revision 9, got module %q revision %d", module.Module, revision)
+	if revision, declared := module.Revision(); !declared || revision != 10 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 10, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Run("owner role definitions", func(t *testing.T) { checkDeclaredRoles(t, module, rowset) })
 	t.Run("resource publication excludes owner roles", func(t *testing.T) {
 		if _, err := modulecatalog.ParseCatalogPublicationDocument("iori", data, 1<<20); err == nil || !strings.Contains(err.Error(), "roles:") {
 			t.Fatalf("expected the resource publication API to reject the owner role section, got %v", err)
@@ -150,12 +151,13 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("owner role definitions", func(t *testing.T) { checkDeclaredRoles(t, module, rowset, model) })
 	expected := expectedVerbs(t, policy, plans)
 	checkCatalog(t, module, rowset, expected, plans)
 	t.Logf("compared %d HTTP paths, %d private RPCs, %d catalog types and %d exact actor grants", len(api.Paths), len(api.Private), len(rowset.Resources), len(expected))
 }
 
-func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecatalog.Declared) {
+func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecatalog.Declared, model string) {
 	t.Helper()
 	if module.Seed != nil {
 		t.Fatal("Iori role delivery must contain definitions without seed grants")
@@ -172,17 +174,18 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 	if err != nil {
 		t.Fatal(err)
 	}
-	rights, _, _, err := moduleroles.BuildCatalogRightsExport(catalog.Rows{
+	live := catalog.Rows{
 		Modules:   []string{iamRows.Module, rows.Module},
 		Resources: append(iamRows.Resources, rows.Resources...),
 		Verbs:     append(iamRows.Verbs, rows.Verbs...),
-	}, registry)
+	}
+	rights, _, _, err := moduleroles.BuildCatalogRightsExport(live, registry)
 	if err != nil {
 		t.Fatal(err)
 	}
 	roles, skipped, err := moduleroles.CompileClusterRoles(module, "iori", rights)
-	if err != nil || skipped != 0 || len(roles) != 4 {
-		t.Fatalf("expected four compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
+	if err != nil || skipped != 0 || len(roles) != 5 {
+		t.Fatalf("expected five compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
 	}
 	byName := make(map[domain.RoleName]domain.Role, len(roles))
 	for _, role := range roles {
@@ -228,9 +231,68 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 	checkRules(imagePublisher, []domain.Rule{
 		{Module: "iori", Resources: []string{"application"}, Verbs: []string{"publishimagerepository"}},
 	})
+	workloadUse := byName["iori.workload_use"]
+	if workloadUse.ID != "rol194df6dc521732ed8" {
+		t.Fatalf("unexpected canonical workload use role ID %q", workloadUse.ID)
+	}
+	checkRules(workloadUse, []domain.Rule{
+		{Module: "iori", Resources: []string{"secret"}, Verbs: []string{"usesecret"}},
+		{Module: "iori", Resources: []string{"config"}, Verbs: []string{"useconfig"}},
+	})
+	t.Run("workload use binding stays on its named object", func(t *testing.T) {
+		checkWorkloadUseBinding(t, workloadUse, model, live)
+	})
 	checkRules(controller, []domain.Rule{
 		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{"readcontrollertarget", "reportassignmentbarrier", "reportstatus"}},
 	})
+}
+
+func checkWorkloadUseBinding(t *testing.T, role domain.Role, model string, live catalog.Rows) {
+	t.Helper()
+	compiler, err := granteffect.New(model, catalog.Halves{Live: live})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := domain.ScopeAnchor{Type: "project", ID: "prj00000000000000001"}
+	for _, kind := range []string{"secret", "config"} {
+		t.Run(kind, func(t *testing.T) {
+			ref := domain.ResourceRef{Type: "iori." + kind, ID: kind + "-one"}
+			wantType := "iori_" + kind
+			wantAction := grantcoverage.Action{Kind: grantcoverage.Verb, Name: "use" + kind}
+			binding := compiler.Compile(granteffect.Binding{
+				SourceID: "workload-use", Role: role, Scope: scope,
+				Target:    domain.AccessTarget{Resources: []domain.ResourceRef{ref}},
+				Recipient: domain.Subject{Type: domain.SubjectTypeServiceAccount, ID: "sva00000000000000001"},
+			})
+			if !binding.Complete() {
+				t.Fatalf("incomplete binding effects: %+v", binding.Obligations())
+			}
+			found := false
+			for _, effect := range binding.Effects() {
+				if effect.Kind != granteffect.Use || effect.Type != wantType || len(effect.Constraints) != 1 {
+					t.Fatalf("unexpected effect for %s: %+v", ref.Type, effect)
+				}
+				c := effect.Constraints[0]
+				if c.Type != wantType || len(c.Path) != 0 || c.Within == nil || *c.Within != scope ||
+					c.Region.Objects.Kind != grantcoverage.ObjectIDs || !slices.Equal(c.Region.Objects.IDs, []string{ref.ID}) {
+					t.Fatalf("effect for %s escapes the exact target: %+v", ref.Type, c)
+				}
+				switch effect.Action {
+				case wantAction:
+					// The binding and direct fact atoms project the same verb.
+					found = true
+				case grantcoverage.Action{Kind: grantcoverage.Relation, Name: "editor"},
+					grantcoverage.Action{Kind: grantcoverage.Relation, Name: "viewer"}:
+					// Kaname also derives these legacy object relations.
+				default:
+					t.Fatalf("unexpected action for %s: %+v", ref.Type, effect.Action)
+				}
+			}
+			if !found {
+				t.Fatalf("missing workload use action for %s", ref.Type)
+			}
+		})
+	}
 }
 
 func checkInstallationIdentities(t *testing.T) {
@@ -455,6 +517,8 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		{"application_runtime_logs", "iori_environment", "readApplicationLogs"},
 		{"database_runtime_logs", "iori_environment", "readDatabaseLogs"},
 		{"image_repository_publication", "iori_application", "publishImageRepository"},
+		{"workload_secret_binding", "iori_secret", "useSecret"},
+		{"workload_config_binding", "iori_config", "useConfig"},
 	}
 	if !slices.Equal(policy.Supplemental, supplemental) {
 		t.Errorf("supplemental coordinates = %v, want %v", policy.Supplemental, supplemental)

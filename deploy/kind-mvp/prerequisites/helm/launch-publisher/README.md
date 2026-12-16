@@ -5,8 +5,8 @@
 включением Iori workload admission и запуском tenant Pod.
 
 ```bash
-helm install iori-launch-publisher ./launch-publisher \
-  --namespace prt-zot --wait --timeout 10m \
+helm install --create-namespace --wait --timeout 10m iori-launch-publisher ./launch-publisher \
+  --namespace prt-zot \
   --set-string "adapterImage=$IORI_ADAPTER_IMAGE" \
   --set-string "toolingImage=$IORI_PUBLISHER_TOOLING_IMAGE" \
   --set-string "source.image=$IORI_CARRIER_SOURCE" \
@@ -28,8 +28,11 @@ IP в `source.ip` и IP SAN в сертификате реестра. Такой
 `tls-launch-publisher` у OpenBao `pki-image-signing/sign/launch-publisher`.
 Издатель проверяет назначение сертификата и цепочку до выделенного CA
 `image-signing` под общим корнем Kind. Ключ ECDSA P-256 в формате PKCS#8
-получает только основной контейнер Job. Cosign использует те же байты ключа,
-которые издатель сверил с сертификатом. Init-контейнер переносит статический
+получает только основной контейнер Job. После проверки сертификата издатель
+импортирует этот ключ в зашифрованный формат Cosign и сверяет открытый ключ
+с сертификатом. Случайный пароль для временной копии существует только в памяти
+процессов импорта и подписи. При повторе Job используется исходная пара
+из сертификата. Init-контейнер переносит статический
 исполняемый файл Iori в том в памяти. Тот же том хранит материалы подписи,
 краткоживущие registry credentials, рабочие файлы и результаты Cosign.
 Чарт даёт Job право читать и запечатывать один ConfigMap. Удостоверение
@@ -42,7 +45,6 @@ Job независимо сверяет исходный и опубликова
 `publisher-public.pem`, `publisher-key.sha256` и `signature-bundle.json`.
 При повторе Job подтверждает уже запечатанную публикацию и сохранённую подпись.
 
-Этот релиз удостоверяет платформенный carrier. Сборки приложений подписывает
-уполномоченный издатель приложений. Политика приёма workload должна доверять
-публичным ключам для используемых образов. При политике с одним публичным
-ключом она примет только образы, подписанные соответствующим ключом.
+Этот релиз удостоверяет только платформенный carrier. Для образов приложений
+нужен [отдельный издатель](../application-publisher/README.md). Политика
+приёма workload проверяет подпись каждого вида образов своим публичным ключом.

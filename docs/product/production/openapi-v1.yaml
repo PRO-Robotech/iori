@@ -204,6 +204,16 @@ paths:
       x-acceptance-case: V05
       parameters:
       - $ref: '#/components/parameters/application_id'
+      - name: workloadEnrollmentOperationId
+        in: query
+        required: false
+        description: >-
+          Квитанция текущего EnrollWorkloadIdentity. Дополнительно требуется
+          исходный пользователь и клиент, ACR не ниже 2, admin в Project,
+          confirmApplicationRegistration и действующая регистрация Kaname.
+          При отсутствии параметра привязка не включается в ответ.
+        schema:
+          $ref: '#/components/schemas/OperationId'
       responses:
         '200':
           description: Прочитать приложение по точному адресу
@@ -2316,6 +2326,34 @@ components:
           type: string
           format: date-time
           pattern: ^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[.]\d{1,3})?Z$
+        workloadEnrollment:
+          $ref: '#/components/schemas/WorkloadEnrollment'
+    WorkloadEnrollment:
+      type: object
+      additionalProperties: false
+      description: Действующая привязка конкретной регистрации. Содержит только метаданные.
+      required: [clusterId, serviceAccountId, clientId, kanameOperationId, expiresAt, audience, operationId]
+      properties:
+        clusterId:
+          $ref: '#/components/schemas/KanameId'
+        serviceAccountId:
+          type: string
+          pattern: ^sva[0-9a-hjkmnp-tv-z]{17}$
+        clientId:
+          type: string
+          pattern: ^soc[0-9a-hjkmnp-tv-z]{17}$
+        kanameOperationId:
+          type: string
+          pattern: ^iop[0-9a-hjkmnp-tv-z]{17}$
+        expiresAt:
+          type: string
+          format: date-time
+        audience:
+          type: string
+          minLength: 1
+          maxLength: 512
+        operationId:
+          $ref: '#/components/schemas/OperationId'
     Environment:
       type: object
       additionalProperties: false

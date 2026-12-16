@@ -630,10 +630,11 @@ func (x *ListApplicationsRequest) GetPageToken() string {
 }
 
 type GetApplicationRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	ApplicationId string                 `protobuf:"bytes,1,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state                         protoimpl.MessageState `protogen:"open.v1"`
+	ApplicationId                 string                 `protobuf:"bytes,1,opt,name=application_id,json=applicationId,proto3" json:"application_id,omitempty"`
+	WorkloadEnrollmentOperationId string                 `protobuf:"bytes,2,opt,name=workload_enrollment_operation_id,json=workloadEnrollmentOperationId,proto3" json:"workload_enrollment_operation_id,omitempty"`
+	unknownFields                 protoimpl.UnknownFields
+	sizeCache                     protoimpl.SizeCache
 }
 
 func (x *GetApplicationRequest) Reset() {
@@ -669,6 +670,13 @@ func (*GetApplicationRequest) Descriptor() ([]byte, []int) {
 func (x *GetApplicationRequest) GetApplicationId() string {
 	if x != nil {
 		return x.ApplicationId
+	}
+	return ""
+}
+
+func (x *GetApplicationRequest) GetWorkloadEnrollmentOperationId() string {
+	if x != nil {
+		return x.WorkloadEnrollmentOperationId
 	}
 	return ""
 }
@@ -1682,9 +1690,10 @@ const file_kacho_cloud_iori_v1_iori_service_proto_rawDesc = "" +
 	"\a_filterB\f\n" +
 	"\n" +
 	"_page_sizeB\r\n" +
-	"\v_page_token\">\n" +
+	"\v_page_token\"\x87\x01\n" +
 	"\x15GetApplicationRequest\x12%\n" +
-	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\"\x93\x01\n" +
+	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\x12G\n" +
+	" workload_enrollment_operation_id\x18\x02 \x01(\tR\x1dworkloadEnrollmentOperationId\"\x93\x01\n" +
 	"%ConfirmApplicationRegistrationRequest\x12%\n" +
 	"\x0eapplication_id\x18\x01 \x01(\tR\rapplicationId\x12C\n" +
 	"\x05input\x18\x02 \x01(\v2-.kacho.cloud.iori.v1.ConfirmRegistrationInputR\x05input\"\x8e\x01\n" +

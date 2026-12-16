@@ -51,7 +51,7 @@ V52_HELM_ADDITIONS = (
     "deploy/iori/templates/_kind-application.tpl",
     "deploy/iori/templates/kind-application.yaml",
     *(f"deploy/iori/files/kind/{name}" for name in (
-        "api.yaml", "assignment-bootstrap.yaml", "assignment-controller.yaml",
+        "api.yaml", "assignment-controller.yaml",
         "controller-profiles.yaml", "helm-values.yaml", "kaname-registration.pb",
         "vault-projection-catalog.yaml", "vault-projection-proof.yaml", "vault-projection-reconcile.yaml",
         "vault-route.yaml", "workload-delivery.yaml", "workload-guard.yaml", "workload-observation.yaml",

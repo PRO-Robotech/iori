@@ -101,7 +101,14 @@ func (a *Applications) Get(ctx context.Context, request *ioriv1.GetApplicationRe
 			return nil, err
 		}
 	}
-	return applicationMessage(current), nil
+	result := applicationMessage(current)
+	if operationID := request.GetWorkloadEnrollmentOperationId(); operationID != "" {
+		result.WorkloadEnrollment, err = s.ownedWorkloadEnrollment(ctx, caller, current, operationID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
 }
 
 func (s *Service) admitApplicationRead(ctx context.Context, caller attempt, app store.Application) error {

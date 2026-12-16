@@ -56,6 +56,7 @@ REGISTRATION = {
     ("POST", "/iam/v1/childRegistrations:register"),
     ("POST", "/iam/v1/serviceAccounts"),
     ("GET", SERVICE_ACCOUNT_PATH),
+    ("GET", SERVICE_ACCOUNT_KEY_PATH),
     ("POST", SERVICE_ACCOUNT_KEY_PATH),
 }
 MEMBERSHIP = {("POST", "/iam/v1/memberships"), ("GET", "/iam/v1/me/memberships"),
@@ -558,9 +559,11 @@ class AuthenticationEdgeRender(unittest.TestCase):
         service_account = f"{collection}/sva0123456789abcdefg"
         key = service_account + "/keys"
         operation = "/operations/iop0123456789abcdefg"
-        for method, path in (("POST", collection), ("GET", service_account), ("POST", key), ("GET", operation)):
+        for method, path in (("POST", collection), ("GET", service_account), ("POST", key),
+                             ("GET", key), ("GET", operation)):
             self.assertTrue(allows(method, path), (method, path))
-        for method, path in (("GET", collection), ("GET", key), ("PATCH", service_account),
+        for method, path in (("GET", collection), ("GET", key + "/"), ("PATCH", service_account),
+                             ("GET", collection + "/sva-invalid/keys"), ("GET", key + "/soc00000000000000001"),
                              ("DELETE", key + "/soc00000000000000001"), ("POST", operation),
                              ("POST", service_account), ("POST", key + "/"), ("GET", operation + ":cancel")):
             self.assertFalse(allows(method, path), (method, path))

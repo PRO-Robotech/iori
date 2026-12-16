@@ -36,6 +36,19 @@ message Application {
   // pending, confirmed.
   string registration = 5;
   google.protobuf.Timestamp created_at = 6;
+  // Только для точечного Get по текущей квитанции EnrollWorkloadIdentity.
+  WorkloadEnrollment workload_enrollment = 7;
+}
+
+// Публичные идентификаторы привязки. Удостоверения и ключи не возвращаются.
+message WorkloadEnrollment {
+  string cluster_id = 1;
+  string service_account_id = 2;
+  string client_id = 3;
+  string kaname_operation_id = 4;
+  google.protobuf.Timestamp expires_at = 5;
+  string audience = 6;
+  string operation_id = 7;
 }
 
 // Постоянный ID окружения имеет префикс ien- и 17 строчных символов Crockford.

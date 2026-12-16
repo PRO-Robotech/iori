@@ -1,6 +1,6 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 9.
+[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 10.
 Он объявляет каталог действий и системные роли Iori. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
@@ -109,6 +109,7 @@ Environment. При потере ответа повторите ту же ко�
 | `iori.operator` | `role02c272c55c094e54` | Пользователь. `iori.application:APP_ID` и `iori.environment:ENV_ID`. |
 | `iori.image_user` | `rol125f4a663a1b4206d` | Пользователь или CI. `iori.application:APP_ID`. |
 | `iori.image_publisher` | `role154357b4cfd85be9` | Пользователь. `iori.application:APP_ID`. |
+| `iori.workload_use` | `rol194df6dc521732ed8` | Федеративный ServiceAccount приложения. Конкретный `iori.secret:SECRET_ID` или `iori.config:CONFIG_ID`. |
 | `iori.controller` | `rol862867c9af78ae1ff` | Сервисный аккаунт контроллера. `iori.environment:ENV_ID`. |
 
 Указывайте тип и ID отдельными полями каждого элемента цели. Обе команды
@@ -130,6 +131,31 @@ Application. Одна выдача действует во всех его ок�
 резервирования на этот Application. Перед каждой публикацией внешняя служба
 проверяет `v_publishimagerepository` на `iori_application:APP_ID` для
 проверенного `user:USER_ID` через `Check` с `HIGHER_CONSISTENCY`.
+
+Для инжектора выдайте `iori.workload_use` федеративному ServiceAccount
+приложения. Укажите ID его записи Kaname в `subjects[]` с типом
+`SUBJECT_TYPE_SERVICE_ACCOUNT`. В `target.resources.resources` перечислите
+только зарегистрированные Secret и Config, которые инжектору разрешено
+подключать. Для одного Secret отправьте такую выдачу.
+
+```json
+{
+  "roleId": "rol194df6dc521732ed8",
+  "subjects": [{"type": "SUBJECT_TYPE_SERVICE_ACCOUNT", "id": "SERVICE_ACCOUNT_ID"}],
+  "scopeType": "iam.project",
+  "scopeId": "PROJECT_ID",
+  "target": {"resources": {"resources": [{"type": "iori.secret", "id": "SECRET_ID"}]}}
+}
+```
+
+Для Config укажите `iori.config` и ID Config. Используйте пообъектную цель
+для каждой привязки. `allInScope` распространяет выдачу на все текущие и будущие
+Secret и Config Project. Инжектор проверяет у ServiceAccount `v_usesecret` или
+`v_useconfig` для каждого объекта. Эти действия разрешают подключение данных
+к workload. Текущая модель Kaname также выводит отношения `editor` и `viewer`
+на каждой указанной цели. Методы Iori проверяют отдельные действия `v_*` для
+чтения значений, изменения ресурса и записи декларации. Право выдавать доступ
+проверяется Kaname в области Project или Account.
 
 Перечисляйте точные строчные токены действий в `Role.rules` и регистрируйте
 объект под его исходным Project. Например, право CI на запись декларации и

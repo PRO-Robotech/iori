@@ -3,7 +3,6 @@
 
 import os
 from pathlib import Path
-import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -33,11 +32,9 @@ class RegistrationWriterConfigTest(unittest.TestCase):
         )["kaname"]["authn"]
         documented_forwarders = auth_edge_profile.pop("trustedForwarderSANs")
         profile["authn"].update(auth_edge_profile)
-        forwarder_line, = (line for line in (SOURCE.parent / "README.md").read_text().splitlines()
-                           if line.lstrip().startswith("--set-json 'kaname.authn.trustedForwarderSANs="))
-        flag, value = shlex.split(forwarder_line.strip().removesuffix(" \\"))
-        self.assertEqual(flag, "--set-json")
-        subchart_value = value.removeprefix("kaname.")
+        installed = yaml.safe_load((SOURCE.parent / "kind-kaname.yaml").read_text())["kaname"]
+        self.assertCountEqual(installed["authn"]["trustedForwarderSANs"], documented_forwarders)
+        profile["authn"]["trustedForwarderSANs"] = installed["authn"]["trustedForwarderSANs"]
         with tempfile.TemporaryDirectory() as directory:
             scratch = Path(directory)
             with tarfile.open(package) as archive:
@@ -49,7 +46,6 @@ class RegistrationWriterConfigTest(unittest.TestCase):
                 "helm", "template", "kaname", str(scratch / dependency),
                 "--namespace", "prt-kaname", "--kube-version", "1.35.0",
                 "--show-only", "templates/configmap.yaml", "--values", str(values),
-                flag, subchart_value,
             ], text=True)
         config, = (doc for doc in yaml.safe_load_all(rendered)
                    if doc and doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "kaname-config")

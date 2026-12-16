@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 9
+revision: 10
 resources:
   - name: application
     objectType: iori_application
@@ -121,6 +121,16 @@ roles:
       - module: iori
         resources: [application]
         classes: [publishimagerepository]
+  - id: iori.workload_use
+    description: Use selected Secret and Config resources from a workload
+    tier: {tierType: iam.cluster, tierId: cluster_root}
+    rules:
+      - module: iori
+        resources: [secret]
+        classes: [usesecret]
+      - module: iori
+        resources: [config]
+        classes: [useconfig]
   - id: iori.controller
     description: Read an assigned environment target and report reconciliation
     tier: {tierType: iam.cluster, tierId: cluster_root}

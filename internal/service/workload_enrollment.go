@@ -7,11 +7,13 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/corelib/acrlevel"
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
@@ -33,6 +35,7 @@ type workloadEnrollmentRepository interface {
 	FindWorkloadEnrollmentReceipt(context.Context, store.WorkloadEnrollmentRequest) (*store.Receipt, error)
 	EnrollWorkloadIdentity(context.Context, store.WorkloadEnrollmentRequest) (*store.Receipt, error)
 	ReadWorkloadEnrollment(context.Context, store.Address, string) (*store.WorkloadEnrollment, error)
+	ReadOwnedWorkloadEnrollment(context.Context, store.Address, string, string, store.Creator) (*store.WorkloadEnrollment, error)
 }
 
 type workloadEnrollmentService struct {
@@ -54,6 +57,49 @@ func (s *Service) WithWorkloadEnrollment(config WorkloadEnrollmentConfig) (*Serv
 }
 
 func (s *Service) WorkloadEnrollmentEnabled() bool { return s.workloadEnrollment != nil }
+
+// A receipt identifies a particular generation. An old receipt must never
+// resolve to the replacement workload identity, even for the same creator.
+func (s *Service) ownedWorkloadEnrollment(ctx context.Context, caller attempt, app store.Application, operationID string) (*ioriv1.WorkloadEnrollment, error) {
+	if !ids.IsValid(operationID, "ior") {
+		return nil, apierror.Detail(codes.InvalidArgument, "BAD_REQUEST", "invalid workload enrollment operation", "fix_input", false)
+	}
+	if !s.WorkloadEnrollmentEnabled() || !app.Confirmed || !strings.HasPrefix(caller.actor.SubjectID, "user:") ||
+		caller.ownerAccount(app.Address.AccountID) != app.Address.AccountID {
+		return nil, apierror.NotFound()
+	}
+	if caller.actor.Level < acrlevel.Rank("2") {
+		return nil, apierror.InsufficientAuthentication()
+	}
+	row, err := s.authorizeWorkloadEnrollment(ctx, caller, app.Address.ApplicationID)
+	if err != nil {
+		return nil, err
+	}
+	if row.Address != app.Address || row.Creator == nil {
+		return nil, apierror.NotFound()
+	}
+	e := s.workloadEnrollment
+	selected, err := e.repo.ReadOwnedWorkloadEnrollment(ctx, app.Address, e.config.ClusterID, operationID, *row.Creator)
+	if err != nil {
+		return nil, storageError(err)
+	}
+	if ctx.Err() != nil {
+		return nil, apierror.Dependency()
+	}
+	if selected == nil || !selected.NativeSourceVersion.Equal(row.NativeSourceVersion) || !time.Now().Before(selected.ExpiresAt) {
+		return nil, apierror.NotFound()
+	}
+	if selected.Address != app.Address || selected.ClusterID != e.config.ClusterID || selected.Audience != e.config.Audience ||
+		!ids.IsValid(selected.ServiceAccountID, "sva") || !ids.IsValid(selected.ClientID, "soc") ||
+		!ids.IsValid(selected.KanameOperationID, "iop") || !registrationversion.Valid(selected.ExpiresAt) {
+		return nil, apierror.Dependency()
+	}
+	return &ioriv1.WorkloadEnrollment{
+		ClusterId: selected.ClusterID, ServiceAccountId: selected.ServiceAccountID,
+		ClientId: selected.ClientID, KanameOperationId: selected.KanameOperationID,
+		ExpiresAt: timestamppb.New(selected.ExpiresAt), Audience: selected.Audience, OperationId: operationID,
+	}, nil
+}
 
 type workloadEnrollmentCredentialKey struct{}
 

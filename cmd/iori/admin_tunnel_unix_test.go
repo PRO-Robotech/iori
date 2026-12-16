@@ -33,7 +33,7 @@ func TestAdminTunnelWorkerSubprocess(t *testing.T) {
 	if !ok {
 		os.Exit(2)
 	}
-	if command.email != "" {
+	if command.email != "" || command.testMailbox {
 		os.Exit(runAdminTunnelWorker(context.Background(), io.MultiReader(bytes.NewReader(header), input), os.Stdout, os.Stderr))
 	}
 	workspace, err := os.Getwd()
@@ -75,6 +75,8 @@ func TestAdminTunnelRegistersOverAPipeThenStartsCleanConsole(t *testing.T) {
 		}
 	})
 	setAdminRegistrationTestConfig(t, server.URL, server.Certificate().Raw)
+	t.Setenv("IORI_ADMIN_MAILBOX_ORIGIN", adminTestMailboxOrigin)
+	t.Setenv("IORI_ADMIN_MAILBOX_CA_FILE", adminTestMailboxCAFile)
 	t.Setenv("IORI_TOKEN_FILE", "inherited-token-file")
 	t.Setenv(vaultTokenFileEnv, "inherited-vault-file")
 	t.Setenv("IORI_PROFILE", "inherited-profile")
@@ -100,6 +102,72 @@ func TestAdminTunnelRegistersOverAPipeThenStartsCleanConsole(t *testing.T) {
 		strings.Contains(output.String(), privateFile) || diagnostics.Len() != 0 {
 		t.Fatalf("console did not accept prepared input in the attached stream, exit %d", exit)
 	}
+	waitAdminTunnelWorkspaceClean(t, root)
+}
+
+func TestAdminTunnelTestMailboxCommandHasNoRecipient(t *testing.T) {
+	const header = "register --test-mailbox\n"
+	input := bufio.NewReader(strings.NewReader(header + registerTestPassword + "\n"))
+	command, raw, ok := readAdminTunnelCommand(input)
+	if !ok || !command.testMailbox || command.email != "" || string(raw) != header || command.line() != header {
+		t.Fatal("test mailbox did not have its own tunnel command")
+	}
+	if password, err := input.ReadString('\n'); err != nil || password != registerTestPassword+"\n" {
+		t.Fatal("the protected input was not separate from the tunnel command")
+	}
+	for _, line := range []string{
+		"register  --test-mailbox\n",
+		"register --test-mailbox\r\n",
+		"register --test-mailbox \n",
+		"register --test-mailbox=" + registerTestEmail + "\n",
+		"register --test-mailbox --email " + registerTestEmail + "\n",
+		"register --email " + registerTestEmail + " --test-mailbox\n",
+	} {
+		if _, _, ok := readAdminTunnelCommand(bufio.NewReader(strings.NewReader(line))); ok {
+			t.Fatal("the tunnel accepted an alternate test mailbox command or a caller-selected recipient")
+		}
+	}
+	if exit := runAdminRegister(t.Context(), []string{"--test-mailbox"}, nil, io.Discard, io.Discard); exit != 2 {
+		t.Fatal("test mailbox registration was exposed outside the attached tunnel")
+	}
+}
+
+func TestAdminTunnelTestMailboxRequiresExactKindProfile(t *testing.T) {
+	profile := map[string]string{
+		"IORI_ADMIN_MAILBOX_ORIGIN":  adminTestMailboxOrigin,
+		"IORI_ADMIN_MAILBOX_CA_FILE": adminTestMailboxCAFile,
+		"IORI_ADMIN_KANAME_ORIGIN":   adminTestMailboxKanameOrigin,
+	}
+	for name, value := range profile {
+		t.Setenv(name, value)
+	}
+	for name, value := range profile {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, value+"/")
+			var stdout, stderr bytes.Buffer
+			input := io.MultiReader(strings.NewReader("register --test-mailbox\n"), checkingAdminRegistrationInput{
+				reader: strings.NewReader(registerTestPassword + "\n"),
+				check:  func() { t.Error("worker read a password with a different profile") },
+			})
+			if exit := runAdminTunnelWorker(t.Context(), input, &stdout, &stderr); exit != 2 || stdout.Len() != 0 ||
+				!strings.Contains(stderr.String(), "available only on the configured Kind stand") {
+				t.Fatal("worker accepted a different Kind profile")
+			}
+			assertAdminRegistrationSecretsRedacted(t, &stdout, &stderr)
+		})
+	}
+	t.Setenv("IORI_ADMIN_MAILBOX_CA_FILE", "")
+	root, port := startAdminTunnelFixture(t, 10*time.Second)
+	var stdout, stderr bytes.Buffer
+	input, closeInput := io.Pipe()
+	defer input.Close()
+	defer closeInput.Close()
+	args := []string{"--port", port, "register", "--test-mailbox"}
+	if exit := runAdminAttach(t.Context(), args, input, &stdout, &stderr); exit != 2 ||
+		!strings.Contains(stdout.String(), "available only on the configured Kind stand") {
+		t.Fatalf("attached worker did not reject missing Kind configuration, exit %d", exit)
+	}
+	assertAdminRegistrationSecretsRedacted(t, &stdout, &stderr)
 	waitAdminTunnelWorkspaceClean(t, root)
 }
 

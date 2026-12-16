@@ -20,9 +20,11 @@ import (
 
 const adminAttachUsage = `Usage:
   iori admin attach --port PORT register --email EMAIL
+  iori admin attach --port PORT register --test-mailbox
   iori admin attach --port PORT console
 
-Connects to a local Kubernetes port-forward. Terminal input is hidden.`
+Connects to a local Kubernetes port-forward. Terminal input is hidden.
+The Kind test mailbox assigns and verifies a synthetic email. Enter only the password.`
 
 var errAdminTunnelInput = errors.New("could not send protected input to the Iori admin tunnel")
 

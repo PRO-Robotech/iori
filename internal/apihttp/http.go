@@ -17,6 +17,7 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/google/uuid"
 	"github.com/grpc-ecosystem/grpc-gateway/v2/runtime"
 	"google.golang.org/grpc/codes"
@@ -402,6 +403,13 @@ func (e *edge) validateQuery(r *http.Request) error {
 		}
 	}
 	if e.catalogEnabled && r.Method == http.MethodGet {
+		if match := appPath.FindStringSubmatch(r.URL.Path); match != nil && match[1] == "" {
+			id, ok := strings.CutPrefix(r.URL.RawQuery, "workloadEnrollmentOperationId=")
+			if !e.workloadEnrollmentEnabled || !ok || !ids.IsValid(id, "ior") {
+				return invalid()
+			}
+			return nil
+		}
 		switch r.URL.Path {
 		case "/iori/v1/applications":
 			parent = "projectId"

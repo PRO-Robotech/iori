@@ -9,13 +9,17 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	"github.com/PRO-Robotech/corelib/ids"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	"github.com/PRO-Robotech/iori/internal/wirejson"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -126,6 +130,51 @@ func (input WorkloadEnrollmentInput) valid() bool {
 		ids.IsValid(input.ServiceAccountID, "sva") && ids.IsValid(input.ClientID, "soc") &&
 		ids.IsValid(input.KanameOperationID, "iop") && registrationversion.Valid(input.ExpiresAt) &&
 		(input.ExpectedClientID == "" || (ids.IsValid(input.ExpectedClientID, "soc") && input.ExpectedClientID != input.ClientID))
+}
+
+// ReadWorkloadEnrollment binds the requested receipt to the live enrollment
+// selected by Iori, under the same verified human credential.
+func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1.ApplicationAddress,
+	operationID, subject string,
+) (*ioriv1.WorkloadEnrollment, error) {
+	user, human := strings.CutPrefix(subject, "user:")
+	if !human || !ids.IsValid(user, "usr") || !ids.IsValid(operationID, "ior") ||
+		!ids.IsValid(application.GetAccountId(), "acc") || !ids.IsValid(application.GetProjectId(), "prj") ||
+		!applicationID.MatchString(application.GetApplicationId()) {
+		return nil, inputError("invalid Iori workload enrollment coordinates")
+	}
+	op, _, err := c.GetOperation(ctx, operationID)
+	if err != nil {
+		return nil, err
+	}
+	receipt, err := parseWorkloadEnrollmentReceipt(op)
+	if err != nil || op.GetPrincipalId() != user || !proto.Equal(receipt.GetApplication(), application) {
+		return nil, protocolError("Iori workload enrollment receipt does not match this Application and user")
+	}
+
+	query := url.Values{"workloadEnrollmentOperationId": {operationID}}
+	raw, _, err := c.doRequest(ctx, http.MethodGet, applicationListPath+"/"+application.GetApplicationId(), query, nil, "", nil, subject)
+	if err != nil {
+		return nil, err
+	}
+	var app ioriv1.Application
+	invalid := protocolError("invalid current Iori workload enrollment response")
+	if wireJSON.Unmarshal(raw, &app) != nil || app.GetId() != application.GetApplicationId() ||
+		app.GetAccountId() != application.GetAccountId() || app.GetProjectId() != application.GetProjectId() ||
+		app.GetRegistration() != "confirmed" || !validCatalogResource(app.GetName(), app.GetRegistration()) ||
+		app.GetCreatedAt().CheckValid() != nil {
+		return nil, invalid
+	}
+	enrollment := app.GetWorkloadEnrollment()
+	expires := enrollment.GetExpiresAt()
+	if enrollment.GetOperationId() != operationID || !jwsv1.ValidID(enrollment.GetClusterId()) ||
+		!ids.IsValid(enrollment.GetServiceAccountId(), "sva") || !ids.IsValid(enrollment.GetClientId(), "soc") ||
+		!ids.IsValid(enrollment.GetKanameOperationId(), "iop") || !validWorkloadFederationAudience(enrollment.GetAudience()) ||
+		expires.CheckValid() != nil || !registrationversion.Valid(expires.AsTime()) ||
+		!expires.AsTime().After(time.Now()) || !expires.AsTime().After(receipt.GetCommittedAt().AsTime()) {
+		return nil, invalid
+	}
+	return enrollment, nil
 }
 
 func parseWorkloadEnrollmentReceipt(op *operation.Operation) (*ioriv1.WorkloadEnrollmentReceipt, error) {

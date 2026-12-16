@@ -460,6 +460,9 @@ message ListApplicationsRequest {
 
 message GetApplicationRequest {
   string application_id = 1;
+  // Требует исходного пользователя и клиента, ACR 2 и права подтвердить регистрацию.
+  // Возвращает только привязку, которая всё ещё действует для этого приложения.
+  string workload_enrollment_operation_id = 2;
 }
 
 message ConfirmApplicationRegistrationRequest {

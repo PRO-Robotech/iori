@@ -61,6 +61,14 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	cursors, err := service.NewCursorKeys("enroll", map[string][]byte{"enroll": bytes.Repeat([]byte{2}, 32)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err = svc.WithCatalog(repo, cursors)
+	if err != nil {
+		t.Fatal(err)
+	}
 	verifier, err := regproof.NewVerifier("test-audience", []regproof.TrustedKey{{Issuer: "approver", KeyID: "test-key",
 		PublicKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)).Public().(ed25519.PublicKey),
 		Scopes:    []regproof.Scope{{Kind: regproof.Application, AccountID: actor.AccountID, ProjectID: auth.project, ProvisionerProfile: "test-profile"}},
@@ -149,7 +157,35 @@ func TestWorkloadEnrollmentUsesTheProtectedApplicationOperation(t *testing.T) {
 	if saved, err := repo.ReadWorkloadEnrollment(t.Context(), workload.Address, cluster); err != nil || saved == nil || *saved != workload {
 		t.Fatalf("committed enrollment scope differs: %+v, %v", saved, err)
 	}
+	plain := "/iori/v1/applications/" + auth.application
+	current := plain + "?workloadEnrollmentOperationId=" + first.GetId()
+	get := func(uri string) httpResult { return call(http.MethodGet, uri, "", "", "") }
+	var application ioriv1.Application
+	get(plain).decode(t, &application)
+	if application.GetWorkloadEnrollment() != nil {
+		t.Fatal("a regular Application read disclosed the binding")
+	}
+	if response := get(current); response.status != http.StatusUnauthorized {
+		t.Fatalf("low assurance caller got HTTP %d", response.status)
+	}
+	auth.actor.Level = 2
+	get(current).decode(t, &application)
+	link := application.GetWorkloadEnrollment()
+	if link.GetClusterId() != cluster || link.GetServiceAccountId() != workload.ServiceAccountID ||
+		link.GetClientId() != workload.ClientID || link.GetAudience() != workload.Audience ||
+		link.GetOperationId() != first.GetId() || link.GetKanameOperationId() != workload.KanameOperationID ||
+		!link.GetExpiresAt().AsTime().Equal(workload.ExpiresAt) {
+		t.Fatal("the returned binding does not match its current enrollment")
+	}
+	get(plain+"?workloadEnrollmentOperationId="+ids.NewID("ior")).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	for _, query := range []string{"", ids.NewID("iop"), first.GetId() + "&workloadEnrollmentOperationId=" + first.GetId(), first.GetId() + "&extra=1"} {
+		get(plain+"?workloadEnrollmentOperationId="+query).fail(t, 400, codes.InvalidArgument, "BAD_REQUEST")
+	}
+	auth.actor.ClientID = "another"
+	get(current).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
+	auth.actor.ClientID = actor.ClientID
 	auth.denied = true
+	get(current).fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 	call(http.MethodGet, "/operations/"+first.GetId(), "", "", "").fail(t, 404, codes.NotFound, "TARGET_NOT_FOUND")
 }
 
@@ -173,9 +209,13 @@ func (a *workloadEnrollmentAuthority) ResolveProject(_ context.Context, id strin
 	return service.ProjectReference{AccountID: a.actor.AccountID, ProjectID: a.project}, id == a.project, nil
 }
 
+func (a *workloadEnrollmentAuthority) ApplicationConfirmed(_ context.Context, address store.Address) (bool, error) {
+	return address == (store.Address{AccountID: a.actor.AccountID, ProjectID: a.project, ApplicationID: a.application}), nil
+}
+
 func (a *workloadEnrollmentAuthority) Check(_ context.Context, actor access.Actor, object, relation string) (bool, error) {
 	allowed := object == "project:"+a.project && (relation == "viewer" || relation == "editor" || relation == "admin") ||
-		object == "iori_application:"+a.application && relation == "v_confirmapplicationregistration"
+		object == "iori_application:"+a.application && (relation == "v_confirmapplicationregistration" || relation == "v_readapplication")
 	return !a.denied && actor.SubjectID == a.actor.SubjectID && allowed, nil
 }
 

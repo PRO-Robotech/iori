@@ -43,6 +43,8 @@
     {"context": "application_build_logs", "target": "iori_environment", "action": "readBuildLogs"},
     {"context": "application_runtime_logs", "target": "iori_environment", "action": "readApplicationLogs"},
     {"context": "database_runtime_logs", "target": "iori_environment", "action": "readDatabaseLogs"},
-    {"context": "image_repository_publication", "target": "iori_application", "action": "publishImageRepository"}
+    {"context": "image_repository_publication", "target": "iori_application", "action": "publishImageRepository"},
+    {"context": "workload_secret_binding", "target": "iori_secret", "action": "useSecret"},
+    {"context": "workload_config_binding", "target": "iori_config", "action": "useConfig"}
   ]
 }

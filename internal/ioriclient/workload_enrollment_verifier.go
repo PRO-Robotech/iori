@@ -9,9 +9,11 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
+	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 )
 
 // ErrNativeWorkloadEnrollmentRejected means the expected completed FEDERATED
@@ -40,6 +42,13 @@ type WorkloadEnrollmentVerifier struct {
 	timeout   time.Duration
 }
 
+func (expected NativeWorkloadEnrollment) valid() bool {
+	return ids.IsValid(expected.AccountID, "acc") && applicationID.MatchString(expected.ApplicationID) &&
+		ids.IsValid(expected.ServiceAccountID, "sva") && ids.IsValid(expected.ClientID, "soc") &&
+		ids.IsValid(expected.OperationID, "iop") && registrationUser(expected.SubjectID) &&
+		validWorkloadFederationAudience(expected.Audience) && expected.ExpiresAt.After(time.Now())
+}
+
 func NewWorkloadEnrollmentVerifier(origin string, roots *x509.CertPool, timeout time.Duration) (*WorkloadEnrollmentVerifier, error) {
 	pinnedOrigin, err := parseOrigin(origin)
 	if err != nil || pinnedOrigin.String() != origin || roots == nil || roots.Equal(x509.NewCertPool()) || timeout <= 0 {
@@ -60,11 +69,7 @@ func (c *WorkloadEnrollmentVerifier) VerifyWorkloadEnrollment(ctx context.Contex
 	if c == nil || c.transport == nil {
 		return protocolError("Kaname workload enrollment verifier is unavailable")
 	}
-	if !ids.IsValid(expected.AccountID, "acc") || !applicationID.MatchString(expected.ApplicationID) ||
-		!ids.IsValid(expected.ServiceAccountID, "sva") || !ids.IsValid(expected.ClientID, "soc") ||
-		!ids.IsValid(expected.OperationID, "iop") || !registrationUser(expected.SubjectID) ||
-		!validWorkloadFederationAudience(expected.Audience) || !expected.ExpiresAt.After(time.Now()) ||
-		len(bearer) > 16<<10 || !compactJWT.MatchString(bearer) {
+	if !expected.valid() || len(bearer) > 16<<10 || !compactJWT.MatchString(bearer) {
 		return ErrNativeWorkloadEnrollmentRejected
 	}
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
@@ -77,20 +82,13 @@ func (c *WorkloadEnrollmentVerifier) VerifyWorkloadEnrollment(ctx context.Contex
 		AccountID: expected.AccountID, ApplicationID: expected.ApplicationID,
 		ServiceAccountID: expected.ServiceAccountID, VaultAudience: expected.Audience,
 	}
-	ticket := WorkloadFederationTicket{
-		OperationID: expected.OperationID, ClientID: expected.ClientID, SubjectID: expected.SubjectID,
-	}
 	raw, err := c.read(ctx, nativeKanameOperationsPath+expected.OperationID, bearer)
 	if err != nil {
 		return err
 	}
-	op, _, err := decodeWorkloadFederationOperation(raw, input, ticket)
+	match := matchingWorkloadFederationIssuance(raw, input, expected)
 	clear(raw)
-	if err != nil || !op.GetDone() || op.GetError() != nil {
-		return ErrNativeWorkloadEnrollmentRejected
-	}
-	_, expires, err := verifyWorkloadFederationResult(op, input, ticket)
-	if err != nil || !expires.Equal(expected.ExpiresAt) {
+	if !match {
 		return ErrNativeWorkloadEnrollmentRejected
 	}
 
@@ -100,10 +98,114 @@ func (c *WorkloadEnrollmentVerifier) VerifyWorkloadEnrollment(ctx context.Contex
 	}
 	matches := matchesWorkloadServiceAccount(raw, input)
 	clear(raw)
-	if !matches || !expires.After(time.Now()) {
+	if !matches || !expected.ExpiresAt.After(time.Now()) {
 		return ErrNativeWorkloadEnrollmentRejected
 	}
 	return ctx.Err()
+}
+
+func matchingWorkloadFederationIssuance(raw []byte, input WorkloadFederationInput, expected NativeWorkloadEnrollment) bool {
+	ticket := WorkloadFederationTicket{
+		OperationID: expected.OperationID, ClientID: expected.ClientID, SubjectID: expected.SubjectID,
+	}
+	op, _, err := decodeWorkloadFederationOperation(raw, input, ticket)
+	if err != nil || !op.GetDone() || op.GetError() != nil {
+		return false
+	}
+	_, expires, err := verifyWorkloadFederationResult(op, input, ticket)
+	return err == nil && expires.Equal(expected.ExpiresAt)
+}
+
+// VerifyActiveWorkloadIdentity corroborates the original issuance and the live
+// account and key metadata using the human Kaname registration credential.
+func (c *ChildRegistrationClient) VerifyActiveWorkloadIdentity(ctx context.Context, expected NativeWorkloadEnrollment, accountOperationID string) error {
+	user, human := strings.CutPrefix(expected.SubjectID, "user:")
+	if !expected.valid() || !human || !ids.IsValid(user, "usr") || accountOperationID == expected.OperationID {
+		return ErrNativeWorkloadEnrollmentRejected
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*defaultRequestTimeout)
+	defer cancel()
+
+	ticket := WorkloadServiceAccountTicket{OperationID: accountOperationID, ServiceAccountID: expected.ServiceAccountID}
+	done, _, err := c.PollWorkloadServiceAccount(ctx, expected.AccountID, expected.ApplicationID, expected.SubjectID, ticket)
+	if err != nil {
+		return err
+	}
+	if !done {
+		return ErrNativeWorkloadEnrollmentRejected
+	}
+	credential, err := c.nativeKanameCredential(ctx, expected.SubjectID)
+	if err != nil {
+		return err
+	}
+	input := WorkloadFederationInput{AccountID: expected.AccountID, ApplicationID: expected.ApplicationID,
+		ServiceAccountID: expected.ServiceAccountID, VaultAudience: expected.Audience}
+	raw, _, err := c.nativeKanameJSON(ctx, http.MethodGet, nativeKanameOperationsPath+expected.OperationID, nil,
+		credential, maxWorkloadFederationReply)
+	if err != nil {
+		return err
+	}
+	match := matchingWorkloadFederationIssuance(raw, input, expected)
+	clear(raw)
+	if !match {
+		return ErrNativeWorkloadEnrollmentRejected
+	}
+	accountPath := nativeKanameServiceAccountsPath + expected.ServiceAccountID
+	raw, _, err = c.nativeKanameJSON(ctx, http.MethodGet, accountPath, nil, credential, maxWorkloadFederationReply)
+	if err != nil {
+		return err
+	}
+	match = matchesWorkloadServiceAccount(raw, input)
+	clear(raw)
+	if !match {
+		return ErrNativeWorkloadEnrollmentRejected
+	}
+	return c.verifyLiveWorkloadKey(ctx, accountPath+"/keys", user, expected)
+}
+
+func (c *ChildRegistrationClient) verifyLiveWorkloadKey(ctx context.Context, path, user string, expected NativeWorkloadEnrollment) error {
+	query := url.Values{"pageSize": {"20"}}
+	seenTokens := make(map[string]bool)
+	for {
+		var page iamv1.ListSAKeysResponse
+		if err := c.projectRequest(ctx, http.MethodGet, path, query, nil, expected.SubjectID, projectReadLimit, &page); err != nil {
+			return err
+		}
+		if len(page.GetKeys()) > 20 {
+			return ErrNativeWorkloadEnrollmentRejected
+		}
+		var selected *iamv1.ServiceAccountOAuthClient
+		for _, key := range page.GetKeys() {
+			if !ids.IsValid(key.GetId(), "soc") || key.GetSvaId() != expected.ServiceAccountID {
+				return ErrNativeWorkloadEnrollmentRejected
+			}
+			if key.GetId() == expected.ClientID {
+				if selected != nil {
+					return ErrNativeWorkloadEnrollmentRejected
+				}
+				selected = key
+			}
+		}
+		if selected != nil {
+			expires := selected.GetExpiresAt()
+			created := selected.GetCreatedAt()
+			now := time.Now()
+			if selected.GetName() != expected.ApplicationID || selected.GetCreatedByUserId() != user ||
+				selected.GetCredentialKind() != iamv1.CredentialKind_CREDENTIAL_KIND_FEDERATED ||
+				expires.CheckValid() != nil || created.CheckValid() != nil || !expires.AsTime().After(now) ||
+				created.AsTime().After(now.Add(workloadFederationClockSkew)) || !expires.AsTime().After(created.AsTime()) ||
+				!expires.AsTime().Equal(expected.ExpiresAt) {
+				return ErrNativeWorkloadEnrollmentRejected
+			}
+			return ctx.Err()
+		}
+		token := page.GetNextPageToken()
+		if token == "" || len(token) > 4096 || seenTokens[token] {
+			return ErrNativeWorkloadEnrollmentRejected
+		}
+		seenTokens[token] = true
+		query.Set("pageToken", token)
+	}
 }
 
 func (c *WorkloadEnrollmentVerifier) read(ctx context.Context, path, bearer string) ([]byte, error) {

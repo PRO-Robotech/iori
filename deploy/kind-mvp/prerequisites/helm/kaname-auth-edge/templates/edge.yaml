@@ -213,6 +213,10 @@ spec:
           path: {type: RegularExpression, value: '^/iam/v1/serviceAccounts/sva[0-9a-hjkmnp-tv-z]{17}$'}
           headers:
             - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
+        - method: GET
+          path: {type: RegularExpression, value: '^/iam/v1/serviceAccounts/sva[0-9a-hjkmnp-tv-z]{17}/keys$'}
+          headers:
+            - {type: RegularExpression, name: Authorization, value: '(?i)^bearer [A-Za-z0-9._~-]+$'}
         {{- end }}
         {{- if or $stepUp $.Values.childRegistrationEnabled }}
         - method: GET

@@ -37,13 +37,16 @@ const (
 type adminTunnelWorkspaceKey struct{}
 
 type adminTunnelCommand struct {
-	email string
+	email       string
+	testMailbox bool
 }
 
 func parseAdminTunnelCommand(args []string) (adminTunnelCommand, bool) {
 	switch {
 	case len(args) == 1 && args[0] == "console":
 		return adminTunnelCommand{}, true
+	case len(args) == 2 && args[0] == "register" && args[1] == "--test-mailbox":
+		return adminTunnelCommand{testMailbox: true}, true
 	case len(args) == 3 && args[0] == "register" && args[1] == "--email":
 		email := args[2]
 		if len(email) <= 254 && utf8.ValidString(email) &&
@@ -67,6 +70,9 @@ func readAdminTunnelCommand(r *bufio.Reader) (adminTunnelCommand, []byte, bool) 
 }
 
 func (c adminTunnelCommand) line() string {
+	if c.testMailbox {
+		return "register --test-mailbox\n"
+	}
 	if c.email == "" {
 		return "console\n"
 	}
@@ -110,6 +116,7 @@ func adminTunnelEnvironment(workspace string) []string {
 		"PRIMARY_ORIGIN", "PRIMARY_AUDIENCE", "PRIMARY_CLIENT_ID",
 		"REGISTRATION_ORIGIN", "REGISTRATION_CLIENT_ID",
 		"VAULT_ORIGIN", "VAULT_AUDIENCE", "VAULT_CLIENT_ID",
+		"MAILBOX_ORIGIN", "MAILBOX_CA_FILE",
 	} {
 		name := "IORI_ADMIN_" + key
 		if value, ok := os.LookupEnv(name); ok {
@@ -302,6 +309,9 @@ func runAdminTunnelWorker(ctx context.Context, stdin io.Reader, stdout, stderr i
 	command, _, ok := readAdminTunnelCommand(input)
 	if !ok {
 		return 2
+	}
+	if command.testMailbox {
+		return runAdminTestMailboxRegister(ctx, input, stdout, stderr)
 	}
 	if command.email != "" {
 		return runAdminRegister(ctx, []string{"--email", command.email}, input, stdout, stderr)

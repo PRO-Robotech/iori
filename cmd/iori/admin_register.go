@@ -20,15 +20,15 @@ import (
 const adminRegisterUsage = `Usage: iori admin register --email EMAIL
 
 Enter the password and the code from the Kaname email on stdin.
-Use kubectl exec -it for interactive input. On Linux, the terminal hides both values.
-Use kubectl exec -i when supplying two lines from a protected input stream.`
+Connect through the local port-forward with iori admin attach --port 17240 register --email EMAIL.
+On Linux, the terminal hides both values. Protected stdin also accepts two lines.`
 
 var (
 	adminRegisterEmail = regexp.MustCompile(`^[^\s@]+@[^\s@]+\.[^\s@]+$`)
 	errAdminSecretLine = errors.New("expected a non-empty UTF-8 line on protected stdin")
 )
 
-func runAdminRegister(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) (exit int) {
+func runAdminRegister(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("admin register", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	email := flags.String("email", "", "email address for the Kaname account")
@@ -49,6 +49,12 @@ func runAdminRegister(ctx context.Context, args []string, stdin io.Reader, stdou
 		return 2
 	}
 	defer client.http.CloseIdleConnections()
+	return runAdminRegistration(ctx, client, address, nil, stdin, stdout, stderr)
+}
+
+func runAdminRegistration(ctx context.Context, client *adminRegistrationClient, address string, mailbox *adminTestMailbox,
+	stdin io.Reader, stdout, stderr io.Writer,
+) (exit int) {
 	stdin, restore, err := protectAdminRegistrationInput(ctx, stdin)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
@@ -70,29 +76,44 @@ func runAdminRegister(ctx context.Context, args []string, stdin io.Reader, stdou
 	if err != nil {
 		return adminRegistrationInputError(ctx, stderr, "the Kaname password", err)
 	}
+	if mailbox != nil {
+		address = mailbox.address
+	}
 	err = client.register(ctx, address, password)
 	clear(password)
 	if err != nil {
 		return adminRegistrationError(ctx, stderr, "Kaname registration", err)
 	}
-	// Kaname queues the verification email within the registration transaction.
-	fmt.Fprintln(stderr, "Enter the code from the Kaname email on stdin.")
-	code, err := readAdminRegistrationLine(input, true)
-	if err != nil {
-		result := adminRegistrationInputError(ctx, stderr, "the email verification code", err)
-		if result == 3 {
-			fmt.Fprintln(stderr, "Sign in at the Kaname login page to continue email verification.")
+	var code []byte
+	if mailbox != nil {
+		code, err = mailbox.verificationCode(ctx)
+		if err != nil {
+			return adminRegistrationError(ctx, stderr, "Kind test mailbox verification", err)
 		}
-		return result
+	} else {
+		// Kaname queues the verification email within the registration transaction.
+		fmt.Fprintln(stderr, "Enter the code from the Kaname email on stdin.")
+		code, err = readAdminRegistrationLine(input, true)
+		if err != nil {
+			result := adminRegistrationInputError(ctx, stderr, "the email verification code", err)
+			if result == 3 {
+				fmt.Fprintln(stderr, "Sign in at the Kaname login page to continue email verification.")
+			}
+			return result
+		}
 	}
 	err = client.confirmEmail(ctx, code)
 	clear(code)
 	if err != nil {
 		result := adminRegistrationError(ctx, stderr, "Kaname email verification", err)
-		if result == 10 {
+		if mailbox == nil && result == 10 {
 			fmt.Fprintln(stderr, "Sign in at the Kaname login page to continue if verification remains pending.")
 		}
 		return result
+	}
+	if mailbox != nil {
+		fmt.Fprintf(stdout, "Kaname registration complete. Email verified: %s\n", address)
+		return 0
 	}
 	fmt.Fprintln(stdout, "Kaname registration complete. Email verified.")
 	return 0

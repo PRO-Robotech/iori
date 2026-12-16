@@ -105,28 +105,39 @@ func (g KanameProjectGrant) request() (*iamv1.CreateAccessBindingRequest, error)
 	if !ids.IsValid(g.ProjectID, "prj") || !ids.IsValid(g.RoleID, "rol") || !validSubject || len(g.Targets) == 0 || len(g.Targets) > 2 {
 		return nil, inputError("invalid exact Kaname project grant")
 	}
-	for _, target := range g.Targets {
-		switch target.GetType() {
-		case projectScope:
-			if len(g.Targets) != 1 || target.GetId() != g.ProjectID {
-				return nil, inputError("grant target is not the selected Project")
-			}
-		case "iori.application":
-			if !applicationID.MatchString(target.GetId()) {
-				return nil, inputError("invalid grant Application ID")
-			}
-		case "iori.environment":
-			if !environmentID.MatchString(target.GetId()) {
-				return nil, inputError("invalid grant Environment ID")
-			}
-		default:
-			return nil, inputError("unsupported Kaname project grant target")
+	if g.RoleID == workloadUseRole {
+		if !g.validWorkloadGrant() {
+			return nil, inputError("invalid exact Kaname workload grant")
 		}
+	} else if err := g.validateProjectTargets(); err != nil {
+		return nil, err
 	}
 	return &iamv1.CreateAccessBindingRequest{
 		ScopeType: projectScope, ScopeId: g.ProjectID, RoleId: g.RoleID, Subjects: []*iamv1.Subject{g.Subject},
 		Target: &iamv1.AccessTarget{Target: &iamv1.AccessTarget_Resources{Resources: &iamv1.AccessTargetResources{Resources: g.Targets}}},
 	}, nil
+}
+
+func (g KanameProjectGrant) validateProjectTargets() error {
+	for _, target := range g.Targets {
+		switch target.GetType() {
+		case projectScope:
+			if len(g.Targets) != 1 || target.GetId() != g.ProjectID {
+				return inputError("grant target is not the selected Project")
+			}
+		case "iori.application":
+			if !applicationID.MatchString(target.GetId()) {
+				return inputError("invalid grant Application ID")
+			}
+		case "iori.environment":
+			if !environmentID.MatchString(target.GetId()) {
+				return inputError("invalid grant Environment ID")
+			}
+		default:
+			return inputError("unsupported Kaname project grant target")
+		}
+	}
+	return nil
 }
 
 func (c *ChildRegistrationClient) StartProjectGrant(ctx context.Context, subject string, grant KanameProjectGrant) (KanameProjectGrantTicket, error) {
@@ -199,8 +210,7 @@ func (c *ChildRegistrationClient) VerifyProjectGrant(ctx context.Context, subjec
 
 func projectGrantOperation(op *operation.Operation, subject string) (KanameProjectGrantTicket, error) {
 	var metadata iamv1.CreateAccessBindingMetadata
-	if !ids.IsValid(op.GetId(), "iop") || op.GetPrincipalType() != "user" || "user:"+op.GetPrincipalId() != subject ||
-		op.GetCreatedBy() != op.GetPrincipalId() || op.GetDone() != (op.GetResult() != nil) ||
+	if !projectGrantOperationActor(op, subject) ||
 		op.GetMetadata().GetTypeUrl() != projectGrantMetadata || op.GetMetadata().UnmarshalTo(&metadata) != nil ||
 		metadata.GetAccountId() != "" || !ids.IsValid(metadata.GetAccessBindingId(), "acb") {
 		return KanameProjectGrantTicket{}, protocolError("Kaname project grant operation did not verify")
@@ -208,10 +218,20 @@ func projectGrantOperation(op *operation.Operation, subject string) (KanameProje
 	return KanameProjectGrantTicket{OperationID: op.GetId(), BindingID: metadata.GetAccessBindingId()}, nil
 }
 
+func projectGrantOperationActor(op *operation.Operation, subject string) bool {
+	return ids.IsValid(op.GetId(), "iop") && op.GetPrincipalType() == "user" && "user:"+op.GetPrincipalId() == subject &&
+		op.GetCreatedBy() == op.GetPrincipalId() && op.GetDone() == (op.GetResult() != nil)
+}
+
 func matchingProjectGrant(binding *iamv1.AccessBinding, id string, grant KanameProjectGrant) bool {
+	return matchingProjectGrantTarget(binding, id, grant) && binding.GetStatus() == iamv1.AccessBinding_ACTIVE &&
+		binding.GetRevokedAt() == nil && binding.GetExpiresAt() == nil
+}
+
+func matchingProjectGrantTarget(binding *iamv1.AccessBinding, id string, grant KanameProjectGrant) bool {
 	if binding.GetId() != id || binding.GetScopeType() != projectScope || binding.GetScopeId() != grant.ProjectID ||
-		binding.GetStatus() != iamv1.AccessBinding_ACTIVE || binding.GetRoleId() != grant.RoleID || len(binding.GetSubjects()) != 1 ||
-		!proto.Equal(binding.GetSubjects()[0], grant.Subject) || binding.GetRevokedAt() != nil || binding.GetExpiresAt() != nil {
+		binding.GetRoleId() != grant.RoleID || len(binding.GetSubjects()) != 1 ||
+		!proto.Equal(binding.GetSubjects()[0], grant.Subject) {
 		return false
 	}
 	targets := binding.GetTarget().GetResources().GetResources()

@@ -7,11 +7,11 @@ Iori API обращается к сервису с клиентским серт
 `bao-certificates` после решения Kaname по запросу на публикацию.
 
 ```bash
-helm install application-publisher ./application-publisher \
-  --namespace prt-oci-publish --wait --timeout 5m \
+helm install --create-namespace --wait --timeout 5m application-publisher ./application-publisher \
+  --namespace prt-oci-publish \
   --set-string "adapterImage=$IORI_ADAPTER_IMAGE" \
   --set-string "toolingImage=$IORI_PUBLISHER_TOOLING_IMAGE" \
-  --set-string 'source.registry=172.18.0.2:30555' \
+  --set-string "source.registry=$IORI_BOOTSTRAP_REGISTRY" \
   --set-file "source.caPEM=$IORI_BOOTSTRAP_REGISTRY_CA"
 ```
 

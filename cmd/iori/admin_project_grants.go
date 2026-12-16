@@ -42,16 +42,10 @@ func applyAdminProjectGrants(ctx context.Context, client *ioriclient.ChildRegist
 ) error {
 	results := make([]adminProjectGrantResult, 0, len(grants))
 	for _, grant := range grants {
-		key, err := json.Marshal(struct {
-			Origin  string
-			Subject string
-			Grant   ioriclient.KanameProjectGrant
-		}{Origin: origin, Subject: subject, Grant: grant})
+		file, err := adminProjectGrantFile(dir, origin, subject, grant)
 		if err != nil {
-			return errors.New("cannot identify the exact Kaname project grant")
+			return err
 		}
-		digest := sha256.Sum256(key)
-		file := filepath.Join(dir, "project-grant-"+hex.EncodeToString(digest[:])+".json")
 		ticket, err := applyAdminProjectGrant(ctx, client, subject, grant, file, stderr)
 		if err != nil {
 			return err
@@ -63,6 +57,19 @@ func applyAdminProjectGrants(ctx context.Context, client *ioriclient.ChildRegist
 	return json.NewEncoder(stdout).Encode(struct {
 		Grants []adminProjectGrantResult `json:"grants"`
 	}{Grants: results})
+}
+
+func adminProjectGrantFile(dir, origin, subject string, grant ioriclient.KanameProjectGrant) (string, error) {
+	key, err := json.Marshal(struct {
+		Origin  string
+		Subject string
+		Grant   ioriclient.KanameProjectGrant
+	}{Origin: origin, Subject: subject, Grant: grant})
+	if err != nil {
+		return "", errors.New("cannot identify the exact Kaname project grant")
+	}
+	digest := sha256.Sum256(key)
+	return filepath.Join(dir, "project-grant-"+hex.EncodeToString(digest[:])+".json"), nil
 }
 
 func applyAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
