@@ -32,6 +32,7 @@ V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
+V52_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/helm/private-rekor/Chart.yaml",)
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
     "deploy/iori/templates/registry-kubelet-pull.yaml",
@@ -287,6 +288,9 @@ class ReleaseComponentsTest(unittest.TestCase):
     def downgrade_to_v51(self):
         self.assertEqual(self.metadata["version"], 52)
         self.remove_last_migration(VAULT_HUMAN_PROJECTION_MIGRATION, "vaultHumanProjectionSQL")
+        for asset in V52_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
         self.metadata["version"] = 51
         self.update_bundle()
 
@@ -1583,6 +1587,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         rejected = self.verify()
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("release requires the Vault human projection migration", rejected.stderr)
+
+    def test_v52_packages_the_private_rekor_chart(self):
+        self.assert_packaged_helm_assets(V52_HELM_ADDITIONS)
 
     def test_v50_rejects_stamping_the_v51_helm_inventory_with_the_old_version(self):
         self.metadata["version"] = 50

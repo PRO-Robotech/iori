@@ -269,10 +269,29 @@ def verify_rekor(archive, root):
             and {key: decode(data) for key, data in signer["data"].items()} ==
                 {"signer.pem": signing_key.read_bytes()}, "private Rekor material must preserve its separate keys")
 
-    upstream = {doc["kind"]: doc for doc in render("rekor-tiles", archive, "-n", REKOR_NAMESPACE,
-                                                   "-f", PREREQUISITES / "rekor-posix.yaml")}
+    composed = root / "private-rekor"
+    dependencies = composed / "charts"
+    dependencies.mkdir(parents=True)
+    shutil.copyfile(CHART.parent / "private-rekor/Chart.yaml", composed / "Chart.yaml")
+    shutil.copytree(CHART, dependencies / "provider-materials")
+    shutil.copyfile(archive, dependencies / "rekor-tiles-1.3.3.tgz")
+    docs = render(
+        "rekor-tiles", composed, "-n", REKOR_NAMESPACE, "-f", PREREQUISITES / "rekor-posix.yaml",
+        "--set-string", "provider-materials.rekor.publisher.namespace=prt-build",
+        "--set-string", r"provider-materials.rekor.publisher.podLabels.app\.kubernetes\.io/name=image-publisher",
+        "--set-file", f"provider-materials.rekor.tlsCertificate={certificate}",
+        "--set-file", f"provider-materials.rekor.tlsPrivateKey={tls_key}",
+        "--set-file", f"provider-materials.rekor.signingPrivateKey={signing_key}",
+    )
+    by_identity = {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+    require(len(docs) == len(by_identity) == 7 and all(
+        by_identity.get((doc["kind"], name)) == doc for name, doc in materials.items()
+    ), "the stock Rekor workload, durable claim and private materials must be installed in one release")
+    require(not any("helm.sh/hook" in doc["metadata"].get("annotations", {}) for doc in docs),
+            "Rekor must have no installation hooks")
+    upstream = {doc["kind"]: doc for doc in docs if doc["kind"] in {"Service", "Deployment", "ServiceAccount"}}
     require(set(upstream) == {"Service", "Deployment", "ServiceAccount"},
-            "the temporary Rekor profile needs only the stock upstream service and workload")
+            "the composed release must keep the stock upstream service and workload")
     deployment = upstream["Deployment"]["spec"]
     pod = deployment["template"]["spec"]
     container, = pod["containers"]

@@ -1,57 +1,60 @@
-# Values for the official Sigstore rekor-tiles 1.3.3 chart.
-platform: posix
-replicaCount: 1
-namespace:
-  name: prt-rekor
-fullnameOverride: rekor-tiles
-image:
-  flavor: posix
-  version: v2.4.2
-  posixSHA: sha256:37f06fe2d495b57372ff1221be4fa25beaf6479a11f1c5006532c45752e5b89d
-nodeSelector:
-  iam.gke.io/gke-metadata-server-enabled: null
-  kubernetes.io/os: linux
-  kubernetes.io/arch: amd64
-serviceAccount:
-  automount: false
-podSecurityContext:
-  fsGroup: 65533
-service:
-  type: ClusterIP
-  ports:
-    - name: https
-      port: 443
-      protocol: TCP
-      targetPort: 3000
-livenessProbe:
-  httpGet:
-    scheme: HTTPS
-readinessProbe:
-  httpGet:
-    scheme: HTTPS
-server:
-  hostname: rekor-tiles.prt-rekor.svc.cluster.local
-  tesseraLifecycle:
-    checkpointInterval: 2s
-  posix:
-    storageDir:
-      path: /storage
-      name: rekor-storage
-      volume:
-        persistentVolumeClaim:
-          claimName: rekor-tiles-storage
-  grpcSvcTLS:
-    secretName: rekor-tiles-tls
-    certField: tls.crt
-    keyField: tls.key
-  extraArgs:
-    - --http-tls-cert-file=/var/run/grpc-tls/cert.pem
-    - --http-tls-key-file=/var/run/grpc-tls/key.pem
-  signer:
-    file:
-      path: /pki/signer.pem
-      secret:
-        name: rekor-tiles-signer
-        key: signer.pem
-        mountPath: /pki
-        mountSubPath: signer.pem
+# Compose the material and pinned Sigstore rekor-tiles 1.3.3 charts.
+provider-materials:
+  profile: rekor
+rekor-tiles:
+  platform: posix
+  replicaCount: 1
+  namespace:
+    name: prt-rekor
+  fullnameOverride: rekor-tiles
+  image:
+    flavor: posix
+    version: v2.4.2
+    posixSHA: sha256:37f06fe2d495b57372ff1221be4fa25beaf6479a11f1c5006532c45752e5b89d
+  nodeSelector:
+    iam.gke.io/gke-metadata-server-enabled: null
+    kubernetes.io/os: linux
+    kubernetes.io/arch: amd64
+  serviceAccount:
+    automount: false
+  podSecurityContext:
+    fsGroup: 65533
+  service:
+    type: ClusterIP
+    ports:
+      - name: https
+        port: 443
+        protocol: TCP
+        targetPort: 3000
+  livenessProbe:
+    httpGet:
+      scheme: HTTPS
+  readinessProbe:
+    httpGet:
+      scheme: HTTPS
+  server:
+    hostname: rekor-tiles.prt-rekor.svc.cluster.local
+    tesseraLifecycle:
+      checkpointInterval: 2s
+    posix:
+      storageDir:
+        path: /storage
+        name: rekor-storage
+        volume:
+          persistentVolumeClaim:
+            claimName: rekor-tiles-storage
+    grpcSvcTLS:
+      secretName: rekor-tiles-tls
+      certField: tls.crt
+      keyField: tls.key
+    extraArgs:
+      - --http-tls-cert-file=/var/run/grpc-tls/cert.pem
+      - --http-tls-key-file=/var/run/grpc-tls/key.pem
+    signer:
+      file:
+        path: /pki/signer.pem
+        secret:
+          name: rekor-tiles-signer
+          key: signer.pem
+          mountPath: /pki
+          mountSubPath: signer.pem

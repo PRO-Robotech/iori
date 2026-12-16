@@ -51,27 +51,27 @@ Helm читает штатные `prt-zot/zot-ca` и `prt-zot/zot-iori-reader`, 
 Задайте в защищённом файле `REKOR_PUBLISHER_VALUES` только параметры доступа издателя. Используйте namespace площадки с контролируемым созданием Pod и точные метки Pod издателя.
 
 ```yaml
-rekor:
-  publisher:
-    namespace: prt-build
-    podLabels:
-      app.kubernetes.io/name: image-publisher
+provider-materials:
+  rekor:
+    publisher:
+      namespace: prt-build
+      podLabels:
+        app.kubernetes.io/name: image-publisher
 ```
 
 Подготовьте PEM сертификата и ключа TLS и отдельный ECDSA P‑256 PEM-ключ журнала. Передайте их из файлов с закрытым доступом. `SIGSTORE_TRANSPORT_CA_BUNDLE` содержит открытые CA для TLS Rekor и TUF. Helm добавит их к CA Zot в `iori-zot-admission-ca`, а конфигурация Kyverno подключит общий файл через `SSL_CERT_FILE`. Значения площадки и рендер Secrets обрабатывайте в защищённом контуре.
 
-Из каталога с проверенными архивами установите в таком порядке. Команды Kyverno заменяют соответствующие шаги основного профиля. Релиз RBAC и Zot к этому моменту уже установлены. Релиз материалов Rekor создаёт PVC до запуска Pod, а ожидание готовности выполняет установка Rekor.
+Релиз `rekor-tiles` содержит штатный чарт и материалы площадки. Helm создаёт PVC и Deployment в одном релизе, после чего планировщик выбирает узел для `WaitForFirstConsumer`. Перед установкой Kyverno уже должны быть готовы его RBAC и Zot.
 
 ```bash
 "$prereq/install.sh" fetch "$cache" --private-sigstore
 
-helm install rekor-materials "$prereq/helm/provider-materials" -n prt-rekor --create-namespace \
-  --set profile=rekor -f "$REKOR_PUBLISHER_VALUES" \
-  --set-file "rekor.tlsCertificate=$REKOR_TLS_CERT" \
-  --set-file "rekor.tlsPrivateKey=$REKOR_TLS_KEY" \
-  --set-file "rekor.signingPrivateKey=$REKOR_CHECKPOINT_KEY"
-helm install rekor-tiles "$cache/rekor-tiles-1.3.3.tgz" -n prt-rekor --wait \
-  -f "$prereq/rekor-posix.yaml"
+rekor_chart=$("$prereq/install.sh" prepare-rekor "$cache" --private-sigstore)
+helm install rekor-tiles "$rekor_chart" -n prt-rekor --create-namespace --wait \
+  -f "$prereq/rekor-posix.yaml" -f "$REKOR_PUBLISHER_VALUES" \
+  --set-file "provider-materials.rekor.tlsCertificate=$REKOR_TLS_CERT" \
+  --set-file "provider-materials.rekor.tlsPrivateKey=$REKOR_TLS_KEY" \
+  --set-file "provider-materials.rekor.signingPrivateKey=$REKOR_CHECKPOINT_KEY"
 
 helm install iori-kyverno-zot-materials "$prereq/helm/provider-materials" -n prt-kyverno --wait \
   --set profile=kyverno --set-file "sigstoreCABundle=$SIGSTORE_TRANSPORT_CA_BUNDLE"

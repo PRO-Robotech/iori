@@ -11,8 +11,9 @@ usage() {
 Usage:
   install.sh fetch  ABSOLUTE_CACHE [--private-sigstore]
   install.sh verify ABSOLUTE_CACHE [--private-sigstore]
+  install.sh prepare-rekor ABSOLUTE_CACHE --private-sigstore
 
-This command only prepares upstream chart archives. Install the stand with Helm
+This command only prepares and verifies chart files. Install the stand with Helm
 using the commands in README.md.
 EOF
   exit 2
@@ -65,5 +66,15 @@ case "$1" in
     verify_artifacts
     ;;
   verify) verify_artifacts ;;
+  prepare-rekor)
+    [[ "$selected_profile" == --private-sigstore ]] || usage
+    verify_artifacts
+    chart="$(mktemp -d "$cache/private-rekor.XXXXXXXX")"
+    mkdir -- "$chart/charts"
+    cp -- "$dir/helm/private-rekor/Chart.yaml" "$chart/"
+    cp -R -- "$dir/helm/provider-materials" "$chart/charts/provider-materials"
+    cp -- "$cache/rekor-tiles-1.3.3.tgz" "$chart/charts/"
+    printf '%s\n' "$chart"
+    ;;
   *) usage ;;
 esac

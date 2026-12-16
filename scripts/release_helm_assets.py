@@ -14,6 +14,7 @@ KANAME_INSTALLATION_SHA256 = {
     V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
 }
 V51_HELM_ADDITIONS = (f"{PREREQUISITES}/kyverno-zot-workload-identity.yaml",)
+V52_HELM_ADDITIONS = (f"{PREREQUISITES}/helm/private-rekor/Chart.yaml",)
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
     "deploy/iori/templates/registry-kubelet-pull.yaml",
@@ -257,4 +258,6 @@ def helm_assets_for_version(version):
         assets += V50_HELM_ADDITIONS
     if version >= 51:
         assets += V51_HELM_ADDITIONS
+    if version >= 52:
+        assets += V52_HELM_ADDITIONS
     return assets
