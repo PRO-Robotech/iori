@@ -26,6 +26,7 @@ PROFILE_PATHS = {path: {"capabilities": ["read"]} for mount in ("iori-kind", "io
 ENTITY = "f0112300-62ae-44f4-89b5-7309213cdb17"
 ALIAS = "e0112300-62ae-44f4-89b5-7309213cdb17"
 INSTALLATION = "kind-example"
+HUMAN_POLICY_PATH = f"sys/policies/acl/iori-human-v1-{hashlib.sha256(INSTALLATION.encode()).hexdigest()}-usr*"
 PROFILE = "sha256:" + "b" * 64
 JWT_SUB = "usr-CaseSensitive"
 SUBJECT = "user:" + JWT_SUB
@@ -283,7 +284,12 @@ class ChartTest(unittest.TestCase):
                     with self.assertRaisesRegex(verify.Failure, "lookup and JWT profile must be enabled together"):
                         verify.verify_openbao(expected | {"humanIdentityLookup": not bool(human)}, None,
                                               b"fixture", "a" * 64, jwt_expected=human)
-                    projection = expected | {"humanIdentityLookup": True} if human else expected
+                    projection = copy.deepcopy(expected)
+                    if human:
+                        projection["humanIdentityLookup"] = True
+                        for pair in projection["workloads"].values():
+                            paths = pair["metadata"]["paths"]
+                            paths[HUMAN_POLICY_PATH] = paths[WORKLOAD_POLICY_PATH]
                     profile = verify.verify_openbao(projection, None, b"fixture", "a" * 64, jwt_expected=human)
                 self.assertEqual(checked.call_count, 4)
                 self.assertEqual([call.args[3:5] for call in request.call_args_list], [
@@ -291,7 +297,7 @@ class ChartTest(unittest.TestCase):
                 ])
                 for call in checked.call_args_list:
                     _, prepared, workload, purpose, _ = call.args
-                    paths = dict(expected["workloads"][workload][purpose]["paths"])
+                    paths = dict(projection["workloads"][workload][purpose]["paths"])
                     if human and purpose == "profileRead":
                         paths["identity/lookup/entity"] = {
                             "capabilities": ["update"], "required_parameters": ["alias_mount_accessor", "alias_name"],
@@ -322,8 +328,13 @@ class ChartTest(unittest.TestCase):
         self.assertIn('operation = "read"', request)
         self.assertIn('path = "sys/mounts/auth/iori-kind"', request)
         self.assertNotIn("iori_subject_id", initializer)
-        for roles in expected["workloads"].values():
+        for workload, roles in expected["workloads"].items():
             metadata, reader = roles["metadata"], roles["profileRead"]
+            capabilities = ["read", "create", "update"] if workload == "reconcile" else ["read"]
+            self.assertEqual(metadata["paths"], {
+                WORKLOAD_POLICY_PATH: {"capabilities": capabilities},
+                HUMAN_POLICY_PATH: {"capabilities": capabilities},
+            })
             self.assertEqual(rendered_policy(initializer, metadata["role"]), metadata["paths"])
             self.assertEqual(reader["paths"], PROFILE_PATHS)
             self.assertEqual(rendered_policy(initializer, reader["role"]), PROFILE_PATHS | {"identity/lookup/entity": {
@@ -334,7 +345,26 @@ class ChartTest(unittest.TestCase):
             }})
         verifier_paths = rendered_policy(initializer, expected["verifier"]["role"])
         self.assertNotIn("identity/lookup/entity", verifier_paths)
+        self.assertNotIn(HUMAN_POLICY_PATH, verifier_paths)
         self.assertEqual(verifier_paths[verify.verify_jwt_profile.HUMAN_ROLE_PATH]["capabilities"], ["read"])
+        verify.check_subject_inventory(expected)
+
+        for workload, path, capabilities in (
+            ("proof", HUMAN_POLICY_PATH, None),
+            ("proof", HUMAN_POLICY_PATH, ["read", "update"]),
+            ("reconcile", HUMAN_POLICY_PATH, ["read", "create", "update", "delete"]),
+            ("reconcile", HUMAN_POLICY_PATH.removesuffix("usr*") + "*", ["read", "create", "update"]),
+            ("reconcile", "sys/policies/acl/iori-human-v1-*", ["read", "create", "update"]),
+        ):
+            changed = copy.deepcopy(expected)
+            paths = changed["workloads"][workload]["metadata"]["paths"]
+            del paths[HUMAN_POLICY_PATH]
+            if capabilities is not None:
+                paths[path] = {"capabilities": capabilities}
+            with self.subTest(workload=workload, path=path, capabilities=capabilities), self.assertRaises(verify.Failure):
+                verify.check_subject_inventory(changed)
+        with self.assertRaises(verify.Failure):
+            verify.check_subject_inventory(expected | {"installationId": "other-installation"})
 
     def test_deferred_human_role_is_created_only_when_absent(self):
         jwt = verify.verify_jwt_profile
@@ -353,6 +383,7 @@ class ChartTest(unittest.TestCase):
         self.assertEqual({path: acl["capabilities"] for path, acl in verifier_paths.items() if acl["capabilities"] != ["read"]},
                          {jwt.HUMAN_ROLE_PATH: ["create", "read"], "auth/token/revoke-self": ["update"]})
         self.assertRegex(verifier_paths[jwt.HUMAN_ROLE_PATH]["expiration"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        verify.check_subject_inventory(expected)
         for roles in expected["workloads"].values():
             reader = roles["profileRead"]["role"]
             self.assertEqual(rendered_policy(data["iori-d5.hcl"], reader)[jwt.HUMAN_ROLE_PATH], {"capabilities": ["read"]})

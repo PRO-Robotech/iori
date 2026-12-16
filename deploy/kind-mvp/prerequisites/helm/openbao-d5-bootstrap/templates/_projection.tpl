@@ -20,6 +20,11 @@
 {{- $policyWrite := dict "capabilities" (list "read" "create" "update") -}}
 {{- $metadata := dict $workloadPolicy $read -}}
 {{- $writer := dict $workloadPolicy $policyWrite -}}
+{{- if .humanIdentityLookup -}}
+  {{- $humanPolicy := printf "sys/policies/acl/iori-human-v1-%s-usr*" (.installationId | sha256sum) -}}
+  {{- $_ := set $metadata $humanPolicy $read -}}
+  {{- $_ := set $writer $humanPolicy $policyWrite -}}
+{{- end -}}
 {{- $seen := dict -}}
 {{- $native := dict -}}
 {{- $seenSub := dict -}}

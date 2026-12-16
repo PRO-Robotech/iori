@@ -178,6 +178,15 @@ def check_subject_inventory(expected):
     else:
         require(not closed, "closed projection bootstrap requires an explicit subject map")
 
+    human_lookup = expected.get("humanIdentityLookup", False)
+    require(type(human_lookup) is bool and (not human_lookup or closed), "invalid human projection bootstrap mode")
+    closed_policy_paths = {WORKLOAD_POLICY_PATH}
+    if human_lookup:
+        installation = expected.get("installationId")
+        require(isinstance(installation, str) and re.fullmatch(ID, installation), "invalid human projection installation")
+        slot = hashlib.sha256(installation.encode("ascii")).hexdigest()
+        closed_policy_paths.add(f"sys/policies/acl/iori-human-v1-{slot}-usr*")
+
     read = {"capabilities": ["read"]}
     profile_paths = {path: read for mount in (JWT_MOUNT, "iori-workload") for path in (
         f"sys/mounts/auth/{mount}", f"auth/{mount}/config", f"auth/{mount}/role/kaname",
@@ -185,9 +194,11 @@ def check_subject_inventory(expected):
     for workload, pair in expected["workloads"].items():
         require(pair["profileRead"]["paths"] == profile_paths, "expected only exact JWT profile reads")
         metadata = pair["metadata"]["paths"]
-        require(isinstance(metadata, dict) and WORKLOAD_POLICY_PATH in metadata
-                and (not closed or len(metadata) == 1), "invalid workload policy metadata scope")
+        require(isinstance(metadata, dict) and WORKLOAD_POLICY_PATH in metadata, "invalid workload policy metadata scope")
         policy_acl = {"capabilities": ["read", "create", "update"]} if workload == "reconcile" else read
+        if closed:
+            require(metadata == dict.fromkeys(closed_policy_paths, policy_acl), "invalid closed projection policy ACL")
+            continue
         for path, acl in metadata.items():
             if path == WORKLOAD_POLICY_PATH or re.fullmatch(r"sys/policies/acl/iori-prj-v1-[0-9a-f]{64}", path):
                 require(acl == policy_acl, "unexpected managed policy ACL capabilities")
