@@ -78,7 +78,7 @@ func openNativeDeploymentProjection(t *testing.T, options testopenbao.Config) na
 		t.Fatal("cannot compile the exact native Deployment projection")
 	}
 	bao.InstallPolicy(PolicyName(key), `{"path":{}}`)
-	profile := OpenBaoJWTProfile(bao.Profile)
+	profile := nativeOpenBaoFixtureProfile(bao.Profile)
 	newNative := func(metadata, profileRead string) *VaultMetadataClient {
 		t.Helper()
 		client, err := NewVaultMetadataClient(VaultMetadataConfig{

@@ -16,6 +16,15 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
+func nativeOpenBaoFixtureProfile(profile testopenbao.Profile) OpenBaoJWTProfile {
+	return OpenBaoJWTProfile{
+		AuthMount: profile.AuthMount, MountAccessor: profile.MountAccessor, NamespaceID: profile.NamespaceID,
+		Role: profile.Role, Issuer: profile.Issuer, JWKSURL: profile.JWKSURL, JWKSCAPEM: profile.JWKSCAPEM,
+		RevisionDigest: profile.RevisionDigest, Audiences: profile.Audiences, SupportedAlgorithms: profile.SupportedAlgorithms,
+		TokenTTLSeconds: profile.TokenTTLSeconds, Local: profile.Local,
+	}
+}
+
 // The OpenBao identity, auth profile and ACL are native. The journal, workload
 // plan, placement, profile and IAM witnesses remain controlled test inputs.
 func TestScopedProjectionAgainstNativeOpenBaoACL(t *testing.T) {
@@ -32,7 +41,7 @@ func TestScopedProjectionAgainstNativeOpenBaoACL(t *testing.T) {
 		DataPath: readPath, Data: map[string]string{"mode": "native-projection-fixture"},
 	})
 	endpoint := bao.Endpoint
-	profile := OpenBaoJWTProfile(bao.Profile)
+	profile := nativeOpenBaoFixtureProfile(bao.Profile)
 	config := Config{InstallationID: synthetic.slot.key.InstallationID, Endpoint: endpoint,
 		ProfileDigest: bao.ProfileDigest}
 	key := ProjectionKey{InstallationID: config.InstallationID, ProfileDigest: config.ProfileDigest, SubjectID: "service_account:" + pin.ServiceAccountID}
