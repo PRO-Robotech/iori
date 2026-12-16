@@ -105,13 +105,14 @@ helm install iori-victoria-operator "$cache/victoria-metrics-operator-0.69.0.tgz
 helm install iori-observability "$prereq/../../observability" -n prt-observability --create-namespace --wait -f "$prereq/observability.yaml" --set-string clusterId="$IORI_CLUSTER_ID"
 
 helm install iori-kyverno-rbac "$prereq/helm/kyverno-admission-rbac" -n prt-kyverno --create-namespace --wait
+helm install iori-kyverno-zot-materials "$prereq/helm/provider-materials" -n prt-kyverno --wait --set profile=kyverno
 helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-namespace --wait \
   -f "$prereq/kyverno.yaml" --set crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false
 ```
 
 Для одноузлового Kind чарт `envoy-materials` доставляет TLS для управляющих соединений и ключ OIDC. У Kyverno профиль чистой установки отключает перенос существующих CRD и проверку прежних политик. Применяйте эту последовательность к пустому кластеру. [Материалы Envoy Gateway](helm/provider-materials/README.md)
 
-В `IORI_IMAGE_TRUST_VALUES` передайте параметры `imageAdmission.base` для базовой проверки подписей. Укажите открытый ключ издателя, корень Sigstore, bootstrap root и HTTPS-адреса TUF и Rekor. Для закрытого Zot укажите read-only Secret в `prt-kyverno`. Последний релиз Iori сам установит политику для namespace аккаунтов. [Профиль проверки подписей](../../kyverno-admission/README.md#базовый-профиль-для-namespace-аккаунтов)
+В `IORI_IMAGE_TRUST_VALUES` передайте параметры `imageAdmission.base` для базовой проверки подписей. Укажите открытый ключ издателя, корень Sigstore, bootstrap root и HTTPS-адреса TUF и Rekor. Для закрытого Zot задайте `imageAdmission.base.registrySecrets: [iori-zot-admission-read]`. Релиз `iori-kyverno-zot-materials` доставляет этот Secret и открытый CA Zot из уже установленных материалов `prt-zot`. Последний релиз Iori сам установит политику для namespace аккаунтов. [Профиль проверки подписей](../../kyverno-admission/README.md#базовый-профиль-для-namespace-аккаунтов)
 
 В `PUBLIC_GW_VALUES` задайте точные HTTPS-имена и сертификаты `ioriApi`, `kanameAuth` и включённых `ioriVaultLogin` и `ioriRegistrationLogin`. Для чистого Kind передайте PEM в `listeners.<профиль>.tls`, и Helm создаст секреты слушателей. Для публичной площадки используйте Service `LoadBalancer` и направьте HTTPS-имена на его адрес. Оба продукта подключают HTTPRoute к одному `prt-envoy/public-gw`, TLS к backend проверяется политикой соответствующего продукта. Административный API использует отдельный `internal-gw` с ClusterIP. [Чарт общего входа](helm/public-gateway/README.md)
 

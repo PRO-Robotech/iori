@@ -13,6 +13,16 @@ OpenBao получает отдельный 32-байтный ключ из `ope
 
 Материалы неизменяемые. При повторной установке полный набор ресурсов того же выпуска используется повторно. Частичный набор или несовпадение владельца блокирует установку. Values задаёт только профиль. Вывод `helm template` содержит сгенерированные Secrets, поэтому проверка рендера должна обрабатывать их без печати содержимого.
 
+## Доступ Kyverno к Zot
+
+После `zot-materials` и перед установкой Kyverno установите профиль в `prt-kyverno`.
+
+```bash
+helm install iori-kyverno-zot-materials ./helm/provider-materials -n prt-kyverno --create-namespace --wait --set profile=kyverno
+```
+
+Helm читает штатные `prt-zot/zot-ca` и `prt-zot/zot-iori-reader`, затем доставляет `ConfigMap/iori-zot-admission-ca` и `Secret/iori-zot-admission-read`. Secret содержит учётные данные `iori-reader` для `zot.prt-zot.svc.cluster.local:5000`. Файл `kyverno.yaml` монтирует открытый CA в каталог доверия admission controller. Укажите имя Secret в `imageAdmission.base.registrySecrets` основного релиза Iori. [Чистая установка Kind](../../README.md#установка-зависимостей)
+
 ## Envoy Gateway 1.10.1
 
 Для одноузлового Kind после установки зависимостей Gateway API и Envoy Gateway CRD выполните команды из каталога `deploy/kind-mvp/prerequisites`. `UPSTREAM_CHARTS` указывает на каталог с проверенным официальным архивом из [artifacts.tsv](../../artifacts.tsv).

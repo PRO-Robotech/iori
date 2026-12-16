@@ -9,6 +9,15 @@ admissionController:
       tag: v1.20.0@sha256:9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d
     extraArgs:
       imageVerifyCacheEnabled: "false"
+  extraVolumes:
+    - name: iori-zot-admission-ca
+      configMap:
+        name: iori-zot-admission-ca
+  extraVolumeMounts:
+    - name: iori-zot-admission-ca
+      mountPath: /etc/ssl/certs/iori-zot-ca.crt
+      subPath: ca.crt
+      readOnly: true
   initContainer:
     image:
       tag: v1.20.0@sha256:339067e083430e0c97007541bef9cfdbac89bee13f7228772c77ae8aead14b8b

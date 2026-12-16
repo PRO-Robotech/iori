@@ -6,7 +6,7 @@
   "properties": {
     "profile": {
       "type": "string",
-      "enum": ["envoy", "openbao", "zot"]
+      "enum": ["envoy", "kyverno", "openbao", "zot"]
     }
   }
 }

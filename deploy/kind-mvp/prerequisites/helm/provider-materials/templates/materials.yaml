@@ -1,8 +1,5 @@
-{{- if ne .Values.profile "envoy" -}}
-{{- $profile := required "Set profile to envoy, openbao or zot." .Values.profile -}}
-{{- if not (has $profile (list "openbao" "zot")) -}}
-{{- fail "Set profile to openbao or zot." -}}
-{{- end -}}
+{{- if has .Values.profile (list "openbao" "zot") -}}
+{{- $profile := .Values.profile -}}
 {{- if ne .Release.Namespace (printf "prt-%s" $profile) -}}
 {{- fail (printf "The %s profile must be installed in prt-%s." $profile $profile) -}}
 {{- end -}}
