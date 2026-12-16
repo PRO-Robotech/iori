@@ -93,7 +93,9 @@ def kube_documents():
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
-        self.server.requests.append(path)
+        # Other chart suites reuse this handler with their own request log.
+        if hasattr(self.server, "requests"):
+            self.server.requests.append(path)
         doc = self.server.documents.get(path)
         self.send_response(200 if doc is not None else 404)
         self.send_header("Content-Type", "application/json")
