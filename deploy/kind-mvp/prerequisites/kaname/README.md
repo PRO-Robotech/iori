@@ -17,6 +17,8 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 
 `authnMaterial` содержит `bootstrapSigner` в PEM, `jwksEncryptionKey` и `secondFactorEncryptionKey` в каноническом hex, а также `bootstrapPublicKeySHA256`. Последний вычисляется как SHA-256 точных байтов публичного PEM, например `openssl pkey -in "$signer" -pubout | sha256sum`. Укажите `kaname.inviteMail.relay` и `kaname.inviteMail.from` для TLS-релея регистрации. Объявите адресатов токенов и точные SPIFFE-профили подключаемых служб в их установочных значениях.
 
+Для `kaname.authn.moduleIdentities` используйте идентификатор клиента с префиксом `kacho-` в последнем сегменте SPIFFE URI и в имени той же записи. Например, сертификату `spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-public-edge` соответствует `prt-iori/kacho-iori-api-public-edge=edge@internal`. Выделенный CA входа используется для issuer `login-edge`, а внутренний CA Kaname закрепляется за issuer `internal`.
+
 Передайте файлы каталога и seed как `publication.manifests` с ключами `.iam.yaml`. Перечислите те же ключи в `kaname.moduleManifests.configMaps` для `kaname-authority-delivery`. Публикация и API читают один и тот же том манифестов. Для Iori значения можно передать так.
 
 ```yaml
