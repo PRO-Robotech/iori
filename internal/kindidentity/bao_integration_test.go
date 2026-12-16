@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -103,6 +104,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	if err := bao.configure(ctx, plan, init.Root); err != nil {
 		t.Fatal(err)
 	}
+	checkOpenBaoFoundationRoleWriter(t, ctx, bao, init.Root)
 	anchors, err = bao.prepareKindPKI(ctx, init.Root)
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +140,12 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 			var private any = kindPKITestKey(t)
 			if role.ed25519 {
 				_, k, err := ed25519.GenerateKey(rand.Reader)
+				if err != nil {
+					t.Fatal(err)
+				}
+				private = k
+			} else if role.operatorRSA {
+				k, err := rsa.GenerateKey(rand.Reader, 2048)
 				if err != nil {
 					t.Fatal(err)
 				}

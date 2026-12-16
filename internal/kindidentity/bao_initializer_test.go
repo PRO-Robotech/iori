@@ -201,6 +201,8 @@ func TestPlatformKeyInitializationFailsClosedOnUnverifiedKeys(t *testing.T) {
 	}
 }
 
+const testEnvoyHMACImage = "fixture.test/iori-envoy-gateway:v1.10.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
 func TestPlatformKeyAgentStartupRetriesVerificationOnly(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		for _, limit := range []time.Duration{platformAgentStartup, 2 * platformAgentProbePeriod} {
@@ -264,7 +266,7 @@ func TestPlatformKeyWaitUsesCurrentReplicaBeforeReadiness(t *testing.T) {
 			}
 		}
 		api := f.api()
-		if err := api.waitForPlatformKeyConsumer(t.Context(), f.consumer.Reader); err != nil {
+		if err := api.waitForPlatformKeyConsumer(t.Context(), f.consumer.Reader, testEnvoyHMACImage); err != nil {
 			t.Fatal(err)
 		}
 		if f.deploymentGets != 5 || f.gets != 0 || f.patches != 0 {
@@ -280,7 +282,7 @@ func TestPlatformKeyWaitTimesOutWithoutReplica(t *testing.T) {
 		api := f.api()
 		ctx, cancel := context.WithTimeout(t.Context(), 2*platformKeyPollPeriod)
 		defer cancel()
-		if err := api.waitForPlatformKeyConsumer(ctx, f.consumer.Reader); !errors.Is(err, context.DeadlineExceeded) {
+		if err := api.waitForPlatformKeyConsumer(ctx, f.consumer.Reader, testEnvoyHMACImage); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("unexpected wait result: %v", err)
 		}
 		if f.deploymentGets < 2 || f.gets != 0 || f.patches != 0 {
@@ -322,16 +324,37 @@ func TestPlatformKeyInitializationRejectsUnqualifiedConsumer(t *testing.T) {
 			}
 		})
 	}
-	t.Run("wrong Envoy container", func(t *testing.T) {
-		f := newPlatformKeyFixture(t, FoundationConsumers()[2])
-		f.deployment.Spec.Template.Spec.Containers[0].Name = "other"
-		if err := f.run(t.Context(), func(context.Context, platformsecrets.Key, platformsecrets.Mode) error {
-			t.Fatal("Agent called without stock Envoy")
-			return nil
-		}); err == nil || f.patches != 0 {
-			t.Fatalf("unqualified Envoy accepted: %v", err)
-		}
-	})
+	for name, mutate := range map[string]func(*platformKeyDeployment){
+		"missing Envoy container": func(d *platformKeyDeployment) {
+			d.Spec.Template.Spec.Containers = nil
+		},
+		"stock Envoy image": func(d *platformKeyDeployment) {
+			d.Spec.Template.Spec.Containers[0].Image = "docker.io/envoyproxy/gateway:v1.10.1" + platformEnvoyStockDigest
+		},
+		"missing Envoy Agent": func(d *platformKeyDeployment) {
+			d.Spec.Template.Spec.InitContainers = nil
+		},
+		"Envoy Agent sidecar": func(d *platformKeyDeployment) {
+			d.Spec.Template.Spec.InitContainers[0].RestartPolicy = "Always"
+		},
+		"unprotected Envoy mount": func(d *platformKeyDeployment) {
+			d.Spec.Template.Spec.Containers[0].VolumeMounts[0].ReadOnly = false
+		},
+		"Envoy key volume backed by disk": func(d *platformKeyDeployment) {
+			d.Spec.Template.Spec.Volumes[0].EmptyDir.Medium = ""
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPlatformKeyFixture(t, FoundationConsumers()[2])
+			mutate(&f.deployment)
+			if err := f.run(t.Context(), func(context.Context, platformsecrets.Key, platformsecrets.Mode) error {
+				t.Fatal("Agent called without the pinned Envoy HMAC consumer")
+				return nil
+			}); err == nil || f.patches != 0 {
+				t.Fatalf("unqualified Envoy accepted: %v", err)
+			}
+		})
+	}
 }
 
 func TestPlatformKeyInitializationRechecksConsumerAfterAgentStarts(t *testing.T) {
@@ -419,8 +442,14 @@ func newPlatformKeyDeployment(reader FoundationRole) platformKeyDeployment {
 	switch reader.Namespace {
 	case "prt-envoy":
 		d.Spec.Template.Spec.Containers = []platformKeyContainer{{
-			Name: "envoy-gateway", Image: platformEnvoyImage, Args: []string{"server", "--config-path=/config/envoy-gateway.yaml"},
+			Name: "envoy-gateway", Image: testEnvoyHMACImage, Args: []string{"server", "--config-path=/config/envoy-gateway.yaml"},
+			VolumeMounts: []platformKeyVolumeMount{{Name: "envoy-hmac", MountPath: "/run/iori/envoy-hmac", ReadOnly: true}},
 		}}
+		d.Spec.Template.Spec.InitContainers = []platformKeyContainer{{
+			Name: "openbao-agent", Image: platformReaderAgentImage, Command: []string{"/usr/bin/bao"}, Args: []string{"agent", "-config=/etc/iori-openbao-agent/agent.hcl"},
+			VolumeMounts: []platformKeyVolumeMount{{Name: "envoy-hmac", MountPath: "/run/iori/envoy-hmac"}},
+		}}
+		d.Spec.Template.Spec.Volumes = []platformKeyVolume{{Name: "envoy-hmac", EmptyDir: &platformKeyEmptyDir{Medium: "Memory"}}}
 	case "prt-kaname":
 		d.Spec.Template.Spec.InitContainers = []platformKeyContainer{{
 			Name: "openbao-agent", Image: platformReaderAgentImage, Command: []string{"/usr/bin/bao"}, Args: []string{"agent", "-config=/etc/iori/bao-agent/agent.hcl"},
@@ -441,7 +470,7 @@ func (f *platformKeyFixture) markReady() {
 
 func (f *platformKeyFixture) run(ctx context.Context, ensure ensurePlatformKey) error {
 	api := f.api()
-	return api.initializePlatformKeys(ctx, f.consumer, ensure)
+	return api.initializePlatformKeys(ctx, f.consumer, testEnvoyHMACImage, ensure)
 }
 
 func (f *platformKeyFixture) api() kubernetesAPI {

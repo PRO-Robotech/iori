@@ -18,7 +18,11 @@
   {{- end -}}
 {{- end -}}
 {{- $bundles := dict -}}
-{{- range $name, $keys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
+{{- $bundleKeys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
+{{- if eq $namespace "prt-openbao" -}}
+  {{- $_ := set $bundleKeys "openbao-bootstrap-ca" (list "ca.crt") -}}
+{{- end -}}
+{{- range $name, $keys := $bundleKeys -}}
   {{- $ca := lookup "v1" "ConfigMap" "prt-openbao" $name | default dict -}}
   {{- $metadata := $ca.metadata | default dict -}}
   {{- $annotations := $metadata.annotations | default dict -}}
@@ -41,8 +45,15 @@
   {{- end -}}
   {{- $_ := set $bundles $name $data -}}
 {{- end -}}
-{{- $transportCA := get (get $bundles "openbao-ca") "ca.crt" | b64enc -}}
 {{- $pki := get $bundles "openbao-pki" -}}
+{{- $transportCA := get (get $bundles "openbao-ca") "ca.crt" -}}
+{{- if ne $transportCA (get $pki "openbao-server.ca.crt") -}}
+  {{- fail "OpenBao service trust must match the platform openbao-server issuing CA" -}}
+{{- end -}}
+{{- $renewalCA := get (get $bundles "openbao-bootstrap-ca" | default dict) "ca.crt" -}}
+{{- if and (eq $namespace "prt-openbao") (eq $transportCA $renewalCA) -}}
+  {{- fail "OpenBao renewal must use its independent bootstrap CA" -}}
+{{- end -}}
 {{- $trustName := "bao-certificates-trust" -}}
 {{- $verifyName := "bao-certificates-verify" -}}
 {{- $publications := list -}}
@@ -121,6 +132,7 @@ roleRef:
 {{- range $role := $roles }}
 {{- $certificate := get $profile.certificates $role }}
 {{- $identity := printf "bao-%s" $role }}
+{{- $openbaoServing := and (eq $namespace "prt-openbao") (eq $role "openbao-server") }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -136,15 +148,16 @@ metadata:
   namespace: {{ $namespace }}
 spec:
   vault:
-    server: https://openbao.prt-openbao.svc.cluster.local:8200
+    server: {{ printf "https://openbao.prt-openbao.svc.cluster.local:%d" (ternary 8215 8200 $openbaoServing) }}
     path: pki-{{ $certificate.authority }}/sign/{{ $role }}
-    caBundle: {{ $transportCA | quote }}
+    caBundle: {{ ternary $renewalCA $transportCA $openbaoServing | b64enc | quote }}
     auth:
       kubernetes:
         mountPath: /v1/auth/k8s-kind
         role: {{ $identity }}
         serviceAccountRef:
           name: {{ $identity }}
+{{- if not $certificate.operatorCertificate }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -196,6 +209,9 @@ spec:
   uris: {{ toYaml . | nindent 4 }}
   {{- end }}
 {{- end }}
+{{- end }}
+{{- /* The stock Victoria operator chart creates and waits on its own Certificate. */}}
+{{- if ne $namespace "prt-observability" }}
 ---
 {{ if $publications -}}
 {{ range $publications -}}
@@ -251,6 +267,10 @@ spec:
   activeDeadlineSeconds: 300
   backoffLimit: 0
   template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bao-certificates-verify
+        app.kubernetes.io/instance: bao-certificates
     spec:
       serviceAccountName: {{ $verifyName }}
       automountServiceAccountToken: false
@@ -313,3 +333,4 @@ spec:
                     - key: tls.crt
                       path: {{ $role }}.crt
               {{- end }}
+{{- end }}

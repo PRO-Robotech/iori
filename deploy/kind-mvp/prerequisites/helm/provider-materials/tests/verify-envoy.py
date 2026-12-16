@@ -21,7 +21,8 @@ ENVOY_VALUES = CHART.parents[1] / "envoy-gateway.yaml"
 CERTIFICATES = CHART.parent / "kind-certificates"
 CA_NAME = "iori-kind-envoy-ca"
 ARCHIVE_DIGEST = "dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc3148"
-CONTROLLER_IMAGE = "docker.io/envoyproxy/gateway:v1.10.1@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd"
+CONTROLLER_IMAGE = "fixture.test/iori-envoy-gateway:v1.10.1@sha256:" + "e" * 64
+CONTROLLER_PLACEHOLDER = "invalid.invalid/iori-envoy-gateway-image-required:v1.10.1"
 PROXY_IMAGE = "docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
 RELEASE = "envoy-materials"
 NAMESPACE = "prt-envoy"
@@ -232,6 +233,11 @@ def verify_provider(snapshot, path):
 def verify_upstream(archive):
     require(sha256(archive.read_bytes()).hexdigest() == ARCHIVE_DIGEST, "expected the pinned official Envoy Gateway archive")
     args = ("envoy", archive, "-n", NAMESPACE, "-f", ENVOY_VALUES, "--kube-version", "1.36.1")
+    placeholder = next(doc for doc in rendered(*args, "--no-hooks")
+                       if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "envoy-gateway")
+    require(placeholder["spec"]["template"]["spec"]["containers"][0]["image"] == CONTROLLER_PLACEHOLDER,
+            "Envoy rendered without a pin and selected a runnable default image")
+    args += ("--set-string", f"global.images.envoyGateway.image={CONTROLLER_IMAGE}")
     hooks = rendered(*args)
     require(any(doc["kind"] == "Job" and "pre-install" in doc["metadata"]["annotations"]["helm.sh/hook"]
                 for doc in hooks), "the expected upstream certgen hook has changed")
@@ -247,6 +253,20 @@ def verify_upstream(archive):
     require(controller["image"] == CONTROLLER_IMAGE and
             any(v.get("secret", {}).get("secretName") == "envoy-gateway" for v in pod["volumes"]),
             "Envoy Deployment does not use the pinned image and prepared TLS Secret")
+    agent, = pod["initContainers"]
+    require(agent["name"] == "openbao-agent" and agent["command"] == ["/usr/bin/bao"] and "restartPolicy" not in agent
+            and agent["args"] == ["agent", "-config=/etc/iori-openbao-agent/agent.hcl"],
+            "Envoy does not wait for the native reader Agent")
+    hmac_mount = {"name": "envoy-hmac", "mountPath": "/run/iori/envoy-hmac"}
+    require(hmac_mount in agent["volumeMounts"] and {**hmac_mount, "readOnly": True} in controller["volumeMounts"],
+            "Envoy should only see the read-only HMAC output")
+    volumes = {volume["name"]: volume for volume in pod["volumes"]}
+    require(volumes["envoy-hmac"]["emptyDir"] == {"medium": "Memory", "sizeLimit": "1Mi"}
+            and volumes["openbao-identity"]["projected"]["sources"] == [
+                {"serviceAccountToken": {"audience": "iori://kind/envoy-reader", "expirationSeconds": 600, "path": "token"}},
+                {"configMap": {"name": "bao-agent-keys-state", "items": [{"key": "phase", "path": "phase"}]}},
+            ] and all(volume.get("secret", {}).get("secretName") != HMAC_SECRET for volume in volumes.values()),
+            "Envoy HMAC delivery is not isolated to the Agent, scoped token and memory-backed output")
     config = next(doc for doc in objects if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "envoy-gateway-config")
     settings = yaml.safe_load(config["data"]["envoy-gateway.yaml"])
     require(settings["provider"]["kubernetes"]["proxyTopologyInjector"]["disabled"] is True

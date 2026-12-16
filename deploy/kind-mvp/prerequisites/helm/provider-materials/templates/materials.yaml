@@ -90,7 +90,7 @@
                      "backend-servers.ca.crt" "native-admission-server.ca.crt" "native-admission-client.ca.crt" "workload-status.ca.crt" "candidate-client.ca.crt"
                      "proof-client.ca.crt" "registry-client.ca.crt" "route-client.ca.crt" "wal-client.ca.crt"
                      "controller-client.ca.crt" "workload-observer-client.ca.crt" "workload-readback-client.ca.crt" -}}
-{{- range $name, $keys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
+{{- range $name, $keys := dict "openbao-ca" (list "ca.crt") "openbao-bootstrap-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
 {{- $ca := lookup "v1" "ConfigMap" $.Release.Namespace $name | default dict -}}
 {{- $stored := $ca.data | default dict -}}
 {{- with $ca -}}
@@ -198,7 +198,7 @@ rules:
     verbs: [create]
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [openbao-ca, openbao-pki]
+    resourceNames: [openbao-ca, openbao-bootstrap-ca, openbao-pki]
     verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

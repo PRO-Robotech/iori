@@ -88,7 +88,7 @@ func runBaoController(ctx context.Context, log io.Writer) error {
 		case <-timer.C:
 			interval := baoAuditPeriod
 			result := "OpenBao foundation verified"
-			if err := health.audit(ctx, kindidentity.AuditBaoFoundation); err != nil {
+			if err := health.audit(ctx, kindidentity.ReconcileBaoFoundation); err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}

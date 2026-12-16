@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
@@ -295,6 +296,11 @@ func verifiedKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certifi
 	if role.ed25519 {
 		key, ok := leaf.PublicKey.(ed25519.PublicKey)
 		if !ok || len(key) != ed25519.PublicKeySize {
+			return nil
+		}
+	} else if role.operatorRSA {
+		key, ok := leaf.PublicKey.(*rsa.PublicKey)
+		if !ok || key.N.BitLen() != 2048 || key.E != 65537 {
 			return nil
 		}
 	} else if !kindPKIP256(leaf.PublicKey) {

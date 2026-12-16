@@ -5,14 +5,52 @@ server:
   updateStrategyType: RollingUpdate
   ha:
     apiAddr: https://openbao.prt-openbao.svc.cluster.local:8200
+  service:
+    extraPorts:
+      - name: https-renewal
+        port: 8215
+        targetPort: 8215
+        protocol: TCP
+  standalone:
+    config: |
+      ui = false
+      log_level = "info"
+      storage "pebbledb" {
+        path = "/bao/data/storage"
+      }
+      listener "tcp" {
+        address = "0.0.0.0:8200"
+        tls_cert_file = "/var/run/iori/openbao-listener/tls.pem"
+        tls_key_file = "/var/run/iori/openbao-listener/tls.pem"
+        tls_min_version = "tls12"
+        tls_auto_reload = true
+        tls_auto_reload_interval = "5s"
+      }
+      listener "tcp" {
+        address = "127.0.0.1:8216"
+        tls_cert_file = "/etc/iory-tls/tls.crt"
+        tls_key_file = "/etc/iory-tls/tls.key"
+        tls_min_version = "tls12"
+        tls_auto_reload = true
+        tls_auto_reload_interval = "5s"
+      }
+      audit "file" "mvp" {
+        description = "Iori local MVP audit log"
+        options {
+          file_path = "/bao/data/audit.jsonl"
+          mode = "0600"
+          log_raw = "false"
+          hmac_accessor = "true"
+        }
+      }
   # The stock chart evaluates extraInitContainers as a Helm template.
   # Only the signed candidate's adapter executable enters the shared volume.
   extraInitContainers:
     - name: install-openbao-hook
-      image: '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) }}{{ fail "ioriAdapterImage must be pinned by digest" }}{{ end }}{{ $image }}'
+      image: &adapterImage '{{ $image := required "ioriAdapterImage is required" .Values.ioriAdapterImage }}{{ if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) }}{{ fail "ioriAdapterImage must be pinned by digest" }}{{ end }}{{ $image }}'
       imagePullPolicy: IfNotPresent
       args: [install-openbao-hook]
-      securityContext:
+      securityContext: &tlsHookSecurity
         runAsNonRoot: true
         runAsUser: 10001
         runAsGroup: 10001
@@ -21,6 +59,31 @@ server:
         capabilities: {drop: [ALL]}
       volumeMounts:
         - {name: iori-hook, mountPath: /var/run/iori/hook}
+    - name: prepare-openbao-tls
+      image: *adapterImage
+      imagePullPolicy: IfNotPresent
+      args: [openbao-tls, prepare]
+      securityContext: *tlsHookSecurity
+      volumeMounts: &tlsHookMounts
+        - {name: mvp-tls, mountPath: /etc/iory-tls, readOnly: true}
+        - {name: openbao-issued, mountPath: /var/run/iori/openbao-issued, readOnly: true}
+        - {name: openbao-pki, mountPath: /var/run/iori/openbao-pki, readOnly: true}
+        - {name: openbao-listener, mountPath: /var/run/iori/openbao-listener}
+        # An existing mount here prevents Kubernetes from injecting the
+        # OpenBao ServiceAccount token into the TLS helper containers.
+        - {name: no-api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+  extraContainers:
+    - name: openbao-tls
+      image: *adapterImage
+      imagePullPolicy: IfNotPresent
+      args: [openbao-tls, maintain]
+      securityContext: *tlsHookSecurity
+      volumeMounts: *tlsHookMounts
+      resources:
+        requests: {cpu: 15m, memory: 24Mi}
+        limits: {cpu: 200m, memory: 128Mi}
+      ports:
+        - {name: https-renewal, containerPort: 8215, protocol: TCP}
   postStart:
     - /var/run/iori/hook/iori-adapter
     - openbao-post-start
@@ -29,6 +92,27 @@ server:
       secret:
         secretName: openbao-tls
         defaultMode: 0440
+    - name: openbao-issued
+      secret:
+        secretName: tls-openbao-server
+        optional: true
+        defaultMode: 0440
+        items:
+          - {key: tls.crt, path: tls.crt}
+          - {key: tls.key, path: tls.key}
+    - name: openbao-pki
+      configMap:
+        name: openbao-pki
+        optional: true
+        items:
+          - {key: root.crt, path: root.crt}
+          - {key: openbao-server.ca.crt, path: openbao-server.issuer.crt}
+    - name: openbao-listener
+      emptyDir:
+        medium: Memory
+        sizeLimit: 1Mi
+    - name: no-api-token
+      emptyDir: {}
     - name: mvp-tmp
       emptyDir:
         sizeLimit: 64Mi
@@ -47,6 +131,9 @@ server:
   volumeMounts:
     - name: mvp-tls
       mountPath: /etc/iory-tls
+      readOnly: true
+    - name: openbao-listener
+      mountPath: /var/run/iori/openbao-listener
       readOnly: true
     - name: mvp-tmp
       mountPath: /tmp
@@ -97,6 +184,10 @@ extraObjects:
                 matchLabels:
                   app.kubernetes.io/name: openbao-authorization-controller
                   app.kubernetes.io/instance: iori
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: bao-certificates-verify
+                  app.kubernetes.io/instance: bao-certificates
             - namespaceSelector:
                 matchLabels:
                   kubernetes.io/metadata.name: prt-kaname
@@ -138,6 +229,14 @@ extraObjects:
               podSelector:
                 matchLabels:
                   app.kubernetes.io/name: bao-agent-keys
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-envoy
+              podSelector:
+                matchLabels:
+                  control-plane: envoy-gateway
+                  app.kubernetes.io/instance: envoy
+                  iori.pro-robotech.io/bao-key-reader: envoy
             - namespaceSelector:
                 matchLabels:
                   kubernetes.io/metadata.name: prt-iori
@@ -192,3 +291,14 @@ extraObjects:
                   app.kubernetes.io/name: iori-vault-projection-owner
                   app.kubernetes.io/instance: iori-vault-projection-reconcile
                   app.kubernetes.io/component: vault-projection-reconcile
+        - ports:
+            - protocol: TCP
+              port: 8215
+          from:
+            - namespaceSelector:
+                matchLabels:
+                  kubernetes.io/metadata.name: prt-cert-manager
+              podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: cert-manager
+                  app.kubernetes.io/instance: cert-manager

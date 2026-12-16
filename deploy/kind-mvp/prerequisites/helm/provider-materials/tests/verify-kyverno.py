@@ -48,8 +48,9 @@ def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
     name = "openbao-shamir"
     namespace = "prt-openbao"
     policy_name = "iori-openbao-shamir-create"
-    require(len(documents) == 6 and set(resources) == {
-        ("ConfigMap", "openbao-ca"), ("ConfigMap", "openbao-pki"), ("Role", name), ("RoleBinding", name),
+    require(len(documents) == 7 and set(resources) == {
+        ("ConfigMap", "openbao-ca"), ("ConfigMap", "openbao-bootstrap-ca"), ("ConfigMap", "openbao-pki"),
+        ("Role", name), ("RoleBinding", name),
         ("ValidatingAdmissionPolicy", policy_name), ("ValidatingAdmissionPolicyBinding", policy_name),
     }, "unexpected OpenBao provider materials")
     ca = resources["ConfigMap", "openbao-ca"]
@@ -60,6 +61,9 @@ def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
     require(not ca.get("data") and not ca.get("immutable") and ca["metadata"]["annotations"] == ownership
             and ca["metadata"]["labels"] == {"app.kubernetes.io/managed-by": "Helm"},
             "first install must reserve an empty public CA ConfigMap")
+    bootstrap = resources["ConfigMap", "openbao-bootstrap-ca"]
+    require(not bootstrap.get("data") and not bootstrap.get("immutable") and bootstrap["metadata"]["annotations"] == ownership
+            and bootstrap["metadata"]["namespace"] == namespace, "first install must reserve an independent renewal CA")
     pki = resources["ConfigMap", "openbao-pki"]
     require(not pki.get("data") and not pki.get("immutable") and pki["metadata"]["annotations"] == ownership
             and pki["metadata"]["namespace"] == namespace, "first install must reserve an empty PKI ConfigMap")
@@ -68,7 +72,7 @@ def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
             and role["rules"] == [
                 {"apiGroups": [""], "resources": ["secrets"], "resourceNames": [name], "verbs": ["get", "patch"]},
                 {"apiGroups": [""], "resources": ["secrets"], "verbs": ["create"]},
-                {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-ca", "openbao-pki"], "verbs": ["get", "patch"]},
+                {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["openbao-ca", "openbao-bootstrap-ca", "openbao-pki"], "verbs": ["get", "patch"]},
             ]
             and binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": name}
             and binding["subjects"] == [{"kind": "ServiceAccount", "name": "openbao", "namespace": namespace}],
@@ -140,7 +144,8 @@ def verify_provider_tls(root):
     ):
         require(body.count(lookup) == 1, "the scoped provider TLS lookup changed")
         if field == "ca":
-            body = body.replace(lookup, 'get $.Values.lookupFixture (ternary "ca" "pki" (eq $name "openbao-ca"))')
+            keys = '(dict "openbao-ca" "ca" "openbao-bootstrap-ca" "bootstrapCA" "openbao-pki" "pki")'
+            body = body.replace(lookup, f'get $.Values.lookupFixture (get {keys} $name)')
         else:
             body = body.replace(lookup, "get .Values.lookupFixture " + json.dumps(field))
     template.write_text(body)

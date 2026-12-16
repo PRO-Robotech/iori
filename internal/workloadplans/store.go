@@ -8,6 +8,9 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
+	"net"
+	"syscall"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -30,10 +33,25 @@ var _ effectreadback.ApprovedWorkloadPlanStore = (*PostgresStore)(nil)
 // OpenPostgresStore verifies each runtime connection to the plan owner's
 // primary. The deployment installs the schema and grants before startup.
 func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority) (*PostgresStore, error) {
+	return openPostgresStore(ctx, config, authority, 0)
+}
+
+// OpenPostgresStoreWithRetry waits for transient database startup failures.
+// The caller supplies the startup deadline and a timeout for each attempt.
+func OpenPostgresStoreWithRetry(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority,
+	attemptTimeout time.Duration,
+) (*PostgresStore, error) {
+	if _, bounded := ctx.Deadline(); !bounded || attemptTimeout <= 0 {
+		return nil, errPlanStore
+	}
+	return openPostgresStore(ctx, config, authority, attemptTimeout)
+}
+
+func openPostgresStore(ctx context.Context, config *pgxpool.Config, authority store.WALAuthority, attemptTimeout time.Duration) (*PostgresStore, error) {
 	if config == nil || authority == nil {
 		return nil, errPlanStore
 	}
-	pool, err := openPlanPool(ctx, config, checkStoreAdmission)
+	pool, err := openPlanPoolWithRetry(ctx, config, checkStoreAdmission, attemptTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +59,17 @@ func OpenPostgresStore(ctx context.Context, config *pgxpool.Config, authority st
 }
 
 func openPlanPool(ctx context.Context, config *pgxpool.Config, admit func(context.Context, *pgx.Conn) error) (*pgxpool.Pool, error) {
+	return openPlanPoolWithRetry(ctx, config, admit, 0)
+}
+
+func openPlanPoolWithRetry(ctx context.Context, config *pgxpool.Config, admit func(context.Context, *pgx.Conn) error,
+	attemptTimeout time.Duration,
+) (*pgxpool.Pool, error) {
 	config = config.Copy()
+	if attemptTimeout > 0 && (config.ConnConfig.ConnectTimeout <= 0 || config.ConnConfig.ConnectTimeout > attemptTimeout) {
+		// Pool connection creation can outlive a canceled Ping.
+		config.ConnConfig.ConnectTimeout = attemptTimeout
+	}
 	if config.ConnConfig.RuntimeParams == nil {
 		config.ConnConfig.RuntimeParams = make(map[string]string)
 	}
@@ -49,7 +77,7 @@ func openPlanPool(ctx context.Context, config *pgxpool.Config, admit func(contex
 	validateConnect := config.ConnConfig.ValidateConnect
 	config.ConnConfig.ValidateConnect = func(ctx context.Context, conn *pgconn.PgConn) error {
 		if err := pgconn.ValidateConnectTargetSessionAttrsPrimary(ctx, conn); err != nil {
-			return errPlanStore
+			return err
 		}
 		if validateConnect != nil {
 			return validateConnect(ctx, conn)
@@ -69,11 +97,53 @@ func openPlanPool(ctx context.Context, config *pgxpool.Config, admit func(contex
 	if err != nil {
 		return nil, errPlanStore
 	}
-	if err := pool.Ping(ctx); err != nil {
+	if err := pingPlanPool(ctx, pool.Ping, attemptTimeout); err != nil {
 		pool.Close()
 		return nil, errPlanStore
 	}
 	return pool, nil
+}
+
+func pingPlanPool(ctx context.Context, ping func(context.Context) error, attemptTimeout time.Duration) error {
+	if attemptTimeout == 0 {
+		return ping(ctx)
+	}
+	for ctx.Err() == nil {
+		attempt, cancel := context.WithTimeout(ctx, attemptTimeout)
+		err := ping(attempt)
+		cancel()
+		if err == nil {
+			return ctx.Err()
+		}
+		if !retryablePlanConnection(err) {
+			return err
+		}
+		timer := time.NewTimer(500 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return ctx.Err()
+}
+
+func retryablePlanConnection(err error) bool {
+	var serverErr *pgconn.PgError
+	if errors.As(err, &serverErr) {
+		switch serverErr.Code {
+		case "57P01", "57P02", "57P03", "53300", "08001", "08006":
+			return true
+		default:
+			return false
+		}
+	}
+	var networkErr net.Error
+	return errors.Is(err, context.DeadlineExceeded) || pgconn.Timeout(err) ||
+		(errors.As(err, &networkErr) && networkErr.Timeout()) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, io.EOF)
 }
 
 func (s *PostgresStore) Close() { s.pool.Close() }
@@ -120,7 +190,10 @@ func checkStoreAdmission(ctx context.Context, conn *pgx.Conn) error {
 	WHERE login.rolname = session_user AND schema.nspname = 'iori_workload_plan'
 	AND plans.relname = 'approved_plans' AND receipts.relname = 'deployment_pod_admissions'`
 	var allowed bool
-	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed {
+	if err := conn.QueryRow(ctx, query).Scan(&allowed); err != nil {
+		return err
+	}
+	if !allowed {
 		return errPlanStore
 	}
 	return nil

@@ -1,1 +1,3 @@
 adapterImage: ""
+# Required only in prt-envoy. Use the identical reference in the Envoy release.
+envoyGatewayImage: ""

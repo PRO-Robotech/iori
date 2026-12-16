@@ -1,0 +1,2 @@
+# Keep the mandatory context prefix of upstream unified diffs.
+deploy/kind-mvp/prerequisites/envoy/patches/*.patch whitespace=-blank-at-eol,-space-before-tab

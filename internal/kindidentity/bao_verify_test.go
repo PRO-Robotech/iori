@@ -7,6 +7,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
@@ -98,6 +99,12 @@ func TestBaoCertificateProjection(t *testing.T) {
 				t.Fatal(err)
 			}
 			pub = p
+		} else if role.operatorRSA {
+			k, err := rsa.GenerateKey(rand.Reader, 2048)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pub = &k.PublicKey
 		}
 		issue := func(template *x509.Certificate) string {
 			raw, err := x509.CreateCertificate(rand.Reader, template, ca, pub, issuer.key)
@@ -157,7 +164,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		}
 		return []byte(value), nil
 	}
-	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy", "prt-oci-publish"} {
+	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy", "prt-oci-publish", "prt-cnpg", "prt-kyverno", "prt-observability"} {
 		publications, err := verifiedPublications(ns, now.Add(time.Hour), read)
 		if err != nil {
 			t.Fatal(err)

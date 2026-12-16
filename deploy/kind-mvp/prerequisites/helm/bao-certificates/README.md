@@ -1,19 +1,18 @@
 # Сертификаты OpenBao для Kind
 
-После запуска cert-manager 1.21.3 и настройки PKI и ролей Kubernetes Auth в
-OpenBao 2.7.3 убедитесь, что релиз `openbao-materials` опубликовал в
-`prt-openbao` неизменяемые ConfigMap `openbao-ca` и `openbao-pki`. Установите
-чарт в шести namespace в порядке запуска инфраструктуры. Для `IORI_ADAPTER_IMAGE` используйте ссылку на
-образ Iori Adapter с `@sha256:<digest>`.
+[Инструкция стенда](../../../../../docs/deployment/openbao-kind.md) задаёт порядок
+установки девяти экземпляров чарта и закрепляет образ адаптера по SHA-256.
+Первый экземпляр в `prt-openbao` использует начальную роль подписи.
+После выпуска сертификата проверка ждёт перехода сервера с начального TLS
+на рабочий сертификат. Затем стартует контроллер политик OpenBao.
 
-```bash
-helm install bao-certificates ./helm/bao-certificates -n prt-openbao --create-namespace --wait --timeout 10m --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-helm install bao-certificates ./helm/bao-certificates -n prt-kaname --create-namespace --wait --timeout 10m --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-helm install bao-certificates ./helm/bao-certificates -n prt-iori --create-namespace --wait --timeout 10m --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-helm install bao-certificates ./helm/bao-certificates -n prt-zot --create-namespace --wait --timeout 10m --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-helm install bao-certificates ./helm/bao-certificates -n prt-oci-publish --create-namespace --wait --timeout 10m --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-helm install bao-certificates ./helm/bao-certificates -n prt-envoy --create-namespace --wait --timeout 10m --set-string "adapterImage=$IORI_ADAPTER_IMAGE"
-```
+Остальные экземпляры обслуживают `prt-cnpg`, `prt-kaname`, `prt-iori`,
+`prt-zot`, `prt-oci-publish`, `prt-envoy`, `prt-observability` и `prt-kyverno`.
+Каждый использует свой Issuer и роль подписи с ограниченными именами.
+Значения `kindAdmission=true` и `kindZotTrust=true` применимы к экземплярам
+в `prt-openbao` и `prt-zot` соответственно. Доверие к рабочему TLS сервера
+и открытые цепочки PKI публикуются в `openbao-ca` и `openbao-pki`
+пространства `prt-openbao` при первой инициализации.
 
 Установка ждёт завершения Job `bao-certificates-verify`. Kubernetes запускает его,
 когда необходимые `tls.crt` доступны для проекции. Job проверяет локальные

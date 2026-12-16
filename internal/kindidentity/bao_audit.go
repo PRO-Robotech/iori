@@ -24,19 +24,11 @@ const (
 	baoAuditMaxBodyBytes = 64 << 10
 )
 
-// AuditBaoFoundation checks the platform KV configuration and the technical
-// Kubernetes authentication roles readable by the FoundationAuditor policy.
-// The local OpenBao Agent supplies the auditor's token through its API proxy.
-func AuditBaoFoundation(ctx context.Context) error {
-	return auditBaoFoundation(ctx, baoAuditSocket)
-}
+var errBaoAuditNotFound = errors.New("HTTP 404")
 
-func auditBaoFoundation(ctx context.Context, socket string) error {
+func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 	defer cancel()
-
-	client := newAuditAgentClient(socket)
-	defer client.CloseIdleConnections()
 
 	var problems []error
 	config, err := readBaoAudit(ctx, client, FoundationKVConfigPath)
@@ -45,6 +37,7 @@ func auditBaoFoundation(ctx context.Context, socket string) error {
 	} else if config["cas_required"] != true {
 		problems = append(problems, fmt.Errorf("OpenBao foundation %s: cas_required must be true", FoundationKVConfigPath))
 	}
+	canCreate := roleWriter != nil && len(problems) == 0
 
 	for _, expected := range baoFoundationAuditRoles() {
 		if ctx.Err() != nil {
@@ -52,6 +45,15 @@ func auditBaoFoundation(ctx context.Context, socket string) error {
 		}
 		path := expected.role.Path()
 		actual, err := readBaoAudit(ctx, client, path)
+		if canCreate && expected.createIfAbsent && errors.Is(err, errBaoAuditNotFound) && ctx.Err() == nil {
+			writeErr := createBaoFoundationRole(ctx, roleWriter, expected.role)
+			// A competing reconciliation or lost reply is acceptable only
+			// after the read-only Agent confirms the exact installed role.
+			actual, err = readBaoAudit(ctx, client, path)
+			if err != nil {
+				err = errors.Join(writeErr, err)
+			}
+		}
 		if err != nil {
 			problems = append(problems, err)
 			continue
@@ -64,29 +66,24 @@ func auditBaoFoundation(ctx context.Context, socket string) error {
 }
 
 type baoAuditRole struct {
-	role     FoundationRole
-	audience string
-	ttl      int
+	role           FoundationRole
+	audience       string
+	ttl            int
+	createIfAbsent bool
 }
 
 func baoFoundationAuditRoles() []baoAuditRole {
 	var roles []baoAuditRole
-	for _, consumer := range FoundationConsumers() {
-		roles = append(roles,
-			baoAuditRole{consumer.Reader, consumer.Reader.Audience(), FoundationTokenTTLSeconds},
-			baoAuditRole{consumer.Initializer, consumer.Initializer.Audience(), FoundationTokenTTLSeconds},
-		)
+	for _, role := range foundationConsumerRoles() {
+		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds, createIfAbsent: true})
 	}
-	proxy := FoundationProxyReader().Role
-	roles = append(roles, baoAuditRole{proxy, proxy.Audience(), FoundationTokenTTLSeconds})
-	oauth := foundationOAuthInitializer()
-	roles = append(roles, baoAuditRole{oauth, oauth.Audience(), FoundationTokenTTLSeconds})
-	controller := authorizationControllerRole()
-	roles = append(roles, baoAuditRole{controller, controller.Audience(), FoundationTokenTTLSeconds})
+	for _, role := range []FoundationRole{FoundationProxyReader().Role, foundationOAuthInitializer(), authorizationControllerRole()} {
+		roles = append(roles, baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds})
+	}
 	for _, issuer := range kindPKIRoles {
 		name := "bao-" + issuer.name
 		role := FoundationRole{Name: name, Namespace: issuer.namespace, ServiceAccount: name}
-		roles = append(roles, baoAuditRole{role, "vault://" + role.Namespace + "/" + name, 60})
+		roles = append(roles, baoAuditRole{role: role, audience: "vault://" + role.Namespace + "/" + name, ttl: 60})
 	}
 	return roles
 }
@@ -145,8 +142,11 @@ func readBaoAudit(ctx context.Context, client *http.Client, path string) (map[st
 		return nil, fmt.Errorf("OpenBao foundation %s: Agent request failed", path)
 	}
 	defer response.Body.Close()
-	if path == platformHumanRolePath && response.StatusCode == http.StatusNotFound {
-		return nil, errPlatformRoleMissing
+	if response.StatusCode == http.StatusNotFound {
+		if path == platformHumanRolePath {
+			return nil, errPlatformRoleMissing
+		}
+		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditNotFound)
 	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("OpenBao foundation %s: HTTP %d", path, response.StatusCode)

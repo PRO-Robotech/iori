@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import json
 from pathlib import Path
 import subprocess
 import unittest
@@ -23,6 +24,8 @@ AGENT_CONFIG_DIR = "/etc/iori/bao-agent"
 AUTH_DIR = "/var/run/iori/bao-agent-auth"
 TRUST_DIR = "/etc/iori/openbao-trust"
 SOCKET_DIR = "/var/run/iori/bao-agent"
+WRITER_ROLE = "openbao-platform-role-writer"
+WRITER_SOCKET_DIR = "/var/run/iori/bao-role-writer"
 LABELS = {
     "app.kubernetes.io/name": RELEASE,
     "app.kubernetes.io/instance": RELEASE,
@@ -49,7 +52,7 @@ class ControllerChartTest(unittest.TestCase):
         cls.by_kind = {resource["kind"]: resource for resource in cls.resources}
         cls.template = cls.by_kind["Deployment"]["spec"]["template"]
         cls.pod = cls.template["spec"]
-        cls.agent, = cls.pod["initContainers"]
+        cls.agent, cls.writer_agent = cls.pod["initContainers"]
         cls.controller, = cls.pod["containers"]
 
     def test_release_has_no_kubernetes_privileges_or_public_endpoint(self):
@@ -68,63 +71,81 @@ class ControllerChartTest(unittest.TestCase):
         self.assertEqual(self.pod["serviceAccountName"], RELEASE)
 
     def test_agent_proxy_uses_only_its_private_identity_and_public_trust(self):
-        self.assertEqual(self.agent["image"], AGENT_IMAGE)
-        self.assertEqual(self.agent["restartPolicy"], "Always")
-        self.assertEqual(self.agent["command"], ["/usr/bin/bao"])
-        self.assertEqual(self.agent["args"], ["agent", f"-config={AGENT_CONFIG_DIR}/agent.hcl"])
-        self.assertCountEqual(self.agent["volumeMounts"], [
-            {"name": "agent-config", "mountPath": AGENT_CONFIG_DIR, "readOnly": True},
-            {"name": "openbao-trust", "mountPath": TRUST_DIR, "readOnly": True},
-            {"name": "agent-auth", "mountPath": AUTH_DIR, "readOnly": True},
-            {"name": "agent-socket", "mountPath": SOCKET_DIR},
-        ])
-        self.assertCountEqual(self.pod["volumes"], [
+        volumes = [
             {"name": "agent-config", "configMap": {
-                "name": CONFIG, "items": [{"key": "agent.hcl", "path": "agent.hcl"}],
+                "name": CONFIG, "items": [
+                    {"key": "agent.hcl", "path": "agent.hcl"},
+                    {"key": "role-writer.hcl", "path": "role-writer.hcl"},
+                ],
             }},
             {"name": "openbao-trust", "configMap": {
                 "name": "openbao-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}],
             }},
-            {"name": "agent-auth", "projected": {"defaultMode": 0o440, "sources": [
-                {"serviceAccountToken": {
-                    "audience": f"iori://kind/{RELEASE}", "expirationSeconds": 600, "path": "token",
-                }},
-            ]}},
-            {"name": "agent-socket", "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
-        ])
-        for container in (self.agent, self.controller):
+        ]
+        for container, name, role, config, auth, socket, directory in (
+            (self.agent, "openbao-agent", RELEASE, "agent.hcl", "agent-auth", "agent-socket", SOCKET_DIR),
+            (self.writer_agent, "openbao-role-writer-agent", WRITER_ROLE, "role-writer.hcl",
+             "role-writer-auth", "role-writer-socket", WRITER_SOCKET_DIR),
+        ):
+            with self.subTest(agent=name):
+                self.assertEqual(container["name"], name)
+                self.assertEqual(container["image"], AGENT_IMAGE)
+                self.assertEqual(container["restartPolicy"], "Always")
+                self.assertEqual(container["command"], ["/usr/bin/bao"])
+                self.assertEqual(container["args"], ["agent", f"-config={AGENT_CONFIG_DIR}/{config}"])
+                self.assertCountEqual(container["volumeMounts"], [
+                    {"name": "agent-config", "mountPath": AGENT_CONFIG_DIR, "readOnly": True},
+                    {"name": "openbao-trust", "mountPath": TRUST_DIR, "readOnly": True},
+                    {"name": auth, "mountPath": AUTH_DIR, "readOnly": True},
+                    {"name": socket, "mountPath": directory},
+                ])
+                volumes.extend([
+                    {"name": auth, "projected": {"defaultMode": 0o440, "sources": [
+                        {"serviceAccountToken": {
+                            "audience": f"iori://kind/{role}", "expirationSeconds": 600, "path": "token",
+                        }},
+                    ]}},
+                    {"name": socket, "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}},
+                ])
+        self.assertCountEqual(self.pod["volumes"], volumes)
+        for container in (self.agent, self.writer_agent, self.controller):
             self.assertNotIn("env", container)
             self.assertNotIn("envFrom", container)
 
-    def test_agent_configuration_uses_a_single_forced_unix_proxy(self):
+    def test_each_agent_configuration_uses_its_own_forced_unix_proxy(self):
         data = self.by_kind["ConfigMap"]["data"]
-        self.assertEqual(list(data), ["agent.hcl"])
-        hcl = data["agent.hcl"]
-        for line in (
-            'log_level = "warn"',
-            'address = "https://openbao.prt-openbao.svc.cluster.local:8200"',
-            f'ca_cert = "{TRUST_DIR}/ca.crt"',
-            'mount_path = "auth/k8s-kind"',
-            'method "kubernetes" {',
-            f'role = "{RELEASE}"',
-            f'token_path = "{AUTH_DIR}/token"',
-            'api_proxy {',
-            'use_auto_auth_token = "force"',
-            'listener "unix" {',
-            f'address = "{SOCKET_DIR}/auditor.sock"',
-            'socket_mode = "0600"',
-            'socket_user = "65532"',
-            'socket_group = "65532"',
-            "tls_disable = true",
-            "require_request_header = true",
+        self.assertCountEqual(list(data), ["agent.hcl", "role-writer.hcl"])
+        for config, role, socket in (
+            ("agent.hcl", RELEASE, f"{SOCKET_DIR}/auditor.sock"),
+            ("role-writer.hcl", WRITER_ROLE, f"{WRITER_SOCKET_DIR}/writer.sock"),
         ):
-            with self.subTest(line=line):
-                self.assertIn(line, [entry.strip() for entry in hcl.splitlines()])
-        self.assertEqual(hcl.count("listener "), 1)
-        self.assertNotRegex(hcl, r"\b(cache|sink|template|exec|tls_skip_verify)\b")
+            hcl = data[config]
+            for line in (
+                'log_level = "warn"',
+                'address = "https://openbao.prt-openbao.svc.cluster.local:8200"',
+                f'ca_cert = "{TRUST_DIR}/ca.crt"',
+                'mount_path = "auth/k8s-kind"',
+                'method "kubernetes" {',
+                f'role = "{role}"',
+                f'token_path = "{AUTH_DIR}/token"',
+                'api_proxy {',
+                'use_auto_auth_token = "force"',
+                'listener "unix" {',
+                f'address = "{socket}"',
+                'socket_mode = "0600"',
+                'socket_user = "65532"',
+                'socket_group = "65532"',
+                "tls_disable = true",
+                "require_request_header = true",
+            ):
+                with self.subTest(config=config, line=line):
+                    self.assertIn(line, [entry.strip() for entry in hcl.splitlines()])
+            self.assertEqual(hcl.count("listener "), 1)
+            self.assertNotRegex(hcl, r"\b(cache|sink|template|exec|tls_skip_verify)\b")
+        checksum_input = json.dumps([data["agent.hcl"], data["role-writer.hcl"]], separators=(",", ":"))
         self.assertEqual(
             self.template["metadata"]["annotations"]["checksum/agent-config"],
-            hashlib.sha256(hcl.encode()).hexdigest(),
+            hashlib.sha256(checksum_input.encode()).hexdigest(),
         )
 
     def test_controller_probes_reconciliation_and_uses_the_socket_only(self):
@@ -133,6 +154,7 @@ class ControllerChartTest(unittest.TestCase):
         self.assertNotIn("command", self.controller)
         self.assertEqual(self.controller["volumeMounts"], [
             {"name": "agent-socket", "mountPath": SOCKET_DIR, "readOnly": True},
+            {"name": "role-writer-socket", "mountPath": WRITER_SOCKET_DIR, "readOnly": True},
         ])
         self.assertEqual(self.controller["ports"], [
             {"name": "http", "containerPort": 8080, "protocol": "TCP"},
@@ -148,7 +170,7 @@ class ControllerChartTest(unittest.TestCase):
         })
         for field in ("hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"):
             self.assertFalse(self.pod.get(field))
-        for container in (self.agent, self.controller):
+        for container in (self.agent, self.writer_agent, self.controller):
             self.assertEqual(container["securityContext"], {
                 "allowPrivilegeEscalation": False,
                 "readOnlyRootFilesystem": True,

@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -105,6 +108,14 @@ func FoundationConsumers() []FoundationConsumer {
 	}
 }
 
+func foundationConsumerRoles() []FoundationRole {
+	var roles []FoundationRole
+	for _, consumer := range FoundationConsumers() {
+		roles = append(roles, consumer.Reader, consumer.Initializer)
+	}
+	return roles
+}
+
 func foundationConsumer(namespace, serviceAccount string, keys ...platformsecrets.Key) FoundationConsumer {
 	service := strings.TrimPrefix(namespace, "prt-")
 	return FoundationConsumer{
@@ -124,6 +135,11 @@ func FoundationProxyReader() FoundationKeyReader {
 func FoundationAuditor() FoundationRole {
 	const name = "openbao-platform-controller"
 	return FoundationRole{Name: name, Namespace: "prt-openbao", ServiceAccount: name}
+}
+
+func foundationRoleWriter() FoundationRole {
+	auditor := FoundationAuditor()
+	return FoundationRole{Name: "openbao-platform-role-writer", Namespace: auditor.Namespace, ServiceAccount: auditor.ServiceAccount}
 }
 
 func foundationOAuthInitializer() FoundationRole {
@@ -214,8 +230,8 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 		if consumer.Reader.Name == "iori-reader" {
 			readerRules = append(readerRules, foundationOAuthRules(false)...)
 		}
-		writes = append(writes, foundationRoleWrites(consumer.Reader, readerRules)...)
-		writes = append(writes, foundationRoleWrites(consumer.Initializer, initializerRules)...)
+		writes = append(writes, foundationRolePolicyWrite(consumer.Reader, readerRules))
+		writes = append(writes, foundationRolePolicyWrite(consumer.Initializer, initializerRules))
 		auditRules = append(auditRules,
 			foundationACLRule{path: consumer.Reader.Path()},
 			foundationACLRule{path: consumer.Initializer.Path()},
@@ -236,6 +252,12 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	for _, name := range FoundationIssuerRoleNames() {
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + name})
 	}
+	writer := foundationRoleWriter()
+	writerPolicy, err := foundationRoleWriterPolicy(writer)
+	if err != nil {
+		return nil, err
+	}
+	writes = append(writes, writerPolicy, foundationAuthRoleWrite(writer))
 	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
 
 	plan := make([]baoRequest, 0, len(writes))
@@ -268,6 +290,10 @@ func foundationSecretRules(role FoundationRole, keys []platformsecrets.Key, init
 }
 
 func foundationRoleWrites(role FoundationRole, rules []foundationACLRule) []foundationWrite {
+	return []foundationWrite{foundationRolePolicyWrite(role, rules), foundationAuthRoleWrite(role)}
+}
+
+func foundationRolePolicyWrite(role FoundationRole, rules []foundationACLRule) foundationWrite {
 	var policy strings.Builder
 	for _, rule := range rules {
 		capabilities := `"read"`
@@ -277,18 +303,59 @@ func foundationRoleWrites(role FoundationRole, rules []foundationACLRule) []foun
 		fmt.Fprintf(&policy, "path %q { capabilities = [%s] }\n", rule.path, capabilities)
 	}
 
-	return []foundationWrite{
-		{"sys/policies/acl/" + role.Name, map[string]string{"policy": policy.String()}},
-		{role.Path(), foundationRoleConfig{
-			Names:                []string{role.ServiceAccount},
-			Namespaces:           []string{role.Namespace},
-			Audience:             role.Audience(),
-			AliasNameSource:      FoundationTokenAliasSource,
-			TokenPolicies:        []string{role.Name},
-			TokenNoDefaultPolicy: true,
-			TokenTTL:             FoundationTokenTTLSeconds,
-			TokenMaxTTL:          FoundationTokenTTLSeconds,
-			TokenType:            FoundationTokenType,
-		}},
+	return foundationWrite{"sys/policies/acl/" + role.Name, map[string]string{"policy": policy.String()}}
+}
+
+func foundationAuthRoleWrite(role FoundationRole) foundationWrite {
+	return foundationWrite{role.Path(), foundationRoleConfig{
+		Names:                []string{role.ServiceAccount},
+		Namespaces:           []string{role.Namespace},
+		Audience:             role.Audience(),
+		AliasNameSource:      FoundationTokenAliasSource,
+		TokenPolicies:        []string{role.Name},
+		TokenNoDefaultPolicy: true,
+		TokenTTL:             FoundationTokenTTLSeconds,
+		TokenMaxTTL:          FoundationTokenTTLSeconds,
+		TokenType:            FoundationTokenType,
+	}}
+}
+
+// OpenBao checks ACL parameters before the auth backend converts singleton
+// strings to lists and parses durations and booleans. Using strings on the
+// wire makes each permitted value an exact ACL match.
+func foundationRoleCreateParameters(role FoundationRole) map[string]string {
+	ttl := strconv.Itoa(FoundationTokenTTLSeconds) + "s"
+	return map[string]string{
+		"bound_service_account_names":      role.ServiceAccount,
+		"bound_service_account_namespaces": role.Namespace,
+		"audience":                         role.Audience(),
+		"alias_name_source":                FoundationTokenAliasSource,
+		"token_policies":                   role.Name,
+		"token_no_default_policy":          "true",
+		"token_ttl":                        ttl,
+		"token_max_ttl":                    ttl,
+		"token_type":                       FoundationTokenType,
 	}
+}
+
+func foundationRoleWriterPolicy(writer FoundationRole) (foundationWrite, error) {
+	type createRule struct {
+		Capabilities []string            `json:"capabilities"`
+		Required     []string            `json:"required_parameters"`
+		Allowed      map[string][]string `json:"allowed_parameters"`
+	}
+	paths := make(map[string]createRule)
+	for _, role := range foundationConsumerRoles() {
+		parameters := foundationRoleCreateParameters(role)
+		allowed := make(map[string][]string, len(parameters))
+		for name, value := range parameters {
+			allowed[name] = []string{value}
+		}
+		paths[role.Path()] = createRule{[]string{"create"}, slices.Sorted(maps.Keys(parameters)), allowed}
+	}
+	policy, err := json.Marshal(map[string]any{"path": paths})
+	if err != nil {
+		return foundationWrite{}, fmt.Errorf("encode OpenBao role writer ACL: %w", err)
+	}
+	return foundationWrite{"sys/policies/acl/" + writer.Name, map[string]string{"policy": string(policy)}}, nil
 }

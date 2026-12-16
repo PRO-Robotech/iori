@@ -212,6 +212,10 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		name, namespace, authority, cn string
 		dns, uris                      []string
 	}{
+		{"cnpg-webhook", "prt-cnpg", "cnpg-webhook", "", []string{"cnpg-webhook-service.prt-cnpg.svc", "cnpg-webhook-service.prt-cnpg.svc.cluster.local"}, []string{}},
+		{"kyverno-admission", "prt-kyverno", "kyverno-admission", "", []string{"iori-kyverno-svc", "iori-kyverno-svc.prt-kyverno", "iori-kyverno-svc.prt-kyverno.svc", "iori-kyverno-svc.prt-kyverno.svc.cluster.local"}, []string{}},
+		{"kyverno-cleanup", "prt-kyverno", "kyverno-cleanup", "", []string{"kyverno-cleanup-controller", "kyverno-cleanup-controller.prt-kyverno", "kyverno-cleanup-controller.prt-kyverno.svc", "kyverno-cleanup-controller.prt-kyverno.svc.cluster.local"}, []string{}},
+		{"victoria-webhook", "prt-observability", "victoria-webhook", "", []string{"iori-victoria-operator", "iori-victoria-operator.prt-observability", "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"}, []string{}},
 		{"kaname-server", "prt-kaname", "kaname-server", "", []string{"kaname", "kaname-internal", "kaname-internal.prt-kaname.svc", "kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kaname"}},
 		{"kaname-internal", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"}},
 		{"kaname-login-edge", "prt-kaname", "kaname-login-edge", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"}},
@@ -376,6 +380,8 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		keyType, keyBits := "ec", 256
 		if profile.authority == "iori-signing" {
 			keyType, keyBits = "ed25519", 0
+		} else if profile.name == "victoria-webhook" {
+			keyType, keyBits = "rsa", 2048
 		}
 		domains := profile.dns
 		if profile.cn != "" {

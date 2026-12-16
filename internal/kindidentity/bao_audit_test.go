@@ -23,6 +23,12 @@ const (
 	baoAuditTestReaderPath = baoAuditTestRolePrefix + "iori-reader"
 )
 
+func auditBaoTestSocket(ctx context.Context, socket string) error {
+	client := newAuditAgentClient(socket)
+	defer client.CloseIdleConnections()
+	return auditBaoFoundation(ctx, client, nil)
+}
+
 func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
 	for _, name := range []string{"HTTP_PROXY", "BAO_ADDR", "BAO_AGENT_ADDR", "VAULT_ADDR", "BAO_TOKEN", "VAULT_TOKEN"} {
 		t.Setenv(name, "http://unexpected.invalid")
@@ -54,7 +60,7 @@ func TestBaoFoundationAuditReadsOnlyApprovedConfiguration(t *testing.T) {
 		}
 		writeBaoAuditTestRole(w, role.data())
 	})
-	if err := auditBaoFoundation(t.Context(), socket); err != nil {
+	if err := auditBaoTestSocket(t.Context(), socket); err != nil {
 		t.Fatal(err)
 	}
 	mu.Lock()
@@ -100,7 +106,7 @@ func TestBaoFoundationAuditRejectsRoleDrift(t *testing.T) {
 				}
 				serveCorrectBaoAuditTestData(w, r)
 			})
-			err := auditBaoFoundation(t.Context(), socket)
+			err := auditBaoTestSocket(t.Context(), socket)
 			if err == nil || !strings.Contains(err.Error(), "auth/k8s-kind/role/iori-reader") ||
 				!strings.Contains(err.Error(), tc.field) || strings.Contains(err.Error(), "private-response") {
 				t.Fatalf("unexpected role audit result %v", err)
@@ -147,7 +153,7 @@ func TestBaoFoundationAuditRejectsKVDriftAndUnreadableConfig(t *testing.T) {
 				w.WriteHeader(tc.code)
 				fmt.Fprint(w, tc.body)
 			})
-			err := auditBaoFoundation(t.Context(), socket)
+			err := auditBaoTestSocket(t.Context(), socket)
 			if err == nil || !strings.Contains(err.Error(), strings.TrimPrefix(path, "/v1/")) ||
 				!strings.Contains(err.Error(), tc.reason) || strings.Contains(err.Error(), "private-response") {
 				t.Fatalf("unexpected config audit result %v", err)
@@ -166,7 +172,7 @@ func TestBaoFoundationAuditHonorsCancellation(t *testing.T) {
 		cancel()
 		<-r.Context().Done()
 	})
-	if err := auditBaoFoundation(ctx, socket); !errors.Is(err, context.Canceled) {
+	if err := auditBaoTestSocket(ctx, socket); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation, got %v", err)
 	}
 }
@@ -186,6 +192,10 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"iori-proxy-reader":                            {"iori-proxy-reader", "iori-proxy", "prt-iori", "iori://kind/iori-proxy-reader", 300},
 	"iori-oauth-initializer":                       {"iori-oauth-initializer", "iori-oauth-initializer", "prt-iori", "iori://kind/iori-oauth-initializer", 300},
 	"openbao-authorization-controller":             {"openbao-authorization-controller", "openbao-authorization-controller", "prt-openbao", "iori://kind/openbao-authorization-controller", 300},
+	"bao-cnpg-webhook":                             {"bao-cnpg-webhook", "bao-cnpg-webhook", "prt-cnpg", "vault://prt-cnpg/bao-cnpg-webhook", 60},
+	"bao-kyverno-admission":                        {"bao-kyverno-admission", "bao-kyverno-admission", "prt-kyverno", "vault://prt-kyverno/bao-kyverno-admission", 60},
+	"bao-kyverno-cleanup":                          {"bao-kyverno-cleanup", "bao-kyverno-cleanup", "prt-kyverno", "vault://prt-kyverno/bao-kyverno-cleanup", 60},
+	"bao-victoria-webhook":                         {"bao-victoria-webhook", "bao-victoria-webhook", "prt-observability", "vault://prt-observability/bao-victoria-webhook", 60},
 	"bao-kaname-server":                            {"bao-kaname-server", "bao-kaname-server", "prt-kaname", "vault://prt-kaname/bao-kaname-server", 60},
 	"bao-kaname-internal":                          {"bao-kaname-internal", "bao-kaname-internal", "prt-iori", "vault://prt-iori/bao-kaname-internal", 60},
 	"bao-kaname-login-edge":                        {"bao-kaname-login-edge", "bao-kaname-login-edge", "prt-kaname", "vault://prt-kaname/bao-kaname-login-edge", 60},

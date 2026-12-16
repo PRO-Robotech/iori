@@ -20,12 +20,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/kanamepublication"
 	"github.com/PRO-Robotech/iori/internal/kindadmissioncert"
+	"github.com/PRO-Robotech/iori/internal/kindbaotls"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kindzottrust"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook|kaname-migrate> | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <verify-bao-certificates|wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile> NAMESPACE | iori-adapter <kind-admission-cert|kind-zot-trust> sync|ready | iori-adapter kaname-serve serve"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook|kaname-migrate> | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <verify-bao-certificates|wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter <kind-admission-cert|kind-zot-trust> sync|ready | iori-adapter kaname-serve serve"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -48,6 +49,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	mode := args[0]
 	if mode == "application-publisher" || mode == "install-application-publisher" || mode == "publish-application" {
 		return runApplicationPublisher(ctx, args, stderr)
+	}
+	if mode == "openbao-tls" {
+		return runOpenBaoTLS(ctx, args, stderr)
 	}
 	if mode == "kind-admission-cert" || mode == "kind-zot-trust" {
 		if len(args) != 2 || (args[1] != "sync" && args[1] != "ready") {
@@ -75,7 +79,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if mode == "verify-bao-certificates" || mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" || mode == "publish-cnpg-profile" {
+	if mode == "verify-bao-certificates" || mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" || mode == "publish-cnpg-profile" || mode == "publish-kyverno-profile" {
 		if len(args) != 2 {
 			fmt.Fprintln(stderr, "usage: iori-adapter "+mode+" NAMESPACE")
 			return 2
@@ -88,10 +92,15 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = kindidentity.WaitForPlatformKeyConsumer(attempt, args[1])
 		case "initialize-platform-keys":
 			err = kindidentity.InitializePlatformKeys(attempt, args[1])
+		case "publish-kyverno-profile":
+			err = kindidentity.PublishKyvernoProfile(attempt, args[1])
 		case "publish-cnpg-profile":
 			err = kindidentity.PublishCNPGProfile(attempt, args[1])
 		default:
 			err = kindidentity.VerifyBaoCertificates(attempt, args[1])
+			if err == nil && args[1] == "prt-openbao" {
+				err = kindbaotls.Verify(attempt)
+			}
 		}
 		if err != nil {
 			fmt.Fprintln(stderr, err)

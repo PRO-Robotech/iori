@@ -21,6 +21,9 @@ import (
 )
 
 const (
+	OpenBaoServerName      = "openbao.prt-openbao.svc.cluster.local"
+	OpenBaoBootstrapOrigin = "https://127.0.0.1:8216"
+
 	openBaoNamespace = "prt-openbao"
 	shamirName       = "openbao-shamir"
 	secretCollection = "/api/v1/namespaces/" + openBaoNamespace + "/secrets"
@@ -70,7 +73,7 @@ func OpenBaoPostStart(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	bao := baoClient{"https://127.0.0.1:8200", newAPIClient(roots, "openbao.prt-openbao.svc.cluster.local")}
+	bao := baoClient{OpenBaoBootstrapOrigin, newAPIClient(roots, OpenBaoServerName)}
 	bao.http.Timeout = 20 * time.Second
 	defer bao.http.CloseIdleConnections()
 	if err := bao.start(ctx, api, func() (initialSetup, error) {
@@ -98,7 +101,27 @@ func OpenBaoPostStart(ctx context.Context) error {
 	}); err != nil {
 		return err
 	}
-	return api.publishOpenBaoCA(ctx, ca)
+	pki, err := api.readPublicTrust(ctx, "openbao-pki")
+	if err != nil {
+		return err
+	}
+	if !pki.Immutable {
+		return errors.New("OpenBao public PKI was not sealed")
+	}
+	now := time.Now()
+	root, err := kindRoot(pki.Data["root.crt"], now)
+	if err != nil {
+		return err
+	}
+	const authority = "openbao-server"
+	issuer := pki.Data[authority+".ca.crt"]
+	if _, err := kindIntermediate(root, issuer, authority, now); err != nil {
+		return err
+	}
+	if err := api.publishOpenBaoCA(ctx, []byte(issuer)); err != nil {
+		return err
+	}
+	return api.publishPublicTrust(ctx, "openbao-bootstrap-ca", map[string]string{"ca.crt": string(ca)})
 }
 
 // Never return the HTTP payload or transport diagnostics. The init and

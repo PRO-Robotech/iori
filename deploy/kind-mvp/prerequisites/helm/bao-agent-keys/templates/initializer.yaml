@@ -13,6 +13,13 @@
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
   {{- fail "bao-agent-keys.adapterImage must be pinned by sha256 digest" -}}
 {{- end -}}
+{{- $envoyImage := .Values.envoyGatewayImage -}}
+{{- if and $envoy (not (and (kindIs "string" $envoyImage) (regexMatch `^[^/@[:space:]]+/[^@[:space:]]+@sha256:[a-f0-9]{64}$` $envoyImage))) -}}
+  {{- fail "bao-agent-keys.envoyGatewayImage must be a registry-qualified image pinned by sha256 digest in prt-envoy" -}}
+{{- end -}}
+{{- if and $envoy (hasSuffix "@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd" $envoyImage) -}}
+  {{- fail "bao-agent-keys.envoyGatewayImage must support the Envoy HMAC file" -}}
+{{- end -}}
 {{- $ca := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" | default dict -}}
 {{- $caMeta := $ca.metadata | default dict -}}
 {{- $caAnnotations := $caMeta.annotations | default dict -}}
@@ -74,6 +81,9 @@ metadata:
 immutable: true
 data:
   ca.crt: {{ $pem | quote }}
+  {{- if $envoy }}
+  envoy-image: {{ $envoyImage | quote }}
+  {{- end }}
   agent.hcl: |
     log_level = "warn"
 
@@ -107,6 +117,86 @@ data:
       tls_disable = true
       require_request_header = true
     }
+{{- if $envoy }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bao-agent-keys-envoy-reader
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  ca.crt: {{ $pem | quote }}
+  agent.hcl: |
+    log_level = "warn"
+    exit_after_auth = true
+
+    vault {
+      address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+      ca_cert = "/etc/iori-openbao-agent/ca.crt"
+    }
+
+    auto_auth {
+      method "kubernetes" {
+        mount_path = "auth/k8s-kind"
+        config = {
+          role = "envoy-reader"
+          token_path = "/etc/iori-openbao-identity/token"
+        }
+      }
+    }
+
+    template_config {
+      exit_on_retry_failure = true
+    }
+
+    {{- $decode := `{{ $value := .Data.data.value }}{{ $raw := base64Decode $value }}{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (ne (len $raw) 32) (ne (base64Encode $raw) $value) }}{{ sprig_fail "invalid Envoy HMAC key version or encoding" }}{{ end }}{{ $raw }}` }}
+    template {
+      destination = "/run/iori/envoy-hmac/hmac-secret"
+      contents = {{ printf "{{ with secret %q }}%s{{ end }}" "platform-secrets/data/prt-envoy/envoy-oidc/v1" $decode | quote }}
+      create_dest_dirs = false
+      error_on_missing_key = true
+      perms = "0400"
+      backup = false
+    }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-envoy-hmac-image
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [apps]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [deployments]
+        scope: Namespaced
+  matchConditions:
+    - name: installed-envoy-gateway
+      expression: request.namespace == 'prt-envoy' && object.metadata.name == 'envoy-gateway'
+  validations:
+    - expression: >-
+        object.spec.template.spec.containers.exists(container,
+        container.name == 'envoy-gateway' && container.image == {{ $envoyImage | toJson }})
+      message: The Envoy Gateway image must use the digest selected by bao-agent-keys for HMAC file support.
+      reason: Forbidden
+    - expression: >-
+        has(object.spec.template.spec.volumes) && object.spec.template.spec.volumes.exists(volume,
+        volume.name == 'envoy-hmac' && has(volume.emptyDir) && volume.emptyDir.medium == 'Memory')
+      message: The Envoy Gateway HMAC volume must be backed by memory.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-envoy-hmac-image
+spec:
+  policyName: iori-envoy-hmac-image
+  validationActions: [Deny]
+{{- end }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -143,7 +233,7 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
   name: {{ $name }}
-{{- if or .Release.IsInstall $envoy }}
+{{- if .Release.IsInstall }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -152,17 +242,12 @@ metadata:
   namespace: {{ $namespace }}
   labels:
     app.kubernetes.io/name: {{ $name }}
-  {{- if $envoy }}
-  annotations:
-    helm.sh/hook: post-install
-    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
-  {{- end }}
 spec:
   # The second Pod receives a new Agent login and verifies the completed
   # reservation without creating any record or advancing a KV version.
   completions: 2
   parallelism: 1
-  activeDeadlineSeconds: {{ ternary 300 600 $envoy }}
+  activeDeadlineSeconds: 600
   backoffLimit: 2
   template:
     metadata:
@@ -280,4 +365,9 @@ spec:
                   items:
                     - key: ca.crt
                       path: ca.crt
+              {{- if $envoy }}
+              - configMap:
+                  name: {{ $configName }}
+                  items: [{key: envoy-image, path: envoy-image}]
+              {{- end }}
 {{- end }}

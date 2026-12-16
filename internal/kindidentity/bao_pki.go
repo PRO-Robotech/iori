@@ -41,6 +41,8 @@ type kindPKIRole struct {
 	dualTLS                    bool
 	ed25519                    bool
 	codeSigning                bool
+	// The pinned Victoria operator owns its Certificate and uses cert-manager's RSA default.
+	operatorRSA bool
 }
 
 var kindLaunchPublisherRole = kindPKIRole{
@@ -54,6 +56,10 @@ var kindApplicationPublisherRole = kindPKIRole{
 }
 
 var kindPKIRoles = [...]kindPKIRole{
+	{name: "cnpg-webhook", namespace: "prt-cnpg", authority: "cnpg-webhook", dns: []string{"cnpg-webhook-service.prt-cnpg.svc", "cnpg-webhook-service.prt-cnpg.svc.cluster.local"}},
+	{name: "kyverno-admission", namespace: "prt-kyverno", authority: "kyverno-admission", dns: []string{"iori-kyverno-svc", "iori-kyverno-svc.prt-kyverno", "iori-kyverno-svc.prt-kyverno.svc", "iori-kyverno-svc.prt-kyverno.svc.cluster.local"}},
+	{name: "kyverno-cleanup", namespace: "prt-kyverno", authority: "kyverno-cleanup", dns: []string{"kyverno-cleanup-controller", "kyverno-cleanup-controller.prt-kyverno", "kyverno-cleanup-controller.prt-kyverno.svc", "kyverno-cleanup-controller.prt-kyverno.svc.cluster.local"}},
+	{name: "victoria-webhook", namespace: "prt-observability", authority: "victoria-webhook", dns: []string{"iori-victoria-operator", "iori-victoria-operator.prt-observability", "iori-victoria-operator.prt-observability.svc", "iori-victoria-operator.prt-observability.svc.cluster.local"}, operatorRSA: true},
 	{name: "kaname-server", namespace: "prt-kaname", authority: "kaname-server", dns: []string{"kaname", "kaname-internal", "kaname-internal.prt-kaname.svc", "kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc", "kaname.prt-kaname.svc.cluster.local"}, uri: "spiffe://kaname.local/ns/prt-kaname/sa/kaname"},
 	{name: "kaname-internal", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway"},
 	{name: "kaname-login-edge", namespace: "prt-kaname", authority: "kaname-login-edge", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"},
@@ -397,6 +403,8 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 	keyType, keyBits := "ec", 256
 	if role.ed25519 {
 		keyType, keyBits = "ed25519", 0
+	} else if role.operatorRSA {
+		keyType, keyBits = "rsa", 2048
 	}
 	domains := append([]string{}, role.dns...)
 	uris := []string{}

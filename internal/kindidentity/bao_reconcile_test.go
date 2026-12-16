@@ -1,0 +1,186 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"net/http"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/nativecreate"
+)
+
+func TestBaoRoleReconcile(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		role           string
+		existingStatus int
+		casRequired    bool
+		writerStatus   int
+		writes         int32
+		errorContains  string
+	}{
+		{"cold install", "iori-reader", 404, true, 204, 1, ""},
+		{"concurrent creation confirmed", "kaname-reader", 404, true, 403, 1, ""},
+		{"already provisioned", "envoy-reader", 200, true, 0, 0, ""},
+		{"role drift", "iori-reader", 200, true, 0, 0, "audience"},
+		{"permission denied on read", "iori-reader", 403, true, 0, 0, "HTTP 403"},
+		{"CAS unavailable", "iori-reader", 404, false, 0, 0, "cas_required"},
+		{"missing role outside writer policy", "iori-proxy-reader", 404, true, 0, 0, "HTTP 404"},
+		{"create unconfirmed", "iori-reader", 404, true, 500, 1, "role creation HTTP 500"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes atomic.Int32
+			var created atomic.Bool
+			rolePath := baoAuditTestRolePrefix + tc.role
+			expected := baoAuditTestRoles[tc.role]
+			auditSocket := serveBaoAuditTestAgent(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet {
+					t.Error("non-GET request sent to the read-only Agent")
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				switch r.URL.Path {
+				case baoAuditTestKVPath:
+					fmt.Fprintf(w, `{"data":{"cas_required":%t}}`, tc.casRequired)
+				case rolePath:
+					if !created.Load() && tc.existingStatus != http.StatusOK {
+						w.WriteHeader(tc.existingStatus)
+						return
+					}
+					data := expected.data()
+					if tc.name == "role drift" {
+						data["audience"] = "changed"
+					}
+					writeBaoAuditTestRole(w, data)
+				default:
+					serveCorrectBaoAuditTestData(w, r)
+				}
+			})
+			writerSocket := serveBaoAuditTestAgent(t, func(w http.ResponseWriter, r *http.Request) {
+				writes.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != rolePath || r.URL.RawQuery != "" || r.Host != "localhost" ||
+					r.Header.Get("X-Vault-Request") != "true" || r.Header.Get("Content-Type") != "application/json" ||
+					r.Header.Get("X-Vault-Token") != "" || r.Header.Get("X-Vault-Namespace") != "" {
+					t.Error("unexpected role writer request")
+				}
+				want := map[string]string{
+					"bound_service_account_names":      expected.account,
+					"bound_service_account_namespaces": expected.namespace,
+					"audience":                         expected.audience,
+					"alias_name_source":                "serviceaccount_uid",
+					"token_policies":                   tc.role,
+					"token_no_default_policy":          "true",
+					"token_ttl":                        "300s",
+					"token_max_ttl":                    "300s",
+					"token_type":                       "batch",
+				}
+				var body map[string]string
+				if json.NewDecoder(r.Body).Decode(&body) != nil || !maps.Equal(body, want) {
+					t.Error("incorrect role writer parameters")
+				}
+				if tc.writerStatus == http.StatusNoContent || tc.writerStatus == http.StatusForbidden {
+					created.Store(true)
+				}
+				if tc.writerStatus == 0 {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				w.WriteHeader(tc.writerStatus)
+			})
+			auditor, writer := newAuditAgentClient(auditSocket), newAuditAgentClient(writerSocket)
+			defer auditor.CloseIdleConnections()
+			defer writer.CloseIdleConnections()
+			err := auditBaoFoundation(t.Context(), auditor, writer)
+			if tc.errorContains == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := auditBaoFoundation(t.Context(), auditor, writer); err != nil {
+					t.Fatalf("role verification on a second pass failed: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.errorContains) {
+				t.Fatalf("expected %q, got %v", tc.errorContains, err)
+			}
+			if got := writes.Load(); got != tc.writes {
+				t.Fatalf("got %d role writes, want %d", got, tc.writes)
+			}
+		})
+	}
+}
+
+func checkOpenBaoFoundationRoleWriter(t *testing.T, ctx context.Context, bao baoClient, root string) {
+	t.Helper()
+	writer := foundationRoleWriter()
+	tokenRequest := fmt.Appendf(nil, `{"policies":[%q],"no_default_policy":true,"ttl":"1m","type":"batch"}`, writer.Name)
+	var token struct {
+		Auth struct {
+			ClientToken string `json:"client_token"`
+		} `json:"auth"`
+	}
+	if err := bao.call(ctx, http.MethodPost, "auth/token/create", root, tokenRequest, &token); err != nil {
+		t.Fatal(err)
+	}
+	if token.Auth.ClientToken == "" {
+		t.Fatal("OpenBao did not issue the scoped role writer token")
+	}
+	expectHTTPError := func(t *testing.T, method, path, credential string, body []byte, status int) {
+		t.Helper()
+		err := bao.call(ctx, method, path, credential, body, nil)
+		if err == nil || !strings.HasSuffix(err.Error(), fmt.Sprintf("HTTP %d", status)) {
+			t.Fatalf("%s %s: want HTTP %d, got %v", method, path, status, err)
+		}
+	}
+	for _, role := range foundationConsumerRoles() {
+		t.Run(role.Name, func(t *testing.T) {
+			path := role.Path()
+			expectHTTPError(t, http.MethodGet, path, root, nil, http.StatusNotFound)
+			exact := foundationRoleCreateParameters(role)
+			for field, value := range map[string]string{"audience": "", "token_policies": "default"} {
+				wrong := maps.Clone(exact)
+				if value == "" {
+					delete(wrong, field)
+				} else {
+					wrong[field] = value
+				}
+				body, err := json.Marshal(wrong)
+				if err != nil {
+					t.Fatal(err)
+				}
+				expectHTTPError(t, http.MethodPost, path, token.Auth.ClientToken, body, http.StatusForbidden)
+			}
+			body, err := json.Marshal(exact)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := bao.call(ctx, http.MethodPost, path, token.Auth.ClientToken, body, nil); err != nil {
+				t.Fatal(err)
+			}
+			expectHTTPError(t, http.MethodPost, path, token.Auth.ClientToken, body, http.StatusForbidden)
+			expectHTTPError(t, http.MethodGet, path, token.Auth.ClientToken, nil, http.StatusForbidden)
+
+			var reply struct {
+				Data json.RawMessage `json:"data"`
+			}
+			if err := bao.call(ctx, http.MethodGet, path, root, nil, &reply); err != nil {
+				t.Fatal(err)
+			}
+			actual, err := nativecreate.DecodeObject(reply.Data)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := baoAuditRole{role: role, audience: role.Audience(), ttl: FoundationTokenTTLSeconds}
+			if fields := expected.differentFields(actual); len(fields) != 0 {
+				t.Fatalf("unexpected role fields: %v", fields)
+			}
+		})
+	}
+	expectHTTPError(t, http.MethodGet, FoundationKVConfigPath, token.Auth.ClientToken, nil, http.StatusForbidden)
+	expectHTTPError(t, http.MethodPost, writer.Path(), token.Auth.ClientToken, []byte("{}"), http.StatusForbidden)
+}

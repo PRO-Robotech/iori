@@ -9,6 +9,7 @@ import (
 	"maps"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -24,8 +25,8 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 22 {
-		t.Fatalf("got %d foundation requests, want 22", len(plan))
+	if len(plan) != 18 {
+		t.Fatalf("got %d foundation requests, want 18", len(plan))
 	}
 
 	checkFoundationRequest(t, plan[0], "sys/auth/k8s-kind", `{"type":"kubernetes"}`)
@@ -35,18 +36,17 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	checkFoundationRequest(t, plan[3], "platform-secrets/config", `{"cas_required":true}`)
 
 	services := []struct {
-		name           string
-		serviceAccount string
-		paths          []string
+		name  string
+		paths []string
 	}{
-		{"iori", "iori-api", []string{
+		{"iori", []string{
 			"prt-iori/preconditions/v1", "prt-iori/cursors/v1", "prt-iori/vault-digests/v1",
 			"prt-iori/cli-session/v1", "prt-iori/vault-route-body/v1",
 		}},
-		{"kaname", "kaname", []string{
+		{"kaname", []string{
 			"prt-kaname/jwks-encryption/v1", "prt-kaname/second-factor-encryption/v1",
 		}},
-		{"envoy", "envoy-gateway", []string{"prt-envoy/envoy-oidc/v1"}},
+		{"envoy", []string{"prt-envoy/envoy-oidc/v1"}},
 	}
 	for i, service := range services {
 		reader := make(map[string]string)
@@ -63,14 +63,13 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		}
 
 		t.Run(service.name, func(t *testing.T) {
-			start := 4 + i*4
-			namespace := "prt-" + service.name
-			checkFoundationRole(t, plan[start:start+2], service.name+"-reader", namespace, service.serviceAccount, reader)
-			checkFoundationRole(t, plan[start+2:start+4], service.name+"-initializer", namespace, service.serviceAccount+"-initializer", initializer)
+			start := 4 + i*2
+			checkFoundationPolicy(t, plan[start], service.name+"-reader", reader)
+			checkFoundationPolicy(t, plan[start+1], service.name+"-initializer", initializer)
 		})
 	}
 
-	checkFoundationRole(t, plan[16:18], "iori-proxy-reader", "prt-iori", "iori-proxy", map[string]string{
+	checkFoundationRole(t, plan[10:12], "iori-proxy-reader", "prt-iori", "iori-proxy", map[string]string{
 		"platform-secrets/data/prt-iori/vault-route-body/v1": `"read"`,
 	})
 	oauth := make(map[string]string)
@@ -81,8 +80,9 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 			oauth["platform-secrets/metadata/"+path] = `"read"`
 		}
 	}
-	checkFoundationRole(t, plan[18:20], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
-	checkFoundationRole(t, plan[20:22], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
+	checkFoundationRole(t, plan[12:14], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
+	checkFoundationRoleWriterPolicy(t, plan[14], plan[15])
+	checkFoundationRole(t, plan[16:18], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
 		"auth/k8s-kind/role/iori-oauth-initializer":                       `"read"`,
 		"auth/k8s-kind/role/openbao-authorization-controller":             `"read"`,
 		"platform-secrets/config":                                         `"read"`,
@@ -93,6 +93,10 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/envoy-reader":                                 `"read"`,
 		"auth/k8s-kind/role/envoy-initializer":                            `"read"`,
 		"auth/k8s-kind/role/iori-proxy-reader":                            `"read"`,
+		"auth/k8s-kind/role/bao-cnpg-webhook":                             `"read"`,
+		"auth/k8s-kind/role/bao-kyverno-admission":                        `"read"`,
+		"auth/k8s-kind/role/bao-kyverno-cleanup":                          `"read"`,
+		"auth/k8s-kind/role/bao-victoria-webhook":                         `"read"`,
 		"auth/k8s-kind/role/bao-kaname-server":                            `"read"`,
 		"auth/k8s-kind/role/bao-kaname-internal":                          `"read"`,
 		"auth/k8s-kind/role/bao-kaname-login-edge":                        `"read"`,
@@ -218,13 +222,19 @@ var foundationTestACLRule = regexp.MustCompile(`^path "([a-z0-9/-]+)" \{ capabil
 
 func checkFoundationRole(t *testing.T, requests []baoRequest, name, namespace, serviceAccount string, allowed map[string]string) {
 	t.Helper()
+	checkFoundationPolicy(t, requests[0], name, allowed)
+	checkFoundationRoleConfig(t, requests[1], name, namespace, serviceAccount)
+}
+
+func checkFoundationPolicy(t *testing.T, request baoRequest, name string, allowed map[string]string) {
+	t.Helper()
 	policyPath := "sys/policies/acl/" + name
-	if requests[0].Path != policyPath {
-		t.Fatalf("got policy path %q, want %q", requests[0].Path, policyPath)
+	if request.Path != policyPath {
+		t.Fatalf("got policy path %q, want %q", request.Path, policyPath)
 	}
 	var payload map[string]string
-	if err := json.Unmarshal(requests[0].Data, &payload); err != nil || len(payload) != 1 || payload["policy"] == "" {
-		t.Fatalf("invalid %s payload: %s", policyPath, requests[0].Data)
+	if err := json.Unmarshal(request.Data, &payload); err != nil || len(payload) != 1 || payload["policy"] == "" {
+		t.Fatalf("invalid %s payload: %s", policyPath, request.Data)
 	}
 
 	rules := make(map[string]string)
@@ -242,8 +252,11 @@ func checkFoundationRole(t *testing.T, requests []baoRequest, name, namespace, s
 	if !maps.Equal(rules, allowed) {
 		t.Errorf("got %s ACL %v, want %v", policyPath, rules, allowed)
 	}
+}
 
-	checkFoundationRequest(t, requests[1], "auth/k8s-kind/role/"+name, fmt.Sprintf(`{
+func checkFoundationRoleConfig(t *testing.T, request baoRequest, name, namespace, serviceAccount string) {
+	t.Helper()
+	checkFoundationRequest(t, request, "auth/k8s-kind/role/"+name, fmt.Sprintf(`{
 		"bound_service_account_names":[%q],
 		"bound_service_account_namespaces":[%q],
 		"audience":%q,
@@ -254,6 +267,52 @@ func checkFoundationRole(t *testing.T, requests []baoRequest, name, namespace, s
 		"token_max_ttl":300,
 		"token_type":"batch"
 	}`, serviceAccount, namespace, "iori://kind/"+name, name))
+}
+
+func checkFoundationRoleWriterPolicy(t *testing.T, request, role baoRequest) {
+	t.Helper()
+	const writer = "openbao-platform-role-writer"
+	checkFoundationRoleConfig(t, role, writer, "prt-openbao", "openbao-platform-controller")
+	if request.Path != "sys/policies/acl/"+writer {
+		t.Fatalf("unexpected role writer policy path %s", request.Path)
+	}
+	var payload map[string]string
+	var policy struct {
+		Path map[string]struct {
+			Capabilities []string            `json:"capabilities"`
+			Required     []string            `json:"required_parameters"`
+			Allowed      map[string][]string `json:"allowed_parameters"`
+		} `json:"path"`
+	}
+	if json.Unmarshal(request.Data, &payload) != nil || len(payload) != 1 ||
+		json.Unmarshal([]byte(payload["policy"]), &policy) != nil || len(policy.Path) != 6 {
+		t.Fatal("unexpected role writer policy")
+	}
+	for _, row := range []struct{ name, namespace, account string }{
+		{"iori-reader", "prt-iori", "iori-api"},
+		{"iori-initializer", "prt-iori", "iori-api-initializer"},
+		{"kaname-reader", "prt-kaname", "kaname"},
+		{"kaname-initializer", "prt-kaname", "kaname-initializer"},
+		{"envoy-reader", "prt-envoy", "envoy-gateway"},
+		{"envoy-initializer", "prt-envoy", "envoy-gateway-initializer"},
+	} {
+		path := policy.Path["auth/k8s-kind/role/"+row.name]
+		want := map[string][]string{
+			"alias_name_source":                {"serviceaccount_uid"},
+			"audience":                         {"iori://kind/" + row.name},
+			"bound_service_account_names":      {row.account},
+			"bound_service_account_namespaces": {row.namespace},
+			"token_max_ttl":                    {"300s"},
+			"token_no_default_policy":          {"true"},
+			"token_policies":                   {row.name},
+			"token_ttl":                        {"300s"},
+			"token_type":                       {"batch"},
+		}
+		if !reflect.DeepEqual(path.Capabilities, []string{"create"}) ||
+			!reflect.DeepEqual(path.Allowed, want) || !slices.Equal(path.Required, slices.Sorted(maps.Keys(want))) {
+			t.Errorf("role writer policy does not pin the create request for %s: %+v", row.name, path)
+		}
+	}
 }
 
 func TestOpenBaoFoundationRejectsUnknownAndForeignCatalogKeys(t *testing.T) {

@@ -5,9 +5,57 @@ topologyInjector:
 global:
   images:
     envoyGateway:
-      image: docker.io/envoyproxy/gateway:v1.10.1@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd
+      # Set to the same pinned Iori Envoy Gateway image as bao-agent-keys.envoyGatewayImage.
+      image: invalid.invalid/iori-envoy-gateway-image-required:v1.10.1
     envoyProxy:
       image: docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+deployment:
+  pod:
+    labels:
+      iori.pro-robotech.io/bao-key-reader: envoy
+    initContainers:
+      - name: openbao-agent
+        image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+        imagePullPolicy: IfNotPresent
+        command: [/usr/bin/bao]
+        args: [agent, -config=/etc/iori-openbao-agent/agent.hcl]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities: {drop: [ALL]}
+          seccompProfile: {type: RuntimeDefault}
+        resources:
+          requests: {cpu: 25m, memory: 32Mi}
+          limits: {cpu: 250m, memory: 128Mi}
+        volumeMounts:
+          - {name: openbao-agent, mountPath: /etc/iori-openbao-agent, readOnly: true}
+          - {name: openbao-identity, mountPath: /etc/iori-openbao-identity, readOnly: true}
+          # Keep the controller's Kubernetes API credential out of the Agent.
+          - {name: openbao-identity, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+          - {name: envoy-hmac, mountPath: /run/iori/envoy-hmac}
+    extraVolumes:
+      - name: openbao-agent
+        configMap:
+          name: bao-agent-keys-envoy-reader
+          items:
+            - {key: agent.hcl, path: agent.hcl}
+            - {key: ca.crt, path: ca.crt}
+      - name: openbao-identity
+        projected:
+          defaultMode: 0440
+          sources:
+            - serviceAccountToken: {audience: "iori://kind/envoy-reader", expirationSeconds: 600, path: token}
+            # The first replica exists while kubelet waits for the initialized key state.
+            - configMap:
+                name: bao-agent-keys-state
+                items: [{key: phase, path: phase}]
+      - name: envoy-hmac
+        emptyDir: {medium: Memory, sizeLimit: 1Mi}
+    extraVolumeMounts:
+      - {name: envoy-hmac, mountPath: /run/iori/envoy-hmac, readOnly: true}
 config:
   envoyGateway:
     gateway:

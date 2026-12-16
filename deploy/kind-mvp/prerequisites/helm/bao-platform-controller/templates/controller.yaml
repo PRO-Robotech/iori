@@ -24,7 +24,7 @@ api_proxy {
 }
 
 listener "unix" {
-  address = "{{ .socketPath }}/auditor.sock"
+  address = "{{ .socketPath }}/{{ .socketFile }}"
   socket_mode = "0600"
   socket_user = {{ .uid | quote }}
   socket_group = {{ .uid | quote }}
@@ -46,9 +46,19 @@ listener "unix" {
 {{- $trustPath := "/etc/iori/openbao-trust" -}}
 {{- $authPath := "/var/run/iori/bao-agent-auth" -}}
 {{- $socketPath := "/var/run/iori/bao-agent" -}}
+{{- $writerRole := "openbao-platform-role-writer" -}}
+{{- $writerSocketPath := "/var/run/iori/bao-role-writer" -}}
 {{- $uid := "65532" -}}
 {{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
-{{- $hcl := include "bao-platform-controller.agentHCL" (dict "name" $name "uid" $uid "trustPath" $trustPath "socketPath" $socketPath "authPath" $authPath) -}}
+{{- $agents := list
+    (dict "name" "openbao-agent" "role" $name "config" "agent.hcl" "authVolume" "agent-auth"
+          "socketVolume" "agent-socket" "socketPath" $socketPath)
+    (dict "name" "openbao-role-writer-agent" "role" $writerRole "config" "role-writer.hcl" "authVolume" "role-writer-auth"
+          "socketVolume" "role-writer-socket" "socketPath" $writerSocketPath) -}}
+{{- $hcl := include "bao-platform-controller.agentHCL" (dict "name" $name "uid" $uid "trustPath" $trustPath
+      "socketPath" $socketPath "socketFile" "auditor.sock" "authPath" $authPath) -}}
+{{- $writerHCL := include "bao-platform-controller.agentHCL" (dict "name" $writerRole "uid" $uid "trustPath" $trustPath
+      "socketPath" $writerSocketPath "socketFile" "writer.sock" "authPath" $authPath) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -57,6 +67,8 @@ metadata:
 data:
   agent.hcl: |-
     {{- $hcl | nindent 4 }}
+  role-writer.hcl: |-
+    {{- $writerHCL | nindent 4 }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -79,7 +91,7 @@ spec:
     metadata:
       labels: {{- toYaml $labels | nindent 8 }}
       annotations:
-        checksum/agent-config: {{ $hcl | sha256sum | quote }}
+        checksum/agent-config: {{ list $hcl $writerHCL | toJson | sha256sum | quote }}
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
@@ -92,11 +104,12 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       initContainers:
-        - name: openbao-agent
+        {{- range $agent := $agents }}
+        - name: {{ $agent.name }}
           image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
           imagePullPolicy: IfNotPresent
           command: [/usr/bin/bao]
-          args: [agent, -config={{ $agentConfigPath }}/agent.hcl]
+          args: [agent, -config={{ $agentConfigPath }}/{{ $agent.config }}]
           restartPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
@@ -117,11 +130,12 @@ spec:
             - name: openbao-trust
               mountPath: {{ $trustPath }}
               readOnly: true
-            - name: agent-auth
+            - name: {{ $agent.authVolume }}
               mountPath: {{ $authPath }}
               readOnly: true
-            - name: agent-socket
-              mountPath: {{ $socketPath }}
+            - name: {{ $agent.socketVolume }}
+              mountPath: {{ $agent.socketPath }}
+        {{- end }}
       containers:
         - name: controller
           image: {{ $image | quote }}
@@ -151,9 +165,11 @@ spec:
               cpu: 250m
               memory: 128Mi
           volumeMounts:
-            - name: agent-socket
-              mountPath: {{ $socketPath }}
+            {{- range $agent := $agents }}
+            - name: {{ $agent.socketVolume }}
+              mountPath: {{ $agent.socketPath }}
               readOnly: true
+            {{- end }}
       volumes:
         - name: agent-config
           configMap:
@@ -161,24 +177,28 @@ spec:
             items:
               - key: agent.hcl
                 path: agent.hcl
+              - key: role-writer.hcl
+                path: role-writer.hcl
         - name: openbao-trust
           configMap:
             name: openbao-ca
             items:
               - key: ca.crt
                 path: ca.crt
-        - name: agent-auth
+        {{- range $agent := $agents }}
+        - name: {{ $agent.authVolume }}
           projected:
             defaultMode: 0440
             sources:
               - serviceAccountToken:
-                  audience: {{ printf "iori://kind/%s" $name | quote }}
+                  audience: {{ printf "iori://kind/%s" $agent.role | quote }}
                   expirationSeconds: 600
                   path: token
-        - name: agent-socket
+        - name: {{ $agent.socketVolume }}
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        {{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

@@ -23,6 +23,8 @@ STATE = f"{NAME}-state"
 CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 PEM = "-----BEGIN CERTIFICATE-----\nY2VydGlmaWNhdGU=\n-----END CERTIFICATE-----\n"
 IMAGE = "fixture.test/iori-adapter@sha256:" + "a" * 64
+ENVOY_IMAGE = "fixture.test/iori-envoy-gateway:v1.10.1@sha256:" + "e" * 64
+STOCK_ENVOY_IMAGE = "docker.io/envoyproxy/gateway:v1.10.1@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd"
 PROFILES = {
     "prt-iori": ("iori-initializer", "iori-api"),
     "prt-kaname": ("kaname-initializer", "kaname"),
@@ -77,6 +79,10 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
             CA_PATH: configmap("prt-openbao", "openbao-ca", "openbao-materials", {"ca.crt": PEM}),
         }
         for group, resources in {
+            "admissionregistration.k8s.io": [
+                ("validatingadmissionpolicies", "ValidatingAdmissionPolicy", False),
+                ("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", False),
+            ],
             "batch": [("jobs", "Job", True)],
             "rbac.authorization.k8s.io": [("roles", "Role", True), ("rolebindings", "RoleBinding", True)],
         }.items():
@@ -84,9 +90,11 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
             groups.append({"name": group, "versions": [version], "preferredVersion": version})
             self.server.documents[f"/apis/{group}/v1"] = discovery(f"{group}/v1", resources)
 
-    def render(self, namespace="prt-iori", release=NAME, image=IMAGE, upgrade=False, error=None):
+    def render(self, namespace="prt-iori", release=NAME, image=IMAGE, upgrade=False, error=None, envoy_image=ENVOY_IMAGE):
         args = ["helm", "template", release, str(CHART), "-n", namespace, "--kubeconfig", str(self.kubeconfig),
                 "--dry-run=server", "--disable-openapi-validation", "--set-string", f"adapterImage={image}"]
+        if namespace == "prt-envoy":
+            args.extend(["--set-string", f"envoyGatewayImage={envoy_image}"])
         if upgrade:
             args.append("--is-upgrade")
         self.server.requested_paths.clear()
@@ -109,10 +117,15 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
             with self.subTest(namespace=namespace):
                 account = f"{deployment}-initializer"
                 docs = self.render(namespace)
-                self.assertEqual(set(docs), {("ConfigMap", STATE), ("ConfigMap", f"{NAME}-config"),
-                                            ("ServiceAccount", account), ("Role", NAME),
-                                            ("RoleBinding", NAME), ("Job", NAME)})
-                self.assertEqual({d["metadata"]["namespace"] for d in docs.values()}, {namespace})
+                expected = {("ConfigMap", STATE), ("ConfigMap", f"{NAME}-config"),
+                            ("ServiceAccount", account), ("Role", NAME), ("RoleBinding", NAME), ("Job", NAME)}
+                if namespace == "prt-envoy":
+                    expected |= {("ConfigMap", f"{NAME}-envoy-reader"),
+                                 ("ValidatingAdmissionPolicy", "iori-envoy-hmac-image"),
+                                 ("ValidatingAdmissionPolicyBinding", "iori-envoy-hmac-image")}
+                self.assertEqual(set(docs), expected)
+                self.assertEqual({d["metadata"]["namespace"] for d in docs.values()
+                                  if d["kind"] not in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding")}, {namespace})
                 state = docs["ConfigMap", STATE]
                 self.assertNotIn("data", state)
                 self.assertNotIn("immutable", state)
@@ -129,7 +142,11 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 ])
                 config = docs["ConfigMap", f"{NAME}-config"]
                 self.assertTrue(config["immutable"])
-                self.assertEqual(set(config["data"]), {"ca.crt", "agent.hcl"})
+                expected_config = {"ca.crt", "agent.hcl"}
+                if namespace == "prt-envoy":
+                    expected_config.add("envoy-image")
+                    self.assertEqual(config["data"]["envoy-image"], ENVOY_IMAGE)
+                self.assertEqual(set(config["data"]), expected_config)
                 self.assertEqual(config["data"]["ca.crt"], PEM)
                 hcl = config["data"]["agent.hcl"]
                 self.assertIn(f'role = "{role}"', hcl)
@@ -145,10 +162,7 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertNotRegex(hcl, r"\b(sink|template|exec|cache|tls_skip_verify)\s*[^\n]*[={]")
                 job = docs["Job", NAME]
                 annotations = job["metadata"].get("annotations", {})
-                if namespace == "prt-envoy":
-                    self.assertEqual(annotations["helm.sh/hook"], "post-install")
-                else:
-                    self.assertNotIn("helm.sh/hook", annotations)
+                self.assertNotIn("helm.sh/hook", annotations)
                 self.assertEqual((job["spec"]["completions"], job["spec"]["parallelism"]), (2, 1))
                 pod = job["spec"]["template"]
                 self.assertEqual(pod["metadata"]["labels"], {"app.kubernetes.io/name": NAME})
@@ -181,10 +195,15 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                 self.assertEqual(volumes["agent-auth"]["projected"]["sources"], [
                     {"serviceAccountToken": {"path": "token", "expirationSeconds": 600, "audience": f"iori://kind/{role}"}},
                 ])
-                self.assertEqual(volumes["kube-api"]["projected"]["sources"], [
+                kube_sources = [
                     {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
                     {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-                ])
+                ]
+                if namespace == "prt-envoy":
+                    kube_sources.append({"configMap": {"name": f"{NAME}-config", "items": [
+                        {"key": "envoy-image", "path": "envoy-image"},
+                    ]}})
+                self.assertEqual(volumes["kube-api"]["projected"]["sources"], kube_sources)
                 self.assertIn(f"/api/v1/namespaces/{namespace}/configmaps/{STATE}", self.server.requested_paths)
                 foreign_requests = {path for path in self.server.requested_paths
                                     if "/namespaces/" in path and f"/namespaces/{namespace}/" not in path}
@@ -200,10 +219,7 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
                     docs = self.render(namespace=namespace, upgrade=upgrade)
                     self.assertTrue(docs["ConfigMap", STATE]["immutable"])
                     self.assertEqual(docs["ConfigMap", STATE]["data"], ready)
-                    if namespace == "prt-envoy":
-                        self.assertEqual(docs["Job", NAME]["metadata"]["annotations"]["helm.sh/hook"], "post-install")
-                    else:
-                        self.assertEqual(("Job", NAME) in docs, not upgrade)
+                    self.assertEqual(("Job", NAME) in docs, not upgrade)
 
     def test_rejects_missing_upgrade_state_and_other_existing_states(self):
         self.render(upgrade=True, error="is required on upgrade")
@@ -228,6 +244,36 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
         self.render(error="must contain only public PEM ca.crt")
         self.server.documents[CA_PATH] = {**ca, "data": {"ca.crt": PEM, "extra": "wrong"}}
         self.render(error="must contain only public PEM ca.crt")
+
+    def test_envoy_requires_the_hmac_image_and_only_a_public_reader_template(self):
+        self.render(namespace="prt-envoy", envoy_image="", error="envoyGatewayImage must be a registry-qualified image pinned")
+        self.render(namespace="prt-envoy", envoy_image="fixture.test/gateway:latest",
+                    error="envoyGatewayImage must be a registry-qualified image pinned")
+        self.render(namespace="prt-envoy", envoy_image=STOCK_ENVOY_IMAGE,
+                    error="envoyGatewayImage must support the Envoy HMAC file")
+        docs = self.render(namespace="prt-envoy")
+        reader = docs["ConfigMap", f"{NAME}-envoy-reader"]
+        self.assertTrue(reader["immutable"])
+        self.assertEqual(set(reader["data"]), {"ca.crt", "agent.hcl"})
+        self.assertEqual(reader["data"]["ca.crt"], PEM)
+        hcl = reader["data"]["agent.hcl"]
+        self.assertIn('role = "envoy-reader"', hcl)
+        self.assertIn('exit_after_auth = true', hcl)
+        self.assertIn('destination = "/run/iori/envoy-hmac/hmac-secret"', hcl)
+        self.assertIn('platform-secrets/data/prt-envoy/envoy-oidc/v1', hcl)
+        self.assertIn('base64Decode $value', hcl)
+        self.assertIn('ne (len $raw) 32', hcl)
+        self.assertIn('ne (base64Encode $raw) $value', hcl)
+        self.assertIn('perms = "0400"', hcl)
+        self.assertIn('backup = false', hcl)
+        self.assertNotRegex(hcl, r"\b(listener|sink|exec|cache|tls_skip_verify)\s*[^\n]*[={]")
+        policy = docs["ValidatingAdmissionPolicy", "iori-envoy-hmac-image"]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertIn(ENVOY_IMAGE, policy["validations"][0]["expression"])
+        self.assertIn("volume.emptyDir.medium == 'Memory'", policy["validations"][1]["expression"])
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "iori-envoy-hmac-image"]["spec"], {
+            "policyName": "iori-envoy-hmac-image", "validationActions": ["Deny"],
+        })
 
     def test_rejects_wrong_release_namespace_and_unpinned_image(self):
         self.render(release="other", error="requires release bao-agent-keys")

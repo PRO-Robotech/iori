@@ -1,3 +1,47 @@
+prt-cnpg:
+  peerTrust: []
+  certificates:
+    cnpg-webhook:
+      authority: cnpg-webhook
+      usage: server auth
+      secretName: cnpg-webhook-cert
+      dnsNames:
+        - cnpg-webhook-service.prt-cnpg.svc
+        - cnpg-webhook-service.prt-cnpg.svc.cluster.local
+prt-kyverno:
+  peerTrust: []
+  certificates:
+    kyverno-admission:
+      authority: kyverno-admission
+      usage: server auth
+      secretName: iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair
+      dnsNames:
+        - iori-kyverno-svc
+        - iori-kyverno-svc.prt-kyverno
+        - iori-kyverno-svc.prt-kyverno.svc
+        - iori-kyverno-svc.prt-kyverno.svc.cluster.local
+    kyverno-cleanup:
+      authority: kyverno-cleanup
+      usage: server auth
+      secretName: kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair
+      dnsNames:
+        - kyverno-cleanup-controller
+        - kyverno-cleanup-controller.prt-kyverno
+        - kyverno-cleanup-controller.prt-kyverno.svc
+        - kyverno-cleanup-controller.prt-kyverno.svc.cluster.local
+prt-observability:
+  peerTrust: []
+  certificates:
+    victoria-webhook:
+      authority: victoria-webhook
+      usage: server auth
+      algorithm: RSA
+      operatorCertificate: true
+      dnsNames:
+        - iori-victoria-operator
+        - iori-victoria-operator.prt-observability
+        - iori-victoria-operator.prt-observability.svc
+        - iori-victoria-operator.prt-observability.svc.cluster.local
 prt-zot:
   certificates:
     zot-server:
@@ -534,6 +578,7 @@ prt-openbao:
     openbao-server:
       authority: openbao-server
       usage: server auth
+      persistent: true
       dnsNames:
         - openbao
         - openbao.prt-openbao.svc

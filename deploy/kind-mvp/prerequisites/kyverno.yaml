@@ -1,16 +1,9 @@
 admissionController:
   createSelfSignedCert: false
+  # The namespaced OpenBao Issuer provisions this pair before Kyverno starts.
   certManager:
-    enabled: true
-    createSelfSignedIssuer: true
-    algorithm: ECDSA
-    size: 256
-    ca:
-      duration: 8760h
-      renewBefore: 720h
-    tls:
-      duration: 2160h
-      renewBefore: 360h
+    enabled: false
+    createSelfSignedIssuer: false
   # The kyverno-admission-rbac chart owns the admission ServiceAccount and permissions.
   rbac:
     create: false
@@ -20,6 +13,7 @@ admissionController:
     image:
       tag: v1.20.0@sha256:9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d
     extraArgs:
+      disableCertManagerController: "true"
       imageVerifyCacheEnabled: "false"
   extraVolumes:
     - name: iori-zot-admission-ca
@@ -37,18 +31,13 @@ backgroundController:
   image:
     tag: v1.20.0@sha256:c72df38320a48fc9de10f9d23d087a117853bb08207b7f60f6d1e8457fb3ddb7
 cleanupController:
+  extraArgs:
+    disableCertManagerController: "true"
   createSelfSignedCert: false
+  # The namespaced OpenBao Issuer provisions this pair before Kyverno starts.
   certManager:
-    enabled: true
-    createSelfSignedIssuer: true
-    algorithm: ECDSA
-    size: 256
-    ca:
-      duration: 8760h
-      renewBefore: 720h
-    tls:
-      duration: 2160h
-      renewBefore: 360h
+    enabled: false
+    createSelfSignedIssuer: false
   image:
     tag: v1.20.0@sha256:0f9ce0c203561c52499e871a987ff987371f57385fcafe7af1a01dfd6db1feee
 reportsController:

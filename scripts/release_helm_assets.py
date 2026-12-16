@@ -47,6 +47,9 @@ KANAME_INSTALLATION_SHA256 = {
     V52_KANAME_INSTALLATION: "d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541",
 }
 V52_HELM_ADDITIONS = (
+    "scripts/build-kind-kaname-oci.py",
+    "scripts/build-kind-envoy-oci.py",
+    f"{PREREQUISITES}/envoy/patches/oidc-hmac-from-openbao-agent.patch",
     f"{PREREQUISITES}/iori-openbao.yaml",
     "deploy/iori/templates/_kind-application.tpl",
     "deploy/iori/templates/kind-application.yaml",
@@ -110,6 +113,10 @@ V52_HELM_ADDITIONS = (
         "helm/bao-cnpg-profile/values.yaml",
         "helm/bao-cnpg-profile/templates/profile.yaml",
         "helm/bao-cnpg-profile/tests/render.py",
+        "helm/bao-kyverno-profile/Chart.yaml",
+        "helm/bao-kyverno-profile/values.yaml",
+        "helm/bao-kyverno-profile/templates/profile.yaml",
+        "helm/bao-kyverno-profile/tests/render.py",
         "kaname/templates/bao-agent.yaml",
         "kaname/tests/test_kind_bao.py",
         "kaname/tests/test_postgresql_tls.py",

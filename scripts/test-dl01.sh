@@ -4,7 +4,7 @@
 set -euo pipefail
 
 if [[ $# -gt 1 ]]; then
-    echo "Usage: $0 [test pattern]" >&2
+    echo "Usage: $0 [test pattern | --controller-startup]" >&2
     exit 2
 fi
 if [[ -n ${IORI_API_TEST_BINARY:-} && $# -ne 0 ]]; then
@@ -35,8 +35,8 @@ trap cleanup EXIT
     --auth-local=trust --auth-host=reject --no-instructions >/dev/null
 port=5432
 listen_addresses=
-if [[ -n ${IORI_API_TEST_BINARY:-} ]]; then
-    if [[ $IORI_API_TEST_BINARY != /* || ! -x $IORI_API_TEST_BINARY ]]; then
+if [[ -n ${IORI_API_TEST_BINARY:-} || $pattern == --controller-startup ]]; then
+    if [[ -n ${IORI_API_TEST_BINARY:-} && ( $IORI_API_TEST_BINARY != /* || ! -x $IORI_API_TEST_BINARY ) ]]; then
         echo 'IORI_API_TEST_BINARY requires an absolute path to an executable iori-api.' >&2
         exit 1
     fi
@@ -44,7 +44,11 @@ if [[ -n ${IORI_API_TEST_BINARY:-} ]]; then
     listen_addresses=127.0.0.1
     (umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=iori-api-test \
         -addext 'subjectAltName=IP:127.0.0.1' -keyout "$scratch/server.key" -out "$scratch/server.crt" 2>/dev/null)
-    printf '%s\n' 'local all all trust' 'hostssl postgres iori_api_binary_login 127.0.0.1/32 trust' > "$scratch/data/pg_hba.conf"
+    login='hostssl postgres iori_api_binary_login 127.0.0.1/32 trust'
+    if [[ $pattern == --controller-startup ]]; then
+        login='hostssl iori iori_workload_plan 127.0.0.1/32 trust'
+    fi
+    printf '%s\n' 'local all all trust' "$login" > "$scratch/data/pg_hba.conf"
     cat >> "$scratch/data/postgresql.conf" <<CONF
 ssl = on
 ssl_cert_file = '$scratch/server.crt'
@@ -60,6 +64,11 @@ fi
 
 cd "$repo"
 export GOWORK=off
+if [[ $pattern == --controller-startup ]]; then
+    IORI_DL01_SOCKET="$scratch" IORI_EFFECT_OWNER_PG_CA="$scratch/server.crt" IORI_EFFECT_OWNER_PG_PORT="$port" \
+        go test -mod=readonly -count=1 -v ./internal/apiconfig -run '^TestAssignmentControllerStartsWithLocalPlanPostgres$'
+    exit
+fi
 (
     umask 077
     printf 'host=%s port=%s user=iori_dl01_admin dbname=postgres\n' "$scratch" "$port" > "$scratch/migration.dsn"

@@ -79,14 +79,18 @@ func (cfg assignmentControllerConfig) openEmbeddedLocalPlan(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	startup, cancel := context.WithTimeout(ctx, budget)
-	defer cancel()
 	if readTokenFile != "" {
-		if token, err := effectTokenFile(readTokenFile, true)(startup); err != nil || token == "" {
+		readCtx, cancel := context.WithTimeout(ctx, budget)
+		token, err := effectTokenFile(readTokenFile, true)(readCtx)
+		cancel()
+		if err != nil || token == "" {
 			return nil, errors.New("embedded local plan material reader credential unavailable")
 		}
 	}
-	storage, err := workloadplans.OpenPostgresStore(startup, database, wal)
+	// The controller can start before the database client policy has opened.
+	startup, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+	storage, err := workloadplans.OpenPostgresStoreWithRetry(startup, database, wal, budget)
 	if err != nil {
 		return nil, err
 	}

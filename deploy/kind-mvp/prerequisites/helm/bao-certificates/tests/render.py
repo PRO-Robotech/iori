@@ -45,7 +45,8 @@ class BaoCertificateRenderTests(unittest.TestCase):
         keys = {f"{authority}.ca.crt" for authority in authorities | {"operator-client"}}
         keys.update(f"{authority}.anchor.crt" for authority in authorities if authority.endswith("-postgres"))
         keys.add("root.crt")
-        for name, data in (("openbao-ca", {"ca.crt": public_pem("openbao-transport")}),
+        for name, data in (("openbao-ca", {"ca.crt": public_pem("openbao-server.ca.crt")}),
+                           ("openbao-bootstrap-ca", {"ca.crt": public_pem("openbao-bootstrap")}),
                            ("openbao-pki", {key: public_pem(key) for key in keys})):
             path = f"/api/v1/namespaces/{OPENBAO_NAMESPACE}/configmaps/{name}"
             self.server.documents[path] = {
@@ -98,6 +99,25 @@ class BaoCertificateRenderTests(unittest.TestCase):
              "resourceNames": [ISSUER_NAME, "bao-openbao-server"]},
         ])
         self.assertNotIn(("ConfigMap", PUBLIC_TRUST), docs)
+
+    def test_only_openbao_serving_issuer_uses_independent_renewal(self):
+        docs = self.render(OPENBAO_NAMESPACE)
+        endpoint = "https://openbao.prt-openbao.svc.cluster.local"
+        serving = docs["Issuer", "bao-openbao-server"]["spec"]["vault"]
+        self.assertEqual(serving["server"], endpoint + ":8215")
+        self.assertEqual(serving["path"], "pki-openbao-server/sign/openbao-server")
+        self.assertEqual(serving["caBundle"], b64encode(public_pem("openbao-bootstrap").encode()).decode())
+        self.assertEqual(serving["auth"]["kubernetes"]["role"], "bao-openbao-server")
+        certificate = docs["Certificate", "tls-openbao-server"]["spec"]
+        self.assertEqual(certificate["privateKey"]["rotationPolicy"], "Never")
+        self.assertIn("openbao.prt-openbao.svc.cluster.local", certificate["dnsNames"])
+        admission = docs["Issuer", ISSUER_NAME]["spec"]["vault"]
+        self.assertEqual(admission["server"], endpoint + ":8200")
+        self.assertEqual(admission["caBundle"], b64encode(public_pem("openbao-server.ca.crt").encode()).decode())
+        job = docs["Job", "bao-certificates-verify"]["spec"]["template"]
+        self.assertEqual(job["metadata"]["labels"], {
+            "app.kubernetes.io/name": "bao-certificates-verify", "app.kubernetes.io/instance": "bao-certificates",
+        })
 
     def test_kind_exposes_only_the_issued_pair_to_the_named_service(self):
         name = "iori-kind-admission-client"
@@ -260,6 +280,88 @@ class BaoCertificateRenderTests(unittest.TestCase):
         trust = docs["ConfigMap", "bao-certificates-trust"]["data"]
         self.assertEqual(trust["application-publisher-server.ca.crt"], public_pem("application-publisher-server.ca.crt"))
         self.assertEqual(trust["application-publisher-client.ca.crt"], public_pem("application-publisher-client.ca.crt"))
+
+
+    def render_operator(self, name, archive, namespace, values, *extra):
+        prereqs = CHART.parents[1]
+        output = subprocess.run([
+            "helm", "template", name, str(CHART.parent / archive), "--namespace", namespace,
+            "--values", str(prereqs / values), *extra,
+        ], text=True, capture_output=True, timeout=30, check=False)
+        self.assertEqual(output.returncode, 0, output.stderr)
+        objects = [obj for obj in yaml.safe_load_all(output.stdout) if obj]
+        self.assertFalse([obj["metadata"]["name"] for obj in objects if obj["kind"] == "Secret"])
+        self.assertNotIn("PRIVATE KEY-----", output.stdout)
+        return objects
+
+    def test_operator_webhooks_use_only_their_namespaced_openbao_issuers(self):
+        inventory = yaml.safe_load((CHART / "files/inventory.yaml").read_text())
+        for ns in ("prt-kyverno", "prt-cnpg", "prt-observability"):
+            with self.subTest(namespace=ns):
+                profile = self.render(ns)
+                requests = inventory[ns]["certificates"]
+                self.assertEqual({name for kind, name in profile if kind == "Issuer"},
+                                 {"bao-" + role for role in requests})
+                for role, request in requests.items():
+                    issuer = profile["Issuer", "bao-" + role]["spec"]["vault"]
+                    self.assertEqual(issuer["path"], "pki-" + role + "/sign/" + role)
+                    identity = issuer["auth"]["kubernetes"]
+                    self.assertEqual(identity["serviceAccountRef"]["name"], "bao-" + role)
+                    self.assertEqual(identity["role"], "bao-" + role)
+                    if ns == "prt-observability":
+                        self.assertFalse(any(k in ("Job", "Certificate") for k, _ in profile))
+                        continue
+                    leaf = profile["Certificate", "tls-" + role]["spec"]
+                    self.assertEqual(leaf["secretName"], request["secretName"])
+                    self.assertEqual(leaf["issuerRef"]["name"], "bao-" + role)
+                    self.assertEqual(leaf["usages"], ["digital signature", "server auth"])
+                    self.assertEqual(leaf["dnsNames"], request["dnsNames"])
+
+    def test_stock_kyverno_consumes_the_preissued_pairs_and_public_authorities(self):
+        docs = self.render_operator("iori-kyverno", "kyverno-3.10.0.tgz", "prt-kyverno", "kyverno.yaml",
+                                    "--set", "crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false")
+        self.assertFalse(any(d["kind"] in ("Issuer", "ClusterIssuer", "Certificate") for d in docs))
+        pairs = set()
+        for d in docs:
+            if d["kind"] != "Deployment":
+                continue
+            for c in d["spec"]["template"]["spec"]["containers"]:
+                args = c.get("args", [])
+                for arg in args:
+                    if arg.startswith("--tlsSecretName="):
+                        name = arg.split("=", 1)[1]
+                        self.assertIn("--disableCertManagerController=true", args)
+                        self.assertIn("--caSecretName=" + name.removesuffix("pair") + "ca", args)
+                        pairs.add(name)
+        certs = self.render("prt-kyverno")
+        self.assertEqual(len(pairs), 2)
+        self.assertEqual(pairs, {d["spec"]["secretName"] for (kind, _), d in certs.items() if kind == "Certificate"})
+
+    def test_stock_cnpg_references_the_external_webhook_certificate(self):
+        docs = self.render_operator("cnpg", "cloudnative-pg-0.30.0.tgz", "prt-cnpg", "cloudnative-pg.yaml")
+        paired = self.render("prt-cnpg")["Certificate", "tls-cnpg-webhook"]["spec"]
+        configs = [d for d in docs if d["kind"] in ("MutatingWebhookConfiguration", "ValidatingWebhookConfiguration")]
+        self.assertTrue(configs)
+        for obj in configs:
+            self.assertEqual(obj["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
+                             "prt-cnpg/tls-cnpg-webhook")
+            for webhook in obj["webhooks"]:
+                service = webhook["clientConfig"]["service"]
+                self.assertIn(f'{service["name"]}.{service["namespace"]}.svc', paired["dnsNames"])
+        operator, = [d["spec"]["template"]["spec"] for d in docs if d["kind"] == "Deployment"]
+        self.assertTrue(any(v.get("secret", {}).get("secretName") == paired["secretName"] for v in operator["volumes"]))
+
+    def test_stock_victoria_has_one_leaf_for_the_pinned_sans_without_a_local_issuer(self):
+        docs = self.render_operator("iori-victoria-operator", "victoria-metrics-operator-0.69.0.tgz",
+                                    "prt-observability", "victoria-operator.yaml")
+        self.assertFalse(any(d["kind"] in ("Issuer", "ClusterIssuer") for d in docs))
+        leaf, = [d["spec"] for d in docs if d["kind"] == "Certificate"]
+        profile = yaml.safe_load((CHART / "files/inventory.yaml").read_text())["prt-observability"]
+        self.assertEqual(leaf["dnsNames"], profile["certificates"]["victoria-webhook"]["dnsNames"])
+        self.assertEqual(leaf["duration"], "24h")
+        self.assertEqual(leaf["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
+                                             "name": "bao-victoria-webhook"})
+        self.assertEqual(leaf["secretName"], "iori-victoria-operator-validation")
 
 
 if __name__ == "__main__":

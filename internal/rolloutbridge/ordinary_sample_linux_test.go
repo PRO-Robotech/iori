@@ -14,14 +14,20 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/routeledger"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
 )
 
 func TestOrdinarySampleTransportRequiresPinnedPeerFenceAndUnusedWindow(t *testing.T) {
 	nativeScope, request := nativeSampleFixture()
+	nativeScope.ComponentID = "app"
+	request.ProtectedTargets, request.Fence.TargetsDigest, _ = store.CanonicalFenceTargets([]store.FenceTarget{
+		{Kind: "workloads", TargetID: nativeScope.EvidenceTargetID},
+	})
 	pin := OrdinarySamplePin{InstallationID: nativeScope.Route.InstallationID, Address: nativeScope.Route.Address,
 		TargetID: nativeScope.EvidenceTargetID, ComponentID: nativeScope.ComponentID}
 	bracket := nativeBracketFixture(nativeScope, request)
+	var ready atomic.Bool
 	var calls atomic.Int32
 	bracket.finish = func(ctx context.Context, at time.Time) (workloadobservation.SnapshotReceipt, error) {
 		calls.Add(1)
@@ -32,6 +38,9 @@ func TestOrdinarySampleTransportRequiresPinnedPeerFenceAndUnusedWindow(t *testin
 		return nativeReceiptFixture(nativeScope, request, at), nil
 	}
 	handler, err := newOrdinarySampleHandler(pin, controller, 0, func(context.Context) (nativeSampleBracket, error) {
+		if !ready.Load() {
+			return nativeSampleBracket{}, workloadobservation.ErrLaunchUnavailable
+		}
 		return bracket, nil
 	})
 	if err != nil {
@@ -60,6 +69,16 @@ func TestOrdinarySampleTransportRequiresPinnedPeerFenceAndUnusedWindow(t *testin
 	if status := post(foreign, material.controller); status != http.StatusForbidden {
 		t.Fatalf("foreign project returned HTTP %d", status)
 	}
+	if status := post(begin, material.controller); status != http.StatusServiceUnavailable {
+		t.Fatalf("workload without a ready instance returned HTTP %d", status)
+	}
+	if window, err := client.Begin(t.Context(), pin, bracket.scope); err != ErrOrdinaryObservationUnavailable || window.ID != "" {
+		t.Fatalf("unready workload returned window %+v, error %v", window, err)
+	}
+	if _, err := client.Finish(t.Context(), pin, bracket.scope, "unopened-window", bracket.notBefore); err != ErrOrdinaryObservationUnavailable || calls.Load() != 0 {
+		t.Fatalf("finish without an open window reached publication, err=%v calls=%d", err, calls.Load())
+	}
+	ready.Store(true)
 	stale := begin
 	stale.Binding.Revision++
 	if status := post(stale, material.controller); status != http.StatusServiceUnavailable {
@@ -79,7 +98,7 @@ func TestOrdinarySampleTransportRequiresPinnedPeerFenceAndUnusedWindow(t *testin
 		!slices.Equal(got.Selection.InstanceIDs, bracket.instanceIDs) {
 		t.Fatalf("finish = %+v, %v", got, err)
 	}
-	if _, err := client.Finish(t.Context(), pin, bracket.scope, window.ID, at); err != routeledger.ErrUnavailable || calls.Load() != 1 {
+	if _, err := client.Finish(t.Context(), pin, bracket.scope, window.ID, at); err != ErrOrdinaryObservationUnavailable || calls.Load() != 1 {
 		t.Fatalf("window replay reached publication, err=%v calls=%d", err, calls.Load())
 	}
 }

@@ -6,6 +6,7 @@ package rolloutbridge
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -17,6 +18,9 @@ import (
 )
 
 const OrdinarySamplePath = "/v1/ordinary-workload:sample"
+
+// ErrOrdinaryObservationUnavailable means the observer did not confirm a sample.
+var ErrOrdinaryObservationUnavailable = errors.New("ordinary workload observation unavailable")
 
 // OrdinarySamplePin binds one controller connection to one workload observer.
 // The requested generation and revision must match the observer's active plan.
@@ -153,7 +157,7 @@ func (c *OrdinarySampleClient) exchange(ctx context.Context, pin OrdinarySampleP
 	}
 	var reply ordinarySampleReply
 	if !exchange(ctx, c.owner, input, &reply) || !input.matches(reply, time.Now()) {
-		return ordinarySampleReply{}, routeledger.ErrUnavailable
+		return ordinarySampleReply{}, ErrOrdinaryObservationUnavailable
 	}
 	return reply, nil
 }

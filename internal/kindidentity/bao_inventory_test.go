@@ -21,16 +21,17 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 	}
 	defer f.Close()
 	type certificate struct {
-		Authority  string   `yaml:"authority"`
-		DNS        []string `yaml:"dnsNames"`
-		URIs       []string `yaml:"uris"`
-		IPs        []string `yaml:"ipAddresses"`
-		Name       string   `yaml:"commonName"`
-		Usage      string   `yaml:"usage"`
-		Dual       bool     `yaml:"controlPlane"`
-		Algorithm  string   `yaml:"algorithm"`
-		Secret     string   `yaml:"secretName"`
-		Persistent bool     `yaml:"persistent"`
+		Authority           string   `yaml:"authority"`
+		DNS                 []string `yaml:"dnsNames"`
+		URIs                []string `yaml:"uris"`
+		IPs                 []string `yaml:"ipAddresses"`
+		Name                string   `yaml:"commonName"`
+		Usage               string   `yaml:"usage"`
+		Dual                bool     `yaml:"controlPlane"`
+		Algorithm           string   `yaml:"algorithm"`
+		Secret              string   `yaml:"secretName"`
+		Persistent          bool     `yaml:"persistent"`
+		OperatorCertificate bool     `yaml:"operatorCertificate"`
 	}
 	var inventory map[string]struct {
 		Certificates map[string]certificate `yaml:"certificates"`
@@ -63,13 +64,27 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			c.Name != role.commonName || c.Dual != role.dualTLS || c.Usage != usage {
 			t.Errorf("certificate request does not match OpenBao policy for %s", role.name)
 		}
-		if (role.ed25519 && c.Algorithm != "Ed25519") || (!role.ed25519 && c.Algorithm != "") {
+		algorithm := ""
+		if role.ed25519 {
+			algorithm = "Ed25519"
+		} else if role.operatorRSA {
+			algorithm = "RSA"
+		}
+		if c.Algorithm != algorithm || c.OperatorCertificate != (role.name == "victoria-webhook") {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
-		if c.Persistent != (role.codeSigning || role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer") {
+		if c.Persistent != (role.codeSigning || role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
-		if c.Secret != "" && (!role.dualTLS || c.Secret != role.name) {
+		expectedSecret := map[string]string{
+			"cnpg-webhook":      "cnpg-webhook-cert",
+			"kyverno-admission": "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair",
+			"kyverno-cleanup":   "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair",
+		}[role.name]
+		if role.dualTLS {
+			expectedSecret = role.name
+		}
+		if c.Secret != expectedSecret {
 			t.Errorf("unexpected Secret target for %s", role.name)
 		}
 	}

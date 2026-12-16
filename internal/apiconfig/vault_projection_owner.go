@@ -303,6 +303,13 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
+	// Native discovery replaces both client maps. The catalog, policy writer
+	// and the key-history check must all use the result of this pass.
+	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &candidateTransport, nil, nil)
+	if err != nil {
+		return fmt.Errorf("discover Vault workload slots: %w", err)
+	}
+	defer closeSlots()
 	config := cfg.projectionConfig()
 	transport := candidateTransport
 	if config.HumanPolicies {
@@ -323,11 +330,6 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err != nil {
 		return err
 	}
-	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &candidateTransport, nil, nil)
-	if err != nil {
-		return err
-	}
-	defer closeSlots()
 	var source *vaultprojection.CatalogSource
 	if config.HumanPolicies {
 		if catalog.Version != 1 || catalog.Subjects == nil || len(catalog.Subjects) != 0 {
@@ -373,25 +375,40 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	journal, err := vaultprojection.OpenPostgresJournal(startup, database, wal)
 	cancel()
 	if err != nil {
-		return err
+		return fmt.Errorf("open Vault projection journal: %w", err)
 	}
 	defer journal.Close()
+	installed, desired, err := cfg.writerInventory(source, slots)
+	if err != nil {
+		return fmt.Errorf("select Vault projection sources: %w", err)
+	}
+	writer, err := vaultprojection.NewReconciler(installed, journal, native, desired)
+	if err != nil {
+		return fmt.Errorf("configure Vault projection writer: %w", err)
+	}
+	if err := writer.ReconcileCatalog(ctx, source); err != nil {
+		return fmt.Errorf("reconcile Vault projection catalog: %w", err)
+	}
+	return nil
+}
+
+func (c vaultProjectionOwnerConfig) writerInventory(source *vaultprojection.CatalogSource,
+	slots []*vaultprojection.WorkloadSlot,
+) (vaultprojection.Config, vaultprojection.DesiredSource, error) {
+	config := c.projectionConfig()
 	var desired vaultprojection.DesiredSource = source
 	if len(slots) != 0 {
-		desired, err = vaultprojection.NewWorkloadInventory(source, slots...)
+		inventory, err := vaultprojection.NewWorkloadInventory(source, slots...)
 		if err != nil {
-			return err
+			return vaultprojection.Config{}, nil, err
 		}
+		desired = inventory
 	}
-	if cfg.nativeKeyHistory != nil && len(config.WorkloadClients) != 0 {
-		cfg.nativeKeyHistory.base = desired
-		desired = cfg.nativeKeyHistory
+	if c.nativeKeyHistory != nil && len(config.WorkloadClients) != 0 {
+		c.nativeKeyHistory.base = desired
+		desired = c.nativeKeyHistory
 	}
-	writer, err := vaultprojection.NewReconciler(config, journal, native, desired)
-	if err != nil {
-		return err
-	}
-	return writer.ReconcileCatalog(ctx, source)
+	return config, desired, nil
 }
 
 func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {

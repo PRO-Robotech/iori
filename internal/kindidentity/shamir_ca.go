@@ -38,7 +38,7 @@ func validSPKIHash(value string) bool {
 
 func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
-	case "openbao-ca", "openbao-pki":
+	case "openbao-ca", "openbao-bootstrap-ca", "openbao-pki":
 		return openBaoNamespace, "openbao-materials", openBaoConfigMaps + name
 	case kanamePublicMap, kanameServerMap:
 		return "prt-kaname", "bao-certificates", "/api/v1/namespaces/prt-kaname/configmaps/" + name
@@ -135,7 +135,7 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 		if err := validateKindAnchors(data, time.Now()); err != nil {
 			return err
 		}
-	} else if name != "openbao-ca" || len(data) != 1 || data["ca.crt"] == "" {
+	} else if (name != "openbao-ca" && name != "openbao-bootstrap-ca") || len(data) != 1 || data["ca.crt"] == "" {
 		return errors.New("invalid public trust publication")
 	} else if _, err := openBaoCARoots([]byte(data["ca.crt"]), time.Now()); err != nil {
 		return err

@@ -13,6 +13,41 @@ import (
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
 
+func TestProjectionWriterUsesDiscoveredClientsForFirstApplication(t *testing.T) {
+	const subject = "service_account:sva00000000000000001"
+	const client = "soc00000000000000001"
+	var cfg vaultProjectionOwnerConfig
+	catalog := new(vaultprojection.CatalogSource)
+	cfg.Vault.workloadClients = map[string]string{}
+	empty, source, err := cfg.writerInventory(catalog, nil)
+	if err != nil || len(empty.WorkloadClients) != 0 || source != catalog {
+		t.Fatal("the empty installation must verify only the installed profile")
+	}
+
+	record := vaultgrant.NativeWorkloadKey{
+		AccountID: "account", ProjectID: "project", ApplicationID: "app", SubjectID: subject,
+		ClientID: client, SelectedClientID: client, Generation: 1,
+	}
+	reader := nativeKeyReadFunc(func(context.Context, string) (vaultgrant.NativeWorkloadKeyPage, error) {
+		return vaultgrant.NativeWorkloadKeyPage{Entries: []vaultgrant.NativeWorkloadKey{record}}, nil
+	})
+	cfg.nativeKeyHistory, cfg.Vault.workloadClients, cfg.Vault.retiredWorkloadClients, err =
+		loadNativeWorkloadKeyHistory(t.Context(), reader, map[string]string{subject: client}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, desired, err := cfg.writerInventory(catalog, nil)
+	if err != nil || len(empty.WorkloadClients) != 0 || current.WorkloadClients[subject] != client ||
+		desired != cfg.nativeKeyHistory || cfg.nativeKeyHistory.base != catalog {
+		t.Fatal("writer omitted the newly enrolled application or its selection fence")
+	}
+	// Discovery can precede installation of the matching slot. Never grant
+	// access based on the client record alone.
+	if _, err := desired.ReadDesired(t.Context(), vaultprojection.ProjectionKey{SubjectID: subject}); err == nil {
+		t.Fatal("accepted an application with no deployment slot")
+	}
+}
+
 func TestNativeWorkloadKeyHistoryRechecksSelectionBeforeApplying(t *testing.T) {
 	const subject = "service_account:sva00000000000000001"
 	latest := vaultgrant.NativeWorkloadKey{AccountID: "account", ProjectID: "project", ApplicationID: "app",

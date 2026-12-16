@@ -1,0 +1,6 @@
+apiVersion: v2
+name: bao-kyverno-profile
+description: Public OpenBao webhook CAs for Kyverno in the Iori Kind installation
+type: application
+version: 0.1.0
+kubeVersion: ">=1.30.0-0"

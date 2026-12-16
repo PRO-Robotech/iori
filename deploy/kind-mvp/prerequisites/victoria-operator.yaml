@@ -1,3 +1,7 @@
+fullnameOverride: iori-victoria-operator
+global:
+  cluster:
+    dnsDomain: cluster.local
 watchNamespaces:
   - prt-observability
 operator:
@@ -5,10 +9,12 @@ operator:
 admissionWebhooks:
   certManager:
     enabled: true
-    ca:
-      duration: 8760h
+    issuer:
+      name: bao-victoria-webhook
+      kind: Issuer
+      group: cert-manager.io
     cert:
-      duration: 2160h
+      duration: 24h
   # Chart 0.69.0 evaluates its legacy TLS helper during rendering. With certManager
   # enabled it does not render a TLS Secret from the helper. Once the Certificate
   # is Ready, the helper reads the cert-manager Secret instead of creating a pair.
