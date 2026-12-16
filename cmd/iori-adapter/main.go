@@ -18,11 +18,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/adapterstage"
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/kanamepublication"
+	"github.com/PRO-Robotech/iori/internal/kindadmissioncert"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook> | iori-adapter <verify-bao-certificates|wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile> NAMESPACE | iori-adapter kaname-serve serve"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook|kaname-migrate> | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <verify-bao-certificates|wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile> NAMESPACE | iori-adapter kind-admission-cert sync|ready | iori-adapter kaname-serve serve"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -43,6 +45,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	mode := args[0]
+	if mode == "kind-admission-cert" {
+		if len(args) != 2 || (args[1] != "sync" && args[1] != "ready") {
+			fmt.Fprintln(stderr, "usage: iori-adapter kind-admission-cert sync|ready")
+			return 2
+		}
+		if err := kindadmissioncert.Run(ctx, args[1:]); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if mode == "openbao-platform-controller" {
 		if len(args) != 1 {
 			fmt.Fprintln(stderr, "usage: iori-adapter openbao-platform-controller")
@@ -86,6 +99,39 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		attempt, cancel := context.WithTimeout(ctx, 9*time.Minute)
 		defer cancel()
 		if err := kindidentity.AuthorizeOpenBaoApps(attempt); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if mode == "kaname-migrate" {
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		if err := kanamepublication.RunMigration(ctx); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if mode == "kaname-publication-database" || mode == "kaname-publication-catalog" || mode == "kaname-publication-receipt" {
+		if len(args) != 2 {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		attempt, cancel := context.WithTimeout(ctx, 5*time.Minute)
+		defer cancel()
+		var err error
+		switch mode {
+		case "kaname-publication-database":
+			err = kanamepublication.RunDatabase(attempt, args[1:])
+		case "kaname-publication-catalog":
+			err = kanamepublication.RunCatalog(attempt, args[1:])
+		case "kaname-publication-receipt":
+			err = kanamepublication.RunReceipt(attempt, args[1:])
+		}
+		if err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

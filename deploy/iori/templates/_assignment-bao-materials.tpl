@@ -208,9 +208,25 @@
 {{- $ca := get $data "ca.crt" -}}
 {{- if not (and $receipt.immutable (eq $meta.name $name) (eq $meta.namespace .root.Release.Namespace)
                  (not $meta.deletionTimestamp) (empty $meta.ownerReferences) (empty $receipt.binaryData) (eq (len $data) 2)
-                 (eq (get $data "callerUri") .caller) (regexMatch `^[a-f0-9]{64}$` .sha) (eq ($ca | sha256sum) .sha)
+                 (eq (get $data "callerUri") .caller)
+                 (or (not (hasKey . "sha")) (and (regexMatch `^[a-f0-9]{64}$` .sha) (eq ($ca | sha256sum) .sha)))
                  (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$` $ca)) -}}
   {{- fail "OpenBao assignmentController nativeAdmission requires the immutable iori-controller-apiserver-trust receipt with pinned ca.crt and callerUri" -}}
+{{- end -}}
+{{- if (get (.root.Values.kindApplication | default dict) "enabled") -}}
+  {{- $annotations := $meta.annotations | default dict -}}
+  {{- if not (and (eq $receipt.apiVersion "v1") (eq $receipt.kind "ConfigMap")
+                   $meta.uid $meta.resourceVersion (kindIs "bool" $receipt.immutable)
+                   (eq .caller "spiffe://iori-kind.local/kubernetes/kube-apiserver")
+                   (eq (get ($meta.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
+                   (eq (get $annotations "meta.helm.sh/release-name") "bao-certificates")
+                   (eq (get $annotations "meta.helm.sh/release-namespace") .root.Release.Namespace)) -}}
+    {{- fail "Kind native admission requires the Helm-owned iori-controller-apiserver-trust record and exact kube-apiserver SPIFFE URI" -}}
+  {{- end -}}
+  {{- $trust := include "iori.assignmentBaoTrust" (dict "root" .root "authorities" (dict "ca.crt" "native-admission-client")) | mustFromJson -}}
+  {{- if ne (get $trust "ca.crt") $ca -}}
+    {{- fail "Kind native admission client CA differs from native-admission-client.ca.crt in bao-certificates-trust" -}}
+  {{- end -}}
 {{- end -}}
 {{- $ca -}}
 {{- end -}}

@@ -55,7 +55,7 @@ def assemble(repository, output):
         upstream.mkdir()
         archive = scratch / "upstream.tar"
         paths = ["deploy/Chart.yaml", "deploy/values.yaml", "deploy/values.prod.yaml",
-                 "deploy/templates", "deploy/sql/authority-runtime-role.sql", "LICENSE"]
+                 "deploy/templates", "LICENSE"]
         with archive.open("wb") as result:
             subprocess.run(git + ["archive", REVISION, *paths], stdout=result, check=True)
         with tarfile.open(archive) as source:
@@ -66,7 +66,7 @@ def assemble(repository, output):
         for item in ("Chart.yaml", "values.yaml", "README.md"):
             shutil.copy2(HERE / item, installation / item)
         shutil.copytree(HERE / "templates", installation / "templates")
-        shutil.copytree(HERE / "files", installation / "files")
+        (installation / "files").mkdir()
         dependency = installation / "upstream/kaname"
         (installation / "upstream").mkdir()
         shutil.move(upstream / "deploy", dependency)
@@ -76,7 +76,8 @@ def assemble(repository, output):
         for subject, filename in (("PostgreSQL CA", "postgres-ca.patch"),
                                   ("Migration sidecar", "migration-sidecar.patch"),
                                   ("Publication lifecycle", "publication-lifecycle.patch"),
-                                  ("Kind PostgreSQL mTLS", "postgres-mtls.patch")):
+                                  ("Kind PostgreSQL mTLS", "postgres-mtls.patch"),
+                                  ("Native migration readiness", "native-migration.patch")):
             patch = HERE / "patches" / filename
             subprocess.run(["git", "apply", "--check", str(patch)], cwd=dependency, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=dependency, check=True)
@@ -88,15 +89,13 @@ def assemble(repository, output):
         merge(profile, yaml.safe_load(production.read_text()))
         default.write_text(yaml.safe_dump(profile, sort_keys=False))
 
-        # Keep the owner SQL available to the publication init containers.
+        # Only the approved migration ID is needed by the typed publication stages.
         documents = installation / "files"
-        shutil.copy2(dependency / "sql/authority-runtime-role.sql", documents)
         migration_names = subprocess.check_output(
             git + ["ls-tree", "--name-only", f"{REVISION}:internal/migrations"], text=True)
         versions = [int(match.group(1)) for name in migration_names.splitlines()
                     if (match := re.fullmatch(r"(\d+)_.*\.sql", name))]
         (documents / "migration-version").write_text(f"{max(versions)}\n")
-        shutil.rmtree(dependency / "sql")
         (installation / "PROVENANCE").write_text(
             f"Kaname revision {REVISION}\nDeployment tree {CHART_TREE}\n"
             + "".join(patch_hashes)

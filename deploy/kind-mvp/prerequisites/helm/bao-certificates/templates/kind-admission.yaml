@@ -1,0 +1,75 @@
+{{- if and (eq .Release.Namespace "prt-openbao") .Values.kindAdmission -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: iori-kind-admission-client
+  namespace: prt-openbao
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: iori-kind-admission-client}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: iori-kind-admission-client}
+    spec:
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: publish
+          image: {{ .Values.adapterImage | quote }}
+          args: [kind-admission-cert, sync]
+          securityContext:
+            # The isolated node directory belongs to UID 0 and is not group-writable.
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          readinessProbe:
+            exec:
+              command: [/iori-adapter, kind-admission-cert, ready]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 96Mi}
+          volumeMounts:
+            - {name: certificate, mountPath: /tls, readOnly: true}
+            - {name: issuer, mountPath: /trust, readOnly: true}
+            - {name: publication, mountPath: /run/iori-native-admission}
+      volumes:
+        - name: certificate
+          secret:
+            secretName: tls-native-admission-client
+            defaultMode: 0400
+            items:
+              - {key: tls.crt, path: tls.crt}
+              - {key: tls.key, path: tls.key}
+        - name: issuer
+          configMap:
+            name: bao-certificates-trust
+            items:
+              - {key: native-admission-client.ca.crt, path: ca.crt}
+        - name: publication
+          hostPath: {type: Directory, path: /run/iori-native-admission}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-kind-admission-client
+  namespace: prt-openbao
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: iori-kind-admission-client}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+{{- end -}}

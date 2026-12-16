@@ -217,6 +217,7 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		{"kaname-login-edge", "prt-kaname", "kaname-login-edge", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"}},
 		{"iori-server", "prt-iori", "iori-server", "", []string{"iori-api", "iori-api-maintenance", "iori-api-maintenance.prt-iori.svc", "iori-api-maintenance.prt-iori.svc.cluster.local", "iori-api-private", "iori-api-private.prt-iori.svc", "iori-api-private.prt-iori.svc.cluster.local", "iori-api-projection", "iori-api-projection.prt-iori.svc", "iori-api-projection.prt-iori.svc.cluster.local", "iori-api.prt-iori.svc", "iori-api.prt-iori.svc.cluster.local"}, []string{}},
 		{"openbao-server", "prt-openbao", "openbao-server", "", []string{"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"}, []string{}},
+		{"native-admission-client", "prt-openbao", "native-admission-client", "", []string{}, []string{"spiffe://iori-kind.local/kubernetes/kube-apiserver"}},
 		{"kaname-bootstrap-signer", "prt-kaname", "kaname-bootstrap-signer", "kaname-bootstrap-signer", []string{}, []string{}},
 		{"kaname-client", "prt-kaname", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"}},
 		{"kaname-bootstrap-seeder", "prt-kaname", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"}},

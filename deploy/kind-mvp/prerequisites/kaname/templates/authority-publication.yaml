@@ -20,17 +20,13 @@
     {{- fail "ConfigMap prt-kaname/bao-certificates-public requires only the SHA-256 of the bootstrap public PEM" -}}
   {{- end -}}
 {{- else -}}
-  {{- $keySHA256 = required "authnMaterial.bootstrapPublicKeySHA256 is required" .Values.authnMaterial.bootstrapPublicKeySHA256 -}}
-  {{- if not (regexMatch "^[0-9a-f]{64}$" $keySHA256) -}}
-    {{- fail "authnMaterial.bootstrapPublicKeySHA256 requires the SHA-256 of the bootstrap public PEM" -}}
-  {{- end -}}
+  {{- fail "Kaname requires the installed OpenBao certificate and Kubernetes federation profile" -}}
 {{- end -}}
-{{- $publisherImage := "docker.io/library/python:3.13-alpine@sha256:b47659d21a60135f52f162f9a9234784dcef99bdbaf6cd57c8486bfd0eddb29d" -}}
 {{- $profile := "initial-full-pod-v1" -}}
 {{- $receipt := "kaname-publication-receipt" -}}
 {{- $serviceAccount := ternary "kaname" $receipt $kindIdentity -}}
 {{- $ownerFiles := dict -}}
-{{- range $name := list "prepare-database.sh" "writer-seats.sql" "authority-runtime-role.sql" "migration-version" "publish.sh" "publish-receipt.py" -}}
+{{- range $name := list "migration-version" -}}
   {{- $_ := set $ownerFiles $name (required (printf "publication asset files/%s is missing" $name) ($.Files.Get (printf "files/%s" $name))) -}}
 {{- end -}}
 {{- $federation := include "kaname-installation.federation" . | fromJson -}}
@@ -54,7 +50,7 @@
   {{- fail "publication.initialFederationSHA256 requires publication.initialFederation" -}}
 {{- end -}}
 {{- $delivery := dict "profile" $profile "kanameImage" .Values.kaname.image "databaseImage" .Values.database.image
-    "publisherImage" $publisherImage "bootstrapKeySHA256" $keySHA256 "manifests" .Values.publication.manifests "ownerFiles" $ownerFiles -}}
+    "bootstrapKeySHA256" $keySHA256 "manifests" .Values.publication.manifests "ownerFiles" $ownerFiles -}}
 {{- if $kindIdentity -}}
   {{- $_ := set $delivery "adapterImage" $adapterImage -}}
 {{- end -}}
@@ -109,7 +105,7 @@ subjects:
   - {kind: ServiceAccount, name: {{ $serviceAccount }}, namespace: {{ .Release.Namespace }}}
 ---
 {{- $installation := dict "root" . "annotations" $annotations "serviceAccount" $serviceAccount
-    "keySHA256" $keySHA256 "publisherImage" $publisherImage "adapterImage" $adapterImage "kindIdentity" $kindIdentity -}}
+    "keySHA256" $keySHA256 "adapterImage" $adapterImage "kindIdentity" $kindIdentity -}}
 {{- $subchart := .Subcharts.kaname -}}
 {{- $template := dict "BasePath" (printf "%s/charts/kaname/templates" (trimSuffix "/templates" .Template.BasePath)) -}}
 {{ include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | nindent 0 }}

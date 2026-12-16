@@ -55,7 +55,7 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, "Iori PostgreSQL migrations applied")
 	if *sidecar {
-		if err := serveReadiness(ctx); err != nil {
+		if err := ServeReadiness(ctx); err != nil {
 			fmt.Fprintln(stderr, "cannot serve migration sidecar readiness")
 			return 1
 		}
@@ -63,7 +63,8 @@ func Run(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func serveReadiness(ctx context.Context) error {
+// ServeReadiness serves only the completion signal for a migration sidecar.
+func ServeReadiness(ctx context.Context) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)

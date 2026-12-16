@@ -9,12 +9,19 @@ V39_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.5.tgz"
 V40_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.6.tgz"
 V44_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.8.tgz"
-V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.11.tgz"
+V52_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.12.tgz"
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
+V52_HELM_REMOVALS = (
+    V51_MAILBOX_FORWARD,
+    *(f"{PREREQUISITES}/kaname/{name}" for name in (
+        "files/prepare-database.sh", "files/publish-receipt.py", "files/publish.sh",
+        "files/writer-seats.sql", "tests/test_publication_receipt.py",
+    )),
+)
 KANAME_INSTALLATION_SHA256 = {
     V44_KANAME_INSTALLATION: "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839",
     V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
-    V52_KANAME_INSTALLATION: "a1b9edf07530fb4f41133253bc5c04d0e8e1533a2350199740b0b2a820d2282a",
+    V52_KANAME_INSTALLATION: "d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541",
 }
 V52_HELM_ADDITIONS = (
     f"{PREREQUISITES}/iori-openbao.yaml",
@@ -56,6 +63,12 @@ V52_HELM_ADDITIONS = (
         "kaname/templates/_kind-bao.tpl",
         "kaname/templates/_postgres.tpl",
         "kaname/patches/postgres-mtls.patch",
+        "kaname/patches/native-migration.patch",
+        "kind-openbao.yaml",
+        "admission/admission.yaml",
+        "admission/webhook.kubeconfig",
+        "helm/bao-certificates/templates/kind-admission.yaml",
+        "helm/bao-certificates/tests/render.py",
         "helm/kaname-test-mailbox/values.schema.json",
         "helm/openbao-jwt-bootstrap/tests/render.py",
         "helm/provider-materials/templates/zot-public.yaml",
@@ -350,6 +363,6 @@ def helm_assets_for_version(version):
     if version >= 51:
         assets += V51_HELM_ADDITIONS
     if version >= 52:
-        assets = tuple(asset for asset in assets if asset != V51_MAILBOX_FORWARD)
+        assets = tuple(asset for asset in assets if asset not in V52_HELM_REMOVALS)
         assets += V52_HELM_ADDITIONS
     return assets

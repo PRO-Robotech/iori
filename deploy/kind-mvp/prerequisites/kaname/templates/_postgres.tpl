@@ -28,8 +28,4 @@
 {{- range $role := list "migrator" "runtime" "role-writer" -}}
 {{ include "kaname-installation.kindPostgresClientVolume" $role }}
 {{ end -}}
-- name: postgres-openssl-ca
-  secret:
-    secretName: kaname-postgres-ca
-    items: [{key: ca.crt, path: ca.crt}]
 {{- end -}}

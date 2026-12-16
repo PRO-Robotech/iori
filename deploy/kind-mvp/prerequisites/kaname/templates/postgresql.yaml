@@ -13,27 +13,16 @@
 {{- if ne (default false $client.clientCertificateAuth) $kindIdentity -}}
   {{- fail "kaname.db.clientCertificateAuth must match publication.kindIdentity" -}}
 {{- end -}}
-{{- $databaseTLS := dict "serverCASecret" "kaname-postgres-ca" "serverTLSSecret" "kaname-postgres-server"
-                         "clientCASecret" "kaname-postgres-ca" "replicationTLSSecret" "kaname-postgres-replication" -}}
-{{- if $kindIdentity -}}
-  {{- $_ := set $databaseTLS "serverTLSSecret" "tls-kaname-postgres-server" -}}
-  {{- $_ := set $databaseTLS "replicationTLSSecret" "tls-kaname-postgres-replication" -}}
-{{- end -}}
+{{- if not $kindIdentity -}}{{- fail "Kaname PostgreSQL requires OpenBao mTLS" -}}{{- end -}}
+{{- $databaseTLS := dict "serverCASecret" "kaname-postgres-ca" "serverTLSSecret" "tls-kaname-postgres-server"
+                         "clientCASecret" "kaname-postgres-ca" "replicationTLSSecret" "tls-kaname-postgres-replication" -}}
 {{- if hasKey $db "certificates" -}}
   {{- $configuredTLS := get $db "certificates" -}}
   {{- if not (and (kindIs "map" $configuredTLS) (or (empty $configuredTLS) (deepEqual $configuredTLS $databaseTLS))) -}}
     {{- fail "database.certificates must use the installed kaname-postgres cert-manager Secrets" -}}
   {{- end -}}
 {{- end -}}
-{{- if and (not $kindIdentity) (or (ne $client.caSecretName $databaseTLS.serverCASecret) (ne $client.caSecretKey "ca.crt")) -}}
-  {{- fail "Kaname PostgreSQL clients must verify the installed kaname-postgres-ca ca.crt trust anchor" -}}
-{{- end -}}
-{{- $profiles := list
-  (dict "name" "kaname-postgres-app" "role" "kaname_migrator" "field" "owner")
-  (dict "name" "kaname-postgres-runtime-password" "role" "kaname_runtime" "field" "runtime")
-  (dict "name" "kaname-postgres-writer-password" "role" "kaname_role_writer" "field" "roleWriter")
--}}
-{{- if $kindIdentity -}}
+{{- $profiles := dict "kaname-postgres-runtime" "kaname_runtime" "kaname-postgres-writer" "kaname_role_writer" -}}
   {{- range $password := $db.passwords -}}
     {{- if not (and (kindIs "string" $password) (eq $password "")) -}}
       {{- fail "Kind Kaname PostgreSQL uses client certificates; leave database.passwords empty" -}}
@@ -49,53 +38,6 @@
                   (empty .Values.kaname.repository.postgres.slaveUrl)) -}}
     {{- fail "Kind Kaname requires the installation PostgreSQL host, database and verify-full TLS" -}}
   {{- end -}}
-{{- else -}}
-{{- $host := "kaname-postgres-rw.prt-kaname.svc" -}}
-{{- $tls := "sslmode=verify-full&sslrootcert=%2Fetc%2Fkaname%2Fpostgres-ca%2Fca.crt" -}}
-{{- $migrationSecret := "kaname-postgres-migration-dsn" -}}
-{{- $passwords := dict -}}
-{{- range $profile := $profiles -}}
-    {{- $password := required (printf "database.passwords.%s is required" $profile.field) (get $db.passwords $profile.field) -}}
-    {{- if not (kindIs "string" $password) -}}
-      {{- fail (printf "database.passwords.%s must be a string" $profile.field) -}}
-    {{- end -}}
-    {{- $_ := set $passwords $profile.field $password -}}
-  {{- end -}}
-{{- $owner := $passwords.owner -}}
-{{- $runtime := $passwords.runtime -}}
-{{- $writer := $passwords.roleWriter -}}
-{{- if or (eq $owner $runtime) (eq $owner $writer) (eq $runtime $writer) -}}
-  {{- fail "Kaname database roles require distinct passwords" -}}
-{{- end -}}
-{{- $dsn := printf "postgres://kaname_migrator:%s@%s:5432/kaname?%s" ($owner | urlquery | replace "+" "%20") $host $tls | b64enc -}}
-{{- $executor := printf "postgres://kaname_role_writer:%s@%s:5432/kaname?%s" ($writer | urlquery | replace "+" "%20") $host $tls | b64enc -}}
-{{- range $profile := $profiles }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $profile.name }}
-  namespace: {{ $.Release.Namespace }}
-  annotations:
-    helm.sh/resource-policy: keep
-  labels:
-    cnpg.io/reload: "true"
-type: kubernetes.io/basic-auth
-data:
-  username: {{ $profile.role | b64enc | quote }}
-  password: {{ get $passwords $profile.field | b64enc | quote }}
-{{- end }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $migrationSecret }}
-  namespace: {{ .Release.Namespace }}
-type: Opaque
-data:
-  dsn: {{ $dsn | quote }}
-  executor: {{ $executor | quote }}
-{{- end }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
@@ -114,13 +56,12 @@ spec:
       database: kaname
       owner: kaname_migrator
       secret:
-        name: {{ ternary "kaname-cnpg-owner" "kaname-postgres-app" $kindIdentity }}
+        name: kaname-cnpg-owner
       dataChecksums: true
       encoding: UTF8
       localeCollate: en_US.utf8
       localeCType: en_US.utf8
   postgresql:
-    {{- if $kindIdentity }}
     pg_ident:
       - kaname_writer kaname_runtime kaname_role_writer
       - kaname_writer kaname_role_writer kaname_role_writer
@@ -129,37 +70,27 @@ spec:
       - hostssl kaname kaname_role_writer all cert map=kaname_writer
       - host all all all reject
       - host replication all all reject
-    {{- else }}
-    pg_hba:
-      - hostnossl kaname kaname_migrator,kaname_runtime,kaname_role_writer all reject
-      - hostssl kaname kaname_migrator,kaname_runtime,kaname_role_writer all scram-sha-256
-    {{- end }}
   storage:
     storageClass: {{ $db.storageClass | quote }}
     size: {{ $db.size | quote }}
-{{- range $profile := rest $profiles }}
+{{- range $name, $role := $profiles }}
 ---
 apiVersion: postgresql.cnpg.io/v1
 kind: DatabaseRole
 metadata:
-  name: {{ trimSuffix "-password" $profile.name }}
+  name: {{ $name }}
   namespace: {{ $.Release.Namespace }}
 spec:
   cluster:
     name: kaname-postgres
-  name: {{ $profile.role }}
+  name: {{ $role }}
   login: true
   inherit: false
   superuser: false
   createdb: false
   createrole: false
   password:
-    {{- if $kindIdentity }}
     mode: setNull
-    {{- else }}
-    mode: secret
-    secret: {{ $profile.name }}
-    {{- end }}
   databaseRoleReclaimPolicy: retain
 {{- end }}
 ---

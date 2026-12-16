@@ -46,6 +46,28 @@
                        "enroll-writer-seats" "complete-publication" "confirm-database" "publish-receipt" -}}
 {{- if .adapter -}}
   {{- $lifecycle = concat (list "openbao-agent" "install-kaname-hook") $lifecycle -}}
+  {{- $stages := dict
+        "install-kaname-hook" (list "install-kaname-hook")
+        "migrate" (list "kaname-migrate")
+        "inspect-database" (list "kaname-publication-database" "inspect")
+        "claim-receipt" (list "kaname-publication-receipt" "claim")
+        "prepare-database" (list "kaname-publication-database" "prepare")
+        "publish-catalog" (list "kaname-publication-catalog" "publish")
+        "enroll-writer-seats" (list "kaname-publication-database" "seats")
+        "complete-publication" (list "kaname-publication-catalog" "complete")
+        "confirm-database" (list "kaname-publication-database" "confirm")
+        "publish-receipt" (list "kaname-publication-receipt" "seal") -}}
+  {{- range $container := $podSpec.initContainers -}}
+    {{- if hasKey $stages $container.name -}}
+      {{- $native := has $container.name (list "migrate" "publish-catalog" "complete-publication") -}}
+      {{- $command := ternary (list "/var/run/iori/hook/iori-adapter") (list) $native -}}
+      {{- if not (and (eq $container.image (ternary $.image $.adapter $native))
+                       (deepEqual ($container.command | default list) $command)
+                       (deepEqual $container.args (get $stages $container.name))) -}}
+        {{- fail (printf "Kaname requires the pinned binary and arguments for %s" $container.name) -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
   {{- if not (and (deepEqual $initNames $lifecycle)
                   (eq (index $podSpec.initContainers 0).image "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b")
                   (eq (index $podSpec.initContainers 1).image .adapter)

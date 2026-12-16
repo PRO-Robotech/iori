@@ -2,67 +2,21 @@
 {{- $root := index . 0 -}}
 {{- $step := index . 1 -}}
 {{- $keySHA256 := index . 2 -}}
-{{- $kindIdentity := $root.Values.publication.kindIdentity -}}
 - name: {{ $step.name }}
   {{- if $step.postgres }}
-  image: {{ $root.Values.database.image | quote }}
-  command: ["/bin/sh", "/owner/prepare-database.sh", {{ $step.phase | quote }}]
-  env:
-    - name: PGHOST
-      value: kaname-postgres-rw.prt-kaname.svc
-    - name: PGPORT
-      value: "5432"
-    - name: PGDATABASE
-      value: kaname
-    - name: PGUSER
-      {{- if $kindIdentity }}
-      value: kaname_migrator
-      {{- else }}
-      valueFrom:
-        secretKeyRef:
-          name: kaname-postgres-app
-          key: username
-    - name: PGPASSWORD
-      valueFrom:
-        secretKeyRef:
-          name: kaname-postgres-app
-          key: password
-      {{- end }}
-    - name: PGSSLMODE
-      value: verify-full
-    - name: PGSSLROOTCERT
-      {{- if $kindIdentity }}
-      value: /etc/kaname/postgres-openssl-ca/ca.crt
-    - name: PGSSLCERT
-      value: {{ printf "%s/tls.crt" (include "kaname-installation.kindPostgresClientPath" "migrator") }}
-    - name: PGSSLKEY
-      value: {{ printf "%s/tls.key" (include "kaname-installation.kindPostgresClientPath" "migrator") }}
-      {{- else }}
-      value: /etc/kaname/postgres-ca/ca.crt
-      {{- end }}
-    - name: PGCONNECT_TIMEOUT
-      value: "5"
+  image: {{ $root.Values.publication.adapterImage | quote }}
+  imagePullPolicy: IfNotPresent
+  args: [kaname-publication-database, {{ $step.phase | quote }}]
   {{- else }}
   image: {{ $root.Values.kaname.image | quote }}
   imagePullPolicy: {{ $root.Values.kaname.imagePullPolicy }}
-  command: ["/bin/sh", "/owner/publish.sh", {{ $step.phase | quote }}]
+  command: [/var/run/iori/hook/iori-adapter]
+  args: [kaname-publication-catalog, {{ $step.phase | quote }}]
   env:
     - name: MIGRATOR_DSN
-      {{- if $kindIdentity }}
       value: {{ include "kaname-installation.kindPostgresDSN" (list "kaname_migrator" "migrator") | quote }}
     - name: KANAME_EXECUTOR_DSN
       value: {{ include "kaname-installation.kindPostgresDSN" (list "kaname_role_writer" "role-writer") | quote }}
-      {{- else }}
-      valueFrom:
-        secretKeyRef:
-          name: kaname-postgres-migration-dsn
-          key: dsn
-    - name: KANAME_EXECUTOR_DSN
-      valueFrom:
-        secretKeyRef:
-          name: kaname-postgres-migration-dsn
-          key: executor
-      {{- end }}
     - name: DELIVERY
       value: {{ $root.Values.kaname.moduleManifests.dir | default "/etc/kaname/manifests" | quote }}
     {{- if eq $step.phase "complete" }}
@@ -78,20 +32,11 @@
     - name: owner
       mountPath: /owner
       readOnly: true
-    {{- if $kindIdentity }}
     {{- include "kaname-installation.kindPostgresClientMount" "migrator" | nindent 4 }}
-    {{- if $step.postgres }}
-    - name: postgres-openssl-ca
-      mountPath: /etc/kaname/postgres-openssl-ca
-      readOnly: true
-    {{- else }}
+    - {name: postgres-ca, mountPath: /etc/kaname/postgres-ca, readOnly: true}
+    {{- if not $step.postgres }}
+    - {name: iori-hook, mountPath: /var/run/iori/hook, readOnly: true}
     {{- include "kaname-installation.kindPostgresClientMount" "role-writer" | nindent 4 }}
-    {{- end }}
-    {{- end }}
-    {{- if not (and $kindIdentity $step.postgres) }}
-    - name: postgres-ca
-      mountPath: /etc/kaname/postgres-ca
-      readOnly: true
     {{- end }}
     - name: publication-work
       mountPath: /work
@@ -118,9 +63,9 @@
 {{- $installation := index . 0 -}}
 {{- $phase := index . 1 -}}
 - name: {{ ternary "claim-receipt" "publish-receipt" (eq $phase "claim") }}
-  image: {{ $installation.publisherImage | quote }}
+  image: {{ $installation.adapterImage | quote }}
   imagePullPolicy: IfNotPresent
-  command: ["python3", "-B", "/receipt/publish-receipt.py", {{ $phase | quote }}]
+  args: [kaname-publication-receipt, {{ $phase | quote }}]
   env:
     - name: RELEASE_NAME
       value: {{ $installation.root.Release.Name | quote }}
@@ -141,7 +86,6 @@
     capabilities: {drop: [ALL]}
   volumeMounts:
     - {name: publication-work, mountPath: /work, readOnly: {{ eq $phase "seal" }}}
-    - {name: receipt-script, mountPath: /receipt, readOnly: true}
     - {name: receipt-kube, mountPath: /kube, readOnly: true}
 {{- end -}}
 
@@ -165,10 +109,6 @@
 - name: owner
   configMap:
     name: kaname-publication-owner
-- name: receipt-script
-  configMap:
-    name: kaname-publication-owner
-    items: [{key: publish-receipt.py, path: publish-receipt.py}]
 - name: receipt-kube
   projected:
     defaultMode: 0440

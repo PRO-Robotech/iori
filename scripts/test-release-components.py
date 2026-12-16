@@ -32,7 +32,7 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
-V52_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.11.tgz"
+V52_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.12.tgz"
 V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
 V50_HELM_ADDITIONS = (
@@ -318,13 +318,14 @@ class ReleaseComponentsTest(unittest.TestCase):
     def downgrade_to_v51(self):
         self.assertEqual(self.metadata["version"], 52)
         self.restore_kaname_chart(V52_KANAME_INSTALLATION, V45_KANAME_INSTALLATION)
-        historical = HELM_INVENTORY["V51_MAILBOX_FORWARD"]
-        old_template = self.bundle / historical
-        old_template.write_text("# Historical port-forward template fixture\n")
-        old_template.chmod(0o644)
-        self.metadata["siteAssets"][historical] = {
-            "path": historical, "sha256": hashlib.sha256(old_template.read_bytes()).hexdigest(),
-        }
+        for historical in HELM_INVENTORY["V52_HELM_REMOVALS"]:
+            old_template = self.bundle / historical
+            old_template.parent.mkdir(parents=True, exist_ok=True)
+            old_template.write_text("# Historical v51 asset fixture\n")
+            old_template.chmod(0o644)
+            self.metadata["siteAssets"][historical] = {
+                "path": historical, "sha256": hashlib.sha256(old_template.read_bytes()).hexdigest(),
+            }
         for asset in V52_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
             path = self.bundle / asset
@@ -1634,8 +1635,8 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v52_pins_the_kaname_chart_and_every_stock_chart(self):
         self.assertNotIn(V45_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertEqual(self.metadata["siteAssets"][V52_KANAME_INSTALLATION]["sha256"],
-                         "a1b9edf07530fb4f41133253bc5c04d0e8e1533a2350199740b0b2a820d2282a")
-        self.assertNotIn(HELM_INVENTORY["V51_MAILBOX_FORWARD"], self.metadata["siteAssets"])
+                         "d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541")
+        self.assertFalse(set(HELM_INVENTORY["V52_HELM_REMOVALS"]) & self.metadata["siteAssets"].keys())
         base = "deploy/kind-mvp/prerequisites"
         pins = (self.bundle / base / "artifacts.tsv").read_text().splitlines()
         expected = {line.split("\t")[0]: line.split("\t")[3] for line in pins

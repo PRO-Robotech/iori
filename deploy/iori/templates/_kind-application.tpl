@@ -49,8 +49,14 @@
 {{- end -}}
 {{- $_ := set $bindings "network.apiServerIP" $ip -}}
 {{- $_ := set $bindings "network.apiServerEndpoints" (list (dict "ip" $api.apiEndpointIp "port" $api.apiEndpointPort)) -}}
-{{- $_ := set $bindings "network.federationCIDR" (printf "%s/32" $api.apiEndpointIp) -}}
+{{- $endpointCIDR := printf "%s/32" $api.apiEndpointIp -}}
+{{- $_ := set $bindings "network.federationCIDR" $endpointCIDR -}}
 {{- $_ := set $bindings "network.federationPort" $api.apiEndpointPort -}}
+{{- $_ := set $bindings "network.nativeAdmissionCIDR" $endpointCIDR -}}
+{{- $caller := "spiffe://iori-kind.local/kubernetes/kube-apiserver" -}}
+{{- $admissionCA := include "iori.assignmentBaoAdmissionTrust" (dict "root" . "caller" $caller) -}}
+{{- $_ := set $bindings "network.kubeAPIServerCallerUri" $caller -}}
+{{- $_ := set $bindings "pins.nativeAdmissionClientCA" (sha256sum $admissionCA) -}}
 {{- $_ := set $bindings "network.kubernetesOrigin" "https://kubernetes.default.svc" -}}
 {{- $pins := include "iori.baoPublicPins" . | mustFromJson -}}
 {{- range $key, $role := dict "controllerWal" "controller-wal" "proofWal" "proof-to-wal" "reconcileWal" "reconcile-to-wal"
@@ -76,17 +82,19 @@
 {{- $_ := set $bindings "kaname.sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" -}}
 {{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
 {{- $release := .Values.kindApplication -}}
-{{- if not (and (eq (len $release.images) 6) (regexMatch "^[0-9a-f]{40}$" $release.sourceRevision)) -}}
-  {{- fail "Kind requires a complete release with one source revision and six image digests" -}}
+{{- if not (and (eq (len $release.images) 7) (regexMatch "^[0-9a-f]{40}$" $release.sourceRevision)) -}}
+  {{- fail "Kind requires a complete release with one source revision and seven image digests" -}}
 {{- end -}}
 {{- range $key, $name := dict "api" "api" "controller" "controller" "admin" "admin" "carrier" "launch-init"
-                              "adapter" "adapter" "projection" "vault-projection-owner" -}}
+                              "adapter" "adapter" "projection" "vault-projection-owner" "wal" "wal-owner" -}}
   {{- $image := get $release.images $key -}}
   {{- if not (regexMatch (printf "^[^@[:space:]]+/iori-%s@sha256:[0-9a-f]{64}$" $name) $image) -}}
     {{- fail (printf "Kind requires an immutable iori-%s image" $name) -}}
   {{- end -}}
   {{- $_ := set $bindings (printf "images.%s" $key) $image -}}
 {{- end -}}
+{{/* Digest of pause 3.10.1 from Kubernetes' registry promotion inventory. */}}
+{{- $_ := set $bindings "images.dormant" "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c" -}}
 {{- $profile := list "iori-kind-protected-delivery-v1" .Values.installationId "iori-kind" "protected" "urn:iori:workload"
                      $release.images.carrier $login.digests.workloadProfileDigest $deliveryCA (get $bindings "signing.workloadDelivery") -}}
 {{- $_ := set $bindings "workload.profileDigest" (printf "sha256:%s" (sha256sum (mustToJson $profile))) -}}
@@ -101,7 +109,7 @@
 {{- end -}}
 {{- $bindings := include "iori.kindApplicationBindings" . | mustFromJson -}}
 {{- $configs := dict -}}
-{{- range $name := list "api" "controller-profiles" "assignment-bootstrap" "workload-delivery" "workload-guard"
+{{- range $name := list "api" "controller-profiles" "assignment-controller" "workload-delivery" "workload-guard"
                         "workload-observation" "vault-projection-proof" "vault-projection-reconcile" "vault-projection-catalog" "vault-route" -}}
   {{- $node := required (printf "missing Kind configuration %s" $name) ($.Files.Get (printf "files/kind/%s.yaml" $name)) | fromYaml -}}
   {{- $config := include "iori.kindInstallResolve" (dict "node" $node "bindings" $bindings "configs" (dict)) -}}
@@ -111,7 +119,7 @@
 {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
 {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
 {{- range $component, $image := dict "api" "api" "assignmentController" "controller" "admin" "admin" "proxy" "adapter"
-      "vaultProjection" "projection" "walOwner" "adapter" "vaultRoute" "adapter" "registryOwner" "adapter" -}}
+      "vaultProjection" "projection" "walOwner" "wal" "vaultRoute" "adapter" "registryOwner" "adapter" -}}
   {{- $profile := get $result $component -}}
   {{- $_ := set $profile "sourceRevision" $.Values.kindApplication.sourceRevision -}}
   {{- $_ := set $profile "image" (get $bindings (printf "images.%s" $image)) -}}

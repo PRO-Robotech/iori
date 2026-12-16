@@ -58,9 +58,13 @@ api:
 assignmentController:
   enabled: true
   materialFiles:
-    config.json: {$config: assignment-bootstrap}
+    config.json: {$config: assignment-controller}
   workloadJournal:
-    enabled: false
+    enabled: true
+  nativeAdmission:
+    apiServerCIDR: {$ref: network.nativeAdmissionCIDR}
+    caBundleFile: native-admission-server-ca.crt
+    clientCASha256: {$ref: pins.nativeAdmissionClientCA}
   federationAPIServer:
     cidr: {$ref: network.federationCIDR}
     port: {$ref: network.federationPort}
@@ -70,7 +74,9 @@ assignmentController:
     - namespace: prt-iori
       podLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
       port: 9443
-
+    - namespace: prt-zot
+      podLabels: {app.kubernetes.io/name: zot, app.kubernetes.io/instance: zot}
+      port: 5000
 
 registryOwner:
   enabled: true

@@ -98,6 +98,7 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-kaname-login-edge":                        `"read"`,
 		"auth/k8s-kind/role/bao-iori-server":                              `"read"`,
 		"auth/k8s-kind/role/bao-openbao-server":                           `"read"`,
+		"auth/k8s-kind/role/bao-native-admission-client":                  `"read"`,
 		"auth/k8s-kind/role/bao-kaname-bootstrap-signer":                  `"read"`,
 		"auth/k8s-kind/role/bao-kaname-client":                            `"read"`,
 		"auth/k8s-kind/role/bao-kaname-bootstrap-seeder":                  `"read"`,

@@ -15,6 +15,7 @@ import proxy as fixture
 from bao_materials import SIGNING_PIN_ROLES, WAL_PIN_ROLES
 from bao_projection import KANAME, OPENBAO, PROFILE, projection_jwt_inputs
 from cnpg_mtls import CNPGMutualTLS, PREREQUISITES, RELEASE as POSTGRES
+from controller_installation_workload import NATIVE_CLIENT_CA, NATIVE_SERVER_CA
 from cold_install_values import OPENBAO_CA, install_openbao_ca
 
 
@@ -26,6 +27,8 @@ OPENBAO_NAMESPACE = "prt-openbao"
 KANAME_IMAGE = "172.18.0.2:30555/iori/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b"
 AGENT_IMAGE = "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 KUBE_ISSUER = "https://kubernetes.default.svc.cluster.local"
+ADMISSION_CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
+DORMANT_IMAGE = "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c"
 CONTROLLER = "openbao-authorization-controller"
 PURPOSES = ("primary", "vault", "registration")
 IMAGES = {
@@ -33,7 +36,7 @@ IMAGES = {
     for key, name, digit in (
         ("api", "api", "1"), ("admin", "admin", "2"), ("adapter", "adapter", "3"),
         ("controller", "controller", "4"), ("projection", "vault-projection-owner", "5"),
-        ("carrier", "launch-init", "6"),
+        ("carrier", "launch-init", "6"), ("wal", "wal-owner", "7"),
     )
 }
 
@@ -60,6 +63,15 @@ def secret_sources(spec, name):
 
 
 class BaoInstallTests(CNPGMutualTLS):
+    def setUp(self):
+        super().setUp()
+        group = "admissionregistration.k8s.io/v1"
+        webhooks = fixture.discovery(group, [
+            ("mutatingwebhookconfigurations", "MutatingWebhookConfiguration", False),
+            ("validatingwebhookconfigurations", "ValidatingWebhookConfiguration", False),
+        ])
+        self.server.documents[f"/apis/{group}"]["resources"].extend(webhooks["resources"])
+
     def public_map(self, namespace, name, release, data, annotations=None):
         self.add_installed_resource("ConfigMap", {
             "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
@@ -131,11 +143,17 @@ class BaoInstallTests(CNPGMutualTLS):
         })})
         init_containers = [
             {"name": "openbao-agent", "image": AGENT_IMAGE},
-            {"name": "install-kaname-hook", "image": IMAGES["adapter"]},
-            {"name": "migrate", "image": KANAME_IMAGE, "restartPolicy": "Always"},
-            *({"name": name, "image": KANAME_IMAGE} for name in (
-                "inspect-database", "claim-receipt", "prepare-database", "publish-catalog", "enroll-writer-seats",
-                "complete-publication", "confirm-database", "publish-receipt",
+            {"name": "install-kaname-hook", "image": IMAGES["adapter"], "args": ["install-kaname-hook"]},
+            {"name": "migrate", "image": KANAME_IMAGE, "restartPolicy": "Always",
+             "command": ["/var/run/iori/hook/iori-adapter"], "args": ["kaname-migrate"]},
+            *({"name": name, "args": ["kaname-publication-" + mode, phase],
+               **({"image": KANAME_IMAGE, "command": ["/var/run/iori/hook/iori-adapter"]}
+                  if mode == "catalog" else {"image": IMAGES["adapter"]})}
+              for name, mode, phase in (
+                ("inspect-database", "database", "inspect"), ("claim-receipt", "receipt", "claim"),
+                ("prepare-database", "database", "prepare"), ("publish-catalog", "catalog", "publish"),
+                ("enroll-writer-seats", "database", "seats"), ("complete-publication", "catalog", "complete"),
+                ("confirm-database", "database", "confirm"), ("publish-receipt", "receipt", "seal"),
             )),
         ]
         self.add_installed_resource("Deployment", {
@@ -171,6 +189,9 @@ class BaoInstallTests(CNPGMutualTLS):
                 "iori-postgres.anchor", "projection-client.ca", "proof-client.ca", "workload-observer-client.ca",
                 "workload-readback-client.ca",
             )
+        } | {"native-admission-server.ca.crt": NATIVE_SERVER_CA, "native-admission-client.ca.crt": NATIVE_CLIENT_CA})
+        self.public_map(NAMESPACE, "iori-controller-apiserver-trust", "bao-certificates", {
+            "ca.crt": NATIVE_CLIENT_CA, "callerUri": ADMISSION_CALLER,
         })
         self.public_map(NAMESPACE, "iori-certificates-public", "bao-certificates", {
             **{role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in WAL_PIN_ROLES},
@@ -235,6 +256,7 @@ class BaoInstallTests(CNPGMutualTLS):
             "/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity-config",
             "/api/v1/namespaces/prt-kaname/configmaps/kaname-publication-owner",
             "/api/v1/namespaces/prt-kaname/configmaps/kaname-publication-receipt",
+            "/api/v1/namespaces/prt-iori/configmaps/iori-controller-apiserver-trust",
         }.issubset(self.server.requests))
         for (kind, name), resource in docs.items():
             if kind == "ConfigMap":
@@ -284,7 +306,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assert_receipt_permissions(docs)
 
         assignment = pod(docs, "Deployment", "iori-controller")
-        self.assertIn("tls-controller", secret_sources(assignment, "material"))
+        self.assert_full_assignment(docs, assignment, public)
         acl = pod(docs, "Deployment", "iori-acl-controller")
         self.assertIn("tls-iori-projection-reconcile-metadata", secret_sources(acl, "material"))
         self.assertEqual(volumes(acl)["openbao-readback"]["configMap"]["name"], PROFILE)
@@ -299,6 +321,11 @@ class BaoInstallTests(CNPGMutualTLS):
 
         proxy = pod(docs, "Deployment", "iori-proxy")
         self.assert_key_agent(docs, proxy, "iori-proxy-reader")
+        for spec, names in ((proxy, ("genesis", "open-database-clients")), (api, ("wait-database-clients",))):
+            init = {container["name"]: container for container in spec["initContainers"]}
+            for name in names:
+                with self.subTest(wal_stage=name):
+                    self.assertEqual(init[name]["image"], IMAGES["wal"])
         for volume, leaf in (
             ("registry", "tls-registry-owner"), ("postgres-wal", "tls-wal-owner"),
             ("vault-projection-proof", "tls-projection-proof"), ("openbao-user", "tls-vault-route"),
@@ -315,6 +342,65 @@ class BaoInstallTests(CNPGMutualTLS):
                 service_selector = docs["Service", name]["spec"]["selector"]
                 self.assertTrue(service_selector)
                 self.assertLessEqual(service_selector.items(), proxy_labels.items())
+
+    def assert_full_assignment(self, docs, assignment, public_api):
+        material_source = volumes(assignment)["material"]["projected"]["sources"][0]["configMap"]["name"]
+        material = docs["ConfigMap", material_source]
+        self.assertTrue(material["immutable"])
+        self.assertEqual(material["data"]["kube-apiserver-client-ca.crt"], NATIVE_CLIENT_CA)
+        config = json.loads(material["data"]["config.json"])
+        self.assertNotIn("coldStart", config)
+        account = config["accountTemplate"]
+        self.assertTrue(account["installationProjects"])
+        workload = account["installationWorkload"]
+        self.assertEqual(workload["dormantImage"], DORMANT_IMAGE)
+        self.assertEqual(workload["nativeAdmission"]["callerUri"], ADMISSION_CALLER)
+        embedded = account["owners"][0]["embeddedWorkload"]
+        api_profile = json.loads(public_api["data"]["config.json"])["vaultProjectionAuthority"]["nativeWorkloads"]
+        self.assertEqual(embedded["localPlan"]["preparation"]["profileDigest"], api_profile["profileDigest"])
+        self.assertEqual(embedded["render"]["runtimeClassName"], "iori-native-workload")
+        self.assertEqual(volumes(assignment)["state"]["persistentVolumeClaim"]["claimName"], "iori-controller-state")
+        self.assertTrue({
+            "tls-controller", "tls-controller-wal", "tls-workload-owner", "tls-native-admission",
+            "tls-controller-plan-policy", "tls-controller-workload-observer-client", "tls-controller-workload-readback-client",
+        }.issubset(secret_sources(assignment, "material")))
+        self.assertIn(fixture.ZOT_TOKEN, volumes(assignment)["material"]["projected"]["sources"])
+        for volume, role in (("workload-journal", "fence"), ("workload-plan-journal", "plan")):
+            self.assertIn(f"tls-iori-postgres-workload-{role}", secret_sources(assignment, volume))
+        connections = docs["ConfigMap", "iori-controller-postgres-connections"]["data"]
+        self.assertIn("postgresql://iori_workload_fence@iori-postgres-rw.prt-iori.svc:5432/iori?", connections["dsn"])
+        self.assertIn("postgresql://iori_workload_plan@iori-postgres-rw.prt-iori.svc:5432/iori?", connections["plan.dsn"])
+
+        listener = docs["Service", "iori-controller-native-create"]["spec"]
+        self.assertTrue(listener["publishNotReadyAddresses"])
+        for kind in ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"):
+            hooks = docs[kind, "iori-controller-native-create"]["webhooks"]
+            self.assertTrue(hooks)
+            for hook in hooks:
+                self.assertEqual(hook["failurePolicy"], "Fail")
+                self.assertEqual(b64decode(hook["clientConfig"]["caBundle"]), NATIVE_SERVER_CA.encode())
+        network = docs["NetworkPolicy", "iori-controller"]["spec"]
+        self.assertEqual(network["ingress"], [{
+            "from": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 9444}],
+        }])
+        self.assertIn({
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
+                    "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}}}],
+            "ports": [{"protocol": "TCP", "port": 5000}],
+        }, network["egress"])
+
+    def test_kind_rejects_native_admission_client_ca_mismatch(self):
+        self.ready_database()
+        self.install_public_identity()
+        self.install_kaname()
+        self.install_public_trust()
+        path = "/api/v1/namespaces/prt-iori/configmaps/iori-controller-apiserver-trust"
+        self.server.documents[path]["data"]["ca.crt"] = NATIVE_SERVER_CA
+        self.render({
+            "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
+            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES},
+        }, release="iori", base_values=VALUES,
+           expected="Kind native admission client CA differs from native-admission-client.ca.crt")
 
 
 def load_tests(loader, _tests, _pattern):

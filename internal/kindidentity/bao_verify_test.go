@@ -25,7 +25,7 @@ func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	if validateKindAnchors(anchors, now.Add(kindPKICATTL)) == nil {
 		t.Fatal("accepted expired issuer")
 	}
-	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
+	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
 		bad[key] = anchors["iori-server.ca.crt"]
 		if validateKindAnchors(bad, now) == nil {
@@ -110,6 +110,9 @@ func TestBaoCertificateProjection(t *testing.T) {
 			func(c *x509.Certificate) { c.NotAfter = now.Add(48 * time.Hour) },
 			func(c *x509.Certificate) { c.EmailAddresses = []string{"other@example.com"} },
 			func(c *x509.Certificate) { c.IPAddresses = []net.IP{net.ParseIP("10.96.0.51")} },
+			func(c *x509.Certificate) {
+				c.URIs = append(c.URIs, &url.URL{Scheme: "spiffe", Host: "iori-kind.local", Path: "/unexpected"})
+			},
 		} {
 			bad := *spec
 			edit(&bad)

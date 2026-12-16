@@ -1,0 +1,66 @@
+--- a/templates/deployment.yaml
++++ b/templates/deployment.yaml
+@@ -224,7 +224,6 @@
+       # config/service_link_collision.go) — то есть отказ стал диагностируемым.
+       # Здесь снимается ПРИЧИНА, там — молчание: одно другого не заменяет.
+       enableServiceLinks: false
+-      # The migration probes inspect PID 1 of the migration container.
+       shareProcessNamespace: false
+       # ТОКЕН API КЛАСТЕРА НЕ МОНТИРУЕТСЯ (задача kaname#997): служба API
+       # кластера не вызывает, а умолчание платформы — монтировать токен
+@@ -312,43 +311,23 @@
+                     {{- end }}
+               {{- end }}
+         {{- end }}
+-      {{- $migrationStarted := `while IFS= read -r -d '' arg; do
+-  [ "$arg" != kaname-migration-complete ] || exit 0
+-done < /proc/1/cmdline
+-exit 1` }}
+       initContainers:
+         {{- if .Installation.kindIdentity }}
+         {{- include "kaname-installation.kindBaoInitContainers" .Installation | nindent 8 }}
+         {{- end }}
+         # A new migration container must succeed before it can announce startup.
+-        # PID 1 changes to the completion command only after the migrator exits 0.
+         - name: migrate
+           image: "{{ .Values.image }}"
+           imagePullPolicy: {{ .Values.imagePullPolicy }}
+           restartPolicy: Always
+-          command: ["/bin/sh", "-ec"]
+-          args:
+-            - |
+-              /usr/local/bin/kaname-migrator up &
+-              migrator=$!
+-              trap 'kill "$migrator" 2>/dev/null || :; wait "$migrator" || :; exit 1' TERM INT
+-              wait "$migrator"
+-              unset MIGRATOR_DSN KANAME_DB_PASSWORD
+-              exec /bin/sh -ec '
+-                trap "exit 0" TERM INT
+-                while :; do
+-                  /bin/sleep 3600 &
+-                  wait "$!"
+-                done
+-              ' kaname-migration-complete
++          command: [/var/run/iori/hook/iori-adapter]
++          args: [kaname-migrate]
+           startupProbe:
+-            exec:
+-              command: {{ list "/bin/sh" "-c" $migrationStarted | toJson }}
++            httpGet: {path: /readyz, port: 18081}
+             periodSeconds: 2
+             failureThreshold: 300
+           readinessProbe:
+-            exec:
+-              command: {{ list "/bin/sh" "-c" $migrationStarted | toJson }}
++            httpGet: {path: /readyz, port: 18081}
+             periodSeconds: 5
+             failureThreshold: 1
+           securityContext:
+@@ -359,6 +338,7 @@
+           {{- $mountMigrationConfig := not (or .Values.db.clientCertificateAuth .Values.db.migrationDSNSecretName .Values.db.migrationDSNSecretKey) }}
+           {{- if or $mountMigrationConfig .Values.db.caSecretName .Values.db.clientCertificateAuth }}
+           volumeMounts:
++            - {name: iori-hook, mountPath: /var/run/iori/hook, readOnly: true}
+             {{- if $mountMigrationConfig }}
+             - name: config
+               mountPath: /etc/kaname

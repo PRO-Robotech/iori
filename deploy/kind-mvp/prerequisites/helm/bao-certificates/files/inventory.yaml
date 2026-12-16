@@ -430,6 +430,7 @@ prt-iori:
     - openbao-server
     - public-gateway
     - operator-client
+    - native-admission-client
 prt-kaname:
   certificates:
     kaname-postgres-server:
@@ -514,5 +515,9 @@ prt-openbao:
         - openbao
         - openbao.prt-openbao.svc
         - openbao.prt-openbao.svc.cluster.local
+    native-admission-client:
+      authority: native-admission-client
+      usage: client auth
+      uris: [spiffe://iori-kind.local/kubernetes/kube-apiserver]
   peerTrust:
     - kaname-server

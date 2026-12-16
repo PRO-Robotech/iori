@@ -1,7 +1,6 @@
 # Copyright (c) PRO-Robotech
 # SPDX-License-Identifier: Apache-2.0
 
-from base64 import b64decode
 import os
 from pathlib import Path
 import shutil
@@ -9,7 +8,6 @@ import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
-from urllib.parse import parse_qs, urlsplit
 
 import yaml
 
@@ -36,87 +34,17 @@ def resources(result):
 
 
 class PostgreSQLTLS(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        scratch = TemporaryDirectory(prefix="kaname-cnpg-tls.")
-        cls.addClassCleanup(scratch.cleanup)
-        work = Path(scratch.name)
-        # Render the current installation sources against the packaged patched Kaname dependency.
-        cls.chart = work / "kaname-installation"
-        packaged = (f"{cls.chart.name}/charts/kaname/", f"{cls.chart.name}/files/")
-        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.11.tgz")
+    def test_current_chart_has_no_inline_login_or_tls_generation(self):
+        package = Path(os.environ.get("KANAME_INSTALLATION_CHART") or PACKAGES / "kaname-installation-0.1.12.tgz")
         with tarfile.open(package) as archive:
-            archive.extractall(work, members=(entry for entry in archive if entry.name.startswith(packaged)), filter="data")
-        for name in ("Chart.yaml", "values.yaml"):
-            shutil.copy(SOURCE / name, cls.chart)
-        for name in ("files", "templates"):
-            shutil.copytree(SOURCE / name, cls.chart / name, dirs_exist_ok=True)
-        cls.values = work / "fixture-values.yaml"
-        cls.values.write_text(yaml.safe_dump({
-            "database": {"passwords": {"owner": "fixture-owner", "runtime": "fixture-runtime", "roleWriter": "fixture-writer"}},
-            "kaname": {"image": "fixture.test/kaname@sha256:" + "a" * 64,
-                       "inviteMail": {"relay": "fixture.test:465", "from": "kaname@fixture.test"},
-                       "moduleManifests": {"configMaps": [{"name": "kaname-authority-delivery", "keys": ["test.iam.yaml"]}]}},
-            "publication": {"manifests": {"test.iam.yaml": "fixture authority delivery"}},
-            "tls": {role: {"certificate": "fixture-certificate", "privateKey": "fixture-key", "caCertificate": "fixture-ca"}
-                    for role in ("client", "server")},
-            "authnMaterial": {"bootstrapSigner": "fixture-signer", "bootstrapPublicKeySHA256": "a" * 64,
-                              "jwksEncryptionKey": "fixture-jwks", "secondFactorEncryptionKey": "fixture-2fa"},
-        }))
-
-    def test_cluster_pins_tls_and_application_pod_projects_only_ca_crt(self):
-        result = helm("kaname", self.chart, "prt-kaname", "--values", str(self.values))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        docs = {(doc["kind"], doc["metadata"]["name"]): doc for doc in resources(result)}
-        self.assertEqual(docs["Cluster", "kaname-postgres"]["spec"]["certificates"], CERTIFICATES)
-        for dsn in docs["Secret", "kaname-postgres-migration-dsn"]["data"].values():
-            url = urlsplit(b64decode(dsn).decode())
-            self.assertEqual(url.hostname, "kaname-postgres-rw.prt-kaname.svc")
-            self.assertEqual(parse_qs(url.query), {"sslmode": ["verify-full"],
-                                                 "sslrootcert": ["/etc/kaname/postgres-ca/ca.crt"]})
-        api = docs["Deployment", "kaname"]["spec"]["template"]["spec"]
-        self.assertIn({"name": "postgres-ca", "secret": {"secretName": "kaname-postgres-ca",
-                                                       "items": [{"key": "ca.crt", "path": "ca.crt"}]}}, api["volumes"])
-        for (kind, name), doc in docs.items():
-            if kind in {"Role", "ClusterRole"}:
-                for rule in doc.get("rules", []):
-                    if (set(rule.get("apiGroups", [])) & {"", "*"} and set(rule.get("resources", [])) & {"secrets", "*"}
-                            and set(rule["verbs"]) & {"get", "list", "watch", "*"}):
-                        names = set(rule.get("resourceNames", []))
-                        self.assertTrue(names and not names.intersection(CERTIFICATES.values()),
-                                        f"{kind}/{name} grants an application access to PostgreSQL TLS Secrets")
-            if kind not in {"Deployment", "StatefulSet", "Job"}:
-                continue
-            with self.subTest(workload=name):
-                self.check_pod_tls_references(doc["spec"]["template"]["spec"])
-
-    def check_pod_tls_references(self, pod):
-        names = set(CERTIFICATES.values())
-        for volume in pod.get("volumes", []):
-            direct = volume.get("secret")
-            sources = [(direct["secretName"], direct)] if direct else []
-            sources.extend((source["secret"]["name"], source["secret"])
-                           for source in volume.get("projected", {}).get("sources", []) if "secret" in source)
-            for name, source in sources:
-                if name in names:
-                    self.assertEqual(name, "kaname-postgres-ca")
-                    self.assertEqual(source.get("items"), [{"key": "ca.crt", "path": "ca.crt"}])
-        for group in ("initContainers", "containers", "ephemeralContainers"):
-            for container in pod.get(group, []):
-                for source in container.get("envFrom", []):
-                    self.assertNotIn(source.get("secretRef", {}).get("name"), names)
-                for variable in container.get("env", []):
-                    self.assertNotIn(variable.get("valueFrom", {}).get("secretKeyRef", {}).get("name"), names)
-
-    def test_cannot_use_postgres_ca_private_key_or_change_kind_secret_names(self):
-        for override, message in (
-            ("kaname.db.caSecretKey=tls.key", "ca.crt trust anchor"),
-            ("database.certificates.serverTLSSecret=another-server", "installed kaname-postgres cert-manager Secrets"),
-        ):
-            with self.subTest(override=override):
-                result = helm("kaname", self.chart, "prt-kaname", "--values", str(self.values), "--set", override)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
+            names = archive.getnames()
+            self.assertFalse([name for name in names if name.endswith((".sh", ".py"))])
+            for name in ("templates/postgresql.yaml", "templates/material.yaml"):
+                self.assertNotIn(b"kind: Secret", archive.extractfile("kaname-installation/" + name).read())
+            values = yaml.safe_load(archive.extractfile("kaname-installation/values.yaml"))
+            self.assertNotIn("passwords", values["database"])
+            self.assertNotIn("tls", values)
+            self.assertNotIn("authnMaterial", values)
 
 
 class CNPGOperatorTLS(unittest.TestCase):

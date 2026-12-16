@@ -191,6 +191,7 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"bao-kaname-login-edge":                        {"bao-kaname-login-edge", "bao-kaname-login-edge", "prt-kaname", "vault://prt-kaname/bao-kaname-login-edge", 60},
 	"bao-iori-server":                              {"bao-iori-server", "bao-iori-server", "prt-iori", "vault://prt-iori/bao-iori-server", 60},
 	"bao-openbao-server":                           {"bao-openbao-server", "bao-openbao-server", "prt-openbao", "vault://prt-openbao/bao-openbao-server", 60},
+	"bao-native-admission-client":                  {"bao-native-admission-client", "bao-native-admission-client", "prt-openbao", "vault://prt-openbao/bao-native-admission-client", 60},
 	"bao-kaname-bootstrap-signer":                  {"bao-kaname-bootstrap-signer", "bao-kaname-bootstrap-signer", "prt-kaname", "vault://prt-kaname/bao-kaname-bootstrap-signer", 60},
 	"bao-kaname-client":                            {"bao-kaname-client", "bao-kaname-client", "prt-kaname", "vault://prt-kaname/bao-kaname-client", 60},
 	"bao-kaname-bootstrap-seeder":                  {"bao-kaname-bootstrap-seeder", "bao-kaname-bootstrap-seeder", "prt-kaname", "vault://prt-kaname/bao-kaname-bootstrap-seeder", 60},

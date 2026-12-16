@@ -208,12 +208,14 @@ class KindBaoTest(unittest.TestCase):
         for mount, consumers in {
             "bao-agent-auth": ["openbao-agent"], "bao-agent-config": ["openbao-agent"],
             "receipt-kube": ["claim-receipt", "publish-receipt"], "bao-keys": ["openbao-agent", "kaname"],
-            "iori-hook": ["install-kaname-hook", "kaname"],
+            "iori-hook": ["install-kaname-hook", "migrate", "publish-catalog", "complete-publication", "kaname"],
         }.items():
             self.assertCountEqual([name for name, container in mounts.items() if mount in container], consumers)
         for mount, path in (("bao-keys", "/var/run/kaname/bao-keys"), ("iori-hook", "/var/run/iori/hook")):
             self.assertEqual(mounts["kaname"][mount]["mountPath"], path)
             self.assertTrue(mounts["kaname"][mount]["readOnly"])
+        for name in ("migrate", "publish-catalog", "complete-publication", "kaname"):
+            self.assertTrue(mounts[name]["iori-hook"]["readOnly"])
         self.assertEqual(containers["install-kaname-hook"]["image"], ADAPTER_IMAGE)
         self.assertEqual(containers["install-kaname-hook"]["args"], ["install-kaname-hook"])
         self.assertEqual(containers["kaname"]["command"], ["/var/run/iori/hook/iori-adapter"])
@@ -291,9 +293,22 @@ class KindBaoTest(unittest.TestCase):
         api = docs["Deployment", "kaname"]["spec"]["template"]["spec"]
         volumes = {volume["name"]: volume for volume in api["volumes"]}
         self.assertEqual(volumes["postgres-ca"]["configMap"], POSTGRES_CA)
-        self.assertEqual(volumes["postgres-openssl-ca"]["secret"], {
-            "secretName": "kaname-postgres-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}],
-        })
+        self.assertNotIn("postgres-openssl-ca", volumes)
+        self.assertNotIn("receipt-script", volumes)
+        self.assertEqual(set(docs["ConfigMap", "kaname-publication-owner"]["data"]),
+                         {"migration-version", "initial-federation.json"})
+        stages = {c["name"]: c for c in api["initContainers"]}
+        self.assertEqual(stages["migrate"]["args"], ["kaname-migrate"])
+        for probe in ("startupProbe", "readinessProbe"):
+            self.assertEqual(stages["migrate"][probe]["httpGet"], {"path": "/readyz", "port": 18081})
+        for phase, name in (("claim", "claim-receipt"), ("seal", "publish-receipt")):
+            self.assertEqual(stages[name]["args"], ["kaname-publication-receipt", phase])
+            self.assertEqual(stages[name]["image"], stages["install-kaname-hook"]["image"])
+        for phase, name in (("publish", "publish-catalog"), ("complete", "complete-publication")):
+            self.assertEqual(stages[name]["args"], ["kaname-publication-catalog", phase])
+            self.assertEqual(stages[name]["command"], ["/var/run/iori/hook/iori-adapter"])
+        for stage in stages.values():
+            self.assertFalse(set(stage.get("command", [])) & {"/bin/sh", "sh", "python3", "psql"})
         for role in ("migrator", "runtime", "role-writer"):
             self.assertEqual(volumes[f"postgres-tls-{role}"]["secret"], {
                 "secretName": f"tls-kaname-postgres-{role}", "defaultMode": 0o440,
@@ -308,7 +323,8 @@ class KindBaoTest(unittest.TestCase):
             "publish-catalog": {"postgres-ca", "postgres-tls-migrator", "postgres-tls-role-writer"},
             "complete-publication": {"postgres-ca", "postgres-tls-migrator", "postgres-tls-role-writer"},
         }
-        psql_clients = ("inspect-database", "prepare-database", "enroll-writer-seats", "confirm-database")
+        db_clients = {"inspect-database": "inspect", "prepare-database": "prepare",
+                      "enroll-writer-seats": "seats", "confirm-database": "confirm"}
         for container in api["initContainers"] + api["containers"]:
             step = container["name"]
             env = {var["name"]: var for var in container.get("env", [])}
@@ -317,15 +333,13 @@ class KindBaoTest(unittest.TestCase):
                 self.check_postgres_dsn(env["MIGRATOR_DSN"]["value"], "migrator")
             if step in ("publish-catalog", "complete-publication"):
                 self.check_postgres_dsn(env["KANAME_EXECUTOR_DSN"]["value"], "role-writer")
-            if step in psql_clients:
-                self.assertEqual(env["PGUSER"]["value"], "kaname_migrator")
-                self.assertEqual(env["PGSSLMODE"]["value"], "verify-full")
-                self.assertEqual(env["PGSSLROOTCERT"]["value"], "/etc/kaname/postgres-openssl-ca/ca.crt")
-                self.assertEqual(env["PGSSLCERT"]["value"], "/etc/kaname/postgres-tls/migrator/tls.crt")
-                self.assertEqual(env["PGSSLKEY"]["value"], "/etc/kaname/postgres-tls/migrator/tls.key")
+            if step in db_clients:
+                self.assertEqual(env, {})
+                self.assertEqual(container["args"], ["kaname-publication-database", db_clients[step]])
+                self.assertEqual(container["image"], stages["install-kaname-hook"]["image"])
             mounts = {m["name"] for m in container.get("volumeMounts", []) if m["name"].startswith("postgres-")}
-            expected = ({"postgres-openssl-ca", "postgres-tls-migrator"}
-                        if step in psql_clients else go_client_mounts.get(step, set()))
+            expected = ({"postgres-ca", "postgres-tls-migrator"}
+                        if step in db_clients else go_client_mounts.get(step, set()))
             self.assertEqual(mounts, expected, step)
 
     def test_rejects_supplied_postgres_credentials_and_wrong_certificate_identity(self):
