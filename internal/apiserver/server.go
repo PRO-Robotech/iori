@@ -27,6 +27,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apihttp"
+	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/workloadobservation"
@@ -43,6 +44,7 @@ type Config struct {
 	ShutdownTimeout                           time.Duration
 	CeremonyAvailable                         bool
 	PublicLogin                               *cliportal.PublicLogin
+	ImagePipeline                             *applicationpublish.Gate
 }
 
 // Dependencies supplies the assembled API and ownership of each admission path.
@@ -93,6 +95,9 @@ func New(cfg Config, deps Dependencies) (*Server, error) {
 		probes.accepting.Load, deps.PublicMetrics, deps.VaultCredentials)
 	if err != nil {
 		return nil, errors.New("could not register public API")
+	}
+	if cfg.ImagePipeline != nil {
+		public = cfg.ImagePipeline.Mount(public, probes.accepting.Load)
 	}
 	if cfg.PublicLogin != nil {
 		public = cfg.PublicLogin.Mount(public, probes.accepting.Load)

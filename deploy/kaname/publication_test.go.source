@@ -106,8 +106,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 8 || module.Module != "iori" {
-		t.Fatalf("expected Iori delivery revision 8, got module %q revision %d", module.Module, revision)
+	if revision, declared := module.Revision(); !declared || revision != 9 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 9, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -181,8 +181,8 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 		t.Fatal(err)
 	}
 	roles, skipped, err := moduleroles.CompileClusterRoles(module, "iori", rights)
-	if err != nil || skipped != 0 || len(roles) != 3 {
-		t.Fatalf("expected three compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
+	if err != nil || skipped != 0 || len(roles) != 4 {
+		t.Fatalf("expected four compiled Iori system roles, got %d and skipped %d: %v", len(roles), skipped, err)
 	}
 	byName := make(map[domain.RoleName]domain.Role, len(roles))
 	for _, role := range roles {
@@ -220,6 +220,13 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 	}
 	checkRules(imageUser, []domain.Rule{
 		{Module: "iori", Resources: []string{"application"}, Verbs: []string{"useimagerepository"}},
+	})
+	imagePublisher := byName["iori.image_publisher"]
+	if imagePublisher.ID != "role154357b4cfd85be9" {
+		t.Fatalf("unexpected canonical image publisher role ID %q", imagePublisher.ID)
+	}
+	checkRules(imagePublisher, []domain.Rule{
+		{Module: "iori", Resources: []string{"application"}, Verbs: []string{"publishimagerepository"}},
 	})
 	checkRules(controller, []domain.Rule{
 		{Module: "iori", Resources: []string{"environment"}, Verbs: []string{"readcontrollertarget", "reportassignmentbarrier", "reportstatus"}},
@@ -447,6 +454,7 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		{"application_build_logs", "iori_environment", "readBuildLogs"},
 		{"application_runtime_logs", "iori_environment", "readApplicationLogs"},
 		{"database_runtime_logs", "iori_environment", "readDatabaseLogs"},
+		{"image_repository_publication", "iori_application", "publishImageRepository"},
 	}
 	if !slices.Equal(policy.Supplemental, supplemental) {
 		t.Errorf("supplemental coordinates = %v, want %v", policy.Supplemental, supplemental)
@@ -528,7 +536,7 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 				subjects = []string{"user", "service_account"}
 			case "readControllerTarget", "reportAssignmentBarrier", "reportStatus":
 				subjects = []string{"service_account"}
-			case "readIngressLogs", "readBuildLogs", "readApplicationLogs", "readDatabaseLogs":
+			case "readIngressLogs", "readBuildLogs", "readApplicationLogs", "readDatabaseLogs", "publishImageRepository":
 				subjects = []string{"user"}
 			}
 			declaredSubjects := verb.Subjects
@@ -538,7 +546,11 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 			if verb.Internal || verb.Class != token || !slices.Equal(verb.From, []string{spec.pointer}) || !slices.Equal(declaredSubjects, subjects) {
 				t.Errorf("%s.%s must be a grantable exact class with explicit pointer source and approved subject types", key.objectType, key.action)
 			}
-			checkPermissionPlan(t, plans, resource.ObjectType, manifest.VerbRelationName(verb.Name), spec, subjects)
+			relation := manifest.VerbRelationName(verb.Name)
+			if verb.Name == "publishImageRepository" && relation != "v_publishimagerepository" {
+				t.Errorf("unexpected external image publication relation %q", relation)
+			}
+			checkPermissionPlan(t, plans, resource.ObjectType, relation, spec, subjects)
 		}
 	}
 	for key := range expected {

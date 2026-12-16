@@ -181,3 +181,18 @@ func TestAdminPutCreatesOnlyPrivateNewFiles(t *testing.T) {
 		}
 	}
 }
+
+func TestAdminConsoleDispatchesImageImport(t *testing.T) {
+	for _, variable := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		t.Setenv(variable, "")
+		if err := os.Unsetenv(variable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var out, diagnostics bytes.Buffer
+	input := strings.NewReader("image import --app malformed --source " + fixtureImportSource + "\nexit\n")
+	code := adminSession(t.Context(), protectedFixtureDir(t), profile{}, input, &out, &diagnostics)
+	if code != 2 || out.Len() != 0 || !strings.Contains(diagnostics.String(), "image import requires --app") {
+		t.Fatal("the admin console did not dispatch image import to the common command parser")
+	}
+}

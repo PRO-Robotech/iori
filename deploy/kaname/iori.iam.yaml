@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 8
+revision: 9
 resources:
   - name: application
     objectType: iori_application
@@ -12,6 +12,7 @@ resources:
       - {name: confirmApplicationRegistration, class: confirmapplicationregistration, from: [parent], subjects: [user, service_account]}
       - {name: confirmEnvironmentRegistration, class: confirmenvironmentregistration, from: [parent], subjects: [user, service_account]}
       - {name: listEnvironments, class: listenvironments, from: [parent]}
+      - {name: publishImageRepository, class: publishimagerepository, from: [parent], subjects: [user]}
       - {name: readApplication, class: readapplication, from: [parent]}
       - {name: readDraft, class: readdraft, from: [parent]}
       - {name: reserveEnvironment, class: reserveenvironment, from: [parent]}
@@ -113,6 +114,13 @@ roles:
       - module: iori
         resources: [application]
         classes: [useimagerepository]
+  - id: iori.image_publisher
+    description: Publish images to a selected application repository
+    tier: {tierType: iam.cluster, tierId: cluster_root}
+    rules:
+      - module: iori
+        resources: [application]
+        classes: [publishimagerepository]
   - id: iori.controller
     description: Read an assigned environment target and report reconciliation
     tier: {tierType: iam.cluster, tierId: cluster_root}

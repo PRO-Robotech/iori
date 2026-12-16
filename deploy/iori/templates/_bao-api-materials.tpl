@@ -26,14 +26,21 @@
 {{- end -}}
 
 {{- define "iori.apiBaoAuthorities" -}}
-{{- dict "kaname-ca.crt" "kaname-server" "public-gateway-ca.crt" "public-gateway"
+{{- $files := dict "kaname-ca.crt" "kaname-server" "public-gateway-ca.crt" "public-gateway"
          "backend-servers-ca.crt" "backend-servers" "candidate-client-ca.crt" "candidate-client"
          "controller-client-ca.crt" "controller-client" "maintenance-client-ca.crt" "operator-client"
-         "workload-status-ca.crt" "workload-status" | mustToJson -}}
+         "workload-status-ca.crt" "workload-status" -}}
+{{- if (.Values.kindApplication | default dict).enabled -}}
+  {{- $_ := set $files "publisher-ca.crt" "application-publisher-server" -}}
+{{- end -}}
+{{- $files | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.apiBaoLeaves" -}}
 {{- $leaves := dict "workload-readback-client" "api-workload-readback-client" -}}
+{{- if (.Values.kindApplication | default dict).enabled -}}
+  {{- $_ := set $leaves "api-to-publisher" "application-publisher-client" -}}
+{{- end -}}
 {{- range $name := list "api" "api-private" "api-projection" "api-maintenance" "api-to-fence" "api-to-proof"
                         "api-to-registry" "api-to-route" "api-to-wal" "iori-api-private-edge" "iori-api-projection-edge"
                         "iori-api-public-edge" "iori-api-vault-edge" "kaname-registration-reader" -}}

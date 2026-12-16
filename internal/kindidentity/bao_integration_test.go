@@ -156,7 +156,7 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 			if err := bao.writeKindPKI(ctx, init.Root, "pki-"+role.authority+"/sign/"+role.name, req, &signed); err != nil {
 				t.Fatal(err)
 			}
-			if !validKindLeaf([]byte(signed.Data.Certificate), role, issuer, root, time.Now()) {
+			if verifiedKindLeaf([]byte(signed.Data.Certificate), role, issuer, root, time.Now()) == nil {
 				t.Error("incompatible OpenBao certificate")
 			}
 		})

@@ -17,9 +17,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/kindidentity"
 )
 
-func TestCarrierPublisherValidatesCertManagerSigningIdentity(t *testing.T) {
+func TestPublishersValidateSeparateCertManagerSigningIdentities(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	newKey := func() *ecdsa.PrivateKey {
 		t.Helper()
@@ -69,6 +71,7 @@ func TestCarrierPublisherValidatesCertManagerSigningIdentity(t *testing.T) {
 		issuer     *x509.Certificate
 		signingKey *ecdsa.PrivateKey
 		certChain  []byte
+		verify     certificateVerifier
 		allowed    bool
 	}{
 		{name: "OpenBao-issued leaf", issuer: issuer, signingKey: issuerKey, allowed: true},
@@ -85,6 +88,16 @@ func TestCarrierPublisherValidatesCertManagerSigningIdentity(t *testing.T) {
 		{name: "foreign issuing CA under the same Kind root", issuer: foreign, signingKey: foreignKey, certChain: foreignPEM},
 		{name: "wrong intermediate appended to valid leaf", issuer: issuer, signingKey: issuerKey, certChain: foreignPEM},
 		{name: "self-signed leaf", signingKey: key},
+		{name: "approved application signer", issuer: issuer, signingKey: issuerKey, certChain: issuerPEM,
+			change: func(c *x509.Certificate) { c.Subject.CommonName = "iori-application-publisher-signer" },
+			verify: kindidentity.VerifyApplicationPublisherCertificate, allowed: true},
+		{name: "application signer cannot publish carrier", issuer: issuer, signingKey: issuerKey,
+			change: func(c *x509.Certificate) { c.Subject.CommonName = "iori-application-publisher-signer" }},
+		{name: "carrier signer cannot publish applications", issuer: issuer, signingKey: issuerKey,
+			verify: kindidentity.VerifyApplicationPublisherCertificate},
+		{name: "application signer from a foreign intermediate", issuer: foreign, signingKey: foreignKey,
+			change: func(c *x509.Certificate) { c.Subject.CommonName = "iori-application-publisher-signer" },
+			verify: kindidentity.VerifyApplicationPublisherCertificate},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			template := &x509.Certificate{SerialNumber: big.NewInt(4), Subject: pkix.Name{CommonName: "iori-launch-publisher-signer"},
@@ -98,7 +111,11 @@ func TestCarrierPublisherValidatesCertManagerSigningIdentity(t *testing.T) {
 				parent = template
 			}
 			_, encoded := issue(t, template, parent, key, tc.signingKey)
-			public, err := publicSigner(private, append(encoded, tc.certChain...), issuerPEM, rootPEM, now)
+			verify := tc.verify
+			if verify == nil {
+				verify = kindidentity.VerifyLaunchPublisherCertificate
+			}
+			public, err := publicSigner(private, append(encoded, tc.certChain...), issuerPEM, rootPEM, now, verify)
 			if !tc.allowed {
 				if err == nil {
 					t.Fatal("an unauthorized signer was accepted")

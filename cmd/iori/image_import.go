@@ -1,0 +1,224 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/PRO-Robotech/corelib/acrlevel"
+	"github.com/PRO-Robotech/corelib/ids"
+
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/spec"
+)
+
+const (
+	imageImportPath           = "/pipeline/v1/applications/"
+	imageImportRegistry       = "zot.prt-zot.svc.cluster.local:5000"
+	imageImportTimeout        = 4 * time.Minute
+	imageImportRequestTimeout = 15 * time.Second
+	imageImportPollInterval   = time.Second
+	imageImportResponseLimit  = 2048
+)
+
+var (
+	imageImportRepository  = regexp.MustCompile(`^iori/imports/[a-z0-9]+([._-][a-z0-9]+)*$`)
+	errImageImportReply    = errors.New("Iori returned an invalid image publication response")
+	errImageImportAuth     = errors.New("image import requires a current Iori browser login at ACR 2 or higher; use iori auth login --acr 2")
+	errImageImportDenied   = errors.New("Iori denied image publication for this Application")
+	errImageImportRejected = errors.New("Iori rejected image publication permanently")
+)
+
+type imageImportOptions struct {
+	applicationID string
+	source        string
+	digest        string
+}
+
+type imageImportRequest struct {
+	Source string `json:"source"`
+}
+
+type imageImportReply struct {
+	State string `json:"state"`
+	Image string `json:"image,omitempty"`
+}
+
+func parseImageImportCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
+	options := &cmd.imageImport
+	flags.StringVar(&options.applicationID, "app", "", "target Iori Application ID")
+	flags.StringVar(&options.source, "source", "", "digest-pinned source OCI image")
+	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) {
+		return *cmd, err
+	} else if err != nil || flags.NArg() != 0 || cmd.output != "json" || !jwsv1.ValidApplicationID(options.applicationID) {
+		return *cmd, errors.New("image import requires --app APP_ID and --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST")
+	}
+	ref, err := spec.ParseImage(options.source)
+	if err != nil || !strings.Contains(ref.Registry, ":") || ref.Registry == imageImportRegistry ||
+		!imageImportRepository.MatchString(ref.Repository) || options.source != ref.Registry+"/"+ref.Repository+"@"+ref.Digest {
+		return *cmd, errors.New("image import requires a canonical digest-pinned source in REGISTRY:PORT/iori/imports")
+	}
+	options.digest = ref.Digest
+	return *cmd, nil
+}
+
+func runImageImport(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
+	if _, hasFileToken := os.LookupEnv("IORI_TOKEN_FILE"); hasFileToken {
+		fmt.Fprintln(stderr, errImageImportAuth)
+		return 3
+	}
+	path, err := profilePath(cmd.profile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	p, err := loadProfile(path)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	origin, err := ioriclient.NormalizeOrigin(p.APIURL)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 2
+	}
+	verifier, err := p.verifier()
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 3
+	}
+	tokenPath, err := credentialPath(cmd.profile)
+	if err != nil {
+		fmt.Fprintln(stderr, errImageImportAuth)
+		return 3
+	}
+	verified, err := verifiedStoredCredentialProvider(verifier, p, tokenPath, false)(ctx)
+	if ctx.Err() != nil {
+		fmt.Fprintln(stderr, ctx.Err())
+		return ioriclient.ExitCode(ctx.Err())
+	}
+	user, ok := strings.CutPrefix(verified.Credential.SubjectID, "user:")
+	if err != nil || !ok || !ids.IsValid(user, "usr") || !acrlevel.Satisfies(verified.ACR, "2") {
+		fmt.Fprintln(stderr, errImageImportAuth)
+		return 3
+	}
+	transport, err := ioriclient.NewSingleExchangeTransport(p.CAFile)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ioriclient.ExitCode(err)
+	}
+	defer transport.CloseIdleConnections()
+
+	ctx, cancel := context.WithTimeout(ctx, imageImportTimeout)
+	defer cancel()
+	image, err := waitImageImport(ctx, transport, origin, verified.Credential.Bearer, cmd.imageImport, imageImportPollInterval)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		switch err {
+		case errImageImportAuth:
+			return 3
+		case errImageImportDenied:
+			return 4
+		default:
+			return ioriclient.ExitCode(err)
+		}
+	}
+	if err := json.NewEncoder(stdout).Encode(struct {
+		Image string `json:"image"`
+	}{Image: image}); err != nil {
+		fmt.Fprintln(stderr, "cannot write the Iori image publication response")
+		return 1
+	}
+	return 0
+}
+
+func waitImageImport(ctx context.Context, transport *http.Transport, origin, bearer string, options imageImportOptions, interval time.Duration) (string, error) {
+	input, _ := json.Marshal(imageImportRequest{Source: options.source})
+	endpoint := origin + imageImportPath + options.applicationID + ":importImage"
+	for {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		image, err := postImageImport(ctx, transport, endpoint, bearer, input, options)
+		if err != nil || image != "" {
+			return image, err
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(interval):
+		}
+	}
+}
+
+func postImageImport(ctx context.Context, transport *http.Transport, endpoint, bearer string, input []byte, options imageImportOptions) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, imageImportRequestTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(input))
+	if err != nil {
+		return "", errImageImportReply
+	}
+	req.GetBody = nil
+	req.Close = true
+	req.Header.Set("Authorization", "Bearer "+bearer)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := transport.RoundTrip(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", errors.New("cannot reach the configured Iori image publication endpoint over HTTPS")
+	}
+	defer resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusUnauthorized:
+		return "", errImageImportAuth
+	case http.StatusForbidden:
+		return "", errImageImportDenied
+	case http.StatusUnprocessableEntity:
+		return "", errImageImportRejected
+	case http.StatusAccepted, http.StatusOK:
+	default:
+		return "", fmt.Errorf("Iori image publication returned HTTP %d", resp.StatusCode)
+	}
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || len(resp.Header.Values("Content-Type")) != 1 || len(resp.Header.Values("Content-Encoding")) != 0 {
+		return "", errImageImportReply
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, imageImportResponseLimit+1))
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err != nil || len(raw) > imageImportResponseLimit {
+		return "", errImageImportReply
+	}
+	var reply imageImportReply
+	if resp.StatusCode == http.StatusAccepted && decodePortalJSON(raw, &reply, "state") && reply.State == "pending" {
+		return "", nil
+	}
+	if resp.StatusCode == http.StatusOK && decodePortalJSON(raw, &reply, "state", "image") && reply.State == "published" && options.matches(reply.Image) {
+		return reply.Image, nil
+	}
+	return "", errImageImportReply
+}
+
+func (o imageImportOptions) matches(image string) bool {
+	repository, ok := strings.CutPrefix(image, imageImportRegistry+"/iori/apps/")
+	account, suffix, separated := strings.Cut(repository, "--")
+	return ok && separated && ids.IsValid(account, "acc") && suffix == o.applicationID+"@"+o.digest
+}

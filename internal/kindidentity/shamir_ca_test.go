@@ -50,6 +50,46 @@ func TestOpenBaoCARootsAcceptsOnlyCurrentCACertificates(t *testing.T) {
 	}
 }
 
+func TestApplicationPublisherPublicTrustAcceptsOnlyP256PKIX(t *testing.T) {
+	namespace, release, path := publicTrustTarget("application-publisher-public")
+	if namespace != "prt-oci-publish" || release != "bao-certificates" ||
+		path != "/api/v1/namespaces/prt-oci-publish/configmaps/application-publisher-public" {
+		t.Fatal("unexpected application publisher key destination")
+	}
+	private := kindPKITestKey(t)
+	der, err := x509.MarshalPKIXPublicKey(&private.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
+	if !validApplicationPublisherPublicPEM(key) {
+		t.Fatal("refused the expected signing public key")
+	}
+	privateDER, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p384DER, err := x509.MarshalPKIXPublicKey(&p384.PublicKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, wrong := range []string{
+		"",
+		key + key,
+		string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: p384DER})),
+		string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: privateDER})),
+		key + string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: privateDER})),
+	} {
+		if validApplicationPublisherPublicPEM(wrong) {
+			t.Fatal("accepted an unexpected public key format")
+		}
+	}
+}
+
 func TestOpenBaoCAPublication(t *testing.T) {
 	ca := fixtureOpenBaoCA(t, time.Now(), true)
 	for _, tc := range []struct {

@@ -111,16 +111,18 @@ func VerifyBaoCertificates(ctx context.Context, namespace string) error {
 }
 
 func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, error)) (map[string]map[string]string, error) {
-	leaves := make(map[string][]byte)
-	err := verifyBaoCertificates(ns, now, func(name string) ([]byte, error) {
-		v, err := read(name)
-		if err == nil {
-			leaves[name] = v
-		}
-		return v, err
-	})
+	leaves, err := verifyBaoCertificates(ns, now, read)
 	if err != nil {
 		return nil, err
+	}
+	if ns == kindPublisherNamespace {
+		signer := leaves[kindApplicationPublisherRole.name]
+		server := leaves[kindPublisherServer]
+		if bytes.Equal(signer.RawSubjectPublicKeyInfo, server.RawSubjectPublicKeyInfo) {
+			return nil, errors.New("application publisher signing and TLS identities share a key")
+		}
+		pub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: signer.RawSubjectPublicKeyInfo})
+		return map[string]map[string]string{applicationPublisherPublicMap: {applicationPublisherPublicKey: string(pub)}}, nil
 	}
 	if ns != "prt-kaname" && ns != "prt-iori" {
 		return nil, nil
@@ -133,14 +135,7 @@ func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, e
 		if role.namespace != ns || !(role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
 			continue
 		}
-		block, _ := pem.Decode(leaves[role.name+".crt"])
-		if block == nil {
-			return nil, errors.New("missing verified public certificate")
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, errors.New("invalid verified public certificate")
-		}
+		cert := leaves[role.name]
 		hash := digest(cert.RawSubjectPublicKeyInfo)
 		if seen[hash] {
 			return nil, errors.New("different pinned identities share a key")
@@ -206,7 +201,7 @@ func validIoriPins(data map[string]string) bool {
 	return len(data) == len(seen) && len(seen) != 0
 }
 
-func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, error)) error {
+func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, error)) (map[string]*x509.Certificate, error) {
 	var roles []kindPKIRole
 	for _, role := range kindPKIRoles {
 		if role.namespace == ns {
@@ -214,64 +209,80 @@ func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, 
 		}
 	}
 	if len(roles) == 0 {
-		return errors.New("unsupported OpenBao certificate namespace")
+		return nil, errors.New("unsupported OpenBao certificate namespace")
 	}
 	rootPEM, err := read("root.crt")
 	if err != nil {
-		return errors.New("missing OpenBao platform root")
+		return nil, errors.New("missing OpenBao platform root")
 	}
 	root, err := kindRoot(string(rootPEM), now)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	leaves := make(map[string]*x509.Certificate, len(roles))
 	for _, role := range roles {
 		pinned, err := read(role.name + ".issuer.crt")
 		if err != nil {
-			return fmt.Errorf("missing %s issuer", role.name)
+			return nil, fmt.Errorf("missing %s issuer", role.name)
 		}
 		issuer, err := kindIntermediate(root, string(pinned), role.authority, now)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		chain, err := read(role.name + ".crt")
-		if err != nil || !validKindLeaf(chain, role, issuer, root, now) {
-			return fmt.Errorf("invalid %s leaf certificate or issuer chain", role.name)
+		if err != nil {
+			return nil, fmt.Errorf("missing %s leaf certificate", role.name)
 		}
+		leaf := verifiedKindLeaf(chain, role, issuer, root, now)
+		if leaf == nil {
+			return nil, fmt.Errorf("invalid %s leaf certificate or issuer chain", role.name)
+		}
+		leaves[role.name] = leaf
 	}
-	return nil
+	return leaves, nil
 }
 
 // VerifyLaunchPublisherCertificate checks the carrier signer against the exact
 // image-signing intermediate, its Kind root, and the installed leaf profile.
 func VerifyLaunchPublisherCertificate(chain []byte, intermediatePEM, rootPEM string, now time.Time) error {
+	return verifyPublisherCertificate(chain, intermediatePEM, rootPEM, now, kindLaunchPublisherRole)
+}
+
+// VerifyApplicationPublisherCertificate checks the application image signer
+// against its exact leaf profile and the pinned OpenBao image-signing chain.
+func VerifyApplicationPublisherCertificate(chain []byte, intermediatePEM, rootPEM string, now time.Time) error {
+	return verifyPublisherCertificate(chain, intermediatePEM, rootPEM, now, kindApplicationPublisherRole)
+}
+
+func verifyPublisherCertificate(chain []byte, intermediatePEM, rootPEM string, now time.Time, role kindPKIRole) error {
 	root, err := kindRoot(rootPEM, now)
 	if err != nil {
 		return err
 	}
-	issuer, err := kindIntermediate(root, intermediatePEM, kindLaunchPublisherRole.authority, now)
+	issuer, err := kindIntermediate(root, intermediatePEM, role.authority, now)
 	if err != nil {
 		return err
 	}
-	if !validKindLeaf(chain, kindLaunchPublisherRole, issuer, root, now) {
-		return errors.New("invalid OpenBao carrier publisher signing certificate")
+	if verifiedKindLeaf(chain, role, issuer, root, now) == nil {
+		return fmt.Errorf("invalid OpenBao %s signing certificate", role.name)
 	}
 	return nil
 }
 
-func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificate, now time.Time) bool {
+func verifiedKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificate, now time.Time) *x509.Certificate {
 	var leaf *x509.Certificate
 	for index, rest := 0, bytes.TrimSpace(chain); len(rest) != 0; index++ {
 		if index > 2 || !bytes.HasPrefix(rest, []byte("-----BEGIN CERTIFICATE-----\n")) {
-			return false
+			return nil
 		}
 		block, next := pem.Decode(rest)
 		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
 			bytes.Count(rest[:len(rest)-len(next)], []byte("-----BEGIN")) != 1 {
-			return false
+			return nil
 		}
 		cert, err := x509.ParseCertificate(block.Bytes)
 		if err != nil || index == 1 && !issuer.Equal(cert) || index == 2 && !root.Equal(cert) {
-			return false
+			return nil
 		}
 		if index == 0 {
 			leaf = cert
@@ -279,15 +290,15 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		rest = bytes.TrimSpace(next)
 	}
 	if leaf == nil {
-		return false
+		return nil
 	}
 	if role.ed25519 {
 		key, ok := leaf.PublicKey.(ed25519.PublicKey)
 		if !ok || len(key) != ed25519.PublicKeySize {
-			return false
+			return nil
 		}
 	} else if !kindPKIP256(leaf.PublicKey) {
-		return false
+		return nil
 	}
 	if leaf.IsCA || !kindPKISubject(leaf.RawSubject, role.commonName) ||
 		leaf.KeyUsage != x509.KeyUsageDigitalSignature || len(leaf.UnknownExtKeyUsage) != 0 ||
@@ -295,7 +306,7 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		leaf.NotAfter.Sub(leaf.NotBefore) > 24*time.Hour+2*time.Minute || leaf.NotAfter.After(issuer.NotAfter) ||
 		bytes.Equal(leaf.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) ||
 		bytes.Equal(leaf.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) || !exactKindSANs(leaf, role) {
-		return false
+		return nil
 	}
 	var usage x509.ExtKeyUsage
 	var expected []x509.ExtKeyUsage
@@ -316,12 +327,15 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		}
 	}
 	if !slices.Equal(leaf.ExtKeyUsage, expected) {
-		return false
+		return nil
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(issuer)
 	chains, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{usage}})
-	return err == nil && len(chains) == 1 && len(chains[0]) == 2 && chains[0][1].Equal(issuer)
+	if err != nil || len(chains) != 1 || len(chains[0]) != 2 || !chains[0][1].Equal(issuer) {
+		return nil
+	}
+	return leaf
 }
 
 func exactKindSANs(cert *x509.Certificate, role kindPKIRole) bool {

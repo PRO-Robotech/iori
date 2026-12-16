@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apigrpc"
 	"github.com/PRO-Robotech/iori/internal/apihttp"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
@@ -95,6 +96,12 @@ type MaintenanceConfig struct {
 	Contour  *maintenancehttp.Contour
 }
 
+// ImagePipeline sends authorized import requests to an independent CI owner.
+type ImagePipeline struct {
+	Registry string
+	Owner    applicationpublish.Dispatcher
+}
+
 // Config carries the installed process credentials and signature verifiers.
 type Config struct {
 	Listeners                apiserver.Config
@@ -107,6 +114,7 @@ type Config struct {
 	ControllerDiscoveryPeers []string
 	Registration             RegistrationPolicy
 	WorkloadEnrollment       *WorkloadEnrollment
+	ImagePipeline            *ImagePipeline
 	AssignmentProof          *fenceproof.Verifier
 	TrustedBuildTransition   *TrustedBuildTransitionConfig
 	Preconditions            *service.PreconditionKeys
@@ -372,6 +380,12 @@ func New(ctx context.Context, cfg Config, authorities Authorities) (_ *Runtime, 
 			return nil, err
 		}
 		cfg.Listeners.VaultProjectionAuthority = listener
+	}
+	if pipeline := cfg.ImagePipeline; pipeline != nil {
+		cfg.Listeners.ImagePipeline, err = applicationpublish.NewGate(pipeline.Registry, public, repository, pipeline.Owner)
+		if err != nil {
+			return nil, err
+		}
 	}
 	metrics := prometheus.NewRegistry()
 	for _, entry := range pools.entries() {

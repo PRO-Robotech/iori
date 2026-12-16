@@ -170,6 +170,11 @@ func resume(ctx context.Context, session profileSession, path string, wait bool,
 	}
 	defer journal.Close()
 	record := journal.Record()
+	if root := adminTunnelWorkspace(ctx); root != "" &&
+		(!validAdminTunnelFile(root, record.Source.SpecPath) ||
+			(record.Vault != nil && !validAdminTunnelFile(root, record.Vault.ValuesPath))) {
+		return result, errors.New("attached console intent refers outside the current session")
+	}
 	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
 		return result, err
 	}

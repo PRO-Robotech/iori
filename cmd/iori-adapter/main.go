@@ -46,6 +46,9 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 2
 	}
 	mode := args[0]
+	if mode == "application-publisher" || mode == "install-application-publisher" || mode == "publish-application" {
+		return runApplicationPublisher(ctx, args, stderr)
+	}
 	if mode == "kind-admission-cert" || mode == "kind-zot-trust" {
 		if len(args) != 2 || (args[1] != "sync" && args[1] != "ready") {
 			fmt.Fprintln(stderr, "usage: iori-adapter "+mode+" sync|ready")

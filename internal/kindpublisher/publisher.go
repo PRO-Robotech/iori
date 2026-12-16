@@ -1,7 +1,7 @@
 // Copyright (c) PRO-Robotech
 // SPDX-License-Identifier: Apache-2.0
 
-// Package kindpublisher copies and verifies the initial signed workload carrier.
+// Package kindpublisher publishes signed workload images to the installed Zot registry.
 package kindpublisher
 
 import (
@@ -92,6 +92,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 type subject struct {
 	source, image, digest, destinationTag string
+	referenceAnnotation                   string
 }
 
 func (cfg Config) subject() (subject, error) {
@@ -110,7 +111,7 @@ func publish(ctx context.Context, destination *destination, expected subject) er
 	if err != nil {
 		return err
 	}
-	tools, closeTools, err := openTooling()
+	tools, closeTools, err := openTooling(kindidentity.VerifyLaunchPublisherCertificate, nil)
 	if err != nil {
 		return err
 	}
@@ -136,8 +137,10 @@ func publish(ctx context.Context, destination *destination, expected subject) er
 	return nil
 }
 
-func publicSigner(rawKey, rawCertificate, issuer, root []byte, now time.Time) ([]byte, error) {
-	invalid := errors.New("the carrier publisher requires a matching OpenBao-issued P-256 PKCS#8 code signing identity")
+type certificateVerifier func(chain []byte, intermediatePEM, rootPEM string, now time.Time) error
+
+func publicSigner(rawKey, rawCertificate, issuer, root []byte, now time.Time, verify certificateVerifier) ([]byte, error) {
+	invalid := errors.New("the publisher requires a matching OpenBao-issued P-256 PKCS#8 code signing identity")
 	block, rest := pem.Decode(rawKey)
 	if block == nil || len(bytes.TrimSpace(rest)) != 0 || block.Type != "PRIVATE KEY" || len(block.Headers) != 0 {
 		return nil, invalid
@@ -155,7 +158,7 @@ func publicSigner(rawKey, rawCertificate, issuer, root []byte, now time.Time) ([
 	if err != nil || pair.Leaf == nil {
 		return nil, invalid
 	}
-	if err := kindidentity.VerifyLaunchPublisherCertificate(rawCertificate, string(issuer), string(root), now); err != nil {
+	if err := verify(rawCertificate, string(issuer), string(root), now); err != nil {
 		return nil, err
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pair.Leaf.RawSubjectPublicKeyInfo}), nil

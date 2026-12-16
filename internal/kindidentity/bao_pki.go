@@ -22,12 +22,14 @@ import (
 )
 
 const (
-	kindPKIRootMount      = "pki-root"
-	kindPKIRootName       = "Iori Kind Root CA"
-	kindPKIRootTTL        = 365 * 24 * time.Hour
-	kindPKICATTL          = 90 * 24 * time.Hour
-	kindDatabaseAnchorTTL = kindPKICATTL - 24*time.Hour
-	kindPKILeafTTL        = "24h"
+	kindPKIRootMount       = "pki-root"
+	kindPKIRootName        = "Iori Kind Root CA"
+	kindPKIRootTTL         = 365 * 24 * time.Hour
+	kindPKICATTL           = 90 * 24 * time.Hour
+	kindDatabaseAnchorTTL  = kindPKICATTL - 24*time.Hour
+	kindPKILeafTTL         = "24h"
+	kindPublisherNamespace = "prt-oci-publish"
+	kindPublisherServer    = "application-publisher-server"
 )
 
 type kindPKIRole struct {
@@ -44,6 +46,11 @@ type kindPKIRole struct {
 var kindLaunchPublisherRole = kindPKIRole{
 	name: "launch-publisher", namespace: "prt-zot", authority: "image-signing",
 	commonName: "iori-launch-publisher-signer", codeSigning: true,
+}
+
+var kindApplicationPublisherRole = kindPKIRole{
+	name: "application-publisher", namespace: kindPublisherNamespace, authority: "image-signing",
+	commonName: "iori-application-publisher-signer", codeSigning: true,
 }
 
 var kindPKIRoles = [...]kindPKIRole{
@@ -90,6 +97,9 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "iori-postgres-db-order-lease-manager", namespace: "prt-iori", authority: "iori-postgres", commonName: "iori_db_order_lease_manager", databaseUser: true},
 	{name: "zot-server", namespace: "prt-zot", authority: "zot-server", dns: []string{"zot", "zot.prt-zot.svc", "zot.prt-zot.svc.cluster.local"}, ip: "10.96.0.50"},
 	kindLaunchPublisherRole,
+	kindApplicationPublisherRole,
+	{name: kindPublisherServer, namespace: kindPublisherNamespace, authority: kindPublisherServer, dns: []string{"application-publisher.prt-oci-publish.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/application-publisher"},
+	{name: "application-publisher-client", namespace: "prt-iori", authority: "application-publisher-client", uri: "spiffe://iori-kind.local/owners/application-publication-client"},
 	{name: "envoy-gateway", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-gateway", "envoy-gateway.prt-envoy", "envoy-gateway.prt-envoy.svc", "envoy-gateway.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "envoy", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy", "envoy.prt-envoy", "envoy.prt-envoy.svc", "envoy.prt-envoy.svc.cluster.local"}, dualTLS: true},
 	{name: "envoy-rate-limit", namespace: "prt-envoy", authority: "envoy-control", dns: []string{"envoy-rate-limit", "envoy-rate-limit.prt-envoy", "envoy-rate-limit.prt-envoy.svc", "envoy-rate-limit.prt-envoy.svc.cluster.local"}, dualTLS: true},

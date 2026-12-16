@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
+	"github.com/PRO-Robotech/iori/internal/applicationpublish"
 	"github.com/PRO-Robotech/iori/internal/appmetrics"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
@@ -33,6 +35,7 @@ type RuntimeConfig struct {
 	KanameAuthorities         *KanameAuthorities                `json:"kanameAuthorities,omitempty"`
 	Registration              RegistrationConfig                `json:"registration"`
 	WorkloadEnrollment        *workloadEnrollmentConfig         `json:"workloadEnrollment,omitempty"`
+	ImagePipeline             *imagePipelineConfig              `json:"imagePipeline,omitempty"`
 	AssignmentProof           AssignmentProof                   `json:"assignmentProof"`
 	TrustedBuildTransition    *TrustedBuildTransition           `json:"trustedBuildTransition,omitempty"`
 	ScopedObservation         *scopedObservationAPIConfig       `json:"scopedObservation,omitempty"`
@@ -126,6 +129,11 @@ type RegistrationConfig struct {
 	Audience        string            `json:"audience"`
 	Provisioners    []Provisioner     `json:"provisioners"`
 	Keys            []RegistrationKey `json:"keys"`
+}
+
+type imagePipelineConfig struct {
+	Registry string    `json:"registry"`
+	Owner    ReadOwner `json:"owner"`
 }
 
 type workloadEnrollmentConfig struct {
@@ -290,6 +298,20 @@ func (c Config) LoadRuntime() (apiruntime.Config, error) {
 	}
 	if result.Registration, err = runtime.Registration.load(runtime.KanameAuthorities != nil); err != nil {
 		return apiruntime.Config{}, fmt.Errorf("configure registration confirmation: %w", err)
+	}
+	if pipeline := runtime.ImagePipeline; pipeline != nil {
+		if !applicationpublish.ValidRegistry(pipeline.Registry) || c.CLILogin == nil || !result.Registration.NativeOnly {
+			return apiruntime.Config{}, errors.New("the external image pipeline requires a fixed source, interactive login and native registration")
+		}
+		transport, err := loadWorkloadOwnerTransport(pipeline.Owner, 5*time.Second)
+		if err != nil {
+			return apiruntime.Config{}, fmt.Errorf("configure image publisher transport: %w", err)
+		}
+		owner, err := applicationpublish.Client(transport)
+		if err != nil {
+			return apiruntime.Config{}, fmt.Errorf("configure image publisher identity: %w", err)
+		}
+		result.ImagePipeline = &apiruntime.ImagePipeline{Registry: pipeline.Registry, Owner: owner}
 	}
 	if runtime.WorkloadEnrollment != nil {
 		if result.WorkloadEnrollment, err = runtime.WorkloadEnrollment.load(c.CLILogin); err != nil {

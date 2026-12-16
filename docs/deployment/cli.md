@@ -161,23 +161,20 @@ CLI передаёт второй токен при создании, обнов
 
 ### Регистрация и вход
 
-Оператор запускает регистрацию нового пользователя. В открытом терминале пользователь вводит пароль и код из письма. Linux TTY скрывает оба значения. Kaname создаёт личный Account и Project `default` в ходе регистрации. После подтверждения адреса откройте `/login` на установленном HTTPS origin Kaname, войдите своим паролем, подключите приложение-аутентификатор, подтвердите его текущим кодом и сохраните резервные коды. [Настройка приложения-аутентификатора](../../deploy/kind-mvp/prerequisites/helm/kaname-auth-edge/README.md#настройка-приложения-аутентификатора)
+В профиле Kind группа операторов может открыть локальный канал только к `iori-admin-0`. Ей достаточно `get` этого Pod и `get/create` для `pods/portforward`. Консоль слушает только loopback внутри Pod. Для входа используйте клиент `iori` из того же пакета. Откройте два локальных порта на доверенной машине пользователя и ограничьте доступ к ним на время сеанса.
 
 ```bash
-kubectl -n prt-iori exec -it pod/iori-admin-0 -- /iori admin register --email USER_EMAIL
+kubectl -n prt-iori port-forward --address 127.0.0.1 pod/iori-admin-0 17240:17240 48123:48123
 ```
 
-Оператор держит отдельный локальный канал возврата на хосте браузера и запускает консоль в другом терминале. Выберите один свободный порт для этой сессии во всех приведённых командах. Пример использует `48123`. Адрес callback остаётся `127.0.0.1` с обеих сторон канала.
+В другом терминале зарегистрируйте пользователя, подтвердите почту и отдельным подключением запустите его консоль.
 
 ```bash
-kubectl -n prt-iori port-forward --address 127.0.0.1 pod/iori-admin-0 48123:48123
+iori admin attach --port 17240 register --email USER_EMAIL
+iori admin attach --port 17240 console
 ```
 
-Пока этот канал открыт, оператор запускает консоль в другом терминале.
-
-```bash
-kubectl -n prt-iori exec -it pod/iori-admin-0 -- /iori admin console
-```
+Клиент скрывает терминальный ввод. Пароль и код подтверждения передаются по защищённому каналу в процесс регистрации. Kaname создаёт личный Account и Project `default`. В один момент доступен один сеанс. Команда `exit`, разрыв подключения или лимит в 30 минут завершают процесс и удаляют его временный каталог. Порт `48123` нужен браузеру для возврата в консоль после входа.
 
 Дальше вводите команды в приглашении `iori>` без префикса `iori`. Консоль принимает команды по одной строке. `help` перечисляет доступные команды. Для каждого входа откройте показанный HTTPS URL в браузере, проверьте аккаунт, назначение и код подтверждения, затем подтвердите сеанс на странице портала. Браузер автоматически доставит callback CLI через подготовленный канал. Выполните оба входа под одним пользователем.
 
@@ -199,7 +196,7 @@ app create --project PROJECT_ID --name web --env-name staging --reserve-only --i
 
 Первая выдача назначает `iam.project.view` только читателю регистрации и установленному контроллеру. Успешный JSON `project grant` содержит `grants[]` с `operationId` Kaname, `bindingId`, `projectId`, `roleId`, `subjectId` и `targets[]` с отдельными `type` и `id`. Сверьте Project и оба установленных ServiceAccount. ID контроллера также понадобится для `env assign`. Повтор **той же** команды в текущей консоли проверяет уже принятую операцию или читает подтверждённую выдачу по `bindingId`. Квитанция фиксирует принятую выдачу. Фактическое право появляется после её материализации. Если после отправки отсутствуют и ID операции, и ID выдачи, проверьте точную выдачу в Kaname перед новой попыткой. [Роли регистрации и контроллера](../../deploy/kaname/README.md#выдачи)
 
-Возьмите `RESERVATION_OPERATION_ID` из `.operation.id` квитанции `app create`. Проверьте адрес в `.operation.response.application` и `.operation.response.initialEnvironment`. Из этих объектов возьмите `applicationId` и `environmentId`. Вторая команда `project grant` сверяет эту серверную квитанцию с текущим пользователем и выбранным Project. Она выдаёт `iori.operator` исходному пользователю на эти App и Env и `iori.controller` установленному контроллеру только на этот Env.
+Возьмите `RESERVATION_OPERATION_ID` из `.operation.id` квитанции `app create`. Проверьте адрес в `.operation.response.application` и `.operation.response.initialEnvironment`. Из этих объектов возьмите `applicationId` и `environmentId`. Вторая команда `project grant` сверяет эту серверную квитанцию с текущим пользователем, Account и выбранным Project. Она выдаёт `iori.operator` исходному пользователю на эти App и Env, `iori.controller` установленному контроллеру только на этот Env, а `iori.image_user` и `iori.image_publisher` этому же пользователю только на этот App. Права на репозиторий начинают действовать после регистрации приложения.
 
 ```text
 project grant --project PROJECT_ID --confirm PROJECT_ID --reservation RESERVATION_OPERATION_ID
@@ -208,6 +205,29 @@ env assign --env ENVIRONMENT_ID --controller CONTROLLER_SUBJECT_ID --expected-ge
 ```
 
 `resume` регистрирует App и Env в Kaname с регистрационным токеном текущего пользователя, подтверждает их в Iori основным токеном и продолжает настроенную федерацию workload. Сверьте `.operation.id`, точный `.operation.response.address` и `result` со значением `confirmed` или `already_confirmed`. Квитанция назначения возвращает `generation` и `result=requested`. Контроллер обрабатывает назначение и готовит барьер. По квитанции назначения можно подтвердить принятие запроса, а состояние ревизии проверяется отдельно. При неоднозначном ответе повторите `resume --intent-file PATH` с исходным журналом в том же сеансе. При истечении удостоверений пройдите вход снова тем же пользователем и теми же OAuth-клиентами. Для чтения известной операции Iori используйте `operation get --id OPERATION_ID`.
+
+### Второе окружение
+
+При создании второго Environment укажите в выдаче родительское приложение. Квитанция операции должна принадлежать вошедшему пользователю в том же Account и Project. На новое окружение выдаются только `iori.operator` пользователю и `iori.controller` контроллеру. Права на образы относятся к общему приложению.
+
+```text
+env create --app APP_ID --name production --reserve-only --intent-file second-env.intent.json
+project grant --project PROJECT_ID --confirm PROJECT_ID --reservation SECOND_ENV_OPERATION_ID --app APP_ID
+resume --intent-file second-env.intent.json
+env assign --env SECOND_ENV_ID --controller CONTROLLER_SUBJECT_ID --expected-generation 0 --intent-file second-assignment.intent.json
+```
+
+### Публикация готового образа
+
+В профиле с подключённым внешним издателем войдите в основной портал с ACR 2 или выше. Используйте исходную ссылку на одиночный манифест Linux/amd64 из закреплённого реестра поставки. Введите команду после подтверждения регистрации приложения.
+
+```text
+image import --app APP_ID --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST
+```
+
+Каждый запрос проверяет право `publishImageRepository` на App. Внешний издатель вычисляет репозиторий по подтверждённому адресу, сохраняет digest, подписывает образ и проверяет результат в Zot. В команду передаются только исходная ссылка и ID приложения. Токен реестра и закрытый ключ подписи доступны исключительно в задании издателя.
+
+Консоль ждёт до четырёх минут. При потере ответа повторите ту же команду. Только подтверждённый ответ содержит `image` со ссылкой вида `zot.prt-zot.svc.cluster.local:5000/iori/apps/ACCOUNT_ID--APP_ID@sha256:DIGEST`. Используйте её в описании компонента. Проверка `useImageRepository` при записи спецификации независима от разрешения публикации.
 
 ### Файлы, Vault, деплой и управление ревизиями
 

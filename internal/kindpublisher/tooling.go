@@ -6,6 +6,7 @@ package kindpublisher
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -33,7 +34,7 @@ type tooling struct {
 	env                 []string
 }
 
-func openTooling() (result tooling, release func(), err error) {
+func openTooling(verify certificateVerifier, validateToken func([]byte) error) (result tooling, release func(), err error) {
 	cosign, err := installedExecutable("cosign")
 	if err != nil {
 		return result, nil, err
@@ -44,12 +45,12 @@ func openTooling() (result tooling, release func(), err error) {
 	}
 	key, err := readLocal(privateKeyPath, 16<<10)
 	if err != nil {
-		return result, nil, errors.New("could not read the cert-manager carrier publisher private key")
+		return result, nil, errors.New("could not read the cert-manager publisher private key")
 	}
 	defer clear(key)
 	certificate, err := readLocal(certificatePath, 32<<10)
 	if err != nil {
-		return result, nil, errors.New("could not read the cert-manager carrier publisher certificate")
+		return result, nil, errors.New("could not read the cert-manager publisher certificate")
 	}
 	issuer, err := readLocal(signerIssuerPath, 16<<10)
 	if err != nil {
@@ -57,9 +58,9 @@ func openTooling() (result tooling, release func(), err error) {
 	}
 	root, err := readLocal(signerRootPath, 16<<10)
 	if err != nil {
-		return result, nil, errors.New("could not read the OpenBao carrier publisher root")
+		return result, nil, errors.New("could not read the OpenBao publisher root")
 	}
-	publicKey, err := publicSigner(key, certificate, issuer, root, time.Now())
+	publicKey, err := publicSigner(key, certificate, issuer, root, time.Now(), verify)
 	if err != nil {
 		return result, nil, err
 	}
@@ -84,19 +85,24 @@ func openTooling() (result tooling, release func(), err error) {
 		"trusted.json": []byte(trustedRoot),
 	} {
 		if err := os.WriteFile(filepath.Join(dir, name), content, 0600); err != nil {
-			return result, nil, errors.New("could not stage the public carrier verification profile")
+			return result, nil, errors.New("could not stage the public verification profile")
 		}
 	}
 	// Cosign reads the same key bytes verified against the certificate, even
 	// if cert-manager updates the projected volume during publication.
 	if err := os.WriteFile(filepath.Join(dir, "publisher.key"), key, 0600); err != nil {
-		return result, nil, errors.New("could not stage the carrier signing key in private publisher memory")
+		return result, nil, errors.New("could not stage the signing key in private publisher memory")
 	}
 	token, err := readLocal(zotTokenPath, 16<<10)
 	if err != nil {
 		return result, nil, errors.New("could not read the projected Zot publisher identity")
 	}
 	defer clear(token)
+	if validateToken != nil {
+		if err := validateToken(token); err != nil {
+			return result, nil, err
+		}
+	}
 	if err := writeDockerCredential(dir, token); err != nil {
 		return result, nil, err
 	}
@@ -138,47 +144,86 @@ func (t tooling) copyAndSign(ctx context.Context, expected subject) (map[string]
 	if err := t.verifyManifest(ctx, expected.source, expected.digest, "source", false); err != nil {
 		return nil, err
 	}
-	// The source was authenticated by TLS and its release digest. Allow this
-	// single reference in the copy tool and keep its default policy closed.
-	policy, err := json.Marshal(map[string]any{
-		"default": []map[string]string{{"type": "reject"}},
-		"transports": map[string]any{"docker": map[string]any{
-			expected.source: []map[string]string{{"type": "insecureAcceptAnything"}},
-		}},
-	})
-	if err != nil || os.WriteFile(t.path("copy-policy.json"), policy, 0600) != nil {
-		return nil, errors.New("could not pin the carrier copy policy to the authenticated source")
-	}
-	auth := t.path("docker/config.json")
-	if _, err := t.command(ctx, "copy the exact carrier to Zot", t.skopeo, 0,
-		"--tmpdir", t.dir, "--policy", t.path("copy-policy.json"), "copy", "--all", "--preserve-digests",
-		"--src-tls-verify=true", "--dest-tls-verify=true", "--src-cert-dir", filepath.Dir(sourceCA),
-		"--dest-cert-dir", filepath.Dir(zotCA), "--dest-authfile", auth,
-		"docker://"+expected.source, "docker://"+expected.destinationTag); err != nil {
+	if err := t.copyImage(ctx, expected.source, expected.destinationTag, "--all"); err != nil {
 		return nil, err
 	}
 	if err := t.verifyManifest(ctx, expected.image, expected.digest, "Zot", true); err != nil {
 		return nil, err
 	}
-	bundlePath := t.path("signature.json")
-	if _, err := t.command(ctx, "sign the Zot carrier", t.cosign, 0, "sign", "--yes", "--key", t.path("publisher.key"),
-		"--signing-config", t.path("signing.json"), "--trusted-root", t.path("trusted.json"), "--bundle", bundlePath, expected.image); err != nil {
-		return nil, err
-	}
-	bundle, err := readLocal(bundlePath, maxBundle)
-	if err != nil || !matchesBundle(bundle, expected.digest) {
-		return nil, errors.New("Cosign did not emit a key-only v0.3 bundle for the exact carrier digest")
-	}
-	if err := t.verifySignatures(ctx, expected); err != nil {
+	bundle, err := t.signAndVerify(ctx, expected)
+	if err != nil {
 		return nil, err
 	}
 	return map[string]string{imageField: expected.image, publicKeyField: string(t.publicKey),
 		keyDigestField: hashBytes(t.publicKey), bundleField: string(bundle)}, nil
 }
 
+func (t tooling) copyImage(ctx context.Context, source, destination string, options ...string) error {
+	// The source was authenticated by TLS and its release digest. Allow this
+	// single reference in the copy tool and keep its default policy closed.
+	policy, err := json.Marshal(map[string]any{
+		"default": []map[string]string{{"type": "reject"}},
+		"transports": map[string]any{"docker": map[string]any{
+			source: []map[string]string{{"type": "insecureAcceptAnything"}},
+		}},
+	})
+	if err != nil || os.WriteFile(t.path("copy-policy.json"), policy, 0600) != nil {
+		return errors.New("could not pin the copy policy to the authenticated source")
+	}
+	auth := t.path("docker/config.json")
+	args := append([]string{"--tmpdir", t.dir, "--policy", t.path("copy-policy.json"), "copy"}, options...)
+	args = append(args, "--preserve-digests",
+		"--src-tls-verify=true", "--dest-tls-verify=true", "--src-cert-dir", filepath.Dir(sourceCA),
+		"--dest-cert-dir", filepath.Dir(zotCA), "--dest-authfile", auth,
+		"docker://"+source, "docker://"+destination)
+	_, err = t.command(ctx, "copy the exact image to Zot", t.skopeo, 0, args...)
+	return err
+}
+
+// Cosign 3 loads only its encrypted key format from --key. Import the
+// certified key without generating a second keypair. The temporary wrapper
+// and its passphrase never leave this single Pod's private workspace.
+func (t tooling) importSigningKey(ctx context.Context) (tooling, error) {
+	signer := t
+	signer.env = append(append([]string(nil), t.env...), "COSIGN_PASSWORD="+rand.Text())
+	if _, err := signer.command(ctx, "import the certified key for Cosign", t.cosign, 0, "import-key-pair",
+		"--key", t.path("publisher.key"), "--output-key-prefix", t.path("cosign")); err != nil {
+		return tooling{}, err
+	}
+	imported, err := readLocal(t.path("cosign.pub"), 4096)
+	if err != nil || !bytes.Equal(imported, t.publicKey) {
+		return tooling{}, errors.New("Cosign imported a different signing identity")
+	}
+	return signer, nil
+}
+
+func (t tooling) signAndVerify(ctx context.Context, expected subject) ([]byte, error) {
+	signer, err := t.importSigningKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	bundlePath := t.path("signature.json")
+	args := []string{"sign", "--yes", "--key", t.path("cosign.key"),
+		"--signing-config", t.path("signing.json"), "--trusted-root", t.path("trusted.json"), "--bundle", bundlePath}
+	if expected.referenceAnnotation != "" {
+		args = append(args, "--annotations", expected.referenceAnnotation+"="+expected.image)
+	}
+	if _, err := signer.command(ctx, "sign the Zot image", t.cosign, 0, append(args, expected.image)...); err != nil {
+		return nil, err
+	}
+	bundle, err := readLocal(bundlePath, maxBundle)
+	if err != nil || !matchesBundle(bundle, expected) {
+		return nil, errors.New("Cosign did not emit a key-only v0.3 bundle for the exact image")
+	}
+	if err := t.verifySignatures(ctx, expected); err != nil {
+		return nil, err
+	}
+	return bundle, nil
+}
+
 func (t tooling) matchesReceipt(expected subject, data map[string]string) bool {
 	return len(data) == 4 && data[imageField] == expected.image && data[publicKeyField] == string(t.publicKey) &&
-		data[keyDigestField] == hashBytes(t.publicKey) && matchesBundle([]byte(data[bundleField]), expected.digest)
+		data[keyDigestField] == hashBytes(t.publicKey) && matchesBundle([]byte(data[bundleField]), expected)
 }
 
 func (t tooling) verifyPublished(ctx context.Context, expected subject, bundle []byte) error {
@@ -197,7 +242,7 @@ func (t tooling) verifyPublished(ctx context.Context, expected subject, bundle [
 func (t tooling) verifyVersion(ctx context.Context) error {
 	version, err := t.command(ctx, "read the pinned Cosign version", t.cosign, 16<<10, "version")
 	if err != nil || !cosignVersion.Match(version) {
-		return errors.New("the carrier tooling must provide Cosign v3.1.6")
+		return errors.New("the publisher tooling must provide Cosign v3.1.6")
 	}
 	return nil
 }
@@ -210,12 +255,12 @@ func (t tooling) verifyManifest(ctx context.Context, image, digest, label string
 		options = append(options, "--authfile", t.path("docker/config.json"))
 	}
 	options = append(options, "--cert-dir", filepath.Dir(ca), "docker://"+image)
-	raw, err := t.command(ctx, "read the "+label+" carrier manifest", t.skopeo, maxManifest, options...)
+	raw, err := t.command(ctx, "read the "+label+" image manifest", t.skopeo, maxManifest, options...)
 	if err != nil {
 		return err
 	}
 	if "sha256:"+hashBytes(raw) != digest {
-		return errors.New("the " + label + " carrier manifest differs from the pinned digest")
+		return errors.New("the " + label + " image manifest differs from the pinned digest")
 	}
 	return nil
 }
@@ -225,7 +270,7 @@ func (t tooling) verifySignatures(ctx context.Context, expected subject) error {
 		"--check-claims=true", "--insecure-ignore-tlog=true", "--insecure-ignore-sct=true"}
 	registry := append([]string{"verify"}, verify...)
 	registry = append(registry, "--output", "json", expected.image)
-	result, err := t.command(ctx, "verify the Zot carrier signature", t.cosign, maxBundle, registry...)
+	result, err := t.command(ctx, "verify the Zot image signature", t.cosign, maxBundle, registry...)
 	if err != nil {
 		return err
 	}
@@ -235,7 +280,7 @@ func (t tooling) verifySignatures(ctx context.Context, expected subject) error {
 	bundle := append([]string{"verify-blob-attestation"}, verify...)
 	bundle = append(bundle, "--bundle", t.path("signature.json"), "--digest", strings.TrimPrefix(expected.digest, "sha256:"),
 		"--digestAlg", "sha256", "--type", signatureType)
-	_, err = t.command(ctx, "verify the offline carrier bundle", t.cosign, 0, bundle...)
+	_, err = t.command(ctx, "verify the offline image bundle", t.cosign, 0, bundle...)
 	return err
 }
 
@@ -279,20 +324,29 @@ func matchesRegistrySignature(raw []byte, expected subject) bool {
 				Digest string `json:"docker-manifest-digest"`
 			} `json:"image"`
 		} `json:"critical"`
+		Optional map[string]json.RawMessage `json:"optional"`
 	}
 	if json.Unmarshal(raw, &result) != nil {
 		return false
 	}
 	for _, signature := range result {
 		if signature.Critical.Type == signatureType && signature.Critical.Identity.Reference == expected.image &&
-			signature.Critical.Image.Digest == expected.digest {
+			signature.Critical.Image.Digest == expected.digest && matchesReferenceAnnotation(signature.Optional, expected) {
 			return true
 		}
 	}
 	return false
 }
 
-func matchesBundle(raw []byte, digest string) bool {
+func matchesReferenceAnnotation(fields map[string]json.RawMessage, expected subject) bool {
+	if expected.referenceAnnotation == "" {
+		return true
+	}
+	var reference string
+	return json.Unmarshal(fields[expected.referenceAnnotation], &reference) == nil && reference == expected.image
+}
+
+func matchesBundle(raw []byte, expected subject) bool {
 	var bundle struct {
 		MediaType    string                     `json:"mediaType"`
 		Verification map[string]json.RawMessage `json:"verificationMaterial"`
@@ -331,10 +385,12 @@ func matchesBundle(raw []byte, digest string) bool {
 		Type          string `json:"_type"`
 		PredicateType string `json:"predicateType"`
 		Subject       []struct {
-			Digest map[string]string `json:"digest"`
+			Digest      map[string]string          `json:"digest"`
+			Annotations map[string]json.RawMessage `json:"annotations"`
 		} `json:"subject"`
 	}
 	return err == nil && json.Unmarshal(statement, &evidence) == nil && evidence.Type == "https://in-toto.io/Statement/v1" &&
 		evidence.PredicateType == signatureType && len(evidence.Subject) == 1 && len(evidence.Subject[0].Digest) == 1 &&
-		evidence.Subject[0].Digest["sha256"] == strings.TrimPrefix(digest, "sha256:")
+		evidence.Subject[0].Digest["sha256"] == strings.TrimPrefix(expected.digest, "sha256:") &&
+		matchesReferenceAnnotation(evidence.Subject[0].Annotations, expected)
 }

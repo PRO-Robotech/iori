@@ -4,9 +4,11 @@
 package kindidentity
 
 import (
+	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"maps"
 	"math/big"
@@ -25,7 +27,7 @@ func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	if validateKindAnchors(anchors, now.Add(kindPKICATTL)) == nil {
 		t.Fatal("accepted expired issuer")
 	}
-	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-client.ca.crt", "image-signing.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
+	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-client.ca.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt", "application-publisher-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
 		bad[key] = anchors["iori-server.ca.crt"]
 		if validateKindAnchors(bad, now) == nil {
@@ -39,9 +41,21 @@ func TestBaoCertificateProjection(t *testing.T) {
 	rootKey := kindPKITestKey(t)
 	root := kindPKITestCA(t, kindPKIRootName, 1, 1, now, kindPKIRootTTL, rootKey, nil, rootKey)
 	public := map[string]string{"root.crt": kindPKIPublicPEM(root)}
+	type authority struct {
+		key  *ecdsa.PrivateKey
+		cert *x509.Certificate
+	}
+	authorities := make(map[string]authority)
+	publisherKey := kindPKITestKey(t)
+	var sharedPublisherServer string
 	for i, role := range kindPKIRoles {
-		key := kindPKITestKey(t)
-		ca := kindPKITestCA(t, "Iori Kind "+role.authority+" CA", int64(10+i), 0, now, kindPKICATTL, key, root, rootKey)
+		issuer, exists := authorities[role.authority]
+		if !exists {
+			issuer.key = kindPKITestKey(t)
+			issuer.cert = kindPKITestCA(t, "Iori Kind "+role.authority+" CA", int64(10+i), 0, now, kindPKICATTL, issuer.key, root, rootKey)
+			authorities[role.authority] = issuer
+		}
+		ca := issuer.cert
 		public[role.name+".issuer.crt"] = kindPKIPublicPEM(ca)
 		spec := &x509.Certificate{
 			SerialNumber: big.NewInt(100), NotBefore: now.Add(-30 * time.Second), NotAfter: now.Add(24 * time.Hour),
@@ -75,6 +89,9 @@ func TestBaoCertificateProjection(t *testing.T) {
 			}
 		}
 		var pub any = &kindPKITestKey(t).PublicKey
+		if role.name == "application-publisher" {
+			pub = &publisherKey.PublicKey
+		}
 		if role.ed25519 {
 			p, _, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
@@ -83,7 +100,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 			pub = p
 		}
 		issue := func(template *x509.Certificate) string {
-			raw, err := x509.CreateCertificate(rand.Reader, template, ca, pub, key)
+			raw, err := x509.CreateCertificate(rand.Reader, template, ca, pub, issuer.key)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -95,7 +112,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		}
 		leaf := issue(spec)
 		public[role.name+".crt"] = leaf + kindPKIPublicPEM(ca)
-		if !validKindLeaf([]byte(leaf), role, ca, root, now) || !validKindLeaf([]byte(public[role.name+".crt"]+public["root.crt"]), role, ca, root, now) {
+		if verifiedKindLeaf([]byte(leaf), role, ca, root, now) == nil || verifiedKindLeaf([]byte(public[role.name+".crt"]+public["root.crt"]), role, ca, root, now) == nil {
 			t.Fatalf("refused valid %s chain", role.name)
 		}
 		for _, edit := range []func(*x509.Certificate){
@@ -119,14 +136,18 @@ func TestBaoCertificateProjection(t *testing.T) {
 		} {
 			bad := *spec
 			edit(&bad)
-			if validKindLeaf([]byte(issue(&bad)), role, ca, root, now) {
+			if verifiedKindLeaf([]byte(issue(&bad)), role, ca, root, now) != nil {
 				t.Fatalf("accepted invalid %s identity", role.name)
 			}
 		}
 		for _, bad := range []string{leaf + "garbage", leaf + public["root.crt"], leaf + leaf, "-----BEGIN CERTIFICATE-----\n" + leaf} {
-			if validKindLeaf([]byte(bad), role, ca, root, now) {
+			if verifiedKindLeaf([]byte(bad), role, ca, root, now) != nil {
 				t.Fatalf("accepted malformed %s chain", role.name)
 			}
+		}
+		if role.name == kindPublisherServer {
+			pub = &publisherKey.PublicKey
+			sharedPublisherServer = issue(spec) + kindPKIPublicPEM(ca)
 		}
 	}
 	read := func(name string) ([]byte, error) {
@@ -136,7 +157,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		}
 		return []byte(value), nil
 	}
-	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy"} {
+	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy", "prt-oci-publish"} {
 		publications, err := verifiedPublications(ns, now.Add(time.Hour), read)
 		if err != nil {
 			t.Fatal(err)
@@ -165,14 +186,49 @@ func TestBaoCertificateProjection(t *testing.T) {
 				!validSPKIHash(publications[kanameServerMap][kanameServerDigest]) {
 				t.Fatal("missing bootstrap signing digest or server SPKI")
 			}
+		case "prt-oci-publish":
+			spki, err := x509.MarshalPKIXPublicKey(&publisherKey.PublicKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expected := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: spki})
+			if len(publications) != 1 || !maps.Equal(publications["application-publisher-public"], map[string]string{"publisher-public.pem": string(expected)}) {
+				t.Fatal("expected the verified application signer PKIX public key")
+			}
 		default:
 			if len(publications) != 0 {
 				t.Fatal("unexpected publication outside application namespaces")
 			}
 		}
 	}
+	publisher := []byte(public["application-publisher.crt"])
+	carrier := []byte(public["launch-publisher.crt"])
+	imageSigning := public["application-publisher.issuer.crt"]
+	rootPEM := public["root.crt"]
+	if err := VerifyApplicationPublisherCertificate(publisher, imageSigning, rootPEM, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyLaunchPublisherCertificate(carrier, imageSigning, rootPEM, now); err != nil {
+		t.Fatal(err)
+	}
+	if VerifyApplicationPublisherCertificate(carrier, imageSigning, rootPEM, now) == nil ||
+		VerifyLaunchPublisherCertificate(publisher, imageSigning, rootPEM, now) == nil ||
+		VerifyApplicationPublisherCertificate(publisher, public["application-publisher-server.issuer.crt"], rootPEM, now) == nil ||
+		VerifyApplicationPublisherCertificate(publisher, imageSigning, rootPEM, now.Add(25*time.Hour)) == nil {
+		t.Fatal("accepted a certificate from a different role, issuer or validity period")
+	}
+	public["application-publisher-server.crt"] = sharedPublisherServer
+	if _, err := verifiedPublications("prt-oci-publish", now, read); err == nil {
+		t.Fatal("published a signing key shared with the TLS server")
+	}
+	public["application-publisher.crt"] = string(carrier)
+	if publications, err := verifiedPublications("prt-oci-publish", now, read); err == nil || len(publications) != 0 {
+		t.Fatal("published the carrier signer's key for application images")
+	}
 	public["kaname-internal.issuer.crt"] = public["kaname-login-edge.issuer.crt"]
-	if verifyBaoCertificates("prt-iori", now, read) == nil || verifyBaoCertificates("foreign", now, read) == nil {
-		t.Fatal("wrong boundary accepted")
+	for _, ns := range []string{"prt-iori", "foreign"} {
+		if _, err := verifyBaoCertificates(ns, now, read); err == nil {
+			t.Fatalf("wrong boundary accepted for %s", ns)
+		}
 	}
 }

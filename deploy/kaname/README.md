@@ -1,6 +1,6 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 8.
+[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 9.
 Он объявляет каталог действий и системные роли Iori. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и
@@ -108,6 +108,7 @@ Environment. При потере ответа повторите ту же ко�
 |---|---|---|
 | `iori.operator` | `role02c272c55c094e54` | Пользователь. `iori.application:APP_ID` и `iori.environment:ENV_ID`. |
 | `iori.image_user` | `rol125f4a663a1b4206d` | Пользователь или CI. `iori.application:APP_ID`. |
+| `iori.image_publisher` | `role154357b4cfd85be9` | Пользователь. `iori.application:APP_ID`. |
 | `iori.controller` | `rol862867c9af78ae1ff` | Сервисный аккаунт контроллера. `iori.environment:ENV_ID`. |
 
 Указывайте тип и ID отдельными полями каждого элемента цели. Обе команды
@@ -123,6 +124,12 @@ Environment. При потере ответа повторите ту же ко�
 образа оформляются отдельно. Путь в реестре следует из канонического адреса
 Application. Одна выдача действует во всех его окружениях, в которых у
 того же субъекта есть `writeSpec`.
+
+Для публикации готового OCI-образа команда `project grant --reservation`
+по квитанции первого Application выдаёт `iori.image_publisher` инициатору
+резервирования на этот Application. Перед каждой публикацией внешняя служба
+проверяет `v_publishimagerepository` на `iori_application:APP_ID` для
+проверенного `user:USER_ID` через `Check` с `HIGHER_CONSISTENCY`.
 
 Перечисляйте точные строчные токены действий в `Role.rules` и регистрируйте
 объект под его исходным Project. Например, право CI на запись декларации и

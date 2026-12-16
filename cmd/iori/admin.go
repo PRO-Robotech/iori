@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"time"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -27,6 +28,8 @@ const (
 	adminUsage = `Usage:
   iori admin register --email EMAIL
   iori admin console
+  iori admin attach --port PORT register --email EMAIL
+  iori admin attach --port PORT console
   iori admin vault-intent close --env ID --intent ID --reason CODE --ticket ID --idempotency-key KEY
     --api-url HTTPS_ORIGIN --peer-uri SPIFFE_URI --ca-file PATH
     --client-cert-file PATH --client-key-file PATH --token-file PATH
@@ -59,6 +62,13 @@ func runAdmin(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 			return runAdminRegister(ctx, args[1:], stdin, stdout, stderr)
 		case "console":
 			return runAdminConsole(ctx, args[1:], stdin, stdout, stderr)
+		case "attach":
+			return runAdminAttach(ctx, args[1:], stdin, stdout, stderr)
+		case "tunnel-worker":
+			if len(args) != 1 || os.Getenv(adminTunnelWorkerEnv) != "enabled" {
+				return 2
+			}
+			return runAdminTunnelWorker(ctx, stdin, stdout, stderr)
 		case "init-workspace":
 			if len(args) != 1 || prepareAdminWorkspace(adminWorkRoot) != nil {
 				fmt.Fprintln(stderr, "Cannot initialize the private Iori workspace.")
@@ -68,9 +78,7 @@ func runAdmin(ctx context.Context, args []string, stdin io.Reader, stdout, stder
 		}
 	}
 	if len(args) == 1 && args[0] == "pod" {
-		// Keep the exec target available without opening a listener or loading credentials.
-		<-ctx.Done()
-		return 0
+		return runAdminPod(ctx)
 	}
 	if len(args) != 0 && args[0] == "database-qualification" {
 		return runDatabaseQualification(ctx, args[1:], stdout, stderr)

@@ -1,0 +1,285 @@
+{{- $name := "application-publisher" -}}
+{{- $namespace := "prt-oci-publish" -}}
+{{- $trustName := "bao-certificates-trust" -}}
+{{- if not (and (eq .Release.Name $name) (eq .Release.Namespace $namespace)) -}}
+  {{- fail "Application publication requires the application-publisher release in prt-oci-publish" -}}
+{{- end -}}
+{{- $adapter := required "application-publisher.adapterImage is required" .Values.adapterImage -}}
+{{- $tooling := required "application-publisher.toolingImage is required" .Values.toolingImage -}}
+{{- $hostnamePart := `[a-z0-9]+([a-z0-9-]*[a-z0-9])?` -}}
+{{- $repositoryPart := `[a-z0-9]+(([._]|__|-+)[a-z0-9]+)*` -}}
+{{- $imagePattern := printf `^%s(\.%s)*(:[1-9][0-9]{0,4})?(/%s)+@sha256:[a-f0-9]{64}$` $hostnamePart $hostnamePart $repositoryPart -}}
+{{- range $image := list $adapter $tooling -}}
+  {{- if or (gt (len $image) 512) (not (regexMatch $imagePattern $image)) -}}
+    {{- fail "application-publisher adapter and tooling images must be exact registry references pinned by SHA-256" -}}
+  {{- end -}}
+  {{- $authority := splitList ":" (first (splitList "/" $image)) -}}
+  {{- if and (eq (len $authority) 2) (gt (int (last $authority)) 65535) -}}
+    {{- fail "application-publisher adapter and tooling registries require a valid port" -}}
+  {{- end -}}
+{{- end -}}
+{{- $ipv4 := `((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
+{{- $literalIPv4 := printf `^%s$` $ipv4 -}}
+{{- $localIP := `^(0\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)` -}}
+{{- $source := required "application-publisher.source.registry is required" .Values.source.registry -}}
+{{- if not (regexMatch (printf `^%s:[1-9][0-9]{0,4}$` $ipv4) $source) -}}
+  {{- fail "application-publisher.source.registry must be a literal IPv4:port authority" -}}
+{{- end -}}
+{{- $sourceIP := first (splitList ":" $source) -}}
+{{- $sourcePort := last (splitList ":" $source) | int -}}
+{{- if or (gt $sourcePort 65535) (regexMatch $localIP $sourceIP) -}}
+  {{- fail "application-publisher.source.registry requires a reachable IPv4 authority with a valid port" -}}
+{{- end -}}
+{{- $sourceCA := required "application-publisher.source.caPEM is required" .Values.source.caPEM -}}
+{{- $certificatePEM := `-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----` -}}
+{{- if not (regexMatch (printf `^(%s[ \t\r\n]*)+$` $certificatePEM) (trim $sourceCA)) -}}
+  {{- fail "application-publisher.source.caPEM must contain only public PEM CA certificates" -}}
+{{- end -}}
+
+{{- $trust := lookup "v1" "ConfigMap" $namespace $trustName | default dict -}}
+{{- $trustMetadata := $trust.metadata | default dict -}}
+{{- if not (and (eq $trust.apiVersion "v1") (eq $trust.kind "ConfigMap") $trust.immutable
+                (eq $trustMetadata.name $trustName) (eq $trustMetadata.namespace $namespace)
+                (not $trustMetadata.deletionTimestamp) (empty $trustMetadata.ownerReferences) (empty $trust.binaryData)
+                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $trustMetadata) "Helm")
+                (eq (dig "annotations" "meta.helm.sh/release-name" "" $trustMetadata) "bao-certificates")
+                (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $trustMetadata) $namespace)) -}}
+  {{- fail "application-publisher requires immutable prt-oci-publish/bao-certificates-trust owned by bao-certificates" -}}
+{{- end -}}
+{{- range $key := list "root.crt" "image-signing.ca.crt" "application-publisher-server.ca.crt"
+                       "application-publisher-client.ca.crt" "zot-server.ca.crt" -}}
+  {{- if not (regexMatch (printf `^%s$` $certificatePEM) (get ($trust.data | default dict) $key | trim)) -}}
+    {{- fail (printf "application-publisher requires one public PEM certificate in bao-certificates-trust/%s" $key) -}}
+  {{- end -}}
+{{- end -}}
+
+{{- $kube := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
+{{- $apiIP := dig "spec" "clusterIP" "" $kube -}}
+{{- $apiPort := 0 -}}
+{{- range (dig "spec" "ports" (list) $kube) -}}
+  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
+    {{- $apiPort = int .targetPort -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and (eq $kube.apiVersion "v1") (eq $kube.kind "Service")
+                (eq (dig "metadata" "name" "" $kube) "kubernetes") (eq (dig "metadata" "namespace" "" $kube) "default")
+                (not (dig "metadata" "deletionTimestamp" "" $kube)) (eq (dig "spec" "type" "" $kube) "ClusterIP")
+                (regexMatch $literalIPv4 $apiIP) (not (regexMatch $localIP $apiIP)) (gt $apiPort 0) (le $apiPort 65535)) -}}
+  {{- fail "application-publisher requires the installed default/kubernetes HTTPS ClusterIP Service" -}}
+{{- end -}}
+{{/* The API server reconciles the canonical default/kubernetes EndpointSlice itself. */}}
+{{- $apiSlice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" | default dict -}}
+{{- $sliceMetadata := $apiSlice.metadata | default dict -}}
+{{- $apiBackends := dict -}}
+{{- if and (eq $apiSlice.apiVersion "discovery.k8s.io/v1") (eq $apiSlice.kind "EndpointSlice")
+           (eq $sliceMetadata.name "kubernetes") (eq $sliceMetadata.namespace "default") (not $sliceMetadata.deletionTimestamp)
+           (eq (dig "labels" "kubernetes.io/service-name" "" $sliceMetadata) "kubernetes") (eq $apiSlice.addressType "IPv4") -}}
+  {{- $apiPortFound := false -}}
+  {{- range $apiSlice.ports -}}
+    {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) $apiPort) -}}
+      {{- $apiPortFound = true -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if $apiPortFound -}}
+    {{- range $apiSlice.endpoints -}}
+      {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+        {{- range .addresses -}}
+          {{- if and (regexMatch $literalIPv4 .) (not (regexMatch $localIP .)) (ne . $apiIP) -}}
+            {{- $_ := set $apiBackends . true -}}
+          {{- end -}}
+        {{- end -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- if empty $apiBackends -}}
+  {{- fail "application-publisher requires a Ready IPv4 backend of the default/kubernetes HTTPS Service" -}}
+{{- end -}}
+
+{{- $zot := lookup "v1" "Service" "prt-zot" "zot" | default dict -}}
+{{- $zotIP := dig "spec" "clusterIP" "" $zot -}}
+{{- $zotPortFound := false -}}
+{{- range (dig "spec" "ports" (list) $zot) -}}
+  {{- if and (eq (int .port) 5000) (eq .protocol "TCP") -}}
+    {{- $zotPortFound = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and (eq $zot.apiVersion "v1") (eq $zot.kind "Service")
+                (eq (dig "metadata" "name" "" $zot) "zot") (eq (dig "metadata" "namespace" "" $zot) "prt-zot")
+                (not (dig "metadata" "deletionTimestamp" "" $zot)) (eq (dig "spec" "type" "" $zot) "ClusterIP")
+                (regexMatch $literalIPv4 $zotIP) (not (regexMatch $localIP $zotIP)) $zotPortFound) -}}
+  {{- fail "application-publisher requires the installed prt-zot/zot TCP 5000 ClusterIP Service" -}}
+{{- end -}}
+{{- if or (eq $sourceIP $apiIP) (eq $sourceIP $zotIP) (and (hasKey $apiBackends $sourceIP) (eq $apiPort $sourcePort)) -}}
+  {{- fail "application-publisher requires a bootstrap registry separate from Kubernetes and Zot" -}}
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  source-ca.crt: {{ $sourceCA | quote }}
+  server.json: {{ dict "registry" $source "apiServiceIp" $apiIP "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [batch]
+    resources: [jobs]
+    verbs: [get, create]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [get, create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $name }}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+      ports: [{protocol: TCP, port: 9443}]
+  egress:
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiIP | quote }}}}]
+      ports: [{protocol: TCP, port: 443}]
+    - to:
+        {{- range keys $apiBackends | sortAlpha }}
+        - ipBlock: {cidr: {{ printf "%s/32" . | quote }}}
+        {{- end }}
+      ports: [{protocol: TCP, port: {{ $apiPort }}}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}-worker
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}-worker}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $sourceIP | quote }}}}]
+      ports: [{protocol: TCP, port: {{ $sourcePort }}}]
+    - to:
+        - ipBlock: {cidr: {{ printf "%s/32" $zotIP | quote }}}
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-zot}
+          podSelector:
+            matchLabels: {app.kubernetes.io/name: zot, app.kubernetes.io/instance: zot}
+      ports: [{protocol: TCP, port: 5000}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: {{ $name }}}
+      annotations:
+        sidecar.istio.io/inject: "false"
+        linkerd.io/inject: disabled
+        vault.hashicorp.com/agent-inject: "false"
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: {{ $name }}
+          image: {{ $adapter | quote }}
+          args: [application-publisher]
+          ports: [{name: https, containerPort: 9443, protocol: TCP}]
+          readinessProbe:
+            tcpSocket: {port: https}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 25m, memory: 64Mi}
+            limits: {cpu: 250m, memory: 128Mi}
+          volumeMounts:
+            - {name: config, mountPath: /inputs/config, readOnly: true}
+            - {name: kubernetes, mountPath: /inputs/kubernetes, readOnly: true}
+            - {name: tls, mountPath: /inputs/tls, readOnly: true}
+            - {name: client, mountPath: /inputs/client, readOnly: true}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+            defaultMode: 0440
+            items: [{key: server.json, path: server.json}]
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items: [{key: ca.crt, path: ca.crt}]
+        - name: tls
+          secret:
+            secretName: tls-application-publisher-server
+            defaultMode: 0440
+            items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+        - name: client
+          configMap:
+            name: {{ $trustName }}
+            defaultMode: 0440
+            items: [{key: application-publisher-client.ca.crt, path: ca.crt}]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  type: ClusterIP
+  selector: {app.kubernetes.io/name: {{ $name }}}
+  ports: [{name: https, protocol: TCP, port: 443, targetPort: 9443}]

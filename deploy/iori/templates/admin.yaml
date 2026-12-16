@@ -20,6 +20,8 @@
   {{- fail "admin.operatorGroup must name an explicit Kubernetes operator group outside system groups" -}}
 {{- end -}}
 {{- $labels := include "iori.adminLabels" . | fromJson -}}
+{{- $tunnel := (.Values.kindApplication | default dict).enabled | default false -}}
+{{- $roleName := ternary "iori-admin-session" "iori-admin-exec" $tunnel -}}
 {{- if not (and (kindIs "map" $admin.userScenarios) (kindIs "bool" $admin.userScenarios.enabled) (eq (len $admin.userScenarios) 1)) -}}
   {{- fail "admin.userScenarios accepts only a boolean enabled flag" -}}
 {{- end -}}
@@ -192,6 +194,9 @@ spec:
             {{- end }}
             - {name: mailbox-ca, mountPath: /etc/iori-admin-mailbox, readOnly: true}
           env:
+            {{- if $tunnel }}
+            - {name: IORI_ADMIN_TUNNEL, value: enabled}
+            {{- end }}
             {{- range $key, $value := $vars }}
             - {name: IORI_ADMIN_{{ $key }}, value: {{ $value | quote }}}
             {{- end }}
@@ -269,17 +274,19 @@ spec:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
-  name: iori-admin-exec
+  name: {{ $roleName }}
   namespace: prt-iori
 rules:
   - apiGroups: [""]
     resources: [pods]
     resourceNames: [iori-admin-0]
     verbs: [get]
+  {{- if not $tunnel }}
   - apiGroups: [""]
     resources: [pods/exec]
     resourceNames: [iori-admin-0]
     verbs: [get, create]
+  {{- end }}
   {{- if $users }}
   - apiGroups: [""]
     resources: [pods/portforward]
@@ -290,9 +297,9 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
-  name: iori-admin-exec
+  name: {{ $roleName }}
   namespace: prt-iori
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-admin-exec}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $roleName }}}
 subjects:
   - apiGroup: rbac.authorization.k8s.io
     kind: Group

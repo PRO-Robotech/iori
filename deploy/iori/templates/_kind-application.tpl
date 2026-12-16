@@ -129,6 +129,14 @@
   {{- $_ := set $bindings (printf "images.%s" $key) $image -}}
 {{- end -}}
 {{- $carrier := include "iori.kindCarrier" (dict "source" $release.images.carrier) | mustFromJson -}}
+{{- $_ := set $bindings "network.importRegistry" (first (splitList "/" $release.images.carrier)) -}}
+{{- $publisher := include "iori.kindPublicConfig" (dict "namespace" "prt-oci-publish" "name" "application-publisher-public" "release" "bao-certificates") | mustFromJson -}}
+{{- $public := get $publisher "publisher-public.pem" -}}
+{{- if not (and (eq (len $publisher) 1) (ne (trim $public) (trim $carrier.publicKey))
+                (regexMatch "^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PUBLIC KEY-----\n$" $public)) -}}
+  {{- fail "expected an independent application signing key from OpenBao PKI" -}}
+{{- end -}}
+{{- $_ := set $bindings "signing.application" $public -}}
 {{- $_ := set $bindings "images.carrier" $carrier.image -}}
 {{- $_ := set $bindings "signing.carrier" $carrier.publicKey -}}
 {{/* Digest of pause 3.10.1 from Kubernetes' registry promotion inventory. */}}
@@ -157,7 +165,8 @@
 {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
 {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
 {{- $_ := set $result.imageAdmission "base" (dict "enabled" true "registryCredentialHelper" true "registrySecrets" (list)
-      "publicKey" (get $bindings "signing.carrier") "carrierReference" (get $bindings "images.carrier")) -}}
+      "publicKey" (get $bindings "signing.carrier") "carrierReference" (get $bindings "images.carrier")
+      "applicationPublicKey" (get $bindings "signing.application")) -}}
 {{- range $component, $image := dict "api" "api" "assignmentController" "controller" "admin" "admin" "proxy" "adapter"
       "vaultProjection" "projection" "walOwner" "wal" "vaultRoute" "adapter" "registryOwner" "adapter" -}}
   {{- $profile := get $result $component -}}

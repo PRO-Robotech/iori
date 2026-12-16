@@ -53,6 +53,15 @@ spec:
         ctlog:
           insecureIgnoreTlog: true
           insecureIgnoreSCT: true
+    {{- if $base.carrierReference }}
+    - name: application
+      cosign:
+        key:
+          data: {{ required "a separate application signature key is required" $base.applicationPublicKey | trim | quote }}
+        ctlog:
+          insecureIgnoreTlog: true
+          insecureIgnoreSCT: true
+    {{- end }}
   attestations:
     - name: imageSignature
       intoto:
@@ -78,8 +87,15 @@ spec:
     - message: Every Pod image needs a trusted Cosign signature for its digest.
       expression: >-
         variables.podImages.all(ref,
-          {{- with $base.carrierReference }}
-          ref == {{ . | quote }} &&
-          {{- end }}
+          {{- if $base.carrierReference }}
+          ref == {{ $base.carrierReference | quote }}
+            ? verifyAttestationSignatures(ref, attestations.imageSignature, [attestors.build]) > 0
+            : has(object.spec.serviceAccountName)
+              && object.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$')
+              && ref.startsWith('zot.prt-zot.svc.cluster.local:5000/iori/apps/' + request.namespace + '--' + object.spec.serviceAccountName + '@sha256:')
+              && verifyAttestationSignatures(ref, attestations.imageSignature, [attestors.application]) > 0
+              && extractPayload(ref, attestations.imageSignature).subject[0].annotations['iori.application-image'] == ref)
+          {{- else }}
           verifyAttestationSignatures(ref, attestations.imageSignature, [attestors.build]) > 0)
+          {{- end }}
 {{- end }}

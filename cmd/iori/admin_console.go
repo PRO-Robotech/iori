@@ -132,7 +132,11 @@ func runAdminConsole(ctx context.Context, args []string, stdin io.Reader, stdout
 		fmt.Fprintln(stderr, err)
 		return 3
 	}
-	return adminSession(ctx, adminWorkRoot, p, stdin, stdout, stderr)
+	root := adminWorkRoot
+	if workspace := adminTunnelWorkspace(ctx); workspace != "" {
+		root = workspace
+	}
+	return adminSession(ctx, root, p, stdin, stdout, stderr)
 }
 
 // Each exec runs one process and owns a fresh profile. The long-lived Pod
@@ -176,6 +180,10 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 	if err != nil || pathErr != nil || trustedfile.WritePrivate(path, raw) != nil {
 		return unavailable()
 	}
+	attached := adminTunnelWorkspace(ctx) != ""
+	if attached {
+		ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, session)
+	}
 	fmt.Fprintln(stderr, adminConsoleUsage)
 	input := bufio.NewReaderSize(stdin, 16<<10)
 	for ctx.Err() == nil {
@@ -211,8 +219,12 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				return 3
 			}
 			exit = 0
-		case "auth", "app", "env", "spec", "operation", "status", "logs", "deploy", "rollback", "promote", "resume", "secret", "config":
-			exit = run(ctx, args, stdout, stderr)
+		case "auth", "app", "env", "spec", "operation", "status", "logs", "deploy", "rollback", "promote", "resume", "secret", "config", "image":
+			if attached {
+				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)
+			} else {
+				exit = run(ctx, args, stdout, stderr)
+			}
 		default:
 			fmt.Fprintln(stderr, "Unknown console command. Use help for the Iori commands.")
 			exit = 2

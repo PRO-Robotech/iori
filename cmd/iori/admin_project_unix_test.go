@@ -206,6 +206,7 @@ func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *t
 		{ProjectID: project.ID, RoleID: "role02c272c55c094e54", Subject: user, Targets: []*iamv1.ResourceRef{app, first}},
 		{ProjectID: project.ID, RoleID: "rol862867c9af78ae1ff", Subject: controller, Targets: []*iamv1.ResourceRef{first}},
 		{ProjectID: project.ID, RoleID: "rol125f4a663a1b4206d", Subject: user, Targets: []*iamv1.ResourceRef{app}},
+		{ProjectID: project.ID, RoleID: "role154357b4cfd85be9", Subject: user, Targets: []*iamv1.ResourceRef{app}},
 	}
 	envGrants := []ioriclient.KanameProjectGrant{
 		{ProjectID: project.ID, RoleID: "role02c272c55c094e54", Subject: user, Targets: []*iamv1.ResourceRef{second}},
@@ -217,6 +218,9 @@ func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *t
 	}{
 		{"exact-app", "app", "", reservation, project.ID, project.AccountID, adminProjectUserID, appGrants},
 		{"exact-second-env", "env", reservationApp, reservation, project.ID, project.AccountID, adminProjectUserID, envGrants},
+		{"foreign-app-user", "app", "", reservation, project.ID, project.AccountID, "usr00000000000000002", nil},
+		{"foreign-app-project", "app", "", reservation, "prj00000000000000002", project.AccountID, adminProjectUserID, nil},
+		{"foreign-app-account", "app", "", reservation, project.ID, "acc00000000000000002", adminProjectUserID, nil},
 		{"foreign-user", "env", reservationApp, reservation, project.ID, project.AccountID, "usr00000000000000002", nil},
 		{"foreign-project", "env", reservationApp, reservation, "prj00000000000000002", project.AccountID, adminProjectUserID, nil},
 		{"foreign-account", "env", reservationApp, reservation, project.ID, "acc00000000000000002", adminProjectUserID, nil},
@@ -275,6 +279,12 @@ func TestAdminProjectReservationGrantsOnlyTheVerifiedUserAndReservedObjects(t *t
 }
 
 func TestAdminProjectImageGrantDoesNotResubmitAfterAmbiguousResponse(t *testing.T) {
+	t.Run("use", func(t *testing.T) { checkAdminProjectImageGrantAmbiguousResponse(t, adminProjectImageUserRole) })
+	t.Run("publish", func(t *testing.T) { checkAdminProjectImageGrantAmbiguousResponse(t, adminProjectImagePublisherRole) })
+}
+
+func checkAdminProjectImageGrantAmbiguousResponse(t *testing.T, roleID string) {
+	t.Helper()
 	var posts atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts.Add(1)
@@ -288,7 +298,7 @@ func TestAdminProjectImageGrantDoesNotResubmitAfterAmbiguousResponse(t *testing.
 		targets := request.GetTarget().GetResources().GetResources()
 		if r.Method != http.MethodPost || r.URL.Path != "/iam/v1/accessBindings" ||
 			len(targets) != 1 || targets[0].GetType() != "iori.application" || targets[0].GetId() != reservationApp ||
-			request.GetRoleId() != "rol125f4a663a1b4206d" || request.GetScopeType() != "iam.project" ||
+			request.GetRoleId() != roleID || request.GetScopeType() != "iam.project" ||
 			request.GetScopeId() != adminProjectFixtureID || len(request.GetSubjects()) != 1 ||
 			request.GetSubjects()[0].GetType() != iamv1.SubjectType_SUBJECT_TYPE_USER ||
 			request.GetSubjects()[0].GetId() != adminProjectUserID {
@@ -312,7 +322,7 @@ func TestAdminProjectImageGrantDoesNotResubmitAfterAmbiguousResponse(t *testing.
 		t.Fatal(err)
 	}
 	t.Cleanup(client.CloseIdleConnections)
-	grant := ioriclient.KanameProjectGrant{ProjectID: adminProjectFixtureID, RoleID: adminProjectImageUserRole,
+	grant := ioriclient.KanameProjectGrant{ProjectID: adminProjectFixtureID, RoleID: roleID,
 		Subject: &iamv1.Subject{Type: iamv1.SubjectType_SUBJECT_TYPE_USER, Id: adminProjectUserID},
 		Targets: []*iamv1.ResourceRef{{Type: "iori.application", Id: reservationApp}}}
 	var stdout, stderr bytes.Buffer

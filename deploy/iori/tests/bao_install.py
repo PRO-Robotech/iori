@@ -43,6 +43,7 @@ IMAGES = {
 
 CARRIER = "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@" + IMAGES["carrier"].split("@")[1]
 SIGNER = "-----BEGIN PUBLIC KEY-----\nZml4dHVyZQ==\n-----END PUBLIC KEY-----\n"
+APPLICATION_SIGNER = "-----BEGIN PUBLIC KEY-----\nYXBw\n-----END PUBLIC KEY-----\n"
 
 
 def carrier_record(digest=CARRIER.split("sha256:")[1]):
@@ -197,6 +198,9 @@ class BaoInstallTests(CNPGMutualTLS):
     def install_public_trust(self):
         install_openbao_ca(self)
         self.public_map("prt-zot", "iori-launch-publisher", "iori-launch-publisher", carrier_record())
+        self.public_map("prt-oci-publish", "application-publisher-public", "bao-certificates", {
+            "publisher-public.pem": APPLICATION_SIGNER,
+        })
         self.server.documents[fixture.OPENBAO_CA_PATH]["metadata"].update(uid=fixture.UID, resourceVersion="1")
         jwt, annotations = projection_jwt_inputs(INSTALLATION)
         self.public_map(OPENBAO_NAMESPACE, "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", jwt, annotations)
@@ -204,6 +208,7 @@ class BaoInstallTests(CNPGMutualTLS):
             name + ".crt": OPENBAO_CA for name in (
                 "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca", "controller-client.ca",
                 "operator-client.ca", "workload-status.ca", "registry-client.ca", "wal-client.ca", "route-client.ca",
+                "application-publisher-server.ca",
                 "iori-postgres.anchor", "projection-client.ca", "proof-client.ca", "workload-observer-client.ca",
                 "workload-readback-client.ca",
             )
@@ -250,9 +255,10 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(docs["RoleBinding", CONTROLLER]["subjects"], [
             {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": OPENBAO_NAMESPACE},
         ])
-        self.assertEqual(docs["Role", "iori-admin-exec"]["rules"], [
+        self.assertNotIn(("Role", "iori-admin-exec"), docs)
+        self.assertEqual(docs["Role", "iori-admin-session"]["rules"], [
             {"apiGroups": [""], "resources": [resource], "resourceNames": ["iori-admin-0"], "verbs": verbs}
-            for resource, verbs in (("pods", ["get"]), ("pods/exec", ["get", "create"]), ("pods/portforward", ["get", "create"]))
+            for resource, verbs in (("pods", ["get"]), ("pods/portforward", ["get", "create"]))
         ])
 
     def test_full_kind_application_projects_credentials_without_reading_or_rendering_secrets(self):
@@ -271,6 +277,10 @@ class BaoInstallTests(CNPGMutualTLS):
         policy = docs["ImageValidatingPolicy", "iori-base-signed-images"]["spec"]
         self.assertEqual(policy["credentials"], {"allowInsecureRegistry": False, "providers": ["default"]})
         self.assertEqual(policy["attestors"][0]["cosign"]["key"]["data"], SIGNER.strip())
+        self.assertEqual(policy["attestors"][1]["cosign"]["key"]["data"], APPLICATION_SIGNER.strip())
+        self.assertIn("request.namespace + '--' + object.spec.serviceAccountName", policy["validations"][-1]["expression"])
+        self.assertIn("[attestors.application]", policy["validations"][-1]["expression"])
+        self.assertIn("subject[0].annotations['iori.application-image'] == ref", policy["validations"][-1]["expression"])
         self.assertIn(CARRIER, policy["validations"][-1]["expression"])
         self.assertNotIn(IMAGES["carrier"], json.dumps(list(docs.values())))
         self.assertEqual(docs["ClusterRoleBinding", audience_role]["subjects"], [{
@@ -315,11 +325,18 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(sha256(b64decode(public["binaryData"]["kaname-api.pb"])).hexdigest(), sha256(descriptor).hexdigest())
         self.assertEqual(json.loads(public["data"]["config.json"])["runtime"]["registration"]["modelRevision"], "1")
         self.assertIn("tls-api-private", secret_sources(api, "material"))
+        self.assertEqual(secret_sources(api, "material")["tls-application-publisher-client"], [
+            {"key": "tls.crt", "path": "api-to-publisher.crt"}, {"key": "tls.key", "path": "api-to-publisher.key"},
+        ])
+        pipeline = json.loads(public["data"]["config.json"])["runtime"]["imagePipeline"]
+        self.assertEqual(pipeline["registry"], IMAGES["carrier"].split("/")[0])
+        self.assertEqual(pipeline["owner"]["tls"]["caFile"], "/var/run/iori/api/publisher-ca.crt")
         self.assertEqual(secret_sources(api, "material")["tls-iori-postgres-api"], [
             {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
         ])
         admin = pod(docs, "StatefulSet", "iori-admin")["containers"][0]
         env = {entry["name"]: entry for entry in admin["env"]}
+        self.assertEqual(env["IORI_ADMIN_TUNNEL"]["value"], "enabled")
         for purpose in PURPOSES:
             name = f"iori-api-oauth-{purpose}"
             receipt = name + "-receipt"
@@ -440,6 +457,18 @@ class BaoInstallTests(CNPGMutualTLS):
                     "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION,
                                         "images": IMAGES, "kanameImage": KANAME_IMAGE},
                 }, release="iori", base_values=VALUES, expected=reason)
+
+    def test_kind_rejects_a_single_signer_for_platform_and_application(self):
+        self.ready_database()
+        self.install_public_identity()
+        self.install_kaname()
+        self.install_public_trust()
+        path = "/api/v1/namespaces/prt-oci-publish/configmaps/application-publisher-public"
+        self.server.documents[path]["data"]["publisher-public.pem"] = SIGNER
+        self.render({
+            "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
+            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES, "kanameImage": KANAME_IMAGE},
+        }, release="iori", base_values=VALUES, expected="independent application signing key")
 
     def test_kind_rejects_kaname_image_or_publication_drift(self):
         self.ready_database()

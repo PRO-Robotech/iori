@@ -33,6 +33,7 @@ const usage = `Usage:
   iori app list --project ID [--page-size N] [--page-token TOKEN] [--output json]
   iori env list --app ID [--page-size N] [--page-token TOKEN] [--output json]
   iori app create --project ID [--name NAME] [--env-name NAME] [--intent-file PATH] [--reserve-only]
+  iori image import --app APP_ID --source REGISTRY:PORT/iori/imports/NAME@sha256:DIGEST
   iori env create --app ID [--name NAME] [--intent-file PATH] [--reserve-only]
   iori env assign --env ID --controller ID --expected-generation N [--intent-file PATH]
   iori spec validate --env ID --spec FILE
@@ -84,6 +85,7 @@ type command struct {
 	timeout                                                                  time.Duration
 	login                                                                    loginOptions
 	logs                                                                     logOptions
+	imageImport                                                              imageImportOptions
 	profileUpdate                                                            profileOptions
 }
 
@@ -127,6 +129,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return runProfileSet(cmd, stdout, stderr)
 	case "logs ingress", "logs build", "logs app", "logs db":
 		return runLogs(ctx, cmd, stdout, stderr)
+	case "image import":
+		return runImageImport(ctx, cmd, stdout, stderr)
 	case "deploy", "rollback", "promote", "resume", "app create", "env create", "env assign":
 		return runMutation(ctx, cmd, stdout, stderr)
 	case "secret list", "config list", "secret get", "config get", "secret read":
@@ -217,7 +221,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "app", "env", "spec", "operation", "secret", "config", "auth", "profile", "logs":
+	case "app", "env", "spec", "operation", "secret", "config", "auth", "profile", "logs", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -238,6 +242,8 @@ func parseCommand(args []string) (command, error) {
 	switch cmd.name {
 	case "logs ingress", "logs build", "logs app", "logs db":
 		return parseLogsCommand(&cmd, flags, args)
+	case "image import":
+		return parseImageImportCommand(&cmd, flags, args)
 	}
 	if kind, action, ok := vaultCommand(cmd.name); ok {
 		return parseVaultCommand(&cmd, flags, args, kind, action)

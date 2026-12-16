@@ -27,6 +27,8 @@ const ioriPublicMap = "iori-certificates-public"
 const projectionPublicMap = "iori-projection-public"
 const projectionProfileMap = "openbao-iori-projection-cert-profile"
 const vaultReceiptMap = "iori-api-oauth-vault-receipt"
+const applicationPublisherPublicMap = "application-publisher-public"
+const applicationPublisherPublicKey = "publisher-public.pem"
 
 var kanamePublicDigestPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
@@ -42,6 +44,8 @@ func publicTrustTarget(name string) (namespace, release, path string) {
 		return "prt-kaname", "bao-certificates", "/api/v1/namespaces/prt-kaname/configmaps/" + name
 	case ioriPublicMap, projectionPublicMap:
 		return "prt-iori", "bao-certificates", "/api/v1/namespaces/prt-iori/configmaps/" + name
+	case applicationPublisherPublicMap:
+		return kindPublisherNamespace, "bao-certificates", "/api/v1/namespaces/" + kindPublisherNamespace + "/configmaps/" + name
 	case projectionProfileMap, vaultReceiptMap:
 		return "prt-iori", "iori", "/api/v1/namespaces/prt-iori/configmaps/" + name
 	default:
@@ -123,6 +127,10 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 		if !validIoriPins(data) {
 			return errors.New("invalid public Iori pins")
 		}
+	} else if name == applicationPublisherPublicMap {
+		if len(data) != 1 || !validApplicationPublisherPublicPEM(data[applicationPublisherPublicKey]) {
+			return errors.New("invalid public application publisher key")
+		}
 	} else if name == "openbao-pki" {
 		if err := validateKindAnchors(data, time.Now()); err != nil {
 			return err
@@ -163,4 +171,10 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 		return errors.Join(errors.New("could not confirm the OpenBao public CA publication"), writeErr, err)
 	}
 	return nil
+}
+
+func validApplicationPublisherPublicPEM(data string) bool {
+	der := decodeKindPKIPEM(data, "PUBLIC KEY")
+	key, err := x509.ParsePKIXPublicKey(der)
+	return err == nil && kindPKIP256(key) && data == string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: der}))
 }
