@@ -20,6 +20,7 @@ func TestMetricRoutesFollowPublicRPCDescriptors(t *testing.T) {
 	edge := &edge{
 		reservationsEnabled: true, confirmationEnabled: true, catalogEnabled: true,
 		historyEnabled: true, auditEnabled: true, assignmentsEnabled: true, statusEnabled: true, vaultEnabled: true,
+		workloadEnrollmentEnabled: true,
 	}
 	parameter := regexp.MustCompile(`\{[a-z_]+\}`)
 	count := 0
@@ -48,8 +49,8 @@ func TestMetricRoutesFollowPublicRPCDescriptors(t *testing.T) {
 			}
 		}
 	}
-	if count != 29 {
-		t.Fatalf("checked %d bindings, want 27 Iori and 2 common operation bindings", count)
+	if count != 30 {
+		t.Fatalf("checked %d bindings, want 28 Iori and 2 common operation bindings", count)
 	}
 }
 
