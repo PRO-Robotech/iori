@@ -269,15 +269,26 @@ class ChartTest(unittest.TestCase):
         mount = {"accessor": "auth_cert_fixture", "type": "cert", "local": False,
                  "config": {"case_sensitive_alias": True, "token_type": "service"}}
         roles = [{"entityId": str(index)} for index in range(4)]
-        with mock.patch.object(verify, "verifier_login", return_value="fixture"), \
-                mock.patch.object(verify.verify_jwt_profile, "verify_local", return_value=("auth_jwt_fixture", "auth_jwt_workload")), \
-                mock.patch.object(verify, "check_role", side_effect=roles) as checked, \
-                mock.patch.object(verify, "request", side_effect=[{"data": mount}, None]) as request:
-            profile = verify.verify_openbao(expected, None, b"fixture", "a" * 64, jwt_expected={})
-            self.assertEqual(checked.call_count, 4)
-            self.assertEqual([call.args[3:5] for call in request.call_args_list], [
-                ("GET", "/v1/sys/mounts/auth/iori-projection-cert"), ("POST", "/v1/auth/token/revoke-self"),
-            ])
+        for human in ({}, {"humanTokenPolicies": {"installationId": INSTALLATION, "clientId": "vault-client"}}):
+            with self.subTest(human=bool(human)), mock.patch.object(verify, "verifier_login", return_value="fixture"), \
+                    mock.patch.object(verify.verify_jwt_profile, "verify_local", return_value=("auth_jwt_fixture", "auth_jwt_workload")), \
+                    mock.patch.object(verify, "check_role", side_effect=roles) as checked, \
+                    mock.patch.object(verify, "request", side_effect=[{"data": mount}, None]) as request:
+                profile = verify.verify_openbao(expected, None, b"fixture", "a" * 64, jwt_expected=human)
+                self.assertEqual(checked.call_count, 4)
+                self.assertEqual([call.args[3:5] for call in request.call_args_list], [
+                    ("GET", "/v1/sys/mounts/auth/iori-projection-cert"), ("POST", "/v1/auth/token/revoke-self"),
+                ])
+                for call in checked.call_args_list:
+                    _, prepared, workload, purpose, _ = call.args
+                    paths = dict(expected["workloads"][workload][purpose]["paths"])
+                    if human and purpose == "profileRead":
+                        paths["identity/lookup/entity"] = {
+                            "capabilities": ["update"], "required_parameters": ["alias_mount_accessor", "alias_name"],
+                            "allowed_parameters": {"alias_mount_accessor": ["auth_jwt_fixture"], "alias_name": ["usr*"]},
+                        }
+                        self.check_certificate_readback(workload, purpose, prepared)
+                    self.assertEqual(prepared["paths"], paths)
         self.assertEqual({key: profile[key] for key in ("installationId", "profileDigest", "jwtMountAccessor",
                                                         "jwtWorkloadMountAccessor", "subjects")},
                          {"installationId": INSTALLATION, "profileDigest": PROFILE,
@@ -486,6 +497,23 @@ class ChartTest(unittest.TestCase):
             with self.assertRaises(verify.Failure):
                 verify.check_role(replies.__getitem__, profile, workload, purpose, "auth_cert_test")
             observed[key] = previous
+        if verify.HUMAN_IDENTITY_LOOKUP in profile["paths"]:
+            original = copy.deepcopy(profile["paths"])
+            for changes in (
+                {"allowed_parameters": {"alias_mount_accessor": ["auth_jwt_*"], "alias_name": ["usr*"]}},
+                {"allowed_parameters": {"alias_mount_accessor": ["auth_jwt_workload"], "alias_name": ["usr*"]}},
+                {"required_parameters": ["alias_name"]},
+                {"capabilities": ["update", "list"]},
+            ):
+                with self.subTest(changes=changes), self.assertRaises(verify.Failure):
+                    broadened = copy.deepcopy(original)
+                    broadened[verify.HUMAN_IDENTITY_LOOKUP].update(changes)
+                    acl["policy"] = json.dumps({"path": broadened})
+                    verify.check_role(replies.__getitem__, profile, workload, purpose, "auth_cert_test")
+            del original[verify.HUMAN_IDENTITY_LOOKUP]
+            acl["policy"] = json.dumps({"path": original})
+            with self.assertRaises(verify.Failure):
+                verify.check_role(replies.__getitem__, profile, workload, purpose, "auth_cert_test")
 
     def test_readback_distinguishes_wrapped_and_bare_native_policy(self):
         path = "sys/policies/acl/iori-projection-proof-metadata"

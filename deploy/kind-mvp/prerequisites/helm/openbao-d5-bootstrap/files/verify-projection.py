@@ -17,6 +17,7 @@ OPENBAO = "openbao.prt-openbao.svc.cluster.local"
 MOUNT = "iori-projection-cert"
 JWT_MOUNT = "iori-kind"
 WORKLOAD_POLICY_PATH = "sys/policies/acl/iori-workload-v1-soc*"
+HUMAN_IDENTITY_LOOKUP = "identity/lookup/entity"
 MAX_RESPONSE = 1 << 20
 UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 ID = r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}"
@@ -221,6 +222,16 @@ def check_role(read, expected, workload, purpose, accessor):
             "certificatePemSha256": hashlib.sha256(expected["certificate"].strip().encode()).hexdigest()}
 
 
+def human_identity_lookup_rule(jwt_accessor):
+    require(isinstance(jwt_accessor, str) and re.fullmatch(r"auth_jwt_[A-Za-z0-9_-]+", jwt_accessor),
+            "human Identity lookup requires the authenticated JWT mount accessor")
+    return {
+        "capabilities": ["update"],
+        "required_parameters": ["alias_mount_accessor", "alias_name"],
+        "allowed_parameters": {"alias_mount_accessor": [jwt_accessor], "alias_name": ["usr*"]},
+    }
+
+
 def check_subjects(read, expected, accessor):
     installation, digest = expected["installationId"], expected["profileDigest"]
     require(re.fullmatch(ID, installation) and re.fullmatch(r"sha256:[0-9a-f]{64}", digest),
@@ -330,6 +341,10 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
             for purpose, profile in pair.items():
                 if purpose == "metadata":
                     profile = {**profile, "paths": {**profile["paths"], **subject_paths}}
+                elif jwt_expected.get("humanTokenPolicies") is not None:
+                    profile = {**profile, "paths": {
+                        **profile["paths"], HUMAN_IDENTITY_LOOKUP: human_identity_lookup_rule(jwt_accessor),
+                    }}
                 current = check_role(read, profile, workload, purpose, accessor)
                 require(current["entityId"] not in entities, "projection roles share an entity")
                 entities.add(current["entityId"])

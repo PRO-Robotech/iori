@@ -34,6 +34,8 @@ helm install openbao "$OPENBAO_CHART" -n prt-openbao --create-namespace --wait \
 
 Init ACL-синхронизатора проверяет эти ACL и доверенный Kaname, затем публикует квитанцию с явным `subjects: {}`. Каталог синхронизатора для этой квитанции имеет вид `{"version":1,"subjects":[]}`. В конфигурации защищённого API проекции укажите явный пустой массив `vaultProjectionAuthority.projects: []`. API сохраняет отдельный mTLS listener и отклоняет все запросы к проектам. Этот профиль закрывает доступ к данным Vault при старте. Для выдачи первому пользователю применяется авторизованная регистрация с проверкой точного Kaname Account/Project и привязкой JWT alias. Для workload профиль `iori-workload` выбирает управляемую ACL по подписанному идентификатору ключа Kaname.
 
+Если JWT-профиль явно включает `humanTokenPolicies`, проверка установки требует точный `client_id` роли `kaname`. В ACL обоих читателей JWT-профиля проверка требует шесть точных путей чтения и `identity/lookup/entity`. Для поиска обязательно передать `alias_name` с префиксом `usr` и `alias_mount_accessor` с точным accessor установленного `iori-kind`. ACL использует действие `update` для HTTP POST поиска. Проверяющее удостоверение читает установленные политики и отзывает собственный токен.
+
 ### Старт с уже зарегистрированными субъектами
 
 Для регистрации на новом PVC установочный владелец указывает `installationId`, `profileDigest` и точные пары `subjectId` и `jwtSub` в `projectionCertificateAuth`. Возьмите `subjectId` из каталога Iori, `jwtSub` из утверждённой идентичности Kaname и `profileDigest` из профиля того же релиза Iori. Для пользователя с `sub=usr-0123456789abcdefg` пара выглядит так.
