@@ -117,6 +117,7 @@ IMAGES = {
     49: (*V32_IMAGES, "iori-admin"),
     50: (*V32_IMAGES, "iori-admin"),
     51: (*V32_IMAGES, "iori-admin"),
+    52: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -152,6 +153,7 @@ NATIVE_COMPONENTS = {
     49: ("iori", "iori-launch", "iori-runtime-guard"),
     50: ("iori", "iori-launch", "iori-runtime-guard"),
     51: ("iori", "iori-launch", "iori-runtime-guard"),
+    52: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -176,6 +178,8 @@ CLI_LOGIN_MIGRATION = ("20261215020000_cli_login_sessions.sql", "20261215020000"
 NATIVE_REGISTRATION_MIGRATION = ("20261215060000_native_registration_confirmations.sql", "20261215060000")
 WORKLOAD_ENROLLMENT_MIGRATION = ("20261216010000_workload_enrollments.sql", "20261216010000")
 WORKLOAD_ENROLLMENT_HISTORY_MIGRATION = ("20261216020000_workload_enrollment_history.sql", "20261216020000")
+VAULT_REGISTRATION_MIGRATION = ("20261216040000_vault_registration_receipts.sql", "20261216040000")
+VAULT_HUMAN_PROJECTION_MIGRATION = ("20261216050000_vault_human_projection.sql", "20261216050000")
 # Keep the site asset paths and executable modes in sync with build-release-oci.py.
 V24_SITE_ASSETS = {
     "deploy/database-example/Chart.yaml",
@@ -498,6 +502,10 @@ def verify_migrations(root, migrations, checksums, version):
     if version >= 48:
         require(WORKLOAD_ENROLLMENT_HISTORY_MIGRATION in expected,
                 "release requires the workload enrollment history migration")
+    if version >= 51:
+        require(VAULT_REGISTRATION_MIGRATION in expected, "release requires the Vault registration receipt migration")
+    if version >= 52:
+        require(VAULT_HUMAN_PROJECTION_MIGRATION in expected, "release requires the Vault human projection migration")
     files = migrations["files"]
     require(len(files) == len(expected) and migrations["latestVersion"] == expected[-1][1],
             "release schema version does not match the migration inventory")

@@ -79,6 +79,7 @@ NATIVE_REGISTRATION_MIGRATION = "20261215060000_native_registration_confirmation
 WORKLOAD_ENROLLMENT_MIGRATION = "20261216010000_workload_enrollments.sql"
 WORKLOAD_ENROLLMENT_HISTORY_MIGRATION = "20261216020000_workload_enrollment_history.sql"
 VAULT_REGISTRATION_MIGRATION = "20261216040000_vault_registration_receipts.sql"
+VAULT_HUMAN_PROJECTION_MIGRATION = "20261216050000_vault_human_projection.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -283,7 +284,15 @@ class ReleaseComponentsTest(unittest.TestCase):
             "path": historical, "sha256": hashlib.sha256(old_chart.read_bytes()).hexdigest(),
         }
 
+    def downgrade_to_v51(self):
+        self.assertEqual(self.metadata["version"], 52)
+        self.remove_last_migration(VAULT_HUMAN_PROJECTION_MIGRATION, "vaultHumanProjectionSQL")
+        self.metadata["version"] = 51
+        self.update_bundle()
+
     def downgrade_to_v50(self):
+        if self.metadata["version"] == 52:
+            self.downgrade_to_v51()
         self.assertEqual(self.metadata["version"], 51)
         self.remove_last_migration(VAULT_REGISTRATION_MIGRATION, "vaultRegistrationReceiptsSQL")
         for asset in V51_HELM_ADDITIONS:
@@ -1530,12 +1539,14 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("release requires the workload enrollment history migration", result.stderr)
 
     def test_v51_requires_the_kyverno_credential_provider_overlay(self):
+        self.downgrade_to_v51()
         self.assertEqual(self.metadata["version"], 51)
         self.assert_packaged_helm_assets(V51_HELM_ADDITIONS)
         rendered = self.render()
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
     def test_v51_packages_the_native_vault_registration_migration_in_order(self):
+        self.downgrade_to_v51()
         self.assertEqual(self.metadata["version"], 51)
         migrations = self.metadata["migrations"]
         files = migrations["files"]
@@ -1553,6 +1564,25 @@ class ReleaseComponentsTest(unittest.TestCase):
         result = self.verify()
         self.assertEqual(result.returncode, 1)
         self.assertIn("unexpected migration version", result.stderr)
+
+    def test_v52_requires_the_vault_human_projection_migration(self):
+        self.assertEqual(self.metadata["version"], 52)
+        migrations = self.metadata["migrations"]
+        self.assertEqual(migrations["latestVersion"], VAULT_HUMAN_PROJECTION_MIGRATION[:14])
+        self.assertEqual([entry["path"] for entry in migrations["files"][-3:]], [
+            f"migrations/{name}" for name in (
+                WORKLOAD_ENROLLMENT_HISTORY_MIGRATION, VAULT_REGISTRATION_MIGRATION, VAULT_HUMAN_PROJECTION_MIGRATION,
+            )
+        ])
+        source = SCRIPTS.parent / "internal/store/migrations" / VAULT_HUMAN_PROJECTION_MIGRATION
+        self.assertEqual((self.bundle / migrations["files"][-1]["path"]).read_bytes(), source.read_bytes())
+        self.assertEqual(self.verify().returncode, 0)
+
+        self.remove_last_migration(VAULT_HUMAN_PROJECTION_MIGRATION, "vaultHumanProjectionSQL")
+        self.update_bundle()
+        rejected = self.verify()
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("release requires the Vault human projection migration", rejected.stderr)
 
     def test_v50_rejects_stamping_the_v51_helm_inventory_with_the_old_version(self):
         self.metadata["version"] = 50
@@ -2303,7 +2333,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (52, "51", 51.0, True):
+        for version in (53, "52", 52.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -3845,8 +3875,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.downgrade_to_v45()
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
-    def test_v51_signed_evidence_keeps_the_v50_component_set(self):
-        self.assertEqual(self.metadata["version"], 51)
+    def test_v52_signed_evidence_keeps_the_v50_component_set(self):
+        self.assertEqual(self.metadata["version"], 52)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
     def test_v50_signed_evidence_keeps_the_v49_component_set(self):
