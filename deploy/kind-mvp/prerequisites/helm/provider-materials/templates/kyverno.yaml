@@ -2,16 +2,9 @@
 {{- if ne .Release.Namespace "prt-kyverno" -}}
 {{- fail "Install the Kyverno materials in prt-kyverno." -}}
 {{- end -}}
-{{- $reader := lookup "v1" "Secret" "prt-zot" "zot-iori-reader" -}}
 {{- $ca := lookup "v1" "ConfigMap" "prt-zot" "zot-ca" -}}
-{{- if not (and $ca $reader (eq $reader.type "kubernetes.io/basic-auth")
-                (not $ca.metadata.deletionTimestamp) (not $reader.metadata.deletionTimestamp)) -}}
-{{- fail "Install the Zot CA and scoped reader through Helm before installing the Kyverno materials." -}}
-{{- end -}}
-{{- $username := get ($reader.data | default dict) "username" | b64dec -}}
-{{- $password := get ($reader.data | default dict) "password" | b64dec -}}
-{{- if not (and (eq $username "iori-reader") $password) -}}
-{{- fail "The Kyverno materials require the installed read-only Zot identity." -}}
+{{- if not (and $ca (not $ca.metadata.deletionTimestamp)) -}}
+{{- fail "Install the Zot CA through Helm before installing the Kyverno materials." -}}
 {{- end -}}
 {{- $certificate := get ($ca.data | default dict) "ca.crt" | trim -}}
 {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` $certificate) -}}
@@ -20,6 +13,16 @@
 {{- $sigstoreCA := .Values.sigstoreCABundle | default "" | trim -}}
 {{- if and (hasKey .Values "sigstoreCABundle") (not (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[[:space:]]*)+$` $sigstoreCA)) -}}
 {{- fail "The private Sigstore CA bundle must contain public PEM certificates." -}}
+{{- end -}}
+{{- if not .Values.kyvernoWorkloadIdentity -}}
+{{- $reader := lookup "v1" "Secret" "prt-zot" "zot-iori-reader" -}}
+{{- if not (and $reader (eq $reader.type "kubernetes.io/basic-auth") (not $reader.metadata.deletionTimestamp)) -}}
+{{- fail "Install the Zot CA and scoped reader through Helm before installing the Kyverno materials." -}}
+{{- end -}}
+{{- $username := get ($reader.data | default dict) "username" | b64dec -}}
+{{- $password := get ($reader.data | default dict) "password" | b64dec -}}
+{{- if not (and (eq $username "iori-reader") $password) -}}
+{{- fail "The Kyverno materials require the installed read-only Zot identity." -}}
 {{- end -}}
 {{- $auth := printf "%s:%s" $username $password | b64enc -}}
 {{- $config := dict "auths" (dict "zot.prt-zot.svc.cluster.local:5000" (dict "auth" $auth)) -}}
@@ -33,6 +36,7 @@ immutable: true
 data:
   .dockerconfigjson: {{ $config | toJson | b64enc | quote }}
 ---
+{{ end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -41,6 +45,9 @@ metadata:
 immutable: true
 data:
   ca.crt: {{ printf "%s\n" $certificate | quote }}
+  {{- if .Values.kyvernoWorkloadIdentity }}
+  docker-config.json: {{ dict "credHelpers" (dict "zot.prt-zot.svc.cluster.local:5000" "iori-zot") | toJson | quote }}
+  {{- end }}
   {{- if $sigstoreCA }}
   sigstore-ca.crt: {{ printf "%s\n%s\n" $certificate $sigstoreCA | quote }}
   {{- end }}

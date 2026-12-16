@@ -86,6 +86,9 @@ type command struct {
 }
 
 func main() {
+	if filepath.Base(os.Args[0]) == kyvernoDockerHelper {
+		os.Exit(runKyvernoDockerHelper(os.Args[1:], os.Stdin, os.Stdout, kyvernoVerifierTokenFile))
+	}
 	signals := []os.Signal{os.Interrupt}
 	if len(os.Args) > 1 && os.Args[1] == "admin" {
 		signals = append(signals, syscall.SIGTERM)
@@ -102,6 +105,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return runAdmin(ctx, args[1:], os.Stdin, stdout, stderr)
 		case "kubelet-credential-provider":
 			return runKubeletCredentialProvider(args[1:], os.Stdin, stdout, stderr)
+		case "install-kyverno-registry-helper":
+			return runInstallKyvernoRegistryHelper(args[1:], stderr)
 		}
 	}
 	cmd, err := parseCommand(args)

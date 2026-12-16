@@ -111,7 +111,14 @@ def verify_materials(root, sigstore_ca):
     values.write_text(json.dumps({"lookupFixture": {"reader": zot["zot-iori-publisher"], "ca": source["ca"]}}))
     render(*args, refusal="installed read-only Zot identity")
     values.write_text(json.dumps({"lookupFixture": {"reader": source["reader"]}}))
-    render(*args, refusal="Install the Zot CA and scoped reader")
+    render(*args, refusal="Install the Zot CA")
+
+    values.write_text(json.dumps({"lookupFixture": {"ca": source["ca"]}}))
+    rotating, = render(*args, "--set", "kyvernoWorkloadIdentity=true")
+    require(rotating["kind"] == "ConfigMap" and rotating["metadata"]["name"] == CA_CONFIGMAP
+            and rotating["data"]["ca.crt"] == ca["data"]["ca.crt"]
+            and json.loads(rotating["data"]["docker-config.json"]) == {"credHelpers": {REGISTRY: "iori-zot"}},
+            "rotating mode must produce only CA and scoped public Docker configuration")
 
     render("materials", CHART, "-n", "default", "--set", "profile=kyverno",
            refusal="Install the Kyverno materials in prt-kyverno")
@@ -170,6 +177,49 @@ def verify_admission(archive, certificate, root, private_sigstore):
             and spec["credentials"] == {"allowInsecureRegistry": False, "secrets": [READER_SECRET]}
             and not ctlog["insecureIgnoreTlog"] and not ctlog["insecureIgnoreSCT"],
             "the policy must require signature and transparency checks with trusted registry TLS")
+
+    admin = "fixture.test/iori-admin@sha256:" + "a" * 64
+    overlay = ("-f", PREREQUISITES / "kyverno-zot-workload-identity.yaml", "--set-string",
+               f"admissionController.extraInitContainers[0].image={admin}")
+    if private_sigstore:
+        overlay += ("--set-string", "admissionController.container.extraEnvVars[2].name=SSL_CERT_FILE,"
+                    f"admissionController.container.extraEnvVars[2].value={SIGSTORE_CA_PATH},"
+                    f"admissionController.extraVolumeMounts[4].name={CA_CONFIGMAP},"
+                    f"admissionController.extraVolumeMounts[4].mountPath={SIGSTORE_CA_PATH},"
+                    "admissionController.extraVolumeMounts[4].subPath=sigstore-ca.crt",
+                    "--set", "admissionController.extraVolumeMounts[4].readOnly=true")
+    (rotating,) = render("iori-kyverno", archive, "-n", NAMESPACE, "-f", PREREQUISITES / "kyverno.yaml", *overlay,
+                        "--set", "crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false",
+                        "--show-only", "templates/admission-controller/deployment.yaml")
+    pod = rotating["spec"]["template"]["spec"]
+    init = next(c for c in pod["initContainers"] if c["name"] == "install-iori-registry-helper")
+    volumes = {v["name"]: v for v in pod["volumes"]}
+    mounts = {m["mountPath"]: m for m in pod["containers"][0]["volumeMounts"]}
+    env = {v["name"]: v.get("value") for v in pod["containers"][0]["env"]}
+    require(init["image"] == admin and init["command"] == ["/iori", "install-kyverno-registry-helper"]
+            and [m["name"] for m in init["volumeMounts"]] == ["iori-zot-helper"]
+            and pod["serviceAccountName"] == "kyverno-admission-controller"
+            and pod["securityContext"]["fsGroup"] == 65532,
+            "helper init must use the pinned Iori image with access to only the executable volume")
+    require(volumes["iori-zot-verifier"]["projected"]["sources"] == [{"serviceAccountToken": {
+        "path": "token", "audience": f"https://{REGISTRY}/verifier", "expirationSeconds": 600,
+    }}] and volumes["iori-zot-helper"]["emptyDir"]["sizeLimit"] == "128Mi"
+        and mounts["/var/run/secrets/iori-registry"].get("subPath") is None
+        and all(mounts[path]["readOnly"] for path in ("/var/run/secrets/iori-registry", "/run/iori/registry-helper",
+                                                      "/etc/iori/registry-auth/config.json"))
+        and env["DOCKER_CONFIG"] == "/etc/iori/registry-auth" and env["PATH"].startswith("/run/iori/registry-helper:"),
+        "admission must read the live projection and registry helper without writable mounts")
+    require(private_sigstore == (env.get("SSL_CERT_FILE") == SIGSTORE_CA_PATH and mounts.get(SIGSTORE_CA_PATH, {}).get("readOnly")),
+            "rotating mode must compose with private Sigstore trust")
+
+    policy_args = ("iori", PREREQUISITES.parents[1] / "iori", "-n", "prt-iori", "-f", values,
+                   "--set", "postgresql.enabled=false,walAdmission.enabled=false,imageAdmission.base.registryCredentialHelper=true",
+                   "--show-only", "templates/image-admission.yaml")
+    render(*policy_args, refusal="requires empty registrySecrets")
+    updated, = render(*policy_args, "--set-json", "imageAdmission.base.registrySecrets=[]")
+    expected = dict(spec)
+    expected["credentials"] = {"allowInsecureRegistry": False, "providers": ["default"]}
+    require(updated["spec"] == expected, "rotating mode must preserve the admission policy and only change credential delivery")
 
 
 def verify_rekor(archive, root):

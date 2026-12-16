@@ -1,0 +1,58 @@
+# Apply after kyverno.yaml when using zot-workload-identity.yaml.
+# Set admissionController.extraInitContainers[0].image to the verified iori-admin image digest.
+admissionController:
+  podSecurityContext:
+    fsGroup: 65532
+  container:
+    extraEnvVars:
+      - name: DOCKER_CONFIG
+        value: /etc/iori/registry-auth
+      - name: PATH
+        value: /run/iori/registry-helper:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  extraInitContainers:
+    - name: install-iori-registry-helper
+      image: ""
+      command: ["/iori", "install-kyverno-registry-helper"]
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: [ALL]
+        seccompProfile:
+          type: RuntimeDefault
+      volumeMounts:
+        - name: iori-zot-helper
+          mountPath: /run/iori/registry-helper
+  extraVolumes:
+    - name: iori-zot-admission-ca
+      configMap:
+        name: iori-zot-admission-ca
+    - name: iori-zot-helper
+      emptyDir:
+        sizeLimit: 128Mi
+    - name: iori-zot-verifier
+      projected:
+        defaultMode: 0440
+        sources:
+          - serviceAccountToken:
+              path: token
+              audience: https://zot.prt-zot.svc.cluster.local:5000/verifier
+              expirationSeconds: 600
+  extraVolumeMounts:
+    - name: iori-zot-admission-ca
+      mountPath: /etc/ssl/certs/iori-zot-ca.crt
+      subPath: ca.crt
+      readOnly: true
+    - name: iori-zot-admission-ca
+      mountPath: /etc/iori/registry-auth/config.json
+      subPath: docker-config.json
+      readOnly: true
+    - name: iori-zot-helper
+      mountPath: /run/iori/registry-helper
+      readOnly: true
+    - name: iori-zot-verifier
+      mountPath: /var/run/secrets/iori-registry
+      readOnly: true

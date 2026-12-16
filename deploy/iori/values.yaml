@@ -15,6 +15,7 @@ imageAdmission:
     tufRoot: ""
     # Existing read-only registry Secrets in the Kyverno namespace.
     registrySecrets: []
+    registryCredentialHelper: false
 
 # Для нативного Deployment площадка задаёт имя класса и handler своих узлов.
 nativeWorkloadRuntimeClass: {}

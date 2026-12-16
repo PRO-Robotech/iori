@@ -38,6 +38,8 @@ helm install iori-kyverno-zot-materials ./helm/provider-materials -n prt-kyverno
 
 Helm читает штатные `prt-zot/zot-ca` и `prt-zot/zot-iori-reader`, затем доставляет `ConfigMap/iori-zot-admission-ca` и `Secret/iori-zot-admission-read`. Secret содержит учётные данные `iori-reader` для `zot.prt-zot.svc.cluster.local:5000`. Файл `kyverno.yaml` монтирует открытый CA в каталог доверия admission controller. Укажите имя Secret в `imageAdmission.base.registrySecrets` основного релиза Iori. [Чистая установка Kind](../../README.md#установка-зависимостей)
 
+В режиме `kyvernoWorkloadIdentity=true` профиль `kyverno` читает только открытый `prt-zot/zot-ca`. В тот же ConfigMap он кладёт Docker-конфигурацию для точного адреса Zot. Admission controller получает текущий токен из штатной проекции kubelet. [Установка профиля с удостоверением ServiceAccount](../../zot-workload-identity.md)
+
 ## Приватный Rekor и TUF
 
 Профиль Kind использует один экземпляр официального чарта Rekor Tiles 1.3.3 с POSIX v2.4.2. Служба доступна по `https://rekor-tiles.prt-rekor.svc.cluster.local` через ClusterIP. Укажите этот DNS SAN в сертификате сервера и тот же DNS без схемы и порта в origin при подготовке корня доверия Sigstore. Плитки и checkpoint хранятся в PVC `rekor-tiles-storage` класса `standard`. При замене Pod тот же релиз использует прежний журнал и ключ. При плановой смене чарта сначала остановите прежний экземпляр Rekor и сохраните релиз материалов с PVC и ключом.
