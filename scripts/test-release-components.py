@@ -32,6 +32,12 @@ V39_KANAME_INSTALLATION = HELM_INVENTORY["V39_KANAME_INSTALLATION"]
 V40_KANAME_INSTALLATION = HELM_INVENTORY["V40_KANAME_INSTALLATION"]
 V44_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.7.tgz"
 V45_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.8.tgz"
+V52_HELM_ADDITIONS = (
+    "deploy/iori/templates/_workload-observation.tpl",
+    "deploy/iori/templates/workload-observation.yaml",
+    "deploy/iori/tests/assignment_controller.py",
+    "deploy/iori/tests/workload_observation.py",
+)
 V51_HELM_ADDITIONS = ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml",)
 V50_HELM_ADDITIONS = (
     "deploy/iori/templates/native-workload-runtime-class.yaml",
@@ -284,6 +290,9 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v51(self):
         self.assertEqual(self.metadata["version"], 52)
+        for asset in V52_HELM_ADDITIONS:
+            del self.metadata["siteAssets"][asset]
+            (self.bundle / asset).unlink()
         self.remove_last_migration(VAULT_HUMAN_PROJECTION_MIGRATION, "vaultHumanProjectionSQL")
         self.metadata["version"] = 51
         self.update_bundle()
@@ -1583,7 +1592,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("release requires the Vault human projection migration", rejected.stderr)
 
     def test_v52_kind_release_excludes_hosted_signature_services(self):
-        self.assert_packaged_helm_assets(V50_HELM_ADDITIONS + V51_HELM_ADDITIONS)
+        self.assert_packaged_helm_assets(V50_HELM_ADDITIONS + V51_HELM_ADDITIONS + V52_HELM_ADDITIONS)
         prerequisites = "deploy/kind-mvp/prerequisites/"
         service_assets = re.compile(r"(?:^|[/._-])(?:rekor|tuf|private-sigstore)(?:$|[/._-])", re.IGNORECASE)
         for path in self.metadata["siteAssets"]:

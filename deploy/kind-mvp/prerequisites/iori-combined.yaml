@@ -74,3 +74,5 @@ portalEdge:
 
 admin:
   enabled: true
+  userScenarios:
+    enabled: true

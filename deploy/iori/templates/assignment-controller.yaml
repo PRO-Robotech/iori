@@ -68,6 +68,7 @@
 {{- $projects := $config.projectTemplates | default list -}}
 {{- $hasAccountTemplate := hasKey $config "accountTemplate" -}}
 {{- $installationKubeAudience := "" -}}
+{{- $ordinaryWorkloadStatus := false -}}
 {{- $localWorkloadPlan := false -}}
 {{- $prepareDeliveryMaterial := false -}}
 {{- $nativeCreate := dict -}}
@@ -108,8 +109,9 @@
     {{- if hasKey $account "installationWorkload" -}}
       {{- $installationKubeAudience = include "iori.controllerInstallationWorkloadAudience" (dict
         "account" $account "federated" $isFederated "kubeMount" $kubeMount "kube" $fedKube
-        "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $profile.materialFiles) -}}
+        "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $profile.materialFiles "root" .) -}}
       {{- $workload := get $account "installationWorkload" -}}
+      {{- $ordinaryWorkloadStatus = hasKey $workload "ordinaryStatus" -}}
       {{- if hasKey $workload "nativeAdmission" -}}
         {{- $nativeCreate = include "iori.controllerNativeCreate" (dict
           "config" $workload.nativeAdmission "values" $profile.nativeAdmission
@@ -214,6 +216,12 @@
                     "podSelector" (dict "matchLabels" $peer.podLabels)))
     "ports" (list (dict "protocol" "TCP" "port" (int $peer.port)))) }}
 {{- end }}
+{{- if $ordinaryWorkloadStatus -}}
+  {{- $peer := dict "podSelector" (dict "matchLabels" (include "iori.workloadStatusLabels" . | fromJson)) -}}
+  {{- $egress = append $egress (dict "to" (list $peer) "ports" (list
+      (dict "protocol" "TCP" "port" (include "iori.workloadObservationPort" . | int))
+      (dict "protocol" "TCP" "port" (include "iori.workloadStatusReadbackPort" . | int)))) -}}
+{{- end -}}
 {{- $walOwner := .Values.walOwner | default dict -}}
 {{- $installedWAL := get $walOwner "enabled" -}}
 {{- $walCallerInstalled := hasKey (get $walOwner "allowedCallers" | default dict) "assignmentController" -}}
@@ -766,9 +774,13 @@ spec:
 {{- define "iori.controllerInstallationWorkloadAudience" -}}
 {{- $owners := get .account "owners" -}}
 {{- $workload := get .account "installationWorkload" -}}
-{{- if not (and .federated (get .account "installationProjects") (eq (len $owners) 1)
-                (kindIs "map" $workload) (eq (len $workload) (ternary 6 5 (hasKey $workload "nativeAdmission")))) -}}
+{{- if not (and .federated (get .account "installationProjects") (eq (len $owners) 1) (kindIs "map" $workload)) -}}
   {{- fail "assignmentController installationWorkload requires federated installation Projects and one installation-wide owner" -}}
+{{- end -}}
+{{- range $key := keys $workload -}}
+  {{- if not (has $key (list "clusterId" "dormantImage" "kubernetesAudience" "identityTokenFile" "deploymentTokenFile" "nativeAdmission" "ordinaryStatus")) -}}
+    {{- fail "assignmentController installationWorkload contains an unsupported setting" -}}
+  {{- end -}}
 {{- end -}}
 {{- $audience := get $workload "kubernetesAudience" -}}
 {{- $privateAudience := get .iori "privateAudience" -}}
@@ -862,7 +874,44 @@ spec:
 {{- else -}}
   {{- $peers = append $peers (get $embedded "planOwner") -}}
 {{- end -}}
-{{- range $peer := $peers -}}
+{{- $statusPeers := list -}}
+{{- if hasKey $workload "ordinaryStatus" -}}
+  {{- $status := get $workload "ordinaryStatus" -}}
+  {{- $proxy := .root.Values.proxy | default dict -}}
+  {{- $observation := get $proxy "workloadObservation" | default dict -}}
+  {{- if not (and (kindIs "bool" (get $proxy "enabled")) (get $proxy "enabled") (kindIs "map" $observation)
+                  (kindIs "bool" (get $observation "enabled")) (get $observation "enabled")) -}}
+    {{- fail "assignmentController ordinaryStatus requires the installed proxy.workloadObservation listeners" -}}
+  {{- end -}}
+  {{- $fence := get $proxy "fence" | default dict -}}
+  {{- if not (and (kindIs "map" $fence) (kindIs "bool" (get $fence "enabled")) (get $fence "enabled")
+                  (eq (get $fence "targetId") $target) (eq (get $fence "clusterId") $cluster)
+                  (eq (get $fence "controllerId") (get .iori "controllerId"))
+                  (eq (get $fence "systemAccountId") (get .iori "accountId"))) -}}
+    {{- fail "assignmentController ordinaryStatus requires the same proxy.fence target, cluster, controller and system Account" -}}
+  {{- end -}}
+  {{- if not (and (kindIs "map" $status) (eq (len $status) 2) (hasKey $status "observer") (hasKey $status "readback")) -}}
+    {{- fail "assignmentController ordinaryStatus requires one observer and one readback" -}}
+  {{- end -}}
+  {{- $endpoints := dict "observer" (include "iori.workloadObservationOrigin" .root)
+                        "readback" (include "iori.workloadStatusReadbackOrigin" .root) -}}
+  {{- range $role, $origin := $endpoints -}}
+    {{- $peer := get $status $role -}}
+    {{- if not (and (kindIs "map" $peer) (eq (len $peer) 3) (kindIs "map" (get $peer "tls"))
+                    (eq (len (get $peer "tls")) 3) (kindIs "string" (get $peer "origin"))
+                    (eq (trimSuffix ":443" (get $peer "origin")) $origin)) -}}
+      {{- fail (printf "assignmentController ordinaryStatus.%s requires the exact HTTPS Service origin on port 443 and pinned TLS files" $role) -}}
+    {{- end -}}
+    {{- $peerURI := get $peer "peerUri" -}}
+    {{- if not (and (kindIs "string" $peerURI) (le (len $peerURI) 2048)
+                    (regexMatch `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` $peerURI)
+                    (not (regexMatch `/\.{1,2}(/|$)` $peerURI))) -}}
+      {{- fail (printf "assignmentController ordinaryStatus.%s requires a canonical SPIFFE peerUri" $role) -}}
+    {{- end -}}
+    {{- $statusPeers = append $statusPeers $peer -}}
+  {{- end -}}
+{{- end -}}
+{{- range $peer := concat $peers $statusPeers -}}
   {{- if not (kindIs "map" $peer) -}}
     {{- fail "assignmentController installationWorkload requires pinned Iori, WorkloadPlan and WAL mTLS peers" -}}
   {{- end -}}
@@ -884,7 +933,49 @@ spec:
     {{- end -}}
   {{- end -}}
 {{- end -}}
+{{- range $peer := $statusPeers -}}
+  {{- $origin := trimSuffix ":443" $peer.origin -}}
+  {{- if or (eq $origin (trimSuffix ":443" $kubeOrigin)) (eq $origin (trimSuffix ":443" $.kanameIssuer)) -}}
+    {{- fail "assignmentController ordinaryStatus requires origins distinct from Kubernetes and Kaname" -}}
+  {{- end -}}
+  {{- $prefix := printf "%s/" $.mount -}}
+  {{- $certFile := trimPrefix $prefix $peer.tls.certificateFile -}}
+  {{- $keyFile := trimPrefix $prefix $peer.tls.keyFile -}}
+  {{- if eq $certFile $keyFile -}}
+    {{- fail "assignmentController ordinaryStatus requires separate certificate and private key files" -}}
+  {{- end -}}
+  {{- range $other := $peers -}}
+    {{- $otherCert := trimPrefix $prefix $other.tls.certificateFile -}}
+    {{- $otherKey := trimPrefix $prefix $other.tls.keyFile -}}
+    {{- if or (eq $origin (trimSuffix ":443" $other.origin)) (eq $peer.peerUri $other.peerUri)
+              (eq (get $.materialFiles $certFile | toString | trim) (get $.materialFiles $otherCert | toString | trim))
+              (eq (get $.materialFiles $keyFile | toString | trim) (get $.materialFiles $otherKey | toString | trim)) -}}
+      {{- fail "assignmentController ordinaryStatus requires distinct endpoints, SPIFFE peers and client certificates and keys" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $peers = append $peers $peer -}}
+{{- end -}}
 {{- $audience -}}
+{{- end -}}
+
+{{- define "iori.workloadObservationPort" -}}
+17443
+{{- end -}}
+
+{{- define "iori.workloadStatusReadbackPort" -}}
+18443
+{{- end -}}
+
+{{- define "iori.workloadObservationOrigin" -}}
+{{- printf "https://iori-workload-observer.%s.svc.cluster.local" .Release.Namespace -}}
+{{- end -}}
+
+{{- define "iori.workloadStatusReadbackOrigin" -}}
+{{- printf "https://iori-workload-readback.%s.svc.cluster.local" .Release.Namespace -}}
+{{- end -}}
+
+{{- define "iori.workloadStatusLabels" -}}
+{{- dict "app.kubernetes.io/name" "iori-proxy" "app.kubernetes.io/instance" "iori-proxy" | toJson -}}
 {{- end -}}
 
 {{- define "iori.controllerNativeCreate" -}}

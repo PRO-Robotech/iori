@@ -20,6 +20,87 @@
   {{- fail "admin.operatorGroup must name an explicit Kubernetes operator group outside system groups" -}}
 {{- end -}}
 {{- $labels := include "iori.adminLabels" . | fromJson -}}
+{{- if not (and (kindIs "map" $admin.userScenarios) (kindIs "bool" $admin.userScenarios.enabled) (eq (len $admin.userScenarios) 1)) -}}
+  {{- fail "admin.userScenarios accepts only a boolean enabled flag" -}}
+{{- end -}}
+{{- $users := $admin.userScenarios.enabled -}}
+{{- $login := dict -}}
+{{- $network := dict -}}
+{{- $public := dict -}}
+{{- $vars := dict -}}
+{{- if $users -}}
+  {{- $login = include "iori.apiCLILogin" . | fromJson -}}
+  {{- $api := mustFromJson (get .Values.api.materialFiles "config.json") -}}
+  {{- $workload := dig "runtime" "workloadEnrollment" (dict) $api -}}
+  {{- $controllerID := dig "platform" "placement" "initialWorkload" "controllerId" "" $api -}}
+  {{- if not (and (regexMatch `^sva[0-9a-hjkmnp-tv-z]{17}$` $controllerID) (ne $controllerID "svadb6b252c4ed0dc58f")) -}}
+    {{- fail "admin requires the installed controller's distinct Kaname ServiceAccount ID" -}}
+  {{- end -}}
+  {{- if not (and $login.registration $workload.clusterId $workload.vaultAudience) -}}
+    {{- fail "admin user scenarios require primary, Vault and registration login with workload enrollment" -}}
+  {{- end -}}
+  {{- $gateway := lookup "v1" "Service" "prt-envoy" "public-gw-envoy" | default dict -}}
+  {{- $spec := $gateway.spec | default dict -}}
+  {{- $selector := $spec.selector | default dict -}}
+  {{- $ports := dict -}}
+  {{- range $spec.ports -}}
+    {{- if eq (.protocol | default "TCP") "TCP" -}}
+      {{- $_ := set $ports (toString .port) (toString .targetPort) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if not (and (eq $spec.type "ClusterIP") (not (dig "metadata" "deletionTimestamp" "" $gateway))
+                  (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}$` ($spec.clusterIP | default ""))
+                  (eq (get $selector "gateway.envoyproxy.io/owning-gateway-name") "public-gw")
+                  (eq (get $selector "gateway.envoyproxy.io/owning-gateway-namespace") "prt-envoy")
+                  (eq (get $ports "443") "10443") (eq (get $ports "9096") "9096")) -}}
+    {{- fail "admin user scenarios require the installed prt-envoy/public-gw-envoy Service on 443 and 9096" -}}
+  {{- end -}}
+  {{- $origins := list $login.primary.origin $login.registration.origin $login.vault.origin $login.primary.kaname.issuer -}}
+  {{- $hosts := list -}}
+  {{- range $i, $origin := $origins -}}
+    {{- $host := include "iori.publicGatewayHostname" (dict "origin" $origin "field" "admin user origin") -}}
+    {{- $port := ternary ":9096" "" (eq $i 3) -}}
+    {{- if or (has $host $hosts) (ne $origin (printf "https://%s%s" $host $port)) -}}
+      {{- fail "admin user scenarios require three distinct HTTPS hosts and a separate Kaname issuer on 9096" -}}
+    {{- end -}}
+    {{- $hosts = append $hosts $host -}}
+  {{- end -}}
+  {{- $network = dict "ip" $spec.clusterIP "hostnames" $hosts -}}
+  {{- $owner := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-owner" | default dict -}}
+  {{- if not (and $owner.immutable (not (dig "metadata" "deletionTimestamp" "" $owner))
+                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $owner) "kaname")
+                  (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $owner) "prt-kaname")
+                  (eq (dig "metadata" "labels" "app.kubernetes.io/managed-by" "" $owner) "Helm")) -}}
+    {{- fail "admin user scenarios require Kaname's immutable initial federation publication" -}}
+  {{- end -}}
+  {{- $fed := mustFromJson (required "missing Kaname initial federation" (get $owner.data "initial-federation.json")) -}}
+  {{- if not (and (eq $fed.issuer "https://kubernetes.default.svc.cluster.local")
+             (regexMatch `^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PUBLIC KEY-----\n?$` ($fed.publicKeyPem | default ""))) -}}
+    {{- fail "admin requires the public key for this Kind service account issuer" -}}
+  {{- end -}}
+  {{- $public = dict "workload.pem" $fed.publicKeyPem -}}
+  {{- range $key := list "public-gateway-ca.crt" "kaname-ca.crt" -}}
+    {{- $pem := get $.Values.api.materialFiles $key -}}
+    {{- if not (regexMatch `^(-----BEGIN CERTIFICATE-----\n[A-Za-z0-9+/=\n]+\n-----END CERTIFICATE-----\n?)+$` $pem) -}}
+      {{- fail (printf "admin requires only public certificates in %s" $key) -}}
+    {{- end -}}
+    {{- $_ := set $public $key $pem -}}
+  {{- end -}}
+  {{- $vars = dict "CA_FILE" "/etc/iori-admin/public-gateway-ca.crt" "KANAME_CA_FILE" "/etc/iori-admin/kaname-ca.crt"
+                  "READER_ID" "svadb6b252c4ed0dc58f" "CONTROLLER_ID" $controllerID
+                  "KANAME_ORIGIN" $login.primary.kaname.issuer "CLUSTER_ID" $workload.clusterId
+                  "OIDC_ISSUER" $fed.issuer "OIDC_PUBLIC_KEY_FILE" "/etc/iori-admin/workload.pem"
+                  "WORKLOAD_AUDIENCE" $workload.vaultAudience "PRIMARY_AUDIENCE" $login.primary.kaname.audience
+                  "VAULT_AUDIENCE" $login.vault.kaname.audience -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-admin-public
+  namespace: prt-iori
+immutable: true
+data: {{ $public | toYaml | nindent 2 }}
+---
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -56,6 +137,25 @@ spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       terminationGracePeriodSeconds: 5
+      {{- if $users }}
+      hostAliases: {{ list $network | toYaml | nindent 8 }}
+      initContainers:
+        - name: prepare-user-workspace
+          image: {{ $admin.image | quote }}
+          imagePullPolicy: IfNotPresent
+          command: ["/iori", "admin", "init-workspace"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: workspace, mountPath: /work}
+      volumes:
+        - name: workspace
+          emptyDir: {medium: Memory, sizeLimit: 16Mi}
+        - name: public
+          configMap: {name: iori-admin-public, defaultMode: 0444}
+      {{- end }}
       nodeSelector:
         kubernetes.io/os: linux
         kubernetes.io/arch: amd64
@@ -71,6 +171,24 @@ spec:
         - name: iori-admin
           image: {{ $admin.image | quote }}
           imagePullPolicy: IfNotPresent
+          {{- if $users }}
+          volumeMounts:
+            - {name: workspace, mountPath: /work, subPath: private}
+            {{- range $file, $_ := $public }}
+            - {name: public, mountPath: {{ printf "/etc/iori-admin/%s" $file | quote }}, subPath: {{ $file | quote }}, readOnly: true}
+            {{- end }}
+          env:
+            {{- range $key, $value := $vars }}
+            - {name: IORI_ADMIN_{{ $key }}, value: {{ $value | quote }}}
+            {{- end }}
+            {{- range $mode := $login.modes }}
+            {{- $profile := get $login $mode }}
+            - {name: IORI_ADMIN_{{ upper $mode }}_ORIGIN, value: {{ $profile.origin | quote }}}
+            - name: IORI_ADMIN_{{ upper $mode }}_CLIENT_ID
+              valueFrom:
+                secretKeyRef: {name: {{ $profile.secretName | quote }}, key: client-id}
+            {{- end }}
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -90,6 +208,25 @@ spec:
   policyTypes: [Ingress, Egress]
   ingress: []
   egress:
+    {{- if $users }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-envoy}
+          podSelector:
+            matchLabels:
+              gateway.envoyproxy.io/owning-gateway-name: public-gw
+              gateway.envoyproxy.io/owning-gateway-namespace: prt-envoy
+      ports:
+        - {port: 10443, protocol: TCP}
+        - {port: 9096, protocol: TCP}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-kaname}
+          podSelector:
+            matchLabels: {app: kaname}
+      ports:
+        - {port: 9097, protocol: TCP}
+    {{- end }}
     - to: {{ list (include "iori.internalGatewayProxyPeer" . | fromJson) | toYaml | nindent 8 }}
       ports:
         - {port: 10443, protocol: TCP}
@@ -116,6 +253,12 @@ rules:
     resources: [pods/exec]
     resourceNames: [iori-admin-0]
     verbs: [get, create]
+  {{- if $users }}
+  - apiGroups: [""]
+    resources: [pods/portforward]
+    resourceNames: [iori-admin-0]
+    verbs: [get, create]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

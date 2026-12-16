@@ -408,7 +408,8 @@ class ProxyRenderTests(unittest.TestCase):
                 db_values["postgresql"][key] = (CHART.parent / "postgresql" / file).read_text()
         if workload_contracts:
             for key, file in (("workloadFenceSQL", "20261205082600_workload_fence.sql"),
-                              ("workloadPlansSQL", "20261205075400_workload_plans.sql")):
+                              ("workloadPlansSQL", "20261205075400_workload_plans.sql"),
+                              ("workloadReadbackSQL", "20261204090000_workload_readback.sql")):
                 db_values["postgresql"][key] = (CHART.parent / "postgresql" / file).read_text()
             if not vault:
                 self.render(db_values, release="iori-postgres", upgrade=True,
@@ -423,7 +424,7 @@ class ProxyRenderTests(unittest.TestCase):
             connections.extend(("iori-vault-projection-proof-connection", "iori-vault-projection-reconcile-connection",
                                 "iori-vault-route-connection"))
         if workload_contracts:
-            connections.append("iori-workload-fence-reader-connection")
+            connections.extend(("iori-workload-fence-reader-connection", "iori-workload-readback-connection"))
         if workload_guard:
             connections.append("iori-vault-workload-guard-connection")
             login = bootstrap["Secret", "iori-vault-workload-guard-login"]
@@ -496,11 +497,12 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(managed["iori_api"]["inRoles"], ["iori_runtime"])
         self.assertEqual(spec["postgresql"]["pg_hba"][:3], [
             "hostnossl all all all reject",
-            "hostssl iori iori_workload_fence,iori_workload_plan,iori_workload_fence_reader all scram-sha-256",
-            "host all iori_workload_fence,iori_workload_plan,iori_workload_fence_reader all reject",
+            "hostssl iori iori_workload_fence,iori_workload_plan,iori_workload_readback,iori_workload_fence_reader all scram-sha-256",
+            "host all iori_workload_fence,iori_workload_plan,iori_workload_readback,iori_workload_fence_reader all reject",
         ])
         passwords = set()
-        for name, value in (("fence", "workloadFenceSQL"), ("plan", "workloadPlansSQL")):
+        for name, value in (("fence", "workloadFenceSQL"), ("plan", "workloadPlansSQL"),
+                            ("readback", "workloadReadbackSQL")):
             with self.subTest(contract=name):
                 role = f"iori_workload_{name}"
                 prefix = f"iori-workload-{name}"
@@ -710,7 +712,7 @@ class ProxyRenderTests(unittest.TestCase):
         }
         api.update({"config.json": json.dumps(config), "maintenance.crt": "fixture-admin-certificate",
                     "maintenance.key": "fixture-admin-key", "maintenance-ca.crt": "fixture-admin-client-ca"})
-        values["admin"] = {"enabled": True, "image": "fixture.test/iori-admin@sha256:" + "2" * 64,
+        values["admin"] = {"enabled": True, "userScenarios": {"enabled": False}, "image": "fixture.test/iori-admin@sha256:" + "2" * 64,
                            "sourceRevision": REVISION, "operatorGroup": "fixture-operators"}
 
         release = "iori-controller-enrollment"
@@ -1580,13 +1582,40 @@ class ProxyRenderTests(unittest.TestCase):
     def enable_registration_login_fixture(self, values):
         self.enable_cli_login_fixture(values)
         self.enable_admin_and_cold_controller_fixture(values)
+        values["admin"].pop("userScenarios")
+        self.add_installed_resource("Service", {
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "public-gw-envoy", "namespace": "prt-envoy"},
+            "spec": {"type": "ClusterIP", "clusterIP": "10.96.51.17", "selector": {
+                "gateway.envoyproxy.io/owning-gateway-name": "public-gw",
+                "gateway.envoyproxy.io/owning-gateway-namespace": "prt-envoy",
+            }, "ports": [{"port": 443, "targetPort": 10443}, {"port": 9096, "targetPort": 9096}]},
+        }, None)
+        self.add_installed_resource("ConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+            "metadata": {"name": "kaname-publication-owner", "namespace": "prt-kaname",
+                         "labels": {"app.kubernetes.io/managed-by": "Helm"}},
+            "data": {"initial-federation.json": json.dumps({
+                "issuer": "https://kubernetes.default.svc.cluster.local",
+                "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nZml4dHVyZQ==\n-----END PUBLIC KEY-----\n",
+                "clientId": "not-admin-material",
+            })},
+        }, "kaname")
         options = values["api"]["cliLogin"]
         enrollment = deepcopy(options["vault"]["enrollment"])
         enrollment["clientName"] = "fixture-cli-registration"
         options["registration"] = {"secretName": "fixture-registration-oauth", "enrollment": enrollment}
         material = values["api"]["materialFiles"]
         config = json.loads(material["config.json"])
-        issuer = config["runtime"]["kanameIssuer"]
+        for name in ("kaname-ca.crt", "public-gateway-ca.crt"):
+            material[name] = "-----BEGIN CERTIFICATE-----\nZml4dHVyZQ==\n-----END CERTIFICATE-----\n"
+        issuer = "https://kaname.fixture.test:9096"
+        config["runtime"]["kanameIssuer"] = issuer
+        config["platform"]["placement"] = {"initialWorkload": {"controllerId": "sva00000000000000001"}}
+        for mode in ("primary", "vault"):
+            config["cliLogin"][mode]["kaname"].update(issuer=issuer, origin=issuer)
+        route = json.loads(values["vaultRoute"]["configurationJSON"])
+        route["kanameIssuer"] = issuer
+        values["vaultRoute"]["configurationJSON"] = json.dumps(route)
         config["cliLogin"]["registration"] = {
             "origin": "https://registration.fixture.test", "allowedAcrs": ["2", "3"],
             "kaname": {"issuer": issuer, "origin": issuer, "audience": issuer},
@@ -1611,6 +1640,36 @@ class ProxyRenderTests(unittest.TestCase):
         config = self.enable_registration_login_fixture(values)
         values["vaultRoute"].pop("bodyKeyBase64")
         docs = self.render(values, release="iori", base_values=KIND)
+        admin = docs["StatefulSet", "iori-admin"]["spec"]["template"]["spec"]
+        self.assertFalse(admin["automountServiceAccountToken"])
+        self.assertEqual(admin["hostAliases"], [{"ip": "10.96.51.17", "hostnames": [
+            "iori.fixture.test", "registration.fixture.test", "vault.fixture.test", "kaname.fixture.test"]}])
+        main, = admin["containers"]
+        self.assertTrue(main["securityContext"]["readOnlyRootFilesystem"])
+        self.assertEqual(admin["initContainers"][0]["command"], ["/iori", "admin", "init-workspace"])
+        self.assertEqual(admin["volumes"][0]["emptyDir"], {"medium": "Memory", "sizeLimit": "16Mi"})
+        self.assertFalse(any("secret" in v or "projected" in v for v in admin["volumes"]))
+        self.assertEqual(main["volumeMounts"][0]["subPath"], "private")
+        refs = [env["valueFrom"]["secretKeyRef"] for env in main["env"] if "valueFrom" in env]
+        self.assertEqual(refs, [{"name": f"fixture-{mode}-oauth", "key": "client-id"}
+                                for mode in ("primary", "vault", "registration")])
+        public = docs["ConfigMap", "iori-admin-public"]
+        self.assertTrue(public["immutable"])
+        self.assertEqual(set(public["data"]), {"kaname-ca.crt", "public-gateway-ca.crt", "workload.pem"})
+        self.assertNotIn("not-admin-material", str(public))
+        egress = docs["NetworkPolicy", "iori-admin"]["spec"]["egress"]
+        self.assertEqual([[port["port"] for port in rule["ports"]] for rule in egress],
+                         [[10443, 9096], [9097], [10443], [53, 53]])
+        rules = docs["Role", "iori-admin-exec"]["rules"]
+        self.assertEqual([rule["resources"] for rule in rules], [["pods"], ["pods/exec"], ["pods/portforward"]])
+        self.assertTrue(all(rule["resourceNames"] == ["iori-admin-0"] for rule in rules))
+        wrong_key = deepcopy(values)
+        wrong_key["api"]["materialFiles"]["kaname-ca.crt"] += "-----BEGIN PRIVATE KEY-----\n"
+        self.render(wrong_key, release="iori", base_values=KIND, expected="admin requires only public certificates")
+        public_gateway = self.server.documents["/api/v1/namespaces/prt-envoy/services/public-gw-envoy"]["spec"]
+        public_gateway["ports"][0]["targetPort"] = 443
+        self.render(values, release="iori", base_values=KIND, expected="installed prt-envoy/public-gw-envoy")
+        public_gateway["ports"][0]["targetPort"] = 10443
         rendered = json.loads(b64decode(docs["Secret", "iori-api-material"]["data"]["config.json"]))
         self.assertEqual(rendered["runtime"]["workloadEnrollment"], config["runtime"]["workloadEnrollment"])
         login = rendered["cliLogin"]["registration"]["kaname"]

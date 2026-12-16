@@ -1,0 +1,3 @@
+{{- if and (.Values.proxy.workloadObservation | default dict).enabled (not .Values.proxy.enabled) -}}
+  {{- fail "proxy.workloadObservation requires proxy.enabled" -}}
+{{- end -}}

@@ -362,8 +362,15 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $image = (first $profiles).image -}}
   {{- $revision = (first $profiles).revision -}}
 {{- end -}}
+{{- $observation := dict -}}
+{{- if (.Values.proxy.workloadObservation | default dict).enabled -}}
+  {{- $observation = include "iori.workloadObservationProfile" (dict "root" . "fence" $fence "guard" $guard "providers" $profiles) | fromJson -}}
+{{- end -}}
 {{- $nativeNames := list $name -}}
 {{- range $profiles -}}
+  {{- $nativeNames = append $nativeNames .name -}}
+{{- end -}}
+{{- range $observation.services -}}
   {{- $nativeNames = append $nativeNames .name -}}
 {{- end -}}
 {{- range .Values.components -}}
@@ -447,6 +454,30 @@ spec:
   selector: {{ $selector | toYaml | nindent 4 }}
   ports:
     - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}
+{{- end -}}
+{{- if $observation -}}
+  {{- $mode := $observation.mode -}}
+  {{- $material := include "iori.privateAdapterMaterial" $observation | fromJson -}}
+  {{- $sources := include "iori.privateAdapterSources" (dict "profile" $observation "material" $material) | fromJsonArray -}}
+  {{- $volumes = append $volumes (dict "name" $mode "projected" (dict "defaultMode" 288 "sources" $sources)) -}}
+  {{- $mounts = append $mounts (dict "name" $mode "mountPath" $observation.mount "readOnly" true) -}}
+  {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $observation.mount)) }}
+---
+{{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" $namespace) }}
+  {{- range $observation.services }}
+    {{- $ports = append $ports (dict "name" .portName "containerPort" (.port | int) "protocol" "TCP") }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ .name }}
+  namespace: {{ $namespace | quote }}
+spec:
+  type: ClusterIP
+  selector: {{ include "iori.workloadStatusLabels" $ | fromJson | toYaml | nindent 4 }}
+  ports:
+    - {name: https, port: 443, targetPort: {{ .portName }}, protocol: TCP}
+  {{- end }}
 {{- end -}}
 {{- if $proof -}}
   {{- /* The ACL init publishes this key independently. Genesis must be able to start while it is absent. */ -}}
@@ -539,6 +570,18 @@ spec:
             matchExpressions:
               - {key: iori.pro-robotech.io/environment-id, operator: Exists}
       ports: [{protocol: TCP, port: workload-https}]
+    {{- end }}
+    {{- if $observation }}
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
+      ports: [{protocol: TCP, port: workload-sample}]
+    - from:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-controller, app.kubernetes.io/instance: iori-controller}
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+      ports: [{protocol: TCP, port: workload-status}]
     {{- end }}
   egress:
     {{- $egress | uniq | toYaml | nindent 4 }}
@@ -648,6 +691,25 @@ roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: {{ $fenc
 subjects:
   - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
 {{- end -}}
+{{- if $observation }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: iori-workload-observer
+rules:
+  - {apiGroups: [""], resources: [nodes], verbs: [get]}
+  - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
+  - {apiGroups: [apps], resources: [replicasets], verbs: [list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: iori-workload-observer
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: iori-workload-observer}
+subjects:
+  - {kind: ServiceAccount, name: {{ $name }}, namespace: {{ $namespace }}}
+{{- end }}
 {{- if $delivery }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1

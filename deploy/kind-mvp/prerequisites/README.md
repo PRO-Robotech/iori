@@ -234,7 +234,7 @@ helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-na
 
 В `IORI_BUNDLE` укажите абсолютный путь к проверенному пакету Iori с каталогом `contracts`. Укажите `KANAME_CATALOG` и `KANAME_INSTALLATION` на `contracts/kaname-catalog.iam.yaml` и `contracts/kaname-installation.iam.yaml`. При установке из исходного Git-дерева той же ревизии их пути — `deploy/kaname/iori.iam.yaml` и `deploy/kaname/iori-installation.iam.yaml`.
 
-При первой установке CNPG применяет контракты `workload-fence.sql` и `workload-plans.sql` из пакета в отдельных схемах базы `iori`. Каждый контракт получает собственную группу и учётную запись с отдельным случайным паролем. Подключение журнала fencing использует ключ `dsn` Secret `iori-workload-fence-connection`, а чтение утверждённых планов использует ключ `dsn` Secret `iori-workload-plan-connection`. Оба подключения проверяют имя сервера по ключу `ca.crt` Secret `iori-postgres-ca`.
+При первой установке CNPG применяет контракты `workload-fence.sql`, `workload-plans.sql` и `workload-readback.sql` из пакета в отдельных схемах базы `iori`. Каждый контракт получает собственную группу и учётную запись с отдельным случайным паролем. Подключение журнала fencing использует ключ `dsn` Secret `iori-workload-fence-connection`, а чтение утверждённых планов использует ключ `dsn` Secret `iori-workload-plan-connection`. Наблюдатель и читатель снимков используют ключ `dsn` Secret `iori-workload-readback-connection`. Все три подключения проверяют имя сервера по ключу `ca.crt` Secret `iori-postgres-ca`.
 
 Для чтения ранее утверждённых планов в контроллере задайте `embeddedWorkload.localPlan` вместо `embeddedWorkload.planOwner`. Укажите `profileId` и `material` с закреплённым профилем защищённой доставки. `material.kubernetes` использует установленный адрес API и `/var/run/iori/kubernetes/ca.crt`. Для чистой установки с `localPlan.preparation` задайте `material.subjects` пустым объектом `{}` и опустите `material.kubernetes.readTokenFile`. Контроллер использует проецируемый токен своего Pod для точечных чтений Namespace, ServiceAccount и ConfigMap. При необходимости передайте отдельный токен через `readTokenFile`. Передайте путь к CA слушателя доставки в `preparation.protectedOwnerCaFile`. Для чтения ранее утверждённых планов без `localPlan.preparation` укажите точные субъекты App и отдельный токен. При включённом `assignmentController.workloadJournal` Helm сам задаёт `localPlan.database` из существующего Secret CNPG. Локальный режим повторно проверяет fence и материал при чтении.
 
@@ -281,7 +281,8 @@ helm install iori-postgres "$prereq/../../iori" -n prt-iori --create-namespace -
   --set-file "postgresql.vaultRouteAttemptSQL=$IORI_BUNDLE/contracts/vault-route-attempts.sql" \
   --set-file "postgresql.vaultProjectionJournalSQL=$IORI_BUNDLE/contracts/vault-projection-journal.sql" \
   --set-file "postgresql.workloadFenceSQL=$IORI_BUNDLE/contracts/workload-fence.sql" \
-  --set-file "postgresql.workloadPlansSQL=$IORI_BUNDLE/contracts/workload-plans.sql"
+  --set-file "postgresql.workloadPlansSQL=$IORI_BUNDLE/contracts/workload-plans.sql" \
+  --set-file "postgresql.workloadReadbackSQL=$IORI_BUNDLE/contracts/workload-readback.sql"
 
 helm install kaname-mailbox "$prereq/helm/kaname-test-mailbox" -n prt-kaname --create-namespace --wait \
   --set enabled=true \
