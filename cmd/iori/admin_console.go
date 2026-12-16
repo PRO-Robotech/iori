@@ -196,7 +196,10 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 		case "exit":
 			return exit
 		case "help":
+			fmt.Fprintln(stdout, adminProjectUsage)
 			fmt.Fprintln(stdout, usage)
+		case "project":
+			exit = runAdminProject(ctx, args[1:], stdout, stderr)
 		case "put":
 			if len(args) != 2 || !profileName.MatchString(args[1]) || args[1] == "iori" {
 				fmt.Fprintln(stderr, "Specify a new file name in this session.")

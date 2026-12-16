@@ -240,6 +240,23 @@ kubectl -n prt-iori exec -i iori-admin-0 -- /iori admin vault-intent close \
 
 Повтор использует тот же ключ и те же поля исходного запроса. Разрешение Kaname и запись аудита относятся к исходному оператору. [Контракт закрытия намерения](../../docs/deployment/platform.md#закрыть-зависшее-намерение-vault) · [RBAC для именованного Pod](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)
 
+### Пользовательская консоль в iori-admin-0
+
+Включите `admin.userScenarios.enabled=true` вместе с `admin.enabled`. Установите Kaname с профилем `projectGrants` на Auth Edge, основной портал Iori, два портала входа для registration и Vault и профиль федерации workload. Helm берёт ID контроллера из `platform.placement.initialWorkload.controllerId`, а ID читателя регистрации из установочного профиля Kaname. Эти публичные ID определяют адресатов выдач из консоли. Операции выполняются от имени вошедшего пользователя Kaname. Оператор площадки открывает именованную терминальную сессию и, для браузерного входа из Pod, локальный канал возврата. Пользователь работает через предоставленный терминал и браузер. Kubernetes-доступ остаётся у оператора. Для группы `admin.operatorGroup` включён `pods/portforward` только на `iori-admin-0` вместе с именованными `get` и `pods/exec`. Сервисная учётная запись Pod запускается с `automountServiceAccountToken: false`. [Профиль Auth Edge](../kind-mvp/prerequisites/helm/kaname-auth-edge/README.md) · [Готовая установка](../kind-mvp/prerequisites/README.md#приёмка-после-последнего-helm-install)
+
+Для входа используются четыре точных имени HTTPS. Эти имена задают SNI в TLS и привязку маршрута на одном `Gateway prt-envoy/public-gw`. В профиле Kind `prt-envoy/public-gw-envoy` обслуживает три адреса Iori на `443` и issuer Kaname на `9096`. Используйте установленные имена, покрытые SAN сертификатов слушателей.
+
+| Адрес HTTPS | Секция `prt-envoy/public-gw` |
+| --- | --- |
+| Основной origin Iori на `443` | `iori-api` |
+| Origin входа для Vault на `443` | `iori-vault-login` |
+| Origin входа для регистрации на `443` | `iori-registration-login` |
+| `https://kaname.prt-kaname.svc.cluster.local:9096` в Kind | `kaname-auth` |
+
+Pod направляет эти имена на установленный `ClusterIP` сервиса `prt-envoy/public-gw-envoy`. Браузеру нужны те же имена и доверие к публичному CA. На Kind оператор площадки настраивает доступ браузера к опубликованным портам Envoy с сохранением DNS-имён. Для проверки выданных JWT консоль получает публичные ключи через отдельный внутренний TLS-адрес `https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json`. Имя `kaname-internal.prt-kaname.svc.cluster.local` используется как SNI с внутренним CA Kaname. [Параметры публичного шлюза](../kind-mvp/prerequisites/helm/public-gateway/README.md)
+
+Оператор запускает `/iori admin register` и `/iori admin console` непосредственно в Pod. Пользователь подтверждает адрес, настраивает TOTP в Kaname, проходит основной и registration-вход и выбирает Project из `project list`. `project grant` выдаёт читателю и контроллеру только чтение выбранного Project. После резерва App и первого Env эта же команда с `--reservation OPERATION_ID` выдаёт точные роли на объекты из квитанции. Дальше `resume` завершает нативную регистрацию под тем же пользователем, `env assign` отправляет первое назначение, а `deploy --wait` ждёт сохранённую ревизию. Подробный сеанс с командами, проверкой квитанций, Vault и восстановлением приведён в [CLI через iori-admin-0](../../docs/deployment/cli.md#работа-через-iori-admin-0).
+
 ## Контроллер назначений
 
 Релиз запускает `iori-controller reconcile` с отдельным ключом OAuth и mTLS. В `assignmentController` укажите закреплённый образ и его исходную ревизию, а в `enrollmentRelease` и `enrollmentSecret` передайте имена подготовительного Helm-релиза и начального Secret. Init-контейнер рабочей реплики выпускает ключ и проверяет проекцию неизменяемой квитанции. При перезапуске он проверяет тот же Secret и использует выпущенное удостоверение. Для входа контроллера в API включите его селектор в `api.peers.private`.
