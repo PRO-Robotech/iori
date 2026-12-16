@@ -78,6 +78,7 @@ INSTALLATION_CONTROLLER_PROJECTS_MIGRATION = "20261215050000_installation_contro
 NATIVE_REGISTRATION_MIGRATION = "20261215060000_native_registration_confirmations.sql"
 WORKLOAD_ENROLLMENT_MIGRATION = "20261216010000_workload_enrollments.sql"
 WORKLOAD_ENROLLMENT_HISTORY_MIGRATION = "20261216020000_workload_enrollment_history.sql"
+VAULT_REGISTRATION_MIGRATION = "20261216040000_vault_registration_receipts.sql"
 LEGACY_HELM_INSTALLATION_ASSETS = HELM_INVENTORY["LEGACY_HELM_INSTALLATION_ASSETS"]
 REVISION = "a" * 40
 OWNER = "iori-vault-role-owner"
@@ -284,6 +285,7 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v50(self):
         self.assertEqual(self.metadata["version"], 51)
+        self.remove_last_migration(VAULT_REGISTRATION_MIGRATION, "vaultRegistrationReceiptsSQL")
         for asset in V51_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
             (self.bundle / asset).unlink()
@@ -1533,6 +1535,25 @@ class ReleaseComponentsTest(unittest.TestCase):
         rendered = self.render()
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
 
+    def test_v51_packages_the_native_vault_registration_migration_in_order(self):
+        self.assertEqual(self.metadata["version"], 51)
+        migrations = self.metadata["migrations"]
+        files = migrations["files"]
+        self.assertEqual(migrations["latestVersion"], VAULT_REGISTRATION_MIGRATION[:14])
+        self.assertEqual([entry["path"] for entry in files[-2:]],
+                         [f"migrations/{name}" for name in
+                          (WORKLOAD_ENROLLMENT_HISTORY_MIGRATION, VAULT_REGISTRATION_MIGRATION)])
+        source = SCRIPTS.parent / "internal/store/migrations" / VAULT_REGISTRATION_MIGRATION
+        self.assertEqual((self.bundle / files[-1]["path"]).read_bytes(), source.read_bytes())
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+        files[-2], files[-1] = files[-1], files[-2]
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected migration version", result.stderr)
+
     def test_v50_rejects_stamping_the_v51_helm_inventory_with_the_old_version(self):
         self.metadata["version"] = 50
         self.update_bundle()
@@ -1543,6 +1564,7 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v50_requires_the_current_kind_helm_assets(self):
         self.downgrade_to_v50()
         self.assertEqual(self.metadata["version"], 50)
+        self.assertEqual(self.metadata["migrations"]["latestVersion"], WORKLOAD_ENROLLMENT_HISTORY_MIGRATION[:14])
         helm_prefixes = tuple(directory + "/" for directory in HELM_SITE_DIRECTORIES)
         packaged = {path for path in self.metadata["siteAssets"] if path.startswith(helm_prefixes)}
         previous = {path for path in HELM_INVENTORY["helm_assets_for_version"](49) if path.startswith(helm_prefixes)}
