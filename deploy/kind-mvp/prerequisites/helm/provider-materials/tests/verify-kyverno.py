@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify the Kyverno Zot materials and the pinned Kind admission render offline."""
+"""Verify pinned Kind Kyverno and optional private Rekor renders offline."""
 
 import argparse
 import base64
@@ -21,6 +21,12 @@ REGISTRY = "zot.prt-zot.svc.cluster.local:5000"
 READER_SECRET = "iori-zot-admission-read"
 CA_CONFIGMAP = "iori-zot-admission-ca"
 NAMESPACE = "prt-kyverno"
+REKOR_NAMESPACE = "prt-rekor"
+REKOR_HOST = f"rekor-tiles.{REKOR_NAMESPACE}.svc.cluster.local"
+REKOR_ARCHIVE_DIGEST = "dc4fbeea14cafa1595ad03ce776f20b43a230c6590846c6eade7d5af56bd496b"
+REKOR_IMAGE = ("ghcr.io/sigstore/rekor-tiles/posix:v2.4.2@"
+               "sha256:37f06fe2d495b57372ff1221be4fa25beaf6479a11f1c5006532c45752e5b89d")
+SIGSTORE_CA_PATH = "/etc/iori/kyverno/sigstore-ca.crt"
 
 
 def require(condition, message):
@@ -41,7 +47,7 @@ def decode(data):
     return base64.b64decode(data, validate=True)
 
 
-def verify_materials(root):
+def verify_materials(root, sigstore_ca):
     zot = {doc["metadata"]["name"]: doc for doc in
            render("zot-materials", CHART, "-n", "prt-zot", "--set", "profile=zot")}
     source = {"reader": zot["zot-iori-reader"], "ca": zot["zot-ca"]}
@@ -77,6 +83,15 @@ def verify_materials(root):
     require(credential == {"auths": {REGISTRY: {"auth": base64.b64encode(b"iori-reader:" + password).decode()}}},
             "Kyverno must use the read-only identity only for the exact Zot host")
 
+    if sigstore_ca is not None:
+        private_materials = render(*args, "--set-file", f"sigstoreCABundle={sigstore_ca}")
+        with_sigstore, = (document for document in private_materials if document["kind"] == "ConfigMap")
+        require(with_sigstore["data"] == {
+            "ca.crt": ca["data"]["ca.crt"],
+            "sigstore-ca.crt": ca["data"]["ca.crt"] + sigstore_ca.read_text(),
+        }, "private Sigstore transport needs both the Zot CA and the site's CA bundle")
+        render(*args, "--set-string", "sigstoreCABundle=invalid", refusal="must contain public PEM certificates")
+
     values.write_text(json.dumps({"lookupFixture": {"reader": zot["zot-iori-publisher"], "ca": source["ca"]}}))
     render(*args, refusal="installed read-only Zot identity")
     values.write_text(json.dumps({"lookupFixture": {"reader": source["reader"]}}))
@@ -87,12 +102,17 @@ def verify_materials(root):
     return ca["data"]["ca.crt"]
 
 
-def verify_admission(archive, certificate, root):
+def verify_admission(archive, certificate, root, private_sigstore):
     require(sha256(archive.read_bytes()).hexdigest() == ARCHIVE_DIGEST, "expected the pinned official Kyverno archive")
-    documents = render("iori-kyverno", archive, "-n", NAMESPACE, "-f", PREREQUISITES / "kyverno.yaml", "--set",
+    tls_values = ("-f", PREREQUISITES / "kyverno-private-sigstore.yaml") if private_sigstore else ()
+    documents = render("iori-kyverno", archive, "-n", NAMESPACE, "-f", PREREQUISITES / "kyverno.yaml", *tls_values, "--set",
                        "crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false",
                        "--show-only", "templates/admission-controller/deployment.yaml")
-    pod = documents[0]["spec"]["template"]["spec"]
+    deployment, = documents
+    template = deployment["spec"]["template"]
+    require(template["metadata"]["labels"]["app.kubernetes.io/name"] == "kyverno-admission-controller",
+            "the admission deployment must match the Rekor network policy")
+    pod = template["spec"]
     container, = pod["containers"]
     require(pod["serviceAccountName"] == "kyverno-admission-controller"
             and "--imageVerifyCacheEnabled=false" in container["args"], "the admission lane changed")
@@ -101,35 +121,128 @@ def verify_admission(archive, certificate, root):
             in container["volumeMounts"], "missing read-only Zot CA mount")
     require(not any(item["mountPath"] == "/etc/ssl/certs/ca-certificates.crt" for item in container["volumeMounts"]),
             "the Zot CA mount must preserve system trust")
+    sigstore_ca_env = [value for value in container.get("env", []) if value["name"] == "SSL_CERT_FILE"]
+    if private_sigstore:
+        require(sigstore_ca_env == [{"name": "SSL_CERT_FILE", "value": SIGSTORE_CA_PATH}]
+                and {"name": CA_CONFIGMAP, "mountPath": SIGSTORE_CA_PATH,
+                     "subPath": "sigstore-ca.crt", "readOnly": True} in container["volumeMounts"],
+                "private Sigstore needs the mounted combined CA bundle with verification enabled")
+    else:
+        require(not sigstore_ca_env, "standard Kyverno must use its existing CA discovery")
 
     public_key = subprocess.run(["openssl", "x509", "-pubkey", "-noout"], input=certificate.encode(),
                                 capture_output=True, check=True, timeout=10).stdout.decode()
+    rekor_url = f"https://{REKOR_HOST}" if private_sigstore else "https://rekor.example.test"
+    tuf_mirror = "https://tuf.example.test/private"
     values = root / "image-trust.values.json"
     values.write_text(json.dumps({"imageAdmission": {"base": {
         "enabled": True, "publicKey": public_key, "trustedRoot": "{}", "tufRoot": "{}",
-        "rekorURL": "https://rekor.example.test", "tufMirror": "https://tuf.example.test",
+        "rekorURL": rekor_url, "tufMirror": tuf_mirror,
         "registrySecrets": [READER_SECRET],
     }}}))
     policy, = render("iori", PREREQUISITES.parents[1] / "iori", "-n", "prt-iori", "-f", values,
                      "--set", "postgresql.enabled=false,walAdmission.enabled=false",
                      "--show-only", "templates/image-admission.yaml")
     spec = policy["spec"]
-    ctlog = spec["attestors"][0]["cosign"]["ctlog"]
+    cosign = spec["attestors"][0]["cosign"]
+    ctlog = cosign["ctlog"]
+    require(ctlog["url"] == rekor_url and cosign["tuf"]["mirror"] == tuf_mirror
+            and decode(cosign["tuf"]["root"]["data"]) == b"{}"
+            and cosign["trustedRoot"]["value"] == "{}",
+            "Kyverno must preserve the exact endpoints and trust material")
     require(spec["failurePolicy"] == "Fail" and spec["validationActions"] == ["Deny"]
             and spec["credentials"] == {"allowInsecureRegistry": False, "secrets": [READER_SECRET]}
             and not ctlog["insecureIgnoreTlog"] and not ctlog["insecureIgnoreSCT"],
             "the policy must require signature and transparency checks with trusted registry TLS")
 
 
+def verify_rekor(archive, root):
+    require(sha256(archive.read_bytes()).hexdigest() == REKOR_ARCHIVE_DIGEST,
+            "expected the pinned official Rekor Tiles archive")
+    tls_key = root / "rekor-tls.key"
+    signing_key = root / "rekor-signer.key"
+    certificate = root / "rekor-tls.pem"
+    for key in (tls_key, signing_key):
+        subprocess.run(["openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256",
+                        "-out", key], capture_output=True, check=True, timeout=10)
+    subprocess.run(["openssl", "req", "-new", "-x509", "-key", tls_key, "-subj", f"/CN={REKOR_HOST}",
+                    "-days", "1", "-addext", f"subjectAltName=DNS:{REKOR_HOST}", "-out", certificate],
+                   capture_output=True, check=True, timeout=10)
+    material_args = ("rekor-materials", CHART, "-n", REKOR_NAMESPACE, "--set", "profile=rekor",
+                     "--set-string", "rekor.publisher.namespace=prt-build",
+                     "--set-file", f"rekor.tlsCertificate={certificate}",
+                     "--set-file", f"rekor.tlsPrivateKey={tls_key}",
+                     "--set-file", f"rekor.signingPrivateKey={signing_key}")
+    render(*material_args, refusal="podLabels")
+    material_args += ("--set-string", r"rekor.publisher.podLabels.app\.kubernetes\.io/name=image-publisher")
+    render(*material_args, "--set-file", f"rekor.signingPrivateKey={tls_key}", refusal="separate unencrypted PEM private keys")
+    materials = {doc["metadata"]["name"]: doc for doc in render(*material_args)}
+    tls = materials["rekor-tiles-tls"]
+    signer = materials["rekor-tiles-signer"]
+    storage = materials["rekor-tiles-storage"]
+    policy = materials["rekor-tiles"]["spec"]
+    require(storage["kind"] == "PersistentVolumeClaim"
+            and storage["metadata"]["namespace"] == REKOR_NAMESPACE
+            and storage["spec"] == {"storageClassName": "standard", "accessModes": ["ReadWriteOnce"],
+                                    "resources": {"requests": {"storage": "1Gi"}}},
+            "Rekor needs a durable POSIX volume from the Kind StorageClass")
+    require(tls["kind"] == signer["kind"] == "Secret" and tls["immutable"] and signer["immutable"]
+            and tls["type"] == "kubernetes.io/tls"
+            and {key: decode(data) for key, data in tls["data"].items()} ==
+                {"tls.crt": certificate.read_bytes(), "tls.key": tls_key.read_bytes()}
+            and {key: decode(data) for key, data in signer["data"].items()} ==
+                {"signer.pem": signing_key.read_bytes()}, "private Rekor material must preserve its separate keys")
+
+    upstream = {doc["kind"]: doc for doc in render("rekor-tiles", archive, "-n", REKOR_NAMESPACE,
+                                                   "-f", PREREQUISITES / "rekor-posix.yaml")}
+    require(set(upstream) == {"Service", "Deployment", "ServiceAccount"},
+            "the temporary Rekor profile needs only the stock upstream service and workload")
+    deployment = upstream["Deployment"]["spec"]
+    pod = deployment["template"]["spec"]
+    container, = pod["containers"]
+    service = upstream["Service"]["spec"]
+    require(service["type"] == "ClusterIP" and service["ports"] ==
+            [{"name": "https", "port": 443, "targetPort": 3000, "protocol": "TCP"}]
+            and "externalIPs" not in service, "Rekor must expose only private HTTPS")
+    require(deployment["replicas"] == 1 and container["image"] == REKOR_IMAGE
+            and pod["nodeSelector"] == {"kubernetes.io/os": "linux", "kubernetes.io/arch": "amd64"}
+            and not upstream["ServiceAccount"]["automountServiceAccountToken"],
+            "Rekor must use the pinned one-replica POSIX workload without Pod API credentials")
+    volume = {"name": "rekor-storage", "persistentVolumeClaim": {"claimName": storage["metadata"]["name"]}}
+    require(volume in pod["volumes"] and pod["securityContext"]["fsGroup"] == 65533
+            and {item["secret"]["secretName"] for item in pod["volumes"] if "secret" in item} ==
+                {"rekor-tiles-tls", "rekor-tiles-signer"}, "Rekor must mount the exact materials and writable POSIX storage")
+    require(container["args"][:2] == ["rekor-server", "serve"]
+            and {"--storage-dir=/storage", f"--hostname={REKOR_HOST}", "--signer-filepath=/pki/signer.pem",
+                 "--http-tls-cert-file=/var/run/grpc-tls/cert.pem",
+                 "--http-tls-key-file=/var/run/grpc-tls/key.pem"} <= set(container["args"])
+            and all(container[probe]["httpGet"]["scheme"] == "HTTPS" for probe in ("livenessProbe", "readinessProbe")),
+            "Rekor must serve HTTPS and use its literal checkpoint origin")
+    expected_peers = [
+        {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-build"}},
+         "podSelector": {"matchLabels": {"app.kubernetes.io/name": "image-publisher"}}},
+        {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-kyverno"}},
+         "podSelector": {"matchLabels": {"app.kubernetes.io/name": "kyverno-admission-controller"}}},
+    ]
+    require(policy == {"podSelector": deployment["selector"], "policyTypes": ["Ingress", "Egress"],
+                       "ingress": [{"from": expected_peers, "ports": [{"port": 3000, "protocol": "TCP"}]}],
+                       "egress": []}, "the network policy must cover only the intended Rekor workload and peers")
+    return certificate
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("upstream_chart", type=Path)
+    parser.add_argument("--rekor-chart", type=Path)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="iori-kyverno-materials.") as directory:
         root = Path(directory)
-        verify_admission(args.upstream_chart, verify_materials(root), root)
+        sigstore_ca = verify_rekor(args.rekor_chart, root) if args.rekor_chart else None
+        verify_admission(args.upstream_chart, verify_materials(root, sigstore_ca), root, sigstore_ca is not None)
     print("Kyverno Zot CA, scoped reader and fail-closed admission render passed")
+    if args.rekor_chart:
+        print("Pinned native HTTPS Rekor POSIX, private trust and traffic scopes rendered successfully")
 
 
 if __name__ == "__main__":

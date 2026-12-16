@@ -9,8 +9,8 @@ die() { printf '%s\n' "$*" >&2; exit 1; }
 usage() {
   cat >&2 <<'EOF'
 Usage:
-  install.sh fetch  ABSOLUTE_CACHE
-  install.sh verify ABSOLUTE_CACHE
+  install.sh fetch  ABSOLUTE_CACHE [--private-sigstore]
+  install.sh verify ABSOLUTE_CACHE [--private-sigstore]
 
 This command only prepares upstream chart archives. Install the stand with Helm
 using the commands in README.md.
@@ -24,19 +24,21 @@ pin_ok() {
 }
 
 verify_artifacts() {
-  local file version url digest
-  while IFS=$'\t' read -r file version url digest; do
+  local file version url digest profile
+  while IFS=$'\t' read -r file version url digest profile; do
     [[ "$file" = \#* ]] && continue
+    [[ -z "$profile" || "--$profile" == "$selected_profile" ]] || continue
     pin_ok "$cache/$file" "$digest" || die "Pinned artifact is missing or has the wrong SHA-256: $file"
   done < "$dir/artifacts.tsv"
 }
 
 fetch_artifacts() (
-  local file version url digest
+  local file version url digest profile
   temporary="$(mktemp -d "$cache/.fetch.XXXXXXXX")"
   trap 'rm -rf -- "$temporary"' EXIT
-  while IFS=$'\t' read -r file version url digest; do
+  while IFS=$'\t' read -r file version url digest profile; do
     [[ "$file" = \#* ]] && continue
+    [[ -z "$profile" || "--$profile" == "$selected_profile" ]] || continue
     if pin_ok "$cache/$file" "$digest"; then
       continue
     fi
@@ -52,7 +54,9 @@ fetch_artifacts() (
   done < "$dir/artifacts.tsv"
 )
 
-[[ $# == 2 && "$2" = /* ]] || usage
+readonly selected_profile="${3:-}"
+[[ "$#" -ge 2 && "$#" -le 3 && "$2" = /* ]] || usage
+[[ "$#" -eq 2 || "$selected_profile" = --private-sigstore ]] || usage
 cache="$2"
 case "$1" in
   fetch)

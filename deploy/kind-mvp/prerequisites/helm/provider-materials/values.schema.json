@@ -2,11 +2,105 @@
   "$schema": "https://json-schema.org/draft-07/schema#",
   "type": "object",
   "additionalProperties": false,
-  "required": ["profile"],
+  "required": [
+    "profile"
+  ],
   "properties": {
     "profile": {
       "type": "string",
-      "enum": ["envoy", "kyverno", "openbao", "zot"]
+      "enum": [
+        "envoy",
+        "kyverno",
+        "openbao",
+        "zot",
+        "rekor"
+      ]
+    },
+    "rekor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "tlsCertificate",
+        "tlsPrivateKey",
+        "signingPrivateKey",
+        "publisher"
+      ],
+      "properties": {
+        "tlsCertificate": {
+          "type": "string",
+          "minLength": 1
+        },
+        "tlsPrivateKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signingPrivateKey": {
+          "type": "string",
+          "minLength": 1
+        },
+        "publisher": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "namespace",
+            "podLabels"
+          ],
+          "properties": {
+            "namespace": {
+              "type": "string",
+              "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$"
+            },
+            "podLabels": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": "string"
+              }
+            }
+          }
+        }
+      }
+    },
+    "sigstoreCABundle": {
+      "type": "string",
+      "minLength": 1
     }
-  }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "profile": {
+            "const": "rekor"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "rekor"
+        ]
+      },
+      "else": {
+        "not": {
+          "required": [
+            "rekor"
+          ]
+        }
+      }
+    },
+    {
+      "if": {
+        "required": [
+          "sigstoreCABundle"
+        ]
+      },
+      "then": {
+        "properties": {
+          "profile": {
+            "const": "kyverno"
+          }
+        }
+      }
+    }
+  ]
 }

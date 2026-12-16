@@ -1,0 +1,15 @@
+# Apply after kyverno.yaml with the private Sigstore CA materials.
+admissionController:
+  container:
+    extraEnvVars:
+      - name: SSL_CERT_FILE
+        value: /etc/iori/kyverno/sigstore-ca.crt
+  extraVolumeMounts:
+    - name: iori-zot-admission-ca
+      mountPath: /etc/ssl/certs/iori-zot-ca.crt
+      subPath: ca.crt
+      readOnly: true
+    - name: iori-zot-admission-ca
+      mountPath: /etc/iori/kyverno/sigstore-ca.crt
+      subPath: sigstore-ca.crt
+      readOnly: true

@@ -17,6 +17,10 @@
 {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` $certificate) -}}
 {{- fail "The Zot CA ConfigMap must contain a single public PEM certificate." -}}
 {{- end -}}
+{{- $sigstoreCA := .Values.sigstoreCABundle | default "" | trim -}}
+{{- if and (hasKey .Values "sigstoreCABundle") (not (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[[:space:]]*)+$` $sigstoreCA)) -}}
+{{- fail "The private Sigstore CA bundle must contain public PEM certificates." -}}
+{{- end -}}
 {{- $auth := printf "%s:%s" $username $password | b64enc -}}
 {{- $config := dict "auths" (dict "zot.prt-zot.svc.cluster.local:5000" (dict "auth" $auth)) -}}
 apiVersion: v1
@@ -37,4 +41,7 @@ metadata:
 immutable: true
 data:
   ca.crt: {{ printf "%s\n" $certificate | quote }}
+  {{- if $sigstoreCA }}
+  sigstore-ca.crt: {{ printf "%s\n%s\n" $certificate $sigstoreCA | quote }}
+  {{- end }}
 {{- end }}

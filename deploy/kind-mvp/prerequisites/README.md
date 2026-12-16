@@ -10,6 +10,7 @@
 | `envoy` | `prt-envoy` | `gateway-helm` v1.10.1 | Envoy Gateway v1.10.1 |
 | `iori-victoria-operator` | `prt-observability` | `victoria-metrics-operator` 0.69.0 | VictoriaMetrics Operator v0.76.0 |
 | `iori-kyverno` | `prt-kyverno` | `kyverno` 3.10.0 | Kyverno v1.20.0 |
+| `rekor-tiles` (опционально) | `prt-rekor` | `rekor-tiles` 1.3.3 | Rekor POSIX v2.4.2 |
 
 Zot chart по умолчанию указывает v2.1.21. В профиле закреплён образ v2.1.24 для Linux amd64 по digest из официального пакета. Envoy Gateway использует Gateway API Standard v1.6.1 и собственные CRD релиза v1.10.1. OCI manifest чарта Envoy Gateway имеет digest `sha256:5f9c690878489c3560d841a73a9d1228ed6616bbb4e40844aee9a853e0fdee9a`. Скрипт сверяет SHA-256 полученного архивного слоя. [Образы Zot для Linux amd64](https://github.com/project-zot/zot/pkgs/container/zot-linux-amd64/versions)
 
@@ -161,6 +162,8 @@ namespace Account и ServiceAccount Application с OCI username
 [Провайдер kubelet](https://v1-36.docs.kubernetes.io/docs/tasks/administer-cluster/kubelet-credential-provider/) · [Ограничение audience](https://v1-36.docs.kubernetes.io/docs/reference/access-authn-authz/node/#allowing-additional-audiences-with-rbac) · [OIDC в Zot](https://zotregistry.dev/v2.1.24/articles/authn-authz/#oidc-bearer-workload-identity)
 
 ### Установка зависимостей
+
+Для закрытого профиля подписей подготовьте [Rekor и доверие к приватной ветке TUF](helm/provider-materials/README.md#приватный-rekor-и-tuf). Установите Rekor перед Kyverno и воспользуйтесь командами профиля для двух релизов Kyverno ниже.
 
 В `PROJECTION_CERT_VALUES` передайте доверенный профиль установки проекции, четыре публичных сертификата, точный `installationId` и digest профиля. Для холодного профиля используйте `projectionCertificateAuth.closedBootstrap=true` и пустые массивы `subjects` и `groupIds`. Начальная сверка ACL-синхронизатора Iori читает их после запуска issuer Kaname. [Профиль регистрации субъектов](helm/openbao-d5-bootstrap/README.md#удостоверения-владельцев-проекции)
 
