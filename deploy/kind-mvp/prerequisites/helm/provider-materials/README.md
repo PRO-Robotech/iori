@@ -61,7 +61,7 @@ provider-materials:
 
 Подготовьте PEM сертификата и ключа TLS и отдельный ECDSA P‑256 PEM-ключ журнала. Передайте их из файлов с закрытым доступом. `SIGSTORE_TRANSPORT_CA_BUNDLE` содержит открытые CA для TLS Rekor и TUF. Helm добавит их к CA Zot в `iori-zot-admission-ca`, а конфигурация Kyverno подключит общий файл через `SSL_CERT_FILE`. Значения площадки и рендер Secrets обрабатывайте в защищённом контуре.
 
-Релиз `rekor-tiles` содержит штатный чарт и материалы площадки. Helm создаёт PVC и Deployment в одном релизе, после чего планировщик выбирает узел для `WaitForFirstConsumer`. Перед установкой Kyverno уже должны быть готовы его RBAC и Zot.
+Релиз `rekor-tiles` содержит штатный чарт и материалы площадки. Helm создаёт PVC и Deployment в одном релизе, после чего планировщик выбирает узел для `WaitForFirstConsumer`. При удалении релиза Helm сохраняет PVC с журналом. Перед установкой Kyverno уже должны быть готовы его RBAC и Zot.
 
 ```bash
 "$prereq/install.sh" fetch "$cache" --private-sigstore

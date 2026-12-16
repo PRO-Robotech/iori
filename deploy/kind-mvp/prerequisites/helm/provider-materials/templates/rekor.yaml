@@ -39,6 +39,8 @@ kind: PersistentVolumeClaim
 metadata:
   name: rekor-tiles-storage
   namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
 spec:
   storageClassName: standard
   accessModes: [ReadWriteOnce]

@@ -290,7 +290,10 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.remove_last_migration(VAULT_HUMAN_PROJECTION_MIGRATION, "vaultHumanProjectionSQL")
         for asset in V52_HELM_ADDITIONS:
             del self.metadata["siteAssets"][asset]
-            (self.bundle / asset).unlink()
+            artifact = self.bundle / asset
+            artifact.unlink()
+            if not any(artifact.parent.iterdir()):
+                artifact.parent.rmdir()
         self.metadata["version"] = 51
         self.update_bundle()
 
