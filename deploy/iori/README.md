@@ -144,11 +144,11 @@ Iori подключается к `prt-envoy/public-gw` через секции `
 Для проверки OCI включите `registryOwner.enabled`, укажите `registryOwner.image` с digest `iori-adapter`, `sourceRevision`, `registryId`, `callerUri` и `profiles` штатного [владельца реестра](../../docs/deployment/platform.md#владелец-метаданных-oci). Передайте `tls.crt`, `tls.key` и `client-ca.crt` в `materialFiles`. Helm берёт `zot-ca` и `zot-iori-reader` из `prt-zot` и монтирует только необходимые поля. Процесс принимает mTLS на `iori-registry-owner.prt-iori.svc.cluster.local:443` и читает manifests у Zot. Политика пропускает Pod API, DNS и назначенный Zot. Проверка доверенного происхождения сборки дополнительно требует профиль с источником аттестаций.
 
 В профиле Kind `registryOwner.applicationProfileId: amd64` разрешает точный
-путь `iori/apps/<accountId>/<projectId>/<applicationId>` для приложений,
+путь `iori/apps/<accountId>--<applicationId>` для приложений,
 созданных после установки. Все окружения приложения используют его
 репозиторий. Iori проверяет `useImageRepository` через Kaname и сверяет
-родительскую цепочку. Proxy отдельно сверяет путь по адресу из mTLS-запроса
-API. Клиенту выдаётся доступ к конкретному Application штатной
+родительскую цепочку, включая Project. Proxy отдельно сверяет путь и
+канонический адрес из mTLS-запроса API. Клиент получает доступ к конкретному Application штатной
 [привязкой Kaname](../kaname/README.md#выдачи).
 
 `registryOwner.projectScopes` задаёт дополнительные точные `accountId`,

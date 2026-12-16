@@ -71,7 +71,9 @@ func TestValidateAndReplaceCheckImageRepositoryBeforeReadingOCI(t *testing.T) {
 		AccountID: "accprbv5jvykjckn7ksf", ProjectID: "prj74d6nw9rbrbqec637",
 		ApplicationID: "iap-exqsn11xvtzpf1976", EnvironmentID: "ien-n1d4r1vp5hfmp33h8",
 	}
-	repository := "iori/apps/" + address.AccountID + "/" + address.ProjectID + "/" + address.ApplicationID
+	repository := "iori/apps/" + address.AccountID + "--" + address.ApplicationID
+	otherAccountRepository := "iori/apps/acc1123456789abcdefg--" + address.ApplicationID
+	const externalRepository = "external/team"
 	actor := access.Actor{SubjectID: "service_account:build", ClientID: "pipeline", AccountID: address.AccountID}
 	for _, tc := range []struct {
 		name        string
@@ -83,11 +85,15 @@ func TestValidateAndReplaceCheckImageRepositoryBeforeReadingOCI(t *testing.T) {
 		wantOCI     int
 	}{
 		{name: "scoped allow, one decision for both images", repos: []string{repository, repository}, allowed: true, wantChecks: 1, wantOCI: 1},
+		{name: "own repository then external", repos: []string{repository, externalRepository}, allowed: true, wantChecks: 1, wantOCI: 1},
+		{name: "external then own repository", repos: []string{externalRepository, repository}, allowed: true, wantChecks: 1, wantOCI: 1},
 		{name: "revoked scope", repos: []string{repository}, wantCode: codes.PermissionDenied, wantChecks: 1},
 		{name: "wrong application in another component", repos: []string{repository, repository + "-other"}, allowed: true, wantCode: codes.PermissionDenied},
+		{name: "same application ID in another account", repos: []string{repository, otherAccountRepository}, allowed: true, wantCode: codes.PermissionDenied},
+		{name: "former project-bearing path", repos: []string{"iori/apps/" + address.AccountID + "/" + address.ProjectID + "/" + address.ApplicationID}, allowed: true, wantCode: codes.PermissionDenied},
 		{name: "authority unavailable", repos: []string{repository}, accessError: access.ErrUnavailable, wantCode: codes.Unavailable, wantChecks: 1},
 		{name: "credential revoked", repos: []string{repository}, accessError: access.ErrUnauthenticated, wantCode: codes.Unauthenticated, wantChecks: 1},
-		{name: "separately configured repository", repos: []string{"external/team"}, wantOCI: 1},
+		{name: "separately configured repository", repos: []string{externalRepository}, wantOCI: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, rpc := range []string{ioriv1.EnvironmentService_ValidateSpec_FullMethodName, ioriv1.EnvironmentService_ReplaceSpec_FullMethodName} {

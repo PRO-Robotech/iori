@@ -348,7 +348,9 @@ func TestManifestOwnerProjectScopes(t *testing.T) {
 func TestManifestOwnerApplicationRepositories(t *testing.T) {
 	address := store.Address{AccountID: "acc0123456789abcdefg", ProjectID: "prj0123456789abcdefg",
 		ApplicationID: "iap-0123456789abcdefg", EnvironmentID: "ien-0123456789abcdefg"}
-	const repo = "iori/apps/acc0123456789abcdefg/prj0123456789abcdefg/iap-0123456789abcdefg"
+	const repo = "iori/apps/acc0123456789abcdefg--iap-0123456789abcdefg"
+	const otherAccount = "acc1123456789abcdefg"
+	const otherAccountRepo = "iori/apps/acc1123456789abcdefg--iap-0123456789abcdefg"
 	const legacyRepo = "iori/apps-fixture/image"
 	legacyAddress := address
 	legacyAddress.EnvironmentID = "ien-1123456789abcdefg"
@@ -390,11 +392,20 @@ func TestManifestOwnerApplicationRepositories(t *testing.T) {
 			r.Address = addressFromStore(legacyAddress)
 			r.Items[0].Repository = legacyRepo
 		}},
-		{name: "another account", want: http.StatusForbidden, change: func(r *manifestRequest) {
-			r.Address.AccountID = "acc1123456789abcdefg"
-		}},
-		{name: "another project", want: http.StatusForbidden, change: func(r *manifestRequest) {
+		{name: "same application ID and own repository in another account", want: http.StatusOK, change: func(r *manifestRequest) {
+			r.Address.AccountID = otherAccount
 			r.Address.ProjectID = "prj1123456789abcdefg"
+			r.Items[0].Repository = otherAccountRepo
+		}},
+		{name: "same application ID cannot use the first account repository", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address.AccountID = otherAccount
+			r.Address.ProjectID = "prj1123456789abcdefg"
+		}},
+		{name: "same application ID cannot use the second account repository", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Items[0].Repository = otherAccountRepo
+		}},
+		{name: "non-native project ID", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address.ProjectID = "legacy-project"
 		}},
 		{name: "another application", want: http.StatusForbidden, change: func(r *manifestRequest) {
 			r.Address.ApplicationID = "iap-1123456789abcdefg"
@@ -408,6 +419,9 @@ func TestManifestOwnerApplicationRepositories(t *testing.T) {
 		{name: "noncanonical repository suffix", want: http.StatusForbidden, change: func(r *manifestRequest) {
 			r.Items[0].Repository += "/child"
 		}},
+		{name: "former project-bearing repository path", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Items[0].Repository = "iori/apps/" + address.AccountID + "/" + address.ProjectID + "/" + address.ApplicationID
+		}},
 		{name: "authorized static item after native item", want: http.StatusOK, change: func(r *manifestRequest) {
 			r.Address = addressFromStore(legacyAddress)
 			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: legacyRepo, Digest: requestedDigest})
@@ -419,6 +433,12 @@ func TestManifestOwnerApplicationRepositories(t *testing.T) {
 		}},
 		{name: "static item outside scope", want: http.StatusForbidden, change: func(r *manifestRequest) {
 			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: legacyRepo, Digest: requestedDigest})
+		}},
+		{name: "static item belongs to a different project", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address = addressFromStore(legacyAddress)
+			r.Address.ProjectID = "prj1123456789abcdefg"
+			r.Items[0].Repository = legacyRepo
+			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: repo, Digest: requestedDigest})
 		}},
 		{name: "separately authorized static item on a different profile", want: http.StatusForbidden, change: func(r *manifestRequest) {
 			r.Address = addressFromStore(differentProfileAddress)

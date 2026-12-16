@@ -21,7 +21,7 @@ func ApplicationRepository(address store.Address) (string, bool) {
 		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
 		return "", false
 	}
-	return applicationRepositoryPrefix + address.AccountID + "/" + address.ProjectID + "/" + address.ApplicationID, true
+	return applicationRepositoryPrefix + address.AccountID + "--" + address.ApplicationID, true
 }
 
 // IsApplicationRepository reports whether a path is in the reserved native
