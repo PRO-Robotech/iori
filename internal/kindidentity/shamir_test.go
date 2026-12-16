@@ -131,7 +131,7 @@ func TestOpenBaoPostStartDoesNotCreateAfterAnInvalidSecretRead(t *testing.T) {
 		want        string
 	}{
 		{"initialized storage with no Secret", true, http.StatusNotFound, "original Shamir Secret, which is missing"},
-		{"forbidden read on uninitialized storage", false, http.StatusForbidden, "rejected the Kind identity request"},
+		{"forbidden read on uninitialized storage", false, http.StatusForbidden, "rejected resource GET (HTTP 403)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, bao, api := newShamirFixture(t)
