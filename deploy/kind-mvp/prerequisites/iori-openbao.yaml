@@ -1,0 +1,9 @@
+# The database and its WALAdmission are installed before the application.
+walAdmission:
+  enabled: false
+postgresql:
+  enabled: false
+kindApplication:
+  enabled: true
+  sourceRevision: ""
+  images: {}

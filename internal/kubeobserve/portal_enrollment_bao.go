@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -248,12 +247,8 @@ func (r portalPublicReceipt) sealed(credentials platformsecrets.OAuthEnrollmentC
 }
 
 func (p openBaoPortalEnrollment) binding(uid string) string {
-	scope, _ := json.Marshal([]string{
-		"iori.portal-oauth.v2", p.cfg.InstallationID, p.cfg.Namespace, p.cfg.ReleaseName, p.cfg.ReceiptName, uid,
-		string(p.cfg.Purpose), p.cfg.ClientName, p.cfg.Issuer, p.cfg.Audience, p.callback,
-	})
-	digest := sha256.Sum256(scope)
-	return hex.EncodeToString(digest[:])
+	return platformsecrets.OAuthEnrollmentBinding(p.cfg.InstallationID, p.cfg.Namespace, p.cfg.ReleaseName,
+		p.cfg.ReceiptName, uid, p.cfg.Purpose, p.cfg.ClientName, p.cfg.Issuer, p.cfg.Audience, p.callback)
 }
 
 func (p openBaoPortalEnrollment) spec(uid, attempt string) kanameauthority.InteractiveClientSpec {

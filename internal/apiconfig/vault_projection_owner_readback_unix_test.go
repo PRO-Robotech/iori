@@ -35,12 +35,70 @@ func TestOpenBaoProjectionReadbackSelectsConfiguredRole(t *testing.T) {
 			if vault.OpenBao.MountAccessor != profile.JWTMountAccessor || auth.AuthMount != profile.AuthMount ||
 				auth.ServerSPKISHA256 != profile.ServerSPKISHA256 || auth.Metadata.EntityID != roles.Metadata.EntityID ||
 				auth.ProfileRead.EntityID != roles.ProfileRead.EntityID ||
-				auth.ProfileRead.certificatePEMSHA256 != roles.ProfileRead.CertificatePEMSHA256 ||
+				auth.ProfileRead.certificatePEMSHA256 != *roles.ProfileRead.CertificatePEMSHA256 ||
 				vault.SubjectEntityIDs[user] != profile.Subjects[user].EntityID || vault.subjectAliasIDs[user] != profile.Subjects[user].AliasID {
 				t.Fatal("configuration differs from the installed profile for this mode")
 			}
 		})
 	}
+}
+
+func TestOpenBaoProjectionReadbackV2RejectsMixedOrUnpinnedProfiles(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*vaultProjectionOwnerConfig, *openBaoProjectionReadback)
+	}{
+		{"no client issuer", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) {
+			c.Vault.OpenBaoCertificateAuth.IssuerCAFile = nil
+		}},
+		{"noncanonical issuer path", func(c *vaultProjectionOwnerConfig, _ *openBaoProjectionReadback) {
+			path := "/projection/../issuer.pem"
+			c.Vault.OpenBaoCertificateAuth.IssuerCAFile = &path
+		}},
+		{"issuer in v1", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			r.Version = 1
+			for mode, workload := range r.Workloads {
+				workload.Metadata.CertificatePEMSHA256, workload.Metadata.CertificateSPKISHA256 =
+					workload.Metadata.CertificateSPKISHA256, nil
+				workload.ProfileRead.CertificatePEMSHA256, workload.ProfileRead.CertificateSPKISHA256 =
+					workload.ProfileRead.CertificateSPKISHA256, nil
+				r.Workloads[mode] = workload
+			}
+		}},
+		{"mixed fields in other workload", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			workload := r.Workloads["reconcile"]
+			empty := ""
+			workload.Metadata.CertificatePEMSHA256 = &empty
+			r.Workloads["reconcile"] = workload
+		}},
+		{"duplicate SPKI across modes", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			workload := r.Workloads["reconcile"]
+			workload.Metadata.CertificateSPKISHA256 = r.Workloads["proof"].Metadata.CertificateSPKISHA256
+			r.Workloads["reconcile"] = workload
+		}},
+		{"uppercase SPKI", func(_ *vaultProjectionOwnerConfig, r *openBaoProjectionReadback) {
+			workload := r.Workloads["reconcile"]
+			uppercase := strings.Repeat("A", 64)
+			workload.Metadata.CertificateSPKISHA256 = &uppercase
+			r.Workloads["reconcile"] = workload
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, profile := projectionReadbackV2Fixture("proof", "/projection/issuer.pem")
+			tc.change(&cfg, &profile)
+			writeProjectionReadback(t, &cfg, profile)
+			if err := cfg.loadOpenBaoReadback(); err == nil {
+				t.Fatal("accepted a mismatched or ambiguous readback")
+			}
+		})
+	}
+	t.Run("issuer without a readback", func(t *testing.T) {
+		cfg, _ := projectionReadbackV2Fixture("proof", "/projection/issuer.pem")
+		cfg.Vault.OpenBaoReadbackSubjects = nil
+		if err := cfg.loadOpenBaoReadback(); err == nil {
+			t.Fatal("accepted the v2 issuer in manual configuration")
+		}
+	})
 }
 
 func TestOpenBaoProjectionReadbackRequiresExplicitEmptySubjectInventory(t *testing.T) {
@@ -205,15 +263,15 @@ func TestOpenBaoProjectionReadbackUsesTrimmedInstalledPEM(t *testing.T) {
 	path = writeFile(t, dir, "padded.pem", padded, 0440)
 	sum := sha256.Sum256(bytes.TrimSpace(certPEM))
 	role := openBaoProjectionCertificateRole{CertificateFile: path, KeyFile: key, certificatePEMSHA256: hex.EncodeToString(sum[:])}
-	if _, err := role.load(); err != nil {
+	if _, err := role.load(nil); err != nil {
 		t.Fatal(err)
 	}
 	role.certificatePEMSHA256 = strings.Repeat("e", 64)
-	if _, err := role.load(); err == nil {
+	if _, err := role.load(nil); err == nil {
 		t.Fatal("accepted a different certificate")
 	}
 	role.certificatePEMSHA256 = ""
-	if _, err := role.load(); err != nil {
+	if _, err := role.load(nil); err != nil {
 		t.Fatalf("existing explicit configuration requires no readback receipt: %v", err)
 	}
 }
@@ -236,8 +294,9 @@ func projectionReadbackFixture(mode string) (vaultProjectionOwnerConfig, openBao
 	}
 	role := func(mode, purpose string, n int) openBaoProjectionReadbackRole {
 		name := "iori-projection-" + mode + "-" + purpose
+		pin := strings.Repeat(fmt.Sprintf("%x", n), 64)
 		return openBaoProjectionReadbackRole{Role: name, Policy: name, EntityID: identity(n),
-			CertificatePEMSHA256: strings.Repeat(fmt.Sprintf("%x", n), 64)}
+			CertificatePEMSHA256: &pin}
 	}
 	cfg := vaultProjectionOwnerConfig{InstallationID: "iori-test", Vault: projectionOwnerVault{
 		Origin: "https://openbao.example:8200", KVMount: "kv",
@@ -269,6 +328,20 @@ func projectionReadbackFixture(mode string) (vaultProjectionOwnerConfig, openBao
 	cfg.Vault.OpenBaoCertificateAuth = &openBaoProjectionCertificateAuth{
 		Metadata:    openBaoProjectionCertificateRole{Role: workload.Metadata.Role, Policy: workload.Metadata.Policy},
 		ProfileRead: openBaoProjectionCertificateRole{Role: workload.ProfileRead.Role, Policy: workload.ProfileRead.Policy},
+	}
+	return cfg, profile
+}
+
+func projectionReadbackV2Fixture(mode, issuerFile string) (vaultProjectionOwnerConfig, openBaoProjectionReadback) {
+	cfg, profile := projectionReadbackFixture(mode)
+	profile.Version = 2
+	cfg.Vault.OpenBaoCertificateAuth.IssuerCAFile = &issuerFile
+	for mode, workload := range profile.Workloads {
+		workload.Metadata.CertificateSPKISHA256, workload.Metadata.CertificatePEMSHA256 =
+			workload.Metadata.CertificatePEMSHA256, nil
+		workload.ProfileRead.CertificateSPKISHA256, workload.ProfileRead.CertificatePEMSHA256 =
+			workload.ProfileRead.CertificatePEMSHA256, nil
+		profile.Workloads[mode] = workload
 	}
 	return cfg, profile
 }

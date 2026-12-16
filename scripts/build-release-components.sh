@@ -76,6 +76,7 @@ fi
         go version -m "$binaries/$component" | sed '1d' > "$bundle/evidence/$component.go-version-m.txt"
     done
     bash ./scripts/build-proto.sh "$bundle/contracts/iori.pb" "$bundle/contracts/kaname-registration.pb"
+    cmp -- "$bundle/contracts/kaname-registration.pb" deploy/iori/files/kind/kaname-registration.pb
 )
 
 python3 "$source_dir/scripts/build-release-oci.py" "$source_dir" "$binaries" "$bundle" "$revision" "$source_epoch" "$go_version"

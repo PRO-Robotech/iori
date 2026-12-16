@@ -1,0 +1,70 @@
+version: 1
+installationId: iori-mvp
+timeout: 3s
+callerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner
+kanameIssuer: https://kaname.prt-kaname.svc.cluster.local:9096
+kaname:
+  audience: https://openbao.prt-openbao.svc.cluster.local:8200/workload
+  iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+  introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+  timeout: 3s
+  tls:
+    caFile: /var/run/iori/vault-workload-route/kaname-ca.crt
+    certificateFile: /var/run/iori/vault-workload-route/iori-vault-workload-guard-edge.crt
+    keyFile: /var/run/iori/vault-workload-route/iori-vault-workload-guard-edge.key
+nativeObservation:
+  deliveryCaFile: /var/run/iori/vault-workload-route/delivery-ca.crt
+  fence:
+    origin: https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443
+    peerUri: spiffe://iori-kind.local/owners/iori-workload-fence-readback
+    tls:
+      caFile: /var/run/iori/vault-workload-route/backend-servers-ca.crt
+      certificateFile: /var/run/iori/vault-workload-route/guard-to-fence.crt
+      keyFile: /var/run/iori/vault-workload-route/guard-to-fence.key
+  projection:
+    origin: https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443
+    peerUri: spiffe://iori-kind.local/owners/iori-vault-projection-proof
+    tls:
+      caFile: /var/run/iori/vault-workload-route/backend-servers-ca.crt
+      certificateFile: /var/run/iori/vault-workload-route/guard-to-policy.crt
+      keyFile: /var/run/iori/vault-workload-route/guard-to-policy.key
+  render:
+    carrierImage: {$ref: images.carrier}
+    readOnlyRootFilesystem: true
+    runAsGroup: 1000
+    runAsUser: 1000
+  subjectTokenAudience: urn:iori:workload
+  target:
+    origin: https://iori-api-projection.prt-iori.svc.cluster.local:11443
+    peerUri: spiffe://iori-kind.local/owners/iori-api-projection
+    tls:
+      caFile: /var/run/iori/vault-workload-route/backend-servers-ca.crt
+      certificateFile: /var/run/iori/vault-workload-route/guard-to-target.crt
+      keyFile: /var/run/iori/vault-workload-route/guard-to-target.key
+  witnessPublicKey: {$ref: signing.workloadOwner}
+proof:
+  audience: https://iori-vault-workload-route.prt-iori.svc.cluster.local:443
+  key:
+    issuer: iori-kind-workload-delivery
+    keyId: installation-v1
+    publicKey: {$ref: signing.workloadDelivery}
+  profileId: protected
+  profileDigest: {$ref: workload.profileDigest}
+vault:
+  origin: https://openbao.prt-openbao.svc.cluster.local:8200
+  namespace: ''
+  kvMount: iori-kv
+  openBao:
+    authMount: iori-workload
+    role: kaname
+    revisionDigest: {$ref: openBao.workloadRevisionDigest}
+wal:
+  profile: kind-single-node
+  timeout: 3s
+  owner:
+    origin: https://iori-wal-owner.prt-iori.svc.cluster.local:443
+    peerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+    tls:
+      caFile: /var/run/iori/vault-workload-route/backend-servers-ca.crt
+      certificateFile: /var/run/iori/vault-workload-route/guard-to-wal.crt
+      keyFile: /var/run/iori/vault-workload-route/guard-to-wal.key

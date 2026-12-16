@@ -57,7 +57,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 		if role.commonName != "" {
 			spec.Subject.CommonName = role.commonName
 			spec.ExtKeyUsage = nil
-			if role.databaseUser {
+			if role.databaseUser || role.authority == "projection-client" {
 				spec.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
 			}
 		}
@@ -100,7 +100,7 @@ func TestBaoCertificateProjection(t *testing.T) {
 			func(c *x509.Certificate) { c.DNSNames = append(c.DNSNames, "*.svc") },
 			func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageAny} },
 			func(c *x509.Certificate) {
-				if role.databaseUser {
+				if role.databaseUser || role.authority == "projection-client" {
 					c.ExtKeyUsage = nil
 				} else {
 					c.IsCA = true
@@ -131,8 +131,38 @@ func TestBaoCertificateProjection(t *testing.T) {
 		return []byte(value), nil
 	}
 	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy"} {
-		if err := verifyBaoCertificates(ns, now.Add(time.Hour), read); err != nil {
+		publications, err := verifiedPublications(ns, now.Add(time.Hour), read)
+		if err != nil {
 			t.Fatal(err)
+		}
+		switch ns {
+		case "prt-iori":
+			pins := publications[ioriPublicMap]
+			if len(publications) != 2 || !validProjectionPins(publications[projectionPublicMap]) || len(pins) != 11 || !validIoriPins(pins) {
+				t.Fatal("expected seven WAL SPKIs and four public signing keys")
+			}
+			for _, change := range []func(map[string]string){
+				func(m map[string]string) { delete(m, "controller-wal.spki.sha256") },
+				func(m map[string]string) { m["unrelated"] = "unexpected" },
+				func(m map[string]string) { m["delivery-proof.ed25519"] = m["workload-owner.ed25519"] },
+				func(m map[string]string) { m["delivery-proof.ed25519"] = "not-a-public-key" },
+				func(m map[string]string) { m["controller-wal.spki.sha256"] = m["proof-to-wal.spki.sha256"] },
+			} {
+				bad := maps.Clone(pins)
+				change(bad)
+				if validIoriPins(bad) {
+					t.Fatal("accepted untrusted or incomplete public pin inventory")
+				}
+			}
+		case "prt-kaname":
+			if len(publications) != 2 || !validSPKIHash(publications[kanamePublicMap][kanamePublicDigest]) ||
+				!validSPKIHash(publications[kanameServerMap][kanameServerDigest]) {
+				t.Fatal("missing bootstrap signing digest or server SPKI")
+			}
+		default:
+			if len(publications) != 0 {
+				t.Fatal("unexpected publication outside application namespaces")
+			}
 		}
 	}
 	public["kaname-internal.issuer.crt"] = public["kaname-login-edge.issuer.crt"]

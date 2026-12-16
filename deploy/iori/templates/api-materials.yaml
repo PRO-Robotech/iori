@@ -204,7 +204,11 @@
   {{- if $publicationImage }}
     {{- $receipt := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-receipt" }}
     {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" }}
-    {{- $pins := include "iori.kanamePublicationPins" (dict "image" $publicationImage "receipt" $receipt "deployment" $deployment) | fromJson }}
+    {{- $input := dict "image" $publicationImage "receipt" $receipt "deployment" $deployment }}
+    {{- if (.Values.kindApplication | default dict).enabled }}
+      {{- $_ := set $input "adapter" .Values.kindApplication.images.adapter }}
+    {{- end }}
+    {{- $pins := include "iori.kanamePublicationPins" $input | fromJson }}
     {{- $registration := dig "runtime" "registration" (dict) $config }}
     {{- if not (and (kindIs "map" $registration) $registration) }}
       {{- fail "api.kanamePublicationImage requires runtime.registration policy in config.json" }}
@@ -259,6 +263,10 @@ data:
   {{- range $name, $encoded := $files }}
   {{ $name | quote }}: {{ $encoded | b64dec | quote }}
   {{- end }}
+{{- if (.Values.kindApplication | default dict).enabled }}
+binaryData:
+  kaname-api.pb: {{ .Files.Get "files/kind/kaname-registration.pb" | b64enc | quote }}
+{{- end }}
 {{- else }}
 apiVersion: v1
 kind: Secret

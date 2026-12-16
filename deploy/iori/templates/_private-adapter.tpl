@@ -32,26 +32,34 @@
 {{- end -}}
 
 {{- define "iori.privateAdapterMaterial" -}}
-{{- $files := merge (dict "config.json" (.config | toJson)) .files -}}
-{{- $secretDigest := $files | toJson | sha256sum -}}
-{{- if .binaryFiles -}}
-  {{- $secretDigest = list $files .binaryFiles | toJson | sha256sum -}}
+{{- $kind := .materialKind | default "Secret" -}}
+{{- if eq $kind "ConfigMap" -}}
+  {{- include "iori.baoAdapterPublicMaterial" . -}}
+{{- else if ne $kind "Secret" -}}
+  {{- fail (printf "adapter %s requires Secret or ConfigMap material" .name) -}}
 {{- end -}}
-{{- $secret := printf "%s-material-%s" .name ($secretDigest | trunc 16) -}}
-{{- dict "name" $secret "files" $files "binaryFiles" .binaryFiles | toJson -}}
+{{- $files := merge (dict "config.json" (.config | toJson)) (.files | default dict) -}}
+{{- $digest := $files | toJson | sha256sum -}}
+{{- if .binaryFiles -}}
+  {{- $digest = list $files .binaryFiles | toJson | sha256sum -}}
+{{- end -}}
+{{- $name := printf "%s-material-%s" .name ($digest | trunc 16) -}}
+{{- dict "name" $name "kind" $kind "files" $files "binaryFiles" .binaryFiles | toJson -}}
 {{- end -}}
 
-{{- define "iori.privateAdapterSecret" -}}
+{{- define "iori.privateAdapterMaterialResource" -}}
 apiVersion: v1
-kind: Secret
+kind: {{ .material.kind }}
 metadata:
   name: {{ .material.name }}
   namespace: {{ .namespace | quote }}
+{{- if eq .material.kind "Secret" }}
 type: Opaque
+{{- end }}
 immutable: true
 data:
   {{- range $key, $value := .material.files }}
-  {{ $key }}: {{ $value | b64enc | quote }}
+  {{ $key | quote }}: {{ ternary $value ($value | b64enc) (eq $.material.kind "ConfigMap") | quote }}
   {{- end }}
   {{- range $key, $value := .material.binaryFiles }}
   {{ $key }}: {{ $value | quote }}
@@ -59,10 +67,21 @@ data:
 {{- end -}}
 
 {{- define "iori.privateAdapterSources" -}}
-{{- $sources := prepend (.profile.projectedSources | default list) (dict "secret" (dict "name" .material.name)) -}}
+{{- $material := dict "secret" (dict "name" .material.name) -}}
+{{- if eq .material.kind "ConfigMap" -}}
+  {{- $items := list -}}
+  {{- range $file := keys .material.files | sortAlpha -}}
+    {{- $items = append $items (dict "key" $file "path" $file) -}}
+  {{- end -}}
+  {{- $material = dict "configMap" (dict "name" .material.name "items" $items) -}}
+{{- end -}}
+{{- $sources := prepend (.profile.projectedSources | default list) $material -}}
 {{- if .profile.kubernetesToken -}}
   {{- $sources = append $sources (dict "serviceAccountToken" (dict "expirationSeconds" 600 "path" "kube-token")) -}}
   {{- $sources = append $sources (dict "configMap" (dict "name" "kube-root-ca.crt" "items" (list (dict "key" "ca.crt" "path" "kube-ca.crt")))) -}}
+{{- end -}}
+{{- if eq .material.kind "ConfigMap" -}}
+  {{- include "iori.baoAdapterProjection" (dict "profile" .profile "sources" $sources) -}}
 {{- end -}}
 {{- $sources | toJson -}}
 {{- end -}}
@@ -77,7 +96,7 @@ metadata:
   namespace: {{ .namespace | quote }}
 automountServiceAccountToken: false
 ---
-{{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" .namespace) }}
+{{ include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" .namespace) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -197,6 +216,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 
 {{- define "iori.workloadFenceReadbackProfile" -}}
 {{- $fence := .Values.proxy.fence -}}
+{{- $openBao := dig "baoCertificates" "enabled" false (.Values.api | default dict) -}}
 {{- $name := "iori-workload-fence-readback" -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $walOwner := .Values.walOwner | default dict -}}
@@ -248,30 +268,44 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $readerURIs = append $readerURIs $uri -}}
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (get $allowed $role))) -}}
 {{- end -}}
-{{- $files := $fence.materialFiles -}}
-{{- $materialKeys := list "tls.crt" "tls.key" "client-ca.crt" "wal-client.crt" "wal-client.key" "wal-ca.crt" -}}
-{{- if not (and (kindIs "map" $files) (eq (len $files) (len $materialKeys))) -}}
-  {{- fail "proxy.fence.materialFiles requires the six dedicated listener and WAL client files" -}}
-{{- end -}}
-{{- range $key := $materialKeys -}}
-  {{- $value := get $files $key -}}
-  {{- if not (and (kindIs "string" $value) (not (empty (trim $value)))) -}}
-    {{- fail (printf "proxy.fence.materialFiles requires nonempty text in %s" $key) -}}
-  {{- end -}}
-{{- end -}}
-{{- if eq (index $files "tls.key" | trim) (index $files "wal-client.key" | trim) -}}
-  {{- fail "proxy.fence requires distinct listener and WAL client keys" -}}
-{{- end -}}
-{{- $dsn := "iori-workload-fence-reader-connection" -}}
+{{- $files := $fence.materialFiles | default dict -}}
 {{- $pgCA := "iori-postgres-ca" -}}
-{{- $connection := lookup "v1" "Secret" $namespace $dsn -}}
-{{- $ca := lookup "v1" "Secret" $namespace $pgCA -}}
-{{- if not (and $connection $connection.immutable (not $connection.metadata.deletionTimestamp) (get ($connection.data | default dict) "dsn")
-               $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
-  {{- fail "proxy.fence requires the installed read-only fence connection Secret and iori-postgres CA" -}}
+{{- $mount := "/var/run/iori/workload-fence-readback" -}}
+{{- $sources := list -}}
+{{- $materialKind := "Secret" -}}
+{{- if $openBao -}}
+  {{- if $files -}}{{- fail "OpenBao proxy.fence rejects inline materialFiles" -}}{{- end -}}
+  {{- $database := include "iori.baoAdapterDatabase" (dict "root" . "role" "workload-fence-reader" "mount" $mount) | fromJson -}}
+  {{- $files = dict "fence.dsn" $database.dsn -}}
+  {{- $sources = concat $database.sources (include "iori.baoProxyTLS" (dict "root" .
+      "leaves" (dict "tls" "workload-fence" "wal-client" "fence-to-wal")
+      "authorities" (dict "client-ca.crt" "candidate-client" "wal-ca.crt" "backend-servers")) | fromJsonArray) -}}
+  {{- $materialKind = "ConfigMap" -}}
+{{- else -}}
+  {{- $materialKeys := list "tls.crt" "tls.key" "client-ca.crt" "wal-client.crt" "wal-client.key" "wal-ca.crt" -}}
+  {{- if not (and (kindIs "map" $files) (eq (len $files) (len $materialKeys))) -}}
+    {{- fail "proxy.fence.materialFiles requires the six dedicated listener and WAL client files" -}}
+  {{- end -}}
+  {{- range $key := $materialKeys -}}
+    {{- $value := get $files $key -}}
+    {{- if not (and (kindIs "string" $value) (not (empty (trim $value)))) -}}
+      {{- fail (printf "proxy.fence.materialFiles requires nonempty text in %s" $key) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if eq (index $files "tls.key" | trim) (index $files "wal-client.key" | trim) -}}
+    {{- fail "proxy.fence requires distinct listener and WAL client keys" -}}
+  {{- end -}}
+  {{- $dsn := "iori-workload-fence-reader-connection" -}}
+  {{- $connection := lookup "v1" "Secret" $namespace $dsn -}}
+  {{- $ca := lookup "v1" "Secret" $namespace $pgCA -}}
+  {{- if not (and $connection $connection.immutable (not $connection.metadata.deletionTimestamp) (get ($connection.data | default dict) "dsn")
+                 $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
+    {{- fail "proxy.fence requires the installed read-only fence connection Secret and iori-postgres CA" -}}
+  {{- end -}}
+  {{- $sources = list (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "fence.dsn"))))
+                     (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
 {{- end -}}
 {{- $api := include "iori.kubernetesAPI" $fence.kubernetes | fromJson -}}
-{{- $mount := "/var/run/iori/workload-fence-readback" -}}
 {{- $listen := dict "certificateFile" (printf "%s/tls.crt" $mount) "keyFile" (printf "%s/tls.key" $mount)
                     "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
 {{- $kubernetes := dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount) "tokenFile" (printf "%s/kube-token" $mount) -}}
@@ -284,8 +318,6 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $cfg := dict "version" 1 "installationId" .Values.installationId "targetId" $fence.targetId "timeout" "3s"
                   "kubernetes" $kubernetes "listener" (dict "listen" $listen)
                   "fence" (dict "controllerId" $fence.controllerId "install" $install "database" $db "wal" $wal) -}}
-{{- $sources := list (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "fence.dsn"))))
-                      (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" .Values.postgresql.name)) -}}
 {{- $walPeer := dict "podSelector" (dict "matchLabels" (include "iori.workloadFenceReadbackLabels" . | fromJson)) -}}
 {{- $egress := concat $api.egress (list
@@ -293,11 +325,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   (dict "to" (list $walPeer) "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" "iori-proxy" | int))))) -}}
 {{- dict "name" $name "mode" "kubernetes" "image" .Values.proxy.image "revision" $revision "mount" $mount
           "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true
+          "materialKind" $materialKind "tlsLeaf" (ternary "tls-workload-fence" "" $openBao)
           "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
 {{- end -}}
 
 {{- define "iori.proxy" -}}
 {{- $namespace := .Release.Namespace -}}
+{{- $openBao := dig "baoCertificates" "enabled" false (.Values.api | default dict) -}}
 {{- if ne $namespace "prt-iori" -}}
 {{- fail "proxy requires the Iori namespace prt-iori" -}}
 {{- end -}}
@@ -371,7 +405,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $revision = $wal.revision -}}
   {{- $runtime := deepCopy $wal -}}
   {{- $_ := set $runtime "image" $image -}}
-  {{- $_ := set $runtime "projectedSources" (include "iori.walReadSources" $wal | fromJsonArray) -}}
+  {{- $_ := set $runtime "projectedSources" (concat ($wal.projectedSources | default list) (include "iori.walReadSources" $wal | fromJsonArray)) -}}
   {{- $profiles = append $profiles $runtime -}}
 {{- else -}}
   {{- $image = (first $profiles).image -}}
@@ -406,6 +440,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $pullSecrets := list -}}
 {{- $egress := list -}}
 {{- $ingressPorts := list -}}
+{{- $leaves := list -}}
 {{- range $profile := $profiles -}}
   {{- if or (ne $profile.image $image) (ne $profile.revision $revision) -}}
     {{- fail "proxy providers must use the same pinned adapter image and source revision" -}}
@@ -433,12 +468,23 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
     {{- $portName = "workload-https" -}}
     {{- $selector = $deliveryLabels -}}
   {{- end -}}
-  {{- range $label, $dedicated := dict "Vault projection proof" $proof "Vault route" $vaultRoute "workload fence" $fence
-      "Vault workload guard" $guard "workload delivery" $delivery -}}
-    {{- if and $dedicated (ne $mode $dedicated.mode) -}}
-      {{- range list "tls.crt" "tls.key" -}}
-        {{- if eq (get $dedicated.files . | trim) (get $profile.files . | trim) -}}
-          {{- fail (printf "the proxy %s listener requires its own TLS certificate and private key" $label) -}}
+  {{- if $openBao -}}
+    {{- if ne ($profile.materialKind | default "") "ConfigMap" -}}
+      {{- fail (printf "OpenBao proxy listener %s requires public configuration and projected materials" $profile.name) -}}
+    {{- end -}}
+    {{- $leaf := include "iori.baoProxyListenerLeaf" (dict "profile" $profile "listen" $listen) -}}
+    {{- if has $leaf $leaves -}}
+      {{- fail (printf "OpenBao proxy listener %s requires its own TLS certificate" $profile.name) -}}
+    {{- end -}}
+    {{- $leaves = append $leaves $leaf -}}
+  {{- else -}}
+    {{- range $label, $dedicated := dict "Vault projection proof" $proof "Vault route" $vaultRoute "workload fence" $fence
+        "Vault workload guard" $guard "workload delivery" $delivery -}}
+      {{- if and $dedicated (ne $mode $dedicated.mode) -}}
+        {{- range list "tls.crt" "tls.key" -}}
+          {{- if eq (get $dedicated.files . | trim) (get $profile.files . | trim) -}}
+            {{- fail (printf "the proxy %s listener requires its own TLS certificate and private key" $label) -}}
+          {{- end -}}
         {{- end -}}
       {{- end -}}
     {{- end -}}
@@ -457,7 +503,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
     {{- $ingressPorts = append $ingressPorts (dict "protocol" "TCP" "port" $portName) -}}
   {{- end }}
 ---
-{{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" $namespace) }}
+{{ include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" $namespace) }}
 ---
 apiVersion: v1
 kind: Service
@@ -471,6 +517,18 @@ spec:
     - {name: https, port: 443, targetPort: {{ $portName }}, protocol: TCP}
 {{- end -}}
 {{- if $observation -}}
+  {{- if $openBao -}}
+    {{- if ne ($observation.materialKind | default "") "ConfigMap" -}}
+      {{- fail "OpenBao proxy workload observation requires public configuration and projected materials" -}}
+    {{- end -}}
+    {{- range $role, $leaf := dict "sampler" "tls-workload-observer" "readback" "tls-workload-readback" -}}
+      {{- $projected := include "iori.baoProxyListenerLeaf" (dict "profile" $observation "listen" (get $observation.config $role).listen "leaf" $leaf) -}}
+      {{- if has $projected $leaves -}}
+        {{- fail (printf "OpenBao proxy workload observation %s requires its own TLS certificate" $role) -}}
+      {{- end -}}
+      {{- $leaves = append $leaves $projected -}}
+    {{- end -}}
+  {{- end -}}
   {{- $mode := $observation.mode -}}
   {{- $material := include "iori.privateAdapterMaterial" $observation | fromJson -}}
   {{- $sources := include "iori.privateAdapterSources" (dict "profile" $observation "material" $material) | fromJsonArray -}}
@@ -478,7 +536,7 @@ spec:
   {{- $mounts = append $mounts (dict "name" $mode "mountPath" $observation.mount "readOnly" true) -}}
   {{- $listeners = append $listeners (dict "name" $mode "mode" $mode "configFile" (printf "%s/config.json" $observation.mount)) }}
 ---
-{{ include "iori.privateAdapterSecret" (dict "material" $material "namespace" $namespace) }}
+{{ include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" $namespace) }}
   {{- range $observation.services }}
     {{- $ports = append $ports (dict "name" .portName "containerPort" (.port | int) "protocol" "TCP") }}
 ---

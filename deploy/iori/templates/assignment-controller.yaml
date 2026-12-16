@@ -10,6 +10,7 @@
 {{- $enrollmentMount := "/var/run/iori/controller-enrollment" -}}
 {{- $kubeMount := "/var/run/iori/kubernetes" -}}
 {{- $journalMount := "/var/run/iori/workload-journal" -}}
+{{- $planJournalMount := "/var/run/iori/workload-plan-journal" -}}
 {{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $profile.image)
                  (regexMatch `^[a-f0-9]{40}$` $profile.sourceRevision)) }}
   {{- fail "assignmentController requires a digest-pinned controller image and source revision" }}
@@ -19,6 +20,13 @@
 {{- end }}
 {{- $configFile := required "assignmentController.materialFiles requires config.json" (get $profile.materialFiles "config.json") -}}
 {{- $config := mustFromJson $configFile -}}
+{{- $bao := .Values.api.baoCertificates.enabled -}}
+{{- $baoMaterials := dict -}}
+{{- $availableMaterial := $profile.materialFiles -}}
+{{- if $bao -}}
+  {{- $baoMaterials = include "iori.assignmentBaoMaterials" (dict "root" . "profile" $profile "config" $config "mount" $mount) | fromJson -}}
+  {{- $availableMaterial = $baoMaterials.files -}}
+{{- end -}}
 {{- $iori := get $config "iori" | default dict -}}
 {{- $enrolled := get $iori "enrolledCredential" | default dict -}}
 {{- $isFederated := hasKey $iori "federatedCredential" -}}
@@ -48,7 +56,7 @@
   {{- if not (and (eq (len $jwks) 3) (regexMatch `^https://[^/[:space:]?#@]+$` (get $jwks "origin" | default ""))
                   (ne (get $jwks "origin") $fedIssuer)
                   (kindIs "string" $jwksCA) (hasPrefix $peerMount $jwksCA)
-                  (hasKey $profile.materialFiles (trimPrefix $peerMount $jwksCA))
+                  (hasKey $availableMaterial (trimPrefix $peerMount $jwksCA))
                   (regexMatch `^[a-f0-9]{64}$` (get $jwks "spkiSha256" | default ""))) -}}
     {{- fail "assignmentController federation requires a distinct trusted Kaname JWKS HTTPS peer and mounted CA" -}}
   {{- end -}}
@@ -109,13 +117,17 @@
     {{- if hasKey $account "installationWorkload" -}}
       {{- $installationKubeAudience = include "iori.controllerInstallationWorkloadAudience" (dict
         "account" $account "federated" $isFederated "kubeMount" $kubeMount "kube" $fedKube
-        "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $profile.materialFiles "root" .) -}}
+        "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $availableMaterial "root" .) -}}
       {{- $workload := get $account "installationWorkload" -}}
       {{- $ordinaryWorkloadStatus = hasKey $workload "ordinaryStatus" -}}
       {{- if hasKey $workload "nativeAdmission" -}}
+        {{- $nativeValues := $profile.nativeAdmission -}}
+        {{- if $bao -}}
+          {{- $nativeValues = omit $nativeValues "clientCASha256" -}}
+        {{- end -}}
         {{- $nativeCreate = include "iori.controllerNativeCreate" (dict
-          "config" $workload.nativeAdmission "values" $profile.nativeAdmission
-          "mount" $mount "materialFiles" $profile.materialFiles) | mustFromJson -}}
+          "config" $workload.nativeAdmission "values" $nativeValues
+          "mount" $mount "materialFiles" $availableMaterial) | mustFromJson -}}
       {{- end -}}
       {{- $embedded := (index $account.owners 0).embeddedWorkload -}}
       {{- $localWorkloadPlan = hasKey $embedded "localPlan" -}}
@@ -138,6 +150,7 @@
   {{- fail "assignmentController embeddedWorkload.localPlan requires the installed CNPG workload journal" -}}
 {{- end -}}
 {{- $materialFiles := $profile.materialFiles -}}
+{{- $journalConnections := dict -}}
 {{- if $workloadJournal -}}
   {{- if not (and $nativeCreate (eq .Values.postgresql.name "iori-postgres")) -}}
     {{- fail "assignmentController.workloadJournal requires the native installation workload and iori-postgres" -}}
@@ -149,8 +162,13 @@
   {{- $_ := set $owner.embeddedWorkload "database" (dict
         "dsnFile" (printf "%s/dsn" $journalMount) "caFile" (printf "%s/ca.crt" $journalMount)) -}}
   {{- if $localWorkloadPlan -}}
+    {{- $planMount := ternary $planJournalMount $journalMount $bao -}}
     {{- $_ := set $owner.embeddedWorkload.localPlan "database" (dict
-          "dsnFile" (printf "%s/plan.dsn" $journalMount) "caFile" (printf "%s/ca.crt" $journalMount)) -}}
+          "dsnFile" (printf "%s/plan.dsn" $planMount) "caFile" (printf "%s/ca.crt" $planMount)) -}}
+  {{- end -}}
+  {{- if $bao -}}
+    {{- $journalConnections = include "iori.assignmentBaoJournal" (dict "root" . "fenceMount" $journalMount
+          "planMount" $planJournalMount "localPlan" $localWorkloadPlan) | fromJson -}}
   {{- end -}}
 {{- end -}}
 {{- $bindRuntimeClass := and $nativeCreate .Values.nativeWorkloadRuntimeClass -}}
@@ -161,7 +179,10 @@
   {{- $embedded := (index $config.accountTemplate.owners 0).embeddedWorkload -}}
   {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" . "config" $embedded "profile" "assignmentController embeddedWorkload") -}}
 {{- end -}}
-{{- if or $workloadJournal $bindRuntimeClass -}}
+{{- if $bao -}}
+  {{- $materialFiles = $baoMaterials.public -}}
+  {{- $_ := set $materialFiles "config.json" ($config | toJson) -}}
+{{- else if or $workloadJournal $bindRuntimeClass -}}
   {{- $materialFiles = deepCopy $materialFiles -}}
   {{- $_ := set $materialFiles "config.json" ($config | toJson) -}}
 {{- end -}}
@@ -222,6 +243,27 @@
       (dict "protocol" "TCP" "port" (include "iori.workloadObservationPort" . | int))
       (dict "protocol" "TCP" "port" (include "iori.workloadStatusReadbackPort" . | int)))) -}}
 {{- end -}}
+{{- if $bao -}}
+  {{- $expected := list (dict "namespace" "prt-kaname" "podLabels" (dict "app" "kaname") "port" 9096)
+                       (dict "namespace" "prt-kaname" "podLabels" (dict "app" "kaname") "port" 9097) -}}
+  {{- if not $coldStart -}}
+    {{- $expected = append $expected (dict "namespace" "prt-iori" "podLabels"
+          (dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api") "port" 9443) -}}
+    {{- $expected = append $expected (dict "namespace" "prt-zot" "podLabels"
+          (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot") "port" 5000) -}}
+  {{- end -}}
+  {{- range $required := $expected -}}
+    {{- $found := false -}}
+    {{- range $peer := $profile.egressPeers -}}
+      {{- if and (eq $peer.namespace $required.namespace) (eq (int $peer.port) $required.port) (deepEqual $peer.podLabels $required.podLabels) -}}
+        {{- $found = true -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if not $found -}}
+      {{- fail (printf "OpenBao assignmentController requires the installed egress peer %s TCP %d" $required.namespace $required.port) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- $walOwner := .Values.walOwner | default dict -}}
 {{- $installedWAL := get $walOwner "enabled" -}}
 {{- $walCallerInstalled := hasKey (get $walOwner "allowedCallers" | default dict) "assignmentController" -}}
@@ -266,6 +308,25 @@
 {{- include "iori.controllerFederationRBAC" (dict "namespace" .Release.Namespace "name" $name "audience" $fedIssuer) }}
 ---
 {{- end }}
+{{- if $bao }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $material }}
+  namespace: {{ .Release.Namespace | quote }}
+immutable: true
+data: {{ $materialFiles | toYaml | nindent 2 }}
+{{- with $journalConnections }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-controller-postgres-connections
+  namespace: {{ $.Release.Namespace | quote }}
+immutable: true
+data: {{ . | toYaml | nindent 2 }}
+{{- end }}
+{{- else }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -280,6 +341,7 @@ data:
     {{- end }}
   {{ $key }}: {{ $value | b64enc | quote }}
   {{- end }}
+{{- end }}
 {{- if not $coldStart }}
 ---
 apiVersion: v1
@@ -606,6 +668,9 @@ spec:
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
             {{- if $workloadJournal }}
             - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
+            {{- if and $bao $localWorkloadPlan }}
+            - {name: workload-plan-journal, mountPath: {{ $planJournalMount | quote }}, readOnly: true}
+            {{- end }}
             {{- end }}
             {{- if $isFederated }}
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
@@ -624,8 +689,23 @@ spec:
         - name: ops
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: material
+          {{- if $bao }}
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: {{ $material | quote }}
+              {{- $baoMaterials.sources | toYaml | nindent 14 }}
+          {{- else }}
           secret: {secretName: {{ $material | quote }}, defaultMode: 0440}
+          {{- end }}
         {{- if $workloadJournal }}
+        {{- if $bao }}
+        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-journal" "dsn" "dsn" "leaf" "tls-iori-postgres-workload-fence") | nindent 8 }}
+        {{- if $localWorkloadPlan }}
+        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-plan-journal" "dsn" "plan.dsn" "leaf" "tls-iori-postgres-workload-plan") | nindent 8 }}
+        {{- end }}
+        {{- else }}
         - name: workload-journal
           projected:
             defaultMode: 0440
@@ -641,6 +721,7 @@ spec:
               - secret:
                   name: iori-postgres-ca
                   items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
         {{- end }}
         {{- if $isFederated }}
         - name: controller-kubernetes

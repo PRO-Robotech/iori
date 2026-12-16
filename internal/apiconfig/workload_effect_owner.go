@@ -59,6 +59,7 @@ type workloadEffectConfiguration struct {
 	WAL                        WALConfig                         `json:"wal"`
 
 	initialCreationMarker string
+	registryMaterials     []string
 }
 
 type effectRollout struct {
@@ -412,7 +413,7 @@ func (cfg workloadEffectConfiguration) openOwner(ctx context.Context, key worklo
 		}
 	}
 
-	images, err := cfg.Registry.open(budget)
+	images, err := cfg.Registry.open(budget, cfg.registryMaterials...)
 	if err != nil {
 		return nil, nil, nil, err
 	}

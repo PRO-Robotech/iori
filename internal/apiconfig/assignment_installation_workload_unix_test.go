@@ -15,6 +15,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -87,6 +89,34 @@ func TestAssignmentControllerInstallationWorkloadStartsWithoutTenantEnrollments(
 				t.Fatalf("untrusted profile opened: %v", err)
 			}
 		})
+	}
+}
+
+func TestAssignmentControllerInstallationWorkloadRegistryCredentialIsolation(t *testing.T) {
+	cfg := installationWorkloadConfigFixture(t)
+	embedded := cfg.AccountTemplate.Owners[0].EmbeddedWorkload
+	embedded.Registry.BearerTokenFile = filepath.Join(protectedFixtureDir(t), "registry-token")
+	configFile := writeInstallationWorkloadConfig(t, cfg)
+	runtime, err := OpenAssignmentController(t.Context(), configFile, false)
+	if err != nil || runtime == nil {
+		t.Fatalf("embedded workload rejected its dedicated registry token path: %v", err)
+	}
+	runtime.Close()
+
+	for _, other := range []string{cfg.Iori.FederatedCredential.Kubernetes.TokenFile,
+		cfg.AccountTemplate.InstallationWorkload.IdentityTokenFile, embedded.Signer.SeedFile,
+		embedded.Database.DSNFile, embedded.WAL.Owner.TLS.KeyFile} {
+		embedded.Registry.BearerTokenFile = other
+		if err := os.Remove(configFile); err != nil {
+			t.Fatal(err)
+		}
+		runtime, err := OpenAssignmentController(t.Context(), writeInstallationWorkloadConfig(t, cfg), false)
+		if runtime != nil {
+			runtime.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "separate projected bearer token file") {
+			t.Fatalf("a shared registry credential path was not rejected: %v", err)
+		}
 	}
 }
 

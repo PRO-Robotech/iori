@@ -90,6 +90,9 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
+			if err := bao.provisionApplications(ctx, token, anchors); err != nil {
+				return err
+			}
 			return api.publishPublicTrust(ctx, "openbao-pki", anchors)
 		}, nil
 	}); err != nil {

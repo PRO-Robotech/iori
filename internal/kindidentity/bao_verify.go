@@ -10,6 +10,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/asn1"
+	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -82,41 +83,127 @@ func validateKindAnchors(data map[string]string, now time.Time) error {
 	return nil
 }
 
-// VerifyBaoCertificates only handles the public part of each certificate.
-// The Kaname verifier also publishes the fingerprint of the verified signing
-// key for enrollment. Only that namespace has a scoped API token.
+// VerifyBaoCertificates publishes pins from the same public certificate bytes
+// that passed role, usage, lifetime and issuer checks. It never mounts a key.
 func VerifyBaoCertificates(ctx context.Context, namespace string) error {
-	var signingLeaf []byte
-	err := verifyBaoCertificates(namespace, time.Now(), func(name string) ([]byte, error) {
-		data, err := readProjected("/var/run/iori/bao-certificates/" + name)
-		if name == "kaname-bootstrap-signer.crt" {
-			signingLeaf = data
-		}
-		return data, err
+	publications, err := verifiedPublications(namespace, time.Now(), func(name string) ([]byte, error) {
+		return readProjected("/var/run/iori/bao-certificates/" + name)
 	})
-	if err != nil || namespace != "prt-kaname" {
+	if err != nil || len(publications) == 0 {
 		return err
-	}
-	block, _ := pem.Decode(signingLeaf)
-	if block == nil {
-		return errors.New("missing verified Kaname signing certificate")
-	}
-	cert, err := x509.ParseCertificate(block.Bytes)
-	if err != nil {
-		return errors.New("invalid Kaname signing certificate")
 	}
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	ip, err := netip.ParseAddr(host)
 	if err != nil || ip.String() != host || !usableAPIAddress(ip) {
-		return errors.New("invalid Kubernetes Service IP for Kaname public key publication")
+		return errors.New("invalid Kubernetes Service IP for public key publication")
 	}
 	api, err := openAPI(host)
 	if err != nil {
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	pub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: cert.RawSubjectPublicKeyInfo})
-	return api.publishPublicTrust(ctx, kanamePublicMap, map[string]string{kanamePublicDigest: digest(pub)})
+	for name, data := range publications {
+		if err := api.publishPublicTrust(ctx, name, data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, error)) (map[string]map[string]string, error) {
+	leaves := make(map[string][]byte)
+	err := verifyBaoCertificates(ns, now, func(name string) ([]byte, error) {
+		v, err := read(name)
+		if err == nil {
+			leaves[name] = v
+		}
+		return v, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	if ns != "prt-kaname" && ns != "prt-iori" {
+		return nil, nil
+	}
+	out := make(map[string]map[string]string)
+	pins := make(map[string]string)
+	identities := make(map[string]string)
+	seen := make(map[string]bool)
+	for _, role := range kindPKIRoles {
+		if role.namespace != ns || !(role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
+			continue
+		}
+		block, _ := pem.Decode(leaves[role.name+".crt"])
+		if block == nil {
+			return nil, errors.New("missing verified public certificate")
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return nil, errors.New("invalid verified public certificate")
+		}
+		hash := digest(cert.RawSubjectPublicKeyInfo)
+		if seen[hash] {
+			return nil, errors.New("different pinned identities share a key")
+		}
+		seen[hash] = true
+		switch {
+		case role.name == "kaname-bootstrap-signer":
+			pub := pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: cert.RawSubjectPublicKeyInfo})
+			out[kanamePublicMap] = map[string]string{kanamePublicDigest: digest(pub)}
+		case role.name == "kaname-server":
+			out[kanameServerMap] = map[string]string{kanameServerDigest: hash}
+		case role.authority == "projection-client":
+			identities[role.name+".spki.sha256"] = hash
+		case role.ed25519:
+			pins[role.name+".ed25519"] = base64.RawURLEncoding.EncodeToString(cert.PublicKey.(ed25519.PublicKey))
+		default:
+			pins[role.name+".spki.sha256"] = hash
+		}
+	}
+	if ns == "prt-iori" {
+		if !validIoriPins(pins) || !validProjectionPins(identities) {
+			return nil, errors.New("invalid pin inventory for Iori")
+		}
+		out[ioriPublicMap] = pins
+		out[projectionPublicMap] = identities
+	}
+	return out, nil
+}
+
+func validProjectionPins(data map[string]string) bool {
+	seen := make(map[string]bool)
+	for _, a := range projectionAccessors {
+		hash := data[a.name()+".spki.sha256"]
+		if !validSPKIHash(hash) || seen[hash] {
+			return false
+		}
+		seen[hash] = true
+	}
+	return len(seen) == len(data)
+}
+
+func validIoriPins(data map[string]string) bool {
+	seen := make(map[string]bool)
+	for _, role := range kindPKIRoles {
+		if role.namespace != "prt-iori" || !(role.ed25519 || role.authority == "wal-client") {
+			continue
+		}
+		value := data[role.name+".spki.sha256"]
+		if role.ed25519 {
+			value = data[role.name+".ed25519"]
+			public, err := base64.RawURLEncoding.Strict().DecodeString(value)
+			if err != nil || len(public) != ed25519.PublicKeySize || len(value) != 43 || bytes.Equal(public, make([]byte, ed25519.PublicKeySize)) {
+				return false
+			}
+		} else if !validSPKIHash(value) {
+			return false
+		}
+		if seen[value] {
+			return false
+		}
+		seen[value] = true
+	}
+	return len(data) == len(seen) && len(seen) != 0
 }
 
 func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, error)) error {
@@ -194,7 +281,7 @@ func validKindLeaf(chain []byte, role kindPKIRole, issuer, root *x509.Certificat
 		return false
 	}
 	usage := x509.ExtKeyUsageServerAuth
-	if role.commonName != "" && !role.databaseUser {
+	if role.commonName != "" && !role.databaseUser && role.authority != "projection-client" {
 		if len(leaf.ExtKeyUsage) != 0 {
 			return false
 		}

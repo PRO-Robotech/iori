@@ -1,0 +1,156 @@
+installationId: iori-mvp
+nativeWorkloadRuntimeClass: {name: iori-native-workload, handler: runc}
+walAdmission:
+  name: iori-mvp
+  profile: kind-single-node
+  ownerWorkload: iori-proxy
+
+admin:
+  enabled: true
+  operatorGroup: iori-admin-operators
+  userScenarios:
+    enabled: true
+
+api:
+  enabled: true
+  replicas: 2
+  generateRuntimeKeys: true
+  baoCertificates: {enabled: true}
+  kanamePublicationImage: 172.18.0.2:30555/iori/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b
+  database: {kindGenesis: true}
+  peers:
+    public:
+      - namespace: prt-envoy
+        podLabels:
+          gateway.envoyproxy.io/owning-gateway-name: public-gw
+          gateway.envoyproxy.io/owning-gateway-namespace: prt-envoy
+    private:
+      - namespace: prt-iori
+        podLabels:
+          app.kubernetes.io/name: iori-controller
+          app.kubernetes.io/instance: iori-controller
+  materialFiles:
+    config.json: {$config: api}
+    controller-profiles.json: {$config: controller-profiles}
+  cliLogin:
+    enabled: true
+    postgres:
+      enabled: true
+    primary:
+      enrollment: &cli-enrollment
+        image: {$ref: images.adapter}
+        clientName: iori-cli-primary
+        kanameNamespace: prt-kaname
+        kanameTrustDomain: kaname.local
+        bootstrapAudience: https://kaname.prt-kaname.svc.cluster.local:9096
+        kubernetes: &api-destinations
+          apiServerIP: {$ref: network.apiServerIP}
+          apiServerEndpoints: {$ref: network.apiServerEndpoints}
+    registration:
+      enrollment:
+        <<: *cli-enrollment
+        clientName: iori-cli-registration
+    vault:
+      enrollment:
+        <<: *cli-enrollment
+        clientName: iori-cli-vault
+
+assignmentController:
+  enabled: true
+  materialFiles:
+    config.json: {$config: assignment-bootstrap}
+  workloadJournal:
+    enabled: false
+  federationAPIServer:
+    cidr: {$ref: network.federationCIDR}
+    port: {$ref: network.federationPort}
+  egressPeers:
+    - {namespace: prt-kaname, podLabels: {app: kaname}, port: 9096}
+    - {namespace: prt-kaname, podLabels: {app: kaname}, port: 9097}
+    - namespace: prt-iori
+      podLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+      port: 9443
+
+
+registryOwner:
+  enabled: true
+  registryId: zot
+  applicationProfileId: amd64
+  callerUri: spiffe://iori-kind.local/api/registry
+  profiles:
+    amd64:
+      platforms: [linux/amd64]
+
+walOwner:
+  enabled: true
+  callerUri: spiffe://iori-kind.local/api/wal
+  kubernetes: *api-destinations
+  allowedCallers:
+    assignmentController:
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal
+      spkiSha256: {$ref: pins.controllerWal}
+    projectionProof:
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-proof
+      spkiSha256: {$ref: pins.proofWal}
+    projectionReconciler:
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile
+      spkiSha256: {$ref: pins.reconcileWal}
+    vaultRoute:
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route
+      spkiSha256: {$ref: pins.routeWal}
+    vaultWorkloadGuard:
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-workload-route
+      spkiSha256: {$ref: pins.guardWal}
+    workloadFenceReadback:
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback
+      spkiSha256: {$ref: pins.fenceWal}
+
+proxy:
+  enabled: true
+  fence:
+    enabled: true
+    clusterId: iori-kind
+    targetId: initial-workload
+    controllerId: {$ref: federation.serviceAccountId}
+    systemAccountId: {$ref: federation.accountId}
+    kubernetes: *api-destinations
+    walPeerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+    readers:
+      aclController: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-fence-reader
+      api: spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-fence-reader
+      projectionProof: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-fence-reader
+      workloadGuard: spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-fence-reader
+  workloadDelivery:
+    enabled: true
+    configurationJSON: {$config: workload-delivery}
+  workloadGuard:
+    enabled: true
+    planPolicyCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-plan-policy
+    targetCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-target-reader
+    configurationJSON: {$config: workload-guard}
+  workloadObservation:
+    enabled: true
+    configurationJSON: {$config: workload-observation}
+    database:
+      connectionSecret: ""
+      caSecret: ""
+
+vaultProjection:
+  enabled: true
+  proof:
+    configurationJSON: {$config: vault-projection-proof}
+  reconcile:
+    configurationJSON: {$config: vault-projection-reconcile}
+    materialFiles:
+      catalog.json: {$config: vault-projection-catalog}
+
+vaultRoute:
+  enabled: true
+  configurationJSON: {$config: vault-route}
+
+portalEdge:
+  enabled: true
+  backendCAConfigMap: iori-api-backend-ca
+  materials:
+    backendCA: {$ref: trust.backend}
+  backendHostname: iori-api.prt-iori.svc.cluster.local

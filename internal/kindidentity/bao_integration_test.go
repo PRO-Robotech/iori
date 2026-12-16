@@ -110,6 +110,10 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	if err := validateKindAnchors(anchors, time.Now()); err != nil {
 		t.Fatal(err)
 	}
+	if err := bao.provisionApplications(ctx, init.Root, anchors); err != nil {
+		t.Fatal(err)
+	}
+	checkOpenBaoApplicationBootstrap(t, ctx, bao, init.Root, anchors)
 	root, err := kindRoot(anchors["root.crt"], time.Now())
 	if err != nil {
 		t.Fatal(err)

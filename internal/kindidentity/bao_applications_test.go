@@ -1,0 +1,149 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package kindidentity
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+func checkOpenBaoApplicationBootstrap(t *testing.T, ctx context.Context, b baoClient, token string, anchors map[string]string) {
+	t.Helper()
+	read := func(path string) map[string]any {
+		t.Helper()
+		var value struct {
+			Data map[string]any `json:"data"`
+		}
+		if err := b.call(ctx, http.MethodGet, path, token, nil, &value); err != nil || value.Data == nil {
+			t.Fatalf("cannot confirm OpenBao public configuration at %s: %v", path, err)
+		}
+		return value.Data
+	}
+	human, err := b.accessor(ctx, token, "iori-kind", "jwt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := b.accessor(ctx, token, "iori-workload", "jwt")
+	if err != nil || worker == human {
+		t.Fatal("missing separate workload JWT identity")
+	}
+	for _, mount := range []string{"iori-kind", "iori-workload"} {
+		data := read("auth/" + mount + "/config")
+		if data["jwks_ca_pem"] != anchors["kaname-server.ca.crt"] ||
+			data["bound_issuer"] != "https://kaname.prt-kaname.svc.cluster.local:9096" ||
+			!reflect.DeepEqual(data["jwt_supported_algs"], []any{"ES256"}) {
+			t.Fatalf("unexpected JWT trust at %s", mount)
+		}
+	}
+	if err := b.call(ctx, http.MethodGet, "auth/iori-kind/role/kaname", token, nil, nil); err == nil || !strings.HasSuffix(err.Error(), "HTTP 404") {
+		t.Fatal("a human login role must not exist before OAuth enrollment")
+	}
+	service := read("auth/iori-workload/role/kaname")
+	if service["user_claim"] != "kaname_sa_key_id" || service["token_no_default_policy"] != true ||
+		!reflect.DeepEqual(service["bound_audiences"], []any{"https://openbao.prt-openbao.svc.cluster.local:8200/workload"}) {
+		t.Fatal("unexpected service identity or audience")
+	}
+	seen := make(map[string]bool)
+	for _, a := range projectionAccessors {
+		name := a.name()
+		entity := read(entityPrefix + name)
+		id, _ := entity["id"].(string)
+		if seen[id] || !entityID.MatchString(id) || entity["disabled"] != false {
+			t.Fatalf("missing unique projection identity for %s", name)
+		}
+		seen[id] = true
+		cert := read("auth/" + projectionAuth + "/certs/" + name)
+		trust, _ := cert["certificate"].(string)
+		if !reflect.DeepEqual(cert["allowed_common_names"], []any{name}) || !reflect.DeepEqual(cert["token_policies"], []any{name}) ||
+			cert["token_no_default_policy"] != true || cert["token_explicit_max_ttl"] != float64(30) ||
+			strings.TrimSpace(trust) != strings.TrimSpace(anchors["projection-client.ca.crt"]) {
+			t.Fatalf("unexpected authority or privileges for %s", name)
+		}
+		policy, _ := read("sys/policies/acl/" + name)["policy"].(string)
+		var acl struct {
+			Paths map[string]json.RawMessage `json:"path"`
+		}
+		if json.Unmarshal([]byte(policy), &acl) != nil || len(acl.Paths) != len(projectionPaths(a)) {
+			t.Fatalf("unexpected ACL size for %s", name)
+		}
+		if a.purpose == "profile" && (!strings.Contains(policy, human) || strings.Contains(policy, worker)) {
+			t.Fatal("profile lookup must be restricted to the human JWT mount")
+		}
+	}
+	checkControllerPolicy(t, ctx, b, token, anchors)
+}
+
+// Exercise the policy with an isolated token limited to the controller's ACL.
+// A second activation must reuse the role without issuing another write.
+func checkControllerPolicy(t *testing.T, ctx context.Context, b baoClient, token string, anchors map[string]string) {
+	t.Helper()
+	grant, err := json.Marshal(map[string]any{"policies": []string{authorizationControllerRole().Name}, "no_default_policy": true, "ttl": "1m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scoped struct {
+		Auth struct {
+			Token string `json:"client_token"`
+		} `json:"auth"`
+	}
+	if err := b.call(ctx, http.MethodPost, "auth/token/create", token, grant, &scoped); err != nil || scoped.Auth.Token == "" {
+		t.Fatalf("issuing a test controller token: %v", err)
+	}
+	read := func(ctx context.Context, path string) (map[string]any, error) {
+		var value struct {
+			Data map[string]any `json:"data"`
+		}
+		err := b.call(ctx, http.MethodGet, path, scoped.Auth.Token, nil, &value)
+		if err != nil && path == platformHumanRolePath && strings.HasSuffix(err.Error(), "HTTP 404") {
+			return nil, errPlatformRoleMissing
+		}
+		return value.Data, err
+	}
+	var writes int
+	write := func(ctx context.Context, path string, body map[string]any) error {
+		writes++
+		payload, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		return b.call(ctx, http.MethodPost, path, scoped.Auth.Token, payload, nil)
+	}
+	ca := anchors["kaname-server.ca.crt"]
+	const client = "oic-0123456789abcdefg"
+	for range 2 {
+		if err := activatePlatformLogin(ctx, read, write, ca, client); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if writes != 1 {
+		t.Fatal("unexpected number of writes for a repeated activation")
+	}
+	role, err := platformHumanRole(client)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := write(ctx, platformHumanRolePath, role); err == nil || !strings.HasSuffix(err.Error(), "HTTP 403") {
+		t.Fatalf("controller should be unable to update an existing role: %v", err)
+	}
+	_, profile, _, _, err := platformLoginDigests(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins := map[string]string{}
+	for _, binding := range projectionAccessors {
+		pins[binding.name()+".spki.sha256"] = digest([]byte(binding.name()))
+	}
+	raw, err := verifiedProjectionProfile(ctx, read, anchors["projection-client.ca.crt"], profile, digest([]byte("server")), client, pins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var result projectionReadback
+	if json.Unmarshal(raw, &result) != nil || result.Version != 2 || result.HumanTokenPolicies["clientId"] != client || len(result.Workloads) != 2 {
+		t.Fatal("invalid authorization receipt")
+	}
+}

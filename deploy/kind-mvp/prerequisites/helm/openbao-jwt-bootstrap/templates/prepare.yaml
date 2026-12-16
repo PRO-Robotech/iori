@@ -1,15 +1,50 @@
 {{- if not (kindIs "bool" .Values.kindMaterials) -}}
   {{- fail "OpenBao JWT bootstrap kindMaterials must be a boolean" -}}
 {{- end -}}
+{{- if not (kindIs "bool" .Values.baoCertificates) -}}
+  {{- fail "OpenBao JWT bootstrap baoCertificates must be a boolean" -}}
+{{- end -}}
+{{- if and .Values.kindMaterials .Values.baoCertificates -}}
+  {{- fail "OpenBao JWT bootstrap kindMaterials and baoCertificates are mutually exclusive" -}}
+{{- end -}}
 {{- $kanameCA := .Values.kanameCaPem -}}
 {{- $issuer := .Values.kanameIssuer -}}
 {{- $human := .Values.humanTokenPolicies -}}
 {{- $materialUID := "" -}}
-{{- if .Values.kindMaterials -}}
+{{- $materialAnnotation := "iori.pro-robotech.io/kaname-ca-secret-uid" -}}
+{{- $uidPattern := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
+{{- if .Values.baoCertificates -}}
+  {{- if not (and (eq .Release.Namespace "prt-openbao") (eq .Release.Name "openbao-jwt-authority")
+      (kindIs "string" $kanameCA) (empty $kanameCA) (kindIs "map" $human) (empty $human)
+      (kindIs "string" $issuer) (eq $issuer "https://kaname.prt-kaname.svc.cluster.local:9096")) -}}
+    {{- fail "OpenBao JWT bootstrap baoCertificates requires openbao-jwt-authority in prt-openbao, the canonical Kaname issuer and certificate-managed trust" -}}
+  {{- end -}}
+  {{- $trust := lookup "v1" "ConfigMap" "prt-kaname" "bao-certificates-trust" | default dict -}}
+  {{- $meta := $trust.metadata | default dict -}}
+  {{- $annotations := $meta.annotations | default dict -}}
+  {{- $labels := $meta.labels | default dict -}}
+  {{- if not (and (eq $trust.apiVersion "v1") (eq $trust.kind "ConfigMap")
+      (kindIs "bool" $trust.immutable) $trust.immutable (kindIs "map" $trust.data) (empty $trust.binaryData)
+      (eq $meta.name "bao-certificates-trust") (eq $meta.namespace "prt-kaname") (not $meta.deletionTimestamp) (empty $meta.ownerReferences)
+      (regexMatch $uidPattern ($meta.uid | default "")) (ne $meta.uid "00000000-0000-0000-0000-000000000000")
+      (kindIs "string" $meta.resourceVersion) $meta.resourceVersion
+      (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
+      (eq (get $annotations "meta.helm.sh/release-name") "bao-certificates")
+      (eq (get $annotations "meta.helm.sh/release-namespace") "prt-kaname")) -}}
+    {{- fail "OpenBao JWT bootstrap requires immutable prt-kaname/bao-certificates-trust owned by bao-certificates" -}}
+  {{- end -}}
+  {{- $kanameCA = get $trust.data "kaname-server.ca.crt" -}}
+  {{- if not (and (kindIs "string" $kanameCA)
+      (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$` $kanameCA)) -}}
+    {{- fail "OpenBao JWT bootstrap requires one public Kaname server CA certificate in kaname-server.ca.crt" -}}
+  {{- end -}}
+  {{- $materialUID = $meta.uid -}}
+  {{- $materialAnnotation = "iori.pro-robotech.io/kaname-ca-configmap-uid" -}}
+  {{- $human = dict "installationId" .Values.installationId "deferred" true -}}
+{{- else if .Values.kindMaterials -}}
   {{- if or (ne .Release.Namespace "prt-openbao") (ne .Release.Name "openbao-jwt-authority") $kanameCA $human -}}
     {{- fail "OpenBao JWT bootstrap kindMaterials configures openbao-jwt-authority in prt-openbao, including Kaname CA and deferred human policies" -}}
   {{- end -}}
-  {{- $uidPattern := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
   {{- $name := "iori-kind-kaname-server-ca" -}}
   {{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name -}}
   {{- $certMetadata := $certificate.metadata | default dict -}}
@@ -129,14 +164,17 @@
 {{- $workloadJSON := $workloadRole | toJson -}}
 {{- $humanJSON := "" -}}
 {{- if $human -}}{{- $humanJSON = $human | toJson -}}{{- end -}}
-{{- $mountData := dict "type" "jwt" "local" false "config" (dict "case_sensitive_alias" true "token_type" "service") -}}
-{{- $bootstrap := list (dict "path" "sys/auth/iori-kind" "data" $mountData)
-                        (dict "path" "sys/auth/iori-workload" "data" $mountData) -}}
-{{- $bootstrapConfig := merge (dict "skip_jwks_validation" true) $config -}}
-{{- range $mount, $mountedRole := dict "iori-kind" $role "iori-workload" $workloadRole -}}
-  {{- $bootstrap = append $bootstrap (dict "path" (printf "auth/%s/config" $mount) "data" $bootstrapConfig) -}}
-  {{- if not (and $deferred (eq $mount "iori-kind")) -}}
-    {{- $bootstrap = append $bootstrap (dict "path" (printf "auth/%s/role/kaname" $mount) "data" $mountedRole) -}}
+{{- $bootstrap := list -}}
+{{- if not .Values.baoCertificates -}}
+  {{- $mountData := dict "type" "jwt" "local" false "config" (dict "case_sensitive_alias" true "token_type" "service") -}}
+  {{- $bootstrap = list (dict "path" "sys/auth/iori-kind" "data" $mountData)
+                       (dict "path" "sys/auth/iori-workload" "data" $mountData) -}}
+  {{- $bootstrapConfig := merge (dict "skip_jwks_validation" true) $config -}}
+  {{- range $mount, $mountedRole := dict "iori-kind" $role "iori-workload" $workloadRole -}}
+    {{- $bootstrap = append $bootstrap (dict "path" (printf "auth/%s/config" $mount) "data" $bootstrapConfig) -}}
+    {{- if not (and $deferred (eq $mount "iori-kind")) -}}
+      {{- $bootstrap = append $bootstrap (dict "path" (printf "auth/%s/role/kaname" $mount) "data" $mountedRole) -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 apiVersion: v1
@@ -148,7 +186,7 @@ metadata:
   {{- $revision := printf "sha256:%s" (printf "iori-openbao-jwt-profile-input-v1\x00iori-kind\x00%s\x00%s\x00%s" $configJSON $roleJSON $humanJSON | sha256sum) }}
   {{- $workloadRevision := printf "sha256:%s" (printf "iori-openbao-jwt-profile-input-v1\x00iori-workload\x00%s\x00%s\x00" $configJSON $workloadJSON | sha256sum) }}
   annotations:
-    iori.pro-robotech.io/kaname-ca-secret-uid: {{ $materialUID | quote }}
+    {{ $materialAnnotation }}: {{ $materialUID | quote }}
     iori.pro-robotech.io/jwt-revision-digest: {{ $revision | quote }}
     iori.pro-robotech.io/openbao-profile-digest: {{ printf "sha256:%s" (printf "iori-openbao-profile-v1\x00https://openbao.prt-openbao.svc.cluster.local:8200\x00\x00iori-kind\x00kaname\x00%s" $revision | sha256sum) | quote }}
     iori.pro-robotech.io/workload-jwt-revision-digest: {{ $workloadRevision | quote }}
@@ -156,7 +194,9 @@ metadata:
   {{- end }}
 immutable: true
 data:
+  {{- if not .Values.baoCertificates }}
   bootstrap-requests.json: {{ $bootstrap | mustToJson | quote }}
+  {{- end }}
   kaname-ca.crt: {{ $kanameCA | quote }}
   jwt-config.json: {{ $configJSON | quote }}
   jwt-role.json: {{ $roleJSON | quote }}
@@ -164,6 +204,7 @@ data:
   {{- if $humanJSON }}
   jwt-human-token-policies.json: {{ $humanJSON | quote }}
   {{- end }}
+  {{- if not .Values.baoCertificates }}
   zz-jwt-authority.hcl: |
     initialize "iori_jwt_profile" {
       request "workload_mount" {
@@ -211,3 +252,4 @@ data:
       {{- end }}
       {{- end }}
     }
+  {{- end }}

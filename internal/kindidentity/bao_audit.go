@@ -35,21 +35,8 @@ func auditBaoFoundation(ctx context.Context, socket string) error {
 	ctx, cancel := context.WithTimeout(ctx, baoAuditTimeout)
 	defer cancel()
 
-	dialer := net.Dialer{Timeout: 3 * time.Second}
-	transport := &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, "unix", socket)
-		},
-		DisableCompression:     true,
-		MaxResponseHeaderBytes: 16 << 10,
-	}
-	defer transport.CloseIdleConnections()
-	client := &http.Client{
-		Transport: transport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
+	client := newAuditAgentClient(socket)
+	defer client.CloseIdleConnections()
 
 	var problems []error
 	config, err := readBaoAudit(ctx, client, FoundationKVConfigPath)
@@ -94,6 +81,8 @@ func baoFoundationAuditRoles() []baoAuditRole {
 	roles = append(roles, baoAuditRole{proxy, proxy.Audience(), FoundationTokenTTLSeconds})
 	oauth := foundationOAuthInitializer()
 	roles = append(roles, baoAuditRole{oauth, oauth.Audience(), FoundationTokenTTLSeconds})
+	controller := authorizationControllerRole()
+	roles = append(roles, baoAuditRole{controller, controller.Audience(), FoundationTokenTTLSeconds})
 	for _, issuer := range kindPKIRoles {
 		name := "bao-" + issuer.name
 		role := FoundationRole{Name: name, Namespace: issuer.namespace, ServiceAccount: name}
@@ -156,6 +145,9 @@ func readBaoAudit(ctx context.Context, client *http.Client, path string) (map[st
 		return nil, fmt.Errorf("OpenBao foundation %s: Agent request failed", path)
 	}
 	defer response.Body.Close()
+	if path == platformHumanRolePath && response.StatusCode == http.StatusNotFound {
+		return nil, errPlatformRoleMissing
+	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("OpenBao foundation %s: HTTP %d", path, response.StatusCode)
 	}
@@ -178,4 +170,22 @@ func readBaoAudit(ctx context.Context, client *http.Client, path string) (map[st
 		return nil, fmt.Errorf("OpenBao foundation %s: invalid Agent response", path)
 	}
 	return data, nil
+}
+
+func newAuditAgentClient(socket string) *http.Client {
+	dialer := net.Dialer{Timeout: 3 * time.Second}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, "unix", socket)
+		},
+		DisableCompression:     true,
+		MaxResponseHeaderBytes: 16 << 10,
+	}
+	return &http.Client{
+		Timeout:   apiTimeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }

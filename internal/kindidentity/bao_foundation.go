@@ -232,6 +232,7 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	oauth := foundationOAuthInitializer()
 	writes = append(writes, foundationRoleWrites(oauth, foundationOAuthRules(true))...)
 	auditRules = append(auditRules, foundationACLRule{path: oauth.Path()})
+	auditRules = append(auditRules, foundationACLRule{path: authorizationControllerRole().Path()})
 	for _, name := range FoundationIssuerRoleNames() {
 		auditRules = append(auditRules, foundationACLRule{path: FoundationKubernetesRolePrefix + name})
 	}

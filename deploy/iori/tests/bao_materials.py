@@ -1,12 +1,55 @@
 #!/usr/bin/env python3
 """Public API config and TLS projections for the OpenBao Kind profile."""
+from copy import deepcopy
 import json
 import unittest
 
 import api_postgres
+import proxy as fixture
+from api_postgres import CERTIFICATES, CLUSTER_PATH
 from cold_install_values import OPENBAO_CA, install_openbao_ca
 
 TRUST = "/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"
+PUBLIC_PINS = "/api/v1/namespaces/prt-iori/configmaps/iori-certificates-public"
+WAL_PIN_ROLES = (
+    "api-to-wal", "controller-wal", "fence-to-wal", "guard-to-wal",
+    "proof-to-wal", "reconcile-to-wal", "route-to-wal",
+)
+SIGNING_PIN_ROLES = ("api-route-proof", "vault-projection-proof-signing", "delivery-proof", "workload-owner")
+
+
+def install_bao_adapter_materials(test, values):
+    install_openbao_ca(test)
+    values["registryOwner"].update(callerUri="spiffe://iori-kind.local/api/registry", materialFiles={})
+    values["walOwner"].update(callerUri="spiffe://iori-kind.local/api/wal", materialFiles={})
+    test.server.documents[fixture.ZOT_CA_PATH]["data"]["ca.crt"] = OPENBAO_CA
+    spec = test.server.documents[CLUSTER_PATH]["spec"]
+    spec["certificates"] = deepcopy(CERTIFICATES)
+    spec["bootstrap"]["initdb"]["secret"] = {"name": "iori-cnpg-owner"}
+    role = next(role for role in spec["managed"]["roles"] if role["name"] == "iori_api")
+    role.pop("passwordSecret", None)
+    role["disablePassword"] = True
+    test.add_installed_resource("ConfigMap", {
+        "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+        "metadata": {"name": "bao-certificates-trust", "namespace": fixture.NAMESPACE,
+                     "labels": {"app.kubernetes.io/managed-by": "Helm"}},
+        "data": {name + ".crt": OPENBAO_CA for name in (
+            "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca",
+            "controller-client.ca", "operator-client.ca", "workload-status.ca", "registry-client.ca",
+            "wal-client.ca", "route-client.ca", "iori-postgres.anchor",
+        )},
+    }, "bao-certificates")
+    pins = {
+        **{f"{role}.spki.sha256": str(index) * 64 for index, role in enumerate(WAL_PIN_ROLES, start=1)},
+        **{f"{role}.ed25519": (letter * 42) + "A" for role, letter in zip(SIGNING_PIN_ROLES, "BCDE")},
+    }
+    test.add_installed_resource("ConfigMap", {
+        "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+        "metadata": {"name": "iori-certificates-public", "namespace": fixture.NAMESPACE,
+                     "labels": {"app.kubernetes.io/managed-by": "Helm"}, "uid": fixture.UID},
+        "data": pins,
+    }, "bao-certificates")
+    return pins
 
 
 class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
@@ -14,16 +57,7 @@ class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
         data = self.kind_values()
         data["api"].update(baoCertificates={"enabled": True}, generateRuntimeKeys=True,
                            materialFiles={"config.json": '{"version":1}', "controller-profiles.json": "[]"})
-        install_openbao_ca(self)
-        self.add_installed_resource("ConfigMap", {
-            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
-            "metadata": {"name": "bao-certificates-trust", "namespace": "prt-iori",
-                         "labels": {"app.kubernetes.io/managed-by": "Helm"}},
-            "data": {name + ".ca.crt": OPENBAO_CA for name in (
-                "kaname-server", "public-gateway", "backend-servers", "candidate-client",
-                "controller-client", "operator-client", "workload-status",
-            )},
-        }, "bao-certificates")
+        install_bao_adapter_materials(self, data)
         return data
 
     def test_public_profile_keeps_issuer_private_keys_out_of_helm(self):

@@ -87,7 +87,7 @@ class ZotWorkloadIdentity(unittest.TestCase):
         self.assertEqual(reader["username"], "vars.sa")
         self.assertEqual(reader["groups"], "['iori-registry-read']")
         self.assertEqual(len(checks), 5)
-        self.assertIn("vars.ns == 'prt-iori' && vars.sa in ['iori-proxy', 'iori-registry-owner', 'iori-vault-projection-reconcile']", checks)
+        self.assertIn("vars.ns == 'prt-iori' && vars.sa in ['iori-controller', 'iori-proxy', 'iori-registry-owner', 'iori-vault-projection-reconcile']", checks)
         self.assertIn("claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", checks)
         self.assertIn("int(claims.exp) > int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900", checks)
 

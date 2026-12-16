@@ -107,6 +107,9 @@ func (cfg assignmentControllerConfig) loadEmbeddedWorkload(ctx context.Context, 
 		Registry: embedded.Registry, Render: embedded.Render, Signer: embedded.Signer, Database: embedded.Database,
 		Kubernetes: effectKubernetes{Origin: kube.Origin, CAFile: kube.CAFile, TokenFile: embedded.KubernetesTokenFile},
 	}
+	if embedded.Registry.BearerTokenFile != "" {
+		effect.registryMaterials = cfg.embeddedWorkloadRegistryMaterials(embedded)
+	}
 	if _, err := effect.signerTrust(); err != nil {
 		return nil, err
 	}
@@ -114,7 +117,7 @@ func (cfg assignmentControllerConfig) loadEmbeddedWorkload(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	images, err := effect.Registry.open(budget)
+	images, err := effect.Registry.open(budget, effect.registryMaterials...)
 	if err != nil {
 		return nil, err
 	}
@@ -142,6 +145,33 @@ func (cfg assignmentControllerConfig) loadEmbeddedWorkload(ctx context.Context, 
 	installed.pin = controllerEndpointPin{Target: target, WorkloadComponentID: owner.WorkloadComponentID,
 		EmbeddedBinding: fmt.Sprintf("sha256:%x", sha256.Sum256(material))}
 	return installed, nil
+}
+
+func (cfg assignmentControllerConfig) embeddedWorkloadRegistryMaterials(embedded *assignmentEmbeddedWorkload) []string {
+	federation := cfg.Iori.FederatedCredential
+	paths := []string{cfg.configFile, cfg.StateDirectory, federation.Issuance.CAFile, federation.JWKS.CAFile,
+		federation.Kubernetes.CAFile, federation.Kubernetes.TokenFile, embedded.KubernetesTokenFile,
+		embedded.Database.DSNFile, embedded.Database.CAFile, embedded.Signer.SeedFile}
+	peers := []MTLS{cfg.Iori.Connection.TLS, embedded.WAL.Owner.TLS, embedded.PlanOwner.TLS}
+	if plan := embedded.LocalPlan; plan != nil {
+		paths = append(paths, plan.Database.DSNFile, plan.Database.CAFile, plan.Material.Kubernetes.ReadTokenFile,
+			plan.Material.Kubernetes.CAFile)
+		if preparation := plan.Preparation; preparation != nil {
+			paths = append(paths, preparation.ProtectedOwnerCAFile)
+			peers = append(peers, preparation.PolicyOwner.TLS)
+		}
+	}
+	if cfg.AccountTemplate != nil && cfg.AccountTemplate.InstallationWorkload != nil {
+		workload := cfg.AccountTemplate.InstallationWorkload
+		paths = append(paths, workload.IdentityTokenFile, workload.DeploymentTokenFile)
+		if admission := workload.NativeAdmission; admission != nil {
+			paths = append(paths, admission.Listen.CertificateFile, admission.Listen.KeyFile, admission.Listen.ClientCAFile)
+		}
+		if status := workload.OrdinaryStatus; status != nil {
+			peers = append(peers, status.Observer.TLS, status.Readback.TLS)
+		}
+	}
+	return registryMaterialTLS(paths, peers...)
 }
 
 func (cfg assignmentControllerConfig) embeddedWorkloadOwner(env assignmentControllerEnvironment, owner assignmentControllerOwner,

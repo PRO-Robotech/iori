@@ -1,5 +1,35 @@
 # JWT-профиль OpenBao для Iori
 
+## Публикация профиля для контроллера OpenBao
+
+После публикации ConfigMap `prt-kaname/bao-certificates-trust` релизом `bao-certificates`
+установите профиль с тем же `installationId`, что и у Iori.
+
+```bash
+prereq="$PWD/deploy/kind-mvp/prerequisites"
+helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" \
+  -n prt-openbao --wait --set baoCertificates=true \
+  --set-string "installationId=$IORI_INSTALLATION_ID"
+```
+
+Чарт публикует неизменяемый ConfigMap `prt-openbao/openbao-iori-jwt-bootstrap`.
+`kaname-ca.crt` берётся из публичного `kaname-server.ca.crt`.
+`jwt-config.json` закрепляет issuer `https://kaname.prt-kaname.svc.cluster.local:9096`,
+JWKS и ES256. Контроллер использует `jwt-workload-role.json` для роли `kaname`
+в `iori-workload`. `jwt-role.json` и `jwt-human-token-policies.json` описывают
+отложенную роль `iori-kind`, которую активируют после получения подтверждённого
+ID клиента Vault OAuth. Оба профиля задают срок жизни токена до 5 секунд.
+
+Аннотация `iori.pro-robotech.io/kaname-ca-configmap-uid` закрепляет UID источника CA.
+Ревизии хешируют точные байты строки префикса `iori-openbao-jwt-profile-input-v1`,
+имени mount, `jwt-config.json`, файла соответствующей роли и файла отложенной роли
+или пустого поля для `iori-workload`. Поля разделяет байт NUL. Digest профиля
+хеширует поля `iori-openbao-profile-v1`, `https://openbao.prt-openbao.svc.cluster.local:8200`,
+пустой namespace, имя mount, `kaname` и строку ревизии с префиксом `sha256:`.
+Оба результата записываются как `sha256:` и 64 строчных шестнадцатеричных символа.
+
+## Установка с материалами Kind
+
 Установите материалы провайдера и этот чарт до запуска OpenBao 2.7.3 на новом PVC. В Kind обработчик первого запуска `postStart` распечатывает OpenBao с Shamir, применяет JWT и D5 и отзывает начальный root-токен. [Установка OpenBao](../openbao-d5-bootstrap/README.md)
 
 Для Kind дождитесь `Ready` у `Certificate/iori-kind-kaname-server-ca` в `prt-kaname`. Чарт берёт из его Secret только публичный `tls.crt`, закрепляет стандартный issuer и подготавливает отложенный человеческий профиль и отдельный workload JWT-профиль.

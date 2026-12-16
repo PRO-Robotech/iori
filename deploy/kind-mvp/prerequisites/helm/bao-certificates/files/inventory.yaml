@@ -72,6 +72,26 @@ prt-iori:
       commonName: workload-owner
       algorithm: Ed25519
       persistent: true
+    iori-projection-proof-metadata:
+      authority: projection-client
+      commonName: iori-projection-proof-metadata
+      usage: client auth
+      persistent: true
+    iori-projection-proof-profile:
+      authority: projection-client
+      commonName: iori-projection-proof-profile
+      usage: client auth
+      persistent: true
+    iori-projection-reconcile-metadata:
+      authority: projection-client
+      commonName: iori-projection-reconcile-metadata
+      usage: client auth
+      persistent: true
+    iori-projection-reconcile-profile:
+      authority: projection-client
+      commonName: iori-projection-reconcile-profile
+      usage: client auth
+      persistent: true
     iori-oauth-mint:
       authority: kaname-internal
       usage: client auth

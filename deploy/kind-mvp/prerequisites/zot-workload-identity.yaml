@@ -188,7 +188,7 @@ configFiles:
                   ],
                   "validations": [
                     { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/registry-read']", "message": "require exact registry reader audience" },
-                    { "expression": "vars.ns == 'prt-iori' && vars.sa in ['iori-proxy', 'iori-registry-owner', 'iori-vault-projection-reconcile']", "message": "require an authorized Iori registry reader" },
+                    { "expression": "vars.ns == 'prt-iori' && vars.sa in ['iori-controller', 'iori-proxy', 'iori-registry-owner', 'iori-vault-projection-reconcile']", "message": "require an authorized Iori registry reader" },
                     { "expression": "claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", "message": "require exact Kubernetes subject" },
                     { "expression": "int(claims.exp) > int(claims.iat) && int(claims.exp) - int(claims.iat) <= 900", "message": "require a short registry reader token lifetime" },
                     { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }

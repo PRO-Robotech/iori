@@ -1,0 +1,11 @@
+version: 1
+installationId: iori-mvp
+timeout: 3s
+kanameIssuer: https://kaname.prt-kaname.svc.cluster.local:9096
+kaname:
+  audience: https://openbao.prt-openbao.svc.cluster.local:8200/workload
+  iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+  introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+  timeout: 3s
+tokenReview:
+  issuer: https://kubernetes.default.svc.cluster.local

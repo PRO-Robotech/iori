@@ -47,6 +47,9 @@
     name: iori-api-config
     items:
       - {key: config.json, path: config.json}
+      {{- if (.Values.kindApplication | default dict).enabled }}
+      - {key: kaname-api.pb, path: kaname-api.pb}
+      {{- end }}
       {{- if hasKey .Values.api.materialFiles "controller-profiles.json" }}
       - {key: controller-profiles.json, path: controller-profiles.json}
       {{- end }}
@@ -85,4 +88,44 @@
     {{- fail "inline credentials are forbidden in public API configuration" -}}
   {{- end -}}
 {{- end -}}
+{{- end -}}
+
+{{- define "iori.baoPinRecord" -}}
+{{- $cm := lookup "v1" "ConfigMap" .namespace .name | default dict -}}
+{{- $m := $cm.metadata | default dict -}}
+{{- $a := $m.annotations | default dict -}}
+{{- if not (and (eq $cm.apiVersion "v1") (eq $cm.kind "ConfigMap") (eq $m.name .name) (eq $m.namespace .namespace)
+                (kindIs "bool" $cm.immutable) $cm.immutable (not $m.deletionTimestamp) $m.uid (empty $m.ownerReferences) (empty $cm.binaryData)
+                (eq (get ($m.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
+                (eq (get $a "meta.helm.sh/release-name") "bao-certificates")
+                (eq (get $a "meta.helm.sh/release-namespace") .namespace)) -}}
+  {{- fail (printf "expected immutable public pins in %s/%s from bao-certificates" .namespace .name) -}}
+{{- end -}}
+{{- $data := $cm.data | default dict -}}
+{{- if ne (len $data) (add (len .tls) (len .signing) | int) -}}
+  {{- fail "unexpected number of certificate pins" -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range $role := concat .tls .signing -}}
+  {{- $signer := has $role $.signing -}}
+  {{- $key := printf "%s.%s" $role (ternary "ed25519" "spki.sha256" $signer) -}}
+  {{- $pin := get $data $key -}}
+  {{- $format := ternary "^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$" "^[0-9a-f]{64}$" $signer -}}
+  {{- if not (and (kindIs "string" $pin) (regexMatch $format $pin)
+                  (ne $pin (repeat 64 "0")) (ne $pin (repeat 43 "A")) (not (hasKey $seen $pin))) -}}
+    {{- fail (printf "invalid or repeated certificate pin for %s" $role) -}}
+  {{- end -}}
+  {{- $_ := set $seen $pin true -}}
+{{- end -}}
+{{- $data | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.baoPublicPins" -}}
+{{- include "iori.baoPinRecord" (dict "namespace" "prt-iori" "name" "iori-certificates-public"
+      "tls" (list "api-to-wal" "controller-wal" "fence-to-wal" "guard-to-wal" "proof-to-wal" "reconcile-to-wal" "route-to-wal")
+      "signing" (list "api-route-proof" "vault-projection-proof-signing" "delivery-proof" "workload-owner")) -}}
+{{- end -}}
+
+{{- define "iori.kanameServerPins" -}}
+{{- include "iori.baoPinRecord" (dict "namespace" "prt-kaname" "name" "kaname-server-public" "tls" (list "kaname-server") "signing" (list)) -}}
 {{- end -}}

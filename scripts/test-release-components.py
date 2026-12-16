@@ -172,6 +172,37 @@ V29_SITE_ASSETS = {
 }
 
 
+class HelmAssetInventoryTest(unittest.TestCase):
+    def test_v52_registers_the_iori_and_openbao_jwt_sources(self):
+        jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
+        additions = {
+            "deploy/iori/templates/_assignment-bao-materials.tpl",
+            "deploy/iori/templates/_bao-proxy.tpl",
+            "deploy/iori/templates/bao-projection-controller.yaml",
+            "deploy/iori/tests/bao_controller.py",
+            "deploy/iori/tests/bao_delivery.py",
+            "deploy/iori/tests/bao_projection.py",
+            "deploy/iori/tests/bao_proxy.py",
+            f"{jwt_root}/tests/render.py",
+        }
+        inventory = HELM_INVENTORY["helm_assets_for_version"]
+        current = inventory(52)
+        self.assertEqual(len(current), len(set(current)))
+        self.assertEqual(additions - set(current), set())
+        self.assertFalse(additions & set(inventory(51)))
+        self.assertEqual({name for name in current if name.startswith(f"{jwt_root}/")}, {
+            f"{jwt_root}/{name}" for name in (
+                "Chart.yaml", "README.md", "templates/prepare.yaml", "templates/validate.yaml",
+                "tests/render.py", "values.yaml",
+            )
+        })
+        for name in current:
+            self.assertNotIn("__pycache__", Path(name).parts)
+            self.assertNotIn(Path(name).suffix, (".pyc", ".pyo"))
+        for name in additions:
+            self.assertTrue((SCRIPTS.parent / name).is_file(), name)
+
+
 class ReleaseComponentsTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -1645,6 +1676,29 @@ class ReleaseComponentsTest(unittest.TestCase):
             filename, _, url, _ = entry
             self.assertNotRegex(filename, service_assets)
             self.assertNotRegex(url, service_assets)
+
+    def test_v52_rejects_tampered_openbao_jwt_test_and_unlisted_cache(self):
+        jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
+        name = f"{jwt_root}/tests/render.py"
+        asset = self.bundle / name
+        original = asset.read_bytes()
+        self.assertEqual(self.metadata["siteAssets"][name], {
+            "path": name, "sha256": hashlib.sha256(original).hexdigest(),
+        })
+        asset.write_bytes(original + b"\n# changed test\n")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"release evidence does not match bundle: {name}", result.stderr)
+
+        asset.write_bytes(original)
+        extra = self.bundle / jwt_root / "tests/__pycache__/render.cpython-314.pyc"
+        extra.parent.mkdir()
+        extra.write_bytes(b"unlisted bytecode")
+        self.update_bundle()
+        result = self.verify()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unexpected release site asset inventory", result.stderr)
 
     def test_v50_rejects_stamping_the_v51_helm_inventory_with_the_old_version(self):
         self.metadata["version"] = 50

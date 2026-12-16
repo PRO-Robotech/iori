@@ -48,7 +48,8 @@ func (w *loadedAssignmentInstallationWorkload) openDirectDeploymentApproval(ctx 
 	if err != nil {
 		return err
 	}
-	images, err := w.embedded.effect.Registry.open(budget)
+	effect := w.embedded.effect
+	images, err := effect.Registry.open(budget, effect.registryMaterials...)
 	if err != nil {
 		return err
 	}

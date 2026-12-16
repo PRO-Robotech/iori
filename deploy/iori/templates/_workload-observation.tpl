@@ -23,6 +23,7 @@
     {{- fail "proxy.workloadObservation requires exact SPIFFE caller identities" -}}
   {{- end -}}
 {{- end -}}
+{{- $bao := $root.Values.api.baoCertificates.enabled -}}
 {{- $files := deepCopy $values.materialFiles -}}
 {{- $binary := deepCopy $values.materialBinaryFiles -}}
 {{- if not (and (kindIs "map" $files) (kindIs "map" $binary)) -}}
@@ -49,7 +50,7 @@
   {{- $key := printf "%s.key" $role -}}
   {{- $ca := printf "%s-client-ca.crt" $role -}}
   {{- range list $cert $key $ca -}}
-    {{- if not (hasKey $files .) -}}
+    {{- if and (not $bao) (not (hasKey $files .)) -}}
       {{- fail (printf "proxy.workloadObservation.materialFiles requires %s" .) -}}
     {{- end -}}
   {{- end -}}
@@ -57,6 +58,19 @@
       "certificateFile" (printf "%s/%s" $mount $cert) "keyFile" (printf "%s/%s" $mount $key)
       "clientCAFile" (printf "%s/%s" $mount $ca)) -}}
 {{- end -}}
+{{- $sources := list -}}
+{{- $public := dict -}}
+{{- if $bao -}}
+  {{- if or $files $binary $values.database.connectionSecret $values.database.caSecret -}}
+    {{- fail "the OpenBao observation profile accepts only installed cert-manager identities" -}}
+  {{- end -}}
+  {{- $db := include "iori.baoAdapterDatabase" (dict "root" $root "role" "workload-readback" "mount" $mount) | fromJson -}}
+  {{- $_ := set $files "readback.dsn" $db.dsn -}}
+  {{- $sources = concat $db.sources (include "iori.baoProxyTLS" (dict "root" $root
+       "leaves" (dict "sampler" "workload-observer" "readback" "workload-readback")
+       "authorities" (dict "sampler-client-ca.crt" "workload-observer-client" "readback-client-ca.crt" "workload-readback-client")) | fromJsonArray) -}}
+  {{- $_ := set $public "materialKind" "ConfigMap" -}}
+{{- else -}}
 {{- range $ext := list "crt" "key" -}}
   {{- $sampler := get $files (printf "sampler.%s" $ext) | trim -}}
   {{- $reader := get $files (printf "readback.%s" $ext) | trim -}}
@@ -83,15 +97,16 @@
                $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
   {{- fail "proxy.workloadObservation requires the installed immutable readback DSN and PostgreSQL CA" -}}
 {{- end -}}
+{{- $sources = list (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "readback.dsn"))))
+                     (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- end -}}
 {{- $_ := set $cfg "database" (dict "dsnFile" (printf "%s/readback.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- $_ := set $cfg "fenceConfigFile" (printf "%s/config.json" .fence.mount) -}}
 {{- $_ := set $cfg "workloadGuardConfigFile" (printf "%s/config.json" .guard.mount) -}}
-{{- $sources := list (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "readback.dsn"))))
-                     (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
 {{- $sampleService := "iori-workload-observer" -}}
 {{- $readbackService := "iori-workload-readback" -}}
 {{- $services := list (dict "name" $sampleService "portName" "workload-sample" "port" $samplePort)
                       (dict "name" $readbackService "portName" "workload-status" "port" $readbackPort) -}}
-{{- dict "name" $sampleService "mode" "installation-observation" "mount" $mount "config" $cfg
-          "files" $files "binaryFiles" $binary "projectedSources" $sources "services" $services | toJson -}}
+{{- merge $public (dict "name" $sampleService "mode" "installation-observation" "mount" $mount "config" $cfg
+          "files" $files "binaryFiles" $binary "projectedSources" $sources "services" $services) | toJson -}}
 {{- end -}}

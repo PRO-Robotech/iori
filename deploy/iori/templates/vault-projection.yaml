@@ -4,9 +4,12 @@
 {{- end -}}
 {{- if $projection.enabled -}}
 {{- $namespace := .Release.Namespace -}}
+{{- $bao := .Values.api.baoCertificates.enabled -}}
 {{- $inputs := include "iori.vaultProjectionProfiles" . | fromJson -}}
 {{- $consolidated := include "iori.vaultProjectionProofInProxy" . -}}
+{{- if not $bao -}}
 {{- include "iori.vaultProjectionReadbackResources" (dict "root" . "readback" $inputs.readback) -}}
+{{- end -}}
 {{- range $mode := list "proof" "reconcile" -}}
 {{- if not (and $consolidated (eq $mode "proof")) -}}
 {{- $profile := get $inputs.profiles $mode -}}
@@ -14,14 +17,18 @@
 {{- $labels := include "iori.vaultProjectionPeerLabels" (dict "root" $ "mode" $mode) | fromJson -}}
 {{- $workload := get $labels "app.kubernetes.io/instance" -}}
 {{- $materialLabels := include "iori.vaultProjectionLabels" $mode | fromJson -}}
-{{- $files := merge (dict "config.json" ($profile.config | toJson)) $profile.files -}}
-{{- $binary := $profile.binaryFiles -}}
-{{- $material := printf "%s-material-%s" $name (list $files $binary | toJson | sha256sum | trunc 16) -}}
+{{- $material := include "iori.privateAdapterMaterial" $profile | fromJson -}}
+{{- if not $bao -}}
+  {{- $_ := set $material "name" (printf "%s-material-%s" $name (list $material.files $material.binaryFiles | toJson | sha256sum | trunc 16)) -}}
+{{- end -}}
+{{- $materialResource := include "iori.privateAdapterMaterialResource" (dict "material" $material "namespace" $namespace) | fromYaml -}}
+{{- $_ := set $materialResource.metadata "labels" $materialLabels -}}
+{{- $sources := include "iori.privateAdapterSources" (dict "profile" $profile "material" $material) | fromJsonArray -}}
 {{- $readiness := ternary "/var/run/iori/acl-controller-ops/reconcile.ready" "" (and (not (empty $consolidated)) (eq $mode "reconcile")) -}}
-{{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $profile.mount "material" $material
-                 "projectedSources" $profile.projectedSources "resources" $profile.resources "readback" $inputs.readback "release" $.Release.Name
+{{- $pod := dict "name" $name "mode" $mode "projection" $projection "mount" $profile.mount
+                 "projectedSources" $sources "resources" $profile.resources "readback" $inputs.readback "release" $.Release.Name
                  "readiness" $readiness "humanPrimarySecret" $profile.humanPrimarySecret "humanVaultSecret" $profile.humanVaultSecret
-                 "publicOAuthReceipts" $.Values.api.baoCertificates.enabled -}}
+                 "openBaoReadback" $bao -}}
 {{ printf "\n---\n" -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -30,21 +37,7 @@ metadata:
   namespace: {{ $namespace }}
 automountServiceAccountToken: false
 ---
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $material }}
-  namespace: {{ $namespace }}
-  labels: {{ $materialLabels | toYaml | nindent 4 }}
-type: Opaque
-immutable: true
-data:
-  {{- range $key, $value := $files }}
-  {{ $key }}: {{ $value | b64enc | quote }}
-  {{- end }}
-  {{- range $key, $value := $binary }}
-  {{ $key }}: {{ $value | quote }}
-  {{- end }}
+{{ $materialResource | toYaml }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy

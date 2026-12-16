@@ -1,0 +1,8 @@
+version: 1
+sampler:
+  callerUris:
+    - spiffe://iori/assignment-controller/workload-observer
+readback:
+  callerUris:
+    - spiffe://iori/api/workload-readback
+    - spiffe://iori/assignment-controller/workload-readback

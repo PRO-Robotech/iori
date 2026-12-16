@@ -44,6 +44,15 @@
 {{- end -}}
 {{- $lifecycle := list "migrate" "inspect-database" "claim-receipt" "prepare-database" "publish-catalog"
                        "enroll-writer-seats" "complete-publication" "confirm-database" "publish-receipt" -}}
+{{- if .adapter -}}
+  {{- $lifecycle = concat (list "openbao-agent" "install-kaname-hook") $lifecycle -}}
+  {{- if not (and (deepEqual $initNames $lifecycle)
+                  (eq (index $podSpec.initContainers 0).image "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b")
+                  (eq (index $podSpec.initContainers 1).image .adapter)
+                  (eq (index $podSpec.initContainers 2).restartPolicy "Always")) -}}
+    {{- fail "Kaname requires the pinned platform Agent, this release's adapter and the migration sidecar" -}}
+  {{- end -}}
+{{- end -}}
 {{- if not (deepEqual $initNames $lifecycle) -}}
   {{- fail "Kaname Deployment must run the complete initial publication lifecycle" -}}
 {{- end -}}

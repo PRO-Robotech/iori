@@ -45,6 +45,12 @@
 {{- $pki := get $bundles "openbao-pki" -}}
 {{- $trustName := "bao-certificates-trust" -}}
 {{- $verifyName := "bao-certificates-verify" -}}
+{{- $publications := list -}}
+{{- if eq $namespace "prt-kaname" -}}
+  {{- $publications = list "bao-certificates-public" "kaname-server-public" -}}
+{{- else if eq $namespace "prt-iori" -}}
+  {{- $publications = list "iori-certificates-public" "iori-projection-public" -}}
+{{- end -}}
 {{- $roles := keys $profile.certificates | sortAlpha -}}
 {{- $trustRoles := $profile.peerTrust -}}
 {{- range $cert := $profile.certificates -}}
@@ -172,33 +178,35 @@ spec:
   {{- end }}
 {{- end }}
 ---
-{{ if eq $namespace "prt-kaname" -}}
+{{ if $publications -}}
+{{ range $publications -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: bao-certificates-public
-  namespace: prt-kaname
+  name: {{ . }}
+  namespace: {{ $namespace }}
 ---
+{{ end -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   name: {{ $verifyName }}
-  namespace: prt-kaname
+  namespace: {{ $namespace }}
 rules:
   - apiGroups: [""]
     resources: [configmaps]
-    resourceNames: [bao-certificates-public]
+    resourceNames: {{ $publications | toJson }}
     verbs: [get, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
   name: {{ $verifyName }}
-  namespace: prt-kaname
+  namespace: {{ $namespace }}
 subjects:
   - kind: ServiceAccount
     name: {{ $verifyName }}
-    namespace: prt-kaname
+    namespace: {{ $namespace }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
@@ -249,13 +257,13 @@ spec:
             - name: certificates
               mountPath: /var/run/iori/bao-certificates
               readOnly: true
-            {{- if eq $namespace "prt-kaname" }}
+            {{- if $publications }}
             - name: publisher-api
               mountPath: /var/run/iori/kind-identity/kubernetes
               readOnly: true
             {{- end }}
       volumes:
-        {{- if eq $namespace "prt-kaname" }}
+        {{- if $publications }}
         - name: publisher-api
           projected:
             defaultMode: 0440

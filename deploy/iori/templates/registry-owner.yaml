@@ -54,6 +54,15 @@
   {{- end -}}
 {{- end -}}
 {{- $files := deepCopy ($owner.materialFiles | default dict) -}}
+{{- $bao := .Values.api.baoCertificates.enabled -}}
+{{- $profile := dict -}}
+{{- if $bao -}}
+  {{- if or $files $owner.materialBinaryFiles (ne $caller "spiffe://iori-kind.local/api/registry") -}}
+    {{- fail "the OpenBao registry listener requires the installed API caller and cert-manager projections only" -}}
+  {{- end -}}
+  {{- $_ := set $profile "materialKind" "ConfigMap" -}}
+  {{- $_ := set $profile "tlsLeaf" "tls-registry-owner" -}}
+{{- else -}}
 {{- $keys := list "tls.crt" "tls.key" "client-ca.crt" -}}
 {{- if not (and (kindIs "map" $files) (eq (len $files) (len $keys))) -}}
 {{- fail "registryOwner.materialFiles requires exactly the listener certificate, key and client CA" -}}
@@ -62,6 +71,7 @@
   {{- if not (and (kindIs "string" (get $files $key)) (not (empty (get $files $key)))) -}}
   {{- fail (printf "registryOwner.materialFiles must provide %s" $key) -}}
   {{- end -}}
+{{- end -}}
 {{- end -}}
 {{- range $profile := $profiles -}}
   {{- if or $profile.trustedBuild $profile.trustedBuildDigest -}}
@@ -82,9 +92,14 @@
 {{- $zotPeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" "prt-zot"))
                  "podSelector" (dict "matchLabels" (dict "app.kubernetes.io/name" "zot" "app.kubernetes.io/instance" "zot")) -}}
 {{- $egress := list (dict "to" (list $zotPeer) "ports" (list (dict "protocol" "TCP" "port" 5000))) -}}
-{{- dict "name" $name "namespace" .Release.Namespace "mode" "registry" "mount" $mount
+{{- $sources := $zot.projectedSources -}}
+{{- if $bao -}}
+  {{- $sources = concat $sources (include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "registry-owner")
+                   "authorities" (dict "client-ca.crt" "registry-client")) | fromJsonArray) -}}
+{{- end -}}
+{{- merge $profile (dict "name" $name "namespace" .Release.Namespace "mode" "registry" "mount" $mount
   "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files
-  "projectedSources" $zot.projectedSources "egress" $egress | toJson -}}
+  "projectedSources" $sources "egress" $egress) | toJson -}}
 {{- end -}}
 
 {{- $owner := .Values.registryOwner | default dict -}}

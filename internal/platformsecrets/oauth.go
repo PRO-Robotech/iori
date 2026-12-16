@@ -6,6 +6,8 @@ package platformsecrets
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -47,6 +49,17 @@ type OAuthEnrollmentClaim struct {
 
 func (c OAuthEnrollmentClaim) Valid() bool {
 	return oauthAttempt.MatchString(c.Attempt) && oauthBinding.MatchString(c.Binding)
+}
+
+// OAuthEnrollmentBinding ties the public receipt to its installation, object
+// UID, issuer and exact OAuth callback. Neither side needs to export a secret.
+func OAuthEnrollmentBinding(installation, namespace, release, name, uid string, purpose OAuthEnrollmentPurpose, client, issuer, audience, callback string) string {
+	scope, _ := json.Marshal([]string{
+		"iori.portal-oauth.v2", installation, namespace, release, name, uid,
+		string(purpose), client, issuer, audience, callback,
+	})
+	digest := sha256.Sum256(scope)
+	return hex.EncodeToString(digest[:])
 }
 
 // OAuthEnrollmentCredentials is the private version-one receipt. The caller

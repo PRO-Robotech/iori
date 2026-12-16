@@ -1,0 +1,158 @@
+{{/* Resolve only the fixed public inputs to the Kind installation. */}}
+{{- define "iori.kindPublicConfig" -}}
+{{- $cm := lookup "v1" "ConfigMap" "prt-kaname" .name | default dict -}}
+{{- $m := $cm.metadata | default dict -}}
+{{- $a := $m.annotations | default dict -}}
+{{- if not (and (eq $cm.kind "ConfigMap") (eq $cm.apiVersion "v1") $cm.immutable
+                (eq $m.name .name) (eq $m.namespace "prt-kaname") $m.uid $m.resourceVersion
+                (not $m.deletionTimestamp) (empty $m.ownerReferences) (empty $cm.binaryData)
+                (eq (get ($m.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
+                (eq (get $a "meta.helm.sh/release-name") .release)
+                (eq (get $a "meta.helm.sh/release-namespace") "prt-kaname")) -}}
+  {{- fail (printf "missing public Kaname publication %s" .name) -}}
+{{- end -}}
+{{- $cm.data | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.kindApplicationBindings" -}}
+{{- $identity := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity" "release" "iori-kind-identity") | mustFromJson -}}
+{{- $published := include "iori.kindPublicConfig" (dict "name" "kaname-publication-owner" "release" "kaname") | mustFromJson -}}
+{{- $raw := get $identity "initial-federation.json" -}}
+{{- $fed := mustFromJson $raw -}}
+{{- $expiry := $fed.expiresAt | int64 -}}
+{{- if not (and (eq (sha256sum $raw) (get $identity "initial-federation.sha256"))
+                (deepEqual $fed (mustFromJson (get $published "initial-federation.json")))
+                (eq $fed.module "iori-controller-installation") (eq $fed.serviceAccountName "kacho-iori-controller")
+                (eq $fed.accountId "acc1a18042d81fb438d6") (eq $fed.keyAlgorithm "RS256")
+                (eq $fed.subject "system:serviceaccount:prt-iori:iori-controller")
+                (eq $fed.issuer "https://kubernetes.default.svc.cluster.local")
+                (eq $fed.audience "https://iori-api-private.prt-iori.svc.cluster.local:9443")
+                (regexMatch "^soc[0-9a-hjkmnp-tv-z]{17}$" $fed.clientId)
+                (gt $expiry (now | unixEpoch | int64))) -}}
+  {{- fail "the active Kaname installation does not match the Kind OIDC publication" -}}
+{{- end -}}
+{{- $serviceAccount := "svaf64f2e840c05dbaf8" -}}
+{{- $bindings := dict "federation.accountId" $fed.accountId "federation.clientId" $fed.clientId
+     "federation.serviceAccountId" $serviceAccount "federation.subjectId" (printf "service_account:%s" $serviceAccount)
+     "federation.serviceAccountClients" (dict $fed.clientId $serviceAccount) "federation.maxTokenTtl" "15m"
+     "federation.trustExpiresAt" (dateInZone "2006-01-02T15:04:05Z" $expiry "UTC") -}}
+{{- $network := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity-config" "release" "iori-kind-identity") | mustFromJson -}}
+{{- $api := mustFromJson (get $network "config.json") -}}
+{{- $service := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
+{{- $ip := dig "spec" "clusterIP" "" $service -}}
+{{- if not (and (eq $ip $api.apiServiceIp) (eq (int $api.version) 1) (eq $api.federation.accountId $fed.accountId)
+                (eq $api.federation.audience $fed.audience) (eq $api.federation.module $fed.module)
+                (eq $api.federation.serviceAccountName $fed.serviceAccountName)
+                (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}$" $api.apiEndpointIp)
+                (eq (int $api.apiEndpointPort) 6443)) -}}
+  {{- fail "unexpected Kind API service or federation binding" -}}
+{{- end -}}
+{{- $_ := set $bindings "network.apiServerIP" $ip -}}
+{{- $_ := set $bindings "network.apiServerEndpoints" (list (dict "ip" $api.apiEndpointIp "port" $api.apiEndpointPort)) -}}
+{{- $_ := set $bindings "network.federationCIDR" (printf "%s/32" $api.apiEndpointIp) -}}
+{{- $_ := set $bindings "network.federationPort" $api.apiEndpointPort -}}
+{{- $_ := set $bindings "network.kubernetesOrigin" "https://kubernetes.default.svc" -}}
+{{- $pins := include "iori.baoPublicPins" . | mustFromJson -}}
+{{- range $key, $role := dict "controllerWal" "controller-wal" "proofWal" "proof-to-wal" "reconcileWal" "reconcile-to-wal"
+                              "routeWal" "route-to-wal" "guardWal" "guard-to-wal" "fenceWal" "fence-to-wal" -}}
+  {{- $_ := set $bindings (printf "pins.%s" $key) (get $pins (printf "%s.spki.sha256" $role)) -}}
+{{- end -}}
+{{- range $key, $role := dict "apiRouteProof" "api-route-proof" "workloadDelivery" "delivery-proof"
+                              "vaultProjectionProof" "vault-projection-proof-signing" "workloadOwner" "workload-owner" -}}
+  {{- $_ := set $bindings (printf "signing.%s" $key) (get $pins (printf "%s.ed25519" $role)) -}}
+{{- end -}}
+{{- $login := include "iori.baoLoginProfile" . | mustFromJson -}}
+{{- range $key, $value := $login.digests -}}
+  {{- $_ := set $bindings (printf "openBao.%s" $key) $value -}}
+{{- end -}}
+{{- $trust := include "iori.apiBaoTrust" . | mustFromJson -}}
+{{- $_ := set $bindings "trust.backend" (get $trust "backend-servers-ca.crt") -}}
+{{- $deliveryCA := printf "sha256:%s" (sha256sum (get $trust "backend-servers-ca.crt")) -}}
+{{- $_ := set $bindings "pins.workloadDeliveryCA" $deliveryCA -}}
+{{- $descriptor := required "missing public registration descriptor" (.Files.Get "files/kind/kaname-registration.pb") -}}
+{{- if ne (sha256sum $descriptor) "14ddbbb3164d53b9ec709c733ec80930f5db466c269cec2895105ba2f279f8e7" -}}
+  {{- fail "unexpected Kaname registration descriptor" -}}
+{{- end -}}
+{{- $_ := set $bindings "kaname.sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" -}}
+{{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
+{{- $release := .Values.kindApplication -}}
+{{- if not (and (eq (len $release.images) 6) (regexMatch "^[0-9a-f]{40}$" $release.sourceRevision)) -}}
+  {{- fail "Kind requires a complete release with one source revision and six image digests" -}}
+{{- end -}}
+{{- range $key, $name := dict "api" "api" "controller" "controller" "admin" "admin" "carrier" "launch-init"
+                              "adapter" "adapter" "projection" "vault-projection-owner" -}}
+  {{- $image := get $release.images $key -}}
+  {{- if not (regexMatch (printf "^[^@[:space:]]+/iori-%s@sha256:[0-9a-f]{64}$" $name) $image) -}}
+    {{- fail (printf "Kind requires an immutable iori-%s image" $name) -}}
+  {{- end -}}
+  {{- $_ := set $bindings (printf "images.%s" $key) $image -}}
+{{- end -}}
+{{- $profile := list "iori-kind-protected-delivery-v1" .Values.installationId "iori-kind" "protected" "urn:iori:workload"
+                     $release.images.carrier $login.digests.workloadProfileDigest $deliveryCA (get $bindings "signing.workloadDelivery") -}}
+{{- $_ := set $bindings "workload.profileDigest" (printf "sha256:%s" (sha256sum (mustToJson $profile))) -}}
+{{- $bindings | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.kindApplicationValues" -}}
+{{- if not (and .Release.IsInstall (eq .Release.Name "iori") (eq .Release.Namespace "prt-iori")
+                (eq .Values.installationId "iori-mvp") (not .Values.postgresql.enabled) (not .Values.walAdmission.enabled)
+                (not .Values.api.enabled) (not .Values.proxy.enabled) (empty .Values.components)) -}}
+  {{- fail "use the separate Kind database and the single iori application release" -}}
+{{- end -}}
+{{- $bindings := include "iori.kindApplicationBindings" . | mustFromJson -}}
+{{- $configs := dict -}}
+{{- range $name := list "api" "controller-profiles" "assignment-bootstrap" "workload-delivery" "workload-guard"
+                        "workload-observation" "vault-projection-proof" "vault-projection-reconcile" "vault-projection-catalog" "vault-route" -}}
+  {{- $node := required (printf "missing Kind configuration %s" $name) ($.Files.Get (printf "files/kind/%s.yaml" $name)) | fromYaml -}}
+  {{- $config := include "iori.kindInstallResolve" (dict "node" $node "bindings" $bindings "configs" (dict)) -}}
+  {{- $_ := set $configs $name $config -}}
+{{- end -}}
+{{- $values := required "missing public Kind values" (.Files.Get "files/kind/helm-values.yaml") | fromYaml -}}
+{{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
+{{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
+{{- range $component, $image := dict "api" "api" "assignmentController" "controller" "admin" "admin" "proxy" "adapter"
+      "vaultProjection" "projection" "walOwner" "adapter" "vaultRoute" "adapter" "registryOwner" "adapter" -}}
+  {{- $profile := get $result $component -}}
+  {{- $_ := set $profile "sourceRevision" $.Values.kindApplication.sourceRevision -}}
+  {{- $_ := set $profile "image" (get $bindings (printf "images.%s" $image)) -}}
+{{- end -}}
+{{- $_ := set $result.proxy.fence "sourceRevision" .Values.kindApplication.sourceRevision -}}
+{{- $result | mustToJson -}}
+{{- end -}}
+
+{{- define "iori.kindInstallResolve" -}}
+{{- $node := .node -}}
+{{- if kindIs "map" $node -}}
+  {{- if hasKey $node "Error" -}}
+    {{- fail "invalid YAML in the embedded Kind configuration" -}}
+  {{- else if hasKey $node "$ref" -}}
+    {{- $key := get $node "$ref" -}}
+    {{- if not (and (eq (len $node) 1) (hasKey .bindings $key)) -}}
+      {{- fail (printf "invalid reference %s in the embedded Kind configuration" $key) -}}
+    {{- end -}}
+    {{- get .bindings $key | mustToJson -}}
+  {{- else if hasKey $node "$config" -}}
+    {{- $key := get $node "$config" -}}
+    {{- if not (and (eq (len $node) 1) (hasKey .configs $key)) -}}
+      {{- fail (printf "unknown configuration %s in the embedded Kind values" $key) -}}
+    {{- end -}}
+    {{- get .configs $key | mustToJson -}}
+  {{- else -}}
+    {{- $object := dict -}}
+    {{- range $key, $value := $node -}}
+      {{- $entry := include "iori.kindInstallResolve" (dict "node" $value "bindings" $.bindings "configs" $.configs) -}}
+      {{- $_ := set $object $key (mustFromJson $entry) -}}
+    {{- end -}}
+    {{- $object | mustToJson -}}
+  {{- end -}}
+{{- else if kindIs "slice" $node -}}
+  {{- $array := list -}}
+  {{- range $value := $node -}}
+    {{- $entry := include "iori.kindInstallResolve" (dict "node" $value "bindings" $.bindings "configs" $.configs) -}}
+    {{- $array = append $array (mustFromJson $entry) -}}
+  {{- end -}}
+  {{- $array | mustToJson -}}
+{{- else -}}
+  {{- $node | mustToJson -}}
+{{- end -}}
+{{- end -}}

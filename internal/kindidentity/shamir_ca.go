@@ -21,15 +21,29 @@ const openBaoCAPath = openBaoConfigMaps + "openbao-ca"
 
 const kanamePublicMap = "bao-certificates-public"
 const kanamePublicDigest = "bootstrap-public.sha256"
+const kanameServerMap = "kaname-server-public"
+const kanameServerDigest = "kaname-server.spki.sha256"
+const ioriPublicMap = "iori-certificates-public"
+const projectionPublicMap = "iori-projection-public"
+const projectionProfileMap = "openbao-iori-projection-cert-profile"
+const vaultReceiptMap = "iori-api-oauth-vault-receipt"
 
 var kanamePublicDigestPattern = regexp.MustCompile("^[a-f0-9]{64}$")
+
+func validSPKIHash(value string) bool {
+	return kanamePublicDigestPattern.MatchString(value) && value != "0000000000000000000000000000000000000000000000000000000000000000"
+}
 
 func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
 	case "openbao-ca", "openbao-pki":
 		return openBaoNamespace, "openbao-materials", openBaoConfigMaps + name
-	case kanamePublicMap:
+	case kanamePublicMap, kanameServerMap:
 		return "prt-kaname", "bao-certificates", "/api/v1/namespaces/prt-kaname/configmaps/" + name
+	case ioriPublicMap, projectionPublicMap:
+		return "prt-iori", "bao-certificates", "/api/v1/namespaces/prt-iori/configmaps/" + name
+	case projectionProfileMap, vaultReceiptMap:
+		return "prt-iori", "iori", "/api/v1/namespaces/prt-iori/configmaps/" + name
 	default:
 		return "", "", ""
 	}
@@ -93,6 +107,22 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 		if len(data) != 1 || !kanamePublicDigestPattern.MatchString(data[kanamePublicDigest]) {
 			return errors.New("invalid public Kaname key digest")
 		}
+	} else if name == kanameServerMap {
+		if len(data) != 1 || !validSPKIHash(data[kanameServerDigest]) {
+			return errors.New("invalid public Kaname TLS pin")
+		}
+	} else if name == projectionPublicMap {
+		if !validProjectionPins(data) {
+			return errors.New("invalid public projection pins")
+		}
+	} else if name == projectionProfileMap {
+		if len(data) != 1 || !validAuthorizationProfile(data["profile.json"]) {
+			return errors.New("invalid OpenBao profile receipt")
+		}
+	} else if name == ioriPublicMap {
+		if !validIoriPins(data) {
+			return errors.New("invalid public Iori pins")
+		}
 	} else if name == "openbao-pki" {
 		if err := validateKindAnchors(data, time.Now()); err != nil {
 			return err
@@ -108,6 +138,9 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 	}
 	matches := func(cm publishedConfigMap) bool {
 		return cm.Immutable && maps.Equal(cm.Data, data)
+	}
+	if name == projectionProfileMap && current.Metadata.Labels["iori.pro-robotech.io/installation-id"] != platformInstallationID {
+		return errors.New("incorrect OpenBao profile installation")
 	}
 	if matches(current) {
 		return nil

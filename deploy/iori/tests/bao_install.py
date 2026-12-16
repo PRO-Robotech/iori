@@ -1,0 +1,326 @@
+#!/usr/bin/env python3
+"""Render the complete Kind OpenBao application against installed public inputs."""
+
+from base64 import b64decode, urlsafe_b64encode
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
+import re
+import unittest
+from uuid import NAMESPACE_DNS, uuid5
+
+import yaml
+
+import proxy as fixture
+from bao_materials import SIGNING_PIN_ROLES, WAL_PIN_ROLES
+from bao_projection import KANAME, OPENBAO, PROFILE, projection_jwt_inputs
+from cnpg_mtls import CNPGMutualTLS, PREREQUISITES, RELEASE as POSTGRES
+from cold_install_values import OPENBAO_CA, install_openbao_ca
+
+
+VALUES = PREREQUISITES / "iori-openbao.yaml"
+INSTALLATION = "iori-mvp"
+NAMESPACE = "prt-iori"
+KANAME_NAMESPACE = "prt-kaname"
+OPENBAO_NAMESPACE = "prt-openbao"
+KANAME_IMAGE = "172.18.0.2:30555/iori/kaname@sha256:b41b56829cc204f914df7cf03f3171129ee6ce223aeeb1ced2b53c1b4a51a90b"
+AGENT_IMAGE = "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+KUBE_ISSUER = "https://kubernetes.default.svc.cluster.local"
+CONTROLLER = "openbao-authorization-controller"
+PURPOSES = ("primary", "vault", "registration")
+IMAGES = {
+    key: f"registry.kind/iori-{name}@sha256:{digit * 64}"
+    for key, name, digit in (
+        ("api", "api", "1"), ("admin", "admin", "2"), ("adapter", "adapter", "3"),
+        ("controller", "controller", "4"), ("projection", "vault-projection-owner", "5"),
+        ("carrier", "launch-init", "6"),
+    )
+}
+
+
+def public_metadata(namespace, name, annotations=None):
+    return {
+        "name": name, "namespace": namespace, "uid": str(uuid5(NAMESPACE_DNS, f"{namespace}/{name}")),
+        "resourceVersion": "1", "labels": {"app.kubernetes.io/managed-by": "Helm"},
+        "annotations": dict(annotations or {}),
+    }
+
+
+def pod(docs, kind, name):
+    return docs[kind, name]["spec"]["template"]["spec"]
+
+
+def volumes(spec):
+    return {volume["name"]: volume for volume in spec["volumes"]}
+
+
+def secret_sources(spec, name):
+    return {source["secret"]["name"]: source["secret"]["items"]
+            for source in volumes(spec)[name]["projected"]["sources"] if "secret" in source}
+
+
+class BaoInstallTests(CNPGMutualTLS):
+    def public_map(self, namespace, name, release, data, annotations=None):
+        self.add_installed_resource("ConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+            "metadata": public_metadata(namespace, name, annotations), "data": data,
+        }, release)
+
+    def ready_database(self):
+        database = self.install_kind_database()
+        self.assertFalse([name for kind, name in database if kind == "Secret"])
+        owner = {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "name": POSTGRES,
+                 "uid": database["Cluster", POSTGRES]["metadata"]["uid"], "controller": True}
+        for ordinal in (1, 2):
+            name = f"{POSTGRES}-{ordinal}"
+            self.add_installed_resource("Pod", {
+                "apiVersion": "v1", "kind": "Pod", "metadata": {
+                    **public_metadata(NAMESPACE, name), "labels": {"cnpg.io/cluster": POSTGRES}, "ownerReferences": [owner],
+                },
+                "spec": {"nodeName": "iori-control-plane"},
+                "status": {"phase": "Running", "podIP": f"10.244.0.{ordinal + 1}",
+                           "conditions": [{"type": "Ready", "status": "True"}]},
+            }, None)
+            self.add_installed_resource("PersistentVolumeClaim", {
+                "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": public_metadata(NAMESPACE, name),
+                "spec": {"volumeName": f"pvc-original-{ordinal}"}, "status": {"phase": "Bound"},
+            }, None)
+
+    def install_public_identity(self):
+        selection = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
+                     "serviceAccountName": "kacho-iori-controller",
+                     "audience": "https://iori-api-private.prt-iori.svc.cluster.local:9443"}
+        federation = json.dumps({
+            **selection, "clientId": "soc0123456789abcdefg", "issuer": KUBE_ISSUER,
+            "subject": "system:serviceaccount:prt-iori:iori-controller", "keyAlgorithm": "RS256",
+            "publicKeyPem": "-----BEGIN PUBLIC KEY-----\nZml4dHVyZQ==\n-----END PUBLIC KEY-----\n",
+            "expiresAt": int((datetime.now(timezone.utc) + timedelta(hours=46)).timestamp()),
+        }, indent=2) + "\n"
+        self.public_map(KANAME_NAMESPACE, "iori-kind-identity", "iori-kind-identity", {
+            "initial-federation.json": federation, "initial-federation.sha256": sha256(federation.encode()).hexdigest(),
+            "signer.kid": "fixture-control-plane",
+        })
+        api = {"version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": "172.18.0.2",
+               "apiEndpointPort": 6443, "federation": selection}
+        self.public_map(KANAME_NAMESPACE, "iori-kind-identity-config", "iori-kind-identity", {"config.json": json.dumps(api)})
+        self.public_map(KANAME_NAMESPACE, "kaname-publication-owner", "kaname", {"initial-federation.json": federation})
+        self.add_installed_resource("Service", {
+            "apiVersion": "v1", "kind": "Service", "metadata": public_metadata("default", "kubernetes"),
+            "spec": {"type": "ClusterIP", "clusterIP": api["apiServiceIp"],
+                     "ports": [{"name": "https", "port": 443, "targetPort": 6443, "protocol": "TCP"}]},
+        }, None)
+        self.add_installed_resource("Service", {
+            "apiVersion": "v1", "kind": "Service", "metadata": public_metadata("prt-envoy", "public-gw-envoy"),
+            "spec": {"type": "ClusterIP", "clusterIP": "10.96.51.17", "selector": {
+                "gateway.envoyproxy.io/owning-gateway-name": "public-gw",
+                "gateway.envoyproxy.io/owning-gateway-namespace": "prt-envoy",
+            }, "ports": [{"port": 443, "targetPort": 10443}, {"port": 9096, "targetPort": 9096}]},
+        }, None)
+
+    def install_kaname(self):
+        fingerprint = "sha256:" + sha256(KANAME_IMAGE.encode()).hexdigest()
+        annotations = {"kaname.cloud/publication-profile": "initial-full-pod-v1",
+                       "kaname.cloud/publication-delivery-fingerprint": fingerprint}
+        self.public_map(KANAME_NAMESPACE, "kaname-publication-receipt", "kaname", {
+            "revision": "1", "deliveryFingerprint": fingerprint, "digest": "sha256:" + "7" * 64,
+            "catalogId": "8" * 64, "systemIdentifier": "1020304050607080", "databaseOID": "16384",
+        }, annotations)
+        primary = "https://iori-api.prt-iori.svc.cluster.local"
+        self.public_map(KANAME_NAMESPACE, "kaname-config", "kaname", {"config.yaml": yaml.safe_dump({
+            "authn": {"interactive-client": {"allowed-audiences": [primary, KANAME, OPENBAO]}},
+        })})
+        init_containers = [
+            {"name": "openbao-agent", "image": AGENT_IMAGE},
+            {"name": "install-kaname-hook", "image": IMAGES["adapter"]},
+            {"name": "migrate", "image": KANAME_IMAGE, "restartPolicy": "Always"},
+            *({"name": name, "image": KANAME_IMAGE} for name in (
+                "inspect-database", "claim-receipt", "prepare-database", "publish-catalog", "enroll-writer-seats",
+                "complete-publication", "confirm-database", "publish-receipt",
+            )),
+        ]
+        self.add_installed_resource("Deployment", {
+            "apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {**public_metadata(KANAME_NAMESPACE, "kaname", annotations), "generation": 1},
+            "spec": {"replicas": 1, "strategy": {"type": "Recreate"}, "template": {
+                "metadata": {"annotations": annotations, "labels": {"app": "kaname"}},
+                "spec": {"initContainers": init_containers,
+                         "containers": [{"name": "kaname", "image": KANAME_IMAGE,
+                                         "env": [{"name": name, "value": value} for name, value in (
+                                             ("KANAME_CONFIG_PATH", "/etc/kaname/config.yaml"),
+                                             ("KANAME_INTERACTIVE_CLIENT_AUDIENCE", primary),
+                                             ("KANAME_BOOTSTRAP_TOKEN_AUDIENCE", KANAME),
+                                         )],
+                                         "volumeMounts": [{"name": "config", "mountPath": "/etc/kaname", "readOnly": True}]}],
+                         "volumes": [{"name": "config", "configMap": {"name": "kaname-config"}}]},
+            }},
+            "status": {"observedGeneration": 1, "replicas": 1, "updatedReplicas": 1, "readyReplicas": 1, "availableReplicas": 1},
+        }, "kaname")
+        self.public_map(KANAME_NAMESPACE, "kaname-server-public", "bao-certificates", {
+            "kaname-server.spki.sha256": sha256(b"Kaname server").hexdigest(),
+        })
+
+    def install_public_trust(self):
+        install_openbao_ca(self)
+        self.server.documents[fixture.OPENBAO_CA_PATH]["metadata"].update(uid=fixture.UID, resourceVersion="1")
+        jwt, annotations = projection_jwt_inputs(INSTALLATION)
+        self.public_map(OPENBAO_NAMESPACE, "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", jwt, annotations)
+        self.public_map(NAMESPACE, "bao-certificates-trust", "bao-certificates", {
+            name + ".crt": OPENBAO_CA for name in (
+                "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca", "controller-client.ca",
+                "operator-client.ca", "workload-status.ca", "registry-client.ca", "wal-client.ca", "route-client.ca",
+                "iori-postgres.anchor", "projection-client.ca", "proof-client.ca", "workload-observer-client.ca",
+                "workload-readback-client.ca",
+            )
+        })
+        self.public_map(NAMESPACE, "iori-certificates-public", "bao-certificates", {
+            **{role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in WAL_PIN_ROLES},
+            **{role + ".ed25519": urlsafe_b64encode(sha256(role.encode()).digest()).decode().rstrip("=")
+               for role in SIGNING_PIN_ROLES},
+        })
+        self.server.documents[fixture.ZOT_CA_PATH]["data"]["ca.crt"] = OPENBAO_CA
+
+    def assert_key_agent(self, docs, spec, role):
+        named = volumes(spec)
+        agent, = [container for container in spec["initContainers"] if container["name"] == "openbao-agent"]
+        self.assertNotIn("restartPolicy", agent)
+        config = docs["ConfigMap", named["openbao-agent"]["configMap"]["name"]]
+        self.assertTrue(config["immutable"])
+        hcl = config["data"]["agent.hcl"]
+        self.assertIn(f'role = "{role}"', hcl)
+        self.assertIn('perms = "0400"', hcl)
+        self.assertEqual(named["openbao-keys"]["emptyDir"]["medium"], "Memory")
+        self.assertIn({"serviceAccountToken": {"audience": f"iori://kind/{role}", "expirationSeconds": 600, "path": "token"}},
+                      named["openbao-identity"]["projected"]["sources"])
+        for container in spec["containers"]:
+            mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+            self.assertNotIn("openbao-identity", mounts)
+            self.assertTrue(mounts["openbao-keys"]["readOnly"])
+        return hcl
+
+    def assert_receipt_permissions(self, docs):
+        receipts = [f"iori-api-oauth-{purpose}-receipt" for purpose in PURPOSES]
+        self.assertEqual(docs["Role", "iori-oauth-initializer"]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": receipts, "verbs": ["get", "update"]},
+            {"apiGroups": ["apps"], "resources": ["deployments"], "resourceNames": ["iori-api"], "verbs": ["get"]},
+        ])
+        self.assertEqual(docs["Role", CONTROLLER]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"],
+             "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"], "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["configmaps"], "resourceNames": [PROFILE], "verbs": ["get", "patch"]},
+        ])
+        self.assertEqual(docs["RoleBinding", CONTROLLER]["subjects"], [
+            {"kind": "ServiceAccount", "name": CONTROLLER, "namespace": OPENBAO_NAMESPACE},
+        ])
+        self.assertEqual(docs["Role", "iori-admin-exec"]["rules"], [
+            {"apiGroups": [""], "resources": [resource], "resourceNames": ["iori-admin-0"], "verbs": verbs}
+            for resource, verbs in (("pods", ["get"]), ("pods/exec", ["get", "create"]), ("pods/portforward", ["get", "create"]))
+        ])
+
+    def test_full_kind_application_projects_credentials_without_reading_or_rendering_secrets(self):
+        self.ready_database()
+        self.install_public_identity()
+        self.install_kaname()
+        self.install_public_trust()
+        self.server.requests.clear()
+        docs = self.render({
+            "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
+            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES},
+        }, release="iori", base_values=VALUES)
+
+        self.assertFalse([name for kind, name in docs if kind == "Secret"])
+        self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
+        self.assertTrue({
+            "/api/v1/namespaces/default/services/kubernetes",
+            "/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity",
+            "/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity-config",
+            "/api/v1/namespaces/prt-kaname/configmaps/kaname-publication-owner",
+            "/api/v1/namespaces/prt-kaname/configmaps/kaname-publication-receipt",
+        }.issubset(self.server.requests))
+        for (kind, name), resource in docs.items():
+            if kind == "ConfigMap":
+                for field, value in resource.get("data", {}).items():
+                    self.assertFalse(re.search(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", value), f"{name}/{field}")
+            if kind in {"Role", "ClusterRole"}:
+                self.assertTrue(all(not {"*", "secrets"}.intersection(rule.get("resources", ()))
+                                    for rule in resource["rules"]), name)
+
+        for kind, name, image in (
+            ("Deployment", "iori-api", "api"), ("Deployment", "iori-controller", "controller"),
+            ("Deployment", "iori-acl-controller", "projection"), ("Deployment", "iori-proxy", "adapter"),
+            ("StatefulSet", "iori-admin", "admin"), ("Job", CONTROLLER, "adapter"),
+        ):
+            with self.subTest(workload=name):
+                workload = pod(docs, kind, name)
+                self.assertEqual(workload["containers"][0]["image"], IMAGES[image])
+                self.assertFalse(workload["automountServiceAccountToken"])
+                self.assertEqual(docs[kind, name]["metadata"]["namespace"], OPENBAO_NAMESPACE if name == CONTROLLER else NAMESPACE)
+
+        api = pod(docs, "Deployment", "iori-api")
+        hcl = self.assert_key_agent(docs, api, "iori-reader")
+        public = docs["ConfigMap", "iori-api-config"]
+        descriptor = (fixture.CHART / "files/kind/kaname-registration.pb").read_bytes()
+        self.assertEqual(sha256(b64decode(public["binaryData"]["kaname-api.pb"])).hexdigest(), sha256(descriptor).hexdigest())
+        self.assertEqual(json.loads(public["data"]["config.json"])["runtime"]["registration"]["modelRevision"], "1")
+        self.assertIn("tls-api-private", secret_sources(api, "material"))
+        self.assertEqual(secret_sources(api, "material")["tls-iori-postgres-api"], [
+            {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
+        ])
+        admin = pod(docs, "StatefulSet", "iori-admin")["containers"][0]
+        env = {entry["name"]: entry for entry in admin["env"]}
+        for purpose in PURPOSES:
+            name = f"iori-api-oauth-{purpose}"
+            receipt = name + "-receipt"
+            self.assertIn(f"platform-secrets/data/prt-iori/cli-oauth/{purpose}/v1/credentials", hcl)
+            self.assertEqual(volumes(api)[name]["emptyDir"]["medium"], "Memory")
+            self.assertEqual(volumes(api)[receipt]["configMap"]["name"], receipt)
+            self.assertFalse(volumes(api)[receipt]["configMap"].get("optional", False))
+            self.assertEqual(env[f"IORI_ADMIN_{purpose.upper()}_CLIENT_ID"]["valueFrom"], {
+                "configMapKeyRef": {"name": receipt, "key": "client-id"},
+            })
+            job = docs["Job", name]
+            self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
+            self.assertEqual(job["spec"]["template"]["spec"]["serviceAccountName"], "iori-oauth-initializer")
+            self.assertFalse(docs["ConfigMap", receipt].get("data"))
+        self.assert_receipt_permissions(docs)
+
+        assignment = pod(docs, "Deployment", "iori-controller")
+        self.assertIn("tls-controller", secret_sources(assignment, "material"))
+        acl = pod(docs, "Deployment", "iori-acl-controller")
+        self.assertIn("tls-iori-projection-reconcile-metadata", secret_sources(acl, "material"))
+        self.assertEqual(volumes(acl)["openbao-readback"]["configMap"]["name"], PROFILE)
+        self.assertFalse(docs["ConfigMap", PROFILE].get("data"))
+        auditor = pod(docs, "Job", CONTROLLER)
+        agent, = auditor["initContainers"]
+        self.assertEqual((agent["name"], agent["restartPolicy"]), ("openbao-agent", "Always"))
+        self.assertEqual(auditor["serviceAccountName"], CONTROLLER)
+        self.assertEqual(volumes(auditor)["agent-auth"]["projected"]["sources"], [
+            {"serviceAccountToken": {"audience": f"iori://kind/{CONTROLLER}", "expirationSeconds": 600, "path": "token"}},
+        ])
+
+        proxy = pod(docs, "Deployment", "iori-proxy")
+        self.assert_key_agent(docs, proxy, "iori-proxy-reader")
+        for volume, leaf in (
+            ("registry", "tls-registry-owner"), ("postgres-wal", "tls-wal-owner"),
+            ("vault-projection-proof", "tls-projection-proof"), ("openbao-user", "tls-vault-route"),
+            ("openbao-workload", "tls-workload-guard"), ("workload-delivery", "tls-workload-delivery"),
+            ("installation-observation", "tls-workload-observer"), ("installation-observation", "tls-workload-readback"),
+        ):
+            with self.subTest(volume=volume, leaf=leaf):
+                self.assertIn(leaf, secret_sources(proxy, volume))
+        proxy_labels = docs["Deployment", "iori-proxy"]["spec"]["template"]["metadata"]["labels"]
+        for name in ("iori-registry-owner", "iori-wal-owner", "iori-vault-route", "iori-vault-projection-proof",
+                     "iori-workload-delivery-owner", "iori-vault-workload-route", "iori-workload-fence-readback",
+                     "iori-workload-observer", "iori-workload-readback"):
+            with self.subTest(service=name):
+                service_selector = docs["Service", name]["spec"]["selector"]
+                self.assertTrue(service_selector)
+                self.assertLessEqual(service_selector.items(), proxy_labels.items())
+
+
+def load_tests(loader, _tests, _pattern):
+    return unittest.TestSuite(BaoInstallTests(name) for name in loader.getTestCaseNames(BaoInstallTests)
+                              if name in BaoInstallTests.__dict__)
+
+
+if __name__ == "__main__":
+    unittest.main()

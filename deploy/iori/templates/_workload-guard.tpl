@@ -112,6 +112,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
     (hasKey ($walOwner.allowedCallers | default dict) $callerRole)) -}}
   {{- fail "proxy.workloadGuard requires the Kind Iori release, fence, projection proof and its own vaultWorkloadGuard WAL caller" -}}
 {{- end -}}
+{{- $bao := .Values.api.baoCertificates.enabled -}}
 {{- $dsn := "iori-vault-workload-guard-connection" -}}
 {{- $witnessDSN := "iori-workload-fence-reader-connection" -}}
 {{- $pgCA := "iori-postgres-ca" -}}
@@ -121,7 +122,8 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $guardRole := false -}}
 {{- range $roles -}}
   {{- if and (eq .name "iori_vault_workload_guard") (deepEqual .inRoles (list "iori_vault_route_runtime"))
-              (eq (dig "passwordSecret" "name" "" .) "iori-vault-workload-guard-login") -}}
+              (or (and $bao .disablePassword .login (empty .passwordSecret))
+                  (and (not $bao) (eq (dig "passwordSecret" "name" "" .) "iori-vault-workload-guard-login"))) -}}
     {{- $guardRole = true -}}
   {{- end -}}
 {{- end -}}
@@ -131,6 +133,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
     (has (dict "name" "iori-workload-plan-init" "key" "contract.sql") $dbRefs)) -}}
   {{- fail "proxy.workloadGuard requires the CNPG workload fence and plan contracts and the dedicated attempt-ledger role" -}}
 {{- end -}}
+{{- if not $bao -}}
 {{- range $secretName := list $dsn $witnessDSN -}}
   {{- $secret := lookup "v1" "Secret" $namespace $secretName -}}
   {{- if not (and $secret $secret.immutable (not $secret.metadata.deletionTimestamp) (get ($secret.data | default dict) "dsn")) -}}
@@ -140,6 +143,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $ca := lookup "v1" "Secret" $namespace $pgCA -}}
 {{- if not (and $ca (not $ca.metadata.deletionTimestamp) (get ($ca.data | default dict) "ca.crt")) -}}
   {{- fail "proxy.workloadGuard requires the installed PostgreSQL CA" -}}
+{{- end -}}
 {{- end -}}
 {{- $openbao := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $audience := printf "%s/workload" $openbao -}}
@@ -219,10 +223,36 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
     {{- fail "proxy.workloadGuard.materialFiles requires nonempty text in simple non-reserved files" -}}
   {{- end -}}
 {{- end -}}
+{{- $public := dict -}}
+{{- $sources := list -}}
+{{- $paths := list -}}
+{{- if $bao -}}
+  {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
+  {{- if or $files $guard.materialBinaryFiles (ne $cfg.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner")
+            (ne $cfg.proof.key.publicKey (get $pins "delivery-proof.ed25519"))
+            (ne $cfg.nativeObservation.witnessPublicKey (get $pins "workload-owner.ed25519")) -}}
+    {{- fail "the OpenBao workload guard requires the installed signing keys, workload delivery caller and no inline material" -}}
+  {{- end -}}
+  {{- $attempt := include "iori.baoAdapterDatabase" (dict "root" . "role" "vault-workload-guard" "mount" $mount) | fromJson -}}
+  {{- $witness := include "iori.baoAdapterDatabase" (dict "root" . "role" "workload-fence-reader" "mount" $mount "leaf" "witness-postgres" "sharedCA" true) | fromJson -}}
+  {{- $_ := set $files "attempt.dsn" $attempt.dsn -}}
+  {{- $_ := set $files "witness.dsn" $witness.dsn -}}
+  {{- $tls := include "iori.baoProxyTLS" (dict "root" .
+       "leaves" (dict "tls" "workload-guard" "guard-to-fence" "guard-to-fence" "guard-to-policy" "guard-to-policy"
+                      "guard-to-target" "guard-to-target" "guard-to-wal" "guard-to-wal" "iori-vault-workload-guard-edge" "iori-vault-workload-guard-edge")
+       "authorities" (dict "client-ca.crt" "route-client" "backend-servers-ca.crt" "backend-servers"
+                           "delivery-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray -}}
+  {{- range $source := $tls -}}
+    {{- range (coalesce $source.secret $source.configMap).items -}}{{- $paths = append $paths .path -}}{{- end -}}
+  {{- end -}}
+  {{- $sources = concat $attempt.sources $witness.sources $tls -}}
+  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-workload-guard" -}}
+{{- else -}}
 {{- range list "tls.crt" "tls.key" "client-ca.crt" -}}
   {{- if not (hasKey $files .) -}}
     {{- fail "proxy.workloadGuard.materialFiles requires tls.crt, tls.key and client-ca.crt" -}}
   {{- end -}}
+{{- end -}}
 {{- end -}}
 {{- $files = mergeOverwrite $files $zot.files -}}
 {{- $_ := set $cfg "nativeObservation" (include "iori.nativeWorkloadObservation" (dict "root" . "config" $cfg.nativeObservation "mount" $mount "wal" $cfg.wal) | fromJson) -}}
@@ -230,11 +260,13 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $materialConfig := deepCopy $cfg -}}
 {{- $_ := unset $materialConfig.nativeObservation.registry "bearerTokenFile" -}}
 {{- include "iori.nativeWorkloadMaterialPaths" (dict "value" $materialConfig "mount" $mount
-    "paths" (concat (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
-{{- $sources := list
+    "paths" (concat $paths (keys $files) (without $reserved "config.json" "zot-password" "zot-registry-token"))) -}}
+{{- if not $bao -}}
+{{- $sources = list
     (dict "secret" (dict "name" $dsn "items" (list (dict "key" "dsn" "path" "attempt.dsn"))))
     (dict "secret" (dict "name" $witnessDSN "items" (list (dict "key" "dsn" "path" "witness.dsn"))))
     (dict "secret" (dict "name" $pgCA "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt")))) -}}
+{{- end -}}
 {{- $sources = concat $sources $zot.projectedSources -}}
 {{- $api := include "iori.kubernetesAPI" .Values.proxy.fence.kubernetes | fromJson -}}
 {{- $egress := $api.egress -}}
@@ -257,6 +289,6 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- end -}}
   {{- $egress = append $egress (dict "to" (list $target) "ports" $ports) -}}
 {{- end -}}
-{{- dict "name" $name "mode" "openbao-workload" "image" .Values.proxy.image "revision" $walOwner.sourceRevision
-          "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true "egress" $egress | toJson -}}
+{{- merge $public (dict "name" $name "mode" "openbao-workload" "image" .Values.proxy.image "revision" $walOwner.sourceRevision
+          "mount" $mount "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true "egress" $egress) | toJson -}}
 {{- end -}}

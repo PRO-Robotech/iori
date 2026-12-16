@@ -7,8 +7,11 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
+	"slices"
 
 	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
@@ -16,17 +19,21 @@ import (
 type openBaoProjectionCertificateAuth struct {
 	AuthMount        string                           `json:"authMount"`
 	ServerSPKISHA256 string                           `json:"serverSpkiSha256"`
+	IssuerCAFile     *string                          `json:"issuerCAFile,omitempty"`
 	Metadata         openBaoProjectionCertificateRole `json:"metadata"`
 	ProfileRead      openBaoProjectionCertificateRole `json:"profileRead"`
+
+	readbackVersion int
 }
 
 type openBaoProjectionCertificateRole struct {
-	Role                 string `json:"role"`
-	Policy               string `json:"policy"`
-	EntityID             string `json:"entityId"`
-	CertificateFile      string `json:"certificateFile"`
-	KeyFile              string `json:"keyFile"`
-	certificatePEMSHA256 string
+	Role                  string `json:"role"`
+	Policy                string `json:"policy"`
+	EntityID              string `json:"entityId"`
+	CertificateFile       string `json:"certificateFile"`
+	KeyFile               string `json:"keyFile"`
+	certificatePEMSHA256  string
+	certificateSPKISHA256 string
 }
 
 func (v projectionOwnerVault) nativeCredentialFiles() []string {
@@ -46,11 +53,21 @@ func (c vaultProjectionOwnerConfig) loadOpenBaoProjectionCertificateAuth() (*vau
 	if err != nil || pin == ([sha256.Size]byte{}) {
 		return nil, errors.New("Vault projection certificate authentication requires an exact OpenBao SPKI pin")
 	}
-	metadata, err := p.Metadata.load()
+	var issuer *x509.CertPool
+	if (p.readbackVersion == 2) != (p.IssuerCAFile != nil) {
+		return nil, errors.New("OpenBao projection requires a trusted issuerCAFile exactly for a v2 readback")
+	}
+	if p.IssuerCAFile != nil {
+		issuer, err = loadOpenBaoProjectionIssuer(*p.IssuerCAFile)
+		if err != nil {
+			return nil, err
+		}
+	}
+	metadata, err := p.Metadata.load(issuer)
 	if err != nil {
 		return nil, err
 	}
-	profileRead, err := p.ProfileRead.load()
+	profileRead, err := p.ProfileRead.load(issuer)
 	if err != nil {
 		return nil, err
 	}
@@ -103,7 +120,44 @@ func (c vaultProjectionOwnerConfig) projectionAuthorityTLS() []MTLS {
 	return peers
 }
 
-func (p openBaoProjectionCertificateRole) load() (vaultprojection.OpenBaoCertificateRole, error) {
+func (p *openBaoProjectionCertificateRole) bindReadback(version int, entity, pin string) {
+	p.EntityID = entity
+	if version == 2 {
+		p.certificateSPKISHA256 = pin
+	} else {
+		p.certificatePEMSHA256 = pin
+	}
+}
+
+func loadOpenBaoProjectionIssuer(path string) (*x509.CertPool, error) {
+	invalid := errors.New("OpenBao projection issuerCAFile requires one trusted PEM CA certificate")
+	raw, err := readMaterial(path, maxCertificateSize, false)
+	if err != nil {
+		return nil, invalid
+	}
+	start := []byte("-----BEGIN CERTIFICATE-----")
+	data := bytes.TrimSpace(raw)
+	if !bytes.HasPrefix(data, start) || bytes.Count(data, start) != 1 {
+		return nil, invalid
+	}
+	block, rest := pem.Decode(data)
+	if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, invalid
+	}
+	ca, err := x509.ParseCertificate(block.Bytes)
+	if err != nil || !ca.BasicConstraintsValid || !ca.IsCA || ca.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, invalid
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	return roots, nil
+}
+
+func (p openBaoProjectionCertificateRole) load(issuer *x509.CertPool) (vaultprojection.OpenBaoCertificateRole, error) {
+	invalid := errors.New("cannot load the Vault projection OpenBao certificate identity")
+	if (issuer != nil) != (p.certificateSPKISHA256 != "") || (issuer != nil && p.certificatePEMSHA256 != "") {
+		return vaultprojection.OpenBaoCertificateRole{}, invalid
+	}
 	var cert tls.Certificate
 	var err error
 	if p.certificatePEMSHA256 == "" {
@@ -112,9 +166,34 @@ func (p openBaoProjectionCertificateRole) load() (vaultprojection.OpenBaoCertifi
 		cert, err = p.loadPinnedPEM()
 	}
 	if err != nil || cert.Leaf == nil {
-		return vaultprojection.OpenBaoCertificateRole{}, errors.New("cannot load the Vault projection OpenBao certificate identity")
+		return vaultprojection.OpenBaoCertificateRole{}, invalid
+	}
+	if issuer != nil && !p.matchesPinnedSPKI(cert, issuer) {
+		return vaultprojection.OpenBaoCertificateRole{}, invalid
 	}
 	return vaultprojection.OpenBaoCertificateRole{Role: p.Role, Policy: p.Policy, EntityID: p.EntityID, Certificate: cert}, nil
+}
+
+func (p openBaoProjectionCertificateRole) matchesPinnedSPKI(cert tls.Certificate, issuer *x509.CertPool) bool {
+	leaf := cert.Leaf
+	pin, err := ownerFingerprint(p.certificateSPKISHA256)
+	if err != nil || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != pin || leaf.Subject.CommonName != p.Role ||
+		leaf.IsCA || leaf.KeyUsage&(x509.KeyUsageCertSign|x509.KeyUsageCRLSign) != 0 ||
+		leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 ||
+		!slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageClientAuth) {
+		return false
+	}
+	intermediates := x509.NewCertPool()
+	for _, der := range cert.Certificate[1:] {
+		intermediate, err := x509.ParseCertificate(der)
+		if err != nil || !intermediate.IsCA {
+			return false
+		}
+		intermediates.AddCert(intermediate)
+	}
+	_, err = leaf.Verify(x509.VerifyOptions{Roots: issuer, Intermediates: intermediates,
+		KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}})
+	return err == nil
 }
 
 func (p openBaoProjectionCertificateRole) loadPinnedPEM() (tls.Certificate, error) {

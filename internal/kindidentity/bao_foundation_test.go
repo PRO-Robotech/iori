@@ -84,6 +84,7 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	checkFoundationRole(t, plan[18:20], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
 	checkFoundationRole(t, plan[20:22], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{
 		"auth/k8s-kind/role/iori-oauth-initializer":                       `"read"`,
+		"auth/k8s-kind/role/openbao-authorization-controller":             `"read"`,
 		"platform-secrets/config":                                         `"read"`,
 		"auth/k8s-kind/role/iori-reader":                                  `"read"`,
 		"auth/k8s-kind/role/iori-initializer":                             `"read"`,
@@ -141,6 +142,10 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 		"auth/k8s-kind/role/bao-vault-projection-proof-signing":           `"read"`,
 		"auth/k8s-kind/role/bao-delivery-proof":                           `"read"`,
 		"auth/k8s-kind/role/bao-workload-owner":                           `"read"`,
+		"auth/k8s-kind/role/bao-iori-projection-proof-metadata":           `"read"`,
+		"auth/k8s-kind/role/bao-iori-projection-proof-profile":            `"read"`,
+		"auth/k8s-kind/role/bao-iori-projection-reconcile-metadata":       `"read"`,
+		"auth/k8s-kind/role/bao-iori-projection-reconcile-profile":        `"read"`,
 		"auth/k8s-kind/role/bao-iori-oauth-mint":                          `"read"`,
 		"auth/k8s-kind/role/bao-api":                                      `"read"`,
 		"auth/k8s-kind/role/bao-api-private":                              `"read"`,

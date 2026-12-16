@@ -1,0 +1,118 @@
+version: 1
+installationId: iori-mvp
+stateDirectory: /var/lib/iori-controller/journal
+pollInterval: 5s
+timeout: 3s
+iori:
+  accountId: {$ref: federation.accountId}
+  controllerId: {$ref: federation.serviceAccountId}
+  privateAudience: https://iori-api-private.prt-iori.svc.cluster.local:9443
+  connection:
+    origin: https://iori-api-private.prt-iori.svc.cluster.local:9443
+    peerUri: spiffe://iori-kind.local/owners/iori-api-private
+    tls:
+      caFile: /var/run/iori/controller/backend-servers-ca.crt
+      certificateFile: /var/run/iori/controller/controller.crt
+      keyFile: /var/run/iori/controller/controller.key
+  federatedCredential:
+    clientId: {$ref: federation.clientId}
+    maxTokenTtl: {$ref: federation.maxTokenTtl}
+    trustExpiresAt: {$ref: federation.trustExpiresAt}
+    kubernetes:
+      origin: {$ref: network.kubernetesOrigin}
+      issuer: https://kubernetes.default.svc.cluster.local
+      serviceAccount: iori-controller
+      caFile: /var/run/iori/kubernetes/ca.crt
+      tokenFile: /var/run/iori/kubernetes/token
+      timeout: 3s
+proofs:
+  audience: iori-assignment
+  keys:
+    - issuer: iori-workload-owner
+      keyId: v1
+      scopes:
+        - kind: workloads
+          mechanism: fenced_at_owner
+          targetId: initial-workload
+environments: []
+projectTemplates: []
+accountTemplate:
+  installationProjects: true
+  installationWorkload:
+    clusterId: iori-kind
+    dormantImage: {$ref: images.dormant}
+    kubernetesAudience: https://kubernetes.default.svc.cluster.local
+    identityTokenFile: /var/run/iori/kubernetes/identity-token
+    deploymentTokenFile: /var/run/iori/kubernetes/deployment-token
+    nativeAdmission:
+      callerUri: {$ref: network.kubeAPIServerCallerUri}
+      listen:
+        address: :9444
+        certificateFile: /var/run/iori/controller/native-admission.crt
+        clientCAFile: /var/run/iori/controller/kube-apiserver-client-ca.crt
+        keyFile: /var/run/iori/controller/native-admission.key
+    ordinaryStatus:
+      observer:
+        origin: https://iori-workload-observer.prt-iori.svc.cluster.local
+        peerUri: spiffe://iori/workload-observer/server
+        tls:
+          caFile: /var/run/iori/controller/workload-status-ca.crt
+          certificateFile: /var/run/iori/controller/workload-observer-client.crt
+          keyFile: /var/run/iori/controller/workload-observer-client.key
+      readback:
+        origin: https://iori-workload-readback.prt-iori.svc.cluster.local
+        peerUri: spiffe://iori/workload-readback/server
+        tls:
+          caFile: /var/run/iori/controller/workload-status-ca.crt
+          certificateFile: /var/run/iori/controller/workload-readback-client.crt
+          keyFile: /var/run/iori/controller/workload-readback-client.key
+  owners:
+    - kind: workloads
+      targetId: initial-workload
+      workloadComponentId: app
+      embeddedWorkload:
+        kubernetesTokenFile: /var/run/iori/kubernetes/effect-token
+        localPlan:
+          profileId: protected
+          material:
+            clusterId: iori-kind
+            ioriKvMount: iori-kv
+            issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+            kanameOrigin: https://kaname.prt-kaname.svc.cluster.local:9096
+            kubernetes:
+              origin: {$ref: network.kubernetesOrigin}
+              caFile: /var/run/iori/kubernetes/ca.crt
+            protectedOwnerCaDigest: {$ref: pins.workloadDeliveryCA}
+            protectedOwnerOrigin: https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
+            subjects: {}
+            vaultOrigin: https://openbao.prt-openbao.svc.cluster.local:8200
+          preparation:
+            profileDigest: {$ref: workload.profileDigest}
+            protectedOwnerCaFile: /var/run/iori/controller/backend-servers-ca.crt
+            subjectTokenAudience: urn:iori:workload
+            vaultAudience: https://openbao.prt-openbao.svc.cluster.local:8200/workload
+            policyOwner:
+              origin: https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443
+              peerUri: spiffe://iori-kind.local/owners/iori-vault-projection-proof
+              tls:
+                caFile: /var/run/iori/controller/backend-servers-ca.crt
+                certificateFile: /var/run/iori/controller/controller-plan-policy.crt
+                keyFile: /var/run/iori/controller/controller-plan-policy.key
+        render:
+          carrierImage: {$ref: images.carrier}
+          readOnlyRootFilesystem: true
+          runAsGroup: 1000
+          runAsUser: 1000
+        signer:
+          issuer: iori-workload-owner
+          keyId: v1
+        wal:
+          profile: kind-single-node
+          timeout: 3s
+          owner:
+            origin: https://iori-wal-owner.prt-iori.svc.cluster.local:443
+            peerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+            tls:
+              caFile: /var/run/iori/controller/backend-servers-ca.crt
+              certificateFile: /var/run/iori/controller/controller-wal.crt
+              keyFile: /var/run/iori/controller/controller-wal.key

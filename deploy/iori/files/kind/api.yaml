@@ -1,0 +1,279 @@
+cliLogin:
+  primary:
+    allowedAcrs:
+    - '2'
+    - '3'
+    kaname:
+      audience: https://iori-api.prt-iori.svc.cluster.local
+      iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+      inspectionTls:
+        caFile: /var/run/iori/api/kaname-ca.crt
+        certificateFile: /var/run/iori/api/iori-api-public-edge.crt
+        keyFile: /var/run/iori/api/iori-api-public-edge.key
+      introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+      oauthCaFile: /var/run/iori/api/kaname-ca.crt
+      origin: https://kaname.prt-kaname.svc.cluster.local:9096
+      timeout: 3s
+      useIssuerJwks: true
+    origin: https://iori-api.prt-iori.svc.cluster.local
+  registration:
+    allowedAcrs:
+    - '2'
+    - '3'
+    kaname:
+      audience: https://kaname.prt-kaname.svc.cluster.local:9096
+      iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+      inspectionTls:
+        caFile: /var/run/iori/api/kaname-ca.crt
+        certificateFile: /var/run/iori/api/iori-api-public-edge.crt
+        keyFile: /var/run/iori/api/iori-api-public-edge.key
+      introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+      oauthCaFile: /var/run/iori/api/kaname-ca.crt
+      origin: https://kaname.prt-kaname.svc.cluster.local:9096
+      timeout: 3s
+      useIssuerJwks: true
+    origin: https://iori-registration-login.prt-iori.svc.cluster.local
+  revisionApiCaFile: /var/run/iori/api/public-gateway-ca.crt
+  vault:
+    allowedAcrs:
+    - '2'
+    - '3'
+    kaname:
+      audience: https://openbao.prt-openbao.svc.cluster.local:8200
+      iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+      inspectionTls:
+        caFile: /var/run/iori/api/kaname-ca.crt
+        certificateFile: /var/run/iori/api/iori-api-vault-edge.crt
+        keyFile: /var/run/iori/api/iori-api-vault-edge.key
+      introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+      oauthCaFile: /var/run/iori/api/kaname-ca.crt
+      origin: https://kaname.prt-kaname.svc.cluster.local:9096
+      timeout: 3s
+      useIssuerJwks: true
+    origin: https://iori-vault-portal.prt-iori.svc.cluster.local
+database:
+  caFile: /var/run/iori/api/pg-ca.crt
+  dsnFile: /var/run/iori/api/runtime.dsn
+installationId: iori-mvp
+maintenance:
+  listen:
+    address: 127.0.0.1:10443
+    certificateFile: /var/run/iori/api/api-maintenance.crt
+    clientCAFile: /var/run/iori/api/maintenance-client-ca.crt
+    keyFile: /var/run/iori/api/api-maintenance.key
+  operatorTrustDomain: iori-kind.local
+ops:
+  address: 0.0.0.0:8081
+platform:
+  evidence:
+    owners:
+      initial-workload:
+        origin: https://iori-workload-fence-readback.prt-iori.svc.cluster.local:443
+        peerUri: spiffe://iori-kind.local/owners/iori-workload-fence-readback
+        tls:
+          caFile: /var/run/iori/api/backend-servers-ca.crt
+          certificateFile: /var/run/iori/api/api-to-fence.crt
+          keyFile: /var/run/iori/api/api-to-fence.key
+    parallelOwners: 1
+    targets:
+    - kind: workloads
+      ownerId: initial-workload
+      targetId: initial-workload
+    timeout: 3s
+    initialWorkloadReadback:
+      clusterId: iori-kind
+      owner:
+        origin: https://iori-workload-readback.prt-iori.svc.cluster.local
+        peerUri: spiffe://iori/workload-readback/server
+        tls:
+          caFile: /var/run/iori/api/workload-status-ca.crt
+          certificateFile: /var/run/iori/api/workload-readback-client.crt
+          keyFile: /var/run/iori/api/workload-readback-client.key
+  placement:
+    initialWorkload:
+      accountId: {$ref: federation.accountId}
+      controllerId: {$ref: federation.serviceAccountId}
+      controllerPeerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller
+      workloadTargetId: initial-workload
+    timeout: 3s
+  references:
+    databases:
+      emptyCatalog: true
+    routes:
+      emptyCatalog: true
+  registry:
+    defaultProfileId: amd64
+    environmentProfiles: []
+    profiles:
+      amd64:
+        platforms:
+        - linux/amd64
+    registries:
+      zot.prt-zot.svc.cluster.local:5000:
+        endpoint: https://iori-registry-owner.prt-iori.svc.cluster.local:443/v1/check-manifest
+        id: zot
+        peerUri: spiffe://iori-kind.local/owners/iori-registry-owner
+        tls:
+          caFile: /var/run/iori/api/backend-servers-ca.crt
+          certificateFile: /var/run/iori/api/api-to-registry.crt
+          keyFile: /var/run/iori/api/api-to-registry.key
+    timeout: 3s
+  vault:
+    authMode: protected-oauth
+    caller: spiffe://iori-kind.local/api/vault-projection-proof
+    kvMount: iori-kv
+    metadataKey:
+      issuer: iori-kind-api-route-proof
+      keyId: installation-v1
+      seedFile: /var/run/iori/api/api-route-proof.seed
+    namespace: ''
+    origin: https://openbao.prt-openbao.svc.cluster.local:8200
+    profileDigest: {$ref: openBao.humanProfileDigest}
+    protected:
+      clientBindings: {}
+      kaname:
+        audience: https://openbao.prt-openbao.svc.cluster.local:8200
+        iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+        introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+        timeout: 3s
+        tls:
+          caFile: /var/run/iori/api/kaname-ca.crt
+          certificateFile: /var/run/iori/api/iori-api-vault-edge.crt
+          keyFile: /var/run/iori/api/iori-api-vault-edge.key
+      projectionAudience: iori-kind-vault-projection
+      proofAudience: iori-kind-vault-route
+      route:
+        owner:
+          origin: https://iori-vault-route.prt-iori.svc.cluster.local:443
+          peerUri: spiffe://iori-kind.local/owners/iori-vault-route
+          tls:
+            caFile: /var/run/iori/api/backend-servers-ca.crt
+            certificateFile: /var/run/iori/api/api-to-route.crt
+            keyFile: /var/run/iori/api/api-to-route.key
+        timeout: 3s
+    roleKey:
+      issuer: iori-kind-vault-projection-proof-signing
+      keyId: installation-v1
+      publicKey: {$ref: signing.vaultProjectionProof}
+    roleOwner:
+      owner:
+        origin: https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443
+        peerUri: spiffe://iori-kind.local/owners/iori-vault-projection-proof
+        tls:
+          caFile: /var/run/iori/api/backend-servers-ca.crt
+          certificateFile: /var/run/iori/api/api-to-proof.crt
+          keyFile: /var/run/iori/api/api-to-proof.key
+      timeout: 3s
+    timeout: 3s
+  wal:
+    owner:
+      origin: https://iori-wal-owner.prt-iori.svc.cluster.local:443
+      peerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+      tls:
+        caFile: /var/run/iori/api/backend-servers-ca.crt
+        certificateFile: /var/run/iori/api/api-to-wal.crt
+        keyFile: /var/run/iori/api/api-to-wal.key
+    profile: kind-single-node
+    timeout: 3s
+private:
+  address: :9443
+  certificateFile: /var/run/iori/api/api-private.crt
+  clientCAFile: /var/run/iori/api/controller-client-ca.crt
+  keyFile: /var/run/iori/api/api-private.key
+public:
+  address: :8443
+  certificateFile: /var/run/iori/api/api.crt
+  keyFile: /var/run/iori/api/api.key
+runtime:
+  assignmentProof:
+    audience: iori-assignment
+    keys:
+    - issuer: iori-workload-owner
+      keyId: v1
+      publicKey: {$ref: signing.workloadOwner}
+      scopes:
+      - kind: workloads
+        mechanism: fenced_at_owner
+        targetId: initial-workload
+  controllerDiscoveryPeers:
+  - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller
+  controllerProfilesFile: /var/run/iori/api/controller-profiles.json
+  kanameAuthorities:
+    descriptorFile: /var/run/iori/api/kaname-api.pb
+    descriptorSha256: {$ref: kaname.descriptorSha256}
+    registration:
+      address: kaname-internal.prt-kaname.svc.cluster.local:9091
+      peerUri: spiffe://kaname.local/ns/prt-kaname/sa/kaname
+      tls:
+        caFile: /var/run/iori/api/kaname-ca.crt
+        certificateFile: /var/run/iori/api/kaname-registration-reader.crt
+        keyFile: /var/run/iori/api/kaname-registration-reader.key
+    sourceRevision: {$ref: kaname.sourceRevision}
+  kanameIssuer: https://kaname.prt-kaname.svc.cluster.local:9096
+  privateKaname:
+    audience: https://iori-api-private.prt-iori.svc.cluster.local:9443
+    iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+    introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+    serviceAccountClients: {$ref: federation.serviceAccountClients}
+    timeout: 3s
+    tls:
+      caFile: /var/run/iori/api/kaname-ca.crt
+      certificateFile: /var/run/iori/api/iori-api-private-edge.crt
+      keyFile: /var/run/iori/api/iori-api-private-edge.key
+  publicKaname:
+    audience: https://iori-api.prt-iori.svc.cluster.local
+    iamAddress: kaname-internal.prt-kaname.svc.cluster.local:9091
+    introspectionUrl: https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect
+    timeout: 3s
+    tls:
+      caFile: /var/run/iori/api/kaname-ca.crt
+      certificateFile: /var/run/iori/api/iori-api-public-edge.crt
+      keyFile: /var/run/iori/api/iori-api-public-edge.key
+  registration:
+    nativeOnly: true
+  workloadEnrollment:
+    clusterId: iori-kind
+    kanameRestCaFile: /var/run/iori/api/kaname-ca.crt
+    kanameRestOrigin: https://kaname.prt-kaname.svc.cluster.local:9098
+    vaultAudience: https://openbao.prt-openbao.svc.cluster.local:8200/workload
+shutdownTimeout: 15s
+vaultProjectionAuthority:
+  callerUris:
+  - spiffe://iori-kind.local/vault-projection-proof/authority
+  - spiffe://iori-kind.local/vault-projection-reconcile/authority
+  - spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-runtime-reader
+  - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-runtime-reader
+  kaname:
+    address: kaname-internal.prt-kaname.svc.cluster.local:9091
+    peerUri: spiffe://kaname.local/ns/prt-kaname/sa/kaname
+    tls:
+      caFile: /var/run/iori/api/kaname-ca.crt
+      certificateFile: /var/run/iori/api/iori-api-projection-edge.crt
+      keyFile: /var/run/iori/api/iori-api-projection-edge.key
+  listen:
+    address: :11443
+    certificateFile: /var/run/iori/api/api-projection.crt
+    clientCAFile: /var/run/iori/api/candidate-client-ca.crt
+    keyFile: /var/run/iori/api/api-projection.key
+  nativeWorkloads:
+    callerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-runtime-reader
+    componentId: app
+    controllerSubjectId: {$ref: federation.serviceAccountId}
+    fence:
+      peerUri: spiffe://iori-kind.local/owners/iori-workload-fence-readback
+      tls:
+        caFile: /var/run/iori/api/backend-servers-ca.crt
+        certificateFile: /var/run/iori/api/api-to-fence.crt
+        keyFile: /var/run/iori/api/api-to-fence.key
+    profileDigest: {$ref: workload.profileDigest}
+    profileId: protected
+    proofCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-runtime-reader
+  projectEnrollments: []
+  projects: []
+  reconcilerUris:
+  - spiffe://iori-kind.local/vault-projection-reconcile/authority
+  timeout: 3s
+version: 1

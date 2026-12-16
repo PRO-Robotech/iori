@@ -48,10 +48,11 @@ type openBaoProjectionReadbackWorkload struct {
 }
 
 type openBaoProjectionReadbackRole struct {
-	Role                 string `json:"role"`
-	Policy               string `json:"policy"`
-	EntityID             string `json:"entityId"`
-	CertificatePEMSHA256 string `json:"certificatePemSha256"`
+	Role                  string  `json:"role"`
+	Policy                string  `json:"policy"`
+	EntityID              string  `json:"entityId"`
+	CertificatePEMSHA256  *string `json:"certificatePemSha256,omitempty"`
+	CertificateSPKISHA256 *string `json:"certificateSpkiSha256,omitempty"`
 }
 
 func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
@@ -59,6 +60,9 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	if vault.OpenBaoReadbackFile == "" {
 		if vault.OpenBaoReadbackSubjects != nil {
 			return errors.New("OpenBao readback subjects require a projected profile file")
+		}
+		if auth := vault.OpenBaoCertificateAuth; auth != nil && auth.IssuerCAFile != nil {
+			return errors.New("OpenBao projection issuerCAFile requires a v2 readback")
 		}
 		return nil
 	}
@@ -78,7 +82,7 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	}
 	digest := vaultkv.OpenBaoProfileDigest(c.projectionConfig().Endpoint, jwt.AuthMount, jwt.Role, jwt.RevisionDigest)
 	serverPin, pinErr := ownerFingerprint(readback.ServerSPKISHA256)
-	if readback.Version != 1 || !jwsv1.ValidID(c.InstallationID) || readback.InstallationID != c.InstallationID ||
+	if (readback.Version != 1 && readback.Version != 2) || !jwsv1.ValidID(c.InstallationID) || readback.InstallationID != c.InstallationID ||
 		digest == "" || digest != vault.ProfileDigest || readback.ProfileDigest != digest ||
 		readback.AuthMount != openBaoProjectionReadbackMount || jwt.AuthMount == readback.AuthMount ||
 		!openBaoProjectionJWTAccessor.MatchString(readback.JWTMountAccessor) ||
@@ -86,13 +90,18 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 		readback.JWTMountAccessor == readback.JWTWorkloadMountAccessor || pinErr != nil || serverPin == ([sha256.Size]byte{}) {
 		return errors.New("OpenBao projection profile does not match the installed identity and JWT revision")
 	}
+	if (readback.Version == 2) != (auth.IssuerCAFile != nil) ||
+		(auth.IssuerCAFile != nil && !validMaterialPath(*auth.IssuerCAFile)) {
+		return errors.New("OpenBao projection requires a trusted issuerCAFile exactly for a v2 readback")
+	}
 
 	ids := make(map[string]bool)
 	entities, aliases, err := readback.subjectIdentities(vault.OpenBaoReadbackSubjects, ids)
 	if err != nil {
 		return err
 	}
-	if err := readback.validateWorkloads(ids); err != nil {
+	pins, err := readback.validateWorkloads(ids)
+	if err != nil {
 		return err
 	}
 	mode := "reconcile"
@@ -135,8 +144,9 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	}
 	vault.workloadOpenBao, vault.workloadClients = &workloadJWT, clients
 	auth.AuthMount, auth.ServerSPKISHA256 = readback.AuthMount, readback.ServerSPKISHA256
-	auth.Metadata.EntityID, auth.Metadata.certificatePEMSHA256 = workload.Metadata.EntityID, workload.Metadata.CertificatePEMSHA256
-	auth.ProfileRead.EntityID, auth.ProfileRead.certificatePEMSHA256 = workload.ProfileRead.EntityID, workload.ProfileRead.CertificatePEMSHA256
+	auth.readbackVersion = readback.Version
+	auth.Metadata.bindReadback(readback.Version, workload.Metadata.EntityID, pins[workload.Metadata.Role])
+	auth.ProfileRead.bindReadback(readback.Version, workload.ProfileRead.EntityID, pins[workload.ProfileRead.Role])
 	return nil
 }
 
@@ -186,25 +196,35 @@ func (r openBaoProjectionReadback) subjectIdentities(expected []string, ids map[
 	return entities, aliases, nil
 }
 
-func (r openBaoProjectionReadback) validateWorkloads(ids map[string]bool) error {
+func (r openBaoProjectionReadback) validateWorkloads(ids map[string]bool) (map[string]string, error) {
 	if len(r.Workloads) != 2 {
-		return errors.New("OpenBao projection profile requires proof and reconcile certificate roles")
+		return nil, errors.New("OpenBao projection profile requires proof and reconcile certificate roles")
 	}
 	fingerprints := make(map[string]bool, 4)
+	pins := make(map[string]string, 4)
 	for _, mode := range []string{"proof", "reconcile"} {
 		workload := r.Workloads[mode]
 		for i, role := range []openBaoProjectionReadbackRole{workload.Metadata, workload.ProfileRead} {
 			purpose := [...]string{"metadata", "profile"}[i]
 			expected := "iori-projection-" + mode + "-" + purpose
-			pin, err := ownerFingerprint(role.CertificatePEMSHA256)
-			if role.Role != expected || role.Policy != expected || err != nil || pin == ([sha256.Size]byte{}) ||
-				fingerprints[role.CertificatePEMSHA256] || !claimOpenBaoReadbackID(ids, role.EntityID) {
-				return errors.New("OpenBao projection profile requires four distinct pinned certificate roles")
+			fingerprint := role.CertificatePEMSHA256
+			unexpected := role.CertificateSPKISHA256
+			if r.Version == 2 {
+				fingerprint, unexpected = unexpected, fingerprint
 			}
-			fingerprints[role.CertificatePEMSHA256] = true
+			if fingerprint == nil || unexpected != nil {
+				return nil, errors.New("OpenBao projection certificate pin must match the readback version")
+			}
+			pin, err := ownerFingerprint(*fingerprint)
+			if role.Role != expected || role.Policy != expected || err != nil || pin == ([sha256.Size]byte{}) ||
+				fingerprints[*fingerprint] || !claimOpenBaoReadbackID(ids, role.EntityID) {
+				return nil, errors.New("OpenBao projection profile requires four distinct pinned certificate roles")
+			}
+			fingerprints[*fingerprint] = true
+			pins[role.Role] = *fingerprint
 		}
 	}
-	return nil
+	return pins, nil
 }
 
 func claimOpenBaoReadbackID(ids map[string]bool, id string) bool {

@@ -75,3 +75,32 @@ data:
       - {key: tls.crt, path: postgres-client.crt}
       - {key: tls.key, path: postgres-client.key}
 {{- end -}}
+
+{{- define "iori.baoAdapterDatabase" -}}
+{{- $root := .root -}}
+{{- $roles := dict "vault-route" "iori_vault_route_runtime" "vault-workload-guard" "iori_vault_route_runtime"
+                   "vault-projection-proof" "iori_vault_projection_reader" "vault-projection-reconcile" "iori_vault_projection_runtime"
+                   "workload-fence-reader" "" "workload-readback" "iori_workload_readback_runtime" -}}
+{{- if not (and (hasKey $roles .role) (include "iori.apiPostgresCertificateAuthentication" $root)) -}}
+  {{- fail "the OpenBao adapter requires a known CNPG mTLS role" -}}
+{{- end -}}
+{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" "prt-iori" "iori-postgres" -}}
+{{- $user := printf "iori_%s" (.role | replace "-" "_") -}}
+{{- $grant := get $roles .role -}}
+{{- $member := dict -}}
+{{- range $r := $cluster.spec.managed.roles -}}
+  {{- if eq $r.name $user -}}{{- $member = $r -}}{{- end -}}
+{{- end -}}
+{{- if not (and $member.login $member.disablePassword (empty $member.passwordSecret)
+                (not (or $member.superuser $member.createrole $member.createdb $member.replication $member.bypassrls))
+                (or (and $grant (deepEqual $member.inRoles (list $grant))) (and (not $grant) (empty $member.inRoles) (not $member.inherit)))) -}}
+  {{- fail (printf "expected the installed certificate-only CNPG role and grants for %s" $user) -}}
+{{- end -}}
+{{- $leaf := .leaf | default "postgres-client" -}}
+{{- $dsn := printf "postgresql://%s@iori-postgres-rw.prt-iori.svc:5432/iori?sslmode=verify-full&sslcert=%s/%s.crt&sslkey=%s/%s.key" $user .mount $leaf .mount $leaf -}}
+{{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" (dict $leaf (printf "iori-postgres-%s" .role))) | fromJsonArray -}}
+{{- if not .sharedCA -}}
+  {{- $sources = append $sources (dict "configMap" (dict "name" "bao-certificates-trust" "items" (list (dict "key" "iori-postgres.anchor.crt" "path" "postgres-ca.crt")))) -}}
+{{- end -}}
+{{- dict "dsn" $dsn "sources" $sources | mustToJson -}}
+{{- end -}}

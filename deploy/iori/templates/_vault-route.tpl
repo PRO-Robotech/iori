@@ -36,10 +36,15 @@ true
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
 {{- $intake := dict "name" "iori-vault-route-ledger-init" "key" "attempts.sql" -}}
 {{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
+{{- $bao := .Values.api.baoCertificates.enabled -}}
+{{- if $bao -}}
+  {{- if not (has $intake $dbRefs) -}}{{- fail "vaultRoute requires the installed CNPG attempt ledger" -}}{{- end -}}
+{{- else -}}
 {{- $connection := lookup "v1" "Secret" $namespace "iori-vault-route-connection" -}}
 {{- if not (and (has $intake $dbRefs) $connection $connection.immutable (get ($connection.data | default dict) "dsn")
                 (not $connection.metadata.deletionTimestamp)) -}}
 {{- fail "vaultRoute requires the CNPG attempt ledger and its dedicated immutable DSN" -}}
+{{- end -}}
 {{- end -}}
 {{- $configText := required "vaultRoute.configurationJSON is required" $route.configurationJSON -}}
 {{- $config := mustFromJson $configText -}}
@@ -87,10 +92,21 @@ true
   {{- fail "vaultRoute.materialFiles must provide named text materials distinct from its projected files" -}}
   {{- end -}}
 {{- end -}}
+{{- $public := dict -}}
+{{- if $bao -}}
+  {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
+  {{- if or $files $route.materialBinaryFiles (not $cliLogin.openBao)
+            (ne $config.proof.key.publicKey (get $pins "api-route-proof.ed25519"))
+            (ne $config.projection.key.publicKey (get $pins "vault-projection-proof-signing.ed25519")) -}}
+    {{- fail "OpenBao vaultRoute requires the installed signing keys, public OAuth receipts and no inline materials" -}}
+  {{- end -}}
+  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-vault-route" -}}
+{{- else -}}
 {{- range list "tls.crt" "tls.key" "client-ca.crt" -}}
   {{- if not (hasKey $files .) -}}
     {{- fail "vaultRoute.materialFiles requires tls.crt, tls.key and client-ca.crt" -}}
   {{- end -}}
+{{- end -}}
 {{- end -}}
 {{- if or (hasKey $config.proof "bodyKeyId") (hasKey $config.proof "bodyKeyFile") -}}
   {{- fail "the OpenBao Vault route key owns proof.bodyKeyId and proof.bodyKeyFile" -}}
@@ -102,9 +118,19 @@ true
                 "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount)) -}}
 {{- $_ := set $config "database" (dict "dsnFile" (printf "%s/route.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- $_ := set $config.vault "caFile" (printf "%s/openbao-ca.crt" $mount) -}}
-{{- $sources := list (dict "secret" (dict "name" "iori-vault-route-connection" "items" (list (dict "key" "dsn" "path" "route.dsn"))))
+{{- $sources := list -}}
+{{- if $bao -}}
+  {{- $db := include "iori.baoAdapterDatabase" (dict "root" . "role" "vault-route" "mount" $mount) | fromJson -}}
+  {{- $_ := set $files "route.dsn" $db.dsn -}}
+  {{- $sources = concat $db.sources (include "iori.baoProxyTLS" (dict "root" .
+       "leaves" (dict "tls" "vault-route" "route-to-proof" "route-to-proof" "route-to-wal" "route-to-wal" "iori-vault-route-edge" "iori-vault-route-edge")
+       "authorities" (dict "client-ca.crt" "route-client" "backend-servers-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray) -}}
+  {{- $sources = append $sources (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
+{{- else -}}
+{{- $sources = list (dict "secret" (dict "name" "iori-vault-route-connection" "items" (list (dict "key" "dsn" "path" "route.dsn"))))
     (dict "secret" (dict "name" (printf "%s-ca" .Values.postgresql.name) "items" (list (dict "key" "ca.crt" "path" "postgres-ca.crt"))))
     (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
+{{- end -}}
 {{- if $cliLogin -}}
   {{- range $mode := list "primary" "vault" -}}
     {{- $profile := get $cliLogin $mode -}}
@@ -137,7 +163,7 @@ true
                       "podSelector" (dict "matchLabels" $labels) -}}
   {{- $egress = append $egress (dict "to" (list $target) "ports" $ports) -}}
 {{- end -}}
-{{- dict "name" $name "namespace" $namespace "mode" "openbao-user" "mount" $mount
+{{- merge $public (dict "name" $name "namespace" $namespace "mode" "openbao-user" "mount" $mount
   "image" $image "revision" $revision "imagePullSecrets" $route.imagePullSecrets "config" $config "files" $files
-  "openBaoAgent" $agent "projectedSources" $sources "egress" $egress | toJson -}}
+  "openBaoAgent" $agent "projectedSources" $sources "egress" $egress) | toJson -}}
 {{- end -}}

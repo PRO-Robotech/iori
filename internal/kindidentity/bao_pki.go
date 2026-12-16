@@ -90,6 +90,10 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "vault-projection-proof-signing", namespace: "prt-iori", authority: "iori-signing", commonName: "vault-projection-proof-signing", ed25519: true},
 	{name: "delivery-proof", namespace: "prt-iori", authority: "iori-signing", commonName: "delivery-proof", ed25519: true},
 	{name: "workload-owner", namespace: "prt-iori", authority: "iori-signing", commonName: "workload-owner", ed25519: true},
+	{name: "iori-projection-proof-metadata", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-proof-metadata"},
+	{name: "iori-projection-proof-profile", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-proof-profile"},
+	{name: "iori-projection-reconcile-metadata", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-reconcile-metadata"},
+	{name: "iori-projection-reconcile-profile", namespace: "prt-iori", authority: "projection-client", commonName: "iori-projection-reconcile-profile"},
 	{name: "iori-oauth-mint", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"},
 	{name: "api", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-api.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-api"},
 	{name: "api-private", namespace: "prt-iori", authority: "backend-servers", dns: []string{"iori-api-private.prt-iori.svc.cluster.local"}, uri: "spiffe://iori-kind.local/owners/iori-api-private"},
@@ -392,7 +396,7 @@ func (b baoClient) configureKindPKILeaf(ctx context.Context, token, mount string
 		"allow_bare_domains": len(domains) != 0, "allowed_domains": domains, "allowed_domains_template": false,
 		"allow_subdomains": false, "allow_glob_domains": false, "allow_wildcard_certificates": false, "enforce_hostnames": !role.databaseUser,
 		"allow_ip_sans": role.ip != "", "allowed_uri_sans": uris, "allowed_uri_sans_template": false, "allowed_other_sans": []string{},
-		"server_flag": len(role.dns) != 0, "client_flag": role.dualTLS || len(role.dns) == 0 && (role.uri != "" || role.databaseUser), "code_signing_flag": false, "email_protection_flag": false,
+		"server_flag": len(role.dns) != 0, "client_flag": role.dualTLS || len(role.dns) == 0 && (role.uri != "" || role.databaseUser || role.authority == "projection-client"), "code_signing_flag": false, "email_protection_flag": false,
 		"basic_constraints_valid_for_non_ca": true, "generate_lease": false, "not_before_bound": "forbid", "not_after_bound": "forbid",
 	}, nil); err != nil {
 		return err

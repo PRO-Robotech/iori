@@ -1,0 +1,42 @@
+version: 1
+installationId: iori-mvp
+timeout: 3s
+candidateAuthority:
+  origin: https://iori-api-projection.prt-iori.svc.cluster.local:11443
+  peerUri: spiffe://iori-kind.local/owners/iori-api-projection
+runtimeBindingAuthority:
+  origin: https://iori-api-projection.prt-iori.svc.cluster.local:11443
+  peerUri: spiffe://iori-kind.local/owners/iori-api-projection
+nativeWorkloads:
+  fence:
+    peerUri: spiffe://iori-kind.local/owners/iori-workload-fence-readback
+  render:
+    carrierImage: {$ref: images.carrier}
+    readOnlyRootFilesystem: true
+    runAsGroup: 1000
+    runAsUser: 1000
+  subjectTokenAudience: urn:iori:workload
+proof:
+  audience: iori-kind-vault-projection
+  callers:
+    - spiffe://iori-kind.local/api/vault-projection-proof
+    - spiffe://iori-kind.local/vault-route/vault-projection-proof
+  planPolicyCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-policy
+  signingKey:
+    issuer: iori-kind-vault-projection-proof-signing
+    keyId: installation-v1
+vault:
+  origin: https://openbao.prt-openbao.svc.cluster.local:8200
+  namespace: ''
+  kvMount: iori-kv
+  profileDigest: {$ref: openBao.humanProfileDigest}
+  openBao:
+    authMount: iori-kind
+    role: kaname
+    revisionDigest: {$ref: openBao.humanRevisionDigest}
+wal:
+  profile: kind-single-node
+  timeout: 3s
+  owner:
+    origin: https://iori-wal-owner.prt-iori.svc.cluster.local:443
+    peerUri: spiffe://iori-kind.local/owners/iori-wal-owner

@@ -84,6 +84,24 @@
 {{- fail "invalid WAL owner cluster, admission or installation identifier" -}}
 {{- end -}}
 {{- $files := $owner.materialFiles | default dict -}}
+{{- $public := dict -}}
+{{- if .Values.api.baoCertificates.enabled -}}
+  {{- if or (ne $workload "iori-proxy") (ne .Release.Name "iori") $files $owner.materialBinaryFiles (ne $caller "spiffe://iori-kind.local/api/wal") -}}
+    {{- fail "the OpenBao WAL listener requires iori-proxy with the installed API caller and cert-manager projections only" -}}
+  {{- end -}}
+  {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
+  {{- $leaf := dict "assignmentController" "controller-wal" "projectionProof" "proof-to-wal" "projectionReconciler" "reconcile-to-wal"
+                   "vaultRoute" "route-to-wal" "vaultWorkloadGuard" "guard-to-wal" "workloadFenceReadback" "fence-to-wal" -}}
+  {{- range $role, $identity := $additional -}}
+    {{- $pin := get $pins (printf "%s.spki.sha256" (get $leaf $role)) -}}
+    {{- if or (not $pin) (ne $pin $identity.spkiSha256) -}}
+      {{- fail (printf "WAL pin differs from the installed client for %s" $role) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $sources := include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "wal-owner")
+                   "authorities" (dict "client-ca.crt" "wal-client")) | fromJsonArray -}}
+  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-wal-owner" "projectedSources" $sources -}}
+{{- else -}}
 {{- $materialKeys := list "tls.crt" "tls.key" "client-ca.crt" -}}
 {{- if not (and (kindIs "map" $files) (eq (len $files) (len $materialKeys))) -}}
 {{- fail "walOwner.materialFiles must supply exactly tls.crt, tls.key and client-ca.crt" -}}
@@ -93,6 +111,7 @@
   {{- if not (and (kindIs "string" $material) (not (empty $material))) -}}
   {{- fail (printf "walOwner.materialFiles requires nonempty text in %s" $key) -}}
   {{- end -}}
+{{- end -}}
 {{- end -}}
 {{- range .Values.components -}}
   {{- if and (eq .metadata.name $name) (has .kind (list "Deployment" "Service" "NetworkPolicy" "Role" "RoleBinding")) -}}
@@ -241,12 +260,12 @@
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
 {{- $egress := append $api.egress (dict "to" (list $postgresPeer) "ports" (list (dict "port" 5432 "protocol" "TCP"))) -}}
-{{- dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
+{{- merge $public (dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
           "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
           "config" $config "files" $files "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
           "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes
           "certificateAuthentication" $certificateAuthentication
-          "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
+          "ingressPeers" $ingressPeers "egress" $egress) | toJson -}}
 {{- end -}}
 
 {{- define "iori.walGenesisContainer" -}}

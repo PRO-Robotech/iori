@@ -22,7 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|install-kaname-hook> | iori-adapter <verify-bao-certificates|wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile> NAMESPACE | iori-adapter kaname-serve serve"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook> | iori-adapter <verify-bao-certificates|wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile> NAMESPACE | iori-adapter kaname-serve serve"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -73,6 +73,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = kindidentity.VerifyBaoCertificates(attempt, args[1])
 		}
 		if err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
+	if mode == "openbao-authorization-controller" {
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, usage)
+			return 2
+		}
+		attempt, cancel := context.WithTimeout(ctx, 9*time.Minute)
+		defer cancel()
+		if err := kindidentity.AuthorizeOpenBaoApps(attempt); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

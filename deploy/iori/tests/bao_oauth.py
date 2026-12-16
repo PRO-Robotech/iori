@@ -10,8 +10,8 @@ import unittest
 import yaml
 
 import proxy as fixture
-from api_postgres import CERTIFICATES, CLUSTER_PATH
-from cold_install_values import OPENBAO_CA
+from api_postgres import CLUSTER_PATH
+from bao_materials import install_bao_adapter_materials
 
 
 ACCOUNT = "iori-oauth-initializer"
@@ -53,21 +53,23 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         options["postgres"] = {"enabled": True}
         values["api"].update(baoCertificates={"enabled": True}, generateRuntimeKeys=True, replicas=2)
 
+        pins = install_bao_adapter_materials(self, values)
+        values["routeReference"] = {"enabled": False}
+        values["vaultProjection"] = {"enabled": False}
+        values["walOwner"]["allowedCallers"] = {"vaultRoute": {
+            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route",
+            "spkiSha256": pins["route-to-wal.spki.sha256"],
+        }}
+        values["vaultRoute"]["materialFiles"] = {}
+        route = json.loads(values["vaultRoute"]["configurationJSON"])
+        route["proof"]["key"] = {"publicKey": pins["api-route-proof.ed25519"]}
+        route["projection"]["key"] = {"publicKey": pins["vault-projection-proof-signing.ed25519"]}
+        values["vaultRoute"]["configurationJSON"] = json.dumps(route)
         spec = self.server.documents[CLUSTER_PATH]["spec"]
-        spec["certificates"] = deepcopy(CERTIFICATES)
-        spec["bootstrap"]["initdb"]["secret"] = {"name": "iori-cnpg-owner"}
-        role = next(role for role in spec["managed"]["roles"] if role["name"] == "iori_api")
-        role.pop("passwordSecret")
-        role["disablePassword"] = True
-        self.add_installed_resource("ConfigMap", {
-            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
-            "metadata": {"name": "bao-certificates-trust", "namespace": fixture.NAMESPACE,
-                         "labels": {"app.kubernetes.io/managed-by": "Helm"}},
-            "data": {name + ".ca.crt": OPENBAO_CA for name in (
-                "kaname-server", "public-gateway", "backend-servers", "candidate-client",
-                "controller-client", "operator-client", "workload-status",
-            )},
-        }, "bao-certificates")
+        spec["managed"]["roles"] = [role for role in spec["managed"]["roles"] if role["name"] != "iori_vault_route"]
+        spec["managed"]["roles"].append({
+            "name": "iori_vault_route", "login": True, "disablePassword": True, "inRoles": ["iori_vault_route_runtime"],
+        })
 
         deployment = self.server.documents["/apis/apps/v1/namespaces/prt-kaname/deployments/kaname"]
         deployment["metadata"]["uid"] = fixture.UID

@@ -93,6 +93,10 @@ extraObjects:
             - protocol: TCP
               port: 8200
           from:
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: openbao-authorization-controller
+                  app.kubernetes.io/instance: iori
             - namespaceSelector:
                 matchLabels:
                   kubernetes.io/metadata.name: prt-kaname

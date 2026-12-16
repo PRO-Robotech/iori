@@ -1,0 +1,8 @@
+installationId: iori-mvp
+profiles:
+- accountId: {$ref: federation.accountId}
+  clientId: {$ref: federation.clientId}
+  installationProjects: true
+  peerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller
+  subjectId: {$ref: federation.subjectId}
+version: 1

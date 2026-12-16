@@ -39,6 +39,8 @@ type assignmentControllerConfig struct {
 	Environments     []assignmentControllerEnvironment     `json:"environments"`
 	ProjectTemplates []assignmentControllerProjectTemplate `json:"projectTemplates,omitempty"`
 	AccountTemplate  *assignmentControllerAccountTemplate  `json:"accountTemplate,omitempty"`
+
+	configFile string
 }
 
 type assignmentControllerIori struct {
@@ -158,6 +160,7 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	if err := decodeStrictJSON(raw, &cfg, "assignment controller configuration"); err != nil {
 		return nil, err
 	}
+	cfg.configFile = path
 	budget := cfg.Timeout.Value()
 	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||
 		budget <= 0 || budget > 30*time.Second || cfg.PollInterval.Value() < time.Second || cfg.PollInterval.Value() > time.Minute {
