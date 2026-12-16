@@ -33,7 +33,7 @@ func TestEnsureKindDatabaseClients(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			binding := KindDatabaseClientsConfig{
 				ClusterName: "iori-postgres", IntakeIdentity: intake,
-				Clients: []map[string]string{{"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}},
+				Clients: fullKindDatabaseClients(),
 			}
 			closed, opened := binding.policySpecs()
 			var puts atomic.Int32
@@ -97,6 +97,40 @@ func TestEnsureKindDatabaseClients(t *testing.T) {
 			err := EnsureKindDatabaseClients(t.Context(), binding, tc.open)
 			if puts.Load() != tc.puts || !errors.Is(err, tc.err) {
 				t.Fatalf("policy result = %v with %d updates; want %v with %d updates", err, puts.Load(), tc.err, tc.puts)
+			}
+		})
+	}
+}
+
+func fullKindDatabaseClients() []map[string]string {
+	return []map[string]string{
+		{"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"},
+		{"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"},
+		{"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy", "iori.pro-robotech.io/vault-route": "true"},
+		{"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy", "iori.pro-robotech.io/workload-fence-readback": "true"},
+		{"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy", "iori.pro-robotech.io/workload-guard": "true"},
+		{"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy", "iori.pro-robotech.io/vault-projection-proof": "true"},
+		{"app.kubernetes.io/name": "iori-acl-controller", "app.kubernetes.io/instance": "iori-acl-controller",
+			"app.kubernetes.io/component": "vault-projection-reconcile"},
+	}
+}
+
+func TestKindDatabaseClientLabels(t *testing.T) {
+	combined := fullKindDatabaseClients()
+	eighth := map[string]string{"app.kubernetes.io/name": "eighth", "app.kubernetes.io/instance": "eighth"}
+	for _, tc := range []struct {
+		name    string
+		clients []map[string]string
+		want    bool
+	}{
+		{"all seven installed clients", combined, true},
+		{"eight distinct clients", append(fullKindDatabaseClients(), eighth), false},
+		{"duplicate client within the limit", []map[string]string{combined[0], combined[1], combined[1]}, false},
+		{"missing API selector", combined[1:], false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validKindDatabaseClientLabels(tc.clients); got != tc.want {
+				t.Fatalf("validKindDatabaseClientLabels = %t, want %t", got, tc.want)
 			}
 		})
 	}

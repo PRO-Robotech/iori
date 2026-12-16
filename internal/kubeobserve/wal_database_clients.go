@@ -18,6 +18,8 @@ const (
 	kindDatabaseClients        = "iori-postgres-clients"
 	kindDatabaseClientsRelease = "iori"
 	maxKindDatabasePolicyBytes = 16 << 10
+	// The chart can install the API, controller, three proxy roles and two projection roles.
+	maxKindDatabaseClients = 7
 )
 
 var ErrDatabaseClientsClosed = errors.New("Kind PostgreSQL client policy is closed")
@@ -134,7 +136,7 @@ func (c KindDatabaseClientsConfig) decodePolicy(raw []byte) (genesisObject, json
 }
 
 func validKindDatabaseClientLabels(clients []map[string]string) bool {
-	if len(clients) == 0 || len(clients) > 5 ||
+	if len(clients) == 0 || len(clients) > maxKindDatabaseClients ||
 		!maps.Equal(clients[0], map[string]string{"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}) {
 		return false
 	}
