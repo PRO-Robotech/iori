@@ -36,6 +36,8 @@ Init ACL-синхронизатора проверяет эти ACL и дове�
 
 Включайте `projectionCertificateAuth.humanIdentityLookup: true` вместе с `humanTokenPolicies` JWT-профиля. При первой инициализации OpenBao подставляет фактический accessor `iori-kind` в ACL обоих читателей JWT-профиля. Проверка установки сверяет точный `client_id` роли `kaname` и полный набор разрешений каждого читателя. Он включает шесть точных путей чтения и `identity/lookup/entity` с двумя обязательными параметрами, `alias_name` с префиксом `usr` и `alias_mount_accessor` текущего `iori-kind`. ACL использует действие `update` для HTTP POST поиска. Проверяющее удостоверение читает установленные политики и отзывает собственный токен.
 
+При отложенной регистрации Vault OAuth включите также `projectionCertificateAuth.humanRoleActivation: true`. Проверяющее удостоверение получает `create` и `read` для точного пути `auth/iori-kind/role/kaname` на срок установочного ACL. После подтверждения настроек обоих JWT mount и ACL читателей init проверяет существующую роль либо создаёт её по смонтированному `client-id`, затем читает результат. В запечатанной квитанции `humanTokenPolicies` содержит ID установки и подтверждённый ID клиента. [Отложенная регистрация](../openbao-jwt-bootstrap/README.md)
+
 ### Старт с уже зарегистрированными субъектами
 
 Для регистрации на новом PVC установочный владелец указывает `installationId`, `profileDigest` и точные пары `subjectId` и `jwtSub` в `projectionCertificateAuth`. Возьмите `subjectId` из каталога Iori, `jwtSub` из утверждённой идентичности Kaname и `profileDigest` из профиля того же релиза Iori. Для пользователя с `sub=usr-0123456789abcdefg` пара выглядит так.

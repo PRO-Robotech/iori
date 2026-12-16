@@ -47,7 +47,8 @@ def is_uuid(value):
     return isinstance(value, str) and UUID.fullmatch(value) and value != "00000000-0000-0000-0000-000000000000"
 
 
-def request(host, port, trust, method, path, label, *, headers=None, body=None, server_leaf=None, status=200):
+def request(host, port, trust, method, path, label, *, headers=None, body=None, server_leaf=None,
+            status=200, allow_missing=False):
     connection = http.client.HTTPSConnection(host, port, timeout=4, context=trust)
     try:
         connection.connect()
@@ -59,14 +60,19 @@ def request(host, port, trust, method, path, label, *, headers=None, body=None, 
             body = json.dumps(body, separators=(",", ":")).encode()
         connection.request(method, path, body=body, headers=sent)
         response = connection.getresponse()
-        require(response.status == status, f"{label} returned HTTP {response.status}")
+        missing = allow_missing and method == "GET" and response.status == 404
+        require(response.status == status or missing, f"{label} returned HTTP {response.status}")
         raw = response.read(MAX_RESPONSE + 1)
         require(len(raw) <= MAX_RESPONSE and not response.getheader("Content-Encoding"), f"invalid {label} response")
         if status == 204:
             require(not raw, f"unexpected body on {label}")
             return {}
         require(response.getheader("Content-Type", "").split(";", 1)[0] == "application/json", f"invalid {label} content type")
-        return decode(raw)
+        decoded = decode(raw)
+        if missing:
+            require(decoded == {"errors": []}, f"unexpected missing {label} response")
+            return None
+        return decoded
     finally:
         connection.close()
 
@@ -297,6 +303,9 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
     human_lookup = jwt_expected.get("humanTokenPolicies") is not None
     require(expected.get("humanIdentityLookup", False) is human_lookup,
             "OpenBao Human Identity lookup and JWT profile must be enabled together")
+    activate_human_role = jwt_expected.get("humanRoleActivation", False)
+    require(type(activate_human_role) is bool and expected.get("humanRoleActivation", False) is activate_human_role
+            and (not activate_human_role or human_lookup), "OpenBao Human JWT activation and bootstrap must match")
     keys = {spki, check_leaf(expected["verifier"]["certificate"].strip(), expected["verifier"]["commonName"])}
     require(len(keys) == 2, "OpenBao serving and verifier certificate keys must be distinct")
     require(set(expected["workloads"]) == {"proof", "reconcile"}, "missing projection certificate workloads")
@@ -314,13 +323,13 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
     token = verifier_login(server_leaf, expected["verifier"])
     headers = {"X-Vault-Token": token, "X-Vault-No-Request-Forwarding": "true"}
 
-    def read(path):
+    def read(path, *, allow_missing=False):
         result = request(OPENBAO, 8200, trust, "GET", f"/v1/{path}", "OpenBao readback",
-                         headers=headers, server_leaf=server_leaf)
-        return readback_data(path, result)
+                         headers=headers, server_leaf=server_leaf, allow_missing=allow_missing)
+        return None if result is None else readback_data(path, result)
 
     try:
-        jwt_accessor, workload_accessor = verify_jwt_profile.verify_local(read, jwt_expected)
+        jwt_accessor, workload_accessor = verify_jwt_profile.verify_local(read, jwt_expected, defer_human_role=activate_human_role)
         mount = read(f"sys/mounts/auth/{MOUNT}")
         accessor = mount.get("accessor")
         require(isinstance(accessor, str) and re.fullmatch(r"auth_cert_[a-zA-Z0-9_-]+", accessor)
@@ -353,6 +362,15 @@ def verify_openbao(expected, trust, server_leaf, spki, jwt_expected=None):
                 entities.add(current["entityId"])
                 roles[purpose] = current
             workloads[workload] = roles
+        if activate_human_role:
+            path = verify_jwt_profile.HUMAN_ROLE_PATH
+            role = read(path, allow_missing=True)
+            if role is None:
+                request(OPENBAO, 8200, trust, "POST", f"/v1/{path}", "OpenBao Human JWT role create",
+                        headers=headers, body=jwt_expected["role"], server_leaf=server_leaf, status=204)
+                role = read(path)
+            verify_jwt_profile.verify_role(role, JWT_MOUNT, jwt_expected["role"])
+            native["humanTokenPolicies"] = jwt_expected["humanTokenPolicies"]
         return {"version": 1, "authMount": MOUNT, "serverSpkiSha256": spki, "workloads": workloads, **native}
     finally:
         request(OPENBAO, 8200, trust, "POST", "/v1/auth/token/revoke-self", "revoke projection verifier lease",

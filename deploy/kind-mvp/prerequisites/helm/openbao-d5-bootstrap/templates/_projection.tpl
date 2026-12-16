@@ -112,12 +112,15 @@
 {{- range $path := keys $verifierPaths -}}
   {{- $_ := set $verifierPaths $path (dict "capabilities" (list "read") "expiration" $expiration) -}}
 {{- end -}}
+{{- if .humanRoleActivation -}}
+  {{- $_ := set $verifierPaths "auth/iori-kind/role/kaname" (dict "capabilities" (list "create" "read") "expiration" $expiration) -}}
+{{- end -}}
 {{- $_ := set $verifierPaths "auth/token/revoke-self" (dict "capabilities" (list "update") "expiration" $expiration) -}}
 {{- $verifier := dict "role" $verifierName "policy" $verifierName "commonName" $verifierName
       "certificate" $verifierCert.Cert "key" $verifierCert.Key "paths" $verifierPaths "expiration" $expiration -}}
 {{- dict "authMount" $mount "workloads" $workloads "verifier" $verifier "subjects" $native
       "installationId" .installationId "profileDigest" .profileDigest "closedBootstrap" .closedBootstrap
-      "humanIdentityLookup" .humanIdentityLookup | mustToJson -}}
+      "humanIdentityLookup" .humanIdentityLookup "humanRoleActivation" .humanRoleActivation | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.openbaoProjectionPublicProfiles" -}}
@@ -130,6 +133,9 @@
 {{- end -}}
 {{- if .humanIdentityLookup -}}
   {{- $_ := set $expected "humanIdentityLookup" true -}}
+{{- end -}}
+{{- if .humanRoleActivation -}}
+  {{- $_ := set $expected "humanRoleActivation" true -}}
 {{- end -}}
 {{- $expected | mustToJson -}}
 {{- end -}}

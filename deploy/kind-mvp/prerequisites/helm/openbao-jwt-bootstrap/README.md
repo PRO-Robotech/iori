@@ -1,6 +1,6 @@
 # JWT-профиль OpenBao для Iori
 
-До первого запуска OpenBao 2.7.3 на новом PVC установите материалы провайдера и этот чарт. OpenBao создаёт JWT mount по `openbao-kind.yaml` и применяет `auth/iori-kind/config` и `auth/iori-kind/role/kaname` своим `initialize`. [Самоинициализация OpenBao](https://openbao.org/docs/configuration/self-init/)
+До первого запуска OpenBao 2.7.3 на новом PVC установите материалы провайдера и этот чарт. OpenBao создаёт JWT mount по `openbao-kind.yaml` и применяет `auth/iori-kind/config` своим `initialize`. В обычном профиле тот же шаг создаёт `auth/iori-kind/role/kaname`. [Самоинициализация OpenBao](https://openbao.org/docs/configuration/self-init/)
 
 ```bash
 prereq="$PWD/deploy/kind-mvp/prerequisites"
@@ -26,6 +26,17 @@ Kaname для Vault. Этот профиль применяется с закр�
 политика токена выводится как `iori-human-v1-<sha256(installationId)>-{{.sub}}`.
 Роль устанавливает `token_no_default_policy=true`.
 
+Для регистрации клиента при первом запуске задайте `humanTokenPolicies.installationId`
+и `humanTokenPolicies.deferred: true`. OpenBao настраивает `iori-kind` и оставляет
+`auth/iori-kind/role/kaname` для активации после OAuth enrollment. Чарт D5
+должен включить `projectionCertificateAuth.humanIdentityLookup` и
+`projectionCertificateAuth.humanRoleActivation` для закрытого каталога той же установки.
+Init `openbao-readback` получает только `client-id` из неизменяемого результата
+регистрации Vault OAuth по пути `/etc/iori-vault-oauth/client-id`. Он создаёт
+отсутствующую роль, читает её и записывает проверенную пару `installationId` и
+`clientId` в `profile.json`. При повторном запуске он сверяет установленную роль.
+[Профиль проекции](../openbao-d5-bootstrap/README.md)
+
 OpenBao проверяет наличие закреплённой аудитории. Проверку единственной
 аудитории, прямого пользовательского токена и точного клиента выполняет
 защищённый маршрут Iori до передачи JWT в OpenBao. [Проверка логина OpenBao 2.7.3](https://github.com/openbao/openbao/blob/v2.7.3/internal/builtin/credential/jwt/path_login.go#L126-L175)
@@ -33,8 +44,7 @@ OpenBao проверяет наличие закреплённой аудито�
 Политики Identity проверяются по конкретному alias и удостоверенному
 accessor его mount. Для этой проверки профильному читателю нужен отдельный
 допуск к логической операции `identity/lookup/entity` с обязательными
-`alias_name` и `alias_mount_accessor`. Такой допуск устанавливается отдельно,
-после получения accessor. При штатном OAuth enrollment на старте API для
-активации роли также требуется подтверждённый `client-id` из результата enrollment.
+`alias_name` и `alias_mount_accessor`. Самоинициализация D5 устанавливает
+этот ACL по accessor, который вернул `iori-kind`.
 
 Тот же `initialize` создаёт отдельный JWT mount `iori-workload` с ролью `kaname` для аудитории `https://openbao.prt-openbao.svc.cluster.local:8200/workload`. Роль принимает только `kaname_principal_type=service_account` и выбирает политику `iori-workload-v1-<kaname_sa_key_id>` по подписанному ID ключа. Определение роли хранится в `jwt-workload-role.json`. Доступ к значению появится после публикации соответствующей ACL контроллером. Политики и привязки для приложений при установке отсутствуют. [Шаблоны политик JWT в OpenBao](https://openbao.org/docs/api/auth/jwt/#acl-policy-templating-examples)

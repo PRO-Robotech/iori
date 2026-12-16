@@ -17,6 +17,10 @@ JWKS_HOST = "kaname-internal.prt-kaname.svc.cluster.local"
 JWKS_PATH = "/.well-known/kaname/jwks.json"
 JWKS_URL = f"https://{JWKS_HOST}:9097{JWKS_PATH}"
 AUDIENCE = "https://openbao.prt-openbao.svc.cluster.local:8200"
+HUMAN_ROLE_PATH = "auth/iori-kind/role/kaname"
+VAULT_CLIENT_ID_FILE = Path("/etc/iori-vault-oauth/client-id")
+PROFILE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}")
+VAULT_CLIENT_ID = re.compile(rb"oic-[0-9a-hjkmnp-tv-z]{17}")
 MAX_RESPONSE = 256 << 10
 
 
@@ -54,8 +58,8 @@ def valid_issuer(value):
             and (port is None or int(port) <= 65535))
 
 
-def load_expected(trust_dir):
-    """Load the exact public inputs from the immutable JWT bootstrap ConfigMap."""
+def load_expected(trust_dir, *, client_id_file=None):
+    """Load the immutable JWT profile and, for deferred activation, the enrolled client ID."""
     directory = Path(trust_dir)
     config = decode_object((directory / "jwt-config.json").read_bytes())
     role = decode_object((directory / "jwt-role.json").read_bytes())
@@ -74,23 +78,39 @@ def load_expected(trust_dir):
     }
     human_path = directory / "jwt-human-token-policies.json"
     human = None
+    deferred = False
     want_role = base_role
     if human_path.is_file():
         human = decode_object(human_path.read_bytes())
-        require(set(human) == {"installationId", "clientId"}
-                and all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._~-]{0,127}", value)
-                        for value in human.values()), "invalid native OpenBao human policy authority")
-        slot = hashlib.sha256(human["installationId"].encode()).hexdigest()
+        installation = human.get("installationId")
+        require(isinstance(installation, str) and PROFILE_ID.fullmatch(installation),
+                "invalid native OpenBao human policy installation")
+        if set(human) == {"installationId", "deferred"} and human["deferred"] is True:
+            deferred = True
+            path = VAULT_CLIENT_ID_FILE if client_id_file is None else Path(client_id_file)
+            try:
+                with path.open("rb") as receipt:
+                    encoded = receipt.read(22)
+            except OSError:
+                raise Failure("cannot read the enrolled Kaname Vault client ID") from None
+            require(VAULT_CLIENT_ID.fullmatch(encoded), "invalid enrolled Kaname Vault client ID")
+            human = {"installationId": installation, "clientId": encoded.decode("ascii")}
+        else:
+            client = human.get("clientId")
+            require(set(human) == {"installationId", "clientId"} and isinstance(client, str) and PROFILE_ID.fullmatch(client),
+                    "invalid native OpenBao human policy authority")
+        slot = hashlib.sha256(installation.encode()).hexdigest()
         want_role = dict(base_role, bound_claims_type="string",
                          bound_claims={"client_id": human["clientId"], "kaname_principal_type": "user"},
                          token_policies_template_claims=True, token_policies=["iori-human-v1-" + slot + "-{{.sub}}"])
-    require(role == want_role and role.get("token_policies_template_claims") is (human is not None)
-            and role.get("token_no_default_policy") is True, "bootstrap input has an unexpected OpenBao JWT role")
+    require(role == (base_role if deferred else want_role) and role.get("token_no_default_policy") is True,
+            "bootstrap input has an unexpected OpenBao human JWT role")
     require(workload == dict(base_role, user_claim="kaname_sa_key_id", bound_audiences=AUDIENCE + "/workload",
                             bound_claims_type="string", bound_claims={"kaname_principal_type": "service_account"},
                             token_policies_template_claims=True, token_policies=["iori-workload-v1-{{.kaname_sa_key_id}}"]),
             "bootstrap input has an unexpected OpenBao workload JWT role")
-    return {"config": config, "role": role, "workload": workload, "humanTokenPolicies": human}
+    return {"config": config, "role": want_role, "workload": workload, "humanTokenPolicies": human,
+            "humanRoleActivation": deferred}
 
 
 def verify_human_bootstrap(jwt, projection):
@@ -101,15 +121,18 @@ def verify_human_bootstrap(jwt, projection):
                 "native OpenBao human policies require the exact closed projection bootstrap")
 
 
-def verify_local(read, expected):
+def verify_local(read, expected, *, defer_human_role=False):
     """Read the native OpenBao configuration while Kaname may still be unavailable."""
-    user_accessor = verify_mount(read, "iori-kind", expected["config"], expected["role"])
-    workload_accessor = verify_mount(read, "iori-workload", expected["config"], expected["workload"])
+    user_accessor = verify_mount(read, "iori-kind", expected["config"])
+    if not defer_human_role:
+        verify_role(read(HUMAN_ROLE_PATH), "iori-kind", expected["role"])
+    workload_accessor = verify_mount(read, "iori-workload", expected["config"])
+    verify_role(read("auth/iori-workload/role/kaname"), "iori-workload", expected["workload"])
     require(user_accessor != workload_accessor, "user and workload JWT roles must use separate mounts")
     return user_accessor, workload_accessor
 
 
-def verify_mount(read, name, expected_config, expected_role):
+def verify_mount(read, name, expected_config):
     mount = read(f"sys/mounts/auth/{name}")
     settings = mount.get("config", {})
     accessor = mount.get("accessor")
@@ -125,7 +148,10 @@ def verify_mount(read, name, expected_config, expected_role):
                  "oidc_client_id", "provider_config", "override_allowed_server_names")
     require(all(config.get(key) == value for key, value in want_config.items())
             and not any(config.get(key) for key in alternate), f"OpenBao JWT configuration {name} differs from the prepared trust")
-    role = read(f"auth/{name}/role/kaname")
+    return accessor
+
+
+def verify_role(role, name, expected_role):
     want_role = dict(expected_role, bound_audiences=[expected_role["bound_audiences"]],
                      token_policies=expected_role.get("token_policies", []), token_ttl=5,
                      token_explicit_max_ttl=5, token_max_ttl=5, token_period=0,
@@ -137,7 +163,6 @@ def verify_mount(read, name, expected_config, expected_role):
             and role.get("token_no_default_policy") is True
             and ("bound_claims" in want_role or not role.get("bound_claims")),
             f"OpenBao JWT role {name}/kaname differs from the prepared role")
-    return accessor
 
 
 def request_json(host, port, path, trust):

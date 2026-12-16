@@ -37,18 +37,28 @@
 {{- if not (kindIs "map" $human) -}}
   {{- fail "humanTokenPolicies must be an object" -}}
 {{- end -}}
+{{- $deferred := false -}}
 {{- if $human -}}
   {{- $installation := get $human "installationId" -}}
   {{- $client := get $human "clientId" -}}
   {{- $id := `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` -}}
-  {{- if not (and (eq (len $human) 2) (kindIs "string" $installation) (kindIs "string" $client)
-                   (regexMatch $id $installation) (regexMatch $id $client)) -}}
-    {{- fail "humanTokenPolicies requires the exact installationId and enrolled Kaname Vault clientId" -}}
+  {{- if not (and (eq (len $human) 2) (kindIs "string" $installation) (regexMatch $id $installation)) -}}
+    {{- fail "humanTokenPolicies requires the exact installationId and either an enrolled clientId or deferred: true" -}}
   {{- end -}}
-  {{- $role = mergeOverwrite $role (dict "bound_claims_type" "string"
-        "bound_claims" (dict "client_id" $client "kaname_principal_type" "user")
-        "token_policies_template_claims" true
-        "token_policies" (list (printf "iori-human-v1-%s-{{.sub}}" ($installation | sha256sum)))) -}}
+  {{- if hasKey $human "deferred" -}}
+    {{- if not (and (kindIs "bool" $human.deferred) $human.deferred) -}}
+      {{- fail "humanTokenPolicies.deferred must be true when specified" -}}
+    {{- end -}}
+    {{- $deferred = true -}}
+  {{- else -}}
+    {{- if not (and (kindIs "string" $client) (regexMatch $id $client)) -}}
+      {{- fail "humanTokenPolicies requires the enrolled Kaname Vault clientId" -}}
+    {{- end -}}
+    {{- $role = mergeOverwrite $role (dict "bound_claims_type" "string"
+          "bound_claims" (dict "client_id" $client "kaname_principal_type" "user")
+          "token_policies_template_claims" true
+          "token_policies" (list (printf "iori-human-v1-%s-{{.sub}}" ($installation | sha256sum)))) -}}
+  {{- end -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap
@@ -91,6 +101,7 @@ data:
           skip_jwks_validation = true
         }
       }
+      {{- if not (and $deferred (eq $mount "iori-kind")) }}
       request {{ printf "%s_role" $mount | quote }} {
         operation = "update"
         path = {{ printf "auth/%s/role/kaname" $mount | quote }}
@@ -107,5 +118,6 @@ data:
           {{- end }}
         }
       }
+      {{- end }}
       {{- end }}
     }

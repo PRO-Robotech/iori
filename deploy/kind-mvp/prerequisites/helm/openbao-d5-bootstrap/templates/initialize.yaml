@@ -14,6 +14,12 @@
 {{- if and $projection.humanIdentityLookup (not $projection.enabled) -}}
 {{- fail "projectionCertificateAuth.humanIdentityLookup requires enabled projectionCertificateAuth" -}}
 {{- end -}}
+{{- if not (kindIs "bool" $projection.humanRoleActivation) -}}
+{{- fail "projectionCertificateAuth.humanRoleActivation must be a boolean" -}}
+{{- end -}}
+{{- if and $projection.humanRoleActivation (not $projection.humanIdentityLookup) -}}
+{{- fail "projectionCertificateAuth.humanRoleActivation requires humanIdentityLookup" -}}
+{{- end -}}
 {{- $profiles := dict -}}
 {{- if $projection.enabled -}}
   {{- if not .Release.IsInstall -}}

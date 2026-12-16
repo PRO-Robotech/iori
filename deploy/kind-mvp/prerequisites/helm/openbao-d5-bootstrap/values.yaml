@@ -2,6 +2,7 @@ projectionCertificateAuth:
   enabled: false
   closedBootstrap: false
   humanIdentityLookup: false
+  humanRoleActivation: false
   certificates:
     proofMetadata: ""
     proofProfileRead: ""

@@ -237,6 +237,8 @@ class ChartTest(unittest.TestCase):
                 ({"closedBootstrap": False, "humanIdentityLookup": True}, "humanIdentityLookup requires closedBootstrap"),
                 ({"humanIdentityLookup": "true"}, "humanIdentityLookup must be a boolean"),
                 ({"enabled": False, "humanIdentityLookup": True}, "humanIdentityLookup requires enabled"),
+                ({"humanRoleActivation": True}, "humanRoleActivation requires humanIdentityLookup"),
+                ({"humanRoleActivation": "true"}, "humanRoleActivation must be a boolean"),
                 ({"subjects": [{"subjectId": SUBJECT, "jwtSub": JWT_SUB}]}, "requires empty subjects and groupIds"),
                 ({"groupIds": [ENTITY]}, "requires empty subjects and groupIds"),
                 ({"installationId": ""}, "requires the Iori installationId and profileDigest"),
@@ -332,6 +334,59 @@ class ChartTest(unittest.TestCase):
             }})
         verifier_paths = rendered_policy(initializer, expected["verifier"]["role"])
         self.assertNotIn("identity/lookup/entity", verifier_paths)
+        self.assertEqual(verifier_paths[verify.verify_jwt_profile.HUMAN_ROLE_PATH]["capabilities"], ["read"])
+
+    def test_deferred_human_role_is_created_only_when_absent(self):
+        jwt = verify.verify_jwt_profile
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            inputs = projection_values(temp)
+            inputs.update(closedBootstrap=True, humanIdentityLookup=True, humanRoleActivation=True,
+                          installationId=INSTALLATION, profileDigest=PROFILE, subjects=[], groupIds=[])
+            values = temp / "values.yaml"
+            values.write_text(yaml.safe_dump({"projectionCertificateAuth": inputs}))
+            resources = self.objects(render_chart("openbao-d5-bootstrap", "-f", str(values)))
+        data = resources["ConfigMap", "openbao-iori-d5-bootstrap"]["data"]
+        expected = json.loads(data["projection-cert-auth.json"])
+        self.assertIs(expected["humanRoleActivation"], True)
+        verifier_paths = rendered_policy(data["iori-d5.hcl"], expected["verifier"]["role"])
+        self.assertEqual({path: acl["capabilities"] for path, acl in verifier_paths.items() if acl["capabilities"] != ["read"]},
+                         {jwt.HUMAN_ROLE_PATH: ["create", "read"], "auth/token/revoke-self": ["update"]})
+        self.assertRegex(verifier_paths[jwt.HUMAN_ROLE_PATH]["expiration"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        for roles in expected["workloads"].values():
+            reader = roles["profileRead"]["role"]
+            self.assertEqual(rendered_policy(data["iori-d5.hcl"], reader)[jwt.HUMAN_ROLE_PATH], {"capabilities": ["read"]})
+
+        client = "oic-00000000000000001"
+        role = {"bound_claims": {"client_id": client, "kaname_principal_type": "user"}}
+        prepared = {"humanRoleActivation": True, "humanTokenPolicies": {"installationId": INSTALLATION, "clientId": client},
+                    "role": role}
+        mount = {"accessor": "auth_cert_fixture", "type": "cert", "local": False,
+                 "config": {"case_sensitive_alias": True, "token_type": "service"}}
+        role_path = "/v1/" + jwt.HUMAN_ROLE_PATH
+        expected_reads = [("GET", "/v1/sys/mounts/auth/iori-projection-cert"), ("GET", role_path)]
+        for absent in (True, False):
+            with self.subTest(absent=absent):
+                replies = [{"data": mount}] + ([None, {}] if absent else []) + [{"data": role}, {}]
+                with mock.patch.object(verify, "verifier_login", return_value="fixture"), \
+                        mock.patch.object(jwt, "verify_local", return_value=("auth_jwt_fixture", "auth_jwt_workload")) as local, \
+                        mock.patch.object(jwt, "verify_role") as verify_role, \
+                        mock.patch.object(verify, "check_role", side_effect=[{"entityId": str(i)} for i in range(4)]), \
+                        mock.patch.object(verify, "request", side_effect=replies) as send:
+                    with self.assertRaisesRegex(verify.Failure, "JWT activation and bootstrap must match"):
+                        verify.verify_openbao(expected | {"humanRoleActivation": False}, None,
+                                              b"fixture", "a" * 64, jwt_expected=prepared)
+                    profile = verify.verify_openbao(expected, None, b"fixture", "a" * 64, jwt_expected=prepared)
+                local.assert_called_once_with(mock.ANY, prepared, defer_human_role=True)
+                verify_role.assert_called_once_with(role, "iori-kind", role)
+                self.assertEqual(profile["humanTokenPolicies"], prepared["humanTokenPolicies"])
+                want = expected_reads + ([("POST", role_path), ("GET", role_path)] if absent else [])
+                self.assertEqual([call.args[3:5] for call in send.call_args_list], want + [("POST", "/v1/auth/token/revoke-self")])
+                self.assertIs(send.call_args_list[1].kwargs["allow_missing"], True)
+                if absent:
+                    self.assertEqual(send.call_args_list[2].kwargs["body"], role)
+                    self.assertEqual(send.call_args_list[2].kwargs["status"], 204)
+                    self.assertIs(send.call_args_list[3].kwargs["allow_missing"], False)
 
     def test_readback_requires_the_exact_subject_alias_and_empty_managed_policy(self):
         accessor = "auth_jwt_fixture"
@@ -486,6 +541,53 @@ class ChartTest(unittest.TestCase):
             (fixture / "jwt-human-token-policies.json").unlink()
             with self.assertRaises(jwt.Failure):
                 jwt.load_expected(fixture)
+
+    def test_deferred_jwt_profile_uses_only_the_ready_vault_client_id(self):
+        jwt = verify.verify_jwt_profile
+        chart = CHART.parent / "openbao-jwt-bootstrap"
+        ca = "-----BEGIN CERTIFICATE-----\nfixture\n-----END CERTIFICATE-----\n"
+        marker = {"installationId": INSTALLATION, "deferred": True}
+
+        def render(human):
+            return subprocess.run(["helm", "template", "openbao-jwt-authority", str(chart), "-n", "prt-openbao", "-f", "-"],
+                                  input=yaml.safe_dump({"kanameCaPem": ca, "humanTokenPolicies": human}),
+                                  text=True, capture_output=True)
+
+        obj, = self.objects(render(marker)).values()
+        data = obj["data"]
+        self.assertEqual(json.loads(data["jwt-human-token-policies.json"]), marker)
+        self.assertNotIn(f'path = "{jwt.HUMAN_ROLE_PATH}"', data["zz-jwt-authority.hcl"])
+        self.assertIn('path = "auth/iori-kind/config"', data["zz-jwt-authority.hcl"])
+        self.assertIn('path = "auth/iori-workload/role/kaname"', data["zz-jwt-authority.hcl"])
+        self.assertNotIn("bound_claims", json.loads(data["jwt-role.json"]))
+        for invalid in (marker | {"clientId": "oic-00000000000000001"}, marker | {"deferred": False},
+                        marker | {"deferred": "true"}, {"deferred": True}):
+            with self.subTest(invalid=invalid):
+                self.assertNotEqual(render(invalid).returncode, 0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            for filename, content in data.items():
+                (temp / filename).write_text(content)
+            client_id = temp / "client-id"
+            with self.assertRaisesRegex(jwt.Failure, "cannot read the enrolled Kaname Vault client ID"):
+                jwt.load_expected(temp, client_id_file=client_id)
+            client = "oic-00000000000000001"
+            for invalid in (client + "\n", "z" + client, client.upper(), "oic-0000000000000000i", ""):
+                with self.subTest(invalid=invalid), self.assertRaisesRegex(jwt.Failure, "invalid enrolled Kaname Vault client ID"):
+                    client_id.write_text(invalid)
+                    jwt.load_expected(temp, client_id_file=client_id)
+            client_id.write_text(client)
+            expected = jwt.load_expected(temp, client_id_file=client_id)
+            self.assertIs(expected["humanRoleActivation"], True)
+            self.assertEqual(expected["humanTokenPolicies"], {"installationId": INSTALLATION, "clientId": client})
+            self.assertEqual(expected["role"]["bound_claims"], {"client_id": client, "kaname_principal_type": "user"})
+            self.assertEqual(expected["role"]["token_policies"], [
+                "iori-human-v1-" + hashlib.sha256(INSTALLATION.encode()).hexdigest() + "-{{.sub}}",
+            ])
+            (temp / "jwt-role.json").write_text(json.dumps(expected["role"]))
+            with self.assertRaisesRegex(jwt.Failure, "unexpected OpenBao human JWT role"):
+                jwt.load_expected(temp, client_id_file=client_id)
 
     def test_live_jwt_verification_requires_pinned_discovery_and_es256_jwks(self):
         jwt = verify.verify_jwt_profile
