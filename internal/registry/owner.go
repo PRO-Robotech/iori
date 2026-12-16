@@ -225,24 +225,30 @@ func (a wireAddress) project() OwnerProject {
 	return OwnerProject{AccountID: a.AccountID, ProjectID: a.ProjectID}
 }
 
+// requestScope authorizes every reference before the owner performs any OCI
+// reads. All references in a batch must resolve to the same installed profile.
 func (o *manifestOwner) requestScope(request manifestRequest) (ownerScope, bool) {
-	if IsApplicationRepository(request.Items[0].Repository) {
-		repository, valid := ApplicationRepository(store.Address(request.Address))
-		if !valid || o.applicationScope.profileID == "" {
-			return ownerScope{}, false
-		}
-		for _, item := range request.Items {
-			if item.Repository != repository {
+	configured, found := o.environments[request.Address]
+	if !found {
+		configured = o.projects[request.Address.project()]
+	}
+	applicationRepository, valid := ApplicationRepository(store.Address(request.Address))
+	var selected ownerScope
+	for _, item := range request.Items {
+		selected = configured
+		if IsApplicationRepository(item.Repository) {
+			if !valid || item.Repository != applicationRepository {
 				return ownerScope{}, false
 			}
+			selected = o.applicationScope
+		} else if _, allowed := configured.repositories[item.Repository]; !allowed {
+			return ownerScope{}, false
 		}
-		return o.applicationScope, true
+		if selected.profileID != request.PlatformProfileID {
+			return ownerScope{}, false
+		}
 	}
-	scope, known := o.environments[request.Address]
-	if !known {
-		scope, known = o.projects[request.Address.project()]
-	}
-	return scope, known && scope.allows(request.Items)
+	return selected, true
 }
 
 func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -282,9 +288,8 @@ func (o *manifestOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid manifest request", http.StatusBadRequest)
 		return
 	}
-	scope, known := o.requestScope(request)
-	if request.InstallationID != o.installationID || request.RegistryID != o.registryID ||
-		!known || request.PlatformProfileID != scope.profileID {
+	scope, allowed := o.requestScope(request)
+	if request.InstallationID != o.installationID || request.RegistryID != o.registryID || !allowed {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
@@ -370,15 +375,6 @@ func (a *ownerAttestation) attestation(ctx context.Context, repository, digest s
 		return "", ociMismatch
 	}
 	return attestation, ociConfirmed
-}
-
-func (s ownerScope) allows(items []manifestItem) bool {
-	for _, item := range items {
-		if _, ok := s.repositories[item.Repository]; !ok {
-			return false
-		}
-	}
-	return true
 }
 
 func authorizedOwnerCaller(state *tls.ConnectionState, want string) bool {

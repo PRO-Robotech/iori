@@ -1,6 +1,6 @@
 # Каталог Iori для Kaname
 
-[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 6.
+[`iori.iam.yaml`](iori.iam.yaml) — документ доставки модуля `iori` редакции 7.
 Он объявляет каталог действий и системные роли Iori. [`policy-targets.json`](policy-targets.json)
 содержит публичные и приватные RPC, точные типы целей и дополнительные
 проверки по [контракту API](../../docs/product/production/api-contract.md) и

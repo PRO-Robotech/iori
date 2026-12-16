@@ -352,11 +352,14 @@ func TestManifestOwnerApplicationRepositories(t *testing.T) {
 	const legacyRepo = "iori/apps-fixture/image"
 	legacyAddress := address
 	legacyAddress.EnvironmentID = "ien-1123456789abcdefg"
+	differentProfileAddress := address
+	differentProfileAddress.EnvironmentID = "ien-3123456789abcdefg"
 	config := ownerConfiguration()
 	config.ApplicationProfileID = "initial"
 	config.Profiles["other"] = PlatformProfile{Platforms: []string{"linux/amd64"}}
 	config.Environments = map[store.Address]OwnerScope{
-		legacyAddress: {PlatformProfileID: "initial", Repositories: []string{legacyRepo}},
+		legacyAddress:           {PlatformProfileID: "initial", Repositories: []string{legacyRepo}},
+		differentProfileAddress: {PlatformProfileID: "other", Repositories: []string{legacyRepo}},
 	}
 	var reads int
 	backend := ownerBackendFixture{check: func(_ context.Context, item manifestItem, profile PlatformProfile) manifestResult {
@@ -405,14 +408,21 @@ func TestManifestOwnerApplicationRepositories(t *testing.T) {
 		{name: "noncanonical repository suffix", want: http.StatusForbidden, change: func(r *manifestRequest) {
 			r.Items[0].Repository += "/child"
 		}},
-		{name: "legacy item after native item", want: http.StatusForbidden, change: func(r *manifestRequest) {
+		{name: "authorized static item after native item", want: http.StatusOK, change: func(r *manifestRequest) {
 			r.Address = addressFromStore(legacyAddress)
 			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: legacyRepo, Digest: requestedDigest})
 		}},
-		{name: "native item after legacy item", want: http.StatusForbidden, change: func(r *manifestRequest) {
+		{name: "native item after authorized static item", want: http.StatusOK, change: func(r *manifestRequest) {
 			r.Address = addressFromStore(legacyAddress)
 			r.Items[0].Repository = legacyRepo
 			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: repo, Digest: requestedDigest})
+		}},
+		{name: "static item outside scope", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: legacyRepo, Digest: requestedDigest})
+		}},
+		{name: "separately authorized static item on a different profile", want: http.StatusForbidden, change: func(r *manifestRequest) {
+			r.Address = addressFromStore(differentProfileAddress)
+			r.Items = append(r.Items, manifestItem{ItemID: "two", ComponentID: "beta", Repository: legacyRepo, Digest: requestedDigest})
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
