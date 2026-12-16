@@ -1807,9 +1807,11 @@ class ProxyRenderTests(unittest.TestCase):
 
     def test_vault_projection_uses_only_the_installed_human_policy_profile(self):
         values = self.install_vault_fixture()
-        path = "/api/v1/namespaces/prt-openbao/configmaps/openbao-iori-jwt-bootstrap"
-        inputs = self.server.documents[path]["data"]
-        human = {"installationId": values["installationId"], "clientId": "vault-fixture-client"}
+        path = "/api/v1/namespaces/prt-openbao/configmaps/"
+        inputs = self.server.documents[path + "openbao-iori-jwt-bootstrap"]["data"]
+        projection = self.server.documents[path + "openbao-iori-d5-bootstrap"]["data"]
+        installation = json.loads(projection["projection-cert-auth.json"])["installationId"]
+        human = {"installationId": installation, "clientId": "vault-fixture-client"}
         inputs["jwt-human-token-policies.json"] = json.dumps(human)
         docs = self.render(values, release="iori")
         trust = docs["ConfigMap", "iori-vault-projection-readback-trust"]["data"]
