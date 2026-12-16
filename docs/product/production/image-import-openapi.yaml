@@ -1,0 +1,187 @@
+openapi: 3.1.1
+info:
+  title: Iori D4 Image Import API
+  version: 1.0.0
+  description: |
+    Отдельный HTTP-контракт публикации готового OCI-образа. Маршрут доступен
+    на основном HTTPS origin Iori при включённом runtime.imagePipeline.
+    Используйте origin конкретной установки. Спецификация описывает границу
+    публикации D4 и существует отдельно от нативных RPC и HTTP-привязок Iori v1.
+servers:
+  - url: https://iori.example.com
+    description: Пример основного HTTPS origin Iori. Подставьте адрес установки.
+paths:
+  /pipeline/v1/applications/{app}:importImage:
+    post:
+      operationId: importApplicationImage
+      summary: Поставить импорт образа или получить исход точного импорта
+      description: |
+        Используйте точный путь без query string, percent-encoding и завершающего
+        слеша. Единичный Authorization должен содержать Bearer с действующим
+        пользовательским access token основного OAuth-клиента Iori. При каждом
+        вызове Iori проверяет ACR 2 или 3, подтверждённую нативную регистрацию и
+        свежее разрешение Kaname на целевой Application.
+
+        Отправьте один Content-Type ровно application/json без параметров и
+        без Content-Encoding. Тело до 2048 байт содержит один JSON-объект с
+        единственным ключом source и обычной строкой без экранирования. Формат
+        разрешает JSON-пробелы вокруг структурных символов.
+
+        Для опроса и восстановления после потери ответа повторите POST с тем
+        же app и тем же source. Операция опирается на сохранённый Kubernetes
+        Job, поэтому отдельного адреса статуса и ключа идемпотентности у
+        маршрута нет. Сохраняйте source целиком, включая его репозиторий.
+      x-kaname-action: v_publishimagerepository
+      x-kaname-target: 'iori_application:{app}'
+      x-max-body-bytes: 2048
+      security:
+        - KanameUserBearer: []
+      parameters:
+        - name: app
+          in: path
+          required: true
+          description: Канонический ID Application Iori.
+          schema:
+            type: string
+            pattern: '^iap-[0-9a-hjkmnp-tv-z]{17}$'
+          example: iap-0123456789abcdefg
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImageImport'
+            example:
+              source: '172.18.0.2:30555/iori/imports/demo@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
+      responses:
+        '200':
+          description: |
+            Подтверждённый Job завершился успешно. Издатель прочитал из Zot
+            манифест с исходным digest и проверил подпись точной целевой ссылки.
+            Повтор читает сохранённый статус Job. Доступ runtime и готовность
+            окружения проверяются отдельно.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Published'
+              example:
+                state: published
+                image: 'zot.prt-zot.svc.cluster.local:5000/iori/apps/acc0123456789abcdefg--iap-0123456789abcdefg@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff'
+        '202':
+          description: Подтверждённый Job ещё не достиг терминального состояния. Повторите тот же POST.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Pending'
+              example:
+                state: pending
+        '400':
+          description: Пустое, слишком большое или некорректное тело либо недопустимый source. Тело ответа пустое.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '401':
+          description: Отсутствующий, некорректный, недействующий или отозванный токен. Тело ответа пустое.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '403':
+          description: |
+            Отказ по субъекту, уровню ACR, регистрации, Account или праву
+            на Application. Сюда входит неизвестный корректно записанный
+            Application ID. Тело ответа пустое.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '404':
+          description: |
+            Обработчик отклонил форму пути, метод или query string. Тело
+            ответа обработчика пустое. Если маршрут не смонтирован, ответ
+            формирует другой обработчик.
+        '415':
+          description: Некорректный Content-Type или присутствует Content-Encoding. Тело ответа пустое.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '422':
+          description: |
+            Подтверждённый Job достиг Failed. Повтор с тем же source при
+            сохранённом Job возвращает тот же терминальный исход после
+            нового допуска. Код причины и тело ответа отсутствуют.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '429':
+          description: |
+            Заняты восемь слотов обработчика на экземпляре API. Повторите
+            тот же POST с задержкой. Тело ответа пустое.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+        '503':
+          description: |
+            Обработчик завершает приём запросов либо не смог подтвердить
+            допуск или точный результат у зависимости. Возможны уже
+            начатые эффекты. Повторите тот же POST с задержкой. Если ответ
+            сохраняется, нужна сверка владельца установки. Тело ответа пустое.
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+components:
+  securitySchemes:
+    KanameUserBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: Канонический пользовательский access token Kaname основного OAuth-клиента и аудитории Iori с ACR 2 или 3.
+  headers:
+    NoStore:
+      description: Запрещает сохранять ответ в кэше.
+      required: true
+      schema:
+        type: string
+        const: no-store
+  schemas:
+    ImageImport:
+      type: object
+      additionalProperties: false
+      required: [source]
+      properties:
+        source:
+          type: string
+          maxLength: 512
+          pattern: '^[a-z0-9][a-z0-9.-]*:[0-9]+/iori/imports/[a-z0-9]+([._-][a-z0-9]+)*@sha256:[0-9a-f]{64}$'
+          description: |
+            Каноническая ссылка на один OCI-манифест Linux/amd64. Registry
+            должен точно совпадать с настроенным источником установки,
+            разбираться как OCI authority и содержать порт от 1 до 65535.
+            Развёртываемый профиль Kind использует literal IPv4:port.
+            Digest указывает на манифест напрямую.
+    Pending:
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state:
+          type: string
+          const: pending
+    Published:
+      type: object
+      additionalProperties: false
+      required: [state, image]
+      properties:
+        state:
+          type: string
+          const: published
+        image:
+          type: string
+          pattern: '^zot\.prt-zot\.svc\.cluster\.local:5000/iori/apps/acc[0-9a-hjkmnp-tv-z]{17}--iap-[0-9a-hjkmnp-tv-z]{17}@sha256:[0-9a-f]{64}$'
+          description: |
+            Iori выводит репозиторий из подтверждённых accountId и Application
+            из пути. Digest совпадает с указанным в source.
