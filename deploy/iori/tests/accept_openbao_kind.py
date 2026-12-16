@@ -96,6 +96,20 @@ COMMAND_NOTICE = re.compile(
     rb"(?:Iori intent file \S+\.intent\.json|Kaname project grant operation iop[a-z0-9]{17}|"
     rb"Kaname workload binding acb[a-z0-9]{17})"
 )
+# The CLI has a 115-second recovery budget. Leave time for preparing a command,
+# opening the private journal, and delivering its final console frame.
+VAULT_MUTATION_TIMEOUT = 135
+VAULT_MUTATION_NOTICE = re.compile(COMMAND_NOTICE.pattern + rb"|Iori Vault retrying the saved intent")
+ASSIGNMENT_INTENT = "assignment.intent.json"
+ASSIGNMENT_INTENT_NOTICE = re.compile(rb"Iori intent file /\S*/assignment\.intent\.json")
+ASSIGNMENT_RESPONSE_NOTICE = re.compile(
+    rb"Iori assignment response http=(0|[1-5][0-9]{2}) phase=(transport|body|response|receipt|journal) retry=(true|false)"
+)
+ASSIGNMENT_RETRY_ERRORS = {
+    b"Iori mutation outcome is unknown",
+    b"Iori request transport is unavailable",
+    b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)",
+}
 STATUS_TRANSPORT_ERRORS = {
     b"Iori request transport is unavailable",
     b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)",
@@ -121,6 +135,31 @@ class AcceptanceFailure(Exception):
 
 class StatusUnavailable(AcceptanceFailure):
     """The console completed a read with an established transient error."""
+
+
+class AssignmentUnavailable(AcceptanceFailure):
+    """A saved assignment can be replayed after a classified temporary failure."""
+
+
+def check_assignment_failure(lines):
+    # Require the exact progress record, diagnostic, and failure in that order.
+    # Unknown or mixed frames go through the strict JSON parser and fail.
+    if len(lines) not in (3, 4) or not ASSIGNMENT_INTENT_NOTICE.fullmatch(lines[0]):
+        return
+    notice = ASSIGNMENT_RESPONSE_NOTICE.fullmatch(lines[1])
+    if notice is None or (len(lines) == 4 and not REQUEST_ID_NOTICE.fullmatch(lines[3])):
+        return
+    if lines[2].startswith(b"{"):
+        return
+    status, phase, retry = notice.groups()
+    message = f"Iori assignment exchange failed (HTTP {status.decode()}, {phase.decode()})"
+    if len(lines) == 4:
+        message += "; request ID " + lines[3].split()[-1].decode()
+    eligible = ((status, phase) in {(b"0", b"transport"), (b"200", b"body")}
+                or status in {b"502", b"503", b"504"} and phase in {b"body", b"response"})
+    if retry == b"true" and eligible and lines[2] in ASSIGNMENT_RETRY_ERRORS:
+        raise AssignmentUnavailable(message)
+    raise AcceptanceFailure(message)
 
 
 def require(condition, message):
@@ -234,9 +273,11 @@ class AdminStream:
             require(chunk, "CLI closed before the expected reply")
             self.buffer.extend(chunk)
 
-    def reply(self, timeout=55, *, notices=None, status_read=False):
+    def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False):
         frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
         lines = frame[:-len(b"iori> ")].splitlines()
+        if assignment_write:
+            check_assignment_failure(lines)
         if notices is not None:
             lines = [line for line in lines if not notices.fullmatch(line)]
         if len(lines) == 1 or (len(lines) == 2 and REQUEST_ID_NOTICE.fullmatch(lines[1])):
@@ -401,14 +442,40 @@ class Acceptance:
     def read_kube(self, *args):
         return json.loads(output(*self.kubectl, *args, "-o", "json"))
 
-    def command(self, console, phase, *args, timeout=75):
+    def command(self, console, phase, *args, timeout=75, assignment_write=False, notices=COMMAND_NOTICE):
         self.phase(phase)
         self.ensure_sign_in(console, PORTALS)
         console.command(*args)
-        receipt = console.reply(timeout=timeout, notices=COMMAND_NOTICE)
-        require(not receipt.get("error") and not (receipt.get("operation") or {}).get("error"),
-                "user command returned an error")
+        receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write)
+        operation = receipt.get("operation")
+        require(operation is None or isinstance(operation, dict), "invalid operation response")
+        require(not receipt.get("error") and not (operation or {}).get("error"), "user command returned an error")
         return receipt
+
+    def assign_initial_environment(self, console, account, project_id, app, env):
+        try:
+            result = self.command(
+                console, "assign the environment for the first time", "env", "assign", "--env", env,
+                "--controller", KIND_CONTROLLER, "--expected-generation", "0", "--intent-file", ASSIGNMENT_INTENT,
+                assignment_write=True,
+            )
+        except AssignmentUnavailable as error:
+            print("NOTICE", error, flush=True)
+            result = self.command(
+                console, "resume the original environment assignment", "resume", "--intent-file", ASSIGNMENT_INTENT,
+                assignment_write=True,
+            )
+        operation = result.get("operation")
+        require(isinstance(operation, dict) and operation.get("done") is True and
+                isinstance(operation.get("id"), str) and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", operation["id"]),
+                "invalid assignment operation")
+        assignment = operation.get("response")
+        require(isinstance(assignment, dict) and
+                assignment.get("@type") == "type.googleapis.com/kacho.cloud.iori.v1.AssignmentReceipt" and
+                assignment.get("result") == "requested", "invalid assignment receipt")
+        require(assignment.get("generation") == "1", "initial assignment did not reach generation 1")
+        require(assignment.get("address") == {"accountId": account, "projectId": project_id, "applicationId": app,
+                                             "environmentId": env}, "assignment changed scope")
 
     def run(self, context, client, registry):
         self.kubectl = ("kubectl", "--context", context)
@@ -523,11 +590,7 @@ class Acceptance:
             "first.intent.json", timeout=140,
         )["operation"]["response"]
         require(registration["result"] in ("confirmed", "already_confirmed"), "registration was not confirmed")
-        assignment = self.command(
-            console, "assign the environment for the first time", "env", "assign", "--env", env,
-            "--controller", KIND_CONTROLLER, "--expected-generation", "0", "--intent-file", "assignment.intent.json",
-        )["operation"]["response"]
-        require(assignment["generation"] == "1", "initial assignment did not reach generation 1")
+        self.assign_initial_environment(console, account, project_id, app, env)
         source = f"{self.registry}/iori/imports/alpine@{ALPINE_DIGEST}"
         image = self.command(console, "import and publish the signed OCI manifest", "image", "import",
                              "--app", app, "--source", source, timeout=265)["image"]
@@ -600,6 +663,7 @@ class Acceptance:
         created = self.command(
             console, "create the " + kind + " in OpenBao", kind, "create", "--env", env, "--name", "smoke-" + kind,
             "--values-file", kind + "-v1.json", "--intent-file", kind + "-v1.intent.json",
+            timeout=VAULT_MUTATION_TIMEOUT, notices=VAULT_MUTATION_NOTICE,
         )["operation"]
         item = created["response"]["item"]
         item_id = item["id"]
@@ -624,6 +688,7 @@ class Acceptance:
         updated = self.command(
             console, "advance the " + kind + " to version 2", kind, "update", "--" + kind, item_id,
             "--expected-version", "1", "--values-file", kind + "-v2.json", "--intent-file", kind + "-v2.intent.json",
+            timeout=VAULT_MUTATION_TIMEOUT, notices=VAULT_MUTATION_NOTICE,
         )["operation"]["response"]["item"]
         require(updated["id"] == item_id and updated["version"] == "2" and updated["registration"] == "registered"
                 and updated["keys"] == [key] and "values" not in updated, "unexpected item update receipt")

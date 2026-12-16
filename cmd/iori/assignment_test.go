@@ -17,6 +17,7 @@ import (
 
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/PRO-Robotech/iori/internal/cliintent"
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
 func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
@@ -56,6 +57,7 @@ func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
 		}
 		if posts.Add(1) == 1 {
 			key.Store(&requestKey)
+			w.Header().Set("X-Request-Id", "00000000-0000-4000-8000-000000000027")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -71,8 +73,21 @@ func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
 	if code := run(t.Context(), args, &out, &diagnostic); code != 2 || posts.Load() != 0 {
 		t.Fatalf("missing generation sent a request, exit %d", code)
 	}
+	diagnostic.Reset()
 	if code := run(t.Context(), append(args, "--expected-generation", "0"), &out, &diagnostic); code != 10 || out.Len() != 0 || posts.Load() != 1 {
 		t.Fatalf("first assignment exit %d after %d posts, stdout %s, stderr %s", code, posts.Load(), &out, &diagnostic)
+	}
+	for _, expected := range []string{"Iori assignment response http=503 phase=response retry=true",
+		"Iori request ID 00000000-0000-4000-8000-000000000027"} {
+		if !strings.Contains(diagnostic.String(), expected) {
+			t.Fatalf("missing safe assignment diagnostic %q", expected)
+		}
+	}
+	raw, err := os.ReadFile(intentPath)
+	var unconfirmed cliintent.Record
+	if err != nil || json.Unmarshal(raw, &unconfirmed) != nil || unconfirmed.Attempt == nil ||
+		unconfirmed.Attempt.RequestID != "00000000-0000-4000-8000-000000000027" || unconfirmed.Receipt != nil {
+		t.Fatal("the journal must distinguish an unconfirmed response from a receipt")
 	}
 	writeFixture(t, fixture.tokenPath, []byte(signedFixtureForUser(t, fixture.private, "other-user")))
 	if code := run(t.Context(), resumeArgs, &out, &diagnostic); code != 3 || posts.Load() != 1 || reads.Load() != 0 {
@@ -91,9 +106,68 @@ func TestAssignmentCLIRecoversTheExactRequest(t *testing.T) {
 	if code := run(t.Context(), resumeArgs, &out, &diagnostic); code != 1 || out.Len() != 0 || posts.Load() != 2 {
 		t.Fatalf("resume accepted a changed canonical Project, exit %d, stdout %s", code, &out)
 	}
-	raw, err := os.ReadFile(intentPath)
+	raw, err = os.ReadFile(intentPath)
 	if err != nil || bytes.Contains(raw, []byte(fixture.token)) {
 		t.Fatal("the journal must preserve the receipt without credentials")
+	}
+}
+
+func TestAssignmentMalformedSuccessIsNotAnAutomaticReplay(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	configureVaultWriteCLI(t, directory, func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprint(w, `{"unexpected":"private untrusted response"}`)
+	})
+	args := []string{"env", "assign", "--env", reservationEnv, "--controller", "sva-controller-a",
+		"--intent-file", filepath.Join(directory, "assign.json"), "--expected-generation", "0"}
+	var out, diagnostic bytes.Buffer
+	code := run(t.Context(), args, &out, &diagnostic)
+	got := diagnostic.String()
+	if code != 10 || out.Len() != 0 || !strings.Contains(got, "Iori assignment response http=200 phase=response retry=false") ||
+		strings.Contains(got, "private untrusted response") {
+		t.Fatal("malformed success must be a sanitized, nonautomatic outcome")
+	}
+}
+
+func TestAssignmentDoesNotPublishSuccessWhenReceiptCannotBeSaved(t *testing.T) {
+	directory := protectedFixtureDir(t)
+	intentPath := filepath.Join(directory, "assign.json")
+	configureVaultWriteCLI(t, directory, func(w http.ResponseWriter, _ *http.Request) {
+		// Replace the initial bytes to exercise the journal's compare-before-save.
+		if err := os.WriteFile(intentPath, []byte("different local data"), 0600); err != nil {
+			t.Error(err)
+		}
+		fmt.Fprint(w, assignmentOperation(ids.NewID("ior"), "fixture-user"))
+	})
+	args := []string{"env", "assign", "--env", reservationEnv, "--controller", "sva-controller-a",
+		"--intent-file", intentPath, "--expected-generation", "0"}
+	var out, diagnostic bytes.Buffer
+	if code := run(t.Context(), args, &out, &diagnostic); code == 0 || out.Len() != 0 ||
+		!strings.Contains(diagnostic.String(), "Iori assignment response http=200 phase=journal retry=false") {
+		t.Fatal("a failed local receipt save must leave stdout empty and stop automatic replay")
+	}
+}
+
+func TestAssignmentResponseDiagnosticsAreFailClosed(t *testing.T) {
+	for _, tc := range []struct {
+		status  int
+		failure ioriclient.ResponseFailure
+		want    bool
+	}{
+		{0, ioriclient.ResponseTransportFailure, true},
+		{200, ioriclient.ResponseBodyFailure, true},
+		{200, "", false},
+		{401, ioriclient.ResponseBodyFailure, false},
+		{403, "", false},
+		{409, "", false},
+		{429, "", false},
+		{500, "", false},
+		{503, "", true},
+	} {
+		var diagnostic bytes.Buffer
+		reportAssignmentResponse(&diagnostic, ioriclient.ResponseMeta{HTTPStatus: tc.status, Failure: tc.failure}, ioriclient.ErrAmbiguous)
+		if !strings.HasSuffix(diagnostic.String(), fmt.Sprintf("retry=%t\n", tc.want)) {
+			t.Errorf("HTTP %d phase %s retry = %s", tc.status, tc.failure, diagnostic.String())
+		}
 	}
 }
 

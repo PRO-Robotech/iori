@@ -354,6 +354,7 @@ func (s *Reconciler) ReconcileCatalog(ctx context.Context, catalog *CatalogSourc
 	if len(s.reader.config.WorkloadClients) != 0 {
 		slices.SortFunc(keys, func(a, b ProjectionKey) int { return strings.Compare(a.SubjectID, b.SubjectID) })
 	}
+	catalog.orderChangedHumanSubjects(keys)
 	if len(keys) == 0 {
 		if s.source != catalog {
 			return ErrProjectionUnavailable

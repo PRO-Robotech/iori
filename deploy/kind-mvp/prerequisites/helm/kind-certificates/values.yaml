@@ -1,6 +1,3 @@
-# Personal operator URI, when an operator certificate is issued in prt-iori.
-# The kube-apiserver webhook client trust is prepared before Kind starts.
-operatorSPIFFE: ""
-# From the signed candidate. Only this post-install Job reads the Ed25519 inputs.
+# The readiness Job verifies only public certificates from cert-manager.
 adapterImage: ""
 imagePullSecrets: []

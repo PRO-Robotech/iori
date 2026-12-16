@@ -38,6 +38,7 @@ type CatalogSource struct {
 	subjects         map[ProjectionKey]catalogEntry
 	keys             []ProjectionKey
 	humanVaultClient string
+	changedHumans    map[ProjectionKey]bool
 }
 
 type catalogEntry struct {

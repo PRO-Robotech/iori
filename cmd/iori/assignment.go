@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
@@ -65,17 +66,45 @@ func applyAssignment(ctx context.Context, session profileSession, journal *cliin
 	op, meta, err := session.client.AssignController(ctx, write, journal.Record().IdempotencyKey)
 	if err != nil {
 		observeFailedAttempt(journal, meta, err, stderr)
+		reportAssignmentResponse(stderr, meta, err)
 		return mutationResult{meta: meta}, err
 	}
 	receipt, err := write.DecodeReceipt(op, session.actor.SubjectID)
 	if err != nil {
 		observeFailedAttempt(journal, meta, ioriclient.ErrAmbiguous, stderr)
+		fmt.Fprintf(stderr, "Iori assignment response http=%d phase=receipt retry=false\n", meta.HTTPStatus)
 		return mutationResult{meta: meta}, ioriclient.ErrAmbiguous
 	}
-	return mutationResult{operation: op, meta: meta}, journal.SaveReceipt(cliintent.Receipt{
+	if err := journal.SaveReceipt(cliintent.Receipt{
 		OperationID: op.GetId(), RequestID: meta.RequestID,
 		Assignment: &cliintent.AssignmentReceipt{Target: cliintent.TargetFrom(receipt.GetAddress()), Generation: receipt.GetGeneration()},
-	})
+	}); err != nil {
+		fmt.Fprintf(stderr, "Iori assignment response http=%d phase=journal retry=false\n", meta.HTTPStatus)
+		return mutationResult{meta: meta}, err
+	}
+	return mutationResult{operation: op, meta: meta}, nil
+}
+
+// Only an exchange interrupted in transit or a dependency/gateway error can
+// be retried automatically. A complete invalid success response stays a failure.
+func reportAssignmentResponse(stderr io.Writer, meta ioriclient.ResponseMeta, err error) {
+	phase := "response"
+	retry := false
+	switch meta.Failure {
+	case ioriclient.ResponseTransportFailure:
+		phase = "transport"
+		retry = ioriclient.ExitCode(err) == 10
+	case ioriclient.ResponseBodyFailure:
+		phase = "body"
+		retry = meta.HTTPStatus == http.StatusOK && ioriclient.ExitCode(err) == 10
+	}
+	switch meta.HTTPStatus {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		var remote *ioriclient.APIError
+		retry = ioriclient.ExitCode(err) == 10 &&
+			(!errors.As(err, &remote) || (remote.Reason == "DEPENDENCY_UNAVAILABLE" && remote.Retryable))
+	}
+	fmt.Fprintf(stderr, "Iori assignment response http=%d phase=%s retry=%t\n", meta.HTTPStatus, phase, retry && meta.RetryAfter == 0)
 }
 
 func resumeAssignment(ctx context.Context, session profileSession, journal *cliintent.Journal,

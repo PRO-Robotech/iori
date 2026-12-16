@@ -1,6 +1,5 @@
 kanameCaPem: ""
 kanameIssuer: https://kaname.prt-kaname.svc.cluster.local:9096
 humanTokenPolicies: {}
-kindMaterials: false
 baoCertificates: false
 installationId: iori-mvp

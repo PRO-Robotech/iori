@@ -4,6 +4,7 @@
 package cliintent
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"sync"
@@ -101,7 +102,8 @@ func (j *Journal) Record() Record {
 	return j.record.clone()
 }
 
-// CheckVaultBody compares the reconstructed bytes to the original encoded request.
+// CheckVaultBody verifies the saved journal and compares the reconstructed
+// bytes to the original encoded request before a Vault exchange.
 func (j *Journal) CheckVaultBody(body []byte) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -112,6 +114,13 @@ func (j *Journal) CheckVaultBody(body []byte) error {
 	if intent.Vault == nil || !intent.Vault.acceptsBody(body) ||
 		!hmac.Equal([]byte(intent.vaultBodyMAC(j.vaultKey, body)), []byte(intent.BodyHMAC)) {
 		return ErrBodyMismatch
+	}
+	current, err := j.file.read()
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(current, j.original) {
+		return ErrIntegrity
 	}
 	return nil
 }

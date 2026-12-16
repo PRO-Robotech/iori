@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -188,6 +189,10 @@ func (s *Store) ReserveVaultIntent(ctx context.Context, request VaultIntentReque
 	}
 	if intent.State == VaultIntentClosed {
 		return nil, ErrVaultIntentTerminal
+	}
+	if intent.ReservedNow && intent.State == VaultIntentPending && intent.Actor.SubjectKind == "user" &&
+		strings.HasPrefix(intent.Actor.SubjectID, "user:") && intent.OwnerAccountID == intent.Address.AccountID {
+		s.wakeVaultHumanProjection(ctx)
 	}
 	return intent, nil
 }

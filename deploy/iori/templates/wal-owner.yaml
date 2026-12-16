@@ -9,8 +9,21 @@
 {{- $peers | toJson -}}
 {{- end -}}
 
+{{- define "iori.rejectWALOwnerInlineMaterial" -}}
+{{- $owner := . -}}
+{{- range $field := list "materialFiles" "materialBinaryFiles" -}}
+  {{- if hasKey $owner $field -}}
+    {{- $value := get $owner $field -}}
+    {{- if not (and (kindIs "map" $value) (empty $value)) -}}
+      {{- fail (printf "walOwner.%s rejects inline material. Use the OpenBao-issued WAL certificate" $field) -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.kindWALOwnerProfile" -}}
 {{- $owner := .Values.walOwner -}}
+{{- include "iori.rejectWALOwnerInlineMaterial" $owner -}}
 {{- $wal := .Values.walAdmission -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $workload := include "iori.walOwnerWorkload" . -}}
@@ -83,10 +96,8 @@
                  (regexMatch $dns $admissionName) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` $installation)) -}}
 {{- fail "invalid WAL owner cluster, admission or installation identifier" -}}
 {{- end -}}
-{{- $files := $owner.materialFiles | default dict -}}
-{{- $public := dict -}}
 {{- if .Values.api.baoCertificates.enabled -}}
-  {{- if or (ne $workload "iori-proxy") (ne .Release.Name "iori") $files $owner.materialBinaryFiles (ne $caller "spiffe://iori-kind.local/api/wal") -}}
+  {{- if or (ne $workload "iori-proxy") (ne .Release.Name "iori") (ne $caller "spiffe://iori-kind.local/api/wal") -}}
     {{- fail "the OpenBao WAL listener requires iori-proxy with the installed API caller and cert-manager projections only" -}}
   {{- end -}}
   {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
@@ -98,21 +109,9 @@
       {{- fail (printf "WAL pin differs from the installed client for %s" $role) -}}
     {{- end -}}
   {{- end -}}
-  {{- $sources := include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "wal-owner")
-                   "authorities" (dict "client-ca.crt" "wal-client")) | fromJsonArray -}}
-  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-wal-owner" "projectedSources" $sources -}}
-{{- else -}}
-{{- $materialKeys := list "tls.crt" "tls.key" "client-ca.crt" -}}
-{{- if not (and (kindIs "map" $files) (eq (len $files) (len $materialKeys))) -}}
-{{- fail "walOwner.materialFiles must supply exactly tls.crt, tls.key and client-ca.crt" -}}
 {{- end -}}
-{{- range $key := $materialKeys -}}
-  {{- $material := get $files $key -}}
-  {{- if not (and (kindIs "string" $material) (not (empty $material))) -}}
-  {{- fail (printf "walOwner.materialFiles requires nonempty text in %s" $key) -}}
-  {{- end -}}
-{{- end -}}
-{{- end -}}
+{{- $sources := include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "wal-owner")
+                  "authorities" (dict "client-ca.crt" "wal-client")) | fromJsonArray -}}
 {{- range .Values.components -}}
   {{- if and (eq .metadata.name $name) (has .kind (list "Deployment" "Service" "NetworkPolicy" "Role" "RoleBinding")) -}}
   {{- fail "native WAL owner and prepackaged WAL owner resources cannot be enabled together" -}}
@@ -260,11 +259,11 @@
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
 {{- $egress := append $api.egress (dict "to" (list $postgresPeer) "ports" (list (dict "port" 5432 "protocol" "TCP"))) -}}
-{{- merge $public (dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
+{{- dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
           "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
-          "config" $config "files" $files "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
+          "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
           "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes
-          "ingressPeers" $ingressPeers "egress" $egress) | toJson -}}
+          "ingressPeers" $ingressPeers "egress" $egress "materialKind" "ConfigMap" "tlsLeaf" "tls-wal-owner" "projectedSources" $sources | toJson -}}
 {{- end -}}
 
 {{- define "iori.walGenesisContainer" -}}
@@ -369,6 +368,7 @@ subjects:
 {{- end -}}
 
 {{- $owner := .Values.walOwner | default dict -}}
+{{- include "iori.rejectWALOwnerInlineMaterial" $owner -}}
 {{- if and (hasKey $owner "enabled") (not (kindIs "bool" $owner.enabled)) -}}
 {{- fail "walOwner.enabled must be a boolean" -}}
 {{- end -}}
@@ -387,21 +387,18 @@ subjects:
 {{- $revision := $profile.revision -}}
 {{- $mount := $profile.mount -}}
 {{- $config := $profile.config | toJson -}}
-{{- $materialSecret := printf "%s-material-%s" $name (dict "config" $config "files" $profile.files | toJson | sha256sum | trunc 16) -}}
+{{- $genesis := $profile.genesis | toJson -}}
+{{- $material := printf "%s-config-%s" $name (dict "config" $config "genesis" $genesis | toJson | sha256sum | trunc 16) -}}
 {{- $labels := include "iori.walOwnerLabels" $workload | fromJson -}}
 apiVersion: v1
-kind: Secret
+kind: ConfigMap
 metadata:
-  name: {{ $materialSecret }}
+  name: {{ $material }}
   namespace: {{ $namespace }}
-type: Opaque
 immutable: true
 data:
-  config.json: {{ $config | b64enc | quote }}
-  genesis.json: {{ $profile.genesis | toJson | b64enc | quote }}
-  {{- range $key, $value := $profile.files }}
-  {{ $key }}: {{ $value | b64enc | quote }}
-  {{- end }}
+  config.json: {{ $config | quote }}
+  genesis.json: {{ $genesis | quote }}
 ---
 {{ include "iori.walInventoryRBAC" $profile }}
 ---
@@ -499,13 +496,11 @@ spec:
             defaultMode: 0440
             sources:
               {{- include "iori.walReadSources" $profile | fromJsonArray | toYaml | nindent 14 }}
-              - secret:
-                  name: {{ $materialSecret }}
+              {{- $profile.projectedSources | toYaml | nindent 14 }}
+              - configMap:
+                  name: {{ $material }}
                   items:
                     - {key: config.json, path: config.json}
-                    - {key: tls.crt, path: tls.crt}
-                    - {key: tls.key, path: tls.key}
-                    - {key: client-ca.crt, path: client-ca.crt}
-        {{- $genesisSource := dict "secret" (dict "name" $materialSecret "items" (list (dict "key" "genesis.json" "path" "config.json"))) }}
+        {{- $genesisSource := dict "configMap" (dict "name" $material "items" (list (dict "key" "genesis.json" "path" "config.json"))) }}
         {{- include "iori.walGenesisVolume" (dict "profile" $profile "configuration" $genesisSource) | fromJson | list | toYaml | nindent 8 }}
 {{- end }}

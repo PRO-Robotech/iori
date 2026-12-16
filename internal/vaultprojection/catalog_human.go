@@ -13,6 +13,44 @@ import (
 	"github.com/google/uuid"
 )
 
+// HumanCatalogOrder keeps the preceding roster for scheduling only.
+type HumanCatalogOrder struct {
+	scopes map[ProjectionKey][]vaultgrant.ProjectionIntentEnrollment
+}
+
+// PrioritizeNewHumanScopes marks subjects whose enrolled scopes changed. Every
+// subject still goes through the same complete reconciliation and revocation checks.
+func (s *CatalogSource) PrioritizeNewHumanScopes(previous *HumanCatalogOrder) {
+	if previous == nil || s.humanVaultClient == "" {
+		return
+	}
+	current := make(map[ProjectionKey][]vaultgrant.ProjectionIntentEnrollment, len(s.subjects))
+	s.changedHumans = make(map[ProjectionKey]bool)
+	for key, entry := range s.subjects {
+		current[key] = entry.pendingEnrollments
+		if previous.scopes != nil && !slices.Equal(previous.scopes[key], entry.pendingEnrollments) {
+			s.changedHumans[key] = true
+		}
+	}
+	previous.scopes = current
+}
+
+func (s *CatalogSource) orderChangedHumanSubjects(keys []ProjectionKey) {
+	if len(s.changedHumans) == 0 {
+		return
+	}
+	slices.SortStableFunc(keys, func(a, b ProjectionKey) int {
+		switch {
+		case s.changedHumans[a] == s.changedHumans[b]:
+			return 0
+		case s.changedHumans[a]:
+			return -1
+		default:
+			return 1
+		}
+	})
+}
+
 // NewHumanCatalogSource reads one complete inventory before a pass can change
 // policies. Retained enrollments continue to produce an explicit empty policy
 // after their last authorized candidate disappears.

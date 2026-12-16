@@ -80,6 +80,134 @@ class AdminStreamTest(unittest.TestCase):
         self.assertEqual(stream.reply(notices=acceptance.COMMAND_NOTICE), {"grants": []})
 
 
+    def test_vault_retry_notice_only_accompanies_a_single_vault_receipt(self):
+        frame = (b"Iori intent file /workspace/session/vault.intent.json\n"
+                 b"Iori Vault retrying the saved intent\n")
+        receipt = b'{"operation":{"done":true}}\n'
+        stream, writer = self.stream()
+        writer.write(frame + receipt + b"iori> ")
+        self.assertEqual(stream.reply(notices=acceptance.VAULT_MUTATION_NOTICE), {"operation": {"done": True}})
+        for notices, suffix in (
+            (acceptance.COMMAND_NOTICE, receipt),
+            (acceptance.VAULT_MUTATION_NOTICE, receipt + receipt),
+            (acceptance.VAULT_MUTATION_NOTICE, b"private response\n" + receipt),
+            (acceptance.VAULT_MUTATION_NOTICE, b"Iori Vault recovery stopped after 5 request(s)\n"),
+        ):
+            with self.subTest(notices=notices, suffix=suffix):
+                stream, writer = self.stream()
+                writer.write(frame + suffix + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(notices=notices)
+                self.assertNotIn("private response", str(error.exception))
+
+    def test_assignment_unavailability_requires_exact_saved_intent_and_frame(self):
+        stream, writer = self.stream()
+        writer.write(b"Iori intent file /workspace/session/assignment.intent.json\n"
+                     b"Iori assignment response http=503 phase=response retry=true\n"
+                     b"Iori mutation outcome is unknown\n"
+                     b"Iori request ID 00000000-0000-4000-8000-000000000027\niori> "
+                     b'{"operation":{"done":true}}\niori> ')
+        with self.assertRaisesRegex(acceptance.AssignmentUnavailable, "00000000-0000-4000-8000-000000000027"):
+            stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_write=True)
+        self.assertEqual(stream.reply(assignment_write=True), {"operation": {"done": True}})
+
+    def test_assignment_never_resumes_ambiguous_or_denied_console_frames(self):
+        intent = b"Iori intent file /workspace/session/assignment.intent.json\n"
+        retry = b"Iori assignment response http=503 phase=response retry=true\n"
+        failure = b"Iori mutation outcome is unknown\n"
+        for frame in (
+            retry + failure,
+            intent.replace(b"assignment.intent.json", b"other.intent.json", 1) + retry + failure,
+            intent + retry + failure + b"private response\n",
+            intent + retry + b'{"operation":{"done":true}}\n',
+            intent + retry.replace(b"503", b"403", 1) + failure,
+            intent + retry.replace(b"503", b"200", 1) + failure,
+            intent + retry.replace(b"true", b"false", 1) + failure,
+        ):
+            with self.subTest():
+                stream, writer = self.stream()
+                writer.write(frame + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_write=True)
+                self.assertNotIsInstance(error.exception, acceptance.AssignmentUnavailable)
+                self.assertNotIn("private response", str(error.exception))
+
+
+class AssignmentTest(unittest.TestCase):
+    address = {"accountId": "account", "projectId": "project", "applicationId": "app", "environmentId": "env"}
+
+    def result(self, **fields):
+        return {"operation": {"id": "ior00000000000000001", "done": True, "response": {
+            "@type": "type.googleapis.com/kacho.cloud.iori.v1.AssignmentReceipt",
+            "result": "requested", "generation": "1", "address": self.address, **fields,
+        }}}
+
+    def run_assignment(self, console):
+        runner = acceptance.Acceptance()
+        runner.ensure_sign_in = Mock()
+        with redirect_stdout(io.StringIO()):
+            runner.assign_initial_environment(console, *self.address.values())
+
+    def test_resumes_only_the_original_assignment_once(self):
+        console = Mock()
+        console.reply.side_effect = [acceptance.AssignmentUnavailable("temporary outage"), self.result()]
+        self.run_assignment(console)
+        self.assertEqual([call.args for call in console.command.call_args_list], [
+            ("env", "assign", "--env", "env", "--controller", acceptance.KIND_CONTROLLER,
+             "--expected-generation", "0", "--intent-file", acceptance.ASSIGNMENT_INTENT),
+            ("resume", "--intent-file", acceptance.ASSIGNMENT_INTENT),
+        ])
+
+    def test_repeat_failure_and_mismatched_receipt_stop_acceptance(self):
+        transient = acceptance.AssignmentUnavailable("temporary outage")
+        wrong_scope = self.result(address={**self.address, "projectId": "different"})
+        cases = (
+            ([transient, transient, self.result()], "temporary outage", 2),
+            ([transient, self.result(generation="2")], "did not reach generation", 2),
+            ([transient, wrong_scope], "changed scope", 2),
+            ([acceptance.AcceptanceFailure("denied"), self.result()], "denied", 1),
+        )
+        for replies, message, calls in cases:
+            with self.subTest(message=message):
+                console = Mock()
+                console.reply.side_effect = replies
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, message):
+                    self.run_assignment(console)
+                self.assertEqual(console.command.call_count, calls)
+
+
+class VaultItemTest(unittest.TestCase):
+    def test_only_create_and_update_use_the_recovery_deadline(self):
+        for kind, prefix in (("secret", "ise-"), ("config", "icf-")):
+            with self.subTest(kind=kind):
+                runner = acceptance.Acceptance()
+                console = Mock()
+                env, key, item_id = "environment", "sample", prefix + "0" * 17
+                item = {"id": item_id, "kind": kind, "version": "1", "keys": [key], "registration": "pending"}
+                registration = {"itemId": item_id, "createOperationId": "operation", "kind": kind}
+                grant = {"environmentId": env, "roleId": acceptance.WORKLOAD_USE_ROLE, "status": "ACTIVE",
+                         "target": {"id": item_id}, "bindingId": "binding", "serviceAccountId": "service-account"}
+                runner.command = Mock(side_effect=[
+                    {"operation": {"id": "operation", "response": {"item": item}}},
+                    {"operation": {"response": registration}},
+                    grant,
+                    grant,
+                    {"operation": {"response": {"item": {**item, "version": "2", "registration": "registered"}}}},
+                ])
+                with redirect_stdout(io.StringIO()):
+                    binding, _, _ = runner.item(console, env, kind, key, 4, 6)
+                self.assertEqual(binding["ref"], {"id": item_id, "version": "1"})
+                commands = runner.command.call_args_list
+                recovery = {"timeout": 135, "notices": acceptance.VAULT_MUTATION_NOTICE}
+                self.assertEqual([(command.args[2:4], command.kwargs) for command in commands], [
+                    ((kind, "create"), recovery),
+                    ((kind, "confirm-registration"), {}),
+                    (("workload", "grant"), {}),
+                    (("workload", "grant"), {}),
+                    ((kind, "update"), recovery),
+                ])
+
+
 class ObserveTest(unittest.TestCase):
     env = "ien-00000000000000001"
 

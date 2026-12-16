@@ -32,10 +32,11 @@ type openBaoBindingLeaseOwnerConfiguration struct {
 		URI        string `json:"uri"`
 		SPKISHA256 string `json:"spkiSha256"`
 	} `json:"caller"`
-	Timeout         Duration  `json:"timeout"`
-	Database        Database  `json:"database"`
-	WAL             WALConfig `json:"wal"`
-	SigningSeedFile string    `json:"signingSeedFile"`
+	Timeout              Duration  `json:"timeout"`
+	Database             Database  `json:"database"`
+	WAL                  WALConfig `json:"wal"`
+	SigningSeedFile      string    `json:"signingSeedFile"`
+	SigningPublicKeyFile string    `json:"signingPublicKeyFile"`
 }
 
 // OpenOpenBaoBindingLeaseOwner loads the installation's signing identity
@@ -76,15 +77,11 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 	if err != nil {
 		return nil, nil, err
 	}
-	seed, err := readMaterial(cfg.SigningSeedFile, ed25519.SeedSize, true)
-	if err != nil || len(seed) != ed25519.SeedSize || ([ed25519.SeedSize]byte)(seed) == ([ed25519.SeedSize]byte{}) {
-		clear(seed)
-		return nil, nil, errors.New("OpenBao binding lease requires a protected Ed25519 seed")
+	seed, signingPublic, err := loadD5LeaseSigningKey(cfg.SigningSeedFile, cfg.SigningPublicKeyFile)
+	if err != nil {
+		return nil, nil, err
 	}
 	defer clear(seed)
-	signingKey := ed25519.NewKeyFromSeed(seed)
-	signingPublic := signingKey.Public().(ed25519.PublicKey)
-	clear(signingKey)
 	identities := []vaultRouteIdentity{
 		{&server.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
 		{&walTLS.ClientCertificate, x509.ExtKeyUsageClientAuth},
@@ -113,6 +110,37 @@ func OpenOpenBaoBindingLeaseOwner(ctx context.Context, path string) (*http.Serve
 	}
 	server.Handler = openBaoBindingLeaseHandler(cfg.InstallationID, caller, timeout, signer.Sign)
 	return server, signer.Close, nil
+}
+
+func loadD5LeaseSigningKey(seedFile, publicFile string) ([]byte, ed25519.PublicKey, error) {
+	public, err := loadD5LeasePublicKey(publicFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	seed, err := readMaterial(seedFile, ed25519.SeedSize, true)
+	if err != nil || len(seed) != ed25519.SeedSize || ([ed25519.SeedSize]byte)(seed) == ([ed25519.SeedSize]byte{}) {
+		clear(seed)
+		return nil, nil, errors.New("OpenBao binding lease requires a protected Ed25519 seed")
+	}
+	signingKey := ed25519.NewKeyFromSeed(seed)
+	defer clear(signingKey)
+	if !public.Equal(signingKey.Public()) {
+		clear(seed)
+		return nil, nil, errors.New("OpenBao binding lease seed differs from the installed public key")
+	}
+	return seed, public, nil
+}
+
+func loadD5LeasePublicKey(path string) (ed25519.PublicKey, error) {
+	raw, err := readMaterial(path, 43, false)
+	if err != nil {
+		return nil, errors.New("could not read the D5 lease public key")
+	}
+	public, err := decodeProofKey(string(raw))
+	if err != nil || ([ed25519.PublicKeySize]byte)(public) == ([ed25519.PublicKeySize]byte{}) {
+		return nil, errors.New("invalid D5 lease public key")
+	}
+	return public, nil
 }
 
 func openBaoBindingLeaseHandler(installation string, caller referencemeta.DatabaseOwnerPeer, timeout time.Duration, sign func(context.Context,

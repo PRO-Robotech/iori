@@ -16,7 +16,9 @@ import (
 	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/gowebpki/jcs"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -149,7 +151,11 @@ func (c *Client) ValidateSpec(ctx context.Context, id string, spec *ioriv1.Appli
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
-	raw, meta, err := c.doVault(ctx, http.MethodPost, environmentsPath+id+":validateSpec", nil, body, "")
+	call := c.doVault
+	if canValidateSpecWithoutVault(spec, body) {
+		call = c.do
+	}
+	raw, meta, err := call(ctx, http.MethodPost, environmentsPath+id+":validateSpec", nil, body, "")
 	if err != nil {
 		return nil, meta, err
 	}
@@ -159,6 +165,24 @@ func (c *Client) ValidateSpec(ctx context.Context, id string, spec *ioriv1.Appli
 		return nil, meta, protocolError("invalid Iori spec validation response")
 	}
 	return result, meta, nil
+}
+
+func canValidateSpecWithoutVault(input *ioriv1.ApplicationSpec, body []byte) bool {
+	for _, component := range input.GetComponents() {
+		if component == nil || len(component.GetBindings()) != 0 {
+			return false
+		}
+	}
+	// A JSON round trip must preserve the entire declaration. In particular,
+	// protojson can drop unknown wire fields from a newer client.
+	var encoded ioriv1.ApplicationSpec
+	if wireJSON.Unmarshal(body, &encoded) != nil || !proto.Equal(input, &encoded) {
+		return false
+	}
+	// Use the fast path only for a known valid declaration. The API still
+	// validates the original bytes and authorizes every dependency itself.
+	_, err := spec.NormalizeV1(input, spec.WriteVersion(input))
+	return err == nil
 }
 
 func (c *Client) ReplaceSpec(

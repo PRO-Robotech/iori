@@ -127,7 +127,7 @@ class BaoJWTBootstrap(fixture.ProxyRenderTests):
         self.render_jwt(values, upgrade=True, expected="must be installed before the first start on new storage")
         for field, data, expected in (
             ("baoCertificates", "true", "baoCertificates must be a boolean"),
-            ("kindMaterials", True, "kindMaterials and baoCertificates are mutually exclusive"),
+            ("kindMaterials", True, "kindMaterials has been retired"),
             ("kanameCaPem", CA, bootstrap),
             ("kanameIssuer", "https://other.example.test", bootstrap),
             ("humanTokenPolicies", {"installationId": INSTALLATION, "clientId": "preselected"}, bootstrap),
@@ -135,6 +135,10 @@ class BaoJWTBootstrap(fixture.ProxyRenderTests):
         ):
             with self.subTest(field=field):
                 self.render_jwt(values | {field: data}, expected=expected)
+
+    def test_refuses_retired_secret_lookup_even_without_other_input(self):
+        self.render_jwt({"kindMaterials": True}, expected="kindMaterials has been retired")
+        self.assertFalse(any("/secrets" in path for path in self.server.requests))
 
     def test_preserves_legacy_bootstrap_requests(self):
         document = self.render_jwt({"kanameCaPem": CA, "humanTokenPolicies": {"installationId": INSTALLATION, "deferred": True}})

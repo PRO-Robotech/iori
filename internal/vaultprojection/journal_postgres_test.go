@@ -278,6 +278,42 @@ func (w *journalTestWAL) Confirm(_ context.Context, approval store.WALApproval, 
 
 func journalTestDigest(nibble string) string { return "sha256:" + strings.Repeat(nibble, 64) }
 
+func TestPostgresHumanProjectionWakeup(t *testing.T) {
+	admin, writer, _ := projectionJournalFixture(t)
+	journal, err := OpenPostgresJournal(t.Context(), writer, &journalTestWAL{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer journal.Close()
+	ctx, cancel := context.WithCancel(t.Context())
+	wakeups := make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() { done <- journal.WatchHumanWakeups(ctx, wakeups) }()
+	defer func() {
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Errorf("listen did not stop with context: %v", err)
+		}
+	}()
+	requireWakeup := func() {
+		t.Helper()
+		select {
+		case <-wakeups:
+		case <-time.After(time.Second):
+			t.Fatal("ACL controller received no reconcile hint")
+		}
+	}
+	requireWakeup() // The initial pass after LISTEN also covers reconnects.
+	execJournalSQL(t, admin, `SELECT pg_catalog.pg_notify($1, 'ignored')`, store.VaultHumanProjectionWakeupChannel)
+	select {
+	case <-wakeups:
+		t.Fatal("unexpected notification payload woke the controller")
+	case <-time.After(100 * time.Millisecond):
+	}
+	execJournalSQL(t, admin, `SELECT pg_catalog.pg_notify($1, '')`, store.VaultHumanProjectionWakeupChannel)
+	requireWakeup()
+}
+
 func projectionJournalFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pgxpool.Config) {
 	t.Helper()
 	const database = "iori_d5_projection_test"

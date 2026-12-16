@@ -119,12 +119,52 @@ class KanameSourceTest(unittest.TestCase):
                   b"\nnew file mode 100644\n--- /dev/null\n+++ b/" + path + b"\n@@ -0,0 +1 @@\n+SELECT 1;\n")
         with self.assertRaisesRegex(ValueError, "may only touch"):
             BUILD.apply_source_patch(source, create.replace(path, b"internal/migrations/other.sql"))
-        for migration in (BUILD.TOTP_MIGRATION, BUILD.MAIL_MIGRATION):
+        for migration in BUILD.PATCH_MIGRATIONS:
             with self.subTest(migration=migration):
                 with self.assertRaisesRegex(ValueError, "may only be added once"):
                     BUILD.apply_source_patch(source, MODIFICATION.replace(b"internal/sample.go", migration))
                 BUILD.apply_source_patch(source, create.replace(path, migration))
                 self.assertEqual((source / migration.decode("ascii")).read_bytes(), b"SELECT 1;\n")
+
+    def test_historical_migration_is_an_exact_in_place_transformation(self):
+        source = self.scratch / "source"
+        historical = source / BUILD.PROJECT_MIGRATION.decode("ascii")
+        historical.parent.mkdir(parents=True)
+        historical.write_text(ORIGINAL)
+        edit = MODIFICATION.replace(b"internal/sample.go", BUILD.PROJECT_MIGRATION)
+        with self.assertRaisesRegex(ValueError, "unexpected source"):
+            BUILD.apply_source_patch(source, edit)
+        before = digest(historical)
+        with mock.patch.object(BUILD, "PROJECT_ORIGINAL", before):
+            with self.assertRaisesRegex(ValueError, "unexpected result"):
+                BUILD.apply_source_patch(source, edit)
+        after = digest(historical)
+        self.assertNotEqual(before, after)
+        historical.write_text(ORIGINAL)
+        with mock.patch.multiple(BUILD, PROJECT_ORIGINAL=before, PROJECT_RESULT=after):
+            BUILD.apply_source_patch(source, edit)
+            self.assertEqual(digest(historical), after)
+            with self.assertRaisesRegex(ValueError, "unexpected source"):
+                BUILD.apply_source_patch(source, edit)
+
+    def test_deployment_roster_is_a_single_pinned_test_change(self):
+        source = self.scratch / "source"
+        path = source / BUILD.DEPLOY_ROSTER.decode("ascii")
+        path.parent.mkdir(parents=True)
+        path.write_text(ORIGINAL)
+        patch = MODIFICATION.replace(b"internal/sample.go", BUILD.DEPLOY_ROSTER)
+        with self.assertRaisesRegex(ValueError, "unexpected source"):
+            BUILD.apply_source_patch(source, patch)
+        with self.assertRaisesRegex(ValueError, "may only touch"):
+            BUILD.apply_source_patch(source, MODIFICATION.replace(b"internal/sample.go", b"deploy/interactive_client_chart_test.go"))
+        with mock.patch.object(BUILD, "ROSTER_ORIGINAL", digest(path)):
+            with self.assertRaisesRegex(ValueError, "unexpected result"):
+                BUILD.apply_source_patch(source, patch)
+        expected = digest(path)
+        path.write_text(ORIGINAL)
+        with mock.patch.multiple(BUILD, ROSTER_ORIGINAL=digest(path), ROSTER_RESULT=expected):
+            BUILD.apply_source_patch(source, patch)
+            self.assertEqual(digest(path), expected)
 
     def test_rejects_outside_paths_and_nonregular_updates(self):
         source = self.scratch / "source"

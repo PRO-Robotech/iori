@@ -24,6 +24,12 @@ import (
 
 const adminProjectPollTimeout = 25 * time.Second
 
+var errAdminProjectPollDeadline = errors.New("Kaname project grant polling deadline")
+
+type adminProjectPollTimeoutError struct{ error }
+
+func (e *adminProjectPollTimeoutError) Unwrap() error { return e.error }
+
 type adminProjectGrantState struct {
 	Ticket ioriclient.KanameProjectGrantTicket `json:"ticket"`
 	Done   bool                                `json:"done"`
@@ -75,10 +81,22 @@ func adminProjectGrantFile(dir, origin, subject string, grant ioriclient.KanameP
 func applyAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
 	grant ioriclient.KanameProjectGrant, file string, stderr io.Writer,
 ) (ioriclient.KanameProjectGrantTicket, error) {
+	ticket, alreadyDone, err := completeAdminProjectGrant(ctx, client, subject, grant, file, stderr)
+	if err == nil && alreadyDone {
+		err = client.VerifyProjectGrant(ctx, subject, grant, ticket.BindingID)
+	}
+	return ticket, err
+}
+
+// completeAdminProjectGrant saves the verified operation outcome. Callers must
+// read the exact binding when they need to confirm its current state.
+func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
+	grant ioriclient.KanameProjectGrant, file string, stderr io.Writer,
+) (ticket ioriclient.KanameProjectGrantTicket, alreadyDone bool, err error) {
 	var state adminProjectGrantState
 	marker, err := json.Marshal(state)
 	if err != nil {
-		return state.Ticket, errors.New("cannot prepare the protected Kaname grant record")
+		return state.Ticket, false, errors.New("cannot prepare the protected Kaname grant record")
 	}
 	switch claim := trustedfile.CreatePrivate(file, marker); {
 	case claim == nil:
@@ -86,46 +104,54 @@ func applyAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistr
 		if err != nil {
 			if code := ioriclient.ExitCode(err); code >= 2 && code <= 6 && ctx.Err() == nil {
 				if removeErr := os.Remove(file); removeErr != nil {
-					return state.Ticket, errors.Join(err, errors.New("cannot release the unsubmitted Kaname grant record"))
+					return state.Ticket, false, errors.Join(err, errors.New("cannot release the unsubmitted Kaname grant record"))
 				}
-				return state.Ticket, err
+				return state.Ticket, false, err
 			}
-			return state.Ticket, errors.Join(err, errors.New("verify the exact grant in Kaname before attempting it again"))
+			return state.Ticket, false, errors.Join(err, errors.New("verify the exact grant in Kaname before attempting it again"))
 		}
 		fmt.Fprintln(stderr, "Kaname project grant operation", state.Ticket.OperationID)
 		if err := saveAdminProjectGrant(file, state); err != nil {
-			return state.Ticket, err
+			return state.Ticket, false, err
 		}
 	case errors.Is(claim, trustedfile.ErrExists):
 		raw, err := trustedfile.Read(file, 1024, true)
 		if err != nil || json.Unmarshal(raw, &state) != nil {
-			return state.Ticket, errors.New("cannot read the protected Kaname grant record")
+			return state.Ticket, false, errors.New("cannot read the protected Kaname grant record")
 		}
 		if !ids.IsValid(state.Ticket.OperationID, "iop") || !ids.IsValid(state.Ticket.BindingID, "acb") {
-			return state.Ticket, errors.New("the earlier grant outcome is unknown, verify the exact grant in Kaname before creating another")
+			return state.Ticket, false, errors.New("the earlier grant outcome is unknown, verify the exact grant in Kaname before creating another")
 		}
 	default:
-		return state.Ticket, errors.New("cannot create the protected Kaname grant record")
+		return state.Ticket, false, errors.New("cannot create the protected Kaname grant record")
 	}
 	if state.Done {
-		return state.Ticket, client.VerifyProjectGrant(ctx, subject, grant, state.Ticket.BindingID)
+		return state.Ticket, true, nil
 	}
-	if err := waitAdminProjectGrant(ctx, client, subject, grant, state.Ticket); err != nil {
-		return state.Ticket, err
+	if err := waitAdminProjectGrant(ctx, func(ctx context.Context) (bool, error) {
+		return client.PollProjectGrant(ctx, subject, grant, state.Ticket)
+	}); err != nil {
+		return state.Ticket, false, err
 	}
 	state.Done = true
-	return state.Ticket, saveAdminProjectGrant(file, state)
+	return state.Ticket, false, saveAdminProjectGrant(file, state)
 }
 
-func waitAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
-	grant ioriclient.KanameProjectGrant, ticket ioriclient.KanameProjectGrantTicket,
-) error {
-	ctx, cancel := context.WithTimeout(ctx, adminProjectPollTimeout)
+func waitAdminProjectGrant(ctx context.Context, poll func(context.Context) (bool, error)) (err error) {
+	ctx, cancel := context.WithTimeoutCause(ctx, adminProjectPollTimeout, errAdminProjectPollDeadline)
 	defer cancel()
+	defer func() {
+		// The transport returns exit 10 when its exchange is interrupted by
+		// the polling deadline. Preserve its original error for other callers.
+		if err != nil && context.Cause(ctx) == errAdminProjectPollDeadline &&
+			(errors.Is(err, context.DeadlineExceeded) || ioriclient.ExitCode(err) == 10) {
+			err = &adminProjectPollTimeoutError{err}
+		}
+	}()
 	ticks := time.NewTicker(300 * time.Millisecond)
 	defer ticks.Stop()
 	for {
-		done, err := client.PollProjectGrant(ctx, subject, grant, ticket)
+		done, err := poll(ctx)
 		if err != nil || done {
 			return err
 		}

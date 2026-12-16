@@ -13,7 +13,6 @@
     "profile": {
       "type": "string",
       "enum": [
-        "envoy",
         "kyverno",
         "openbao",
         "zot-public"

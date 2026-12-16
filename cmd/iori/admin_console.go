@@ -184,6 +184,7 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 	if attached {
 		ctx = context.WithValue(ctx, adminTunnelWorkspaceKey{}, session)
 	}
+	ctx = context.WithValue(ctx, vaultRecoveryPolicyKey{}, adminVaultRecovery)
 	fmt.Fprintln(stderr, adminConsoleUsage)
 	input := bufio.NewReaderSize(stdin, 16<<10)
 	for ctx.Err() == nil {

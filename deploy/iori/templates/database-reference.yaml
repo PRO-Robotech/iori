@@ -11,9 +11,118 @@
          "certificateFile" (printf "%s/%s.crt" .mount .name) "keyFile" (printf "%s/%s.key" .mount .name) | toJson -}}
 {{- end -}}
 
+{{- define "iori.d5LeaseKeyAgentHCL" -}}
+log_level = "warn"
+{{- if .file }}
+exit_after_auth = true
+{{- end }}
+vault {
+  address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+  ca_cert = "/etc/iori-d5-agent/ca.crt"
+}
+auto_auth {
+  method "kubernetes" {
+    mount_path = "auth/k8s-kind"
+    config = {
+      role = {{ .role | quote }}
+      token_path = "/etc/iori-d5-agent-auth/token"
+    }
+  }
+}
+{{- if .file }}
+template_config {
+  exit_on_retry_failure = true
+}
+{{- $validate := `{{ $value := .Data.data.value }}{{ $raw := base64Decode $value }}{{ if or (ne (printf "%v" .Data.metadata.version) "1") .Data.metadata.destroyed .Data.metadata.deletion_time (ne (len .Data.data) 1) (ne (len $raw) 32) (ne (base64Encode $raw) $value) }}{{ sprig_fail "invalid D5 lease key record" }}{{ end }}` }}
+template {
+  destination = {{ printf "/var/run/iori/d5-agent/%s" .file | quote }}
+  contents = {{ printf "{{ with secret %q }}%s{{ $raw }}{{ end }}" .path $validate | quote }}
+  create_dest_dirs = false
+  error_on_missing_key = true
+  perms = "0400"
+  backup = false
+}
+{{- else }}
+api_proxy {
+  use_auto_auth_token = "force"
+}
+listener "unix" {
+  address = "/var/run/iori/bao-agent/initializer.sock"
+  socket_mode = "0600"
+  socket_user = "65532"
+  socket_group = "65532"
+  tls_disable = true
+  require_request_header = true
+}
+{{- end }}
+{{- end -}}
+
+{{- define "iori.d5LeaseKeyAgentInputs" -}}
+{{- $data := dict "agent.hcl" (include "iori.d5LeaseKeyAgentHCL" .) "ca.crt" .ca -}}
+{{- dict "name" (printf "%s-agent-%s" .role ($data | toJson | sha256sum | trunc 10)) "data" $data "role" .role "file" .file | toJson -}}
+{{- end -}}
+
+{{- define "iori.d5LeaseKeyAgentConfig" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .agent.name }}
+  namespace: {{ .namespace }}
+immutable: true
+data: {{- .agent.data | toYaml | nindent 2 }}
+{{- end -}}
+
+{{- define "iori.d5LeaseKeyAgentContainer" -}}
+- name: openbao-d5-key-agent
+  image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+  imagePullPolicy: IfNotPresent
+  command: [/usr/bin/bao]
+  args: [agent, -config=/etc/iori-d5-agent/agent.hcl]
+  {{- if not .file }}
+  restartPolicy: Always
+  {{- end }}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {drop: [ALL]}
+  resources:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 250m, memory: 128Mi}
+  volumeMounts:
+    - {name: d5-agent-config, mountPath: /etc/iori-d5-agent, readOnly: true}
+    - {name: d5-agent-auth, mountPath: /etc/iori-d5-agent-auth, readOnly: true}
+    - {name: d5-agent-output, mountPath: {{ ternary "/var/run/iori/d5-agent" "/var/run/iori/bao-agent" (not (empty .file)) }}}
+{{- end -}}
+
+{{- define "iori.d5LeaseKeyAgentVolumes" -}}
+- name: d5-agent-config
+  configMap:
+    name: {{ .name }}
+- name: d5-agent-auth
+  projected:
+    defaultMode: 0440
+    sources:
+      - serviceAccountToken:
+          audience: {{ printf "iori://kind/%s" .role | quote }}
+          expirationSeconds: 600
+          path: token
+- name: d5-agent-output
+  emptyDir: {medium: Memory, sizeLimit: 1Mi}
+{{- end -}}
+
+{{- define "iori.d5OpenBaoEgress" -}}
+- to:
+    - namespaceSelector:
+        matchLabels: {kubernetes.io/metadata.name: prt-openbao}
+      podSelector:
+        matchLabels: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
+  ports: [{protocol: TCP, port: 8200}]
+{{- end -}}
+
 {{- define "iori.databaseReferenceAdapter" -}}
 {{- $owner := .owner -}}
 {{- $orderInstaller := .databaseOrderInstall | default dict -}}
+{{- $keyAgent := .d5KeyAgent | default dict -}}
 {{- $pullSecrets := $owner.imagePullSecrets | default list -}}
 {{- if $orderInstaller -}}
   {{- if or .job (ne .mode "openbao-binding-lease") -}}
@@ -89,9 +198,12 @@
 {{- $dsn := printf "postgresql://%s@%s:5432/%s?sslmode=verify-full&connect_timeout=3&sslcert=%s/postgres-client.crt&sslkey=%s/postgres-client.key" .dbUser $dbHost $dbName .mount .mount -}}
 {{- $payload := merge (dict "config.json" ($config | toJson) "database.dsn" $dsn) $files (.additionalFiles | default dict) -}}
 {{- $secret := printf "%s-material-%s" $resourcePrefix ($payload | toJson | sha256sum | trunc 12) -}}
-{{- $seedSecret := printf "%s-seed-%s" .name ((.signingSeed | default "") | sha256sum | trunc 12) -}}
 {{- $serverCA := printf "%s-ca" .clusterName -}}
 {{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
+{{- with $keyAgent }}
+{{ include "iori.d5LeaseKeyAgentConfig" (dict "agent" . "namespace" $.namespace) }}
+---
+{{- end }}
 {{- if not .job }}
 apiVersion: v1
 kind: ServiceAccount
@@ -112,18 +224,6 @@ data:
   {{- range $key, $value := $payload }}
   {{ $key }}: {{ $value | b64enc | quote }}
   {{- end }}
-{{- with .signingSeed }}
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: {{ $seedSecret }}
-  namespace: {{ $.namespace }}
-type: Opaque
-immutable: true
-data:
-  signing.seed: {{ . | quote }}
-{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -157,6 +257,9 @@ spec:
         - {protocol: TCP, port: {{ $walPort }}}
     {{- with .extraEgress }}
     {{- toYaml . | nindent 4 }}
+    {{- end }}
+    {{- if eq ($keyAgent.role | default "") "iori-d5-lease-signer" }}
+    {{- include "iori.d5OpenBaoEgress" . | nindent 4 }}
     {{- end }}
     - to:
         - namespaceSelector:
@@ -245,9 +348,14 @@ spec:
       {{- with $pullSecrets }}
       imagePullSecrets: {{ . | toYaml | nindent 8 }}
       {{- end }}
-      {{- with $orderInstaller }}
+      {{- if or $orderInstaller $keyAgent }}
       initContainers:
+        {{- with $orderInstaller }}
         {{- include "iori.databaseOrderInitContainer" . | nindent 8 }}
+        {{- end }}
+        {{- with $keyAgent }}
+        {{- include "iori.d5LeaseKeyAgentContainer" . | nindent 8 }}
+        {{- end }}
       {{- end }}
       containers:
         - name: {{ .name }}
@@ -273,8 +381,9 @@ spec:
             limits: {cpu: 250m, memory: 128Mi}
           volumeMounts:
             - {name: material, mountPath: {{ .mount | quote }}, readOnly: true}
-            {{- if .signingSeed }}
-            - {name: signing-seed, mountPath: /var/run/iori/openbao-binding-lease-key, readOnly: true}
+            {{- if $keyAgent }}
+            - {name: d5-agent-output, mountPath: /var/run/iori/d5-agent, readOnly: true}
+            - {name: d5-key-receipt, mountPath: /var/run/iori/d5-key-receipt, readOnly: true}
             {{- end }}
       volumes:
         {{- with $orderInstaller }}
@@ -292,12 +401,13 @@ spec:
               - secret:
                   name: {{ include "iori.databaseOrderCertificateSecret" .dbUser }}
                   items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
-        {{- if .signingSeed }}
-        - name: signing-seed
-          secret:
-            secretName: {{ $seedSecret }}
+        {{- if $keyAgent }}
+        {{- include "iori.d5LeaseKeyAgentVolumes" $keyAgent | nindent 8 }}
+        - name: d5-key-receipt
+          configMap:
+            name: iori-d5-lease-key
             defaultMode: 0440
-            items: [{key: signing.seed, path: signing.seed}]
+            items: [{key: ed25519, path: ed25519}]
         {{- end }}
 {{- if not .job }}
 ---
@@ -352,7 +462,7 @@ spec:
                  (ne $openBao.authMount "token") (regexMatch `^[a-z0-9][a-z0-9_-]{0,127}$` ($openBao.mountAccessor | default ""))
                  (regexMatch $uuid ($openBao.generation | default "")) (regexMatch $sha ($openBao.serverSpkiSha256 | default ""))
                  (ne ($openBao.serverSpkiSha256 | default "") (repeat 64 "0"))
-                 (regexMatch `^[A-Za-z0-9_-]{43}$` ($openBao.leasePublicKey | default ""))) -}}
+                 (or (not (hasKey $openBao "leasePublicKey")) (regexMatch `^[A-Za-z0-9_-]{43}$` $openBao.leasePublicKey))) -}}
   {{- fail "databaseReference requires the exact fenced OpenBao mount, data prefix, generation, signer key and TLS SPKI" -}}
 {{- end -}}
 {{- $mount := "/var/run/iori/database-reference" -}}
@@ -397,7 +507,9 @@ spec:
 {{- $bao := dict "origin" "https://openbao.prt-openbao.svc.cluster.local:8200" "namespace" $namespace "kvMount" $kv "dataPathPrefix" $prefix
                   "caFile" (printf "%s/openbao-ca.crt" $mount) "servingCertificateFile" (printf "%s/openbao-serving.crt" $mount)
                   "serverSpkiSha256" $openBao.serverSpkiSha256 "generation" $openBao.generation "mountAccessor" $openBao.mountAccessor
-                  "leasePublicKey" $openBao.leasePublicKey "authMount" $openBao.authMount "mountRead" $mountRead "leaseSigner" $signerTLS -}}
+                  "leasePublicKey" ($openBao.leasePublicKey | default "")
+                  "leasePublicKeyFile" "/var/run/iori/d5-agent/ed25519.bin" "leaseReceiptKeyFile" "/var/run/iori/d5-key-receipt/ed25519"
+                  "authMount" $openBao.authMount "mountRead" $mountRead "leaseSigner" $signerTLS -}}
 {{- $config := dict "address" $address "clusterId" $owner.clusterId "namespaceUid" $owner.namespaceUid "orders" $orders
                     "kaname" (dict "address" "kaname-internal.prt-kaname.svc.cluster.local:9091" "peerUri" $kaname.peerUri "tls" $kanameTLS) "openBao" $bao -}}
 {{- $api := dict "app.kubernetes.io/name" "iori-api" "app.kubernetes.io/instance" "iori-api" -}}
@@ -408,10 +520,12 @@ spec:
 {{- $egress := list (dict "to" (list $signerPeer) "ports" (list (dict "protocol" "TCP" "port" 8443)))
                     (dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091)))
                     (dict "to" (list $openBaoPeer) "ports" (list (dict "protocol" "TCP" "port" 8200))) -}}
+{{- $keyAgent := include "iori.d5LeaseKeyAgentInputs" (dict "role" "iori-d5-lease-public-reader" "file" "ed25519.bin"
+    "path" "platform-secrets/data/prt-iori/d5-lease-signing-public/v1" "ca" (include "iori.openBaoAgentCA" .)) | fromJson -}}
 {{- include "iori.databaseReferenceAdapter" (dict "owner" $owner "name" "iori-database-reference-owner" "mode" "database-reference" "mount" $mount
     "namespace" .Release.Namespace "releaseName" .Release.Name "clusterName" .Values.postgresql.name
     "postgresEnabled" .Values.postgresql.enabled "walAdmissionEnabled" .Values.walAdmission.enabled
     "walProfile" .Values.walAdmission.profile "walWorkload" (include "iori.walOwnerWorkload" .) "installationId" .Values.installationId
     "dbUser" "iori_db_order_reader" "config" $config "materialKeys" $files
-    "ingress" $api "extraEgress" $egress) }}
+    "ingress" $api "extraEgress" $egress "d5KeyAgent" $keyAgent) }}
 {{- end }}

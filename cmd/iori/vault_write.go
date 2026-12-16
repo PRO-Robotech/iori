@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"path/filepath"
 
 	"google.golang.org/protobuf/encoding/protojson"
@@ -109,29 +110,68 @@ func readVaultValues(path string) (map[string]string, error) {
 func applyVaultIntent(ctx context.Context, session profileSession, journal *cliintent.Journal,
 	write ioriclient.VaultWrite, stderr io.Writer,
 ) (mutationResult, error) {
-	record := journal.Record()
-	method, path := write.Request()
-	if method != record.Method || path != record.Path {
-		return mutationResult{}, cliintent.ErrBodyMismatch
-	}
-	if err := journal.CheckVaultBody(write.Body()); err != nil {
+	if err := checkVaultIntent(session, journal, write); err != nil {
 		return mutationResult{}, err
 	}
 	if _, err := fmt.Fprintln(stderr, "Iori intent file", journal.Path()); err != nil {
 		return mutationResult{}, errors.New("cannot report the Iori intent path")
 	}
+	policy, enabled := ctx.Value(vaultRecoveryPolicyKey{}).(vaultRecoveryPolicy)
+	action := journal.Record().Vault.Action
+	if enabled && (action == "create" || action == "update") {
+		return recoverVaultIntent(ctx, policy, session, journal, write, stderr)
+	}
+	return submitVaultIntent(ctx, session, journal, write, stderr, false)
+}
+
+func checkVaultIntent(session profileSession, journal *cliintent.Journal, write ioriclient.VaultWrite) error {
+	record := journal.Record()
+	if err := record.CheckIdentity(session.client.Origin(), session.actor); err != nil {
+		return err
+	}
+	method, path := write.Request()
+	if method != record.Method || path != record.Path {
+		return cliintent.ErrBodyMismatch
+	}
+	return journal.CheckVaultBody(write.Body())
+}
+
+func submitVaultIntent(ctx context.Context, session profileSession, journal *cliintent.Journal,
+	write ioriclient.VaultWrite, stderr io.Writer, recovering bool,
+) (mutationResult, error) {
+	record := journal.Record()
 	op, meta, err := session.client.WriteVaultItem(ctx, write, record.IdempotencyKey)
 	if err != nil {
-		observeFailedAttempt(journal, meta, err, stderr)
-		return mutationResult{meta: meta}, err
+		if recovering && meta.HTTPStatus == http.StatusOK && meta.Failure == "" && errors.Is(err, ioriclient.ErrAmbiguous) {
+			err = fmt.Errorf("Iori Vault returned an invalid HTTP 200 operation response: %w", err)
+		}
+		return vaultFailedAttempt(journal, meta, err, stderr, recovering)
 	}
 	receipt, err := ioriclient.DecodeVaultReceipt(op, session.actor.SubjectID)
 	if err != nil || !write.MatchesKeys(receipt.GetItem().GetKeys()) || record.CheckVaultReceipt(op.GetId(), receipt) != nil {
-		observeFailedAttempt(journal, meta, ioriclient.ErrAmbiguous, stderr)
-		return mutationResult{meta: meta}, ioriclient.ErrAmbiguous
+		err = ioriclient.ErrAmbiguous
+		if recovering {
+			err = fmt.Errorf("Iori Vault operation receipt differs from the saved intent: %w", err)
+		}
+		return vaultFailedAttempt(journal, meta, err, stderr, recovering)
 	}
-	result := mutationResult{operation: op, vaultReceipt: receipt, meta: meta}
-	return result, journal.SaveVaultReceipt(op.GetId(), receipt, meta.RequestID)
+	err = journal.SaveVaultReceipt(op.GetId(), receipt, meta.RequestID)
+	if err != nil && recovering {
+		return mutationResult{meta: meta}, fmt.Errorf("Iori Vault receipt could not be durably saved: %w", err)
+	}
+	return mutationResult{operation: op, vaultReceipt: receipt, meta: meta}, err
+}
+
+func vaultFailedAttempt(journal *cliintent.Journal, meta ioriclient.ResponseMeta, requestErr error,
+	stderr io.Writer, recovering bool,
+) (mutationResult, error) {
+	if err := saveFailedAttempt(journal, meta, requestErr); err != nil {
+		if recovering {
+			return mutationResult{meta: meta}, fmt.Errorf("Iori Vault attempt could not be durably saved: %w", err)
+		}
+		fmt.Fprintln(stderr, err)
+	}
+	return mutationResult{meta: meta}, requestErr
 }
 
 func resumeVault(ctx context.Context, session profileSession, journal *cliintent.Journal,

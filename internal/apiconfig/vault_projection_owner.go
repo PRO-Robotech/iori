@@ -283,10 +283,48 @@ func (s projectionCandidateSourceBySubject) ReadCandidate(ctx context.Context, r
 	return s.defaultSource.ReadCandidate(ctx, request)
 }
 
+// WatchVaultProjectionWakeups keeps the optional human scheduler connected.
+// Its caller also runs periodic reconciliation independently of this connection.
+func WatchVaultProjectionWakeups(ctx context.Context, path string, wakeups chan<- struct{}) {
+	for ctx.Err() == nil {
+		if err := watchVaultProjectionWakeups(ctx, path, wakeups); err == nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
+
+func watchVaultProjectionWakeups(ctx context.Context, path string, wakeups chan<- struct{}) error {
+	cfg, err := loadVaultProjectionOwner(path)
+	if err != nil || cfg.HumanPrimaryClientIDFile == "" {
+		return err
+	}
+	database, err := cfg.Database.Load()
+	if err != nil {
+		return err
+	}
+	wal, err := cfg.WAL.load(cfg.InstallationID)
+	if err != nil {
+		return err
+	}
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	journal, err := vaultprojection.OpenPostgresJournal(startup, database, wal)
+	cancel()
+	if err != nil {
+		return err
+	}
+	defer journal.Close()
+	return journal.WatchHumanWakeups(ctx, wakeups)
+}
+
 // ReconcileVaultProjection applies one complete catalog from the external
 // provisioner. Failure for one identity leaves its proof closed and the pass
 // continues for the other declared identities.
-func ReconcileVaultProjection(ctx context.Context, path string) error {
+func ReconcileVaultProjection(ctx context.Context, path string, previous *vaultprojection.HumanCatalogOrder) error {
 	cfg, err := loadVaultProjectionOwner(path)
 	if err != nil {
 		return err
@@ -389,6 +427,7 @@ func ReconcileVaultProjection(ctx context.Context, path string) error {
 	if err != nil {
 		return fmt.Errorf("configure Vault projection writer: %w", err)
 	}
+	source.PrioritizeNewHumanScopes(previous)
 	if err := writer.ReconcileCatalog(ctx, source); err != nil {
 		return fmt.Errorf("reconcile Vault projection catalog: %w", err)
 	}

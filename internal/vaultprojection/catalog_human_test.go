@@ -6,6 +6,7 @@ package vaultprojection
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
@@ -16,6 +17,40 @@ type humanCatalogReader func(context.Context, vaultgrant.HumanProjectionRequest)
 
 func (f humanCatalogReader) ReadHumanProjectionPage(ctx context.Context, q vaultgrant.HumanProjectionRequest) (*vaultgrant.HumanProjectionPage, error) {
 	return f(ctx, q)
+}
+
+func TestHumanCatalogPrioritizesNewScopesWithoutDroppingEarlierSubjects(t *testing.T) {
+	workload := ProjectionKey{SubjectID: "service_account:workload"}
+	a := ProjectionKey{SubjectID: "user:a"}
+	b := ProjectionKey{SubjectID: "user:b"}
+	z := ProjectionKey{SubjectID: "user:z"}
+	environment := vaultgrant.ProjectionIntentEnrollment{EnvironmentID: "ien-first"}
+	additional := vaultgrant.ProjectionIntentEnrollment{EnvironmentID: "ien-second"}
+	var prior HumanCatalogOrder
+	source := &CatalogSource{humanVaultClient: "vault-client", subjects: map[ProjectionKey]catalogEntry{
+		a: {pendingEnrollments: []vaultgrant.ProjectionIntentEnrollment{environment}},
+		b: {pendingEnrollments: []vaultgrant.ProjectionIntentEnrollment{environment}},
+	}}
+	source.PrioritizeNewHumanScopes(&prior)
+	keys := []ProjectionKey{workload, a, b}
+	source.orderChangedHumanSubjects(keys)
+	if !slices.Equal(keys, []ProjectionKey{workload, a, b}) {
+		t.Fatalf("initial inventory changed the default order: %v", keys)
+	}
+	source.subjects[a] = catalogEntry{pendingEnrollments: []vaultgrant.ProjectionIntentEnrollment{environment, additional}}
+	source.subjects[z] = catalogEntry{pendingEnrollments: []vaultgrant.ProjectionIntentEnrollment{environment}}
+	source.PrioritizeNewHumanScopes(&prior)
+	keys = []ProjectionKey{workload, a, b, z}
+	source.orderChangedHumanSubjects(keys)
+	if !slices.Equal(keys, []ProjectionKey{a, z, workload, b}) {
+		t.Fatalf("changed and new subjects did not go first in the same full pass: %v", keys)
+	}
+	source.PrioritizeNewHumanScopes(&prior)
+	keys = []ProjectionKey{workload, a, b, z}
+	source.orderChangedHumanSubjects(keys)
+	if !slices.Equal(keys, []ProjectionKey{workload, a, b, z}) {
+		t.Fatalf("unchanged subjects retained priority across passes: %v", keys)
+	}
 }
 
 func TestHumanCatalogDiscoversNewScopeAndRetainsItAfterRevocation(t *testing.T) {

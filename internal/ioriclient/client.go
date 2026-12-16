@@ -211,6 +211,12 @@ func (c *Client) Origin() string {
 	return c.origin.String()
 }
 
+// RequestTimeout is the maximum time allowed for one exchange. Callers
+// coordinating several exchanges can reserve this time before starting one.
+func (c *Client) RequestTimeout() time.Duration {
+	return c.timeout
+}
+
 // CloseIdleConnections освобождает простаивающие соединения при завершении команды.
 func (c *Client) CloseIdleConnections() {
 	c.reads.CloseIdleConnections()
@@ -290,7 +296,7 @@ func (c *Client) doRequest(
 	// RoundTrip выполняет один обмен с настроенным адресом, включая ответы 3xx.
 	response, err := transport.RoundTrip(req)
 	if err != nil {
-		return nil, ResponseMeta{}, transportError(err, mutation)
+		return nil, ResponseMeta{Failure: ResponseTransportFailure}, transportError(err, mutation)
 	}
 	defer response.Body.Close()
 	meta := responseMetadata(response.Header, response.StatusCode)
@@ -302,6 +308,7 @@ func (c *Client) doRequest(
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxResponseBytes+1))
 	if err != nil {
+		meta.Failure = ResponseBodyFailure
 		return nil, meta, transportError(err, mutation)
 	}
 	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))

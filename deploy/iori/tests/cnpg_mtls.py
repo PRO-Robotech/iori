@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Render the Kind CloudNativePG release with its complete public SQL bootstrap."""
 
-from base64 import b64decode, b64encode
+from base64 import b64decode
 import json
 import re
 import subprocess
@@ -10,6 +10,7 @@ import unittest
 import yaml
 
 import proxy as fixture
+from cold_install_values import install_openbao_ca
 
 
 PREREQUISITES = fixture.CHART.parent / "kind-mvp/prerequisites"
@@ -203,13 +204,13 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                 "metadata": {"name": pod_name, "namespace": fixture.NAMESPACE},
                 "spec": {"volumeName": f"pvc-original-{index}"}, "status": {"phase": "Bound"},
             }, None)
+        self.install_wal_trust()
         release = self.render({
             "proxy": {"enabled": True, "image": fixture.IMAGE},
             "postgresql": {"enabled": False}, "walAdmission": {**WAL, "enabled": False},
             "walOwner": {
                 "enabled": True, "image": fixture.IMAGE, "sourceRevision": fixture.REVISION,
                 "callerUri": "spiffe://fixture.test/api/wal", "kubernetes": {"apiServerIP": "10.96.0.1"},
-                "materialFiles": {key: f"fixture {key}" for key in ("tls.crt", "tls.key", "client-ca.crt")},
             },
         })
         pod = release["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
@@ -292,17 +293,61 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         }
         wal_keys = ("wal.crt", "wal.key", "wal-ca.crt")
         server_keys = (*wal_keys, "tls.crt", "tls.key", "client-ca.crt")
-        signer = self.render({**common, "openBaoBindingLease": {
-            **common_adapter, "caller": peer, "signingSeedBase64": b64encode(bytes(range(32))).decode(),
+        signer_values = {
+            **common_adapter, "caller": peer, "bootstrapKubernetes": {"apiServerIP": "10.96.0.1"},
             "materialFiles": {key: f"fixture {key}" for key in server_keys},
-        }}, release="iori-api")
+        }
+        install_openbao_ca(self)
+        self.render({**common, "openBaoBindingLease": {**signer_values, "signingSeedBase64": "obsolete"}},
+                    release="iori-api", expected="signingSeedBase64 is retired")
+        signer = self.render({**common, "openBaoBindingLease": signer_values}, release="iori-api")
         signer_pod = self.assert_adapter_certificate(signer, "Deployment", "iori-openbao-binding-lease", "lease")
-        self.assertEqual([container["name"] for container in signer_pod["initContainers"]], ["install-database-order"])
+        self.assertEqual([container["name"] for container in signer_pod["initContainers"]],
+                         ["install-database-order", "openbao-d5-key-agent"])
         init_projected = next(volume for volume in signer_pod["volumes"] if volume["name"] == "database-order-material")
         self.assertEqual([source["secret"]["name"] for source in init_projected["projected"]["sources"]],
                          ["iori-postgres-ca", "tls-iori-postgres-db-order-installer", "tls-iori-postgres-db-order-reader"])
         self.assertEqual([mount["name"] for mount in signer_pod["containers"][0]["volumeMounts"]],
-                         ["material", "signing-seed"])
+                         ["material", "d5-agent-output", "d5-key-receipt"])
+        self.assertFalse([name for kind, name in signer if kind == "Secret" and "-seed-" in name])
+        signer_agent = next(volume for volume in signer_pod["volumes"] if volume["name"] == "d5-agent-config")["configMap"]
+        hcl = signer["ConfigMap", signer_agent["name"]]["data"]["agent.hcl"]
+        self.assertIn("d5-lease-signing-seed/v1", hcl)
+        self.assertNotIn("d5-lease-signing-public/v1", hcl)
+        receipt = signer["ConfigMap", "iori-d5-lease-key"]
+        self.assertNotIn("data", receipt)
+        boot = next(resource for (kind, _), resource in signer.items() if kind == "Job")["spec"]["template"]["spec"]
+        self.assertEqual(boot["serviceAccountName"], "iori-d5-lease-key-initializer")
+        self.assertEqual(boot["initContainers"][0]["restartPolicy"], "Always")
+        self.assertEqual(signer["Role", "iori-d5-lease-key-initializer"]["rules"], [{
+            "apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-d5-lease-key"], "verbs": ["get", "patch"],
+        }])
+        reader_keys = (*server_keys, "kaname.crt", "kaname.key", "kaname-ca.crt", "openbao-ca.crt", "openbao-serving.crt",
+                       "lease-serving.crt", "lease-client.crt", "lease-client.key", "mount-read.crt", "mount-read.key",
+                       *(f"order-notes-db-{purpose}.{ext}" for purpose in ("roleRead", "policyRead", "issue") for ext in ("crt", "key")))
+        reader = self.render({**common, "databaseReference": {
+            **common_adapter, "caller": peer, "address": scope, "clusterId": "fixture", "namespaceUid": fixture.UID,
+            "kaname": {"peerUri": peer["uri"]},
+            "openBao": {
+                "kvMount": "iori-d5-kv", "dataPathPrefix": "iori-d5-kv/data/notes", "authMount": "d5-certs",
+                "mountAccessor": "kv-fixture", "generation": fixture.UID, "serverSpkiSha256": "b" * 64,
+                "leaseSigner": {"peerUri": "spiffe://fixture.test/d5/signer", "peerSpkiSha256": "c" * 64},
+                "mountRead": {"role": "mount-read", "policy": "mount-read", "entityId": fixture.UID},
+            },
+            "orders": [{
+                "requestId": "notes-db", "role": "notes-role", "policy": "notes-policy", "policyVersion": 1,
+                "tokenExplicitMaxTtl": "15s",
+                "selectors": [{"componentId": "notes", "envName": "DATABASE_URL", "key": "dsn"}],
+                **{purpose: {"role": "reader-" + purpose.lower(), "policy": "reader-" + purpose.lower(),
+                             "entityId": fixture.UID} for purpose in ("roleRead", "policyRead", "issue")},
+            }],
+            "materialFiles": {key: f"fixture {key}" for key in reader_keys},
+        }}, release="iori-api")
+        reader_pod = self.assert_adapter_certificate(reader, "Deployment", "iori-database-reference-owner", "reader")
+        reader_agent = next(volume for volume in reader_pod["volumes"] if volume["name"] == "d5-agent-config")["configMap"]
+        reader_hcl = reader["ConfigMap", reader_agent["name"]]["data"]["agent.hcl"]
+        self.assertIn("d5-lease-signing-public/v1", reader_hcl)
+        self.assertNotIn("d5-lease-signing-seed/v1", reader_hcl)
 
         enrollment = self.render({**common, "openBaoBindingEnrollment": {
             **common_adapter, "action": "retire", "generation": fixture.UID,

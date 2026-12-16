@@ -7,6 +7,19 @@
   {{- if not $api.enabled }}{{- fail "api.baoCertificates requires api.enabled" }}{{- end }}
   {{- include "iori.validateApiBaoInputs" . }}
 {{- end }}
+{{- $binary := $api.materialBinaryFiles }}
+{{- if not (kindIs "map" $binary) }}
+  {{- fail "api.materialBinaryFiles must map filenames to file contents" }}
+{{- end }}
+{{- $descriptor := .Files.Get "files/kind/kaname-registration.pb" | b64enc }}
+{{- range $name, $encoded := $binary }}
+  {{- if ne $name "kaname-api.pb" }}
+    {{- fail "api.materialBinaryFiles accepts only the packaged public Kaname registration descriptor" }}
+  {{- end }}
+  {{- if not (and $descriptor (kindIs "string" $encoded) (eq $encoded $descriptor)) }}
+    {{- fail "api.materialBinaryFiles.kaname-api.pb must match the public descriptor packaged in this chart" }}
+  {{- end }}
+{{- end }}
 {{- $publicationImage := $api.kanamePublicationImage }}
 {{- $generateRuntimeKeys := $api.generateRuntimeKeys }}
 {{- $openBaoVaultBodyKey := .Values.vaultRoute.enabled }}
@@ -24,9 +37,9 @@
 {{- if and $api.enabled $publicationImage (not (get $api.materialFiles "config.json")) }}
   {{- fail "api.kanamePublicationImage requires Helm-owned API config.json" }}
 {{- end }}
-{{- if and $api.enabled (or $api.materialFiles $api.materialBinaryFiles) }}
-{{- if or (not (kindIs "map" $api.materialFiles)) (not (kindIs "map" $api.materialBinaryFiles)) }}
-  {{- fail "api.materialFiles and api.materialBinaryFiles must map filenames to file contents" }}
+{{- if and $api.enabled (or $api.materialFiles $binary) }}
+{{- if not (kindIs "map" $api.materialFiles) }}
+  {{- fail "api.materialFiles must map filenames to file contents" }}
 {{- end }}
 {{- if not (get $api.materialFiles "config.json") }}
   {{- fail "api.materialFiles requires config.json" }}
@@ -36,22 +49,19 @@
 {{- end }}
 {{- $files := dict }}
 {{- range $name, $contents := $api.materialFiles }}
+  {{- if eq $name "kaname-api.pb" }}
+    {{- fail "api.materialFiles rejects an inline Kaname registration descriptor. Use the packaged public descriptor" }}
+  {{- end }}
   {{- if or (not (kindIs "string" $contents)) (empty $contents) }}
     {{- fail (printf "api.materialFiles entry %q must contain nonempty text" $name) }}
   {{- end }}
   {{- if ne $contents (get (fromJson (toJson (dict "text" $contents))) "text") }}
-    {{- fail (printf "use api.materialBinaryFiles for %q because Helm stores release values as JSON" $name) }}
+    {{- fail (printf "api.materialFiles entry %q must be valid UTF-8 text" $name) }}
   {{- end }}
   {{- $_ := set $files $name ($contents | b64enc) }}
 {{- end }}
-{{- range $name, $encoded := $api.materialBinaryFiles }}
-  {{- if hasKey $files $name }}
-    {{- fail (printf "duplicate API material filename %q" $name) }}
-  {{- end }}
-  {{- if or (not (kindIs "string" $encoded)) (empty $encoded) (ne $encoded ($encoded | b64dec | b64enc)) }}
-    {{- fail (printf "api.materialBinaryFiles entry %q must contain canonical base64" $name) }}
-  {{- end }}
-  {{- $_ := set $files $name $encoded }}
+{{- if hasKey $binary "kaname-api.pb" }}
+  {{- $_ := set $files "kaname-api.pb" $descriptor }}
 {{- end }}
 {{- $config := mustFromJson (get $api.materialFiles "config.json") }}
 {{- $nativeWorkloads := dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $config }}
@@ -265,7 +275,7 @@ data:
   {{- end }}
 {{- if (.Values.kindApplication | default dict).enabled }}
 binaryData:
-  kaname-api.pb: {{ .Files.Get "files/kind/kaname-registration.pb" | b64enc | quote }}
+  kaname-api.pb: {{ $descriptor | quote }}
 {{- end }}
 {{- else }}
 apiVersion: v1

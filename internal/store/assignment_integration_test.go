@@ -288,6 +288,34 @@ func TestW4StoreAssignmentBoundaries(t *testing.T) {
 		assertReservationSQLState(t, err, "25000")
 	})
 
+	t.Run("lost_wal_confirmation_replays_the_committed_generation", func(t *testing.T) {
+		address := target(43)
+		request := assignmentFixtureRequest(address, "controller-b", "lost-wal-confirm", 0)
+		broken, err := New(runtime, readinessFixtureWAL{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if receipt, err := broken.RequestAssignment(t.Context(), request); receipt != nil || !errors.Is(err, ErrWALAuthorityUnavailable) {
+			t.Fatalf("missing WAL confirmation returned a receipt or wrong result: %+v (%v)", receipt, err)
+		}
+		assertReservationCount(t, admin, 1, `SELECT count(*) FROM iori.assignment_generations WHERE environment_id = 'assignment-env-43'`)
+		originalID := request.Receipt.ID
+		request.Receipt.ID, request.RequestID = "unused-replay-operation", "new-correlation-id"
+		replayed := assign(t, request, 1)
+		if replayed.ID != originalID {
+			t.Fatal("the original operation ID must survive loss of the WAL confirmation")
+		}
+		var generations, receipts, audits int
+		err = admin.QueryRow(t.Context(), `SELECT
+			(SELECT count(*) FROM iori.assignment_generations WHERE environment_id=$1),
+			(SELECT count(*) FROM iori.operation_receipts WHERE environment_id=$1 AND rpc=$2),
+			(SELECT count(*) FROM iori.audit_events WHERE operation_id=$3)`,
+			address.EnvironmentID, AssignControllerRPC, originalID).Scan(&generations, &receipts, &audits)
+		if err != nil || generations != 1 || receipts != 1 || audits != 1 {
+			t.Fatalf("replay changed counts: generations=%d receipts=%d audit=%d (%v)", generations, receipts, audits, err)
+		}
+	})
+
 	t.Run("down_removes_only_assignment_artifacts", func(t *testing.T) {
 		tx, err := admin.Begin(t.Context())
 		if err != nil {

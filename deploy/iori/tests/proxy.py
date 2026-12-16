@@ -430,18 +430,26 @@ class ProxyRenderTests(unittest.TestCase):
             })
         self.server.documents[f"{prefix}/{plural}/{meta['name']}"] = document
 
-    def install_wal_fixture(self, vault=False, workload_contracts=False, workload_guard=False):
-        wal = {"profile": "kind-single-node", "ownerWorkload": "iori-proxy"}
+    def install_wal_trust(self):
+        self.add_installed_resource("ConfigMap", {
+            "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
+            "metadata": {"name": "bao-certificates-trust", "namespace": NAMESPACE,
+                         "labels": {"app.kubernetes.io/managed-by": "Helm"}},
+            "data": {"wal-client.ca.crt": "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jYQ==\n-----END CERTIFICATE-----\n"},
+        }, "bao-certificates")
+
+    def install_wal_fixture(self, vault=False, workload_contracts=False, workload_guard=False, owner="iori-proxy"):
+        wal = {"profile": "kind-single-node", "ownerWorkload": owner}
         record_values = {"walAdmission": {**wal, "enabled": True}, "postgresql": {"enabled": False}}
         records = self.render(record_values, server=False, release="iori-wal-record")
-        self.assertEqual(records["ServiceAccount", "iori-proxy"]["automountServiceAccountToken"], False)
+        self.assertEqual(records["ServiceAccount", owner]["automountServiceAccountToken"], False)
         grant = records["Role", "iori-wal-admission-publisher"]["rules"]
         self.assertEqual(grant, [{"apiGroups": ["iori.pro-robotech.io"], "resources": ["waladmissions"],
                                   "resourceNames": ["iori-mvp"], "verbs": ["get", "update"]}])
         bound = records["RoleBinding", "iori-wal-admission-publisher"]["subjects"]
-        self.assertEqual(bound, [{"kind": "ServiceAccount", "name": "iori-proxy", "namespace": NAMESPACE}])
+        self.assertEqual(bound, [{"kind": "ServiceAccount", "name": owner, "namespace": NAMESPACE}])
         guard = records["ValidatingAdmissionPolicy", "iori-kind-wal-genesis"]["spec"]
-        self.assertIn("system:serviceaccount:prt-iori:iori-proxy", guard["matchConditions"][0]["expression"])
+        self.assertIn(f"system:serviceaccount:prt-iori:{owner}", guard["matchConditions"][0]["expression"])
         self.assertIn("oldObject.spec.generation == '0' && !oldObject.spec.active", guard["validations"][0]["expression"])
         self.assertIn("object.spec.generation == '1' && object.spec.active", guard["validations"][0]["expression"])
         policy = records["ValidatingAdmissionPolicy", "iori-kind-wal-genesis"]
@@ -483,14 +491,17 @@ class ProxyRenderTests(unittest.TestCase):
             })
         intake = bootstrap["ConfigMap", "iori-wal-genesis-intake"]
         bound = json.loads(intake["data"]["intake.json"])
-        self.assertEqual(bound["ownerWorkload"], "iori-proxy")
+        if owner == "iori-wal-owner":
+            self.assertNotIn("ownerWorkload", bound)
+        else:
+            self.assertEqual(bound["ownerWorkload"], owner)
         identity = bound.pop("identity")
         self.assertEqual(identity, sha256(json.dumps(bound, separators=(",", ":"), sort_keys=True).encode()).hexdigest())
         cluster = bootstrap["Cluster", "iori-postgres"]
         self.assertEqual(cluster["metadata"]["annotations"]["iori.pro-robotech.io/wal-genesis-intake"], identity)
         peers = bootstrap["NetworkPolicy", "iori-wal-genesis-fence"]["spec"]["ingress"][0]["from"]
         self.assertEqual(peers[-1], {"podSelector": {"matchLabels": {
-            "app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
+            "app.kubernetes.io/name": owner, "app.kubernetes.io/instance": owner,
         }}})
         cluster_uid = "20000000-1234-4234-8234-000000000000"
         cluster["metadata"]["uid"] = cluster_uid
@@ -523,8 +534,8 @@ class ProxyRenderTests(unittest.TestCase):
             "enabled": True, "image": "fixture.test/iori-wal-owner@sha256:" + "d" * 64, "sourceRevision": REVISION,
             "callerUri": "spiffe://fixture.test/api/wal",
             "kubernetes": {"apiServerIP": "10.96.0.1"},
-            "materialFiles": {key: f"wal {key}" for key in ("tls.crt", "tls.key", "client-ca.crt")},
         }
+        self.install_wal_trust()
         return values, policy, admission, intake
 
     def assert_workload_contracts(self, docs, values):
@@ -860,6 +871,48 @@ class ProxyRenderTests(unittest.TestCase):
         intake["data"]["intake.json"] = original.replace("iori-proxy", "iori-wal-owner")
         self.render(values, expected="exact prepared Kind database")
 
+    def test_standalone_wal_projects_issued_tls_and_public_configuration(self):
+        name = "iori-wal-owner"
+        fixture_values, _, _, _ = self.install_wal_fixture(owner=name)
+        values = {key: fixture_values[key] for key in ("walOwner", "walAdmission", "postgresql")}
+        self.server.requests = []
+        docs = self.render(values, release=name)
+        self.assertFalse([name for kind, name in docs if kind == "Secret"])
+        self.assertFalse([path for path in self.server.requests if "/secrets/" in path])
+
+        pod = docs["Deployment", name]["spec"]["template"]["spec"]
+        volumes = {volume["name"]: volume["projected"]["sources"] for volume in pod["volumes"]}
+        def refs(volume, kind):
+            return {source[kind]["name"]: source[kind]["items"] for source in volumes[volume] if kind in source}
+
+        reader = refs("material", "secret")
+        genesis = refs("genesis-material", "secret")
+        self.assertEqual(reader["tls-wal-owner"], [
+            {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+        ])
+        self.assertNotIn("tls-wal-owner", genesis)
+        self.assertNotIn("tls-iori-postgres-wal-genesis-consumer", reader)
+        self.assertIn("tls-iori-postgres-wal-genesis-consumer", genesis)
+        config = refs("material", "configMap")
+        self.assertEqual(config["bao-certificates-trust"], [{"key": "wal-client.ca.crt", "path": "client-ca.crt"}])
+        material, = [name for name in config if name.startswith("iori-wal-owner-config-")]
+        self.assertEqual(config[material], [{"key": "config.json", "path": "config.json"}])
+        self.assertEqual(refs("genesis-material", "configMap")[material], [{"key": "genesis.json", "path": "config.json"}])
+        self.assertTrue(docs["ConfigMap", material]["immutable"])
+        self.assertEqual(set(docs["ConfigMap", material]["data"]), {"config.json", "genesis.json"})
+        self.assertEqual(json.loads(docs["ConfigMap", material]["data"]["config.json"])["callerUri"],
+                         values["walOwner"]["callerUri"])
+
+        for field, supplied in (("materialFiles", {"tls.key": "fixture-private-input"}),
+                                ("materialBinaryFiles", {"tls.key": "Zml4dHVyZQ=="}), ("materialFiles", [])):
+            with self.subTest(field=field, value_type=type(supplied)):
+                invalid = deepcopy(values)
+                invalid["walOwner"][field] = supplied
+                self.render(invalid, release=name, expected=f"walOwner.{field} rejects inline material")
+
+        self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/bao-certificates-trust"]["immutable"] = False
+        self.render(values, release=name, expected="requires immutable prt-iori/bao-certificates-trust")
+
     def enable_fence_profile(self, values):
         values["walOwner"].setdefault("allowedCallers", {})["workloadFenceReadback"] = {
             "uri": "spiffe://fixture.test/ns/prt-iori/sa/iori-workload-fence-readback", "spkiSha256": "8" * 64,
@@ -950,8 +1003,8 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn({"to": [peer], "ports": [{"protocol": "TCP", "port": 10443}]}, net["egress"])
         wal_ingress, = [rule for rule in net["ingress"] if rule["ports"] == [{"port": "postgres-wal", "protocol": "TCP"}]]
         self.assertIn(peer, wal_ingress["from"])
-        wal_material = volumes["postgres-wal"]["projected"]["sources"][0]["secret"]["name"]
-        wal_config = json.loads(b64decode(docs["Secret", wal_material]["data"]["config.json"]))
+        wal_material = volumes["postgres-wal"]["projected"]["sources"][0]["configMap"]["name"]
+        wal_config = json.loads(docs["ConfigMap", wal_material]["data"]["config.json"])
         self.assertEqual(wal_config["allowedCallers"], values["walOwner"]["allowedCallers"])
         for address, port in (("10.96.0.1/32", 443), ("172.18.0.2/32", 6443)):
             self.assertIn({"to": [{"ipBlock": {"cidr": address}}], "ports": [{"protocol": "TCP", "port": port}]}, net["egress"])
@@ -1558,9 +1611,9 @@ class ProxyRenderTests(unittest.TestCase):
         controller_egress = docs["NetworkPolicy", "iori-controller"]["spec"]["egress"]
         self.assertIn({"to": [proxy_peer], "ports": [{"protocol": "TCP", "port": 10443}]}, controller_egress)
         volumes = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]["volumes"]
-        wal_secret = next(volume["projected"]["sources"][0]["secret"]["name"] for volume in volumes
-                          if volume["name"] == "postgres-wal")
-        wal_config = json.loads(b64decode(docs["Secret", wal_secret]["data"]["config.json"]))
+        wal_material = next(volume["projected"]["sources"][0]["configMap"]["name"] for volume in volumes
+                            if volume["name"] == "postgres-wal")
+        wal_config = json.loads(docs["ConfigMap", wal_material]["data"]["config.json"])
         self.assertEqual(wal_config["allowedCallers"]["assignmentController"], wal_caller)
         route = "iori-vault-route"
         for kind in ("Deployment", "ServiceAccount", "NetworkPolicy"):

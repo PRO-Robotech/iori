@@ -92,9 +92,29 @@ class ColdInstallValues(fixture.ProxyRenderTests):
     def test_disallows_overwriting_existing_key_rings_files_or_upgrading(self):
         install_openbao_ca(self)
         self.render(runtime_values(config={"version": 1, "cursorKeys": {}}), release="iori", expected="owns cursorKeys")
-        binary = {"preconditions-v1.key": base64.b64encode(bytes(32)).decode()}
-        self.render(runtime_values(binary=binary), release="iori", expected="owns preconditionKeys")
+        values = runtime_values()
+        values["api"]["materialFiles"]["preconditions-v1.key"] = "fixture"
+        self.render(values, release="iori", expected="owns preconditionKeys")
         self.render(runtime_values(), release="iori", upgrade=True, expected="requires a fresh install")
+
+    def test_binary_material_can_only_name_the_packaged_public_registration_descriptor(self):
+        install_openbao_ca(self)
+        descriptor = (CHART / "files/kind/kaname-registration.pb").read_bytes()
+        encoded = base64.b64encode(descriptor).decode()
+        docs = self.render(runtime_values(binary={"kaname-api.pb": encoded}), release="iori")
+        data = docs["Secret", "iori-api-material"]["data"]
+        self.assertEqual(base64.b64decode(data["kaname-api.pb"], validate=True), descriptor)
+        arbitrary = base64.b64encode(b"synthetic-private-input").decode()
+        for name in ("preconditions-v1.key", "other.pb", "kaname-api.pb"):
+            with self.subTest(name=name):
+                expected = "must match the public descriptor" if name == "kaname-api.pb" else "accepts only the packaged public"
+                self.render(runtime_values(binary={name: arbitrary}), release="iori", expected=expected)
+        disabled = runtime_values(binary={"other.pb": arbitrary})
+        disabled["api"]["enabled"] = False
+        self.render(disabled, release="iori", server=False, expected="accepts only the packaged public")
+        inline_descriptor = runtime_values()
+        inline_descriptor["api"]["materialFiles"]["kaname-api.pb"] = "synthetic-private-input"
+        self.render(inline_descriptor, release="iori", expected="rejects an inline Kaname registration descriptor")
 
 
 def load_tests(loader, _tests, _pattern):

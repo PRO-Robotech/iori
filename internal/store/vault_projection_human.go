@@ -14,6 +14,17 @@ import (
 // MaxVaultHumanProjectionPage bounds one read of the durable human roster.
 const MaxVaultHumanProjectionPage = 32
 
+// VaultHumanProjectionWakeupChannel carries an empty, unauthenticated scheduling hint.
+const VaultHumanProjectionWakeupChannel = "iori_vault_human_projection"
+
+func (s *Store) wakeVaultHumanProjection(ctx context.Context) {
+	// The reservation has already committed and passed WAL confirmation.
+	// A failed hint has no bearing on the receipt or the next periodic pass.
+	hint, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	defer cancel()
+	_, _ = s.requestPool(hint).Exec(hint, `SELECT pg_catalog.pg_notify($1, '')`, VaultHumanProjectionWakeupChannel)
+}
+
 // VaultHumanProjectionScope is retained from a human Vault operation.
 // It carries neither a grant nor any reference to the item that enrolled it.
 type VaultHumanProjectionScope struct {

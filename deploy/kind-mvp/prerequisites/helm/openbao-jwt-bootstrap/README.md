@@ -7,8 +7,8 @@
 
 ```bash
 prereq="$PWD/deploy/kind-mvp/prerequisites"
-helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" \
-  -n prt-openbao --wait --set baoCertificates=true \
+helm install --create-namespace --wait openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" \
+  -n prt-openbao --set baoCertificates=true \
   --set-string "installationId=$IORI_INSTALLATION_ID"
 ```
 
@@ -28,20 +28,7 @@ ID клиента Vault OAuth. Оба профиля задают срок жи�
 пустой namespace, имя mount, `kaname` и строку ревизии с префиксом `sha256:`.
 Оба результата записываются как `sha256:` и 64 строчных шестнадцатеричных символа.
 
-## Установка с материалами Kind
-
-Установите материалы провайдера и этот чарт до запуска OpenBao 2.7.3 на новом PVC. В Kind обработчик первого запуска `postStart` распечатывает OpenBao с Shamir, применяет JWT и D5 и отзывает начальный root-токен. [Установка OpenBao](../openbao-d5-bootstrap/README.md)
-
-Для Kind дождитесь `Ready` у `Certificate/iori-kind-kaname-server-ca` в `prt-kaname`. Чарт берёт из его Secret только публичный `tls.crt`, закрепляет стандартный issuer и подготавливает отложенный человеческий профиль и отдельный workload JWT-профиль.
-
-```bash
-helm install openbao-jwt-authority "$prereq/helm/openbao-jwt-bootstrap" \
-  -n prt-openbao --wait --set kindMaterials=true
-```
-
-ConfigMap `openbao-iori-jwt-bootstrap` публикует обе пары digest. Для `platform.vault`, подготовки плана и `vaultProjection` используйте `iori.pro-robotech.io/jwt-revision-digest` и `iori.pro-robotech.io/openbao-profile-digest` из аннотаций профиля `iori-kind`. Для `proxy.workloadGuard` используйте `iori.pro-robotech.io/workload-jwt-revision-digest` и `iori.pro-robotech.io/openbao-workload-profile-digest` для `iori-workload`. Digest привязаны к точным данным JWT ConfigMap.
-
-`bootstrap-requests.json` содержит упорядоченный массив записей с полями `path` и `data` для настройки после распечатывания Shamir. Сначала создаются два JWT mount, затем записываются их конфигурации с публичным CA Kaname и предусмотренные профилем роли. Профиль с отложенной активацией публикует только workload-роль. `zz-jwt-authority.hcl` остаётся доступным для профилей, использующих нативный `initialize`.
+Параметр `kindMaterials` удалён. Чарт читает публичный CA из ConfigMap, поэтому в Kind для получения CA ему не нужны права на чтение Secret.
 
 ## Установка с внешним публичным CA
 

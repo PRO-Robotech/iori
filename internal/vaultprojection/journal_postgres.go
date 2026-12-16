@@ -5,6 +5,7 @@ package vaultprojection
 
 import (
 	"context"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -35,6 +36,45 @@ func OpenPostgresReader(ctx context.Context, configuration *pgxpool.Config, auth
 		return nil, err
 	}
 	return &PostgresReader{reader}, nil
+}
+
+// WatchHumanWakeups uses an admitted writer connection only for scheduling.
+// It never trusts a notification as evidence about a candidate or policy.
+func (j *PostgresJournal) WatchHumanWakeups(ctx context.Context, wakeups chan<- struct{}) error {
+	startup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	pooled, err := j.pool.Acquire(startup)
+	if err != nil {
+		return err
+	}
+	conn := pooled.Hijack()
+	defer func() {
+		closeCtx, stop := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer stop()
+		_ = conn.Close(closeCtx)
+	}()
+	if _, err := conn.Exec(startup, "LISTEN "+store.VaultHumanProjectionWakeupChannel); err != nil {
+		return err
+	}
+	cancel()
+	wake := func() {
+		select {
+		case wakeups <- struct{}{}:
+		default:
+		}
+	}
+	// A reconciliation after LISTEN covers commits missed during startup or reconnect.
+	wake()
+	for ctx.Err() == nil {
+		notice, err := conn.WaitForNotification(ctx)
+		if err != nil {
+			return err
+		}
+		if notice.Channel == store.VaultHumanProjectionWakeupChannel && notice.Payload == "" {
+			wake()
+		}
+	}
+	return ctx.Err()
 }
 
 func openJournal(ctx context.Context, configuration *pgxpool.Config, authority store.WALAuthority, role string) (postgresJournalReader, error) {

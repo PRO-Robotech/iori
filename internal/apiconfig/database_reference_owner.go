@@ -71,6 +71,8 @@ type databaseReferenceOpenBao struct {
 	Generation             string                       `json:"generation"`
 	MountAccessor          string                       `json:"mountAccessor"`
 	LeasePublicKey         string                       `json:"leasePublicKey"`
+	LeasePublicKeyFile     string                       `json:"leasePublicKeyFile,omitempty"`
+	LeaseReceiptKeyFile    string                       `json:"leaseReceiptKeyFile,omitempty"`
 	AuthMount              string                       `json:"authMount"`
 	MountRead              databaseReferenceCertificate `json:"mountRead"`
 	LeaseSigner            databaseReferenceLeaseSigner `json:"leaseSigner"`
@@ -277,7 +279,7 @@ func loadDatabaseReferenceConfiguration(path string) (databaseReferenceConfigura
 
 func (cfg databaseReferenceConfiguration) plan() (databaseReferencePlan, error) {
 	var none databaseReferencePlan
-	key, err := decodeProofKey(cfg.OpenBao.LeasePublicKey)
+	key, err := cfg.OpenBao.loadLeasePublicKey()
 	if err != nil {
 		return none, err
 	}
@@ -323,6 +325,28 @@ func (cfg databaseReferenceConfiguration) plan() (databaseReferencePlan, error) 
 		}
 	}
 	return plan, nil
+}
+
+func (c databaseReferenceOpenBao) loadLeasePublicKey() (ed25519.PublicKey, error) {
+	if c.LeasePublicKeyFile == "" && c.LeaseReceiptKeyFile == "" {
+		return decodeProofKey(c.LeasePublicKey)
+	}
+	raw, err := readMaterial(c.LeasePublicKeyFile, ed25519.PublicKeySize, false)
+	if err != nil || len(raw) != ed25519.PublicKeySize {
+		return nil, errors.New("could not read the D5 lease public key from OpenBao")
+	}
+	public := ed25519.PublicKey(raw)
+	receipt, err := loadD5LeasePublicKey(c.LeaseReceiptKeyFile)
+	if err != nil || !public.Equal(receipt) {
+		return nil, errors.New("D5 lease public key differs from the installed receipt")
+	}
+	if c.LeasePublicKey != "" {
+		pinned, err := decodeProofKey(c.LeasePublicKey)
+		if err != nil || !public.Equal(pinned) {
+			return nil, errors.New("D5 lease public key differs from the configured pin")
+		}
+	}
+	return public, nil
 }
 
 func (cfg databaseReferenceConfiguration) installedAuthorities(plan databaseReferencePlan) (databaseReferenceAuthorityMaterials, error) {

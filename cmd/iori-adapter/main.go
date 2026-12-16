@@ -79,6 +79,19 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
+	if mode == "initialize-d5-lease-key" {
+		if len(args) != 4 {
+			fmt.Fprintln(stderr, "usage: iori-adapter initialize-d5-lease-key INSTALLATION RELEASE PIN")
+			return 2
+		}
+		attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+		if err := kindidentity.InitializeD5LeaseKey(attempt, args[1], args[2], args[3]); err != nil {
+			fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
+	}
 	if mode == "verify-bao-certificates" || mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" || mode == "publish-cnpg-profile" || mode == "publish-kyverno-profile" {
 		if len(args) != 2 {
 			fmt.Fprintln(stderr, "usage: iori-adapter "+mode+" NAMESPACE")

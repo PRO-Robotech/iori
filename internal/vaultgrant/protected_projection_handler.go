@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/google/uuid"
@@ -133,6 +134,7 @@ func projectionReadDeadline(packet roleOwnerRequest, now time.Time) (time.Time, 
 }
 
 func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleOwnerRequest, expires time.Time) (string, bool) {
+	started := time.Now()
 	wire := packet.Scope
 	request := ProjectionCandidateRequest{InstallationID: packet.InstallationID, ProfileDigest: packet.ProfileDigest,
 		AttemptID: packet.AttemptID, Scope: ProjectionCandidateSelector{
@@ -143,19 +145,26 @@ func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleO
 	candidate, err := h.candidates.ReadCandidate(ctx, request)
 	if err != nil || candidate == nil || candidate.Scope != request.Scope || candidate.Operation != wire.Operation ||
 		candidate.ACL.Path != wire.ACLPath || candidate.ACLDigest != wire.ACLDigest || candidate.ScopeDigest != wire.ScopeDigest {
+		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerCandidate, started)
 		return "", false
 	}
 	projection, err := h.applied.ReadAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, wire.SubjectID, candidate.ACL)
 	if err != nil || !projection.Valid() {
+		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerACL, started)
 		return "", false
 	}
 	latest, err := h.candidates.ReadCandidate(ctx, request)
-	if err != nil || latest == nil || *latest != *candidate ||
-		h.applied.ConfirmAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, wire.SubjectID, projection) != nil {
+	if err != nil || latest == nil || *latest != *candidate {
+		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerRecheck, started)
+		return "", false
+	}
+	if h.applied.ConfirmAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, wire.SubjectID, projection) != nil {
+		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerHead, started)
 		return "", false
 	}
 	now := time.Now().UTC()
 	if ctx.Err() != nil || !now.Before(expires) {
+		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerDeadline, started)
 		return "", false
 	}
 	id, err := uuid.NewRandom()

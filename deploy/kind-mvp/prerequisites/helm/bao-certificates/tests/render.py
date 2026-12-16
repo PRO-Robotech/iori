@@ -176,6 +176,21 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.server.documents[PKI_PATH]["data"][CA_KEY] += public_pem("root.crt")
         self.render(IORI_NAMESPACE, error="requires a single native-admission-client CA certificate")
 
+    def test_wal_listener_uses_the_openbao_server_issuer_and_public_client_ca(self):
+        docs = self.render(IORI_NAMESPACE)
+        certificate = docs["Certificate", "tls-wal-owner"]["spec"]
+        self.assertEqual(certificate["secretName"], "tls-wal-owner")
+        self.assertEqual(certificate["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": "bao-wal-owner"})
+        self.assertEqual(certificate["dnsNames"], ["iori-wal-owner.prt-iori.svc.cluster.local"])
+        self.assertEqual(certificate["uris"], ["spiffe://iori-kind.local/owners/iori-wal-owner"])
+        self.assertEqual(certificate["usages"], ["digital signature", "server auth"])
+        issuer = docs["Issuer", "bao-wal-owner"]["spec"]["vault"]
+        self.assertEqual(issuer["path"], "pki-backend-servers/sign/wal-owner")
+        self.assertEqual(issuer["auth"]["kubernetes"]["role"], "bao-wal-owner")
+        trust = docs["ConfigMap", "bao-certificates-trust"]
+        self.assertTrue(trust["immutable"])
+        self.assertEqual(trust["data"]["wal-client.ca.crt"], public_pem("wal-client.ca.crt"))
+
     def test_launch_publisher_gets_only_its_code_signing_identity(self):
         docs = self.render("prt-zot")
         self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-zot-server", "tls-launch-publisher"})

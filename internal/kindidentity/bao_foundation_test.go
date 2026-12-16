@@ -25,9 +25,21 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(plan) != 20 {
-		t.Fatalf("got %d foundation requests, want 20", len(plan))
+	if len(plan) != 26 {
+		t.Fatalf("got %d foundation requests, want 26", len(plan))
 	}
+	checkFoundationRole(t, plan[20:22], "iori-d5-lease-key-initializer", "prt-iori", "iori-d5-lease-key-initializer", map[string]string{
+		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1":       `"create", "read"`,
+		"platform-secrets/data/prt-iori/d5-lease-signing-public/v1":     `"create", "read"`,
+		"platform-secrets/metadata/prt-iori/d5-lease-signing-seed/v1":   `"read"`,
+		"platform-secrets/metadata/prt-iori/d5-lease-signing-public/v1": `"read"`,
+	})
+	checkFoundationRole(t, plan[22:24], "iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease", map[string]string{
+		"platform-secrets/data/prt-iori/d5-lease-signing-seed/v1": `"read"`,
+	})
+	checkFoundationRole(t, plan[24:26], "iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner", map[string]string{
+		"platform-secrets/data/prt-iori/d5-lease-signing-public/v1": `"read"`,
+	})
 
 	checkFoundationRequest(t, plan[0], "sys/auth/k8s-kind", `{"type":"kubernetes"}`)
 	checkFoundationRequest(t, plan[1], "auth/k8s-kind/config",
@@ -86,11 +98,14 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 	}
 	checkFoundationRole(t, plan[12:14], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
 	checkFoundationRole(t, plan[14:16], "kaname-signing", "prt-kaname", "kaname", map[string]string{
-		"platform-secrets/data/prt-kaname/mail-codes/v1": `"read"`,
-		"platform-secrets/data/prt-kaname/signing/+":     `"create", "read"`,
-		"platform-secrets/data/prt-kaname/totp/+":        `"create", "read"`,
-		"platform-secrets/metadata/prt-kaname/totp/+":    `"read"`,
-		"platform-secrets/destroy/prt-kaname/totp/+":     `"update"`,
+		"platform-secrets/data/prt-kaname/mail-codes/v1":        `"read"`,
+		"platform-secrets/data/prt-kaname/signing/+":            `"create", "read"`,
+		"platform-secrets/data/prt-kaname/totp/+":               `"create", "read"`,
+		"platform-secrets/metadata/prt-kaname/totp/+":           `"read"`,
+		"platform-secrets/destroy/prt-kaname/totp/+":            `"update"`,
+		"platform-secrets/data/prt-kaname/operation-keys/+":     `"create", "read"`,
+		"platform-secrets/metadata/prt-kaname/operation-keys/+": `"read"`,
+		"platform-secrets/destroy/prt-kaname/operation-keys/+":  `"update"`,
 	})
 	checkFoundationRoleWriterPolicy(t, plan[16], plan[17])
 	checkFoundationRole(t, plan[18:20], "openbao-platform-controller", "prt-openbao", "openbao-platform-controller", map[string]string{

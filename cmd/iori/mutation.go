@@ -265,16 +265,21 @@ func applyIntent(ctx context.Context, client *ioriclient.Client, journal *cliint
 }
 
 func observeFailedAttempt(journal *cliintent.Journal, meta ioriclient.ResponseMeta, requestErr error, stderr io.Writer) {
+	if err := saveFailedAttempt(journal, meta, requestErr); err != nil {
+		fmt.Fprintln(stderr, err)
+	}
+}
+
+func saveFailedAttempt(journal *cliintent.Journal, meta ioriclient.ResponseMeta, requestErr error) error {
 	var remote *ioriclient.APIError
 	attempt := cliintent.Attempt{RequestID: meta.RequestID}
 	if errors.As(requestErr, &remote) && journal.Record().AllowsConflict(remote.Reason) {
 		attempt.Conflict = remote.Reason
 	}
 	if attempt.Conflict != "" || (attempt.RequestID != "" && errors.Is(requestErr, ioriclient.ErrAmbiguous)) {
-		if err := journal.SaveAttempt(attempt); err != nil {
-			fmt.Fprintln(stderr, err)
-		}
+		return journal.SaveAttempt(attempt)
 	}
+	return nil
 }
 
 func loadWritePrecondition(path, origin, environment string) (string, error) {

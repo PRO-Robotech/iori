@@ -78,8 +78,19 @@ type Challenge struct {
 	ACRValues []string
 }
 
-// ResponseMeta содержит проверенную корреляцию и согласованные управляющие заголовки.
+type ResponseFailure string
+
+const (
+	ResponseTransportFailure ResponseFailure = "transport"
+	ResponseBodyFailure      ResponseFailure = "body"
+)
+
+// ResponseMeta содержит HTTP-статус, причину сбоя обмена, проверенную
+// корреляцию и согласованные управляющие заголовки. Статус 0 означает,
+// что заголовки HTTP не получены.
 type ResponseMeta struct {
+	HTTPStatus int
+	Failure    ResponseFailure
 	RequestID  string
 	RetryAfter time.Duration
 	Challenge  Challenge
@@ -92,7 +103,7 @@ var (
 )
 
 func responseMetadata(headers http.Header, status int) ResponseMeta {
-	var result ResponseMeta
+	result := ResponseMeta{HTTPStatus: status}
 	if id := singleHeader(headers, "X-Request-Id"); correlationID.MatchString(id) {
 		result.RequestID = id
 	}

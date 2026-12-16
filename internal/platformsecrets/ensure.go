@@ -69,7 +69,7 @@ const (
 // key by CAS and verifies persisted data before returning success. Each path
 // represents one application key version and must have exactly KV version 1.
 func Ensure(ctx context.Context, store Store, key Key, mode Mode) error {
-	if _, ok := key.Path(); !ok {
+	if _, ok := key.Path(); !ok || key == IoriD5LeasePublic {
 		return errors.New("unknown platform key")
 	}
 	if store == nil || (mode != ModeBootstrap && mode != ModeVerify) {

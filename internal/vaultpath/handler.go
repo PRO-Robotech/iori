@@ -206,8 +206,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor access.Actor, digest [sha256.Size]byte,
 	rawProof string, proof vaultgrant.VerifiedProtectedProof, route vaultkv.Route, body []byte) (Response, error) {
+	started := time.Now()
+	step := guardtiming.GuardCredential
 	var response Response
 	err := h.authority.WithOriginalCredential(ctx, actor, digest, func(ctx context.Context) error {
+		step = guardtiming.GuardAuthorization
 		for _, check := range proof.Scope.Authorizations {
 			allowed, err := h.authority.Check(ctx, actor, check.Object, check.Relation)
 			if err != nil {
@@ -217,11 +220,13 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 				return errIAMDenied
 			}
 		}
+		step = guardtiming.GuardProjection
 		proofDigest := sha256.Sum256([]byte(rawProof))
 		applied, err := h.projection.ReadApplied(ctx, proof.Scope, "sha256:"+hex.EncodeToString(proofDigest[:]))
 		if err != nil || applied != proof.Projection || ctx.Err() != nil || !h.validCaller(peer) {
 			return vaultkv.ErrUnavailable
 		}
+		step = guardtiming.GuardConsume
 		consumed, err := h.attempts.Consume(ctx, proof.Scope.AttemptID, proof.ExpiresAt)
 		if err != nil {
 			return vaultkv.ErrUnavailable
@@ -229,6 +234,7 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 		if !consumed {
 			return errReplay
 		}
+		step = guardtiming.GuardHandoff
 		return nil
 	}, func(ctx context.Context, original []byte) error {
 		if ctx.Err() != nil || !time.Now().Before(proof.ExpiresAt) || !h.validCaller(peer) {
@@ -237,6 +243,7 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 		if sha256.Sum256(original) != digest {
 			return access.ErrUnauthenticated
 		}
+		step = guardtiming.GuardOpenBao
 		status, raw, err := h.forward(ctx, route, proof.Scope.Operation, original, body)
 		if err != nil {
 			return err
@@ -244,6 +251,9 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 		response = Response{Version: WireVersion, AttemptID: proof.Scope.AttemptID, StatusCode: status, Body: raw}
 		return nil
 	})
+	if err != nil {
+		guardtiming.ProtectedFailure(ctx, step, started)
+	}
 	return response, err
 }
 

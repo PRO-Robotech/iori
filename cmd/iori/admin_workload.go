@@ -34,9 +34,12 @@ const adminWorkloadUsage = `Usage in iori admin attach console:
 Use --binding with grant to confirm an existing binding.
 Sign in with auth login --acr 2 and auth login --registration --acr 2.`
 
+const adminWorkloadGrantTimeout = 60 * time.Second
+
 var (
 	errAdminWorkloadPrimaryLogin      = errors.New("workload commands require the current Iori browser login at ACR 2")
 	errAdminWorkloadRegistrationLogin = errors.New("workload commands require the current Kaname registration login at ACR 2")
+	errAdminWorkloadGrantDeadline     = errors.New("Kaname workload grant confirmation deadline")
 )
 
 type adminWorkloadOptions struct {
@@ -200,6 +203,11 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 	}
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
+	if !options.revoke {
+		var stopGrant context.CancelFunc
+		ctx, stopGrant = context.WithTimeoutCause(ctx, adminWorkloadGrantTimeout, errAdminWorkloadGrantDeadline)
+		defer stopGrant()
+	}
 
 	state, err := ioriStateDir()
 	if err != nil {
@@ -226,16 +234,30 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 	case options.bindingID != "":
 		ticket.BindingID = options.bindingID
 	default:
-		ticket, err = applyAdminProjectGrant(ctx, kaname, actor.SubjectID, grant, file, stderr)
+		ticket, _, err = completeAdminProjectGrant(ctx, kaname, actor.SubjectID, grant, file, stderr)
 		if err != nil {
 			if ticket.BindingID != "" {
 				fmt.Fprintln(stderr, "Kaname workload binding", ticket.BindingID)
+			}
+			var operationTimeout *adminProjectPollTimeoutError
+			if errors.As(err, &operationTimeout) {
+				return fmt.Errorf("workload_grant_operation_timeout while waiting for Kaname operation %s. Resume the same grant command. %w", ticket.OperationID, err)
 			}
 			return err
 		}
 	}
 	if !options.revoke {
-		if err := waitActiveWorkloadGrant(ctx, kaname, actor.SubjectID, grant, ticket.BindingID); err != nil {
+		read := func(ctx context.Context, subject string, grant ioriclient.KanameProjectGrant, bindingID string) (*iamv1.AccessBinding, error) {
+			current, err := primaryCredentials(ctx)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if err != nil || credentialActor(current) != actor {
+				return nil, errAdminWorkloadPrimaryLogin
+			}
+			return kaname.ReadWorkloadGrant(ctx, subject, grant, bindingID)
+		}
+		if err := waitActiveWorkloadGrant(ctx, read, actor.SubjectID, grant, ticket.BindingID); err != nil {
 			fmt.Fprintln(stderr, "Kaname workload binding", ticket.BindingID)
 			return err
 		}
@@ -331,30 +353,68 @@ func resolveAdminWorkloadGrant(ctx context.Context, iori *ioriclient.Client, kan
 	return ioriclient.WorkloadProjectGrant(app.ProjectId, enrollment.GetServiceAccountId(), item.GetKind(), item.GetId()), expiry, nil
 }
 
-func waitActiveWorkloadGrant(ctx context.Context, kaname *ioriclient.ChildRegistrationClient, subject string,
+type adminWorkloadBindingReader func(context.Context, string, ioriclient.KanameProjectGrant, string) (*iamv1.AccessBinding, error)
+
+func waitActiveWorkloadGrant(ctx context.Context, read adminWorkloadBindingReader, subject string,
 	grant ioriclient.KanameProjectGrant, bindingID string,
 ) error {
-	ctx, cancel := context.WithTimeout(ctx, adminProjectPollTimeout)
-	defer cancel()
-	ticks := time.NewTicker(300 * time.Millisecond)
-	defer ticks.Stop()
-	for {
-		binding, err := kaname.ReadWorkloadGrant(ctx, subject, grant, bindingID)
+	activation, stopActivation := context.WithTimeout(ctx, adminProjectPollTimeout)
+	defer stopActivation()
+	wait := activation
+	const initialDelay = 300 * time.Millisecond
+	delay := initialDelay
+	active := false
+	for wait.Err() == nil {
+		binding, err := read(wait, subject, grant, bindingID)
 		if err != nil {
-			return err
+			switch {
+			case ctx.Err() != nil && context.Cause(ctx) != errAdminWorkloadGrantDeadline:
+				return ctx.Err()
+			case errors.Is(err, errAdminWorkloadPrimaryLogin), ioriclient.ExitCode(err) == 3:
+				return err
+			default:
+				return fmt.Errorf("workload_grant_read_failed during the exact binding GET. %w", err)
+			}
 		}
-		switch {
-		case binding.GetStatus() == iamv1.AccessBinding_ACTIVE && binding.GetMaterializedAt() != nil:
-			return nil
-		case binding.GetStatus() == iamv1.AccessBinding_REVOKED:
+		if wait.Err() != nil {
+			break
+		}
+		switch binding.GetStatus() {
+		case iamv1.AccessBinding_ACTIVE:
+			if binding.GetMaterializedAt() != nil {
+				return nil
+			}
+			if !active {
+				active = true
+				wait = ctx
+				stopActivation()
+			}
+		case iamv1.AccessBinding_REVOKED:
 			return errors.New("Kaname revoked the exact workload grant")
+		case iamv1.AccessBinding_PENDING:
+			if active {
+				return errors.New("Kaname no longer reports the exact workload binding as ACTIVE")
+			}
+		default:
+			return errors.New("Kaname did not confirm the exact workload binding status")
 		}
+		timer := time.NewTimer(delay)
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticks.C:
+		case <-wait.Done():
+			timer.Stop()
+		case <-timer.C:
+		}
+		if active {
+			delay = min(2*delay, 2*time.Second)
 		}
 	}
+	if ctx.Err() != nil && context.Cause(ctx) != errAdminWorkloadGrantDeadline {
+		return ctx.Err()
+	}
+	if active {
+		return fmt.Errorf("materialization_pending for the exact ACTIVE workload binding without materializedAt. Confirm with --binding. %w", wait.Err())
+	}
+	return fmt.Errorf("workload_grant_activation_timeout while waiting for the exact binding to become ACTIVE. %w", wait.Err())
 }
 
 func clearRevokedWorkloadTicket(file, bindingID string) error {

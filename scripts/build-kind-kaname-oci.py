@@ -28,11 +28,23 @@ REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 PATCH = Path(__file__).resolve().parent.parent / (
     "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 )
-PATCH_DIGEST = "sha256:937af89dd05161c12f7b9b7bc020a604ce77e7531737312ff4bdc9746cad68f7"
+PATCH_DIGEST = "sha256:79740210cac016e67872c7dc26aab52815686b933bb3fe63eff3e846d9ec2d63"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
 TOTP_MIGRATION = b"internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"
 MAIL_MIGRATION = b"internal/migrations/20261217120000_mail_code_references.sql"
-PATCH_MIGRATIONS = (TOTP_MIGRATION, MAIL_MIGRATION)
+OPERATION_MIGRATION = b"internal/migrations/20261217130000_operation_key_delivery.sql"
+TICKET_MIGRATION = b"internal/migrations/20261217140000_authority_ticket_receipts.sql"
+PATCH_MIGRATIONS = (TOTP_MIGRATION, MAIL_MIGRATION, OPERATION_MIGRATION, TICKET_MIGRATION)
+# Only the measured replacement of the temporary upgrade table is allowed
+# in the historical project migration. Its version and function bodies stay fixed.
+PROJECT_MIGRATION = b"internal/migrations/20261215123000_project_scoped_child_registration.sql"
+PROJECT_ORIGINAL = "d6396cf8100e202adcf711a1a94138329ed16dd7f217336d0e9a7569bad84565"
+PROJECT_RESULT = "18c1db10e84840d05b5f7d95f0183047989fca6bd23dd11106b9a5b14d2d9e56"
+# The pinned tree already contains the interactive client test. Only permit
+# adding its missing entry to the test roster, never changing the chart here.
+DEPLOY_ROSTER = b"deploy/delivery_roster_test.go"
+ROSTER_ORIGINAL = "ee65d24995709116e41f23b731984b2f4759daa03deef46749719fd837e5fb04"
+ROSTER_RESULT = "0c0256489947e8311304f18b9f35719ec106dff4ca5f61dd429e4969388679e8"
 PATCH_TARGET = re.compile(
     rb"(?:cmd/kaname|internal)/(?:[a-zA-Z0-9_][a-zA-Z0-9_.-]*/)*[a-zA-Z0-9_][a-zA-Z0-9_.-]*\.go"
 )
@@ -160,8 +172,9 @@ def apply_source_patch(source, patch):
                                     cwd=source, env=git_env, input=patch)
     records, separator, summary = stats.rpartition(b"\0")
     paths = [record.split(b"\t", 2)[-1] for record in records.split(b"\0")]
-    if not separator or any(path not in PATCH_MIGRATIONS and not PATCH_TARGET.fullmatch(path) for path in paths):
-        raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/ or add pinned migrations")
+    if not separator or any(path not in PATCH_MIGRATIONS and path not in (PROJECT_MIGRATION, DEPLOY_ROSTER)
+                            and not PATCH_TARGET.fullmatch(path) for path in paths):
+        raise ValueError("The Kaname patch may only touch Go files under cmd/kaname/ and internal/ or change pinned migrations and the exact test roster")
     for migration in PATCH_MIGRATIONS:
         if migration in paths and (paths.count(migration) != 1 or
                                     b" create mode 100644 " + migration not in summary.splitlines()):
@@ -177,6 +190,17 @@ def apply_source_patch(source, patch):
             if target.is_symlink():
                 raise ValueError(f"Symbolic link in Kaname patch path: {target.relative_to(source)}")
 
+    roster = source / os.fsdecode(DEPLOY_ROSTER)
+    if DEPLOY_ROSTER in paths:
+        if (paths.count(DEPLOY_ROSTER) != 1 or DEPLOY_ROSTER in summary or not roster.is_file()
+                or hashlib.sha256(roster.read_bytes()).hexdigest() != ROSTER_ORIGINAL):
+            raise ValueError("unexpected source for the pinned Kaname deployment test roster")
+    historical = source / os.fsdecode(PROJECT_MIGRATION)
+    if PROJECT_MIGRATION in paths:
+        if (paths.count(PROJECT_MIGRATION) != 1 or PROJECT_MIGRATION in summary or not historical.is_file()
+                or hashlib.sha256(historical.read_bytes()).hexdigest() != PROJECT_ORIGINAL):
+            raise ValueError("unexpected source for the pinned historical migration")
+
     # Git requires the complete context by default but can still relocate a
     # hunk. Accept only the exact paths and diagnostics for unshifted hunks.
     check = subprocess.run(git + ["--verbose", "--check", "-"], cwd=source, env=git_env,
@@ -186,6 +210,10 @@ def apply_source_patch(source, patch):
         details = check.stderr.decode("ascii", errors="backslashreplace").strip()
         raise ValueError(f"The Kaname patch does not apply exactly to the pinned source:\n{details}")
     subprocess.run(git + ["-"], cwd=source, env=git_env, input=patch, check=True)
+    if DEPLOY_ROSTER in paths and hashlib.sha256(roster.read_bytes()).hexdigest() != ROSTER_RESULT:
+        raise ValueError("unexpected result for the pinned Kaname deployment test roster")
+    if PROJECT_MIGRATION in paths and hashlib.sha256(historical.read_bytes()).hexdigest() != PROJECT_RESULT:
+        raise ValueError("unexpected result for the pinned historical migration")
 
 
 def prepare_source(repository, scratch):

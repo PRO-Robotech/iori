@@ -1,26 +1,12 @@
-{{- $inventory := .Files.Get "files/inventory.yaml" | fromYaml -}}
 {{- $namespace := .Release.Namespace -}}
-{{- $profile := get $inventory $namespace -}}
-{{- if not (and (eq .Release.Name "iori-kind-certificates") (kindIs "map" $profile)) -}}
-  {{- fail "install iori-kind-certificates in prt-iori, prt-kaname, prt-envoy, prt-openbao, prt-zot or prt-cnpg" -}}
+{{- if not (and .Release.IsInstall (eq .Release.Name "iori-kind-certificates") (eq $namespace "prt-openbao")) -}}
+  {{- fail "kind-certificates is only for the initial OpenBao listener in prt-openbao" -}}
 {{- end -}}
-{{- $authorities := $profile.authorities -}}
-{{- $clients := get $profile "clients" | default dict -}}
-{{- if not (kindIs "string" .Values.operatorSPIFFE) -}}
-  {{- fail "kind-certificates operatorSPIFFE must be an exact URI" -}}
+{{- if hasKey .Values "operatorSPIFFE" -}}
+  {{- fail "operatorSPIFFE is not an OpenBao listener setting" -}}
 {{- end -}}
-{{- if .Values.operatorSPIFFE -}}
-  {{- $uri := .Values.operatorSPIFFE -}}
-  {{- if not (and (eq $namespace "prt-iori") (le (len $uri) 2048) (regexMatch `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` $uri)
-                  (not (regexMatch `/\.{1,2}(/|$)` $uri))) -}}
-    {{- fail "kind-certificates operatorSPIFFE is allowed only in prt-iori and must be canonical" -}}
-  {{- end -}}
-  {{- range $client := $clients -}}
-    {{- if and (kindIs "slice" $client) (has $uri $client) -}}{{- fail "kind-certificates operatorSPIFFE must be separate from service clients" -}}{{- end -}}
-  {{- end -}}
-  {{- $_ := set $authorities "operator-client-ca" "client" -}}
-  {{- $_ := set $clients "operator" (list "operator-client-ca" $uri) -}}
-{{- end }}
+{{- $profile := get (.Files.Get "files/inventory.yaml" | fromYaml) $namespace -}}
+{{- $listener := $profile.listeners.openbao -}}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
@@ -28,64 +14,22 @@ metadata:
   namespace: {{ $namespace }}
 spec:
   selfSigned: {}
-{{- $caUsages := dict "server" (list "server auth") "client" (list "client auth") "signing" (list "code signing")
-                     "tls" (list "server auth" "client auth") }}
-{{- range $role, $authority := $authorities }}
-  {{- $usage := $authority }}
-  {{- $name := printf "iori-kind-%s" $role }}
-  {{- $literalSubject := "" }}
-  {{- if kindIs "map" $authority }}
-    {{- $usage = get $authority "usage" }}
-    {{- $name = get $authority "secretName" | default $name }}
-    {{- $literalSubject = get $authority "literalSubject" }}
-  {{- end }}
 ---
-{{ include "iori.kindCertificate" (dict "root" $ "role" $role "issuer" "selfsigned" "isCA" true "algorithm" "ECDSA"
-    "usages" (concat (list "cert sign" "crl sign") (get $caUsages $usage)) "secretName" $name "literalSubject" $literalSubject) }}
+{{ include "iori.kindCertificate" (dict "root" . "role" "openbao-ca" "issuer" "selfsigned" "isCA" true
+    "usages" (list "cert sign" "crl sign" "server auth") "secretName" "iori-kind-openbao-ca") }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
-  name: iori-kind-{{ $role }}
+  name: iori-kind-openbao-ca
   namespace: {{ $namespace }}
 spec:
   ca:
-    secretName: {{ $name }}
-{{- end }}
-{{- range $role, $server := (get $profile "servers" | default dict) }}
-  {{- $service := index $server 1 }}
+    secretName: iori-kind-openbao-ca
 ---
-{{ include "iori.kindCertificate" (dict "root" $ "role" $role "issuer" (first $server) "algorithm" "ECDSA"
-    "usages" (list "digital signature" "server auth") "dns" (list (printf "%s.%s.svc.cluster.local" $service $namespace))
-    "uri" (printf "spiffe://iori-kind.local/owners/%s" $service)) }}
-{{- end }}
-{{- range $role, $server := (get $profile "listeners" | default dict) }}
----
-{{ include "iori.kindCertificate" (dict "root" $ "role" $role "issuer" $server.issuer "algorithm" "ECDSA"
-    "usages" (get $server "usages" | default (list "digital signature" "server auth"))
-    "dns" $server.dns "ip" (get $server "ip") "uri" (get $server "uri") "labels" (get $server "labels")
-    "secretName" (get $server "secretName") "commonName" (get $server "commonName")
-    "persistentKey" (get $server "persistentKey")) }}
-{{- end }}
-{{- range $role, $client := $clients }}
-  {{- $clientSpec := dict "root" $ "role" $role "algorithm" "ECDSA" "usages" (list "digital signature" "client auth") }}
-  {{- if kindIs "map" $client }}
-    {{- $clientSpec = merge $clientSpec $client }}
-  {{- else }}
-    {{- $_ := set $clientSpec "issuer" (first $client) }}
-    {{- if eq (len $client) 2 }}{{- $_ := set $clientSpec "uri" (index $client 1) }}{{- end }}
-  {{- end }}
-  {{- if has $clientSpec.issuer (list "wal-client-ca" "openbao-projection-client-ca") }}
-    {{- $_ := set $clientSpec "persistentKey" true }}
-  {{- end }}
----
-{{ include "iori.kindCertificate" $clientSpec }}
-{{- end }}
-{{- range $role, $signer := (get $profile "signers" | default dict) }}
----
-{{ include "iori.kindCertificate" (dict "root" $ "role" $role "issuer" (first $signer) "algorithm" (index $signer 1)
-    "usages" (list "digital signature") "persistentKey" true) }}
-{{- end }}
+{{ include "iori.kindCertificate" (dict "root" . "role" "openbao" "issuer" $listener.issuer
+    "usages" (list "digital signature" "server auth") "dns" $listener.dns
+    "secretName" $listener.secretName "commonName" $listener.commonName) }}
 
 {{- define "iori.kindCertificate" -}}
 apiVersion: cert-manager.io/v1
@@ -100,18 +44,11 @@ spec:
       iori.pro-robotech.io/certificate-release: {{ .root.Release.Name }}
       iori.pro-robotech.io/certificate-namespace: {{ .root.Release.Namespace }}
       iori.pro-robotech.io/certificate-role: {{ .role }}
-    {{- with .labels }}
-    labels: {{ . | toJson }}
-    {{- end }}
   issuerRef:
     group: cert-manager.io
     kind: Issuer
     name: iori-kind-{{ .issuer }}
-  {{- if .literalSubject }}
-  literalSubject: {{ .literalSubject | quote }}
-  {{- else }}
   commonName: {{ .commonName | default .role | quote }}
-  {{- end }}
   {{- if .isCA }}
   isCA: true
   duration: 8760h
@@ -121,20 +58,12 @@ spec:
   renewBefore: 360h
   {{- end }}
   privateKey:
-    algorithm: {{ .algorithm }}
+    algorithm: ECDSA
     encoding: PKCS8
-    {{- if eq .algorithm "ECDSA" }}
     size: 256
-    {{- end }}
-    rotationPolicy: {{ ternary "Never" "Always" (or (default false .isCA) (default false .persistentKey)) }}
+    rotationPolicy: Never
   usages: {{ .usages | toJson }}
   {{- with .dns }}
   dnsNames: {{ . | toJson }}
-  {{- end }}
-  {{- with .ip }}
-  ipAddresses: {{ . | toJson }}
-  {{- end }}
-  {{- with .uri }}
-  uris: {{ list . | toJson }}
   {{- end }}
 {{- end -}}

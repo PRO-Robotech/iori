@@ -4,6 +4,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -51,6 +52,31 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	if empty := read(primary, nil); len(empty.Scopes) != 0 || empty.Next != nil {
 		t.Fatalf("empty installation roster: %+v", empty)
 	}
+	listener, err := admin.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Release()
+	if _, err := listener.Exec(ctx, "LISTEN "+VaultHumanProjectionWakeupChannel); err != nil {
+		t.Fatal(err)
+	}
+	verifyHint := func(want bool) {
+		t.Helper()
+		deadline := 100 * time.Millisecond
+		if want {
+			deadline = time.Second
+		}
+		wait, cancel := context.WithTimeout(ctx, deadline)
+		defer cancel()
+		notice, err := listener.Conn().WaitForNotification(wait)
+		if want {
+			if err != nil || notice == nil || notice.Channel != VaultHumanProjectionWakeupChannel || notice.Payload != "" {
+				t.Fatalf("pending human reservation did not send an empty reconciliation hint: %v", err)
+			}
+		} else if notice != nil || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("a reservation without confirmed human work sent a hint: %v", err)
+		}
+	}
 	wal.reject.Store(true)
 	first := request(1, initiator)
 	if intent, err := repo.ReserveVaultIntent(ctx, first); intent != nil || !errors.Is(err, ErrWALUnavailable) {
@@ -62,8 +88,13 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	if exists, err := repo.ReadVaultHumanProjectionScope(ctx, primary, firstScope); exists || !errors.Is(err, ErrWALUnavailable) {
 		t.Fatalf("unconfirmed point read leaked: %t, %v", exists, err)
 	}
+	verifyHint(false)
 	wal.reject.Store(false)
 	intent := reserve(first)
+	if intent.ReservedNow {
+		t.Fatal("WAL confirmation failure replaced its durable reservation")
+	}
+	verifyHint(false)
 	if page := read(primary, nil); len(page.Scopes) != 1 || page.Scopes[0] != firstScope {
 		t.Fatalf("first confirmed reservation omitted: %+v", page)
 	}
@@ -71,8 +102,19 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if current := reserve(first); current.State != VaultIntentCommitted || current.ID != committed.ID {
+		t.Fatal("committed replay replaced its receipt")
+	}
+	verifyHint(false)
 	closer := Creator{SubjectID: "user:operator", SubjectKind: "user", ClientID: primary}
-	closed := reserve(request(2, initiator))
+	second := request(2, initiator)
+	closed := reserve(second)
+	verifyHint(true)
+	replay := reserve(second)
+	if replay.ReservedNow || replay.ID != closed.ID || replay.Version != closed.Version {
+		t.Fatal("pending replay replaced its reservation")
+	}
+	verifyHint(false)
 	if _, err := repo.CloseVaultIntent(ctx, VaultCloseRequest{
 		Address: target, IntentID: closed.ID, OperationID: "close-002", RequestID: "close-req-002", Actor: closer,
 		Key: "close-idempotency-002", Reason: "incident_stop", TicketID: "incident-002",
@@ -88,6 +130,7 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	wrongOwner := request(4, Creator{SubjectID: "user:foreign-owner", SubjectKind: "user", ClientID: primary})
 	wrongOwner.OwnerAccountID = "other-account"
 	reserve(wrongOwner)
+	verifyHint(false)
 	reserve(request(5, Creator{SubjectID: "user:other-client-human", SubjectKind: "user", ClientID: "other-client"}))
 	if page := read(primary, nil); len(page.Scopes) != 1 || page.Scopes[0] != firstScope {
 		t.Fatalf("unrelated reservation enrolled into the pinned client roster: %+v", page)

@@ -1,0 +1,56 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package guardtiming
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"log/slog"
+	"testing"
+	"time"
+)
+
+func TestProtectedFailureHasClosedFieldsAndNoRequestData(t *testing.T) {
+	type key struct{}
+	const marker = "private-request-value"
+	ctx, cancel := context.WithDeadline(context.WithValue(t.Context(), key{}, marker), time.Now().Add(-time.Second))
+	defer cancel()
+	var out bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&out, nil)))
+	defer slog.SetDefault(previous)
+
+	seen := make(map[string]bool)
+	for step := ProtectedStep(0); step < protectedStepCount; step++ {
+		out.Reset()
+		ProtectedFailure(ctx, step, time.Now().Add(-time.Millisecond))
+		var row map[string]any
+		if err := json.Unmarshal(out.Bytes(), &row); err != nil {
+			t.Fatal(err)
+		}
+		name := protectedSteps[step]
+		if name == "" || seen[name] || row["stage"] != name || row["outcome"] != "deadline" ||
+			row["bounded"] != true || row["remaining_us"] != float64(0) || row["elapsed_us"].(float64) < 1000 ||
+			row["level"] != "WARN" || row["msg"] != "Iori protected Vault request failed" {
+			t.Fatalf("bad observation for step %d", step)
+		}
+		seen[name] = true
+		for k := range row {
+			switch k {
+			case "time", "level", "msg", "stage", "outcome", "bounded", "remaining_us", "elapsed_us":
+			default:
+				t.Fatalf("unexpected field %q", k)
+			}
+		}
+		if bytes.Contains(out.Bytes(), []byte(marker)) {
+			t.Fatal("request field reached the protected log")
+		}
+	}
+	out.Reset()
+	ProtectedFailure(ctx, protectedStepCount, time.Now())
+	if out.Len() != 0 {
+		t.Fatal("unknown diagnostic stage was recorded")
+	}
+}

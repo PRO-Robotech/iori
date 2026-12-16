@@ -47,7 +47,7 @@ func TestReconcileReadinessRequiresACompletedSuccessfulPass(t *testing.T) {
 	}, func(err error) {
 		requireProbe(t, marker, 1)
 		reports = append(reports, err)
-	}, marker)
+	}, marker, nil)
 	if err != nil || pass != 5 || !slices.Equal(reports, []error{failed, failed}) {
 		t.Fatalf("got %d passes, failures %v, error %v", pass, reports, err)
 	}

@@ -15,6 +15,8 @@ const (
 	IoriVaultDigests             Key = "iori-vault-digests"
 	IoriCLISession               Key = "iori-cli-session"
 	IoriVaultRouteBody           Key = "iori-vault-route-body"
+	IoriD5LeaseSeed              Key = "iori-d5-lease-seed"
+	IoriD5LeasePublic            Key = "iori-d5-lease-public"
 	KanameJWKSEncryption         Key = "kaname-jwks-encryption"
 	KanameSecondFactorEncryption Key = "kaname-second-factor-encryption"
 	KanameMailCodes              Key = "kaname-mail-codes"
@@ -34,6 +36,10 @@ func (k Key) Path() (string, bool) {
 		return "prt-iori/cli-session/v1", true
 	case IoriVaultRouteBody:
 		return "prt-iori/vault-route-body/v1", true
+	case IoriD5LeaseSeed:
+		return "prt-iori/d5-lease-signing-seed/v1", true
+	case IoriD5LeasePublic:
+		return "prt-iori/d5-lease-signing-public/v1", true
 	case KanameJWKSEncryption:
 		return "prt-kaname/jwks-encryption/v1", true
 	case KanameSecondFactorEncryption:

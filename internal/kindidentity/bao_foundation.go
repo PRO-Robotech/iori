@@ -270,9 +270,9 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	oauth := foundationOAuthInitializer()
 	writes = append(writes, foundationRoleWrites(oauth, foundationOAuthRules(true))...)
 	auditRules = append(auditRules, foundationACLRule{path: oauth.Path()})
-	// The Agent creates and reads immutable signing records and TOTP
-	// generations. Retirement destroys only TOTP data and preserves metadata
-	// so a delayed CAS-zero write cannot recreate a retired generation.
+	// Signing records remain immutable. TOTP generations and operation keys
+	// can be retired, keeping metadata to prevent a delayed CAS-zero write
+	// from recreating a previously destroyed version.
 	signing := foundationKanameSigning()
 	private, err := foundationSecretRules(signing, []platformsecrets.Key{platformsecrets.KanameMailCodes}, false)
 	if err != nil {
@@ -283,6 +283,9 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 		{path: platformsecrets.Mount + "/data/prt-kaname/totp/+", capabilities: foundationCreateRead},
 		{path: platformsecrets.Mount + "/metadata/prt-kaname/totp/+"},
 		{path: platformsecrets.Mount + "/destroy/prt-kaname/totp/+", capabilities: foundationUpdate},
+		{path: platformsecrets.Mount + "/data/prt-kaname/operation-keys/+", capabilities: foundationCreateRead},
+		{path: platformsecrets.Mount + "/metadata/prt-kaname/operation-keys/+"},
+		{path: platformsecrets.Mount + "/destroy/prt-kaname/operation-keys/+", capabilities: foundationUpdate},
 	}...)
 	writes = append(writes, foundationRoleWrites(signing, private)...)
 	auditRules = append(auditRules, foundationACLRule{path: signing.Path()})
@@ -297,6 +300,25 @@ func foundationPlan(kubernetesCA string) ([]baoRequest, error) {
 	}
 	writes = append(writes, writerPolicy, foundationAuthRoleWrite(writer))
 	writes = append(writes, foundationRoleWrites(FoundationAuditor(), auditRules)...)
+
+	for _, d5 := range []struct {
+		role       FoundationRole
+		keys       []platformsecrets.Key
+		initialize bool
+	}{
+		{FoundationRole{"iori-d5-lease-key-initializer", "prt-iori", "iori-d5-lease-key-initializer"},
+			[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed, platformsecrets.IoriD5LeasePublic}, true},
+		{FoundationRole{"iori-d5-lease-signer", "prt-iori", "iori-openbao-binding-lease"},
+			[]platformsecrets.Key{platformsecrets.IoriD5LeaseSeed}, false},
+		{FoundationRole{"iori-d5-lease-public-reader", "prt-iori", "iori-database-reference-owner"},
+			[]platformsecrets.Key{platformsecrets.IoriD5LeasePublic}, false},
+	} {
+		rules, err := foundationSecretRules(d5.role, d5.keys, d5.initialize)
+		if err != nil {
+			return nil, err
+		}
+		writes = append(writes, foundationRoleWrites(d5.role, rules)...)
+	}
 
 	plan := make([]baoRequest, 0, len(writes))
 	for _, write := range writes {

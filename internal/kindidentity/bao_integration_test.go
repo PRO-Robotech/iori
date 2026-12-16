@@ -242,20 +242,22 @@ func checkOpenBaoKanameAgent(t *testing.T, ctx context.Context, bao baoClient, r
 		if err := bao.call(ctx, http.MethodPost, "platform-secrets/"+path, root, []byte(seed), nil); err != nil {
 			t.Fatal(err)
 		}
-		call(t, http.MethodGet, path+"?version=1", "", nil, 0)
+		call(t, http.MethodGet, path, "", nil, 0)
 		call(t, http.MethodPost, path, `{"options":{"cas":1},"data":{"wrapped":"other"}}`, nil, http.StatusForbidden)
 		call(t, http.MethodGet, "data/prt-kaname/mail-codes/v2", "", nil, http.StatusForbidden)
 		call(t, http.MethodGet, "metadata/prt-kaname/mail-codes/v1", "", nil, http.StatusForbidden)
 		call(t, http.MethodPut, "destroy/prt-kaname/mail-codes/v1", destroyV1, nil, http.StatusForbidden)
 	})
 	for _, tc := range []struct {
-		name, generation, payload string
+		name, path, payload string
 	}{
-		{"published generation", "00000000000000000000000000000001", seed},
-		{"absent generation", "00000000000000000000000000000002", marker},
+		{"published generation", "totp/00000000000000000000000000000001", seed},
+		{"absent generation", "totp/00000000000000000000000000000002", marker},
+		{"published operation key", "operation-keys/iop00000000000000001", seed},
+		{"retired operation before publish", "operation-keys/iop00000000000000002", marker},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			path := "prt-kaname/totp/" + tc.generation
+			path := "prt-kaname/" + tc.path
 			data, metadata, destroy := "data/"+path, "metadata/"+path, "destroy/"+path
 			call(t, http.MethodGet, metadata, "", nil, http.StatusNotFound)
 			call(t, http.MethodPost, data, `{"data":{"wrapped":"fixture"}}`, nil, http.StatusBadRequest)
@@ -295,10 +297,15 @@ func checkOpenBaoKanameAgent(t *testing.T, ctx context.Context, bao baoClient, r
 			call(t, http.MethodPost, data, seed, nil, http.StatusForbidden)
 		})
 	}
-	call(t, "LIST", "metadata/prt-kaname/totp/", "", nil, http.StatusForbidden)
-	call(t, http.MethodPost, "data/prt-kaname/totp/nested/generation", seed, nil, http.StatusForbidden)
-	call(t, http.MethodGet, "metadata/prt-kaname/totp/nested/generation", "", nil, http.StatusForbidden)
-	call(t, http.MethodPut, "destroy/prt-kaname/totp/nested/generation", destroyV1, nil, http.StatusForbidden)
+	for _, directory := range []string{"totp", "operation-keys"} {
+		prefix := "prt-kaname/" + directory + "/"
+		nested := prefix + "nested/generation"
+		call(t, "LIST", "metadata/"+prefix, "", nil, http.StatusForbidden)
+		call(t, http.MethodPost, "data/"+nested, seed, nil, http.StatusForbidden)
+		call(t, http.MethodGet, "metadata/"+nested, "", nil, http.StatusForbidden)
+		call(t, http.MethodPut, "destroy/"+nested, destroyV1, nil, http.StatusForbidden)
+		call(t, http.MethodDelete, "metadata/"+prefix+"not-a-record", "", nil, http.StatusForbidden)
+	}
 	call(t, http.MethodPut, "destroy/prt-kaname/signing/kaname-fixture", destroyV1, nil, http.StatusForbidden)
 	call(t, http.MethodGet, "data/prt-kaname/second-factor-encryption/v1", "", nil, http.StatusForbidden)
 }

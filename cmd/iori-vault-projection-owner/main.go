@@ -14,7 +14,10 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
+	"github.com/PRO-Robotech/iori/internal/vaultprojection"
 )
+
+const reconcileWakeupDelay = 2 * time.Second
 
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "readiness" {
@@ -45,13 +48,18 @@ func main() {
 func run(ctx context.Context, mode, path string, interval time.Duration, readiness string) error {
 	if mode == "reconcile" {
 		if interval == 0 {
-			return apiconfig.ReconcileVaultProjection(ctx, path)
+			return apiconfig.ReconcileVaultProjection(ctx, path, nil)
 		}
+		wakeCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		wakeups := make(chan struct{}, 1)
+		go apiconfig.WatchVaultProjectionWakeups(wakeCtx, path, wakeups)
+		var previous vaultprojection.HumanCatalogOrder
 		return reconcileLoop(ctx, interval, func(ctx context.Context) error {
-			return apiconfig.ReconcileVaultProjection(ctx, path)
+			return apiconfig.ReconcileVaultProjection(ctx, path, &previous)
 		}, func(err error) {
 			fmt.Fprintln(os.Stderr, err)
-		}, readiness)
+		}, readiness, wakeups)
 	}
 	server, closeOwner, err := apiconfig.OpenVaultProjectionProofOwner(ctx, path)
 	if err != nil {
@@ -61,7 +69,9 @@ func run(ctx context.Context, mode, path string, interval time.Duration, readine
 	return apiserver.ServeOwner(ctx, server, "Vault projection proof owner")
 }
 
-func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(context.Context) error, report func(error), readiness string) error {
+func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(context.Context) error, report func(error), readiness string,
+	wakeups <-chan struct{},
+) error {
 	if readiness != "" {
 		if err := clearReadiness(readiness); err != nil {
 			return err
@@ -69,6 +79,11 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		defer func() { _ = clearReadiness(readiness) }()
 	}
 	for ctx.Err() == nil {
+		// This pass covers every hint received before it starts.
+		select {
+		case <-wakeups:
+		default:
+		}
 		reconcileErr := reconcile(ctx)
 		if ctx.Err() != nil {
 			return nil
@@ -81,13 +96,32 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		if reconcileErr != nil {
 			report(reconcileErr)
 		}
-		timer := time.NewTimer(interval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
+		if !waitForReconcile(ctx, interval, wakeups) {
 			return nil
-		case <-timer.C:
 		}
 	}
 	return nil
+}
+
+func waitForReconcile(ctx context.Context, interval time.Duration, wakeups <-chan struct{}) bool {
+	periodic := time.NewTimer(interval)
+	defer periodic.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-periodic.C:
+		return true
+	case <-wakeups:
+	}
+	// Even a burst of hints cannot cause back-to-back full reconciliations.
+	coalesce := time.NewTimer(reconcileWakeupDelay)
+	defer coalesce.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-periodic.C:
+		return true
+	case <-coalesce.C:
+		return true
+	}
 }
