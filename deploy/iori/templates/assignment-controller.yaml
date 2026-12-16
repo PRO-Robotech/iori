@@ -204,11 +204,13 @@
                     "podSelector" (dict "matchLabels" $peer.podLabels)))
     "ports" (list (dict "protocol" "TCP" "port" (int $peer.port)))) }}
 {{- end }}
-{{- $walCallerInstalled := hasKey (.Values.walOwner.allowedCallers | default dict) "assignmentController" -}}
-{{- if and $nativeCreate .Values.walOwner.enabled (not $walCallerInstalled) -}}
+{{- $walOwner := .Values.walOwner | default dict -}}
+{{- $installedWAL := get $walOwner "enabled" -}}
+{{- $walCallerInstalled := hasKey (get $walOwner "allowedCallers" | default dict) "assignmentController" -}}
+{{- if and $nativeCreate $installedWAL (not $walCallerInstalled) -}}
   {{- fail "assignmentController native workload requires its pinned walOwner.allowedCallers.assignmentController identity" -}}
 {{- end -}}
-{{- if and .Values.walOwner.enabled $walCallerInstalled -}}
+{{- if and $installedWAL $walCallerInstalled -}}
   {{- $walWorkload := include "iori.walOwnerWorkload" . -}}
   {{- $walPeer := dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" $walWorkload | fromJson)) -}}
   {{- $egress = append $egress (dict "to" (list $walPeer)
