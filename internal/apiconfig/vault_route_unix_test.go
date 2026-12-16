@@ -7,12 +7,18 @@ package apiconfig
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -37,12 +43,109 @@ func TestVaultRouteConfigurationRejectsAlternateCredentialAndDuplicateFields(t *
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			path := writeFile(t, dir, "vault-route.json", []byte(test.raw), 0600)
-			_, err := loadVaultRouteConfiguration(path)
+			_, err := loadVaultRouteConfiguration(t.Context(), path)
 			if (err == nil) != test.allowed {
 				t.Fatalf("configuration admitted = %t, want %t", err == nil, test.allowed)
 			}
 		})
 	}
+}
+
+func TestVaultRouteAwaitsProjectedCLIClientIDs(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mount := protectedFixtureDir(t)
+		initial := filepath.Join(mount, testGeneration)
+		if err := os.Mkdir(initial, 0755); err != nil {
+			t.Fatal(err)
+		}
+		files := CLIClientBindingFiles{
+			PrimaryClientIDFile: filepath.Join(mount, "primary-client-id"),
+			VaultClientIDFile:   filepath.Join(mount, "vault-client-id"),
+		}
+		raw, err := json.Marshal(map[string]any{
+			"version": 1, "installationId": "fixture", "timeout": "2s",
+			"callerUri": "spiffe://fixture.test/api/dispatch",
+			"proof":     map[string]any{"cliClientBindingFiles": files},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, initial, "config.json", raw, 0644)
+		data := filepath.Join(mount, "..data")
+		link(t, testGeneration, data)
+		path := filepath.Join(mount, "config.json")
+		link(t, "..data/config.json", path)
+		type outcome struct {
+			config vaultRouteConfiguration
+			err    error
+		}
+		done := make(chan outcome, 1)
+		go func() {
+			cfg, err := loadVaultRouteConfiguration(t.Context(), path)
+			done <- outcome{config: cfg, err: err}
+		}()
+		synctest.Wait()
+		select {
+		case early := <-done:
+			t.Fatalf("route did not wait for the absent projected IDs: %v", early.err)
+		default:
+		}
+		const next = "..2026_12_04_04_05_07.139125793"
+		const primary = "oic-00000000000000000"
+		const vault = "oic-00000000000000001"
+		generation := filepath.Join(mount, next)
+		if err := os.Mkdir(generation, 0755); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, generation, "config.json", raw, 0644)
+		writeFile(t, generation, "primary-client-id", []byte(primary), 0440)
+		writeFile(t, generation, "vault-client-id", []byte(vault), 0440)
+		pending := filepath.Join(mount, "..data_tmp")
+		link(t, next, pending)
+		if err := os.Rename(pending, data); err != nil {
+			t.Fatal(err)
+		}
+		link(t, "..data/primary-client-id", files.PrimaryClientIDFile)
+		link(t, "..data/vault-client-id", files.VaultClientIDFile)
+		finished := <-done
+		if finished.err != nil || finished.config.Kaname.PortalClientID != vault ||
+			finished.config.Proof.ClientBindings[primary] != vault {
+			t.Fatalf("route did not bind the projected OAuth clients: %v", finished.err)
+		}
+	})
+}
+
+func TestProjectedCLIClientIDWaitRejectsUntrustedMaterial(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		mount := protectedFixtureDir(t)
+		generation := filepath.Join(mount, testGeneration)
+		if err := os.Mkdir(generation, 0755); err != nil {
+			t.Fatal(err)
+		}
+		link(t, testGeneration, filepath.Join(mount, "..data"))
+		writeFile(t, generation, "malformed", []byte("oic-00000000000000000\n"), 0440)
+		link(t, "..data/malformed", filepath.Join(mount, "malformed"))
+		link(t, "..data/dangling", filepath.Join(mount, "dangling"))
+		valid := writeFile(t, generation, "another-client", []byte("oic-00000000000000000"), 0440)
+		link(t, valid, filepath.Join(mount, "foreign-link"))
+		for _, name := range []string{"malformed", "dangling", "foreign-link"} {
+			start := time.Now()
+			_, err := awaitProjectedCLIClientID(t.Context(), mount, filepath.Join(mount, name))
+			if err == nil || time.Since(start) != 0 {
+				t.Fatalf("unexpected wait or acceptance for %s: %v", name, err)
+			}
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := awaitProjectedCLIClientID(ctx, mount, filepath.Join(mount, "missing")); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("missing projection did not honor startup deadline: %v", err)
+		}
+		ctx, stop := context.WithCancel(t.Context())
+		stop()
+		if _, err := awaitProjectedCLIClientID(ctx, mount, filepath.Join(mount, "missing")); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled startup kept waiting for projection: %v", err)
+		}
+	})
 }
 
 func TestVaultRouteStartupPinsTransportAndProofTrust(t *testing.T) {

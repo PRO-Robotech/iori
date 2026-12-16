@@ -9,15 +9,12 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
-
-var projectedGeneration = regexp.MustCompile(`^\.\.[0-9]{4}(_[0-9]{2}){5}\.[0-9]+$`)
 
 // readProjected accepts a flat Kubernetes AtomicWriter mount. Resolve only
 // its expected links and open the actual file under a pinned generation

@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"time"
 
@@ -24,6 +25,9 @@ import (
 )
 
 const vaultRouteName = "protected Vault route"
+
+// Leave time for the remaining proxy listeners within the startup probe budget.
+const vaultRouteOAuthProjectionWait = 40 * time.Second
 
 type vaultRouteConfiguration struct {
 	Version        int                  `json:"version"`
@@ -86,7 +90,7 @@ type vaultRouteProjection struct {
 	Key      VaultRoleKey `json:"key"`
 }
 
-func loadVaultRouteConfiguration(path string) (vaultRouteConfiguration, error) {
+func loadVaultRouteConfiguration(ctx context.Context, path string) (vaultRouteConfiguration, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
 		return vaultRouteConfiguration{}, errors.New("could not read trusted Vault route configuration")
@@ -103,9 +107,16 @@ func loadVaultRouteConfiguration(path string) (vaultRouteConfiguration, error) {
 	if cfg.Vault.OpenBao != nil && !cfg.Vault.OpenBao.valid() {
 		return vaultRouteConfiguration{}, errors.New("Vault route OpenBao login requires a literal JWT mount and role")
 	}
-	cfg.Proof.ClientBindings, err = cfg.Proof.CLIClientBindingFiles.bind(&cfg.Kaname, cfg.Proof.ClientBindings)
-	if err != nil {
-		return vaultRouteConfiguration{}, err
+	if files := cfg.Proof.CLIClientBindingFiles; files != nil {
+		wait, cancel := context.WithTimeout(ctx, vaultRouteOAuthProjectionWait)
+		defer cancel()
+		mount := filepath.Dir(path)
+		cfg.Proof.ClientBindings, err = files.bindWithReader(&cfg.Kaname, cfg.Proof.ClientBindings, func(path string) (string, error) {
+			return awaitProjectedCLIClientID(wait, mount, path)
+		})
+		if err != nil {
+			return vaultRouteConfiguration{}, err
+		}
 	}
 	return cfg, nil
 }
@@ -113,7 +124,7 @@ func loadVaultRouteConfiguration(path string) (vaultRouteConfiguration, error) {
 // OpenVaultRoute prepares the direct OAuth ingress and confirms access to its
 // shared PostgreSQL attempt ledger before returning the listener.
 func OpenVaultRoute(ctx context.Context, path string) (*http.Server, func(), error) {
-	cfg, err := loadVaultRouteConfiguration(path)
+	cfg, err := loadVaultRouteConfiguration(ctx, path)
 	if err != nil {
 		return nil, nil, err
 	}
