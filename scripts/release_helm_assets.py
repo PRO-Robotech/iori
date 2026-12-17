@@ -30,7 +30,7 @@ V59_HELM_ADDITIONS = (KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST)
 # The Zot chart archive itself is already pinned in KIND_HOOK_CHARTS.
 V59_BUILD_REGISTRY_SHA256 = {
     KIND_BUILD_REGISTRY: "77181dda3f3c86b2e5ff80144b0f3f14dd93ec2e3771b80467f1e88902498485",
-    f"{PREREQUISITES}/kind-openbao.yaml": "f399f11f078e29422b09fac6dbbadab45c54b04d019c8806f86d810b39b2cb82",
+    f"{PREREQUISITES}/kind-openbao.yaml": "d4e47cd7484af32de48a872f88a1ee7474e4f0b453b9055f86d6b4c91f789ecd",
     f"{PREREQUISITES}/release-zot.yaml": "200ed18454d1e2646adcb2fff11f1fdbe173f6aade31c8d20e5c7ed996fa408a",
     f"{PREREQUISITES}/helm/release-authority/Chart.yaml": "b0b89d81c689554b56de05f1f266b7b7fe1832e8536c5ac28e337c20ca8632d3",
     f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "7aeb1981cc415dc1b28cb1078c7c29d3570dc0a4f2eef841b814cfe55062d303",

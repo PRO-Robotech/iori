@@ -33,6 +33,9 @@ nodes:
       - |-
         apiVersion: kubeadm.k8s.io/v1beta4
         kind: InitConfiguration
+        # The first RBAC request races the cold pull of the static API Pod.
+        timeouts:
+          kubernetesAPICall: 4m0s
         nodeRegistration:
           kubeletExtraArgs:
             - name: image-credential-provider-bin-dir
