@@ -173,13 +173,17 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 	journal *assignmentcontroller.Journal, targets workloadfederation.ActiveTargetReader, reporter assignmentcontroller.StatusReporter,
 ) (assignmentcontroller.InstallationWorkloadFactory, error) {
 	var witness kubeobserve.ReadCreateWitness
+	var closeExpired kubeobserve.CloseExpiredCreate
 	if w.config.NativeAdmission != nil {
 		witness = func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) (kubeobserve.UID, error) {
 			return assignmentcontroller.ReadNativeCreateWitness(ctx, cfg.StateDirectory, prepared)
 		}
+		closeExpired = func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) error {
+			return assignmentcontroller.CloseExpiredNativeCreate(ctx, cfg.StateDirectory, prepared)
+		}
 	}
 	provisioner, err := kubeobserve.NewWorkloadIdentityProvisioner(kubeobserve.WorkloadIdentityProvisionerConfig{
-		ProfileIdentityConfig: w.identity, Journal: journal, ReadWitness: witness,
+		ProfileIdentityConfig: w.identity, Journal: journal, ReadWitness: witness, CloseExpired: closeExpired,
 	})
 	if err != nil {
 		return assignmentcontroller.InstallationWorkloadFactory{}, err
@@ -233,6 +237,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 				return empty, err
 			}
 			slot.Witness = witness
+			slot.CloseExpired = closeExpired
 			env := assignmentControllerEnvironment{Address: address, Owners: []assignmentControllerOwner{w.owner}, InitialWorkloadSlot: &initial}
 			var preparation *assignmentWorkloadPreparationHook
 			workloadOwner := assignmentcontroller.Owner{Scope: scope, OrdinaryWorkloadComponentID: component}

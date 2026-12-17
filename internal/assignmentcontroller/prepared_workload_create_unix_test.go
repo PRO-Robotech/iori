@@ -20,6 +20,48 @@ import (
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
 
+func TestNativeIdentityReservationFreezesAdmissionBeforeDispatch(t *testing.T) {
+	for _, application := range []string{"", identityJournalKey().ApplicationID} {
+		t.Run("application="+application, func(t *testing.T) {
+			directory := t.TempDir()
+			journal := openIdentityTestJournal(t, directory)
+			key := identityJournalKey()
+			key.ApplicationID = application
+			attempt := identityJournalRecord(1)
+			attempt.AdmissionRequired = true
+			if changed, err := journal.CompareAndSwapWorkloadIdentity(t.Context(), key, nil, &attempt); changed ||
+				!errors.Is(err, errRecoveryRequired) {
+				t.Fatalf("incomplete guarded reservation = %t, %v", changed, err)
+			}
+			attempt.Prepared = preparedIdentityFixture(t, key, attempt)
+			mustSwapIdentity(t, journal, key, nil, &attempt)
+			if err := journal.Close(); err != nil {
+				t.Fatal(err)
+			}
+			journal = openIdentityTestJournal(t, directory)
+			got, err := journal.LoadWorkloadIdentity(t.Context(), key)
+			if err != nil || got == nil || *got != attempt {
+				t.Fatalf("atomic reservation failed to survive restart: %v", err)
+			}
+			changed := attempt
+			changed.AdmissionRequired = false
+			changed.UID = "lifetime-a"
+			if ok, err := journal.CompareAndSwapWorkloadIdentity(t.Context(), key, &attempt, &changed); ok ||
+				!errors.Is(err, errRecoveryRequired) {
+				t.Fatalf("admission mode changed on completion: %t, %v", ok, err)
+			}
+			mustSwapIdentity(t, journal, key, &attempt, nil)
+			legacy := attempt
+			legacy.AdmissionRequired = false
+			mustSwapIdentity(t, journal, key, nil, &legacy)
+			if ok, err := journal.CompareAndSwapWorkloadIdentity(t.Context(), key, &legacy, &attempt); ok ||
+				!errors.Is(err, errRecoveryRequired) {
+				t.Fatalf("upgraded unguarded reservation in place: %t, %v", ok, err)
+			}
+		})
+	}
+}
+
 func TestPreparedWorkloadCreateIdentitySnapshotLifecycle(t *testing.T) {
 	for _, application := range []string{"", identityJournalKey().ApplicationID} {
 		t.Run("application="+application, func(t *testing.T) {

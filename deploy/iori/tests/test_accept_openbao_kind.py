@@ -3,15 +3,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local checks of acceptance framing, context selection, and safe errors."""
 
-from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 import io
+import json
 import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import accept_openbao_kind as acceptance
 
@@ -215,6 +216,29 @@ class AdminStreamTest(unittest.TestCase):
         with self.assertRaises(acceptance.StatusUnavailable):
             stream.reply(status_read=True)
         self.assertEqual(stream.reply(status_read=True), {"result": "ready"})
+
+    def test_cross_account_failure_requires_an_exact_404_frame(self):
+        failure = b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)\n"
+        for body in (failure, failure + self.request_id):
+            with self.subTest(body=body):
+                stream, writer = self.stream()
+                writer.write(body + b"iori> ")
+                stream.expect_target_not_found()
+        for body in (
+            failure.replace(b"404, TARGET_NOT_FOUND", b"403, FORBIDDEN_ACTION"),
+            failure.replace(b"TARGET_NOT_FOUND", b"REVISION_NOT_FOUND"),
+            failure.replace(b"\n", b"\r\n"),
+            failure + b"\n", failure + b"private response\n",
+            b"private response\n" + failure, b'{"private":"response"}\n',
+            self.request_id + failure, failure + self.request_id * 2,
+            failure + self.request_id.replace(b"-4000-", b"-3000-"),
+        ):
+            with self.subTest(body=body):
+                stream, writer = self.stream()
+                writer.write(body + b"iori> ")
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected cross-account read response") as error:
+                    stream.expect_target_not_found()
+                self.assertNotIn("private", str(error.exception))
 
     def test_status_refuses_unexpected_frames_without_exposing_contents(self):
         for frame in (
@@ -535,6 +559,7 @@ class SpecValidationTest(unittest.TestCase):
     def setUp(self):
         self.runner = acceptance.Acceptance()
         self.console = Mock(spec=acceptance.AdminStream)
+        self.console.reply_body.side_effect = lambda timeout: acceptance.AdminStream.reply_body(self.console, timeout)
         self.console.reply.side_effect = lambda **options: acceptance.AdminStream.reply(self.console, **options)
         self.runner.ensure_sign_in = Mock()
         self.events = Mock()
@@ -620,8 +645,8 @@ class RevisionWriteTest(unittest.TestCase):
             patch.object(acceptance.time, "monotonic", side_effect=lambda: self.now),
             patch.object(acceptance.time, "sleep", side_effect=self.advance),
         ):
-            revision = self.runner.write_revision(self.console, "write revision", *args, intent=intent, timeout=timeout)
-        return revision, log.getvalue()
+            receipt = self.runner.write_revision(self.console, "write revision", *args, intent=intent, timeout=timeout)
+        return receipt, log.getvalue()
 
     def test_every_revision_mutation_replays_its_original_intent(self):
         for command, filename in (
@@ -634,11 +659,10 @@ class RevisionWriteTest(unittest.TestCase):
             with self.subTest(command=command):
                 self.setUp()
                 path = self.intent_dir + filename
-                self.console.reply.side_effect = [acceptance.RevisionUnavailable(path)] * 2 + [
-                    {"operation": {"done": True}, "revision": "2"},
-                ]
-                revision, log = self.run_revision(*command, intent=filename)
-                self.assertEqual(revision, "2")
+                result = {"operation": {"done": True}, "revision": "2"}
+                self.console.reply.side_effect = [acceptance.RevisionUnavailable(path)] * 2 + [result]
+                receipt, log = self.run_revision(*command, intent=filename)
+                self.assertIs(receipt, result)
                 self.assertEqual([call.args for call in self.console.command.call_args_list],
                                  [(*command, "--intent-file", filename)] + [("resume", "--intent-file", path)] * 2)
                 self.assertEqual([call.kwargs["revision_intent"] for call in self.console.reply.call_args_list],
@@ -799,7 +823,7 @@ class WebUpdateTest(unittest.TestCase):
                                          for rev, digest in [("3", "A"), ("2", "B"), ("1", "A")]]}
 
     def update(self, revisions=("2", "3"), digests=("A", "B", "A")):
-        self.runner.write_revision = Mock(side_effect=revisions)
+        self.runner.write_revision = Mock(side_effect=[{"revision": revision} for revision in revisions])
         self.runner.history_digest = Mock(side_effect=digests)
         self.runner.verify_web = Mock()
         self.runner.command = Mock(side_effect=[*self.statuses, self.history])
@@ -860,6 +884,194 @@ class WebUpdateTest(unittest.TestCase):
             with self.assertRaises(acceptance.AcceptanceFailure):
                 self.runner.verify_web(*args)
             self.assertEqual(forward.call_count, 2)
+
+
+class AccountReplayTest(unittest.TestCase):
+    attach = ("/fixture/bin/iori", "admin", "attach", "--port", "17240")
+    settings = ("public CA", 443, 9096)
+    address = {key: prefix + "1" * 17 for key, prefix in
+               zip(acceptance.ADDRESS_KEYS, ("acc", "prj", "iap-", "ien-"))}
+    other_address = {key: value[:-17] + "2" * 17 for key, value in address.items()}
+    committed = "2030-01-01T00:00:00Z"
+
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.scenario = "account-replay"
+        self.runner.phase = Mock()
+        self.runner.command = Mock()
+        self.console = Mock()
+        self.env = self.address["environmentId"]
+
+    def receipt(self, outcome, digit):
+        return {"revision": "1", "operation": {
+            "id": "ior" + digit * 17, "done": True, "principalType": "user",
+            "principalId": "private-user", "createdBy": "private-user",
+            "response": {"@type": acceptance.REPLACE_RECEIPT, "address": self.address,
+                         "revision": "1", "result": outcome, "committedAt": self.committed},
+        }}
+
+    def ready(self):
+        return {"address": self.address, "revision": "1", "desiredRevision": "1",
+                "currentAssignmentGeneration": "1", "result": "ready", "state": "ready"}
+
+    def replay_fixtures(self):
+        saved, current = self.receipt("saved", "1"), self.receipt("already_current", "2")
+        row = {"revision": "1", "specDigest": "sha256:" + "a" * 64, "createdAt": self.committed}
+        history = {"specRevisions": [row]}
+        replies = [history, self.ready(), saved, history, self.ready(), {"operation": current["operation"]},
+                   history, self.ready()]
+        # Each command reads its own reply, even when it should be equal to an earlier reply.
+        return saved, current, [deepcopy(reply) for reply in replies]
+
+    def verify_replay(self, saved, current, replies):
+        self.runner.command = Mock(side_effect=replies)
+        self.runner.write_revision = Mock(return_value=current)
+        return self.runner.verify_deployment_replay(self.console, self.address, saved)
+
+    def test_initial_assignment_has_no_declaration(self):
+        status = {**self.ready(), "revision": "0", "desiredRevision": "0", "result": "wait", "state": "spec_absent"}
+        for reported, history, error in (
+            (status, {"specRevisions": []}, None),
+            ({**status, "desiredRevision": "1"}, {"specRevisions": []}, "did not report an absent declaration"),
+            (status, {"specRevisions": [], "nextPageToken": "cursor"}, "history was incomplete"),
+            (status, {"specRevisions": [{"revision": "1"}]}, "already has history"),
+        ):
+            with self.subTest(error=error):
+                self.runner.command = Mock(side_effect=[reported, history])
+                if error:
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, error):
+                        self.runner.verify_undeclared(self.console, self.address)
+                else:
+                    self.runner.verify_undeclared(self.console, self.address)
+                    self.assertEqual([entry.args[2:] for entry in self.runner.command.call_args_list],
+                                     [("status", "--env", self.env),
+                                      ("spec", "history", "--env", self.env, "--page-size", "2")])
+
+    def test_replay_reuses_the_original_intent_and_checks_the_separate_operation(self):
+        saved, current, replies = self.replay_fixtures()
+        deployment = self.verify_replay(saved, current, replies)
+        self.assertEqual(deployment, acceptance.ReplayDeployment(self.address, "1", "private-user"))
+        status = ("status", "--env", self.env)
+        history = ("spec", "history", "--env", self.env, "--page-size", "2")
+        self.assertEqual([entry.args[2:] for entry in self.runner.command.call_args_list], [
+            history, status, ("resume", "--intent-file", "deploy.intent.json"), history, status,
+            ("operation", "get", "--id", current["operation"]["id"]), history, status,
+        ])
+        self.assertIsNone(self.runner.command.call_args_list[2].kwargs["notices"])
+        write = self.runner.write_revision.call_args
+        self.assertEqual(write.args[2:], ("deploy", "--env", self.env, "--spec", "spec.yaml"))
+        self.assertEqual(write.kwargs, {"intent": "deploy-current.intent.json", "timeout": 100})
+
+    def test_deployment_checks_the_absent_declaration_before_writing_and_probes_private_web(self):
+        account, project, app, env = (self.address[key] for key in acceptance.ADDRESS_KEYS)
+        self.runner.registry = "192.0.2.1:5050"
+        image = f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{acceptance.ALPINE_DIGEST}"
+        receipt = self.receipt("saved", "1")
+        self.runner.command.side_effect = [
+            {"grants": [{"projectId": project, "bindingId": "fixture", "subjectId": subject}
+                        for subject in (acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER)]},
+            {"operation": {"id": "reservation", "response": {"application": self.address,
+                                                              "initialEnvironment": self.address}}},
+            {"grants": [{"bindingId": "fixture", "roleId": role} for role in acceptance.APPLICATION_ROLES]},
+            {"image": image},
+        ]
+        flow = Mock()
+        for name in ("register_reservation", "assign_initial_environment", "verify_undeclared", "validate_spec",
+                     "write_revision", "observe", "read_kube", "verify_web", "verify_audit", "verify_deployment_replay"):
+            setattr(self.runner, name, getattr(flow, name))
+        flow.assign_initial_environment.return_value = {"operation": {"response": {"address": self.address}}}
+        flow.validate_spec.return_value = {"valid": True}
+        flow.write_revision.return_value = receipt
+        flow.read_kube.return_value = {"status": {"availableReplicas": 1}, "spec": {"template": {
+            "spec": {"serviceAccountName": app, "containers": [{"image": image}]},
+        }}}
+        self.assertIs(self.runner.deploy(self.console, self.address), flow.verify_deployment_replay.return_value)
+        self.assertEqual([entry[0] for entry in flow.mock_calls], [
+            "register_reservation", "assign_initial_environment", "verify_undeclared", "validate_spec",
+            "write_revision", "observe", "read_kube", "verify_web", "verify_audit", "verify_deployment_replay",
+        ])
+        self.console.put.assert_called_once_with("spec.yaml", acceptance.web_spec(image))
+        flow.verify_undeclared.assert_called_once_with(self.console, self.address)
+        flow.verify_web.assert_called_once_with(account, app, env, "1", image)
+        flow.verify_deployment_replay.assert_called_once_with(self.console, self.address, receipt)
+
+    def test_replay_rejects_any_change_to_the_original_revision(self):
+        for index, corrupt, error in (
+            (0, lambda reply: reply["specRevisions"][0].update(createdAt="other"), "exactly the original declaration"),
+            (2, lambda reply: reply["operation"].update(description="other"), "resume changed the original operation"),
+            (3, lambda reply: reply["specRevisions"][0].update(specDigest="sha256:" + "b" * 64),
+             "resume changed declaration history"),
+            (4, lambda reply: reply.update(desiredRevision="2"), "original ready revision"),
+            (5, lambda reply: reply["operation"]["response"].update(result="saved"), "differs from its read-back"),
+            (6, lambda reply: reply["specRevisions"].append({"revision": "2"}), "already-current deploy changed declaration history"),
+            (7, lambda reply: reply.update(currentAssignmentGeneration="2"), "original ready revision"),
+        ):
+            with self.subTest(index=index):
+                saved, current, replies = self.replay_fixtures()
+                corrupt(replies[index])
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, error):
+                    self.verify_replay(saved, current, replies)
+                self.assertEqual(self.runner.command.call_count, index + 1)
+
+    def test_already_current_must_report_the_same_revision_and_a_distinct_operation_for_the_same_user(self):
+        for corrupt, error in (
+            (lambda reply: reply.update(revision="2"), "unexpected deploy response or revision"),
+            (lambda reply: reply["operation"].update(id="ior" + "1" * 17), "separate operation for the same user"),
+            (lambda reply: reply["operation"].update(principalId="other", createdBy="other"),
+             "separate operation for the same user"),
+            (lambda reply: reply["operation"]["response"].update(address=self.other_address), "unexpected deploy receipt"),
+        ):
+            with self.subTest(error=error):
+                saved, current, replies = self.replay_fixtures()
+                current = deepcopy(current)
+                corrupt(current)
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, error):
+                    self.verify_replay(saved, current, replies)
+                self.assertEqual(self.runner.command.call_count, 5)
+
+    def test_two_browser_sessions_check_own_status_and_audit_and_both_cross_account_directions(self):
+        first, second = Mock(), Mock()
+        first_browser, second_browser = Mock(), Mock()
+        self.runner.open_console = Mock(side_effect=[nullcontext(first), nullcontext(second)])
+        self.runner.ensure_sign_in = Mock()
+        self.runner.verify_replay_ready = Mock()
+        self.runner.verify_audit = Mock()
+        self.runner.deploy_as_fresh_user = Mock(side_effect=[
+            acceptance.ReplayDeployment(self.address, "1", "first-user"),
+            acceptance.ReplayDeployment(self.other_address, "1", "second-user"),
+        ])
+        with patch.object(acceptance, "Browser", side_effect=[first_browser, second_browser]) as browser:
+            self.runner.account_replay(self.attach, self.settings)
+        self.assertEqual(browser.call_args_list, [call(*self.settings), call(*self.settings)])
+        sessions = [call(self.attach, first_browser), call(self.attach, second_browser)]
+        self.assertEqual(self.runner.deploy_as_fresh_user.call_args_list, sessions)
+        self.assertEqual(self.runner.open_console.call_args_list, sessions)
+        self.assertEqual(self.runner.verify_audit.call_args_list,
+                         [call(first, self.address, "1"), call(second, self.other_address, "1")])
+        self.assertEqual([entry.args[:3] for entry in self.runner.verify_replay_ready.call_args_list],
+                         [(first, self.address, "1")] * 2 + [(second, self.other_address, "1")] * 2)
+        for console, foreign in ((first, self.other_address), (second, self.address)):
+            env = foreign["environmentId"]
+            self.assertEqual(console.method_calls, [
+                call.command("status", "--env", env), call.expect_target_not_found(),
+                call.command("audit", "list", "--env", env), call.expect_target_not_found(),
+            ])
+
+    def test_colliding_principals_or_addresses_cannot_count_as_cross_account_checks(self):
+        self.runner.open_console = Mock()
+        for address, principal, error in (
+            (self.other_address, "private-user", "fixture user collision"),
+            ({**self.other_address, "projectId": self.address["projectId"]}, "other-user", "deployment address collision"),
+            ({**self.other_address, "environmentId": ""}, "other-user", "deployment address collision"),
+        ):
+            with self.subTest(error=error):
+                self.runner.deploy_as_fresh_user = Mock(side_effect=[
+                    acceptance.ReplayDeployment(self.address, "1", "private-user"),
+                    acceptance.ReplayDeployment(address, "1", principal),
+                ])
+                with patch.object(acceptance, "Browser"), self.assertRaisesRegex(acceptance.AcceptanceFailure, error):
+                    self.runner.account_replay(self.attach, self.settings)
+        self.runner.open_console.assert_not_called()
 
 
 class AssignmentTest(unittest.TestCase):
@@ -1181,6 +1393,46 @@ class AcceptanceInputTest(unittest.TestCase):
             with self.assertRaisesRegex(acceptance.AcceptanceFailure, "differs from kubectl current-context"):
                 acceptance.Acceptance().run("kind-isolated", Path("/fixture/bin/iori"), "192.0.2.1:5050")
         output.assert_called_once_with("kubectl", "config", "current-context")
+
+    def test_account_replay_is_optional_and_uses_the_same_preflight_and_forwards(self):
+        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                "--registry", "192.0.2.1:5050"]
+        with patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True):
+            with patch.object(sys, "argv", argv):
+                self.assertEqual(acceptance.arguments()[-1], "worker")
+            with patch.object(sys, "argv", [*argv, "--scenario", "account-replay"]):
+                args = acceptance.arguments()
+        runner = acceptance.Acceptance()
+        runner.account_replay = Mock()
+        releases = [{"namespace": ns, "name": name, "status": "deployed"}
+                    for ns, names in acceptance.RELEASES.items() for name in names]
+        checks = Mock()
+        checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(), b'{"items":[]}',
+                                     b'{"data":{"public-gateway-ca.crt":"public CA"}}']
+        checks.forward.side_effect = [nullcontext(port) for port in (1234, acceptance.CALLBACK_PORT, 443, 9096)]
+        with (
+            redirect_stdout(io.StringIO()),
+            patch.object(acceptance, "output", checks.output),
+            patch.object(acceptance, "verify_installed_certificates", checks.certificates),
+            patch.object(acceptance, "port_forward", checks.forward),
+        ):
+            runner.run(*args)
+        kubectl = ("kubectl", "--context", "kind-isolated")
+        callback = acceptance.CALLBACK_PORT
+        self.assertEqual(checks.mock_calls, [
+            call.output("kubectl", "config", "current-context"),
+            call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
+            call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
+            call.certificates([]),
+            call.forward(kubectl, "prt-iori", "pod/iori-admin-0", 17240),
+            call.forward(kubectl, "prt-iori", "pod/iori-admin-0", callback, callback),
+            call.forward(kubectl, "prt-envoy", "svc/public-gw-envoy", 443),
+            call.forward(kubectl, "prt-envoy", "svc/public-gw-envoy", 9096),
+            call.output(*kubectl, "-n", "prt-iori", "get", "configmap", "iori-admin-public", "-o", "json"),
+        ])
+        runner.account_replay.assert_called_once_with(
+            ("/fixture/bin/iori", "admin", "attach", "--port", "1234"), ("public CA", 443, 9096),
+        )
 
     def test_unexpected_argument_is_not_echoed(self):
         stderr = io.StringIO()

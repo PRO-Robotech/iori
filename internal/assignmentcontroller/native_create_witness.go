@@ -21,6 +21,7 @@ import (
 
 const (
 	nativeCreateWitnessVersion = 1
+	nativeCreateClosureVersion = 1
 	maxNativeCreateWitnessSize = 1024
 )
 
@@ -30,6 +31,13 @@ type nativeCreateWitness struct {
 	ReviewUID      string          `json:"reviewUid"`
 	CandidateUID   kubeobserve.UID `json:"candidateUid"`
 	AdmittedUnix   int64           `json:"admittedUnix"`
+}
+
+type nativeCreateClosure struct {
+	Version        int    `json:"version"`
+	Decision       string `json:"decision"`
+	PreparedDigest string `json:"preparedDigest"`
+	ExpiresUnix    int64  `json:"expiresUnix"`
 }
 
 // RecordNativeCreateWitness records the verified real admission decision before
@@ -74,6 +82,42 @@ func recordNativeCreateWitness(ctx context.Context, directory string, prepared k
 		return errJournal
 	}
 	if ctx.Err() != nil || !prepared.ReadyAt(now()) {
+		return errRecoveryRequired
+	}
+	return nil
+}
+
+// CloseExpiredNativeCreate durably closes the exact expired preparation from
+// the controller's journal. The closure and admission witness compete for the
+// same write-once entry, so only a closure can prove that admission was fenced.
+func CloseExpiredNativeCreate(ctx context.Context, directory string, prepared kubeobserve.PreparedWorkloadCreate) error {
+	return closeExpiredNativeCreate(ctx, directory, prepared, time.Now)
+}
+
+func closeExpiredNativeCreate(ctx context.Context, directory string, prepared kubeobserve.PreparedWorkloadCreate, now func() time.Time) error {
+	if !nativeCreateWitnessContext(ctx, directory) {
+		return errRecoveryRequired
+	}
+	path, digest, err := nativeCreateWitnessBinding(directory, prepared)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(nativeCreateClosure{
+		Version: nativeCreateClosureVersion, Decision: "closed-without-admission",
+		PreparedDigest: digest, ExpiresUnix: prepared.ExpiresUnix,
+	})
+	if err != nil {
+		return errJournal
+	}
+	if now().Unix() < prepared.ExpiresUnix || ctx.Err() != nil {
+		return errRecoveryRequired
+	}
+	// CreatePrivate synchronizes the directory even when a concurrent write wins.
+	if err := trustedfile.CreatePrivate(path, raw); err != nil && !errors.Is(err, trustedfile.ErrExists) {
+		return errJournal
+	}
+	existing, err := trustedfile.Read(path, maxNativeCreateWitnessSize, true)
+	if err != nil || !bytes.Equal(existing, raw) || now().Unix() < prepared.ExpiresUnix || ctx.Err() != nil {
 		return errRecoveryRequired
 	}
 	return nil

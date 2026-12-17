@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -137,6 +138,170 @@ func TestWorkloadIdentityProvisionRecoversOnlyWithMatchingAdmissionWitness(t *te
 				t.Fatalf("recovery issued %d Namespace and %d ServiceAccount POSTs", ns, sa)
 			}
 		})
+	}
+}
+
+func TestIdentityReplacesOnlyAnExpiredFencedAbsentAttempt(t *testing.T) {
+	for _, tc := range []struct {
+		kind, collection, application, path string
+		ns, sa                              int
+	}{
+		{"Namespace", identityNamespaces, "", identityNamespace, 2, 1},
+		{"ServiceAccount", identityAccounts, identityApplication, identityServiceA, 1, 2},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			f, query := preparedIdentityFixture(t)
+			f.mu.Lock()
+			f.timeout = tc.collection
+			f.mu.Unlock()
+			key := WorkloadIdentityKey{ClusterID: identityCluster, AccountID: identityAccount, ApplicationID: tc.application}
+			want := identityReceipt(identityApplication)
+			p := f.provisioner(t, WorkloadIdentityCreateAudit{})
+			var pending WorkloadIdentityRecord
+			p.readWitness = func(_ context.Context, prepared PreparedWorkloadCreate) (UID, error) {
+				if prepared.AuditID == pending.AuditID {
+					return "", ErrWorkloadIdentityUnconfirmed
+				}
+				if prepared.Key.Kind == "Namespace" {
+					return want.NamespaceUID, nil
+				}
+				return want.ServiceAccountUID, nil
+			}
+			check := func(q WorkloadIdentityQuery, expected error) {
+				t.Helper()
+				got, err := p.Ensure(t.Context(), q, allowIdentityProvision)
+				if !errors.Is(err, expected) || expected == nil && got != want {
+					t.Fatalf("Ensure = %+v, %v, expected %v", got, err, expected)
+				}
+			}
+			load := func() WorkloadIdentityRecord {
+				t.Helper()
+				got, err := f.journal.LoadWorkloadIdentity(t.Context(), key)
+				if err != nil || got == nil {
+					t.Fatalf("missing reservation: %v", err)
+				}
+				return *got
+			}
+			check(query, ErrWorkloadIdentityUnconfirmed)
+			pending = load()
+			if pending.UID != "" || !pending.Prepared.ReadyAt(time.Now()) {
+				t.Fatal("expected a live, unconfirmed dispatch after 504")
+			}
+			f.mu.Lock()
+			f.timeout = ""
+			f.mu.Unlock()
+			var closes int
+			closeErr := errors.New("ambiguous closure")
+			closeAttempt := func(_ context.Context, prepared PreparedWorkloadCreate) error {
+				closes++
+				if prepared != pending.Prepared || prepared.ExpiresUnix > time.Now().Unix() {
+					t.Fatal("wrong request or premature closure")
+				}
+				return closeErr
+			}
+			p.closeExpired = closeAttempt
+			check(query, ErrWorkloadIdentityUnconfirmed)
+			pending.Prepared.ExpiresUnix = time.Now().Unix() - 1
+			f.journal.mu.Lock()
+			f.journal.records[key] = pending
+			f.journal.mu.Unlock()
+			other := query
+			other.CreateScope.ControllerID = "other-controller"
+			check(other, ErrWorkloadIdentityUnconfirmed)
+			legacy := pending
+			legacy.AdmissionRequired = false
+			f.journal.mu.Lock()
+			f.journal.records[key] = legacy
+			f.journal.mu.Unlock()
+			check(query, ErrWorkloadIdentityUnconfirmed)
+			if load() != legacy {
+				t.Fatal("legacy dispatch was not fenced at its original admission")
+			}
+			f.journal.mu.Lock()
+			f.journal.records[key] = pending
+			f.journal.mu.Unlock()
+			p.closeExpired = nil
+			check(query, ErrWorkloadIdentityUnconfirmed)
+			if closes != 0 || pending != load() {
+				t.Fatal("previous intent changed before proof of exclusion")
+			}
+			p.closeExpired = closeAttempt
+			check(query, ErrWorkloadIdentityUnconfirmed)
+			if closes != 1 || pending != load() {
+				t.Fatal("ambiguous closure allowed replacement")
+			}
+			closeErr = nil
+			f.mu.Lock()
+			f.objects[tc.path] = []byte("{}")
+			f.mu.Unlock()
+			check(query, ErrWorkloadIdentityOccupied)
+			if closes != 2 || pending != load() {
+				t.Fatal("occupied name allowed replacement")
+			}
+			f.mu.Lock()
+			delete(f.objects, tc.path)
+			f.mu.Unlock()
+			// A superseding declaration can recover the exact same native identity.
+			query.CreateScope.Revision++
+			query.CreateScope.SpecDigest = "sha256:" + strings.Repeat("b", 64)
+			check(query, nil)
+			check(query, nil)
+			completed := load()
+			if closes != 3 || completed.UID == "" || completed.Marker == pending.Marker ||
+				completed.AuditID == pending.AuditID || completed.Prepared.Scope != query.CreateScope ||
+				completed.Prepared.NamespaceUID != pending.Prepared.NamespaceUID || !completed.Prepared.Valid() {
+				t.Fatal("new dispatch did not rotate its identity and retain the authoritative target")
+			}
+			if ns, sa := f.postCounts(); ns != tc.ns || sa != tc.sa {
+				t.Fatalf("POST counts = %d, %d", ns, sa)
+			}
+		})
+	}
+}
+
+func TestNativeIdentityReservationSurvivesLostCASReply(t *testing.T) {
+	f, query := preparedIdentityFixture(t)
+	p := f.provisioner(t, WorkloadIdentityCreateAudit{})
+	p.readWitness = func(context.Context, PreparedWorkloadCreate) (UID, error) {
+		return "", ErrWorkloadIdentityUnconfirmed
+	}
+	f.journal.loseReservationAck = true
+	if _, err := p.Ensure(t.Context(), identityQuery(identityApplication), allowIdentityProvision); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("missing admission scope: %v", err)
+	}
+	if _, err := p.Ensure(t.Context(), query, allowIdentityProvision); !errors.Is(err, ErrWorkloadIdentityUnconfirmed) {
+		t.Fatalf("lost reservation response: %v", err)
+	}
+	key := WorkloadIdentityKey{ClusterID: identityCluster, AccountID: identityAccount}
+	record, err := f.journal.LoadWorkloadIdentity(t.Context(), key)
+	if err != nil || record == nil || !record.AdmissionRequired || !record.Prepared.Valid() || record.UID != "" {
+		t.Fatalf("incomplete reservation after lost response: %v", err)
+	}
+	if ns, sa := f.postCounts(); ns != 0 || sa != 0 {
+		t.Fatalf("sent a request without durable confirmation: %d/%d", ns, sa)
+	}
+	r := workloadIdentityResource{key: key, kind: "Namespace", name: identityAccount}
+	record.Prepared.ExpiresUnix = time.Now().Unix() - 1
+	sibling := query.CreateScope
+	sibling.Address.ApplicationID = identityApplicationB
+	sibling.Address.EnvironmentID = "ien-00000000000000002"
+	if !r.matchesExpired(*record, sibling) {
+		t.Fatal("a sibling could not retire the excluded shared Namespace attempt")
+	}
+	sibling.Address.AccountID = "another-account"
+	if r.matchesExpired(*record, sibling) {
+		t.Fatal("another account could retire the pending Namespace")
+	}
+}
+
+func TestIdentityClosureNeedsAnAdmissionReader(t *testing.T) {
+	f, _ := preparedIdentityFixture(t)
+	_, err := NewWorkloadIdentityProvisioner(WorkloadIdentityProvisionerConfig{
+		ProfileIdentityConfig: f.config, Journal: f.journal,
+		CloseExpired: func(context.Context, PreparedWorkloadCreate) error { return nil },
+	})
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("closure without admission evidence: %v", err)
 	}
 }
 
@@ -461,7 +626,7 @@ type identityProvisionFixture struct {
 	objects                          map[string][]byte
 	audits                           map[string][]byte
 	namespacePosts, applicationPosts int
-	loseReply, conflict              string
+	loseReply, conflict, timeout     string
 	pauseCreate, resumeCreate        chan struct{}
 	replaceNamespaceAfterServiceRead bool
 }
@@ -602,6 +767,11 @@ func (f *identityProvisionFixture) serveCreate(t *testing.T, w http.ResponseWrit
 		f.namespacePosts++
 	} else {
 		f.applicationPosts++
+	}
+	if r.URL.Path == f.timeout {
+		f.mu.Unlock()
+		http.Error(w, "admission timed out", http.StatusGatewayTimeout)
+		return
 	}
 	if r.URL.Path == f.conflict {
 		f.mu.Unlock()

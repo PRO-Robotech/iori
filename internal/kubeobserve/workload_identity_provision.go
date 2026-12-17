@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
@@ -48,13 +49,17 @@ type WorkloadIdentityRecord struct {
 	Marker   string                 `json:"marker"`
 	UID      UID                    `json:"uid,omitempty"`
 	Prepared PreparedWorkloadCreate `json:"prepared,omitzero"`
+	// AdmissionRequired is frozen before dispatch. Older attempts without this
+	// guarantee can never be retired by the absence of an admission witness.
+	AdmissionRequired bool `json:"admissionRequired,omitempty"`
 }
 
 // WorkloadIdentityJournal is implemented by the controller's protected durable
 // journal. Load returns a snapshot, or nil for an unused key. CompareAndSwap
 // compares by value, atomically persists the change, and reports success only
 // after durability is confirmed. A nil previous record means absent. A nil
-// next record releases an attempt that the reserving call never dispatched.
+// next record releases an unsent attempt or an expired attempt whose admission
+// was durably excluded and whose exact object was confirmed absent.
 // Keep the same journal for the lifetime of the installed cluster identity.
 type WorkloadIdentityJournal interface {
 	LoadWorkloadIdentity(ctx context.Context, key WorkloadIdentityKey) (*WorkloadIdentityRecord, error)
@@ -68,30 +73,39 @@ type WorkloadIdentityJournal interface {
 // require the live parent Namespace UID on ServiceAccount CREATE.
 type WorkloadIdentityProvisionerConfig struct {
 	ProfileIdentityConfig
-	Journal     WorkloadIdentityJournal
-	Audit       WorkloadIdentityCreateAudit
-	ReadWitness ReadCreateWitness
+	Journal      WorkloadIdentityJournal
+	Audit        WorkloadIdentityCreateAudit
+	ReadWitness  ReadCreateWitness
+	CloseExpired CloseExpiredCreate
 }
 
 // ReadCreateWitness reads the admitted candidate UID for exactly this preparation.
 type ReadCreateWitness func(context.Context, PreparedWorkloadCreate) (UID, error)
 
+// CloseExpiredCreate can succeed only after permanently excluding an Allow
+// for this exact expired request. It competes atomically with the positive
+// witness. Absence of a witness or of the Kubernetes object alone is insufficient.
+type CloseExpiredCreate func(context.Context, PreparedWorkloadCreate) error
+
 type WorkloadIdentityProvisioner struct {
-	native      *ProfileIdentityReader
-	journal     WorkloadIdentityJournal
-	audit       WorkloadIdentityCreateAudit
-	readWitness ReadCreateWitness
+	native       *ProfileIdentityReader
+	journal      WorkloadIdentityJournal
+	audit        WorkloadIdentityCreateAudit
+	readWitness  ReadCreateWitness
+	closeExpired CloseExpiredCreate
 }
 
 func NewWorkloadIdentityProvisioner(cfg WorkloadIdentityProvisionerConfig) (*WorkloadIdentityProvisioner, error) {
-	if !jwsv1.ValidID(cfg.ClusterID) || cfg.Journal == nil || !cfg.Audit.valid() {
+	if !jwsv1.ValidID(cfg.ClusterID) || cfg.Journal == nil || !cfg.Audit.valid() ||
+		(cfg.CloseExpired != nil && cfg.ReadWitness == nil) {
 		return nil, ErrInvalidConfig
 	}
 	native, err := NewProfileIdentityReader(cfg.ProfileIdentityConfig)
 	if err != nil {
 		return nil, err
 	}
-	return &WorkloadIdentityProvisioner{native: native, journal: cfg.Journal, audit: cfg.Audit, readWitness: cfg.ReadWitness}, nil
+	return &WorkloadIdentityProvisioner{native: native, journal: cfg.Journal, audit: cfg.Audit,
+		readWitness: cfg.ReadWitness, closeExpired: cfg.CloseExpired}, nil
 }
 
 // WorkloadIdentityQuery names the canonical Account and Application obtained
@@ -109,36 +123,45 @@ type WorkloadIdentityQuery struct {
 // current Iori target and authority to provision for it on every call. It
 // runs before reading, immediately before an outbound CREATE, and before the
 // final result. A later effect must check its own live target and identities.
-func (p *WorkloadIdentityProvisioner) Ensure(ctx context.Context, query WorkloadIdentityQuery,
+func (p *WorkloadIdentityProvisioner) Ensure(parent context.Context, query WorkloadIdentityQuery,
 	authorize func(context.Context) error,
 ) (ProfileIdentityQuery, error) {
-	if p == nil || p.native == nil || ctx == nil || authorize == nil {
+	if p == nil || p.native == nil || parent == nil || authorize == nil {
 		return ProfileIdentityQuery{}, ErrInvalidConfig
 	}
 	if !dnsLabel.MatchString(query.AccountID) || !jwsv1.ValidApplicationID(query.ApplicationID) {
 		return ProfileIdentityQuery{}, ErrInvalidProfileIdentityQuery
 	}
-	if scope := query.CreateScope; scope != (PreparedWorkloadCreateScope{}) &&
+	if scope := query.CreateScope; (p.readWitness != nil || scope != (PreparedWorkloadCreateScope{})) &&
 		(!scope.valid() || scope.Address.AccountID != query.AccountID || scope.Address.ApplicationID != query.ApplicationID) {
 		return ProfileIdentityQuery{}, ErrInvalidConfig
 	}
-	ctx, cancel := context.WithTimeout(ctx, p.native.timeout)
-	defer cancel()
-	if err := authorize(ctx); err != nil {
+	// Namespace and ServiceAccount each require their own live authorization,
+	// admission round trip and readback. Both stay within the caller's deadline.
+	key := WorkloadIdentityKey{ClusterID: p.native.clusterID, AccountID: query.AccountID}
+	namespace := workloadIdentityResource{key: key, kind: "Namespace", resource: "namespaces",
+		name: query.AccountID, collection: "/api/v1/namespaces"}
+	nsRecord, err := func() (WorkloadIdentityRecord, error) {
+		ctx, cancel := context.WithTimeout(parent, p.native.timeout)
+		defer cancel()
+		if err := authorize(ctx); err != nil {
+			return WorkloadIdentityRecord{}, err
+		}
+		credential, err := readCredential(ctx, p.native.credentials)
+		if err != nil {
+			return WorkloadIdentityRecord{}, err
+		}
+		return p.ensureResource(ctx, credential, namespace, query.CreateScope, authorize)
+	}()
+	if err != nil {
 		return ProfileIdentityQuery{}, err
 	}
+	ctx, cancel := context.WithTimeout(parent, p.native.timeout)
+	defer cancel()
 	credential, err := readCredential(ctx, p.native.credentials)
 	if err != nil {
 		return ProfileIdentityQuery{}, err
 	}
-	key := WorkloadIdentityKey{ClusterID: p.native.clusterID, AccountID: query.AccountID}
-	namespace := workloadIdentityResource{key: key, kind: "Namespace", resource: "namespaces",
-		name: query.AccountID, collection: "/api/v1/namespaces"}
-	nsRecord, err := p.ensureResource(ctx, credential, namespace, query.CreateScope, authorize)
-	if err != nil {
-		return ProfileIdentityQuery{}, err
-	}
-
 	key.ApplicationID = query.ApplicationID
 	account := workloadIdentityResource{key: key, kind: "ServiceAccount", resource: "serviceaccounts",
 		name: query.ApplicationID, namespace: query.AccountID, parentUID: nsRecord.UID,
@@ -190,7 +213,17 @@ func (p *WorkloadIdentityProvisioner) ensureResource(ctx context.Context, creden
 	}
 	binding := resource.binding(p.native.origin.String())
 	if current != nil {
-		return p.readRecorded(ctx, credential, resource, binding, *current)
+		confirmed, err := p.readRecorded(ctx, credential, resource, binding, *current)
+		if !errors.Is(err, ErrWorkloadIdentityUnconfirmed) || current.UID != "" ||
+			p.readWitness == nil || p.closeExpired == nil || !resource.matchesExpired(*current, scope) {
+			return confirmed, err
+		}
+		if err := authorize(ctx); err != nil {
+			return WorkloadIdentityRecord{}, err
+		}
+		if ctx.Err() != nil || p.closeExpired(ctx, current.Prepared) != nil {
+			return WorkloadIdentityRecord{}, ErrWorkloadIdentityUnconfirmed
+		}
 	}
 	raw, status, err := p.read(ctx, credential, resource)
 	if err != nil {
@@ -203,6 +236,14 @@ func (p *WorkloadIdentityProvisioner) ensureResource(ctx context.Context, creden
 		return WorkloadIdentityRecord{}, ErrInvalidResponse
 	}
 
+	if current != nil {
+		// Never resend a request. Only the caller that retired this exact,
+		// definitively unadmitted attempt can proceed to a fresh reservation.
+		released, err := p.journal.CompareAndSwapWorkloadIdentity(ctx, resource.key, current, nil)
+		if err != nil || !released {
+			return WorkloadIdentityRecord{}, ErrWorkloadIdentityUnconfirmed
+		}
+	}
 	attempt, err := newWorkloadIdentityRecord(binding)
 	if err != nil {
 		return WorkloadIdentityRecord{}, err
@@ -211,30 +252,27 @@ func (p *WorkloadIdentityProvisioner) ensureResource(ctx context.Context, creden
 	if err != nil {
 		return WorkloadIdentityRecord{}, err
 	}
+	if scope != (PreparedWorkloadCreateScope{}) {
+		if err := authorize(ctx); err != nil {
+			return WorkloadIdentityRecord{}, err
+		}
+		key := PreparedWorkloadCreateKey{ClusterID: resource.key.ClusterID, Kind: resource.kind,
+			Namespace: resource.namespace, Name: resource.name, Marker: attempt.Marker}
+		attempt.Prepared, err = prepareWorkloadCreate(ctx, key, scope, resource.parentUID, "", attempt.AuditID, credential, body)
+		if err != nil {
+			return WorkloadIdentityRecord{}, err
+		}
+		attempt.AdmissionRequired = p.readWitness != nil
+		req.Header.Set("User-Agent", nativecreate.FieldManager)
+	}
+	// Publish the complete preparation and the admission mode atomically.
+	// A crash before this CAS has no effect. After it even a lost acknowledgement
+	// leaves the exact request needed to recover or exclude a late Allow.
 	won, err := p.journal.CompareAndSwapWorkloadIdentity(ctx, resource.key, nil, &attempt)
 	if err != nil || !won {
 		return WorkloadIdentityRecord{}, ErrWorkloadIdentityUnconfirmed
 	}
 	err = authorize(ctx)
-	if err == nil && ctx.Err() == nil && scope != (PreparedWorkloadCreateScope{}) {
-		key := PreparedWorkloadCreateKey{ClusterID: resource.key.ClusterID, Kind: resource.kind,
-			Namespace: resource.namespace, Name: resource.name, Marker: attempt.Marker}
-		prepared, prepareErr := prepareWorkloadCreate(ctx, key, scope, resource.parentUID, "", attempt.AuditID, credential, body)
-		err = prepareErr
-		if err == nil {
-			armed := attempt
-			armed.Prepared = prepared
-			won, err := p.journal.CompareAndSwapWorkloadIdentity(ctx, resource.key, &attempt, &armed)
-			if err != nil || !won {
-				return WorkloadIdentityRecord{}, ErrWorkloadIdentityUnconfirmed
-			}
-			attempt = armed
-			req.Header.Set("User-Agent", nativecreate.FieldManager)
-		}
-		if err == nil {
-			err = authorize(ctx)
-		}
-	}
 	if err != nil || ctx.Err() != nil {
 		// This call owns the reservation and has never passed the request to
 		// the transport. Use a bounded context even when its caller canceled.
@@ -251,6 +289,32 @@ func (p *WorkloadIdentityProvisioner) ensureResource(ctx context.Context, creden
 		return WorkloadIdentityRecord{}, err
 	}
 	return p.complete(ctx, credential, resource, attempt, uid)
+}
+
+func (r workloadIdentityResource) matchesExpired(record WorkloadIdentityRecord, scope PreparedWorkloadCreateScope) bool {
+	prepared := record.Prepared
+	key := PreparedWorkloadCreateKey{ClusterID: r.key.ClusterID, Kind: r.kind,
+		Namespace: r.namespace, Name: r.name, Marker: record.Marker}
+	if !record.AdmissionRequired || prepared.Key != key || prepared.AuditID != record.AuditID ||
+		prepared.NamespaceUID != r.parentUID || prepared.ExpiresUnix > time.Now().Unix() || !prepared.Valid() || !scope.valid() {
+		return false
+	}
+	// Close only the frozen old attempt. The new attempt has its own live
+	// authorization, even when another environment needs the same parent.
+	before := prepared.Scope
+	if before.InstallationID != scope.InstallationID || before.ControllerID != scope.ControllerID ||
+		before.Address.AccountID != scope.Address.AccountID {
+		return false
+	}
+	if r.kind == "ServiceAccount" && (before.Address.ProjectID != scope.Address.ProjectID ||
+		before.Address.ApplicationID != scope.Address.ApplicationID) {
+		return false
+	}
+	if before.Address.EnvironmentID != scope.Address.EnvironmentID {
+		return true
+	}
+	return before == scope || before.Address == scope.Address && before.TargetID == scope.TargetID &&
+		before.Generation == scope.Generation && before.TargetsDigest == scope.TargetsDigest && before.Revision < scope.Revision
 }
 
 func newWorkloadIdentityRecord(binding string) (WorkloadIdentityRecord, error) {

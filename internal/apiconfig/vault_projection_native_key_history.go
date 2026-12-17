@@ -127,7 +127,7 @@ func (h *nativeWorkloadKeyHistory) readInventory(ctx context.Context, key vaultp
 	desired := vaultprojection.Desired{Key: key, WorkloadClientID: group.latest.ClientID}
 	if !group.withdrawn {
 		var err error
-		if h.catalog != nil {
+		if h.catalog != nil && h.applicationCursors == nil {
 			if err := h.memberships[key.SubjectID].verify(ctx, h.catalog, key.SubjectID); err != nil {
 				return vaultprojection.Desired{}, err
 			}
@@ -135,6 +135,13 @@ func (h *nativeWorkloadKeyHistory) readInventory(ctx context.Context, key vaultp
 		desired, err = base.ReadDesired(ctx, key)
 		if err != nil {
 			return vaultprojection.Desired{}, err
+		}
+		// Recheck application membership after deriving desired state. A new
+		// environment can share the same enrollment without changing key history.
+		if h.catalog != nil && h.applicationCursors != nil {
+			if err := h.memberships[key.SubjectID].verify(ctx, h.catalog, key.SubjectID); err != nil {
+				return vaultprojection.Desired{}, err
+			}
 		}
 	}
 	if h.applicationCursors != nil {

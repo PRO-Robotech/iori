@@ -11,6 +11,7 @@ The browser simulation uses verified HTTPS over local port-forwards.
 import argparse
 import base64
 from contextlib import ExitStack, contextmanager, suppress
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import hmac
@@ -136,6 +137,10 @@ REGISTRATION_NOTICE = re.compile(
     rb"http=(0|[1-5][0-9]{2}) retry=(true|false)"
 )
 ASSIGNMENT_INTENT = "assignment.intent.json"
+DEPLOY_INTENT = "deploy.intent.json"
+REPLACE_RECEIPT = "type.googleapis.com/kacho.cloud.iori.v1.ReplaceSpecReceipt"
+ADDRESS_KEYS = ("accountId", "projectId", "applicationId", "environmentId")
+TARGET_NOT_FOUND = b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)"
 ASSIGNMENT_INTENT_NOTICE = re.compile(rb"Iori intent file /\S*/assignment\.intent\.json")
 ASSIGNMENT_RESPONSE_NOTICE = re.compile(
     rb"Iori assignment response http=(0|[1-5][0-9]{2}) phase=(transport|body|response|receipt|journal) retry=(true|false)"
@@ -173,7 +178,7 @@ SPEC_VALIDATION_FAILURES = {
     b"Iori Vault credential verification failed": "console could not verify the active Iori Vault credential",
     b"Iori request failed (HTTP 400, SPEC_INVALID)": "Iori rejected the specification (HTTP 400)",
     b"Iori request failed (HTTP 400, REFERENCE_UNAVAILABLE_TO_TARGET)": "Iori rejected a binding (HTTP 400)",
-    b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)": "Iori could not find the target (HTTP 404)",
+    TARGET_NOT_FOUND: "Iori could not find the target (HTTP 404)",
     b"Iori request transport is unavailable": "spec validation transport was unavailable",
     b"Iori request canceled": "spec validation request was canceled",
 }
@@ -183,7 +188,7 @@ REVISION_FAILURES = {
     b"Iori request failed (HTTP 400, INVALID_PRECONDITION)": "Iori rejected an invalid revision write precondition (HTTP 400)",
     b"Iori request failed (HTTP 400, SPEC_INVALID)": "Iori rejected the revision specification (HTTP 400)",
     b"Iori request failed (HTTP 400, REFERENCE_UNAVAILABLE_TO_TARGET)": "Iori rejected an unavailable revision binding (HTTP 400)",
-    b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)": "Iori could not find the revision write target (HTTP 404)",
+    TARGET_NOT_FOUND: "Iori could not find the revision write target (HTTP 404)",
     b"Iori request failed (HTTP 409, IDEMPOTENCY_CONFLICT)": "Iori rejected the original revision idempotency key (HTTP 409)",
     b"Iori request failed (HTTP 409, SPEC_CONFLICT)": "Iori rejected the original revision write precondition (HTTP 409)",
     b"Iori intent has a recorded terminal conflict (IDEMPOTENCY_CONFLICT)": "the saved revision intent has an idempotency conflict",
@@ -492,11 +497,20 @@ class AdminStream:
             require(chunk, "CLI closed before the expected reply")
             self.buffer.extend(chunk)
 
+    def reply_body(self, timeout):
+        frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
+        return frame[:-len(b"iori> ")]
+
+    def expect_target_not_found(self, timeout=55):
+        lines = self.reply_body(timeout).split(b"\n")
+        require(lines[0] == TARGET_NOT_FOUND and lines[-1] == b"" and
+                (len(lines) == 2 or (len(lines) == 3 and REQUEST_ID_NOTICE.fullmatch(lines[1]))),
+                "unexpected cross-account read response")
+
     def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
               revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
               include_assignment_request_id=True, spec_validation=False):
-        frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
-        body = frame[:-len(b"iori> ")]
+        body = self.reply_body(timeout)
         if spec_validation:
             # ValidateSpec has no intent or progress messages. Never strip
             # arbitrary notices or retry an ambiguous/partial response.
@@ -769,6 +783,13 @@ def verify_installed_certificates(items):
             "installed certificate identities, signing roles or output names differ from the Kind package")
 
 
+@dataclass(frozen=True)
+class ReplayDeployment:
+    address: dict[str, str]
+    revision: str
+    principal: str
+
+
 class Acceptance:
     def __init__(self):
         self.stage = "arguments"
@@ -857,7 +878,7 @@ class Acceptance:
             require(isinstance(operation, dict) and operation.get("done") is True and "error" not in operation
                     and "error" not in receipt and isinstance(revision, str) and re.fullmatch(r"[1-9][0-9]*", revision),
                     "invalid Iori revision write receipt")
-            return revision
+            return receipt
 
     def register_reservation(self, console, address, intent):
         require(intent in ("first.intent.json", "second.intent.json"), "unexpected registration journal")
@@ -948,40 +969,54 @@ class Acceptance:
             iori_port = stack.enter_context(port_forward(*gateway, 443))
             kaname_port = stack.enter_context(port_forward(*gateway, 9096))
             public = self.read_kube("-n", "prt-iori", "get", "configmap", "iori-admin-public")
-            browser = self.browser = Browser(public["data"]["public-gateway-ca.crt"], iori_port, kaname_port)
+            browser_settings = (public["data"]["public-gateway-ca.crt"], iori_port, kaname_port)
             attach = (str(client), "admin", "attach", "--port", str(admin_port))
-
-            self.phase("register a fresh user through admin")
-            password = secrets.token_urlsafe(26) + "!Qi7"
-            with running((*attach, "register", "--test-mailbox")) as process:
-                register = AdminStream(process)
-                register.expect(PASSWORD_PROMPT)
-                register.send(password)
-                self.phase("verify the email through the TLS test mailbox")
-                reply = register.expect(VERIFIED_EMAIL, timeout=105)
-                email = VERIFIED_EMAIL.search(reply)[1].decode()
-                register.wait()
-
-            self.phase("sign in on the public Kaname login page")
-            browser.login(email, password)
-            self.phase("enroll and verify the Kaname second factor at ACR 2")
-            browser.enroll_second_factor()
-
-            self.phase("open the private admin console")
-            with running((*attach, "console")) as process:
-                console = AdminStream(process)
-                console.expect(CONSOLE_PROMPT)
-                for name, origin in PORTALS:
-                    self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
-                    self.sign_in(console, name, origin)
-                projects = self.command(console, "read the personal default project", "project", "list")["projects"]
-                defaults = [project for project in projects if project["name"] == "default"]
-                require(len(defaults) == 1, "expected one personal default project")
-                self.deploy(console, defaults[0])
-                self.phase("close the private admin console")
-                console.command("exit")
-                console.wait()
+            if scenario == "account-replay":
+                self.account_replay(attach, browser_settings)
+            else:
+                self.deploy_as_fresh_user(attach, Browser(*browser_settings))
         print("PASS OpenBao Kind acceptance", flush=True)
+
+    def register_user(self, attach, browser):
+        self.phase("register a fresh user through admin")
+        password = secrets.token_urlsafe(26) + "!Qi7"
+        with running((*attach, "register", "--test-mailbox")) as process:
+            register = AdminStream(process)
+            register.expect(PASSWORD_PROMPT)
+            register.send(password)
+            self.phase("verify the email through the TLS test mailbox")
+            reply = register.expect(VERIFIED_EMAIL, timeout=105)
+            email = VERIFIED_EMAIL.search(reply)[1].decode()
+            register.wait()
+
+        self.phase("sign in on the public Kaname login page")
+        browser.login(email, password)
+        self.phase("enroll and verify the Kaname second factor at ACR 2")
+        browser.enroll_second_factor()
+
+    @contextmanager
+    def open_console(self, attach, browser):
+        self.browser = browser
+        self.login_expiries.clear()
+        self.phase("open the private admin console")
+        with running((*attach, "console")) as process:
+            console = AdminStream(process)
+            console.expect(CONSOLE_PROMPT)
+            for name, origin in PORTALS:
+                self.phase("approve OAuth and PKCE sign-in for the " + name + " portal")
+                self.sign_in(console, name, origin)
+            yield console
+            self.phase("close the private admin console")
+            console.command("exit")
+            console.wait()
+
+    def deploy_as_fresh_user(self, attach, browser):
+        self.register_user(attach, browser)
+        with self.open_console(attach, browser) as console:
+            projects = self.command(console, "read the personal default project", "project", "list")["projects"]
+            defaults = [project for project in projects if project["name"] == "default"]
+            require(len(defaults) == 1, "expected one personal default project")
+            return self.deploy(console, defaults[0])
 
     def sign_in(self, console, name, origin, *, deadline=None):
         def bounded(timeout):
@@ -1040,6 +1075,8 @@ class Acceptance:
         if self.scenario == "promote":
             destination = self.create_destination(console, account, project_id, app, env)
         assignment = self.assign_initial_environment(console, account, project_id, app, env)
+        if self.scenario == "account-replay":
+            self.verify_undeclared(console, assignment["operation"]["response"]["address"])
         if self.scenario == "web-update":
             self.phase("verify the completed registration and assignment intents")
             repeated = self.register_reservation(console, created["initialEnvironment"], "first.intent.json")
@@ -1056,13 +1093,14 @@ class Acceptance:
                 "published image address or digest differs")
 
         self.phase("stage the application in the private console")
-        web = self.scenario in ("web", "web-update")
+        web = self.scenario in ("web", "web-update", "account-replay")
         console.put("spec.yaml", web_spec(image) if web else worker_spec(image))
         spec = ("--env", env, "--spec", "spec.yaml")
         valid = self.validate_spec(console, "validate the application specification and image", *spec)
         require(valid["valid"] is True, "invalid application specification")
-        revision = self.write_revision(console, "deploy the first revision", "deploy", *spec,
-                                       intent="deploy.intent.json", timeout=100)
+        deployment_receipt = self.write_revision(console, "deploy the first revision", "deploy", *spec,
+                                                 intent=DEPLOY_INTENT, timeout=100)
+        revision = deployment_receipt["revision"]
         self.observe(console, env, revision)
 
         self.phase("verify the Deployment, workload identity, and available replica")
@@ -1078,8 +1116,107 @@ class Acceptance:
         else:
             self.bindings_trial(console, account, app, env, image, revision)
         self.verify_audit(console, created["initialEnvironment"], revision)
+        if self.scenario == "account-replay":
+            return self.verify_deployment_replay(console, created["initialEnvironment"], deployment_receipt)
         if self.scenario == "web-update":
             self.web_update(console, created["initialEnvironment"], image, revision)
+
+    def account_replay(self, attach, browser_settings):
+        first_browser = Browser(*browser_settings)
+        second_browser = Browser(*browser_settings)
+        self.phase("exercise the first independent account")
+        first = self.deploy_as_fresh_user(attach, first_browser)
+        self.phase("exercise the second independent account")
+        second = self.deploy_as_fresh_user(attach, second_browser)
+
+        self.phase("verify distinct users and deployment addresses")
+        require(first.principal != second.principal, "fixture user collision")
+        require(all(first.address[key] and second.address[key] and first.address[key] != second.address[key]
+                    for key in ADDRESS_KEYS), "fixture deployment address collision")
+        for browser, owner, foreign in ((first_browser, first, second), (second_browser, second, first)):
+            with self.open_console(attach, browser) as console:
+                self.verify_replay_ready(console, owner.address, owner.revision, "read own current status")
+                self.verify_audit(console, owner.address, owner.revision)
+                for args in (("status",), ("audit", "list")):
+                    self.phase("check cross-account " + args[0] + " denial")
+                    self.ensure_sign_in(console, PORTALS[:1])
+                    console.command(*args, "--env", foreign.address["environmentId"])
+                    console.expect_target_not_found()
+                    self.phase("verified cross-account " + args[0] + " returned only HTTP 404 TARGET_NOT_FOUND")
+                self.verify_replay_ready(console, owner.address, owner.revision, "read own status after both denials")
+        self.phase("verified two ready private web deployments, identical resumes, separate already-current operations "
+                   "and four cross-account denials")
+
+    def replay_history(self, console, env):
+        page = self.command(console, "read the complete declaration history", "spec", "history", "--env", env,
+                            "--page-size", "2")
+        require(page.keys() == {"specRevisions"} and isinstance(page["specRevisions"], list),
+                "declaration history was incomplete or malformed")
+        return page["specRevisions"]
+
+    def verify_undeclared(self, console, address):
+        env = address["environmentId"]
+        status = self.command(console, "check for an absent declaration after assignment", "status", "--env", env)
+        require(status.get("address") == address and status.get("currentAssignmentGeneration") == "1"
+                and (status.get("revision"), status.get("desiredRevision")) == ("0", "0")
+                and (status.get("result"), status.get("state")) == ("wait", "spec_absent"),
+                "newly assigned environment did not report an absent declaration")
+        require(self.replay_history(console, env) == [], "newly assigned environment already has history")
+
+    def verify_replay_ready(self, console, address, revision, phase):
+        status = self.command(console, phase, "status", "--env", address["environmentId"])
+        require(status.get("address") == address and status.get("currentAssignmentGeneration") == "1"
+                and (status.get("revision"), status.get("desiredRevision")) == (revision, revision)
+                and (status.get("result"), status.get("state")) == ("ready", "ready"),
+                "the environment does not have the original ready revision and assignment")
+
+    def verify_replace_receipt(self, result, address, revision, outcome):
+        require(isinstance(result, dict) and result.keys() == {"operation", "revision"}
+                and result["revision"] == revision,
+                "unexpected deploy response or revision")
+        operation = result["operation"]
+        require(isinstance(operation, dict) and operation.get("done") is True and "error" not in operation
+                and isinstance(operation.get("id"), str) and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", operation["id"])
+                and operation.get("principalType") == "user" and isinstance(operation.get("principalId"), str)
+                and operation["principalId"] and operation["principalId"] == operation.get("createdBy"),
+                "invalid deploy operation identity")
+        receipt = operation.get("response")
+        require(isinstance(receipt, dict) and receipt.get("@type") == REPLACE_RECEIPT
+                and receipt.get("address") == address and receipt.get("revision") == revision
+                and receipt.get("result") == outcome and isinstance(receipt.get("committedAt"), str)
+                and receipt["committedAt"], "unexpected deploy receipt address, revision, or result")
+        return operation
+
+    def verify_deployment_replay(self, console, address, original_reply):
+        env = address["environmentId"]
+        revision = original_reply["revision"]
+        require(revision == "1", "first deploy did not create revision 1")
+        original = self.verify_replace_receipt(original_reply, address, revision, "saved")
+        before = self.replay_history(console, env)
+        require(len(before) == 1 and isinstance(before[0], dict) and before[0].get("revision") == revision
+                and isinstance(before[0].get("specDigest"), str)
+                and re.fullmatch(r"sha256:[0-9a-f]{64}", before[0]["specDigest"])
+                and before[0].get("createdAt") == original["response"]["committedAt"],
+                "history did not contain exactly the original declaration")
+        self.verify_replay_ready(console, address, revision, "verify the original ready state before replay")
+
+        replay = self.command(console, "resume the original deployment intent", "resume", "--intent-file", DEPLOY_INTENT,
+                              notices=None)
+        require(replay == original_reply, "resume changed the original operation or revision")
+        require(self.replay_history(console, env) == before, "resume changed declaration history")
+        self.verify_replay_ready(console, address, revision, "verify the original ready state after resume")
+
+        current_reply = self.write_revision(console, "deploy the same declaration with a separate intent", "deploy",
+                                            "--env", env, "--spec", "spec.yaml", intent="deploy-current.intent.json",
+                                            timeout=100)
+        current = self.verify_replace_receipt(current_reply, address, revision, "already_current")
+        require(current["id"] != original["id"] and current["principalId"] == original["principalId"],
+                "the already-current deploy did not have a separate operation for the same user")
+        stored = self.command(console, "read back the already-current operation", "operation", "get", "--id", current["id"])
+        require(stored == {"operation": current}, "the already-current receipt differs from its read-back")
+        require(self.replay_history(console, env) == before, "the already-current deploy changed declaration history")
+        self.verify_replay_ready(console, address, revision, "verify the original ready state after the already-current deploy")
+        return ReplayDeployment(address, revision, original["principalId"])
 
     def verify_audit(self, console, address, revision):
         env = address["environmentId"]
@@ -1120,7 +1257,7 @@ class Acceptance:
              "restore.intent.json", b"iori-ready"),
         )
         for revision, phase, command, intent, marker in steps:
-            saved = self.write_revision(console, phase, *command, intent=intent, timeout=110)
+            saved = self.write_revision(console, phase, *command, intent=intent, timeout=110)["revision"]
             require(saved == revision, "web update or rollback committed the wrong revision")
             self.observe(console, env, revision)
             self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker)
@@ -1212,7 +1349,7 @@ class Acceptance:
         console.put("target.yaml", worker_spec(image))
         target = self.write_revision(console, "promote the ready worker", "promote", "--from-env", source,
                                      "--revision", revision, "--env", destination, "--spec", "target.yaml",
-                                     intent="promote.intent.json", timeout=160)
+                                     intent="promote.intent.json", timeout=160)["revision"]
         self.observe(console, destination, target)
         require(self.history_digest(console, destination, target, image) == digest, "promoted content differs")
         self.observe(console, source, revision)
@@ -1415,7 +1552,7 @@ class Acceptance:
         valid = self.validate_spec(console, "validate the pinned bindings", *spec)
         require(valid["valid"] is True, "invalid worker bindings")
         revision = self.write_revision(console, "deploy the revision with pinned bindings", "deploy", *spec,
-                                       intent="bound.intent.json", timeout=110)
+                                       intent="bound.intent.json", timeout=110)["revision"]
         require(int(revision) == int(first) + 1, "the bound revision was not committed")
         self.observe(console, env, revision)
         self.verify_delivery(account, app, env, revision, image)
@@ -1426,7 +1563,7 @@ class Acceptance:
             require(receipt["status"] == "REVOKED" and receipt["bindingId"] == grant["bindingId"],
                     "unexpected revocation receipt")
         rollback = self.write_revision(console, "roll back to the worker without bindings", "rollback", "--env", env,
-                                       "--to", first, intent="revert.intent.json", timeout=105)
+                                       "--to", first, intent="revert.intent.json", timeout=105)["revision"]
         require(int(rollback) == int(revision) + 1, "rollback did not create a new revision")
         self.observe(console, env, rollback)
 
@@ -1475,8 +1612,9 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=("worker", "web", "promote", "catalog", "web-update"), default="worker",
-                        help="fresh user trial with bindings and rollback, private web, promotion, Vault catalog, or web update with rollback")
+    parser.add_argument("--scenario", choices=("worker", "web", "promote", "catalog", "web-update", "account-replay"),
+                        default="worker", help="fresh user trial with bindings and rollback, private web, promotion, "
+                        "Vault catalog, web update with rollback, or two-account deployment replay and isolation")
     args = parser.parse_args()
     require(re.fullmatch(r"kind-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", args.context),
             "--context must name an isolated kind cluster")

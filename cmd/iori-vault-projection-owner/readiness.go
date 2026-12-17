@@ -67,12 +67,19 @@ func updateReadiness(path string, reconcileErr error) error {
 	if reconcileErr != nil {
 		return clearReadiness(path)
 	}
+	return publishReadiness(path, time.Now())
+}
+
+func publishReadiness(path string, completedAt time.Time) error {
 	marker, err := os.CreateTemp(filepath.Dir(path), ".acl-reconcile-*")
 	if err != nil {
 		return errReadinessPublish
 	}
 	defer func() { _ = os.Remove(marker.Name()) }()
 	if err := marker.Close(); err != nil {
+		return errReadinessPublish
+	}
+	if err := os.Chtimes(marker.Name(), completedAt, completedAt); err != nil {
 		return errReadinessPublish
 	}
 	if err := os.Rename(marker.Name(), path); err != nil {

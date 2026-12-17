@@ -116,8 +116,9 @@ func TestNativeApplicationProofReadsCompleteInventoryAtConstantCost(t *testing.T
 			}
 			key := vaultprojection.ProjectionKey{SubjectID: proofApplicationSubject}
 			base := nativeDesiredReadFunc(func(_ context.Context, actual vaultprojection.ProjectionKey) (vaultprojection.Desired, error) {
-				if actual != key || chosen.catalogCalls != 2 || len(chosen.historyCalls) != 3 {
-					t.Fatalf("inventory read outside its expected membership and key checks: %+v", actual)
+				if actual != key || chosen.catalogCalls != 1 || len(chosen.historyCalls) != 3 {
+					t.Fatalf("unexpected proof requests before reading desired inventory: key=%+v catalog=%d history=%v",
+						actual, chosen.catalogCalls, chosen.historyCalls)
 				}
 				return vaultprojection.Desired{Key: key, WorkloadClientID: proofApplicationClient}, nil
 			})
@@ -244,15 +245,41 @@ func TestNativeApplicationProofRechecksMembershipAndFullKeyHistory(t *testing.T)
 				key.SubjectID = proofApplicationSubject
 			}
 			base := nativeDesiredReadFunc(func(_ context.Context, _ vaultprojection.ProjectionKey) (vaultprojection.Desired, error) {
-				if tc.history == nil {
-					t.Fatal("inventory derived without verified membership and actor")
+				if tc.subject != "" {
+					t.Fatal("desired inventory read for a subject absent from the application")
 				}
-				tc.history(chosen)
+				if tc.history != nil {
+					tc.history(chosen)
+				}
 				return vaultprojection.Desired{Key: key, WorkloadClientID: proofApplicationClient}, nil
 			})
 			if _, err := cfg.nativeKeyHistory.readInventory(t.Context(), key, base); !errors.Is(err, vaultprojection.ErrProjectionUnavailable) {
 				t.Fatalf("changed application inventory became available: %v", err)
 			}
 		})
+	}
+}
+
+func TestNativeApplicationProofRejectsSiblingAddedDuringDesiredRead(t *testing.T) {
+	chosen := newNativeApplicationProofFixture()
+	cfg := vaultProjectionOwnerConfig{NativeWorkloads: &projectionNativeWorkloads{ClusterID: "cluster"}}
+	reader := nativeApplicationProofReader{
+		t: t, want: chosen.scope, applications: map[vaultgrant.NativeWorkloadApplication]*nativeApplicationProofFixture{chosen.scope: chosen},
+	}
+	if _, err := cfg.discoverNativeApplicationWorkloads(t.Context(), reader, chosen.scope); err != nil {
+		t.Fatal(err)
+	}
+	key := vaultprojection.ProjectionKey{SubjectID: proofApplicationSubject}
+	base := nativeDesiredReadFunc(func(_ context.Context, _ vaultprojection.ProjectionKey) (vaultprojection.Desired, error) {
+		sibling := chosen.candidates.Candidates[0]
+		sibling.Identity.EnvironmentID = "env-c"
+		chosen.candidates.Candidates = append(chosen.candidates.Candidates, sibling)
+		return vaultprojection.Desired{Key: key, WorkloadClientID: proofApplicationClient}, nil
+	})
+	if _, err := cfg.nativeKeyHistory.readInventory(t.Context(), key, base); !errors.Is(err, vaultprojection.ErrProjectionUnavailable) {
+		t.Fatalf("new sibling with the same subject and key left the proof available: %v", err)
+	}
+	if len(chosen.candidates.Candidates) != 3 || chosen.catalogCalls != 2 {
+		t.Fatalf("expected a new sibling and two catalog reads: candidates=%d catalog=%d", len(chosen.candidates.Candidates), chosen.catalogCalls)
 	}
 }

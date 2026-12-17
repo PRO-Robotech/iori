@@ -51,16 +51,7 @@ func run(ctx context.Context, mode, path string, interval time.Duration, readine
 		if interval == 0 {
 			return apiconfig.ReconcileVaultProjection(ctx, path, nil)
 		}
-		wakeCtx, stop := context.WithCancel(ctx)
-		defer stop()
-		wakeups := make(chan struct{}, 1)
-		go apiconfig.WatchVaultProjectionWakeups(wakeCtx, path, wakeups)
-		var previous vaultprojection.HumanCatalogOrder
-		return reconcileLoop(ctx, interval, func(ctx context.Context) error {
-			return apiconfig.ReconcileVaultProjection(ctx, path, &previous)
-		}, func(err error) {
-			fmt.Fprintln(os.Stderr, err)
-		}, readiness, wakeups)
+		return runPersistentReconciliation(ctx, path, interval, readiness)
 	}
 	server, closeOwner, err := apiconfig.OpenVaultProjectionProofOwner(ctx, path)
 	if err != nil {
@@ -68,6 +59,41 @@ func run(ctx context.Context, mode, path string, interval time.Duration, readine
 	}
 	defer closeOwner()
 	return apiserver.ServeOwner(ctx, server, "Vault projection proof owner")
+}
+
+func runPersistentReconciliation(ctx context.Context, path string, interval time.Duration, readiness string) error {
+	if readiness != "" {
+		if err := clearReadiness(readiness); err != nil {
+			return err
+		}
+	}
+	report := func(err error) { fmt.Fprintln(os.Stderr, err) }
+	for ctx.Err() == nil {
+		catalog, human, err := apiconfig.VaultProjectionReconcilePasses(path)
+		if err != nil {
+			report(err)
+			if !waitForReconcile(ctx, interval, time.Now(), nil) {
+				return nil
+			}
+			continue
+		}
+		if human == nil {
+			return reconcileLoop(ctx, interval, catalog, report, readiness, nil)
+		}
+		wakeCtx, stop := context.WithCancel(ctx)
+		wakeups := make(chan struct{}, 1)
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			apiconfig.WatchVaultProjectionWakeups(wakeCtx, path, wakeups)
+		}()
+		defer func() {
+			stop()
+			<-watchDone
+		}()
+		return reconcileSplit(ctx, interval, catalog, human, report, readiness, wakeups)
+	}
+	return nil
 }
 
 func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(context.Context) error, report func(error), readiness string,
@@ -79,6 +105,22 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		}
 		defer func() { _ = clearReadiness(readiness) }()
 	}
+	return runReconcilePasses(ctx, interval, reconcile, wakeups, func(_ time.Time, reconcileErr error) error {
+		if readiness != "" {
+			if err := updateReadiness(readiness, reconcileErr); err != nil {
+				return err
+			}
+		}
+		if reconcileErr != nil {
+			report(reconcileErr)
+		}
+		return nil
+	})
+}
+
+func runReconcilePasses(ctx context.Context, interval time.Duration, reconcile func(context.Context) error, wakeups <-chan struct{},
+	completed func(time.Time, error) error,
+) error {
 	fastRetry := false
 	for ctx.Err() == nil {
 		// This pass covers every hint received before it starts.
@@ -91,13 +133,8 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		if ctx.Err() != nil {
 			return nil
 		}
-		if readiness != "" {
-			if err := updateReadiness(readiness, reconcileErr); err != nil {
-				return err
-			}
-		}
-		if reconcileErr != nil {
-			report(reconcileErr)
+		if err := completed(finishedAt, reconcileErr); err != nil {
+			return err
 		}
 		// These outcomes confirm that the journal closed the fence. A fresh
 		// full pass can recover promptly even if no other wakeup arrives.

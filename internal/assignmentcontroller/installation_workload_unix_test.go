@@ -9,6 +9,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -352,6 +355,138 @@ func TestInstallationWorkloadFactoryRecoversLostDeploymentThroughWitness(t *test
 	}
 }
 
+const (
+	installationDeploymentUID       = kubeobserve.UID("c405d02e-965d-4925-b6eb-388e5aacac40")
+	installationDeploymentReviewUID = "2cc1081a-b955-42a6-a40b-02cc96113580"
+)
+
+func TestInstallationWorkloadFactoryRetriesDeploymentAfterExpiredClosure(t *testing.T) {
+	var closed atomic.Bool
+	f := installationWorkloadForSlot(newSlotControllerFixture(t, slotControllerOptions{
+		installationName: true, deploymentUID: string(installationDeploymentUID),
+		createStatus: func(ctx context.Context, slot *slotControllerFixture, prepared kubeobserve.PreparedWorkloadCreate) int {
+			if slot.posts.Load() == 1 {
+				return http.StatusGatewayTimeout
+			}
+			if !closed.Load() {
+				t.Error("second Deployment CREATE preceded durable closure of the first preparation")
+				return http.StatusInternalServerError
+			}
+			if err := RecordNativeCreateWitness(ctx, slot.directory, prepared, installationDeploymentReviewUID, installationDeploymentUID); err != nil {
+				t.Errorf("record admission for the new Deployment: %v", err)
+				return http.StatusInternalServerError
+			}
+			return 0
+		},
+	}))
+	f.expectedPostsAtOwnerRead = 2
+	var closedPreparation kubeobserve.PreparedWorkloadCreate
+	f.useDeploymentWitness(func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) error {
+		if prepared != f.record().Prepared || !prepared.Valid() {
+			t.Fatal("closure received a preparation other than the durable Deployment dispatch")
+		}
+		closedPreparation = prepared
+		err := CloseExpiredNativeCreate(ctx, f.directory, prepared)
+		closed.Store(err == nil)
+		return err
+	})
+	f.open()
+	f.poll(kubeobserve.ErrWorkloadSlotUnconfirmed)
+	original := f.record()
+	if !original.Dispatched || !original.Prepared.Valid() || original.Object != nil || f.stored.Load() != nil || f.posts.Load() != 1 {
+		t.Fatal("gateway timeout did not leave one unconfirmed Deployment preparation")
+	}
+	f.restart()
+	f.open()
+	f.poll(errRecoveryRequired)
+	if f.record() != original || closedPreparation != (kubeobserve.PreparedWorkloadCreate{}) || f.posts.Load() != 1 || f.ownerReads != 0 {
+		t.Fatal("an unexpired preparation reached closure, another CREATE or the owner")
+	}
+	f.noEffects()
+
+	expired := f.expireDeploymentPreparation()
+	f.restart()
+	f.open()
+	f.poll(nil)
+	next := f.record()
+	if closedPreparation != expired.Prepared || !closed.Load() || f.posts.Load() != 2 || f.ownerReads != 1 || len(f.reports) != 1 || !f.owners[0].open {
+		t.Fatal("the expired dispatch did not close and activate through exactly one new CREATE")
+	}
+	if next.Basis != expired.Basis || next.Intent.AssignmentDigest != expired.Intent.AssignmentDigest ||
+		next.Intent.AuditID == expired.Intent.AuditID || next.Intent.Secret == expired.Intent.Secret ||
+		next.Prepared.AuditID != next.Intent.AuditID || next.Prepared.Key.Marker == expired.Prepared.Key.Marker {
+		t.Fatal("recovery did not produce a fresh attempt for the frozen Deployment basis")
+	}
+	if prepared := next.Prepared; !prepared.Valid() || prepared.Scope != expired.Prepared.Scope ||
+		prepared.NamespaceUID != f.identity.NamespaceUID || prepared.ServiceAccountUID != f.identity.ServiceAccountUID ||
+		prepared.Key.ClusterID != f.identity.ClusterID || prepared.Key.Namespace != f.identity.AccountID ||
+		prepared.Key.Name != f.enrollment.Address.EnvironmentID {
+		t.Fatal("the new preparation did not retain the exact protected scope and parent lifetimes")
+	}
+	if next.Object == nil || next.Object.UID != string(installationDeploymentUID) {
+		t.Fatal("the completed journal did not pin the admitted Deployment UID")
+	}
+	owner := f.enrollment.Owners[0]
+	p := next.Basis.Pair
+	receipt, err := ReadInitialSlotReceipt(f.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
+		workloadfence.Pair{Generation: p.Generation, Revision: p.Revision, TargetsDigest: p.Digest})
+	if err != nil || receipt.Object.UID != string(installationDeploymentUID) ||
+		receipt.Object.NamespaceUID != string(f.identity.NamespaceUID) || receipt.ServiceAccountUID != string(f.identity.ServiceAccountUID) ||
+		receipt.AuditID != next.Intent.AuditID || receipt.Marker != next.Prepared.Key.Marker {
+		t.Fatalf("the published Deployment receipt did not pin the new admitted lifetime: %v", err)
+	}
+}
+
+func TestInstallationWorkloadFactoryKeepsExpiredDeploymentWithEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name    string
+		witness bool
+		want    error
+	}{
+		{"positive witness without a Deployment", true, kubeobserve.ErrUnavailable},
+		{"visible Deployment without a witness", false, kubeobserve.ErrWorkloadSlotOccupied},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := installationWorkloadForSlot(newSlotControllerFixture(t, slotControllerOptions{
+				installationName: true,
+				createStatus: func(context.Context, *slotControllerFixture, kubeobserve.PreparedWorkloadCreate) int {
+					return http.StatusGatewayTimeout
+				},
+			}))
+			closeCalls := 0
+			f.useDeploymentWitness(func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) error {
+				closeCalls++
+				return CloseExpiredNativeCreate(ctx, f.directory, prepared)
+			})
+			f.open()
+			f.poll(kubeobserve.ErrWorkloadSlotUnconfirmed)
+			expired := f.expireDeploymentPreparation()
+			if test.witness {
+				admitted := time.Unix(expired.Prepared.ExpiresUnix-1, 0)
+				if err := recordNativeCreateWitness(t.Context(), f.directory, expired.Prepared, installationDeploymentReviewUID,
+					installationDeploymentUID, func() time.Time { return admitted }); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				body := strings.Replace(expired.Prepared.ObjectJSON, `"metadata":{`, `"metadata":{"uid":"deployment-a","resourceVersion":"41",`, 1)
+				f.stored.Store(&body)
+			}
+			f.restart()
+			f.open()
+			f.poll(test.want)
+			if f.record() != expired || f.posts.Load() != 1 || f.ownerReads != 0 || test.witness && closeCalls != 0 {
+				t.Fatal("expiration changed an unresolved Deployment dispatch or reached the owner")
+			}
+			f.noEffects()
+			if test.witness {
+				if uid, err := ReadNativeCreateWitness(t.Context(), f.directory, expired.Prepared); uid != installationDeploymentUID || err != nil {
+					t.Fatalf("positive witness was lost: %q, %v", uid, err)
+				}
+			}
+		})
+	}
+}
+
 func TestInstallationWorkloadFactoryReleasesOnCanceledPoll(t *testing.T) {
 	f := newInstallationWorkloadFixture(t)
 	f.open()
@@ -372,17 +507,18 @@ func TestInstallationWorkloadFactoryReleasesOnCanceledPoll(t *testing.T) {
 
 type installationWorkloadFixture struct {
 	*slotControllerFixture
-	reader           *installationDiscoveryFixture
-	template         Enrollment
-	factory          InstallationWorkloadFactory
-	identity         kubeobserve.ProfileIdentityQuery
-	provisions       int
-	builds           int
-	releases         int
-	activeEffects    int
-	lastAuthorize    func(context.Context) error
-	beforeSetupCheck func()
-	editEnrollment   func(*InstallationWorkloadEnrollment)
+	reader                   *installationDiscoveryFixture
+	template                 Enrollment
+	factory                  InstallationWorkloadFactory
+	identity                 kubeobserve.ProfileIdentityQuery
+	provisions               int
+	builds                   int
+	releases                 int
+	activeEffects            int
+	lastAuthorize            func(context.Context) error
+	beforeSetupCheck         func()
+	editEnrollment           func(*InstallationWorkloadEnrollment)
+	expectedPostsAtOwnerRead int32
 }
 
 func newInstallationWorkloadFixture(t *testing.T) *installationWorkloadFixture {
@@ -394,7 +530,7 @@ func installationWorkloadForSlot(slot *slotControllerFixture) *installationWorkl
 	_, reader, template := installationControllerForSlot(slot)
 	template.Owners[0].Transport = nil
 	f := &installationWorkloadFixture{
-		slotControllerFixture: slot, reader: reader, template: template,
+		slotControllerFixture: slot, reader: reader, template: template, expectedPostsAtOwnerRead: 1,
 		identity: kubeobserve.ProfileIdentityQuery{
 			ClusterID: "cluster", AccountID: slot.enrollment.Address.AccountID, ApplicationID: slot.enrollment.Address.ApplicationID,
 			NamespaceUID: "namespace-a", ServiceAccountUID: "sa-a",
@@ -402,6 +538,25 @@ func installationWorkloadForSlot(slot *slotControllerFixture) *installationWorkl
 	}
 	f.factory = InstallationWorkloadFactory{ProvisionIdentity: f.provision, Build: f.build}
 	return f
+}
+
+func (f *installationWorkloadFixture) useDeploymentWitness(closeExpired func(context.Context, kubeobserve.PreparedWorkloadCreate) error) {
+	f.editEnrollment = func(enrollment *InstallationWorkloadEnrollment) {
+		enrollment.Slot.Witness = func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) (kubeobserve.UID, error) {
+			return ReadNativeCreateWitness(ctx, f.directory, prepared)
+		}
+		enrollment.Slot.CloseExpired = closeExpired
+	}
+}
+
+func (f *installationWorkloadFixture) expireDeploymentPreparation() initialSlotRecord {
+	f.t.Helper()
+	record := f.record()
+	record.Prepared.ExpiresUnix = time.Now().Add(-time.Minute).Unix()
+	if err := f.journal.saveInitialSlot(initialSlotPath(f.directory, f.enrollment.Address.EnvironmentID), &record); err != nil {
+		f.t.Fatal(err)
+	}
+	return record
 }
 
 func (f *installationWorkloadFixture) open() {
@@ -456,7 +611,7 @@ func (f *installationWorkloadFixture) build(_ context.Context, scope ownercontro
 			p := request.Pair
 			receipt, err := ReadInitialSlotReceipt(f.directory, scope, component,
 				workloadfence.Pair{Generation: p.Generation, Revision: p.Revision, TargetsDigest: p.Digest})
-			if err != nil || receipt.Object.UID != "deployment-a" || f.posts.Load() != 1 {
+			if err != nil || receipt.Object.UID != f.options.deploymentUID || f.posts.Load() != f.expectedPostsAtOwnerRead {
 				f.t.Fatalf("owner read before the exact durable Deployment receipt: %+v %v", receipt, err)
 			}
 		}

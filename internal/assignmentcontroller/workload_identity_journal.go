@@ -55,7 +55,7 @@ func (j *Journal) LoadWorkloadIdentity(ctx context.Context, key kubeobserve.Work
 }
 
 // CompareAndSwapWorkloadIdentity reserves a CREATE, confirms its UID or
-// releases a reservation the caller never sent. A confirmed receipt is
+// releases an unsent or definitively excluded attempt. A confirmed receipt is
 // immutable. Once started, a local write is carried through to its durability
 // result even if the request context is canceled.
 func (j *Journal) CompareAndSwapWorkloadIdentity(ctx context.Context, key kubeobserve.WorkloadIdentityKey,
@@ -180,7 +180,7 @@ func validWorkloadIdentityRecord(key kubeobserve.WorkloadIdentityKey, record kub
 	}
 	prepared := record.Prepared
 	if prepared == (kubeobserve.PreparedWorkloadCreate{}) {
-		return true
+		return !record.AdmissionRequired
 	}
 	if prepared.Key.ClusterID != key.ClusterID || prepared.Key.Marker != record.Marker || prepared.AuditID != record.AuditID ||
 		prepared.Scope.Address.AccountID != key.AccountID || !prepared.Valid() {
@@ -195,7 +195,7 @@ func validWorkloadIdentityRecord(key kubeobserve.WorkloadIdentityKey, record kub
 func validWorkloadIdentityTransition(key kubeobserve.WorkloadIdentityKey, previous, next *kubeobserve.WorkloadIdentityRecord) bool {
 	var empty kubeobserve.PreparedWorkloadCreate
 	if previous == nil {
-		return next != nil && next.UID == "" && next.Prepared == empty && validWorkloadIdentityRecord(key, *next)
+		return next != nil && next.UID == "" && validWorkloadIdentityRecord(key, *next)
 	}
 	if previous.UID != "" || !validWorkloadIdentityRecord(key, *previous) {
 		return false

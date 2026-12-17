@@ -321,16 +321,76 @@ func watchVaultProjectionWakeups(ctx context.Context, path string, wakeups chan<
 	return journal.WatchHumanWakeups(ctx, wakeups)
 }
 
+type vaultProjectionPass uint8
+
+const (
+	projectionCompletePass vaultProjectionPass = iota
+	projectionStaticPass
+	projectionHumanPass
+	projectionWorkloadPass
+)
+
+// VaultProjectionReconcilePasses opens the background controller's pass functions.
+// A dynamic installation gives the human and workload inventories separate writers.
+// Each pass reopens its configuration and inventories before applying any policy.
+func VaultProjectionReconcilePasses(path string) (catalog, human func(context.Context) error, err error) {
+	cfg, err := loadVaultProjectionWriter(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !cfg.projectionConfig().HumanPolicies {
+		return func(ctx context.Context) error {
+			return reconcileVaultProjection(ctx, path, projectionStaticPass, nil)
+		}, nil, nil
+	}
+	if cfg.NativeWorkloads == nil {
+		return nil, nil, errors.New("dynamic human Vault projection requires native workload discovery")
+	}
+	var previous vaultprojection.HumanCatalogOrder
+	return func(ctx context.Context) error {
+			return reconcileVaultProjection(ctx, path, projectionWorkloadPass, nil)
+		}, func(ctx context.Context) error {
+			return reconcileVaultProjection(ctx, path, projectionHumanPass, &previous)
+		}, nil
+}
+
 // ReconcileVaultProjection applies one complete catalog from the external
 // provisioner. Failure for one identity leaves its proof closed and the pass
 // continues for the other declared identities.
 func ReconcileVaultProjection(ctx context.Context, path string, previous *vaultprojection.HumanCatalogOrder) error {
+	return reconcileVaultProjection(ctx, path, projectionCompletePass, previous)
+}
+
+func loadVaultProjectionWriter(path string) (vaultProjectionOwnerConfig, error) {
 	cfg, err := loadVaultProjectionOwner(path)
+	if err != nil {
+		return cfg, err
+	}
+	if cfg.Proof != nil || cfg.CatalogFile == "" {
+		return cfg, errors.New("Vault projection writer requires a candidate catalog and no proof listener")
+	}
+	return cfg, nil
+}
+
+func (pass vaultProjectionPass) accepts(cfg vaultProjectionOwnerConfig) bool {
+	switch pass {
+	case projectionCompletePass:
+		return true
+	case projectionStaticPass:
+		return !cfg.projectionConfig().HumanPolicies
+	case projectionHumanPass, projectionWorkloadPass:
+		return cfg.projectionConfig().HumanPolicies && cfg.HumanPrimaryClientIDFile != "" && cfg.NativeWorkloads != nil
+	}
+	return false
+}
+
+func reconcileVaultProjection(ctx context.Context, path string, pass vaultProjectionPass, previous *vaultprojection.HumanCatalogOrder) error {
+	cfg, err := loadVaultProjectionWriter(path)
 	if err != nil {
 		return err
 	}
-	if cfg.Proof != nil || cfg.CatalogFile == "" {
-		return errors.New("Vault projection writer requires a candidate catalog and no proof listener")
+	if !pass.accepts(cfg) {
+		return errors.New("Vault projection configuration differs from the controller's reconciliation mode")
 	}
 	var catalog vaultprojection.Catalog
 	raw, err := readMaterial(cfg.CatalogFile, 1<<20, false)
@@ -340,64 +400,33 @@ func ReconcileVaultProjection(ctx context.Context, path string, previous *vaultp
 	if err := decodeStrictJSON(raw, &catalog, "Vault projection candidate catalog"); err != nil {
 		return err
 	}
+	if cfg.projectionConfig().HumanPolicies && (catalog.Version != 1 || catalog.Subjects == nil || len(catalog.Subjects) != 0) {
+		return errors.New("dynamic human Vault projection requires a closed static catalog")
+	}
 	candidateTransport, err := cfg.candidateAuthorityTransport(nil)
 	if err != nil {
 		return err
 	}
-	// Native discovery replaces both client maps. The catalog, policy writer
-	// and the key-history check must all use the result of this pass.
-	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &candidateTransport, nil, nil, nil)
-	if err != nil {
-		return fmt.Errorf("discover Vault workload slots: %w", err)
-	}
-	defer closeSlots()
-	config := cfg.projectionConfig()
-	transport := candidateTransport
-	if config.HumanPolicies {
-		transport, err = cfg.humanProjectionTransport(candidateTransport, nil)
+	var slots []*vaultprojection.WorkloadSlot
+	if pass != projectionHumanPass {
+		// Use this pass's native discovery for the catalog, the writer and the key-history check.
+		var closeSlots func()
+		slots, closeSlots, err = cfg.openWorkloadSlots(ctx, nil, &candidateTransport, nil, nil, nil)
 		if err != nil {
-			return err
+			return fmt.Errorf("discover Vault workload slots: %w", err)
 		}
+		defer closeSlots()
 	}
-	candidateAuthority, err := vaultgrant.NewProjectionAuthorityClient(transport)
+	source, err := cfg.writerCatalog(ctx, pass, catalog, candidateTransport)
 	if err != nil {
 		return err
 	}
-	discovery, err := vaultgrant.NewPendingProjectionClient(transport)
+	installed, desired, err := cfg.writerInventory(source, slots)
 	if err != nil {
-		return err
+		return fmt.Errorf("select Vault projection sources: %w", err)
 	}
-	published, err := vaultgrant.NewPublishedProjectionClient(transport)
-	if err != nil {
+	if err := pass.verifyInventory(installed, source); err != nil {
 		return err
-	}
-	var source *vaultprojection.CatalogSource
-	if config.HumanPolicies {
-		if catalog.Version != 1 || catalog.Subjects == nil || len(catalog.Subjects) != 0 {
-			return errors.New("dynamic human Vault projection requires a closed static catalog")
-		}
-		primary, err := readMaterial(cfg.HumanPrimaryClientIDFile, 1024, false)
-		if err != nil {
-			return errors.New("could not read the enrolled human primary OAuth client ID")
-		}
-		human, err := vaultgrant.NewHumanProjectionClient(transport)
-		if err != nil {
-			return err
-		}
-		source, err = vaultprojection.NewHumanCatalogSource(ctx, config, string(bytes.TrimSpace(primary)),
-			cfg.Vault.OpenBao.HumanTokenPolicies.ClientID, human, candidateAuthority, discovery, published)
-		if err != nil {
-			return fmt.Errorf("read human Vault projection catalog: %w", err)
-		}
-	} else {
-		projects, err := vaultgrant.NewProjectProjectionClient(transport)
-		if err != nil {
-			return err
-		}
-		source, err = vaultprojection.NewCatalogSource(config, catalog, cfg.Vault.SubjectEntityIDs, candidateAuthority, discovery, published, projects)
-		if err != nil {
-			return err
-		}
 	}
 	database, err := cfg.Database.Load()
 	if err != nil {
@@ -419,10 +448,6 @@ func ReconcileVaultProjection(ctx context.Context, path string, previous *vaultp
 		return fmt.Errorf("open Vault projection journal: %w", err)
 	}
 	defer journal.Close()
-	installed, desired, err := cfg.writerInventory(source, slots)
-	if err != nil {
-		return fmt.Errorf("select Vault projection sources: %w", err)
-	}
 	writer, err := vaultprojection.NewReconciler(installed, journal, native, desired)
 	if err != nil {
 		return fmt.Errorf("configure Vault projection writer: %w", err)
@@ -430,6 +455,80 @@ func ReconcileVaultProjection(ctx context.Context, path string, previous *vaultp
 	source.PrioritizeNewHumanScopes(previous)
 	if err := writer.ReconcileCatalog(ctx, source); err != nil {
 		return fmt.Errorf("reconcile Vault projection catalog: %w", err)
+	}
+	return nil
+}
+
+func (c vaultProjectionOwnerConfig) writerCatalog(ctx context.Context, pass vaultProjectionPass, catalog vaultprojection.Catalog,
+	candidate ownerhttp.Config,
+) (*vaultprojection.CatalogSource, error) {
+	config := c.projectionConfig()
+	transport := candidate
+	dynamicHuman := config.HumanPolicies && pass != projectionWorkloadPass
+	if dynamicHuman {
+		var err error
+		transport, err = c.humanProjectionTransport(candidate, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	authority, err := vaultgrant.NewProjectionAuthorityClient(transport)
+	if err != nil {
+		return nil, err
+	}
+	if pass == projectionWorkloadPass {
+		return vaultprojection.NewCatalogSource(config, catalog, c.Vault.SubjectEntityIDs, authority, nil, nil)
+	}
+	pending, err := vaultgrant.NewPendingProjectionClient(transport)
+	if err != nil {
+		return nil, err
+	}
+	published, err := vaultgrant.NewPublishedProjectionClient(transport)
+	if err != nil {
+		return nil, err
+	}
+	if dynamicHuman {
+		primary, err := readMaterial(c.HumanPrimaryClientIDFile, 1024, false)
+		if err != nil {
+			return nil, errors.New("could not read the enrolled human primary OAuth client ID")
+		}
+		human, err := vaultgrant.NewHumanProjectionClient(transport)
+		if err != nil {
+			return nil, err
+		}
+		source, err := vaultprojection.NewHumanCatalogSource(ctx, config, string(bytes.TrimSpace(primary)),
+			c.Vault.OpenBao.HumanTokenPolicies.ClientID, human, authority, pending, published)
+		if err != nil {
+			return nil, fmt.Errorf("read human Vault projection catalog: %w", err)
+		}
+		return source, nil
+	}
+	projects, err := vaultgrant.NewProjectProjectionClient(transport)
+	if err != nil {
+		return nil, err
+	}
+	return vaultprojection.NewCatalogSource(config, catalog, c.Vault.SubjectEntityIDs, authority, pending, published, projects)
+}
+
+// ReconcileCatalog combines the declared keys and the current workload keys.
+// Check both inputs before any split pass can open the policy writer.
+func (pass vaultProjectionPass) verifyInventory(config vaultprojection.Config, source *vaultprojection.CatalogSource) error {
+	switch pass {
+	case projectionHumanPass:
+		if len(config.WorkloadClients) != 0 || len(config.RetiredWorkloadClients) != 0 {
+			return vaultprojection.ErrProjectionUnavailable
+		}
+		for _, key := range source.Keys() {
+			if vaultprojection.OpenBaoHumanPolicyName(key.InstallationID, key.SubjectID) == "" {
+				return vaultprojection.ErrProjectionUnavailable
+			}
+		}
+	case projectionWorkloadPass:
+		if len(source.Keys()) != 0 {
+			return vaultprojection.ErrProjectionUnavailable
+		}
+		// NewReconciler validates that all current and retired workload keys are
+		// service accounts and that the native policy names cannot overlap.
 	}
 	return nil
 }

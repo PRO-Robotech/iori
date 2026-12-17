@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -28,10 +29,11 @@ var errInitialSlotEnrollment = errors.New("initial workload slot requires one ex
 // InitialWorkloadSlot seals one installed ordinary workload slot. Only an
 // exact Environment enrollment may supply the Kubernetes creation capability.
 type InitialWorkloadSlot struct {
-	TargetID string
-	Creator  *kubeobserve.WorkloadSlotCreator
-	Audit    kubeobserve.WorkloadSlotCreateAudit
-	Witness  kubeobserve.ReadCreateWitness
+	TargetID     string
+	Creator      *kubeobserve.WorkloadSlotCreator
+	Audit        kubeobserve.WorkloadSlotCreateAudit
+	Witness      kubeobserve.ReadCreateWitness
+	CloseExpired kubeobserve.CloseExpiredCreate
 	// PublishBinding lets the in-process workload owner open only after a
 	// completed creation record has been durably published.
 	PublishBinding bool
@@ -191,6 +193,18 @@ func (c *Controller) confirmInitialSlot(ctx context.Context, enrollment Enrollme
 	if record != nil && record.Basis.Pair == basis.Pair && record.Basis != basis {
 		return nil, errTargetChanged
 	}
+	var admitted kubeobserve.UID
+	if record != nil && record.Dispatched && slot.Witness != nil {
+		uid, err := slot.Witness(ctx, record.Prepared)
+		if err == nil && uid != "" {
+			admitted = uid
+		} else {
+			if err := c.retireInitialSlot(ctx, enrollment, current, basis, record); err != nil {
+				return nil, err
+			}
+			record = nil
+		}
+	}
 	if record == nil || (!record.Dispatched && record.Basis != basis) {
 		if record != nil && !basis.Pair.advances(record.Basis.Pair) {
 			return nil, errRecoveryRequired
@@ -214,11 +228,7 @@ func (c *Controller) confirmInitialSlot(ctx context.Context, enrollment Enrollme
 		if slot.Witness == nil {
 			observed, err = slot.Creator.RecoverCreated(ctx, record.Intent, slot.Audit)
 		} else {
-			uid, readErr := slot.Witness(ctx, record.Prepared)
-			if readErr != nil || uid == "" {
-				return nil, errRecoveryRequired
-			}
-			observed, err = slot.Creator.ReadCreated(ctx, record.Intent, uid)
+			observed, err = slot.Creator.ReadCreated(ctx, record.Intent, admitted)
 		}
 	} else {
 		authorize := func(ctx context.Context, prepared kubeobserve.PreparedWorkloadCreate) error {
@@ -278,6 +288,34 @@ func (c *Controller) confirmInitialSlot(ctx context.Context, enrollment Enrollme
 		return nil, err
 	}
 	return record, nil
+}
+
+// retireInitialSlot runs under the journal's initialSlots lock. Keep the old
+// intent on disk until admission is permanently fenced and the exact slot is
+// vacant. A crash after closure can safely repeat those checks.
+func (c *Controller) retireInitialSlot(ctx context.Context, enrollment Enrollment, current snapshot,
+	basis initialSlotBasis, record *initialSlotRecord,
+) error {
+	slot := enrollment.InitialWorkloadSlot
+	prepared := record.Prepared
+	previous := record.Basis
+	if !enrollment.installationInitialWorkload || slot.CloseExpired == nil || record.Object != nil ||
+		previous.Binding != basis.Binding || previous.Scope != basis.Scope || previous.ComponentID != basis.ComponentID ||
+		(previous != basis && !basis.Pair.advances(previous.Pair)) ||
+		prepared.Scope != previous.preparedCreateScope() || prepared.ExpiresUnix > time.Now().Unix() ||
+		!slot.Creator.MatchesPreparation(record.Intent, prepared) {
+		return errRecoveryRequired
+	}
+	if err := c.recheck(ctx, enrollment, current); err != nil {
+		return err
+	}
+	if err := slot.CloseExpired(ctx, prepared); err != nil {
+		return errRecoveryRequired
+	}
+	if err := slot.Creator.ConfirmVacant(ctx); err != nil {
+		return err
+	}
+	return c.recheck(ctx, enrollment, current)
 }
 
 func (j *Journal) loadInitialSlot(path string, enrollment Enrollment, pin workloadfence.Object) (*initialSlotRecord, error) {

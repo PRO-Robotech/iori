@@ -179,6 +179,51 @@ func (r *WorkloadSlotCreator) CreationReceipt(intent WorkloadSlotCreateIntent, o
 	return WorkloadCreationReceipt{Object: object, ServiceAccountUID: r.slot.ServiceAccountUID, AuditID: intent.AuditID, Marker: marker}, nil
 }
 
+// MatchesPreparation binds recovery to the original intent, exact native
+// lifetimes and frozen dormant Deployment. It does not authorize dispatch.
+func (r *WorkloadSlotCreator) MatchesPreparation(intent WorkloadSlotCreateIntent, prepared PreparedWorkloadCreate) bool {
+	marker, err := r.intentMarker(intent)
+	if err != nil || !prepared.Valid() || prepared.AuditID != intent.AuditID ||
+		prepared.NamespaceUID != r.scope.namespaceUID || string(prepared.ServiceAccountUID) != r.slot.ServiceAccountUID ||
+		prepared.Key != (PreparedWorkloadCreateKey{ClusterID: r.object.ClusterID, Kind: "Deployment",
+			Namespace: r.object.Namespace, Name: r.object.Name, Marker: marker}) {
+		return false
+	}
+	body, err := json.Marshal(r.dormantDeployment(marker))
+	if err != nil {
+		return false
+	}
+	digest, err := nativecreate.Digest(body)
+	return err == nil && digest == prepared.ObjectDigest
+}
+
+// ConfirmVacant verifies both parent lifetimes and an exact NotFound for the
+// enrolled Deployment. A subsequent CREATE still performs its own checks.
+func (r *WorkloadSlotCreator) ConfirmVacant(ctx context.Context) error {
+	if r == nil || r.scope.http == nil || ctx == nil {
+		return ErrInvalidConfig
+	}
+	ctx, cancel := context.WithTimeout(ctx, r.scope.timeout)
+	defer cancel()
+	credential, err := r.credentialForSlot(ctx)
+	if err != nil {
+		return err
+	}
+	endpoint := r.scope.origin
+	endpoint.Path = r.path + "/" + r.object.Name
+	raw, status, err := readKubernetesJSONResponse(ctx, r.scope.http, endpoint, credential, maxPageBytes, true)
+	if err != nil {
+		return err
+	}
+	if status == http.StatusOK {
+		return ErrWorkloadSlotOccupied
+	}
+	if !r.exactNotFound(raw) {
+		return ErrInvalidResponse
+	}
+	return nil
+}
+
 // Prepare checks the two identity lifetimes and the exact Deployment vacancy.
 // authorize runs immediately before the one-shot POST. It must recheck the
 // pending assignment and durably record that the attempt may be sent. Persist
@@ -213,23 +258,8 @@ func (r *WorkloadSlotCreator) prepare(ctx context.Context, intent WorkloadSlotCr
 	if err != nil {
 		return nil, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, r.scope.timeout)
-	defer cancel()
-	credential, err := r.credentialForSlot(ctx)
-	if err != nil {
+	if err := r.ConfirmVacant(ctx); err != nil {
 		return nil, err
-	}
-	endpoint := r.scope.origin
-	endpoint.Path = r.path + "/" + r.object.Name
-	raw, status, err := readKubernetesJSONResponse(ctx, r.scope.http, endpoint, credential, maxPageBytes, true)
-	if err != nil {
-		return nil, err
-	}
-	if status == http.StatusOK {
-		return nil, ErrWorkloadSlotOccupied
-	}
-	if !r.exactNotFound(raw) {
-		return nil, ErrInvalidResponse
 	}
 	body, err := json.Marshal(r.dormantDeployment(marker))
 	if err != nil {

@@ -163,6 +163,8 @@ type slotControllerOptions struct {
 	advanceAfterPOST    bool
 	loseResponse        bool
 	installationName    bool
+	deploymentUID       string
+	createStatus        func(context.Context, *slotControllerFixture, kubeobserve.PreparedWorkloadCreate) int
 }
 
 type slotControllerFixture struct {
@@ -181,7 +183,10 @@ type slotControllerFixture struct {
 
 func newSlotControllerFixture(t *testing.T, options slotControllerOptions) *slotControllerFixture {
 	t.Helper()
-	f := &slotControllerFixture{fixture: newFixture(t), ownerUID: "deployment-a", options: options}
+	if options.deploymentUID == "" {
+		options.deploymentUID = "deployment-a"
+	}
+	f := &slotControllerFixture{fixture: newFixture(t), ownerUID: options.deploymentUID, options: options}
 	f.owners, f.enrollment.Owners = f.owners[2:3], f.enrollment.Owners[2:3]
 	f.owners[0].targetCount = 1
 	f.enrollment.Owners[0].OrdinaryWorkloadComponentID = "worker"
@@ -324,7 +329,14 @@ func (f *slotControllerFixture) serveKubernetes(w http.ResponseWriter, r *http.R
 				f.t.Errorf("CREATE lacked the independently readable exact receipt: digest %v, receipt %v", digestErr, err)
 			}
 		}
-		body := strings.Replace(string(raw), `"metadata":{`, `"metadata":{"uid":"deployment-a","resourceVersion":"41",`, 1)
+		if respond := f.options.createStatus; respond != nil {
+			if code := respond(r.Context(), f, record.Prepared); code != 0 {
+				w.WriteHeader(code)
+				return
+			}
+		}
+		metadata := fmt.Sprintf(`"metadata":{"uid":%q,"resourceVersion":"41",`, f.options.deploymentUID)
+		body := strings.Replace(string(raw), `"metadata":{`, metadata, 1)
 		f.stored.Store(&body)
 		if f.options.advanceAfterPOST {
 			f.advanced.Store(true)
