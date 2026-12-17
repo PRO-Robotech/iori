@@ -8,7 +8,7 @@
 
 Auth Edge читает `kaname-server.ca.crt` из неизменяемого публичного ConfigMap `prt-kaname/bao-certificates-trust`, проверяет принадлежность релизу `bao-certificates` и публикует только этот сертификат под ключом `ca.crt` в `kaname-auth-edge-ca`. Envoy использует его для проверки `kaname-internal.prt-kaname.svc.cluster.local:9100` и `kaname.prt-kaname.svc.cluster.local` на портах `9096` и `9098`. Чарт сверяет имена обоих Service с SAN готового `Certificate/tls-kaname-server`.
 
-Для входа и регистрации на `:9100` Envoy предъявляет cert-manager Secret `prt-kaname/tls-kaname-login-edge`. Готовый `Certificate` того же имени из релиза `bao-certificates` указывает namespaced `Issuer/bao-kaname-login-edge` и клиентскую идентичность `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway`. Cert-manager получает сертификаты от OpenBao. В `kind-kaname.yaml` полоса входа использует свой CA `login-edge`, а внутренние слушатели проверяют CA `internal`. [Сертификаты OpenBao](../bao-certificates/README.md) · [Профиль Kaname](../../kind-kaname.yaml)
+Для входа и регистрации на `:9100` Envoy предъявляет cert-manager Secret `prt-kaname/tls-kaname-login-edge`. Готовый `Certificate/tls-envoy-to-kaname-client` из релиза `bao-certificates` указывает namespaced `Issuer/bao-kaname-login-edge` и клиентскую идентичность `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway`. Cert-manager получает сертификаты от OpenBao. В `kind-kaname.yaml` полоса входа использует свой CA `login-edge`, а внутренние слушатели проверяют CA `internal`. [Сертификаты OpenBao](../bao-certificates/README.md) · [Профиль Kaname](../../kind-kaname.yaml)
 
 Фрагмент профиля Kaname. Для установки используйте полный файл `kind-kaname.yaml`.
 

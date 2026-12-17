@@ -118,8 +118,16 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 		return nil, err
 	}
 	peers := slices.Clone(reserved)
-	for _, owner := range []ReadOwner{cfg.Fence, cfg.Target, cfg.Projection} {
-		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == endpoint.Origin || slices.Contains(peers, owner.PeerURI) {
+	for _, reader := range []struct {
+		owner       ReadOwner
+		proxyOrigin string
+	}{
+		{cfg.Fence, installationProxyFenceOrigin}, {cfg.Target, ""}, {cfg.Projection, installationProxyPolicyOrigin},
+	} {
+		owner := reader.owner
+		shared := reader.proxyOrigin != "" && installedProxyEndpoint(owner.Origin, owner.PeerURI, reader.proxyOrigin)
+		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == endpoint.Origin ||
+			(!shared && (owner.PeerURI == installationProxyServerURI || slices.Contains(peers, owner.PeerURI))) {
 			return nil, errors.New("native workload observation requires exact independent reader peers")
 		}
 		peers = append(peers, owner.PeerURI)
@@ -139,7 +147,7 @@ func (cfg nativeVaultWorkloadObservation) open(ctx context.Context, installation
 		*upstream.out = transport
 		identities = append(identities, vaultRouteIdentity{&upstream.out.ClientCertificate, x509.ExtKeyUsageClientAuth})
 	}
-	if err := separateVaultRouteIdentities(peers, identities); err != nil {
+	if err := componentRouteIdentities(peers, identities, fenceTransport, targetTransport, projectionTransport); err != nil {
 		return nil, err
 	}
 	fence, err := effectreadback.NewWorkloadFenceClient(effectreadback.WorkloadPlanConfig{

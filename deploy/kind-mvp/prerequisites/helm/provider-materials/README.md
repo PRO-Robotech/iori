@@ -25,7 +25,7 @@ Zot принимает краткоживущие токены Kubernetes.
 
 Перед `openbao-materials` установите cert-manager и `iori-kind-certificates`
 в `prt-openbao`. Чарт сверяет актуальный `Ready` у
-`Certificate/iori-kind-openbao`, назначение, издателя, имена сервиса и срок
+`Certificate/tls-openbao-bootstrap-server`, назначение, издателя, имена сервиса и срок
 действия. Штатный чарт OpenBao монтирует выданный cert-manager
 `Secret/openbao-tls`. После снятия печати `postStart` публикует проверенный
 открытый CA в `ConfigMap/openbao-ca`. Политика допуска разрешает сервисному

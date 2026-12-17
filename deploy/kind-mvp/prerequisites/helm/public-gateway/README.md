@@ -9,7 +9,7 @@
 | `ioriRegistrationLogin` | `iori-registration-login` | `prt-iori` |
 | `kanameAuth` | `kaname-auth` | `prt-kaname` |
 
-На Kind сначала установите `bao-certificates` в `prt-envoy`. Установка проверит `Certificate/tls-public-gateway` и подпись `Issuer/bao-public-gateway` через OpenBao.
+На Kind сначала установите `bao-certificates` в `prt-envoy`. Установка проверит `Certificate/tls-public-gateway-server` и подпись `Issuer/bao-public-gateway` через OpenBao.
 
 ```bash
 helm install --create-namespace --wait public-gw "$prereq/helm/public-gateway" -n prt-envoy --set kindMaterials=true

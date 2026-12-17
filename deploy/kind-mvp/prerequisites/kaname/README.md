@@ -18,7 +18,7 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 К моменту установки должны быть готовы CNPG, OpenBao, cert-manager, почтовый ретранслятор и релизы `bao-certificates`, `bao-cnpg-profile`, `iori-kind-identity` и `bao-agent-keys` в `prt-kaname`. Последний ждёт создания Deployment перед первой записью ключей. Выполните команду из каталога `deploy/kind-mvp/prerequisites` проверенного пакета. Оба образа передаются по digest.
 
 ```bash
-helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.17.tgz -n prt-kaname \
+helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.18.tgz -n prt-kaname \
   -f kind-kaname.yaml -f helm/kind-identity/kaname-publication.yaml \
   --set-string "kaname.image=$KANAME_IMAGE" \
   --set-string "publication.adapterImage=$IORI_ADAPTER_IMAGE" \
@@ -66,7 +66,7 @@ Deployment, шаблон Pod и квитанция несут профиль `in
 
 ## Первичная выдача и повторное получение
 
-Чарт `0.1.17` закрепляет схему `20261217140000`. Перед запуском API мигратор заменяет хранение закрытых полей операций ссылками и переводит два типа одноразовых билетов на проверку PostgreSQL-сеанса исполнителя. Соединение исполнителя уже входит в лимит подключения реплики.
+Чарт `0.1.18` закрепляет схему `20261217140000`. Перед запуском API мигратор заменяет хранение закрытых полей операций ссылками и переводит два типа одноразовых билетов на проверку PostgreSQL-сеанса исполнителя. Соединение исполнителя уже входит в лимит подключения реплики.
 
 Ключи для операций выдачи пар хранятся в OpenBao в отдельных версиях по ID операции. Kaname получает их через закрытый Unix-сокет Agent. В пределах срока выдачи повторный запрос по прежнему ID заново проверяет владельца и полномочия. Для новой пары требуется отдельная операция. Если квитанция существует, а версия в хранилище потеряна, сервер останавливает выдачу.
 

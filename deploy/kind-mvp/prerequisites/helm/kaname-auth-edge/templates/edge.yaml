@@ -76,7 +76,7 @@
 {{- $serverCA := include "kaname-auth-edge.serverCA" . }}
 {{- include "kaname-auth-edge.checkCertificate" (dict "role" "kaname-server" "usage" "server auth"
                                                       "dnsNames" (list $loginDNS $kanameDNS)) }}
-{{- include "kaname-auth-edge.checkCertificate" (dict "role" "kaname-login-edge" "usage" "client auth"
+{{- include "kaname-auth-edge.checkCertificate" (dict "role" "kaname-login-edge" "certificateName" "tls-envoy-to-kaname-client" "usage" "client auth"
                                                       "clientURI" "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway") }}
 {{- $backends := list (dict "name" "login" "service" "kaname-internal" "port" 9100 "sni" $loginDNS)
                      (dict "name" "issuer" "service" "kaname" "port" 9096 "sni" $kanameDNS) }}

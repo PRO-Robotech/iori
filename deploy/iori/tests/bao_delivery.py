@@ -12,6 +12,7 @@ import unittest
 import yaml
 
 import proxy as fixture
+from bao_materials import SIGNING_PIN_ROLES, WAL_PIN_ROLES
 from cold_install_values import OPENBAO_CA
 
 
@@ -19,7 +20,7 @@ MOUNT = "/var/run/iori/workload-delivery-owner"
 ISSUER = "https://kaname.prt-kaname.svc.cluster.local:9096"
 AUDIENCE = "https://openbao.prt-openbao.svc.cluster.local:8200/workload"
 GUARD_AUDIENCE = "https://iori-vault-workload-route.prt-iori.svc.cluster.local:443"
-CALLER = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner"
+CALLER = fixture.PROXY_INTERNAL_URI
 PUBLIC_KEY = urlsafe_b64encode(bytes(range(32))).decode().rstrip("=")
 INVENTORY = fixture.CHART.parent / "kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml"
 
@@ -60,18 +61,14 @@ spec:
         super().setUp()
         self.install_public_map("prt-iori", "iori-certificates-public", "bao-certificates", {
             "delivery-proof.ed25519": PUBLIC_KEY,
-            **{role + ".ed25519": urlsafe_b64encode(sha256(role.encode()).digest()).decode().rstrip("=") for role in (
-                "api-route-proof", "vault-projection-proof-signing", "workload-owner",
-            )},
-            **{role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in (
-                "api-to-wal", "controller-wal", "fence-to-wal", "guard-to-wal", "proof-to-wal",
-                "reconcile-to-wal", "route-to-wal",
-            )},
+            **{role + ".ed25519": urlsafe_b64encode(sha256(role.encode()).digest()).decode().rstrip("=")
+               for role in SIGNING_PIN_ROLES if role != "delivery-proof"},
+            **{role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in WAL_PIN_ROLES},
         })
         self.install_public_map("prt-iori", "bao-certificates-trust", "bao-certificates", {
             role + ".ca.crt": OPENBAO_CA for role in (
                 "kaname-server", "public-gateway", "backend-servers", "candidate-client", "controller-client",
-                "operator-client", "workload-status",
+                "operator-client",
             )
         })
         self.jwt = self.install_public_map("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", {
@@ -127,19 +124,21 @@ spec:
         self.assertFalse(any(kind == "Secret" for kind, _ in docs))
         self.assertFalse(any("/secrets" in request for request in self.server.requests))
         pod = docs["Pod", "delivery-fixture"]
-        self.assertEqual(pod["metadata"]["annotations"]["iori.pro-robotech.io/test-listener-leaf"], "tls-workload-delivery")
+        self.assertEqual(pod["metadata"]["annotations"]["iori.pro-robotech.io/test-listener-leaf"], "tls-iori-proxy-server")
         volume, = pod["spec"]["volumes"]
         public, *sources = volume["projected"]["sources"]
         config_map = docs["ConfigMap", public["configMap"]["name"]]
         self.assertTrue(config_map["immutable"])
         self.assertEqual(set(config_map["data"]), {"config.json"})
         self.assertEqual(public["configMap"]["items"], [{"key": "config.json", "path": "config.json"}])
-        self.assertEqual({source["secret"]["name"]: source["secret"]["items"] for source in sources if "secret" in source}, {
-            "tls-workload-delivery": [{"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"}],
-            "tls-iori-workload-delivery-edge": [{"key": "tls.crt", "path": "kaname.crt"}, {"key": "tls.key", "path": "kaname.key"}],
-            "tls-delivery-to-guard": [{"key": "tls.crt", "path": "guard.crt"}, {"key": "tls.key", "path": "guard.key"}],
-            "tls-delivery-proof": [{"key": "tls.key", "path": "proof.seed"}],
+        files = self.projected_files(sources)
+        self.assertEqual({path for path, (kind, _, _) in files.items() if kind == "secret"}, {
+            "tls.crt", "tls.key", "proxy-to-kaname.crt", "proxy-to-kaname.key", "guard.crt", "guard.key", "proof.seed",
         })
+        self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
+        self.assert_tls_aliases(files, "tls-iori-proxy-to-kaname-client", "proxy-to-kaname")
+        self.assert_tls_aliases(files, "tls-iori-proxy-internal-client", "guard")
+        self.assertEqual(files["proof.seed"], ("secret", "tls-delivery-proof", "tls.key"))
         self.assertEqual([source["configMap"] for source in sources if "configMap" in source], [{
             "name": "bao-certificates-trust", "items": [
                 {"key": "backend-servers.ca.crt", "path": "guard-ca.crt"},
@@ -149,7 +148,7 @@ spec:
         config = json.loads(config_map["data"]["config.json"])
         self.assertEqual(config["listen"], {"certificateFile": f"{MOUNT}/tls.crt", "keyFile": f"{MOUNT}/tls.key"})
         self.assertEqual(config["kaname"]["tls"], {
-            "certificateFile": f"{MOUNT}/kaname.crt", "keyFile": f"{MOUNT}/kaname.key", "caFile": f"{MOUNT}/kaname-ca.crt",
+            "certificateFile": f"{MOUNT}/proxy-to-kaname.crt", "keyFile": f"{MOUNT}/proxy-to-kaname.key", "caFile": f"{MOUNT}/kaname-ca.crt",
         })
         self.assertEqual(config["kanameTokenCaFile"], f"{MOUNT}/kaname-ca.crt")
         self.assertEqual(config["nativeObservation"], values["fixtureGuard"]["nativeObservation"])
@@ -157,7 +156,7 @@ spec:
         self.assertEqual(route, {
             "kvMount": "iori", "proofAudience": GUARD_AUDIENCE,
             "guard": {"origin": GUARD_AUDIENCE.removesuffix(":443"),
-                      "peerUri": "spiffe://iori-kind.local/owners/iori-vault-workload-route", "tls": {
+                      "peerUri": fixture.PROXY_SERVER_URI, "tls": {
                           "certificateFile": f"{MOUNT}/guard.crt", "keyFile": f"{MOUNT}/guard.key",
                           "caFile": f"{MOUNT}/guard-ca.crt",
                       }},
@@ -165,10 +164,11 @@ spec:
         })
         certs = yaml.safe_load(INVENTORY.read_text())[fixture.NAMESPACE]["certificates"]
         self.assertEqual(certs["delivery-proof"], {
+            "certificateName": "tls-iori-proxy-delivery-signer",
             "algorithm": "Ed25519", "persistent": True, "authority": "iori-signing", "commonName": "delivery-proof",
         })
-        self.assertEqual(certs["delivery-to-guard"]["uris"], [CALLER])
-        self.assertEqual(certs["workload-guard"]["uris"], [route["guard"]["peerUri"]])
+        self.assertEqual(certs["iori-proxy-internal-client"]["uris"], [CALLER])
+        self.assertEqual(certs["iori-proxy-server"]["uris"], [route["guard"]["peerUri"]])
 
     def test_rejects_inline_material_and_transport_overrides(self):
         values = self.values()
@@ -179,7 +179,7 @@ spec:
                 self.render_delivery(bad, expected="empty materialFiles and materialBinaryFiles")
         for field, expected in (
             ("signer", "accepts only public installation, Kaname and TokenReview settings"),
-            ("kaname", "mounts the dedicated Kaname identity from the certificate inventory"),
+            ("kaname", "mounts the Proxy Kaname identity from the certificate inventory"),
         ):
             with self.subTest(field=field):
                 bad = deepcopy(values)
@@ -199,8 +199,11 @@ spec:
         self.render_delivery(bad, expected="must match the guard's pinned delivery-proof certificate key")
 
         bad = deepcopy(values)
-        bad["fixtureGuard"]["callerUri"] = "spiffe://other.test/ns/prt-iori/sa/iori-workload-delivery-owner"
-        self.render_delivery(bad, expected="requires the inventoried guard caller")
+        for caller in (CALLER.replace("iori-kind.local", "other.test"),
+                       CALLER.replace("iori-proxy-internal", "iori-workload-delivery-owner")):
+            with self.subTest(caller=caller):
+                bad["fixtureGuard"]["callerUri"] = caller
+                self.render_delivery(bad, expected="requires the inventoried guard caller")
 
         self.jwt["data"]["kaname-ca.crt"] = "other issuer certificate"
         self.render_delivery(values, expected="issuer and CA must match the installed JWT authority")

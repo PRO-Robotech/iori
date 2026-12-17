@@ -9,7 +9,7 @@ iori:
   privateAudience: https://iori-api-private.prt-iori.svc.cluster.local:9443
   connection:
     origin: https://iori-api-private.prt-iori.svc.cluster.local:9443
-    peerUri: spiffe://iori-kind.local/owners/iori-api-private
+    peerUri: spiffe://iori-kind.local/owners/iori-api
     tls:
       caFile: /var/run/iori/controller/backend-servers-ca.crt
       certificateFile: /var/run/iori/controller/controller.crt
@@ -54,14 +54,14 @@ accountTemplate:
     ordinaryStatus:
       observer:
         origin: https://iori-workload-observer.prt-iori.svc.cluster.local
-        peerUri: spiffe://iori/workload-observer/server
+        peerUri: spiffe://iori-kind.local/owners/iori-proxy
         tls:
           caFile: /var/run/iori/controller/workload-status-ca.crt
           certificateFile: /var/run/iori/controller/workload-observer-client.crt
           keyFile: /var/run/iori/controller/workload-observer-client.key
       readback:
         origin: https://iori-workload-readback.prt-iori.svc.cluster.local
-        peerUri: spiffe://iori/workload-readback/server
+        peerUri: spiffe://iori-kind.local/owners/iori-proxy
         tls:
           caFile: /var/run/iori/controller/workload-status-ca.crt
           certificateFile: /var/run/iori/controller/workload-readback-client.crt
@@ -93,7 +93,7 @@ accountTemplate:
             vaultAudience: https://openbao.prt-openbao.svc.cluster.local:8200/workload
             policyOwner:
               origin: https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443
-              peerUri: spiffe://iori-kind.local/owners/iori-vault-projection-proof
+              peerUri: spiffe://iori-kind.local/owners/iori-proxy
               tls:
                 caFile: /var/run/iori/controller/backend-servers-ca.crt
                 certificateFile: /var/run/iori/controller/controller-plan-policy.crt
@@ -111,7 +111,7 @@ accountTemplate:
           timeout: 3s
           owner:
             origin: https://iori-wal-owner.prt-iori.svc.cluster.local:443
-            peerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+            peerUri: spiffe://iori-kind.local/owners/iori-proxy
             tls:
               caFile: /var/run/iori/controller/backend-servers-ca.crt
               certificateFile: /var/run/iori/controller/controller-wal.crt

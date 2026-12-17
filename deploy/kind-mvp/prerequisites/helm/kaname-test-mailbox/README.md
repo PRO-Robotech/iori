@@ -1,6 +1,6 @@
 # Тестовый почтовый ящик Kaname в Kind
 
-Чарт запускает [Mailpit v1.35.1](https://github.com/axllent/mailpit/releases/tag/v1.35.1) для синтетической регистрации. Установите его после `bao-certificates` в `prt-kaname`, когда выпущен `Certificate/tls-kaname-mailbox`. Mailpit монтирует сертификат и ключ из одноимённого Secret cert-manager. Чарт принимает только публичные параметры установки.
+Чарт запускает [Mailpit v1.35.1](https://github.com/axllent/mailpit/releases/tag/v1.35.1) для синтетической регистрации. Установите его после `bao-certificates` в `prt-kaname`, когда выпущен `Certificate/tls-kaname-mailbox-server`. Mailpit монтирует сертификат и ключ из `Secret/tls-kaname-mailbox`. Чарт принимает только публичные параметры установки.
 
 ```bash
 helm install kaname-mailbox deploy/kind-mvp/prerequisites/helm/kaname-test-mailbox \

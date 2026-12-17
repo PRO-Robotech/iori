@@ -45,7 +45,7 @@ func (c vaultProjectionOwnerConfig) nativeRegistryMaterialFiles() []string {
 
 func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context, runtime ownerhttp.Config,
 	bindings vaultprojection.RuntimeBindingAuthority, database vaultprojection.DatabaseBindingAuthority,
-	peers []string, identities []vaultRouteIdentity,
+	peers []string, identities []vaultRouteIdentity, owners []ownerhttp.Config,
 ) ([]*vaultprojection.WorkloadSlot, func(), error) {
 	selected := c.NativeWorkloads
 	openBao := c.Vault.workloadOpenBao
@@ -54,7 +54,7 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 		!exactHTTPSOrigin(selected.Registry.Origin) || !exactHTTPSOrigin(selected.Fence.Origin) ||
 		slices.Contains([]string{c.Vault.Origin, runtime.Origin, c.Authority.Origin, selected.Fence.Origin}, selected.Registry.Origin) ||
 		slices.Contains([]string{c.Vault.Origin, runtime.Origin, c.Authority.Origin}, selected.Fence.Origin) ||
-		slices.Contains(peers, selected.Fence.PeerURI) ||
+		(slices.Contains(peers, selected.Fence.PeerURI) && !installedProxyEndpoint(selected.Fence.Origin, selected.Fence.PeerURI, installationProxyFenceOrigin)) ||
 		(selected.Registry.PasswordFile != "" && selected.Registry.PasswordFile == c.Database.DSNFile) ||
 		selected.Render.VaultAgentImage != "" {
 		return nil, nil, errors.New("native workload ACL requires the installed OpenBao profile and separate Iori, Kubernetes readback and OCI peers")
@@ -63,8 +63,8 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := separateVaultRouteIdentities(append(peers, selected.Fence.PeerURI),
-		append(identities, vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth})); err != nil {
+	if err := componentRouteIdentities(append(peers, selected.Fence.PeerURI),
+		append(identities, vaultRouteIdentity{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth}), append(owners, transport)...); err != nil {
 		return nil, nil, err
 	}
 	owner := store.FenceTarget{Kind: "workloads", TargetID: selected.TargetID}

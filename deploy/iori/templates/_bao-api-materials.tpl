@@ -29,7 +29,7 @@
 {{- $files := dict "kaname-ca.crt" "kaname-server" "public-gateway-ca.crt" "public-gateway"
          "backend-servers-ca.crt" "backend-servers" "candidate-client-ca.crt" "candidate-client"
          "controller-client-ca.crt" "controller-client" "maintenance-client-ca.crt" "operator-client"
-         "workload-status-ca.crt" "workload-status" -}}
+         "workload-status-ca.crt" "backend-servers" -}}
 {{- if (.Values.kindApplication | default dict).enabled -}}
   {{- $_ := set $files "publisher-ca.crt" "application-publisher-server" -}}
 {{- end -}}
@@ -52,17 +52,18 @@
 {{- end -}}
 
 {{- define "iori.apiBaoLeaves" -}}
-{{- $leaves := dict "workload-readback-client" "api-workload-readback-client" -}}
+{{- $leaves := dict "kaname-registration-reader" "kaname-registration-reader" "api-to-kaname" "iori-api-to-kaname-client" -}}
 {{- if include "iori.apiD5Owner" . -}}
   {{- $_ := set $leaves "d5-reference-api-client" "d5-reference-api-client" -}}
 {{- end -}}
 {{- if (.Values.kindApplication | default dict).enabled -}}
   {{- $_ := set $leaves "api-to-publisher" "application-publisher-client" -}}
 {{- end -}}
-{{- range $name := list "api" "api-private" "api-projection" "api-maintenance" "api-to-fence" "api-to-proof"
-                        "api-to-registry" "api-to-route" "api-to-wal" "iori-api-private-edge" "iori-api-projection-edge"
-                        "iori-api-public-edge" "iori-api-vault-edge" "kaname-registration-reader" -}}
-  {{- $_ := set $leaves $name $name -}}
+{{- range $path := list "api" "api-private" "api-projection" "api-maintenance" -}}
+  {{- $_ := set $leaves $path "iori-api-server" -}}
+{{- end -}}
+{{- range $path := list "workload-readback-client" "api-to-fence" "api-to-proof" "api-to-registry" "api-to-route" "api-to-wal" -}}
+  {{- $_ := set $leaves $path "iori-api-to-proxy-client" -}}
 {{- end -}}
 {{- $leaves | mustToJson -}}
 {{- end -}}
@@ -183,7 +184,7 @@
 
 {{- define "iori.baoPublicPins" -}}
 {{- include "iori.baoPinRecord" (dict "namespace" "prt-iori" "name" "iori-certificates-public"
-      "tls" (list "api-to-wal" "controller-wal" "fence-to-wal" "guard-to-wal" "proof-to-wal" "reconcile-to-wal" "route-to-wal")
+      "tls" (list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" "iori-acl-controller-to-proxy-client" "iori-proxy-internal-client")
       "signing" (list "api-route-proof" "vault-projection-proof-signing" "delivery-proof" "workload-owner")) -}}
 {{- end -}}
 

@@ -4,11 +4,13 @@
 package apiconfig
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
@@ -17,6 +19,12 @@ import (
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+)
+
+const (
+	kindKanameAPIEdgeURI = "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-edge"
+	kindKanameServerURI  = "spiffe://kaname.local/ns/prt-kaname/sa/kaname"
+	kindKanameInternal   = "kaname-internal.prt-kaname.svc.cluster.local"
 )
 
 // VaultProjectionAuthorityConfig declares the Iori reader used by the external
@@ -81,7 +89,7 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 	if loaded.Maintenance != nil && loaded.Maintenance.Listener != nil && loaded.Maintenance.Listener.TLSConfig != nil {
 		otherServers = append(otherServers, loaded.Maintenance.Listener.TLSConfig.Certificates...)
 	}
-	if reusesKanameIdentity(otherServers, leaf, uri) {
+	if reusesKanameIdentity(otherServers, leaf, uri) && !installedAPIServer(leaf, otherServers) {
 		return nil, kanameauthority.Peer{}, errors.New("Vault projection authority requires a separate server identity")
 	}
 	peer, effectLeaf, effectURI, err := profile.Kaname.load()
@@ -92,13 +100,15 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 		reusesKanameIdentity(otherServers, effectLeaf, effectURI) {
 		return nil, kanameauthority.Peer{}, errors.New("Vault projection IAM requires a separate client identity")
 	}
-	for _, trust := range []*tls.Config{
-		loaded.PublicKaname.TLSConfig, loaded.PublicKaname.RevocationTLSConfig,
-		loaded.PrivateKaname.TLSConfig, loaded.PrivateKaname.RevocationTLSConfig,
-		loaded.Vault.Protected.Admission.TLSConfig, loaded.Vault.Protected.Admission.RevocationTLSConfig,
+	for _, admission := range []access.KanameConfig{
+		loaded.PublicKaname, loaded.PrivateKaname, loaded.Vault.Protected.Admission,
 	} {
-		if trust != nil && reusesKanameIdentity(trust.Certificates, effectLeaf, effectURI) {
+		if trust := admission.TLSConfig; trust != nil && reusesKanameIdentity(trust.Certificates, effectLeaf, effectURI) &&
+			!sharesKindKanameAPIEdge(peer, effectURI, admission) {
 			return nil, kanameauthority.Peer{}, errors.New("Vault projection IAM identity must be separate from OAuth admission")
+		}
+		if trust := admission.RevocationTLSConfig; trust != nil && reusesKanameIdentity(trust.Certificates, effectLeaf, effectURI) {
+			return nil, kanameauthority.Peer{}, errors.New("Vault projection IAM identity must be separate from a dedicated revocation channel")
 		}
 	}
 	var native *apiruntime.NativeWorkloadProjectionConfig
@@ -152,4 +162,14 @@ func (c Config) loadVaultProjectionAuthority(loaded apiruntime.Config) (*apirunt
 		PublishedEnrollments: profile.PublishedEnrollments, ProjectEnrollments: profile.ProjectEnrollments,
 		WorkloadEnrollments: profile.WorkloadEnrollments, HumanProjection: human,
 	}}, peer, nil
+}
+
+// Allow the projected Kind API leaf to authenticate both connections to the same Kaname.
+func sharesKindKanameAPIEdge(peer kanameauthority.Peer, uri string, admission access.KanameConfig) bool {
+	trust := admission.TLSConfig
+	return uri == kindKanameAPIEdgeURI && peer.PeerURI == kindKanameServerURI && peer.Address == kindKanameInternal+":9091" &&
+		admission.IAMAddress == peer.Address && admission.IntrospectionURL == "https://"+kindKanameInternal+":9097/internal/tokens/introspect" &&
+		trust.RootCAs != nil && trust.RootCAs.Equal(peer.TLS.RootCAs) &&
+		len(trust.Certificates) == 1 && trust.Certificates[0].Leaf != nil &&
+		bytes.Equal(trust.Certificates[0].Leaf.Raw, peer.TLS.Certificates[0].Leaf.Raw)
 }

@@ -57,11 +57,11 @@
 {{- $bao := .Values.api.baoCertificates.enabled -}}
 {{- $profile := dict -}}
 {{- if $bao -}}
-  {{- if or $files $owner.materialBinaryFiles (ne $caller "spiffe://iori-kind.local/api/registry") -}}
+  {{- if or $files $owner.materialBinaryFiles (ne $caller "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy") -}}
     {{- fail "the OpenBao registry listener requires the installed API caller and cert-manager projections only" -}}
   {{- end -}}
   {{- $_ := set $profile "materialKind" "ConfigMap" -}}
-  {{- $_ := set $profile "tlsLeaf" "tls-registry-owner" -}}
+  {{- $_ := set $profile "tlsLeaf" "tls-iori-proxy-server" -}}
 {{- else -}}
 {{- $keys := list "tls.crt" "tls.key" "client-ca.crt" -}}
 {{- if not (and (kindIs "map" $files) (eq (len $files) (len $keys))) -}}
@@ -94,8 +94,8 @@
 {{- $egress := list (dict "to" (list $zotPeer) "ports" (list (dict "protocol" "TCP" "port" 5000))) -}}
 {{- $sources := $zot.projectedSources -}}
 {{- if $bao -}}
-  {{- $sources = concat $sources (include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "registry-owner")
-                   "authorities" (dict "client-ca.crt" "registry-client")) | fromJsonArray) -}}
+  {{- $sources = concat $sources (include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "iori-proxy-server")
+                   "authorities" (dict "client-ca.crt" "proxy-client")) | fromJsonArray) -}}
 {{- end -}}
 {{- merge $profile (dict "name" $name "namespace" .Release.Namespace "mode" "registry" "mount" $mount
   "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets "config" $config "files" $files

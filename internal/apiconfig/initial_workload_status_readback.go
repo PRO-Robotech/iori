@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -15,6 +16,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 )
+
+const installationProxyFenceOrigin = "https://iori-workload-fence-readback.prt-iori.svc.cluster.local"
 
 type initialWorkloadStatusReadbackConfig struct {
 	ClusterID string    `json:"clusterId"`
@@ -90,8 +93,12 @@ func (c Config) loadInitialWorkloadStatusReadback(base statusevidence.Authority,
 	if err != nil {
 		return nil, err
 	}
-	if !claimControllerEndpoint(readbackPin, map[string]bool{fencePin.Origin: true}, map[string]bool{fencePin.PeerURI: true, fencePin.ClientURI: true}) ||
-		reusesKanameIdentity([]tls.Certificate{fence.ClientCertificate}, readback.ClientCertificate.Leaf, readbackPin.ClientURI) {
+	sharedProxy := readbackPin.Origin == installationProxyReadbackOrigin && fencePin.Origin == installationProxyFenceOrigin &&
+		readbackPin.PeerURI == installationProxyServerURI && fencePin.PeerURI == installationProxyServerURI &&
+		readbackPin.ClientURI == installationAPIProxyURI && fencePin.ClientURI == installationAPIProxyURI &&
+		bytes.Equal(readback.ClientCertificate.Leaf.Raw, fence.ClientCertificate.Leaf.Raw) && readback.RootCAs.Equal(fence.RootCAs)
+	if !sharedProxy && (!claimControllerEndpoint(readbackPin, map[string]bool{fencePin.Origin: true}, map[string]bool{fencePin.PeerURI: true, fencePin.ClientURI: true}) ||
+		reusesKanameIdentity([]tls.Certificate{fence.ClientCertificate}, readback.ClientCertificate.Leaf, readbackPin.ClientURI)) {
 		return nil, errors.New("initial workload status and live fence require separate pinned endpoints and TLS identities")
 	}
 	target := store.FenceTarget{Kind: "workloads", TargetID: placement.WorkloadTargetID}

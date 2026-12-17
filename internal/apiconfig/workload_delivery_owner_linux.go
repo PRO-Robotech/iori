@@ -371,6 +371,11 @@ func (cfg workloadDeliveryOwnerConfiguration) openRoutes(budget time.Duration) (
 		if err != nil {
 			return nil, nil, nil, err
 		}
+		if transport.PeerURI == installationProxyServerURI &&
+			(!installedProxyEndpoint(transport.Origin, transport.PeerURI, installationProxyGuardOrigin) ||
+				!ownerhttp.MatchesPeerURI(transport.ClientCertificate.Leaf, installationProxyInternalURI)) {
+			return nil, nil, nil, errors.New("installed delivery requires the internal proxy guard")
+		}
 		endpoint := cfg.ObservationVault.endpoint(route.KVMount)
 		client, err := vaultpath.NewClient(vaultpath.ClientConfig{
 			Endpoint: endpoint, Origin: transport.Origin, PeerURI: transport.PeerURI,

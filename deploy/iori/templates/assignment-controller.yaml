@@ -105,7 +105,7 @@
     {{- if hasKey $account "installationWorkload" -}}
       {{- $installationKubeAudience = include "iori.controllerInstallationWorkloadAudience" (dict
         "account" $account "kubeMount" $kubeMount "kube" $fedKube
-        "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $availableMaterial "root" .) -}}
+        "kanameIssuer" $fedIssuer "iori" $iori "mount" $mount "materialFiles" $availableMaterial "proxyEndpoints" $baoMaterials.proxyEndpoints "root" .) -}}
       {{- $workload := get $account "installationWorkload" -}}
       {{- $ordinaryWorkloadStatus = hasKey $workload "ordinaryStatus" -}}
       {{- if hasKey $workload "nativeAdmission" -}}
@@ -581,9 +581,9 @@ spec:
                   name: {{ $material | quote }}
               {{- $baoMaterials.sources | toYaml | nindent 14 }}
         {{- if $workloadJournal }}
-        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-journal" "dsn" "dsn" "leaf" "tls-iori-postgres-workload-fence") | nindent 8 }}
+        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-journal" "dsn" "dsn") | nindent 8 }}
         {{- if $localWorkloadPlan }}
-        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-plan-journal" "dsn" "plan.dsn" "leaf" "tls-iori-postgres-workload-plan") | nindent 8 }}
+        {{- include "iori.assignmentBaoJournalVolume" (dict "name" "workload-plan-journal" "dsn" "plan.dsn") | nindent 8 }}
         {{- end }}
         {{- end }}
         - name: controller-kubernetes
@@ -849,9 +849,12 @@ spec:
   {{- range $other := $peers -}}
     {{- $otherCert := trimPrefix $prefix $other.tls.certificateFile -}}
     {{- $otherKey := trimPrefix $prefix $other.tls.keyFile -}}
-    {{- if or (eq $origin (trimSuffix ":443" $other.origin)) (eq $peer.peerUri $other.peerUri)
+    {{- $otherOrigin := trimSuffix ":443" $other.origin -}}
+    {{- $sharedProxy := and (deepEqual $peer (get $.proxyEndpoints $origin))
+                            (deepEqual $other (get $.proxyEndpoints $otherOrigin)) -}}
+    {{- if or (eq $origin $otherOrigin) (and (not $sharedProxy) (or (eq $peer.peerUri $other.peerUri)
               (eq (get $.materialFiles $certFile | toString | trim) (get $.materialFiles $otherCert | toString | trim))
-              (eq (get $.materialFiles $keyFile | toString | trim) (get $.materialFiles $otherKey | toString | trim)) -}}
+              (eq (get $.materialFiles $keyFile | toString | trim) (get $.materialFiles $otherKey | toString | trim)))) -}}
       {{- fail "assignmentController ordinaryStatus requires distinct endpoints, SPIFFE peers and client certificates and keys" -}}
     {{- end -}}
   {{- end -}}

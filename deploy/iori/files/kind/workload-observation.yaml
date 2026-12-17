@@ -1,8 +1,8 @@
 version: 1
 sampler:
   callerUris:
-    - spiffe://iori/assignment-controller/workload-observer
+    - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy
 readback:
   callerUris:
-    - spiffe://iori/api/workload-readback
-    - spiffe://iori/assignment-controller/workload-readback
+    - spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
+    - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy

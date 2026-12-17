@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -123,6 +124,16 @@ type assignmentControllerOwner struct {
 	EmbeddedWorkload    *assignmentEmbeddedWorkload `json:"embeddedWorkload,omitempty"`
 }
 
+const (
+	installationProxyServerURI      = "spiffe://iori-kind.local/owners/iori-proxy"
+	installationControllerProxyURI  = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy"
+	installationAPIProxyURI         = "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy"
+	installationProxyObserverOrigin = "https://iori-workload-observer.prt-iori.svc.cluster.local"
+	installationProxyReadbackOrigin = "https://iori-workload-readback.prt-iori.svc.cluster.local"
+	installationProxyWALOrigin      = "https://iori-wal-owner.prt-iori.svc.cluster.local"
+	installationProxyPolicyOrigin   = "https://iori-vault-projection-proof.prt-iori.svc.cluster.local"
+)
+
 type controllerEndpointPin struct {
 	Target              store.FenceTarget `json:"target"`
 	Origin              string            `json:"origin"`
@@ -131,6 +142,13 @@ type controllerEndpointPin struct {
 	JobComponentID      string            `json:"jobComponentId,omitempty"`
 	WorkloadComponentID string            `json:"workloadComponentId,omitempty"`
 	EmbeddedBinding     string            `json:"embeddedBinding,omitempty"`
+}
+
+type controllerEndpointClaims struct {
+	origins, identities map[string]bool
+	installed           bool
+	proxyLeaf           []byte
+	proxyRoots          *x509.CertPool
 }
 
 // AssignmentControllerPoll reports discovery through the optional observer and
@@ -385,6 +403,7 @@ func (cfg assignmentControllerConfig) loadEnrollments(ctx context.Context, iori 
 	}
 	identities := map[string]bool{iori.PeerURI: true, iori.ClientURI: true}
 	origins := map[string]bool{iori.Origin: true}
+	claims := &controllerEndpointClaims{origins: origins, identities: identities}
 	result := make([]assignmentcontroller.Enrollment, 0, len(cfg.Environments))
 	for _, env := range cfg.Environments {
 		enrollment := assignmentcontroller.Enrollment{Address: env.Address}
@@ -403,7 +422,7 @@ func (cfg assignmentControllerConfig) loadEnrollments(ctx context.Context, iori 
 				continue
 			}
 			if owner.EmbeddedWorkload != nil {
-				installed, err := cfg.loadEmbeddedWorkload(ctx, owner, origins, identities, nil)
+				installed, err := cfg.loadEmbeddedWorkload(ctx, owner, claims, nil)
 				if err != nil {
 					return nil, err
 				}
@@ -464,7 +483,7 @@ func (cfg assignmentControllerConfig) loadEnrollments(ctx context.Context, iori 
 			}
 			enrollment.InitialWorkloadSlot.PublishBinding = len(env.Owners) == 1 && env.Owners[0].EmbeddedWorkload != nil
 		}
-		enrollment.OrdinaryStatus, err = cfg.loadOrdinaryStatus(env, origins, identities)
+		enrollment.OrdinaryStatus, err = cfg.loadOrdinaryStatus(env, claims)
 		if err != nil {
 			return nil, err
 		}
@@ -591,13 +610,13 @@ func (cfg assignmentControllerConfig) loadEnrollments(ctx context.Context, iori 
 }
 
 func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControllerEnvironment,
-	origins, identities map[string]bool,
+	claims *controllerEndpointClaims,
 ) ([]assignmentcontroller.OrdinaryStatusProfile, error) {
 	profiles := make([]assignmentcontroller.OrdinaryStatusProfile, 0, len(env.OrdinaryStatus))
 	for _, status := range env.OrdinaryStatus {
 		budget := cfg.Timeout.Value()
 		observerTrust, readbackTrust, err := loadOrdinaryStatusTransports(status.Observer, status.Readback,
-			min(budget, 15*time.Second), budget, origins, identities)
+			min(budget, 15*time.Second), budget, claims)
 		if err != nil {
 			return nil, err
 		}
@@ -620,7 +639,7 @@ func (cfg assignmentControllerConfig) loadOrdinaryStatus(env assignmentControlle
 }
 
 func loadOrdinaryStatusTransports(observer, readback ReadOwner, observerBudget, readbackBudget time.Duration,
-	origins, identities map[string]bool,
+	claims *controllerEndpointClaims,
 ) (ownerhttp.Config, ownerhttp.Config, error) {
 	observerTrust, observerPin, err := loadControllerEndpoint(observer, observerBudget)
 	if err != nil {
@@ -630,7 +649,8 @@ func loadOrdinaryStatusTransports(observer, readback ReadOwner, observerBudget, 
 	if err != nil {
 		return ownerhttp.Config{}, ownerhttp.Config{}, err
 	}
-	if !claimControllerEndpoint(observerPin, origins, identities) || !claimControllerEndpoint(readbackPin, origins, identities) {
+	if !claims.claimProxyEndpoint(observerPin, observerTrust, installationProxyObserverOrigin) ||
+		!claims.claimProxyEndpoint(readbackPin, readbackTrust, installationProxyReadbackOrigin) {
 		return ownerhttp.Config{}, ownerhttp.Config{}, errors.New("ordinary status requires distinct observer and readback origins and mTLS identities")
 	}
 	return observerTrust, readbackTrust, nil
@@ -662,6 +682,27 @@ func bindControllerNativeSampler(bound *rolloutbridge.SampleClient, boundPin con
 		return nil, "", err
 	}
 	return combined, fmt.Sprintf("sha256:%x", sha256.Sum256(both)), nil
+}
+
+// The installed proxy can use one mTLS pair across roles with different HTTPS
+// origins. All other profiles must reserve their identities individually.
+func (c *controllerEndpointClaims) claimProxyEndpoint(pin controllerEndpointPin, trust ownerhttp.Config, origin string) bool {
+	if !c.installed || pin.Origin != origin || pin.PeerURI != installationProxyServerURI || pin.ClientURI != installationControllerProxyURI {
+		return claimControllerEndpoint(pin, c.origins, c.identities)
+	}
+	leaf := trust.ClientCertificate.Leaf.Raw
+	if c.proxyRoots == nil {
+		if !claimControllerEndpoint(pin, c.origins, c.identities) {
+			return false
+		}
+		c.proxyLeaf, c.proxyRoots = leaf, trust.RootCAs
+		return true
+	}
+	if c.origins[pin.Origin] || !bytes.Equal(c.proxyLeaf, leaf) || !c.proxyRoots.Equal(trust.RootCAs) {
+		return false
+	}
+	c.origins[pin.Origin] = true
+	return true
 }
 
 func claimControllerEndpoint(pin controllerEndpointPin, origins, identities map[string]bool) bool {

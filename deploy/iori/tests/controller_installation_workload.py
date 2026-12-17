@@ -42,7 +42,7 @@ CONFIG = {
         "accountId": "installation-account",
         "controllerId": "sva0123456789abcdefg",
         "privateAudience": issued.IORI_ORIGIN,
-        "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api-private", "controller"),
+        "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api", "controller"),
         "federatedCredential": issued.federation(kube_origin="https://kube.fixture.test", kube_issuer=API_AUDIENCE),
     },
     "accountTemplate": {
@@ -64,7 +64,7 @@ CONFIG = {
                 "planOwner": issued.peer("https://plan.fixture.test", "spiffe://fixture.test/owner/plan",
                                          "controller-plan-owner", "plan-owner-ca.crt"),
                 "wal": {"owner": issued.peer("https://iori-wal-owner.prt-iori.svc.cluster.local:443",
-                                             "spiffe://iori-kind.local/owners/iori-wal-owner", "controller-wal")},
+                                             "spiffe://iori-kind.local/owners/iori-proxy", "controller-wal")},
             },
         }],
     },
@@ -207,7 +207,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(self.material(rendered)["data"]["plan-owner-ca.crt"], issued.EXTERNAL_CA)
         volume, = [value for value in pod["volumes"] if value["name"] == "material"]
         projected = {source["secret"]["name"] for source in volume["projected"]["sources"] if "secret" in source}
-        self.assertEqual(projected, {"tls-controller", "tls-controller-wal", "tls-controller-plan-owner", "tls-workload-owner"})
+        self.assertEqual(projected, {"tls-controller", "tls-iori-controller-to-proxy-client", "tls-controller-plan-owner", "tls-workload-owner"})
         self.assertFalse(any("/secrets/" in path for path in self.server.requests))
         self.assertEqual(rendered["NetworkPolicy"]["spec"]["ingress"], [])
 
@@ -353,7 +353,7 @@ class InstallationWorkloadTests(unittest.TestCase):
             "sources": [
                 {"configMap": {"name": "iori-controller-postgres-connections", "items": [{"key": "dsn", "path": "dsn"}]}},
                 {"secret": {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-                {"secret": {"name": "tls-iori-postgres-workload-fence", "items": [
+                {"secret": {"name": fixture.CONTROLLER_POSTGRES_CERTIFICATE, "items": [
                     {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
                 ]}},
             ],
@@ -437,7 +437,7 @@ class InstallationWorkloadTests(unittest.TestCase):
             "vaultAudience": "urn:vault",
             "protectedOwnerCaFile": f"{MATERIAL}/backend-servers-ca.crt",
             "policyOwner": issued.peer(f"https://iori-vault-projection-proof.{NAMESPACE}.svc.cluster.local:443",
-                                       "spiffe://iori-kind.local/owners/iori-vault-projection-proof", "controller-plan-policy"),
+                                       "spiffe://iori-kind.local/owners/iori-proxy", "controller-plan-policy"),
         }
         preparation_inputs = {"native_values": ISSUED_NATIVE_VALUES}
         embedded["render"] = {"readOnlyRootFilesystem": True}
@@ -459,7 +459,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(plan_volume["projected"]["sources"], [
             {"configMap": {"name": "iori-controller-postgres-connections", "items": [{"key": "plan.dsn", "path": "plan.dsn"}]}},
             {"secret": {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]}},
-            {"secret": {"name": "tls-iori-postgres-workload-plan", "items": [
+            {"secret": {"name": fixture.CONTROLLER_POSTGRES_CERTIFICATE, "items": [
                 {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
             ]}},
         ])

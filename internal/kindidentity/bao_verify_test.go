@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 )
@@ -30,7 +31,7 @@ func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	}
 	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-client.ca.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt", "application-publisher-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
-		bad[key] = anchors["iori-server.ca.crt"]
+		bad[key] = anchors["backend-servers.ca.crt"]
 		if validateKindAnchors(bad, now) == nil {
 			t.Fatalf("accepted wrong CA %q", key)
 		}
@@ -170,37 +171,90 @@ func TestBaoCertificateProjection(t *testing.T) {
 	for _, name := range []string{"kyverno-admission", "kyverno-cleanup"} {
 		leaf := public[name+".crt"]
 		public[name+".crt"] += public[name+".issuer.crt"]
-		if _, err := verifiedPublications("prt-kyverno", now.Add(time.Hour), read); err == nil {
+		if _, err := verifiedPublications("prt-kyverno", "", "", now.Add(time.Hour), read); err == nil {
 			t.Fatalf("accepted a chain in the single-certificate Kyverno pair for %s", name)
 		}
 		public[name+".crt"] = leaf
 	}
 	for _, ns := range []string{"prt-iori", "prt-kaname", "prt-openbao", "prt-zot", "prt-envoy", "prt-oci-publish", "prt-cnpg", "prt-kyverno", "prt-observability"} {
-		publications, err := verifiedPublications(ns, now.Add(time.Hour), read)
+		publications, err := verifiedPublications(ns, "", "", now.Add(time.Hour), read)
 		if err != nil {
 			t.Fatal(err)
 		}
 		switch ns {
 		case "prt-iori":
 			pins := publications[ioriPublicMap]
-			if len(publications) != 3 || !validProjectionPins(publications[projectionPublicMap]) || len(pins) != 11 || !validIoriPins(pins) {
-				t.Fatal("expected seven WAL SPKIs and four public signing keys")
+			if len(publications) != 3 || !validProjectionPins(publications[projectionPublicMap]) || len(pins) != 8 || !validIoriPins(pins) {
+				t.Fatal("expected four component SPKIs and four public signing keys")
 			}
 			d5Pins := publications[d5CertificatePublicMap]
 			if len(d5Pins) != 6 || !validD5CertificatePins(d5Pins) {
 				t.Fatal("expected six D5 transport pins")
 			}
+			t.Run("Iori base verifies every installed role before publishing pins", func(t *testing.T) {
+				checksum := digest([]byte(strings.Join(ioriBaseCertificateRoles[:], "\n")))
+				projected := map[string]string{"root.crt": public["root.crt"]}
+				for _, role := range ioriBaseCertificateRoles {
+					for _, suffix := range []string{".issuer.crt", ".crt"} {
+						name := role + suffix
+						projected[name] = public[name]
+					}
+				}
+				readBase := func(name string) ([]byte, error) {
+					value, ok := projected[name]
+					if !ok {
+						return nil, errors.New("missing public file")
+					}
+					return []byte(value), nil
+				}
+				base, err := verifiedPublications(ns, ioriBaseCertificateProfile, checksum, now, readBase)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(base) != 2 || !maps.Equal(base[ioriPublicMap], pins) || !maps.Equal(base[projectionPublicMap], publications[projectionPublicMap]) {
+					t.Fatal("expected the complete Iori and projection pin inventories")
+				}
+				if _, err := verifiedPublications(ns, "", "", now, readBase); err == nil {
+					t.Fatal("full verifier accepted the base projection")
+				}
+				for missing := range projected {
+					_, err := verifiedPublications(ns, ioriBaseCertificateProfile, checksum, now, func(name string) ([]byte, error) {
+						if name == missing {
+							return nil, errors.New("missing public file")
+						}
+						return readBase(name)
+					})
+					if err == nil {
+						t.Errorf("base published pins without %s", missing)
+					}
+				}
+				for _, test := range []struct{ ns, profile, checksum string }{
+					{ns, ioriBaseCertificateProfile, ""},
+					{ns, ioriBaseCertificateProfile, digest([]byte("different allowlist"))},
+					{"prt-openbao", ioriBaseCertificateProfile, checksum},
+					{ns, "unknown", checksum},
+				} {
+					if _, err := verifiedPublications(test.ns, test.profile, test.checksum, now, func(name string) ([]byte, error) {
+						t.Fatalf("invalid profile tried to read %s", name)
+						return nil, nil
+					}); err == nil {
+						t.Errorf("accepted invalid profile or allowlist in %s", test.ns)
+					}
+				}
+			})
 			wrongD5 := maps.Clone(d5Pins)
 			wrongD5["d5-signer-wal.spki.sha256"] = wrongD5["d5-reference-wal.spki.sha256"]
 			if validD5CertificatePins(wrongD5) {
 				t.Fatal("accepted the same key for distinct D5 transport identities")
 			}
 			for _, change := range []func(map[string]string){
-				func(m map[string]string) { delete(m, "controller-wal.spki.sha256") },
+				func(m map[string]string) { delete(m, "iori-controller-to-proxy-client.spki.sha256") },
 				func(m map[string]string) { m["unrelated"] = "unexpected" },
 				func(m map[string]string) { m["delivery-proof.ed25519"] = m["workload-owner.ed25519"] },
 				func(m map[string]string) { m["delivery-proof.ed25519"] = "not-a-public-key" },
-				func(m map[string]string) { m["controller-wal.spki.sha256"] = m["proof-to-wal.spki.sha256"] },
+				func(m map[string]string) {
+					m["iori-controller-to-proxy-client.spki.sha256"] = m["iori-proxy-internal-client.spki.sha256"]
+				},
 			} {
 				bad := maps.Clone(pins)
 				change(bad)
@@ -245,16 +299,16 @@ func TestBaoCertificateProjection(t *testing.T) {
 		t.Fatal("accepted a certificate from a different role, issuer or validity period")
 	}
 	public["application-publisher-server.crt"] = sharedPublisherServer
-	if _, err := verifiedPublications("prt-oci-publish", now, read); err == nil {
+	if _, err := verifiedPublications("prt-oci-publish", "", "", now, read); err == nil {
 		t.Fatal("published a signing key shared with the TLS server")
 	}
 	public["application-publisher.crt"] = string(carrier)
-	if publications, err := verifiedPublications("prt-oci-publish", now, read); err == nil || len(publications) != 0 {
+	if publications, err := verifiedPublications("prt-oci-publish", "", "", now, read); err == nil || len(publications) != 0 {
 		t.Fatal("published the carrier signer's key for application images")
 	}
 	public["kaname-internal.issuer.crt"] = public["kaname-login-edge.issuer.crt"]
 	for _, ns := range []string{"prt-iori", "foreign"} {
-		if _, err := verifyBaoCertificates(ns, now, read); err == nil {
+		if _, err := verifiedPublications(ns, "", "", now, read); err == nil {
 			t.Fatalf("wrong boundary accepted for %s", ns)
 		}
 	}

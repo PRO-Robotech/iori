@@ -179,8 +179,8 @@ def verify_openbao_tls(root):
     schema.write_text(json.dumps(parameters))
 
     namespace = "prt-openbao"
-    name = "iori-kind-openbao"
-    issuer = f"{name}-ca"
+    name = "tls-openbao-bootstrap-server"
+    issuer = "iori-kind-openbao-ca"
     tls = "openbao-tls"
     dns = {"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"}
     all_certificates = render("iori-kind-certificates", declarations, "-n", namespace)

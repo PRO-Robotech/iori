@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apiruntime"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -80,5 +81,61 @@ func TestInstalledVaultProjectionAuthorityUsesDedicatedListener(t *testing.T) {
 	optional, _, err := (Config{}).loadVaultProjectionAuthority(apiruntime.Config{})
 	if err != nil || optional != nil {
 		t.Fatal("optional projection authority enabled itself")
+	}
+}
+
+func TestKindVaultProjectionAuthoritySharesOnlyInstalledAPIEdge(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	ca, key := writeTLSFiles(t, dir)
+	server := effectTestCertificate(t, dir, ca, key, "projection", "spiffe://iori-kind.local/owners/iori-api-projection",
+		x509.ExtKeyUsageServerAuth, 41)
+	edge := effectTestCertificate(t, dir, ca, key, "api-edge", kindKanameAPIEdgeURI, x509.ExtKeyUsageClientAuth, 42)
+	profile := VaultProjectionAuthorityConfig{
+		Listen:     ControllerListener{Address: ":11443", CertificateFile: server.CertificateFile, KeyFile: server.KeyFile, ClientCAFile: ca},
+		CallerURIs: []string{"spiffe://iori-kind.local/projector/reconciler"},
+		Projects:   []vaultgrant.RoleProject{},
+		Timeout:    Duration(time.Second),
+		Kaname:     KanameScopedPeer{Address: kindKanameInternal + ":9091", PeerURI: kindKanameServerURI, TLS: edge},
+	}
+	admission, err := (KanameAdmission{
+		TLS: edge, IAMAddress: profile.Kaname.Address,
+		IntrospectionURL: "https://" + kindKanameInternal + ":9097/internal/tokens/introspect",
+	}).load("https://kaname.prt-kaname.svc.cluster.local:9096")
+	if err != nil {
+		t.Fatal(err)
+	}
+	installed := apiruntime.Config{PublicKaname: admission, PrivateKaname: admission}
+	installed.Vault.Protected = &apiruntime.ProtectedVaultConfig{Admission: admission}
+	installed.Vault.Transport.AuthMode = vaultkv.AuthProtectedOAuth
+	if _, _, err := (Config{VaultProjectionAuthority: &profile}).loadVaultProjectionAuthority(installed); err != nil {
+		t.Fatalf("installed API edge sharing: %v", err)
+	}
+	secondLeaf, err := effectTestCertificate(t, dir, ca, key, "other-api-edge", kindKanameAPIEdgeURI, x509.ExtKeyUsageClientAuth, 43).Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name string
+		edit func(*access.KanameConfig, *KanameScopedPeer)
+	}{
+		{"other leaf with same URI", func(a *access.KanameConfig, _ *KanameScopedPeer) { a.TLSConfig = secondLeaf }},
+		{"other IAM endpoint", func(a *access.KanameConfig, _ *KanameScopedPeer) { a.IAMAddress = "other.test:9091" }},
+		{"other introspection endpoint", func(a *access.KanameConfig, _ *KanameScopedPeer) {
+			a.IntrospectionURL = "https://other.test:9097/internal/tokens/introspect"
+		}},
+		{"other server anchor", func(a *access.KanameConfig, _ *KanameScopedPeer) {
+			a.TLSConfig = a.TLSConfig.Clone()
+			a.TLSConfig.RootCAs = x509.NewCertPool()
+		}},
+		{"other server identity", func(_ *access.KanameConfig, p *KanameScopedPeer) { p.PeerURI = "spiffe://kaname.local/other" }},
+		{"dedicated revocation identity", func(a *access.KanameConfig, _ *KanameScopedPeer) { a.RevocationTLSConfig = a.TLSConfig }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bad, config := installed, profile
+			test.edit(&bad.PublicKaname, &config.Kaname)
+			if _, _, err := (Config{VaultProjectionAuthority: &config}).loadVaultProjectionAuthority(bad); err == nil {
+				t.Fatal("projection IAM accepted overlapping identities")
+			}
+		})
 	}
 }

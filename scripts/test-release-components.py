@@ -36,7 +36,7 @@ V52_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V54_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.13.tgz"
 V55_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.14.tgz"
 V56_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.15.tgz"
-V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.17.tgz"
+V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.18.tgz"
 KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
 KANAME_RUNTIME_PATCH = "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
@@ -1931,6 +1931,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertNotIn("SHA256SUMS", body)
         self.assertIn("--timeout 15m iori-kyverno helm/kyverno-", body)
         self.assertIn(f" kaname helm/{Path(V57_KANAME_INSTALLATION).name} ", body)
+        self.assertEqual(body.count("--set-string certificateProfile=iori-base"), 1)
+        self.assertIn("bao-certificates helm/bao-certificates -n prt-iori --set-string certificateProfile=iori-base ", body)
+        self.assertTrue((self.bundle / "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/iori-base.yaml").is_file())
         for variable, image in HELM_INVENTORY["KIND_IMAGES"].items():
             digest = self.metadata["components"][image]["digest"]
             self.assertEqual(body.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)

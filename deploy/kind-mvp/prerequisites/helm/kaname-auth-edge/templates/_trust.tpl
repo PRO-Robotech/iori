@@ -18,7 +18,8 @@
 {{- end -}}
 
 {{- define "kaname-auth-edge.checkCertificate" -}}
-{{- $name := printf "tls-%s" .role -}}
+{{- $secretName := printf "tls-%s" .role -}}
+{{- $name := default $secretName .certificateName -}}
 {{- $issuer := printf "bao-%s" .role -}}
 {{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name | default dict -}}
 {{- $meta := $certificate.metadata | default dict -}}
@@ -31,7 +32,7 @@
                 (eq (get $labels "app.kubernetes.io/managed-by") "Helm")
                 (eq (get $annotations "meta.helm.sh/release-name") "bao-certificates")
                 (eq (get $annotations "meta.helm.sh/release-namespace") "prt-kaname")
-                (eq $spec.secretName $name) (eq $issuerRef.name $issuer)
+                (eq $spec.secretName $secretName) (eq $issuerRef.name $issuer)
                 (eq $issuerRef.kind "Issuer") (eq $issuerRef.group "cert-manager.io")
                 (has .usage ($spec.usages | default list))) -}}
   {{- fail (printf "Auth Edge requires the bao-certificates Certificate prt-kaname/%s for its exact Secret, Issuer and usage." $name) -}}

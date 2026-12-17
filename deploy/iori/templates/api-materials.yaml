@@ -35,13 +35,23 @@
   {{- end }}
   {{- $peer := get $owner "peerUri" }}
   {{- $nativeFence := get $nativeWorkloads "fence" | default dict }}
-  {{- if not (and (kindIs "string" $peer) (le (len $peer) 2048)
-                  (regexMatch `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` $peer)
-                  (not (regexMatch `/\.{1,2}(/|$)` $peer)) (ne $peer (get $nativeFence "peerUri"))) }}
-    {{- fail "API initialWorkloadReadback requires a canonical SPIFFE peer distinct from the native workload fence" }}
-  {{- end }}
   {{- $mount := "/var/run/iori/api/" }}
   {{- $fenceTLS := get $nativeFence "tls" | default dict }}
+  {{- $proxyURI := "spiffe://iori-kind.local/owners/iori-proxy" }}
+  {{- $expectedReadbackTLS := dict "caFile" (printf "%sworkload-status-ca.crt" $mount)
+                            "certificateFile" (printf "%sworkload-readback-client.crt" $mount)
+                            "keyFile" (printf "%sworkload-readback-client.key" $mount) }}
+  {{- $expectedFenceTLS := dict "caFile" (printf "%sbackend-servers-ca.crt" $mount)
+                         "certificateFile" (printf "%sapi-to-fence.crt" $mount) "keyFile" (printf "%sapi-to-fence.key" $mount) }}
+  {{- $sharedProxy := and $api.baoCertificates.enabled (eq .Release.Name "iori") (eq .Release.Namespace "prt-iori")
+                          (eq $peer $proxyURI) (eq (get $nativeFence "peerUri") $proxyURI)
+                          (not (hasKey $nativeFence "origin")) (deepEqual $owner.tls $expectedReadbackTLS)
+                          (deepEqual $fenceTLS $expectedFenceTLS) }}
+  {{- if not (and (kindIs "string" $peer) (le (len $peer) 2048)
+                  (regexMatch `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` $peer)
+                  (not (regexMatch `/\.{1,2}(/|$)` $peer)) (or $sharedProxy (ne $peer (get $nativeFence "peerUri")))) }}
+    {{- fail "API initialWorkloadReadback requires a canonical SPIFFE peer distinct from the native workload fence" }}
+  {{- end }}
   {{- $readbackFiles := deepCopy $files }}
   {{- range $stem, $role := (include "iori.apiBaoLeaves" . | fromJson) }}
     {{- range $suffix := list ".key" ".crt" }}
@@ -57,7 +67,7 @@
       {{- fail "API initialWorkloadReadback TLS files must be in the read-only API materials" }}
     {{- end }}
     {{- $existing := get $fenceTLS $key }}
-    {{- if and (ne $key "caFile") (kindIs "string" $existing) (hasPrefix $mount $existing)
+    {{- if and (not $sharedProxy) (ne $key "caFile") (kindIs "string" $existing) (hasPrefix $mount $existing)
                 (eq (get $readbackFiles (trimPrefix $mount $path)) (get $readbackFiles (trimPrefix $mount $existing))) }}
       {{- fail "API initialWorkloadReadback requires a client certificate and key separate from the native workload fence" }}
     {{- end }}
@@ -90,10 +100,14 @@
     {{- $uris := include "iori.workloadGuardReaderURIs" . | fromJson }}
     {{- $otherCallers := concat (list (get $nativeWorkloads "callerUri") (get $nativeWorkloads "proofCallerUri"))
              (dig "vaultProjectionAuthority" "callerUris" (list) $config) }}
-    {{- if or (has $uris.plan $otherCallers) (has $uris.target $otherCallers) }}
+    {{- $sameProxy := and (eq $uris.target "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api") (eq $uris.target $nativeWorkloads.proofCallerUri)
+                         (ne $uris.target $nativeWorkloads.callerUri) }}
+    {{- if or (has $uris.plan $otherCallers) (and (has $uris.target $otherCallers) (not $sameProxy)) }}
       {{- fail "proxy.workloadGuard runtime readers require identities separate from existing API projection callers" }}
     {{- end }}
-    {{- $_ := set $nativeWorkloads "runtimeCallerUri" $uris.target }}
+    {{- if not $sameProxy }}
+      {{- $_ := set $nativeWorkloads "runtimeCallerUri" $uris.target }}
+    {{- end }}
   {{- end }}
   {{- $workloadEnrollment := dig "runtime" "workloadEnrollment" (dict) $config }}
   {{- $proxy := .Values.proxy.fence }}

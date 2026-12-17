@@ -61,7 +61,9 @@ func TestInstallationObservationUsesSeparateMTLSListeners(t *testing.T) {
 		Observer: ReadOwner{Origin: "https://" + sampleSocket.Addr().String(), PeerURI: "spiffe://test.iori/proxy/sampler", TLS: samplerClient},
 		Readback: ReadOwner{Origin: "https://" + readSocket.Addr().String(), PeerURI: "spiffe://test.iori/proxy/readback", TLS: readbackClient},
 	}
-	observerTrust, readbackTrust, err := status.loadTransports(readBudget, make(map[string]bool), make(map[string]bool))
+	observerTrust, readbackTrust, err := status.loadTransports(readBudget, &controllerEndpointClaims{
+		origins: make(map[string]bool), identities: make(map[string]bool), installed: true,
+	})
 	if err != nil || observerTrust.Timeout != installationOrdinarySampleClientTimeout || readbackTrust.Timeout != readBudget {
 		t.Fatalf("configuration yielded observer RPC=%v, readback RPC=%v, error=%v",
 			observerTrust.Timeout, readbackTrust.Timeout, err)
@@ -123,5 +125,68 @@ func TestInstallationObservationUsesSeparateMTLSListeners(t *testing.T) {
 	cfg.Readback.Listen.CertificateFile, cfg.Readback.Listen.KeyFile = cfg.Sampler.Listen.CertificateFile, cfg.Sampler.Listen.KeyFile
 	if _, _, _, _, err := cfg.openListeners(time.Second); err == nil {
 		t.Fatal("configuration accepted a shared listener identity")
+	}
+}
+
+func TestInstalledObservationSharesProxyTLSWithRoleSpecificCallers(t *testing.T) {
+	dir := protectedFixtureDir(t)
+	serverCA, serverCAKey := writeTLSFiles(t, dir)
+	clientDir := protectedFixtureDir(t)
+	clientCA, clientCAKey := writeTLSFiles(t, clientDir)
+	proxy := effectTestCertificate(t, dir, serverCA, serverCAKey, "proxy", installationProxyServerURI, x509.ExtKeyUsageServerAuth, 2)
+	otherProxy := effectTestCertificate(t, dir, serverCA, serverCAKey, "other-proxy", installationProxyServerURI, x509.ExtKeyUsageServerAuth, 3)
+	cfg := installationObservationConfiguration{
+		Sampler: installationObservationListener{CallerURIs: []string{installationControllerProxyURI}, Listen: ControllerListener{
+			Address: ":17443", CertificateFile: proxy.CertificateFile, KeyFile: proxy.KeyFile, ClientCAFile: clientCA,
+		}},
+		Readback: installationObservationListener{CallerURIs: []string{installationAPIProxyURI, installationControllerProxyURI}, Listen: ControllerListener{
+			Address: ":18443", CertificateFile: proxy.CertificateFile, KeyFile: proxy.KeyFile, ClientCAFile: clientCA,
+		}},
+	}
+	sample, readback, peers, identities, err := cfg.openListeners(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(peers) != 2 || len(identities) != 1 {
+		t.Fatalf("shared listener material reserved %d callers and %d certificates", len(peers), len(identities))
+	}
+	for n, tc := range []struct {
+		uri     string
+		sampler bool
+	}{
+		{installationControllerProxyURI, true},
+		{installationAPIProxyURI, false},
+	} {
+		credential := effectTestCertificate(t, clientDir, clientCA, clientCAKey, "caller-"+filepath.Base(tc.uri), tc.uri, x509.ExtKeyUsageClientAuth, int64(n+10))
+		trust, err := credential.Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf := trust.Certificates[0].Leaf
+		state := tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}, PeerCertificates: []*x509.Certificate{leaf}}
+		if err := sample.TLSConfig.VerifyConnection(state); (err == nil) != tc.sampler {
+			t.Fatalf("sampler caller %s: %v", tc.uri, err)
+		}
+		if err := readback.TLSConfig.VerifyConnection(state); err != nil {
+			t.Fatalf("readback caller %s: %v", tc.uri, err)
+		}
+	}
+	for name, edit := range map[string]func(*installationObservationConfiguration){
+		"different leaf": func(c *installationObservationConfiguration) {
+			c.Readback.Listen.CertificateFile, c.Readback.Listen.KeyFile = otherProxy.CertificateFile, otherProxy.KeyFile
+		},
+		"different CA": func(c *installationObservationConfiguration) { c.Readback.Listen.ClientCAFile = serverCA },
+		"another port": func(c *installationObservationConfiguration) { c.Readback.Listen.Address = ":19443" },
+		"another caller": func(c *installationObservationConfiguration) {
+			c.Readback.CallerURIs = []string{"spiffe://test.iori/unrelated", installationControllerProxyURI}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := cfg
+			edit(&changed)
+			if _, _, _, _, err := changed.openListeners(time.Second); err == nil {
+				t.Fatal("listener accepted shared material outside its installed proxy profile")
+			}
+		})
 	}
 }

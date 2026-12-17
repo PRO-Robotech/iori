@@ -49,12 +49,13 @@ def pem(label):
     return f"-----BEGIN CERTIFICATE-----\n{label}\n-----END CERTIFICATE-----\n"
 
 
-def certificate(role, usages, **fields):
-    name = f"tls-{role}"
+def certificate(role, usages, *, certificate_name=None, **fields):
+    secret_name = f"tls-{role}"
+    name = certificate_name or secret_name
     return {
         "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
         "metadata": {"name": name, "namespace": "prt-kaname", "uid": "fixture-certificate", "generation": 1},
-        "spec": {"secretName": name, "usages": usages,
+        "spec": {"secretName": secret_name, "usages": usages,
                  "issuerRef": {"group": "cert-manager.io", "kind": "Issuer", "name": f"bao-{role}"}, **fields},
         "status": {"notBefore": "2000-01-01T00:00:00Z", "notAfter": "2099-01-01T00:00:00Z",
                    "conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]},
@@ -112,7 +113,8 @@ def fixture_documents():
             uris=["spiffe://kaname.local/ns/prt-kaname/sa/kaname"]),
         f"{CERTIFICATE}/tls-kaname-client": certificate("kaname-client", ["digital signature", "client auth"],
             uris=["spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"]),
-        f"{CERTIFICATE}/tls-kaname-login-edge": certificate("kaname-login-edge", ["digital signature", "client auth"],
+        f"{CERTIFICATE}/tls-envoy-to-kaname-client": certificate("kaname-login-edge", ["digital signature", "client auth"],
+            certificate_name="tls-envoy-to-kaname-client",
             uris=["spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"]),
         f"{CERTIFICATE}/tls-kaname-bootstrap-signer": certificate("kaname-bootstrap-signer", ["digital signature"],
             privateKey={"algorithm": "ECDSA", "size": 256, "encoding": "PKCS8", "rotationPolicy": "Never"}),
@@ -122,8 +124,9 @@ def fixture_documents():
     documents[f"{CERTIFICATE}/tls-kaname-postgres-server"] = certificate(
         "kaname-postgres-server", ["digital signature", "server auth"], dnsNames=postgres_dns)
     for role, name in POSTGRES_CERTS.items():
-        documents[f"{CERTIFICATE}/tls-kaname-postgres-{role}"] = certificate(
-            f"kaname-postgres-{role}", ["digital signature", "client auth"], commonName=name)
+        certificate_name = f"tls-kaname-to-postgres-{role}-client"
+        documents[f"{CERTIFICATE}/{certificate_name}"] = certificate(
+            f"kaname-postgres-{role}", ["digital signature", "client auth"], certificate_name=certificate_name, commonName=name)
     return documents
 
 
@@ -437,7 +440,7 @@ class KindBaoTest(unittest.TestCase):
                 rendered = self.render("--set-string", setting)
                 self.assertNotEqual(rendered.returncode, 0)
                 self.assertIn(message, rendered.stderr)
-        self.server.docs[f"{CERTIFICATE}/tls-kaname-postgres-runtime"]["spec"]["commonName"] = "kaname_migrator"
+        self.server.docs[f"{CERTIFICATE}/tls-kaname-to-postgres-runtime-client"]["spec"]["commonName"] = "kaname_migrator"
         rendered = self.render()
         self.assertNotEqual(rendered.returncode, 0)
         self.assertIn("wrong PostgreSQL role identity", rendered.stderr)

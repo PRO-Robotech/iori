@@ -25,6 +25,17 @@ REVISION = "a" * 40
 UID = "10000000-1234-4234-8234-000000000000"
 KIND_RUNTIME_SECRET = "iori-kind-runtime"
 ADAPTER_CONNECTIONS = "iori-postgres-adapter-connections"
+CONTROLLER_POSTGRES_CERTIFICATE = "tls-iori-controller-to-postgres-client"
+PROXY_POSTGRES_CERTIFICATE = "tls-iori-proxy-to-postgres-client"
+POSTGRES_COMPONENT_LOGINS = {
+    "iori-controller": ("iori_controller", ("iori_workload_fence", "iori_workload_plan")),
+    "iori-proxy": ("iori_proxy", (
+        "iori_vault_projection_proof", "iori_vault_route", "iori_vault_workload_guard",
+        "iori_workload_fence_reader", "iori_workload_readback",
+    )),
+}
+POSTGRES_ORDER_LOGINS = {"iori_db_order_installer", "iori_db_order_reader", "iori_db_order_lease",
+                         "iori_db_order_lease_manager"}
 OPENBAO_KEY_DIR = "/var/run/iori/openbao-keys"
 OPENBAO_CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 ZOT_CA_PATH = "/api/v1/namespaces/prt-zot/configmaps/zot-ca"
@@ -43,6 +54,15 @@ KANAME_JWKS = "https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-k
 API = "https://iori-api-projection.prt-iori.svc.cluster.local:11443"
 WAL = "https://iori-wal-owner.prt-iori.svc.cluster.local:443"
 DOMAIN = "spiffe://iori-kind.local"
+SERVICE_ID = f"{DOMAIN}/ns/{NAMESPACE}/sa"
+API_SERVER_URI = f"{DOMAIN}/owners/iori-api"
+PROXY_SERVER_URI = f"{DOMAIN}/owners/iori-proxy"
+API_TO_PROXY_URI = f"{SERVICE_ID}/iori-api-to-proxy"
+CONTROLLER_TO_PROXY_URI = f"{SERVICE_ID}/iori-controller-to-proxy"
+ACL_TO_PROXY_URI = f"{SERVICE_ID}/iori-acl-controller-to-proxy"
+ACL_TO_API_URI = f"{SERVICE_ID}/iori-acl-controller-to-api"
+PROXY_INTERNAL_URI = f"{SERVICE_ID}/iori-proxy-internal"
+PROXY_TO_API_URI = f"{SERVICE_ID}/iori-proxy-to-api"
 PROJECTION_RECEIPT = "openbao-iori-projection-cert-profile"
 JWT_BOOTSTRAP_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-iori-jwt-bootstrap"
 
@@ -244,6 +264,22 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn("zot-password", material)
         self.assertNotIn("zot-registry-token", material)
         self.assertEqual(sources.count(ZOT_TOKEN), 1)
+
+    def projected_files(self, sources):
+        files = {}
+        for source in sources:
+            (kind, ref), = source.items()
+            if kind in {"secret", "configMap"}:
+                for item in ref.get("items", ()):
+                    path = item["path"]
+                    self.assertNotIn(path, files)
+                    files[path] = kind, ref["name"], item["key"]
+        return files
+
+    def assert_tls_aliases(self, files, secret, *stems):
+        for stem in stems:
+            self.assertEqual(files[f"{stem}.crt"], ("secret", secret, "tls.crt"))
+            self.assertEqual(files[f"{stem}.key"], ("secret", secret, "tls.key"))
 
     def test_consolidated_listeners_preserve_scope_and_credentials(self):
         docs = self.render(provider_values())
@@ -476,7 +512,7 @@ class ProxyRenderTests(unittest.TestCase):
             "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
             "metadata": {"name": "bao-certificates-trust", "namespace": NAMESPACE,
                          "labels": {"app.kubernetes.io/managed-by": "Helm"}},
-            "data": {"wal-client.ca.crt": "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jYQ==\n-----END CERTIFICATE-----\n"},
+            "data": {"proxy-client.ca.crt": "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jYQ==\n-----END CERTIFICATE-----\n"},
         }, "bao-certificates")
 
     def install_wal_fixture(self, vault=False, workload_contracts=False, workload_guard=False, owner="iori-proxy"):
@@ -588,14 +624,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(init["owner"], "iori_migrate")
         managed = {role["name"]: role for role in spec["managed"]["roles"]}
         self.assertEqual(managed["iori_api"]["inRoles"], ["iori_runtime"])
-        cleartext, certificate, fallback, replication = spec["postgresql"]["pg_hba"]
-        self.assertEqual(cleartext, "hostnossl all all all reject")
-        kind, database, members, address, method = certificate.split()
-        self.assertEqual((kind, database, address, method), ("hostssl", "iori", "all", "cert"))
-        self.assertEqual(set(members.split(",")), {"iori_migrate", *managed,
-            "iori_db_order_installer", "iori_db_order_reader", "iori_db_order_lease", "iori_db_order_lease_manager"})
-        self.assertEqual(fallback, "host all all all reject")
-        self.assertEqual(replication, "host replication all all reject")
+        self.assert_postgres_certificate_access(spec, POSTGRES_ORDER_LOGINS)
         for role in managed.values():
             self.assertTrue(role["disablePassword"])
             self.assertNotIn("passwordSecret", role)
@@ -638,6 +667,42 @@ class ProxyRenderTests(unittest.TestCase):
             "superuser": False, "createdb": False, "createrole": False, "replication": False, "bypassrls": False,
             "disablePassword": True})
 
+    def assert_postgres_certificate_access(self, spec, order_logins):
+        postgres = spec["postgresql"]
+        logins = {role["name"] for role in spec["managed"]["roles"]}
+        direct_logins = logins | order_logins | {"iori_migrate"}
+        expected_hba = []
+        expected_ident = []
+        expected_selectors = []
+        for component, (subject, users) in POSTGRES_COMPONENT_LOGINS.items():
+            active = [user for user in users if user in logins]
+            if not active:
+                continue
+            address = "${podselector:" + component + "}"
+            expected_hba.append(f"hostssl iori {','.join(active)} {address} cert map={subject}")
+            expected_ident.extend(f"{subject} {subject} {user}" for user in active)
+            expected_selectors.append({"name": component, "selector": {"matchLabels": {
+                "app.kubernetes.io/name": component, "app.kubernetes.io/instance": component,
+            }}})
+            direct_logins.difference_update(active)
+        if "iori_vault_projection_proof" in logins:
+            expected_hba.append("hostssl iori iori_vault_projection_proof ${podselector:iori-vault-projection-proof} cert")
+            expected_selectors.append({"name": "iori-vault-projection-proof", "selector": {"matchLabels": {
+                "app.kubernetes.io/name": "iori-vault-projection-owner",
+                "app.kubernetes.io/instance": "iori-vault-projection-proof",
+                "app.kubernetes.io/component": "vault-projection-proof",
+            }}})
+        cleartext, *component_rules, direct, fallback, replication = postgres["pg_hba"]
+        self.assertEqual(cleartext, "hostnossl all all all reject")
+        self.assertEqual(component_rules, expected_hba)
+        kind, database, members, address, method = direct.split()
+        self.assertEqual((kind, database, address, method), ("hostssl", "iori", "all", "cert"))
+        self.assertEqual(set(members.split(",")), direct_logins)
+        self.assertEqual(fallback, "host all all all reject")
+        self.assertEqual(replication, "host replication all all reject")
+        self.assertEqual(postgres.get("pg_ident", []), expected_ident)
+        self.assertEqual(spec.get("podSelectorRefs", []), expected_selectors)
+
     def assert_installed_postgres(self, files, sources, role, path, mount, leaf="postgres-client"):
         user = "iori_" + role.replace("-", "_")
         address = urlsplit(files[path])
@@ -646,7 +711,9 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(parse_qs(address.query), {
             "sslmode": ["verify-full"], "sslcert": [f"{mount}/{leaf}.crt"], "sslkey": [f"{mount}/{leaf}.key"],
         })
-        self.assertIn({"secret": {"name": f"tls-iori-postgres-{role}", "items": [
+        certificate = ("tls-iori-postgres-vault-projection-reconcile" if role == "vault-projection-reconcile"
+                       else PROXY_POSTGRES_CERTIFICATE)
+        self.assertIn({"secret": {"name": certificate, "items": [
             {"key": "tls.crt", "path": leaf + ".crt"}, {"key": "tls.key", "path": leaf + ".key"},
         ]}}, sources)
         self.assertIn({"configMap": {"name": "bao-certificates-trust",
@@ -656,7 +723,7 @@ class ProxyRenderTests(unittest.TestCase):
         key = f"{connection}.dsn"
         expected = [
             {"configMap": {"name": ADAPTER_CONNECTIONS, "items": [{"key": key, "path": path}]}},
-            {"secret": {"name": f"tls-{user.replace('_', '-').replace('iori-', 'iori-postgres-', 1)}", "items": [
+            {"secret": {"name": PROXY_POSTGRES_CERTIFICATE, "items": [
                 {"key": "tls.crt", "path": f"{leaf}.crt"}, {"key": "tls.key", "path": f"{leaf}.key"},
             ]}},
         ]
@@ -700,25 +767,26 @@ class ProxyRenderTests(unittest.TestCase):
                "revisionDigest": annotations["iori.pro-robotech.io/jwt-revision-digest"]}
         vault = {"origin": OPENBAO, "kvMount": "iori-kv", "openBao": jwt,
                  "profileDigest": annotations["iori.pro-robotech.io/openbao-profile-digest"]}
-        wal = {"profile": "kind-single-node", "owner": {"origin": WAL, "peerUri": DOMAIN + "/owners/iori-wal-owner"}}
+        wal = {"profile": "kind-single-node", "owner": {"origin": WAL, "peerUri": PROXY_SERVER_URI}}
         signer = {"issuer": "iori-projection-proof", "keyId": "installation-v1"}
         route = {
             "version": 1, "installationId": "iori-mvp", "vault": vault, "wal": wal, "kanameIssuer": KANAME,
+            "callerUri": API_TO_PROXY_URI,
             "kaname": {"iamAddress": "kaname-internal.prt-kaname.svc.cluster.local:9091", "audience": OPENBAO,
                        "introspectionUrl": "https://kaname-internal.prt-kaname.svc.cluster.local:9097/internal/tokens/introspect"},
             "proof": {"key": {"publicKey": pins["api-route-proof.ed25519"]}},
-            "projection": {"owner": {"origin": "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443"},
+            "projection": {"owner": {"origin": "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443",
+                                     "peerUri": PROXY_SERVER_URI},
                            "key": {**signer, "publicKey": pins["vault-projection-proof-signing.ed25519"]}},
         }
         values["vaultRoute"] = {
             "enabled": True, "image": IMAGE, "sourceRevision": REVISION, "configurationJSON": json.dumps(route),
         }
         values["api"].update(baoCertificates={"enabled": True}, generateRuntimeKeys=True, replicas=2)
-        values["walOwner"]["allowedCallers"] = {}
-        values["walOwner"]["allowedCallers"]["vaultRoute"] = {
-            "uri": f"{DOMAIN}/ns/{NAMESPACE}/sa/iori-vault-route",
-            "spkiSha256": pins["route-to-wal.spki.sha256"],
-        }
+        values["walOwner"]["allowedCallers"] = {"proxy": {
+            "uri": PROXY_INTERNAL_URI,
+            "spkiSha256": pins["iori-proxy-internal-client.spki.sha256"],
+        }}
         return values
 
     def install_vault_fixture(self, workload_contracts=True, workload_guard=False):
@@ -727,18 +795,16 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_oauth_fixture(workload_contracts=workload_contracts, workload_guard=workload_guard)
         pins = self.server.documents[PUBLIC_PINS]["data"]
         route = json.loads(values["vaultRoute"]["configurationJSON"])
-        for role, leaf in (("projectionProof", "proof-to-wal"), ("projectionReconciler", "reconcile-to-wal")):
-            suffix = leaf.removesuffix("-to-wal")
-            values["walOwner"]["allowedCallers"][role] = {
-                "uri": f"{DOMAIN}/ns/{NAMESPACE}/sa/iori-vault-projection-{suffix}", "spkiSha256": pins[f"{leaf}.spki.sha256"],
-            }
+        values["walOwner"]["allowedCallers"]["projectionReconciler"] = {
+            "uri": ACL_TO_PROXY_URI, "spkiSha256": pins["iori-acl-controller-to-proxy-client.spki.sha256"],
+        }
         projection = {"enabled": True, "image": "fixture.test/iori-vault-projection-owner@sha256:" + "f" * 64,
                       "sourceRevision": REVISION}
         for mode in ("proof", "reconcile"):
             config = {"version": 1, "installationId": "iori-mvp", "timeout": "3s", "vault": route["vault"], "wal": route["wal"],
-                      "candidateAuthority": {"origin": API, "peerUri": DOMAIN + "/owners/iori-api-projection"}}
+                      "candidateAuthority": {"origin": API, "peerUri": API_SERVER_URI}}
             if mode == "proof":
-                config["proof"] = {"callers": [DOMAIN + "/api/vault-projection-proof"],
+                config["proof"] = {"callers": [API_TO_PROXY_URI, PROXY_INTERNAL_URI],
                                    "audience": "iori-kind-vault-projection", "signingKey": {
                                        key: route["projection"]["key"][key] for key in ("issuer", "keyId")
                                    }}
@@ -750,8 +816,8 @@ class ProxyRenderTests(unittest.TestCase):
         api = json.loads(files["config.json"])
         api["runtime"]["workloadEnrollment"] = {"clusterId": values["proxy"]["fence"]["clusterId"]}
         api["vaultProjectionAuthority"] = {"nativeWorkloads": {
-            "callerUri": DOMAIN + "/ns/prt-iori/sa/iori-acl-runtime-reader",
-            "proofCallerUri": DOMAIN + "/ns/prt-iori/sa/iori-proof-runtime-reader",
+            "callerUri": ACL_TO_API_URI,
+            "proofCallerUri": PROXY_TO_API_URI,
         }}
         files["config.json"] = json.dumps(api)
         return values
@@ -817,7 +883,7 @@ class ProxyRenderTests(unittest.TestCase):
         config = {"version": 1, "installationId": "iori-mvp", "coldStart": True, "pollInterval": "5s", "timeout": "3s",
                   "environments": [], "projectTemplates": [], "iori": {
             "accountId": account_id, "controllerId": controller_id, "privateAudience": issued.IORI_ORIGIN,
-            "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api-private", "controller"),
+            "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api", "controller"),
             "federatedCredential": issued.federation(),
         }}
         values["assignmentController"] = {
@@ -879,14 +945,14 @@ class ProxyRenderTests(unittest.TestCase):
 
         reader = refs("material", "secret")
         genesis = refs("genesis-material", "secret")
-        self.assertEqual(reader["tls-wal-owner"], [
+        self.assertEqual(reader["tls-iori-proxy-server"], [
             {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
         ])
-        self.assertNotIn("tls-wal-owner", genesis)
+        self.assertNotIn("tls-iori-proxy-server", genesis)
         self.assertNotIn("tls-iori-postgres-wal-genesis-consumer", reader)
         self.assertIn("tls-iori-postgres-wal-genesis-consumer", genesis)
         config = refs("material", "configMap")
-        self.assertEqual(config["bao-certificates-trust"], [{"key": "wal-client.ca.crt", "path": "client-ca.crt"}])
+        self.assertEqual(config["bao-certificates-trust"], [{"key": "proxy-client.ca.crt", "path": "client-ca.crt"}])
         material, = [name for name in config if name.startswith("iori-wal-owner-config-")]
         self.assertEqual(config[material], [{"key": "config.json", "path": "config.json"}])
         self.assertEqual(refs("genesis-material", "configMap")[material], [{"key": "genesis.json", "path": "config.json"}])
@@ -909,16 +975,18 @@ class ProxyRenderTests(unittest.TestCase):
         from bao_materials import PUBLIC_PINS
 
         public = values.get("api", {}).get("baoCertificates", {}).get("enabled")
-        pin = self.server.documents[PUBLIC_PINS]["data"]["fence-to-wal.spki.sha256"] if public else "8" * 64
-        values["walOwner"].setdefault("allowedCallers", {})["workloadFenceReadback"] = {
-            "uri": f"{DOMAIN if public else 'spiffe://fixture.test'}/ns/prt-iori/sa/iori-workload-fence-readback", "spkiSha256": pin,
+        pin = self.server.documents[PUBLIC_PINS]["data"]["iori-proxy-internal-client.spki.sha256"] if public else "8" * 64
+        values["walOwner"].setdefault("allowedCallers", {})["proxy"] = {
+            "uri": PROXY_INTERNAL_URI if public else "spiffe://fixture.test/ns/prt-iori/sa/iori-proxy-internal",
+            "spkiSha256": pin,
         }
         values["proxy"]["fence"] = {
             "enabled": True, "sourceRevision": REVISION, "targetId": "workloads", "controllerId": "installation-controller",
             "clusterId": "kind-cluster", "systemAccountId": "acc00000000000000001",
-            "readers": {"aclController": "spiffe://fixture.test/acl-controller", "api": "spiffe://fixture.test/api"},
+            "readers": ({"aclController": ACL_TO_PROXY_URI, "api": API_TO_PROXY_URI, "proxy": PROXY_INTERNAL_URI}
+                        if public else {"aclController": "spiffe://fixture.test/acl-controller", "api": "spiffe://fixture.test/api"}),
             "kubernetes": {"apiServerIP": "10.96.0.1", "apiServerEndpoints": [{"ip": "172.18.0.2", "port": 6443}]},
-            "walPeerUri": "spiffe://fixture.test/wal-owner",
+            "walPeerUri": PROXY_SERVER_URI if public else "spiffe://fixture.test/wal-owner",
             "materialFiles": {key: f"fence {key}" for key in (
                 "tls.crt", "tls.key", "client-ca.crt", "wal-client.crt", "wal-client.key", "wal-ca.crt",
             )} if not public else {},
@@ -930,7 +998,7 @@ class ProxyRenderTests(unittest.TestCase):
         config["runtimeBindingAuthority"] = deepcopy(config["candidateAuthority"])
         config["nativeWorkloads"] = {
             "subjectTokenAudience": "urn:iori:pod",
-            "fence": {"peerUri": "spiffe://fixture.test/proxy-fence"},
+            "fence": {"peerUri": PROXY_SERVER_URI},
             "render": {"readOnlyRootFilesystem": True},
         }
         reconcile["configurationJSON"] = json.dumps(config)
@@ -998,7 +1066,10 @@ class ProxyRenderTests(unittest.TestCase):
         peer = {"podSelector": {"matchLabels": service["selector"]}}
         self.assertIn({"to": [peer], "ports": [{"protocol": "TCP", "port": 10443}]}, net["egress"])
         wal_ingress, = [rule for rule in net["ingress"] if rule["ports"] == [{"port": "postgres-wal", "protocol": "TCP"}]]
-        self.assertIn(peer, wal_ingress["from"])
+        self.assertEqual(wal_ingress["from"], [
+            {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}}},
+            {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy"}}},
+        ])
         wal_material = volumes["postgres-wal"]["projected"]["sources"][0]["configMap"]["name"]
         wal_config = json.loads(docs["ConfigMap", wal_material]["data"]["config.json"])
         self.assertEqual(wal_config["allowedCallers"], values["walOwner"]["allowedCallers"])
@@ -1020,7 +1091,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.render({"proxy": {"fence": {"enabled": True}}}, server=False, expected="proxy.fence requires proxy.enabled")
         bad = deepcopy(values)
         bad["walOwner"]["allowedCallers"].clear()
-        self.render(bad, expected="dedicated pinned WAL caller workloadFenceReadback")
+        self.render(bad, expected="requires the local WAL owner and the pinned internal proxy caller")
         connections = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/{ADAPTER_CONNECTIONS}"]
         dsn = connections["data"]["fence.dsn"]
         connections["data"]["fence.dsn"] = dsn.replace("iori_workload_fence_reader", "iori_workload_fence")
@@ -1038,16 +1109,12 @@ class ProxyRenderTests(unittest.TestCase):
         self.enable_native_acl_profile(values)
         fence = values["proxy"]["fence"]
         fence["clusterId"] = api_config["runtime"]["workloadEnrollment"]["clusterId"]
-        fence["readers"]["workloadGuard"] = "spiffe://fixture.test/workload-guard-fence"
-        fence["readers"]["projectionProof"] = "spiffe://fixture.test/proof-fence"
-        reconciler_uri = "spiffe://fixture.test/acl-api"
-        proof_uri = "spiffe://fixture.test/proof-api"
         api_config["vaultProjectionAuthority"] = {
-            "callerUris": [reconciler_uri, proof_uri],
+            "callerUris": [ACL_TO_API_URI, PROXY_TO_API_URI],
             "nativeWorkloads": {
-                "callerUri": reconciler_uri, "proofCallerUri": proof_uri, "controllerSubjectId": "sva00000000000000001",
+                "callerUri": ACL_TO_API_URI, "proofCallerUri": PROXY_TO_API_URI, "controllerSubjectId": "sva00000000000000001",
                 "componentId": "app", "profileId": "protected", "profileDigest": "sha256:" + "8" * 64,
-                "fence": {"peerUri": "spiffe://fixture.test/proxy-fence"},
+                "fence": {"peerUri": PROXY_SERVER_URI},
             },
         }
         values["api"]["materialFiles"]["config.json"] = json.dumps(api_config)
@@ -1057,14 +1124,14 @@ class ProxyRenderTests(unittest.TestCase):
         reconcile_config = json.loads(reconcile_options["configurationJSON"])
         proof_config["runtimeBindingAuthority"] = reconcile_config["runtimeBindingAuthority"]
         proof_config["nativeWorkloads"] = reconcile_config["nativeWorkloads"]
-        proof_config["proof"]["planPolicyCallerUri"] = "spiffe://fixture.test/controller-plan-policy"
+        proof_config["proof"]["planPolicyCallerUri"] = CONTROLLER_TO_PROXY_URI
         proof_options["configurationJSON"] = json.dumps(proof_config)
         proof_options["additionalEgressPeers"] = deepcopy(reconcile_options["additionalEgressPeers"])
         from bao_materials import PUBLIC_PINS
         pins = self.server.documents[PUBLIC_PINS]["data"]
-        values["walOwner"]["allowedCallers"]["vaultWorkloadGuard"] = {
-            "uri": f"{DOMAIN}/ns/{NAMESPACE}/sa/iori-vault-workload-route",
-            "spkiSha256": pins["guard-to-wal.spki.sha256"],
+        values["walOwner"]["allowedCallers"]["assignmentController"] = {
+            "uri": CONTROLLER_TO_PROXY_URI,
+            "spkiSha256": pins["iori-controller-to-proxy-client.spki.sha256"],
         }
         config = yaml.safe_load((CHART / "files/kind/workload-guard.yaml").read_text())
         config["nativeObservation"]["render"].pop("carrierImage")
@@ -1075,8 +1142,8 @@ class ProxyRenderTests(unittest.TestCase):
             "iori.pro-robotech.io/workload-jwt-revision-digest"]
         values["proxy"]["workloadGuard"] = {
             "enabled": True, "configurationJSON": json.dumps(config), "materialFiles": {},
-            "planPolicyCallerUri": "spiffe://fixture.test/workload-guard-plan-policy",
-            "targetCallerUri": "spiffe://fixture.test/workload-guard-target",
+            "planPolicyCallerUri": PROXY_INTERNAL_URI,
+            "targetCallerUri": PROXY_TO_API_URI,
         }
         return config
 
@@ -1096,6 +1163,12 @@ class ProxyRenderTests(unittest.TestCase):
         guard = next(volume["projected"]["sources"] for volume in proxy["volumes"] if volume["name"] == "openbao-workload")
         material, *database_and_tls, zot_token, token, kube_ca = guard
         files = docs["ConfigMap", material["configMap"]["name"]]["data"]
+        projected = self.projected_files(database_and_tls)
+        self.assert_tls_aliases(projected, "tls-iori-proxy-server", "tls")
+        self.assert_tls_aliases(projected, "tls-iori-proxy-internal-client", "guard-to-fence", "guard-to-policy", "guard-to-wal")
+        self.assert_tls_aliases(projected, "tls-iori-proxy-to-api-client", "guard-to-target")
+        self.assert_tls_aliases(projected, "tls-iori-proxy-to-kaname-client", "proxy-to-kaname")
+        self.assert_tls_aliases(projected, PROXY_POSTGRES_CERTIFICATE, "postgres-client", "witness-postgres")
         mount = "/var/run/iori/vault-workload-route"
         self.assert_installed_postgres(files, database_and_tls, "vault-workload-guard", "attempt.dsn", mount)
         self.assert_installed_postgres(files, database_and_tls, "workload-fence-reader", "witness.dsn",
@@ -1131,19 +1204,33 @@ class ProxyRenderTests(unittest.TestCase):
         volumes_by_name = {volume["name"]: volume for volume in proxy["volumes"]}
         proof_map = volumes_by_name["vault-projection-proof"]["projected"]["sources"][0]["configMap"]["name"]
         proof = json.loads(docs["ConfigMap", proof_map]["data"]["config.json"])["proof"]
-        self.assertEqual(proof["planPolicyCallerUri"], "spiffe://fixture.test/controller-plan-policy")
+        self.assertEqual(proof["planPolicyCallerUri"], CONTROLLER_TO_PROXY_URI)
         self.assertEqual(proof["runtimePlanPolicyCallerUri"], readers["planPolicyCallerUri"])
-        self.assertNotIn(readers["planPolicyCallerUri"], proof["callers"])
+        self.assertEqual(proof["callers"], [API_TO_PROXY_URI, PROXY_INTERNAL_URI])
         proof_ingress = next(rule for rule in docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
                              if rule["ports"] == [{"protocol": "TCP", "port": "vault-proof"}])
         self.assertIn({"podSelector": {"matchLabels": selector}}, proof_ingress["from"])
         api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         authority = api["vaultProjectionAuthority"]
-        self.assertEqual(authority["nativeWorkloads"]["runtimeCallerUri"], readers["targetCallerUri"])
-        self.assertNotIn(readers["targetCallerUri"], authority["callerUris"])
+        self.assertNotIn("runtimeCallerUri", authority["nativeWorkloads"])
+        self.assertEqual(authority["nativeWorkloads"]["proofCallerUri"], readers["targetCallerUri"])
+        self.assertEqual(authority["callerUris"], [ACL_TO_API_URI, PROXY_TO_API_URI])
         projection_ingress = next(rule for rule in docs["NetworkPolicy", "iori-api"]["spec"]["ingress"]
                                   if rule["ports"] == [{"protocol": "TCP", "port": 11443}])
         self.assertIn({"podSelector": {"matchLabels": selector}}, projection_ingress["from"])
+        wal_map = volumes_by_name["postgres-wal"]["projected"]["sources"][0]["configMap"]["name"]
+        wal = json.loads(docs["ConfigMap", wal_map]["data"]["config.json"])
+        self.assertEqual(wal["callerUri"], API_TO_PROXY_URI)
+        self.assertEqual(set(wal["allowedCallers"]), {"assignmentController", "proxy", "projectionReconciler"})
+        self.assertEqual(wal["allowedCallers"], values["walOwner"]["allowedCallers"])
+
+        separate_target = "spiffe://fixture.test/workload-guard-target"
+        readers["targetCallerUri"] = separate_target
+        docs = self.render(values, release="iori")
+        api = json.loads(docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
+        native = api["vaultProjectionAuthority"]["nativeWorkloads"]
+        self.assertEqual(native["runtimeCallerUri"], separate_target)
+        self.assertEqual(native["proofCallerUri"], PROXY_TO_API_URI)
 
     def test_native_workload_profiles_project_distinct_zot_token_paths(self):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
@@ -1194,9 +1281,9 @@ class ProxyRenderTests(unittest.TestCase):
         values = self.install_vault_fixture(workload_contracts=True, workload_guard=True)
         self.enable_workload_guard(values)
         same_plan = deepcopy(values)
-        same_plan["proxy"]["workloadGuard"]["planPolicyCallerUri"] = "spiffe://fixture.test/controller-plan-policy"
+        same_plan["proxy"]["workloadGuard"]["planPolicyCallerUri"] = CONTROLLER_TO_PROXY_URI
         self.render(same_plan, release="iori", expected="separate from existing Vault proof callers")
-        values["proxy"]["workloadGuard"]["targetCallerUri"] = "spiffe://fixture.test/proof-api"
+        values["proxy"]["workloadGuard"]["targetCallerUri"] = ACL_TO_API_URI
         self.render(values, release="iori", expected="separate from existing API projection callers")
 
     def enable_workload_delivery(self, values):
@@ -1261,6 +1348,14 @@ class ProxyRenderTests(unittest.TestCase):
                       volumes["workload-delivery"]["projected"]["sources"])
         self.assertFalse([item for item in volumes["openbao-workload"]["projected"]["sources"]
                           if item.get("secret", {}).get("name") == "tls-delivery-proof"])
+        for volume_name in ("registry", "openbao-user", "vault-projection-proof", "kubernetes",
+                            "openbao-workload", "workload-delivery", "postgres-wal"):
+            with self.subTest(volume=volume_name):
+                projected = self.projected_files(volumes[volume_name]["projected"]["sources"])
+                self.assert_tls_aliases(projected, "tls-iori-proxy-server", "tls")
+        delivery_projection = self.projected_files(volumes["workload-delivery"]["projected"]["sources"])
+        self.assert_tls_aliases(delivery_projection, "tls-iori-proxy-internal-client", "guard")
+        self.assert_tls_aliases(delivery_projection, "tls-iori-proxy-to-kaname-client", "proxy-to-kaname")
         authority = "iori-workload-delivery-token-review"
         self.assertEqual(docs["ClusterRole", authority]["rules"], [
             {"apiGroups": ["authentication.k8s.io"], "resources": ["tokenreviews"], "verbs": ["create"]},
@@ -1331,14 +1426,18 @@ class ProxyRenderTests(unittest.TestCase):
         database = json.loads(docs["ConfigMap", "iori-postgres-clients"]["data"]["config.json"])
         self.assertIn(selector, database["clients"])
 
-        proof_reader = deepcopy(values)
-        proof_reader["proxy"]["fence"]["readers"]["projectionProof"] = "spiffe://fixture.test/projection-fence-reader"
-        proof_docs = self.render(proof_reader, release="iori")
-        proof_selector = proof_docs["Service", "iori-vault-projection-proof"]["spec"]["selector"]
-        network = proof_docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
+        network = docs["NetworkPolicy", "iori-proxy"]["spec"]["ingress"]
         fence, = [rule for rule in network if rule["ports"] == [{"port": "workload-fence", "protocol": "TCP"}]]
-        self.assertIn({"podSelector": {"matchLabels": proof_selector}}, fence["from"])
-        self.assertNotIn(("Deployment", "iori-workload-fence-readback"), proof_docs)
+        proxy_peer = {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy"}
+        self.assertIn({"podSelector": {"matchLabels": proxy_peer}}, fence["from"])
+        self.assertNotIn(("Deployment", "iori-workload-fence-readback"), docs)
+        fence_map = volumes["kubernetes"]["projected"]["sources"][0]["configMap"]["name"]
+        fence_config = json.loads(docs["ConfigMap", fence_map]["data"]["config.json"])
+        self.assertCountEqual(fence_config["fence"]["install"]["readerUris"], [ACL_TO_PROXY_URI, API_TO_PROXY_URI, PROXY_INTERNAL_URI])
+
+        obsolete = deepcopy(values)
+        obsolete["proxy"]["fence"]["readers"]["projectionProof"] = PROXY_INTERNAL_URI
+        self.render(obsolete, release="iori", expected="proxy.fence.readers permits only")
 
         native = deepcopy(values)
         api = json.loads(native["api"]["materialFiles"]["config.json"])
@@ -1464,7 +1563,7 @@ class ProxyRenderTests(unittest.TestCase):
         material = docs["ConfigMap", sources[0]["configMap"]["name"]]
         self.assertTrue(material["immutable"])
         self.assertNotIn("tls.key", material["data"])
-        self.assertIn({"secret": {"name": "tls-projection-proof", "items": [
+        self.assertIn({"secret": {"name": "tls-iori-proxy-server", "items": [
             {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
         ]}}, sources)
         self.assert_installed_postgres(material["data"], sources, "vault-projection-proof", "projection.dsn",
@@ -1517,8 +1616,9 @@ class ProxyRenderTests(unittest.TestCase):
         api_selector = {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}
         self.assertEqual(proof_ingress["from"], [{"podSelector": {"matchLabels": peer}} for peer in (api_selector, route_selector)])
         wal_ingress = next(rule for rule in ingress if rule["ports"] == [{"protocol": "TCP", "port": "postgres-wal"}])
-        for peer in (selector, route_selector, acl_selector):
-            self.assertIn({"podSelector": {"matchLabels": peer}}, wal_ingress["from"])
+        proxy_peer = {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy"}
+        self.assertCountEqual(wal_ingress["from"], [{"podSelector": {"matchLabels": peer}}
+                                                   for peer in (api_selector, proxy_peer, acl_selector)])
         route_ingress = next(rule for rule in ingress if {"protocol": "TCP", "port": "vault-route"} in rule["ports"])
         self.assertEqual(route_ingress["from"], [{"podSelector": {"matchLabels": api_selector}}])
         api_ingress = docs["NetworkPolicy", "iori-api"]["spec"]["ingress"]
@@ -1626,10 +1726,10 @@ class ProxyRenderTests(unittest.TestCase):
         config = json.loads(native["api"]["materialFiles"]["config.json"])
         native["proxy"]["fence"]["clusterId"] = config["runtime"]["workloadEnrollment"]["clusterId"]
         config["vaultProjectionAuthority"] = {"nativeWorkloads": {
-            "callerUri": "spiffe://fixture.test/acl-runtime", "proofCallerUri": "spiffe://fixture.test/acl-proof",
+            "callerUri": ACL_TO_API_URI, "proofCallerUri": PROXY_TO_API_URI,
             "controllerSubjectId": "sva00000000000000001",
             "componentId": "app", "profileId": "fixture-workload", "profileDigest": "sha256:" + "a" * 64,
-            "fence": {"peerUri": "spiffe://fixture.test/proxy-fence", "tls": {
+            "fence": {"peerUri": PROXY_SERVER_URI, "tls": {
                 "certificateFile": "/var/run/iori/api/api-to-fence.crt", "keyFile": "/var/run/iori/api/api-to-fence.key",
                 "caFile": "/var/run/iori/api/backend-servers-ca.crt",
             }},
@@ -1650,7 +1750,7 @@ class ProxyRenderTests(unittest.TestCase):
         human_docs = native_docs
         projected = json.loads(human_docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertEqual(projected["vaultProjectionAuthority"]["humanProjection"], {
-            "callerUri": "spiffe://fixture.test/acl-runtime", "proofCallerUri": "spiffe://fixture.test/acl-proof",
+            "callerUri": ACL_TO_API_URI, "proofCallerUri": PROXY_TO_API_URI,
         })
         pod = human_docs["Deployment", "iori-acl-controller"]["spec"]["template"]["spec"]
         sources = next(volume["projected"]["sources"] for volume in pod["volumes"] if volume["name"] == "material")
@@ -1783,10 +1883,12 @@ class ProxyRenderTests(unittest.TestCase):
         (chart / "Chart.yaml").write_text("apiVersion: v2\nname: database-ingress\nversion: 0.1.0\n")
         for name in ("_genesis.tpl", "_database-clients.tpl", "kind-database-ingress.yaml"):
             (chart / "templates" / name).write_text((CHART / "templates/wal" / name).read_text())
-        (chart / "templates/wal-owner.yaml").write_text((CHART / "templates/wal-owner.yaml").read_text())
+        for name in ("wal-owner.yaml", "_vault-projection.tpl"):
+            (chart / "templates" / name).write_text((CHART / "templates" / name).read_text())
         values["api"] = {"enabled": True, "database": {"kindGenesis": True}}
         values["installationId"] = "iori-mvp"
         values["vaultRoute"] = {"enabled": False}
+        values["vaultProjection"] = {"enabled": False}
         values["postgresql"]["name"] = "iori-postgres"
         values["walAdmission"]["name"] = "iori-mvp"
         kwargs = {"release": "iori-api", "chart": chart}

@@ -43,15 +43,12 @@
 {{- end -}}
 {{- $caller := required "walOwner.callerUri is required" $owner.callerUri -}}
 {{- $callerRoles := dict
-    "assignmentController" "iori-controller-wal"
+    "assignmentController" "iori-controller-to-proxy"
     "databaseReader" "iori-database-reference-owner"
     "leaseSigner" "iori-openbao-binding-lease"
     "leaseManager" "iori-openbao-binding-lease-manager"
-    "vaultRoute" "iori-vault-route"
-    "vaultWorkloadGuard" "iori-vault-workload-route"
-    "projectionProof" "iori-vault-projection-proof"
-    "projectionReconciler" "iori-vault-projection-reconcile"
-    "workloadFenceReadback" "iori-workload-fence-readback" -}}
+    "proxy" "iori-proxy-internal"
+    "projectionReconciler" "iori-acl-controller-to-proxy" -}}
 {{- $additional := dict -}}
 {{- $d5Roles := include "iori.d5WALRoles" . | fromJson -}}
 {{- $d5Pins := dict -}}
@@ -93,11 +90,8 @@
 {{- if and (hasKey $additional "assignmentController") (not .Values.assignmentController.enabled) -}}
 {{- fail "walOwner.allowedCallers.assignmentController requires the installed assignmentController" -}}
 {{- end -}}
-{{- if and (hasKey $additional "workloadFenceReadback") (not (and (eq $workload "iori-proxy") .Values.proxy.fence.enabled)) -}}
-{{- fail "walOwner.allowedCallers.workloadFenceReadback requires the native proxy.fence profile" -}}
-{{- end -}}
-{{- if and (hasKey $additional "vaultWorkloadGuard") (not (and (eq $workload "iori-proxy") .Values.proxy.workloadGuard.enabled)) -}}
-{{- fail "walOwner.allowedCallers.vaultWorkloadGuard requires the native proxy.workloadGuard profile" -}}
+{{- if and (hasKey $additional "proxy") (ne $workload "iori-proxy") -}}
+  {{- fail "only the installed proxy can use the internal WAL identity" -}}
 {{- end -}}
 {{- $installation := .Values.installationId -}}
 {{- $clusterName := .Values.postgresql.name -}}
@@ -109,12 +103,12 @@
 {{- fail "invalid WAL owner cluster, admission or installation identifier" -}}
 {{- end -}}
 {{- if .Values.api.baoCertificates.enabled -}}
-  {{- if or (ne $workload "iori-proxy") (ne .Release.Name "iori") (ne $caller "spiffe://iori-kind.local/api/wal") -}}
+  {{- if or (ne $workload "iori-proxy") (ne .Release.Name "iori") (ne $caller "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy") -}}
     {{- fail "the OpenBao WAL listener requires iori-proxy with the installed API caller and cert-manager projections only" -}}
   {{- end -}}
   {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
-  {{- $leaf := dict "assignmentController" "controller-wal" "projectionProof" "proof-to-wal" "projectionReconciler" "reconcile-to-wal"
-                   "vaultRoute" "route-to-wal" "vaultWorkloadGuard" "guard-to-wal" "workloadFenceReadback" "fence-to-wal" -}}
+  {{- $leaf := dict "assignmentController" "iori-controller-to-proxy-client" "proxy" "iori-proxy-internal-client"
+                   "projectionReconciler" "iori-acl-controller-to-proxy-client" -}}
   {{- range $role, $identity := $additional -}}
     {{- if not (hasKey $d5Roles $role) -}}
       {{- $pin := get $pins (printf "%s.spki.sha256" (get $leaf $role)) -}}
@@ -124,8 +118,8 @@
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- $sources := include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "wal-owner")
-                  "authorities" (dict "client-ca.crt" "wal-client")) | fromJsonArray -}}
+{{- $sources := include "iori.baoProxyTLS" (dict "root" . "leaves" (dict "tls" "iori-proxy-server")
+                  "authorities" (dict "client-ca.crt" "proxy-client")) | fromJsonArray -}}
 {{- range .Values.components -}}
   {{- if and (eq .metadata.name $name) (has .kind (list "Deployment" "Service" "NetworkPolicy" "Role" "RoleBinding")) -}}
   {{- fail "native WAL owner and prepackaged WAL owner resources cannot be enabled together" -}}
@@ -261,14 +255,8 @@
 {{- if hasKey $additional "assignmentController" -}}
   {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-controller" | fromJson))) -}}
 {{- end -}}
-{{- if hasKey $additional "vaultRoute" -}}
-  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.vaultRoutePeerLabels" . | fromJson))) -}}
-{{- end -}}
-{{- if hasKey $additional "workloadFenceReadback" -}}
-  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.workloadFenceReadbackLabels" . | fromJson))) -}}
-{{- end -}}
-{{- if hasKey $additional "vaultWorkloadGuard" -}}
-  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.workloadGuardLabels" . | fromJson))) -}}
+{{- if hasKey $additional "proxy" -}}
+  {{- $ingressPeers = append $ingressPeers (dict "podSelector" (dict "matchLabels" (include "iori.walOwnerLabels" "iori-proxy" | fromJson))) -}}
 {{- end -}}
 {{- $ingressPeers = concat $ingressPeers (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $additional) | fromJsonArray) -}}
 {{- $postgresPeer := dict "podSelector" (dict "matchLabels" (dict "cnpg.io/cluster" $clusterName)) -}}
@@ -277,7 +265,7 @@
           "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
           "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
           "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes
-          "ingressPeers" $ingressPeers "egress" $egress "materialKind" "ConfigMap" "tlsLeaf" "tls-wal-owner" "projectedSources" $sources | toJson -}}
+          "ingressPeers" $ingressPeers "egress" $egress "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources | toJson -}}
 {{- end -}}
 
 {{- define "iori.walGenesisContainer" -}}

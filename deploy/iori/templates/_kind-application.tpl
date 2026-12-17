@@ -90,8 +90,8 @@
 {{- $_ := set $bindings "pins.nativeAdmissionClientCA" (sha256sum $admissionCA) -}}
 {{- $_ := set $bindings "network.kubernetesOrigin" "https://kubernetes.default.svc" -}}
 {{- $pins := include "iori.baoPublicPins" . | mustFromJson -}}
-{{- range $key, $role := dict "controllerWal" "controller-wal" "proofWal" "proof-to-wal" "reconcileWal" "reconcile-to-wal"
-                              "routeWal" "route-to-wal" "guardWal" "guard-to-wal" "fenceWal" "fence-to-wal" -}}
+{{- range $key, $role := dict "controllerWal" "iori-controller-to-proxy-client" "proxyWal" "iori-proxy-internal-client"
+                              "reconcileWal" "iori-acl-controller-to-proxy-client" -}}
   {{- $_ := set $bindings (printf "pins.%s" $key) (get $pins (printf "%s.spki.sha256" $role)) -}}
 {{- end -}}
 {{- range $key, $role := dict "apiRouteProof" "api-route-proof" "workloadDelivery" "delivery-proof"
@@ -113,7 +113,7 @@
 {{- $_ := set $bindings "kaname.sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" -}}
 {{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
 {{- $release := .Values.kindApplication -}}
-{{- if not (regexMatch "^[^@[:space:]]+/kaname@sha256:05847d6f21319fdb0dbe0fb938c69cfe37edd6c019f31b538647c88409ce71ab$" ($release.kanameImage | default "")) -}}
+{{- if not (regexMatch "^[^@[:space:]]+/kaname@sha256:1e4bbca75bc8d826193ae9a6c8904b109b8fe94b26c2cf33bbccdd921815cb36$" ($release.kanameImage | default "")) -}}
   {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
 {{- end -}}
 {{- $_ := set $bindings "kaname.image" $release.kanameImage -}}

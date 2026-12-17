@@ -256,6 +256,13 @@ func (cfg vaultRouteConfiguration) owners(server *tls.Config, admission access.K
 	if err != nil {
 		return nil, nil, errors.New("could not load Vault route WAL TLS material")
 	}
+	if projectionTLS.PeerURI == walTLS.PeerURI &&
+		(cfg.CallerURI != installationAPIProxyURI || !installedProxyEndpoint(projectionTLS.Origin, projectionTLS.PeerURI, installationProxyPolicyOrigin) ||
+			!installedProxyEndpoint(walTLS.Origin, walTLS.PeerURI, installationProxyWALOrigin) ||
+			!ownerhttp.MatchesPeerURI(projectionTLS.ClientCertificate.Leaf, installationProxyInternalURI) ||
+			!sameComponentTransport(projectionTLS, walTLS)) {
+		return nil, nil, errors.New("shared WAL and projection require the installed internal proxy profile")
+	}
 	reserved := []string{cfg.CallerURI, projectionTLS.PeerURI, walTLS.PeerURI}
 	identities := []vaultRouteIdentity{
 		{&server.Certificates[0], x509.ExtKeyUsageServerAuth},
@@ -266,7 +273,7 @@ func (cfg vaultRouteConfiguration) owners(server *tls.Config, admission access.K
 	if admission.RevocationTLSConfig != nil {
 		identities = append(identities, vaultRouteIdentity{&admission.RevocationTLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth})
 	}
-	if err := separateVaultRouteIdentities(reserved, identities); err != nil {
+	if err := componentRouteIdentities(reserved, identities, projectionTLS, walTLS); err != nil {
 		return nil, nil, err
 	}
 	projectionTLS.MinTLSVersion = tls.VersionTLS13

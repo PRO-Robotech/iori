@@ -2,7 +2,8 @@
 {{- if or (ne .Release.Namespace "prt-kaname") (ne .Release.Name "kaname-mailbox") -}}
   {{- fail "Install the synthetic mailbox as release kaname-mailbox in prt-kaname." -}}
 {{- end -}}
-{{- $name := "tls-kaname-mailbox" -}}
+{{- $name := "tls-kaname-mailbox-server" -}}
+{{- $secretName := "tls-kaname-mailbox" -}}
 {{- $host := "kaname-mailbox.prt-kaname.svc.cluster.local" -}}
 {{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name | default dict -}}
 {{- $meta := $certificate.metadata | default dict -}}
@@ -15,10 +16,10 @@
                 (eq (get $certificateLabels "app.kubernetes.io/managed-by") "Helm")
                 (eq (get $annotations "meta.helm.sh/release-name") "bao-certificates")
                 (eq (get $annotations "meta.helm.sh/release-namespace") "prt-kaname")
-                (eq $spec.secretName $name) (has $host ($spec.dnsNames | default list))
+                (eq $spec.secretName $secretName) (has $host ($spec.dnsNames | default list))
                 (eq $issuerRef.name "bao-kaname-mailbox") (eq $issuerRef.kind "Issuer")
                 (eq $issuerRef.group "cert-manager.io")) -}}
-  {{- fail "Mailbox TLS requires the bao-certificates Certificate prt-kaname/tls-kaname-mailbox for its exact DNS name, Secret and Issuer." -}}
+  {{- fail (printf "Mailbox TLS requires the bao-certificates Certificate prt-kaname/%s for its exact DNS name, Secret and Issuer." $name) -}}
 {{- end -}}
 {{- $status := $certificate.status | default dict -}}
 {{- $ready := false -}}
@@ -33,7 +34,7 @@
 {{- $notBefore := toDate $format ($status.notBefore | default "") | unixEpoch | int64 -}}
 {{- $notAfter := toDate $format ($status.notAfter | default "") | unixEpoch | int64 -}}
 {{- if not (and $ready (gt $notBefore 0) (le $notBefore $now) (gt $notAfter $now)) -}}
-  {{- fail "Mailbox TLS Certificate prt-kaname/tls-kaname-mailbox must be Ready at its current generation with a valid lifetime." -}}
+  {{- fail (printf "Mailbox TLS Certificate prt-kaname/%s must be Ready at its current generation with a valid lifetime." $name) -}}
 {{- end -}}
 {{- $labels := dict "app.kubernetes.io/name" "kaname-mailbox" "app.kubernetes.io/instance" .Release.Name -}}
 apiVersion: v1
@@ -174,7 +175,7 @@ spec:
       volumes:
         - name: tls
           secret:
-            secretName: {{ $name }}
+            secretName: {{ $secretName }}
             defaultMode: 0440
             items:
               - {key: tls.crt, path: tls.crt}

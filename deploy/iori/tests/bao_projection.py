@@ -7,7 +7,7 @@ import unittest
 from urllib.parse import urlsplit
 
 from bao_oauth import BaoOAuthTests
-from proxy import PROJECTION_RECEIPT as PROFILE
+from proxy import API_SERVER_URI, PROJECTION_RECEIPT as PROFILE, PROXY_POSTGRES_CERTIFICATE, PROXY_SERVER_URI
 
 
 class BaoProjectionTests(BaoOAuthTests):
@@ -45,9 +45,7 @@ class BaoProjectionTests(BaoOAuthTests):
                 self.assertEqual(vault["openBaoReadbackFile"], "/run/iori/openbao-readback/profile.json")
                 self.assertEqual(vault["openBaoReadbackSubjects"], [])
                 self.assertEqual(vault["openBao"]["humanTokenPolicies"]["clientId"], "")
-                files = {item["path"]: (kind, ref["name"], item["key"])
-                         for source in sources for kind, ref in source.items()
-                         if kind in {"secret", "configMap"} for item in ref["items"]}
+                files = self.projected_files(sources)
                 prefix = f"/run/iori/vault-projection-{mode}"
                 self.assertEqual(vault["openBaoCertificateAuth"]["issuerCAFile"], prefix + "/projection-client.ca.crt")
                 self.assertEqual(files["projection-client.ca.crt"], (
@@ -59,13 +57,24 @@ class BaoProjectionTests(BaoOAuthTests):
                     self.assertEqual(credential, {"role": role, "policy": role,
                                                  "certificateFile": f"{prefix}/{purpose}.crt",
                                                  "keyFile": f"{prefix}/{purpose}.key"})
-                    self.assertEqual(files[purpose + ".key"], ("secret", f"tls-{role}", "tls.key"))
+                    self.assert_tls_aliases(files, f"tls-{role}", purpose)
                     self.assertNotIn(purpose + ".key", material["data"])
-                self.assertIsNone(urlsplit(material["data"]["projection.dsn"]).password)
-                self.assertEqual(files["postgres-client.key"], ("secret", f"tls-iori-postgres-vault-projection-{mode}", "tls.key"))
+                database = urlsplit(material["data"]["projection.dsn"])
+                self.assertEqual(database.username, f"iori_vault_projection_{mode}")
+                self.assertIsNone(database.password)
+                certificate = (PROXY_POSTGRES_CERTIFICATE if mode == "proof"
+                               else "tls-iori-postgres-vault-projection-reconcile")
+                self.assert_tls_aliases(files, certificate, "postgres-client")
+                self.assertEqual(config["candidateAuthority"]["peerUri"], API_SERVER_URI)
+                self.assertEqual(config["wal"]["owner"]["peerUri"], PROXY_SERVER_URI)
                 if mode == "proof":
+                    self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
+                    self.assert_tls_aliases(files, "tls-iori-proxy-to-api-client", "proof-to-candidate")
+                    self.assert_tls_aliases(files, "tls-iori-proxy-internal-client", "proof-to-wal")
                     self.assertEqual(files["vault-projection-proof-signing.seed"], ("secret", "tls-vault-projection-proof-signing", "tls.key"))
                 else:
+                    self.assert_tls_aliases(files, "tls-iori-acl-controller-to-api-client", "reconcile-to-candidate", "reconcile-to-runtime")
+                    self.assert_tls_aliases(files, "tls-iori-acl-controller-to-proxy-client", "reconcile-to-wal", "reconcile-to-fence")
                     self.assertEqual(files["human-primary-client-id"], ("configMap", "iori-api-oauth-primary-receipt", "client-id"))
                     self.assertEqual(json.loads(material["data"]["catalog.json"]), {"version": 1, "subjects": []})
 
@@ -74,12 +83,19 @@ class BaoProjectionTests(BaoOAuthTests):
         bad = deepcopy(values)
         bad["vaultProjection"]["proof"]["materialFiles"] = {"metadata.key": "inline-fixture-key"}
         self.render(bad, release="iori", expected="OpenBao vaultProjection.proof requires projected certificates")
-        bad = deepcopy(values)
-        profile = bad["vaultProjection"]["reconcile"]
-        config = json.loads(profile["configurationJSON"])
-        config["wal"]["owner"]["tls"] = {"keyFile": "/run/iori/vault-projection-proof/proof-to-wal.key"}
-        profile["configurationJSON"] = json.dumps(config)
-        self.render(bad, release="iori", expected="requires the exact projected mTLS identity for wal")
+        mount = "/run/iori/vault-projection-reconcile"
+        for tls in (
+            {"keyFile": "/run/iori/vault-projection-proof/proof-to-wal.key"},
+            {"caFile": mount + "/backend-servers-ca.crt", "certificateFile": mount + "/reconcile-to-candidate.crt",
+             "keyFile": mount + "/reconcile-to-candidate.key"},
+        ):
+            with self.subTest(tls=tls):
+                bad = deepcopy(values)
+                profile = bad["vaultProjection"]["reconcile"]
+                config = json.loads(profile["configurationJSON"])
+                config["wal"]["owner"]["tls"] = tls
+                profile["configurationJSON"] = json.dumps(config)
+                self.render(bad, release="iori", expected="requires the exact projected mTLS identity for wal")
 
 
 def load_tests(loader, _tests, _pattern):

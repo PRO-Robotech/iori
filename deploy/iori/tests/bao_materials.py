@@ -10,16 +10,16 @@ from cold_install_values import OPENBAO_CA, install_openbao_ca
 TRUST = "/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"
 PUBLIC_PINS = "/api/v1/namespaces/prt-iori/configmaps/iori-certificates-public"
 WAL_PIN_ROLES = (
-    "api-to-wal", "controller-wal", "fence-to-wal", "guard-to-wal",
-    "proof-to-wal", "reconcile-to-wal", "route-to-wal",
+    "iori-api-to-proxy-client", "iori-controller-to-proxy-client",
+    "iori-acl-controller-to-proxy-client", "iori-proxy-internal-client",
 )
 SIGNING_PIN_ROLES = ("api-route-proof", "vault-projection-proof-signing", "delivery-proof", "workload-owner")
 
 
 def install_bao_adapter_materials(test, values):
     install_openbao_ca(test)
-    values["registryOwner"].update(callerUri="spiffe://iori-kind.local/api/registry", materialFiles={})
-    values["walOwner"].update(callerUri="spiffe://iori-kind.local/api/wal", materialFiles={})
+    values["registryOwner"].update(callerUri=fixture.API_TO_PROXY_URI, materialFiles={})
+    values["walOwner"].update(callerUri=fixture.API_TO_PROXY_URI, materialFiles={})
     test.server.documents[fixture.ZOT_CA_PATH]["data"]["ca.crt"] = OPENBAO_CA
     test.add_installed_resource("ConfigMap", {
         "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
@@ -27,8 +27,7 @@ def install_bao_adapter_materials(test, values):
                      "labels": {"app.kubernetes.io/managed-by": "Helm"}},
         "data": {name + ".crt": OPENBAO_CA for name in (
             "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca",
-            "controller-client.ca", "operator-client.ca", "workload-status.ca", "registry-client.ca",
-            "wal-client.ca", "route-client.ca", "iori-postgres.anchor",
+            "controller-client.ca", "operator-client.ca", "proxy-client.ca", "iori-postgres.anchor",
         )},
     }, "bao-certificates")
     pins = {
@@ -62,18 +61,18 @@ class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
         pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
         volume = next(v for v in pod["volumes"] if v["name"] == "material")["projected"]
         self.assertEqual(volume["defaultMode"], 0o440)
-        files = {}
-        for projection in volume["sources"]:
-            (kind, source), = projection.items()
-            for entry in source["items"]:
-                self.assertNotIn(entry["path"], files)
-                files[entry["path"]] = kind, source["name"], entry["key"]
+        files = self.projected_files(volume["sources"])
         self.assertEqual(files["api-route-proof.seed"], ("secret", "tls-api-route-proof", "tls.key"))
-        self.assertEqual(files["api-private.key"], ("secret", "tls-api-private", "tls.key"))
-        self.assertEqual(files["api.key"], ("secret", "tls-api", "tls.key"))
-        self.assertEqual(files["workload-readback-client.crt"], ("secret", "tls-api-workload-readback-client", "tls.crt"))
+        self.assert_tls_aliases(files, "tls-iori-api-server", "api", "api-private", "api-projection", "api-maintenance")
+        self.assert_tls_aliases(files, "tls-iori-api-to-proxy-client", "api-to-fence", "api-to-proof",
+                                "api-to-registry", "api-to-route", "api-to-wal", "workload-readback-client")
+        self.assert_tls_aliases(files, "tls-iori-api-to-kaname-client", "api-to-kaname")
         self.assertEqual(files["maintenance-client-ca.crt"], ("configMap", "bao-certificates-trust", "operator-client.ca.crt"))
         self.assertEqual(files["postgres-client.key"], ("secret", "tls-iori-postgres-api", "tls.key"))
+        self.assertEqual({name for kind, name, _ in files.values() if kind == "secret"}, {
+            "tls-iori-api-server", "tls-iori-api-to-proxy-client", "tls-iori-api-to-kaname-client",
+            "tls-kaname-registration-reader", "tls-api-route-proof", "tls-iori-postgres-api", "iori-postgres-ca",
+        })
         self.assertNotIn("tls-iori-postgres-migrate", str(files))
         self.assertNotIn("tls-iori-oauth-mint", str(files))
 

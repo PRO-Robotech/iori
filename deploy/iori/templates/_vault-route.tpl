@@ -25,8 +25,8 @@ true
 {{- end -}}
 {{- $wal := .Values.walOwner | default dict -}}
 {{- if not (and (eq $namespace "prt-iori") .Values.api.enabled .Values.api.database.kindGenesis $wal.enabled
-                (hasKey ($wal.allowedCallers | default dict) "vaultRoute")) -}}
-{{- fail "vaultRoute requires the native Kind API and a pinned route caller in walOwner.allowedCallers.vaultRoute" -}}
+                (hasKey ($wal.allowedCallers | default dict) "proxy")) -}}
+{{- fail "vaultRoute requires the native Kind API and a pinned route caller in walOwner.allowedCallers.proxy" -}}
 {{- end -}}
 {{- $image := required "vaultRoute.image is required" $route.image -}}
 {{- $revision := required "vaultRoute.sourceRevision is required" $route.sourceRevision -}}
@@ -94,7 +94,7 @@ true
             (ne $config.projection.key.publicKey (get $pins "vault-projection-proof-signing.ed25519")) -}}
     {{- fail "OpenBao vaultRoute requires the installed signing keys, public OAuth receipts and no inline materials" -}}
   {{- end -}}
-  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-vault-route" -}}
+  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" -}}
 {{- else -}}
 {{- range list "tls.crt" "tls.key" "client-ca.crt" -}}
   {{- if not (hasKey $files .) -}}
@@ -117,8 +117,8 @@ true
   {{- $db := include "iori.baoAdapterDatabase" (dict "root" . "role" "vault-route" "mount" $mount) | fromJson -}}
   {{- $_ := set $files "route.dsn" $db.dsn -}}
   {{- $sources = concat $db.sources (include "iori.baoProxyTLS" (dict "root" .
-       "leaves" (dict "tls" "vault-route" "route-to-proof" "route-to-proof" "route-to-wal" "route-to-wal" "iori-vault-route-edge" "iori-vault-route-edge")
-       "authorities" (dict "client-ca.crt" "route-client" "backend-servers-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray) -}}
+       "leaves" (dict "tls" "iori-proxy-server" "route-to-proof" "iori-proxy-internal-client" "route-to-wal" "iori-proxy-internal-client" "proxy-to-kaname" "iori-proxy-to-kaname-client")
+       "authorities" (dict "client-ca.crt" "proxy-client" "backend-servers-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray) -}}
   {{- $sources = append $sources (dict "configMap" (dict "name" $agent.configMap.metadata.name "items" (list (dict "key" "ca.crt" "path" "openbao-ca.crt")))) -}}
 {{- else -}}
 {{- $sources = include "iori.adapterPostgresProjection" (dict "root" . "connection" "route" "mount" $mount) | fromJsonArray -}}

@@ -19,7 +19,7 @@ CHART_TREE = "71be0a69e66e70a7137723524aff909d823e88a6"
 
 
 RUNTIME_PATCH = HERE.parent / "kaname-runtime/patches/openbao-private-material.patch"
-RUNTIME_DIGEST = "79740210cac016e67872c7dc26aab52815686b933bb3fe63eff3e846d9ec2d63"
+RUNTIME_DIGEST = "8f2bf1b2c3649a87f52ec8b38c8a79f2cd9219331687798b28d66032e9054bb8"
 MIGRATIONS = ("internal/migrations/20261216120000_totp_seed_generations_in_bao.sql",
               "internal/migrations/20261217120000_mail_code_references.sql",
               "internal/migrations/20261217130000_operation_key_delivery.sql",

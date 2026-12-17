@@ -26,7 +26,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook|kaname-migrate> | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <verify-bao-certificates|wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter <kind-admission-cert|kind-zot-trust> sync|ready | iori-adapter kaname-serve serve"
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook|kaname-migrate> | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter <kind-admission-cert|kind-zot-trust> sync|ready | iori-adapter kaname-serve serve"
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -93,8 +93,16 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if mode == "verify-bao-certificates" || mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" || mode == "publish-cnpg-profile" || mode == "publish-kyverno-profile" {
-		if len(args) != 2 {
-			fmt.Fprintln(stderr, "usage: iori-adapter "+mode+" NAMESPACE")
+		modeUsage := "usage: iori-adapter " + mode + " NAMESPACE"
+		profile, rolesSHA256 := "", ""
+		if mode == "verify-bao-certificates" {
+			modeUsage += " [iori-base ROLE_SHA256]"
+			if len(args) == 4 {
+				profile, rolesSHA256 = args[2], args[3]
+			}
+		}
+		if len(args) != 2 && !(mode == "verify-bao-certificates" && len(args) == 4) {
+			fmt.Fprintln(stderr, modeUsage)
 			return 2
 		}
 		var err error
@@ -110,7 +118,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		case "publish-cnpg-profile":
 			err = kindidentity.PublishCNPGProfile(attempt, args[1])
 		default:
-			err = kindidentity.VerifyBaoCertificates(attempt, args[1])
+			err = kindidentity.VerifyBaoCertificates(attempt, args[1], profile, rolesSHA256)
 			if err == nil && args[1] == "prt-openbao" {
 				err = kindbaotls.Verify(attempt)
 			}

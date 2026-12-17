@@ -24,8 +24,8 @@ WORKLOAD_EGRESS = [
     {"namespace": "prt-zot", "port": 5000,
      "podLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}},
 ]
-WAL_CALLER = {"uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal",
-              "spkiSha256": sha256(b"controller-wal").hexdigest()}
+WAL_CALLER = {"uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy",
+              "spkiSha256": sha256(b"iori-controller-to-proxy-client").hexdigest()}
 
 
 def controller_only_chart(chart, destination):
@@ -73,15 +73,15 @@ def install_public_inputs(documents):
     public_map(documents, "prt-kaname", "kaname-server-public", {"kaname-server.spki.sha256": SERVER_SPKI})
     public_map(documents, NAMESPACE, "bao-certificates-trust", {
         authority + ".ca.crt": SERVER_CA for authority in (
-            "backend-servers", "kaname-server", "native-admission-server", "workload-status")
+            "backend-servers", "kaname-server", "native-admission-server", "proxy-client")
     })
     public_map(documents, NAMESPACE, "iori-controller-apiserver-trust", {"ca.crt": CLIENT_CA, "callerUri": APISERVER_CALLER})
     signers = public_map(documents, NAMESPACE, "iori-certificates-public", {
         **{role + ".ed25519": urlsafe_b64encode(sha256(role.encode()).digest()).decode().rstrip("=")
            for role in ("api-route-proof", "vault-projection-proof-signing", "delivery-proof", "workload-owner")},
         **{role + ".spki.sha256": sha256(role.encode()).hexdigest()
-           for role in ("api-to-wal", "controller-wal", "fence-to-wal", "guard-to-wal", "proof-to-wal",
-                        "reconcile-to-wal", "route-to-wal")},
+           for role in ("iori-api-to-proxy-client", "iori-controller-to-proxy-client",
+                        "iori-acl-controller-to-proxy-client", "iori-proxy-internal-client")},
     })
     cluster = {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
                "metadata": {"name": "iori-postgres", "namespace": NAMESPACE}, "spec": {

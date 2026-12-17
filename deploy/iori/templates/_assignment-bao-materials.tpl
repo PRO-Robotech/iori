@@ -43,10 +43,13 @@
   {{- $_ := set $federation $field $fixed -}}
 {{- end -}}
 {{- include "iori.assignmentBaoPinPeer" (dict "peer" $iori.connection "name" "Iori private API"
-      "origin" "https://iori-api-private.prt-iori.svc.cluster.local:9443" "uri" "spiffe://iori-kind.local/owners/iori-api-private"
+      "origin" "https://iori-api-private.prt-iori.svc.cluster.local:9443" "uri" "spiffe://iori-kind.local/owners/iori-api"
       "prefix" $prefix "ca" "backend-servers-ca.crt" "leaf" "controller") -}}
 {{- $authorities := dict "backend-servers-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server" -}}
 {{- $leaves := dict "controller" "controller" -}}
+{{- $proxyServerURI := "spiffe://iori-kind.local/owners/iori-proxy" -}}
+{{- $proxyClientLeaf := "iori-controller-to-proxy-client" -}}
+{{- $proxyEndpoints := dict -}}
 {{- $public := dict -}}
 {{- $registry := dict -}}
 {{- $signer := dict -}}
@@ -97,24 +100,30 @@
   {{- if and .strictKind (not $preparation) -}}
     {{- fail "OpenBao assignmentController requires the CNPG workload journal and installed local plan preparation" -}}
   {{- end -}}
-  {{- include "iori.assignmentBaoPinPeer" (dict "peer" (dig "wal" "owner" (dict) $embedded) "name" "WAL owner"
-        "origin" "https://iori-wal-owner.prt-iori.svc.cluster.local:443" "uri" "spiffe://iori-kind.local/owners/iori-wal-owner"
+  {{- $wal := dig "wal" "owner" (dict) $embedded -}}
+  {{- $walOrigin := "https://iori-wal-owner.prt-iori.svc.cluster.local:443" -}}
+  {{- include "iori.assignmentBaoPinPeer" (dict "peer" $wal "name" "WAL owner"
+        "origin" $walOrigin "uri" $proxyServerURI
         "prefix" $prefix "ca" "backend-servers-ca.crt" "leaf" "controller-wal") -}}
+  {{- $_ := set $proxyEndpoints (trimSuffix ":443" $walOrigin) $wal -}}
   {{- if $preparation -}}
-    {{- include "iori.assignmentBaoPinPeer" (dict "peer" (get $preparation "policyOwner") "name" "plan policy"
-        "origin" "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443" "uri" "spiffe://iori-kind.local/owners/iori-vault-projection-proof"
+    {{- $policy := get $preparation "policyOwner" -}}
+    {{- $policyOrigin := "https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443" -}}
+    {{- include "iori.assignmentBaoPinPeer" (dict "peer" $policy "name" "plan policy"
+        "origin" $policyOrigin "uri" $proxyServerURI
         "prefix" $prefix "ca" "backend-servers-ca.crt" "leaf" "controller-plan-policy") -}}
+    {{- $_ := set $proxyEndpoints (trimSuffix ":443" $policyOrigin) $policy -}}
     {{- if or (ne (get $preparation "protectedOwnerCaFile") (printf "%sbackend-servers-ca.crt" $prefix))
             (hasKey (dig "localPlan" "material" "kubernetes" (dict) $embedded) "readTokenFile") -}}
       {{- fail "OpenBao assignmentController plan preparation requires the issued backend CA and its runtime Kubernetes credential" -}}
     {{- end -}}
-    {{- $_ := set $leaves "controller-plan-policy" "controller-plan-policy" -}}
+    {{- $_ := set $leaves "controller-plan-policy" $proxyClientLeaf -}}
   {{- else -}}
     {{- include "iori.assignmentExternalPeer" (dict "peer" $remotePlan "purpose" "planOwner" "prefix" $prefix) -}}
     {{- $_ := set $public "plan-owner-ca.crt" (include "iori.assignmentExternalTrust" (dict "root" $root "profile" $profile "purpose" "planOwner")) -}}
     {{- $_ := set $leaves "controller-plan-owner" "controller-plan-owner" -}}
   {{- end -}}
-  {{- $_ := set $leaves "controller-wal" "controller-wal" -}}
+  {{- $_ := set $leaves "controller-wal" $proxyClientLeaf -}}
   {{- $registry = include "iori.nativeZotRegistry" (dict "namespace" $root.Release.Namespace "mount" $mount) | fromJson -}}
   {{- $oldRegistry := get $embedded "registry" | default dict -}}
   {{- range $key, $value := $oldRegistry -}}
@@ -130,9 +139,9 @@
   {{- $signer = get $embedded "signer" | default dict -}}
   {{- $pins := include "iori.baoPublicPins" $root | fromJson -}}
   {{- $walCaller := dig "allowedCallers" "assignmentController" (dict) $root.Values.walOwner -}}
-  {{- if not (and $root.Values.walOwner.enabled (eq $walCaller.uri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal")
-                   (eq $walCaller.spkiSha256 (get $pins "controller-wal.spki.sha256"))) -}}
-    {{- fail "OpenBao assignmentController requires the installed WAL owner and issued controller-wal caller pin" -}}
+  {{- if not (and $root.Values.walOwner.enabled (eq $walCaller.uri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy")
+                   (eq $walCaller.spkiSha256 (get $pins (printf "%s.spki.sha256" $proxyClientLeaf)))) -}}
+    {{- fail "OpenBao assignmentController requires the installed WAL owner and issued controller-to-proxy caller pin" -}}
   {{- end -}}
   {{- $pin := get $pins "workload-owner.ed25519" -}}
   {{- if not (and (regexMatch `^[A-Za-z0-9_-]{43}$` $pin) (get $signer "issuer") (get $signer "keyId")
@@ -159,13 +168,15 @@
     {{- if not (and (kindIs "map" .) (eq (len .) 2) (hasKey . "observer") (hasKey . "readback")) -}}
       {{- fail "assignmentController ordinaryStatus requires one observer and one readback" -}}
     {{- end -}}
-    {{- $_ := set $authorities "workload-status-ca.crt" "workload-status" -}}
+    {{- $_ := set $authorities "workload-status-ca.crt" "backend-servers" -}}
     {{- range $role := list "observer" "readback" -}}
       {{- $leaf := printf "workload-%s-client" $role -}}
-      {{- include "iori.assignmentBaoPinPeer" (dict "peer" (get $workload.ordinaryStatus $role) "name" $role
-        "origin" (printf "https://iori-workload-%s.prt-iori.svc.cluster.local" $role) "uri" (printf "spiffe://iori/workload-%s/server" $role)
+      {{- $peer := get $workload.ordinaryStatus $role -}}
+      {{- $origin := printf "https://iori-workload-%s.prt-iori.svc.cluster.local" $role -}}
+      {{- include "iori.assignmentBaoPinPeer" (dict "peer" $peer "name" $role "origin" $origin "uri" $proxyServerURI
         "prefix" $prefix "ca" "workload-status-ca.crt" "leaf" $leaf "defaultPort" true) -}}
-      {{- $_ := set $leaves $leaf (printf "controller-%s" $leaf) -}}
+      {{- $_ := set $proxyEndpoints $origin $peer -}}
+      {{- $_ := set $leaves $leaf $proxyClientLeaf -}}
     {{- end -}}
   {{- end -}}
   {{- with $workload.nativeAdmission -}}
@@ -211,7 +222,7 @@
 {{- if $registry -}}
   {{- $sources = concat $sources $registry.projectedSources -}}
 {{- end -}}
-{{- dict "files" $files "public" $public "sources" $sources | mustToJson -}}
+{{- dict "files" $files "public" $public "sources" $sources "proxyEndpoints" $proxyEndpoints | mustToJson -}}
 {{- end -}}
 
 {{- define "iori.assignmentExternalPeer" -}}
@@ -356,6 +367,7 @@
 {{- end -}}
 
 {{- define "iori.assignmentBaoJournalVolume" -}}
+{{- $client := get (include "iori.postgresComponentClients" . | fromJson) "iori-controller" -}}
 - name: {{ .name }}
   projected:
     defaultMode: 0440
@@ -367,6 +379,6 @@
           name: iori-postgres-ca
           items: [{key: ca.crt, path: ca.crt}]
       - secret:
-          name: {{ .leaf }}
+          name: {{ printf "tls-%s" $client.certificate }}
           items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
 {{- end -}}

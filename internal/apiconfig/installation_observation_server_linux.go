@@ -4,6 +4,7 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -178,13 +179,29 @@ func (cfg installationObservationConfiguration) openListeners(budget time.Durati
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
+	samplerCertificate, readbackCertificate := &sample.TLSConfig.Certificates[0], &reader.TLSConfig.Certificates[0]
 	peers := append(slices.Clone(cfg.Sampler.CallerURIs), cfg.Readback.CallerURIs...)
 	identities := []vaultRouteIdentity{
-		{&sample.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
-		{&reader.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
+		{samplerCertificate, x509.ExtKeyUsageServerAuth},
+		{readbackCertificate, x509.ExtKeyUsageServerAuth},
+	}
+	installedProxy := cfg.Sampler.Listen.Address == ":17443" && cfg.Readback.Listen.Address == ":18443" &&
+		len(cfg.Sampler.CallerURIs) == 1 && cfg.Sampler.CallerURIs[0] == installationControllerProxyURI &&
+		len(cfg.Readback.CallerURIs) == 2 && slices.Contains(cfg.Readback.CallerURIs, installationControllerProxyURI) &&
+		slices.Contains(cfg.Readback.CallerURIs, installationAPIProxyURI)
+	if installedProxy {
+		if !bytes.Equal(samplerCertificate.Certificate[0], readbackCertificate.Certificate[0]) ||
+			!sample.TLSConfig.ClientCAs.Equal(reader.TLSConfig.ClientCAs) {
+			return nil, nil, nil, nil, errors.New("installation observation requires the same installed proxy certificate and client CA for sampler and readback")
+		}
+		// Both listeners reserve the same material. Each retains its own caller allowlist.
+		peers, identities = slices.Clone(cfg.Readback.CallerURIs), identities[:1]
 	}
 	if err := separateVaultRouteIdentities(peers, identities); err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("installation observation listener identities: %w", err)
+	}
+	if installedProxy && !ownerhttp.MatchesPeerURI(samplerCertificate.Leaf, installationProxyServerURI) {
+		return nil, nil, nil, nil, errors.New("installation observation requires the installed proxy server identity")
 	}
 	return sample, reader, peers, identities, nil
 }

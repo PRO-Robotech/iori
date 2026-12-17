@@ -221,8 +221,8 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $namespace := .Release.Namespace -}}
 {{- $walOwner := .Values.walOwner | default dict -}}
 {{- if not (and $walOwner.enabled (eq (include "iori.walOwnerWorkload" .) "iori-proxy")
-               (hasKey ($walOwner.allowedCallers | default dict) "workloadFenceReadback")) -}}
-  {{- fail "proxy.fence requires the local WAL owner and its dedicated pinned WAL caller workloadFenceReadback" -}}
+               (hasKey ($walOwner.allowedCallers | default dict) "proxy")) -}}
+  {{- fail "proxy.fence requires the local WAL owner and the pinned internal proxy caller" -}}
 {{- end -}}
 {{- if ne .Values.postgresql.name "iori-postgres" -}}
   {{- fail "proxy.fence requires the standard iori-postgres cluster" -}}
@@ -250,16 +250,13 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $allowed := dict
     "aclController" (dict "app.kubernetes.io/name" "iori-acl-controller" "app.kubernetes.io/instance" "iori-acl-controller"
                           "app.kubernetes.io/component" "vault-projection-reconcile")
-    "projectionProof" (include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson)
+    "proxy" (include "iori.walOwnerLabels" "iori-proxy" | fromJson)
     "api" (include "iori.walOwnerLabels" "iori-api" | fromJson) -}}
-{{- if .Values.proxy.workloadGuard.enabled -}}
-  {{- $_ := set $allowed "workloadGuard" (include "iori.workloadGuardLabels" . | fromJson) -}}
-{{- end -}}
 {{- $readerURIs := list -}}
 {{- $ingressPeers := list -}}
 {{- range $role, $uri := $fence.readers -}}
   {{- if not (hasKey $allowed $role) -}}
-    {{- fail "proxy.fence.readers permits only aclController, projectionProof, api or an enabled workloadGuard" -}}
+    {{- fail "proxy.fence.readers permits only aclController, proxy or api" -}}
   {{- end -}}
   {{- if not (and (kindIs "string" $uri) (regexMatch $peerPattern $uri) (not (regexMatch `/\.{1,2}(/|$)` $uri))
                   (le (len $uri) 2048) (not (has $uri $readerURIs))) -}}
@@ -277,8 +274,8 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   {{- $database := include "iori.baoAdapterDatabase" (dict "root" . "role" "workload-fence-reader" "mount" $mount) | fromJson -}}
   {{- $files = dict "fence.dsn" $database.dsn -}}
   {{- $sources = concat $database.sources (include "iori.baoProxyTLS" (dict "root" .
-      "leaves" (dict "tls" "workload-fence" "wal-client" "fence-to-wal")
-      "authorities" (dict "client-ca.crt" "candidate-client" "wal-ca.crt" "backend-servers")) | fromJsonArray) -}}
+      "leaves" (dict "tls" "iori-proxy-server" "wal-client" "iori-proxy-internal-client")
+      "authorities" (dict "client-ca.crt" "proxy-client" "wal-ca.crt" "backend-servers")) | fromJsonArray) -}}
   {{- $materialKind = "ConfigMap" -}}
 {{- else -}}
   {{- $materialKeys := list "tls.crt" "tls.key" "client-ca.crt" "wal-client.crt" "wal-client.key" "wal-ca.crt" -}}
@@ -316,7 +313,7 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
   (dict "to" (list $walPeer) "ports" (list (dict "protocol" "TCP" "port" (include "iori.walOwnerPort" "iori-proxy" | int))))) -}}
 {{- dict "name" $name "mode" "kubernetes" "image" .Values.proxy.image "revision" $revision "mount" $mount
           "config" $cfg "files" $files "projectedSources" $sources "kubernetesToken" true
-          "materialKind" $materialKind "tlsLeaf" (ternary "tls-workload-fence" "" $openBao)
+          "materialKind" $materialKind "tlsLeaf" (ternary "tls-iori-proxy-server" "" $openBao)
           "ingressPeers" $ingressPeers "egress" $egress | toJson -}}
 {{- end -}}
 
@@ -431,7 +428,6 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
 {{- $pullSecrets := list -}}
 {{- $egress := list -}}
 {{- $ingressPorts := list -}}
-{{- $leaves := list -}}
 {{- range $profile := $profiles -}}
   {{- if or (ne $profile.image $image) (ne $profile.revision $revision) -}}
     {{- fail "proxy providers must use the same pinned adapter image and source revision" -}}
@@ -464,17 +460,17 @@ https://iori-workload-fence-readback.prt-iori.svc.cluster.local
       {{- fail (printf "OpenBao proxy listener %s requires public configuration and projected materials" $profile.name) -}}
     {{- end -}}
     {{- $leaf := include "iori.baoProxyListenerLeaf" (dict "profile" $profile "listen" $listen) -}}
-    {{- if has $leaf $leaves -}}
-      {{- fail (printf "OpenBao proxy listener %s requires its own TLS certificate" $profile.name) -}}
+    {{- if ne $leaf "tls-iori-proxy-server" -}}
+      {{- fail (printf "OpenBao proxy listener %s requires the installed proxy server certificate" $profile.name) -}}
     {{- end -}}
-    {{- $leaves = append $leaves $leaf -}}
+
   {{- else -}}
     {{- range $label, $dedicated := dict "Vault projection proof" $proof "Vault route" $vaultRoute "workload fence" $fence
         "Vault workload guard" $guard "workload delivery" $delivery -}}
       {{- if and $dedicated (ne $mode $dedicated.mode) -}}
         {{- range list "tls.crt" "tls.key" -}}
           {{- if eq (get $dedicated.files . | trim) (get $profile.files . | trim) -}}
-            {{- fail (printf "the proxy %s listener requires its own TLS certificate and private key" $label) -}}
+            {{- fail (printf "the proxy %s listener requires the installed proxy server certificate and private key" $label) -}}
           {{- end -}}
         {{- end -}}
       {{- end -}}
@@ -512,12 +508,12 @@ spec:
     {{- if ne ($observation.materialKind | default "") "ConfigMap" -}}
       {{- fail "OpenBao proxy workload observation requires public configuration and projected materials" -}}
     {{- end -}}
-    {{- range $role, $leaf := dict "sampler" "tls-workload-observer" "readback" "tls-workload-readback" -}}
+    {{- range $role, $leaf := dict "sampler" "tls-iori-proxy-server" "readback" "tls-iori-proxy-server" -}}
       {{- $projected := include "iori.baoProxyListenerLeaf" (dict "profile" $observation "listen" (get $observation.config $role).listen "leaf" $leaf) -}}
-      {{- if has $projected $leaves -}}
-        {{- fail (printf "OpenBao proxy workload observation %s requires its own TLS certificate" $role) -}}
+      {{- if ne $projected "tls-iori-proxy-server" -}}
+        {{- fail (printf "OpenBao proxy workload observation %s requires the installed proxy server certificate" $role) -}}
       {{- end -}}
-      {{- $leaves = append $leaves $projected -}}
+
     {{- end -}}
   {{- end -}}
   {{- $mode := $observation.mode -}}

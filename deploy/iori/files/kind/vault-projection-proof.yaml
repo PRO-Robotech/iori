@@ -3,13 +3,13 @@ installationId: iori-mvp
 timeout: 3s
 candidateAuthority:
   origin: https://iori-api-projection.prt-iori.svc.cluster.local:11443
-  peerUri: spiffe://iori-kind.local/owners/iori-api-projection
+  peerUri: spiffe://iori-kind.local/owners/iori-api
 runtimeBindingAuthority:
   origin: https://iori-api-projection.prt-iori.svc.cluster.local:11443
-  peerUri: spiffe://iori-kind.local/owners/iori-api-projection
+  peerUri: spiffe://iori-kind.local/owners/iori-api
 nativeWorkloads:
   fence:
-    peerUri: spiffe://iori-kind.local/owners/iori-workload-fence-readback
+    peerUri: spiffe://iori-kind.local/owners/iori-proxy
   render:
     carrierImage: {$ref: images.carrier}
     readOnlyRootFilesystem: true
@@ -19,9 +19,9 @@ nativeWorkloads:
 proof:
   audience: iori-kind-vault-projection
   callers:
-    - spiffe://iori-kind.local/api/vault-projection-proof
-    - spiffe://iori-kind.local/vault-route/vault-projection-proof
-  planPolicyCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-policy
+    - spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
+    - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
+  planPolicyCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy
   signingKey:
     issuer: iori-kind-vault-projection-proof-signing
     keyId: installation-v1
@@ -39,4 +39,4 @@ wal:
   timeout: 3s
   owner:
     origin: https://iori-wal-owner.prt-iori.svc.cluster.local:443
-    peerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+    peerUri: spiffe://iori-kind.local/owners/iori-proxy

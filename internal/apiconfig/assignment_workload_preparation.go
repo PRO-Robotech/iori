@@ -43,7 +43,7 @@ type loadedWorkloadPlanPreparation struct {
 }
 
 func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadPlanMaterialAuthority, budget time.Duration,
-	origins, identities map[string]bool, identityCredential kubeobserve.CredentialProvider,
+	claims *controllerEndpointClaims, identityCredential kubeobserve.CredentialProvider,
 ) (*loadedWorkloadPlanPreparation, error) {
 	vault := vaultkv.Endpoint{Origin: a.VaultOrigin, Namespace: a.VaultNamespace, KVMount: a.IoriKVMount, AuthMode: vaultkv.AuthProtectedOAuth}
 	kaname, kanameErr := ioriclient.NormalizeOrigin(a.KanameOrigin)
@@ -66,7 +66,7 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 	if err != nil {
 		return nil, err
 	}
-	if pin.Origin == vault.Origin || pin.Origin == owner || pin.Origin == kaname || !claimControllerEndpoint(pin, origins, identities) {
+	if pin.Origin == vault.Origin || pin.Origin == owner || pin.Origin == kaname || !claims.claimProxyEndpoint(pin, policyTrust, installationProxyPolicyOrigin) {
 		return nil, errors.New("local workload plan preparation requires a distinct read-only policy owner")
 	}
 	policy, err := vaultprojection.NewWorkloadPlanPolicyClient(policyTrust, installation)

@@ -2,9 +2,12 @@
 """Render the OpenBao-backed cert-manager profiles against public CA records."""
 
 from base64 import b64encode
+from hashlib import sha256
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 import yaml
@@ -18,7 +21,8 @@ import proxy as fixture
 OPENBAO_NAMESPACE = "prt-openbao"
 IORI_NAMESPACE = "prt-iori"
 ISSUER_NAME = "bao-native-admission-client"
-CERTIFICATE_NAME = "tls-native-admission-client"
+CERTIFICATE_NAME = "tls-kube-apiserver-to-iori-controller-client"
+ADMISSION_SECRET = "tls-native-admission-client"
 CA_KEY = "native-admission-client.ca.crt"
 PUBLIC_TRUST = "iori-controller-apiserver-trust"
 CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
@@ -40,8 +44,8 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.server.documents["/apis/apps/v1"]["resources"].extend(
             fixture.discovery("apps/v1", [("daemonsets", "DaemonSet", True)])["resources"])
         self.server.requests = []
-        inventory = yaml.safe_load((CHART / "files/inventory.yaml").read_text())
-        authorities = {cert["authority"] for profile in inventory.values() for cert in profile["certificates"].values()}
+        self.inventory = yaml.safe_load((CHART / "files/inventory.yaml").read_text())
+        authorities = {cert["authority"] for profile in self.inventory.values() for cert in profile["certificates"].values()}
         keys = {f"{authority}.ca.crt" for authority in authorities | {"operator-client"}}
         keys.update(f"{authority}.anchor.crt" for authority in authorities if authority.endswith("-postgres"))
         keys.add("root.crt")
@@ -58,12 +62,14 @@ class BaoCertificateRenderTests(unittest.TestCase):
                 }, "data": data,
             }
 
-    def render(self, namespace, error=None, *, admission=False):
+    def render(self, namespace, error=None, *, admission=False, chart=CHART, server=True, profile="full", upgrade=False):
         result = subprocess.run([
-            "helm", "template", "bao-certificates", str(CHART), "--namespace", namespace,
-            "--kubeconfig", str(self.kubeconfig), "--dry-run=server", "--disable-openapi-validation",
+            "helm", "template", "bao-certificates", str(chart), "--namespace", namespace,
+            "--kubeconfig", str(self.kubeconfig), f"--dry-run={'server' if server else 'client'}", "--disable-openapi-validation",
             "--set-string", f"adapterImage={fixture.IMAGE}",
             "--set", f"kindAdmission={str(admission).lower()}",
+            "--set-string", f"certificateProfile={profile}",
+            *(["--is-upgrade"] if upgrade else []),
         ], text=True, capture_output=True, timeout=15, check=False)
         if error is not None:
             self.assertNotEqual(result.returncode, 0)
@@ -77,6 +83,53 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
         return docs
 
+    def test_certificate_names_and_secret_references_match_the_inventory(self):
+        for namespace, profile in self.inventory.items():
+            with self.subTest(namespace=namespace):
+                docs = self.render(namespace)
+                certificates = {name: doc["spec"] for (kind, name), doc in docs.items() if kind == "Certificate"}
+                managed = {cert["certificateName"]: (role, cert) for role, cert in profile["certificates"].items()
+                           if not cert.get("operatorCertificate")}
+                self.assertEqual(set(certificates), set(managed))
+                for name, (role, cert) in managed.items():
+                    spec = certificates[name]
+                    self.assertEqual(spec["secretName"], cert.get("secretName", f"tls-{role}"))
+                    self.assertEqual(spec["issuerRef"]["name"], f"bao-{role}")
+                    usages = ["digital signature"]
+                    if cert.get("usage"):
+                        usages.append(cert["usage"])
+                    if cert.get("controlPlane"):
+                        usages.append("client auth")
+                    self.assertEqual(spec["usages"], usages)
+
+    def test_managed_certificate_names_and_usages_are_validated(self):
+        cases = (
+            ("missing", "prt-cnpg", "cnpg-webhook", {"certificateName": None}, "requires certificateName"),
+            ("dns", "prt-cnpg", "cnpg-webhook", {"certificateName": "tls-CNPG-server"}, "lowercase DNS name"),
+            ("server", "prt-cnpg", "cnpg-webhook", {"certificateName": "tls-cnpg-webhook-client"}, "must end in -server"),
+            ("client", "prt-kaname", "kaname-client", {"certificateName": "tls-kaname-client-server"}, "must end in -client"),
+            ("peer", "prt-envoy", "envoy", {"certificateName": "tls-envoy-server"}, "must end in -peer"),
+            ("signer", "prt-zot", "launch-publisher", {"certificateName": "tls-iori-launch-publisher-server"}, "must end in -signer"),
+            ("digital-signature", "prt-kaname", "kaname-bootstrap-signer", {"certificateName": "tls-kaname-bootstrap-server"},
+             "must end in -signer"),
+            ("duplicate", "prt-cnpg", "cnpg-webhook", {"certificateName": "tls-openbao-server"}, "is also used by"),
+            ("control-plane-usage", "prt-envoy", "envoy", {"usage": "client auth"}, "controlPlane requires server auth"),
+            ("control-plane-type", "prt-envoy", "envoy", {"controlPlane": "true"}, "controlPlane must be a boolean"),
+            ("usage", "prt-zot", "zot-server", {"usage": "email protection"}, "usage must be client auth"),
+        )
+        with TemporaryDirectory() as temporary:
+            chart = Path(temporary) / "chart"
+            shutil.copytree(CHART, chart, ignore=shutil.ignore_patterns("tests"))
+            path = chart / "files/inventory.yaml"
+            inventory = path.read_text()
+            for name, namespace, role, changes, error in cases:
+                with self.subTest(name=name):
+                    profiles = yaml.safe_load(inventory)
+                    cert = profiles[namespace]["certificates"][role]
+                    cert.update(changes)
+                    path.write_text(yaml.safe_dump(profiles))
+                    self.render(namespace, error=error, chart=chart, server=False)
+
     def test_postgres_leaves_share_only_their_own_openbao_authority(self):
         for app in ("iori", "kaname"):
             namespace, database = f"prt-{app}", f"{app}-postgres"
@@ -88,9 +141,10 @@ class BaoCertificateRenderTests(unittest.TestCase):
                 for purpose, usage in (("server", "server auth"), ("replication", "client auth")):
                     role = f"{database}-{purpose}"
                     identity = f"bao-{role}"
-                    leaf = docs["Certificate", f"tls-{role}"]["spec"]
+                    entry = self.inventory[namespace]["certificates"][role]
+                    leaf = docs["Certificate", entry["certificateName"]]["spec"]
                     self.assertFalse(leaf.get("isCA", False))
-                    self.assertEqual(leaf["secretName"], f"tls-{role}")
+                    self.assertEqual(leaf["secretName"], entry.get("secretName", f"tls-{role}"))
                     self.assertEqual(leaf["secretTemplate"]["labels"]["cnpg.io/reload"], "true")
                     self.assertEqual(leaf["privateKey"]["rotationPolicy"], "Always")
                     self.assertEqual(leaf["usages"], ["digital signature", usage])
@@ -115,7 +169,7 @@ class BaoCertificateRenderTests(unittest.TestCase):
         certificate = docs["Certificate", CERTIFICATE_NAME]
         self.assertEqual(certificate["metadata"]["namespace"], OPENBAO_NAMESPACE)
         spec = certificate["spec"]
-        self.assertEqual(spec["secretName"], CERTIFICATE_NAME)
+        self.assertEqual(spec["secretName"], ADMISSION_SECRET)
         self.assertEqual(spec["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": ISSUER_NAME})
         self.assertEqual(spec["uris"], [CALLER])
         self.assertEqual(spec["usages"], ["digital signature", "client auth"])
@@ -164,7 +218,7 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertEqual(container["securityContext"]["capabilities"], {"drop": ["ALL"]})
         self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
         volumes = {v["name"]: v for v in pod["volumes"]}
-        self.assertEqual(volumes["certificate"]["secret"]["secretName"], CERTIFICATE_NAME)
+        self.assertEqual(volumes["certificate"]["secret"]["secretName"], ADMISSION_SECRET)
         self.assertEqual(volumes["issuer"]["configMap"]["items"], [{"key": CA_KEY, "path": "ca.crt"}])
         output = "/run/iori-native-admission"
         self.assertEqual(volumes["publication"]["hostPath"], {"path": output, "type": "Directory"})
@@ -208,28 +262,79 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.server.documents[PKI_PATH]["data"][CA_KEY] += public_pem("root.crt")
         self.render(IORI_NAMESPACE, error="requires a single native-admission-client CA certificate")
 
-    def test_wal_listener_uses_the_openbao_server_issuer_and_public_client_ca(self):
+    def test_iori_proxy_uses_the_openbao_server_issuer_and_public_client_ca(self):
         docs = self.render(IORI_NAMESPACE)
-        certificate = docs["Certificate", "tls-wal-owner"]["spec"]
-        self.assertEqual(certificate["secretName"], "tls-wal-owner")
-        self.assertEqual(certificate["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": "bao-wal-owner"})
-        self.assertEqual(certificate["dnsNames"], ["iori-wal-owner.prt-iori.svc.cluster.local"])
-        self.assertEqual(certificate["uris"], ["spiffe://iori-kind.local/owners/iori-wal-owner"])
-        self.assertEqual(certificate["usages"], ["digital signature", "server auth"])
-        issuer = docs["Issuer", "bao-wal-owner"]["spec"]["vault"]
-        self.assertEqual(issuer["path"], "pki-backend-servers/sign/wal-owner")
-        self.assertEqual(issuer["auth"]["kubernetes"]["role"], "bao-wal-owner")
+        server = docs["Certificate", "tls-iori-proxy-server"]["spec"]
+        self.assertEqual(server["secretName"], "tls-iori-proxy-server")
+        self.assertEqual(server["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
+                                               "name": "bao-iori-proxy-server"})
+        self.assertIn("iori-wal-owner.prt-iori.svc.cluster.local", server["dnsNames"])
+        self.assertEqual(server["uris"], ["spiffe://iori-kind.local/owners/iori-proxy"])
+        self.assertEqual(server["usages"], ["digital signature", "server auth"])
+        issuer = docs["Issuer", "bao-iori-proxy-server"]["spec"]["vault"]
+        self.assertEqual(issuer["path"], "pki-backend-servers/sign/iori-proxy-server")
+        self.assertEqual(issuer["auth"]["kubernetes"]["role"], "bao-iori-proxy-server")
+        client = docs["Certificate", "tls-iori-api-to-proxy-client"]["spec"]
+        self.assertEqual(client["usages"], ["digital signature", "client auth"])
+        issuer = docs["Issuer", "bao-iori-api-to-proxy-client"]["spec"]["vault"]
+        self.assertEqual(issuer["path"], "pki-proxy-client/sign/iori-api-to-proxy-client")
         trust = docs["ConfigMap", "bao-certificates-trust"]
         self.assertTrue(trust["immutable"])
-        self.assertEqual(trust["data"]["wal-client.ca.crt"], public_pem("wal-client.ca.crt"))
+        self.assertEqual(trust["data"]["proxy-client.ca.crt"], public_pem("proxy-client.ca.crt"))
+
+    def test_iori_base_issues_and_verifies_exactly_its_iori_roles(self):
+        docs = self.render(IORI_NAMESPACE, profile="iori-base")
+        inventory = self.inventory[IORI_NAMESPACE]["certificates"]
+        omitted = {name for name in inventory if name.startswith(("d5-", "iori-postgres-db-order-"))}
+        omitted.update(("controller-owner-control", "controller-plan-owner", "iori-postgres-vault-projection-proof"))
+        roles = sorted(inventory.keys() - omitted)
+        self.assertEqual(len(roles), 33)
+        identities = [f"bao-{role}" for role in roles]
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"},
+                         {inventory[role]["certificateName"] for role in roles})
+        self.assertEqual({name for kind, name in docs if kind == "Issuer"}, set(identities))
+        verifier = "bao-certificates-verify"
+        self.assertEqual({name for kind, name in docs if kind == "ServiceAccount"}, set(identities) | {verifier})
+        self.assertEqual(docs["Role", "bao-certificates-tokenrequest"]["rules"], [
+            {"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"], "resourceNames": identities},
+        ])
+        publications = ["iori-certificates-public", "iori-projection-public"]
+        self.assertEqual(docs["Role", verifier]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"], "resourceNames": publications},
+        ])
+        self.assertNotIn(("ConfigMap", "iori-d5-certificates-public"), docs)
+        trust = docs["ConfigMap", "bao-certificates-trust"]
+        self.assertTrue(trust["immutable"])
+        self.assertEqual(trust["metadata"]["annotations"]["iori.pro-robotech.io/certificate-profile"], "iori-base")
+        for authority in ("d5-reference-client", "d5-lease-client", "d5-binding-client", "plan-owner-client", "owner-control-client"):
+            self.assertNotIn(f"{authority}.ca.crt", trust["data"])
+        pod = docs["Job", verifier]["spec"]["template"]["spec"]
+        job_arguments = ["verify-bao-certificates", IORI_NAMESPACE, "iori-base", sha256("\n".join(roles).encode()).hexdigest()]
+        self.assertEqual(pod["containers"][0]["args"], job_arguments)
+        volumes = {volume["name"]: volume["projected"]["sources"] for volume in pod["volumes"]}
+        self.assertEqual(volumes["certificates"], [{"configMap": {"name": "bao-certificates-trust", "items": [
+            {"key": "root.crt", "path": "root.crt"},
+            *[{"key": f'{inventory[role]["authority"]}.ca.crt', "path": f"{role}.issuer.crt"} for role in roles],
+        ]}}, *[{"secret": {"name": inventory[role].get("secretName", f"tls-{role}"),
+                          "items": [{"key": "tls.crt", "path": f"{role}.crt"}]}} for role in roles]])
+
+    def test_iori_base_requires_a_fresh_prt_iori_installation(self):
+        self.render("prt-openbao", profile="iori-base", error="certificateProfile=iori-base requires prt-iori")
+        self.render(IORI_NAMESPACE, profile="unknown", error="certificateProfile must be full or iori-base")
+        self.render(IORI_NAMESPACE, profile="iori-base", upgrade=True, error="certificateProfile=iori-base is install-only")
+        self.render(IORI_NAMESPACE, upgrade=True)
+        trust = self.render(IORI_NAMESPACE, profile="iori-base")["ConfigMap", "bao-certificates-trust"]
+        self.server.documents[f"/api/v1/namespaces/{IORI_NAMESPACE}/configmaps/bao-certificates-trust"] = trust
+        self.render(IORI_NAMESPACE, upgrade=True, error="certificateProfile=iori-base is install-only")
 
     def test_remote_controller_peers_have_separate_issuers_and_identities(self):
         docs = self.render(IORI_NAMESPACE)
         for name, authority in (("controller-plan-owner", "plan-owner-client"), ("controller-owner-control", "owner-control-client")):
             with self.subTest(name=name):
                 identity = "bao-" + name
-                certificate = docs["Certificate", "tls-" + name]["spec"]
-                self.assertEqual(certificate["secretName"], "tls-" + name)
+                entry = self.inventory[IORI_NAMESPACE]["certificates"][name]
+                certificate = docs["Certificate", entry["certificateName"]]["spec"]
+                self.assertEqual(certificate["secretName"], entry.get("secretName", "tls-" + name))
                 self.assertEqual(certificate["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": identity})
                 self.assertEqual(certificate["usages"], ["digital signature", "client auth"])
                 self.assertEqual(certificate["uris"], [f"spiffe://iori-kind.local/ns/prt-iori/sa/iori-{name}"])
@@ -240,8 +345,8 @@ class BaoCertificateRenderTests(unittest.TestCase):
 
     def test_launch_publisher_gets_only_its_code_signing_identity(self):
         docs = self.render("prt-zot")
-        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-zot-server", "tls-launch-publisher"})
-        cert = docs["Certificate", "tls-launch-publisher"]["spec"]
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-zot-server", "tls-iori-launch-publisher-signer"})
+        cert = docs["Certificate", "tls-iori-launch-publisher-signer"]["spec"]
         self.assertEqual(cert["secretName"], "tls-launch-publisher")
         self.assertEqual(cert["commonName"], "iori-launch-publisher-signer")
         self.assertEqual(cert["usages"], ["digital signature", "code signing"])
@@ -258,10 +363,11 @@ class BaoCertificateRenderTests(unittest.TestCase):
         namespace = "prt-oci-publish"
         docs = self.render(namespace)
         roles = ("application-publisher", "application-publisher-server")
-        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {f"tls-{role}" for role in roles})
-        for role, authority, usage, rotation in zip(roles,
+        names = ("tls-iori-application-publisher-signer", "tls-application-publisher-server")
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, set(names))
+        for role, name, authority, usage, rotation in zip(roles, names,
                 ("image-signing", "application-publisher-server"), ("code signing", "server auth"), ("Never", "Always")):
-            certificate = docs["Certificate", f"tls-{role}"]
+            certificate = docs["Certificate", name]
             self.assertEqual(certificate["metadata"]["namespace"], namespace)
             issuer_name = f"bao-{role}"
             spec = certificate["spec"]
@@ -275,7 +381,7 @@ class BaoCertificateRenderTests(unittest.TestCase):
             self.assertEqual(vault["path"], f"pki-{authority}/sign/{role}")
             self.assertEqual(vault["auth"]["kubernetes"], {"mountPath": "/v1/auth/k8s-kind", "role": issuer_name,
                                                            "serviceAccountRef": {"name": issuer_name}})
-        signer = docs["Certificate", "tls-application-publisher"]["spec"]
+        signer = docs["Certificate", "tls-iori-application-publisher-signer"]["spec"]
         server = docs["Certificate", "tls-application-publisher-server"]["spec"]
         self.assertEqual(signer["commonName"], "iori-application-publisher-signer")
         self.assertTrue({"uris", "dnsNames"}.isdisjoint(signer))
@@ -328,10 +434,11 @@ class BaoCertificateRenderTests(unittest.TestCase):
 
     def test_application_publisher_client_uses_its_dedicated_mtls_issuer(self):
         docs = self.render(IORI_NAMESPACE)
-        client = docs["Certificate", "tls-application-publisher-client"]
+        entry = self.inventory[IORI_NAMESPACE]["certificates"]["application-publisher-client"]
+        client = docs["Certificate", entry["certificateName"]]
         self.assertEqual(client["metadata"]["namespace"], IORI_NAMESPACE)
         spec = client["spec"]
-        self.assertEqual(spec["secretName"], "tls-application-publisher-client")
+        self.assertEqual(spec["secretName"], entry.get("secretName", "tls-application-publisher-client"))
         self.assertEqual(spec["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
                                             "name": "bao-application-publisher-client"})
         self.assertEqual(spec["uris"], ["spiffe://iori-kind.local/owners/application-publication-client"])
@@ -357,11 +464,10 @@ class BaoCertificateRenderTests(unittest.TestCase):
         return objects
 
     def test_operator_webhooks_use_only_their_namespaced_openbao_issuers(self):
-        inventory = yaml.safe_load((CHART / "files/inventory.yaml").read_text())
         for ns in ("prt-kyverno", "prt-cnpg", "prt-observability"):
             with self.subTest(namespace=ns):
                 profile = self.render(ns)
-                requests = inventory[ns]["certificates"]
+                requests = self.inventory[ns]["certificates"]
                 self.assertEqual({name for kind, name in profile if kind == "Issuer"},
                                  {"bao-" + role for role in requests})
                 for role, request in requests.items():
@@ -373,7 +479,7 @@ class BaoCertificateRenderTests(unittest.TestCase):
                     if ns == "prt-observability":
                         self.assertFalse(any(k in ("Job", "Certificate") for k, _ in profile))
                         continue
-                    leaf = profile["Certificate", "tls-" + role]["spec"]
+                    leaf = profile["Certificate", request["certificateName"]]["spec"]
                     self.assertEqual(leaf["secretName"], request["secretName"])
                     self.assertEqual(leaf["issuerRef"]["name"], "bao-" + role)
                     self.assertEqual(leaf["usages"], ["digital signature", "server auth"])
@@ -397,7 +503,7 @@ class BaoCertificateRenderTests(unittest.TestCase):
         inject = "cert-manager.io/inject-ca-from"
         for kind in ("MutatingWebhookConfiguration", "ValidatingWebhookConfiguration"):
             config = docs[kind]
-            self.assertEqual(config["metadata"]["annotations"][inject], "prt-cnpg/tls-cnpg-webhook")
+            self.assertEqual(config["metadata"]["annotations"][inject], "prt-cnpg/tls-cnpg-webhook-server")
             self.assertTrue(config["webhooks"])
             for webhook in config["webhooks"]:
                 self.assertEqual(webhook["failurePolicy"], "Fail")
@@ -439,9 +545,12 @@ class BaoCertificateRenderTests(unittest.TestCase):
         docs = self.render_operator("iori-victoria-operator", "victoria-metrics-operator-0.69.0.tgz",
                                     "prt-observability", "victoria-operator.yaml")
         self.assertFalse(any(d["kind"] in ("Issuer", "ClusterIssuer") for d in docs))
-        leaf, = [d["spec"] for d in docs if d["kind"] == "Certificate"]
-        profile = yaml.safe_load((CHART / "files/inventory.yaml").read_text())["prt-observability"]
-        self.assertEqual(leaf["dnsNames"], profile["certificates"]["victoria-webhook"]["dnsNames"])
+        certificate, = [d for d in docs if d["kind"] == "Certificate"]
+        profile = self.inventory["prt-observability"]["certificates"]["victoria-webhook"]
+        self.assertTrue(profile["operatorCertificate"])
+        self.assertEqual(certificate["metadata"]["name"], profile["certificateName"])
+        leaf = certificate["spec"]
+        self.assertEqual(leaf["dnsNames"], profile["dnsNames"])
         self.assertEqual(leaf["duration"], "24h")
         self.assertEqual(leaf["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
                                              "name": "bao-victoria-webhook"})

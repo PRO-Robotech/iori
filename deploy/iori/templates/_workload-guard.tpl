@@ -101,16 +101,16 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $name := "iori-vault-workload-route" -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $mount := "/var/run/iori/vault-workload-route" -}}
-{{- $callerRole := "vaultWorkloadGuard" -}}
+{{- $callerRole := "proxy" -}}
 {{- $uris := include "iori.workloadGuardReaderURIs" . | fromJson -}}
 {{- $apiConfig := mustFromJson (get .Values.api.materialFiles "config.json" | default "{}") -}}
 {{- if not (dig "vaultProjectionAuthority" "nativeWorkloads" (dict) $apiConfig) -}}
   {{- fail "proxy.workloadGuard requires Helm-owned API native workload projection configuration" -}}
 {{- end -}}
 {{- if not (and (include "iori.singleReleaseKindDatabase" .) .Values.proxy.fence.enabled
-    (get .Values.proxy.fence.readers "workloadGuard") (include "iori.vaultProjectionProofInProxy" .)
+    (get .Values.proxy.fence.readers "proxy") (include "iori.vaultProjectionProofInProxy" .)
     (hasKey ($walOwner.allowedCallers | default dict) $callerRole)) -}}
-  {{- fail "proxy.workloadGuard requires the Kind Iori release, fence, projection proof and its own vaultWorkloadGuard WAL caller" -}}
+  {{- fail "proxy.workloadGuard requires the Kind Iori release, fence, projection proof and the pinned internal proxy WAL caller" -}}
 {{- end -}}
 {{- $bao := .Values.api.baoCertificates.enabled -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
@@ -161,14 +161,15 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- if not (and (not (hasKey $proof "clusterId")) (kindIs "map" $proof.key)
     (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` ($proof.profileId | default ""))
     (regexMatch `^sha256:[a-f0-9]{64}$` ($proof.profileDigest | default ""))
-    (regexMatch `^spiffe://[a-z0-9._-]{1,255}/ns/prt-iori/sa/iori-workload-delivery-owner$` ($cfg.callerUri | default ""))
+    (regexMatch `^spiffe://[a-z0-9._-]{1,255}/ns/prt-iori/sa/iori-proxy-internal$` ($cfg.callerUri | default ""))
     (eq $proof.audience "https://iori-vault-workload-route.prt-iori.svc.cluster.local:443")) -}}
   {{- fail "proxy.workloadGuard requires the workload plan profile and the dedicated delivery caller and proof audience" -}}
 {{- end -}}
 {{- $_ := set $proof "clusterId" .Values.proxy.fence.clusterId -}}
-{{- $otherCallers := list $cfg.callerUri (get .Values.proxy.fence.readers "workloadGuard")
+{{- $otherCallers := list $cfg.callerUri (get .Values.proxy.fence.readers "proxy")
                         (dig $callerRole "uri" "" $walOwner.allowedCallers) -}}
-{{- if or (has $uris.plan $otherCallers) (has $uris.target $otherCallers) -}}
+{{- $internal := and (eq $uris.plan "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal") (deepEqual ($otherCallers | uniq) (list $uris.plan)) -}}
+{{- if or (and (has $uris.plan $otherCallers) (not $internal)) (has $uris.target $otherCallers) -}}
   {{- fail "proxy.workloadGuard runtime readers require identities separate from the delivery, fence and WAL callers" -}}
 {{- end -}}
 {{- $vault := $cfg.vault -}}
@@ -212,7 +213,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $paths := list -}}
 {{- if $bao -}}
   {{- $pins := include "iori.baoPublicPins" . | fromJson -}}
-  {{- if or $files $guard.materialBinaryFiles (ne $cfg.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner")
+  {{- if or $files $guard.materialBinaryFiles (ne $cfg.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal")
             (ne $cfg.proof.key.publicKey (get $pins "delivery-proof.ed25519"))
             (ne $cfg.nativeObservation.witnessPublicKey (get $pins "workload-owner.ed25519")) -}}
     {{- fail "the OpenBao workload guard requires the installed signing keys, workload delivery caller and no inline material" -}}
@@ -222,15 +223,15 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- $_ := set $files "attempt.dsn" $attempt.dsn -}}
   {{- $_ := set $files "witness.dsn" $witness.dsn -}}
   {{- $tls := include "iori.baoProxyTLS" (dict "root" .
-       "leaves" (dict "tls" "workload-guard" "guard-to-fence" "guard-to-fence" "guard-to-policy" "guard-to-policy"
-                      "guard-to-target" "guard-to-target" "guard-to-wal" "guard-to-wal" "iori-vault-workload-guard-edge" "iori-vault-workload-guard-edge")
-       "authorities" (dict "client-ca.crt" "route-client" "backend-servers-ca.crt" "backend-servers"
+       "leaves" (dict "tls" "iori-proxy-server" "guard-to-fence" "iori-proxy-internal-client" "guard-to-policy" "iori-proxy-internal-client"
+                      "guard-to-target" "iori-proxy-to-api-client" "guard-to-wal" "iori-proxy-internal-client" "proxy-to-kaname" "iori-proxy-to-kaname-client")
+       "authorities" (dict "client-ca.crt" "proxy-client" "backend-servers-ca.crt" "backend-servers"
                            "delivery-ca.crt" "backend-servers" "kaname-ca.crt" "kaname-server")) | fromJsonArray -}}
   {{- range $source := $tls -}}
     {{- range (coalesce $source.secret $source.configMap).items -}}{{- $paths = append $paths .path -}}{{- end -}}
   {{- end -}}
   {{- $sources = concat $attempt.sources $witness.sources $tls -}}
-  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-workload-guard" -}}
+  {{- $public = dict "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" -}}
 {{- else -}}
 {{- range list "tls.crt" "tls.key" "client-ca.crt" -}}
   {{- if not (hasKey $files .) -}}

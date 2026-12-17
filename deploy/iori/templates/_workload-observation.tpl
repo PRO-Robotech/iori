@@ -13,9 +13,6 @@
   {{- fail "proxy.workloadObservation configuration requires version 1, one sampler caller and two readback callers" -}}
 {{- end -}}
 {{- $peers := concat $cfg.sampler.callerUris $cfg.readback.callerUris -}}
-{{- if ne (len ($peers | uniq)) 3 -}}
-  {{- fail "proxy.workloadObservation requires distinct sampler and readback identities" -}}
-{{- end -}}
 {{- $peerPattern := `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` -}}
 {{- range $uri := $peers -}}
   {{- if not (and (kindIs "string" $uri) (le (len $uri) 2048) (regexMatch $peerPattern $uri)
@@ -24,6 +21,16 @@
   {{- end -}}
 {{- end -}}
 {{- $bao := $root.Values.api.baoCertificates.enabled -}}
+{{- if $bao -}}
+  {{- $controller := "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy" -}}
+  {{- $api := "spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy" -}}
+  {{- if not (and (eq (index $cfg.sampler.callerUris 0) $controller) (has $controller $cfg.readback.callerUris)
+                  (has $api $cfg.readback.callerUris)) -}}
+    {{- fail "OpenBao workload observation requires the installed controller sampler and API and controller readback callers" -}}
+  {{- end -}}
+{{- else if ne (len ($peers | uniq)) 3 -}}
+  {{- fail "proxy.workloadObservation requires distinct sampler and readback identities" -}}
+{{- end -}}
 {{- $files := deepCopy $values.materialFiles -}}
 {{- $binary := deepCopy $values.materialBinaryFiles -}}
 {{- if not (and (kindIs "map" $files) (kindIs "map" $binary)) -}}
@@ -71,8 +78,8 @@
   {{- $db := include "iori.baoAdapterDatabase" (dict "root" $root "role" "workload-readback" "mount" $mount) | fromJson -}}
   {{- $_ := set $files "readback.dsn" $db.dsn -}}
   {{- $sources = concat $db.sources (include "iori.baoProxyTLS" (dict "root" $root
-       "leaves" (dict "sampler" "workload-observer" "readback" "workload-readback")
-       "authorities" (dict "sampler-client-ca.crt" "workload-observer-client" "readback-client-ca.crt" "workload-readback-client")) | fromJsonArray) -}}
+       "leaves" (dict "sampler" "iori-proxy-server" "readback" "iori-proxy-server")
+       "authorities" (dict "sampler-client-ca.crt" "proxy-client" "readback-client-ca.crt" "proxy-client")) | fromJsonArray) -}}
   {{- $_ := set $public "materialKind" "ConfigMap" -}}
 {{- else -}}
 {{- range $ext := list "crt" "key" -}}

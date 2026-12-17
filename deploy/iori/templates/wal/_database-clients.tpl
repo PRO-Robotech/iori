@@ -25,6 +25,9 @@ true
 {{- range (include "iori.vaultProjectionCallerPeers" (dict "root" . "callers" $callers) | fromJsonArray) -}}
   {{- $clients = append $clients .podSelector.matchLabels -}}
 {{- end -}}
+{{- if and (include "iori.vaultProjectionProofInProxy" .) (not (hasKey $callers "projectionProof")) -}}
+  {{- $clients = append $clients (include "iori.vaultProjectionPeerLabels" (dict "root" . "mode" "proof") | fromJson) -}}
+{{- end -}}
 {{- $clients | toJson -}}
 {{- end -}}
 

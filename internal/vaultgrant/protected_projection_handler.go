@@ -54,14 +54,15 @@ func NewProtectedProjectionHandler(cfg ProtectedProjectionHandlerConfig, candida
 		callers[peer] = struct{}{}
 	}
 	cfg.SigningKey.Key = slices.Clone(cfg.SigningKey.Key)
-	return &protectedProjectionHandler{config: cfg, candidates: candidates, applied: applied, callers: callers}, nil
+	return &protectedProjectionHandler{config: cfg, candidates: candidates, applied: applied, callers: callers, responseNow: time.Now}, nil
 }
 
 type protectedProjectionHandler struct {
-	config     ProtectedProjectionHandlerConfig
-	candidates ProjectionCandidateSource
-	applied    AppliedCandidateReader
-	callers    map[string]struct{}
+	config      ProtectedProjectionHandlerConfig
+	candidates  ProjectionCandidateSource
+	applied     AppliedCandidateReader
+	callers     map[string]struct{}
+	responseNow func() time.Time
 }
 
 func (h *protectedProjectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -115,7 +116,8 @@ func (h *protectedProjectionHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 	if err == nil {
 		response, err = jcs.Transform(response)
 	}
-	if err != nil || ctx.Err() != nil {
+	// The context timer may still be pending when the wire deadline is reached.
+	if err != nil || ctx.Err() != nil || !h.responseNow().Before(expires) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 		return
 	}

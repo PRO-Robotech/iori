@@ -21,6 +21,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 	}
 	defer f.Close()
 	type certificate struct {
+		CertificateName     string   `yaml:"certificateName"`
 		Authority           string   `yaml:"authority"`
 		DNS                 []string `yaml:"dnsNames"`
 		URIs                []string `yaml:"uris"`
@@ -73,7 +74,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		if c.Algorithm != algorithm || c.OperatorCertificate != (role.name == "victoria-webhook") {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
-		if c.Persistent != (strings.HasPrefix(role.name, "d5-") || role.codeSigning || role.ed25519 || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
+		if c.Persistent != (strings.HasPrefix(role.name, "d5-") || role.codeSigning || role.ed25519 || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{
@@ -101,5 +102,23 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 				t.Errorf("unknown peer CA %s/%s", ns, peer)
 			}
 		}
+	}
+}
+
+func TestBaoChartMatchesIoriBaseVerificationRoles(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/iori-base.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	if err := yaml.Unmarshal(raw, &names); err != nil {
+		t.Fatal(err)
+	}
+	if len(names) != 33 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
+		t.Fatal("expected the same 33 sorted certificate roles in Helm and Go")
+	}
+	checksum := digest([]byte(strings.Join(names, "\n")))
+	if _, err := baoCertificateVerificationRoles("prt-iori", ioriBaseCertificateProfile, checksum); err != nil {
+		t.Fatal(err)
 	}
 }

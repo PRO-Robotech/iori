@@ -4,13 +4,69 @@
 {{- if not (and (eq .Release.Name "bao-certificates") $profile) -}}
   {{- fail "bao-certificates requires release bao-certificates in an inventoried platform namespace" -}}
 {{- end -}}
+{{- $selection := .Values.certificateProfile -}}
+{{- if not (and (kindIs "string" $selection) (has $selection (list "full" "iori-base"))) -}}
+  {{- fail "bao-certificates.certificateProfile must be full or iori-base" -}}
+{{- end -}}
+{{- $base := eq $selection "iori-base" -}}
+{{- if and $base (ne $namespace "prt-iori") -}}
+  {{- fail "bao-certificates.certificateProfile=iori-base requires prt-iori" -}}
+{{- end -}}
+{{- $trustName := "bao-certificates-trust" -}}
+{{- $profileAnnotation := "iori.pro-robotech.io/certificate-profile" -}}
+{{- if and (eq $namespace "prt-iori") .Release.IsUpgrade -}}
+  {{- $installedTrust := lookup "v1" "ConfigMap" $namespace $trustName | default dict -}}
+  {{- if or $base (eq (dig "metadata" "annotations" $profileAnnotation "" $installedTrust) "iori-base") -}}
+    {{- fail "bao-certificates.certificateProfile=iori-base is install-only" -}}
+  {{- end -}}
+{{- end -}}
+{{- $roles := keys $profile.certificates | sortAlpha -}}
+{{- if $base -}}
+  {{- $baseRoles := .Files.Get "files/iori-base.yaml" | fromYamlArray -}}
+  {{- if or (empty $baseRoles) (ne (len $baseRoles) (len (uniq $baseRoles))) -}}
+    {{- fail "bao-certificates iori-base requires a list of unique certificate roles" -}}
+  {{- end -}}
+  {{- range $role := $baseRoles -}}
+    {{- if not (and (kindIs "string" $role) (hasKey $profile.certificates $role)) -}}
+      {{- fail (printf "bao-certificates iori-base contains unknown certificate role %v" $role) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $roles = sortAlpha $baseRoles -}}
+{{- end -}}
 {{- $image := .Values.adapterImage -}}
 {{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
   {{- fail "bao-certificates.adapterImage must be pinned by sha256 digest" -}}
 {{- end -}}
 {{- $pkiKeys := list "root.crt" "operator-client.ca.crt" -}}
-{{- range $inventory -}}
-  {{- range $role, $cert := .certificates -}}
+{{- $certificateLocations := dict -}}
+{{- $usageSuffixes := dict "client auth" "-client" "server auth" "-server" "code signing" "-signer" "" "-signer" -}}
+{{- range $inventoryNamespace, $inventoryProfile := $inventory -}}
+  {{- range $role, $cert := $inventoryProfile.certificates -}}
+    {{- if not $cert.operatorCertificate -}}
+      {{- $location := printf "bao-certificates inventory %s/%s" $inventoryNamespace $role -}}
+      {{- $name := required (printf "%s requires certificateName" $location) $cert.certificateName -}}
+      {{- if not (and (kindIs "string" $name) (le (len $name) 253) (regexMatch `^tls-[a-z0-9]+(-[a-z0-9]+)+$` $name)) -}}
+        {{- fail (printf "%s certificateName must be a lowercase DNS name with the tls- prefix" $location) -}}
+      {{- end -}}
+      {{- $usage := get $cert "usage" -}}
+      {{- if not (and (kindIs "string" $usage) (hasKey $usageSuffixes $usage)) -}}
+        {{- fail (printf "%s usage must be client auth, server auth, code signing, or empty for digital signature" $location) -}}
+      {{- end -}}
+      {{- if and (hasKey $cert "controlPlane") (not (kindIs "bool" $cert.controlPlane)) -}}
+        {{- fail (printf "%s controlPlane must be a boolean" $location) -}}
+      {{- end -}}
+      {{- if and $cert.controlPlane (ne $usage "server auth") -}}
+        {{- fail (printf "%s controlPlane requires server auth and adds client auth" $location) -}}
+      {{- end -}}
+      {{- $suffix := ternary "-peer" (get $usageSuffixes $usage) (default false $cert.controlPlane) -}}
+      {{- if not (hasSuffix $suffix $name) -}}
+        {{- fail (printf "%s certificateName %q must end in %s for its usages and controlPlane" $location $name $suffix) -}}
+      {{- end -}}
+      {{- if hasKey $certificateLocations $name -}}
+        {{- fail (printf "%s certificateName %q is also used by %s" $location $name (get $certificateLocations $name)) -}}
+      {{- end -}}
+      {{- $_ := set $certificateLocations $name $location -}}
+    {{- end -}}
     {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $cert.authority) | uniq -}}
     {{- if hasSuffix "-postgres" $cert.authority -}}
       {{- $pkiKeys = append $pkiKeys (printf "%s.anchor.crt" $cert.authority) | uniq -}}
@@ -54,26 +110,31 @@
 {{- if and (eq $namespace "prt-openbao") (eq $transportCA $renewalCA) -}}
   {{- fail "OpenBao renewal must use its independent bootstrap CA" -}}
 {{- end -}}
-{{- $trustName := "bao-certificates-trust" -}}
 {{- $verifyName := "bao-certificates-verify" -}}
 {{- $publications := list -}}
 {{- if eq $namespace "prt-kaname" -}}
   {{- $publications = list "bao-certificates-public" "kaname-server-public" -}}
 {{- else if eq $namespace "prt-iori" -}}
-  {{- $publications = list "iori-certificates-public" "iori-projection-public" "iori-d5-certificates-public" -}}
+  {{- $publications = list "iori-certificates-public" "iori-projection-public" -}}
+  {{- if not $base -}}
+    {{- $publications = append $publications "iori-d5-certificates-public" -}}
+  {{- end -}}
 {{- else if eq $namespace "prt-oci-publish" -}}
   {{- $publications = list "application-publisher-public" -}}
 {{- end -}}
-{{- $roles := keys $profile.certificates | sortAlpha -}}
 {{- $trustRoles := $profile.peerTrust -}}
-{{- range $cert := $profile.certificates -}}
-  {{- $trustRoles = append $trustRoles $cert.authority | uniq | sortAlpha -}}
+{{- range $role := $roles -}}
+  {{- $trustRoles = append $trustRoles (get $profile.certificates $role).authority | uniq | sortAlpha -}}
 {{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: {{ $trustName }}
   namespace: {{ $namespace }}
+  {{- if $base }}
+  annotations:
+    {{ $profileAnnotation }}: {{ $selection | quote }}
+  {{- end }}
 immutable: true
 data:
   root.crt: {{ get $pki "root.crt" | quote }}
@@ -162,7 +223,7 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: tls-{{ $role }}
+  name: {{ $certificate.certificateName }}
   namespace: {{ $namespace }}
 spec:
   secretName: {{ $certificate.secretName | default (printf "tls-%s" $role) }}
@@ -286,7 +347,13 @@ spec:
       containers:
         - name: verify
           image: {{ $image | quote }}
-          args: [verify-bao-certificates, {{ $namespace | quote }}]
+          args:
+            - verify-bao-certificates
+            - {{ $namespace | quote }}
+            {{- if $base }}
+            - {{ $selection | quote }}
+            - {{ join "\n" $roles | sha256sum | quote }}
+            {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

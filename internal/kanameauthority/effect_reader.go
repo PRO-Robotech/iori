@@ -25,8 +25,8 @@ type EffectReader struct {
 	iam  iamv1.InternalIAMServiceClient
 }
 
-// OpenEffectReader opens a permission-only client under a separately installed
-// service identity. Registration and original-token admission use their own clients.
+// OpenEffectReader opens a permission-only client with its own connection.
+// Registration and original-token admission use their own clients.
 func OpenEffectReader(peer Peer) (*EffectReader, error) {
 	if os.Getenv("GRPC_BINARY_LOG_FILTER") != "" || grpc.EnableTracing {
 		return nil, errLogging

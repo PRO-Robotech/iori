@@ -6,8 +6,9 @@ import json
 import unittest
 from urllib.parse import parse_qs, urlsplit
 
-from bao_materials import BaoMaterialTests, PUBLIC_PINS, TRUST
+from bao_materials import BaoMaterialTests, TRUST
 from bao_oauth import BaoOAuthTests
+from proxy import PROXY_POSTGRES_CERTIFICATE, PROXY_SERVER_URI
 
 
 FENCE_MOUNT = "/var/run/iori/workload-fence-readback"
@@ -17,14 +18,7 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
     def proxy_values(self):
         values = self.public_profile(workload_contracts=True)
         values["registryOwner"]["enabled"] = True
-        pins = self.server.documents[PUBLIC_PINS]["data"]
         self.enable_fence_profile(values)
-        values["proxy"]["fence"]["materialFiles"] = {}
-        values["proxy"]["fence"]["walPeerUri"] = "spiffe://iori-kind.local/owners/iori-wal-owner"
-        values["walOwner"]["allowedCallers"]["workloadFenceReadback"] = {
-            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback",
-            "spkiSha256": pins["fence-to-wal.spki.sha256"],
-        }
         return values
 
     def assert_material(self, docs, volume):
@@ -35,17 +29,7 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         self.assertEqual({item["path"] for item in config_ref["items"]}, set(material["data"]))
         return material["data"], sources
 
-    @staticmethod
-    def files(sources):
-        return {
-            item["path"]: (kind, ref["name"], item["key"])
-            for source in sources
-            for kind, ref in source.items()
-            if kind in {"configMap", "secret"}
-            for item in ref.get("items", ())
-        }
-
-    def test_proxy_projects_distinct_listener_and_database_identities(self):
+    def test_proxy_shares_server_identity_across_listeners(self):
         values = self.proxy_values()
         self.server.requests.clear()
         docs = self.render(values, release="iori")
@@ -55,17 +39,19 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         volumes = {vol["name"]: vol for vol in pod["volumes"]}
         registry, sources = self.assert_material(docs, volumes["registry"])
         self.assertEqual(set(registry), {"config.json", "zot-ca.crt"})
-        registry_files = self.files(sources)
-        self.assertEqual(registry_files["tls.key"], ("secret", "tls-registry-owner", "tls.key"))
-        self.assertEqual(registry_files["client-ca.crt"], ("configMap", "bao-certificates-trust", "registry-client.ca.crt"))
+        registry_files = self.projected_files(sources)
+        self.assert_tls_aliases(registry_files, "tls-iori-proxy-server", "tls")
+        self.assertEqual(registry_files["client-ca.crt"], ("configMap", "bao-certificates-trust", "proxy-client.ca.crt"))
         zot = json.loads(registry["config.json"])["upstream"]
         self.assertEqual(zot["bearerTokenFile"], "/var/run/iori/registry-owner/zot-registry-token")
 
         fence, sources = self.assert_material(docs, volumes["kubernetes"])
-        fence_files = self.files(sources)
-        self.assertEqual(fence_files["tls.key"], ("secret", "tls-workload-fence", "tls.key"))
-        self.assertEqual(fence_files["wal-client.key"], ("secret", "tls-fence-to-wal", "tls.key"))
-        self.assertEqual(fence_files["postgres-client.key"], ("secret", "tls-iori-postgres-workload-fence-reader", "tls.key"))
+        fence_files = self.projected_files(sources)
+        self.assert_tls_aliases(fence_files, "tls-iori-proxy-server", "tls")
+        self.assert_tls_aliases(fence_files, "tls-iori-proxy-internal-client", "wal-client")
+        self.assert_tls_aliases(fence_files, PROXY_POSTGRES_CERTIFICATE, "postgres-client")
+        fence_config = json.loads(fence["config.json"])["fence"]
+        self.assertEqual(fence_config["wal"]["owner"]["peerUri"], PROXY_SERVER_URI)
         self.assertEqual(fence_files["postgres-ca.crt"], ("configMap", "bao-certificates-trust", "iori-postgres.anchor.crt"))
         database = urlsplit(fence["fence.dsn"])
         self.assertEqual(database.username, "iori_workload_fence_reader")
@@ -78,11 +64,11 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         self.assertNotIn("iori-workload-fence-reader-connection", str(sources))
 
         wal, sources = self.assert_material(docs, volumes["postgres-wal"])
-        wal_files = self.files(sources)
-        self.assertEqual(wal_files["tls.key"], ("secret", "tls-wal-owner", "tls.key"))
+        wal_files = self.projected_files(sources)
+        self.assert_tls_aliases(wal_files, "tls-iori-proxy-server", "tls")
         self.assertEqual(wal_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "runtime-primary.dsn"))
         self.assertEqual(json.loads(wal["config.json"])["listen"]["address"], ":10443")
-        genesis_files = self.files(volumes["genesis-material"]["projected"]["sources"])
+        genesis_files = self.projected_files(volumes["genesis-material"]["projected"]["sources"])
         self.assertEqual(genesis_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "genesis-primary.dsn"))
         self.assertEqual(genesis_files["consumer.key"], ("secret", "tls-iori-postgres-wal-genesis-consumer", "tls.key"))
         self.assertNotIn("tls.key", genesis_files)
@@ -96,7 +82,7 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         pod = docs["Deployment", "iori-proxy"]["spec"]["template"]["spec"]
         volume = next(vol for vol in pod["volumes"] if vol["name"] == "openbao-user")
         material, sources = self.assert_material(docs, volume)
-        files = self.files(sources)
+        files = self.projected_files(sources)
         for purpose in ("primary", "vault"):
             self.assertEqual(files[f"{purpose}-client-id"], (
                 "configMap", f"iori-api-oauth-{purpose}-receipt", "client-id",
@@ -108,7 +94,10 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         })
         self.assertNotIn("oauth-client-secret", files)
         self.assertNotIn("oauth-client-secret", material)
-        self.assertEqual(files["tls.key"], ("secret", "tls-vault-route", "tls.key"))
+        self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
+        self.assert_tls_aliases(files, "tls-iori-proxy-internal-client", "route-to-proof", "route-to-wal")
+        self.assert_tls_aliases(files, "tls-iori-proxy-to-kaname-client", "proxy-to-kaname")
+        self.assert_tls_aliases(files, PROXY_POSTGRES_CERTIFICATE, "postgres-client")
         self.assertFalse([path for path in self.server.requests if "/secrets/" in path])
 
     def test_proxy_rejects_inline_credentials_and_foreign_trust(self):
@@ -119,8 +108,25 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         bad_registry = deepcopy(values)
         bad_registry["registryOwner"]["materialFiles"] = {"tls.key": "inline-private-key"}
         self.render(bad_registry, release="iori", expected="OpenBao registry listener requires")
-        self.server.documents[TRUST]["data"]["registry-client.ca.crt"] = "invalid public certificate"
-        self.render(values, release="iori", expected="requires public issuer certificates in bao-certificates-trust/registry-client.ca.crt")
+        self.server.documents[TRUST]["data"]["proxy-client.ca.crt"] = "invalid public certificate"
+        self.render(values, release="iori", expected="requires public issuer certificates in bao-certificates-trust/proxy-client.ca.crt")
+
+    def test_wal_rejects_foreign_or_obsolete_proxy_identities(self):
+        values = self.install_vault_fixture()
+        for field, replacement, expected in (
+            ("uri", "spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route",
+             "walOwner.allowedCallers.proxy requires its exact namespace SPIFFE URI"),
+            ("spkiSha256", "f" * 64, "WAL pin differs from the installed client for proxy"),
+            ("spkiSha256", values["walOwner"]["allowedCallers"]["projectionReconciler"]["spkiSha256"],
+             "walOwner.allowedCallers requires unique URI and SPKI pins"),
+        ):
+            with self.subTest(field=field, expected=expected):
+                bad = deepcopy(values)
+                bad["walOwner"]["allowedCallers"]["proxy"][field] = replacement
+                self.render(bad, release="iori", expected=expected)
+
+        values["walOwner"]["allowedCallers"]["vaultRoute"] = values["walOwner"]["allowedCallers"]["proxy"]
+        self.render(values, release="iori", expected="walOwner.allowedCallers has an unsupported caller role")
 
 
 def load_tests(loader, _tests, _pattern):

@@ -47,11 +47,9 @@ type assignmentInstallationStatus struct {
 	Readback ReadOwner `json:"readback"`
 }
 
-func (s assignmentInstallationStatus) loadTransports(readbackBudget time.Duration,
-	origins, identities map[string]bool,
+func (s assignmentInstallationStatus) loadTransports(readbackBudget time.Duration, claims *controllerEndpointClaims,
 ) (ownerhttp.Config, ownerhttp.Config, error) {
-	return loadOrdinaryStatusTransports(s.Observer, s.Readback,
-		installationOrdinarySampleClientTimeout, readbackBudget, origins, identities)
+	return loadOrdinaryStatusTransports(s.Observer, s.Readback, installationOrdinarySampleClientTimeout, readbackBudget, claims)
 }
 
 type loadedAssignmentInstallationWorkload struct {
@@ -121,12 +119,15 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 	if err != nil {
 		return nil, err
 	}
-	origins := map[string]bool{iori.Origin: true, kubeOrigin: true, federation.Issuance.Origin: true}
-	identities := map[string]bool{iori.PeerURI: true, iori.ClientURI: true}
+	claims := &controllerEndpointClaims{
+		origins:    map[string]bool{iori.Origin: true, kubeOrigin: true, federation.Issuance.Origin: true},
+		identities: map[string]bool{iori.PeerURI: true, iori.ClientURI: true},
+		installed:  true,
+	}
 	var statusObserver ownerhttp.Config
 	var statusReadback *effectreadback.WorkloadSnapshotClient
 	if status := profile.OrdinaryStatus; status != nil {
-		observer, readback, err := status.loadTransports(cfg.Timeout.Value(), origins, identities)
+		observer, readback, err := status.loadTransports(cfg.Timeout.Value(), claims)
 		if err != nil {
 			return nil, err
 		}
@@ -136,12 +137,12 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 			return nil, err
 		}
 	}
-	embedded, err := cfg.loadEmbeddedWorkload(ctx, owner, origins, identities, tokens[profile.IdentityTokenFile])
+	embedded, err := cfg.loadEmbeddedWorkload(ctx, owner, claims, tokens[profile.IdentityTokenFile])
 	if err != nil {
 		return nil, err
 	}
 	// Keep the native creation binding stable across observer enrollment and
-	// rotation. The status transport has its own independent trust pins.
+	// rotation. The status endpoints are validated separately.
 	creationProfile := profile
 	creationProfile.OrdinaryStatus = nil
 	material, err := json.Marshal(struct {

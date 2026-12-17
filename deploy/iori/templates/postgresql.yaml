@@ -93,6 +93,34 @@
   {{- $managedRoles = append $managedRoles (merge (dict "login" true "disablePassword" true) $role) }}
   {{- $certificateUsers = append $certificateUsers $role.name }}
 {{- end }}
+{{- if $orderBootstrap }}
+  {{- $certificateUsers = concat $certificateUsers (list "iori_db_order_installer" "iori_db_order_reader" "iori_db_order_lease" "iori_db_order_lease_manager") }}
+{{- end }}
+{{- $podSelectors := list }}
+{{- $componentHBA := list }}
+{{- $ident := list }}
+{{- $directUsers := $certificateUsers }}
+{{- range $component, $client := include "iori.postgresComponentClients" $ | fromJson }}
+  {{- $users := list }}
+  {{- range $user := $client.users }}
+    {{- if has $user $certificateUsers }}
+      {{- $users = append $users $user }}
+      {{- $ident = append $ident (printf "%s %s %s" $client.commonName $client.commonName $user) }}
+      {{- $directUsers = without $directUsers $user }}
+    {{- end }}
+  {{- end }}
+  {{- if $users }}
+    {{- $labels := include "iori.walOwnerLabels" $component | fromJson }}
+    {{- $podSelectors = append $podSelectors (dict "name" $component "selector" (dict "matchLabels" $labels)) }}
+    {{- $componentHBA = append $componentHBA (printf "hostssl iori %s ${podselector:%s} cert map=%s" (join "," $users) $component $client.commonName) }}
+  {{- end }}
+{{- end }}
+{{- if has "iori_vault_projection_proof" $certificateUsers }}
+  {{- $proof := "iori-vault-projection-proof" }}
+  {{- $labels := include "iori.vaultProjectionLabels" "proof" | fromJson }}
+  {{- $podSelectors = append $podSelectors (dict "name" $proof "selector" (dict "matchLabels" $labels)) }}
+  {{- $componentHBA = append $componentHBA (printf "hostssl iori iori_vault_projection_proof ${podselector:%s} cert" $proof) }}
+{{- end }}
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -108,6 +136,9 @@ spec:
   enableSuperuserAccess: false
   imageName: {{ .image | quote }}
   certificates: {{ $databaseTLS | toYaml | nindent 4 }}
+  {{- with $podSelectors }}
+  podSelectorRefs: {{ toYaml . | nindent 4 }}
+  {{- end }}
   bootstrap:
     initdb:
       database: iori
@@ -192,13 +223,16 @@ spec:
   postgresql:
     pg_hba:
       - hostnossl all all all reject
-      {{- if $orderBootstrap }}
-        {{- $certificateUsers = concat $certificateUsers (list "iori_db_order_installer" "iori_db_order_reader" "iori_db_order_lease" "iori_db_order_lease_manager") }}
+      {{- with $componentHBA }}
+      {{- toYaml . | nindent 6 }}
       {{- end }}
-      - {{ printf "hostssl iori %s all cert" (join "," $certificateUsers) | quote }}
+      - {{ printf "hostssl iori %s all cert" (join "," $directUsers) | quote }}
       - host all all all reject
       # CloudNativePG's fixed streaming_replica certificate rule precedes this reject.
       - host replication all all reject
+    {{- with $ident }}
+    pg_ident: {{ toYaml . | nindent 6 }}
+    {{- end }}
     parameters:
       log_connections: "authentication,authorization"
     {{- with .synchronous }}

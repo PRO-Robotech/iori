@@ -24,7 +24,8 @@ NAMESPACE = "prt-kaname"
 HOST = "auth.kaname-helm.test"
 CA_NAME = RELEASE + "-ca"
 CA = "-----BEGIN CERTIFICATE-----\nZmFrZQ==\n-----END CERTIFICATE-----\n"
-LOGIN_CERT = "tls-kaname-login-edge"
+LOGIN_CERT = "tls-envoy-to-kaname-client"
+LOGIN_SECRET = "tls-kaname-login-edge"
 LOGIN_URI = "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"
 SERVER_CERT = "tls-kaname-server"
 SERVICE_DNS_NAMES = ["kaname-internal.prt-kaname.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"]
@@ -77,9 +78,10 @@ def metadata(name):
                             "meta.helm.sh/release-namespace": NAMESPACE}}
 
 
-def certificate(name, now, **spec):
+def certificate(name, now, *, secret_name=None, **spec):
+    secret_name = secret_name or name
     return {"metadata": {**metadata(name), "generation": 2},
-            "spec": {"secretName": name, "issuerRef": {"name": name.replace("tls-", "bao-", 1),
+            "spec": {"secretName": secret_name, "issuerRef": {"name": secret_name.replace("tls-", "bao-", 1),
                                                        "kind": "Issuer", "group": "cert-manager.io"}, **spec},
             "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}],
                        "notBefore": timestamp(now - timedelta(days=1)), "notAfter": timestamp(now + timedelta(days=1))}}
@@ -91,7 +93,7 @@ def trust_fixture():
         "trust": {"immutable": True, "metadata": metadata("bao-certificates-trust"),
                   "data": {"kaname-server.ca.crt": CA, "root.crt": "unrelated fixture"}},
         "server": certificate(SERVER_CERT, now, dnsNames=SERVICE_DNS_NAMES, usages=["digital signature", "server auth"]),
-        "login": certificate(LOGIN_CERT, now, uris=[LOGIN_URI], usages=["digital signature", "client auth"]),
+        "login": certificate(LOGIN_CERT, now, secret_name=LOGIN_SECRET, uris=[LOGIN_URI], usages=["digital signature", "client auth"]),
     }
 
 
@@ -112,7 +114,7 @@ def fixture_chart(fixture):
         edge = chart / "templates" / "edge.yaml"
         source = edge.read_text().replace('(dict "role"', '(dict "certificates" $certificates "role"')
         source = source.replace('{{- $serverCA :=', '''{{- $fixture := .Files.Get "fixture.json" | fromJson }}
-{{- $certificates := dict "tls-kaname-server" $fixture.server "tls-kaname-login-edge" $fixture.login }}
+{{- $certificates := dict "tls-kaname-server" $fixture.server "tls-envoy-to-kaname-client" $fixture.login }}
 {{- $serverCA :=''')
         edge.write_text(source)
         (chart / "fixture.json").write_text(json.dumps(fixture))
@@ -173,7 +175,8 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 change(fixture)
                 result = enabled(fixture=fixture)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn("Certificate prt-kaname/tls-kaname-", result.stderr)
+                certificate_name = SERVER_CERT if fault.endswith("service-san") else LOGIN_CERT
+                self.assertIn(f"Certificate prt-kaname/{certificate_name}", result.stderr)
                 self.assertNotIn("ZmFrZQ==", result.stderr)
 
     def test_bao_trust_requires_an_immutable_public_configmap(self):
@@ -198,7 +201,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 self.assertNotIn("ZmFrZQ==", result.stderr)
 
     def test_mailbox_uses_only_the_exact_ready_certificate(self):
-        name = "tls-kaname-mailbox"
+        name = "tls-kaname-mailbox-server"
         with TemporaryDirectory() as temporary:
             chart = Path(temporary) / "chart"
             shutil.copytree(MAILBOX_CHART, chart, ignore=shutil.ignore_patterns("tests"))
@@ -209,7 +212,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
             self.assertNotIn('lookup "v1" "Secret"', source)
             path.write_text(source.replace(certificate_lookup, '(.Files.Get "fixture.json" | fromJson)'))
             now = datetime.now(timezone.utc)
-            fixture = certificate(name, now, dnsNames=[MAILBOX_HOST])
+            fixture = certificate(name, now, secret_name="tls-kaname-mailbox", dnsNames=[MAILBOX_HOST])
 
             def render(data):
                 (chart / "fixture.json").write_text(json.dumps(data))
@@ -356,7 +359,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
         backends = {resource["metadata"]["name"]: resource["spec"] for resource in resources if resource["kind"] == "Backend"}
         login, issuer = backends[RELEASE + "-login"], backends[RELEASE + "-issuer"]
         self.assertEqual(login["kubernetesService"], {"name": "kaname-internal", "port": 9100})
-        self.assertEqual(login["tls"]["clientCertificateRef"], {"group": "", "kind": "Secret", "name": LOGIN_CERT})
+        self.assertEqual(login["tls"]["clientCertificateRef"], {"group": "", "kind": "Secret", "name": LOGIN_SECRET})
         self.assertEqual(issuer["kubernetesService"], {"name": "kaname", "port": 9096})
         self.assertNotIn("clientCertificateRef", issuer["tls"])
         for backend in backends.values():
@@ -461,7 +464,7 @@ class AuthenticationEdgeRender(unittest.TestCase):
                 self.assertEqual(set(actual), baseline_matches | STEP_UP | MEMBERSHIP)
                 backends = {r["metadata"]["name"]: r["spec"] for r in resources if r["kind"] == "Backend"}
                 self.assertEqual(backends[RELEASE + "-login"]["kubernetesService"], {"name": "kaname-internal", "port": 9100})
-                self.assertEqual(backends[RELEASE + "-login"]["tls"]["clientCertificateRef"]["name"], LOGIN_CERT)
+                self.assertEqual(backends[RELEASE + "-login"]["tls"]["clientCertificateRef"]["name"], LOGIN_SECRET)
                 self.assertEqual(backends[RELEASE + "-catalog"]["kubernetesService"], {"name": "kaname", "port": 9098})
                 self.assertNotIn("clientCertificateRef", backends[RELEASE + "-catalog"]["tls"])
 

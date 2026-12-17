@@ -1,5 +1,6 @@
 {{- define "kaname-installation.kindCertificate" -}}
-{{- $name := printf "tls-%s" .role -}}
+{{- $secretName := printf "tls-%s" .role -}}
+{{- $name := default $secretName .certificateName -}}
 {{- $issuer := printf "bao-%s" .role -}}
 {{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-kaname" $name | default dict -}}
 {{- $meta := $certificate.metadata | default dict -}}
@@ -7,7 +8,7 @@
 {{- $issuerRef := $spec.issuerRef | default dict -}}
 {{- if not (and (eq (get $meta "name") $name) (eq (get $meta "namespace") "prt-kaname")
              $meta.uid $meta.generation (not $meta.deletionTimestamp)
-             (eq (get $spec "secretName") $name) (not $spec.isCA)
+             (eq (get $spec "secretName") $secretName) (not $spec.isCA)
              (eq (get $issuerRef "name") $issuer) (eq (get $issuerRef "kind") "Issuer")
              (eq (get $issuerRef "group") "cert-manager.io")
              (has .usage ($spec.usages | default list))) -}}
@@ -118,7 +119,7 @@
        "uri" "spiffe://kaname.local/ns/prt-kaname/sa/kaname") -}}
   {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-client"
        "usage" "client auth" "uri" "spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname") -}}
-  {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-login-edge"
+  {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-login-edge" "certificateName" "tls-envoy-to-kaname-client"
        "usage" "client auth" "uri" "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway") -}}
   {{- $_ := include "kaname-installation.kindCertificate" (dict "role" "kaname-bootstrap-signer"
        "usage" "digital signature" "persistent" true) -}}
@@ -132,7 +133,7 @@
        "usage" "server auth" "dns" $postgresDNS) -}}
   {{- range $role, $commonName := dict "replication" "streaming_replica" "migrator" "kaname_migrator"
          "runtime" "kaname_runtime" "role-writer" "kaname_role_writer" -}}
-    {{- $_ := include "kaname-installation.kindCertificate" (dict "role" (printf "kaname-postgres-%s" $role)
+    {{- $_ := include "kaname-installation.kindCertificate" (dict "role" (printf "kaname-postgres-%s" $role) "certificateName" (printf "tls-kaname-to-postgres-%s-client" $role)
          "usage" "client auth" "commonName" $commonName) -}}
   {{- end -}}
   {{- $trust := include "kaname-installation.publicConfigMap" (list "prt-kaname" "bao-certificates-trust" "bao-certificates") | fromJson -}}

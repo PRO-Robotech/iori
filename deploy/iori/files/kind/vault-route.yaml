@@ -1,7 +1,7 @@
 version: 1
 installationId: iori-mvp
 timeout: 3s
-callerUri: spiffe://iori-kind.local/api/vault-route
+callerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
 kanameIssuer: https://kaname.prt-kaname.svc.cluster.local:9096
 kaname:
   audience: https://openbao.prt-openbao.svc.cluster.local:8200
@@ -10,8 +10,8 @@ kaname:
   timeout: 3s
   tls:
     caFile: /var/run/iori/vault-route/kaname-ca.crt
-    certificateFile: /var/run/iori/vault-route/iori-vault-route-edge.crt
-    keyFile: /var/run/iori/vault-route/iori-vault-route-edge.key
+    certificateFile: /var/run/iori/vault-route/proxy-to-kaname.crt
+    keyFile: /var/run/iori/vault-route/proxy-to-kaname.key
 projection:
   audience: iori-kind-vault-projection
   key:
@@ -20,7 +20,7 @@ projection:
     publicKey: {$ref: signing.vaultProjectionProof}
   owner:
     origin: https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443
-    peerUri: spiffe://iori-kind.local/owners/iori-vault-projection-proof
+    peerUri: spiffe://iori-kind.local/owners/iori-proxy
     tls:
       caFile: /var/run/iori/vault-route/backend-servers-ca.crt
       certificateFile: /var/run/iori/vault-route/route-to-proof.crt
@@ -46,7 +46,7 @@ wal:
   timeout: 3s
   owner:
     origin: https://iori-wal-owner.prt-iori.svc.cluster.local:443
-    peerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+    peerUri: spiffe://iori-kind.local/owners/iori-proxy
     tls:
       caFile: /var/run/iori/vault-route/backend-servers-ca.crt
       certificateFile: /var/run/iori/vault-route/route-to-wal.crt

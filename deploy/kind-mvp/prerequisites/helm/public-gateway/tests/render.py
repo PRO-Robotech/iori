@@ -4,7 +4,9 @@
 import copy
 import json
 from pathlib import Path
+import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 
 import yaml
@@ -26,9 +28,9 @@ VALUES = {
 
 
 class PublicGatewayTests(unittest.TestCase):
-    def render(self, values, namespace="prt-envoy", error=None):
+    def render(self, values, namespace="prt-envoy", error=None, *, chart=CHART):
         result = subprocess.run([
-            "helm", "template", "instance-name", str(CHART), "--namespace", namespace, "--values", "-",
+            "helm", "template", "instance-name", str(chart), "--namespace", namespace, "--values", "-",
         ], input=json.dumps(values), capture_output=True, text=True, check=False, timeout=15)
         if error:
             self.assertNotEqual(result.returncode, 0)
@@ -40,6 +42,35 @@ class PublicGatewayTests(unittest.TestCase):
     def test_kind_materials_requires_a_ready_certificate(self):
         self.render({"kindMaterials": True}, error="requires the Ready Helm-owned public Gateway Certificate")
         self.render({**VALUES, "kindMaterials": True}, error="kindMaterials supplies listeners.")
+
+    def test_kind_materials_looks_up_the_named_certificate_and_references_its_secret(self):
+        certificate_name = "tls-public-gateway-server"
+        secret_name = "tls-public-gateway"
+        certificate = {
+            "apiVersion": "cert-manager.io/v1", "kind": "Certificate",
+            "metadata": {"name": certificate_name, "namespace": "prt-envoy",
+                         "uid": "38589337-d752-4f83-b9d0-56e082f98ad6", "generation": 1,
+                         "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                         "annotations": {"meta.helm.sh/release-name": "bao-certificates",
+                                         "meta.helm.sh/release-namespace": "prt-envoy"}},
+            "spec": {"secretName": secret_name, "issuerRef": {"kind": "Issuer", "group": "cert-manager.io",
+                                                            "name": "bao-public-gateway"},
+                     "dnsNames": ["iori-api.prt-iori.svc.cluster.local", "iori-vault-portal.prt-iori.svc.cluster.local",
+                                  "iori-registration-login.prt-iori.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local"]},
+            "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]},
+        }
+        with TemporaryDirectory() as temporary:
+            chart = Path(temporary) / "chart"
+            shutil.copytree(CHART, chart, ignore=shutil.ignore_patterns("tests"))
+            source = chart / "templates/gateway.yaml"
+            lookup = 'lookup "cert-manager.io/v1" "Certificate" "prt-envoy" $certificateName'
+            template = source.read_text()
+            self.assertIn(lookup, template)
+            source.write_text(template.replace(lookup, 'get (.Files.Get "certificates.json" | fromJson) $certificateName'))
+            (chart / "certificates.json").write_text(json.dumps({certificate_name: certificate}))
+            _, gateway = self.render({"kindMaterials": True}, chart=chart)
+            for listener in gateway["spec"]["listeners"]:
+                self.assertEqual(listener["tls"]["certificateRefs"], [{"group": "", "kind": "Secret", "name": secret_name}])
 
     def test_one_gateway_with_exact_platform_listener_boundaries(self):
         proxy, gateway = self.render(VALUES)

@@ -18,8 +18,47 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"strings"
 	"time"
 )
+
+const ioriBaseCertificateProfile = "iori-base"
+
+var ioriBaseCertificateRoles = [...]string{
+	"api-route-proof",
+	"application-publisher-client",
+	"controller",
+	"delivery-proof",
+	"iori-acl-controller-to-api-client",
+	"iori-acl-controller-to-proxy-client",
+	"iori-api-server",
+	"iori-api-to-kaname-client",
+	"iori-api-to-proxy-client",
+	"iori-controller-to-postgres-client",
+	"iori-controller-to-proxy-client",
+	"iori-oauth-mint",
+	"iori-postgres-api",
+	"iori-postgres-migrate",
+	"iori-postgres-replication",
+	"iori-postgres-server",
+	"iori-postgres-vault-projection-reconcile",
+	"iori-postgres-wal-genesis-consumer",
+	"iori-postgres-wal-observer",
+	"iori-projection-proof-metadata",
+	"iori-projection-proof-profile",
+	"iori-projection-reconcile-metadata",
+	"iori-projection-reconcile-profile",
+	"iori-proxy-internal-client",
+	"iori-proxy-server",
+	"iori-proxy-to-api-client",
+	"iori-proxy-to-kaname-client",
+	"iori-proxy-to-postgres-client",
+	"kaname-internal",
+	"kaname-registration-reader",
+	"native-admission",
+	"vault-projection-proof-signing",
+	"workload-owner",
+}
 
 func kindRoot(data string, now time.Time) (*x509.Certificate, error) {
 	root, err := trustedKindCA(data, kindPKIRootName, kindPKIRootTTL, 1, now)
@@ -90,8 +129,8 @@ func validateKindAnchors(data map[string]string, now time.Time) error {
 
 // VerifyBaoCertificates publishes pins from the same public certificate bytes
 // that passed role, usage, lifetime and issuer checks. It never mounts a key.
-func VerifyBaoCertificates(ctx context.Context, namespace string) error {
-	publications, err := verifiedPublications(namespace, time.Now(), func(name string) ([]byte, error) {
+func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 string) error {
+	publications, err := verifiedPublications(namespace, profile, rolesSHA256, time.Now(), func(name string) ([]byte, error) {
 		return readProjected("/var/run/iori/bao-certificates/" + name)
 	})
 	if err != nil || len(publications) == 0 {
@@ -115,8 +154,12 @@ func VerifyBaoCertificates(ctx context.Context, namespace string) error {
 	return nil
 }
 
-func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, error)) (map[string]map[string]string, error) {
-	leaves, err := verifyBaoCertificates(ns, now, read)
+func verifiedPublications(ns, profile, rolesSHA256 string, now time.Time, read func(string) ([]byte, error)) (map[string]map[string]string, error) {
+	roles, err := baoCertificateVerificationRoles(ns, profile, rolesSHA256)
+	if err != nil {
+		return nil, err
+	}
+	leaves, err := verifyBaoCertificates(roles, now, read)
 	if err != nil {
 		return nil, err
 	}
@@ -137,8 +180,8 @@ func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, e
 	identities := make(map[string]string)
 	d5Pins := make(map[string]string)
 	seen := make(map[string]bool)
-	for _, role := range kindPKIRoles {
-		if role.namespace != ns || !(role.ed25519 || role.d5Pin || role.authority == "wal-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
+	for _, role := range roles {
+		if !(role.ed25519 || role.d5Pin || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-bootstrap-signer" || role.name == "kaname-server") {
 			continue
 		}
 		cert := leaves[role.name]
@@ -164,12 +207,21 @@ func verifiedPublications(ns string, now time.Time, read func(string) ([]byte, e
 		}
 	}
 	if ns == "prt-iori" {
-		if !validIoriPins(pins) || !validProjectionPins(identities) || !validD5CertificatePins(d5Pins) {
+		if !validIoriPins(pins) || !validProjectionPins(identities) {
 			return nil, errors.New("invalid pin inventory for Iori")
 		}
 		out[ioriPublicMap] = pins
 		out[projectionPublicMap] = identities
-		out[d5CertificatePublicMap] = d5Pins
+		if profile == ioriBaseCertificateProfile {
+			if len(d5Pins) != 0 {
+				return nil, errors.New("unexpected D5 certificate pins in the Iori base profile")
+			}
+		} else {
+			if !validD5CertificatePins(d5Pins) {
+				return nil, errors.New("invalid D5 certificate pin inventory for Iori")
+			}
+			out[d5CertificatePublicMap] = d5Pins
+		}
 	}
 	return out, nil
 }
@@ -189,7 +241,7 @@ func validProjectionPins(data map[string]string) bool {
 func validIoriPins(data map[string]string) bool {
 	seen := make(map[string]bool)
 	for _, role := range kindPKIRoles {
-		if role.namespace != "prt-iori" || role.d5Pin || !(role.ed25519 || role.authority == "wal-client") {
+		if role.namespace != "prt-iori" || role.d5Pin || !(role.ed25519 || role.authority == "proxy-client") {
 			continue
 		}
 		value := data[role.name+".spki.sha256"]
@@ -225,16 +277,34 @@ func validD5CertificatePins(data map[string]string) bool {
 	return len(seen) == len(data)
 }
 
-func verifyBaoCertificates(ns string, now time.Time, read func(string) ([]byte, error)) (map[string]*x509.Certificate, error) {
+func baoCertificateVerificationRoles(ns, profile, rolesSHA256 string) ([]kindPKIRole, error) {
+	base := profile == ioriBaseCertificateProfile && ns == "prt-iori"
+	if !base && (profile != "" || rolesSHA256 != "") {
+		return nil, errors.New("unsupported OpenBao certificate profile for the namespace")
+	}
 	var roles []kindPKIRole
 	for _, role := range kindPKIRoles {
-		if role.namespace == ns {
+		if role.namespace == ns && (!base || slices.Contains(ioriBaseCertificateRoles[:], role.name)) {
 			roles = append(roles, role)
 		}
 	}
 	if len(roles) == 0 {
 		return nil, errors.New("unsupported OpenBao certificate namespace")
 	}
+	if base {
+		names := make([]string, 0, len(roles))
+		for _, role := range roles {
+			names = append(names, role.name)
+		}
+		slices.Sort(names)
+		if !slices.Equal(names, ioriBaseCertificateRoles[:]) || rolesSHA256 != digest([]byte(strings.Join(names, "\n"))) {
+			return nil, errors.New("OpenBao certificate roles mismatch for the Iori base profile")
+		}
+	}
+	return roles, nil
+}
+
+func verifyBaoCertificates(roles []kindPKIRole, now time.Time, read func(string) ([]byte, error)) (map[string]*x509.Certificate, error) {
 	rootPEM, err := read("root.crt")
 	if err != nil {
 		return nil, errors.New("missing OpenBao platform root")

@@ -149,7 +149,8 @@ func loadWorkloadOwnerTransport(owner ReadOwner, budget time.Duration, reserved 
 		return ownerhttp.Config{}, errors.New("workload owner client requires an exact SPIFFE identity")
 	}
 	client := certificate.Leaf.URIs[0].String()
-	if !ownerhttp.ValidPeerURI(client) || !ownerhttp.MatchesPeerURI(certificate.Leaf, client) || slices.Contains(reserved, client) {
+	if !ownerhttp.ValidPeerURI(client) || !ownerhttp.MatchesPeerURI(certificate.Leaf, client) ||
+		(slices.Contains(reserved, client) && !(client == installationProxyInternalURI && installedComponentPair(owner.Origin, owner.PeerURI, client))) {
 		return ownerhttp.Config{}, errors.New("workload owner client requires a separate identity")
 	}
 	return ownerhttp.Config{Origin: owner.Origin, PeerURI: owner.PeerURI,

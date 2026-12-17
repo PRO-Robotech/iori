@@ -45,16 +45,18 @@ class CertificateRenderTests(unittest.TestCase):
         issuers = {doc["metadata"]["name"]: doc["spec"] for doc in docs if doc["kind"] == "Issuer"}
         self.assertEqual(issuers, {"iori-kind-selfsigned": {"selfSigned": {}},
                                    "iori-kind-openbao-ca": {"ca": {"secretName": "iori-kind-openbao-ca"}}})
-        self.assertEqual(set(certs), {"iori-kind-openbao-ca", "iori-kind-openbao"})
+        self.assertEqual(set(certs), {"tls-openbao-bootstrap-ca", "tls-openbao-bootstrap-server"})
         for name, spec in certs.items():
             ca = name.endswith("-ca")
             self.assertEqual(spec.get("isCA", False), ca)
-            self.assertEqual(spec["secretName"], name if ca else "openbao-tls")
+            self.assertEqual(spec["secretName"], "iori-kind-openbao-ca" if ca else "openbao-tls")
+            self.assertEqual(spec["secretTemplate"]["annotations"]["iori.pro-robotech.io/certificate-role"],
+                             "openbao-ca" if ca else "openbao")
             self.assertEqual(spec["privateKey"], {"algorithm": "ECDSA", "encoding": "PKCS8",
                                                   "size": 256, "rotationPolicy": "Never"})
             self.assertEqual(spec["issuerRef"], {"kind": "Issuer", "group": "cert-manager.io",
                                                  "name": "iori-kind-selfsigned" if ca else "iori-kind-openbao-ca"})
-        self.assertEqual(set(certs["iori-kind-openbao"]["dnsNames"]),
+        self.assertEqual(set(certs["tls-openbao-bootstrap-server"]["dnsNames"]),
                          {"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"})
         job = next(doc for doc in docs if doc["kind"] == "Job")
         pod = job["spec"]["template"]["spec"]

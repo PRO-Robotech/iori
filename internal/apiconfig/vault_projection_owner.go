@@ -472,7 +472,8 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	if proof := cfg.Proof; proof != nil {
 		runtime := proof.RuntimePlanPolicyCaller
 		if runtime != "" && (!ownerhttp.ValidPeerURI(runtime) || proof.PlanPolicyCaller == "" ||
-			runtime == proof.PlanPolicyCaller || slices.Contains(proof.Callers, runtime)) {
+			runtime == proof.PlanPolicyCaller || (slices.Contains(proof.Callers, runtime) &&
+			!(runtime == installationProxyInternalURI && proof.PlanPolicyCaller == installationControllerProxyURI))) {
 			return cfg, errors.New("runtime workload policy requires a separate read-only caller")
 		}
 		if (cfg.NativeWorkloads != nil) != (proof.PlanPolicyCaller != "") ||
@@ -528,8 +529,8 @@ func (c vaultProjectionOwnerConfig) candidateAuthorityTransport(reserved []strin
 	return c.projectionAuthorityTransport(c.Authority, reserved)
 }
 
-// The installed API grants dynamic human projection reads to the pinned native
-// workload peer. Static candidate reads retain their separate credential.
+// The installed API authorizes dynamic human and workload reads by component.
+// Independent candidate and runtime clients still require distinct credentials.
 func (c vaultProjectionOwnerConfig) humanProjectionTransport(candidate ownerhttp.Config, reserved []string) (ownerhttp.Config, error) {
 	if c.NativeWorkloads == nil || c.Runtime == nil || !exactHTTPSOrigin(c.Runtime.Origin) ||
 		c.Runtime.Origin != candidate.Origin || c.Runtime.PeerURI != candidate.PeerURI || c.Runtime.Origin == c.Vault.Origin {
@@ -539,10 +540,10 @@ func (c vaultProjectionOwnerConfig) humanProjectionTransport(candidate ownerhttp
 	if err != nil {
 		return ownerhttp.Config{}, err
 	}
-	if err := separateVaultRouteIdentities([]string{candidate.PeerURI, c.WAL.Owner.PeerURI}, []vaultRouteIdentity{
+	if err := componentRouteIdentities([]string{candidate.PeerURI, c.WAL.Owner.PeerURI}, []vaultRouteIdentity{
 		{&candidate.ClientCertificate, x509.ExtKeyUsageClientAuth},
 		{&runtime.ClientCertificate, x509.ExtKeyUsageClientAuth},
-	}); err != nil {
+	}, candidate, runtime); err != nil {
 		return ownerhttp.Config{}, err
 	}
 	return runtime, nil
@@ -582,14 +583,20 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 	if err != nil {
 		return nil, nil, errors.New("cannot load Vault workload projection WAL identity")
 	}
+	wal := ownerhttp.Config{Origin: c.WAL.Owner.Origin, PeerURI: c.WAL.Owner.PeerURI, ClientCertificate: walTrust.Certificates[0], RootCAs: walTrust.RootCAs}
+	if wal.PeerURI == installationProxyServerURI && !installedProxyEndpoint(wal.Origin, wal.PeerURI, installationProxyWALOrigin) {
+		return nil, nil, errors.New("installed projection requires the proxy WAL endpoint")
+	}
+	owners := []ownerhttp.Config{transport, wal}
 	identities := []vaultRouteIdentity{
 		{&transport.ClientCertificate, x509.ExtKeyUsageClientAuth},
-		{&walTrust.Certificates[0], x509.ExtKeyUsageClientAuth},
+		{&wal.ClientCertificate, x509.ExtKeyUsageClientAuth},
 	}
 	if listener != nil {
 		identities = append(identities, vaultRouteIdentity{listener, x509.ExtKeyUsageServerAuth})
 	}
 	if actors != nil {
+		owners = append(owners, *actors)
 		if !slices.Contains(peers, actors.PeerURI) {
 			peers = append(peers, actors.PeerURI)
 		}
@@ -617,7 +624,7 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 			return nil, nil, err
 		}
 	}
-	if err := separateVaultRouteIdentities(peers, identities); err != nil {
+	if err := componentRouteIdentities(peers, identities, owners...); err != nil {
 		return nil, nil, err
 	}
 	bindings, err := vaultgrant.NewRuntimeBindingClient(transport)
@@ -625,7 +632,7 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 		return nil, nil, err
 	}
 	if c.NativeWorkloads != nil {
-		return c.openNativeWorkloadSlots(ctx, transport, bindings, database, peers, identities)
+		return c.openNativeWorkloadSlots(ctx, transport, bindings, database, peers, identities, owners)
 	}
 	slots := make([]*vaultprojection.WorkloadSlot, 0, len(c.Workloads))
 	var closers []func()

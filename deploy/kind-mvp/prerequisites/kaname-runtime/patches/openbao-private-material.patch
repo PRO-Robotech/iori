@@ -14568,6 +14568,85 @@ index 7de578f0862fa8f62ea960c7b353e9d1c3a47442..e295aec826ddfaec2a212643b5fa1956
  		var id int64
  		require.NoError(t, tx.QueryRow(ctx, `SELECT max(id) FROM invite_mail_outbox`).Scan(&id))
  		_, err = tx.Exec(ctx, `UPDATE invite_mail_outbox SET created_at = now() - $2::interval WHERE id = $1`, id, age)
+diff --git a/internal/repo/kaname/pg/binding_command_batch_probe_test.go b/internal/repo/kaname/pg/binding_command_batch_probe_test.go
+index eeafbef925d35eceabc82f192465a680b4d659fc..66d6872d339282c4937eb58ac92c469476fa65f2 100644
+--- a/internal/repo/kaname/pg/binding_command_batch_probe_test.go
++++ b/internal/repo/kaname/pg/binding_command_batch_probe_test.go
+@@ -30,6 +30,29 @@ func BindingCommandBatchConformanceForTest(t *testing.T, ctx context.Context, re
+ 	stage, err := participant.stage(ctx, id, false)
+ 	require.NoError(t, err)
+ 	defer stage.close()
++	// Inspect the ACL directly so a superuser migration fixture cannot mask a missing grant.
++	var grantedColumns []string
++	var narrowGrant bool
++	err = stage.conn.QueryRow(ctx, `
++		SELECT column_grants.names, coalesce(column_grants.only_verifier, false) AND NOT EXISTS (
++			SELECT FROM pg_catalog.aclexplode(spool.relacl) g WHERE g.grantee<>spool.relowner
++		)
++		FROM pg_catalog.pg_class spool
++		CROSS JOIN pg_catalog.pg_proc verifier
++		CROSS JOIN LATERAL (
++			SELECT array_agg(a.attname::text ORDER BY a.attname) AS names,
++				bool_and(g.grantee=verifier.proowner AND g.grantor=spool.relowner
++					AND g.privilege_type='SELECT' AND NOT g.is_grantable) AS only_verifier
++			FROM pg_catalog.pg_attribute a
++			CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) g
++			WHERE a.attrelid=spool.oid AND a.attnum>0 AND g.grantee<>spool.relowner
++		) column_grants
++		WHERE spool.oid='pg_temp.kaname_binding_stage'::regclass AND spool.relowner<>verifier.proowner
++			AND verifier.oid='kaname.authority_binding_stage_sequence_prepare_v3(text,text[],jsonb,integer,integer)'::regprocedure
++	`).Scan(&grantedColumns, &narrowGrant)
++	require.NoError(t, err)
++	require.Equal(t, []string{"body", "seq"}, grantedColumns)
++	require.True(t, narrowGrant, "only the protocol verifier receives a column SELECT grant")
+ 	require.False(t, stage.global)
+ 	accounts := []string{account}
+ 	in := kaname.AuthorityWriteIntent{Kind: kaname.AuthorityBinding, Bundle: bundle,
+diff --git a/internal/repo/kaname/pg/binding_stage.go b/internal/repo/kaname/pg/binding_stage.go
+index ebf8fb87a25667cdca5d25cf90a8c3822adc9248..9587235a4d40338d586ae2fd856418b9cc5e1f40 100644
+--- a/internal/repo/kaname/pg/binding_stage.go
++++ b/internal/repo/kaname/pg/binding_stage.go
+@@ -315,6 +315,31 @@ func lockBindingStageEpoch(ctx context.Context, tx pgx.Tx, accounts []string, ex
+ 	return at, err
+ }
+ 
++// The protocol owner verifies the staged commands against its private snapshot
++// on the same connection. Only that owner needs to read the two compared columns.
++const createBindingStageSpoolSQL = `
++CREATE TEMP TABLE kaname_binding_stage(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,phase integer NOT NULL,body jsonb NOT NULL) ON COMMIT PRESERVE ROWS;
++DO $grant$
++DECLARE
++    owner_name pg_catalog.name;
++BEGIN
++    SELECT owner_role.rolname INTO owner_name
++    FROM pg_catalog.pg_proc verifier
++    JOIN pg_catalog.pg_class protocol ON protocol.relowner=verifier.proowner AND protocol.relnamespace=verifier.pronamespace
++    JOIN pg_catalog.pg_namespace ns ON ns.oid=verifier.pronamespace AND ns.nspowner=verifier.proowner
++    JOIN pg_catalog.pg_roles owner_role ON owner_role.oid=verifier.proowner
++    WHERE protocol.oid='kaname.authority_writer_protocol'::pg_catalog.regclass
++      AND verifier.oid='kaname.authority_binding_stage_sequence_prepare_v3(text,text[],jsonb,integer,integer)'::pg_catalog.regprocedure
++      AND verifier.prosecdef;
++    IF NOT FOUND THEN
++        RAISE EXCEPTION 'binding stage verifier is not owned by the authority protocol owner' USING ERRCODE='42501';
++    END IF;
++    IF owner_name<>current_user THEN
++        EXECUTE pg_catalog.format('GRANT SELECT (seq, body) ON TABLE pg_temp.kaname_binding_stage TO %I',owner_name);
++    END IF;
++END;
++$grant$`
++
+ func (p *BindingStageParticipant) stage(ctx context.Context, id domain.AccessBindingID, converge bool) (result *bindingStage, err error) {
+ 	conn, err := p.owner.repo.master.Acquire(ctx)
+ 	if err != nil {
+@@ -336,7 +361,7 @@ func (p *BindingStageParticipant) stage(ctx context.Context, id domain.AccessBin
+ 		_ = tx.Rollback(cleanup)
+ 	}()
+ 	// CREATE без IF NOT EXISTS: чужой заранее созданный temp spool не принимается.
+-	if _, err = tx.Exec(ctx, `CREATE TEMP TABLE kaname_binding_stage(seq bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,phase integer NOT NULL,body jsonb NOT NULL) ON COMMIT PRESERVE ROWS`); err != nil {
++	if _, err = tx.Exec(ctx, createBindingStageSpoolSQL); err != nil {
+ 		return nil, err
+ 	}
+ 	if err = createGrantChildSpool(ctx, tx); err != nil {
 diff --git a/internal/repo/kaname/pg/ceremony_writer_openers_test.go b/internal/repo/kaname/pg/ceremony_writer_openers_test.go
 index 65d79493a077c3a8c75f39a6cdc8bab2ced04e64..ec6589e050f13b2dbcc37e7746d3c0bbe9af2939 100644
 --- a/internal/repo/kaname/pg/ceremony_writer_openers_test.go

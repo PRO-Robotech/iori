@@ -28,7 +28,7 @@ REVISION = "f564026b1a9776b19a08a781a6ddbbd8fe239764"
 PATCH = Path(__file__).resolve().parent.parent / (
     "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 )
-PATCH_DIGEST = "sha256:79740210cac016e67872c7dc26aab52815686b933bb3fe63eff3e846d9ec2d63"
+PATCH_DIGEST = "sha256:8f2bf1b2c3649a87f52ec8b38c8a79f2cd9219331687798b28d66032e9054bb8"
 PATCH_LABEL = "io.iori.kaname.patch.digest"
 TOTP_MIGRATION = b"internal/migrations/20261216120000_totp_seed_generations_in_bao.sql"
 MAIL_MIGRATION = b"internal/migrations/20261217120000_mail_code_references.sql"

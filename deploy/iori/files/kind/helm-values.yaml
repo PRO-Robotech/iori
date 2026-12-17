@@ -85,34 +85,25 @@ registryOwner:
   enabled: true
   registryId: zot
   applicationProfileId: amd64
-  callerUri: spiffe://iori-kind.local/api/registry
+  callerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
   profiles:
     amd64:
       platforms: [linux/amd64]
 
 walOwner:
   enabled: true
-  callerUri: spiffe://iori-kind.local/api/wal
+  callerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
   kubernetes: *api-destinations
   allowedCallers:
     assignmentController:
-      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy
       spkiSha256: {$ref: pins.controllerWal}
-    projectionProof:
-      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-proof
-      spkiSha256: {$ref: pins.proofWal}
+    proxy:
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
+      spkiSha256: {$ref: pins.proxyWal}
     projectionReconciler:
-      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile
+      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy
       spkiSha256: {$ref: pins.reconcileWal}
-    vaultRoute:
-      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route
-      spkiSha256: {$ref: pins.routeWal}
-    vaultWorkloadGuard:
-      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-workload-route
-      spkiSha256: {$ref: pins.guardWal}
-    workloadFenceReadback:
-      uri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback
-      spkiSha256: {$ref: pins.fenceWal}
 
 proxy:
   enabled: true
@@ -123,19 +114,18 @@ proxy:
     controllerId: {$ref: federation.serviceAccountId}
     systemAccountId: {$ref: federation.accountId}
     kubernetes: *api-destinations
-    walPeerUri: spiffe://iori-kind.local/owners/iori-wal-owner
+    walPeerUri: spiffe://iori-kind.local/owners/iori-proxy
     readers:
-      aclController: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-fence-reader
-      api: spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-fence-reader
-      projectionProof: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-fence-reader
-      workloadGuard: spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-fence-reader
+      aclController: spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy
+      api: spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
+      proxy: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
   workloadDelivery:
     enabled: true
     configurationJSON: {$config: workload-delivery}
   workloadGuard:
     enabled: true
-    planPolicyCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-plan-policy
-    targetCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-target-reader
+    planPolicyCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
+    targetCallerUri: spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api
     configurationJSON: {$config: workload-guard}
   workloadObservation:
     enabled: true

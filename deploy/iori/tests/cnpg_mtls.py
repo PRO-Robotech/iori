@@ -41,7 +41,7 @@ D5_PIN_ROLES = (
 )
 PUBLIC_PEM = "-----BEGIN CERTIFICATE-----\nZHVtbXk=\n-----END CERTIFICATE-----\n"
 
-ORDER_LOGINS = {"iori_db_order_installer", "iori_db_order_reader", "iori_db_order_lease", "iori_db_order_lease_manager"}
+ORDER_LOGINS = fixture.POSTGRES_ORDER_LOGINS
 
 
 class RequestLog(dict):
@@ -108,9 +108,12 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         inventory = yaml.safe_load(inventory_path.read_text())[fixture.NAMESPACE]["certificates"]
         postgres_clients = {item["commonName"] for item in inventory.values()
                             if item["authority"] == RELEASE and item["usage"] == "client auth"}
-        self.assertIn("streaming_replica", postgres_clients)
         managed = {role["name"]: role for role in spec["managed"]["roles"]}
-        self.assertEqual(set(managed), postgres_clients - {"streaming_replica", "iori_migrate"} - ORDER_LOGINS)
+        component_subjects = {subject for subject, _ in fixture.POSTGRES_COMPONENT_LOGINS.values()}
+        component_logins = {user for _, users in fixture.POSTGRES_COMPONENT_LOGINS.values() for user in users}
+        separate_subjects = {"streaming_replica", "iori_migrate", "iori_vault_projection_proof"} | ORDER_LOGINS
+        self.assertTrue(component_logins <= managed.keys())
+        self.assertEqual(postgres_clients, (managed.keys() - component_logins) | component_subjects | separate_subjects)
         for role in managed.values():
             self.assertIs(role["login"], True)
             self.assertIs(role["disablePassword"], True)
@@ -119,13 +122,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         postgres = spec["postgresql"]
         self.assertEqual(postgres["synchronous"], yaml.safe_load(PROFILE.read_text())["postgresql"]["synchronous"])
         self.assertEqual(spec["instances"], 2)
-        cleartext, certificate, fallback, replication = postgres["pg_hba"]
-        self.assertEqual(cleartext, "hostnossl all all all reject")
-        kind, database, allowed, address, method = certificate.split(" ")
-        self.assertEqual((kind, database, address, method), ("hostssl", "iori", "all", "cert"))
-        self.assertEqual(set(allowed.split(",")), postgres_clients - {"streaming_replica"})
-        self.assertEqual(fallback, "host all all all reject")
-        self.assertEqual(replication, "host replication all all reject")
+        self.assert_postgres_certificate_access(spec, ORDER_LOGINS)
         self.assertEqual(postgres["parameters"], {"log_connections": "authentication,authorization"})
 
     def test_kind_install_keeps_every_public_bootstrap_contract_and_wal_fence(self):

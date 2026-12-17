@@ -50,7 +50,7 @@ def bao_values(cold=False):
     config = json.loads(controller["materialFiles"]["config.json"])
     iori = config["iori"]
     iori["connection"] = controller_peer("https://iori-api-private.prt-iori.svc.cluster.local:9443",
-                                         "spiffe://iori-kind.local/owners/iori-api-private", "controller")
+                                         "spiffe://iori-kind.local/owners/iori-api", "controller")
     iori["privateAudience"] = iori["connection"]["origin"]
     fed = iori["federatedCredential"]
     fed["issuance"] = {"origin": KANAME_ISSUER}
@@ -79,7 +79,7 @@ def bao_values(cold=False):
         del owner["planOwner"]
         owner["render"] = {"readOnlyRootFilesystem": True}
         owner["wal"] = {"owner": controller_peer("https://iori-wal-owner.prt-iori.svc.cluster.local:443",
-                                                 "spiffe://iori-kind.local/owners/iori-wal-owner", "controller-wal"),
+                                                 "spiffe://iori-kind.local/owners/iori-proxy", "controller-wal"),
                         "timeout": "3s"}
         owner["signer"] = {"issuer": "iori-workload-owner", "keyId": "v1"}
         config["proofs"] = {"audience": "iori-assignment", "keys": [{
@@ -94,15 +94,15 @@ def bao_values(cold=False):
             "vaultAudience": "https://openbao.prt-openbao.svc.cluster.local:8200/workload",
             "protectedOwnerCaFile": f"{MATERIAL}/backend-servers-ca.crt",
             "policyOwner": controller_peer("https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443",
-                                            "spiffe://iori-kind.local/owners/iori-vault-projection-proof", "controller-plan-policy"),
+                                            "spiffe://iori-kind.local/owners/iori-proxy", "controller-plan-policy"),
         }}
         controller["nativeAdmission"] = {**NATIVE_VALUES, "caBundleFile": "native-admission-server-ca.crt",
                                          "clientCASha256": sha256(NATIVE_CLIENT_CA.encode()).hexdigest()}
         controller["workloadJournal"] = {"enabled": True}
         values["nativeWorkloadRuntimeClass"] = {"name": "iori-native-workload", "handler": "runc"}
         values["walOwner"] = {"enabled": True, "allowedCallers": {"assignmentController": {
-            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal",
-            "spkiSha256": sha256(b"controller-wal").hexdigest(),
+            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy",
+            "spkiSha256": sha256(b"iori-controller-to-proxy-client").hexdigest(),
         }}}
     controller["materialFiles"] = {"config.json": json.dumps(config)}
     del controller["externalPeerTrust"]
@@ -305,15 +305,14 @@ class AssignmentControllerStatusTests(unittest.TestCase):
             for path in ("token", "identity-token", "deployment-token", "effect-token")
         ])
         self.assertEqual({item["secret"]["name"] for item in sources if "secret" in item}, {
-            "tls-controller", "tls-controller-wal", "tls-controller-plan-policy", "tls-native-admission",
-            "tls-controller-workload-observer-client", "tls-controller-workload-readback-client", "tls-workload-owner",
+            "tls-controller", "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client", "tls-native-admission",
+            "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client", "tls-workload-owner",
         })
         self.assertIn({"secret": {"name": "tls-workload-owner",
                                   "items": [{"key": "tls.key", "path": "workload-owner.seed"}]}}, sources)
-        for volume, leaf in (("workload-journal", "tls-iori-postgres-workload-fence"),
-                             ("workload-plan-journal", "tls-iori-postgres-workload-plan")):
+        for volume in ("workload-journal", "workload-plan-journal"):
             self.assertEqual({item["secret"]["name"] for item in volumes[volume]["projected"]["sources"] if "secret" in item},
-                             {leaf, "iori-postgres-ca"})
+                             {fixture.CONTROLLER_POSTGRES_CERTIFICATE, "iori-postgres-ca"})
         connections = docs["ConfigMap", "iori-controller-postgres-connections"]["data"]
         self.assertIn("iori_workload_fence@iori-postgres-rw.prt-iori.svc", connections["dsn"])
         self.assertIn("sslmode=verify-full", connections["plan.dsn"])

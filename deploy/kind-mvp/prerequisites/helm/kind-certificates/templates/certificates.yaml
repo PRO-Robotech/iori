@@ -15,7 +15,7 @@ metadata:
 spec:
   selfSigned: {}
 ---
-{{ include "iori.kindCertificate" (dict "root" . "role" "openbao-ca" "issuer" "selfsigned" "isCA" true
+{{ include "iori.kindCertificate" (dict "root" . "role" "openbao-ca" "certificateName" "tls-openbao-bootstrap-ca" "issuer" "selfsigned" "isCA" true
     "usages" (list "cert sign" "crl sign" "server auth") "secretName" "iori-kind-openbao-ca") }}
 ---
 apiVersion: cert-manager.io/v1
@@ -27,7 +27,7 @@ spec:
   ca:
     secretName: iori-kind-openbao-ca
 ---
-{{ include "iori.kindCertificate" (dict "root" . "role" "openbao" "issuer" $listener.issuer
+{{ include "iori.kindCertificate" (dict "root" . "role" "openbao" "certificateName" "tls-openbao-bootstrap-server" "issuer" $listener.issuer
     "usages" (list "digital signature" "server auth") "dns" $listener.dns
     "secretName" $listener.secretName "commonName" $listener.commonName) }}
 
@@ -35,7 +35,7 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: iori-kind-{{ .role }}
+  name: {{ .certificateName }}
   namespace: {{ .root.Release.Namespace }}
 spec:
   secretName: {{ .secretName | default (printf "iori-kind-%s" .role) }}

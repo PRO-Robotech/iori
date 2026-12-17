@@ -462,6 +462,43 @@ def worker_spec(image, *, bindings=None):
     return {"schemaVersion": "1", "components": [worker]}
 
 
+def verify_installed_certificates(items):
+    counts = {"prt-iori": 33, "prt-kaname": 11, "prt-openbao": 4, "prt-envoy": 4,
+              "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
+    issuers, references, leaves, outputs = set(), set(), set(), set()
+    for obj in items:
+        meta, spec = obj["metadata"], obj["spec"]
+        ns, name = meta["namespace"], meta["name"]
+        require(ns in counts, "unexpected namespace in certificate inventory")
+        require(any(c["type"] == "Ready" and c["status"] == "True" and
+                    c.get("observedGeneration", meta["generation"]) == meta["generation"]
+                    for c in obj.get("status", {}).get("conditions", [])),
+                f"{ns}/{name} has no current Ready condition")
+        if obj["kind"] == "Issuer":
+            issuers.add((ns, name))
+            continue
+        require(obj["kind"] == "Certificate", "unexpected PKI resource")
+        counts[ns] -= 1
+        ref = spec["issuerRef"]
+        require(ref.get("kind", "Issuer") == "Issuer" and ref.get("group", "cert-manager.io") == "cert-manager.io",
+                "expected a namespaced cert-manager issuer")
+        references.add((ns, ref["name"]))
+        leaves.add((ns, name))
+        outputs.add((ns, spec["secretName"]))
+        if (ns, name) == ("prt-observability", "iori-victoria-operator-validation"):
+            require(ref["name"] == "bao-victoria-webhook", "Victoria webhook issuer differs")
+            continue
+        usage = set(spec.get("usages", ())) & {"client auth", "server auth"}
+        role = {frozenset(): "signer", frozenset({"server auth"}): "server",
+                frozenset({"client auth"}): "client", frozenset({"client auth", "server auth"}): "peer"}[frozenset(usage)]
+        if spec.get("isCA"):
+            require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
+            role = "ca"
+        require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
+    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 60 and issuers == references,
+            "unexpected certificate, output or issuer inventory")
+
+
 class Acceptance:
     def __init__(self):
         self.stage = "arguments"
@@ -520,6 +557,8 @@ class Acceptance:
         expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
         require(len(releases) == 43 and actual == expected, "expected release inventory is not deployed")
+        self.phase("verify 60 ready certificates and issuers, including 33 in prt-iori")
+        verify_installed_certificates(self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"])
 
         with ExitStack() as stack:
             self.phase("start loopback forwards to admin and public Envoy")

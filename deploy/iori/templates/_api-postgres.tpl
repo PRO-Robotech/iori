@@ -64,6 +64,16 @@ data:
       - {key: tls.key, path: postgres-client.key}
 {{- end -}}
 
+{{- define "iori.postgresComponentClients" -}}
+{{- dict
+    "iori-controller" (dict "certificate" "iori-controller-to-postgres-client" "commonName" "iori_controller"
+                            "users" (list "iori_workload_fence" "iori_workload_plan"))
+    "iori-proxy" (dict "certificate" "iori-proxy-to-postgres-client" "commonName" "iori_proxy"
+                       "users" (list "iori_vault_projection_proof" "iori_vault_route" "iori_vault_workload_guard"
+                                     "iori_workload_fence_reader" "iori_workload_readback"))
+    | mustToJson -}}
+{{- end -}}
+
 {{- define "iori.baoAdapterDatabase" -}}
 {{- $root := .root -}}
 {{- $roles := dict "vault-route" "iori_vault_route_runtime" "vault-workload-guard" "iori_vault_route_runtime"
@@ -90,7 +100,12 @@ data:
 {{- end -}}
 {{- $leaf := .leaf | default "postgres-client" -}}
 {{- $dsn := include "iori.adapterPostgresDSN" . -}}
-{{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" (dict $leaf (printf "iori-postgres-%s" .role))) | fromJsonArray -}}
+{{- $certificate := printf "iori-postgres-%s" .role -}}
+{{- $proxy := get (include "iori.postgresComponentClients" $root | fromJson) "iori-proxy" -}}
+{{- if and (has $user $proxy.users) (or (ne .role "vault-projection-proof") (include "iori.vaultProjectionProofInProxy" $root)) -}}
+  {{- $certificate = $proxy.certificate -}}
+{{- end -}}
+{{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" (dict $leaf $certificate)) | fromJsonArray -}}
 {{- if not .sharedCA -}}
   {{- $sources = append $sources (dict "configMap" (dict "name" "bao-certificates-trust" "items" (list (dict "key" "iori-postgres.anchor.crt" "path" "postgres-ca.crt")))) -}}
 {{- end -}}

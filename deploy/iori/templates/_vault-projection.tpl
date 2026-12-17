@@ -99,7 +99,7 @@ true
 {{- $namespace := .Release.Namespace -}}
 {{- $wal := .Values.walOwner | default dict -}}
 {{- if not (and (eq $namespace "prt-iori") .Values.api.enabled .Values.api.database.kindGenesis $wal.enabled
-                 (hasKey ($wal.allowedCallers | default dict) "projectionProof")
+                 (hasKey ($wal.allowedCallers | default dict) "proxy")
                  (hasKey ($wal.allowedCallers | default dict) "projectionReconciler")) -}}
   {{- fail "vaultProjection requires the native Kind API and both pinned projection callers in walOwner.allowedCallers" -}}
 {{- end -}}
@@ -219,7 +219,9 @@ true
     {{- if not $config.nativeWorkloads -}}
       {{- fail "proxy.workloadGuard requires native plan policy in vaultProjection.proof" -}}
     {{- end -}}
-    {{- if or (has $uris.plan $otherCallers) (has $uris.target $otherCallers) -}}
+    {{- $sameProxy := and (eq $uris.plan "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal") (has $uris.plan ($config.proof.callers | default list))
+                         (ne $uris.plan $config.proof.planPolicyCallerUri) (not (has $uris.plan ($config.proof.workloadCallers | default list))) -}}
+    {{- if or (and (has $uris.plan $otherCallers) (not $sameProxy)) (has $uris.target $otherCallers) -}}
       {{- fail "proxy.workloadGuard runtime readers require identities separate from existing Vault proof callers" -}}
     {{- end -}}
     {{- $_ := set $config.proof "runtimePlanPolicyCallerUri" $uris.plan -}}
@@ -248,7 +250,7 @@ true
   {{- end -}}
   {{- $readerRole := "aclController" -}}
   {{- if eq $mode "proof" -}}
-    {{- $readerRole = "projectionProof" -}}
+    {{- $readerRole = "proxy" -}}
     {{- if not (and $config.proof.planPolicyCallerUri $apiNative.proofCallerUri
                     $.Values.assignmentController.enabled (include "iori.vaultProjectionProofInProxy" $)) -}}
       {{- fail "native plan policy requires the controller and the Iori proxy with its pinned API reader" -}}
@@ -305,7 +307,7 @@ true
 {{- $auth := $material.auth -}}
 {{- $sources := $material.sources -}}
   {{- $_ := set $files "projection.dsn" $material.dsn -}}
-  {{- if eq $mode "proof" -}}{{- $tlsLeaf = "tls-projection-proof" -}}{{- end -}}
+  {{- if eq $mode "proof" -}}{{- $tlsLeaf = "tls-iori-proxy-server" -}}{{- end -}}
 {{- $_ := set $vault "openBaoCertificateAuth" $auth -}}
 {{- $_ := set $vault "caFile" (printf "%s/openbao-ca.crt" $mount) -}}
 {{- $_ := set $config "database" (dict "dsnFile" (printf "%s/projection.dsn" $mount) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
@@ -386,12 +388,14 @@ true
       {{- fail (printf "OpenBao vaultProjection.%s requires the exact projected mTLS identity for %s" $mode $peer) -}}
     {{- end -}}
     {{- $_ := set $owner "tls" $tls -}}
-    {{- $_ := set $leaves $name $name -}}
+    {{- $apiClient := ternary "iori-proxy-to-api-client" "iori-acl-controller-to-api-client" (eq $mode "proof") -}}
+    {{- $proxyClient := ternary "iori-proxy-internal-client" "iori-acl-controller-to-proxy-client" (eq $mode "proof") -}}
+    {{- $_ := set $leaves $name (ternary $apiClient $proxyClient (has $peer (list "candidate" "runtime"))) -}}
   {{- end -}}
 {{- end -}}
 {{- if eq $mode "proof" -}}
-  {{- $_ := set $leaves "tls" "projection-proof" -}}
-  {{- $_ := set $authorities "client-ca.crt" "proof-client" -}}
+  {{- $_ := set $leaves "tls" "iori-proxy-server" -}}
+  {{- $_ := set $authorities "client-ca.crt" "proxy-client" -}}
   {{- if $config.proof.callers -}}
     {{- $signing := $config.proof.signingKey | default dict -}}
     {{- $seed := "vault-projection-proof-signing.seed" -}}
@@ -482,7 +486,7 @@ true
 {{- if and .root .root.Values.proxy.fence.enabled (or (eq .mode "reconcile") .config.nativeWorkloads) -}}
   {{- $readbackOrigin := include "iori.workloadFenceReadbackOrigin" .root -}}
   {{- $explicitPortOrigin := printf "%s:443" $readbackOrigin -}}
-  {{- $reader := ternary "projectionProof" "aclController" (eq .mode "proof") -}}
+  {{- $reader := ternary "proxy" "aclController" (eq .mode "proof") -}}
   {{- $aclReader := hasKey .root.Values.proxy.fence.readers $reader -}}
   {{- if and (or (hasKey $origins $readbackOrigin) (hasKey $origins $explicitPortOrigin)) (not $aclReader) -}}
     {{- if eq .mode "reconcile" -}}

@@ -100,7 +100,7 @@
 {{- end -}}
 {{- range $field := keys $cfg.kaname -}}
   {{- if not (has $field (list "audience" "iamAddress" "introspectionUrl" "timeout")) -}}
-    {{- fail "OpenBao workload delivery mounts the dedicated Kaname identity from the certificate inventory" -}}
+    {{- fail "OpenBao workload delivery mounts the Proxy Kaname identity from the certificate inventory" -}}
   {{- end -}}
 {{- end -}}
 {{- $duration := `^\+?(([0-9]+(\.[0-9]*)?|\.[0-9]+)(ns|us|µs|μs|ms|s|m|h))+$` -}}
@@ -109,7 +109,7 @@
   {{- fail "OpenBao workload delivery requires numeric version 1 and explicit upstream durations" -}}
 {{- end -}}
 {{- if not (and (eq $cfg.kanameIssuer "https://kaname.prt-kaname.svc.cluster.local:9096")
-                (eq $guard.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner")) -}}
+                (eq $guard.callerUri "spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal")) -}}
   {{- fail "OpenBao workload delivery requires the inventoried guard caller and the canonical Kaname issuer" -}}
 {{- end -}}
 {{- $jwt := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap"
@@ -132,7 +132,7 @@
                 (regexMatch $identity ($proof.keyId | default ""))) -}}
   {{- fail "OpenBao workload delivery proof must match the guard's pinned delivery-proof certificate key" -}}
 {{- end -}}
-{{- $leaves := dict "tls" "workload-delivery" "kaname" "iori-workload-delivery-edge" "guard" "delivery-to-guard" -}}
+{{- $leaves := dict "tls" "iori-proxy-server" "proxy-to-kaname" "iori-proxy-to-kaname-client" "guard" "iori-proxy-internal-client" -}}
 {{- $authorities := dict "kaname-ca.crt" "kaname-server" "guard-ca.crt" "backend-servers" -}}
 {{- $keys := dict "proof.seed" "delivery-proof" -}}
 {{- $sources := include "iori.baoProxyTLS" (dict "root" $root "leaves" $leaves "authorities" $authorities "keys" $keys) | fromJsonArray -}}
@@ -140,13 +140,13 @@
 {{- range $base := keys $leaves -}}
   {{- $paths = append (append $paths (printf "%s.crt" $base)) (printf "%s.key" $base) -}}
 {{- end -}}
-{{- $kanameTLS := dict "certificateFile" (printf "%s/kaname.crt" $mount) "keyFile" (printf "%s/kaname.key" $mount)
+{{- $kanameTLS := dict "certificateFile" (printf "%s/proxy-to-kaname.crt" $mount) "keyFile" (printf "%s/proxy-to-kaname.key" $mount)
                       "caFile" (printf "%s/kaname-ca.crt" $mount) -}}
 {{- $guardTLS := dict "certificateFile" (printf "%s/guard.crt" $mount) "keyFile" (printf "%s/guard.key" $mount)
                      "caFile" (printf "%s/guard-ca.crt" $mount) -}}
-{{- dict "kanameTLS" $kanameTLS "receiver" (dict "peerUri" "spiffe://iori-kind.local/owners/iori-vault-workload-route" "tls" $guardTLS)
+{{- dict "kanameTLS" $kanameTLS "receiver" (dict "peerUri" "spiffe://iori-kind.local/owners/iori-proxy" "tls" $guardTLS)
         "signer" (dict "issuer" $proof.issuer "keyId" $proof.keyId "seedFile" (printf "%s/proof.seed" $mount))
-        "material" (dict "materialKind" "ConfigMap" "tlsLeaf" "tls-workload-delivery" "files" (dict) "binaryFiles" (dict)
+        "material" (dict "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "files" (dict) "binaryFiles" (dict)
                          "projectedSources" $sources "paths" $paths) | toJson -}}
 {{- end -}}
 

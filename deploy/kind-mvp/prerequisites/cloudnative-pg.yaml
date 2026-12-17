@@ -30,11 +30,11 @@ additionalVolumeMounts:
 podSecurityContext:
   fsGroup: 10001
 commonAnnotations:
-  cert-manager.io/inject-ca-from: prt-cnpg/tls-cnpg-webhook
+  cert-manager.io/inject-ca-from: prt-cnpg/tls-cnpg-webhook-server
 rbac:
   aggregateClusterRoles: false
   annotations:
-    cert-manager.io/inject-ca-from: prt-cnpg/tls-cnpg-webhook
+    cert-manager.io/inject-ca-from: prt-cnpg/tls-cnpg-webhook-server
 crds:
   create: true
 replicaCount: 1

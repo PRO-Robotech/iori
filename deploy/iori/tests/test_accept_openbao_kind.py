@@ -15,6 +15,40 @@ from unittest.mock import Mock, patch
 import accept_openbao_kind as acceptance
 
 
+class CertificateInventoryTest(unittest.TestCase):
+    def setUp(self):
+        self.items = []
+        for namespace, count in zip(("iori", "kaname", "openbao", "envoy", "cnpg", "zot", "oci-publish", "observability", "kyverno"),
+                                    (33, 11, 4, 4, 1, 2, 2, 1, 2)):
+            for i in range(count):
+                for kind, name in (("Issuer", f"bao-{i}"), ("Certificate", f"tls-{i}-client")):
+                    self.items.append({
+                        "kind": kind, "metadata": {"namespace": "prt-" + namespace, "name": name, "generation": 2},
+                        "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]},
+                        "spec": {"secretName": name, "issuerRef": {"name": f"bao-{i}"}, "usages": ["client auth"]},
+                    })
+
+    def test_inventory_and_current_readiness(self):
+        acceptance.verify_installed_certificates(self.items)
+        for bad in (self.items[:-2], self.items + self.items[:2]):
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(bad)
+        for field, bad in (("status", "False"), ("observedGeneration", 1)):
+            condition = self.items[0]["status"]["conditions"][0]
+            old, condition[field] = condition[field], bad
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(self.items)
+            condition[field] = old
+
+    def test_role_issuer_and_output_must_agree(self):
+        spec = self.items[1]["spec"]
+        for field, bad in (("usages", ["server auth"]), ("issuerRef", {"name": "bao-1"}), ("secretName", "tls-1-client")):
+            old, spec[field] = spec[field], bad
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(self.items)
+            spec[field] = old
+
+
 class WorkerSpecTest(unittest.TestCase):
     def test_delivery_reads_only_the_ready_replica_of_the_bound_revision(self):
         check = acceptance.Acceptance()

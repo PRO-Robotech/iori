@@ -31,7 +31,7 @@ OPENBAO_KEY_DIR = fixture.OPENBAO_KEY_DIR
 KIND_RUNTIME_SECRET = fixture.KIND_RUNTIME_SECRET
 KANAME_NAMESPACE = "prt-kaname"
 OPENBAO_NAMESPACE = "prt-openbao"
-KANAME_IMAGE = "registry.kind/iori/kaname@sha256:05847d6f21319fdb0dbe0fb938c69cfe37edd6c019f31b538647c88409ce71ab"
+KANAME_IMAGE = "registry.kind/iori/kaname@sha256:1e4bbca75bc8d826193ae9a6c8904b109b8fe94b26c2cf33bbccdd921815cb36"
 KUBE_ISSUER = "https://kubernetes.default.svc.cluster.local"
 ADMISSION_CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
 DORMANT_IMAGE = "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c"
@@ -214,7 +214,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.public_map(NAMESPACE, "bao-certificates-trust", "bao-certificates", {
             name + ".crt": OPENBAO_CA for name in (
                 "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca", "controller-client.ca",
-                "operator-client.ca", "workload-status.ca", "registry-client.ca", "wal-client.ca", "route-client.ca",
+                "operator-client.ca", "proxy-client.ca",
                 "application-publisher-server.ca",
                 "iori-postgres.anchor", "projection-client.ca", "proof-client.ca", "workload-observer-client.ca",
                 "workload-readback-client.ca",
@@ -334,12 +334,29 @@ class BaoInstallTests(CNPGMutualTLS):
         public = docs["ConfigMap", "iori-api-config"]
         descriptor = (fixture.CHART / "files/kind/kaname-registration.pb").read_bytes()
         self.assertEqual(sha256(b64decode(public["binaryData"]["kaname-api.pb"])).hexdigest(), sha256(descriptor).hexdigest())
-        self.assertEqual(json.loads(public["data"]["config.json"])["runtime"]["registration"]["modelRevision"], "1")
-        self.assertIn("tls-api-private", secret_sources(api, "material"))
-        self.assertEqual(secret_sources(api, "material")["tls-application-publisher-client"], [
+        api_config = json.loads(public["data"]["config.json"])
+        self.assertEqual(api_config["runtime"]["registration"]["modelRevision"], "1")
+        api_sources = secret_sources(api, "material")
+        self.assertIn("tls-iori-api-server", api_sources)
+        self.assertEqual(api_sources["tls-iori-api-to-kaname-client"], [
+            {"key": "tls.crt", "path": "api-to-kaname.crt"}, {"key": "tls.key", "path": "api-to-kaname.key"},
+        ])
+        self.assertEqual(api_sources["tls-kaname-registration-reader"], [
+            {"key": "tls.crt", "path": "kaname-registration-reader.crt"}, {"key": "tls.key", "path": "kaname-registration-reader.key"},
+        ])
+        self.assertEqual(api_config["runtime"]["kanameAuthorities"]["registration"]["tls"]["keyFile"],
+                         "/var/run/iori/api/kaname-registration-reader.key")
+        for tls in (api_config["runtime"]["publicKaname"]["tls"], api_config["runtime"]["privateKaname"]["tls"],
+                    api_config["platform"]["vault"]["protected"]["kaname"]["tls"],
+                    api_config["vaultProjectionAuthority"]["kaname"]["tls"],
+                    *(api_config["cliLogin"][mode]["kaname"]["inspectionTls"] for mode in PURPOSES)):
+            self.assertEqual(tls, {"caFile": "/var/run/iori/api/kaname-ca.crt",
+                                   "certificateFile": "/var/run/iori/api/api-to-kaname.crt",
+                                   "keyFile": "/var/run/iori/api/api-to-kaname.key"})
+        self.assertEqual(api_sources["tls-application-publisher-client"], [
             {"key": "tls.crt", "path": "api-to-publisher.crt"}, {"key": "tls.key", "path": "api-to-publisher.key"},
         ])
-        pipeline = json.loads(public["data"]["config.json"])["runtime"]["imagePipeline"]
+        pipeline = api_config["runtime"]["imagePipeline"]
         self.assertEqual(pipeline["registry"], IMAGES["carrier"].split("/")[0])
         self.assertEqual(pipeline["owner"]["tls"]["caFile"], "/var/run/iori/api/publisher-ca.crt")
         self.assertEqual(secret_sources(api, "material")["tls-iori-postgres-api"], [
@@ -386,13 +403,18 @@ class BaoInstallTests(CNPGMutualTLS):
                 with self.subTest(wal_stage=name):
                     self.assertEqual(init[name]["image"], IMAGES["wal"])
         for volume, leaf in (
-            ("registry", "tls-registry-owner"), ("postgres-wal", "tls-wal-owner"),
-            ("vault-projection-proof", "tls-projection-proof"), ("openbao-user", "tls-vault-route"),
-            ("openbao-workload", "tls-workload-guard"), ("workload-delivery", "tls-workload-delivery"),
-            ("installation-observation", "tls-workload-observer"), ("installation-observation", "tls-workload-readback"),
+            ("registry", "tls-iori-proxy-server"), ("postgres-wal", "tls-iori-proxy-server"),
+            ("vault-projection-proof", "tls-iori-proxy-server"), ("openbao-user", "tls-iori-proxy-server"),
+            ("openbao-workload", "tls-iori-proxy-server"), ("workload-delivery", "tls-iori-proxy-server"),
+            ("installation-observation", "tls-iori-proxy-server"), ("installation-observation", "tls-iori-proxy-server"),
         ):
             with self.subTest(volume=volume, leaf=leaf):
                 self.assertIn(leaf, secret_sources(proxy, volume))
+        for volume in ("openbao-user", "openbao-workload", "workload-delivery"):
+            with self.subTest(volume=volume):
+                self.assertEqual(secret_sources(proxy, volume)["tls-iori-proxy-to-kaname-client"], [
+                    {"key": "tls.crt", "path": "proxy-to-kaname.crt"}, {"key": "tls.key", "path": "proxy-to-kaname.key"},
+                ])
         proxy_labels = docs["Deployment", "iori-proxy"]["spec"]["template"]["metadata"]["labels"]
         for name in ("iori-registry-owner", "iori-wal-owner", "iori-vault-route", "iori-vault-projection-proof",
                      "iori-workload-delivery-owner", "iori-vault-workload-route", "iori-workload-fence-readback",
@@ -421,8 +443,8 @@ class BaoInstallTests(CNPGMutualTLS):
                             if volume["name"] == "postgres-wal")
         wal_config = json.loads(docs["ConfigMap", wal_material]["data"]["config.json"])
         self.assertEqual(wal_config["allowedCallers"]["assignmentController"], {
-            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal",
-            "spkiSha256": sha256(b"controller-wal").hexdigest(),
+            "uri": "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy",
+            "spkiSha256": sha256(b"iori-controller-to-proxy-client").hexdigest(),
         })
         route = "iori-vault-route"
         for kind in ("Deployment", "ServiceAccount", "NetworkPolicy"):
@@ -454,7 +476,7 @@ class BaoInstallTests(CNPGMutualTLS):
         volume = next(volume for volume in proxy["volumes"] if volume["name"] == "openbao-user")
         sources = volume["projected"]["sources"]
         self.assertFalse(any(source.get("secret", {}).get("optional", False) for source in sources))
-        self.assertIn("tls-iori-postgres-vault-route", secret_sources(proxy, "openbao-user"))
+        self.assertIn(fixture.PROXY_POSTGRES_CERTIFICATE, secret_sources(proxy, "openbao-user"))
         agent_volume = next(v for v in proxy["volumes"] if v["name"] == "openbao-agent")
         self.assertIn({"configMap": {"name": agent_volume["configMap"]["name"],
                                                    "items": [{"key": "ca.crt", "path": "openbao-ca.crt"}]}}, sources)
@@ -624,12 +646,12 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(embedded["render"]["runtimeClassName"], "iori-native-workload")
         self.assertEqual(volumes(assignment)["state"]["persistentVolumeClaim"]["claimName"], "iori-controller-state")
         self.assertTrue({
-            "tls-controller", "tls-controller-wal", "tls-workload-owner", "tls-native-admission",
-            "tls-controller-plan-policy", "tls-controller-workload-observer-client", "tls-controller-workload-readback-client",
+            "tls-controller", "tls-iori-controller-to-proxy-client", "tls-workload-owner", "tls-native-admission",
+            "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client",
         }.issubset(secret_sources(assignment, "material")))
         self.assertIn(fixture.ZOT_TOKEN, volumes(assignment)["material"]["projected"]["sources"])
-        for volume, role in (("workload-journal", "fence"), ("workload-plan-journal", "plan")):
-            self.assertIn(f"tls-iori-postgres-workload-{role}", secret_sources(assignment, volume))
+        for volume in ("workload-journal", "workload-plan-journal"):
+            self.assertIn(fixture.CONTROLLER_POSTGRES_CERTIFICATE, secret_sources(assignment, volume))
         connections = docs["ConfigMap", "iori-controller-postgres-connections"]["data"]
         self.assertIn("postgresql://iori_workload_fence@iori-postgres-rw.prt-iori.svc:5432/iori?", connections["dsn"])
         self.assertIn("postgresql://iori_workload_plan@iori-postgres-rw.prt-iori.svc:5432/iori?", connections["plan.dsn"])

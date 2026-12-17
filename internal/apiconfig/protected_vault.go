@@ -25,9 +25,14 @@ func (c Config) loadProtectedVaultAuthorities(loaded apiruntime.Config, effectTL
 		return nil, nil, fmt.Errorf("load protected Vault route TLS: %w", err)
 	}
 	projectionLeaf, dispatchLeaf := projectionTrust.ClientCertificate.Leaf, dispatchTrust.ClientCertificate.Leaf
+	shared := v.Caller == installationAPIProxyURI &&
+		installedProxyEndpoint(projectionTrust.Origin, projectionTrust.PeerURI, installationProxyPolicyOrigin) &&
+		installedProxyEndpoint(dispatchTrust.Origin, dispatchTrust.PeerURI, installationProxyDispatchOrigin) &&
+		sameComponentTransport(projectionTrust, dispatchTrust)
 	if projectionLeaf == nil || dispatchLeaf == nil || len(projectionLeaf.URIs) != 1 || len(dispatchLeaf.URIs) != 1 ||
-		!ownerhttp.MatchesPeerURI(projectionLeaf, v.Caller) || projectionTrust.PeerURI == dispatchTrust.PeerURI ||
-		reusesKanameIdentity([]tls.Certificate{dispatchTrust.ClientCertificate}, projectionLeaf, v.Caller) {
+		!ownerhttp.MatchesPeerURI(projectionLeaf, v.Caller) ||
+		(!shared && (projectionTrust.PeerURI == dispatchTrust.PeerURI ||
+			reusesKanameIdentity([]tls.Certificate{dispatchTrust.ClientCertificate}, projectionLeaf, v.Caller))) {
 		return nil, nil, errors.New("protected Vault requires distinct pinned identities for projection and dispatch")
 	}
 	dispatchURI := dispatchLeaf.URIs[0].String()

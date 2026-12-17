@@ -55,7 +55,7 @@ func (w *loadedAssignmentEmbeddedWorkload) close() {
 }
 
 func (cfg assignmentControllerConfig) loadEmbeddedWorkload(ctx context.Context, owner assignmentControllerOwner,
-	origins, identities map[string]bool, identityCredential kubeobserve.CredentialProvider,
+	claims *controllerEndpointClaims, identityCredential kubeobserve.CredentialProvider,
 ) (*loadedAssignmentEmbeddedWorkload, error) {
 	embedded, federation := owner.EmbeddedWorkload, cfg.Iori.FederatedCredential
 	if embedded == nil || federation == nil || owner.Kind != "workloads" || !jwsv1.ValidID(owner.TargetID) ||
@@ -76,7 +76,7 @@ func (cfg assignmentControllerConfig) loadEmbeddedWorkload(ctx context.Context, 
 	if err != nil {
 		return nil, err
 	}
-	if !claimControllerEndpoint(walPin, origins, identities) {
+	if !claims.claimProxyEndpoint(walPin, walTransport, installationProxyWALOrigin) {
 		return nil, errors.New("embedded workload plan and WAL require distinct pinned endpoints and mTLS identities")
 	}
 	target := store.FenceTarget{Kind: "workloads", TargetID: owner.TargetID}
@@ -87,7 +87,7 @@ func (cfg assignmentControllerConfig) loadEmbeddedWorkload(ctx context.Context, 
 		if err != nil {
 			return nil, err
 		}
-		if !claimControllerEndpoint(pin, origins, identities) {
+		if !claimControllerEndpoint(pin, claims.origins, claims.identities) {
 			return nil, errors.New("embedded workload plan and WAL require distinct pinned endpoints and mTLS identities")
 		}
 		plans, err = effectreadback.NewWorkloadPlanClient(effectreadback.WorkloadPlanConfig{InstallationID: cfg.InstallationID, Target: target, Owner: plan})
@@ -126,7 +126,7 @@ func (cfg assignmentControllerConfig) loadEmbeddedWorkload(ctx context.Context, 
 	installed := &loadedAssignmentEmbeddedWorkload{effect: effect, plans: plans, wal: wal}
 	var policyPin *controllerEndpointPin
 	if embedded.LocalPlan != nil {
-		installed.local, err = cfg.openEmbeddedLocalPlan(ctx, embedded, effectDB, wal, budget, origins, identities, identityCredential)
+		installed.local, err = cfg.openEmbeddedLocalPlan(ctx, embedded, effectDB, wal, budget, claims, identityCredential)
 		if err != nil {
 			return nil, err
 		}

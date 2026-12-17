@@ -2,6 +2,7 @@ prt-cnpg:
   peerTrust: []
   certificates:
     cnpg-webhook:
+      certificateName: tls-cnpg-webhook-server
       authority: cnpg-webhook
       usage: server auth
       secretName: cnpg-webhook-cert
@@ -12,6 +13,7 @@ prt-kyverno:
   peerTrust: []
   certificates:
     kyverno-admission:
+      certificateName: tls-kyverno-admission-server
       authority: kyverno-admission
       usage: server auth
       secretName: iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair
@@ -21,6 +23,7 @@ prt-kyverno:
         - iori-kyverno-svc.prt-kyverno.svc
         - iori-kyverno-svc.prt-kyverno.svc.cluster.local
     kyverno-cleanup:
+      certificateName: tls-kyverno-cleanup-server
       authority: kyverno-cleanup
       usage: server auth
       secretName: kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair
@@ -33,6 +36,8 @@ prt-observability:
   peerTrust: []
   certificates:
     victoria-webhook:
+      # Victoria's Helm chart uses this name for both the Certificate and Secret.
+      certificateName: iori-victoria-operator-validation
       authority: victoria-webhook
       usage: server auth
       algorithm: RSA
@@ -45,6 +50,7 @@ prt-observability:
 prt-zot:
   certificates:
     zot-server:
+      certificateName: tls-zot-server
       authority: zot-server
       usage: server auth
       ipAddresses: [10.96.0.50]
@@ -53,6 +59,7 @@ prt-zot:
         - zot.prt-zot.svc
         - zot.prt-zot.svc.cluster.local
     launch-publisher:
+      certificateName: tls-iori-launch-publisher-signer
       authority: image-signing
       usage: code signing
       commonName: iori-launch-publisher-signer
@@ -61,11 +68,13 @@ prt-zot:
 prt-oci-publish:
   certificates:
     application-publisher:
+      certificateName: tls-iori-application-publisher-signer
       authority: image-signing
       usage: code signing
       commonName: iori-application-publisher-signer
       persistent: true
     application-publisher-server:
+      certificateName: tls-application-publisher-server
       authority: application-publisher-server
       usage: server auth
       dnsNames: [application-publisher.prt-oci-publish.svc.cluster.local]
@@ -74,6 +83,7 @@ prt-oci-publish:
 prt-envoy:
   certificates:
     envoy-gateway:
+      certificateName: tls-envoy-gateway-peer
       authority: envoy-control
       usage: server auth
       controlPlane: true
@@ -84,6 +94,7 @@ prt-envoy:
         - envoy-gateway.prt-envoy.svc
         - envoy-gateway.prt-envoy.svc.cluster.local
     envoy:
+      certificateName: tls-envoy-peer
       authority: envoy-control
       usage: server auth
       controlPlane: true
@@ -94,6 +105,7 @@ prt-envoy:
         - envoy.prt-envoy.svc
         - envoy.prt-envoy.svc.cluster.local
     envoy-rate-limit:
+      certificateName: tls-envoy-rate-limit-peer
       authority: envoy-control
       usage: server auth
       controlPlane: true
@@ -104,6 +116,7 @@ prt-envoy:
         - envoy-rate-limit.prt-envoy.svc
         - envoy-rate-limit.prt-envoy.svc.cluster.local
     public-gateway:
+      certificateName: tls-public-gateway-server
       authority: public-gateway
       usage: server auth
       dnsNames:
@@ -115,289 +128,219 @@ prt-envoy:
 prt-iori:
   certificates:
     api-route-proof:
+      certificateName: tls-iori-api-route-signer
       authority: iori-signing
       commonName: api-route-proof
       algorithm: Ed25519
       persistent: true
     vault-projection-proof-signing:
+      certificateName: tls-iori-proxy-vault-projection-signer
       authority: iori-signing
       commonName: vault-projection-proof-signing
       algorithm: Ed25519
       persistent: true
     delivery-proof:
+      certificateName: tls-iori-proxy-delivery-signer
       authority: iori-signing
       commonName: delivery-proof
       algorithm: Ed25519
       persistent: true
     workload-owner:
+      certificateName: tls-iori-controller-workload-signer
       authority: iori-signing
       commonName: workload-owner
       algorithm: Ed25519
       persistent: true
     iori-projection-proof-metadata:
+      certificateName: tls-iori-proxy-to-openbao-metadata-client
       authority: projection-client
       commonName: iori-projection-proof-metadata
       usage: client auth
       persistent: true
     iori-projection-proof-profile:
+      certificateName: tls-iori-proxy-to-openbao-profile-client
       authority: projection-client
       commonName: iori-projection-proof-profile
       usage: client auth
       persistent: true
     iori-projection-reconcile-metadata:
+      certificateName: tls-iori-acl-controller-to-openbao-metadata-client
       authority: projection-client
       commonName: iori-projection-reconcile-metadata
       usage: client auth
       persistent: true
     iori-projection-reconcile-profile:
+      certificateName: tls-iori-acl-controller-to-openbao-profile-client
       authority: projection-client
       commonName: iori-projection-reconcile-profile
       usage: client auth
       persistent: true
     iori-oauth-mint:
+      certificateName: tls-iori-oauth-bootstrap-to-kaname-client
       authority: kaname-internal
       usage: client auth
-      uris: [spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder]
-    api:
+      uris:
+        - spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder
+    iori-api-server:
+      certificateName: tls-iori-api-server
       authority: backend-servers
       usage: server auth
-      dnsNames: [iori-api.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-api]
-    api-private:
+      dnsNames:
+        - internal-gw.prt-envoy.svc.cluster.local
+        - iori-api-private.prt-iori.svc.cluster.local
+        - iori-api-projection.prt-iori.svc.cluster.local
+        - iori-api.prt-iori.svc.cluster.local
+      uris:
+        - spiffe://iori-kind.local/owners/iori-api
+    iori-proxy-server:
+      certificateName: tls-iori-proxy-server
       authority: backend-servers
       usage: server auth
-      dnsNames: [iori-api-private.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-api-private]
-    api-projection:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-api-projection.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-api-projection]
-    wal-owner:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-wal-owner.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-wal-owner]
-    registry-owner:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-registry-owner.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-registry-owner]
-    workload-fence:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-workload-fence-readback.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-workload-fence-readback]
-    workload-guard:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-vault-workload-route.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-vault-workload-route]
-    workload-delivery:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-workload-delivery-owner.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-workload-delivery-owner]
-    projection-proof:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-vault-projection-proof.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-vault-projection-proof]
-    vault-route:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [iori-vault-route.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-vault-route]
-    api-maintenance:
-      authority: backend-servers
-      usage: server auth
-      dnsNames: [internal-gw.prt-envoy.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-api-maintenance]
+      dnsNames:
+        - iori-registry-owner.prt-iori.svc.cluster.local
+        - iori-vault-projection-proof.prt-iori.svc.cluster.local
+        - iori-vault-route.prt-iori.svc.cluster.local
+        - iori-vault-workload-route.prt-iori.svc.cluster.local
+        - iori-wal-owner.prt-iori.svc.cluster.local
+        - iori-workload-delivery-owner.prt-iori.svc.cluster.local
+        - iori-workload-fence-readback.prt-iori.svc.cluster.local
+        - iori-workload-observer.prt-iori.svc.cluster.local
+        - iori-workload-readback.prt-iori.svc.cluster.local
+      uris:
+        - spiffe://iori-kind.local/owners/iori-proxy
     native-admission:
+      certificateName: tls-iori-controller-admission-server
       authority: native-admission-server
       usage: server auth
-      dnsNames: [iori-controller-native-create.prt-iori.svc, iori-controller-native-create.prt-iori.svc.cluster.local]
-    workload-observer:
-      authority: workload-status
-      usage: server auth
-      dnsNames: [iori-workload-observer.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori/workload-observer/server]
-    workload-readback:
-      authority: workload-status
-      usage: server auth
-      dnsNames: [iori-workload-readback.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori/workload-readback/server]
-    api-to-fence:
-      authority: candidate-client
+      dnsNames:
+        - iori-controller-native-create.prt-iori.svc
+        - iori-controller-native-create.prt-iori.svc.cluster.local
+    iori-api-to-proxy-client:
+      certificateName: tls-iori-api-to-proxy-client
+      authority: proxy-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-fence-reader]
-    api-to-proof:
-      authority: proof-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/api/vault-projection-proof]
-    api-to-registry:
-      authority: registry-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/api/registry]
-    api-to-route:
-      authority: route-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/api/vault-route]
-    api-to-wal:
-      authority: wal-client
-      usage: client auth
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-api-to-proxy
       persistent: true
-      uris: [spiffe://iori-kind.local/api/wal]
     d5-reference-server:
+      certificateName: tls-iori-database-reference-server
       authority: backend-servers
       usage: server auth
       persistent: true
-      dnsNames: [iori-database-reference-owner.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-database-reference-owner]
+      dnsNames:
+        - iori-database-reference-owner.prt-iori.svc.cluster.local
+      uris:
+        - spiffe://iori-kind.local/owners/iori-database-reference-owner
     d5-reference-api-client:
+      certificateName: tls-iori-api-to-database-reference-client
       authority: d5-reference-client
       usage: client auth
       persistent: true
-      uris: [spiffe://iori-kind.local/api/database-reference]
+      uris:
+        - spiffe://iori-kind.local/api/database-reference
     d5-lease-server:
+      certificateName: tls-iori-database-lease-server
       authority: backend-servers
       usage: server auth
       persistent: true
-      dnsNames: [iori-openbao-binding-lease.prt-iori.svc.cluster.local]
-      uris: [spiffe://iori-kind.local/owners/iori-openbao-binding-lease]
+      dnsNames:
+        - iori-openbao-binding-lease.prt-iori.svc.cluster.local
+      uris:
+        - spiffe://iori-kind.local/owners/iori-openbao-binding-lease
     d5-lease-client:
+      certificateName: tls-iori-database-reference-to-lease-client
       authority: d5-lease-client
       usage: client auth
       persistent: true
-      uris: [spiffe://iori-kind.local/database-reference/lease]
+      uris:
+        - spiffe://iori-kind.local/database-reference/lease
     d5-reference-wal:
-      authority: wal-client
+      certificateName: tls-iori-database-reference-to-proxy-client
+      authority: proxy-client
       usage: client auth
       persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner]
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-database-reference-owner
     d5-signer-wal:
-      authority: wal-client
+      certificateName: tls-iori-database-lease-to-proxy-client
+      authority: proxy-client
       usage: client auth
       persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease]
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease
     d5-manager-wal:
-      authority: wal-client
+      certificateName: tls-iori-database-enrollment-to-proxy-client
+      authority: proxy-client
       usage: client auth
       persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease-manager]
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-openbao-binding-lease-manager
     d5-reference-kaname:
+      certificateName: tls-iori-database-reference-to-kaname-client
       authority: kaname-internal
       usage: client auth
       persistent: true
-      uris: [spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-database-reference]
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-database-reference
     d5-mount-read:
+      certificateName: tls-iori-database-lease-to-openbao-client
       authority: d5-binding-client
       usage: client auth
       commonName: d5-mount-read
       persistent: true
     controller:
+      certificateName: tls-iori-controller-to-api-client
       authority: controller-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller]
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller
     controller-owner-control:
+      certificateName: tls-iori-controller-to-owner-control-client
       authority: owner-control-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-owner-control]
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-owner-control
     controller-plan-owner:
+      certificateName: tls-iori-controller-to-plan-owner-client
       authority: plan-owner-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-owner]
-    controller-plan-policy:
-      authority: proof-client
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-owner
+    iori-controller-to-proxy-client:
+      certificateName: tls-iori-controller-to-proxy-client
+      authority: proxy-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-plan-policy]
-    controller-wal:
-      authority: wal-client
-      usage: client auth
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-to-proxy
       persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller-wal]
-    fence-to-wal:
-      authority: wal-client
+    iori-proxy-internal-client:
+      certificateName: tls-iori-proxy-internal-client
+      authority: proxy-client
       usage: client auth
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-internal
       persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-fence-readback]
-    delivery-to-guard:
-      authority: route-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-workload-delivery-owner]
-    guard-to-fence:
+    iori-proxy-to-api-client:
+      certificateName: tls-iori-proxy-to-api-client
       authority: candidate-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-fence-reader]
-    guard-to-policy:
-      authority: proof-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-plan-policy]
-    guard-to-target:
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-proxy-to-api
+    iori-acl-controller-to-api-client:
+      certificateName: tls-iori-acl-controller-to-api-client
       authority: candidate-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-guard-target-reader]
-    guard-to-wal:
-      authority: wal-client
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-api
+    iori-acl-controller-to-proxy-client:
+      certificateName: tls-iori-acl-controller-to-proxy-client
+      authority: proxy-client
       usage: client auth
+      uris:
+        - spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-controller-to-proxy
       persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-workload-route]
-    proof-to-candidate:
-      authority: candidate-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/vault-projection-proof/authority]
-    proof-to-fence:
-      authority: candidate-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-fence-reader]
-    proof-to-runtime:
-      authority: candidate-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-proof-runtime-reader]
-    proof-to-wal:
-      authority: wal-client
-      usage: client auth
-      persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-proof]
-    reconcile-to-candidate:
-      authority: candidate-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/vault-projection-reconcile/authority]
-    reconcile-to-fence:
-      authority: candidate-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-fence-reader]
-    reconcile-to-runtime:
-      authority: candidate-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-acl-runtime-reader]
-    reconcile-to-wal:
-      authority: wal-client
-      usage: client auth
-      persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-projection-reconcile]
-    route-to-proof:
-      authority: proof-client
-      usage: client auth
-      uris: [spiffe://iori-kind.local/vault-route/vault-projection-proof]
-    route-to-wal:
-      authority: wal-client
-      usage: client auth
-      persistent: true
-      uris: [spiffe://iori-kind.local/ns/prt-iori/sa/iori-vault-route]
-    controller-workload-observer-client:
-      authority: workload-observer-client
-      usage: client auth
-      uris: [spiffe://iori/assignment-controller/workload-observer]
-    controller-workload-readback-client:
-      authority: workload-readback-client
-      usage: client auth
-      uris: [spiffe://iori/assignment-controller/workload-readback]
-    api-workload-readback-client:
-      authority: workload-readback-client
-      usage: client auth
-      uris: [spiffe://iori/api/workload-readback]
     iori-postgres-server:
+      certificateName: tls-iori-postgres-server
       authority: iori-postgres
       usage: server auth
       dnsNames:
@@ -414,138 +357,100 @@ prt-iori:
         - iori-postgres-rw.prt-iori.svc
         - iori-postgres-rw.prt-iori.svc.cluster.local
     iori-postgres-replication:
+      certificateName: tls-iori-postgres-replication-client
       authority: iori-postgres
       usage: client auth
       commonName: streaming_replica
     iori-postgres-migrate:
+      certificateName: tls-iori-migrator-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_migrate
     iori-postgres-api:
+      certificateName: tls-iori-api-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_api
-    iori-postgres-vault-route:
+    iori-proxy-to-postgres-client:
+      certificateName: tls-iori-proxy-to-postgres-client
       authority: iori-postgres
       usage: client auth
-      commonName: iori_vault_route
-    iori-postgres-vault-workload-guard:
-      authority: iori-postgres
-      usage: client auth
-      commonName: iori_vault_workload_guard
+      commonName: iori_proxy
     iori-postgres-vault-projection-proof:
+      certificateName: tls-iori-projection-proof-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_vault_projection_proof
     iori-postgres-vault-projection-reconcile:
+      certificateName: tls-iori-acl-controller-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_vault_projection_reconcile
-    iori-postgres-workload-plan:
+    iori-controller-to-postgres-client:
+      certificateName: tls-iori-controller-to-postgres-client
       authority: iori-postgres
       usage: client auth
-      commonName: iori_workload_plan
-    iori-postgres-workload-fence:
-      authority: iori-postgres
-      usage: client auth
-      commonName: iori_workload_fence
-    iori-postgres-workload-fence-reader:
-      authority: iori-postgres
-      usage: client auth
-      commonName: iori_workload_fence_reader
-    iori-postgres-workload-readback:
-      authority: iori-postgres
-      usage: client auth
-      commonName: iori_workload_readback
+      commonName: iori_controller
     iori-postgres-wal-observer:
+      certificateName: tls-iori-wal-observer-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_wal_observer
     iori-postgres-wal-genesis-consumer:
+      certificateName: tls-iori-wal-genesis-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_wal_genesis_consumer
     iori-postgres-db-order-installer:
+      certificateName: tls-iori-database-installer-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_db_order_installer
     iori-postgres-db-order-reader:
+      certificateName: tls-iori-database-reader-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_db_order_reader
     iori-postgres-db-order-lease:
+      certificateName: tls-iori-database-lease-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_db_order_lease
     iori-postgres-db-order-lease-manager:
+      certificateName: tls-iori-database-lease-manager-to-postgres-client
       authority: iori-postgres
       usage: client auth
       commonName: iori_db_order_lease_manager
     kaname-internal:
+      certificateName: tls-iori-bootstrap-to-kaname-client
       authority: kaname-internal
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
-    iori-server:
-      authority: iori-server
-      usage: server auth
-      dnsNames:
-        - iori-api
-        - iori-api-maintenance
-        - iori-api-maintenance.prt-iori.svc
-        - iori-api-maintenance.prt-iori.svc.cluster.local
-        - iori-api-private
-        - iori-api-private.prt-iori.svc
-        - iori-api-private.prt-iori.svc.cluster.local
-        - iori-api-projection
-        - iori-api-projection.prt-iori.svc
-        - iori-api-projection.prt-iori.svc.cluster.local
-        - iori-api.prt-iori.svc
-        - iori-api.prt-iori.svc.cluster.local
     kaname-registration-reader:
+      certificateName: tls-iori-registration-to-kaname-client
       authority: kaname-internal
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori
-    iori-api-public-edge:
+    iori-api-to-kaname-client:
+      certificateName: tls-iori-api-to-kaname-client
       authority: kaname-internal
       usage: client auth
       uris:
-        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-public-edge
-    iori-api-private-edge:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-edge
+    iori-proxy-to-kaname-client:
+      certificateName: tls-iori-proxy-to-kaname-client
       authority: kaname-internal
       usage: client auth
       uris:
-        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-private-edge
-    iori-api-projection-edge:
-      authority: kaname-internal
-      usage: client auth
-      uris:
-        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-projection-edge
-    iori-api-vault-edge:
-      authority: kaname-internal
-      usage: client auth
-      uris:
-        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-vault-edge
-    iori-workload-delivery-edge:
-      authority: kaname-internal
-      usage: client auth
-      uris:
-        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-workload-delivery-edge
-    iori-vault-workload-guard-edge:
-      authority: kaname-internal
-      usage: client auth
-      uris:
-        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-workload-guard-edge
-    iori-vault-route-edge:
-      authority: kaname-internal
-      usage: client auth
-      uris:
-        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-vault-route-edge
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-proxy-edge
     application-publisher-client:
+      certificateName: tls-iori-api-to-application-publisher-client
       authority: application-publisher-client
       usage: client auth
-      uris: [spiffe://iori-kind.local/owners/application-publication-client]
+      uris:
+        - spiffe://iori-kind.local/owners/application-publication-client
   peerTrust:
     - kaname-server
     - openbao-server
@@ -556,6 +461,7 @@ prt-iori:
 prt-kaname:
   certificates:
     kaname-postgres-server:
+      certificateName: tls-kaname-postgres-server
       authority: kaname-postgres
       usage: server auth
       dnsNames:
@@ -572,22 +478,27 @@ prt-kaname:
         - kaname-postgres-rw.prt-kaname.svc
         - kaname-postgres-rw.prt-kaname.svc.cluster.local
     kaname-postgres-replication:
+      certificateName: tls-kaname-to-postgres-replication-client
       authority: kaname-postgres
       usage: client auth
       commonName: streaming_replica
     kaname-postgres-migrator:
+      certificateName: tls-kaname-to-postgres-migrator-client
       authority: kaname-postgres
       usage: client auth
       commonName: kaname_migrator
     kaname-postgres-runtime:
+      certificateName: tls-kaname-to-postgres-runtime-client
       authority: kaname-postgres
       usage: client auth
       commonName: kaname_runtime
     kaname-postgres-role-writer:
+      certificateName: tls-kaname-to-postgres-role-writer-client
       authority: kaname-postgres
       usage: client auth
       commonName: kaname_role_writer
     kaname-server:
+      certificateName: tls-kaname-server
       authority: kaname-server
       usage: server auth
       persistent: true
@@ -601,25 +512,30 @@ prt-kaname:
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kaname
     kaname-login-edge:
+      certificateName: tls-envoy-to-kaname-client
       authority: kaname-login-edge
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
     kaname-bootstrap-signer:
+      certificateName: tls-kaname-bootstrap-signer
       authority: kaname-bootstrap-signer
       commonName: kaname-bootstrap-signer
       persistent: true
     kaname-client:
+      certificateName: tls-kaname-client
       authority: kaname-internal
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
     kaname-bootstrap-seeder:
+      certificateName: tls-kaname-bootstrap-seeder-client
       authority: kaname-internal
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder
     kaname-mailbox:
+      certificateName: tls-kaname-mailbox-server
       authority: kaname-server
       usage: server auth
       dnsNames:
@@ -631,6 +547,7 @@ prt-kaname:
 prt-openbao:
   certificates:
     openbao-server:
+      certificateName: tls-openbao-server
       authority: openbao-server
       usage: server auth
       persistent: true
@@ -639,6 +556,7 @@ prt-openbao:
         - openbao.prt-openbao.svc
         - openbao.prt-openbao.svc.cluster.local
     native-admission-client:
+      certificateName: tls-kube-apiserver-to-iori-controller-client
       authority: native-admission-client
       usage: client auth
       uris: [spiffe://iori-kind.local/kubernetes/kube-apiserver]

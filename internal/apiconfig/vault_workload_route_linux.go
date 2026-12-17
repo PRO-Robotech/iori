@@ -165,6 +165,11 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	if err != nil {
 		return nil, nil, errors.New("could not load Vault workload route WAL TLS material")
 	}
+	if walTLS.PeerURI == installationProxyServerURI && (cfg.CallerURI != installationProxyInternalURI ||
+		!installedProxyEndpoint(walTLS.Origin, walTLS.PeerURI, installationProxyWALOrigin) ||
+		!ownerhttp.MatchesPeerURI(walTLS.ClientCertificate.Leaf, installationProxyInternalURI)) {
+		return nil, nil, errors.New("workload guard requires the internal proxy WAL profile")
+	}
 	reservedPeers := []string{cfg.CallerURI, walTLS.PeerURI}
 	identities := []vaultRouteIdentity{
 		{&server.TLSConfig.Certificates[0], x509.ExtKeyUsageServerAuth},
@@ -174,7 +179,7 @@ func openVaultWorkloadRoute(ctx context.Context, path string, scoped workloadfed
 	if admission.RevocationTLSConfig != nil {
 		identities = append(identities, vaultRouteIdentity{&admission.RevocationTLSConfig.Certificates[0], x509.ExtKeyUsageClientAuth})
 	}
-	if err := separateVaultRouteIdentities(reservedPeers, identities); err != nil {
+	if err := componentRouteIdentities(reservedPeers, identities, walTLS); err != nil {
 		return nil, nil, err
 	}
 	wal, err := walauthority.New(walauthority.Config{

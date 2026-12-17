@@ -36,7 +36,7 @@ type loadedAssignmentLocalPlan struct {
 
 func (cfg assignmentControllerConfig) openEmbeddedLocalPlan(ctx context.Context, embedded *assignmentEmbeddedWorkload,
 	effects *pgxpool.Config, wal *walauthority.Client, budget time.Duration,
-	origins, identities map[string]bool, identityCredential kubeobserve.CredentialProvider,
+	claims *controllerEndpointClaims, identityCredential kubeobserve.CredentialProvider,
 ) (*loadedAssignmentLocalPlan, error) {
 	plan := embedded.LocalPlan
 	installation := cfg.AccountTemplate
@@ -74,7 +74,7 @@ func (cfg assignmentControllerConfig) openEmbeddedLocalPlan(ctx context.Context,
 	if plan.Preparation == nil {
 		loaded.material, err = plan.Material.load(cfg.InstallationID, budget)
 	} else {
-		loaded.preparation, err = plan.Preparation.load(cfg.InstallationID, plan.Material, budget, origins, identities, identityCredential)
+		loaded.preparation, err = plan.Preparation.load(cfg.InstallationID, plan.Material, budget, claims, identityCredential)
 	}
 	if err != nil {
 		return nil, err

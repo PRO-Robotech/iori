@@ -9,6 +9,13 @@
 Остальные экземпляры обслуживают `prt-cnpg`, `prt-kaname`, `prt-iori`,
 `prt-zot`, `prt-oci-publish`, `prt-envoy`, `prt-observability` и `prt-kyverno`.
 Каждый использует свой Issuer и роль подписи с ограниченными именами.
+В inventory поле `certificateName` задаёт имя объекта Certificate с префиксом
+`tls-` и окончанием по назначению. Суффиксы `-server`, `-client` и `-peer`
+соответствуют серверному TLS, клиентскому mTLS и двустороннему TLS плоскости
+управления. Суффикс `-signer` используют ключи подписи. Имя Secret определяется
+по `secretName` или роли inventory. Штатный чарт VictoriaMetrics Operator сам
+создаёт Certificate и Secret `iori-victoria-operator-validation`, используя
+`Issuer/bao-victoria-webhook` из этого чарта.
 Значения `kindAdmission=true` и `kindZotTrust=true` применимы к экземплярам
 в `prt-openbao` и `prt-zot` соответственно. Доверие к рабочему TLS сервера
 и открытые цепочки PKI публикуются в `openbao-ca` и `openbao-pki`
@@ -19,13 +26,23 @@
 сертификаты в `/var/run/iori/bao-certificates/<роль>.crt` по публичным файлам
 `root.crt` и `<роль>.issuer.crt` в том же каталоге.
 
+В `prt-iori` для базового профиля Kind используется
+`--set-string certificateProfile=iori-base` при первой установке. Профиль выдаёт
+33 сертификата для конфигурации с локальным планированием и проверкой проекции
+через `iori-proxy`. Job сверяет SHA-256 списка ролей Helm со своим списком и
+проверяет корень, CA и сертификат каждой роли перед публикацией двух наборов
+пинов Iori. Для D5, отдельной проверки проекции с собственным сертификатом
+PostgreSQL и подключения удалённых владельцев требуется профиль `full`,
+который используется по умолчанию.
+
 Приложения получают публичные материалы из локального ConfigMap
 `bao-certificates-trust`. Для настройки `clientIssuers` указывайте только
 `<роль клиента>.ca.crt` разрешённых клиентских ролей. Общий `root.crt` используется
 как якорь цепочки.
 
 В `prt-oci-publish` доверенный компонент платформы использует
-`tls-application-publisher` для подписи готовых образов. У сертификата
+`Secret/tls-application-publisher` для подписи готовых образов. Его выпускает
+`Certificate/tls-iori-application-publisher-signer`. У сертификата
 отдельный постоянный ключ ECDSA P-256. Сертификат
 `tls-application-publisher-server` обслуживает HTTPS по адресу
 `application-publisher.prt-oci-publish.svc.cluster.local` и использует
@@ -34,6 +51,6 @@
 под единственным ключом `publisher-public.pem`. В локальном
 `bao-certificates-trust` также доступны `zot-server.ca.crt` и
 `application-publisher-client.ca.crt`. Выделенный mTLS-клиент в `prt-iori`
-использует `tls-application-publisher-client` c URI
+использует `Certificate/tls-iori-api-to-application-publisher-client` с URI
 `spiffe://iori-kind.local/owners/application-publication-client` и проверяет
 сервер по `application-publisher-server.ca.crt`.

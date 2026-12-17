@@ -30,11 +30,12 @@
       {{- fail (printf "public-gateway kindMaterials supplies listeners.%s" $key) -}}
     {{- end -}}
   {{- end -}}
+  {{- $certificateName := "tls-public-gateway-server" -}}
   {{- $tlsSecret := "tls-public-gateway" -}}
   {{- $kindHosts := dict "ioriApi" "iori-api.prt-iori.svc.cluster.local" "ioriVaultLogin" "iori-vault-portal.prt-iori.svc.cluster.local"
                         "ioriRegistrationLogin" "iori-registration-login.prt-iori.svc.cluster.local" "kanameAuth" "kaname.prt-kaname.svc.cluster.local" -}}
   {{- $uidPattern := `^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$` -}}
-  {{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-envoy" $tlsSecret -}}
+  {{- $certificate := lookup "cert-manager.io/v1" "Certificate" "prt-envoy" $certificateName -}}
   {{- $certMetadata := $certificate.metadata | default dict -}}
   {{- $certAnnotations := $certMetadata.annotations | default dict -}}
   {{- $certLabels := $certMetadata.labels | default dict -}}
@@ -48,7 +49,7 @@
     {{- end -}}
   {{- end -}}
   {{- if not (and $ready (eq $certificate.apiVersion "cert-manager.io/v1") (eq $certificate.kind "Certificate")
-                  (eq $certMetadata.name $tlsSecret) (eq $certMetadata.namespace "prt-envoy") (not $certMetadata.deletionTimestamp)
+                  (eq $certMetadata.name $certificateName) (eq $certMetadata.namespace "prt-envoy") (not $certMetadata.deletionTimestamp)
                   (regexMatch $uidPattern ($certMetadata.uid | default "")) (ne $certMetadata.uid "00000000-0000-0000-0000-000000000000")
                   (eq (get $certLabels "app.kubernetes.io/managed-by") "Helm")
                   (eq (get $certAnnotations "meta.helm.sh/release-name") "bao-certificates")
