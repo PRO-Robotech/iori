@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Состояние поставки
+## Статус ревизии `31da54b8`
 
-Профиль пакета v59 предназначен для новой приёмки. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
+Пакет v59 собран из `31da54b87d7d7e25b4960be5002cdc06f9adca5a`. SHA-256 файла `SHA256SUMS` равен `79647b73c1bd4724312486ee6746fb5f7cfa854304aab5a31eabbbbe5ede02fe`. Ведомость содержит 493 файла. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -24,13 +24,13 @@
 | Переменная | Репозиторий и digest linux/amd64 |
 |---|---|
 | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:0585da30202dfbf8539d82588a6a5e756b5ea2f5c34e3b9ea0dae44013dad8fe` |
-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:1e20d5cfb14a191c2f390ecb1a935ffb7fda9b6df02e0055d82caa740ccc8c68` |
-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:ac5a573c40c84dd0e9255b742242377c6bd3e8b7b9f651002ce15374dcbea38e` |
-| `IORI_API_IMAGE` | `iori/iori-api@sha256:98f16246daa1ab5ace1eae429622162bc5830890a9e8bd08ad66c0f459fa0e97` |
-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:b7a46c7ace10be64f6c443618c55190969e2af11467702784158f70b12d1fcb3` |
-| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:8ba5c27a35bd9a426d750d52fd4b8b1a77d64abdf0bb142ff622d8fd43637fed` |
-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:ccadf239f8f2c949364906479d54e7f8d21e294729841669e3caf18621823a1d` |
+| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:719999dc99d37c870494f148d244be0f5e773dfc3573b5c631b91819ac7d6deb` |
+| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:0777a0ec694fa1a904a9ea78696c78ee95f6061ff98212bdd4c401a0fffbe10b` |
+| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:596429553a5f8b8c1662e55139a37c99d1e9312e4660f74517a034b8a45b36e0` |
+| `IORI_API_IMAGE` | `iori/iori-api@sha256:4d315a4fd400c96854d59e8622f8d794e5639879756d75cda8248f027ea91e01` |
+| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:94c70cd887f52c38c28b122e2584fe9d9921b4b002bca85b348d512a865b1315` |
+| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:24fc8187946470e1f1cf5fdf94af627b6d1dda7ad9d0957d8875a4d1ba8a53eb` |
+| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:c6badccc3a4fca2cda696708c3b4006639569832550608f0a5c236dce21d2449` |
 | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 | `KANAME_IMAGE` | `iori/kaname@sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef` |
 
@@ -83,7 +83,7 @@ helm install --create-namespace --wait --timeout 5m kaname-auth-edge helm/kaname
 helm install --create-namespace --wait --timeout 10m iori-launch-publisher helm/launch-publisher -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.image="$IORI_CARRIER_IMAGE" --set-string source.ip="$IORI_BOOTSTRAP_REGISTRY_IP" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m application-publisher helm/application-publisher -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m bao-agent-keys helm/bao-agent-keys -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE"
-helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=50f512bc9d92431ff04c49b9c6529474720291be --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
+helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=31da54b87d7d7e25b4960be5002cdc06f9adca5a --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
 
 У Envoy параметр `--no-hooks` отключает штатное создание закрытых ключей в Helm. Имена TLS Secret заполняет cert-manager. Для PostgreSQL и API Iori параметр `--skip-crds` позволяет использовать уже установленные CRD релиза `iori-wal-record`. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
