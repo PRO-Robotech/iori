@@ -5,11 +5,34 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 )
+
+func TestContinuousReconciliationStopsOnReadinessMarkerFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "discovery")
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runtimeErr := errors.New("fixture runtime failure")
+	run := func(ctx context.Context, _ func(assignmentcontroller.Event), observe func(error)) error {
+		observe(nil)
+		if ctx.Err() == nil {
+			t.Fatal("the readiness marker error did not cancel the runtime")
+		}
+		return runtimeErr
+	}
+	err := runWithReadiness(t.Context(), run, func(assignmentcontroller.Event) {}, path, "")
+	if !errors.Is(err, errDiscoveryMarker) {
+		t.Fatalf("continuous runtime returned %v, want discovery marker failure", err)
+	}
+}
 
 func TestSeparateControllerModesUseTheirOwnConfiguration(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.json")

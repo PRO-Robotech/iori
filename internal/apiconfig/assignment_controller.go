@@ -159,6 +159,7 @@ type AssignmentControllerPoll func(context.Context, func(assignmentcontroller.Ev
 // admission listener. Drain the listener before closing the upstream clients.
 type AssignmentControllerRuntime struct {
 	Poll      AssignmentControllerPoll
+	Run       AssignmentControllerPoll
 	Interval  time.Duration
 	Admission *http.Server
 	Close     func()
@@ -344,8 +345,14 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 		}
 		return nil
 	}
+	var run AssignmentControllerPoll
+	if workload != nil {
+		run = func(ctx context.Context, emit func(assignmentcontroller.Event), observe func(error)) error {
+			return controller.RunInstallation(ctx, cfg.PollInterval.Value(), emit, observe)
+		}
+	}
 	started = true
-	return &AssignmentControllerRuntime{Poll: poll, Interval: cfg.PollInterval.Value(), Admission: admission, Close: closeAll}, nil
+	return &AssignmentControllerRuntime{Poll: poll, Run: run, Interval: cfg.PollInterval.Value(), Admission: admission, Close: closeAll}, nil
 }
 
 func (cfg assignmentControllerConfig) openColdStart(ctx context.Context, budget time.Duration, installationProbe bool) (*AssignmentControllerRuntime, error) {

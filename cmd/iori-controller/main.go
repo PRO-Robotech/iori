@@ -173,6 +173,9 @@ func reconcileLoop(ctx context.Context, runtime *apiconfig.AssignmentControllerR
 			slog.Info("protected assignment gates confirmed open", fields...)
 		}
 	}
+	if runtime.Run != nil {
+		return runWithReadiness(ctx, runtime.Run, emit, readinessPath, installationPath)
+	}
 	for ctx.Err() == nil {
 		if readinessPath == "" && installationPath == "" {
 			if err := runtime.Poll(ctx, emit, nil); err != nil {
@@ -203,4 +206,30 @@ func reconcileLoop(ctx context.Context, runtime *apiconfig.AssignmentControllerR
 		}
 	}
 	return nil
+}
+
+func runWithReadiness(ctx context.Context, run apiconfig.AssignmentControllerPoll, emit func(assignmentcontroller.Event),
+	readinessPath, installationPath string,
+) error {
+	if readinessPath == "" && installationPath == "" {
+		return run(ctx, emit, nil)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var markerErr error
+	runErr := run(runCtx, emit, func(discoveryErr error) {
+		if markerErr == nil {
+			markerErr = updateLoopReadiness(runCtx, readinessPath, installationPath, discoveryErr)
+		}
+		if markerErr != nil {
+			cancel()
+		}
+	})
+	if markerErr != nil {
+		return markerErr
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+	return runErr
 }

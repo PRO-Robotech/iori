@@ -21,6 +21,42 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+func TestOrdinaryStatusSignalsPriorityCompletionOnlyForAcceptedReadiness(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		partial     bool
+		result      string
+		sendErr     error
+		wantSignals int
+	}{
+		{name: "accepted ready", result: store.ResultAccepted, wantSignals: 1},
+		{name: "accepted pending", partial: true, result: store.ResultAccepted},
+		{name: "historical ready", result: store.ResultAcceptedHistory},
+		{name: "unconfirmed ready", sendErr: errTransportLost},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			observer := attachOrdinaryStatus(t, f, "test-workloads", "worker", "worker")
+			if tc.partial {
+				observer.instanceIDs = observer.instanceIDs[:1]
+			}
+			signals := 0
+			f.enrollment.observeReady = func() { signals++ }
+			f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+				if tc.sendErr != nil {
+					return nil, tc.sendErr
+				}
+				return statusReply(t, f, request, time.Now().UTC().Truncate(time.Millisecond), tc.result, nil), nil
+			})
+			f.restart()
+			f.poll(tc.sendErr)
+			if signals != tc.wantSignals {
+				t.Fatalf("readiness completion signaled %d times, want %d", signals, tc.wantSignals)
+			}
+		})
+	}
+}
+
 func TestOrdinaryStatusReportsWindowAndReplaysAfterLostReply(t *testing.T) {
 	for _, kind := range []string{"worker", "web"} {
 		t.Run(kind, func(t *testing.T) {

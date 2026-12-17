@@ -39,7 +39,8 @@ const (
 func TestAssignmentControllerInstallationWorkloadStartsWithoutTenantEnrollments(t *testing.T) {
 	cfg := installationWorkloadConfigFixture(t)
 	runtime, err := OpenAssignmentController(t.Context(), writeInstallationWorkloadConfig(t, cfg), false)
-	if err != nil || runtime == nil || runtime.Poll == nil || runtime.Interval != time.Second || runtime.Close == nil || runtime.Admission != nil {
+	if err != nil || runtime == nil || runtime.Poll == nil || runtime.Run == nil ||
+		runtime.Interval != time.Second || runtime.Close == nil || runtime.Admission != nil {
 		t.Fatalf("could not open empty installation runtime: %v", err)
 	}
 	runtime.Close()

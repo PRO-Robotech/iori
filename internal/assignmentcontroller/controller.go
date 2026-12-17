@@ -61,6 +61,7 @@ type Enrollment struct {
 	installationInitialWorkload bool
 	installationStatus          *InstallationWorkloadStatus
 	releaseInstallationOwner    func()
+	observeReady                func()
 }
 
 type Reader interface {
@@ -240,10 +241,25 @@ func (c *Controller) Poll(ctx context.Context, emit func(Event)) {
 // PollWithDiscovery observes listing errors or discovery readiness. An
 // account-wide walk can take multiple polls. Reconciliation is independent.
 func (c *Controller) PollWithDiscovery(ctx context.Context, emit func(Event), observe func(error)) {
-	var discovered []Enrollment
+	for _, target := range c.discoverTargets(ctx, emit, observe) {
+		c.reconcileTarget(ctx, target.enrollment, emit)
+	}
+}
+
+type enrolledTarget struct {
+	candidate  targetCandidate
+	enrollment Enrollment
+}
+
+func (c *Controller) discoverTargets(ctx context.Context, emit func(Event), observe func(error)) []enrolledTarget {
+	var discovered []enrolledTarget
 	failed := false
-	discoveryErr := c.visitTargets(ctx, func(enrollment Enrollment) {
-		discovered = append(discovered, enrollment)
+	discoveryErr := c.walkTargets(ctx, c.account, func(candidate targetCandidate) error {
+		enrollment, ready, err := c.enrollCandidate(ctx, candidate)
+		if ready {
+			discovered = append(discovered, enrolledTarget{candidate, enrollment})
+		}
+		return err
 	}, func(event Event) {
 		if !failed {
 			failed = true
@@ -254,9 +270,7 @@ func (c *Controller) PollWithDiscovery(ctx context.Context, emit func(Event), ob
 	if !failed {
 		observe(discoveryErr)
 	}
-	for _, enrollment := range discovered {
-		c.reconcileTarget(ctx, enrollment, emit)
-	}
+	return discovered
 }
 
 func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment, emit func(Event)) {
@@ -277,9 +291,43 @@ type projectTargets struct {
 	template *Enrollment
 }
 
+type targetCandidate struct {
+	enrollment Enrollment
+	summary    *ioriv1.ControllerTargetSummary
+	foreign    bool
+}
+
+func (candidate targetCandidate) address() fenceproof.Address {
+	return environmentAddress(candidate.summary.GetAddress())
+}
+
+func (candidate targetCandidate) failure(err error) Event {
+	return Event{Address: candidate.address(), Generation: candidate.summary.GetGeneration(),
+		Revision: candidate.summary.GetRevision(), Err: err}
+}
+
+func (c *Controller) enrollCandidate(ctx context.Context, candidate targetCandidate) (Enrollment, bool, error) {
+	if candidate.foreign {
+		return c.discoverInstallationTarget(ctx, candidate.address(), candidate.summary)
+	}
+	return candidate.enrollment, true, nil
+}
+
 func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), onError func(Event)) error {
-	if c.account != nil {
-		return c.visitAssignedProjects(ctx, visit, onError)
+	return c.walkTargets(ctx, c.account, func(candidate targetCandidate) error {
+		enrollment, ready, err := c.enrollCandidate(ctx, candidate)
+		if ready {
+			visit(enrollment)
+		}
+		return err
+	}, onError)
+}
+
+func (c *Controller) walkTargets(ctx context.Context, account *accountDiscovery,
+	visit func(targetCandidate) error, onError func(Event),
+) error {
+	if account != nil {
+		return c.visitAssignedProjects(ctx, account, visit, onError)
 	}
 	type project struct{ accountID, projectID string }
 	groups := make(map[project]*projectTargets)
@@ -305,7 +353,7 @@ func (c *Controller) visitTargets(ctx context.Context, visit func(Enrollment), o
 }
 
 func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.Address, enrolled projectTargets,
-	visit func(Enrollment), onError func(Event),
+	visit func(targetCandidate) error, onError func(Event),
 ) {
 	var token *string
 	seen := make(map[string]bool)
@@ -334,15 +382,12 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 					outsideAccount = address.AccountID
 					continue
 				}
-				enrollment, ready, err := c.discoverInstallationTarget(ctx, address, candidate)
-				if err != nil {
-					onError(Event{Address: address, Generation: candidate.GetGeneration(), Revision: candidate.GetRevision(), Err: err})
+				discovered := targetCandidate{summary: candidate, foreign: true}
+				if err := visit(discovered); err != nil {
+					onError(discovered.failure(err))
 					continue
 				}
 				seen[address.EnvironmentID] = true
-				if ready {
-					visit(enrollment)
-				}
 				continue
 			}
 			matchedAccount = true
@@ -364,7 +409,10 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 				continue
 			}
 			seen[address.EnvironmentID] = true
-			visit(enrollment)
+			discovered := targetCandidate{enrollment: enrollment, summary: candidate}
+			if err := visit(discovered); err != nil {
+				onError(discovered.failure(err))
+			}
 		}
 		// The private client checks that a page belongs to one canonical Account.
 		// An Account template cannot bind owners for an assigned neighboring Account.

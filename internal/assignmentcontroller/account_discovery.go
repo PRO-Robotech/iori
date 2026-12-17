@@ -63,8 +63,9 @@ func (s *projectScan) advance(next string) bool {
 	return true
 }
 
-func (c *Controller) visitAssignedProjects(ctx context.Context, visit func(Enrollment), onError func(Event)) error {
-	account := c.account
+func (c *Controller) visitAssignedProjects(ctx context.Context, account *accountDiscovery,
+	visit func(targetCandidate) error, onError func(Event),
+) error {
 	account.mu.Lock()
 	defer account.mu.Unlock()
 
@@ -90,7 +91,7 @@ func (c *Controller) visitAssignedProjects(ctx context.Context, visit func(Enrol
 			onError(Event{Address: account.template.Address, Err: err})
 			return err
 		}
-		if err := c.visitAssignedProjectPage(ctx, page, visit, onError); err != nil {
+		if err := c.visitAssignedProjectPage(ctx, account, page, visit, onError); err != nil {
 			return err
 		}
 		if account.scan.token == "" {
@@ -106,10 +107,9 @@ func (c *Controller) visitAssignedProjects(ctx context.Context, visit func(Enrol
 	return nil
 }
 
-func (c *Controller) visitAssignedProjectPage(ctx context.Context, page *ioriv1.ListAssignedProjectsResponse,
-	visit func(Enrollment), onError func(Event),
+func (c *Controller) visitAssignedProjectPage(ctx context.Context, account *accountDiscovery,
+	page *ioriv1.ListAssignedProjectsResponse, visit func(targetCandidate) error, onError func(Event),
 ) error {
-	account := c.account
 	scan := account.scan
 	projectIDs := page.GetProjectIds()
 	invalid := page == nil || len(projectIDs) > int(assignedProjectPageSize)

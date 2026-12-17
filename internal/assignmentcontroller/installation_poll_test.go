@@ -1,0 +1,295 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package assignmentcontroller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/fenceproof"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const pollTestInterval = time.Second
+
+var (
+	errPollTestAttempt = errors.New("fixture accounted for this reconciliation")
+	errPollTestStatus  = errors.New("fixture published the new revision")
+)
+
+func pollTestRow(index int, revision int64) *ioriv1.ControllerTargetSummary {
+	return &ioriv1.ControllerTargetSummary{
+		Address: &ioriv1.EnvironmentAddress{
+			AccountId: "account", ProjectId: "project",
+			ApplicationId: fmt.Sprintf("iap-%017d", index), EnvironmentId: fmt.Sprintf("ien-%017d", index),
+		},
+		Generation: 1, Revision: proto.Int64(revision), Mode: activeMode,
+	}
+}
+
+func pollTestController(list func(context.Context) (*ioriv1.ListTargetsResponse, error),
+	get func(context.Context, string) (*ioriv1.ControllerTarget, error),
+) *Controller {
+	reader := accountDiscoveryReader{
+		discoveryReader: discoveryReader{
+			list: func(ctx context.Context, _ *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+				return list(ctx)
+			},
+			get: get,
+		},
+		listProjects: func(context.Context, *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+			return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{"project"}}, nil
+		},
+	}
+	template := Enrollment{Address: fenceproof.Address{AccountID: "account"}}
+	return &Controller{reader: reader, account: &accountDiscovery{reader: reader, template: template}}
+}
+
+func TestRunInstallationRequiresConfiguredDiscovery(t *testing.T) {
+	for _, c := range []*Controller{nil, {}} {
+		if err := c.RunInstallation(t.Context(), time.Second, func(Event) {}, nil); err == nil {
+			t.Fatal("started an installation poll without account discovery")
+		}
+	}
+	c := &Controller{account: &accountDiscovery{}}
+	if err := c.RunInstallation(t.Context(), 0, func(Event) {}, nil); err == nil {
+		t.Fatal("started an unbounded poll loop")
+	}
+	if err := c.RunInstallation(t.Context(), time.Second, nil, nil); err == nil {
+		t.Fatal("started without an event sink")
+	}
+}
+
+func TestRunInstallationAdvancesChangedTargetWithBoundedAdditionalListing(t *testing.T) {
+	for _, fast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("priority=%t", fast), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := time.Now()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				changed := pollTestRow(5, 1).GetAddress().GetEnvironmentId()
+				var lists, stable, targetReads int
+				var confirmations []time.Duration
+				controller := pollTestController(func(context.Context) (*ioriv1.ListTargetsResponse, error) {
+					lists++
+					var targets []*ioriv1.ControllerTargetSummary
+					for n := 1; n <= 5; n++ {
+						revision := int64(1)
+						if n == 5 && time.Since(started) >= time.Second {
+							revision++
+						}
+						targets = append(targets, pollTestRow(n, revision))
+					}
+					return &ioriv1.ListTargetsResponse{Targets: targets}, nil
+				}, func(ctx context.Context, id string) (*ioriv1.ControllerTarget, error) {
+					targetReads++
+					if id == changed {
+						return nil, errPollTestStatus
+					}
+					if !waitForPoll(ctx, 10*time.Second) {
+						return nil, ctx.Err()
+					}
+					return nil, errPollTestAttempt
+				})
+				emit := func(event Event) {
+					switch event.Err {
+					case errPollTestStatus:
+						confirmations = append(confirmations, time.Since(started))
+					case errPollTestAttempt:
+						stable++
+					default:
+						t.Errorf("unexpected event: %+v", event)
+					}
+					if stable == 4 && len(confirmations) > 0 {
+						cancel()
+					}
+				}
+				observe := func(err error) {
+					if err != nil {
+						t.Errorf("discovery: %v", err)
+					}
+				}
+				if fast {
+					if err := controller.RunInstallation(ctx, pollTestInterval, emit, observe); err != nil {
+						t.Fatal(err)
+					}
+				} else {
+					controller.PollWithDiscovery(ctx, emit, observe)
+				}
+				wantDelay, wantLists := 40*time.Second, 1
+				if fast {
+					wantDelay, wantLists = 10*time.Second, 5
+				}
+				if !slices.Equal(confirmations, []time.Duration{wantDelay}) || stable != 4 || targetReads != 5 || lists != wantLists {
+					t.Fatalf("confirmations %v, stable %d, target reads %d, listings %d", confirmations, stable, targetReads, lists)
+				}
+			})
+		})
+	}
+}
+
+func TestInstallationBatchCancelsScannerAndReleasesWaitingOwners(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		working, scanning, scanCanceled := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		controller := pollTestController(func(ctx context.Context) (*ioriv1.ListTargetsResponse, error) {
+			close(scanning)
+			<-ctx.Done()
+			close(scanCanceled)
+			return nil, ctx.Err()
+		}, func(ctx context.Context, _ string) (*ioriv1.ControllerTarget, error) {
+			close(working)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		var batch []enrolledTarget
+		var releases []int
+		for index := 1; index <= 3; index++ {
+			candidate := targetCandidate{summary: pollTestRow(index, 1)}
+			enrollment := Enrollment{Address: candidate.address(), releaseInstallationOwner: func() { releases = append(releases, index) }}
+			batch = append(batch, enrolledTarget{candidate, enrollment})
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			controller.reconcileInstallationBatch(ctx, pollTestInterval, batch, func(event Event) {
+				if !errors.Is(event.Err, context.Canceled) {
+					t.Errorf("unexpected reconciliation event: %+v", event)
+				}
+			}, func(err error) { t.Errorf("canceled supplemental scan changed readiness: %v", err) })
+		}()
+		<-working
+		<-scanning
+		cancel()
+		<-done
+		<-scanCanceled
+		if !slices.Equal(releases, []int{1, 2, 3}) {
+			t.Fatalf("released owners %v, want all three once", releases)
+		}
+	})
+}
+
+func TestInstallationBatchReleasesSupersededOwnerBeforeSuccessiveUpdates(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		targetID := pollTestRow(4, 1).GetAddress().GetEnvironmentId()
+		liveRevision := func() int64 {
+			if time.Since(started) >= 11*time.Second {
+				return 3
+			}
+			return 2
+		}
+		var stable, released int
+		var attempted []int64
+		controller := pollTestController(func(context.Context) (*ioriv1.ListTargetsResponse, error) {
+			return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{pollTestRow(4, liveRevision())}}, nil
+		}, func(ctx context.Context, id string) (*ioriv1.ControllerTarget, error) {
+			if id == targetID {
+				if released != 1 {
+					t.Errorf("priority reconciliation retained the preceding owner, release count %d", released)
+				}
+				attempted = append(attempted, liveRevision())
+				return nil, errPollTestStatus
+			}
+			if waitForPoll(ctx, 10*time.Second) {
+				stable++
+			}
+			return nil, errPollTestAttempt
+		})
+		var batch []enrolledTarget
+		for index := 1; index <= 4; index++ {
+			candidate := targetCandidate{summary: pollTestRow(index, 1)}
+			enrollment := Enrollment{Address: candidate.address()}
+			if index == 4 {
+				enrollment.releaseInstallationOwner = func() { released++ }
+			}
+			batch = append(batch, enrolledTarget{candidate, enrollment})
+		}
+		controller.reconcileInstallationBatch(t.Context(), pollTestInterval, batch, func(event Event) {
+			if event.Err != errPollTestAttempt && event.Err != errPollTestStatus {
+				t.Errorf("unexpected event: %+v", event)
+			}
+		}, func(err error) { t.Errorf("unexpected discovery failure: %v", err) })
+		if !slices.Equal(attempted, []int64{2, 3}) || stable != 3 || released != 1 {
+			t.Fatalf("priority revisions %v, ordinary targets %d, superseded owner releases %d", attempted, stable, released)
+		}
+	})
+}
+
+func TestRunInstallationSupplementalListingFailureInvalidatesReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		unavailable := errors.New("fixture target list unavailable")
+		var lists, gets int
+		controller := pollTestController(func(context.Context) (*ioriv1.ListTargetsResponse, error) {
+			lists++
+			if lists > 1 {
+				return nil, unavailable
+			}
+			return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{pollTestRow(1, 1), pollTestRow(2, 1)}}, nil
+		}, func(ctx context.Context, _ string) (*ioriv1.ControllerTarget, error) {
+			gets++
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		var readiness []error
+		var discoveryEvents int
+		err := controller.RunInstallation(ctx, pollTestInterval, func(event Event) {
+			if errors.Is(event.Err, unavailable) {
+				discoveryEvents++
+			}
+		}, func(err error) {
+			readiness = append(readiness, err)
+			if err != nil {
+				cancel()
+			}
+		})
+		if err != nil || !slices.Equal(readiness, []error{nil, unavailable}) || controller.account.ready ||
+			lists != 2 || gets != 1 || discoveryEvents != 1 {
+			t.Fatalf("run error %v, readiness %v, ready %t, listings %d, target reads %d, discovery events %d",
+				err, readiness, controller.account.ready, lists, gets, discoveryEvents)
+		}
+	})
+}
+
+func TestInstallationUpdatePrefersAdvanceAndRetriesOnlyUnconfirmedPairs(t *testing.T) {
+	now := time.Now()
+	candidate := func(index int, revision int64) targetCandidate {
+		return targetCandidate{summary: pollTestRow(index, revision)}
+	}
+	initial, newer, latest := candidate(1, 1), candidate(1, 2), candidate(1, 3)
+	ready, unconfirmed := candidate(2, 1), candidate(3, 1)
+	attempts := map[string]installationAttempt{
+		initial.address().EnvironmentID:     {hint: newer, retryAfter: now.Add(time.Second)},
+		ready.address().EnvironmentID:       {hint: ready},
+		unconfirmed.address().EnvironmentID: {hint: unconfirmed, retryAfter: now},
+	}
+	for _, tc := range []struct {
+		name  string
+		hints []targetCandidate
+		want  targetCandidate
+		found bool
+	}{
+		{"advanced version ahead of retry", []targetCandidate{unconfirmed, initial, latest}, latest, true},
+		{"no repeated ready pair, older version or early retry", []targetCandidate{ready, initial, newer}, targetCandidate{}, false},
+		{"retry pending readiness", []targetCandidate{ready, initial, newer, unconfirmed}, unconfirmed, true},
+		{"find new workload", []targetCandidate{candidate(4, 1)}, candidate(4, 1), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, found := nextInstallationUpdate(tc.hints, attempts, now)
+			if found != tc.found || !proto.Equal(got.summary, tc.want.summary) {
+				t.Fatalf("priority %v, %t, want %v, %t", got.summary, found, tc.want.summary, tc.found)
+			}
+		})
+	}
+}
