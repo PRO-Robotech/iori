@@ -18,7 +18,7 @@ python3 deploy/kind-mvp/prerequisites/kaname/assemble-chart.py \
 К моменту установки должны быть готовы CNPG, OpenBao, cert-manager, почтовый ретранслятор и релизы `bao-certificates`, `bao-cnpg-profile`, `iori-kind-identity` и `bao-agent-keys` в `prt-kaname`. Последний ждёт создания Deployment перед первой записью ключей. Выполните команду из каталога `deploy/kind-mvp/prerequisites` проверенного пакета. Оба образа передаются по digest.
 
 ```bash
-helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.16.tgz -n prt-kaname \
+helm install --create-namespace --wait --timeout 12m kaname helm/kaname-installation-0.1.17.tgz -n prt-kaname \
   -f kind-kaname.yaml -f helm/kind-identity/kaname-publication.yaml \
   --set-string "kaname.image=$KANAME_IMAGE" \
   --set-string "publication.adapterImage=$IORI_ADAPTER_IMAGE" \
@@ -42,6 +42,8 @@ Kaname отправляет `X-Vault-Request: true` и проверяет дос
 
 До установки Kaname платформа выдаёт через OpenBao и cert-manager пять сертификатов `tls-kaname-postgres-{server,replication,migrator,runtime,role-writer}` в `prt-kaname`. CNPG читает открытый `ca.crt` из `kaname-postgres-ca`. Клиенты на pgx используют соответствующий открытый CA из ConfigMap `bao-certificates-trust`. Платформа также предоставляет CNPG объект `kaname-cnpg-owner` с именем `kaname_migrator`, пустым полем `password` и аннотацией `cnpg.io/passwordPassthrough: "enabled"`. Эта совместимая с CNPG запись содержит ноль байтов пароля.
 
+В `Database/kaname-postgres-database` CNPG отзывает `CONNECT` и `TEMPORARY` у `PUBLIC` и выдаёт их только прикладным ролям `kaname_runtime` и `kaname_role_writer`. Первая готовит изменения для применения привязок доступа, вторая готовит изменения ролей. Обе операции используют временные таблицы в своей транзакции. Право `CREATE` на базу им не выдаётся. При приёмке дождитесь у новой привязки состояния `ACTIVE` и заполненного `materializedAt`.
+
 На сетевых подключениях PostgreSQL проверяет клиентский сертификат, а каждый клиент проверяет имя сервера в режиме `verify-full`. Миграции и запросы владельца используют сертификат `kaname_migrator`. Стадии публикации также получают отдельный сертификат для роли `kaname_role_writer`. API использует только сертификат `kaname_runtime`. Закреплённая версия Kaname наследует TLS основного пула при создании пула роли записи. Правило `pg_ident` разрешает сертификату API входить под этой ролью и сохраняет отдельные полномочия каждого логина.
 
 Kaname читает сертификат PostgreSQL и ключ при создании пула. После обновления клиентского сертификата требуется пересоздание Pod, чтобы процесс начал использовать обновлённые файлы.
@@ -64,7 +66,7 @@ Deployment, шаблон Pod и квитанция несут профиль `in
 
 ## Первичная выдача и повторное получение
 
-Чарт `0.1.16` закрепляет схему `20261217140000`. Перед запуском API мигратор заменяет хранение закрытых полей операций ссылками и переводит два типа одноразовых билетов на проверку PostgreSQL-сеанса исполнителя. Соединение исполнителя уже входит в лимит подключения реплики.
+Чарт `0.1.17` закрепляет схему `20261217140000`. Перед запуском API мигратор заменяет хранение закрытых полей операций ссылками и переводит два типа одноразовых билетов на проверку PostgreSQL-сеанса исполнителя. Соединение исполнителя уже входит в лимит подключения реплики.
 
 Ключи для операций выдачи пар хранятся в OpenBao в отдельных версиях по ID операции. Kaname получает их через закрытый Unix-сокет Agent. В пределах срока выдачи повторный запрос по прежнему ID заново проверяет владельца и полномочия. Для новой пары требуется отдельная операция. Если квитанция существует, а версия в хранилище потеряна, сервер останавливает выдачу.
 

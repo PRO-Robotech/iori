@@ -116,3 +116,8 @@ spec:
     temporary:
       - name: public
         type: revoke
+      # Both Kaname writers stage changes in transaction-local tables.
+      - name: kaname_runtime
+        type: grant
+      - name: kaname_role_writer
+        type: grant

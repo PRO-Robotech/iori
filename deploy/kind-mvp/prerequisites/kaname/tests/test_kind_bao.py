@@ -336,6 +336,16 @@ class KindBaoTest(unittest.TestCase):
         self.assertEqual(cluster["bootstrap"]["initdb"]["owner"], "kaname_migrator")
         self.assertEqual(cluster["bootstrap"]["initdb"]["secret"], {"name": "kaname-cnpg-owner"})
         self.assertFalse(cluster["enableSuperuserAccess"])
+        database = docs["Database", "kaname-postgres-database"]["spec"]
+        self.assertEqual(database["cluster"], {"name": "kaname-postgres"})
+        self.assertEqual(database["name"], "kaname")
+        self.assertEqual(database["owner"], "kaname_migrator")
+        # The binding reconciler and role writer each create temporary
+        # staging tables. Neither needs CREATE on the database.
+        access = [{"name": "public", "type": "revoke"},
+                  {"name": "kaname_runtime", "type": "grant"},
+                  {"name": "kaname_role_writer", "type": "grant"}]
+        self.assertEqual(database["permissions"], {"connect": access, "temporary": access})
         self.assertEqual(cluster["certificates"], {
             "serverCASecret": "kaname-postgres-ca", "clientCASecret": "kaname-postgres-ca",
             "serverTLSSecret": "tls-kaname-postgres-server", "replicationTLSSecret": "tls-kaname-postgres-replication",
@@ -355,6 +365,9 @@ class KindBaoTest(unittest.TestCase):
             self.assertEqual(spec["password"], {"mode": "setNull"})
             self.assertTrue(spec["login"])
             self.assertFalse(spec["superuser"])
+            self.assertFalse(spec["createdb"])
+            self.assertFalse(spec["createrole"])
+            self.assertFalse(spec["inherit"])
         follower = docs["Deployment", "kaname-authority-publications"]["spec"]["template"]["spec"]
         self.assertEqual(follower["containers"][0]["name"], "authority-publications")
         self.check_postgres_dsn(follower["containers"][0]["env"][0]["value"], "migrator")

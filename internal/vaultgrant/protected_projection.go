@@ -6,6 +6,7 @@ package vaultgrant
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"slices"
 	"time"
@@ -16,6 +17,18 @@ import (
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
+
+// Only the protected OAuth read-back uses a fractional NumericDate. The
+// signed deadline_ms is integral and authoritative at both ends. Represent
+// the same instant in seconds without converting the timestamp to a float.
+type protectedRoleClaims struct {
+	roleClaims
+	Expiry json.Number `json:"exp"`
+}
+
+func projectionNumericDate(deadline time.Time) json.Number {
+	return json.Number(decimal(deadline.Unix()) + deadline.UTC().Format(".999"))
+}
 
 // AppliedProjection is the currently applied ACL projection for an exact scope.
 type AppliedProjection struct {
@@ -75,14 +88,15 @@ func (c *ProtectedProjectionOwner) ReadApplied(ctx context.Context, scope Scope,
 		return AppliedProjection{}, vaultkv.ErrUnavailable
 	}
 	scope.AttemptID = challenge.String()
+	deadline = deadline.UTC().Truncate(time.Millisecond)
 	proof, err := c.owner.readBackRole(ctx, RoleRequest{
 		Scope: scope, AuthMode: vaultkv.AuthProtectedOAuth, MetadataHash: requestDigest, Caller: c.owner.caller,
-		StartedAt: started, Deadline: deadline.UTC().Truncate(time.Millisecond),
+		StartedAt: started, Deadline: deadline,
 	})
 	if err != nil || proof.compact.KeyID != c.key.KeyID ||
 		proof.claims.Issuer != c.key.Issuer || proof.claims.Audience != c.audience ||
 		!ed25519.Verify(c.key.Key, proof.compact.SigningInput, proof.compact.Signature) ||
-		ctx.Err() != nil || time.Now().Unix() >= proof.claims.ExpiresAt {
+		ctx.Err() != nil || !time.Now().Before(deadline) {
 		return AppliedProjection{}, vaultkv.ErrUnavailable
 	}
 	return AppliedProjection{Revision: proof.claims.ProjectionRevision, Digest: proof.claims.ProjectionDigest}, nil

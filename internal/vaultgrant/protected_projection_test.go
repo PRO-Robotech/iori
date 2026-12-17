@@ -6,6 +6,7 @@ package vaultgrant
 import (
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strconv"
@@ -52,7 +53,7 @@ func TestProtectedProjectionOwnerChallengesExactScopeEachTime(t *testing.T) {
 			deadline != parentDeadline.UnixMilli() {
 			t.Error("projection request used an invalid proof window")
 		}
-		reply := roleOwnerTestReply(t, packet, scope, f.roleKey, nil)
+		reply := signedRoleTestReply(t, packet, scope, f.roleKey, nil, true)
 		mutex.Lock()
 		calls++
 		if priorChallenge == packet.AttemptID {
@@ -128,7 +129,7 @@ func TestProtectedProjectionOwnerRejectsUntrustedProof(t *testing.T) {
 				if tc.key != nil {
 					key = tc.key(key)
 				}
-				reply := roleOwnerTestReply(t, packet, f.scope, key, tc.claims)
+				reply := signedRoleTestReply(t, packet, f.scope, key, tc.claims, true)
 				roleOwnerTestWrite(t, w, reply, nil)
 			})
 			owner, err := NewProtectedProjectionOwner(f.scope.InstallationID, f.config.Caller, f.scope.VaultProfileDigest,
@@ -139,6 +140,66 @@ func TestProtectedProjectionOwnerRejectsUntrustedProof(t *testing.T) {
 			projection, err := owner.ReadApplied(t.Context(), f.scope, issuerTestDigest("exact protected request"))
 			if err != vaultkv.ErrUnavailable || projection != (AppliedProjection{}) {
 				t.Fatalf("untrusted proof returned an applied projection: %+v, %v", projection, err)
+			}
+		})
+	}
+}
+
+func TestProtectedProjectionExactMillisecondWindow(t *testing.T) {
+	f := newIssuerFixtureForMode(t, false, vaultkv.AuthKanameJWT)
+	const epoch = 1800000000
+	for _, tc := range []struct {
+		ms   int64
+		want json.Number
+	}{
+		{0, "1800000000"}, {1, "1800000000.001"}, {10, "1800000000.01"},
+		{100, "1800000000.1"}, {253, "1800000000.253"}, {999, "1800000000.999"},
+	} {
+		t.Run(tc.want.String(), func(t *testing.T) {
+			until := time.Unix(epoch, tc.ms*int64(time.Millisecond)).UTC()
+			start := until.Add(-maxWindow)
+			now := until.Add(-time.Nanosecond)
+			packet := roleOwnerRequest{Version: 2, InstallationID: f.scope.InstallationID,
+				AttemptID: testGrantJTI, Caller: f.config.Caller, MetadataHash: issuerTestDigest("operation"),
+				StartedAtMS: decimal(start.UnixMilli()), DeadlineMS: decimal(until.UnixMilli()),
+				ProfileDigest: f.scope.VaultProfileDigest}
+			if got, ok := projectionReadDeadline(packet, now); !ok || !got.Equal(until) || projectionNumericDate(got) != tc.want {
+				t.Fatalf("projection clock: got %v/%v, wanted %v", got, ok, until)
+			}
+			if _, ok := projectionReadDeadline(packet, until); ok {
+				t.Fatal("owner accepted a request at the deadline")
+			}
+			tooLong := packet
+			tooLong.StartedAtMS = decimal(start.UnixMilli() - 1)
+			if _, ok := projectionReadDeadline(tooLong, now); ok {
+				t.Fatal("owner extended the three-second window")
+			}
+			reply := signedRoleTestReply(t, packet, f.scope, f.roleKey, func(c *roleClaims) {
+				c.ObservedAtMS = decimal(start.Add(time.Second).UnixMilli())
+				c.NotBefore, c.IssuedAt = start.Unix()+1, start.Unix()+1
+			}, true)
+			verify := func(raw string, mode vaultkv.AuthMode, at time.Time) bool {
+				_, ok := parseRoleOwnerProof(raw, packet, f.scope, mode, start, until, at)
+				return ok
+			}
+			if !verify(reply.RoleJWS, vaultkv.AuthProtectedOAuth, now) ||
+				verify(reply.RoleJWS, vaultkv.AuthProtectedOAuth, until) ||
+				verify(reply.RoleJWS, vaultkv.AuthProtectedOAuth, until.Add(time.Millisecond)) {
+				t.Fatal("proof validity must end exactly at the signed deadline")
+			}
+			if tc.ms != 0 && verify(reply.RoleJWS, vaultkv.AuthKanameJWT, now) {
+				t.Fatal("direct JWT profile accepted a fractional expiry")
+			}
+			var parsed protectedRoleClaims
+			if _, ok := jwsv1.DecodeBounded(reply.RoleJWS, projectionType, maxEvidenceBytes, &parsed); !ok || parsed.Expiry != tc.want {
+				t.Fatal("signed projection has a different NumericDate")
+			}
+			for _, delta := range []time.Duration{-time.Millisecond, time.Millisecond} {
+				parsed.Expiry = projectionNumericDate(until.Add(delta))
+				other, err := signEd25519(f.roleKey, projectionType, parsed)
+				if err != nil || verify(other, vaultkv.AuthProtectedOAuth, now.Add(-2*time.Millisecond)) {
+					t.Fatal("projection expiry and signed deadline must coincide")
+				}
 			}
 		})
 	}

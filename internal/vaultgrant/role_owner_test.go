@@ -263,6 +263,11 @@ func roleOwnerTestRead(t *testing.T, r *http.Request) (roleOwnerRequest, []byte)
 
 func roleOwnerTestReply(t *testing.T, packet roleOwnerRequest, scope Scope, key SigningKey, edit func(*roleClaims)) roleOwnerResponse {
 	t.Helper()
+	return signedRoleTestReply(t, packet, scope, key, edit, false)
+}
+
+func signedRoleTestReply(t *testing.T, packet roleOwnerRequest, scope Scope, key SigningKey, edit func(*roleClaims), protected bool) roleOwnerResponse {
+	t.Helper()
 	now := time.Now().UTC()
 	issued := now.Unix()
 	deadlineMS, err := strconv.ParseInt(packet.DeadlineMS, 10, 64)
@@ -288,7 +293,11 @@ func roleOwnerTestReply(t *testing.T, packet roleOwnerRequest, scope Scope, key 
 	if edit != nil {
 		edit(&claims)
 	}
-	proof, err := signEd25519(key, typ, claims)
+	var payload any = claims
+	if protected {
+		payload = protectedRoleClaims{roleClaims: claims, Expiry: projectionNumericDate(time.UnixMilli(deadlineMS))}
+	}
+	proof, err := signEd25519(key, typ, payload)
 	if err != nil {
 		t.Error("could not sign fixture role proof")
 	}

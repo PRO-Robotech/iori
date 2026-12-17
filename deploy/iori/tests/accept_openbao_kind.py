@@ -96,6 +96,16 @@ COMMAND_NOTICE = re.compile(
     rb"(?:Iori intent file \S+\.intent\.json|Kaname project grant operation iop[a-z0-9]{17}|"
     rb"Kaname workload binding acb[a-z0-9]{17})"
 )
+WORKLOAD_GRANT_FAILURE = re.compile(
+    rb"(materialization_pending|workload_grant_activation_timeout|workload_grant_operation_timeout|"
+    rb"workload_grant_read_failed) [^\r\n]+"
+)
+GRANT_FAILURES = {
+    b"materialization_pending": "the ACTIVE Kaname binding still has no materializedAt",
+    b"workload_grant_activation_timeout": "Kaname did not activate the workload binding in time",
+    b"workload_grant_operation_timeout": "the Kaname workload grant operation did not finish in time",
+    b"workload_grant_read_failed": "the exact Kaname workload binding could not be read",
+}
 # The CLI has a 115-second recovery budget. Leave time for preparing a command,
 # opening the private journal, and delivering its final console frame.
 VAULT_MUTATION_TIMEOUT = 135
@@ -287,6 +297,10 @@ class AdminStream:
             lines = [line for line in lines if not notices.fullmatch(line)]
         if len(lines) == 1 or (len(lines) == 2 and REQUEST_ID_NOTICE.fullmatch(lines[1])):
             failure = lines[0]
+            if notices is COMMAND_NOTICE:
+                grant_error = WORKLOAD_GRANT_FAILURE.fullmatch(failure)
+                if grant_error:
+                    raise AcceptanceFailure(GRANT_FAILURES[grant_error.group(1)])
             if status_read and failure in STATUS_TRANSPORT_ERRORS:
                 raise StatusUnavailable("worker status read is temporarily unavailable")
             if notices is VAULT_MUTATION_NOTICE:
@@ -728,7 +742,7 @@ class Acceptance:
         revision = saved["revision"]
         require(int(revision) == int(first) + 1, "the bound revision was not committed")
         self.observe(console, env, revision)
-        self.verify_delivery(account, app, image)
+        self.verify_delivery(account, app, env, revision, image)
 
         for kind, target, grant in (("secret", secret_target, secret_grant), ("config", config_target, config_grant)):
             receipt = self.command(console, "revoke the exact " + kind + " grant", "workload", "revoke",
@@ -740,7 +754,7 @@ class Acceptance:
         require(int(rollback["revision"]) == int(revision) + 1, "rollback did not create a new revision")
         self.observe(console, env, rollback["revision"])
 
-    def verify_delivery(self, account, app, image):
+    def verify_delivery(self, account, app, env, revision, image):
         self.phase("verify delivery identity and version 1 consumption")
         pods = self.read_kube("-n", account, "get", "pods")["items"]
         delivered = False
@@ -748,11 +762,20 @@ class Acceptance:
             metadata, spec = pod["metadata"], pod["spec"]
             if metadata.get("deletionTimestamp") or spec.get("serviceAccountName") != app:
                 continue
-            init = pod.get("status", {}).get("initContainerStatuses", [])
+            annotations = metadata.get("annotations", {})
+            status = pod.get("status", {})
+            if (metadata.get("labels", {}).get("iori.pro-robotech.io/environment-id") != env
+                    or annotations.get("iori.pro-robotech.io/spec-revision") != str(revision)
+                    or annotations.get("iori.pro-robotech.io/assignment-generation") != "1"
+                    or status.get("phase") != "Running"
+                    or not any(c.get("type") == "Ready" and c.get("status") == "True"
+                               for c in status.get("conditions", []))):
+                continue
+            init = status.get("initContainerStatuses", [])
             if not any(c["name"] == "iori-delivery" and c["state"].get("terminated", {}).get("exitCode") == 0
                        for c in init):
                 continue
-            require(metadata.get("annotations", {}).get("iori.pro-robotech.io/vault-delivery") == "kaname-jwt"
+            require(annotations.get("iori.pro-robotech.io/vault-delivery") == "kaname-jwt"
                     and not any("secret" in v for v in spec.get("volumes", [])), "unexpected delivery route")
             workers = [c for c in spec["containers"] if c["image"] == image]
             require(len(workers) == 1, "expected the worker container in the delivered Pod")

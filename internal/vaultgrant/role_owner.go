@@ -120,6 +120,9 @@ func (c *RoleOwner) readBackRole(ctx context.Context, request RoleRequest) (role
 	}
 	started, deadline := request.StartedAt.UTC(), request.Deadline.UTC()
 	expires := deadline.Truncate(time.Second)
+	if c.authMode == vaultkv.AuthProtectedOAuth {
+		expires = deadline
+	}
 	now := time.Now().UTC()
 	scope := request.Scope
 	if request.AuthMode != c.authMode || scope.InstallationID != c.installation ||
@@ -216,8 +219,13 @@ func validRoleOwnerIdentity(scope Scope) bool {
 }
 
 func parseRoleOwnerProof(raw string, request roleOwnerRequest, scope Scope, mode vaultkv.AuthMode, started, expires, now time.Time) (roleOwnerProof, bool) {
-	var claims roleClaims
-	compact, ok := jwsv1.DecodeBounded(raw, roleProofType(mode), maxEvidenceBytes, &claims)
+	var proof protectedRoleClaims
+	var target any = &proof.roleClaims
+	if mode == vaultkv.AuthProtectedOAuth {
+		target = &proof
+	}
+	compact, ok := jwsv1.DecodeBounded(raw, roleProofType(mode), maxEvidenceBytes, target)
+	claims := proof.roleClaims
 	if !ok || !claims.matchesMode(mode) ||
 		claims.InstallationID != request.InstallationID || claims.AttemptID != request.AttemptID || claims.Caller != request.Caller ||
 		claims.MetadataHash != request.MetadataHash || claims.VaultProfileDigest != request.ProfileDigest ||
@@ -226,11 +234,18 @@ func parseRoleOwnerProof(raw string, request roleOwnerRequest, scope Scope, mode
 		!jwsv1.ValidJTI(claims.JTI) || claims.JTI == request.AttemptID {
 		return roleOwnerProof{}, false
 	}
+	if mode == vaultkv.AuthProtectedOAuth {
+		if !now.Before(expires) || request.DeadlineMS != decimal(expires.UnixMilli()) ||
+			proof.Expiry != projectionNumericDate(expires) {
+			return roleOwnerProof{}, false
+		}
+	} else if claims.ExpiresAt <= now.Unix() || claims.ExpiresAt > expires.Unix() {
+		return roleOwnerProof{}, false
+	}
 	observedMS, err := strconv.ParseInt(claims.ObservedAtMS, 10, 64)
 	observed := time.UnixMilli(observedMS)
 	if err != nil || decimal(observedMS) != claims.ObservedAtMS || observed.Before(started) || observed.After(now) ||
-		claims.IssuedAt < observed.Unix() || claims.IssuedAt > now.Unix() || claims.NotBefore != claims.IssuedAt ||
-		claims.ExpiresAt <= now.Unix() || claims.ExpiresAt > expires.Unix() {
+		claims.IssuedAt < observed.Unix() || claims.IssuedAt > now.Unix() || claims.NotBefore != claims.IssuedAt {
 		return roleOwnerProof{}, false
 	}
 	return roleOwnerProof{raw: raw, compact: compact, claims: claims}, true

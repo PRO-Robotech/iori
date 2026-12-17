@@ -3,10 +3,7 @@
 
 import unittest
 
-import cnpg_mtls
-
-import proxy as fixture
-from workload_observation import WorkloadObservationRenderTests as ObservationFixture
+import bao_install
 
 
 CERTIFICATES = {
@@ -22,7 +19,7 @@ PUBLIC_KEYS = {
 }
 
 
-class CNPGCertificates(cnpg_mtls.CNPGMutualTLS):
+class CNPGCertificates(bao_install.BaoInstallTests):
     def test_kind_database_uses_all_four_external_tls_fields(self):
         self.install_closed_wal_admission()
         pinned = [f"postgresql.certificates.{field}={name}" for field, name in CERTIFICATES.items()]
@@ -47,12 +44,11 @@ class CNPGCertificates(cnpg_mtls.CNPGMutualTLS):
                              expected="enabling postgresql requires postgresql.certificateAuthentication=true")
 
     def test_application_workloads_receive_only_public_postgres_keys(self):
-        values = ObservationFixture.observation_values(self)
-        values["registryOwner"].pop("emptyScopes")
-        values["walOwner"]["allowedCallers"]["assignmentController"] = {
-            "uri": "spiffe://fixture.test/ns/prt-iori/sa/iori-controller-wal", "spkiSha256": "f1" * 32,
-        }
-        docs = self.render(values, release="iori", base_values=fixture.KIND)
+        values = self.prepare_kind_application()
+        self.server.requests.clear()
+        docs = self.render(values, release="iori", base_values=bao_install.VALUES)
+        self.assertFalse([name for kind, name in docs if kind == "Secret"])
+        self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
         checked = {}
         for (kind, name), obj in docs.items():
             if kind in {"Role", "ClusterRole"}:

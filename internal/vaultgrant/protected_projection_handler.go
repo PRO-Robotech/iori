@@ -127,10 +127,9 @@ func projectionReadDeadline(packet roleOwnerRequest, now time.Time) (time.Time, 
 	startedMS, startErr := strconv.ParseInt(packet.StartedAtMS, 10, 64)
 	deadlineMS, endErr := strconv.ParseInt(packet.DeadlineMS, 10, 64)
 	started, deadline := time.UnixMilli(startedMS), time.UnixMilli(deadlineMS)
-	expires := deadline.Truncate(time.Second)
-	return expires, startErr == nil && endErr == nil && startedMS > 0 && decimal(startedMS) == packet.StartedAtMS &&
+	return deadline, startErr == nil && endErr == nil && startedMS > 0 && decimal(startedMS) == packet.StartedAtMS &&
 		decimal(deadlineMS) == packet.DeadlineMS && !started.After(now) && deadline.After(started) &&
-		deadline.Sub(started) <= maxWindow && now.Before(expires) && expires.Unix() <= jwsv1.MaxSafeEpoch
+		deadline.Sub(started) <= maxWindow && now.Before(deadline) && deadline.Unix() <= jwsv1.MaxSafeEpoch
 }
 
 func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleOwnerRequest, expires time.Time) (string, bool) {
@@ -173,13 +172,15 @@ func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleO
 	}
 	claims := roleClaims{
 		evidenceClaims: evidenceClaims{SV: 2, Issuer: h.config.SigningKey.Issuer, Audience: h.config.Audience,
-			IssuedAt: now.Unix(), NotBefore: now.Unix(), ExpiresAt: expires.Unix(), JTI: id.String(),
+			IssuedAt: now.Unix(), NotBefore: now.Unix(), JTI: id.String(),
 			InstallationID: packet.InstallationID, Caller: packet.Caller, AttemptID: packet.AttemptID,
 			StartedAtMS: packet.StartedAtMS, DeadlineMS: packet.DeadlineMS},
 		MetadataHash: packet.MetadataHash, Role: candidate.Role, Policy: candidate.Policy, RoleDigest: candidate.ScopeDigest,
 		ACLDigest: candidate.ACLDigest, VaultProfileDigest: packet.ProfileDigest, VaultPath: candidate.VaultPath,
 		ObservedAtMS: decimal(now.UnixMilli()), ProjectionRevision: projection.Revision, ProjectionDigest: projection.Digest,
 	}
-	proof, err := signEd25519(h.config.SigningKey, projectionType, claims)
+	proof, err := signEd25519(h.config.SigningKey, projectionType, protectedRoleClaims{
+		roleClaims: claims, Expiry: projectionNumericDate(expires),
+	})
 	return proof, err == nil
 }

@@ -16,6 +16,33 @@ import accept_openbao_kind as acceptance
 
 
 class WorkerSpecTest(unittest.TestCase):
+    def test_delivery_reads_only_the_ready_replica_of_the_bound_revision(self):
+        check = acceptance.Acceptance()
+        check.kubectl = ("kubectl",)
+
+        def pod(name, revision="2", generation="1", env="env", phase="Running", ready="True"):
+            return {
+                "metadata": {"name": name, "labels": {"iori.pro-robotech.io/environment-id": env},
+                             "annotations": {"iori.pro-robotech.io/spec-revision": revision,
+                                             "iori.pro-robotech.io/assignment-generation": generation,
+                                             "iori.pro-robotech.io/vault-delivery": "kaname-jwt"}},
+                "spec": {"serviceAccountName": "app", "containers": [{"name": "app", "image": "image"}]},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": ready}],
+                           "initContainerStatuses": [{"name": "iori-delivery",
+                                                       "state": {"terminated": {"exitCode": 0}}}]},
+            }
+
+        items = [pod("old", revision="1"), pod("superseded", generation="2"), pod("elsewhere", env="other"),
+                 pod("stopped", phase="Succeeded"), pod("starting", ready="False")]
+        with patch.object(check, "read_kube", return_value={"items": items}), patch.object(check, "phase"), \
+                patch.object(acceptance, "output", return_value=b"iori-bindings-ok\n") as log:
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "no Pod successfully delivered"):
+                check.verify_delivery("account", "app", "env", "2", "image")
+            log.assert_not_called()
+            items.append(pod("current"))
+            check.verify_delivery("account", "app", "env", "2", "image")
+            log.assert_called_once_with("kubectl", "logs", "-n", "account", "current", "-c", "app", "--tail=8")
+
     def test_first_revision_runs_without_delivery(self):
         worker, = acceptance.worker_spec("image")["components"]
         self.assertNotIn("bindings", worker)
@@ -38,6 +65,16 @@ class WorkerSpecTest(unittest.TestCase):
 
 
 class AdminStreamTest(unittest.TestCase):
+    def test_grant_failures_identify_only_the_failed_step(self):
+        for marker, expected in acceptance.GRANT_FAILURES.items():
+            with self.subTest(marker=marker):
+                stream, writer = self.stream()
+                writer.write(b"Kaname workload binding acb00000000000000001\n" +
+                             marker + b" private diagnostic\niori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(notices=acceptance.COMMAND_NOTICE)
+                self.assertEqual(str(error.exception), expected)
+
     def stream(self):
         streams = ExitStack()
         self.addCleanup(streams.close)
