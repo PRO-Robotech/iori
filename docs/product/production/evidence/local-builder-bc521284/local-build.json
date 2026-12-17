@@ -1,0 +1,144 @@
+{
+  "archiveSignatureSha256": "f97845da5034ed4afd03dd515fde3bb8a944a47a4ba1b925cd321c754d11a61d",
+  "authority": "local-builder-only",
+  "builderSPKISha256": "a7c6e060c2cafe991e1f12bfabf0aafce8488935b6267de7961238fb848a46c7",
+  "components": {
+    "iori": {
+      "provenanceSha256": "5ff300873ffe6217f382f406dfe356b329b2cd5b3eb3e30594cfa54178990d92",
+      "sha256": "1ac0f2912f1b842b5d7e1150834d790634a6fbc39e1aba3c34fea99273c7485b",
+      "spdxSha256": "6c4de23225b4a739f559d97bfd534048659675a51135768b5b061c1a3bfcb85e"
+    },
+    "iori-adapter": {
+      "provenanceSha256": "9482a0eec51194241a6c541847566289cbdc368347df63bc56fa7e2e0cfb00e3",
+      "sha256": "c2d3f2310e801b1710d67d356856152e5ede6007310642932f38d091b7850562",
+      "spdxSha256": "91c55902b338b3957a4ccab4129e2e6ee56458a57ad1e8b5286efb4279798ed6"
+    },
+    "iori-admin": {
+      "provenanceSha256": "45162493f726cda064ca2eea6bff720ff705078ec42c74419c3c9e7375983ecb",
+      "sha256": "bc347a4d46fe44f38974e66c47c1ae8101b1c0870bbf8b28ef3fde2c7f5fd1a0",
+      "spdxSha256": "a8ae197e6d0d8592ca834524ebe3bc6626ee9c5c9dd2fd96d637ff6406913e46"
+    },
+    "iori-api": {
+      "provenanceSha256": "6a3ee9001ac41c4ab12d7b11f8b1e608435067ab19b9694eded5ef0fcfc7a95c",
+      "sha256": "3d2d661eed921bd67e476e5a4f75c2ca32d6e231da59ede40afda0c02eef1684",
+      "spdxSha256": "f513a0ed7525468bece9d2a25e8ceafc4963653a6f60a99cf71840fad73921b9"
+    },
+    "iori-controller": {
+      "provenanceSha256": "c356685cd7c7692aef8b8ac00946a8dcdbcf379545db2011fa49cdd8571f7aaa",
+      "sha256": "de443c30688434f362405de94a51ef3d0d8e5fb54c4233c0cb7ee51ecb1b965c",
+      "spdxSha256": "7bc8907ba1295818adf74c3b1fc71d4458d642e854b690e4b4a90f2a0b6162ab"
+    },
+    "iori-job-effect-owner": {
+      "provenanceSha256": "59406ee1a5cee7e168971e82597373219f8bf2e4b21739a7f7c9da9a33823c06",
+      "sha256": "6b2ff042c2c9f81adc0a5b543b32f2e90c00ab0a7d49b7c14cc5fb4a5000b7d9",
+      "spdxSha256": "90b53622a393171c5f04306bbc453f1928e3b425a4c6eebf86d1bfcfee397c42"
+    },
+    "iori-launch": {
+      "provenanceSha256": "2c3bf8f569884a1933cda9eea156409eb0084c170077f6d889fcaf216bd2654d",
+      "sha256": "6be21ad4da1c19c001e09f4d9971e4a2a28dbff78c5f5ef364cc5fa212f5f40a",
+      "spdxSha256": "49d0026114dc63ddd3e8d3c51951c39a9ae6cbc35f0a00f2d39cf0dd4f6f50fa"
+    },
+    "iori-launch-init": {
+      "provenanceSha256": "ac3d11178835bc49cc9c74526181a540cc25516e930d593c952617cf3b0dd51f",
+      "sha256": "5037b12457ca68b53d2359064046f9381e4f25613368765a4dc398868e68bf14",
+      "spdxSha256": "93ff36ad9fb476c45d2dd8124e4d4497c1ef8fc038fe0ffc62b7b3c01f0fd2c0"
+    },
+    "iori-placement-owner": {
+      "provenanceSha256": "a9662a057e13c47c49c2b12312ab8cfe671490de837165b6b58a7d156ba9927f",
+      "sha256": "8c7ee18ba252de8c593fa9be4f13a477cf20067cd87fcb19338fcc960df6d428",
+      "spdxSha256": "b2443e8a73fac5298308ff5832e9413734e9c00b8a3736ec226781fa1533b954"
+    },
+    "iori-portal": {
+      "provenanceSha256": "fb9e7191276f4fc8bc46d88d0c83c4ff237bdf143368e5cd2f65a303909ab762",
+      "sha256": "f1c9e03cd84af93707299bc019c0f6120ba9c4cae82b91ff2464670672432cc4",
+      "spdxSha256": "8fa137186e4a138b792d26751eb3ac7268d31e42d3768fb5560f5db3e5b6c3a4"
+    },
+    "iori-retired-route-owner": {
+      "provenanceSha256": "741d65683e6542b06f5fd8e24543f2b41b3901d43f69a636ccc4cfad96efde02",
+      "sha256": "f76e0777021b73eb16d74578edd072533a119efa9a53af6b0be11ffcb14730e0",
+      "spdxSha256": "f63f47f77f8dafe4c81366cab972f3c239adaf92d96e4e50f52d94d180c1ad74"
+    },
+    "iori-route-effect-owner": {
+      "provenanceSha256": "b8093d8448b7559bec0600f7211ed354e5fbd78349c2a60c810f142b23148729",
+      "sha256": "e9b9a37828ae52c49d359fccccc4c94b4a6a71990641a022dbd5e4f788cedbff",
+      "spdxSha256": "6cf2637b0509a5c89cfbd96f4aad1acc3e7550b16e25a097d29cf67f473b63d9"
+    },
+    "iori-runtime-guard": {
+      "provenanceSha256": "1ff05cdefc54b9934c44c6a88ae298de1fb7d417c4d12005213e988d9bf11573",
+      "sha256": "528504a6771b5bfb2776ee68eb459180fc585d2d8a168cce7610fbed388061cf",
+      "spdxSha256": "9548271471c7e7c7cb004c8242b7b0e0941ea6d43510c4f4debf1ff6a87fd91b"
+    },
+    "iori-vault-projection-owner": {
+      "provenanceSha256": "5ba5708267f65c23c9a24a9aa6b5d376ccd69f8b0bac1338d8638eaffbd38d01",
+      "sha256": "dec445ba13ab0f9315363cff600ce5818f278ade53f0e746f6033053940a6396",
+      "spdxSha256": "4c1038030a4b1e3599450c299ec5268ab726c9378edc6cf1603d139eb5fe38e0"
+    },
+    "iori-vault-role-owner": {
+      "provenanceSha256": "6e5edf37529fc8d4ea6c6c55059dc35cdea22a3713d71d8dcfdc6471893be5d3",
+      "sha256": "579be4404a5aa970e9e8cece15a49f0539d25bbc0957fe2a3cdda564efd7f66f",
+      "spdxSha256": "8d910f4059280be708dcb89397565090e3f403fad50cead6b69ad5a701036cf9"
+    },
+    "iori-wal-owner": {
+      "provenanceSha256": "7f66b2fb292eb5025e4d1a67d16b4e9426d128130e76e3a649e484d3b373c911",
+      "sha256": "c216779a7b6fa16febd7e9a14fcd4ebae8027a60eed9f4787d6bc86eabc50c5c",
+      "spdxSha256": "488cec410667eaabea68881bf5b364868c21d9b94ac6c7a0bcbd48a29f316647"
+    },
+    "iori-workload-effect-owner": {
+      "provenanceSha256": "b2e38f61e82bcdf634abd65c3db82486a3c9317cb76b7512348869d99e997b9c",
+      "sha256": "bc486f2e91b66a790a8fd9e2d71fdacadaa09339395b4c45522ea48bf47967cc",
+      "spdxSha256": "3bd57964c1fc15d207530a5ef1b7f0bf8c0e347a1ca66fa91397661ad2086dc1"
+    },
+    "iori-workload-plan-owner": {
+      "provenanceSha256": "4122d12a8978b515d24002880b0de66eb2e63f301134bf53d7bc4d1957e6698b",
+      "sha256": "7d143eb2a10fa710adc1d15f30ef9865bac0bd546ffa2dac650f062310b0d2d2",
+      "spdxSha256": "95eedce7f9a1e7ec71e590647fe6c0e53bd7902bff1faf9cad218ee8293017a4"
+    },
+    "iori-workload-profile-owner": {
+      "provenanceSha256": "4e844b42a539ab28cf1cacd9f1da09e068d99a7d1d5e355decac87fe55bfd443",
+      "sha256": "647501b91f294574b80d63f306e47fbad9cd9b8a897c491b66a998197e18815b",
+      "spdxSha256": "eb90cab8a516e9338b74da51bd2a452bd5184c248cc311cfffbdc7a5e1b9be4e"
+    },
+    "iori-workload-readback": {
+      "provenanceSha256": "69f031c8b38a085e24b52633890007864f17adaaf0b3396353896b95acea1f85",
+      "sha256": "23a2ce5681d94316f753aec922d3cdd404e29af404e0ab28055af6051eef167c",
+      "spdxSha256": "0981206003ee7b208063bf012c957b8c9c48576c44d6f21cdf583ed8d59dd94b"
+    }
+  },
+  "kind": "IoriLocalBuilderEvidence",
+  "observedBuild": {
+    "buildType": "urn:iori:local:build-release-components:v58",
+    "builderId": "urn:iori:local-build:ecdsa-p256:a7c6e060c2cafe991e1f12bfabf0aafce8488935b6267de7961238fb848a46c7",
+    "externalParameters": {
+      "entryPoint": "scripts/build-release-components.sh",
+      "platform": "linux/amd64",
+      "revision": "bc521284f39296e5b19db46963e9dfec7020f747"
+    },
+    "sourceUri": "https://github.com/PRO-Robotech/iori.git"
+  },
+  "package": {
+    "archive": {
+      "bytes": 296990121,
+      "file": "iori-components-linux-amd64-bc521284.tar.gz",
+      "sha256": "3ba6a902416e26b795b4a575427baf99ee3ddb5dafd092c7a23747b074773ec5"
+    },
+    "checksumsSha256": "848d418d23d88a137aa8cd8d911d3e55a523c8066fc0c256e7dbc75f58ed61d3",
+    "platform": {
+      "architecture": "amd64",
+      "os": "linux"
+    },
+    "releaseSha256": "572304355a3bb11df842ab12e07413e256577509b8a4bd7a51ce313b830c3f27",
+    "toolchain": "go1.26.12",
+    "version": 58
+  },
+  "productionApproval": false,
+  "releaseOwnerSignature": null,
+  "requestSha256": "4379577e5f53bfcc6b00d57ca9e3fd59e3f58d93f0e8f6f9c9b551b942ad9e39",
+  "signatureLog": "private",
+  "source": {
+    "gitCommit": "bc521284f39296e5b19db46963e9dfec7020f747",
+    "gitTree": "cd2184ed8a552fe1b3beba48fcbc538a8b57350e",
+    "uri": "https://github.com/PRO-Robotech/iori.git"
+  },
+  "trustedBuild": false,
+  "version": 1
+}

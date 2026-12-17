@@ -4,6 +4,27 @@
 
 Здесь описаны проверки кандидата полного v1. Критерии поведения основаны на [принятом пути F01–F11](../user-journey.md), [парах A01–A68](../user-journey-acceptance.md) и [G01–G05](../pre-code-agreement.md). Канон 35 RPC задаёт [protobuf](../../../proto/kacho/cloud/iori/v1/iori_service.proto), 30 прикладных HTTPS-привязок Iori, пять запросов к метрикам и журналам и общие операции описывает [OpenAPI](openapi-v1.yaml), правила переходов — [контракт API](api-contract.md) и [системный анализ](system-analysis.md). Продуктовый GO относится к одному кандидату с работающими внешними зависимостями. DL01 используется как промежуточная инженерная проверка. [Решение владельца продукта](product-owner.md)
 
+### Условные тесты `bc521284`
+
+На [одной ревизии](../../deployment/openbao-kind.md#чистый-kind-с-пакетом-bc521284) проверены 35 RPC, из них 30 публичных, пять внутренних и 17 изменяющих состояние. Сверены пять отдельных операций HTTP, 19 контрактов, 32 миграции, 20 компонентов и повторная генерация protobuf и OpenAPI. Обе серии Go, включая `-race -short`, прошли по 103 пакетам с тестами. Выполнен `go vet`. Две серии Python включали 431 и 167 запусков, браузерные проверки прошли дважды по восемь. Эти числа могут включать повтор одного теста.
+
+В общей серии Go пропущены 133 теста верхнего уровня и три подтеста. В дополнительных средах, включая PostgreSQL 18.6, OpenBao 2.7.3, Vault 1.21.4, etcd 3.7.4 и Vector 0.63, подтверждены ещё 121 тест и все три подтеста. В `checks/supplemental-tests.tsv` архива приёмки сопоставлены пакет, имя теста и прогон. В первом архиве остались без результата следующие 12 тестов.
+
+| Пакет | Отдельные проверки |
+|---|---|
+| `apigrpc` | `TestScopedEffectReadNativeKubernetesFence`, `TestJoinedScopedEffectNative`, `TestJoinedScopedPlanNative`, `TestJoinedScopedProfileNative` |
+| `apigrpc` | `TestNativeGuardStockEffectDriver`, `TestNativeGuardStockEffectIoriEndpoint` |
+| `apiconfig` | `TestNativeGuardStockPlanOwner`, `TestNativeGuardDeploymentPlanMaterial` |
+| `deploymentrender` | `TestNativeGuardDeploymentPod` |
+| `vaultprojection` | `TestNativeDeploymentProjectionPostgresJoin`, `TestNativeDeploymentProjectionEndpoint` |
+| `vaultpath` | `TestNativeOpenBaoKanameWorkloadInline` |
+
+**Дополнение по K3s.** Повторный прогон первой строки таблицы прошёл на одноразовом K3s `v1.34.13+k3s1` с PostgreSQL 18.6 и etcd 3.7.4. В исходном прогоне два теста прошли, а `TestJoinedScopedEffectNative` и `TestJoinedScopedPlanNative` отклонили допустимый порядок первых двух ответов. В повторном прогоне применены только две тестовые правки из `0537ddd3566d6f782dc6b5ed0500f61c00e1eb62` поверх `bc521284`. Код Iori и установленный архив не менялись. Все 38 идентификаторов запросов совпали с аудитом Kubernetes. Успешны 16 проверок прав. Оба пакета `apigrpc` и `kubeobserve` дополнительно прошли с детектором гонок и `go vet`.
+
+Проверки `worker`, `web`, `promote`, `catalog` и дополнительный тест двух аккаунтов охватывают только часть пар A01–A68. Остаются обязательства D1–D6, E1–E4 и применимые O01–O08 на одном кандидате.
+
+### Предыдущие проверки Kind
+
 На [Kind `25e7b720`](../../deployment/openbao-kind.md#чистый-kind-с-пакетом-25e7b720) успешно проверены установка, перенос декларации между окружениями и жизненный цикл каталога. Две проверки деклараций не завершились. Сценарии из разных запусков нельзя объединять в один результат. Этот прогон не закрывает D1–D6, E1–E4 или O01–O08.
 
 Проверки на [одноузловом Kind `e8c32fcc`](../../deployment/openbao-kind.md#чистый-kind-с-пакетом-e8c32fcc) охватывают отдельные положительные сценарии и проверку текущих удостоверений. Для пар A01–A68 по-прежнему нужны результаты обоих плеч. Приватный HTTP 200 относится к процессу web. Сверка платформенных VictoriaMetrics и VictoriaLogs относится к записи и чтению синтетических наблюдений. Она не подтверждает доступ пользователя к данным своей среды.

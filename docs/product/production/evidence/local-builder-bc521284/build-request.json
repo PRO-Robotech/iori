@@ -1,0 +1,257 @@
+{
+  "kind": "IoriBuildReviewRequest",
+  "package": {
+    "archive": {
+      "bytes": 296990121,
+      "file": "iori-components-linux-amd64-bc521284.tar.gz",
+      "sha256": "3ba6a902416e26b795b4a575427baf99ee3ddb5dafd092c7a23747b074773ec5"
+    },
+    "checksumsSha256": "848d418d23d88a137aa8cd8d911d3e55a523c8066fc0c256e7dbc75f58ed61d3",
+    "platform": {
+      "architecture": "amd64",
+      "os": "linux"
+    },
+    "releaseSha256": "572304355a3bb11df842ab12e07413e256577509b8a4bd7a51ce313b830c3f27",
+    "toolchain": "go1.26.12",
+    "version": 58
+  },
+  "productionApproval": false,
+  "requestedVerification": {
+    "bundleMediaType": "application/vnd.dev.sigstore.bundle.v0.3+json",
+    "distinctBuildAndReleaseKeys": true,
+    "dssePayloadType": "application/vnd.in-toto+json",
+    "indexRequiresVerifiedProvenance": true,
+    "ownerApproval": null,
+    "policy": null,
+    "predicateType": "https://slsa.dev/provenance/v1",
+    "signatureLog": "required",
+    "statement": "https://in-toto.io/Statement/v1",
+    "trustedRun": null
+  },
+  "source": {
+    "gitCommit": "bc521284f39296e5b19db46963e9dfec7020f747",
+    "gitTree": "cd2184ed8a552fe1b3beba48fcbc538a8b57350e",
+    "uri": "https://github.com/PRO-Robotech/iori.git"
+  },
+  "stand": {
+    "acceptanceFile": "iori-bc521284-evidence.tar.gz",
+    "acceptanceSha256": "be29a805f7bceccca17591b8d10f665b74bd4ac59e2293f8adeafbde913405d9",
+    "bootstrapDigests": {
+      "iori-adapter": "sha256:c2d3f2310e801b1710d67d356856152e5ede6007310642932f38d091b7850562",
+      "iori-admin": "sha256:bc347a4d46fe44f38974e66c47c1ae8101b1c0870bbf8b28ef3fde2c7f5fd1a0",
+      "iori-api": "sha256:3d2d661eed921bd67e476e5a4f75c2ca32d6e231da59ede40afda0c02eef1684",
+      "iori-controller": "sha256:de443c30688434f362405de94a51ef3d0d8e5fb54c4233c0cb7ee51ecb1b965c",
+      "iori-envoy-gateway": "sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632",
+      "iori-launch-init": "sha256:5037b12457ca68b53d2359064046f9381e4f25613368765a4dc398868e68bf14",
+      "iori-launch-init-publisher-tools": "sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545",
+      "iori-vault-projection-owner": "sha256:dec445ba13ab0f9315363cff600ce5818f278ade53f0e746f6033053940a6396",
+      "iori-wal-owner": "sha256:c216779a7b6fa16febd7e9a14fcd4ebae8027a60eed9f4787d6bc86eabc50c5c",
+      "kaname": "sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef"
+    },
+    "runbookCommit": "8cc031689b3ce2c8f248303f595bcd7e5bf17b3b"
+  },
+  "state": "PENDING_TRUSTED_BUILD",
+  "subjects": [
+    {
+      "digest": {
+        "sha256": "1ac0f2912f1b842b5d7e1150834d790634a6fbc39e1aba3c34fea99273c7485b"
+      },
+      "name": "iori",
+      "requestedBundle": "provenance/iori.sigstore.json",
+      "spdxFile": "sbom/iori.spdx.json",
+      "spdxSha256": "6c4de23225b4a739f559d97bfd534048659675a51135768b5b061c1a3bfcb85e",
+      "subjectFile": "bin/iori"
+    },
+    {
+      "digest": {
+        "sha256": "c2d3f2310e801b1710d67d356856152e5ede6007310642932f38d091b7850562"
+      },
+      "name": "iori-adapter",
+      "requestedBundle": "provenance/iori-adapter.sigstore.json",
+      "spdxFile": "sbom/iori-adapter.spdx.json",
+      "spdxSha256": "91c55902b338b3957a4ccab4129e2e6ee56458a57ad1e8b5286efb4279798ed6",
+      "subjectFile": "oci/iori-adapter/blobs/sha256/c2d3f2310e801b1710d67d356856152e5ede6007310642932f38d091b7850562"
+    },
+    {
+      "digest": {
+        "sha256": "bc347a4d46fe44f38974e66c47c1ae8101b1c0870bbf8b28ef3fde2c7f5fd1a0"
+      },
+      "name": "iori-admin",
+      "requestedBundle": "provenance/iori-admin.sigstore.json",
+      "spdxFile": "sbom/iori-admin.spdx.json",
+      "spdxSha256": "a8ae197e6d0d8592ca834524ebe3bc6626ee9c5c9dd2fd96d637ff6406913e46",
+      "subjectFile": "oci/iori-admin/blobs/sha256/bc347a4d46fe44f38974e66c47c1ae8101b1c0870bbf8b28ef3fde2c7f5fd1a0"
+    },
+    {
+      "digest": {
+        "sha256": "3d2d661eed921bd67e476e5a4f75c2ca32d6e231da59ede40afda0c02eef1684"
+      },
+      "name": "iori-api",
+      "requestedBundle": "provenance/iori-api.sigstore.json",
+      "spdxFile": "sbom/iori-api.spdx.json",
+      "spdxSha256": "f513a0ed7525468bece9d2a25e8ceafc4963653a6f60a99cf71840fad73921b9",
+      "subjectFile": "oci/iori-api/blobs/sha256/3d2d661eed921bd67e476e5a4f75c2ca32d6e231da59ede40afda0c02eef1684"
+    },
+    {
+      "digest": {
+        "sha256": "de443c30688434f362405de94a51ef3d0d8e5fb54c4233c0cb7ee51ecb1b965c"
+      },
+      "name": "iori-controller",
+      "requestedBundle": "provenance/iori-controller.sigstore.json",
+      "spdxFile": "sbom/iori-controller.spdx.json",
+      "spdxSha256": "7bc8907ba1295818adf74c3b1fc71d4458d642e854b690e4b4a90f2a0b6162ab",
+      "subjectFile": "oci/iori-controller/blobs/sha256/de443c30688434f362405de94a51ef3d0d8e5fb54c4233c0cb7ee51ecb1b965c"
+    },
+    {
+      "digest": {
+        "sha256": "6b2ff042c2c9f81adc0a5b543b32f2e90c00ab0a7d49b7c14cc5fb4a5000b7d9"
+      },
+      "name": "iori-job-effect-owner",
+      "requestedBundle": "provenance/iori-job-effect-owner.sigstore.json",
+      "spdxFile": "sbom/iori-job-effect-owner.spdx.json",
+      "spdxSha256": "90b53622a393171c5f04306bbc453f1928e3b425a4c6eebf86d1bfcfee397c42",
+      "subjectFile": "oci/iori-job-effect-owner/blobs/sha256/6b2ff042c2c9f81adc0a5b543b32f2e90c00ab0a7d49b7c14cc5fb4a5000b7d9"
+    },
+    {
+      "digest": {
+        "sha256": "6be21ad4da1c19c001e09f4d9971e4a2a28dbff78c5f5ef364cc5fa212f5f40a"
+      },
+      "name": "iori-launch",
+      "requestedBundle": "provenance/iori-launch.sigstore.json",
+      "spdxFile": "sbom/iori-launch.spdx.json",
+      "spdxSha256": "49d0026114dc63ddd3e8d3c51951c39a9ae6cbc35f0a00f2d39cf0dd4f6f50fa",
+      "subjectFile": "bin/iori-launch"
+    },
+    {
+      "digest": {
+        "sha256": "5037b12457ca68b53d2359064046f9381e4f25613368765a4dc398868e68bf14"
+      },
+      "name": "iori-launch-init",
+      "requestedBundle": "provenance/iori-launch-init.sigstore.json",
+      "spdxFile": "sbom/iori-launch-init.spdx.json",
+      "spdxSha256": "93ff36ad9fb476c45d2dd8124e4d4497c1ef8fc038fe0ffc62b7b3c01f0fd2c0",
+      "subjectFile": "oci/iori-launch-init/blobs/sha256/5037b12457ca68b53d2359064046f9381e4f25613368765a4dc398868e68bf14"
+    },
+    {
+      "digest": {
+        "sha256": "8c7ee18ba252de8c593fa9be4f13a477cf20067cd87fcb19338fcc960df6d428"
+      },
+      "name": "iori-placement-owner",
+      "requestedBundle": "provenance/iori-placement-owner.sigstore.json",
+      "spdxFile": "sbom/iori-placement-owner.spdx.json",
+      "spdxSha256": "b2443e8a73fac5298308ff5832e9413734e9c00b8a3736ec226781fa1533b954",
+      "subjectFile": "oci/iori-placement-owner/blobs/sha256/8c7ee18ba252de8c593fa9be4f13a477cf20067cd87fcb19338fcc960df6d428"
+    },
+    {
+      "digest": {
+        "sha256": "f1c9e03cd84af93707299bc019c0f6120ba9c4cae82b91ff2464670672432cc4"
+      },
+      "name": "iori-portal",
+      "requestedBundle": "provenance/iori-portal.sigstore.json",
+      "spdxFile": "sbom/iori-portal.spdx.json",
+      "spdxSha256": "8fa137186e4a138b792d26751eb3ac7268d31e42d3768fb5560f5db3e5b6c3a4",
+      "subjectFile": "oci/iori-portal/blobs/sha256/f1c9e03cd84af93707299bc019c0f6120ba9c4cae82b91ff2464670672432cc4"
+    },
+    {
+      "digest": {
+        "sha256": "f76e0777021b73eb16d74578edd072533a119efa9a53af6b0be11ffcb14730e0"
+      },
+      "name": "iori-retired-route-owner",
+      "requestedBundle": "provenance/iori-retired-route-owner.sigstore.json",
+      "spdxFile": "sbom/iori-retired-route-owner.spdx.json",
+      "spdxSha256": "f63f47f77f8dafe4c81366cab972f3c239adaf92d96e4e50f52d94d180c1ad74",
+      "subjectFile": "oci/iori-retired-route-owner/blobs/sha256/f76e0777021b73eb16d74578edd072533a119efa9a53af6b0be11ffcb14730e0"
+    },
+    {
+      "digest": {
+        "sha256": "e9b9a37828ae52c49d359fccccc4c94b4a6a71990641a022dbd5e4f788cedbff"
+      },
+      "name": "iori-route-effect-owner",
+      "requestedBundle": "provenance/iori-route-effect-owner.sigstore.json",
+      "spdxFile": "sbom/iori-route-effect-owner.spdx.json",
+      "spdxSha256": "6cf2637b0509a5c89cfbd96f4aad1acc3e7550b16e25a097d29cf67f473b63d9",
+      "subjectFile": "oci/iori-route-effect-owner/blobs/sha256/e9b9a37828ae52c49d359fccccc4c94b4a6a71990641a022dbd5e4f788cedbff"
+    },
+    {
+      "digest": {
+        "sha256": "528504a6771b5bfb2776ee68eb459180fc585d2d8a168cce7610fbed388061cf"
+      },
+      "name": "iori-runtime-guard",
+      "requestedBundle": "provenance/iori-runtime-guard.sigstore.json",
+      "spdxFile": "sbom/iori-runtime-guard.spdx.json",
+      "spdxSha256": "9548271471c7e7c7cb004c8242b7b0e0941ea6d43510c4f4debf1ff6a87fd91b",
+      "subjectFile": "bin/iori-runtime-guard"
+    },
+    {
+      "digest": {
+        "sha256": "dec445ba13ab0f9315363cff600ce5818f278ade53f0e746f6033053940a6396"
+      },
+      "name": "iori-vault-projection-owner",
+      "requestedBundle": "provenance/iori-vault-projection-owner.sigstore.json",
+      "spdxFile": "sbom/iori-vault-projection-owner.spdx.json",
+      "spdxSha256": "4c1038030a4b1e3599450c299ec5268ab726c9378edc6cf1603d139eb5fe38e0",
+      "subjectFile": "oci/iori-vault-projection-owner/blobs/sha256/dec445ba13ab0f9315363cff600ce5818f278ade53f0e746f6033053940a6396"
+    },
+    {
+      "digest": {
+        "sha256": "579be4404a5aa970e9e8cece15a49f0539d25bbc0957fe2a3cdda564efd7f66f"
+      },
+      "name": "iori-vault-role-owner",
+      "requestedBundle": "provenance/iori-vault-role-owner.sigstore.json",
+      "spdxFile": "sbom/iori-vault-role-owner.spdx.json",
+      "spdxSha256": "8d910f4059280be708dcb89397565090e3f403fad50cead6b69ad5a701036cf9",
+      "subjectFile": "oci/iori-vault-role-owner/blobs/sha256/579be4404a5aa970e9e8cece15a49f0539d25bbc0957fe2a3cdda564efd7f66f"
+    },
+    {
+      "digest": {
+        "sha256": "c216779a7b6fa16febd7e9a14fcd4ebae8027a60eed9f4787d6bc86eabc50c5c"
+      },
+      "name": "iori-wal-owner",
+      "requestedBundle": "provenance/iori-wal-owner.sigstore.json",
+      "spdxFile": "sbom/iori-wal-owner.spdx.json",
+      "spdxSha256": "488cec410667eaabea68881bf5b364868c21d9b94ac6c7a0bcbd48a29f316647",
+      "subjectFile": "oci/iori-wal-owner/blobs/sha256/c216779a7b6fa16febd7e9a14fcd4ebae8027a60eed9f4787d6bc86eabc50c5c"
+    },
+    {
+      "digest": {
+        "sha256": "bc486f2e91b66a790a8fd9e2d71fdacadaa09339395b4c45522ea48bf47967cc"
+      },
+      "name": "iori-workload-effect-owner",
+      "requestedBundle": "provenance/iori-workload-effect-owner.sigstore.json",
+      "spdxFile": "sbom/iori-workload-effect-owner.spdx.json",
+      "spdxSha256": "3bd57964c1fc15d207530a5ef1b7f0bf8c0e347a1ca66fa91397661ad2086dc1",
+      "subjectFile": "oci/iori-workload-effect-owner/blobs/sha256/bc486f2e91b66a790a8fd9e2d71fdacadaa09339395b4c45522ea48bf47967cc"
+    },
+    {
+      "digest": {
+        "sha256": "7d143eb2a10fa710adc1d15f30ef9865bac0bd546ffa2dac650f062310b0d2d2"
+      },
+      "name": "iori-workload-plan-owner",
+      "requestedBundle": "provenance/iori-workload-plan-owner.sigstore.json",
+      "spdxFile": "sbom/iori-workload-plan-owner.spdx.json",
+      "spdxSha256": "95eedce7f9a1e7ec71e590647fe6c0e53bd7902bff1faf9cad218ee8293017a4",
+      "subjectFile": "oci/iori-workload-plan-owner/blobs/sha256/7d143eb2a10fa710adc1d15f30ef9865bac0bd546ffa2dac650f062310b0d2d2"
+    },
+    {
+      "digest": {
+        "sha256": "647501b91f294574b80d63f306e47fbad9cd9b8a897c491b66a998197e18815b"
+      },
+      "name": "iori-workload-profile-owner",
+      "requestedBundle": "provenance/iori-workload-profile-owner.sigstore.json",
+      "spdxFile": "sbom/iori-workload-profile-owner.spdx.json",
+      "spdxSha256": "eb90cab8a516e9338b74da51bd2a452bd5184c248cc311cfffbdc7a5e1b9be4e",
+      "subjectFile": "oci/iori-workload-profile-owner/blobs/sha256/647501b91f294574b80d63f306e47fbad9cd9b8a897c491b66a998197e18815b"
+    },
+    {
+      "digest": {
+        "sha256": "23a2ce5681d94316f753aec922d3cdd404e29af404e0ab28055af6051eef167c"
+      },
+      "name": "iori-workload-readback",
+      "requestedBundle": "provenance/iori-workload-readback.sigstore.json",
+      "spdxFile": "sbom/iori-workload-readback.spdx.json",
+      "spdxSha256": "0981206003ee7b208063bf012c957b8c9c48576c44d6f21cdf583ed8d59dd94b",
+      "subjectFile": "oci/iori-workload-readback/blobs/sha256/23a2ce5681d94316f753aec922d3cdd404e29af404e0ab28055af6051eef167c"
+    }
+  ],
+  "version": 1
+}
