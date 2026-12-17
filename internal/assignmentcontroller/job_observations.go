@@ -25,7 +25,7 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	}
 	hasWorkloadStatus := enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) > 0 || enrollment.installationInitialWorkload
 	if hasWorkloadStatus {
-		_, progress, replayErr := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now())
+		_, progress, replayErr := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now)
 		if progress == statusResample {
 			// The replay resolved a stale report. Recheck the active target
 			// before opening a new measurement, including after a refusal.
@@ -87,7 +87,7 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	}
 	// A nil candidate still allows replay of a durable report. When we do
 	// have a candidate, the journal retries any prior exact intent first.
-	_, _, err = c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now())
+	_, _, err = c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now)
 	return errors.Join(observationErr, err)
 }
 

@@ -169,8 +169,10 @@ func TestOrdinaryStatusResamplesOnlyAfterDurableStaleReplay(t *testing.T) {
 			}
 			// Exercise the exact freshness boundary without sleeping or
 			// changing the actual clock used by the new sampler.
+			checked := false
 			f.controller.now = func() time.Time {
-				if calls == 1 {
+				if calls == 2 && !checked {
+					checked = true
 					return original.GetReport().GetObservedAt().AsTime().Add(statusevidence.Freshness)
 				}
 				return time.Now()

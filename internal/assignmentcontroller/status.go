@@ -114,12 +114,12 @@ const (
 // An attempt is reported even when a historical receipt only advances the
 // generation cursor. Readiness is independently evaluated by Iori.
 func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enrollment Enrollment, fresh snapshot,
-	candidate *ioriv1.StatusReport, now time.Time) (*ioriv1.StatusReceipt, statusProgress, error) {
+	candidate *ioriv1.StatusReport, now func() time.Time) (*ioriv1.StatusReceipt, statusProgress, error) {
 	controller, err := statusController(enrollment, fresh, activeMode)
 	if err != nil {
 		return nil, statusNotSent, err
 	}
-	if reporter == nil {
+	if reporter == nil || now == nil {
 		return nil, statusNotSent, errStatusRecovery
 	}
 	j.statusReports.Lock()
@@ -141,7 +141,7 @@ func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enr
 		if candidate == nil {
 			return nil, statusNotSent, nil
 		}
-		if err := freezeStatus(enrollment, fresh, saved, candidate, now); err != nil {
+		if err := freezeStatus(enrollment, fresh, saved, candidate, now()); err != nil {
 			return nil, statusNotSent, err
 		}
 		if err := j.saveStatus(enrollment, saved); err != nil {
@@ -160,7 +160,7 @@ func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enr
 }
 
 func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrollment Enrollment, current pair,
-	saved *statusJournal, request *ioriv1.ReportStatusRequest, now time.Time) (*ioriv1.StatusReceipt, statusProgress, error) {
+	saved *statusJournal, request *ioriv1.ReportStatusRequest, now func() time.Time) (*ioriv1.StatusReceipt, statusProgress, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, statusSent, err
 	}
@@ -198,7 +198,9 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 	// or the verified original receipt, followed by a durable cursor, is
 	// required before collecting another observation.
 	progress := statusSent
-	if !now.Before(saved.ObservedAt.Add(statusevidence.Freshness)) {
+	// The journal lock, RPC and durable save can cross the deadline.
+	// Use the clock at acknowledgement, not the start of the attempt.
+	if !now().Before(saved.ObservedAt.Add(statusevidence.Freshness)) {
 		progress = statusResample
 	}
 	if sendErr != nil || saved.Pair != current || receipt.GetResult() == store.ResultAcceptedHistory {

@@ -27,6 +27,40 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
+func statusClockAt(at time.Time) func() time.Time {
+	return func() time.Time { return at }
+}
+
+func TestStatusJournalReceiptCrossingFreshnessDeadline(t *testing.T) {
+	for _, elapsed := range []time.Duration{statusevidence.Freshness - time.Millisecond, statusevidence.Freshness} {
+		t.Run(elapsed.String(), func(t *testing.T) {
+			f := newFixture(t)
+			active := prepareStatusFixture(t, f, 1, 2)
+			observed := time.Now().UTC().Truncate(time.Millisecond)
+			now := observed
+			signals := 0
+			f.enrollment.observeReady = func(pair) { signals++ }
+			reporter := statusReportFunc(func(_ context.Context, req *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+				now = observed.Add(elapsed)
+				// A prompt commit still has a stale receipt if its delivery is delayed.
+				return statusReply(t, f, req, observed, store.ResultAccepted, nil), nil
+			})
+			receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active,
+				statusSample(active, observed), func() time.Time { return now })
+			if err != nil || receipt.GetSequence() != 1 {
+				t.Fatalf("unconfirmed original report: %v, %v", receipt, err)
+			}
+			want, wantSignals := statusSent, 1
+			if elapsed >= statusevidence.Freshness {
+				want, wantSignals = statusResample, 0
+			}
+			if progress != want || signals != wantSignals {
+				t.Fatalf("progress=%v signals=%d, want %v and %d", progress, signals, want, wantSignals)
+			}
+		})
+	}
+}
+
 func TestStatusJournalReplaysExactReportAfterRestart(t *testing.T) {
 	f := newFixture(t)
 	now := time.Now().UTC().Truncate(time.Millisecond)
@@ -56,7 +90,7 @@ func TestStatusJournalReplaysExactReportAfterRestart(t *testing.T) {
 		}
 		return reply, nil
 	})
-	if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, candidate, now); receipt != nil || !errors.Is(err, errTransportLost) {
+	if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, candidate, statusClockAt(now)); receipt != nil || !errors.Is(err, errTransportLost) {
 		t.Fatalf("unknown RPC returned receipt %v or wrong error %v", receipt, err)
 	}
 	f.restart()
@@ -64,7 +98,7 @@ func TestStatusJournalReplaysExactReportAfterRestart(t *testing.T) {
 	replacement := statusSample(active, later)
 	replacement.Components[0].State = "pending"
 	f.enrollment.observeReady = func(pair) { t.Fatal("stale recovered report signaled fresh readiness") }
-	if receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, replacement, later); err != nil ||
+	if receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, replacement, statusClockAt(later)); err != nil ||
 		progress != statusResample || receipt.GetSequence() != 1 || receipt.GetResult() != store.ResultAccepted {
 		t.Fatalf("expired sample did not recover original receipt: %v %v", receipt, err)
 	}
@@ -260,22 +294,22 @@ func TestStatusJournalUsesGenerationCursorAcrossRevisions(t *testing.T) {
 				}
 				return statusReply(t, f, request, now, store.ResultAccepted, nil), nil
 			})
-			if _, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev2, statusSample(rev2, now), now); !errors.Is(err, errTransportLost) {
+			if _, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev2, statusSample(rev2, now), statusClockAt(now)); !errors.Is(err, errTransportLost) {
 				t.Fatal(err)
 			}
 			f.restart()
 			rev3 := statusFixtureSnapshot(t, f, activeMode, 1, 3)
-			if receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), now); err != nil || receipt != nil || progress != statusSent {
+			if receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), statusClockAt(now)); err != nil || receipt != nil || progress != statusSent {
 				t.Fatalf("history reached current caller: %v %v", receipt, err)
 			}
-			if _, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), now); !errors.Is(err, errStatusCandidate) {
+			if _, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), statusClockAt(now)); !errors.Is(err, errStatusCandidate) {
 				t.Fatalf("same timestamp reused across revisions: %v", err)
 			}
-			if _, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now.Add(time.Millisecond)), now); !errors.Is(err, errTransportLost) {
+			if _, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now.Add(time.Millisecond)), statusClockAt(now)); !errors.Is(err, errTransportLost) {
 				t.Fatal(err)
 			}
 			newActive := prepareStatusFixture(t, f, 2, 3)
-			if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, newActive, statusSample(newActive, now), now); err != nil || receipt.GetSequence() != 1 {
+			if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, newActive, statusSample(newActive, now), statusClockAt(now)); err != nil || receipt.GetSequence() != 1 {
 				t.Fatalf("new generation could not start: %v %v", receipt, err)
 			}
 		})
@@ -290,7 +324,7 @@ func TestStatusJournalRejectsMismatchedScopeAndMissingHighWater(t *testing.T) {
 		t.Fatal("unfenced report reached Iori")
 		return nil, nil
 	})
-	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, statusSample(active, now), now); !errors.Is(err, errStatusRecovery) {
+	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, statusSample(active, now), statusClockAt(now)); !errors.Is(err, errStatusRecovery) {
 		t.Fatalf("active without initialization: %v", err)
 	}
 	if err := f.journal.prepareStatusGeneration(t.Context(), f.enrollment, active); !errors.Is(err, errTargetChanged) {
@@ -299,12 +333,12 @@ func TestStatusJournalRejectsMismatchedScopeAndMissingHighWater(t *testing.T) {
 	active = prepareStatusFixture(t, f, 1, 2)
 	other := f.enrollment
 	other.Address.ProjectID = "different"
-	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, other, active, statusSample(active, now), now); !errors.Is(err, errTargetChanged) {
+	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, other, active, statusSample(active, now), statusClockAt(now)); !errors.Is(err, errTargetChanged) {
 		t.Fatalf("report reached a different enrolled environment: %v", err)
 	}
 	other = f.enrollment
 	other.Binding = testWorkloadDigest("f")
-	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, other, active, statusSample(active, now), now); !errors.Is(err, errStatusRecovery) {
+	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, other, active, statusSample(active, now), statusClockAt(now)); !errors.Is(err, errStatusRecovery) {
 		t.Fatalf("different endpoint binding loaded the status journal: %v", err)
 	}
 	for _, mutate := range []func(*ioriv1.StatusReport){
@@ -318,7 +352,7 @@ func TestStatusJournalRejectsMismatchedScopeAndMissingHighWater(t *testing.T) {
 	} {
 		candidate := statusSample(active, now)
 		mutate(candidate)
-		if _, _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, candidate, now); !errors.Is(err, errStatusCandidate) {
+		if _, _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, candidate, statusClockAt(now)); !errors.Is(err, errStatusCandidate) {
 			t.Fatalf("different sample reached the reporter: %v", err)
 		}
 	}
@@ -326,7 +360,7 @@ func TestStatusJournalRejectsMismatchedScopeAndMissingHighWater(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.restart()
-	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, statusSample(active, now), now); !errors.Is(err, errStatusRecovery) {
+	if _, _, err := f.journal.reportStatus(t.Context(), forbidden, f.enrollment, active, statusSample(active, now), statusClockAt(now)); !errors.Is(err, errStatusRecovery) {
 		t.Fatalf("lost file restarted active high-water: %v", err)
 	}
 }
@@ -365,12 +399,12 @@ func TestStatusJournalDoesNotAdvanceOnForgedReceipt(t *testing.T) {
 				}
 				return statusReply(t, f, req, now, store.ResultAccepted, nil), nil
 			})
-			if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); receipt != nil ||
+			if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), statusClockAt(now)); receipt != nil ||
 				status.Code(err) != codes.DataLoss {
 				t.Fatalf("forged receipt returned %v %v", receipt, err)
 			}
 			f.restart()
-			if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, nil, now); err != nil || receipt.GetSequence() != 1 {
+			if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, nil, statusClockAt(now)); err != nil || receipt.GetSequence() != 1 {
 				t.Fatalf("exact valid receipt could not advance after forgery: %v %v", receipt, err)
 			}
 		})
@@ -422,16 +456,16 @@ func TestStatusJournalResamplesWithHigherCoordinatesAfterEvidenceRefusal(t *test
 		if i == 1 {
 			now = now.Add(time.Millisecond)
 		}
-		if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); receipt != nil || !errors.Is(err, want) {
+		if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), statusClockAt(now)); receipt != nil || !errors.Is(err, want) {
 			t.Fatalf("expected original failure %v, got %v %v", want, receipt, err)
 		}
 		f.restart()
 	}
-	if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); receipt != nil || !errors.Is(err, errStatusCandidate) {
+	if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), statusClockAt(now)); receipt != nil || !errors.Is(err, errStatusCandidate) {
 		t.Fatalf("refused observation time was reused: %v %v", receipt, err)
 	}
 	now = now.Add(time.Millisecond)
-	if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), now); err != nil || receipt.GetSequence() != 3 {
+	if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, statusSample(active, now), statusClockAt(now)); err != nil || receipt.GetSequence() != 3 {
 		t.Fatalf("fresh sampling did not resume after evidence refusal: %v %v", receipt, err)
 	}
 }

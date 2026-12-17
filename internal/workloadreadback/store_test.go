@@ -357,6 +357,36 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			t.Fatal("admitted a runtime role with an immutable-column update grant")
 		}
 	})
+
+	t.Run("retention_includes_exact_cutoff", func(t *testing.T) {
+		q := query
+		q.ComponentID = "retention-edge"
+		put(t, workloadSnapshotFixture(q.WorkloadSelection, "edge", point, point, true))
+		// Fix the persisted cutoff ahead of the moving clock-based limit.
+		// Keep the row physically present on both sides of the boundary.
+		setCutoff := func(at time.Time) {
+			t.Helper()
+			execWorkloadStoreSQL(t, admin, `UPDATE iori_workload_readback.retention
+				SET minimum_ns = $1, pruned_before_ns = $2::text::numeric WHERE version = 1`,
+				(time.Hour).Nanoseconds(), unixNanoseconds(at))
+		}
+		setCutoff(point)
+		absent := q
+		absent.ComponentID = "retention-edge-missing"
+		queries := []effectreadback.WorkloadSnapshotQuery{q, absent}
+		results, err := reader.FindWorkloadSnapshots(ctx, queries, 4<<20)
+		if err != nil || len(results) != 2 || results[0].Expired || results[0].SnapshotID != "edge" ||
+			results[1].Expired || results[1].SnapshotID != "" {
+			t.Fatalf("a point equal to the cutoff must remain eligible: %+v, %v", results, err)
+		}
+		setCutoff(point.Add(time.Nanosecond))
+		before := authority.confirms.Load()
+		results, err = reader.FindWorkloadSnapshots(ctx, queries, 4<<20)
+		if err != nil || len(results) != 2 || !results[0].Expired || !results[1].Expired ||
+			results[0].SnapshotID != "" || results[1].SnapshotID != "" || authority.confirms.Load() != before+1 {
+			t.Fatalf("both points must expire after one WAL confirmation: %+v, %v", results, err)
+		}
+	})
 }
 
 type workloadFixtureAuthority struct {
