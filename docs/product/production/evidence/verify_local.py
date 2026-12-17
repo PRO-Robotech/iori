@@ -91,7 +91,26 @@ BC521284 = CandidatePin(
     toolchain="go1.26.12",
     component_count=20,
 )
-PINS = MappingProxyType({BC521284.revision: BC521284})
+KIND_83FCF8DD = CandidatePin(
+    revision="83fcf8dd1a379eff5e311716913bbd8d14404e29",
+    tree="3fdbc79a1f1d8de56f00a49c7f5c5190f84855d5",
+    runbook_commit="61a36b50d87f181cc4d730a41f85a1e6cb592151",
+    builder_dir="local-builder-83fcf8dd",
+    acceptance_root="iori-83fcf8dd-evidence",
+    acceptance_kind="iori-bao50-01a27eab",
+    acceptance_sha256="9c73642bb01112359cb08d55550aab2c6292b9c288e898b0a32e4f92d3c34852",
+    request_sha256="287393d43b589eb6c90e700e5a129a1ef212b15fb3d547f2e993cb7ba711b629",
+    helper_sha256="39f8922932d9c894ffed1206ca921d94ad3348689ac7ff2afb61677ac5c09f9a",
+    archive_file="iori-components-linux-amd64-83fcf8dd.tar.gz",
+    archive_bytes=297249911,
+    archive_sha256="353a05a7acf42edb06343b1eb652a5740a820b41ee4258c330980e0094b3d2eb",
+    checksums_sha256="9f4d5d183c1ff7b68137211064f58aacf6113011acf14f8f586e76300cc3e32e",
+    release_sha256="311669271be5fe717d8d252050a486c4097f647c4c2dd89adfc4d519597bb289",
+    package_version=59,
+    toolchain="go1.26.12",
+    component_count=20,
+)
+PINS = MappingProxyType({pin.revision: pin for pin in (BC521284, KIND_83FCF8DD)})
 
 
 def require(condition, reason):

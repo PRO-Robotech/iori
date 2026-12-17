@@ -26,6 +26,27 @@ class LocalEvidenceTests(unittest.TestCase):
         helper = VERIFIER.resolve().parents[4] / "scripts/release-evidence.py"
         cls.helpers = VERIFY["release_helpers"](helper, PIN.helper_sha256)
 
+    def test_each_local_candidate_binds_its_recorded_subjects(self):
+        checked = set()
+        for revision, pin in VERIFY["PINS"].items():
+            with self.subTest(revision=revision):
+                self.assertIs(VERIFY["select_pin"](revision), pin)
+                self.assertNotIn(pin.request_sha256, checked)
+                checked.add(pin.request_sha256)
+                with VERIFY["open_directory"](VERIFIER.parent / pin.builder_dir) as directory:
+                    components = self.helpers["COMPONENTS"][pin.package_version]
+                    files = VERIFY["read_sidecars"](directory, components)
+                spki = self.helpers["decode"](files["local-build.json"])["builderSPKISha256"]
+                index, request, _ = VERIFY["verify_claims"](self.helpers, files, components, spki, pin)
+                self.assertFalse(index["productionApproval"])
+                self.assertFalse(index["trustedBuild"])
+                self.assertEqual(len(request["subjects"]), pin.component_count)
+                self.assertEqual({item["name"] for item in request["subjects"]}, set(components))
+                for other in VERIFY["PINS"].values():
+                    if other != pin:
+                        with self.assertRaisesRegex(ValueError, "pinned build request digest mismatch"):
+                            VERIFY["verify_claims"](self.helpers, files, components, spki, other)
+
     def test_missing_or_invalid_independent_fingerprint(self):
         for value in ("", "0" * 63, "F" * 64):
             with self.subTest(value=value), patch.dict(os.environ, {VERIFY["SPKI_ENV"]: value}):
