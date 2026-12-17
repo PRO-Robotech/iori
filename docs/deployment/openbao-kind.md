@@ -1,16 +1,15 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `649c141f`
+## Подготовка следующего кандидата
 
-Исходники стенда закреплены на `649c141ffa280e39ec186dbcdeeffe444cfd23ca`. Состав пакета проверен. Ниже опубликованы 43 команды установки для нового чистого Kind. Приёмка четырёх пользовательских сценариев на этом пакете ещё не завершена. После последнего install разрешена только приёмка.
+Ревизия `649c141f` не прошла приёмку. См. [протокол запуска](#чистый-kind-с-пакетом-649c141f) и [назначения сертификатов](kind-certificates.md). Сборка подставляет в инструкцию ревизию исходников и контрольные суммы образов. Установку выполняйте из одного пакета по его инструкции.
 
 ## Входы установки
-
-* SHA-256 файла `SHA256SUMS` в этом пакете равен `087ffc5d0a349ee9ce60fc04043337339fd0f6b88391af54c2385e10ff2bb579`. Аттестации сборщика и подпись владельца выпуска пока отсутствуют.
 
 <!-- package:inputs -->
 * Kind 0.32.0, Helm 4.2.4, один узел `kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5`. Используйте [профиль создания Kind](../../deploy/kind-mvp/prerequisites/kind-openbao.yaml) из **собранного пакета**. Он включает каталог `node` с настройкой kubelet для этого digest служебного образа, каталог `admission` для API-сервера и исполняемые файлы из `bin`. Системные DNS, CNI и StorageClass предоставляет Kind. Service CIDR равен `10.96.0.0/16`, адрес `10.96.0.50` выделен Zot.
 * [Опись чартов](../../deploy/kind-mvp/prerequisites/artifacts.tsv) фиксирует источники, версии и SHA-256. Зафиксированы cert-manager 1.21.3, CNPG 0.30.0 с оператором 1.31.0, OpenBao 0.30.8 с сервером 2.7.3, Zot 0.1.124 с образом 2.1.24, Envoy Gateway 1.10.1, Victoria Metrics Operator 0.69.0 и Kyverno 3.10.0. У Zot поле appVersion в архиве отличается от запускаемого образа. Образ закреплён в values.
+* Для OpenBao и Zot используйте готовые архивы из `helm/acceptance`. SHA-256 OpenBao равен `f796de69de03e0aa7ad9d4c817af325c5e8672c69dafc52598c2283ea451fa64`, Zot — `33eff390ebf0e71abb9916fbcd1dbd68db84b1c30b17374e2d74d93367f5706f`. [Сборщик](../../scripts/build-kind-hook-charts.py) проверяет SHA-256 оригиналов. [Тест](../../scripts/test-kind-hook-charts.py) сверяет состав и содержимое. Внутри чартов заменены только три Pod `helm test`. Исходные архивы также входят в пакет. Во время установки пересборка не требуется.
 * Штатный чарт Envoy Gateway 1.10.1 запускает [контроллер с файловым входом HMAC](../../deploy/kind-mvp/prerequisites/envoy/patches/oidc-hmac-from-openbao-agent.patch). [Сборщик образа](../../scripts/build-kind-envoy-oci.py) использует Go 1.27.5, [исходники](https://github.com/envoyproxy/gateway/tree/e2c83b25ec870dfaec99f116ef971ddc08c8b075) из [архива Go](https://proxy.golang.org/github.com/envoyproxy/gateway/@v/v1.10.1.zip) с SHA-256 `08a35f38d247f2d0b16f36590cbb5ca5a650a2c951bbedac44a421472cc73c7a` и патч с SHA-256 `d21a613d4323197386c709ba1d12bf0b531584ac3952b7864b0e65818a0732dd`. Две независимые сборки дали побайтно одинаковые каталоги OCI. В обе команды с образом Envoy подставляется одна и та же ссылка. Внешний прокси остаётся штатным.
 * Kaname закреплён на `f564026b1a9776b19a08a781a6ddbbd8fe239764`. Чарт `kaname-installation-0.1.19.tgz` имеет SHA-256 `59dc6f9b25a950af00205a5b9182ce067547cbf5ec0160cbca7a35e09c355a30`. Две сборки чарта и две сборки образа совпали побайтно. На исходный Git-объект [сборщик](../../scripts/build-kind-kaname-oci.py) накладывает [патч хранения ключей подписи, TOTP, почтовых кодов и ключей приложений](../../deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch) с SHA-256 `d5d3e52ee67c10764bf710e4f2c222d1e9b7ca94d46be9c42806c91d9d88c4f4`. Патч также дополняет проверяемый состав привязок при регистрации дочернего ресурса. Его digest входит в метки образа. Публикацию модели выполняют команды адаптера и штатный мигратор Kaname. У процесса Kaname есть отдельный Unix-сокет OpenBao Agent. В PostgreSQL для закрытой части ключа подписи хранится ссылка. Для TOTP в PostgreSQL остаются только ссылка, контрольная сумма и состояние фактора. Секрет создаётся через Agent с CAS 0 при подключении второго фактора.
 * При первом запуске Kaname инициализатор создаёт в OpenBao один 256-битный ключ HMAC для почтовых кодов с условием CAS 0. При повторном запуске он проверяет существующую версию. Закрытый Agent Kaname читает эту версию через локальный сокет. При регистрации, смене адреса и восстановлении доступа в очереди PostgreSQL остаются ссылка на событие, версия ключа, срок и данные получателя. Отправитель вычисляет тот же код по ссылке. База тестового почтового ящика и временные файлы размещены в памяти Pod. Миграция `20261217120000` удаляет старые события с кодами и очищает историю ошибок отправки. Миграция `20261217130000` отделяет закрытый материал приложения от публичной записи операции. Миграция `20261217140000` закрепляет подтверждения полномочий за сеансом исполнителя в PostgreSQL. Этот профиль предназначен для чистой базы Kind.
@@ -40,7 +39,7 @@
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
 helm install --create-namespace --wait --timeout 5m iori-kind-certificates helm/kind-certificates -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 5m openbao-materials helm/provider-materials --set profile=openbao -n prt-openbao
-helm install --create-namespace --wait --timeout 5m openbao helm/openbao-0.30.8.tgz -f openbao.yaml -f openbao-kind.yaml --set-string ioriAdapterImage="$IORI_ADAPTER_IMAGE" -n prt-openbao
+helm install --create-namespace --wait --timeout 5m openbao helm/acceptance/openbao-0.30.8.tgz -f openbao.yaml -f openbao-kind.yaml --set-string ioriAdapterImage="$IORI_ADAPTER_IMAGE" -n prt-openbao
 helm install --create-namespace --wait --timeout 5m bao-certificates helm/bao-certificates -n prt-openbao --set kindAdmission=true --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 5m openbao-platform-controller helm/bao-platform-controller -n prt-openbao --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 5m bao-certificates helm/bao-certificates -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE"
@@ -50,7 +49,7 @@ helm install --create-namespace --wait --timeout 5m bao-certificates helm/bao-ce
 helm install --create-namespace --wait --timeout 5m bao-certificates helm/bao-certificates -n prt-zot --set kindZotTrust=true --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 5m bao-certificates helm/bao-certificates -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 5m zot-ca helm/provider-materials -n prt-zot --set profile=zot-public
-helm install --create-namespace --wait --timeout 5m zot helm/zot-0.1.124.tgz -n prt-zot -f zot-workload-identity.yaml
+helm install --create-namespace --wait --timeout 5m zot helm/acceptance/zot-0.1.124.tgz -n prt-zot -f zot-workload-identity.yaml --set-string ioriAdapterImage="$IORI_ADAPTER_IMAGE" --set-string ioriCarrierImage="$IORI_CARRIER_IMAGE"
 helm install --create-namespace --wait --timeout 5m gateway-api-crds helm/gateway-api-crds-1.6.1.tgz -n prt-envoy
 helm install --create-namespace --wait --timeout 5m envoy-crds helm/envoy-crds-1.10.1.tgz -n prt-envoy
 helm install --create-namespace --wait --timeout 5m bao-certificates helm/bao-certificates -n prt-envoy --set-string adapterImage="$IORI_ADAPTER_IMAGE"
@@ -101,15 +100,21 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 
 В профиль входят 25 клиентских, 4 серверных сертификата и 4 ключа подписи. Клиент репликации PostgreSQL выделен отдельно. Для OpenBao чтение метаданных и проверка профиля имеют разные политики. Для функций D5 и отдельных владельцев контроллера нужен профиль сертификатов `full` при создании стенда. В нативном Kind слушатель проверки проекции работает в `iori-proxy` при обоих профилях сертификатов. В `prt-observability` чарт `bao-certificates` заказывает `tls-victoria-operator-webhook-server` у `Issuer/bao-victoria-webhook`. Штатный VictoriaMetrics Operator читает прежний Secret `iori-victoria-operator-validation`. Сервер валидации включён через `extraArgs`, а его 27 правил задаются через `extraObjects` по CRD из того же архива. Имена Secret для штатных потребителей заданы в `spec.secretName`.
 
+## Приёмка чартов
+
+После последнего install в контексте этого Kind выполните `helm test openbao -n prt-openbao`, `helm test zot -n prt-zot` и `helm test iori-kyverno -n prt-kyverno`. Должны успешно завершиться все восемь проверок. Пять тестов Kyverno поставляет исходный чарт.
+
+Тест OpenBao проверяет доверенную цепочку, имя сервера и состояние активного распечатанного узла. В тестовый Pod монтируется только публичный CA. Доступ в NetworkPolicy ограничен этим Pod в `prt-openbao` и портом 8200. Анонимный тест Zot ожидает готовность сервиса и отказ HTTP 401 с Bearer challenge на каталоге. Второй тест сначала требует отказа без токена, затем проверяет SHA-256 манифеста `iori/system/iori-launch-init` с токеном `zot-acceptance`. У этой учётной записи нет доступа к образам приложений. Оба сервиса проверяются по TLS 1.3.
+
 ## Приёмка из Pod admin
 
 После установки сохраните текущий контекст этого Kind. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
 
 ```sh
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao37-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao37-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao37-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao37-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao38-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao38-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao38-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao38-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
 ```
 
 [Сценарий](../../deploy/iori/tests/accept_openbao_kind.py) до регистрации проверяет состав и статус 43 релизов, готовность 59 сертификатов и 59 Issuer, соответствие имён назначению и отсутствие общих выходных Secret. Контрольная сумма связей включает имя, пространство имён, Issuer, роль OpenBao, путь подписи, имя Secret, назначения ключа, CN и SAN. Перестановка двух Issuer или изменение получателя прерывает приёмку. Встроенный почтовый ящик разрешён только этому профилю. Тест использует TLS, TOTP и OAuth с PKCE, затем проверяет первую ревизию worker и её назначение, выдачу двух объектов, выбор закреплённой версии при наличии более новой, отзыв обеих выдач и откат. При точном ответе `HTTP 503, DEPENDENCY_UNAVAILABLE` и подтверждённом пути журнала `deploy` или `rollback` тест вызывает `resume` для того же запроса. Допускается до четырёх возобновлений за 180 секунд. Конфликт, неизвестный исход или другой путь прерывает сценарий. Секреты тестового пользователя и тела ответов не печатаются. Подтверждение результата требует успешного выхода теста. Каждый запуск создаёт нового пользователя. Во всех четырёх прогонах проверяется квитанция подтверждения через `operation get` и аудит назначенного окружения через `audit list`. Если CLI сообщит о временном сбое регистрации дочернего ресурса в Kaname или подтверждения в Iori с признаком `retry=true`, проверка может повторить `resume` по сохранённому журналу до трёх раз за 250 секунд. При HTTP 500 на регистрации дочернего ресурса допускается одна повторная проверка по тому же журналу. Повторный HTTP 500, сбой при выпуске удостоверения workload, отказ в доступе и некорректный полный ответ прерывают прогон.
@@ -121,6 +126,22 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 <!-- package:end -->
 
 ## Свидетельства и недостающие проверки
+
+### Чистый Kind с пакетом `649c141f`
+
+17 декабря 2026 года на одноузловом Kind 1.36.1 проверена ревизия `649c141ffa280e39ec186dbcdeeffe444cfd23ca`, дерево `6dcff4753e500f6404383da08ee7e42654212ea9`. Порядок 43 команд установки, архивы, значения и digest закреплены до создания кластера в локальном коммите `209fba789b5e91000cd5b36a42b4441ba62d51c9`. Две обычные и две сборки с пустыми кешами Go совпали по 485 записям `SHA256SUMS` и архиву. Совпали 20 документов SPDX. В пакете v57 находятся 20 компонентов, 32 миграции и 19 контрактов. Генерация интерфейсов проверена на этой ревизии.
+
+| Артефакт | SHA-256 |
+|---|---|
+| `iori-components-linux-amd64-649c141f.tar.gz` | `920ab0aeda2e32dbd8eb2df662d9497b60f3fe04f7bb484dc5d3a2eea02f798f` |
+| `SHA256SUMS` | `087ffc5d0a349ee9ce60fc04043337339fd0f6b88391af54c2385e10ff2bb579` |
+| `release.json` | `07a2227d41b323d96114c9bf57bf0057988e570589884ca76ec30e4e91633269` |
+
+Все 43 релиза достигли `deployed` на первой ревизии. Готовы 21 Deployment, четыре StatefulSet, два DaemonSet, 59 Certificate и 59 Issuer. Для Iori проверены один Cluster CNPG с двумя готовыми экземплярами, синхронная репликация, допуск WAL и миграция в Pod API. По [описи сертификатов](kind-certificates.md) проверены получатели всех 33 ключей Iori и совпадение сертификатов на 17 слушателях API и proxy. В манифестах релизов и хуков нет Secret. Выполнены запись и чтение пробных данных VictoriaMetrics и VictoriaLogs.
+
+Прошли пять из восьми исходных Helm-тестов. Подтверждены активное состояние OpenBao и ответ Zot `401` на анонимный запрос каталога. Тест OpenBao не смог подключиться по сети. Проверки Zot ожидали другое поведение закрытого реестра. Эти три теста остаются неуспешными для данного пакета.
+
+Приёмка через Pod `admin` не пройдена. Веб-сценарий завершился проверкой HTTP-ответа и аудита. Сценарий promote подтвердил две готовые выкладки с одинаковым содержимым в разных окружениях, неизменность источника и аудит в обоих окружениях. В сценарии worker начальная версия работала, вторая не стала готовой за восемь минут. Два одновременных защищённых чтения исчерпали время наблюдения и подтверждения. Регистрация Secret в новом окружении, выдача права, чтение закреплённой версии и отзыв прошли. Удаление остановилось после двух HTTP 503 на стадии проверки применённых прав. Кандидат не подписан, допуск v1 не выдан.
 
 ### Чистый Kind с пакетом `e73afc40`
 
@@ -143,7 +164,7 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
 | Область | Наблюдение |
 |---|---|
-| [Сертификаты и их получатели](iori-e73afc40-certificates.md) | 59 из 59 Certificate и 59 из 59 Issuer готовы. В Iori 33 пары с совпадающими именами Certificate и Secret. Все 17 соединений с API и proxy подтвердили серверный сертификат и TLS 1.3. |
+| [Сертификаты и их получатели](kind-certificates.md) | 59 из 59 Certificate и 59 из 59 Issuer готовы. В Iori 33 пары с совпадающими именами Certificate и Secret. Все 17 соединений с API и proxy подтвердили серверный сертификат и TLS 1.3. |
 | PostgreSQL | Один Cluster Iori, два готовых экземпляра, одна синхронная физическая реплика. Активен WALAdmission. В обоих Pod API работает init-контейнер `iori-migrate`. |
 | OpenBao и Kaname | Сервер активен и распечатан. Kaname отдаёт JWKS по HTTPS. Agent использует выделенную аудиторию и сокет в памяти. |
 | Gateway и Victoria | Оба Gateway запрограммированы. Вебхук Victoria проверен на 27 правилах. Тестовые метрика и запись журнала прочитаны после записи. |

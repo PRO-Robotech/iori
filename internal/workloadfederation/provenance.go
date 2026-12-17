@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -302,15 +303,39 @@ func (o *ApprovalObserver) observeLaunch(ctx context.Context, query ApprovalQuer
 	projectionQuery := WorkloadProjectionQuery{Scope: scope, Vault: cfg.Vault, FenceTargetID: key.TargetID, ProtectedTargetsDigest: plan.Scope.ProtectedTargetsDigest,
 		FenceInventoryDigest: before.InventoryDigest, MaterialDigest: plan.DirectDelivery.MaterialDigest, ACLDigest: plan.ACLDigest,
 		VaultAudience: plan.VaultAudience, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID}
-	projection, err := readProjection(ctx, cfg.Projection, projectionQuery)
-	if err != nil {
-		recordPrepareFailure(ctx, prepareStageOpeningProjection)
+	var projection vaultgrant.AppliedProjection
+	readOpeningProjection := func(ctx context.Context) error {
+		var err error
+		projection, err = readProjection(ctx, cfg.Projection, projectionQuery)
+		if err != nil {
+			recordPrepareFailure(ctx, prepareStageOpeningProjection)
+		}
+		return err
+	}
+	var witness *launchadmission.DeploymentPodWitness
+	if o.pods.witness != nil {
+		// The immutable CREATE receipt and the opening ACL are independent.
+		// Join both reads before any live Kubernetes provenance reads.
+		checks, checking := errgroup.WithContext(ctx)
+		checks.Go(func() error { return readOpeningProjection(checking) })
+		checks.Go(func() error {
+			var err error
+			witness, err = o.pods.readWitness(checking, query, approved, projectionQuery)
+			if err != nil {
+				recordPrepareFailure(checking, prepareStagePod)
+			}
+			return err
+		})
+		if err := checks.Wait(); err != nil {
+			return nil, err
+		}
+	} else if err := readOpeningProjection(ctx); err != nil {
 		return nil, err
 	}
 	if !projection.Valid() {
 		return nil, nil
 	}
-	birth, err := o.pods.observeForDelivery(ctx, query, approved, projectionQuery)
+	birth, err := o.pods.observeForDelivery(ctx, query, approved, witness)
 	if err != nil || birth == nil {
 		recordPrepareFailure(ctx, prepareStagePod)
 		return nil, err

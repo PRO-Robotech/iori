@@ -9,12 +9,17 @@ from collections import Counter
 from datetime import datetime, timezone
 import http.client
 import json
+import os
 from pathlib import Path
+import re
 import runpy
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
+import time
+from contextlib import contextmanager
 
 from cryptography import x509
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
@@ -37,6 +42,27 @@ SAN_FIELDS = (
 )
 BOOTSTRAP = ("prt-openbao", "tls-openbao-bootstrap-ca")
 INITIAL_SERVER = ("prt-openbao", "tls-openbao-bootstrap-server")
+IORI_NAMESPACE = "prt-iori"
+IORI_LISTENERS = (
+    ("iori-api", 2, (
+        ("iori-api.prt-iori.svc.cluster.local", 8443),
+        ("iori-api-private.prt-iori.svc.cluster.local", 9443),
+        ("iori-api-projection.prt-iori.svc.cluster.local", 11443),
+        ("internal-gw.prt-envoy.svc.cluster.local", 10443),
+    )),
+    ("iori-proxy", 1, (
+        ("iori-registry-owner.prt-iori.svc.cluster.local", 8443),
+        ("iori-wal-owner.prt-iori.svc.cluster.local", 10443),
+        ("iori-vault-projection-proof.prt-iori.svc.cluster.local", 12443),
+        ("iori-vault-route.prt-iori.svc.cluster.local", 13443),
+        ("iori-workload-fence-readback.prt-iori.svc.cluster.local", 14443),
+        ("iori-vault-workload-route.prt-iori.svc.cluster.local", 15443),
+        ("iori-workload-delivery-owner.prt-iori.svc.cluster.local", 16443),
+        ("iori-workload-observer.prt-iori.svc.cluster.local", 17443),
+        ("iori-workload-readback.prt-iori.svc.cluster.local", 18443),
+    )),
+)
+POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
 
 def public_key(obj):
@@ -161,6 +187,72 @@ def probe(kube, leaves, root, ns, name, remote, path, status):
             print("PASS", dns, conn.version(), path, status)
 
 
+def ready_pod_names(read, component, expected):
+    selector = f"app.kubernetes.io/name={component},app.kubernetes.io/instance={component}"
+    pods = read("pods", "-n", IORI_NAMESPACE, "-l", selector)["items"]
+    require(len(pods) == expected, f"{component}: expected {expected} pods, found {len(pods)}")
+    names = set()
+    for pod in pods:
+        name = pod["metadata"]["name"]
+        status = pod.get("status", {})
+        require(name not in names, f"{component}: duplicate pod {name}")
+        require(not pod["metadata"].get("deletionTimestamp") and status.get("phase") == "Running" and
+                any(c["type"] == "Ready" and c["status"] == "True" for c in status.get("conditions", [])),
+                f"{name}: pod is not ready")
+        names.add(name)
+    return sorted(names)
+
+
+@contextmanager
+def forward_pod_ports(kube, pod, remote_ports):
+    command = (*kube, "port-forward", "-n", IORI_NAMESPACE, "--address=127.0.0.1", f"pod/{pod}",
+               *(f":{port}" for port in remote_ports))
+    with tempfile.TemporaryFile() as messages, KIND["running"](
+        command, stdin=subprocess.DEVNULL, stdout=messages, stderr=subprocess.DEVNULL,
+    ) as process:
+        deadline = time.monotonic() + 25
+        while True:
+            require(process.poll() is None, f"{pod}: local port-forward exited during startup")
+            ports = {int(remote): int(local) for local, remote in POD_FORWARD_READY.findall(
+                os.pread(messages.fileno(), 4096, 0)
+            )}
+            missing = sorted(set(remote_ports) - ports.keys())
+            if not missing:
+                yield ports
+                return
+            message = f"{pod}: local port-forward did not become ready for remote ports {missing}"
+            time.sleep(min(0.1, KIND["seconds_left"](deadline, message)))
+
+
+def verify_iori_listeners(kube, read, leaves, root):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.maximum_version = ssl.TLSVersion.TLSv1_3
+    context.hostname_checks_common_name = False
+    context.load_verify_locations(cadata=root.public_bytes(Encoding.PEM).decode("ascii"))
+
+    verified = 0
+    for component, replicas, listeners in IORI_LISTENERS:
+        certificate_name = f"tls-{component}-server"
+        expected_leaf = leaves[IORI_NAMESPACE, certificate_name].public_bytes(Encoding.DER)
+        remote_ports = tuple(port for _, port in listeners)
+        for pod in ready_pod_names(read, component, replicas):
+            with forward_pod_ports(kube, pod, remote_ports) as ports:
+                for dns, remote in listeners:
+                    endpoint = f"{pod} {dns}:{remote}"
+                    try:
+                        with socket.create_connection(("127.0.0.1", ports[remote]), timeout=10) as tcp, \
+                                context.wrap_socket(tcp, server_hostname=dns) as conn:
+                            # Verify server identity only. Some listeners require mTLS for application traffic.
+                            require(conn.getpeercert(binary_form=True) == expected_leaf,
+                                    f"{endpoint}: expected the issued {certificate_name}")
+                            print("PASS", endpoint, conn.version(), certificate_name)
+                    except OSError as error:
+                        raise KIND["AcceptanceFailure"](f"{endpoint}: TLS connection failed: {error}") from error
+                    verified += 1
+    print(f"PASS {verified} Iori pod TLS listeners")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
@@ -178,6 +270,7 @@ def main():
     probe(kube, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
     for path, status in (("/readyz", 200), ("/v2/_catalog", 401), ("/v2/", 401)):
         probe(kube, leaves, root, "prt-zot", "zot", 5000, path, status)
+    verify_iori_listeners(kube, read, leaves, root)
 
 
 if __name__ == "__main__":

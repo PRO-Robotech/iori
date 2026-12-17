@@ -40,7 +40,11 @@ func adminVaultArgs(kind, action, valuesPath, intentPath string) (args []string,
 	if kind == "config" {
 		item = writeConfigID
 	}
-	args = []string{kind, action, "--values-file", valuesPath, "--intent-file", intentPath}
+	args = []string{kind, action, "--intent-file", intentPath}
+	if action == "delete" {
+		return append(args, "--"+kind, item, "--expected-version", "2"), item, "deleted", 2
+	}
+	args = append(args, "--values-file", valuesPath)
 	if action == "create" {
 		return append(args, "--env", writeVaultEnv, "--name", "example"), item, "created", 1
 	}
@@ -49,12 +53,22 @@ func adminVaultArgs(kind, action, valuesPath, intentPath string) (args []string,
 
 func TestAdminVaultRecoveryReusesOriginalWrite(t *testing.T) {
 	for _, kind := range []string{"secret", "config"} {
-		for _, action := range []string{"create", "update"} {
-			t.Run(kind+"/"+action, func(t *testing.T) {
+		for _, scenario := range []struct {
+			name, action string
+			resume       bool
+		}{
+			{"create", "create", false},
+			{"update", "update", false},
+			{"delete", "delete", false},
+			{"resume-delete", "delete", true},
+		} {
+			t.Run(kind+"/"+scenario.name, func(t *testing.T) {
 				dir := protectedFixtureDir(t)
 				intentPath, valuesPath := filepath.Join(dir, "vault.intent.json"), filepath.Join(dir, "values.json")
-				writeFixture(t, valuesPath, []byte(writeValues))
-				args, item, outcome, version := adminVaultArgs(kind, action, valuesPath, intentPath)
+				if scenario.action != "delete" {
+					writeFixture(t, valuesPath, []byte(writeValues))
+				}
+				args, item, outcome, version := adminVaultArgs(kind, scenario.action, valuesPath, intentPath)
 				opID := ids.NewID("ior")
 				var mu sync.Mutex
 				var firstKey, firstMethod, firstPath string
@@ -68,13 +82,19 @@ func TestAdminVaultRecoveryReusesOriginalWrite(t *testing.T) {
 					if err != nil {
 						t.Error("could not read the synthetic Vault request")
 					}
+					if scenario.action == "delete" && (r.Method != http.MethodDelete ||
+						r.URL.RequestURI() != "/iori/v1/"+kind+"s/"+item+"?expectedVersion=2" ||
+						len(body) != 0 || r.Header.Get("Content-Type") != "") {
+						t.Error("deletion did not use the exact item and expected version without a body")
+					}
 					raw, err := os.ReadFile(intentPath)
 					var saved cliintent.Record
 					if err != nil || json.Unmarshal(raw, &saved) != nil || saved.IdempotencyKey != key ||
+						key == "" || saved.Method != r.Method || saved.Path != r.URL.RequestURI() ||
 						saved.Receipt != nil || saved.Actor.SubjectID != "user:fixture-user" || bytes.Contains(raw, []byte(writeMarker)) {
 						t.Error("the original authenticated intent must be durable before each request")
 					}
-					switch attempts.Add(1) {
+					switch attempt := attempts.Add(1); attempt {
 					case 1:
 						firstMethod, firstPath, firstKey, firstBody = r.Method, r.URL.RequestURI(), key, body
 						sendVaultRecoveryError(w, http.StatusServiceUnavailable, 14, "DEPENDENCY_UNAVAILABLE", true)
@@ -83,7 +103,11 @@ func TestAdminVaultRecoveryReusesOriginalWrite(t *testing.T) {
 							!bytes.Equal(firstBody, body) || saved.Attempt == nil || saved.Attempt.RequestID != vaultRecoveryRequestID {
 							t.Error("Vault recovery changed request parameters or lost an observed correlation")
 						}
-						if attempts.Load() == 2 {
+						if attempt == 2 {
+							if scenario.action == "delete" {
+								sendVaultRecoveryError(w, http.StatusServiceUnavailable, 14, "DEPENDENCY_UNAVAILABLE", true)
+								return
+							}
 							w.Header().Set("Content-Length", "100")
 							_, _ = io.WriteString(w, `{"id":`)
 							return
@@ -94,6 +118,13 @@ func TestAdminVaultRecoveryReusesOriginalWrite(t *testing.T) {
 					}
 				})
 				var out, stderr bytes.Buffer
+				if scenario.resume {
+					if code := run(t.Context(), args, &out, &stderr); code != 10 || out.Len() != 0 || attempts.Load() != 1 {
+						t.Fatalf("expected one pending deletion attempt, exit %d, attempts %d", code, attempts.Load())
+					}
+					stderr.Reset()
+					args = []string{"resume", "--intent-file", intentPath}
+				}
 				code := run(vaultRecoveryContext(t, 40*time.Second, 0, 0), args, &out, &stderr)
 				if code != 0 || attempts.Load() != 3 || strings.Count(out.String(), "\n") != 1 ||
 					!strings.Contains(out.String(), opID) || strings.Count(stderr.String(), vaultRecoveryNotice) != 1 ||
@@ -103,7 +134,8 @@ func TestAdminVaultRecoveryReusesOriginalWrite(t *testing.T) {
 				raw, err := os.ReadFile(intentPath)
 				var saved cliintent.Record
 				if err != nil || json.Unmarshal(raw, &saved) != nil || saved.Receipt == nil ||
-					saved.Receipt.OperationID != opID || saved.Receipt.Vault.Target.EnvironmentID != writeVaultEnv {
+					saved.Receipt.OperationID != opID || saved.Receipt.Vault == nil || saved.Receipt.Vault.ItemID != item ||
+					saved.Receipt.Vault.Version != int64(version) || saved.Receipt.Vault.Target.EnvironmentID != writeVaultEnv {
 					t.Fatal("Vault recovery did not persist the verified receipt")
 				}
 			})
@@ -225,23 +257,25 @@ func TestAdminVaultRecoveryRetryPolicyIsBounded(t *testing.T) {
 }
 
 func TestAdminVaultRecoveryRequiresAStoredMatchingReceipt(t *testing.T) {
-	for _, wrongTarget := range []bool{true, false} {
-		message := "receipt could not be durably saved"
-		if wrongTarget {
-			message = "receipt differs from the saved intent"
-		}
-		t.Run(message, func(t *testing.T) {
+	for _, test := range []struct{ action, before, after, message string }{
+		{"create", writeVaultEnv, ids.NewHyphenID("ien"), "receipt differs from the saved intent"},
+		{"delete", `"version":"2"`, `"version":"3"`, "receipt differs from the saved intent"},
+		{"create", "", "", "receipt could not be durably saved"},
+	} {
+		t.Run(test.action+"/"+test.message, func(t *testing.T) {
 			dir := protectedFixtureDir(t)
 			intentPath, valuesPath := filepath.Join(dir, "vault.intent.json"), filepath.Join(dir, "values.json")
-			writeFixture(t, valuesPath, []byte(writeValues))
-			args, item, outcome, version := adminVaultArgs("secret", "create", valuesPath, intentPath)
+			if test.action == "create" {
+				writeFixture(t, valuesPath, []byte(writeValues))
+			}
+			args, item, outcome, version := adminVaultArgs("secret", test.action, valuesPath, intentPath)
 			opID := ids.NewID("ior")
 			var requests atomic.Int32
 			configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, _ *http.Request) {
 				requests.Add(1)
 				receipt := vaultCLIReceipt("secret", item, outcome, version, opID)
-				if wrongTarget {
-					receipt = strings.Replace(receipt, writeVaultEnv, ids.NewHyphenID("ien"), 1)
+				if test.before != "" {
+					receipt = strings.Replace(receipt, test.before, test.after, 1)
 				} else if err := os.WriteFile(intentPath, []byte(`{"modified":true}`), 0600); err != nil {
 					t.Error("could not change the synthetic journal")
 				}
@@ -249,7 +283,7 @@ func TestAdminVaultRecoveryRequiresAStoredMatchingReceipt(t *testing.T) {
 			})
 			var out, stderr bytes.Buffer
 			if code := run(vaultRecoveryContext(t, 40*time.Second, 0), args, &out, &stderr); code == 0 ||
-				requests.Load() != 1 || out.Len() != 0 || !strings.Contains(stderr.String(), message) ||
+				requests.Load() != 1 || out.Len() != 0 || !strings.Contains(stderr.String(), test.message) ||
 				strings.Contains(stderr.String(), opID) || strings.Contains(stderr.String(), writeMarker) {
 				t.Fatalf("Vault recovery printed an unverified receipt or retried, exit %d, requests %d", code, requests.Load())
 			}

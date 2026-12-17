@@ -12,6 +12,8 @@
 | `iori-victoria-operator` | `prt-observability` | `victoria-metrics-operator` 0.69.0 | VictoriaMetrics Operator v0.76.0 |
 | `iori-kyverno` | `prt-kyverno` | `kyverno` 3.10.0 | Kyverno v1.20.0 |
 
+Для OpenBao и Zot в `helm/` сохранены исходные архивы из [описи](artifacts.tsv). Для установки из пакета v58 используются [копии в `helm/acceptance/`](helm/acceptance). В них изменены только три тестовых Pod. Проверка OpenBao использует публичный CA и не монтирует серверные данные. Тесты Zot проверяют отказ анонимному клиенту и содержимое манифеста служебного образа запуска с отдельной ролью чтения. [Сравнение с исходными чартами](../../../scripts/test-kind-hook-charts.py) выполняется при проверке пакета.
+
 Zot chart по умолчанию указывает v2.1.21. В профиле закреплён образ v2.1.24 для Linux amd64 по digest из официального пакета. Envoy Gateway использует Gateway API Standard v1.6.1 и собственные CRD релиза v1.10.1. OCI manifest чарта Envoy Gateway имеет digest `sha256:5f9c690878489c3560d841a73a9d1228ed6616bbb4e40844aee9a853e0fdee9a`. Скрипт сверяет SHA-256 полученного архивного слоя. [Образы Zot для Linux amd64](https://github.com/project-zot/zot/pkgs/container/zot-linux-amd64/versions)
 
 [CloudNativePG Helm](https://github.com/cloudnative-pg/charts) · [OpenBao Helm](https://openbao.org/docs/platform/k8s/helm/run/) · [Zot Helm](https://github.com/project-zot/helm-charts) · [Envoy Gateway Helm](https://gateway.envoyproxy.io/v1.10/install/install-helm/) · [VictoriaMetrics Operator Helm](https://docs.victoriametrics.com/helm/victoria-metrics-operator/) · [Kyverno Helm](https://github.com/kyverno/kyverno/tree/main/charts/kyverno)

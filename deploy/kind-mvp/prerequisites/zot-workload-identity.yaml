@@ -1,4 +1,4 @@
-# Complete Kind values for the pinned stock Zot chart.
+# Kind values for Zot. The acceptance role can only read the platform carrier.
 fullnameOverride: zot
 replicaCount: 1
 image:
@@ -196,6 +196,27 @@ configFiles:
                   "username": "vars.sa",
                   "groups": "['iori-registry-read']"
                 }
+              },
+              {
+                "issuer": "https://kubernetes.default.svc.cluster.local",
+                "audiences": ["https://zot.prt-zot.svc.cluster.local:5000/acceptance"],
+                "certificateAuthorityFile": "/etc/iory-kube-ca/ca.crt",
+                "claimMapping": {
+                  "variables": [
+                    { "name": "kube", "expression": "claims['kubernetes.io']" },
+                    { "name": "ns", "expression": "vars.kube.namespace" },
+                    { "name": "sa", "expression": "vars.kube.serviceaccount.name" }
+                  ],
+                  "validations": [
+                    { "expression": "claims.aud == ['https://zot.prt-zot.svc.cluster.local:5000/acceptance']", "message": "require exact test audience" },
+                    { "expression": "vars.ns == 'prt-zot' && vars.sa == 'zot-acceptance'", "message": "require the dedicated chart test account" },
+                    { "expression": "claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", "message": "require exact Kubernetes subject" },
+                    { "expression": "int(claims.exp) > int(claims.iat) && int(claims.exp) - int(claims.iat) <= 600", "message": "require a ten-minute test token lifetime" },
+                    { "expression": "vars.kube.pod.uid.matches('^[0-9a-f-]{36}$') && vars.kube.serviceaccount.uid.matches('^[0-9a-f-]{36}$')", "message": "require Pod and ServiceAccount identity" }
+                  ],
+                  "username": "vars.sa",
+                  "groups": "['iori-zot-acceptance']"
+                }
               }
             ]
           }
@@ -218,6 +239,7 @@ configFiles:
             "iori/system/iori-launch-init": {
               "policies": [
                 { "groups": ["iori-runtime", "iori-verifier", "iori-registry-read"], "actions": ["read"] },
+                { "groups": ["iori-zot-acceptance"], "actions": ["read"] },
                 { "groups": ["iori-platform-publisher"], "actions": ["read", "create", "update"] }
               ]
             }

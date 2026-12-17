@@ -27,6 +27,23 @@ const tokenEndpoint = "/iam/v1/token"
 
 var errTokenConfig = errors.New("invalid workload federation token configuration")
 
+type prepareTokenReason string
+
+const (
+	prepareTokenInputInvalid   prepareTokenReason = "exchange_input_invalid"
+	prepareTokenKanameRequest  prepareTokenReason = "kaname_request_failed"
+	prepareTokenKaname401      prepareTokenReason = "kaname_401"
+	prepareTokenKanameStatus   prepareTokenReason = "kaname_unexpected_status"
+	prepareTokenOAuthResponse  prepareTokenReason = "oauth_response_invalid"
+	prepareTokenAuthentication prepareTokenReason = "oauth_authentication_failed"
+	prepareTokenActorMismatch  prepareTokenReason = "actor_mismatch"
+	prepareTokenDeadline       prepareTokenReason = "credential_deadline"
+)
+
+func recordTokenExchangeFailure(ctx context.Context, reason prepareTokenReason) {
+	recordPrepareFailureDetail(ctx, prepareFailure{stage: prepareStageTokenExchange, tokenReason: reason})
+}
+
 // TokenAuthority authenticates one exact OAuth audience. The direct Kaname
 // authority also owns the restricted capability for presenting the verified JWT.
 type TokenAuthority interface {
@@ -141,28 +158,33 @@ func (c *TokenClient) Exchange(ctx context.Context, assertion []byte, expected T
 	if !jwsv1.ValidID(expected.ServiceAccountID) || !jwsv1.ValidID(expected.ClientID) || !jwsv1.ValidID(expected.AccountID) ||
 		!expected.Deadline.After(now) || expected.Deadline.After(expected.AssertionExpiresAt) ||
 		len(assertion) == 0 || len(assertion) > maxFederatedAssertionBytes {
+		recordTokenExchangeFailure(ctx, prepareTokenInputInvalid)
 		return access.ErrUnauthenticated
 	}
 	original := bytes.Clone(assertion)
 	defer clear(original)
 	if !tokenCompact.Match(original) {
+		recordTokenExchangeFailure(ctx, prepareTokenInputInvalid)
 		return access.ErrUnauthenticated
 	}
 
 	ctx, finish := context.WithDeadline(ctx, expected.Deadline)
 	defer finish()
 	requestCtx, finishRequest := context.WithTimeout(ctx, c.timeout)
-	reply, err := c.issueToken(requestCtx, original)
+	reply, reason, err := c.issueToken(requestCtx, original)
 	finishRequest()
 	if err != nil {
+		recordTokenExchangeFailure(ctx, reason)
 		return err
 	}
 	advertisedExpiry := time.Now().Add(reply.lifetime)
 	actor, err := c.authority.Authenticate(ctx, reply.bearer)
 	if ctx.Err() != nil {
+		recordTokenExchangeFailure(ctx, prepareTokenDeadline)
 		return access.ErrUnavailable
 	}
 	if err != nil {
+		recordTokenExchangeFailure(ctx, prepareTokenAuthentication)
 		if errors.Is(err, access.ErrUnauthenticated) {
 			return access.ErrUnauthenticated
 		}
@@ -172,6 +194,7 @@ func (c *TokenClient) Exchange(ctx context.Context, assertion []byte, expected T
 	if actor.SubjectID != "service_account:"+expected.ServiceAccountID || actor.ClientID != expected.ClientID ||
 		actor.AccountID != expected.AccountID || actor.Level != 0 || !actor.ExpiresAt.After(now) ||
 		actor.ExpiresAt.After(now.Add(tokenpolicy.MaxTokenTTL)) {
+		recordTokenExchangeFailure(ctx, prepareTokenActorMismatch)
 		return access.ErrUnauthenticated
 	}
 	requestDeadline, _ := ctx.Deadline()
@@ -179,6 +202,7 @@ func (c *TokenClient) Exchange(ctx context.Context, assertion []byte, expected T
 	ctx, cancel := context.WithDeadline(ctx, expiresAt)
 	defer cancel()
 	if ctx.Err() != nil {
+		recordTokenExchangeFailure(ctx, prepareTokenDeadline)
 		return access.ErrUnavailable
 	}
 	err = use(ctx, Credential{Actor: actor, Digest: sha256.Sum256([]byte(reply.bearer)), ExpiresAt: expiresAt})

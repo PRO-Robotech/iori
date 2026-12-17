@@ -289,27 +289,27 @@ func (o *DeliveryOwner) routeFor(ref workloaddelivery.Reference) (ProtectedReadR
 
 func (o *DeliveryOwner) readVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
 	ref workloaddelivery.Reference, keys []string) ([]string, error) {
-	values, stage, err := o.dispatchVersion(ctx, route, approval, credential, ref, keys)
+	values, detail, err := o.dispatchVersion(ctx, route, approval, credential, ref, keys)
 	if o.nativeDeployment && errors.Is(err, vaultpath.ErrObservationUnavailable) &&
 		ctx.Err() == nil && time.Until(credential.ExpiresAt) > vaultkv.MaxOperationTime {
 		// Refresh only an explicitly failed metadata check. The original
 		// OAuth exchange stays in scope. Revalidate the credential and sign
 		// a fresh attempt before the Guard observes the full approval again.
-		values, stage, err = o.dispatchVersion(ctx, route, approval, credential, ref, keys)
+		values, detail, err = o.dispatchVersion(ctx, route, approval, credential, ref, keys)
 	}
 	if err != nil {
-		recordPrepareFailure(ctx, stage)
+		recordPrepareFailureDetail(ctx, detail)
 	}
 	return values, err
 }
 
 func (o *DeliveryOwner) dispatchVersion(ctx context.Context, route ProtectedReadRoute, approval Approval, credential Credential,
-	ref workloaddelivery.Reference, keys []string) ([]string, prepareStage, error) {
+	ref workloaddelivery.Reference, keys []string) ([]string, prepareFailure, error) {
 	var values []string
-	stage := prepareStageCredentialRecheck
+	detail := prepareFailure{stage: prepareStageCredentialRecheck}
 	err := o.token.authority.WithOriginalCredential(ctx, credential.Actor, credential.Digest,
 		func(ctx context.Context) error { return ctx.Err() }, func(ctx context.Context, original []byte) error {
-			stage = prepareStageGuardProof
+			detail.stage = prepareStageGuardProof
 			attempt, err := uuid.NewRandom()
 			if err != nil {
 				return ErrApprovalUnavailable
@@ -333,15 +333,18 @@ func (o *DeliveryOwner) dispatchVersion(ctx context.Context, route ProtectedRead
 			if err != nil {
 				return ErrApprovalUnavailable
 			}
-			stage = prepareStageGuardDispatch
+			detail.stage = prepareStageGuardDispatch
+			started := time.Now()
+			detail.dispatch.remainingMS = remainingPrepareMS(ctx)
 			if o.nativeDeployment {
 				values, err = route.Client.DispatchNativeWorkload(ctx, request, proof, original, route.Signer)
 			} else {
 				values, err = route.Client.DispatchWorkload(ctx, request, proof, original)
 			}
+			detail.dispatch.elapsed = time.Since(started)
 			return err
 		})
-	return values, stage, err
+	return values, detail, err
 }
 
 // ConfirmWorkloadRead independently observes the live plan and the applied ACL

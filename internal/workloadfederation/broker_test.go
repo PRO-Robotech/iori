@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -138,8 +137,8 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 				profile, federation = federation, profile
 			}
 			used := false
-			failure := new(atomic.Pointer[prepareFailure])
-			ctx := context.WithValue(t.Context(), prepareFailureKey{}, failure)
+			diagnostic := new(prepareDiagnostic)
+			ctx := context.WithValue(t.Context(), prepareFailureKey{}, diagnostic)
 			err := broker.withApproval(ctx, approval.Query, profile, federation, nil,
 				func(_ context.Context, current DeliveryApproval, credential Credential) error {
 					if current.Approval != approval || reads != 2 {
@@ -164,8 +163,11 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 					err, used, exchanges, test.want, test.want == nil, wantExchanges)
 			}
 			var stage prepareStage
-			if got := failure.Load(); got != nil {
+			if got := diagnostic.failure.Load(); got != nil {
 				stage = got.stage
+				if test.observeStage != "" && got.approval != prepareStageClosingApproval {
+					t.Fatalf("nested failure was recorded during %q, want closing approval", got.approval)
+				}
 			}
 			if stage != test.wantStage {
 				t.Fatalf("got failure stage %q, want %q", stage, test.wantStage)

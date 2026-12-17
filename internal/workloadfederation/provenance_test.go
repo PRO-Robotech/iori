@@ -234,6 +234,7 @@ type provenanceFixture struct {
 	renderer                                                                              *deploymentrender.Renderer
 	images                                                                                *provenanceImageSource
 	beforeFence                                                                           func(context.Context) error
+	onKubeRead                                                                            func(string)
 	pod                                                                                   map[string]any
 	labels                                                                                map[string]string
 	projection                                                                            vaultgrant.AppliedProjection
@@ -372,6 +373,9 @@ func (f *provenanceFixture) config(t *testing.T) ApprovalObserverConfig {
 			provenanceOwner("Deployment", "worker-blue", f.replicaSetParentUID)),
 	}
 	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if f.onKubeRead != nil {
+			f.onKubeRead(r.URL.Path)
+		}
 		response, exists := responses[r.URL.Path]
 		if !exists || (f.forbidPodList && r.URL.Path == podList) || r.Header.Get("Authorization") != "Bearer read-only-kube" {
 			t.Errorf("unexpected Kubernetes request %s", r.URL.Path)

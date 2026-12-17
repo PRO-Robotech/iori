@@ -123,6 +123,7 @@ IMAGES = {
     55: (*V32_IMAGES, "iori-admin"),
     56: (*V32_IMAGES, "iori-admin"),
     57: (*V32_IMAGES, "iori-admin"),
+    58: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -164,6 +165,7 @@ NATIVE_COMPONENTS = {
     55: ("iori", "iori-launch", "iori-runtime-guard"),
     56: ("iori", "iori-launch", "iori-runtime-guard"),
     57: ("iori", "iori-launch", "iori-runtime-guard"),
+    58: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -410,6 +412,9 @@ def verify_site_assets(root, assets, checksums, version):
         chart = HELM_INVENTORY["kaname_installation_for_version"](version)
         require(checksums.get(chart) == HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart],
                 "release requires the pinned Kaname installation chart")
+    if version >= 58:
+        for path, expected_digest in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
+            require(checksums.get(path) == expected_digest, f"unexpected Kind chart digest: {path}")
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
                 f"unexpected release site asset metadata: {name}")

@@ -17,6 +17,19 @@ V54_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.13.tgz"
 V55_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.14.tgz"
 V56_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.15.tgz"
 V57_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.19.tgz"
+KIND_HOOK_CHARTS = {
+    f"{PREREQUISITES}/helm/openbao-0.30.8.tgz": "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b",
+    f"{PREREQUISITES}/helm/zot-0.1.124.tgz": "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965",
+    f"{PREREQUISITES}/helm/acceptance/openbao-0.30.8.tgz": "f796de69de03e0aa7ad9d4c817af325c5e8672c69dafc52598c2283ea451fa64",
+    f"{PREREQUISITES}/helm/acceptance/zot-0.1.124.tgz": "33eff390ebf0e71abb9916fbcd1dbd68db84b1c30b17374e2d74d93367f5706f",
+}
+V58_HELM_ADDITIONS = (
+    *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
+    "scripts/build-kind-hook-charts.py",
+    "scripts/test-kind-hook-charts.py",
+    "scripts/verify-kind-pki.py",
+    "scripts/test-verify-kind-pki.py",
+)
 V57_HELM_ADDITIONS = (
     f"{PREREQUISITES}/helm/bao-certificates/files/iori-base.yaml",
     "deploy/iori/tests/controller_issued.py",
@@ -99,6 +112,15 @@ def kind_runbook(document, revision, components, version):
         ]
         if kaname_charts != [chart]:
             raise ValueError("Kind instructions must install the pinned Kaname chart")
+    if version >= 58:
+        for service in ("openbao", "zot"):
+            archive, = (name.removeprefix(f"{PREREQUISITES}/") for name in KIND_HOOK_CHARTS
+                        if f"/acceptance/{service}-" in name)
+            matches = [line for line in commands if f" {service} helm/" in line]
+            if (len(matches) != 1 or f" {service} {archive} " not in matches[0]
+                    or '--set-string ioriAdapterImage="$IORI_ADAPTER_IMAGE"' not in matches[0]
+                    or (service == "zot" and '--set-string ioriCarrierImage="$IORI_CARRIER_IMAGE"' not in matches[0])):
+                raise ValueError(f"Kind instructions must install the pinned {service} acceptance chart")
     for variable, image in KIND_IMAGES.items():
         prefix = f"| `{variable}` | `iori/{image}@"
         body, count = re.subn(re.escape(prefix) + r"sha256:[a-f0-9]{64}` \|",
@@ -544,6 +566,8 @@ def helm_assets_for_version(version):
         assets = tuple(asset for asset in assets if asset not in V56_HELM_REMOVALS)
     if version >= 57:
         assets = tuple(asset for asset in assets if asset not in V57_HELM_REMOVALS) + V57_HELM_ADDITIONS
+    if version >= 58:
+        assets += V58_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

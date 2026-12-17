@@ -265,12 +265,19 @@ func TestNativeWorkloadGuardBindsSignedScopeAndOriginalCredential(t *testing.T) 
 
 type nativeTestRecorder struct {
 	*httptest.ResponseRecorder
-	challenge func(string)
+	challenge                   func(string)
+	readDeadline, writeDeadline time.Time
 }
 
-func (r *nativeTestRecorder) EnableFullDuplex() error          { return nil }
-func (r *nativeTestRecorder) SetReadDeadline(time.Time) error  { return nil }
-func (r *nativeTestRecorder) SetWriteDeadline(time.Time) error { return nil }
+func (r *nativeTestRecorder) EnableFullDuplex() error { return nil }
+func (r *nativeTestRecorder) SetReadDeadline(deadline time.Time) error {
+	r.readDeadline = deadline
+	return nil
+}
+func (r *nativeTestRecorder) SetWriteDeadline(deadline time.Time) error {
+	r.writeDeadline = deadline
+	return nil
+}
 func (r *nativeTestRecorder) WriteHeader(code int) {
 	if code == http.StatusEarlyHints {
 		r.challenge(r.Header().Get(nativeWorkloadChallengeHeader))

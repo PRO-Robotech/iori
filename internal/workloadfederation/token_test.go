@@ -33,6 +33,7 @@ const (
 type federatedTokenAuthority struct {
 	t         *testing.T
 	actor     access.Actor
+	err       error
 	source    context.Context
 	callCount int
 }
@@ -47,7 +48,7 @@ func (a *federatedTokenAuthority) Authenticate(ctx context.Context, token string
 		a.t.Error("ordinary admission received a changed OAuth credential")
 		return access.Actor{}, access.ErrUnauthenticated
 	}
-	return a.actor, nil
+	return a.actor, a.err
 }
 
 func (a *federatedTokenAuthority) Revalidate(ctx context.Context, actor access.Actor) error {
@@ -178,6 +179,60 @@ func TestWorkloadFederatedTokenChecksVerifiedActor(t *testing.T) {
 			})
 			if !errors.Is(err, access.ErrUnauthenticated) || admission.callCount != 1 {
 				t.Fatalf("verified actor mismatch returned %v", err)
+			}
+		})
+	}
+}
+
+func TestTokenExchangeRecordsFixedFailureReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name, assertion string
+		status          int
+		body            string
+		authError       error
+		wrongActor      bool
+		want            error
+		reason          prepareTokenReason
+	}{
+		{name: "input rejected before contacting Kaname", assertion: "malformed", want: access.ErrUnauthenticated, reason: "exchange_input_invalid"},
+		{name: "Kaname refused", status: http.StatusUnauthorized, want: access.ErrUnauthenticated, reason: "kaname_401"},
+		{name: "OAuth response rejected", status: http.StatusOK, body: `{}`, want: access.ErrUnavailable, reason: "oauth_response_invalid"},
+		{name: "OAuth authentication failed", status: http.StatusOK, body: federatedTestResponse, authError: access.ErrUnauthenticated,
+			want: access.ErrUnauthenticated, reason: "oauth_authentication_failed"},
+		{name: "authenticated actor mismatched", status: http.StatusOK, body: federatedTestResponse, wrongActor: true,
+			want: access.ErrUnauthenticated, reason: "actor_mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests atomic.Int32
+			client, authority, expected := federatedTokenFixture(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				requests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				if tc.status == 0 {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			authority.err = tc.authError
+			if tc.wrongActor {
+				authority.actor.ClientID = "other-client"
+			}
+			assertion := tc.assertion
+			if assertion == "" {
+				assertion = federatedTestAssertion
+			}
+			diagnostic := new(prepareDiagnostic)
+			ctx := context.WithValue(t.Context(), prepareFailureKey{}, diagnostic)
+			err := client.Exchange(ctx, []byte(assertion), expected, func(context.Context, Credential) error {
+				t.Fatal("failed exchange reached the callback")
+				return nil
+			})
+			if err != tc.want || (requests.Load() == 0) != (tc.status == 0) {
+				t.Fatalf("exchange returned %v and made %d requests", err, requests.Load())
+			}
+			if got := diagnostic.failure.Load(); got == nil || got.stage != prepareStageTokenExchange || got.tokenReason != tc.reason {
+				t.Fatalf("unexpected exchange diagnostic: %+v", got)
 			}
 		})
 	}

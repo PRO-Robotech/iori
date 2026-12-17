@@ -117,8 +117,7 @@ func applyVaultIntent(ctx context.Context, session profileSession, journal *clii
 		return mutationResult{}, errors.New("cannot report the Iori intent path")
 	}
 	policy, enabled := ctx.Value(vaultRecoveryPolicyKey{}).(vaultRecoveryPolicy)
-	action := journal.Record().Vault.Action
-	if enabled && (action == "create" || action == "update") {
+	if enabled {
 		return recoverVaultIntent(ctx, policy, session, journal, write, stderr)
 	}
 	return submitVaultIntent(ctx, session, journal, write, stderr, false)

@@ -220,7 +220,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
             "deploy/kind-mvp/prerequisites/kaname/patches/private-agent-socket.patch",
             "deploy/kind-mvp/prerequisites/kaname/templates/bao-private-agent.yaml",
         })
-        for version in (52, 53, 54, 55, 56, 57):
+        for version in (52, 53, 54, 55, 56, 57, 58):
             with self.subTest(version=version):
                 self.assertIn(KANAME_RUNTIME_BUILDER, inventory(version))
 
@@ -401,7 +401,20 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / name).write_bytes(data)
         self.metadata["siteAssets"][name]["sha256"] = hashlib.sha256(data).hexdigest()
 
+    def downgrade_to_v57(self):
+        self.assertEqual(self.metadata["version"], 58)
+        for asset in HELM_INVENTORY["V58_HELM_ADDITIONS"]:
+            (self.bundle / asset).unlink()
+            del self.metadata["siteAssets"][asset]
+        (self.bundle / "deploy/kind-mvp/prerequisites/helm/acceptance").rmdir()
+        runbook = HELM_INVENTORY["KIND_RUNBOOK"]
+        self.replace_site_asset(runbook, (self.bundle / runbook).read_bytes().replace(b" helm/acceptance/", b" helm/"))
+        self.metadata["version"] = 57
+        self.update_bundle()
+
     def downgrade_to_v56(self):
+        if self.metadata["version"] == 58:
+            self.downgrade_to_v57()
         self.assertEqual(self.metadata["version"], 57)
         self.restore_kaname_chart(V57_KANAME_INSTALLATION, V56_KANAME_INSTALLATION)
         runbook = HELM_INVENTORY["KIND_RUNBOOK"]
@@ -422,7 +435,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v55(self):
-        if self.metadata["version"] == 57:
+        if self.metadata["version"] >= 57:
             self.downgrade_to_v56()
         self.assertEqual(self.metadata["version"], 56)
         self.restore_kaname_chart(V56_KANAME_INSTALLATION, V55_KANAME_INSTALLATION)
@@ -1945,8 +1958,29 @@ class ReleaseComponentsTest(unittest.TestCase):
                 local = (doc.parent / link.split("#")[0]).resolve()
                 self.assertTrue(local.is_relative_to(self.bundle) and local.is_file(), link)
 
+    def test_v58_packages_hook_charts_and_uses_them_for_installation(self):
+        self.assertEqual(self.metadata["version"], 58)
+        self.assert_packaged_helm_assets(HELM_INVENTORY["V58_HELM_ADDITIONS"])
+        book = (self.bundle / HELM_INVENTORY["KIND_RUNBOOK"]).read_text()
+        for path, expected in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
+            self.assertEqual(hashlib.sha256((self.bundle / path).read_bytes()).hexdigest(), expected)
+            if "/acceptance/" in path:
+                self.assertIn(" helm/acceptance/" + Path(path).name + " ", book)
+
+    def test_v58_rejects_rechecksummed_test_hook_replacement(self):
+        chart = next(name for name in HELM_INVENTORY["KIND_HOOK_CHARTS"] if "/acceptance/" in name)
+        self.replace_site_asset(chart, (self.bundle / chart.replace("/acceptance/", "/")).read_bytes())
+        self.update_bundle()
+        self.assertIn("unexpected Kind chart digest", self.verify().stderr)
+
+    def test_v58_rejects_install_of_the_untested_chart(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        self.replace_site_asset(name, (self.bundle / name).read_bytes().replace(b" helm/acceptance/zot-", b" helm/zot-"))
+        self.update_bundle()
+        self.assertIn("pinned zot acceptance chart", self.verify().stderr)
+
     def test_v57_packages_the_new_chart_builder_and_patch(self):
-        self.assertEqual(self.metadata["version"], 57)
+        self.assertEqual(self.metadata["version"], 58)
         self.assertNotIn(V56_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertFalse((self.bundle / V56_KANAME_INSTALLATION).exists())
         rendered = self.render()
@@ -2805,7 +2839,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (58, "57", 57.0, True):
+        for version in (59, "58", 58.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -4356,7 +4390,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.metadata["version"], 53)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
+    def test_v58_signed_evidence_keeps_the_v57_component_set(self):
+        self.assertEqual(self.metadata["version"], 58)
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
     def test_v57_signed_evidence_keeps_the_v56_component_set(self):
+        self.downgrade_to_v57()
         self.assertEqual(self.metadata["version"], 57)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 

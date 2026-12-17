@@ -114,9 +114,8 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	}
 	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	approved, err := b.readApproval(ctx, query)
+	approved, err := b.readPrepareApproval(ctx, query, prepareStageOpeningApproval)
 	if err != nil {
-		recordPrepareFailure(ctx, prepareStageOpeningApproval)
 		return err
 	}
 	pod := PodBinding{
@@ -147,9 +146,8 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	ctx, cancelAssertions := context.WithDeadline(ctx, deadline)
 	defer cancelAssertions()
 	confirm := func(ctx context.Context, credential Credential, expiresAt time.Time) error {
-		current, err := b.readApproval(ctx, query)
+		current, err := b.readPrepareApproval(ctx, query, prepareStageClosingApproval)
 		if err != nil {
-			recordPrepareFailure(ctx, prepareStageClosingApproval)
 			return err
 		}
 		if current.Approval != approved.Approval || current.enrollmentExpiresAt != approved.enrollmentExpiresAt ||
@@ -178,6 +176,25 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		recordPrepareFailure(ctx, prepareStageTokenExchange)
 	}
 	return err
+}
+
+func (b *Broker) readPrepareApproval(ctx context.Context, query ApprovalQuery, stage prepareStage) (DeliveryApproval, error) {
+	diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic)
+	if !ok {
+		return b.readApproval(ctx, query)
+	}
+	ctx = context.WithValue(ctx, prepareApprovalKey{}, stage)
+	started := time.Now()
+	approval, err := b.readApproval(ctx, query)
+	if stage == prepareStageOpeningApproval {
+		diagnostic.openingApproval = time.Since(started)
+	} else {
+		diagnostic.closingApproval = time.Since(started)
+	}
+	if err != nil {
+		recordPrepareFailure(ctx, stage)
+	}
+	return approval, err
 }
 
 func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (DeliveryApproval, error) {

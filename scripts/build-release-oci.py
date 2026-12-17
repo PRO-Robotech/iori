@@ -15,7 +15,7 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-RELEASE_VERSION = 57
+RELEASE_VERSION = 58
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -248,6 +248,9 @@ def main():
     chart = HELM_INVENTORY["kaname_installation_for_version"](RELEASE_VERSION)
     if site[chart]["sha256"] != HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart]:
         raise ValueError("release requires the pinned Kaname installation chart")
+    for path, expected in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
+        if site[path]["sha256"] != expected:
+            raise ValueError(f"unexpected Kind chart digest: {path}")
     HELM_INVENTORY["verify_kaname_runtime_patch"](
         bundle / HELM_INVENTORY["KANAME_RUNTIME_BUILDER"], site[HELM_INVENTORY["KANAME_RUNTIME_PATCH"]]["sha256"],
     )

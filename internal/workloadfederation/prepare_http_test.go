@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -143,7 +144,7 @@ func TestPrepareProtectedHTTPSEmptyRequiresOwnerAuthorization(t *testing.T) {
 	}
 }
 
-func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
+func TestPrepareFailureDiagnosticUsesOnlyFixedFields(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
@@ -156,11 +157,17 @@ func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
 		stage              string
 		marked             bool
 		failOpenProjection bool
+		extra              map[string]any
 	}{
-		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "closing-projection", true, false},
-		{ErrApprovalDenied, http.StatusForbidden, "denied", "closing-projection", true, false},
-		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "prepare-unclassified", false, false},
-		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "opening-projection", false, true},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "closing-projection", true, false, nil},
+		{ErrApprovalDenied, http.StatusForbidden, "denied", "closing-projection", true, false, nil},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "prepare-unclassified", false, false, nil},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "opening-projection", false, true, nil},
+		{ErrApprovalUnavailable, http.StatusServiceUnavailable, "unavailable", "guard-dispatch", false, false,
+			map[string]any{"opening_approval_ms": float64(10), "closing_approval_ms": float64(12),
+				"dispatch_ms": float64(3), "dispatch_start_remaining_ms": float64(500)}},
+		{access.ErrUnauthenticated, http.StatusForbidden, "denied", "token-exchange", false, false,
+			map[string]any{"token_exchange_reason": "kaname_401"}},
 	} {
 		t.Run(test.stage+"/"+test.outcome, func(t *testing.T) {
 			query := brokerApproval().Query
@@ -205,6 +212,16 @@ func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
 					recordPrepareFailure(ctx, prepareStageClosingProjection)
 					recordPrepareFailure(ctx, prepareStageClosingFence)
 				}
+				switch prepareStage(test.stage) {
+				case prepareStageGuardDispatch:
+					diagnostic := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic)
+					diagnostic.openingApproval = 10 * time.Millisecond
+					diagnostic.closingApproval = 12 * time.Millisecond
+					recordPrepareFailureDetail(ctx, prepareFailure{stage: prepareStageGuardDispatch,
+						dispatch: prepareDispatchTiming{elapsed: 3 * time.Millisecond, remainingMS: 500}})
+				case prepareStageTokenExchange:
+					recordTokenExchangeFailure(ctx, prepareTokenKaname401)
+				}
 				return nil, nil, fmt.Errorf("%w: https://private.invalid/prepare?assertion=%s", test.err, req.FederationAssertion)
 			})
 			if response.Code != test.status || response.Body.String() != http.StatusText(test.status)+"\n" {
@@ -228,6 +245,7 @@ func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
 				"stage":         test.stage,
 				"outcome":       test.outcome,
 			}
+			maps.Copy(want, test.extra)
 			if !maps.Equal(event, want) {
 				t.Fatalf("unexpected Prepare diagnostic fields: want %v, got %v", want, event)
 			}

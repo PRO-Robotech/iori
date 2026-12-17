@@ -63,7 +63,7 @@ func tokenFormPrefix(audience string) string {
 	}.Encode() + "&assertion="
 }
 
-func (c *TokenClient) issueToken(ctx context.Context, assertion []byte) (tokenReply, error) {
+func (c *TokenClient) issueToken(ctx context.Context, assertion []byte) (tokenReply, prepareTokenReason, error) {
 	body := make([]byte, len(c.form)+len(assertion))
 	defer clear(body)
 	copy(body, c.form)
@@ -72,7 +72,7 @@ func (c *TokenClient) issueToken(ctx context.Context, assertion []byte) (tokenRe
 	copy(body[len(c.form):], assertion)
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenKanameRequest, access.ErrUnavailable
 	}
 	request.GetBody = nil
 	request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -80,38 +80,38 @@ func (c *TokenClient) issueToken(ctx context.Context, assertion []byte) (tokenRe
 	request.Header.Set("Cache-Control", "no-store")
 	response, err := c.http.Do(request)
 	if err != nil {
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenKanameRequest, access.ErrUnavailable
 	}
 	defer response.Body.Close()
 	if ctx.Err() != nil {
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenKanameRequest, access.ErrUnavailable
 	}
 	switch response.StatusCode {
 	case http.StatusUnauthorized:
-		return tokenReply{}, access.ErrUnauthenticated
+		return tokenReply{}, prepareTokenKaname401, access.ErrUnauthenticated
 	case http.StatusOK:
 	default:
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenKanameStatus, access.ErrUnavailable
 	}
 	contentType := response.Header.Values("Content-Type")
 	if len(contentType) != 1 || len(response.Header.Values("Content-Encoding")) != 0 ||
 		response.ContentLength > int64(maxTokenResponseBytes) {
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenOAuthResponse, access.ErrUnavailable
 	}
 	media, parameters, err := mime.ParseMediaType(contentType[0])
 	if err != nil || media != "application/json" || len(parameters) != 0 {
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenOAuthResponse, access.ErrUnavailable
 	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(maxTokenResponseBytes)+1))
 	defer clear(raw)
 	if err != nil || len(raw) > maxTokenResponseBytes || ctx.Err() != nil {
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenOAuthResponse, access.ErrUnavailable
 	}
 	reply, ok := parseTokenResponse(raw)
 	if !ok {
-		return tokenReply{}, access.ErrUnavailable
+		return tokenReply{}, prepareTokenOAuthResponse, access.ErrUnavailable
 	}
-	return reply, nil
+	return reply, "", nil
 }
 
 func parseTokenResponse(raw []byte) (tokenReply, bool) {

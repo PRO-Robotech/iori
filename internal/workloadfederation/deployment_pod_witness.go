@@ -14,9 +14,9 @@ import (
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 )
 
-// DeploymentPodWitnessReader uses the installed owner's read channel for one
-// exact Pod. It returns nil for an authoritatively missing CREATE witness and
-// an error for an uncertain read.
+// DeploymentPodWitnessReader uses the installed owner's read channel to fetch
+// fresh evidence of the immutable signed CREATE witness for one exact Pod.
+// It returns nil for an authoritative absence and an error for an uncertain read.
 type DeploymentPodWitnessReader interface {
 	ReadDeploymentPodWitness(ctx context.Context, installationID, clusterID, podUID string) ([]byte, error)
 }
@@ -48,10 +48,13 @@ type observedDeploymentPod struct {
 }
 
 func (o *DeploymentPodObserver) observeForDelivery(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
-	plan WorkloadProjectionQuery,
+	witness *launchadmission.DeploymentPodWitness,
 ) (*observedDeploymentPod, error) {
 	if o.witness != nil {
-		return o.observeWitness(ctx, query, approved, plan)
+		if witness == nil {
+			return nil, nil
+		}
+		return o.observeWitnessedPod(ctx, approved, *witness)
 	}
 	birth, err := o.Observe(ctx, query, approved)
 	if birth == nil || err != nil {
@@ -61,9 +64,9 @@ func (o *DeploymentPodObserver) observeForDelivery(ctx context.Context, query Ap
 		deploymentUID: string(birth.Deployment.UID)}, nil
 }
 
-func (o *DeploymentPodObserver) observeWitness(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
+func (o *DeploymentPodObserver) readWitness(ctx context.Context, query ApprovalQuery, approved *deploymentrender.ApprovedLaunch,
 	plan WorkloadProjectionQuery,
-) (*observedDeploymentPod, error) {
+) (*launchadmission.DeploymentPodWitness, error) {
 	scope := plan.Scope
 	raw, err := o.witness.Reader.ReadDeploymentPodWitness(ctx, scope.InstallationID, scope.ClusterID, query.PodUID)
 	if err != nil || ctx.Err() != nil {
@@ -74,6 +77,15 @@ func (o *DeploymentPodObserver) observeWitness(ctx context.Context, query Approv
 		!approved.IsDeployment(o.deployment.Name, witness.DeploymentUID) {
 		return nil, nil
 	}
+	return &witness, nil
+}
+
+func (o *DeploymentPodObserver) observeWitnessedPod(ctx context.Context, approved *deploymentrender.ApprovedLaunch,
+	witness launchadmission.DeploymentPodWitness,
+) (*observedDeploymentPod, error) {
+	if ctx.Err() != nil {
+		return nil, ErrApprovalUnavailable
+	}
 	// The signed final shape includes the injected material. VerifyPod also
 	// independently checks that material against the current approved launch.
 	candidate := witness.Candidate
@@ -81,7 +93,7 @@ func (o *DeploymentPodObserver) observeWitness(ctx context.Context, query Approv
 		Name: candidate.Query.ReplicaSetName, UID: kubeobserve.UID(candidate.Query.ReplicaSetUID)}
 	birth, err := o.pods.VerifyPersistedDeploymentPod(ctx, kubeobserve.PodProvenanceQuery{
 		Name: candidate.PodName, UID: kubeobserve.UID(candidate.PodUID), Owner: owner,
-		ServiceAccountName: scope.ApplicationID, ServiceAccountUID: kubeobserve.UID(witness.ServiceAccountUID),
+		ServiceAccountName: o.deployment.ServiceAccountName, ServiceAccountUID: kubeobserve.UID(witness.ServiceAccountUID),
 		FinalCreateDigest: candidate.ShapeDigest,
 	}, approved.VerifyPod)
 	if ctx.Err() != nil {

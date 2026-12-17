@@ -31,19 +31,28 @@ type nativeAdmission struct {
 
 func (h *WorkloadHandler) admitNative(ctx context.Context, w http.ResponseWriter, r *http.Request, original, proof string) (nativeAdmission, error) {
 	var out nativeAdmission
-	observation, stop := context.WithTimeout(ctx, workloaddelivery.MaxPrepareDuration)
-	defer stop()
-	metadata, err := h.native.verifier.VerifyObservationMetadata(time.Now(), proof)
+	openingStarted := time.Now()
+	metadata, err := h.native.verifier.VerifyObservationMetadata(openingStarted, proof)
 	if _, ok := h.matchRead(r, metadata.Endpoint(), metadata.Reference(), metadata.AttemptID(), metadata.Deadline()); err != nil || !ok {
 		return out, errIAMDenied
 	}
-	opening, cancel := context.WithDeadline(observation, metadata.Deadline())
-	guardtiming.Enter(opening, guardtiming.OpeningAuthentication)
+	openingDeadline := openingStarted.Add(vaultkv.MaxOperationTime)
+	if metadata.Deadline().Before(openingDeadline) {
+		openingDeadline = metadata.Deadline()
+	}
+	opening, cancel := context.WithDeadline(ctx, openingDeadline)
 	defer cancel()
+	if opening.Err() != nil {
+		return out, vaultkv.ErrUnavailable
+	}
+	guardtiming.Enter(opening, guardtiming.OpeningAuthentication)
 	selected, closeScope, err := h.native.open(opening, metadata)
 	out.close = closeScope
 	if err != nil {
 		return out, err
+	}
+	if opening.Err() != nil {
+		return out, vaultkv.ErrUnavailable
 	}
 	actor, err := selected.authority.Authenticate(opening, original)
 	if err != nil {
@@ -53,15 +62,21 @@ func (h *WorkloadHandler) admitNative(ctx context.Context, w http.ResponseWriter
 	token := vaultgrant.ProtectedToken{Actor: actor, Issuer: selected.authority.Issuer(),
 		Audience: selected.authority.Audience(), Digest: sha256.Sum256([]byte(original))}
 	first, err := h.native.verifier.VerifyObservation(time.Now(), proof, token)
-	if err != nil || opening.Err() != nil || !validCaller(r.TLS, h.config.CallerURI) {
+	if err != nil || opening.Err() != nil || !time.Now().Before(openingDeadline) || !validCaller(r.TLS, h.config.CallerURI) {
 		return out, errIAMDenied
 	}
 	cancel()
-	observe, expire := context.WithDeadline(observation, actor.ExpiresAt)
+	observationDeadline := time.Now().Add(workloaddelivery.MaxPrepareDuration)
+	if actor.ExpiresAt.Before(observationDeadline) {
+		observationDeadline = actor.ExpiresAt
+	}
+	observe, expire := context.WithDeadline(ctx, observationDeadline)
+	observationDeadline, _ = observe.Deadline()
 	guardtiming.Enter(observe, guardtiming.NativeObservation)
-	defer expire()
 	enrollmentExpiry, err := selected.observe(observe, first)
-	if err != nil || observe.Err() != nil || !validCaller(r.TLS, h.config.CallerURI) {
+	observationErr := observe.Err()
+	expire()
+	if err != nil || observationErr != nil || !time.Now().Before(observationDeadline) || !validCaller(r.TLS, h.config.CallerURI) {
 		return out, vaultkv.ErrUnavailable
 	}
 	if !time.Now().Before(enrollmentExpiry) {

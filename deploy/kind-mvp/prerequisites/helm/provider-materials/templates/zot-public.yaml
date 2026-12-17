@@ -39,6 +39,13 @@ data:
 apiVersion: v1
 kind: ServiceAccount
 metadata:
+  name: zot-acceptance
+  namespace: prt-zot
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
   name: zot
   namespace: prt-zot
 automountServiceAccountToken: false

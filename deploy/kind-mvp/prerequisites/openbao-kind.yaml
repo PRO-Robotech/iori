@@ -188,6 +188,10 @@ extraObjects:
                 matchLabels:
                   app.kubernetes.io/name: bao-certificates-verify
                   app.kubernetes.io/instance: bao-certificates
+            - podSelector:
+                matchLabels:
+                  app.kubernetes.io/name: openbao-server-test
+                  app.kubernetes.io/instance: openbao
             - namespaceSelector:
                 matchLabels:
                   kubernetes.io/metadata.name: prt-kaname

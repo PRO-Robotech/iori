@@ -4,7 +4,7 @@
 
 В новом Kind зарезервируйте `10.96.0.50` в Service CIDR и обеспечьте [разрешение имени Zot и TLS-доверие на узлах](README.md#pull-образов-приложения-по-идентичности-pod). Ссылки на образы и endpoint для токенов используют один HTTPS authority `zot.prt-zot.svc.cluster.local:5000`. Параметр `service` содержит DNS-имя без порта.
 
-Установите cert-manager и настройте OpenBao PKI для `zot-server` до установки этих релизов. `prereq` указывает на каталог `deploy/kind-mvp/prerequisites`. `IORI_ADAPTER_IMAGE` — закреплённый образ Iori Adapter из проверенного пакета.
+Установите cert-manager и настройте OpenBao PKI для `zot-server` до установки этих релизов. `prereq` указывает на каталог `deploy/kind-mvp/prerequisites`. `IORI_ADAPTER_IMAGE` и `IORI_CARRIER_IMAGE` — точные ссылки с digest для Iori Adapter и служебного образа запуска из одного пакета. В копии `helm/acceptance` заменены только два тестовых Pod. Состав, контрольные суммы и все команды приведены в [инструкции Kind](../../../docs/deployment/openbao-kind.md).
 
 ```bash
 helm install bao-certificates "$prereq/helm/bao-certificates" -n prt-zot --create-namespace --wait --timeout 10m \
@@ -13,14 +13,16 @@ helm install bao-certificates "$prereq/helm/bao-certificates" -n prt-zot --creat
 helm install zot-ca "$prereq/helm/provider-materials" -n prt-zot --create-namespace --wait \
   --set profile=zot-public
 
-helm install zot "$prereq/helm/zot-0.1.124.tgz" -n prt-zot --create-namespace --wait \
-  -f "$prereq/zot-workload-identity.yaml"
+helm install zot "$prereq/helm/acceptance/zot-0.1.124.tgz" -n prt-zot --create-namespace --wait \
+  -f "$prereq/zot-workload-identity.yaml" \
+  --set-string "ioriAdapterImage=$IORI_ADAPTER_IMAGE" --set-string "ioriCarrierImage=$IORI_CARRIER_IMAGE"
 ```
 
 Релиз `zot-ca` копирует из `prt-zot/bao-certificates-trust` только `zot-server.ca.crt` в `prt-zot/zot-ca` под именем `ca.crt`. Он также создаёт ServiceAccount `zot` с выключенным автоматическим монтированием токена и выдаёт `system:anonymous` штатную роль `system:service-account-issuer-discovery`. Роль разрешает GET двух публичных endpoint — discovery и JWKS. API server Kind должен допускать анонимную аутентификацию на этих путях. Zot использует системный ConfigMap `kube-root-ca.crt` для проверки HTTPS issuer `https://kubernetes.default.svc.cluster.local` и опубликованного в discovery `jwks_uri`. [Роль Kubernetes](https://github.com/kubernetes/kubernetes/blob/v1.36.0/plugin/pkg/auth/authorizer/rbac/bootstrappolicy/policy.go#L521-L532) · [Обнаружение issuer Kubernetes](https://v1-36.docs.kubernetes.io/docs/tasks/configure-pod-container/configure-service-account/#service-account-issuer-discovery)
 
 | Клиент | Точная audience JWT | Права Zot |
 | --- | --- | --- |
+| Приёмка Zot | `https://zot.prt-zot.svc.cluster.local:5000/acceptance` | Только чтение `iori/system/iori-launch-init`. Релиз `zot-ca` создаёт ServiceAccount `prt-zot/zot-acceptance` без автоматического монтирования токена. Для проверки манифеста Pod получает привязанный к нему JWT на 600 секунд. |
 | Kubelet/runtime | `https://zot.prt-zot.svc.cluster.local:5000/runtime` | Чтение своего `iori/apps/<accountId>--<applicationId>` и платформенного `iori/system/iori-launch-init`. |
 | Издатель приложения | `https://zot.prt-zot.svc.cluster.local:5000/publisher` | `read`, `create`, `update` своего репозитория. ServiceAccount `<accountId>--<applicationId>` принадлежит доверенному Pod в `prt-oci-publish`. |
 | Издатель carrier | `https://zot.prt-zot.svc.cluster.local:5000/platform-publisher` | `read`, `create`, `update` только `iori/system/iori-launch-init`. ServiceAccount `prt-zot/iori-launch-publisher`. |

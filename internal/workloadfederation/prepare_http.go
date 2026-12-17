@@ -42,10 +42,24 @@ const (
 )
 
 type prepareFailureKey struct{}
+type prepareApprovalKey struct{}
+
+type prepareDiagnostic struct {
+	failure                          atomic.Pointer[prepareFailure]
+	openingApproval, closingApproval time.Duration
+}
+
+type prepareDispatchTiming struct {
+	elapsed     time.Duration
+	remainingMS int64
+}
 
 type prepareFailure struct {
 	stage       prepareStage
+	approval    prepareStage
+	tokenReason prepareTokenReason
 	remainingMS int64
+	dispatch    prepareDispatchTiming
 }
 
 func remainingPrepareMS(ctx context.Context) int64 {
@@ -58,8 +72,14 @@ func remainingPrepareMS(ctx context.Context) int64 {
 // Only the HTTP Prepare request records a stage. Keep the first failure when
 // protected reads run concurrently.
 func recordPrepareFailure(ctx context.Context, stage prepareStage) {
-	if failure, ok := ctx.Value(prepareFailureKey{}).(*atomic.Pointer[prepareFailure]); ok {
-		failure.CompareAndSwap(nil, &prepareFailure{stage: stage, remainingMS: remainingPrepareMS(ctx)})
+	recordPrepareFailureDetail(ctx, prepareFailure{stage: stage})
+}
+
+func recordPrepareFailureDetail(ctx context.Context, detail prepareFailure) {
+	if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+		detail.approval, _ = ctx.Value(prepareApprovalKey{}).(prepareStage)
+		detail.remainingMS = remainingPrepareMS(ctx)
+		diagnostic.failure.CompareAndSwap(nil, &detail)
 	}
 }
 
@@ -116,8 +136,8 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
-	failure := new(atomic.Pointer[prepareFailure])
-	values, acknowledgement, err := prepare(context.WithValue(ctx, prepareFailureKey{}, failure), request)
+	diagnostic := new(prepareDiagnostic)
+	values, acknowledgement, err := prepare(context.WithValue(ctx, prepareFailureKey{}, diagnostic), request)
 	defer clear(values)
 	if err != nil || ctx.Err() != nil || values == nil || len(values) > 32 ||
 		(acknowledgement != nil) != (request.JobPrepareVersion == workloaddelivery.DurableJobPrepareVersion) {
@@ -129,12 +149,29 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 		}
 		http.Error(w, http.StatusText(status), status)
 		detail := prepareFailure{stage: prepareStageUnclassified, remainingMS: remainingPrepareMS(ctx)}
-		if recorded := failure.Load(); recorded != nil {
+		if recorded := diagnostic.failure.Load(); recorded != nil {
 			detail = *recorded
 		}
-		slog.Warn("Iori workload Prepare failed", "stage", string(detail.stage), "outcome", outcome,
+		fields := []any{"stage", string(detail.stage), "outcome", outcome,
 			"elapsed_ms", time.Since(started).Milliseconds(), "stage_remaining_ms", detail.remainingMS,
-			"request_remaining_ms", remainingPrepareMS(ctx))
+			"request_remaining_ms", remainingPrepareMS(ctx)}
+		if detail.approval != "" {
+			fields = append(fields, "approval", string(detail.approval))
+		}
+		if detail.tokenReason != "" {
+			fields = append(fields, "token_exchange_reason", string(detail.tokenReason))
+		}
+		if diagnostic.openingApproval > 0 {
+			fields = append(fields, "opening_approval_ms", diagnostic.openingApproval.Milliseconds())
+		}
+		if diagnostic.closingApproval > 0 {
+			fields = append(fields, "closing_approval_ms", diagnostic.closingApproval.Milliseconds())
+		}
+		if detail.stage == prepareStageGuardDispatch {
+			fields = append(fields, "dispatch_ms", detail.dispatch.elapsed.Milliseconds(),
+				"dispatch_start_remaining_ms", detail.dispatch.remainingMS)
+		}
+		slog.Warn("Iori workload Prepare failed", fields...)
 		return
 	}
 	prepared := make([]workloaddelivery.PreparedValue, len(values))

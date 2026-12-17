@@ -20,9 +20,11 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
 )
 
-// NativeWorkloadTimeout bounds observation and the closing read on one
-// Deployment workload connection.
-const NativeWorkloadTimeout = workloaddelivery.MaxPrepareDuration + vaultkv.MaxOperationTime
+const nativeWorkloadChallengeTimeout = vaultkv.MaxOperationTime + workloaddelivery.MaxPrepareDuration
+
+// NativeWorkloadTimeout bounds opening authentication, independent observation,
+// and the closing read on one Deployment workload connection.
+const NativeWorkloadTimeout = nativeWorkloadChallengeTimeout + vaultkv.MaxOperationTime
 
 const nativeWorkloadChallengeHeader = "Iori-Workload-Challenge"
 
@@ -42,11 +44,12 @@ func (c *Client) DispatchNativeWorkload(ctx context.Context, op workloadgrant.Re
 		return nil, vaultkv.ErrUnavailable
 	}
 	op.Keys = slices.Clone(op.Keys)
-	ctx, cancel := context.WithTimeout(ctx, NativeWorkloadTimeout)
+	started := time.Now()
+	ctx, cancel := context.WithDeadline(ctx, started.Add(NativeWorkloadTimeout))
 	defer cancel()
-	prepareDeadline := time.Now().Add(workloaddelivery.MaxPrepareDuration)
-	prepareTimer := time.AfterFunc(time.Until(prepareDeadline), cancel)
-	defer prepareTimer.Stop()
+	challengeDeadline := started.Add(nativeWorkloadChallengeTimeout)
+	challengeTimer := time.AfterFunc(time.Until(challengeDeadline), cancel)
+	defer challengeTimer.Stop()
 
 	bodyCtx, closeBody := context.WithCancel(ctx)
 	body := &nativeDispatchBody{ctx: bodyCtx, close: closeBody, ready: make(chan struct{})}
@@ -57,13 +60,13 @@ func (c *Client) DispatchNativeWorkload(ctx context.Context, op workloadgrant.Re
 			challenge := nativeWorkloadChallenge(header)
 			now := time.Now()
 			if status != http.StatusEarlyHints || challenge == "" || challenge == op.AttemptID ||
-				body.final.AttemptID != "" || ctx.Err() != nil || !now.Before(prepareDeadline) {
+				body.final.AttemptID != "" || ctx.Err() != nil || !now.Before(challengeDeadline) {
 				cancel()
 				return vaultkv.ErrUnavailable
 			}
 			final := nativeClosingOperation(ctx, op, challenge, now)
 			compact, err := signer.Sign(now, final)
-			if err != nil || !prepareTimer.Stop() || ctx.Err() != nil || !time.Now().Before(final.Deadline) {
+			if err != nil || !challengeTimer.Stop() || ctx.Err() != nil || !time.Now().Before(final.Deadline) {
 				cancel()
 				return vaultkv.ErrUnavailable
 			}

@@ -66,7 +66,7 @@ class ZotWorkloadIdentity(unittest.TestCase):
         self.assertEqual(set(bearer), {"realm", "service", "oidc"})
         self.assertEqual(bearer["realm"], f"https://{REGISTRY}/zot/auth/token")
         self.assertEqual(bearer["service"], REGISTRY.split(":")[0])
-        suffixes = {"runtime", "publisher", "platform-publisher", "verifier", "registry-read"}
+        suffixes = {"runtime", "publisher", "platform-publisher", "verifier", "registry-read", "acceptance"}
         oidc = bearer["oidc"]
         self.assertEqual(len(oidc), len(suffixes))
         profiles = {}
@@ -83,6 +83,13 @@ class ZotWorkloadIdentity(unittest.TestCase):
                                 for check in checks))
             profiles[suffix] = (mapping, checks)
         self.assertEqual(set(profiles), suffixes)
+        role, checks = profiles["acceptance"]
+        self.assertEqual(role["username"], "vars.sa")
+        self.assertEqual(role["groups"], "['iori-zot-acceptance']")
+        self.assertEqual(len(checks), 5)
+        self.assertIn("vars.ns == 'prt-zot' && vars.sa == 'zot-acceptance'", checks)
+        self.assertIn("claims.sub == 'system:serviceaccount:' + vars.ns + ':' + vars.sa", checks)
+        self.assertIn("int(claims.exp) > int(claims.iat) && int(claims.exp) - int(claims.iat) <= 600", checks)
         reader, checks = profiles["registry-read"]
         self.assertEqual(reader["username"], "vars.sa")
         self.assertEqual(reader["groups"], "['iori-registry-read']")
@@ -104,6 +111,7 @@ class ZotWorkloadIdentity(unittest.TestCase):
                 ]},
                 "iori/system/iori-launch-init": {"policies": [
                     {"groups": ["iori-runtime", "iori-verifier", "iori-registry-read"], "actions": ["read"]},
+                    {"groups": ["iori-zot-acceptance"], "actions": ["read"]},
                     {"groups": ["iori-platform-publisher"], "actions": ["read", "create", "update"]},
                 ]},
             },
@@ -159,7 +167,12 @@ class ZotWorkloadIdentity(unittest.TestCase):
             kyverno_base = ("iori-kyverno-zot-materials", chart, "-f", fixture)
             kyverno = (*kyverno_base, "-n", "prt-kyverno", "--set", "profile=kyverno,kyvernoWorkloadIdentity=true")
             supply(trust)
-            resources = {doc["kind"]: doc for doc in self.render(*args)}
+            docs = self.render(*args)
+            accounts = [doc for doc in docs if doc["kind"] == "ServiceAccount"]
+            self.assertEqual({a["metadata"]["name"] for a in accounts}, {"zot", "zot-acceptance"})
+            self.assertTrue(all(a["automountServiceAccountToken"] is False for a in accounts))
+            self.assertEqual(len(docs), 4)
+            resources = {doc["kind"]: doc for doc in docs if doc["metadata"]["name"] != "zot-acceptance"}
             self.assertEqual(set(resources), {"ClusterRoleBinding", "ConfigMap", "ServiceAccount"})
             ca = resources["ConfigMap"]
             self.assertEqual(ca["metadata"], {

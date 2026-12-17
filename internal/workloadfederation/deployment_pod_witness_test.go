@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/podshape"
@@ -115,7 +117,8 @@ func TestApprovalObserverChecksDeploymentPodWitness(t *testing.T) {
 				Reader: deploymentPodWitnessRead(func(_ context.Context, installationID, clusterID, podUID string) ([]byte, error) {
 					reads++
 					if installationID != cfg.Key.InstallationID || clusterID != cfg.ClusterID || podUID != f.query.PodUID {
-						t.Fatalf("unexpected witness locator %q %q %q", installationID, clusterID, podUID)
+						t.Errorf("unexpected witness locator %q %q %q", installationID, clusterID, podUID)
+						return nil, ErrApprovalUnavailable
 					}
 					if tc.unavailable {
 						return nil, errors.New("witness store unavailable")
@@ -141,6 +144,184 @@ func TestApprovalObserverChecksDeploymentPodWitness(t *testing.T) {
 				t.Fatalf("approved Pod returned different evidence: %#v", got)
 			}
 		})
+	}
+}
+
+func TestApprovalObserverJoinsDeploymentWitnessAndOpeningProjection(t *testing.T) {
+	public, signing, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name               string
+		wrongScope         bool
+		missingProjection  bool
+		unavailableWitness bool
+	}{
+		{name: "both confirmed"},
+		{name: "witness scope does not match", wrongScope: true},
+		{name: "opening projection missing", missingProjection: true},
+		{name: "missing projection does not hide unavailable witness", missingProjection: true, unavailableWitness: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProvenanceFixture(t)
+			f.forbidPodList = true
+			witness := witnessForDeploymentPod(t, f)
+			if tc.wrongScope {
+				witness.TargetID = "other-target"
+			}
+			signed, err := launchadmission.SignDeploymentPodWitness(witness, signing)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var projectionReads, kubeReads atomic.Int32
+			projectionStarted, witnessStarted := make(chan struct{}), make(chan struct{})
+			projectionReturned, witnessReturned := make(chan struct{}), make(chan struct{})
+			f.onKubeRead = func(path string) {
+				if projectionReads.Load() != 1 {
+					t.Errorf("live read %s escaped the ACL bracket", path)
+				}
+				select {
+				case <-projectionReturned:
+				default:
+					t.Errorf("live read %s began before the opening ACL returned", path)
+				}
+				select {
+				case <-witnessReturned:
+				default:
+					t.Errorf("live read %s began before the witness returned", path)
+				}
+				kubeReads.Add(1)
+			}
+			cfg := f.config(t)
+			cfg.ServiceAccountID, cfg.ClientID = witnessKanameServiceAccount, witnessKanameClient
+			cfg.Audit, cfg.AuditWebhook, cfg.PodCreator = nil, "", ""
+			cfg.Projection = workloadProjectionSourceFunc(func(ctx context.Context, query WorkloadProjectionQuery) (*WorkloadProjection, error) {
+				if projectionReads.Add(1) == 1 {
+					close(projectionStarted)
+					defer close(projectionReturned)
+					if err := waitForDeploymentWitnessRead(ctx, witnessStarted); err != nil {
+						return nil, err
+					}
+					if tc.missingProjection {
+						return nil, nil
+					}
+				} else if reads := kubeReads.Load(); reads != 10 {
+					t.Errorf("closing ACL began after %d live reads, want 10", reads)
+				}
+				return f.ReadWorkloadProjection(ctx, query)
+			})
+			cfg.PodWitness = &DeploymentPodWitnessConfig{PublicKey: public,
+				Reader: deploymentPodWitnessRead(func(ctx context.Context, _, _, _ string) ([]byte, error) {
+					close(witnessStarted)
+					defer close(witnessReturned)
+					if err := waitForDeploymentWitnessRead(ctx, projectionStarted); err != nil {
+						return nil, err
+					}
+					if tc.unavailableWitness {
+						if err := waitForDeploymentWitnessRead(ctx, projectionReturned); err != nil {
+							return nil, err
+						}
+						return nil, errors.New("witness unavailable")
+					}
+					return signed, nil
+				})}
+			observer, err := NewApprovalObserver(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			got, err := observer.ObserveDelivery(ctx, f.query)
+			allowed := !tc.wrongScope && !tc.missingProjection
+			wantProjections, wantKube := int32(1), int32(0)
+			if allowed {
+				wantProjections, wantKube = 2, 10
+			}
+			if (got != nil) != allowed || (err != nil) != tc.unavailableWitness ||
+				(tc.unavailableWitness && !errors.Is(err, ErrApprovalUnavailable)) || ctx.Err() != nil ||
+				projectionReads.Load() != wantProjections || kubeReads.Load() != wantKube {
+				t.Fatalf("approved=%t, error=%v, projections=%d, live reads=%d", got != nil, err, projectionReads.Load(), kubeReads.Load())
+			}
+		})
+	}
+}
+
+func TestApprovalObserverCancelsDeploymentWitnessAndOpeningProjection(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		projectionFail bool
+		witnessFail    bool
+	}{
+		{name: "projection failure cancels witness", projectionFail: true},
+		{name: "witness failure cancels projection", witnessFail: true},
+		{name: "request cancellation reaches both"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newProvenanceFixture(t)
+			f.onKubeRead = func(path string) { t.Errorf("unexpected live read %s", path) }
+			cfg := f.config(t)
+			cfg.ServiceAccountID, cfg.ClientID = witnessKanameServiceAccount, witnessKanameClient
+			cfg.Audit, cfg.AuditWebhook, cfg.PodCreator = nil, "", ""
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			projectionStarted, witnessStarted := make(chan struct{}), make(chan struct{})
+			var canceled atomic.Int32
+			waitForCancel := func(ctx context.Context) error {
+				<-ctx.Done()
+				canceled.Add(1)
+				return ctx.Err()
+			}
+			cancelRequest := !tc.projectionFail && !tc.witnessFail
+			cfg.Projection = workloadProjectionSourceFunc(func(ctx context.Context, _ WorkloadProjectionQuery) (*WorkloadProjection, error) {
+				close(projectionStarted)
+				if !tc.witnessFail {
+					if err := waitForDeploymentWitnessRead(ctx, witnessStarted); err != nil {
+						return nil, err
+					}
+				}
+				if tc.projectionFail {
+					return nil, errors.New("projection unavailable")
+				}
+				if cancelRequest {
+					cancel()
+				}
+				return nil, waitForCancel(ctx)
+			})
+			cfg.PodWitness = &DeploymentPodWitnessConfig{PublicKey: make(ed25519.PublicKey, ed25519.PublicKeySize),
+				Reader: deploymentPodWitnessRead(func(ctx context.Context, _, _, _ string) ([]byte, error) {
+					if err := waitForDeploymentWitnessRead(ctx, projectionStarted); err != nil {
+						return nil, err
+					}
+					close(witnessStarted)
+					if tc.witnessFail {
+						return nil, errors.New("witness unavailable")
+					}
+					return nil, waitForCancel(ctx)
+				})}
+			observer, err := NewApprovalObserver(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := observer.ObserveDelivery(ctx, f.query)
+			wantCanceled := int32(1)
+			var wantContextErr error
+			if cancelRequest {
+				wantCanceled, wantContextErr = 2, context.Canceled
+			}
+			if got != nil || !errors.Is(err, ErrApprovalUnavailable) || canceled.Load() != wantCanceled || ctx.Err() != wantContextErr {
+				t.Fatalf("approved=%t, error=%v, canceled reads=%d, request context error=%v", got != nil, err, canceled.Load(), ctx.Err())
+			}
+		})
+	}
+}
+
+func waitForDeploymentWitnessRead(ctx context.Context, started <-chan struct{}) error {
+	select {
+	case <-started:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
