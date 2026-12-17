@@ -98,10 +98,12 @@ true
 {{- $projection := .Values.vaultProjection -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $wal := .Values.walOwner | default dict -}}
-{{- if not (and (eq $namespace "prt-iori") .Values.api.enabled .Values.api.database.kindGenesis $wal.enabled
-                 (hasKey ($wal.allowedCallers | default dict) "proxy")
+{{- if not (include "iori.vaultProjectionProofInProxy" .) -}}
+  {{- fail "vaultProjection requires the prt-iori/iori Kind release with the native API, proof listener and WAL owner in iori-proxy" -}}
+{{- end -}}
+{{- if not (and (hasKey ($wal.allowedCallers | default dict) "proxy")
                  (hasKey ($wal.allowedCallers | default dict) "projectionReconciler")) -}}
-  {{- fail "vaultProjection requires the native Kind API and both pinned projection callers in walOwner.allowedCallers" -}}
+  {{- fail "vaultProjection requires the pinned proxy and projectionReconciler WAL callers" -}}
 {{- end -}}
 {{- if not (and (regexMatch `^([^@[:space:]]+/)?iori-vault-projection-owner@sha256:[a-f0-9]{64}$` $projection.image)
                  (regexMatch `^[a-f0-9]{40}$` $projection.sourceRevision)) -}}

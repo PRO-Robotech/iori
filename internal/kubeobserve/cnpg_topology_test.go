@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/walauthority"
 )
@@ -96,11 +97,15 @@ func TestCNPGTopologyReadsExactLiveObjects(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = reader.Close() })
+			transport := reader.client.Transport.(*http.Transport)
+			if transport.MaxConnsPerHost != 8 || transport.MaxIdleConnsPerHost != transport.MaxConnsPerHost ||
+				transport.IdleConnTimeout != 30*time.Second {
+				t.Fatal("WAL snapshots must reuse the bounded Kubernetes connection pool")
+			}
 			var canceled atomic.Int32
 			if test.overlap {
 				var started atomic.Int32
 				allStarted := make(chan struct{})
-				transport := reader.client.Transport
 				reader.client.Transport = materialTestTransport(func(req *http.Request) (*http.Response, error) {
 					if started.Add(1) == int32(len(objects)) {
 						close(allStarted)

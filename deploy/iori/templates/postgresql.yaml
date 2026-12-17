@@ -235,6 +235,9 @@ spec:
     {{- end }}
     parameters:
       log_connections: "authentication,authorization"
+      # This cluster uses physical streaming. The optional local flush marker
+      # requires replica, while remote durability still requires WALAdmission.
+      wal_level: "replica"
     {{- with .synchronous }}
     synchronous: {{ toYaml . | nindent 6 }}
     {{- end }}

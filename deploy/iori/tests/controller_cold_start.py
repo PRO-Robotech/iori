@@ -20,7 +20,7 @@ CONFIG = {
     "iori": {
         "accountId": "acc0123456789abcdefg", "controllerId": "sva0123456789abcdefg",
         "privateAudience": issued.IORI_ORIGIN,
-        "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api-private", "controller"),
+        "connection": issued.peer(issued.IORI_ORIGIN, "spiffe://iori-kind.local/owners/iori-api", "controller"),
         "federatedCredential": issued.federation(),
     },
 }

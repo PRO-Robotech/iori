@@ -125,6 +125,11 @@ ASSIGNMENT_RETRY_ERRORS = {
     b"Iori request transport is unavailable",
     b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)",
 }
+REVISION_MUTATION_BUDGET = 180
+REVISION_RETRY_DELAYS = (2, 5, 10, 20)
+REVISION_INTENT_PREFIX = b"Iori intent file "
+REVISION_INTENT_PATH = re.compile(rb"/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+[A-Za-z0-9_.-]+\.intent\.json")
+REVISION_DEPENDENCY_UNAVAILABLE = b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)"
 STATUS_TRANSPORT_ERRORS = {
     b"Iori request transport is unavailable",
     b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)",
@@ -137,6 +142,31 @@ CONSOLE_FAILURES = {
     b"Iori request failed (HTTP 429, RATE_LIMITED)": "Iori rate limited the console action",
     b"Iori TLS certificate verification failed": "console could not verify the Iori TLS certificate",
     b"invalid Iori revision status": "Iori returned an invalid revision status to the console",
+}
+REVISION_FAILURES = {
+    **CONSOLE_FAILURES,
+    b"Iori Vault credential verification failed": "console could not verify the active Iori Vault credential",
+    b"Iori request failed (HTTP 400, INVALID_PRECONDITION)": "Iori rejected an invalid revision write precondition (HTTP 400)",
+    b"Iori request failed (HTTP 400, SPEC_INVALID)": "Iori rejected the revision specification (HTTP 400)",
+    b"Iori request failed (HTTP 400, REFERENCE_UNAVAILABLE_TO_TARGET)": "Iori rejected an unavailable revision binding (HTTP 400)",
+    b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)": "Iori could not find the revision write target (HTTP 404)",
+    b"Iori request failed (HTTP 409, IDEMPOTENCY_CONFLICT)": "Iori rejected the original revision idempotency key (HTTP 409)",
+    b"Iori request failed (HTTP 409, SPEC_CONFLICT)": "Iori rejected the original revision write precondition (HTTP 409)",
+    b"Iori intent has a recorded terminal conflict (IDEMPOTENCY_CONFLICT)": "the saved revision intent has an idempotency conflict",
+    b"Iori intent has a recorded terminal conflict (SPEC_CONFLICT)": "the saved revision intent has a write precondition conflict",
+    b"Iori intent origin or Kaname identity does not match": "the saved revision intent has a different origin or identity",
+    b"Iori intent target or stable request body does not match": "the saved revision intent has a different target or request body",
+    b"cannot reconstruct the original Iori declaration": "the original revision declaration could not be reconstructed",
+    b"Iori intent file does not exist": "the saved revision intent is missing",
+    b"Iori intent file already exists. Use resume or a new path": "the revision intent filename was already in use",
+    b"invalid or unsupported Iori intent record": "the revision intent was invalid or unsupported",
+    b"Iori intent needs a private regular file in a protected directory": "the revision intent file was unsafe",
+    b"cannot access or durably update the Iori intent file": "Iori could not durably access or update the revision intent",
+    b"attached console intent refers outside the current session": "the revision intent source was outside the console session",
+    b"The attached console uses files in the current session only.": "the revision intent file was outside the console session",
+    b"Iori mutation outcome is unknown": "Iori did not confirm the outcome of the revision write",
+    b"Iori request transport is unavailable": "the Iori revision write transport was unavailable",
+    b"Iori request canceled": "the Iori revision write request was canceled",
 }
 WAITING_STATES = {
     "unassigned", "handoff", "fence_plan_changed", "waiting_first_report", "first_report_overdue",
@@ -154,6 +184,39 @@ class StatusUnavailable(AcceptanceFailure):
 
 class AssignmentUnavailable(AcceptanceFailure):
     """A saved assignment can be replayed after a classified temporary failure."""
+
+
+class RevisionUnavailable(AcceptanceFailure):
+    """A complete Iori dependency failure with a confirmed revision intent."""
+
+    def __init__(self, intent_path):
+        super().__init__("Iori revision write dependency unavailable (HTTP 503)")
+        self.intent_path = intent_path
+
+
+def revision_reply_lines(body, expected_intent):
+    frame_error = "unrecognized or incomplete Iori revision write console reply"
+    require(body.endswith(b"\n"), frame_error)
+    lines = body[:-1].split(b"\n")
+    path = None
+    resuming = expected_intent.startswith("/")
+    if lines[0].startswith(REVISION_INTENT_PREFIX):
+        path = lines.pop(0)[len(REVISION_INTENT_PREFIX):]
+        # The CLI reports the resolved journal path only once it applies the stored request.
+        match = path if resuming else path.rsplit(b"/", 1)[-1]
+        require(REVISION_INTENT_PATH.fullmatch(path) and match == expected_intent.encode(),
+                "Iori revision write reported a different or invalid intent path")
+    if len(lines) == 1 or (len(lines) == 2 and REQUEST_ID_NOTICE.fullmatch(lines[1])):
+        failure = lines[0]
+        if failure == REVISION_DEPENDENCY_UNAVAILABLE:
+            require(path is not None, "Iori revision write dependency unavailable without a saved intent notice (HTTP 503)")
+            raise RevisionUnavailable(path.decode("ascii"))
+        if failure in REVISION_FAILURES:
+            raise AcceptanceFailure(REVISION_FAILURES[failure])
+    require(len(lines) == 1 and lines[0].startswith(b"{") and lines[0].endswith(b"}"), frame_error)
+    # A resume may read the saved operation instead of issuing ReplaceSpec.
+    require(path is not None or resuming, "Iori revision write did not report the saved intent")
+    return lines
 
 
 def check_assignment_failure(lines):
@@ -288,9 +351,10 @@ class AdminStream:
             require(chunk, "CLI closed before the expected reply")
             self.buffer.extend(chunk)
 
-    def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False):
+    def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False, revision_intent=None):
         frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
-        lines = frame[:-len(b"iori> ")].splitlines()
+        body = frame[:-len(b"iori> ")]
+        lines = body.splitlines() if revision_intent is None else revision_reply_lines(body, revision_intent)
         if assignment_write:
             check_assignment_failure(lines)
         if notices is not None:
@@ -485,9 +549,9 @@ def verify_installed_certificates(items):
         references.add((ns, ref["name"]))
         leaves.add((ns, name))
         outputs.add((ns, spec["secretName"]))
-        if (ns, name) == ("prt-observability", "iori-victoria-operator-validation"):
-            require(ref["name"] == "bao-victoria-webhook", "Victoria webhook issuer differs")
-            continue
+        if ns == "prt-observability":
+            require(name == "tls-victoria-operator-webhook-server" and ref["name"] == "bao-victoria-webhook" and
+                    spec["secretName"] == "iori-victoria-operator-validation", "Victoria webhook identity differs")
         usage = set(spec.get("usages", ())) & {"client auth", "server auth"}
         role = {frozenset(): "signer", frozenset({"server auth"}): "server",
                 frozenset({"client auth"}): "client", frozenset({"client auth", "server auth"}): "peer"}[frozenset(usage)]
@@ -520,6 +584,40 @@ class Acceptance:
         require(operation is None or isinstance(operation, dict), "invalid operation response")
         require(not receipt.get("error") and not (operation or {}).get("error"), "user command returned an error")
         return receipt
+
+    def write_revision(self, console, phase, *args, intent, timeout):
+        self.phase(phase)
+        deadline = time.monotonic() + REVISION_MUTATION_BUDGET
+        deadline_error = "Iori revision write exceeded its time budget"
+        command = (*args, "--intent-file", intent)
+        retries = len(REVISION_RETRY_DELAYS)
+        for attempt in range(retries + 1):
+            self.ensure_sign_in(console, PORTALS, deadline=deadline)
+            send_timeout = min(15, seconds_left(deadline, deadline_error))
+            if attempt:
+                print(f"CHECK resume the saved revision intent after HTTP 503 ({attempt}/{retries})", flush=True)
+            console.command(*command, timeout=send_timeout)
+            try:
+                receipt = console.reply(timeout=min(timeout, seconds_left(deadline, deadline_error)),
+                                        revision_intent=intent)
+            except RevisionUnavailable as error:
+                if attempt == retries:
+                    raise AcceptanceFailure(
+                        f"Iori revision write dependency unavailable after {retries} resume attempts (HTTP 503)"
+                    ) from None
+                delay = REVISION_RETRY_DELAYS[attempt]
+                require(seconds_left(deadline, deadline_error) > delay,
+                        "Iori revision write cannot fit another retry within its time budget (HTTP 503)")
+                time.sleep(delay)
+                intent = error.intent_path
+                command = ("resume", "--intent-file", intent)
+                continue
+            seconds_left(deadline, deadline_error)
+            operation, revision = receipt.get("operation"), receipt.get("revision")
+            require(isinstance(operation, dict) and operation.get("done") is True and "error" not in operation
+                    and "error" not in receipt and isinstance(revision, str) and re.fullmatch(r"[1-9][0-9]*", revision),
+                    "invalid Iori revision write receipt")
+            return revision
 
     def assign_initial_environment(self, console, account, project_id, app, env):
         try:
@@ -673,10 +771,8 @@ class Acceptance:
         spec = ("--env", env, "--spec", "spec.yaml")
         valid = self.command(console, "validate the worker specification and image", "spec", "validate", *spec)
         require(valid["valid"] is True, "invalid worker specification")
-        saved = self.command(console, "deploy the first revision", "deploy", *spec,
-                             "--intent-file", "deploy.intent.json", timeout=100)
-        revision = saved["revision"]
-        require(re.fullmatch(r"[1-9][0-9]*", revision), "invalid first revision")
+        revision = self.write_revision(console, "deploy the first revision", "deploy", *spec,
+                                       intent="deploy.intent.json", timeout=100)
         self.observe(console, env, revision)
 
         self.phase("verify the Deployment, workload identity, and available replica")
@@ -776,9 +872,8 @@ class Acceptance:
         spec = ("--env", env, "--spec", "bindings.yaml")
         valid = self.command(console, "validate the pinned bindings", "spec", "validate", *spec)
         require(valid["valid"] is True, "invalid worker bindings")
-        saved = self.command(console, "deploy the revision with pinned bindings", "deploy", *spec,
-                             "--intent-file", "bound.intent.json", timeout=110)
-        revision = saved["revision"]
+        revision = self.write_revision(console, "deploy the revision with pinned bindings", "deploy", *spec,
+                                       intent="bound.intent.json", timeout=110)
         require(int(revision) == int(first) + 1, "the bound revision was not committed")
         self.observe(console, env, revision)
         self.verify_delivery(account, app, env, revision, image)
@@ -788,10 +883,10 @@ class Acceptance:
                                    *target, "--binding", grant["bindingId"])
             require(receipt["status"] == "REVOKED" and receipt["bindingId"] == grant["bindingId"],
                     "unexpected revocation receipt")
-        rollback = self.command(console, "roll back to the worker without bindings", "rollback", "--env", env,
-                                "--to", first, "--intent-file", "revert.intent.json", timeout=105)
-        require(int(rollback["revision"]) == int(revision) + 1, "rollback did not create a new revision")
-        self.observe(console, env, rollback["revision"])
+        rollback = self.write_revision(console, "roll back to the worker without bindings", "rollback", "--env", env,
+                                       "--to", first, intent="revert.intent.json", timeout=105)
+        require(int(rollback) == int(revision) + 1, "rollback did not create a new revision")
+        self.observe(console, env, rollback)
 
     def verify_delivery(self, account, app, env, revision, image):
         self.phase("verify delivery identity and version 1 consumption")

@@ -21,18 +21,17 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 	}
 	defer f.Close()
 	type certificate struct {
-		CertificateName     string   `yaml:"certificateName"`
-		Authority           string   `yaml:"authority"`
-		DNS                 []string `yaml:"dnsNames"`
-		URIs                []string `yaml:"uris"`
-		IPs                 []string `yaml:"ipAddresses"`
-		Name                string   `yaml:"commonName"`
-		Usage               string   `yaml:"usage"`
-		Dual                bool     `yaml:"controlPlane"`
-		Algorithm           string   `yaml:"algorithm"`
-		Secret              string   `yaml:"secretName"`
-		Persistent          bool     `yaml:"persistent"`
-		OperatorCertificate bool     `yaml:"operatorCertificate"`
+		CertificateName string   `yaml:"certificateName"`
+		Authority       string   `yaml:"authority"`
+		DNS             []string `yaml:"dnsNames"`
+		URIs            []string `yaml:"uris"`
+		IPs             []string `yaml:"ipAddresses"`
+		Name            string   `yaml:"commonName"`
+		Usage           string   `yaml:"usage"`
+		Dual            bool     `yaml:"controlPlane"`
+		Algorithm       string   `yaml:"algorithm"`
+		Secret          string   `yaml:"secretName"`
+		Persistent      bool     `yaml:"persistent"`
 	}
 	var inventory map[string]struct {
 		Certificates map[string]certificate `yaml:"certificates"`
@@ -71,7 +70,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		} else if role.operatorRSA {
 			algorithm = "RSA"
 		}
-		if c.Algorithm != algorithm || c.OperatorCertificate != (role.name == "victoria-webhook") {
+		if c.Algorithm != algorithm {
 			t.Errorf("unexpected private key algorithm for %s", role.name)
 		}
 		if c.Persistent != (strings.HasPrefix(role.name, "d5-") || role.codeSigning || role.ed25519 || role.authority == "proxy-client" || role.authority == "projection-client" || role.name == "kaname-server" || role.name == "kaname-bootstrap-signer" || role.name == "openbao-server") {
@@ -79,6 +78,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 		}
 		expectedSecret := map[string]string{
 			"cnpg-webhook":      "cnpg-webhook-cert",
+			"victoria-webhook":  "iori-victoria-operator-validation",
 			"kyverno-admission": "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair",
 			"kyverno-cleanup":   "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair",
 		}[role.name]

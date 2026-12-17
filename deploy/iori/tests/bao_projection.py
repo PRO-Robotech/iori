@@ -14,6 +14,11 @@ class BaoProjectionTests(BaoOAuthTests):
     def projection_values(self):
         return self.install_vault_fixture()
 
+    def test_v2_requires_the_kind_proxy_topology(self):
+        self.render({"vaultProjection": {"enabled": True}}, release="iori", server=False,
+                    expected="vaultProjection requires the prt-iori/iori Kind release with the native API, "
+                             "proof listener and WAL owner in iori-proxy")
+
     def test_v2_projections_use_cert_manager_and_controller_readback(self):
         values = self.projection_values()
         self.server.requests.clear()

@@ -88,8 +88,7 @@ class BaoCertificateRenderTests(unittest.TestCase):
             with self.subTest(namespace=namespace):
                 docs = self.render(namespace)
                 certificates = {name: doc["spec"] for (kind, name), doc in docs.items() if kind == "Certificate"}
-                managed = {cert["certificateName"]: (role, cert) for role, cert in profile["certificates"].items()
-                           if not cert.get("operatorCertificate")}
+                managed = {cert["certificateName"]: (role, cert) for role, cert in profile["certificates"].items()}
                 self.assertEqual(set(certificates), set(managed))
                 for name, (role, cert) in managed.items():
                     spec = certificates[name]
@@ -463,6 +462,25 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertNotIn("PRIVATE KEY-----", output.stdout)
         return objects
 
+    def test_staging_certificate_names_preserve_consumer_secret_names(self):
+        objects = self.render_operator("iori-release-authority", "release-authority", "prt-iori-release",
+                                       "helm/release-authority/values.yaml", "--set-string", "registryAddress=172.18.0.2")
+        certs = {o["metadata"]["name"]: o["spec"] for o in objects if o["kind"] == "Certificate"}
+        self.assertEqual(len(certs), 9)
+        for role in ("staging", "admission", "artifacts", "build-client"):
+            ca = certs[f"tls-iori-release-{role}-ca"]
+            self.assertTrue(ca["isCA"])
+            self.assertEqual(ca["secretName"], f"iori-{role}-ca")
+        for name, (secret, usage) in {
+            "tls-iori-release-zot-server": ("zot-tls", "server auth"),
+            "tls-kube-apiserver-to-iori-admission-client": ("iori-apiserver-client", "client auth"),
+            "tls-iori-build-to-zot-client": ("iori-build-client", "client auth"),
+            "tls-iori-build-signer": ("iori-build-signing", "code signing"),
+            "tls-iori-release-signer": ("iori-release-signing", "code signing"),
+        }.items():
+            self.assertEqual(certs[name]["secretName"], secret)
+            self.assertEqual(set(certs[name]["usages"]), {"digital signature", usage})
+
     def test_operator_webhooks_use_only_their_namespaced_openbao_issuers(self):
         for ns in ("prt-kyverno", "prt-cnpg", "prt-observability"):
             with self.subTest(namespace=ns):
@@ -476,9 +494,6 @@ class BaoCertificateRenderTests(unittest.TestCase):
                     identity = issuer["auth"]["kubernetes"]
                     self.assertEqual(identity["serviceAccountRef"]["name"], "bao-" + role)
                     self.assertEqual(identity["role"], "bao-" + role)
-                    if ns == "prt-observability":
-                        self.assertFalse(any(k in ("Job", "Certificate") for k, _ in profile))
-                        continue
                     leaf = profile["Certificate", request["certificateName"]]["spec"]
                     self.assertEqual(leaf["secretName"], request["secretName"])
                     self.assertEqual(leaf["issuerRef"]["name"], "bao-" + role)
@@ -541,25 +556,48 @@ class BaoCertificateRenderTests(unittest.TestCase):
         self.assertEqual(len(pairs), 2)
         self.assertEqual(pairs, {d["spec"]["secretName"] for (kind, _), d in certs.items() if kind == "Certificate"})
 
-    def test_stock_victoria_has_one_leaf_for_the_pinned_sans_without_a_local_issuer(self):
-        docs = self.render_operator("iori-victoria-operator", "victoria-metrics-operator-0.69.0.tgz",
-                                    "prt-observability", "victoria-operator.yaml")
-        self.assertFalse(any(d["kind"] in ("Issuer", "ClusterIssuer") for d in docs))
-        certificate, = [d for d in docs if d["kind"] == "Certificate"]
-        profile = self.inventory["prt-observability"]["certificates"]["victoria-webhook"]
-        self.assertTrue(profile["operatorCertificate"])
-        self.assertEqual(certificate["metadata"]["name"], profile["certificateName"])
-        leaf = certificate["spec"]
-        self.assertEqual(leaf["dnsNames"], profile["dnsNames"])
-        self.assertEqual(leaf["duration"], "24h")
-        self.assertEqual(leaf["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
-                                             "name": "bao-victoria-webhook"})
+    def test_victoria_admission_matches_the_pinned_chart_with_a_named_server_certificate(self):
+        ns = "prt-observability"
+        name = "tls-victoria-operator-webhook-server"
+        args = ("iori-victoria-operator", "victoria-metrics-operator-0.69.0.tgz", ns)
+        docs = self.render_operator(*args, "victoria-operator.yaml")
+        self.assertFalse(any(d["kind"] in ("Issuer", "ClusterIssuer", "Certificate") for d in docs))
+        certs = self.render(ns)
+        leaf = certs["Certificate", name]["spec"]
+        self.assertEqual(leaf["privateKey"]["algorithm"], "RSA")
+        self.assertEqual(leaf["privateKey"]["size"], 2048)
         self.assertEqual(leaf["secretName"], "iori-victoria-operator-validation")
-        settings = yaml.safe_load((CHART.parents[1] / "victoria-operator.yaml").read_text())["admissionWebhooks"]
-        unused = "unused-with-cert-manager"
-        self.assertEqual(settings["tls"], dict.fromkeys(("caCert", "cert", "key"), unused))
-        for marker in (unused, b64encode(unused.encode()).decode()):
-            self.assertNotIn(marker, str(docs))
+        self.assertEqual(leaf["duration"], "24h")
+        self.assertTrue(any(kind == "Job" for kind, _ in certs))
+
+        # Reference the built-in webhook rules from this exact chart version.
+        # Public placeholders keep the upstream helper from minting a key in the test.
+        values = yaml.safe_load((CHART.parents[1] / "victoria-operator.yaml").read_text())
+        for key in ("extraArgs", "extraVolumes", "extraVolumeMounts", "extraObjects"):
+            del values[key]
+        values["admissionWebhooks"] = {
+            "enabled": True, "certManager": {
+                "enabled": True, "issuer": leaf["issuerRef"], "cert": {"duration": "24h"},
+            },
+            "keepTLSSecret": False, "tls": dict.fromkeys(("caCert", "cert", "key"), "unused-with-cert-manager"),
+        }
+        with TemporaryDirectory() as directory:
+            baseline = Path(directory) / "stock.yaml"
+            baseline.write_text(yaml.safe_dump(values))
+            stock = self.render_operator(*args, baseline)
+        certificate, = [d for d in stock if d["kind"] == "Certificate"]
+        for field in ("dnsNames", "duration", "issuerRef", "secretName"):
+            self.assertEqual(certificate["spec"][field], leaf[field])
+        stock.remove(certificate)
+        webhook, = [d for d in stock if d["kind"] == "ValidatingWebhookConfiguration"]
+        self.assertEqual(len(webhook["webhooks"]), 27)
+        for key in ("cert-manager.io/inject-ca-from", "certmanager.k8s.io/inject-ca-from"):
+            webhook["metadata"]["annotations"][key] = f"{ns}/{name}"
+        def indexed(objects):
+            result = {(obj["kind"], obj["metadata"]["name"]): obj for obj in objects}
+            self.assertEqual(len(result), len(objects))
+            return result
+        self.assertEqual(indexed(docs), indexed(stock))
 
 
 if __name__ == "__main__":

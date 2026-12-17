@@ -2,6 +2,7 @@
 """Render the Kind CloudNativePG release with its complete public SQL bootstrap."""
 
 from base64 import b64encode
+from copy import deepcopy
 from hashlib import sha256
 import json
 import re
@@ -123,7 +124,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.assertEqual(postgres["synchronous"], yaml.safe_load(PROFILE.read_text())["postgresql"]["synchronous"])
         self.assertEqual(spec["instances"], 2)
         self.assert_postgres_certificate_access(spec, ORDER_LOGINS)
-        self.assertEqual(postgres["parameters"], {"log_connections": "authentication,authorization"})
+        self.assertEqual(postgres["parameters"], {"log_connections": "authentication,authorization", "wal_level": "replica"})
 
     def test_kind_install_keeps_every_public_bootstrap_contract_and_wal_fence(self):
         self.install_closed_wal_admission()
@@ -265,7 +266,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
             "metadata": {"name": "bao-certificates-trust", "namespace": fixture.NAMESPACE, "uid": fixture.UID},
             "data": {f"{authority}.ca.crt": PUBLIC_PEM for authority in (
                 "backend-servers", "openbao-server", "kaname-server", "d5-reference-client",
-                "d5-lease-client", "d5-binding-client", "wal-client",
+                "d5-lease-client", "d5-binding-client", "proxy-client",
             )},
         }, "bao-certificates")
         scope = ["iori-mvp", "fixture", fixture.UID, "account-fixture", "project-fixture",
@@ -317,8 +318,18 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         config = next(doc for (kind, resource), doc in docs.items()
                       if kind == "ConfigMap" and resource.startswith(name + "-config-"))
         self.assertEqual(json.loads(config["data"]["config.json"])["allowedCallers"], callers)
-        callers["leaseManager"]["spkiSha256"] = "f" * 64
-        self.render(values, release=name, expected="WAL pin or SPIFFE URI differs from the installed D5 client for leaseManager")
+        pod = docs["Deployment", name]["spec"]["template"]["spec"]
+        material = next(volume for volume in pod["volumes"] if volume["name"] == "material")
+        files = self.projected_files(material["projected"]["sources"])
+        self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
+        self.assertEqual(files["client-ca.crt"], ("configMap", "bao-certificates-trust", "proxy-client.ca.crt"))
+        for field, wrong_value in (("spkiSha256", "f" * 64),
+                                   ("uri", callers["leaseManager"]["uri"].replace("iori-kind.local", "fixture.test"))):
+            with self.subTest(field=field):
+                changed = deepcopy(values)
+                changed["walOwner"]["allowedCallers"]["leaseManager"][field] = wrong_value
+                self.render(changed, release=name,
+                            expected="WAL pin or SPIFFE URI differs from the installed D5 client for leaseManager")
 
     def test_database_order_roles_installer_and_adapters_use_separate_certificates(self):
         resources = self.install_kind_database()
@@ -488,6 +499,8 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         files = {item["path"]: source["name"] for projection in sources
                  for source in projection.values() for item in source["items"]}
         config = json.loads(docs["ConfigMap", files["config.json"]]["data"]["config.json"])
+        self.assertEqual(config["wal"]["owner"]["origin"], "https://iori-wal-owner.prt-iori.svc.cluster.local")
+        self.assertEqual(config["wal"]["owner"]["peerUri"], "spiffe://iori-kind.local/owners/iori-proxy")
         return config, files
 
 

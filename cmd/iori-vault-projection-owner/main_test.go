@@ -79,6 +79,47 @@ func TestReconcileWakeupCoalescesAndKeepsPeriodicPass(t *testing.T) {
 	})
 }
 
+func TestReconcileWakeupUsesPreviousPassCompletion(t *testing.T) {
+	const initialPassDuration = 3 * time.Second
+	for _, test := range []struct {
+		name     string
+		interval time.Duration
+		wakeAt   time.Duration
+		passAt   time.Duration
+	}{
+		{"idle wakeup", 30 * time.Second, 10 * time.Second, 10 * time.Second},
+		{"wakeup during minimum delay", 30 * time.Second, reconcileWakeupDelay / 2, reconcileWakeupDelay},
+		{"periodic pass before minimum delay", time.Second, 500 * time.Millisecond, time.Second},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stop := context.WithCancel(t.Context())
+				defer stop()
+				wakeups := make(chan struct{}, 1)
+				start := time.Now()
+				var passes []time.Duration
+				err := reconcileLoop(ctx, test.interval, func(context.Context) error {
+					passes = append(passes, time.Since(start))
+					if len(passes) == 1 {
+						time.Sleep(initialPassDuration)
+						go func() {
+							time.Sleep(test.wakeAt)
+							wakeups <- struct{}{}
+						}()
+					} else {
+						stop()
+					}
+					return nil
+				}, func(err error) { t.Error(err) }, "", wakeups)
+				want := []time.Duration{0, initialPassDuration + test.passAt}
+				if err != nil || !slices.Equal(passes, want) {
+					t.Fatalf("reconciliation starts = %v, want %v (%v)", passes, want, err)
+				}
+			})
+		})
+	}
+}
+
 func TestReconcileKnownSettlementRetriesOnceBeforeRegularInterval(t *testing.T) {
 	const interval = 30 * time.Second
 	for _, test := range []struct {

@@ -42,31 +42,29 @@
 {{- $usageSuffixes := dict "client auth" "-client" "server auth" "-server" "code signing" "-signer" "" "-signer" -}}
 {{- range $inventoryNamespace, $inventoryProfile := $inventory -}}
   {{- range $role, $cert := $inventoryProfile.certificates -}}
-    {{- if not $cert.operatorCertificate -}}
-      {{- $location := printf "bao-certificates inventory %s/%s" $inventoryNamespace $role -}}
-      {{- $name := required (printf "%s requires certificateName" $location) $cert.certificateName -}}
-      {{- if not (and (kindIs "string" $name) (le (len $name) 253) (regexMatch `^tls-[a-z0-9]+(-[a-z0-9]+)+$` $name)) -}}
-        {{- fail (printf "%s certificateName must be a lowercase DNS name with the tls- prefix" $location) -}}
-      {{- end -}}
-      {{- $usage := get $cert "usage" -}}
-      {{- if not (and (kindIs "string" $usage) (hasKey $usageSuffixes $usage)) -}}
-        {{- fail (printf "%s usage must be client auth, server auth, code signing, or empty for digital signature" $location) -}}
-      {{- end -}}
-      {{- if and (hasKey $cert "controlPlane") (not (kindIs "bool" $cert.controlPlane)) -}}
-        {{- fail (printf "%s controlPlane must be a boolean" $location) -}}
-      {{- end -}}
-      {{- if and $cert.controlPlane (ne $usage "server auth") -}}
-        {{- fail (printf "%s controlPlane requires server auth and adds client auth" $location) -}}
-      {{- end -}}
-      {{- $suffix := ternary "-peer" (get $usageSuffixes $usage) (default false $cert.controlPlane) -}}
-      {{- if not (hasSuffix $suffix $name) -}}
-        {{- fail (printf "%s certificateName %q must end in %s for its usages and controlPlane" $location $name $suffix) -}}
-      {{- end -}}
-      {{- if hasKey $certificateLocations $name -}}
-        {{- fail (printf "%s certificateName %q is also used by %s" $location $name (get $certificateLocations $name)) -}}
-      {{- end -}}
-      {{- $_ := set $certificateLocations $name $location -}}
+    {{- $location := printf "bao-certificates inventory %s/%s" $inventoryNamespace $role -}}
+    {{- $name := required (printf "%s requires certificateName" $location) $cert.certificateName -}}
+    {{- if not (and (kindIs "string" $name) (le (len $name) 253) (regexMatch `^tls-[a-z0-9]+(-[a-z0-9]+)+$` $name)) -}}
+      {{- fail (printf "%s certificateName must be a lowercase DNS name with the tls- prefix" $location) -}}
     {{- end -}}
+    {{- $usage := get $cert "usage" -}}
+    {{- if not (and (kindIs "string" $usage) (hasKey $usageSuffixes $usage)) -}}
+      {{- fail (printf "%s usage must be client auth, server auth, code signing, or empty for digital signature" $location) -}}
+    {{- end -}}
+    {{- if and (hasKey $cert "controlPlane") (not (kindIs "bool" $cert.controlPlane)) -}}
+      {{- fail (printf "%s controlPlane must be a boolean" $location) -}}
+    {{- end -}}
+    {{- if and $cert.controlPlane (ne $usage "server auth") -}}
+      {{- fail (printf "%s controlPlane requires server auth and adds client auth" $location) -}}
+    {{- end -}}
+    {{- $suffix := ternary "-peer" (get $usageSuffixes $usage) (default false $cert.controlPlane) -}}
+    {{- if not (hasSuffix $suffix $name) -}}
+      {{- fail (printf "%s certificateName %q must end in %s for its usages and controlPlane" $location $name $suffix) -}}
+    {{- end -}}
+    {{- if hasKey $certificateLocations $name -}}
+      {{- fail (printf "%s certificateName %q is also used by %s" $location $name (get $certificateLocations $name)) -}}
+    {{- end -}}
+    {{- $_ := set $certificateLocations $name $location -}}
     {{- $pkiKeys = append $pkiKeys (printf "%s.ca.crt" $cert.authority) | uniq -}}
     {{- if hasSuffix "-postgres" $cert.authority -}}
       {{- $pkiKeys = append $pkiKeys (printf "%s.anchor.crt" $cert.authority) | uniq -}}
@@ -218,7 +216,6 @@ spec:
         role: {{ $identity }}
         serviceAccountRef:
           name: {{ $identity }}
-{{- if not $certificate.operatorCertificate }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -245,7 +242,7 @@ spec:
   privateKey:
     algorithm: {{ $certificate.algorithm | default "ECDSA" }}
     {{- if ne (default "ECDSA" $certificate.algorithm) "Ed25519" }}
-    size: 256
+    size: {{ ternary 2048 256 (eq (default "ECDSA" $certificate.algorithm) "RSA") }}
     {{- end }}
     encoding: PKCS8
     rotationPolicy: {{ if $certificate.persistent }}Never{{ else }}Always{{ end }}
@@ -270,9 +267,6 @@ spec:
   uris: {{ toYaml . | nindent 4 }}
   {{- end }}
 {{- end }}
-{{- end }}
-{{- /* The stock Victoria operator chart creates and waits on its own Certificate. */}}
-{{- if ne $namespace "prt-observability" }}
 ---
 {{ if $publications -}}
 {{ range $publications -}}
@@ -400,4 +394,3 @@ spec:
                     - key: tls.crt
                       path: {{ $role }}.crt
               {{- end }}
-{{- end }}

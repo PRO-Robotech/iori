@@ -9,9 +9,8 @@ import proxy as fixture
 
 
 MOUNT = "/var/run/iori/workload-observation"
-SAMPLE_URI = "spiffe://fixture.test/controller/sample"
-CONTROLLER_URI = "spiffe://fixture.test/controller/evidence"
-API_URI = "spiffe://fixture.test/api/evidence"
+CONTROLLER_URI = fixture.CONTROLLER_TO_PROXY_URI
+API_URI = fixture.API_TO_PROXY_URI
 
 
 class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
@@ -20,7 +19,7 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         self.enable_workload_guard(values)
         configs = {
             "version": 1,
-            "sampler": {"callerUris": [SAMPLE_URI]},
+            "sampler": {"callerUris": [CONTROLLER_URI]},
             "readback": {"callerUris": [API_URI, CONTROLLER_URI]},
         }
         values["proxy"]["workloadObservation"] = {
@@ -38,18 +37,20 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         profile, *sources = volume["projected"]["sources"]
         material = docs["ConfigMap", profile["configMap"]["name"]]["data"]
         self.assert_installed_postgres(material, sources, "workload-readback", "readback.dsn", MOUNT)
+        files = self.projected_files(sources)
+        self.assert_tls_aliases(files, "tls-iori-proxy-server", "sampler", "readback")
+        self.assertEqual({name for kind, name, _ in files.values() if kind == "secret"}, {
+            "tls-iori-proxy-server", fixture.PROXY_POSTGRES_CERTIFICATE,
+        })
         installed = json.loads(material["config.json"])
         self.assertEqual(installed["database"], {"dsnFile": f"{MOUNT}/readback.dsn", "caFile": f"{MOUNT}/postgres-ca.crt"})
         self.assertEqual(installed["fenceConfigFile"], "/var/run/iori/workload-fence-readback/config.json")
         self.assertEqual(installed["workloadGuardConfigFile"], "/var/run/iori/vault-workload-route/config.json")
         for role, service, port, port_name, peers in (
-            ("sampler", "iori-workload-observer", 17443, "workload-sample", [SAMPLE_URI]),
+            ("sampler", "iori-workload-observer", 17443, "workload-sample", [CONTROLLER_URI]),
             ("readback", "iori-workload-readback", 18443, "workload-status", [API_URI, CONTROLLER_URI]),
         ):
-            leaf = "workload-observer" if role == "sampler" else "workload-readback"
-            self.assertIn({"secret": {"name": f"tls-{leaf}", "items": [
-                {"key": "tls.crt", "path": role + ".crt"}, {"key": "tls.key", "path": role + ".key"},
-            ]}}, sources)
+            self.assertEqual(files[role + "-client-ca.crt"], ("configMap", "bao-certificates-trust", "proxy-client.ca.crt"))
             self.assertNotIn(role + ".key", material)
             listener = installed[role]
             self.assertEqual(listener["callerUris"], peers)
@@ -80,24 +81,29 @@ class WorkloadObservationRenderTests(fixture.ProxyRenderTests):
         binding = docs["ClusterRoleBinding", "iori-workload-observer"]
         self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "iori-proxy", "namespace": fixture.NAMESPACE}])
 
-    def test_observer_requires_installed_fence_guard_db_and_distinct_peers(self):
+    def test_observer_requires_installed_fence_guard_db_and_exact_peers(self):
         values = self.observation_values()
         missing_guard = deepcopy(values)
         missing_guard["proxy"]["workloadGuard"]["enabled"] = False
-        del missing_guard["walOwner"]["allowedCallers"]["vaultWorkloadGuard"]
-        del missing_guard["proxy"]["fence"]["readers"]["workloadGuard"]
         self.render(missing_guard, release="iori", expected="requires the native workload guard and installation fence")
 
         wrong_db = deepcopy(values)
         wrong_db["proxy"]["workloadObservation"]["database"] = {"connectionSecret": "iori-workload-fence-reader-connection"}
         self.render(wrong_db, release="iori", expected="uses installed PostgreSQL certificates")
 
-        reused = deepcopy(values)
-        observer = reused["proxy"]["workloadObservation"]
-        cfg = json.loads(observer["configurationJSON"])
-        cfg["readback"]["callerUris"][0] = SAMPLE_URI
-        observer["configurationJSON"] = json.dumps(cfg)
-        self.render(reused, release="iori", expected="requires distinct sampler and readback identities")
+        for listener, callers in (
+            ("sampler", [API_URI]),
+            ("readback", [CONTROLLER_URI, CONTROLLER_URI]),
+            ("readback", [API_URI, CONTROLLER_URI.replace("iori-kind.local", "fixture.test")]),
+        ):
+            with self.subTest(listener=listener, callers=callers):
+                wrong_peer = deepcopy(values)
+                observer = wrong_peer["proxy"]["workloadObservation"]
+                cfg = json.loads(observer["configurationJSON"])
+                cfg[listener]["callerUris"] = callers
+                observer["configurationJSON"] = json.dumps(cfg)
+                self.render(wrong_peer, release="iori",
+                            expected="requires the installed controller sampler and API and controller readback callers")
 
         inline = deepcopy(values)
         inline["proxy"]["workloadObservation"]["materialFiles"] = {"sampler.key": "fixture-private-key"}

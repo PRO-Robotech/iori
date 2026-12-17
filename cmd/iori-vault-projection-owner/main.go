@@ -87,6 +87,7 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		default:
 		}
 		reconcileErr := reconcile(ctx)
+		finishedAt := time.Now()
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -106,14 +107,14 @@ func reconcileLoop(ctx context.Context, interval time.Duration, reconcile func(c
 		if fastRetry {
 			delay = min(delay, reconcileWakeupDelay)
 		}
-		if !waitForReconcile(ctx, delay, wakeups) {
+		if !waitForReconcile(ctx, delay, finishedAt, wakeups) {
 			return nil
 		}
 	}
 	return nil
 }
 
-func waitForReconcile(ctx context.Context, interval time.Duration, wakeups <-chan struct{}) bool {
+func waitForReconcile(ctx context.Context, interval time.Duration, finishedAt time.Time, wakeups <-chan struct{}) bool {
 	periodic := time.NewTimer(interval)
 	defer periodic.Stop()
 	select {
@@ -123,8 +124,12 @@ func waitForReconcile(ctx context.Context, interval time.Duration, wakeups <-cha
 		return true
 	case <-wakeups:
 	}
-	// Even a burst of hints cannot cause back-to-back full reconciliations.
-	coalesce := time.NewTimer(reconcileWakeupDelay)
+	// Bound the wakeup rate using the previous pass's completion time.
+	remaining := time.Until(finishedAt.Add(reconcileWakeupDelay))
+	if remaining <= 0 {
+		return ctx.Err() == nil
+	}
+	coalesce := time.NewTimer(remaining)
 	defer coalesce.Stop()
 	select {
 	case <-ctx.Done():

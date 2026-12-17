@@ -36,12 +36,11 @@ prt-observability:
   peerTrust: []
   certificates:
     victoria-webhook:
-      # Victoria's Helm chart uses this name for both the Certificate and Secret.
-      certificateName: iori-victoria-operator-validation
+      certificateName: tls-victoria-operator-webhook-server
+      secretName: iori-victoria-operator-validation
       authority: victoria-webhook
       usage: server auth
       algorithm: RSA
-      operatorCertificate: true
       dnsNames:
         - iori-victoria-operator
         - iori-victoria-operator.prt-observability

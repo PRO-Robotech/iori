@@ -112,7 +112,7 @@ def bao_values(cold=False):
 def status_peer(service):
     return {
         "origin": f"https://iori-workload-{service}.{NAMESPACE}.svc.cluster.local",
-        "peerUri": f"spiffe://iori/workload-{service}/server",
+        "peerUri": "spiffe://iori-kind.local/owners/iori-proxy",
         "tls": {
             "caFile": f"{MATERIAL}/workload-status-ca.crt",
             "certificateFile": f"{MATERIAL}/workload-{service}-client.crt",
@@ -305,8 +305,13 @@ class AssignmentControllerStatusTests(unittest.TestCase):
             for path in ("token", "identity-token", "deployment-token", "effect-token")
         ])
         self.assertEqual({item["secret"]["name"] for item in sources if "secret" in item}, {
-            "tls-controller", "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client", "tls-native-admission",
-            "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client", "tls-workload-owner",
+            "tls-controller", "tls-iori-controller-to-proxy-client", "tls-native-admission", "tls-workload-owner",
+        })
+        shared = [item["secret"] for item in sources
+                  if item.get("secret", {}).get("name") == "tls-iori-controller-to-proxy-client"]
+        self.assertEqual({(item["key"], item["path"]) for source in shared for item in source["items"]}, {
+            (f"tls.{ext}", f"{alias}.{ext}") for ext in ("crt", "key")
+            for alias in ("controller-wal", "controller-plan-policy", "workload-observer-client", "workload-readback-client")
         })
         self.assertIn({"secret": {"name": "tls-workload-owner",
                                   "items": [{"key": "tls.key", "path": "workload-owner.seed"}]}}, sources)
@@ -336,7 +341,7 @@ class AssignmentControllerStatusTests(unittest.TestCase):
         self.render(values, error="must use the published Kaname origin, CA and SPKI")
         values = bao_values()
         values["walOwner"]["allowedCallers"]["assignmentController"]["spkiSha256"] = "f" * 64
-        self.render(values, error="requires the installed WAL owner and issued controller-wal caller pin")
+        self.render(values, error="requires the installed WAL owner and issued controller-to-proxy caller pin")
         values = bao_values()
         edit_config(values, lambda c, _: c["proofs"]["keys"][0].update(publicKey="F" * 42 + "A"))
         self.render(values, error="verification key must match the issued signing key")
@@ -367,7 +372,7 @@ class AssignmentControllerStatusTests(unittest.TestCase):
             ("direct proxy port", lambda status: status["readback"].update(origin=status["readback"]["origin"] + ":18443"),
              "requires its exact installed endpoint"),
             ("wildcard peer", lambda status: status["observer"].update(peerUri="spiffe://iori/workload-observer/*"), "requires its exact installed endpoint"),
-            ("proxy for both roles", lambda status: status["readback"].update(peerUri=status["observer"]["peerUri"]), "requires its exact installed endpoint"),
+            ("foreign API identity", lambda status: status["readback"].update(peerUri="spiffe://iori-kind.local/owners/iori-api"), "requires its exact installed endpoint"),
             ("unmounted key", lambda status: status["observer"]["tls"].update(keyFile="/var/run/foreign/key"), "requires its exact installed endpoint"),
         )
         for name, modify, error in cases:

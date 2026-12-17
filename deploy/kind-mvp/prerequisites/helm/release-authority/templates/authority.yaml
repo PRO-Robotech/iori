@@ -2,7 +2,7 @@
   {{- fail "install iori-release-authority in the separate prt-iori-release namespace" -}}
 {{- end -}}
 {{- if hasKey .Values "publisherHTPasswd" -}}
-  {{- fail "publisherHTPasswd has been removed; use the iori-build-client Certificate" -}}
+  {{- fail "publisherHTPasswd has been removed; use the tls-iori-build-to-zot-client Certificate" -}}
 {{- end -}}
 {{- if not (regexMatch `^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)[0-9.]+$` .Values.registryAddress) -}}
   {{- fail "the staging registry requires a private IPv4 address" -}}
@@ -19,7 +19,7 @@ spec:
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: iori-{{ $name }}-ca
+  name: tls-iori-release-{{ $name }}-ca
   namespace: prt-iori-release
 spec:
   secretName: iori-{{ $name }}-ca
@@ -40,12 +40,18 @@ spec:
   ca:
     secretName: iori-{{ $name }}-ca
 {{- end }}
+{{- $certificateNames := dict
+    "zot-tls" "tls-iori-release-zot-server"
+    "iori-apiserver-client" "tls-kube-apiserver-to-iori-admission-client"
+    "iori-build-signing" "tls-iori-build-signer"
+    "iori-release-signing" "tls-iori-release-signer"
+    "iori-build-client" "tls-iori-build-to-zot-client" -}}
 {{- range $name, $kind := dict "zot-tls" "staging" "iori-apiserver-client" "admission" "iori-build-signing" "artifacts" "iori-release-signing" "artifacts" "iori-build-client" "build-client" }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: {{ $name }}
+  name: {{ get $certificateNames $name }}
   namespace: prt-iori-release
 spec:
   secretName: {{ $name }}

@@ -82,8 +82,12 @@ def volumes(spec):
 
 
 def secret_sources(spec, name):
-    return {source["secret"]["name"]: source["secret"]["items"]
-            for source in volumes(spec)[name]["projected"]["sources"] if "secret" in source}
+    by_secret = {}
+    for source in volumes(spec)[name]["projected"]["sources"]:
+        if "secret" in source:
+            secret = source["secret"]
+            by_secret.setdefault(secret["name"], []).extend(secret["items"])
+    return by_secret
 
 
 class BaoInstallTests(CNPGMutualTLS):
@@ -337,7 +341,8 @@ class BaoInstallTests(CNPGMutualTLS):
         api_config = json.loads(public["data"]["config.json"])
         self.assertEqual(api_config["runtime"]["registration"]["modelRevision"], "1")
         api_sources = secret_sources(api, "material")
-        self.assertIn("tls-iori-api-server", api_sources)
+        self.assert_tls_aliases(self.projected_files(volumes(api)["material"]["projected"]["sources"]),
+                                "tls-iori-api-server", "api", "api-private", "api-projection", "api-maintenance")
         self.assertEqual(api_sources["tls-iori-api-to-kaname-client"], [
             {"key": "tls.crt", "path": "api-to-kaname.crt"}, {"key": "tls.key", "path": "api-to-kaname.key"},
         ])
@@ -402,14 +407,12 @@ class BaoInstallTests(CNPGMutualTLS):
             for name in names:
                 with self.subTest(wal_stage=name):
                     self.assertEqual(init[name]["image"], IMAGES["wal"])
-        for volume, leaf in (
-            ("registry", "tls-iori-proxy-server"), ("postgres-wal", "tls-iori-proxy-server"),
-            ("vault-projection-proof", "tls-iori-proxy-server"), ("openbao-user", "tls-iori-proxy-server"),
-            ("openbao-workload", "tls-iori-proxy-server"), ("workload-delivery", "tls-iori-proxy-server"),
-            ("installation-observation", "tls-iori-proxy-server"), ("installation-observation", "tls-iori-proxy-server"),
-        ):
-            with self.subTest(volume=volume, leaf=leaf):
-                self.assertIn(leaf, secret_sources(proxy, volume))
+        for volume in ("registry", "postgres-wal", "vault-projection-proof", "openbao-user",
+                       "openbao-workload", "workload-delivery", "kubernetes", "installation-observation"):
+            with self.subTest(volume=volume):
+                self.assertIn("tls-iori-proxy-server", secret_sources(proxy, volume))
+        observation_files = self.projected_files(volumes(proxy)["installation-observation"]["projected"]["sources"])
+        self.assert_tls_aliases(observation_files, "tls-iori-proxy-server", "sampler", "readback")
         for volume in ("openbao-user", "openbao-workload", "workload-delivery"):
             with self.subTest(volume=volume):
                 self.assertEqual(secret_sources(proxy, volume)["tls-iori-proxy-to-kaname-client"], [
@@ -647,7 +650,6 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(volumes(assignment)["state"]["persistentVolumeClaim"]["claimName"], "iori-controller-state")
         self.assertTrue({
             "tls-controller", "tls-iori-controller-to-proxy-client", "tls-workload-owner", "tls-native-admission",
-            "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-proxy-client",
         }.issubset(secret_sources(assignment, "material")))
         self.assertIn(fixture.ZOT_TOKEN, volumes(assignment)["material"]["projected"]["sources"])
         for volume in ("workload-journal", "workload-plan-journal"):

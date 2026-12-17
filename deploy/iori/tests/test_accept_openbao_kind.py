@@ -28,6 +28,23 @@ class CertificateInventoryTest(unittest.TestCase):
                         "spec": {"secretName": name, "issuerRef": {"name": f"bao-{i}"}, "usages": ["client auth"]},
                     })
 
+        issuer, leaf = (obj for obj in self.items if obj["metadata"]["namespace"] == "prt-observability")
+        issuer["metadata"]["name"] = "bao-victoria-webhook"
+        leaf["metadata"]["name"] = "tls-victoria-operator-webhook-server"
+        leaf["spec"].update(issuerRef={"name": "bao-victoria-webhook"}, usages=["server auth"],
+                            secretName="iori-victoria-operator-validation")
+
+    def test_victoria_requires_the_serving_certificate_and_the_operator_secret(self):
+        leaf, = (obj for obj in self.items if obj["kind"] == "Certificate" and
+                 obj["metadata"]["namespace"] == "prt-observability")
+        leaf["metadata"]["name"] = leaf["spec"]["secretName"]
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_installed_certificates(self.items)
+        leaf["metadata"]["name"] = "tls-victoria-operator-webhook-server"
+        leaf["spec"]["secretName"] = leaf["metadata"]["name"]
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_installed_certificates(self.items)
+
     def test_inventory_and_current_readiness(self):
         acceptance.verify_installed_certificates(self.items)
         for bad in (self.items[:-2], self.items + self.items[:2]):
@@ -99,6 +116,10 @@ class WorkerSpecTest(unittest.TestCase):
 
 
 class AdminStreamTest(unittest.TestCase):
+    revision_intent = b"Iori intent file /work/tunnel-20/session-30/bound.intent.json\n"
+    revision_503 = b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n"
+    request_id = b"Iori request ID 00000000-0000-4000-8000-000000000027\n"
+
     def test_grant_failures_identify_only_the_failed_step(self):
         for marker, expected in acceptance.GRANT_FAILURES.items():
             with self.subTest(marker=marker):
@@ -241,6 +262,170 @@ class AdminStreamTest(unittest.TestCase):
                     stream.reply(notices=acceptance.COMMAND_NOTICE, assignment_write=True)
                 self.assertNotIsInstance(error.exception, acceptance.AssignmentUnavailable)
                 self.assertNotIn("private response", str(error.exception))
+
+
+    def test_revision_503_requires_the_complete_saved_intent_frame(self):
+        for correlation in (b"", self.request_id):
+            with self.subTest(correlation=bool(correlation)):
+                stream, writer = self.stream()
+                writer.write(self.revision_intent + self.revision_503 + correlation + b"iori> " +
+                             self.revision_intent + b'{"revision":"2"}\niori> ')
+                with self.assertRaisesRegex(acceptance.RevisionUnavailable, "HTTP 503") as error:
+                    stream.reply(revision_intent="bound.intent.json")
+                path = "/work/tunnel-20/session-30/bound.intent.json"
+                self.assertEqual(error.exception.intent_path, path)
+                self.assertNotIn(path, str(error.exception))
+                self.assertEqual(stream.reply(revision_intent=path), {"revision": "2"})
+
+    def test_revision_rejects_unrelated_or_mixed_frames_without_logging_private_output(self):
+        saved, unavailable = self.revision_intent, self.revision_503
+        cases = (
+            (unavailable, "without a saved intent notice"),
+            (saved.replace(b"bound", b"other") + unavailable, "different or invalid intent"),
+            (saved.replace(b"session-30/", b"session-30/../"), "different or invalid intent"),
+            (saved + saved + unavailable, "unrecognized or incomplete"),
+            (saved + unavailable + self.request_id + b"private-token\n", "unrecognized or incomplete"),
+            (saved + unavailable + b'{"revision":"2"}\n', "unrecognized or incomplete"),
+            (saved + unavailable + b"\n", "unrecognized or incomplete"),
+            (saved + unavailable + b"Iori request ID private-token\n", "unrecognized or incomplete"),
+            (saved + unavailable.replace(b"503", b"504"), "unrecognized or incomplete"),
+            (saved + b"Iori mutation outcome is unknown\n", "did not confirm the outcome"),
+            (saved + b"Iori request transport is unavailable\n", "transport was unavailable"),
+            (saved + b"Iori request failed (HTTP 409, SPEC_CONFLICT)\n", "write precondition"),
+            (saved + b"Iori request failed (HTTP 409, IDEMPOTENCY_CONFLICT)\n", "idempotency key"),
+            (saved + b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)\n", "denied"),
+            (saved + b"Iori request failed (HTTP 400, REFERENCE_UNAVAILABLE_TO_TARGET)\n", "unavailable revision binding"),
+            (b"Iori intent has a recorded terminal conflict (SPEC_CONFLICT)\n", "saved revision intent"),
+            (b"Iori intent origin or Kaname identity does not match\n", "different origin or identity"),
+            (b"Iori intent target or stable request body does not match\n", "different target or request body"),
+        )
+        for frame, message in cases:
+            with self.subTest(message=message):
+                stream, writer = self.stream()
+                writer.write(frame + b"iori> ")
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, message) as error:
+                    stream.reply(revision_intent="bound.intent.json")
+                self.assertNotIsInstance(error.exception, acceptance.RevisionUnavailable)
+                self.assertNotIn("private-token", str(error.exception))
+                self.assertNotIn("/work", str(error.exception))
+
+    def test_revision_does_not_resume_when_the_prompt_is_lost_or_the_path_changes(self):
+        stream, writer = self.stream()
+        writer.write(self.revision_intent + self.revision_503)
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "timed out waiting"):
+            stream.reply(timeout=0.05, revision_intent="bound.intent.json")
+        writer.write(b"iori> ")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "different or invalid intent"):
+            stream.reply(revision_intent="/work/tunnel-20/session-21/bound.intent.json")
+
+    def test_only_resume_can_read_the_saved_operation_without_a_new_intent_notice(self):
+        stream, writer = self.stream()
+        writer.write(b'{"revision":"2"}\niori> {"revision":"2"}\niori> ')
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "did not report the saved intent"):
+            stream.reply(revision_intent="bound.intent.json")
+        self.assertEqual(stream.reply(revision_intent="/work/tunnel-20/session-30/bound.intent.json"), {"revision": "2"})
+
+
+class RevisionWriteTest(unittest.TestCase):
+    intent_dir = "/work/tunnel-20/session-30/"
+
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.ensure_sign_in = Mock()
+        self.console = Mock()
+        self.start = 100
+        self.now = self.start
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def run_revision(self, *args, intent="bound.intent.json", timeout=110):
+        if not args:
+            args = ("deploy", "--env", "env", "--spec", "bindings.yaml")
+        log = io.StringIO()
+        with (
+            redirect_stdout(log),
+            patch.object(acceptance.time, "monotonic", side_effect=lambda: self.now),
+            patch.object(acceptance.time, "sleep", side_effect=self.advance),
+        ):
+            revision = self.runner.write_revision(self.console, "write revision", *args, intent=intent, timeout=timeout)
+        return revision, log.getvalue()
+
+    def test_every_revision_mutation_replays_its_original_intent(self):
+        for command, filename in (
+            (("deploy", "--env", "env", "--spec", "spec.yaml"), "deploy.intent.json"),
+            (("deploy", "--env", "env", "--spec", "bindings.yaml"), "bound.intent.json"),
+            (("rollback", "--env", "env", "--to", "1"), "revert.intent.json"),
+        ):
+            with self.subTest(command=command):
+                self.setUp()
+                path = self.intent_dir + filename
+                self.console.reply.side_effect = [acceptance.RevisionUnavailable(path)] * 2 + [
+                    {"operation": {"done": True}, "revision": "2"},
+                ]
+                revision, log = self.run_revision(*command, intent=filename)
+                self.assertEqual(revision, "2")
+                self.assertEqual([call.args for call in self.console.command.call_args_list],
+                                 [(*command, "--intent-file", filename)] + [("resume", "--intent-file", path)] * 2)
+                self.assertEqual([call.kwargs["revision_intent"] for call in self.console.reply.call_args_list],
+                                 [filename, path, path])
+                deadlines = [call.kwargs["deadline"] for call in self.runner.ensure_sign_in.call_args_list]
+                self.assertEqual(deadlines, [self.start + acceptance.REVISION_MUTATION_BUDGET] * 3)
+                self.assertEqual(self.now - self.start, sum(acceptance.REVISION_RETRY_DELAYS[:2]))
+                self.assertEqual(log.count("resume the saved revision intent after HTTP 503"), 2)
+                self.assertNotIn(path, log)
+
+    def test_revision_retry_count_is_bounded(self):
+        self.console.reply.side_effect = acceptance.RevisionUnavailable(self.intent_dir + "bound.intent.json")
+        retries = len(acceptance.REVISION_RETRY_DELAYS)
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, f"after {retries} resume attempts"):
+            self.run_revision()
+        self.assertEqual(self.console.command.call_count, retries + 1)
+        self.assertEqual(self.now - self.start, sum(acceptance.REVISION_RETRY_DELAYS))
+
+    def test_sign_in_and_replies_share_the_revision_deadline(self):
+        self.runner.ensure_sign_in.side_effect = lambda *args, **kwargs: self.advance(10)
+
+        def late_reply(*, timeout, revision_intent):
+            self.advance(min(80, timeout))
+            raise acceptance.RevisionUnavailable(self.intent_dir + "bound.intent.json")
+
+        self.console.reply.side_effect = late_reply
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "exceeded its time budget"):
+            self.run_revision()
+        self.assertEqual(self.console.command.call_count, 2)
+        self.assertEqual([call.kwargs["timeout"] for call in self.console.reply.call_args_list],
+                         [110, acceptance.REVISION_MUTATION_BUDGET - 100 - acceptance.REVISION_RETRY_DELAYS[0]])
+
+    def test_authentication_cannot_use_extra_time_before_a_resume(self):
+        def renew(*args, **kwargs):
+            if self.now > self.start:
+                self.advance(acceptance.REVISION_MUTATION_BUDGET)
+
+        self.runner.ensure_sign_in.side_effect = renew
+        self.console.reply.side_effect = acceptance.RevisionUnavailable(self.intent_dir + "bound.intent.json")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "exceeded its time budget"):
+            self.run_revision()
+        self.assertEqual(self.console.command.call_count, 1)
+
+    def test_terminal_failure_or_invalid_receipt_cannot_trigger_resume(self):
+        for response, message in (
+            (acceptance.AcceptanceFailure("Iori rejected the original revision write precondition"), "write precondition"),
+            ({"operation": {"done": False}, "revision": "2"}, "invalid Iori revision write receipt"),
+            ({"operation": {"done": True}, "revision": "02"}, "invalid Iori revision write receipt"),
+            ({"operation": {"done": True, "error": {"private": "value"}}, "revision": "2"}, "invalid Iori revision write receipt"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                self.console.reply.side_effect = [
+                    acceptance.RevisionUnavailable(self.intent_dir + "bound.intent.json"),
+                    response,
+                    {"operation": {"done": True}, "revision": "2"},
+                ]
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, message) as error:
+                    self.run_revision()
+                self.assertNotIn("private", str(error.exception))
+                self.assertEqual(self.console.command.call_count, 2)
 
 
 class AssignmentTest(unittest.TestCase):

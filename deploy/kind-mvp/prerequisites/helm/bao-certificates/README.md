@@ -13,9 +13,12 @@
 `tls-` и окончанием по назначению. Суффиксы `-server`, `-client` и `-peer`
 соответствуют серверному TLS, клиентскому mTLS и двустороннему TLS плоскости
 управления. Суффикс `-signer` используют ключи подписи. Имя Secret определяется
-по `secretName` или роли inventory. Штатный чарт VictoriaMetrics Operator сам
-создаёт Certificate и Secret `iori-victoria-operator-validation`, используя
-`Issuer/bao-victoria-webhook` из этого чарта.
+по `secretName` или роли inventory. Для VictoriaMetrics Operator этот чарт
+создаёт `Certificate/tls-victoria-operator-webhook-server` и `Issuer/bao-victoria-webhook`.
+Штатный оператор читает `Secret/iori-victoria-operator-validation`. В его values
+включён сервер валидации, а `extraObjects` строит правила по CRD самого архива.
+Тест сравнивает все 27 правил и конфигурацию оператора со штатным выпуском 0.69.0.
+CA подставляет cert-manager по имени Certificate.
 Значения `kindAdmission=true` и `kindZotTrust=true` применимы к экземплярам
 в `prt-openbao` и `prt-zot` соответственно. Доверие к рабочему TLS сервера
 и открытые цепочки PKI публикуются в `openbao-ca` и `openbao-pki`
@@ -31,9 +34,10 @@
 33 сертификата для конфигурации с локальным планированием и проверкой проекции
 через `iori-proxy`. Job сверяет SHA-256 списка ролей Helm со своим списком и
 проверяет корень, CA и сертификат каждой роли перед публикацией двух наборов
-пинов Iori. Для D5, отдельной проверки проекции с собственным сертификатом
-PostgreSQL и подключения удалённых владельцев требуется профиль `full`,
-который используется по умолчанию.
+пинов Iori. Профиль `full` используется по умолчанию и добавляет сертификаты
+D5, удалённых владельцев контроллера и выделенного PostgreSQL-клиента проверки
+проекции. В нативном релизе `prt-iori/iori` слушатель проверки проекции
+работает в `iori-proxy` при обоих профилях сертификатов.
 
 Приложения получают публичные материалы из локального ConfigMap
 `bao-certificates-trust`. Для настройки `clientIssuers` указывайте только

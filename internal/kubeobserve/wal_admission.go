@@ -55,6 +55,11 @@ func NewWALAdmissionReader(config WALAdmissionConfig) (*WALAdmissionReader, erro
 	if err != nil {
 		return nil, err
 	}
+	// Concurrent WAL proofs each fan out to the cluster and both pods.
+	// Keep their idle TLS connections within the existing active limit.
+	// Every observation still issues a new authenticated GET.
+	transport := client.Transport.(*http.Transport)
+	transport.MaxIdleConnsPerHost = transport.MaxConnsPerHost
 	endpoint.Path = "/apis/" + walAdmissionGroupVersion + "/namespaces/" + config.Namespace + "/waladmissions/" + config.Name
 	return &WALAdmissionReader{config: config, endpoint: endpoint, client: client}, nil
 }

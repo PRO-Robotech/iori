@@ -51,7 +51,7 @@ kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 44
 
 ## Сборочный реестр на отдельном Kind
 
-[release-authority](helm/release-authority/Chart.yaml) в `prt-iori-release` принимает приватный IP узла через `registryAddress`. cert-manager выпускает серверный сертификат `zot-tls` и клиентский сертификат `iori-build-client` с CN `iori-build` от отдельного CA `iori-build-client-ca`. Закрытый ключ клиента получает только сборщик. Zot монтирует открытый сертификат клиентского CA и собственную серверную пару.
+[release-authority](helm/release-authority/Chart.yaml) в `prt-iori-release` принимает приватный IP узла через `registryAddress`. cert-manager выпускает серверный сертификат `tls-iori-release-zot-server` в Secret `zot-tls` и клиентский сертификат `tls-iori-build-to-zot-client` в Secret `iori-build-client`. Клиент использует CN `iori-build` и отдельный CA `tls-iori-release-build-client-ca`. Закрытый ключ клиента получает только сборщик. Zot монтирует открытый сертификат клиентского CA и собственную серверную пару.
 
 [release-zot.yaml](release-zot.yaml) содержит полные values для Zot 0.1.124. NodePort `30555` доступен в локальной сети Docker. Клиенты проверяют сервер по CA `iori-staging-ca`. Сборщик предъявляет свой сертификат для создания и обновления артефактов в `iori/**`. Потребители читают артефакты по digest без клиентского сертификата. После смены клиентского CA перезапустите Zot, чтобы процесс перечитал список доверенных CA.
 

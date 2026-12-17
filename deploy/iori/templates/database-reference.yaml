@@ -216,7 +216,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 {{- $image := $owner.image -}}
 {{- $revision := $owner.sourceRevision -}}
 {{- $wal := $owner.wal | default dict -}}
-{{- $walPeer := "spiffe://iori-kind.local/owners/iori-wal-owner" -}}
+{{- $walPeer := "spiffe://iori-kind.local/owners/iori-proxy" -}}
 {{- $timeout := $owner.timeout | default "3s" -}}
 {{- if not (and (has $timeout (list "1s" "2s" "3s")) (eq ($wal.peerUri | default $walPeer) $walPeer)) -}}
   {{- fail (printf "%s requires a pinned WAL peer and bounded timeout" .name) -}}

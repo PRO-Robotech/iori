@@ -43,7 +43,7 @@ type kindPKIRole struct {
 	ed25519                    bool
 	codeSigning                bool
 	d5Pin                      bool
-	// The pinned Victoria operator owns its Certificate and uses cert-manager's RSA default.
+	// The pinned Victoria webhook uses an RSA-2048 serving key.
 	operatorRSA bool
 }
 
