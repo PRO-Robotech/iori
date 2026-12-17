@@ -88,14 +88,11 @@ func applyAssignment(ctx context.Context, session profileSession, journal *cliin
 // Only an exchange interrupted in transit or a dependency/gateway error can
 // be retried automatically. A complete invalid success response stays a failure.
 func reportAssignmentResponse(stderr io.Writer, meta ioriclient.ResponseMeta, err error) {
-	phase := "response"
 	retry := false
 	switch meta.Failure {
 	case ioriclient.ResponseTransportFailure:
-		phase = "transport"
 		retry = ioriclient.ExitCode(err) == 10
 	case ioriclient.ResponseBodyFailure:
-		phase = "body"
 		retry = meta.HTTPStatus == http.StatusOK && ioriclient.ExitCode(err) == 10
 	}
 	switch meta.HTTPStatus {
@@ -104,7 +101,19 @@ func reportAssignmentResponse(stderr io.Writer, meta ioriclient.ResponseMeta, er
 		retry = ioriclient.ExitCode(err) == 10 &&
 			(!errors.As(err, &remote) || (remote.Reason == "DEPENDENCY_UNAVAILABLE" && remote.Retryable))
 	}
-	fmt.Fprintf(stderr, "Iori assignment response http=%d phase=%s retry=%t\n", meta.HTTPStatus, phase, retry && meta.RetryAfter == 0)
+	fmt.Fprintf(stderr, "Iori assignment response http=%d phase=%s retry=%t\n",
+		meta.HTTPStatus, mutationResponsePhase(meta), retry && meta.RetryAfter == 0)
+}
+
+func mutationResponsePhase(meta ioriclient.ResponseMeta) string {
+	switch meta.Failure {
+	case ioriclient.ResponseTransportFailure:
+		return "transport"
+	case ioriclient.ResponseBodyFailure:
+		return "body"
+	default:
+		return "response"
+	}
 }
 
 func resumeAssignment(ctx context.Context, session profileSession, journal *cliintent.Journal,

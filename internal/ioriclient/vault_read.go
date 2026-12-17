@@ -23,10 +23,11 @@ func (c *Client) ListVaultItems(ctx context.Context, kind, envID string, page Ca
 	if (kind != "secret" && kind != "config") || !environmentID.MatchString(envID) {
 		return nil, ResponseMeta{}, inputError("invalid Iori Vault list target")
 	}
-	query, err := page.query("environmentId", envID)
+	query, err := page.query()
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
+	query.Set("environmentId", envID)
 	collection := kind + "s"
 	raw, meta, err := c.do(ctx, http.MethodGet, "/iori/v1/"+collection, query, nil, "")
 	if err != nil {

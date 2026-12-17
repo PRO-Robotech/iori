@@ -124,15 +124,19 @@ func TestRegisterChildUsesPinnedBoundary(t *testing.T) {
 		response    string
 		code        int
 		ambiguous   bool
+		failure     ResponseFailure
 	}{
-		{"application", true, 200, `{"version":"` + nativeStamp + `"}`, 0, false},
-		{"environment", false, 200, `{"version":"` + nativeStamp + `"}`, 0, false},
-		{"revoked", false, 403, nativeBearer, 4, false},
-		{"redirect", true, 307, nativeBearer, 10, true},
-		{"unavailable", true, 503, nativeBearer, 10, true},
-		{"nanosecond precision", false, 200, `{"version":"2026-12-15T12:04:05.120040001Z"}`, 10, true},
-		{"duplicate version", false, 200, `{"version":"` + nativeStamp + `","version":"` + nativeStamp + `"}`, 10, true},
-		{"body limit", false, 200, strings.Repeat(" ", maxChildRegistrationReply) + `{"version":"` + nativeStamp + `"}`, 10, true},
+		{"application", true, 200, `{"version":"` + nativeStamp + `"}`, 0, false, ""},
+		{"environment", false, 200, `{"version":"` + nativeStamp + `"}`, 0, false, ""},
+		{"revoked", false, 403, nativeBearer, 4, false, ""},
+		{"redirect", true, 307, nativeBearer, 10, true, ""},
+		{"unavailable", true, 503, nativeBearer, 10, true, ""},
+		{"lost headers", true, 0, "", 10, true, ResponseTransportFailure},
+		{"interrupted body", false, 200, nativeBearer, 10, true, ResponseBodyFailure},
+		{"invalid complete body", false, 200, nativeBearer, 10, true, ""},
+		{"nanosecond precision", false, 200, `{"version":"2026-12-15T12:04:05.120040001Z"}`, 10, true, ""},
+		{"duplicate version", false, 200, `{"version":"` + nativeStamp + `","version":"` + nativeStamp + `"}`, 10, true, ""},
+		{"body limit", false, 200, strings.Repeat(" ", maxChildRegistrationReply) + `{"version":"` + nativeStamp + `"}`, 10, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			want := `{"resourceType":"iori.environment","resourceId":"` + testEnv + `","parentId":"` + testApp + `","projectId":"prj-test"}`
@@ -151,6 +155,12 @@ func TestRegisterChildUsesPinnedBoundary(t *testing.T) {
 					r.Header.Get("Authorization") != "Bearer "+nativeBearer ||
 					r.Header.Get("Cookie") != "" || r.Header.Get("Idempotency-Key") != "" {
 					t.Error("incorrect Kaname registration request")
+				}
+				if tc.status == 0 {
+					panic(http.ErrAbortHandler)
+				}
+				if tc.failure == ResponseBodyFailure {
+					w.Header().Set("Content-Length", "128")
 				}
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("X-Request-Id", testRequest)
@@ -177,8 +187,13 @@ func TestRegisterChildUsesPinnedBoundary(t *testing.T) {
 				t.Fatal("wrong Kaname subject reached the network")
 			}
 			version, meta, err := client.RegisterChild(t.Context(), write, nativeUser)
-			if ExitCode(err) != tc.code || errors.Is(err, ErrAmbiguous) != tc.ambiguous || meta.RequestID != testRequest {
-				t.Fatalf("unexpected registration outcome: %v", err)
+			wantRequest := testRequest
+			if tc.status == 0 {
+				wantRequest = ""
+			}
+			if ExitCode(err) != tc.code || errors.Is(err, ErrAmbiguous) != tc.ambiguous ||
+				meta.HTTPStatus != tc.status || meta.Failure != tc.failure || meta.RequestID != wantRequest {
+				t.Fatalf("unexpected registration outcome: %v, HTTP %d, phase %q", err, meta.HTTPStatus, meta.Failure)
 			}
 			if err != nil {
 				if !version.IsZero() || strings.Contains(err.Error(), nativeBearer) {

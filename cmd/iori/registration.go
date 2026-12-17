@@ -27,6 +27,24 @@ type nativeRegistrationDriver struct {
 	registrationCredentials ioriclient.CredentialProvider
 }
 
+type nativeRegistrationFailure struct {
+	stage cliintent.NativeStage
+	phase string
+	retry bool
+	cause error
+}
+
+func (e *nativeRegistrationFailure) Error() string { return e.cause.Error() }
+func (e *nativeRegistrationFailure) Unwrap() error { return e.cause }
+
+func reportNativeRegistrationFailure(stderr io.Writer, meta ioriclient.ResponseMeta, err error) {
+	var failure *nativeRegistrationFailure
+	if errors.As(err, &failure) {
+		fmt.Fprintf(stderr, "Iori registration stage=%s phase=%s http=%d retry=%t\n",
+			failure.stage, failure.phase, meta.HTTPStatus, failure.retry)
+	}
+}
+
 func parseRegistrationCommand(cmd *command, flags *flag.FlagSet, args []string) (command, error) {
 	var input ioriclient.ReservationInput
 	if cmd.name == "app create" {
@@ -78,7 +96,9 @@ func reserve(ctx context.Context, session profileSession, cmd command, stderr io
 	if cmd.reserveOnly {
 		return result, err
 	}
-	return finishReservation(ctx, session, journal, result, err)
+	result, err = finishReservation(ctx, session, journal, result, err)
+	reportNativeRegistrationFailure(stderr, result.meta, err)
+	return result, err
 }
 
 func applyReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
@@ -110,7 +130,9 @@ func resumeReservation(ctx context.Context, session profileSession, journal *cli
 		return mutationResult{}, err
 	}
 	result, err := recoverReservation(ctx, session, journal, record, stderr)
-	return finishReservation(ctx, session, journal, result, err)
+	result, err = finishReservation(ctx, session, journal, result, err)
+	reportNativeRegistrationFailure(stderr, result.meta, err)
+	return result, err
 }
 
 func recoverReservation(ctx context.Context, session profileSession, journal *cliintent.Journal,
@@ -219,10 +241,14 @@ func confirmNativeStage(ctx context.Context, session profileSession, journal *cl
 		var meta ioriclient.ResponseMeta
 		version, meta, err = session.nativeRegistration.registerChild(ctx, write, session.actor.SubjectID)
 		if err != nil {
-			return mutationResult{meta: meta}, err
+			return mutationResult{meta: meta}, &nativeRegistrationFailure{
+				stage: stage, phase: "register-" + mutationResponsePhase(meta), cause: err,
+			}
 		}
 		if err := journal.SaveNativeRegistrationVersion(stage, version); err != nil {
-			return mutationResult{meta: meta}, err
+			return mutationResult{meta: meta}, &nativeRegistrationFailure{
+				stage: stage, phase: "register-journal", cause: err,
+			}
 		}
 	}
 	key, err := journal.Record().NativeRegistrationKey(stage)
@@ -231,10 +257,17 @@ func confirmNativeStage(ctx context.Context, session profileSession, journal *cl
 	}
 	op, meta, err := session.client.ConfirmRegistration(ctx, write, version, key, session.actor.SubjectID)
 	if err != nil {
-		return mutationResult{meta: meta}, err
+		// An explicit resume can replay this exact confirmation using the saved
+		// version and key. Each invocation sends the confirmation once.
+		return mutationResult{meta: meta}, &nativeRegistrationFailure{
+			stage: stage, phase: "confirm-" + mutationResponsePhase(meta),
+			retry: meta.RetryAfter == 0 && retryVaultExchange(meta, err), cause: err,
+		}
 	}
 	if err := journal.SaveNativeRegistrationConfirmation(stage, op.GetId(), meta.RequestID); err != nil {
-		return mutationResult{meta: meta}, err
+		return mutationResult{meta: meta}, &nativeRegistrationFailure{
+			stage: stage, phase: "confirm-journal", cause: err,
+		}
 	}
 	return mutationResult{operation: op, meta: meta}, nil
 }

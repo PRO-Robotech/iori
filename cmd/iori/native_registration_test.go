@@ -4,15 +4,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -32,11 +33,16 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 	envVersion := appVersion.Add(time.Microsecond)
 	const appConfirm = "/iori/v1/applications/" + reservationApp + ":confirmRegistration"
 	const envConfirm = "/iori/v1/environments/" + reservationEnv + ":confirmRegistration"
+	const privateReply = "private-response-content"
 	var appAttempts, envAttempts atomic.Int32
-	var revoked atomic.Bool
+	var reservations, envFailureStatus atomic.Int32
+	var firstKeys sync.Map
 	fixture := configureVaultWriteCLI(t, dir, func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method + " " + r.URL.Path {
 		case "POST /iori/v1/applications", "GET /operations/" + reserveID:
+			if r.Method == http.MethodPost && reservations.Add(1) != 1 {
+				t.Error("confirmation recovery repeated the reservation")
+			}
 			fmt.Fprint(w, reservationOperation("app", reserveID, reservationProject, reservationApp, "fixture-user"))
 		case "POST " + appConfirm, "POST " + envConfirm:
 			raw, err := os.ReadFile(path)
@@ -54,19 +60,38 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 			if err != nil || key != r.Header.Get("Idempotency-Key") {
 				t.Error("confirmation lacks its durable idempotency key")
 			}
+			if first, _ := firstKeys.LoadOrStore(stage, key); first != key {
+				t.Error("resumed confirmation changed its idempotency key")
+			}
 			body, err := io.ReadAll(r.Body)
 			if err != nil || string(body) != `{"kanameSourceVersion":"`+version+`"}` {
 				t.Error("confirmation changed the Kaname version")
 			}
 			if stage == cliintent.NativeApplication && appAttempts.Add(1) == 1 {
 				w.WriteHeader(http.StatusServiceUnavailable)
+				fmt.Fprint(w, privateReply)
 				return
 			}
 			if stage == cliintent.NativeEnvironment {
-				envAttempts.Add(1)
-				if revoked.Load() {
+				switch envAttempts.Add(1) {
+				case 1:
+					panic(http.ErrAbortHandler)
+				case 2:
+					w.Header().Set("Content-Length", "128")
+					fmt.Fprint(w, privateReply)
+					return
+				}
+				switch envFailureStatus.Load() {
+				case http.StatusOK:
+					fmt.Fprint(w, privateReply)
+					return
+				case http.StatusForbidden:
 					w.WriteHeader(http.StatusForbidden)
-					fmt.Fprint(w, `{"code":7,"message":"denied","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"FORBIDDEN_ACTION","domain":"iori.kacho.cloud"}]}`)
+					fmt.Fprintf(w, `{"code":7,"message":%q,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"FORBIDDEN_ACTION","domain":"iori.kacho.cloud"}]}`, privateReply)
+					return
+				case http.StatusConflict:
+					w.WriteHeader(http.StatusConflict)
+					fmt.Fprintf(w, `{"code":10,"message":%q,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"IDEMPOTENCY_CONFLICT","domain":"iori.kacho.cloud"}]}`, privateReply)
 					return
 				}
 			}
@@ -91,7 +116,7 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 				t.Error("Kaname registration changed the original user")
 			}
 			if registers == 1 {
-				return time.Time{}, ioriclient.ResponseMeta{}, ioriclient.ErrAmbiguous
+				return time.Time{}, ioriclient.ResponseMeta{Failure: ioriclient.ResponseTransportFailure}, ioriclient.ErrAmbiguous
 			}
 			if registers == 2 {
 				return appVersion, ioriclient.ResponseMeta{}, nil
@@ -112,22 +137,47 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 	if err != nil || result.operation.GetId() != reserveID || registers != 0 || appAttempts.Load() != 0 {
 		t.Fatalf("reserve-only did not return the reservation before registration: %v", err)
 	}
-	result, err = resume(ctx, session, path, false, io.Discard)
-	if !errors.Is(err, ioriclient.ErrAmbiguous) || result.operation != nil || registers != 1 {
-		t.Fatalf("unconfirmed Kaname attempt returned a result: %v", err)
+	resumeFailure := func(wantCode int, wantDiagnostic string) {
+		t.Helper()
+		var diagnostics bytes.Buffer
+		result, err := resume(ctx, session, path, false, &diagnostics)
+		if mutationExitCode(err) != wantCode || result.operation != nil ||
+			diagnostics.String() != wantDiagnostic+"\n" {
+			t.Fatalf("unexpected failed resume: %v, diagnostics %q", err, diagnostics.String())
+		}
+		if strings.Contains(err.Error(), privateReply) {
+			t.Fatal("failed resume exposed the response body")
+		}
+	}
+	resumeFailure(10, "Iori registration stage=application phase=register-transport http=0 retry=false")
+	if registers != 1 || appAttempts.Load() != 0 {
+		t.Fatal("unconfirmed Kaname attempt progressed or repeated the registration")
+	}
+	resumeFailure(10, "Iori registration stage=application phase=confirm-response http=503 retry=true")
+	if registers != 2 || appAttempts.Load() != 1 || envAttempts.Load() != 0 {
+		t.Fatal("unconfirmed Iori application confirmation progressed or repeated the attempt")
+	}
+	resumeFailure(10, "Iori registration stage=environment phase=confirm-transport http=0 retry=true")
+	if registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 1 {
+		t.Fatal("transport failure repeated a prior registration or confirmation")
+	}
+	resumeFailure(10, "Iori registration stage=environment phase=confirm-body http=200 retry=true")
+	if registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 2 {
+		t.Fatal("interrupted response body repeated a prior registration or confirmation")
 	}
 	result, err = resume(ctx, session, path, false, io.Discard)
-	if !errors.Is(err, ioriclient.ErrAmbiguous) || result.operation != nil || registers != 2 || appAttempts.Load() != 1 {
-		t.Fatalf("unconfirmed Iori attempt returned a result: %v", err)
-	}
-	result, err = resume(ctx, session, path, false, io.Discard)
-	if err != nil || result.operation.GetId() != envID || registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 1 {
+	if err != nil || result.operation.GetId() != envID || registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 3 {
 		t.Fatalf("resume did not confirm the initial environment: %v", err)
 	}
-	revoked.Store(true)
-	result, err = resume(ctx, session, path, false, io.Discard)
-	if mutationExitCode(err) != 4 || result.operation != nil || registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 2 {
-		t.Fatalf("a recorded success bypassed revocation: %v", err)
+	for _, tc := range []struct{ status, code int }{
+		{http.StatusOK, 10}, {http.StatusForbidden, 4}, {http.StatusConflict, 6},
+	} {
+		envFailureStatus.Store(int32(tc.status))
+		before := envAttempts.Load()
+		resumeFailure(tc.code, fmt.Sprintf("Iori registration stage=environment phase=confirm-response http=%d retry=false", tc.status))
+		if registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != before+1 {
+			t.Fatalf("HTTP %d repeated a request or bypassed the current response", tc.status)
+		}
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil || strings.Contains(string(raw), fixture.token) {

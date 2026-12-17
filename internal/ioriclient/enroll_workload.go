@@ -92,7 +92,7 @@ func (c *Client) EnrollWorkloadIdentity(ctx context.Context, input WorkloadEnrol
 
 	response, err := c.writes.RoundTrip(req)
 	if err != nil {
-		return nil, ResponseMeta{}, transportError(err, true)
+		return nil, ResponseMeta{Failure: ResponseTransportFailure}, transportError(err, true)
 	}
 	defer response.Body.Close()
 	meta := responseMetadata(response.Header, response.StatusCode)
@@ -102,6 +102,7 @@ func (c *Client) EnrollWorkloadIdentity(ctx context.Context, input WorkloadEnrol
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxWorkloadEnrollmentReply+1))
 	defer clear(raw)
 	if err != nil {
+		meta.Failure = ResponseBodyFailure
 		return nil, meta, transportError(err, true)
 	}
 	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))

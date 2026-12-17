@@ -8,6 +8,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -194,5 +195,25 @@ func TestAdminConsoleDispatchesImageImport(t *testing.T) {
 	code := adminSession(t.Context(), protectedFixtureDir(t), profile{}, input, &out, &diagnostics)
 	if code != 2 || out.Len() != 0 || !strings.Contains(diagnostics.String(), "image import requires --app") {
 		t.Fatal("the admin console did not dispatch image import to the common command parser")
+	}
+}
+
+func TestAttachedAdminConsoleOnlyAllowsAuditListWithInstalledProfile(t *testing.T) {
+	for _, variable := range []string{"IORI_TOKEN_FILE", vaultTokenFileEnv, vaultAudienceEnv, vaultClientIDEnv} {
+		t.Setenv(variable, "")
+		if err := os.Unsetenv(variable); err != nil {
+			t.Fatal(err)
+		}
+	}
+	root := protectedFixtureDir(t)
+	ctx := context.WithValue(t.Context(), adminTunnelWorkspaceKey{}, root)
+	input := strings.NewReader("audit list --help\naudit list --env " + auditTestEnv +
+		" --profile another\naudit delete --env " + auditTestEnv + "\nexit\n")
+	var output, diagnostics bytes.Buffer
+	code := adminSession(ctx, root, profile{}, input, &output, &diagnostics)
+	if code != 2 || !strings.Contains(output.String(), "iori audit list --env ID") ||
+		!strings.Contains(diagnostics.String(), "The attached console uses the installed Iori profile.") ||
+		!strings.Contains(diagnostics.String(), "Use audit list --env ID.") {
+		t.Fatalf("unexpected audit console result %d, stdout %q, stderr %q", code, &output, &diagnostics)
 	}
 }

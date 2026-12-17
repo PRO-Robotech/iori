@@ -23,10 +23,11 @@ func (c *Client) ListApplications(ctx context.Context, projectID string, page Ca
 	if !kanameID.MatchString(projectID) {
 		return nil, ResponseMeta{}, inputError("invalid Iori project ID")
 	}
-	query, err := page.query("projectId", projectID)
+	query, err := page.query()
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
+	query.Set("projectId", projectID)
 	raw, meta, err := c.do(ctx, http.MethodGet, applicationListPath, query, nil, "")
 	if err != nil {
 		return nil, meta, err
@@ -49,10 +50,11 @@ func (c *Client) ListEnvironments(ctx context.Context, appID string, page Catalo
 	if !applicationID.MatchString(appID) {
 		return nil, ResponseMeta{}, inputError("invalid Iori application ID")
 	}
-	query, err := page.query("applicationId", appID)
+	query, err := page.query()
 	if err != nil {
 		return nil, ResponseMeta{}, err
 	}
+	query.Set("applicationId", appID)
 	raw, meta, err := c.do(ctx, http.MethodGet, environmentListPath, query, nil, "")
 	if err != nil {
 		return nil, meta, err
@@ -71,8 +73,8 @@ func (c *Client) ListEnvironments(ctx context.Context, appID string, page Catalo
 	return result, meta, nil
 }
 
-func (p CatalogPage) query(parentKey, parentID string) (url.Values, error) {
-	query := url.Values{parentKey: {parentID}}
+func (p CatalogPage) query() (url.Values, error) {
+	query := url.Values{}
 	if p.Size != nil {
 		if *p.Size < 0 || *p.Size > 100 {
 			return nil, inputError("invalid Iori catalog page size")

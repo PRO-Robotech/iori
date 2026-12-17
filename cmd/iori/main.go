@@ -39,6 +39,7 @@ const usage = `Usage:
   iori spec validate --env ID --spec FILE
   iori spec history --env ID [--page-size N] [--page-token TOKEN]
   iori spec show --env ID --revision N
+  iori audit list --env ID [--page-size N] [--page-token TOKEN]
   iori operation get --id ID
   iori status --env ID [--revision N] [--watch --timeout 10m]
   iori logs ingress --env ID [--since 5m | --start UNIX --end UNIX] [--limit N]
@@ -178,6 +179,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		result, metadata, err = client.ListSpecRevisions(ctx, cmd.envID, int32(cmd.pageSize), cmd.pageToken)
 	case "spec show":
 		result, metadata, err = client.GetSpecRevision(ctx, cmd.envID, *revision)
+	case "audit list":
+		result, metadata, err = client.ListAuditEvents(ctx, cmd.envID, cmd.catalogPage)
 	case "operation get":
 		result, metadata, err = client.GetOperation(ctx, cmd.operationID)
 	case "status":
@@ -221,7 +224,7 @@ func parseCommand(args []string) (command, error) {
 	cmd.name = args[0]
 	args = args[1:]
 	switch cmd.name {
-	case "app", "env", "spec", "operation", "secret", "config", "auth", "profile", "logs", "image":
+	case "app", "env", "spec", "audit", "operation", "secret", "config", "auth", "profile", "logs", "image":
 		if len(args) == 0 || args[0] == "--help" || args[0] == "-h" {
 			return cmd, flag.ErrHelp
 		}
@@ -275,6 +278,8 @@ func parseCommand(args []string) (command, error) {
 		flags.StringVar(&cmd.pageToken, "page-token", "", "page cursor")
 	case "spec show":
 		flags.StringVar(&cmd.revision, "revision", "", "revision number")
+	case "audit list":
+		catalogFlags(flags, &cmd.catalogPage)
 	case "operation get":
 		flags.StringVar(&cmd.operationID, "id", "", "operation ID")
 	case "status":
@@ -307,6 +312,9 @@ func parseCommand(args []string) (command, error) {
 		((cmd.name == "spec validate" || cmd.name == "deploy" || cmd.name == "promote") && cmd.specFile == "") ||
 		(cmd.name == "spec show" && cmd.revision == "") || (cmd.name == "resume" && cmd.intentFile == "") {
 		return cmd, errors.New("invalid arguments for the Iori command")
+	}
+	if cmd.name == "audit list" && !validPromotionEnvironmentID(cmd.envID) {
+		return cmd, errors.New("invalid Iori environment ID")
 	}
 	var emptyPathFlag bool
 	flags.Visit(func(f *flag.Flag) {
@@ -404,6 +412,8 @@ func commandJSON(result proto.Message) ([]byte, error) {
 	switch result.(type) {
 	case *ioriv1.ListSpecRevisionsResponse:
 		requiredArray = "specRevisions"
+	case *ioriv1.ListAuditEventsResponse:
+		requiredArray = "auditEvents"
 	case *ioriv1.SpecSnapshot:
 		requiredArray = "componentFingerprints"
 	}

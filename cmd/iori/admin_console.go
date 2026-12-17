@@ -230,6 +230,13 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 				return 3
 			}
 			exit = 0
+		case "audit":
+			if len(args) < 2 || args[1] != "list" {
+				fmt.Fprintln(stderr, "Use audit list --env ID.")
+				exit = 2
+				continue
+			}
+			fallthrough
 		case "auth", "app", "env", "spec", "operation", "status", "logs", "deploy", "rollback", "promote", "resume", "secret", "config", "image":
 			if attached {
 				exit = runAttachedAdminCommand(ctx, args, stdout, stderr)

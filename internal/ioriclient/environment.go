@@ -288,7 +288,11 @@ func readOperation(raw []byte) (*operation.Operation, error) {
 			return nil, protocolError("invalid Iori controller assignment receipt")
 		}
 		result.Description = "Request controller assignment"
-	case "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt":
+	case registrationReceiptType:
+		if _, err := parseRegistrationReceipt(result); err != nil || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
+			return nil, protocolError("invalid Iori registration confirmation receipt")
+		}
+		result.Description = "Confirm resource registration"
 	case workloadEnrollmentReceiptType:
 		if _, err := parseWorkloadEnrollmentReceipt(result); err != nil || !operationTimeUTC.MatchString(shape.Response.CommittedAt) {
 			return nil, protocolError("invalid Iori workload enrollment receipt")

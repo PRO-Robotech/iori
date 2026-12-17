@@ -231,6 +231,29 @@ class AdminStreamTest(unittest.TestCase):
                 self.assertNotIn("/workspace", message)
                 self.assertEqual("after 5 requests (HTTP 503)" in message, not suffix)
 
+    def test_only_classified_iori_confirmation_failures_can_resume(self):
+        retry = b"Iori registration stage=environment phase=confirm-response http=503 retry=true\n"
+        failure = b"Iori mutation outcome is unknown\n"
+        for frame in (retry + self.revision_503, retry + failure + self.request_id,
+                      retry.replace(b"response http=503", b"transport http=0") + failure,
+                      retry.replace(b"response http=503", b"body http=200") + failure):
+            stream, writer = self.stream()
+            writer.write(frame + b"iori> ")
+            with self.assertRaises(acceptance.ConfirmationUnavailable):
+                stream.reply(registration_intent="second.intent.json")
+        for frame in (failure, retry + failure + b"extra\n", retry + self.revision_503 + b'{"operation":{}}\n',
+                      retry + b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)\n",
+                      retry.replace(b"503", b"200") + failure, retry.replace(b"503", b"409") + failure,
+                      retry.replace(b"true", b"false") + failure, retry.replace(b"confirm", b"register") + failure,
+                      retry.replace(b"environment", b"application") + failure,
+                      retry + failure + b"private body\n"):
+            stream, writer = self.stream()
+            writer.write(frame + b"iori> ")
+            with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                stream.reply(registration_intent="second.intent.json", notices=acceptance.COMMAND_NOTICE)
+            self.assertNotIsInstance(error.exception, acceptance.ConfirmationUnavailable)
+            self.assertNotIn("private body", str(error.exception))
+
     def test_assignment_unavailability_requires_exact_saved_intent_and_frame(self):
         stream, writer = self.stream()
         writer.write(b"Iori intent file /workspace/session/assignment.intent.json\n"
@@ -356,6 +379,8 @@ class RevisionWriteTest(unittest.TestCase):
             (("deploy", "--env", "env", "--spec", "spec.yaml"), "deploy.intent.json"),
             (("deploy", "--env", "env", "--spec", "bindings.yaml"), "bound.intent.json"),
             (("rollback", "--env", "env", "--to", "1"), "revert.intent.json"),
+            (("promote", "--from-env", "source", "--revision", "1", "--env", "target",
+              "--spec", "target.yaml"), "promote.intent.json"),
         ):
             with self.subTest(command=command):
                 self.setUp()
@@ -426,6 +451,78 @@ class RevisionWriteTest(unittest.TestCase):
                     self.run_revision()
                 self.assertNotIn("private", str(error.exception))
                 self.assertEqual(self.console.command.call_count, 2)
+
+
+class RegistrationTest(unittest.TestCase):
+    def setUp(self):
+        self.address = {"accountId": "account", "projectId": "project", "applicationId": "app", "environmentId": "env"}
+        self.op = {"id": "ior00000000000000001", "done": True, "principalId": "user", "createdBy": "user",
+                   "principalType": "user", "response": {
+                       "@type": "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt",
+                       "result": "confirmed", "address": self.address,
+                   }}
+        self.runner = acceptance.Acceptance()
+        self.runner.ensure_sign_in = Mock()
+        self.stream = Mock()
+
+    def run_registration(self, replies):
+        self.stream.reply.side_effect = replies
+        with patch.object(acceptance.time, "sleep"), redirect_stdout(io.StringIO()):
+            self.runner.register_reservation(self.stream, self.address, "first.intent.json")
+
+    def test_confirmation_recovery_reads_back_the_same_operation(self):
+        result = {"operation": self.op}
+        self.run_registration([acceptance.ConfirmationUnavailable("interrupted"), result, result])
+        self.assertEqual([c.args for c in self.stream.command.call_args_list], [
+            ("resume", "--intent-file", "first.intent.json"), ("resume", "--intent-file", "first.intent.json"),
+            ("operation", "get", "--id", self.op["id"]),
+        ])
+        first, second, _ = self.runner.ensure_sign_in.call_args_list
+        self.assertEqual(first.kwargs["deadline"], second.kwargs["deadline"])
+
+    def test_mismatched_confirmation_or_actor_never_passes(self):
+        for field in ({"done": False}, {"error": {}}, {"createdBy": "someone"},
+                      {"response": {**self.op["response"], "address": {**self.address, "environmentId": "other"}}}):
+            with self.subTest(field=field):
+                self.stream.reset_mock()
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.run_registration([{"operation": {**self.op, **field}}])
+                self.assertEqual(self.stream.command.call_count, 1)
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "read-back"):
+            self.run_registration([{"operation": self.op}, {"operation": {**self.op, "id": "ior00000000000000002"}}])
+
+    def test_retry_budget_and_unknown_outcomes(self):
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "three resumes"):
+            self.run_registration(acceptance.ConfirmationUnavailable("interrupted"))
+        self.assertEqual(self.stream.command.call_count, 4)
+        self.stream.reset_mock()
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unknown"):
+            self.run_registration([acceptance.AcceptanceFailure("unknown")])
+        self.assertEqual(self.stream.command.call_count, 1)
+
+    def test_audit_requires_exact_scope_and_the_requested_revision(self):
+        def event(action, **fields):
+            return {"address": self.address, "eventId": action, "action": action, **fields}
+
+        first = {"auditEvents": [event("ConfirmEnvironmentRegistration"), event("AssignController")],
+                 "nextPageToken": "next"}
+        second = {"auditEvents": [event("ReportStatus", revision="1"), event("ReplaceSpec", revision="1")]}
+        with redirect_stdout(io.StringIO()):
+            self.runner.command = Mock(side_effect=[first, second])
+            self.runner.verify_audit(self.stream, self.address, "1")
+            self.assertEqual(self.runner.command.call_args.args[-2:], ("--page-token", "next"))
+            for page in (first, {"auditEvents": [event("ReportStatus", revision="2"), second["auditEvents"][1]]},
+                         {"auditEvents": [event("ReportStatus", address={}, revision="1"), second["auditEvents"][1]]}):
+                self.runner.command = Mock(side_effect=[first, page])
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.verify_audit(self.stream, self.address, "1")
+
+    def test_web_probe_uses_only_the_pinned_application(self):
+        component, = acceptance.web_spec("image")["components"]
+        self.assertEqual((component["kind"], component["componentId"], component["image"]), ("web", "app", "image"))
+        self.assertNotIn("route", component)
+        self.assertEqual(component["containerPort"], component["readinessProbe"]["port"])
+        self.assertIn("iori-ready", component["args"]["values"][1])
 
 
 class AssignmentTest(unittest.TestCase):

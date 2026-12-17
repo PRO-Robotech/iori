@@ -376,6 +376,11 @@ func (c *confirmation) checkRegistry(ctx context.Context, query RegistrationQuer
 	outbound := query
 	outbound.Ancestors = slices.Clone(query.Ancestors)
 	response, err := c.config.Registry.CheckRegistration(ctx, outbound)
+	// Preserve the adapter's diagnosis for operator metrics. Untyped errors
+	// and cancellation without an identified source remain unclassified.
+	if source := apierror.SourceOf(err); source != "" {
+		return apierror.DependencyFor(source, err)
+	}
 	if err != nil || ctx.Err() != nil {
 		return apierror.Dependency()
 	}

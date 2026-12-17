@@ -121,23 +121,22 @@ func (c *ChildRegistrationClient) RegisterChild(ctx context.Context, write Nativ
 
 	response, err := c.transport.RoundTrip(req)
 	if err != nil {
-		return time.Time{}, ResponseMeta{}, transportError(err, true)
+		return time.Time{}, ResponseMeta{Failure: ResponseTransportFailure}, transportError(err, true)
 	}
 	defer response.Body.Close()
 	meta := responseMetadata(response.Header, response.StatusCode)
 	if response.StatusCode != http.StatusOK {
 		return time.Time{}, meta, childRegistrationStatusError(response.StatusCode)
 	}
-	mediaType, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
-	if err != nil || mediaType != "application/json" {
-		return time.Time{}, meta, ambiguousMutation()
-	}
 	raw, err := io.ReadAll(io.LimitReader(response.Body, maxChildRegistrationReply+1))
 	if err != nil {
+		meta.Failure = ResponseBodyFailure
 		return time.Time{}, meta, transportError(err, true)
 	}
+	mediaType, _, mediaErr := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	var reply iamv1.RegisterChildResponse
-	if len(raw) > maxChildRegistrationReply || wireJSON.Unmarshal(raw, &reply) != nil ||
+	if len(raw) > maxChildRegistrationReply || mediaErr != nil || mediaType != "application/json" ||
+		wireJSON.Unmarshal(raw, &reply) != nil ||
 		reply.GetVersion().CheckValid() != nil || !registrationversion.Valid(reply.GetVersion().AsTime()) {
 		return time.Time{}, meta, ambiguousMutation()
 	}

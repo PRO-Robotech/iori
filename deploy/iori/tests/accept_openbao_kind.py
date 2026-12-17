@@ -115,6 +115,12 @@ VAULT_RECOVERY_UNAVAILABLE = re.compile(
     rb": Iori request failed \(HTTP 503, DEPENDENCY_UNAVAILABLE\)"
 )
 VAULT_MUTATION_NOTICE = re.compile(COMMAND_NOTICE.pattern + rb"|Iori Vault retrying the saved intent")
+REGISTRATION_BUDGET = 250
+REGISTRATION_DELAYS = (2, 5, 10)
+REGISTRATION_NOTICE = re.compile(
+    rb"Iori registration stage=(application|environment) phase=(register|confirm)-(transport|body|response|journal) "
+    rb"http=(0|[1-5][0-9]{2}) retry=(true|false)"
+)
 ASSIGNMENT_INTENT = "assignment.intent.json"
 ASSIGNMENT_INTENT_NOTICE = re.compile(rb"Iori intent file /\S*/assignment\.intent\.json")
 ASSIGNMENT_RESPONSE_NOTICE = re.compile(
@@ -186,6 +192,10 @@ class AssignmentUnavailable(AcceptanceFailure):
     """A saved assignment can be replayed after a classified temporary failure."""
 
 
+class ConfirmationUnavailable(AcceptanceFailure):
+    """Only an interrupted Iori confirmation with a durable Kaname version."""
+
+
 class RevisionUnavailable(AcceptanceFailure):
     """A complete Iori dependency failure with a confirmed revision intent."""
 
@@ -217,6 +227,26 @@ def revision_reply_lines(body, expected_intent):
     # A resume may read the saved operation instead of issuing ReplaceSpec.
     require(path is not None or resuming, "Iori revision write did not report the saved intent")
     return lines
+
+
+def check_registration_failure(lines, intent):
+    # A saved reservation has already been read. A retry can only repeat the
+    # Iori confirmation on that journal, never a new Kaname issuance.
+    if len(lines) not in (2, 3) or (len(lines) == 3 and not REQUEST_ID_NOTICE.fullmatch(lines[2])):
+        return
+    notice = REGISTRATION_NOTICE.fullmatch(lines[0])
+    if notice is None:
+        return
+    stage, action, phase, status, retry = notice.groups()
+    message = f"registration {stage.decode()} {action.decode()} failed (HTTP {status.decode()}, {phase.decode()})"
+    permitted = (intent == "first.intent.json" or (intent == "second.intent.json" and stage == b"environment"))
+    temporary = ((status, phase) in {(b"0", b"transport"), (b"200", b"body")}
+                 or status in {b"502", b"503", b"504"} and phase in {b"body", b"response"})
+    expected = (lines[1] == b"Iori mutation outcome is unknown" or
+                (status == b"503" and phase == b"response" and lines[1] == REVISION_DEPENDENCY_UNAVAILABLE))
+    if permitted and action == b"confirm" and retry == b"true" and temporary and expected:
+        raise ConfirmationUnavailable(message)
+    raise AcceptanceFailure(message)
 
 
 def check_assignment_failure(lines):
@@ -351,10 +381,13 @@ class AdminStream:
             require(chunk, "CLI closed before the expected reply")
             self.buffer.extend(chunk)
 
-    def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False, revision_intent=None):
+    def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
+              revision_intent=None, registration_intent=None):
         frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
         body = frame[:-len(b"iori> ")]
         lines = body.splitlines() if revision_intent is None else revision_reply_lines(body, revision_intent)
+        if registration_intent:
+            check_registration_failure(lines, registration_intent)
         if assignment_write:
             check_assignment_failure(lines)
         if notices is not None:
@@ -526,6 +559,19 @@ def worker_spec(image, *, bindings=None):
     return {"schemaVersion": "1", "components": [worker]}
 
 
+def web_spec(image):
+    listener = (
+        "while true; do "
+        r"printf 'HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\niori-ready' "
+        "| /usr/bin/nc -l -p 8080 -w 2 >/dev/null 2>&1 || sleep 1; done"
+    )
+    return {"schemaVersion": "1", "components": [{
+        "componentId": "app", "kind": "web", "replicas": 1, "image": image, "containerPort": 8080,
+        "readinessProbe": {"port": 8080, "path": "/ready"},
+        "command": {"values": ["/bin/sh"]}, "args": {"values": ["-ec", listener]},
+    }]}
+
+
 def verify_installed_certificates(items):
     counts = {"prt-iori": 33, "prt-kaname": 11, "prt-openbao": 4, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
@@ -619,6 +665,41 @@ class Acceptance:
                     "invalid Iori revision write receipt")
             return revision
 
+    def register_reservation(self, console, address, intent):
+        require(intent in ("first.intent.json", "second.intent.json"), "unexpected registration journal")
+        self.phase("register the reserved application and environment" if intent == "first.intent.json"
+                   else "register the second environment")
+        deadline = time.monotonic() + REGISTRATION_BUDGET
+        expired = "registration exceeded its time budget"
+        for attempt in range(len(REGISTRATION_DELAYS) + 1):
+            self.ensure_sign_in(console, PORTALS, deadline=deadline)
+            console.command("resume", "--intent-file", intent, timeout=min(15, seconds_left(deadline, expired)))
+            try:
+                result = console.reply(timeout=seconds_left(deadline, expired), notices=COMMAND_NOTICE,
+                                       registration_intent=intent)
+            except ConfirmationUnavailable as error:
+                if attempt == len(REGISTRATION_DELAYS):
+                    raise AcceptanceFailure("registration remained unavailable after three resumes") from None
+                delay = REGISTRATION_DELAYS[attempt]
+                require(seconds_left(deadline, expired) > delay, expired)
+                print("CHECK resume the same registration after", error, flush=True)
+                time.sleep(delay)
+                continue
+            seconds_left(deadline, expired)
+            op = result.get("operation")
+            require(isinstance(op, dict) and op.get("done") is True and "error" not in result and "error" not in op
+                    and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", op.get("id", "")), "invalid confirmation operation")
+            receipt = op.get("response")
+            require(isinstance(receipt, dict) and receipt.get("address") == address
+                    and receipt.get("@type") == "type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt"
+                    and receipt.get("result") in ("confirmed", "already_confirmed")
+                    and op.get("principalType") == "user" and op.get("principalId")
+                    and op.get("principalId") == op.get("createdBy"), "invalid registration confirmation receipt")
+            read = self.command(console, "verify the registration operation and its exact address",
+                                "operation", "get", "--id", op["id"])["operation"]
+            require(read == op, "saved registration confirmation differs from its read-back")
+            return
+
     def assign_initial_environment(self, console, account, project_id, app, env):
         try:
             result = self.command(
@@ -644,7 +725,8 @@ class Acceptance:
         require(assignment.get("address") == {"accountId": account, "projectId": project_id, "applicationId": app,
                                              "environmentId": env}, "assignment changed scope")
 
-    def run(self, context, client, registry):
+    def run(self, context, client, registry, scenario="worker"):
+        self.scenario = scenario
         self.kubectl = ("kubectl", "--context", context)
         self.registry = registry
         self.phase("verify the isolated Kind context")
@@ -754,11 +836,10 @@ class Acceptance:
                               "--reservation", operation["id"])["grants"]
         require(len(grants) == 4 and all(g["bindingId"] for g in grants)
                 and {g["roleId"] for g in grants} == APPLICATION_ROLES, "application grants are incomplete")
-        registration = self.command(
-            console, "register application, environment and workload identity", "resume", "--intent-file",
-            "first.intent.json", timeout=140,
-        )["operation"]["response"]
-        require(registration["result"] in ("confirmed", "already_confirmed"), "registration was not confirmed")
+        self.register_reservation(console, created["initialEnvironment"], "first.intent.json")
+        destination = None
+        if self.scenario == "promote":
+            destination = self.create_destination(console, account, project_id, app, env)
         self.assign_initial_environment(console, account, project_id, app, env)
         source = f"{self.registry}/iori/imports/alpine@{ALPINE_DIGEST}"
         image = self.command(console, "import and publish the signed OCI manifest", "image", "import",
@@ -766,8 +847,8 @@ class Acceptance:
         require(image == f"zot.prt-zot.svc.cluster.local:5000/iori/apps/{account}--{app}@{ALPINE_DIGEST}",
                 "published image address or digest differs")
 
-        self.phase("stage one worker in the private console")
-        console.put("spec.yaml", worker_spec(image))
+        self.phase("stage the application in the private console")
+        console.put("spec.yaml", web_spec(image) if self.scenario == "web" else worker_spec(image))
         spec = ("--env", env, "--spec", "spec.yaml")
         valid = self.command(console, "validate the worker specification and image", "spec", "validate", *spec)
         require(valid["valid"] is True, "invalid worker specification")
@@ -781,7 +862,121 @@ class Acceptance:
         require(deployment["status"].get("availableReplicas") == 1 and template["serviceAccountName"] == app
                 and any(container["image"] == image for container in template["containers"]),
                 "Deployment read-back differs from the accepted worker")
-        self.bindings_trial(console, account, app, env, image, revision)
+        if self.scenario == "web":
+            self.verify_web(account, app, env, revision)
+        elif destination is not None:
+            self.promote(console, account, app, env, destination, image, revision)
+        else:
+            self.bindings_trial(console, account, app, env, image, revision)
+        self.verify_audit(console, created["initialEnvironment"], revision)
+
+    def verify_audit(self, console, address, revision):
+        env = address["environmentId"]
+        common = ("audit", "list", "--env", env, "--page-size", "10")
+        seen, cursors, actions = set(), set(), set()
+        args = common
+        for _ in range(10):
+            page = self.command(console, "check audit events in the exact environment", *args)
+            events = page["auditEvents"]
+            require(0 < len(events) <= 10, "invalid audit page size")
+            for event in events:
+                require(event["address"] == address and event["eventId"] not in seen,
+                        "audit event scope or identity changed")
+                seen.add(event["eventId"])
+                if event["action"] in ("ReplaceSpec", "ReportStatus") and event.get("revision") != revision:
+                    continue
+                actions.add(event["action"])
+            if {"ConfirmEnvironmentRegistration", "AssignController", "ReplaceSpec", "ReportStatus"} <= actions:
+                return
+            token = page.get("nextPageToken")
+            require(token and token not in cursors, "missing audit history or repeated cursor")
+            cursors.add(token)
+            args = (*common, "--page-token", token)
+        raise AcceptanceFailure("required audit events were not found within 100 records")
+
+    def verify_web(self, account, app, env, revision):
+        self.phase("verify the private web response")
+        pods = self.read_kube("-n", account, "get", "pods")["items"]
+        ready = []
+        for pod in pods:
+            meta = pod["metadata"]
+            annotations = meta.get("annotations", {})
+            if (not meta.get("deletionTimestamp") and pod["spec"].get("serviceAccountName") == app
+                    and meta.get("labels", {}).get("iori.pro-robotech.io/environment-id") == env
+                    and annotations.get("iori.pro-robotech.io/spec-revision") == revision
+                    and annotations.get("iori.pro-robotech.io/assignment-generation") == "1"
+                    and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))):
+                ready.append(meta["name"])
+        require(len(ready) == 1, "expected a unique ready web Pod")
+        with port_forward(self.kubectl, account, "pod/" + ready[0], 8080) as port:
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                connection.request("GET", "/ready")
+                response = connection.getresponse()
+                require(response.status == 200 and response.read(64) == b"iori-ready", "unexpected private web response")
+            finally:
+                connection.close()
+        self.phase("verified HTTP 200 on the private web Pod")
+
+    def create_destination(self, console, account, project, app, source):
+        op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", "production",
+                          "--reserve-only", "--intent-file", "second.intent.json")["operation"]
+        address = op["response"]["environment"]
+        env = address["environmentId"]
+        require(re.fullmatch(r"ien-[0-9a-hjkmnp-tv-z]{17}", env) and env != source and op["done"] is True
+                and address == {"accountId": account, "projectId": project, "applicationId": app, "environmentId": env},
+                "unexpected destination reservation")
+        read = self.command(console, "read back the destination reservation", "operation", "get", "--id", op["id"])
+        require(read["operation"] == op, "destination reservation receipt changed")
+        grants = self.command(console, "grant the exact destination scope", "project", "grant", "--project", project,
+                              "--confirm", project, "--reservation", op["id"], "--app", app)["grants"]
+        require(len(grants) == 2 and {g["roleId"] for g in grants} == {"role02c272c55c094e54", "rol862867c9af78ae1ff"}
+                and all(g["bindingId"] and g["projectId"] == project and
+                        g["targets"] == [{"type": "iori.environment", "id": env}] for g in grants),
+                "unexpected destination grants")
+        self.register_reservation(console, address, "second.intent.json")
+        assignment = self.command(
+            console, "assign the second environment", "env", "assign", "--env", env, "--controller", KIND_CONTROLLER,
+            "--expected-generation", "0", "--intent-file", "assignment-second.intent.json",
+        )["operation"]["response"]
+        require(assignment["address"] == address and assignment["generation"] == "1"
+                and assignment["result"] == "requested", "unexpected destination assignment")
+        apps = self.command(console, "verify the application catalog", "app", "list", "--project", project)["applications"]
+        require(any(row["id"] == app and row["registration"] == "confirmed" for row in apps), "missing application")
+        envs = self.command(console, "verify the environment catalog", "env", "list", "--app", app)["environments"]
+        require(len(envs) == 2 and {e["id"] for e in envs if e["registration"] == "confirmed" and
+                                  e["applicationId"] == app} == {source, env}, "invalid environment catalog")
+        return env
+
+    def history_digest(self, console, env, revision, image):
+        page = self.command(console, "read spec history", "spec", "history", "--env", env, "--page-size", "1")
+        rows = page["specRevisions"]
+        snap = self.command(console, "read the exact revision", "spec", "show", "--env", env, "--revision", revision)
+        require(len(rows) == 1 and rows[0]["revision"] == snap["revision"] == revision
+                and rows[0]["specDigest"] == snap["specDigest"] and len(snap["componentFingerprints"]) == 1
+                and snap["spec"]["components"][0]["image"] == image, "historical revision does not match")
+        return snap["specDigest"]
+
+    def promote(self, console, account, app, source, destination, image, revision):
+        digest = self.history_digest(console, source, revision, image)
+        status = self.command(console, "verify ready status with watch", "status", "--env", source,
+                              "--revision", revision, "--watch", "--timeout", "90s", timeout=105,
+                              notices=re.compile(rb"Revision [0-9]+ is [a-z_]+"))
+        require(status["result"] == "ready" and status["revision"] == revision and
+                status["address"]["environmentId"] == source, "watch did not report the source revision")
+        console.put("target.yaml", worker_spec(image))
+        target = self.write_revision(console, "promote the ready worker", "promote", "--from-env", source,
+                                     "--revision", revision, "--env", destination, "--spec", "target.yaml",
+                                     intent="promote.intent.json", timeout=160)
+        self.observe(console, destination, target)
+        require(self.history_digest(console, destination, target, image) == digest, "promoted content differs")
+        self.observe(console, source, revision)
+        for name in (source, destination):
+            deployment = self.read_kube("-n", account, "get", "deployment", name)
+            spec = deployment["spec"]["template"]["spec"]
+            require(deployment["status"].get("availableReplicas") == 1 and spec["serviceAccountName"] == app
+                    and any(c["image"] == image for c in spec["containers"]), "promoted workload is unavailable")
+        self.phase("verified two ready deployments with matching content and unchanged source")
 
     def observe(self, console, env, revision):
         self.phase("observe the desired worker revision")
@@ -933,6 +1128,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
+    parser.add_argument("--scenario", choices=("worker", "web", "promote"), default="worker",
+                        help="fresh user trial with bindings and rollback, private web, or promotion across two environments")
     args = parser.parse_args()
     require(re.fullmatch(r"kind-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", args.context),
             "--context must name an isolated kind cluster")
@@ -949,7 +1146,7 @@ def arguments():
     client = package / "bin" / "iori"
     require((package / "SHA256SUMS").is_file() and client.is_file() and client.resolve() == client
             and os.access(client, os.X_OK), "--package must contain its executable bin/iori and SHA256SUMS")
-    return args.context, client, args.registry
+    return args.context, client, args.registry, args.scenario
 
 
 def main():

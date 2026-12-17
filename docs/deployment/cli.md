@@ -6,7 +6,7 @@
 
 ### Локальная сборка и профиль оператора
 
-Соберите `iori` из корня репозитория. Для вызовов CLI нужен доступный HTTPS API Iori и действующее удостоверение Kaname для этой установки. В сборке доступны `profile set`, `auth login`, `app create`, `app list`, `env create`, `env list`, `spec validate`, `spec history`, `spec show`, `deploy`, `resume`, `rollback`, `promote`, `operation get`, `status` и команды Secret и Config из раздела Vault. Серверное чтение истории проверено через HTTPS и PostgreSQL. Для проверки `status` и готовности источника в `promote` пока используется тестовый HTTPS API.
+Соберите `iori` из корня репозитория. Для вызовов CLI нужен доступный HTTPS API Iori и действующее удостоверение Kaname для этой установки. В сборке доступны `profile set`, `auth login`, `app create`, `app list`, `env create`, `env list`, `spec validate`, `spec history`, `spec show`, `audit list`, `deploy`, `resume`, `rollback`, `promote`, `operation get`, `status` и команды Secret и Config из раздела Vault. Серверное чтение истории проверено через HTTPS и PostgreSQL. На чистом Kind с пакетом `0a8926d0` через консоль admin проверены `status --watch`, `promote` и готовность обоих окружений после переноса.
 
 ```sh
 GOWORK=off go build -mod=readonly -trimpath -o ./iori ./cmd/iori
@@ -220,6 +220,8 @@ env assign --env ENVIRONMENT_ID --controller CONTROLLER_SUBJECT_ID --expected-ge
 
 `resume` регистрирует App и Env в Kaname с регистрационным токеном текущего пользователя, подтверждает их в Iori основным токеном и продолжает настроенную федерацию workload. Сверьте `.operation.id`, точный `.operation.response.address` и `result` со значением `confirmed` или `already_confirmed`. Квитанция назначения возвращает `generation` и `result=requested`. Контроллер обрабатывает назначение и готовит барьер. По квитанции назначения можно подтвердить принятие запроса, а состояние ревизии проверяется отдельно. При неоднозначном ответе повторите `resume --intent-file PATH` с исходным журналом в том же сеансе. При истечении удостоверений пройдите вход снова тем же пользователем и теми же OAuth-клиентами. Для чтения известной операции Iori используйте `operation get --id OPERATION_ID`.
 
+Если во время регистрации связь оборвалась, сохраните текущий сеанс и исходный журнал. В диагностике `stage=application` или `stage=environment` указывает ресурс. Фаза `register-*` относится к Kaname, `confirm-*` — к подтверждению в Iori. При `retry=true` повторите `resume` по тому же файлу. CLI сверит исходную резервацию, адрес и пользователя и использует сохранённую версию Kaname и тот же ключ подтверждения. При `retry=false` разберите причину до повторной операции. Не повторяйте выпуск удостоверения workload, если результат его создания неизвестен. ID резервации и ID подтверждения различаются. Для проверки результата регистрации нужен ID подтверждения.
+
 ### Второе окружение
 
 При создании второго Environment укажите в выдаче родительское приложение. Квитанция операции должна принадлежать вошедшему пользователю в том же Account и Project. На новое окружение выдаются только `iori.operator` пользователю и `iori.controller` контроллеру. Права на образы относятся к общему приложению.
@@ -283,6 +285,13 @@ rollback --env ENVIRONMENT_ID --to PREVIOUS_REVISION --wait --intent-file rollba
 promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env TARGET_ENV_ID --spec target.yaml --wait --intent-file promote.intent.json
 ```
 
+Для просмотра событий окружения используйте основной вход пользователя с правом `readAudit` на этом Env. События содержат время, действие, результат и идентификаторы для сверки с операциями. При наличии `nextPageToken` подставьте его в следующий запрос к тому же окружению.
+
+```text
+audit list --env ENVIRONMENT_ID --page-size 20
+audit list --env ENVIRONMENT_ID --page-size 20 --page-token NEXT_PAGE_TOKEN
+```
+
 Закончив работу, введите `exit`. Консоль удаляет временный профиль, удостоверения, переданные файлы и журналы этой сессии. Сохраните нужные публичные ID и номера ревизий заранее. Оператор завершает локальный канал callback. Браузерную сессию завершайте в Kaname по правилам площадки.
 
 ## Команды и запросы
@@ -299,6 +308,7 @@ promote --from-env SOURCE_ENV_ID --revision READY_REVISION --env TARGET_ENV_ID -
 | `iori secret create --env ID --name NAME --values-file FILE` | `POST /secrets` с теми же полями отдельного Secret. Значения идут в Vault. Квитанция содержит метаданные и имена ключей. |
 | `iori spec validate --env ID --spec FILE` | `POST /environments/{environment_id}:validateSpec`. Тело — непосредственно `ApplicationSpec` из файла. Ответ `ValidateSpecReply` показывает нормализованную декларацию и версию правил этой проверки. Записи и квитанции здесь отсутствуют. |
 | `iori spec history --env ID` | `GET /environments/{environment_id}/specRevisions` с правом чтения истории. Через `--page-size N` и `--page-token TOKEN` передаются `pageSize` и `pageToken`. Каждая запись содержит ревизию, время и digest декларации. |
+| `iori audit list --env ID` | `GET /environments/{environment_id}/auditEvents` с правом `readAudit`. Возвращает `auditEvents` и при наличии продолжения `nextPageToken`. Через `--page-size N` и `--page-token TOKEN` передаются `pageSize` и `pageToken`. |
 | `iori spec show --env ID --revision N` | `GET /environments/{environment_id}/specRevisions/{revision}` возвращает историческую декларацию и отпечатки без значений Vault. |
 | `iori deploy --env ID --spec FILE [--wait --timeout 10m] [--intent-file PATH] [--write-precondition-file PATH]` | По умолчанию сначала `GET /environments/{environment_id}` с чтением канонической цели и `writePrecondition` из одного снимка. Затем `POST /environments/{environment_id}:replaceSpec` с полным телом `{"writePrecondition": "…", "spec": {…}}`. Результат `saved` или `already_current` возвращает ревизию в `ReplaceSpecReceipt`. `--wait` проверяет эту числовую ревизию. |
 | `iori status --env ID [--revision N] [--watch --timeout 10m]` | `GET /environments/{environment_id}/status` для текущей декларации. `--revision N` передаёт `?revision=N`. `--watch` закрепляет переданный номер либо номер из первого успешного ответа, затем опрашивает только его. |
