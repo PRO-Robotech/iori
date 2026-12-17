@@ -705,8 +705,8 @@ def readiness_listener(marker):
             "/bin/busybox", "awk", parser]
 
 
-def worker_spec(image, *, bindings=None):
-    worker = {"componentId": "app", "kind": "worker", "replicas": 1, "image": image}
+def worker_spec(image, *, bindings=None, replicas=1):
+    worker = {"componentId": "app", "kind": "worker", "replicas": replicas, "image": image}
     if bindings is None:
         worker["command"] = {"values": ["/bin/sleep"]}
         worker["args"] = {"values": ["3600"]}
@@ -1416,8 +1416,14 @@ class Acceptance:
 
     def observe(self, console, env, revision):
         self.phase("observe the desired worker revision")
-        deadline = time.monotonic() + 8 * 60
+        started = time.monotonic()
+        deadline = started + 8 * 60
         message = "worker revision did not become ready within eight minutes"
+
+        def record(state):
+            # Only validated states and local elapsed time. Never log response bodies or identities.
+            print("TIMING revision_status", state, "elapsed_ms", int((time.monotonic() - started) * 1000), flush=True)
+
         unavailable = 0
         previous_state = None
         while True:
@@ -1448,10 +1454,12 @@ class Acceptance:
                     require(status.get("currentAssignmentGeneration") == "1",
                             "ready status refers to a different revision or assignment")
                     seconds_left(deadline, message)
+                    record("ready")
                     return
                 require(result == "wait" and state in WAITING_STATES, "unexpected worker revision status")
                 if state != previous_state:
                     print("CHECK worker revision state", state, flush=True)
+                    record(state)
                     previous_state = state
             time.sleep(min(5, seconds_left(deadline, message)))
 
@@ -1600,6 +1608,8 @@ class Acceptance:
         config, config_target, config_grant, _ = self.item(console, env, "config", "marker", 8, 12)
         require(secret_grant["serviceAccountId"] == config_grant["serviceAccountId"]
                 and secret_grant["bindingId"] != config_grant["bindingId"], "expected two grants for one workload")
+        self.phase("read the enrolled Kubernetes ServiceAccount")
+        account_uid = self.service_account_uid(account, app)
         self.phase("stage the worker with version 1 bindings")
         console.put("bindings.yaml", worker_spec(image, bindings=[secret, config]))
         spec = ("--env", env, "--spec", "bindings.yaml")
@@ -1609,22 +1619,52 @@ class Acceptance:
                                        intent="bound.intent.json", timeout=110)["revision"]
         require(int(revision) == int(first) + 1, "the bound revision was not committed")
         self.observe(console, env, revision)
-        self.verify_delivery(account, app, env, revision, image)
+        original = self.verify_delivery(account, app, env, revision, image)
+        require(self.service_account_uid(account, app) == account_uid, "bound revision replaced the ServiceAccount")
 
-        for kind, target, grant in (("secret", secret_target, secret_grant), ("config", config_target, config_grant)):
+        self.phase("scale the same worker with its existing grants")
+        console.put("scaled.yaml", worker_spec(image, bindings=[secret, config], replicas=2))
+        spec = ("--env", env, "--spec", "scaled.yaml")
+        valid = self.validate_spec(console, "validate the two worker replicas", *spec)
+        require(valid["valid"] is True, "invalid scaled specification")
+        scaled = self.write_revision(console, "deploy two replicas with the original grants", "deploy", *spec,
+                                     intent="scaled.intent.json", timeout=110)["revision"]
+        require(int(scaled) == int(revision) + 1, "scaling did not create a new revision")
+        self.observe(console, env, scaled)
+        current = self.verify_delivery(account, app, env, scaled, image, replicas=2)
+        require(original.isdisjoint(current) and self.service_account_uid(account, app) == account_uid,
+                "expected replacement Pods under the original ServiceAccount")
+        grants = (("secret", secret_target, secret_grant), ("config", config_target, config_grant))
+        for kind, target, grant in grants:
+            self.verify_existing_grant(console, kind, target, grant)
+        self.phase("verified two replacement Pods using the same ServiceAccount and both original grants")
+        for kind, target, grant in grants:
             receipt = self.command(console, "revoke the exact " + kind + " grant", "workload", "revoke",
                                    *target, "--binding", grant["bindingId"])
             require(receipt["status"] == "REVOKED" and receipt["bindingId"] == grant["bindingId"],
                     "unexpected revocation receipt")
         rollback = self.write_revision(console, "roll back to the worker without bindings", "rollback", "--env", env,
                                        "--to", first, intent="revert.intent.json", timeout=105)["revision"]
-        require(int(rollback) == int(revision) + 1, "rollback did not create a new revision")
+        require(int(rollback) == int(scaled) + 1, "rollback did not create a new revision")
         self.observe(console, env, rollback)
 
-    def verify_delivery(self, account, app, env, revision, image):
+    def service_account_uid(self, account, app):
+        metadata = self.read_kube("-n", account, "get", "serviceaccount", app)["metadata"]
+        require(metadata.get("name") == app and metadata.get("namespace") == account
+                and metadata.get("uid") and not metadata.get("deletionTimestamp"), "missing active ServiceAccount")
+        return metadata["uid"]
+
+    def verify_existing_grant(self, console, kind, target, grant):
+        current = self.command(console, "verify the original " + kind + " grant after scaling",
+                               "workload", "grant", *target, "--binding", grant["bindingId"])
+        require(current.get("status") == "ACTIVE" and all(current.get(k) == grant[k] for k in
+                ("bindingId", "serviceAccountId", "roleId", "environmentId", "projectId", "target")),
+                "the workload grant changed during scaling")
+
+    def verify_delivery(self, account, app, env, revision, image, *, replicas=1):
         self.phase("verify delivery identity and version 1 consumption")
         pods = self.read_kube("-n", account, "get", "pods")["items"]
-        delivered = False
+        delivered, materials = set(), set()
         for pod in pods:
             metadata, spec = pod["metadata"], pod["spec"]
             if metadata.get("deletionTimestamp") or spec.get("serviceAccountName") != app:
@@ -1643,7 +1683,18 @@ class Acceptance:
                        for c in init):
                 continue
             require(annotations.get("iori.pro-robotech.io/vault-delivery") == "kaname-jwt"
+                    and spec.get("automountServiceAccountToken") is False
                     and not any("secret" in v for v in spec.get("volumes", [])), "unexpected delivery route")
+            digest = annotations.get("iori.pro-robotech.io/delivery-material-digest", "")
+            config = annotations.get("iori.pro-robotech.io/delivery-config-map")
+            require(config and re.fullmatch(r"sha256:[0-9a-f]{64}", digest), "missing delivery material identity")
+            materials.add((config, digest))
+            inputs = {v["name"] for v in spec.get("volumes", [])
+                      if any("serviceAccountToken" in src for src in v.get("projected", {}).get("sources", []))}
+            recipients = [c["name"] for c in spec.get("initContainers", []) + spec["containers"]
+                          if any(m["name"] in inputs for m in c.get("volumeMounts", []))]
+            require(inputs == {"iori-delivery-input"} and recipients == ["iori-delivery"],
+                    "the workload token must be isolated to the delivery init container")
             workers = [c for c in spec["containers"] if c["image"] == image]
             require(len(workers) == 1, "expected the worker container in the delivered Pod")
             worker = workers[0]
@@ -1651,8 +1702,13 @@ class Acceptance:
                     "a binding surfaced in the Pod specification")
             logs = output(*self.kubectl, "logs", "-n", account, metadata["name"], "-c", worker["name"], "--tail=8")
             require(b"iori-bindings-ok" in logs.splitlines(), "worker did not verify version 1 of both bindings")
-            delivered = True
+            uid = metadata.get("uid")
+            require(uid and uid not in delivered, "missing or duplicate Pod UID")
+            delivered.add(uid)
         require(delivered, "no Pod successfully delivered the pinned bindings")
+        require(len(delivered) == replicas and len(materials) == 1,
+                "replica count or shared delivery material differs")
+        return frozenset(delivered)
 
 
 class ArgumentParser(argparse.ArgumentParser):

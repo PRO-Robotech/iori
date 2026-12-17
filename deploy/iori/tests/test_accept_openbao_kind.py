@@ -127,11 +127,18 @@ class WorkerSpecTest(unittest.TestCase):
 
         def pod(name, revision="2", generation="1", env="env", phase="Running", ready="True"):
             return {
-                "metadata": {"name": name, "labels": {"iori.pro-robotech.io/environment-id": env},
+                "metadata": {"name": name, "uid": "uid-" + name,
+                             "labels": {"iori.pro-robotech.io/environment-id": env},
                              "annotations": {"iori.pro-robotech.io/spec-revision": revision,
                                              "iori.pro-robotech.io/assignment-generation": generation,
+                                             "iori.pro-robotech.io/delivery-material-digest": "sha256:" + "a" * 64,
+                                             "iori.pro-robotech.io/delivery-config-map": "config",
                                              "iori.pro-robotech.io/vault-delivery": "kaname-jwt"}},
-                "spec": {"serviceAccountName": "app", "containers": [{"name": "app", "image": "image"}]},
+                "spec": {"serviceAccountName": "app", "automountServiceAccountToken": False,
+                         "volumes": [{"name": "iori-delivery-input",
+                                     "projected": {"sources": [{"serviceAccountToken": {}}]}}],
+                         "initContainers": [{"name": "iori-delivery", "volumeMounts": [{"name": "iori-delivery-input"}]}],
+                         "containers": [{"name": "app", "image": "image"}]},
                 "status": {"phase": phase, "conditions": [{"type": "Ready", "status": ready}],
                            "initContainerStatuses": [{"name": "iori-delivery",
                                                        "state": {"terminated": {"exitCode": 0}}}]},
@@ -147,6 +154,38 @@ class WorkerSpecTest(unittest.TestCase):
             items.append(pod("current"))
             check.verify_delivery("account", "app", "env", "2", "image")
             log.assert_called_once_with("kubectl", "logs", "-n", "account", "current", "-c", "app", "--tail=8")
+
+            items.append(pod("second"))
+            expected = frozenset(("uid-current", "uid-second"))
+            self.assertEqual(check.verify_delivery("account", "app", "env", "2", "image", replicas=2), expected)
+            for change in (
+                lambda p: p["metadata"].update(uid="uid-current"),
+                lambda p: p["metadata"]["annotations"].update({"iori.pro-robotech.io/delivery-config-map": "other"}),
+                lambda p: p["spec"].update(serviceAccountName="other"),
+                lambda p: p["spec"].update(automountServiceAccountToken=True),
+                lambda p: p["spec"]["containers"][0].update(volumeMounts=[{"name": "iori-delivery-input"}]),
+                lambda p: p["status"]["conditions"][0].update(status="False"),
+                lambda p: p["status"]["initContainerStatuses"][0]["state"]["terminated"].update(exitCode=1),
+            ):
+                items[-1] = pod("second")
+                change(items[-1])
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    check.verify_delivery("account", "app", "env", "2", "image", replicas=2)
+
+    def test_scaling_requires_the_original_active_grant(self):
+        runner = acceptance.Acceptance()
+        grant = dict(bindingId="binding", environmentId="env", serviceAccountId="sa", status="ACTIVE",
+                     projectId="project", roleId="role", target={"type": "iori.secret", "id": "item"})
+        target = ("--env", "env", "--secret", "item")
+        with patch.object(runner, "command", return_value=grant.copy()) as read:
+            runner.verify_existing_grant(None, "secret", target, grant)
+            self.assertEqual(read.call_args.args[2:], ("workload", "grant", *target, "--binding", "binding"))
+            for field in grant:
+                read.return_value = {**grant, field: "changed"}
+                with self.subTest(field=field), self.assertRaises(acceptance.AcceptanceFailure):
+                    runner.verify_existing_grant(None, "secret", target, grant)
+        scaled, = acceptance.worker_spec("image", bindings=[{"envName": "SMOKE_CONFIG"}], replicas=2)["components"]
+        self.assertEqual(scaled["replicas"], 2)
 
     def test_first_revision_runs_without_delivery(self):
         worker, = acceptance.worker_spec("image")["components"]
@@ -1371,6 +1410,25 @@ class ObserveTest(unittest.TestCase):
         self.assertEqual(runner.sign_in.call_args.args[1:], acceptance.PORTALS[0])
         self.assertEqual([call.args for call in console.command.call_args_list],
                          [("status", "--env", self.env, "--revision", "1")] * 3)
+
+    def test_timings_start_again_per_revision_and_only_report_known_states(self):
+        runner, console, log = acceptance.Acceptance(), Mock(), io.StringIO()
+        runner.ensure_sign_in = Mock()
+        console.reply.side_effect = [self.status(result="wait", state="reconciling"), self.status(), self.status()]
+        now = 100
+
+        def sleep(seconds):
+            nonlocal now
+            now += seconds
+
+        with redirect_stdout(log), patch.object(acceptance.time, "monotonic", side_effect=lambda: now), \
+                patch.object(acceptance.time, "sleep", side_effect=sleep):
+            runner.observe(console, self.env, "1")
+            runner.observe(console, self.env, "1")
+        self.assertEqual([line for line in log.getvalue().splitlines() if line.startswith("TIMING ")], [
+            "TIMING revision_status reconciling elapsed_ms 0", "TIMING revision_status ready elapsed_ms 5000",
+            "TIMING revision_status ready elapsed_ms 0",
+        ])
 
     def test_terminal_or_mismatched_status_never_reaches_a_later_ready_reply(self):
         for status, reason in (
