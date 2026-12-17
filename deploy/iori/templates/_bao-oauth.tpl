@@ -189,7 +189,9 @@ metadata:
   namespace: {{ $namespace }}
   labels: {{ $labels | toYaml | nindent 4 }}
 spec:
-  activeDeadlineSeconds: 600
+  {{- /* Dependent Jobs spend part of their deadline waiting for the primary
+         receipt. Reserve another 90 s for enrollment within Helm's 12 min. */}}
+  activeDeadlineSeconds: {{ ternary 600 690 (eq $purpose "primary") }}
   backoffLimit: 2
   template:
     metadata:

@@ -27,20 +27,22 @@ import (
 )
 
 const (
-	imageImportPath           = "/pipeline/v1/applications/"
-	imageImportRegistry       = "zot.prt-zot.svc.cluster.local:5000"
-	imageImportTimeout        = 4 * time.Minute
-	imageImportRequestTimeout = 15 * time.Second
-	imageImportPollInterval   = time.Second
-	imageImportResponseLimit  = 2048
+	imageImportPath               = "/pipeline/v1/applications/"
+	imageImportRegistry           = "zot.prt-zot.svc.cluster.local:5000"
+	imageImportTimeout            = 4 * time.Minute
+	imageImportRequestTimeout     = 15 * time.Second
+	imageImportPollInterval       = time.Second
+	imageImportUnavailableRetries = 3
+	imageImportResponseLimit      = 2048
 )
 
 var (
-	imageImportRepository  = regexp.MustCompile(`^iori/imports/[a-z0-9]+([._-][a-z0-9]+)*$`)
-	errImageImportReply    = errors.New("Iori returned an invalid image publication response")
-	errImageImportAuth     = errors.New("image import requires a current Iori browser login at ACR 2 or higher; use iori auth login --acr 2")
-	errImageImportDenied   = errors.New("Iori denied image publication for this Application")
-	errImageImportRejected = errors.New("Iori rejected image publication permanently")
+	imageImportRepository     = regexp.MustCompile(`^iori/imports/[a-z0-9]+([._-][a-z0-9]+)*$`)
+	errImageImportReply       = errors.New("Iori returned an invalid image publication response")
+	errImageImportAuth        = errors.New("image import requires a current Iori browser login at ACR 2 or higher; use iori auth login --acr 2")
+	errImageImportDenied      = errors.New("Iori denied image publication for this Application")
+	errImageImportRejected    = errors.New("Iori rejected image publication permanently")
+	errImageImportUnavailable = errors.New("Iori image publication returned HTTP 503")
 )
 
 type imageImportOptions struct {
@@ -149,12 +151,15 @@ func runImageImport(ctx context.Context, cmd command, stdout, stderr io.Writer) 
 func waitImageImport(ctx context.Context, transport *http.Transport, origin, bearer string, options imageImportOptions, interval time.Duration) (string, error) {
 	input, _ := json.Marshal(imageImportRequest{Source: options.source})
 	endpoint := origin + imageImportPath + options.applicationID + ":importImage"
+	remainingUnavailableRetries := imageImportUnavailableRetries
 	for {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
 		image, err := postImageImport(ctx, transport, endpoint, bearer, input, options)
-		if err != nil || image != "" {
+		if err == errImageImportUnavailable && remainingUnavailableRetries > 0 {
+			remainingUnavailableRetries--
+		} else if err != nil || image != "" {
 			return image, err
 		}
 		select {
@@ -185,6 +190,9 @@ func postImageImport(ctx context.Context, transport *http.Transport, endpoint, b
 		return "", errors.New("cannot reach the configured Iori image publication endpoint over HTTPS")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusServiceUnavailable && resp.TLS != nil && len(resp.TLS.VerifiedChains) > 0 {
+		return "", errImageImportUnavailable
+	}
 	switch resp.StatusCode {
 	case http.StatusUnauthorized:
 		return "", errImageImportAuth

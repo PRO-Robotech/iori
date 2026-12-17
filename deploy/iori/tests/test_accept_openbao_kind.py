@@ -239,6 +239,68 @@ class AdminStreamTest(unittest.TestCase):
             stream.reply(status_read=True)
         self.assertNotIsInstance(error.exception, acceptance.StatusUnavailable)
 
+    def test_image_publication_diagnostics_do_not_replay_or_expose_unrecognized_data(self):
+        stream, writer = self.stream()
+        writer.write(b"Iori image publication returned HTTP 503\niori> "
+                     b"Iori image publication returned HTTP 503\nprivate\niori> "
+                     b'{"image":"ok"}\niori> ')
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "publication dependency unavailable .*503"):
+            stream.reply()
+        with self.assertRaises(acceptance.AcceptanceFailure) as error:
+            stream.reply()
+        self.assertNotIn("private", str(error.exception))
+        self.assertNotIn("503", str(error.exception))
+        self.assertEqual(stream.reply(), {"image": "ok"})
+
+    def test_spec_validation_classifies_only_the_complete_dependency_failure(self):
+        for correlation in (b"", self.request_id):
+            with self.subTest(request_id=bool(correlation)):
+                stream, writer = self.stream()
+                failure = self.revision_503 + correlation + b"iori> "
+                writer.write(failure + failure + b'{"valid":true}\niori> ')
+                with self.assertRaises(acceptance.SpecValidationUnavailable) as error:
+                    stream.reply(spec_validation=True)
+                self.assertNotIn(self.request_id.decode().split()[-1], str(error.exception))
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(notices=acceptance.COMMAND_NOTICE)
+                self.assertNotIsInstance(error.exception, acceptance.SpecValidationUnavailable)
+                self.assertEqual(stream.reply(spec_validation=True), {"valid": True})
+
+    def test_spec_validation_refuses_unsafe_frames_without_exposing_contents(self):
+        unavailable = self.revision_503
+        cases = {
+            "transport": b"Iori request transport is unavailable\n",
+            "authentication": b"Iori credential verification failed\n",
+            "invalid spec": b"Iori request failed (HTTP 400, SPEC_INVALID)\n",
+            "unauthenticated": b"Iori request failed (HTTP 401, AUTHN_REQUIRED)\n",
+            "forbidden": b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)\n",
+            "missing target": b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)\n",
+            "conflict": b"Iori request failed (HTTP 409, SPEC_CONFLICT)\n",
+            "rate limited": b"Iori request failed (HTTP 429, RATE_LIMITED)\n",
+            "other 503": b"Iori request failed (HTTP 503, OTHER_FAILURE)\n",
+            "other HTTP status": unavailable.replace(b"503", b"502"),
+            "foreign notice": self.revision_intent + unavailable,
+            "malformed error": unavailable.rstrip() + b" private-spec-detail\n",
+            "mixed with JSON": unavailable + b'{"detail":"private-spec-detail"}\n',
+            "extra line": unavailable + b"private-spec-detail\n",
+            "extra blank line": unavailable + b"\n",
+            "malformed request ID": unavailable + b"Iori request ID private-spec-detail\n",
+            "wrong request ID version": unavailable + self.request_id.replace(b"-4000-", b"-1000-"),
+            "late request ID": unavailable + b"\n" + self.request_id,
+            "duplicate request ID": unavailable + self.request_id * 2,
+            "duplicate error": unavailable * 2,
+        }
+        for case, frame in cases.items():
+            with self.subTest(case=case):
+                stream, writer = self.stream()
+                writer.write(frame + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(spec_validation=True)
+                self.assertNotIsInstance(error.exception, acceptance.SpecValidationUnavailable)
+                self.assertNotIn("private-spec-detail", str(error.exception))
+                self.assertNotIn("/work/", str(error.exception))
+                self.assertNotIn(self.request_id.decode().split()[-1], str(error.exception))
+
     def test_known_command_progress_can_accompany_a_receipt(self):
         stream, writer = self.stream()
         writer.write(b"Kaname project grant operation iop00000000000000001\n"
@@ -463,6 +525,77 @@ class AdminStreamTest(unittest.TestCase):
         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "did not report the saved intent"):
             stream.reply(revision_intent="bound.intent.json")
         self.assertEqual(stream.reply(revision_intent="/work/tunnel-20/session-30/bound.intent.json"), {"revision": "2"})
+
+
+class SpecValidationTest(unittest.TestCase):
+    args = ("--env", "ien-00000000000000001", "--spec", "bindings.yaml")
+    unavailable = b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\niori> "
+    success = b'{"valid":true}\niori> '
+
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.console = Mock(spec=acceptance.AdminStream)
+        self.console.reply.side_effect = lambda **options: acceptance.AdminStream.reply(self.console, **options)
+        self.runner.ensure_sign_in = Mock()
+        self.events = Mock()
+        self.events.attach_mock(self.runner.ensure_sign_in, "sign_in")
+        self.events.attach_mock(self.console.command, "command")
+        self.log = io.StringIO()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(redirect_stdout(self.log))
+        stack.enter_context(redirect_stderr(self.log))
+        self.sleep = stack.enter_context(patch.object(acceptance.time, "sleep"))
+        self.events.attach_mock(self.sleep, "sleep")
+
+    def validate(self, *frames):
+        self.console.expect.side_effect = frames
+        return self.runner.validate_spec(self.console, "validate the pinned bindings", *self.args)
+
+    def test_retries_the_same_validation_after_checking_sign_in(self):
+        self.assertEqual(self.validate(self.unavailable, self.unavailable, self.success), {"valid": True})
+        self.assertEqual([record[0] for record in self.events.mock_calls],
+                         ["sign_in", "command", "sleep", "sign_in", "command", "sleep", "sign_in", "command"])
+        self.assertEqual([record.args for record in self.runner.ensure_sign_in.call_args_list],
+                         [(self.console, acceptance.PORTALS)] * 3)
+        self.assertEqual([record.args for record in self.console.command.call_args_list],
+                         [("spec", "validate", *self.args)] * 3)
+        self.assertEqual([record.args for record in self.sleep.call_args_list], [(2,), (5,)])
+
+    def test_stops_after_four_unavailable_replies(self):
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "HTTP 503") as error:
+            self.validate(*([self.unavailable] * 4), self.success)
+        self.assertNotIsInstance(error.exception, acceptance.SpecValidationUnavailable)
+        self.assertEqual([record.args for record in self.console.command.call_args_list],
+                         [("spec", "validate", *self.args)] * 4)
+        self.assertEqual(self.runner.ensure_sign_in.call_count, 4)
+        self.assertEqual([record.args for record in self.sleep.call_args_list], [(2,), (5,), (10,)])
+
+    def test_stops_on_an_unsafe_reply_after_a_transient_failure(self):
+        mixed = self.unavailable[:-len(b"iori> ")] + b'{"detail":"private-spec-detail"}\niori> '
+        with self.assertRaises(acceptance.AcceptanceFailure) as error:
+            self.validate(self.unavailable, mixed, self.success)
+        self.assertNotIsInstance(error.exception, acceptance.SpecValidationUnavailable)
+        self.assertEqual(self.console.command.call_count, 2)
+        self.sleep.assert_called_once_with(2)
+        self.assertNotIn("private-spec-detail", str(error.exception) + self.log.getvalue())
+
+    def test_failed_sign_in_prevents_another_command(self):
+        self.runner.ensure_sign_in.side_effect = [None, acceptance.AcceptanceFailure("sign-in failed")]
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "sign-in failed"):
+            self.validate(self.unavailable, self.success)
+        self.console.command.assert_called_once_with("spec", "validate", *self.args)
+        self.assertEqual(self.runner.ensure_sign_in.call_count, 2)
+        self.sleep.assert_called_once_with(2)
+
+    def test_other_spec_commands_do_not_retry_the_same_http_503(self):
+        self.console.expect.side_effect = [self.unavailable, self.success]
+        command = ("spec", "show", "--env", self.args[1], "--revision", "1")
+        with self.assertRaises(acceptance.AcceptanceFailure) as error:
+            self.runner.command(self.console, "read the exact revision", *command)
+        self.assertNotIsInstance(error.exception, acceptance.SpecValidationUnavailable)
+        self.console.command.assert_called_once_with(*command)
+        self.sleep.assert_not_called()
 
 
 class RevisionWriteTest(unittest.TestCase):

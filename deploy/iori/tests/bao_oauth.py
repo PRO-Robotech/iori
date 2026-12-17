@@ -47,6 +47,7 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
             with self.subTest(purpose=purpose):
                 job = self.job(docs, purpose)
                 self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
+                self.assertEqual(job["spec"]["activeDeadlineSeconds"], 600 if purpose == "primary" else 690)
                 template = job["spec"]["template"]
                 self.assertEqual(template["metadata"]["labels"]["app.kubernetes.io/name"], ACCOUNT)
                 pod = template["spec"]

@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -125,7 +126,7 @@ func TestImageImportStopsAndSuppressesUnrecognizedResponses(t *testing.T) {
 		{"permission", http.StatusForbidden, privateReply, errImageImportDenied},
 		{"permanent", http.StatusUnprocessableEntity, privateReply, errImageImportRejected},
 		{"redirect", http.StatusTemporaryRedirect, privateReply, nil},
-		{"unavailable", http.StatusServiceUnavailable, privateReply, nil},
+		{"bad gateway", http.StatusBadGateway, privateReply, nil},
 		{"limited", http.StatusTooManyRequests, privateReply, nil},
 		{"pending with extra field", http.StatusAccepted, `{"state":"pending","image":""}`, errImageImportReply},
 		{"pending with duplicate field", http.StatusAccepted, `{"state":"other","state":"pending"}`, errImageImportReply},
@@ -163,31 +164,145 @@ func TestImageImportStopsAndSuppressesUnrecognizedResponses(t *testing.T) {
 	}
 }
 
-func TestImageImportCancelsWaitingForPendingPublication(t *testing.T) {
-	started := make(chan struct{}, 1)
+func TestImageImportRetriesVerifiedServiceUnavailable(t *testing.T) {
+	const (
+		unavailable      = http.StatusServiceUnavailable
+		pending          = http.StatusAccepted
+		published        = http.StatusOK
+		unavailableError = "Iori image publication returned HTTP 503"
+		bearer           = "fixture-private-bearer"
+	)
+	for _, tc := range []struct {
+		name      string
+		statuses  []int
+		wantImage string
+		wantError string
+	}{
+		{"publishes on the third retry", []int{unavailable, unavailable, unavailable, published}, fixtureImportImage, ""},
+		{"fourth unavailable response ends polling", []int{unavailable, unavailable, unavailable, unavailable}, "", unavailableError},
+		{"pending does not reset retries", []int{unavailable, pending, unavailable, pending, unavailable, pending, unavailable}, "", unavailableError},
+		{"permission denial ends polling", []int{unavailable, http.StatusForbidden}, "", errImageImportDenied.Error()},
+		{"rate limit ends polling", []int{unavailable, http.StatusTooManyRequests}, "", "Iori image publication returned HTTP 429"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var posts atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				payload, err := io.ReadAll(r.Body)
+				if err != nil || string(payload) != "{\"source\":\""+fixtureImportSource+"\"}" ||
+					r.Method != http.MethodPost || r.URL.RequestURI() != fixtureImportURL ||
+					len(r.Header.Values("Authorization")) != 1 || r.Header.Get("Authorization") != "Bearer "+bearer ||
+					r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Accept") != "application/json" ||
+					r.Header.Get("Cookie") != "" {
+					t.Error("poll changed the exact route, payload or primary authentication")
+				}
+				index := int(posts.Add(1)) - 1
+				if index >= len(tc.statuses) {
+					t.Error("unexpected follow-up request")
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				status := tc.statuses[index]
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				switch status {
+				case pending:
+					fmt.Fprint(w, "{\"state\":\"pending\"}")
+				case published:
+					fmt.Fprintf(w, "{\"state\":\"published\",\"image\":%q}", fixtureImportImage)
+				default:
+					fmt.Fprint(w, "remote-private-reply")
+				}
+			}))
+			defer server.Close()
+
+			options := imageImportOptions{applicationID: reservationApp, source: fixtureImportSource, digest: fixtureImportDigest}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			image, err := waitImageImport(ctx, server.Client().Transport.(*http.Transport), server.URL, bearer, options, time.Millisecond)
+			var errorText string
+			if err != nil {
+				errorText = err.Error()
+			}
+			if image != tc.wantImage || errorText != tc.wantError || int(posts.Load()) != len(tc.statuses) {
+				t.Fatalf("unexpected image publication outcome after %d requests", posts.Load())
+			}
+		})
+	}
+}
+
+func TestImageImportDoesNotRetryUnverifiedServiceUnavailable(t *testing.T) {
 	var posts atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts.Add(1)
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		fmt.Fprint(w, `{"state":"pending"}`)
-		w.(http.Flusher).Flush()
-		started <- struct{}{}
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	defer server.Close()
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go func() {
-		select {
-		case <-started:
-			cancel()
-		case <-ctx.Done():
-		}
-	}()
+	transport := server.Client().Transport.(*http.Transport).Clone()
+	defer transport.CloseIdleConnections()
+	transport.TLSClientConfig.InsecureSkipVerify = true
+
 	options := imageImportOptions{applicationID: reservationApp, source: fixtureImportSource, digest: fixtureImportDigest}
-	if image, err := waitImageImport(ctx, server.Client().Transport.(*http.Transport), server.URL, "fixture", options, time.Minute); image != "" ||
-		!errors.Is(err, context.Canceled) || posts.Load() != 1 {
-		t.Fatal("pending publication did not honor cancellation")
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	image, err := waitImageImport(ctx, transport, server.URL, "fixture", options, time.Millisecond)
+	if image != "" || err == nil || err.Error() != "Iori image publication returned HTTP 503" || posts.Load() != 1 {
+		t.Fatal("unverified TLS response triggered a retry")
+	}
+}
+
+func TestImageImportDoesNotRetryTransportErrors(t *testing.T) {
+	var dials atomic.Int32
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		dials.Add(1)
+		return nil, errors.New("private transport error")
+	}}
+	defer transport.CloseIdleConnections()
+
+	options := imageImportOptions{applicationID: reservationApp, source: fixtureImportSource, digest: fixtureImportDigest}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	image, err := waitImageImport(ctx, transport, "https://registry.test", "fixture", options, time.Millisecond)
+	if image != "" || err == nil || err.Error() != "cannot reach the configured Iori image publication endpoint over HTTPS" || dials.Load() != 1 {
+		t.Fatal("transport failure escaped or triggered a retry")
+	}
+}
+
+func TestImageImportCancelsWaitingForPublication(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		reply  string
+	}{
+		{"pending", http.StatusAccepted, "{\"state\":\"pending\"}"},
+		{"unavailable", http.StatusServiceUnavailable, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			var posts atomic.Int32
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				posts.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.reply)
+				w.(http.Flusher).Flush()
+				started <- struct{}{}
+			}))
+			defer server.Close()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			go func() {
+				select {
+				case <-started:
+					cancel()
+				case <-ctx.Done():
+				}
+			}()
+			options := imageImportOptions{applicationID: reservationApp, source: fixtureImportSource, digest: fixtureImportDigest}
+			if image, err := waitImageImport(ctx, server.Client().Transport.(*http.Transport), server.URL, "fixture", options, time.Minute); image != "" ||
+				!errors.Is(err, context.Canceled) || posts.Load() != 1 {
+				t.Fatal("waiting for publication did not honor cancellation")
+			}
+		})
 	}
 }
 

@@ -116,7 +116,7 @@ VAULT_RECOVERY_UNAVAILABLE = re.compile(
 )
 VAULT_RETRY_NOTICE = b"Iori Vault retrying the saved intent"
 VAULT_MUTATION_NOTICE = re.compile(COMMAND_NOTICE.pattern + rb"|" + VAULT_RETRY_NOTICE)
-CATALOG_RETRY_DELAYS = (2, 5, 10)
+READ_RETRY_DELAYS = (2, 5, 10)
 CATALOG_OPERATION_ID = re.compile(r"ior[0-9a-hjkmnp-tv-z]{17}")
 CATALOG_OPERATION_FIELDS = {"id", "description", "done", "createdAt", "modifiedAt", "createdBy",
                             "principalId", "principalType", "response"}
@@ -162,6 +162,20 @@ CONSOLE_FAILURES = {
     b"Iori request failed (HTTP 429, RATE_LIMITED)": "Iori rate limited the console action",
     b"Iori TLS certificate verification failed": "console could not verify the Iori TLS certificate",
     b"invalid Iori revision status": "Iori returned an invalid revision status to the console",
+    b"Iori image publication returned HTTP 503": "image publication dependency unavailable (HTTP 503)",
+    b"Iori denied image publication for this Application": "Iori denied image publication",
+    b"Iori rejected image publication permanently": "Iori rejected image publication",
+    b"Iori returned an invalid image publication response": "invalid image publication receipt",
+    b"cannot reach the configured Iori image publication endpoint over HTTPS": "image publication transport unavailable",
+}
+SPEC_VALIDATION_FAILURES = {
+    **CONSOLE_FAILURES,
+    b"Iori Vault credential verification failed": "console could not verify the active Iori Vault credential",
+    b"Iori request failed (HTTP 400, SPEC_INVALID)": "Iori rejected the specification (HTTP 400)",
+    b"Iori request failed (HTTP 400, REFERENCE_UNAVAILABLE_TO_TARGET)": "Iori rejected a binding (HTTP 400)",
+    b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)": "Iori could not find the target (HTTP 404)",
+    b"Iori request transport is unavailable": "spec validation transport was unavailable",
+    b"Iori request canceled": "spec validation request was canceled",
 }
 REVISION_FAILURES = {
     **CONSOLE_FAILURES,
@@ -200,6 +214,10 @@ class AcceptanceFailure(Exception):
 
 class StatusUnavailable(AcceptanceFailure):
     """The console completed a read with an established transient error."""
+
+
+class SpecValidationUnavailable(AcceptanceFailure):
+    """A complete dependency failure for the read-only ValidateSpec command."""
 
 
 class AssignmentUnavailable(AcceptanceFailure):
@@ -476,10 +494,22 @@ class AdminStream:
 
     def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
               revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
-              include_assignment_request_id=True):
+              include_assignment_request_id=True, spec_validation=False):
         frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
         body = frame[:-len(b"iori> ")]
-        if catalog_retry:
+        if spec_validation:
+            # ValidateSpec has no intent or progress messages. Never strip
+            # arbitrary notices or retry an ambiguous/partial response.
+            require(body.endswith(b"\n") and b"\r" not in body, "incomplete spec validation reply")
+            lines = body[:-1].split(b"\n")
+            require(len(lines) == 1 or (len(lines) == 2 and REQUEST_ID_NOTICE.fullmatch(lines[1])),
+                    "unexpected spec validation reply")
+            if lines[0] == REVISION_DEPENDENCY_UNAVAILABLE:
+                raise SpecValidationUnavailable("spec validation dependency unavailable (HTTP 503)")
+            if lines[0] in SPEC_VALIDATION_FAILURES:
+                raise AcceptanceFailure(SPEC_VALIDATION_FAILURES[lines[0]])
+            require(len(lines) == 1 and lines[0].startswith(b"{"), "unrecognized spec validation reply")
+        elif catalog_retry:
             lines = catalog_reply_lines(body, catalog_delete_intent)
         elif revision_intent is not None:
             lines = revision_reply_lines(body, revision_intent)
@@ -758,16 +788,27 @@ class Acceptance:
         console.command(*args)
         receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write,
                                 catalog_retry=catalog_retry, catalog_delete_intent=catalog_delete_intent,
+                                spec_validation=args[:2] == ("spec", "validate"),
                                 include_assignment_request_id=self.scenario != "catalog")
         operation = receipt.get("operation")
         require(operation is None or isinstance(operation, dict), "invalid operation response")
         require(not receipt.get("error") and not (operation or {}).get("error"), "user command returned an error")
         return receipt
 
+    def validate_spec(self, console, phase, *args):
+        for attempt in range(len(READ_RETRY_DELAYS) + 1):
+            try:
+                return self.command(console, phase, "spec", "validate", *args, notices=None)
+            except SpecValidationUnavailable:
+                if attempt == len(READ_RETRY_DELAYS):
+                    raise AcceptanceFailure("spec validation dependency remained unavailable (HTTP 503)") from None
+                print("CHECK retry the same spec validation after HTTP 503", flush=True)
+                time.sleep(READ_RETRY_DELAYS[attempt])
+
     def retry_catalog_command(self, console, phase, *args, delete_intent=None):
         # Confirmation uses the same create operation ID. A failed values read
         # discards its destination. A Delete can only resume the existing journal.
-        delays = CATALOG_RETRY_DELAYS if delete_intent is None else CATALOG_RETRY_DELAYS[:1]
+        delays = READ_RETRY_DELAYS if delete_intent is None else READ_RETRY_DELAYS[:1]
         timeout = 75 if delete_intent is None else VAULT_MUTATION_TIMEOUT
         for attempt in range(len(delays) + 1):
             try:
@@ -1009,7 +1050,7 @@ class Acceptance:
         self.phase("stage the application in the private console")
         console.put("spec.yaml", web_spec(image) if self.scenario == "web" else worker_spec(image))
         spec = ("--env", env, "--spec", "spec.yaml")
-        valid = self.command(console, "validate the worker specification and image", "spec", "validate", *spec)
+        valid = self.validate_spec(console, "validate the worker specification and image", *spec)
         require(valid["valid"] is True, "invalid worker specification")
         revision = self.write_revision(console, "deploy the first revision", "deploy", *spec,
                                        intent="deploy.intent.json", timeout=100)
@@ -1326,7 +1367,7 @@ class Acceptance:
         self.phase("stage the worker with version 1 bindings")
         console.put("bindings.yaml", worker_spec(image, bindings=[secret, config]))
         spec = ("--env", env, "--spec", "bindings.yaml")
-        valid = self.command(console, "validate the pinned bindings", "spec", "validate", *spec)
+        valid = self.validate_spec(console, "validate the pinned bindings", *spec)
         require(valid["valid"] is True, "invalid worker bindings")
         revision = self.write_revision(console, "deploy the revision with pinned bindings", "deploy", *spec,
                                        intent="bound.intent.json", timeout=110)
