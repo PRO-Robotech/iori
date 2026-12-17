@@ -384,6 +384,8 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.assertNotIn("data", receipt)
         boot = next(resource for (kind, _), resource in signer.items() if kind == "Job")["spec"]["template"]["spec"]
         self.assertEqual(boot["serviceAccountName"], "iori-d5-lease-key-initializer")
+        self.assertEqual(boot["containers"][0]["args"][0], "initialize-d5-lease-key")
+        self.assertEqual(boot["containers"][0]["args"][-1], "https://10.96.0.1:443")
         self.assertEqual(boot["initContainers"][0]["restartPolicy"], "Always")
         self.assertEqual(signer["Role", "iori-d5-lease-key-initializer"]["rules"], [{
             "apiGroups": [""], "resources": ["configmaps"], "resourceNames": ["iori-d5-lease-key"], "verbs": ["get", "patch"],

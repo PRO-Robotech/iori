@@ -32,6 +32,12 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		want string
 	}{
 		{"choose a mode", nil, 2, usage},
+		{"authorization requires origin", []string{"openbao-authorization-controller"}, 2, usage},
+		{"authorization rejects extra flags", []string{"openbao-authorization-controller", "https://10.244.0.1:6443", "extra"}, 2, usage},
+		{"authorization rejects DNS", []string{"openbao-authorization-controller", "https://wrong.test:443"}, 1, "invalid Kubernetes API origin for OpenBao bootstrap"},
+		{"key consumer rejects explicit empty origin", []string{"wait-platform-key-consumer", "prt-iori", ""}, 1, "invalid Kubernetes API origin for OpenBao bootstrap"},
+		{"key consumer rejects DNS", []string{"wait-platform-key-consumer", "prt-iori", "https://wrong.test:443"}, 1, "invalid Kubernetes API origin for OpenBao bootstrap"},
+		{"D5 initializer requires origin", []string{"initialize-d5-lease-key", "installation", "release", "pin"}, 2, "PIN KUBERNETES_ORIGIN"},
 		{"help", []string{"--help"}, 0, usage},
 		{"controller flags", []string{"openbao-platform-controller", "--config", cfg}, 2, "usage: iori-adapter openbao-platform-controller"},
 		{"certificate namespace", []string{"verify-bao-certificates", "other"}, 1, "unsupported OpenBao certificate namespace"},

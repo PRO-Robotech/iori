@@ -62,6 +62,15 @@ RELEASES = {
         "iori-kyverno-zot-materials", "iori-kyverno",
     ),
 }
+# Helm --wait can return while ordinary Jobs are still running. The cross-namespace
+# authorization Job belongs to the Iori release, even though it runs beside OpenBao.
+INSTALL_JOBS = (
+    ("prt-openbao", "openbao-authorization-controller", "prt-iori", "iori", 1),
+    *(("prt-iori", "iori-api-oauth-" + purpose, "prt-iori", "iori", 1)
+      for purpose in ("primary", "registration", "vault")),
+    *((namespace, "bao-agent-keys", namespace, "bao-agent-keys", 2)
+      for namespace in ("prt-envoy", "prt-kaname", "prt-iori")),
+)
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
 # The Kind publication and admin commands pin these Kaname subjects and roles.
 REGISTRATION_READER = "svadb6b252c4ed0dc58f"
@@ -680,6 +689,22 @@ class Browser:
         require(follow(callback)[0] == 200, "loopback OAuth callback failed")
 
 
+def readiness_listener(marker):
+    # Keep one socket open for concurrent kubelet and acceptance requests.
+    # The pinned Alpine BusyBox lacks httpd. Hand each connection to a fixed
+    # parser with a deadline. No part of a request becomes a command or log.
+    if marker not in ("", "iori-ready", "iori-next2"):
+        raise ValueError("invalid readiness marker")
+    parser = (
+        r'NR == 1 && $0 !~ /^GET \/ready HTTP\/1\.[01]\r$/ { exit 1 } '
+        r'NR > 32 || length($0) > 4096 { exit 1 } '
+        r'$0 == "\r" { printf "HTTP/1.1 200 OK\r\n'
+        rf'Content-Length: {len(marker)}\r\nConnection: close\r\n\r\n{marker}"; exit }}'
+    )
+    return ["/usr/bin/nc", "-lk", "-p", "8080", "-e", "/bin/busybox", "timeout", "3",
+            "/bin/busybox", "awk", parser]
+
+
 def worker_spec(image, *, bindings=None):
     worker = {"componentId": "app", "kind": "worker", "replicas": 1, "image": image}
     if bindings is None:
@@ -689,30 +714,21 @@ def worker_spec(image, *, bindings=None):
         worker["bindings"] = bindings
         worker["readinessProbe"] = {"port": 8080, "path": "/ready"}
         worker["command"] = {"values": ["/bin/sh"]}
-        # The pinned Alpine image includes BusyBox nc. Serve a fixed, empty
-        # HTTP response only after checking both pinned values. Never pass
-        # bindings to the listener or copy a request into the container log.
+        # Never pass the delivered values to the listener.
         worker["args"] = {"values": ["-ec", (
             'test "${#SMOKE_SECRET}" -eq 32; test "${#SMOKE_CONFIG}" -eq 8; '
-            "unset SMOKE_SECRET SMOKE_CONFIG; echo iori-bindings-ok; "
-            "while true; do "
-            r"printf 'HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n' "
-            "| /usr/bin/nc -l -p 8080 -w 2 >/dev/null 2>&1 || sleep 1; done"
-        )]}
+            'unset SMOKE_SECRET SMOKE_CONFIG; echo iori-bindings-ok; exec "$@"'
+        ), "readiness", *readiness_listener("")]}
     return {"schemaVersion": "1", "components": [worker]}
 
 
 def web_spec(image, *, updated=False):
     marker = "iori-next2" if updated else "iori-ready"
-    listener = (
-        "while true; do "
-        rf"printf 'HTTP/1.1 200 OK\r\nContent-Length: {len(marker)}\r\nConnection: close\r\n\r\n{marker}' "
-        "| /usr/bin/nc -l -p 8080 -w 2 >/dev/null 2>&1 || sleep 1; done"
-    )
+    command, *args = readiness_listener(marker)
     return {"schemaVersion": "1", "components": [{
         "componentId": "app", "kind": "web", "replicas": 1, "image": image, "containerPort": 8080,
         "readinessProbe": {"port": 8080, "path": "/ready"},
-        "command": {"values": ["/bin/sh"]}, "args": {"values": ["-ec", listener]},
+        "command": {"values": [command]}, "args": {"values": args},
     }]}
 
 
@@ -945,6 +961,31 @@ class Acceptance:
                                              "environmentId": env}, "assignment changed scope")
         return result
 
+    def verify_install_jobs(self):
+        deadline = time.monotonic() + 180
+        for namespace, name, owner_namespace, release, count in INSTALL_JOBS:
+            identity = namespace + "/" + name
+            uid = None
+            while True:
+                job = self.read_kube("-n", namespace, "get", "job.batch", name)
+                meta, status = job["metadata"], job.get("status", {})
+                labels, annotations = meta.get("labels", {}), meta.get("annotations", {})
+                require(job.get("kind") == "Job" and meta.get("namespace") == namespace and meta.get("name") == name
+                        and meta.get("uid") and not meta.get("deletionTimestamp") and uid in (None, meta["uid"])
+                        and labels.get("app.kubernetes.io/managed-by") == "Helm"
+                        and annotations.get("meta.helm.sh/release-name") == release
+                        and annotations.get("meta.helm.sh/release-namespace") == owner_namespace
+                        and job["spec"].get("completions") == count, "unexpected installation Job " + identity)
+                uid = meta["uid"]
+                conditions = {c["type"] for c in status.get("conditions", []) if c["status"] == "True"}
+                require(not {"Failed", "FailureTarget"} & conditions, "failed installation Job " + identity)
+                if "Complete" in conditions:
+                    require(status.get("completionTime") and status.get("succeeded") == count
+                            and not status.get("active") and not status.get("terminating"),
+                            "inconsistent completion of installation Job " + identity)
+                    break
+                time.sleep(min(2, seconds_left(deadline, "timed out waiting for installation Job " + identity)))
+
     def run(self, context, client, registry, scenario="worker"):
         self.scenario = scenario
         self.kubectl = ("kubectl", "--context", context)
@@ -957,6 +998,9 @@ class Acceptance:
         expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
         require(len(releases) == 43 and actual == expected, "expected release inventory is not deployed")
+        require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
+        self.phase("verify seven completed installation Jobs and their Helm owners")
+        self.verify_install_jobs()
         self.phase("verify 59 ready certificates and issuers, including 33 in prt-iori")
         verify_installed_certificates(self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"])
 
@@ -1291,14 +1335,24 @@ class Acceptance:
                 ready.append(meta["name"])
         require(len(ready) == 1, "expected a unique ready web Pod")
         with port_forward(self.kubectl, account, "pod/" + ready[0], 8080) as port:
-            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
-            try:
-                connection.request("GET", "/ready")
-                response = connection.getresponse()
-                require(response.status == 200 and response.read(64) == marker, "unexpected private web response")
-            finally:
-                connection.close()
-        self.phase("verified HTTP 200 on the private web Pod")
+            # Open two independent connections before reading either response.
+            # A single-use socket can pass a readiness probe and lose the next GET.
+            with ExitStack() as close:
+                clients = []
+                try:
+                    for _ in range(2):
+                        client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                        close.callback(client.close)
+                        client.connect()
+                        clients.append(client)
+                    for client in clients:
+                        client.request("GET", "/ready")
+                    for client in clients:
+                        response = client.getresponse()
+                        require(response.status == 200 and response.read(64) == marker, "unexpected private web response")
+                except (OSError, http.client.HTTPException) as exc:
+                    raise AcceptanceFailure("private web transport failed: " + type(exc).__name__) from None
+        self.phase("verified HTTP 200 on both connections to the private web Pod")
 
     def create_destination(self, console, account, project, app, source):
         op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", "production",

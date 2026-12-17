@@ -25,11 +25,11 @@ const (
 var d5LeaseRelease = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
 
 // InitializeD5LeaseKey runs only as the bounded initializer for the D5 signer.
-func InitializeD5LeaseKey(ctx context.Context, installation, release, expectedPin string) error {
+func InitializeD5LeaseKey(ctx context.Context, installation, release, expectedPin, origin string) error {
 	if !jwsv1.ValidID(installation) || !d5LeaseRelease.MatchString(release) {
 		return errors.New("invalid D5 lease key installation or release")
 	}
-	api, err := openPlatformKeyAPI()
+	api, err := openPlatformAPIOrigin(origin)
 	if err != nil {
 		return err
 	}

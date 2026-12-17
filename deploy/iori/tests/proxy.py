@@ -1615,7 +1615,7 @@ class ProxyRenderTests(unittest.TestCase):
         agent, = pod["initContainers"]
         controller, = pod["containers"]
         self.assertEqual(agent["restartPolicy"], "Always")
-        self.assertEqual(controller["args"], [name])
+        self.assertEqual(controller["args"], [name, "https://10.96.0.1:443"])
         mounts = {item["name"]: item for item in controller["volumeMounts"]}
         self.assertEqual(mounts["kube-api"], {"name": "kube-api", "mountPath": "/var/run/iori/kind-identity/kubernetes",
                                              "readOnly": True})

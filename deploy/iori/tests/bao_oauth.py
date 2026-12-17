@@ -54,7 +54,6 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
                 self.assertEqual(pod["serviceAccountName"], ACCOUNT)
                 self.assertFalse(pod["automountServiceAccountToken"])
                 wait, agent = pod["initContainers"]
-                self.assertEqual(wait["args"], ["wait-platform-key-consumer", fixture.NAMESPACE])
                 self.assertEqual([mount["name"] for mount in wait["volumeMounts"]], ["kube-api"])
                 self.assertEqual(agent["restartPolicy"], "Always")
                 self.assertEqual({mount["name"] for mount in agent["volumeMounts"]},
@@ -77,6 +76,8 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
                 self.assertEqual(config["openBao"], {"purpose": purpose, "mode": "install", "agentSocket": SOCKET})
                 self.assertNotIn("projectedClientIdFile", config)
                 self.assertEqual(config["kubernetes"]["receipt"], name)
+                self.assertEqual(wait["args"], ["wait-platform-key-consumer", fixture.NAMESPACE,
+                                               config["kubernetes"]["origin"]])
                 self.assertNotIn("secret", config["kubernetes"])
                 self.assertEqual(config["selectAudience"], purpose != "primary")
                 self.assertEqual({source["secret"]["name"] for source in sources if "secret" in source}, ENROLLMENT_TLS)

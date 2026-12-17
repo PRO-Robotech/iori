@@ -30,6 +30,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -408,16 +409,7 @@ func openJoinedEffectPostgres(t *testing.T) (*pgxpool.Pool, *pgxpool.Pool) {
 	role := database + "_runtime"
 	quotedDB, quotedRole := pgx.Identifier{database}.Sanitize(), pgx.Identifier{role}.Sanitize()
 	joinedEffectExec(t, cluster, "CREATE DATABASE "+quotedDB)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := cluster.Exec(ctx, "DROP DATABASE "+quotedDB); err != nil {
-			t.Errorf("remove joined Effect fixture database: %v", err)
-		}
-		if _, err := cluster.Exec(ctx, "DROP ROLE IF EXISTS "+quotedRole); err != nil {
-			t.Errorf("remove joined Effect fixture login: %v", err)
-		}
-	})
+	testpostgres.CleanupD6(t, cluster, database, role)
 	admin := joinedEffectPool(t, socket, adminRole, database)
 	if err := store.Migrate(t.Context(), admin); err != nil {
 		t.Fatal(err)

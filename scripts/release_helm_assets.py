@@ -234,6 +234,8 @@ KANAME_RUNTIME_PATCH = f"{PREREQUISITES}/kaname-runtime/patches/openbao-private-
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
+# After reviewing an intentional install input change, update this pin with kind_install_plan_sha256.
+V59_KIND_INSTALL_PLAN_SHA256 = "d04dd2f1b02a65293f4155187ea57e98b0264c89251de5ece7705c9fb072431a"
 V53_HELM_ADDITIONS = (
     KIND_RUNBOOK,
     "docs/deployment/cli.md",
@@ -351,6 +353,42 @@ def verify_kind_upstream_images(root, instructions, installs):
             raise ValueError(f"unexpected Kind values for {release}")
 
 
+def bind_kind_image_table(instructions, components):
+    for variable, image in KIND_IMAGES.items():
+        prefix = f"| `{variable}` | `iori/{image}@"
+        instructions, count = re.subn(
+            re.escape(prefix) + r"sha256:[a-f0-9]{64}` \|",
+            prefix + components[image]["digest"] + "` |", instructions,
+        )
+        if count != 1:
+            raise ValueError(f"missing or duplicate image in Kind installation table: {image}")
+    return instructions
+
+
+def kind_install_plan_sha256(instructions):
+    """Hash the install commands and image inputs, normalizing only generated digests and revision."""
+    inputs = instructions.partition("<!-- package:inputs -->")[2].partition("<!-- package:end -->")[0]
+    heading = "\n## Последовательность установки\n"
+    section = inputs.partition(heading)[2].partition("\n## ")[0]
+    fences = [line for line in section.splitlines() if line.lstrip().startswith(("```", "~~~"))]
+    block = re.search(r"^```sh\n(.*?)^```$", section, re.MULTILINE | re.DOTALL)
+    if inputs.count(heading) != 1 or fences != ["```sh", "```"] or not block:
+        raise ValueError("expected one Kind Helm install block")
+    commands = block[1].splitlines()
+    helm_lines = [line for line in inputs.splitlines() if re.match(r"[ \t]*helm[ \t]+install[ \t]", line)]
+    if len(commands) != 43 or commands != helm_lines:
+        raise ValueError("expected the 43 Kind Helm installs in one shell block")
+    normalized, count = re.subn(
+        r"(?<=--set-string kindApplication\.sourceRevision=)[a-f0-9]{40}(?= )", "0" * 40, block[1],
+    )
+    if count != 1:
+        raise ValueError("expected one Kind source revision in the Helm install plan")
+    rows = re.findall(r"^\| `(?:IORI_[A-Z_]+_IMAGE|KANAME_IMAGE)` \| [^\n]+ \|$", inputs, re.MULTILINE)
+    neutral_components = {image: {"digest": "sha256:" + "0" * 64} for image in KIND_IMAGES.values()}
+    table = bind_kind_image_table("\n".join(rows) + "\n", neutral_components)
+    return hashlib.sha256((table + "\n" + normalized).encode("utf-8")).hexdigest()
+
+
 def verify_kind_provider_images(root, instructions):
     """Bind Helm inputs and the publication table to the checked upstream indexes."""
     installs = [line for line in instructions.splitlines() if line.startswith("helm install ")]
@@ -383,6 +421,8 @@ def verify_kind_provider_images(root, instructions):
         if (len(matches) != 1 or matches[0].count(argument) != 1
                 or matches[0].count(f"{field}.registry=" if release == "iori-kyverno" else f"{field}=") != 1):
             raise ValueError(f"unexpected Kind mirror argument for {role}")
+    if kind_install_plan_sha256(instructions) != V59_KIND_INSTALL_PLAN_SHA256:
+        raise ValueError("unexpected Kind Helm install plan digest")
 
 
 def kind_runbook(document, revision, components, version):
@@ -428,12 +468,7 @@ def kind_runbook(document, revision, components, version):
                     or '--set-string ioriAdapterImage="$IORI_ADAPTER_IMAGE"' not in matches[0]
                     or (service == "zot" and '--set-string ioriCarrierImage="$IORI_CARRIER_IMAGE"' not in matches[0])):
                 raise ValueError(f"Kind instructions must install the pinned {service} acceptance chart")
-    for variable, image in KIND_IMAGES.items():
-        prefix = f"| `{variable}` | `iori/{image}@"
-        body, count = re.subn(re.escape(prefix) + r"sha256:[a-f0-9]{64}` \|",
-                              prefix + components[image]["digest"] + "` |", body)
-        if count != 1:
-            raise ValueError(f"missing or duplicate image in Kind installation table: {image}")
+    body = bind_kind_image_table(body, components)
     body, count = re.subn(r"kindApplication\.sourceRevision=[a-f0-9]{40}\b",
                           "kindApplication.sourceRevision=" + revision, body)
     if count != 1:

@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 )
 
 func TestPostgresProjectionJournal(t *testing.T) {
@@ -354,16 +355,9 @@ func projectionJournalFixture(t *testing.T) (*pgxpool.Pool, *pgxpool.Config, *pg
 	} {
 		execJournalSQL(t, cluster, query)
 	}
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for _, query := range []string{"DROP DATABASE " + database, "DROP ROLE iori_d5_projection_writer, iori_d5_projection_reader",
-			"DROP ROLE iori_vault_projection_runtime, iori_vault_projection_reader"} {
-			if _, err := cluster.Exec(cleanup, query); err != nil {
-				t.Error(err)
-			}
-		}
-	})
+	testpostgres.CleanupRoles(t, cluster, database,
+		[]string{"iori_d5_projection_writer", "iori_d5_projection_reader"},
+		[]string{"iori_vault_projection_runtime", "iori_vault_projection_reader"})
 	admin := open(parse("iori_dl01_admin", database))
 	migration, err := os.ReadFile("../../deploy/postgresql/20261207030000_vault_projection_journal.sql")
 	if err != nil {

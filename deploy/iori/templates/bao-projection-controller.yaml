@@ -147,7 +147,8 @@ spec:
         - name: controller
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [{{ $name }}]
+          # Use the same HTTPS destination as this Job's NetworkPolicy.
+          args: [{{ $name }}, {{ $kube.origin | quote }}]
           securityContext: {{- toYaml $security | nindent 12 }}
           resources:
             requests: {cpu: 25m, memory: 32Mi}

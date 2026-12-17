@@ -60,12 +60,17 @@ func InitializePlatformKeys(ctx context.Context, namespace string) error {
 
 // WaitForPlatformKeyConsumer runs before the Job's OpenBao Agent starts.
 // A replica can be present while the application's init containers await keys.
-func WaitForPlatformKeyConsumer(ctx context.Context, namespace string) error {
+func WaitForPlatformKeyConsumer(ctx context.Context, namespace string, origin *string) error {
 	consumer, err := platformKeyConsumer(namespace)
 	if err != nil {
 		return err
 	}
-	api, err := openPlatformKeyAPI()
+	var api *kubernetesAPI
+	if origin == nil {
+		api, err = openPlatformKeyAPI()
+	} else {
+		api, err = openPlatformAPIOrigin(*origin)
+	}
 	if err != nil {
 		return err
 	}
@@ -86,6 +91,29 @@ func platformKeyConsumer(namespace string) (FoundationConsumer, error) {
 	return FoundationConsumer{}, errors.New("invalid namespace for platform key initialization")
 }
 
+// A Job with a pinned egress rule must dial the IP and port selected by the chart. The service
+// VIP can be translated to a different host outside the allowed egress rule.
+// TLS still validates the Kubernetes server name and the projected cluster CA.
+func platformAPIAuthority(origin string) (string, error) {
+	authority, https := strings.CutPrefix(origin, "https://")
+	address, err := netip.ParseAddrPort(authority)
+	if !https || err != nil || address.String() != authority || address.Port() == 0 ||
+		!usableAPIAddress(address.Addr()) || !address.Addr().IsGlobalUnicast() {
+		return "", errors.New("invalid Kubernetes API origin for OpenBao bootstrap")
+	}
+	return authority, nil
+}
+
+func openPlatformAPIOrigin(origin string) (*kubernetesAPI, error) {
+	authority, err := platformAPIAuthority(origin)
+	if err != nil {
+		return nil, err
+	}
+	return openAPIAddress(authority)
+}
+
+// The standalone bao-agent-keys chart uses the Kubernetes Service. Jobs
+// with a chart-pinned origin must not fall back to the Service on error.
 func openPlatformKeyAPI() (*kubernetesAPI, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	addr, err := netip.ParseAddr(host)

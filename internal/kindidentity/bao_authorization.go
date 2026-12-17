@@ -27,8 +27,8 @@ const (
 
 // AuthorizeOpenBaoApps completes the one deferred role after enrollment. The
 // Agent owns all OpenBao credentials. The controller reads only public records.
-func AuthorizeOpenBaoApps(ctx context.Context) error {
-	api, err := openPlatformKeyAPI()
+func AuthorizeOpenBaoApps(ctx context.Context, origin string) error {
+	api, err := openPlatformAPIOrigin(origin)
 	if err != nil {
 		return err
 	}
@@ -70,7 +70,7 @@ func AuthorizeOpenBaoApps(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := activatePlatformLogin(ctx, read, write, cas["kaname-server"], clientID); err != nil {
+	if err := activatePlatformLogin(ctx, authorizationAgentReader(read), write, cas["kaname-server"], clientID); err != nil {
 		return err
 	}
 	raw, err := verifiedProjectionProfile(ctx, read, cas["projection-client"], profile, serverSPKI, clientID, pins.Data)
@@ -84,6 +84,43 @@ func AuthorizeOpenBaoApps(ctx context.Context) error {
 		}
 	}
 	return api.publishPublicTrust(ctx, projectionProfileMap, map[string]string{"profile.json": string(raw)})
+}
+
+// A native sidecar can have a listening socket before its first Kubernetes
+// login. Only the initial read of the existing JWT config may wait for a token.
+// The caller verifies that very response before it can create the human role.
+func authorizationAgentReader(read func(context.Context, string) (map[string]any, error)) func(context.Context, string) (map[string]any, error) {
+	first := true
+	return func(ctx context.Context, path string) (map[string]any, error) {
+		probe := first && path == platformHumanConfigPath
+		first = false
+		if !probe {
+			return read(ctx, path)
+		}
+		startup, cancel := context.WithTimeout(ctx, platformAgentStartup)
+		defer cancel()
+		tick := time.NewTicker(platformAgentProbePeriod)
+		defer tick.Stop()
+		var last error
+		for {
+			if err := startup.Err(); err != nil {
+				return nil, errors.Join(err, last)
+			}
+			data, err := read(startup, path)
+			if startup.Err() != nil {
+				return nil, errors.Join(startup.Err(), err)
+			}
+			if !errors.Is(err, errBaoAuditForbidden) && !errors.Is(err, errBaoAuditUnavailable) {
+				return data, err
+			}
+			last = err
+			select {
+			case <-startup.Done():
+				return nil, errors.Join(startup.Err(), last)
+			case <-tick.C:
+			}
+		}
+	}
 }
 
 func (api *kubernetesAPI) waitForVaultEnrollment(ctx context.Context) (publishedConfigMap, error) {

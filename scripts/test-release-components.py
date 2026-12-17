@@ -181,6 +181,24 @@ V29_SITE_ASSETS = {
 
 
 class HelmAssetInventoryTest(unittest.TestCase):
+    def test_v59_helm_install_pin_allows_normalizing_the_release_revision_and_image_table(self):
+        instructions = (SCRIPTS.parent / HELM_INVENTORY["KIND_RUNBOOK"]).read_text(encoding="utf-8")
+        components = {
+            name: {"digest": "sha256:" + "f" * 64} for name in HELM_INVENTORY["KIND_IMAGES"].values()
+        }
+        rendered = HELM_INVENTORY["kind_runbook"](instructions, REVISION, components, 59)
+        self.assertIn(f"kindApplication.sourceRevision={REVISION}", rendered)
+        self.assertIn(f"`iori/iori-api@{components['iori-api']['digest']}`", rendered)
+        digest = HELM_INVENTORY["kind_install_plan_sha256"]
+        self.assertEqual(digest(instructions), HELM_INVENTORY["V59_KIND_INSTALL_PLAN_SHA256"])
+        self.assertEqual(digest(rendered), digest(instructions))
+        first, second = [line for line in instructions.splitlines() if line.startswith("helm install ")][:2]
+        reordered = instructions.replace(first + "\n" + second, second + "\n" + first, 1)
+        self.assertNotEqual(digest(reordered), digest(instructions))
+        extra = instructions.replace("<!-- package:end -->", f"    {first}\n<!-- package:end -->", 1)
+        with self.assertRaisesRegex(ValueError, "expected the 43 Kind Helm installs in one shell block"):
+            digest(extra)
+
     def test_v52_registers_the_iori_and_openbao_jwt_sources(self):
         jwt_root = "deploy/kind-mvp/prerequisites/helm/openbao-jwt-bootstrap"
         additions = {
@@ -2078,6 +2096,49 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.replace_site_asset(name, raw.replace(old, new, 1))
                 self.update_bundle()
                 self.assertIn("unexpected Kind values", self.verify().stderr)
+
+    def test_v59_rejects_rechecksummed_helm_argument_changes(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        original = (self.bundle / name).read_bytes()
+        for release, old, replacement in (
+            (b"cnpg", b"", b" --set-string image.repository=registry.invalid/cnpg"),
+            (b"iori-victoria-operator", b"", b" --set-string=image.repository=registry.invalid/operator"),
+            (b"iori-observability", b"", b" --set=kindBuildRegistry=false"),
+            (b"iori-kyverno", b"", b" --set-string=test.image.registry=registry.invalid"),
+            (b"cert-manager", b"", b" --values=unexpected.yaml"),
+            (b"application-publisher", b"", b" -f unexpected.yaml"),
+            (b"kaname", b"", b" --set-file=publication.manifests.extra=unexpected.yaml"),
+            (b"envoy", b" --no-hooks", b""),
+            (b"iori", b" --skip-crds", b""),
+        ):
+            with self.subTest(release=release, old=old, replacement=replacement):
+                command, = (line for line in original.splitlines()
+                            if line.startswith(b"helm install ") and line.split()[6] == release)
+                if old:
+                    self.assertIn(old, command)
+                    changed = command.replace(old, replacement, 1)
+                else:
+                    changed = command + replacement
+                self.replace_site_asset(name, original.replace(command, changed, 1))
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("unexpected Kind Helm install plan digest", result.stderr)
+
+    def test_v59_rejects_rechecksummed_fixed_installation_image_changes(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        original = (self.bundle / name).read_bytes()
+        for variable in (b"IORI_ENVOY_GATEWAY_IMAGE", b"IORI_PUBLISHER_TOOLING_IMAGE", b"KANAME_IMAGE"):
+            with self.subTest(variable=variable):
+                prefix = b"| `" + variable + b"` | "
+                row, = (line for line in original.splitlines() if line.startswith(prefix))
+                changed = re.sub(rb"sha256:[a-f0-9]{64}", b"sha256:" + b"0" * 64, row)
+                self.assertNotEqual(changed, row)
+                self.replace_site_asset(name, original.replace(row, changed, 1))
+                self.update_bundle()
+                result = self.verify()
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("unexpected Kind Helm install plan digest", result.stderr)
 
     def test_v59_rejects_rechecksummed_build_registry_input_replacements(self):
         for name, old, replacement in (

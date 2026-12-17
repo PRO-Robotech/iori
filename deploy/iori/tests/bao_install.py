@@ -370,6 +370,8 @@ class BaoInstallTests(CNPGMutualTLS):
             job = docs["Job", name]
             self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
             self.assertEqual(job["spec"]["template"]["spec"]["serviceAccountName"], "iori-oauth-initializer")
+            self.assertEqual(pod(docs, "Job", name)["initContainers"][0]["args"],
+                             ["wait-platform-key-consumer", "prt-iori", "https://10.244.0.1:6443"])
             oauth_agent, = [item for item in pod(docs, "Job", name)["initContainers"] if item["name"] == "openbao-agent"]
             self.assertEqual(oauth_agent["image"], OPENBAO_IMAGE)
             self.assertFalse(docs["ConfigMap", receipt].get("data"))
@@ -386,6 +388,12 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual((agent["name"], agent["restartPolicy"]), ("openbao-agent", "Always"))
         self.assertEqual(agent["image"], OPENBAO_IMAGE)
         self.assertEqual(auditor["serviceAccountName"], CONTROLLER)
+        controller, = auditor["containers"]
+        self.assertEqual(controller["args"], [CONTROLLER, "https://10.244.0.1:6443"])
+        api_routes = [rule for rule in docs["NetworkPolicy", CONTROLLER]["spec"]["egress"]
+                      if any("ipBlock" in target for target in rule["to"])]
+        self.assertEqual(api_routes, [{"to": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+                                      "ports": [{"protocol": "TCP", "port": 6443}]}])
         self.assertEqual(volumes(auditor)["agent-auth"]["projected"]["sources"], [
             {"serviceAccountToken": {"audience": f"iori://kind/{CONTROLLER}", "expirationSeconds": 600, "path": "token"}},
         ])

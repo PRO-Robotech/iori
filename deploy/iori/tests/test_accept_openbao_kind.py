@@ -160,13 +160,15 @@ class WorkerSpecTest(unittest.TestCase):
         self.assertEqual(worker["bindings"], bindings)
         self.assertEqual(worker["readinessProbe"], {"port": 8080, "path": "/ready"})
         self.assertEqual(worker["command"]["values"], ["/bin/sh"])
-        flags, script = worker["args"]["values"]
+        flags, script, name, *command = worker["args"]["values"]
         self.assertEqual(flags, "-ec")
         checks, listener = script.split("unset SMOKE_SECRET SMOKE_CONFIG; ")
         self.assertIn('test "${#SMOKE_SECRET}" -eq 32;', checks)
         self.assertIn('test "${#SMOKE_CONFIG}" -eq 8;', checks)
         self.assertNotIn("SMOKE_", listener)
-        self.assertLess(listener.index("iori-bindings-ok"), listener.index("nc -l -p 8080"))
+        self.assertLess(listener.index("iori-bindings-ok"), listener.index('exec "$@"'))
+        self.assertEqual(name, "readiness")
+        self.assertEqual(command, acceptance.readiness_listener(""))
 
 
 class AdminStreamTest(unittest.TestCase):
@@ -801,7 +803,13 @@ class RegistrationTest(unittest.TestCase):
         self.assertEqual((component["kind"], component["componentId"], component["image"]), ("web", "app", "image"))
         self.assertNotIn("route", component)
         self.assertEqual(component["containerPort"], component["readinessProbe"]["port"])
-        self.assertIn("iori-ready", component["args"]["values"][1])
+        argv = component["command"]["values"] + component["args"]["values"]
+        self.assertEqual(argv[:-1], ["/usr/bin/nc", "-lk", "-p", "8080", "-e", "/bin/busybox", "timeout", "3",
+                                     "/bin/busybox", "awk"])
+        self.assertIn("iori-ready", argv[-1])
+        self.assertIn(r"^GET \/ready HTTP\/1\.[01]\r$", argv[-1])
+        with self.assertRaises(ValueError):
+            acceptance.readiness_listener("unexpected")
 
 
 class WebUpdateTest(unittest.TestCase):
@@ -845,7 +853,7 @@ class WebUpdateTest(unittest.TestCase):
         self.assertEqual(name, "web-next.yaml")
         component, = spec["components"]
         self.assertEqual(component["image"], self.image)
-        self.assertIn(r"Content-Length: 10\r\nConnection: close\r\n\r\niori-next2", component["args"]["values"][1])
+        self.assertIn(r"Content-Length: 10\r\nConnection: close\r\n\r\niori-next2", component["args"]["values"][-1])
 
     def test_wrong_revision_stale_status_or_unrestored_digest_fails(self):
         for args in ({"revisions": ("1", "3")}, {"digests": ("A", "B", "C")}, {"digests": ("A", "A", "A")}):
@@ -871,19 +879,38 @@ class WebUpdateTest(unittest.TestCase):
         with patch.object(acceptance, "port_forward") as forward, \
                 patch.object(acceptance.http.client, "HTTPConnection") as connection:
             forward.return_value.__enter__.return_value = 1234
-            response = connection.return_value.getresponse.return_value
-            response.status = 200
-            response.read.return_value = b"iori-next2"
+            first, second = Mock(), Mock()
+            connection.side_effect = [first, second] * 4
+            timeline = Mock()
+            timeline.attach_mock(first, "first")
+            timeline.attach_mock(second, "second")
+            for client in (first, second):
+                response = client.getresponse.return_value
+                response.status = 200
+                response.read.return_value = b"iori-next2"
             self.runner.verify_web(*args)
             forward.assert_called_once_with(["kubectl"], "account", "pod/pod", 8080)
+            self.assertEqual(timeline.mock_calls[:4], [
+                call.first.connect(), call.second.connect(),
+                call.first.request("GET", "/ready"), call.second.request("GET", "/ready"),
+            ])
             response.read.return_value = b"iori-ready"
             with self.assertRaises(acceptance.AcceptanceFailure):
                 self.runner.verify_web(*args)
-            self.assertEqual(connection.return_value.close.call_count, 2)
+            response.read.return_value = b"iori-next2"
+            response.status = 503
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.verify_web(*args)
+            second.getresponse.side_effect = acceptance.http.client.RemoteDisconnected("private detail")
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "transport failed: RemoteDisconnected$"):
+                self.runner.verify_web(*args)
+            for client in (first, second):
+                self.assertEqual(client.close.call_count, 4)
+                self.assertEqual(client.getresponse.call_count, 4)
             pod["spec"]["containers"][0]["image"] = "other"
             with self.assertRaises(acceptance.AcceptanceFailure):
                 self.runner.verify_web(*args)
-            self.assertEqual(forward.call_count, 2)
+            self.assertEqual(forward.call_count, 4)
 
 
 class AccountReplayTest(unittest.TestCase):
@@ -1385,6 +1412,54 @@ class SignInTest(unittest.TestCase):
 
 
 class AcceptanceInputTest(unittest.TestCase):
+    @staticmethod
+    def completed_jobs():
+        return [
+            {"kind": "Job", "metadata": {"name": name, "namespace": ns, "uid": ns + "/" + name,
+              "labels": {"app.kubernetes.io/managed-by": "Helm"},
+              "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": owner}},
+             "spec": {"completions": count}, "status": {"succeeded": count, "completionTime": "2026-12-17T19:01:00Z",
+              "conditions": [{"type": "Complete", "status": "True"}]}}
+            for ns, name, owner, release, count in acceptance.INSTALL_JOBS
+        ]
+
+    def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
+        self.assertEqual(len(acceptance.INSTALL_JOBS), 7)
+        for fault in ("Failed", "FailureTarget", "changed release", "missing completion", "active", "partial"):
+            with self.subTest(fault=fault):
+                jobs = self.completed_jobs()
+                job = jobs[-1] if fault == "partial" else jobs[0]
+                if fault in ("Failed", "FailureTarget"):
+                    job["status"]["conditions"].append({"type": fault, "status": "True"})
+                elif fault == "changed release":
+                    job["metadata"]["annotations"]["meta.helm.sh/release-namespace"] = "prt-openbao"
+                elif fault == "missing completion":
+                    del job["status"]["completionTime"]
+                elif fault == "active":
+                    job["status"]["active"] = 1
+                else:
+                    job["status"]["succeeded"] = 1
+                runner = acceptance.Acceptance()
+                runner.read_kube = Mock(side_effect=jobs)
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, "installation Job"):
+                    runner.verify_install_jobs()
+
+    def test_active_job_must_finish_under_its_original_uid(self):
+        for replace in (False, True):
+            jobs = self.completed_jobs()
+            pending = {**jobs[0], "metadata": dict(jobs[0]["metadata"]), "status": {"active": 1}}
+            if replace:
+                jobs[0]["metadata"]["uid"] = "replacement"
+            runner = acceptance.Acceptance()
+            runner.read_kube = Mock(side_effect=[pending, *jobs])
+            with patch.object(acceptance.time, "sleep") as sleep:
+                if replace:
+                    with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected installation Job"):
+                        runner.verify_install_jobs()
+                else:
+                    runner.verify_install_jobs()
+                sleep.assert_called_once()
+
     def test_context_mismatch_stops_before_helm_or_port_forward(self):
         with (
             patch.object(acceptance, "output", return_value=b"kind-another\n") as output,
@@ -1404,10 +1479,11 @@ class AcceptanceInputTest(unittest.TestCase):
                 args = acceptance.arguments()
         runner = acceptance.Acceptance()
         runner.account_replay = Mock()
-        releases = [{"namespace": ns, "name": name, "status": "deployed"}
+        releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
                     for ns, names in acceptance.RELEASES.items() for name in names]
         checks = Mock()
-        checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(), b'{"items":[]}',
+        checks.output.side_effect = [b"kind-isolated\n", json.dumps(releases).encode(),
+                                     *(json.dumps(job).encode() for job in self.completed_jobs()), b'{"items":[]}',
                                      b'{"data":{"public-gateway-ca.crt":"public CA"}}']
         checks.forward.side_effect = [nullcontext(port) for port in (1234, acceptance.CALLBACK_PORT, 443, 9096)]
         with (
@@ -1422,6 +1498,8 @@ class AcceptanceInputTest(unittest.TestCase):
         self.assertEqual(checks.mock_calls, [
             call.output("kubectl", "config", "current-context"),
             call.output("helm", "--kube-context", "kind-isolated", "list", "-A", "-o", "json"),
+            *(call.output(*kubectl, "-n", ns, "get", "job.batch", name, "-o", "json")
+              for ns, name, *_ in acceptance.INSTALL_JOBS),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([]),
             call.forward(kubectl, "prt-iori", "pod/iori-admin-0", 17240),

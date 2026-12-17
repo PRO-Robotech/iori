@@ -90,7 +90,7 @@ class BaoControllerTests(BaoProjectionTests):
         self.assertEqual(agent["command"], ["/usr/bin/bao"])
         self.assertEqual({mount["name"] for mount in agent["volumeMounts"]},
                          {"agent-config", "openbao-trust", "agent-auth", "agent-socket"})
-        self.assertEqual(controller["args"], [CONTROLLER])
+        self.assertEqual(controller["args"], [CONTROLLER, "https://10.96.0.1:443"])
         self.assertEqual(controller["image"], values["proxy"]["image"])
         self.assertEqual(controller["volumeMounts"], [
             {"name": "agent-socket", "mountPath": "/var/run/iori/bao-agent", "readOnly": True},

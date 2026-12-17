@@ -176,5 +176,5 @@
 {{- $kanamePeer := dict "namespaceSelector" (dict "matchLabels" (dict "kubernetes.io/metadata.name" $namespace)) "podSelector" (dict "matchLabels" (dict "app" "kaname")) -}}
 {{- $kanameEgress := dict "to" (list $kanamePeer) "ports" (list (dict "protocol" "TCP" "port" 9091) (dict "protocol" "TCP" "port" 9098)) -}}
 {{- dict "mount" $mount "tokenMount" $tokenMount "receiptMount" $receiptMount "config" ($config | mustToJson)
-    "egress" (append $api.egress $kanameEgress) | mustToJson -}}
+    "apiOrigin" $api.origin "egress" (append $api.egress $kanameEgress) | mustToJson -}}
 {{- end -}}

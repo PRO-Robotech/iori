@@ -26,7 +26,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|openbao-authorization-controller|install-kaname-hook|kaname-migrate> | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter <kind-admission-cert|kind-zot-trust> sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|install-kaname-hook|kaname-migrate> | iori-adapter openbao-authorization-controller KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter <kind-admission-cert|kind-zot-trust> sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -83,13 +83,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if mode == "initialize-d5-lease-key" {
-		if len(args) != 4 {
-			fmt.Fprintln(stderr, "usage: iori-adapter initialize-d5-lease-key INSTALLATION RELEASE PIN")
+		if len(args) != 5 {
+			fmt.Fprintln(stderr, "usage: iori-adapter initialize-d5-lease-key INSTALLATION RELEASE PIN KUBERNETES_ORIGIN")
 			return 2
 		}
 		attempt, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		defer cancel()
-		if err := kindidentity.InitializeD5LeaseKey(attempt, args[1], args[2], args[3]); err != nil {
+		if err := kindidentity.InitializeD5LeaseKey(attempt, args[1], args[2], args[3], args[4]); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -104,7 +104,14 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 				profile, rolesSHA256 = args[2], args[3]
 			}
 		}
-		if len(args) != 2 && !(mode == "verify-bao-certificates" && len(args) == 4) {
+		var origin *string
+		if mode == "wait-platform-key-consumer" {
+			modeUsage += " [KUBERNETES_ORIGIN]"
+			if len(args) == 3 {
+				origin = &args[2]
+			}
+		}
+		if len(args) != 2 && origin == nil && !(mode == "verify-bao-certificates" && len(args) == 4) {
 			fmt.Fprintln(stderr, modeUsage)
 			return 2
 		}
@@ -113,7 +120,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		defer cancel()
 		switch mode {
 		case "wait-platform-key-consumer":
-			err = kindidentity.WaitForPlatformKeyConsumer(attempt, args[1])
+			err = kindidentity.WaitForPlatformKeyConsumer(attempt, args[1], origin)
 		case "initialize-platform-keys":
 			err = kindidentity.InitializePlatformKeys(attempt, args[1])
 		case "publish-kyverno-profile":
@@ -133,13 +140,13 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if mode == "openbao-authorization-controller" {
-		if len(args) != 1 {
+		if len(args) != 2 {
 			fmt.Fprintln(stderr, usage)
 			return 2
 		}
 		attempt, cancel := context.WithTimeout(ctx, 9*time.Minute)
 		defer cancel()
-		if err := kindidentity.AuthorizeOpenBaoApps(attempt); err != nil {
+		if err := kindidentity.AuthorizeOpenBaoApps(attempt, args[1]); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

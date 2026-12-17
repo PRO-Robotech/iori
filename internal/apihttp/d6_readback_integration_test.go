@@ -42,6 +42,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	"github.com/PRO-Robotech/iori/internal/workloadreadback"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -126,16 +127,7 @@ func testD6OwnerReadBack(t *testing.T, direct bool) {
 	}
 	const database, runtime = "iori_d6_readback_test", "iori_d6_readback_runtime"
 	mustExec(t, cluster, `CREATE DATABASE iori_d6_readback_test`)
-	t.Cleanup(func() {
-		cleanup, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := cluster.Exec(cleanup, `DROP DATABASE iori_d6_readback_test`); err != nil {
-			t.Errorf("drop D6 fixture database: %v", err)
-		}
-		if _, err := cluster.Exec(cleanup, `DROP ROLE IF EXISTS iori_d6_readback_runtime`); err != nil {
-			t.Errorf("drop D6 fixture role: %v", err)
-		}
-	})
+	testpostgres.CleanupD6(t, cluster, database, runtime)
 	admin := testPoolInDB(t, socket, "iori_dl01_admin", database)
 	if err := store.Migrate(ctx, admin); err != nil {
 		t.Fatal(err)
@@ -513,15 +505,7 @@ func d6SnapshotDatabase(t *testing.T, socket string) *workloadreadback.PostgresS
 	END $group$`
 	mustExec(t, cluster, provisionGroup)
 	mustExec(t, cluster, `CREATE DATABASE iori_d6_observer_store_test`)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for _, cleanup := range []string{`DROP DATABASE iori_d6_observer_store_test`, `DROP ROLE IF EXISTS iori_d6_snapshot_fixture_runtime`} {
-			if _, err := cluster.Exec(ctx, cleanup); err != nil {
-				t.Errorf("cleanup workload snapshot fixture: %v", err)
-			}
-		}
-	})
+	testpostgres.CleanupD6(t, cluster, "iori_d6_observer_store_test", "iori_d6_snapshot_fixture_runtime")
 	mustExec(t, cluster, `CREATE ROLE iori_d6_snapshot_fixture_runtime LOGIN IN ROLE iori_workload_readback_runtime`)
 	admin := testPoolInDB(t, socket, "iori_dl01_admin", "iori_d6_observer_store_test")
 	schema, err := os.ReadFile("../../deploy/postgresql/20261204090000_workload_readback.sql")

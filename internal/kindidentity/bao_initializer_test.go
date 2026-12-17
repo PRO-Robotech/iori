@@ -380,7 +380,7 @@ func TestInitializePlatformKeysRejectsUnpinnedInputs(t *testing.T) {
 	if err := InitializePlatformKeys(t.Context(), FoundationConsumers()[0].Initializer.Namespace); err == nil || !strings.Contains(err.Error(), "Service IP") {
 		t.Fatal("unexpected result for a DNS hostname")
 	}
-	if err := WaitForPlatformKeyConsumer(t.Context(), FoundationConsumers()[0].Initializer.Namespace); err == nil || !strings.Contains(err.Error(), "Service IP") {
+	if err := WaitForPlatformKeyConsumer(t.Context(), FoundationConsumers()[0].Initializer.Namespace, nil); err == nil || !strings.Contains(err.Error(), "Service IP") {
 		t.Fatal("waiter accepted a DNS hostname")
 	}
 }

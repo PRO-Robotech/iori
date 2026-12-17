@@ -38,6 +38,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/testobservation"
+	"github.com/PRO-Robotech/iori/internal/testpostgres"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/walauthority"
@@ -500,15 +501,7 @@ func openJoinedNativePlanStore(t *testing.T, svc *joinedEffectServiceFixture, tr
 	role := database + "_login"
 	quotedDB, quotedRole := pgx.Identifier{database}.Sanitize(), pgx.Identifier{role}.Sanitize()
 	joinedEffectExec(t, cluster, "CREATE DATABASE "+quotedDB)
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for _, statement := range []string{"DROP DATABASE " + quotedDB, "DROP ROLE IF EXISTS " + quotedRole} {
-			if _, err := cluster.Exec(ctx, statement); err != nil {
-				t.Errorf("remove isolated Plan fixture: %v", err)
-			}
-		}
-	})
+	testpostgres.CleanupD6(t, cluster, database, role)
 	joinedEffectExec(t, cluster, "CREATE ROLE "+quotedRole+" LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB NOREPLICATION IN ROLE iori_workload_plan_runtime")
 	admin := joinedEffectPool(t, socket, adminRole, database)
 	contract, err := os.ReadFile("../../deploy/postgresql/20261205075400_workload_plans.sql")

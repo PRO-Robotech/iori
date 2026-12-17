@@ -24,7 +24,11 @@ const (
 	baoAuditMaxBodyBytes = 64 << 10
 )
 
-var errBaoAuditNotFound = errors.New("HTTP 404")
+var (
+	errBaoAuditNotFound    = errors.New("HTTP 404")
+	errBaoAuditForbidden   = errors.New("HTTP 403")
+	errBaoAuditUnavailable = errors.New("Agent request failed")
+)
 
 func auditBaoFoundation(ctx context.Context, client, roleWriter *http.Client) error {
 	ctx, cancel := context.WithTimeout(ctx, baoAuditTimeout)
@@ -139,14 +143,21 @@ func readBaoAudit(ctx context.Context, client *http.Client, path string) (map[st
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("OpenBao foundation %s: Agent request failed", path)
+		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditUnavailable)
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditForbidden)
+	}
 	if response.StatusCode == http.StatusNotFound {
 		if path == platformHumanRolePath {
 			return nil, errPlatformRoleMissing
 		}
 		return nil, fmt.Errorf("OpenBao foundation %s: %w", path, errBaoAuditNotFound)
+	}
+	// The Agent returns HTTP 500 when forwarding fails without an OpenBao response.
+	if response.StatusCode == http.StatusInternalServerError {
+		return nil, fmt.Errorf("OpenBao foundation %s: %w (HTTP %d)", path, errBaoAuditUnavailable, response.StatusCode)
 	}
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("OpenBao foundation %s: HTTP %d", path, response.StatusCode)

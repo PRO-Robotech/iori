@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `940b1de8`
+## Состояние поставки
 
-Пакет v59 собран из `940b1de808830ca8d2441c96dc27a3f5ff1298dd`. SHA-256 файла `SHA256SUMS` равен `05099d47eadf5e731bedf9f2c1840d16de1631428a0bd41c5ddb111e7cc48b13`. Ведомость содержит 553 файла. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
+Профиль пакета v59 предназначен для новой приёмки. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -86,7 +86,7 @@
 
 ## Последовательность установки
 
-Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao49-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
+Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao50-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
 
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -f cert-manager-kind.yaml -n prt-cert-manager
@@ -163,20 +163,22 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 
 ## Приёмка из Pod admin
 
-После установки сохраните текущий контекст этого Kind. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
+После установки сохраните текущий контекст этого Kind. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, установочных Job, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
 
 ```sh
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao49-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao49-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao49-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao49-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao49-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario account-replay
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao49-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web-update
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario account-replay
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web-update
 ```
 
-[Сценарий](../../deploy/iori/tests/accept_openbao_kind.py) до регистрации проверяет состав и статус 43 релизов, готовность 59 сертификатов и 59 Issuer, соответствие имён назначению и отсутствие общих выходных Secret. Контрольная сумма связей включает имя, пространство имён, Issuer, роль OpenBao, путь подписи, имя Secret, назначения ключа, CN и SAN. Перестановка двух Issuer или изменение получателя прерывает приёмку. Встроенный почтовый ящик разрешён только этому профилю. Тест использует TLS, TOTP и OAuth с PKCE, затем проверяет первую ревизию worker и её назначение, выдачу двух объектов, выбор закреплённой версии при наличии более новой, отзыв обеих выдач и откат. При точном ответе `HTTP 503, DEPENDENCY_UNAVAILABLE` и подтверждённом пути журнала `deploy` или `rollback` тест вызывает `resume` для того же запроса. Допускается до четырёх возобновлений за 180 секунд. Конфликт, неизвестный исход или другой путь прерывает сценарий. Секреты тестового пользователя и тела ответов не печатаются. Подтверждение результата требует успешного выхода теста. Каждый запуск создаёт нового пользователя. Во всех четырёх прогонах проверяется квитанция подтверждения через `operation get` и аудит назначенного окружения через `audit list`. Если CLI сообщит о временном сбое регистрации дочернего ресурса в Kaname или подтверждения в Iori с признаком `retry=true`, проверка может повторить `resume` по сохранённому журналу до трёх раз за 250 секунд. При HTTP 500 на регистрации дочернего ресурса допускается одна повторная проверка по тому же журналу. Повторный HTTP 500, сбой при выпуске удостоверения workload, отказ в доступе и некорректный полный ответ прерывают прогон.
+До регистрации [сценарий](../../deploy/iori/tests/accept_openbao_kind.py) сверяет состав, первую ревизию и статус 43 релизов. Отдельно он ждёт до трёх минут завершения семи установочных Job. У `bao-agent-keys` в `prt-envoy`, `prt-kaname` и `prt-iori` должно быть по два успешных завершения. Три Job `iori-api-oauth-*` в `prt-iori` и `openbao-authorization-controller` в `prt-openbao` должны завершиться по одному разу. Проверяются владелец Helm, неизменность UID за время ожидания и условие `Complete`. При `Failed` или `FailureTarget` проверка останавливается. Статус Helm `deployed` сам по себе не подтверждает выполнение Job.
 
-Второй запуск (`--scenario web`) ожидает готовый Pod и проверяет тело HTTP-ответа по приватному порту 8080. Третий (`--scenario promote`) регистрирует второе окружение, проверяет каталоги, `spec history`, `spec show` и `status --watch`. После `promote` проверяются готовность обеих выкладок и совпадение дайджестов спецификаций. Публичный маршрут приложения, заказ БД и задания требуют отдельных проверок.
+Затем сценарий проверяет готовность 59 сертификатов и 59 Issuer, соответствие имён назначению и отсутствие общих выходных Secret. Контрольная сумма связей включает имя, пространство имён, Issuer, роль OpenBao, путь подписи, имя Secret, назначения ключа, CN и SAN. Перестановка двух Issuer или изменение получателя прерывает приёмку. Встроенный почтовый ящик разрешён только этому профилю. Тест использует TLS, TOTP и OAuth с PKCE, затем проверяет первую ревизию worker и её назначение, выдачу двух объектов, выбор закреплённой версии при наличии более новой, отзыв обеих выдач и откат. При точном ответе `HTTP 503, DEPENDENCY_UNAVAILABLE` и подтверждённом пути журнала `deploy` или `rollback` тест вызывает `resume` для того же запроса. Допускается до четырёх возобновлений за 180 секунд. Конфликт, неизвестный исход или другой путь прерывает сценарий. Секреты тестового пользователя и тела ответов не печатаются. Подтверждение результата требует успешного выхода теста. Каждый запуск создаёт нового пользователя. Во всех четырёх прогонах проверяется квитанция подтверждения через `operation get` и аудит назначенного окружения через `audit list`. Если CLI сообщит о временном сбое регистрации дочернего ресурса в Kaname или подтверждения в Iori с признаком `retry=true`, проверка может повторить `resume` по сохранённому журналу до трёх раз за 250 секунд. При HTTP 500 на регистрации дочернего ресурса допускается одна повторная проверка по тому же журналу. Повторный HTTP 500, сбой при выпуске удостоверения workload, отказ в доступе и некорректный полный ответ прерывают прогон.
+
+Второй запуск (`--scenario web`) выбирает единственный готовый Pod нужной ревизии. По приватному порту 8080 он открывает два соединения и отправляет оба запроса `GET /ready` до чтения ответов. В обоих случаях требуются HTTP 200 и точное тело ответа этой ревизии. Проверка не повторяет оборванный запрос. Третий (`--scenario promote`) регистрирует второе окружение, проверяет каталоги, `spec history`, `spec show` и `status --watch`. После `promote` проверяются готовность обеих выкладок и совпадение дайджестов спецификаций. Публичный маршрут приложения, заказ БД и задания требуют отдельных проверок.
 
 Четвёртый запуск (`--scenario catalog`) проверяет Secret и Config в новом окружении до первой выкладки. Для каждого объекта он проверяет регистрацию в Kaname, выдачу прав сервисной учётной записи, обновление, список и чтение, отзыв прав и удаление. После обновления проверяются явная версия 1 Secret и текущая версия 2 Config. После защищённой записи файла CLI возвращает метаданные, по которым сценарий сверяет идентификатор объекта, версию и имена ключей. Аудит должен содержать идентификаторы операций создания, обновления и удаления. Значения читаются в отдельные файлы сеанса без вывода в журнал.
 
@@ -189,6 +191,14 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 <!-- package:end -->
 
 ## Свидетельства и недостающие проверки
+
+### Чистый Kind с пакетом `940b1de8`
+
+17 декабря 2026 года на отдельном Kind 0.33.0 с Kubernetes 1.37.0 установлены 43 релиза первой ревизии из `940b1de808830ca8d2441c96dc27a3f5ff1298dd`. SHA-256 файла `SHA256SUMS` равен `05099d47eadf5e731bedf9f2c1840d16de1631428a0bd41c5ddb111e7cc48b13`. Все восемь тестов Helm прошли. Подтверждены миграции в двух Pod API, синхронная реплика PostgreSQL, допуск WALAdmission, чтение и запись данных наблюдаемости. В `prt-iori` готовы 33 сертификата.
+
+Приёмка остановлена. Job `prt-openbao/openbao-authorization-controller` записала неизменяемый публичный профиль, но не подтвердила его чтением и завершилась с `BackoffLimitExceeded`. Клиент обращался через Service, а правило egress разрешало прямой адрес API. В следующей редакции контроллер и контейнеры ожидания OAuth получают тот же адрес, из которого чарт строит сетевое правило. Ожидание готовности OpenBao Agent ограничено первым чтением. Кластер после установки не исправляли.
+
+В отдельной диагностике через Pod admin прошёл сценарий `worker` с обновлением Secret и Config, проверкой версий, отзывом прав, откатом и аудитом. Сценарий `web` остановился при чтении первого HTTP-ответа. На том же Pod без перезапуска прошли 12 последовательных запросов. В каждой из трёх пар одновременных запросов одно соединение оборвалось. Одноразовый слушатель тестового Alpine заменён постоянным с ограниченным временем обработки каждого соединения. Публичный HTTPS этим опытом не проверялся.
 
 ### Две чистые установки с пакетом `9fd3911f`
 

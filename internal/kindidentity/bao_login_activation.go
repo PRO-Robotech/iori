@@ -17,6 +17,7 @@ import (
 )
 
 const (
+	platformHumanConfigPath  = "auth/" + platformLoginHumanMount + "/config"
 	platformHumanRolePath    = "auth/" + platformLoginHumanMount + "/role/" + platformLoginRole
 	platformWorkloadRolePath = "auth/" + platformLoginWorkloadMount + "/role/" + platformLoginRole
 )
@@ -54,7 +55,7 @@ func activatePlatformLogin(ctx context.Context, read func(context.Context, strin
 		path    string
 		profile platformJWTReadback
 	}{
-		{"auth/" + platformLoginHumanMount + "/config", configReadback},
+		{platformHumanConfigPath, configReadback},
 		{"auth/" + platformLoginWorkloadMount + "/config", configReadback},
 		{platformWorkloadRolePath, workloadReadback},
 	}

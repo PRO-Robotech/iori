@@ -218,7 +218,7 @@ spec:
         - name: wait-for-consumer
           image: {{ $profile.enrollment.image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [wait-platform-key-consumer, {{ $namespace | quote }}]
+          args: [wait-platform-key-consumer, {{ $namespace | quote }}, {{ $init.apiOrigin | quote }}]
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests: {cpu: 25m, memory: 32Mi}

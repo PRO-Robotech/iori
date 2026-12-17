@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
@@ -106,4 +108,81 @@ func TestAuthorizationControllerAgentCalls(t *testing.T) {
 	if err := createHumanRole(ctx, agent, platformWorkloadRolePath, role); err == nil {
 		t.Fatal("unexpected write to another mount")
 	}
+}
+
+func TestPlatformAPIAuthorityUsesTheChartEndpoint(t *testing.T) {
+	t.Setenv("KUBERNETES_SERVICE_HOST", "10.96.0.1")
+	for _, want := range []string{"10.244.0.1:6443", "10.96.0.1:443", "[fd00::1]:6443"} {
+		got, err := platformAPIAuthority("https://" + want)
+		if err != nil || got != want {
+			t.Fatalf("expected %q, got %q, %v", want, got, err)
+		}
+	}
+	for _, bad := range []string{
+		"", "10.244.0.1:6443", "http://10.244.0.1:6443", "https://kubernetes.default.svc:443",
+		"https://10.244.0.1", "https://10.244.0.1:0", "https://10.244.0.1:06443",
+		"https://user@10.244.0.1:6443", "https://10.244.0.1:6443/api", "https://10.244.0.1:6443?x",
+		"https://127.0.0.1:443", "https://[::ffff:10.244.0.1]:443", "https://[fe80::1%eth0]:443",
+	} {
+		if got, err := platformAPIAuthority(bad); err == nil || got != "" {
+			t.Errorf("accepted invalid origin %q", bad)
+		}
+	}
+}
+
+func TestAuthorizationAgentWaitsOnlyForInitialAuthenticatedRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		read := authorizationAgentReader(func(_ context.Context, path string) (map[string]any, error) {
+			calls++
+			if calls <= 3 && path != platformHumanConfigPath {
+				t.Fatal("startup attempted a different read")
+			}
+			switch calls {
+			case 1:
+				return nil, errBaoAuditUnavailable
+			case 3:
+				return map[string]any{"ok": true}, nil
+			default:
+				return nil, errBaoAuditForbidden
+			}
+		})
+		start := time.Now()
+		got, err := read(t.Context(), platformHumanConfigPath)
+		if err != nil || got["ok"] != true || calls != 3 || time.Since(start) != 2*platformAgentProbePeriod {
+			t.Fatalf("unexpected startup: calls=%d, error=%v", calls, err)
+		}
+		for _, path := range []string{platformHumanRolePath, platformHumanConfigPath} {
+			if _, err := read(t.Context(), path); !errors.Is(err, errBaoAuditForbidden) {
+				t.Errorf("unexpected result after authentication: %v", err)
+			}
+		}
+		if calls != 5 {
+			t.Fatal("authorization retried a denial after startup")
+		}
+	})
+}
+
+func TestAuthorizationAgentFailsClosed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, failure := range []error{errBaoAuditForbidden, errBaoAuditNotFound, errors.New("invalid response")} {
+			calls := 0
+			read := authorizationAgentReader(func(context.Context, string) (map[string]any, error) {
+				calls++
+				return nil, failure
+			})
+			start := time.Now()
+			got, err := read(t.Context(), platformHumanConfigPath)
+			if got != nil || !errors.Is(err, failure) {
+				t.Fatalf("missing failure: %v", err)
+			}
+			if failure == errBaoAuditForbidden {
+				if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != platformAgentStartup {
+					t.Fatalf("unbounded Agent startup: %v", err)
+				}
+			} else if calls != 1 {
+				t.Fatal("malformed or missing config must fail immediately")
+			}
+		}
+	})
 }

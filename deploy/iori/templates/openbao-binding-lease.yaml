@@ -178,7 +178,7 @@ spec:
         - name: initialize-d5-lease-key
           image: {{ .owner.image | quote }}
           imagePullPolicy: IfNotPresent
-          args: [initialize-d5-lease-key, {{ $installation | quote }}, {{ $release | quote }}, {{ .pin | quote }}]
+          args: [initialize-d5-lease-key, {{ $installation | quote }}, {{ $release | quote }}, {{ .pin | quote }}, {{ $kube.origin | quote }}]
           securityContext:
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
