@@ -1,0 +1,12 @@
+[
+  {
+    "op": "test",
+    "path": "/spec/template/spec/containers/0/image",
+    "value": "registry.k8s.io/coredns/coredns:v1.14.6"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/template/spec/containers/0/image",
+    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/coredns/coredns:v1.14.6@sha256:7c0318ba7331afb111107e464a8a483d9f1463b7ded6c3156fabd2cbe6eb9384"
+  }
+]

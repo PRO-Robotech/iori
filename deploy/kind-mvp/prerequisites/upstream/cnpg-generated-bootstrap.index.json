@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.index.v1+json",
+  "manifests": [
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:4bdeaa816d16a2f762505ed08420ce4d91c63cf1f8713c487661d7be58c757b6",
+      "size": 4600,
+      "platform": {
+        "architecture": "amd64",
+        "os": "linux"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:483c599484a450ea8a57e61e22caca90e9beff603c5d944c15c3358192b57e60",
+      "size": 4600,
+      "platform": {
+        "architecture": "arm64",
+        "os": "linux"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:a52b409c99b7d782c27e428a06a6e7698df586b48b93f813d93041c0a1e1a1c7",
+      "size": 1111,
+      "annotations": {
+        "vnd.docker.reference.digest": "sha256:4bdeaa816d16a2f762505ed08420ce4d91c63cf1f8713c487661d7be58c757b6",
+        "vnd.docker.reference.type": "attestation-manifest"
+      },
+      "platform": {
+        "architecture": "unknown",
+        "os": "unknown"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:5972c35ef5b8766f340afc600868ccbe6c24316029168a6c74f9df65c0b75479",
+      "size": 1111,
+      "annotations": {
+        "vnd.docker.reference.digest": "sha256:483c599484a450ea8a57e61e22caca90e9beff603c5d944c15c3358192b57e60",
+        "vnd.docker.reference.type": "attestation-manifest"
+      },
+      "platform": {
+        "architecture": "unknown",
+        "os": "unknown"
+      }
+    }
+  ],
+  "annotations": {
+    "org.opencontainers.image.authors": "The CloudNativePG Contributors",
+    "org.opencontainers.image.base.digest": "sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
+    "org.opencontainers.image.base.name": "gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
+    "org.opencontainers.image.created": "2026-12-10T11:32:09Z",
+    "org.opencontainers.image.description": "This Docker image contains CloudNativePG Operator.",
+    "org.opencontainers.image.documentation": "https://cloudnative-pg.io/docs/",
+    "org.opencontainers.image.licenses": "Apache-2.0",
+    "org.opencontainers.image.revision": "54fbfc4b2",
+    "org.opencontainers.image.source": "https://github.com/cloudnative-pg/cloudnative-pg",
+    "org.opencontainers.image.title": "CloudNativePG Operator",
+    "org.opencontainers.image.url": "https://github.com/cloudnative-pg/cloudnative-pg",
+    "org.opencontainers.image.vendor": "The CloudNativePG Contributors",
+    "org.opencontainers.image.version": "1.31.0"
+  }
+}

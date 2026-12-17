@@ -1,0 +1,17 @@
+# Consumer Kind uses the linux/amd64 OCI manifests in the build registry.
+# The ACME HTTP-01 solver keeps its upstream pin from cert-manager.yaml.
+image:
+  repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-controller
+  digest: sha256:3f25606e8d15ec4178ad9de20e880dfbb7e8f83cfd07fc97af8f939f3776c019
+webhook:
+  image:
+    repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-webhook
+    digest: sha256:5d70f4aad0a995f880b18c1d394e79e774f4fd7d0bfcec75fc95fcc2b9bd9756
+cainjector:
+  image:
+    repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-cainjector
+    digest: sha256:bf4ef80d5fe5ea8c630ec48b7f2bc8ce61e070811094ad6a1ee410915c625ced
+startupapicheck:
+  image:
+    repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-startupapicheck
+    digest: sha256:70ad5e67898458c5f39adc58c477bfd529c5d3a9f4ed65707bfe75e66998b442

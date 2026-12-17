@@ -15,7 +15,7 @@ ENVOY_VALUES = CHART.parents[1] / "envoy-gateway.yaml"
 ARCHIVE_DIGEST = "dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc3148"
 CONTROLLER_IMAGE = "fixture.test/iori-envoy-gateway:v1.10.1@sha256:" + "e" * 64
 CONTROLLER_PLACEHOLDER = "invalid.invalid/iori-envoy-gateway-image-required:v1.10.1"
-PROXY_IMAGE = "docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
+PROXY_IMAGE = "172.18.0.1:30555/iori/upstream/docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:16e0d4dac937ffa34103aa6ba1013dc2030b9de2a249273c8d23c7c5c2989664"
 RATE_LIMIT_IMAGE = "docker.io/envoyproxy/ratelimit:a7a61514@sha256:0277b070ac7c1856d7bf430cecc413d84d7cb2023443e8560aaa12d30aba6e55"
 RELEASE = "envoy-materials"
 NAMESPACE = "prt-envoy"
@@ -43,7 +43,7 @@ def rendered(*args):
 
 def verify_upstream(archive):
     require(sha256(archive.read_bytes()).hexdigest() == ARCHIVE_DIGEST, "expected the pinned official Envoy Gateway archive")
-    args = ("envoy", archive, "-n", NAMESPACE, "-f", ENVOY_VALUES, "--kube-version", "1.36.1")
+    args = ("envoy", archive, "-n", NAMESPACE, "-f", ENVOY_VALUES, "--kube-version", "1.37.0")
     placeholder = next(doc for doc in rendered(*args, "--no-hooks")
                        if doc["kind"] == "Deployment" and doc["metadata"]["name"] == "envoy-gateway")
     require(placeholder["spec"]["template"]["spec"]["containers"][0]["image"] == CONTROLLER_PLACEHOLDER,
@@ -67,7 +67,9 @@ def verify_upstream(archive):
             any(v.get("secret", {}).get("secretName") == "envoy-gateway" for v in pod["volumes"]),
             "Envoy Deployment does not use the pinned image and prepared TLS Secret")
     agent, = pod["initContainers"]
-    require(agent["name"] == "openbao-agent" and agent["command"] == ["/usr/bin/bao"] and "restartPolicy" not in agent
+    require(agent["name"] == "openbao-agent"
+            and agent["image"] == "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+            and agent["command"] == ["/usr/bin/bao"] and "restartPolicy" not in agent
             and agent["args"] == ["agent", "-config=/etc/iori-openbao-agent/agent.hcl"],
             "Envoy does not wait for the native reader Agent")
     hmac_mount = {"name": "envoy-hmac", "mountPath": "/run/iori/envoy-hmac"}

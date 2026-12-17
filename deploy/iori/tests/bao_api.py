@@ -6,11 +6,9 @@ import json
 import re
 import unittest
 
-import yaml
-
 import proxy as fixture
 from cold_install_values import (
-    CHART, KEY_MOUNT, OPENBAO_CA, OPENBAO_CA_PATH, install_api_runtime_fixture, install_openbao_ca,
+    KEY_MOUNT, OPENBAO_CA, OPENBAO_CA_PATH, install_api_runtime_fixture, install_openbao_ca,
 )
 
 
@@ -35,8 +33,7 @@ class BaoAPI(fixture.ProxyRenderTests):
         self.assertEqual(agent["args"], ["agent", "-config=/etc/iori-openbao-agent/agent.hcl"])
         self.assertNotIn("env", agent)
         self.assertNotIn("envFrom", agent)
-        image = yaml.safe_load((CHART.parent / "kind-mvp/prerequisites/openbao.yaml").read_text())["server"]["image"]
-        self.assertEqual(agent["image"], f'{image["registry"]}/{image["repository"]}:{image["tag"]}')
+        self.assertEqual(agent["image"], fixture.KIND_OPENBAO_IMAGE)
         self.assertEqual(agent["securityContext"], {
             "allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]},
         })

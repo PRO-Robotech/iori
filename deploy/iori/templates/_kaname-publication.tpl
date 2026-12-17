@@ -47,7 +47,7 @@
                        "enroll-writer-seats" "complete-publication" "confirm-database" "publish-receipt" -}}
 {{- if .adapter -}}
   {{- $lifecycle = concat (list "openbao-agent" "install-kaname-hook" "openbao-private-agent") $lifecycle -}}
-  {{- $agentImage := "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b" -}}
+  {{- $agentImage := include "iori.kindOpenBaoImage" . -}}
   {{- $stages := dict
         "install-kaname-hook" (list "install-kaname-hook")
         "migrate" (list "kaname-migrate")

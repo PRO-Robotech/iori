@@ -2,11 +2,11 @@
   {
     "op": "test",
     "path": "/spec/containers/0/image",
-    "value": "registry.k8s.io/kube-controller-manager:v1.36.1"
+    "value": "registry.k8s.io/kube-controller-manager:v1.37.0"
   },
   {
     "op": "replace",
     "path": "/spec/containers/0/image",
-    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-controller-manager:v1.36.1@sha256:31c020296bc3ae87bff7957752d502ec4040a1dad547fdda2f55f4319491bbac"
+    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-controller-manager:v1.37.0@sha256:5fd8920241fbd082414e2906ab6f1d75684717477d8388f2959ad3333eb4a1aa"
   }
 ]

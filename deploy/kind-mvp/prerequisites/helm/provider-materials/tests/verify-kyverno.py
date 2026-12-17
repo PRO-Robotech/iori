@@ -266,6 +266,12 @@ def verify_admission(archive, certificate, root):
                        *mirror_overrides)
     require(not any(doc["kind"] in ("Secret", "Certificate", "Issuer", "ClusterIssuer") for doc in documents),
             "Kyverno must use the externally provisioned webhook TLS and projected registry identity")
+    hooks = [doc["spec"]["containers"] for doc in documents if doc["kind"] == "Pod"
+             and doc["metadata"].get("annotations", {}).get("helm.sh/hook") == "test"]
+    require(len(hooks) == 5 and all(len(pod) == 1 and pod[0]["image"] ==
+            "ghcr.io/kyverno/readiness-checker:v1.20.0@sha256:"
+            "6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c" for pod in hooks),
+            "all five Kyverno tests must use the pinned readiness checker")
     deployments = {doc["metadata"]["name"]: doc["spec"]["template"]
                    for doc in documents if doc["kind"] == "Deployment"}
     mirrors = (

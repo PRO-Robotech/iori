@@ -147,7 +147,7 @@ data: {{- .agent.data | toYaml | nindent 2 }}
 
 {{- define "iori.d5LeaseKeyAgentContainer" -}}
 - name: openbao-d5-key-agent
-  image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+  image: {{ include "iori.kindOpenBaoImage" . | quote }}
   imagePullPolicy: IfNotPresent
   command: [/usr/bin/bao]
   args: [agent, -config=/etc/iori-d5-agent/agent.hcl]

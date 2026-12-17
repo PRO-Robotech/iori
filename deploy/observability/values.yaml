@@ -1,4 +1,5 @@
 clusterId: ""
+kindBuildRegistry: false
 envoyNamespace: envoy-gateway-system
 edgeWriterUsernames: []
 routeBindings: []

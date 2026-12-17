@@ -20,6 +20,10 @@ from test_postgresql_tls import helm, resources, SOURCE
 
 DIGEST = "a" * 64
 ADAPTER_IMAGE = f"fixture.test/iori-adapter@sha256:{DIGEST}"
+AGENT_IMAGE = (
+    "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:"
+    "b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+)
 NAMESPACE = "/api/v1/namespaces/prt-kaname"
 OPENBAO_CA = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 BOOTSTRAP_PUBLIC = f"{NAMESPACE}/configmaps/bao-certificates-public"
@@ -269,6 +273,7 @@ class KindBaoTest(unittest.TestCase):
         signing_agent = agents["openbao-private-agent"]
         self.assertNotIn("restartPolicy", reader)
         self.assertEqual(signing_agent["restartPolicy"], "Always")
+        self.assertEqual(reader["image"], AGENT_IMAGE)
         self.assertEqual(signing_agent["image"], reader["image"])
         self.assertEqual(signing_agent["command"], ["/usr/bin/bao"])
         self.assertEqual(signing_agent["args"], ["agent", "-config=/etc/iori/bao-private-agent/agent.hcl"])

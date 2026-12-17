@@ -53,7 +53,7 @@ class ZotWorkloadIdentity(unittest.TestCase):
             "name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}],
         })
         zot, = pod["containers"]
-        self.assertEqual(zot["image"], "ghcr.io/project-zot/zot-linux-amd64:"
+        self.assertEqual(zot["image"], "172.18.0.1:30555/iori/upstream/ghcr.io/project-zot/zot-linux-amd64:"
                          "v2.1.24@sha256:9988964dc3f76fed99ad9097d096724d2ebce996643de27fc3915c83491b5a91")
         for probe, path in (("livenessProbe", "/livez"), ("readinessProbe", "/readyz"), ("startupProbe", "/startupz")):
             self.assertEqual(zot[probe]["httpGet"], {"path": path, "port": 5000, "scheme": "HTTPS"})

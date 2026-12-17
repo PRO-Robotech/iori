@@ -423,6 +423,45 @@ def verify_workload_bindings(profile_args, vector, temp):
     print(run(str(vector), "test", str(config_path)), end="")
 
 
+def verify_image_sources(profile_args):
+    # The Kind release and the standalone chart use different registries and trust roots.
+    sources = {
+        "VLSingle": (
+            "docker.io/victoriametrics/victoria-logs",
+            "sha256:66f069eca6c23ac2480e4344df62e70875834d90659d54897ab8ab46380ab673",
+            "sha256:7d586655fd870c28e8b7625227fd3f95b60b49fe51a57e8ac9c07a7f2b718c0a",
+        ),
+        "VMSingle": (
+            "docker.io/victoriametrics/victoria-metrics",
+            "sha256:ba4d76cc1259e3cd11333778b303a9ba3e0929c7d6331888596abb056b31e4af",
+            "sha256:91d2db57e6bdb694e3131ab906c183d9c9e9ae48a4653331268e32f3d7eecd14",
+        ),
+        "envoy": (
+            "docker.io/envoyproxy/envoy:distroless-v1.40.2",
+            "sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded",
+            "sha256:16e0d4dac937ffa34103aa6ba1013dc2030b9de2a249273c8d23c7c5c2989664",
+        ),
+    }
+    for kind in (False, True):
+        flags = ["-f", str(CHART / "values.query-proxy.example.yaml")]
+        if kind:
+            flags.extend(["-f", str(CHART.parent / "kind-mvp/prerequisites/observability.yaml")])
+        resources = documents(render(*profile_args, "--set-string", "clusterId=iori-kind", *flags))
+        images = {}
+        for obj in resources:
+            if obj["kind"] in ("VLSingle", "VMSingle"):
+                image = obj["spec"]["image"]
+                images[obj["kind"]] = image["repository"] + "@" + image["tag"]
+            if obj["kind"] == "Deployment":
+                for container in obj["spec"]["template"]["spec"]["containers"]:
+                    if container["name"] == "envoy":
+                        images["envoy"] = container["image"]
+        prefix = "172.18.0.1:30555/iori/upstream/" if kind else ""
+        expected = {role: prefix + repo + "@" + (child if kind else index)
+                    for role, (repo, index, child) in sources.items()}
+        assert images == expected, images
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--vector", type=Path, required=True)
@@ -433,6 +472,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         temp = Path(directory)
         profile_args = ("iori-observability", str(CHART), "-n", "iori-observability")
+        verify_image_sources(profile_args)
         objects = documents(render(*profile_args, "-f", str(VALUES)))
         clusters = [obj for obj in objects if obj["kind"] in {"VLSingle", "VMSingle"}]
         assert len(clusters) == 2

@@ -17,7 +17,7 @@ NAMESPACE = "prt-openbao"
 CONFIG = f"{RELEASE}-agent"
 ADAPTER_IMAGE = "registry.example/iori/adapter@sha256:" + "a" * 64
 AGENT_IMAGE = (
-    "ghcr.io/openbao/openbao:2.7.3@sha256:"
+    "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:"
     "b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 )
 AGENT_CONFIG_DIR = "/etc/iori/bao-agent"

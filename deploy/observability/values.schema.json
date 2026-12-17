@@ -5,6 +5,7 @@
   "required": ["clusterId", "edgeWriterUsernames", "routeBindings", "storage"],
   "properties": {
     "clusterId": {"$ref": "#/definitions/name"},
+    "kindBuildRegistry": {"type": "boolean"},
     "envoyNamespace": {"$ref": "#/definitions/name"},
     "edgeWriterUsernames": {
       "type": "array",

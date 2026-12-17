@@ -25,7 +25,7 @@ const (
 	platformKeyPollPeriod    = time.Second
 	platformAgentStartup     = time.Minute
 	platformAgentProbePeriod = time.Second
-	platformReaderAgentImage = "ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+	platformReaderAgentImage = "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
 	platformEnvoyNamespace   = "prt-envoy"
 	platformEnvoyImageFile   = "/var/run/iori/kind-identity/kubernetes/envoy-image"
 	platformEnvoyStockDigest = "@sha256:2a44052a88f02ae07e693543b19f88a8b800e6487433b9ec63d3eefff05cf9fd"

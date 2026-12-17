@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.manifest.v1+json",
+  "config": {
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "sha256:2c755623159d92d5249a3553583ac48c3ebf53e2f4bf0c887384ae8c940df83e",
+    "size": 4270
+  },
+  "layers": [
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:881fc932939efef04ca120ad44bbd2c0917851eb247aa4995428afb1e80ede17",
+      "size": 3853673
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:e0d3380e79ae628238572d40900198f56edaa79a94e5789da221a2929e7397d9",
+      "size": 5385,
+      "annotations": {
+        "buildkit/rewritten-timestamp": "1795115201"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:552a00dc5bc576586ba191ea21bb6a0171cc50a7e77f29c8137c4533ba656e3d",
+      "size": 949,
+      "annotations": {
+        "buildkit/rewritten-timestamp": "1795115201"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:ec8bcf2494c4da6a8813012f8980aa3e86bae27a42c946b8ebfc7ea2fa5493bd",
+      "size": 530586,
+      "annotations": {
+        "buildkit/rewritten-timestamp": "1795115201"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:ebae32cefa5357e4f93629915c9af159027d28bbabf47c9ef4be1f152a580fcd",
+      "size": 75742181,
+      "annotations": {
+        "buildkit/rewritten-timestamp": "1795115201"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:54b7301cef1fdc0ced15269da2ec3f9de893d58180fca60043b2407328fd2218",
+      "size": 144,
+      "annotations": {
+        "buildkit/rewritten-timestamp": "1795115201"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:7b3a883b4af50bbdcfd853d7bc9eec7dc962f1569f24e93a7e02a7ff7a7831d6",
+      "size": 155,
+      "annotations": {
+        "buildkit/rewritten-timestamp": "1795115201"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:05a272c2127eba8d331c560260cdac0e51645d553f14882f17b3985a01d37221",
+      "size": 1686,
+      "annotations": {
+        "buildkit/rewritten-timestamp": "1795115201"
+      }
+    }
+  ]
+}

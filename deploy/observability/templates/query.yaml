@@ -27,7 +27,11 @@ spec:
           type: RuntimeDefault
       containers:
         - name: envoy
+          {{- if .Values.kindBuildRegistry }}
+          image: 172.18.0.1:30555/iori/upstream/docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:16e0d4dac937ffa34103aa6ba1013dc2030b9de2a249273c8d23c7c5c2989664
+          {{- else }}
           image: docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded
+          {{- end }}
           command: [envoy]
           args: ["-c", "/etc/iori/query/envoy.yaml", "--concurrency", "1", "--log-level", "warn"]
           ports:

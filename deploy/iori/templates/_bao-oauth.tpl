@@ -226,7 +226,7 @@ spec:
           volumeMounts:
             - {name: kube-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
         - name: openbao-agent
-          image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+          image: {{ include "iori.openBaoAgentImage" $root | quote }}
           imagePullPolicy: IfNotPresent
           command: [/usr/bin/bao]
           args: [agent, -config=/etc/iori/bao-agent/agent.hcl]

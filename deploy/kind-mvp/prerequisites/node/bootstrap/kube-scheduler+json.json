@@ -2,11 +2,11 @@
   {
     "op": "test",
     "path": "/spec/containers/0/image",
-    "value": "registry.k8s.io/kube-scheduler:v1.36.1"
+    "value": "registry.k8s.io/kube-scheduler:v1.37.0"
   },
   {
     "op": "replace",
     "path": "/spec/containers/0/image",
-    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-scheduler:v1.36.1@sha256:d14fc1c3a5d2e74aa788ffa65f6ce4f93785d335c84cbc46bcf2f3bc5550333f"
+    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-scheduler:v1.37.0@sha256:9eab76af16fa6f122c1f6fe000bc5eebdf704049c860e053c0ccad79da09ec7c"
   }
 ]

@@ -1,5 +1,8 @@
 # Apply after openbao.yaml for the isolated Kind installation.
 server:
+  image:
+    registry: 172.18.0.1:30555
+    repository: iori/upstream/ghcr.io/openbao/openbao
   # Helm considers an OnDelete StatefulSet ready as soon as it is observed.
   # Wait for this Pod's postStart and health probe before issuing certificates.
   updateStrategyType: RollingUpdate

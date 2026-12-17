@@ -1,3 +1,4 @@
+kindBuildRegistry: true
 envoyNamespace: prt-envoy
 storage:
   className: standard

@@ -37,6 +37,7 @@ V54_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V55_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.14.tgz"
 V56_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.15.tgz"
 V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.19.tgz"
+V59_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.20.tgz"
 KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
 KANAME_RUNTIME_PATCH = "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
@@ -281,14 +282,25 @@ class HelmAssetInventoryTest(unittest.TestCase):
                 "kyverno-background", "kyverno-cleanup", "kyverno-reports",
             )),
             *(f"deploy/kind-mvp/prerequisites/upstream/{role}.{kind}.json"
-              for role in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")
+              for role in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler", "kube-proxy",
+                           "coredns", "cert-manager-controller", "cert-manager-cainjector", "cert-manager-webhook",
+                           "cert-manager-startupapicheck")
               for kind in ("index", "manifest", "oci")),
+            *(f"deploy/kind-mvp/prerequisites/upstream/{role}.{kind}.json"
+              for role in ("cnpg-generated-bootstrap", "kaname-mailbox", "victoria-logs", "victoria-metrics",
+                           "envoy-dataplane", "victoria-operator", "kyverno-tests")
+              for kind in ("index", "manifest")),
+            *(f"deploy/kind-mvp/prerequisites/upstream/{role}.manifest.json"
+              for role in ("openbao-agent-envoy", "zot-registry")),
             *(f"deploy/kind-mvp/prerequisites/node/bootstrap/{role}+json.json"
-              for role in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")),
+              for role in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler",
+                           "kubeproxydaemonset", "corednsdeployment")),
+            "deploy/kind-mvp/prerequisites/cert-manager-kind.yaml",
+            V59_KANAME_INSTALLATION,
         }
         self.assertEqual(len(assets), len(set(assets)))
         self.assertEqual(set(assets) - set(inventory(58)), additions)
-        self.assertFalse(set(inventory(58)) - set(assets))
+        self.assertEqual(set(inventory(58)) - set(assets), {V57_KANAME_INSTALLATION})
 
     def test_kaname_patch_pin_is_a_literal_read_without_executing_builder(self):
         verify_patch = HELM_INVENTORY["verify_kaname_runtime_patch"]
@@ -423,6 +435,7 @@ class ReleaseComponentsTest(unittest.TestCase):
 
     def downgrade_to_v58(self):
         self.assertEqual(self.metadata["version"], 59)
+        self.restore_kaname_chart(V59_KANAME_INSTALLATION, V57_KANAME_INSTALLATION)
         for asset in HELM_INVENTORY["V59_HELM_ADDITIONS"]:
             (self.bundle / asset).unlink()
             del self.metadata["siteAssets"][asset]
@@ -433,7 +446,9 @@ class ReleaseComponentsTest(unittest.TestCase):
         prior = b"".join(line for line in (self.bundle / runbook).read_bytes().splitlines(keepends=True)
                          if not (line.startswith(b"python3 -B ") and
                                  line.rstrip().endswith((b" --scenario account-replay", b" --scenario web-update"))))
-        self.replace_site_asset(runbook, prior)
+        self.replace_site_asset(runbook, prior.replace(
+            Path(V59_KANAME_INSTALLATION).name.encode("ascii"), Path(V57_KANAME_INSTALLATION).name.encode("ascii"),
+        ).replace(b" -f cert-manager-kind.yaml", b""))
         self.metadata["version"] = 58
         self.update_bundle()
 
@@ -1963,7 +1978,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(verified.returncode, 0, verified.stderr)
 
     def test_v57_migration_matches_the_kaname_runtime_and_provenance(self):
-        with tarfile.open(self.bundle / V57_KANAME_INSTALLATION, "r:gz") as archive:
+        with tarfile.open(self.bundle / V59_KANAME_INSTALLATION, "r:gz") as archive:
             migration = archive.extractfile("kaname-installation/files/migration-version").read()
             provenance = archive.extractfile("kaname-installation/PROVENANCE").read().decode("utf-8").splitlines()
         self.assertEqual(migration, b"20261217140000\n")
@@ -1982,7 +1997,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("kindApplication.sourceRevision=" + REVISION, body)
         self.assertNotIn("SHA256SUMS", body)
         self.assertIn("--timeout 15m iori-kyverno helm/kyverno-", body)
-        self.assertIn(f" kaname helm/{Path(V57_KANAME_INSTALLATION).name} ", body)
+        self.assertIn(f" kaname helm/{Path(V59_KANAME_INSTALLATION).name} ", body)
         self.assertEqual(body.count("--set-string certificateProfile=iori-base"), 1)
         self.assertIn("bao-certificates helm/bao-certificates -n prt-iori --set-string certificateProfile=iori-base ", body)
         self.assertTrue((self.bundle / "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/iori-base.yaml").is_file())
@@ -2022,13 +2037,18 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected Kind upstream image mapping", self.verify().stderr)
 
-    def test_v59_checks_static_pod_images_against_the_upstream_index(self):
+    def test_v59_checks_kubeadm_and_helm_images_against_the_upstream_index(self):
         base = "deploy/kind-mvp/prerequisites"
         for path, old, new, error in (
-            ("upstream/kube-controller-manager.manifest.json", b"layers", b"blobs", "control plane manifest"),
-            ("upstream/kube-scheduler.oci.json", b"layer.v1", b"layer.v2", "control plane OCI conversion"),
-            ("node/bootstrap/etcd+json.json", b"test", b"add", "static Pod override"),
-            ("node/bootstrap/kube-apiserver+json.json", b":30555", b":30556", "static Pod override"),
+            ("upstream/kube-controller-manager.manifest.json", b"layers", b"blobs", "upstream manifest"),
+            ("upstream/kube-scheduler.oci.json", b"layer.v1", b"layer.v2", "OCI conversion"),
+            ("upstream/cert-manager-cainjector.oci.json", b"config", b"changed", "OCI conversion"),
+            ("upstream/victoria-logs.manifest.json", b"layers", b"blobs", "upstream manifest"),
+            ("upstream/kyverno-tests.manifest.json", b"layers", b"blobs", "upstream manifest"),
+            ("node/bootstrap/kubeproxydaemonset+json.json", b"/spec/template", b"/template", "kubeadm override"),
+            ("node/bootstrap/corednsdeployment+json.json", b"replace", b"add", "kubeadm override"),
+            ("node/bootstrap/etcd+json.json", b"test", b"add", "kubeadm override"),
+            ("node/bootstrap/kube-apiserver+json.json", b":30555", b":30556", "kubeadm override"),
         ):
             with self.subTest(path=path):
                 name = f"{base}/{path}"
@@ -2040,13 +2060,33 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.replace_site_asset(name, raw)
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         raw = (self.bundle / name).read_bytes()
-        self.replace_site_asset(name, raw.replace(b"/kube-apiserver:v1.36.1@", b"/kube-apiserver:v1.36.2@"))
+        self.replace_site_asset(name, raw.replace(b"/kube-apiserver:v1.37.0@", b"/kube-apiserver:v1.37.1@"))
         self.update_bundle()
-        self.assertIn("unexpected Kind control plane image mapping", self.verify().stderr)
+        self.assertIn("unexpected Kind upstream image mapping", self.verify().stderr)
+
+    def test_v59_requires_the_consumer_chart_overrides_in_order(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        raw = (self.bundle / name).read_bytes()
+        for old, new in (
+            (b" -f cert-manager-kind.yaml", b""),
+            (b" -f cert-manager-kind.yaml", b" -f cert-manager-kind.yaml -f cert-manager.yaml"),
+            (b" -f openbao.yaml -f openbao-kind.yaml", b" -f openbao-kind.yaml -f openbao.yaml"),
+            (b" -f observability.yaml", b" -f values.yaml"),
+        ):
+            with self.subTest(old=old, new=new):
+                self.assertIn(old, raw)
+                self.replace_site_asset(name, raw.replace(old, new, 1))
+                self.update_bundle()
+                self.assertIn("unexpected Kind values", self.verify().stderr)
 
     def test_v59_rejects_rechecksummed_build_registry_input_replacements(self):
         for name, old, replacement in (
             ("deploy/kind-mvp/prerequisites/upstream/etcd.index.json", b"amd64", b"other"),
+            ("deploy/kind-mvp/prerequisites/upstream/zot-registry.manifest.json", b"layers", b"blobs"),
+            ("deploy/kind-mvp/prerequisites/cert-manager-kind.yaml", b"30555", b"30554"),
+            ("deploy/kind-mvp/prerequisites/openbao-kind.yaml", b"30555", b"30554"),
+            ("deploy/kind-mvp/prerequisites/observability.yaml", b"true", b"false"),
+            ("deploy/observability/templates/backends.yaml", b"30555", b"30554"),
             ("deploy/kind-mvp/prerequisites/kind-openbao.yaml", b"iori-registry/bootstrap", b"iori-registry/unpinned"),
             ("deploy/kind-mvp/prerequisites/upstream/cnpg-kaname-postgresql.json", b"amd64", b"other"),
             ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml", b"iori/upstream", b"other/upstream"),
@@ -2124,11 +2164,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         rendered = self.render()
         self.assertEqual(rendered.returncode, 0, rendered.stderr)
         self.assert_packaged_helm_assets((
-            V57_KANAME_INSTALLATION, KANAME_RUNTIME_BUILDER, *HELM_INVENTORY["V54_HELM_ADDITIONS"],
+            V59_KANAME_INSTALLATION, KANAME_RUNTIME_BUILDER, *HELM_INVENTORY["V54_HELM_ADDITIONS"],
         ))
 
     def test_v57_rejects_a_rechecksummed_alternate_kaname_chart(self):
-        self.replace_site_asset(V57_KANAME_INSTALLATION, (SCRIPTS.parent / V56_KANAME_INSTALLATION).read_bytes())
+        self.replace_site_asset(V59_KANAME_INSTALLATION, (SCRIPTS.parent / V56_KANAME_INSTALLATION).read_bytes())
         self.update_bundle()
         self.assertIn("release requires the pinned Kaname installation chart", self.verify().stderr)
 
@@ -2141,7 +2181,7 @@ class ReleaseComponentsTest(unittest.TestCase):
     def test_v57_rejects_rechecksummed_instructions_for_the_old_kaname_chart(self):
         runbook = HELM_INVENTORY["KIND_RUNBOOK"]
         instructions = (self.bundle / runbook).read_bytes().replace(
-            Path(V57_KANAME_INSTALLATION).name.encode("ascii"), Path(V56_KANAME_INSTALLATION).name.encode("ascii"),
+            Path(V59_KANAME_INSTALLATION).name.encode("ascii"), Path(V56_KANAME_INSTALLATION).name.encode("ascii"),
         )
         self.replace_site_asset(runbook, instructions)
         self.update_bundle()

@@ -19,6 +19,7 @@ V54_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.13.tgz"
 V55_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.14.tgz"
 V56_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.15.tgz"
 V57_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.19.tgz"
+V59_KANAME_INSTALLATION = f"{PREREQUISITES}/helm/kaname-installation-0.1.20.tgz"
 KIND_HOOK_CHARTS = {
     f"{PREREQUISITES}/helm/openbao-0.30.8.tgz": "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b",
     f"{PREREQUISITES}/helm/zot-0.1.124.tgz": "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965",
@@ -61,26 +62,133 @@ KIND_PROVIDERS = {
 KIND_PROVIDER_INDEXES = {
     f"{PREREQUISITES}/upstream/{role}.json": pin for role, (_, _, pin) in KIND_PROVIDERS.items()
 }
-KIND_CONTROL_PLANE = {
-    "kube-apiserver": ("v1.36.1", "2460df74307cafacf674573c88df511aeb1aece9daa7fbd968fe27cb1c8c4588"),
-    "kube-controller-manager": ("v1.36.1", "c8adb8daee5b30576bd87638a89351ab8388b3fda466bedb7eacf10cde77dbe7"),
-    "kube-scheduler": ("v1.36.1", "3a4333e8ba6e1f74c9bc467c791a06a26808474e8819582cf130cfe0fddc3155"),
-    "etcd": ("3.6.8-0", "397189418d1a00e500c0605ad18d1baf3b541a1004d768448c367e48071622e5"),
+# An index and its selected linux/amd64 manifest are distinct provenance items.
+# For OpenBao and Zot the original reference is already a single OCI manifest.
+KIND_UPSTREAM = {
+    "kube-apiserver": (
+        "registry.k8s.io/kube-apiserver:v1.37.0",
+        "d1045e5c6d2f016797d22143eba7502e1bb712a4681836a7c35763a9c192dd70",
+    ),
+    "kube-controller-manager": (
+        "registry.k8s.io/kube-controller-manager:v1.37.0",
+        "997c997924eb8574f63f204a0b0af133aaf33c10df84009c32d34037f4e0e077",
+    ),
+    "kube-scheduler": (
+        "registry.k8s.io/kube-scheduler:v1.37.0",
+        "a27622f132aa09cf2461ba077894a070c0186ec607366d14e805912d4804d11f",
+    ),
+    "etcd": (
+        "registry.k8s.io/etcd:3.7.0-0",
+        "6ecefbe2510c4a30573a62a4d6dd175acf881ca67003fcd91849a16df7a724d5",
+    ),
+    "kube-proxy": (
+        "registry.k8s.io/kube-proxy:v1.37.0",
+        "77bf2b08ff8ac1a4a446cffaa85e79e87379c8cb54fcf60f2cb6c62c966829c8",
+    ),
+    "coredns": (
+        "registry.k8s.io/coredns/coredns:v1.14.6",
+        "900f9c109f7a33545d3c811516e8376df9019147b750f5ce3e254468769176ea",
+    ),
+    "cert-manager-controller": (
+        "quay.io/jetstack/cert-manager-controller",
+        "9f4f96a33c7774cef24466fcd85031997531a03a8d117f151126baa8d1290dcc",
+    ),
+    "cert-manager-webhook": (
+        "quay.io/jetstack/cert-manager-webhook",
+        "055ac8e9de6a0ba6763794838fe38944acc650f68ebe1b01dd8be079e580f458",
+    ),
+    "cert-manager-cainjector": (
+        "quay.io/jetstack/cert-manager-cainjector",
+        "083d0e906f8eb44e255fe4ff817ae54e49f9ed82e22f1011bb4e9e4f4b8a641f",
+    ),
+    "cert-manager-startupapicheck": (
+        "quay.io/jetstack/cert-manager-startupapicheck",
+        "1c519d4afca1413d1e4ccd78bdc756184418ab55a34569a3b3de39d32f9974e1",
+    ),
+    "openbao-agent-envoy": (
+        "ghcr.io/openbao/openbao:2.7.3",
+        "b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b",
+    ),
+    "zot-registry": (
+        "ghcr.io/project-zot/zot-linux-amd64:v2.1.24",
+        "9988964dc3f76fed99ad9097d096724d2ebce996643de27fc3915c83491b5a91",
+    ),
+    "cnpg-generated-bootstrap": (
+        "ghcr.io/cloudnative-pg/cloudnative-pg:1.31.0",
+        "6ed63fb1eabc68487e1abdc5ca70973ccb8caced885f887a8953f0260ca9293e",
+    ),
+    "kaname-mailbox": (
+        "ghcr.io/axllent/mailpit:v1.35.1",
+        "1f1a10999bb1ff72519f4d2693b1e08d878dd90f3beeb6abb5ecf1889f960721",
+    ),
+    "envoy-dataplane": (
+        "docker.io/envoyproxy/envoy:distroless-v1.40.2",
+        "09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded",
+    ),
+    "victoria-operator": (
+        "docker.io/victoriametrics/operator:v0.76.0",
+        "c0655485e33b4bcac00839f4842778fa807a9344d33729684a14f26e5a1e2755",
+    ),
+    "victoria-logs": (
+        "docker.io/victoriametrics/victoria-logs",
+        "66f069eca6c23ac2480e4344df62e70875834d90659d54897ab8ab46380ab673",
+    ),
+    "victoria-metrics": (
+        "docker.io/victoriametrics/victoria-metrics",
+        "ba4d76cc1259e3cd11333778b303a9ba3e0929c7d6331888596abb056b31e4af",
+    ),
+    "kyverno-tests": (
+        "ghcr.io/kyverno/readiness-checker:v1.20.0",
+        "6079a30d75fe7ba868a5a7e5dfa71ee92a3a8bae97adcea1c8cfb1009280ee6c",
+    ),
 }
-KIND_CONTROL_ASSETS = tuple(
-    f"{PREREQUISITES}/{path}" for role in KIND_CONTROL_PLANE
-    for path in (f"upstream/{role}.index.json", f"upstream/{role}.manifest.json",
-                 f"upstream/{role}.oci.json", f"node/bootstrap/{role}+json.json")
+KIND_DIRECT_MANIFESTS = {"openbao-agent-envoy", "zot-registry"}
+KIND_KUBEADM_TARGETS = {
+    "kube-apiserver": "kube-apiserver",
+    "kube-controller-manager": "kube-controller-manager",
+    "kube-scheduler": "kube-scheduler",
+    "etcd": "etcd",
+    "kube-proxy": "kubeproxydaemonset",
+    "coredns": "corednsdeployment",
+}
+KIND_CONVERTED = {
+    *KIND_KUBEADM_TARGETS, "cert-manager-controller", "cert-manager-webhook",
+    "cert-manager-cainjector", "cert-manager-startupapicheck",
+}
+KIND_UPSTREAM_ROOTS = {
+    f"{PREREQUISITES}/upstream/{role}.{'manifest' if role in KIND_DIRECT_MANIFESTS else 'index'}.json": pin
+    for role, (_, pin) in KIND_UPSTREAM.items()
+}
+V59_HELM_ADDITIONS = (
+    KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, f"{PREREQUISITES}/cert-manager-kind.yaml",
+    *KIND_PROVIDER_INDEXES, *KIND_UPSTREAM_ROOTS,
+    *(f"{PREREQUISITES}/upstream/{role}.manifest.json" for role in KIND_UPSTREAM if role not in KIND_DIRECT_MANIFESTS),
+    *(f"{PREREQUISITES}/upstream/{role}.oci.json" for role in KIND_UPSTREAM if role in KIND_CONVERTED),
+    *(f"{PREREQUISITES}/node/bootstrap/{target}+json.json" for target in KIND_KUBEADM_TARGETS.values()),
 )
-V59_HELM_ADDITIONS = (KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, *KIND_PROVIDER_INDEXES, *KIND_CONTROL_ASSETS)
 # The Kind mapping, consumer node image, certificate and Zot service must agree.
 # The Zot chart archive itself is already pinned in KIND_HOOK_CHARTS.
 V59_BUILD_REGISTRY_SHA256 = {
     **KIND_PROVIDER_INDEXES,
-    **{f"{PREREQUISITES}/upstream/{role}.index.json": pin for role, (_, pin) in KIND_CONTROL_PLANE.items()},
+    **KIND_UPSTREAM_ROOTS,
+    f"{PREREQUISITES}/cert-manager.yaml": "bdb18e348ea8ff52fe4e73da4ed30800f9a9b5fde51dd0c37c03f37accc17f2a",
+    f"{PREREQUISITES}/cert-manager-kind.yaml": "7506ca58027b65a6c3d4f52bd04b09af1b45a83d8f09147814c35b93a047d614",
+    f"{PREREQUISITES}/openbao-kind.yaml": "4cc649c63aafb9b20810b8f4493f1691acdbb78c89f81809f31b3f85beaf3470",
+    f"{PREREQUISITES}/openbao.yaml": "0a67358c8bf936d083136b04274357fc48c3bfdf6e0b711d80e4b4383903f453",
+    f"{PREREQUISITES}/cloudnative-pg.yaml": "1c4bdf46429654d6460aa3a66cd25fc7f779f89eea01f83c6f08561f9dcaf885",
+    f"{PREREQUISITES}/envoy-gateway.yaml": "e70102ea94abfe0776cc75dccd09b8888e69c20a96fd081051ef608b81a5e330",
+    f"{PREREQUISITES}/zot-workload-identity.yaml": "5a2787397760ed26d331f6c0866afc561cbf38048d07b32081b4110f77349efb",
+    f"{PREREQUISITES}/helm/kaname-test-mailbox/values.yaml": "5654fdb75acdb16552dcda92ca1100aa50d90b8d168976cdc24e4a6328fe410a",
+    f"{PREREQUISITES}/victoria-operator.yaml": "19608d467e8574c26c8c37306ce3ac1ff4fdcae161000204026806d402bb7459",
+    f"{PREREQUISITES}/observability.yaml": "738f2ae8d48e594f0372d9eb4793cb59515319e7191b3598f4cbc9e27b996a4d",
+    f"{PREREQUISITES}/kyverno.yaml": "2e5a32c26abc5a480f7d32636696ebf07b9ed1e24e85a76c5125096a85ca4dc7",
+    "deploy/observability/templates/backends.yaml": "75ff4da9dbfa546e22aea01b7198e470ecf5f4d79fa5bdf416a10b13d1d77879",
+    "deploy/observability/templates/query.yaml": "c32ecdb04cb64125da4ffbf0d7b142ba271e751c978b753da46a8ca99b915649",
+    "deploy/observability/values.yaml": "544a5ee9f5e3a6ca71a8b356eae59bd6c763a443cc40cf8775b54e3368a349f6",
+    "deploy/observability/values.schema.json": "806ff9679f08ce74638e445a00fae0ceb10918b7e6876a0df44fcad662f7c8b2",
     f"{PREREQUISITES}/kyverno-zot-workload-identity.yaml": "24fca997942d746cc77df0c042721ca037020ebbf0bcda45540a2a7b398c0e83",
     KIND_BUILD_REGISTRY: "77181dda3f3c86b2e5ff80144b0f3f14dd93ec2e3771b80467f1e88902498485",
-    f"{PREREQUISITES}/kind-openbao.yaml": "73f7bf8e5de17200b9cab72677202210c79621431b2522f07cd015542b5ab373",
+    f"{PREREQUISITES}/kind-openbao.yaml": "e0da3b4ab18c6f17793b207e84b7cfb087287c4e4146b87b272957f2341cad23",
     f"{PREREQUISITES}/release-zot.yaml": "200ed18454d1e2646adcb2fff11f1fdbe173f6aade31c8d20e5c7ed996fa408a",
     f"{PREREQUISITES}/helm/release-authority/Chart.yaml": "b0b89d81c689554b56de05f1f266b7b7fe1832e8536c5ac28e337c20ca8632d3",
     f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "7aeb1981cc415dc1b28cb1078c7c29d3570dc0a4f2eef841b814cfe55062d303",
@@ -153,52 +261,100 @@ KIND_IMAGES = {
 }
 
 
-def verify_kind_control_plane(root, instructions):
-    """Anchor all four kubeadm substitutions in the original upstream indexes."""
-    site = root / PREREQUISITES
-    for role, (tag, pin) in KIND_CONTROL_PLANE.items():
-        source = f"registry.k8s.io/{role}:{tag}"
-        prefix = site / "upstream" / role
-        index = json.loads(prefix.with_suffix(".index.json").read_bytes())
-        children = [m for m in index["manifests"] if m.get("platform", {}).get("os") == "linux"
+def kind_oci_manifest(site, role, pin):
+    """Verify the upstream root, select exactly one child and preserve all blob descriptors."""
+    path = site / "upstream" / role
+    raw = path.with_suffix(".manifest.json").read_bytes()
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    manifest = json.loads(raw)
+    if role in KIND_DIRECT_MANIFESTS:
+        if digest != f"sha256:{pin}":
+            raise ValueError(f"unexpected Kind direct manifest for {role}")
+    else:
+        index = path.with_suffix(".index.json").read_bytes()
+        if hashlib.sha256(index).hexdigest() != pin:
+            raise ValueError(f"unexpected Kind index for {role}")
+        children = [m for m in json.loads(index)["manifests"] if m.get("platform", {}).get("os") == "linux"
                     and m["platform"].get("architecture") == "amd64"]
-        raw = prefix.with_suffix(".manifest.json").read_bytes()
-        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
-        docker = "application/vnd.docker.distribution.manifest.v2+json"
         if (len(children) != 1 or children[0]["digest"] != digest or children[0]["size"] != len(raw)
-                or children[0]["mediaType"] != docker):
-            raise ValueError(f"unexpected Kind control plane manifest for {role}")
-        manifest = json.loads(raw)
-        if (manifest["schemaVersion"] != 2 or manifest["mediaType"] != docker
-                or manifest["config"]["mediaType"] != "application/vnd.docker.container.image.v1+json"
-                or any(x["mediaType"] != "application/vnd.docker.image.rootfs.diff.tar.gzip"
-                       for x in manifest["layers"])):
-            raise ValueError(f"unexpected Kind control plane media types for {role}")
-        # Preserve the config, exact compressed blobs and layer order.
-        manifest["mediaType"] = "application/vnd.oci.image.manifest.v1+json"
-        manifest["config"]["mediaType"] = "application/vnd.oci.image.config.v1+json"
-        for layer in manifest["layers"]:
-            layer["mediaType"] = "application/vnd.oci.image.layer.v1.tar+gzip"
-        oci = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
-        if prefix.with_suffix(".oci.json").read_bytes() != oci:
-            raise ValueError(f"unexpected Kind control plane OCI conversion for {role}")
-        image = f"172.18.0.1:30555/iori/upstream/{source}@sha256:{hashlib.sha256(oci).hexdigest()}"
-        patch = [{"op": "test", "path": "/spec/containers/0/image", "value": source},
-                 {"op": "replace", "path": "/spec/containers/0/image", "value": image}]
-        actual = (site / "node/bootstrap" / f"{role}+json.json").read_bytes()
-        if actual != (json.dumps(patch, indent=2) + "\n").encode():
-            raise ValueError(f"unexpected Kind static Pod override for {role}")
+                or children[0]["mediaType"] != manifest.get("mediaType")):
+            raise ValueError(f"unexpected Kind upstream manifest for {role}")
+    oci = "application/vnd.oci.image.manifest.v1+json"
+    config = "application/vnd.oci.image.config.v1+json"
+    layer = "application/vnd.oci.image.layer.v1.tar+gzip"
+    if manifest["schemaVersion"] != 2 or not manifest["layers"]:
+        raise ValueError(f"unexpected Kind manifest for {role}")
+    if role not in KIND_CONVERTED:
+        if (manifest["mediaType"] != oci or manifest["config"]["mediaType"] != config
+                or any(x["mediaType"] != layer for x in manifest["layers"])):
+            raise ValueError(f"unexpected Kind OCI media types for {role}")
+        return digest, digest
+    if (manifest["mediaType"] != "application/vnd.docker.distribution.manifest.v2+json"
+            or manifest["config"]["mediaType"] != "application/vnd.docker.container.image.v1+json"
+            or any(x["mediaType"] != "application/vnd.docker.image.rootfs.diff.tar.gzip"
+                   for x in manifest["layers"])):
+        raise ValueError(f"unexpected Kind Docker media types for {role}")
+    # Only the media types and JSON serialization differ. The config, layers and their order stay intact.
+    manifest["mediaType"] = oci
+    manifest["config"]["mediaType"] = config
+    for descriptor in manifest["layers"]:
+        descriptor["mediaType"] = layer
+    converted = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+    if path.with_suffix(".oci.json").read_bytes() != converted:
+        raise ValueError(f"unexpected Kind OCI conversion for {role}")
+    return digest, "sha256:" + hashlib.sha256(converted).hexdigest()
+
+
+def verify_kind_kubeadm_image(site, role, source, image):
+    target = KIND_KUBEADM_TARGETS[role]
+    path = "/spec/containers/0/image" if target == role else "/spec/template/spec/containers/0/image"
+    patch = [{"op": "test", "path": path, "value": source},
+             {"op": "replace", "path": path, "value": image}]
+    actual = (site / "node/bootstrap" / f"{target}+json.json").read_bytes()
+    if actual != (json.dumps(patch, indent=2) + "\n").encode():
+        raise ValueError(f"unexpected Kind kubeadm override for {role}")
+
+
+def verify_kind_upstream_images(root, instructions, installs):
+    site = root / PREREQUISITES
+    for role, (source, pin) in KIND_UPSTREAM.items():
+        digest, target = kind_oci_manifest(site, role, pin)
+        image = f"172.18.0.1:30555/iori/upstream/{source}@{target}"
+        if role in KIND_KUBEADM_TARGETS:
+            verify_kind_kubeadm_image(site, role, source, image)
+        if role == "kyverno-tests":
+            # The stock Helm test pulls this multi-architecture index directly.
+            image = f"{source}@sha256:{pin}"
         link = f"../../{PREREQUISITES}/upstream/{role}"
-        row = (f"| `{source}` | [`sha256:{pin}`]({link}.index.json) | [`{digest}`]({link}.manifest.json) "
-               f"| [`{image}`]({link}.oci.json) |")
+        index = "—" if role in KIND_DIRECT_MANIFESTS else f"[`sha256:{pin}`]({link}.index.json)"
+        asset = "oci" if role in KIND_CONVERTED else "manifest"
+        if role == "kyverno-tests":
+            asset = "index"
+        row = (f"| `{source}` | {index} | [`{digest}`]({link}.manifest.json) "
+               f"| [`{image}`]({link}.{asset}.json) |")
         if instructions.splitlines().count(row) != 1:
-            raise ValueError(f"unexpected Kind control plane image mapping for {role}")
+            raise ValueError(f"unexpected Kind upstream image mapping for {role}")
+    profiles = {
+        "cert-manager": "cert-manager.yaml -f cert-manager-kind.yaml",
+        "openbao": "openbao.yaml -f openbao-kind.yaml",
+        "cnpg": "cloudnative-pg.yaml",
+        "zot": "zot-workload-identity.yaml",
+        "envoy": "envoy-gateway.yaml",
+        "iori-victoria-operator": "victoria-operator.yaml",
+        "iori-observability": "observability.yaml",
+        "iori-kyverno": "kyverno.yaml -f kyverno-zot-workload-identity.yaml",
+    }
+    for release, files in profiles.items():
+        commands = [line for line in installs if f" {release} " in line]
+        if (len(commands) != 1 or f" -f {files} " not in commands[0] + " "
+                or commands[0].count(" -f ") != len(files.split(" -f "))):
+            raise ValueError(f"unexpected Kind values for {release}")
 
 
 def verify_kind_provider_images(root, instructions):
     """Bind Helm inputs and the publication table to the checked upstream indexes."""
-    verify_kind_control_plane(root, instructions)
     installs = [line for line in instructions.splitlines() if line.startswith("helm install ")]
+    verify_kind_upstream_images(root, instructions, installs)
     kyverno = (root / PREREQUISITES / "kyverno-zot-workload-identity.yaml").read_text(encoding="utf-8")
     for role, (source, field, pin) in KIND_PROVIDERS.items():
         index = json.loads((root / PREREQUISITES / "upstream" / f"{role}.json").read_bytes())
@@ -332,6 +488,7 @@ V52_HELM_REMOVALS = (
     )),
 )
 KANAME_INSTALLATION_SHA256 = {
+    V59_KANAME_INSTALLATION: "f598ac58d0250c84cacc2b153fcfa61832370f10707f3a64c668b5050cd624dd",
     V44_KANAME_INSTALLATION: "9bf2f61d7cf56f02d37c8d91927b486aa3faca95085f7ad2db1cedf729b05839",
     V45_KANAME_INSTALLATION: "748153cc135f156ed4d4834d90a9a0ddc43950012a1ac558661629f622225bd4",
     V52_KANAME_INSTALLATION: "d9fb71f25665be5cf3d5fb2b1122d571a3906efdbde355553b0d183810506541",
@@ -660,6 +817,8 @@ HELM_ASSETS = (
 
 
 def kaname_installation_for_version(version):
+    if version >= 59:
+        return V59_KANAME_INSTALLATION
     if version >= 57:
         return V57_KANAME_INSTALLATION
     if version >= 56:

@@ -84,5 +84,5 @@ rbac:
   aggregatedClusterRoles:
     enabled: false
 image:
-  repository: victoriametrics/operator
-  tag: v0.76.0@sha256:c0655485e33b4bcac00839f4842778fa807a9344d33729684a14f26e5a1e2755
+  repository: 172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/operator
+  tag: v0.76.0@sha256:6ac82f92bf6a0985432147663a9fef3891b8181ac233dbf8430ae86467bdc2aa

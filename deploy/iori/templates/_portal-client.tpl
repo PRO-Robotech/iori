@@ -205,7 +205,7 @@ template {
 {{- $config := dict "apiVersion" "v1" "kind" "ConfigMap" "metadata" (dict "name" $name "namespace" .root.Release.Namespace)
                     "immutable" true "data" $data -}}
 {{- $mount := include "iori.openBaoKeysMount" . -}}
-{{- $container := include "iori.openBaoAgentContainer" (dict "mount" $mount "oauth" (dict)) | fromYaml -}}
+{{- $container := include "iori.openBaoAgentContainer" (dict "root" .root "mount" $mount "oauth" (dict)) | fromYaml -}}
 {{- $mounts := list -}}
 {{- range $container.volumeMounts -}}
   {{- if ne .name "openbao-keys" -}}{{- $mounts = append $mounts . -}}{{- end -}}

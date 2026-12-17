@@ -31,6 +31,7 @@ OPENBAO_KEY_DIR = fixture.OPENBAO_KEY_DIR
 KIND_RUNTIME_SECRET = fixture.KIND_RUNTIME_SECRET
 KANAME_NAMESPACE = "prt-kaname"
 OPENBAO_NAMESPACE = "prt-openbao"
+OPENBAO_IMAGE = fixture.KIND_OPENBAO_IMAGE
 KANAME_IMAGE = "registry.kind/iori/kaname@sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef"
 KUBE_ISSUER = "https://kubernetes.default.svc.cluster.local"
 ADMISSION_CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
@@ -223,6 +224,7 @@ class BaoInstallTests(CNPGMutualTLS):
         named = volumes(spec)
         agent, = [container for container in spec["initContainers"] if container["name"] == "openbao-agent"]
         self.assertNotIn("restartPolicy", agent)
+        self.assertEqual(agent["image"], OPENBAO_IMAGE)
         config = docs["ConfigMap", named["openbao-agent"]["configMap"]["name"]]
         self.assertTrue(config["immutable"])
         hcl = config["data"]["agent.hcl"]
@@ -368,6 +370,8 @@ class BaoInstallTests(CNPGMutualTLS):
             job = docs["Job", name]
             self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
             self.assertEqual(job["spec"]["template"]["spec"]["serviceAccountName"], "iori-oauth-initializer")
+            oauth_agent, = [item for item in pod(docs, "Job", name)["initContainers"] if item["name"] == "openbao-agent"]
+            self.assertEqual(oauth_agent["image"], OPENBAO_IMAGE)
             self.assertFalse(docs["ConfigMap", receipt].get("data"))
         self.assert_receipt_permissions(docs)
 
@@ -380,6 +384,7 @@ class BaoInstallTests(CNPGMutualTLS):
         auditor = pod(docs, "Job", CONTROLLER)
         agent, = auditor["initContainers"]
         self.assertEqual((agent["name"], agent["restartPolicy"]), ("openbao-agent", "Always"))
+        self.assertEqual(agent["image"], OPENBAO_IMAGE)
         self.assertEqual(auditor["serviceAccountName"], CONTROLLER)
         self.assertEqual(volumes(auditor)["agent-auth"]["projected"]["sources"], [
             {"serviceAccountToken": {"audience": f"iori://kind/{CONTROLLER}", "expirationSeconds": 600, "path": "token"}},
@@ -721,10 +726,11 @@ class BaoInstallTests(CNPGMutualTLS):
         self.install_public_trust()
         path = "/apis/apps/v1/namespaces/prt-kaname/deployments/kaname"
         installed = self.server.documents[path]
+        upstream_agent = OPENBAO_IMAGE.removeprefix("172.18.0.1:30555/iori/upstream/")
         for name, field, value, reason in (
             ("openbao-private-agent", None, None, "complete initial publication lifecycle"),
             ("openbao-private-agent", "restartPolicy", None, "pinned OpenBao"),
-            ("openbao-private-agent", "image", IMAGES["adapter"], "pinned OpenBao"),
+            ("openbao-private-agent", "image", upstream_agent, "pinned OpenBao"),
             ("openbao-private-agent", "args", ["agent", "-config=/other"], "pinned OpenBao"),
             ("openbao-agent", "restartPolicy", "Always", "must complete before"),
             ("migrate", "restartPolicy", None, "migration sidecar"),

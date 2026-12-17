@@ -2,6 +2,19 @@
 /var/run/iori/openbao-keys
 {{- end -}}
 
+{{- define "iori.kindOpenBaoImage" -}}
+172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+{{- end -}}
+
+{{- define "iori.openBaoAgentImage" -}}
+{{- $database := (.Values.api | default dict).database | default dict -}}
+{{- if or (.Values.kindApplication | default dict).enabled $database.kindGenesis -}}
+  {{- include "iori.kindOpenBaoImage" . -}}
+{{- else -}}
+ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.openBaoAgentCA" -}}
 {{- $ca := lookup "v1" "ConfigMap" "prt-openbao" "openbao-ca" | default dict -}}
 {{- $meta := $ca.metadata | default dict -}}
@@ -91,7 +104,7 @@ template {
 {{- $name := printf "%s-agent-%s" .role (toJson $data | sha256sum | trunc 12) -}}
 {{- $configMap := dict "apiVersion" "v1" "kind" "ConfigMap" "metadata" (dict "name" $name "namespace" $namespace)
                        "immutable" true "data" $data -}}
-{{- $container := include "iori.openBaoAgentContainer" (dict "mount" $mount "oauth" (.oauth | default dict)) | fromYaml -}}
+{{- $container := include "iori.openBaoAgentContainer" (dict "root" .root "mount" $mount "oauth" (.oauth | default dict)) | fromYaml -}}
 {{- $volumes := include "iori.openBaoAgentVolumes" (dict "name" $name "role" .role "oauth" (.oauth | default dict)) | fromYamlArray -}}
 {{- dict "configMap" $configMap "container" $container "volumes" $volumes
         "mount" (dict "name" "openbao-keys" "mountPath" $mount "readOnly" true) | toJson -}}
@@ -99,7 +112,7 @@ template {
 
 {{- define "iori.openBaoAgentContainer" -}}
 name: openbao-agent
-image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+image: {{ include "iori.openBaoAgentImage" .root | quote }}
 imagePullPolicy: IfNotPresent
 command: [/usr/bin/bao]
 args: [agent, -config=/etc/iori-openbao-agent/agent.hcl]

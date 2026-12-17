@@ -39,6 +39,10 @@ POSTGRES_COMPONENT_LOGINS = {
 POSTGRES_ORDER_LOGINS = {"iori_db_order_installer", "iori_db_order_reader", "iori_db_order_lease",
                          "iori_db_order_lease_manager"}
 OPENBAO_KEY_DIR = "/var/run/iori/openbao-keys"
+KIND_OPENBAO_IMAGE = (
+    "172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:"
+    "b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b"
+)
 OPENBAO_CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
 ZOT_CA_PATH = "/api/v1/namespaces/prt-zot/configmaps/zot-ca"
 ZOT_ORIGIN = "https://zot.prt-zot.svc.cluster.local:5000"
@@ -1748,8 +1752,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(agent["name"], "openbao-agent")
         self.assertEqual(agent["command"], ["/usr/bin/bao"])
         self.assertEqual(agent["args"], ["agent", "-config=/etc/iori-openbao-agent/agent.hcl"])
-        openbao = yaml.safe_load((KIND.parent / "openbao.yaml").read_text())["server"]["image"]
-        self.assertEqual(agent["image"], f"{openbao['registry']}/{openbao['repository']}:{openbao['tag']}")
+        self.assertEqual(agent["image"], KIND_OPENBAO_IMAGE)
         self.assertNotIn("env", agent)
         self.assertNotIn("envFrom", agent)
         agent_mounts = {mount["name"]: mount for mount in agent["volumeMounts"]}

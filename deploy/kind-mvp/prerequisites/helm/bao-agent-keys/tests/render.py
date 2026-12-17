@@ -111,8 +111,9 @@ class BaoAgentKeysRenderTest(unittest.TestCase):
         return keyed
 
     def test_install_profiles_and_runtime_isolation(self):
-        registry = yaml.safe_load((CHART.parents[1] / "openbao.yaml").read_text())["server"]["image"]
-        expected_agent = "{registry}/{repository}:{tag}".format(**registry)
+        base = yaml.safe_load((CHART.parents[1] / "openbao.yaml").read_text())["server"]["image"]
+        kind = yaml.safe_load((CHART.parents[1] / "openbao-kind.yaml").read_text())["server"]["image"]
+        expected_agent = "{registry}/{repository}:{tag}".format(**(base | kind))
         for namespace, (role, deployment) in PROFILES.items():
             with self.subTest(namespace=namespace):
                 account = f"{deployment}-initializer"

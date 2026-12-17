@@ -18,7 +18,7 @@
 
 {{- define "kaname-installation.kindBaoInitContainers" -}}
 - name: openbao-agent
-  image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+  image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
   imagePullPolicy: IfNotPresent
   command: [/usr/bin/bao]
   args: [agent, -config=/etc/iori/bao-agent/agent.hcl]
@@ -47,7 +47,7 @@
   volumeMounts:
     - {name: iori-hook, mountPath: /var/run/iori/hook}
 - name: openbao-private-agent
-  image: ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+  image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
   imagePullPolicy: IfNotPresent
   restartPolicy: Always
   command: [/usr/bin/bao]

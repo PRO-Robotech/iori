@@ -3,6 +3,7 @@
 
 from base64 import b64encode
 from hashlib import sha256
+import json
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,6 +28,9 @@ CA_KEY = "native-admission-client.ca.crt"
 PUBLIC_TRUST = "iori-controller-apiserver-trust"
 CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
 PKI_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-pki"
+CONSUMER_NODE_IMAGE = (
+    "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+)
 
 
 def public_pem(name):
@@ -263,6 +267,7 @@ data:
         site = CHART.parents[1]
         config = yaml.safe_load((site / "kind-openbao.yaml").read_text())
         node, = config["nodes"]
+        self.assertEqual(node["image"], CONSUMER_NODE_IMAGE)
         patches = {item["kind"]: item for item in map(yaml.safe_load, node["kubeadmConfigPatches"])}
         kubelet = patches["KubeletConfiguration"]
         self.assertEqual(kubelet["imagePullCredentialsVerificationPolicy"], "AlwaysVerify")
@@ -273,9 +278,29 @@ data:
                          {"directory": "/etc/kubernetes/iori-registry/bootstrap"})
         self.assertIn({"hostPath": "./node", "containerPath": "/etc/kubernetes/iori-registry", "readOnly": True},
                       node["extraMounts"])
-        self.assertEqual({p.name for p in (site / "node/bootstrap").iterdir()},
-                         {f"{component}+json.json" for component in
-                          ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")})
+        bootstrap = site / "node/bootstrap"
+        static_image_path = "/spec/containers/0/image"
+        addon_image_path = "/spec/template/spec/containers/0/image"
+        bootstrap_images = {
+            "etcd": ("etcd:3.7.0-0", static_image_path),
+            "kube-apiserver": ("kube-apiserver:v1.37.0", static_image_path),
+            "kube-controller-manager": ("kube-controller-manager:v1.37.0", static_image_path),
+            "kube-scheduler": ("kube-scheduler:v1.37.0", static_image_path),
+            "kubeproxydaemonset": ("kube-proxy:v1.37.0", addon_image_path),
+            "corednsdeployment": ("coredns/coredns:v1.14.6", addon_image_path),
+        }
+        self.assertEqual({p.name for p in bootstrap.iterdir()},
+                         {f"{target}+json.json" for target in bootstrap_images})
+        for target, (image, path) in bootstrap_images.items():
+            with self.subTest(target=target):
+                source = f"registry.k8s.io/{image}"
+                component = image.rsplit("/", 1)[-1].split(":", 1)[0]
+                manifest = (site / "upstream" / f"{component}.oci.json").read_bytes()
+                mirror = f"172.18.0.1:30555/iori/upstream/{source}@sha256:{sha256(manifest).hexdigest()}"
+                self.assertEqual(json.loads((bootstrap / f"{target}+json.json").read_bytes()), [
+                    {"op": "test", "path": path, "value": source},
+                    {"op": "replace", "path": path, "value": mirror},
+                ])
         self.assertEqual(patches["InitConfiguration"]["nodeRegistration"]["kubeletExtraArgs"], [
             {"name": "image-credential-provider-bin-dir", "value": "/opt/iori/bin"},
             {"name": "image-credential-provider-config", "value": "/etc/kubernetes/iori-registry/credentials.json"},

@@ -4,13 +4,13 @@
    "config": {
       "mediaType": "application/vnd.docker.container.image.v1+json",
       "size": 3741,
-      "digest": "sha256:b665198f31ae0e1bb7488858964d6f2a60e6052c1091d3e79f37108b29edbcc4"
+      "digest": "sha256:1fabf80a1273af13d05ef7528d2e48302da8b2c82c6e40eee9133debd484c428"
    },
    "layers": [
       {
          "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
-         "size": 83843,
-         "digest": "sha256:526604835308e0d61f64a3d3e2d614308fef4ed655f0111a4566627296c0195c"
+         "size": 83867,
+         "digest": "sha256:875ea9878944f3daf508d0e1b87b39ebc1ecce3ccaf3ed11a3cc59f1852a540a"
       },
       {
          "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -19,8 +19,8 @@
       },
       {
          "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
-         "size": 440802,
-         "digest": "sha256:ef49c20a7b35aa995683f311510d35d77e203a2204f84de14a71a6d726e6af73"
+         "size": 445709,
+         "digest": "sha256:39dc083afc39bd8dc43d456fe7ff7d39292e593bb2769972c11bb2e5f9119386"
       },
       {
          "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
@@ -69,18 +69,18 @@
       },
       {
          "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
-         "size": 907310,
-         "digest": "sha256:f6b5add4332739375a11a9dd75579dca8d6ff0a826f5b28cffaca0277dc986e3"
+         "size": 908109,
+         "digest": "sha256:6f8073426e26488c0aa1a18164f95acea066d84430f5b790abbc43d15c1f7443"
       },
       {
          "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
-         "size": 17430665,
-         "digest": "sha256:e37f376aecb780f84b5d9fd398afe55d7ed51b2ab41c5169584ad524e78c3b05"
+         "size": 17826204,
+         "digest": "sha256:ffe471e973466e9b88744a0d7c0ca1dce8e55a01b80332bebbd91227fd814190"
       },
       {
          "mediaType": "application/vnd.docker.image.rootfs.diff.tar.gzip",
-         "size": 1394941,
-         "digest": "sha256:3382b40bf2a053243b67f5adaab112a0eb93f1cec867625ce57de069bb2ff0fe"
+         "size": 1398183,
+         "digest": "sha256:387020ddad9c925222df46c108f789d1932f5506404191bba4524b55ca69cabc"
       }
    ]
 }

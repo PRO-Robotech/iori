@@ -16,8 +16,13 @@ spec:
     labels:
       app.kubernetes.io/part-of: iori-observability
   image:
+    {{- if .Values.kindBuildRegistry }}
+    repository: 172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/victoria-logs
+    tag: sha256:7d586655fd870c28e8b7625227fd3f95b60b49fe51a57e8ac9c07a7f2b718c0a
+    {{- else }}
     repository: docker.io/victoriametrics/victoria-logs
     tag: sha256:66f069eca6c23ac2480e4344df62e70875834d90659d54897ab8ab46380ab673
+    {{- end }}
   storage:
     accessModes: [ReadWriteOnce]
     {{- with .Values.storage.className }}
@@ -53,8 +58,13 @@ spec:
     labels:
       app.kubernetes.io/part-of: iori-observability
   image:
+    {{- if .Values.kindBuildRegistry }}
+    repository: 172.18.0.1:30555/iori/upstream/docker.io/victoriametrics/victoria-metrics
+    tag: sha256:91d2db57e6bdb694e3131ab906c183d9c9e9ae48a4653331268e32f3d7eecd14
+    {{- else }}
     repository: docker.io/victoriametrics/victoria-metrics
     tag: sha256:ba4d76cc1259e3cd11333778b303a9ba3e0929c7d6331888596abb056b31e4af
+    {{- end }}
   storage:
     accessModes: [ReadWriteOnce]
     {{- with .Values.storage.className }}

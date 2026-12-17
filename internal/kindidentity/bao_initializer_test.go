@@ -292,6 +292,7 @@ func TestPlatformKeyWaitTimesOutWithoutReplica(t *testing.T) {
 }
 
 func TestPlatformKeyInitializationRejectsUnqualifiedConsumer(t *testing.T) {
+	upstreamAgentImage := strings.TrimPrefix(platformReaderAgentImage, "172.18.0.1:30555/iori/upstream/")
 	for name, mutate := range map[string]func(*platformKeyDeployment){
 		"wrong API version":     func(d *platformKeyDeployment) { d.APIVersion = "apps/v1beta1" },
 		"wrong kind":            func(d *platformKeyDeployment) { d.Kind = "StatefulSet" },
@@ -305,7 +306,7 @@ func TestPlatformKeyInitializationRejectsUnqualifiedConsumer(t *testing.T) {
 		"foreign manager":       func(d *platformKeyDeployment) { d.Metadata.Labels["app.kubernetes.io/managed-by"] = "other" },
 		"foreign namespace":     func(d *platformKeyDeployment) { d.Metadata.Annotations["meta.helm.sh/release-namespace"] = "other" },
 		"wrong service account": func(d *platformKeyDeployment) { d.Spec.Template.Spec.ServiceAccount = "other" },
-		"wrong agent image":     func(d *platformKeyDeployment) { d.Spec.Template.Spec.InitContainers[0].Image = "other" },
+		"wrong agent image":     func(d *platformKeyDeployment) { d.Spec.Template.Spec.InitContainers[0].Image = upstreamAgentImage },
 		"wrong agent mode":      func(d *platformKeyDeployment) { d.Spec.Template.Spec.InitContainers[0].Args = []string{"version"} },
 		"missing agent":         func(d *platformKeyDeployment) { d.Spec.Template.Spec.InitContainers = nil },
 		"no reported replicas":  func(d *platformKeyDeployment) { d.Status.Replicas = 0 },

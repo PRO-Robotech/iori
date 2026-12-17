@@ -2,7 +2,7 @@
 fullnameOverride: zot
 replicaCount: 1
 image:
-  repository: ghcr.io/project-zot/zot-linux-amd64
+  repository: 172.18.0.1:30555/iori/upstream/ghcr.io/project-zot/zot-linux-amd64
   tag: v2.1.24@sha256:9988964dc3f76fed99ad9097d096724d2ebce996643de27fc3915c83491b5a91
 service:
   type: ClusterIP

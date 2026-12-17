@@ -1,7 +1,7 @@
 fullnameOverride: cnpg
 image:
-  repository: ghcr.io/cloudnative-pg/cloudnative-pg
-  tag: 1.31.0@sha256:6ed63fb1eabc68487e1abdc5ca70973ccb8caced885f887a8953f0260ca9293e
+  repository: 172.18.0.1:30555/iori/upstream/ghcr.io/cloudnative-pg/cloudnative-pg
+  tag: 1.31.0@sha256:4bdeaa816d16a2f762505ed08420ce4d91c63cf1f8713c487661d7be58c757b6
 config:
   clusterWide: true
   data:

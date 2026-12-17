@@ -2,11 +2,11 @@
   {
     "op": "test",
     "path": "/spec/containers/0/image",
-    "value": "registry.k8s.io/kube-apiserver:v1.36.1"
+    "value": "registry.k8s.io/kube-apiserver:v1.37.0"
   },
   {
     "op": "replace",
     "path": "/spec/containers/0/image",
-    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-apiserver:v1.36.1@sha256:c6e2fa1f3002933b2686b2b4b5b2d26eac7ea1b2f2987ee668aa8452eb59506d"
+    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-apiserver:v1.37.0@sha256:01f809fd8e1fc928f22ea4e21aaee74f52f7feda0a0b9dacc539acb269e07ca3"
   }
 ]
