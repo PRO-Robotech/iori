@@ -616,6 +616,8 @@ def verify(root, revision):
         instructions = (root / HELM_INVENTORY["KIND_RUNBOOK"]).read_bytes()
         expected = HELM_INVENTORY["kind_runbook"](instructions.decode("utf-8"), revision, components, version)
         require(instructions == expected.encode("utf-8"), "Kind instructions must match the release revision and images")
+        if version >= 59:
+            HELM_INVENTORY["verify_kind_provider_images"](root, instructions.decode("utf-8"))
     return components
 
 

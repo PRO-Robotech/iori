@@ -4,11 +4,18 @@ admissionController:
   podSecurityContext:
     fsGroup: 65532
   container:
+    image:
+      repository: iori/upstream/reg.kyverno.io/kyverno/kyverno
+      tag: v1.20.0@sha256:60c02e59bc914bee8eea21534720fff45fc8c81a3ceff09bdc84c3ab53fa4e90
     extraEnvVars:
       - name: DOCKER_CONFIG
         value: /etc/iori/registry-auth
       - name: PATH
         value: /run/iori/registry-helper:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+  initContainer:
+    image:
+      repository: iori/upstream/reg.kyverno.io/kyverno/kyvernopre
+      tag: v1.20.0@sha256:0b3ef40d1570c36b5f00c2847e48c1be80130af2eb97712f78f6fb225a064625
   extraInitContainers:
     - name: install-iori-registry-helper
       image: ""
@@ -56,3 +63,15 @@ admissionController:
     - name: iori-zot-verifier
       mountPath: /var/run/secrets/iori-registry
       readOnly: true
+backgroundController:
+  image:
+    repository: iori/upstream/reg.kyverno.io/kyverno/background-controller
+    tag: v1.20.0@sha256:a487519fe607c3ff01f7e1d1493d7c7bc84cb4118a2b5edc24611b1a507cb6f3
+cleanupController:
+  image:
+    repository: iori/upstream/reg.kyverno.io/kyverno/cleanup-controller
+    tag: v1.20.0@sha256:2c3356d8aa2d2b3001c804a5168d0d6604201b03694dd5bceb0e2db7a3520dcf
+reportsController:
+  image:
+    repository: iori/upstream/reg.kyverno.io/kyverno/reports-controller
+    tag: v1.20.0@sha256:a9b9bec641d46ef51d010769aac2bf4b6a2df1ff073bc8004a4ae970d6ebaf1b

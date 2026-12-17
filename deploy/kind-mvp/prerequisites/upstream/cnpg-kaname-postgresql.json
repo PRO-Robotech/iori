@@ -1,0 +1,65 @@
+{
+  "schemaVersion": 2,
+  "mediaType": "application/vnd.oci.image.index.v1+json",
+  "manifests": [
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:8f9afdc182f397d757f1c5383be112915ae9a2186f7387acf5bb3fe6d5f7ad3f",
+      "size": 2145,
+      "platform": {
+        "architecture": "amd64",
+        "os": "linux"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:2d84eb111edcbe50bb79640eccefe82d1818d6be5fe7008383f6811e9273ac3c",
+      "size": 2145,
+      "platform": {
+        "architecture": "arm64",
+        "os": "linux"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:15fa03fac04778bca265703cb66a38ff04f33a27f0ba74bc27787cea3503bffd",
+      "size": 1112,
+      "annotations": {
+        "vnd.docker.reference.digest": "sha256:8f9afdc182f397d757f1c5383be112915ae9a2186f7387acf5bb3fe6d5f7ad3f",
+        "vnd.docker.reference.type": "attestation-manifest"
+      },
+      "platform": {
+        "architecture": "unknown",
+        "os": "unknown"
+      }
+    },
+    {
+      "mediaType": "application/vnd.oci.image.manifest.v1+json",
+      "digest": "sha256:e46d0640590991516e342c188f218a3018d3129d109b6dbbb042bba8f317b8b9",
+      "size": 1112,
+      "annotations": {
+        "vnd.docker.reference.digest": "sha256:2d84eb111edcbe50bb79640eccefe82d1818d6be5fe7008383f6811e9273ac3c",
+        "vnd.docker.reference.type": "attestation-manifest"
+      },
+      "platform": {
+        "architecture": "unknown",
+        "os": "unknown"
+      }
+    }
+  ],
+  "annotations": {
+    "org.opencontainers.image.authors": "The CloudNativePG Contributors",
+    "org.opencontainers.image.base.digest": "sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0",
+    "org.opencontainers.image.base.name": "docker.io/library/debian:trixie-slim",
+    "org.opencontainers.image.created": "2026-12-14T08:10:32Z",
+    "org.opencontainers.image.description": "A standard PostgreSQL 16.16 container image",
+    "org.opencontainers.image.documentation": "https://github.com/cloudnative-pg/postgres-containers",
+    "org.opencontainers.image.licenses": "Apache-2.0",
+    "org.opencontainers.image.revision": "a7ae2eb3e1be128c4fbac79406b1613314fd9f68",
+    "org.opencontainers.image.source": "https://github.com/cloudnative-pg/postgres-containers",
+    "org.opencontainers.image.title": "CloudNativePG PostgreSQL 16.16 standard",
+    "org.opencontainers.image.url": "https://github.com/cloudnative-pg/postgres-containers",
+    "org.opencontainers.image.vendor": "The CloudNativePG Contributors",
+    "org.opencontainers.image.version": "16.16"
+  }
+}

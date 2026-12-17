@@ -251,14 +251,40 @@ def verify_openbao_tls(root):
 def verify_admission(archive, certificate, root):
     require(sha256(archive.read_bytes()).hexdigest() == ARCHIVE_DIGEST, "expected the pinned official Kyverno archive")
     admin = "fixture.test/iori-admin@sha256:" + "a" * 64
+    mirror = "bootstrap-registry.fixture:30555"
+    mirror_overrides = (
+        "--set-string", f"admissionController.container.image.registry={mirror}",
+        "--set-string", f"admissionController.initContainer.image.registry={mirror}",
+        "--set-string", f"backgroundController.image.registry={mirror}",
+        "--set-string", f"cleanupController.image.registry={mirror}",
+        "--set-string", f"reportsController.image.registry={mirror}",
+    )
     documents = render("iori-kyverno", archive, "-n", NAMESPACE, "-f", PREREQUISITES / "kyverno.yaml",
                        "-f", PREREQUISITES / "kyverno-zot-workload-identity.yaml",
                        "--set-string", f"admissionController.extraInitContainers[0].image={admin}",
-                       "--set", "crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false")
+                       "--set", "crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false",
+                       *mirror_overrides)
     require(not any(doc["kind"] in ("Secret", "Certificate", "Issuer", "ClusterIssuer") for doc in documents),
             "Kyverno must use the externally provisioned webhook TLS and projected registry identity")
     deployments = {doc["metadata"]["name"]: doc["spec"]["template"]
                    for doc in documents if doc["kind"] == "Deployment"}
+    mirrors = (
+        ("admission", "containers", "kyverno", "kyverno",
+         "sha256:60c02e59bc914bee8eea21534720fff45fc8c81a3ceff09bdc84c3ab53fa4e90"),
+        ("admission", "initContainers", "kyverno-pre", "kyvernopre",
+         "sha256:0b3ef40d1570c36b5f00c2847e48c1be80130af2eb97712f78f6fb225a064625"),
+        ("background", "containers", "controller", "background-controller",
+         "sha256:a487519fe607c3ff01f7e1d1493d7c7bc84cb4118a2b5edc24611b1a507cb6f3"),
+        ("cleanup", "containers", "controller", "cleanup-controller",
+         "sha256:2c3356d8aa2d2b3001c804a5168d0d6604201b03694dd5bceb0e2db7a3520dcf"),
+        ("reports", "containers", "controller", "reports-controller",
+         "sha256:a9b9bec641d46ef51d010769aac2bf4b6a2df1ff073bc8004a4ae970d6ebaf1b"),
+    )
+    for controller, slot, name, repository, digest in mirrors:
+        candidates = deployments[f"kyverno-{controller}-controller"]["spec"][slot]
+        image, = (candidate["image"] for candidate in candidates if candidate["name"] == name)
+        require(image == f"{mirror}/iori/upstream/reg.kyverno.io/kyverno/{repository}:v1.20.0@{digest}",
+                f"Kyverno {controller}/{name} must pull the pinned mirror image")
     require(all(not template["spec"].get("imagePullSecrets") for template in deployments.values()),
             "Kyverno must not require a registry pull Secret")
     for controller, service in (("admission", "iori-kyverno-svc"), ("cleanup", "kyverno-cleanup-controller")):

@@ -270,12 +270,16 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertEqual(set(inventory(54)) - set(assets), {V54_KANAME_INSTALLATION})
         self.assertEqual(set(assets) - set(inventory(54)), {V55_KANAME_INSTALLATION})
 
-    def test_v59_adds_the_build_registry_profile_and_render_test(self):
+    def test_v59_adds_the_build_registry_profile_and_pinned_oci_indexes(self):
         inventory = HELM_INVENTORY["helm_assets_for_version"]
         assets = inventory(59)
         additions = {
             "deploy/kind-mvp/prerequisites/kind-build-registry.yaml",
             "deploy/kind-mvp/prerequisites/helm/release-authority/tests/render.py",
+            *(f"deploy/kind-mvp/prerequisites/upstream/{role}.json" for role in (
+                "cnpg-iori-postgresql", "cnpg-kaname-postgresql", "kyverno-admission", "kyverno-pre",
+                "kyverno-background", "kyverno-cleanup", "kyverno-reports",
+            )),
         }
         self.assertEqual(len(assets), len(set(assets)))
         self.assertEqual(set(assets) - set(inventory(58)), additions)
@@ -418,6 +422,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             (self.bundle / asset).unlink()
             del self.metadata["siteAssets"][asset]
         (self.bundle / HELM_INVENTORY["KIND_BUILD_REGISTRY_TEST"]).parent.rmdir()
+        (self.bundle / "deploy/kind-mvp/prerequisites/upstream").rmdir()
         runbook = HELM_INVENTORY["KIND_RUNBOOK"]
         prior = b"".join(line for line in (self.bundle / runbook).read_bytes().splitlines(keepends=True)
                          if not (line.startswith(b"python3 -B ") and
@@ -1994,8 +1999,27 @@ class ReleaseComponentsTest(unittest.TestCase):
         verified = self.verify()
         self.assertEqual(verified.returncode, 0, verified.stderr)
 
+    def test_v59_rejects_replaced_platform_images_and_overrides(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        original = (self.bundle / name).read_bytes()
+        for field in (b"database.image", b"postgresql.image", b"reportsController.image.registry"):
+            with self.subTest(field=field):
+                marker = field + b"="
+                self.assertEqual(original.count(marker), 1)
+                self.replace_site_asset(name, original.replace(marker, field + b".other="))
+                self.update_bundle()
+                self.assertIn("unexpected Kind mirror argument", self.verify().stderr)
+        child = b"8f9afdc182f397d757f1c5383be112915ae9a2186f7387acf5bb3fe6d5f7ad3f"
+        self.assertEqual(original.count(child), 2)
+        # Editing both the documented pin and its release command must still fail.
+        self.replace_site_asset(name, original.replace(child, b"0" * 64))
+        self.update_bundle()
+        self.assertIn("unexpected Kind upstream image mapping", self.verify().stderr)
+
     def test_v59_rejects_rechecksummed_build_registry_input_replacements(self):
         for name, old, replacement in (
+            ("deploy/kind-mvp/prerequisites/upstream/cnpg-kaname-postgresql.json", b"amd64", b"other"),
+            ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml", b"iori/upstream", b"other/upstream"),
             (HELM_INVENTORY["KIND_BUILD_REGISTRY"], b"172.18.0.1", b"0.0.0.0"),
             (HELM_INVENTORY["KIND_BUILD_REGISTRY"], b"hostPort: 30555", b"hostPort: 30556"),
             ("deploy/kind-mvp/prerequisites/release-zot.yaml", b"nodePort: 30555", b"nodePort: 30556"),

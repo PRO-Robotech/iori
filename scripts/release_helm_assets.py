@@ -3,6 +3,7 @@
 """Site assets introduced by the Helm installation profile."""
 
 import ast
+import json
 import re
 
 HELM_SITE_DIRECTORIES = ("deploy/iori", "deploy/kind-mvp/prerequisites")
@@ -25,10 +26,46 @@ KIND_HOOK_CHARTS = {
 }
 KIND_BUILD_REGISTRY = f"{PREREQUISITES}/kind-build-registry.yaml"
 KIND_BUILD_REGISTRY_TEST = f"{PREREQUISITES}/helm/release-authority/tests/render.py"
-V59_HELM_ADDITIONS = (KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST)
+# Keep the upstream tag and index as provenance. Kind pulls the exact amd64 child.
+KIND_PROVIDERS = {
+    "cnpg-kaname-postgresql": (
+        "ghcr.io/cloudnative-pg/postgresql:16.16-202612140810-standard-trixie", "database.image",
+        "fc1d69e76b6af748870952705311c14d5b33df7f0d8306fa045bd67c91e32241",
+    ),
+    "cnpg-iori-postgresql": (
+        "ghcr.io/cloudnative-pg/postgresql:18.6-system-trixie", "postgresql.image",
+        "48a0038fdd9672d12853d5300666b2592f97f9d34a993ea42e3ecb5a9a5e43e3",
+    ),
+    "kyverno-admission": (
+        "reg.kyverno.io/kyverno/kyverno:v1.20.0", "admissionController.container.image",
+        "9de49c5416ea536f00a205527197ac048abdf32c5a75d633cd9afff8928f359d",
+    ),
+    "kyverno-pre": (
+        "reg.kyverno.io/kyverno/kyvernopre:v1.20.0", "admissionController.initContainer.image",
+        "339067e083430e0c97007541bef9cfdbac89bee13f7228772c77ae8aead14b8b",
+    ),
+    "kyverno-background": (
+        "reg.kyverno.io/kyverno/background-controller:v1.20.0", "backgroundController.image",
+        "c72df38320a48fc9de10f9d23d087a117853bb08207b7f60f6d1e8457fb3ddb7",
+    ),
+    "kyverno-cleanup": (
+        "reg.kyverno.io/kyverno/cleanup-controller:v1.20.0", "cleanupController.image",
+        "0f9ce0c203561c52499e871a987ff987371f57385fcafe7af1a01dfd6db1feee",
+    ),
+    "kyverno-reports": (
+        "reg.kyverno.io/kyverno/reports-controller:v1.20.0", "reportsController.image",
+        "f54e3cc106fadb1a615d0ec11c42f741f51d3580a5f70dfbe7bd7ec58864ef03",
+    ),
+}
+KIND_PROVIDER_INDEXES = {
+    f"{PREREQUISITES}/upstream/{role}.json": pin for role, (_, _, pin) in KIND_PROVIDERS.items()
+}
+V59_HELM_ADDITIONS = (KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, *KIND_PROVIDER_INDEXES)
 # The Kind mapping, consumer node image, certificate and Zot service must agree.
 # The Zot chart archive itself is already pinned in KIND_HOOK_CHARTS.
 V59_BUILD_REGISTRY_SHA256 = {
+    **KIND_PROVIDER_INDEXES,
+    f"{PREREQUISITES}/kyverno-zot-workload-identity.yaml": "24fca997942d746cc77df0c042721ca037020ebbf0bcda45540a2a7b398c0e83",
     KIND_BUILD_REGISTRY: "77181dda3f3c86b2e5ff80144b0f3f14dd93ec2e3771b80467f1e88902498485",
     f"{PREREQUISITES}/kind-openbao.yaml": "d4e47cd7484af32de48a872f88a1ee7474e4f0b453b9055f86d6b4c91f789ecd",
     f"{PREREQUISITES}/release-zot.yaml": "200ed18454d1e2646adcb2fff11f1fdbe173f6aade31c8d20e5c7ed996fa408a",
@@ -101,6 +138,39 @@ KIND_IMAGES = {
     "IORI_CARRIER_IMAGE": "iori-launch-init",
     "IORI_WAL_IMAGE": "iori-wal-owner",
 }
+
+
+def verify_kind_provider_images(root, instructions):
+    """Bind Helm inputs and the publication table to the checked upstream indexes."""
+    installs = [line for line in instructions.splitlines() if line.startswith("helm install ")]
+    kyverno = (root / PREREQUISITES / "kyverno-zot-workload-identity.yaml").read_text(encoding="utf-8")
+    for role, (source, field, pin) in KIND_PROVIDERS.items():
+        index = json.loads((root / PREREQUISITES / "upstream" / f"{role}.json").read_bytes())
+        children = [entry for entry in index["manifests"]
+                    if entry.get("platform", {}).get("os") == "linux"
+                    and entry["platform"].get("architecture") == "amd64"]
+        if len(children) != 1 or children[0]["mediaType"] != "application/vnd.oci.image.manifest.v1+json":
+            raise ValueError(f"expected one linux/amd64 OCI manifest for {role}")
+        digest = children[0]["digest"]
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", digest):
+            raise ValueError(f"invalid linux/amd64 image digest for {role}")
+        image = f"iori/upstream/{source}@{digest}"
+        row = f"| `{source}` | [`sha256:{pin}`](../../{PREREQUISITES}/upstream/{role}.json) | `{image}` |"
+        if instructions.splitlines().count(row) != 1:
+            raise ValueError(f"unexpected Kind upstream image mapping for {role}")
+        if role.startswith("kyverno-"):
+            release = "iori-kyverno"
+            argument = f'--set-string "{field}.registry=${{IORI_BOOTSTRAP_REGISTRY:?}}"'
+            repository, tag = image.split(":", 1)
+            if f"repository: {repository}\n" not in kyverno or f"tag: {tag}\n" not in kyverno:
+                raise ValueError(f"unexpected Kind Kyverno values for {role}")
+        else:
+            release = "kaname" if role == "cnpg-kaname-postgresql" else "iori-postgres"
+            argument = f'--set-string {field}="$IORI_BOOTSTRAP_REGISTRY/{image}"'
+        matches = [line for line in installs if f" {release} " in line]
+        if (len(matches) != 1 or matches[0].count(argument) != 1
+                or matches[0].count(f"{field}.registry=" if release == "iori-kyverno" else f"{field}=") != 1):
+            raise ValueError(f"unexpected Kind mirror argument for {role}")
 
 
 def kind_runbook(document, revision, components, version):

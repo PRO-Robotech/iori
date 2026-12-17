@@ -42,7 +42,7 @@ helm install iori-launch-publisher "$prereq/helm/launch-publisher" -n prt-zot --
   --set-file "source.caPEM=$IORI_CARRIER_SOURCE_CA"
 ```
 
-Установите RBAC admission controller и материалы Kyverno перед самим Kyverno. Материалы читают публичный CA из `prt-zot/bao-certificates-trust` и добавляют `credHelpers` для точного адреса Zot. `cache` указывает на каталог проверенных архивов Helm. Узлам должен быть доступен закреплённый образ `IORI_ADMIN_IMAGE` с credential helper из того же пакета.
+Установите RBAC admission controller и материалы Kyverno перед самим Kyverno. Материалы читают публичный CA из `prt-zot/bao-certificates-trust` и добавляют `credHelpers` для точного адреса Zot. `cache` указывает на каталог проверенных архивов Helm. В `IORI_BOOTSTRAP_REGISTRY` укажите адрес TLS-реестра, где опубликованы пять образов Kyverno из values для Linux amd64. Узлам должен быть доступен закреплённый образ `IORI_ADMIN_IMAGE` с credential helper из того же пакета.
 
 ```bash
 helm install iori-kyverno-rbac "$prereq/helm/kyverno-admission-rbac" -n prt-kyverno --create-namespace --wait
@@ -51,6 +51,11 @@ helm install iori-kyverno-zot-materials "$prereq/helm/provider-materials" -n prt
 helm install iori-kyverno "$cache/kyverno-3.10.0.tgz" -n prt-kyverno --create-namespace --wait \
   -f "$prereq/kyverno.yaml" -f "$prereq/kyverno-zot-workload-identity.yaml" \
   --set crds.migration.enabled=false,upgrade.legacyPolicyCheck.enabled=false \
+  --set-string "admissionController.container.image.registry=${IORI_BOOTSTRAP_REGISTRY:?}" \
+  --set-string "admissionController.initContainer.image.registry=${IORI_BOOTSTRAP_REGISTRY:?}" \
+  --set-string "backgroundController.image.registry=${IORI_BOOTSTRAP_REGISTRY:?}" \
+  --set-string "cleanupController.image.registry=${IORI_BOOTSTRAP_REGISTRY:?}" \
+  --set-string "reportsController.image.registry=${IORI_BOOTSTRAP_REGISTRY:?}" \
   --set-string "admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE"
 ```
 
