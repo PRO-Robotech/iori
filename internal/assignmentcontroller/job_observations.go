@@ -25,8 +25,16 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	}
 	hasWorkloadStatus := enrollment.RoutedStatus != nil || len(enrollment.OrdinaryStatus) > 0 || enrollment.installationInitialWorkload
 	if hasWorkloadStatus {
-		if _, attempted, err := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now()); attempted || err != nil {
-			return err
+		_, progress, replayErr := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, nil, c.now())
+		if progress == statusResample {
+			// The replay resolved a stale report. Recheck the active target
+			// before opening a new measurement, including after a refusal.
+			fresh, err = c.readSameActiveRevision(ctx, enrollment, fresh)
+			if err != nil {
+				return err
+			}
+		} else if progress == statusSent || replayErr != nil {
+			return replayErr
 		}
 	}
 	var profileErr error

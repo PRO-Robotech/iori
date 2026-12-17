@@ -63,8 +63,9 @@ func TestStatusJournalReplaysExactReportAfterRestart(t *testing.T) {
 	later := now.Add(2 * statusevidence.Freshness)
 	replacement := statusSample(active, later)
 	replacement.Components[0].State = "pending"
-	if receipt, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, replacement, later); err != nil ||
-		receipt.GetSequence() != 1 || receipt.GetResult() != store.ResultAccepted {
+	f.enrollment.observeReady = func(pair) { t.Fatal("stale recovered report signaled fresh readiness") }
+	if receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, replacement, later); err != nil ||
+		progress != statusResample || receipt.GetSequence() != 1 || receipt.GetResult() != store.ResultAccepted {
 		t.Fatalf("expired sample did not recover original receipt: %v %v", receipt, err)
 	}
 	if calls != 2 {
@@ -264,7 +265,7 @@ func TestStatusJournalUsesGenerationCursorAcrossRevisions(t *testing.T) {
 			}
 			f.restart()
 			rev3 := statusFixtureSnapshot(t, f, activeMode, 1, 3)
-			if receipt, attempted, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), now); err != nil || receipt != nil || !attempted {
+			if receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), now); err != nil || receipt != nil || progress != statusSent {
 				t.Fatalf("history reached current caller: %v %v", receipt, err)
 			}
 			if _, _, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, rev3, statusSample(rev3, now), now); !errors.Is(err, errStatusCandidate) {

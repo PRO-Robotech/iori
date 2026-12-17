@@ -182,9 +182,10 @@ func putSnapshot(ctx context.Context, tx pgx.Tx, snapshot effectreadback.Workloa
 }
 
 // FindWorkloadSnapshots reads closed intervals from a single SQL snapshot
-// with one primary approval and one remote WAL boundary for positive results.
-// Missing and conflicting selections are left empty at their original indexes.
-func (s *PostgresStore) FindWorkloadSnapshots(ctx context.Context, queries []effectreadback.WorkloadSnapshotQuery, maxDataBytes int) ([]effectreadback.WorkloadSnapshot, error) {
+// with one primary approval and one remote WAL boundary for confirmed
+// snapshots and confirmed expiry. Missing and conflicting selections inside
+// the retention window remain inconclusive at their original indexes.
+func (s *PostgresStore) FindWorkloadSnapshots(ctx context.Context, queries []effectreadback.WorkloadSnapshotQuery, maxDataBytes int) ([]effectreadback.WorkloadSnapshotResult, error) {
 	if len(queries) == 0 || maxDataBytes <= 0 {
 		return nil, errSnapshotStore
 	}
@@ -198,11 +199,17 @@ func (s *PostgresStore) FindWorkloadSnapshots(ctx context.Context, queries []eff
 		selections[i] = selection
 	}
 
-	snapshots := make([]effectreadback.WorkloadSnapshot, len(selections))
+	snapshots := make([]effectreadback.WorkloadSnapshotResult, len(selections))
 	err := store.WithWAL(ctx, s.pool, s.authority, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		dataBytes := 0
+		var expired bool
 		for i, selection := range selections {
 			snapshot, err := findSnapshot(ctx, tx, selection, queries[i].ObservedAt)
+			if errors.Is(err, ErrSnapshotTooOld) {
+				snapshots[i].Expired = true
+				expired = true
+				continue
+			}
 			if err != nil {
 				return false, err
 			}
@@ -210,9 +217,9 @@ func (s *PostgresStore) FindWorkloadSnapshots(ctx context.Context, queries []eff
 			if dataBytes > maxDataBytes {
 				return false, effectreadback.ErrWorkloadSnapshotBatchTooLarge
 			}
-			snapshots[i] = snapshot
+			snapshots[i].WorkloadSnapshot = snapshot
 		}
-		return dataBytes > 0, nil
+		return expired || dataBytes > 0, nil
 	})
 	if errors.Is(err, effectreadback.ErrWorkloadSnapshotBatchTooLarge) {
 		return nil, err
@@ -243,7 +250,21 @@ func findSnapshot(ctx context.Context, tx pgx.Tx, selection effectreadback.Workl
 	err := tx.QueryRow(ctx, lookup, append(selectionArgs(selection), unixNanoseconds(observedAt))...).Scan(
 		&snapshot.SnapshotID, &measured, &from, &through, &snapshot.Data, &divergent)
 	switch {
-	case errors.Is(err, pgx.ErrNoRows), err == nil && divergent:
+	case errors.Is(err, pgx.ErrNoRows):
+		// A missing point can still arrive. Only the store can establish
+		// that its admission trigger now excludes this exact timestamp.
+		// Use the same transaction, retention policy and database clock.
+		const outsideRetention = `SELECT $1::text::numeric < iori_workload_readback.available_since_ns()
+			WHERE NOT pg_catalog.pg_is_in_recovery() AND pg_catalog.current_setting('fsync') = 'on'`
+		var expired bool
+		if err := tx.QueryRow(ctx, outsideRetention, unixNanoseconds(observedAt)).Scan(&expired); err != nil {
+			return effectreadback.WorkloadSnapshot{}, errSnapshotStore
+		}
+		if expired {
+			return effectreadback.WorkloadSnapshot{}, ErrSnapshotTooOld
+		}
+		return effectreadback.WorkloadSnapshot{}, nil
+	case err == nil && divergent:
 		return effectreadback.WorkloadSnapshot{}, nil
 	case err != nil:
 		return effectreadback.WorkloadSnapshot{}, errSnapshotStore

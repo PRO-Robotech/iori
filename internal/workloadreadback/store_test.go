@@ -79,7 +79,7 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 		if err != nil {
 			return effectreadback.WorkloadSnapshot{}, err
 		}
-		return result[0], nil
+		return result[0].WorkloadSnapshot, nil
 	}
 	find := func(t *testing.T, q effectreadback.WorkloadSnapshotQuery, expected string) effectreadback.WorkloadSnapshot {
 		t.Helper()
@@ -211,7 +211,7 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			if i == 9 || i == 18 {
 				want = ""
 			}
-			if snapshot.SnapshotID != want {
+			if snapshot.SnapshotID != want || snapshot.Expired {
 				t.Fatalf("selector %d: snapshot %q, want %q", i, snapshot.SnapshotID, want)
 			}
 		}
@@ -291,6 +291,29 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 			t.Fatalf("expired snapshot was not denied: %v", err)
 		}
 		find(t, q, "")
+		assertExpired := func() {
+			t.Helper()
+			confirms := authority.confirms.Load()
+			results, err := reader.FindWorkloadSnapshots(ctx, []effectreadback.WorkloadSnapshotQuery{q}, 4<<20)
+			if err != nil || len(results) != 1 || !results[0].Expired || results[0].SnapshotID != "" ||
+				len(results[0].Data) != 0 || authority.confirms.Load() != confirms+1 {
+				t.Fatalf("expired selection must have a confirmed cutoff and no value: %+v, %v", results, err)
+			}
+		}
+		assertExpired()
+		authority.unavailable.Store(true)
+		unconfirmed, err := reader.FindWorkloadSnapshots(ctx, []effectreadback.WorkloadSnapshotQuery{q}, 4<<20)
+		authority.unavailable.Store(false)
+		if unconfirmed != nil || !errors.Is(err, errSnapshotStore) {
+			t.Fatalf("unconfirmed retention decision escaped: %+v, %v", unconfirmed, err)
+		}
+		inWindow := query
+		inWindow.ComponentID = "missing"
+		mixed, err := reader.FindWorkloadSnapshots(ctx, []effectreadback.WorkloadSnapshotQuery{q, inWindow, query}, 4<<20)
+		if err != nil || len(mixed) != 3 || !mixed[0].Expired || mixed[1].Expired || mixed[1].SnapshotID != "" ||
+			mixed[2].Expired || mixed[2].SnapshotID != "closed" {
+			t.Fatalf("expired, absent and confirmed points must be distinct: %+v, %v", mixed, err)
+		}
 		// Seed expired rows as the fixture administrator without waiting two
 		// minutes. The regular listener has no ability to disable this trigger.
 		execWorkloadStoreSQL(t, admin, "ALTER TABLE "+table+" DISABLE TRIGGER admit_snapshot")
@@ -308,6 +331,7 @@ func TestD6WorkloadSnapshotStore(t *testing.T) {
 		// Increasing the duration moves its time-based cutoff backward. The
 		// persisted prune cutoff still excludes the expired row left by the batch.
 		execWorkloadStoreSQL(t, admin, "UPDATE iori_workload_readback.retention SET minimum_ns = $1", (10 * time.Minute).Nanoseconds())
+		assertExpired()
 		find(t, q, "")
 		if err := writer.PutWorkloadSnapshot(t.Context(), expired); !errors.Is(err, ErrSnapshotTooOld) {
 			t.Fatalf("insert resumed behind persistent prune cutoff: %v", err)

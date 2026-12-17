@@ -31,14 +31,14 @@ const (
 
 type workloadReaderFunc func(context.Context, WorkloadSnapshotQuery) (WorkloadSnapshot, bool, error)
 
-type workloadBatchReaderFunc func(context.Context, []WorkloadSnapshotQuery, int) ([]WorkloadSnapshot, error)
+type workloadBatchReaderFunc func(context.Context, []WorkloadSnapshotQuery, int) ([]WorkloadSnapshotResult, error)
 
-func (f workloadBatchReaderFunc) FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error) {
+func (f workloadBatchReaderFunc) FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshotResult, error) {
 	return f(ctx, queries, maxDataBytes)
 }
 
-func (f workloadReaderFunc) FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error) {
-	snapshots := make([]WorkloadSnapshot, len(queries))
+func (f workloadReaderFunc) FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshotResult, error) {
+	snapshots := make([]WorkloadSnapshotResult, len(queries))
 	dataBytes := 0
 	for i, query := range queries {
 		if ctx.Err() != nil {
@@ -49,7 +49,7 @@ func (f workloadReaderFunc) FindWorkloadSnapshots(ctx context.Context, queries [
 			if dataBytes > maxDataBytes {
 				return nil, ErrWorkloadSnapshotBatchTooLarge
 			}
-			snapshots[i] = snapshot
+			snapshots[i].WorkloadSnapshot = snapshot
 		}
 	}
 	return snapshots, nil
@@ -129,14 +129,14 @@ func TestWorkloadOwnerServesExactHistoricalPointOverMTLS(t *testing.T) {
 	second.ItemID, second.Target.TargetID = "item-2", "cluster-west"
 	packet.Items = append(packet.Items, second)
 	batches := make(chan []WorkloadSnapshotQuery, len(packet.Items))
-	owner, err := NewWorkloadOwner(workloadTestConfig(), workloadBatchReaderFunc(func(_ context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error) {
+	owner, err := NewWorkloadOwner(workloadTestConfig(), workloadBatchReaderFunc(func(_ context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshotResult, error) {
 		batches <- queries
 		if maxDataBytes != maxOwnerBodyBytes {
 			return nil, fmt.Errorf("unexpected data budget %d", maxDataBytes)
 		}
-		result := make([]WorkloadSnapshot, len(queries))
+		result := make([]WorkloadSnapshotResult, len(queries))
 		for i, query := range queries {
-			result[i] = workloadTestSnapshot(t, query)
+			result[i].WorkloadSnapshot = workloadTestSnapshot(t, query)
 		}
 		return result, nil
 	}))
@@ -329,6 +329,44 @@ func TestWorkloadOwnerUnavailableWithoutCoveringImmutableSnapshot(t *testing.T) 
 	}
 	if got := response.Header().Get("Cache-Control"); got != "no-store" {
 		t.Fatalf("cache policy = %q", got)
+	}
+}
+
+func TestWorkloadOwnerRetiresOnlyPointsConfirmedOutsideRetention(t *testing.T) {
+	point := time.Now().UTC().Add(-2 * MinWorkloadSnapshotRetention)
+	packet := workloadTestRequest(point)
+	peer := workloadTestVerifiedPeer(t, newTransportTestCA(t), workloadTestCaller)
+	for _, tc := range []struct {
+		name string
+		row  WorkloadSnapshotResult
+		err  error
+		want string
+	}{
+		{"cutoff confirmed", WorkloadSnapshotResult{Expired: true}, nil, statusevidence.MissingOrMismatch},
+		{"absent but retention unknown", WorkloadSnapshotResult{}, nil, statusevidence.Unavailable},
+		{"failed WAL confirmation", WorkloadSnapshotResult{Expired: true}, errors.New("WAL unavailable"), statusevidence.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, err := NewWorkloadOwner(workloadTestConfig(), workloadBatchReaderFunc(func(_ context.Context, queries []WorkloadSnapshotQuery, _ int) ([]WorkloadSnapshotResult, error) {
+				if len(queries) != 1 || !queries[0].ObservedAt.Equal(point) {
+					t.Fatalf("wrong point: %v", queries)
+				}
+				return []WorkloadSnapshotResult{tc.row}, tc.err
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req := httptest.NewRequest(http.MethodPost, workloadTestPath, bytes.NewReader(workloadTestBody(t, packet)))
+			req.Header.Set("Content-Type", "application/json")
+			req.TLS = peer
+			response := httptest.NewRecorder()
+			owner.ServeHTTP(response, req)
+			var reply wireResponse
+			if err := decodeObject(response.Body.Bytes(), &reply); err != nil || response.Code != http.StatusOK ||
+				len(reply.Results) != 1 || reply.Results[0].Result != tc.want || reply.Results[0].Value != nil {
+				t.Fatalf("retention result = %d %q, err = %v", response.Code, response.Body.String(), err)
+			}
+		})
 	}
 }
 

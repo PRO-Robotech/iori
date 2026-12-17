@@ -13,8 +13,10 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -107,6 +109,84 @@ func TestOrdinaryStatusReportsWindowAndReplaysAfterLostReply(t *testing.T) {
 			}
 			if calls != 2 || observer.begins != 1 || observer.finishes != 1 || observer.reads != 1 {
 				t.Fatalf("replay started another capture: reports=%d observer=%+v", calls, observer)
+			}
+		})
+	}
+}
+
+func TestOrdinaryStatusResamplesOnlyAfterDurableStaleReplay(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		replayErr  error
+		unresolved bool
+	}{
+		{"lost accepted reply", nil, false},
+		{"owner confirmed expiry", apierror.Field(codes.InvalidArgument, "EVIDENCE_INVALID", "/report/components/0/readyInstances", "VALIDATION", "expired"), false},
+		{"readback still unavailable", apierror.Dependency(), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t)
+			observer := attachOrdinaryStatus(t, f, "test-workloads", "worker", "worker")
+			var original *ioriv1.ReportStatusRequest
+			var originalKey string
+			calls, signals := 0, 0
+			f.enrollment.observeReady = func(pair) {
+				signals++
+				if calls != 3 {
+					t.Fatalf("stale report signaled fresh readiness at attempt %d", calls)
+				}
+			}
+			f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, req *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
+				calls++
+				switch calls {
+				case 1:
+					original, originalKey = proto.CloneOf(req), key
+					return nil, errTransportLost
+				case 2:
+					if key != originalKey || !proto.Equal(req, original) || observer.begins != 1 {
+						t.Fatal("resampled before resolving the previous request")
+					}
+					if tc.replayErr != nil {
+						return nil, tc.replayErr
+					}
+				case 3:
+					before, after := original.GetReport(), req.GetReport()
+					if tc.unresolved || key == originalKey || after.GetSequence() != before.GetSequence()+1 ||
+						!after.GetObservedAt().AsTime().After(before.GetObservedAt().AsTime()) {
+						t.Fatal("new observation reused coordinates or followed an unresolved report")
+					}
+				default:
+					t.Fatal("unexpected additional report")
+				}
+				return statusReply(t, f, req, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
+			})
+			f.restart()
+			f.poll(errTransportLost)
+			f.restart()
+			fresh, err := f.controller.readTarget(t.Context(), f.enrollment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Exercise the exact freshness boundary without sleeping or
+			// changing the actual clock used by the new sampler.
+			f.controller.now = func() time.Time {
+				if calls == 1 {
+					return original.GetReport().GetObservedAt().AsTime().Add(statusevidence.Freshness)
+				}
+				return time.Now()
+			}
+			err = f.controller.reportObservations(t.Context(), f.enrollment, fresh, nil)
+			saved, loadErr := f.journal.loadStatus(f.enrollment)
+			if loadErr != nil || saved == nil {
+				t.Fatalf("load status: %v", loadErr)
+			}
+			if tc.unresolved {
+				if !errors.Is(err, tc.replayErr) || calls != 2 || signals != 0 || observer.begins != 1 ||
+					saved.Pending == nil || saved.Pending.Key != originalKey || saved.Sequence != 0 {
+					t.Fatalf("unresolved replay advanced: calls=%d signals=%d err=%v", calls, signals, err)
+				}
+			} else if err != nil || calls != 3 || signals != 1 || observer.begins != 2 || saved.Pending != nil || saved.Sequence != 2 {
+				t.Fatalf("replay did not refresh in the same pass: calls=%d signals=%d err=%v", calls, signals, err)
 			}
 		})
 	}

@@ -37,10 +37,18 @@ type WorkloadOwnerConfig struct {
 	Profiles       map[string]WorkloadProfileReader // Keyed by installed workload target ID.
 }
 
+// WorkloadSnapshotResult distinguishes a point outside the owner's
+// confirmed retention window from a miss within that window. Only a
+// confirmed cutoff can retire an unresolved report in the controller.
+type WorkloadSnapshotResult struct {
+	WorkloadSnapshot
+	Expired bool
+}
+
 // WorkloadSnapshotReader returns one result per selector from the same
-// authorized read. A zero snapshot means the selector lacks a unique result.
+// authorized read. A zero result is inconclusive, including on conflicts.
 type WorkloadSnapshotReader interface {
-	FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshot, error)
+	FindWorkloadSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery, maxDataBytes int) ([]WorkloadSnapshotResult, error)
 }
 
 // ErrWorkloadSnapshotBatchTooLarge lets the caller split a read without
@@ -241,7 +249,7 @@ func decodeWorkloadReadRequest(body []byte) (workloadReadRequest, workloadReadSe
 	return request, queries, nil
 }
 
-func (o *workloadOwner) readSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery) ([]WorkloadSnapshot, error) {
+func (o *workloadOwner) readSnapshots(ctx context.Context, queries []WorkloadSnapshotQuery) ([]WorkloadSnapshotResult, error) {
 	if len(queries) == 0 {
 		return nil, nil
 	}
@@ -254,7 +262,7 @@ func (o *workloadOwner) readSnapshots(ctx context.Context, queries []WorkloadSna
 	case errors.Is(err, ErrWorkloadSnapshotBatchTooLarge):
 		return nil, errOwnerResponseLimit
 	case err != nil:
-		snapshots = make([]WorkloadSnapshot, len(queries))
+		snapshots = make([]WorkloadSnapshotResult, len(queries))
 	case len(snapshots) != len(queries):
 		return nil, errMalformedEvidence
 	}
@@ -283,7 +291,13 @@ func (o *workloadOwner) read(ctx context.Context, request workloadReadRequest, q
 		result := wireResult{ItemID: item.ItemID, Target: item.Target, Kind: item.Kind, Result: statusevidence.Unavailable}
 		switch item.Kind {
 		case statusevidence.KindInstances:
-			if value := snapshotValue(snapshots[instanceIndex], queries.instances[instanceIndex], readAt); value != nil {
+			row := snapshots[instanceIndex]
+			if row.Expired {
+				if row.SnapshotID != "" || len(row.Data) != 0 {
+					return nil, errMalformedEvidence
+				}
+				result.Result = statusevidence.MissingOrMismatch
+			} else if value := snapshotValue(row.WorkloadSnapshot, queries.instances[instanceIndex], readAt); value != nil {
 				result.Result, result.Value = statusevidence.Confirmed, value
 			}
 			instanceIndex++

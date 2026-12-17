@@ -96,6 +96,16 @@ func (j *Journal) prepareStatusGeneration(ctx context.Context, enrollment Enroll
 	})
 }
 
+type statusProgress uint8
+
+const (
+	statusNotSent statusProgress = iota
+	statusSent
+	// A replay has a durable outcome but its observation is already stale.
+	// The caller may collect one fresh observation in the same pass.
+	statusResample
+)
+
 // reportStatus runs against a freshly rechecked active snapshot. The candidate
 // carries owner observations and their actual sampling timestamp, with the
 // journal supplying the sequence. A nil candidate only recovers a pending
@@ -104,76 +114,75 @@ func (j *Journal) prepareStatusGeneration(ctx context.Context, enrollment Enroll
 // An attempt is reported even when a historical receipt only advances the
 // generation cursor. Readiness is independently evaluated by Iori.
 func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enrollment Enrollment, fresh snapshot,
-	candidate *ioriv1.StatusReport, now time.Time) (*ioriv1.StatusReceipt, bool, error) {
+	candidate *ioriv1.StatusReport, now time.Time) (*ioriv1.StatusReceipt, statusProgress, error) {
 	controller, err := statusController(enrollment, fresh, activeMode)
 	if err != nil {
-		return nil, false, err
+		return nil, statusNotSent, err
 	}
 	if reporter == nil {
-		return nil, false, errStatusRecovery
+		return nil, statusNotSent, errStatusRecovery
 	}
 	j.statusReports.Lock()
 	defer j.statusReports.Unlock()
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, statusNotSent, err
 	}
 
 	saved, err := j.loadStatus(enrollment)
 	if err != nil {
-		return nil, false, err
+		return nil, statusNotSent, err
 	}
 	p := fresh.pair
 	if saved == nil || saved.Controller != controller || saved.Pair.Generation != p.Generation ||
 		(p != saved.Pair && !p.advances(saved.Pair)) {
-		return nil, false, errStatusRecovery
+		return nil, statusNotSent, errStatusRecovery
 	}
 	if saved.Pending == nil {
 		if candidate == nil {
-			return nil, false, nil
+			return nil, statusNotSent, nil
 		}
 		if err := freezeStatus(enrollment, fresh, saved, candidate, now); err != nil {
-			return nil, false, err
+			return nil, statusNotSent, err
 		}
 		if err := j.saveStatus(enrollment, saved); err != nil {
-			return nil, false, err
+			return nil, statusNotSent, err
 		}
 	} else if err := j.syncDirectory(); err != nil {
 		// The original rename might have succeeded even if its directory
 		// sync returned an error. Make it durable before any replay.
-		return nil, false, err
+		return nil, statusNotSent, err
 	}
 	request, err := saved.request()
 	if err != nil {
-		return nil, false, err
+		return nil, statusNotSent, err
 	}
-	receipt, err := j.sendStatus(ctx, reporter, enrollment, p, saved, request)
-	return receipt, true, err
+	return j.sendStatus(ctx, reporter, enrollment, p, saved, request, now)
 }
 
 func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrollment Enrollment, current pair,
-	saved *statusJournal, request *ioriv1.ReportStatusRequest) (*ioriv1.StatusReceipt, error) {
+	saved *statusJournal, request *ioriv1.ReportStatusRequest, now time.Time) (*ioriv1.StatusReceipt, statusProgress, error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, statusSent, err
 	}
 	op, sendErr := reporter.ReportStatus(ctx, request, saved.Pending.Key)
 	if ctx.Err() != nil {
-		return nil, ctx.Err()
+		return nil, statusSent, ctx.Err()
 	}
 	if sendErr != nil && !statusEvidenceRejected(sendErr) {
-		return nil, sendErr
+		return nil, statusSent, sendErr
 	}
 	// Use the frozen request as the reference even if a reporter reused or
 	// modified the message it was passed.
 	request, err := saved.request()
 	if err != nil {
-		return nil, err
+		return nil, statusSent, err
 	}
 	report := request.GetReport()
 	var receipt *ioriv1.StatusReceipt
 	if sendErr == nil {
 		receipt, err = verifyStatusReceipt(op, enrollment.Address, saved.Controller, report)
 		if err != nil {
-			return nil, err
+			return nil, statusSent, err
 		}
 	}
 	// An explicit evidence refusal says to replace the sample. An earlier
@@ -182,18 +191,25 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 	saved.Sequence = report.GetSequence()
 	saved.ObservedAt = report.GetObservedAt().AsTime()
 	saved.Pending = nil
-	if err := j.saveStatus(enrollment, saved); sendErr != nil || err != nil {
-		return nil, errors.Join(sendErr, err)
+	if err := j.saveStatus(enrollment, saved); err != nil {
+		return nil, statusSent, errors.Join(sendErr, err)
 	}
-	if saved.Pair != current || receipt.GetResult() == store.ResultAcceptedHistory {
-		return nil, nil
+	// Never discard a pending report on time alone. An explicit refusal
+	// or the verified original receipt, followed by a durable cursor, is
+	// required before collecting another observation.
+	progress := statusSent
+	if !now.Before(saved.ObservedAt.Add(statusevidence.Freshness)) {
+		progress = statusResample
+	}
+	if sendErr != nil || saved.Pair != current || receipt.GetResult() == store.ResultAcceptedHistory {
+		return nil, progress, sendErr
 	}
 	// A replay can be accepted before the next observation starts. Signal
 	// only the frozen report verified against this receipt, after fsync.
-	if enrollment.observeReady != nil && len(report.GetComponents()) == 1 && report.GetComponents()[0].GetState() == "ready" {
+	if progress == statusSent && enrollment.observeReady != nil && len(report.GetComponents()) == 1 && report.GetComponents()[0].GetState() == "ready" {
 		enrollment.observeReady(current)
 	}
-	return receipt, nil
+	return receipt, progress, nil
 }
 
 func statusController(enrollment Enrollment, current snapshot, mode string) (string, error) {
