@@ -4038,3 +4038,21 @@ Job подписал v2 после подтверждённой записи ж�
 Проверка генерации, race-тесты, регресс PostgreSQL и отдельная проверка TLS завершились с кодом 0. Предыдущий запуск выявил недопустимый предел повторения в PostgreSQL regexp и отсутствующий пустой список привязок в тестовой записи об успешном Job. Повтор прошёл с обоими исправлениями. Срез относится к исходному дереву с локальными зависимостями. Установка этого релиза, замена контрактов журналов, нативная проверка смены политики и обновление предыдущего SQL-контракта с сохранённым Job остаются отдельными приёмками.
 
 Журнал `/tmp/iori-d4-published-native-retry.WDESdsF9/slot.log`, SHA-256 `b55bd6b07a93e47d4447f4237ff599ce31240e1796f9207879a92b83c49df51c`. Журнал PostgreSQL `postgres.log`, SHA-256 `3cc5e38a23c629969ab51e067266232fd9c2ea0e0fdc59fc2e50ddec4f22614c`.
+
+### Установка и пользовательская приёмка v57
+
+Пакет `0a8926d07a5fb7175a1044caec9fabf9e7f2238b`, дерево `968cb2e6d83277ea55a7547386e44f16127e5ec4`. На чистом Kind исполнена [опубликованная последовательность](../../deployment/openbao-kind.md#последовательность-установки) из редакции `8634721a3855023aa2afe1f6e6284667e7c4e78f`. По журналу проверены имена и порядок 43 релизов, их пространства имён и состояние. Подтверждены [назначения и потребители сертификатов](../../deployment/iori-0a8926d0-certificates.md), регистрация, импорт образа, выкладка worker, закреплённые версии Secret и Config, отзыв и откат. [Протокол](../../deployment/openbao-kind.md#свидетельства-и-недостающие-проверки) содержит границы дополнительных проверок и две незавершённые попытки регистрации. Решение production GO остаётся открытым. Для выпуска необходимы независимые подписи и подтверждение остальных критериев на том же кандидате.
+
+Ниже приведён список документов и сценария для сверки этого протокола. Список записан в UTF-8 с двумя пробелами между SHA-256 и путём, LF в конце каждой строки. Его SHA-256 равен `5369c359f1a96fbbddfde35d90be3f5eb43a04848e02fb3f913e45c02ae98471`.
+
+```text
+c49b7c45a33a013ccc8f129dfa0d19b873892faaaa103c07ead5b572cbccf63f  deploy/iori/tests/accept_openbao_kind.py
+facdf59a93139ca3412f6f09660833092239bbd143d989e9e75ebbe5a67e344b  docs/deployment/iori-0a8926d0-certificates.md
+429b023012bfc578f8557358f15c9c8f8593073a8439d8f8adc7f5e03145e266  docs/deployment/openbao-kind.md
+a1f80510059ef71c0e9f31b71d32057215bf476a5ed76bbe6b0e2cbfb1e51513  docs/product/production/implementation.md
+53db0cd955bcbf67e1a84f4a3f4543ffaacbf444cea570b9effdf05463b84bbe  docs/product/production/integration-contracts.md
+ee5863773a84e04fc1b4531a5e993ec45fb0cd72728b0fa02c384013526613c0  docs/product/production/openbao-platform.md
+6d01518c27e0c9fd99e28ea9b3ac5baf512c15bd93ac1a09a43565490c01bef4  docs/product/production/quality.md
+c4b77a415a37cdd6498d2a22ad56d814603c9c7b27dcd9a5a3259708d80ecd37  docs/product/production/readiness.md
+6b3bbdd22f2f36de6d780cfe4cab80f90a3cf558f947953e808c523e8ba40750  docs/product/production/release-checklist.md
+```
