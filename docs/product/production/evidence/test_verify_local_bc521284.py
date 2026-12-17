@@ -2,25 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import base64
+from dataclasses import replace
 import io
 import os
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
 
 
-VERIFIER = Path(__file__).with_name("verify-local-bc521284.py")
+VERIFIER = Path(__file__).with_name("verify_local.py")
 VERIFY = runpy.run_path(str(VERIFIER))
+PIN = VERIFY["BC521284"]
 
 
 class LocalEvidenceTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.helpers = VERIFY["release_helpers"](VERIFIER.resolve().parents[4] / "scripts/release-evidence.py")
+        helper = VERIFIER.resolve().parents[4] / "scripts/release-evidence.py"
+        cls.helpers = VERIFY["release_helpers"](helper, PIN.helper_sha256)
 
     def test_missing_or_invalid_independent_fingerprint(self):
         for value in ("", "0" * 63, "F" * 64):
@@ -33,7 +37,78 @@ class LocalEvidenceTests(unittest.TestCase):
             helper = Path(directory) / "release-evidence.py"
             helper.write_text("raise RuntimeError('executed unchecked code')\n")
             with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
-                VERIFY["release_helpers"](helper)
+                VERIFY["release_helpers"](helper, PIN.helper_sha256)
+
+    def test_cli_rejects_unpinned_revision_before_reading_evidence(self):
+        self.assertIs(VERIFY["select_pin"](PIN.revision), PIN)
+        with tempfile.TemporaryDirectory() as directory:
+            for revision, reason in (
+                (PIN.revision[:8], "expected a full lowercase source commit SHA"),
+                (PIN.tree, "unknown candidate revision"),
+            ):
+                with self.subTest(revision=revision), patch.dict(os.environ, {VERIFY["SPKI_ENV"]: ""}):
+                    result = subprocess.run(
+                        [sys.executable, "-IB", str(VERIFIER), "--revision", revision,
+                         "--directory", str(Path(directory) / "missing")],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(reason, result.stderr)
+
+    def test_claims_reject_mixing_candidates(self):
+        helpers = self.helpers
+        sha256 = VERIFY["sha256"]
+        components = helpers["COMPONENTS"][PIN.package_version]
+        spki = sha256(b"fixture builder key")
+
+        def claims(pin):
+            request = helpers["encode"]({
+                "kind": "IoriBuildReviewRequest", "package": pin.package, "productionApproval": False,
+                "requestedVerification": {
+                    "bundleMediaType": helpers["BUNDLE_TYPE"], "distinctBuildAndReleaseKeys": True,
+                    "dssePayloadType": helpers["DSSE_TYPE"], "indexRequiresVerifiedProvenance": True,
+                    "ownerApproval": None, "policy": None, "predicateType": helpers["PROVENANCE_TYPE"],
+                    "signatureLog": "required", "statement": helpers["STATEMENT_TYPE"], "trustedRun": None,
+                },
+                "source": pin.source,
+                "stand": {"acceptanceFile": pin.acceptance_file, "acceptanceSha256": pin.acceptance_sha256,
+                          "runbookCommit": pin.runbook_commit, "bootstrapDigests": {}},
+                "state": "PENDING_TRUSTED_BUILD", "subjects": [], "version": 1,
+            })
+            pin = replace(pin, request_sha256=sha256(request))
+            bundle = b"fixture archive bundle"
+            index = helpers["encode"]({
+                "archiveSignatureSha256": sha256(bundle), "authority": "local-builder-only",
+                "builderSPKISha256": spki, "components": dict.fromkeys(components),
+                "kind": "IoriLocalBuilderEvidence",
+                "observedBuild": {
+                    "buildType": f"urn:iori:local:build-release-components:v{pin.package_version}",
+                    "builderId": "urn:iori:local-build:ecdsa-p256:" + spki,
+                    "externalParameters": {"entryPoint": "scripts/build-release-components.sh",
+                                           "platform": "linux/amd64", "revision": pin.revision},
+                    "sourceUri": pin.source["uri"],
+                },
+                "package": pin.package, "productionApproval": False, "releaseOwnerSignature": None,
+                "requestSha256": pin.request_sha256, "signatureLog": "private", "source": pin.source,
+                "trustedBuild": False, "version": 1,
+            })
+            return pin, {"archive.sigstore.json": bundle, "build-request.json": request, "local-build.json": index}
+
+        first, first_files = claims(PIN)
+        second, second_files = claims(replace(PIN, revision=PIN.runbook_commit, archive_bytes=PIN.archive_bytes + 1))
+        verify_claims = VERIFY["verify_claims"]
+        verify_claims(helpers, first_files, components, spki, first)
+        verify_claims(helpers, second_files, components, spki, second)
+
+        with self.assertRaisesRegex(ValueError, "pinned build request digest mismatch"):
+            verify_claims(helpers, {**first_files, "build-request.json": second_files["build-request.json"]},
+                          components, spki, first)
+
+        second_index = helpers["decode"](second_files["local-build.json"])
+        second_index["requestSha256"] = first.request_sha256
+        with self.assertRaisesRegex(ValueError, "unexpected signed index metadata"):
+            verify_claims(helpers, {**first_files, "local-build.json": helpers["encode"](second_index)},
+                          components, spki, first)
 
     def test_filesystem_path_substitutions(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -134,7 +209,7 @@ class LocalEvidenceTests(unittest.TestCase):
         with VERIFY["memory_file"]("test-public-key", pem) as key:
             VERIFY["verify_signature"](key, signature, "fixture", data=pae)
             with self.assertRaisesRegex(ValueError, "signature rejected"):
-                VERIFY["verify_dsse"](self.helpers, key, changed, "fixture", "0" * 64, {})
+                VERIFY["verify_dsse"](self.helpers, key, changed, "fixture", "0" * 64, {}, PIN)
 
 
 if __name__ == "__main__":
