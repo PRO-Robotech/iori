@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"testing"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 func TestProtectedFailureHasClosedFieldsAndNoRequestData(t *testing.T) {
@@ -25,13 +27,13 @@ func TestProtectedFailureHasClosedFieldsAndNoRequestData(t *testing.T) {
 	seen := make(map[string]bool)
 	for step := ProtectedStep(0); step < protectedStepCount; step++ {
 		out.Reset()
-		ProtectedFailure(ctx, step, time.Now().Add(-time.Millisecond))
+		ProtectedFailure(ctx, marker, step, time.Now().Add(-time.Millisecond))
 		var row map[string]any
 		if err := json.Unmarshal(out.Bytes(), &row); err != nil {
 			t.Fatal(err)
 		}
 		name := protectedSteps[step]
-		if name == "" || seen[name] || row["stage"] != name || row["outcome"] != "deadline" ||
+		if name == "" || seen[name] || row["purpose"] != "unknown" || row["stage"] != name || row["outcome"] != "deadline" ||
 			row["bounded"] != true || row["remaining_us"] != float64(0) || row["elapsed_us"].(float64) < 1000 ||
 			row["level"] != "WARN" || row["msg"] != "Iori protected Vault request failed" {
 			t.Fatalf("bad observation for step %d", step)
@@ -39,7 +41,7 @@ func TestProtectedFailureHasClosedFieldsAndNoRequestData(t *testing.T) {
 		seen[name] = true
 		for k := range row {
 			switch k {
-			case "time", "level", "msg", "stage", "outcome", "bounded", "remaining_us", "elapsed_us":
+			case "time", "level", "msg", "purpose", "stage", "outcome", "bounded", "remaining_us", "elapsed_us":
 			default:
 				t.Fatalf("unexpected field %q", k)
 			}
@@ -49,7 +51,16 @@ func TestProtectedFailureHasClosedFieldsAndNoRequestData(t *testing.T) {
 		}
 	}
 	out.Reset()
-	ProtectedFailure(ctx, protectedStepCount, time.Now())
+	for _, purpose := range []vaultkv.Purpose{vaultkv.PurposeWrite, vaultkv.PurposeRecover, vaultkv.PurposeRead, vaultkv.PurposeReference} {
+		out.Reset()
+		ProtectedFailure(ctx, purpose, GuardProjection, time.Now())
+		var row map[string]any
+		if err := json.Unmarshal(out.Bytes(), &row); err != nil || row["purpose"] != string(purpose) {
+			t.Fatalf("missing purpose %q", purpose)
+		}
+	}
+	out.Reset()
+	ProtectedFailure(ctx, vaultkv.PurposeRecover, protectedStepCount, time.Now())
 	if out.Len() != 0 {
 		t.Fatal("unknown diagnostic stage was recorded")
 	}

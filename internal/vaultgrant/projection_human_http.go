@@ -88,10 +88,14 @@ func (h *projectionAuthorityHandler) isHumanProofPeer(peer string) bool {
 	return h.humanProjection != nil && peer == h.humanProjection.ProofCallerURI
 }
 
+func (h *projectionAuthorityHandler) allowsHumanProjectionScope(scope ProjectionIntentEnrollment) bool {
+	return scope.PrimaryClientID == h.humanProjection.PrimaryClientID && validHumanProjectionScope(scope)
+}
+
 // authorizeHumanProjection scopes an inventory or candidate read to a
 // retained human reservation. The caller has already authenticated the peer.
 func (h *projectionAuthorityHandler) authorizeHumanProjection(ctx context.Context, w http.ResponseWriter, scope ProjectionIntentEnrollment) bool {
-	if scope.PrimaryClientID != h.humanProjection.PrimaryClientID || !validHumanProjectionScope(scope) {
+	if !h.allowsHumanProjectionScope(scope) {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return false
 	}

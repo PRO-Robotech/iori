@@ -13,7 +13,7 @@ import proxy as fixture
 ACCOUNT = "iori-oauth-initializer"
 PURPOSES = ("primary", "vault", "registration")
 RECEIPT_PATH = "/api/v1/namespaces/prt-iori/configmaps/"
-ENROLLMENT_TLS = {"tls-iori-oauth-mint", "tls-kaname-internal"}
+ENROLLMENT_TLS = {"tls-iori-oauth-bootstrap-to-kaname-client", "tls-iori-bootstrap-to-kaname-client"}
 SOCKET = "/var/run/iori/bao-agent/oauth-enrollment.sock"
 
 

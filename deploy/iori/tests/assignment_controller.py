@@ -275,7 +275,7 @@ class AssignmentControllerStatusTests(unittest.TestCase):
             {"serviceAccountToken": {"path": "token", "expirationSeconds": 600}},
         ])
         sources = volumes["material"]["projected"]["sources"]
-        self.assertEqual([item["secret"]["name"] for item in sources if "secret" in item], ["tls-controller"])
+        self.assertEqual([item["secret"]["name"] for item in sources if "secret" in item], ["tls-iori-controller-to-api-client"])
         material = docs["ConfigMap", sources[0]["configMap"]["name"]]
         config = json.loads(material["data"]["config.json"])
         self.assertEqual({peer["spkiSha256"] for peer in (
@@ -305,7 +305,7 @@ class AssignmentControllerStatusTests(unittest.TestCase):
             for path in ("token", "identity-token", "deployment-token", "effect-token")
         ])
         self.assertEqual({item["secret"]["name"] for item in sources if "secret" in item}, {
-            "tls-controller", "tls-iori-controller-to-proxy-client", "tls-native-admission", "tls-workload-owner",
+            "tls-iori-controller-to-api-client", "tls-iori-controller-to-proxy-client", "tls-iori-controller-admission-server", "tls-iori-controller-workload-signer",
         })
         shared = [item["secret"] for item in sources
                   if item.get("secret", {}).get("name") == "tls-iori-controller-to-proxy-client"]
@@ -313,7 +313,7 @@ class AssignmentControllerStatusTests(unittest.TestCase):
             (f"tls.{ext}", f"{alias}.{ext}") for ext in ("crt", "key")
             for alias in ("controller-wal", "controller-plan-policy", "workload-observer-client", "workload-readback-client")
         })
-        self.assertIn({"secret": {"name": "tls-workload-owner",
+        self.assertIn({"secret": {"name": "tls-iori-controller-workload-signer",
                                   "items": [{"key": "tls.key", "path": "workload-owner.seed"}]}}, sources)
         for volume in ("workload-journal", "workload-plan-journal"):
             self.assertEqual({item["secret"]["name"] for item in volumes[volume]["projected"]["sources"] if "secret" in item},

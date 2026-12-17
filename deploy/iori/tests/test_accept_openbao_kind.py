@@ -15,24 +15,76 @@ from unittest.mock import Mock, patch
 import accept_openbao_kind as acceptance
 
 
+def installed_profile():
+    """Build expectations from the packaged chart inputs without rendering or cluster access."""
+    import yaml
+
+    charts = Path(__file__).resolve().parents[2] / "kind-mvp/prerequisites/helm"
+    profiles = yaml.safe_load((charts / "bao-certificates/files/inventory.yaml").read_text())
+    base = set(yaml.safe_load((charts / "bao-certificates/files/iori-base.yaml").read_text()))
+    bootstrap = yaml.safe_load((charts / "kind-certificates/files/inventory.yaml").read_text())
+    items = []
+
+    def add(ns, issuer, issuer_spec, name, **certificate):
+        for kind, key, spec in (("Issuer", issuer, issuer_spec),
+                                ("Certificate", name, dict(certificate, issuerRef={"name": issuer}))):
+            items.append({"kind": kind, "metadata": {"namespace": ns, "name": key, "generation": 2},
+                          "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]},
+                          "spec": spec})
+
+    for ns, profile in profiles.items():
+        for role, cert in profile["certificates"].items():
+            if ns == "prt-iori" and role not in base:
+                continue
+            name, issuer = cert["certificateName"], "bao-" + role
+            secret = name if ns == "prt-iori" else cert.get("secretName", "tls-" + role)
+            usages = ["digital signature"]
+            if cert.get("usage"):
+                usages.append(cert["usage"])
+            if cert.get("controlPlane"):
+                usages.append("client auth")
+            vault = {"path": f"pki-{cert['authority']}/sign/{role}", "auth": {"kubernetes": {
+                "mountPath": "/v1/auth/k8s-kind", "role": issuer, "serviceAccountRef": {"name": issuer}}}}
+            names = {k: cert[k] for k in ("commonName", "dnsNames", "ipAddresses", "uris") if k in cert}
+            add(ns, issuer, {"vault": vault}, name, secretName=secret, usages=usages, **names)
+    listener = bootstrap["prt-openbao"]["listeners"]["openbao"]
+    add("prt-openbao", "iori-kind-selfsigned", {"selfSigned": {}}, "tls-openbao-bootstrap-ca",
+        commonName="openbao-ca", isCA=True, secretName="iori-kind-openbao-ca",
+        usages=["cert sign", "crl sign", "server auth"])
+    add("prt-openbao", "iori-kind-" + listener["issuer"], {"ca": {"secretName": "iori-kind-openbao-ca"}},
+        "tls-openbao-bootstrap-server", commonName=listener["commonName"], dnsNames=listener["dns"],
+        secretName=listener["secretName"], usages=["digital signature", "server auth"])
+    return items
+
+
 class CertificateInventoryTest(unittest.TestCase):
     def setUp(self):
-        self.items = []
-        for namespace, count in zip(("iori", "kaname", "openbao", "envoy", "cnpg", "zot", "oci-publish", "observability", "kyverno"),
-                                    (33, 11, 4, 4, 1, 2, 2, 1, 2)):
-            for i in range(count):
-                for kind, name in (("Issuer", f"bao-{i}"), ("Certificate", f"tls-{i}-client")):
-                    self.items.append({
-                        "kind": kind, "metadata": {"namespace": "prt-" + namespace, "name": name, "generation": 2},
-                        "status": {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 2}]},
-                        "spec": {"secretName": name, "issuerRef": {"name": f"bao-{i}"}, "usages": ["client auth"]},
-                    })
+        self.items = installed_profile()
 
-        issuer, leaf = (obj for obj in self.items if obj["metadata"]["namespace"] == "prt-observability")
-        issuer["metadata"]["name"] = "bao-victoria-webhook"
-        leaf["metadata"]["name"] = "tls-victoria-operator-webhook-server"
-        leaf["spec"].update(issuerRef={"name": "bao-victoria-webhook"}, usages=["server auth"],
-                            secretName="iori-victoria-operator-validation")
+    def test_permutations_and_guessed_names_do_not_authenticate_a_component(self):
+        leaves = [item for item in self.items if item["kind"] == "Certificate" and
+                  item["metadata"]["namespace"] == "prt-iori" and "client auth" in item["spec"]["usages"]]
+        left, right = leaves[0], leaves[1]
+        for key in ("issuerRef", "secretName"):
+            a, b = left["spec"], right["spec"]
+            a[key], b[key] = b[key], a[key]
+            with self.subTest(key=key), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(self.items)
+            a[key], b[key] = b[key], a[key]
+        left["metadata"]["name"] = left["spec"]["secretName"] = "tls-1-client"
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_installed_certificates(self.items)
+
+    def test_every_certificate_keeps_its_identity_and_signing_path(self):
+        acceptance.verify_installed_certificates(self.items[::-1])
+        for key, bad in (("uris", ["spiffe://example.invalid/other"]), ("dnsNames", ["different.invalid"]),
+                         ("commonName", "other"), ("ipAddresses", ["192.0.2.1"])):
+            leaf = self.items[1]
+            with self.subTest(key=key), patch.dict(leaf["spec"], {key: bad}), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates(self.items)
+        self.items[0]["spec"]["vault"]["path"] = "pki-other/sign/other"
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_installed_certificates(self.items)
 
     def test_victoria_requires_the_serving_certificate_and_the_operator_secret(self):
         leaf, = (obj for obj in self.items if obj["kind"] == "Certificate" and
@@ -231,20 +283,28 @@ class AdminStreamTest(unittest.TestCase):
                 self.assertNotIn("/workspace", message)
                 self.assertEqual("after 5 requests (HTTP 503)" in message, not suffix)
 
-    def test_only_classified_iori_confirmation_failures_can_resume(self):
+    def test_only_classified_registration_failures_can_resume(self):
         retry = b"Iori registration stage=environment phase=confirm-response http=503 retry=true\n"
         failure = b"Iori mutation outcome is unknown\n"
+        dial = b"Iori request transport is unavailable\n"
+        register = retry.replace(b"confirm", b"register")
         for frame in (retry + self.revision_503, retry + failure + self.request_id,
+                      register + failure, register.replace(b"503", b"500") + failure,
+                      register.replace(b"response http=503", b"transport http=0") + dial,
+                      retry.replace(b"response http=503", b"transport http=0") + dial,
                       retry.replace(b"response http=503", b"transport http=0") + failure,
                       retry.replace(b"response http=503", b"body http=200") + failure):
             stream, writer = self.stream()
             writer.write(frame + b"iori> ")
             with self.assertRaises(acceptance.ConfirmationUnavailable):
                 stream.reply(registration_intent="second.intent.json")
-        for frame in (failure, retry + failure + b"extra\n", retry + self.revision_503 + b'{"operation":{}}\n',
+        for frame in (failure, retry + dial, retry.replace(b"response http=503", b"body http=200") + dial,
+                      retry + failure + b"extra\n", retry + self.revision_503 + b'{"operation":{}}\n',
                       retry + b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)\n",
                       retry.replace(b"503", b"200") + failure, retry.replace(b"503", b"409") + failure,
-                      retry.replace(b"true", b"false") + failure, retry.replace(b"confirm", b"register") + failure,
+                      retry.replace(b"true", b"false") + failure, register + self.revision_503,
+                      register.replace(b"503", b"409") + failure, register.replace(b"true", b"false") + failure,
+                      register.replace(b"503", b"200") + failure, retry.replace(b"503", b"500") + failure,
                       retry.replace(b"environment", b"application") + failure,
                       retry + failure + b"private body\n"):
             stream, writer = self.stream()
@@ -490,6 +550,12 @@ class RegistrationTest(unittest.TestCase):
                 self.assertEqual(self.stream.command.call_count, 1)
         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "read-back"):
             self.run_registration([{"operation": self.op}, {"operation": {**self.op, "id": "ior00000000000000002"}}])
+
+    def test_register_500_only_replays_the_same_reservation_once(self):
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "HTTP 500 again"):
+            self.run_registration(acceptance.ChildRegistrationServerError("HTTP 500"))
+        self.assertEqual([c.args for c in self.stream.command.call_args_list],
+                         [("resume", "--intent-file", "first.intent.json")] * 2)
 
     def test_retry_budget_and_unknown_outcomes(self):
         with self.assertRaisesRegex(acceptance.AcceptanceFailure, "three resumes"):

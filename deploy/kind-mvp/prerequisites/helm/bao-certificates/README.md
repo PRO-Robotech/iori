@@ -12,8 +12,10 @@
 В inventory поле `certificateName` задаёт имя объекта Certificate с префиксом
 `tls-` и окончанием по назначению. Суффиксы `-server`, `-client` и `-peer`
 соответствуют серверному TLS, клиентскому mTLS и двустороннему TLS плоскости
-управления. Суффикс `-signer` используют ключи подписи. Имя Secret определяется
-по `secretName` или роли inventory. Для VictoriaMetrics Operator этот чарт
+управления. Суффикс `-signer` используют ключи подписи. В `prt-iori` имя Secret совпадает с именем Certificate.
+Это правило действует и в `iori-base`, и в `full`. У API, proxy, контроллеров
+и PostgreSQL смена имени Secret не меняет роль подписи или права. В остальных
+пространствах имя задаёт `secretName` или роль inventory. Для VictoriaMetrics Operator этот чарт
 создаёт `Certificate/tls-victoria-operator-webhook-server` и `Issuer/bao-victoria-webhook`.
 Штатный оператор читает `Secret/iori-victoria-operator-validation`. В его values
 включён сервер валидации, а `extraObjects` строит правила по CRD самого архива.
@@ -40,9 +42,16 @@ D5, удалённых владельцев контроллера и выдел
 работает в `iori-proxy` при обоих профилях сертификатов.
 
 Приложения получают публичные материалы из локального ConfigMap
-`bao-certificates-trust`. Для настройки `clientIssuers` указывайте только
-`<роль клиента>.ca.crt` разрешённых клиентских ролей. Общий `root.crt` используется
-как якорь цепочки.
+`bao-certificates-trust`. Для настройки `clientIssuers` используйте `<authority>.ca.crt` из
+поля `authority` нужной клиентской роли. Получатель также проверяет URI клиента.
+Общий `root.crt` подтверждает происхождение цепочки. Клиентский пул каждого
+слушателя ограничен разрешёнными промежуточными CA.
+
+Для выпуска OAuth-клиентов используется единственный
+`prt-iori/tls-iori-oauth-bootstrap-to-kaname-client` с URI
+`spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder`.
+Сертификат `tls-iori-bootstrap-to-kaname-client` нужен для второго
+соединения с отдельным URI и правами.
 
 В `prt-oci-publish` доверенный компонент платформы использует
 `Secret/tls-application-publisher` для подписи готовых образов. Его выпускает

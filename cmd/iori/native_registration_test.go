@@ -119,6 +119,9 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 				return time.Time{}, ioriclient.ResponseMeta{Failure: ioriclient.ResponseTransportFailure}, ioriclient.ErrAmbiguous
 			}
 			if registers == 2 {
+				return time.Time{}, ioriclient.ResponseMeta{HTTPStatus: http.StatusInternalServerError}, ioriclient.ErrAmbiguous
+			}
+			if registers == 3 {
 				return appVersion, ioriclient.ResponseMeta{}, nil
 			}
 			return envVersion, ioriclient.ResponseMeta{}, nil
@@ -149,24 +152,28 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 			t.Fatal("failed resume exposed the response body")
 		}
 	}
-	resumeFailure(10, "Iori registration stage=application phase=register-transport http=0 retry=false")
+	resumeFailure(10, "Iori registration stage=application phase=register-transport http=0 retry=true")
 	if registers != 1 || appAttempts.Load() != 0 {
 		t.Fatal("unconfirmed Kaname attempt progressed or repeated the registration")
 	}
+	resumeFailure(10, "Iori registration stage=application phase=register-response http=500 retry=true")
+	if registers != 2 || appAttempts.Load() != 0 {
+		t.Fatal("ambiguous Kaname answer advanced an unconfirmed registration")
+	}
 	resumeFailure(10, "Iori registration stage=application phase=confirm-response http=503 retry=true")
-	if registers != 2 || appAttempts.Load() != 1 || envAttempts.Load() != 0 {
+	if registers != 3 || appAttempts.Load() != 1 || envAttempts.Load() != 0 {
 		t.Fatal("unconfirmed Iori application confirmation progressed or repeated the attempt")
 	}
 	resumeFailure(10, "Iori registration stage=environment phase=confirm-transport http=0 retry=true")
-	if registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 1 {
+	if registers != 4 || appAttempts.Load() != 2 || envAttempts.Load() != 1 {
 		t.Fatal("transport failure repeated a prior registration or confirmation")
 	}
 	resumeFailure(10, "Iori registration stage=environment phase=confirm-body http=200 retry=true")
-	if registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 2 {
+	if registers != 4 || appAttempts.Load() != 2 || envAttempts.Load() != 2 {
 		t.Fatal("interrupted response body repeated a prior registration or confirmation")
 	}
 	result, err = resume(ctx, session, path, false, io.Discard)
-	if err != nil || result.operation.GetId() != envID || registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != 3 {
+	if err != nil || result.operation.GetId() != envID || registers != 4 || appAttempts.Load() != 2 || envAttempts.Load() != 3 {
 		t.Fatalf("resume did not confirm the initial environment: %v", err)
 	}
 	for _, tc := range []struct{ status, code int }{
@@ -175,7 +182,7 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 		envFailureStatus.Store(int32(tc.status))
 		before := envAttempts.Load()
 		resumeFailure(tc.code, fmt.Sprintf("Iori registration stage=environment phase=confirm-response http=%d retry=false", tc.status))
-		if registers != 3 || appAttempts.Load() != 2 || envAttempts.Load() != before+1 {
+		if registers != 4 || appAttempts.Load() != 2 || envAttempts.Load() != before+1 {
 			t.Fatalf("HTTP %d repeated a request or bypassed the current response", tc.status)
 		}
 	}
@@ -193,4 +200,21 @@ func nativeConfirmationOperation(operationID string, environment bool) string {
 	}
 	return fmt.Sprintf(`{"id":%q,"done":true,"createdAt":%q,"modifiedAt":%q,"createdBy":"fixture-user","principalType":"user","principalId":"fixture-user","response":{"@type":"type.googleapis.com/kacho.cloud.iori.v1.RegistrationReceipt","committedAt":%q,"address":%s},"result":"confirmed"}}`,
 		operationID, at, at, at, address)
+}
+
+func TestRetryChildRegistrationRequiresTemporaryAmbiguity(t *testing.T) {
+	for _, meta := range []ioriclient.ResponseMeta{
+		{HTTPStatus: http.StatusOK}, {HTTPStatus: http.StatusConflict}, {HTTPStatus: http.StatusForbidden},
+		{HTTPStatus: http.StatusTooManyRequests}, {HTTPStatus: http.StatusInternalServerError, RetryAfter: time.Second},
+		{HTTPStatus: http.StatusBadGateway, Failure: ioriclient.ResponseBodyFailure},
+	} {
+		if retryChildRegistration(meta, ioriclient.ErrAmbiguous) {
+			t.Fatalf("unclassified failure marked retryable: %+v", meta)
+		}
+	}
+	for _, status := range []int{500, 502, 503, 504} {
+		if !retryChildRegistration(ioriclient.ResponseMeta{HTTPStatus: status}, ioriclient.ErrAmbiguous) {
+			t.Fatalf("explicit replay unavailable after HTTP %d", status)
+		}
+	}
 }

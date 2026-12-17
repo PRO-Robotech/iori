@@ -527,12 +527,6 @@ prt-kaname:
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
-    kaname-bootstrap-seeder:
-      certificateName: tls-kaname-bootstrap-seeder-client
-      authority: kaname-internal
-      usage: client auth
-      uris:
-        - spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder
     kaname-mailbox:
       certificateName: tls-kaname-mailbox-server
       authority: kaname-server

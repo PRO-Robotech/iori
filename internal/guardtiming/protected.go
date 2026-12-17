@@ -7,6 +7,8 @@ import (
 	"context"
 	"log/slog"
 	"time"
+
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
 // ProtectedStep is a closed vocabulary. Never pass identities, backend errors,
@@ -48,7 +50,14 @@ var protectedSteps = [protectedStepCount]string{
 
 // ProtectedFailure measures elapsed time within the current component and the
 // remaining local budget. It cannot extend a proof or change an HTTP response.
-func ProtectedFailure(ctx context.Context, step ProtectedStep, started time.Time) {
+func ProtectedFailure(ctx context.Context, purpose vaultkv.Purpose, step ProtectedStep, started time.Time) {
+	// Purpose comes from a validated scope. Keep the vocabulary closed even
+	// on early failures, before the request has been fully checked.
+	switch purpose {
+	case vaultkv.PurposeWrite, vaultkv.PurposeRecover, vaultkv.PurposeRead, vaultkv.PurposeReference:
+	default:
+		purpose = "unknown"
+	}
 	if step >= protectedStepCount {
 		return
 	}
@@ -63,7 +72,7 @@ func ProtectedFailure(ctx context.Context, step ProtectedStep, started time.Time
 	}
 	// A request context may itself carry ambient identifying log fields.
 	slog.Default().LogAttrs(context.Background(), slog.LevelWarn, "Iori protected Vault request failed",
-		slog.String("stage", protectedSteps[step]), slog.String("outcome", outcomeNames[outcome]),
+		slog.String("purpose", string(purpose)), slog.String("stage", protectedSteps[step]), slog.String("outcome", outcomeNames[outcome]),
 		slog.Int64("elapsed_us", micros(now.Sub(started))), slog.Bool("bounded", bounded),
 		slog.Int64("remaining_us", micros(deadline.Sub(now))))
 }

@@ -26,6 +26,12 @@ type VaultGrantIntent struct {
 // statement after opening the WAL authority. A grant still needs its own live
 // authorization and the eventual publication must use the existing commit CAS.
 func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind, itemID, operationID string) (VaultGrantIntent, error) {
+	return s.readVaultGrantIntent(ctx, address, kind, itemID, operationID, nil)
+}
+
+func (s *Store) readVaultGrantIntent(ctx context.Context, address Address, kind, itemID, operationID string,
+	admit func(pgx.Tx) (bool, error),
+) (VaultGrantIntent, error) {
 	const query = `SELECT w.state, w.action, w.version, w.expected_version, w.nonce, w.path,
 		w.owner_account_id, w.subject_id, w.subject_kind, w.client_id, w.keys, i.name, ` + vaultRegistrationSource + `, w.created_at,
 		w.rule_version, w.hmac_key_id, w.request_mac,
@@ -42,6 +48,16 @@ func (s *Store) ReadVaultGrantIntent(ctx context.Context, address Address, kind,
 	var result VaultGrantIntent
 	var absent error
 	err := s.protected(ctx, address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
+		if admit != nil {
+			enrolled, err := admit(tx)
+			if err != nil {
+				return false, err
+			}
+			if !enrolled {
+				absent = ErrVaultHumanProjectionScopeNotEnrolled
+				return true, nil
+			}
+		}
 		pending := VaultIntent{Address: address, Kind: kind, ItemID: itemID, ID: operationID}
 		var itemSource, registrationSource time.Time
 		var current bool

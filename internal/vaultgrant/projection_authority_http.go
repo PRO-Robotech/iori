@@ -18,6 +18,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -361,18 +362,29 @@ func (h *projectionAuthorityHandler) serveCandidate(ctx context.Context, w http.
 		return
 	}
 	scope := packet.Scope
+	var firstIntent projectionIntentReader
 	if isHumanProjectionSubject(scope.SubjectID) && (h.isHumanReconciler(peer) || h.isHumanProofPeer(peer)) {
-		if !h.authorizeHumanProjection(ctx, w, ProjectionIntentEnrollment{
+		enrollment := ProjectionIntentEnrollment{
 			AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID,
 			EnvironmentID: scope.EnvironmentID, SubjectID: scope.SubjectID, PrimaryClientID: h.authority.vaultClients[scope.ClientID],
-		}) {
+		}
+		if isScopeMutation(scope.Purpose) && h.allowsHumanProjectionScope(enrollment) {
+			if _, valid := packet.grantSelector(); valid {
+				firstIntent = h.authority.humanProjectionIntentReader(enrollment)
+			}
+		}
+		if firstIntent == nil && !h.authorizeHumanProjection(ctx, w, enrollment) {
 			return
 		}
 	} else if !h.allowsCandidate(peer, scope) {
 		projectionAuthorityError(w, http.StatusForbidden)
 		return
 	}
-	candidate, err := h.authority.ReadCandidate(ctx, packet.ProjectionCandidateRequest)
+	candidate, err := h.authority.readCandidate(ctx, packet.ProjectionCandidateRequest, firstIntent)
+	if errors.Is(err, store.ErrVaultHumanProjectionScopeNotEnrolled) {
+		projectionAuthorityError(w, http.StatusForbidden)
+		return
+	}
 	if errors.Is(err, vaultkv.ErrInvalid) {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return

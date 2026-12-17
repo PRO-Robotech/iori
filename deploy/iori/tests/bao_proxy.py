@@ -70,7 +70,7 @@ class BaoProxyTests(BaoMaterialTests, BaoOAuthTests):
         self.assertEqual(json.loads(wal["config.json"])["listen"]["address"], ":10443")
         genesis_files = self.projected_files(volumes["genesis-material"]["projected"]["sources"])
         self.assertEqual(genesis_files["primary.dsn"], ("configMap", "iori-wal-postgres-connections", "genesis-primary.dsn"))
-        self.assertEqual(genesis_files["consumer.key"], ("secret", "tls-iori-postgres-wal-genesis-consumer", "tls.key"))
+        self.assertEqual(genesis_files["consumer.key"], ("secret", "tls-iori-wal-genesis-to-postgres-client", "tls.key"))
         self.assertNotIn("tls.key", genesis_files)
         self.assertNotIn("consumer.key", wal_files)
         self.assertFalse([path for path in self.server.requests if "/secrets/" in path])

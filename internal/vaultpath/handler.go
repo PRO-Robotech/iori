@@ -252,7 +252,7 @@ func (h *Handler) execute(ctx context.Context, peer *tls.ConnectionState, actor 
 		return nil
 	})
 	if err != nil {
-		guardtiming.ProtectedFailure(ctx, step, started)
+		guardtiming.ProtectedFailure(ctx, proof.Scope.Purpose, step, started)
 	}
 	return response, err
 }

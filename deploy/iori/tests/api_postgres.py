@@ -41,9 +41,11 @@ class APIPostgresRenderTests(fixture.ProxyRenderTests):
                          ["openbao-agent", "wait-database-clients", "iori-migrate"])
         self.assertFalse({kind for kind, _ in docs} & {"Job", "Pod", "Secret"})
         volumes = {volume["name"]: volume for volume in pod["volumes"]}
-        for container, volume_name, mount, user, dsn, ca, identity in (
-            (main, "material", "/var/run/iori/api", "iori_api", "runtime.dsn", "pg-ca.crt", "api"),
-            (migration, "migration-material", "/var/run/iori/migrate", "iori_migrate", "dsn", "ca.crt", "migrate"),
+        for container, volume_name, mount, user, dsn, ca, certificate in (
+            (main, "material", "/var/run/iori/api", "iori_api", "runtime.dsn", "pg-ca.crt",
+             "tls-iori-api-to-postgres-client"),
+            (migration, "migration-material", "/var/run/iori/migrate", "iori_migrate", "dsn", "ca.crt",
+             "tls-iori-migrator-to-postgres-client"),
         ):
             with self.subTest(container=container["name"]):
                 volumes_for_container = {item["name"]: item for item in container["volumeMounts"]}
@@ -58,13 +60,13 @@ class APIPostgresRenderTests(fixture.ProxyRenderTests):
                     source for source in projected["sources"]
                     if source.get("configMap", {}).get("name") == "iori-api-postgres-connections"
                     or source.get("secret", {}).get("name") in {
-                        "iori-postgres-ca", "tls-iori-postgres-api", "tls-iori-postgres-migrate",
+                        "iori-postgres-ca", "tls-iori-api-to-postgres-client", "tls-iori-migrator-to-postgres-client",
                     }
                 ]
                 self.assertEqual(postgres_sources, [
                     {"configMap": {"name": "iori-api-postgres-connections", "items": [{"key": dsn, "path": dsn}]}},
                     {"secret": {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": ca}]}},
-                    {"secret": {"name": f"tls-iori-postgres-{identity}", "items": [
+                    {"secret": {"name": certificate, "items": [
                         {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
                     ]}},
                 ])
@@ -102,8 +104,8 @@ class APIPostgresRenderTests(fixture.ProxyRenderTests):
         values["api"]["materialFiles"] = {"config.json": '{"version":1}', "postgres-client.key": "test-placeholder"}
         self.render(values, release="iori", expected='API materials must omit "postgres-client.key"')
         del values["api"]["materialFiles"]["postgres-client.key"]
-        for field, certificate in (("materialSecret", "tls-iori-postgres-migrate"),
-                                   ("migrationSecret", "tls-iori-postgres-api"),
+        for field, certificate in (("materialSecret", "tls-iori-migrator-to-postgres-client"),
+                                   ("migrationSecret", "tls-iori-api-to-postgres-client"),
                                    ("migrationCASecret", "ioriforeign-ca")):
             with self.subTest(field=field):
                 values["api"][field] = certificate

@@ -62,13 +62,14 @@ class BaoProjectionTests(BaoOAuthTests):
                     self.assertEqual(credential, {"role": role, "policy": role,
                                                  "certificateFile": f"{prefix}/{purpose}.crt",
                                                  "keyFile": f"{prefix}/{purpose}.key"})
-                    self.assert_tls_aliases(files, f"tls-{role}", purpose)
+                    component = "proxy" if mode == "proof" else "acl-controller"
+                    self.assert_tls_aliases(files, f"tls-iori-{component}-to-openbao-{purpose}-client", purpose)
                     self.assertNotIn(purpose + ".key", material["data"])
                 database = urlsplit(material["data"]["projection.dsn"])
                 self.assertEqual(database.username, f"iori_vault_projection_{mode}")
                 self.assertIsNone(database.password)
                 certificate = (PROXY_POSTGRES_CERTIFICATE if mode == "proof"
-                               else "tls-iori-postgres-vault-projection-reconcile")
+                               else "tls-iori-acl-controller-to-postgres-client")
                 self.assert_tls_aliases(files, certificate, "postgres-client")
                 self.assertEqual(config["candidateAuthority"]["peerUri"], API_SERVER_URI)
                 self.assertEqual(config["wal"]["owner"]["peerUri"], PROXY_SERVER_URI)
@@ -76,7 +77,7 @@ class BaoProjectionTests(BaoOAuthTests):
                     self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
                     self.assert_tls_aliases(files, "tls-iori-proxy-to-api-client", "proof-to-candidate")
                     self.assert_tls_aliases(files, "tls-iori-proxy-internal-client", "proof-to-wal")
-                    self.assertEqual(files["vault-projection-proof-signing.seed"], ("secret", "tls-vault-projection-proof-signing", "tls.key"))
+                    self.assertEqual(files["vault-projection-proof-signing.seed"], ("secret", "tls-iori-proxy-vault-projection-signer", "tls.key"))
                 else:
                     self.assert_tls_aliases(files, "tls-iori-acl-controller-to-api-client", "reconcile-to-candidate", "reconcile-to-runtime")
                     self.assert_tls_aliases(files, "tls-iori-acl-controller-to-proxy-client", "reconcile-to-wal", "reconcile-to-fence")

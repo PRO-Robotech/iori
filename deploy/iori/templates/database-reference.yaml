@@ -34,7 +34,7 @@
 
 {{- define "iori.d5CertAuthProjection" -}}
 {{- $namespace := "prt-iori" -}}
-{{- $name := printf "tls-%s" .roleId -}}
+{{- $name := include "iori.baoCertificateSecret" .roleId -}}
 {{- $issuerName := printf "bao-%s" .roleId -}}
 {{- $certificate := lookup "cert-manager.io/v1" "Certificate" $namespace $name | default dict -}}
 {{- $meta := $certificate.metadata | default dict -}}

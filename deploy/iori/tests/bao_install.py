@@ -346,7 +346,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(api_sources["tls-iori-api-to-kaname-client"], [
             {"key": "tls.crt", "path": "api-to-kaname.crt"}, {"key": "tls.key", "path": "api-to-kaname.key"},
         ])
-        self.assertEqual(api_sources["tls-kaname-registration-reader"], [
+        self.assertEqual(api_sources["tls-iori-registration-to-kaname-client"], [
             {"key": "tls.crt", "path": "kaname-registration-reader.crt"}, {"key": "tls.key", "path": "kaname-registration-reader.key"},
         ])
         self.assertEqual(api_config["runtime"]["kanameAuthorities"]["registration"]["tls"]["keyFile"],
@@ -358,13 +358,13 @@ class BaoInstallTests(CNPGMutualTLS):
             self.assertEqual(tls, {"caFile": "/var/run/iori/api/kaname-ca.crt",
                                    "certificateFile": "/var/run/iori/api/api-to-kaname.crt",
                                    "keyFile": "/var/run/iori/api/api-to-kaname.key"})
-        self.assertEqual(api_sources["tls-application-publisher-client"], [
+        self.assertEqual(api_sources["tls-iori-api-to-application-publisher-client"], [
             {"key": "tls.crt", "path": "api-to-publisher.crt"}, {"key": "tls.key", "path": "api-to-publisher.key"},
         ])
         pipeline = api_config["runtime"]["imagePipeline"]
         self.assertEqual(pipeline["registry"], IMAGES["carrier"].split("/")[0])
         self.assertEqual(pipeline["owner"]["tls"]["caFile"], "/var/run/iori/api/publisher-ca.crt")
-        self.assertEqual(secret_sources(api, "material")["tls-iori-postgres-api"], [
+        self.assertEqual(secret_sources(api, "material")["tls-iori-api-to-postgres-client"], [
             {"key": "tls.crt", "path": "postgres-client.crt"}, {"key": "tls.key", "path": "postgres-client.key"},
         ])
         admin = pod(docs, "StatefulSet", "iori-admin")["containers"][0]
@@ -389,7 +389,7 @@ class BaoInstallTests(CNPGMutualTLS):
         assignment = pod(docs, "Deployment", "iori-controller")
         self.assert_full_assignment(docs, assignment, public)
         acl = pod(docs, "Deployment", "iori-acl-controller")
-        self.assertIn("tls-iori-projection-reconcile-metadata", secret_sources(acl, "material"))
+        self.assertIn("tls-iori-acl-controller-to-openbao-metadata-client", secret_sources(acl, "material"))
         self.assertEqual(volumes(acl)["openbao-readback"]["configMap"]["name"], PROFILE)
         self.assertFalse(docs["ConfigMap", PROFILE].get("data"))
         auditor = pod(docs, "Job", CONTROLLER)
@@ -649,7 +649,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(embedded["render"]["runtimeClassName"], "iori-native-workload")
         self.assertEqual(volumes(assignment)["state"]["persistentVolumeClaim"]["claimName"], "iori-controller-state")
         self.assertTrue({
-            "tls-controller", "tls-iori-controller-to-proxy-client", "tls-workload-owner", "tls-native-admission",
+            "tls-iori-controller-to-api-client", "tls-iori-controller-to-proxy-client", "tls-iori-controller-workload-signer", "tls-iori-controller-admission-server",
         }.issubset(secret_sources(assignment, "material")))
         self.assertIn(fixture.ZOT_TOKEN, volumes(assignment)["material"]["projected"]["sources"])
         for volume in ("workload-journal", "workload-plan-journal"):

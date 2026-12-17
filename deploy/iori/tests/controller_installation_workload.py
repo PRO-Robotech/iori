@@ -207,7 +207,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(self.material(rendered)["data"]["plan-owner-ca.crt"], issued.EXTERNAL_CA)
         volume, = [value for value in pod["volumes"] if value["name"] == "material"]
         projected = {source["secret"]["name"] for source in volume["projected"]["sources"] if "secret" in source}
-        self.assertEqual(projected, {"tls-controller", "tls-iori-controller-to-proxy-client", "tls-controller-plan-owner", "tls-workload-owner"})
+        self.assertEqual(projected, {"tls-iori-controller-to-api-client", "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-plan-owner-client", "tls-iori-controller-workload-signer"})
         self.assertFalse(any("/secrets/" in path for path in self.server.requests))
         self.assertEqual(rendered["NetworkPolicy"]["spec"]["ingress"], [])
 

@@ -24,7 +24,9 @@
       {{- fail (printf "API materials must omit %q when Kind PostgreSQL certificates are projected" .) -}}
     {{- end -}}
   {{- end -}}
-  {{- if has .Values.api.materialSecret (list "tls-iori-postgres-api" "tls-iori-postgres-migrate" "iori-postgres-ca") -}}
+  {{- $apiTLS := include "iori.baoCertificateSecret" "iori-postgres-api" -}}
+  {{- $migrationTLS := include "iori.baoCertificateSecret" "iori-postgres-migrate" -}}
+  {{- if has .Values.api.materialSecret (list $apiTLS $migrationTLS "iori-postgres-ca") -}}
     {{- fail "api.materialSecret must be separate from the Kind PostgreSQL certificate materials" -}}
   {{- end -}}
   true
@@ -168,7 +170,7 @@ data:
                 (not $cluster.metadata.deletionTimestamp) (eq $init.database "iori") (eq $init.owner "iori_migrate")
                 (eq $trust.clientCASecret "iori-postgres-ca") (eq $trust.serverCASecret "iori-postgres-ca")
                 (eq $trust.serverTLSSecret "tls-iori-postgres-server")
-                (eq $trust.replicationTLSSecret "tls-iori-postgres-replication")) -}}
+                (eq $trust.replicationTLSSecret (include "iori.baoCertificateSecret" "iori-postgres-replication"))) -}}
   {{- fail "the installed Cluster must match the exact Kind PostgreSQL certificate profile" -}}
 {{- end -}}
 {{- end -}}

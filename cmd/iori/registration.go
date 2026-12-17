@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/cliintent"
@@ -242,7 +243,8 @@ func confirmNativeStage(ctx context.Context, session profileSession, journal *cl
 		version, meta, err = session.nativeRegistration.registerChild(ctx, write, session.actor.SubjectID)
 		if err != nil {
 			return mutationResult{meta: meta}, &nativeRegistrationFailure{
-				stage: stage, phase: "register-" + mutationResponsePhase(meta), cause: err,
+				stage: stage, phase: "register-" + mutationResponsePhase(meta),
+				retry: retryChildRegistration(meta, err), cause: err,
 			}
 		}
 		if err := journal.SaveNativeRegistrationVersion(stage, version); err != nil {
@@ -270,4 +272,23 @@ func confirmNativeStage(ctx context.Context, session profileSession, journal *cl
 		}
 	}
 	return mutationResult{operation: op, meta: meta}, nil
+}
+
+// Kaname returns the original version on an authorized replay of the same
+// reserved child. Only an explicit resume may resend those exact coordinates.
+// A complete but invalid success response is not a transport interruption.
+func retryChildRegistration(meta ioriclient.ResponseMeta, err error) bool {
+	if meta.RetryAfter != 0 || ioriclient.ExitCode(err) != 10 {
+		return false
+	}
+	switch meta.HTTPStatus {
+	case 0:
+		return meta.Failure == ioriclient.ResponseTransportFailure
+	case http.StatusOK:
+		return meta.Failure == ioriclient.ResponseBodyFailure
+	case http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return meta.Failure == "" && errors.Is(err, ioriclient.ErrAmbiguous)
+	default:
+		return false
+	}
 }

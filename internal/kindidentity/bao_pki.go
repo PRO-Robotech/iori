@@ -69,7 +69,6 @@ var kindPKIRoles = [...]kindPKIRole{
 	{name: "native-admission-client", namespace: "prt-openbao", authority: "native-admission-client", uri: "spiffe://iori-kind.local/kubernetes/kube-apiserver"},
 	{name: "kaname-bootstrap-signer", namespace: "prt-kaname", authority: "kaname-bootstrap-signer", commonName: "kaname-bootstrap-signer"},
 	{name: "kaname-client", namespace: "prt-kaname", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"},
-	{name: "kaname-bootstrap-seeder", namespace: "prt-kaname", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"},
 	{name: "kaname-mailbox", namespace: "prt-kaname", authority: "kaname-server", dns: []string{"kaname-mailbox", "kaname-mailbox.prt-kaname.svc", "kaname-mailbox.prt-kaname.svc.cluster.local"}},
 	{name: "kaname-registration-reader", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"},
 	{name: "iori-api-to-kaname-client", namespace: "prt-iori", authority: "kaname-internal", uri: "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-edge"},

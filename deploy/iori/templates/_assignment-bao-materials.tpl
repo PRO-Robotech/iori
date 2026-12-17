@@ -207,16 +207,18 @@
 {{- $sources = append $sources (dict "configMap" (dict "name" "bao-certificates-trust" "items" $items)) -}}
 {{- range $file, $leaf := $leaves -}}
   {{- $items := list -}}
+  {{- $secretName := include "iori.baoCertificateSecret" $leaf -}}
   {{- range $extension := list "crt" "key" -}}
     {{- $path := printf "%s.%s" $file $extension -}}
-    {{- $_ := set $files $path (printf "tls-%s/tls.%s" $leaf $extension) -}}
+    {{- $_ := set $files $path (printf "%s/tls.%s" $secretName $extension) -}}
     {{- $items = append $items (dict "key" (printf "tls.%s" $extension) "path" $path) -}}
   {{- end -}}
-  {{- $sources = append $sources (dict "secret" (dict "name" (printf "tls-%s" $leaf) "items" $items)) -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" $secretName "items" $items)) -}}
 {{- end -}}
 {{- if $signer -}}
-  {{- $_ := set $files "workload-owner.seed" "tls-workload-owner/tls.key" -}}
-  {{- $sources = append $sources (dict "secret" (dict "name" "tls-workload-owner"
+  {{- $secretName := include "iori.baoCertificateSecret" "workload-owner" -}}
+  {{- $_ := set $files "workload-owner.seed" (printf "%s/tls.key" $secretName) -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" $secretName
         "items" (list (dict "key" "tls.key" "path" "workload-owner.seed")))) -}}
 {{- end -}}
 {{- if $registry -}}
@@ -379,6 +381,6 @@
           name: iori-postgres-ca
           items: [{key: ca.crt, path: ca.crt}]
       - secret:
-          name: {{ printf "tls-%s" $client.certificate }}
+          name: {{ include "iori.baoCertificateSecret" $client.certificate }}
           items: [{key: tls.crt, path: postgres-client.crt}, {key: tls.key, path: postgres-client.key}]
 {{- end -}}

@@ -138,7 +138,7 @@ spec:
         self.assert_tls_aliases(files, "tls-iori-proxy-server", "tls")
         self.assert_tls_aliases(files, "tls-iori-proxy-to-kaname-client", "proxy-to-kaname")
         self.assert_tls_aliases(files, "tls-iori-proxy-internal-client", "guard")
-        self.assertEqual(files["proof.seed"], ("secret", "tls-delivery-proof", "tls.key"))
+        self.assertEqual(files["proof.seed"], ("secret", "tls-iori-proxy-delivery-signer", "tls.key"))
         self.assertEqual([source["configMap"] for source in sources if "configMap" in source], [{
             "name": "bao-certificates-trust", "items": [
                 {"key": "backend-servers.ca.crt", "path": "guard-ca.crt"},

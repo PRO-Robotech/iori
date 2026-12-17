@@ -87,13 +87,13 @@
       {{- end }}
 {{- range $file, $leaf := (include "iori.apiBaoLeaves" . | fromJson) }}
 - secret:
-    name: tls-{{ $leaf }}
+    name: {{ include "iori.baoCertificateSecret" $leaf }}
     items:
       - {key: tls.crt, path: {{ $file }}.crt}
       - {key: tls.key, path: {{ $file }}.key}
 {{- end }}
 - secret:
-    name: tls-api-route-proof
+    name: {{ include "iori.baoCertificateSecret" "api-route-proof" }}
     items: [{key: tls.key, path: api-route-proof.seed}]
 {{- end -}}
 

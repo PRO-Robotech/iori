@@ -212,16 +212,16 @@ func (e *ProtectedExecutor) Execute(ctx context.Context, operation vaultkv.Prote
 		return vaultkv.ProtectedResponse{}, vaultkv.ErrInvalid
 	}
 	if err := e.checkSnapshot(ctx, request, scope); err != nil {
-		guardtiming.ProtectedFailure(ctx, guardtiming.APISnapshot, now)
+		guardtiming.ProtectedFailure(ctx, operation.Request.Purpose, guardtiming.APISnapshot, now)
 		return vaultkv.ProtectedResponse{}, err
 	}
 	if err := e.retainHumanReadProjection(ctx, bound.primary, scope, request); err != nil {
-		guardtiming.ProtectedFailure(ctx, guardtiming.APIRetain, now)
+		guardtiming.ProtectedFailure(ctx, operation.Request.Purpose, guardtiming.APIRetain, now)
 		return vaultkv.ProtectedResponse{}, protectedExecutionError(ctx, err)
 	}
 	projection, err := e.readProjection(ctx, projectionScope, bound.token)
 	if err != nil {
-		guardtiming.ProtectedFailure(ctx, guardtiming.APIProjection, now)
+		guardtiming.ProtectedFailure(ctx, operation.Request.Purpose, guardtiming.APIProjection, now)
 		return vaultkv.ProtectedResponse{}, protectedExecutionError(ctx, err)
 	}
 	return e.dispatch(ctx, operation, bound, scope, projection)
@@ -283,7 +283,7 @@ func (e *ProtectedExecutor) dispatch(ctx context.Context, operation vaultkv.Prot
 	})
 	if err != nil || !dispatched || bound.lifetime.Err() != nil || ctx.Err() != nil {
 		clear(reply.Body)
-		guardtiming.ProtectedFailure(ctx, step, started)
+		guardtiming.ProtectedFailure(ctx, operation.Request.Purpose, step, started)
 		return vaultkv.ProtectedResponse{}, protectedExecutionError(ctx, err)
 	}
 	now := time.Now()

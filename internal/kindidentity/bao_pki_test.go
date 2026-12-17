@@ -236,7 +236,6 @@ func kindPKIFixture(t *testing.T) ([]kindPKITestStep, map[string]string) {
 		{"native-admission-client", "prt-openbao", "native-admission-client", "", []string{}, []string{"spiffe://iori-kind.local/kubernetes/kube-apiserver"}},
 		{"kaname-bootstrap-signer", "prt-kaname", "kaname-bootstrap-signer", "kaname-bootstrap-signer", []string{}, []string{}},
 		{"kaname-client", "prt-kaname", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname"}},
-		{"kaname-bootstrap-seeder", "prt-kaname", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder"}},
 		{"kaname-mailbox", "prt-kaname", "kaname-server", "", []string{"kaname-mailbox", "kaname-mailbox.prt-kaname.svc", "kaname-mailbox.prt-kaname.svc.cluster.local"}, []string{}},
 		{"kaname-registration-reader", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori"}},
 		{"iori-api-to-kaname-client", "prt-iori", "kaname-internal", "", []string{}, []string{"spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-api-edge"}},

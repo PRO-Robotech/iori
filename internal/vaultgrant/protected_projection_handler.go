@@ -26,7 +26,10 @@ type ProjectionCandidateSource interface {
 }
 
 type AppliedCandidateReader interface {
-	ReadAppliedCandidate(ctx context.Context, installation, profile, subject string, acl ACLProfile) (AppliedProjection, error)
+	// The reader calls authorize synchronously before reading the native ACL.
+	// Only a passive journal read may overlap authorization. A successful
+	// observation requires confirmation after a fresh candidate read.
+	ObserveProtectedAppliedCandidate(ctx context.Context, installation, profile, subject string, authorize func() (ACLProfile, bool)) (AppliedProjection, error)
 	ConfirmAppliedCandidate(ctx context.Context, installation, profile, subject string, expected AppliedProjection) error
 }
 
@@ -143,29 +146,37 @@ func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleO
 			EnvironmentID: wire.EnvironmentID, Kind: wire.Kind, ResourceID: wire.ResourceID, ResourceVersion: wire.ResourceVersion,
 			RPC: wire.RPC, Purpose: wire.Purpose, SubjectID: wire.SubjectID, ClientID: wire.ClientID, IntentID: wire.IntentID,
 		}}
-	candidate, err := h.candidates.ReadCandidate(ctx, request)
-	if err != nil || candidate == nil || candidate.Scope != request.Scope || candidate.Operation != wire.Operation ||
-		candidate.ACL.Path != wire.ACLPath || candidate.ACLDigest != wire.ACLDigest || candidate.ScopeDigest != wire.ScopeDigest {
-		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerCandidate, started)
+	var candidate *ProjectionCandidate
+	projection, err := h.applied.ObserveProtectedAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, request.Scope.SubjectID, func() (ACLProfile, bool) {
+		current, err := h.candidates.ReadCandidate(ctx, request)
+		if err != nil || current == nil || current.Scope != request.Scope || current.Operation != wire.Operation ||
+			current.ACL.Path != wire.ACLPath || current.ACLDigest != wire.ACLDigest || current.ScopeDigest != wire.ScopeDigest {
+			return ACLProfile{}, false
+		}
+		opening := *current
+		candidate = &opening
+		return opening.ACL, true
+	})
+	if candidate == nil {
+		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerCandidate, started)
 		return "", false
 	}
-	projection, err := h.applied.ReadAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, wire.SubjectID, candidate.ACL)
 	if err != nil || !projection.Valid() {
-		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerACL, started)
+		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerACL, started)
 		return "", false
 	}
 	latest, err := h.candidates.ReadCandidate(ctx, request)
 	if err != nil || latest == nil || *latest != *candidate {
-		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerRecheck, started)
+		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerRecheck, started)
 		return "", false
 	}
-	if h.applied.ConfirmAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, wire.SubjectID, projection) != nil {
-		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerHead, started)
+	if h.applied.ConfirmAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, request.Scope.SubjectID, projection) != nil {
+		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerHead, started)
 		return "", false
 	}
 	now := time.Now().UTC()
 	if ctx.Err() != nil || !now.Before(expires) {
-		guardtiming.ProtectedFailure(ctx, guardtiming.OwnerDeadline, started)
+		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerDeadline, started)
 		return "", false
 	}
 	id, err := uuid.NewRandom()

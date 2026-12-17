@@ -300,10 +300,10 @@
   {{- $connections = append $connections (dict "key" "genesis-consumer.dsn" "path" "consumer.dsn") -}}
 {{- end -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-wal-postgres-connections" "items" $connections)) -}}
-{{- $sources = append $sources (dict "secret" (dict "name" "tls-iori-postgres-wal-observer"
+{{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" "iori-postgres-wal-observer")
     "items" (list (dict "key" "tls.crt" "path" "observer.crt") (dict "key" "tls.key" "path" "observer.key")))) -}}
 {{- $sources = append $sources (dict "secret" (dict "name" (printf "tls-%s-server" .cluster) "items" (list (dict "key" "tls.crt" "path" "postgres-server.crt")))) -}}
-{{- $sources = append $sources (dict "secret" (dict "name" (printf "tls-%s-replication" .cluster) "items" (list (dict "key" "tls.crt" "path" "postgres-replication.crt")))) -}}
+{{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" (printf "%s-replication" .cluster)) "items" (list (dict "key" "tls.crt" "path" "postgres-replication.crt")))) -}}
 {{- $sources | toJson -}}
 {{- end -}}
 
@@ -311,7 +311,7 @@
 {{- $sources := include "iori.walReadSources" (merge (dict "postgresConnectionPhase" "genesis") .profile) | fromJsonArray -}}
 {{- $sources = append $sources .configuration -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-wal-genesis-intake" "items" (list (dict "key" "intake.json" "path" "intake.json")))) -}}
-{{- $sources = append $sources (dict "secret" (dict "name" "tls-iori-postgres-wal-genesis-consumer"
+{{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" "iori-postgres-wal-genesis-consumer")
     "items" (list (dict "key" "tls.crt" "path" "consumer.crt") (dict "key" "tls.key" "path" "consumer.key")))) -}}
 {{- dict "name" "genesis-material" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
 {{- end -}}

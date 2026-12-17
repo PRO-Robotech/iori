@@ -711,7 +711,7 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(parse_qs(address.query), {
             "sslmode": ["verify-full"], "sslcert": [f"{mount}/{leaf}.crt"], "sslkey": [f"{mount}/{leaf}.key"],
         })
-        certificate = ("tls-iori-postgres-vault-projection-reconcile" if role == "vault-projection-reconcile"
+        certificate = ("tls-iori-acl-controller-to-postgres-client" if role == "vault-projection-reconcile"
                        else PROXY_POSTGRES_CERTIFICATE)
         self.assertIn({"secret": {"name": certificate, "items": [
             {"key": "tls.crt", "path": leaf + ".crt"}, {"key": "tls.key", "path": leaf + ".key"},
@@ -910,7 +910,7 @@ class ProxyRenderTests(unittest.TestCase):
         volumes = {item["name"]: item for item in pod["volumes"]}
         init_sources = volumes["genesis-material"]["projected"]["sources"]
         reader_sources = volumes["postgres-wal"]["projected"]["sources"]
-        consumer = "tls-iori-postgres-wal-genesis-consumer"
+        consumer = "tls-iori-wal-genesis-to-postgres-client"
         self.assertIn(consumer, [item["secret"]["name"] for item in init_sources if "secret" in item])
         self.assertNotIn(consumer, [item["secret"]["name"] for item in reader_sources if "secret" in item])
         for sources in (init_sources, reader_sources):
@@ -949,8 +949,8 @@ class ProxyRenderTests(unittest.TestCase):
             {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
         ])
         self.assertNotIn("tls-iori-proxy-server", genesis)
-        self.assertNotIn("tls-iori-postgres-wal-genesis-consumer", reader)
-        self.assertIn("tls-iori-postgres-wal-genesis-consumer", genesis)
+        self.assertNotIn("tls-iori-wal-genesis-to-postgres-client", reader)
+        self.assertIn("tls-iori-wal-genesis-to-postgres-client", genesis)
         config = refs("material", "configMap")
         self.assertEqual(config["bao-certificates-trust"], [{"key": "proxy-client.ca.crt", "path": "client-ca.crt"}])
         material, = [name for name in config if name.startswith("iori-wal-owner-config-")]
@@ -1344,10 +1344,10 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(delivery["listen"]["address"], ":16443")
         self.assertNotIn("proof.seed", delivery_files)
         self.assertNotIn("proof.seed", guard_files)
-        self.assertIn({"secret": {"name": "tls-delivery-proof", "items": [{"key": "tls.key", "path": "proof.seed"}]}},
+        self.assertIn({"secret": {"name": "tls-iori-proxy-delivery-signer", "items": [{"key": "tls.key", "path": "proof.seed"}]}},
                       volumes["workload-delivery"]["projected"]["sources"])
         self.assertFalse([item for item in volumes["openbao-workload"]["projected"]["sources"]
-                          if item.get("secret", {}).get("name") == "tls-delivery-proof"])
+                          if item.get("secret", {}).get("name") == "tls-iori-proxy-delivery-signer"])
         for volume_name in ("registry", "openbao-user", "vault-projection-proof", "kubernetes",
                             "openbao-workload", "workload-delivery", "postgres-wal"):
             with self.subTest(volume=volume_name):

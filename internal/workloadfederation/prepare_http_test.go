@@ -210,12 +210,19 @@ func TestPrepareFailureDiagnosticUsesOnlyStageAndOutcome(t *testing.T) {
 			if response.Code != test.status || response.Body.String() != http.StatusText(test.status)+"\n" {
 				t.Fatalf("unexpected Prepare response %d %q", response.Code, response.Body.String())
 			}
-			var event map[string]string
+			var event map[string]any
 			if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
 				t.Fatalf("expected one structured Prepare diagnostic: %v", err)
 			}
 			delete(event, slog.TimeKey)
-			want := map[string]string{
+			for _, k := range []string{"elapsed_ms", "stage_remaining_ms", "request_remaining_ms"} {
+				ms, ok := event[k].(float64)
+				if !ok || ms < 0 || ms > float64(workloaddelivery.MaxPrepareDuration.Milliseconds()) {
+					t.Fatalf("invalid Prepare timing for %s", k)
+				}
+				delete(event, k)
+			}
+			want := map[string]any{
 				slog.LevelKey:   "WARN",
 				slog.MessageKey: "Iori workload Prepare failed",
 				"stage":         test.stage,

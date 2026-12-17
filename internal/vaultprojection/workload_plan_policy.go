@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -138,13 +140,27 @@ func (s *managedPlanSnapshot) ReadDesired(ctx context.Context, key ProjectionKey
 	if key != slot.key || s.selected != nil {
 		return Desired{}, ErrProjectionUnavailable
 	}
-	desired, err := s.policy.inventory.readDesired(ctx, key, slot)
-	if err != nil {
+	// Sibling environments share an application policy, but each has its own
+	// target and fences. Verify the selected deployment alongside the other
+	// slots. Never publish a partial inventory or reuse it across observations.
+	var desired Desired
+	var derived *workloadCurrent
+	reads, reading := errgroup.WithContext(ctx)
+	reads.Go(func() error {
+		var err error
+		desired, err = s.policy.inventory.readDesired(reading, key, slot)
+		return err
+	})
+	reads.Go(func() error {
+		var err error
+		derived, err = slot.managedDeployment(reading)
+		return err
+	})
+	if err := reads.Wait(); err != nil {
 		return Desired{}, err
 	}
-	derived, err := slot.managedDeployment(ctx)
-	if err != nil {
-		return Desired{}, err
+	if ctx.Err() != nil {
+		return Desired{}, ErrProjectionUnavailable
 	}
 	if derived == nil {
 		return Desired{}, ErrProjectionNotReady

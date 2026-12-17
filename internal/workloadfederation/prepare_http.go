@@ -43,11 +43,23 @@ const (
 
 type prepareFailureKey struct{}
 
+type prepareFailure struct {
+	stage       prepareStage
+	remainingMS int64
+}
+
+func remainingPrepareMS(ctx context.Context) int64 {
+	if deadline, ok := ctx.Deadline(); ok {
+		return max(0, time.Until(deadline).Milliseconds())
+	}
+	return -1
+}
+
 // Only the HTTP Prepare request records a stage. Keep the first failure when
 // protected reads run concurrently.
 func recordPrepareFailure(ctx context.Context, stage prepareStage) {
-	if failure, ok := ctx.Value(prepareFailureKey{}).(*atomic.Pointer[prepareStage]); ok {
-		failure.CompareAndSwap(nil, &stage)
+	if failure, ok := ctx.Value(prepareFailureKey{}).(*atomic.Pointer[prepareFailure]); ok {
+		failure.CompareAndSwap(nil, &prepareFailure{stage: stage, remainingMS: remainingPrepareMS(ctx)})
 	}
 }
 
@@ -82,6 +94,7 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
+	started := time.Now()
 	ctx, cancel := context.WithTimeout(r.Context(), budget)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -103,7 +116,7 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 		http.Error(w, "Bad Request", http.StatusBadRequest)
 		return
 	}
-	failure := new(atomic.Pointer[prepareStage])
+	failure := new(atomic.Pointer[prepareFailure])
 	values, acknowledgement, err := prepare(context.WithValue(ctx, prepareFailureKey{}, failure), request)
 	defer clear(values)
 	if err != nil || ctx.Err() != nil || values == nil || len(values) > 32 ||
@@ -115,11 +128,13 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 			outcome = "denied"
 		}
 		http.Error(w, http.StatusText(status), status)
-		stage := prepareStageUnclassified
+		detail := prepareFailure{stage: prepareStageUnclassified, remainingMS: remainingPrepareMS(ctx)}
 		if recorded := failure.Load(); recorded != nil {
-			stage = *recorded
+			detail = *recorded
 		}
-		slog.Warn("Iori workload Prepare failed", "stage", string(stage), "outcome", outcome)
+		slog.Warn("Iori workload Prepare failed", "stage", string(detail.stage), "outcome", outcome,
+			"elapsed_ms", time.Since(started).Milliseconds(), "stage_remaining_ms", detail.remainingMS,
+			"request_remaining_ms", remainingPrepareMS(ctx))
 		return
 	}
 	prepared := make([]workloaddelivery.PreparedValue, len(values))

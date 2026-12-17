@@ -187,20 +187,8 @@ func (p *appliedHeadPrefetch) readAuthorized(ctx context.Context) (Revision, err
 // journal observations. Callers must supply the first head for this same key
 // and request before reading any native material.
 func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey, required []vaultgrant.ACLProfile, before Revision) (Revision, error) {
-	if ctx.Err() != nil {
-		return Revision{}, ErrProjectionUnavailable
-	}
-	acl, actual, err := r.readNative(ctx, key, "", nil)
-	if err != nil {
-		return Revision{}, fmt.Errorf("step=verify_native: %w", err)
-	}
-	if before.Number < 1 || before.Digest != actual.digest {
-		return Revision{}, ErrProjectionNotReady
-	}
-	for _, rule := range required {
-		if !slices.Contains(acl.Paths[rule.Path].Capabilities, rule.Capability) {
-			return Revision{}, ErrProjectionNotReady
-		}
+	if err := r.verifyNativeACL(ctx, key, required, before); err != nil {
+		return Revision{}, err
 	}
 	after, err := r.journal.ReadApplied(ctx, key)
 	if err != nil {
@@ -212,6 +200,25 @@ func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey,
 	return after, nil
 }
 
+func (r *Reader) verifyNativeACL(ctx context.Context, key ProjectionKey, required []vaultgrant.ACLProfile, before Revision) error {
+	if ctx.Err() != nil {
+		return ErrProjectionUnavailable
+	}
+	acl, actual, err := r.readNative(ctx, key, "", nil)
+	if err != nil {
+		return fmt.Errorf("step=verify_native: %w", err)
+	}
+	if before.Number < 1 || before.Digest != actual.digest {
+		return ErrProjectionNotReady
+	}
+	for _, rule := range required {
+		if !slices.Contains(acl.Paths[rule.Path].Capabilities, rule.Capability) {
+			return ErrProjectionNotReady
+		}
+	}
+	return nil
+}
+
 func (r *Reader) ReadAppliedCandidate(ctx context.Context, installation, profile, subject string, acl vaultgrant.ACLProfile) (vaultgrant.AppliedProjection, error) {
 	key := ProjectionKey{InstallationID: installation, ProfileDigest: profile, SubjectID: subject}
 	revision, err := r.ReadVerified(ctx, key, []vaultgrant.ACLProfile{acl})
@@ -219,6 +226,31 @@ func (r *Reader) ReadAppliedCandidate(ctx context.Context, installation, profile
 		return vaultgrant.AppliedProjection{}, err
 	}
 	return vaultgrant.AppliedProjection{Revision: strconv.FormatInt(revision.Number, 10), Digest: revision.Digest}, nil
+}
+
+// ObserveProtectedAppliedCandidate overlaps the opening WAL observation with
+// live authorization. The caller must confirm the same revision and digest
+// after the fresh IAM check. An intervening pending or disabled head cannot
+// return to the opening revision.
+func (r *Reader) ObserveProtectedAppliedCandidate(ctx context.Context, installation, profile, subject string, authorize func() (vaultgrant.ACLProfile, bool)) (vaultgrant.AppliedProjection, error) {
+	key := ProjectionKey{InstallationID: installation, ProfileDigest: profile, SubjectID: subject}
+	if !r.accepts(ctx, key) || authorize == nil {
+		return vaultgrant.AppliedProjection{}, ErrProjectionUnavailable
+	}
+	prefetched := r.prefetchAppliedHead(ctx, key)
+	defer prefetched.stop()
+	acl, allowed := authorize()
+	if !allowed {
+		return vaultgrant.AppliedProjection{}, ErrProjectionUnavailable
+	}
+	before, err := prefetched.readAuthorized(ctx)
+	if err != nil {
+		return vaultgrant.AppliedProjection{}, fmt.Errorf("step=read_opening_head: %w", err)
+	}
+	if err := r.verifyNativeACL(ctx, key, []vaultgrant.ACLProfile{acl}, before); err != nil {
+		return vaultgrant.AppliedProjection{}, err
+	}
+	return vaultgrant.AppliedProjection{Revision: strconv.FormatInt(before.Number, 10), Digest: before.Digest}, nil
 }
 
 // ConfirmAppliedCandidate excludes a change or a pending update during the

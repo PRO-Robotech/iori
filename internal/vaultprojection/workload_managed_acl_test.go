@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -161,6 +163,63 @@ func TestManagedPlanPolicyRequiresCurrentLaunchAndAppliedACL(t *testing.T) {
 	f.allowed = false
 	if evidence, err := read(); evidence != (WorkloadPlanPolicyEvidence{}) || !errors.Is(err, ErrProjectionNotReady) {
 		t.Fatalf("revoked IAM with the old live ACL = %+v, %v", evidence, err)
+	}
+}
+
+type pairedSlotIdentity struct {
+	WorkloadIdentityReader
+	entered, peer chan struct{}
+}
+
+func (r *pairedSlotIdentity) Check(ctx context.Context, q kubeobserve.ProfileIdentityQuery) error {
+	if r.entered != nil {
+		close(r.entered)
+		r.entered = nil
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-r.peer:
+		}
+	}
+	return r.WorkloadIdentityReader.Check(ctx, q)
+}
+
+func TestManagedPlanJoinsBothEnvironmentReadsBeforePublishing(t *testing.T) {
+	for _, failSibling := range []bool{false, true} {
+		t.Run(fmt.Sprintf("siblingFailure=%t", failSibling), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				first, a, _ := managedDeploymentACLFixture(t)
+				second, b, _ := managedDeploymentACLFixtureForEnvironment(t, false, "ien-00000000000000001")
+				selected, sibling := managedPolicyTestSlot(t, first, a), managedPolicyTestSlot(t, second, b)
+				inventory, err := NewWorkloadInventory(nil, selected, sibling)
+				if err != nil {
+					t.Fatal(err)
+				}
+				one, two := make(chan struct{}), make(chan struct{})
+				selected.deploy.managedACL.identity = &pairedSlotIdentity{first, one, two}
+				sibling.deploy.managedACL.identity = &pairedSlotIdentity{second, two, one}
+				if failSibling {
+					second.identityErr = ErrProjectionUnavailable
+				}
+				snapshot := managedPlanSnapshot{policy: &WorkloadPlanPolicy{slot: selected, inventory: inventory}}
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				desired, err := snapshot.ReadDesired(ctx, selected.key)
+				if ctx.Err() != nil {
+					t.Fatal("independent environment checks did not overlap")
+				}
+				if failSibling {
+					if !errors.Is(err, ErrProjectionUnavailable) || snapshot.selected != nil || len(desired.Rules) != 0 {
+						t.Fatalf("failed sibling yielded a partial inventory: %+v, %v", desired, err)
+					}
+					return
+				}
+				if err != nil || snapshot.selected == nil || desired.Key != selected.key ||
+					len(first.identities) != 2 || len(second.identities) != 2 || len(desired.Rules) != 2*len(snapshot.selected.rules) {
+					t.Fatalf("incomplete inventory or missing closing verification: %+v, %v", desired, err)
+				}
+			})
+		})
 	}
 }
 

@@ -263,10 +263,10 @@ spec:
                   name: bao-certificates-trust
                   items: [{key: kaname-server.ca.crt, path: kaname-ca.pem}]
               - secret:
-                  name: tls-iori-oauth-mint
+                  name: {{ include "iori.baoCertificateSecret" "iori-oauth-mint" }}
                   items: [{key: tls.crt, path: mint.crt}, {key: tls.key, path: mint.key}]
               - secret:
-                  name: tls-kaname-internal
+                  name: {{ include "iori.baoCertificateSecret" "kaname-internal" }}
                   items: [{key: tls.crt, path: edge.crt}, {key: tls.key, path: edge.key}]
               {{- end }}
         - name: agent-config

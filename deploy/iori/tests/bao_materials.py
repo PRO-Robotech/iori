@@ -62,19 +62,19 @@ class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
         volume = next(v for v in pod["volumes"] if v["name"] == "material")["projected"]
         self.assertEqual(volume["defaultMode"], 0o440)
         files = self.projected_files(volume["sources"])
-        self.assertEqual(files["api-route-proof.seed"], ("secret", "tls-api-route-proof", "tls.key"))
+        self.assertEqual(files["api-route-proof.seed"], ("secret", "tls-iori-api-route-signer", "tls.key"))
         self.assert_tls_aliases(files, "tls-iori-api-server", "api", "api-private", "api-projection", "api-maintenance")
         self.assert_tls_aliases(files, "tls-iori-api-to-proxy-client", "api-to-fence", "api-to-proof",
                                 "api-to-registry", "api-to-route", "api-to-wal", "workload-readback-client")
         self.assert_tls_aliases(files, "tls-iori-api-to-kaname-client", "api-to-kaname")
         self.assertEqual(files["maintenance-client-ca.crt"], ("configMap", "bao-certificates-trust", "operator-client.ca.crt"))
-        self.assertEqual(files["postgres-client.key"], ("secret", "tls-iori-postgres-api", "tls.key"))
+        self.assertEqual(files["postgres-client.key"], ("secret", "tls-iori-api-to-postgres-client", "tls.key"))
         self.assertEqual({name for kind, name, _ in files.values() if kind == "secret"}, {
             "tls-iori-api-server", "tls-iori-api-to-proxy-client", "tls-iori-api-to-kaname-client",
-            "tls-kaname-registration-reader", "tls-api-route-proof", "tls-iori-postgres-api", "iori-postgres-ca",
+            "tls-iori-registration-to-kaname-client", "tls-iori-api-route-signer", "tls-iori-api-to-postgres-client", "iori-postgres-ca",
         })
-        self.assertNotIn("tls-iori-postgres-migrate", str(files))
-        self.assertNotIn("tls-iori-oauth-mint", str(files))
+        self.assertNotIn("tls-iori-migrator-to-postgres-client", str(files))
+        self.assertNotIn("tls-iori-oauth-bootstrap-to-kaname-client", str(files))
 
     def test_d5_api_client_uses_the_dedicated_issued_pair(self):
         values = self.public_profile()
@@ -88,7 +88,7 @@ class BaoMaterialTests(api_postgres.APIPostgresRenderTests):
         docs = self.render(values, release="iori")
         pod = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
         sources = next(v for v in pod["volumes"] if v["name"] == "material")["projected"]["sources"]
-        self.assertIn({"secret": {"name": "tls-d5-reference-api-client", "items": [
+        self.assertIn({"secret": {"name": "tls-iori-api-to-database-reference-client", "items": [
             {"key": "tls.crt", "path": "d5-reference-api-client.crt"},
             {"key": "tls.key", "path": "d5-reference-api-client.key"},
         ]}}, sources)

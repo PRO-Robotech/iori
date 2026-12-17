@@ -138,7 +138,7 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 				profile, federation = federation, profile
 			}
 			used := false
-			failure := new(atomic.Pointer[prepareStage])
+			failure := new(atomic.Pointer[prepareFailure])
 			ctx := context.WithValue(t.Context(), prepareFailureKey{}, failure)
 			err := broker.withApproval(ctx, approval.Query, profile, federation, nil,
 				func(_ context.Context, current DeliveryApproval, credential Credential) error {
@@ -165,7 +165,7 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 			}
 			var stage prepareStage
 			if got := failure.Load(); got != nil {
-				stage = *got
+				stage = got.stage
 			}
 			if stage != test.wantStage {
 				t.Fatalf("got failure stage %q, want %q", stage, test.wantStage)

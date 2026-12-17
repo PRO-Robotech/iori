@@ -5,6 +5,7 @@ package store
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -16,6 +17,9 @@ const MaxVaultHumanProjectionPage = 32
 
 // VaultHumanProjectionWakeupChannel carries an empty, unauthenticated scheduling hint.
 const VaultHumanProjectionWakeupChannel = "iori_vault_human_projection"
+
+// ErrVaultHumanProjectionScopeNotEnrolled is a WAL-confirmed roster denial.
+var ErrVaultHumanProjectionScopeNotEnrolled = errors.New("Vault human projection scope is not enrolled")
 
 func (s *Store) wakeVaultHumanProjection(ctx context.Context) {
 	// The reservation has already committed and passed WAL confirmation.
@@ -85,13 +89,30 @@ func (s *Store) ReadVaultHumanProjectionPage(ctx context.Context, primaryClient 
 func (s *Store) ReadVaultHumanProjectionScope(ctx context.Context, primaryClient string, scope VaultHumanProjectionScope) (bool, error) {
 	var exists bool
 	err := s.protected(ctx, scope.Address, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		err := tx.QueryRow(ctx, `SELECT iori.vault_human_projection_scope($1, $2)`, primaryClient, scope.SubjectID).Scan(&exists)
-		if err != nil {
-			return false, fmt.Errorf("read exact Vault human projection scope: %w", err)
-		}
-		return true, nil
+		var err error
+		exists, err = readVaultHumanProjectionScope(ctx, tx, primaryClient, scope.SubjectID)
+		return err == nil, err
 	})
 	return exists && err == nil, err
+}
+
+// ReadVaultHumanProjectionGrantIntent checks the retained human scope and then
+// reads the exact intent in the same transaction. Both absences and facts
+// require remote WAL confirmation.
+func (s *Store) ReadVaultHumanProjectionGrantIntent(ctx context.Context, primaryClient string, scope VaultHumanProjectionScope,
+	kind, itemID, operationID string,
+) (VaultGrantIntent, error) {
+	return s.readVaultGrantIntent(ctx, scope.Address, kind, itemID, operationID, func(tx pgx.Tx) (bool, error) {
+		return readVaultHumanProjectionScope(ctx, tx, primaryClient, scope.SubjectID)
+	})
+}
+
+func readVaultHumanProjectionScope(ctx context.Context, tx pgx.Tx, primaryClient, subjectID string) (bool, error) {
+	var exists bool
+	if err := tx.QueryRow(ctx, `SELECT iori.vault_human_projection_scope($1, $2)`, primaryClient, subjectID).Scan(&exists); err != nil {
+		return false, fmt.Errorf("read exact Vault human projection scope: %w", err)
+	}
+	return exists, nil
 }
 
 // VaultHumanProjectionRead identifies an already authorized current resource.

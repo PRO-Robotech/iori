@@ -44,7 +44,7 @@
 {{- fail "postgresql.image must be pinned by SHA-256 digest" }}
 {{- end }}
 {{- $databaseTLS := dict "serverCASecret" "iori-postgres-ca" "serverTLSSecret" "tls-iori-postgres-server"
-                        "clientCASecret" "iori-postgres-ca" "replicationTLSSecret" "tls-iori-postgres-replication" }}
+                        "clientCASecret" "iori-postgres-ca" "replicationTLSSecret" (include "iori.baoCertificateSecret" "iori-postgres-replication") }}
 {{- if and (hasKey . "certificates") (not (deepEqual .certificates $databaseTLS)) }}
   {{- fail "Kind postgresql.certificates must use the installed iori-postgres cert-manager Secrets" }}
 {{- end }}

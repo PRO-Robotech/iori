@@ -32,7 +32,7 @@ CERTIFICATES = {
     "serverCASecret": "iori-postgres-ca",
     "serverTLSSecret": "tls-iori-postgres-server",
     "clientCASecret": "iori-postgres-ca",
-    "replicationTLSSecret": "tls-iori-postgres-replication",
+    "replicationTLSSecret": "tls-iori-postgres-replication-client",
 }
 RELEASE = "iori-postgres"
 WAL = {"profile": "kind-single-node", "ownerWorkload": "iori-proxy"}
@@ -231,13 +231,13 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                 secrets = {source["secret"]["name"]: source["secret"].get("items")
                            for source in sources if "secret" in source}
                 self.assertEqual(secrets["tls-iori-postgres-server"], [{"key": "tls.crt", "path": "postgres-server.crt"}])
-                self.assertEqual(secrets["tls-iori-postgres-replication"], [
+                self.assertEqual(secrets["tls-iori-postgres-replication-client"], [
                     {"key": "tls.crt", "path": "postgres-replication.crt"},
                 ])
-                self.assertEqual(secrets["tls-iori-postgres-wal-observer"], [
+                self.assertEqual(secrets["tls-iori-wal-observer-to-postgres-client"], [
                     {"key": "tls.crt", "path": "observer.crt"}, {"key": "tls.key", "path": "observer.key"},
                 ])
-                self.assertEqual("tls-iori-postgres-wal-genesis-consumer" in secrets, phase == "genesis")
+                self.assertEqual("tls-iori-wal-genesis-to-postgres-client" in secrets, phase == "genesis")
                 self.assertFalse(set(secrets) & {"iori-db-wal-connection", "iori-db-wal-genesis-connection"})
                 uri_projection = next(source["configMap"] for source in sources
                                       if source.get("configMap", {}).get("name") == "iori-wal-postgres-connections")
@@ -277,7 +277,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         ready = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
         bao_ca = self.server.documents["/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"]["data"]["ca.crt"]
         for role in ["d5-mount-read", *roles.values()]:
-            name = f"tls-{role}"
+            name = "tls-iori-database-lease-to-openbao-client" if role == "d5-mount-read" else f"tls-{role}"
             issuer = f"bao-{role}"
             self.add_installed_resource("Certificate", {
                 "apiVersion": "cert-manager.io/v1", "kind": "Certificate", "status": ready,
@@ -384,7 +384,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                          ["install-database-order", "openbao-d5-key-agent"])
         init_projected = next(volume for volume in signer_pod["volumes"] if volume["name"] == "database-order-material")
         self.assertEqual([source["secret"]["name"] for source in init_projected["projected"]["sources"]],
-                         ["iori-postgres-ca", "tls-iori-postgres-db-order-installer", "tls-iori-postgres-db-order-reader"])
+                         ["iori-postgres-ca", "tls-iori-database-installer-to-postgres-client", "tls-iori-database-reader-to-postgres-client"])
         self.assertEqual([mount["name"] for mount in signer_pod["containers"][0]["volumeMounts"]],
                          ["material", "d5-agent-output", "d5-key-receipt"])
         signer_cfg, signer_files = self.adapter_material(signer, signer_pod)
@@ -392,8 +392,8 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
             "uri": "spiffe://iori-kind.local/database-reference/lease",
             "spkiSha256": pins["d5-lease-client.spki.sha256"],
         })
-        self.assertEqual(signer_files["tls.key"], "tls-d5-lease-server")
-        self.assertEqual(signer_files["wal.key"], "tls-d5-signer-wal")
+        self.assertEqual(signer_files["tls.key"], "tls-iori-database-lease-server")
+        self.assertEqual(signer_files["wal.key"], "tls-iori-database-lease-to-proxy-client")
         signer_agent = next(volume for volume in signer_pod["volumes"] if volume["name"] == "d5-agent-config")["configMap"]
         hcl = signer["ConfigMap", signer_agent["name"]]["data"]["agent.hcl"]
         self.assertIn("d5-lease-signing-seed/v1", hcl)
@@ -433,9 +433,9 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         self.assertEqual(config["caller"]["spkiSha256"], pins["d5-reference-api-client.spki.sha256"])
         self.assertEqual(config["openBao"]["leaseSigner"]["peerSpkiSha256"], pins["d5-lease-server.spki.sha256"])
         self.assertEqual({key: value for key, value in reader_files.items() if key.endswith(".key")}, {
-            "tls.key": "tls-d5-reference-server", "postgres-client.key": "tls-iori-postgres-db-order-reader",
-            "wal.key": "tls-d5-reference-wal", "kaname.key": "tls-d5-reference-kaname",
-            "lease-client.key": "tls-d5-lease-client", "mount-read.key": "tls-d5-mount-read",
+            "tls.key": "tls-iori-database-reference-server", "postgres-client.key": "tls-iori-database-reader-to-postgres-client",
+            "wal.key": "tls-iori-database-reference-to-proxy-client", "kaname.key": "tls-iori-database-reference-to-kaname-client",
+            "lease-client.key": "tls-iori-database-reference-to-lease-client", "mount-read.key": "tls-iori-database-lease-to-openbao-client",
             **{f"order-notes-db-{purpose}.key": f"tls-{role}" for purpose, role in roles.items()},
         })
         for purpose, role in roles.items():
@@ -445,7 +445,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
 
         cert_path = f"/apis/cert-manager.io/v1/namespaces/{fixture.NAMESPACE}/certificates/tls-{roles['issue']}"
         cert = self.server.documents[cert_path]
-        cert["spec"]["secretName"] = "tls-d5-lease-client"
+        cert["spec"]["secretName"] = "tls-iori-database-reference-to-lease-client"
         self.render({**common, "databaseReference": reader_values}, release="iori-api",
                     expected=f"D5 requires its exact ClientAuth Certificate tls-{roles['issue']}")
         cert["spec"]["secretName"] = f"tls-{roles['issue']}"
@@ -467,7 +467,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
                 self.assertNotIn("initContainers", manager_pod)
                 config, files = self.adapter_material(enrollment, manager_pod)
                 self.assertEqual(config["action"], action)
-                self.assertEqual(files["wal.key"], "tls-d5-manager-wal")
+                self.assertEqual(files["wal.key"], "tls-iori-database-enrollment-to-proxy-client")
                 self.assertEqual("enrollments.json" in files, action == "activate")
         self.assertFalse([path for path in self.server.documents.requests if "/secrets/" in path])
 
@@ -479,7 +479,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
         sources = material["projected"]["sources"]
         self.assertEqual(sources[1]["secret"], {"name": "iori-postgres-ca", "items": [{"key": "ca.crt", "path": "postgres-ca.crt"}]})
         self.assertEqual(sources[2]["secret"], {
-            "name": f"tls-iori-postgres-db-order-{role}",
+            "name": f"tls-iori-database-{role}-to-postgres-client",
             "items": [{"key": "tls.crt", "path": "postgres-client.crt"},
                       {"key": "tls.key", "path": "postgres-client.key"}],
         })

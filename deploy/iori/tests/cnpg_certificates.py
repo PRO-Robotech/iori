@@ -10,12 +10,12 @@ CERTIFICATES = {
     "serverCASecret": "iori-postgres-ca",
     "serverTLSSecret": "tls-iori-postgres-server",
     "clientCASecret": "iori-postgres-ca",
-    "replicationTLSSecret": "tls-iori-postgres-replication",
+    "replicationTLSSecret": "tls-iori-postgres-replication-client",
 }
 PUBLIC_KEYS = {
     "iori-postgres-ca": "ca.crt",
     "tls-iori-postgres-server": "tls.crt",
-    "tls-iori-postgres-replication": "tls.crt",
+    "tls-iori-postgres-replication-client": "tls.crt",
 }
 
 

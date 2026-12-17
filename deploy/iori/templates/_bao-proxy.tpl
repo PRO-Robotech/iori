@@ -1,3 +1,46 @@
+{{/* Resolve the prt-iori Certificate and Secret names from stable OpenBao role IDs. */}}
+{{- define "iori.baoCertificateSecret" -}}
+{{- $names := dict
+  "api-route-proof" "tls-iori-api-route-signer"
+  "application-publisher-client" "tls-iori-api-to-application-publisher-client"
+  "controller" "tls-iori-controller-to-api-client"
+  "controller-owner-control" "tls-iori-controller-to-owner-control-client"
+  "controller-plan-owner" "tls-iori-controller-to-plan-owner-client"
+  "d5-lease-client" "tls-iori-database-reference-to-lease-client"
+  "d5-lease-server" "tls-iori-database-lease-server"
+  "d5-manager-wal" "tls-iori-database-enrollment-to-proxy-client"
+  "d5-mount-read" "tls-iori-database-lease-to-openbao-client"
+  "d5-reference-api-client" "tls-iori-api-to-database-reference-client"
+  "d5-reference-kaname" "tls-iori-database-reference-to-kaname-client"
+  "d5-reference-server" "tls-iori-database-reference-server"
+  "d5-reference-wal" "tls-iori-database-reference-to-proxy-client"
+  "d5-signer-wal" "tls-iori-database-lease-to-proxy-client"
+  "delivery-proof" "tls-iori-proxy-delivery-signer"
+  "iori-oauth-mint" "tls-iori-oauth-bootstrap-to-kaname-client"
+  "iori-postgres-api" "tls-iori-api-to-postgres-client"
+  "iori-postgres-db-order-installer" "tls-iori-database-installer-to-postgres-client"
+  "iori-postgres-db-order-lease" "tls-iori-database-lease-to-postgres-client"
+  "iori-postgres-db-order-lease-manager" "tls-iori-database-lease-manager-to-postgres-client"
+  "iori-postgres-db-order-reader" "tls-iori-database-reader-to-postgres-client"
+  "iori-postgres-migrate" "tls-iori-migrator-to-postgres-client"
+  "iori-postgres-replication" "tls-iori-postgres-replication-client"
+  "iori-postgres-vault-projection-proof" "tls-iori-projection-proof-to-postgres-client"
+  "iori-postgres-vault-projection-reconcile" "tls-iori-acl-controller-to-postgres-client"
+  "iori-postgres-wal-genesis-consumer" "tls-iori-wal-genesis-to-postgres-client"
+  "iori-postgres-wal-observer" "tls-iori-wal-observer-to-postgres-client"
+  "iori-projection-proof-metadata" "tls-iori-proxy-to-openbao-metadata-client"
+  "iori-projection-proof-profile" "tls-iori-proxy-to-openbao-profile-client"
+  "iori-projection-reconcile-metadata" "tls-iori-acl-controller-to-openbao-metadata-client"
+  "iori-projection-reconcile-profile" "tls-iori-acl-controller-to-openbao-profile-client"
+  "kaname-internal" "tls-iori-bootstrap-to-kaname-client"
+  "kaname-registration-reader" "tls-iori-registration-to-kaname-client"
+  "native-admission" "tls-iori-controller-admission-server"
+  "vault-projection-proof-signing" "tls-iori-proxy-vault-projection-signer"
+  "workload-owner" "tls-iori-controller-workload-signer"
+-}}
+{{- get $names . | default (printf "tls-%s" .) -}}
+{{- end -}}
+
 {{- define "iori.baoProxyTLS" -}}
 {{- $namespace := .root.Release.Namespace -}}
 {{- if ne $namespace "prt-iori" -}}
@@ -6,10 +49,10 @@
 {{- $sources := list -}}
 {{- range $path, $role := .leaves -}}
   {{- $items := list (dict "key" "tls.crt" "path" (printf "%s.crt" $path)) (dict "key" "tls.key" "path" (printf "%s.key" $path)) -}}
-  {{- $sources = append $sources (dict "secret" (dict "name" (printf "tls-%s" $role) "items" $items)) -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" $role) "items" $items)) -}}
 {{- end -}}
 {{- range $path, $role := .keys -}}
-  {{- $sources = append $sources (dict "secret" (dict "name" (printf "tls-%s" $role) "items" (list (dict "key" "tls.key" "path" $path)))) -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" $role) "items" (list (dict "key" "tls.key" "path" $path)))) -}}
 {{- end -}}
 {{- if .authorities -}}
   {{- $name := "bao-certificates-trust" -}}

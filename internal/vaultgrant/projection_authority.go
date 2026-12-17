@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"reflect"
 	"strings"
 	"time"
 
@@ -92,6 +93,14 @@ type ProjectionAuthority struct {
 	humanProjection  HumanProjectionStore
 }
 
+type projectionIntentReader func(context.Context, store.Address, string, string, string) (store.VaultGrantIntent, error)
+
+type humanProjectionIntentStore interface {
+	SnapshotStore
+	HumanProjectionStore
+	ReadVaultHumanProjectionGrantIntent(context.Context, string, store.VaultHumanProjectionScope, string, string, string) (store.VaultGrantIntent, error)
+}
+
 func NewProjectionAuthority(cfg ProjectionAuthorityConfig, snapshot SnapshotStore, model ModelReader,
 	subjects ProjectionSubjectChecker,
 ) (*ProjectionAuthority, error) {
@@ -122,6 +131,12 @@ func NewProjectionAuthority(cfg ProjectionAuthorityConfig, snapshot SnapshotStor
 // ReadCandidate returns the exact WAL-confirmed scope for a live registration
 // and IAM decision. Nil with nil error is an authoritative denial.
 func (a *ProjectionAuthority) ReadCandidate(ctx context.Context, input ProjectionCandidateRequest) (*ProjectionCandidate, error) {
+	return a.readCandidate(ctx, input, nil)
+}
+
+func (a *ProjectionAuthority) readCandidate(ctx context.Context, input ProjectionCandidateRequest,
+	firstIntent projectionIntentReader,
+) (*ProjectionCandidate, error) {
 	if a == nil || ctx.Err() != nil {
 		return nil, vaultkv.ErrUnavailable
 	}
@@ -132,7 +147,10 @@ func (a *ProjectionAuthority) ReadCandidate(ctx context.Context, input Projectio
 	if _, known := a.vaultClients[input.Scope.ClientID]; !known {
 		return nil, nil
 	}
-	scope, err := a.readScope(ctx, request)
+	scope, err := a.readScope(ctx, request, firstIntent)
+	if firstIntent != nil && ctx.Err() == nil && errors.Is(err, store.ErrVaultHumanProjectionScopeNotEnrolled) {
+		return nil, err
+	}
 	if err != nil {
 		return projectionCandidateFailure(ctx, err)
 	}
@@ -151,7 +169,7 @@ func (a *ProjectionAuthority) ReadCandidate(ctx context.Context, input Projectio
 
 	// A mutation may close, a Config head may move, or a target may disappear
 	// while IAM is being read. Reconfirm the exact scope before returning it.
-	current, err := a.readScope(ctx, request)
+	current, err := a.readScope(ctx, request, nil)
 	if err != nil {
 		return projectionCandidateFailure(ctx, err)
 	}
@@ -160,6 +178,22 @@ func (a *ProjectionAuthority) ReadCandidate(ctx context.Context, input Projectio
 		return nil, vaultkv.ErrUnavailable
 	}
 	return &candidate, nil
+}
+
+func (a *ProjectionAuthority) humanProjectionIntentReader(enrollment ProjectionIntentEnrollment) projectionIntentReader {
+	// The same pointer must serve both contracts. Each separate source keeps
+	// its own admission and WAL confirmation.
+	source, ok := a.humanProjection.(humanProjectionIntentStore)
+	if !ok || reflect.ValueOf(source).Kind() != reflect.Pointer || source != a.store {
+		return nil
+	}
+	scope := humanProjectionStoreScope(enrollment)
+	return func(ctx context.Context, address store.Address, kind, itemID, intentID string) (store.VaultGrantIntent, error) {
+		if address != scope.Address {
+			return store.VaultGrantIntent{}, vaultkv.ErrUnavailable
+		}
+		return source.ReadVaultHumanProjectionGrantIntent(ctx, enrollment.PrimaryClientID, scope, kind, itemID, intentID)
+	}
 }
 
 func projectionCandidateFailure(ctx context.Context, err error) (*ProjectionCandidate, error) {
@@ -194,14 +228,17 @@ func (q ProjectionCandidateRequest) grantSelector() (vaultkv.GrantRequest, bool)
 	return request, valid
 }
 
-func (a *ProjectionAuthority) readScope(ctx context.Context, request vaultkv.GrantRequest) (Scope, error) {
+func (a *ProjectionAuthority) readScope(ctx context.Context, request vaultkv.GrantRequest, readIntent projectionIntentReader) (Scope, error) {
 	target := request.Target
 	address := store.Address{AccountID: target.AccountID, ProjectID: target.ProjectID,
 		ApplicationID: target.ApplicationID, EnvironmentID: target.EnvironmentID}
 	var source string
 	var err error
 	if isScopeMutation(request.Purpose) {
-		source, err = a.readCandidateIntent(ctx, &request, address)
+		if readIntent == nil {
+			readIntent = a.store.ReadVaultGrantIntent
+		}
+		source, err = a.readCandidateIntent(ctx, &request, address, readIntent)
 	} else {
 		source, err = a.readCandidateItem(ctx, &request, address)
 	}
@@ -243,9 +280,11 @@ func (a *ProjectionAuthority) readCandidateItem(ctx context.Context, request *va
 	return item.SourceVersion, nil
 }
 
-func (a *ProjectionAuthority) readCandidateIntent(ctx context.Context, request *vaultkv.GrantRequest, address store.Address) (string, error) {
+func (a *ProjectionAuthority) readCandidateIntent(ctx context.Context, request *vaultkv.GrantRequest, address store.Address,
+	readIntent projectionIntentReader,
+) (string, error) {
 	target, actor := request.Target, request.Access.Actor
-	fact, err := a.store.ReadVaultGrantIntent(ctx, address, string(target.Kind), target.ResourceID, request.Access.IntentID)
+	fact, err := readIntent(ctx, address, string(target.Kind), target.ResourceID, request.Access.IntentID)
 	if err != nil {
 		return "", err
 	}

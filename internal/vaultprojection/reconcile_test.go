@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -56,6 +58,161 @@ func TestReconcileProjectionUpdatesExactNativeRulesInOrder(t *testing.T) {
 	if err != nil || proof.Revision != "2" || proof.Digest != second.Digest {
 		t.Fatalf("new rule proof = %+v, %v", proof, err)
 	}
+}
+
+func TestProtectedAppliedCandidateBracketsNativeReadAndFreshAuthorization(t *testing.T) {
+	const opening, closing, flush, profile, alias, policy = "opening candidate", "fresh candidate", "journal", "profile", "alias", "policy"
+	ready := []string{opening, profile, alias, policy, closing, flush}
+	for _, tc := range []struct {
+		name                         string
+		waitsForWAL, deny            bool
+		cancelOpening, cancelClosing bool
+		missingCapability            bool
+		beforeClosing, duringNative  func(*reconcileTestJournal)
+		observeErr, confirmErr       error
+		wantSteps                    []string
+	}{
+		{name: "passive opening head reused", wantSteps: ready},
+		{name: "active opening fallback after authorization", waitsForWAL: true, wantSteps: []string{opening, flush, profile, alias, policy, closing, flush}},
+		{name: "denied candidate", waitsForWAL: true, deny: true, observeErr: ErrProjectionUnavailable, wantSteps: []string{opening}},
+		{name: "canceled during opening candidate", waitsForWAL: true, cancelOpening: true, observeErr: ErrProjectionUnavailable, wantSteps: []string{opening}},
+		{name: "native ACL lacks exact capability", missingCapability: true, observeErr: ErrProjectionNotReady,
+			wantSteps: []string{opening, profile, alias, policy}},
+		{name: "new revision with the same digest during native read", duringNative: func(j *reconcileTestJournal) { j.revision.Number++ },
+			confirmErr: ErrProjectionNotReady, wantSteps: ready},
+		{name: "new revision with the same digest during fresh candidate", beforeClosing: func(j *reconcileTestJournal) { j.revision.Number++ },
+			confirmErr: ErrProjectionNotReady, wantSteps: ready},
+		{name: "different digest during fresh candidate", beforeClosing: func(j *reconcileTestJournal) { j.revision.Digest = journalTestDigest("b") },
+			confirmErr: ErrProjectionNotReady, wantSteps: ready},
+		{name: "pending during fresh candidate", beforeClosing: func(j *reconcileTestJournal) { j.pending = true },
+			confirmErr: ErrProjectionNotReady, wantSteps: ready},
+		{name: "disabled during fresh candidate", beforeClosing: func(j *reconcileTestJournal) { j.disabled = true },
+			confirmErr: ErrProjectionNotReady, wantSteps: ready},
+		{name: "canceled during closing journal confirmation", cancelClosing: true, confirmErr: ErrProjectionNotReady, wantSteps: ready},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				key, journal, native, source, reconciler := projectionFixture(t)
+				rule := vaultgrant.ACLProfile{Path: firstRulePath, Capability: "read"}
+				source.rules = []vaultgrant.ACLProfile{rule}
+				initial, err := reconciler.Reconcile(ctx, key)
+				if err != nil {
+					t.Fatal(err)
+				}
+				started, release, finished := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				steps := make([]string, 0, 7)
+				reader := reconciler.reader
+				reader.journal = protectedCandidateTestJournal{
+					read: func(ctx context.Context, got ProjectionKey) (Revision, error) {
+						if got != key {
+							t.Errorf("active journal key = %+v, want %+v", got, key)
+						}
+						steps = append(steps, flush)
+						if tc.cancelClosing {
+							cancel()
+						}
+						return journal.ReadApplied(ctx, got)
+					},
+					prefetch: func(ctx context.Context, got ProjectionKey) (Revision, error) {
+						defer close(finished)
+						if got != key {
+							t.Errorf("passive journal key = %+v, want %+v", got, key)
+						}
+						close(started)
+						select {
+						case <-release:
+							return initial, nil
+						case <-ctx.Done():
+							return Revision{}, ctx.Err()
+						}
+					},
+				}
+				reader.native = protectedCandidateTestNative{NativeReader: native, onProfile: func() { steps = append(steps, profile) },
+					onAlias: func() { steps = append(steps, alias) }}
+				native.afterRead = func() {
+					steps = append(steps, policy)
+					if tc.duringNative != nil {
+						tc.duringNative(journal)
+					}
+				}
+				observed, err := reader.ObserveProtectedAppliedCandidate(ctx, key.InstallationID, key.ProfileDigest, key.SubjectID, func() (vaultgrant.ACLProfile, bool) {
+					steps = append(steps, opening)
+					select {
+					case <-started:
+					case <-ctx.Done():
+						t.Error("passive journal read did not start during opening authorization")
+						return vaultgrant.ACLProfile{}, false
+					}
+					if !tc.waitsForWAL {
+						close(release)
+						synctest.Wait()
+					}
+					if tc.cancelOpening {
+						cancel()
+					}
+					if tc.missingCapability {
+						rule.Capability = "update"
+					}
+					return rule, !tc.deny
+				})
+				if !errors.Is(err, tc.observeErr) {
+					t.Fatalf("observation error = %v, want %v", err, tc.observeErr)
+				}
+				select {
+				case <-finished:
+				default:
+					t.Fatal("observation returned before the passive journal read stopped")
+				}
+				if err == nil {
+					want := vaultgrant.AppliedProjection{Revision: strconv.FormatInt(initial.Number, 10), Digest: initial.Digest}
+					if observed != want {
+						t.Fatalf("observed = %+v, want %+v", observed, want)
+					}
+					steps = append(steps, closing)
+					if tc.beforeClosing != nil {
+						tc.beforeClosing(journal)
+					}
+					if err := reader.ConfirmAppliedCandidate(ctx, key.InstallationID, key.ProfileDigest, key.SubjectID, observed); !errors.Is(err, tc.confirmErr) {
+						t.Fatalf("closing error = %v, want %v", err, tc.confirmErr)
+					}
+				} else if observed != (vaultgrant.AppliedProjection{}) {
+					t.Fatalf("failed observation returned %+v", observed)
+				}
+				if !slices.Equal(steps, tc.wantSteps) {
+					t.Fatalf("read order = %v, want %v", steps, tc.wantSteps)
+				}
+			})
+		})
+	}
+}
+
+type protectedCandidateTestJournal struct {
+	read, prefetch func(context.Context, ProjectionKey) (Revision, error)
+}
+
+func (j protectedCandidateTestJournal) ReadApplied(ctx context.Context, key ProjectionKey) (Revision, error) {
+	return j.read(ctx, key)
+}
+
+func (j protectedCandidateTestJournal) ReadAppliedWithoutLocalFlush(ctx context.Context, key ProjectionKey) (Revision, error) {
+	return j.prefetch(ctx, key)
+}
+
+type protectedCandidateTestNative struct {
+	NativeReader
+	onProfile, onAlias func()
+}
+
+func (n protectedCandidateTestNative) VerifyProfile(ctx context.Context) error {
+	n.onProfile()
+	return n.NativeReader.VerifyProfile(ctx)
+}
+
+func (n protectedCandidateTestNative) ReadSubject(ctx context.Context, subject string) (VaultSubject, bool, error) {
+	n.onAlias()
+	return n.NativeReader.ReadSubject(ctx, subject)
 }
 
 func TestReconcileOpenBaoEnablesCASOnMatchingPolicy(t *testing.T) {

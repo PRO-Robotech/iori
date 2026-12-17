@@ -21,30 +21,44 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 	const caller = "spiffe://test.example/iori/role-reader"
 	const audience = "iori-projection-proof"
 	for _, test := range []struct {
-		name        string
-		authority   string
-		unconfirmed bool
-		pending     bool
-		foreignPeer bool
-		atDeadline  bool
-		wantChecks  int32
+		name          string
+		authority     string
+		unconfirmed   bool
+		pending       bool
+		foreignPeer   bool
+		atDeadline    bool
+		cancelAtClose bool
+		wantChecks    int32
+		wantReads     int32
+		wantConfirm   int32
 	}{
-		{name: "exact proof", wantChecks: 2},
-		{name: "signed response at deadline", atDeadline: true, wantChecks: 2},
-		{name: "revoked during read-back", authority: "revoked", wantChecks: 2},
+		{name: "exact proof", wantChecks: 2, wantReads: 1, wantConfirm: 1},
+		{name: "signed response at deadline", atDeadline: true, wantChecks: 2, wantReads: 1, wantConfirm: 1},
+		{name: "revoked during read-back", authority: "revoked", wantChecks: 2, wantReads: 1},
+		{name: "reused result changes during recheck", authority: "drift", wantChecks: 2, wantReads: 1},
 		{name: "mismatched source", authority: "mismatch", wantChecks: 1},
-		{name: "unconfirmed ACL", unconfirmed: true, wantChecks: 1},
-		{name: "ACL became pending during final IAM check", pending: true, wantChecks: 2},
+		{name: "unconfirmed ACL", unconfirmed: true, wantChecks: 1, wantReads: 1},
+		{name: "ACL became pending during final IAM check", pending: true, wantChecks: 2, wantReads: 1, wantConfirm: 1},
+		{name: "canceled after matching final journal read", cancelAtClose: true, wantChecks: 2, wantReads: 1, wantConfirm: 1},
 		{name: "foreign peer", foreignPeer: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			var checks atomic.Int32
+			var checks, reads, confirms atomic.Int32
 			var pending atomic.Bool
 			var proofContext context.Context
+			var cancelRequest context.CancelFunc
+			var opening *ProjectionCandidate
 			candidate := projectionCandidateFunc(func(_ context.Context, request ProjectionCandidateRequest) (*ProjectionCandidate, error) {
 				count := checks.Add(1)
+				if count == 2 && reads.Load() != 1 {
+					t.Error("fresh candidate checked before native read-back")
+				}
 				if test.authority == "revoked" && count == 2 {
 					return nil, nil
+				}
+				if test.authority == "drift" && count == 2 {
+					opening.RegistrationSourceVersion = "changed"
+					return opening, nil
 				}
 				if test.pending && count == 2 {
 					pending.Store(true)
@@ -58,10 +72,15 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 				if test.authority == "mismatch" {
 					result.ACL.Path += "/foreign"
 				}
+				opening = result
 				return result, nil
 			})
 			want := AppliedProjection{Revision: "14", Digest: issuerTestDigest("current native projection")}
 			applied := projectionAppliedFuncs{read: func(_ context.Context, installation, profile, subject string, acl ACLProfile) (AppliedProjection, error) {
+				reads.Add(1)
+				if checks.Load() != 1 {
+					t.Error("native read-back did not follow the first candidate check")
+				}
 				if installation != scope.InstallationID || profile != scope.VaultProfileDigest || subject != scope.SubjectID || acl != scope.ACL {
 					t.Error("native proof received mismatched canonical ACL")
 				}
@@ -70,11 +89,18 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 				}
 				return want, nil
 			}, confirm: func(ctx context.Context, installation, profile, subject string, observed AppliedProjection) error {
+				confirms.Add(1)
+				if checks.Load() != 2 || reads.Load() != 1 {
+					t.Error("final journal confirmation did not follow the fresh candidate check")
+				}
 				if installation != scope.InstallationID || profile != scope.VaultProfileDigest || subject != scope.SubjectID || observed != want {
 					t.Error("final journal read received mismatched revision")
 				}
 				if pending.Load() {
 					return vaultkv.ErrUnavailable
+				}
+				if test.cancelAtClose {
+					cancelRequest()
 				}
 				proofContext = ctx
 				return nil
@@ -88,9 +114,8 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			serve := h.ServeHTTP
+			var checkedDeadline bool
 			if test.atDeadline {
-				var checkedDeadline bool
 				h.(*protectedProjectionHandler).responseNow = func() time.Time {
 					checkedDeadline = true
 					deadline, ok := proofContext.Deadline()
@@ -99,21 +124,29 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 					}
 					return deadline
 				}
-				serve = func(w http.ResponseWriter, r *http.Request) {
-					response := httptest.NewRecorder()
-					h.ServeHTTP(response, r)
-					if !checkedDeadline {
-						t.Error("signed response did not reach its deadline check")
-					}
+			}
+			serve := func(w http.ResponseWriter, r *http.Request) {
+				if test.cancelAtClose {
+					ctx, cancel := context.WithCancel(r.Context())
+					defer cancel()
+					cancelRequest = cancel
+					r = r.WithContext(ctx)
+				}
+				response := httptest.NewRecorder()
+				h.ServeHTTP(response, r)
+				if test.atDeadline && !checkedDeadline {
+					t.Error("signed response did not reach its deadline check")
+				}
+				if test.name != "exact proof" && !test.foreignPeer {
 					if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 ||
 						response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Content-Type") != "" {
-						t.Errorf("expected an empty, non-cacheable 503 at the deadline, got status %d, body length %d, cache control %q, content type %q",
+						t.Errorf("expected an empty, non-cacheable 503, got status %d, body length %d, cache control %q, content type %q",
 							response.Code, response.Body.Len(), response.Header().Get("Cache-Control"), response.Header().Get("Content-Type"))
 					}
-					maps.Copy(w.Header(), response.Header())
-					w.WriteHeader(response.Code)
-					_, _ = w.Write(response.Body.Bytes())
 				}
+				maps.Copy(w.Header(), response.Header())
+				w.WriteHeader(response.Code)
+				_, _ = w.Write(response.Body.Bytes())
 			}
 			config := roleOwnerTestTLS(t, serve)
 			client, err := NewProtectedProjectionOwner(scope.InstallationID, caller, scope.VaultProfileDigest, audience, f.config.RoleKey, config)
@@ -131,6 +164,10 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 			if count := checks.Load(); count != test.wantChecks {
 				t.Fatalf("candidate authority called %d times, wanted %d", count, test.wantChecks)
 			}
+			if reads.Load() != test.wantReads || confirms.Load() != test.wantConfirm {
+				t.Fatalf("native reads and journal confirmations = %d, %d; want %d, %d",
+					reads.Load(), confirms.Load(), test.wantReads, test.wantConfirm)
+			}
 		})
 	}
 }
@@ -146,7 +183,11 @@ type projectionAppliedFuncs struct {
 	confirm func(context.Context, string, string, string, AppliedProjection) error
 }
 
-func (f projectionAppliedFuncs) ReadAppliedCandidate(ctx context.Context, installation, profile, subject string, acl ACLProfile) (AppliedProjection, error) {
+func (f projectionAppliedFuncs) ObserveProtectedAppliedCandidate(ctx context.Context, installation, profile, subject string, authorize func() (ACLProfile, bool)) (AppliedProjection, error) {
+	acl, ok := authorize()
+	if !ok {
+		return AppliedProjection{}, vaultkv.ErrUnavailable
+	}
 	return f.read(ctx, installation, profile, subject, acl)
 }
 

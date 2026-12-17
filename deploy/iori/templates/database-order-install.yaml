@@ -1,5 +1,5 @@
 {{- define "iori.databaseOrderCertificateSecret" -}}
-{{- printf "tls-iori-postgres-%s" (. | trimPrefix "iori_" | replace "_" "-") -}}
+{{- include "iori.baoCertificateSecret" (printf "iori-postgres-%s" (. | trimPrefix "iori_" | replace "_" "-")) -}}
 {{- end -}}
 
 {{- define "iori.databaseOrderKindTarget" -}}

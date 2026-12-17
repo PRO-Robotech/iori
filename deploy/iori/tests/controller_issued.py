@@ -87,7 +87,7 @@ def install_public_inputs(documents):
                "metadata": {"name": "iori-postgres", "namespace": NAMESPACE}, "spec": {
                    "bootstrap": {"initdb": {"database": "iori", "owner": "iori_migrate", "secret": {"name": "iori-cnpg-owner"}}},
                    "certificates": {"clientCASecret": "iori-postgres-ca", "serverCASecret": "iori-postgres-ca",
-                                    "serverTLSSecret": "tls-iori-postgres-server", "replicationTLSSecret": "tls-iori-postgres-replication"},
+                                    "serverTLSSecret": "tls-iori-postgres-server", "replicationTLSSecret": "tls-iori-postgres-replication-client"},
                    "managed": {"roles": [
                        {"name": role, "login": True, "disablePassword": True, "inRoles": [group]}
                        for role, group in (("iori_api", "iori_runtime"), ("iori_workload_fence", "iori_workload_fence_runtime"),

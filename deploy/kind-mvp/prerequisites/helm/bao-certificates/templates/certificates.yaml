@@ -71,6 +71,15 @@
     {{- end -}}
   {{- end -}}
 {{- end -}}
+{{- $secretNames := dict -}}
+{{- range $role := $roles -}}
+  {{- $cert := get $profile.certificates $role -}}
+  {{- $secret := $cert.secretName | default (printf "tls-%s" $role) -}}
+  {{- if eq $namespace "prt-iori" -}}
+    {{- $secret = $cert.certificateName -}}
+  {{- end -}}
+  {{- $_ := set $secretNames $role $secret -}}
+{{- end -}}
 {{- $bundles := dict -}}
 {{- $bundleKeys := dict "openbao-ca" (list "ca.crt") "openbao-pki" $pkiKeys -}}
 {{- if eq $namespace "prt-openbao" -}}
@@ -223,7 +232,7 @@ metadata:
   name: {{ $certificate.certificateName }}
   namespace: {{ $namespace }}
 spec:
-  secretName: {{ $certificate.secretName | default (printf "tls-%s" $role) }}
+  secretName: {{ get $secretNames $role }}
   {{- if hasSuffix "-postgres" $certificate.authority }}
   secretTemplate:
     labels:
@@ -389,7 +398,7 @@ spec:
                     {{- end }}
               {{- range $role := $roles }}
               - secret:
-                  name: {{ (get $profile.certificates $role).secretName | default (printf "tls-%s" $role) }}
+                  name: {{ get $secretNames $role }}
                   items:
                     - key: tls.crt
                       path: {{ $role }}.crt

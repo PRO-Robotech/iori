@@ -55,7 +55,7 @@
   {{- $readbackFiles := deepCopy $files }}
   {{- range $stem, $role := (include "iori.apiBaoLeaves" . | fromJson) }}
     {{- range $suffix := list ".key" ".crt" }}
-      {{- $_ := set $readbackFiles (printf "%s%s" $stem $suffix) (printf "tls-%s%s" $role $suffix) }}
+      {{- $_ := set $readbackFiles (printf "%s%s" $stem $suffix) (printf "%s%s" (include "iori.baoCertificateSecret" $role) $suffix) }}
     {{- end }}
   {{- end }}
   {{- range $file, $role := (include "iori.apiBaoAuthorities" . | fromJson) }}

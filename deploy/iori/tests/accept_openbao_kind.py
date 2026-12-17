@@ -193,7 +193,11 @@ class AssignmentUnavailable(AcceptanceFailure):
 
 
 class ConfirmationUnavailable(AcceptanceFailure):
-    """Only an interrupted Iori confirmation with a durable Kaname version."""
+    """An interrupted registration has one exact, locally saved reservation."""
+
+
+class ChildRegistrationServerError(ConfirmationUnavailable):
+    """A Kaname 500 permits a single diagnostic replay of the original child."""
 
 
 class RevisionUnavailable(AcceptanceFailure):
@@ -243,8 +247,15 @@ def check_registration_failure(lines, intent):
     temporary = ((status, phase) in {(b"0", b"transport"), (b"200", b"body")}
                  or status in {b"502", b"503", b"504"} and phase in {b"body", b"response"})
     expected = (lines[1] == b"Iori mutation outcome is unknown" or
+                ((status, phase) == (b"0", b"transport") and lines[1] == b"Iori request transport is unavailable") or
                 (status == b"503" and phase == b"response" and lines[1] == REVISION_DEPENDENCY_UNAVAILABLE))
-    if permitted and action == b"confirm" and retry == b"true" and temporary and expected:
+    if action == b"register":
+        temporary = temporary or (status, phase) == (b"500", b"response")
+        expected = lines[1] == b"Iori mutation outcome is unknown" or (
+            (status, phase) == (b"0", b"transport") and lines[1] == b"Iori request transport is unavailable")
+    if permitted and retry == b"true" and temporary and expected:
+        if action == b"register" and status == b"500":
+            raise ChildRegistrationServerError(message)
         raise ConfirmationUnavailable(message)
     raise AcceptanceFailure(message)
 
@@ -572,8 +583,34 @@ def web_spec(image):
     }]}
 
 
+# Pin the public names, peers and signing roles. The local test derives this
+# digest from both packaged inventories. Installed acceptance needs no YAML parser.
+CERTIFICATE_BINDINGS_SHA256 = "b5a0e349e5d7a652b887c6212f9010daf70421f9ad7901300f2bd4970cb5f511"
+
+
+def certificate_bindings_digest(items):
+    records = []
+    for obj in items:
+        kind, meta, spec = obj["kind"], obj["metadata"], obj["spec"]
+        if kind == "Issuer":
+            if "vault" in spec:
+                vault = spec["vault"]
+                auth = vault["auth"]["kubernetes"]
+                identity = (vault["path"], auth["mountPath"], auth["role"], auth["serviceAccountRef"]["name"])
+            else:
+                identity = (sorted(spec), spec.get("ca", {}).get("secretName"))
+        else:
+            identity = (spec["issuerRef"]["name"], spec["secretName"], spec.get("isCA", False),
+                        spec.get("commonName", ""), sorted(spec.get("usages", ())),
+                        sorted(spec.get("dnsNames", ())), sorted(spec.get("ipAddresses", ())),
+                        sorted(spec.get("uris", ())), sorted(spec.get("emailAddresses", ())))
+        records.append((meta["namespace"], kind, meta["name"], identity))
+    data = json.dumps(sorted(records), separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
 def verify_installed_certificates(items):
-    counts = {"prt-iori": 33, "prt-kaname": 11, "prt-openbao": 4, "prt-envoy": 4,
+    counts = {"prt-iori": 33, "prt-kaname": 10, "prt-openbao": 4, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
     issuers, references, leaves, outputs = set(), set(), set(), set()
     for obj in items:
@@ -588,6 +625,8 @@ def verify_installed_certificates(items):
             issuers.add((ns, name))
             continue
         require(obj["kind"] == "Certificate", "unexpected PKI resource")
+        if ns == "prt-iori":
+            require(spec["secretName"] == name, f"{ns}/{name} does not own its namesake Secret")
         counts[ns] -= 1
         ref = spec["issuerRef"]
         require(ref.get("kind", "Issuer") == "Issuer" and ref.get("group", "cert-manager.io") == "cert-manager.io",
@@ -605,8 +644,10 @@ def verify_installed_certificates(items):
             require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
             role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
-    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 60 and issuers == references,
+    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 59 and issuers == references,
             "unexpected certificate, output or issuer inventory")
+    require(len(items) == 118 and certificate_bindings_digest(items) == CERTIFICATE_BINDINGS_SHA256,
+            "installed certificate identities, signing roles or output names differ from the Kind package")
 
 
 class Acceptance:
@@ -671,6 +712,7 @@ class Acceptance:
                    else "register the second environment")
         deadline = time.monotonic() + REGISTRATION_BUDGET
         expired = "registration exceeded its time budget"
+        server_error_seen = False
         for attempt in range(len(REGISTRATION_DELAYS) + 1):
             self.ensure_sign_in(console, PORTALS, deadline=deadline)
             console.command("resume", "--intent-file", intent, timeout=min(15, seconds_left(deadline, expired)))
@@ -678,6 +720,9 @@ class Acceptance:
                 result = console.reply(timeout=seconds_left(deadline, expired), notices=COMMAND_NOTICE,
                                        registration_intent=intent)
             except ConfirmationUnavailable as error:
+                if isinstance(error, ChildRegistrationServerError):
+                    require(not server_error_seen, "Kaname returned HTTP 500 again for the same reservation")
+                    server_error_seen = True
                 if attempt == len(REGISTRATION_DELAYS):
                     raise AcceptanceFailure("registration remained unavailable after three resumes") from None
                 delay = REGISTRATION_DELAYS[attempt]
@@ -737,7 +782,7 @@ class Acceptance:
         expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
         require(len(releases) == 43 and actual == expected, "expected release inventory is not deployed")
-        self.phase("verify 60 ready certificates and issuers, including 33 in prt-iori")
+        self.phase("verify 59 ready certificates and issuers, including 33 in prt-iori")
         verify_installed_certificates(self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"])
 
         with ExitStack() as stack:
