@@ -166,13 +166,15 @@ func (j *postgresJournalReader) readApplied(ctx context.Context, key ProjectionK
 		return Revision{}, ErrProjectionUnavailable
 	}
 	withWAL := store.WithWAL
+	query := `SELECT revision, digest, false FROM iori_vault_projection.read_applied($1, $2, $3)`
 	if flushLocal {
 		withWAL = store.WithWALLocalFlush
+		query = `SELECT revision, digest, pending FROM iori_vault_projection.read_head($1, $2, $3)`
 	}
 	var current Revision
+	var pending bool
 	err := withWAL(ctx, j.pool, j.authority, pgx.ReadCommitted, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		const query = `SELECT revision, digest FROM iori_vault_projection.read_applied($1, $2, $3)`
-		err := tx.QueryRow(ctx, query, key.InstallationID, key.ProfileDigest, key.SubjectID).Scan(&current.Number, &current.Digest)
+		err := tx.QueryRow(ctx, query, key.InstallationID, key.ProfileDigest, key.SubjectID).Scan(&current.Number, &current.Digest, &pending)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return true, nil
 		}
@@ -180,6 +182,12 @@ func (j *postgresJournalReader) readApplied(ctx context.Context, key ProjectionK
 	})
 	if err != nil {
 		return Revision{}, ErrProjectionUnavailable
+	}
+	if pending {
+		if current != (Revision{}) {
+			return Revision{}, ErrProjectionUnavailable
+		}
+		return Revision{}, errors.Join(ErrProjectionNotReady, ErrProjectionPending)
 	}
 	if current == (Revision{}) {
 		return Revision{}, ErrProjectionNotReady

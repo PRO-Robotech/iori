@@ -8,6 +8,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/PRO-Robotech/corelib/pagetoken"
 	"google.golang.org/grpc/codes"
@@ -210,7 +211,7 @@ func (s *Service) readScopedVaultItem(ctx context.Context, item store.VaultItem,
 }
 
 func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaultKind, item store.VaultItem, rpc string) (map[string]string, error) {
-	admit := func(visibleRelation string) error {
+	admit := func(ctx context.Context, visibleRelation string) error {
 		if kind.name == "config" {
 			if err := s.checkAccess(ctx, caller, kind.object(item.ID), kind.read, ""); err != nil {
 				return err
@@ -223,7 +224,7 @@ func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaul
 	if kind.name == "config" {
 		visibleRelation = kind.read
 	}
-	if err := admit(visibleRelation); err != nil {
+	if err := admit(ctx, visibleRelation); err != nil {
 		return nil, err
 	}
 	if err := s.chargeRequest(ctx, caller, item.Address, false); err != nil {
@@ -240,13 +241,39 @@ func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaul
 	}
 	scope := vaultkv.Access{Actor: caller.actor, RPC: rpc, RegistrationSourceVersion: sourceVersion}
 	values, err := s.vault.transport.Read(ctx, scope, target)
+	if err == vaultkv.ErrConfigACLNotApplied && kind == configKind && strings.HasPrefix(caller.actor.SubjectID, "user:") {
+		// A fresh transport call creates its own attempt and proof challenge
+		// before dispatch. Keep this wait within the original request.
+		wait, finish := context.WithTimeout(ctx, 7*time.Second)
+		defer finish()
+		for _, delay := range [...]time.Duration{300 * time.Millisecond, 700 * time.Millisecond, time.Second, 2 * time.Second} {
+			select {
+			case <-wait.Done():
+				return nil, apierror.Dependency()
+			case <-time.After(delay):
+			}
+			if wait.Err() != nil {
+				return nil, apierror.Dependency()
+			}
+			if err := s.confirmVaultReadVersion(wait, kind, item); err != nil {
+				return nil, err
+			}
+			if err := admit(wait, ""); err != nil {
+				return nil, err
+			}
+			values, err = s.vault.transport.Read(wait, scope, target)
+			if err != vaultkv.ErrConfigACLNotApplied {
+				break
+			}
+		}
+	}
 	if err != nil {
 		return nil, vaultOperationError(err)
 	}
 	if len(values) == 0 || !slices.Equal(slices.Sorted(maps.Keys(values)), item.Keys) {
 		return nil, apierror.Dependency()
 	}
-	if err := admit(""); err != nil {
+	if err := admit(ctx, ""); err != nil {
 		return nil, err
 	}
 	actorKind, _, _ := strings.Cut(caller.actor.SubjectID, ":")
@@ -258,19 +285,26 @@ func (s *Service) readVaultValues(ctx context.Context, caller attempt, kind vaul
 	if err != nil {
 		return nil, storageError(err)
 	}
-	if err := admit(""); err != nil {
+	if err := admit(ctx, ""); err != nil {
 		return nil, err
 	}
+	if err := s.confirmVaultReadVersion(ctx, kind, item); err != nil {
+		return nil, err
+	}
+	return values, nil
+}
+
+func (s *Service) confirmVaultReadVersion(ctx context.Context, kind vaultKind, item store.VaultItem) error {
 	version := item.Version
 	if kind.name == "config" {
 		version = 0
 	}
 	current, err := s.readScopedVaultItem(ctx, item, version)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	if current.Version != item.Version || current.Path != item.Path || !slices.Equal(current.Keys, item.Keys) {
-		return nil, apierror.Dependency()
+		return apierror.Dependency()
 	}
-	return values, nil
+	return nil
 }

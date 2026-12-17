@@ -232,17 +232,18 @@ func TestProtectedHumanProjectionRecordsFirstFailure(t *testing.T) {
 		name, reason                                              string
 		headErr, identityErr, policyErr, wantErr                  error
 		invalidPolicy, wrongDigest, missingCapability, cancelOpen bool
+		wantWaiting                                               bool
 	}{
 		{name: "journal unavailable", reason: "journal_unavailable", headErr: backendErr, wantErr: backendErr},
 		{name: "no applied head", reason: "head_not_applied", headErr: ErrProjectionNotReady, wantErr: ErrProjectionNotReady},
-		{name: "pending head", reason: "head_not_applied", headErr: ErrProjectionPending, wantErr: ErrProjectionPending},
+		{name: "pending head", reason: "head_not_applied", headErr: ErrProjectionPending, wantErr: ErrProjectionPending, wantWaiting: true},
 		{name: "identity drift before policy read", reason: "identity_mismatch", identityErr: fmt.Errorf("%s: %w", private, errVaultMetadataDrift),
 			policyErr: backendErr, wantErr: ErrProjectionUnavailable},
 		{name: "identity check failed", reason: "identity_check_failed", identityErr: backendErr, wantErr: ErrProjectionUnavailable},
 		{name: "policy read failed", reason: "policy_read_failed", policyErr: backendErr, wantErr: ErrProjectionUnavailable},
 		{name: "policy malformed", reason: "policy_invalid", invalidPolicy: true, wantErr: ErrProjectionNotReady},
 		{name: "digest before capability", reason: "digest_mismatch", wrongDigest: true, missingCapability: true, wantErr: ErrProjectionNotReady},
-		{name: "capability missing", reason: "capability_missing", missingCapability: true, wantErr: ErrProjectionNotReady},
+		{name: "capability missing", reason: "capability_missing", missingCapability: true, wantErr: ErrProjectionNotReady, wantWaiting: true},
 		{name: "canceled before active read", reason: "request_ended", cancelOpen: true, wantErr: ErrProjectionUnavailable},
 		{name: "successful fallback"},
 	} {
@@ -297,6 +298,9 @@ func TestProtectedHumanProjectionRecordsFirstFailure(t *testing.T) {
 				})
 				if !errors.Is(err, tc.wantErr) || (err == nil) != proof.Valid() {
 					t.Fatalf("unexpected projection result for %s: %v", tc.name, err)
+				}
+				if errors.Is(err, vaultkv.ErrConfigACLNotApplied) != tc.wantWaiting {
+					t.Fatalf("unexpected waiting signal for %s: %v", tc.name, err)
 				}
 				if logs.Len() != 0 {
 					t.Fatal("reader wrote a diagnostic directly")

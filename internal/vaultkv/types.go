@@ -24,6 +24,10 @@ import (
 )
 
 var (
+	// ErrConfigACLNotApplied is returned before dispatch after the private
+	// owner confirms the candidate is authorized and its applied ACL is pending.
+	ErrConfigACLNotApplied = errors.New("Config read ACL not applied")
+
 	ErrInvalid          = errors.New("invalid Vault operation")
 	ErrUnavailable      = errors.New("Vault operation unavailable")
 	ErrPermissionDenied = errors.New("Vault grant denied")

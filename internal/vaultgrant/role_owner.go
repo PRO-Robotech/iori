@@ -80,6 +80,7 @@ type roleOwnerProof struct {
 	raw     string
 	compact jwsv1.Compact
 	claims  roleClaims
+	pending bool
 }
 
 // NewRoleOwner binds the installation, exchange caller, Vault profile and peer.
@@ -111,6 +112,9 @@ func newRoleOwner(installation, caller, profileDigest string, mode vaultkv.AuthM
 
 func (c *RoleOwner) ReadBackRole(ctx context.Context, request RoleRequest) (string, error) {
 	proof, err := c.readBackRole(ctx, request)
+	if proof.pending {
+		return "", vaultkv.ErrUnavailable
+	}
 	return proof.raw, err
 }
 
@@ -225,8 +229,19 @@ func parseRoleOwnerProof(raw string, request roleOwnerRequest, scope Scope, mode
 		target = &proof
 	}
 	compact, ok := jwsv1.DecodeBounded(raw, roleProofType(mode), maxEvidenceBytes, target)
+	pending := false
+	if !ok && mode == vaultkv.AuthProtectedOAuth &&
+		isHumanConfigRead(scope.SubjectID, scope.Kind, scope.RPC, scope.Purpose, scope.Operation) {
+		proof = protectedRoleClaims{}
+		compact, ok = jwsv1.DecodeBounded(raw, projectionPendingType, maxEvidenceBytes, &proof)
+		pending = ok
+	}
 	claims := proof.roleClaims
-	if !ok || !claims.matchesMode(mode) ||
+	validMode := claims.matchesMode(mode)
+	if pending {
+		validMode = claims.SV == 2 && claims.ProjectionRevision == "" && claims.ProjectionDigest == ""
+	}
+	if !ok || !validMode ||
 		claims.InstallationID != request.InstallationID || claims.AttemptID != request.AttemptID || claims.Caller != request.Caller ||
 		claims.MetadataHash != request.MetadataHash || claims.VaultProfileDigest != request.ProfileDigest ||
 		claims.StartedAtMS != request.StartedAtMS || claims.DeadlineMS != request.DeadlineMS || claims.VaultPath != scope.VaultPath ||
@@ -248,5 +263,5 @@ func parseRoleOwnerProof(raw string, request roleOwnerRequest, scope Scope, mode
 		claims.IssuedAt < observed.Unix() || claims.IssuedAt > now.Unix() || claims.NotBefore != claims.IssuedAt {
 		return roleOwnerProof{}, false
 	}
-	return roleOwnerProof{raw: raw, compact: compact, claims: claims}, true
+	return roleOwnerProof{raw: raw, compact: compact, claims: claims, pending: pending}, true
 }

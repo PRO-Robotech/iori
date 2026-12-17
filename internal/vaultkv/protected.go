@@ -109,6 +109,9 @@ func (c *Client) executeProtected(ctx context.Context, route Route, operation Pr
 		return nil, ErrUnavailable
 	}
 	if err != nil {
+		if err == ErrConfigACLNotApplied && operation.Request.Purpose == PurposeRead && operation.Request.Target.Kind == KindConfig {
+			return nil, err
+		}
 		return nil, operationFailure(err)
 	}
 	return decodeResponse(reply.StatusCode, route.Method, operation.Request.Operation, true, reply.Body)

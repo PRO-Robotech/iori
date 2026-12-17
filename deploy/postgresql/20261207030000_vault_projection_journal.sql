@@ -122,18 +122,40 @@ BEGIN
 END
 $read$;
 
+CREATE OR REPLACE FUNCTION iori_vault_projection.read_head(installation text, profile text, subject text)
+RETURNS TABLE(revision bigint, digest text, pending boolean)
+LANGUAGE plpgsql STRICT SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $read_head$
+BEGIN
+    PERFORM iori_vault_projection.require_durable_journal(false);
+    RETURN QUERY
+    SELECT CASE WHEN head.state = 'applied' THEN head.revision ELSE 0 END,
+           CASE WHEN head.state = 'applied' THEN head.projection_digest ELSE '' END,
+           head.state = 'pending'
+    FROM (
+        SELECT entry.revision, entry.projection_digest, entry.state
+        FROM iori_vault_projection.revisions AS entry
+        WHERE entry.installation_id = installation AND entry.profile_digest = profile AND entry.subject_id = subject
+        ORDER BY entry.revision DESC LIMIT 1
+    ) AS head WHERE head.state IN ('applied', 'pending');
+END
+$read_head$;
+
 REVOKE ALL ON SCHEMA iori_vault_projection FROM PUBLIC, iori_vault_projection_runtime, iori_vault_projection_reader;
 REVOKE ALL ON iori_vault_projection.revisions FROM PUBLIC, iori_vault_projection_runtime, iori_vault_projection_reader;
 REVOKE ALL ON FUNCTION iori_vault_projection.require_durable_journal(boolean),
     iori_vault_projection.begin_application(text, text, text, text, uuid),
     iori_vault_projection.finish_application(text, text, text, text, uuid, bigint, text),
-    iori_vault_projection.read_applied(text, text, text)
+    iori_vault_projection.read_applied(text, text, text),
+    iori_vault_projection.read_head(text, text, text)
     FROM PUBLIC, iori_vault_projection_runtime, iori_vault_projection_reader;
 GRANT USAGE ON SCHEMA iori_vault_projection TO iori_vault_projection_runtime, iori_vault_projection_reader;
 GRANT EXECUTE ON FUNCTION iori_vault_projection.begin_application(text, text, text, text, uuid),
     iori_vault_projection.finish_application(text, text, text, text, uuid, bigint, text)
     TO iori_vault_projection_runtime;
-GRANT EXECUTE ON FUNCTION iori_vault_projection.read_applied(text, text, text)
+GRANT EXECUTE ON FUNCTION iori_vault_projection.read_applied(text, text, text),
+    iori_vault_projection.read_head(text, text, text)
     TO iori_vault_projection_runtime, iori_vault_projection_reader;
 
 COMMIT;

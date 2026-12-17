@@ -55,6 +55,9 @@ const (
 	d5RuntimeDispatch   = "spiffe://runtime.test/iori-vault-dispatch"
 	d5RuntimeVaultKey   = "runtime-vault-key"
 	d5RuntimeForeignKey = "runtime-vault-foreign-key"
+	d5RuntimeUser       = "runtime-reader"
+	d5RuntimePortal     = "runtime-portal"
+	d5RuntimeVaultUser  = "runtime-vault-portal"
 	d5RuntimeValue      = "d5-controlled-config-v1"
 	d5RuntimeUpdated    = "d5-controlled-config-v2"
 )
@@ -109,7 +112,11 @@ func TestD5ProtectedVaultHTTPS(t *testing.T) {
 	changedBody := strings.Replace(updateBody, d5RuntimeUpdated, "d5-different-value-same-key", 1)
 	f.call(t, http.MethodPatch, path, changedBody, updateKey, f.kaname.vaultToken).
 		require(t, http.StatusConflict, "IDEMPOTENCY_CONFLICT")
-	f.readConfig(t, path, id, 2, d5RuntimeUpdated)
+	read := f.callAs(t, http.MethodGet, path+"?includeValues=true", "", "", f.kaname.humanPublicToken, f.kaname.humanVaultToken)
+	f.requireReadConfig(t, read, id, 2, d5RuntimeUpdated, "user:"+d5RuntimeUser, d5RuntimePortal)
+	if got := f.projection.humanReads.Load(); got != 4 {
+		t.Fatalf("human Config v2 should observe two pending ACLs, then one applied ACL at the API and one at the guard, got %d reads", got)
+	}
 
 	beforeVault, beforeAttempts := len(f.vault.observations()), f.attempts.count()
 	f.kaname.denyGuard.Store(true)
@@ -155,6 +162,7 @@ type d5ProtectedFixture struct {
 	registration *d5Registration
 	vault        *d5Vault
 	attempts     *d5AttemptLedger
+	projection   *d5Projection
 }
 
 func startD5ProtectedRuntime(t *testing.T) *d5ProtectedFixture {
@@ -178,7 +186,8 @@ func startD5ProtectedRuntime(t *testing.T) *d5ProtectedFixture {
 	references := newRuntimeReferences(t, &atomic.Bool{})
 	installation := references.owners.InstallationID
 	attempts := &d5AttemptLedger{seen: make(map[string]time.Time)}
-	upstream := &d5Vault{t: t, bearer: kaname.vaultToken, attempts: attempts, docs: make(map[string]map[string]string)}
+	upstream := &d5Vault{t: t, bearer: kaname.vaultToken, humanBearer: kaname.humanVaultToken,
+		attempts: attempts, docs: make(map[string]map[string]string)}
 	upstreamTLS := httptest.NewTLSServer(upstream)
 	t.Cleanup(upstreamTLS.Close)
 	vaultRoots := x509.NewCertPool()
@@ -193,7 +202,7 @@ func startD5ProtectedRuntime(t *testing.T) *d5ProtectedFixture {
 		KVMount: runtimeVaultKV, AuthMode: vaultkv.AuthProtectedOAuth}, Timeout: 3 * time.Second}
 	signing := vaultgrant.SigningKey{Issuer: "d5-runtime-iori", KeyID: "d5-runtime-proof", Key: signingKey}
 	const proofAudience = "d5-runtime-protected-route"
-	clientBindings := map[string]string{runtimeVaultClient: d5RuntimeVaultKey}
+	clientBindings := map[string]string{runtimeVaultClient: d5RuntimeVaultKey, d5RuntimePortal: d5RuntimeVaultUser}
 	profile := vaultgrant.Profile{InstallationID: installation, KVMount: runtimeVaultKV,
 		VaultProfileDigest: runtimeVaultHash("d5 runtime Vault profile"), VaultAudience: d5RuntimeVaultAud, AuthMode: vaultkv.AuthProtectedOAuth}
 	verifier, err := vaultgrant.NewProtectedProofVerifier(vaultgrant.ProtectedProofConfig{
@@ -232,6 +241,7 @@ func startD5ProtectedRuntime(t *testing.T) *d5ProtectedFixture {
 	ports := runtimePorts(t)
 	private := primary
 	private.Audience = runtimePrivate
+	private.PortalClientID = ""
 	cfg := Config{
 		Database: database, PublicKaname: primary, PrivateKaname: private, Controllers: runtimeProfiles{},
 		Registration: policy, AssignmentProof: fence, Preconditions: preconditions, Cursors: cursors, VaultKeys: keys,
@@ -273,7 +283,7 @@ func startD5ProtectedRuntime(t *testing.T) *d5ProtectedFixture {
 	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: runtimeRoots(apiCert)}}}
 	t.Cleanup(client.CloseIdleConnections)
 	return &d5ProtectedFixture{client: client, api: "https://" + ports[0], admin: admin,
-		kaname: kaname, registration: registration, vault: upstream, attempts: attempts}
+		kaname: kaname, registration: registration, vault: upstream, attempts: attempts, projection: projection}
 }
 
 type d5RegisteredItem struct{ id, source string }
@@ -318,8 +328,10 @@ func (f *d5ProtectedFixture) registerConfig(t *testing.T, id string) {
 
 type d5Kaname struct {
 	iamv1.UnimplementedInternalIAMServiceServer
+	iamv1.UnimplementedInternalSessionRevocationsServiceServer
 	registration                          *d5Registration
 	publicToken, vaultToken, foreignToken string
+	humanPublicToken, humanVaultToken     string
 	foreignChecks, guardDenials           atomic.Int32
 	denyGuard                             atomic.Bool
 }
@@ -332,9 +344,11 @@ func startD5Kaname(t *testing.T, registration *d5Registration) (*d5Kaname, acces
 	}
 	expiry := time.Now().Add(3 * time.Minute)
 	f := &d5Kaname{registration: registration,
-		publicToken:  d5SignedBearer(t, signingKey, expiry, runtimePublic, "runtime-caller", runtimeVaultClient),
-		vaultToken:   d5SignedBearer(t, signingKey, expiry, d5RuntimeVaultAud, "runtime-caller", d5RuntimeVaultKey),
-		foreignToken: d5SignedBearer(t, signingKey, expiry, d5RuntimeVaultAud, "runtime-foreign", d5RuntimeForeignKey),
+		publicToken:      d5SignedBearer(t, signingKey, expiry, runtimePublic, "runtime-caller", runtimeVaultClient),
+		vaultToken:       d5SignedBearer(t, signingKey, expiry, d5RuntimeVaultAud, "runtime-caller", d5RuntimeVaultKey),
+		foreignToken:     d5SignedBearer(t, signingKey, expiry, d5RuntimeVaultAud, "runtime-foreign", d5RuntimeForeignKey),
+		humanPublicToken: d5SignedBearer(t, signingKey, expiry, runtimePublic, d5RuntimeUser, d5RuntimePortal),
+		humanVaultToken:  d5SignedBearer(t, signingKey, expiry, d5RuntimeVaultAud, d5RuntimeUser, d5RuntimeVaultUser),
 	}
 	kanameCert := newRuntimeCert(t, x509.ExtKeyUsageServerAuth, "")
 	ioriCert := newRuntimeCert(t, x509.ExtKeyUsageClientAuth, "spiffe://runtime.test/api-kaname")
@@ -351,7 +365,8 @@ func startD5Kaname(t *testing.T, registration *d5Registration) (*d5Kaname, acces
 			return
 		}
 		token := r.PostForm.Get("token")
-		active := time.Now().Before(expiry) && (token == f.publicToken || token == f.vaultToken || token == f.foreignToken)
+		active := time.Now().Before(expiry) && (token == f.publicToken || token == f.vaultToken || token == f.foreignToken ||
+			token == f.humanPublicToken || token == f.humanVaultToken)
 		if active {
 			signingInput, signature, _ := strings.Cut(token, ".")
 			claims, signature, _ := strings.Cut(signature, ".")
@@ -374,6 +389,7 @@ func startD5Kaname(t *testing.T, registration *d5Registration) (*d5Kaname, acces
 	}
 	iam := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
 	iamv1.RegisterInternalIAMServiceServer(iam, f)
+	iamv1.RegisterInternalSessionRevocationsServiceServer(iam, f)
 	go func() { _ = iam.Serve(listener) }()
 	t.Cleanup(iam.Stop)
 
@@ -384,10 +400,14 @@ func startD5Kaname(t *testing.T, registration *d5Registration) (*d5Kaname, acces
 			ServiceAccountClients: clients, Timeout: time.Second}
 	}
 	primary := admission(ioriCert, runtimePublic, map[string]string{runtimeVaultClient: "runtime-caller"})
+	primary.PortalClientID = d5RuntimePortal
 	vaultClients := map[string]string{d5RuntimeVaultKey: "runtime-caller", d5RuntimeForeignKey: "runtime-foreign"}
 	vault := admission(vaultCert, d5RuntimeVaultAud, vaultClients)
 	vault.RequireDirectAudience = true
-	return f, primary, vault, admission(guardCert, d5RuntimeVaultAud, vaultClients)
+	vault.PortalClientID = d5RuntimeVaultUser
+	guard := admission(guardCert, d5RuntimeVaultAud, vaultClients)
+	guard.PortalClientID = d5RuntimeVaultUser
+	return f, primary, vault, guard
 }
 
 func d5SignedBearer(t *testing.T, key ed25519.PrivateKey, expiry time.Time, aud, subject, client string) string {
@@ -398,6 +418,15 @@ func d5SignedBearer(t *testing.T, key ed25519.PrivateKey, expiry time.Time, aud,
 		"kaname_sa_key_id": client, "kaname_external_id": client,
 		"kaname_active_account": runtimeAccount, "kaname_account_id": runtimeAccount,
 	}
+	if subject == d5RuntimeUser {
+		delete(claims, "kaname_sa_key_id")
+		delete(claims, "kaname_external_id")
+		delete(claims, "kaname_account_id")
+		claims["kaname_principal_type"] = "user"
+		claims["client_id"] = client
+		claims["acr"] = "2"
+		claims["auth_time"] = expiry.Add(-3 * time.Minute).Unix()
+	}
 	value, err := runtimeVaultJWS("EdDSA", "d5-runtime-kaname", "at+jwt", claims, func(input []byte) ([]byte, error) {
 		return ed25519.Sign(key, input), nil
 	})
@@ -407,8 +436,14 @@ func d5SignedBearer(t *testing.T, key ed25519.PrivateKey, expiry time.Time, aud,
 	return value
 }
 
+func (f *d5Kaname) IsRevoked(_ context.Context, req *iamv1.IsRevokedRequest) (*iamv1.IsRevokedResponse, error) {
+	jti := req.GetTokenJti()
+	return &iamv1.IsRevokedResponse{Revoked: jti != "d5-"+d5RuntimePortal && jti != "d5-"+d5RuntimeVaultUser}, nil
+}
+
 func (f *d5Kaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.CheckResponse, error) {
-	if req.GetSubjectId() != runtimeVaultSubject || req.GetConsistency() != iamv1.CheckRequest_HIGHER_CONSISTENCY || req.GetTraceId() == "" {
+	human := req.GetSubjectId() == "user:"+d5RuntimeUser
+	if (!human && req.GetSubjectId() != runtimeVaultSubject) || req.GetConsistency() != iamv1.CheckRequest_HIGHER_CONSISTENCY || req.GetTraceId() == "" {
 		return &iamv1.CheckResponse{}, nil
 	}
 	allowed := false
@@ -416,13 +451,15 @@ func (f *d5Kaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.C
 	case "project:" + runtimeProject:
 		allowed = req.GetRelation() == "v_get"
 	case "iori_environment:" + runtimeEnv:
-		allowed = req.GetRelation() == "v_readenvironment" || req.GetRelation() == "v_createconfig"
+		allowed = req.GetRelation() == "v_readenvironment" || (!human && req.GetRelation() == "v_createconfig")
 	default:
 		item := f.registration.item.Load()
 		if item != nil && req.GetObject() == "iori_config:"+item.id {
 			switch req.GetRelation() {
-			case "v_readconfig", "v_readconfigvalues", "v_updateconfig", "v_deleteconfig":
+			case "v_readconfig", "v_readconfigvalues":
 				allowed = true
+			case "v_updateconfig", "v_deleteconfig":
+				allowed = !human
 			}
 		}
 	}
@@ -437,15 +474,24 @@ func (f *d5Kaname) Check(ctx context.Context, req *iamv1.CheckRequest) (*iamv1.C
 	return &iamv1.CheckResponse{Allowed: allowed}, nil
 }
 
-type d5Projection struct{ installation, profileDigest string }
+type d5Projection struct {
+	installation, profileDigest string
+	humanReads                  atomic.Int32
+}
 
 func (p *d5Projection) ReadApplied(ctx context.Context, scope vaultgrant.Scope, digest string) (vaultgrant.AppliedProjection, error) {
+	human := scope.SubjectID == "user:"+d5RuntimeUser && scope.ClientID == d5RuntimeVaultUser &&
+		scope.RPC == ioriv1.ConfigService_Get_FullMethodName && scope.Version == "2"
+	serviceAccount := scope.SubjectID == runtimeVaultSubject && scope.ClientID == d5RuntimeVaultKey
 	if ctx.Err() != nil || scope.InstallationID != p.installation || scope.VaultProfileDigest != p.profileDigest ||
-		scope.VaultAudience != d5RuntimeVaultAud || scope.SubjectID != runtimeVaultSubject || scope.ClientID != d5RuntimeVaultKey ||
+		scope.VaultAudience != d5RuntimeVaultAud || (!serviceAccount && !human) ||
 		scope.AccountID != runtimeAccount || scope.ProjectID != runtimeProject || scope.ApplicationID != runtimeApp ||
 		scope.EnvironmentID != runtimeEnv || scope.Kind != "config" || len(scope.Authorizations) == 0 ||
 		!jwsv1.ValidJTI(scope.AttemptID) || len(digest) != 71 || !strings.HasPrefix(digest, "sha256:") {
 		return vaultgrant.AppliedProjection{}, errors.New("unexpected protected projection scope")
+	}
+	if human && p.humanReads.Add(1) <= 2 {
+		return vaultgrant.AppliedProjection{}, vaultkv.ErrConfigACLNotApplied
 	}
 	return vaultgrant.AppliedProjection{Revision: "9", Digest: runtimeVaultHash("d5 applied projection")}, nil
 }
@@ -480,6 +526,7 @@ type d5VaultObservation struct{ method, route, path, query string }
 type d5Vault struct {
 	t                  *testing.T
 	bearer             string
+	humanBearer        string
 	attempts           *d5AttemptLedger
 	mu                 sync.Mutex
 	docs               map[string]map[string]string
@@ -492,8 +539,10 @@ func (v *d5Vault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer v.mu.Unlock()
 	relative, mounted := strings.CutPrefix(r.URL.Path, "/v1/"+runtimeVaultKV+"/")
 	route, path, hasPath := strings.Cut(relative, "/")
+	vaultToken := r.Header.Values("X-Vault-Token")
+	humanRead := r.Method == http.MethodGet && route == "data" && slices.Equal(vaultToken, []string{v.humanBearer})
 	if !mounted || !hasPath || path == "" || r.TLS == nil || r.TLS.Version != tls.VersionTLS13 ||
-		!slices.Equal(r.Header.Values("X-Vault-Token"), []string{v.bearer}) ||
+		(!humanRead && !slices.Equal(vaultToken, []string{v.bearer})) ||
 		r.Header.Get("X-Vault-Namespace") != runtimeVaultNS || r.Header.Get(vaultpath.ProofHeader) != "" ||
 		r.Header.Get("Authorization") != "" || v.attempts.count() != len(v.log)+1 {
 		v.t.Error("Vault received an unconsumed or incorrectly scoped protected request")
@@ -589,11 +638,16 @@ type d5HTTPReply struct {
 
 func (f *d5ProtectedFixture) call(t *testing.T, method, path, body, key, vaultCredential string) d5HTTPReply {
 	t.Helper()
+	return f.callAs(t, method, path, body, key, f.kaname.publicToken, vaultCredential)
+}
+
+func (f *d5ProtectedFixture) callAs(t *testing.T, method, path, body, key, publicCredential, vaultCredential string) d5HTTPReply {
+	t.Helper()
 	req, err := http.NewRequestWithContext(t.Context(), method, f.api+path, strings.NewReader(body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer "+f.kaname.publicToken)
+	req.Header.Set("Authorization", "Bearer "+publicCredential)
 	if vaultCredential != "" {
 		req.Header.Set(wirejson.VaultAuthorizationHeader, "Bearer "+vaultCredential)
 	}
@@ -660,6 +714,11 @@ func (f *d5ProtectedFixture) requireReplay(t *testing.T, first *operation.Operat
 func (f *d5ProtectedFixture) readConfig(t *testing.T, path, id string, version int64, value string) {
 	t.Helper()
 	reply := f.call(t, http.MethodGet, path+"?includeValues=true", "", "", f.kaname.vaultToken)
+	f.requireReadConfig(t, reply, id, version, value, runtimeVaultSubject, runtimeVaultClient)
+}
+
+func (f *d5ProtectedFixture) requireReadConfig(t *testing.T, reply d5HTTPReply, id string, version int64, value, subject, client string) {
+	t.Helper()
 	reply.require(t, http.StatusOK, "")
 	var config ioriv1.GetConfigResponse
 	if err := protojson.Unmarshal(reply.body, &config); err != nil || config.GetConfig().GetId() != id ||
@@ -671,7 +730,7 @@ func (f *d5ProtectedFixture) readConfig(t *testing.T, path, id string, version i
 	var count int
 	if err := f.admin.QueryRow(t.Context(), `SELECT count(*) FROM iori.vault_read_audit
 		WHERE item_id=$1 AND request_id=$2 AND version=$3 AND subject_id=$4 AND client_id=$5`,
-		id, requestID, version, runtimeVaultSubject, runtimeVaultClient).Scan(&count); err != nil || requestID == "" || count != 1 {
+		id, requestID, version, subject, client).Scan(&count); err != nil || requestID == "" || count != 1 {
 		t.Fatalf("missing durable Config disclosure audit, count=%d, err=%v", count, err)
 	}
 }

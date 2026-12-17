@@ -222,6 +222,10 @@ func (e *ProtectedExecutor) Execute(ctx context.Context, operation vaultkv.Prote
 	projection, err := e.readProjection(ctx, projectionScope, bound.token)
 	if err != nil {
 		guardtiming.ProtectedFailure(ctx, operation.Request.Purpose, guardtiming.APIProjection, now)
+		if ctx.Err() == nil && err == vaultkv.ErrConfigACLNotApplied &&
+			isHumanConfigRead(scope.SubjectID, scope.Kind, scope.RPC, scope.Purpose, scope.Operation) {
+			return vaultkv.ProtectedResponse{}, err
+		}
 		return vaultkv.ProtectedResponse{}, protectedExecutionError(ctx, err)
 	}
 	return e.dispatch(ctx, operation, bound, scope, projection)

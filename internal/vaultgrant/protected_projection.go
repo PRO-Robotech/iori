@@ -16,7 +16,15 @@ import (
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
+
+const projectionPendingType = "iori-vault-acl-pending+jwt"
+
+func isHumanConfigRead(subject, kind, rpc string, purpose vaultkv.Purpose, operation vaultkv.Operation) bool {
+	return isHumanProjectionSubject(subject) && kind == string(vaultkv.KindConfig) &&
+		rpc == ioriv1.ConfigService_Get_FullMethodName && purpose == vaultkv.PurposeRead && operation == vaultkv.OperationDataRead
+}
 
 // Only the protected OAuth read-back uses a fractional NumericDate. The
 // signed deadline_ms is integral and authoritative at both ends. Represent
@@ -98,6 +106,9 @@ func (c *ProtectedProjectionOwner) ReadApplied(ctx context.Context, scope Scope,
 		!ed25519.Verify(c.key.Key, proof.compact.SigningInput, proof.compact.Signature) ||
 		ctx.Err() != nil || !time.Now().Before(deadline) {
 		return AppliedProjection{}, vaultkv.ErrUnavailable
+	}
+	if proof.pending {
+		return AppliedProjection{}, vaultkv.ErrConfigACLNotApplied
 	}
 	return AppliedProjection{Revision: proof.claims.ProjectionRevision, Digest: proof.claims.ProjectionDigest}, nil
 }

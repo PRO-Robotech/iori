@@ -17,6 +17,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/google/uuid"
 	"github.com/gowebpki/jcs"
 )
@@ -165,16 +166,20 @@ func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleO
 		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerCandidate, started)
 		return "", false
 	}
+	pending := projection == (AppliedProjection{}) && errors.Is(err, vaultkv.ErrConfigACLNotApplied) &&
+		isHumanConfigRead(wire.SubjectID, wire.Kind, wire.RPC, wire.Purpose, wire.Operation)
 	if err != nil || !projection.Valid() {
 		guardtiming.ProtectedFailure(aclCtx, wire.Purpose, guardtiming.OwnerACL, started)
-		return "", false
+		if !pending {
+			return "", false
+		}
 	}
 	latest, err := h.candidates.ReadCandidate(ctx, request)
 	if err != nil || latest == nil || *latest != *candidate {
 		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerRecheck, started)
 		return "", false
 	}
-	if h.applied.ConfirmAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, request.Scope.SubjectID, projection) != nil {
+	if !pending && h.applied.ConfirmAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, request.Scope.SubjectID, projection) != nil {
 		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerHead, started)
 		return "", false
 	}
@@ -196,7 +201,13 @@ func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleO
 		ACLDigest: candidate.ACLDigest, VaultProfileDigest: packet.ProfileDigest, VaultPath: candidate.VaultPath,
 		ObservedAtMS: decimal(now.UnixMilli()), ProjectionRevision: projection.Revision, ProjectionDigest: projection.Digest,
 	}
-	proof, err := signEd25519(h.config.SigningKey, projectionType, protectedRoleClaims{
+	proofType := projectionType
+	if pending {
+		// This result authorizes a fresh observation only. It carries no
+		// applied revision and cannot be parsed as an applied ACL proof.
+		proofType = projectionPendingType
+	}
+	proof, err := signEd25519(h.config.SigningKey, proofType, protectedRoleClaims{
 		roleClaims: claims, Expiry: projectionNumericDate(expires),
 	})
 	return proof, err == nil

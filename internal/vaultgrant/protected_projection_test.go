@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync"
 	"testing"
@@ -142,6 +143,64 @@ func TestProtectedProjectionOwnerRejectsUntrustedProof(t *testing.T) {
 				t.Fatalf("untrusted proof returned an applied projection: %+v, %v", projection, err)
 			}
 		})
+	}
+}
+
+func TestProtectedProjectionOwnerRejectsReplayedPendingACL(t *testing.T) {
+	f := newIssuerFixtureForMode(t, false, vaultkv.AuthKanameJWT)
+	const audience = "iori-projection-proof"
+	handler, err := NewProtectedProjectionHandler(ProtectedProjectionHandlerConfig{
+		InstallationID: f.scope.InstallationID, ProfileDigest: f.scope.VaultProfileDigest,
+		Audience: audience, Callers: []string{f.config.Caller}, SigningKey: f.roleKey,
+	}, projectionCandidateFunc(func(context.Context, ProjectionCandidateRequest) (*ProjectionCandidate, error) {
+		candidate := projectionCandidateFromScope(f.scope)
+		return &candidate, nil
+	}), projectionAppliedFuncs{
+		read: func(context.Context, string, string, string, ACLProfile) (AppliedProjection, error) {
+			return AppliedProjection{}, vaultkv.ErrConfigACLNotApplied
+		},
+		confirm: func(context.Context, string, string, string, AppliedProjection) error {
+			t.Error("pending ACL must not confirm applied evidence")
+			return vaultkv.ErrUnavailable
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var previous roleOwnerResponse
+	config := roleOwnerTestTLSClient(t, f.config.Caller, func(w http.ResponseWriter, r *http.Request) {
+		record := httptest.NewRecorder()
+		handler.ServeHTTP(record, r)
+		var response roleOwnerResponse
+		if record.Code != http.StatusOK || !jwsv1.DecodeCanonical(record.Body.Bytes(), &response) {
+			t.Error("owner did not return a canonical pending ACL response")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if previous.RoleJWS == "" {
+			previous = response
+		} else {
+			if response.AttemptID == previous.AttemptID {
+				t.Error("proof owner received a repeated challenge")
+			}
+			// Keep the live response envelope and replace only the signature and claims.
+			response.RoleJWS = previous.RoleJWS
+		}
+		roleOwnerTestWrite(t, w, response, nil)
+	})
+	owner, err := NewProtectedProjectionOwner(f.scope.InstallationID, f.config.Caller, f.scope.VaultProfileDigest,
+		audience, f.config.RoleKey, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requestDigest := issuerTestDigest("exact pending protected request")
+	for _, want := range []error{vaultkv.ErrConfigACLNotApplied, vaultkv.ErrUnavailable} {
+		if proof, err := owner.ReadApplied(t.Context(), f.scope, requestDigest); err != want || proof != (AppliedProjection{}) {
+			t.Fatalf("projection read returned %+v, %v, want %v", proof, err, want)
+		}
 	}
 }
 

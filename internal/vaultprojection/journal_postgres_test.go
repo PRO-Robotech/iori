@@ -56,7 +56,8 @@ func TestPostgresProjectionJournal(t *testing.T) {
 	}
 	readClosed := func(t *testing.T, key ProjectionKey, wanted error) {
 		t.Helper()
-		if got, err := reader.ReadApplied(t.Context(), key); got != (Revision{}) || !errors.Is(err, wanted) {
+		if got, err := reader.ReadApplied(t.Context(), key); got != (Revision{}) || !errors.Is(err, wanted) ||
+			errors.Is(err, ErrProjectionPending) != (wanted == ErrProjectionPending) {
 			t.Fatalf("expected a closed projection, got %+v, %v", got, err)
 		}
 	}
@@ -105,7 +106,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("application did not enter the callback")
 		}
-		readClosed(t, key, ErrProjectionNotReady)
+		readClosed(t, key, ErrProjectionPending)
 		assertPending(t, second, key)
 		other := key
 		other.SubjectID = "service_account:parallel"
@@ -139,7 +140,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		readClosed(t, key, ErrProjectionUnavailable)
 		wal.reject.Store(false)
 		assertPending(t, second, key)
-		readClosed(t, key, ErrProjectionNotReady)
+		readClosed(t, key, ErrProjectionPending)
 	})
 
 	t.Run("lost_applied_confirmation_requires_a_new_WAL_read", func(t *testing.T) {
@@ -175,7 +176,7 @@ func TestPostgresProjectionJournal(t *testing.T) {
 				t.Fatalf("%s application surfaced an uncertain outcome: %+v, %v", tc.name, got, err)
 			}
 			wal.generation.Add(1)
-			readClosed(t, key, ErrProjectionNotReady)
+			readClosed(t, key, ErrProjectionPending)
 			assertPending(t, openWriter(t), key)
 		}
 	})
@@ -221,10 +222,11 @@ func TestPostgresProjectionJournal(t *testing.T) {
 		if err := second.finishApplication(t.Context(), key, wrong, "applied"); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatalf("application handle changed the digest: %v", err)
 		}
-		readClosed(t, key, ErrProjectionNotReady)
+		readClosed(t, key, ErrProjectionPending)
 		if err := first.finishApplication(t.Context(), key, app, "disabled"); err != nil {
 			t.Fatal(err)
 		}
+		readClosed(t, key, ErrProjectionNotReady)
 		apply(t, second, key, initial, 2)
 		if err := first.finishApplication(t.Context(), key, app, "applied"); !errors.Is(err, ErrProjectionUnavailable) {
 			t.Fatalf("a used handle settled the projection again: %v", err)

@@ -18,6 +18,8 @@ import (
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
 
+var errRequiredACLCapabilityMissing = fmt.Errorf("Vault ACL projection lacks the required capability: %w", ErrProjectionNotReady)
+
 type Config struct {
 	InstallationID  string
 	ProfileDigest   string
@@ -222,7 +224,7 @@ func (r *Reader) verifyNativeACL(ctx context.Context, key ProjectionKey, require
 	for _, rule := range required {
 		if !slices.Contains(acl.Paths[rule.Path].Capabilities, rule.Capability) {
 			guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLCapabilityMissing)
-			return ErrProjectionNotReady
+			return errRequiredACLCapabilityMissing
 		}
 	}
 	return nil
@@ -259,9 +261,15 @@ func (r *Reader) ObserveProtectedAppliedCandidate(ctx context.Context, installat
 			reason = guardtiming.OwnerACLHeadNotApplied
 		}
 		guardtiming.RecordOwnerACLReason(ctx, reason)
+		if r.humanPolicy(key) && errors.Is(err, ErrProjectionPending) && ctx.Err() == nil {
+			return vaultgrant.AppliedProjection{}, errors.Join(err, vaultkv.ErrConfigACLNotApplied)
+		}
 		return vaultgrant.AppliedProjection{}, fmt.Errorf("step=read_opening_head: %w", err)
 	}
 	if err := r.verifyNativeACL(ctx, key, []vaultgrant.ACLProfile{acl}, before); err != nil {
+		if r.humanPolicy(key) && err == errRequiredACLCapabilityMissing && ctx.Err() == nil {
+			return vaultgrant.AppliedProjection{}, errors.Join(err, vaultkv.ErrConfigACLNotApplied)
+		}
 		return vaultgrant.AppliedProjection{}, err
 	}
 	return vaultgrant.AppliedProjection{Revision: strconv.FormatInt(before.Number, 10), Digest: before.Digest}, nil

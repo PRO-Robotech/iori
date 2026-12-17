@@ -100,6 +100,30 @@ func TestProtectedExecutorClosesBeforeDispatchOnChangedAuthority(t *testing.T) {
 	}
 }
 
+func TestProtectedExecutorReportsPendingACLOnlyBeforeHumanConfigDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		purpose vaultkv.Purpose
+		want    error
+	}{
+		{vaultkv.PurposeRead, vaultkv.ErrConfigACLNotApplied},
+		{vaultkv.PurposeReference, vaultkv.ErrUnavailable},
+		{vaultkv.PurposeWrite, vaultkv.ErrUnavailable},
+		{vaultkv.PurposeRecover, vaultkv.ErrUnavailable},
+	} {
+		t.Run(string(tc.purpose), func(t *testing.T) {
+			f := newProtectedExecutorFixture(t, tc.purpose)
+			f.projectionErr = vaultkv.ErrConfigACLNotApplied
+			ctx, finish := f.bind()
+			defer finish()
+			reply, err := f.executor.Execute(ctx, f.operation)
+			if err != tc.want || reply.StatusCode != 0 || len(reply.Body) != 0 ||
+				slices.Contains(f.calls, "original") || slices.Contains(f.calls, "dispatch") {
+				t.Fatalf("pending ACL: %+v, %v, calls %v", reply, err, f.calls)
+			}
+		})
+	}
+}
+
 func TestProtectedExecutorCredentialBindingRejectsSubstitutionAndCancellation(t *testing.T) {
 	t.Run("foreign client rejected during binding", func(t *testing.T) {
 		f := newProtectedExecutorFixture(t, vaultkv.PurposeWrite)

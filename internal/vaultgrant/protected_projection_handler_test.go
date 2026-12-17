@@ -30,13 +30,17 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 		name          string
 		authority     string
 		unconfirmed   bool
+		pendingACL    bool
 		pending       bool
+		otherSubject  bool
+		foreignSigner bool
 		foreignPeer   bool
 		atDeadline    bool
 		cancelAtClose bool
 		wantChecks    int32
 		wantReads     int32
 		wantConfirm   int32
+		wantPending   bool
 	}{
 		{name: "exact proof", wantChecks: 2, wantReads: 1, wantConfirm: 1},
 		{name: "signed response at deadline", atDeadline: true, wantChecks: 2, wantReads: 1, wantConfirm: 1},
@@ -44,11 +48,21 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 		{name: "reused result changes during recheck", authority: "drift", wantChecks: 2, wantReads: 1},
 		{name: "mismatched source", authority: "mismatch", wantChecks: 1},
 		{name: "unconfirmed ACL", unconfirmed: true, wantChecks: 1, wantReads: 1},
+		{name: "pending authorized Config ACL", pendingACL: true, wantPending: true, wantChecks: 2, wantReads: 1},
+		{name: "pending ACL with revoked candidate", pendingACL: true, authority: "revoked", wantChecks: 2, wantReads: 1},
+		{name: "pending ACL with changed candidate", pendingACL: true, authority: "drift", wantChecks: 2, wantReads: 1},
+		{name: "pending ACL with mismatched candidate", pendingACL: true, authority: "mismatch", wantChecks: 1},
+		{name: "service account pending ACL", pendingACL: true, otherSubject: true, wantChecks: 1, wantReads: 1},
+		{name: "untrusted pending ACL", pendingACL: true, foreignSigner: true, wantChecks: 2, wantReads: 1},
 		{name: "ACL became pending during final IAM check", pending: true, wantChecks: 2, wantReads: 1, wantConfirm: 1},
 		{name: "canceled after matching final journal read", cancelAtClose: true, wantChecks: 2, wantReads: 1, wantConfirm: 1},
 		{name: "foreign peer", foreignPeer: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
+			scope := scope
+			if test.otherSubject {
+				scope.SubjectID = "service_account:fixture"
+			}
 			var checks, reads, confirms atomic.Int32
 			var pending atomic.Bool
 			var proofContext context.Context
@@ -93,6 +107,9 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 				if test.unconfirmed {
 					return AppliedProjection{}, vaultkv.ErrUnavailable
 				}
+				if test.pendingACL {
+					return AppliedProjection{}, vaultkv.ErrConfigACLNotApplied
+				}
 				return want, nil
 			}, confirm: func(ctx context.Context, installation, profile, subject string, observed AppliedProjection) error {
 				confirms.Add(1)
@@ -115,8 +132,12 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 			if test.foreignPeer {
 				peer = "spiffe://test.example/iori/foreign-projection-reader"
 			}
+			key := f.roleKey
+			if test.foreignSigner {
+				key.Key = ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
+			}
 			h, err := NewProtectedProjectionHandler(ProtectedProjectionHandlerConfig{InstallationID: scope.InstallationID,
-				ProfileDigest: scope.VaultProfileDigest, Audience: audience, Callers: []string{peer}, SigningKey: f.roleKey}, candidate, applied)
+				ProfileDigest: scope.VaultProfileDigest, Audience: audience, Callers: []string{peer}, SigningKey: key}, candidate, applied)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -143,7 +164,7 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 				if test.atDeadline && !checkedDeadline {
 					t.Error("signed response did not reach its deadline check")
 				}
-				if test.name != "exact proof" && !test.foreignPeer {
+				if test.name != "exact proof" && !test.wantPending && !test.foreignSigner && !test.foreignPeer {
 					if response.Code != http.StatusServiceUnavailable || response.Body.Len() != 0 ||
 						response.Header().Get("Cache-Control") != "no-store" || response.Header().Get("Content-Type") != "" {
 						t.Errorf("expected an empty, non-cacheable 503, got status %d, body length %d, cache control %q, content type %q",
@@ -163,6 +184,10 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 			if test.name == "exact proof" {
 				if err != nil || read != want {
 					t.Fatalf("signed native ACL read-back = %+v, %v", read, err)
+				}
+			} else if test.wantPending {
+				if err != vaultkv.ErrConfigACLNotApplied || read != (AppliedProjection{}) {
+					t.Fatalf("pending Config ACL returned %+v, %v", read, err)
 				}
 			} else if err != vaultkv.ErrUnavailable || read != (AppliedProjection{}) {
 				t.Fatalf("invalid projection returned %+v, %v", read, err)

@@ -120,7 +120,8 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn, role string) err
 	const query = `WITH journal_calls(routine, writes) AS (
 		VALUES ('iori_vault_projection.begin_application(text,text,text,text,uuid)'::regprocedure, true),
 			('iori_vault_projection.finish_application(text,text,text,text,uuid,bigint,text)'::regprocedure, true),
-			('iori_vault_projection.read_applied(text,text,text)'::regprocedure, false)
+			('iori_vault_projection.read_applied(text,text,text)'::regprocedure, false),
+			('iori_vault_projection.read_head(text,text,text)'::regprocedure, false)
 	)
 	SELECT current_user = session_user AND login.rolcanlogin AND NOT runtime.rolcanlogin
 		AND pg_catalog.pg_has_role(session_user, runtime.oid, 'USAGE')
@@ -129,7 +130,7 @@ func checkJournalAdmission(ctx context.Context, conn *pgx.Conn, role string) err
 		AND pg_catalog.current_setting('fsync') = 'on'
 		AND pg_catalog.current_setting('full_page_writes') = 'on'
 		AND history.relkind = 'r' AND history.relpersistence = 'p' AND NOT history.relrowsecurity
-		AND (SELECT count(*) = 3 FROM journal_calls AS entry
+		AND (SELECT count(*) = 4 FROM journal_calls AS entry
 			JOIN pg_catalog.pg_proc AS code ON code.oid = entry.routine
 			WHERE code.prosecdef AND code.proowner = schema.nspowner
 			AND code.proconfig = ARRAY['search_path=pg_catalog, pg_temp']
