@@ -269,6 +269,13 @@ data:
         self.assertIs(kubelet["serializeImagePulls"], False)
         self.assertEqual(kubelet["maxParallelImagePulls"], 3)
         self.assertEqual(patches["InitConfiguration"]["timeouts"], {"kubernetesAPICall": "4m0s"})
+        self.assertEqual(patches["InitConfiguration"]["patches"],
+                         {"directory": "/etc/kubernetes/iori-registry/bootstrap"})
+        self.assertIn({"hostPath": "./node", "containerPath": "/etc/kubernetes/iori-registry", "readOnly": True},
+                      node["extraMounts"])
+        self.assertEqual({p.name for p in (site / "node/bootstrap").iterdir()},
+                         {f"{component}+json.json" for component in
+                          ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")})
         self.assertEqual(patches["InitConfiguration"]["nodeRegistration"]["kubeletExtraArgs"], [
             {"name": "image-credential-provider-bin-dir", "value": "/opt/iori/bin"},
             {"name": "image-credential-provider-config", "value": "/etc/kubernetes/iori-registry/credentials.json"},

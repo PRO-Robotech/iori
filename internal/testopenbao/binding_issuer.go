@@ -195,9 +195,7 @@ func (b *BindingIssuerFixture) CheckSingleWrite(token, correlation, accessorHMAC
 	if status, _ := b.callWithHeaders(http.MethodPost, b.dataPath, token, body, headers); status != http.StatusForbidden {
 		b.t.Fatalf("native token allowed a second request: HTTP %d", status)
 	}
-	if status, _ := b.call(http.MethodPost, "auth/token/lookup", b.root, map[string]string{"token": token}); status != http.StatusForbidden {
-		b.t.Fatalf("native token is still usable after its first request: HTTP %d", status)
-	}
+	b.waitForRevocation(token)
 	actual, _ := b.admin(http.MethodGet, b.dataPath, nil)["data"].(map[string]any)
 	metadata, _ := actual["metadata"].(map[string]any)
 	content, _ := actual["data"].(map[string]any)
@@ -210,6 +208,32 @@ func (b *BindingIssuerFixture) CheckSingleWrite(token, correlation, accessorHMAC
 		}
 	}
 	b.checkWriteAudit(requestID, token, correlation, accessorHMAC, correlationHMAC, values)
+}
+
+// The second write must already have failed with 403. In OpenBao 2.7.3
+// UseToken marks the last use as -1 and LazyRevoke removes the record
+// asynchronously. Privileged lookup can briefly see that pending record.
+func (b *BindingIssuerFixture) waitForRevocation(token string) {
+	b.t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		status, reply := b.call(http.MethodPost, "auth/token/lookup", b.root, map[string]string{"token": token})
+		if status == http.StatusForbidden {
+			return
+		}
+		if !revocationPending(status, reply) {
+			b.t.Fatalf("expected a revoked or pending native token after one use: HTTP %d", status)
+		}
+		if time.Now().After(deadline) {
+			b.t.Fatal("OpenBao did not remove the spent token within two seconds")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func revocationPending(status int, reply map[string]any) bool {
+	data, _ := reply["data"].(map[string]any)
+	return status == http.StatusOK && data["num_uses"] == float64(-1)
 }
 
 func (b *BindingIssuerFixture) checkWriteAudit(requestID, token, correlation, accessorHMAC, correlationHMAC string, values map[string]string) {

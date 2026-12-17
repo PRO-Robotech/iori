@@ -1,0 +1,12 @@
+[
+  {
+    "op": "test",
+    "path": "/spec/containers/0/image",
+    "value": "registry.k8s.io/kube-scheduler:v1.36.1"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/containers/0/image",
+    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-scheduler:v1.36.1@sha256:d14fc1c3a5d2e74aa788ffa65f6ce4f93785d335c84cbc46bcf2f3bc5550333f"
+  }
+]

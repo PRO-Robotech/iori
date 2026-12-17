@@ -33,6 +33,9 @@ nodes:
       - |-
         apiVersion: kubeadm.k8s.io/v1beta4
         kind: InitConfiguration
+        # Load the four pinned static Pod images from the build registry.
+        patches:
+          directory: /etc/kubernetes/iori-registry/bootstrap
         # The first RBAC request races the cold pull of the static API Pod.
         timeouts:
           kubernetesAPICall: 4m0s

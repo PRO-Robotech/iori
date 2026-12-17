@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `14de73b4`
+## Состояние поставки
 
-Пакет v59 собран из `14de73b4a58904f0f406c991b319f7dd7bb0bde4`. SHA-256 файла `SHA256SUMS` равен `b7b59c19fc675a4f3f9df731a4e69f070802f9495c02ef69d2ca479d7b38981d`. Ведомость содержит 500 файлов. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
+Профиль пакета v59 предназначен для новой приёмки. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -52,9 +52,22 @@
 
 Для этих семи образов kubelet обращается сразу в сборочный реестр. Для других зависимостей, включая системные образы Kind, cert-manager и операторы, нужен доступ к их исходным реестрам. Внутрикластерный Zot обслуживает прикладные образы и по-прежнему проверяет полномочия через Kaname.
 
+### Образы управляющих компонентов Kind
+
+До создания Kind издатель размещает четыре OCI-манифеста из таблицы в сборочном реестре по указанным digest. Профиль рассчитан на адрес `172.18.0.1:30555` из `kind-build-registry.yaml`. Используйте тот же адрес и открытый CA, что для образов Iori. Каждый исходный индекс опубликован в `registry.k8s.io`. Издатель получает исходный манифест linux/amd64 по его digest и сверяет байты с пакетом. Конфигурацию и слои копирует без изменения, с проверкой размера и SHA-256. Для совместимости с Zot в поставляемом OCI-манифесте изменены типы содержимого манифеста, конфигурации и слоёв. Проверяющий пакета воспроизводит преобразование и сверяет порядок слоёв.
+
+| Версия | Индекс Docker | Исходный linux/amd64 | Образ из сборочного реестра |
+|---|---|---|---|
+| `registry.k8s.io/kube-apiserver:v1.36.1` | [`sha256:2460df74307cafacf674573c88df511aeb1aece9daa7fbd968fe27cb1c8c4588`](../../deploy/kind-mvp/prerequisites/upstream/kube-apiserver.index.json) | [`sha256:e2b3603155694949d304f489e138c0b23087b293c38ba1a19be57f019fa9b963`](../../deploy/kind-mvp/prerequisites/upstream/kube-apiserver.manifest.json) | [`172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-apiserver:v1.36.1@sha256:c6e2fa1f3002933b2686b2b4b5b2d26eac7ea1b2f2987ee668aa8452eb59506d`](../../deploy/kind-mvp/prerequisites/upstream/kube-apiserver.oci.json) |
+| `registry.k8s.io/kube-controller-manager:v1.36.1` | [`sha256:c8adb8daee5b30576bd87638a89351ab8388b3fda466bedb7eacf10cde77dbe7`](../../deploy/kind-mvp/prerequisites/upstream/kube-controller-manager.index.json) | [`sha256:f2c03314f93861b94505d1758df8f5e244698d976ed523a541619c083db644e6`](../../deploy/kind-mvp/prerequisites/upstream/kube-controller-manager.manifest.json) | [`172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-controller-manager:v1.36.1@sha256:31c020296bc3ae87bff7957752d502ec4040a1dad547fdda2f55f4319491bbac`](../../deploy/kind-mvp/prerequisites/upstream/kube-controller-manager.oci.json) |
+| `registry.k8s.io/kube-scheduler:v1.36.1` | [`sha256:3a4333e8ba6e1f74c9bc467c791a06a26808474e8819582cf130cfe0fddc3155`](../../deploy/kind-mvp/prerequisites/upstream/kube-scheduler.index.json) | [`sha256:da3d942f1b5298382fbd1033fa4e3c531ef92826b259224b00051da53bc87bd7`](../../deploy/kind-mvp/prerequisites/upstream/kube-scheduler.manifest.json) | [`172.18.0.1:30555/iori/upstream/registry.k8s.io/kube-scheduler:v1.36.1@sha256:d14fc1c3a5d2e74aa788ffa65f6ce4f93785d335c84cbc46bcf2f3bc5550333f`](../../deploy/kind-mvp/prerequisites/upstream/kube-scheduler.oci.json) |
+| `registry.k8s.io/etcd:3.6.8-0` | [`sha256:397189418d1a00e500c0605ad18d1baf3b541a1004d768448c367e48071622e5`](../../deploy/kind-mvp/prerequisites/upstream/etcd.index.json) | [`sha256:aa2b41e3f99c9a337b82f687875a63c5119e6d39bc43fc76b6c40a96f55cf391`](../../deploy/kind-mvp/prerequisites/upstream/etcd.manifest.json) | [`172.18.0.1:30555/iori/upstream/registry.k8s.io/etcd:3.6.8-0@sha256:74f104071bffe0e3f354d177cd7cd79f0786e719ed3c609212ea211fbb11330d`](../../deploy/kind-mvp/prerequisites/upstream/etcd.oci.json) |
+
+При старте узла kubeadm читает четыре декларации из смонтированного только для чтения каталога `node/bootstrap`. Для каждого статического Pod он проверяет исходное имя и версию образа и подставляет ссылку из таблицы. Несовпадение прерывает создание узла. Для kubelet включён `AlwaysVerify`. Настройки доступа к `registry.k8s.io` для остальных образов остаются штатными. CoreDNS, kube-proxy и другие внешние зависимости требуют доступности их реестров.
+
 ## Последовательность установки
 
-Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao47-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
+Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao48-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
 
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
@@ -134,12 +147,12 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 После установки сохраните текущий контекст этого Kind. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
 
 ```sh
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao47-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao47-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao47-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao47-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao47-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario account-replay
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao47-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web-update
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao48-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao48-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao48-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao48-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao48-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario account-replay
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao48-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web-update
 ```
 
 [Сценарий](../../deploy/iori/tests/accept_openbao_kind.py) до регистрации проверяет состав и статус 43 релизов, готовность 59 сертификатов и 59 Issuer, соответствие имён назначению и отсутствие общих выходных Secret. Контрольная сумма связей включает имя, пространство имён, Issuer, роль OpenBao, путь подписи, имя Secret, назначения ключа, CN и SAN. Перестановка двух Issuer или изменение получателя прерывает приёмку. Встроенный почтовый ящик разрешён только этому профилю. Тест использует TLS, TOTP и OAuth с PKCE, затем проверяет первую ревизию worker и её назначение, выдачу двух объектов, выбор закреплённой версии при наличии более новой, отзыв обеих выдач и откат. При точном ответе `HTTP 503, DEPENDENCY_UNAVAILABLE` и подтверждённом пути журнала `deploy` или `rollback` тест вызывает `resume` для того же запроса. Допускается до четырёх возобновлений за 180 секунд. Конфликт, неизвестный исход или другой путь прерывает сценарий. Секреты тестового пользователя и тела ответов не печатаются. Подтверждение результата требует успешного выхода теста. Каждый запуск создаёт нового пользователя. Во всех четырёх прогонах проверяется квитанция подтверждения через `operation get` и аудит назначенного окружения через `audit list`. Если CLI сообщит о временном сбое регистрации дочернего ресурса в Kaname или подтверждения в Iori с признаком `retry=true`, проверка может повторить `resume` по сохранённому журналу до трёх раз за 250 секунд. При HTTP 500 на регистрации дочернего ресурса допускается одна повторная проверка по тому же журналу. Повторный HTTP 500, сбой при выпуске удостоверения workload, отказ в доступе и некорректный полный ответ прерывают прогон.
@@ -157,6 +170,14 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 <!-- package:end -->
 
 ## Свидетельства и недостающие проверки
+
+### Создание Kind с пакетом `14de73b4`
+
+Пакет `14de73b4a58904f0f406c991b319f7dd7bb0bde4` содержал 500 файлов в описи. Её SHA-256 равен `b7b59c19fc675a4f3f9df731a4e69f070802f9495c02ef69d2ca479d7b38981d`. Три сборки архива совпали, SHA-256 равен `e92226d850d83e33dd9454cfc2f3bf5497dec896a40081166dde9654d0e50b32`. Проверены 20 пар SPDX и предварительная подпись OpenBao Transit. Одобрения выпуска нет.
+
+17 декабря 2026 года на `iori-bao47-01a27eab` проверка kubeadm зафиксировала готовность API через 2,502 секунды, планировщика через 161,003 секунды. Через 240 секунд kube-controller-manager ещё не принимал соединения на порту 10257. Установка Helm не началась. Журнал kubeadm не устанавливает причину задержки контроллера. В новом профиле для четырёх статических Pod устранена зависимость от загрузки образов из внешнего реестра при старте.
+
+Изолированный прогон Go с детектором гонок остановился на проверке времени жизни консоли. Приёмка OpenBao в отдельном наборе с PostgreSQL получила отказ на повторную запись и успела прочесть служебные метаданные до их удаления. Оба результата считаются неуспешными для этого кандидата.
 
 ### Чистая установка с пакетом `31da54b8`
 

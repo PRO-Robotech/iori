@@ -1,0 +1,42 @@
+{
+   "schemaVersion": 2,
+   "mediaType": "application/vnd.docker.distribution.manifest.list.v2+json",
+   "manifests": [
+      {
+         "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+         "size": 3444,
+         "digest": "sha256:e2b3603155694949d304f489e138c0b23087b293c38ba1a19be57f019fa9b963",
+         "platform": {
+            "architecture": "amd64",
+            "os": "linux"
+         }
+      },
+      {
+         "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+         "size": 3444,
+         "digest": "sha256:6cf8a5f9301b776e39959f6d83c6ef2fe584a7fd01a322e59abf5527fda3e60a",
+         "platform": {
+            "architecture": "arm64",
+            "os": "linux"
+         }
+      },
+      {
+         "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+         "size": 3444,
+         "digest": "sha256:0a2559388e384035b3b5bb4e580d0b760131cf34f795cf5ab9b570c850a8e2bb",
+         "platform": {
+            "architecture": "ppc64le",
+            "os": "linux"
+         }
+      },
+      {
+         "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+         "size": 3444,
+         "digest": "sha256:82aa43f374f4c0254b81030ac06984df2f2830131410c753f8bee407a35cfea8",
+         "platform": {
+            "architecture": "s390x",
+            "os": "linux"
+         }
+      }
+   ]
+}

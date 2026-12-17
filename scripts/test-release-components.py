@@ -280,6 +280,11 @@ class HelmAssetInventoryTest(unittest.TestCase):
                 "cnpg-iori-postgresql", "cnpg-kaname-postgresql", "kyverno-admission", "kyverno-pre",
                 "kyverno-background", "kyverno-cleanup", "kyverno-reports",
             )),
+            *(f"deploy/kind-mvp/prerequisites/upstream/{role}.{kind}.json"
+              for role in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")
+              for kind in ("index", "manifest", "oci")),
+            *(f"deploy/kind-mvp/prerequisites/node/bootstrap/{role}+json.json"
+              for role in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")),
         }
         self.assertEqual(len(assets), len(set(assets)))
         self.assertEqual(set(assets) - set(inventory(58)), additions)
@@ -423,6 +428,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             del self.metadata["siteAssets"][asset]
         (self.bundle / HELM_INVENTORY["KIND_BUILD_REGISTRY_TEST"]).parent.rmdir()
         (self.bundle / "deploy/kind-mvp/prerequisites/upstream").rmdir()
+        (self.bundle / "deploy/kind-mvp/prerequisites/node/bootstrap").rmdir()
         runbook = HELM_INVENTORY["KIND_RUNBOOK"]
         prior = b"".join(line for line in (self.bundle / runbook).read_bytes().splitlines(keepends=True)
                          if not (line.startswith(b"python3 -B ") and
@@ -2016,8 +2022,32 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected Kind upstream image mapping", self.verify().stderr)
 
+    def test_v59_checks_static_pod_images_against_the_upstream_index(self):
+        base = "deploy/kind-mvp/prerequisites"
+        for path, old, new, error in (
+            ("upstream/kube-controller-manager.manifest.json", b"layers", b"blobs", "control plane manifest"),
+            ("upstream/kube-scheduler.oci.json", b"layer.v1", b"layer.v2", "control plane OCI conversion"),
+            ("node/bootstrap/etcd+json.json", b"test", b"add", "static Pod override"),
+            ("node/bootstrap/kube-apiserver+json.json", b":30555", b":30556", "static Pod override"),
+        ):
+            with self.subTest(path=path):
+                name = f"{base}/{path}"
+                raw = (self.bundle / name).read_bytes()
+                self.assertIn(old, raw)
+                self.replace_site_asset(name, raw.replace(old, new, 1))
+                self.update_bundle()
+                self.assertIn(f"unexpected Kind {error}", self.verify().stderr)
+                self.replace_site_asset(name, raw)
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        raw = (self.bundle / name).read_bytes()
+        self.replace_site_asset(name, raw.replace(b"/kube-apiserver:v1.36.1@", b"/kube-apiserver:v1.36.2@"))
+        self.update_bundle()
+        self.assertIn("unexpected Kind control plane image mapping", self.verify().stderr)
+
     def test_v59_rejects_rechecksummed_build_registry_input_replacements(self):
         for name, old, replacement in (
+            ("deploy/kind-mvp/prerequisites/upstream/etcd.index.json", b"amd64", b"other"),
+            ("deploy/kind-mvp/prerequisites/kind-openbao.yaml", b"iori-registry/bootstrap", b"iori-registry/unpinned"),
             ("deploy/kind-mvp/prerequisites/upstream/cnpg-kaname-postgresql.json", b"amd64", b"other"),
             ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml", b"iori/upstream", b"other/upstream"),
             (HELM_INVENTORY["KIND_BUILD_REGISTRY"], b"172.18.0.1", b"0.0.0.0"),

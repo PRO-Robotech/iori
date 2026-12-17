@@ -93,11 +93,14 @@ func runAdminPod(ctx context.Context) int {
 		return 1
 	}
 	defer listener.Close()
-	if err := serveAdminTunnel(ctx, listener, adminWorkRoot, adminTunnelTimeout, func(childCtx context.Context, workspace string) *exec.Cmd {
+	createWorker := func(childCtx context.Context, workspace string) *exec.Cmd {
 		child := exec.CommandContext(childCtx, executable, "admin", "tunnel-worker")
 		child.Dir = workspace
 		child.Env = adminTunnelEnvironment(workspace)
 		return child
+	}
+	if err := serveAdminTunnel(ctx, listener, func(ctx context.Context, conn net.Conn, release func()) {
+		handleAdminTunnel(ctx, conn, adminWorkRoot, adminTunnelTimeout, createWorker, release)
 	}); err != nil {
 		return 1
 	}
@@ -126,8 +129,8 @@ func adminTunnelEnvironment(workspace string) []string {
 	return env
 }
 
-func serveAdminTunnel(ctx context.Context, listener net.Listener, root string, timeout time.Duration,
-	createWorker func(context.Context, string) *exec.Cmd,
+func serveAdminTunnel(ctx context.Context, listener net.Listener,
+	handle func(context.Context, net.Conn, func()),
 ) error {
 	ctx, cancel := context.WithCancel(ctx)
 	stop := context.AfterFunc(ctx, func() { _ = listener.Close() })
@@ -149,9 +152,7 @@ func serveAdminTunnel(ctx context.Context, listener net.Listener, root string, t
 		select {
 		case active <- struct{}{}:
 			workers.Go(func() {
-				release := sync.OnceFunc(func() { <-active })
-				defer release()
-				handleAdminTunnel(ctx, conn, root, timeout, createWorker, release)
+				handle(ctx, conn, func() { <-active })
 			})
 		default:
 			_ = conn.SetWriteDeadline(time.Now().Add(time.Second))
@@ -165,6 +166,8 @@ func serveAdminTunnel(ctx context.Context, listener net.Listener, root string, t
 func handleAdminTunnel(ctx context.Context, conn net.Conn, root string, timeout time.Duration,
 	createWorker func(context.Context, string) *exec.Cmd, release func(),
 ) {
+	release = sync.OnceFunc(release)
+	defer release()
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()

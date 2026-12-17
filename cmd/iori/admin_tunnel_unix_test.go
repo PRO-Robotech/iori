@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -172,42 +173,60 @@ func TestAdminTunnelTestMailboxRequiresExactKindProfile(t *testing.T) {
 }
 
 func TestAdminTunnelRejectsConcurrentSessionAndCleansUpDisconnect(t *testing.T) {
-	root, port := startAdminTunnelFixture(t, 10*time.Second)
-	conn := startAdminTunnelConsole(t, port)
-	defer conn.Close()
+	completed := make(chan adminTunnelTestSession, 1)
+	root, port := startAdminTunnelFixtureWithCompletion(t, 10*time.Second, completed)
+	conn, _ := startAdminTunnelConsole(t, port, 5*time.Second)
 
-	var output, diagnostics bytes.Buffer
-	args := []string{"--port", port, "console"}
-	if exit := runAdminAttach(t.Context(), args, strings.NewReader("exit\n"), &output, &diagnostics); exit == 0 {
-		t.Fatal("concurrent console was accepted")
+	concurrent := dialAdminTunnelFixture(t, port)
+	var output bytes.Buffer
+	exit, err := readAdminTunnelOutput(concurrent, &output)
+	if err != nil || exit != 3 || !strings.Contains(output.String(), "already has an active session") {
+		t.Fatalf("concurrent console did not receive the busy response, exit %d, error %v", exit, err)
 	}
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 1 {
 		t.Fatal("active connection does not own exactly one private workspace")
 	}
 	_ = conn.Close()
-	waitAdminTunnelWorkspaceClean(t, root)
-	output.Reset()
-	diagnostics.Reset()
-	if exit := runAdminAttach(t.Context(), args, strings.NewReader("exit\n"), &output, &diagnostics); exit != 0 {
-		t.Fatalf("console did not accept a fresh attachment, exit %d", exit)
+	session := waitAdminTunnelTestSession(t, root, completed)
+	session.requireWorkerWaited(t)
+	if err := session.ctx.Err(); err != context.Canceled {
+		t.Fatalf("worker context ended with %v, want cancellation on disconnect", err)
 	}
+	assertFreshAdminTunnelConsole(t, port)
 }
 
-func TestAdminTunnelTimeoutErasesSessionAndRejectsOperatorCommand(t *testing.T) {
-	root, port := startAdminTunnelFixture(t, 500*time.Millisecond)
-	conn := startAdminTunnelConsole(t, port)
-	defer conn.Close()
-	if _, err := io.Copy(io.Discard, conn); err != nil {
-		t.Fatal("session did not close at its deadline")
-	}
-	waitAdminTunnelWorkspaceClean(t, root)
-
-	conn, err := net.Dial("tcp4", "127.0.0.1:"+port)
-	if err != nil {
+func TestAdminTunnelTimeoutErasesSession(t *testing.T) {
+	completed := make(chan adminTunnelTestSession, 1)
+	root, port := startAdminTunnelFixtureWithCompletion(t, 3*time.Second, completed)
+	conn, input := startAdminTunnelConsole(t, port, 2*time.Second)
+	const contents = "synthetic session data\n"
+	if _, err := io.WriteString(conn, "put marker.txt\n"+contents+".\n"); err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	readAdminTunnelPrompt(t, input)
+	markers, err := filepath.Glob(filepath.Join(root, "tunnel-*", "session-*", "marker.txt"))
+	if err != nil || len(markers) != 1 {
+		t.Fatalf("console did not create exactly one private marker, found %d, error %v", len(markers), err)
+	}
+	if data, err := os.ReadFile(markers[0]); err != nil || string(data) != contents {
+		t.Fatalf("console did not write the private marker, error %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if _, err := io.Copy(io.Discard, conn); err != nil {
+		t.Fatalf("session did not close at its deadline: %v", err)
+	}
+	session := waitAdminTunnelTestSession(t, root, completed)
+	session.requireWorkerWaited(t)
+	if err := session.ctx.Err(); err != context.DeadlineExceeded {
+		t.Fatalf("worker context ended with %v, want deadline exceeded", err)
+	}
+	assertFreshAdminTunnelConsole(t, port)
+}
+
+func TestAdminTunnelRejectsOperatorCommand(t *testing.T) {
+	completed := make(chan adminTunnelTestSession, 1)
+	root, port := startAdminTunnelFixtureWithCompletion(t, 10*time.Second, completed)
+	conn := dialAdminTunnelFixture(t, port)
 	if _, err := io.WriteString(conn, "vault-intent close --credentials-stdin\n"); err != nil {
 		t.Fatal(err)
 	}
@@ -216,7 +235,9 @@ func TestAdminTunnelTimeoutErasesSessionAndRejectsOperatorCommand(t *testing.T) 
 	if err != nil || exit != 2 || !strings.Contains(output.String(), "Invalid Iori admin tunnel command") {
 		t.Fatal("tunnel failed to reject an operator command at the handshake")
 	}
-	waitAdminTunnelWorkspaceClean(t, root)
+	if session := waitAdminTunnelTestSession(t, root, completed); session.child != nil {
+		t.Fatal("operator command reached the worker factory")
+	}
 }
 
 func TestAdminTunnelConsoleCannotAccessExternalPaths(t *testing.T) {
@@ -242,6 +263,23 @@ func TestAdminTunnelConsoleCannotAccessExternalPaths(t *testing.T) {
 
 func startAdminTunnelFixture(t *testing.T, timeout time.Duration) (root, port string) {
 	t.Helper()
+	return startAdminTunnelFixtureWithCompletion(t, timeout, nil)
+}
+
+type adminTunnelTestSession struct {
+	ctx   context.Context
+	child *exec.Cmd
+}
+
+func (session adminTunnelTestSession) requireWorkerWaited(t *testing.T) {
+	t.Helper()
+	if session.child == nil || session.child.ProcessState == nil {
+		t.Fatal("session finished before waiting for its worker process")
+	}
+}
+
+func startAdminTunnelFixtureWithCompletion(t *testing.T, timeout time.Duration, completed chan<- adminTunnelTestSession) (root, port string) {
+	t.Helper()
 	root = protectedFixtureDir(t)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
@@ -250,11 +288,26 @@ func startAdminTunnelFixture(t *testing.T, timeout time.Duration) (root, port st
 	ctx, cancel := context.WithCancel(t.Context())
 	result := make(chan error, 1)
 	go func() {
-		result <- serveAdminTunnel(ctx, listener, root, timeout, func(childCtx context.Context, workspace string) *exec.Cmd {
-			child := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestAdminTunnelWorkerSubprocess$")
-			child.Dir = workspace
-			child.Env = append(adminTunnelEnvironment(workspace), adminTunnelTestWorker+"=enabled")
-			return child
+		result <- serveAdminTunnel(ctx, listener, func(ctx context.Context, conn net.Conn, release func()) {
+			var session adminTunnelTestSession
+			createWorker := func(childCtx context.Context, workspace string) *exec.Cmd {
+				child := exec.CommandContext(childCtx, os.Args[0], "-test.run=^TestAdminTunnelWorkerSubprocess$")
+				child.Dir = workspace
+				child.Env = append(adminTunnelEnvironment(workspace), adminTunnelTestWorker+"=enabled")
+				session = adminTunnelTestSession{ctx: childCtx, child: child}
+				return child
+			}
+			if completed != nil {
+				releaseSlot := release
+				release = func() {
+					releaseSlot()
+					select {
+					case completed <- session:
+					case <-ctx.Done():
+					}
+				}
+			}
+			handleAdminTunnel(ctx, conn, root, timeout, createWorker, release)
 		})
 	}()
 	t.Cleanup(func() {
@@ -271,7 +324,7 @@ func startAdminTunnelFixture(t *testing.T, timeout time.Duration) (root, port st
 	return root, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 }
 
-func startAdminTunnelConsole(t *testing.T, port string) net.Conn {
+func dialAdminTunnelFixture(t *testing.T, port string) net.Conn {
 	t.Helper()
 	conn, err := net.Dial("tcp4", "127.0.0.1:"+port)
 	if err != nil {
@@ -279,14 +332,51 @@ func startAdminTunnelConsole(t *testing.T, port string) net.Conn {
 	}
 	t.Cleanup(func() { _ = conn.Close() })
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	return conn
+}
+
+func startAdminTunnelConsole(t *testing.T, port string, readyTimeout time.Duration) (net.Conn, *bufio.Reader) {
+	t.Helper()
+	conn := dialAdminTunnelFixture(t, port)
+	_ = conn.SetDeadline(time.Now().Add(readyTimeout))
 	if _, err := io.WriteString(conn, "console\n"); err != nil {
 		t.Fatal(err)
 	}
-	prompt, err := bufio.NewReader(conn).ReadString('>')
+	input := bufio.NewReader(conn)
+	readAdminTunnelPrompt(t, input)
+	return conn, input
+}
+
+func readAdminTunnelPrompt(t *testing.T, input *bufio.Reader) {
+	t.Helper()
+	prompt, err := input.ReadString('>')
 	if err != nil || !strings.Contains(prompt, "iori>") {
-		t.Fatal("console never became ready")
+		t.Fatalf("console prompt did not arrive, error %v", err)
 	}
-	return conn
+}
+
+func waitAdminTunnelTestSession(t *testing.T, root string, completed <-chan adminTunnelTestSession) adminTunnelTestSession {
+	t.Helper()
+	select {
+	case session := <-completed:
+		if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+			t.Fatalf("private workspace remained after releasing the session, entries %d, error %v", len(entries), err)
+		}
+		return session
+	case <-time.After(5 * time.Second):
+		t.Fatal("admin tunnel did not release the session")
+		return adminTunnelTestSession{}
+	}
+}
+
+func assertFreshAdminTunnelConsole(t *testing.T, port string) {
+	t.Helper()
+	var output, diagnostics bytes.Buffer
+	args := []string{"--port", port, "console"}
+	if exit := runAdminAttach(t.Context(), args, strings.NewReader("exit\n"), &output, &diagnostics); exit != 0 ||
+		!strings.Contains(output.String(), "iori>") {
+		t.Fatalf("console did not accept a fresh attachment, exit %d", exit)
+	}
 }
 
 func waitAdminTunnelWorkspaceClean(t *testing.T, root string) {

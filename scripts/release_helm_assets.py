@@ -3,6 +3,7 @@
 """Site assets introduced by the Helm installation profile."""
 
 import ast
+import hashlib
 import json
 import re
 
@@ -60,14 +61,26 @@ KIND_PROVIDERS = {
 KIND_PROVIDER_INDEXES = {
     f"{PREREQUISITES}/upstream/{role}.json": pin for role, (_, _, pin) in KIND_PROVIDERS.items()
 }
-V59_HELM_ADDITIONS = (KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, *KIND_PROVIDER_INDEXES)
+KIND_CONTROL_PLANE = {
+    "kube-apiserver": ("v1.36.1", "2460df74307cafacf674573c88df511aeb1aece9daa7fbd968fe27cb1c8c4588"),
+    "kube-controller-manager": ("v1.36.1", "c8adb8daee5b30576bd87638a89351ab8388b3fda466bedb7eacf10cde77dbe7"),
+    "kube-scheduler": ("v1.36.1", "3a4333e8ba6e1f74c9bc467c791a06a26808474e8819582cf130cfe0fddc3155"),
+    "etcd": ("3.6.8-0", "397189418d1a00e500c0605ad18d1baf3b541a1004d768448c367e48071622e5"),
+}
+KIND_CONTROL_ASSETS = tuple(
+    f"{PREREQUISITES}/{path}" for role in KIND_CONTROL_PLANE
+    for path in (f"upstream/{role}.index.json", f"upstream/{role}.manifest.json",
+                 f"upstream/{role}.oci.json", f"node/bootstrap/{role}+json.json")
+)
+V59_HELM_ADDITIONS = (KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, *KIND_PROVIDER_INDEXES, *KIND_CONTROL_ASSETS)
 # The Kind mapping, consumer node image, certificate and Zot service must agree.
 # The Zot chart archive itself is already pinned in KIND_HOOK_CHARTS.
 V59_BUILD_REGISTRY_SHA256 = {
     **KIND_PROVIDER_INDEXES,
+    **{f"{PREREQUISITES}/upstream/{role}.index.json": pin for role, (_, pin) in KIND_CONTROL_PLANE.items()},
     f"{PREREQUISITES}/kyverno-zot-workload-identity.yaml": "24fca997942d746cc77df0c042721ca037020ebbf0bcda45540a2a7b398c0e83",
     KIND_BUILD_REGISTRY: "77181dda3f3c86b2e5ff80144b0f3f14dd93ec2e3771b80467f1e88902498485",
-    f"{PREREQUISITES}/kind-openbao.yaml": "d4e47cd7484af32de48a872f88a1ee7474e4f0b453b9055f86d6b4c91f789ecd",
+    f"{PREREQUISITES}/kind-openbao.yaml": "73f7bf8e5de17200b9cab72677202210c79621431b2522f07cd015542b5ab373",
     f"{PREREQUISITES}/release-zot.yaml": "200ed18454d1e2646adcb2fff11f1fdbe173f6aade31c8d20e5c7ed996fa408a",
     f"{PREREQUISITES}/helm/release-authority/Chart.yaml": "b0b89d81c689554b56de05f1f266b7b7fe1832e8536c5ac28e337c20ca8632d3",
     f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "7aeb1981cc415dc1b28cb1078c7c29d3570dc0a4f2eef841b814cfe55062d303",
@@ -140,8 +153,51 @@ KIND_IMAGES = {
 }
 
 
+def verify_kind_control_plane(root, instructions):
+    """Anchor all four kubeadm substitutions in the original upstream indexes."""
+    site = root / PREREQUISITES
+    for role, (tag, pin) in KIND_CONTROL_PLANE.items():
+        source = f"registry.k8s.io/{role}:{tag}"
+        prefix = site / "upstream" / role
+        index = json.loads(prefix.with_suffix(".index.json").read_bytes())
+        children = [m for m in index["manifests"] if m.get("platform", {}).get("os") == "linux"
+                    and m["platform"].get("architecture") == "amd64"]
+        raw = prefix.with_suffix(".manifest.json").read_bytes()
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        docker = "application/vnd.docker.distribution.manifest.v2+json"
+        if (len(children) != 1 or children[0]["digest"] != digest or children[0]["size"] != len(raw)
+                or children[0]["mediaType"] != docker):
+            raise ValueError(f"unexpected Kind control plane manifest for {role}")
+        manifest = json.loads(raw)
+        if (manifest["schemaVersion"] != 2 or manifest["mediaType"] != docker
+                or manifest["config"]["mediaType"] != "application/vnd.docker.container.image.v1+json"
+                or any(x["mediaType"] != "application/vnd.docker.image.rootfs.diff.tar.gzip"
+                       for x in manifest["layers"])):
+            raise ValueError(f"unexpected Kind control plane media types for {role}")
+        # Preserve the config, exact compressed blobs and layer order.
+        manifest["mediaType"] = "application/vnd.oci.image.manifest.v1+json"
+        manifest["config"]["mediaType"] = "application/vnd.oci.image.config.v1+json"
+        for layer in manifest["layers"]:
+            layer["mediaType"] = "application/vnd.oci.image.layer.v1.tar+gzip"
+        oci = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        if prefix.with_suffix(".oci.json").read_bytes() != oci:
+            raise ValueError(f"unexpected Kind control plane OCI conversion for {role}")
+        image = f"172.18.0.1:30555/iori/upstream/{source}@sha256:{hashlib.sha256(oci).hexdigest()}"
+        patch = [{"op": "test", "path": "/spec/containers/0/image", "value": source},
+                 {"op": "replace", "path": "/spec/containers/0/image", "value": image}]
+        actual = (site / "node/bootstrap" / f"{role}+json.json").read_bytes()
+        if actual != (json.dumps(patch, indent=2) + "\n").encode():
+            raise ValueError(f"unexpected Kind static Pod override for {role}")
+        link = f"../../{PREREQUISITES}/upstream/{role}"
+        row = (f"| `{source}` | [`sha256:{pin}`]({link}.index.json) | [`{digest}`]({link}.manifest.json) "
+               f"| [`{image}`]({link}.oci.json) |")
+        if instructions.splitlines().count(row) != 1:
+            raise ValueError(f"unexpected Kind control plane image mapping for {role}")
+
+
 def verify_kind_provider_images(root, instructions):
     """Bind Helm inputs and the publication table to the checked upstream indexes."""
+    verify_kind_control_plane(root, instructions)
     installs = [line for line in instructions.splitlines() if line.startswith("helm install ")]
     kyverno = (root / PREREQUISITES / "kyverno-zot-workload-identity.yaml").read_text(encoding="utf-8")
     for role, (source, field, pin) in KIND_PROVIDERS.items():

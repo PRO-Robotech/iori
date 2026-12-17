@@ -1,0 +1,12 @@
+[
+  {
+    "op": "test",
+    "path": "/spec/containers/0/image",
+    "value": "registry.k8s.io/etcd:3.6.8-0"
+  },
+  {
+    "op": "replace",
+    "path": "/spec/containers/0/image",
+    "value": "172.18.0.1:30555/iori/upstream/registry.k8s.io/etcd:3.6.8-0@sha256:74f104071bffe0e3f354d177cd7cd79f0786e719ed3c609212ea211fbb11330d"
+  }
+]
