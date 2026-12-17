@@ -136,6 +136,27 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
 <!-- package:end -->
 
+## Адрес сборочного реестра при перезапуске Docker
+
+При перезагрузке машины Docker назначил другому узлу прежний адрес реестра `172.18.0.5`. Выпущенный сертификат Zot содержит старый IP. Изменение только переменной клиента не обновит TLS, сетевые политики и адреса источников, уже закреплённые в релизах.
+
+Для повторной установки пакета `7ff88ccb` используйте [профиль отдельного сборочного Kind](../../deploy/kind-mvp/prerequisites/kind-build-registry.yaml) из этой ветки. Профиль рассчитан на Linux с приватным мостом Docker `kind`, IPv4-шлюзом `172.18.0.1` и свободным TCP-портом `30555`. Проверьте их до создания реестра. Порт закреплён только за адресом моста. Для другой сети заранее согласуйте адрес шлюза в `listenAddress`, обеих переменных реестра, IP SAN и публичном каталоге доверия containerd.
+
+В каталоге `deploy/kind-mvp/prerequisites` выберите отдельный новый файл `KUBECONFIG` для сборочного Kind. Сначала выполните команды подготовки реестра.
+
+```sh
+export IORI_BOOTSTRAP_REGISTRY_IP=172.18.0.1
+export IORI_BOOTSTRAP_REGISTRY=172.18.0.1:30555
+kind create cluster --config kind-build-registry.yaml --name iori-stage43b-01a27eab --wait 180s
+helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
+helm install --create-namespace --wait --timeout 5m iori-release-authority helm/release-authority -n prt-iori-release --set-string registryAddress="$IORI_BOOTSTRAP_REGISTRY_IP"
+helm install --create-namespace --wait --timeout 5m zot helm/zot-0.1.124.tgz -n prt-iori-release -f release-zot.yaml
+```
+
+До создания основного стенда проверьте, что Zot предъявляет сертификат из текущего `CertificateRequest` для `tls-iori-release-zot-server` и его цепочка проходит проверку для адреса шлюза. Следуйте [правилам публикации образов](../../deploy/kind-mvp/prerequisites/README.md#сборочный-реестр-на-отдельном-kind). Укажите публичный CA этого реестра для `IORI_BOOTSTRAP_REGISTRY_CA` и поместите его вместе с `hosts.toml` в отдельный каталог `certs.d/172.18.0.1_30555_` рядом с распакованным пакетом. Сверьте каждый digest чтением из Zot.
+
+Для нового чистого Kind смените `KUBECONFIG` на отдельный файл, сохраните адрес реестра и выполните [43 команды установки](#последовательность-установки) в указанном порядке. В повторном прогоне имя основного Kind — `iori-bao43b-01a27eab`, контекст приёмки — `kind-iori-bao43b-01a27eab`. Этот профиль меняет размещение внешнего реестра. Содержимое пакета и закреплённые образы остаются прежними.
+
 ## Свидетельства и недостающие проверки
 
 ### Чистый Kind с пакетом `bb1dead1`
