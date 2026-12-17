@@ -37,6 +37,12 @@ type VaultWorkloadCandidatePage struct {
 	NextProjectID string
 }
 
+type applicationControllerTargetRepository interface {
+	ListApplicationControllerTargets(context.Context, store.Address, string) ([]store.AssignmentState, error)
+}
+
+var _ applicationControllerTargetRepository = (*store.Store)(nil)
+
 func (pin VaultWorkloadInstallation) valid() bool {
 	return ids.IsValid(pin.ControllerHomeAccountID, "acc") && ids.IsValid(pin.ControllerSubjectID, "sva") && jwsv1.ValidID(pin.TargetID)
 }
@@ -80,20 +86,9 @@ func (s *Service) ListVaultWorkloadCandidates(ctx context.Context, pin VaultWork
 		return VaultWorkloadCandidatePage{}, err
 	}
 	project := projects[0]
-	first, err := s.listControllerCandidates(ctx, project, pin.ControllerSubjectID)
+	candidates, err := s.vaultWorkloadCandidates(ctx, pin, project, s.assignments.repo.ListControllerTargets)
 	if err != nil {
 		return VaultWorkloadCandidatePage{}, err
-	}
-	candidates, err := s.registeredVaultWorkloads(ctx, pin, first)
-	if err != nil {
-		return VaultWorkloadCandidatePage{}, err
-	}
-	latest, err := s.listControllerCandidates(ctx, project, pin.ControllerSubjectID)
-	if err != nil {
-		return VaultWorkloadCandidatePage{}, err
-	}
-	if !slices.EqualFunc(first, latest, sameAssignmentPlanBasis) {
-		return VaultWorkloadCandidatePage{}, apierror.Dependency()
 	}
 	currentProjects, err := s.vaultWorkloadProjects(ctx, pin, afterProjectID)
 	if err != nil {
@@ -107,6 +102,50 @@ func (s *Service) ListVaultWorkloadCandidates(ctx context.Context, pin VaultWork
 		page.NextProjectID = project.ProjectID
 	}
 	return page, nil
+}
+
+// ListApplicationVaultWorkloadCandidates reads the complete candidate set for
+// one application. Its address locates the application, and each candidate must
+// prove current assignment to the installed controller, home Account and target.
+func (s *Service) ListApplicationVaultWorkloadCandidates(ctx context.Context, pin VaultWorkloadInstallation, application store.Address,
+) (VaultWorkloadCandidatePage, error) {
+	if !s.AssignmentsEnabled() || !pin.valid() || !validInstallationWorkloadProject(application) ||
+		!validApplicationAddress(application, application.ApplicationID) {
+		return VaultWorkloadCandidatePage{}, apierror.NotFound()
+	}
+	if ctx == nil || ctx.Err() != nil {
+		return VaultWorkloadCandidatePage{}, apierror.Dependency()
+	}
+	repository, ok := s.assignments.repo.(applicationControllerTargetRepository)
+	if !ok {
+		return VaultWorkloadCandidatePage{}, apierror.Dependency()
+	}
+	candidates, err := s.vaultWorkloadCandidates(ctx, pin, application, repository.ListApplicationControllerTargets)
+	if err != nil {
+		return VaultWorkloadCandidatePage{}, err
+	}
+	return VaultWorkloadCandidatePage{Candidates: candidates}, nil
+}
+
+func (s *Service) vaultWorkloadCandidates(ctx context.Context, pin VaultWorkloadInstallation, scope store.Address,
+	read func(context.Context, store.Address, string) ([]store.AssignmentState, error),
+) ([]VaultWorkloadCandidate, error) {
+	first, err := readControllerCandidates(ctx, scope, pin.ControllerSubjectID, read)
+	if err != nil {
+		return nil, err
+	}
+	candidates, err := s.registeredVaultWorkloads(ctx, pin, first)
+	if err != nil {
+		return nil, err
+	}
+	latest, err := readControllerCandidates(ctx, scope, pin.ControllerSubjectID, read)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.EqualFunc(first, latest, sameAssignmentPlanBasis) {
+		return nil, apierror.Dependency()
+	}
+	return candidates, nil
 }
 
 func (s *Service) vaultWorkloadProjects(ctx context.Context, pin VaultWorkloadInstallation, afterProjectID string) ([]store.Address, error) {

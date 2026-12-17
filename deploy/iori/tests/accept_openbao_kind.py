@@ -688,10 +688,11 @@ def worker_spec(image, *, bindings=None):
     return {"schemaVersion": "1", "components": [worker]}
 
 
-def web_spec(image):
+def web_spec(image, *, updated=False):
+    marker = "iori-next2" if updated else "iori-ready"
     listener = (
         "while true; do "
-        r"printf 'HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\niori-ready' "
+        rf"printf 'HTTP/1.1 200 OK\r\nContent-Length: {len(marker)}\r\nConnection: close\r\n\r\n{marker}' "
         "| /usr/bin/nc -l -p 8080 -w 2 >/dev/null 2>&1 || sleep 1; done"
     )
     return {"schemaVersion": "1", "components": [{
@@ -895,7 +896,7 @@ class Acceptance:
             read = self.command(console, "verify the registration operation and its exact address",
                                 "operation", "get", "--id", op["id"])["operation"]
             require(read == op, "saved registration confirmation differs from its read-back")
-            return
+            return result
 
     def assign_initial_environment(self, console, account, project_id, app, env):
         try:
@@ -921,6 +922,7 @@ class Acceptance:
         require(assignment.get("generation") == "1", "initial assignment did not reach generation 1")
         require(assignment.get("address") == {"accountId": account, "projectId": project_id, "applicationId": app,
                                              "environmentId": env}, "assignment changed scope")
+        return result
 
     def run(self, context, client, registry, scenario="worker"):
         self.scenario = scenario
@@ -1033,11 +1035,17 @@ class Acceptance:
                               "--reservation", operation["id"])["grants"]
         require(len(grants) == 4 and all(g["bindingId"] for g in grants)
                 and {g["roleId"] for g in grants} == APPLICATION_ROLES, "application grants are incomplete")
-        self.register_reservation(console, created["initialEnvironment"], "first.intent.json")
+        registration = self.register_reservation(console, created["initialEnvironment"], "first.intent.json")
         destination = None
         if self.scenario == "promote":
             destination = self.create_destination(console, account, project_id, app, env)
-        self.assign_initial_environment(console, account, project_id, app, env)
+        assignment = self.assign_initial_environment(console, account, project_id, app, env)
+        if self.scenario == "web-update":
+            self.phase("verify the completed registration and assignment intents")
+            repeated = self.register_reservation(console, created["initialEnvironment"], "first.intent.json")
+            require(registration == repeated, "completed registration changed its receipt")
+            replay = self.command(console, "resume the completed assignment", "resume", "--intent-file", ASSIGNMENT_INTENT)
+            require(assignment == replay, "completed assignment changed its receipt")
         if self.scenario == "catalog":
             self.catalog_trial(console, created["initialEnvironment"])
             return
@@ -1048,10 +1056,11 @@ class Acceptance:
                 "published image address or digest differs")
 
         self.phase("stage the application in the private console")
-        console.put("spec.yaml", web_spec(image) if self.scenario == "web" else worker_spec(image))
+        web = self.scenario in ("web", "web-update")
+        console.put("spec.yaml", web_spec(image) if web else worker_spec(image))
         spec = ("--env", env, "--spec", "spec.yaml")
-        valid = self.validate_spec(console, "validate the worker specification and image", *spec)
-        require(valid["valid"] is True, "invalid worker specification")
+        valid = self.validate_spec(console, "validate the application specification and image", *spec)
+        require(valid["valid"] is True, "invalid application specification")
         revision = self.write_revision(console, "deploy the first revision", "deploy", *spec,
                                        intent="deploy.intent.json", timeout=100)
         self.observe(console, env, revision)
@@ -1061,14 +1070,16 @@ class Acceptance:
         template = deployment["spec"]["template"]["spec"]
         require(deployment["status"].get("availableReplicas") == 1 and template["serviceAccountName"] == app
                 and any(container["image"] == image for container in template["containers"]),
-                "Deployment read-back differs from the accepted worker")
-        if self.scenario == "web":
-            self.verify_web(account, app, env, revision)
+                "Deployment read-back differs from the accepted application")
+        if web:
+            self.verify_web(account, app, env, revision, image)
         elif destination is not None:
             self.promote(console, account, app, env, destination, image, revision)
         else:
             self.bindings_trial(console, account, app, env, image, revision)
         self.verify_audit(console, created["initialEnvironment"], revision)
+        if self.scenario == "web-update":
+            self.web_update(console, created["initialEnvironment"], image, revision)
 
     def verify_audit(self, console, address, revision):
         env = address["environmentId"]
@@ -1094,7 +1105,40 @@ class Acceptance:
             args = (*common, "--page-token", token)
         raise AcceptanceFailure("required audit events were not found within 100 records")
 
-    def verify_web(self, account, app, env, revision):
+    def web_update(self, console, address, image, first):
+        env = address["environmentId"]
+        require(first == "1", "the new environment must start at revision 1")
+        initial = self.history_digest(console, env, first, image)
+        console.put("web-next.yaml", web_spec(image, updated=True))
+        spec = ("--env", env, "--spec", "web-next.yaml")
+        valid = self.validate_spec(console, "validate the changed web response", *spec)
+        require(valid.get("valid") is True, "updated web spec is invalid")
+        digests = [initial]
+        steps = (
+            ("2", "publish the changed web response", ("deploy", *spec), "web-next.intent.json", b"iori-next2"),
+            ("3", "restore the first web response", ("rollback", "--env", env, "--to", first),
+             "restore.intent.json", b"iori-ready"),
+        )
+        for revision, phase, command, intent, marker in steps:
+            saved = self.write_revision(console, phase, *command, intent=intent, timeout=110)
+            require(saved == revision, "web update or rollback committed the wrong revision")
+            self.observe(console, env, revision)
+            self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker)
+            old = str(int(revision) - 1)
+            status = self.command(console, "verify the superseded revision", "status", "--env", env, "--revision", old)
+            require(status.get("address") == address and status.get("revision") == old
+                    and status.get("desiredRevision") == revision
+                    and status.get("result") == status.get("state") == "superseded",
+                    "historical web status did not identify the superseding revision")
+            self.verify_audit(console, address, revision)
+            digests.append(self.history_digest(console, env, revision, image))
+        require(digests[0] == digests[2] != digests[1], "the rollback did not restore the first web digest")
+        page = self.command(console, "verify the three web revisions", "spec", "history", "--env", env, "--page-size", "4")
+        require(not page.get("nextPageToken") and
+                [(row["revision"], row["specDigest"]) for row in page["specRevisions"]]
+                == [("3", digests[2]), ("2", digests[1]), ("1", digests[0])], "web history changed or has gaps")
+
+    def verify_web(self, account, app, env, revision, image, marker=b"iori-ready"):
         self.phase("verify the private web response")
         pods = self.read_kube("-n", account, "get", "pods")["items"]
         ready = []
@@ -1102,6 +1146,7 @@ class Acceptance:
             meta = pod["metadata"]
             annotations = meta.get("annotations", {})
             if (not meta.get("deletionTimestamp") and pod["spec"].get("serviceAccountName") == app
+                    and [c["image"] for c in pod["spec"]["containers"] if c["name"] == "app"] == [image]
                     and meta.get("labels", {}).get("iori.pro-robotech.io/environment-id") == env
                     and annotations.get("iori.pro-robotech.io/spec-revision") == revision
                     and annotations.get("iori.pro-robotech.io/assignment-generation") == "1"
@@ -1113,7 +1158,7 @@ class Acceptance:
             try:
                 connection.request("GET", "/ready")
                 response = connection.getresponse()
-                require(response.status == 200 and response.read(64) == b"iori-ready", "unexpected private web response")
+                require(response.status == 200 and response.read(64) == marker, "unexpected private web response")
             finally:
                 connection.close()
         self.phase("verified HTTP 200 on the private web Pod")
@@ -1430,8 +1475,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=("worker", "web", "promote", "catalog"), default="worker",
-                        help="fresh user trial with bindings and rollback, private web, promotion, or Vault catalog")
+    parser.add_argument("--scenario", choices=("worker", "web", "promote", "catalog", "web-update"), default="worker",
+                        help="fresh user trial with bindings and rollback, private web, promotion, Vault catalog, or web update with rollback")
     args = parser.parse_args()
     require(re.fullmatch(r"kind-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", args.context),
             "--context must name an isolated kind cluster")

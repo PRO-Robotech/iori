@@ -156,14 +156,14 @@ func TestNativeWorkloadHistoryRejectsReplayedPage(t *testing.T) {
 }
 
 func TestNativeWorkloadHistoryValidatesPageAndWire(t *testing.T) {
-	if !(NativeWorkloadKeyPage{Entries: []NativeWorkloadKey{}}).valid("") {
+	if !(NativeWorkloadKeyPage{Entries: []NativeWorkloadKey{}}).valid("", nil) {
 		t.Fatal("explicit empty history was rejected")
 	}
 	full := make([]NativeWorkloadKey, store.MaxWorkloadEnrollmentHistoryPage)
 	for i := range full {
 		full[i] = historyKey(i + 1)
 	}
-	if !(NativeWorkloadKeyPage{Entries: full, NextClientID: full[len(full)-1].ClientID}).valid(historyKey(0).ClientID) {
+	if !(NativeWorkloadKeyPage{Entries: full, NextClientID: full[len(full)-1].ClientID}).valid(historyKey(0).ClientID, nil) {
 		t.Fatal("full sorted history page was rejected")
 	}
 	for _, tc := range []struct {
@@ -187,7 +187,7 @@ func TestNativeWorkloadHistoryValidatesPageAndWire(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			page := NativeWorkloadKeyPage{Entries: []NativeWorkloadKey{historyKey(1), historyKey(2)}, NextClientID: historyKey(2).ClientID}
 			tc.edit(&page)
-			if page.valid(historyKey(0).ClientID) {
+			if page.valid(historyKey(0).ClientID, nil) {
 				t.Fatal("invalid history page was accepted")
 			}
 		})

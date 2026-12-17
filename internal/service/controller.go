@@ -220,7 +220,13 @@ func (s *Service) recheckControllerReport(ctx context.Context, caller attempt, a
 }
 
 func (s *Service) listControllerCandidates(ctx context.Context, parent store.Address, subject string) ([]store.AssignmentState, error) {
-	states, err := s.assignments.repo.ListControllerTargets(ctx, parent, subject)
+	return readControllerCandidates(ctx, parent, subject, s.assignments.repo.ListControllerTargets)
+}
+
+func readControllerCandidates(ctx context.Context, parent store.Address, subject string,
+	read func(context.Context, store.Address, string) ([]store.AssignmentState, error),
+) ([]store.AssignmentState, error) {
+	states, err := read(ctx, parent, subject)
 	if err != nil {
 		return nil, storageError(err)
 	}
@@ -231,6 +237,7 @@ func (s *Service) listControllerCandidates(ctx context.Context, parent store.Add
 	for _, state := range states {
 		address := state.Address
 		if address.AccountID != parent.AccountID || address.ProjectID != parent.ProjectID ||
+			(parent.ApplicationID != "" && address.ApplicationID != parent.ApplicationID) ||
 			address.EnvironmentID <= previous || !environmentIDPattern.MatchString(address.EnvironmentID) ||
 			!validApplicationAddress(applicationAddress(address), address.ApplicationID) {
 			return nil, apierror.Dependency()

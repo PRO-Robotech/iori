@@ -39,7 +39,7 @@ type NativeWorkloadKeyPage struct {
 	NextClientID string              `json:"nextClientId,omitempty"`
 }
 
-func (p NativeWorkloadKeyPage) valid(afterClientID string) bool {
+func (p NativeWorkloadKeyPage) valid(afterClientID string, application *NativeWorkloadApplication) bool {
 	if p.Entries == nil || len(p.Entries) > store.MaxWorkloadEnrollmentHistoryPage {
 		return false
 	}
@@ -47,6 +47,7 @@ func (p NativeWorkloadKeyPage) valid(afterClientID string) bool {
 	for _, key := range p.Entries {
 		if !validNativeWorkloadKey(key.AccountID, key.SubjectID, key.ClientID) ||
 			!ids.IsValid(key.ProjectID, "prj") || !jwsv1.ValidApplicationID(key.ApplicationID) ||
+			!application.includes(key.AccountID, key.ProjectID, key.ApplicationID) ||
 			(key.SelectedClientID != "" && !ids.IsValid(key.SelectedClientID, "soc")) ||
 			key.Retired == (key.ClientID == key.SelectedClientID) ||
 			key.ClientID <= lastClientID || key.Generation < 1 {
@@ -58,11 +59,16 @@ func (p NativeWorkloadKeyPage) valid(afterClientID string) bool {
 }
 
 type nativeWorkloadHistoryRequest struct {
-	Version            int    `json:"version"`
-	InstallationID     string `json:"installationId"`
-	VaultProfileDigest string `json:"vaultProfileDigest"`
-	AttemptID          string `json:"attemptId"`
-	AfterClientID      string `json:"afterClientId,omitempty"`
+	Version            int                        `json:"version"`
+	InstallationID     string                     `json:"installationId"`
+	VaultProfileDigest string                     `json:"vaultProfileDigest"`
+	AttemptID          string                     `json:"attemptId"`
+	AfterClientID      string                     `json:"afterClientId,omitempty"`
+	Application        *NativeWorkloadApplication `json:"application,omitempty"`
+}
+
+func (r nativeWorkloadHistoryRequest) validScope() bool {
+	return (r.Application == nil || r.Application.valid()) && (r.AfterClientID == "" || ids.IsValid(r.AfterClientID, "soc"))
 }
 
 type nativeWorkloadHistoryReply struct {
@@ -75,7 +81,7 @@ type nativeWorkloadHistoryReply struct {
 func (h *projectionAuthorityHandler) serveNativeWorkloadHistory(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, raw []byte) {
 	var request nativeWorkloadHistoryRequest
 	if !jwsv1.DecodeCanonical(raw, &request) || request.Version != projectionAuthorityVersion || !jwsv1.ValidJTI(request.AttemptID) ||
-		(request.AfterClientID != "" && !ids.IsValid(request.AfterClientID, "soc")) {
+		!request.validScope() {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
@@ -87,11 +93,25 @@ func (h *projectionAuthorityHandler) serveNativeWorkloadHistory(ctx context.Cont
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
-	page, err := h.nativeWorkloads.History(ctx, request.AfterClientID)
+	var page NativeWorkloadKeyPage
+	var err error
+	if request.Application == nil {
+		if h.nativeWorkloads.History == nil {
+			projectionAuthorityError(w, http.StatusNotFound)
+			return
+		}
+		page, err = h.nativeWorkloads.History(ctx, request.AfterClientID)
+	} else {
+		if h.nativeWorkloads.ApplicationHistory == nil {
+			projectionAuthorityError(w, http.StatusServiceUnavailable)
+			return
+		}
+		page, err = h.nativeWorkloads.ApplicationHistory(ctx, *request.Application, request.AfterClientID)
+	}
 	if page.Entries == nil {
 		page.Entries = []NativeWorkloadKey{}
 	}
-	if err != nil || ctx.Err() != nil || !page.valid(request.AfterClientID) {
+	if err != nil || ctx.Err() != nil || !page.valid(request.AfterClientID, request.Application) {
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -102,18 +122,27 @@ func (h *projectionAuthorityHandler) serveNativeWorkloadHistory(ctx context.Cont
 
 // ReadNativeWorkloadKeys reads one fresh challenge-bound key history page.
 func (c *NativeWorkloadCatalogClient) ReadNativeWorkloadKeys(ctx context.Context, afterClientID string) (NativeWorkloadKeyPage, error) {
+	return c.readNativeWorkloadKeys(ctx, nativeWorkloadHistoryRequest{AfterClientID: afterClientID})
+}
+
+// ReadApplicationWorkloadKeys reads a challenge-bound key history page for one application.
+func (c *NativeWorkloadCatalogClient) ReadApplicationWorkloadKeys(ctx context.Context, app NativeWorkloadApplication, afterClientID string) (NativeWorkloadKeyPage, error) {
+	return c.readNativeWorkloadKeys(ctx, nativeWorkloadHistoryRequest{AfterClientID: afterClientID, Application: &app})
+}
+
+func (c *NativeWorkloadCatalogClient) readNativeWorkloadKeys(ctx context.Context, request nativeWorkloadHistoryRequest) (NativeWorkloadKeyPage, error) {
 	if c == nil || c.history == nil || ctx == nil || ctx.Err() != nil {
 		return NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
 	}
-	if afterClientID != "" && !ids.IsValid(afterClientID, "soc") {
+	if !request.validScope() {
 		return NativeWorkloadKeyPage{}, vaultkv.ErrInvalid
 	}
 	attempt, err := uuid.NewRandom()
 	if err != nil {
 		return NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
 	}
-	request := nativeWorkloadHistoryRequest{Version: projectionAuthorityVersion, InstallationID: c.installation,
-		VaultProfileDigest: c.vaultProfileDigest, AttemptID: attempt.String(), AfterClientID: afterClientID}
+	request.Version, request.InstallationID = projectionAuthorityVersion, c.installation
+	request.VaultProfileDigest, request.AttemptID = c.vaultProfileDigest, attempt.String()
 	body, err := projectionAuthorityJSON(request)
 	if err != nil {
 		return NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
@@ -121,7 +150,7 @@ func (c *NativeWorkloadCatalogClient) ReadNativeWorkloadKeys(ctx context.Context
 	raw, err := c.history.Post(ctx, body)
 	var reply nativeWorkloadHistoryReply
 	if err != nil || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != request.Version || reply.AttemptID != request.AttemptID ||
-		reply.RequestDigest != taggedSHA256(body) || ctx.Err() != nil || !reply.NativeWorkloadKeyPage.valid(afterClientID) {
+		reply.RequestDigest != taggedSHA256(body) || ctx.Err() != nil || !reply.NativeWorkloadKeyPage.valid(request.AfterClientID, request.Application) {
 		return NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
 	}
 	return reply.NativeWorkloadKeyPage, nil

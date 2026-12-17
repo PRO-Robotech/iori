@@ -118,6 +118,15 @@ func TestNativeWorkloadProjectionUsesCurrentAssignmentEnrollmentAndKubernetes(t 
 				page.Candidates[0].Identity.ServiceAccountUID != observed.ServiceAccountUID || page.Candidates[0].Identity.ClientID != selected.ClientID) {
 				t.Fatal("catalog did not return independently resolved coordinates")
 			}
+			scope := vaultgrant.NativeWorkloadApplication{AccountID: application.AccountID, ProjectID: application.ProjectID, ApplicationID: application.ApplicationID}
+			scopedPage, err := routes.ListApplication(t.Context(), scope)
+			if err != nil || len(scopedPage.Candidates) != tc.pageCount || scopedPage.NextProjectID != "" ||
+				(len(scopedPage.UnavailableApplications) != 0) != (tc.err != nil) {
+				t.Fatalf("scoped list = %+v, %v", scopedPage, err)
+			}
+			if len(scopedPage.UnavailableApplications) != 0 && scopedPage.UnavailableApplications[0] != scope {
+				t.Fatalf("wrong unavailable application: %+v", scopedPage.UnavailableApplications)
+			}
 			target, err := routes.Read(t.Context(), identity)
 			wantReadErr := tc.readErr
 			if wantReadErr == nil {
@@ -125,6 +134,40 @@ func TestNativeWorkloadProjectionUsesCurrentAssignmentEnrollmentAndKubernetes(t 
 			}
 			if (target != nil) != tc.exact || !errors.Is(err, wantReadErr) {
 				t.Fatalf("read = %v, %v", target != nil, err)
+			}
+		})
+	}
+}
+
+func TestScopedNativeWorkloadListRejectsSubstitutedOrIncompletePages(t *testing.T) {
+	scope := vaultgrant.NativeWorkloadApplication{AccountID: "acc00000000000000001", ProjectID: "prj00000000000000001",
+		ApplicationID: "iap-00000000000000001"}
+	address, _ := nativeWorkloadApplicationAddress(scope)
+	address.EnvironmentID = "ien-00000000000000001"
+	candidate := service.VaultWorkloadCandidate{Address: address, Generation: 7, Revision: 15, TargetsDigest: "sha256:" + strings.Repeat("a", 64)}
+	for _, name := range []string{"other account", "other application", "unexpected cursor", "duplicate environment"} {
+		t.Run(name, func(t *testing.T) {
+			page := service.VaultWorkloadCandidatePage{Candidates: []service.VaultWorkloadCandidate{candidate}}
+			switch name {
+			case "other account":
+				page.Candidates[0].Address.AccountID = "acc00000000000000002"
+			case "other application":
+				page.Candidates[0].Address.ApplicationID = "iap-00000000000000002"
+			case "unexpected cursor":
+				page.NextProjectID = scope.ProjectID
+			case "duplicate environment":
+				page.Candidates = append(page.Candidates, candidate)
+			}
+			resolver := nativeWorkloadProjection{
+				assignments: scopedNativeAssignmentFixture{page: page},
+				enrollments: nativeEnrollmentReader(func(context.Context, store.Address, string) (*store.WorkloadEnrollment, error) {
+					t.Error("cross-scope or incomplete page reached enrollment authority")
+					return nil, vaultkv.ErrUnavailable
+				}),
+			}
+			got, err := resolver.listApplication(t.Context(), scope)
+			if !errors.Is(err, vaultkv.ErrUnavailable) || len(got.Candidates) != 0 || len(got.UnavailableApplications) != 0 || got.NextProjectID != "" {
+				t.Fatalf("invalid scoped page = %+v, %v", got, err)
 			}
 		})
 	}
@@ -277,6 +320,24 @@ type nativeAssignmentFixture struct {
 	t         *testing.T
 	pin       service.VaultWorkloadInstallation
 	candidate service.VaultWorkloadCandidate
+}
+
+func (f nativeAssignmentFixture) ListApplicationVaultWorkloadCandidates(_ context.Context, pin service.VaultWorkloadInstallation, address store.Address) (service.VaultWorkloadCandidatePage, error) {
+	application := f.candidate.Address
+	application.EnvironmentID = ""
+	if pin != f.pin || address != application {
+		f.t.Fatalf("wrong application scope: %+v %+v", pin, address)
+	}
+	return service.VaultWorkloadCandidatePage{Candidates: []service.VaultWorkloadCandidate{f.candidate}}, nil
+}
+
+type scopedNativeAssignmentFixture struct {
+	vaultWorkloadAssignmentReader
+	page service.VaultWorkloadCandidatePage
+}
+
+func (f scopedNativeAssignmentFixture) ListApplicationVaultWorkloadCandidates(context.Context, service.VaultWorkloadInstallation, store.Address) (service.VaultWorkloadCandidatePage, error) {
+	return f.page, nil
 }
 
 func (f nativeAssignmentFixture) ListVaultWorkloadCandidates(_ context.Context, pin service.VaultWorkloadInstallation, after string) (service.VaultWorkloadCandidatePage, error) {

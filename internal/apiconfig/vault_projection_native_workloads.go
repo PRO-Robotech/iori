@@ -45,7 +45,7 @@ func (c vaultProjectionOwnerConfig) nativeRegistryMaterialFiles() []string {
 
 func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context, runtime ownerhttp.Config,
 	bindings vaultprojection.RuntimeBindingAuthority, database vaultprojection.DatabaseBindingAuthority,
-	peers []string, identities []vaultRouteIdentity, owners []ownerhttp.Config,
+	peers []string, identities []vaultRouteIdentity, owners []ownerhttp.Config, app *vaultgrant.NativeWorkloadApplication,
 ) ([]*vaultprojection.WorkloadSlot, func(), error) {
 	selected := c.NativeWorkloads
 	openBao := c.Vault.workloadOpenBao
@@ -78,17 +78,15 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 	if err != nil {
 		return nil, nil, err
 	}
-	scan, err := scanNativeWorkloads(ctx, catalog, selected.ClusterID, c.Vault.SubjectEntityIDs)
+	var scan nativeWorkloadScan
+	if app == nil {
+		scan, err = c.discoverNativeWorkloads(ctx, catalog)
+	} else {
+		scan, err = c.discoverNativeApplicationWorkloads(ctx, catalog, *app)
+	}
 	if err != nil {
 		return nil, nil, err
 	}
-	history, current, retired, err := loadNativeWorkloadKeyHistory(ctx, catalog, scan.clients, c.Vault.SubjectEntityIDs)
-	if err != nil {
-		return nil, nil, err
-	}
-	c.nativeKeyHistory = history
-	history.catalog, history.memberships = catalog, scan.memberships
-	c.Vault.workloadClients, c.Vault.retiredWorkloadClients = current, retired
 	if len(scan.candidates) == 0 {
 		return nil, func() {}, nil
 	}
@@ -132,6 +130,22 @@ func (c *vaultProjectionOwnerConfig) openNativeWorkloadSlots(ctx context.Context
 		slots = append(slots, slot)
 	}
 	return slots, images.Close, nil
+}
+
+func (c *vaultProjectionOwnerConfig) discoverNativeWorkloads(ctx context.Context, catalog *vaultgrant.NativeWorkloadCatalogClient,
+) (nativeWorkloadScan, error) {
+	scan, err := scanNativeWorkloads(ctx, catalog, c.NativeWorkloads.ClusterID, c.Vault.SubjectEntityIDs)
+	if err != nil {
+		return nativeWorkloadScan{}, err
+	}
+	history, current, retired, err := loadNativeWorkloadKeyHistory(ctx, catalog, scan.clients, c.Vault.SubjectEntityIDs)
+	if err != nil {
+		return nativeWorkloadScan{}, err
+	}
+	c.nativeKeyHistory = history
+	history.catalog, history.memberships = catalog, scan.memberships
+	c.Vault.workloadClients, c.Vault.retiredWorkloadClients = current, retired
+	return scan, nil
 }
 
 type nativeWorkloadCatalogReader interface {

@@ -37,8 +37,11 @@ type NativeWorkloadRoutes struct {
 	TargetID         string
 	List             func(context.Context, string) (NativeWorkloadPage, error)
 	Read             func(context.Context, RuntimeBindingIdentity) (*ioriv1.ControllerTarget, error)
-	// History enables the read-only key history route.
+	// History enables global key history.
 	History func(context.Context, string) (NativeWorkloadKeyPage, error)
+	// Scoped reads have dedicated callbacks so they never invoke a global scan.
+	ListApplication    func(context.Context, NativeWorkloadApplication) (NativeWorkloadPage, error)
+	ApplicationHistory func(context.Context, NativeWorkloadApplication, string) (NativeWorkloadKeyPage, error)
 }
 
 type NativeWorkloadCandidate struct {
@@ -48,16 +51,24 @@ type NativeWorkloadCandidate struct {
 	Revision      int64                  `json:"revision,string"`
 }
 
-// NativeWorkloadApplication identifies the scope of an uncertain candidate.
-// No rules for this application can be derived from the rest of the page.
+// NativeWorkloadApplication identifies an exact application in the catalog.
 type NativeWorkloadApplication struct {
 	AccountID     string `json:"accountId"`
 	ProjectID     string `json:"projectId"`
 	ApplicationID string `json:"applicationId"`
 }
 
-// NativeWorkloadPage is one Project's candidate scan. An empty page may still
-// carry the position to resume the scan.
+func (a NativeWorkloadApplication) valid() bool {
+	return ids.IsValid(a.AccountID, "acc") && ids.IsValid(a.ProjectID, "prj") && jwsv1.ValidApplicationID(a.ApplicationID)
+}
+
+func (a *NativeWorkloadApplication) includes(accountID, projectID, applicationID string) bool {
+	return a == nil || (a.AccountID == accountID && a.ProjectID == projectID && a.ApplicationID == applicationID)
+}
+
+// NativeWorkloadPage holds candidates for one Project or one exact application.
+// UnavailableApplications marks applications whose candidates could not all be
+// resolved. A Project scan may carry a continuation even when the page is empty.
 type NativeWorkloadPage struct {
 	Candidates              []NativeWorkloadCandidate   `json:"candidates"`
 	UnavailableApplications []NativeWorkloadApplication `json:"unavailableApplications,omitempty"`
@@ -65,11 +76,19 @@ type NativeWorkloadPage struct {
 }
 
 type nativeWorkloadCatalogRequest struct {
-	Version            int    `json:"version"`
-	InstallationID     string `json:"installationId"`
-	VaultProfileDigest string `json:"vaultProfileDigest"`
-	AttemptID          string `json:"attemptId"`
-	AfterProjectID     string `json:"afterProjectId,omitempty"`
+	Version            int                        `json:"version"`
+	InstallationID     string                     `json:"installationId"`
+	VaultProfileDigest string                     `json:"vaultProfileDigest"`
+	AttemptID          string                     `json:"attemptId"`
+	AfterProjectID     string                     `json:"afterProjectId,omitempty"`
+	Application        *NativeWorkloadApplication `json:"application,omitempty"`
+}
+
+func (r nativeWorkloadCatalogRequest) validScope() bool {
+	if r.Application != nil {
+		return r.AfterProjectID == "" && r.Application.valid()
+	}
+	return r.AfterProjectID == "" || ids.IsValid(r.AfterProjectID, "prj")
 }
 
 type nativeWorkloadCatalogReply struct {
@@ -84,8 +103,9 @@ func validNativeRuntimeIdentity(identity RuntimeBindingIdentity) bool {
 		identity.NamespaceUID != identity.ServiceAccountUID
 }
 
-func (p NativeWorkloadPage) valid(afterProjectID string) bool {
+func (p NativeWorkloadPage) valid(afterProjectID string, application *NativeWorkloadApplication) bool {
 	if p.Candidates == nil || len(p.Candidates)+len(p.UnavailableApplications) > store.MaxControllerTargets ||
+		(application != nil && p.NextProjectID != "") ||
 		(p.NextProjectID != "" && (!ids.IsValid(p.NextProjectID, "prj") || p.NextProjectID <= afterProjectID)) {
 		return false
 	}
@@ -105,8 +125,7 @@ func (p NativeWorkloadPage) valid(afterProjectID string) bool {
 	previousApp := ""
 	for _, app := range p.UnavailableApplications {
 		if app.AccountID != first.AccountID || app.ProjectID != first.ProjectID ||
-			!ids.IsValid(app.AccountID, "acc") || !ids.IsValid(app.ProjectID, "prj") ||
-			!jwsv1.ValidApplicationID(app.ApplicationID) || app.ApplicationID <= previousApp {
+			!app.valid() || !application.includes(app.AccountID, app.ProjectID, app.ApplicationID) || app.ApplicationID <= previousApp {
 			return false
 		}
 		previousApp = app.ApplicationID
@@ -117,6 +136,7 @@ func (p NativeWorkloadPage) valid(afterProjectID string) bool {
 		identity := candidate.Identity
 		_, duplicate := deployments[candidate.DeploymentUID]
 		if !validNativeRuntimeIdentity(identity) || identity.AccountID != first.AccountID || identity.ProjectID != first.ProjectID ||
+			!application.includes(identity.AccountID, identity.ProjectID, identity.ApplicationID) ||
 			identity.ClusterID != first.ClusterID || identity.NamespaceUID != first.NamespaceUID ||
 			identity.EnvironmentID <= previousEnvironment || !jwsv1.ValidJTI(candidate.DeploymentUID) || duplicate ||
 			candidate.DeploymentUID == identity.NamespaceUID || candidate.DeploymentUID == identity.ServiceAccountUID ||
@@ -141,7 +161,7 @@ func (h *projectionAuthorityHandler) isWorkloadTargetReader(peer string) bool {
 func (h *projectionAuthorityHandler) serveNativeWorkloadCatalog(ctx context.Context, w http.ResponseWriter, state *tls.ConnectionState, raw []byte) {
 	var request nativeWorkloadCatalogRequest
 	if !jwsv1.DecodeCanonical(raw, &request) || request.Version != projectionAuthorityVersion || !jwsv1.ValidJTI(request.AttemptID) ||
-		(request.AfterProjectID != "" && !ids.IsValid(request.AfterProjectID, "prj")) {
+		!request.validScope() {
 		projectionAuthorityError(w, http.StatusBadRequest)
 		return
 	}
@@ -153,11 +173,21 @@ func (h *projectionAuthorityHandler) serveNativeWorkloadCatalog(ctx context.Cont
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
-	page, err := h.nativeWorkloads.List(ctx, request.AfterProjectID)
+	var page NativeWorkloadPage
+	var err error
+	if request.Application == nil {
+		page, err = h.nativeWorkloads.List(ctx, request.AfterProjectID)
+	} else {
+		if h.nativeWorkloads.ListApplication == nil {
+			projectionAuthorityError(w, http.StatusServiceUnavailable)
+			return
+		}
+		page, err = h.nativeWorkloads.ListApplication(ctx, *request.Application)
+	}
 	if page.Candidates == nil {
 		page.Candidates = []NativeWorkloadCandidate{}
 	}
-	if err != nil || ctx.Err() != nil || !page.valid(request.AfterProjectID) {
+	if err != nil || ctx.Err() != nil || !page.valid(request.AfterProjectID, request.Application) {
 		projectionAuthorityError(w, http.StatusServiceUnavailable)
 		return
 	}
@@ -189,18 +219,27 @@ func NewNativeWorkloadCatalogClient(cfg ownerhttp.Config, installation, vaultPro
 
 // ReadNativeWorkloads reads a fresh challenge-bound candidate page.
 func (c *NativeWorkloadCatalogClient) ReadNativeWorkloads(ctx context.Context, afterProjectID string) (NativeWorkloadPage, error) {
+	return c.readNativeWorkloads(ctx, nativeWorkloadCatalogRequest{AfterProjectID: afterProjectID})
+}
+
+// ReadApplicationWorkloads reads the challenge-bound candidate page for one application.
+func (c *NativeWorkloadCatalogClient) ReadApplicationWorkloads(ctx context.Context, app NativeWorkloadApplication) (NativeWorkloadPage, error) {
+	return c.readNativeWorkloads(ctx, nativeWorkloadCatalogRequest{Application: &app})
+}
+
+func (c *NativeWorkloadCatalogClient) readNativeWorkloads(ctx context.Context, request nativeWorkloadCatalogRequest) (NativeWorkloadPage, error) {
 	if c == nil || c.client == nil || ctx == nil || ctx.Err() != nil {
 		return NativeWorkloadPage{}, vaultkv.ErrUnavailable
 	}
-	if afterProjectID != "" && !ids.IsValid(afterProjectID, "prj") {
+	if !request.validScope() {
 		return NativeWorkloadPage{}, vaultkv.ErrInvalid
 	}
 	attempt, err := uuid.NewRandom()
 	if err != nil {
 		return NativeWorkloadPage{}, vaultkv.ErrUnavailable
 	}
-	request := nativeWorkloadCatalogRequest{Version: projectionAuthorityVersion, InstallationID: c.installation,
-		VaultProfileDigest: c.vaultProfileDigest, AttemptID: attempt.String(), AfterProjectID: afterProjectID}
+	request.Version, request.InstallationID = projectionAuthorityVersion, c.installation
+	request.VaultProfileDigest, request.AttemptID = c.vaultProfileDigest, attempt.String()
 	body, err := projectionAuthorityJSON(request)
 	if err != nil {
 		return NativeWorkloadPage{}, vaultkv.ErrUnavailable
@@ -208,7 +247,7 @@ func (c *NativeWorkloadCatalogClient) ReadNativeWorkloads(ctx context.Context, a
 	raw, err := c.client.Post(ctx, body)
 	var reply nativeWorkloadCatalogReply
 	if err != nil || !jwsv1.DecodeCanonical(raw, &reply) || reply.Version != request.Version || reply.AttemptID != request.AttemptID ||
-		reply.RequestDigest != taggedSHA256(body) || ctx.Err() != nil || !reply.NativeWorkloadPage.valid(afterProjectID) {
+		reply.RequestDigest != taggedSHA256(body) || ctx.Err() != nil || !reply.NativeWorkloadPage.valid(request.AfterProjectID, request.Application) {
 		return NativeWorkloadPage{}, vaultkv.ErrUnavailable
 	}
 	return reply.NativeWorkloadPage, nil

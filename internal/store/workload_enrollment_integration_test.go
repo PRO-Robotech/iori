@@ -296,13 +296,44 @@ func testInstallationWorkloadEnrollmentHistory(t *testing.T, repo, failing *Stor
 	if page, err := repo.ListInstallationWorkloadEnrollmentHistory(ctx, installation, "", 2); err != nil || len(page) != 0 {
 		t.Fatalf("unassigned applications disclosed in retirement history: %+v, %v", page, err)
 	}
+	application := first.Enrollment.Address
+	if got, err := repo.ListApplicationWorkloadEnrollmentHistory(ctx, installation, application, "", 2); err != nil || len(got) != 0 {
+		t.Fatalf("scoped history disclosed unassigned keys: %+v, %v", got, err)
+	}
 	address := assignHistoryFixture(t, repo, first, installation)
 	other := installation
 	other.ControllerSubjectID = ids.NewID("sva")
 	assignHistoryFixture(t, repo, otherApp, other)
 	ownHome := installation
 	ownHome.ControllerHomeAccountID = otherApp.Enrollment.Address.AccountID
-	assignHistoryFixture(t, repo, otherApp, ownHome)
+	sibling := assignHistoryFixture(t, repo, otherApp, ownHome)
+	t.Run("application_controller_targets", func(t *testing.T) {
+		subject := installation.ControllerSubjectID
+		for _, want := range []Address{address, sibling} {
+			app := want
+			app.EnvironmentID = ""
+			got, err := repo.ListApplicationControllerTargets(t.Context(), app, subject)
+			if err != nil || len(got) != 1 || got[0].Address != want || got[0].Latest == nil || got[0].Latest.ControllerSubjectID != subject {
+				t.Fatalf("scoped targets for %+v: %+v, %v", app, got, err)
+			}
+		}
+		if got, err := repo.ListApplicationControllerTargets(t.Context(), application, other.ControllerSubjectID); err != nil || len(got) != 0 {
+			t.Fatalf("foreign controller received targets: %+v, %v", got, err)
+		}
+		for _, id := range []string{subject, other.ControllerSubjectID} {
+			if got, err := failing.ListApplicationControllerTargets(t.Context(), application, id); got != nil || !errors.Is(err, ErrWALUnavailable) {
+				t.Fatalf("targets exposed before WAL confirmation: %+v, %v", got, err)
+			}
+		}
+		for _, invalid := range []Address{address, {}, {AccountID: application.AccountID, ProjectID: application.ProjectID}} {
+			if got, err := repo.ListApplicationControllerTargets(t.Context(), invalid, subject); got != nil || !errors.Is(err, ErrWorkloadEnrollmentInvalid) {
+				t.Fatalf("invalid application scope: %+v, %v", got, err)
+			}
+		}
+		if got, err := repo.ListApplicationControllerTargets(t.Context(), application, ""); got != nil || !errors.Is(err, ErrWorkloadEnrollmentInvalid) {
+			t.Fatalf("empty controller: %+v, %v", got, err)
+		}
+	})
 
 	// Transfer the first Environment to a different controller and target.
 	// Current assignment discovery can no longer see this application.
@@ -416,6 +447,51 @@ func testInstallationWorkloadEnrollmentHistory(t *testing.T, repo, failing *Stor
 		t.Fatalf("history routine is executable outside the runtime role: %v, %v", broadlyCallable, err)
 	}
 	testHistorySQLScope(t, runtime, installation, address)
+
+	// A second application belongs to the same installation. Filtering after a
+	// global LIMIT would now lose a key, repeat a page, or expose another app.
+	assignHistoryFixture(t, repo, otherApp, installation)
+	t.Run("application history", func(t *testing.T) {
+		for i, cursor := range []string{"", page[0].ClientID, page[1].ClientID} {
+			got, err := repo.ListApplicationWorkloadEnrollmentHistory(t.Context(), installation, application, cursor, 1)
+			if err != nil || (i < 2 && (len(got) != 1 || got[0] != page[i])) || (i == 2 && len(got) != 0) {
+				t.Fatalf("scoped page %d changed: %+v, %v", i, got, err)
+			}
+		}
+		second := otherApp.Enrollment.Address
+		for _, tc := range []struct {
+			name   string
+			pin    WorkloadEnrollmentInstallation
+			app    Address
+			client string
+		}{
+			{"same installation", installation, second, otherApp.Enrollment.ClientID},
+			{"ordinary home", ownHome, second, otherApp.Enrollment.ClientID},
+			{"other cluster", newCluster, application, otherCL.Enrollment.ClientID},
+			{"other audience", newAudience, application, otherAudience.Enrollment.ClientID},
+			{"controller", other, application, ""},
+			{"controller home", foreignHome, application, ""},
+			{"target", foreignTarget, application, ""},
+			{"wrong account", installation, Address{AccountID: second.AccountID, ProjectID: application.ProjectID, ApplicationID: application.ApplicationID}, ""},
+			{"wrong project", installation, Address{AccountID: application.AccountID, ProjectID: second.ProjectID, ApplicationID: application.ApplicationID}, ""},
+			{"wrong application", installation, Address{AccountID: application.AccountID, ProjectID: application.ProjectID, ApplicationID: second.ApplicationID}, ""},
+		} {
+			got, err := repo.ListApplicationWorkloadEnrollmentHistory(t.Context(), tc.pin, tc.app, "", 2)
+			if err != nil || (tc.client == "" && len(got) != 0) ||
+				(tc.client != "" && (len(got) != 1 || got[0].ClientID != tc.client || got[0].Address != tc.app)) {
+				t.Errorf("%s: unexpected application history: %+v, %v", tc.name, got, err)
+			}
+		}
+		if got, err := failing.ListApplicationWorkloadEnrollmentHistory(t.Context(), installation, application, "", 2); got != nil || !errors.Is(err, ErrWALUnavailable) {
+			t.Fatalf("scoped history exposed before WAL confirmation: %+v, %v", got, err)
+		}
+		for _, invalid := range []Address{{}, address, {AccountID: application.AccountID, ProjectID: application.ProjectID},
+			{AccountID: application.AccountID, ProjectID: "not-a-project", ApplicationID: application.ApplicationID}} {
+			if got, err := repo.ListApplicationWorkloadEnrollmentHistory(t.Context(), installation, invalid, "", 2); got != nil || !errors.Is(err, ErrWorkloadEnrollmentInvalid) {
+				t.Fatalf("invalid scope allowed: %+v, %v", got, err)
+			}
+		}
+	})
 }
 
 func assignHistoryFixture(t *testing.T, repo *Store, enrollment WorkloadEnrollmentRequest, installation WorkloadEnrollmentInstallation) Address {

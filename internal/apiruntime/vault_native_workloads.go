@@ -41,6 +41,12 @@ type vaultWorkloadAssignmentReader interface {
 	ReadInstallationVaultWorkloadTarget(context.Context, service.VaultWorkloadInstallation, store.Address, string) (*ioriv1.ControllerTarget, error)
 }
 
+type vaultApplicationWorkloadAssignmentReader interface {
+	ListApplicationVaultWorkloadCandidates(context.Context, service.VaultWorkloadInstallation, store.Address) (service.VaultWorkloadCandidatePage, error)
+}
+
+var _ vaultApplicationWorkloadAssignmentReader = (*service.Service)(nil)
+
 type nativeWorkloadProjection struct {
 	config                            NativeWorkloadProjectionConfig
 	installationID, cluster, audience string
@@ -62,6 +68,7 @@ func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, er
 	}
 	routes := &vaultgrant.NativeWorkloadRoutes{
 		CallerURI: r.config.CallerURI, ProofCallerURI: r.config.ProofCallerURI, RuntimeCallerURI: r.config.RuntimeCallerURI, TargetID: pin.TargetID, List: r.list, Read: r.read,
+		ListApplication: r.listApplication, ApplicationHistory: r.applicationHistory,
 	}
 	if r.historyStore != nil {
 		routes.History = r.history
@@ -71,7 +78,42 @@ func (r nativeWorkloadProjection) routes() (*vaultgrant.NativeWorkloadRoutes, er
 
 func (r nativeWorkloadProjection) list(ctx context.Context, after string) (vaultgrant.NativeWorkloadPage, error) {
 	page, err := r.assignments.ListVaultWorkloadCandidates(ctx, r.config.Installation, after)
-	if err != nil || ctx.Err() != nil || len(page.Candidates) > store.MaxControllerTargets {
+	if err != nil {
+		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
+	}
+	return r.observePage(ctx, page)
+}
+
+func (r nativeWorkloadProjection) listApplication(ctx context.Context, scope vaultgrant.NativeWorkloadApplication) (vaultgrant.NativeWorkloadPage, error) {
+	application, valid := nativeWorkloadApplicationAddress(scope)
+	reader, ok := r.assignments.(vaultApplicationWorkloadAssignmentReader)
+	if !valid || !ok || ctx == nil || ctx.Err() != nil {
+		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
+	}
+	page, err := reader.ListApplicationVaultWorkloadCandidates(ctx, r.config.Installation, application)
+	if err != nil || ctx.Err() != nil || page.NextProjectID != "" || len(page.Candidates) > store.MaxControllerTargets {
+		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
+	}
+	var previousEnvironment string
+	for _, candidate := range page.Candidates {
+		address := candidate.Address
+		environment := address.EnvironmentID
+		address.EnvironmentID = ""
+		if address != application || !jwsv1.ValidEnvironmentID(environment) || environment <= previousEnvironment {
+			return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
+		}
+		previousEnvironment = environment
+	}
+	return r.observePage(ctx, page)
+}
+
+func nativeWorkloadApplicationAddress(scope vaultgrant.NativeWorkloadApplication) (store.Address, bool) {
+	address := store.Address{AccountID: scope.AccountID, ProjectID: scope.ProjectID, ApplicationID: scope.ApplicationID}
+	return address, ids.IsValid(address.AccountID, "acc") && ids.IsValid(address.ProjectID, "prj") && jwsv1.ValidApplicationID(address.ApplicationID)
+}
+
+func (r nativeWorkloadProjection) observePage(ctx context.Context, page service.VaultWorkloadCandidatePage) (vaultgrant.NativeWorkloadPage, error) {
+	if ctx.Err() != nil || len(page.Candidates) > store.MaxControllerTargets {
 		return vaultgrant.NativeWorkloadPage{}, vaultkv.ErrUnavailable
 	}
 	resolved := make([]*vaultgrant.NativeWorkloadCandidate, len(page.Candidates))

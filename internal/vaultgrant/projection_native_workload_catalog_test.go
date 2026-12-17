@@ -146,11 +146,11 @@ func TestNativeWorkloadCatalogValidatesTheWholeProjectPage(t *testing.T) {
 			second := first
 			second.Identity.EnvironmentID, second.DeploymentUID = "ien-223456789abcdefgh", "190208ba-3877-448b-a182-258cbe522264"
 			page := NativeWorkloadPage{Candidates: []NativeWorkloadCandidate{first, second}, NextProjectID: first.Identity.ProjectID}
-			if !page.valid("") {
+			if !page.valid("", nil) {
 				t.Fatal("invalid fixture page")
 			}
 			tc.edit(&page)
-			if page.valid("") {
+			if page.valid("", nil) {
 				t.Fatal("accepted an invalid page")
 			}
 		})

@@ -244,7 +244,8 @@ func (h *projectionAuthorityHandler) ServeHTTP(w http.ResponseWriter, r *http.Re
 			return
 		}
 	case NativeWorkloadCatalogPath, NativeWorkloadHistoryPath:
-		if h.nativeWorkloads == nil || (path == NativeWorkloadHistoryPath && h.nativeWorkloads.History == nil) {
+		if h.nativeWorkloads == nil ||
+			(path == NativeWorkloadHistoryPath && h.nativeWorkloads.History == nil && h.nativeWorkloads.ApplicationHistory == nil) {
 			http.NotFound(w, r)
 			return
 		}

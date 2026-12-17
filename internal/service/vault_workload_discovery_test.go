@@ -130,6 +130,125 @@ func TestListVaultWorkloadCandidatesRejectsChangedOrUncertainPage(t *testing.T) 
 	}
 }
 
+func TestListApplicationVaultWorkloadCandidatesUsesOnlyThePinnedApplication(t *testing.T) {
+	pin := workloadDiscoveryPin
+	project := store.Address{AccountID: "acc00000000000000002", ProjectID: "prj00000000000000001"}
+	first := vaultDiscoveryAssignment(t, project, "ien-00000000000000001", pin.ControllerHomeAccountID, pin.TargetID)
+	otherApp := vaultDiscoveryAssignment(t, project, "ien-00000000000000002", pin.ControllerHomeAccountID, pin.TargetID)
+	otherApp.Address.ApplicationID = "iap-00000000000000002"
+	sibling := vaultDiscoveryAssignment(t, project, "ien-00000000000000003", pin.ControllerHomeAccountID, pin.TargetID)
+	otherHome := vaultDiscoveryAssignment(t, project, "ien-00000000000000004", "acc00000000000000003", pin.TargetID)
+	otherTarget := vaultDiscoveryAssignment(t, project, "ien-00000000000000005", pin.ControllerHomeAccountID, "other-target")
+	application := applicationAddress(first.Address)
+	for _, tc := range []struct {
+		name     string
+		wantCode codes.Code
+		readErr  error
+		change   func([]store.AssignmentState, int) []store.AssignmentState
+	}{
+		{name: "all eligible sibling environments while another application changes"},
+		{name: "selected registration unavailable", wantCode: codes.Unavailable},
+		{name: "assignment repository unavailable", wantCode: codes.Unavailable, readErr: store.ErrWALUnavailable},
+		{name: "cross-account result", wantCode: codes.Unavailable, change: func(states []store.AssignmentState, _ int) []store.AssignmentState {
+			states[0].Address.AccountID = "acc00000000000000003"
+			return states
+		}},
+		{name: "cross-application result", wantCode: codes.Unavailable, change: func(states []store.AssignmentState, _ int) []store.AssignmentState {
+			states[1] = otherApp
+			return states
+		}},
+		{name: "incomplete assignment result", wantCode: codes.Unavailable, change: func(states []store.AssignmentState, read int) []store.AssignmentState {
+			if read == 2 {
+				return states[1:]
+			}
+			return states
+		}},
+		{name: "assignment moved during registration", wantCode: codes.Unavailable, change: func(states []store.AssignmentState, read int) []store.AssignmentState {
+			if read == 2 {
+				moved := *states[1].Latest
+				moved.ControllerHomeAccountID = "acc00000000000000003"
+				states[1].Latest, states[1].Active = &moved, &moved
+			}
+			return states
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			projectStates := []store.AssignmentState{first, otherApp, sibling, otherHome, otherTarget}
+			svc := &Service{
+				registration: projectionTargetRegistration(func(_ context.Context, address store.Address) (bool, error) {
+					if address != first.Address && address != sibling.Address {
+						t.Errorf("unrelated environment reached registration: %+v", address)
+						return false, store.ErrWALUnavailable
+					}
+					if tc.name == "selected registration unavailable" {
+						return false, store.ErrWALUnavailable
+					}
+					return true, nil
+				}),
+				assignments: &assignments{repo: scopedVaultDiscoveryRepository{
+					vaultDiscoveryRepository: vaultDiscoveryRepository{
+						projects: func(string, string, string, int) ([]store.Address, error) {
+							t.Fatal("scoped discovery performed a global Project scan")
+							return nil, store.ErrWALUnavailable
+						},
+						targets: func(store.Address, string) ([]store.AssignmentState, error) {
+							t.Fatal("scoped discovery queried assignments for the whole Project")
+							return nil, store.ErrWALUnavailable
+						},
+					},
+					applicationTargets: func(address store.Address, subject string) ([]store.AssignmentState, error) {
+						if address != application || subject != pin.ControllerSubjectID {
+							t.Fatalf("wrong application or controller: %+v %q", address, subject)
+						}
+						if tc.readErr != nil {
+							return nil, tc.readErr
+						}
+						reads++
+						if reads == 2 {
+							updated := *projectStates[1].Current
+							updated.Revision++
+							projectStates[1].Current = &updated
+						}
+						var states []store.AssignmentState
+						for _, state := range projectStates {
+							if applicationAddress(state.Address) == address {
+								states = append(states, state)
+							}
+						}
+						if tc.change != nil {
+							states = tc.change(states, reads)
+						}
+						return states, nil
+					},
+				}},
+			}
+			page, err := svc.ListApplicationVaultWorkloadCandidates(t.Context(), pin, application)
+			if status.Code(err) != tc.wantCode || page.NextProjectID != "" {
+				t.Fatalf("scoped page = %+v, %v", page, err)
+			}
+			if tc.wantCode != codes.OK {
+				if len(page.Candidates) != 0 {
+					t.Fatalf("uncertain page disclosed candidates: %+v", page)
+				}
+				return
+			}
+			if reads != 2 || len(page.Candidates) != 2 || page.Candidates[0].Address != first.Address || page.Candidates[1].Address != sibling.Address {
+				t.Fatalf("scoped page after %d reads = %+v", reads, page)
+			}
+		})
+	}
+}
+
+func TestListApplicationVaultWorkloadCandidatesRequiresScopedRepository(t *testing.T) {
+	svc := &Service{assignments: &assignments{repo: vaultDiscoveryRepository{}}}
+	application := store.Address{AccountID: "acc00000000000000002", ProjectID: "prj00000000000000001", ApplicationID: "iap-00000000000000001"}
+	page, err := svc.ListApplicationVaultWorkloadCandidates(t.Context(), workloadDiscoveryPin, application)
+	if status.Code(err) != codes.Unavailable || len(page.Candidates) != 0 || page.NextProjectID != "" {
+		t.Fatalf("missing scoped repository produced a page: %+v %v", page, err)
+	}
+}
+
 func TestReadInstallationVaultWorkloadTargetUsesPinnedAssignment(t *testing.T) {
 	pin := workloadDiscoveryPin
 	for _, tc := range []struct {
@@ -222,6 +341,15 @@ func (r vaultDiscoveryRepository) ListInstallationControllerProjects(_ context.C
 
 func (r vaultDiscoveryRepository) ListControllerTargets(_ context.Context, project store.Address, subject string) ([]store.AssignmentState, error) {
 	return r.targets(project, subject)
+}
+
+type scopedVaultDiscoveryRepository struct {
+	vaultDiscoveryRepository
+	applicationTargets func(application store.Address, subject string) ([]store.AssignmentState, error)
+}
+
+func (r scopedVaultDiscoveryRepository) ListApplicationControllerTargets(_ context.Context, application store.Address, subject string) ([]store.AssignmentState, error) {
+	return r.applicationTargets(application, subject)
 }
 
 func vaultDiscoveryAssignment(t *testing.T, project store.Address, environment, home, target string) store.AssignmentState {

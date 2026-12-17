@@ -11,6 +11,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/store"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -86,6 +87,75 @@ func TestNativeWorkloadHistoryDistinguishesKnownRetiredKeysFromTheCurrentKey(t *
 			}
 		})
 	}
+}
+
+func TestNativeApplicationWorkloadHistoryUsesExactScopeAndPreservesCurrentKey(t *testing.T) {
+	scope := vaultgrant.NativeWorkloadApplication{AccountID: "acc00000000000000001", ProjectID: "prj00000000000000001",
+		ApplicationID: "iap-00000000000000001"}
+	application, _ := nativeWorkloadApplicationAddress(scope)
+	pin := service.VaultWorkloadInstallation{ControllerHomeAccountID: "acc00000000000000002",
+		ControllerSubjectID: "sva00000000000000002", TargetID: "workloads"}
+	installation := store.WorkloadEnrollmentInstallation{ControllerHomeAccountID: pin.ControllerHomeAccountID,
+		ControllerSubjectID: pin.ControllerSubjectID, TargetID: pin.TargetID, ClusterID: "kind-iori", Audience: "urn:iori:workload"}
+	now := time.Now().UTC().Truncate(time.Second)
+	cursor := "soc00000000000000001"
+	for _, name := range []string{"same application after controller transfer", "foreign application", "foreign account", "stale cursor", "enrollment authority unavailable"} {
+		t.Run(name, func(t *testing.T) {
+			row := store.WorkloadEnrollmentHistoryEntry{Address: application, ServiceAccountID: "sva00000000000000001",
+				ClientID: "soc00000000000000002", Generation: 2, ExpiresAt: now.Add(time.Hour)}
+			invalid := true
+			switch name {
+			case "foreign application":
+				row.Address.ApplicationID = "iap-00000000000000002"
+			case "foreign account":
+				row.Address.AccountID = "acc00000000000000003"
+			case "stale cursor":
+				row.ClientID = cursor
+			default:
+				invalid = false
+			}
+			resolver := nativeWorkloadProjection{config: NativeWorkloadProjectionConfig{Installation: pin}, cluster: installation.ClusterID,
+				audience: installation.Audience, historyStore: scopedNativeHistoryReader{read: func(_ context.Context, gotPin store.WorkloadEnrollmentInstallation,
+					address store.Address, after string, limit int) ([]store.WorkloadEnrollmentHistoryEntry, error) {
+					if gotPin != installation || address != application || after != cursor || limit != nativeWorkloadHistoryPageSize {
+						t.Fatalf("wrong scoped history query: %+v %+v %q %d", gotPin, address, after, limit)
+					}
+					return []store.WorkloadEnrollmentHistoryEntry{row}, nil
+				}},
+				enrollments: nativeEnrollmentReader(func(_ context.Context, got store.Address, cluster string) (*store.WorkloadEnrollment, error) {
+					if invalid || got != application || cluster != installation.ClusterID {
+						t.Errorf("invalid scoped history reached enrollment authority: %+v %q", got, cluster)
+					}
+					if name == "enrollment authority unavailable" {
+						return nil, store.ErrWALUnavailable
+					}
+					return &store.WorkloadEnrollment{Address: application, ClusterID: cluster, Audience: installation.Audience,
+						ServiceAccountID: row.ServiceAccountID, ClientID: row.ClientID, NativeSourceVersion: now, ExpiresAt: row.ExpiresAt}, nil
+				}),
+			}
+			page, err := resolver.applicationHistory(t.Context(), scope, cursor)
+			if invalid || name == "enrollment authority unavailable" {
+				if !errors.Is(err, vaultkv.ErrUnavailable) || len(page.Entries) != 0 || page.NextClientID != "" {
+					t.Fatalf("uncertain application history produced a page: %+v %v", page, err)
+				}
+				return
+			}
+			if err != nil || len(page.Entries) != 1 || page.Entries[0].Retired || page.Entries[0].SelectedClientID != row.ClientID {
+				t.Fatalf("current enrollment lost after controller transfer: %+v %v", page, err)
+			}
+		})
+	}
+}
+
+type scopedNativeHistoryReader struct {
+	nativeWorkloadHistoryStore
+	read func(context.Context, store.WorkloadEnrollmentInstallation, store.Address, string, int) ([]store.WorkloadEnrollmentHistoryEntry, error)
+}
+
+func (f scopedNativeHistoryReader) ListApplicationWorkloadEnrollmentHistory(ctx context.Context, p store.WorkloadEnrollmentInstallation, address store.Address,
+	after string, limit int,
+) ([]store.WorkloadEnrollmentHistoryEntry, error) {
+	return f.read(ctx, p, address, after, limit)
 }
 
 type nativeHistoryReader func(context.Context, store.WorkloadEnrollmentInstallation, string, int) ([]store.WorkloadEnrollmentHistoryEntry, error)

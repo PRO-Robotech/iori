@@ -10,8 +10,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 )
 
 const (
@@ -297,6 +300,24 @@ func (s *Store) ListInstallationControllerProjects(ctx context.Context, homeAcco
 // ListControllerTargets returns current targets in canonical environment-ID order.
 // The latest assignment is complete. Current includes only the revision for list summaries.
 func (s *Store) ListControllerTargets(ctx context.Context, project Address, subject string) ([]AssignmentState, error) {
+	return s.listControllerTargets(ctx, project, subject, "")
+}
+
+// ListApplicationControllerTargets reads the complete set of current environments
+// for an application's policy proof. Both snapshots must filter before LIMIT.
+func (s *Store) ListApplicationControllerTargets(ctx context.Context, application Address, subject string) ([]AssignmentState, error) {
+	if !validControllerApplication(application) || !ids.IsValid(subject, "sva") {
+		return nil, ErrWorkloadEnrollmentInvalid
+	}
+	return s.listControllerTargets(ctx, application, subject, application.ApplicationID)
+}
+
+func validControllerApplication(a Address) bool {
+	return ids.IsValid(a.AccountID, "acc") && ids.IsValid(a.ProjectID, "prj") &&
+		jwsv1.ValidApplicationID(a.ApplicationID) && a.EnvironmentID == ""
+}
+
+func (s *Store) listControllerTargets(ctx context.Context, project Address, subject, applicationID string) ([]AssignmentState, error) {
 	const query = `SELECT ` + assignmentRecordColumns + `,
 		h.account_id, h.project_id, h.application_id, h.environment_id, spec.revision
 		FROM iori.assignment_heads AS h JOIN iori.assignment_generations AS g
@@ -309,11 +330,12 @@ func (s *Store) ListControllerTargets(ctx context.Context, project Address, subj
 			(h.account_id, h.project_id, h.application_id, h.environment_id, h.active_generation)
 		AND a.generation = h.latest_generation
 		WHERE (h.account_id, h.project_id, h.controller_subject_id) = ($1, $2, $3)
+		AND ($5::text = '' OR h.application_id = $5)
 		AND e.confirmed AND app.confirmed AND g.generation = h.latest_generation
 		ORDER BY h.environment_id COLLATE pg_catalog."C" LIMIT $4`
 	var states []AssignmentState
 	err := s.protected(ctx, project, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
-		rows, err := tx.Query(ctx, query, project.AccountID, project.ProjectID, subject, MaxControllerTargets+1)
+		rows, err := tx.Query(ctx, query, project.AccountID, project.ProjectID, subject, MaxControllerTargets+1, applicationID)
 		if err != nil {
 			return false, fmt.Errorf("query controller targets: %w", err)
 		}

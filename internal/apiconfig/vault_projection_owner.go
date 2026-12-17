@@ -212,7 +212,7 @@ func (c vaultProjectionOwnerConfig) openProofHandlers(ctx context.Context, reade
 			return nil, nil, err
 		}
 	}
-	slots, closeSlots, err := c.openWorkloadSlots(ctx, reserved, actorTransport, listener, metadata)
+	slots, closeSlots, err := c.openWorkloadSlots(ctx, reserved, actorTransport, listener, metadata, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -346,7 +346,7 @@ func ReconcileVaultProjection(ctx context.Context, path string, previous *vaultp
 	}
 	// Native discovery replaces both client maps. The catalog, policy writer
 	// and the key-history check must all use the result of this pass.
-	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &candidateTransport, nil, nil)
+	slots, closeSlots, err := cfg.openWorkloadSlots(ctx, nil, &candidateTransport, nil, nil, nil)
 	if err != nil {
 		return fmt.Errorf("discover Vault workload slots: %w", err)
 	}
@@ -504,7 +504,14 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 func (c vaultProjectionOwnerConfig) readNativePlanPolicy(ctx context.Context, journal vaultprojection.AppliedJournal,
 	reserved []string, actors *ownerhttp.Config, listener *tls.Certificate, plan *effectreadback.WorkloadPlan,
 ) (vaultprojection.WorkloadPlanPolicyEvidence, error) {
-	slots, closeSlots, err := c.openWorkloadSlots(ctx, reserved, actors, listener, nil)
+	if plan == nil || c.NativeWorkloads == nil {
+		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
+	}
+	address := plan.Scope.Address
+	app := vaultgrant.NativeWorkloadApplication{
+		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
+	}
+	slots, closeSlots, err := c.openWorkloadSlots(ctx, reserved, actors, listener, nil, &app)
 	if err != nil {
 		return vaultprojection.WorkloadPlanPolicyEvidence{}, vaultprojection.ErrProjectionUnavailable
 	}
@@ -563,7 +570,7 @@ func (c vaultProjectionOwnerConfig) projectionAuthorityTransport(owner ReadOwner
 }
 
 func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, reserved []string, actors *ownerhttp.Config, listener *tls.Certificate,
-	metadata *installedVaultProjectionMetadata,
+	metadata *installedVaultProjectionMetadata, app *vaultgrant.NativeWorkloadApplication,
 ) ([]*vaultprojection.WorkloadSlot, func(), error) {
 	if len(c.Workloads) == 0 && c.NativeWorkloads == nil {
 		if c.Runtime != nil || c.DatabaseOwner != nil || len(c.Vault.DatabaseKVMounts) != 0 {
@@ -632,7 +639,7 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 		return nil, nil, err
 	}
 	if c.NativeWorkloads != nil {
-		return c.openNativeWorkloadSlots(ctx, transport, bindings, database, peers, identities, owners)
+		return c.openNativeWorkloadSlots(ctx, transport, bindings, database, peers, identities, owners, app)
 	}
 	slots := make([]*vaultprojection.WorkloadSlot, 0, len(c.Workloads))
 	var closers []func()

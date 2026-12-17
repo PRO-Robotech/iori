@@ -21,17 +21,56 @@ type nativeWorkloadHistoryStore interface {
 	ListInstallationWorkloadEnrollmentHistory(context.Context, store.WorkloadEnrollmentInstallation, string, int) ([]store.WorkloadEnrollmentHistoryEntry, error)
 }
 
+type nativeApplicationWorkloadHistoryStore interface {
+	ListApplicationWorkloadEnrollmentHistory(context.Context, store.WorkloadEnrollmentInstallation, store.Address, string, int) ([]store.WorkloadEnrollmentHistoryEntry, error)
+}
+
+var _ nativeApplicationWorkloadHistoryStore = (*store.Store)(nil)
+
+const nativeWorkloadHistoryPageSize = 24
+
+func (r nativeWorkloadProjection) workloadEnrollmentInstallation() store.WorkloadEnrollmentInstallation {
+	pin := r.config.Installation
+	return store.WorkloadEnrollmentInstallation{
+		ControllerHomeAccountID: pin.ControllerHomeAccountID, ControllerSubjectID: pin.ControllerSubjectID, TargetID: pin.TargetID,
+		ClusterID: r.cluster, Audience: r.audience,
+	}
+}
+
 func (r nativeWorkloadProjection) history(ctx context.Context, after string) (vaultgrant.NativeWorkloadKeyPage, error) {
 	if r.historyStore == nil || ctx.Err() != nil {
 		return vaultgrant.NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
 	}
-	const limit = 24
-	pin := r.config.Installation
-	rows, err := r.historyStore.ListInstallationWorkloadEnrollmentHistory(ctx, store.WorkloadEnrollmentInstallation{
-		ControllerHomeAccountID: pin.ControllerHomeAccountID, ControllerSubjectID: pin.ControllerSubjectID, TargetID: pin.TargetID,
-		ClusterID: r.cluster, Audience: r.audience,
-	}, after, limit)
-	if err != nil || ctx.Err() != nil || len(rows) > limit {
+	rows, err := r.historyStore.ListInstallationWorkloadEnrollmentHistory(ctx, r.workloadEnrollmentInstallation(), after, nativeWorkloadHistoryPageSize)
+	if err != nil {
+		return vaultgrant.NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
+	}
+	return r.resolveWorkloadHistory(ctx, rows)
+}
+
+func (r nativeWorkloadProjection) applicationHistory(ctx context.Context, scope vaultgrant.NativeWorkloadApplication, after string) (vaultgrant.NativeWorkloadKeyPage, error) {
+	application, valid := nativeWorkloadApplicationAddress(scope)
+	repository, ok := r.historyStore.(nativeApplicationWorkloadHistoryStore)
+	if !valid || !ok || ctx == nil || ctx.Err() != nil || (after != "" && !ids.IsValid(after, "soc")) {
+		return vaultgrant.NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
+	}
+	rows, err := repository.ListApplicationWorkloadEnrollmentHistory(ctx, r.workloadEnrollmentInstallation(), application, after, nativeWorkloadHistoryPageSize)
+	if err != nil || ctx.Err() != nil || len(rows) > nativeWorkloadHistoryPageSize {
+		return vaultgrant.NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
+	}
+	previous := after
+	for _, row := range rows {
+		if row.Address != application || !ids.IsValid(row.ClientID, "soc") || row.ClientID <= previous ||
+			!ids.IsValid(row.ServiceAccountID, "sva") || row.Generation < 1 || !registrationversion.Valid(row.ExpiresAt) {
+			return vaultgrant.NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
+		}
+		previous = row.ClientID
+	}
+	return r.resolveWorkloadHistory(ctx, rows)
+}
+
+func (r nativeWorkloadProjection) resolveWorkloadHistory(ctx context.Context, rows []store.WorkloadEnrollmentHistoryEntry) (vaultgrant.NativeWorkloadKeyPage, error) {
+	if ctx.Err() != nil || len(rows) > nativeWorkloadHistoryPageSize {
 		return vaultgrant.NativeWorkloadKeyPage{}, vaultkv.ErrUnavailable
 	}
 
@@ -86,7 +125,7 @@ func (r nativeWorkloadProjection) history(ctx context.Context, after string) (va
 			SelectedClientID: selectedClientID, Retired: selectedClientID != row.ClientID,
 		})
 	}
-	if len(rows) == limit {
+	if len(rows) == nativeWorkloadHistoryPageSize {
 		result.NextClientID = rows[len(rows)-1].ClientID
 	}
 	return result, nil

@@ -780,6 +780,88 @@ class RegistrationTest(unittest.TestCase):
         self.assertIn("iori-ready", component["args"]["values"][1])
 
 
+class WebUpdateTest(unittest.TestCase):
+    address = {"accountId": "account", "projectId": "project", "applicationId": "app", "environmentId": "env"}
+    image = "zot/app@" + acceptance.ALPINE_DIGEST
+
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.phase = Mock()
+        self.runner.observe = Mock()
+        self.runner.verify_audit = Mock()
+        self.runner.validate_spec = Mock(return_value={"valid": True})
+        self.console = Mock()
+        self.statuses = [
+            {"address": self.address, "revision": old, "desiredRevision": new, "result": "superseded", "state": "superseded"}
+            for old, new in [("1", "2"), ("2", "3")]
+        ]
+        self.history = {"specRevisions": [{"revision": rev, "specDigest": digest}
+                                         for rev, digest in [("3", "A"), ("2", "B"), ("1", "A")]]}
+
+    def update(self, revisions=("2", "3"), digests=("A", "B", "A")):
+        self.runner.write_revision = Mock(side_effect=revisions)
+        self.runner.history_digest = Mock(side_effect=digests)
+        self.runner.verify_web = Mock()
+        self.runner.command = Mock(side_effect=[*self.statuses, self.history])
+        self.runner.web_update(self.console, self.address, self.image, "1")
+
+    def test_web_update_and_rollback_require_exact_history_and_audits(self):
+        self.update()
+        self.assertEqual([c.args[2:] for c in self.runner.write_revision.call_args_list], [
+            ("deploy", "--env", "env", "--spec", "web-next.yaml"),
+            ("rollback", "--env", "env", "--to", "1"),
+        ])
+        self.assertEqual([c.args for c in self.runner.verify_web.call_args_list], [
+            ("account", "app", "env", "2", self.image, b"iori-next2"),
+            ("account", "app", "env", "3", self.image, b"iori-ready"),
+        ])
+        for check in (self.runner.observe, self.runner.verify_audit):
+            self.assertEqual([c.args[-1] for c in check.call_args_list], ["2", "3"])
+        name, spec = self.console.put.call_args.args
+        self.assertEqual(name, "web-next.yaml")
+        component, = spec["components"]
+        self.assertEqual(component["image"], self.image)
+        self.assertIn(r"Content-Length: 10\r\nConnection: close\r\n\r\niori-next2", component["args"]["values"][1])
+
+    def test_wrong_revision_stale_status_or_unrestored_digest_fails(self):
+        for args in ({"revisions": ("1", "3")}, {"digests": ("A", "B", "C")}, {"digests": ("A", "A", "A")}):
+            with self.subTest(args=args), self.assertRaises(acceptance.AcceptanceFailure):
+                self.update(**args)
+        self.statuses[0]["desiredRevision"] = "1"
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            self.update()
+        self.statuses[0]["desiredRevision"] = "2"
+        self.history["specRevisions"].pop()
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            self.update()
+
+    def test_probe_requires_pinned_image_and_exact_response_for_this_revision(self):
+        self.runner.kubectl = ["kubectl"]
+        pod = {"metadata": {"name": "pod", "labels": {"iori.pro-robotech.io/environment-id": "env"},
+                            "annotations": {"iori.pro-robotech.io/spec-revision": "2",
+                                            "iori.pro-robotech.io/assignment-generation": "1"}},
+               "spec": {"serviceAccountName": "app", "containers": [{"name": "app", "image": self.image}]},
+               "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        self.runner.read_kube = Mock(return_value={"items": [pod]})
+        args = ("account", "app", "env", "2", self.image, b"iori-next2")
+        with patch.object(acceptance, "port_forward") as forward, \
+                patch.object(acceptance.http.client, "HTTPConnection") as connection:
+            forward.return_value.__enter__.return_value = 1234
+            response = connection.return_value.getresponse.return_value
+            response.status = 200
+            response.read.return_value = b"iori-next2"
+            self.runner.verify_web(*args)
+            forward.assert_called_once_with(["kubectl"], "account", "pod/pod", 8080)
+            response.read.return_value = b"iori-ready"
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.verify_web(*args)
+            self.assertEqual(connection.return_value.close.call_count, 2)
+            pod["spec"]["containers"][0]["image"] = "other"
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                self.runner.verify_web(*args)
+            self.assertEqual(forward.call_count, 2)
+
+
 class AssignmentTest(unittest.TestCase):
     address = {"accountId": "account", "projectId": "project", "applicationId": "app", "environmentId": "env"}
 
