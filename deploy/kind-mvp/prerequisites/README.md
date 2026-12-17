@@ -53,6 +53,18 @@ kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 44
 
 ## Сборочный реестр на отдельном Kind
 
+Реестр образов сборки работает отдельно от проверяемой установки Iori. Для него нужен второй чистый Kind с тем же закреплённым образом узла из [профиля стенда](kind-openbao.yaml). Сначала проверьте IP узла в приватной сети Docker и задайте его в `IORI_BOOTSTRAP_REGISTRY_IP`. Для доступа используйте `IORI_BOOTSTRAP_REGISTRY` со значением `IP:30555`. В каталоге этой инструкции установите три релиза в контекст реестра.
+
+```sh
+helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
+helm install --create-namespace --wait --timeout 5m iori-release-authority helm/release-authority -n prt-iori-release --set-string registryAddress="$IORI_BOOTSTRAP_REGISTRY_IP"
+helm install --create-namespace --wait --timeout 5m zot helm/zot-0.1.124.tgz -n prt-iori-release -f release-zot.yaml
+```
+
+Издатель подтверждает имя сервера по публичной цепочке cert-manager и собственное право на запись клиентским сертификатом. До запуска стенда проверьте доступность всех закреплённых digest по TLS. Если Docker сменил IP узла, старый сертификат с прежним IP не подтверждает новый адрес. Подготовьте выделенный реестр на новом узле и заново проверьте цепочку и digest. Отключать проверку TLS нельзя.
+
+Для параллельных одноузловых кластеров на этом хосте проверено значение `fs.inotify.max_user_instances=512`. При возврате к 128 после перезагрузки `kube-proxy` завершился с `too many open files`. Проверяйте доступный запас дескрипторов и экземпляров inotify на хосте до создания стенда.
+
 [release-authority](helm/release-authority/Chart.yaml) в `prt-iori-release` принимает приватный IP узла через `registryAddress`. cert-manager выпускает серверный сертификат `tls-iori-release-zot-server` в Secret `zot-tls` и клиентский сертификат `tls-iori-build-to-zot-client` в Secret `iori-build-client`. Клиент использует CN `iori-build` и отдельный CA `tls-iori-release-build-client-ca`. Закрытый ключ клиента получает только сборщик. Zot монтирует открытый сертификат клиентского CA и собственную серверную пару.
 
 [release-zot.yaml](release-zot.yaml) содержит полные values для Zot 0.1.124. NodePort `30555` доступен в локальной сети Docker. Клиенты проверяют сервер по CA `iori-staging-ca`. Сборщик предъявляет свой сертификат для создания и обновления артефактов в `iori/**`. Потребители читают артефакты по digest без клиентского сертификата. После смены клиентского CA перезапустите Zot, чтобы процесс перечитал список доверенных CA.
