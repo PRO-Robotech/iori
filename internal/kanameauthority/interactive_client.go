@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -48,11 +49,45 @@ var (
 
 	errInteractiveClientSpec = errors.New("invalid Kaname interactive client enrollment profile")
 	errInteractiveClientRead = errors.New("Kaname interactive client readback did not match the enrollment profile")
+	errInteractiveCreateUsed = errors.New("prepared Kaname interactive client creation was already used")
+	errInteractiveClosed     = errors.New("Kaname interactive client provisioner is closed")
 	interactiveID            = regexp.MustCompile(`^ic-[0-9abcdefghjkmnpqrstvwxyz]{17}$`)
 	interactiveOAuthID       = regexp.MustCompile(`^oic-[0-9abcdefghjkmnpqrstvwxyz]{17}$`)
 )
 
-const interactiveCreateTimeout = 20 * time.Second
+const (
+	interactiveCreateTimeout   = 20 * time.Second
+	interactiveReadbackTimeout = 20 * time.Second
+)
+
+type interactiveClientFailureStage string
+
+const (
+	interactiveFailureMint            interactiveClientFailureStage = "Mint"
+	interactiveFailureBootstrapClaims interactiveClientFailureStage = "bootstrap claims"
+	interactiveFailureWhoAmI          interactiveClientFailureStage = "WhoAmI"
+	interactiveFailureOperation       interactiveClientFailureStage = "Create operation"
+	interactiveFailureMismatch        interactiveClientFailureStage = "profile mismatch"
+	interactiveFailureReadback        interactiveClientFailureStage = "Get readback"
+)
+
+func (stage interactiveClientFailureStage) Error() string {
+	return "Kaname interactive client enrollment failed at " + string(stage)
+}
+
+// InteractiveClientFailureStage returns a fixed diagnostic label for an
+// enrollment failure when available, or an empty string.
+func InteractiveClientFailureStage(err error) string {
+	var stage interactiveClientFailureStage
+	if errors.As(err, &stage) {
+		switch stage {
+		case interactiveFailureMint, interactiveFailureBootstrapClaims, interactiveFailureWhoAmI,
+			interactiveFailureOperation, interactiveFailureMismatch, interactiveFailureReadback:
+			return string(stage)
+		}
+	}
+	return ""
+}
 
 type interactiveClientCreateError struct {
 	outcome error
@@ -104,6 +139,10 @@ type InteractiveClientCredentials struct {
 	ClientSecret []byte `json:"-"`
 }
 
+// PreparedInteractiveCreate creates and verifies one client using the actor
+// confirmed by PrepareCreate. It can be called only once.
+type PreparedInteractiveCreate func() (InteractiveClientCredentials, error)
+
 func (InteractiveClientCredentials) Format(state fmt.State, _ rune) {
 	_, _ = io.WriteString(state, "[Kaname interactive client credentials]")
 }
@@ -117,6 +156,7 @@ type InteractiveClientProvisioner struct {
 	issuer            string
 	bootstrapAudience string
 	selectAudience    bool
+	closed            atomic.Bool
 }
 
 // OpenInteractiveClient validates trusted installation inputs without dialing.
@@ -173,6 +213,7 @@ func OpenInteractiveClient(config InteractiveClientConfig) (*InteractiveClientPr
 
 // Close releases both administrative connections and the HTTPS transport.
 func (c *InteractiveClientProvisioner) Close() error {
+	c.closed.Store(true)
 	c.identity.CloseIdleConnections()
 	return errors.Join(c.mint.Close(), c.edge.Close())
 }
@@ -181,15 +222,53 @@ func (c *InteractiveClientProvisioner) Close() error {
 // and reads it back before returning its secret. A failed result never carries
 // credential material.
 func (c *InteractiveClientProvisioner) Create(ctx context.Context, spec InteractiveClientSpec) (InteractiveClientCredentials, error) {
+	create, finish, err := c.PrepareCreate(ctx, spec)
+	if err != nil {
+		return InteractiveClientCredentials{}, err
+	}
+	defer finish()
+	return create()
+}
+
+// PrepareCreate snapshots the enrollment profile and confirms the bootstrap
+// actor. The caller must call finish to release it, even if creation is skipped.
+// Calling finish before creation prevents it, as does canceling ctx.
+func (c *InteractiveClientProvisioner) PrepareCreate(ctx context.Context, spec InteractiveClientSpec) (PreparedInteractiveCreate, func(), error) {
 	spec.Labels = maps.Clone(spec.Labels)
 	if err := spec.validate(); err != nil {
-		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, err)
+		return nil, nil, errors.Join(ErrInteractiveClientNotCreated, err)
+	}
+	if c.closed.Load() {
+		return nil, nil, errors.Join(ErrInteractiveClientNotCreated, errInteractiveClosed)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, errors.Join(ErrInteractiveClientNotCreated, err)
 	}
 	actor, finish, err := c.bootstrapActor(ctx)
 	if err != nil {
-		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, err)
+		return nil, nil, errors.Join(ErrInteractiveClientNotCreated, err)
 	}
-	defer finish()
+	var called atomic.Bool
+	return func() (InteractiveClientCredentials, error) {
+		if !called.CompareAndSwap(false, true) {
+			// The first call may already have created the client. Preserve its enrollment claim.
+			return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientOutcomeUnknown, errInteractiveCreateUsed)
+		}
+		defer finish()
+		if c.closed.Load() {
+			return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, errInteractiveClosed)
+		}
+		if err := actor.Err(); err != nil {
+			return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, err)
+		}
+		if grpcPayloadLoggingEnabled() {
+			return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientNotCreated, errLogging)
+		}
+		return c.create(actor, spec)
+	}, finish, nil
+}
+
+func (c *InteractiveClientProvisioner) create(actor context.Context, spec InteractiveClientSpec) (InteractiveClientCredentials, error) {
 	request := &iamv1.CreateInteractiveClientRequest{
 		Name: spec.Name, RedirectUris: []string{spec.RedirectURI}, Labels: spec.Labels,
 	}
@@ -218,15 +297,21 @@ func (c *InteractiveClientProvisioner) Create(ctx context.Context, spec Interact
 	}
 	var reply iamv1.CreateInteractiveClientResponse
 	if !op.GetDone() || op.GetId() == "" || op.GetError() != nil || body == nil || body.UnmarshalTo(&reply) != nil {
-		return InteractiveClientCredentials{}, ErrInteractiveClientOutcomeUnknown
+		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientOutcomeUnknown, interactiveFailureOperation)
 	}
 	created := reply.GetInteractiveClient()
 	if !spec.matches(created, created.GetId(), created.GetClientId()) || !ValidInteractiveClientSecret(reply.GetClientSecret()) {
-		return InteractiveClientCredentials{}, ErrInteractiveClientOutcomeUnknown
+		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientOutcomeUnknown, interactiveFailureMismatch)
 	}
-	observed, err := c.read(actor, created.GetId())
-	if err != nil || !proto.Equal(created, observed) {
-		return InteractiveClientCredentials{}, ErrInteractiveClientOutcomeUnknown
+	if actor.Err() != nil || c.closed.Load() {
+		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientOutcomeUnknown, interactiveFailureReadback)
+	}
+	observed, err := c.read(actor, created.GetId(), interactiveReadbackTimeout)
+	if err != nil {
+		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientOutcomeUnknown, interactiveFailureReadback, err)
+	}
+	if !proto.Equal(created, observed) {
+		return InteractiveClientCredentials{}, errors.Join(ErrInteractiveClientOutcomeUnknown, interactiveFailureMismatch)
 	}
 	return InteractiveClientCredentials{ID: created.GetId(), ClientID: created.GetClientId(), ClientSecret: []byte(reply.GetClientSecret())}, nil
 }
@@ -245,7 +330,7 @@ func (c *InteractiveClientProvisioner) Verify(ctx context.Context, spec Interact
 		return err
 	}
 	defer finish()
-	observed, err := c.read(actor, id)
+	observed, err := c.read(actor, id, callTimeout)
 	if err != nil {
 		return err
 	}
@@ -255,8 +340,8 @@ func (c *InteractiveClientProvisioner) Verify(ctx context.Context, spec Interact
 	return nil
 }
 
-func (c *InteractiveClientProvisioner) read(actor context.Context, id string) (*iamv1.InteractiveClient, error) {
-	ctx, cancel := context.WithTimeout(actor, callTimeout)
+func (c *InteractiveClientProvisioner) read(actor context.Context, id string, timeout time.Duration) (*iamv1.InteractiveClient, error) {
+	ctx, cancel := context.WithTimeout(actor, timeout)
 	defer cancel()
 	client, err := iamv1.NewInternalInteractiveClientServiceClient(c.edge).Get(ctx, &iamv1.GetInteractiveClientRequest{InteractiveClientId: id})
 	if status.Code(err) == codes.NotFound {

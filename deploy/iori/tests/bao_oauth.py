@@ -82,6 +82,13 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
                 self.assertEqual(sources[1], {"configMap": {"name": "bao-certificates-trust", "items": [
                     {"key": "kaname-server.ca.crt", "path": "kaname-ca.pem"},
                 ]}})
+                gates = [src["configMap"] for src in sources
+                         if src.get("configMap", {}).get("name", "").endswith("-receipt")]
+                expected = [] if purpose == "primary" else [{
+                    "name": "iori-api-oauth-primary-receipt", "optional": False,
+                    "items": [{"key": "binding", "path": "primary.ready"}],
+                }]
+                self.assertEqual(gates, expected)
                 receipt = docs["ConfigMap", name]
                 self.assertNotIn("data", receipt)
                 self.assertNotIn("immutable", receipt)

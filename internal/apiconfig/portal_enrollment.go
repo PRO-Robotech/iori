@@ -160,10 +160,26 @@ func (cfg portalEnrollmentConfig) enrollOpenBao(ctx context.Context, delivery ku
 	}
 	return kubeobserve.EnsureOpenBaoPortalClient(ctx, kubeobserve.OpenBaoPortalEnrollmentConfig{
 		PortalEnrollmentConfig: delivery, ReceiptName: cfg.Kubernetes.Receipt, Purpose: cfg.OpenBao.Purpose, Mode: mode,
-	}, store, cfg.openRegistrar)
+	}, store, cfg.preparePortalClient)
 }
 
-func (cfg portalEnrollmentConfig) openRegistrar() (kubeobserve.PortalClientRegistrar, func(), error) {
+func (cfg portalEnrollmentConfig) preparePortalClient(ctx context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
+	registrar, closeRegistrar, err := cfg.openRegistrar()
+	if err != nil {
+		return nil, nil, err
+	}
+	create, finish, err := registrar.PrepareCreate(ctx, spec)
+	if err != nil {
+		closeRegistrar()
+		return nil, nil, err
+	}
+	return create, func() {
+		finish()
+		closeRegistrar()
+	}, nil
+}
+
+func (cfg portalEnrollmentConfig) openRegistrar() (*kanameauthority.InteractiveClientProvisioner, func(), error) {
 	mint, _, _, err := cfg.Mint.load()
 	if err != nil {
 		return nil, nil, errors.New("cannot load the Kaname enrollment mint peer")

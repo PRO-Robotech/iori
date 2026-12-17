@@ -46,9 +46,10 @@ type PortalEnrollmentKV interface {
 	CreateCredentials(context.Context, platformsecrets.OAuthEnrollmentCredentials) error
 }
 
-// OpenPortalClientRegistrar is needed only by a first installer. Existing
-// credentials and a matching receipt can be checked without bootstrap access.
-type OpenPortalClientRegistrar func() (PortalClientRegistrar, func(), error)
+// PreparePortalClient authenticates the installer without creating a client.
+// Only a first installer can prepare. The one-shot action is fenced by both
+// the Kubernetes attempt marker and the matching durable OpenBao claim.
+type PreparePortalClient func(context.Context, kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error)
 
 type openBaoPortalEnrollment struct {
 	cfg      OpenBaoPortalEnrollmentConfig
@@ -71,7 +72,7 @@ type portalPublicReceipt struct {
 // claim and the matching OpenBao CAS-0 claim are both confirmed. A caller
 // observing a previous claim can publish stored credentials, never invoke
 // Kaname Create. Verify mode requires the completed, immutable receipt.
-func EnsureOpenBaoPortalClient(ctx context.Context, cfg OpenBaoPortalEnrollmentConfig, store PortalEnrollmentKV, openRegistrar OpenPortalClientRegistrar) (string, error) {
+func EnsureOpenBaoPortalClient(ctx context.Context, cfg OpenBaoPortalEnrollmentConfig, store PortalEnrollmentKV, prepare PreparePortalClient) (string, error) {
 	issuer, issuerErr := ioriclient.NormalizeOrigin(cfg.Issuer)
 	origin, originErr := ioriclient.NormalizeOrigin(cfg.PortalOrigin)
 	callback := origin + cliportal.KanameOAuthCallbackPath
@@ -97,31 +98,21 @@ func EnsureOpenBaoPortalClient(ctx context.Context, cfg OpenBaoPortalEnrollmentC
 	if marker.Immutable || len(marker.Data) != 0 || cfg.Mode == platformsecrets.ModeVerify {
 		return p.resume(ctx, marker, metadata)
 	}
-	return p.install(ctx, marker, metadata, openRegistrar)
+	return p.install(ctx, marker, metadata, prepare)
 }
 
 func invalidPortalAudienceRune(r rune) bool {
 	return unicode.IsSpace(r) || unicode.IsControl(r)
 }
 
-func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPublicReceipt, metadata portalEnrollmentMetadata, openRegistrar OpenPortalClientRegistrar) (string, error) {
+func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPublicReceipt, metadata portalEnrollmentMetadata, prepare PreparePortalClient) (string, error) {
 	_, claimErr := p.store.ReadClaim(ctx)
 	credential, credentialErr := p.store.ReadCredentials(ctx)
 	clear(credential.Client.ClientSecret)
 	if !errors.Is(claimErr, platformsecrets.ErrNotFound) || !errors.Is(credentialErr, platformsecrets.ErrNotFound) {
 		return "", errors.New("portal OAuth installation requires confirmed absence of the KV claim and credentials")
 	}
-	if openRegistrar == nil {
-		return "", errors.New("portal OAuth installation requires a Kaname enrollment registrar")
-	}
-	registrar, closeRegistrar, err := openRegistrar()
-	if err != nil {
-		return "", err
-	}
-	if closeRegistrar != nil {
-		defer closeRegistrar()
-	}
-	if registrar == nil {
+	if prepare == nil {
 		return "", errors.New("portal OAuth installation requires a Kaname enrollment registrar")
 	}
 	var nonce [16]byte
@@ -129,6 +120,22 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 		return "", errors.New("could not identify the portal OAuth enrollment attempt")
 	}
 	claim := platformsecrets.OAuthEnrollmentClaim{Attempt: hex.EncodeToString(nonce[:]), Binding: p.binding(metadata.UID)}
+	// Bootstrap minting can provision a shared service-account key on cold
+	// start. Leave the installation pristine if the principal cannot yet be
+	// confirmed. A later Job attempt can then repeat only preparation.
+	create, release, err := prepare(ctx, p.spec(metadata.UID, claim.Attempt))
+	if release != nil {
+		defer release()
+	}
+	if err != nil {
+		if stage := kanameauthority.InteractiveClientFailureStage(err); stage != "" {
+			return "", fmt.Errorf("portal OAuth preparation failed before reservation (%s)", stage)
+		}
+		return "", errors.New("portal OAuth preparation failed before reserving the Kaname attempt")
+	}
+	if create == nil || ctx.Err() != nil {
+		return "", errors.New("portal OAuth preparation returned no active enrollment action")
+	}
 	marker.Data = map[string]string{receiptAttemptKey: claim.Attempt}
 	p.write(ctx, marker)
 	observed, current, err := p.read(ctx)
@@ -149,11 +156,14 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 	if err != nil || current.UID != metadata.UID || !observed.pending(claim.Attempt) {
 		return "", errors.New("portal OAuth ConfigMap claim changed before Kaname enrollment")
 	}
-	client, err := registrar.Create(ctx, p.spec(current.UID, claim.Attempt))
+	client, err := create()
 	defer clear(client.ClientSecret)
 	if err != nil {
 		if code, ok := kanameauthority.InteractiveClientCreateStatus(err); ok {
 			return "", fmt.Errorf("portal OAuth enrollment requires recovery of the recorded Kaname attempt (Create RPC %s)", code)
+		}
+		if stage := kanameauthority.InteractiveClientFailureStage(err); stage != "" {
+			return "", fmt.Errorf("portal OAuth enrollment requires recovery of the recorded Kaname attempt (%s)", stage)
 		}
 		return "", errors.New("portal OAuth enrollment requires recovery of the recorded Kaname attempt")
 	}

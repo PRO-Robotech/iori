@@ -35,6 +35,8 @@ type portalOAuthFixture struct {
 	blockSeal   bool
 	createError error
 	creates     atomic.Int32
+	prepared    atomic.Int32
+	released    atomic.Int32
 }
 
 type portalOAuthFixtureKV struct {
@@ -108,12 +110,11 @@ func (f *portalOAuthFixture) Create(_ context.Context, spec kanameauthority.Inte
 	}, nil
 }
 
-func (*portalOAuthFixture) Verify(context.Context, kanameauthority.InteractiveClientSpec, string, string) error {
-	return errors.New("a sealed receipt must be reusable without Kaname bootstrap access")
-}
-
-func (f *portalOAuthFixture) openRegistrar() (PortalClientRegistrar, func(), error) {
-	return f, nil, nil
+func (f *portalOAuthFixture) prepare(ctx context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
+	f.prepared.Add(1)
+	return func() (kanameauthority.InteractiveClientCredentials, error) {
+		return f.Create(ctx, spec)
+	}, func() { f.released.Add(1) }, nil
 }
 
 func newPortalOAuthFixture(t *testing.T) *portalOAuthFixture {
@@ -212,10 +213,10 @@ func TestOpenBaoPortalEnrollmentVerifiesSealedReceiptAfterLostAcknowledgements(t
 	f.mu.Unlock()
 	verify := f.cfg
 	verify.Mode = platformsecrets.ModeVerify
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), verify, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 0 {
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), verify, &f.store, f.prepare); err == nil || id != "" || f.creates.Load() != 0 {
 		t.Fatal("verify mode authorized an installation")
 	}
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); id != testPortalClientID || err != nil {
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); id != testPortalClientID || err != nil {
 		t.Fatalf("lost write acknowledgements could not be reconciled: %v", err)
 	}
 	for _, cfg := range []OpenBaoPortalEnrollmentConfig{verify, f.cfg} {
@@ -226,11 +227,12 @@ func TestOpenBaoPortalEnrollmentVerifiesSealedReceiptAfterLostAcknowledgements(t
 	f.mu.Lock()
 	sealed, updates := f.marker.Immutable, f.updates
 	f.mu.Unlock()
-	if f.creates.Load() != 1 || f.store.claims != 1 || f.store.writes != 1 || updates != 2 || !sealed {
+	if f.prepared.Load() != 1 || f.released.Load() != 1 || f.creates.Load() != 1 ||
+		f.store.claims != 1 || f.store.writes != 1 || updates != 2 || !sealed {
 		t.Fatal("expected one registration, one write per KV record, and one immutable public receipt")
 	}
 	f.store.credentials = platformsecrets.OAuthEnrollmentCredentials{}
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 1 {
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" || f.creates.Load() != 1 {
 		t.Fatal("a sealed public receipt with missing KV was treated as a new installation")
 	}
 }
@@ -241,7 +243,7 @@ func TestOpenBaoPortalEnrollmentRecoversPublicationWithoutKaname(t *testing.T) {
 	f.blockSeal = true
 	f.mu.Unlock()
 	f.store.dropWrite = true
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" {
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" {
 		t.Fatal("a failed seal returned the OAuth client ID")
 	}
 	verify := f.cfg
@@ -260,20 +262,60 @@ func TestOpenBaoPortalEnrollmentRecoversPublicationWithoutKaname(t *testing.T) {
 func TestOpenBaoPortalEnrollmentNeverReissuesAnUnconfirmedKanameAttempt(t *testing.T) {
 	f := newPortalOAuthFixture(t)
 	f.createError = errors.New("fixture private Kaname diagnostic")
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" ||
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" ||
 		strings.Contains(err.Error(), f.createError.Error()) || f.store.writes != 0 {
 		t.Fatal("unconfirmed Kaname result was accepted or exposed")
 	}
 	f.createError = nil
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 1 {
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" || f.creates.Load() != 1 {
 		t.Fatal("an earlier attempt without credentials authorized another registration")
 	}
 	f.mu.Lock()
 	f.marker.Data = nil
 	f.metadata.UID = "restored-marker-different-uid"
 	f.mu.Unlock()
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.openRegistrar); err == nil || id != "" || f.creates.Load() != 1 {
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" || f.creates.Load() != 1 {
 		t.Fatal("a recreated public marker bypassed the existing KV claim")
+	}
+}
+
+func TestOpenBaoPortalEnrollmentPreparesBeforeEitherClaim(t *testing.T) {
+	for _, mode := range []string{"timeout", "identity refused", "no action", "canceled"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPortalOAuthFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			prepare := func(ctx context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
+				create, release, _ := f.prepare(ctx, spec)
+				switch mode {
+				case "timeout":
+					return nil, release, context.DeadlineExceeded
+				case "identity refused":
+					return nil, release, errors.New("private identity diagnostic")
+				case "no action":
+					return nil, release, nil
+				default:
+					cancel()
+					return create, release, nil
+				}
+			}
+			id, err := EnsureOpenBaoPortalClient(ctx, f.cfg, &f.store, prepare)
+			if err == nil || id != "" || strings.Contains(err.Error(), "private identity diagnostic") {
+				t.Fatal("invalid preparation succeeded or exposed private diagnostics")
+			}
+			f.mu.Lock()
+			pristine := f.updates == 0 && len(f.marker.Data) == 0 && !f.marker.Immutable
+			f.mu.Unlock()
+			if !pristine || f.prepared.Load() != 1 || f.released.Load() != 1 || f.creates.Load() != 0 ||
+				f.store.claims != 0 || f.store.writes != 0 {
+				t.Fatal("failed bootstrap left a claim, created a client or retained its actor")
+			}
+			id, err = EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare)
+			if err != nil || id != testPortalClientID || f.prepared.Load() != 2 || f.released.Load() != 2 ||
+				f.creates.Load() != 1 || f.store.claims != 1 || f.store.writes != 1 {
+				t.Fatalf("next Job attempt did not complete exactly one registration: %v", err)
+			}
+		})
 	}
 }
 
@@ -281,15 +323,15 @@ func TestOpenBaoPortalEnrollmentFencesTwoSimultaneousInstallers(t *testing.T) {
 	f := newPortalOAuthFixture(t)
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
-	openRegistrar := func() (PortalClientRegistrar, func(), error) {
+	prepare := func(ctx context.Context, spec kanameauthority.InteractiveClientSpec) (kanameauthority.PreparedInteractiveCreate, func(), error) {
 		entered <- struct{}{}
 		<-release
-		return f.openRegistrar()
+		return f.prepare(ctx, spec)
 	}
 	results := make(chan string, 2)
 	for range 2 {
 		go func() {
-			id, _ := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, openRegistrar)
+			id, _ := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, prepare)
 			results <- id
 		}()
 	}
@@ -303,7 +345,8 @@ func TestOpenBaoPortalEnrollmentFencesTwoSimultaneousInstallers(t *testing.T) {
 	}
 	close(release)
 	first, second := <-results, <-results
-	if first != testPortalClientID && second != testPortalClientID || f.creates.Load() != 1 || f.store.claims != 1 || f.store.writes != 1 {
+	if first != testPortalClientID && second != testPortalClientID || f.creates.Load() != 1 ||
+		f.store.claims != 1 || f.store.writes != 1 || f.prepared.Load() != 2 || f.released.Load() != 2 {
 		t.Fatal("concurrent installers did not converge on one OAuth registration")
 	}
 }

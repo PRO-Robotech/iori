@@ -268,6 +268,15 @@ spec:
               - secret:
                   name: {{ include "iori.baoCertificateSecret" "kaname-internal" }}
                   items: [{key: tls.crt, path: edge.crt}, {key: tls.key, path: edge.key}]
+              {{- if ne $purpose "primary" }}
+              {{- /* Let one Job provision the shared Kaname bootstrap identity on a cold
+                     installation. Only the sealed primary receipt contains binding.
+                     This public field gates scheduling, never authorization. */}}
+              - configMap:
+                  name: {{ $profiles.primary.receiptName }}
+                  optional: false
+                  items: [{key: binding, path: primary.ready}]
+              {{- end }}
               {{- end }}
         - name: agent-config
           configMap:

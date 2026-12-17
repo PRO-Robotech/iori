@@ -52,6 +52,7 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 		selectAudience bool
 		createCode     codes.Code
 		want           error
+		stage          string
 		confirmation   int32
 		creates        int32
 		reads          int32
@@ -59,11 +60,11 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 		{name: "mint confirm create verify", confirmation: 2, creates: 1, reads: 2},
 		{name: "select an explicit audience", selectAudience: true, confirmation: 2, creates: 1, reads: 2},
 		{name: "selected audience changed before get", mode: "audience drift", selectAudience: true,
-			want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1, reads: 1},
-		{name: "wrong signed audience", mode: "audience", want: errBootstrapIdentity},
-		{name: "different authenticated actor", mode: "actor", want: errBootstrapIdentity, confirmation: 1},
-		{name: "authenticated without administrative relation", mode: "no admin", want: errBootstrapIdentity, confirmation: 1},
-		{name: "identity endpoint redirect", mode: "redirect", want: errBootstrapIdentity, confirmation: 1},
+			want: ErrInteractiveClientOutcomeUnknown, stage: "profile mismatch", confirmation: 1, creates: 1, reads: 1},
+		{name: "wrong signed audience", mode: "audience", want: errBootstrapIdentity, stage: "bootstrap claims"},
+		{name: "different authenticated actor", mode: "actor", want: errBootstrapIdentity, stage: "WhoAmI", confirmation: 1},
+		{name: "authenticated without administrative relation", mode: "no admin", want: errBootstrapIdentity, stage: "WhoAmI", confirmation: 1},
+		{name: "identity endpoint redirect", mode: "redirect", want: errBootstrapIdentity, stage: "WhoAmI", confirmation: 1},
 		{name: "already existing name", createCode: codes.AlreadyExists, want: ErrInteractiveClientExists, confirmation: 1, creates: 1},
 		{name: "permission refused", createCode: codes.PermissionDenied, want: ErrInteractiveClientNotCreated, confirmation: 1, creates: 1},
 		{name: "authentication refused", createCode: codes.Unauthenticated, want: ErrInteractiveClientNotCreated, confirmation: 1, creates: 1},
@@ -72,9 +73,10 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 		{name: "canceled creation", createCode: codes.Canceled, want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
 		{name: "creation deadline", createCode: codes.DeadlineExceeded, want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
 		{name: "internal creation error", createCode: codes.Internal, want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
-		{name: "refusal in operation", mode: "failed operation", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
-		{name: "missing live response secret", mode: "empty secret", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1},
-		{name: "client changed before get", mode: "drift", want: ErrInteractiveClientOutcomeUnknown, confirmation: 1, creates: 1, reads: 1},
+		{name: "refusal in operation", mode: "failed operation", want: ErrInteractiveClientOutcomeUnknown, stage: "Create operation", confirmation: 1, creates: 1},
+		{name: "missing live response secret", mode: "empty secret", want: ErrInteractiveClientOutcomeUnknown, stage: "profile mismatch", confirmation: 1, creates: 1},
+		{name: "client changed before get", mode: "drift", want: ErrInteractiveClientOutcomeUnknown, stage: "profile mismatch", confirmation: 1, creates: 1, reads: 1},
+		{name: "get refused", mode: "read error", want: ErrInteractiveClientOutcomeUnknown, stage: "Get readback", confirmation: 1, creates: 1, reads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			config, wire := newInteractiveClientFixture(t, tc.mode, tc.selectAudience, tc.createCode)
@@ -93,6 +95,9 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 			}
 			if code, ok := InteractiveClientCreateStatus(err); code != tc.createCode || ok != (tc.createCode != codes.OK) {
 				t.Fatalf("unexpected Create RPC status: %v, %v", code, ok)
+			}
+			if stage := InteractiveClientFailureStage(err); stage != tc.stage {
+				t.Fatalf("unexpected enrollment failure stage %q (want %q)", stage, tc.stage)
 			}
 			if tc.want != nil {
 				if result.ID != "" || result.ClientID != "" || len(result.ClientSecret) != 0 {
@@ -114,6 +119,142 @@ func TestInteractiveClientEnrollment(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPrepareInteractiveClientCreateSnapshotsAndRunsOnce(t *testing.T) {
+	config, wire := newInteractiveClientFixture(t, "", true, codes.OK)
+	client, err := OpenInteractiveClient(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	spec := wire.spec
+	spec.Labels = maps.Clone(spec.Labels)
+	create, finish, err := client.PrepareCreate(t.Context(), spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	if wire.mints.Load() != 1 || wire.confirmations.Load() != 1 || wire.creates.Load() != 0 || wire.reads.Load() != 0 {
+		t.Fatal("preparation did not stop after Mint and WhoAmI")
+	}
+	spec.Labels["iori-attempt"] = "changed-after-preparation"
+
+	type result struct {
+		credentials InteractiveClientCredentials
+		err         error
+	}
+	start := make(chan struct{})
+	results := make(chan result, 2)
+	for range cap(results) {
+		go func() {
+			<-start
+			credentials, err := create()
+			results <- result{credentials: credentials, err: err}
+		}()
+	}
+	close(start)
+	var successes int
+	for range cap(results) {
+		got := <-results
+		if got.err == nil {
+			successes++
+			if got.credentials.ID != testEnrollmentID || got.credentials.ClientID != testEnrollmentOAuthID ||
+				string(got.credentials.ClientSecret) != testEnrollmentSecret {
+				t.Error("the successful invocation did not deliver the expected credentials")
+			}
+			clear(got.credentials.ClientSecret)
+			continue
+		}
+		if !errors.Is(got.err, errInteractiveCreateUsed) || !emptyInteractiveCredentials(got.credentials) {
+			t.Errorf("parallel invocation did not reject credential delivery: %v", got.err)
+		}
+	}
+	if successes != 1 || wire.mints.Load() != 1 || wire.confirmations.Load() != 1 || wire.creates.Load() != 1 || wire.reads.Load() != 1 {
+		t.Fatal("prepared action did not create and read back exactly once")
+	}
+	credentials, err := create()
+	if !errors.Is(err, errInteractiveCreateUsed) || !emptyInteractiveCredentials(credentials) {
+		t.Fatalf("repeated invocation did not reject credential delivery: %v", err)
+	}
+	for rpc, remaining := range map[string]time.Duration{
+		"Mint":   time.Duration(wire.mintDeadline.Load()),
+		"Create": time.Duration(wire.createDeadline.Load()),
+		"Get":    time.Duration(wire.readDeadline.Load()),
+	} {
+		if remaining <= callTimeout || remaining > 21*time.Second {
+			t.Errorf("%s did not receive a longer, bounded deadline: %v", rpc, remaining)
+		}
+	}
+}
+
+func TestPrepareInteractiveClientCreateStopsOnCancellation(t *testing.T) {
+	for _, mode := range []string{"cancel parent", "release preparation", "close provisioner"} {
+		t.Run(mode, func(t *testing.T) {
+			config, wire := newInteractiveClientFixture(t, "", false, codes.OK)
+			client, err := OpenInteractiveClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			create, finish, err := client.PrepareCreate(ctx, wire.spec)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer finish()
+			switch mode {
+			case "cancel parent":
+				cancel()
+			case "release preparation":
+				finish()
+			case "close provisioner":
+				if err := client.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			credentials, err := create()
+			if !errors.Is(err, ErrInteractiveClientNotCreated) || !emptyInteractiveCredentials(credentials) {
+				t.Fatalf("abandoned preparation did not refuse credential delivery: %v", err)
+			}
+			if wire.mints.Load() != 1 || wire.confirmations.Load() != 1 || wire.creates.Load() != 0 || wire.reads.Load() != 0 {
+				t.Fatal("abandoned preparation issued Create or Get")
+			}
+		})
+	}
+}
+
+func TestPrepareInteractiveClientCreateRefusesUnconfirmedActor(t *testing.T) {
+	for _, tc := range []struct {
+		mode, stage   string
+		confirmations int32
+	}{
+		{mode: "mint error", stage: "Mint"},
+		{mode: "audience", stage: "bootstrap claims"},
+		{mode: "actor", stage: "WhoAmI", confirmations: 1},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			config, wire := newInteractiveClientFixture(t, tc.mode, false, codes.OK)
+			client, err := OpenInteractiveClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = client.Close() })
+			create, finish, err := client.PrepareCreate(t.Context(), wire.spec)
+			if create != nil || finish != nil || !errors.Is(err, ErrInteractiveClientNotCreated) ||
+				InteractiveClientFailureStage(err) != tc.stage || strings.Contains(err.Error(), redactEnrollmentError) {
+				t.Fatalf("unconfirmed preparation did not fail safely: %v", err)
+			}
+			if wire.mints.Load() != 1 || wire.confirmations.Load() != tc.confirmations || wire.creates.Load() != 0 || wire.reads.Load() != 0 {
+				t.Fatal("unconfirmed preparation made unexpected RPCs")
+			}
+		})
+	}
+}
+
+func emptyInteractiveCredentials(credentials InteractiveClientCredentials) bool {
+	return credentials.ID == "" && credentials.ClientID == "" && len(credentials.ClientSecret) == 0
 }
 
 func TestInteractiveClientEnrollmentRejectsUntrustedConfiguration(t *testing.T) {
@@ -142,12 +283,13 @@ type interactiveClientFixture struct {
 	iamv1.UnimplementedInternalBootstrapTokenServiceServer
 	iamv1.UnimplementedInternalInteractiveClientServiceServer
 	*testing.T
-	spec                          InteractiveClientSpec
-	issued                        *iamv1.MintBootstrapTokenResponse
-	mode                          string
-	selectedAudience              string
-	createCode                    codes.Code
-	confirmations, creates, reads atomic.Int32
+	spec                                       InteractiveClientSpec
+	issued                                     *iamv1.MintBootstrapTokenResponse
+	mode                                       string
+	selectedAudience                           string
+	createCode                                 codes.Code
+	mints, confirmations, creates, reads       atomic.Int32
+	mintDeadline, createDeadline, readDeadline atomic.Int64
 }
 
 func newInteractiveClientFixture(t *testing.T, mode string, selectAudience bool, createCode codes.Code) (InteractiveClientConfig, *interactiveClientFixture) {
@@ -223,10 +365,15 @@ func testBootstrapToken(t *testing.T, now time.Time, audience string) *iamv1.Min
 }
 
 func (f *interactiveClientFixture) MintBootstrapToken(ctx context.Context, _ *iamv1.MintBootstrapTokenRequest) (*iamv1.MintBootstrapTokenResponse, error) {
+	f.mints.Add(1)
+	f.mintDeadline.Store(remainingInteractiveDeadline(ctx))
 	assertCaller(f.T, ctx, testEnrollmentPrefix+"kacho-bootstrap-seeder")
 	md, _ := metadata.FromIncomingContext(ctx)
 	if len(md.Get("authorization")) != 0 || len(md.Get("x-kacho-principal-id")) != 0 {
 		f.Error("ambient caller metadata reached Mint")
+	}
+	if f.mode == "mint error" {
+		return nil, status.Error(codes.Unavailable, redactEnrollmentError)
 	}
 	return f.issued, nil
 }
@@ -252,6 +399,7 @@ func (f *interactiveClientFixture) identity(w http.ResponseWriter, r *http.Reque
 
 func (f *interactiveClientFixture) Create(ctx context.Context, req *iamv1.CreateInteractiveClientRequest) (*operationpb.Operation, error) {
 	f.creates.Add(1)
+	f.createDeadline.Store(remainingInteractiveDeadline(ctx))
 	f.assertActor(ctx)
 	if req.GetName() != f.spec.Name || len(req.GetRedirectUris()) != 1 || req.GetRedirectUris()[0] != f.spec.RedirectURI ||
 		len(req.GetPostLogoutRedirectUris()) != 0 || !maps.Equal(req.GetLabels(), f.spec.Labels) {
@@ -281,7 +429,11 @@ func (f *interactiveClientFixture) Create(ctx context.Context, req *iamv1.Create
 
 func (f *interactiveClientFixture) Get(ctx context.Context, req *iamv1.GetInteractiveClientRequest) (*iamv1.InteractiveClient, error) {
 	f.reads.Add(1)
+	f.readDeadline.Store(remainingInteractiveDeadline(ctx))
 	f.assertActor(ctx)
+	if f.mode == "read error" {
+		return nil, status.Error(codes.Unavailable, redactEnrollmentError)
+	}
 	if req.GetInteractiveClientId() != testEnrollmentID {
 		return nil, status.Error(codes.NotFound, "test fixture ID")
 	}
@@ -293,6 +445,13 @@ func (f *interactiveClientFixture) Get(ctx context.Context, req *iamv1.GetIntera
 		client.Audiences = []string{testEnrollmentAudience}
 	}
 	return client, nil
+}
+
+func remainingInteractiveDeadline(ctx context.Context) int64 {
+	if deadline, ok := ctx.Deadline(); ok {
+		return int64(time.Until(deadline))
+	}
+	return 0
 }
 
 func (f *interactiveClientFixture) client() *iamv1.InteractiveClient {

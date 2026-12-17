@@ -1,12 +1,10 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `f702a9da`
+## Подготовка следующего кандидата
 
-Исходники стенда закреплены на `f702a9dadc995f9e7efb334d1ced095e7bd11a73`. Состав пакета проверен. Ниже опубликованы 43 команды установки для нового чистого Kind. Приёмка четырёх пользовательских сценариев на этом пакете ещё не завершена. После последнего install разрешена только приёмка.
+Ревизия `f702a9da` не прошла приёмку. См. [протокол запуска](#чистый-kind-с-пакетом-f702a9da) и [назначения сертификатов](kind-certificates.md). Сборка подставляет в инструкцию ревизию исходников и контрольные суммы образов. Установку выполняйте из одного пакета по его инструкции.
 
 ## Входы установки
-
-* SHA-256 файла `SHA256SUMS` в этом пакете равен `674b5fd07da03d68900136c0607327d6d4d6d2a1d986b7c997d48e6c99c9ba74`. Аттестации сборщика и подпись владельца выпуска пока отсутствуют.
 
 <!-- package:inputs -->
 * Kind 0.32.0, Helm 4.2.4, один узел `kindest/node:v1.36.1@sha256:3489c7674813ba5d8b1a9977baea8a6e553784dab7b84759d1014dbd78f7ebd5`. Используйте [профиль создания Kind](../../deploy/kind-mvp/prerequisites/kind-openbao.yaml) из **собранного пакета**. Он включает каталог `node` с настройкой kubelet для этого digest служебного образа, каталог `admission` для API-сервера и исполняемые файлы из `bin`. Системные DNS, CNI и StorageClass предоставляет Kind. Service CIDR равен `10.96.0.0/16`, адрес `10.96.0.50` выделен Zot.
@@ -35,7 +33,7 @@
 
 ## Последовательность установки
 
-Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao39-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
+Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao40-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
 
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
@@ -85,6 +83,8 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 
 У Envoy параметр `--no-hooks` отключает штатное создание закрытых ключей в Helm. Имена TLS Secret заполняет cert-manager. Для PostgreSQL и API Iori параметр `--skip-crds` позволяет использовать уже установленные CRD релиза `iori-wal-record`. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
 
+При первой установке сначала регистрируется клиент `primary`. Два остальных Job ждут проекции открытого поля `binding` его квитанции. Каждый Job самостоятельно проверяет служебную учётную запись Kaname до записи своей попытки в ConfigMap и OpenBao. При повторном запуске проверка завершённой регистрации использует её собственную квитанцию. Ручное заполнение или удаление квитанции недопустимо.
+
 ### Имена и границы доступа
 
 В `prt-iori` [базовый профиль](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/iori-base.yaml) выбирает 33 роли из [инвентаря](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml). Для каждой роли cert-manager создаёт одну пару ключей. У всех 33 сертификатов имя выходного Secret совпадает с именем Certificate. В профиле `full` то же правило действует для 49 сертификатов. У двух реплик API одинаковая серверная роль. У proxy одна серверная роль для девяти портов. У отдельной команды CLI или нового маршрута своей пары ключей нет. В именах объектов `Certificate` указаны компонент и назначение.
@@ -113,10 +113,10 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 После установки сохраните текущий контекст этого Kind. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
 
 ```sh
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao39-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao39-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao39-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao39-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao40-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao40-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao40-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao40-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
 ```
 
 [Сценарий](../../deploy/iori/tests/accept_openbao_kind.py) до регистрации проверяет состав и статус 43 релизов, готовность 59 сертификатов и 59 Issuer, соответствие имён назначению и отсутствие общих выходных Secret. Контрольная сумма связей включает имя, пространство имён, Issuer, роль OpenBao, путь подписи, имя Secret, назначения ключа, CN и SAN. Перестановка двух Issuer или изменение получателя прерывает приёмку. Встроенный почтовый ящик разрешён только этому профилю. Тест использует TLS, TOTP и OAuth с PKCE, затем проверяет первую ревизию worker и её назначение, выдачу двух объектов, выбор закреплённой версии при наличии более новой, отзыв обеих выдач и откат. При точном ответе `HTTP 503, DEPENDENCY_UNAVAILABLE` и подтверждённом пути журнала `deploy` или `rollback` тест вызывает `resume` для того же запроса. Допускается до четырёх возобновлений за 180 секунд. Конфликт, неизвестный исход или другой путь прерывает сценарий. Секреты тестового пользователя и тела ответов не печатаются. Подтверждение результата требует успешного выхода теста. Каждый запуск создаёт нового пользователя. Во всех четырёх прогонах проверяется квитанция подтверждения через `operation get` и аудит назначенного окружения через `audit list`. Если CLI сообщит о временном сбое регистрации дочернего ресурса в Kaname или подтверждения в Iori с признаком `retry=true`, проверка может повторить `resume` по сохранённому журналу до трёх раз за 250 секунд. При HTTP 500 на регистрации дочернего ресурса допускается одна повторная проверка по тому же журналу. Повторный HTTP 500, сбой при выпуске удостоверения workload, отказ в доступе и некорректный полный ответ прерывают прогон.
@@ -128,6 +128,14 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 <!-- package:end -->
 
 ## Свидетельства и недостающие проверки
+
+### Чистый Kind с пакетом `f702a9da`
+
+На ревизии `f702a9dadc995f9e7efb334d1ced095e7bd11a73`, дерево `26259de112ff865533953bba21e5f7122a7d99ad`, установлено 42 из 43 релизов. Коммит `1db292371b100bb63b01b67f45c12d691f16f11c` в локальной ветке Iori закрепил инструкцию до старта Kind. У Iori оба экземпляра базы были готовы. Kaname и его база работали. Все 59 Certificate и 59 Issuer имели статус Ready. Последний релиз Iori не стал готов. Приёмка через Pod admin и тесты Helm для этого пакета не начаты.
+
+Установочные Job клиентов `registration` и `vault` сохранили полные неизменяемые квитанции. У `primary` после трёх попыток осталось одно поле `attempt`. Без подтверждённого клиента API и admin остались закрыты. [Разбор](../product/production/reviews.md#подготовка-oauth-на-f702a9da) описывает порядок действий и границу допустимого повтора.
+
+У двух сборок пакета v58 совпали 491 запись контрольных сумм, архив и 20 документов SPDX. SHA-256 архива `iori-components-linux-amd64-f702a9da.tar.gz` равен `4652ccf23ea0403b9704f9fcd22ca318397420aa3b546f809ff50dd97b837fd8`, SHA-256 файла `SHA256SUMS` равен `674b5fd07da03d68900136c0607327d6d4d6d2a1d986b7c997d48e6c99c9ba74`. Генерация API и сверка 35 RPC прошли. В коротком прогоне Go с детектором гонок прошли 2 035 тестов и 9 548 вложенных проверок. В этом прогоне пропущены 133 теста и три вложенных проверки. Отдельно прошли 134 теста с PostgreSQL, включая отказ при неверной подписи Effect и сигнал после подтверждения WAL. Проверить новое чтение Config через Pod admin на этой ревизии не удалось. Выпуск не подписан.
 
 ### Чистый Kind с пакетом `e8c32fcc`
 

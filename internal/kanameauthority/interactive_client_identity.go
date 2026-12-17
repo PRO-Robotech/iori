@@ -36,6 +36,9 @@ const (
 	// native MintBootstrapToken method can issue only for this principal.
 	bootstrapPrincipalID = "svab91854890de887e6d"
 	bootstrapMaxLifetime = 15 * time.Minute
+	// Cold mints may wait for Kaname's initial signing key to become durable.
+	bootstrapMintTimeout     = 20 * time.Second
+	bootstrapIdentityTimeout = 20 * time.Second
 )
 
 var errBootstrapIdentity = errors.New("Kaname bootstrap service account identity did not verify")
@@ -76,7 +79,7 @@ func newBootstrapIdentityClient(config InteractiveClientConfig) (*http.Client, e
 			},
 			ForceAttemptHTTP2: true,
 		},
-		Timeout: callTimeout,
+		Timeout: bootstrapIdentityTimeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -87,16 +90,24 @@ func (c *InteractiveClientProvisioner) bootstrapActor(ctx context.Context) (cont
 	if grpcPayloadLoggingEnabled() {
 		return nil, nil, errLogging
 	}
-	mintCtx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), callTimeout)
+	mintCtx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), bootstrapMintTimeout)
 	issued, err := iamv1.NewInternalBootstrapTokenServiceClient(c.mint).MintBootstrapToken(mintCtx, &iamv1.MintBootstrapTokenRequest{})
 	cancel()
 	if err != nil {
-		return nil, nil, fmt.Errorf("Kaname bootstrap mint failed (%s)", status.Code(err))
+		return nil, nil, fmt.Errorf("%w (%s)", interactiveFailureMint, status.Code(err))
 	}
-	if !c.validBootstrapClaims(issued, time.Now()) || !c.confirmBootstrapIdentity(ctx, issued.GetAccessToken()) {
-		return nil, nil, errBootstrapIdentity
+	if !c.validBootstrapClaims(issued, time.Now()) {
+		return nil, nil, errors.Join(errBootstrapIdentity, interactiveFailureBootstrapClaims)
 	}
 	authenticated, finish := context.WithDeadline(ctx, issued.GetExpiresAt().AsTime())
+	if !c.confirmBootstrapIdentity(authenticated, issued.GetAccessToken()) {
+		finish()
+		return nil, nil, errors.Join(errBootstrapIdentity, interactiveFailureWhoAmI)
+	}
+	if err := authenticated.Err(); err != nil {
+		finish()
+		return nil, nil, errors.Join(interactiveFailureWhoAmI, err)
+	}
 	return bootstrapMetadata(authenticated, issued.GetPrincipalId()), finish, nil
 }
 
