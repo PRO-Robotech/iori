@@ -251,6 +251,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertEqual(set(assets) - set(inventory(56)), {
             V57_KANAME_INSTALLATION, "deploy/iori/tests/controller_issued.py",
             "deploy/iori/tests/standalone_portal.py",
+            "deploy/kind-mvp/prerequisites/helm/bao-certificates/files/iori-base.yaml",
         })
 
     def test_v56_removes_the_password_zot_profile_and_binds_mail_issuance(self):
