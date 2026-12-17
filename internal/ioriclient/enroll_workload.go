@@ -6,6 +6,7 @@ package ioriclient
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"mime"
 	"net/http"
@@ -144,7 +145,11 @@ func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1
 		!applicationID.MatchString(application.GetApplicationId()) {
 		return nil, inputError("invalid Iori workload enrollment coordinates")
 	}
-	op, _, err := c.GetOperation(ctx, operationID)
+	raw, err := c.readEnrollmentResource(ctx, "/operations/"+operationID, nil, subject)
+	if err != nil {
+		return nil, err
+	}
+	op, err := readExactOperation(raw, operationID)
 	if err != nil {
 		return nil, err
 	}
@@ -154,7 +159,7 @@ func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1
 	}
 
 	query := url.Values{"workloadEnrollmentOperationId": {operationID}}
-	raw, _, err := c.doRequest(ctx, http.MethodGet, applicationListPath+"/"+application.GetApplicationId(), query, nil, "", nil, subject)
+	raw, err = c.readEnrollmentResource(ctx, applicationListPath+"/"+application.GetApplicationId(), query, subject)
 	if err != nil {
 		return nil, err
 	}
@@ -176,6 +181,33 @@ func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1
 		return nil, invalid
 	}
 	return enrollment, nil
+}
+
+// readEnrollmentResource retries only a complete, explicitly retryable
+// dependency response to a GET. Recheck the same actor on every exchange.
+// All attempts share the original read budget. Never replay a grant write.
+func (c *Client) readEnrollmentResource(ctx context.Context, path string, query url.Values, subject string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	delays := [...]time.Duration{200 * time.Millisecond, 600 * time.Millisecond}
+	for attempt := 0; ; attempt++ {
+		raw, meta, err := c.doRequest(ctx, http.MethodGet, path, query, nil, "", nil, subject)
+		var remote *APIError
+		if err == nil || attempt == len(delays) || meta.HTTPStatus != http.StatusServiceUnavailable ||
+			!errors.As(err, &remote) || remote.Reason != "DEPENDENCY_UNAVAILABLE" ||
+			!remote.Retryable || remote.NextAction != "retry_same_request" {
+			return raw, err
+		}
+		wait := max(delays[attempt], meta.RetryAfter)
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, transportError(ctx.Err(), false)
+		case <-time.After(wait):
+		}
+	}
 }
 
 func parseWorkloadEnrollmentReceipt(op *operation.Operation) (*ioriv1.WorkloadEnrollmentReceipt, error) {

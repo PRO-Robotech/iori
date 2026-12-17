@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -74,13 +75,32 @@ func TestWorkloadProjectGrantAcceptsOnlyOneTypedVaultTarget(t *testing.T) {
 	}
 }
 
+const enrollmentUnavailable = `{"code":14,"message":"required dependency is unavailable","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"DEPENDENCY_UNAVAILABLE","metadata":{"retryable":"true","nextAction":"retry_same_request"}}]}`
+
 func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		mutate func(*operation.Operation, *ioriv1.Application)
-		reads  int32
+		name          string
+		mutate        func(*operation.Operation, *ioriv1.Application)
+		retryPath     string
+		rejectSubject bool
+		failures      int32
+		reply         string
+		retryAfter    string
+		wantFailure   bool
+		reads         int32
 	}{
 		{name: "confirmed", reads: 2},
+		{name: "retry operation", retryPath: "/operations/" + testOperation, failures: 1, reads: 3},
+		{name: "retry live enrollment", retryPath: applicationListPath + "/" + testApp, failures: 1, reads: 3},
+		{name: "bounded unavailable", retryPath: applicationListPath + "/" + testApp, failures: 8, reads: 4, wantFailure: true},
+		{name: "long retry after", retryPath: applicationListPath + "/" + testApp, failures: 1, retryAfter: "300", reads: 2, wantFailure: true},
+		{name: "unrecognized 503", retryPath: applicationListPath + "/" + testApp, failures: 1, reply: "{}", reads: 2, wantFailure: true},
+		{name: "nonretryable 503", retryPath: applicationListPath + "/" + testApp, failures: 1,
+			reply: strings.Replace(enrollmentUnavailable, "\"retryable\":\"true\"", "\"retryable\":\"false\"", 1), reads: 2, wantFailure: true},
+		{name: "operator action", retryPath: applicationListPath + "/" + testApp, failures: 1,
+			reply: strings.Replace(enrollmentUnavailable, "retry_same_request", "contact_operator", 1), reads: 2, wantFailure: true},
+		{name: "subject changed before retry", retryPath: applicationListPath + "/" + testApp, failures: 1, rejectSubject: true, reads: 2, wantFailure: true},
+		{name: "subject changed before operation", rejectSubject: true, reads: 0, wantFailure: true},
 		{name: "foreign receipt principal", reads: 1, mutate: func(op *operation.Operation, _ *ioriv1.Application) {
 			op.PrincipalId, op.CreatedBy = "usr00000000000000002", "usr00000000000000002"
 		}},
@@ -111,12 +131,27 @@ func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *tes
 				tc.mutate(op, app)
 			}
 			opBody, appBody := federationTestJSON(t, op), federationTestJSON(t, app)
-			var reads atomic.Int32
+			var reads, requestsOnPath atomic.Int32
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				reads.Add(1)
 				w.Header().Set("Content-Type", "application/json")
 				if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer "+testBearer {
 					t.Error("enrollment did not use the original Iori credential for read-only requests")
+				}
+				if r.Header.Get("Idempotency-Key") != "" {
+					t.Error("read carried a mutation key")
+				}
+				if r.URL.Path == tc.retryPath && requestsOnPath.Add(1) <= tc.failures {
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(http.StatusServiceUnavailable)
+					body := tc.reply
+					if body == "" {
+						body = enrollmentUnavailable
+					}
+					_, _ = w.Write([]byte(body))
+					return
 				}
 				switch r.URL.Path {
 				case "/operations/" + testOperation:
@@ -134,6 +169,9 @@ func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *tes
 			defer server.Close()
 			cfg := testConfig(t, server)
 			cfg.Credentials = func(context.Context) (Credential, error) {
+				if tc.rejectSubject && (tc.failures == 0 || requestsOnPath.Load() > 0) {
+					return Credential{SubjectID: "user:usr00000000000000002", ClientID: "cli-test", Bearer: testBearer}, nil
+				}
 				return Credential{SubjectID: workloadGrantFixtureSubject, ClientID: "cli-test", Bearer: testBearer}, nil
 			}
 			client, err := New(cfg)
@@ -142,8 +180,9 @@ func TestReadWorkloadEnrollmentConfirmsOriginalReceiptAndCurrentSelection(t *tes
 			}
 			defer client.CloseIdleConnections()
 			result, err := client.ReadWorkloadEnrollment(t.Context(), address, testOperation, workloadGrantFixtureSubject)
-			if reads.Load() != tc.reads || (tc.mutate == nil && (err != nil || !proto.Equal(result, app.WorkloadEnrollment))) ||
-				(tc.mutate != nil && (err == nil || result != nil)) {
+			wantFailure := tc.wantFailure || tc.mutate != nil
+			if reads.Load() != tc.reads || (!wantFailure && (err != nil || !proto.Equal(result, app.WorkloadEnrollment))) ||
+				(wantFailure && (err == nil || result != nil)) {
 				t.Fatalf("enrollment returned %v, %v after %d reads", result, err, reads.Load())
 			}
 		})

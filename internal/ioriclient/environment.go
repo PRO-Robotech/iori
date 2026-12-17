@@ -220,14 +220,19 @@ func (c *Client) GetOperation(ctx context.Context, id string) (*operation.Operat
 	if err != nil {
 		return nil, meta, err
 	}
+	result, err := readExactOperation(raw, id)
+	return result, meta, err
+}
+
+func readExactOperation(raw []byte, id string) (*operation.Operation, error) {
 	result, err := readOperation(raw)
 	if err != nil {
-		return nil, meta, err
+		return nil, err
 	}
 	if result.GetId() != id {
-		return nil, meta, protocolError("Iori returned a different operation")
+		return nil, protocolError("Iori returned a different operation")
 	}
-	return result, meta, nil
+	return result, nil
 }
 
 func readOperation(raw []byte) (*operation.Operation, error) {
