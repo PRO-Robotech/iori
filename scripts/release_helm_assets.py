@@ -113,6 +113,15 @@ def kind_runbook(document, revision, components, version):
         if kaname_charts != [chart]:
             raise ValueError("Kind instructions must install the pinned Kaname chart")
     if version >= 58:
+        clusters = re.findall(r"`kind create cluster --config kind-openbao\.yaml --name ([a-z0-9][-a-z0-9]*) --wait 180s`", body)
+        acceptance = [line for line in body.splitlines()
+                      if line.startswith('python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" ')]
+        if len(clusters) != 1 or len(acceptance) != 4:
+            raise ValueError("expected one Kind cluster and four acceptance scenarios")
+        entry = ('python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" '
+                 f'--context kind-{clusters[0]} --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"')
+        if acceptance != [entry + flag for flag in ("", " --scenario web", " --scenario promote", " --scenario catalog")]:
+            raise ValueError("acceptance must use the installed Kind context and all four scenarios")
         for service in ("openbao", "zot"):
             archive, = (name.removeprefix(f"{PREREQUISITES}/") for name in KIND_HOOK_CHARTS
                         if f"/acceptance/{service}-" in name)

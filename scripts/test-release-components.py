@@ -1973,6 +1973,17 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected Kind chart digest", self.verify().stderr)
 
+    def test_v58_rejects_mismatched_kind_context_or_duplicate_scenario(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        book = (self.bundle / name).read_bytes()
+        for old, wrong in ((b"--name iori-", b"--name other-"), (b"--context kind-", b"--context kind-other-"),
+                           (b"--scenario catalog", b"--scenario web")):
+            with self.subTest(old=old):
+                self.assertIn(old, book)
+                self.replace_site_asset(name, book.replace(old, wrong, 1))
+                self.update_bundle()
+                self.assertIn("installed Kind context", self.verify().stderr)
+
     def test_v58_rejects_install_of_the_untested_chart(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         self.replace_site_asset(name, (self.bundle / name).read_bytes().replace(b" helm/acceptance/zot-", b" helm/zot-"))

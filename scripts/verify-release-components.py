@@ -380,6 +380,31 @@ def verify_evidence(entry, name, checksums):
             f"release evidence does not match bundle: {name}")
 
 
+def verify_kind_test_charts(root, checksums):
+    # Check both pins before opening either archive. No file is extracted to disk.
+    pins = HELM_INVENTORY["KIND_HOOK_CHARTS"]
+    for path, expected_digest in pins.items():
+        require(checksums.get(path) == expected_digest, f"unexpected Kind chart digest: {path}")
+
+    def members(path):
+        files = {}
+        with tarfile.open(root / path, "r:gz") as chart:
+            for member in chart:
+                require(member.isfile() and member.name not in files, f"invalid chart member: {path}")
+                files[member.name] = (member.mode, hashlib.sha256(chart.extractfile(member).read()).digest())
+        return files
+
+    changed = set()
+    for path in pins:
+        if "/acceptance/" not in path:
+            continue
+        before, after = members(path.replace("/acceptance/", "/")), members(path)
+        require(before.keys() == after.keys(), f"unexpected Kind chart inventory: {path}")
+        changed.update(name for name in before if before[name] != after[name])
+    require(changed == {"openbao/templates/tests/server-test.yaml", "zot/templates/tests/test-connection.yaml",
+                        "zot/templates/tests/test-connection-fails.yaml"}, "expected only the three Kind test Pods")
+
+
 def verify_site_assets(root, assets, checksums, version):
     helm_directories = HELM_SITE_DIRECTORIES
     expected = V24_SITE_ASSETS | V28_OBSERVABILITY_ASSETS if version >= 28 else V24_SITE_ASSETS
@@ -413,8 +438,7 @@ def verify_site_assets(root, assets, checksums, version):
         require(checksums.get(chart) == HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart],
                 "release requires the pinned Kaname installation chart")
     if version >= 58:
-        for path, expected_digest in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
-            require(checksums.get(path) == expected_digest, f"unexpected Kind chart digest: {path}")
+        verify_kind_test_charts(root, checksums)
     for name, entry in assets.items():
         require(isinstance(entry, dict) and set(entry) == {"path", "sha256"},
                 f"unexpected release site asset metadata: {name}")
