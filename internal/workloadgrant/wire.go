@@ -19,8 +19,9 @@ import (
 )
 
 const (
-	readOperation   = "read"
-	zeroTokenDigest = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	readOperation    = "read"
+	observeOperation = "observe"
+	zeroTokenDigest  = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
 )
 
 type proofHeader struct {
@@ -96,8 +97,8 @@ func makeClaims(config Config, issuer string, request Request, issued time.Time)
 	}
 }
 
-func (c proofClaims) matches(config Config, issuer string) bool {
-	return c.SchemaVersion == 1 && c.Operation == readOperation && c.Issuer == issuer &&
+func (c proofClaims) matches(config Config, issuer, operation string) bool {
+	return c.SchemaVersion == 1 && c.Operation == operation && c.Issuer == issuer &&
 		c.Audience == config.Audience && c.VaultOrigin == config.Endpoint.Origin && c.VaultMount == config.Endpoint.KVMount
 }
 
@@ -135,8 +136,15 @@ func digestString(token vaultgrant.ProtectedToken) string {
 	return "sha256:" + hex.EncodeToString(token.Digest[:])
 }
 
+func wireType(operation string) string {
+	if operation == observeOperation {
+		return observationProofType
+	}
+	return proofType
+}
+
 func signProof(key vaultgrant.SigningKey, claims proofClaims) (string, error) {
-	header, err := canonicalSegment(proofHeader{Algorithm: "Ed25519", KeyID: key.KeyID, Type: proofType})
+	header, err := canonicalSegment(proofHeader{Algorithm: "Ed25519", KeyID: key.KeyID, Type: wireType(claims.Operation)})
 	if err != nil {
 		return "", ErrProof
 	}

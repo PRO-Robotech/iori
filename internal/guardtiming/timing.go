@@ -15,6 +15,11 @@ type Phase uint8
 
 const (
 	request Phase = iota
+	OpeningAuthentication
+	OpeningProof
+	NativeObservation
+	Challenge
+	VerifyChallenge
 	Authenticate
 	Proof
 	LiveCredential
@@ -38,7 +43,8 @@ const (
 )
 
 var phaseNames = [phaseCount]string{
-	"request", "authenticate", "proof", "live_credential", "observation", "begin", "verify_opening",
+	"request", "opening_authentication", "opening_proof", "native_observation", "challenge", "verify_challenge",
+	"authenticate", "proof", "live_credential", "observation", "begin", "verify_opening",
 	"plan", "profile", "opening_fence", "projection_before", "pod", "projection_after", "closing_fence",
 	"verify_outcomes", "seal", "consume", "credential_handoff", "openbao", "response",
 }
@@ -127,7 +133,7 @@ func Enter(ctx context.Context, phase Phase) {
 	timing.closePhase(now)
 	timing.sample.phase, timing.phaseStarted = phase, now
 	timing.deadline, _ = ctx.Deadline()
-	if phase == Authenticate {
+	if phase == OpeningAuthentication || (phase == Authenticate && timing.sample.observed&(1<<OpeningAuthentication) == 0) {
 		timing.sample.initialBudget = timing.deadline.Sub(now)
 	}
 }

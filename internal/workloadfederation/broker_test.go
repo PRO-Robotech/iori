@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 )
@@ -24,27 +26,33 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 		replayed      bool
 		swapped       bool
 		expired       bool
+		exchangeErr   error
+		observeStage  prepareStage
 		want          error
+		wantStage     prepareStage
 	}{
 		{name: "current Pod"},
-		{name: "Pod birth changed", change: func(a *Approval) { a.AuditID = brokerUID("9") }, want: ErrApprovalDenied},
-		{name: "namespace recreated", change: func(a *Approval) { a.Scope.NamespaceUID = brokerUID("9") }, want: ErrApprovalDenied},
-		{name: "ServiceAccount recreated", change: func(a *Approval) { a.Scope.ServiceAccountUID = brokerUID("9") }, want: ErrApprovalDenied},
-		{name: "environment changed", change: func(a *Approval) { a.Scope.EnvironmentID = "ien-0123456789abcdefh" }, want: ErrApprovalDenied},
-		{name: "assignment changed", change: func(a *Approval) { a.Scope.AssignmentGeneration = "3" }, want: ErrApprovalDenied},
-		{name: "fence inventory changed", change: func(a *Approval) { a.FenceInventoryDigest = "sha256:" + strings.Repeat("b", 64) }, want: ErrApprovalDenied},
-		{name: "cluster differs", change: func(a *Approval) { a.Scope.ClusterID = "cluster-b" }, want: ErrApprovalDenied},
-		{name: "ACL reapplied", change: func(a *Approval) { a.Projection.Revision = "2" }, want: ErrApprovalDenied},
-		{name: "bindings changed under the same approval", changeBinding: true, want: ErrApprovalDenied},
-		{name: "same credential ID", replayed: true, want: ErrApprovalDenied},
-		{name: "wrong audience", swapped: true, want: ErrTokenReviewDenied},
-		{name: "expired projection", expired: true, want: ErrApprovalDenied},
+		{name: "Pod birth changed", change: func(a *Approval) { a.AuditID = brokerUID("9") }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "namespace recreated", change: func(a *Approval) { a.Scope.NamespaceUID = brokerUID("9") }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "ServiceAccount recreated", change: func(a *Approval) { a.Scope.ServiceAccountUID = brokerUID("9") }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "environment changed", change: func(a *Approval) { a.Scope.EnvironmentID = "ien-0123456789abcdefh" }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "assignment changed", change: func(a *Approval) { a.Scope.AssignmentGeneration = "3" }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "fence inventory changed", change: func(a *Approval) { a.FenceInventoryDigest = "sha256:" + strings.Repeat("b", 64) }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "cluster differs", change: func(a *Approval) { a.Scope.ClusterID = "cluster-b" }, want: ErrApprovalDenied, wantStage: prepareStageClosingApproval},
+		{name: "ACL reapplied", change: func(a *Approval) { a.Projection.Revision = "2" }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "bindings changed under the same approval", changeBinding: true, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "same credential ID", replayed: true, want: ErrApprovalDenied, wantStage: prepareStageTokenReview},
+		{name: "wrong audience", swapped: true, want: ErrTokenReviewDenied, wantStage: prepareStageTokenReview},
+		{name: "expired projection", expired: true, want: ErrApprovalDenied, wantStage: prepareStageTokenReview},
 		{name: "approved empty set", empty: true},
-		{name: "empty set differs from missing bindings", empty: true, missing: true, want: ErrApprovalDenied},
-		{name: "empty set requires unchanged ACL", empty: true, change: func(a *Approval) { a.Projection.Revision = "2" }, want: ErrApprovalDenied},
-		{name: "empty set gained a binding", empty: true, changeBinding: true, want: ErrApprovalDenied},
-		{name: "empty set with wrong audience", empty: true, swapped: true, want: ErrTokenReviewDenied},
-		{name: "empty set with expired projection", empty: true, expired: true, want: ErrApprovalDenied},
+		{name: "empty set differs from missing bindings", empty: true, missing: true, want: ErrApprovalDenied, wantStage: prepareStageOpeningApproval},
+		{name: "empty set requires unchanged ACL", empty: true, change: func(a *Approval) { a.Projection.Revision = "2" }, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "empty set gained a binding", empty: true, changeBinding: true, want: ErrApprovalDenied, wantStage: prepareStageApprovalChanged},
+		{name: "empty set with wrong audience", empty: true, swapped: true, want: ErrTokenReviewDenied, wantStage: prepareStageTokenReview},
+		{name: "empty set with expired projection", empty: true, expired: true, want: ErrApprovalDenied, wantStage: prepareStageTokenReview},
+		{name: "issuer refused the assertion", exchangeErr: access.ErrUnauthenticated, want: access.ErrUnauthenticated, wantStage: prepareStageTokenExchange},
+		{name: "issuer unavailable", exchangeErr: access.ErrUnavailable, want: access.ErrUnavailable, wantStage: prepareStageTokenExchange},
+		{name: "closing ACL reader unavailable", observeStage: prepareStageClosingProjection, want: ErrApprovalUnavailable, wantStage: prepareStageClosingProjection},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			approval := brokerApproval()
@@ -54,10 +62,14 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 			validUntil := time.Now().Add(time.Minute)
 			broker := &Broker{
 				installationID: "install-a", clusterID: "cluster-a",
-				observe: func(_ context.Context, q ApprovalQuery) (*DeliveryApproval, error) {
+				observe: func(ctx context.Context, q ApprovalQuery) (*DeliveryApproval, error) {
 					reads++
 					if q != approval.Query {
 						t.Fatal("approval lookup did not select the exact Pod and launch plan")
+					}
+					if reads == 2 && test.observeStage != "" {
+						recordPrepareFailure(ctx, test.observeStage)
+						return nil, ErrApprovalUnavailable
 					}
 					current := DeliveryApproval{Approval: approval, Bindings: []workloaddelivery.Binding{binding}}
 					if test.empty {
@@ -116,6 +128,9 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 					!deadline.Before(validUntil) {
 					t.Fatal("exchange did not receive the pinned identity and bounded attempt")
 				}
+				if test.exchangeErr != nil {
+					return test.exchangeErr
+				}
 				return use(ctx, Credential{ExpiresAt: deadline})
 			})
 			profile, federation := []byte("profile.jwt.sig"), []byte("federation.jwt.sig")
@@ -123,7 +138,9 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 				profile, federation = federation, profile
 			}
 			used := false
-			err := broker.withApproval(t.Context(), approval.Query, profile, federation, nil,
+			failure := new(atomic.Pointer[prepareStage])
+			ctx := context.WithValue(t.Context(), prepareFailureKey{}, failure)
+			err := broker.withApproval(ctx, approval.Query, profile, federation, nil,
 				func(_ context.Context, current DeliveryApproval, credential Credential) error {
 					if current.Approval != approval || reads != 2 {
 						t.Fatal("delivery did not receive rechecked approval")
@@ -145,6 +162,13 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 			if !errors.Is(err, test.want) || used != (test.want == nil) || exchanges != wantExchanges {
 				t.Fatalf("got error %v, used=%t, exchanges=%d, want error %v, used=%t, exchanges=%d",
 					err, used, exchanges, test.want, test.want == nil, wantExchanges)
+			}
+			var stage prepareStage
+			if got := failure.Load(); got != nil {
+				stage = *got
+			}
+			if stage != test.wantStage {
+				t.Fatalf("got failure stage %q, want %q", stage, test.wantStage)
 			}
 		})
 	}

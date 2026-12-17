@@ -26,7 +26,8 @@ import (
 )
 
 const (
-	proofType = "iori-vault-workload-operation+jwt"
+	proofType            = "iori-vault-workload-operation+jwt"
+	observationProofType = "iori-vault-workload-observation+jwt"
 	// MaxProofBytes accommodates one 2 KiB Vault path and the selected keys
 	// of all 32 bindings that can refer to one document in a launch plan.
 	MaxProofBytes = 24 << 10
@@ -193,17 +194,37 @@ func (v *Verifier) Endpoint() vaultkv.Endpoint {
 // Sign issues a separate operation proof for an authenticated native OAuth
 // credential. It signs the digest and identity, never the bearer itself.
 func (s *Signer) Sign(now time.Time, request Request) (string, error) {
+	return s.sign(now, request, readOperation)
+}
+
+// SignObservation admits only the independent Deployment metadata check.
+func (s *Signer) SignObservation(now time.Time, request Request) (string, error) {
+	return s.sign(now, request, observeOperation)
+}
+
+func (s *Signer) sign(now time.Time, request Request, operation string) (string, error) {
 	issued := now.Truncate(time.Millisecond)
-	if s == nil || !request.valid(s.config, issued, now) {
+	if s == nil || (operation == observeOperation && s.config.JobTargetID != "") || !request.valid(s.config, issued, now) {
 		return "", ErrProof
 	}
-	return signProof(s.key, makeClaims(s.config, s.key.Issuer, request, issued))
+	claims := makeClaims(s.config, s.key.Issuer, request, issued)
+	claims.Operation = operation
+	return signProof(s.key, claims)
 }
 
 // Verify checks the exact proof and the identity and digest of the OAuth
 // credential independently authenticated by the calling guard.
 func (v *Verifier) Verify(now time.Time, compact string, token vaultgrant.ProtectedToken) (Request, error) {
-	metadata, err := v.verifySignedMetadata(now, compact, &token)
+	return v.verify(now, compact, token, readOperation)
+}
+
+// VerifyObservation binds the Deployment observation to the authenticated credential.
+func (v *Verifier) VerifyObservation(now time.Time, compact string, token vaultgrant.ProtectedToken) (Request, error) {
+	return v.verify(now, compact, token, observeOperation)
+}
+
+func (v *Verifier) verify(now time.Time, compact string, token vaultgrant.ProtectedToken, operation string) (Request, error) {
+	metadata, err := v.verifySignedMetadata(now, compact, &token, operation)
 	if err != nil {
 		return Request{}, ErrProof
 	}
@@ -221,7 +242,16 @@ func (v *Verifier) Verify(now time.Time, compact string, token vaultgrant.Protec
 // proof profile, Vault route and time window. Live OAuth, target and key
 // approval remain independent guard and owner checks.
 func (v *Verifier) VerifySignedMetadata(now time.Time, compact string) (VerifiedSignedMetadata, error) {
-	metadata, err := v.verifySignedMetadata(now, compact, nil)
+	return v.metadata(now, compact, readOperation)
+}
+
+// VerifyObservationMetadata selects the Deployment authority before checking the bearer.
+func (v *Verifier) VerifyObservationMetadata(now time.Time, compact string) (VerifiedSignedMetadata, error) {
+	return v.metadata(now, compact, observeOperation)
+}
+
+func (v *Verifier) metadata(now time.Time, compact, operation string) (VerifiedSignedMetadata, error) {
+	metadata, err := v.verifySignedMetadata(now, compact, nil, operation)
 	if err != nil {
 		return VerifiedSignedMetadata{}, err
 	}
@@ -230,13 +260,13 @@ func (v *Verifier) VerifySignedMetadata(now time.Time, compact string) (Verified
 	return metadata, nil
 }
 
-func (v *Verifier) verifySignedMetadata(now time.Time, compact string, token *vaultgrant.ProtectedToken) (VerifiedSignedMetadata, error) {
-	if v == nil {
+func (v *Verifier) verifySignedMetadata(now time.Time, compact string, token *vaultgrant.ProtectedToken, operation string) (VerifiedSignedMetadata, error) {
+	if v == nil || (operation == observeOperation && v.config.JobTargetID != "") {
 		return VerifiedSignedMetadata{}, ErrProof
 	}
 	var claims proofClaims
-	decoded, ok := jwsv1.DecodeBounded(compact, proofType, MaxProofBytes, &claims)
-	if !ok || decoded.KeyID != v.key.KeyID || !claims.matches(v.config, v.key.Issuer) ||
+	decoded, ok := jwsv1.DecodeBounded(compact, wireType(operation), MaxProofBytes, &claims)
+	if !ok || decoded.KeyID != v.key.KeyID || !claims.matches(v.config, v.key.Issuer, operation) ||
 		(token != nil && !claims.Credential.matches(*token)) ||
 		!ed25519.Verify(v.key.Key, decoded.SigningInput, decoded.Signature) {
 		return VerifiedSignedMetadata{}, ErrProof

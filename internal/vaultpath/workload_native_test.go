@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -61,7 +62,16 @@ func TestNativeWorkloadGuardBindsSignedScopeAndOriginalCredential(t *testing.T) 
 		case "failed":
 			return result, lookupErr
 		}
-		result.Projection = projection
+		result.Projection = func(ctx context.Context, req workloadgrant.Request, digest string) (time.Time, error) {
+			allowed, err := projection.ConfirmWorkloadRead(ctx, req, digest)
+			if err != nil || !allowed {
+				return time.Time{}, err
+			}
+			if lookup == "expired" {
+				return time.Now().Add(-time.Millisecond), nil
+			}
+			return trust.actor.ExpiresAt, nil
+		}
 		return result, nil
 	}
 	makeAuthority := func(got workloadgrant.Approval) (Authority, func(), error) {
@@ -73,30 +83,44 @@ func TestNativeWorkloadGuardBindsSignedScopeAndOriginalCredential(t *testing.T) 
 			trust.seen = append(trust.seen, "close authority")
 		}, nil
 	}
-	guard, err := NewNativeWorkloadHandler(configured.config, verifier, resolve, makeAuthority, trust)
+	ledger := &nativeTestLedger{handlerTrust: trust}
+	guard, err := NewNativeWorkloadHandler(configured.config, verifier, resolve, makeAuthority, ledger)
 	if err != nil {
 		t.Fatal(err)
 	}
 	scopeOnly := []string{"resolve scope", "close scope"}
 	authenticated := []string{"resolve scope", "open authority", "authenticate"}
-	finalCheck := []string{"resolve scope", "open authority", "authenticate", "fresh credential", "workload projection"}
-	completed := append(slices.Clone(finalCheck), "consume")
+	finalCheck := []string{"resolve scope", "open authority", "authenticate", "workload projection"}
+	rechecked := append(slices.Clone(finalCheck), "authenticate")
+	completed := append(slices.Clone(rechecked), "fresh credential", "consume")
 	for _, tc := range []struct {
-		name, lookup, final string
-		version             string
-		wrongProof          bool
-		wrongToken          bool
-		status              int
-		steps               []string
-		consumed, forwarded int32
+		name, lookup, final, closing string
+		version                      string
+		wrongProof                   bool
+		wrongToken                   bool
+		status                       int
+		steps                        []string
+		consumed, forwarded          int32
 	}{
+		{name: "legacy GET", closing: "get", status: http.StatusMethodNotAllowed},
+		{name: "fixed body", closing: "fixed", status: http.StatusBadRequest},
 		{name: "untrusted proof", wrongProof: true, status: http.StatusForbidden},
 		{name: "wrong version", version: "18", status: http.StatusForbidden},
 		{name: "initial scope denied", lookup: "denied", status: http.StatusForbidden, steps: scopeOnly},
 		{name: "initial scope unavailable", lookup: "failed", status: http.StatusServiceUnavailable, steps: scopeOnly},
 		{name: "signed credential differs", wrongToken: true, status: http.StatusForbidden, steps: authenticated},
+		{name: "expired enrollment", lookup: "expired", status: http.StatusForbidden, steps: finalCheck},
 		{name: "scope changed before use", final: "denied", status: http.StatusForbidden, steps: finalCheck},
 		{name: "final scope unavailable", final: "failed", status: http.StatusServiceUnavailable, steps: finalCheck},
+		{name: "opening proof is not a read", closing: "opening", status: http.StatusForbidden, steps: finalCheck},
+		{name: "empty", closing: "empty", status: http.StatusForbidden, steps: finalCheck},
+		{name: "oversized", closing: "oversized", status: http.StatusForbidden, steps: finalCheck},
+		{name: "trailers", closing: "trailer", status: http.StatusForbidden, steps: finalCheck},
+		{name: "other challenge", closing: "mismatch", status: http.StatusForbidden, steps: finalCheck},
+		{name: "other keys", closing: "keys", status: http.StatusForbidden, steps: finalCheck},
+		{name: "other version", closing: "version", status: http.StatusForbidden, steps: finalCheck},
+		{name: "other approval", closing: "approval", status: http.StatusForbidden, steps: finalCheck},
+		{name: "other credential", closing: "credential", status: http.StatusForbidden, steps: rechecked},
 		{name: "exact active scope", status: http.StatusOK, steps: completed, consumed: 1, forwarded: 1},
 		{name: "attempt replay", status: http.StatusConflict, steps: completed, consumed: 1, forwarded: 1},
 	} {
@@ -121,7 +145,7 @@ func TestNativeWorkloadGuardBindsSignedScopeAndOriginalCredential(t *testing.T) 
 				Keys: []string{"password"}, Token: vaultgrant.ProtectedToken{
 					Actor: trust.actor, Issuer: config.OAuthIssuer, Audience: config.VaultAudience, Digest: digest},
 			}
-			proof, err := signer.Sign(now, projection.request)
+			proof, err := signer.SignObservation(now, projection.request)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -133,12 +157,54 @@ func TestNativeWorkloadGuardBindsSignedScopeAndOriginalCredential(t *testing.T) 
 			if version == "" {
 				version = "17"
 			}
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, handlerPath+"?version="+version, nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, handlerPath+"?version="+version, strings.NewReader("pending"))
+			req.ContentLength = -1
+			req.TransferEncoding = []string{"chunked"}
+			req.Header.Set("Content-Type", "application/jose")
+			switch tc.closing {
+			case "get":
+				req.Method = http.MethodGet
+			case "fixed":
+				req.ContentLength = 7
+			}
 			req.TLS = handlerClientTLS(t)
 			req.Header.Set(TokenHeader, "Bearer "+handlerToken)
 			req.Header.Set(ProofHeader, proof)
 			req.Header.Set(NamespaceHeader, handlerNamespace)
-			resp := httptest.NewRecorder()
+			resp := &nativeTestRecorder{ResponseRecorder: httptest.NewRecorder(), challenge: func(nonce string) {
+				if !jwsv1.ValidJTI(nonce) || nonce == handlerAttempt || !slices.Equal(trust.seen, finalCheck) {
+					t.Fatal("challenge issued before completing the exact metadata check")
+				}
+				closing := nativeClosingOperation(req.Context(), projection.request, nonce, time.Now())
+				ledger.expected = closing
+				switch tc.closing {
+				case "mismatch":
+					closing.AttemptID = nativeDispatchTestNonce
+				case "keys":
+					closing.Keys = []string{"other"}
+				case "version":
+					closing.Reference.Version = "18"
+				case "approval":
+					closing.Approval.Query.PodName = "other-pod"
+				case "credential":
+					closing.Token.Digest = sha256.Sum256([]byte("other.token.digest"))
+				case "trailer":
+					req.Trailer = http.Header{"Other": []string{"other"}}
+				}
+				reply, err := signer.Sign(time.Now(), closing)
+				if err != nil {
+					t.Fatal(err)
+				}
+				switch tc.closing {
+				case "opening":
+					reply = proof
+				case "empty":
+					reply = ""
+				case "oversized":
+					reply = strings.Repeat("x", workloadgrant.MaxProofBytes+1)
+				}
+				req.Body = io.NopCloser(strings.NewReader(reply))
+			}}
 			guard.ServeHTTP(resp, req)
 			wantSteps := slices.Clone(tc.steps)
 			if slices.Contains(wantSteps, "open authority") {
@@ -152,12 +218,100 @@ func TestNativeWorkloadGuardBindsSignedScopeAndOriginalCredential(t *testing.T) 
 			}
 			if tc.status == http.StatusOK {
 				var receipt workloadReceipt
-				if !jwsv1.DecodeCanonical(resp.Body.Bytes(), &receipt) || !slices.Equal(receipt.Values, []string{"selected"}) {
+				if !jwsv1.DecodeCanonical(resp.Body.Bytes(), &receipt) || receipt.AttemptID != ledger.expected.AttemptID ||
+					len(resp.Header().Values(nativeWorkloadChallengeHeader)) != 0 || !slices.Equal(receipt.Values, []string{"selected"}) {
 					t.Fatal("verified workload read did not return the selected value")
 				}
 			}
 		})
 	}
+	t.Run("native client and Guard complete after the opening window", func(t *testing.T) {
+		trust.seen = nil
+		trust.admissions.Store(0)
+		trust.dispatched.Store(0)
+		ledger.expected = workloadgrant.Request{}
+		lookup = ""
+		configured.config.CallerURI = dispatchTestCaller
+		slow := func(ctx context.Context, got workloadgrant.Approval) (NativeWorkloadScope, error) {
+			scope, err := resolve(ctx, got)
+			scope.Projection = (&nativeDelayedProjection{projection}).observe
+			return scope, err
+		}
+		live, err := NewNativeWorkloadHandler(configured.config, verifier, slow, makeAuthority, ledger)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg := dispatchTestTLS(t, live.ServeHTTP)
+		cfg.Endpoint = trust.endpoint
+		client, err := NewClient(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now().Truncate(time.Millisecond)
+		trust.deadline = now.Add(3 * time.Second)
+		projection.request.StartedAt = now
+		projection.request.Deadline = trust.deadline
+		projection.proof, err = signer.SignObservation(now, projection.request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, err := client.DispatchNativeWorkload(t.Context(), projection.request, projection.proof, []byte(handlerToken), signer)
+		if err != nil || !slices.Equal(values, []string{"selected"}) || trust.admissions.Load() != 1 || trust.dispatched.Load() != 1 ||
+			!time.Now().After(trust.deadline) {
+			t.Fatalf("full native dispatch failed: %v, selected=%d, consumed=%d, forwarded=%d", err, len(values), trust.admissions.Load(), trust.dispatched.Load())
+		}
+	})
+}
+
+type nativeTestRecorder struct {
+	*httptest.ResponseRecorder
+	challenge func(string)
+}
+
+func (r *nativeTestRecorder) EnableFullDuplex() error          { return nil }
+func (r *nativeTestRecorder) SetReadDeadline(time.Time) error  { return nil }
+func (r *nativeTestRecorder) SetWriteDeadline(time.Time) error { return nil }
+func (r *nativeTestRecorder) WriteHeader(code int) {
+	if code == http.StatusEarlyHints {
+		r.challenge(r.Header().Get(nativeWorkloadChallengeHeader))
+		return
+	}
+	r.ResponseRecorder.WriteHeader(code)
+}
+
+type nativeTestLedger struct {
+	*handlerTrust
+	expected workloadgrant.Request
+}
+
+func (l *nativeTestLedger) Consume(ctx context.Context, id string, expires time.Time) (bool, error) {
+	l.seen = append(l.seen, "consume")
+	if ctx.Err() != nil || !jwsv1.ValidJTI(id) || id == handlerAttempt || !time.Now().Before(expires) ||
+		(l.expected.AttemptID != "" && (id != l.expected.AttemptID || !expires.Equal(l.expected.Deadline))) {
+		l.t.Error("ledger did not receive the closing proof attempt and expiry")
+		return false, nil
+	}
+	return l.admissions.CompareAndSwap(0, 1), nil
+}
+
+type nativeDelayedProjection struct{ *workloadRouteFixture }
+
+func (d *nativeDelayedProjection) observe(ctx context.Context, req workloadgrant.Request, digest string) (time.Time, error) {
+	timer := time.NewTimer(time.Until(req.Deadline.Add(20 * time.Millisecond)))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return time.Time{}, ctx.Err()
+	case <-timer.C:
+	}
+	if d.admissions.Load() != 0 || d.dispatched.Load() != 0 {
+		d.t.Error("effect before closing proof")
+	}
+	allowed, err := d.workloadRouteFixture.ConfirmWorkloadRead(ctx, req, digest)
+	if err != nil || !allowed {
+		return time.Time{}, err
+	}
+	return d.actor.ExpiresAt, nil
 }
 
 type requestWorkloadAuthority struct {

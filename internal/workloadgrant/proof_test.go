@@ -418,3 +418,44 @@ func fixture() (time.Time, Config, vaultgrant.SigningKey, vaultgrant.RoleKey, Re
 
 func uid(last string) string       { return "00000000-0000-4000-8000-00000000000" + last }
 func digest(character byte) string { return "sha256:" + strings.Repeat(string(character), 64) }
+
+func TestDeploymentObservationCannotAuthorizeAnyRead(t *testing.T) {
+	now, config, signing, key, req := fixture()
+	signer, verifier := newPair(t, config, signing, key)
+	opening, err := signer.SignObservation(now, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read, err := signer.Sign(now, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims proofClaims
+	if _, ok := jwsv1.DecodeBounded(opening, "iori-vault-workload-observation+jwt", MaxProofBytes, &claims); !ok || claims.Operation != "observe" {
+		t.Fatal("observation must identify its purpose in both the signed header and payload")
+	}
+	if result, err := verifier.VerifyObservation(now, opening, req.Token); err != nil || !reflect.DeepEqual(result, req) {
+		t.Fatal("opening did not preserve the authorized operation")
+	}
+	if _, err := verifier.Verify(now, opening, req.Token); err != ErrProof {
+		t.Fatal("opening accepted for a read")
+	}
+	if _, err := verifier.VerifySignedMetadata(now, opening); err != ErrProof {
+		t.Fatal("opening accepted by a read observer")
+	}
+	if _, err := verifier.VerifyObservation(now, read, req.Token); err != ErrProof {
+		t.Fatal("read accepted as opening")
+	}
+	if _, err := verifier.VerifyObservationMetadata(now, read); err != ErrProof {
+		t.Fatal("read selected an opening scope")
+	}
+	job := jobProofRequest(req)
+	config.JobTargetID = job.Approval.Job.TargetID
+	jobSigner, jobVerifier := newPair(t, config, signing, key)
+	if _, err := jobSigner.SignObservation(now, job); err != ErrProof {
+		t.Fatal("Job signed a Deployment observation")
+	}
+	if _, err := jobVerifier.VerifyObservationMetadata(now, opening); err != ErrProof {
+		t.Fatal("Job accepted a Deployment observation")
+	}
+}

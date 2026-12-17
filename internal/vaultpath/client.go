@@ -45,6 +45,7 @@ type Client struct {
 	endpoint vaultkv.Endpoint
 	origin   url.URL
 	http     *http.Client
+	native   *http.Client
 }
 
 func (c *Client) Endpoint() vaultkv.Endpoint {
@@ -72,14 +73,20 @@ func NewClient(config ClientConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Client{
-		endpoint: config.Endpoint, origin: *origin, http: &http.Client{
-			Transport: transport,
-			Timeout:   timeout,
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
+	dispatch := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
 		},
+	}
+	native := &http.Client{
+		Transport:     transport.Clone(),
+		Timeout:       NativeWorkloadTimeout,
+		CheckRedirect: dispatch.CheckRedirect,
+	}
+	return &Client{
+		endpoint: config.Endpoint, origin: *origin, http: dispatch, native: native,
 	}, nil
 }
 

@@ -126,11 +126,13 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	if reviews == nil {
 		checked, err := reviewPodAssertions(ctx, b.reviewer, pod, profileAssertion, federationAssertion, approved.ProfileTokenAudience, b.token.Issuer())
 		if err != nil {
+			recordPrepareFailure(ctx, prepareStageTokenReview)
 			return err
 		}
 		reviews = &checked
 	}
 	if reviews.pod != pod || reviews.profileAudience != approved.ProfileTokenAudience || reviews.federationAudience != b.token.Issuer() {
+		recordPrepareFailure(ctx, prepareStageTokenReview)
 		return ErrApprovalDenied
 	}
 	deadline, _ := ctx.Deadline()
@@ -139,6 +141,7 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		deadline = earlierTokenDeadline(deadline, approved.enrollmentExpiresAt)
 	}
 	if !time.Now().Before(deadline) {
+		recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 		return ErrApprovalDenied
 	}
 	ctx, cancelAssertions := context.WithDeadline(ctx, deadline)
@@ -150,8 +153,12 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 			return err
 		}
 		if current.Approval != approved.Approval || current.enrollmentExpiresAt != approved.enrollmentExpiresAt ||
-			!slices.Equal(current.Bindings, approved.Bindings) || ctx.Err() != nil ||
-			!time.Now().Before(expiresAt) {
+			!slices.Equal(current.Bindings, approved.Bindings) {
+			recordPrepareFailure(ctx, prepareStageApprovalChanged)
+			return ErrApprovalDenied
+		}
+		if ctx.Err() != nil || !time.Now().Before(expiresAt) {
+			recordPrepareFailure(ctx, prepareStageCredentialRecheck)
 			return ErrApprovalDenied
 		}
 		return use(ctx, current, credential)
@@ -159,12 +166,18 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 	if len(approved.Bindings) == 0 {
 		return confirm(ctx, Credential{}, deadline)
 	}
-	return b.token.Exchange(ctx, federationAssertion, TokenIdentity{
+	var receivedCredential bool
+	err = b.token.Exchange(ctx, federationAssertion, TokenIdentity{
 		ServiceAccountID: approved.ServiceAccountID, ClientID: approved.ClientID, AccountID: approved.Scope.AccountID,
 		Deadline: deadline, AssertionExpiresAt: reviews.federationExpiresAt,
 	}, func(ctx context.Context, credential Credential) error {
+		receivedCredential = true
 		return confirm(ctx, credential, credential.ExpiresAt)
 	})
+	if err != nil && !receivedCredential {
+		recordPrepareFailure(ctx, prepareStageTokenExchange)
+	}
+	return err
 }
 
 func (b *Broker) readApproval(ctx context.Context, query ApprovalQuery) (DeliveryApproval, error) {

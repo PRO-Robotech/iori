@@ -66,3 +66,31 @@ func TestGuardTimingRecordAndFullQueue(t *testing.T) {
 		t.Fatal("unexpected extra Guard timing field")
 	}
 }
+
+func TestNativeGuardSeparatesObservationFromClosingAuthentication(t *testing.T) {
+	sink := &Sink{queue: make(chan sample, 1)}
+	ctx, timer := sink.Start(t.Context())
+	opening, done := context.WithTimeout(ctx, 2*time.Second)
+	defer done()
+	Enter(opening, OpeningAuthentication)
+	Enter(opening, OpeningProof)
+	observe, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
+	Enter(observe, NativeObservation)
+	closing, finish := context.WithTimeout(ctx, 3*time.Second)
+	defer finish()
+	phases := []Phase{Challenge, VerifyChallenge, Authenticate, Proof, LiveCredential, Observation, Consume, CredentialHandoff, OpenBao, Response}
+	for _, phase := range phases {
+		Enter(closing, phase)
+	}
+	timer.Finish(OK)
+	result := <-sink.queue
+	for _, phase := range append([]Phase{OpeningAuthentication, OpeningProof, NativeObservation}, phases...) {
+		if result.observed&(1<<phase) == 0 {
+			t.Errorf("missing phase %s", phaseNames[phase])
+		}
+	}
+	if result.initialBudget <= 0 || result.initialBudget > 2*time.Second || result.finalBudget <= result.initialBudget || result.finalBudget > 3*time.Second {
+		t.Error("timing record mixed opening, observation and closing deadlines")
+	}
+}

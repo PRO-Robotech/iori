@@ -131,6 +131,15 @@ func TestVaultWorkloadRoutePinsListenerAndProofTrust(t *testing.T) {
 		server.MaxHeaderBytes < vaultpath.MaxTokenBytes+workloadgrant.MaxProofBytes || server.ReadTimeout != cfg.Timeout.Value() {
 		t.Fatal("workload listener does not pin the expected TLS and proof transport")
 	}
+	dynamic := cfg
+	dynamic.NativeObservation = &nativeVaultWorkloadObservation{}
+	nativeListener, err := dynamic.listener()
+	if err != nil || nativeListener.ReadHeaderTimeout != server.ReadHeaderTimeout ||
+		nativeListener.ReadTimeout != vaultpath.NativeWorkloadTimeout+server.ReadHeaderTimeout ||
+		nativeListener.WriteTimeout != nativeListener.ReadTimeout ||
+		nativeListener.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert || nativeListener.Protocols.HTTP2() {
+		t.Fatal("native observer must fit the two signed phases on one bounded HTTP/1.1 mTLS connection")
+	}
 	for _, tc := range []struct {
 		name       string
 		cert, key  string

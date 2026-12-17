@@ -6,6 +6,7 @@ package vaultpath
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
@@ -16,8 +17,12 @@ import (
 // The projection must freshly confirm the full approval and keys before use.
 type NativeWorkloadScopeResolver func(context.Context, workloadgrant.Approval) (NativeWorkloadScope, error)
 
+// NativeWorkloadProjection returns the expiry of the independently observed
+// enrollment. A zero expiry denies the read.
+type NativeWorkloadProjection func(context.Context, workloadgrant.Request, string) (time.Time, error)
+
 type NativeWorkloadScope struct {
-	Projection WorkloadProjectionReader
+	Projection NativeWorkloadProjection
 	Close      func()
 }
 
@@ -44,17 +49,22 @@ func NewNativeWorkloadHandler(cfg Config, verifier *workloadgrant.Verifier, reso
 	return handler, nil
 }
 
-func (n *nativeWorkloadAccess) open(ctx context.Context, metadata workloadgrant.VerifiedSignedMetadata) (workloadAccess, func(), error) {
+type nativeSelection struct {
+	authority Authority
+	observe   func(context.Context, workloadgrant.Request) (time.Time, error)
+}
+
+func (n *nativeWorkloadAccess) open(ctx context.Context, metadata workloadgrant.VerifiedSignedMetadata) (nativeSelection, func(), error) {
 	approval := metadata.Approval()
 	if !approval.MatchesJob("") {
-		return workloadAccess{}, nil, errIAMDenied
+		return nativeSelection{}, nil, errIAMDenied
 	}
 	scope, err := n.resolve(ctx, approval)
 	if err != nil || ctx.Err() != nil {
-		return workloadAccess{}, scope.Close, vaultkv.ErrUnavailable
+		return nativeSelection{}, scope.Close, vaultkv.ErrUnavailable
 	}
-	if !concrete(scope.Projection) {
-		return workloadAccess{}, scope.Close, errIAMDenied
+	if scope.Projection == nil {
+		return nativeSelection{}, scope.Close, errIAMDenied
 	}
 	authority, closeAuthority, err := n.newAuthority(approval)
 	closeScope := func() {
@@ -66,13 +76,13 @@ func (n *nativeWorkloadAccess) open(ctx context.Context, metadata workloadgrant.
 		}
 	}
 	if err != nil || !validWorkloadAuthority(authority) {
-		return workloadAccess{}, closeScope, vaultkv.ErrUnavailable
+		return nativeSelection{}, closeScope, vaultkv.ErrUnavailable
 	}
-	return workloadAccess{authority: authority, confirmRead: func(ctx context.Context, req workloadgrant.Request, _ string) (bool, error) {
+	return nativeSelection{authority: authority, observe: func(ctx context.Context, req workloadgrant.Request) (time.Time, error) {
 		if req.Approval != approval {
-			return false, nil
+			return time.Time{}, nil
 		}
 		req.Keys = slices.Clone(req.Keys)
-		return scope.Projection.ConfirmWorkloadRead(ctx, req, metadata.ProofDigest())
+		return scope.Projection(ctx, req, metadata.ProofDigest())
 	}}, closeScope, nil
 }

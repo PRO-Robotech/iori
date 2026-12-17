@@ -135,7 +135,19 @@ type workloadReceipt struct {
 
 func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx, timing := h.config.WorkloadTiming.Start(r.Context())
+	method := http.MethodGet
+	if h.native != nil {
+		method = http.MethodPost
+		if http.NewResponseController(w).EnableFullDuplex() != nil {
+			timing.Finish(guardtiming.Unavailable)
+			respondError(w, http.StatusServiceUnavailable)
+			return
+		}
+	}
 	reject := func(status int) {
+		if h.native != nil {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+		}
 		if timing != nil {
 			timing.Finish(workloadGuardOutcome(status, ctx.Err()))
 		}
@@ -147,8 +159,8 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusForbidden)
 		return
 	}
-	if r.Method != http.MethodGet {
-		w.Header().Set("Allow", http.MethodGet)
+	if r.Method != method {
+		w.Header().Set("Allow", method)
 		reject(http.StatusMethodNotAllowed)
 		return
 	}
@@ -166,29 +178,28 @@ func (h *WorkloadHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		reject(http.StatusForbidden)
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, h.config.Timeout)
+	budget := h.config.Timeout
+	if h.native != nil {
+		budget = NativeWorkloadTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
-	guardtiming.Enter(ctx, guardtiming.Authenticate)
 	selected := h.access
 	if h.native != nil {
-		metadata, err := h.native.verifier.VerifySignedMetadata(time.Now(), compact)
-		if _, matches := h.matchRead(r, metadata.Endpoint(), metadata.Reference(), metadata.AttemptID(), metadata.Deadline()); err != nil || !matches {
-			reject(http.StatusForbidden)
-			return
-		}
-		var finish context.CancelFunc
-		ctx, finish = context.WithDeadline(ctx, metadata.Deadline())
-		defer finish()
-		var closeScope func()
-		selected, closeScope, err = h.native.open(ctx, metadata)
-		if closeScope != nil {
-			defer closeScope()
+		admission, err := h.admitNative(ctx, w, r, original, compact)
+		if admission.close != nil {
+			defer admission.close()
 		}
 		if err != nil || ctx.Err() != nil {
 			reject(failureStatus(err))
 			return
 		}
+		selected, compact = admission.access, admission.proof
+		var finish context.CancelFunc
+		ctx, finish = context.WithDeadline(ctx, admission.deadline)
+		defer finish()
 	}
+	guardtiming.Enter(ctx, guardtiming.Authenticate)
 	actor, err := selected.authority.Authenticate(ctx, original)
 	if err != nil {
 		reject(failureStatus(err))
@@ -253,12 +264,19 @@ func workloadGuardOutcome(status int, ctxErr error) guardtiming.Outcome {
 
 func (h *WorkloadHandler) validRequest(r *http.Request) bool {
 	u := r.URL
-	return u != nil && u.Scheme == "" && u.Host == "" && u.User == nil && u.Opaque == "" &&
+	validBody := r.ContentLength == 0 && len(r.TransferEncoding) == 0 &&
+		(r.Body == nil || r.Body == http.NoBody) && len(r.Header.Values("Content-Type")) == 0
+	if h.native != nil {
+		validBody = r.ProtoMajor == 1 && r.ProtoMinor == 1 && r.ContentLength == -1 &&
+			slices.Equal(r.TransferEncoding, []string{"chunked"}) && r.Body != nil && r.Body != http.NoBody &&
+			slices.Equal(r.Header.Values("Content-Type"), []string{"application/jose"}) &&
+			len(r.Header.Values("Expect")) == 0 && len(r.Header.Values(nativeWorkloadChallengeHeader)) == 0
+	}
+	return validBody && u != nil && u.Scheme == "" && u.Host == "" && u.User == nil && u.Opaque == "" &&
 		u.RawPath == "" && !u.ForceQuery && u.Fragment == "" && u.RawFragment == "" &&
 		len(u.Path) <= maxRouteBytes+len("/v1/") && len(u.RawQuery) <= len("version=")+19 && r.RequestURI == u.RequestURI() &&
-		r.ContentLength == 0 && len(r.TransferEncoding) == 0 && len(r.Trailer) == 0 &&
-		(r.Body == nil || r.Body == http.NoBody) && len(r.Header.Values("Content-Encoding")) == 0 &&
-		len(r.Header.Values("Content-Type")) == 0 && matchesNamespace(r.Header.Values(NamespaceHeader), h.config.Endpoint.Namespace)
+		len(r.Trailer) == 0 && len(r.Header.Values("Content-Encoding")) == 0 &&
+		matchesNamespace(r.Header.Values(NamespaceHeader), h.config.Endpoint.Namespace)
 }
 
 func (h *WorkloadHandler) matchRead(r *http.Request, endpoint vaultkv.Endpoint, ref workloaddelivery.Reference,

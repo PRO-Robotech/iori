@@ -13,8 +13,10 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,6 +26,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/vaultpath"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadgrant"
@@ -35,14 +38,19 @@ func TestDynamicPrepareBindsReviewedPodToCurrentDeployment(t *testing.T) {
 		name, change    string
 		status, reviews int32
 		resolves        int
+		dispatches      int32
 	}{
-		{name: "live pending Pod", status: 200, reviews: 2, resolves: 1},
+		{name: "live pending Pod", status: 200, reviews: 2, resolves: 1, dispatches: 1},
 		{name: "different query UID", change: "query", status: 403},
 		{name: "different federation ServiceAccount UID", change: "second", status: 403, reviews: 2},
 		{name: "duplicate credential identity", change: "duplicate", status: 403, reviews: 2},
 		{name: "resolver returned another tenant", change: "tenant", status: 403, reviews: 2, resolves: 1},
 		{name: "foreign live ReplicaSet parent", change: "ancestry", status: 403, reviews: 2, resolves: 1},
 		{name: "rotated enrollment during approval", change: "rotation", status: 403, reviews: 2, resolves: 1},
+		{name: "guard preflight unavailable", change: "guard", status: 503, reviews: 2, resolves: 1, dispatches: 2},
+		{name: "transient preflight", change: "transient", status: 200, reviews: 2, resolves: 1, dispatches: 2},
+		{name: "guard denied", change: "denied", status: 503, reviews: 2, resolves: 1, dispatches: 1},
+		{name: "failure after challenge", change: "closing", status: 503, reviews: 2, resolves: 1, dispatches: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fixture := newProvenanceFixture(t)
@@ -89,7 +97,7 @@ func TestDynamicPrepareBindsReviewedPodToCurrentDeployment(t *testing.T) {
 			federationAssertion := testReviewAssertion(t, federation)
 			var reviews, exchanges, reads atomic.Int32
 			reviewer := dynamicPrepareReviewer(t, assertion, federationAssertion, profile, federation, &reviews)
-			route, token := dynamicPrepareRoute(t, fixture, observerConfig, federationAssertion, &exchanges, &reads)
+			route, token := dynamicPrepareRoute(t, fixture, observerConfig, federationAssertion, &exchanges, &reads, tc.change)
 			resolves, closes := 0, 0
 			handler, err := NewDynamicPrepareHandler(DynamicPrepareConfig{
 				InstallationID: fixture.key.InstallationID, ClusterID: observerConfig.ClusterID,
@@ -133,8 +141,12 @@ func TestDynamicPrepareBindsReviewedPodToCurrentDeployment(t *testing.T) {
 				var reply workloaddelivery.PrepareResponse
 				if err := json.Unmarshal(response.Body.Bytes(), &reply); err != nil || reply.AttemptID != request.AttemptID ||
 					reply.Pod != query || len(reply.Values) != 1 || reply.Values[0] != (workloaddelivery.PreparedValue{FileName: "mode.json", Version: "1", Value: "ready"}) ||
-					exchanges.Load() != 1 || reads.Load() != 1 {
+					exchanges.Load() != 1 || reads.Load() != tc.dispatches {
 					t.Fatalf("approved Pod did not receive its exact bound value: %v", err)
+				}
+			} else if tc.dispatches != 0 {
+				if exchanges.Load() != 1 || reads.Load() != tc.dispatches {
+					t.Fatal("guard failure changed the expected exchange or observation count")
 				}
 			} else if exchanges.Load() != 0 || reads.Load() != 0 {
 				t.Fatal("rejected Pod caused an OAuth exchange or guarded read")
@@ -199,7 +211,7 @@ type dynamicPrepareTokenAuthority struct {
 func (a dynamicPrepareTokenAuthority) Audience() string { return a.audience }
 
 func dynamicPrepareRoute(t *testing.T, fixture *provenanceFixture, observer ApprovalObserverConfig, assertion []byte,
-	exchanges, reads *atomic.Int32,
+	exchanges, reads *atomic.Int32, change string,
 ) (ProtectedReadRoute, *TokenClient) {
 	t.Helper()
 	actor := access.Actor{SubjectID: "service_account:" + observer.ServiceAccountID, ClientID: observer.ClientID,
@@ -237,18 +249,58 @@ func dynamicPrepareRoute(t *testing.T, fixture *provenanceFixture, observer Appr
 	if err != nil {
 		t.Fatal(err)
 	}
+	var firstAttempt atomic.Pointer[string]
 	guard := projectionTestOwner(t, func(w http.ResponseWriter, r *http.Request) {
-		reads.Add(1)
+		attempt := reads.Add(1)
 		credential := vaultgrant.ProtectedToken{Actor: actor, Issuer: authority.Issuer(), Audience: authority.Audience(), Digest: sha256.Sum256([]byte(deliveryBearer))}
-		proof, err := verifier.Verify(time.Now(), r.Header.Get(vaultpath.ProofHeader), credential)
+		proof, err := verifier.VerifyObservation(time.Now(), r.Header.Get(vaultpath.ProofHeader), credential)
 		if err != nil || proof.Approval.Query != fixture.query || proof.Approval.RootControllerUID != brokerUID("8") ||
-			proof.Reference.Path != "iori/data/config/mode/2" || r.Header.Get(vaultpath.TokenHeader) != "Bearer "+deliveryBearer {
-			t.Errorf("guard rejected the scoped read: %v", err)
+			proof.Reference.Path != "iori/data/config/mode/2" || r.Header.Get(vaultpath.TokenHeader) != "Bearer "+deliveryBearer ||
+			r.Method != http.MethodPost || r.URL.Path != "/v1/"+proof.Reference.Path || r.URL.RawQuery != "version=1" ||
+			r.Header.Get("Content-Type") != "application/jose" || !slices.Equal(r.TransferEncoding, []string{"chunked"}) ||
+			proof.Deadline.Sub(proof.StartedAt) > vaultkv.MaxOperationTime {
+			t.Errorf("guard rejected the scoped native opening proof: %v", err)
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		if err := http.NewResponseController(w).EnableFullDuplex(); err != nil {
+			t.Errorf("guard could not enter full duplex: %v", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if attempt == 1 {
+			firstAttempt.Store(&proof.AttemptID)
+		} else if first := firstAttempt.Load(); first == nil || *first == proof.AttemptID {
+			t.Error("retry reused a signed attempt")
+		}
+		if change == "denied" {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if change == "guard" || (change == "transient" && attempt == 1) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		challenge := brokerUID("e")
+		const challengeHeader = "Iori-Workload-Challenge"
+		w.Header().Set(challengeHeader, challenge)
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Del(challengeHeader)
+		raw, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, workloadgrant.MaxProofBytes))
+		closing, verifyErr := verifier.Verify(time.Now(), string(raw), credential)
+		if readErr != nil || verifyErr != nil || closing.AttemptID != challenge || closing.Approval != proof.Approval ||
+			closing.Endpoint != proof.Endpoint || closing.Reference != proof.Reference || !slices.Equal(closing.Keys, proof.Keys) ||
+			closing.Deadline.Sub(closing.StartedAt) > vaultkv.MaxOperationTime {
+			t.Errorf("guard rejected the challenged native closing proof: read error %v, proof error %v", readErr, verifyErr)
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if change == "closing" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = fmt.Fprintf(w, `{"attemptId":%q,"values":["ready"],"vaultVersion":"1","version":1}`, proof.AttemptID)
+		_, _ = fmt.Fprintf(w, `{"attemptId":%q,"values":["ready"],"vaultVersion":"1","version":1}`, closing.AttemptID)
 	})
 	client, err := vaultpath.NewClient(vaultpath.ClientConfig{Endpoint: observer.Vault, Origin: guard.Origin, PeerURI: guard.PeerURI,
 		ClientCertificate: guard.ClientCertificate, RootCAs: guard.RootCAs, Timeout: time.Second})

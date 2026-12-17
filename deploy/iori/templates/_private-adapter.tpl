@@ -713,6 +713,10 @@ spec:
           image: {{ $image | quote }}
           imagePullPolicy: IfNotPresent
           args: [proxy, --config, /var/run/iori/proxy/config.json]
+          {{- if (.Values.kindApplication | default dict).enabled }}
+          env:
+            - {name: IORI_WORKLOAD_GUARD_TIMING, value: "1"}
+          {{- end }}
           ports: {{ $ports | toYaml | nindent 12 }}
           startupProbe:
             tcpSocket: {port: {{ $readyPort }}}

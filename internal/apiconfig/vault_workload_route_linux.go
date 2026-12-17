@@ -311,6 +311,10 @@ func (cfg vaultWorkloadRouteConfiguration) listener() (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.NativeObservation != nil {
+		server.ReadTimeout = vaultpath.NativeWorkloadTimeout + server.ReadHeaderTimeout
+		server.WriteTimeout = server.ReadTimeout
+	}
 	server.MaxHeaderBytes = vaultpath.MaxTokenBytes + workloadgrant.MaxProofBytes + (4 << 10)
 	return server, nil
 }

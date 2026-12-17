@@ -51,10 +51,12 @@ func NewDynamicPrepareHandler(cfg DynamicPrepareConfig) (http.Handler, error) {
 func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddelivery.PrepareRequest,
 ) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
 	if request.JobPrepareVersion != 0 {
+		recordPrepareFailure(ctx, prepareStageJobIssuance)
 		return nil, nil, ErrApprovalDenied
 	}
 	pod, ok := preparePodHint(request.Pod, request.ProfileAssertion)
 	if !ok {
+		recordPrepareFailure(ctx, prepareStageTokenReview)
 		return nil, nil, ErrTokenReviewDenied
 	}
 	reviews, err := reviewPodAssertions(ctx, cfg.Reviewer, pod, request.ProfileAssertion, request.FederationAssertion,
@@ -66,6 +68,7 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 	ctx, cancel := context.WithDeadline(ctx, reviews.expiresAt)
 	defer cancel()
 	if ctx.Err() != nil {
+		recordPrepareFailure(ctx, prepareStageTokenReview)
 		return nil, nil, ErrApprovalDenied
 	}
 	selected, err := cfg.Resolve(ctx, pod, request.Pod)
@@ -81,22 +84,27 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 		observer.cfg.ClusterID != cfg.ClusterID || observer.cfg.FederationTokenAudience != cfg.FederationTokenAudience ||
 		observer.pods.namespace != pod.Namespace || observer.pods.deployment.ServiceAccountName != pod.ServiceAccount ||
 		string(observer.pods.deployment.ServiceAccountUID) != pod.ServiceAccountUID {
+		recordPrepareFailure(ctx, prepareStageResolve)
 		return nil, nil, ErrApprovalDenied
 	}
 	if token.Issuer() != cfg.FederationTokenAudience ||
 		!workloaddelivery.ValidFederatedAudiences(cfg.ProfileTokenAudience, cfg.FederationTokenAudience, token.Audience()) {
+		recordPrepareFailure(ctx, prepareStageResolve)
 		return nil, nil, ErrApprovalUnavailable
 	}
 	broker, err := NewBroker(cfg.InstallationID, cfg.ClusterID, cfg.Reviewer, token, func(ctx context.Context, query ApprovalQuery) (*DeliveryApproval, error) {
 		return observer.observeDelivery(ctx, query, token.Audience())
 	})
 	if err != nil {
+		recordPrepareFailure(ctx, prepareStageResolve)
 		return nil, nil, err
 	}
 	owner, err := NewDeliveryOwner(broker, observer, cfg.Routes, nil)
 	if err != nil {
+		recordPrepareFailure(ctx, prepareStageResolve)
 		return nil, nil, err
 	}
+	owner.nativeDeployment = true
 	return owner.prepare(ctx, request, &reviews)
 }
 
