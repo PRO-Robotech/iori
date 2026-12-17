@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -164,6 +165,7 @@ func (p *appliedHeadPrefetch) stop() {
 func (p *appliedHeadPrefetch) readAuthorized(ctx context.Context) (Revision, error) {
 	defer p.stop()
 	if ctx.Err() != nil {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLRequestEnded)
 		return Revision{}, ErrProjectionUnavailable
 	}
 	if p.result != nil {
@@ -202,17 +204,24 @@ func (r *Reader) readVerifiedFromApplied(ctx context.Context, key ProjectionKey,
 
 func (r *Reader) verifyNativeACL(ctx context.Context, key ProjectionKey, required []vaultgrant.ACLProfile, before Revision) error {
 	if ctx.Err() != nil {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLRequestEnded)
 		return ErrProjectionUnavailable
 	}
 	acl, actual, err := r.readNative(ctx, key, "", nil)
 	if err != nil {
 		return fmt.Errorf("step=verify_native: %w", err)
 	}
-	if before.Number < 1 || before.Digest != actual.digest {
+	if before.Number < 1 {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLHeadNotApplied)
+		return ErrProjectionNotReady
+	}
+	if before.Digest != actual.digest {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLDigestMismatch)
 		return ErrProjectionNotReady
 	}
 	for _, rule := range required {
 		if !slices.Contains(acl.Paths[rule.Path].Capabilities, rule.Capability) {
+			guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLCapabilityMissing)
 			return ErrProjectionNotReady
 		}
 	}
@@ -245,6 +254,11 @@ func (r *Reader) ObserveProtectedAppliedCandidate(ctx context.Context, installat
 	}
 	before, err := prefetched.readAuthorized(ctx)
 	if err != nil {
+		reason := guardtiming.OwnerACLJournalUnavailable
+		if errors.Is(err, ErrProjectionNotReady) || errors.Is(err, ErrProjectionPending) {
+			reason = guardtiming.OwnerACLHeadNotApplied
+		}
+		guardtiming.RecordOwnerACLReason(ctx, reason)
 		return vaultgrant.AppliedProjection{}, fmt.Errorf("step=read_opening_head: %w", err)
 	}
 	if err := r.verifyNativeACL(ctx, key, []vaultgrant.ACLProfile{acl}, before); err != nil {
@@ -279,11 +293,17 @@ func (r *Reader) accepts(ctx context.Context, key ProjectionKey) bool {
 func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID string, expected *NativePolicy) (aclPolicy, compiledProjection, error) {
 	entity, err := r.verifyIdentity(ctx, key, entityID)
 	if err != nil {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLIdentityCheckFailed)
 		return aclPolicy{}, compiledProjection{}, err
 	}
 	name := r.policyName(key)
 	policy, err := r.native.ReadPolicy(ctx, name)
 	if err != nil || ctx.Err() != nil {
+		reason := guardtiming.OwnerACLPolicyReadFailed
+		if err == nil {
+			reason = guardtiming.OwnerACLRequestEnded
+		}
+		guardtiming.RecordOwnerACLReason(ctx, reason)
 		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
 	}
 	clientID := r.config.WorkloadClients[key.SubjectID]
@@ -291,14 +311,17 @@ func (r *Reader) readNative(ctx context.Context, key ProjectionKey, entityID str
 	if !policy.Found || (policy.Version > 0 && !policy.CASRequired) ||
 		((clientID != "" || human) && (policy.Version <= 0 || policy.Name != name)) ||
 		(expected != nil && expected.Version != 0 && policy != *expected) {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLPolicyInvalid)
 		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
 	}
 	acl, ok := decodeNativePolicy(policy.Document, r.config.Endpoint.KVMount, r.config.DatabaseMounts...)
 	if !ok || (clientID != "" && !workloadReadOnlyACL(r.config.Endpoint.KVMount, acl)) {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLPolicyInvalid)
 		return aclPolicy{}, compiledProjection{}, ErrProjectionNotReady
 	}
 	compiled, ok := encodeProjection(key, entity, clientID, human, acl)
 	if !ok {
+		guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLPolicyInvalid)
 		return aclPolicy{}, compiledProjection{}, ErrProjectionUnavailable
 	}
 	return acl, compiled, nil
@@ -328,7 +351,16 @@ func (r *Reader) verifyIdentity(ctx context.Context, key ProjectionKey, entityID
 	}
 	if r.humanPolicy(key) {
 		native, ok := r.native.(nativeHumanProjection)
-		if !ok || entityID != "" || native.VerifyHumanProjectionIdentity(ctx, key.SubjectID) != nil || ctx.Err() != nil {
+		if !ok || entityID != "" {
+			return "", ErrProjectionUnavailable
+		}
+		if err := native.VerifyHumanProjectionIdentity(ctx, key.SubjectID); err != nil || ctx.Err() != nil {
+			switch {
+			case errors.Is(err, errVaultMetadataDrift):
+				guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLIdentityMismatch)
+			case err == nil:
+				guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLRequestEnded)
+			}
 			return "", ErrProjectionUnavailable
 		}
 		return "", nil

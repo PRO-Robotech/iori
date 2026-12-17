@@ -22,7 +22,7 @@ const VaultHumanProjectionWakeupChannel = "iori_vault_human_projection"
 var ErrVaultHumanProjectionScopeNotEnrolled = errors.New("Vault human projection scope is not enrolled")
 
 func (s *Store) wakeVaultHumanProjection(ctx context.Context) {
-	// The reservation has already committed and passed WAL confirmation.
+	// The transition has already committed and passed WAL confirmation.
 	// A failed hint has no bearing on the receipt or the next periodic pass.
 	hint, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
 	defer cancel()

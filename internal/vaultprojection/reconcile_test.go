@@ -4,8 +4,12 @@
 package vaultprojection
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"slices"
 	"strconv"
 	"strings"
@@ -13,6 +17,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
@@ -213,6 +218,119 @@ func (n protectedCandidateTestNative) VerifyProfile(ctx context.Context) error {
 func (n protectedCandidateTestNative) ReadSubject(ctx context.Context, subject string) (VaultSubject, bool, error) {
 	n.onAlias()
 	return n.NativeReader.ReadSubject(ctx, subject)
+}
+
+func TestProtectedHumanProjectionRecordsFirstFailure(t *testing.T) {
+	const private = "private-backend-error"
+	backendErr := errors.New(private)
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+
+	for _, tc := range []struct {
+		name, reason                                              string
+		headErr, identityErr, policyErr, wantErr                  error
+		invalidPolicy, wrongDigest, missingCapability, cancelOpen bool
+	}{
+		{name: "journal unavailable", reason: "journal_unavailable", headErr: backendErr, wantErr: backendErr},
+		{name: "no applied head", reason: "head_not_applied", headErr: ErrProjectionNotReady, wantErr: ErrProjectionNotReady},
+		{name: "pending head", reason: "head_not_applied", headErr: ErrProjectionPending, wantErr: ErrProjectionPending},
+		{name: "identity drift before policy read", reason: "identity_mismatch", identityErr: fmt.Errorf("%s: %w", private, errVaultMetadataDrift),
+			policyErr: backendErr, wantErr: ErrProjectionUnavailable},
+		{name: "identity check failed", reason: "identity_check_failed", identityErr: backendErr, wantErr: ErrProjectionUnavailable},
+		{name: "policy read failed", reason: "policy_read_failed", policyErr: backendErr, wantErr: ErrProjectionUnavailable},
+		{name: "policy malformed", reason: "policy_invalid", invalidPolicy: true, wantErr: ErrProjectionNotReady},
+		{name: "digest before capability", reason: "digest_mismatch", wrongDigest: true, missingCapability: true, wantErr: ErrProjectionNotReady},
+		{name: "capability missing", reason: "capability_missing", missingCapability: true, wantErr: ErrProjectionNotReady},
+		{name: "canceled before active read", reason: "request_ended", cancelOpen: true, wantErr: ErrProjectionUnavailable},
+		{name: "successful fallback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				key, _, native, _, reconciler := projectionFixture(t)
+				key.SubjectID = "user:usr0123456789abcdefg"
+				config := reconciler.reader.config
+				config.HumanPolicies = true
+				rule := vaultgrant.ACLProfile{Path: firstRulePath, Capability: "read"}
+				compiled, ok := compileProjection(Desired{Key: key, HumanPolicy: true, Rules: []vaultgrant.ACLProfile{rule}}, config.Endpoint.KVMount)
+				if !ok {
+					t.Fatal("invalid test projection")
+				}
+				head := Revision{Number: 1, Digest: compiled.digest}
+				if tc.wrongDigest {
+					head.Digest = journalTestDigest("b")
+				}
+				name := OpenBaoHumanPolicyName(key.InstallationID, key.SubjectID)
+				policy := NativePolicy{Name: name, Document: compiled.policy, Found: true, Version: 1, CASRequired: true}
+				if tc.invalidPolicy {
+					policy.Document = private
+				}
+				journal := protectedCandidateTestJournal{
+					read: func(context.Context, ProjectionKey) (Revision, error) {
+						if tc.cancelOpen {
+							t.Error("canceled observation reached the active journal read")
+						}
+						return head, tc.headErr
+					},
+					prefetch: func(context.Context, ProjectionKey) (Revision, error) { return Revision{}, backendErr },
+				}
+				reader, err := NewReader(config, journal, humanACLDiagnosticNative{
+					NativeReader: native, identityErr: tc.identityErr, policy: policy, policyErr: tc.policyErr,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.missingCapability {
+					rule.Capability = "update"
+				}
+				logs.Reset()
+				ctx, cancel := context.WithCancel(guardtiming.WithOwnerACLReason(t.Context()))
+				defer cancel()
+				proof, err := reader.ObserveProtectedAppliedCandidate(ctx, key.InstallationID, key.ProfileDigest, key.SubjectID, func() (vaultgrant.ACLProfile, bool) {
+					// Complete the passive read before falling back to the active read.
+					synctest.Wait()
+					if tc.cancelOpen {
+						cancel()
+					}
+					return rule, true
+				})
+				if !errors.Is(err, tc.wantErr) || (err == nil) != proof.Valid() {
+					t.Fatalf("unexpected projection result for %s: %v", tc.name, err)
+				}
+				if logs.Len() != 0 {
+					t.Fatal("reader wrote a diagnostic directly")
+				}
+				if err == nil {
+					return
+				}
+				guardtiming.ProtectedFailure(ctx, vaultkv.PurposeRead, guardtiming.OwnerACL, time.Now())
+				var row struct{ Stage, Reason string }
+				if err := json.Unmarshal(logs.Bytes(), &row); err != nil || row.Stage != "owner_acl" || row.Reason != tc.reason {
+					t.Fatalf("owner ACL diagnostic = %+v, want reason %q (error %v)", row, tc.reason, err)
+				}
+				for _, value := range []string{private, key.SubjectID, key.InstallationID, key.ProfileDigest, name, rule.Path, compiled.digest} {
+					if bytes.Contains(logs.Bytes(), []byte(value)) {
+						t.Fatal("projection data reached the diagnostic")
+					}
+				}
+			})
+		})
+	}
+}
+
+type humanACLDiagnosticNative struct {
+	NativeReader
+	identityErr, policyErr error
+	policy                 NativePolicy
+}
+
+func (n humanACLDiagnosticNative) VerifyHumanProjectionIdentity(context.Context, string) error {
+	return n.identityErr
+}
+
+func (n humanACLDiagnosticNative) ReadPolicy(context.Context, string) (NativePolicy, error) {
+	return n.policy, n.policyErr
 }
 
 func TestReconcileOpenBaoEnablesCASOnMatchingPolicy(t *testing.T) {

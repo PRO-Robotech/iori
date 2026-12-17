@@ -65,3 +65,43 @@ func TestProtectedFailureHasClosedFieldsAndNoRequestData(t *testing.T) {
 		t.Fatal("unknown diagnostic stage was recorded")
 	}
 }
+
+func TestProtectedOwnerACLReasonIsRequestLocalAndFirstFailureWins(t *testing.T) {
+	var out bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&out, nil)))
+	defer slog.SetDefault(previous)
+
+	left, right := WithOwnerACLReason(t.Context()), WithOwnerACLReason(t.Context())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		RecordOwnerACLReason(left, ownerACLReasonCount)
+		RecordOwnerACLReason(left, OwnerACLDigestMismatch)
+		RecordOwnerACLReason(left, OwnerACLCapabilityMissing)
+	}()
+	RecordOwnerACLReason(right, OwnerACLJournalUnavailable)
+	<-done
+	for _, tc := range []struct {
+		ctx    context.Context
+		step   ProtectedStep
+		reason string
+	}{
+		{left, OwnerACL, "digest_mismatch"},
+		{right, OwnerACL, "journal_unavailable"},
+		{left, OwnerHead, ""},
+		{t.Context(), OwnerACL, ""},
+		{WithOwnerACLReason(t.Context()), OwnerACL, "verification_failed"},
+	} {
+		out.Reset()
+		ProtectedFailure(tc.ctx, vaultkv.PurposeRead, tc.step, time.Now())
+		var row map[string]any
+		if err := json.Unmarshal(out.Bytes(), &row); err != nil {
+			t.Fatal(err)
+		}
+		reason, present := row["reason"]
+		if present != (tc.reason != "") || (present && reason != tc.reason) {
+			t.Fatalf("reason for step %d = %v, want %q", tc.step, reason, tc.reason)
+		}
+	}
+}

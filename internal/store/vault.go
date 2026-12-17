@@ -190,11 +190,17 @@ func (s *Store) ReserveVaultIntent(ctx context.Context, request VaultIntentReque
 	if intent.State == VaultIntentClosed {
 		return nil, ErrVaultIntentTerminal
 	}
-	if intent.ReservedNow && intent.State == VaultIntentPending && intent.Actor.SubjectKind == "user" &&
-		strings.HasPrefix(intent.Actor.SubjectID, "user:") && intent.OwnerAccountID == intent.Address.AccountID {
-		s.wakeVaultHumanProjection(ctx)
+	if intent.ReservedNow && intent.State == VaultIntentPending {
+		s.wakeVaultIntentProjection(ctx, intent)
 	}
 	return intent, nil
+}
+
+func (s *Store) wakeVaultIntentProjection(ctx context.Context, intent *VaultIntent) {
+	if intent.Actor.SubjectKind == "user" && strings.HasPrefix(intent.Actor.SubjectID, "user:") &&
+		intent.OwnerAccountID == intent.Address.AccountID {
+		s.wakeVaultHumanProjection(ctx)
+	}
 }
 
 func reserveNewVaultIntent(ctx context.Context, tx pgx.Tx, request VaultIntentRequest) (*VaultIntent, error) {
@@ -300,6 +306,7 @@ func reserveVaultItemVersion(ctx context.Context, tx pgx.Tx, request VaultIntent
 // The calling service obtains proof of the exact reserved path and nonce prior to committing.
 func (s *Store) CommitVaultIntent(ctx context.Context, confirmed VaultIntent) (*VaultIntent, error) {
 	var intent *VaultIntent
+	var published bool
 	err := s.protected(ctx, confirmed.Address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		if err := lockVaultEnvironment(ctx, tx, confirmed.Address); err != nil {
 			return false, err
@@ -325,6 +332,7 @@ func (s *Store) CommitVaultIntent(ctx context.Context, confirmed VaultIntent) (*
 		if err := publishVaultIntent(ctx, tx, intent); err != nil {
 			return false, err
 		}
+		published = true
 		return true, loadVaultReceiptItem(ctx, tx, intent)
 	})
 	if err != nil {
@@ -332,6 +340,11 @@ func (s *Store) CommitVaultIntent(ctx context.Context, confirmed VaultIntent) (*
 	}
 	if intent.State == VaultIntentClosed {
 		return nil, ErrVaultIntentTerminal
+	}
+	// Publication changes the readable paths. A pass after reservation may
+	// already have installed only the write and recovery permissions.
+	if published {
+		s.wakeVaultIntentProjection(ctx, intent)
 	}
 	return intent, nil
 }

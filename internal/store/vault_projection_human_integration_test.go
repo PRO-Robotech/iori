@@ -71,10 +71,10 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 		notice, err := listener.Conn().WaitForNotification(wait)
 		if want {
 			if err != nil || notice == nil || notice.Channel != VaultHumanProjectionWakeupChannel || notice.Payload != "" {
-				t.Fatalf("pending human reservation did not send an empty reconciliation hint: %v", err)
+				t.Fatalf("confirmed human transition did not send an empty reconciliation hint: %v", err)
 			}
 		} else if notice != nil || !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("a reservation without confirmed human work sent a hint: %v", err)
+			t.Fatalf("a replay or unconfirmed human transition sent a hint: %v", err)
 		}
 	}
 	wal.reject.Store(true)
@@ -102,8 +102,46 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	verifyHint(true)
+	if replay, err := repo.CommitVaultIntent(ctx, *intent); err != nil || replay.AuditID != committed.AuditID {
+		t.Fatalf("commit replay lost its receipt: %v", err)
+	}
 	if current := reserve(first); current.State != VaultIntentCommitted || current.ID != committed.ID {
 		t.Fatal("committed replay replaced its receipt")
+	}
+	verifyHint(false)
+	// A Config update moves the read capability to the new version, and
+	// deletion withdraws it. Neither transition can rely on a pending pass.
+	next := request(6, initiator)
+	next.Path = func(itemID string, version int64, op string) (string, error) {
+		return fmt.Sprintf("private/path/%s/%d/%s", itemID, version, op), nil
+	}
+	for i, action := range []string{"create", "update", "delete"} {
+		change := request(6+i, initiator)
+		change.Action, change.ItemID, change.Path = action, next.ItemID, next.Path
+		change.ExpectedVersion = int64(i)
+		pending := reserve(change)
+		verifyHint(true)
+		receipt, err := repo.CommitVaultIntent(ctx, *pending)
+		if err != nil || receipt.State != VaultIntentCommitted {
+			t.Fatalf("publish %s: %v", action, err)
+		}
+		verifyHint(true)
+		if again, err := repo.CommitVaultIntent(ctx, *pending); err != nil || again.AuditID != receipt.AuditID {
+			t.Fatalf("replay %s: %v", action, err)
+		}
+		verifyHint(false)
+	}
+	unconfirmed := reserve(request(9, initiator))
+	verifyHint(true)
+	wal.reject.Store(true)
+	if receipt, err := repo.CommitVaultIntent(ctx, *unconfirmed); receipt != nil || !errors.Is(err, ErrWALUnavailable) {
+		t.Fatalf("unconfirmed publication: %v", err)
+	}
+	verifyHint(false)
+	wal.reject.Store(false)
+	if receipt, err := repo.CommitVaultIntent(ctx, *unconfirmed); err != nil || receipt.State != VaultIntentCommitted {
+		t.Fatalf("recover committed receipt: %v", err)
 	}
 	verifyHint(false)
 	closer := Creator{SubjectID: "user:operator", SubjectKind: "user", ClientID: primary}
@@ -126,11 +164,17 @@ func TestVaultHumanProjectionRoster(t *testing.T) {
 	if page := read(primary, nil); len(page.Scopes) != 1 || page.Scopes[0] != firstScope {
 		t.Fatalf("terminal transitions erased, duplicated or assigned the scope to the closer: %+v", page)
 	}
-	reserve(request(3, Creator{SubjectID: "service_account:probe", SubjectKind: "service_account", ClientID: primary}))
+	service := request(3, Creator{SubjectID: "service_account:probe", SubjectKind: "service_account", ClientID: primary})
 	wrongOwner := request(4, Creator{SubjectID: "user:foreign-owner", SubjectKind: "user", ClientID: primary})
 	wrongOwner.OwnerAccountID = "other-account"
-	reserve(wrongOwner)
-	verifyHint(false)
+	for _, unrelated := range []VaultIntentRequest{service, wrongOwner} {
+		pending := reserve(unrelated)
+		verifyHint(false)
+		if _, err := repo.CommitVaultIntent(ctx, *pending); err != nil {
+			t.Fatalf("commit unrelated work: %v", err)
+		}
+		verifyHint(false)
+	}
 	reserve(request(5, Creator{SubjectID: "user:other-client-human", SubjectKind: "user", ClientID: "other-client"}))
 	if page := read(primary, nil); len(page.Scopes) != 1 || page.Scopes[0] != firstScope {
 		t.Fatalf("unrelated reservation enrolled into the pinned client roster: %+v", page)

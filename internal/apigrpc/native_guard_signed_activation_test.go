@@ -16,12 +16,14 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/controllerreport"
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
@@ -134,6 +136,33 @@ func (c joinedEffectActivationCredentials) authenticate(bearer, account string) 
 		return access.Actor{}, access.ErrUnauthenticated
 	}
 	return access.Actor{SubjectID: joinedEffectSubject, ClientID: client, AccountID: account, ExpiresAt: c.expiresAt}, nil
+}
+
+func TestNativeGuardSignedEffectReporterPermissions(t *testing.T) {
+	ctx := t.Context()
+	address := joinedEffectDefaultSeed(t).scope.Address
+	authority := &joinedEffectServiceAuthority{address: address}
+	authority.activation = newJoinedEffectActivationCredentials(t, address.AccountID, authority.Audience())
+	reporter, err := authority.Authenticate(ctx, authority.activation.Reporter)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(authority *joinedEffectServiceAuthority, object, relation string, want bool) {
+		t.Helper()
+		allowed, err := authority.Check(ctx, reporter, object, relation)
+		if err != nil || allowed != want {
+			t.Fatalf("reporter %s on %s: got %t (%v), want %t", relation, object, allowed, err, want)
+		}
+	}
+	project := "project:" + address.ProjectID
+	environment := "iori_environment:" + address.EnvironmentID
+	check(&joinedEffectServiceAuthority{address: address}, project, "v_get", false)
+	check(authority, project, "v_get", true)
+	check(authority, environment, "v_reportassignmentbarrier", true)
+	check(authority, environment, "v_readcontrollertarget", false)
+	authority.revoked.Store(true)
+	check(authority, project, "v_get", false)
 }
 
 func TestNativeGuardSignedEffectActivationIngress(t *testing.T) {
@@ -250,8 +279,18 @@ func TestNativeGuardSignedEffectActivationIngress(t *testing.T) {
 		t.Fatal("an unauthorized caller charged the PostgreSQL report quota")
 	}
 
-	if _, err := reports.ReportAssignmentBarrier(ctx, makeReport(foreign), "native-foreign-fence-key"); status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("foreign Effect signing key returned %v", status.Code(err))
+	_, err = reports.ReportAssignmentBarrier(ctx, makeReport(foreign), "native-foreign-fence-key")
+	result := status.Convert(err)
+	details := result.Details()
+	if result.Code() != codes.InvalidArgument || len(details) != 2 {
+		t.Fatalf("foreign Effect signing key returned %s with details %v", result.Code(), details)
+	}
+	info, _ := details[0].(*errdetails.ErrorInfo)
+	badRequest, _ := details[1].(*errdetails.BadRequest)
+	violations := badRequest.GetFieldViolations()
+	if info.GetDomain() != apierror.Domain || info.GetReason() != "EVIDENCE_INVALID" ||
+		len(violations) != 1 || violations[0].GetField() != "/barrier/proofs/0/attestation" || violations[0].GetReason() != "VALIDATION" {
+		t.Fatalf("foreign Effect signing key did not return an attestation validation error: %v", details)
 	}
 	assertMode("pending_barrier")
 	if _, err := reports.ReportAssignmentBarrier(ctx, validReport, "native-effect-activation"); err != nil {

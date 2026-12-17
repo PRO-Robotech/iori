@@ -307,7 +307,8 @@ func (a *joinedEffectServiceAuthority) Check(ctx context.Context, actor access.A
 	}
 	if object == "project:"+a.address.ProjectID && relation == "v_get" {
 		reader := actor.ClientID == joinedEffectGuardClient || actor.ClientID == joinedEffectOwnerClient
-		return reader && !a.revoked.Load(), nil
+		reporter := !a.activation.expiresAt.IsZero() && actor.ClientID == joinedEffectReporterClient
+		return (reader || reporter) && !a.revoked.Load(), nil
 	}
 	if object != "iori_environment:"+a.address.EnvironmentID {
 		return false, errors.New("unexpected joined Effect permission check")

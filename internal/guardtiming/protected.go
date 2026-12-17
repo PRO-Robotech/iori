@@ -6,6 +6,7 @@ package guardtiming
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -48,6 +49,42 @@ var protectedSteps = [protectedStepCount]string{
 	"guard_handoff", "guard_openbao",
 }
 
+// OwnerACLReason is a closed vocabulary for human projection failures.
+type OwnerACLReason uint32
+
+const (
+	ownerACLVerificationFailed OwnerACLReason = iota
+	OwnerACLJournalUnavailable
+	OwnerACLHeadNotApplied
+	OwnerACLIdentityMismatch
+	OwnerACLIdentityCheckFailed
+	OwnerACLPolicyReadFailed
+	OwnerACLPolicyInvalid
+	OwnerACLDigestMismatch
+	OwnerACLCapabilityMissing
+	OwnerACLRequestEnded
+	ownerACLReasonCount
+)
+
+var ownerACLReasons = [ownerACLReasonCount]string{
+	"verification_failed", "journal_unavailable", "head_not_applied", "identity_mismatch", "identity_check_failed",
+	"policy_read_failed", "policy_invalid", "digest_mismatch", "capability_missing", "request_ended",
+}
+
+type ownerACLReasonKey struct{}
+
+func WithOwnerACLReason(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerACLReasonKey{}, new(atomic.Uint32))
+}
+
+// RecordOwnerACLReason keeps the first failure that prevented a projection
+// proof. A recoverable passive journal read failure must never call it.
+func RecordOwnerACLReason(ctx context.Context, reason OwnerACLReason) {
+	if slot, ok := ctx.Value(ownerACLReasonKey{}).(*atomic.Uint32); ok && reason < ownerACLReasonCount {
+		slot.CompareAndSwap(uint32(ownerACLVerificationFailed), uint32(reason))
+	}
+}
+
 // ProtectedFailure measures elapsed time within the current component and the
 // remaining local budget. It cannot extend a proof or change an HTTP response.
 func ProtectedFailure(ctx context.Context, purpose vaultkv.Purpose, step ProtectedStep, started time.Time) {
@@ -70,9 +107,16 @@ func ProtectedFailure(ctx context.Context, purpose vaultkv.Purpose, step Protect
 	case context.DeadlineExceeded:
 		outcome = Deadline
 	}
-	// A request context may itself carry ambient identifying log fields.
-	slog.Default().LogAttrs(context.Background(), slog.LevelWarn, "Iori protected Vault request failed",
+	attrs := []slog.Attr{
 		slog.String("purpose", string(purpose)), slog.String("stage", protectedSteps[step]), slog.String("outcome", outcomeNames[outcome]),
 		slog.Int64("elapsed_us", micros(now.Sub(started))), slog.Bool("bounded", bounded),
-		slog.Int64("remaining_us", micros(deadline.Sub(now))))
+		slog.Int64("remaining_us", micros(deadline.Sub(now))),
+	}
+	if step == OwnerACL {
+		if slot, ok := ctx.Value(ownerACLReasonKey{}).(*atomic.Uint32); ok {
+			attrs = append(attrs, slog.String("reason", ownerACLReasons[slot.Load()]))
+		}
+	}
+	// A request context may itself carry ambient identifying log fields.
+	slog.Default().LogAttrs(context.Background(), slog.LevelWarn, "Iori protected Vault request failed", attrs...)
 }

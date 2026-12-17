@@ -146,8 +146,12 @@ func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleO
 			EnvironmentID: wire.EnvironmentID, Kind: wire.Kind, ResourceID: wire.ResourceID, ResourceVersion: wire.ResourceVersion,
 			RPC: wire.RPC, Purpose: wire.Purpose, SubjectID: wire.SubjectID, ClientID: wire.ClientID, IntentID: wire.IntentID,
 		}}
+	aclCtx := ctx
+	if isHumanProjectionSubject(request.Scope.SubjectID) {
+		aclCtx = guardtiming.WithOwnerACLReason(ctx)
+	}
 	var candidate *ProjectionCandidate
-	projection, err := h.applied.ObserveProtectedAppliedCandidate(ctx, request.InstallationID, request.ProfileDigest, request.Scope.SubjectID, func() (ACLProfile, bool) {
+	projection, err := h.applied.ObserveProtectedAppliedCandidate(aclCtx, request.InstallationID, request.ProfileDigest, request.Scope.SubjectID, func() (ACLProfile, bool) {
 		current, err := h.candidates.ReadCandidate(ctx, request)
 		if err != nil || current == nil || current.Scope != request.Scope || current.Operation != wire.Operation ||
 			current.ACL.Path != wire.ACLPath || current.ACLDigest != wire.ACLDigest || current.ScopeDigest != wire.ScopeDigest {
@@ -162,7 +166,7 @@ func (h *protectedProjectionHandler) readProof(ctx context.Context, packet roleO
 		return "", false
 	}
 	if err != nil || !projection.Valid() {
-		guardtiming.ProtectedFailure(ctx, wire.Purpose, guardtiming.OwnerACL, started)
+		guardtiming.ProtectedFailure(aclCtx, wire.Purpose, guardtiming.OwnerACL, started)
 		return "", false
 	}
 	latest, err := h.candidates.ReadCandidate(ctx, request)

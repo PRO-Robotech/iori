@@ -4,7 +4,12 @@
 package vaultgrant
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"log/slog"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/guardtiming"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
 )
 
@@ -167,6 +173,68 @@ func TestProtectedProjectionHandlerChecksAuthorityAndReadBackOverMTLS(t *testing
 			if reads.Load() != test.wantReads || confirms.Load() != test.wantConfirm {
 				t.Fatalf("native reads and journal confirmations = %d, %d; want %d, %d",
 					reads.Load(), confirms.Load(), test.wantReads, test.wantConfirm)
+			}
+		})
+	}
+}
+
+func TestProtectedProjectionHandlerLogsOnlyHumanACLFailureReason(t *testing.T) {
+	const private = "private-backend-error"
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	for _, tc := range []struct {
+		name, subject, reason  string
+		failACL, failCandidate bool
+		stage                  string
+	}{
+		{name: "human ACL failure", subject: "user:usr0123456789abcdefg", reason: "policy_read_failed", failACL: true, stage: "owner_acl"},
+		{name: "non-human ACL failure", subject: "service_account:fixture", failACL: true, stage: "owner_acl"},
+		{name: "human candidate failure", subject: "user:usr0123456789abcdefg", failCandidate: true, stage: "owner_candidate"},
+		{name: "human proof", subject: "user:usr0123456789abcdefg"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logs.Reset()
+			packet := roleOwnerRequest{Scope: roleOwnerScope{Purpose: vaultkv.PurposeRead, SubjectID: tc.subject, ACLPath: "private/acl/path"}}
+			handler := protectedProjectionHandler{
+				config: ProtectedProjectionHandlerConfig{SigningKey: SigningKey{Key: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))}},
+				candidates: projectionCandidateFunc(func(_ context.Context, request ProjectionCandidateRequest) (*ProjectionCandidate, error) {
+					if tc.failCandidate {
+						return nil, errors.New(private)
+					}
+					return &ProjectionCandidate{Scope: request.Scope, ACL: ACLProfile{Path: packet.Scope.ACLPath}}, nil
+				}),
+				applied: projectionAppliedFuncs{
+					read: func(ctx context.Context, _, _, _ string, _ ACLProfile) (AppliedProjection, error) {
+						if tc.failACL {
+							guardtiming.RecordOwnerACLReason(ctx, guardtiming.OwnerACLPolicyReadFailed)
+							return AppliedProjection{}, errors.New(private)
+						}
+						return AppliedProjection{Revision: "1", Digest: issuerTestDigest("projection")}, nil
+					},
+					confirm: func(context.Context, string, string, string, AppliedProjection) error { return nil },
+				},
+			}
+			proof, ok := handler.readProof(t.Context(), packet, time.Now().Add(time.Minute))
+			if tc.stage == "" {
+				if !ok || proof == "" || logs.Len() != 0 {
+					t.Fatal("expected a signed proof without a failure log")
+				}
+				return
+			}
+			var row map[string]any
+			if err := json.Unmarshal(logs.Bytes(), &row); err != nil || ok || proof != "" || row["stage"] != tc.stage {
+				t.Fatalf("expected one %s failure log and no proof, got %v (error %v)", tc.stage, row, err)
+			}
+			reason, present := row["reason"]
+			if present != (tc.reason != "") || (present && reason != tc.reason) {
+				t.Fatalf("reason = %v, want %q", reason, tc.reason)
+			}
+			for _, value := range []string{private, tc.subject, packet.Scope.ACLPath} {
+				if bytes.Contains(logs.Bytes(), []byte(value)) {
+					t.Fatal("request data reached the protected failure log")
+				}
 			}
 		})
 	}
