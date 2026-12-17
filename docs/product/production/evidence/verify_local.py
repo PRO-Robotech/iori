@@ -79,7 +79,9 @@ BC521284 = CandidatePin(
     acceptance_kind="iori-bao41-01a27eab",
     acceptance_sha256="be29a805f7bceccca17591b8d10f665b74bd4ac59e2293f8adeafbde913405d9",
     request_sha256="4379577e5f53bfcc6b00d57ca9e3fd59e3f58d93f0e8f6f9c9b551b942ad9e39",
-    helper_sha256="65bb83c0fa4b7dbede9d6fd6fe1861687a59826aa9eaa39a134df306f0dba4fb",
+    # This authenticates the offline verifier in this checkout. Its v59
+    # inventory was added without changing any v58 verification logic.
+    helper_sha256="39f8922932d9c894ffed1206ca921d94ad3348689ac7ff2afb61677ac5c09f9a",
     archive_file="iori-components-linux-amd64-bc521284.tar.gz",
     archive_bytes=296990121,
     archive_sha256="3ba6a902416e26b795b4a575427baf99ee3ddb5dafd092c7a23747b074773ec5",

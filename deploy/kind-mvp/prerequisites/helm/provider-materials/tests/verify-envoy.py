@@ -16,6 +16,7 @@ ARCHIVE_DIGEST = "dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc31
 CONTROLLER_IMAGE = "fixture.test/iori-envoy-gateway:v1.10.1@sha256:" + "e" * 64
 CONTROLLER_PLACEHOLDER = "invalid.invalid/iori-envoy-gateway-image-required:v1.10.1"
 PROXY_IMAGE = "docker.io/envoyproxy/envoy:distroless-v1.40.2@sha256:09ca6f2140a61ad8df11779a4a30d52b48433d444466328494f9188c9c35eded"
+RATE_LIMIT_IMAGE = "docker.io/envoyproxy/ratelimit:a7a61514@sha256:0277b070ac7c1856d7bf430cecc413d84d7cb2023443e8560aaa12d30aba6e55"
 RELEASE = "envoy-materials"
 NAMESPACE = "prt-envoy"
 HMAC_SECRET = "envoy-oidc-hmac"
@@ -84,8 +85,10 @@ def verify_upstream(archive):
     config = next(doc for doc in objects if doc["kind"] == "ConfigMap" and doc["metadata"]["name"] == "envoy-gateway-config")
     settings = yaml.safe_load(config["data"]["envoy-gateway.yaml"])
     require(settings["provider"]["kubernetes"]["proxyTopologyInjector"]["disabled"] is True
-            and settings["envoyProxy"]["provider"]["kubernetes"]["envoyDeployment"]["container"]["image"] == PROXY_IMAGE,
-            "Envoy runtime topology or proxy image pin has changed")
+            and settings["envoyProxy"]["provider"]["kubernetes"]["envoyDeployment"]["container"]["image"] == PROXY_IMAGE
+            and settings["provider"]["kubernetes"]["rateLimitDeployment"]["container"]["image"] == RATE_LIMIT_IMAGE
+            and "rateLimit" not in settings,
+            "Envoy topology, rate limit activation or runtime image pin has changed")
 
 
 def main():
