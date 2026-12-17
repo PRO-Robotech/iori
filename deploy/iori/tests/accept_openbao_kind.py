@@ -114,7 +114,21 @@ VAULT_RECOVERY_UNAVAILABLE = re.compile(
     rb"(?:another full request does not fit in the remaining time|attempt limit reached|time budget reached)"
     rb": Iori request failed \(HTTP 503, DEPENDENCY_UNAVAILABLE\)"
 )
-VAULT_MUTATION_NOTICE = re.compile(COMMAND_NOTICE.pattern + rb"|Iori Vault retrying the saved intent")
+VAULT_RETRY_NOTICE = b"Iori Vault retrying the saved intent"
+VAULT_MUTATION_NOTICE = re.compile(COMMAND_NOTICE.pattern + rb"|" + VAULT_RETRY_NOTICE)
+CATALOG_RETRY_DELAYS = (2, 5, 10)
+CATALOG_OPERATION_ID = re.compile(r"ior[0-9a-hjkmnp-tv-z]{17}")
+CATALOG_OPERATION_FIELDS = {"id", "description", "done", "createdAt", "modifiedAt", "createdBy",
+                            "principalId", "principalType", "response"}
+CATALOG_RECEIPT_FIELDS = {
+    "VaultItemMutationReceipt": {"@type", "item", "result", "committedAt"},
+    "VaultItemRegistrationReceipt": {"@type", "address", "kind", "itemId", "createOperationId", "kanameSourceVersion",
+                                    "committedAt"},
+}
+CATALOG_ITEM_FIELDS = {"id", "kind", "address", "name", "version", "registration", "createdAt", "updatedAt",
+                       "deletedAt", "keys"}
+CATALOG_AUDIT_FIELDS = {"eventId", "operationId", "requestId", "eventAt", "subjectId", "clientId", "action",
+                        "outcome", "revision", "assignmentGeneration", "address"}
 REGISTRATION_BUDGET = 250
 REGISTRATION_DELAYS = (2, 5, 10)
 REGISTRATION_NOTICE = re.compile(
@@ -233,6 +247,74 @@ def revision_reply_lines(body, expected_intent):
     return lines
 
 
+class CatalogUnavailable(AcceptanceFailure):
+    """A complete HTTP 503 DEPENDENCY_UNAVAILABLE response to a catalog command."""
+
+    def __init__(self, intent_path=None):
+        super().__init__("catalog dependency unavailable (HTTP 503)")
+        self.intent_path = intent_path
+
+
+def catalog_reply_lines(body, delete_intent):
+    require(body.endswith(b"\n"), "incomplete catalog console reply")
+    lines = body[:-1].split(b"\n")
+    path = None
+    resuming = delete_intent is not None and delete_intent.startswith("/")
+    if delete_intent is not None and lines[0].startswith(REVISION_INTENT_PREFIX):
+        path = lines.pop(0)[len(REVISION_INTENT_PREFIX):]
+        match = path if resuming else path.rsplit(b"/", 1)[-1]
+        require(REVISION_INTENT_PATH.fullmatch(path) and match == delete_intent.encode(),
+                "catalog deletion reported a different or invalid intent")
+        if lines[:1] == [VAULT_RETRY_NOTICE]:
+            lines.pop(0)
+    reply = lines[:-1] if lines and REQUEST_ID_NOTICE.fullmatch(lines[-1]) else lines
+    if len(reply) == 1 and (reply[0] == REVISION_DEPENDENCY_UNAVAILABLE or
+                           (delete_intent is not None and VAULT_RECOVERY_UNAVAILABLE.fullmatch(reply[0]))):
+        require(delete_intent is None or path is not None, "catalog deletion dependency unavailable without its saved intent")
+        raise CatalogUnavailable(path.decode("ascii") if path is not None else None)
+    if delete_intent is not None and len(lines) == 1 and lines[0].startswith(b"{"):
+        # Resume can read an already saved result without another intent notice.
+        require(path is not None or resuming, "catalog deletion did not report its saved intent")
+    return lines
+
+
+def catalog_id(value, pattern):
+    return isinstance(value, str) and re.fullmatch(pattern, value)
+
+
+def catalog_operation(result, response_type):
+    op = result.get("operation")
+    require(set(result) == {"operation"} and isinstance(op, dict) and op.get("done") is True
+            and set(op) <= CATALOG_OPERATION_FIELDS and catalog_id(op.get("id"), CATALOG_OPERATION_ID)
+            and op.get("principalType") == "user" and catalog_id(op.get("principalId"), r"usr[0-9a-hjkmnp-tv-z]{17}")
+            and op.get("principalId") == op.get("createdBy"), "invalid catalog operation")
+    response = op.get("response")
+    require(isinstance(response, dict) and set(response) <= CATALOG_RECEIPT_FIELDS[response_type]
+            and response.get("@type") == "type.googleapis.com/kacho.cloud.iori.v1." + response_type,
+            "invalid catalog operation receipt")
+    return op
+
+
+def check_catalog_item(item, address, kind, key, item_id, version, registration, *, deleted=False):
+    deleted_at = item.get("deletedAt") if isinstance(item, dict) else None
+    require(isinstance(item, dict) and set(item) <= CATALOG_ITEM_FIELDS
+            and item.get("address") == address and item.get("kind") == kind and item.get("name") == "smoke-" + kind
+            and item.get("id") == item_id and item.get("version") == version and item.get("keys") == [key]
+            and item.get("registration") == registration
+            and ((isinstance(deleted_at, str) and deleted_at) if deleted else "deletedAt" not in item),
+            "invalid catalog item metadata")
+
+
+def check_catalog_grant(grant, address, kind, item_id, status):
+    require(set(grant) <= {"bindingId", "operationId", "status", "projectId", "environmentId",
+                           "serviceAccountId", "roleId", "target"}
+            and grant.get("projectId") == address["projectId"] and grant.get("environmentId") == address["environmentId"]
+            and grant.get("roleId") == WORKLOAD_USE_ROLE and grant.get("status") == status
+            and grant.get("target") == {"type": "iori." + kind, "id": item_id}
+            and catalog_id(grant.get("serviceAccountId"), r"sva[0-9a-hjkmnp-tv-z]{17}")
+            and catalog_id(grant.get("bindingId"), r"acb[0-9a-hjkmnp-tv-z]{17}"), "invalid catalog workload grant")
+
+
 def check_registration_failure(lines, intent):
     # A saved reservation has already been read. A retry can only repeat the
     # Iori confirmation on that journal, never a new Kaname issuance.
@@ -260,7 +342,7 @@ def check_registration_failure(lines, intent):
     raise AcceptanceFailure(message)
 
 
-def check_assignment_failure(lines):
+def check_assignment_failure(lines, *, include_request_id=True):
     # Require the exact progress record, diagnostic, and failure in that order.
     # Unknown or mixed frames go through the strict JSON parser and fail.
     if len(lines) not in (3, 4) or not ASSIGNMENT_INTENT_NOTICE.fullmatch(lines[0]):
@@ -272,7 +354,7 @@ def check_assignment_failure(lines):
         return
     status, phase, retry = notice.groups()
     message = f"Iori assignment exchange failed (HTTP {status.decode()}, {phase.decode()})"
-    if len(lines) == 4:
+    if len(lines) == 4 and include_request_id:
         message += "; request ID " + lines[3].split()[-1].decode()
     eligible = ((status, phase) in {(b"0", b"transport"), (b"200", b"body")}
                 or status in {b"502", b"503", b"504"} and phase in {b"body", b"response"})
@@ -393,14 +475,20 @@ class AdminStream:
             self.buffer.extend(chunk)
 
     def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
-              revision_intent=None, registration_intent=None):
+              revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
+              include_assignment_request_id=True):
         frame = self.expect(CONSOLE_PROMPT, timeout=timeout)
         body = frame[:-len(b"iori> ")]
-        lines = body.splitlines() if revision_intent is None else revision_reply_lines(body, revision_intent)
+        if catalog_retry:
+            lines = catalog_reply_lines(body, catalog_delete_intent)
+        elif revision_intent is not None:
+            lines = revision_reply_lines(body, revision_intent)
+        else:
+            lines = body.splitlines()
         if registration_intent:
             check_registration_failure(lines, registration_intent)
         if assignment_write:
-            check_assignment_failure(lines)
+            check_assignment_failure(lines, include_request_id=include_assignment_request_id)
         if notices is not None:
             lines = [line for line in lines if not notices.fullmatch(line)]
         if len(lines) == 1 or (len(lines) == 2 and REQUEST_ID_NOTICE.fullmatch(lines[1])):
@@ -653,6 +741,7 @@ def verify_installed_certificates(items):
 class Acceptance:
     def __init__(self):
         self.stage = "arguments"
+        self.scenario = "worker"
         self.login_expiries = {}
 
     def phase(self, name):
@@ -662,15 +751,37 @@ class Acceptance:
     def read_kube(self, *args):
         return json.loads(output(*self.kubectl, *args, "-o", "json"))
 
-    def command(self, console, phase, *args, timeout=75, assignment_write=False, notices=COMMAND_NOTICE):
+    def command(self, console, phase, *args, timeout=75, assignment_write=False, notices=COMMAND_NOTICE,
+                catalog_retry=False, catalog_delete_intent=None):
         self.phase(phase)
         self.ensure_sign_in(console, PORTALS)
         console.command(*args)
-        receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write)
+        receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write,
+                                catalog_retry=catalog_retry, catalog_delete_intent=catalog_delete_intent,
+                                include_assignment_request_id=self.scenario != "catalog")
         operation = receipt.get("operation")
         require(operation is None or isinstance(operation, dict), "invalid operation response")
         require(not receipt.get("error") and not (operation or {}).get("error"), "user command returned an error")
         return receipt
+
+    def retry_catalog_command(self, console, phase, *args, delete_intent=None):
+        # Confirmation uses the same create operation ID. A failed values read
+        # discards its destination. A Delete can only resume the existing journal.
+        delays = CATALOG_RETRY_DELAYS if delete_intent is None else CATALOG_RETRY_DELAYS[:1]
+        timeout = 75 if delete_intent is None else VAULT_MUTATION_TIMEOUT
+        for attempt in range(len(delays) + 1):
+            try:
+                return self.command(console, phase, *args, timeout=timeout, notices=None,
+                                    catalog_retry=True, catalog_delete_intent=delete_intent)
+            except CatalogUnavailable as error:
+                if attempt == len(delays):
+                    raise AcceptanceFailure("catalog dependency remained unavailable (HTTP 503)") from None
+                if delete_intent is not None:
+                    require(error.intent_path is not None, "catalog deletion has no confirmed saved intent")
+                    delete_intent = error.intent_path
+                    args = ("resume", "--intent-file", delete_intent)
+                print("CHECK retry the same catalog action after HTTP 503", flush=True)
+                time.sleep(delays[attempt])
 
     def write_revision(self, console, phase, *args, intent, timeout):
         self.phase(phase)
@@ -886,6 +997,9 @@ class Acceptance:
         if self.scenario == "promote":
             destination = self.create_destination(console, account, project_id, app, env)
         self.assign_initial_environment(console, account, project_id, app, env)
+        if self.scenario == "catalog":
+            self.catalog_trial(console, created["initialEnvironment"])
+            return
         source = f"{self.registry}/iori/imports/alpine@{ALPINE_DIGEST}"
         image = self.command(console, "import and publish the signed OCI manifest", "image", "import",
                              "--app", app, "--source", source, timeout=265)["image"]
@@ -1064,47 +1178,149 @@ class Acceptance:
                     previous_state = state
             time.sleep(min(5, seconds_left(deadline, message)))
 
-    def item(self, console, env, kind, key, old_size, new_size):
+    def item(self, console, env, kind, key, old_size, new_size, *, catalog_address=None):
         self.phase("stage private " + kind + " input")
         console.put(kind + "-v1.json", {key: secrets.token_hex(old_size // 2)})
-        created = self.command(
+        creation = self.command(
             console, "create the " + kind + " in OpenBao", kind, "create", "--env", env, "--name", "smoke-" + kind,
             "--values-file", kind + "-v1.json", "--intent-file", kind + "-v1.intent.json",
             timeout=VAULT_MUTATION_TIMEOUT, notices=VAULT_MUTATION_NOTICE,
-        )["operation"]
-        item = created["response"]["item"]
-        item_id = item["id"]
+        )
+        created = (catalog_operation(creation, "VaultItemMutationReceipt")
+                   if catalog_address is not None else creation["operation"])
+        item = created["response"].get("item")
+        require(isinstance(item, dict), "unexpected creation receipt")
+        item_id = item.get("id")
         prefix = "ise-" if kind == "secret" else "icf-"
-        require(re.fullmatch(prefix + r"[a-z0-9]{17}", item_id) and item["kind"] == kind
-                and item["version"] == "1" and item["keys"] == [key] and item["registration"] == "pending"
-                and "values" not in item, "unexpected creation receipt")
-        registered = self.command(console, "register the " + kind + " in Kaname", kind, "confirm-registration",
-                                  "--operation", created["id"])["operation"]["response"]
-        require(registered["itemId"] == item_id and registered["createOperationId"] == created["id"]
-                and registered["kind"] == kind, "unexpected registration receipt")
+        require(catalog_id(item_id, prefix + r"[a-z0-9]{17}"), "unexpected catalog item identity")
+        if catalog_address is not None:
+            check_catalog_item(item, catalog_address, kind, key, item_id, "1", "pending")
+            require(created["response"].get("result") == "created", "catalog creation was not committed")
+        else:
+            require(item["kind"] == kind and item["version"] == "1" and item["keys"] == [key]
+                    and item["registration"] == "pending" and "values" not in item, "unexpected creation receipt")
+        confirm = self.retry_catalog_command if catalog_address is not None else self.command
+        confirmation = confirm(console, "register the " + kind + " in Kaname", kind, "confirm-registration",
+                               "--operation", created["id"])
+        registered = (catalog_operation(confirmation, "VaultItemRegistrationReceipt")["response"]
+                      if catalog_address is not None else confirmation["operation"]["response"])
+        require(registered.get("itemId") == item_id and registered.get("createOperationId") == created["id"]
+                and registered.get("kind") == kind, "unexpected registration receipt")
+        if catalog_address is not None:
+            require(registered.get("address") == catalog_address, "catalog registration changed scope")
         target = ("--app-intent", "first.intent.json", "--env", env, "--" + kind, item_id)
         grant = self.command(console, "grant the " + kind + " to the enrolled workload", "workload", "grant", *target)
-        require(grant["environmentId"] == env and grant["roleId"] == WORKLOAD_USE_ROLE and grant["status"] == "ACTIVE"
-                and grant["target"]["id"] == item_id, "unexpected workload grant")
+        if catalog_address is not None:
+            check_catalog_grant(grant, catalog_address, kind, item_id, "ACTIVE")
+        else:
+            require(grant["environmentId"] == env and grant["roleId"] == WORKLOAD_USE_ROLE and grant["status"] == "ACTIVE"
+                    and grant["target"]["id"] == item_id, "unexpected workload grant")
         checked = self.command(console, "verify the exact " + kind + " grant", "workload", "grant", *target,
                                "--binding", grant["bindingId"])
+        if catalog_address is not None:
+            check_catalog_grant(checked, catalog_address, kind, item_id, "ACTIVE")
         require(checked["bindingId"] == grant["bindingId"] and checked["serviceAccountId"] == grant["serviceAccountId"],
                 "workload grant read-back differs")
         self.phase("stage version 2 of the " + kind)
         console.put(kind + "-v2.json", {key: secrets.token_hex(new_size // 2)})
-        updated = self.command(
+        update = self.command(
             console, "advance the " + kind + " to version 2", kind, "update", "--" + kind, item_id,
             "--expected-version", "1", "--values-file", kind + "-v2.json", "--intent-file", kind + "-v2.intent.json",
             timeout=VAULT_MUTATION_TIMEOUT, notices=VAULT_MUTATION_NOTICE,
-        )["operation"]["response"]["item"]
-        require(updated["id"] == item_id and updated["version"] == "2" and updated["registration"] == "registered"
-                and updated["keys"] == [key] and "values" not in updated, "unexpected item update receipt")
+        )
+        updated = (catalog_operation(update, "VaultItemMutationReceipt")
+                   if catalog_address is not None else update["operation"])
+        updated_item = updated["response"].get("item")
+        if catalog_address is not None:
+            check_catalog_item(updated_item, catalog_address, kind, key, item_id, "2", "registered")
+            require(updated["response"].get("result") == "updated", "catalog update was not committed")
+        else:
+            require(isinstance(updated_item, dict) and updated_item["id"] == item_id and updated_item["version"] == "2"
+                    and updated_item["registration"] == "registered" and updated_item["keys"] == [key]
+                    and "values" not in updated_item, "unexpected item update receipt")
         binding = {"kind": kind, "envName": "SMOKE_" + kind.upper(), "ref": {"id": item_id, "version": "1"}, "key": key}
-        return binding, target, grant
+        return binding, target, grant, (created["id"], updated.get("id"))
+
+    def catalog_trial(self, console, address):
+        env = address["environmentId"]
+        expected_audit = set()
+        grants = []
+        for kind, key, old_size, new_size in (("secret", "token", 32, 48), ("config", "marker", 8, 12)):
+            binding, target, grant, (created, updated) = self.item(
+                console, env, kind, key, old_size, new_size, catalog_address=address,
+            )
+            grants.append(grant)
+            item_id = binding["ref"]["id"]
+            scope, collection = ("--" + kind, item_id), kind + "s"
+            page = self.command(console, "list the registered " + kind, kind, "list", "--env", env)
+            rows = page.get(collection)
+            require(set(page) == {collection} and isinstance(rows, list) and len(rows) == 1,
+                    "unexpected catalog list page")
+            check_catalog_item(rows[0], address, kind, key, item_id, "2", "registered")
+            metadata = self.command(console, "get " + kind + " metadata", kind, "get", *scope)
+            if kind == "config":
+                require(set(metadata) == {"config"}, "invalid catalog metadata reply")
+                metadata = metadata["config"]
+            check_catalog_item(metadata, address, kind, key, item_id, "2", "registered")
+            require(rows[0] == metadata, "catalog list and metadata differ")
+            if kind == "secret":
+                read_args = (kind, "read", *scope, "--version", "1")
+                read_version, read_action = "1", "ReadSecretValue"
+            else:
+                read_args = (kind, "get", *scope, "--include-values")
+                read_version, read_action = "2", "ReadConfigValues"
+            # The attached CLI reports metadata only after saving a protected file.
+            read = self.retry_catalog_command(console, "read the " + kind + " into a private session file",
+                                              *read_args, "--out-file", kind + "-private.json")
+            require(set(read) == {kind}, "invalid catalog values-read reply")
+            check_catalog_item(read[kind], address, kind, key, item_id, read_version, "registered")
+            revoked = self.command(console, "revoke the exact " + kind + " grant", "workload", "revoke",
+                                   *target, "--binding", grant["bindingId"])
+            check_catalog_grant(revoked, address, kind, item_id, "REVOKED")
+            require(revoked["bindingId"] == grant["bindingId"] and revoked["serviceAccountId"] == grant["serviceAccountId"],
+                    "catalog revocation did not match the active grant")
+            intent = kind + "-delete.intent.json"
+            deleted = catalog_operation(self.retry_catalog_command(
+                console, "delete the synthetic " + kind, kind, "delete", *scope, "--expected-version", "2",
+                "--intent-file", intent, delete_intent=intent,
+            ), "VaultItemMutationReceipt")
+            receipt = deleted["response"]
+            require(receipt.get("result") == "deleted", "catalog deletion was not committed")
+            check_catalog_item(receipt.get("item"), address, kind, key, item_id, "2", "registered", deleted=True)
+            empty = self.command(console, "verify the empty " + kind + " catalog", kind, "list", "--env", env)
+            require(empty == {collection: []}, "catalog contains entries or a cursor after deletion")
+            expected_audit.update({
+                ("Create" + kind.title(), "created", created), ("Update" + kind.title(), "updated", updated),
+                (read_action, "read", None), ("Delete" + kind.title(), "deleted", deleted["id"]),
+            })
+        require(grants[0]["serviceAccountId"] == grants[1]["serviceAccountId"]
+                and grants[0]["bindingId"] != grants[1]["bindingId"], "expected two grants for one enrolled workload")
+        self.verify_catalog_audit(console, address, expected_audit)
+
+    def verify_catalog_audit(self, console, address, expected):
+        page = self.command(console, "check the catalog audit events", "audit", "list", "--env",
+                            address["environmentId"], "--page-size", "100")
+        events = page.get("auditEvents")
+        require(set(page) == {"auditEvents"} and isinstance(events, list) and 0 < len(events) <= 100,
+                "invalid catalog audit page")
+        seen, actual = set(), set()
+        for event in events:
+            require(isinstance(event, dict) and set(event) <= CATALOG_AUDIT_FIELDS and event.get("address") == address,
+                    "invalid catalog audit event or scope")
+            event_id, action, outcome = (event.get(field) for field in ("eventId", "action", "outcome"))
+            operation = event.get("operationId")
+            require(all(isinstance(value, str) and value for value in (event_id, action, outcome))
+                    and event_id not in seen and ("operationId" not in event or catalog_id(operation, CATALOG_OPERATION_ID))
+                    and action not in {"ReplaceSpec", "ReportStatus"} and "revision" not in event,
+                    "invalid catalog audit event")
+            seen.add(event_id)
+            actual.add((action, outcome, operation))
+        require(expected <= actual, "catalog audit did not record the exact mutations and values reads")
+        self.phase("verified catalog mutations and values reads in the audit trail")
 
     def bindings_trial(self, console, account, app, env, image, first):
-        secret, secret_target, secret_grant = self.item(console, env, "secret", "token", 32, 48)
-        config, config_target, config_grant = self.item(console, env, "config", "marker", 8, 12)
+        secret, secret_target, secret_grant, _ = self.item(console, env, "secret", "token", 32, 48)
+        config, config_target, config_grant, _ = self.item(console, env, "config", "marker", 8, 12)
         require(secret_grant["serviceAccountId"] == config_grant["serviceAccountId"]
                 and secret_grant["bindingId"] != config_grant["bindingId"], "expected two grants for one workload")
         self.phase("stage the worker with version 1 bindings")
@@ -1173,8 +1389,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=("worker", "web", "promote"), default="worker",
-                        help="fresh user trial with bindings and rollback, private web, or promotion across two environments")
+    parser.add_argument("--scenario", choices=("worker", "web", "promote", "catalog"), default="worker",
+                        help="fresh user trial with bindings and rollback, private web, promotion, or Vault catalog")
     args = parser.parse_args()
     require(re.fullmatch(r"kind-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", args.context),
             "--context must name an isolated kind cluster")

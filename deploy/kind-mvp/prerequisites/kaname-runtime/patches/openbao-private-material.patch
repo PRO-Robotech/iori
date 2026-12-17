@@ -16874,6 +16874,227 @@ index f1e03b09b7f24d40a05fc1dd72ebc832c3fe2e47..3e0f84b5e22baf6d6ef09b550b62d792
  
  			full := phase == "static-full" || phase == "published-full"
  			owner := lifecycleOwner(r)
+diff --git a/internal/repo/kaname/pg/resource_child_grant_holders.go b/internal/repo/kaname/pg/resource_child_grant_holders.go
+index 0e8f45c2520aaf0af67768c9447135b0cc37fe14..05d372b4cedee1e4493a87e9591624ebcdfec579 100644
+--- a/internal/repo/kaname/pg/resource_child_grant_holders.go
++++ b/internal/repo/kaname/pg/resource_child_grant_holders.go
+@@ -106,6 +106,71 @@ func childRegistrationClassifyHolder(row initialRegistrationLedgerHolder, object
+ 	return entry, nil
+ }
+ 
++// A member reported by an ancestor's ledger makes us capture the entire
++// target-members predicate for that object. The SQL hold checks every ID
++// in it, including pending and rejected siblings without a ledger tuple.
++// Complete their source evidence in this snapshot. These rows are not
++// grant producers, so keep them out of carriers and the authorization plan.
++func (i *childRegistrationGrantInventory) captureSiblingSources(ctx context.Context) error {
++	source := i.parents.source
++	ids := make(map[string]bool)
++	for key, rows := range source.entries {
++		if key.kind != resourceSourceObjectMembers {
++			continue
++		}
++		if err := ctx.Err(); err != nil {
++			return err
++		}
++		members, err := resourceDecodeRows[struct {
++			BindingID string `json:"binding_id"`
++			Type      string `json:"object_type"`
++			ID        string `json:"object_id"`
++		}](rows)
++		if err != nil {
++			return err
++		}
++		for _, member := range members {
++			if !nativeQuestionToken(member.BindingID) || member.Type != key.typ || member.ID != key.id {
++				return kaname.ErrSourceUnconfirmed
++			}
++			if _, known := i.carriers.bindings[member.BindingID]; !known {
++				ids[member.BindingID] = true
++				if len(ids)+len(i.carriers.bindings) > granteffect.MaxEffects {
++					return kaname.ErrSourceReadLimit
++				}
++			}
++		}
++	}
++	roles := make(map[string]bool)
++	for _, id := range resourceSortedSet(ids) {
++		rows, err := source.read(ctx, i.parents.tx, resourceSourceKey{kind: resourceSourceBinding, typ: "binding", id: id})
++		if err != nil {
++			return err
++		}
++		bindings, err := resourceDecodeRows[resourceCarrierID](rows)
++		if err != nil || len(bindings) != 1 || bindings[0].ID != id {
++			return kaname.ErrSourceUnconfirmed
++		}
++		if _, err := source.read(ctx, i.parents.tx, resourceSourceKey{kind: resourceSourceBindingSubjects, typ: "binding", id: id}); err != nil {
++			return err
++		}
++		if role := bindings[0].RoleID; role != "" {
++			if !nativeQuestionToken(role) {
++				return kaname.ErrSourceUnconfirmed
++			}
++			if _, known := i.carriers.roles[role]; !known {
++				roles[role] = true
++			}
++		}
++	}
++	for _, id := range resourceSortedSet(roles) {
++		if err := i.captureChildRolePredicates(ctx, id, nil); err != nil {
++			return err
++		}
++	}
++	return ctx.Err()
++}
++
+ func (i *childRegistrationGrantInventory) captureRolePredicates(ctx context.Context) ([]string, error) {
+ 	containers := make(map[string]bool)
+ 	for _, id := range slices.Sorted(maps.Keys(i.carriers.roles)) {
+@@ -132,7 +197,13 @@ func (i *childRegistrationGrantInventory) captureChildRolePredicates(ctx context
+ 		if roleRows > maxProjectionRows {
+ 			return kaname.ErrSourceReadLimit
+ 		}
+-		if key.kind == resourceSourceRoleSelectors {
++		if key.kind == resourceSourceRole {
++			roles, err := resourceDecodeRows[resourceCarrierID](rows)
++			if err != nil || len(roles) != 1 || roles[0].ID != id {
++				return kaname.ErrSourceUnconfirmed
++			}
++		}
++		if key.kind == resourceSourceRoleSelectors && containers != nil {
+ 			if err := i.captureProjectedChildContainers(ctx, i.topology.child.ObjectType, rows, containers); err != nil {
+ 				return err
+ 			}
+diff --git a/internal/repo/kaname/pg/resource_child_grant_inventory.go b/internal/repo/kaname/pg/resource_child_grant_inventory.go
+index 098d6dc0fa20b484c4492f7ea49226e6751265da..068bb663e2a4a815309452ad7401b875f8707a07 100644
+--- a/internal/repo/kaname/pg/resource_child_grant_inventory.go
++++ b/internal/repo/kaname/pg/resource_child_grant_inventory.go
+@@ -85,6 +85,9 @@ func (s *resourceChildStage) captureGrantInventory(ctx context.Context) (*childR
+ 	if err = i.captureHolders(ctx); err != nil {
+ 		return nil, err
+ 	}
++	if err = i.captureSiblingSources(ctx); err != nil {
++		return nil, err
++	}
+ 	containers, err := i.captureRolePredicates(ctx)
+ 	if err != nil {
+ 		return nil, err
+diff --git a/internal/repo/kaname/pg/resource_child_grant_sibling_integration_test.go b/internal/repo/kaname/pg/resource_child_grant_sibling_integration_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e9aefa3d4bcd308255c4354bc541982b9dddce7f
+--- /dev/null
++++ b/internal/repo/kaname/pg/resource_child_grant_sibling_integration_test.go
+@@ -0,0 +1,48 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package pg_test
++
++import (
++	"testing"
++
++	"github.com/PRO-Robotech/corelib/operations"
++	"github.com/PRO-Robotech/kaname/internal/authzguard"
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	kaname "github.com/PRO-Robotech/kaname/internal/repo/kaname"
++	kanamepg "github.com/PRO-Robotech/kaname/internal/repo/kaname/pg"
++	"github.com/stretchr/testify/require"
++)
++
++// A parent with a materialized holder can also have a rejected target
++// member from a different scope. Its binding and role must be witnessed
++// even though it does not contribute a grant to this registration.
++func TestChildRegistrationIncludesRejectedSiblingInMemberCensus(t *testing.T) {
++	r, owner, scene, principal := childStageFixture(t)
++	allowChildFixtureGrant(t, r, scene, principal)
++	other := seedMemberUser(t, r.ctx, r.admin, r.b, "child-sibling")
++	sibling := groupLifecycleBinding(t, r, r.b, other, "child_sibling", domain.Rule{
++		Module: "childstage", Resources: []string{"container"}, Verbs: []string{"get"},
++	})
++	tag, err := r.admin.Exec(r.ctx, `INSERT INTO kaname.access_binding_target_members
++ (binding_id,role_id,rule_fp,object_type,object_id,verification_status)
++ SELECT b.id,b.role_id,s.rule_fp,'childstage.container','container-one','REJECTED'
++ FROM kaname.access_bindings b JOIN kaname.role_rule_selectors s ON s.role_id=b.role_id WHERE b.id=$1`, sibling)
++	require.NoError(t, err)
++	require.Positive(t, tag.RowsAffected())
++
++	require.NoError(t, owner.PrepareAuthorityBundle(r.ctx, r.bundle))
++	full, _ := fullContractActivate(t, r)
++	ctx := operations.WithPrincipal(r.ctx, principal)
++	runner, err := kanamepg.NewResourceDecisionRunner(ctx, full, r.bundle, authzguard.NewRelationWriteGate(delegationNativeDoor{r}))
++	require.NoError(t, err)
++	in := kaname.UserChildRegistrationInput{ResourceType: "childstage.child", ResourceID: "container-one/sibling-witness"}
++	version, err := runner.RunUserChildRegistration(ctx, in, principal)
++	resourcePublicEntryCause(t, err)
++	require.NoError(t, err)
++	require.False(t, version.IsZero())
++	var emitted bool
++	require.NoError(t, r.admin.QueryRow(r.ctx, `SELECT EXISTS(SELECT FROM kaname.access_binding_emitted_tuples
++ WHERE binding_id=$1)`, sibling).Scan(&emitted))
++	require.False(t, emitted)
++}
+diff --git a/internal/repo/kaname/pg/resource_child_grant_sibling_test.go b/internal/repo/kaname/pg/resource_child_grant_sibling_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..81dd4b45bc1d97a07ead47fd8aa997091eef8a62
+--- /dev/null
++++ b/internal/repo/kaname/pg/resource_child_grant_sibling_test.go
+@@ -0,0 +1,56 @@
++// Copyright (c) PRO-Robotech
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package pg
++
++import (
++	"context"
++	"testing"
++
++	"github.com/PRO-Robotech/kaname/internal/domain"
++	kaname "github.com/PRO-Robotech/kaname/internal/repo/kaname"
++	"github.com/stretchr/testify/require"
++)
++
++func TestChildSiblingEvidenceIsSeparateFromGrantCarriers(t *testing.T) {
++	p := parentCaptureFixture(t)
++	i := childRegistrationGrantInventory{parents: p, carriers: resourceOutputCapture{
++		bindings: map[string]domain.AccessBinding{"own": {ID: "own"}},
++		roles:    map[string]domain.Role{},
++	}}
++	member := resourceSourceKey{kind: resourceSourceObjectMembers, typ: "test.parent", id: "parent"}
++	binding := resourceSourceKey{kind: resourceSourceBinding, typ: "binding", id: "other"}
++	subjects := resourceSourceKey{kind: resourceSourceBindingSubjects, typ: "binding", id: "other"}
++	role := resourceSourceKey{kind: resourceSourceRole, typ: "role", id: "sibling-role"}
++	row := func(id string) map[string]string {
++		return map[string]string{"binding_id": id, "object_type": member.typ, "object_id": member.id}
++	}
++	parentCaptureRows(t, p, member, row("own"), row("other"), row("other"))
++	parentCaptureRows(t, p, binding, map[string]string{"id": binding.id, "role_id": role.id})
++	parentCaptureRows(t, p, subjects)
++	for _, key := range registrationRoleSourceKeys(domain.RoleID(role.id), true) {
++		parentCaptureRows(t, p, key)
++	}
++	parentCaptureRows(t, p, resourceSourceKey{kind: resourceSourceRoleRuleRefs, typ: role.typ, id: role.id})
++	parentCaptureRows(t, p, role, map[string]string{"id": role.id})
++	ctx := context.Background()
++	require.NoError(t, i.captureSiblingSources(ctx))
++	require.Len(t, i.carriers.bindings, 1)
++	require.Contains(t, i.carriers.bindings, "own")
++	require.Empty(t, i.carriers.roles)
++	require.Empty(t, i.holders)
++
++	for _, key := range []resourceSourceKey{binding, role} {
++		saved := p.source.entries[key]
++		parentCaptureRows(t, p, key)
++		require.ErrorIs(t, i.captureSiblingSources(ctx), kaname.ErrSourceUnconfirmed)
++		parentCaptureRows(t, p, key, map[string]string{"id": "different"})
++		require.ErrorIs(t, i.captureSiblingSources(ctx), kaname.ErrSourceUnconfirmed)
++		p.source.entries[key] = saved
++	}
++	canceled, cancel := context.WithCancel(ctx)
++	cancel()
++	require.ErrorIs(t, i.captureSiblingSources(canceled), context.Canceled)
++	parentCaptureRows(t, p, member, row(""))
++	require.ErrorIs(t, i.captureSiblingSources(ctx), kaname.ErrSourceUnconfirmed)
++}
 diff --git a/internal/repo/kaname/pg/role_policy_pool.go b/internal/repo/kaname/pg/role_policy_pool.go
 index f0367eb8d0f1205d7d5943366a923503ad08fbab..457669c9b6dcfafde1af992352ebfab983d20624 100644
 --- a/internal/repo/kaname/pg/role_policy_pool.go

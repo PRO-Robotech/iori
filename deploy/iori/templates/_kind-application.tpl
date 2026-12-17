@@ -113,7 +113,7 @@
 {{- $_ := set $bindings "kaname.sourceRevision" "f564026b1a9776b19a08a781a6ddbbd8fe239764" -}}
 {{- $_ := set $bindings "kaname.descriptorSha256" (sha256sum $descriptor) -}}
 {{- $release := .Values.kindApplication -}}
-{{- if not (regexMatch "^[^@[:space:]]+/kaname@sha256:1e4bbca75bc8d826193ae9a6c8904b109b8fe94b26c2cf33bbccdd921815cb36$" ($release.kanameImage | default "")) -}}
+{{- if not (regexMatch "^[^@[:space:]]+/kaname@sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef$" ($release.kanameImage | default "")) -}}
   {{- fail "Kind requires the Kaname publication image with the approved digest" -}}
 {{- end -}}
 {{- $_ := set $bindings "kaname.image" $release.kanameImage -}}

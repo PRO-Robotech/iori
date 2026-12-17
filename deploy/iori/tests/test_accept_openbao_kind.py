@@ -4,6 +4,7 @@
 """Local checks of acceptance framing, context selection, and safe errors."""
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+from copy import deepcopy
 import io
 import os
 from pathlib import Path
@@ -282,6 +283,61 @@ class AdminStreamTest(unittest.TestCase):
                 self.assertNotIn("private response", message)
                 self.assertNotIn("/workspace", message)
                 self.assertEqual("after 5 requests (HTTP 503)" in message, not suffix)
+
+    def test_catalog_retries_only_a_complete_dependency_failure(self):
+        intent = b"Iori intent file /workspace/session/secret-delete.intent.json\n"
+        exhausted = (b"Iori Vault retrying the saved intent\n"
+                     b"Iori Vault recovery stopped after 4 request(s), time budget reached: " + self.revision_503)
+        for frame, filename, saved in (
+            (self.revision_503 + self.request_id, None, None),
+            (intent + self.revision_503, "secret-delete.intent.json", "/workspace/session/secret-delete.intent.json"),
+            (intent + exhausted + self.request_id, "secret-delete.intent.json",
+             "/workspace/session/secret-delete.intent.json"),
+        ):
+            stream, writer = self.stream()
+            writer.write(frame + b"iori> ")
+            with self.assertRaises(acceptance.CatalogUnavailable) as error:
+                stream.reply(catalog_retry=True, catalog_delete_intent=filename)
+            self.assertEqual(error.exception.intent_path, saved)
+            self.assertNotIn("/workspace", str(error.exception))
+            self.assertNotIn("00000000", str(error.exception))
+
+        for frame, filename in (
+            (self.revision_503, "secret-delete.intent.json"),
+            (intent + self.revision_503, "config-delete.intent.json"),
+            (intent + self.revision_503, "/different/session/secret-delete.intent.json"),
+            (intent + self.revision_503 + b'{"operation":{}}\n', "secret-delete.intent.json"),
+            (intent + b"private response\n" + self.revision_503, "secret-delete.intent.json"),
+            (b'{"operation":{}}\n', "secret-delete.intent.json"),
+            (self.revision_503.replace(b"503", b"502"), None),
+            (b"Iori request transport is unavailable\n", None),
+            (b"private response\n" + self.revision_503, None),
+            (self.revision_503 + b'{"operation":{}}\n', None),
+        ):
+            with self.subTest(filename=filename, frame=frame):
+                stream, writer = self.stream()
+                writer.write(frame + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(catalog_retry=True, catalog_delete_intent=filename)
+                self.assertNotIsInstance(error.exception, acceptance.CatalogUnavailable)
+                for private in ("/workspace", "/different", "private response"):
+                    self.assertNotIn(private, str(error.exception))
+
+        stream, writer = self.stream()
+        writer.write(b'{"operation":{}}\niori> ')
+        self.assertEqual(stream.reply(catalog_retry=True,
+                                      catalog_delete_intent="/workspace/session/secret-delete.intent.json"),
+                         {"operation": {}})
+
+    def test_catalog_assignment_suppresses_the_request_id(self):
+        stream, writer = self.stream()
+        writer.write(b"Iori intent file /workspace/session/assignment.intent.json\n"
+                     b"Iori assignment response http=503 phase=response retry=true\n" + self.revision_503 +
+                     self.request_id + b"iori> ")
+        with self.assertRaises(acceptance.AssignmentUnavailable) as error:
+            stream.reply(assignment_write=True, include_assignment_request_id=False)
+        self.assertNotIn("request ID", str(error.exception))
+        self.assertNotIn("/workspace", str(error.exception))
 
     def test_only_classified_registration_failures_can_resume(self):
         retry = b"Iori registration stage=environment phase=confirm-response http=503 retry=true\n"
@@ -653,7 +709,7 @@ class VaultItemTest(unittest.TestCase):
                     {"operation": {"response": {"item": {**item, "version": "2", "registration": "registered"}}}},
                 ])
                 with redirect_stdout(io.StringIO()):
-                    binding, _, _ = runner.item(console, env, kind, key, 4, 6)
+                    binding, _, _, _ = runner.item(console, env, kind, key, 4, 6)
                 self.assertEqual(binding["ref"], {"id": item_id, "version": "1"})
                 commands = runner.command.call_args_list
                 recovery = {"timeout": 135, "notices": acceptance.VAULT_MUTATION_NOTICE}
@@ -664,6 +720,164 @@ class VaultItemTest(unittest.TestCase):
                     (("workload", "grant"), {}),
                     ((kind, "update"), recovery),
                 ])
+
+
+class VaultCatalogTest(unittest.TestCase):
+    address = {"accountId": "acc" + "0" * 17, "projectId": "prj" + "1" * 17,
+               "applicationId": "iap-" + "2" * 17, "environmentId": "ien-" + "3" * 17}
+
+    def catalog_replies(self):
+        replies, events = [], []
+        for kind, key, prefix, offset in (("secret", "token", "ise-", 1), ("config", "marker", "icf-", 5)):
+            item_id = prefix + "4" * 17
+            operations = ["ior" + "0" * 16 + str(offset + index) for index in range(4)]
+            base_item = {"kind": kind, "id": item_id, "address": self.address, "name": "smoke-" + kind, "keys": [key]}
+            latest = {**base_item, "version": "2", "registration": "registered"}
+            staged = {**base_item, "version": "1", "registration": "pending"}
+            read = {**latest, "version": "1"} if kind == "secret" else latest
+            grant = {"target": {"type": "iori." + kind, "id": item_id}, "projectId": self.address["projectId"],
+                     "environmentId": self.address["environmentId"], "roleId": acceptance.WORKLOAD_USE_ROLE,
+                     "status": "ACTIVE", "serviceAccountId": "sva" + "0" * 17, "bindingId": "acb" + str(offset) * 17}
+
+            def operation(operation_id, name, **response):
+                principal = "usr" + "0" * 17
+                return {"operation": {"id": operation_id, "done": True, "principalType": "user",
+                                      "principalId": principal, "createdBy": principal,
+                                      "response": {"@type": "type.googleapis.com/kacho.cloud.iori.v1." + name,
+                                                   **response}}}
+
+            replies.extend([
+                operation(operations[0], "VaultItemMutationReceipt", item=staged, result="created"),
+                operation(operations[1], "VaultItemRegistrationReceipt", address=self.address, kind=kind,
+                          itemId=item_id, createOperationId=operations[0]),
+                grant,
+                grant.copy(),
+                operation(operations[2], "VaultItemMutationReceipt", item=latest.copy(), result="updated"),
+                {kind + "s": [latest.copy()]},
+                latest.copy() if kind == "secret" else {kind: latest.copy()},
+                {kind: read.copy()},
+                {**grant, "status": "REVOKED"},
+                operation(operations[3], "VaultItemMutationReceipt", result="deleted",
+                          item={**latest, "deletedAt": "2026-12-17T00:00:00Z"}),
+                {kind + "s": []},
+            ])
+            value_read = "ReadSecretValue" if kind == "secret" else "ReadConfigValues"
+            for action, outcome, op in (("Create" + kind.title(), "created", operations[0]),
+                                        ("Update" + kind.title(), "updated", operations[2]),
+                                        (value_read, "read", None),
+                                        ("Delete" + kind.title(), "deleted", operations[3])):
+                event = {"action": action, "outcome": outcome, "address": self.address, "eventId": str(len(events) + 1)}
+                if op is not None:
+                    event["operationId"] = op
+                events.append(event)
+        return replies + [{"auditEvents": events}]
+
+    def run_catalog(self, replies):
+        runner, console = acceptance.Acceptance(), Mock()
+        runner.ensure_sign_in = Mock()
+        console.reply.side_effect = replies
+        runner.catalog_trial(console, self.address)
+        return console
+
+    def test_catalog_checks_both_kinds_and_uses_separate_session_files(self):
+        with redirect_stdout(io.StringIO()) as stdout:
+            console = self.run_catalog(self.catalog_replies())
+        commands = [call.args for call in console.command.call_args_list]
+        self.assertEqual([command[:2] for command in commands], [
+            ("secret", "create"), ("secret", "confirm-registration"), ("workload", "grant"),
+            ("workload", "grant"), ("secret", "update"), ("secret", "list"), ("secret", "get"),
+            ("secret", "read"), ("workload", "revoke"), ("secret", "delete"), ("secret", "list"),
+            ("config", "create"), ("config", "confirm-registration"), ("workload", "grant"),
+            ("workload", "grant"), ("config", "update"), ("config", "list"), ("config", "get"),
+            ("config", "get"), ("workload", "revoke"), ("config", "delete"), ("config", "list"), ("audit", "list"),
+        ])
+        self.assertEqual(commands[7][4:], ("--version", "1", "--out-file", "secret-private.json"))
+        self.assertEqual(commands[18][4:], ("--include-values", "--out-file", "config-private.json"))
+        for private in (*self.address.values(), "secret-private.json", "config-private.json"):
+            self.assertNotIn(private, stdout.getvalue())
+
+    def test_catalog_refuses_false_success_at_each_boundary(self):
+        for step, corrupt in (
+            (0, lambda reply: reply["operation"].update(done=False)),
+            (0, lambda reply: reply["operation"].update(metadata={"values": "private-response"})),
+            (1, lambda reply: reply["operation"]["response"].update(createOperationId="other")),
+            (2, lambda reply: reply.update(status="PENDING")),
+            (3, lambda reply: reply.update(serviceAccountId="sva" + "1" * 17)),
+            (4, lambda reply: reply["operation"]["response"].update(result="deleted")),
+            (5, lambda reply: reply.update(nextPageToken="private-response")),
+            (6, lambda reply: reply.update(address={})),
+            (7, lambda reply: reply.update(values={"token": "private-response"})),
+            (8, lambda reply: reply.update(bindingId="acb" + "2" * 17)),
+            (9, lambda reply: reply["operation"]["response"]["item"].pop("deletedAt")),
+            (10, lambda reply: reply.update(secrets=[{}])),
+            (18, lambda reply: reply["config"].update(version="1")),
+            (22, lambda reply: reply["auditEvents"][0].update(operationId="ior" + "0" * 17)),
+            (22, lambda reply: reply["auditEvents"].pop(2)),
+            (22, lambda reply: reply["auditEvents"][0].update(values={"token": "private-response"})),
+        ):
+            with self.subTest(step=step):
+                replies = deepcopy(self.catalog_replies())
+                corrupt(replies[step])
+                runner, console = acceptance.Acceptance(), Mock()
+                runner.ensure_sign_in = Mock()
+                console.reply.side_effect = replies
+                with redirect_stdout(io.StringIO()), self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    runner.catalog_trial(console, self.address)
+                self.assertEqual(console.command.call_count, step + 1)
+                self.assertNotIn("private-response", str(error.exception))
+
+    def test_catalog_read_retries_only_the_same_request_and_is_bounded(self):
+        runner, console = acceptance.Acceptance(), Mock()
+        runner.ensure_sign_in = Mock()
+        request = ("secret", "read", "--secret", "ise-" + "0" * 17, "--version", "1",
+                   "--out-file", "secret-private.json")
+        console.reply.side_effect = [acceptance.CatalogUnavailable()] * 4
+        with redirect_stdout(io.StringIO()), patch.object(acceptance.time, "sleep") as sleep, self.assertRaisesRegex(
+            acceptance.AcceptanceFailure, "remained unavailable",
+        ):
+            runner.retry_catalog_command(console, "read test item", *request)
+        self.assertEqual([call.args for call in console.command.call_args_list], [request] * 4)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(2,), (5,), (10,)])
+
+    def test_catalog_delete_resumes_once_and_never_repeats_delete(self):
+        path = "/workspace/session/secret-delete.intent.json"
+        runner, console = acceptance.Acceptance(), Mock()
+        runner.ensure_sign_in = Mock()
+        console.reply.side_effect = [acceptance.CatalogUnavailable(path)] * 2
+        with redirect_stdout(io.StringIO()), patch.object(acceptance.time, "sleep"), self.assertRaisesRegex(
+            acceptance.AcceptanceFailure, "remained unavailable",
+        ) as error:
+            runner.retry_catalog_command(console, "delete test item", "secret", "delete",
+                                         "--intent-file", "secret-delete.intent.json",
+                                         delete_intent="secret-delete.intent.json")
+        self.assertEqual([call.args for call in console.command.call_args_list], [
+            ("secret", "delete", "--intent-file", "secret-delete.intent.json"), ("resume", "--intent-file", path),
+        ])
+        self.assertNotIn(path, str(error.exception))
+
+    def test_catalog_runs_after_assignment_and_stops_before_first_publication(self):
+        runner = acceptance.Acceptance()
+        runner.scenario = "catalog"
+        runner.register_reservation = Mock()
+        runner.assign_initial_environment = Mock()
+        runner.catalog_trial = Mock()
+        flow = Mock()
+        flow.attach_mock(runner.register_reservation, "register")
+        flow.attach_mock(runner.assign_initial_environment, "assign")
+        flow.attach_mock(runner.catalog_trial, "catalog")
+        runner.command = Mock(side_effect=[
+            {"grants": [{"projectId": self.address["projectId"], "bindingId": "fixture", "subjectId": subject}
+                        for subject in (acceptance.REGISTRATION_READER, acceptance.KIND_CONTROLLER)]},
+            {"operation": {"id": "fixture", "response": {"application": self.address,
+                                                          "initialEnvironment": self.address}}},
+            {"grants": [{"bindingId": "fixture", "roleId": role} for role in acceptance.APPLICATION_ROLES]},
+        ])
+        console = Mock()
+        runner.deploy(console, self.address)
+        self.assertEqual([call[0] for call in flow.mock_calls], ["register", "assign", "catalog"])
+        runner.catalog_trial.assert_called_once_with(console, self.address)
+        self.assertEqual(runner.command.call_count, 3)
+        console.put.assert_not_called()
 
 
 class ObserveTest(unittest.TestCase):
