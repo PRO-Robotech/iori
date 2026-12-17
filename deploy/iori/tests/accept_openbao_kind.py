@@ -182,6 +182,45 @@ CONSOLE_FAILURES = {
     b"Iori returned an invalid image publication response": "invalid image publication receipt",
     b"cannot reach the configured Iori image publication endpoint over HTTPS": "image publication transport unavailable",
 }
+WORKLOAD_BINDING_WAIT_FAILURES = {
+    b"workload commands require the current Iori browser login at ACR 2":
+        "workload verification requires Iori sign-in at ACR 2",
+    b"Kaname registration credential verification failed": "workload verification failed the Kaname registration credential check",
+    b"Kaname rejected the credential": "Kaname rejected the workload verification credential (HTTP 401)",
+    b"Kaname revoked the exact workload grant": "the exact Kaname workload grant was revoked",
+    b"Kaname no longer reports the exact workload binding as ACTIVE": "the exact Kaname workload binding lost ACTIVE status",
+    b"Kaname did not confirm the exact workload binding status": "Kaname returned an invalid workload binding status",
+    b"context canceled": "workload grant verification was canceled",
+    b"context deadline exceeded": "the workload grant verification deadline expired",
+}
+WORKLOAD_BINDING_KANAME_FAILURES = {
+    b"Kaname denied the request": "Kaname denied the workload verification read (HTTP 403)",
+    b"Kaname resource was not found": "Kaname could not find the workload verification resource (HTTP 404)",
+    b"Kaname limited the request": "Kaname rate limited the workload verification read (HTTP 429)",
+    b"Kaname request failed": "the Kaname workload verification request failed",
+    b"invalid Kaname response": "Kaname returned an invalid workload verification response",
+    b"Iori request transport is unavailable": "the workload verification read transport was unavailable",
+    b"Kaname binding does not match this user's exact workload grant": "Kaname returned a binding that differs from the workload grant",
+}
+WORKLOAD_BINDING_FAILURES = {
+    **CONSOLE_FAILURES,
+    **WORKLOAD_BINDING_WAIT_FAILURES,
+    **WORKLOAD_BINDING_KANAME_FAILURES,
+    REVISION_DEPENDENCY_UNAVAILABLE: "Iori dependency unavailable during workload grant verification (HTTP 503)",
+    TARGET_NOT_FOUND: "Iori could not find the workload verification target (HTTP 404)",
+    b"Iori request canceled": "the workload verification read was canceled",
+    b"workload commands require the current Kaname registration login at ACR 2":
+        "workload verification requires Kaname sign-in at ACR 2",
+    b"the Application intent does not match the current Iori workload enrollment":
+        "the Application intent differs from the current workload enrollment",
+    b"Iori workload enrollment receipt does not match this Application and user":
+        "Iori workload enrollment receipt refers to a different Application or user",
+    b"invalid current Iori workload enrollment response": "Iori returned an invalid current workload enrollment",
+    b"Kaname workload enrollment evidence did not verify": "Kaname workload enrollment verification failed",
+    b"the Environment is outside this confirmed Application": "the workload Environment is outside the confirmed Application",
+    b"the registered Vault item must belong to the selected Environment":
+        "the registered Vault item differs from the expected target or Environment",
+}
 SPEC_VALIDATION_FAILURES = {
     **CONSOLE_FAILURES,
     b"Iori Vault credential verification failed": "console could not verify the active Iori Vault credential",
@@ -308,6 +347,30 @@ def catalog_reply_lines(body, delete_intent):
         # Resume can read an already saved result without another intent notice.
         require(path is not None or resuming, "catalog deletion did not report its saved intent")
     return lines
+
+
+def workload_binding_reply_lines(body, binding_id):
+    require(body.endswith(b"\n") and b"\r" not in body, "incomplete workload binding read reply")
+    lines = body[:-1].split(b"\n")
+    diagnosis = None
+    if len(lines) == 1:
+        if lines[0].startswith(b"{") and lines[0].endswith(b"}"):
+            return lines
+        diagnosis = WORKLOAD_BINDING_FAILURES.get(lines[0])
+    # The exact read reports the binding ID only on failure during the Kaname check.
+    elif len(lines) == 2 and lines[0] == b"Kaname workload binding " + binding_id.encode():
+        failure = lines[1]
+        prefix = b"workload_grant_read_failed during the exact binding GET. "
+        grant_error = WORKLOAD_GRANT_FAILURE.fullmatch(failure)
+        if failure.startswith(prefix):
+            diagnosis = WORKLOAD_BINDING_KANAME_FAILURES.get(
+                failure[len(prefix):], GRANT_FAILURES[b"workload_grant_read_failed"],
+            )
+        elif grant_error and grant_error[1] != b"workload_grant_operation_timeout":
+            diagnosis = GRANT_FAILURES[grant_error[1]]
+        else:
+            diagnosis = WORKLOAD_BINDING_WAIT_FAILURES.get(failure)
+    raise AcceptanceFailure(diagnosis or "unrecognized workload binding read reply")
 
 
 def catalog_id(value, pattern):
@@ -518,7 +581,7 @@ class AdminStream:
 
     def reply(self, timeout=55, *, notices=None, status_read=False, assignment_write=False,
               revision_intent=None, registration_intent=None, catalog_retry=False, catalog_delete_intent=None,
-              include_assignment_request_id=True, spec_validation=False):
+              include_assignment_request_id=True, spec_validation=False, workload_binding_id=None):
         body = self.reply_body(timeout)
         if spec_validation:
             # ValidateSpec has no intent or progress messages. Never strip
@@ -536,6 +599,8 @@ class AdminStream:
             lines = catalog_reply_lines(body, catalog_delete_intent)
         elif revision_intent is not None:
             lines = revision_reply_lines(body, revision_intent)
+        elif workload_binding_id is not None:
+            lines = workload_binding_reply_lines(body, workload_binding_id)
         else:
             lines = body.splitlines()
         if registration_intent:
@@ -824,9 +889,11 @@ class Acceptance:
         self.phase(phase)
         self.ensure_sign_in(console, PORTALS)
         console.command(*args)
+        binding_id = args[-1] if args[:2] == ("workload", "grant") and args[-2:-1] == ("--binding",) else None
         receipt = console.reply(timeout=timeout, notices=notices, assignment_write=assignment_write,
                                 catalog_retry=catalog_retry, catalog_delete_intent=catalog_delete_intent,
                                 spec_validation=args[:2] == ("spec", "validate"),
+                                workload_binding_id=binding_id,
                                 include_assignment_request_id=self.scenario != "catalog")
         operation = receipt.get("operation")
         require(operation is None or isinstance(operation, dict), "invalid operation response")

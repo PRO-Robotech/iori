@@ -214,6 +214,8 @@ class AdminStreamTest(unittest.TestCase):
     revision_intent = b"Iori intent file /work/tunnel-20/session-30/bound.intent.json\n"
     revision_503 = b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)\n"
     request_id = b"Iori request ID 00000000-0000-4000-8000-000000000027\n"
+    binding_id = "acb00000000000000001"
+    binding_notice = b"Kaname workload binding " + binding_id.encode() + b"\n"
 
     def test_grant_failures_identify_only_the_failed_step(self):
         for marker, expected in acceptance.GRANT_FAILURES.items():
@@ -224,6 +226,75 @@ class AdminStreamTest(unittest.TestCase):
                 with self.assertRaises(acceptance.AcceptanceFailure) as error:
                     stream.reply(notices=acceptance.COMMAND_NOTICE)
                 self.assertEqual(str(error.exception), expected)
+
+    def test_exact_grant_reports_the_stock_503_without_resending(self):
+        target = ("workload", "grant", "--app-intent", "first.intent.json", "--env", "ien-00000000000000001",
+                  "--secret", "ise-00000000000000001")
+        for command, message in (
+            ((*target, "--binding", self.binding_id),
+             "Iori dependency unavailable during workload grant verification (HTTP 503)"),
+            (target, "expected one JSON response from the console"),
+            (("workload", "revoke", *target[2:], "--binding", self.binding_id),
+             "expected one JSON response from the console"),
+        ):
+            with self.subTest(command=command[:2], has_binding="--binding" in command):
+                runner = acceptance.Acceptance()
+                stream, writer = self.stream()
+                writer.write(self.revision_503 + b'iori> {"status":"ACTIVE"}\niori> ')
+                with patch.object(runner, "ensure_sign_in"), patch.object(stream, "command") as send, \
+                        redirect_stdout(io.StringIO()), self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    runner.command(stream, "check grant", *command)
+                self.assertEqual(str(error.exception), message)
+                send.assert_called_once_with(*command)
+                self.assertEqual(stream.reply(), {"status": "ACTIVE"})
+
+    def test_exact_grant_classifies_preflight_and_binding_failures(self):
+        for frame, message in (
+            (b"workload commands require the current Kaname registration login at ACR 2\n",
+             "workload verification requires Kaname sign-in at ACR 2"),
+            (b"invalid current Iori workload enrollment response\n", "Iori returned an invalid current workload enrollment"),
+            (b"Iori request transport is unavailable\n", "the workload verification read transport was unavailable"),
+            (self.binding_notice + b"Kaname rejected the credential\n",
+             "Kaname rejected the workload verification credential (HTTP 401)"),
+            (self.binding_notice + b"workload_grant_read_failed during the exact binding GET. Kaname denied the request\n",
+             "Kaname denied the workload verification read (HTTP 403)"),
+            (self.binding_notice + b"workload_grant_read_failed during the exact binding GET. private diagnostic\n",
+             "the exact Kaname workload binding could not be read"),
+            (self.binding_notice + b"materialization_pending for the exact ACTIVE workload binding without materializedAt. "
+             b"Confirm with --binding. context deadline exceeded\n", "the ACTIVE Kaname binding still has no materializedAt"),
+            (self.binding_notice + b"Kaname revoked the exact workload grant\n", "the exact Kaname workload grant was revoked"),
+        ):
+            with self.subTest(message=message):
+                stream, writer = self.stream()
+                writer.write(frame + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(notices=acceptance.COMMAND_NOTICE, workload_binding_id=self.binding_id)
+                self.assertEqual(str(error.exception), message)
+
+    def test_exact_grant_rejects_extra_output_and_unexpected_notices(self):
+        success = b'{"status":"ACTIVE"}\n'
+        revoked = b"Kaname revoked the exact workload grant\n"
+        for frame in (b"private diagnostic\n", self.revision_503[:-1] + b" private diagnostic\n",
+                      self.revision_503 + self.request_id, self.revision_503 + success,
+                      self.binding_notice + self.revision_503, self.binding_notice + success,
+                      self.binding_notice.replace(b"00001", b"00002") + revoked,
+                      self.binding_notice + revoked + b"private diagnostic\n", self.binding_notice + self.binding_notice + revoked,
+                      success + success):
+            stream, writer = self.stream()
+            writer.write(frame + b"iori> ")
+            with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                stream.reply(notices=acceptance.COMMAND_NOTICE, workload_binding_id=self.binding_id)
+            self.assertEqual(str(error.exception), "unrecognized workload binding read reply")
+
+        for frame in (b"", self.revision_503.replace(b"\n", b"\r\n")):
+            stream, writer = self.stream()
+            writer.write(frame + b"iori> ")
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "^incomplete workload binding read reply$"):
+                stream.reply(workload_binding_id=self.binding_id)
+
+        stream, writer = self.stream()
+        writer.write(success + b"iori> ")
+        self.assertEqual(stream.reply(workload_binding_id=self.binding_id), {"status": "ACTIVE"})
 
     def stream(self):
         streams = ExitStack()
