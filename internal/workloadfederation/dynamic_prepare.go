@@ -7,6 +7,7 @@ import (
 	"context"
 	"net/http"
 	"slices"
+	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
 
@@ -71,7 +72,11 @@ func (cfg DynamicPrepareConfig) prepare(ctx context.Context, request workloaddel
 		recordPrepareFailure(ctx, prepareStageTokenReview)
 		return nil, nil, ErrApprovalDenied
 	}
+	started := time.Now()
 	selected, err := cfg.Resolve(ctx, pod, request.Pod)
+	if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+		diagnostic.resolve = time.Since(started)
+	}
 	if selected.Close != nil {
 		defer selected.Close()
 	}

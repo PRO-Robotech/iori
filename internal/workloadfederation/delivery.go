@@ -161,7 +161,11 @@ func (o *DeliveryOwner) prepare(ctx context.Context, request workloaddelivery.Pr
 				prepared = []workloaddelivery.Value{}
 			default:
 				var err error
+				started := time.Now()
 				prepared, err = o.readApproved(ctx, current.Approval, credential, current.Bindings)
+				if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+					diagnostic.read = time.Since(started)
+				}
 				if err != nil {
 					return err
 				}

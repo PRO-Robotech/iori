@@ -6,7 +6,9 @@ package workloaddelivery
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"strconv"
@@ -40,6 +42,13 @@ const (
 	PrepareMarkerFileName = ".iori-prepare.json"
 	MaxPrepareMarkerBytes = 1 << 10
 )
+
+// PrepareTrace correlates successful owner and init timings without logging
+// a reusable receipt, Pod locator, plan digest or either projected token.
+func PrepareTrace(attemptID string) string {
+	sum := sha256.Sum256([]byte("iori-prepare-trace-v1\x00" + attemptID))
+	return hex.EncodeToString(sum[:12])
+}
 
 // PrepareQuery identifies one admitted Pod and its sealed plan. The owner
 // selects paths, versions, and keys from the plan it reads independently.

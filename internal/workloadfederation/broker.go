@@ -47,6 +47,10 @@ type podAssertionReviews struct {
 func reviewPodAssertions(ctx context.Context, r reviewer, pod PodBinding, profileAssertion, federationAssertion []byte,
 	profileAudience, federationAudience string,
 ) (podAssertionReviews, error) {
+	if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+		started := time.Now()
+		defer func() { diagnostic.tokenReview = time.Since(started) }()
+	}
 	profile, err := r.Review(ctx, profileAssertion, profileAudience, pod)
 	if err != nil {
 		return podAssertionReviews{}, err
@@ -165,10 +169,16 @@ func (b *Broker) withApproval(ctx context.Context, query ApprovalQuery, profileA
 		return confirm(ctx, Credential{}, deadline)
 	}
 	var receivedCredential bool
+	exchangeStarted := time.Now()
 	err = b.token.Exchange(ctx, federationAssertion, TokenIdentity{
 		ServiceAccountID: approved.ServiceAccountID, ClientID: approved.ClientID, AccountID: approved.Scope.AccountID,
 		Deadline: deadline, AssertionExpiresAt: reviews.federationExpiresAt,
 	}, func(ctx context.Context, credential Credential) error {
+		// Exchange invokes the callback synchronously. Stop the timer before
+		// the second approval and the protected reads begin.
+		if diagnostic, ok := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic); ok {
+			diagnostic.exchange = time.Since(exchangeStarted)
+		}
 		receivedCredential = true
 		return confirm(ctx, credential, credential.ExpiresAt)
 	})

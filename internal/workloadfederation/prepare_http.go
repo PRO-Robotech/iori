@@ -45,8 +45,9 @@ type prepareFailureKey struct{}
 type prepareApprovalKey struct{}
 
 type prepareDiagnostic struct {
-	failure                          atomic.Pointer[prepareFailure]
-	openingApproval, closingApproval time.Duration
+	failure                              atomic.Pointer[prepareFailure]
+	openingApproval, closingApproval     time.Duration
+	tokenReview, resolve, exchange, read time.Duration
 }
 
 type prepareDispatchTiming struct {
@@ -190,5 +191,12 @@ func servePrepare(w http.ResponseWriter, r *http.Request, budget time.Duration,
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(response)
+	if n, err := w.Write(response); err == nil && n == len(response) {
+		slog.Info("Iori workload Prepare completed",
+			"trace", workloaddelivery.PrepareTrace(request.AttemptID), "elapsed_ms", time.Since(started).Milliseconds(),
+			"token_review_ms", diagnostic.tokenReview.Milliseconds(), "resolve_ms", diagnostic.resolve.Milliseconds(),
+			"opening_approval_ms", diagnostic.openingApproval.Milliseconds(),
+			"closing_approval_ms", diagnostic.closingApproval.Milliseconds(),
+			"token_exchange_ms", diagnostic.exchange.Milliseconds(), "read_ms", diagnostic.read.Milliseconds())
+	}
 }

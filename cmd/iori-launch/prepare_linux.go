@@ -7,10 +7,12 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -130,13 +132,20 @@ func prepareProtectedValueFiles(ctx context.Context, config workloaddelivery.Fil
 	if durableJob {
 		prepare = workloaddelivery.PrepareProtectedJobBatch
 	}
+	started := time.Now()
 	batch, err := prepare(ctx, config.Delivery, config.Protected.Origin, roots,
 		pod, attemptID, profile, federation)
 	defer clear(batch.Values)
 	if err != nil || ctx.Err() != nil {
 		return errDelivery
 	}
-	return publishPreparedBundle(volume, batch.Values, &batch.Marker)
+	received := time.Now()
+	if err := publishPreparedBundle(volume, batch.Values, &batch.Marker); err != nil {
+		return err
+	}
+	slog.Info("Iori delivery completed", "trace", workloaddelivery.PrepareTrace(batch.Marker.AttemptID),
+		"prepare_ms", received.Sub(started).Milliseconds(), "publish_ms", time.Since(received).Milliseconds())
+	return nil
 }
 
 func readDeliveryInput(path string, limit int) ([]byte, error) {

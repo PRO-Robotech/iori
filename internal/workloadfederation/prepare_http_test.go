@@ -144,6 +144,53 @@ func TestPrepareProtectedHTTPSEmptyRequiresOwnerAuthorization(t *testing.T) {
 	}
 }
 
+func TestPrepareSuccessTimingsDoNotExposeDeliveryMaterial(t *testing.T) {
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	defer slog.SetDefault(previous)
+	attempt := brokerUID("8")
+	wire, err := workloaddelivery.EncodePrepare(workloaddelivery.PrepareRequest{
+		Version: workloaddelivery.PrepareWireVersion, AttemptID: attempt, Pod: brokerApproval().Query,
+		ProfileAssertion: []byte("projected.profile.jwt"), FederationAssertion: []byte("projected.federation.jwt"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, workloaddelivery.PreparePath, bytes.NewReader(wire))
+	request.TLS = &tls.ConnectionState{HandshakeComplete: true, Version: tls.VersionTLS13}
+	request.Header.Set("Content-Type", "application/json")
+	response := httptest.NewRecorder()
+	servePrepare(response, request, workloaddelivery.MaxDeploymentPrepareDuration, func(ctx context.Context, _ workloaddelivery.PrepareRequest) ([]workloaddelivery.Value, *workloaddelivery.JobPrepareAcknowledgement, error) {
+		d := ctx.Value(prepareFailureKey{}).(*prepareDiagnostic)
+		d.tokenReview, d.resolve = time.Millisecond, 2*time.Millisecond
+		d.openingApproval, d.closingApproval = 3*time.Millisecond, 4*time.Millisecond
+		d.exchange, d.read = 5*time.Millisecond, 6*time.Millisecond
+		return []workloaddelivery.Value{{FileName: "db-password", Version: 1, Value: "private credential"}}, nil, nil
+	})
+	if response.Code != http.StatusOK {
+		t.Fatalf("unexpected Prepare status %d", response.Code)
+	}
+	var event map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &event); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed, ok := event["elapsed_ms"].(float64); !ok || elapsed < 0 {
+		t.Fatal("missing total elapsed time")
+	}
+	delete(event, slog.TimeKey)
+	delete(event, "elapsed_ms")
+	expected := map[string]any{
+		slog.LevelKey: "INFO", slog.MessageKey: "Iori workload Prepare completed",
+		"trace":           workloaddelivery.PrepareTrace(attempt),
+		"token_review_ms": 1.0, "resolve_ms": 2.0, "opening_approval_ms": 3.0, "closing_approval_ms": 4.0,
+		"token_exchange_ms": 5.0, "read_ms": 6.0,
+	}
+	if !maps.Equal(event, expected) || bytes.Contains(logs.Bytes(), []byte(attempt)) {
+		t.Fatal("unexpected fields or sensitive data in Prepare timings")
+	}
+}
+
 func TestPrepareFailureDiagnosticUsesOnlyFixedFields(t *testing.T) {
 	var logs bytes.Buffer
 	previous := slog.Default()
