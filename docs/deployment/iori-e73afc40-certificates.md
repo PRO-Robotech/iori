@@ -1,0 +1,99 @@
+# Сертификаты Iori и служб Kind
+
+На [чистом стенде](openbao-kind.md) для ревизии `e73afc4035915d1941c457cab70061e43d4e4a72` проверены все 59 Certificate и 59 Issuer. Для каждого Certificate [проверены](../../scripts/verify-kind-pki.py) подпись запроса, его открытый ключ, CN, SAN и назначение выданного X.509. Все 59 открытых ключей различаются. Имя Secret взято из поля `spec.secretName`. Закрытые ключи для этой проверки не нужны.
+
+## Как читать имена
+
+В `prt-iori` осталось **33 сертификата вместо 74**. Убрана 41 пара ключей, или 55,4 %. Каждый из 33 Secret называется так же, как Certificate. Для двух реплик API и четырёх слушателей достаточно `tls-iori-api-server`. Девять слушателей proxy предъявляют `tls-iori-proxy-server`. На этих портах проверены 17 соединений TLS 1.3, DNS-имена и удостоверения SPIFFE.
+
+| Что делает компонент | Кто предъявляет клиентский сертификат | Что предъявляет сервер |
+|---|---|---|
+| API обращается к Kaname | `tls-iori-api-to-kaname-client` | `tls-kaname-server` |
+| API просит proxy подтвердить WAL | `tls-iori-api-to-proxy-client` | `tls-iori-proxy-server` |
+| Proxy обращается к API | `tls-iori-proxy-to-api-client` | `tls-iori-api-server` |
+| Контроллер обращается к proxy | `tls-iori-controller-to-proxy-client` | `tls-iori-proxy-server` |
+
+`-peer` означает оба назначения TLS. `-signer` обозначает подпись данных без назначения TLS. У `-ca` установлен признак центра сертификации. Для отдельных вызовов, HTTP-маршрутов и портов новые ключи не выпускаются. Отдельные удостоверения сохраняются там, где меняется роль PostgreSQL, субъект Kaname, политика OpenBao или назначение подписи.
+
+## Получатели в prt-iori
+
+Всего 25 клиентских, 4 серверных и 4 для подписи. По ссылкам в Pod и CNPG найдены получатели всех 33. Три нужны только при инициализации. Последний столбец показывает ServiceAccount и контейнер либо поле CNPG. `iori-migrate` входит в init-контейнеры обоих Pod API с `restartPolicy: Always`.
+
+| Certificate и Secret | Роль | Потребители |
+|---|---|---|
+| `tls-iori-acl-controller-to-api-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+| `tls-iori-acl-controller-to-openbao-metadata-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+| `tls-iori-acl-controller-to-openbao-profile-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+| `tls-iori-acl-controller-to-postgres-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+| `tls-iori-acl-controller-to-proxy-client` | Клиент | `iori-vault-projection-reconcile/iori-vault-projection-owner` |
+| `tls-iori-api-route-signer` | Подпись | `iori-api/iori-api` |
+| `tls-iori-api-server` | Сервер | `iori-api/iori-api` |
+| `tls-iori-api-to-application-publisher-client` | Клиент | `iori-api/iori-api` |
+| `tls-iori-api-to-kaname-client` | Клиент | `iori-api/iori-api` |
+| `tls-iori-api-to-postgres-client` | Клиент | `iori-api/iori-api` |
+| `tls-iori-api-to-proxy-client` | Клиент | `iori-api/iori-api` |
+| `tls-iori-bootstrap-to-kaname-client` | Клиент | `iori-oauth-initializer/enroll` (только при инициализации) |
+| `tls-iori-controller-admission-server` | Сервер | `iori-controller/iori-controller` |
+| `tls-iori-controller-to-api-client` | Клиент | `iori-controller/iori-controller` |
+| `tls-iori-controller-to-postgres-client` | Клиент | `iori-controller/iori-controller` |
+| `tls-iori-controller-to-proxy-client` | Клиент | `iori-controller/iori-controller` |
+| `tls-iori-controller-workload-signer` | Подпись | `iori-controller/iori-controller` |
+| `tls-iori-migrator-to-postgres-client` | Клиент | `iori-api/iori-migrate` |
+| `tls-iori-oauth-bootstrap-to-kaname-client` | Клиент | `iori-oauth-initializer/enroll` (только при инициализации) |
+| `tls-iori-postgres-replication-client` | Клиент | `CNPG/replicationTLSSecret`, `iori-proxy/genesis` (только открытый сертификат), `iori-proxy/iori-proxy` (только открытый сертификат) |
+| `tls-iori-postgres-server` | Сервер | `CNPG/serverTLSSecret`, `iori-proxy/genesis` (только открытый сертификат), `iori-proxy/iori-proxy` (только открытый сертификат) |
+| `tls-iori-proxy-delivery-signer` | Подпись | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-internal-client` | Клиент | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-server` | Сервер | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-to-api-client` | Клиент | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-to-kaname-client` | Клиент | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-to-openbao-metadata-client` | Клиент | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-to-openbao-profile-client` | Клиент | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-to-postgres-client` | Клиент | `iori-proxy/iori-proxy` |
+| `tls-iori-proxy-vault-projection-signer` | Подпись | `iori-proxy/iori-proxy` |
+| `tls-iori-registration-to-kaname-client` | Клиент | `iori-api/iori-api` |
+| `tls-iori-wal-genesis-to-postgres-client` | Клиент | `iori-proxy/genesis` (только при инициализации) |
+| `tls-iori-wal-observer-to-postgres-client` | Клиент | `iori-proxy/genesis`, `iori-proxy/iori-proxy` |
+
+У API клиент регистрации `tls-iori-registration-to-kaname-client` читает подтверждения от имени отдельного субъекта. Два клиента первичной настройки Kaname нужны для разных ролей входа и публикации OAuth. Удалён дублирующий Certificate `tls-kaname-bootstrap-seeder-client` из `prt-kaname`. Сертификат `tls-iori-oauth-bootstrap-to-kaname-client` в `prt-iori` обслуживает тот же субъект.
+
+## Остальные службы стенда
+
+Среди всех 59 сертификатов есть 32 клиента, 16 серверов, 3 участника с обоими назначениями, 7 ключей подписи и 1 CA. У 57 рабочих сертификатов цепочки через 25 промежуточных центров сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
+
+Вне `prt-iori` у 19 объектов имена Secret и Certificate различаются. Таблица перечисляет выходные Secret для проверки установленных потребителей.
+
+| Namespace | Certificate | Роль | Secret |
+|---|---|---|---|
+| `prt-cnpg` | `tls-cnpg-webhook-server` | Сервер | `cnpg-webhook-cert` |
+| `prt-envoy` | `tls-envoy-gateway-peer` | Клиент и сервер | `envoy-gateway` |
+| `prt-envoy` | `tls-envoy-peer` | Клиент и сервер | `envoy` |
+| `prt-envoy` | `tls-envoy-rate-limit-peer` | Клиент и сервер | `envoy-rate-limit` |
+| `prt-envoy` | `tls-public-gateway-server` | Сервер | `tls-public-gateway` |
+| `prt-kaname` | `tls-envoy-to-kaname-client` | Клиент | `tls-kaname-login-edge` |
+| `prt-kaname` | `tls-kaname-bootstrap-signer` | Подпись | совпадает |
+| `prt-kaname` | `tls-kaname-client` | Клиент | совпадает |
+| `prt-kaname` | `tls-kaname-mailbox-server` | Сервер | `tls-kaname-mailbox` |
+| `prt-kaname` | `tls-kaname-postgres-server` | Сервер | совпадает |
+| `prt-kaname` | `tls-kaname-server` | Сервер | совпадает |
+| `prt-kaname` | `tls-kaname-to-postgres-migrator-client` | Клиент | `tls-kaname-postgres-migrator` |
+| `prt-kaname` | `tls-kaname-to-postgres-replication-client` | Клиент | `tls-kaname-postgres-replication` |
+| `prt-kaname` | `tls-kaname-to-postgres-role-writer-client` | Клиент | `tls-kaname-postgres-role-writer` |
+| `prt-kaname` | `tls-kaname-to-postgres-runtime-client` | Клиент | `tls-kaname-postgres-runtime` |
+| `prt-kyverno` | `tls-kyverno-admission-server` | Сервер | `iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair` |
+| `prt-kyverno` | `tls-kyverno-cleanup-server` | Сервер | `kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair` |
+| `prt-observability` | `tls-victoria-operator-webhook-server` | Сервер | `iori-victoria-operator-validation` |
+| `prt-oci-publish` | `tls-application-publisher-server` | Сервер | совпадает |
+| `prt-oci-publish` | `tls-iori-application-publisher-signer` | Подпись | `tls-application-publisher` |
+| `prt-openbao` | `tls-kube-apiserver-to-iori-controller-client` | Клиент | `tls-native-admission-client` |
+| `prt-openbao` | `tls-openbao-bootstrap-ca` | Удостоверяющий центр | `iori-kind-openbao-ca` |
+| `prt-openbao` | `tls-openbao-bootstrap-server` | Сервер | `openbao-tls` |
+| `prt-openbao` | `tls-openbao-server` | Сервер | совпадает |
+| `prt-zot` | `tls-iori-launch-publisher-signer` | Подпись | `tls-launch-publisher` |
+| `prt-zot` | `tls-zot-server` | Сервер | совпадает |
+
+В профиле Kaname `tls-kaname-postgres-server` обслуживает PostgreSQL. Четыре сертификата для подключения к PostgreSQL соответствуют ролям репликации, миграции, исполнения и записи. Клиент репликации принадлежит CNPG. Стадии публикации используют отдельный сертификат `role-writer`. Внутри API Kaname пул записи наследует TLS основного пула. [Правило PostgreSQL](../../deploy/kind-mvp/prerequisites/kaname/templates/postgresql.yaml) разрешает `kaname_runtime` вход от имени `kaname_role_writer`. Разделение этих двух SQL-логинов внутри API ограничено.
+
+## Границы проверки
+
+Проверены чистая установка с профилем `iori-base` и ссылки на установленные удостоверения. Результат не распространяется на перенос прежних ключей и закреплённых отпечатков при обновлении старого профиля `full`. SHA-256 файла `SHA256SUMS` проверенного пакета равен `e731be85e7e3127b8ffe94729cbcbff3baea7126cf687a222cd756b9f4eab4f0`.

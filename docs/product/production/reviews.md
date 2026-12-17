@@ -4056,3 +4056,26 @@ ee5863773a84e04fc1b4531a5e993ec45fb0cd72728b0fa02c384013526613c0  docs/product/p
 c4b77a415a37cdd6498d2a22ad56d814603c9c7b27dcd9a5a3259708d80ecd37  docs/product/production/readiness.md
 6b3bbdd22f2f36de6d780cfe4cab80f90a3cf558f947953e808c523e8ba40750  docs/product/production/release-checklist.md
 ```
+
+### Сверка сертификатов и повторного запуска v57 на `e73afc40`
+
+Пакет собран из `e73afc4035915d1941c457cab70061e43d4e4a72`, дерево `1604da1778c16e69d1378f17e015310cdb196974`. [Порядок 43 установок Helm](../../deployment/openbao-kind.md#последовательность-установки) закреплён до запуска в локальной редакции `5b56c1e4ce4679be5a4766c0c24cb10327898530`. Сверены журналы установки, состав релизов и ссылки на получателей. Имена всех [59 сертификатов](../../deployment/iori-e73afc40-certificates.md) соответствуют назначению в выпущенных X.509. У всех 33 Certificate Iori имя совпадает с Secret. После замены пяти Pod сохранились квитанции первого запуска, объект с долями Shamir, открытые цепочки и JWKS. Четыре сборки дали одинаковый архив.
+
+[Протокол приёмки](../../deployment/openbao-kind.md#чистый-kind-с-пакетом-e73afc40) разделяет три успешных сценария через Pod admin из пакета, дополнительную проверку каталога и штатные тесты чартов. Один тест OpenBao и оба теста Zot завершились ошибками. Независимые проверки TLS, кода отказа и реального импорта образа сохранены отдельно. Повторы проверки полномочий при запуске следующих окружений требуют разбора. Решение о выпуске production v1 остаётся открытым.
+
+Для проверки отчёта приведён SHA-256 каждого файла. Уточнения в двух README и программа проверки публичных сертификатов относятся к редакции отчёта. Проверенный архив компонентов не изменялся. Формат списка — UTF-8, два пробела перед путём и LF после каждой строки. SHA-256 самого списка равен `e38508eda591f5dadf105819368436d2dd34fa334647f5fae0d93e50b55a4d8f`.
+
+```text
+d59e09d34917c6c5912c1a05b8839acae062193bf7607a78816a30d3b1514c88  deploy/iori/README.md
+46960fec62bfbc28f67cb22c238bde9a868cdb7faab5f16f54301057816a041f  deploy/iori/tests/accept_openbao_kind.py
+f87ab6b6f40ac8cadcd40e78217576c46c93ae8e4c5b05719edbd6a7e2126263  deploy/kind-mvp/prerequisites/kaname/README.md
+df7f2e662d2339c8d211e47fb26c2ff6081dc674ac5ef356e549d1525c52ceb5  docs/deployment/iori-e73afc40-certificates.md
+5ebce197fecd3547e117004c8df62cab1a45e0a10d0de600a00d843eed7fb1d5  docs/deployment/openbao-kind.md
+214369bb75c3f12404f0015edd8b49450cdd1333ebee9e4b2888f42d0ab88c56  docs/product/production/implementation.md
+53db0cd955bcbf67e1a84f4a3f4543ffaacbf444cea570b9effdf05463b84bbe  docs/product/production/integration-contracts.md
+0681861c8677683700ca248e017b9c09ac793304df1358e894c0bed417300a3f  docs/product/production/openbao-platform.md
+7d6ad7664cefda37e1db8f261c276643e3f21326206931378c2674afae03b74b  docs/product/production/quality.md
+64207d89f107a0ef9e9571ff4b6db25d2d444aa31c5a192387b90ccda1ffd534  docs/product/production/readiness.md
+03793ef0252bd786707c82d564a1257f1af9cd237615ed1cf184e1150406b1cd  docs/product/production/release-checklist.md
+c3028a00933a6599f65e757a44d0f4f0c309d33bb89593c05f6f7f1d77541e96  scripts/verify-kind-pki.py
+```
