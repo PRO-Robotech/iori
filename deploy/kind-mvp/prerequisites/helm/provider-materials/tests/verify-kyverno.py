@@ -104,6 +104,24 @@ def verify_openbao_shamir(documents, render_args, values, objects, ca_pem):
     expected["ConfigMap", "openbao-ca"].update({"immutable": True, "data": {"ca.crt": ca_pem}})
     require(reused == expected, "reinstall must preserve the immutable public CA without any Secret lookup")
 
+    inventory = yaml.safe_load((CHART.parent / "bao-certificates/files/inventory.yaml").read_text())
+    issuers = {entry["authority"] for profile in inventory.values() for entry in profile["certificates"].values()}
+    issuers.add("operator-client")
+    keys = {"root.crt"} | {f"{name}.ca.crt" for name in issuers}
+    keys.update(f"{name}.anchor.crt" for name in issuers if name.endswith("-postgres"))
+    retained_pki = deepcopy(pki)
+    retained_pki["metadata"].update({"uid": "fixture-pki-uid", "resourceVersion": "2"})
+    retained_pki.update({"immutable": True, "data": dict.fromkeys(keys, ca_pem)})
+    values.write_text(json.dumps({"lookupFixture": dict(objects, ca=retained, pki=retained_pki)}))
+    reused = {(item["kind"], item["metadata"]["name"]): item for item in render(*render_args)}
+    expected["ConfigMap", "openbao-pki"].update({"immutable": True, "data": retained_pki["data"]})
+    require(reused == expected, "reinstall must preserve all current public authorities")
+
+    invalid_pki = deepcopy(retained_pki)
+    invalid_pki["data"]["unregistered.ca.crt"] = invalid_pki["data"].pop("cnpg-webhook.ca.crt")
+    values.write_text(json.dumps({"lookupFixture": dict(objects, pki=invalid_pki)}))
+    render(*render_args, refusal="Expected public CA in prt-openbao/openbao-pki cnpg-webhook.ca.crt")
+
     for invalid_field, message in (
         ("owner", "without its OpenBao materials owner"),
         ("deleting", "without its OpenBao materials owner"),
