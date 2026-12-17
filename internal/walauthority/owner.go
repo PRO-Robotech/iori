@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"slices"
@@ -213,13 +214,21 @@ func decodeWALRequest(raw []byte) (wireRequest, bool) {
 }
 
 func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse, bool) {
+	started := time.Now()
+	// Only log fixed stage names and the validated phase. Admission details,
+	// addresses, database errors and request bodies must not reach the log.
+	reject := func(stage string) (wireResponse, bool) {
+		slog.WarnContext(ctx, "WAL verification unavailable", "phase", packet.Phase, "stage", stage,
+			"elapsed_ms", time.Since(started).Milliseconds(), "expired", verificationExpired(ctx))
+		return wireResponse{}, false
+	}
 	admission, ok := o.readAdmission(ctx)
 	if !ok {
-		return wireResponse{}, false
+		return reject("admission_open")
 	}
 	approval := admission.approval()
 	if packet.Phase == confirmPhase && (approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel) {
-		return wireResponse{}, false
+		return reject("generation_or_channel")
 	}
 	// Keep the quorum record intact. The observer checks the effective address
 	// against the independently authenticated topology and SQL session.
@@ -227,22 +236,22 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 	var servingAddress *string
 	if approval.Primary != packet.Primary {
 		if o.profile != ProfileKindSingleNode || !validKindAddressChange(approval.Primary.ServerAddress, packet.Primary.ServerAddress) {
-			return wireResponse{}, false
+			return reject("primary_address")
 		}
 		observationAdmission.Primary.ServerAddress = packet.Primary.ServerAddress
 		if wirePrimary(observationAdmission.Primary) != packet.Primary {
-			return wireResponse{}, false
+			return reject("primary_identity")
 		}
 		servingAddress = &observationAdmission.Primary.ServerAddress
 	}
 	observed, ok := o.observeStream(ctx, admission, observationAdmission)
 	if !ok {
-		return wireResponse{}, false
+		return reject("stream_observation")
 	}
 	if packet.Phase == confirmPhase {
 		observed, ok = o.awaitFlush(ctx, admission, observationAdmission, observed, parseLSN(packet.InsertLSN))
 		if !ok {
-			return wireResponse{}, false
+			return reject("standby_catchup")
 		}
 	}
 	reply := wireResponse{
@@ -256,12 +265,12 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 			Timeline: observed.Timeline, FlushLSN: observed.FlushLSN, Authenticated: true,
 		}
 		if !reply.Flush.proves(approval, parseLSN(packet.InsertLSN)) {
-			return wireResponse{}, false
+			return reject("flush_proof")
 		}
 	}
 	current, ok := o.readAdmission(ctx)
 	if !ok || current != admission {
-		return wireResponse{}, false
+		return reject("admission_close")
 	}
 	return reply, true
 }

@@ -188,6 +188,11 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 	if saved.Pair != current || receipt.GetResult() == store.ResultAcceptedHistory {
 		return nil, nil
 	}
+	// A replay can be accepted before the next observation starts. Signal
+	// only the frozen report verified against this receipt, after fsync.
+	if enrollment.observeReady != nil && len(report.GetComponents()) == 1 && report.GetComponents()[0].GetState() == "ready" {
+		enrollment.observeReady(current)
+	}
 	return receipt, nil
 }
 

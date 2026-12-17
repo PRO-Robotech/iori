@@ -61,7 +61,7 @@ type Enrollment struct {
 	installationInitialWorkload bool
 	installationStatus          *InstallationWorkloadStatus
 	releaseInstallationOwner    func()
-	observeReady                func()
+	observeReady                func(pair)
 }
 
 type Reader interface {

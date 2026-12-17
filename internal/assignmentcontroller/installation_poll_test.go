@@ -154,7 +154,7 @@ func TestInstallationTimingMeasuresListingAndAttemptSeparately(t *testing.T) {
 		target := targetCandidate{listedAt: listed, summary: pollTestRow(1, 3)}
 		enrollment := Enrollment{Address: target.address()}
 		time.Sleep(7 * time.Second)
-		controller.attemptInstallationTarget(t.Context(), time.Second, enrolledTarget{target, enrollment}, true, func(Event) {})
+		controller.attemptInstallationTarget(t.Context(), time.Second, enrolledTarget{target, enrollment}, true, nil, func(Event) {})
 	})
 	var got map[string]any
 	if err := json.Unmarshal(log.Bytes(), &got); err != nil {
@@ -197,7 +197,7 @@ func TestInstallationBatchCancelsScannerAndReleasesWaitingOwners(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			controller.reconcileInstallationBatch(ctx, pollTestInterval, batch, func(event Event) {
+			controller.reconcileInstallationBatch(ctx, pollTestInterval, batch, nil, func(event Event) {
 				if !errors.Is(event.Err, context.Canceled) {
 					t.Errorf("unexpected reconciliation event: %+v", event)
 				}
@@ -250,7 +250,7 @@ func TestInstallationBatchReleasesSupersededOwnerBeforeSuccessiveUpdates(t *test
 			}
 			batch = append(batch, enrolledTarget{candidate, enrollment})
 		}
-		controller.reconcileInstallationBatch(t.Context(), pollTestInterval, batch, func(event Event) {
+		controller.reconcileInstallationBatch(t.Context(), pollTestInterval, batch, nil, func(event Event) {
 			if event.Err != errPollTestAttempt && event.Err != errPollTestStatus {
 				t.Errorf("unexpected event: %+v", event)
 			}
@@ -328,4 +328,90 @@ func TestInstallationUpdatePrefersAdvanceAndRetriesOnlyUnconfirmedPairs(t *testi
 			}
 		})
 	}
+}
+
+func TestInstallationReadinessSchedulesNewRevisionsAheadOfConfirmedTargets(t *testing.T) {
+	candidate := func(index int, revision int64) targetCandidate {
+		return targetCandidate{summary: pollTestRow(index, revision)}
+	}
+	active, updated, other, lost, deleted := candidate(1, 1), candidate(2, 1), candidate(3, 1), candidate(4, 1), candidate(5, 1)
+	previous := installationReadiness{}
+	for _, hint := range []targetCandidate{active, updated, other, lost, deleted} {
+		if previous.record(hint, true) {
+			t.Fatal("confirmed revisions should not be retried immediately")
+		}
+	}
+	updated.summary.Revision = proto.Int64(2)
+	moved := candidate(3, 1)
+	moved.summary.Address.ProjectId = "different-project"
+	generation := candidate(4, 1)
+	generation.summary.Generation++
+	fresh := candidate(6, 1)
+	confirmed := candidate(7, 1)
+	previous.record(confirmed, true)
+	batch := []enrolledTarget{{candidate: active}, {candidate: updated}, {candidate: confirmed}, {candidate: moved}, {candidate: generation}, {candidate: fresh}}
+	ready := previous.orderBatch(batch)
+	if len(ready) != 2 {
+		t.Fatalf("retained outdated or unrelated readiness: %v", ready)
+	}
+	for i, want := range []targetCandidate{updated, moved, generation, fresh, active, confirmed} {
+		if !proto.Equal(batch[i].candidate.summary, want.summary) {
+			t.Fatalf("wrong slot %d: got %v, want %v", i, batch[i].candidate.summary, want.summary)
+		}
+	}
+	if ready.record(active, false) {
+		t.Fatal("transient failure on an already ready revision stole a priority retry")
+	}
+	if !ready.record(active, false) {
+		t.Fatal("a second failed ordinary pass must remain eligible for retry")
+	}
+	if !ready.record(updated, false) || !ready.record(generation, false) || !ready.record(moved, false) {
+		t.Fatal("old readiness granted to a new assignment")
+	}
+	if ready.record(updated, true) || ready.record(updated, false) {
+		t.Fatal("priority retry ignored a fresh receipt")
+	}
+	if stale := ready.orderBatch(nil); len(stale) > 0 {
+		t.Fatal("readiness retained after discovery removed the target")
+	}
+}
+
+func TestInstallationReadyHintsNeverSkipOrdinaryReconciliation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var order []string
+		c := pollTestController(func(context.Context) (*ioriv1.ListTargetsResponse, error) { return &ioriv1.ListTargetsResponse{}, nil },
+			func(_ context.Context, id string) (*ioriv1.ControllerTarget, error) {
+				order = append(order, id)
+				time.Sleep(12 * time.Second)
+				return nil, errPollTestAttempt
+			})
+		var batch []enrolledTarget
+		schedule := installationReadiness{}
+		for n := 1; n <= 5; n++ {
+			candidate := targetCandidate{summary: pollTestRow(n, 1)}
+			batch = append(batch, enrolledTarget{candidate, Enrollment{Address: candidate.address()}})
+			if n < 5 {
+				schedule.record(candidate, true)
+			}
+		}
+		start := time.Now()
+		recent := schedule.orderBatch(batch)
+		c.reconcileInstallationBatch(ctx, pollTestInterval, batch, recent, func(e Event) {
+			if e.Err != errPollTestAttempt {
+				t.Fatalf("unexpected reconciliation error: %v", e.Err)
+			}
+			if len(order) == 1 && time.Since(start) != 12*time.Second {
+				t.Error("new target waited for the existing batch")
+			}
+		}, func(err error) { t.Errorf("unexpected discovery error: %v", err) })
+		want := []string{}
+		for _, n := range []int{5, 1, 2, 3, 4} {
+			want = append(want, pollTestRow(n, 1).Address.EnvironmentId)
+		}
+		if !slices.Equal(order, want) || len(recent) != 0 {
+			t.Fatalf("expected each target exactly once, got %v and retained %v", order, recent)
+		}
+	})
 }

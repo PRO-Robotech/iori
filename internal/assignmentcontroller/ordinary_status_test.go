@@ -41,7 +41,7 @@ func TestOrdinaryStatusSignalsPriorityCompletionOnlyForAcceptedReadiness(t *test
 				observer.instanceIDs = observer.instanceIDs[:1]
 			}
 			signals := 0
-			f.enrollment.observeReady = func() { signals++ }
+			f.enrollment.observeReady = func(pair) { signals++ }
 			f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
 				if tc.sendErr != nil {
 					return nil, tc.sendErr
@@ -64,6 +64,8 @@ func TestOrdinaryStatusReportsWindowAndReplaysAfterLostReply(t *testing.T) {
 			observer := attachOrdinaryStatus(t, f, "test-workloads", kind, kind)
 			var original *ioriv1.ReportStatusRequest
 			var originalKey string
+			var accepted []pair
+			f.enrollment.observeReady = func(p pair) { accepted = append(accepted, p) }
 			calls := 0
 			f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
 				calls++
@@ -88,6 +90,9 @@ func TestOrdinaryStatusReportsWindowAndReplaysAfterLostReply(t *testing.T) {
 			})
 			f.restart()
 			f.poll(errTransportLost)
+			if len(accepted) != 0 {
+				t.Fatal("lost reply marked ready")
+			}
 			observer.beginErr = errOrdinaryStatusEvidence
 			f.restart()
 			fresh, err := f.controller.readTarget(t.Context(), f.enrollment)
@@ -96,6 +101,9 @@ func TestOrdinaryStatusReportsWindowAndReplaysAfterLostReply(t *testing.T) {
 			}
 			if err := f.controller.reportObservations(t.Context(), f.enrollment, fresh, nil); err != nil {
 				t.Fatal(err)
+			}
+			if len(accepted) != 1 || accepted[0] != fresh.pair {
+				t.Fatalf("accepted replay signaled %v, want %v", accepted, fresh.pair)
 			}
 			if calls != 2 || observer.begins != 1 || observer.finishes != 1 || observer.reads != 1 {
 				t.Fatalf("replay started another capture: reports=%d observer=%+v", calls, observer)
