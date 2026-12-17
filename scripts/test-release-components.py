@@ -220,7 +220,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
             "deploy/kind-mvp/prerequisites/kaname/patches/private-agent-socket.patch",
             "deploy/kind-mvp/prerequisites/kaname/templates/bao-private-agent.yaml",
         })
-        for version in (52, 53, 54, 55, 56, 57, 58):
+        for version in (52, 53, 54, 55, 56, 57, 58, 59):
             with self.subTest(version=version):
                 self.assertIn(KANAME_RUNTIME_BUILDER, inventory(version))
 
@@ -269,6 +269,17 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertEqual(len(assets), len(set(assets)))
         self.assertEqual(set(inventory(54)) - set(assets), {V54_KANAME_INSTALLATION})
         self.assertEqual(set(assets) - set(inventory(54)), {V55_KANAME_INSTALLATION})
+
+    def test_v59_adds_the_build_registry_profile_and_render_test(self):
+        inventory = HELM_INVENTORY["helm_assets_for_version"]
+        assets = inventory(59)
+        additions = {
+            "deploy/kind-mvp/prerequisites/kind-build-registry.yaml",
+            "deploy/kind-mvp/prerequisites/helm/release-authority/tests/render.py",
+        }
+        self.assertEqual(len(assets), len(set(assets)))
+        self.assertEqual(set(assets) - set(inventory(58)), additions)
+        self.assertFalse(set(inventory(58)) - set(assets))
 
     def test_kaname_patch_pin_is_a_literal_read_without_executing_builder(self):
         verify_patch = HELM_INVENTORY["verify_kaname_runtime_patch"]
@@ -401,7 +412,23 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / name).write_bytes(data)
         self.metadata["siteAssets"][name]["sha256"] = hashlib.sha256(data).hexdigest()
 
+    def downgrade_to_v58(self):
+        self.assertEqual(self.metadata["version"], 59)
+        for asset in HELM_INVENTORY["V59_HELM_ADDITIONS"]:
+            (self.bundle / asset).unlink()
+            del self.metadata["siteAssets"][asset]
+        (self.bundle / HELM_INVENTORY["KIND_BUILD_REGISTRY_TEST"]).parent.rmdir()
+        runbook = HELM_INVENTORY["KIND_RUNBOOK"]
+        prior = b"".join(line for line in (self.bundle / runbook).read_bytes().splitlines(keepends=True)
+                         if not (line.startswith(b"python3 -B ") and
+                                 line.rstrip().endswith((b" --scenario account-replay", b" --scenario web-update"))))
+        self.replace_site_asset(runbook, prior)
+        self.metadata["version"] = 58
+        self.update_bundle()
+
     def downgrade_to_v57(self):
+        if self.metadata["version"] == 59:
+            self.downgrade_to_v58()
         self.assertEqual(self.metadata["version"], 58)
         for asset in HELM_INVENTORY["V58_HELM_ADDITIONS"]:
             (self.bundle / asset).unlink()
@@ -413,7 +440,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
 
     def downgrade_to_v56(self):
-        if self.metadata["version"] == 58:
+        if self.metadata["version"] >= 58:
             self.downgrade_to_v57()
         self.assertEqual(self.metadata["version"], 57)
         self.restore_kaname_chart(V57_KANAME_INSTALLATION, V56_KANAME_INSTALLATION)
@@ -1958,7 +1985,40 @@ class ReleaseComponentsTest(unittest.TestCase):
                 local = (doc.parent / link.split("#")[0]).resolve()
                 self.assertTrue(local.is_relative_to(self.bundle) and local.is_file(), link)
 
+    def test_v59_packages_the_pinned_build_registry_inputs(self):
+        self.assertEqual(self.metadata["version"], 59)
+        self.assert_packaged_helm_assets(HELM_INVENTORY["V59_HELM_ADDITIONS"])
+        for name, expected in HELM_INVENTORY["V59_BUILD_REGISTRY_SHA256"].items():
+            with self.subTest(name=name):
+                self.assertEqual(self.metadata["siteAssets"][name]["sha256"], expected)
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_v59_rejects_rechecksummed_build_registry_input_replacements(self):
+        for name, old, replacement in (
+            (HELM_INVENTORY["KIND_BUILD_REGISTRY"], b"172.18.0.1", b"0.0.0.0"),
+            (HELM_INVENTORY["KIND_BUILD_REGISTRY"], b"hostPort: 30555", b"hostPort: 30556"),
+            ("deploy/kind-mvp/prerequisites/release-zot.yaml", b"nodePort: 30555", b"nodePort: 30556"),
+            ("deploy/kind-mvp/prerequisites/helm/release-authority/templates/authority.yaml",
+             b"$.Values.registryAddress", b' "172.18.0.2"'),
+        ):
+            with self.subTest(name=name, old=old):
+                data = (self.bundle / name).read_bytes()
+                self.assertIn(old, data)
+                self.replace_site_asset(name, data.replace(old, replacement, 1))
+                self.update_bundle()
+                self.assertIn(f"unexpected Kind build registry input digest: {name}", self.verify().stderr)
+                self.replace_site_asset(name, data)
+
+    def test_v58_remains_verifiable_without_the_v59_assets(self):
+        self.downgrade_to_v58()
+        verified = self.verify()
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        rendered = self.render()
+        self.assertEqual(rendered.returncode, 0, rendered.stderr)
+
     def test_v58_packages_hook_charts_and_uses_them_for_installation(self):
+        self.downgrade_to_v58()
         self.assertEqual(self.metadata["version"], 58)
         self.assert_packaged_helm_assets(HELM_INVENTORY["V58_HELM_ADDITIONS"])
         book = (self.bundle / HELM_INVENTORY["KIND_RUNBOOK"]).read_text()
@@ -1973,7 +2033,20 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected Kind chart digest", self.verify().stderr)
 
+    def test_v59_requires_both_account_isolation_and_web_rollback(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        book = (self.bundle / name).read_bytes()
+        for flag in (b" --scenario account-replay", b" --scenario web-update"):
+            with self.subTest(flag=flag):
+                commands = [line for line in book.splitlines(keepends=True)
+                            if line.startswith(b"python3 -B ") and line.rstrip().endswith(flag)]
+                self.assertEqual(len(commands), 1)
+                self.replace_site_asset(name, book.replace(commands[0], b"", 1))
+                self.update_bundle()
+                self.assertIn("installed Kind context", self.verify().stderr)
+
     def test_v58_rejects_mismatched_kind_context_or_duplicate_scenario(self):
+        self.downgrade_to_v58()
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         book = (self.bundle / name).read_bytes()
         for old, wrong in ((b"--name iori-", b"--name other-"), (b"--context kind-", b"--context kind-other-"),
@@ -1991,7 +2064,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertIn("pinned zot acceptance chart", self.verify().stderr)
 
     def test_v57_packages_the_new_chart_builder_and_patch(self):
-        self.assertEqual(self.metadata["version"], 58)
+        self.assertEqual(self.metadata["version"], 59)
         self.assertNotIn(V56_KANAME_INSTALLATION, self.metadata["siteAssets"])
         self.assertFalse((self.bundle / V56_KANAME_INSTALLATION).exists())
         rendered = self.render()
@@ -2850,7 +2923,7 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertRegex(result.stderr, "invalid native component metadata|release evidence does not match bundle")
 
     def test_rejects_unknown_or_noninteger_versions(self):
-        for version in (59, "58", 58.0, True):
+        for version in (60, "59", 59.0, True):
             with self.subTest(version=version):
                 self.metadata["version"] = version
                 self.update_bundle()
@@ -4401,7 +4474,12 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.metadata["version"], 53)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 
+    def test_v59_signed_evidence_keeps_the_v58_component_set(self):
+        self.assertEqual(self.metadata["version"], 59)
+        self.assert_signed_evidence_requires_component(V41_COMPONENTS)
+
     def test_v58_signed_evidence_keeps_the_v57_component_set(self):
+        self.downgrade_to_v58()
         self.assertEqual(self.metadata["version"], 58)
         self.assert_signed_evidence_requires_component(V41_COMPONENTS)
 

@@ -136,22 +136,7 @@ class BaoInstallTests(CNPGMutualTLS):
     def ready_database(self):
         database = self.install_kind_database()
         self.assertFalse([name for kind, name in database if kind == "Secret"])
-        owner = {"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "name": POSTGRES,
-                 "uid": database["Cluster", POSTGRES]["metadata"]["uid"], "controller": True}
-        for ordinal in (1, 2):
-            name = f"{POSTGRES}-{ordinal}"
-            self.add_installed_resource("Pod", {
-                "apiVersion": "v1", "kind": "Pod", "metadata": {
-                    **public_metadata(NAMESPACE, name), "labels": {"cnpg.io/cluster": POSTGRES}, "ownerReferences": [owner],
-                },
-                "spec": {"nodeName": "iori-control-plane"},
-                "status": {"phase": "Running", "podIP": f"10.244.0.{ordinal + 1}",
-                           "conditions": [{"type": "Ready", "status": "True"}]},
-            }, None)
-            self.add_installed_resource("PersistentVolumeClaim", {
-                "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": public_metadata(NAMESPACE, name),
-                "spec": {"volumeName": f"pvc-original-{ordinal}"}, "status": {"phase": "Bound"},
-            }, None)
+        self.install_wal_placement(database["Cluster", POSTGRES])
 
     def install_public_identity(self):
         selection = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
@@ -167,7 +152,7 @@ class BaoInstallTests(CNPGMutualTLS):
             "initial-federation.json": federation, "initial-federation.sha256": sha256(federation.encode()).hexdigest(),
             "signer.kid": "fixture-control-plane",
         })
-        api = {"version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": "172.18.0.2",
+        api = {"version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": "10.244.0.1",
                "apiEndpointPort": 6443, "federation": selection}
         self.public_map(KANAME_NAMESPACE, "iori-kind-identity-config", "iori-kind-identity", {"config.json": json.dumps(api)})
         self.public_map(KANAME_NAMESPACE, "kaname-publication-owner", "kaname", {"initial-federation.json": federation})
@@ -668,8 +653,12 @@ class BaoInstallTests(CNPGMutualTLS):
                 self.assertEqual(b64decode(hook["clientConfig"]["caBundle"]), NATIVE_SERVER_CA.encode())
         network = docs["NetworkPolicy", "iori-controller"]["spec"]
         self.assertEqual(network["ingress"], [{
-            "from": [{"ipBlock": {"cidr": "172.18.0.2/32"}}], "ports": [{"protocol": "TCP", "port": 9444}],
+            "from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 9444}],
         }])
+        self.assertIn({
+            "to": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+            "ports": [{"protocol": "TCP", "port": 6443}],
+        }, network["egress"])
         self.assertIn({
             "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}}}],

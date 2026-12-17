@@ -91,8 +91,12 @@ func usableAPIAddress(ip netip.Addr) bool {
 		!ip.IsMulticast() && !ip.Is4In6()
 }
 
+func (c Config) apiAuthority() string {
+	return net.JoinHostPort(c.APIEndpointIP, strconv.Itoa(int(c.APIEndpointPort)))
+}
+
 func (c Config) advertisedJWKS() string {
-	return "https://" + net.JoinHostPort(c.APIEndpointIP, strconv.Itoa(int(c.APIEndpointPort))) + jwksPath
+	return "https://" + c.apiAuthority() + jwksPath
 }
 
 type federationIntent struct {
@@ -187,8 +191,7 @@ func (api *kubernetesAPI) observeIdentity(ctx context.Context, cfg Config) (publ
 	if start.Issuer != kubernetesIssuer || start.JWKSURI != cfg.advertisedJWKS() {
 		return identity, errors.New("Kubernetes OIDC discovery has an invalid issuer or JWKS endpoint")
 	}
-	// The pinned Service and the advertised single backend are the same API.
-	// Use its local known path instead of sending the token to a URL from JSON.
+	// Fetch the fixed JWKS path on the authenticated API connection.
 	var keys signingKeySet
 	if err := api.get(ctx, jwksPath, &keys); err != nil {
 		return identity, err

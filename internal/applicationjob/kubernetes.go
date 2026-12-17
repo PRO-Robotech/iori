@@ -47,14 +47,14 @@ type session struct {
 	bearer string
 }
 
-func openKubernetes(serviceIP string) (*kubernetes, error) {
+func openKubernetes(endpoint string) (*kubernetes, error) {
 	ca, err := readLocal(kubernetesCA, 64<<10)
 	roots := x509.NewCertPool()
 	if err != nil || !roots.AppendCertsFromPEM(ca) {
 		return nil, errors.New("invalid application publisher Kubernetes CA")
 	}
 	return &kubernetes{
-		origin: "https://" + net.JoinHostPort(serviceIP, "443"),
+		origin: "https://" + endpoint,
 		client: &http.Client{Timeout: requestBudget, Transport: &http.Transport{
 			DialContext:         (&net.Dialer{Timeout: requestBudget}).DialContext,
 			TLSHandshakeTimeout: requestBudget, MaxResponseHeaderBytes: 16 << 10, DisableCompression: true,

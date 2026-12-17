@@ -45,7 +45,7 @@ api:
         bootstrapAudience: https://kaname.prt-kaname.svc.cluster.local:9096
         kubernetes: &api-destinations
           apiServerIP: {$ref: network.apiServerIP}
-          apiServerEndpoints: {$ref: network.apiServerEndpoints}
+          apiServerPort: {$ref: network.apiServerPort}
     registration:
       enrollment:
         <<: *cli-enrollment

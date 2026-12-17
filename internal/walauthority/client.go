@@ -133,7 +133,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	if err != nil {
 		return store.WALApproval{}, err
 	}
-	response, err := decodeResponse(raw, packet.Phase)
+	response, err := decodeResponse(raw, packet.Phase, c.profile)
 	if err != nil {
 		return store.WALApproval{}, err
 	}
@@ -149,10 +149,17 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	if generation == 0 {
 		return store.WALApproval{}, errInvalidResponse
 	}
+	primary := approval.Primary
+	if response.ServingAddress != nil {
+		if !validKindAddressChange(primary.ServerAddress, *response.ServingAddress) {
+			return store.WALApproval{}, errInvalidResponse
+		}
+		primary.ServerAddress = *response.ServingAddress
+	}
 	if err := c.observe(call, generation, approval); err != nil {
 		return store.WALApproval{}, err
 	}
-	if approval.Primary != packet.Primary {
+	if primary != packet.Primary {
 		return store.WALApproval{}, errApprovalChanged
 	}
 	if packet.Phase == confirmPhase {
@@ -166,7 +173,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	if call.Err() != nil {
 		return store.WALApproval{}, errUnavailable
 	}
-	return store.WALApproval{Generation: generation, Primary: store.Primary(packet.Primary), Standby: approval.Standby.Channel}, nil
+	return store.WALApproval{Generation: generation, Primary: store.Primary(primary), Standby: approval.Standby.Channel}, nil
 }
 
 // The high-water mark only vetoes stale or equivocal live responses. A newer

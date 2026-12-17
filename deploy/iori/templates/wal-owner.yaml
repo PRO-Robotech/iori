@@ -21,6 +21,66 @@
 {{- end -}}
 {{- end -}}
 
+{{- define "iori.kindWALPlacementUID" -}}
+{{- $object := .object -}}
+{{- $metadata := $object.metadata | default dict -}}
+{{- if not (and (eq $object.apiVersion "v1") (eq $object.kind .kind)
+                 (eq $metadata.name .name) (eq ($metadata.namespace | default "") .namespace)
+                 (not $metadata.deletionTimestamp) (kindIs "string" $metadata.uid) (regexMatch .uidPattern $metadata.uid)
+                 (ne $metadata.uid "00000000-0000-0000-0000-000000000000")) -}}
+  {{- fail (printf "WAL startup requires its live %s %s with a Kubernetes UID" .kind .name) -}}
+{{- end -}}
+{{- $metadata.uid -}}
+{{- end -}}
+
+{{- define "iori.kindWALNodeUID" -}}
+{{- $node := lookup "v1" "Node" "" .name -}}
+{{- $nodeUID := include "iori.kindWALPlacementUID" (merge (dict "object" $node "kind" "Node" "namespace" "") .) -}}
+{{- $provider := dig "spec" "providerID" "" $node -}}
+{{- $cluster := trimSuffix "-control-plane" .name -}}
+{{- $providerPattern := printf `^kind://(docker|podman|nerdctl)/%s/%s$` $cluster .name -}}
+{{- $ready := list -}}
+{{- range dig "status" "conditions" (list) $node -}}
+  {{- if eq .type "Ready" -}}
+    {{- $ready = append $ready .status -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and (hasSuffix "-control-plane" .name) (regexMatch .dnsPattern $cluster)
+                 (kindIs "string" $provider) (regexMatch $providerPattern $provider)
+                 (eq (dig "metadata" "labels" "kubernetes.io/hostname" "" $node) .name)
+                 (deepEqual $ready (list "True"))) -}}
+  {{- fail "WAL startup requires the ready Kind control-plane Node assigned to both CNPG Pods" -}}
+{{- end -}}
+{{- $nodeUID -}}
+{{- end -}}
+
+{{- define "iori.kindWALVolumePlacement" -}}
+{{- $claim := lookup "v1" "PersistentVolumeClaim" .namespace .name -}}
+{{- $claimUID := include "iori.kindWALPlacementUID" (merge (dict "object" $claim "kind" "PersistentVolumeClaim") .) -}}
+{{- $volumeName := printf "pvc-%s" $claimUID -}}
+{{- if not (and (eq (dig "status" "phase" "" $claim) "Bound") (eq (dig "spec" "volumeName" "" $claim) $volumeName)
+                 (eq (dig "metadata" "annotations" "volume.kubernetes.io/selected-node" "" $claim) .node)) -}}
+  {{- fail (printf "CNPG %s requires its own bound claim on the Kind Node for WAL startup" .name) -}}
+{{- end -}}
+{{- $volume := lookup "v1" "PersistentVolume" "" $volumeName -}}
+{{- $volumeUID := include "iori.kindWALPlacementUID" (dict "object" $volume "kind" "PersistentVolume" "namespace" ""
+                                                       "name" $volumeName "uidPattern" .uidPattern) -}}
+{{- $ref := dig "spec" "claimRef" (dict) $volume -}}
+{{- $affinity := dict "required" (dict "nodeSelectorTerms" (list (dict "matchExpressions"
+                       (list (dict "key" "kubernetes.io/hostname" "operator" "In" "values" (list .node)))))) -}}
+{{- $path := printf "/var/local-path-provisioner/%s_%s_%s" $volumeName .namespace .name -}}
+{{- if not (and (eq (dig "status" "phase" "" $volume) "Bound")
+                 (eq $ref.apiVersion "v1") (eq $ref.kind "PersistentVolumeClaim") (eq $ref.name .name)
+                 (eq $ref.namespace .namespace) (eq $ref.uid $claimUID)
+                 (eq (dig "metadata" "annotations" "local.path.provisioner/selected-node" "" $volume) .node)
+                 (deepEqual (dig "spec" "nodeAffinity" (dict) $volume) $affinity)
+                 (eq (dig "spec" "hostPath" "path" "" $volume) $path)
+                 (eq (dig "spec" "hostPath" "type" "" $volume) "DirectoryOrCreate")) -}}
+  {{- fail (printf "CNPG %s requires the exact bound Kind volume and claim reference for WAL startup" .name) -}}
+{{- end -}}
+{{- dict "claimUid" $claimUID "volumeName" $volumeName "volumeUid" $volumeUID | toJson -}}
+{{- end -}}
+
 {{- define "iori.kindWALOwnerProfile" -}}
 {{- $owner := .Values.walOwner -}}
 {{- include "iori.rejectWALOwnerInlineMaterial" $owner -}}
@@ -179,7 +239,6 @@
 {{- $nodes := dict -}}
 {{- $instances := dict -}}
 {{- $peers := dict -}}
-{{- $volumes := list -}}
 {{- $enrollments := list
       (dict "role" "primary" "name" $primaryName)
       (dict "role" "standby" "name" $standbyName) -}}
@@ -202,27 +261,54 @@
     {{- end -}}
   {{- end -}}
   {{- $podUID := $pod.metadata.uid -}}
+  {{- $nodeName := $pod.spec.nodeName -}}
   {{- if not (and $owned $ready (not $pod.metadata.deletionTimestamp) (not $pod.spec.hostNetwork)
-                   (eq $status.phase "Running") $status.podIP $pod.spec.nodeName
+                   (eq $status.phase "Running") $status.podIP (kindIs "string" $nodeName) (regexMatch $dns $nodeName)
+                   (eq $pod.apiVersion "v1") (eq $pod.kind "Pod")
+                   (eq $pod.metadata.name $peer.name) (eq $pod.metadata.namespace $namespace)
                    (regexMatch $uid $podUID) (ne $podUID $clusterUID)
                    (eq (get ($pod.metadata.labels | default dict) "cnpg.io/cluster") $clusterName)) -}}
   {{- fail (printf "CNPG %s Pod does not match its admission identity and live Cluster ownership" $peer.role) -}}
   {{- end -}}
-  {{- $claim := lookup "v1" "PersistentVolumeClaim" $namespace $peer.name -}}
-  {{- $volume := dig "spec" "volumeName" "" $claim -}}
-  {{- if not (and $claim (not $claim.metadata.deletionTimestamp) (eq (dig "status" "phase" "" $claim) "Bound")
-                   $volume (not (has $volume $volumes))) -}}
-    {{- fail (printf "CNPG %s requires its own bound volume for WAL startup" $peer.role) -}}
+  {{- $dataClaims := list -}}
+  {{- range $pod.spec.volumes -}}
+    {{- if eq .name "pgdata" -}}
+      {{- $claim := .persistentVolumeClaim | default dict -}}
+      {{- if $claim.readOnly -}}
+        {{- fail (printf "CNPG %s Pod requires its writable pgdata claim for WAL startup" $peer.role) -}}
+      {{- end -}}
+      {{- $dataClaims = append $dataClaims $claim.claimName -}}
+    {{- end -}}
   {{- end -}}
-  {{- $volumes = append $volumes $volume -}}
+  {{- if not (deepEqual $dataClaims (list $peer.name)) -}}
+    {{- fail (printf "CNPG %s Pod requires its exact pgdata claim for WAL startup" $peer.role) -}}
+  {{- end -}}
   {{- $identity := printf "cnpg-%s" $podUID -}}
-  {{- $_ := set $nodes $peer.role $pod.spec.nodeName -}}
+  {{- $_ := set $nodes $peer.role $nodeName -}}
   {{- $_ := set $instances $peer.role (dict "peerIdentity" $identity "podName" $peer.name "podUid" $podUID "podIp" $status.podIP) -}}
   {{- $_ := set $peers $identity (dict "dsnFile" (printf "%s/%s.dsn" $mount $peer.role) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
 {{- end -}}
 {{- if not (and (eq $nodes.primary $nodes.standby) (ne $instances.primary.podUid $instances.standby.podUid)
                  (ne $instances.primary.podIp $instances.standby.podIp)) -}}
 {{- fail "WAL startup requires distinct CNPG peers on the same Kind node" -}}
+{{- end -}}
+{{- $nodeUID := include "iori.kindWALNodeUID" (dict "name" $nodes.primary "uidPattern" $uid "dnsPattern" $dns) -}}
+{{- if has $nodeUID (list $clusterUID $instances.primary.podUid $instances.standby.podUid) -}}
+  {{- fail "WAL startup requires a distinct Kubernetes identity for the Kind Node" -}}
+{{- end -}}
+{{- $kindPlacement := dict "nodeName" $nodes.primary "nodeUid" $nodeUID -}}
+{{- $placementUIDs := list $nodeUID $clusterUID $instances.primary.podUid $instances.standby.podUid -}}
+{{- $volumes := list -}}
+{{- range $peer := $enrollments -}}
+  {{- $storage := include "iori.kindWALVolumePlacement" (dict "namespace" $namespace "name" $peer.name
+                                                            "node" $nodes.primary "uidPattern" $uid) | mustFromJson -}}
+  {{- if or (has $storage.claimUid $placementUIDs) (has $storage.volumeUid $placementUIDs)
+            (eq $storage.claimUid $storage.volumeUid) -}}
+    {{- fail "WAL startup requires distinct Kubernetes identities for both CNPG claims and volumes" -}}
+  {{- end -}}
+  {{- $placementUIDs = concat $placementUIDs (list $storage.claimUid $storage.volumeUid) -}}
+  {{- $volumes = append $volumes $storage.volumeName -}}
+  {{- $_ := set $kindPlacement $peer.role $storage -}}
 {{- end -}}
 {{- $listen := dict "address" (printf ":%s" (include "iori.walOwnerPort" $workload)) "certificateFile" (printf "%s/tls.crt" $mount)
                     "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
@@ -232,6 +318,7 @@
 {{- $postgres := dict "maxReplyAge" "30s" "peers" $peers
                        "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
                                     "primary" $instances.primary "standby" $instances.standby)
+                       "kindPlacement" $kindPlacement
                        "cnpgServerCertificateFile" (printf "%s/postgres-server.crt" $mount)
                        "cnpgReplicationCertificateFile" (printf "%s/postgres-replication.crt" $mount) -}}
 {{- $config := dict "version" 1 "installationId" $installation "profile" "kind-single-node" "callerUri" $caller

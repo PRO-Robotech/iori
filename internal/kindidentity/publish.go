@@ -43,7 +43,7 @@ func Publish(ctx context.Context, cfg Config) error {
 	if err := cfg.validate(); err != nil {
 		return err
 	}
-	api, err := openAPI(cfg.APIServiceIP)
+	api, err := openAPIAddress(cfg.apiAuthority())
 	if err != nil {
 		return err
 	}
@@ -51,8 +51,12 @@ func Publish(ctx context.Context, cfg Config) error {
 	return api.publish(ctx, cfg)
 }
 
-// openAPI uses the short-lived ServiceAccount credential projected for the calling Pod.
 func openAPI(serviceIP string) (*kubernetesAPI, error) {
+	return openAPIAddress(net.JoinHostPort(serviceIP, "443"))
+}
+
+// openAPIAddress uses the short-lived ServiceAccount credential projected for the calling Pod.
+func openAPIAddress(authority string) (*kubernetesAPI, error) {
 	bearer, err := readProjected(tokenPath)
 	if err != nil {
 		return nil, errors.New("could not read the Kind identity ServiceAccount token")
@@ -70,7 +74,7 @@ func openAPI(serviceIP string) (*kubernetesAPI, error) {
 	if !roots.AppendCertsFromPEM(ca) {
 		return nil, errors.New("invalid Kind identity Kubernetes CA")
 	}
-	origin := url.URL{Scheme: "https", Host: net.JoinHostPort(serviceIP, "443")}
+	origin := url.URL{Scheme: "https", Host: authority}
 	client := newAPIClient(roots, kubernetesServer)
 	return &kubernetesAPI{client: client, origin: origin, token: token}, nil
 }

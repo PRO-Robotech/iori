@@ -48,6 +48,7 @@ type PostgresObserver struct {
 	maxReplyAge time.Duration
 	profile     Profile
 	cnpg        *cnpgObserver
+	refresh     *kindAddressRefresh
 }
 
 var (
@@ -186,6 +187,9 @@ func postgresClientChain(config *tls.Config) ([]*x509.Certificate, bool) {
 }
 
 func (o *PostgresObserver) Close() {
+	if o.refresh != nil {
+		o.refresh.close()
+	}
 	for _, peer := range o.peers {
 		peer.pool.Close()
 	}
@@ -240,22 +244,33 @@ func (p postgresPeer) readReceiver(ctx context.Context, channel string, cnpg boo
 }
 
 func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]StreamObservation, error) {
-	primary, primaryOK := o.peers[a.PrimaryPeerIdentity]
-	standby, standbyOK := o.peers[a.Standby.PeerIdentity]
-	if !primaryOK || !standbyOK || !a.validGrantFor(o.profile) || standby.walClient == (ReplicationClient{}) {
+	if !a.validGrantFor(o.profile) || o.peers[a.PrimaryPeerIdentity].pool == nil ||
+		o.peers[a.Standby.PeerIdentity].walClient == (ReplicationClient{}) {
 		return nil, errPostgresUnproven
 	}
-	var topologyBefore CNPGTopologyObservation
-	if o.cnpg != nil {
-		if !o.cnpg.topology.matchesGrant(a) {
-			return nil, errPostgresUnproven
-		}
-		var err error
-		topologyBefore, err = o.cnpg.observe(ctx)
-		if err != nil {
-			return nil, errPostgresUnproven
+	if o.cnpg == nil {
+		return o.sampleStreams(ctx, a, nil)
+	}
+	// In the common case retain the exact enrolled endpoints and the two
+	// existing object snapshots. Only the Kind runtime can re-prove a moved
+	// pair, and only before a sample begins. A failed SQL proof is final.
+	if o.cnpg.topology.matchesGrant(a) {
+		before, err := o.cnpg.observe(ctx)
+		if err == nil {
+			return o.sampleStreams(ctx, a, func() bool {
+				after, err := o.cnpg.observe(ctx)
+				return err == nil && before == after
+			})
 		}
 	}
+	if !o.allowsKindAddressRefresh() || ctx.Err() != nil {
+		return nil, errPostgresUnproven
+	}
+	return o.refresh.observe(ctx, a, o.cnpg.topology, a.Primary.ServerAddress)
+}
+
+func (o *PostgresObserver) sampleStreams(ctx context.Context, a Admission, recheck func() bool) ([]StreamObservation, error) {
+	primary, standby := o.peers[a.PrimaryPeerIdentity], o.peers[a.Standby.PeerIdentity]
 	isCNPG := o.cnpg != nil
 	before, err := primary.readSender(ctx, a.Standby.Channel, isCNPG)
 	if err != nil || before.primary != a.Primary || before.client != standby.walClient || before.application != a.Standby.ApplicationName {
@@ -280,11 +295,8 @@ func (o *PostgresObserver) ObserveStreams(ctx context.Context, a Admission) ([]S
 		after.clientAddress != before.clientAddress {
 		return nil, errPostgresUnproven
 	}
-	if isCNPG {
-		topologyAfter, err := o.cnpg.observe(ctx)
-		if err != nil || topologyAfter != topologyBefore {
-			return nil, errPostgresUnproven
-		}
+	if isCNPG && (recheck == nil || !recheck()) {
+		return nil, errPostgresUnproven
 	}
 	now := time.Now()
 	if ctx.Err() != nil || !o.fresh(now, after.replyTime) || !o.fresh(now, receiver.lastMessage) ||

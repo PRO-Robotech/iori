@@ -143,7 +143,7 @@ func TestWALOwnerConfirmsQuietTailAfterEarlyChecks(t *testing.T) {
 					}
 					return []StreamObservation{next}, nil
 				})).(*walOwner)
-				observed, ok := owner.awaitFlush(t.Context(), a, initial, parseLSN("A/FFFFFFF0"))
+				observed, ok := owner.awaitFlush(t.Context(), a, a, initial, parseLSN("A/FFFFFFF0"))
 				if !ok || observed.FlushLSN != "A/FFFFFFF0" {
 					t.Fatalf("Confirm rejected the same sender after the tail was flushed: %+v", observed)
 				}
@@ -226,7 +226,7 @@ func TestWALOwnerCatchupBudgets(t *testing.T) {
 				})).(*walOwner)
 				ctx, cancel := context.WithTimeout(t.Context(), tt.boundary)
 				defer cancel()
-				if _, ok := owner.awaitFlush(ctx, a, s, parseLSN("A/FFFFFFF0")); ok {
+				if _, ok := owner.awaitFlush(ctx, a, a, s, parseLSN("A/FFFFFFF0")); ok {
 					t.Fatal("catch-up accepted invalid, expired or insufficient evidence")
 				}
 				if reads != tt.wantReads || samples != tt.wantSamples {

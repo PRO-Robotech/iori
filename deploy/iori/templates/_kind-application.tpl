@@ -74,12 +74,12 @@
 {{- if not (and (eq $ip $api.apiServiceIp) (eq (int $api.version) 1) (eq $api.federation.accountId $fed.accountId)
                 (eq $api.federation.audience $fed.audience) (eq $api.federation.module $fed.module)
                 (eq $api.federation.serviceAccountName $fed.serviceAccountName)
-                (regexMatch "^([0-9]{1,3}\\.){3}[0-9]{1,3}$" $api.apiEndpointIp)
+                (eq $api.apiEndpointIp "10.244.0.1")
                 (eq (int $api.apiEndpointPort) 6443)) -}}
   {{- fail "unexpected Kind API service or federation binding" -}}
 {{- end -}}
-{{- $_ := set $bindings "network.apiServerIP" $ip -}}
-{{- $_ := set $bindings "network.apiServerEndpoints" (list (dict "ip" $api.apiEndpointIp "port" $api.apiEndpointPort)) -}}
+{{- $_ := set $bindings "network.apiServerIP" $api.apiEndpointIp -}}
+{{- $_ := set $bindings "network.apiServerPort" $api.apiEndpointPort -}}
 {{- $endpointCIDR := printf "%s/32" $api.apiEndpointIp -}}
 {{- $_ := set $bindings "network.federationCIDR" $endpointCIDR -}}
 {{- $_ := set $bindings "network.federationPort" $api.apiEndpointPort -}}
@@ -88,7 +88,7 @@
 {{- $admissionCA := include "iori.assignmentBaoAdmissionTrust" (dict "root" . "caller" $caller) -}}
 {{- $_ := set $bindings "network.kubeAPIServerCallerUri" $caller -}}
 {{- $_ := set $bindings "pins.nativeAdmissionClientCA" (sha256sum $admissionCA) -}}
-{{- $_ := set $bindings "network.kubernetesOrigin" "https://kubernetes.default.svc" -}}
+{{- $_ := set $bindings "network.kubernetesOrigin" (printf "https://%s:%d" $api.apiEndpointIp (int $api.apiEndpointPort)) -}}
 {{- $pins := include "iori.baoPublicPins" . | mustFromJson -}}
 {{- range $key, $role := dict "controllerWal" "iori-controller-to-proxy-client" "proxyWal" "iori-proxy-internal-client"
                               "reconcileWal" "iori-acl-controller-to-proxy-client" -}}

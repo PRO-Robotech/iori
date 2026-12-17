@@ -2,6 +2,7 @@ kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
 networking:
   apiServerAddress: 127.0.0.1
+  podSubnet: 10.244.0.0/16
   serviceSubnet: 10.96.0.0/16
 containerdConfigPatches:
   - |-
@@ -42,11 +43,17 @@ nodes:
         apiVersion: kubelet.config.k8s.io/v1beta1
         kind: KubeletConfiguration
         imagePullCredentialsVerificationPolicy: AlwaysVerify
+        serializeImagePulls: false
+        maxParallelImagePulls: 3
       - |-
         apiVersion: kubeadm.k8s.io/v1beta4
         kind: ClusterConfiguration
         apiServer:
+          # Kindnet assigns this address to the node side of each Pod veth.
+          certSANs: [10.244.0.1]
           extraArgs:
+            - name: service-account-jwks-uri
+              value: https://10.244.0.1:6443/openid/v1/jwks
             - name: admission-control-config-file
               value: /etc/kubernetes/iori-admission/admission.yaml
           extraVolumes:

@@ -24,7 +24,7 @@ const (
 
 func fixtureConfig() Config {
 	return Config{
-		Registry: "bootstrap.example:5443", APIServiceIP: "10.96.0.1",
+		Registry: "bootstrap.example:5443", APIEndpoint: "10.244.0.1:6443",
 		AdapterImage: "bootstrap.example:5443/iori/adapter@sha256:" + strings.Repeat("a", 64),
 		ToolingImage: "bootstrap.example:5443/iori/tools@sha256:" + strings.Repeat("b", 64),
 	}
@@ -349,8 +349,13 @@ func TestApplicationJobConfigRejectsUnpinnedInputs(t *testing.T) {
 		func(c *Config) { c.Registry = "https://bootstrap.example:5443" },
 		func(c *Config) { c.Registry = "bootstrap.example" },
 		func(c *Config) { c.Registry = applicationpublish.Destination },
-		func(c *Config) { c.APIServiceIP = "127.0.0.1" },
-		func(c *Config) { c.APIServiceIP = "kubernetes.default.svc" },
+		func(c *Config) { c.APIEndpoint = "127.0.0.1:6443" },
+		func(c *Config) { c.APIEndpoint = "10.244.0.1:443" },
+		func(c *Config) { c.APIEndpoint = "10.244.0.1:06443" },
+		func(c *Config) { c.APIEndpoint = "[::ffff:10.244.0.1]:6443" },
+		func(c *Config) { c.APIEndpoint = "10.244.0.1:6443/other" },
+		func(c *Config) { c.APIEndpoint = "192.0.2.31:6443" },
+		func(c *Config) { c.APIEndpoint = "kubernetes.default.svc" },
 		func(c *Config) { c.AdapterImage = "bootstrap.example:5443/adapter:latest" },
 		func(c *Config) { c.ToolingImage = "bootstrap.example:5443/tooling:latest" },
 	} {

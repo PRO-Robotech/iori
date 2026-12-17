@@ -264,7 +264,10 @@ data:
         config = yaml.safe_load((site / "kind-openbao.yaml").read_text())
         node, = config["nodes"]
         patches = {item["kind"]: item for item in map(yaml.safe_load, node["kubeadmConfigPatches"])}
-        self.assertEqual(patches["KubeletConfiguration"]["imagePullCredentialsVerificationPolicy"], "AlwaysVerify")
+        kubelet = patches["KubeletConfiguration"]
+        self.assertEqual(kubelet["imagePullCredentialsVerificationPolicy"], "AlwaysVerify")
+        self.assertIs(kubelet["serializeImagePulls"], False)
+        self.assertEqual(kubelet["maxParallelImagePulls"], 3)
         self.assertEqual(patches["InitConfiguration"]["nodeRegistration"]["kubeletExtraArgs"], [
             {"name": "image-credential-provider-bin-dir", "value": "/opt/iori/bin"},
             {"name": "image-credential-provider-config", "value": "/etc/kubernetes/iori-registry/credentials.json"},

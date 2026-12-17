@@ -96,6 +96,25 @@
   {{- fail "application-publisher requires a Ready IPv4 backend of the default/kubernetes HTTPS Service" -}}
 {{- end -}}
 
+{{/* Bind to the authenticated Kind API gateway published by the identity chart.
+     The live EndpointSlice above is an installation check, not a durable address. */}}
+{{- $identity := lookup "v1" "ConfigMap" "prt-kaname" "iori-kind-identity-config" | default dict -}}
+{{- $meta := $identity.metadata | default dict -}}
+{{- if not (and (eq $identity.apiVersion "v1") (eq $identity.kind "ConfigMap") $identity.immutable
+                (eq $meta.name "iori-kind-identity-config") (eq $meta.namespace "prt-kaname")
+                (not $meta.deletionTimestamp) (empty $meta.ownerReferences) (empty $identity.binaryData)
+                (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
+                (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) "prt-kaname")
+                (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) "iori-kind-identity")) -}}
+  {{- fail "application-publisher requires the immutable iori-kind-identity-config publication" -}}
+{{- end -}}
+{{- $profile := mustFromJson (get ($identity.data | default dict) "config.json") -}}
+{{- $gateway := $profile.apiEndpointIp -}}
+{{- if not (and (eq $profile.version 1.0) (eq $profile.apiServiceIp $apiIP) (eq $apiIP "10.96.0.1")
+                (eq $gateway "10.244.0.1") (eq $profile.apiEndpointPort 6443.0) (eq $apiPort 6443)) -}}
+  {{- fail "application-publisher requires the pinned Kind API gateway and Service" -}}
+{{- end -}}
+
 {{- $zot := lookup "v1" "Service" "prt-zot" "zot" | default dict -}}
 {{- $zotIP := dig "spec" "clusterIP" "" $zot -}}
 {{- $zotPortFound := false -}}
@@ -110,7 +129,7 @@
                 (regexMatch $literalIPv4 $zotIP) (not (regexMatch $localIP $zotIP)) $zotPortFound) -}}
   {{- fail "application-publisher requires the installed prt-zot/zot TCP 5000 ClusterIP Service" -}}
 {{- end -}}
-{{- if or (eq $sourceIP $apiIP) (eq $sourceIP $zotIP) (and (hasKey $apiBackends $sourceIP) (eq $apiPort $sourcePort)) -}}
+{{- if or (eq $sourceIP $apiIP) (eq $sourceIP $gateway) (eq $sourceIP $zotIP) (and (hasKey $apiBackends $sourceIP) (eq $apiPort $sourcePort)) -}}
   {{- fail "application-publisher requires a bootstrap registry separate from Kubernetes and Zot" -}}
 {{- end }}
 apiVersion: v1
@@ -121,7 +140,7 @@ metadata:
 immutable: true
 data:
   source-ca.crt: {{ $sourceCA | quote }}
-  server.json: {{ dict "registry" $source "apiServiceIp" $apiIP "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
+  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $gateway $apiPort) "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -169,12 +188,7 @@ spec:
             matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
       ports: [{protocol: TCP, port: 9443}]
   egress:
-    - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiIP | quote }}}}]
-      ports: [{protocol: TCP, port: 443}]
-    - to:
-        {{- range keys $apiBackends | sortAlpha }}
-        - ipBlock: {cidr: {{ printf "%s/32" . | quote }}}
-        {{- end }}
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $gateway | quote }}}}]
       ports: [{protocol: TCP, port: {{ $apiPort }}}]
 ---
 apiVersion: networking.k8s.io/v1

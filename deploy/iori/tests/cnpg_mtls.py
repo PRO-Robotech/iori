@@ -190,25 +190,7 @@ class CNPGMutualTLS(fixture.ProxyRenderTests):
 
     def test_wal_uses_public_dsns_and_confines_genesis_identity_to_init(self):
         resources = self.install_kind_database()
-        cluster = resources["Cluster", RELEASE]
-        for index in (1, 2):
-            pod_name = f"{RELEASE}-{index}"
-            self.add_installed_resource("Pod", {
-                "apiVersion": "v1", "kind": "Pod", "metadata": {
-                    "name": pod_name, "namespace": fixture.NAMESPACE,
-                    "uid": f"{index + 2}0000000-1234-4234-8234-000000000000", "labels": {"cnpg.io/cluster": RELEASE},
-                    "ownerReferences": [{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster", "controller": True,
-                                         "name": RELEASE, "uid": cluster["metadata"]["uid"]}],
-                },
-                "spec": {"nodeName": "iori-control-plane"},
-                "status": {"phase": "Running", "podIP": f"10.244.0.{index + 1}",
-                           "conditions": [{"type": "Ready", "status": "True"}]},
-            }, None)
-            self.add_installed_resource("PersistentVolumeClaim", {
-                "apiVersion": "v1", "kind": "PersistentVolumeClaim",
-                "metadata": {"name": pod_name, "namespace": fixture.NAMESPACE},
-                "spec": {"volumeName": f"pvc-original-{index}"}, "status": {"phase": "Bound"},
-            }, None)
+        self.install_wal_placement(resources["Cluster", RELEASE])
         self.install_wal_trust()
         release = self.render({
             "proxy": {"enabled": True, "image": fixture.IMAGE},

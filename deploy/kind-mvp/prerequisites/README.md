@@ -53,21 +53,32 @@ kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 44
 
 ## Сборочный реестр на отдельном Kind
 
-Реестр образов сборки работает отдельно от проверяемой установки Iori. Для него нужен второй чистый Kind с тем же закреплённым образом узла из [профиля стенда](kind-openbao.yaml). Сначала проверьте IP узла в приватной сети Docker и задайте его в `IORI_BOOTSTRAP_REGISTRY_IP`. Для доступа используйте `IORI_BOOTSTRAP_REGISTRY` со значением `IP:30555`. В каталоге этой инструкции установите три релиза в контекст реестра.
+Реестр запускается на отдельном чистом Kind из [профиля сборочного реестра](kind-build-registry.yaml). Профиль рассчитан на Docker Engine на Linux с сетью `kind` и IPv4-шлюзом `172.18.0.1`. Перед созданием кластера проверьте шлюз и доступность TCP-порта `30555` на нём. Адрес реестра принадлежит мосту Docker. Проброс направляет порт шлюза на NodePort Zot по текущему адресу контейнера Kind.
+
+Задайте отдельный `KUBECONFIG` для сборочного кластера. В каталоге этой инструкции выполните команды.
 
 ```sh
+export IORI_BOOTSTRAP_REGISTRY_IP=172.18.0.1
+export IORI_BOOTSTRAP_REGISTRY="${IORI_BOOTSTRAP_REGISTRY_IP}:30555"
+kind create cluster --config kind-build-registry.yaml --name iori-build-registry --wait 180s
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
 helm install --create-namespace --wait --timeout 5m iori-release-authority helm/release-authority -n prt-iori-release --set-string registryAddress="$IORI_BOOTSTRAP_REGISTRY_IP"
 helm install --create-namespace --wait --timeout 5m zot helm/zot-0.1.124.tgz -n prt-iori-release -f release-zot.yaml
 ```
 
-Издатель подтверждает имя сервера по публичной цепочке cert-manager и собственное право на запись клиентским сертификатом. До запуска стенда проверьте доступность всех закреплённых digest по TLS. Если Docker сменил IP узла, старый сертификат с прежним IP не подтверждает новый адрес. Подготовьте выделенный реестр на новом узле и заново проверьте цепочку и digest. Отключать проверку TLS нельзя.
+[release-authority](helm/release-authority/Chart.yaml) передаёт шлюз из `registryAddress` в IP SAN серверного сертификата `tls-iori-release-zot-server`. Zot получает серверную пару из `zot-tls`. Клиентский сертификат `tls-iori-build-to-zot-client` содержит CN `iori-build` и подписывается отдельным CA `tls-iori-release-build-client-ca`. Закрытый ключ получает только сборщик. [Профиль Zot](release-zot.yaml) предоставляет сборщику запись в `iori/**`, а потребителям даёт читать образы по digest без клиентского сертификата.
 
-Для параллельных одноузловых кластеров на этом хосте проверено значение `fs.inotify.max_user_instances=512`. При возврате к 128 после перезагрузки `kube-proxy` завершился с `too many open files`. Проверяйте доступный запас дескрипторов и экземпляров inotify на хосте до создания стенда.
+До создания основного Kind разместите открытый сертификат `iori-staging-ca` в `certs.d/172.18.0.1_30555_/ca.crt` рядом с каталогом распакованного пакета. Укажите этот файл в `IORI_BOOTSTRAP_REGISTRY_CA`. Рядом с сертификатом разместите `hosts.toml`.
 
-[release-authority](helm/release-authority/Chart.yaml) в `prt-iori-release` принимает приватный IP узла через `registryAddress`. cert-manager выпускает серверный сертификат `tls-iori-release-zot-server` в Secret `zot-tls` и клиентский сертификат `tls-iori-build-to-zot-client` в Secret `iori-build-client`. Клиент использует CN `iori-build` и отдельный CA `tls-iori-release-build-client-ca`. Закрытый ключ клиента получает только сборщик. Zot монтирует открытый сертификат клиентского CA и собственную серверную пару.
+```toml
+server = "https://172.18.0.1:30555"
+capabilities = ["pull", "resolve"]
+ca = "ca.crt"
+```
 
-[release-zot.yaml](release-zot.yaml) содержит полные values для Zot 0.1.124. NodePort `30555` доступен в локальной сети Docker. Клиенты проверяют сервер по CA `iori-staging-ca`. Сборщик предъявляет свой сертификат для создания и обновления артефактов в `iori/**`. Потребители читают артефакты по digest без клиентского сертификата. После смены клиентского CA перезапустите Zot, чтобы процесс перечитал список доверенных CA.
+Проверьте, что `https://${IORI_BOOTSTRAP_REGISTRY}/v2/` отвечает по TLS с этим CA и что все закреплённые digest доступны по тому же адресу. Передайте `IORI_BOOTSTRAP_REGISTRY_IP` издателю служебного образа для egress на `172.18.0.1/32`. Издатель прикладных образов получает тот же IP и порт в `IORI_BOOTSTRAP_REGISTRY`. После перезапуска Docker и запуска сборочного узла повторите проверку по прежнему адресу. Для проверки всего стенда подтвердите свежую загрузку с узла и новый импорт через Pod `admin`.
+
+Для параллельных одноузловых кластеров на этом хосте проверено значение `fs.inotify.max_user_instances=512`. При возврате к 128 после перезагрузки `kube-proxy` завершился с `too many open files`. Проверьте доступный запас дескрипторов и экземпляров inotify на хосте до создания стенда.
 
 ## Текущий Kind с действующими провайдерами
 

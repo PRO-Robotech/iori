@@ -218,16 +218,29 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 		return wireResponse{}, false
 	}
 	approval := admission.approval()
-	if approval.Primary != packet.Primary || (packet.Phase == confirmPhase &&
-		(approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel)) {
+	if packet.Phase == confirmPhase && (approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel) {
 		return wireResponse{}, false
 	}
-	observed, ok := o.observeStream(ctx, admission)
+	// Keep the quorum record intact. The observer checks the effective address
+	// against the independently authenticated topology and SQL session.
+	observationAdmission := admission
+	var servingAddress *string
+	if approval.Primary != packet.Primary {
+		if o.profile != ProfileKindSingleNode || !validKindAddressChange(approval.Primary.ServerAddress, packet.Primary.ServerAddress) {
+			return wireResponse{}, false
+		}
+		observationAdmission.Primary.ServerAddress = packet.Primary.ServerAddress
+		if wirePrimary(observationAdmission.Primary) != packet.Primary {
+			return wireResponse{}, false
+		}
+		servingAddress = &observationAdmission.Primary.ServerAddress
+	}
+	observed, ok := o.observeStream(ctx, admission, observationAdmission)
 	if !ok {
 		return wireResponse{}, false
 	}
 	if packet.Phase == confirmPhase {
-		observed, ok = o.awaitFlush(ctx, admission, observed, parseLSN(packet.InsertLSN))
+		observed, ok = o.awaitFlush(ctx, admission, observationAdmission, observed, parseLSN(packet.InsertLSN))
 		if !ok {
 			return wireResponse{}, false
 		}
@@ -235,6 +248,7 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 	reply := wireResponse{
 		Version: packet.Version, RequestID: packet.RequestID, InstallationID: packet.InstallationID,
 		Phase: packet.Phase, Approval: approval, ObservedAt: observed.ObservedAt.UTC().Format(time.RFC3339Nano),
+		ServingAddress: servingAddress,
 	}
 	if packet.Phase == confirmPhase {
 		reply.Flush = &wireFlush{
@@ -252,9 +266,25 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 	return reply, true
 }
 
-func (o *walOwner) observeStream(ctx context.Context, admission Admission) (StreamObservation, bool) {
+// A changed address always requires the full placement proof, including when
+// the serving IP has returned to the one recorded at Helm installation.
+type kindAddressObserver interface {
+	observeKindAddress(context.Context, Admission, string) ([]StreamObservation, error)
+}
+
+func (o *walOwner) observeStream(ctx context.Context, published, admission Admission) (StreamObservation, bool) {
 	started := time.Now()
-	observations, err := o.observer.ObserveStreams(ctx, admission)
+	var observations []StreamObservation
+	var err error
+	if published != admission {
+		observer, ok := o.observer.(kindAddressObserver)
+		if !ok {
+			return StreamObservation{}, false
+		}
+		observations, err = observer.observeKindAddress(ctx, admission, published.Primary.ServerAddress)
+	} else {
+		observations, err = o.observer.ObserveStreams(ctx, admission)
+	}
 	if err != nil || verificationExpired(ctx) || len(observations) != 1 ||
 		!observations[0].proves(admission, started, time.Now()) {
 		return StreamObservation{}, false
@@ -263,7 +293,7 @@ func (o *walOwner) observeStream(ctx context.Context, admission Admission) (Stre
 }
 
 // awaitFlush keeps the original boundary and waits only on a proven lagging sender.
-func (o *walOwner) awaitFlush(ctx context.Context, admission Admission, observed StreamObservation, boundary uint64) (StreamObservation, bool) {
+func (o *walOwner) awaitFlush(ctx context.Context, admission, observationAdmission Admission, observed StreamObservation, boundary uint64) (StreamObservation, bool) {
 	flush := parseLSN(observed.FlushLSN)
 	if flush >= boundary {
 		return observed, true
@@ -291,7 +321,7 @@ func (o *walOwner) awaitFlush(ctx context.Context, admission Admission, observed
 		if !ok || current != admission {
 			return StreamObservation{}, false
 		}
-		next, ok := o.observeStream(ctx, admission)
+		next, ok := o.observeStream(ctx, admission, observationAdmission)
 		if !ok || next.SenderPID != observed.SenderPID || !next.SenderStartedAt.Equal(observed.SenderStartedAt) {
 			return StreamObservation{}, false
 		}

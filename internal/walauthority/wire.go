@@ -79,17 +79,21 @@ type wireResponse struct {
 	Phase          string       `json:"phase"`
 	ObservedAt     string       `json:"observedAt"`
 	Approval       wireApproval `json:"approval"`
+	ServingAddress *string      `json:"servingAddress,omitempty"`
 	Flush          *wireFlush   `json:"flush,omitempty"`
 }
 
-// The closed wire format requires every field, including booleans with value false.
-func decodeResponse(raw []byte, phase string) (wireResponse, error) {
+func decodeResponse(raw []byte, phase string, profile Profile) (wireResponse, error) {
 	var response wireResponse
 	keys := []string{"version", "requestId", "installationId", "phase", "observedAt", "approval"}
 	if phase == confirmPhase {
 		keys = append(keys, "flush")
 	}
-	if !utf8.Valid(raw) || decodeObject(raw, &response, keys...) != nil {
+	optionalKey := ""
+	if profile == ProfileKindSingleNode {
+		optionalKey = "servingAddress"
+	}
+	if !utf8.Valid(raw) || decodeObjectWithOptionalKey(raw, &response, optionalKey, keys...) != nil {
 		return wireResponse{}, errInvalidResponse
 	}
 	return response, nil
@@ -117,6 +121,11 @@ func (f *wireFlush) UnmarshalJSON(raw []byte) error {
 }
 
 func decodeObject(raw []byte, dst any, keys ...string) error {
+	return decodeObjectWithOptionalKey(raw, dst, "", keys...)
+}
+
+// Require each listed key once, including booleans with value false.
+func decodeObjectWithOptionalKey(raw []byte, dst any, optionalKey string, keys ...string) error {
 	reader := json.NewDecoder(bytes.NewReader(raw))
 	if token, err := reader.Token(); err != nil || token != json.Delim('{') {
 		return errInvalidResponse
@@ -125,7 +134,8 @@ func decodeObject(raw []byte, dst any, keys ...string) error {
 	for reader.More() {
 		token, err := reader.Token()
 		key, ok := token.(string)
-		if err != nil || !ok || seen[key] || !slices.Contains(keys, key) {
+		optional := optionalKey != "" && key == optionalKey
+		if err != nil || !ok || seen[key] || (!optional && !slices.Contains(keys, key)) {
 			return errInvalidResponse
 		}
 		seen[key] = true
@@ -133,6 +143,9 @@ func decodeObject(raw []byte, dst any, keys ...string) error {
 		if err := reader.Decode(&value); err != nil || bytes.Equal(value, []byte("null")) {
 			return errInvalidResponse
 		}
+	}
+	if optionalKey != "" {
+		delete(seen, optionalKey)
 	}
 	if token, err := reader.Token(); err != nil || token != json.Delim('}') || len(seen) != len(keys) {
 		return errInvalidResponse
@@ -144,6 +157,15 @@ func decodeObject(raw []byte, dst any, keys ...string) error {
 		return errInvalidResponse
 	}
 	return nil
+}
+
+func validKindAddressChange(previous, serving string) bool {
+	return previous != serving && canonicalPodAddress(previous) && canonicalPodAddress(serving)
+}
+
+func canonicalPodAddress(raw string) bool {
+	ip, err := netip.ParseAddr(raw)
+	return err == nil && ip.Zone() == "" && !ip.Is4In6() && ip.IsGlobalUnicast() && ip.String() == raw
 }
 
 func (p wirePrimary) standbyName() string {

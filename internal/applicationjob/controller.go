@@ -32,7 +32,7 @@ var uidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-
 
 type Config struct {
 	Registry     string
-	APIServiceIP string
+	APIEndpoint  string
 	AdapterImage string
 	ToolingImage string
 }
@@ -46,7 +46,7 @@ func New(cfg Config) (*Controller, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	api, err := openKubernetes(cfg.APIServiceIP)
+	api, err := openKubernetes(cfg.APIEndpoint)
 	if err != nil {
 		return nil, err
 	}
@@ -54,10 +54,11 @@ func New(cfg Config) (*Controller, error) {
 }
 
 func (cfg Config) validate() error {
-	ip, err := netip.ParseAddr(cfg.APIServiceIP)
-	if err != nil || ip.String() != cfg.APIServiceIP || ip.IsLoopback() || ip.IsUnspecified() ||
-		ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.Zone() != "" || !applicationpublish.ValidRegistry(cfg.Registry) {
-		return errors.New("invalid application publisher registry or Kubernetes Service pin")
+	endpoint, err := netip.ParseAddrPort(cfg.APIEndpoint)
+	if err != nil || endpoint.String() != cfg.APIEndpoint || endpoint.Port() != 6443 ||
+		!endpoint.Addr().Is4() || !endpoint.Addr().IsPrivate() ||
+		!applicationpublish.ValidRegistry(cfg.Registry) {
+		return errors.New("invalid application publisher registry or Kubernetes API pin")
 	}
 	for _, image := range []string{cfg.AdapterImage, cfg.ToolingImage} {
 		if _, err := spec.ParseImage(image); err != nil {

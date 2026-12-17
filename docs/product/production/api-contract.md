@@ -52,12 +52,14 @@ Iori регистрирует поставляемый `corelib.operation.Operat
 | `EnvironmentService.AssignController` | `POST /environments/{environment_id}:assignController` |
 | `SecretService.List` | `GET /secrets?environmentId=…` |
 | `SecretService.Create` | `POST /secrets` |
+| `SecretService.ConfirmRegistration` | `POST /secrets/{item_id}:confirmRegistration` |
 | `SecretService.Get` | `GET /secrets/{secret_id}` |
 | `SecretService.ReadValue` | `POST /secrets/{secret_id}:readValue` |
 | `SecretService.Update` | `PATCH /secrets/{secret_id}` |
 | `SecretService.Delete` | `DELETE /secrets/{secret_id}` |
 | `ConfigService.List` | `GET /configs?environmentId=…` |
 | `ConfigService.Create` | `POST /configs` |
+| `ConfigService.ConfirmRegistration` | `POST /configs/{item_id}:confirmRegistration` |
 | `ConfigService.Get` | `GET /configs/{config_id}` |
 | `ConfigService.Update` | `PATCH /configs/{config_id}` |
 | `ConfigService.Delete` | `DELETE /configs/{config_id}` |
@@ -107,6 +109,7 @@ Iori регистрирует поставляемый `corelib.operation.Operat
 |---|---|
 | `List` | Возвращает страницу метаданных в выбранном окружении. Kaname проверяет область списка и точные права на каждую строку. |
 | `Create` | Записывает первый полный набор ключей и значений в Vault, возвращает `Operation` с ID и версией. Создатель выбирает имя и передаёт ключ идемпотентности. |
+| `ConfirmRegistration` | Исходный создатель под тем же клиентом передаёт `createOperationId`, `kanameSourceVersion` и `Idempotency-Key`. Iori проверяет `admin` на Project, право создания этого типа в Environment, исходную операцию и точную регистрацию в Kaname. Успех возвращает `Operation.response = VaultItemRegistrationReceipt` с областью, ID объекта, ID исходной операции и версией регистрации. |
 | `Get` | Для секрета возвращает только метаданные. Для конфига отдельное право позволяет запросить открытые значения из Vault через `includeValues`. Привязки всегда выбирают явно заданную версию. |
 | `Update` | Условно записывает новый полный набор ключей и значений в Vault по `expectedVersion` и ключу идемпотентности. Ранее сохранённая версия остаётся самостоятельной целью для ссылок. |
 | `Delete` | По `expectedVersion` и ключу отзывает объект для новых деклараций и записывает в Vault отметку о снятии. Если объект указан в желаемой декларации, обслуживает трафик или его использование ещё не исключено, вызов завершается `VAULT_ITEM_IN_USE`. Исторические значения подпадают под политику хранения Vault. |
@@ -115,7 +118,7 @@ Iori регистрирует поставляемый `corelib.operation.Operat
 
 Для CRUD над Vault терминальный успех требует подтверждённой записи версии или отметки о снятии в Vault, затем локальной фиксации метаданных, аудита и квитанции. При потере ответа Iori подтверждает исход по тому же зарезервированному адресу и ключу операции. При временной недоступности клиент повторяет ту же операцию. [Граница записи и повтора](implementation.md)
 
-Пример привязки обычной переменной. Клиент сохраняет конфиг с `values: {"LOG_LEVEL": "info"}` через `ConfigService.Create`. После регистрации объекта в Kaname клиент использует ID и версию из квитанции в декларации.
+Пример привязки обычной переменной. Клиент сохраняет конфиг с `values: {"LOG_LEVEL": "info"}` через `ConfigService.Create`. После регистрации объекта в Kaname и вызова `ConfigService.ConfirmRegistration` клиент использует ID и версию конфига из квитанции `Create` в декларации.
 
 ```json
 {

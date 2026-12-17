@@ -21,8 +21,13 @@ helm install --create-namespace --wait --timeout 5m application-publisher ./appl
 доверенный `IPv4:port`. Сертификат bootstrap-реестра должен содержать этот
 IPv4 в SAN. В `source.caPEM` передаётся открытая цепочка CA для реестра.
 
-Helm сверяет неизменяемый `bao-certificates-trust`, адреса Service Kubernetes
-и Zot и готовые адреса в `default/kubernetes` EndpointSlice. Контроллер
+Установите `iori-kind-identity` в `prt-kaname` до этого релиза. Helm сверяет
+неизменяемые `bao-certificates-trust` и `iori-kind-identity-config`, адреса
+Service Kubernetes и Zot и готовые адреса в `default/kubernetes` EndpointSlice.
+Контроллер обращается к API по адресу шлюза узла `10.244.0.1:6443` с проверкой
+имени `kubernetes.default.svc` и CA кластера. Для этого соединения NetworkPolicy
+разрешает только `10.244.0.1/32` на TCP 6443. Адрес контейнера Docker в
+долгоживущую политику не входит. Контроллер
 доступен Iori API из `prt-iori` по адресу
 `application-publisher.prt-oci-publish.svc.cluster.local:443`. Его ключ
 HTTPS выдаёт cert-manager. Контроллер использует короткоживущее удостоверение

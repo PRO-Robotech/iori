@@ -23,6 +23,19 @@ KIND_HOOK_CHARTS = {
     f"{PREREQUISITES}/helm/acceptance/openbao-0.30.8.tgz": "f796de69de03e0aa7ad9d4c817af325c5e8672c69dafc52598c2283ea451fa64",
     f"{PREREQUISITES}/helm/acceptance/zot-0.1.124.tgz": "33eff390ebf0e71abb9916fbcd1dbd68db84b1c30b17374e2d74d93367f5706f",
 }
+KIND_BUILD_REGISTRY = f"{PREREQUISITES}/kind-build-registry.yaml"
+KIND_BUILD_REGISTRY_TEST = f"{PREREQUISITES}/helm/release-authority/tests/render.py"
+V59_HELM_ADDITIONS = (KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST)
+# The Kind mapping, consumer node image, certificate and Zot service must agree.
+# The Zot chart archive itself is already pinned in KIND_HOOK_CHARTS.
+V59_BUILD_REGISTRY_SHA256 = {
+    KIND_BUILD_REGISTRY: "77181dda3f3c86b2e5ff80144b0f3f14dd93ec2e3771b80467f1e88902498485",
+    f"{PREREQUISITES}/kind-openbao.yaml": "f399f11f078e29422b09fac6dbbadab45c54b04d019c8806f86d810b39b2cb82",
+    f"{PREREQUISITES}/release-zot.yaml": "200ed18454d1e2646adcb2fff11f1fdbe173f6aade31c8d20e5c7ed996fa408a",
+    f"{PREREQUISITES}/helm/release-authority/Chart.yaml": "b0b89d81c689554b56de05f1f266b7b7fe1832e8536c5ac28e337c20ca8632d3",
+    f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "7aeb1981cc415dc1b28cb1078c7c29d3570dc0a4f2eef841b814cfe55062d303",
+    f"{PREREQUISITES}/helm/release-authority/values.yaml": "bb84694faa6e0bf05383112ba5e267260218eb023b419012f786702efb35e2e4",
+}
 V58_HELM_ADDITIONS = (
     *(name for name in KIND_HOOK_CHARTS if "/acceptance/" in name),
     "scripts/build-kind-hook-charts.py",
@@ -116,12 +129,15 @@ def kind_runbook(document, revision, components, version):
         clusters = re.findall(r"`kind create cluster --config kind-openbao\.yaml --name ([a-z0-9][-a-z0-9]*) --wait 180s`", body)
         acceptance = [line for line in body.splitlines()
                       if line.startswith('python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" ')]
-        if len(clusters) != 1 or len(acceptance) != 4:
-            raise ValueError("expected one Kind cluster and four acceptance scenarios")
+        if len(clusters) != 1:
+            raise ValueError("expected one Kind cluster for acceptance")
+        scenarios = ["", " --scenario web", " --scenario promote", " --scenario catalog"]
+        if version >= 59:
+            scenarios.extend([" --scenario account-replay", " --scenario web-update"])
         entry = ('python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" '
                  f'--context kind-{clusters[0]} --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"')
-        if acceptance != [entry + flag for flag in ("", " --scenario web", " --scenario promote", " --scenario catalog")]:
-            raise ValueError("acceptance must use the installed Kind context and all four scenarios")
+        if acceptance != [entry + flag for flag in scenarios]:
+            raise ValueError("acceptance must use the installed Kind context and every ordered scenario")
         for service in ("openbao", "zot"):
             archive, = (name.removeprefix(f"{PREREQUISITES}/") for name in KIND_HOOK_CHARTS
                         if f"/acceptance/{service}-" in name)
@@ -577,6 +593,8 @@ def helm_assets_for_version(version):
         assets = tuple(asset for asset in assets if asset not in V57_HELM_REMOVALS) + V57_HELM_ADDITIONS
     if version >= 58:
         assets += V58_HELM_ADDITIONS
+    if version >= 59:
+        assets += V59_HELM_ADDITIONS
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets

@@ -209,7 +209,7 @@ func (r kindGenesisReader) read(ctx context.Context, c KindWALGenesisInventoryCo
 		return KindWALGenesisInventory{}, fmt.Errorf("Kind WAL genesis topology or placement: %w", ErrInvalidResponse)
 	}
 	node, err := r.get(ctx, "/api/v1/nodes/"+primary.node, "v1", "Node", "", primary.node)
-	if err != nil || !validGenesisNode(node, c, topology, cluster.created) {
+	if err != nil || !validGenesisNode(node, c.NodeUID, topology, cluster.created) {
 		return KindWALGenesisInventory{}, fmt.Errorf("Kind WAL genesis Node: %w", genesisReadError(err))
 	}
 	primaryStorage, primaryProof, err := r.readGenesisStorage(ctx, core, cluster, primary, node, "1")
@@ -380,6 +380,11 @@ func (r kindGenesisReader) readGenesisPod(ctx context.Context, core string, clus
 	if err != nil {
 		return kindGenesisPod{}, err
 	}
+	return decodeGenesisPod(object, cluster, serial, role)
+}
+
+func decodeGenesisPod(object, cluster genesisObject, serial, role string) (kindGenesisPod, error) {
+	name := cluster.name + "-" + serial
 	var spec struct {
 		NodeName                      string
 		HostNetwork, HostPID, HostIPC bool
@@ -477,10 +482,10 @@ func validGenesisDataMount(claimName string, volumes []map[string]json.RawMessag
 	return mounted && environment
 }
 
-func validGenesisNode(node genesisObject, c KindWALGenesisInventoryConfig, topology walauthority.CNPGTopology, clusterCreated time.Time) bool {
+func validGenesisNode(node genesisObject, nodeUID string, topology walauthority.CNPGTopology, clusterCreated time.Time) bool {
 	var spec struct{ ProviderID, PodCIDR string }
 	var status struct{ Conditions []genesisCondition }
-	if node.deleting != nil || node.created.After(clusterCreated) || (c.NodeUID != "" && c.NodeUID != node.uid) ||
+	if node.deleting != nil || node.created.After(clusterCreated) || (nodeUID != "" && nodeUID != node.uid) ||
 		node.labels[kindHostnameLabel] != node.name || json.Unmarshal(node.spec, &spec) != nil ||
 		json.Unmarshal(node.status, &status) != nil || !genesisConditionTrue(status.Conditions, "Ready", "", 0) {
 		return false

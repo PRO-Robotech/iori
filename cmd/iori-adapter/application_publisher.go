@@ -57,7 +57,7 @@ func serveImagePublisher(ctx context.Context) error {
 	}
 	var cfg struct {
 		Registry     string `json:"registry"`
-		APIServiceIP string `json:"apiServiceIp"`
+		APIEndpoint  string `json:"apiEndpoint"`
 		AdapterImage string `json:"adapterImage"`
 		ToolingImage string `json:"toolingImage"`
 	}
@@ -66,7 +66,7 @@ func serveImagePublisher(ctx context.Context) error {
 	if decoder.Decode(&cfg) != nil || decoder.Decode(new(any)) != io.EOF {
 		return errors.New("invalid publisher settings")
 	}
-	controller, err := applicationjob.New(applicationjob.Config{Registry: cfg.Registry, APIServiceIP: cfg.APIServiceIP, AdapterImage: cfg.AdapterImage, ToolingImage: cfg.ToolingImage})
+	controller, err := applicationjob.New(applicationjob.Config{Registry: cfg.Registry, APIEndpoint: cfg.APIEndpoint, AdapterImage: cfg.AdapterImage, ToolingImage: cfg.ToolingImage})
 	if err != nil {
 		return err
 	}

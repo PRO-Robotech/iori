@@ -2,6 +2,7 @@
 """Check the Kind identity hook against the installed API Service contract."""
 
 from copy import deepcopy
+from ipaddress import ip_network
 from pathlib import Path
 import json
 import subprocess
@@ -70,7 +71,7 @@ class KindIdentityRenderTest(unittest.TestCase):
         self.assertNotIn("data", output)
         self.assertNotIn("immutable", output)
         inputs = json.loads(docs["ConfigMap", f"{NAME}-config"]["data"]["config.json"])
-        self.assertEqual((inputs["apiServiceIp"], inputs["apiEndpointIp"], inputs["apiEndpointPort"]), ("10.96.0.1", "172.19.0.2", 6443))
+        self.assertEqual((inputs["apiServiceIp"], inputs["apiEndpointIp"], inputs["apiEndpointPort"]), ("10.96.0.1", "10.244.0.1", 6443))
         self.assertEqual(docs["ClusterRole", NAME]["rules"], [{
             "nonResourceURLs": ["/.well-known/openid-configuration", "/openid/v1/jwks"], "verbs": ["get"],
         }])
@@ -85,7 +86,29 @@ class KindIdentityRenderTest(unittest.TestCase):
         self.assertFalse(pod["automountServiceAccountToken"])
         egress = docs["NetworkPolicy", NAME]["spec"]["egress"]
         self.assertCountEqual([(rule["to"][0]["ipBlock"]["cidr"], rule["ports"][0]["port"]) for rule in egress],
-                              [("10.96.0.1/32", 443), ("172.19.0.2/32", 6443)])
+                              [("10.244.0.1/32", 6443)])
+
+    def test_installation_transport_is_independent_of_the_service_backend(self):
+        config = yaml.safe_load((PREREQUISITES / "kind-openbao.yaml").read_text())
+        self.assertEqual(len(config["nodes"]), 1)
+        node = config["nodes"][0]
+        self.assertEqual(node["role"], "control-plane")
+        pod_subnet = ip_network(config["networking"]["podSubnet"])
+        gateway = str(pod_subnet.network_address + 1)
+        kubeadm = [yaml.safe_load(patch) for patch in node["kubeadmConfigPatches"]]
+        api = next(patch["apiServer"] for patch in kubeadm if patch["kind"] == "ClusterConfiguration")
+        extra_args = {item["name"]: item["value"] for item in api["extraArgs"]}
+        self.assertIn(gateway, api["certSANs"])
+        self.assertNotIn("advertise-address", extra_args)
+        self.assertNotIn("bind-address", extra_args)
+        self.assertEqual(extra_args["service-account-jwks-uri"], f"https://{gateway}:6443/openid/v1/jwks")
+
+        before = self.render()
+        endpoint = self.server.documents[SLICE_PATH]["items"][0]["endpoints"][0]
+        endpoint["addresses"] = ["172.19.0.4"]
+        after = self.render()
+        self.assertEqual(after["ConfigMap", f"{NAME}-config"], before["ConfigMap", f"{NAME}-config"])
+        self.assertEqual(after["NetworkPolicy", NAME], before["NetworkPolicy", NAME])
 
     def test_rejects_federation_overrides_the_kaname_profile_cannot_accept(self):
         self.render("--set-string", "federation.module=some-other-module",

@@ -23,6 +23,8 @@ NAMESPACE = "prt-iori"
 IMAGE = "fixture.test/iori-adapter@sha256:" + "a" * 64
 REVISION = "a" * 40
 UID = "10000000-1234-4234-8234-000000000000"
+WAL_NODE = "iori-control-plane"
+WAL_NODE_UID = "90000000-1234-4234-8234-000000000000"
 KIND_RUNTIME_SECRET = "iori-kind-runtime"
 ADAPTER_CONNECTIONS = "iori-postgres-adapter-connections"
 CONTROLLER_POSTGRES_CERTIFICATE = "tls-iori-controller-to-postgres-client"
@@ -111,11 +113,12 @@ def discovery(group, items):
 def kube_documents():
     docs = {
         "/api": {"kind": "APIVersions", "versions": ["v1"]},
-        "/api/v1": discovery("v1", [(name, kind, True) for name, kind in [
-            ("configmaps", "ConfigMap"), ("secrets", "Secret"), ("services", "Service"),
-            ("serviceaccounts", "ServiceAccount"), ("pods", "Pod"),
-            ("persistentvolumeclaims", "PersistentVolumeClaim"),
-        ]]),
+        "/api/v1": discovery("v1", [
+            ("configmaps", "ConfigMap", True), ("secrets", "Secret", True), ("services", "Service", True),
+            ("serviceaccounts", "ServiceAccount", True), ("pods", "Pod", True),
+            ("persistentvolumeclaims", "PersistentVolumeClaim", True), ("nodes", "Node", False),
+            ("persistentvolumes", "PersistentVolume", False),
+        ]),
         "/version": {"major": "1", "minor": "36", "gitVersion": "v1.36.1"},
         ZOT_CA_PATH: {
             "apiVersion": "v1", "kind": "ConfigMap", "immutable": True,
@@ -493,6 +496,7 @@ class ProxyRenderTests(unittest.TestCase):
             "ValidatingAdmissionPolicyBinding": "validatingadmissionpolicybindings",
             "WALAdmission": "waladmissions", "Cluster": "clusters", "ConfigMap": "configmaps",
             "Pod": "pods", "PersistentVolumeClaim": "persistentvolumeclaims",
+            "Node": "nodes", "PersistentVolume": "persistentvolumes",
             "Service": "services", "Deployment": "deployments", "Secret": "secrets", "Certificate": "certificates",
             "Issuer": "issuers",
         }[kind]
@@ -514,6 +518,54 @@ class ProxyRenderTests(unittest.TestCase):
                          "labels": {"app.kubernetes.io/managed-by": "Helm"}},
             "data": {"proxy-client.ca.crt": "-----BEGIN CERTIFICATE-----\nZml4dHVyZS1jYQ==\n-----END CERTIFICATE-----\n"},
         }, "bao-certificates")
+
+    def install_wal_placement(self, cluster):
+        cluster_name = cluster["metadata"]["name"]
+        cluster_uid = cluster["metadata"]["uid"]
+        self.add_installed_resource("Node", {
+            "apiVersion": "v1", "kind": "Node",
+            "metadata": {"name": WAL_NODE, "uid": WAL_NODE_UID, "labels": {"kubernetes.io/hostname": WAL_NODE}},
+            "spec": {"providerID": f"kind://docker/iori/{WAL_NODE}", "podCIDR": "10.244.0.0/24"},
+            "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+        }, None)
+        for index in (1, 2):
+            name = f"{cluster_name}-{index}"
+            claim_uid = f"{index + 4}0000000-1234-4234-8234-000000000000"
+            volume_name = f"pvc-{claim_uid}"
+            self.add_installed_resource("Pod", {
+                "apiVersion": "v1", "kind": "Pod", "metadata": {
+                    "name": name, "namespace": NAMESPACE, "uid": f"{index + 2}0000000-1234-4234-8234-000000000000",
+                    "labels": {"cnpg.io/cluster": cluster_name},
+                    "ownerReferences": [{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
+                                         "name": cluster_name, "uid": cluster_uid, "controller": True}],
+                },
+                "spec": {"nodeName": WAL_NODE, "volumes": [
+                    {"name": "pgdata", "persistentVolumeClaim": {"claimName": name}},
+                ]},
+                "status": {"phase": "Running", "podIP": f"10.244.0.{index + 1}",
+                           "conditions": [{"type": "Ready", "status": "True"}]},
+            }, None)
+            self.add_installed_resource("PersistentVolumeClaim", {
+                "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+                "metadata": {"name": name, "namespace": NAMESPACE, "uid": claim_uid,
+                             "annotations": {"volume.kubernetes.io/selected-node": WAL_NODE}},
+                "spec": {"volumeName": volume_name}, "status": {"phase": "Bound"},
+            }, None)
+            self.add_installed_resource("PersistentVolume", {
+                "apiVersion": "v1", "kind": "PersistentVolume",
+                "metadata": {"name": volume_name, "uid": f"{index + 6}0000000-1234-4234-8234-000000000000",
+                             "annotations": {"local.path.provisioner/selected-node": WAL_NODE}},
+                "spec": {
+                    "claimRef": {"apiVersion": "v1", "kind": "PersistentVolumeClaim", "name": name,
+                                 "namespace": NAMESPACE, "uid": claim_uid},
+                    "hostPath": {"path": f"/var/local-path-provisioner/{volume_name}_{NAMESPACE}_{name}",
+                                 "type": "DirectoryOrCreate"},
+                    "nodeAffinity": {"required": {"nodeSelectorTerms": [
+                        {"matchExpressions": [{"key": "kubernetes.io/hostname", "operator": "In", "values": [WAL_NODE]}]},
+                    ]}},
+                },
+                "status": {"phase": "Bound"},
+            }, None)
 
     def install_wal_fixture(self, vault=False, workload_contracts=False, workload_guard=False, owner="iori-proxy"):
         wal = {"profile": "kind-single-node", "ownerWorkload": owner}
@@ -585,23 +637,7 @@ class ProxyRenderTests(unittest.TestCase):
         cluster["status"] = {"readyInstances": 2, "currentPrimary": "iori-postgres-1", "targetPrimary": "iori-postgres-1"}
         self.add_installed_resource("Cluster", cluster, "iori-postgres")
         self.add_installed_resource("ConfigMap", intake, "iori-postgres")
-        for index in (1, 2):
-            name = f"iori-postgres-{index}"
-            self.add_installed_resource("Pod", {
-                "apiVersion": "v1", "kind": "Pod", "metadata": {
-                    "name": name, "namespace": NAMESPACE, "uid": f"{index + 2}0000000-1234-4234-8234-000000000000",
-                    "labels": {"cnpg.io/cluster": "iori-postgres"},
-                    "ownerReferences": [{"apiVersion": "postgresql.cnpg.io/v1", "kind": "Cluster",
-                                         "name": "iori-postgres", "uid": cluster_uid, "controller": True}],
-                },
-                "spec": {"nodeName": "iori-control-plane"},
-                "status": {"phase": "Running", "podIP": f"10.244.0.{index + 1}",
-                           "conditions": [{"type": "Ready", "status": "True"}]},
-            }, None)
-            self.add_installed_resource("PersistentVolumeClaim", {
-                "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": name, "namespace": NAMESPACE},
-                "spec": {"volumeName": f"pvc-original-{index}"}, "status": {"phase": "Bound"},
-            }, None)
+        self.install_wal_placement(cluster)
 
         values = provider_values()
         values["routeReference"]["enabled"] = False
@@ -958,8 +994,28 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertEqual(refs("genesis-material", "configMap")[material], [{"key": "genesis.json", "path": "config.json"}])
         self.assertTrue(docs["ConfigMap", material]["immutable"])
         self.assertEqual(set(docs["ConfigMap", material]["data"]), {"config.json", "genesis.json"})
-        self.assertEqual(json.loads(docs["ConfigMap", material]["data"]["config.json"])["callerUri"],
-                         values["walOwner"]["callerUri"])
+        owner_config = json.loads(docs["ConfigMap", material]["data"]["config.json"])
+        self.assertEqual(owner_config["callerUri"], values["walOwner"]["callerUri"])
+        primary_claim_uid = "50000000-1234-4234-8234-000000000000"
+        standby_claim_uid = "60000000-1234-4234-8234-000000000000"
+        volume_names = [f"pvc-{primary_claim_uid}", f"pvc-{standby_claim_uid}"]
+        self.assertEqual(owner_config["postgres"]["kindPlacement"], {
+            "nodeName": WAL_NODE, "nodeUid": WAL_NODE_UID,
+            "primary": {"claimUid": primary_claim_uid, "volumeName": volume_names[0],
+                        "volumeUid": "70000000-1234-4234-8234-000000000000"},
+            "standby": {"claimUid": standby_claim_uid, "volumeName": volume_names[1],
+                        "volumeUid": "80000000-1234-4234-8234-000000000000"},
+        })
+        self.assertEqual(docs["ClusterRole", name]["rules"], [
+            {"apiGroups": [""], "resources": ["nodes"], "resourceNames": [WAL_NODE], "verbs": ["get"]},
+            {"apiGroups": [""], "resources": ["persistentvolumes"], "resourceNames": volume_names, "verbs": ["get"]},
+        ])
+        claim_collection = f"/api/v1/namespaces/{NAMESPACE}/persistentvolumeclaims"
+        self.assertEqual({path for path in self.server.requests
+                          if path.startswith(("/api/v1/nodes", "/api/v1/persistentvolumes", claim_collection))}, {
+            f"/api/v1/nodes/{WAL_NODE}", *(f"/api/v1/persistentvolumes/{volume}" for volume in volume_names),
+            f"{claim_collection}/iori-postgres-1", f"{claim_collection}/iori-postgres-2",
+        })
 
         for field, supplied in (("materialFiles", {"tls.key": "fixture-private-input"}),
                                 ("materialBinaryFiles", {"tls.key": "Zml4dHVyZQ=="}), ("materialFiles", [])):
@@ -970,6 +1026,53 @@ class ProxyRenderTests(unittest.TestCase):
 
         self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/bao-certificates-trust"]["immutable"] = False
         self.render(values, release=name, expected="requires immutable prt-iori/bao-certificates-trust")
+
+    def test_kind_wal_owner_requires_exact_live_placement(self):
+        release = "iori-wal-owner"
+        fixture_values, _, _, _ = self.install_wal_fixture(owner=release)
+        values = {key: fixture_values[key] for key in ("walOwner", "walAdmission", "postgresql")}
+        core = f"/api/v1/namespaces/{NAMESPACE}"
+        node = f"/api/v1/nodes/{WAL_NODE}"
+        pod = f"{core}/pods/iori-postgres-2"
+        claim = f"{core}/persistentvolumeclaims/iori-postgres-2"
+        volume = "/api/v1/persistentvolumes/pvc-60000000-1234-4234-8234-000000000000"
+        deleted = "2026-01-02T03:04:05Z"
+        for case, path, field, replacement, expected in (
+            ("missing node", node, (), None, "requires its live Node"),
+            ("wrong node name", node, ("metadata", "name"), "other-control-plane", "requires its live Node"),
+            ("malformed node UID", node, ("metadata", "uid"), "invalid", "requires its live Node"),
+            ("deleting node", node, ("metadata", "deletionTimestamp"), deleted, "requires its live Node"),
+            ("foreign node provider", node, ("spec", "providerID"), "other://iori", "ready Kind control-plane Node"),
+            ("different pod node", pod, ("spec", "nodeName"), "other-control-plane", "same Kind node"),
+            ("wrong pod claim", pod, ("spec", "volumes"), [], "requires its exact pgdata claim"),
+            ("missing claim", claim, (), None, "requires its live PersistentVolumeClaim"),
+            ("deleting claim", claim, ("metadata", "deletionTimestamp"), deleted, "requires its live PersistentVolumeClaim"),
+            ("unbound claim", claim, ("status", "phase"), "Pending", "requires its own bound claim"),
+            ("arbitrary volume name", claim, ("spec", "volumeName"), "other-volume", "requires its own bound claim"),
+            ("missing volume", volume, (), None, "requires its live PersistentVolume"),
+            ("deleting volume", volume, ("metadata", "deletionTimestamp"), deleted, "requires its live PersistentVolume"),
+            ("foreign claim reference", volume, ("spec", "claimRef", "namespace"), "other",
+             "requires the exact bound Kind volume and claim reference"),
+            ("stale claim UID", volume, ("spec", "claimRef", "uid"), UID,
+             "requires the exact bound Kind volume and claim reference"),
+            ("wrong affinity", volume, ("spec", "nodeAffinity"), {},
+             "requires the exact bound Kind volume and claim reference"),
+            ("reused volume UID", volume, ("metadata", "uid"), "70000000-1234-4234-8234-000000000000",
+             "requires distinct Kubernetes identities"),
+        ):
+            with self.subTest(case=case):
+                original = self.server.documents.pop(path)
+                try:
+                    if field:
+                        self.server.documents[path] = changed = deepcopy(original)
+                        for key in field[:-1]:
+                            changed = changed[key]
+                        changed[field[-1]] = replacement
+                    self.render(values, release=release, expected=expected)
+                finally:
+                    self.server.documents[path] = original
+
+        self.render(values, release=release, upgrade=True, expected="install the Kind WAL owner")
 
     def enable_fence_profile(self, values):
         from bao_materials import PUBLIC_PINS

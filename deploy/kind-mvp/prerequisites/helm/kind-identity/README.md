@@ -33,11 +33,13 @@ helm install kaname "$prerequisites/helm/kaname-installation-0.1.13.tgz" \
 bootstrap PEM поступает из `prt-kaname/bao-certificates-public`, а CA
 публикует `prt-kaname/bao-certificates-trust`.
 
-Post-install Job `iori-kind-identity` читает публичный RSA-ключ по HTTPS из
-`default/kubernetes` с помощью временного проецируемого токена своего
-ServiceAccount. Он проверяет issuer
-`https://kubernetes.default.svc.cluster.local`, адрес JWKS единственного
-готового backend и совпадение `kid` с SHA-256 SPKI. Профиль связывает
+Post-install Job `iori-kind-identity` подключается к API по HTTPS на
+`10.244.0.1:6443` через локальный шлюз kindnet. Он использует временный
+проецируемый токен ServiceAccount и CA кластера. Job проверяет issuer
+`https://kubernetes.default.svc.cluster.local`, опубликованный адрес JWKS
+`https://10.244.0.1:6443/openid/v1/jwks` и совпадение `kid` с SHA-256 SPKI.
+Чарт проверяет готовность одного backend `default/kubernetes` при установке.
+Правило egress разрешает Job только TCP `10.244.0.1:6443`. Профиль связывает
 `system:serviceaccount:prt-iori:iori-controller` с аккаунтом
 `acc1a18042d81fb438d6`, модулем `iori-controller-installation`,
 учётной записью Kaname `kacho-iori-controller` и аудиторией

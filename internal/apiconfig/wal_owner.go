@@ -60,11 +60,12 @@ type walQuorumEndpoint struct {
 }
 
 type walOwnerPostgres struct {
-	MaxReplyAge                    Duration                   `json:"maxReplyAge"`
-	Peers                          map[string]walPeer         `json:"peers"`
-	CNPG                           *walauthority.CNPGTopology `json:"cnpg,omitempty"`
-	CNPGServerCertificateFile      string                     `json:"cnpgServerCertificateFile,omitempty"`
-	CNPGReplicationCertificateFile string                     `json:"cnpgReplicationCertificateFile,omitempty"`
+	MaxReplyAge                    Duration                        `json:"maxReplyAge"`
+	Peers                          map[string]walPeer              `json:"peers"`
+	CNPG                           *walauthority.CNPGTopology      `json:"cnpg,omitempty"`
+	KindPlacement                  *walauthority.KindCNPGPlacement `json:"kindPlacement,omitempty"`
+	CNPGServerCertificateFile      string                          `json:"cnpgServerCertificateFile,omitempty"`
+	CNPGReplicationCertificateFile string                          `json:"cnpgReplicationCertificateFile,omitempty"`
 }
 
 type walPeer struct {
@@ -213,6 +214,10 @@ func (q walOwnerQuorum) etcdConfig(installationID string) (walauthority.EtcdConf
 
 func (p walOwnerPostgres) open(ctx context.Context, admission walOwnerAdmissionReader, profile walauthority.Profile) (*walauthority.PostgresObserver, error) {
 	useCNPGCertificates := p.CNPGServerCertificateFile != "" || p.CNPGReplicationCertificateFile != ""
+	if p.KindPlacement != nil && (profile != walauthority.ProfileKindSingleNode || !useCNPGCertificates ||
+		p.CNPG == nil || !p.KindPlacement.Valid()) {
+		return nil, errors.New("Kind WAL address recovery requires pinned CNPG placement and projected certificates")
+	}
 	var pins walauthority.KindCNPGCertificatePins
 	if useCNPGCertificates {
 		if profile != walauthority.ProfileKindSingleNode || p.CNPG == nil || !p.CNPG.Valid() {
@@ -254,6 +259,13 @@ func (p walOwnerPostgres) open(ctx context.Context, admission walOwnerAdmissionR
 		reader, ok := admission.(walauthority.CNPGTopologyReader)
 		if !ok {
 			return nil, errors.New("CNPG PostgreSQL observation requires Kubernetes WAL admission")
+		}
+		if p.KindPlacement != nil {
+			resolver, ok := reader.(walauthority.KindCNPGTopologyReader)
+			if !ok {
+				return nil, errors.New("Kind WAL recovery requires a live placement reader")
+			}
+			return walauthority.NewKindCNPGPostgresObserver(ctx, peers, p.MaxReplyAge.Value(), *p.CNPG, *p.KindPlacement, resolver)
 		}
 		return walauthority.NewCNPGPostgresObserverForProfile(ctx, peers, p.MaxReplyAge.Value(), *p.CNPG, reader, profile)
 	}
