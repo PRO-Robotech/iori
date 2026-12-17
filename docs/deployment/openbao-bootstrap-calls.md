@@ -12,6 +12,10 @@
 
 Kubernetes посылает новый запрос `POST` с объектом `AdmissionReview`. Поле `request.userInfo` описывает инициатора исходной операции. Например, Deployment отправляет контроллер Iori, а Pod для его ReplicaSet обычно создаёт контроллер Kubernetes. Токен исходного запроса в `userInfo` не передаётся. Сведения об инициаторе можно использовать после проверки отправителя самого AdmissionReview.
 
+Для исходящего запроса из Pod контроллера Kubernetes проверяет [токен ServiceAccount](https://kubernetes.io/docs/concepts/security/service-accounts/). В обратном направлении у API-сервера отдельное соединение. На [слушателе вебхука](../../internal/apiconfig/owner_listener.go) сначала проверяется клиентская цепочка TLS. Затем [обработчик](../../internal/apiconfig/launch_admission.go) сверяет срок и точный URI удостоверения API-сервера. Это позволяет доверять `request.userInfo` при записи решения о допуске. Пользовательский API Iori в этом обмене не участвует.
+
+[Проверка через локальный HTTPS](../../internal/apiconfig/native_create_transport_unix_test.go) использует штатные настройки TLS и обработчик контроллера с тестовым CA. Заголовок `Authorization: Bearer …` без клиентского сертификата не попадает в HTTP-обработчик. Сертификат того же CA с чужим URI приводит к HTTP 403. Сертификат с ожидаемым URI позволяет начать разбор `AdmissionReview` без Bearer-токена. Это ещё не разрешение операции. Например, на пустой объект `{}` парсер отвечает HTTP 400.
+
 Обработчики и их действия определены в [регистрации маршрутов](../../internal/apiconfig/native_create_admission.go) и [чарте контроллера](../../deploy/iori/templates/assignment-controller.yaml).
 
 | Путь | Действие |
