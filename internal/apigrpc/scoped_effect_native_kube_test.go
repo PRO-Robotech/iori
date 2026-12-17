@@ -9,6 +9,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -210,16 +211,106 @@ func (f *scopedEffectNativeKube) Requests() []scopedEffectNativeKubeRequest {
 func (f *scopedEffectNativeKube) AssertReadOrder(t *testing.T, after int) {
 	t.Helper()
 	all := f.Requests()
-	want := []string{f.namespacePath, f.serviceAccountPath, f.deploymentPath, f.serviceAccountPath, f.namespacePath}
-	if after < 0 || after > len(all) || len(all)-after != len(want) {
-		t.Fatalf("native Effect GETs: have %d requests after index %d, want one five-GET read", len(all), after)
+	if after < 0 || after > len(all) {
+		t.Fatalf("native Effect GETs: invalid offset %d for %d requests", after, len(all))
 	}
-	for i, request := range all[after:] {
-		if request.Role != "effect" || request.Method != http.MethodGet || request.Path != want[i] || request.Status != http.StatusOK || request.AuditID == "" {
-			t.Fatalf("native Effect GET %d: got %s %s status %d with audit ID present=%t, want GET %s status 200",
-				i+1, request.Method, request.Path, request.Status, request.AuditID != "", want[i])
+	f.assertPhysicalReads(t, all[after:], 1, false)
+}
+
+func (f *scopedEffectNativeKube) assertPhysicalReads(t *testing.T, requests []scopedEffectNativeKubeRequest, effects int, profile bool) {
+	t.Helper()
+	if err := f.checkPhysicalReads(requests, effects, profile); err != nil {
+		t.Fatal(err)
+	}
+	for i, request := range requests {
+		suffix := ""
+		if request.Role == "profile" {
+			suffix = " role=profile"
 		}
-		t.Logf("native Effect GET %d %s status=%d auditID=%s", i+1, request.Path, request.Status, request.AuditID)
+		t.Logf("native Effect GET %d %s status=%d auditID=%s%s", i+1, request.Path, request.Status, request.AuditID, suffix)
+	}
+}
+
+func (f *scopedEffectNativeKube) checkPhysicalReads(requests []scopedEffectNativeKubeRequest, effects int, profile bool) error {
+	n, sa := f.namespacePath, f.serviceAccountPath
+	want := slices.Repeat([]string{n, sa, f.deploymentPath, sa, n}, effects)
+	effectEnd := len(want)
+	if profile {
+		want = append(want, n, sa, n)
+	}
+	if len(requests) != len(want) {
+		return fmt.Errorf("native observation issued %d Kubernetes requests, want %d", len(requests), len(want))
+	}
+	// verifyOpeningIdentity waits for both GETs in parallel. The relay records
+	// completion order. Only the first two paths of each Effect may swap.
+	for start := 0; start < effectEnd; start += 5 {
+		if requests[start].Path == sa {
+			want[start], want[start+1] = sa, n
+		}
+	}
+	seen := make(map[string]bool, len(requests))
+	for i, request := range requests {
+		role := "effect"
+		if i >= effectEnd {
+			role = "profile"
+		}
+		if request.Role != role || request.Method != http.MethodGet || request.Path != want[i] ||
+			request.Status != http.StatusOK || request.AuditID == "" || seen[request.AuditID] {
+			return fmt.Errorf("unexpected native Kubernetes request %d: %+v, want %s GET %s with status 200 and a fresh audit ID", i+1, request, role, want[i])
+		}
+		seen[request.AuditID] = true
+	}
+	return nil
+}
+
+func TestNativeObservationReadOrder(t *testing.T) {
+	f := scopedEffectNativeKube{namespacePath: "/namespace", serviceAccountPath: "/sa", deploymentPath: "/deployment"}
+	var records []scopedEffectNativeKubeRequest
+	for i, path := range []string{"/sa", "/namespace", "/deployment", "/sa", "/namespace",
+		"/namespace", "/sa", "/deployment", "/sa", "/namespace", "/namespace", "/sa", "/namespace"} {
+		role := "effect"
+		if i >= 10 {
+			role = "profile"
+		}
+		records = append(records, scopedEffectNativeKubeRequest{Role: role, Method: http.MethodGet, Path: path, Status: http.StatusOK, AuditID: strconv.Itoa(i + 1)})
+	}
+	for _, swapFirst := range []bool{false, true} {
+		for _, swapSecond := range []bool{false, true} {
+			reads := slices.Clone(records)
+			if swapFirst {
+				reads[0], reads[1] = reads[1], reads[0]
+			}
+			if swapSecond {
+				reads[5], reads[6] = reads[6], reads[5]
+			}
+			for _, span := range []int{5, 10, 13} {
+				if err := f.checkPhysicalReads(reads[:span], span/5, span == 13); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	}
+	for name, change := range map[string]func([]scopedEffectNativeKubeRequest){
+		"duplicate opening":    func(r []scopedEffectNativeKubeRequest) { r[1].Path = r[0].Path },
+		"premature deployment": func(r []scopedEffectNativeKubeRequest) { r[6], r[7] = r[7], r[6] },
+		"reordered closing":    func(r []scopedEffectNativeKubeRequest) { r[3], r[4] = r[4], r[3] },
+		"reordered profile":    func(r []scopedEffectNativeKubeRequest) { r[10], r[11] = r[11], r[10] },
+		"wrong subject":        func(r []scopedEffectNativeKubeRequest) { r[11].Role = "effect" },
+		"wrong verb":           func(r []scopedEffectNativeKubeRequest) { r[0].Method = http.MethodPost },
+		"failed check":         func(r []scopedEffectNativeKubeRequest) { r[4].Status = http.StatusForbidden },
+		"missing audit":        func(r []scopedEffectNativeKubeRequest) { r[6].AuditID = "" },
+		"duplicate audit":      func(r []scopedEffectNativeKubeRequest) { r[9].AuditID = r[0].AuditID },
+	} {
+		t.Run(name, func(t *testing.T) {
+			reads := slices.Clone(records)
+			change(reads)
+			if f.checkPhysicalReads(reads, 2, true) == nil {
+				t.Fatal("accepted an invalid observation")
+			}
+		})
+	}
+	if f.checkPhysicalReads(records[:12], 2, true) == nil || f.checkPhysicalReads(records, 2, false) == nil {
+		t.Fatal("accepted an incomplete or extra observation")
 	}
 }
 

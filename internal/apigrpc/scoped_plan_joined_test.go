@@ -428,7 +428,7 @@ func testJoinedScopedPlanNative(t *testing.T, includeProfile bool) {
 	if finish.QuotaDebits-counters.QuotaDebits != 2 || finish.EffectChecks-counters.EffectChecks != 4 || finish.DeniedChecks != counters.DeniedChecks {
 		t.Fatalf("unexpected Guard quota or Effect authorization totals: before %+v, after %+v", counters, finish)
 	}
-	assertJoinedPlanPhysicalReads(t, kube, includeProfile)
+	kube.assertPhysicalReads(t, kube.Requests(), 2, includeProfile)
 	t.Log("native Plan approval under its restricted PostgreSQL login; two physical K3s reads and a single confirmed etcd seal")
 	if includeProfile {
 		t.Log("native Profile claimed the accepted closing Effect predecessor before reading Namespace and ServiceAccount identity")
@@ -448,29 +448,6 @@ func (j joinedPlanJournal) ClaimAfterAcceptance(ctx context.Context, window wala
 		}
 	}
 	return claim, err
-}
-
-func assertJoinedPlanPhysicalReads(t *testing.T, kube *scopedEffectNativeKube, includeProfile bool) {
-	t.Helper()
-	requests := kube.Requests()
-	effect := []string{kube.namespacePath, kube.serviceAccountPath, kube.deploymentPath, kube.serviceAccountPath, kube.namespacePath}
-	want := append(append([]string(nil), effect...), effect...)
-	if includeProfile {
-		want = append(want, kube.namespacePath, kube.serviceAccountPath, kube.namespacePath)
-	}
-	if len(requests) != len(want) {
-		t.Fatalf("native observation issued %d Kubernetes requests, want %d", len(requests), len(want))
-	}
-	for i, request := range requests {
-		role, suffix := "effect", ""
-		if i >= 2*len(effect) {
-			role, suffix = "profile", " role=profile"
-		}
-		if request.Role != role || request.Method != http.MethodGet || request.Path != want[i] || request.Status != http.StatusOK || request.AuditID == "" {
-			t.Fatalf("unexpected native Kubernetes request %d: %+v", i+1, request)
-		}
-		t.Logf("native Effect GET %d %s status=%d auditID=%s%s", i+1, request.Path, request.Status, request.AuditID, suffix)
-	}
 }
 
 func joinedPlanReceiptPair(t *testing.T, owner workloadobservation.ReceiptOwner, keyID string, seed byte) (*workloadobservation.OwnerReceiptSigner, *workloadobservation.OwnerReceiptVerifier) {
