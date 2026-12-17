@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `83fcf8dd`
+## Состояние поставки
 
-Пакет v59 собран из `83fcf8dd1a379eff5e311716913bbd8d14404e29`. SHA-256 файла `SHA256SUMS` равен `9f4d5d183c1ff7b68137211064f58aacf6113011acf14f8f586e76300cc3e32e`. Ведомость содержит 553 файла. Сверены 43 установленных релиза, восемь тестов Helm и [шесть сценариев из Pod admin](#чистый-kind-с-пакетом-83fcf8dd). Публичный HTTPS приложения и заказ прикладной БД остаются открытыми. После последней установки разрешена только приёмка.
+Профиль пакета v59 предназначен для новой приёмки. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -86,7 +86,7 @@
 
 ## Последовательность установки
 
-Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao50-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
+Рабочий каталог — `deploy/kind-mvp/prerequisites` распакованного пакета. Для создания чистого Kind используйте команду `kind create cluster --config kind-openbao.yaml --name iori-bao52-01a27eab --wait 180s` с отдельным kubeconfig. Сверьте контекст с именем нового кластера. Дальнейшее развёртывание состоит исключительно из установок Helm. Дождитесь успешного завершения каждой команды. В профилях Envoy, Kaname и Iori задание `bao-agent-keys` начинает работу при появлении первой реплики. Следующий релиз устанавливается после возврата `helm install --wait` без отдельного ожидания Job.
 
 ```sh
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -f cert-manager-kind.yaml -n prt-cert-manager
@@ -155,6 +155,23 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 
 В профиль входят 25 клиентских, 4 серверных сертификата и 4 ключа подписи. Клиент репликации PostgreSQL выделен отдельно. Для OpenBao чтение метаданных и проверка профиля имеют разные политики. Для функций D5 и отдельных владельцев контроллера нужен профиль сертификатов `full` при создании стенда. В нативном Kind слушатель проверки проекции работает в `iori-proxy` при обоих профилях сертификатов. В `prt-observability` чарт `bao-certificates` заказывает `tls-victoria-operator-webhook-server` у `Issuer/bao-victoria-webhook`. Штатный VictoriaMetrics Operator читает прежний Secret `iori-victoria-operator-validation`. Сервер валидации включён через `extraArgs`, а его 27 правил задаются через `extraObjects` по CRD из того же архива. Имена Secret для штатных потребителей заданы в `spec.secretName`.
 
+## Какие Pod остаются после установки
+
+Сверяйте имя владельца и namespace. Суффикс имени Pod меняется при его замене. Для Deployment и DaemonSet требуется готовность. Установочные Job должны завершиться с условием `Complete`. У их Pod нормальный результат `Succeeded`, даже когда в колонке `READY` стоит `0/1`.
+
+| Namespace | Владелец Pod | Что проверять |
+|---|---|---|
+| `prt-openbao` | Deployment `openbao-platform-controller` | После успешной сверки раз в 30 секунд проверяет KV, обязательную проверку версии при записи и роли Kubernetes Auth. Восстанавливает только отсутствующие пары ролей инициализации и чтения для Envoy, Kaname и Iori. При расхождении существующей роли снимает готовность. |
+| `prt-openbao` | DaemonSet `iori-kind-admission-client` | На узле управления Kind обновляет клиентский сертификат и ключ для вызова вебхука Iori из kube-apiserver. Вебхук проверяет операции с управляемыми ресурсами Kubernetes. |
+| `prt-oci-publish` | Deployment `application-publisher` | При импорте OCI по запросу API запускает и отслеживает отдельный Job. Тот переносит образ по закреплённому дайджесту в репозиторий приложения в Zot, сверяет манифест, подписывает и проверяет подпись. |
+| `prt-openbao` | Job `openbao-authorization-controller` | После регистрации клиента `vault` сверяет его идентификатор и настройки доверия, активирует роль входа пользователя по JWT Kaname в OpenBao и публикует открытый профиль для контроллера политик. |
+| `prt-envoy`, `prt-kaname`, `prt-iori` | По одному Job `bao-agent-keys` | В каждой области первый Pod инициализирует недостающие ключи через OpenBao Agent. Второй Pod входит заново и проверяет существующие записи без смены версии. Ожидается `2/2` последовательных завершения каждого Job. |
+| `prt-iori` | Job `iori-api-oauth-primary` | Регистрирует или проверяет клиент Kaname для запросов к API Iori. |
+| `prt-iori` | Job `iori-api-oauth-registration` | Регистрирует или проверяет клиент для работы с Kaname при регистрации ресурсов и назначении прав. |
+| `prt-iori` | Job `iori-api-oauth-vault` | Регистрирует или проверяет клиент для работы пользователя с секретами и конфигурациями через OpenBao. |
+
+Три OAuth-клиента разделены по получателю токена (`aud`). Клиентские секреты сохраняются через Agent в OpenBao. В Kubernetes публикуются открытые квитанции регистрации. Ключи `bao-agent-keys` тоже различаются по получателю. Kaname защищает ими JWKS, второй фактор и почтовые коды, Envoy использует HMAC для OIDC, Iori защищает сессии CLI, курсоры, предусловия операций и сведения о запросах к хранилищу. При масштабировании пользовательского приложения эти установочные Job повторно не запускаются.
+
 ## Приёмка чартов
 
 После последнего install в контексте этого Kind выполните `helm test openbao -n prt-openbao`, `helm test zot -n prt-zot` и `helm test iori-kyverno -n prt-kyverno`. Должны успешно завершиться все восемь проверок. Пять тестов Kyverno поставляет исходный чарт.
@@ -166,12 +183,12 @@ helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori
 После установки сохраните текущий контекст этого Kind. `IORI_PACKAGE` указывает на корень того же распакованного пакета. Порт 48123 локального компьютера нужен для обратного вызова OAuth. Требуются Linux, Python 3.10+, Helm и kubectl. Проверка запускается без прав на изменение конфигурации стенда. Ей нужны чтение статуса релизов, публичных ConfigMap, Deployment, установочных Job, Pod и вывода тестового контейнера, а также перенаправление портов на loopback. Доступ к истории Helm выдавайте только оператору приёмки. Сценарий создаёт нового пользователя и тестовые ресурсы через опубликованные API. Данные остаются в изолированном кластере.
 
 ```sh
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario account-replay
-python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao50-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web-update
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao52-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao52-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao52-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario promote
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao52-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario catalog
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao52-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario account-replay
+python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context kind-iori-bao52-01a27eab --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY" --scenario web-update
 ```
 
 До регистрации [сценарий](../../deploy/iori/tests/accept_openbao_kind.py) сверяет состав, первую ревизию и статус 43 релизов. Отдельно он ждёт до трёх минут завершения семи установочных Job. У `bao-agent-keys` в `prt-envoy`, `prt-kaname` и `prt-iori` должно быть по два успешных завершения. Три Job `iori-api-oauth-*` в `prt-iori` и `openbao-authorization-controller` в `prt-openbao` должны завершиться по одному разу. Проверяются владелец Helm, неизменность UID за время ожидания и условие `Complete`. При `Failed` или `FailureTarget` проверка останавливается. Статус Helm `deployed` сам по себе не подтверждает выполнение Job.

@@ -4,9 +4,13 @@
 package assignmentcontroller
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
+	"maps"
 	"slices"
 	"testing"
 	"testing/synctest"
@@ -133,6 +137,38 @@ func TestRunInstallationAdvancesChangedTargetWithBoundedAdditionalListing(t *tes
 				}
 			})
 		})
+	}
+}
+
+func TestInstallationTimingMeasuresListingAndAttemptSeparately(t *testing.T) {
+	var log bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&log, nil)))
+	defer slog.SetDefault(previous)
+	synctest.Test(t, func(t *testing.T) {
+		listed := time.Now()
+		controller := pollTestController(nil, func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+			time.Sleep(2 * time.Second)
+			return nil, errors.New("sensitive error body")
+		})
+		target := targetCandidate{listedAt: listed, summary: pollTestRow(1, 3)}
+		enrollment := Enrollment{Address: target.address()}
+		time.Sleep(7 * time.Second)
+		controller.attemptInstallationTarget(t.Context(), time.Second, enrolledTarget{target, enrollment}, true, func(Event) {})
+	})
+	var got map[string]any
+	if err := json.Unmarshal(log.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	delete(got, slog.TimeKey)
+	want := map[string]any{
+		slog.LevelKey: "INFO", slog.MessageKey: "installation target timing",
+		"environment":       pollTestRow(1, 3).GetAddress().GetEnvironmentId(),
+		"listed_generation": float64(1), "listed_revision": float64(3), "priority": true,
+		"listed_to_start_ms": float64(7000), "reconcile_ms": float64(2000), "ready_report_accepted": false,
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("unexpected controller timing fields: %v", got)
 	}
 }
 

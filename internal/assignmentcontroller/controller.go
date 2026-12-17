@@ -292,6 +292,7 @@ type projectTargets struct {
 }
 
 type targetCandidate struct {
+	listedAt   time.Time
 	enrollment Enrollment
 	summary    *ioriv1.ControllerTargetSummary
 	foreign    bool
@@ -370,6 +371,7 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 			onError(Event{Address: scope, Err: err})
 			break
 		}
+		listedAt := time.Now()
 		var outsideAccount string
 		matchedAccount := false
 		for _, candidate := range page.GetTargets() {
@@ -382,7 +384,7 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 					outsideAccount = address.AccountID
 					continue
 				}
-				discovered := targetCandidate{summary: candidate, foreign: true}
+				discovered := targetCandidate{listedAt: listedAt, summary: candidate, foreign: true}
 				if err := visit(discovered); err != nil {
 					onError(discovered.failure(err))
 					continue
@@ -409,7 +411,7 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 				continue
 			}
 			seen[address.EnvironmentID] = true
-			discovered := targetCandidate{enrollment: enrollment, summary: candidate}
+			discovered := targetCandidate{listedAt: listedAt, enrollment: enrollment, summary: candidate}
 			if err := visit(discovered); err != nil {
 				onError(discovered.failure(err))
 			}
