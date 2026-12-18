@@ -117,7 +117,7 @@ true
   {{- fail "vaultProjection requires a fresh Helm install and runs a persistent reconciler without schedule or suspend" -}}
 {{- end -}}
 {{- $clusterName := .Values.postgresql.name -}}
-{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName -}}
+{{- $cluster := include "iori.kindDatabaseDefinition" . | mustFromJson -}}
 {{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
 {{- if not (and $cluster (not $cluster.metadata.deletionTimestamp)
                  (has (dict "name" "iori-vault-projection-ledger-init" "key" "journal.sql") $dbRefs)) -}}
@@ -238,7 +238,7 @@ true
     {{- if hasKey . "registry" -}}
       {{- fail "Helm supplies nativeWorkloads.registry for the Kind Vault projection" -}}
     {{- end -}}
-    {{- $zot = include "iori.nativeZotRegistry" (dict "mount" $mount "namespace" $.Release.Namespace) | fromJson -}}
+    {{- $zot = include "iori.nativeZotRegistry" (dict "root" $ "mount" $mount "namespace" $.Release.Namespace) | fromJson -}}
     {{- include "iori.checkNativeZotMaterialPath" (dict "value" $config "tokenFile" $zot.config.bearerTokenFile) -}}
     {{- $_ := set . "registry" $zot.config -}}
   {{- else if regexMatch `^https://zot\.prt-zot\.svc\.cluster\.local(:[0-9]+)?$` (dig "registry" "origin" "" .) -}}

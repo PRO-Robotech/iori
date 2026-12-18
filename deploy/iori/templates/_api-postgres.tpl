@@ -1,8 +1,24 @@
+{{/* Only static TLS, SQL and grant checks can use a declaration. The WAL owner
+     reads live identities and resource versions at startup before opening the API. */}}
+{{- define "iori.kindDatabaseDefinition" -}}
+{{- if include "iori.kindUnifiedWALInstallation" . -}}
+  {{- $resources := include (printf "%s/postgresql.yaml" .Template.BasePath) . | trim | splitList "\n---\n" -}}
+  {{- $cluster := first $resources | fromYaml -}}
+  {{- if not (and (eq $cluster.apiVersion "postgresql.cnpg.io/v1") (eq $cluster.kind "Cluster")
+                  (eq $cluster.metadata.namespace .Release.Namespace) (eq $cluster.metadata.name .Values.postgresql.name)) -}}
+    {{- fail "expected the declared CNPG Cluster in the unified Iori release" -}}
+  {{- end -}}
+  {{- $cluster | mustToJson -}}
+{{- else -}}
+  {{- lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace .Values.postgresql.name | default dict | mustToJson -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "iori.apiPostgresCertificateAuthentication" -}}
 {{- if .Values.api.database.kindGenesis -}}
   {{- $namespace := .Release.Namespace -}}
   {{- $name := .Values.postgresql.name -}}
-  {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $name -}}
+  {{- $cluster := include "iori.kindDatabaseDefinition" . | mustFromJson -}}
   {{- if not $cluster -}}
     {{- fail "install the Kind PostgreSQL Cluster before enabling the Iori API" -}}
   {{- end -}}
@@ -86,7 +102,7 @@ data:
 {{- end -}}
 {{- $namespace := $root.Release.Namespace -}}
 {{- $name := $root.Values.postgresql.name -}}
-{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $name -}}
+{{- $cluster := include "iori.kindDatabaseDefinition" $root | mustFromJson -}}
 {{- include "iori.requireKindPostgresCertificateProfile" (dict "namespace" $namespace "name" $name "cluster" $cluster) -}}
 {{- $user := printf "iori_%s" (.role | replace "-" "_") -}}
 {{- $grant := get $roles .role -}}
@@ -131,6 +147,11 @@ data:
 {{- $name := "iori-postgres-adapter-connections" -}}
 {{- $key := printf "%s.dsn" .connection -}}
 {{- $namespace := .root.Release.Namespace -}}
+{{- if include "iori.kindUnifiedWALInstallation" .root -}}
+  {{- if ne $source.dsn (include "iori.adapterPostgresDSN" $profile) -}}
+    {{- fail (printf "the declared CNPG adapter connection %s/%s does not match its mount" $name $key) -}}
+  {{- end -}}
+{{- else -}}
 {{- $object := lookup "v1" "ConfigMap" $namespace $name | default dict -}}
 {{- $meta := $object.metadata | default dict -}}
 {{- if not (and (eq $object.apiVersion "v1") (eq $object.kind "ConfigMap") $object.immutable
@@ -141,6 +162,7 @@ data:
                 (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) $namespace)
                 (eq (get ($object.data | default dict) $key) $source.dsn)) -}}
   {{- fail (printf "the adapter requires the installed immutable mTLS connection %s/%s" $name $key) -}}
+{{- end -}}
 {{- end -}}
 {{- $sources := prepend $source.sources (dict "configMap" (dict "name" $name "items" (list (dict "key" $key "path" $profile.path)))) -}}
 {{- if not .sharedCA -}}

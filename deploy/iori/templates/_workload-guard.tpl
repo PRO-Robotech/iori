@@ -43,7 +43,8 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $mount := .mount -}}
 {{- $root := .root -}}
 {{- if not (and (kindIs "map" $native) (get $native "render") (get $native "subjectTokenAudience")
-    (regexMatch `^[A-Za-z0-9_-]{43}$` (get $native "witnessPublicKey" | toString))) -}}
+    (or (regexMatch `^[A-Za-z0-9_-]{43}$` (get $native "witnessPublicKey" | toString))
+        (and (include "iori.useProjectedPins" $root) (eq $native.witnessPublicKey "@iori-public:workload-owner.ed25519")))) -}}
   {{- fail "nativeObservation requires the workload renderer, token audience and Ed25519 witness public key" -}}
 {{- end -}}
 {{- include "iori.bindNativeWorkloadRuntimeClass" (dict "root" $root "config" $native "profile" "proxy.workloadGuard nativeObservation") -}}
@@ -113,7 +114,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
   {{- fail "proxy.workloadGuard requires the Kind Iori release, fence, projection proof and the pinned internal proxy WAL caller" -}}
 {{- end -}}
 {{- $bao := .Values.api.baoCertificates.enabled -}}
-{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
+{{- $cluster := include "iori.kindDatabaseDefinition" . | mustFromJson -}}
 {{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
 {{- $roles := dig "spec" "managed" "roles" (list) ($cluster | default dict) -}}
 {{- $guardRole := false -}}
@@ -131,9 +132,9 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- end -}}
 {{- $openbao := "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
 {{- $audience := printf "%s/workload" $openbao -}}
-{{- $baoCA := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-ca" "release" "openbao-materials"
+{{- $baoCA := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-ca" "release" "openbao"
     "keys" (list "ca.crt")) | fromJson -}}
-{{- $bootstrap := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap" "release" "openbao-jwt-authority"
+{{- $bootstrap := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap" "release" "openbao"
     "keys" (list "jwt-config.json" "jwt-workload-role.json")) | fromJson -}}
 {{- $issuer := dig "bound_issuer" "" (mustFromJson (get $bootstrap.data "jwt-config.json")) -}}
 {{- $installedRole := mustFromJson (get $bootstrap.data "jwt-workload-role.json") -}}
@@ -160,7 +161,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- $proof := $cfg.proof -}}
 {{- if not (and (not (hasKey $proof "clusterId")) (kindIs "map" $proof.key)
     (regexMatch `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` ($proof.profileId | default ""))
-    (regexMatch `^sha256:[a-f0-9]{64}$` ($proof.profileDigest | default ""))
+    (include "iori.kindWorkloadProfileValid" (dict "root" . "value" $proof.profileDigest))
     (regexMatch `^spiffe://[a-z0-9._-]{1,255}/ns/prt-iori/sa/iori-proxy-internal$` ($cfg.callerUri | default ""))
     (eq $proof.audience "https://iori-vault-workload-route.prt-iori.svc.cluster.local:443")) -}}
   {{- fail "proxy.workloadGuard requires the workload plan profile and the dedicated delivery caller and proof audience" -}}
@@ -195,7 +196,7 @@ https://iori-workload-delivery-owner.prt-iori.svc.cluster.local
 {{- if hasKey $cfg.nativeObservation "registry" -}}
   {{- fail "Helm supplies nativeObservation.registry for the Kind workload guard" -}}
 {{- end -}}
-{{- $zot := include "iori.nativeZotRegistry" (dict "mount" $mount "namespace" $namespace) | fromJson -}}
+{{- $zot := include "iori.nativeZotRegistry" (dict "root" . "mount" $mount "namespace" $namespace) | fromJson -}}
 {{- $_ := set $cfg.nativeObservation "registry" $zot.config -}}
 {{- $reserved := list "config.json" "openbao-ca.crt" "postgres-ca.crt" "postgres-client.crt" "postgres-client.key" "witness-postgres.crt" "witness-postgres.key" "attempt.dsn" "witness.dsn" "kube-token" "kube-ca.crt"
     "zot-ca.crt" "zot-password" "zot-registry-token" -}}

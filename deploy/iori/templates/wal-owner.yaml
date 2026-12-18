@@ -126,7 +126,8 @@
     {{- $uriPattern := printf `^spiffe://[a-z0-9._-]{1,255}/ns/%s/sa/%s$` $namespace (get $callerRoles $role) -}}
     {{- if not (and (kindIs "map" $identity) (eq (len $identity) 2)
                     (kindIs "string" $identity.uri) (regexMatch $uriPattern $identity.uri)
-                    (kindIs "string" $identity.spkiSha256) (regexMatch `^[0-9a-f]{64}$` $identity.spkiSha256)
+                    (kindIs "string" $identity.spkiSha256) (or (regexMatch `^[0-9a-f]{64}$` $identity.spkiSha256)
+                      (and (include "iori.useProjectedPins" $) (eq $identity.spkiSha256 (printf "@iori-public:%s-client.spki.sha256" (get $callerRoles $role)))))
                     (ne $identity.spkiSha256 (repeat 64 "0"))) -}}
       {{- fail (printf "walOwner.allowedCallers.%s requires its exact namespace SPIFFE URI and SHA-256 SPKI pin" $role) -}}
     {{- end -}}

@@ -10,7 +10,7 @@
 {{- if or $order.enabled (not .Values.postgresql.enabled) (ne .Release.Namespace "prt-iori") }}
 {{- fail "databaseOrder.bootstrap requires the separate CNPG genesis release in prt-iori" }}
 {{- end }}
-{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" .Release.Namespace .Values.postgresql.name }}
+{{- $cluster := include "iori.kindDatabaseDefinition" . | mustFromJson }}
 {{- if $cluster }}
 {{- $init := dig "spec" "bootstrap" "initdb" (dict) $cluster }}
 {{- $refs := dig "postInitApplicationSQLRefs" "configMapRefs" (list) $init }}

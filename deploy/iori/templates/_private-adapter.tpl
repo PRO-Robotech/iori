@@ -6,7 +6,7 @@
 {{- if not (and $ca (eq $ca.apiVersion "v1") (eq $ca.kind "ConfigMap") (kindIs "bool" $ca.immutable) $ca.immutable
                  (eq $ca.metadata.name "zot-ca") (eq $ca.metadata.namespace "prt-zot") (not $ca.metadata.deletionTimestamp)
                  (eq (get ($ca.metadata.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
-                 (eq (get ($ca.metadata.annotations | default dict) "meta.helm.sh/release-name") "zot-ca")
+                 (eq (get ($ca.metadata.annotations | default dict) "meta.helm.sh/release-name") (ternary "zot" "zot-ca" (not (empty (include "iori.kindUnifiedWALInstallation" .root)))))
                  (eq (get ($ca.metadata.annotations | default dict) "meta.helm.sh/release-namespace") "prt-zot")) -}}
 {{- fail "install the immutable Helm-managed Zot CA prt-zot/zot-ca before enabling the Iori registry readers" -}}
 {{- end -}}
@@ -739,7 +739,13 @@ spec:
             limits: {cpu: 500m, memory: 256Mi}
             {{- end }}
           volumeMounts: {{ $mounts | toYaml | nindent 12 }}
+            {{- if include "iori.useProjectedPins" . }}
+            {{- include "iori.projectedPinMount" . | nindent 12 }}
+            {{- end }}
       volumes:
+        {{- if include "iori.useProjectedPins" . }}
+        {{- include "iori.projectedPinVolume" . | nindent 8 }}
+        {{- end }}
         {{- if include "iori.singleReleaseKindDatabase" . }}
         {{- include "iori.databaseClientsVolume" (dict "root" .) | nindent 8 }}
         {{- end }}

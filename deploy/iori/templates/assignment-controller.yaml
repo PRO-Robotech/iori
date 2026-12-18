@@ -634,6 +634,9 @@ spec:
             - name: IORI_CONTROLLER_POD_UID
               valueFrom: {fieldRef: {fieldPath: metadata.uid}}
           volumeMounts:
+            {{- if include "iori.useProjectedPins" . }}
+            {{- include "iori.projectedPinMount" . | nindent 12 }}
+            {{- end }}
             - {name: material, mountPath: {{ $mount | quote }}, readOnly: true}
             {{- if $workloadJournal }}
             - {name: workload-journal, mountPath: {{ $journalMount | quote }}, readOnly: true}
@@ -650,6 +653,9 @@ spec:
             {{- end }}
             - {name: ops, mountPath: {{ $ops | quote }}}
       volumes:
+        {{- if include "iori.useProjectedPins" . }}
+        {{- include "iori.projectedPinVolume" . | nindent 8 }}
+        {{- end }}
         {{- if not $coldStart }}
         - name: state
           persistentVolumeClaim: {claimName: iori-controller-state}
@@ -853,7 +859,7 @@ spec:
   {{- $subject := get $preparation "subjectTokenAudience" -}}
   {{- $vault := get $preparation "vaultAudience" -}}
   {{- $ca := get $preparation "protectedOwnerCaFile" -}}
-  {{- if not (and (regexMatch `^sha256:[a-f0-9]{64}$` (get $preparation "profileDigest" | toString))
+  {{- if not (and (include "iori.kindWorkloadProfileValid" (dict "root" .root "value" (get $preparation "profileDigest")))
                   (kindIs "string" $subject) (regexMatch `^[!-~]{1,512}$` $subject) (ne $subject .kanameIssuer)
                   (kindIs "string" $vault) (regexMatch `^[!-~]{1,512}$` $vault) (ne $vault .kanameIssuer) (ne $vault $subject)
                   (kindIs "string" $ca) (hasPrefix $prefix $ca) (hasKey .materialFiles (trimPrefix $prefix $ca))) -}}
@@ -1096,7 +1102,7 @@ spec:
             (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
     {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
   {{- end -}}
-  {{- $bundle := include "iori.kindPublicConfig" (dict "namespace" "prt-iori" "name" "bao-certificates-trust" "release" "bao-certificates") | mustFromJson -}}
+  {{- $bundle := include "iori.baoTrustData" .root | mustFromJson -}}
   {{- $routeCA = get $bundle "root.crt" -}}
   {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
     {{- fail "Kind managed HTTPS requires the OpenBao signing root in bao-certificates-trust/root.crt" -}}

@@ -21,6 +21,8 @@ import release_namespace_charts as charts
 SOURCE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SOURCE / "deploy/iori/tests"))
 import proxy as fixture
+import bao_install as applications
+import accept_openbao_kind as acceptance
 
 PLAN = {item.domain: item for item in charts.installations(SOURCE)}
 VENDOR = SOURCE / charts.VENDOR
@@ -113,7 +115,7 @@ class NamespaceChartTests(unittest.TestCase):
         }
         docs[slices] = {"kind": "EndpointSliceList", "apiVersion": "discovery.k8s.io/v1", "items": [endpoint]}
 
-    def render(self, domain, *, error=None, values=None, release=None):
+    def render(self, domain, *, error=None, values=None, release=None, flags=()):
         item = PLAN[domain]
         path = Path(self.work.name) / item.archive
         path.write_bytes(charts.package(SOURCE, item))
@@ -122,13 +124,13 @@ class NamespaceChartTests(unittest.TestCase):
                 "--kube-version", "1.37.0"]
         if domain == "envoy":
             args.append("--no-hooks")
-        if domain != "cert-manager":
+        if domain != "cert-manager" and "adapterImage" not in (values or {}):
             args.extend(["--set-string", f"adapterImage={IMAGE}"])
         if values:
             inputs = Path(self.work.name) / "overrides.json"
             inputs.write_text(json.dumps(values))
             args.extend(["--values", str(inputs)])
-        result = subprocess.run(args, text=True, capture_output=True, timeout=30)
+        result = subprocess.run([*args, *flags], text=True, capture_output=True, timeout=30)
         self.assertFalse([p for p in self.server.requests if "secrets" in p.split("/")])
         if error:
             self.assertNotEqual(result.returncode, 0)
@@ -153,10 +155,17 @@ class NamespaceChartTests(unittest.TestCase):
                              {c["certificateName"] for c in expected.values()})
             self.assertIn(("Job", "bao-certificates-verify"), resources)
             self.assertNotIn("helm.sh/hook", resources["Job", "bao-certificates-verify"]["metadata"].get("annotations", {}))
+        jobs = {(name, doc["spec"].get("completions", 1)) for (kind, name), doc in resources.items()
+                if kind == "Job" and "helm.sh/hook" not in doc["metadata"].get("annotations", {})}
+        expected_jobs = {(name, count) for ns, name, owner_ns, owner, count in acceptance.INSTALL_JOBS
+                         if ns == owner_ns == item.namespace and owner == item.release}
+        self.assertEqual(jobs, expected_jobs, domain)
         return resources
 
     def test_ten_releases_use_only_the_pinned_archives(self):
         self.assertEqual(len(PLAN), 10)
+        self.assertEqual({item.namespace: (item.release,) for item in PLAN.values()}, acceptance.RELEASES)
+        self.assertEqual(len(acceptance.INSTALL_JOBS), len(set(acceptance.INSTALL_JOBS)))
         for domain, item in PLAN.items():
             with self.subTest(domain=domain):
                 meta = yaml.safe_load((SOURCE / charts.PLATFORM / domain / "Chart.yaml").read_bytes())
@@ -206,6 +215,81 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertIn(("Job", "bao-agent-keys"), docs)
         self.assertIn(("ConfigMap", "kaname-authority-delivery"), docs)
 
+    def iori_inputs(self):
+        docs = self.server.documents
+        installed = applications.BaoInstallTests()
+        installed.server = self.server
+        kaname = self.render("kaname", values={"kaname": {"image": applications.KANAME_IMAGE},
+                                               "adapterImage": applications.IMAGES["adapter"]})
+        installed.kaname_deployment = kaname["Deployment", "kaname"]
+        installed.install_public_identity()
+        installed.install_kaname()
+        kaname_prefix = "/api/v1/namespaces/prt-kaname/configmaps/"
+        for name in ("iori-kind-identity", "iori-kind-identity-config", "kaname-server-public"):
+            docs[kaname_prefix + name]["metadata"]["annotations"]["meta.helm.sh/release-name"] = "kaname"
+        identity = docs[kaname_prefix + "iori-kind-identity"]["data"]
+        identity["signer.kid"] = "b" * 43
+        docs[kaname_prefix + "kaname-publication-owner"]["data"] = kaname["ConfigMap", "kaname-publication-owner"]["data"]
+        bootstrap = "3" * 64
+        installed.public_map("prt-kaname", "bao-certificates-public", "kaname", {"bootstrap-public.sha256": bootstrap})
+        receipt = docs[kaname_prefix + "kaname-publication-receipt"]
+        annotations = kaname["ConfigMap", "kaname-publication-receipt"]["metadata"]["annotations"]
+        receipt["metadata"]["annotations"].update(annotations)
+        values = (annotations["kaname.cloud/publication-profile"], annotations["kaname.cloud/publication-delivery-fingerprint"],
+                  bootstrap, identity["initial-federation.sha256"])
+        receipt["data"]["deliveryFingerprint"] = "sha256:" + sha256("\n".join(values).encode()).hexdigest()
+        installed.public_map("prt-zot", "zot-ca", "zot", {"ca.crt": applications.OPENBAO_CA})
+        installed.public_map("prt-zot", "iori-launch-publisher", "zot", applications.carrier_record())
+        installed.public_map("prt-oci-publish", "application-publisher-public", "application-publisher",
+                             {"publisher-public.pem": applications.APPLICATION_SIGNER})
+        jwt, annotations = fixture.projection_jwt_inputs(applications.INSTALLATION)
+        jwt["openbao-pki.uid"] = self.pki["metadata"]["uid"]
+        self.pki["data"]["kaname-server.ca.crt"] = jwt["kaname-ca.crt"]
+        installed.public_map("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao", jwt, annotations)
+        self.assertFalse([path for path in docs if "/namespaces/prt-iori/" in path])
+        self.server.requests = []
+        return {"adapterImage": applications.IMAGES["adapter"],
+                "kindApplication": {"sourceRevision": fixture.REVISION, "images": applications.IMAGES,
+                                    "kanameImage": applications.KANAME_IMAGE}}
+
+    def test_iori(self):
+        docs = self.render("iori", values=self.iori_inputs())
+        self.assertEqual([name for kind, name in docs if kind == "Cluster"], ["iori-postgres"])
+        self.assertEqual([name for kind, name in docs if kind == "WALAdmission"], ["iori-mvp"])
+        self.assertEqual(docs["Cluster", "iori-postgres"]["spec"]["instances"], 2)
+        self.assertIn(("Job", "bao-agent-keys"), docs)
+        for name in ("iori-api", "iori-controller", "iori-proxy"):
+            pod = docs["Deployment", name]["spec"]["template"]["spec"]
+            pins, = [v["configMap"] for v in pod["volumes"] if v["name"] == "iori-public-pins"]
+            self.assertEqual(pins["name"], "iori-certificates-public")
+            self.assertFalse(pins["optional"])
+            self.assertEqual(len(pins["items"]), 8)
+            self.assertTrue(all(i["key"] == i["path"] for i in pins["items"]))
+            self.assertIn({"name": "iori-public-pins", "mountPath": "/var/run/iori/public-pins", "readOnly": True},
+                          pod["containers"][0]["volumeMounts"])
+
+    def test_openbao(self):
+        docs = self.server.documents
+        for name in ("openbao-ca", "openbao-pki"):
+            del docs["/api/v1/namespaces/prt-openbao/configmaps/" + name]
+        docs["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": fixture.UID}}
+        docs = self.render("openbao", values={"openbao": {"ioriAdapterImage": IMAGE},
+                                             "runtime": {"image": IMAGE, "controllerImage": IMAGE}})
+        self.assertIn(("StatefulSet", "openbao"), docs)
+        for name in ("openbao-ca", "openbao-pki", "openbao-iori-jwt-bootstrap"):
+            self.assertFalse(docs["ConfigMap", name].get("data"))
+        self.assertIn(("Deployment", "openbao-platform-controller"), docs)
+        self.assertIn(("Job", "openbao-authorization-controller"), docs)
+        policies = {name: acceptance.managed_https_issuer_admission_digest(obj["spec"])
+                    for (kind, name), obj in docs.items()
+                    if kind == "ValidatingAdmissionPolicy" and name.startswith("managed-https-issuer-")}
+        self.assertEqual(policies, acceptance.MANAGED_HTTPS_ISSUER_POLICY_DIGESTS)
+        for name in policies:
+            self.assertEqual(docs["ValidatingAdmissionPolicyBinding", name]["spec"],
+                             {"policyName": name, "validationActions": ["Deny"]})
+
     def test_cert_manager(self):
         docs = self.render("cert-manager")
         self.assertIn(("Deployment", "cert-manager"), docs)
@@ -243,9 +327,10 @@ class NamespaceChartTests(unittest.TestCase):
         self.server.documents["/api/v1/namespaces/prt-zot/configmaps/bao-certificates-trust"] = publication(
             "prt-zot", "zot", "bao-certificates-trust", {"zot-server.ca.crt": pem("zot-server.ca.crt")})
         item = PLAN["kyverno"]
-        values = yaml.safe_load((SOURCE / charts.PLATFORM / item.domain / "values.yaml").read_bytes())
-        values["kyverno"]["admissionController"]["extraInitContainers"][0]["image"] = IMAGE
-        docs = self.render(item.domain, values=values)
+        helper = SOURCE / charts.PLATFORM / item.domain / "registry-helper.yaml"
+        image = f"kyverno.admissionController.extraInitContainers[0].image={IMAGE}"
+        docs = self.render(item.domain, flags=["-f", str(helper), "--set-string", image])
+        self.render(item.domain, error="Kyverno requires the pinned Iori registry helper", flags=["--set-string", image])
         self.assertIn(("Job", "bao-kyverno-profile"), docs)
         self.assertEqual(sum(1 for kind, _ in docs if kind == "Deployment"), 4)
 

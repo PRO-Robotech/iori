@@ -33,7 +33,7 @@ true
 {{- if not (and (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) (regexMatch `^[a-f0-9]{40}$` $revision)) -}}
 {{- fail "vaultRoute requires an OCI digest and full source revision" -}}
 {{- end -}}
-{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace .Values.postgresql.name -}}
+{{- $cluster := include "iori.kindDatabaseDefinition" . | mustFromJson -}}
 {{- $intake := dict "name" "iori-vault-route-ledger-init" "key" "attempts.sql" -}}
 {{- $dbRefs := dig "spec" "bootstrap" "initdb" "postInitApplicationSQLRefs" "configMapRefs" (list) ($cluster | default dict) -}}
 {{- $bao := .Values.api.baoCertificates.enabled -}}

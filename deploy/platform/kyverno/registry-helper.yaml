@@ -1,0 +1,22 @@
+kyverno:
+  admissionController:
+    extraInitContainers:
+      - name: install-iori-registry-helper
+        image: ''
+        command:
+          - /iori
+          - install-kyverno-registry-helper
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 65532
+          runAsGroup: 65532
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        volumeMounts:
+          - name: iori-zot-helper
+            mountPath: /run/iori/registry-helper

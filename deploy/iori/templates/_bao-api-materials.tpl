@@ -1,6 +1,9 @@
 {{/* Only public configuration passes through Helm. Certificate private keys
      are mounted by name, without fetching any Secret into the release. */}}
-{{- define "iori.apiBaoTrust" -}}
+{{- define "iori.baoTrustData" -}}
+{{- if include "iori.useProjectedPins" . -}}
+  {{- include "iori.platform.pki" . -}}
+{{- else -}}
 {{- $cm := lookup "v1" "ConfigMap" "prt-iori" "bao-certificates-trust" | default dict -}}
 {{- $m := $cm.metadata | default dict -}}
 {{- $annotations := $m.annotations | default dict -}}
@@ -12,7 +15,12 @@
                 (eq (get $labels "app.kubernetes.io/managed-by") "Helm")) -}}
   {{- fail "API requires immutable prt-iori/bao-certificates-trust owned by bao-certificates" -}}
 {{- end -}}
-{{- $data := $cm.data | default dict -}}
+{{- $cm.data | mustToJson -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.apiBaoTrust" -}}
+{{- $data := include "iori.baoTrustData" . | mustFromJson -}}
 {{- $trust := dict -}}
 {{- range $path, $authority := (include "iori.apiBaoAuthorities" . | fromJson) -}}
   {{- $key := printf "%s.ca.crt" $authority -}}
@@ -159,9 +167,9 @@
 {{- if not (and (eq $cm.apiVersion "v1") (eq $cm.kind "ConfigMap") (eq $m.name .name) (eq $m.namespace .namespace)
                 (kindIs "bool" $cm.immutable) $cm.immutable (not $m.deletionTimestamp) $m.uid (empty $m.ownerReferences) (empty $cm.binaryData)
                 (eq (get ($m.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
-                (eq (get $a "meta.helm.sh/release-name") "bao-certificates")
+                (eq (get $a "meta.helm.sh/release-name") (.release | default "bao-certificates"))
                 (eq (get $a "meta.helm.sh/release-namespace") .namespace)) -}}
-  {{- fail (printf "expected immutable public pins in %s/%s from bao-certificates" .namespace .name) -}}
+  {{- fail (printf "expected immutable public pins in %s/%s from %s" .namespace .name (.release | default "bao-certificates")) -}}
 {{- end -}}
 {{- $data := $cm.data | default dict -}}
 {{- if ne (len $data) (add (len .tls) (len .signing) | int) -}}
@@ -182,12 +190,48 @@
 {{- $data | mustToJson -}}
 {{- end -}}
 
+{{- define "iori.useProjectedPins" -}}
+{{- if and (.Values.kindApplication | default dict).enabled (include "iori.kindUnifiedWALInstallation" .) -}}true{{- end -}}
+{{- end -}}
+
 {{- define "iori.baoPublicPins" -}}
-{{- include "iori.baoPinRecord" (dict "namespace" "prt-iori" "name" "iori-certificates-public"
-      "tls" (list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" "iori-acl-controller-to-proxy-client" "iori-proxy-internal-client")
-      "signing" (list "api-route-proof" "vault-projection-proof-signing" "delivery-proof" "workload-owner")) -}}
+{{- $tls := list "iori-api-to-proxy-client" "iori-controller-to-proxy-client" "iori-acl-controller-to-proxy-client" "iori-proxy-internal-client" -}}
+{{- $signing := list "api-route-proof" "vault-projection-proof-signing" "delivery-proof" "workload-owner" -}}
+{{- if include "iori.useProjectedPins" . -}}
+  {{- $pins := dict -}}
+  {{- range $role := concat $tls $signing -}}
+    {{- $key := printf "%s.%s" $role (ternary "ed25519" "spki.sha256" (has $role $signing)) -}}
+    {{- $_ := set $pins $key (printf "@iori-public:%s" $key) -}}
+  {{- end -}}
+  {{- $pins | mustToJson -}}
+{{- else -}}
+  {{- include "iori.baoPinRecord" (dict "namespace" "prt-iori" "name" "iori-certificates-public" "tls" $tls "signing" $signing) -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.projectedPinMount" -}}
+- {name: iori-public-pins, mountPath: /var/run/iori/public-pins, readOnly: true}
+{{- end -}}
+
+{{- define "iori.projectedPinVolume" -}}
+- name: iori-public-pins
+  configMap:
+    name: iori-certificates-public
+    optional: false
+    items:
+      {{- range $key := keys (include "iori.baoPublicPins" . | mustFromJson) | sortAlpha }}
+      - {key: {{ $key }}, path: {{ $key }}}
+      {{- end }}
+{{- end -}}
+
+{{- define "iori.kindWorkloadProfileValid" -}}
+{{- if include "iori.useProjectedPins" .root -}}
+  {{- $expected := required "missing protected delivery binding" .root.Values.kindApplication.deliveryProfile -}}
+  {{- if and (hasPrefix "@iori-profile:" $expected) (eq $expected .value) -}}true{{- end -}}
+{{- else if regexMatch `^sha256:[a-f0-9]{64}$` (.value | default "") -}}true{{- end -}}
 {{- end -}}
 
 {{- define "iori.kanameServerPins" -}}
-{{- include "iori.baoPinRecord" (dict "namespace" "prt-kaname" "name" "kaname-server-public" "tls" (list "kaname-server") "signing" (list)) -}}
+{{- include "iori.baoPinRecord" (dict "namespace" "prt-kaname" "name" "kaname-server-public"
+      "release" (ternary "kaname" "bao-certificates" (not (empty (include "iori.useProjectedPins" .)))) "tls" (list "kaname-server") "signing" (list)) -}}
 {{- end -}}

@@ -1,3 +1,13 @@
 {{- if not (and (eq .Release.Namespace "prt-kyverno") (eq .Release.Name "iori-kyverno") .Release.IsInstall) -}}
   {{- fail "install iori-kyverno in prt-kyverno" -}}
 {{- end -}}
+{{- $init := .Values.kyverno.admissionController.extraInitContainers | default list -}}
+{{- if ne (len $init) 1 -}}
+  {{- fail "install the Kyverno registry helper values together with its pinned image" -}}
+{{- end -}}
+{{- $helper := first $init -}}
+{{- if not (and (eq $helper.name "install-iori-registry-helper")
+                (deepEqual $helper.command (list "/iori" "install-kyverno-registry-helper"))
+                (regexMatch `^[^@[:space:]]+@sha256:[0-9a-f]{64}$` ($helper.image | default ""))) -}}
+  {{- fail "Kyverno requires the pinned Iori registry helper and its install command" -}}
+{{- end -}}

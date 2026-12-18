@@ -127,7 +127,8 @@
 {{- $key := get $pins "delivery-proof.ed25519" -}}
 {{- $identity := `^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$` -}}
 {{- $issuerName := `^[A-Za-z0-9][A-Za-z0-9._~:/-]{0,255}$` -}}
-{{- if not (and (regexMatch `^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$` $key) (eq $proof.publicKey $key)
+{{- if not (and (or (regexMatch `^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$` $key)
+                (and (include "iori.useProjectedPins" $root) (eq $key "@iori-public:delivery-proof.ed25519"))) (eq $proof.publicKey $key)
                 (regexMatch $issuerName ($proof.issuer | default "")) (ne $proof.issuer $cfg.kanameIssuer)
                 (regexMatch $identity ($proof.keyId | default ""))) -}}
   {{- fail "OpenBao workload delivery proof must match the guard's pinned delivery-proof certificate key" -}}

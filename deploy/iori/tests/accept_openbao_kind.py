@@ -37,38 +37,35 @@ from urllib import parse, request
 
 RELEASES = {
     "prt-cert-manager": ("cert-manager",),
-    "prt-openbao": (
-        "iori-kind-certificates", "openbao-materials", "openbao", "bao-certificates",
-        "openbao-platform-controller", "openbao-jwt-authority", "managed-https-issuer",
-    ),
-    "prt-cnpg": ("bao-certificates", "cnpg"),
-    "prt-kaname": (
-        "bao-certificates", "bao-cnpg-profile", "kaname-mailbox", "iori-kind-identity",
-        "bao-agent-keys", "kaname", "kaname-auth-edge",
-    ),
-    "prt-iori": (
-        "bao-certificates", "bao-cnpg-profile", "iori-wal-record", "iori-postgres",
-        "bao-agent-keys", "iori",
-    ),
-    "prt-zot": ("bao-certificates", "zot-ca", "zot", "iori-launch-publisher"),
-    "prt-oci-publish": ("bao-certificates", "application-publisher"),
-    "prt-envoy": (
-        "gateway-api-crds", "envoy-crds", "bao-certificates", "bao-agent-keys",
-        "envoy", "envoy-class", "public-gw",
-    ),
-    "prt-observability": ("bao-certificates", "iori-victoria-operator", "iori-observability"),
-    "prt-kyverno": (
-        "bao-certificates", "bao-kyverno-profile", "iori-kyverno-rbac",
-        "iori-kyverno-zot-materials", "iori-kyverno",
-    ),
+    "prt-openbao": ("openbao",),
+    "prt-cnpg": ("cnpg",),
+    "prt-zot": ("zot",),
+    "prt-envoy": ("envoy",),
+    "prt-observability": ("iori-observability",),
+    "prt-kyverno": ("iori-kyverno",),
+    "prt-kaname": ("kaname",),
+    "prt-oci-publish": ("application-publisher",),
+    "prt-iori": ("iori",),
 }
-# Helm --wait can return while ordinary Jobs are still running. The cross-namespace
-# authorization Job belongs to the Iori release, even though it runs beside OpenBao.
+
+
+def installation_job(namespace, name, count=1):
+    release, = RELEASES[namespace]
+    return namespace, name, namespace, release, count
+
+
+# Ordinary Jobs may still be running after Helm --wait. Helm records successful
+# post-install hooks separately and deletes their Pods as part of the hook policy.
 INSTALL_JOBS = (
-    ("prt-openbao", "openbao-authorization-controller", "prt-iori", "iori", 1),
-    *(("prt-iori", "iori-api-oauth-" + purpose, "prt-iori", "iori", 1)
+    installation_job("prt-openbao", "openbao-authorization-controller"),
+    *(installation_job(ns, "bao-certificates-verify") for ns in RELEASES
+      if ns not in ("prt-cert-manager", "prt-openbao")),
+    *(installation_job(ns, "bao-cnpg-profile") for ns in ("prt-kaname", "prt-iori")),
+    installation_job("prt-kyverno", "bao-kyverno-profile"),
+    installation_job("prt-kaname", "iori-kind-identity"),
+    *(installation_job("prt-iori", "iori-api-oauth-" + purpose)
       for purpose in ("primary", "registration", "vault")),
-    *((namespace, "bao-agent-keys", namespace, "bao-agent-keys", 2)
+    *(installation_job(namespace, "bao-agent-keys", 2)
       for namespace in ("prt-envoy", "prt-kaname", "prt-iori")),
 )
 ALPINE_DIGEST = "sha256:d56c381f961d307a21b3ca004cf1e3910f106644aefb1f43e654c8a56c4fd395"
@@ -996,7 +993,7 @@ def expected_managed_https_certificates(read, targets):
     require(public.get("immutable") is True and not meta.get("deletionTimestamp") and not public.get("binaryData")
             and meta.get("name") == "openbao-ca" and meta.get("namespace") == "prt-openbao"
             and meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
-            and meta.get("annotations", {}).get("meta.helm.sh/release-name") == "openbao-materials"
+            and meta.get("annotations", {}).get("meta.helm.sh/release-name") == "openbao"
             and meta.get("annotations", {}).get("meta.helm.sh/release-namespace") == "prt-openbao"
             and set(public["data"]) == {"ca.crt"} and isinstance(transport, str) and transport.startswith("-----BEGIN CERTIFICATE-----"),
             "expected the immutable Helm-installed OpenBao transport CA")
@@ -1600,7 +1597,7 @@ def verify_managed_https_issuer_admission(runner):
                     and name in expected and name not in names and managed_https_uid(meta.get("uid"))
                     and not meta.get("deletionTimestamp") and not meta.get("namespace")
                     and labels.get("app.kubernetes.io/managed-by") == "Helm"
-                    and annotations.get("meta.helm.sh/release-name") == "managed-https-issuer"
+                    and annotations.get("meta.helm.sh/release-name") == "openbao"
                     and annotations.get("meta.helm.sh/release-namespace") == "prt-openbao",
                     "unexpected managed HTTPS issuer admission object")
             names.add(name)
@@ -1885,13 +1882,13 @@ class Acceptance:
         self.phase("verify the isolated Kind context")
         current = output("kubectl", "config", "current-context").rstrip(b"\r\n")
         require(current == context.encode(), "requested context differs from kubectl current-context")
-        self.phase("verify all 44 installed Helm releases")
+        self.phase("verify the ten installed Helm releases, one per platform namespace")
         releases = json.loads(output("helm", "--kube-context", context, "list", "-A", "-o", "json"))
         expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
-        require(len(releases) == 44 and actual == expected, "expected release inventory is not deployed")
+        require(len(releases) == len(RELEASES) == 10 and actual == expected, "expected release inventory is not deployed")
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
-        self.phase("verify seven completed installation Jobs and their Helm owners")
+        self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
         self.verify_certificate_inventory(managed_https_routes)
 

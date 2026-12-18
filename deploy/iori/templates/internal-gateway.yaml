@@ -64,6 +64,7 @@ spec:
           kind: Service
           name: iori-api-maintenance
           port: 10443
+{{- if not (include "iori.kindUnifiedWALInstallation" .) }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -83,4 +84,5 @@ spec:
               statefulset.kubernetes.io/pod-name: iori-admin-0
       ports:
         - {port: 10443, protocol: TCP}
+{{- end }}
 {{- end }}

@@ -17,7 +17,7 @@
 
 {{/* The publisher seals its receipt only after verifying both Zot and the offline signature. */}}
 {{- define "iori.kindCarrier" -}}
-{{- $record := include "iori.kindPublicConfig" (dict "namespace" "prt-zot" "name" "iori-launch-publisher" "release" "iori-launch-publisher") | mustFromJson -}}
+{{- $record := include "iori.kindPublicConfig" (dict "namespace" "prt-zot" "name" "iori-launch-publisher" "release" (ternary "zot" "iori-launch-publisher" .unified)) | mustFromJson -}}
 {{- $digest := last (splitList "@" .source) -}}
 {{- $target := printf "zot.prt-zot.svc.cluster.local:5000/iori/system/iori-launch-init@%s" $digest -}}
 {{- $public := get $record "publisher-public.pem" -}}
@@ -46,13 +46,28 @@
 {{- end -}}
 
 {{- define "iori.kindApplicationBindings" -}}
-{{- $identity := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity" "release" "iori-kind-identity") | mustFromJson -}}
-{{- $published := include "iori.kindPublicConfig" (dict "name" "kaname-publication-owner" "release" "kaname") | mustFromJson -}}
+{{- $unified := not (empty (include "iori.kindUnifiedWALInstallation" .)) -}}
+{{- $identity := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity" "release" (ternary "kaname" "iori-kind-identity" $unified)) | mustFromJson -}}
+{{- $published := dict -}}
+{{- if $unified -}}
+  {{/* The v2 Kaname receipt binds this exact federation file and the issued signer.
+       The previous owner ConfigMap contains only the migration version in v2. */}}
+  {{- $receipt := include "iori.kindPublicConfig" (dict "name" "kaname-publication-receipt" "release" "kaname") | mustFromJson -}}
+  {{- $deployment := lookup "apps/v1" "Deployment" "prt-kaname" "kaname" | default dict -}}
+  {{- $profile := dig "metadata" "annotations" "kaname.cloud/publication-profile" "" $deployment -}}
+  {{- $static := dig "metadata" "annotations" "kaname.cloud/publication-delivery-fingerprint" "" $deployment -}}
+  {{- if not (and (eq $profile "initial-full-pod-v2")
+             (eq (get $receipt "deliveryFingerprint") (include "iori.kanameProjectedPublicationFingerprint" $static))) -}}
+    {{- fail "the active Kaname installation does not seal this Kind identity" -}}
+  {{- end -}}
+{{- else -}}
+  {{- $published = include "iori.kindPublicConfig" (dict "name" "kaname-publication-owner" "release" "kaname") | mustFromJson -}}
+{{- end -}}
 {{- $raw := get $identity "initial-federation.json" -}}
 {{- $fed := mustFromJson $raw -}}
 {{- $expiry := $fed.expiresAt | int64 -}}
 {{- if not (and (eq (sha256sum $raw) (get $identity "initial-federation.sha256"))
-                (deepEqual $fed (mustFromJson (get $published "initial-federation.json")))
+                (or $unified (deepEqual $fed (mustFromJson (get $published "initial-federation.json"))))
                 (eq $fed.module "iori-controller-installation") (eq $fed.serviceAccountName "kacho-iori-controller")
                 (eq $fed.accountId "acc1a18042d81fb438d6") (eq $fed.keyAlgorithm "RS256")
                 (eq $fed.subject "system:serviceaccount:prt-iori:iori-controller")
@@ -67,7 +82,7 @@
      "federation.serviceAccountId" $serviceAccount "federation.subjectId" (printf "service_account:%s" $serviceAccount)
      "federation.serviceAccountClients" (dict $fed.clientId $serviceAccount) "federation.maxTokenTtl" "15m"
      "federation.trustExpiresAt" (dateInZone "2006-01-02T15:04:05Z" $expiry "UTC") -}}
-{{- $network := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity-config" "release" "iori-kind-identity") | mustFromJson -}}
+{{- $network := include "iori.kindPublicConfig" (dict "name" "iori-kind-identity-config" "release" (ternary "kaname" "iori-kind-identity" $unified)) | mustFromJson -}}
 {{- $api := mustFromJson (get $network "config.json") -}}
 {{- $service := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
 {{- $ip := dig "spec" "clusterIP" "" $service -}}
@@ -158,9 +173,9 @@
   {{- end -}}
   {{- $_ := set $bindings (printf "images.%s" $key) $image -}}
 {{- end -}}
-{{- $carrier := include "iori.kindCarrier" (dict "source" $release.images.carrier) | mustFromJson -}}
+{{- $carrier := include "iori.kindCarrier" (dict "source" $release.images.carrier "unified" $unified) | mustFromJson -}}
 {{- $_ := set $bindings "network.importRegistry" (first (splitList "/" $release.images.carrier)) -}}
-{{- $publisher := include "iori.kindPublicConfig" (dict "namespace" "prt-oci-publish" "name" "application-publisher-public" "release" "bao-certificates") | mustFromJson -}}
+{{- $publisher := include "iori.kindPublicConfig" (dict "namespace" "prt-oci-publish" "name" "application-publisher-public" "release" (ternary "application-publisher" "bao-certificates" $unified)) | mustFromJson -}}
 {{- $public := get $publisher "publisher-public.pem" -}}
 {{- if not (and (eq (len $publisher) 1) (ne (trim $public) (trim $carrier.publicKey))
                 (regexMatch "^-----BEGIN PUBLIC KEY-----\n[A-Za-z0-9+/=\n]+\n-----END PUBLIC KEY-----\n$" $public)) -}}
@@ -173,7 +188,12 @@
 {{- $_ := set $bindings "images.dormant" "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c" -}}
 {{- $profile := list "iori-kind-protected-delivery-v1" .Values.installationId "iori-kind" "protected" "urn:iori:workload"
                      $carrier.image $login.digests.workloadProfileDigest $deliveryCA (get $bindings "signing.workloadDelivery") -}}
-{{- $_ := set $bindings "workload.profileDigest" (printf "sha256:%s" (sha256sum (mustToJson $profile))) -}}
+{{- if $unified -}}
+  {{/* The last field must be the actual issuing key. Compute the digest after its projection. */}}
+  {{- $_ := set $bindings "workload.profileDigest" (printf "@iori-profile:%s" (mustToJson (initial $profile) | b64enc)) -}}
+{{- else -}}
+  {{- $_ := set $bindings "workload.profileDigest" (printf "sha256:%s" (sha256sum (mustToJson $profile))) -}}
+{{- end -}}
 {{- $bindings | mustToJson -}}
 {{- end -}}
 
@@ -181,7 +201,7 @@
 {{- if not (and .Release.IsInstall (eq .Release.Name "iori") (eq .Release.Namespace "prt-iori")
                 (eq .Values.installationId "iori-mvp") (not .Values.postgresql.enabled) (not .Values.walAdmission.enabled)
                 (not .Values.api.enabled) (not .Values.proxy.enabled) (empty .Values.components)) -}}
-  {{- fail "use the separate Kind database and the single iori application release" -}}
+  {{- fail "the Kind application profile owns the installation switches for database and workloads" -}}
 {{- end -}}
 {{- $bindings := include "iori.kindApplicationBindings" . | mustFromJson -}}
 {{- $configs := dict -}}
@@ -194,6 +214,21 @@
 {{- $values := required "missing public Kind values" (.Files.Get "files/kind/helm-values.yaml") | fromYaml -}}
 {{- $overlay := include "iori.kindInstallResolve" (dict "node" $values "bindings" $bindings "configs" $configs) | mustFromJson -}}
 {{- $result := mergeOverwrite (deepCopy .Values) $overlay -}}
+{{- if include "iori.kindUnifiedWALInstallation" . -}}
+  {{- if or (ne .Values.adapterImage .Values.kindApplication.images.adapter) (ne .Values.certificateProfile "iori-base") -}}
+    {{- fail "Iori requires the same pinned adapter for its platform Jobs and the application" -}}
+  {{- end -}}
+  {{- $_ := set $result.kindApplication "deliveryProfile" (get $bindings "workload.profileDigest") -}}
+  {{- $profile := required "missing Kind CNPG profile" (.Files.Get "files/kind/database.yaml") | fromYaml -}}
+  {{- $db := mergeOverwrite $result.postgresql $profile.postgresql -}}
+  {{- $_ := set $result "databaseOrder" (mergeOverwrite ($result.databaseOrder | default dict) $profile.databaseOrder) -}}
+  {{- $_ := set $result.walAdmission "enabled" true -}}
+  {{- $_ := set $db "vaultWorkloadGuardCredentials" true -}}
+  {{- range $key := list "walObservationSQL" "walGenesisSQL" "vaultRouteAttemptSQL" "vaultProjectionJournalSQL"
+                         "workloadFenceSQL" "workloadPlansSQL" "workloadReadbackSQL" -}}
+    {{- $_ := set $db $key (required (printf "missing CNPG SQL contract %s" $key) ($.Files.Get (printf "files/kind/sql/%s.sql" $key))) -}}
+  {{- end -}}
+{{- end -}}
 {{- $_ := set $result.imageAdmission "base" (dict "enabled" true "registryCredentialHelper" true "registrySecrets" (list)
       "publicKey" (get $bindings "signing.carrier") "carrierReference" (get $bindings "images.carrier")
       "applicationPublicKey" (get $bindings "signing.application")) -}}

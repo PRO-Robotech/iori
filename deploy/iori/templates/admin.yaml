@@ -68,7 +68,8 @@
     {{- $hosts = append $hosts $host -}}
   {{- end -}}
   {{- $network = dict "ip" $spec.clusterIP "hostnames" $hosts -}}
-  {{- $owner := lookup "v1" "ConfigMap" "prt-kaname" "kaname-publication-owner" | default dict -}}
+  {{- $source := ternary "iori-kind-identity" "kaname-publication-owner" (not (empty (include "iori.kindUnifiedWALInstallation" .))) -}}
+  {{- $owner := lookup "v1" "ConfigMap" "prt-kaname" $source | default dict -}}
   {{- if not (and $owner.immutable (not (dig "metadata" "deletionTimestamp" "" $owner))
                   (eq (dig "metadata" "annotations" "meta.helm.sh/release-name" "" $owner) "kaname")
                   (eq (dig "metadata" "annotations" "meta.helm.sh/release-namespace" "" $owner) "prt-kaname")
@@ -101,7 +102,12 @@
                   "MAILBOX_ORIGIN" "https://kaname-mailbox.prt-kaname.svc.cluster.local"
                   "MAILBOX_CA_FILE" "/etc/iori-admin-mailbox/kaname-server.ca.crt" -}}
   {{- if $tunnel -}}
-    {{- $bundle := include "iori.kindPublicConfig" (dict "namespace" "prt-iori" "name" "bao-certificates-trust" "release" "bao-certificates") | mustFromJson -}}
+    {{- $bundle := dict -}}
+    {{- if include "iori.useProjectedPins" . -}}
+      {{- $bundle = include "iori.baoTrustData" . | mustFromJson -}}
+    {{- else -}}
+      {{- $bundle = include "iori.kindPublicConfig" (dict "namespace" "prt-iori" "name" "bao-certificates-trust" "release" "bao-certificates") | mustFromJson -}}
+    {{- end -}}
     {{- $routeCA := get $bundle "root.crt" -}}
     {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
       {{- fail "Kind admin requires the OpenBao signing root in bao-certificates-trust/root.crt" -}}

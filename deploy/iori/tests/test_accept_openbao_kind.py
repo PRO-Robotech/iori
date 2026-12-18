@@ -72,7 +72,7 @@ class ManagedHTTPSIssuerAdmissionTest(unittest.TestCase):
         live_spec["matchConstraints"]["resourceRules"][0]["scope"] = "*"
         meta = {"name": self.name, "uid": "00000000-0000-4000-8000-000000000011", "generation": 2,
                 "labels": {"app.kubernetes.io/managed-by": "Helm"},
-                "annotations": {"meta.helm.sh/release-name": "managed-https-issuer",
+                "annotations": {"meta.helm.sh/release-name": "openbao",
                                 "meta.helm.sh/release-namespace": "prt-openbao"}}
         api_version = "admissionregistration.k8s.io/v1"
         self.policy = {"kind": "ValidatingAdmissionPolicy", "apiVersion": api_version, "metadata": meta,
@@ -102,6 +102,7 @@ class ManagedHTTPSIssuerAdmissionTest(unittest.TestCase):
             lambda p, b: p["status"]["typeChecking"].update(expressionWarnings=[{"warning": "undefined field"}]),
             lambda p, b: b["spec"].update(validationActions=["Warn"]),
             lambda p, b: b["spec"].update(matchResources={"namespaceSelector": {"matchLabels": {"restrict": "true"}}}),
+            lambda p, b: p["metadata"]["annotations"].update({"meta.helm.sh/release-name": "managed-https-issuer"}),
             lambda p, b: b["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"}),
         ):
             policy, binding = deepcopy(self.policy), deepcopy(self.binding)
@@ -245,7 +246,7 @@ def managed_https_profile():
         ("configmap", "openbao-ca", "-n", "prt-openbao"):
             {"metadata": {"name": "openbao-ca", "namespace": "prt-openbao",
                           "labels": {"app.kubernetes.io/managed-by": "Helm"},
-                          "annotations": {"meta.helm.sh/release-name": "openbao-materials",
+                          "annotations": {"meta.helm.sh/release-name": "openbao",
                                           "meta.helm.sh/release-namespace": "prt-openbao"}},
              "immutable": True, "data": {"ca.crt": ca}},
         ("configmap", "openbao-pki", "-n", "prt-openbao"):
@@ -2593,7 +2594,12 @@ class AcceptanceInputTest(unittest.TestCase):
         ]
 
     def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
-        self.assertEqual(len(acceptance.INSTALL_JOBS), 7)
+        self.assertEqual(len(acceptance.INSTALL_JOBS), 19)
+        self.assertEqual(len(acceptance.RELEASES), 10)
+        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 19)
+        for ns, _, owner, release, _ in acceptance.INSTALL_JOBS:
+            self.assertEqual(owner, ns)
+            self.assertEqual(acceptance.RELEASES[ns], (release,))
         for fault in ("Failed", "FailureTarget", "changed release", "missing completion", "active", "partial"):
             with self.subTest(fault=fault):
                 jobs = self.completed_jobs()
@@ -2601,7 +2607,7 @@ class AcceptanceInputTest(unittest.TestCase):
                 if fault in ("Failed", "FailureTarget"):
                     job["status"]["conditions"].append({"type": fault, "status": "True"})
                 elif fault == "changed release":
-                    job["metadata"]["annotations"]["meta.helm.sh/release-namespace"] = "prt-openbao"
+                    job["metadata"]["annotations"]["meta.helm.sh/release-namespace"] = "prt-iori"
                 elif fault == "missing completion":
                     del job["status"]["completionTime"]
                 elif fault == "active":

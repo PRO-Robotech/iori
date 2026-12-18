@@ -124,7 +124,7 @@
     {{- $_ := set $leaves "controller-plan-owner" "controller-plan-owner" -}}
   {{- end -}}
   {{- $_ := set $leaves "controller-wal" $proxyClientLeaf -}}
-  {{- $registry = include "iori.nativeZotRegistry" (dict "namespace" $root.Release.Namespace "mount" $mount) | fromJson -}}
+  {{- $registry = include "iori.nativeZotRegistry" (dict "root" $root "namespace" $root.Release.Namespace "mount" $mount) | fromJson -}}
   {{- $oldRegistry := get $embedded "registry" | default dict -}}
   {{- range $key, $value := $oldRegistry -}}
     {{- if not (and (hasKey $registry.config $key) (deepEqual (get $registry.config $key) $value)) -}}
@@ -144,7 +144,8 @@
     {{- fail "OpenBao assignmentController requires the installed WAL owner and issued controller-to-proxy caller pin" -}}
   {{- end -}}
   {{- $pin := get $pins "workload-owner.ed25519" -}}
-  {{- if not (and (regexMatch `^[A-Za-z0-9_-]{43}$` $pin) (get $signer "issuer") (get $signer "keyId")
+  {{- if not (and (or (regexMatch `^[A-Za-z0-9_-]{43}$` $pin)
+                   (and (include "iori.useProjectedPins" $root) (eq $pin "@iori-public:workload-owner.ed25519"))) (get $signer "issuer") (get $signer "keyId")
                    (or (not (hasKey $signer "seedFile")) (eq $signer.seedFile (printf "%sworkload-owner.seed" $prefix)))) -}}
     {{- fail "OpenBao assignmentController requires the issued Ed25519 workload-owner signing profile" -}}
   {{- end -}}
@@ -274,19 +275,11 @@
 {{- end -}}
 
 {{- define "iori.assignmentBaoTrust" -}}
-{{- $bundle := lookup "v1" "ConfigMap" .root.Release.Namespace "bao-certificates-trust" | default dict -}}
-{{- $meta := $bundle.metadata | default dict -}}
-{{- if not (and $bundle.immutable (eq $meta.name "bao-certificates-trust") (eq $meta.namespace .root.Release.Namespace)
-                 (not $meta.deletionTimestamp) (empty $meta.ownerReferences) (empty $bundle.binaryData)
-                 (eq (get ($meta.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
-                 (eq (get ($meta.annotations | default dict) "meta.helm.sh/release-name") "bao-certificates")
-                 (eq (get ($meta.annotations | default dict) "meta.helm.sh/release-namespace") .root.Release.Namespace)) -}}
-  {{- fail "OpenBao assignmentController requires the immutable Helm-owned bao-certificates-trust" -}}
-{{- end -}}
+{{- $bundle := include "iori.baoTrustData" .root | mustFromJson -}}
 {{- $files := dict -}}
 {{- range $path, $authority := .authorities -}}
   {{- $key := printf "%s.ca.crt" $authority -}}
-  {{- $pem := get ($bundle.data | default dict) $key -}}
+  {{- $pem := get $bundle $key -}}
   {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$` $pem) -}}
     {{- fail (printf "OpenBao assignmentController requires public issuer CA %s in bao-certificates-trust" $key) -}}
   {{- end -}}
@@ -301,7 +294,7 @@
   {{- fail "OpenBao assignmentController workload journal requires the installed Kind CNPG certificate profile" -}}
 {{- end -}}
 {{- $name := $root.Values.postgresql.name -}}
-{{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $root.Release.Namespace $name -}}
+{{- $cluster := include "iori.kindDatabaseDefinition" $root | mustFromJson -}}
 {{- $roles := dict -}}
 {{- range $role := dig "spec" "managed" "roles" (list) $cluster -}}
   {{- $_ := set $roles $role.name $role -}}

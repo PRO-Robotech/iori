@@ -1,0 +1,22 @@
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-internal-gateway
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels:
+      gateway.envoyproxy.io/owning-gateway-name: internal-gw
+      gateway.envoyproxy.io/owning-gateway-namespace: prt-iori
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-iori}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-admin
+              app.kubernetes.io/instance: iori-admin
+              statefulset.kubernetes.io/pod-name: iori-admin-0
+      ports:
+        - {port: 10443, protocol: TCP}

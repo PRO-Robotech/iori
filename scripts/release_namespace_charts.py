@@ -20,6 +20,15 @@ DOMAINS = (
     "observability", "kyverno", "kaname", "oci-publish", "iori",
 )
 CHART_VERSION = "0.2.0"
+IORI_SQL = {
+    "walObservationSQL": "wal-observation-functions.sql",
+    "walGenesisSQL": "wal-genesis.sql",
+    "vaultRouteAttemptSQL": "20261207010000_vault_route_attempts.sql",
+    "vaultProjectionJournalSQL": "20261207030000_vault_projection_journal.sql",
+    "workloadFenceSQL": "20261205082600_workload_fence.sql",
+    "workloadPlansSQL": "20261205075400_workload_plans.sql",
+    "workloadReadbackSQL": "20261204090000_workload_readback.sql",
+}
 
 
 @dataclass(frozen=True)
@@ -120,9 +129,11 @@ def members(source, item):
         if item.domain == "iori":
             tree(app / "crds", "crds")
             tree(app / "files", "files")
+            for key, filename in IORI_SQL.items():
+                add("files/kind/sql/" + key + ".sql", source / "deploy/postgresql" / filename)
+            add("files/kind/database.yaml", source / VENDOR.parent / "iori-postgres.yaml")
         else:
             tree(app / "config", "config")
-            add("values.schema.json", app / "values.schema.json")
 
     if item.domain not in ("cert-manager", "openbao"):
         common = source / PLATFORM / "shared/templates"

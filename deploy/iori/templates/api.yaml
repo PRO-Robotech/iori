@@ -200,6 +200,9 @@ spec:
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources: {{ $api.resources | toYaml | nindent 12 }}
           volumeMounts:
+            {{- if include "iori.useProjectedPins" . }}
+            {{- include "iori.projectedPinMount" . | nindent 12 }}
+            {{- end }}
             - name: material
               mountPath: /var/run/iori/api
               readOnly: true
@@ -236,6 +239,9 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 2
       volumes:
+        {{- if include "iori.useProjectedPins" . }}
+        {{- include "iori.projectedPinVolume" . | nindent 8 }}
+        {{- end }}
         {{- $agent.volumes | toYaml | nindent 8 }}
         {{- if $singleReleaseKind }}
         {{- include "iori.databaseClientsVolume" . | nindent 8 }}

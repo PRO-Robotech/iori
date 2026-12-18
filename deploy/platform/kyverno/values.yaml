@@ -60,26 +60,6 @@ kyverno:
         registry: 172.18.0.1:30555
     podSecurityContext:
       fsGroup: 65532
-    extraInitContainers:
-      - name: install-iori-registry-helper
-        image: ''
-        command:
-          - /iori
-          - install-kyverno-registry-helper
-        securityContext:
-          runAsNonRoot: true
-          runAsUser: 65532
-          runAsGroup: 65532
-          allowPrivilegeEscalation: false
-          readOnlyRootFilesystem: true
-          capabilities:
-            drop:
-              - ALL
-          seccompProfile:
-            type: RuntimeDefault
-        volumeMounts:
-          - name: iori-zot-helper
-            mountPath: /run/iori/registry-helper
   backgroundController:
     image:
       tag: v1.20.0@sha256:a487519fe607c3ff01f7e1d1493d7c7bc84cb4118a2b5edc24611b1a507cb6f3

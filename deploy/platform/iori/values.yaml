@@ -1,0 +1,178 @@
+certificateProfile: iori-base
+adapterImage: ''
+installationId: iori-mvp
+walAdmission:
+  enabled: false
+  name: iori-mvp
+  ownerWorkload: iori-wal-owner
+imageAdmission:
+  base:
+    enabled: false
+    publicKey: ''
+    registrySecrets: []
+    registryCredentialHelper: false
+nativeWorkloadRuntimeClass: {}
+postgresql:
+  enabled: false
+  name: iori-postgres
+  image: 172.18.0.1:30555/iori/upstream/ghcr.io/cloudnative-pg/postgresql:18.6-system-trixie@sha256:aa3bb1c66039f4736786c004eb87bfe8c8f500718093ff2b9680fe50e5ae6bfe
+  instances: 1
+  storageClass: standard
+  storageSize: 2Gi
+  certificateAuthentication: false
+  synchronous: {}
+  walObservationSQL: ''
+  walGenesisSQL: ''
+  vaultRouteAttemptSQL: ''
+  vaultWorkloadGuardCredentials: false
+  vaultProjectionJournalSQL: ''
+  workloadFenceSQL: ''
+  workloadPlansSQL: ''
+  workloadReadbackSQL: ''
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: '1'
+      memory: 512Mi
+assignmentController:
+  enabled: false
+  image: ''
+  sourceRevision: ''
+  imagePullSecrets: []
+  federationAPIServer: {}
+  nativeAdmission: {}
+  managedHTTPS: {}
+  workloadJournal:
+    enabled: false
+  storageClass: standard
+  storage: 1Gi
+  materialFiles: {}
+  egressPeers: []
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+api:
+  enabled: false
+  baoCertificates:
+    enabled: false
+  image: ''
+  sourceRevision: ''
+  imagePullSecrets: []
+  replicas: 1
+  cliLogin:
+    enabled: false
+    postgres:
+      enabled: false
+  generateRuntimeKeys: false
+  kanamePublicationImage: ''
+  materialFiles: {}
+  database:
+    kindGenesis: false
+  peers:
+    public: []
+    private: []
+    projection: []
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: '1'
+      memory: 512Mi
+admin:
+  enabled: false
+  userScenarios:
+    enabled: false
+  image: ''
+  sourceRevision: ''
+  imagePullSecrets: []
+  operatorGroup: ''
+proxy:
+  enabled: false
+  image: ''
+  workloadObservation:
+    enabled: false
+    configurationJSON: ''
+    materialFiles: {}
+    materialBinaryFiles: {}
+    database: {}
+  workloadDelivery:
+    enabled: false
+    configurationJSON: ''
+    materialFiles: {}
+    materialBinaryFiles: {}
+  workloadGuard:
+    enabled: false
+    planPolicyCallerUri: ''
+    targetCallerUri: ''
+    configurationJSON: ''
+    materialFiles: {}
+  fence:
+    enabled: false
+    sourceRevision: ''
+    targetId: ''
+    controllerId: ''
+    clusterId: ''
+    systemAccountId: ''
+    readers: {}
+    kubernetes: {}
+    walPeerUri: ''
+    materialFiles: {}
+routeReference:
+  enabled: false
+registryOwner:
+  enabled: false
+  emptyScopes: false
+  applicationProfileId: ''
+  kubeletPull: {}
+  scopes: []
+  projectScopes: []
+vaultRoute:
+  enabled: false
+vaultProjection:
+  enabled: false
+  image: ''
+  sourceRevision: ''
+  imagePullSecrets: []
+  readback:
+    apiServerIP: ''
+    apiServerNodeIP: ''
+    apiServerNodePort: 6443
+  proof:
+    configurationJSON: ''
+    materialFiles: {}
+    materialBinaryFiles: {}
+    additionalEgressPeers: []
+    resources:
+      requests:
+        cpu: 30m
+        memory: 32Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+  reconcile:
+    configurationJSON: ''
+    materialFiles: {}
+    materialBinaryFiles: {}
+    additionalEgressPeers: []
+    resources:
+      requests:
+        cpu: 30m
+        memory: 32Mi
+      limits:
+        cpu: 250m
+        memory: 128Mi
+components: []
+kindApplication:
+  enabled: true
+  sourceRevision: ''
+  kanameImage: ''
+  images: {}
+  unifiedInstallation: true
+  nodeName: iori-rollout-control-plane

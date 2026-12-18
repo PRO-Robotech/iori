@@ -56,20 +56,11 @@
 {{- end -}}
 {{- if .authorities -}}
   {{- $name := "bao-certificates-trust" -}}
-  {{- $trust := lookup "v1" "ConfigMap" $namespace $name | default dict -}}
-  {{- $meta := $trust.metadata | default dict -}}
-  {{- if not (and (eq $trust.apiVersion "v1") (eq $trust.kind "ConfigMap") $trust.immutable
-                  (eq $meta.name $name) (eq $meta.namespace $namespace) (not $meta.deletionTimestamp)
-                  (empty $meta.ownerReferences) (empty $trust.binaryData)
-                  (eq (dig "labels" "app.kubernetes.io/managed-by" "" $meta) "Helm")
-                  (eq (dig "annotations" "meta.helm.sh/release-name" "" $meta) "bao-certificates")
-                  (eq (dig "annotations" "meta.helm.sh/release-namespace" "" $meta) $namespace)) -}}
-    {{- fail "OpenBao proxy requires immutable prt-iori/bao-certificates-trust owned by bao-certificates" -}}
-  {{- end -}}
+  {{- $trust := include "iori.baoTrustData" .root | mustFromJson -}}
   {{- $items := list -}}
   {{- range $path, $authority := .authorities -}}
     {{- $key := printf "%s.ca.crt" $authority -}}
-    {{- $pem := get ($trust.data | default dict) $key -}}
+    {{- $pem := get $trust $key -}}
     {{- if not (and (kindIs "string" $pem) (regexMatch `^(-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*)+$` (trim $pem))) -}}
       {{- fail (printf "OpenBao proxy requires public issuer certificates in bao-certificates-trust/%s" $key) -}}
     {{- end -}}
