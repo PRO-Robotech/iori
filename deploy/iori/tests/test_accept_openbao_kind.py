@@ -698,6 +698,22 @@ class AdminStreamTest(unittest.TestCase):
                 self.assertNotIn("private response", str(error.exception))
 
 
+    def test_revision_429_reports_phase_without_disclosing_or_replaying_an_intent(self):
+        limited = b"Iori request failed (HTTP 429, RATE_LIMITED)\n"
+        for prefix, expected, phase in (
+            (b"", "bound.intent.json", "before the saved intent notice"),
+            (self.revision_intent, "bound.intent.json", "after the saved intent notice"),
+            (b"", "/work/tunnel-20/session-30/bound.intent.json", "during resume"),
+        ):
+            with self.subTest(phase=phase):
+                stream, writer = self.stream()
+                writer.write(prefix + limited + self.request_id + b"iori> ")
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, phase) as error:
+                    stream.reply(revision_intent=expected)
+                self.assertNotIsInstance(error.exception, acceptance.RevisionUnavailable)
+                self.assertNotIn("bound.intent.json", str(error.exception))
+                self.assertNotIn("/work", str(error.exception))
+
     def test_revision_503_requires_the_complete_saved_intent_frame(self):
         for correlation in (b"", self.request_id):
             with self.subTest(correlation=bool(correlation)):

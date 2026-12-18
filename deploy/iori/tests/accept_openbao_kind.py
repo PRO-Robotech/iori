@@ -310,6 +310,14 @@ def revision_reply_lines(body, expected_intent):
         if failure == REVISION_DEPENDENCY_UNAVAILABLE:
             require(path is not None, "Iori revision write dependency unavailable without a saved intent notice (HTTP 503)")
             raise RevisionUnavailable(path.decode("ascii"))
+        if failure == b"Iori request failed (HTTP 429, RATE_LIMITED)":
+            if path is not None:
+                stage = "after the saved intent notice"
+            elif resuming:
+                stage = "during resume without a new intent notice"
+            else:
+                stage = "before the saved intent notice"
+            raise AcceptanceFailure(f"Iori rate limited the revision request {stage} (HTTP 429)")
         if failure in REVISION_FAILURES:
             raise AcceptanceFailure(REVISION_FAILURES[failure])
     require(len(lines) == 1 and lines[0].startswith(b"{") and lines[0].endswith(b"}"), frame_error)
