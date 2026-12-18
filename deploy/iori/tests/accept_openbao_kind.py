@@ -1106,6 +1106,40 @@ def managed_https_gateway_pending(gateway, http_route, account, route):
     return None
 
 
+def wait_envoy_response(deadline, connect, port, wire, marker, revision):
+    # Gateway Programmed can precede activation of the listener and its
+    # endpoints. A readiness sample never counts towards the two final GETs.
+    message = "managed HTTPS did not become ready before the deadline (stage=envoy_response)"
+    previous = {"2": b"iori-ready", "3": b"iori-next2"}.get(revision)
+    reported = False
+    while True:
+        remaining = seconds_left(deadline, message)
+        try:
+            with ExitStack() as stack:
+                conn = connect(stack, port, min(10, remaining))
+                conn.sendall(wire)
+                with http.client.HTTPResponse(conn) as response:
+                    response.begin()
+                    if response.status == 200:
+                        body = response.read(len(marker) + 1)
+                        if body == marker:
+                            seconds_left(deadline, message)
+                            return
+                        require(previous is not None and body == previous,
+                                "managed HTTPS readiness returned an unknown revision")
+                    else:
+                        require(response.status in (502, 503, 504), "unexpected managed HTTPS readiness status")
+        except (ConnectionResetError, ConnectionRefusedError, TimeoutError, ssl.SSLEOFError):
+            # An unprogrammed listener can close the socket before TLS.
+            # Trust, hostname and leaf verification errors remain terminal.
+            pass
+        remaining = seconds_left(deadline, message)
+        if not reported:
+            print("CHECK managed HTTPS waiting stage=envoy_response", f"remaining_ms={int(remaining * 1000)}", flush=True)
+            reported = True
+        time.sleep(min(2, remaining))
+
+
 def managed_https_endpoints_ready(slices, service, pod, port):
     service_meta, pod_meta, pod_status = service["metadata"], pod["metadata"], pod.get("status", {})
     account, service_name = service_meta["namespace"], service_meta["name"]
@@ -2022,8 +2056,7 @@ class Acceptance:
         self.phase("verified HTTP 200 on both connections to the private web Pod")
         return pod
 
-    def wait_managed_https(self, address, revision, pod, *, backend_uids=None):
-        deadline = time.monotonic() + MANAGED_HTTPS_ISSUANCE_TIMEOUT
+    def wait_managed_https(self, address, revision, pod, *, deadline, backend_uids=None):
         message = "managed HTTPS certificate and current Envoy backend did not become ready before the deadline"
 
         def remaining(stage):
@@ -2169,24 +2202,28 @@ class Acceptance:
         scope = "/".join(address[key] for key in ADDRESS_KEYS)
         managed_https_address(scope)
         self.phase("wait for managed HTTPS issuance and the exact current Envoy backend")
-        route, root, leaf = self.wait_managed_https(scope, revision, pod, backend_uids=backend_uids)
+        deadline = time.monotonic() + MANAGED_HTTPS_ISSUANCE_TIMEOUT
+        route, root, leaf = self.wait_managed_https(scope, revision, pod, deadline=deadline, backend_uids=backend_uids)
         dns = route + MANAGED_HTTPS_ENVOY_DNS
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         context.hostname_checks_common_name = False
         context.load_verify_locations(cadata=root)
         wire = f"GET /ready HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
-        self.phase("verify the managed HTTPS response on two connections")
+        def connect(stack, port, timeout):
+            tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=timeout))
+            conn = stack.enter_context(context.wrap_socket(tcp, server_hostname=dns))
+            require(conn.getpeercert(binary_form=True) == leaf
+                    and conn.getpeercert().get("subjectAltName") == (("DNS", dns),),
+                    "managed HTTPS did not serve the exact issued certificate and hostname")
+            return conn
+
+        self.phase("wait for the managed HTTPS response from the current Envoy configuration")
         try:
             with port_forward(self.kubectl, MANAGED_HTTPS_ENVOY_NAMESPACE, f"svc/{route}", 443) as port, ExitStack() as stack:
-                connections = []
-                for _ in range(2):
-                    tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=10))
-                    conn = stack.enter_context(context.wrap_socket(tcp, server_hostname=dns))
-                    require(conn.getpeercert(binary_form=True) == leaf
-                            and conn.getpeercert().get("subjectAltName") == (("DNS", dns),),
-                            "managed HTTPS did not serve the exact issued certificate and hostname")
-                    connections.append(conn)
+                wait_envoy_response(deadline, connect, port, wire, marker, revision)
+                self.phase("verify the managed HTTPS response on two connections")
+                connections = [connect(stack, port, 10) for _ in range(2)]
                 for conn in connections:
                     conn.sendall(wire)
                 for conn in connections:

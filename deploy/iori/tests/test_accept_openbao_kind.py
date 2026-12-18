@@ -13,7 +13,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
 import accept_openbao_kind as acceptance
 
@@ -1560,7 +1560,8 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         })
 
     def wait(self, **kwargs):
-        return self.runner.wait_managed_https(self.scope, self.revision, self.pod, **kwargs)
+        deadline = acceptance.time.monotonic() + acceptance.MANAGED_HTTPS_ISSUANCE_TIMEOUT
+        return self.runner.wait_managed_https(self.scope, self.revision, self.pod, deadline=deadline, **kwargs)
 
     def read(self, *args, timeout):
         self.assertEqual(args[:4], (*self.runner.kubectl, "get"))
@@ -1698,10 +1699,13 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
                 with patch.object(acceptance, "output", side_effect=self.read), self.assertRaises(acceptance.AcceptanceFailure):
                     self.wait()
 
-    def probe(self, *, der=b"leaf", san=None, responses=None, reported=None):
+    def probe(self, *, der=b"leaf", san=None, responses=None, reported=None, readiness=None):
         context = Mock()
-        tcp = [Mock(), Mock()]
-        tls = [Mock(), Mock()]
+        if readiness is None:
+            readiness = [(200, b"iori-next2")]
+        count = len(readiness) + 2
+        tcp = [Mock() for _ in range(count)]
+        tls = [Mock() for _ in range(count)]
         timeline = Mock()
         for index, connection in enumerate(tls):
             timeline.attach_mock(connection, f"tls{index}")
@@ -1711,7 +1715,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         context.wrap_socket.side_effect = [nullcontext(connection) for connection in tls]
         if responses is None:
             responses = [(200, b"iori-next2")] * 2
-        reply = [Mock(status=status, read=Mock(return_value=body)) for status, body in responses]
+        reply = [Mock(status=status, read=Mock(return_value=body)) for status, body in readiness + responses]
         with (patch.object(self.runner, "wait_managed_https", return_value=(self.route, self.root, b"leaf")) as wait,
               patch.object(acceptance, "port_forward", return_value=nullcontext(54321)) as forward,
               patch.object(acceptance.socket, "create_connection", side_effect=[nullcontext(client) for client in tcp]) as sockets,
@@ -1725,17 +1729,40 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             self.runner.verify_managed_https(console, self.address, "2", b"iori-next2", self.pod)
             self.assertEqual(self.runner.command.call_args.args[0], console)
             self.assertEqual(self.runner.command.call_args.args[2:], ("web", "check", "--env", self.address["environmentId"]))
-        wait.assert_called_once_with(self.scope, "2", self.pod, backend_uids=None)
+        wait.assert_called_once_with(self.scope, "2", self.pod, deadline=ANY, backend_uids=None)
         forward.assert_called_once_with(self.runner.kubectl, "prt-envoy", "svc/" + self.route, 443)
-        self.assertEqual(sockets.call_args_list, [call(("127.0.0.1", 54321), timeout=10)] * 2)
+        self.assertEqual(sockets.call_args_list, [call(("127.0.0.1", 54321), timeout=10)] * count)
         context.load_verify_locations.assert_called_once_with(cadata=self.root)
         self.assertFalse(context.hostname_checks_common_name)
         self.assertEqual(context.wrap_socket.call_args_list, [call(client, server_hostname=self.dns) for client in tcp])
         self.assertEqual(http_response.call_args_list, [call(connection) for connection in tls])
-        self.assertEqual(timeline.mock_calls[-2:], [call.tls0.sendall(
-            f"GET /ready HTTP/1.1\r\nHost: {self.dns}\r\nConnection: close\r\n\r\n".encode()),
-            call.tls1.sendall(f"GET /ready HTTP/1.1\r\nHost: {self.dns}\r\nConnection: close\r\n\r\n".encode())])
+        wire = f"GET /ready HTTP/1.1\r\nHost: {self.dns}\r\nConnection: close\r\n\r\n".encode()
+        self.assertEqual(timeline.mock_calls[-2:], [getattr(call, f"tls{i}").sendall(wire) for i in (count - 2, count - 1)])
         return log.getvalue()
+
+    def test_envoy_convergence_precedes_two_new_final_connections(self):
+        with patch.object(acceptance.time, "sleep") as sleep:
+            log = self.probe(readiness=[(503, b""), (200, b"iori-ready"), (200, b"iori-next2")])
+        self.assertEqual(sleep.call_args_list, [call(2), call(2)])
+        self.assertEqual(log.count("stage=envoy_response"), 1)
+        self.assertEqual(log.count("MANAGED_HTTPS_ROUTE"), 1)
+
+    def test_envoy_never_retries_unexpected_content_or_access_failures(self):
+        for response in ((200, b"other"), (403, b""), (301, b""), (200, b"iori-next2!")):
+            with (self.subTest(response=response), patch.object(acceptance.time, "sleep") as sleep,
+                  self.assertRaises(acceptance.AcceptanceFailure)):
+                self.probe(readiness=[response])
+            sleep.assert_not_called()
+            self.assertFalse(self.runner.confirmed_managed_https_routes)
+
+    def test_unprogrammed_listener_uses_only_the_remaining_budget(self):
+        connect = Mock(side_effect=ConnectionResetError)
+        with (patch.object(acceptance.time, "monotonic", side_effect=[100, 100.75, 101]),
+              patch.object(acceptance.time, "sleep") as sleep, redirect_stdout(io.StringIO())):
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "stage=envoy_response"):
+                acceptance.wait_envoy_response(101, connect, 443, b"request", b"iori-ready", "1")
+        sleep.assert_called_once_with(0.25)
+        connect.assert_called_once_with(ANY, 443, 1)
 
     def test_probes_two_connections_and_records_the_exact_route_once(self):
         self.assertIn(f"MANAGED_HTTPS_ROUTE {self.scope} {self.dns}", self.probe())
