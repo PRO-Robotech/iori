@@ -43,40 +43,47 @@ type walGenesisState struct {
 func VerifyPublishedKindWALGenesis(ctx context.Context, cfg WALAdmissionConfig, expected ClosedWALBootstrap,
 	intakeIdentity string,
 ) (ResourceVersion, error) {
+	current, err := readPublishedKindWALGenesis(ctx, cfg, expected, intakeIdentity)
+	return current.version, err
+}
+
+func readPublishedKindWALGenesis(ctx context.Context, cfg WALAdmissionConfig, expected ClosedWALBootstrap,
+	intakeIdentity string,
+) (walGenesisState, error) {
 	if ctx == nil || cfg.Profile != walauthority.ProfileKindSingleNode || expected.Profile != cfg.Profile ||
 		expected.Namespace != cfg.Namespace || expected.Name != cfg.Name || expected.UID != cfg.UID ||
 		expected.InstallationID != cfg.InstallationID || expected.Active || expected.Generation != "0" ||
 		!validVersion(expected.ResourceVersion) || !publishedGenesisIntake.MatchString(intakeIdentity) {
-		return "", ErrInvalidConfig
+		return walGenesisState{}, ErrInvalidConfig
 	}
 	reader, err := NewWALAdmissionReader(cfg)
 	if err != nil {
-		return "", err
+		return walGenesisState{}, err
 	}
 	defer reader.Close()
 	if address, err := netip.ParseAddr(reader.endpoint.Hostname()); err != nil || address.Zone() != "" || address.IsUnspecified() {
-		return "", ErrInvalidConfig
+		return walGenesisState{}, ErrInvalidConfig
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, cfg.Credentials)
 	if err != nil {
-		return "", err
+		return walGenesisState{}, err
 	}
 	raw, _, err := readKubernetesJSON(ctx, reader.client, reader.endpoint, credential, maxWALAdmissionBytes)
 	if err != nil {
-		return "", err
+		return walGenesisState{}, err
 	}
 	current, err := readWALGenesisState(raw, cfg)
 	if err != nil {
-		return "", err
+		return walGenesisState{}, err
 	}
 	if current.generation != 2 || current.version == expected.ResourceVersion ||
 		!current.admission.Active || current.admission.Generation != 1 || current.admission.GenesisIntakeIdentity != intakeIdentity {
-		return "", ErrUnavailable
+		return walGenesisState{}, ErrUnavailable
 	}
-	return current.version, nil
+	return current, nil
 }
 
 // PublishInitialWALAdmission compares and swaps the pinned, closed generation
@@ -85,6 +92,12 @@ func VerifyPublishedKindWALGenesis(ctx context.Context, cfg WALAdmissionConfig, 
 // error leaves publication unconfirmed. The transport sends at most one PUT.
 func PublishInitialWALAdmission(ctx context.Context, cfg WALAdmissionConfig, expected ClosedWALBootstrap,
 	candidate walauthority.Admission,
+) (ResourceVersion, error) {
+	return publishInitialWALAdmission(ctx, cfg, expected, candidate, "", nil)
+}
+
+func publishInitialWALAdmission(ctx context.Context, cfg WALAdmissionConfig, expected ClosedWALBootstrap,
+	candidate walauthority.Admission, templateIdentity string, placement *KindWALPlacement,
 ) (ResourceVersion, error) {
 	if ctx == nil || !walBootstrapInstallationID.MatchString(cfg.InstallationID) ||
 		expected.Namespace != cfg.Namespace || expected.Name != cfg.Name || expected.UID != cfg.UID ||
@@ -129,6 +142,33 @@ func PublishInitialWALAdmission(ctx context.Context, cfg WALAdmissionConfig, exp
 	}
 	replacement := current.object
 	replacement.Spec = spec
+	expectedAnnotations := current.annotations
+	if placement != nil {
+		if !kindHelmGenesisObject(current.labels, current.annotations, cfg.Namespace, templateIdentity) ||
+			current.annotations[kindWALPlacementAnnotation] != "" || current.annotations[kindWALAdmissionUIDAnnotation] != "" ||
+			!placement.valid(candidate, cfg.Namespace) {
+			return "", ErrInvalidResponse
+		}
+		rawPlacement, err := json.Marshal(placement)
+		if err != nil {
+			return "", ErrInvalidResponse
+		}
+		expectedAnnotations = maps.Clone(current.annotations)
+		expectedAnnotations[kindWALPlacementAnnotation] = string(rawPlacement)
+		expectedAnnotations[kindWALAdmissionUIDAnnotation] = cfg.UID
+		var metadata map[string]json.RawMessage
+		if json.Unmarshal(replacement.Metadata, &metadata) != nil {
+			return "", ErrInvalidResponse
+		}
+		metadata["annotations"], err = json.Marshal(expectedAnnotations)
+		if err != nil {
+			return "", ErrInvalidResponse
+		}
+		replacement.Metadata, err = json.Marshal(metadata)
+		if err != nil {
+			return "", ErrInvalidResponse
+		}
+	}
 	body, err := json.Marshal(replacement)
 	if err != nil || len(body) > maxWALAdmissionBytes {
 		return "", ErrInvalidResponse
@@ -171,7 +211,7 @@ func PublishInitialWALAdmission(ctx context.Context, cfg WALAdmissionConfig, exp
 	}
 	written, err := readWALGenesisState(raw, cfg)
 	if err != nil || written.version == current.version || written.generation != 2 || written.admission != candidate ||
-		!maps.Equal(written.labels, current.labels) || !maps.Equal(written.annotations, current.annotations) {
+		!maps.Equal(written.labels, current.labels) || !maps.Equal(written.annotations, expectedAnnotations) {
 		return "", ErrInvalidResponse
 	}
 	if ctx.Err() != nil {

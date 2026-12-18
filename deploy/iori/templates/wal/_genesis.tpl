@@ -131,3 +131,29 @@
   {{- fail "the Kind database lacks the committed generation-one WAL admission matching its immutable bootstrap intake" -}}
 {{- end -}}
 {{- end -}}
+
+{{- define "iori.kindUnifiedWALInstallation" -}}
+{{- $kind := .Values.kindApplication | default dict -}}
+{{- if and (kindIs "bool" $kind.unifiedInstallation) $kind.unifiedInstallation -}}
+  {{- if not (and (eq .Release.Namespace "prt-iori") (eq .Release.Name "iori")) -}}
+    {{- fail "Kind unifiedInstallation requires the iori release in prt-iori" -}}
+  {{- end -}}
+  true
+{{- end -}}
+{{- end -}}
+
+{{- define "iori.kindUnifiedWALTemplateIdentity" -}}
+{{- $database := .Values.postgresql -}}
+{{- $wal := .Values.walAdmission -}}
+{{- $kind := .Values.kindApplication -}}
+{{- if not (and $wal.enabled (eq $wal.profile "kind-single-node") (eq (include "iori.walOwnerWorkload" .) "iori-proxy")
+                 $database.enabled $database.certificateAuthentication $database.walObservationSQL $database.walGenesisSQL
+                 (eq $database.name "iori-postgres") (eq (toString $database.instances) "2") (eq $database.storageClass "standard")
+                 (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` ($wal.name | default ""))
+                 (regexMatch `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$` (default "" $kind.nodeName))
+                 (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` .Values.installationId)) -}}
+  {{- fail "Kind unifiedInstallation requires the original closed WAL, the iori-proxy owner and the certificate-only Kind Cluster with two instances on the configured node" -}}
+{{- end -}}
+{{- list "iori.kind-wal-template.v1" .Release.Namespace .Release.Name .Values.installationId $wal.name $database.name $kind.nodeName
+         ($database.walObservationSQL | sha256sum) ($database.walGenesisSQL | sha256sum) | toJson | sha256sum -}}
+{{- end -}}

@@ -55,17 +55,19 @@ func (w KindWALGenesisWorkload) Valid() bool {
 // For discovery, set the installation's Namespace, ClusterName, IntakeIdentity
 // and optionally NodeName. Pin the returned Topology and NodeUID on later reads.
 type KindWALGenesisInventoryConfig struct {
-	Origin         string
-	RootCAs        *x509.CertPool
-	Credentials    CredentialProvider
-	Timeout        time.Duration
-	Namespace      string
-	ClusterName    string
-	NodeName       string
-	Topology       walauthority.CNPGTopology
-	IntakeIdentity string
-	OwnerWorkload  KindWALGenesisWorkload
-	NodeUID        string
+	Origin              string
+	RootCAs             *x509.CertPool
+	Credentials         CredentialProvider
+	Timeout             time.Duration
+	Namespace           string
+	ClusterName         string
+	NodeName            string
+	Topology            walauthority.CNPGTopology
+	IntakeIdentity      string
+	ClusterUID          string
+	UnifiedInstallation bool
+	OwnerWorkload       KindWALGenesisWorkload
+	NodeUID             string
 }
 
 type KindWALGenesisStorage struct {
@@ -121,9 +123,10 @@ func (c KindWALGenesisInventoryConfig) validScope() bool {
 		return false
 	}
 	if c.Topology == (walauthority.CNPGTopology{}) {
-		return c.NodeUID == ""
+		return c.NodeUID == "" && (c.ClusterUID == "" || c.UnifiedInstallation && genesisUID(c.ClusterUID))
 	}
 	return c.Topology.Valid() && c.Topology.Namespace == c.Namespace && c.Topology.ClusterName == c.ClusterName &&
+		(c.ClusterUID == "" || c.ClusterUID == c.Topology.ClusterUID) &&
 		c.Topology.Primary.PodName == c.ClusterName+"-1" && c.Topology.Standby.PodName == c.ClusterName+"-2" && genesisUID(c.NodeUID)
 }
 
@@ -175,7 +178,7 @@ func decodeGenesisObject(raw []byte, version, kind, namespace, name string, list
 	}) != nil || object.namespace != namespace || (name != "" && object.name != name) ||
 		!dnsSubdomain(object.name) || !genesisUID(object.uid) || !validVersion(object.version) ||
 		object.created.IsZero() || object.created.After(time.Now()) || !validOwnerReferences(object.owners) ||
-		len(object.spec) == 0 || object.spec[0] != '{' {
+		(kind != "ConfigMap" && (len(object.spec) == 0 || object.spec[0] != '{')) {
 		return genesisObject{}, ErrInvalidResponse
 	}
 	return object, nil
@@ -280,7 +283,7 @@ func genesisConditionTrue(conditions []genesisCondition, name, reason string, ge
 
 type genesisSQLRef struct{ Name, Key string }
 
-func validGenesisSQLRefs(refs []genesisSQLRef) bool {
+func validGenesisSQLRefs(refs []genesisSQLRef, unified bool) bool {
 	// The database order bootstrap, when configured, precedes the WAL pair.
 	order := genesisSQLRef{Name: "iori-db-order-bootstrap", Key: "application.sql"}
 	if len(refs) > 0 && refs[0] == order {
@@ -289,6 +292,9 @@ func validGenesisSQLRefs(refs []genesisSQLRef) bool {
 	required := []genesisSQLRef{
 		{Name: "iori-wal-observation-sql", Key: "observation.sql"},
 		{Name: "iori-wal-genesis-intake", Key: "genesis.sql"},
+	}
+	if unified {
+		required[1].Name = "iori-wal-genesis-sql"
 	}
 	if len(refs) < len(required) || !slices.Equal(refs[:len(required)], required) {
 		return false
@@ -309,20 +315,24 @@ func validGenesisSQLRefs(refs []genesisSQLRef) bool {
 	return len(refs) == 0
 }
 
-func validGenesisCluster(cluster genesisObject, c KindWALGenesisInventoryConfig) bool {
+func validGenesisClusterSpec(cluster genesisObject, c KindWALGenesisInventoryConfig) bool {
 	if cluster.deleting != nil || cluster.generation != 1 || cluster.annotations[genesisIntakeAnnotation] != c.IntakeIdentity ||
-		(c.Topology.ClusterUID != "" && c.Topology.ClusterUID != cluster.uid) {
+		(c.Topology.ClusterUID != "" && c.Topology.ClusterUID != cluster.uid) ||
+		(c.ClusterUID != "" && c.ClusterUID != cluster.uid) {
 		return false
 	}
 	var spec struct {
-		Instances        int
-		Bootstrap        map[string]json.RawMessage
-		Replica          *json.RawMessage
-		ExternalClusters []json.RawMessage
-		WALStorage       *json.RawMessage
-		Tablespaces      []json.RawMessage
-		Plugins          []json.RawMessage
-		Storage          struct {
+		Instances               int
+		Bootstrap               map[string]json.RawMessage
+		Replica                 *json.RawMessage
+		ExternalClusters        []json.RawMessage
+		WALStorage              *json.RawMessage
+		Tablespaces             []json.RawMessage
+		Plugins                 []json.RawMessage
+		EnableSuperuserAccess   *bool
+		Certificates            json.RawMessage
+		ProjectedVolumeTemplate json.RawMessage
+		Storage                 struct {
 			StorageClass string
 			PVCTemplate  *json.RawMessage
 		}
@@ -335,6 +345,7 @@ func validGenesisCluster(cluster genesisObject, c KindWALGenesisInventoryConfig)
 	var initdb struct {
 		Database                   string
 		Owner                      string
+		Secret                     struct{ Name string }
 		Import                     *json.RawMessage
 		PostInitApplicationSQLRefs struct {
 			ConfigMapRefs []genesisSQLRef
@@ -343,7 +354,23 @@ func validGenesisCluster(cluster genesisObject, c KindWALGenesisInventoryConfig)
 	}
 	if json.Unmarshal(spec.Bootstrap["initdb"], &initdb) != nil || initdb.Import != nil || initdb.Database != "iori" ||
 		initdb.Owner != "iori_migrate" || len(initdb.PostInitApplicationSQLRefs.SecretRefs) != 0 ||
-		!validGenesisSQLRefs(initdb.PostInitApplicationSQLRefs.ConfigMapRefs) {
+		!validGenesisSQLRefs(initdb.PostInitApplicationSQLRefs.ConfigMapRefs, c.UnifiedInstallation) {
+		return false
+	}
+	if c.UnifiedInstallation && (!kindHelmGenesisObject(cluster.labels, cluster.annotations, c.Namespace, c.IntakeIdentity) ||
+		spec.EnableSuperuserAccess == nil || *spec.EnableSuperuserAccess || initdb.Secret.Name != "iori-cnpg-owner" ||
+		!sameGenesisJSON(spec.Certificates, `{"serverCASecret":"iori-postgres-ca","clientCASecret":"iori-postgres-ca",
+			"serverTLSSecret":"tls-iori-postgres-server","replicationTLSSecret":"tls-iori-postgres-replication-client"}`) ||
+		!sameGenesisJSON(spec.ProjectedVolumeTemplate, `{"defaultMode":292,"sources":[{"configMap":{
+			"name":"iori-wal-genesis-intake","items":[{"key":"intake.json","path":"iori-wal-genesis/intake.json"}]}}]}`)) {
+		return false
+	}
+
+	return true
+}
+
+func validGenesisCluster(cluster genesisObject, c KindWALGenesisInventoryConfig) bool {
+	if !validGenesisClusterSpec(cluster, c) {
 		return false
 	}
 	var status struct {
@@ -651,7 +678,8 @@ func validGenesisFence(policy genesisObject, c KindWALGenesisInventoryConfig) bo
 			"ports":[{"protocol":"TCP","port":8000}]}
 		]
 	}`, c.ClusterName, c.ClusterName, workload, workload)
-	return policy.deleting == nil && policy.annotations[genesisIntakeAnnotation] == c.IntakeIdentity && sameGenesisJSON(policy.spec, expected)
+	return policy.deleting == nil && policy.annotations[genesisIntakeAnnotation] == c.IntakeIdentity && sameGenesisJSON(policy.spec, expected) &&
+		(!c.UnifiedInstallation || kindHelmGenesisObject(policy.labels, policy.annotations, c.Namespace, c.IntakeIdentity))
 }
 
 type genesisLabelSelector struct {
@@ -740,4 +768,35 @@ func sameGenesisJSON(actual json.RawMessage, expected string) bool {
 	}
 	want, err := jcs.Transform([]byte(expected))
 	return err == nil && bytes.Equal(canonical, want)
+}
+
+// ReadInitialKindWALGenesisCluster binds the original object and closed writer
+// fence before the intake is projected and CNPG can run its bootstrap SQL.
+func ReadInitialKindWALGenesisCluster(ctx context.Context, config KindWALGenesisInventoryConfig) (string, error) {
+	if !config.UnifiedInstallation || !config.validScope() {
+		return "", ErrInvalidConfig
+	}
+	origin, client, err := newPinnedKubernetesClient(config.Origin, config.RootCAs, config.Credentials, config.Timeout)
+	if err != nil {
+		return "", err
+	}
+	defer client.CloseIdleConnections()
+	ctx, cancel := context.WithTimeout(ctx, config.Timeout)
+	defer cancel()
+	credential, err := readCredential(ctx, config.Credentials)
+	if err != nil {
+		return "", err
+	}
+	reader := kindGenesisReader{origin: origin, client: client, credential: credential}
+	cluster, err := reader.get(ctx, "/apis/"+cnpgGroupVersion+"/namespaces/"+config.Namespace+"/clusters/"+config.ClusterName,
+		cnpgGroupVersion, cnpgKind, config.Namespace, config.ClusterName)
+	if err != nil || !validGenesisClusterSpec(cluster, config) {
+		return "", fmt.Errorf("Kind WAL genesis initial CNPG Cluster: %w", genesisReadError(err))
+	}
+	fence, err := reader.get(ctx, "/apis/"+genesisNetworkVersion+"/namespaces/"+config.Namespace+"/networkpolicies/"+genesisFenceName,
+		genesisNetworkVersion, "NetworkPolicy", config.Namespace, genesisFenceName)
+	if err != nil || !validGenesisFence(fence, config) || fence.created.After(cluster.created) || cluster.uid == fence.uid {
+		return "", fmt.Errorf("Kind WAL genesis initial NetworkPolicy: %w", genesisReadError(err))
+	}
+	return cluster.uid, nil
 }

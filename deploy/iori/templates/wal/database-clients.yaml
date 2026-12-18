@@ -3,7 +3,13 @@
 {{- $namespace := .Release.Namespace -}}
 {{- $owner := include "iori.kindWALOwnerProfile" . | fromJson -}}
 {{- $admission := .Values.walAdmission.name -}}
-{{- $intake := mustFromJson (get ((lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake").data | default dict) "intake.json") -}}
+{{- $unified := include "iori.kindUnifiedWALInstallation" . -}}
+{{- $intake := dict -}}
+{{- if $unified -}}
+  {{- $intake = dict "identity" (include "iori.kindUnifiedWALTemplateIdentity" .) -}}
+{{- else -}}
+  {{- $intake = mustFromJson (get ((lookup "v1" "ConfigMap" $namespace "iori-wal-genesis-intake").data | default dict) "intake.json") -}}
+{{- end -}}
 {{- $clientSelectors := include "iori.databaseClientsSelectors" . | fromJsonArray -}}
 {{- $mount := "/var/run/iori/database-clients" -}}
 {{- $cliLogin := include "iori.apiCLILogin" . | fromJson -}}
@@ -13,6 +19,9 @@
 {{- $config := dict "origin" $owner.genesis.origin "caFile" (printf "%s/ca.crt" $mount) "tokenFile" (printf "%s/token" $mount)
     "namespace" $namespace "cluster" $cluster "nodeName" $owner.node "admission" $admission "installationId" .Values.installationId
     "intakeFile" (printf "%s/intake.json" $mount) "clients" $clientSelectors -}}
+{{- if $unified -}}
+  {{- $_ := set $config "templateIdentity" $intake.identity -}}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -59,11 +68,17 @@ spec:
       expression: {{ printf "request.namespace == %s && request.name == %s" (toJson $namespace) (toJson $name) | quote }}
   validations:
     - expression: >-
-        params.metadata.uid == {{ $intake.admissionUid | toJson }} &&
         params.spec.installationId == {{ .Values.installationId | toJson }} &&
         params.spec.profile == 'kind-single-node' &&
         params.spec.generation == '1' && params.spec.active &&
+        {{- if $unified }}
+        params.metadata.generation == 2 &&
+        params.metadata.annotations['iori.pro-robotech.io/wal-genesis-admission-uid'] == params.metadata.uid &&
+        params.metadata.annotations[{{ $intakeAnnotation | toJson }}] == {{ $intake.identity | toJson }}
+        {{- else }}
+        params.metadata.uid == {{ $intake.admissionUid | toJson }} &&
         params.spec.genesisIntakeIdentity == {{ $intake.identity | toJson }}
+        {{- end }}
       message: The original Kind WAL admission must be published.
     - expression: >-
         oldObject.metadata.annotations[{{ $intakeAnnotation | toJson }}] == {{ $intake.identity | toJson }} &&

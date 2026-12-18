@@ -2,6 +2,11 @@
 {{- $wal := .Values.walAdmission | default dict }}
 {{- $name := $wal.name | default "iori-mvp" }}
 {{- $workload := include "iori.walOwnerWorkload" . }}
+{{- $unified := include "iori.kindUnifiedWALInstallation" . }}
+{{- $identity := "" }}
+{{- if $unified }}
+  {{- $identity = include "iori.kindUnifiedWALTemplateIdentity" . }}
+{{- end }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -52,6 +57,9 @@ metadata:
   name: iori-kind-wal-genesis
 spec:
   failurePolicy: Fail
+  {{- if $unified }}
+  paramKind: {apiVersion: v1, kind: ConfigMap}
+  {{- end }}
   matchConstraints:
     resourceRules:
       - apiGroups: [iori.pro-robotech.io]
@@ -65,6 +73,27 @@ spec:
   validations:
     - expression: {{ include "iori.walGenesisTransition" (dict "namespace" .Release.Namespace "admission" $name) | quote }}
       message: The WAL owner can only publish the original Kind admission once.
+    {{- if $unified }}
+    - expression: >-
+        params.immutable && params.metadata.name == 'iori-wal-genesis-intake' &&
+        params.metadata.annotations['iori.pro-robotech.io/wal-genesis-intake'] == {{ $identity | toJson }} &&
+        params.data['admission-uid'] == oldObject.metadata.uid &&
+        params.data['admission-rv'] == oldObject.metadata.resourceVersion &&
+        params.data['identity'] == object.spec.genesisIntakeIdentity &&
+        oldObject.metadata.annotations['iori.pro-robotech.io/wal-genesis-intake'] == {{ $identity | toJson }} &&
+        object.metadata.annotations['iori.pro-robotech.io/wal-genesis-intake'] == {{ $identity | toJson }}
+      message: WAL admission must match the immutable original installation intake.
+    - expression: >-
+        !('iori.pro-robotech.io/wal-genesis-placement' in oldObject.metadata.annotations) &&
+        !('iori.pro-robotech.io/wal-genesis-admission-uid' in oldObject.metadata.annotations) &&
+        object.metadata.annotations['iori.pro-robotech.io/wal-genesis-placement'].size() > 0 &&
+        object.metadata.annotations['iori.pro-robotech.io/wal-genesis-placement'].size() <= 4096 &&
+        object.metadata.annotations['iori.pro-robotech.io/wal-genesis-admission-uid'] == oldObject.metadata.uid &&
+        object.metadata.annotations.size() == oldObject.metadata.annotations.size() + 2 &&
+        oldObject.metadata.annotations.all(key, object.metadata.annotations[key] == oldObject.metadata.annotations[key]) &&
+        object.metadata.labels == oldObject.metadata.labels
+      message: The original WAL placement must be recorded at the initial publication.
+    {{- end }}
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -72,6 +101,12 @@ metadata:
   name: iori-kind-wal-genesis
 spec:
   policyName: iori-kind-wal-genesis
+  {{- if $unified }}
+  paramRef:
+    namespace: {{ .Release.Namespace | quote }}
+    name: iori-wal-genesis-intake
+    parameterNotFoundAction: Deny
+  {{- end }}
   validationActions: [Deny]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -87,5 +122,75 @@ subjects:
   - kind: ServiceAccount
     namespace: {{ .Release.Namespace | quote }}
     name: {{ $workload }}
+{{- if $unified }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  namespace: {{ .Release.Namespace | quote }}
+  name: iori-wal-genesis-intake
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [iori-wal-genesis-intake]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  namespace: {{ .Release.Namespace | quote }}
+  name: iori-wal-genesis-intake
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: iori-wal-genesis-intake}
+subjects:
+  - {kind: ServiceAccount, namespace: {{ .Release.Namespace | quote }}, name: {{ $workload | quote }}}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: iori-kind-wal-genesis-intake
+spec:
+  failurePolicy: Fail
+  paramKind: {apiVersion: iori.pro-robotech.io/v1alpha1, kind: WALAdmission}
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [configmaps]
+        scope: Namespaced
+  matchConditions:
+    - name: publisher
+      expression: {{ include "iori.walPublisherIdentity" (dict "namespace" .Release.Namespace "workload" $workload) | quote }}
+  validations:
+    - expression: >-
+        request.namespace == {{ .Release.Namespace | toJson }} && request.name == 'iori-wal-genesis-intake' &&
+        (!has(oldObject.immutable) || !oldObject.immutable) && (!has(oldObject.data) || size(oldObject.data) == 0) &&
+        (!has(oldObject.binaryData) || size(oldObject.binaryData) == 0) &&
+        (!has(object.binaryData) || size(object.binaryData) == 0) && object.immutable &&
+        oldObject.metadata.annotations['iori.pro-robotech.io/wal-genesis-intake'] == {{ $identity | toJson }} &&
+        object.metadata.annotations == oldObject.metadata.annotations && object.metadata.labels == oldObject.metadata.labels
+      message: The WAL owner may only seal the original empty intake, once.
+    - expression: >-
+        params.metadata.generation == 1 && params.spec.generation == '0' && !params.spec.active &&
+        params.metadata.annotations['iori.pro-robotech.io/wal-genesis-intake'] == {{ $identity | toJson }} &&
+        params.spec.installationId == {{ .Values.installationId | toJson }} && params.spec.profile == 'kind-single-node' &&
+        size(object.data) == 4 && object.data['admission-uid'] == params.metadata.uid &&
+        object.data['admission-rv'] == params.metadata.resourceVersion &&
+        object.data['identity'].matches('^[0-9a-f]{64}$') &&
+        object.data['intake.json'].size() > 0 && object.data['intake.json'].size() <= 16384
+      message: The intake must identify the original closed Kind WAL admission.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: iori-kind-wal-genesis-intake
+spec:
+  policyName: iori-kind-wal-genesis-intake
+  paramRef:
+    namespace: {{ .Release.Namespace | quote }}
+    name: {{ $name | quote }}
+    parameterNotFoundAction: Deny
+  validationActions: [Deny]
+{{- end }}
 {{- end }}
 {{- end }}

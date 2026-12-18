@@ -3,6 +3,7 @@
 {{- end -}}
 
 {{- $database := .Values.postgresql }}
+{{- $unified := include "iori.kindUnifiedWALInstallation" . }}
 {{- range list "bootstrapCredentials" "runtimePasswordSecret" }}
   {{- if hasKey $database . }}
     {{- fail (printf "postgresql.%s is unsupported; use the certificate-only Kind PostgreSQL profile" .) }}
@@ -14,7 +15,7 @@
 {{- if and $database.enabled (not $database.certificateAuthentication) }}
   {{- fail "enabling postgresql requires postgresql.certificateAuthentication=true" }}
 {{- end }}
-{{- if and $database.certificateAuthentication (not (and $database.enabled (eq .Release.Name "iori-postgres") (eq .Release.Namespace "prt-iori") (eq $database.name "iori-postgres"))) }}
+{{- if and $database.certificateAuthentication (not (and $database.enabled (or $unified (eq .Release.Name "iori-postgres")) (eq .Release.Namespace "prt-iori") (eq $database.name "iori-postgres"))) }}
   {{- fail "postgresql.certificateAuthentication requires the iori-postgres Cluster and release in prt-iori" }}
 {{- end }}
 {{- if and $database.enabled $database.walGenesisSQL (not $database.walObservationSQL) }}
@@ -57,7 +58,9 @@
   {{- end }}
 {{- end }}
 {{- $genesis := dict }}
-{{- if .walGenesisSQL }}
+{{- if $unified }}
+{{- $genesis = dict "identity" (include "iori.kindUnifiedWALTemplateIdentity" $) "ownerWorkload" "iori-proxy" }}
+{{- else if .walGenesisSQL }}
 {{- $genesis = include "iori.walGenesisIntake" $ | fromJson }}
 {{- end }}
 {{- $restrictedRole := dict "superuser" false "createdb" false "createrole" false "replication" false "bypassrls" false }}
@@ -126,6 +129,10 @@ kind: Cluster
 metadata:
   name: {{ .name | quote }}
   namespace: {{ $.Release.Namespace | quote }}
+  {{- if $unified }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service | quote }}
+  {{- end }}
   annotations:
     helm.sh/resource-policy: keep
     {{- if $genesis }}
@@ -136,6 +143,17 @@ spec:
   enableSuperuserAccess: false
   imageName: {{ .image | quote }}
   certificates: {{ $databaseTLS | toYaml | nindent 4 }}
+  {{- if $unified }}
+  affinity:
+    nodeSelector:
+      kubernetes.io/hostname: {{ $.Values.kindApplication.nodeName | quote }}
+  projectedVolumeTemplate:
+    defaultMode: 292
+    sources:
+      - configMap:
+          name: iori-wal-genesis-intake
+          items: [{key: intake.json, path: iori-wal-genesis/intake.json}]
+  {{- end }}
   {{- with $podSelectors }}
   podSelectorRefs: {{ toYaml . | nindent 4 }}
   {{- end }}
@@ -193,7 +211,7 @@ spec:
           - name: iori-wal-observation-sql
             key: observation.sql
           {{- if $genesis }}
-          - name: iori-wal-genesis-intake
+          - name: {{ ternary "iori-wal-genesis-sql" "iori-wal-genesis-intake" (not (empty $unified)) }}
             key: genesis.sql
           {{- end }}
           {{- end }}
@@ -318,6 +336,33 @@ kind: ConfigMap
 metadata:
   name: iori-wal-genesis-intake
   namespace: {{ $.Release.Namespace | quote }}
+{{- if $unified }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service | quote }}
+  annotations:
+    helm.sh/resource-policy: keep
+    iori.pro-robotech.io/wal-genesis-intake: {{ $genesis.identity | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: iori-wal-genesis-sql
+  namespace: {{ $.Release.Namespace | quote }}
+immutable: true
+data:
+  genesis.sql: |
+    BEGIN;
+    SET LOCAL search_path = pg_catalog, pg_temp;
+    SELECT pg_catalog.set_config('iori_wal_genesis.installation_id', '{{ $.Values.installationId }}', true);
+    WITH input AS MATERIALIZED (
+      SELECT pg_catalog.pg_read_file('/projected/iori-wal-genesis/intake.json', 0, 16385)::jsonb AS marker
+    )
+    SELECT pg_catalog.set_config('iori_wal_genesis.admission_uid', marker->>'admissionUid', true),
+           pg_catalog.set_config('iori_wal_genesis.nonce', marker->>'nonce', true)
+    FROM input;
+    {{- .walGenesisSQL | trim | nindent 4 }}
+    COMMIT;
+{{- else }}
 immutable: true
 data:
   intake.json: {{ $genesis | toJson | quote }}
@@ -328,12 +373,17 @@ data:
     SET LOCAL iori_wal_genesis.nonce = '{{ $genesis.nonce }}';
     {{- .walGenesisSQL | trim | nindent 4 }}
     COMMIT;
+{{- end }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: iori-wal-genesis-fence
   namespace: {{ $.Release.Namespace | quote }}
+  {{- if $unified }}
+  labels:
+    app.kubernetes.io/managed-by: {{ $.Release.Service | quote }}
+  {{- end }}
   annotations:
     iori.pro-robotech.io/wal-genesis-intake: {{ $genesis.identity | quote }}
 spec:

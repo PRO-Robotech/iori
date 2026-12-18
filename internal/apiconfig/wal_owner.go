@@ -19,16 +19,17 @@ import (
 )
 
 type walOwnerConfiguration struct {
-	Version        int                       `json:"version"`
-	InstallationID string                    `json:"installationId"`
-	Profile        walauthority.Profile      `json:"profile,omitempty"`
-	CallerURI      string                    `json:"callerUri"`
-	AllowedCallers map[string]walOwnerCaller `json:"allowedCallers,omitempty"`
-	Timeout        Duration                  `json:"timeout"`
-	Listen         ControllerListener        `json:"listen"`
-	Quorum         *walOwnerQuorum           `json:"quorum,omitempty"`
-	Kubernetes     *walOwnerKubernetes       `json:"kubernetes,omitempty"`
-	Postgres       walOwnerPostgres          `json:"postgres"`
+	Version          int                       `json:"version"`
+	InstallationID   string                    `json:"installationId"`
+	Profile          walauthority.Profile      `json:"profile,omitempty"`
+	CallerURI        string                    `json:"callerUri"`
+	AllowedCallers   map[string]walOwnerCaller `json:"allowedCallers,omitempty"`
+	Timeout          Duration                  `json:"timeout"`
+	Listen           ControllerListener        `json:"listen"`
+	Quorum           *walOwnerQuorum           `json:"quorum,omitempty"`
+	Kubernetes       *walOwnerKubernetes       `json:"kubernetes,omitempty"`
+	KindInstallation *walOwnerKindInstallation `json:"kindInstallation,omitempty"`
+	Postgres         walOwnerPostgres          `json:"postgres"`
 }
 
 type walOwnerCaller struct {
@@ -101,7 +102,7 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if !cfg.Profile.Valid() {
 		return nil, nil, errors.New("invalid WAL owner profile")
 	}
-	if cfg.Profile == walauthority.ProfileKindSingleNode && (cfg.Kubernetes == nil || cfg.Postgres.CNPG == nil) {
+	if cfg.Profile == walauthority.ProfileKindSingleNode && (cfg.Kubernetes == nil || (cfg.Postgres.CNPG == nil && cfg.KindInstallation == nil)) {
 		return nil, nil, errors.New("kind-single-node WAL owner requires Kubernetes admission and CNPG observation")
 	}
 	callers, err := cfg.pinnedCallers()
@@ -112,6 +113,12 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if err != nil {
 		return nil, nil, err
 	}
+	if cfg.KindInstallation != nil {
+		if err := cfg.loadKindWALPlacement(ctx); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	reader, err := cfg.openAdmissionReader(timeout)
 	if err != nil {
 		return nil, nil, fmt.Errorf("configure WAL quorum: %w", err)

@@ -27,11 +27,14 @@ var ErrDatabaseClientsClosed = errors.New("Kind PostgreSQL client policy is clos
 // KindDatabaseClientsConfig binds a Helm-owned NetworkPolicy to the original
 // admission, its installed CNPG cluster, and the exact permitted Pod selectors.
 type KindDatabaseClientsConfig struct {
-	Admission      WALAdmissionConfig
-	Closed         ClosedWALBootstrap
-	IntakeIdentity string
-	ClusterName    string
-	Clients        []map[string]string
+	TemplateIdentity string
+	ClusterUID       string
+	NodeName         string
+	Admission        WALAdmissionConfig
+	Closed           ClosedWALBootstrap
+	IntakeIdentity   string
+	ClusterName      string
+	Clients          []map[string]string
 }
 
 // EnsureKindDatabaseClients verifies the published WAL and the same-release
@@ -42,7 +45,7 @@ func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfi
 	if !dnsLabel.MatchString(cfg.ClusterName) || !validKindDatabaseClientLabels(cfg.Clients) {
 		return ErrInvalidConfig
 	}
-	if _, err := VerifyPublishedKindWALGenesis(ctx, c, cfg.Closed, cfg.IntakeIdentity); err != nil {
+	if err := cfg.verifyPublished(ctx); err != nil {
 		return err
 	}
 	endpoint, client, err := newPinnedKubernetesClient(c.Origin, c.RootCAs, c.Credentials, c.Timeout)
@@ -112,8 +115,7 @@ func EnsureKindDatabaseClients(ctx context.Context, cfg KindDatabaseClientsConfi
 		!sameGenesisJSON(result.spec, string(openSpec)) {
 		return ErrUnavailable
 	}
-	_, err = VerifyPublishedKindWALGenesis(ctx, c, cfg.Closed, cfg.IntakeIdentity)
-	return err
+	return cfg.verifyPublished(ctx)
 }
 
 func (c KindDatabaseClientsConfig) decodePolicy(raw []byte) (genesisObject, json.RawMessage, error) {
@@ -125,7 +127,7 @@ func (c KindDatabaseClientsConfig) decodePolicy(raw []byte) (genesisObject, json
 		policy.labels["app.kubernetes.io/managed-by"] != "Helm" ||
 		policy.annotations["meta.helm.sh/release-name"] != kindDatabaseClientsRelease ||
 		policy.annotations["meta.helm.sh/release-namespace"] != c.Admission.Namespace ||
-		policy.annotations[genesisIntakeAnnotation] != c.IntakeIdentity {
+		policy.annotations[genesisIntakeAnnotation] != c.policyIdentity() {
 		return genesisObject{}, nil, ErrInvalidResponse
 	}
 	var metadata json.RawMessage
@@ -133,6 +135,29 @@ func (c KindDatabaseClientsConfig) decodePolicy(raw []byte) (genesisObject, json
 		return genesisObject{}, nil, ErrInvalidResponse
 	}
 	return policy, metadata, nil
+}
+
+func (c KindDatabaseClientsConfig) policyIdentity() string {
+	if c.TemplateIdentity != "" {
+		return c.TemplateIdentity
+	}
+	return c.IntakeIdentity
+}
+
+func (c KindDatabaseClientsConfig) verifyPublished(ctx context.Context) error {
+	if c.TemplateIdentity == "" {
+		_, err := VerifyPublishedKindWALGenesis(ctx, c.Admission, c.Closed, c.IntakeIdentity)
+		return err
+	}
+	placement, _, err := ReadPublishedKindWALPlacement(ctx, c.Admission, c.Closed, c.IntakeIdentity, c.TemplateIdentity)
+	if err != nil {
+		return err
+	}
+	if placement.Topology.ClusterName != c.ClusterName || placement.Topology.ClusterUID != c.ClusterUID ||
+		placement.Placement.NodeName != c.NodeName {
+		return ErrInvalidResponse
+	}
+	return nil
 }
 
 func validKindDatabaseClientLabels(clients []map[string]string) bool {

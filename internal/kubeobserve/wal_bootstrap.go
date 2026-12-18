@@ -36,6 +36,10 @@ var walBootstrapInstallationID = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{
 // created. It makes a fresh read through the given Kubernetes API origin and
 // has no authority to create or update the admission.
 func VerifyInitialClosedWALAdmission(ctx context.Context, config WALAdmissionConfig) (ClosedWALBootstrap, error) {
+	return verifyInitialClosedWALAdmission(ctx, config, "")
+}
+
+func verifyInitialClosedWALAdmission(ctx context.Context, config WALAdmissionConfig, templateIdentity string) (ClosedWALBootstrap, error) {
 	if !dnsLabel.MatchString(config.Namespace) || !dnsSubdomain(config.Name) ||
 		!walBootstrapInstallationID.MatchString(config.InstallationID) || !config.Profile.Valid() {
 		return ClosedWALBootstrap{}, ErrInvalidConfig
@@ -68,7 +72,17 @@ func VerifyInitialClosedWALAdmission(ctx context.Context, config WALAdmissionCon
 		if err != nil {
 			return ClosedWALBootstrap{}, err
 		}
-		return closedWALBootstrapReceipt(raw, config)
+		receipt, err := closedWALBootstrapReceipt(raw, config)
+		if err != nil || templateIdentity == "" {
+			return receipt, err
+		}
+		pinned := config
+		pinned.UID = receipt.UID
+		state, err := readWALGenesisState(raw, pinned)
+		if err != nil || !kindHelmGenesisObject(state.labels, state.annotations, config.Namespace, templateIdentity) {
+			return ClosedWALBootstrap{}, ErrInvalidResponse
+		}
+		return receipt, nil
 	}
 }
 

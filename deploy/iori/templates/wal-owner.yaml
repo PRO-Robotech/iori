@@ -82,14 +82,15 @@
 {{- end -}}
 
 {{- define "iori.kindWALOwnerProfile" -}}
+{{- $unified := include "iori.kindUnifiedWALInstallation" . -}}
 {{- $owner := .Values.walOwner -}}
 {{- include "iori.rejectWALOwnerInlineMaterial" $owner -}}
 {{- $wal := .Values.walAdmission -}}
 {{- $namespace := .Release.Namespace -}}
 {{- $workload := include "iori.walOwnerWorkload" . -}}
-{{- if not (and .Release.IsInstall (eq $namespace "prt-iori") (not $wal.enabled) (not .Values.postgresql.enabled)
+{{- if not (or $unified (and .Release.IsInstall (eq $namespace "prt-iori") (not $wal.enabled) (not .Values.postgresql.enabled)
                  (eq $wal.profile "kind-single-node")
-                 (or (include "iori.singleReleaseKindDatabase" .) (and (not .Values.api.enabled) (eq .Release.Name $workload)))) -}}
+                 (or (include "iori.singleReleaseKindDatabase" .) (and (not .Values.api.enabled) (eq .Release.Name $workload))))) -}}
 {{- fail "install the Kind WAL owner in prt-iori after the WAL record and database" -}}
 {{- end -}}
 {{- $name := "iori-wal-owner" -}}
@@ -191,6 +192,23 @@
 {{- fail "walOwner.kubernetes.apiServerIP is required" -}}
 {{- end -}}
 {{- $api := include "iori.kubernetesAPI" $apiValues | fromJson -}}
+{{- $mount := "/var/run/iori/wal-owner" -}}
+{{- $podNames := list (printf "%s-1" $clusterName) (printf "%s-2" $clusterName) -}}
+{{- $nodes := dict -}}
+{{- $instances := dict -}}
+{{- $peers := dict -}}
+{{- $kindPlacement := dict -}}
+{{- $volumes := list -}}
+{{- $clusterUID := "" -}}
+{{- $admissionUID := "" -}}
+{{- $templateIdentity := "" -}}
+{{- if $unified -}}
+  {{- $templateIdentity = include "iori.kindUnifiedWALTemplateIdentity" . -}}
+  {{- $_ := set $nodes "primary" .Values.kindApplication.nodeName -}}
+  {{- range $peer := list "primary" "standby" -}}
+    {{- $_ := set $peers $peer (dict "dsnFile" (printf "%s/%s.dsn" $mount $peer) "caFile" (printf "%s/postgres-ca.crt" $mount)) -}}
+  {{- end -}}
+{{- else -}}
 {{- $account := lookup "v1" "ServiceAccount" $namespace $workload -}}
 {{- $record := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" $namespace $admissionName -}}
 {{- $cluster := lookup "postgresql.cnpg.io/v1" "Cluster" $namespace $clusterName -}}
@@ -216,7 +234,7 @@
 {{- include "iori.requireKindPostgresCertificateProfile" (dict "namespace" $namespace "name" $clusterName "cluster" $cluster) -}}
 {{- $intake := (get ($input.data | default dict) "intake.json") | mustFromJson -}}
 {{- $identity := dig "metadata" "annotations" "iori.pro-robotech.io/wal-genesis-intake" "" $cluster -}}
-{{- $clusterUID := $cluster.metadata.uid -}}
+{{- $clusterUID = $cluster.metadata.uid -}}
 {{- $grant := $record.spec -}}
 {{- if not (and (regexMatch $uid $record.metadata.uid) (regexMatch $uid $clusterUID)
                  (eq (toString $record.metadata.generation) "1") (eq $grant.generation "0") (eq $grant.active false)
@@ -234,11 +252,6 @@
                  (eq $primaryName $clusterStatus.currentPrimary) (eq $primaryName $clusterStatus.targetPrimary)) -}}
 {{- fail "WAL startup requires both original CNPG instances with the first instance as the ready primary" -}}
 {{- end -}}
-{{- $podNames := list $primaryName $standbyName -}}
-{{- $mount := "/var/run/iori/wal-owner" -}}
-{{- $nodes := dict -}}
-{{- $instances := dict -}}
-{{- $peers := dict -}}
 {{- $enrollments := list
       (dict "role" "primary" "name" $primaryName)
       (dict "role" "standby" "name" $standbyName) -}}
@@ -296,9 +309,8 @@
 {{- if has $nodeUID (list $clusterUID $instances.primary.podUid $instances.standby.podUid) -}}
   {{- fail "WAL startup requires a distinct Kubernetes identity for the Kind Node" -}}
 {{- end -}}
-{{- $kindPlacement := dict "nodeName" $nodes.primary "nodeUid" $nodeUID -}}
+{{- $kindPlacement = dict "nodeName" $nodes.primary "nodeUid" $nodeUID -}}
 {{- $placementUIDs := list $nodeUID $clusterUID $instances.primary.podUid $instances.standby.podUid -}}
-{{- $volumes := list -}}
 {{- range $peer := $enrollments -}}
   {{- $storage := include "iori.kindWALVolumePlacement" (dict "namespace" $namespace "name" $peer.name
                                                             "node" $nodes.primary "uidPattern" $uid) | mustFromJson -}}
@@ -310,19 +322,25 @@
   {{- $volumes = append $volumes $storage.volumeName -}}
   {{- $_ := set $kindPlacement $peer.role $storage -}}
 {{- end -}}
+{{- $admissionUID = $record.metadata.uid -}}
+{{- end -}}
 {{- $listen := dict "address" (printf ":%s" (include "iori.walOwnerPort" $workload)) "certificateFile" (printf "%s/tls.crt" $mount)
                     "keyFile" (printf "%s/tls.key" $mount) "clientCAFile" (printf "%s/client-ca.crt" $mount) -}}
 {{- $kubernetes := dict "origin" $api.origin "caFile" (printf "%s/kube-ca.crt" $mount)
                          "tokenFile" (printf "%s/token" $mount) "namespace" $namespace
-                         "name" $admissionName "uid" $record.metadata.uid -}}
+                         "name" $admissionName "uid" $admissionUID -}}
 {{- $postgres := dict "maxReplyAge" "30s" "peers" $peers
-                       "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
-                                    "primary" $instances.primary "standby" $instances.standby)
-                       "kindPlacement" $kindPlacement
                        "cnpgServerCertificateFile" (printf "%s/postgres-server.crt" $mount)
                        "cnpgReplicationCertificateFile" (printf "%s/postgres-replication.crt" $mount) -}}
 {{- $config := dict "version" 1 "installationId" $installation "profile" "kind-single-node" "callerUri" $caller
                      "timeout" "3s" "listen" $listen "kubernetes" $kubernetes "postgres" $postgres -}}
+{{- if $unified -}}
+  {{- $_ := set $config "kindInstallation" (dict "cluster" $clusterName "nodeName" $nodes.primary "templateIdentity" $templateIdentity) -}}
+{{- else -}}
+  {{- $_ := set $postgres "cnpg" (dict "namespace" $namespace "clusterName" $clusterName "clusterUid" $clusterUID
+                                       "primary" $instances.primary "standby" $instances.standby) -}}
+  {{- $_ := set $postgres "kindPlacement" $kindPlacement -}}
+{{- end -}}
 {{- if $additional -}}
   {{- $_ := set $config "allowedCallers" $additional -}}
 {{- end -}}
@@ -334,6 +352,9 @@
   "serverCertificateFile" (printf "%s/postgres-server.crt" $genesisMount) "replicationCertificateFile" (printf "%s/postgres-replication.crt" $genesisMount)
   "primaryDSNFile" (printf "%s/primary.dsn" $genesisMount) "standbyDSNFile" (printf "%s/standby.dsn" $genesisMount)
   "consumerDSNFile" (printf "%s/consumer.dsn" $genesisMount) -}}
+{{- if $unified -}}
+  {{- $_ := set $genesisConfig "templateIdentity" $templateIdentity -}}
+{{- end -}}
 {{- if eq $workload "iori-proxy" -}}
   {{- $_ := set $genesisConfig "ownerWorkload" $workload -}}
 {{- end -}}
@@ -351,7 +372,7 @@
 {{- dict "name" $name "namespace" $namespace "workload" $workload "mode" "postgres-wal"
           "image" $image "revision" $revision "imagePullSecrets" $owner.imagePullSecrets
           "config" $config "files" (dict) "mount" $mount "genesis" $genesisConfig "genesisMount" $genesisMount
-          "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes
+          "cluster" $clusterName "node" $nodes.primary "pods" $podNames "persistentVolumes" $volumes "unifiedInstallation" (not (empty $unified))
           "ingressPeers" $ingressPeers "egress" $egress "materialKind" "ConfigMap" "tlsLeaf" "tls-iori-proxy-server" "projectedSources" $sources | toJson -}}
 {{- end -}}
 
@@ -397,7 +418,9 @@
 {{- define "iori.walGenesisVolume" -}}
 {{- $sources := include "iori.walReadSources" (merge (dict "postgresConnectionPhase" "genesis") .profile) | fromJsonArray -}}
 {{- $sources = append $sources .configuration -}}
+{{- if not .profile.unifiedInstallation -}}
 {{- $sources = append $sources (dict "configMap" (dict "name" "iori-wal-genesis-intake" "items" (list (dict "key" "intake.json" "path" "intake.json")))) -}}
+{{- end -}}
 {{- $sources = append $sources (dict "secret" (dict "name" (include "iori.baoCertificateSecret" "iori-postgres-wal-genesis-consumer")
     "items" (list (dict "key" "tls.crt" "path" "consumer.crt") (dict "key" "tls.key" "path" "consumer.key")))) -}}
 {{- dict "name" "genesis-material" "projected" (dict "defaultMode" 288 "sources" $sources) | toJson -}}
@@ -423,6 +446,12 @@ rules:
   - apiGroups: [networking.k8s.io]
     resources: [networkpolicies]
     verbs: [list]
+  {{- if .unifiedInstallation }}
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    resourceNames: [iori-wal-genesis-fence]
+    verbs: [get]
+  {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -444,7 +473,9 @@ rules:
     verbs: [get]
   - apiGroups: [""]
     resources: [persistentvolumes]
+    {{- if not .unifiedInstallation }}
     resourceNames: {{ .persistentVolumes | toJson }}
+    {{- end }}
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -462,7 +493,7 @@ subjects:
 {{- fail "walOwner.enabled must be a boolean" -}}
 {{- end -}}
 {{- $workload := include "iori.walOwnerWorkload" . -}}
-{{- if and $owner.enabled (not .Values.api.enabled) (ne .Release.Name $workload) -}}
+{{- if and $owner.enabled (not .Values.api.enabled) (ne .Release.Name $workload) (not (include "iori.kindUnifiedWALInstallation" .)) -}}
 {{- fail "walOwner.enabled requires its selected WAL owner release or the consuming Iori API release" -}}
 {{- end -}}
 {{- if and $owner.enabled (not .Values.api.enabled) (eq $workload "iori-proxy") (not .Values.proxy.enabled) -}}

@@ -9,7 +9,11 @@
 {{- fail "walAdmission.profile must be production or kind-single-node" }}
 {{- end }}
 {{- end }}
-{{- $existing := lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" .Release.Namespace $name }}
+{{- $unified := include "iori.kindUnifiedWALInstallation" . }}
+{{- $existing := dict }}
+{{- if not $unified }}
+{{- $existing = lookup "iori.pro-robotech.io/v1alpha1" "WALAdmission" .Release.Namespace $name }}
+{{- end }}
 {{- if $existing }}
 {{- if ne $existing.spec.installationId $installation }}
 {{- fail (printf "WALAdmission %s/%s belongs to installation %q" .Release.Namespace $name $existing.spec.installationId) }}
@@ -23,8 +27,15 @@ kind: WALAdmission
 metadata:
   namespace: {{ .Release.Namespace | quote }}
   name: {{ $name | quote }}
+  {{- if $unified }}
+  labels:
+    app.kubernetes.io/managed-by: {{ .Release.Service | quote }}
+  {{- end }}
   annotations:
     helm.sh/resource-policy: keep
+    {{- if $unified }}
+    iori.pro-robotech.io/wal-genesis-intake: {{ include "iori.kindUnifiedWALTemplateIdentity" . | quote }}
+    {{- end }}
 spec:
   version: 1
   installationId: {{ $installation | quote }}

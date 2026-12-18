@@ -741,7 +741,7 @@ spec:
           volumeMounts: {{ $mounts | toYaml | nindent 12 }}
       volumes:
         {{- if include "iori.singleReleaseKindDatabase" . }}
-        {{- include "iori.databaseClientsVolume" . | nindent 8 }}
+        {{- include "iori.databaseClientsVolume" (dict "root" .) | nindent 8 }}
         {{- end }}
         {{- $volumes | toYaml | nindent 8 }}
 {{- if $route }}
