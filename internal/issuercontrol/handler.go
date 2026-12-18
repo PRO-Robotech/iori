@@ -33,7 +33,7 @@ type Config struct {
 }
 
 func NewHandler(config Config, owner Owner) (http.Handler, error) {
-	if !ownerhttp.ValidPeerURI(config.ControllerURI) || config.Timeout <= 0 || config.Timeout > 30*time.Second || owner == nil ||
+	if !ownerhttp.ValidPeerURI(config.ControllerURI) || config.Timeout <= 0 || config.Timeout > MaxTransaction || owner == nil ||
 		config.VerifyWorkload == nil || !config.Profile.Valid() {
 		return nil, errInvalid
 	}

@@ -104,6 +104,7 @@ class ManagedHTTPSIssuerRuntimeTest(unittest.TestCase):
             "vaultOrigin": OPENBAO, "vaultPkiMount": "pki-managed-https", "vaultAuthMount": "/v1/auth/k8s-managed-https",
         })
         self.assertEqual(self.config["version"], 1)
+        self.assertEqual(self.config["timeout"], "45s")
         self.assertEqual(self.config["controllerUri"], "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller")
         self.assertEqual(self.config["listen"]["address"], ":8443")
         self.assertEqual(self.config["listen"]["clientCAFile"], "/etc/iori/openbao-pki/controller-client.ca.crt")

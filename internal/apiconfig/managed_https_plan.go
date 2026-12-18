@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
@@ -37,6 +38,9 @@ func (a *managedHTTPSAuthority) admittedRoute(ctx context.Context, attempt kubeo
 	scope := ownercontrol.Scope{InstallationID: a.lookup.key.InstallationID, ControllerID: a.lookup.controller, Target: a.lookup.target,
 		Address: fenceproof.Address{AccountID: attempt.AccountID, ProjectID: attempt.ProjectID,
 			ApplicationID: attempt.ApplicationID, EnvironmentID: attempt.EnvironmentID}}
+	// Admission runs on its own request context with the original, shorter
+	// dispatch deadline. Never inherit the controller's transaction budget.
+	ctx = controllertarget.WithManagedHTTPSReadRetries(ctx, attempt.EnvironmentID)
 	bound, err := a.resolve(ctx, scope, attempt.ComponentID, attempt.Revision)
 	if err != nil {
 		return nil, err

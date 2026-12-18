@@ -68,6 +68,8 @@ func NewManagedHTTPSWriter(config ManagedHTTPSWriterConfig) (*ManagedHTTPSWriter
 	if err != nil {
 		return nil, err
 	}
+	// Retain the API deadline for every exchange, including the response body.
+	client.Timeout = kube.Timeout
 	return &ManagedHTTPSWriter{config: config, reader: &ManagedHTTPSObserver{
 		origin: origin, api: client, credentials: kube.Credentials, timeout: kube.Timeout,
 	}}, nil
@@ -103,7 +105,9 @@ func (w *ManagedHTTPSWriter) ensure(ctx context.Context, p *ManagedHTTPSRoute, v
 	if !w.valid(p, version, checkCurrent) || !routeReferenceUID(issuerUID) {
 		return ManagedHTTPSUIDs{}, ErrInvalidConfig
 	}
-	ctx, cancel := context.WithTimeout(ctx, w.reader.timeout)
+	// Each resource requires fresh authorization. Bound the six-resource
+	// transaction independently of its single-request and dispatch deadlines.
+	ctx, cancel := context.WithTimeout(ctx, 50*time.Second)
 	defer cancel()
 	release, err := w.config.Receipts.lock(p.name)
 	if err != nil {
@@ -148,9 +152,9 @@ func (w *ManagedHTTPSWriter) ensure(ctx context.Context, p *ManagedHTTPSRoute, v
 			return ManagedHTTPSUIDs{}, err
 		}
 	}
-	state := managedHTTPSWrite{writer: w, plan: p, receipt: receipt, token: token, checkCurrent: checkCurrent}
+	state := managedHTTPSWrite{writer: w, plan: p, receipt: receipt, checkCurrent: checkCurrent}
 	for _, object := range p.objects {
-		if err := state.ensure(ctx, object); err != nil {
+		if err := state.ensureOne(ctx, object); err != nil {
 			return ManagedHTTPSUIDs{}, err
 		}
 	}
@@ -187,6 +191,20 @@ func (w *ManagedHTTPSWriter) receiptDigests(p *ManagedHTTPSRoute) (binding, desi
 func managedHTTPSSHA256(raw []byte) string {
 	digest := sha256.Sum256(raw)
 	return "sha256:" + hex.EncodeToString(digest[:])
+}
+
+// Bind the writer token and the admission lease to the very same context.
+// Reopen projected credentials between resources so that a rotation cannot
+// alter an armed request or stall the unstarted remainder of the plan.
+func (s managedHTTPSWrite) ensureOne(ctx context.Context, object managedHTTPSObject) error {
+	dispatch, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	token, err := readCredential(dispatch, s.writer.reader.credentials)
+	if err != nil {
+		return err
+	}
+	s.token = token
+	return s.ensure(dispatch, object)
 }
 
 func (s managedHTTPSWrite) ensure(ctx context.Context, object managedHTTPSObject) error {
