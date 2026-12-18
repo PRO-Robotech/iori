@@ -8,16 +8,14 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
-	"sync"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 )
 
 // RunInstallation reconciles an installation's targets until ctx is canceled.
-// The ordinary discovery pass still validates all targets and controls readiness.
-// While its effects are running, an additional pass uses listings to find new
-// revisions and retry incomplete rollouts. The same worker handles all effects.
+// While effects are running, discovery can find new revisions and refresh
+// readiness after a complete, validated scan. One worker handles all effects.
 func (c *Controller) RunInstallation(ctx context.Context, interval time.Duration, emit func(Event), observe func(error)) error {
 	if c == nil || c.account == nil || interval <= 0 || emit == nil {
 		return errors.New("installation polling requires account discovery, a positive interval and an event sink")
@@ -31,23 +29,25 @@ func (c *Controller) RunInstallation(ctx context.Context, interval time.Duration
 		var discoveryErr error
 		batch := c.discoverTargets(ctx, emit, func(err error) {
 			discoveryErr = err
-			observe(err)
+			if err != nil && ctx.Err() == nil {
+				observe(err)
+			}
 		})
+		finished := c.account.atStart() && discoveryErr == nil && ctx.Err() == nil
+		if finished {
+			observe(nil)
+		}
 		// Use the extra listing only when the normal poll fit the account
 		// discovery budget. It can then identify unchanged work in that pass.
-		complete := startedAtBeginning && c.account.atStart() && discoveryErr == nil && ctx.Err() == nil
+		complete := startedAtBeginning && finished
 		if complete {
 			ready = ready.orderBatch(batch)
 		} else {
 			// Keep no history across an incomplete walk or a discovery error.
 			ready = nil
 		}
-		if complete && len(batch) > 1 {
-			c.reconcileInstallationBatch(ctx, interval, batch, ready, emit, observe)
-		} else {
-			for _, target := range batch {
-				c.attemptInstallationTarget(ctx, interval, target, false, ready, emit)
-			}
+		if len(batch) > 0 {
+			c.reconcileInstallationBatch(ctx, interval, batch, ready, complete && len(batch) > 1, emit, observe)
 		}
 		if !waitForPoll(ctx, interval) {
 			break
@@ -119,36 +119,31 @@ func (candidate targetCandidate) version() pair {
 }
 
 func (c *Controller) reconcileInstallationBatch(ctx context.Context, interval time.Duration, batch []enrolledTarget, recent installationReadiness,
-	emit func(Event), observe func(error),
+	prioritize bool, emit func(Event), observe func(error),
 ) {
 	scanCtx, stop := context.WithCancel(ctx)
-	updates := make(chan []targetCandidate)
+	var updates chan []targetCandidate
+	if prioritize {
+		updates = make(chan []targetCandidate)
+	}
+	preparations := make(chan func(), 1)
 	stopped := make(chan struct{})
-	var callbacks sync.Mutex
-	emitEvent := func(event Event) {
-		callbacks.Lock()
-		defer callbacks.Unlock()
-		emit(event)
-	}
-	discoveryFailure := func(event Event) {
-		callbacks.Lock()
-		defer callbacks.Unlock()
-		if ctx.Err() == nil {
-			c.account.mu.Lock()
-			c.account.ready = false
-			c.account.mu.Unlock()
-			observe(event.Err)
-			emit(event)
-		}
-	}
+	callbacks := &installationDiscoveryCallbacks{ctx: ctx, account: c.account, emit: emit, observe: observe}
 	go func() {
 		defer close(stopped)
-		c.scanInstallationUpdates(scanCtx, interval, updates, discoveryFailure, emitEvent)
+		c.scanInstallationUpdates(scanCtx, interval, updates, preparations, callbacks)
 	}()
 	defer func() {
 		stop()
 		<-stopped
 	}()
+	preparePending := func() {
+		select {
+		case prepare := <-preparations:
+			prepare()
+		default:
+		}
+	}
 
 	attempts := make(map[string]installationAttempt, len(batch))
 	waiting := make(map[string]*Enrollment, len(batch))
@@ -160,6 +155,7 @@ func (c *Controller) reconcileInstallationBatch(ctx context.Context, interval ti
 	}
 	var hints []targetCandidate
 	for _, target := range batch {
+		preparePending()
 		id := target.candidate.address().EnvironmentID
 		delete(waiting, id)
 		if ctx.Err() != nil || attempts[id].hint.version().advances(target.candidate.version()) {
@@ -167,11 +163,12 @@ func (c *Controller) reconcileInstallationBatch(ctx context.Context, interval ti
 				release()
 			}
 		} else {
-			attempts[id] = c.attemptInstallationTarget(ctx, interval, target, false, recent, emitEvent)
+			attempts[id] = c.attemptInstallationTarget(ctx, interval, target, false, recent, callbacks.event)
 		}
 		if ctx.Err() != nil {
 			continue
 		}
+		preparePending()
 		select {
 		case hints = <-updates:
 		default:
@@ -191,10 +188,10 @@ func (c *Controller) reconcileInstallationBatch(ctx context.Context, interval ti
 		enrollment, ready, err := c.enrollCandidate(ctx, hint)
 		if err != nil {
 			attempts[id] = installationAttempt{hint: hint, retryAfter: time.Now().Add(interval)}
-			discoveryFailure(hint.failure(err))
+			callbacks.failure(hint.failure(err))
 		}
 		if ready {
-			attempts[id] = c.attemptInstallationTarget(ctx, interval, enrolledTarget{hint, enrollment}, true, recent, emitEvent)
+			attempts[id] = c.attemptInstallationTarget(ctx, interval, enrolledTarget{hint, enrollment}, true, recent, callbacks.event)
 		}
 	}
 }
@@ -245,39 +242,6 @@ func nextInstallationUpdate(hints []targetCandidate, attempts map[string]install
 		}
 	}
 	return retry, !retryAfter.IsZero()
-}
-
-func (c *Controller) scanInstallationUpdates(ctx context.Context, interval time.Duration, updates chan<- []targetCandidate,
-	discoveryFailure, emit func(Event),
-) {
-	// The account walk needs its own pagination state. Its observation can
-	// invalidate readiness on failure, and only normal discovery restores it.
-	account := &accountDiscovery{reader: c.account.reader, template: c.account.template}
-	for waitForPoll(ctx, interval) {
-		var hints []targetCandidate
-		failed := false
-		_ = c.walkTargets(ctx, account, func(candidate targetCandidate) error {
-			hints = append(hints, candidate)
-			return nil
-		}, func(event Event) {
-			if ctx.Err() != nil {
-				return
-			}
-			if !failed {
-				failed = true
-				discoveryFailure(event)
-			} else {
-				emit(event)
-			}
-		})
-		// Backpressure allows only one outstanding supplemental result, even
-		// if the current target takes much longer than the polling interval.
-		select {
-		case updates <- hints:
-		case <-ctx.Done():
-			return
-		}
-	}
 }
 
 func waitForPoll(ctx context.Context, interval time.Duration) bool {

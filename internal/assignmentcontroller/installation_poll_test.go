@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -197,7 +198,7 @@ func TestInstallationBatchCancelsScannerAndReleasesWaitingOwners(t *testing.T) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			controller.reconcileInstallationBatch(ctx, pollTestInterval, batch, nil, func(event Event) {
+			controller.reconcileInstallationBatch(ctx, pollTestInterval, batch, nil, true, func(event Event) {
 				if !errors.Is(event.Err, context.Canceled) {
 					t.Errorf("unexpected reconciliation event: %+v", event)
 				}
@@ -250,7 +251,7 @@ func TestInstallationBatchReleasesSupersededOwnerBeforeSuccessiveUpdates(t *test
 			}
 			batch = append(batch, enrolledTarget{candidate, enrollment})
 		}
-		controller.reconcileInstallationBatch(t.Context(), pollTestInterval, batch, nil, func(event Event) {
+		controller.reconcileInstallationBatch(t.Context(), pollTestInterval, batch, nil, true, func(event Event) {
 			if event.Err != errPollTestAttempt && event.Err != errPollTestStatus {
 				t.Errorf("unexpected event: %+v", event)
 			}
@@ -294,6 +295,90 @@ func TestRunInstallationSupplementalListingFailureInvalidatesReadiness(t *testin
 			lists != 2 || gets != 1 || discoveryEvents != 1 {
 			t.Fatalf("run error %v, readiness %v, ready %t, listings %d, target reads %d, discovery events %d",
 				err, readiness, controller.account.ready, lists, gets, discoveryEvents)
+		}
+	})
+}
+
+func TestRunInstallationRefreshesReadinessDuringLongEffects(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := time.Now()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		go func() {
+			time.Sleep(170 * time.Second)
+			cancel()
+		}()
+
+		unavailable := errors.New("fixture final discovery page unavailable")
+		gets, failures := 0, 0
+		pages := make(map[time.Duration][]int)
+		reader := accountDiscoveryReader{
+			discoveryReader: discoveryReader{
+				list: func(_ context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+					if request.GetProjectId() == "project" {
+						return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{pollTestRow(1, 1)}}, nil
+					}
+					return &ioriv1.ListTargetsResponse{}, nil
+				},
+				get: func(ctx context.Context, _ string) (*ioriv1.ControllerTarget, error) {
+					gets++
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			},
+			listProjects: func(_ context.Context, request *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+				elapsed := time.Since(started)
+				index, _ := strconv.Atoi(request.GetPageToken())
+				pages[elapsed] = append(pages[elapsed], index)
+				if request.GetPageSize() != assignedProjectPageSize {
+					t.Errorf("unexpected discovery page size: %d", request.GetPageSize())
+				}
+				if elapsed == 0 {
+					return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{"project"}}, nil
+				}
+				if elapsed == 92*time.Second && index == 4 {
+					return nil, unavailable
+				}
+				if index == 4 {
+					return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{"project"}}, nil
+				}
+				return &ioriv1.ListAssignedProjectsResponse{
+					ProjectIds:    []string{fmt.Sprintf("earlier-project-%d", index)},
+					NextPageToken: proto.String(strconv.Itoa(index + 1)),
+				}, nil
+			},
+		}
+		template := Enrollment{Address: fenceproof.Address{AccountID: "account"}}
+		controller := &Controller{reader: reader, account: &accountDiscovery{reader: reader, template: template}}
+		type observation struct {
+			elapsed time.Duration
+			err     error
+		}
+		var observations []observation
+		err := controller.RunInstallation(ctx, pollTestInterval, func(event Event) {
+			if event.Err == unavailable {
+				failures++
+			} else if !errors.Is(event.Err, context.Canceled) {
+				t.Errorf("unexpected event: %+v", event)
+			}
+		}, func(err error) {
+			observations = append(observations, observation{elapsed: time.Since(started), err: err})
+		})
+		want := []observation{{0, nil}, {46 * time.Second, nil}, {92 * time.Second, unavailable},
+			{95 * time.Second, nil}, {141 * time.Second, nil}}
+		if err != nil || !slices.Equal(observations, want) || gets != 1 || failures != 1 || !controller.account.ready {
+			t.Fatalf("run error %v, readiness %v, ready %t, reconcile reads %d, discovery events %d",
+				err, observations, controller.account.ready, gets, failures)
+		}
+		wantFirstPages, wantLastPage := []int{0, 1, 2, 3}, []int{4}
+		for _, second := range []time.Duration{45, 91, 94, 140} {
+			start := second * time.Second
+			if !slices.Equal(pages[start], wantFirstPages) || !slices.Equal(pages[start+time.Second], wantLastPage) {
+				t.Fatalf("unexpected project walk at %v: %v / %v", start, pages[start], pages[start+time.Second])
+			}
+		}
+		if !slices.Equal(pages[93*time.Second], wantLastPage) || len(pages) != 10 {
+			t.Fatalf("unexpected project listing times: %v", pages)
 		}
 	})
 }
@@ -398,14 +483,18 @@ func TestInstallationReadyHintsNeverSkipOrdinaryReconciliation(t *testing.T) {
 		}
 		start := time.Now()
 		recent := schedule.orderBatch(batch)
-		c.reconcileInstallationBatch(ctx, pollTestInterval, batch, recent, func(e Event) {
+		c.reconcileInstallationBatch(ctx, pollTestInterval, batch, recent, true, func(e Event) {
 			if e.Err != errPollTestAttempt {
 				t.Fatalf("unexpected reconciliation error: %v", e.Err)
 			}
 			if len(order) == 1 && time.Since(start) != 12*time.Second {
 				t.Error("new target waited for the existing batch")
 			}
-		}, func(err error) { t.Errorf("unexpected discovery error: %v", err) })
+		}, func(err error) {
+			if err != nil {
+				t.Errorf("unexpected discovery error: %v", err)
+			}
+		})
 		want := []string{}
 		for _, n := range []int{5, 1, 2, 3, 4} {
 			want = append(want, pollTestRow(n, 1).Address.EnvironmentId)
