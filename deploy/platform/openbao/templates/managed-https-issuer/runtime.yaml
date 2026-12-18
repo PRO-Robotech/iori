@@ -81,8 +81,6 @@ listener "unix" {
   {{- fail "managed-https-issuer requires the installed prt-cert-manager/cert-manager ServiceAccount" -}}
 {{- end -}}
 {{- $apiBackend := include "iori.platform.openbao.controlPlaneBackend" $name | mustFromJson -}}
-{{- $apiIP := $apiBackend.address -}}
-{{- $apiPort := $apiBackend.port -}}
 {{- $configDir := "/etc/iori/managed-https" -}}
 {{- $kubeDir := "/var/run/iori/kubernetes" -}}
 {{- $vaultTrust := "/etc/iori/openbao" -}}
@@ -112,7 +110,7 @@ listener "unix" {
   "controllerUri" "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller"
   "listen" (dict "address" ":8443" "certificateFile" (printf "%s/tls.crt" $tlsDir) "keyFile" (printf "%s/tls.key" $tlsDir)
     "clientCAFile" (printf "%s/controller-client.ca.crt" $pkiDir))
-  "kubernetes" (dict "origin" (printf "https://%s:%d" $apiIP $apiPort) "caFile" (printf "%s/ca.crt" $kubeDir) "tokenFile" (printf "%s/token" $kubeDir))
+  "kubernetes" (dict "origin" $apiBackend.origin "caFile" (printf "%s/ca.crt" $kubeDir) "tokenFile" (printf "%s/token" $kubeDir))
   "vaultReaderSocket" (index $agents 0).socket "vaultWriterSocket" (index $agents 1).socket
   "vaultCaFile" (printf "%s/ca.crt" $vaultTrust) "signingRootFile" (printf "%s/root.crt" $pkiDir) -}}
 {{- $_ := set $data "config.json" ($config | mustToJson) -}}
@@ -302,8 +300,8 @@ spec:
       ports: [{port: 8443, protocol: TCP}]
   egress:
     - to:
-        - ipBlock: {cidr: {{ printf "%s/32" $apiIP | quote }}}
-      ports: [{port: {{ $apiPort }}, protocol: TCP}]
+        - ipBlock: {cidr: {{ printf "%s/32" $apiBackend.address | quote }}}
+      ports: [{port: {{ $apiBackend.port }}, protocol: TCP}]
     - to:
         - podSelector:
             matchLabels: {{ $openbaoLabels | toYaml | nindent 14 }}

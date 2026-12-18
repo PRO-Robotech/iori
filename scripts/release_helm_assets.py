@@ -250,7 +250,7 @@ V60_INSTALLATIONS_SHA256 = "2b2bafed6386f1f46d8cd026c931b9145128cd8fca46ed5e3284
 V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
 V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-cert-manager-0.2.0.tgz": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f",
-    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "1d85abd5b8a636144a4199901d80f3b8aa8011b53397d4a5c859aefb00cba892",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "0726fe58608266dd28bc2b03e22a83bd2546c3b670e99270c9a27568b40d906c",
     "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "b0227fdfc33329efc0636b2884760604fc5ac4941360f6234a9f4a936cef9666",
     "deploy/platform/helm/iori-zot-0.2.0.tgz": "0df1f8c2d4f4d4a5bde7b9f6ed874a2d58e44bcb534d3983c9a0ab4fa8bc807f",
     "deploy/platform/helm/iori-envoy-0.2.0.tgz": "04d2daa763f82f11cd22613a8c9e57bc8bec7e13f759abc96c04ade473291b15",

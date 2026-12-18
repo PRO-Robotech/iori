@@ -100,6 +100,7 @@ class OpenBaoBootstrapTest(unittest.TestCase):
             self.assertIn(error, result.stderr)
             return {}
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse("%!" in result.stdout, "Go template formatter error in the rendered release")
         docs = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
         resources = {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
         self.assertEqual(len(resources), len(docs))
@@ -187,6 +188,15 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertFalse([path for path in self.server.requests if "gatewayclasses" in path])
         config = json.loads(docs["ConfigMap", owner]["data"]["config.json"])
         self.assertEqual(config["version"], 2)
+        origin = config["kubernetes"]["origin"]
+        self.assertEqual(origin, "https://172.18.0.2:6443")
+        auth = docs["Job", "openbao-authorization-controller"]["spec"]["template"]["spec"]
+        self.assertEqual(auth["initContainers"][0]["args"][-1], origin)
+        self.assertEqual(auth["containers"][0]["args"][-1], origin)
+        self.assertIn({
+            "to": [{"ipBlock": {"cidr": "172.18.0.2/32"}}],
+            "ports": [{"port": 6443, "protocol": "TCP"}],
+        }, docs["NetworkPolicy", owner]["spec"]["egress"])
         self.assertEqual(config["profile"]["gatewayClass"], {"name": "envoy"})
         self.assertEqual(config["profile"]["controllerName"], "gateway.envoyproxy.io/prt-envoy")
         self.assertEqual(config["profile"]["certificateRequester"], {
