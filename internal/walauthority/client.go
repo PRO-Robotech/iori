@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"log/slog"
 	"regexp"
 	"strconv"
 	"sync"
@@ -110,7 +111,7 @@ func (c *Client) Confirm(ctx context.Context, approval store.WALApproval, bounda
 	return err
 }
 
-func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) (store.WALApproval, error) {
+func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) (_ store.WALApproval, failure error) {
 	if c == nil || c.transport == nil {
 		return store.WALApproval{}, errUnavailable
 	}
@@ -119,24 +120,44 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	}
 	call, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+	attemptStarted := time.Now()
+	stage, httpStatus := "preflight", 0
+	var trace walHTTPTrace
+	logger := slog.Default()
+	if logger.Enabled(ctx, slog.LevelWarn) {
+		call = trace.withContext(call)
+		defer func() {
+			if failure == nil {
+				return
+			}
+			if stage == "http_exchange" {
+				stage = trace.failureStage(httpStatus, failure)
+			}
+			logWALClientFailure(logger, ctx, call, packet, stage, httpStatus, attemptStarted)
+		}()
+	}
 	if call.Err() != nil {
 		return store.WALApproval{}, errUnavailable
 	}
+	stage = "request_id_generation"
 	id, err := uuid.NewRandom()
 	if err != nil {
 		return store.WALApproval{}, errUnavailable
 	}
 	packet.Version, packet.RequestID, packet.InstallationID = wireVersion, id.String(), c.installationID
 
+	stage = "http_exchange"
 	started := time.Now()
-	raw, err := c.read(call, packet)
+	raw, httpStatus, err := c.read(call, packet)
 	if err != nil {
 		return store.WALApproval{}, err
 	}
+	stage = "response_decode"
 	response, err := decodeResponse(raw, packet.Phase, c.profile)
 	if err != nil {
 		return store.WALApproval{}, err
 	}
+	stage = "response_binding"
 	observed, err := time.Parse(time.RFC3339Nano, response.ObservedAt)
 	if err != nil || !utcInstant.MatchString(response.ObservedAt) || observed.Before(started.Add(-clockSkew)) ||
 		observed.After(time.Now().Add(clockSkew)) || response.Version != packet.Version || response.RequestID != packet.RequestID ||
@@ -144,6 +165,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 		return store.WALApproval{}, errInvalidResponse
 	}
 
+	stage = "approval_validation"
 	approval := response.Approval
 	generation := approval.generation(c.profile)
 	if generation == 0 {
@@ -156,9 +178,11 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 		}
 		primary.ServerAddress = *response.ServingAddress
 	}
+	stage = "approval_high_water_mark"
 	if err := c.observe(call, generation, approval); err != nil {
 		return store.WALApproval{}, err
 	}
+	stage = "approval_binding"
 	if primary != packet.Primary {
 		return store.WALApproval{}, errApprovalChanged
 	}
@@ -166,10 +190,12 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 		if approval.Generation != packet.Generation || approval.Standby.Channel != packet.StandbyChannel {
 			return store.WALApproval{}, errApprovalChanged
 		}
+		stage = "flush_proof"
 		if !response.Flush.proves(approval, insert) {
 			return store.WALApproval{}, errFlushUnproven
 		}
 	}
+	stage = "before_return"
 	if call.Err() != nil {
 		return store.WALApproval{}, errUnavailable
 	}

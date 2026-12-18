@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -30,10 +31,10 @@ func newTransport(config Config, connectionLimit int) (*ownerhttp.Client, error)
 	return client, nil
 }
 
-func (c *Client) read(ctx context.Context, packet wireRequest) ([]byte, error) {
+func (c *Client) read(ctx context.Context, packet wireRequest) ([]byte, int, error) {
 	payload, err := json.Marshal(packet)
 	if err != nil {
-		return nil, errUnavailable
+		return nil, 0, errUnavailable
 	}
 	transport := c.transport
 	switch store.RequestClassFromContext(ctx) {
@@ -42,12 +43,12 @@ func (c *Client) read(ctx context.Context, packet wireRequest) ([]byte, error) {
 	case store.ReadinessProbeRequest:
 		transport = c.probes
 	}
-	raw, err := transport.Post(ctx, payload)
+	raw, status, err := transport.PostStatus(ctx, payload)
 	if errors.Is(err, ownerhttp.ErrInvalidResponse) {
-		return nil, errInvalidResponse
+		return nil, status, errInvalidResponse
 	}
-	if err != nil {
-		return nil, errUnavailable
+	if err != nil || status != http.StatusOK {
+		return nil, status, errUnavailable
 	}
-	return raw, nil
+	return raw, status, nil
 }

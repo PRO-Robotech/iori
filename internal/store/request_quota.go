@@ -17,6 +17,7 @@ import (
 // confirmed rate denial. An error makes the decision unavailable, even if the
 // charge has already committed.
 func (s *Store) SpendRequestQuota(ctx context.Context, subject string, address Address, mutation, controller bool) (time.Duration, error) {
+	ctx = withWALOperation(ctx, "request_quota")
 	const query = `SELECT iori.spend_request_quota($1, $2, $3, $4, $5, $6::text::numeric)`
 	var retryMicroseconds int64
 	err := withWALApproval(ctx, s.requestPool(ctx), s.authority, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx, approval WALApproval) (bool, error) {

@@ -533,7 +533,7 @@ func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, objec
 	if !allowedQuestion(object, relation) {
 		return false, fmt.Errorf("%w: invalid Kaname permission question", ErrUnavailable)
 	}
-	traceID, _ := ctx.Value(traceIDKey{}).(string)
+	traceID := TraceIDFromContext(ctx)
 	if !canonicalID.MatchString(traceID) {
 		traceID = rand.Text()
 	}

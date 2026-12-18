@@ -131,6 +131,7 @@ func visitCatalogSnapshot[T any](ctx context.Context, s *Store, address Address,
 	if q.Limit < 0 || q.Limit > CatalogCandidateLimit+1 {
 		return errors.New("invalid catalog snapshot limit")
 	}
+	ctx = withWALOperation(ctx, "catalog_snapshot")
 	// Retain the authorization bound of the heavy SQL pool independently
 	// of its connection lifetime.
 	select {

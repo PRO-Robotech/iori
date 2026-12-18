@@ -119,6 +119,7 @@ func scanVaultVersion(row pgx.Row) (*VaultItem, error) {
 
 // ReadVaultItem reads a live published version, with version zero selecting the head.
 func (s *Store) ReadVaultItem(ctx context.Context, address Address, kind, itemID string, version int64) (*VaultItem, error) {
+	ctx = withWALOperation(ctx, "vault_metadata")
 	var item *VaultItem
 	err := s.protected(ctx, address, pgx.RepeatableRead, pgx.ReadOnly, func(tx pgx.Tx) (bool, error) {
 		if err := requireConfirmedReadEnvironment(ctx, tx, address); err != nil {
@@ -228,6 +229,7 @@ func (s *Store) AuditVaultRead(ctx context.Context, audit VaultReadAudit) error 
 	if audit.Version <= 0 {
 		return ErrNotFound
 	}
+	ctx = withWALOperation(ctx, "vault_read_audit")
 	audit.OwnerAccountID = receiptOwnerAccount(audit.Address, audit.OwnerAccountID)
 	return s.protected(ctx, audit.Address, pgx.ReadCommitted, pgx.ReadWrite, func(tx pgx.Tx) (bool, error) {
 		if err := lockVaultEnvironment(ctx, tx, audit.Address); err != nil {

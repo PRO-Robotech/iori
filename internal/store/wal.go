@@ -52,6 +52,23 @@ type databaseSession struct {
 	localFlushBehind bool
 }
 
+type walOperationKey struct{}
+
+type walOperation struct {
+	name    string
+	started time.Time
+}
+
+func withWALOperation(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, walOperationKey{}, walOperation{name: name, started: time.Now()})
+}
+
+// WALOperationFromContext identifies the local operation for operator diagnostics.
+func WALOperationFromContext(ctx context.Context) (name string, started time.Time) {
+	operation, _ := ctx.Value(walOperationKey{}).(walOperation)
+	return operation.name, operation.started
+}
+
 type dbQueryRower interface {
 	QueryRow(context.Context, string, ...any) pgx.Row
 }

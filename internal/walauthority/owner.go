@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"log/slog"
 	"mime"
 	"net/http"
 	"slices"
@@ -129,6 +128,7 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	started := time.Now()
 	reply, ok := o.verify(ctx, packet)
 	if !ok {
 		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
@@ -136,15 +136,19 @@ func (o *walOwner) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := json.Marshal(reply)
 	if err != nil || len(body) > maxResponseBytes || verificationExpired(ctx) {
+		logWALOwnerFailure(ctx, packet, "response_finalize", started)
 		http.Error(w, "WAL authority unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	if !authorizedWALCaller(r.TLS, o.callerURI, o.allowedCallers...) {
+		logWALOwnerFailure(ctx, packet, "caller_revalidation", started)
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	_, _ = w.Write(body)
+	if _, err := w.Write(body); err != nil {
+		logWALOwnerFailure(ctx, packet, "response_write", started)
+	}
 }
 
 func verificationExpired(ctx context.Context) bool {
@@ -218,8 +222,7 @@ func (o *walOwner) verify(ctx context.Context, packet wireRequest) (wireResponse
 	// Only log fixed stage names and the validated phase. Admission details,
 	// addresses, database errors and request bodies must not reach the log.
 	reject := func(stage string) (wireResponse, bool) {
-		slog.WarnContext(ctx, "WAL verification unavailable", "phase", packet.Phase, "stage", stage,
-			"elapsed_ms", time.Since(started).Milliseconds(), "expired", verificationExpired(ctx))
+		logWALOwnerFailure(ctx, packet, stage, started)
 		return wireResponse{}, false
 	}
 	admission, ok := o.readAdmission(ctx)
