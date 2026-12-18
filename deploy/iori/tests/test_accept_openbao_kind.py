@@ -2611,6 +2611,41 @@ class AcceptanceInputTest(unittest.TestCase):
             ("/fixture/bin/iori", "admin", "attach", "--port", "1234"), ("public CA", 443, 9096),
         )
 
+    def test_admission_readiness_detects_recovery_between_checks_and_replacement(self):
+        runner = Mock()
+        pod = {"metadata": {"namespace": "prt-iori", "uid": "3a516b0c-4d19-4693-bff5-56445fa985c1"},
+               "spec": {"serviceAccountName": "iori-controller"},
+               "status": {"phase": "Running",
+                          "conditions": [{"type": "Ready", "status": "True", "lastTransitionTime": "2026-12-18T12:00:01Z"}],
+                          "containerStatuses": [{"name": "iori-controller", "ready": True, "restartCount": 0}]}}
+        runner.read_kube.return_value = {"items": [pod]}
+        baseline = acceptance.admission_readiness(runner)
+        self.assertEqual(acceptance.admission_readiness(runner, baseline), baseline)
+        for path, value in [
+                (("metadata", "uid"), "3a516b0c-4d19-4693-bff5-56445fa985c2"),
+                (("metadata", "deletionTimestamp"), "2026-12-18T12:02:11Z"),
+                (("spec", "serviceAccountName"), "another-controller"),
+                (("status", "conditions", 0, "status"), "False"),
+                (("status", "conditions", 0, "lastTransitionTime"), "2026-12-18T12:02:12Z"),
+                (("status", "conditions", 0, "lastTransitionTime"), None),
+                (("status", "conditions", 0, "lastTransitionTime"), "2026-13-01T00:00:00Z"),
+                (("status", "containerStatuses", 0, "ready"), False),
+                (("status", "containerStatuses", 0, "restartCount"), 1),
+                (("status", "containerStatuses", 0, "restartCount"), False)]:
+            with self.subTest(path=path, value=value):
+                altered = deepcopy(pod)
+                target = altered
+                for key in path[:-1]:
+                    target = target[key]
+                target[path[-1]] = value
+                runner.read_kube.return_value = {"items": [altered]}
+                with self.assertRaises(acceptance.AcceptanceFailure):
+                    acceptance.admission_readiness(runner, baseline)
+        for pods in ([], [pod, pod]):
+            runner.read_kube.return_value = {"items": pods}
+            with self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.admission_readiness(runner, baseline)
+
     def test_all_runs_six_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
         def address(number):
             suffix = str(number) * 17
@@ -2640,10 +2675,13 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
-              patch.object(acceptance, "verify_admission_transport"),
+              patch.object(acceptance, "verify_admission_transport") as admission,
+              patch.object(acceptance, "admission_readiness") as readiness,
               patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser"),
               patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
             runner.run(*parsed[:4], (prior,))
+        self.assertEqual(admission.call_args_list, [call(runner), call(runner)])
+        self.assertEqual(readiness.call_args_list, [call(runner)] + [call(runner, readiness.return_value)] * 7)
         self.assertEqual(events, [
             ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
             ("scenario", "web"), ("inventory", (prior, web)),

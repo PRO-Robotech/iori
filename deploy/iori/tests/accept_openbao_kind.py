@@ -1535,6 +1535,37 @@ def verify_managed_https_issuer_admission(runner):
         require(names == set(expected), "missing managed HTTPS issuer admission objects")
 
 
+def admission_readiness(runner, baseline=None):
+    # Every probe failure changes the Ready transition time, even if the
+    # controller has recovered before the next acceptance checkpoint.
+    pods = runner.read_kube("-n", "prt-iori", "get", "pods", "-l",
+                            "app.kubernetes.io/name=iori-controller")["items"]
+    require(len(pods) == 1, "expected one installed admission controller Pod")
+    pod = pods[0]
+    metadata, status = pod.get("metadata", {}), pod.get("status", {})
+    conditions = [c for c in status.get("conditions", []) if c.get("type") == "Ready"]
+    containers = [c for c in status.get("containerStatuses", []) if c.get("name") == "iori-controller"]
+    uid = metadata.get("uid")
+    require(managed_https_uid(uid) and metadata.get("namespace") == "prt-iori"
+            and not metadata.get("deletionTimestamp") and status.get("phase") == "Running"
+            and pod.get("spec", {}).get("serviceAccountName") == "iori-controller"
+            and len(conditions) == 1 and conditions[0].get("status") == "True"
+            and len(containers) == 1 and containers[0].get("ready") is True,
+            "admission controller is not Ready")
+    transition = conditions[0].get("lastTransitionTime")
+    restarts = containers[0].get("restartCount")
+    require(isinstance(transition, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", transition)
+            and type(restarts) is int and restarts >= 0, "missing admission readiness evidence")
+    try:
+        datetime.fromisoformat(transition[:-1] + "+00:00")
+    except ValueError:
+        raise AcceptanceFailure("invalid admission readiness timestamp") from None
+    current = (uid, transition, restarts)
+    require(baseline is None or current == baseline,
+            "admission controller changed Pod, restarted or lost Ready during acceptance")
+    return current
+
+
 def verify_admission_transport(runner):
     read = runner.read_kube
     verify_admission_control_plane(
@@ -1782,6 +1813,9 @@ class Acceptance:
         verify_admission_transport(self)
         self.phase("verify the installed managed HTTPS issuer admission policies and Deny bindings")
         verify_managed_https_issuer_admission(self)
+        if scenario == "all":
+            self.phase("record admission controller readiness before load")
+            controller = admission_readiness(self)
         with ExitStack() as stack:
             self.phase("start loopback forwards to admin and public Envoy")
             admin = (self.kubectl, "prt-iori", "pod/iori-admin-0")
@@ -1804,6 +1838,13 @@ class Acceptance:
                     self.deploy_as_fresh_user(attach, Browser(*browser_settings))
                 if scenario == "all" or self.confirmed_managed_https_routes:
                     self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
+                if scenario == "all":
+                    self.phase("verify continuous admission controller readiness after " + current)
+                    admission_readiness(self, controller)
+        if scenario == "all":
+            self.phase("verify admission TLS and controller readiness after all six scenarios")
+            verify_admission_transport(self)
+            admission_readiness(self, controller)
         print("PASS OpenBao Kind acceptance", flush=True)
 
     def verify_certificate_inventory(self, managed_https_routes):
