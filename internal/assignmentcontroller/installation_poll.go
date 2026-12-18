@@ -154,7 +154,8 @@ func (c *Controller) reconcileInstallationBatch(ctx context.Context, interval ti
 		waiting[id] = &target.enrollment
 	}
 	var hints []targetCandidate
-	for _, target := range batch {
+	usedNextPriority := false
+	for index, target := range batch {
 		preparePending()
 		id := target.candidate.address().EnvironmentID
 		delete(waiting, id)
@@ -173,27 +174,108 @@ func (c *Controller) reconcileInstallationBatch(ctx context.Context, interval ti
 		case hints = <-updates:
 		default:
 		}
+		if usedNextPriority {
+			usedNextPriority = false
+			continue
+		}
 		hint, found := nextInstallationUpdate(hints, attempts, time.Now())
 		if !found {
 			continue
 		}
-		// At most one priority attempt between ordinary targets. A steady
-		// stream of updates cannot starve the rest of the discovered batch.
 		id = hint.address().EnvironmentID
-		attempts[id] = installationAttempt{hint: hint}
-		if queued := waiting[id]; queued != nil && queued.releaseInstallationOwner != nil {
-			queued.releaseInstallationOwner()
-			queued.releaseInstallationOwner = nil
+		previous, known := attempts[id]
+		attempt, reconciled := c.attemptInstallationUpdate(ctx, interval, hint, waiting[id], recent, callbacks)
+		attempts[id] = attempt
+		if !reconciled || attempt.retryAfter.IsZero() || index+1 == len(batch) ||
+			(known && !hint.version().advances(previous.hint.version())) {
+			continue
 		}
-		enrollment, ready, err := c.enrollCandidate(ctx, hint)
-		if err != nil {
-			attempts[id] = installationAttempt{hint: hint, retryAfter: time.Now().Add(interval)}
-			callbacks.failure(hint.failure(err))
+
+		// An unresolved new revision can use the next ordinary position's
+		// priority slot early if that ordinary revision was already confirmed.
+		// The next ordinary position keeps its turn and spends its slot once.
+		next := batch[index+1].candidate
+		nextAddress := next.address()
+		confirmed, found := recent[nextAddress]
+		queued := attempts[nextAddress.EnvironmentID].hint
+		if !found || confirmed != next.version() || queued.address() != nextAddress || queued.version() != next.version() {
+			continue
 		}
-		if ready {
-			attempts[id] = c.attemptInstallationTarget(ctx, interval, enrolledTarget{hint, enrollment}, true, recent, callbacks.event)
+		retry, found := waitForInstallationRetry(ctx, updates, &hints, attempts, attempt, next)
+		if found {
+			id = retry.address().EnvironmentID
+			attempts[id], _ = c.attemptInstallationUpdate(ctx, interval, retry, waiting[id], recent, callbacks)
+			usedNextPriority = true
 		}
 	}
+}
+
+func (c *Controller) attemptInstallationUpdate(ctx context.Context, interval time.Duration, hint targetCandidate,
+	queued *Enrollment, recent installationReadiness, callbacks *installationDiscoveryCallbacks,
+) (installationAttempt, bool) {
+	attempt := installationAttempt{hint: hint}
+	if ctx.Err() != nil {
+		return attempt, false
+	}
+	if queued != nil && queued.releaseInstallationOwner != nil {
+		queued.releaseInstallationOwner()
+		queued.releaseInstallationOwner = nil
+	}
+	enrollment, ready, err := c.enrollCandidate(ctx, hint)
+	if err != nil {
+		attempt.retryAfter = time.Now().Add(interval)
+		callbacks.failure(hint.failure(err))
+	}
+	if ready {
+		return c.attemptInstallationTarget(ctx, interval, enrolledTarget{hint, enrollment}, true, recent, callbacks.event), true
+	}
+	return attempt, false
+}
+
+func waitForInstallationRetry(ctx context.Context, updates <-chan []targetCandidate, hints *[]targetCandidate,
+	attempts map[string]installationAttempt, retry installationAttempt, next targetCandidate,
+) (targetCandidate, bool) {
+	timer := time.NewTimer(time.Until(retry.retryAfter))
+	defer timer.Stop()
+	retryAddress, nextAddress := retry.hint.address(), next.address()
+	for ctx.Err() == nil {
+		select {
+		case *hints = <-updates:
+		default:
+		}
+		if slices.ContainsFunc(*hints, func(candidate targetCandidate) bool {
+			address := candidate.address()
+			return address.EnvironmentID == retryAddress.EnvironmentID && address != retryAddress
+		}) {
+			break
+		}
+		now := time.Now()
+		if candidate, found := nextInstallationUpdate(*hints, attempts, now); found {
+			if candidate.address() == retryAddress {
+				return candidate, true
+			}
+			break
+		}
+		scheduled, found := nextInstallationUpdate(*hints, attempts, retry.retryAfter)
+		if !now.Before(retry.retryAfter) || !found || !scheduled.listedAt.After(retry.hint.listedAt) ||
+			scheduled.address() != retryAddress || scheduled.version() != retry.hint.version() {
+			break
+		}
+		// A newer listing can invalidate the reason for delaying ordinary work.
+		if slices.ContainsFunc(*hints, func(candidate targetCandidate) bool {
+			address := candidate.address()
+			return address.EnvironmentID == nextAddress.EnvironmentID &&
+				(address != nextAddress || candidate.version() != next.version())
+		}) {
+			break
+		}
+		select {
+		case *hints = <-updates:
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+	}
+	return targetCandidate{}, false
 }
 
 func (c *Controller) attemptInstallationTarget(ctx context.Context, interval time.Duration, target enrolledTarget,
