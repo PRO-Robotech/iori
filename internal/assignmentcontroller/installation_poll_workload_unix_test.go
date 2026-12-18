@@ -29,7 +29,7 @@ func TestNativeInstallationDiscoveryRequiresAvailableActiveTargets(t *testing.T)
 	f := newInstallationWorkloadFixture(t)
 	f.open()
 	f.poll(nil)
-	builds, releases, provisions := f.builds, f.releases, f.provisions
+	builds, releases, provisions := f.builds.Load(), f.releases.Load(), f.provisions
 	f.open()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -52,7 +52,7 @@ func TestNativeInstallationDiscoveryRequiresAvailableActiveTargets(t *testing.T)
 			t.Fatalf("expected an unavailable discovery, got %d events", failed)
 		}
 	})
-	if f.builds != builds || f.releases != releases || f.provisions != provisions || f.posts.Load() != 1 {
+	if f.builds.Load() != builds || f.releases.Load() != releases || f.provisions != provisions || f.posts.Load() != 1 {
 		t.Fatal("an unavailable target reached its installed owner or native creation")
 	}
 }
@@ -163,13 +163,13 @@ func TestInstallationReadinessSerializesPendingIdentityProvisioning(t *testing.T
 			finished <- f.controller.validateInstallationCandidate(t.Context(), pending, preparations)
 		}()
 		prepare := <-preparations
-		if f.provisions != 0 || f.builds != 0 {
+		if f.provisions != 0 || f.builds.Load() != 0 {
 			t.Fatal("discovery started provisioning outside the effects worker")
 		}
 		prepare()
-		if err := <-finished; err != nil || f.provisions != 1 || f.builds != 1 || f.releases != 1 || f.posts.Load() != 0 {
+		if err := <-finished; err != nil || f.provisions != 1 || f.builds.Load() != 1 || f.releases.Load() != 1 || f.posts.Load() != 0 {
 			t.Fatalf("pending preparation error %v, provisions %d, builds %d, releases %d, creates %d",
-				err, f.provisions, f.builds, f.releases, f.posts.Load())
+				err, f.provisions, f.builds.Load(), f.releases.Load(), f.posts.Load())
 		}
 	})
 }

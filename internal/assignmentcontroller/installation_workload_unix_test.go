@@ -205,16 +205,16 @@ func TestInstallationWorkloadFactoryCreatesBeforeOwnerReadAndResumes(t *testing.
 	f.open()
 	f.setRevision(0)
 	f.controller.Poll(t.Context(), func(event Event) { t.Fatalf("event at g1/r0: %+v", event) })
-	if f.provisions != 0 || f.builds != 0 || f.posts.Load() != 0 || f.ownerReads != 0 {
+	if f.provisions != 0 || f.builds.Load() != 0 || f.posts.Load() != 0 || f.ownerReads != 0 {
 		t.Fatal("assignment without a revision reached the factory or its native slot")
 	}
 
 	f.setRevision(1)
 	f.ownerUID = "wrong-deployment"
 	f.poll(errOwnerResponse)
-	if f.provisions != 1 || f.builds != 1 || f.releases != 1 || f.posts.Load() != 1 || f.ownerReads != 1 || len(f.reports) != 0 {
+	if f.provisions != 1 || f.builds.Load() != 1 || f.releases.Load() != 1 || f.posts.Load() != 1 || f.ownerReads != 1 || len(f.reports) != 0 {
 		t.Fatalf("first dispatch: provisions=%d builds=%d closes=%d creates=%d reads=%d reports=%d",
-			f.provisions, f.builds, f.releases, f.posts.Load(), f.ownerReads, len(f.reports))
+			f.provisions, f.builds.Load(), f.releases.Load(), f.posts.Load(), f.ownerReads, len(f.reports))
 	}
 	if err := f.lastAuthorize(t.Context()); !errors.Is(err, context.Canceled) {
 		t.Fatalf("setup authority survived its invocation: %v", err)
@@ -225,7 +225,7 @@ func TestInstallationWorkloadFactoryCreatesBeforeOwnerReadAndResumes(t *testing.
 	f.poll(nil)
 	receipt := f.record()
 	if receipt.Object == nil || receipt.Object.UID != "deployment-a" || f.posts.Load() != 1 || len(f.reports) != 1 ||
-		f.releases != 2 || !f.owners[0].open {
+		f.releases.Load() != 2 || !f.owners[0].open {
 		t.Fatalf("restart did not recover the original UID and open: %+v", receipt)
 	}
 
@@ -242,9 +242,9 @@ func TestInstallationWorkloadFactoryCreatesBeforeOwnerReadAndResumes(t *testing.
 	}
 	f.open()
 	f.controller.Poll(t.Context(), func(event Event) { t.Fatalf("unexpected replay event: %+v", event) })
-	if f.provisions != 2 || f.builds != 3 || f.releases != 3 || f.activeEffects != 1 || f.posts.Load() != 1 || len(f.reports) != 1 {
+	if f.provisions != 2 || f.builds.Load() != 3 || f.releases.Load() != 3 || f.activeEffects != 1 || f.posts.Load() != 1 || len(f.reports) != 1 {
 		t.Fatalf("active receipt replay: provisions=%d builds=%d closes=%d effects=%d creates=%d reports=%d",
-			f.provisions, f.builds, f.releases, f.activeEffects, f.posts.Load(), len(f.reports))
+			f.provisions, f.builds.Load(), f.releases.Load(), f.activeEffects, f.posts.Load(), len(f.reports))
 	}
 }
 
@@ -300,9 +300,9 @@ func TestInstallationWorkloadFactoryRefusesStaleSetupAndMismatchedBinding(t *tes
 			test.change(f)
 			f.poll(test.want)
 			f.noEffects()
-			if f.provisions != test.provisions || f.builds != test.builds || f.releases != test.closes || f.posts.Load() != 0 || f.ownerReads != 0 {
+			if f.provisions != test.provisions || int(f.builds.Load()) != test.builds || int(f.releases.Load()) != test.closes || f.posts.Load() != 0 || f.ownerReads != 0 {
 				t.Fatalf("provisions=%d builds=%d closes=%d deployments=%d owner reads=%d",
-					f.provisions, f.builds, f.releases, f.posts.Load(), f.ownerReads)
+					f.provisions, f.builds.Load(), f.releases.Load(), f.posts.Load(), f.ownerReads)
 			}
 		})
 	}
@@ -318,7 +318,7 @@ func TestInstallationWorkloadFactoryUnconfirmedCreateStaysClosedAfterRestart(t *
 	f.poll(kubeobserve.ErrWorkloadSlotUnconfirmed)
 	record := f.record()
 	if record.Object != nil || !record.Dispatched || record.Intent != original.Intent ||
-		f.posts.Load() != 1 || f.ownerReads != 0 || f.releases != 2 {
+		f.posts.Load() != 1 || f.ownerReads != 0 || f.releases.Load() != 2 {
 		t.Fatalf("unconfirmed outcome crossed the owner boundary: %+v", record)
 	}
 	f.noEffects()
@@ -500,7 +500,7 @@ func TestInstallationWorkloadFactoryReleasesOnCanceledPoll(t *testing.T) {
 			}
 			cancel()
 		})
-	if f.provisions != 1 || f.builds != 1 || f.releases != 1 || f.posts.Load() != 0 || f.ownerReads != 0 {
+	if f.provisions != 1 || f.builds.Load() != 1 || f.releases.Load() != 1 || f.posts.Load() != 0 || f.ownerReads != 0 {
 		t.Fatal("canceled poll retained a local owner or reached Deployment effects")
 	}
 }
@@ -512,8 +512,8 @@ type installationWorkloadFixture struct {
 	factory                  InstallationWorkloadFactory
 	identity                 kubeobserve.ProfileIdentityQuery
 	provisions               int
-	builds                   int
-	releases                 int
+	builds                   atomic.Int32
+	releases                 atomic.Int32
 	activeEffects            int
 	lastAuthorize            func(context.Context) error
 	beforeSetupCheck         func()
@@ -591,7 +591,7 @@ func (f *installationWorkloadFixture) provision(ctx context.Context, query kubeo
 func (f *installationWorkloadFixture) build(_ context.Context, scope ownercontrol.Scope, component string,
 	identity kubeobserve.ProfileIdentityQuery,
 ) (InstallationWorkloadEnrollment, error) {
-	f.builds++
+	f.builds.Add(1)
 	owner := f.enrollment.Owners[0]
 	if scope != owner.Scope || component != owner.OrdinaryWorkloadComponentID || identity != f.identity {
 		f.t.Fatalf("builder received a different protected target/identity: %+v, %q, %+v", scope, component, identity)
@@ -618,7 +618,7 @@ func (f *installationWorkloadFixture) build(_ context.Context, scope ownercontro
 		return transport.PostStatus(ctx, wire)
 	})
 	prepared := InstallationWorkloadEnrollment{
-		Slot: slot, Owner: owner, OwnerBinding: testWorkloadDigest("e"), Release: func() { f.releases++ },
+		Slot: slot, Owner: owner, OwnerBinding: testWorkloadDigest("e"), Release: func() { f.releases.Add(1) },
 	}
 	if f.editEnrollment != nil {
 		f.editEnrollment(&prepared)
