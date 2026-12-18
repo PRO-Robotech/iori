@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-openbao
+type: application
+version: 0.2.0
+description: Iori platform services for prt-openbao
+dependencies:
+- name: openbao
+  version: 0.30.8
+  repository: ''

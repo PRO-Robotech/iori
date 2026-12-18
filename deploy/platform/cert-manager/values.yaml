@@ -1,0 +1,26 @@
+cert-manager:
+  global:
+    leaderElection:
+      namespace: prt-cert-manager
+  crds:
+    enabled: true
+    keep: true
+  image:
+    digest: sha256:3f25606e8d15ec4178ad9de20e880dfbb7e8f83cfd07fc97af8f939f3776c019
+    repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-controller
+  webhook:
+    image:
+      digest: sha256:5d70f4aad0a995f880b18c1d394e79e774f4fd7d0bfcec75fc95fcc2b9bd9756
+      repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-webhook
+  cainjector:
+    image:
+      digest: sha256:bf4ef80d5fe5ea8c630ec48b7f2bc8ce61e070811094ad6a1ee410915c625ced
+      repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-cainjector
+  acmesolver:
+    image:
+      digest: sha256:c8c1225bb2fe8ab37a330b77f0d8c2ee6a41210fcb54fc07ca606ab9a022b8b7
+  startupapicheck:
+    enabled: true
+    image:
+      digest: sha256:70ad5e67898458c5f39adc58c477bfd529c5d3a9f4ed65707bfe75e66998b442
+      repository: 172.18.0.1:30555/iori/upstream/quay.io/jetstack/cert-manager-startupapicheck

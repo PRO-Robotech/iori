@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-observability
+type: application
+version: 0.2.0
+description: Iori platform services for prt-observability
+dependencies:
+- name: victoria-metrics-operator
+  version: 0.69.0
+  repository: ''

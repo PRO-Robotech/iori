@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-cert-manager
+type: application
+version: 0.2.0
+description: Iori platform services for prt-cert-manager
+dependencies:
+- name: cert-manager
+  version: v1.21.3
+  repository: ''

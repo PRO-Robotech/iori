@@ -1,0 +1,5 @@
+apiVersion: v2
+name: iori-oci-publish
+type: application
+version: 0.2.0
+description: Iori platform services for prt-oci-publish

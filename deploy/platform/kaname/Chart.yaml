@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-kaname
+type: application
+version: 0.2.0
+description: Iori platform services for prt-kaname
+dependencies:
+- name: kaname
+  version: 0.1.0
+  repository: ''

@@ -1,0 +1,15 @@
+apiVersion: v2
+name: iori-envoy
+type: application
+version: 0.2.0
+description: Iori platform services for prt-envoy
+dependencies:
+- name: gateway-api-crds
+  version: 1.6.1
+  repository: ''
+- name: envoy-crds
+  version: 1.10.1
+  repository: ''
+- name: gateway-helm
+  version: v1.10.1
+  repository: ''

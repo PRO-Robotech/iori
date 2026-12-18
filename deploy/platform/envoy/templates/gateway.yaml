@@ -1,0 +1,138 @@
+{{- if ne .Release.Namespace "prt-envoy" -}}
+  {{- fail "public-gateway must be installed in prt-envoy" -}}
+{{- end -}}
+{{- if not (has .Values.serviceType (list "ClusterIP" "NodePort" "LoadBalancer")) -}}
+  {{- fail "public-gateway serviceType must be ClusterIP, NodePort or LoadBalancer" -}}
+{{- end -}}
+{{- if not (kindIs "bool" .Values.kindMaterials) -}}
+  {{- fail "public-gateway kindMaterials must be a boolean" -}}
+{{- end -}}
+{{- $settings := .Values.listeners -}}
+{{- if not (kindIs "map" $settings) -}}
+  {{- fail "public-gateway listeners must be a map" -}}
+{{- end -}}
+{{- $profiles := dict
+      "ioriApi" (dict "section" "iori-api" "namespace" "prt-iori" "required" true)
+      "ioriVaultLogin" (dict "section" "iori-vault-login" "namespace" "prt-iori")
+      "ioriRegistrationLogin" (dict "section" "iori-registration-login" "namespace" "prt-iori")
+      "kanameAuth" (dict "section" "kaname-auth" "namespace" "prt-kaname" "required" true) -}}
+{{- range $key := keys $settings -}}
+  {{- if not (hasKey $profiles $key) -}}
+    {{- fail (printf "public-gateway listeners.%s is not a platform listener" $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $dns := `^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?(\.[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)*$` -}}
+{{- $hosts := dict -}}
+{{- if .Values.kindMaterials -}}
+  {{- range $key, $config := $settings -}}
+    {{- if $config -}}
+      {{- fail (printf "public-gateway kindMaterials supplies listeners.%s" $key) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $certificateName := "tls-public-gateway-server" -}}
+  {{- $tlsSecret := "tls-public-gateway" -}}
+  {{- $kindHosts := dict "ioriApi" "iori-api.prt-iori.svc.cluster.local" "ioriVaultLogin" "iori-vault-portal.prt-iori.svc.cluster.local"
+                        "ioriRegistrationLogin" "iori-registration-login.prt-iori.svc.cluster.local" "kanameAuth" "kaname.prt-kaname.svc.cluster.local" -}}
+  {{- $inventory := .Files.Get "files/platform/inventory.yaml" | fromYaml -}}
+  {{- $certificate := dig "prt-envoy" "certificates" "public-gateway" (dict) $inventory -}}
+  {{- if not (and (eq $certificate.certificateName $certificateName)
+                  (eq $certificate.authority "public-gateway") (eq $certificate.usage "server auth")
+                  (eq ($certificate.secretName | default "tls-public-gateway") $tlsSecret)
+                  (deepEqual (sortAlpha $certificate.dnsNames) (sortAlpha (values $kindHosts)))) -}}
+    {{- fail "public Gateway requires the serving certificate for the four exact Kind hosts" -}}
+  {{- end -}}
+  {{- $settings = dict -}}
+  {{- range $key := keys $profiles -}}
+    {{- $_ := set $settings $key (dict "hostname" (get $kindHosts $key) "port" (ternary 9096 443 (eq $key "kanameAuth")) "tlsSecret" $tlsSecret) -}}
+  {{- end -}}
+{{- end -}}
+{{- $listeners := list -}}
+{{- range $key, $profile := $profiles -}}
+  {{- $config := get $settings $key -}}
+  {{- $field := printf "public-gateway listeners.%s" $key -}}
+  {{- if not (kindIs "map" $config) -}}
+    {{- fail (printf "%s must be a map" $field) -}}
+  {{- end -}}
+  {{- if or $profile.required $config -}}
+    {{- range $key := keys $config -}}
+      {{- if not (has $key (list "hostname" "port" "tlsSecret")) -}}
+        {{- fail (printf "%s.%s is unsupported" $field $key) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $host := get $config "hostname" -}}
+    {{- if not (and (kindIs "string" $host) (le (len $host) 253) (contains "." $host)
+                    (regexMatch $dns $host) (not (regexMatch `^[0-9.]+$` $host))) -}}
+      {{- fail (printf "%s.hostname must be an exact DNS name" $field) -}}
+    {{- end -}}
+    {{- if hasKey $hosts $host -}}
+      {{- fail (printf "%s.hostname must be distinct from the other public listener hosts" $field) -}}
+    {{- end -}}
+    {{- $_ := set $hosts $host true -}}
+    {{- $tlsSecret := get $config "tlsSecret" -}}
+    {{- if not (and (kindIs "string" $tlsSecret) (le (len $tlsSecret) 253) (regexMatch $dns $tlsSecret)) -}}
+      {{- fail (printf "%s.tlsSecret must name a TLS Secret in prt-envoy" $field) -}}
+    {{- end -}}
+    {{- $port := 443 -}}
+    {{- if hasKey $config "port" -}}
+      {{- $rawPort := toString $config.port -}}
+      {{- $port = int $rawPort -}}
+      {{- if not (and (regexMatch `^[1-9][0-9]{0,4}$` $rawPort) (le $port 65535)) -}}
+        {{- fail (printf "%s.port must be an HTTPS port from 1 to 65535" $field) -}}
+      {{- end -}}
+    {{- end -}}
+    {{- $listeners = append $listeners (dict "hostname" $host "port" $port "tlsSecret" $tlsSecret
+                                          "section" $profile.section "namespace" $profile.namespace) -}}
+  {{- end -}}
+{{- end }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: public-gw
+  namespace: prt-envoy
+spec:
+  mergeType: StrategicMerge
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyService:
+        name: public-gw-envoy
+        type: {{ .Values.serviceType }}
+  telemetry:
+    accessLog:
+      disable: true
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: public-gw
+  namespace: prt-envoy
+spec:
+  gatewayClassName: envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: public-gw
+  listeners:
+    {{- range $listeners }}
+    - name: {{ .section }}
+      hostname: {{ .hostname | quote }}
+      protocol: HTTPS
+      port: {{ .port }}
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ .tlsSecret | quote }}
+      allowedRoutes:
+        kinds:
+          - group: gateway.networking.k8s.io
+            kind: HTTPRoute
+        namespaces:
+          from: Selector
+          selector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .namespace }}
+    {{- end }}

@@ -1,0 +1,3 @@
+{{- if not (and (eq .Release.Namespace "prt-oci-publish") (eq .Release.Name "application-publisher") .Release.IsInstall) -}}
+  {{- fail "install application-publisher in prt-oci-publish" -}}
+{{- end -}}

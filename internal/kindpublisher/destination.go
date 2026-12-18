@@ -81,7 +81,7 @@ func (d *destination) read(ctx context.Context) (destinationMap, error) {
 	meta := result.Metadata
 	if result.APIVersion != "v1" || result.Kind != "ConfigMap" || meta.Namespace != namespace || meta.Name != publicationName ||
 		meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil || len(result.BinaryData) != 0 ||
-		meta.Annotations["meta.helm.sh/release-name"] != publicationName || meta.Annotations["meta.helm.sh/release-namespace"] != namespace ||
+		meta.Annotations["meta.helm.sh/release-name"] != "zot" || meta.Annotations["meta.helm.sh/release-namespace"] != namespace ||
 		meta.Labels["app.kubernetes.io/managed-by"] != "Helm" {
 		return destinationMap{}, errors.New("the carrier receipt ConfigMap is not owned by the installed publisher")
 	}

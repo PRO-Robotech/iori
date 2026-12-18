@@ -1,0 +1,8 @@
+apiVersion: iam/v1
+module: iori-controller-installation
+revision: 1
+seed:
+  serviceAccounts:
+    - account: system
+      name: kacho-iori-controller
+      description: Iori installation controller identity

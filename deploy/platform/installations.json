@@ -1,0 +1,90 @@
+[
+  {
+    "namespace": "prt-cert-manager",
+    "release": "cert-manager",
+    "chart": "iori-cert-manager",
+    "timeout": "5m",
+    "dependencies": {
+      "cert-manager-v1.21.3.tgz": "9ec67938b2981d8b333af61b3fcf53e26b4f6f5deb7ccda3de4ea116bb373a17"
+    }
+  },
+  {
+    "namespace": "prt-openbao",
+    "release": "openbao",
+    "chart": "iori-openbao",
+    "timeout": "10m",
+    "dependencies": {
+      "openbao-0.30.8.tgz": "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b"
+    }
+  },
+  {
+    "namespace": "prt-cnpg",
+    "release": "cnpg",
+    "chart": "iori-cnpg",
+    "timeout": "5m",
+    "dependencies": {
+      "cloudnative-pg-0.30.0.tgz": "993da831f6ef8dd38b8d22da88a4c21fc4d5a520c02a1ceee4cde4f593e77c3c"
+    }
+  },
+  {
+    "namespace": "prt-zot",
+    "release": "zot",
+    "chart": "iori-zot",
+    "timeout": "10m",
+    "dependencies": {
+      "zot-0.1.124.tgz": "5049ddf00e90c9288e810c4452ebcf7f5a96f6ddc253ab2e1202040567076965"
+    }
+  },
+  {
+    "namespace": "prt-envoy",
+    "release": "envoy",
+    "chart": "iori-envoy",
+    "timeout": "10m",
+    "dependencies": {
+      "gateway-api-crds-1.6.1.tgz": "7980d1391a8c8e91c3eedfa470c10ea31e36d453c00da6f4283e1f3a5d4c17ae",
+      "envoy-crds-1.10.1.tgz": "97f34dab86998316ccfffe435ae2d204467081ae7cdd1a94db803e8e453666e0",
+      "gateway-helm-v1.10.1.tgz": "dfbd40989c21e3a75434e45c5bbf0ecd4cdf5a05443861eaa4f1d80782cc3148"
+    }
+  },
+  {
+    "namespace": "prt-observability",
+    "release": "iori-observability",
+    "chart": "iori-observability",
+    "timeout": "10m",
+    "dependencies": {
+      "victoria-metrics-operator-0.69.0.tgz": "d411a8557b0319c1392cf08cd74b45fe9bd539854e4c57674f1ed2d640cb2adb"
+    }
+  },
+  {
+    "namespace": "prt-kyverno",
+    "release": "iori-kyverno",
+    "chart": "iori-kyverno",
+    "timeout": "15m",
+    "dependencies": {
+      "kyverno-3.10.0.tgz": "55961392dc0821eb367323f0e9585c061dd4407ef7ada921bd56ea1642c2a301"
+    }
+  },
+  {
+    "namespace": "prt-kaname",
+    "release": "kaname",
+    "chart": "iori-kaname",
+    "timeout": "15m",
+    "dependencies": {
+      "kaname-installation-0.1.20.tgz": "f598ac58d0250c84cacc2b153fcfa61832370f10707f3a64c668b5050cd624dd"
+    }
+  },
+  {
+    "namespace": "prt-oci-publish",
+    "release": "application-publisher",
+    "chart": "iori-oci-publish",
+    "timeout": "10m",
+    "dependencies": {}
+  },
+  {
+    "namespace": "prt-iori",
+    "release": "iori",
+    "chart": "iori",
+    "timeout": "15m",
+    "dependencies": {}
+  }
+]

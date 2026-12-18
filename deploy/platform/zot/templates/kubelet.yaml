@@ -1,0 +1,69 @@
+{{- if and (eq .Release.Namespace "prt-zot") (eq .Values.kindZotTrust true) -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: iori-kind-zot-trust
+  namespace: prt-zot
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/name: iori-kind-zot-trust}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: iori-kind-zot-trust}
+    spec:
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: publish
+          image: {{ .Values.adapterImage | quote }}
+          args: [kind-zot-trust, sync]
+          securityContext:
+            # The isolated node directory is owned by UID 0.
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: [ALL]}
+          readinessProbe:
+            exec:
+              command: [/iori-adapter, kind-zot-trust, ready]
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 1
+          resources:
+            requests: {cpu: 5m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 96Mi}
+          volumeMounts:
+            - {name: issuer, mountPath: /trust, readOnly: true}
+            - {name: publication, mountPath: /run/iori-zot-trust}
+      volumes:
+        - name: issuer
+          configMap:
+            name: bao-certificates-trust
+            optional: true
+            items:
+              - {key: zot-server.ca.crt, path: ca.crt}
+              - {key: root.crt, path: root.crt}
+        - name: publication
+          hostPath: {type: DirectoryOrCreate, path: /run/iori-zot-trust}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-kind-zot-trust
+  namespace: prt-zot
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: iori-kind-zot-trust}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress: []
+{{- end -}}

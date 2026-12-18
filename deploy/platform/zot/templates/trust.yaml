@@ -1,0 +1,41 @@
+{{- $certificate := get (include "iori.platform.pki" . | mustFromJson) "zot-server.ca.crt" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: zot-ca
+  namespace: prt-zot
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations:
+    meta.helm.sh/release-name: zot
+    meta.helm.sh/release-namespace: prt-zot
+immutable: true
+data:
+  ca.crt: {{ $certificate | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zot-acceptance
+  namespace: prt-zot
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: zot
+  namespace: prt-zot
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: iori-zot-issuer-discovery
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:service-account-issuer-discovery
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: User
+    name: system:anonymous

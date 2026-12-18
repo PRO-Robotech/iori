@@ -1,0 +1,3 @@
+{{- if not (and (eq .Release.Namespace "prt-iori") (eq .Release.Name "iori") .Release.IsInstall) -}}
+  {{- fail "install iori in prt-iori" -}}
+{{- end -}}

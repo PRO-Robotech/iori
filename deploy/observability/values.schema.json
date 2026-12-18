@@ -5,6 +5,9 @@
   "required": ["clusterId", "edgeWriterUsernames", "routeBindings", "storage"],
   "properties": {
     "clusterId": {"$ref": "#/definitions/name"},
+    "adapterImage": {"type": "string", "pattern": "^[^@\\s]+@sha256:[a-f0-9]{64}$"},
+    "certificateProfile": {"const": "full"},
+    "victoria-metrics-operator": {"type": "object"},
     "kindBuildRegistry": {"type": "boolean"},
     "envoyNamespace": {"$ref": "#/definitions/name"},
     "edgeWriterUsernames": {

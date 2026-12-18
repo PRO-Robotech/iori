@@ -1,0 +1,187 @@
+{{- $name := "bao-kyverno-profile" -}}
+{{- $namespace := "prt-kyverno" -}}
+{{- if not (and (eq .Release.Name "iori-kyverno") (eq .Release.Namespace $namespace) .Release.IsInstall) -}}
+{{- fail "bao-kyverno-profile requires the namespace release in prt-kyverno" -}}
+{{- end -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+{{- fail "bao-kyverno-profile.adapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+{{- $trustName := "bao-certificates-trust" -}}
+{{- $admissionCA := "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-ca" -}}
+{{- $cleanupCA := "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-ca" -}}
+{{- $admissionKey := "kyverno-admission.ca.crt" -}}
+{{- $cleanupKey := "kyverno-cleanup.ca.crt" -}}
+{{- $data := include "iori.platform.pki" . | mustFromJson -}}
+{{- range $key := list "root.crt" $admissionKey $cleanupKey -}}
+  {{- $certificate := get $data $key -}}
+  {{- if not (and (kindIs "string" $certificate) (regexMatch `^-----BEGIN CERTIFICATE-----\n([A-Za-z0-9+/=]+\n)+-----END CERTIFICATE-----\n$` $certificate)) -}}
+    {{- fail (printf "ConfigMap %s/%s is missing a single public certificate for %s" $namespace $trustName $key) -}}
+  {{- end -}}
+{{- end -}}
+{{- $principal := printf "system:serviceaccount:%s:%s" $namespace $name -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $name }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    matchPolicy: Exact
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [secrets]
+        scope: Namespaced
+  matchConditions:
+    - name: publisher-or-protected-object
+      expression: >-
+        request.userInfo.username == '{{ $principal }}' ||
+        (request.namespace == '{{ $namespace }}' &&
+        (request.operation == 'CREATE' ? object.metadata.name : request.name) in ['{{ $admissionCA }}', '{{ $cleanupCA }}'])
+  validations:
+    - expression: request.operation != 'DELETE'
+      message: The installed Kyverno webhook CA objects are protected from deletion.
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (request.namespace == '{{ $namespace }}' && object.metadata.namespace == '{{ $namespace }}' &&
+         object.metadata.name in ['{{ $admissionCA }}', '{{ $cleanupCA }}'] &&
+         (request.operation == 'UPDATE' || request.userInfo.username == '{{ $principal }}') &&
+         (!has(object.metadata.generateName) || object.metadata.generateName == '') &&
+         (!has(object.metadata.ownerReferences) || size(object.metadata.ownerReferences) == 0) &&
+         (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0) &&
+         (!has(object.metadata.annotations) || size(object.metadata.annotations) == 0) &&
+         has(object.metadata.labels) && size(object.metadata.labels) == 1 &&
+         'app.kubernetes.io/managed-by' in object.metadata.labels &&
+         object.metadata.labels['app.kubernetes.io/managed-by'] == '{{ $name }}' &&
+         has(object.immutable) && object.immutable &&
+         (!has(object.stringData) || size(object.stringData) == 0))
+      message: Only the installed publisher may create the two immutable Kyverno webhook CA objects.
+      reason: Forbidden
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (object.type == 'Opaque' && has(object.data) && size(object.data) == 1 && 'tls.crt' in object.data &&
+         ((object.metadata.name == '{{ $admissionCA }}' && dyn(object.data['tls.crt']) == '{{ get $data $admissionKey | b64enc }}') ||
+          (object.metadata.name == '{{ $cleanupCA }}' && dyn(object.data['tls.crt']) == '{{ get $data $cleanupKey | b64enc }}')))
+      message: Each Kyverno CA object must contain only its pinned public OpenBao issuer.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: {{ $name }}
+spec:
+  policyName: {{ $name }}
+  validationActions: [Deny]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [secrets]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  activeDeadlineSeconds: 180
+  backoffLimit: 1
+  template:
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: publish
+          image: {{ $image | quote }}
+          args: [publish-kyverno-profile, {{ $namespace | quote }}]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 200m
+              memory: 64Mi
+          volumeMounts:
+            - name: publisher-api
+              mountPath: /var/run/iori/kind-identity/kubernetes
+              readOnly: true
+            - name: public-trust
+              mountPath: /var/run/iori/bao-kyverno-profile/trust
+              readOnly: true
+            - name: published-cas
+              mountPath: /var/run/iori/bao-kyverno-profile/published
+              readOnly: true
+      volumes:
+        - name: publisher-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+        - name: public-trust
+          configMap:
+            name: {{ $trustName }}
+            items:
+              - {key: root.crt, path: root.crt}
+              - {key: {{ $admissionKey }}, path: {{ $admissionKey }}}
+              - {key: {{ $cleanupKey }}, path: {{ $cleanupKey }}}
+        - name: published-cas
+          projected:
+            defaultMode: 0440
+            sources:
+              - secret:
+                  name: {{ $admissionCA }}
+                  optional: true
+                  items:
+                    - {key: tls.crt, path: {{ $admissionKey }}}
+              - secret:
+                  name: {{ $cleanupCA }}
+                  optional: true
+                  items:
+                    - {key: tls.crt, path: {{ $cleanupKey }}}

@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-zot
+type: application
+version: 0.2.0
+description: Iori platform services for prt-zot
+dependencies:
+- name: zot
+  version: 0.1.124
+  repository: ''

@@ -1,0 +1,3 @@
+{{- if not (and (eq .Release.Namespace "prt-envoy") (eq .Release.Name "envoy") .Release.IsInstall) -}}
+  {{- fail "install envoy in prt-envoy" -}}
+{{- end -}}

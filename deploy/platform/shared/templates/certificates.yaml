@@ -1,0 +1,309 @@
+{{- $namespace := .Release.Namespace -}}
+{{- $inventory := .Files.Get "files/platform/inventory.yaml" | fromYaml -}}
+{{- $profile := get $inventory $namespace -}}
+{{- if not (and (ne $namespace "prt-openbao") $profile) -}}
+  {{- fail "bao-certificates requires an inventoried downstream namespace" -}}
+{{- end -}}
+{{- $selection := .Values.certificateProfile -}}
+{{- if not (and (kindIs "string" $selection) (has $selection (list "full" "iori-base"))) -}}
+  {{- fail "bao-certificates.certificateProfile must be full or iori-base" -}}
+{{- end -}}
+{{- $base := eq $selection "iori-base" -}}
+{{- if and $base (ne $namespace "prt-iori") -}}
+  {{- fail "bao-certificates.certificateProfile=iori-base requires prt-iori" -}}
+{{- end -}}
+{{- $trustName := "bao-certificates-trust" -}}
+{{- $profileAnnotation := "iori.pro-robotech.io/certificate-profile" -}}
+{{- $roles := keys $profile.certificates | sortAlpha -}}
+{{- if $base -}}
+  {{- $baseRoles := .Files.Get "files/platform/iori-base.yaml" | fromYamlArray -}}
+  {{- if or (empty $baseRoles) (ne (len $baseRoles) (len (uniq $baseRoles))) -}}
+    {{- fail "bao-certificates iori-base requires a list of unique certificate roles" -}}
+  {{- end -}}
+  {{- range $role := $baseRoles -}}
+    {{- if not (and (kindIs "string" $role) (hasKey $profile.certificates $role)) -}}
+      {{- fail (printf "bao-certificates iori-base contains unknown certificate role %v" $role) -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $roles = sortAlpha $baseRoles -}}
+{{- end -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "bao-certificates.adapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+{{- $secretNames := dict -}}
+{{- range $role := $roles -}}
+  {{- $cert := get $profile.certificates $role -}}
+  {{- $secret := $cert.secretName | default (printf "tls-%s" $role) -}}
+  {{- if eq $namespace "prt-iori" -}}
+    {{- $secret = $cert.certificateName -}}
+  {{- end -}}
+  {{- $_ := set $secretNames $role $secret -}}
+{{- end -}}
+{{- $pki := include "iori.platform.pki" . | mustFromJson -}}
+{{- $transportCA := get $pki "openbao-server.ca.crt" -}}
+{{- $verifyName := "bao-certificates-verify" -}}
+{{- $publications := list -}}
+{{- if eq $namespace "prt-kaname" -}}
+  {{- $publications = list "bao-certificates-public" "kaname-server-public" -}}
+{{- else if eq $namespace "prt-iori" -}}
+  {{- $publications = list "iori-certificates-public" "iori-projection-public" -}}
+  {{- if not $base -}}
+    {{- $publications = append $publications "iori-d5-certificates-public" -}}
+  {{- end -}}
+{{- else if eq $namespace "prt-oci-publish" -}}
+  {{- $publications = list "application-publisher-public" -}}
+{{- end -}}
+{{- $trustRoles := $profile.peerTrust -}}
+{{- range $role := $roles -}}
+  {{- $trustRoles = append $trustRoles (get $profile.certificates $role).authority | uniq | sortAlpha -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $trustName }}
+  namespace: {{ $namespace }}
+  {{- if $base }}
+  annotations:
+    {{ $profileAnnotation }}: {{ $selection | quote }}
+  {{- end }}
+immutable: true
+data:
+  root.crt: {{ get $pki "root.crt" | quote }}
+  {{- range $role := $trustRoles }}
+  {{- $key := printf "%s.ca.crt" $role }}
+  {{ $key }}: {{ get $pki $key | quote }}
+  {{- if hasSuffix "-postgres" $role }}
+  {{ $role }}.anchor.crt: {{ get $pki (printf "%s.anchor.crt" $role) | quote }}
+  {{- end }}
+  {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bao-certificates-tokenrequest
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    verbs: [create]
+    resourceNames:
+      {{- range $role := $roles }}
+      - bao-{{ $role }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bao-certificates-tokenrequest
+  namespace: {{ $namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: cert-manager
+    namespace: prt-cert-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bao-certificates-tokenrequest
+{{- range $role := $roles }}
+{{- $certificate := get $profile.certificates $role }}
+{{- $identity := printf "bao-%s" $role }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $identity }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $identity }}
+  namespace: {{ $namespace }}
+spec:
+  vault:
+    server: https://openbao.prt-openbao.svc.cluster.local:8200
+    path: pki-{{ $certificate.authority }}/sign/{{ $role }}
+    caBundle: {{ $transportCA | b64enc | quote }}
+    auth:
+      kubernetes:
+        mountPath: /v1/auth/k8s-kind
+        role: {{ $identity }}
+        serviceAccountRef:
+          name: {{ $identity }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $certificate.certificateName }}
+  namespace: {{ $namespace }}
+spec:
+  secretName: {{ get $secretNames $role }}
+  {{- if hasSuffix "-postgres" $certificate.authority }}
+  secretTemplate:
+    labels:
+      cnpg.io/reload: "true"
+  {{- else if $certificate.controlPlane }}
+  secretTemplate:
+    labels:
+      control-plane: envoy-gateway
+  {{- end }}
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: {{ $identity }}
+  duration: 24h
+  renewBefore: 8h
+  privateKey:
+    algorithm: {{ $certificate.algorithm | default "ECDSA" }}
+    {{- if ne (default "ECDSA" $certificate.algorithm) "Ed25519" }}
+    size: {{ ternary 2048 256 (eq (default "ECDSA" $certificate.algorithm) "RSA") }}
+    {{- end }}
+    encoding: PKCS8
+    rotationPolicy: {{ if $certificate.persistent }}Never{{ else }}Always{{ end }}
+  usages:
+    - digital signature
+    {{- if $certificate.usage }}
+    - {{ $certificate.usage }}
+    {{- end }}
+    {{- if $certificate.controlPlane }}
+    - client auth
+    {{- end }}
+  {{- with $certificate.commonName }}
+  commonName: {{ . | quote }}
+  {{- end }}
+  {{- with $certificate.dnsNames }}
+  dnsNames: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $certificate.ipAddresses }}
+  ipAddresses: {{ toYaml . | nindent 4 }}
+  {{- end }}
+  {{- with $certificate.uris }}
+  uris: {{ toYaml . | nindent 4 }}
+  {{- end }}
+{{- end }}
+---
+{{ if $publications -}}
+{{ range $publications -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ . }}
+  namespace: {{ $namespace }}
+---
+{{ end -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $verifyName }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: {{ $publications | toJson }}
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $verifyName }}
+  namespace: {{ $namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $verifyName }}
+    namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $verifyName }}
+---
+{{ end -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $verifyName }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $verifyName }}
+  namespace: {{ $namespace }}
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bao-certificates-verify
+        app.kubernetes.io/instance: bao-certificates
+    spec:
+      serviceAccountName: {{ $verifyName }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: verify
+          image: {{ $image | quote }}
+          args:
+            - verify-bao-certificates
+            - {{ $namespace | quote }}
+            {{- if $base }}
+            - {{ $selection | quote }}
+            - {{ join "\n" $roles | sha256sum | quote }}
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          volumeMounts:
+            - name: certificates
+              mountPath: /var/run/iori/bao-certificates
+              readOnly: true
+            {{- if $publications }}
+            - name: publisher-api
+              mountPath: /var/run/iori/kind-identity/kubernetes
+              readOnly: true
+            {{- end }}
+      volumes:
+        {{- if $publications }}
+        - name: publisher-api
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+        {{- end }}
+        - name: certificates
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: {{ $trustName }}
+                  items:
+                    - key: root.crt
+                      path: root.crt
+                    {{- range $role := $roles }}
+                    - key: {{ (get $profile.certificates $role).authority }}.ca.crt
+                      path: {{ $role }}.issuer.crt
+                    {{- end }}
+              {{- range $role := $roles }}
+              - secret:
+                  name: {{ get $secretNames $role }}
+                  items:
+                    - key: tls.crt
+                      path: {{ $role }}.crt
+              {{- end }}

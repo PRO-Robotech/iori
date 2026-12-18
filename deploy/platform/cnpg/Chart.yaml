@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-cnpg
+type: application
+version: 0.2.0
+description: Iori platform services for prt-cnpg
+dependencies:
+- name: cloudnative-pg
+  version: 0.30.0
+  repository: ''

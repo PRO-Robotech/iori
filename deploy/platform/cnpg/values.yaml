@@ -1,0 +1,49 @@
+certificateProfile: full
+adapterImage: ''
+cloudnative-pg:
+  fullnameOverride: cnpg
+  image:
+    repository: 172.18.0.1:30555/iori/upstream/ghcr.io/cloudnative-pg/cloudnative-pg
+    tag: 1.31.0@sha256:4bdeaa816d16a2f762505ed08420ce4d91c63cf1f8713c487661d7be58c757b6
+  config:
+    clusterWide: true
+    data:
+      WATCH_NAMESPACE: prt-iori,prt-kaname
+  additionalEnv:
+    - name: WATCH_NAMESPACE
+      value: prt-iori,prt-kaname
+    - name: WEBHOOK_CERT_DIR
+      value: /run/secrets/cnpg.io/webhook-external
+    - name: MANAGE_WEBHOOK_CONFIGURATIONS
+      value: 'false'
+  additionalVolumes:
+    - name: cert-manager-webhook
+      secret:
+        secretName: cnpg-webhook-cert
+        defaultMode: 288
+        items:
+          - key: tls.crt
+            path: apiserver.crt
+          - key: tls.key
+            path: apiserver.key
+  additionalVolumeMounts:
+    - name: cert-manager-webhook
+      mountPath: /run/secrets/cnpg.io/webhook-external
+      readOnly: true
+  podSecurityContext:
+    fsGroup: 10001
+  commonAnnotations:
+    cert-manager.io/inject-ca-from: prt-cnpg/tls-cnpg-webhook-server
+  rbac:
+    aggregateClusterRoles: false
+    annotations:
+      cert-manager.io/inject-ca-from: prt-cnpg/tls-cnpg-webhook-server
+  crds:
+    create: true
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 40m
+      memory: 96Mi
+    limits:
+      memory: 384Mi

@@ -1,0 +1,165 @@
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+"""Build offline Helm packages. Copy native templates and vendor archives verbatim."""
+
+from dataclasses import dataclass
+from gzip import GzipFile
+from hashlib import sha256
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+from tarfile import TarInfo, USTAR_FORMAT, open as tar_open
+
+
+PLATFORM = Path("deploy/platform")
+VENDOR = Path("deploy/kind-mvp/prerequisites/helm")
+DOMAINS = (
+    "cert-manager", "openbao", "cnpg", "zot", "envoy",
+    "observability", "kyverno", "kaname", "oci-publish", "iori",
+)
+CHART_VERSION = "0.2.0"
+
+
+@dataclass(frozen=True)
+class Installation:
+    namespace: str
+    release: str
+    chart: str
+    timeout: str
+    dependencies: dict[str, str]
+
+    @property
+    def domain(self):
+        return self.namespace.removeprefix("prt-")
+
+    @property
+    def archive(self):
+        return f"{self.chart}-{CHART_VERSION}.tgz"
+
+
+def installations(source):
+    raw = json.loads((source / PLATFORM / "installations.json").read_bytes())
+    plan = tuple(Installation(**item) for item in raw)
+    if (tuple(item.namespace for item in plan) != tuple(f"prt-{d}" for d in DOMAINS)
+            or len({item.release for item in plan}) != len(plan)
+            or len({item.archive for item in plan}) != len(plan)):
+        raise ValueError("expected one release per platform namespace in installation order")
+    for item in plan:
+        if (item.chart != ("iori" if item.domain == "iori" else "iori-" + item.domain)
+                or not re.fullmatch(r"[a-z][a-z0-9-]{0,52}", item.release)
+                or not re.fullmatch(r"[1-9][0-9]?m", item.timeout)):
+            raise ValueError(f"invalid Helm installation for {item.namespace}")
+        for name, expected in item.dependencies.items():
+            if (not re.fullmatch(r"[a-z][a-z0-9-]*-v?\d+\.\d+\.\d+\.tgz", name)
+                    or not re.fullmatch(r"[a-f0-9]{64}", expected)):
+                raise ValueError(f"invalid Helm dependency for {item.namespace}")
+    return plan
+
+
+def _read(path):
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"expected a regular chart file: {path}")
+    return path.read_bytes()
+
+
+def _kaname_dependency(data, add):
+    """Reuse only the pinned, six-patch subchart. Its former parent is not installed."""
+    prefix = "kaname-installation/charts/kaname/"
+    with tar_open(fileobj=BytesIO(data), mode="r:gz") as archive:
+        for entry in archive:
+            name = entry.name
+            if name == "kaname-installation/PROVENANCE":
+                target = "files/kaname/PROVENANCE"
+            elif name.startswith(prefix):
+                target = "charts/kaname/" + name[len(prefix):]
+            else:
+                continue
+            if not entry.isfile() or entry.size > 4 * 1024 * 1024:
+                raise ValueError(f"unexpected Kaname dependency member: {name}")
+            add(target, archive.extractfile(entry).read())
+
+
+def members(source, item):
+    """Collect each resource once. No template evaluation, environment or network access."""
+    root = source / PLATFORM / item.domain
+    files = {}
+
+    def put(name, data):
+        if (name in files or "\\" in name or name.startswith("/")
+                or any(part in ("", ".", "..") for part in name.split("/"))):
+            raise ValueError(f"duplicate or unsafe chart member: {name}")
+        files[name] = data
+
+    def add(name, path):
+        put(name, _read(path))
+
+    def tree(path, target):
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(f"expected a chart directory: {path}")
+        for child in sorted(path.iterdir()):
+            if child.name.startswith(".") or child.is_symlink():
+                raise ValueError(f"unexpected chart input: {child}")
+            name = target + "/" + child.name
+            if child.is_dir():
+                tree(child, name)
+            else:
+                add(name, child)
+
+    for name in ("Chart.yaml", "values.yaml"):
+        add(name, root / name)
+    if (root / "values.schema.json").exists():
+        add("values.schema.json", root / "values.schema.json")
+    for directory in ("templates", "files", "crds"):
+        if (root / directory).exists():
+            tree(root / directory, directory)
+    if item.domain in ("iori", "observability"):
+        app = source / "deploy" / item.domain
+        tree(app / "templates", "templates")
+        if item.domain == "iori":
+            tree(app / "crds", "crds")
+            tree(app / "files", "files")
+        else:
+            tree(app / "config", "config")
+            add("values.schema.json", app / "values.schema.json")
+
+    if item.domain not in ("cert-manager", "openbao"):
+        common = source / PLATFORM / "shared/templates"
+        templates = ["_public-trust.tpl", "certificates.yaml"]
+        if item.domain in ("kaname", "iori"):
+            templates.append("cnpg-profile.yaml")
+        if item.domain in ("kaname", "iori", "envoy"):
+            templates.append("initialize-keys.yaml")
+        for name in templates:
+            add("templates/platform/" + name, common / name)
+        for name in ("inventory.yaml", "iori-base.yaml"):
+            add("files/platform/" + name, source / VENDOR / "bao-certificates/files" / name)
+
+    if item.domain == "kaname":
+        for name in ("iori.iam.yaml", "iori-installation.iam.yaml", "iori-controller.iam.yaml"):
+            add("files/authority/" + name, source / "deploy/kaname" / name)
+    for name, expected in item.dependencies.items():
+        raw = _read(source / VENDOR / name)
+        if sha256(raw).hexdigest() != expected:
+            raise ValueError(f"vendor chart digest mismatch: {name}")
+        if item.domain == "kaname":
+            _kaname_dependency(raw, put)
+            if not all(key in files for key in ("charts/kaname/Chart.yaml", "files/kaname/PROVENANCE")):
+                raise ValueError("incomplete pinned Kaname dependency")
+        else:
+            put("charts/" + name, raw)
+    return files
+
+
+def package(source, item):
+    files = members(source, item)
+    buf = BytesIO()
+    with GzipFile(mode="wb", fileobj=buf, filename="", mtime=0) as gzip:
+        with tar_open(mode="w", fileobj=gzip, format=USTAR_FORMAT) as archive:
+            for name, content in sorted(files.items()):
+                header = TarInfo(f"{item.chart}/{name}")
+                header.mode = 0o644
+                header.size = len(content)
+                archive.addfile(header, BytesIO(content))
+    return buf.getvalue()

@@ -1,0 +1,3 @@
+{{- if not (and (eq .Release.Namespace "prt-cnpg") (eq .Release.Name "cnpg") .Release.IsInstall) -}}
+  {{- fail "install cnpg in prt-cnpg" -}}
+{{- end -}}

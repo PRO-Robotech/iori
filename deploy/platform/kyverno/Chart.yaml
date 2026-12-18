@@ -1,0 +1,9 @@
+apiVersion: v2
+name: iori-kyverno
+type: application
+version: 0.2.0
+description: Iori platform services for prt-kyverno
+dependencies:
+- name: kyverno
+  version: 3.10.0
+  repository: ''

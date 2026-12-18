@@ -1,0 +1,131 @@
+certificateProfile: full
+adapterImage: ''
+database:
+  image: 172.18.0.1:30555/iori/upstream/ghcr.io/cloudnative-pg/postgresql:16.16-202612140810-standard-trixie@sha256:8f9afdc182f397d757f1c5383be112915ae9a2186f7387acf5bb3fe6d5f7ad3f
+  storageClass: standard
+  size: 2Gi
+kaname:
+  name: kaname
+  image: ''
+  imagePullPolicy: IfNotPresent
+  replicas: 1
+  alertRules:
+    enabled: false
+  authorityProtocol:
+    participation: participant
+    bootstrapRuntimeRole: ''
+  apiServer:
+    registryToken:
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096/iam/token
+      service: zot.prt-zot.svc.cluster.local
+  authn:
+    domain: kaname.prt-kaname.svc.cluster.local
+    accessKeys:
+      origins:
+        - https://kaname.prt-kaname.svc.cluster.local:9096
+      rpId: kaname.prt-kaname.svc.cluster.local
+    login:
+      cookieDomain: none
+    tokenSigning:
+      issuer: https://kaname.prt-kaname.svc.cluster.local:9096
+    clientToken:
+      allowedAudiences: zot.prt-zot.svc.cluster.local,https://kaname.prt-kaname.svc.cluster.local:9096,https://iori-api.prt-iori.svc.cluster.local,https://iori-api-private.prt-iori.svc.cluster.local:9443,https://openbao.prt-openbao.svc.cluster.local:8200,https://openbao.prt-openbao.svc.cluster.local:8200/workload
+      defaultAudience: https://kaname.prt-kaname.svc.cluster.local:9096
+    presentedCredential:
+      audience: https://kaname.prt-kaname.svc.cluster.local:9096
+    moduleIdentities:
+      - prt-kaname/kacho-api-gateway=edge@login-edge
+      - prt-kaname/kacho-kaname=edge@internal
+      - prt-iori/kacho-api-gateway=edge@internal
+      - prt-iori/kacho-iori=registration-reader@internal#svadb6b252c4ed0dc58f
+      - prt-iori/kacho-iori-api-edge=edge@internal
+      - prt-iori/kacho-iori-proxy-edge=edge@internal
+      - prt-iori/kacho-iori-database-reference=edge@internal
+    trustedForwarderSANs:
+      - spiffe://kaname.local/ns/prt-iori/sa/kacho-api-gateway
+      - spiffe://kaname.local/ns/prt-kaname/sa/kacho-kaname
+    trustDomain: kaname.local
+    clientIssuers:
+      - internal=/etc/kaname/tls/client/ca.crt
+      - login-edge=/etc/kaname/tls/login-edge/ca.crt
+    interactiveClient:
+      allowedAudiences:
+        - https://openbao.prt-openbao.svc.cluster.local:8200
+        - https://kaname.prt-kaname.svc.cluster.local:9096
+  db:
+    caSecretName: ''
+    caSecretKey: ca.crt
+    host: kaname-postgres-rw.prt-kaname.svc
+    migrationDSNSecretName: ''
+    migrationDSNSecretKey: ''
+    name: kaname
+    passwordSecretName: ''
+    passwordSecretKey: ''
+    port: 5432
+    user: kaname_runtime
+    clientCertificateAuth: true
+  env:
+    KANAME_AUTHORITY_PROTOCOL__FULL_SEMANTICS: 'true'
+    KANAME_AUTHN__BOOTSTRAP_MINT__ALLOWED_CLIENT_SANS: spiffe://kaname.local/ns/prt-kaname/sa/kacho-bootstrap-seeder
+    KANAME_BOOTSTRAP_TOKEN_AUDIENCE: https://kaname.prt-kaname.svc.cluster.local:9096
+    KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__MAX_CONNS: '4'
+    KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__PASSWORD_FROM_ENV: null
+    KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__USER: kaname_role_writer
+    KANAME_REPOSITORY__POSTGRES__URL: null
+    KANAME_INTERACTIVE_CLIENT_AUDIENCE: https://iori-api.prt-iori.svc.cluster.local
+    KANAME_PUBLIC_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_INTERNAL_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_INTERNALREST_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_REGISTRYTOKEN_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_LOGINLANE_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/login-edge/ca.crt
+    KANAME_JWKSPROXY_SERVER_MTLS_CLIENTCAFILES: /etc/kaname/tls/client/ca.crt
+    KANAME_REST_UPSTREAM_MTLS_CAFILES: /etc/kaname/tls/server/ca.crt
+  inviteMail:
+    caBundleFile: /etc/kaname/tls/server/ca.crt
+    loginUrl: https://kaname.prt-kaname.svc.cluster.local:9096/login
+    relay: kaname-mailbox.prt-kaname.svc.cluster.local:2465
+    from: kaname@kaname-helm.test
+    tlsMode: implicit
+  registrationAccountWriters:
+    retire-cluster-writer: true
+    assignments: []
+    disabled: []
+  repository:
+    postgres:
+      maxConns: 12
+      sslMode: verify-full
+  secrets:
+    KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM:
+      secretKey: tls.key
+      secretName: tls-kaname-bootstrap-signer
+    KANAME_JWKS_ENC_KEY: null
+    KANAME_SECOND_FACTOR_ENC_KEY: null
+    KANAME_ROLE_WRITER_PASSWORD: null
+  tls:
+    secretName: tls-kaname-server
+    clientSecretName: tls-kaname-client
+    mountPath: /etc/kaname/tls
+  moduleManifests:
+    configMaps:
+      - name: kaname-authority-delivery
+        keys:
+          - iori.iam.yaml
+          - iori-installation.iam.yaml
+          - iori-controller.iam.yaml
+mailbox:
+  enabled: true
+  image: 172.18.0.1:30555/iori/upstream/ghcr.io/axllent/mailpit:v1.35.1@sha256:c77114b22db59fa1ce39612a85f000fd078fc518d8f75283310b7b08a54ade77
+authEdge:
+  enabled: true
+  hostname: kaname.prt-kaname.svc.cluster.local
+  port: 9096
+  catalogReadsEnabled: true
+  childRegistrationEnabled: true
+  membership:
+    enabled: true
+    audience: https://kaname.prt-kaname.svc.cluster.local:9096
+    requiredAcr: '2'
+  projectGrants:
+    enabled: true
+    audience: https://kaname.prt-kaname.svc.cluster.local:9096
+    requiredAcr: '2'
