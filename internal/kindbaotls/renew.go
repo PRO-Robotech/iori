@@ -7,7 +7,9 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -30,21 +32,9 @@ const (
 // Maintain stages working certificates for OpenBao's native TLS reload and
 // exposes the limited cert-manager renewal path using independent TLS.
 func Maintain(ctx context.Context, diagnostics io.Writer) error {
-	ca, err := os.ReadFile(filepath.Join(bootstrapDirectory, "ca.crt"))
-	if err != nil {
-		return errors.New("OpenBao bootstrap CA is unavailable")
-	}
-	pool, err := certificatePool(ca)
-	if err != nil {
-		return err
-	}
-	transport := &http.Transport{
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool, ServerName: kindidentity.OpenBaoServerName},
-	}
-	defer transport.CloseIdleConnections()
 	server := &http.Server{
 		Addr:              renewAddress,
-		Handler:           renewalHandler(transport),
+		Handler:           renewalHandler(renewalTransport{caFile: filepath.Join(bootstrapDirectory, "ca.crt")}),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      25 * time.Second,
@@ -70,6 +60,56 @@ func Maintain(ctx context.Context, diagnostics io.Writer) error {
 		return errors.New("OpenBao certificate renewal listener failed")
 	}
 	return nil
+}
+
+type renewalTransport struct {
+	caFile string
+}
+
+func (t renewalTransport) RoundTrip(request *http.Request) (*http.Response, error) {
+	roots, err := renewalCAPool(t.caFile)
+	if err != nil {
+		if request.Body != nil {
+			_ = request.Body.Close()
+		}
+		return nil, err
+	}
+	// Each request must authenticate against the current projection, including
+	// when the upstream keeps a previously authenticated connection open.
+	transport := &http.Transport{
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: roots, ServerName: kindidentity.OpenBaoServerName},
+		DisableKeepAlives: true,
+	}
+	return transport.RoundTrip(request)
+}
+
+func renewalCAPool(path string) (*x509.CertPool, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, errors.New("OpenBao bootstrap CA is unavailable")
+	}
+	invalid := errors.New("OpenBao bootstrap TLS projection has an invalid CA bundle")
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 {
+		return nil, invalid
+	}
+	pool := x509.NewCertPool()
+	for len(data) != 0 {
+		block, rest := pem.Decode(data)
+		// pem.Decode can skip invalid data before a valid certificate.
+		if block == nil || block.Type != "CERTIFICATE" || len(block.Headers) != 0 ||
+			!bytes.HasPrefix(data, []byte("-----BEGIN CERTIFICATE-----")) ||
+			bytes.Count(data[:len(data)-len(rest)], []byte("-----BEGIN ")) != 1 {
+			return nil, invalid
+		}
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil || !cert.BasicConstraintsValid || !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+			return nil, invalid
+		}
+		pool.AddCert(cert)
+		data = bytes.TrimSpace(rest)
+	}
+	return pool, nil
 }
 
 func refreshLoop(ctx context.Context, diagnostics io.Writer) {
