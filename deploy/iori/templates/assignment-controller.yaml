@@ -616,7 +616,7 @@ spec:
             {{- end }}
             {{- end }}
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
-            {{- if $managedHTTPS }}
+            {{- if $managedHTTPS.auditClaim }}
             - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
             {{- end }}
             {{- if not $coldStart }}
@@ -630,7 +630,7 @@ spec:
         {{- end }}
         - name: ops
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
-        {{- if $managedHTTPS }}
+        {{- if $managedHTTPS.auditClaim }}
         - name: managed-https-audit
           persistentVolumeClaim: {claimName: {{ $managedHTTPS.auditClaim | quote }}, readOnly: true}
         {{- end }}
@@ -979,8 +979,9 @@ spec:
 {{- define "iori.controllerManagedHTTPS" -}}
 {{- $config := .config -}}
 {{- $values := .values -}}
-{{- if not (and (kindIs "map" $config) (kindIs "map" $values) (hasKey $values "auditClaim") (hasKey $values "routeCA") (eq (len $values) 2)) -}}
-  {{- fail "assignmentController managed HTTPS requires a config object, auditClaim and routeCA" -}}
+{{- if not (and (kindIs "map" $config) (kindIs "map" $values) (hasKey $values "routeCA") (eq (len $values) 2)
+                (or (hasKey $values "auditClaim") (deepEqual (get $values "createWitness") true))) -}}
+  {{- fail "assignmentController managed HTTPS requires a config object, routeCA and exactly one of auditClaim or createWitness=true" -}}
 {{- end -}}
 {{- range $key := keys $config -}}
   {{- if not (has $key (list "gatewayClass" "certificateRequester" "controllerName" "envoyNamespace" "clusterDomain" "externalDomain"
@@ -994,8 +995,8 @@ spec:
 {{- $uidPattern := `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` -}}
 {{- $claim := get $values "auditClaim" -}}
 {{- $trust := get $values "routeCA" -}}
-{{- if not (and (kindIs "string" $claim) (le (len $claim) 253) (regexMatch $dnsName $claim)
-                (ne $claim "iori-controller-state") (kindIs "map" $trust)) -}}
+{{- if or (not (kindIs "map" $trust)) (and (hasKey $values "auditClaim")
+      (not (and (kindIs "string" $claim) (le (len $claim) 253) (regexMatch $dnsName $claim) (ne $claim "iori-controller-state")))) -}}
   {{- fail "assignmentController managed HTTPS requires a named protected audit PVC and published route CA" -}}
 {{- end -}}
 {{- $classConfig := get $config "gatewayClass" -}}
@@ -1041,14 +1042,21 @@ spec:
                 (kindIs "string" $cluster) (regexMatch $dnsDomain $cluster) (le (len $cluster) 253)
                 (kindIs "string" $external) (or (empty $external) (and (regexMatch $dnsDomain $external) (le (len $external) 253)))
                 (kindIs "string" $vault) (regexMatch `^https://[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?$` $vault)
-                (kindIs "string" $pki) (hasPrefix "pki-" $pki) (regexMatch (printf "^%s$" $dnsLabel) $pki)
-                (kindIs "string" $auth) (regexMatch (printf "^/v1/auth/%s$" $dnsLabel) $auth)) -}}
+                (deepEqual $pki "pki-managed-https") (deepEqual $auth "/v1/auth/k8s-managed-https")) -}}
   {{- fail "assignmentController managed HTTPS requires exact domains and an OpenBao PKI and Kubernetes auth mount" -}}
 {{- end -}}
 {{- $routeFile := printf "%s/managed-https-route-ca.crt" .mount -}}
 {{- $auditMount := "/var/run/iori/managed-https-audit" -}}
-{{- $auditFile := printf "%s/audit.jsonl" $auditMount -}}
-{{- range $key, $path := dict "routeCaFile" $routeFile "auditFile" $auditFile -}}
+{{- $files := dict "routeCaFile" $routeFile -}}
+{{- if $claim -}}
+  {{- $_ := set $files "auditFile" (printf "%s/audit.jsonl" $auditMount) -}}
+{{- else -}}
+  {{- if hasKey $config "auditFile" -}}
+    {{- fail "assignmentController managed HTTPS cannot combine createWitness with auditFile" -}}
+  {{- end -}}
+  {{- $_ := set $config "createWitness" true -}}
+{{- end -}}
+{{- range $key, $path := $files -}}
   {{- if and (hasKey $config $key) (not (deepEqual (get $config $key) $path)) -}}
     {{- fail (printf "assignmentController managed HTTPS %s must use the protected chart mount %s" $key $path) -}}
   {{- end -}}

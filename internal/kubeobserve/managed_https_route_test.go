@@ -19,7 +19,7 @@ func managedHTTPSFixtureInputs() (ManagedHTTPSProfile, ManagedHTTPSTarget) {
 		InstallationID: "kind", ClusterID: "cluster", GatewayClass: RouteReferenceObject{Name: "envoy", UID: routeReferenceTestUID(1)},
 		CertificateRequester: RouteReferenceObject{Namespace: "prt-cert-manager", Name: "cert-manager", UID: routeReferenceTestUID(2)},
 		ControllerName:       "gateway.envoyproxy.io/prt-envoy", EnvoyNamespace: "prt-envoy", ClusterDomain: "cluster.local",
-		VaultOrigin: "https://openbao.prt-openbao.svc.cluster.local:8215", VaultPKIMount: "pki-workload-web", VaultAuthMount: "/v1/auth/k8s-kind",
+		VaultOrigin: "https://openbao.prt-openbao.svc.cluster.local:8215", VaultPKIMount: ManagedHTTPSVaultPKIMount, VaultAuthMount: ManagedHTTPSVaultAuthMount,
 	}
 	target := ManagedHTTPSTarget{
 		Address:     RouteReferenceAddress{AccountID: account, ProjectID: "project", ApplicationID: application, EnvironmentID: environment},
@@ -41,8 +41,12 @@ func TestManagedHTTPSRouteStableNamesAndScopedResources(t *testing.T) {
 		t.Fatalf("Kind endpoint does not resolve to the exact Envoy Service: %s", route.Hostname())
 	}
 	ns, name, sign := route.Issuer()
-	if ns != target.Address.AccountID || name != "bao-"+route.name || sign != "pki-workload-web/sign/"+route.name {
+	if ns != target.Address.AccountID || name != "bao-"+route.name || sign != ManagedHTTPSVaultPKIMount+"/sign/"+ns+"-"+route.name {
 		t.Fatalf("unexpected representation of route-scoped issuer: %s %s %s", ns, name, sign)
+	}
+	if issuer := route.IssuerPlan(); issuer.ServiceAccount != route.name || issuer.Deployment != target.Deployment ||
+		issuer.CertificateRequester != profile.CertificateRequester || issuer.HostSuffix != "prt-envoy.svc.cluster.local" {
+		t.Fatalf("issuer plan lost the exact route identities: %+v", issuer)
 	}
 
 	first := route.Hostname()

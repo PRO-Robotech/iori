@@ -25,6 +25,10 @@ const (
 	managedHTTPSRouteAnnotation  = "iori.pro-robotech.io/managed-route-id"
 	managedHTTPSEnvoyGatewayName = "gateway.envoyproxy.io/owning-gateway-name"
 	managedHTTPSEnvoyGatewayNS   = "gateway.envoyproxy.io/owning-gateway-namespace"
+
+	ManagedHTTPSVaultNamespace = "iori-managed-https"
+	ManagedHTTPSVaultPKIMount  = "pki-managed-https"
+	ManagedHTTPSVaultAuthMount = "/v1/auth/k8s-managed-https"
 )
 
 // ManagedHTTPSProfile pins the GatewayClass and cert-manager identity.
@@ -97,16 +101,15 @@ func PlanManagedHTTPSRoute(profile ManagedHTTPSProfile, target ManagedHTTPSTarge
 func (p ManagedHTTPSProfile) valid() bool {
 	domain, controller, qualified := strings.Cut(p.ControllerName, "/")
 	issuerURL, err := url.Parse(p.VaultOrigin)
-	auth, authPrefix := strings.CutPrefix(p.VaultAuthMount, "/v1/auth/")
-	return authPrefix && dnsLabel.MatchString(auth) && jwsv1.ValidID(p.InstallationID) && jwsv1.ValidID(p.ClusterID) &&
+	return p.VaultAuthMount == ManagedHTTPSVaultAuthMount && p.VaultPKIMount == ManagedHTTPSVaultPKIMount &&
+		jwsv1.ValidID(p.InstallationID) && jwsv1.ValidID(p.ClusterID) &&
 		p.GatewayClass.valid("") && dnsLabel.MatchString(p.CertificateRequester.Namespace) &&
 		p.CertificateRequester.valid(p.CertificateRequester.Namespace) &&
 		dnsLabel.MatchString(p.EnvoyNamespace) && qualified && dnsSubdomain(domain) && visibleASCII(controller, 253) &&
 		len(p.ControllerName) <= 253 && routeReferenceHostname(p.ClusterDomain) &&
 		(p.ExternalDomain == "" || routeReferenceHostname(p.ExternalDomain)) &&
 		err == nil && issuerURL.Scheme == "https" && routeReferenceHostname(issuerURL.Hostname()) && issuerURL.User == nil &&
-		issuerURL.Path == "" && !issuerURL.ForceQuery && issuerURL.RawQuery == "" && issuerURL.Fragment == "" &&
-		strings.HasPrefix(p.VaultPKIMount, "pki-") && len(p.VaultPKIMount) > len("pki-") && dnsLabel.MatchString(p.VaultPKIMount)
+		issuerURL.Path == "" && !issuerURL.ForceQuery && issuerURL.RawQuery == "" && issuerURL.Fragment == ""
 }
 
 func (t ManagedHTTPSTarget) valid(cluster string) bool {
@@ -139,9 +142,32 @@ func managedHTTPSProbePath(path string) bool {
 func (p *ManagedHTTPSRoute) Hostname() string { return p.hostname }
 
 // Issuer identifies the namespaced cert-manager Issuer and its OpenBao sign
-// path. Its role has a single allowed domain equal to Hostname.
+// path. The path matches only the authenticated Kubernetes namespace and
+// route ServiceAccount in the PKI signer's policy template.
 func (p *ManagedHTTPSRoute) Issuer() (namespace, name, signPath string) {
-	return p.target.Address.AccountID, "bao-" + p.name, p.profile.VaultPKIMount + "/sign/" + p.name
+	namespace = p.target.Address.AccountID
+	return namespace, "bao-" + p.name, p.profile.VaultPKIMount + "/sign/" + namespace + "-" + p.name
+}
+
+// ManagedHTTPSIssuerPlan contains the names and pinned Kubernetes lifetimes
+// the isolated PKI owner needs to enroll this route.
+type ManagedHTTPSIssuerPlan struct {
+	Namespace, Name, ServiceAccount, SignPath string
+	Hostname, HostSuffix, VaultOrigin         string
+	Deployment                                workloadfence.Object
+	CertificateRequester                      RouteReferenceObject
+}
+
+func (p *ManagedHTTPSRoute) IssuerPlan() ManagedHTTPSIssuerPlan {
+	if p == nil || p.name == "" {
+		return ManagedHTTPSIssuerPlan{}
+	}
+	namespace, name, signPath := p.Issuer()
+	return ManagedHTTPSIssuerPlan{
+		Namespace: namespace, Name: name, ServiceAccount: p.name, SignPath: signPath,
+		Hostname: p.hostname, HostSuffix: strings.TrimPrefix(p.hostname, p.name+"."), VaultOrigin: p.profile.VaultOrigin,
+		Deployment: p.target.Deployment, CertificateRequester: p.profile.CertificateRequester,
+	}
 }
 
 func (p *ManagedHTTPSRoute) backendName() string     { return p.name + "-upstream" }

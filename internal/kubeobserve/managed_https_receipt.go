@@ -52,6 +52,7 @@ type managedHTTPSClaim struct {
 	AuditID       string               `json:"auditId,omitempty"`
 	CreateVersion ManagedHTTPSRevision `json:"createVersion,omitzero"`
 	CreateBefore  time.Time            `json:"createBefore,omitzero"`
+	Auditless     bool                 `json:"auditless,omitempty"`
 	Applied       json.RawMessage      `json:"applied,omitempty"`
 	Pending       json.RawMessage      `json:"pendingCreate,omitempty"`
 	UpdateVersion ResourceVersion      `json:"updateVersion,omitempty"`
@@ -78,7 +79,7 @@ func (c managedHTTPSClaim) valid() bool {
 		return jwsv1.ValidJTI(c.AuditID) && c.CreateVersion.valid() && c.CreateBefore.Unix() > 0 && managedHTTPSReceiptSpec(c.Pending) &&
 			len(c.Applied) == 0 && c.UpdateVersion == "" && len(c.Updates) == 0
 	}
-	if !routeReferenceUID(c.UID) || c.AuditID != "" || c.CreateVersion != (ManagedHTTPSRevision{}) || !c.CreateBefore.IsZero() ||
+	if !routeReferenceUID(c.UID) || c.AuditID != "" || c.CreateVersion != (ManagedHTTPSRevision{}) || !c.CreateBefore.IsZero() || c.Auditless ||
 		!managedHTTPSReceiptSpec(c.Applied) || len(c.Pending) != 0 || len(c.Updates) > 8 ||
 		(len(c.Updates) == 0 && c.UpdateVersion != "") || (len(c.Updates) != 0 && !validVersion(c.UpdateVersion)) {
 		return false

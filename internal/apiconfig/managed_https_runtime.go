@@ -35,7 +35,8 @@ type assignmentManagedHTTPS struct {
 	VaultPKIMount        string                           `json:"vaultPkiMount"`
 	VaultAuthMount       string                           `json:"vaultAuthMount"`
 	RouteCAFile          string                           `json:"routeCaFile"`
-	AuditFile            string                           `json:"auditFile"`
+	AuditFile            string                           `json:"auditFile,omitempty"`
+	CreateWitness        bool                             `json:"createWitness,omitempty"`
 }
 
 type assignmentManagedHTTPSRuntime struct {
@@ -61,9 +62,12 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 	if err != nil {
 		return nil, errors.New("managed HTTPS requires the trusted route CA bundle")
 	}
-	readAudit, err := openManagedHTTPSAudit(config.AuditFile)
-	if err != nil {
-		return nil, err
+	var readAudit func(context.Context, string, string, string) ([]byte, error)
+	if !config.CreateWitness {
+		readAudit, err = openManagedHTTPSAudit(config.AuditFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	actor, err := w.managedHTTPSWriter(ctx, identity)
 	if err != nil {
@@ -96,7 +100,8 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 	reader.Credentials = guard.WriterCredentials
 	writer, err := kubeobserve.NewManagedHTTPSWriter(kubeobserve.ManagedHTTPSWriterConfig{
 		Kubernetes: reader, ClusterID: profile.ClusterID, Receipts: receipts,
-		BeginCreate: guard.BeginCreate, Audit: guard.Audit(), CloseUnadmittedCreate: guard.CloseUnadmittedCreate,
+		BeginCreate: guard.BeginCreate, Audit: guard.Audit(), ReadCreateCandidate: guard.ReadCreateCandidate,
+		CloseUnadmittedCreate: guard.CloseUnadmittedCreate,
 	})
 	if err != nil {
 		_ = observer.Close()
@@ -128,17 +133,18 @@ func (c assignmentManagedHTTPS) profile(installation, cluster string) (kubeobser
 	origin, err := ioriclient.NormalizeOrigin(c.VaultOrigin)
 	parsed, parseErr := url.Parse(origin)
 	domain, controller, scoped := strings.Cut(c.ControllerName, "/")
-	auth, authPath := strings.CutPrefix(c.VaultAuthMount, "/v1/auth/")
-	mount, pkiMount := strings.CutPrefix(c.VaultPKIMount, "pki-")
-	if !validMaterialPath(c.RouteCAFile) || !validMaterialPath(c.AuditFile) || c.RouteCAFile == c.AuditFile ||
+	// Select one source of creation evidence explicitly. A missing or broken
+	// audit mount must never downgrade an in-flight audited create.
+	if !validMaterialPath(c.RouteCAFile) || c.CreateWitness == (c.AuditFile != "") ||
+		(!c.CreateWitness && (!validMaterialPath(c.AuditFile) || c.RouteCAFile == c.AuditFile)) ||
 		c.GatewayClass.Namespace != "" || !managedHTTPSDNS(c.GatewayClass.Name, false) || !managedHTTPSUID(c.GatewayClass.UID) ||
 		!spec.ValidComponentID(c.CertificateRequester.Namespace) || !managedHTTPSDNS(c.CertificateRequester.Name, false) || !managedHTTPSUID(c.CertificateRequester.UID) ||
 		!spec.ValidComponentID(c.EnvoyNamespace) || !managedHTTPSDNS(c.ClusterDomain, true) ||
 		(c.ExternalDomain != "" && !managedHTTPSDNS(c.ExternalDomain, true)) ||
 		!scoped || !managedHTTPSDNS(domain, true) || controller == "" || len(c.ControllerName) > 253 ||
 		strings.ContainsAny(controller, " \t\r\n\x00") || err != nil || parseErr != nil || origin != c.VaultOrigin ||
-		!managedHTTPSDNS(parsed.Hostname(), true) || !authPath || !spec.ValidComponentID(auth) ||
-		!pkiMount || mount == "" || !spec.ValidComponentID(c.VaultPKIMount) {
+		!managedHTTPSDNS(parsed.Hostname(), true) || c.VaultAuthMount != kubeobserve.ManagedHTTPSVaultAuthMount ||
+		c.VaultPKIMount != kubeobserve.ManagedHTTPSVaultPKIMount {
 		return kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS installation profile")
 	}
 	return kubeobserve.ManagedHTTPSProfile{

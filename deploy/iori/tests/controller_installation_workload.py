@@ -220,8 +220,8 @@ class InstallationWorkloadTests(unittest.TestCase):
             "certificateRequester": {"namespace": "prt-cert-manager", "name": "cert-manager"},
             "controllerName": "gateway.envoyproxy.io/prt-envoy",
             "envoyNamespace": "prt-envoy", "clusterDomain": "cluster.local",
-            "vaultOrigin": "https://openbao.prt-openbao.svc.cluster.local:8215",
-            "vaultPkiMount": "pki-web", "vaultAuthMount": "/v1/auth/k8s-kind",
+            "vaultOrigin": "https://openbao.prt-openbao.svc.cluster.local:8200",
+            "vaultPkiMount": "pki-managed-https", "vaultAuthMount": "/v1/auth/k8s-managed-https",
         }
         group = "gateway.networking.k8s.io/v1"
         self.server.documents[f"/apis/{group}"]["resources"].extend(fixture.discovery(group, [
@@ -299,10 +299,26 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(enrolled["auditFile"], f"{MANAGED_AUDIT}/audit.jsonl")
         self.assertEqual(enrolled["routeCaFile"], f"{MATERIAL}/managed-https-route-ca.crt")
 
+    def test_managed_https_create_witness_needs_no_audit_volume(self):
+        config, values, inputs = self.managed_https_config()
+        witness = {"routeCA": values["routeCA"], "createWitness": True}
+        rendered = self.render(config, managed_values=witness, **inputs)
+        enrolled = self.decoded_config(rendered)["accountTemplate"]["installationWorkload"]["nativeAdmission"]["managedHTTPS"]
+        self.assertIs(enrolled["createWitness"], True)
+        self.assertNotIn("auditFile", enrolled)
+        pod = rendered["Deployment"]["spec"]["template"]["spec"]
+        self.assertNotIn("managed-https-audit", json.dumps(pod))
+        for wrong in (values | witness, {"routeCA": witness["routeCA"]},
+                      witness | {"createWitness": False}, witness | {"createWitness": "true"}):
+            self.render(config, managed_values=wrong, error="routeCA and exactly one", **inputs)
+        native = config["accountTemplate"]["installationWorkload"]["nativeAdmission"]["managedHTTPS"]
+        native["auditFile"] = f"{MANAGED_AUDIT}/audit.jsonl"
+        self.render(config, managed_values=witness, error="cannot combine createWitness with auditFile", **inputs)
+
     def test_managed_https_rejects_incomplete_or_drifted_enrollment(self):
         config, values, inputs = self.managed_https_config()
         native = config["accountTemplate"]["installationWorkload"]["nativeAdmission"]
-        self.render(config, error="requires a config object, auditClaim and routeCA", **inputs)
+        self.render(config, error="requires a config object, routeCA and exactly one", **inputs)
         self.render(self.native_config(), managed_values=values, error="requires installationWorkload.nativeAdmission.managedHTTPS",
                     **inputs)
         for key, wrong, wanted in (

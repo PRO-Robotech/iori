@@ -52,6 +52,15 @@ func (a ManagedHTTPSCreateAttempt) Valid() bool {
 	}
 }
 
+// CreateFieldManager carries the request's identity into the AdmissionReview
+// options. It correlates a POST with its private arming and is public metadata.
+func (a ManagedHTTPSCreateAttempt) CreateFieldManager() string {
+	if a.Auditless {
+		return "iori-managed-https-" + a.AuditID
+	}
+	return ""
+}
+
 // CheckCreateAdmission compares the frozen writer request with a freshly
 // resolved route, then fingerprints the final validating admission object.
 // The returned UID belongs to the candidate supplied by kube-apiserver.
@@ -68,7 +77,7 @@ func (p *ManagedHTTPSRoute) CheckCreateAdmission(a ManagedHTTPSCreateAttempt, ra
 			return "", ErrInvalidConfig
 		}
 		frozen, _, err := (managedHTTPSWrite{plan: p}).createRequest(item.resource, managedHTTPSClaim{
-			AuditID: a.AuditID, CreateBefore: a.DispatchBefore, CreateVersion: a.Revision, Pending: spec,
+			AuditID: a.AuditID, CreateBefore: a.DispatchBefore, CreateVersion: a.Revision, Pending: spec, Auditless: a.Auditless,
 		})
 		if err != nil || frozen != a {
 			return "", ErrManagedHTTPSMismatch
@@ -159,11 +168,47 @@ func managedHTTPSAdmissionFields(a ManagedHTTPSCreateAttempt, raw any) bool {
 		return false
 	}
 	entry, _ := entries[0].(map[string]any)
+	return managedHTTPSCreateManagerEntry(a, entry)
+}
+
+func (a ManagedHTTPSCreateAttempt) matchesStoredCreateManager(raw json.RawMessage) bool {
+	var entries []json.RawMessage
+	if json.Unmarshal(raw, &entries) != nil {
+		return false
+	}
+	var found bool
+	for _, raw := range entries {
+		entry, err := nativecreate.DecodeObject(raw)
+		if err != nil {
+			return false
+		}
+		if entry["subresource"] == "status" {
+			// Kubernetes controllers can own status before the writer reads
+			// back a CREATE. Their entries must cover only status.
+			fields, _ := entry["fieldsV1"].(map[string]any)
+			if _, ok := fields["f:status"].(map[string]any); !ok || len(fields) != 1 {
+				return false
+			}
+			continue
+		}
+		if found || !managedHTTPSCreateManagerEntry(a, entry) {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
+func managedHTTPSCreateManagerEntry(a ManagedHTTPSCreateAttempt, entry map[string]any) bool {
 	fields, _ := entry["fieldsV1"].(map[string]any)
-	// The writer uses the Go HTTP/1 client default User-Agent. Kubernetes
-	// records it as the manager before Service REST allocates an IP.
+	// Kubernetes records the explicit CreateOptions manager, or derives it
+	// from the writer's Go User-Agent, before Service REST allocates an IP.
+	manager := a.CreateFieldManager()
+	if manager == "" {
+		manager = "Go-http-client"
+	}
 	meta, _ := fields["f:metadata"].(map[string]any)
-	if len(entry) != 6 || entry["apiVersion"] != a.APIVersion || entry["manager"] != "Go-http-client" ||
+	if len(entry) != 6 || entry["apiVersion"] != a.APIVersion || entry["manager"] != manager ||
 		entry["operation"] != "Update" || entry["fieldsType"] != "FieldsV1" ||
 		!managedHTTPSAdmissionTimestamp(entry["time"]) || len(fields) != 2 || len(meta) == 0 {
 		return false
@@ -171,6 +216,13 @@ func managedHTTPSAdmissionFields(a ManagedHTTPSCreateAttempt, raw any) bool {
 	spec, _ := fields["f:spec"].(map[string]any)
 	if len(spec) == 0 {
 		return false
+	}
+	if a.Auditless {
+		annotations, _ := meta["f:annotations"].(map[string]any)
+		owners, _ := meta["f:ownerReferences"].(map[string]any)
+		if len(annotations) == 0 || len(owners) == 0 {
+			return false
+		}
 	}
 	if a.Kind == "Service" {
 		for _, field := range []string{"clusterIP", "clusterIPs", "ipFamilies", "ipFamilyPolicy"} {

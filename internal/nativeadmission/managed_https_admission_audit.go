@@ -41,11 +41,14 @@ func managedHTTPSAuditWitness(auditID, reviewUID, candidateUID string) string {
 // event only if the kube-apiserver reports HTTP 201 with the candidate UID
 // that this validating webhook durably admitted for the same dispatch.
 func (h *ManagedHTTPSAdmission) Audit() kubeobserve.WorkloadIdentityCreateAudit {
+	if h.config.ReadAudit == nil {
+		return kubeobserve.WorkloadIdentityCreateAudit{}
+	}
 	return kubeobserve.WorkloadIdentityCreateAudit{Writer: h.config.Writer.Username, WriterUID: h.config.Writer.UID, Read: h.readCreateAudit}
 }
 
 func (h *ManagedHTTPSAdmission) readCreateAudit(ctx context.Context, auditID, writer, writerUID string) ([]byte, error) {
-	if ctx == nil || ctx.Err() != nil || writer != h.config.Writer.Username || writerUID != h.config.Writer.UID {
+	if h.config.ReadAudit == nil || ctx == nil || ctx.Err() != nil || writer != h.config.Writer.Username || writerUID != h.config.Writer.UID {
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}
 	armed, err := h.loadArming(ctx, auditID)

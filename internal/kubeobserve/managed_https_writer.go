@@ -14,6 +14,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -33,6 +34,7 @@ type ManagedHTTPSCreateAttempt struct {
 	AuditID, APIVersion, Kind, Resource, Namespace, Name, BodySHA256                           string
 	Revision                                                                                   ManagedHTTPSRevision
 	DispatchBefore                                                                             time.Time
+	Auditless                                                                                  bool `json:"auditless,omitempty"`
 }
 
 // ManagedHTTPSWriterConfig uses an installation credential scoped to exact
@@ -40,11 +42,14 @@ type ManagedHTTPSCreateAttempt struct {
 // for the native POST. An expired attempt can be released only after admission
 // permanently excludes it and the exact object is confirmed absent.
 type ManagedHTTPSWriterConfig struct {
-	Kubernetes            RouteReferenceReaderConfig
-	ClusterID             string
-	Receipts              *ManagedHTTPSReceipts
-	BeginCreate           func(context.Context, ManagedHTTPSCreateAttempt) (finish func(), err error)
-	Audit                 WorkloadIdentityCreateAudit
+	Kubernetes  RouteReferenceReaderConfig
+	ClusterID   string
+	Receipts    *ManagedHTTPSReceipts
+	BeginCreate func(context.Context, ManagedHTTPSCreateAttempt) (finish func(), err error)
+	Audit       WorkloadIdentityCreateAudit
+	// ReadCreateCandidate reads the private durable admission record. It is
+	// required when Audit is unset and is never used in place of configured audit.
+	ReadCreateCandidate   func(context.Context, ManagedHTTPSCreateAttempt) (UID, error)
 	CloseUnadmittedCreate func(context.Context, ManagedHTTPSCreateAttempt) error
 }
 
@@ -55,7 +60,8 @@ type ManagedHTTPSWriter struct {
 
 func NewManagedHTTPSWriter(config ManagedHTTPSWriterConfig) (*ManagedHTTPSWriter, error) {
 	kube := config.Kubernetes
-	if !jwsv1.ValidID(config.ClusterID) || config.Receipts == nil || config.BeginCreate == nil || config.Audit.Read == nil || !config.Audit.valid() {
+	if !jwsv1.ValidID(config.ClusterID) || config.Receipts == nil || config.BeginCreate == nil || !config.Audit.valid() ||
+		(config.Audit.Read == nil && config.ReadCreateCandidate == nil) {
 		return nil, ErrInvalidConfig
 	}
 	origin, client, err := newPinnedKubernetesClient(kube.Origin, kube.RootCAs, kube.Credentials, kube.Timeout)
@@ -233,7 +239,8 @@ func (s managedHTTPSWrite) create(ctx context.Context, ref routeReferenceResourc
 	if !bounded {
 		return ErrInvalidConfig
 	}
-	claim := managedHTTPSClaim{AuditID: id.String(), CreateVersion: s.receipt.Version, CreateBefore: deadline.UTC(), Pending: desired}
+	claim := managedHTTPSClaim{AuditID: id.String(), CreateVersion: s.receipt.Version,
+		CreateBefore: deadline.UTC(), Pending: desired, Auditless: s.writer.config.Audit.Read == nil}
 	attempt, body, err := s.createRequest(ref, claim)
 	if err != nil {
 		return err
@@ -255,7 +262,7 @@ func (s managedHTTPSWrite) create(ctx context.Context, ref routeReferenceResourc
 	if !time.Now().Before(attempt.DispatchBefore) {
 		return errors.Join(ErrManagedHTTPSPending, s.forgetUnsent(ref.kind))
 	}
-	raw, err := s.mutate(ctx, http.MethodPost, managedHTTPSCollection(ref), "application/json", body, attempt.AuditID, http.StatusCreated)
+	raw, err := s.mutate(ctx, http.MethodPost, managedHTTPSCollection(ref), "application/json", body, &attempt, http.StatusCreated)
 	if err != nil {
 		return err
 	}
@@ -263,7 +270,10 @@ func (s managedHTTPSWrite) create(ctx context.Context, ref routeReferenceResourc
 	if err != nil || !s.owns(doc) || !managedHTTPSWriterSpecEqual(ref.kind, doc.spec, claim.Pending) {
 		return fmt.Errorf("%w: admitted %s differs from its requested resource", ErrManagedHTTPSMismatch, ref.kind)
 	}
-	_, err = s.finishCreate(ctx, ref, claim, doc.stamp.uid)
+	if attempt.Auditless && s.admittedCandidateUID(ctx, attempt) != doc.stamp.uid {
+		return fmt.Errorf("%w: %s CREATE response lacks a matching admission record", ErrManagedHTTPSPending, ref.kind)
+	}
+	_, err = s.finishCreate(ctx, ref, claim, attempt, doc.stamp.uid)
 	return err
 }
 
@@ -272,9 +282,17 @@ func (s managedHTTPSWrite) recoverCreate(ctx context.Context, ref routeReference
 	if err != nil {
 		return managedHTTPSClaim{}, err
 	}
-	uid := s.auditUID(ctx, ref, attempt, body, claim.Pending)
+	if attempt.Auditless != (s.writer.config.Audit.Read == nil) {
+		return managedHTTPSClaim{}, fmt.Errorf("%w: %s CREATE requires its original audit configuration", ErrManagedHTTPSPending, ref.kind)
+	}
+	var uid string
+	if attempt.Auditless {
+		uid = s.admittedCandidateUID(ctx, attempt)
+	} else {
+		uid = s.auditUID(ctx, ref, attempt, body, claim.Pending)
+	}
 	if uid != "" {
-		return s.finishCreate(ctx, ref, claim, uid)
+		return s.finishCreate(ctx, ref, claim, attempt, uid)
 	}
 	closeAttempt := s.writer.config.CloseUnadmittedCreate
 	if closeAttempt != nil && !time.Now().Before(attempt.DispatchBefore) && s.checkCurrent(ctx) == nil && closeAttempt(ctx, attempt) == nil {
@@ -284,16 +302,29 @@ func (s managedHTTPSWrite) recoverCreate(ctx context.Context, ref routeReference
 			}
 		}
 	}
-	return managedHTTPSClaim{}, fmt.Errorf("%w: %s CREATE has no authoritative response", ErrManagedHTTPSPending, ref.kind)
+	return managedHTTPSClaim{}, fmt.Errorf("%w: %s CREATE has no confirmed result", ErrManagedHTTPSPending, ref.kind)
 }
 
-func (s managedHTTPSWrite) finishCreate(ctx context.Context, ref routeReferenceResource, claim managedHTTPSClaim, uid string) (managedHTTPSClaim, error) {
+func (s managedHTTPSWrite) admittedCandidateUID(ctx context.Context, attempt ManagedHTTPSCreateAttempt) string {
+	uid, err := s.writer.config.ReadCreateCandidate(ctx, attempt)
+	if err != nil || ctx.Err() != nil || !jwsv1.ValidJTI(string(uid)) || string(uid) == attempt.NamespaceUID || string(uid) == attempt.DeploymentUID {
+		return ""
+	}
+	return string(uid)
+}
+
+func (s managedHTTPSWrite) finishCreate(ctx context.Context, ref routeReferenceResource, claim managedHTTPSClaim,
+	attempt ManagedHTTPSCreateAttempt, uid string,
+) (managedHTTPSClaim, error) {
 	live, err := s.readOwned(ctx, ref, uid)
 	if err != nil {
 		return managedHTTPSClaim{}, err
 	}
 	if !managedHTTPSWriterSpecEqual(ref.kind, live.spec, claim.Pending) {
 		return managedHTTPSClaim{}, fmt.Errorf("%w: %s CREATE readback", ErrManagedHTTPSMismatch, ref.kind)
+	}
+	if attempt.Auditless && !attempt.matchesStoredCreateManager(live.managedFields) {
+		return managedHTTPSClaim{}, fmt.Errorf("%w: %s CREATE field manager readback", ErrManagedHTTPSMismatch, ref.kind)
 	}
 	accepted := managedHTTPSClaim{UID: uid, Applied: claim.Pending}
 	return accepted, s.saveClaim(ref.kind, accepted)
@@ -360,7 +391,7 @@ func (s managedHTTPSWrite) patch(ctx context.Context, ref routeReferenceResource
 	if err := s.checkCurrent(ctx); err != nil {
 		return err
 	}
-	if _, err := s.mutate(ctx, http.MethodPatch, ref.path(), "application/json-patch+json", body, "", http.StatusOK); err != nil {
+	if _, err := s.mutate(ctx, http.MethodPatch, ref.path(), "application/json-patch+json", body, nil, http.StatusOK); err != nil {
 		return err
 	}
 	actual, err := s.readOwned(ctx, ref, claim.UID)
@@ -423,15 +454,18 @@ func (s managedHTTPSWrite) createRequest(ref routeReferenceResource, claim manag
 		ProjectID: p.target.Address.ProjectID, ApplicationID: p.target.Address.ApplicationID, EnvironmentID: p.target.Address.EnvironmentID,
 		ComponentID: p.target.ComponentID, NamespaceUID: p.target.Deployment.NamespaceUID, DeploymentUID: p.target.Deployment.UID,
 		AuditID: claim.AuditID, APIVersion: ref.version, Kind: ref.kind, Resource: ref.plural, Namespace: ref.namespace, Name: ref.name,
-		BodySHA256: managedHTTPSSHA256(canonical), Revision: claim.CreateVersion, DispatchBefore: claim.CreateBefore,
+		BodySHA256: managedHTTPSSHA256(canonical), Revision: claim.CreateVersion, DispatchBefore: claim.CreateBefore, Auditless: claim.Auditless,
 	}, canonical, nil
 }
 
-func (s managedHTTPSWrite) mutate(ctx context.Context, method, path, contentType string, raw []byte, auditID string,
+func (s managedHTTPSWrite) mutate(ctx context.Context, method, path, contentType string, raw []byte, attempt *ManagedHTTPSCreateAttempt,
 	successCodes ...int,
 ) ([]byte, error) {
 	endpoint := s.writer.reader.origin
 	endpoint.Path = path
+	if attempt != nil && attempt.Auditless {
+		endpoint.RawQuery = url.Values{"fieldManager": {attempt.CreateFieldManager()}}.Encode()
+	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(raw))
 	if err != nil {
 		return nil, ErrInvalidConfig
@@ -441,8 +475,8 @@ func (s managedHTTPSWrite) mutate(ctx context.Context, method, path, contentType
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Cache-Control", "no-cache, no-store")
-	if auditID != "" {
-		req.Header.Set("Audit-ID", auditID)
+	if attempt != nil {
+		req.Header.Set("Audit-ID", attempt.AuditID)
 	}
 	resp, err := s.writer.reader.api.Do(req)
 	if err != nil {

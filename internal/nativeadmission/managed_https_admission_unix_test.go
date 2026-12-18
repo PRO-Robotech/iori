@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -44,13 +45,19 @@ type httpsAdmissionFixture struct {
 
 func newHTTPSAdmissionFixture(t *testing.T) *httpsAdmissionFixture {
 	t.Helper()
+	return newHTTPSAdmissionFixtureMode(t, false)
+}
+
+func newHTTPSAdmissionFixtureMode(t *testing.T, auditless bool) *httpsAdmissionFixture {
+	t.Helper()
 	const namespace, application, environment = "acc0123456789abcdefg", "iap-0123456789abcdefg", "ien-0123456789abcdefg"
 	const owner = "44112233-4455-4677-8899-aabbccddee55"
 	const namespaceUID = "44112233-4455-4677-8899-aabbccddee66"
 	profile := kubeobserve.ManagedHTTPSProfile{
 		ClusterID: "cluster", InstallationID: "installation", ControllerName: "gateway.envoyproxy.io/managed",
 		ClusterDomain: "cluster.local", EnvoyNamespace: "prt-envoy",
-		VaultOrigin: "https://openbao.prt-openbao.svc.cluster.local:8215", VaultPKIMount: "pki-route", VaultAuthMount: "/v1/auth/k8s-kind",
+		VaultOrigin:   "https://openbao.prt-openbao.svc.cluster.local:8215",
+		VaultPKIMount: kubeobserve.ManagedHTTPSVaultPKIMount, VaultAuthMount: kubeobserve.ManagedHTTPSVaultAuthMount,
 		GatewayClass:         kubeobserve.RouteReferenceObject{Name: "envoy", UID: "44112233-4455-4677-8899-aabbccddee77"},
 		CertificateRequester: kubeobserve.RouteReferenceObject{Name: "cert-manager", Namespace: "prt-cert-manager", UID: "44112233-4455-4677-8899-aabbccddee88"},
 	}
@@ -95,12 +102,23 @@ func newHTTPSAdmissionFixture(t *testing.T) *httpsAdmissionFixture {
 		APIVersion: version, Resource: "httproutes", Kind: "HTTPRoute", Namespace: namespace, Name: name, DispatchBefore: deadline,
 		BodySHA256: fmt.Sprintf("sha256:%x", sha256.Sum256(canonical)),
 		Revision:   kubeobserve.ManagedHTTPSRevision{Generation: 1, Revision: 2, TargetsDigest: "sha256:" + strings.Repeat("a", 64)},
+		Auditless:  auditless,
 	}
 	const stamp = "2026-12-18T01:00:00Z"
 	meta["uid"], meta["creationTimestamp"], meta["generation"] = httpsObjectUID, stamp, 1
+	manager := a.CreateFieldManager()
+	if manager == "" {
+		manager = "Go-http-client"
+	}
 	meta["managedFields"] = []any{map[string]any{
-		"manager": "Go-http-client", "operation": "Update", "apiVersion": version, "time": stamp, "fieldsType": "FieldsV1",
-		"fieldsV1": map[string]any{"f:metadata": map[string]any{"f:annotations": map[string]any{}}, "f:spec": map[string]any{"f:rules": map[string]any{}}},
+		"manager": manager, "operation": "Update", "apiVersion": version, "time": stamp, "fieldsType": "FieldsV1",
+		"fieldsV1": map[string]any{
+			"f:metadata": map[string]any{
+				"f:annotations":     map[string]any{".": map[string]any{}},
+				"f:ownerReferences": map[string]any{".": map[string]any{}},
+			},
+			"f:spec": map[string]any{"f:rules": map[string]any{}},
+		},
 	}}
 	writer := kubeobserve.PreparedWorkloadCreateActor{
 		Username: "system:serviceaccount:prt-iori:iori-controller", Namespace: "prt-iori", ServiceAccount: "iori-controller",
@@ -108,8 +126,12 @@ func newHTTPSAdmissionFixture(t *testing.T) *httpsAdmissionFixture {
 		CredentialID: "JTI=33112233-4455-4677-8899-aabbccddee33",
 	}
 	f := &httpsAdmissionFixture{ctx: ctx, attempt: a, auditRequest: canonical}
+	directory := t.TempDir()
+	if err := os.Chmod(directory, 0700); err != nil {
+		t.Fatal(err)
+	}
 	f.config = ManagedHTTPSAdmissionConfig{
-		ClusterID: profile.ClusterID, InstallationID: profile.InstallationID, StateDirectory: t.TempDir(), Writer: writer,
+		ClusterID: profile.ClusterID, InstallationID: profile.InstallationID, StateDirectory: directory, Writer: writer,
 		WriterCredential: func(context.Context) (string, error) { return httpsAdmissionProjectedToken(t, writer), nil },
 		ResolveAuthorizedRoute: func(_ context.Context, got kubeobserve.ManagedHTTPSCreateAttempt) (*kubeobserve.ManagedHTTPSRoute, error) {
 			if got != a {
@@ -125,11 +147,14 @@ func newHTTPSAdmissionFixture(t *testing.T) *httpsAdmissionFixture {
 			return f.rawAudit, nil
 		},
 	}
+	if auditless {
+		f.config.ReadAudit = nil
+	}
 	f.request = nativeCreateRequest{
 		UID: httpsReviewUID, Name: name, Namespace: namespace, Operation: "CREATE",
 		Kind:     groupVersionKind{Group: "gateway.networking.k8s.io", Version: "v1", Kind: "HTTPRoute"},
 		Resource: groupVersionResource{Group: "gateway.networking.k8s.io", Version: "v1", Resource: "httproutes"},
-		Options:  nativeAdmissionOptions{APIVersion: "meta.k8s.io/v1", Kind: "CreateOptions"},
+		Options:  nativeAdmissionOptions{APIVersion: "meta.k8s.io/v1", Kind: "CreateOptions", FieldManager: a.CreateFieldManager()},
 		User: nativeAdmissionUser{Username: writer.Username, UID: writer.UID,
 			Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + writer.Namespace, "system:authenticated"},
 			Extra:  map[string][]string{kubePodName: {writer.PodName}, kubePodUID: {writer.PodUID}, kubeCredentialID: {writer.CredentialID}}},
@@ -286,6 +311,9 @@ func TestManagedHTTPSAdmissionAuditRecoversOnlyACommittedCandidate(t *testing.T)
 	if _, err := read(); err == nil {
 		t.Fatal("treated a durable Allow without kube-apiserver audit as a write")
 	}
+	if uid, err := h.ReadCreateCandidate(t.Context(), f.attempt); err == nil || uid != "" {
+		t.Fatal("exposed admission-only recovery with audit configured")
+	}
 	for _, test := range []struct {
 		name string
 		edit func(map[string]any)
@@ -319,6 +347,66 @@ func TestManagedHTTPSAdmissionAuditRecoversOnlyACommittedCandidate(t *testing.T)
 	h.now = func() time.Time { return f.attempt.DispatchBefore }
 	if err := h.CloseUnadmittedCreate(t.Context(), f.attempt); err == nil {
 		t.Fatal("closed an attempt with an admitted route candidate")
+	}
+}
+
+func TestManagedHTTPSAdmissionAuditlessCandidateRequiresExactDispatch(t *testing.T) {
+	f := newHTTPSAdmissionFixtureMode(t, true)
+	h := f.open(t)
+	if h.Audit().Read != nil {
+		t.Fatal("guard advertised an audit reader without an audit source")
+	}
+	finish := f.begin(t, h)
+	defer finish()
+	manager, object := f.request.Options.FieldManager, bytes.Clone(f.request.Object)
+	for _, wrong := range []string{"", "iori-managed-https-" + httpsOtherUID} {
+		f.request.Options.FieldManager = wrong
+		if f.serve(t, h).Allowed {
+			t.Fatal("allowed a different CREATE field manager")
+		}
+	}
+	f.request.Options.FieldManager = manager
+	f.request.Object = bytes.Replace(object, []byte(manager), []byte("unrelated-field-manager"), 1)
+	if f.serve(t, h).Allowed {
+		t.Fatal("allowed an object whose Kubernetes field manager differs from the request")
+	}
+	if uid, err := h.ReadCreateCandidate(t.Context(), f.attempt); err == nil || uid != "" {
+		t.Fatal("returned a candidate with no exact durable admission decision")
+	}
+	f.request.Object = object
+	if !f.serve(t, h).Allowed {
+		t.Fatal("denied the exact armed CREATE")
+	}
+	finish()
+	// An installation restart retains evidence from the earlier Pod.
+	f.config.Writer.PodUID = httpsOtherUID
+	h = f.open(t)
+	if uid, err := h.ReadCreateCandidate(t.Context(), f.attempt); err != nil || uid != kubeobserve.UID(httpsObjectUID) {
+		t.Fatalf("lost admission candidate after restart: %q, %v", uid, err)
+	}
+	superseded := f.attempt
+	superseded.Revision.Revision++
+	if uid, err := h.ReadCreateCandidate(t.Context(), superseded); err == nil || uid != "" {
+		t.Fatal("reused a candidate from a different assignment revision")
+	}
+	h.now = func() time.Time { return f.attempt.DispatchBefore }
+	if err := h.CloseUnadmittedCreate(t.Context(), f.attempt); err == nil {
+		t.Fatal("allowed candidate was fenced as an unadmitted CREATE")
+	}
+}
+
+func TestManagedHTTPSAdmissionAuditlessPinsTheCredentialID(t *testing.T) {
+	f := newHTTPSAdmissionFixtureMode(t, true)
+	f.config.Writer.CredentialID = ""
+	f.config.WriterCredential = func(context.Context) (string, error) {
+		return httpsAdmissionProjectedToken(t, f.config.Writer), nil
+	}
+	h := f.open(t)
+	if _, err := h.WriterCredentials(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if finish, err := h.BeginCreate(f.ctx, f.attempt); err == nil || finish != nil {
+		t.Fatal("armed a CREATE without the projected writer's unique credential ID")
 	}
 }
 
@@ -407,7 +495,15 @@ func TestManagedHTTPSAdmissionClosureRecognizesAnExactAuthorityRefusal(t *testin
 }
 
 func TestManagedHTTPSAdmissionCannotAllowAfterClosureWins(t *testing.T) {
-	f := newHTTPSAdmissionFixture(t)
+	for _, auditless := range []bool{false, true} {
+		t.Run(fmt.Sprintf("auditless=%t", auditless), func(t *testing.T) {
+			testManagedHTTPSAdmissionCannotAllowAfterClosureWins(t, auditless)
+		})
+	}
+}
+
+func testManagedHTTPSAdmissionCannotAllowAfterClosureWins(t *testing.T, auditless bool) {
+	f := newHTTPSAdmissionFixtureMode(t, auditless)
 	entered, release := make(chan struct{}), make(chan struct{})
 	f.config.CheckWorkload = func(ctx context.Context, _ *kubeobserve.ManagedHTTPSRoute) error {
 		close(entered)
@@ -432,8 +528,12 @@ func TestManagedHTTPSAdmissionCannotAllowAfterClosureWins(t *testing.T) {
 	go func() { result <- h.evaluate(f.ctx, f.request) }()
 	<-entered
 	expired.Store(true)
-	f.rawAudit = marshalHTTPSAdmissionTest(t, f.auditEvent(http.StatusForbidden))
-	err := h.CloseUnadmittedCreate(t.Context(), f.attempt)
+	if !auditless {
+		f.rawAudit = marshalHTTPSAdmissionTest(t, f.auditEvent(http.StatusForbidden))
+	}
+	other := f.open(t)
+	other.now = h.now
+	err := other.CloseUnadmittedCreate(t.Context(), f.attempt)
 	close(release)
 	if err != nil {
 		t.Fatal(err)
@@ -447,6 +547,22 @@ func TestManagedHTTPSAdmissionCannotAllowAfterClosureWins(t *testing.T) {
 	}
 	if h.recordManagedHTTPSAllowed(armed, httpsReviewUID, httpsObjectUID) {
 		t.Fatal("an admission decision replaced the durable closure")
+	}
+	if auditless {
+		// Simulate an old copy of the HTTP POST reaching admission after a
+		// new attempt arms the same resource and frozen body.
+		finish()
+		expired.Store(false)
+		old := f.attempt
+		f.attempt.AuditID = httpsOtherUID
+		defer f.begin(t, h)()
+		out := h.evaluate(f.ctx, f.request)
+		if out.Allowed || out.Status == nil || out.Status.Message != "managed HTTPS CREATE requires the prepared field manager" {
+			t.Fatalf("a delayed CREATE reached another request lease: %+v", out)
+		}
+		if uid, err := h.ReadCreateCandidate(t.Context(), old); err == nil || uid != "" {
+			t.Fatal("returned a candidate for an excluded attempt")
+		}
 	}
 }
 

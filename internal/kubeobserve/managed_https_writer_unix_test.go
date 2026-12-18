@@ -32,6 +32,7 @@ type managedHTTPSWriterFixture struct {
 	resources  map[string]httpsFixtureObject
 	audits     map[string][]byte
 	attempts   map[string]ManagedHTTPSCreateAttempt
+	candidates map[string]UID
 	events     []string
 	version    int
 	checks     int
@@ -48,7 +49,7 @@ func newManagedHTTPSWriterFixture(t *testing.T) (*managedHTTPSWriterFixture, *Ma
 	fixture := newManagedHTTPSFixture(t)
 	f := &managedHTTPSWriterFixture{
 		t: t, fixture: fixture, resources: map[string]httpsFixtureObject{}, audits: map[string][]byte{},
-		attempts: map[string]ManagedHTTPSCreateAttempt{}, auditReady: true, version: 30,
+		attempts: map[string]ManagedHTTPSCreateAttempt{}, candidates: map[string]UID{}, auditReady: true, version: 30,
 	}
 	for path, obj := range fixture.kube {
 		if obj["kind"] == "Issuer" || obj["kind"] == "Namespace" {
@@ -88,6 +89,14 @@ func newManagedHTTPSWriterFixture(t *testing.T) (*managedHTTPSWriterFixture, *Ma
 				return f.audits[id], nil
 			},
 		},
+		ReadCreateCandidate: func(_ context.Context, attempt ManagedHTTPSCreateAttempt) (UID, error) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.attempts[attempt.AuditID] != attempt || f.candidates[attempt.AuditID] == "" {
+				return "", ErrManagedHTTPSPending
+			}
+			return f.candidates[attempt.AuditID], nil
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -109,7 +118,7 @@ func (f *managedHTTPSWriterFixture) check(_ context.Context) error {
 func (f *managedHTTPSWriterFixture) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer fixture-token" {
+	if (r.Method != http.MethodPost && r.URL.RawQuery != "") || r.Header.Get("Authorization") != "Bearer fixture-token" {
 		f.t.Error("writer changed the Kubernetes authority")
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -183,6 +192,16 @@ func (f *managedHTTPSWriterFixture) create(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "bad create intent", http.StatusForbidden)
 		return
 	}
+	manager := attempt.CreateFieldManager()
+	query := ""
+	if manager != "" {
+		query = "fieldManager=" + manager
+	}
+	if r.URL.RawQuery != query {
+		f.t.Error("CREATE field manager did not identify the exact attempt")
+		http.Error(w, "bad create manager", http.StatusForbidden)
+		return
+	}
 	if f.resources[ref.path()] != nil {
 		f.t.Error("CREATE replayed an occupied name")
 		http.Error(w, "already exists", http.StatusConflict)
@@ -190,7 +209,24 @@ func (f *managedHTTPSWriterFixture) create(w http.ResponseWriter, r *http.Reques
 	}
 	f.version++
 	meta := obj["metadata"].(map[string]any)
-	meta["uid"], meta["resourceVersion"], meta["generation"] = routeReferenceTestUID(f.version), strconv.Itoa(f.version), 1
+	uid := routeReferenceTestUID(f.version)
+	meta["uid"], meta["resourceVersion"], meta["generation"] = uid, strconv.Itoa(f.version), 1
+	f.candidates[id] = UID(uid)
+	if manager != "" {
+		now := time.Now().UTC().Format(time.RFC3339)
+		specFields := make(map[string]any)
+		for key := range obj["spec"].(map[string]any) {
+			specFields["f:"+key] = map[string]any{}
+		}
+		meta["managedFields"] = []map[string]any{{"apiVersion": ref.version, "manager": manager, "operation": "Update", "time": now,
+			"fieldsType": "FieldsV1", "fieldsV1": map[string]any{
+				"f:metadata": map[string]any{
+					"f:annotations":     map[string]any{"f:" + managedHTTPSRouteAnnotation: map[string]any{}},
+					"f:ownerReferences": map[string]any{".": map[string]any{}},
+				},
+				"f:spec": specFields,
+			}}}
+	}
 	f.resources[ref.path()] = obj
 	version := ref.version
 	if first, rest, grouped := strings.Cut(version, "/"); grouped && first == ref.group {
@@ -351,6 +387,115 @@ func TestManagedHTTPSWriterLostCreateRecoversOnlyFromExactAudit(t *testing.T) {
 	f.auditReady = true
 	if got, err := provision(t.Context(), p, f.check); err != nil || got.NetworkPolicy != routeReferenceTestUID(31) || len(f.events) != 6 {
 		t.Fatalf("lost CREATE could not recover exact UID: %v, %v, %v", got, err, f.events)
+	}
+}
+
+func TestManagedHTTPSWriterRecoversLostCreateFromPrivateDecisionAndReadback(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		edits func(*managedHTTPSWriterFixture, routeReferenceResource)
+		want  error
+	}{
+		{"exact", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			meta := f.resources[ref.path()]["metadata"].(map[string]any)
+			meta["managedFields"] = append(meta["managedFields"].([]map[string]any), map[string]any{
+				"subresource": "status", "manager": "related-controller", "operation": "Update", "fieldsType": "FieldsV1",
+				"fieldsV1": map[string]any{"f:status": map[string]any{}},
+			})
+		}, nil},
+		{"witness missing", func(f *managedHTTPSWriterFixture, _ routeReferenceResource) {
+			clear(f.candidates)
+		}, ErrManagedHTTPSPending},
+		{"object missing", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			delete(f.resources, ref.path())
+		}, ErrManagedHTTPSPending},
+		{"different UID with copied manager", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			f.resources[ref.path()]["metadata"].(map[string]any)["uid"] = routeReferenceTestUID(99)
+		}, ErrManagedHTTPSMismatch},
+		{"different scope annotations", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			f.resources[ref.path()]["metadata"].(map[string]any)["annotations"].(map[string]any)[managedHTTPSNamespaceUID] = routeReferenceTestUID(99)
+		}, ErrManagedHTTPSMismatch},
+		{"different spec", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			f.resources[ref.path()]["spec"] = map[string]any{}
+		}, ErrManagedHTTPSMismatch},
+		{"wrong manager", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			meta := f.resources[ref.path()]["metadata"].(map[string]any)
+			meta["managedFields"].([]map[string]any)[0]["manager"] = "iori-managed-https-" + routeReferenceTestUID(99)
+		}, ErrManagedHTTPSMismatch},
+		{"wrong manager operation", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			meta := f.resources[ref.path()]["metadata"].(map[string]any)
+			meta["managedFields"].([]map[string]any)[0]["operation"] = "Apply"
+		}, ErrManagedHTTPSMismatch},
+		{"extra manager of spec", func(f *managedHTTPSWriterFixture, ref routeReferenceResource) {
+			meta := f.resources[ref.path()]["metadata"].(map[string]any)
+			meta["managedFields"] = append(meta["managedFields"].([]map[string]any), map[string]any{
+				"manager": "unrelated", "operation": "Update", "fieldsType": "FieldsV1", "fieldsV1": map[string]any{"f:spec": map[string]any{}},
+			})
+		}, ErrManagedHTTPSMismatch},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f, auditWriter := newManagedHTTPSWriterFixture(t)
+			config := auditWriter.config
+			config.Audit = WorkloadIdentityCreateAudit{}
+			writer, err := NewManagedHTTPSWriter(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, version, issuer := f.fixture.route, managedHTTPSFixtureVersion(1), f.fixture.uids.Issuer
+			f.loseCreate = true
+			first := writer.Provision(version, issuer)
+			if _, err := first(t.Context(), p, f.check); !errors.Is(err, ErrManagedHTTPSPending) || len(f.events) != 1 {
+				t.Fatalf("lost POST result = %v, writes = %v", err, f.events)
+			}
+			_ = writer.Close()
+			test.edits(f, p.objects[0].resource)
+			restarted, err := NewManagedHTTPSWriter(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer restarted.Close()
+			got, err := restarted.Provision(version, issuer)(t.Context(), p, f.check)
+			if test.want == nil {
+				if err != nil || got.NetworkPolicy != routeReferenceTestUID(31) || len(f.events) != len(p.objects) {
+					t.Fatalf("exact CREATE recovery = %v, %v, writes = %v", got, err, f.events)
+				}
+			} else if !errors.Is(err, test.want) || got != (ManagedHTTPSUIDs{}) || len(f.events) != 1 {
+				t.Fatalf("ambiguous CREATE recovery = %v, %v, writes = %v", got, err, f.events)
+			}
+		})
+	}
+}
+
+func TestManagedHTTPSWriterPendingCreateRetainsItsAuditMode(t *testing.T) {
+	for _, auditless := range []bool{false, true} {
+		t.Run(fmt.Sprint(auditless), func(t *testing.T) {
+			f, fixture := newManagedHTTPSWriterFixture(t)
+			withAudit, withoutAudit := fixture.config, fixture.config
+			withoutAudit.Audit = WorkloadIdentityCreateAudit{}
+			first, changed := withAudit, withoutAudit
+			if auditless {
+				first, changed = withoutAudit, withAudit
+			}
+			p, version, issuer := f.fixture.route, managedHTTPSFixtureVersion(1), f.fixture.uids.Issuer
+			original, err := NewManagedHTTPSWriter(first)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer original.Close()
+			f.loseCreate = true
+			if _, err := original.Provision(version, issuer)(t.Context(), p, f.check); !errors.Is(err, ErrManagedHTTPSPending) {
+				t.Fatal(err)
+			}
+			changedWriter, err := NewManagedHTTPSWriter(changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer changedWriter.Close()
+			if got, err := changedWriter.Provision(version, issuer)(t.Context(), p, f.check); !errors.Is(err, ErrManagedHTTPSPending) ||
+				got != (ManagedHTTPSUIDs{}) || len(f.events) != 1 {
+				t.Fatalf("changed mode claimed or retried an unresolved POST: %v, %v, writes = %v", got, err, f.events)
+			}
+		})
 	}
 }
 

@@ -31,11 +31,12 @@ type managedHTTPSCreateArming struct {
 }
 
 type managedHTTPSCreateDecision struct {
-	Version       int    `json:"version"`
-	ArmingDigest  string `json:"armingDigest"`
-	ReviewUID     string `json:"reviewUid,omitempty"`
-	CandidateUID  string `json:"candidateUid,omitempty"`
-	RejectionHash string `json:"rejectionHash,omitempty"`
+	Version                int    `json:"version"`
+	ArmingDigest           string `json:"armingDigest"`
+	ReviewUID              string `json:"reviewUid,omitempty"`
+	CandidateUID           string `json:"candidateUid,omitempty"`
+	RejectionHash          string `json:"rejectionHash,omitempty"`
+	ClosedWithoutAdmission bool   `json:"closedWithoutAdmission,omitempty"`
 }
 
 func (h *ManagedHTTPSAdmission) armingPath(auditID string) string {
@@ -64,7 +65,8 @@ func (h *ManagedHTTPSAdmission) loadArming(ctx context.Context, auditID string) 
 	armed, err := readManagedHTTPSRecord[managedHTTPSCreateArming](h.armingPath(auditID))
 	if err != nil || armed.Version != managedHTTPSAdmissionVersion || armed.Attempt.AuditID != auditID || !h.validAttempt(ctx, armed.Attempt) ||
 		(armed.ClosedBeforeArming && armed.Actor != (kubeobserve.PreparedWorkloadCreateActor{})) ||
-		(!armed.ClosedBeforeArming && (!validManagedHTTPSWriter(armed.Actor) || armed.Actor.Username != h.config.Writer.Username || armed.Actor.UID != h.config.Writer.UID)) {
+		(!armed.ClosedBeforeArming && (!validManagedHTTPSWriter(armed.Actor) || armed.Actor.Username != h.config.Writer.Username || armed.Actor.UID != h.config.Writer.UID ||
+			(armed.Attempt.Auditless && armed.Actor.CredentialID == ""))) {
 		return managedHTTPSCreateArming{}, kubeobserve.ErrManagedHTTPSPending
 	}
 	return armed, nil
@@ -75,7 +77,11 @@ func (h *ManagedHTTPSAdmission) recordManagedHTTPSAllowed(armed managedHTTPSCrea
 		return false
 	}
 	decision := managedHTTPSCreateDecision{Version: managedHTTPSAdmissionVersion, ArmingDigest: armed.digest(), ReviewUID: reviewUID, CandidateUID: candidateUID}
-	path := h.decisionPath(armed.Attempt.AuditID)
+	return h.recordCreateDecision(armed.Attempt.AuditID, decision)
+}
+
+func (h *ManagedHTTPSAdmission) recordCreateDecision(auditID string, decision managedHTTPSCreateDecision) bool {
+	path := h.decisionPath(auditID)
 	created, err := createManagedHTTPSRecord(path, decision)
 	if err != nil {
 		return false
@@ -88,20 +94,39 @@ func (h *ManagedHTTPSAdmission) recordManagedHTTPSAllowed(armed managedHTTPSCrea
 }
 
 func (d managedHTTPSCreateDecision) allowed(armed managedHTTPSCreateArming) bool {
-	return d.Version == managedHTTPSAdmissionVersion && d.ArmingDigest == armed.digest() && d.RejectionHash == "" &&
+	return d.Version == managedHTTPSAdmissionVersion && d.ArmingDigest == armed.digest() && d.RejectionHash == "" && !d.ClosedWithoutAdmission &&
 		jwsv1.ValidJTI(d.ReviewUID) && jwsv1.ValidJTI(d.CandidateUID) && d.ReviewUID != d.CandidateUID
 }
 
 func (d managedHTTPSCreateDecision) rejected(armed managedHTTPSCreateArming) bool {
-	return d.Version == managedHTTPSAdmissionVersion && d.ArmingDigest == armed.digest() && d.ReviewUID == "" && d.CandidateUID == "" &&
+	return d.Version == managedHTTPSAdmissionVersion && d.ArmingDigest == armed.digest() && d.ReviewUID == "" && d.CandidateUID == "" && !d.ClosedWithoutAdmission &&
 		len(d.RejectionHash) == 2*sha256.Size && strings.Trim(d.RejectionHash, "0123456789abcdef") == ""
 }
 
+// ReadCreateCandidate returns the candidate from the exact, durably admitted
+// attempt when independent audit is disabled. The writer must verify this UID
+// and the prepared fields through a separate, live Kubernetes read.
+func (h *ManagedHTTPSAdmission) ReadCreateCandidate(ctx context.Context, attempt kubeobserve.ManagedHTTPSCreateAttempt) (kubeobserve.UID, error) {
+	if !h.validAttempt(ctx, attempt) || !attempt.Auditless {
+		return "", kubeobserve.ErrManagedHTTPSPending
+	}
+	armed, err := h.loadArming(ctx, attempt.AuditID)
+	if err != nil || armed.Attempt != attempt || armed.ClosedBeforeArming {
+		return "", kubeobserve.ErrManagedHTTPSPending
+	}
+	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](h.decisionPath(attempt.AuditID))
+	if err != nil || !decision.allowed(armed) || ctx.Err() != nil {
+		return "", kubeobserve.ErrManagedHTTPSPending
+	}
+	return kubeobserve.UID(decision.CandidateUID), nil
+}
+
 // CloseUnadmittedCreate permanently closes an expired, conclusively
-// unadmitted attempt. AdmissionReview does not carry the parent's Audit-ID.
-// A dispatched attempt therefore needs an exact terminal Kubernetes refusal
-// before the writer may open a new lease with the same request body.
-// The writer still verifies exact Kubernetes NotFound after this succeeds.
+// unadmitted attempt. In audit mode, an armed attempt needs an exact terminal
+// Kubernetes refusal because AdmissionReview does not carry the Audit-ID.
+// With a per-request field manager, a durable closure competes with the
+// admission decision for the same file and a delayed POST cannot use a new
+// lease. The writer still verifies exact Kubernetes NotFound before retrying.
 func (h *ManagedHTTPSAdmission) CloseUnadmittedCreate(ctx context.Context, attempt kubeobserve.ManagedHTTPSCreateAttempt) error {
 	if !h.validAttempt(ctx, attempt) || h.now().Before(attempt.DispatchBefore) {
 		return kubeobserve.ErrManagedHTTPSPending
@@ -121,6 +146,13 @@ func (h *ManagedHTTPSAdmission) CloseUnadmittedCreate(ctx context.Context, attem
 	if armed.ClosedBeforeArming {
 		return nil
 	}
+	if attempt.Auditless {
+		decision := managedHTTPSCreateDecision{Version: managedHTTPSAdmissionVersion, ArmingDigest: armed.digest(), ClosedWithoutAdmission: true}
+		if h.recordCreateDecision(attempt.AuditID, decision) && ctx.Err() == nil {
+			return nil
+		}
+		return kubeobserve.ErrManagedHTTPSPending
+	}
 	path := h.decisionPath(attempt.AuditID)
 	decision, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](path)
 	if err == nil {
@@ -137,18 +169,10 @@ func (h *ManagedHTTPSAdmission) CloseUnadmittedCreate(ctx context.Context, attem
 	if ctx.Err() != nil || h.now().Before(attempt.DispatchBefore) {
 		return kubeobserve.ErrManagedHTTPSPending
 	}
-	created, err = createManagedHTTPSRecord(path, decision)
-	if err != nil || ctx.Err() != nil {
-		return kubeobserve.ErrManagedHTTPSPending
-	}
-	if created {
+	if h.recordCreateDecision(attempt.AuditID, decision) && ctx.Err() == nil {
 		return nil
 	}
-	current, err := readManagedHTTPSRecord[managedHTTPSCreateDecision](path)
-	if err != nil || current != decision || ctx.Err() != nil {
-		return kubeobserve.ErrManagedHTTPSPending
-	}
-	return nil
+	return kubeobserve.ErrManagedHTTPSPending
 }
 
 func createManagedHTTPSRecord[T any](path string, record T) (bool, error) {

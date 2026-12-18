@@ -141,8 +141,9 @@ type managedHTTPSIdentity struct {
 
 type managedHTTPSDocument struct {
 	routeReferenceDocument
-	labels podLabels
-	owners []managedHTTPSOwnerReference
+	labels        podLabels
+	owners        []managedHTTPSOwnerReference
+	managedFields json.RawMessage
 }
 
 // VerifyWorkload checks the pinned active Namespace, ServiceAccount and
@@ -322,6 +323,7 @@ func decodeManagedHTTPSResource(raw []byte, want managedHTTPSIdentity) (managedH
 		"name": &name, "namespace": &namespace, "uid": &doc.stamp.uid, "resourceVersion": &doc.stamp.revision,
 		"generation": &doc.stamp.generation, "deletionTimestamp": &deleting,
 		"annotations": &doc.annotations, "labels": &doc.labels, "ownerReferences": &doc.owners,
+		"managedFields": &doc.managedFields,
 	}) != nil || name != ref.name || namespace != ref.namespace ||
 		!routeReferenceUID(doc.stamp.uid) || !validVersion(doc.stamp.revision) {
 		return managedHTTPSDocument{}, fmt.Errorf("read managed HTTPS %s: %w", ref.kind, ErrInvalidResponse)

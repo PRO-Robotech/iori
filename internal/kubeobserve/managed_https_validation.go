@@ -261,9 +261,9 @@ func (p *ManagedHTTPSRoute) verifyEnvoyService(front managedHTTPSDocument) ([]ne
 func (p *ManagedHTTPSRoute) verifyIssuer(issuer managedHTTPSDocument) error {
 	var spec struct {
 		Vault struct {
-			Server, Path string
-			CABundle     []byte
-			Auth         struct {
+			Server, Path, Namespace string
+			CABundle                []byte
+			Auth                    struct {
 				Kubernetes struct {
 					MountPath, Role   string
 					ServiceAccountRef struct{ Name string }
@@ -275,7 +275,8 @@ func (p *ManagedHTTPSRoute) verifyIssuer(issuer managedHTTPSDocument) error {
 	decoder := json.NewDecoder(bytes.NewReader(issuer.spec))
 	decoder.DisallowUnknownFields()
 	if decoder.Decode(&spec) != nil || spec.Vault.Server != p.profile.VaultOrigin || spec.Vault.Path != signPath ||
-		spec.Vault.Auth.Kubernetes.Role != issuerName || spec.Vault.Auth.Kubernetes.ServiceAccountRef.Name != issuerName ||
+		spec.Vault.Namespace != ManagedHTTPSVaultNamespace ||
+		spec.Vault.Auth.Kubernetes.Role != issuerName || spec.Vault.Auth.Kubernetes.ServiceAccountRef.Name != p.name ||
 		spec.Vault.Auth.Kubernetes.MountPath != p.profile.VaultAuthMount || len(spec.Vault.CABundle) == 0 {
 		return fmt.Errorf("%w: OpenBao Issuer", ErrManagedHTTPSMismatch)
 	}

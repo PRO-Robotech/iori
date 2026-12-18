@@ -108,9 +108,9 @@ func newManagedHTTPSFixture(t *testing.T) *managedHTTPSFixture {
 	add(route.gatewayClass(), httpsFixtureObject{"controllerName": profile.ControllerName},
 		httpsFixtureObject{"conditions": []httpsFixtureObject{httpsCondition("Accepted", "Accepted")}})
 	add(issuer, httpsFixtureObject{"vault": httpsFixtureObject{
-		"server": profile.VaultOrigin, "path": signPath, "caBundle": []byte("public-bundle"),
+		"server": profile.VaultOrigin, "path": signPath, "namespace": ManagedHTTPSVaultNamespace, "caBundle": []byte("public-bundle"),
 		"auth": httpsFixtureObject{"kubernetes": httpsFixtureObject{
-			"mountPath": profile.VaultAuthMount, "role": issuerName, "serviceAccountRef": httpsFixtureObject{"name": issuerName},
+			"mountPath": profile.VaultAuthMount, "role": issuerName, "serviceAccountRef": httpsFixtureObject{"name": route.IssuerPlan().ServiceAccount},
 		}},
 	}}, httpsFixtureObject{"conditions": []httpsFixtureObject{httpsCondition("Ready", "VaultVerified")}})
 	gateway := routeReferenceResource{routeGatewayGroup, routeGatewayVersion, "Gateway", "gateways", namespace, route.name}

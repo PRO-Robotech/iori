@@ -86,11 +86,37 @@ func TestManagedHTTPSRuntimeMountsOnServerTLSWithOptIn(t *testing.T) {
 	}
 }
 
-func TestManagedHTTPSRuntimeRequiresInstalledAuditAndProjectedWriter(t *testing.T) {
+func TestManagedHTTPSRuntimeExplicitCreateWitnessDoesNotRequireAPIServerAudit(t *testing.T) {
+	f := newManagedHTTPSRuntimeFixture(t)
+	config := f.workload.config.NativeAdmission.ManagedHTTPS
+	config.AuditFile = ""
+	config.CreateWitness = true
+	server, err := f.workload.openNativeWorkloadAdmission(f.config, nil)
+	if err != nil || server == nil || f.workload.managedHTTPS().guard.Audit().Read != nil {
+		t.Fatalf("failed to enroll private create evidence: %v", err)
+	}
+	if _, err := f.workload.planManagedHTTPS(t.Context(), f.scope, "app", f.version); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestManagedHTTPSRuntimeRequiresSelectedEvidenceAndProjectedWriter(t *testing.T) {
 	for _, edit := range []struct {
 		name string
 		edit func(*managedHTTPSRuntimeFixture)
 	}{
+		{"ambiguous recovery", func(f *managedHTTPSRuntimeFixture) {
+			f.workload.config.NativeAdmission.ManagedHTTPS.CreateWitness = true
+		}},
+		{"no evidence", func(f *managedHTTPSRuntimeFixture) {
+			f.workload.config.NativeAdmission.ManagedHTTPS.AuditFile = ""
+		}},
+		{"wrong PKI", func(f *managedHTTPSRuntimeFixture) {
+			f.workload.config.NativeAdmission.ManagedHTTPS.VaultPKIMount = "pki-system"
+		}},
+		{"wrong auth", func(f *managedHTTPSRuntimeFixture) {
+			f.workload.config.NativeAdmission.ManagedHTTPS.VaultAuthMount = "/v1/auth/other"
+		}},
 		{"missing audit", func(f *managedHTTPSRuntimeFixture) {
 			f.workload.config.NativeAdmission.ManagedHTTPS.AuditFile += "-absent"
 		}},
@@ -254,7 +280,7 @@ func TestManagedHTTPSRuntimeUsesCurrentWebAssignmentAndNativePolicyFence(t *test
 			if row.want == nil {
 				namespace, issuer, signPath := plan.Issuer()
 				if namespace != f.scope.Address.AccountID || !strings.HasSuffix(plan.Hostname(), ".prt-envoy.svc.cluster.local") ||
-					issuer != "bao-"+strings.Split(plan.Hostname(), ".")[0] || signPath != "pki-web/sign/"+strings.TrimPrefix(issuer, "bao-") {
+					issuer != "bao-"+strings.Split(plan.Hostname(), ".")[0] || signPath != "pki-managed-https/sign/"+namespace+"-"+strings.TrimPrefix(issuer, "bao-") {
 					t.Fatal("route escaped the exact installed hostname or namespace")
 				}
 			} else if plan != nil {
@@ -355,7 +381,7 @@ func newManagedHTTPSRuntimeFixture(t *testing.T) *managedHTTPSRuntimeFixture {
 		ManagedHTTPS: &assignmentManagedHTTPS{GatewayClass: kubeobserve.RouteReferenceObject{Name: "envoy", UID: managedHTTPSFixtureClass},
 			CertificateRequester: kubeobserve.RouteReferenceObject{Namespace: "prt-cert-manager", Name: "cert-manager", UID: managedHTTPSFixtureCert},
 			ControllerName:       "gateway.envoyproxy.io/prt-envoy", EnvoyNamespace: "prt-envoy", ClusterDomain: "cluster.local",
-			VaultOrigin: "https://openbao.prt-openbao.svc.cluster.local:8215", VaultPKIMount: "pki-web", VaultAuthMount: "/v1/auth/k8s-kind",
+			VaultOrigin: "https://openbao.prt-openbao.svc.cluster.local:8200", VaultPKIMount: "pki-managed-https", VaultAuthMount: "/v1/auth/k8s-managed-https",
 			RouteCAFile: cert, AuditFile: audit}}
 	kube := managedHTTPSFixtureKube(t, native, f.fence)
 	local := &loadedAssignmentLocalPlan{profile: "ordinary", close: func() {}, preparation: &loadedWorkloadPlanPreparation{

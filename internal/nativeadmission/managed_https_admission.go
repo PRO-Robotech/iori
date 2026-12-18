@@ -31,8 +31,9 @@ const (
 // ResolveAuthorizedRoute must freshly authorize the installation, assignment
 // version, account, project, app, environment and component in the attempt.
 // Wire CheckWorkload to ManagedHTTPSObserver.VerifyCreateWorkload on the same
-// pinned cluster. ReadAudit reads the unique terminal event from that
-// cluster's protected RequestResponse audit stream.
+// pinned cluster. When supplied, ReadAudit reads the unique terminal event
+// from that cluster's protected RequestResponse audit stream and is required
+// evidence for recovering lost replies.
 type ManagedHTTPSAdmissionConfig struct {
 	ClusterID, InstallationID, StateDirectory string
 	Writer                                    kubeobserve.PreparedWorkloadCreateActor
@@ -62,7 +63,7 @@ type managedHTTPSAdmissionLease struct {
 }
 
 // NewManagedHTTPSAdmission constructs a validating AdmissionReview handler.
-// Mount it behind the existing exact kube-apiserver mTLS peer check. Use
+// Expose it only on the installation's protected kube-apiserver endpoint. Use
 // admission.k8s.io/v1, Exact, Fail and NoneOnDryRun for the installed writer's
 // CREATE rules. Keep tenant principals out of route-writing RBAC and prevent
 // parent Namespace name reuse while admitted requests can reach storage.
@@ -71,7 +72,7 @@ func NewManagedHTTPSAdmission(config ManagedHTTPSAdmissionConfig) (*ManagedHTTPS
 	if !jwsv1.ValidID(config.ClusterID) || !jwsv1.ValidID(config.InstallationID) ||
 		!filepath.IsAbs(path) || filepath.Clean(path) != path || path == "/" || len(path) > 3950 ||
 		!validManagedHTTPSWriter(config.Writer) || config.WriterCredential == nil ||
-		config.ResolveAuthorizedRoute == nil || config.CheckWorkload == nil || config.ReadAudit == nil {
+		config.ResolveAuthorizedRoute == nil || config.CheckWorkload == nil {
 		return nil, kubeobserve.ErrInvalidConfig
 	}
 	dir, err := trustedfile.OpenDirectory(path)
@@ -114,7 +115,7 @@ func (h *ManagedHTTPSAdmission) BeginCreate(ctx context.Context, attempt kubeobs
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}
 	actor, exists := h.credentials[ctx]
-	if !exists {
+	if !exists || (attempt.Auditless && actor.CredentialID == "") {
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}
 	armed := managedHTTPSCreateArming{Version: managedHTTPSAdmissionVersion, Attempt: attempt, Actor: actor}
@@ -134,7 +135,8 @@ func (h *ManagedHTTPSAdmission) BeginCreate(ctx context.Context, attempt kubeobs
 }
 
 func (h *ManagedHTTPSAdmission) validAttempt(ctx context.Context, a kubeobserve.ManagedHTTPSCreateAttempt) bool {
-	return h != nil && ctx != nil && ctx.Err() == nil && a.Valid() && a.ClusterID == h.config.ClusterID && a.InstallationID == h.config.InstallationID
+	return h != nil && ctx != nil && ctx.Err() == nil && a.Valid() && a.ClusterID == h.config.ClusterID &&
+		a.InstallationID == h.config.InstallationID && a.Auditless == (h.config.ReadAudit == nil)
 }
 
 func managedHTTPSKey(a kubeobserve.ManagedHTTPSCreateAttempt) managedHTTPSAdmissionKey {
@@ -147,6 +149,10 @@ func (h *ManagedHTTPSAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request
 
 func (h *ManagedHTTPSAdmission) evaluate(ctx context.Context, req nativeCreateRequest) response {
 	out := response{UID: req.UID}
+	// Check the standard CREATE options now and match the explicit field
+	// manager to the armed request below.
+	manager := req.Options.FieldManager
+	req.Options.FieldManager = ""
 	if !req.validCreate() || req.DryRun {
 		out.Status = &status{Code: http.StatusBadRequest, Reason: "BadRequest", Message: "unsupported managed HTTPS CREATE"}
 		return out
@@ -169,6 +175,10 @@ func (h *ManagedHTTPSAdmission) evaluate(ctx context.Context, req nativeCreateRe
 		return out
 	}
 	attempt := lease.armed.Attempt
+	if manager != attempt.CreateFieldManager() {
+		out.Status = denied("managed HTTPS CREATE requires the prepared field manager")
+		return out
+	}
 	group, version, grouped := strings.Cut(attempt.APIVersion, "/")
 	if !grouped {
 		group, version = "", attempt.APIVersion

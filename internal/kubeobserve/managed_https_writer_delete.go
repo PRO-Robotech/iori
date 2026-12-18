@@ -110,7 +110,7 @@ func (s managedHTTPSWrite) delete(ctx context.Context, ref routeReferenceResourc
 	if err := s.checkCurrent(ctx); err != nil {
 		return err
 	}
-	if _, err := s.mutate(ctx, http.MethodDelete, ref.path(), "application/json", body, "", http.StatusOK, http.StatusAccepted); err != nil {
+	if _, err := s.mutate(ctx, http.MethodDelete, ref.path(), "application/json", body, nil, http.StatusOK, http.StatusAccepted); err != nil {
 		return err
 	}
 	if _, err := s.readOwned(ctx, ref, claim.UID); errors.Is(err, errManagedHTTPSMissing) {
