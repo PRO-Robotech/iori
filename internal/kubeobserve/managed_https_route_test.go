@@ -5,11 +5,52 @@ package kubeobserve
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
+
+func TestManagedHTTPSRouteIssuerPinsOpenBaoNamespaceAndServiceAccount(t *testing.T) {
+	profile, target := managedHTTPSFixtureInputs()
+	route, err := PlanManagedHTTPSRoute(profile, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	issuer := route.IssuerPlan()
+	for _, tt := range []struct {
+		name string
+		edit func(vault, auth, kubernetes map[string]any)
+	}{
+		{"unscoped OpenBao", func(vault, _, _ map[string]any) { delete(vault, "namespace") }},
+		{"foreign OpenBao tenant", func(vault, _, _ map[string]any) { vault["namespace"] = "another-tenant" }},
+		{"static Vault token", func(_, auth, _ map[string]any) { auth["tokenSecretRef"] = map[string]string{"name": "wrong"} }},
+		{"foreign Vault role", func(_, _, kube map[string]any) { kube["role"] = "another-route" }},
+		{"foreign ServiceAccount", func(_, _, kube map[string]any) { kube["serviceAccountRef"] = map[string]string{"name": issuer.Name} }},
+		{"additional JWT audience", func(_, _, kube map[string]any) {
+			kube["serviceAccountRef"] = map[string]any{"name": issuer.ServiceAccount, "audiences": []string{"other-audience"}}
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			kube := map[string]any{
+				"mountPath": ManagedHTTPSVaultAuthMount, "role": issuer.Name,
+				"serviceAccountRef": map[string]string{"name": issuer.ServiceAccount},
+			}
+			auth := map[string]any{"kubernetes": kube}
+			vault := map[string]any{"server": issuer.VaultOrigin, "path": issuer.SignPath, "namespace": ManagedHTTPSVaultNamespace,
+				"caBundle": []byte("public-bundle"), "auth": auth}
+			tt.edit(vault, auth, kube)
+			raw, err := json.Marshal(map[string]any{"vault": vault})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := route.verifyIssuer(managedHTTPSDocument{routeReferenceDocument: routeReferenceDocument{spec: raw}}); !errors.Is(err, ErrManagedHTTPSMismatch) {
+				t.Fatalf("route accepted a different signing authority, error %v", err)
+			}
+		})
+	}
+}
 
 func managedHTTPSFixtureInputs() (ManagedHTTPSProfile, ManagedHTTPSTarget) {
 	const account = "acc0123456789abcdefg"

@@ -200,7 +200,7 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 	switch method {
 	case http.MethodPatch:
 		request.Header.Set("Content-Type", "application/merge-patch+json")
-	case http.MethodPost:
+	case http.MethodPost, http.MethodDelete:
 		request.Header.Set("Content-Type", "application/json")
 	}
 	response, err := api.client.Do(request)
@@ -218,7 +218,7 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 	if method == http.MethodPost {
 		expectedStatus = http.StatusCreated
 	}
-	if response.StatusCode != expectedStatus {
+	if response.StatusCode != expectedStatus && !(method == http.MethodDelete && response.StatusCode == http.StatusAccepted) {
 		operation := "resource"
 		switch path {
 		case discoveryPath:

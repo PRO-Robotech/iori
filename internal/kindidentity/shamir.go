@@ -85,6 +85,10 @@ func OpenBaoPostStart(ctx context.Context) error {
 		if err != nil {
 			return nil, err
 		}
+		managedHTTPSZone := kindManagedHTTPSHostSuffix()
+		if !kindRouteDNSZone(managedHTTPSZone) {
+			return nil, errors.New("invalid managed HTTPS DNS zone for OpenBao bootstrap")
+		}
 		return func(ctx context.Context, token string) error {
 			if err := bao.configure(ctx, plan, token); err != nil {
 				return err
@@ -94,6 +98,9 @@ func OpenBaoPostStart(ctx context.Context) error {
 				return err
 			}
 			if err := bao.provisionApplications(ctx, token, anchors); err != nil {
+				return err
+			}
+			if err := bao.prepareKindManagedHTTPS(ctx, token, string(kubernetesCA), anchors, managedHTTPSZone); err != nil {
 				return err
 			}
 			return api.publishPublicTrust(ctx, "openbao-pki", anchors)

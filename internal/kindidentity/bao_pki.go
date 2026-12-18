@@ -242,6 +242,12 @@ func (b baoClient) prepareKindIntermediate(
 	ctx context.Context, token, mount, rootID string, root *x509.Certificate, rootPEM string, keys map[[sha256.Size]byte]bool,
 ) (kindPKIIssuerData, error) {
 	name := "Iori Kind " + strings.TrimPrefix(mount, "pki-") + " CA"
+	return b.prepareKindIntermediateAt(ctx, token, mount, name, rootID, root, rootPEM, keys, "")
+}
+
+func (b baoClient) prepareKindIntermediateAt(
+	ctx context.Context, token, mount, name, rootID string, root *x509.Certificate, rootPEM string, keys map[[sha256.Size]byte]bool, dnsConstraint string,
+) (kindPKIIssuerData, error) {
 	var generated kindPKIResponse[struct {
 		CSR        string          `json:"csr"`
 		KeyID      string          `json:"key_id"`
@@ -266,15 +272,20 @@ func (b baoClient) prepareKindIntermediate(
 
 	var signed kindPKIResponse[kindPKIIssuerData]
 	path := kindPKIRootMount + "/issuer/" + rootID + "/sign-intermediate"
-	if err := b.writeKindPKI(ctx, token, path, map[string]any{
+	fields := map[string]any{
 		"csr": generated.Data.CSR, "common_name": name, "use_csr_values": false, "exclude_cn_from_sans": true,
 		"format": "pem", "ttl": kindPKICATTL.String(), "max_path_length": 0,
-	}, &signed); err != nil {
+	}
+	if dnsConstraint != "" {
+		fields["permitted_dns_domains"] = []string{dnsConstraint}
+	}
+	if err := b.writeKindPKI(ctx, token, path, fields, &signed); err != nil {
 		return kindPKIIssuerData{}, err
 	}
 	defer clear(signed.Data.PrivateKey)
 	cert, err := parseKindPKICA(signed.Data.Certificate, name, kindPKICATTL, 0)
 	if err != nil || len(signed.Data.PrivateKey) != 0 || !bytes.Equal(cert.RawSubjectPublicKeyInfo, csr.RawSubjectPublicKeyInfo) ||
+		(dnsConstraint != "" && !kindRouteIssuerDNSConstraint(cert, dnsConstraint)) ||
 		!bytes.Equal(cert.RawIssuer, root.RawSubject) || !bytes.Equal(cert.AuthorityKeyId, root.SubjectKeyId) ||
 		cert.NotBefore.Before(root.NotBefore) || !cert.NotAfter.Before(root.NotAfter) || cert.CheckSignatureFrom(root) != nil ||
 		!sameKindPKICert(signed.Data.IssuingCA, root) || !kindPKIChain(signed.Data.Chain, cert, root) {
