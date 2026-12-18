@@ -9,6 +9,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -92,16 +93,27 @@ func NewHandler(config Config, owner Owner) (http.Handler, error) {
 			return line, rc.Flush()
 		}
 		n := 0
+		stage := "start"
+		start := time.Now()
+		defer func() {
+			if stage != "complete" {
+				slog.Warn("managed HTTPS issuer stream interrupted", "stage", stage,
+					"checks", n, "elapsed_ms", time.Since(start).Milliseconds())
+			}
+		}()
 		check := func(current context.Context) error {
+			stage = "check_peer"
 			if n >= maxChecks || ctx.Err() != nil || current.Err() != nil || !peer() {
 				return ownerhttp.ErrUnavailable
 			}
 			n++
 			if request.Action == ensure {
+				stage = "verify_workload"
 				if err := config.VerifyWorkload(current, route); err != nil {
 					return err
 				}
 			}
+			stage = "send_challenge"
 			token, err := uuid.NewRandom()
 			if err != nil {
 				return ownerhttp.ErrUnavailable
@@ -110,10 +122,12 @@ func NewHandler(config Config, owner Owner) (http.Handler, error) {
 			if err != nil {
 				return ownerhttp.ErrUnavailable
 			}
+			stage = "confirm_challenge"
 			echo, err := in.ReadSlice('\n')
 			if err != nil || !bytes.Equal(line, echo) || ctx.Err() != nil || current.Err() != nil || !peer() {
 				return ownerhttp.ErrUnavailable
 			}
+			stage = "owner"
 			return nil
 		}
 
@@ -138,6 +152,9 @@ func NewHandler(config Config, owner Owner) (http.Handler, error) {
 		if err := check(ctx); err != nil {
 			return
 		}
-		_, _ = send(reply{Binding: digest, Result: result})
+		stage = "send_result"
+		if _, err := send(reply{Binding: digest, Result: result}); err == nil {
+			stage = "complete"
+		}
 	}), nil
 }
