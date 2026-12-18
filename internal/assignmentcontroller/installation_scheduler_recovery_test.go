@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -42,6 +43,7 @@ func TestNativeInstallationRefreshDuringRevisionRediscovery(t *testing.T) {
 				template.Owners[0].Address = template.Address
 
 				var started time.Time
+				var observations sync.Mutex
 				var workerReports []time.Duration
 				template.ActiveRevision = func(_ context.Context, target *ioriv1.ControllerTarget, enrollment Enrollment) error {
 					if enrollment.observeReady != nil {
@@ -50,7 +52,9 @@ func TestNativeInstallationRefreshDuringRevisionRediscovery(t *testing.T) {
 							Generation: target.GetTarget().GetGeneration(), Revision: target.GetTarget().GetRevision(),
 							Digest: target.GetProtectedTargetsDigest(),
 						}, observed)
+						observations.Lock()
 						workerReports = append(workerReports, observed.Sub(started))
+						observations.Unlock()
 					}
 					return nil
 				}
@@ -110,7 +114,9 @@ func TestNativeInstallationRefreshDuringRevisionRediscovery(t *testing.T) {
 				started = time.Now()
 				go func() {
 					done <- controller.RunInstallation(ctx, pollTestInterval, func(Event) {}, func(err error) {
+						observations.Lock()
 						readiness = append(readiness, err)
+						observations.Unlock()
 					})
 				}()
 
@@ -134,11 +140,16 @@ func TestNativeInstallationRefreshDuringRevisionRediscovery(t *testing.T) {
 					}
 					return
 				}
+				// Take a snapshot while the scheduler is still running. Wait
+				// synchronizes earlier callbacks, not the next deadline callback.
+				observations.Lock()
+				reports, statuses := slices.Clone(workerReports), slices.Clone(readiness)
+				observations.Unlock()
 				if replayReads.Load() != 1 || changingReadsDuringReplay.Load() != 0 ||
-					!slices.Equal(workerReports, []time.Duration{0, installationStatusRefresh, 2 * installationStatusRefresh}) ||
-					len(readiness) != 1 || readiness[0] != nil {
+					!slices.Equal(reports, []time.Duration{0, installationStatusRefresh, 2 * installationStatusRefresh}) ||
+					len(statuses) != 1 || statuses[0] != nil {
 					t.Fatalf("blocked rediscovery affected independent work or readiness: replay=%d, changing reads=%d, reports=%v, readiness=%v",
-						replayReads.Load(), changingReadsDuringReplay.Load(), workerReports, readiness)
+						replayReads.Load(), changingReadsDuringReplay.Load(), reports, statuses)
 				}
 				time.Sleep(2*installationDiscoveryRefresh - time.Since(started) + time.Millisecond)
 				synctest.Wait()
