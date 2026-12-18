@@ -841,6 +841,11 @@ MANAGED_HTTPS_UID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 MANAGED_HTTPS_NAMESPACE_UID = "iori.pro-robotech.io/route-namespace-uid"
 MANAGED_HTTPS_APPLICATION = "iori.pro-robotech.io/application-id"
 MANAGED_HTTPS_ATTEMPT = "iori.pro-robotech.io/route-issuer-attempt"
+MANAGED_HTTPS_ISSUANCE_TIMEOUT = 180
+MANAGED_HTTPS_ENVOY_NAMESPACE = "prt-envoy"
+MANAGED_HTTPS_ENVOY_DNS = ".prt-envoy.svc.cluster.local"
+MANAGED_HTTPS_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----")
+ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update")
 
 
 def managed_https_uid(value):
@@ -893,6 +898,14 @@ def expected_managed_https_certificates(read, targets):
     return expected
 
 
+def managed_https_resource_ready(obj):
+    generation = obj["metadata"].get("generation")
+    return type(generation) is int and generation > 0 and any(
+        condition.get("type") == "Ready" and condition.get("status") == "True"
+        and condition.get("observedGeneration") == generation for condition in obj.get("status", {}).get("conditions", [])
+    )
+
+
 def verify_managed_https_certificates(items, expected):
     resources = {}
     for (ns, route), (ns_uid, dep_uid, app, env, ca) in expected.items():
@@ -936,10 +949,75 @@ def verify_managed_https_certificates(items, expected):
                     observed_spec.pop(field)
         require(observed_annotations == annotations and observed_spec == spec,
                 "managed HTTPS certificate or issuer differs from the exact route binding")
-        require(any(condition.get("type") == "Ready" and condition.get("status") == "True"
-                    and condition.get("observedGeneration") == generation for condition in obj.get("status", {}).get("conditions", [])),
-                "managed HTTPS certificate or issuer has no current Ready condition")
+        require(managed_https_resource_ready(obj), "managed HTTPS certificate or issuer has no current Ready condition")
     require(not resources, "missing managed HTTPS certificate or issuer for an expected route")
+
+
+def verify_managed_https_service(service, gateway_class, account, route):
+    class_meta = gateway_class["metadata"]
+    class_uid = class_meta.get("uid")
+    require(gateway_class.get("apiVersion") == "gateway.networking.k8s.io/v1" and gateway_class.get("kind") == "GatewayClass"
+            and class_meta.get("name") == "envoy" and managed_https_uid(class_uid) and not class_meta.get("deletionTimestamp")
+            and gateway_class["spec"].get("controllerName") == "gateway.envoyproxy.io/prt-envoy",
+            "managed HTTPS requires the installed Envoy GatewayClass")
+    meta, spec = service["metadata"], service["spec"]
+    expected_owner = {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass", "name": "envoy", "uid": class_uid}
+    owners = [{key: owner.get(key) for key in expected_owner} for owner in meta.get("ownerReferences", [])]
+    labels = {"gateway.envoyproxy.io/owning-gateway-name": route, "gateway.envoyproxy.io/owning-gateway-namespace": account}
+    ports, cluster_ips = spec.get("ports", []), spec.get("clusterIPs", [])
+    require(service.get("apiVersion") == "v1" and service.get("kind") == "Service" and meta.get("name") == route
+            and meta.get("namespace") == MANAGED_HTTPS_ENVOY_NAMESPACE and managed_https_uid(meta.get("uid"))
+            and not meta.get("deletionTimestamp") and owners == [expected_owner]
+            and all(meta.get("labels", {}).get(key) == value and spec.get("selector", {}).get(key) == value
+                    for key, value in labels.items())
+            and spec.get("type") == "ClusterIP" and not spec.get("externalName") and not spec.get("externalIPs")
+            and len(ports) == 1 and ports[0].get("port") == 443 and ports[0].get("protocol") == "TCP"
+            and type(ports[0].get("targetPort")) is int and 0 < ports[0]["targetPort"] <= 65535
+            and 1 <= len(cluster_ips) <= 2 and spec.get("clusterIP") == cluster_ips[0],
+            "managed HTTPS did not have the exact Envoy front Service on port 443")
+    for value in cluster_ips:
+        try:
+            ip = ipaddress.ip_address(value)
+        except ValueError:
+            raise AcceptanceFailure("managed HTTPS front Service has an invalid ClusterIP") from None
+        require(not ip.is_unspecified and not ip.is_multicast and not ip.is_loopback,
+                "managed HTTPS front Service has an invalid ClusterIP")
+
+
+def verify_managed_https_issuance(certificate, issued, requester):
+    cert_meta, cert_status = certificate["metadata"], certificate["status"]
+    name, namespace, revision = cert_meta["name"], cert_meta["namespace"], cert_status["revision"]
+    meta, spec, status = issued["metadata"], issued["spec"], issued.get("status", {})
+    annotations = meta.get("annotations", {})
+    owners = meta.get("ownerReferences", [])
+    require(issued.get("apiVersion") == "cert-manager.io/v1" and issued.get("kind") == "CertificateRequest"
+            and meta.get("namespace") == namespace and meta.get("name") == f"{name}-{revision}"
+            and managed_https_uid(meta.get("uid")) and not meta.get("deletionTimestamp") and len(owners) == 1
+            and all(owners[0].get(key) == value for key, value in {
+                "kind": "Certificate", "apiVersion": "cert-manager.io/v1", "name": name,
+                "uid": cert_meta["uid"], "controller": True,
+            }.items())
+            and annotations.get("cert-manager.io/certificate-name") == name
+            and annotations.get("cert-manager.io/certificate-revision") == str(revision)
+            and spec.get("issuerRef") == certificate["spec"]["issuerRef"] and not spec.get("isCA")
+            and spec.get("username") == "system:serviceaccount:prt-cert-manager:cert-manager"
+            and spec.get("uid") == requester,
+            "managed HTTPS CertificateRequest does not belong to the current issuer and certificate")
+    conditions = status.get("conditions", [])
+    by_type = {condition["type"]: condition for condition in conditions}
+    require(len(by_type) == len(conditions) and "Denied" not in by_type,
+            "managed HTTPS CertificateRequest has denied or ambiguous conditions")
+    ready = by_type.get("Ready", {})
+    if (ready.get("status"), ready.get("reason"), by_type.get("Approved", {}).get("status")) != ("True", "Issued", "True"):
+        return None
+    raw = status.get("certificate")
+    require(isinstance(raw, str) and 0 < len(raw) <= 256 * 1024, "managed HTTPS issuance has no bounded public certificate")
+    try:
+        pem = MANAGED_HTTPS_PEM.match(base64.b64decode(raw, validate=True))
+        require(pem is not None, "managed HTTPS issuance has no PEM leaf")
+        return ssl.PEM_cert_to_DER_cert(pem[0].decode("ascii"))
+    except ValueError:
+        raise AcceptanceFailure("managed HTTPS issuance has invalid public certificate encoding") from None
 
 
 def verify_installed_certificates(items, managed=None):
@@ -1190,6 +1268,7 @@ class Acceptance:
         self.stage = "arguments"
         self.scenario = "worker"
         self.login_expiries = {}
+        self.confirmed_managed_https_routes = {}
 
     def phase(self, name):
         self.stage = name
@@ -1369,6 +1448,7 @@ class Acceptance:
 
     def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
         self.scenario = scenario
+        self.confirmed_managed_https_routes.clear()
         self.kubectl = ("kubectl", "--context", context)
         self.registry = registry
         self.phase("verify the isolated Kind context")
@@ -1382,13 +1462,7 @@ class Acceptance:
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
         self.phase("verify seven completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
-        self.phase("verify 59 ready certificates and issuers, including 33 in prt-iori")
-        certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
-        if managed_https_routes:
-            managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
-            verify_installed_certificates(certificates, managed)
-        else:
-            verify_installed_certificates(certificates)
+        self.verify_certificate_inventory(managed_https_routes)
 
         self.phase("verify cert-manager injection on all six admission routes and server-only TLS")
         verify_admission_transport(self)
@@ -1405,11 +1479,27 @@ class Acceptance:
             public = self.read_kube("-n", "prt-iori", "get", "configmap", "iori-admin-public")
             browser_settings = (public["data"]["public-gateway-ca.crt"], iori_port, kaname_port)
             attach = (str(client), "admin", "attach", "--port", str(admin_port))
-            if scenario == "account-replay":
-                self.account_replay(attach, browser_settings)
-            else:
-                self.deploy_as_fresh_user(attach, Browser(*browser_settings))
+            scenarios = ACCEPTANCE_SCENARIOS if scenario == "all" else (scenario,)
+            for current in scenarios:
+                self.scenario = current
+                if scenario == "all":
+                    self.phase("run acceptance scenario " + current)
+                if current == "account-replay":
+                    self.account_replay(attach, browser_settings)
+                else:
+                    self.deploy_as_fresh_user(attach, Browser(*browser_settings))
+                if scenario == "all" or self.confirmed_managed_https_routes:
+                    self.verify_certificate_inventory((*managed_https_routes, *self.confirmed_managed_https_routes))
         print("PASS OpenBao Kind acceptance", flush=True)
+
+    def verify_certificate_inventory(self, managed_https_routes):
+        self.phase("verify 59 ready certificates and issuers, including 33 in prt-iori")
+        certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
+        if managed_https_routes:
+            managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
+            verify_installed_certificates(certificates, managed)
+        else:
+            verify_installed_certificates(certificates)
 
     def register_user(self, attach, browser):
         self.phase("register a fresh user through admin")
@@ -1545,6 +1635,7 @@ class Acceptance:
                 "Deployment read-back differs from the accepted application")
         if web:
             self.verify_web(account, app, env, revision, image)
+            self.verify_managed_https(created["initialEnvironment"], b"iori-ready")
         elif destination is not None:
             self.promote(console, account, app, env, destination, image, revision)
         else:
@@ -1695,6 +1786,7 @@ class Acceptance:
             require(saved == revision, "web update or rollback committed the wrong revision")
             self.observe(console, env, revision)
             self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker)
+            self.verify_managed_https(address, marker)
             old = str(int(revision) - 1)
             status = self.command(console, "verify the superseded revision", "status", "--env", env, "--revision", old)
             require(status.get("address") == address and status.get("revision") == old
@@ -1743,6 +1835,89 @@ class Acceptance:
                 except (OSError, http.client.HTTPException) as exc:
                     raise AcceptanceFailure("private web transport failed: " + type(exc).__name__) from None
         self.phase("verified HTTP 200 on both connections to the private web Pod")
+
+    def wait_managed_https(self, address):
+        deadline = time.monotonic() + MANAGED_HTTPS_ISSUANCE_TIMEOUT
+        message = "managed HTTPS certificate and Envoy Service did not become ready before the deadline"
+
+        def read(*args, pending=False):
+            options = ("--ignore-not-found=true",) if pending else ()
+            raw = output(*self.kubectl, "get", *args, *options, "-o", "json", timeout=min(10, seconds_left(deadline, message)))
+            if pending and not raw.strip():
+                return None
+            result = json.loads(raw)
+            if pending and result.get("kind") == "List" and result.get("items") == []:
+                return None
+            return result
+
+        expected = expected_managed_https_certificates(read, (address,))
+        (account, route), = expected
+        platform = read("configmap", "openbao-pki", "-n", "prt-openbao")
+        trust = read("configmap", "bao-certificates-trust", "-n", "prt-iori")
+        root = platform["data"]["root.crt"]
+        require(platform.get("immutable") is True and not platform["metadata"].get("deletionTimestamp")
+                and trust.get("immutable") is True and not trust["metadata"].get("deletionTimestamp")
+                and trust["data"].get("root.crt") == root and MANAGED_HTTPS_PEM.fullmatch(root.strip().encode("ascii")),
+                "managed HTTPS trust does not match the immutable public OpenBao root")
+        requester = read("serviceaccount", "cert-manager", "-n", "prt-cert-manager")
+        requester_meta = requester["metadata"]
+        require(requester.get("kind") == "ServiceAccount" and requester_meta.get("namespace") == "prt-cert-manager"
+                and requester_meta.get("name") == "cert-manager" and not requester_meta.get("deletionTimestamp")
+                and managed_https_uid(requester_meta.get("uid")), "managed HTTPS requires the installed cert-manager requester")
+        gateway_class = read("gatewayclasses.gateway.networking.k8s.io", "envoy")
+        name = route + "-tls"
+        while True:
+            issuer = read("issuers.cert-manager.io", "bao-" + route, "-n", account, pending=True)
+            certificate = read("certificates.cert-manager.io", name, "-n", account, pending=True)
+            service = read("service", route, "-n", MANAGED_HTTPS_ENVOY_NAMESPACE, pending=True)
+            if issuer and certificate and managed_https_resource_ready(issuer) and managed_https_resource_ready(certificate):
+                verify_managed_https_certificates((issuer, certificate), expected)
+                status = certificate["status"]
+                revision = status.get("revision")
+                if type(revision) is int and revision > 0 and service:
+                    verify_managed_https_service(service, gateway_class, account, route)
+                    request = read("certificaterequests.cert-manager.io", f"{name}-{revision}", "-n", account, pending=True)
+                    if request:
+                        leaf = verify_managed_https_issuance(certificate, request, requester_meta["uid"])
+                        if leaf:
+                            return route, root, leaf
+            time.sleep(min(2, seconds_left(deadline, message)))
+
+    def verify_managed_https(self, address, marker):
+        scope = "/".join(address[key] for key in ADDRESS_KEYS)
+        managed_https_address(scope)
+        self.phase("wait for the exact managed HTTPS issuance and Envoy Service")
+        route, root, leaf = self.wait_managed_https(scope)
+        dns = route + MANAGED_HTTPS_ENVOY_DNS
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.hostname_checks_common_name = False
+        context.load_verify_locations(cadata=root)
+        wire = f"GET /ready HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii")
+        self.phase("verify the managed HTTPS response on two connections")
+        try:
+            with port_forward(self.kubectl, MANAGED_HTTPS_ENVOY_NAMESPACE, f"svc/{route}", 443) as port, ExitStack() as stack:
+                connections = []
+                for _ in range(2):
+                    tcp = stack.enter_context(socket.create_connection(("127.0.0.1", port), timeout=10))
+                    conn = stack.enter_context(context.wrap_socket(tcp, server_hostname=dns))
+                    require(conn.getpeercert(binary_form=True) == leaf
+                            and conn.getpeercert().get("subjectAltName") == (("DNS", dns),),
+                            "managed HTTPS did not serve the exact issued certificate and hostname")
+                    connections.append(conn)
+                for conn in connections:
+                    conn.sendall(wire)
+                for conn in connections:
+                    with http.client.HTTPResponse(conn) as response:
+                        response.begin()
+                        require(response.status == 200 and response.read(len(marker) + 1) == marker,
+                                "managed HTTPS response did not match this revision")
+        except (OSError, http.client.HTTPException) as error:
+            raise AcceptanceFailure("managed HTTPS transport failed: " + type(error).__name__) from None
+        require(self.confirmed_managed_https_routes.get(scope, dns) == dns, "managed HTTPS hostname changed for the same address")
+        if scope not in self.confirmed_managed_https_routes:
+            self.confirmed_managed_https_routes[scope] = dns
+            print("MANAGED_HTTPS_ROUTE", scope, dns, flush=True)
 
     def create_destination(self, console, account, project, app, source):
         op = self.command(console, "reserve a second environment", "env", "create", "--app", app, "--name", "production",
@@ -2112,9 +2287,8 @@ def arguments():
     parser.add_argument("--context", required=True, help="current context of the isolated kind cluster")
     parser.add_argument("--package", type=Path, required=True, help="unpacked installation package containing bin/iori")
     parser.add_argument("--registry", required=True, help="bootstrap registry IPv4:port hosting the pinned Alpine image")
-    parser.add_argument("--scenario", choices=("worker", "web", "promote", "catalog", "web-update", "account-replay"),
-                        default="worker", help="fresh user trial with bindings and rollback, private web, promotion, "
-                        "Vault catalog, web update with rollback, or two-account deployment replay and isolation")
+    parser.add_argument("--scenario", choices=(*ACCEPTANCE_SCENARIOS, "all"),
+                        default="worker", help="one synthetic user trial or all six in installation order")
     parser.add_argument("--managed-https-route", action="append", default=[],
                         metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
                         help="explicitly expected existing Kind managed HTTPS route, repeatable")

@@ -1267,6 +1267,7 @@ class WebUpdateTest(unittest.TestCase):
         self.runner.write_revision = Mock(side_effect=[{"revision": revision} for revision in revisions])
         self.runner.history_digest = Mock(side_effect=digests)
         self.runner.verify_web = Mock()
+        self.runner.verify_managed_https = Mock()
         self.runner.command = Mock(side_effect=[*self.statuses, self.history])
         self.runner.web_update(self.console, self.address, self.image, "1")
 
@@ -1279,6 +1280,9 @@ class WebUpdateTest(unittest.TestCase):
         self.assertEqual([c.args for c in self.runner.verify_web.call_args_list], [
             ("account", "app", "env", "2", self.image, b"iori-next2"),
             ("account", "app", "env", "3", self.image, b"iori-ready"),
+        ])
+        self.assertEqual(self.runner.verify_managed_https.call_args_list, [
+            call(self.address, b"iori-next2"), call(self.address, b"iori-ready"),
         ])
         for check in (self.runner.observe, self.runner.verify_audit):
             self.assertEqual([c.args[-1] for c in check.call_args_list], ["2", "3"])
@@ -1344,6 +1348,147 @@ class WebUpdateTest(unittest.TestCase):
             with self.assertRaises(acceptance.AcceptanceFailure):
                 self.runner.verify_web(*args)
             self.assertEqual(forward.call_count, 4)
+
+
+class ManagedHTTPSProbeTest(unittest.TestCase):
+    def setUp(self):
+        self.runner = acceptance.Acceptance()
+        self.runner.kubectl = ("kubectl", "--context", "kind-isolated")
+        self.scope, self.documents, pair = managed_https_profile()
+        self.address = dict(zip(acceptance.ADDRESS_KEYS, self.scope.split("/")))
+        self.issuer, self.certificate = pair
+        self.certificate["status"]["revision"] = 2
+        self.route = self.certificate["metadata"]["name"].removesuffix("-tls")
+        self.dns = self.route + ".prt-envoy.svc.cluster.local"
+        self.root = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
+        self.pem_leaf = b"-----BEGIN CERTIFICATE-----\nbGVhZg==\n-----END CERTIFICATE-----\n"
+        self.requester_uid = "00000000-0000-4000-8000-000000000006"
+        self.issued = {
+            "apiVersion": "cert-manager.io/v1", "kind": "CertificateRequest",
+            "metadata": {"name": self.route + "-tls-2", "namespace": self.address["accountId"],
+                         "uid": "00000000-0000-4000-8000-000000000007",
+                         "annotations": {"cert-manager.io/certificate-name": self.route + "-tls",
+                                         "cert-manager.io/certificate-revision": "2"},
+                         "ownerReferences": [{"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "controller": True,
+                                              "name": self.route + "-tls", "uid": self.certificate["metadata"]["uid"]}]},
+            "spec": {"issuerRef": self.certificate["spec"]["issuerRef"],
+                     "username": "system:serviceaccount:prt-cert-manager:cert-manager", "uid": self.requester_uid},
+            "status": {"certificate": base64.b64encode(self.pem_leaf).decode("ascii"), "conditions": [
+                {"type": "Ready", "status": "True", "reason": "Issued"}, {"type": "Approved", "status": "True"}]},
+        }
+        gateway_uid = "00000000-0000-4000-8000-000000000008"
+        self.gateway = {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+                        "metadata": {"name": "envoy", "uid": gateway_uid},
+                        "spec": {"controllerName": "gateway.envoyproxy.io/prt-envoy"}}
+        labels = {"gateway.envoyproxy.io/owning-gateway-name": self.route,
+                  "gateway.envoyproxy.io/owning-gateway-namespace": self.address["accountId"]}
+        self.service = {"apiVersion": "v1", "kind": "Service",
+                        "metadata": {"namespace": "prt-envoy", "name": self.route, "labels": labels,
+                                     "uid": "00000000-0000-4000-8000-000000000009", "ownerReferences": [
+                                         {"apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass", "name": "envoy",
+                                          "uid": gateway_uid, "controller": True}]},
+                        "spec": {"type": "ClusterIP", "selector": labels, "clusterIP": "10.96.4.1", "clusterIPs": ["10.96.4.1"],
+                                 "ports": [{"port": 443, "protocol": "TCP", "targetPort": 10443}]}}
+        account = self.address["accountId"]
+        self.requests = [("certificaterequests.cert-manager.io", self.route + "-tls-2", "-n", account)]
+        self.documents[("configmap", "openbao-pki", "-n", "prt-openbao")]["data"]["root.crt"] = self.root
+        self.documents.update({
+            ("configmap", "bao-certificates-trust", "-n", "prt-iori"): {"immutable": True, "metadata": {}, "data": {"root.crt": self.root}},
+            ("serviceaccount", "cert-manager", "-n", "prt-cert-manager"): {"kind": "ServiceAccount", "metadata": {
+                "name": "cert-manager", "namespace": "prt-cert-manager", "uid": self.requester_uid}},
+            ("gatewayclasses.gateway.networking.k8s.io", "envoy"): self.gateway,
+            ("issuers.cert-manager.io", "bao-" + self.route, "-n", account): self.issuer,
+            ("certificates.cert-manager.io", self.route + "-tls", "-n", account): self.certificate,
+            ("service", self.route, "-n", "prt-envoy"): self.service,
+            self.requests[0]: self.issued,
+        })
+
+    def read(self, *args, timeout):
+        self.assertEqual(args[:4], (*self.runner.kubectl, "get"))
+        self.assertEqual(args[-2:], ("-o", "json"))
+        self.assertTrue(0 < timeout <= 10)
+        fields = tuple(arg for arg in args[4:-2] if arg != "--ignore-not-found=true")
+        body = self.documents[fields]
+        return json.dumps(body).encode() if body is not None else b""
+
+    def test_waits_for_current_approved_issuance_and_service_ip(self):
+        service = ("service", self.route, "-n", "prt-envoy")
+        issued = self.requests[0]
+        self.documents[service] = None
+        self.documents[issued] = {"kind": "List", "items": []}
+        created = iter(((service, self.service), (issued, self.issued)))
+        with patch.object(acceptance, "output", side_effect=self.read), patch.object(acceptance.time, "sleep") as sleep:
+            sleep.side_effect = lambda _: self.documents.update((next(created),))
+            self.assertEqual(self.runner.wait_managed_https(self.scope), (self.route, self.root, b"leaf"))
+            self.assertEqual(sleep.call_count, 2)
+
+    def test_missing_route_does_not_survive_the_deadline(self):
+        with patch.object(acceptance, "MANAGED_HTTPS_ISSUANCE_TIMEOUT", 0), patch.object(acceptance, "output") as output:
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "did not become ready before the deadline"):
+                self.runner.wait_managed_https(self.scope)
+            output.assert_not_called()
+
+    def test_rejects_foreign_service_issuer_or_root(self):
+        for mutate in (
+            lambda: self.service["spec"].update(type="ExternalName"),
+            lambda: self.service["spec"]["ports"][0].update(port=80),
+            lambda: self.service["metadata"]["ownerReferences"][0].update(uid=self.requester_uid),
+            lambda: self.issued["spec"].update(uid=self.service["metadata"]["uid"]),
+            lambda: self.issued["metadata"]["annotations"].update({"cert-manager.io/certificate-revision": "1"}),
+            lambda: self.issued["status"]["conditions"].append({"type": "Denied", "status": "True"}),
+            lambda: self.documents[("configmap", "openbao-pki", "-n", "prt-openbao")]["data"].update({"root.crt": "other"}),
+        ):
+            with self.subTest(mutate=mutate):
+                self.setUp()
+                mutate()
+                with patch.object(acceptance, "output", side_effect=self.read), self.assertRaises(acceptance.AcceptanceFailure):
+                    self.runner.wait_managed_https(self.scope)
+
+    def probe(self, *, der=b"leaf", san=None, responses=None):
+        context = Mock()
+        tcp = [Mock(), Mock()]
+        tls = [Mock(), Mock()]
+        timeline = Mock()
+        for index, connection in enumerate(tls):
+            timeline.attach_mock(connection, f"tls{index}")
+            connection.getpeercert.side_effect = lambda binary_form=False: der if binary_form else {
+                "subjectAltName": (("DNS", self.dns if san is None else san),),
+            }
+        context.wrap_socket.side_effect = [nullcontext(connection) for connection in tls]
+        if responses is None:
+            responses = [(200, b"iori-next2")] * 2
+        reply = [Mock(status=status, read=Mock(return_value=body)) for status, body in responses]
+        with (patch.object(self.runner, "wait_managed_https", return_value=(self.route, self.root, b"leaf")) as wait,
+              patch.object(acceptance, "port_forward", return_value=nullcontext(54321)) as forward,
+              patch.object(acceptance.socket, "create_connection", side_effect=[nullcontext(client) for client in tcp]) as sockets,
+              patch.object(acceptance.ssl, "SSLContext", return_value=context),
+              patch.object(acceptance.http.client, "HTTPResponse", side_effect=[nullcontext(response) for response in reply]) as http_response,
+              redirect_stdout(io.StringIO()) as log):
+            self.runner.verify_managed_https(self.address, b"iori-next2")
+        wait.assert_called_once_with(self.scope)
+        forward.assert_called_once_with(self.runner.kubectl, "prt-envoy", "svc/" + self.route, 443)
+        self.assertEqual(sockets.call_args_list, [call(("127.0.0.1", 54321), timeout=10)] * 2)
+        context.load_verify_locations.assert_called_once_with(cadata=self.root)
+        self.assertFalse(context.hostname_checks_common_name)
+        self.assertEqual(context.wrap_socket.call_args_list, [call(client, server_hostname=self.dns) for client in tcp])
+        self.assertEqual(http_response.call_args_list, [call(connection) for connection in tls])
+        self.assertEqual(timeline.mock_calls[-2:], [call.tls0.sendall(
+            f"GET /ready HTTP/1.1\r\nHost: {self.dns}\r\nConnection: close\r\n\r\n".encode()),
+            call.tls1.sendall(f"GET /ready HTTP/1.1\r\nHost: {self.dns}\r\nConnection: close\r\n\r\n".encode())])
+        return log.getvalue()
+
+    def test_probes_two_connections_and_records_the_exact_route_once(self):
+        self.assertIn(f"MANAGED_HTTPS_ROUTE {self.scope} {self.dns}", self.probe())
+        self.assertEqual(self.runner.confirmed_managed_https_routes, {self.scope: self.dns})
+        self.assertNotIn("MANAGED_HTTPS_ROUTE", self.probe())
+
+    def test_rejects_mismatched_serving_leaf_hostname_and_either_response(self):
+        for options in ({"der": b"other"}, {"san": "foreign.invalid"}, {"responses": [(200, b"iori-next2"), (503, b"iori-next2")]},
+                        {"responses": [(200, b"iori-next2extra"), (200, b"iori-next2")]},
+                        {"responses": [(200, b"iori-next2"), (200, b"iori-ready")]}):
+            with self.subTest(options=options), self.assertRaises(acceptance.AcceptanceFailure):
+                self.probe(**options)
+            self.assertEqual(self.runner.confirmed_managed_https_routes, {})
 
 
 class AccountReplayTest(unittest.TestCase):
@@ -1437,7 +1582,7 @@ class AccountReplayTest(unittest.TestCase):
         ]
         flow = Mock()
         for name in ("register_reservation", "assign_initial_environment", "verify_undeclared", "validate_spec",
-                     "write_revision", "observe", "read_kube", "verify_web", "verify_audit", "verify_deployment_replay"):
+                     "write_revision", "observe", "read_kube", "verify_web", "verify_managed_https", "verify_audit", "verify_deployment_replay"):
             setattr(self.runner, name, getattr(flow, name))
         flow.assign_initial_environment.return_value = {"operation": {"response": {"address": self.address}}}
         flow.validate_spec.return_value = {"valid": True}
@@ -1448,11 +1593,12 @@ class AccountReplayTest(unittest.TestCase):
         self.assertIs(self.runner.deploy(self.console, self.address), flow.verify_deployment_replay.return_value)
         self.assertEqual([entry[0] for entry in flow.mock_calls], [
             "register_reservation", "assign_initial_environment", "verify_undeclared", "validate_spec",
-            "write_revision", "observe", "read_kube", "verify_web", "verify_audit", "verify_deployment_replay",
+            "write_revision", "observe", "read_kube", "verify_web", "verify_managed_https", "verify_audit", "verify_deployment_replay",
         ])
         self.console.put.assert_called_once_with("spec.yaml", acceptance.web_spec(image))
         flow.verify_undeclared.assert_called_once_with(self.console, self.address)
         flow.verify_web.assert_called_once_with(account, app, env, "1", image)
+        flow.verify_managed_https.assert_called_once_with(self.address, b"iori-ready")
         flow.verify_deployment_replay.assert_called_once_with(self.console, self.address, receipt)
 
     def test_replay_rejects_any_change_to_the_original_revision(self):
@@ -1967,6 +2113,48 @@ class AcceptanceInputTest(unittest.TestCase):
         runner.account_replay.assert_called_once_with(
             ("/fixture/bin/iori", "admin", "attach", "--port", "1234"), ("public CA", 443, 9096),
         )
+
+    def test_all_runs_six_scenarios_and_rechecks_only_confirmed_routes_between_them(self):
+        def address(number):
+            suffix = str(number) * 17
+            return "/".join(prefix + suffix for prefix in ("acc", "prj", "iap-", "ien-"))
+
+        prior, web, left, right, update = (address(number) for number in range(1, 6))
+        argv = ["accept_openbao_kind.py", "--context", "kind-isolated", "--package", "/fixture",
+                "--registry", "192.0.2.1:5050", "--scenario", "all", "--managed-https-route", prior,
+                "--managed-https-route", web]
+        with (patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True),
+              patch.object(sys, "argv", argv)):
+            parsed = acceptance.arguments()
+        self.assertEqual(parsed[3:], ("all", (prior, web)))
+        runner = acceptance.Acceptance()
+        runner.verify_install_jobs = Mock()
+        runner.read_kube = Mock(return_value={"data": {"public-gateway-ca.crt": "public CA"}})
+        events = []
+        runner.verify_certificate_inventory = Mock(side_effect=lambda targets: events.append(("inventory", targets)))
+
+        def trial(*_):
+            events.append(("scenario", runner.scenario))
+            for scope in {"web": (web,), "account-replay": (left, right), "web-update": (update,)}.get(runner.scenario, ()):
+                runner.confirmed_managed_https_routes[scope] = "verified hostname"
+        runner.deploy_as_fresh_user = Mock(side_effect=trial)
+        runner.account_replay = Mock(side_effect=trial)
+        releases = [{"namespace": ns, "name": name, "status": "deployed", "revision": 1}
+                    for ns, names in acceptance.RELEASES.items() for name in names]
+        with (redirect_stdout(io.StringIO()),
+              patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_admission_transport"),
+              patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser"),
+              patch.object(acceptance, "port_forward", side_effect=[nullcontext(port) for port in (1234, 48123, 443, 9096)])):
+            runner.run(*parsed[:4], (prior,))
+        self.assertEqual(events, [
+            ("inventory", (prior,)), ("scenario", "worker"), ("inventory", (prior,)),
+            ("scenario", "web"), ("inventory", (prior, web)),
+            ("scenario", "promote"), ("inventory", (prior, web)),
+            ("scenario", "catalog"), ("inventory", (prior, web)),
+            ("scenario", "account-replay"), ("inventory", (prior, web, left, right)),
+            ("scenario", "web-update"), ("inventory", (prior, web, left, right, update)),
+        ])
 
     def test_unexpected_argument_is_not_echoed(self):
         stderr = io.StringIO()
