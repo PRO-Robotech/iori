@@ -30,15 +30,16 @@ var (
 )
 
 type accountDiscovery struct {
-	reader          AccountReader
-	template        Enrollment
-	installation    installationAccountReader
-	workloadFactory *InstallationWorkloadFactory
-	mu              sync.Mutex
-	scan            projectScan
-	ready           bool
-	onCursorReset   func()
-	strictTargets   bool
+	reader              AccountReader
+	template            Enrollment
+	installation        installationAccountReader
+	workloadFactory     *InstallationWorkloadFactory
+	mu                  sync.Mutex
+	scan                projectScan
+	ready               bool
+	onCursorReset       func()
+	strictTargets       bool
+	rejectExpiredCursor bool
 }
 
 type projectScan struct {
@@ -86,7 +87,7 @@ func (c *Controller) visitAssignedProjects(ctx context.Context, account *account
 		}
 		if err != nil {
 			account.ready = false
-			if scan.token != "" && !resetExpired && expiredProjectCursor(err) {
+			if scan.token != "" && !resetExpired && !account.rejectExpiredCursor && expiredProjectCursor(err) {
 				account.scan, resetExpired = projectScan{}, true
 				if account.onCursorReset != nil {
 					account.onCursorReset()

@@ -447,3 +447,24 @@ func TestNativeInstallationRejectsConflictingEnvironmentOnLaterProjectPage(t *te
 		}
 	})
 }
+
+func TestNativeInstallationReplacementPreservesPreviouslyListedTargets(t *testing.T) {
+	prior := targetCandidate{summary: pollTestRow(1, 1), foreign: true}
+	unchanged := targetCandidate{summary: pollTestRow(2, 1), foreign: true}
+	replacement := targetCandidate{summary: pollTestRow(1, 2), foreign: true}
+	advance := nativeDiscoveryAdvance{candidate: prior}
+	previous := []targetCandidate{prior, unchanged}
+	if err := advance.checkListing(previous, []targetCandidate{replacement, unchanged}); err != nil {
+		t.Fatalf("valid complete replacement rejected: %v", err)
+	}
+	if err := advance.checkListing(previous, []targetCandidate{replacement}); !errors.Is(err, errTargetChanged) {
+		t.Fatalf("omitted unrelated target allowed: %v", err)
+	}
+	pending, home := targetCandidate{summary: pollTestRow(2, 1), foreign: true}, unchanged
+	pending.summary.Mode, home.foreign = pendingMode, false
+	for _, changed := range []targetCandidate{pending, home} {
+		if err := advance.checkListing(previous, []targetCandidate{replacement, changed}); !errors.Is(err, errTargetChanged) {
+			t.Fatalf("changed unrelated target allowed: %v", err)
+		}
+	}
+}

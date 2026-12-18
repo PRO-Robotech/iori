@@ -65,7 +65,7 @@ func NewForInstallation(reader AccountReader, reporter Reporter, journal *Journa
 }
 
 func (c *Controller) readInstallationCandidate(ctx context.Context, address fenceproof.Address,
-	candidate *ioriv1.ControllerTargetSummary,
+	candidate *ioriv1.ControllerTargetSummary, allowNewerRevision bool,
 ) (Enrollment, snapshot, bool, error) {
 	template := c.account.template
 	controllerID, home := c.account.installation.BoundController()
@@ -79,7 +79,9 @@ func (c *Controller) readInstallationCandidate(ctx context.Context, address fenc
 	if err != nil {
 		return Enrollment{}, snapshot{}, false, err
 	}
-	if live.pair.Generation != 1 || !proto.Equal(candidate, live.target.GetTarget()) || installationHasRetirements(live.target) {
+	current := live.target.GetTarget()
+	if live.pair.Generation != 1 || installationHasRetirements(live.target) ||
+		(!proto.Equal(candidate, current) && !(allowNewerRevision && nativeActiveRevisionAdvanced(candidate, current))) {
 		return Enrollment{}, snapshot{}, false, errTargetChanged
 	}
 	_, normalized, err := enrolledRevisionSpec(live.target, enrollment, live.mode)
@@ -105,7 +107,7 @@ func (c *Controller) readInstallationCandidate(ctx context.Context, address fenc
 func (c *Controller) discoverInstallationTarget(ctx context.Context, address fenceproof.Address,
 	candidate *ioriv1.ControllerTargetSummary,
 ) (Enrollment, bool, error) {
-	enrollment, live, ready, err := c.readInstallationCandidate(ctx, address, candidate)
+	enrollment, live, ready, err := c.readInstallationCandidate(ctx, address, candidate, false)
 	if err != nil || !ready {
 		return Enrollment{}, false, err
 	}

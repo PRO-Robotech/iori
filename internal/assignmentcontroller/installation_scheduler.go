@@ -36,6 +36,10 @@ type installationListing struct {
 	events     []Event
 	err        error
 	validation bool
+	restarting bool
+	replaced   bool
+	deadline   time.Time
+	advance    *nativeDiscoveryAdvance
 }
 
 type queuedInstallationTarget struct {
@@ -138,17 +142,20 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 			for _, event := range listing.events {
 				emit(event)
 			}
-			if listing.validation {
-				if ctx.Err() == nil && (available || listing.err != nil) {
-					observe(listing.err)
-				}
+			if listing.restarting {
+				available = false
 				break
 			}
-			if listing.err == nil {
-				listing.err = scheduler.accept(time.Now(), listing.targets)
+			if listing.replaced && listing.err == nil && !time.Now().Before(listing.deadline) {
+				listing.err = context.DeadlineExceeded
 			}
-			available = listing.err == nil
-			if listing.err != nil && ctx.Err() == nil {
+			if !listing.validation || listing.replaced {
+				if listing.err == nil {
+					listing.err = scheduler.accept(time.Now(), listing.targets)
+				}
+				available = listing.err == nil
+			}
+			if ctx.Err() == nil && (listing.err != nil || (listing.validation && available)) {
 				observe(listing.err)
 			}
 		}
@@ -183,13 +190,6 @@ func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration
 // Listed targets can be queued independently because each worker obtains and
 // checks its own current enrollment before attempting any effect.
 func (c *Controller) listNativeInstallation(ctx context.Context, interval time.Duration, output chan<- installationListing) {
-	var listing installationListing
-	seen := make(map[string]*ioriv1.ControllerTargetSummary)
-	reset := func() {
-		listing = installationListing{}
-		clear(seen)
-	}
-	account := &accountDiscovery{reader: c.account.reader, template: c.account.template, onCursorReset: reset, strictTargets: true}
 	var refreshAt time.Time
 	send := func(result installationListing) bool {
 		select {
@@ -198,6 +198,53 @@ func (c *Controller) listNativeInstallation(ctx context.Context, interval time.D
 		case <-ctx.Done():
 			return false
 		}
+	}
+	for ctx.Err() == nil {
+		started := time.Now()
+		listing := c.collectNativeListing(ctx, interval, false)
+		if ctx.Err() != nil || !send(listing) {
+			return
+		}
+		if listing.err != nil {
+			refreshAt = time.Time{}
+		} else if !time.Now().Before(refreshAt) {
+			validation := c.validateNativeListing(ctx, listing.targets, nil)
+			if ctx.Err() != nil {
+				return
+			}
+			if validation.advance != nil {
+				// The restart uses the remainder of this discovery refresh window.
+				deadline := started.Add(installationDiscoveryRefresh)
+				if time.Now().Before(deadline) {
+					if !send(installationListing{restarting: true}) {
+						return
+					}
+					validation = c.restartNativeListing(ctx, interval, deadline, listing.targets, validation.advance)
+				}
+			}
+			if !send(validation) {
+				return
+			}
+			if validation.err == nil {
+				refreshAt = time.Now().Add(installationDiscoveryRefresh)
+			}
+		}
+		if !waitForPoll(ctx, interval) {
+			return
+		}
+	}
+}
+
+func (c *Controller) collectNativeListing(ctx context.Context, interval time.Duration, restarted bool) installationListing {
+	var listing installationListing
+	seen := make(map[string]*ioriv1.ControllerTargetSummary)
+	reset := func() {
+		listing = installationListing{}
+		clear(seen)
+	}
+	account := &accountDiscovery{
+		reader: c.account.reader, template: c.account.template, onCursorReset: reset,
+		strictTargets: true, rejectExpiredCursor: restarted,
 	}
 	for ctx.Err() == nil {
 		err := c.walkTargets(ctx, account, func(candidate targetCandidate) error {
@@ -228,50 +275,57 @@ func (c *Controller) listNativeInstallation(ctx context.Context, interval time.D
 			}
 		})
 		if ctx.Err() != nil {
-			return
+			break
 		}
 		if listing.err == nil && (err == nil || errors.Is(err, errDiscoveryInProgress)) && !account.atStart() {
 			if !waitForPoll(ctx, interval) {
-				return
+				break
 			}
 			continue
 		}
 		if listing.err == nil {
 			listing.err = err
 		}
-		if listing.err != nil {
-			account.scan, account.ready = projectScan{}, false
-			refreshAt = time.Time{}
-		}
-		if !send(listing) {
-			return
-		}
-		if listing.err == nil && !time.Now().Before(refreshAt) {
-			validation := c.validateNativeListing(ctx, listing.targets)
-			if !send(validation) {
-				return
-			}
-			if validation.err == nil {
-				refreshAt = time.Now().Add(installationDiscoveryRefresh)
-			}
-		}
-		reset()
-		if !waitForPoll(ctx, interval) {
-			return
-		}
+		return listing
 	}
+	return installationListing{err: ctx.Err()}
 }
 
-func (c *Controller) validateNativeListing(ctx context.Context, targets []targetCandidate) installationListing {
+func (c *Controller) restartNativeListing(ctx context.Context, interval time.Duration, deadline time.Time,
+	previous []targetCandidate, advance *nativeDiscoveryAdvance,
+) installationListing {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	listing := c.collectNativeListing(ctx, interval, true)
+	if listing.err == nil {
+		listing.err = advance.checkListing(previous, listing.targets)
+	}
+	if listing.err != nil {
+		listing.events = append(listing.events, advance.candidate.failure(listing.err))
+		listing.targets, listing.validation, listing.replaced = nil, true, true
+		return listing
+	}
+	validation := c.validateNativeListing(ctx, listing.targets, advance)
+	if validation.err == nil {
+		validation.targets = listing.targets
+	}
+	validation.replaced, validation.deadline = true, deadline
+	return validation
+}
+
+func (c *Controller) validateNativeListing(ctx context.Context, targets []targetCandidate, restarted *nativeDiscoveryAdvance) installationListing {
 	result := installationListing{validation: true}
 	for _, candidate := range targets {
 		if err := ctx.Err(); err != nil {
 			result.err = err
 			return result
 		}
-		if err := c.confirmNativeDiscovery(ctx, candidate); err != nil {
+		if err := c.confirmNativeDiscovery(ctx, candidate, restarted); err != nil {
 			result.err = err
 			result.events = []Event{candidate.failure(err)}
+			if restarted == nil {
+				result.advance = nativeDiscoveryAdvanceFor(candidate, err)
+			}
 			return result
 		}
 	}
@@ -279,7 +333,7 @@ func (c *Controller) validateNativeListing(ctx context.Context, targets []target
 	return result
 }
 
-func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targetCandidate) error {
+func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targetCandidate, restarted *nativeDiscoveryAdvance) error {
 	if !candidate.foreign {
 		live, err := c.readTarget(ctx, candidate.enrollment)
 		if err != nil {
@@ -290,7 +344,7 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 		}
 		return c.recheck(ctx, candidate.enrollment, live)
 	}
-	enrollment, live, ready, err := c.readInstallationCandidate(ctx, candidate.address(), candidate.summary)
+	enrollment, live, ready, err := c.readInstallationCandidate(ctx, candidate.address(), candidate.summary, restarted == nil)
 	if err != nil {
 		return err
 	}
@@ -302,19 +356,29 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 	if !ready || c.account.workloadFactory == nil {
 		return errInstallationEnrollment
 	}
-	enrollment, err = c.bindInstallationWorkload(ctx, enrollment, live)
-	if err != nil {
-		return err
-	}
-	if enrollment.releaseInstallationOwner != nil {
-		defer enrollment.releaseInstallationOwner()
-	}
 	owner := enrollment.Owners[0]
 	receipt, err := ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
 		workloadfence.Pair{Generation: live.pair.Generation, Revision: live.pair.Revision, TargetsDigest: live.pair.Digest})
 	if err != nil {
 		return err
 	}
+	newer := live.pair.Revision > candidate.version().Revision
+	restartedTarget := restarted != nil && candidate.address() == restarted.candidate.address()
+	if restartedTarget && restarted.confirmed.target != nil && !proto.Equal(live.target, restarted.confirmed.target) {
+		return errTargetChanged
+	}
+	cluster := receipt.Object.ClusterID
+	if (newer || restartedTarget) && !nativeDiscoveryIdentity(live, cluster) {
+		return errInstallationEnrollment
+	}
+	enrollment, err = c.bindInstallationWorkload(ctx, enrollment, live)
+	if err != nil {
+		return nativeDiscoveryReadError(err, newer)
+	}
+	if enrollment.releaseInstallationOwner != nil {
+		defer enrollment.releaseInstallationOwner()
+	}
+	owner = enrollment.Owners[0]
 	request := action("read-slot", live.pair)
 	request.ComponentID = owner.OrdinaryWorkloadComponentID
 	identity, err := ownerCall[ownercontrol.WorkloadSlotIdentity](ctx, owner, request, "slot")
@@ -324,7 +388,27 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 	if identity != ownercontrol.WorkloadSlotIdentity(receipt.Object) {
 		return errOwnerResponse
 	}
-	return c.recheck(ctx, enrollment, live)
+
+	// Only this read-only discovery check may inspect a newer pair. The bound
+	// enrollment still requires its exact pair for all owner and effect calls.
+	readEnrollment := enrollment
+	allowNewer := restarted == nil && !newer
+	if allowNewer {
+		readEnrollment.installationPair = pair{}
+	}
+	fresh, err := c.readTarget(ctx, readEnrollment)
+	if err != nil {
+		return nativeDiscoveryReadError(err, newer)
+	}
+	if (allowNewer && nativeDiscoveryRevisionAdvanced(live, fresh, cluster)) ||
+		(newer && proto.Equal(fresh.target, live.target) && nativeDiscoveryIdentity(fresh, cluster)) {
+		return &controllerTargetRevisionConflict{error: errTargetChanged, confirmed: fresh}
+	}
+	if newer || !live.matchesRecheck(enrollment, fresh) ||
+		(restartedTarget && (!proto.Equal(fresh.target, live.target) || !nativeDiscoveryIdentity(fresh, cluster))) {
+		return errTargetChanged
+	}
+	return ctx.Err()
 }
 
 func (s *installationScheduler) accept(now time.Time, candidates []targetCandidate) error {

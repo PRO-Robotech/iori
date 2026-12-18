@@ -481,7 +481,7 @@ func (s snapshot) policyDigest() (string, error) {
 func (c *Controller) readTarget(ctx context.Context, enrollment Enrollment) (snapshot, error) {
 	result, err := c.reader.GetTarget(ctx, enrollment.Address.EnvironmentID)
 	if err != nil {
-		return snapshot{}, err
+		return snapshot{}, classifyControllerTargetRead(err)
 	}
 	target := result.GetTarget()
 	if environmentAddress(target.GetAddress()) != enrollment.Address || target.GetGeneration() <= 0 ||
@@ -528,12 +528,16 @@ func (c *Controller) recheck(ctx context.Context, enrollment Enrollment, expecte
 	if err != nil {
 		return err
 	}
-	if fresh.pair != expected.pair || fresh.mode != expected.mode || !proto.Equal(fresh.policy, expected.policy) ||
-		((enrollment.InitialWorkloadSlot != nil || enrollment.installationPair.Generation != 0) &&
-			!proto.Equal(fresh.target.GetCurrent(), expected.target.GetCurrent())) {
+	if !expected.matchesRecheck(enrollment, fresh) {
 		return errTargetChanged
 	}
 	return nil
+}
+
+func (expected snapshot) matchesRecheck(enrollment Enrollment, fresh snapshot) bool {
+	return fresh.pair == expected.pair && fresh.mode == expected.mode && proto.Equal(fresh.policy, expected.policy) &&
+		((enrollment.InitialWorkloadSlot == nil && enrollment.installationPair.Generation == 0) ||
+			proto.Equal(fresh.target.GetCurrent(), expected.target.GetCurrent()))
 }
 
 func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair, bool, error) {
