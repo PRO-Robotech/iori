@@ -64,6 +64,9 @@ assignmentController:
     config.json: {$config: assignment-controller}
   workloadJournal:
     enabled: true
+  managedHTTPS:
+    createWitness: true
+    routeCA: {configMap: bao-certificates-trust, key: root.crt}
   nativeAdmission:
     apiServerCIDR: {$ref: network.nativeAdmissionCIDR}
   federationAPIServer:

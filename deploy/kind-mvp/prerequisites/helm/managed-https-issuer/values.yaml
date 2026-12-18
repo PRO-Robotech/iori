@@ -1,0 +1,3 @@
+vaultOrigin: https://openbao.prt-openbao.svc.cluster.local:8200
+certManagerServiceAccount: cert-manager
+runtime: {}

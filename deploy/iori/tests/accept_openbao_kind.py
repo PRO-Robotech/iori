@@ -39,7 +39,7 @@ RELEASES = {
     "prt-cert-manager": ("cert-manager",),
     "prt-openbao": (
         "iori-kind-certificates", "openbao-materials", "openbao", "bao-certificates",
-        "openbao-platform-controller", "openbao-jwt-authority",
+        "openbao-platform-controller", "openbao-jwt-authority", "managed-https-issuer",
     ),
     "prt-cnpg": ("bao-certificates", "cnpg"),
     "prt-kaname": (
@@ -803,7 +803,7 @@ def web_spec(image, *, updated=False):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "d28b19305ee407251dd0d5574b4e3b342a2b1d71095a78900718941bf6cb8439"
+CERTIFICATE_BINDINGS_SHA256 = "99528e9cdbe3fe9229829d9312b2b9f22f7ff622ea0e60ace06809d2b72f6a32"
 
 
 def certificate_bindings_digest(items):
@@ -827,14 +827,126 @@ def certificate_bindings_digest(items):
     return hashlib.sha256(data.encode("ascii")).hexdigest()
 
 
-def verify_installed_certificates(items):
-    counts = {"prt-iori": 33, "prt-kaname": 10, "prt-openbao": 3, "prt-envoy": 4,
+MANAGED_HTTPS_IDS = tuple(re.compile(prefix + r"[0-9a-hjkmnp-tv-z]{17}")
+                          for prefix in ("acc", "prj", "iap-", "ien-"))
+MANAGED_HTTPS_UID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+MANAGED_HTTPS_NAMESPACE_UID = "iori.pro-robotech.io/route-namespace-uid"
+MANAGED_HTTPS_APPLICATION = "iori.pro-robotech.io/application-id"
+MANAGED_HTTPS_ATTEMPT = "iori.pro-robotech.io/route-issuer-attempt"
+
+
+def managed_https_uid(value):
+    return isinstance(value, str) and MANAGED_HTTPS_UID.fullmatch(value) and value != "00000000-0000-0000-0000-000000000000"
+
+
+def managed_https_address(raw):
+    parts = raw.split("/")
+    require(len(parts) == len(MANAGED_HTTPS_IDS) and all(pattern.fullmatch(part) for pattern, part in zip(MANAGED_HTTPS_IDS, parts)),
+            "expected --managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT")
+    return tuple(parts)
+
+
+def expected_managed_https_certificates(read, targets):
+    public = read("configmap", "openbao-ca", "-n", "prt-openbao")
+    transport = public["data"]["ca.crt"]
+    meta = public["metadata"]
+    require(public.get("immutable") is True and not meta.get("deletionTimestamp") and not public.get("binaryData")
+            and meta.get("name") == "openbao-ca" and meta.get("namespace") == "prt-openbao"
+            and meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
+            and meta.get("annotations", {}).get("meta.helm.sh/release-name") == "openbao-materials"
+            and meta.get("annotations", {}).get("meta.helm.sh/release-namespace") == "prt-openbao"
+            and set(public["data"]) == {"ca.crt"} and isinstance(transport, str) and transport.startswith("-----BEGIN CERTIFICATE-----"),
+            "expected the immutable Helm-installed OpenBao transport CA")
+    anchors = read("configmap", "openbao-pki", "-n", "prt-openbao")
+    require(anchors.get("immutable") is True and not anchors["metadata"].get("deletionTimestamp")
+            and anchors["data"].get("openbao-server.ca.crt") == transport, "OpenBao transport CA differs from the platform CA")
+    expected = {}
+    for raw in targets:
+        account, project, app, env = managed_https_address(raw)
+        namespace = read("namespace", account)
+        deployment = read("deployment", env, "-n", account)
+        ns_meta, dep_meta = namespace["metadata"], deployment["metadata"]
+        ns_uid, dep_uid = ns_meta.get("uid"), dep_meta.get("uid")
+        require(namespace.get("apiVersion") == "v1" and namespace.get("kind") == "Namespace"
+                and ns_meta.get("name") == account and not ns_meta.get("deletionTimestamp")
+                and namespace.get("status", {}).get("phase") == "Active" and managed_https_uid(ns_uid),
+                "expected the active managed HTTPS account namespace")
+        require(deployment.get("apiVersion") == "apps/v1" and deployment.get("kind") == "Deployment"
+                and dep_meta.get("name") == env and dep_meta.get("namespace") == account and not dep_meta.get("deletionTimestamp")
+                and managed_https_uid(dep_uid) and dep_uid != ns_uid
+                and deployment["spec"]["template"]["spec"].get("serviceAccountName") == app
+                and deployment["spec"]["selector"]["matchLabels"].get("iori.pro-robotech.io/environment-id") == env,
+                "expected the active Deployment for the exact managed HTTPS address")
+        # Match PlanManagedHTTPSRoute for Kind's app component and internal Envoy Service.
+        payload = "\0".join(("iori-managed-https-v1", "iori-mvp", "iori-kind", account, project, app, env, "app"))
+        route = "iori-web-" + hashlib.sha256(payload.encode("ascii")).hexdigest()[:32]
+        require((account, route) not in expected, "duplicate expected managed HTTPS route")
+        expected[account, route] = (ns_uid, dep_uid, app, env, base64.b64encode(transport.encode("ascii")).decode("ascii"))
+    return expected
+
+
+def verify_managed_https_certificates(items, expected):
+    resources = {}
+    for (ns, route), (ns_uid, dep_uid, app, env, ca) in expected.items():
+        issuer_name, cert_name = "bao-" + route, route + "-tls"
+        owner = {"apiVersion": "apps/v1", "kind": "Deployment", "name": env, "uid": dep_uid}
+        namespace_annotation = {MANAGED_HTTPS_NAMESPACE_UID: ns_uid}
+        issuer_spec = {"vault": {"server": "https://openbao.prt-openbao.svc.cluster.local:8200",
+                                 "namespace": "iori-managed-https", "path": f"pki-managed-https/sign/{ns}-{route}",
+                                 "caBundle": ca, "auth": {"kubernetes": {"mountPath": "/v1/auth/k8s-managed-https",
+                                 "role": issuer_name, "serviceAccountRef": {"name": route}}}}}
+        cert_spec = {"dnsNames": [f"{route}.prt-envoy.svc.cluster.local"], "secretName": cert_name,
+                     "issuerRef": {"group": "cert-manager.io", "kind": "Issuer", "name": issuer_name},
+                     "duration": "24h0m0s", "renewBefore": "8h0m0s", "revisionHistoryLimit": 3,
+                     "privateKey": {"algorithm": "ECDSA", "size": 256, "encoding": "PKCS8", "rotationPolicy": "Always"},
+                     "usages": ["digital signature", "server auth"]}
+        resources[ns, "Issuer", issuer_name] = (owner, namespace_annotation, issuer_spec)
+        resources[ns, "Certificate", cert_name] = (owner, {**namespace_annotation, MANAGED_HTTPS_APPLICATION: app,
+                  "iori.pro-robotech.io/managed-route-id": route}, cert_spec)
+    seen = set()
+    for obj in items:
+        meta, kind = obj["metadata"], obj["kind"]
+        identity = (meta["namespace"], kind, meta["name"])
+        require(identity in resources, "unexpected or duplicate managed HTTPS certificate or issuer")
+        owner, annotations, spec = resources.pop(identity)
+        uid = meta.get("uid")
+        generation = meta.get("generation")
+        require(obj.get("apiVersion") == "cert-manager.io/v1" and not meta.get("deletionTimestamp")
+                and managed_https_uid(uid) and uid not in seen and uid not in (owner["uid"], annotations[MANAGED_HTTPS_NAMESPACE_UID])
+                and meta.get("ownerReferences") == [owner] and type(generation) is int and generation > 0,
+                "managed HTTPS certificate or issuer has an unexpected Kubernetes lifetime")
+        seen.add(uid)
+        observed_annotations = dict(meta.get("annotations", {}))
+        if kind == "Issuer":
+            require(managed_https_uid(observed_annotations.pop(MANAGED_HTTPS_ATTEMPT, None)),
+                    "managed HTTPS issuer has no owner attempt")
+        observed_spec = dict(obj["spec"])
+        if kind == "Certificate":
+            # Permit only the defaults already accepted by the native observer.
+            for field, default in (("isCA", False), ("encodeUsagesInRequest", True)):
+                if observed_spec.get(field) is default:
+                    observed_spec.pop(field)
+        require(observed_annotations == annotations and observed_spec == spec,
+                "managed HTTPS certificate or issuer differs from the exact route binding")
+        require(any(condition.get("type") == "Ready" and condition.get("status") == "True"
+                    and condition.get("observedGeneration") == generation for condition in obj.get("status", {}).get("conditions", [])),
+                "managed HTTPS certificate or issuer has no current Ready condition")
+    require(not resources, "missing managed HTTPS certificate or issuer for an expected route")
+
+
+def verify_installed_certificates(items, managed=None):
+    counts = {"prt-iori": 33, "prt-kaname": 10, "prt-openbao": 4, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
     issuers, references, leaves, outputs = set(), set(), set(), set()
+    system, dynamic = [], []
     for obj in items:
         meta, spec = obj["metadata"], obj["spec"]
         ns, name = meta["namespace"], meta["name"]
-        require(ns in counts, "unexpected namespace in certificate inventory")
+        if ns not in counts:
+            require(managed, "unexpected namespace in certificate inventory")
+            dynamic.append(obj)
+            continue
+        system.append(obj)
         require(any(c["type"] == "Ready" and c["status"] == "True" and
                     c.get("observedGeneration", meta["generation"]) == meta["generation"]
                     for c in obj.get("status", {}).get("conditions", [])),
@@ -862,20 +974,49 @@ def verify_installed_certificates(items):
             require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
             role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
-    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 58 and issuers == references,
+    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 59 and issuers == references,
             "unexpected certificate, output or issuer inventory")
-    require(len(items) == 116 and certificate_bindings_digest(items) == CERTIFICATE_BINDINGS_SHA256,
+    require(len(system) == 118 and certificate_bindings_digest(system) == CERTIFICATE_BINDINGS_SHA256,
             "installed certificate identities, signing roles or output names differ from the Kind package")
+    if managed:
+        verify_managed_https_certificates(dynamic, managed)
+    return system
 
 
 ADMISSION_SERVICE = "iori-controller-native-create"
 ADMISSION_SOURCE = "prt-iori/tls-iori-controller-admission-server"
+MANAGED_HTTPS_ADMISSION_PATH = "/validate/managed-https-create"
+MANAGED_HTTPS_ADMISSION_CONDITION = (
+    'request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" || '
+    "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') && "
+    "object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"
+)
+MANAGED_HTTPS_ADMISSION_RULES = [
+    {"operations": ["CREATE"], "apiGroups": [group], "apiVersions": ["*"], "resources": resources,
+     "scope": "Namespaced"}
+    for group, resources in (
+        ("", ["services"]), ("networking.k8s.io", ["networkpolicies"]), ("cert-manager.io", ["certificates"]),
+        ("gateway.envoyproxy.io", ["envoyproxies"]), ("gateway.networking.k8s.io", ["gateways", "httproutes"]),
+    )
+]
 ADMISSION_PATHS = {
     "MutatingWebhookConfiguration": {"/mutate"},
     "ValidatingWebhookConfiguration": {
         "/validate", "/validate/native-create", "/validate/native-update", "/validate/native-material-create",
+        MANAGED_HTTPS_ADMISSION_PATH,
     },
 }
+
+
+def verify_managed_https_admission_route(hook):
+    conditions = hook.get("matchConditions", [])
+    require(hook.get("name") == "managed-https-create.iori.pro-robotech.io" and hook.get("admissionReviewVersions") == ["v1"]
+            and hook.get("sideEffects") == "NoneOnDryRun" and hook.get("matchPolicy") == "Exact" and hook.get("timeoutSeconds") == 5
+            and hook.get("namespaceSelector", {}) == {} and hook.get("objectSelector", {}) == {}
+            and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and len(conditions) == 1
+            and conditions[0].get("name") == "controller-or-reserved-route-resource"
+            and " ".join(conditions[0].get("expression", "").split()) == MANAGED_HTTPS_ADMISSION_CONDITION,
+            "managed HTTPS admission route does not match the pinned CREATE rules and condition")
 
 
 def verify_admission_bundles(configs, root):
@@ -897,6 +1038,8 @@ def verify_admission_bundles(configs, root):
                     service.get("name") == ADMISSION_SERVICE and service.get("namespace") == "prt-iori" and
                     service.get("port") == 443 and path in remaining, "unexpected Iori webhook route or failure policy")
             remaining.remove(path)
+            if path == MANAGED_HTTPS_ADMISSION_PATH:
+                verify_managed_https_admission_route(hook)
             try:
                 bundle = base64.b64decode(client.get("caBundle", ""), validate=True)
             except (TypeError, ValueError) as error:
@@ -927,6 +1070,76 @@ def verify_admission_network(policy):
             policy.get("ingress") == [{"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
                                       "ports": [{"protocol": "TCP", "port": 9444}]}],
             "expected the Kind node /32 on the controller admission port only")
+
+
+# These are the exact policy specs rendered by the packaged Helm chart.
+MANAGED_HTTPS_ISSUER_POLICY_DIGESTS = {
+    "managed-https-issuer-account-reference.iori.pro-robotech.io": "3bb4d3c488f3b8f6caed16c0fb4aee7c7d7282de129143b0583b0c1e1d25ce87",
+    "managed-https-issuer-certificate-request.iori.pro-robotech.io": "7683d831e6107d7bc0b9b794080600a68e4c3c64fdfd903cce995d5f6f7eedbb",
+    "managed-https-issuer-certificate.iori.pro-robotech.io": "b90f9454c85ab7680455012c7e34b79425c1b9e64b28db091e647ff2123ad8e3",
+    "managed-https-issuer-issuers.iori.pro-robotech.io": "d2d85949c9f7f71f2023ac5b1cca55772e8966fbbbcf53cfe18bb52759143e92",
+    "managed-https-issuer-legacy-token.iori.pro-robotech.io": "d9f9658f97d755dd59494fcee69c955d8b7775248df59cafa4ccd8608b61afd0",
+    "managed-https-issuer-pod.iori.pro-robotech.io": "8d7dc2ed7440a4000fde72536b7cde31a7695aba94014a328bb76b440fbd13f2",
+    "managed-https-issuer-rolebindings.iori.pro-robotech.io": "ceeda9f5ecdc3f317ee2f59d8c1a7c8bc5fd4b88d7e89c077f31bffd6933fea7",
+    "managed-https-issuer-roles.iori.pro-robotech.io": "ea63e14afe3770abeeb6ed7c209d7805a13da490c1dd683a4b3d0ed406025388",
+    "managed-https-issuer-serviceaccounts.iori.pro-robotech.io": "1ab2633989ee3258f580b99a23e8ca5564fcea417a63f19d3043b2877782ab9d",
+    "managed-https-issuer-status.iori.pro-robotech.io": "d31031104d59143d12c544fa1800dc9f5dcac7f85017b7739f1ea1eb731c395a",
+    "managed-https-issuer-token.iori.pro-robotech.io": "f2b30fbc2fd578fa10ba579f66e90b1b12861cef560ad1dd7c89b5e1d087d807",
+}
+
+
+def managed_https_issuer_admission_digest(spec):
+    """Normalize the v1 admission API defaults before comparing chart content."""
+    spec = spec.copy()
+    for key in ("matchConstraints", "matchResources"):
+        if key not in spec:
+            continue
+        match = {k: v for k, v in spec[key].items() if (k, v) not in (
+            ("matchPolicy", "Equivalent"), ("namespaceSelector", {}), ("objectSelector", {}),
+        )}
+        for field in ("resourceRules", "excludeResourceRules"):
+            if field in match:
+                match[field] = [{k: v for k, v in rule.items() if (k, v) != ("scope", "*")} for rule in match[field]]
+        if not match and key == "matchResources":
+            del spec[key]
+        else:
+            spec[key] = match
+    return hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def verify_managed_https_issuer_admission(runner):
+    expected = MANAGED_HTTPS_ISSUER_POLICY_DIGESTS
+    for kind in ("ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"):
+        resource = "validatingadmissionpolicies" if kind == "ValidatingAdmissionPolicy" else "validatingadmissionpolicybindings"
+        items = runner.read_kube("get", resource + ".admissionregistration.k8s.io", *sorted(expected))["items"]
+        names = set()
+        for item in items:
+            meta = item["metadata"]
+            name = meta.get("name")
+            labels, annotations = meta.get("labels", {}), meta.get("annotations", {})
+            require(item.get("apiVersion") == "admissionregistration.k8s.io/v1" and item.get("kind") == kind
+                    and name in expected and name not in names and managed_https_uid(meta.get("uid"))
+                    and not meta.get("deletionTimestamp") and not meta.get("namespace")
+                    and labels.get("app.kubernetes.io/managed-by") == "Helm"
+                    and annotations.get("meta.helm.sh/release-name") == "managed-https-issuer"
+                    and annotations.get("meta.helm.sh/release-namespace") == "prt-openbao",
+                    "unexpected managed HTTPS issuer admission object")
+            names.add(name)
+            spec = item["spec"]
+            if kind == "ValidatingAdmissionPolicyBinding":
+                binding = {"policyName": name, "validationActions": ["Deny"]}
+                require(managed_https_issuer_admission_digest(spec) == managed_https_issuer_admission_digest(binding),
+                        "managed HTTPS issuer admission binding differs from the packaged chart " + name)
+                continue
+            require(managed_https_issuer_admission_digest(spec) == expected[name],
+                    "managed HTTPS issuer admission policy differs from the packaged chart " + name)
+            status = item.get("status", {})
+            type_checking = status.get("typeChecking")
+            generation = meta.get("generation", 0)
+            require(generation > 0 and status.get("observedGeneration") == generation
+                    and isinstance(type_checking, dict) and not type_checking.get("expressionWarnings"),
+                    "managed HTTPS issuer admission policy lacks a current clean type check " + name)
+        require(names == set(expected), "missing managed HTTPS issuer admission objects")
 
 
 def verify_admission_transport(runner):
@@ -1146,26 +1359,33 @@ class Acceptance:
                     break
                 time.sleep(min(2, seconds_left(deadline, "timed out waiting for installation Job " + identity)))
 
-    def run(self, context, client, registry, scenario="worker"):
+    def run(self, context, client, registry, scenario="worker", managed_https_routes=()):
         self.scenario = scenario
         self.kubectl = ("kubectl", "--context", context)
         self.registry = registry
         self.phase("verify the isolated Kind context")
         current = output("kubectl", "config", "current-context").rstrip(b"\r\n")
         require(current == context.encode(), "requested context differs from kubectl current-context")
-        self.phase("verify all 43 installed Helm releases")
+        self.phase("verify all 44 installed Helm releases")
         releases = json.loads(output("helm", "--kube-context", context, "list", "-A", "-o", "json"))
         expected = {(namespace, name, "deployed") for namespace, names in RELEASES.items() for name in names}
         actual = {(release["namespace"], release["name"], release["status"]) for release in releases}
-        require(len(releases) == 43 and actual == expected, "expected release inventory is not deployed")
+        require(len(releases) == 44 and actual == expected, "expected release inventory is not deployed")
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
         self.phase("verify seven completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
-        self.phase("verify 58 ready certificates and issuers, including 33 in prt-iori")
-        verify_installed_certificates(self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"])
+        self.phase("verify 59 ready certificates and issuers, including 33 in prt-iori")
+        certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
+        if managed_https_routes:
+            managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)
+            verify_installed_certificates(certificates, managed)
+        else:
+            verify_installed_certificates(certificates)
 
-        self.phase("verify cert-manager injection on all five admission routes and server-only TLS")
+        self.phase("verify cert-manager injection on all six admission routes and server-only TLS")
         verify_admission_transport(self)
+        self.phase("verify the installed managed HTTPS issuer admission policies and Deny bindings")
+        verify_managed_https_issuer_admission(self)
         with ExitStack() as stack:
             self.phase("start loopback forwards to admin and public Envoy")
             admin = (self.kubectl, "prt-iori", "pod/iori-admin-0")
@@ -1887,6 +2107,9 @@ def arguments():
     parser.add_argument("--scenario", choices=("worker", "web", "promote", "catalog", "web-update", "account-replay"),
                         default="worker", help="fresh user trial with bindings and rollback, private web, promotion, "
                         "Vault catalog, web update with rollback, or two-account deployment replay and isolation")
+    parser.add_argument("--managed-https-route", action="append", default=[],
+                        metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
+                        help="explicitly expected existing Kind managed HTTPS route, repeatable")
     args = parser.parse_args()
     require(re.fullmatch(r"kind-[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", args.context),
             "--context must name an isolated kind cluster")
@@ -1903,7 +2126,9 @@ def arguments():
     client = package / "bin" / "iori"
     require((package / "SHA256SUMS").is_file() and client.is_file() and client.resolve() == client
             and os.access(client, os.X_OK), "--package must contain its executable bin/iori and SHA256SUMS")
-    return args.context, client, args.registry, args.scenario
+    for route in args.managed_https_route:
+        managed_https_address(route)
+    return args.context, client, args.registry, args.scenario, tuple(args.managed_https_route)
 
 
 def main():

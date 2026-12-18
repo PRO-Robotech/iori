@@ -547,5 +547,14 @@ prt-openbao:
         - openbao
         - openbao.prt-openbao.svc
         - openbao.prt-openbao.svc.cluster.local
+    managed-https-issuer-server:
+      certificateName: tls-iori-managed-https-issuer-server
+      secretName: tls-iori-managed-https-issuer-server
+      authority: backend-servers
+      usage: server auth
+      dnsNames:
+        - iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local
+      uris:
+        - spiffe://iori-kind.local/owners/iori-managed-https-issuer
   peerTrust:
     - kaname-server

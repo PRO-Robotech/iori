@@ -279,6 +279,8 @@ class InstallationWorkloadTests(unittest.TestCase):
             for resource in resources:
                 self.assertEqual(by_resource[group, resource]["verbs"], ["get", "create"])
         self.assertEqual(by_resource["gateway.networking.k8s.io", "gatewayclasses"]["resourceNames"], ["fixture-envoy"])
+        self.assertEqual(by_resource["", "pods"]["verbs"], ["list", "watch"])
+        self.assertEqual(by_resource["discovery.k8s.io", "endpointslices"]["verbs"], ["list", "watch"])
         self.assertEqual(by_resource["cert-manager.io", "issuers"]["verbs"], ["get"])
         self.assertEqual(by_resource["cert-manager.io", "certificaterequests"]["verbs"], ["get"])
         self.assertNotIn(("", "secrets"), by_resource)

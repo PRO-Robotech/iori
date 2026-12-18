@@ -60,6 +60,57 @@ def installed_profile():
     return items
 
 
+class ManagedHTTPSIssuerAdmissionTest(unittest.TestCase):
+    def setUp(self):
+        self.name = "managed-https-issuer-token.iori.pro-robotech.io"
+        chart_spec = {"failurePolicy": "Fail", "matchConstraints": {
+            "resourceRules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"],
+                               "resources": ["serviceaccounts/token"]}],
+        }, "validations": [{"expression": "request.userInfo.username == 'cert-manager'"}]}
+        live_spec = deepcopy(chart_spec)
+        live_spec["matchConstraints"].update(matchPolicy="Equivalent", namespaceSelector={}, objectSelector={})
+        live_spec["matchConstraints"]["resourceRules"][0]["scope"] = "*"
+        meta = {"name": self.name, "uid": "00000000-0000-4000-8000-000000000011", "generation": 2,
+                "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                "annotations": {"meta.helm.sh/release-name": "managed-https-issuer",
+                                "meta.helm.sh/release-namespace": "prt-openbao"}}
+        api_version = "admissionregistration.k8s.io/v1"
+        self.policy = {"kind": "ValidatingAdmissionPolicy", "apiVersion": api_version, "metadata": meta,
+                       "spec": live_spec, "status": {"observedGeneration": 2, "typeChecking": {}}}
+        self.binding = {"kind": "ValidatingAdmissionPolicyBinding", "apiVersion": api_version,
+                        "metadata": {**deepcopy(meta), "uid": "00000000-0000-4000-8000-000000000012"},
+                        "spec": {"policyName": self.name, "validationActions": ["Deny"]}}
+        pinned = {self.name: acceptance.managed_https_issuer_admission_digest(chart_spec)}
+        overlay = patch.object(acceptance, "MANAGED_HTTPS_ISSUER_POLICY_DIGESTS", pinned)
+        overlay.start()
+        self.addCleanup(overlay.stop)
+
+    def test_reads_only_enrolled_policy_and_binding(self):
+        read = Mock(side_effect=[{"items": [self.policy]}, {"items": [self.binding]}])
+        acceptance.verify_managed_https_issuer_admission(SimpleNamespace(read_kube=read))
+        self.assertEqual(read.call_args_list, [
+            call("get", "validatingadmissionpolicies.admissionregistration.k8s.io", self.name),
+            call("get", "validatingadmissionpolicybindings.admissionregistration.k8s.io", self.name),
+        ])
+
+    def test_rejects_changed_or_unobserved_policy_and_weaker_bindings(self):
+        for change in (
+            lambda p, b: p["spec"]["validations"][0].update(expression="true"),
+            lambda p, b: p["spec"]["matchConstraints"].update(namespaceSelector={"matchLabels": {"exempt": "true"}}),
+            lambda p, b: p["status"].update(observedGeneration=1),
+            lambda p, b: p["status"].pop("typeChecking"),
+            lambda p, b: p["status"]["typeChecking"].update(expressionWarnings=[{"warning": "undefined field"}]),
+            lambda p, b: b["spec"].update(validationActions=["Warn"]),
+            lambda p, b: b["spec"].update(matchResources={"namespaceSelector": {"matchLabels": {"restrict": "true"}}}),
+            lambda p, b: b["metadata"]["annotations"].update({"meta.helm.sh/release-name": "foreign"}),
+        ):
+            policy, binding = deepcopy(self.policy), deepcopy(self.binding)
+            change(policy, binding)
+            read = Mock(side_effect=[{"items": [policy]}, {"items": [binding]}])
+            with self.subTest(change=change), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_managed_https_issuer_admission(SimpleNamespace(read_kube=read))
+
+
 class AdmissionTransportTest(unittest.TestCase):
     def setUp(self):
         self.root = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
@@ -69,7 +120,8 @@ class AdmissionTransportTest(unittest.TestCase):
         for kind, paths in (
             ("MutatingWebhookConfiguration", ["/mutate"]),
             ("ValidatingWebhookConfiguration", ["/validate", "/validate/native-create",
-                                                  "/validate/native-update", "/validate/native-material-create"]),
+                                                  "/validate/native-update", "/validate/native-material-create",
+                                                  "/validate/managed-https-create"]),
         ):
             self.configs.append({
                 "kind": kind, "metadata": {"name": self.name, "annotations": {
@@ -78,6 +130,52 @@ class AdmissionTransportTest(unittest.TestCase):
                     "service": {"name": self.name, "namespace": "prt-iori", "port": 443, "path": path},
                     "caBundle": base64.b64encode(self.root.encode()).decode()}} for path in paths],
             })
+
+        self.managed = self.configs[1]["webhooks"][-1]
+        self.managed.update({
+            "name": "managed-https-create.iori.pro-robotech.io", "admissionReviewVersions": ["v1"],
+            "sideEffects": "NoneOnDryRun", "matchPolicy": "Exact", "timeoutSeconds": 5,
+            "namespaceSelector": {}, "objectSelector": {},
+            "matchConditions": [{"name": "controller-or-reserved-route-resource", "expression":
+                'request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" || '
+                "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&\n"
+                " object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"}],
+            "rules": [
+                {"operations": ["CREATE"], "apiGroups": [group], "apiVersions": ["*"], "resources": resources,
+                 "scope": "Namespaced"}
+                for group, resources in (("", ["services"]), ("networking.k8s.io", ["networkpolicies"]),
+                    ("cert-manager.io", ["certificates"]), ("gateway.envoyproxy.io", ["envoyproxies"]),
+                    ("gateway.networking.k8s.io", ["gateways", "httproutes"]))
+            ],
+        })
+
+    def test_managed_https_route_requires_exact_rules_and_selector(self):
+        acceptance.verify_admission_bundles(self.configs, self.root)
+        for mutate in (
+            lambda hook: hook.update(name="foreign.iori.pro-robotech.io"),
+            lambda hook: hook.update(admissionReviewVersions=["v1beta1"]),
+            lambda hook: hook.update(sideEffects="None"),
+            lambda hook: hook.update(matchPolicy="Equivalent"),
+            lambda hook: hook.update(timeoutSeconds=6),
+            lambda hook: hook.update(namespaceSelector={"matchLabels": {"skip": "true"}}),
+            lambda hook: hook.update(objectSelector={"matchLabels": {"skip": "true"}}),
+            lambda hook: hook["matchConditions"][0].update(expression="true"),
+            lambda hook: hook["matchConditions"][0].update(name="unexpected-condition"),
+            lambda hook: hook["rules"].pop(),
+            lambda hook: hook["rules"][0].update(operations=["CREATE", "UPDATE"]),
+            lambda hook: hook["rules"][2].update(apiVersions=["v1"]),
+            lambda hook: hook["rules"][-1].update(resources=["gateways"]),
+        ):
+            altered = deepcopy(self.configs)
+            mutate(altered[1]["webhooks"][-1])
+            with self.subTest(mutate=mutate), self.assertRaisesRegex(acceptance.AcceptanceFailure, "pinned CREATE rules"):
+                acceptance.verify_admission_bundles(altered, self.root)
+
+    def test_managed_https_route_must_be_registered_on_validating_webhook(self):
+        altered = deepcopy(self.configs)
+        altered[0]["webhooks"].append(altered[1]["webhooks"].pop())
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected Iori webhook route"):
+            acceptance.verify_admission_bundles(altered, self.root)
 
     def test_requires_injected_root_and_exact_service_for_each_path(self):
         acceptance.verify_admission_bundles(self.configs, self.root)
@@ -134,9 +232,121 @@ class AdmissionTransportTest(unittest.TestCase):
             acceptance.verify_admission_control_plane([pod], [])
 
 
+def managed_https_profile():
+    account, project, app, env = "acc" + "1" * 17, "prj" + "2" * 17, "iap-" + "3" * 17, "ien-" + "4" * 17
+    route = "iori-web-6b771112c5754e97d1ad9f94a5f0b6aa"
+    namespace_uid = "00000000-0000-4000-8000-000000000001"
+    deployment_uid = "00000000-0000-4000-8000-000000000002"
+    ca = "-----BEGIN CERTIFICATE-----\nY2E=\n-----END CERTIFICATE-----\n"
+    documents = {
+        ("configmap", "openbao-ca", "-n", "prt-openbao"):
+            {"metadata": {"name": "openbao-ca", "namespace": "prt-openbao",
+                          "labels": {"app.kubernetes.io/managed-by": "Helm"},
+                          "annotations": {"meta.helm.sh/release-name": "openbao-materials",
+                                          "meta.helm.sh/release-namespace": "prt-openbao"}},
+             "immutable": True, "data": {"ca.crt": ca}},
+        ("configmap", "openbao-pki", "-n", "prt-openbao"):
+            {"metadata": {"name": "openbao-pki", "namespace": "prt-openbao"},
+             "immutable": True, "data": {"openbao-server.ca.crt": ca}},
+        ("namespace", account): {"apiVersion": "v1", "kind": "Namespace", "status": {"phase": "Active"},
+                                  "metadata": {"name": account, "uid": namespace_uid}},
+        ("deployment", env, "-n", account): {"apiVersion": "apps/v1", "kind": "Deployment",
+            "metadata": {"name": env, "namespace": account, "uid": deployment_uid},
+            "spec": {"template": {"spec": {"serviceAccountName": app}},
+                     "selector": {"matchLabels": {"iori.pro-robotech.io/environment-id": env}}}},
+    }
+    common = {"namespace": account, "generation": 1,
+              "ownerReferences": [{"apiVersion": "apps/v1", "kind": "Deployment", "name": env, "uid": deployment_uid}]}
+    status = {"conditions": [{"type": "Ready", "status": "True", "observedGeneration": 1}]}
+    ns_annotations = {"iori.pro-robotech.io/route-namespace-uid": namespace_uid}
+    issuer = {"apiVersion": "cert-manager.io/v1", "kind": "Issuer", "status": status,
+              "metadata": dict(common, name="bao-" + route, uid="00000000-0000-4000-8000-000000000003", annotations={
+                  **ns_annotations, "iori.pro-robotech.io/route-issuer-attempt": "00000000-0000-4000-8000-000000000004"}),
+              "spec": {"vault": {"server": "https://openbao.prt-openbao.svc.cluster.local:8200", "namespace": "iori-managed-https",
+                        "path": f"pki-managed-https/sign/{account}-{route}", "caBundle": base64.b64encode(ca.encode()).decode(),
+                        "auth": {"kubernetes": {"mountPath": "/v1/auth/k8s-managed-https", "role": "bao-" + route,
+                                                "serviceAccountRef": {"name": route}}}}}}
+    certificate_name = route + "-tls"
+    certificate = {"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "status": status,
+                   "metadata": dict(common, name=certificate_name, uid="00000000-0000-4000-8000-000000000005", annotations={
+                       **ns_annotations, "iori.pro-robotech.io/managed-route-id": route, "iori.pro-robotech.io/application-id": app}),
+                   "spec": {"dnsNames": [f"{route}.prt-envoy.svc.cluster.local"], "secretName": certificate_name,
+                            "issuerRef": {"group": "cert-manager.io", "kind": "Issuer", "name": "bao-" + route},
+                            "duration": "24h0m0s", "renewBefore": "8h0m0s", "revisionHistoryLimit": 3,
+                            "privateKey": {"algorithm": "ECDSA", "size": 256, "encoding": "PKCS8", "rotationPolicy": "Always"},
+                            "usages": ["digital signature", "server auth"], "isCA": False, "encodeUsagesInRequest": True}}
+    return "/".join((account, project, app, env)), documents, (issuer, certificate)
+
+
 class CertificateInventoryTest(unittest.TestCase):
     def setUp(self):
         self.items = installed_profile()
+
+    def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
+        system = acceptance.verify_installed_certificates(self.items)
+        leaves = [obj for obj in system if obj["kind"] == "Certificate"]
+        self.assertEqual(len(leaves), 59)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 33)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 4)
+        name = "tls-iori-managed-https-issuer-server"
+        leaf, = (obj for obj in leaves if obj["metadata"]["name"] == name)
+        self.assertEqual(leaf["metadata"]["namespace"], "prt-openbao")
+        self.assertEqual(leaf["spec"]["secretName"], name)
+        self.assertEqual(leaf["spec"]["usages"], ["digital signature", "server auth"])
+        self.assertEqual(leaf["spec"]["dnsNames"], ["iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local"])
+        self.assertEqual(leaf["spec"]["uris"], ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"])
+
+    def test_separates_only_the_exact_expected_managed_pair(self):
+        target, documents, pair = managed_https_profile()
+        expected = acceptance.expected_managed_https_certificates(lambda *args: documents[args], [target])
+        self.assertEqual(acceptance.verify_installed_certificates([*pair, *self.items], expected), self.items)
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "unexpected namespace"):
+            acceptance.verify_installed_certificates([*self.items, *pair])
+        for dynamic in ([], list(pair[:1]), [*pair, pair[0]], [*pair, pair[1]]):
+            with self.subTest(dynamic=len(dynamic)), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates([*self.items, *dynamic], expected)
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_installed_certificates([*self.items[:-2], *pair], expected)
+
+    def test_rejects_foreign_managed_route_metadata_signing_path_and_ca(self):
+        target, documents, pair = managed_https_profile()
+        expected = acceptance.expected_managed_https_certificates(lambda *args: documents[args], [target])
+        for alter in (
+            lambda i, c: i["metadata"].update(namespace="acc" + "7" * 17),
+            lambda i, c: i["metadata"].update(name="bao-different"),
+            lambda i, c: i["metadata"].update(ownerReferences=[]),
+            lambda i, c: i["metadata"]["annotations"].pop("iori.pro-robotech.io/route-issuer-attempt"),
+            lambda i, c: i["spec"]["vault"].update(path="pki-managed-https/sign/foreign"),
+            lambda i, c: i["spec"]["vault"].update(namespace="default"),
+            lambda i, c: i["spec"]["vault"].update(caBundle="Zm9yZWlnbg=="),
+            lambda i, c: i["spec"]["vault"]["auth"]["kubernetes"].update(mountPath="/v1/auth/k8s-kind"),
+            lambda i, c: i["spec"]["vault"]["auth"]["kubernetes"]["serviceAccountRef"].update(name="foreign"),
+            lambda i, c: c["metadata"]["annotations"].update({"iori.pro-robotech.io/route-namespace-uid": i["metadata"]["uid"]}),
+            lambda i, c: c["spec"]["issuerRef"].update(kind="ClusterIssuer"),
+            lambda i, c: c["spec"].update(isCA=True),
+            lambda i, c: c["spec"]["dnsNames"].append("foreign.prt-envoy.svc.cluster.local"),
+            lambda i, c: c["status"]["conditions"][0].update(observedGeneration=0),
+        ):
+            changed = tuple(deepcopy(obj) for obj in pair)
+            alter(*changed)
+            with self.subTest(alter=alter), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_installed_certificates([*self.items, *changed], expected)
+
+    def test_rejects_unverified_ca_and_foreign_workload_lifetimes(self):
+        target, documents, _ = managed_https_profile()
+        for key, alter in (
+            (("configmap", "openbao-ca", "-n", "prt-openbao"), lambda obj: obj.update(immutable=False)),
+            (("configmap", "openbao-pki", "-n", "prt-openbao"), lambda obj: obj["data"].update({"openbao-server.ca.crt": "other"})),
+            (next(key for key in documents if key[0] == "namespace"), lambda obj: obj["status"].update(phase="Terminating")),
+            (next(key for key in documents if key[0] == "deployment"),
+             lambda obj: obj["spec"]["template"]["spec"].update(serviceAccountName="foreign")),
+        ):
+            changed = deepcopy(documents)
+            alter(changed[key])
+            with self.subTest(read=key), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.expected_managed_https_certificates(lambda *args: changed[args], [target])
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "duplicate"):
+            acceptance.expected_managed_https_certificates(lambda *args: documents[args], [target, target])
 
     def test_permutations_and_guessed_names_do_not_authenticate_a_component(self):
         leaves = [item for item in self.items if item["kind"] == "Certificate" and
@@ -1700,7 +1910,7 @@ class AcceptanceInputTest(unittest.TestCase):
                 "--registry", "192.0.2.1:5050"]
         with patch.object(Path, "is_file", return_value=True), patch.object(os, "access", return_value=True):
             with patch.object(sys, "argv", argv):
-                self.assertEqual(acceptance.arguments()[-1], "worker")
+                self.assertEqual(acceptance.arguments()[3], "worker")
             with patch.object(sys, "argv", [*argv, "--scenario", "account-replay"]):
                 args = acceptance.arguments()
         runner = acceptance.Acceptance()
@@ -1717,6 +1927,7 @@ class AcceptanceInputTest(unittest.TestCase):
             patch.object(acceptance, "output", checks.output),
             patch.object(acceptance, "verify_installed_certificates", checks.certificates),
             patch.object(acceptance, "verify_admission_transport", checks.admission),
+            patch.object(acceptance, "verify_managed_https_issuer_admission", checks.issuer_admission),
             patch.object(acceptance, "port_forward", checks.forward),
         ):
             runner.run(*args)
@@ -1730,6 +1941,7 @@ class AcceptanceInputTest(unittest.TestCase):
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([]),
             call.admission(runner),
+            call.issuer_admission(runner),
             call.forward(kubectl, "prt-iori", "pod/iori-admin-0", 17240),
             call.forward(kubectl, "prt-iori", "pod/iori-admin-0", callback, callback),
             call.forward(kubectl, "prt-envoy", "svc/public-gw-envoy", 443),

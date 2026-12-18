@@ -45,6 +45,15 @@ accountTemplate:
     identityTokenFile: /var/run/iori/kubernetes/identity-token
     deploymentTokenFile: /var/run/iori/kubernetes/deployment-token
     nativeAdmission:
+      managedHTTPS:
+        gatewayClass: {name: envoy}
+        certificateRequester: {namespace: prt-cert-manager, name: cert-manager}
+        controllerName: gateway.envoyproxy.io/prt-envoy
+        envoyNamespace: prt-envoy
+        clusterDomain: cluster.local
+        vaultOrigin: https://openbao.prt-openbao.svc.cluster.local:8200
+        vaultPkiMount: pki-managed-https
+        vaultAuthMount: /v1/auth/k8s-managed-https
       listen:
         address: :9444
         certificateFile: /var/run/iori/controller/native-admission.crt

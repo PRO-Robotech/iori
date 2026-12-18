@@ -77,10 +77,11 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 			t.Errorf("unexpected key rotation policy for %s", role.name)
 		}
 		expectedSecret := map[string]string{
-			"cnpg-webhook":      "cnpg-webhook-cert",
-			"victoria-webhook":  "iori-victoria-operator-validation",
-			"kyverno-admission": "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair",
-			"kyverno-cleanup":   "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair",
+			"managed-https-issuer-server": "tls-iori-managed-https-issuer-server",
+			"cnpg-webhook":                "cnpg-webhook-cert",
+			"victoria-webhook":            "iori-victoria-operator-validation",
+			"kyverno-admission":           "iori-kyverno-svc.prt-kyverno.svc.kyverno-tls-pair",
+			"kyverno-cleanup":             "kyverno-cleanup-controller.prt-kyverno.svc.kyverno-tls-pair",
 		}[role.name]
 		if role.dualTLS {
 			expectedSecret = role.name

@@ -1,0 +1,125 @@
+{{- $statusPolicy := "managed-https-issuer-status.iori.pro-robotech.io" -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $statusPolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [UPDATE]
+        resources: [issuers/status]
+        scope: Namespaced
+  matchConditions:
+    - name: managed-issuer
+      expression: request.name.startsWith('bao-iori-web-')
+  validations:
+    - expression: request.userInfo.username == {{ include "managed-https-issuer.certManagerUser" . | toJson }}
+      message: Only the installed cert-manager controller may report managed Issuer status
+---
+{{ include "managed-https-issuer.binding" $statusPolicy }}
+---
+{{- $refPolicy := "managed-https-issuer-account-reference.iori.pro-robotech.io" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $refPolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [issuers, clusterissuers]
+  validations:
+    - expression: >-
+        request.resource.resource != 'clusterissuers' ||
+        !{{ include "managed-https-issuer.reservedName" (dict "object" "object" "prefix" "bao-iori-web-") }}
+      message: Managed HTTPS issuer names are reserved for namespaced Issuers
+    - expression: >-
+        !(has(object.spec.vault) && has(object.spec.vault.auth) && (
+          (has(object.spec.vault.auth.kubernetes) && has(object.spec.vault.auth.kubernetes.serviceAccountRef) &&
+           object.spec.vault.auth.kubernetes.serviceAccountRef.name.startsWith('iori-web-')) ||
+          (has(object.spec.vault.auth.aws) && has(object.spec.vault.auth.aws.serviceAccountRef) &&
+           object.spec.vault.auth.aws.serviceAccountRef.name.startsWith('iori-web-'))
+        )) || (
+          request.resource.resource == 'issuers' && object.metadata.name.matches('^bao-iori-web-[a-f0-9]{32}$') &&
+          request.userInfo.username == {{ include "managed-https-issuer.ownerUser" . | toJson }}
+        )
+      message: Only a namespaced managed Issuer may request the route ServiceAccount identity
+---
+{{ include "managed-https-issuer.binding" $refPolicy }}
+---
+{{- $certificatePolicy := "managed-https-issuer-certificate.iori.pro-robotech.io" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $certificatePolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [certificates]
+        scope: Namespaced
+  matchConditions:
+    - name: managed-certificate-or-issuer
+      expression: >-
+        {{ include "managed-https-issuer.routeIssuerRef" "object" }} ||
+        {{ include "managed-https-issuer.routeIssuerRef" "oldObject" }} ||
+        {{ include "managed-https-issuer.reservedName" (dict "object" "object" "prefix" "iori-web-") }} ||
+        {{ include "managed-https-issuer.reservedName" (dict "object" "oldObject" "prefix" "iori-web-") }} ||
+        (has(object.spec) && has(object.spec.secretName) && object.spec.secretName.startsWith('iori-web-')) ||
+        (oldObject != null && has(oldObject.spec) && has(oldObject.spec.secretName) && oldObject.spec.secretName.startsWith('iori-web-'))
+  validations:
+    - expression: >-
+        request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
+        has(object.spec.issuerRef) && object.spec.issuerRef.name.matches('^bao-iori-web-[a-f0-9]{32}$') &&
+        object.spec.issuerRef.kind == 'Issuer' && object.spec.issuerRef.group == 'cert-manager.io' &&
+        object.metadata.name == object.spec.issuerRef.name.substring(4) + '-tls' &&
+        object.spec.secretName == object.metadata.name &&
+        (!has(object.spec.isCA) || !object.spec.isCA) && size(object.spec.dnsNames) == 1 &&
+        (request.userInfo.username == 'system:serviceaccount:prt-iori:iori-controller' ||
+         (request.operation == 'UPDATE' && request.userInfo.username == {{ include "managed-https-issuer.certManagerUser" . | toJson }} &&
+          object.spec == oldObject.spec))
+      message: Only the Iori assignment controller may declare a Certificate for a managed route Issuer
+---
+{{ include "managed-https-issuer.binding" $certificatePolicy }}
+---
+{{- $requestPolicy := "managed-https-issuer-certificate-request.iori.pro-robotech.io" }}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $requestPolicy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [cert-manager.io]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [certificaterequests]
+        scope: Namespaced
+  matchConditions:
+    - name: managed-issuer-reference
+      expression: >-
+        {{ include "managed-https-issuer.routeIssuerRef" "object" }} || {{ include "managed-https-issuer.routeIssuerRef" "oldObject" }}
+  validations:
+    - expression: >-
+        request.userInfo.username == {{ include "managed-https-issuer.certManagerUser" . | toJson }} &&
+        request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
+        object.spec.issuerRef.name.matches('^bao-iori-web-[a-f0-9]{32}$') &&
+        object.spec.issuerRef.kind == 'Issuer' && object.spec.issuerRef.group == 'cert-manager.io' &&
+        (!has(object.spec.isCA) || !object.spec.isCA) &&
+        has(object.metadata.ownerReferences) && object.metadata.ownerReferences.exists(ref,
+          ref.apiVersion == 'cert-manager.io/v1' && ref.kind == 'Certificate' &&
+          ref.name == object.spec.issuerRef.name.substring(4) + '-tls') &&
+        (request.operation != 'UPDATE' || object.spec == oldObject.spec)
+      message: Managed certificate requests must originate from the cert-manager controller and the matching route Certificate
+---
+{{ include "managed-https-issuer.binding" $requestPolicy }}

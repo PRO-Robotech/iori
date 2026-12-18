@@ -308,6 +308,28 @@ spec:
   {{- end }}
   egress:
     {{- $egress | toYaml | nindent 4 }}
+    {{- if $managedHTTPS }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-openbao}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: iori-managed-https-issuer-owner
+              app.kubernetes.io/instance: iori-managed-https-issuer-owner
+      ports: [{protocol: TCP, port: 8443}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: {{ $managedHTTPS.envoyNamespace | quote }}}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: proxy
+              app.kubernetes.io/managed-by: envoy-gateway
+              app.kubernetes.io/name: envoy
+            matchExpressions:
+              - {key: gateway.envoyproxy.io/owning-gateway-namespace, operator: Exists}
+              - {key: gateway.envoyproxy.io/owning-gateway-namespace, operator: NotIn, values: [prt-iori, prt-envoy]}
+      ports: [{protocol: TCP, port: 10443}]
+    {{- end }}
     - to:
         - ipBlock: {cidr: {{ $kubePeer.cidr | quote }}}
       ports: [{protocol: TCP, port: {{ int $kubePeer.port }}}]
@@ -510,6 +532,8 @@ rules:
   - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
   {{- end }}
   {{- if $managedHTTPS }}
+  - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
+  - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
   - {apiGroups: [""], resources: [services], verbs: [get, create]}
   - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [get, create]}
   - {apiGroups: [cert-manager.io], resources: [certificates], verbs: [get, create]}
@@ -1062,7 +1086,22 @@ spec:
   {{- end -}}
   {{- $_ := set $config $key $path -}}
 {{- end -}}
-{{- $routeCA := include "iori.assignmentExternalTrust" (dict "root" .root "purpose" "managedHTTPS"
-    "profile" (dict "externalPeerTrust" (dict "managedHTTPS" $trust))) -}}
-{{- dict "auditMount" $auditMount "auditClaim" $claim "routeCA" $routeCA "gatewayClass" $class | mustToJson -}}
+{{- $routeCA := "" -}}
+{{- if (.root.Values.kindApplication | default dict).enabled -}}
+  {{- if or (not (deepEqual $trust (dict "configMap" "bao-certificates-trust" "key" "root.crt"))) $claim
+            (ne $envoy "prt-envoy") (ne $cluster "cluster.local") $external (ne $controller "gateway.envoyproxy.io/prt-envoy")
+            (ne $class "envoy") (ne $saNamespace "prt-cert-manager") (ne $sa "cert-manager")
+            (ne $vault "https://openbao.prt-openbao.svc.cluster.local:8200") -}}
+    {{- fail "Kind managed HTTPS requires the installed Envoy, OpenBao trust root, cert-manager and private creation witness" -}}
+  {{- end -}}
+  {{- $bundle := include "iori.kindPublicConfig" (dict "namespace" "prt-iori" "name" "bao-certificates-trust" "release" "bao-certificates") | mustFromJson -}}
+  {{- $routeCA = get $bundle "root.crt" -}}
+  {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
+    {{- fail "Kind managed HTTPS requires the OpenBao signing root in bao-certificates-trust/root.crt" -}}
+  {{- end -}}
+{{- else -}}
+  {{- $routeCA = include "iori.assignmentExternalTrust" (dict "root" .root "purpose" "managedHTTPS"
+      "profile" (dict "externalPeerTrust" (dict "managedHTTPS" $trust))) -}}
+{{- end -}}
+{{- dict "auditMount" $auditMount "auditClaim" $claim "routeCA" $routeCA "gatewayClass" $class "envoyNamespace" $envoy | mustToJson -}}
 {{- end -}}

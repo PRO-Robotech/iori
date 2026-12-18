@@ -20,7 +20,9 @@ import proxy as fixture
 from bao_materials import SIGNING_PIN_ROLES, WAL_PIN_ROLES
 from proxy import KANAME, OPENBAO, PROJECTION_RECEIPT as PROFILE, projection_jwt_inputs
 from cnpg_mtls import CNPGMutualTLS, PREREQUISITES, RELEASE as POSTGRES
-from controller_installation_workload import NATIVE_CERTIFICATE, NATIVE_LISTEN, NATIVE_SERVICE
+from controller_installation_workload import (
+    CERT_MANAGER_UID, GATEWAY_CLASS_UID, NATIVE_CERTIFICATE, NATIVE_LISTEN, NATIVE_SERVICE,
+)
 from cold_install_values import OPENBAO_CA, install_openbao_ca
 
 
@@ -149,6 +151,18 @@ class BaoInstallTests(CNPGMutualTLS):
         self.install_wal_placement(database["Cluster", POSTGRES])
 
     def install_public_identity(self):
+        group = "gateway.networking.k8s.io/v1"
+        self.server.documents[f"/apis/{group}"]["resources"].extend(fixture.discovery(group, [
+            ("gatewayclasses", "GatewayClass", False),
+        ])["resources"])
+        self.server.documents[f"/apis/{group}/gatewayclasses/envoy"] = {
+            "apiVersion": group, "kind": "GatewayClass", "metadata": {"name": "envoy", "uid": GATEWAY_CLASS_UID},
+            "spec": {"controllerName": "gateway.envoyproxy.io/prt-envoy"},
+        }
+        self.server.documents["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID},
+        }
         selection = {"module": "iori-controller-installation", "accountId": "acc1a18042d81fb438d6",
                      "serviceAccountName": "kacho-iori-controller",
                      "audience": "https://iori-api-private.prt-iori.svc.cluster.local:9443"}
@@ -219,7 +233,7 @@ class BaoInstallTests(CNPGMutualTLS):
         self.public_map(OPENBAO_NAMESPACE, "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", jwt, annotations)
         self.public_map(NAMESPACE, "bao-certificates-trust", "bao-certificates", {
             name + ".crt": OPENBAO_CA for name in (
-                "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca", "controller-client.ca",
+                "root", "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca", "controller-client.ca",
                 "operator-client.ca", "proxy-client.ca",
                 "application-publisher-server.ca",
                 "iori-postgres.anchor", "projection-client.ca", "proof-client.ca", "workload-observer-client.ca",
@@ -652,7 +666,17 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertTrue(account["installationProjects"])
         workload = account["installationWorkload"]
         self.assertEqual(workload["dormantImage"], DORMANT_IMAGE)
-        self.assertEqual(workload["nativeAdmission"], {"listen": NATIVE_LISTEN})
+        self.assertEqual(workload["nativeAdmission"], {"listen": NATIVE_LISTEN, "managedHTTPS": {
+            "gatewayClass": {"name": "envoy", "uid": GATEWAY_CLASS_UID},
+            "certificateRequester": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID},
+            "controllerName": "gateway.envoyproxy.io/prt-envoy", "envoyNamespace": "prt-envoy",
+            "clusterDomain": "cluster.local", "vaultOrigin": "https://openbao.prt-openbao.svc.cluster.local:8200",
+            "vaultPkiMount": "pki-managed-https", "vaultAuthMount": "/v1/auth/k8s-managed-https",
+            "createWitness": True, "routeCaFile": "/var/run/iori/controller/managed-https-route-ca.crt",
+        }})
+        self.assertEqual(material["data"]["managed-https-route-ca.crt"], OPENBAO_CA)
+        self.assertEqual(sum(len(docs[kind, NATIVE_SERVICE]["webhooks"]) for kind in
+                             ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration")), 6)
         embedded = account["owners"][0]["embeddedWorkload"]
         api_profile = json.loads(public_api["data"]["config.json"])["vaultProjectionAuthority"]["nativeWorkloads"]
         self.assertEqual(embedded["localPlan"]["preparation"]["profileDigest"], api_profile["profileDigest"])
@@ -682,6 +706,12 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(network["ingress"], [{
             "from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 9444}],
         }])
+        for port, namespace, name in (
+            (8443, "prt-openbao", "iori-managed-https-issuer-owner"), (10443, "prt-envoy", "envoy"),
+        ):
+            peer, = [rule["to"][0] for rule in network["egress"] if rule["ports"] == [{"protocol": "TCP", "port": port}]
+                     and rule["to"][0].get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name") == namespace]
+            self.assertEqual(peer["podSelector"]["matchLabels"]["app.kubernetes.io/name"], name)
         api_routes = [rule for rule in network["egress"] if any("ipBlock" in target for target in rule["to"])]
         self.assertEqual(api_routes, [{
             "to": [{"ipBlock": {"cidr": f"{API_BACKEND}/32"}}],
@@ -692,6 +722,15 @@ class BaoInstallTests(CNPGMutualTLS):
                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}}}],
             "ports": [{"protocol": "TCP", "port": 5000}],
         }, network["egress"])
+
+    def test_kind_managed_https_rejects_missing_or_replaced_trust_and_requester(self):
+        values = self.prepare_kind_application()
+        bundle = self.server.documents["/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"]
+        root = bundle["data"].pop("root.crt")
+        self.render(values, release="iori", base_values=VALUES, expected="requires the OpenBao signing root")
+        bundle["data"]["root.crt"] = root
+        self.server.documents["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"]["metadata"]["uid"] = ""
+        self.render(values, release="iori", base_values=VALUES, expected="requires the installed GatewayClass controller")
 
     def test_kind_rejects_api_publication_when_the_live_backend_changes(self):
         values = self.prepare_kind_application()

@@ -1,0 +1,136 @@
+{{- $root := . -}}
+{{- $owner := include "managed-https-issuer.ownerUser" . -}}
+{{- range $resource := list
+    (dict "name" "serviceaccounts" "group" "" "prefix" "iori-web-")
+    (dict "name" "roles" "group" "rbac.authorization.k8s.io" "prefix" "iori-web-")
+    (dict "name" "rolebindings" "group" "rbac.authorization.k8s.io" "prefix" "iori-web-")
+    (dict "name" "issuers" "group" "cert-manager.io" "prefix" "bao-iori-web-") }}
+{{- $policy := printf "managed-https-issuer-%s.iori.pro-robotech.io" $resource.name }}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: {{ $policy }}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [{{ $resource.group | quote }}]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [{{ $resource.name }}]
+        scope: Namespaced
+  matchConditions:
+    - name: reserved-resource-or-issuer-owner
+      expression: >-
+        request.userInfo.username == {{ $owner | toJson }} ||
+        (has(request.name) && request.name.startsWith({{ $resource.prefix | toJson }})) ||
+        {{ include "managed-https-issuer.reservedName" (dict "object" "object" "prefix" $resource.prefix) }} ||
+        {{ include "managed-https-issuer.reservedName" (dict "object" "oldObject" "prefix" $resource.prefix) }}
+        {{- if eq $resource.name "rolebindings" }} ||
+        (request.operation != 'DELETE' && ({{ include "managed-https-issuer.reservedRoleRef" "object" }} ||
+        {{ include "managed-https-issuer.reservedRoleRef" "oldObject" }}))
+        {{- end }}
+  variables:
+    - name: owner
+      expression: request.userInfo.username == {{ $owner | toJson }}
+    - name: account
+      expression: request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')
+    - name: namePattern
+      expression: {{ printf "^%s[a-f0-9]{32}$" $resource.prefix | toJson | quote }}
+    - name: platformCleanup
+      expression: >-
+        request.userInfo.username in [
+          'system:serviceaccount:kube-system:generic-garbage-collector',
+          'system:serviceaccount:kube-system:namespace-controller'
+        ]
+  validations:
+    - expression: >-
+        variables.account && (
+          (request.operation == 'CREATE' && variables.owner && has(object.metadata.name) &&
+           object.metadata.name.matches(variables.namePattern) &&
+           (!has(object.metadata.generateName) || object.metadata.generateName == '')) ||
+          (request.operation == 'DELETE' && oldObject != null && has(oldObject.metadata.name) &&
+           oldObject.metadata.name.matches(variables.namePattern) &&
+           (variables.platformCleanup || (variables.owner && has(request.options) && has(request.options.preconditions) &&
+            has(request.options.preconditions.uid) && request.options.preconditions.uid == oldObject.metadata.uid &&
+            has(request.options.preconditions.resourceVersion) &&
+            request.options.preconditions.resourceVersion == oldObject.metadata.resourceVersion)))
+        )
+      message: Managed HTTPS issuer resources require the owner and an exact account resource name or Kubernetes garbage collection
+    - expression: >-
+        request.operation != 'CREATE' || (
+          namespaceObject != null && has(object.metadata.annotations) && size(object.metadata.annotations) == 2 &&
+          'iori.pro-robotech.io/route-namespace-uid' in object.metadata.annotations &&
+          object.metadata.annotations['iori.pro-robotech.io/route-namespace-uid'] == dyn(namespaceObject.metadata).uid &&
+          'iori.pro-robotech.io/route-issuer-attempt' in object.metadata.annotations &&
+          object.metadata.annotations['iori.pro-robotech.io/route-issuer-attempt'].matches('^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$') &&
+          has(object.metadata.ownerReferences) && size(object.metadata.ownerReferences) == 1 &&
+          object.metadata.ownerReferences.all(ref,
+            ref.apiVersion == 'apps/v1' && ref.kind == 'Deployment' &&
+            ref.name.matches('^ien-[0-9a-hjkmnp-tv-z]{17}$') &&
+            ref.uid.matches('^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$') &&
+            (!has(ref.controller) || !ref.controller) && (!has(ref.blockOwnerDeletion) || !ref.blockOwnerDeletion)) &&
+          (!has(object.metadata.finalizers) || size(object.metadata.finalizers) == 0)
+        )
+      message: Managed HTTPS issuer resources must record their namespace lifetime and exact Deployment owner
+    {{- if eq $resource.name "serviceaccounts" }}
+    - expression: >-
+        request.operation != 'CREATE' || (
+          has(object.automountServiceAccountToken) && !object.automountServiceAccountToken &&
+          (!has(object.imagePullSecrets) || size(object.imagePullSecrets) == 0) &&
+          (!has(object.secrets) || size(object.secrets) == 0)
+        )
+      message: The route ServiceAccount only supports cert-manager TokenRequest credentials
+    {{- else if eq $resource.name "roles" }}
+    - expression: >-
+        request.operation != 'CREATE' || (
+          has(object.rules) && size(object.rules) == 1 &&
+          object.rules.all(rule,
+            has(rule.apiGroups) && rule.apiGroups == [''] &&
+            has(rule.resources) && rule.resources == ['serviceaccounts/token'] &&
+            has(rule.resourceNames) && rule.resourceNames == [object.metadata.name] &&
+            rule.verbs == ['create'] && (!has(rule.nonResourceURLs) || size(rule.nonResourceURLs) == 0))
+        )
+      message: The issuer owner may escalate only a TokenRequest grant for the one route ServiceAccount
+    {{- else if eq $resource.name "rolebindings" }}
+    - expression: >-
+        request.operation != 'CREATE' || (
+          object.roleRef.apiGroup == 'rbac.authorization.k8s.io' && object.roleRef.kind == 'Role' &&
+          object.roleRef.name == object.metadata.name && has(object.subjects) && size(object.subjects) == 1 &&
+          object.subjects.all(subject,
+            subject.kind == 'ServiceAccount' && subject.name == {{ $root.Values.certManagerServiceAccount | toJson }} &&
+            has(subject.namespace) && subject.namespace == 'prt-cert-manager' &&
+            (!has(subject.apiGroup) || subject.apiGroup == ''))
+        )
+      message: The issuer owner may bind the one route Role only to the installed cert-manager controller
+    {{- else if eq $resource.name "issuers" }}
+    - expression: >-
+        request.operation != 'CREATE' || (
+          has(object.spec.vault) && !has(object.spec.acme) && !has(object.spec.ca) &&
+          !has(object.spec.selfSigned) && !has(object.spec.venafi) &&
+          object.spec.vault.server == {{ $root.Values.vaultOrigin | toJson }} &&
+          object.spec.vault.namespace == 'iori-managed-https' &&
+          has(object.spec.vault.caBundle) && size(object.spec.vault.caBundle) > 0 &&
+          !has(object.spec.vault.caBundleSecretRef) && !has(object.spec.vault.clientCertSecretRef) &&
+          !has(object.spec.vault.clientKeySecretRef) &&
+          (!has(object.spec.vault.serverName) || object.spec.vault.serverName == '') &&
+          !has(object.spec.vault.auth.tokenSecretRef) && !has(object.spec.vault.auth.appRole) &&
+          !has(object.spec.vault.auth.clientCertificate) && !has(object.spec.vault.auth.aws) &&
+          has(object.spec.vault.auth.kubernetes) &&
+          object.spec.vault.auth.kubernetes.mountPath == '/v1/auth/k8s-managed-https' &&
+          object.spec.vault.auth.kubernetes.role == object.metadata.name &&
+          (!has(object.spec.vault.auth.kubernetes.secretRef) ||
+           (!has(object.spec.vault.auth.kubernetes.secretRef.name) || object.spec.vault.auth.kubernetes.secretRef.name == '') &&
+           (!has(object.spec.vault.auth.kubernetes.secretRef.key) || object.spec.vault.auth.kubernetes.secretRef.key == '')) &&
+          has(object.spec.vault.auth.kubernetes.serviceAccountRef) &&
+          object.metadata.name == 'bao-' + object.spec.vault.auth.kubernetes.serviceAccountRef.name &&
+          (!has(object.spec.vault.auth.kubernetes.serviceAccountRef.audiences) ||
+           size(object.spec.vault.auth.kubernetes.serviceAccountRef.audiences) == 0) &&
+          object.spec.vault.path == 'pki-managed-https/sign/' + request.namespace + '-' + object.spec.vault.auth.kubernetes.serviceAccountRef.name
+        )
+      message: The Issuer must use the exact namespaced OpenBao sign path and projected Kubernetes identity
+    {{- end }}
+---
+{{ include "managed-https-issuer.binding" $policy }}
+{{- end }}

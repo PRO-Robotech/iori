@@ -43,6 +43,9 @@ SAN_FIELDS = (
 BOOTSTRAP = ("prt-openbao", "tls-openbao-bootstrap-ca")
 INITIAL_SERVER = ("prt-openbao", "tls-openbao-bootstrap-server")
 IORI_NAMESPACE = "prt-iori"
+MANAGED_ISSUER_NAMESPACE = "prt-openbao"
+MANAGED_ISSUER_SERVICE = "iori-managed-https-issuer-owner"
+MANAGED_ISSUER_CERTIFICATE = "tls-iori-managed-https-issuer-server"
 IORI_LISTENERS = (
     ("iori-api", 2, (
         ("iori-api.prt-iori.svc.cluster.local", 8443),
@@ -115,15 +118,15 @@ def current_ca(ca, root, now):
     require(ca.not_valid_before_utc <= now < ca.not_valid_after_utc and role_of(ca) == "ca", "invalid issuer")
 
 
-def verify(objects, requests, public):
-    KIND["verify_installed_certificates"](objects)
+def verify(objects, requests, public, managed=None):
+    system = KIND["verify_installed_certificates"](objects, managed)
     require(public.get("immutable") is True, "mutable OpenBao PKI")
     data = public["data"]
     now = datetime.now(timezone.utc)
     root = x509.load_pem_x509_certificate(data["root.crt"].encode())
     current_ca(root, root, now)
     certs, issuers = {}, {}
-    for obj in objects:
+    for obj in system:
         m = obj["metadata"]
         (certs if obj["kind"] == "Certificate" else issuers)[m["namespace"], m["name"]] = obj
     signed = current_requests(requests)
@@ -161,8 +164,8 @@ def verify(objects, requests, public):
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
     require(len(authorities) == len(set(authorities.values())) == 24 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == {"client": 31, "server": 16, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
-    print("PASS 58 signed requests, 58 distinct keys, 24 intermediates, 56 OpenBao leaves and 2 bootstrap certificates")
+    require(count == {"client": 31, "server": 17, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
+    print("PASS 59 signed requests, 59 distinct keys, 24 intermediates, 57 OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
 
 
@@ -224,12 +227,54 @@ def forward_pod_ports(kube, pod, remote_ports):
             time.sleep(min(0.1, KIND["seconds_left"](deadline, message)))
 
 
-def verify_iori_listeners(kube, read, leaves, root):
+def pinned_tls13_context(root):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     context.maximum_version = ssl.TLSVersion.TLSv1_3
     context.hostname_checks_common_name = False
     context.load_verify_locations(cadata=root.public_bytes(Encoding.PEM).decode("ascii"))
+    return context
+
+
+def verify_managed_issuer_listener(kube, read, leaves, root):
+    namespace, name = MANAGED_ISSUER_NAMESPACE, MANAGED_ISSUER_SERVICE
+    service = read("service", name, "-n", namespace)
+    meta, spec = service["metadata"], service["spec"]
+    require(service.get("apiVersion") == "v1" and service.get("kind") == "Service"
+            and meta.get("name") == name and meta.get("namespace") == namespace and not meta.get("deletionTimestamp")
+            and spec.get("type") == "ClusterIP" and spec.get("clusterIP") not in (None, "", "None")
+            and not spec.get("externalIPs") and not spec.get("externalName")
+            and spec.get("selector") == {"app.kubernetes.io/name": name, "app.kubernetes.io/instance": name}
+            and spec.get("ports") == [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}],
+            "managed HTTPS issuer requires the exact private ClusterIP Service")
+    dns = f"{name}.{namespace}.svc.cluster.local"
+    leaf = leaves[namespace, MANAGED_ISSUER_CERTIFICATE].public_bytes(Encoding.DER)
+    context = pinned_tls13_context(root)
+    context.set_alpn_protocols(["h2"])
+    with KIND["port_forward"](kube, namespace, f"svc/{name}", 443) as port, \
+            socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
+            context.wrap_socket(tcp, server_hostname=dns) as conn:
+        require(conn.getpeercert(binary_form=True) == leaf and conn.version() == "TLSv1.3"
+                and conn.selected_alpn_protocol() == "h2", "managed HTTPS issuer did not present its issued TLS identity over h2")
+        # With TLS 1.3 the peer alert can arrive after the client verifies the server.
+        try:
+            conn.recv(1)
+        except ssl.SSLError as error:
+            require(error.reason == "TLSV13_ALERT_CERTIFICATE_REQUIRED", "managed HTTPS issuer returned an unexpected TLS alert")
+        else:
+            raise KIND["AcceptanceFailure"]("managed HTTPS issuer did not reject a missing client certificate")
+    print("PASS", dns, "TLSv1.3 h2, issued serving certificate, missing client certificate rejected")
+
+
+def verify_native_admission_bundles(read, root):
+    service = KIND["ADMISSION_SERVICE"]
+    configs = [read(kind.lower() + "s.admissionregistration.k8s.io", service) for kind in KIND["ADMISSION_PATHS"]]
+    KIND["verify_admission_bundles"](configs, root.public_bytes(Encoding.PEM).decode("ascii"))
+    print("PASS OpenBao CA injected into all six Iori admission routes")
+
+
+def verify_iori_listeners(kube, read, leaves, root):
+    context = pinned_tls13_context(root)
 
     verified = 0
     for component, replicas, listeners in IORI_LISTENERS:
@@ -256,7 +301,13 @@ def verify_iori_listeners(kube, read, leaves, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--context", required=True)
-    context = parser.parse_args().context
+    parser.add_argument("--managed-https-route", action="append", default=[],
+                        metavar="ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT",
+                        help="explicitly expected existing Kind managed HTTPS route, repeatable")
+    args = parser.parse_args()
+    for route in args.managed_https_route:
+        KIND["managed_https_address"](route)
+    context = args.context
     require(context.startswith("kind-") and output("kubectl", "config", "current-context").decode().strip() == context,
             "expected current Kind context")
     kube = ("kubectl", "--context", context)
@@ -264,13 +315,21 @@ def main():
     def read(*args):
         return json.loads(output(*kube, "get", *args, "-o", "json", timeout=40))
 
-    leaves, root = verify(read("certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"],
-                          read("certificaterequests.cert-manager.io", "-A")["items"],
-                          read("configmap", "openbao-pki", "-n", "prt-openbao"))
+    objects = read("certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
+    requests = read("certificaterequests.cert-manager.io", "-A")["items"]
+    public = read("configmap", "openbao-pki", "-n", "prt-openbao")
+    if args.managed_https_route:
+        managed = KIND["expected_managed_https_certificates"](read, args.managed_https_route)
+        leaves, root = verify(objects, requests, public, managed)
+        print(f"PASS {len(managed)} managed HTTPS Issuer and Certificate bindings")
+    else:
+        leaves, root = verify(objects, requests, public)
     probe(kube, leaves, root, "prt-openbao", "openbao", 8200, "/v1/sys/health", 200)
     for path, status in (("/readyz", 200), ("/v2/_catalog", 401), ("/v2/", 401)):
         probe(kube, leaves, root, "prt-zot", "zot", 5000, path, status)
     verify_iori_listeners(kube, read, leaves, root)
+    verify_native_admission_bundles(read, root)
+    verify_managed_issuer_listener(kube, read, leaves, root)
 
 
 if __name__ == "__main__":

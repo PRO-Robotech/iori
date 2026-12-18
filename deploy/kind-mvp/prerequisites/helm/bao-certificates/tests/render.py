@@ -197,13 +197,24 @@ data:
                         self.assertEqual(leaf["commonName"], "streaming_replica")
                         self.assertNotIn("dnsNames", leaf)
 
-    def test_openbao_profile_issues_only_its_server_identity(self):
+    def test_openbao_profile_issues_the_two_pinned_server_identities(self):
         docs = self.render(OPENBAO_NAMESPACE)
-        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-openbao-server"})
-        self.assertEqual({name for kind, name in docs if kind == "Issuer"}, {"bao-openbao-server"})
+        certificate_name = "tls-iori-managed-https-issuer-server"
+        issuer = "bao-managed-https-issuer-server"
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-openbao-server", certificate_name})
+        self.assertEqual({name for kind, name in docs if kind == "Issuer"}, {"bao-openbao-server", issuer})
+        certificate = docs["Certificate", certificate_name]["spec"]
+        self.assertEqual(certificate["secretName"], certificate_name)
+        self.assertEqual(certificate["dnsNames"], ["iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local"])
+        self.assertEqual(certificate["uris"], ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"])
+        self.assertEqual(certificate["usages"], ["digital signature", "server auth"])
+        vault = docs["Issuer", issuer]["spec"]["vault"]
+        self.assertEqual(vault["path"], "pki-backend-servers/sign/managed-https-issuer-server")
+        self.assertEqual(vault["server"], "https://openbao.prt-openbao.svc.cluster.local:8200")
+        self.assertEqual(vault["auth"]["kubernetes"]["serviceAccountRef"], {"name": issuer})
         self.assertEqual(docs["Role", "bao-certificates-tokenrequest"]["rules"], [
             {"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
-             "resourceNames": ["bao-openbao-server"]},
+             "resourceNames": [issuer, "bao-openbao-server"]},
         ])
         self.assertNotIn(("ConfigMap", PUBLIC_TRUST), docs)
         self.assertFalse({name for kind, name in docs if kind == "DaemonSet"})

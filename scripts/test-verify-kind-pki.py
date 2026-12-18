@@ -184,6 +184,81 @@ class PortForwardTest(unittest.TestCase):
                     self.fail("missing port was accepted")
 
 
+class ManagedIssuerListenerTest(unittest.TestCase):
+    def setUp(self):
+        self.name = "iori-managed-https-issuer-owner"
+        self.lookup = {"apiVersion": "v1", "kind": "Service", "metadata": {"name": self.name, "namespace": "prt-openbao"},
+                       "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.10",
+                                "selector": {"app.kubernetes.io/name": self.name, "app.kubernetes.io/instance": self.name},
+                                "ports": [{"name": "https", "port": 443, "targetPort": "https", "protocol": "TCP"}]}}
+        self.read = mock.Mock(return_value=self.lookup)
+        self.root = mock.Mock(public_bytes=mock.Mock(return_value=b"root-pem"))
+        self.leaves = {("prt-openbao", "tls-iori-managed-https-issuer-server"):
+                       mock.Mock(public_bytes=mock.Mock(return_value=b"issued-leaf"))}
+        self.enterContext(mock.patch.dict(PKI.KIND, port_forward=mock.Mock(return_value=nullcontext(58200))))
+        self.forward = PKI.KIND["port_forward"]
+        self.connect = self.enterContext(mock.patch.object(PKI.socket, "create_connection", return_value=nullcontext("socket")))
+        self.context = self.enterContext(mock.patch.object(PKI.ssl, "SSLContext")).return_value
+        self.conn = mock.Mock(getpeercert=mock.Mock(return_value=b"issued-leaf"), version=mock.Mock(return_value="TLSv1.3"),
+                              selected_alpn_protocol=mock.Mock(return_value="h2"))
+        self.context.wrap_socket.return_value = nullcontext(self.conn)
+        alert = ssl.SSLError("certificate required")
+        alert.reason = "TLSV13_ALERT_CERTIFICATE_REQUIRED"
+        self.conn.recv.side_effect = alert
+
+    def test_checks_service_tls_identity_and_requires_a_client_certificate(self):
+        with redirect_stdout(io.StringIO()) as log:
+            PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
+        self.read.assert_called_once_with("service", self.name, "-n", "prt-openbao")
+        self.forward.assert_called_once_with(KUBE, "prt-openbao", "svc/" + self.name, 443)
+        self.connect.assert_called_once_with(("127.0.0.1", 58200), timeout=10)
+        self.context.wrap_socket.assert_called_once_with("socket", server_hostname=f"{self.name}.prt-openbao.svc.cluster.local")
+        self.context.set_alpn_protocols.assert_called_once_with(["h2"])
+        self.context.load_verify_locations.assert_called_once_with(cadata="root-pem")
+        self.context.load_cert_chain.assert_not_called()
+        self.conn.recv.assert_called_once_with(1)
+        self.conn.sendall.assert_not_called()
+        self.assertIn("missing client certificate rejected", log.getvalue())
+
+    def test_rejects_public_service_before_connecting(self):
+        self.lookup["spec"].update(type="NodePort")
+        with self.assertRaisesRegex(FAILURE, "exact private ClusterIP"):
+            PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
+        self.connect.assert_not_called()
+
+    def test_rejects_wrong_leaf_or_missing_h2(self):
+        for leaf, alpn in ((b"foreign", "h2"), (b"issued-leaf", None)):
+            self.conn.getpeercert.return_value = leaf
+            self.conn.selected_alpn_protocol.return_value = alpn
+            with self.subTest(alpn=alpn), self.assertRaisesRegex(FAILURE, "issued TLS identity"):
+                PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
+        self.conn.recv.assert_not_called()
+
+    def test_other_alerts_or_eof_do_not_prove_client_auth(self):
+        alert = ssl.SSLError("unexpected eof")
+        alert.reason = "UNEXPECTED_EOF_WHILE_READING"
+        for incoming in (alert, b"", b"x"):
+            self.conn.recv.side_effect = [incoming]
+            with self.subTest(incoming=incoming), self.assertRaisesRegex(FAILURE, "unexpected TLS alert|missing client certificate"):
+                PKI.verify_managed_issuer_listener(KUBE, self.read, self.leaves, self.root)
+
+
+class NativeAdmissionBundleTest(unittest.TestCase):
+    def test_checks_both_live_registrations_against_the_verified_root(self):
+        configurations = [object(), object()]
+        read = mock.Mock(side_effect=configurations)
+        root = mock.Mock(public_bytes=mock.Mock(return_value=b"root-pem"))
+        verify = mock.Mock()
+        with mock.patch.dict(PKI.KIND, verify_admission_bundles=verify), redirect_stdout(io.StringIO()) as log:
+            PKI.verify_native_admission_bundles(read, root)
+        self.assertEqual(read.call_args_list, [
+            mock.call("mutatingwebhookconfigurations.admissionregistration.k8s.io", "iori-controller-native-create"),
+            mock.call("validatingwebhookconfigurations.admissionregistration.k8s.io", "iori-controller-native-create"),
+        ])
+        verify.assert_called_once_with(configurations, "root-pem")
+        self.assertIn("all six Iori admission routes", log.getvalue())
+
+
 class MainTest(unittest.TestCase):
     def test_default_run_keeps_public_certificate_and_service_checks(self):
         leaves, root = object(), object()
@@ -194,6 +269,8 @@ class MainTest(unittest.TestCase):
             mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
             mock.patch.object(PKI, "probe") as services,
             mock.patch.object(PKI, "verify_iori_listeners") as listeners,
+            mock.patch.object(PKI, "verify_native_admission_bundles") as admission,
+            mock.patch.object(PKI, "verify_managed_issuer_listener") as issuer,
         ):
             listeners.side_effect = lambda kube, read, leaves, root: read("pods", "-n", NAMESPACE)
             PKI.main()
@@ -206,6 +283,8 @@ class MainTest(unittest.TestCase):
             mock.call(KUBE, leaves, root, "prt-zot", "zot", 5000, "/v2/", 401),
         ])
         listeners.assert_called_once_with(KUBE, mock.ANY, leaves, root)
+        admission.assert_called_once_with(mock.ANY, root)
+        issuer.assert_called_once_with(KUBE, mock.ANY, leaves, root)
         self.assertEqual(output.call_args_list, [
             mock.call("kubectl", "config", "current-context"),
             mock.call(*KUBE, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json", timeout=40),
@@ -213,6 +292,34 @@ class MainTest(unittest.TestCase):
             mock.call(*KUBE, "get", "configmap", "openbao-pki", "-n", "prt-openbao", "-o", "json", timeout=40),
             mock.call(*KUBE, "get", "pods", "-n", NAMESPACE, "-o", "json", timeout=40),
         ])
+
+    def test_passes_explicit_managed_route_bindings_to_the_system_verifier(self):
+        target = "/".join(("acc" + "1" * 17, "prj" + "2" * 17, "iap-" + "3" * 17, "ien-" + "4" * 17))
+        managed = {("account", "route"): object()}
+        leaves, root = {}, object()
+        argv = ["verify-kind-pki.py", "--context", "kind-example", "--managed-https-route", target]
+        with (
+            mock.patch.object(PKI.sys, "argv", argv),
+            mock.patch.object(PKI, "output", side_effect=[b"kind-example\n", b'{"items": []}', b'{"items": []}', b'{}']),
+            mock.patch.dict(PKI.KIND, {"expected_managed_https_certificates": mock.Mock(return_value=managed)}),
+            mock.patch.object(PKI, "verify", return_value=(leaves, root)) as verify,
+            mock.patch.object(PKI, "probe"),
+            mock.patch.object(PKI, "verify_iori_listeners"),
+            mock.patch.object(PKI, "verify_native_admission_bundles"),
+            mock.patch.object(PKI, "verify_managed_issuer_listener"),
+            redirect_stdout(io.StringIO()) as log,
+        ):
+            PKI.main()
+            PKI.KIND["expected_managed_https_certificates"].assert_called_once_with(mock.ANY, [target])
+        verify.assert_called_once_with([], [], {}, managed)
+        self.assertIn("PASS 1 managed HTTPS Issuer and Certificate bindings", log.getvalue())
+
+    def test_rejects_malformed_managed_route_before_reading_resources(self):
+        argv = ["verify-kind-pki.py", "--context", "kind-example", "--managed-https-route", "acc-example"]
+        with mock.patch.object(PKI.sys, "argv", argv), mock.patch.object(PKI, "output") as output:
+            with self.assertRaisesRegex(FAILURE, "expected --managed-https-route"):
+                PKI.main()
+        output.assert_not_called()
 
     def test_rejects_wrong_current_kind_context_before_reading_resources(self):
         with (

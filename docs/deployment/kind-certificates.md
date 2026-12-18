@@ -1,6 +1,6 @@
 # Сертификаты Iori и служб Kind
 
-В [профиле Kind](openbao-kind.md) ожидаются 58 Certificate и 58 Issuer. [Проверка публичных данных](../../scripts/verify-kind-pki.py) сверяет подпись запроса, открытый ключ, CN, SAN, назначение выданного X.509 и цепочку доверия. Все 58 ключей должны различаться. Имя Secret берётся из `spec.secretName`. Доступ к закрытым ключам для этой проверки не требуется.
+В [профиле Kind](openbao-kind.md) до первой пользовательской выкладки ожидаются 59 Certificate и 59 Issuer. [Проверка публичных данных](../../scripts/verify-kind-pki.py) сверяет подпись запроса, открытый ключ, CN, SAN, назначение выданного X.509 и цепочку доверия. Все 59 ключей должны различаться. Имя Secret берётся из `spec.secretName`. Доступ к закрытым ключам для этой проверки не требуется.
 
 Для вызова [вебхука Iori](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук) Kubernetes проверяет серверный сертификат `tls-iori-controller-admission-server`. Cert-manager подставляет его CA во все записи обеих конфигураций вебхука. Клиентский ключ для этого соединения не выпускается.
 
@@ -38,10 +38,16 @@
 
 ```sh
 python3 -IB scripts/test-verify-kind-pki.py
-python3 -IB scripts/verify-kind-pki.py --context kind-iori-bao42-01a27eab
+python3 -IB scripts/verify-kind-pki.py --context kind-iori-rollout
 ```
 
 Для API проверяются две готовые реплики, для proxy одна. На каждом порту тест проверяет DNS, цепочку до корня OpenBao и точное совпадение предъявленного сертификата с текущим ответом на запрос cert-manager. Это проверка серверного удостоверения. Клиентские права и доступ к данным проверяют отдельные [сценарии из Pod admin](openbao-kind.md#приёмка-из-pod-admin).
+
+## Сертификат приложения
+
+Для каждого web-компонента Iori вычисляет одно имя из идентификаторов установки, кластера, аккаунта, проекта, приложения, окружения и компонента. В профиле Kind адрес имеет вид `https://iori-web-<32 шестнадцатеричных знака>.prt-envoy.svc.cluster.local`. Это внутренний DNS-адрес кластера. Смена версии приложения сохраняет имя. Для сверки уже созданной пары к команде проверки добавьте `--managed-https-route ACCOUNT/PROJECT/APPLICATION/ENVIRONMENT` для каждого ожидаемого адреса. Неожиданные пары прерывают проверку.
+
+Контроллер использует имеющееся удостоверение `tls-iori-controller-to-api-client` на приватном канале к владельцу Issuer. Сервер предъявляет `tls-iori-managed-https-issuer-server`. Перед записью обе стороны сверяют назначение или состояние объектов Kubernetes. Политика OpenBao в пространстве `iori-managed-https` разрешает подпись для одного имени. По запросу Certificate cert-manager создаёт закрытый ключ в пространстве приложения и отправляет в OpenBao запрос подписи. Контроллеру Iori запрещено чтение Secret. У вебхука при этом остаётся отдельный серверный сертификат, а аутентификацию обращений контроллера к Kubernetes выполняет API-сервер по токену ServiceAccount.
 
 ## Получатели в prt-iori
 
@@ -87,7 +93,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-bao42-01a27eab
 
 ## Остальные службы стенда
 
-Среди всех 58 сертификатов есть 31 клиент, 16 серверов, 3 участника с обоими назначениями, 7 ключей подписи и 1 CA. У 56 рабочих сертификатов цепочки через 24 промежуточных центров сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
+Среди всех 59 системных сертификатов есть 31 клиент, 17 серверов, 3 участника с обоими назначениями, 7 ключей подписи и 1 CA. У 57 рабочих сертификатов цепочки через 24 промежуточных центра сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
 
 Вне `prt-iori` у 18 объектов имена Secret и Certificate различаются. Таблица перечисляет выходные Secret для проверки установленных потребителей.
 
@@ -113,6 +119,7 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-bao42-01a27eab
 | `prt-observability` | `tls-victoria-operator-webhook-server` | Сервер | `iori-victoria-operator-validation` |
 | `prt-oci-publish` | `tls-application-publisher-server` | Сервер | совпадает |
 | `prt-oci-publish` | `tls-iori-application-publisher-signer` | Подпись | `tls-application-publisher` |
+| `prt-openbao` | `tls-iori-managed-https-issuer-server` | Сервер | совпадает |
 | `prt-openbao` | `tls-openbao-bootstrap-ca` | Удостоверяющий центр | `iori-kind-openbao-ca` |
 | `prt-openbao` | `tls-openbao-bootstrap-server` | Сервер | `openbao-tls` |
 | `prt-openbao` | `tls-openbao-server` | Сервер | совпадает |
