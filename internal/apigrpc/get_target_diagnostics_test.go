@@ -142,13 +142,7 @@ func TestPrivateGetTargetPreservesTypedConflictOnWire(t *testing.T) {
 			request := &ioriv1.GetTargetRequest{EnvironmentId: diagnosticSensitive + test.name}
 			response, err := client.GetTarget(ctx, request, grpc.Header(&header))
 			want := status.Convert(test.want)
-			wantInfo := want.Details()[0].(*errdetails.ErrorInfo)
-			assertStatus(t, err, want.Code(), wantInfo.GetReason())
-			got := status.Convert(err)
-			gotInfo := got.Details()[0].(*errdetails.ErrorInfo)
-			if response != nil || got.Message() != want.Message() || !proto.Equal(gotInfo, wantInfo) {
-				t.Fatalf("wire response changed, got %v, want %v", err, want.Err())
-			}
+			assertTargetWireStatus(t, response, err, want)
 			assertTargetDiagnostic(t, logs, requestIDFrom(t, header), "handler", want.Code().String(), "unknown", test.reason)
 		})
 	}
@@ -187,11 +181,30 @@ func TestPrivateGetTargetPreservesRateLimitOnWire(t *testing.T) {
 			request := &ioriv1.GetTargetRequest{EnvironmentId: diagnosticSensitive + tt.name}
 			response, err := client.GetTarget(ctx, request, grpc.Header(&header))
 			want := status.Convert(tt.want)
-			if response != nil || !proto.Equal(status.Convert(err).Proto(), want.Proto()) {
-				t.Fatalf("wire response changed, got %v, want %v", err, want.Err())
-			}
+			assertTargetWireStatus(t, response, err, want)
 			assertTargetDiagnostic(t, logs, requestIDFrom(t, header), "handler", want.Code().String(), "unknown", tt.reason)
 		})
+	}
+}
+
+// ErrorInfo.Metadata is a map. Its protobuf wire order can differ between
+// independently constructed errors, even when the full contract is identical.
+func assertTargetWireStatus(t *testing.T, response *ioriv1.ControllerTarget, err error, want *status.Status) {
+	t.Helper()
+	got, expected := status.Convert(err).Proto(), want.Proto()
+	if response != nil || got == nil || len(got.Details) != len(expected.Details) {
+		t.Fatal("unexpected GetTarget response or detail count")
+	}
+	for i, detail := range expected.Details {
+		left, leftErr := got.Details[i].UnmarshalNew()
+		right, rightErr := detail.UnmarshalNew()
+		if leftErr != nil || rightErr != nil || !proto.Equal(left, right) {
+			t.Fatalf("GetTarget error detail %d changed", i)
+		}
+		got.Details[i].Value, detail.Value = nil, nil
+	}
+	if !proto.Equal(got, expected) {
+		t.Fatal("GetTarget status or detail envelope changed")
 	}
 }
 
