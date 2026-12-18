@@ -39,7 +39,7 @@ func validSPKIHash(value string) bool {
 
 func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
-	case "openbao-ca", "openbao-bootstrap-ca", "openbao-pki":
+	case "openbao-ca", "openbao-bootstrap-ca", "openbao-pki", platformLoginMap:
 		return openBaoNamespace, "openbao", openBaoConfigMaps + name
 	case kanamePublicMap, kanameServerMap:
 		return "prt-kaname", "kaname", "/api/v1/namespaces/prt-kaname/configmaps/" + name
@@ -145,11 +145,20 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 	} else if _, err := openBaoCARoots([]byte(data["ca.crt"]), time.Now()); err != nil {
 		return err
 	}
+	return api.sealPublicTrust(ctx, name, data, nil)
+}
+
+func (api *kubernetesAPI) sealPublicTrust(ctx context.Context, name string, data, pins map[string]string) error {
 	current, err := api.readPublicTrust(ctx, name)
 	if err != nil {
 		return err
 	}
 	matches := func(cm publishedConfigMap) bool {
+		for key, value := range pins {
+			if cm.Metadata.Annotations[key] != value {
+				return false
+			}
+		}
 		return cm.Immutable && maps.Equal(cm.Data, data)
 	}
 	if name == projectionProfileMap && current.Metadata.Labels["iori.pro-robotech.io/installation-id"] != platformInstallationID {
@@ -161,8 +170,17 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 	if current.Immutable || len(current.Data) != 0 {
 		return errors.New("the OpenBao public CA ConfigMap already contains a different publication")
 	}
+	metadata := map[string]any{"uid": current.Metadata.UID, "resourceVersion": current.Metadata.ResourceVersion}
+	if len(pins) > 0 {
+		for key := range pins {
+			if _, present := current.Metadata.Annotations[key]; present {
+				return errors.New("reserved public profile already has authority annotations")
+			}
+		}
+		metadata["annotations"] = pins
+	}
 	payload, err := json.Marshal(map[string]any{
-		"metadata":  map[string]string{"uid": current.Metadata.UID, "resourceVersion": current.Metadata.ResourceVersion},
+		"metadata":  metadata,
 		"immutable": true,
 		"data":      data,
 	})

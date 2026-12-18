@@ -30,8 +30,17 @@
 
 {{- define "iori.baoLoginProfile" -}}
 {{- $jwt := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap"
-                "release" "openbao-jwt-authority" "keys" (list "jwt-config.json" "jwt-role.json"
-                "jwt-workload-role.json" "jwt-human-token-policies.json" "kaname-ca.crt")) | fromJson -}}
+                "release" "openbao" "keys" (list "jwt-config.json" "jwt-role.json"
+                "jwt-workload-role.json" "jwt-human-token-policies.json" "kaname-ca.crt")
+                "optionalKeys" (list "openbao-pki.uid")) | fromJson -}}
+{{- if include "iori.kindUnifiedWALInstallation" . -}}
+  {{- $pki := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-pki"
+                 "release" "openbao" "keys" (list "kaname-server.ca.crt")) | mustFromJson -}}
+  {{- if not (and (eq (get $jwt.data "openbao-pki.uid") $pki.uid)
+                  (eq (get $jwt.data "kaname-ca.crt") (get $pki.data "kaname-server.ca.crt"))) -}}
+    {{- fail "OpenBao JWT profile does not match the immutable platform PKI" -}}
+  {{- end -}}
+{{- end -}}
 {{- $config := get $jwt.data "jwt-config.json" -}}
 {{- $role := get $jwt.data "jwt-role.json" -}}
 {{- $workload := get $jwt.data "jwt-workload-role.json" -}}
@@ -81,7 +90,7 @@
 
 {{- define "iori.baoProjectionReadback" -}}
 {{- $login := include "iori.baoLoginProfile" . | fromJson -}}
-{{- $ca := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-ca" "release" "openbao-materials"
+{{- $ca := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-ca" "release" "openbao"
               "keys" (list "ca.crt")) | fromJson -}}
 {{- $workloads := dict -}}
 {{- range $mode := list "proof" "reconcile" -}}

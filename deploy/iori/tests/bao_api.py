@@ -102,7 +102,7 @@ class BaoAPI(fixture.ProxyRenderTests):
 
     def test_requires_public_immutable_ca_owned_by_openbao_materials(self):
         values = install_api_runtime_fixture(self)
-        ownership_error = "must be immutable and owned by Helm release openbao-materials"
+        ownership_error = "must be immutable and owned by Helm release openbao"
         self.render(values, release="iori", expected=ownership_error)
 
         install_openbao_ca(self)

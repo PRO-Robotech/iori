@@ -113,7 +113,7 @@
   {{- fail "OpenBao workload delivery requires the inventoried guard caller and the canonical Kaname issuer" -}}
 {{- end -}}
 {{- $jwt := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap"
-    "release" "openbao-jwt-authority" "keys" (list "jwt-config.json" "kaname-ca.crt")) | fromJson -}}
+    "release" "openbao" "keys" (list "jwt-config.json" "kaname-ca.crt")) | fromJson -}}
 {{- $expectedIssuer := mustFromJson (get $jwt.data "jwt-config.json") -}}
 {{- $trust := include "iori.apiBaoTrust" $root | fromJson -}}
 {{- $kanameCA := get $trust "kaname-ca.crt" | trim -}}
@@ -179,7 +179,7 @@
   {{- fail "proxy.workloadDelivery requires a 32-byte Ed25519 signer seed in materialBinaryFiles" -}}
 {{- end -}}
 {{- $kaname := include "iori.vaultProjectionReadbackSource" (dict "kind" "ConfigMap" "name" "openbao-iori-jwt-bootstrap"
-    "release" "openbao-jwt-authority" "keys" (list "kaname-ca.crt")) | fromJson -}}
+    "release" "openbao" "keys" (list "kaname-ca.crt")) | fromJson -}}
 {{- $_ := set $files "kaname-token-ca.crt" (get $kaname.data "kaname-ca.crt") -}}
 {{- dict "files" $files "binaryFiles" $binary "paths" (concat (keys $files) (keys $binary)) | toJson -}}
 {{- end -}}

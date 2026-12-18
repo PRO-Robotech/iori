@@ -45,7 +45,7 @@ def install_openbao_ca(test):
         "metadata": {"name": "openbao-ca", "namespace": "prt-openbao",
                      "labels": {"app.kubernetes.io/managed-by": "Helm"}},
         "data": {"ca.crt": OPENBAO_CA},
-    }, "openbao-materials")
+    }, "openbao")
 
 
 def install_api_issuer_trust(test):

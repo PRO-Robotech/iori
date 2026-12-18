@@ -796,7 +796,7 @@ class ProxyRenderTests(unittest.TestCase):
             "apiVersion": "v1", "kind": "ConfigMap", "immutable": True, "data": data,
             "metadata": {"name": "openbao-iori-jwt-bootstrap", "namespace": "prt-openbao",
                          "uid": UID, "resourceVersion": "1", "annotations": annotations},
-        }, "openbao-jwt-authority")
+        }, "openbao")
         self.server.documents[OPENBAO_CA_PATH]["metadata"].update(uid=UID, resourceVersion="1")
         self.server.documents["/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"]["data"].update({
             name + ".ca.crt": data["kaname-ca.crt"] for name in (
@@ -1814,7 +1814,7 @@ class ProxyRenderTests(unittest.TestCase):
             with self.subTest(fault=fault):
                 ca = deepcopy(trusted_ca)
                 self.server.documents[OPENBAO_CA_PATH] = ca
-                error = "must be immutable and owned by Helm release openbao-materials"
+                error = "must be immutable and owned by Helm release openbao"
                 if fault == "missing":
                     del self.server.documents[OPENBAO_CA_PATH]
                 elif fault == "mutable":

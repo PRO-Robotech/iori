@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-iori-jwt-bootstrap
+  namespace: prt-openbao
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-login-profile
+  namespace: prt-openbao
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [openbao-iori-jwt-bootstrap]
+    verbs: [get, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-login-profile
+  namespace: prt-openbao
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: openbao-login-profile
+subjects:
+  - kind: ServiceAccount
+    name: openbao
+    namespace: prt-openbao

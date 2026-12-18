@@ -231,7 +231,7 @@ class BaoInstallTests(CNPGMutualTLS):
         })
         self.server.documents[fixture.OPENBAO_CA_PATH]["metadata"].update(uid=fixture.UID, resourceVersion="1")
         jwt, annotations = projection_jwt_inputs(INSTALLATION)
-        self.public_map(OPENBAO_NAMESPACE, "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", jwt, annotations)
+        self.public_map(OPENBAO_NAMESPACE, "openbao-iori-jwt-bootstrap", "openbao", jwt, annotations)
         self.public_map(NAMESPACE, "bao-certificates-trust", "bao-certificates", {
             name + ".crt": OPENBAO_CA for name in (
                 "root", "kaname-server.ca", "public-gateway.ca", "backend-servers.ca", "candidate-client.ca", "controller-client.ca",

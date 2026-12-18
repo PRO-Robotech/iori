@@ -22,10 +22,10 @@ ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d
 {{- $labels := $meta.labels | default dict -}}
 {{- if not (and $ca.immutable (eq $meta.name "openbao-ca") (eq $meta.namespace "prt-openbao")
                 (not $meta.deletionTimestamp) (empty $meta.ownerReferences) (empty $ca.binaryData)
-                (eq (get $annotations "meta.helm.sh/release-name") "openbao-materials")
+                (eq (get $annotations "meta.helm.sh/release-name") "openbao")
                 (eq (get $annotations "meta.helm.sh/release-namespace") "prt-openbao")
                 (eq (get $labels "app.kubernetes.io/managed-by") "Helm")) -}}
-  {{- fail "ConfigMap prt-openbao/openbao-ca must be immutable and owned by Helm release openbao-materials" -}}
+  {{- fail "ConfigMap prt-openbao/openbao-ca must be immutable and owned by Helm release openbao" -}}
 {{- end -}}
 {{- $data := $ca.data | default dict -}}
 {{- $pem := get $data "ca.crt" -}}

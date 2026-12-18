@@ -132,29 +132,41 @@ func platformHumanRole(clientID string) (map[string]any, error) {
 }
 
 func platformLoginDigests(kanameCA string) (humanRevision, humanProfile, workloadRevision, workloadProfile string, err error) {
-	config, err := platformLoginJWTConfig(kanameCA)
+	docs, err := platformLoginDocuments(kanameCA)
 	if err != nil {
 		return "", "", "", "", err
 	}
-	var configJSON, humanRoleJSON, workloadRoleJSON, deferredJSON string
-	for _, document := range [...]struct {
-		value  any
-		output *string
-	}{
-		{config, &configJSON},
-		{platformBaseJWTRole(), &humanRoleJSON},
-		{platformWorkloadRole(), &workloadRoleJSON},
-		{platformDeferredJWTPolicy{Deferred: true, InstallationID: platformInstallationID}, &deferredJSON},
-	} {
-		data, err := json.Marshal(document.value)
-		if err != nil {
-			return "", "", "", "", fmt.Errorf("encode public OpenBao JWT profile: %w", err)
-		}
-		*document.output = string(data)
-	}
-	humanRevision, humanProfile = platformLoginMountDigests(platformLoginHumanMount, configJSON, humanRoleJSON, deferredJSON)
-	workloadRevision, workloadProfile = platformLoginMountDigests(platformLoginWorkloadMount, configJSON, workloadRoleJSON, "")
+	humanRevision, humanProfile, workloadRevision, workloadProfile = publicLoginDigests(docs)
 	return humanRevision, humanProfile, workloadRevision, workloadProfile, nil
+}
+
+func publicLoginDigests(docs map[string]string) (humanRevision, humanProfile, workloadRevision, workloadProfile string) {
+	humanRevision, humanProfile = platformLoginMountDigests(platformLoginHumanMount, docs["jwt-config.json"], docs["jwt-role.json"], docs["jwt-human-token-policies.json"])
+	workloadRevision, workloadProfile = platformLoginMountDigests(platformLoginWorkloadMount, docs["jwt-config.json"], docs["jwt-workload-role.json"], "")
+	return humanRevision, humanProfile, workloadRevision, workloadProfile
+}
+
+// The authority and its public profile are built from the same typed settings.
+// The write-only OpenBao setup flag must never appear in a public document.
+func platformLoginDocuments(kanameCA string) (map[string]string, error) {
+	config, err := platformLoginJWTConfig(kanameCA)
+	if err != nil {
+		return nil, err
+	}
+	docs := map[string]string{"kaname-ca.crt": kanameCA}
+	for name, document := range map[string]any{
+		"jwt-config.json":               config,
+		"jwt-role.json":                 platformBaseJWTRole(),
+		"jwt-workload-role.json":        platformWorkloadRole(),
+		"jwt-human-token-policies.json": platformDeferredJWTPolicy{Deferred: true, InstallationID: platformInstallationID},
+	} {
+		data, err := json.Marshal(document)
+		if err != nil {
+			return nil, fmt.Errorf("encode public OpenBao JWT profile: %w", err)
+		}
+		docs[name] = string(data)
+	}
+	return docs, nil
 }
 
 func platformLoginMountDigests(mount, config, role, human string) (revision, profile string) {

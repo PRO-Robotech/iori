@@ -177,7 +177,7 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
     def test_cli_login_requires_the_installed_openbao_trust(self):
         values = self.oauth_values()
         self.server.documents[fixture.OPENBAO_CA_PATH]["immutable"] = False
-        self.render(values, release="iori", expected="must be immutable and owned by Helm release openbao-materials")
+        self.render(values, release="iori", expected="must be immutable and owned by Helm release openbao")
 
     def test_registration_rejects_weaker_acr_and_requires_workload_enrollment_profile(self):
         values = self.oauth_values()

@@ -71,7 +71,7 @@ spec:
                 "operator-client",
             )
         })
-        self.jwt = self.install_public_map("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao-jwt-authority", {
+        self.jwt = self.install_public_map("prt-openbao", "openbao-iori-jwt-bootstrap", "openbao", {
             "jwt-config.json": json.dumps({"bound_issuer": ISSUER, "jwks_ca_pem": OPENBAO_CA}),
             "kaname-ca.crt": OPENBAO_CA,
         })
