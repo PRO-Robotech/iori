@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -28,9 +29,7 @@ func TestWALRejectionOnlyRecordsVerificationStage(t *testing.T) {
 	state := testOwnerTLS(t, newAuthorityTestCA(t))
 	const marker = "do-not-log-topology-or-underlying-error"
 	var out bytes.Buffer
-	old := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(old) })
-	slog.SetDefault(slog.New(slog.NewJSONHandler(&out, nil)))
+	useWALDiagnosticLog(t, &out)
 	for _, stage := range []string{"admission_open", "generation_or_channel", "primary_address", "stream_observation", "standby_catchup", "admission_close", "success"} {
 		t.Run(stage, func(t *testing.T) {
 			out.Reset()
@@ -278,10 +277,20 @@ func (events walDiagnosticEvents) Write(raw []byte) (int, error) {
 func captureWALDiagnostics(t *testing.T) walDiagnosticEvents {
 	t.Helper()
 	events := make(walDiagnosticEvents, 32)
-	old := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(old) })
-	slog.SetDefault(slog.New(slog.NewJSONHandler(events, nil)))
+	useWALDiagnosticLog(t, events)
 	return events
+}
+
+func useWALDiagnosticLog(t *testing.T, output io.Writer) {
+	t.Helper()
+	old := slog.Default()
+	writer, flags := log.Writer(), log.Flags()
+	t.Cleanup(func() {
+		slog.SetDefault(old)
+		log.SetOutput(writer)
+		log.SetFlags(flags)
+	})
+	slog.SetDefault(slog.New(slog.NewJSONHandler(output, nil)))
 }
 
 func waitWALDiagnostic[T any](t *testing.T, value <-chan T) T {
