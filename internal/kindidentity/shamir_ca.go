@@ -40,13 +40,13 @@ func validSPKIHash(value string) bool {
 func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
 	case "openbao-ca", "openbao-bootstrap-ca", "openbao-pki":
-		return openBaoNamespace, "openbao-materials", openBaoConfigMaps + name
+		return openBaoNamespace, "openbao", openBaoConfigMaps + name
 	case kanamePublicMap, kanameServerMap:
-		return "prt-kaname", "bao-certificates", "/api/v1/namespaces/prt-kaname/configmaps/" + name
+		return "prt-kaname", "kaname", "/api/v1/namespaces/prt-kaname/configmaps/" + name
 	case ioriPublicMap, projectionPublicMap, d5CertificatePublicMap:
-		return "prt-iori", "bao-certificates", "/api/v1/namespaces/prt-iori/configmaps/" + name
+		return "prt-iori", "iori", "/api/v1/namespaces/prt-iori/configmaps/" + name
 	case applicationPublisherPublicMap:
-		return kindPublisherNamespace, "bao-certificates", "/api/v1/namespaces/" + kindPublisherNamespace + "/configmaps/" + name
+		return kindPublisherNamespace, "application-publisher", "/api/v1/namespaces/" + kindPublisherNamespace + "/configmaps/" + name
 	case projectionProfileMap, vaultReceiptMap:
 		return "prt-iori", "iori", "/api/v1/namespaces/prt-iori/configmaps/" + name
 	default:

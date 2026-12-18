@@ -20,8 +20,7 @@ import (
 )
 
 const (
-	platformKeyRelease       = "bao-agent-keys"
-	platformKeyState         = platformKeyRelease + "-state"
+	platformKeyState         = "bao-agent-keys-state"
 	platformKeyPollPeriod    = time.Second
 	platformAgentStartup     = time.Minute
 	platformAgentProbePeriod = time.Second
@@ -112,7 +111,7 @@ func openPlatformAPIOrigin(origin string) (*kubernetesAPI, error) {
 	return openAPIAddress(authority)
 }
 
-// The standalone bao-agent-keys chart uses the Kubernetes Service. Jobs
+// The platform key initialization Job uses the Kubernetes Service. Jobs
 // with a chart-pinned origin must not fall back to the Service on error.
 func openPlatformKeyAPI() (*kubernetesAPI, error) {
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
@@ -342,7 +341,7 @@ func (api *kubernetesAPI) readPlatformKeyState(ctx context.Context, path, namesp
 	m := cm.Metadata
 	if cm.APIVersion != "v1" || cm.Kind != "ConfigMap" || m.Name != platformKeyState || m.Namespace != namespace ||
 		m.UID == "" || m.ResourceVersion == "" || m.DeletionTimestamp != nil || len(m.OwnerReferences) != 0 ||
-		m.Labels["app.kubernetes.io/managed-by"] != "Helm" || m.Annotations["meta.helm.sh/release-name"] != platformKeyRelease ||
+		m.Labels["app.kubernetes.io/managed-by"] != "Helm" || m.Annotations["meta.helm.sh/release-name"] != strings.TrimPrefix(namespace, "prt-") ||
 		m.Annotations["meta.helm.sh/release-namespace"] != namespace || len(cm.BinaryData) != 0 {
 		return publishedConfigMap{}, errors.New("unexpected owner or type for the platform key state ConfigMap")
 	}

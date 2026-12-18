@@ -76,6 +76,7 @@ func TestPlatformKeyInitializationModes(t *testing.T) {
 
 func TestPlatformKeyInitializationRejectsInvalidReservation(t *testing.T) {
 	for name, mutate := range map[string]func(*publishedConfigMap){
+		"former subrelease": func(cm *publishedConfigMap) { cm.Metadata.Annotations["meta.helm.sh/release-name"] = "bao-agent-keys" },
 		"foreign release":   func(cm *publishedConfigMap) { cm.Metadata.Annotations["meta.helm.sh/release-name"] = "foreign" },
 		"foreign namespace": func(cm *publishedConfigMap) { cm.Metadata.Annotations["meta.helm.sh/release-namespace"] = "foreign" },
 		"foreign manager":   func(cm *publishedConfigMap) { cm.Metadata.Labels["app.kubernetes.io/managed-by"] = "foreign" },
@@ -413,7 +414,7 @@ func newPlatformKeyFixture(t *testing.T, consumer FoundationConsumer) *platformK
 				Name: platformKeyState, Namespace: namespace, UID: "test-uid", ResourceVersion: "1",
 				Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"},
 				Annotations: map[string]string{
-					"meta.helm.sh/release-name": "bao-agent-keys", "meta.helm.sh/release-namespace": namespace,
+					"meta.helm.sh/release-name": strings.TrimPrefix(namespace, "prt-"), "meta.helm.sh/release-namespace": namespace,
 				},
 			},
 		},

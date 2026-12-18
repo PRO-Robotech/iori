@@ -52,7 +52,7 @@ func TestOpenBaoCARootsAcceptsOnlyCurrentCACertificates(t *testing.T) {
 
 func TestApplicationPublisherPublicTrustAcceptsOnlyP256PKIX(t *testing.T) {
 	namespace, release, path := publicTrustTarget("application-publisher-public")
-	if namespace != "prt-oci-publish" || release != "bao-certificates" ||
+	if namespace != "prt-oci-publish" || release != "application-publisher" ||
 		path != "/api/v1/namespaces/prt-oci-publish/configmaps/application-publisher-public" {
 		t.Fatal("unexpected application publisher key destination")
 	}
@@ -126,7 +126,7 @@ func TestOpenBaoCAPublication(t *testing.T) {
 				Metadata: configMetadata{
 					Name: "openbao-ca", Namespace: openBaoNamespace, UID: "fixture-ca-uid", ResourceVersion: "1",
 					Labels: map[string]string{"app.kubernetes.io/managed-by": "Helm"},
-					Annotations: map[string]string{"meta.helm.sh/release-name": "openbao-materials",
+					Annotations: map[string]string{"meta.helm.sh/release-name": "openbao",
 						"meta.helm.sh/release-namespace": openBaoNamespace},
 				},
 			}
