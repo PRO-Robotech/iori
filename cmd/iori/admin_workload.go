@@ -177,7 +177,10 @@ func executeAdminWorkload(ctx context.Context, primary profile, options adminWor
 		}
 		return errAdminWorkloadRegistrationLogin
 	}
-	iori, err := ioriclient.New(ioriclient.Config{Origin: primary.APIURL, CAFile: primary.CAFile, Credentials: actorProvider(primaryCredentials, actor)})
+	iori, err := ioriclient.New(ioriclient.Config{
+		Origin: primary.APIURL, CAFile: primary.CAFile,
+		Credentials: actorProvider(primaryCredentials, actor), RetryRateLimitedReads: true,
+	})
 	if err != nil {
 		return err
 	}
