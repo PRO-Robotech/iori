@@ -116,7 +116,8 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 		}
 	}()
 	_, anchors := kindPKIFixture(t)
-	plan, err := foundationPlan(anchors["root.crt"])
+	kubernetesCA := anchors["root.crt"]
+	plan, err := foundationPlan(kubernetesCA)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,6 +138,9 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	if err := bao.provisionApplications(ctx, init.Root, anchors); err != nil {
 		t.Fatal(err)
 	}
+	if err := bao.prepareKindManagedHTTPS(ctx, init.Root, kubernetesCA, anchors, "prt-envoy.svc.cluster.local"); err != nil {
+		t.Fatal(err)
+	}
 	if got := probes.Load(); got < 2 {
 		t.Fatalf("expected both unavailable JWKS probes on loopback, got %d", got)
 	}
@@ -145,6 +149,9 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Run("managed HTTPS issuer", func(t *testing.T) {
+		checkNativeManagedIssuer(t, ctx, bao, init.Root, root)
+	})
 	for _, role := range kindPKIRoles {
 		t.Run(role.name, func(t *testing.T) {
 			issuer, err := kindIntermediate(root, anchors[role.authority+".ca.crt"], role.authority, time.Now())
