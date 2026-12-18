@@ -51,8 +51,14 @@
   {{- fail "the OpenBao CLI login profile requires registration enrollment" -}}
 {{- end -}}
 {{- $profiles := dict "postgres" ($postgres.enabled | default false) "modes" $modes -}}
-{{- $owned := list "iori-oauth-initializer" -}}
-{{- $ownedKinds := list "Secret" "ServiceAccount" "Role" "RoleBinding" "ConfigMap" "Job" "NetworkPolicy" -}}
+{{- $owned := list "iori-oauth-initializer" "kacho-iori-gateway" "iori-gateway" -}}
+{{- $expectedOrigins := dict "primary" "https://iori-api.prt-iori.svc.cluster.local"
+                            "registration" "https://iori-registration-login.prt-iori.svc.cluster.local"
+                            "vault" "https://iori-vault-portal.prt-iori.svc.cluster.local" -}}
+{{- $expectedIssuer := "https://kaname.prt-kaname.svc.cluster.local:9096" -}}
+{{- $expectedAudiences := dict "primary" $expectedOrigins.primary "registration" $expectedIssuer
+                              "vault" "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
+{{- $ownedKinds := list "Service" "StatefulSet" "Deployment" "Secret" "ServiceAccount" "Role" "RoleBinding" "ConfigMap" "Job" "NetworkPolicy" -}}
 {{- $origins := list -}}
 {{- $audiences := list -}}
 {{- $clients := list -}}
@@ -86,6 +92,14 @@
   {{- end -}}
   {{- if or (has $profile.origin $origins) (has $audience $audiences) (has $values.enrollment.clientName $clients) -}}
     {{- fail "api.cliLogin requires different origins, audiences and Kaname client names" -}}
+  {{- end -}}
+  {{- if not (and (eq $.Values.installationId "iori-mvp") (eq $profile.origin (get $expectedOrigins $mode))
+                  (eq $kaname.issuer $expectedIssuer) (eq $kaname.audience (get $expectedAudiences $mode))
+                  (eq $values.enrollment.bootstrapAudience $expectedIssuer)
+                  (eq $values.enrollment.clientName (printf "iori-cli-%s" $mode))
+                  (eq $values.enrollment.kanameNamespace "prt-kaname") (eq $values.enrollment.kanameTrustDomain "kaname.local")
+                  (has "2" $profile.allowedAcrs) (not (without $profile.allowedAcrs "2" "3"))) -}}
+    {{- fail (printf "cliLogin.%s does not match the installed Kind application gateway" $mode) -}}
   {{- end -}}
   {{- $origins = append $origins $profile.origin -}}
   {{- $audiences = append $audiences $audience -}}

@@ -6,6 +6,7 @@
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
 import base64
+import hashlib
 import io
 import json
 import os
@@ -432,6 +433,212 @@ class CertificateInventoryTest(unittest.TestCase):
             with self.assertRaises(acceptance.AcceptanceFailure):
                 acceptance.verify_installed_certificates(self.items)
             spec[field] = old
+
+
+class PublicGatewayTest(unittest.TestCase):
+    group = "gateway.networking.k8s.io"
+    version = group + "/v1"
+    controller = "gateway.envoyproxy.io/prt-envoy"
+
+    def setUp(self):
+        self.documents = {}
+        self.add_pods()
+        self.add_receipts()
+        self.add_routes()
+        self.runner = SimpleNamespace(read_kube=Mock(side_effect=lambda *args: self.documents[args]))
+
+    def resource(self, kind, name, namespace, release, uid, spec=None, version="v1"):
+        obj = {"kind": kind, "apiVersion": version, "metadata": {
+            "name": name, "namespace": namespace, "generation": 2, "uid": f"00000000-0000-4000-8000-{uid:012}",
+            "labels": {"app.kubernetes.io/managed-by": "Helm"},
+            "annotations": {"meta.helm.sh/release-name": release, "meta.helm.sh/release-namespace": namespace},
+        }}
+        if spec is not None:
+            obj["spec"] = spec
+        return obj
+
+    def add_pods(self):
+        labels = {"app.kubernetes.io/name": "iori-gateway", "app.kubernetes.io/instance": "iori-gateway"}
+        sts = self.resource("StatefulSet", "iori-gateway", "prt-iori", "iori", 1, {
+            "replicas": 2, "serviceName": "iori-gateway", "podManagementPolicy": "OrderedReady",
+            "selector": {"matchLabels": labels},
+        }, "apps/v1")
+        sts["status"] = {"replicas": 2, "readyReplicas": 2, "currentReplicas": 2, "updatedReplicas": 2,
+                         "observedGeneration": 2, "currentRevision": "gateway-2", "updateRevision": "gateway-2"}
+        self.documents["get", "statefulset.apps", "iori-gateway", "-n", "prt-iori"] = self.sts = sts
+        sa = self.resource("ServiceAccount", "kacho-iori-gateway", "prt-iori", "iori", 2)
+        sa["automountServiceAccountToken"] = False
+        self.documents["get", "serviceaccount", "kacho-iori-gateway", "-n", "prt-iori"] = sa
+
+        def mount(name, path, read_only=False):
+            return {"name": name, "mountPath": path, "readOnly": read_only}
+
+        def source(kind, name, **items):
+            return {kind: {"name": name, "items": [{"key": key, "path": path} for key, path in items.items()]}}
+
+        pods = []
+        for replica in range(2):
+            pod = self.resource("Pod", f"iori-gateway-{replica}", "prt-iori", "iori", replica + 3, {
+                "serviceAccountName": "kacho-iori-gateway", "automountServiceAccountToken": False,
+                "initContainers": [
+                    {"name": "prepare-gateway", "volumeMounts": [
+                        mount("adapter", "/var/run/iori/hook"),
+                        mount("kube-api", "/var/run/iori/kind-identity/kubernetes", True),
+                    ]},
+                    {"name": "gateway-oauth", "volumeMounts": [
+                        mount("adapter", "/var/run/iori/hook", True),
+                        mount("enrollment", "/var/run/iori/portal-enrollment", True),
+                        mount("kube-api", "/var/run/iori/portal-enrollment-kubernetes", True),
+                        mount("agent-config", "/etc/iori/bao-agent", True),
+                        mount("agent-auth", "/var/run/iori/bao-agent-auth", True),
+                        mount("agent-socket", "/var/run/iori/bao-agent"),
+                    ]},
+                ],
+                "containers": [{"name": "iori-gateway", "args": ["public-gateway"],
+                                "volumeMounts": [mount("gateway", "/var/run/iori/gateway", True)]}],
+                "volumes": [{"name": "gateway", "projected": {"sources": [
+                    source("configMap", "bao-certificates-trust",
+                           **{"backend-servers.ca.crt": "backend-ca.crt", "kaname-server.ca.crt": "kaname-ca.crt",
+                              "kaname-internal.ca.crt": "iam-ca.crt", "kaname-login-edge.ca.crt": "login-ca.crt"}),
+                    source("secret", "tls-iori-gateway-server", **{"tls.crt": "server.crt", "tls.key": "server.key"}),
+                    source("secret", "tls-iori-gateway-to-kaname-client", **{"tls.crt": "iam.crt", "tls.key": "iam.key"}),
+                    source("secret", "tls-iori-gateway-to-kaname-login-client", **{"tls.crt": "login.crt", "tls.key": "login.key"}),
+                    source("configMap", "iori-api-oauth-primary-receipt", **{"client-id": "primary.id"}),
+                    source("configMap", "iori-api-oauth-registration-receipt", **{"client-id": "registration.id"}),
+                ]}}],
+            })
+            pod["metadata"]["labels"].update(labels, **{"controller-revision-hash": "gateway-2"})
+            pod["metadata"]["ownerReferences"] = [
+                {"kind": "StatefulSet", "apiVersion": "apps/v1", "name": "iori-gateway", "uid": sts["metadata"]["uid"], "controller": True}
+            ]
+            pod["status"] = {"phase": "Running", "conditions": [{"type": kind, "status": "True"} for kind in ("Ready", "Initialized")],
+                             "initContainerStatuses": [{"name": name, "state": {"terminated": {"exitCode": 0}}}
+                                                       for name in ("prepare-gateway", "gateway-oauth")],
+                             "containerStatuses": [{"name": "iori-gateway", "state": {"running": {}}, "ready": True}]}
+            pods.append(pod)
+        selector = "app.kubernetes.io/name=iori-gateway,app.kubernetes.io/instance=iori-gateway"
+        self.documents["get", "pods", "-n", "prt-iori", "-l", selector] = {"items": pods}
+        self.pods = pods
+
+    def add_receipts(self):
+        self.receipts, self.jobs = {}, {}
+        for i, (purpose, origin) in enumerate(acceptance.PORTALS, start=1):
+            audience = (origin, acceptance.KANAME, "https://openbao.prt-openbao.svc.cluster.local:8200")[i - 1]
+            job_name = f"iori-api-oauth-{purpose}"
+            self.jobs[purpose] = self.documents["get", "jobs.batch", "-n", "prt-iori",
+                                               "--field-selector", f"metadata.name={job_name}"] = {"items": []}
+            receipt_name, callback, client_name = f"{job_name}-receipt", f"{origin}/cli/v1/oauth/callback", f"iori-cli-{purpose}"
+            receipt = self.resource("ConfigMap", receipt_name, "prt-iori", "iori", 10 + i)
+            meta = receipt["metadata"]
+            meta["labels"]["iori.pro-robotech.io/installation-id"] = "iori-mvp"
+            meta["annotations"].update({
+                "helm.sh/resource-policy": "keep",
+                "iori.pro-robotech.io/portal-client-name": client_name,
+                "iori.pro-robotech.io/kaname-issuer": acceptance.KANAME,
+                "iori.pro-robotech.io/kaname-audience": audience,
+                "iori.pro-robotech.io/portal-oauth-callback": callback,
+                "iori.pro-robotech.io/portal-enrollment-purpose": purpose,
+            })
+            scope = ["iori.portal-oauth.v2", "iori-mvp", "prt-iori", "iori", receipt_name, meta["uid"],
+                     purpose, client_name, acceptance.KANAME, audience, callback]
+            receipt.update(immutable=True, data={"attempt": f"{i:032}", "client-id": f"oic-{i:017}", "resource-id": f"ic-{i:017}",
+                                                "binding": hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()})
+            self.receipts[purpose] = self.documents["get", "configmap", receipt_name, "-n", "prt-iori"] = receipt
+
+    def add_routes(self):
+        service = self.resource("Service", "iori-gateway", "prt-iori", "iori", 20, {
+            "selector": {"app.kubernetes.io/name": "iori-gateway", "app.kubernetes.io/instance": "iori-gateway"},
+            "ports": [{"name": "public", "port": 443, "protocol": "TCP", "targetPort": "public"}], "type": "ClusterIP",
+        })
+        self.documents["get", "service", "iori-gateway", "-n", "prt-iori"] = service
+        self.grant = self.resource("ReferenceGrant", "kaname-to-iori-gateway", "prt-iori", "iori", 21, {
+            "from": [{"group": self.group, "kind": "HTTPRoute", "namespace": "prt-kaname"}],
+            "to": [{"group": "", "kind": "Service", "name": "iori-gateway"}],
+        }, self.version)
+        self.documents["get", "referencegrants." + self.group, "kaname-to-iori-gateway", "-n", "prt-iori"] = self.grant
+        hostname = "iori-gateway.prt-iori.svc.cluster.local"
+        self.policy = self.resource("BackendTLSPolicy", "iori-gateway", "prt-iori", "iori", 22, {
+            "targetRefs": [{"group": "", "kind": "Service", "name": "iori-gateway", "sectionName": "public"}],
+            "validation": {"hostname": hostname, "subjectAltNames": [{"type": "Hostname", "hostname": hostname}],
+                           "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "iori-gateway-backend-ca"}]},
+        }, self.version)
+        self.documents["get", "backendtlspolicies." + self.group, "iori-gateway", "-n", "prt-iori"] = self.policy
+        self.policy["status"] = {"ancestors": []}
+        self.routes = {}
+        for i, (namespace, name, listener, host, path) in enumerate((
+            ("prt-iori", "iori-api", "iori-api", "iori-api.prt-iori.svc.cluster.local", "/"),
+            ("prt-iori", "iori-registration-login", "iori-registration-login", "iori-registration-login.prt-iori.svc.cluster.local", "/cli/v1"),
+            ("prt-iori", "iori-vault-login", "iori-vault-login", "iori-vault-portal.prt-iori.svc.cluster.local", "/cli/v1"),
+            ("prt-kaname", "kaname-auth-edge", "kaname-auth", "kaname.prt-kaname.svc.cluster.local", "/iam/v1/token"),
+        ), start=23):
+            parent = {"name": "public-gw", "namespace": "prt-envoy", "sectionName": listener}
+            conditions = [{"type": condition, "status": "True", "observedGeneration": 2} for condition in ("Accepted", "ResolvedRefs")]
+            backend = {"group": "", "kind": "Service", "name": "iori-gateway", "port": 443}
+            dynamic = {"matches": [{"path": {"type": "PathPrefix", "value": path}}], "backendRefs": [backend]}
+            rules = [dynamic]
+            if namespace == "prt-kaname":
+                backend["namespace"] = "prt-iori"
+                for filter_name, paths in (("form", ("/login", "/registration", "/verification")), ("script", ("/kaname-auth.js",))):
+                    rules.append({"matches": [{"method": "GET", "path": {"type": "Exact", "value": path}} for path in paths],
+                                  "filters": [{"type": "ExtensionRef", "extensionRef": {
+                                      "group": "gateway.envoyproxy.io", "kind": "HTTPRouteFilter", "name": "kaname-auth-edge-" + filter_name,
+                                  }}]})
+            route = self.resource("HTTPRoute", name, namespace, namespace.removeprefix("prt-"), i,
+                                  {"parentRefs": [parent], "hostnames": [host], "rules": rules}, self.version)
+            route["status"] = {"parents": [{"parentRef": dict(parent), "controllerName": self.controller,
+                                            "conditions": deepcopy(conditions)}]}
+            self.policy["status"]["ancestors"].append({"ancestorRef": dict(parent), "controllerName": self.controller, "conditions": conditions})
+            routes = self.documents.setdefault(("get", "httproutes." + self.group, "-n", namespace), {"items": []})
+            routes["items"].append(route)
+            self.routes[name] = route
+
+    def test_public_gateway_accepts_public_objects_without_fetching_secrets(self):
+        acceptance.verify_public_gateway(self.runner)
+        self.assertEqual(len(self.runner.read_kube.mock_calls), len(self.documents))
+        self.assertEqual({c.args for c in self.runner.read_kube.mock_calls}, set(self.documents))
+
+    def test_rejects_stale_or_unisolated_runtime_and_failed_init(self):
+        for fault, expected in (
+            (lambda: self.sts["status"].update(readyReplicas=1), "ready replicas"),
+            (lambda: self.pods[1]["metadata"]["ownerReferences"][0].update(uid="foreign"), "foreign owner"),
+            (lambda: self.pods[1]["status"]["initContainerStatuses"][1]["state"]["terminated"].update(exitCode=1), "did not both succeed"),
+            (lambda: self.pods[1]["spec"].update(automountServiceAccountToken=True), "exposes installation credentials"),
+            (lambda: self.pods[0]["spec"]["containers"][0]["volumeMounts"].append({"name": "agent-auth"}), "unexpected volume access"),
+            (lambda: self.pods[0]["spec"]["volumes"][0]["projected"]["sources"].append({"serviceAccountToken": {}}), "unexpected credentials"),
+        ):
+            with self.subTest(expected=expected):
+                self.setUp()
+                fault()
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, expected):
+                    acceptance.verify_public_gateway(self.runner)
+
+    def test_rejects_old_jobs_unsealed_rebound_and_duplicate_receipts(self):
+        for fault, expected in (
+            (lambda: self.jobs["vault"]["items"].append({"metadata": {"name": "iori-api-oauth-vault"}}), "retired"),
+            (lambda: self.receipts["registration"].update(immutable=False), "not sealed for registration"),
+            (lambda: self.receipts["registration"]["data"].update(binding=self.receipts["primary"]["data"]["binding"]), "not sealed for registration"),
+            (lambda: self.receipts["registration"]["data"].update(**{"client-id": self.receipts["primary"]["data"]["client-id"]}), "not distinct"),
+        ):
+            with self.subTest(expected=expected):
+                self.setUp()
+                fault()
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, expected):
+                    acceptance.verify_public_gateway(self.runner)
+
+    def test_rejects_direct_backends_broad_grants_and_stale_controller_status(self):
+        for fault, expected in (
+            (lambda: self.grant["spec"]["to"][0].pop("name"), "unexpected scope"),
+            (lambda: self.routes["iori-api"]["spec"]["rules"][0]["backendRefs"][0].update(name="iori-api"), "outside the gateway"),
+            (lambda: self.routes["kaname-auth-edge"]["spec"]["rules"][0]["backendRefs"][0].update(namespace="prt-kaname"), "outside the gateway"),
+            (lambda: self.routes["kaname-auth-edge"]["spec"]["rules"][1]["filters"][0]["extensionRef"].update(name="rogue"), "unexpected inline response"),
+            (lambda: self.routes["iori-api"]["status"]["parents"][0]["conditions"][0].update(observedGeneration=1), "not accepted"),
+            (lambda: self.policy["status"]["ancestors"][0]["conditions"][1].update(status="False"), "is not ready"),
+        ):
+            with self.subTest(expected=expected):
+                self.setUp()
+                fault()
+                with self.assertRaisesRegex(acceptance.AcceptanceFailure, expected):
+                    acceptance.verify_public_gateway(self.runner)
 
 
 class WorkerSpecTest(unittest.TestCase):
@@ -2619,9 +2826,9 @@ class AcceptanceInputTest(unittest.TestCase):
         ]
 
     def test_install_jobs_reject_failure_target_foreign_owner_and_partial_completion(self):
-        self.assertEqual(len(acceptance.INSTALL_JOBS), 19)
+        self.assertEqual(len(acceptance.INSTALL_JOBS), 16)
         self.assertEqual(len(acceptance.RELEASES), 10)
-        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 19)
+        self.assertEqual(len({(ns, job) for ns, job, *_ in acceptance.INSTALL_JOBS}), 16)
         for ns, _, owner, release, _ in acceptance.INSTALL_JOBS:
             self.assertEqual(owner, ns)
             self.assertEqual(acceptance.RELEASES[ns], (release,))
@@ -2690,6 +2897,7 @@ class AcceptanceInputTest(unittest.TestCase):
             redirect_stdout(io.StringIO()),
             patch.object(acceptance, "output", checks.output),
             patch.object(acceptance, "verify_installed_certificates", checks.certificates),
+            patch.object(acceptance, "verify_public_gateway", checks.public_gateway),
             patch.object(acceptance, "verify_admission_transport", checks.admission),
             patch.object(acceptance, "verify_managed_https_issuer_admission", checks.issuer_admission),
             patch.object(acceptance, "port_forward", checks.forward),
@@ -2704,6 +2912,7 @@ class AcceptanceInputTest(unittest.TestCase):
               for ns, name, *_ in acceptance.INSTALL_JOBS),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([]),
+            call.public_gateway(runner),
             call.admission(runner),
             call.issuer_admission(runner),
             call.forward(kubectl, "prt-iori", "pod/iori-admin-0", 17240),
@@ -2780,6 +2989,7 @@ class AcceptanceInputTest(unittest.TestCase):
                     for ns, names in acceptance.RELEASES.items() for name in names]
         with (redirect_stdout(io.StringIO()),
               patch.object(acceptance, "output", side_effect=[b"kind-isolated\n", json.dumps(releases).encode()]),
+              patch.object(acceptance, "verify_public_gateway"),
               patch.object(acceptance, "verify_admission_transport") as admission,
               patch.object(acceptance, "admission_readiness") as readiness,
               patch.object(acceptance, "verify_managed_https_issuer_admission"), patch.object(acceptance, "Browser"),

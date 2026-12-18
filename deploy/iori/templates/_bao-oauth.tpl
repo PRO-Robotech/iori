@@ -88,8 +88,7 @@ listener "unix" {
 {{- $root := .root -}}
 {{- $profiles := .profiles -}}
 {{- $namespace := $root.Release.Namespace -}}
-{{- $account := "iori-oauth-initializer" -}}
-{{- $labels := dict "app.kubernetes.io/name" $account -}}
+{{- $account := "kacho-iori-gateway" -}}
 {{- $configData := dict "agent.hcl" (include "iori.apiBaoOAuthAgentHCL" .) "ca.crt" (include "iori.openBaoAgentCA" $root) -}}
 {{- $agentConfig := printf "%s-agent-%s" $account (toJson $configData | sha256sum | trunc 12) -}}
 {{- $names := list -}}
@@ -148,119 +147,206 @@ metadata:
 roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $account }}}
 subjects:
   - {kind: ServiceAccount, name: {{ $account }}, namespace: {{ $namespace }}}
----
-apiVersion: networking.k8s.io/v1
-kind: NetworkPolicy
-metadata:
-  name: {{ $account }}
-  namespace: {{ $namespace }}
-spec:
-  podSelector:
-    matchLabels: {{ $labels | toYaml | nindent 6 }}
-  policyTypes: [Ingress, Egress]
-  ingress: []
-  egress: {{ $egress | toYaml | nindent 4 }}
+{{- $gateway := "iori-gateway" -}}
+{{- $tags := dict "app.kubernetes.io/name" $gateway "app.kubernetes.io/instance" $gateway -}}
+{{- $adapter := $profiles.primary.enrollment.image -}}
+{{- $primaryInit := get .init $profiles.primary.name -}}
+{{- $settings := dict -}}
+{{- $install := false -}}
 {{- range $purpose := $profiles.modes }}
 {{- $profile := get $profiles $purpose }}
 {{- $init := get $.init $profile.name }}
+{{- if ne $adapter $profile.enrollment.image }}
+  {{- fail "all OAuth profiles must use the same pinned gateway adapter" }}
+{{- end }}
 {{- $config := $init.config | mustFromJson }}
 {{- $receipt := include "iori.apiBaoOAuthReceipt" (dict "root" $root "profile" $profile "config" $config) | fromJson }}
 {{- if $receipt.immutable }}
   {{- $_ := set $config.openBao "mode" "verify" }}
+{{- else }}
+  {{- $install = true }}
 {{- end }}
-{{- $json := $config | mustToJson }}
-{{- $enrollmentConfig := printf "%s-config-%s" $profile.name ($json | sha256sum | trunc 12) }}
+{{- $_ := set $settings (printf "%s.json" $purpose) ($config | mustToJson) }}
 ---
 {{ $receipt | toYaml }}
+{{- end }}
+{{- $settingsName := printf "%s-oauth-%s" $gateway (toJson $settings | sha256sum | trunc 12) }}
 ---
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ $enrollmentConfig }}
+  name: {{ $settingsName }}
   namespace: {{ $namespace }}
 immutable: true
-data:
-  enrollment.json: {{ $json | quote }}
+data: {{ $settings | toYaml | nindent 2 }}
 ---
-apiVersion: batch/v1
-kind: Job
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
 metadata:
-  name: {{ $profile.name }}
+  name: {{ $gateway }}
   namespace: {{ $namespace }}
-  labels: {{ $labels | toYaml | nindent 4 }}
 spec:
-  {{- /* Dependent Jobs spend part of their deadline waiting for the primary
-         receipt. Reserve another 90 s for enrollment within Helm's 12 min. */}}
-  activeDeadlineSeconds: {{ ternary 600 690 (eq $purpose "primary") }}
-  backoffLimit: 2
+  podSelector:
+    matchLabels: {{ $tags | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-envoy}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: envoy
+              app.kubernetes.io/component: proxy
+              app.kubernetes.io/managed-by: envoy-gateway
+              gateway.envoyproxy.io/owning-gateway-name: public-gw
+              gateway.envoyproxy.io/owning-gateway-namespace: prt-envoy
+      ports: [{port: 8443, protocol: TCP}]
+  egress:
+    {{- $egress | toYaml | nindent 4 }}
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
+      ports: [{port: 8443, protocol: TCP}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-kaname}
+          podSelector:
+            matchLabels: {app: kaname}
+      ports:
+        - {port: 9096, protocol: TCP}
+        - {port: 9097, protocol: TCP}
+        - {port: 9100, protocol: TCP}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $gateway }}
+  namespace: {{ $namespace }}
+spec:
+  type: ClusterIP
+  selector: {{ $tags | toYaml | nindent 4 }}
+  ports: [{name: public, port: 443, targetPort: public, protocol: TCP}]
+---
+{{- /* OrderedReady prevents concurrent minting on the initial cold start.
+       The durable receipt and KV CAS still fence every replay. */}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $gateway }}
+  namespace: {{ $namespace }}
+  labels: {{ $tags | toYaml | nindent 4 }}
+spec:
+  serviceName: {{ $gateway }}
+  replicas: 2
+  podManagementPolicy: OrderedReady
+  selector:
+    matchLabels: {{ $tags | toYaml | nindent 6 }}
   template:
     metadata:
-      labels: {{ $labels | toYaml | nindent 8 }}
+      labels: {{ $tags | toYaml | nindent 8 }}
+        app.kubernetes.io/version: {{ $root.Values.api.sourceRevision | quote }}
     spec:
+      {{- with (include "iori.kindServiceDNS" $root) }}{{ . | nindent 6 }}{{- end }}
       serviceAccountName: {{ $account }}
       automountServiceAccountToken: false
       enableServiceLinks: false
-      restartPolicy: Never
-      nodeSelector:
-        kubernetes.io/os: linux
-        kubernetes.io/arch: amd64
+      terminationGracePeriodSeconds: 30
+      nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
-        seccompProfile:
-          type: RuntimeDefault
+        seccompProfile: {type: RuntimeDefault}
       {{- with $root.Values.api.imagePullSecrets }}
       imagePullSecrets: {{ toYaml . | nindent 8 }}
       {{- end }}
       initContainers:
-        - name: wait-for-consumer
-          image: {{ $profile.enrollment.image | quote }}
+        - name: prepare-gateway
+          image: {{ $adapter | quote }}
           imagePullPolicy: IfNotPresent
-          args: [wait-platform-key-consumer, {{ $namespace | quote }}, {{ $init.apiOrigin | quote }}]
+          args: [prepare-gateway, {{ $primaryInit.apiOrigin | quote }}]
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
             requests: {cpu: 25m, memory: 32Mi}
             limits: {cpu: 250m, memory: 128Mi}
           volumeMounts:
             - {name: kube-api, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
-        - name: openbao-agent
+            - {name: adapter, mountPath: /var/run/iori/hook}
+        - name: gateway-oauth
           image: {{ include "iori.openBaoAgentImage" $root | quote }}
           imagePullPolicy: IfNotPresent
-          command: [/usr/bin/bao]
-          args: [agent, -config=/etc/iori/bao-agent/agent.hcl]
-          restartPolicy: Always
+          command: [/var/run/iori/hook/iori-adapter]
+          args: [gateway-oauth]
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
-            requests: {cpu: 25m, memory: 32Mi}
-            limits: {cpu: 250m, memory: 128Mi}
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {cpu: 500m, memory: 256Mi}
           volumeMounts:
+            - {name: adapter, mountPath: /var/run/iori/hook, readOnly: true}
+            - {name: enrollment, mountPath: {{ $primaryInit.mount | quote }}, readOnly: true}
+            - {name: kube-api, mountPath: {{ $primaryInit.tokenMount | quote }}, readOnly: true}
             - {name: agent-config, mountPath: /etc/iori/bao-agent, readOnly: true}
             - {name: agent-auth, mountPath: /var/run/iori/bao-agent-auth, readOnly: true}
             - {name: agent-socket, mountPath: /var/run/iori/bao-agent}
       containers:
-        - name: enroll
-          image: {{ $profile.enrollment.image | quote }}
+        - name: iori-gateway
+          image: {{ $adapter | quote }}
           imagePullPolicy: IfNotPresent
-          args: [portal-enroll, --config, {{ printf "%s/enrollment.json" $init.mount | quote }}]
+          args: [public-gateway]
+          ports:
+            - {name: public, containerPort: 8443, protocol: TCP}
+            - {name: ops, containerPort: 18081, protocol: TCP}
+          startupProbe:
+            httpGet: {path: /readyz, port: ops}
+            periodSeconds: 2
+            failureThreshold: 55
+          readinessProbe:
+            httpGet: {path: /readyz, port: ops}
+            periodSeconds: 3
+          livenessProbe:
+            httpGet: {path: /livez, port: ops}
+            periodSeconds: 10
           securityContext: {{ $security | toYaml | nindent 12 }}
           resources:
-            requests: {cpu: 50m, memory: 32Mi}
-            limits: {cpu: 300m, memory: 96Mi}
+            requests: {cpu: 50m, memory: 48Mi}
+            limits: {cpu: "1", memory: 256Mi}
           volumeMounts:
-            - {name: enrollment, mountPath: {{ $init.mount | quote }}, readOnly: true}
-            - {name: kube-api, mountPath: {{ $init.tokenMount | quote }}, readOnly: true}
-            - {name: agent-socket, mountPath: /var/run/iori/bao-agent, readOnly: true}
+            - {name: gateway, mountPath: /var/run/iori/gateway, readOnly: true}
       volumes:
-        - name: enrollment
+        - name: adapter
+          emptyDir: {sizeLimit: 128Mi}
+        - name: gateway
           projected:
-            defaultMode: 288
+            defaultMode: 0440
             sources:
               - configMap:
-                  name: {{ $enrollmentConfig }}
-                  items: [{key: enrollment.json, path: enrollment.json}]
-              {{- if not $receipt.immutable }}
+                  name: bao-certificates-trust
+                  items:
+                    - {key: backend-servers.ca.crt, path: backend-ca.crt}
+                    - {key: kaname-server.ca.crt, path: kaname-ca.crt}
+                    - {key: kaname-internal.ca.crt, path: iam-ca.crt}
+                    - {key: kaname-login-edge.ca.crt, path: login-ca.crt}
+              {{- range $peer, $role := dict "server" "iori-gateway-server" "login" "iori-gateway-to-kaname-login-client" "iam" "iori-gateway-to-kaname-client" }}
+              - secret:
+                  name: {{ include "iori.baoCertificateSecret" $role }}
+                  items: [{key: tls.crt, path: {{ $peer }}.crt}, {key: tls.key, path: {{ $peer }}.key}]
+              {{- end }}
+              {{- /* Kubelet mounts every volume before running init containers.
+                     The keys appear after enrollment, before serving traffic. */}}
+              {{- range $purpose := list "primary" "registration" }}
+              - configMap:
+                  name: {{ (get $profiles $purpose).receiptName }}
+                  optional: true
+                  items: [{key: client-id, path: {{ $purpose }}.id}]
+              {{- end }}
+        - name: enrollment
+          projected:
+            defaultMode: 0440
+            sources:
+              - configMap:
+                  name: {{ $settingsName }}
+              {{- if $install }}
               - configMap:
                   name: bao-certificates-trust
                   items: [{key: kaname-server.ca.crt, path: kaname-ca.pem}]
@@ -270,15 +356,6 @@ spec:
               - secret:
                   name: {{ include "iori.baoCertificateSecret" "kaname-internal" }}
                   items: [{key: tls.crt, path: edge.crt}, {key: tls.key, path: edge.key}]
-              {{- if ne $purpose "primary" }}
-              {{- /* Let one Job provision the shared Kaname bootstrap identity on a cold
-                     installation. Only the sealed primary receipt contains binding.
-                     This public field gates scheduling, never authorization. */}}
-              - configMap:
-                  name: {{ $profiles.primary.receiptName }}
-                  optional: false
-                  items: [{key: binding, path: primary.ready}]
-              {{- end }}
               {{- end }}
         - name: agent-config
           configMap:
@@ -287,17 +364,16 @@ spec:
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
         - name: agent-auth
           projected:
-            defaultMode: 288
+            defaultMode: 0440
             sources:
               - serviceAccountToken: {audience: "iori://kind/iori-oauth-initializer", expirationSeconds: 600, path: token}
         - name: kube-api
           projected:
-            defaultMode: 288
+            defaultMode: 0440
             sources:
               - configMap:
                   name: kube-root-ca.crt
                   items: [{key: ca.crt, path: ca.crt}]
               - serviceAccountToken: {expirationSeconds: 600, path: token}
-{{- end }}
 {{ printf "\n---\n" -}}
 {{- end -}}

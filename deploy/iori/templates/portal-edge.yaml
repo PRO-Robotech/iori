@@ -37,22 +37,14 @@
 {{- if or (ne .Release.Namespace "prt-iori") (not .Values.api.enabled) (not $cliLogin) -}}
   {{- fail "the shared public-gw route must be installed with the embedded API login in prt-iori" -}}
 {{- end -}}
-{{- $publicPeer := false -}}
-{{- range .Values.api.peers.public -}}
-  {{- if and (eq .namespace "prt-envoy") (eq (get .podLabels "gateway.envoyproxy.io/owning-gateway-name") "public-gw")
-             (eq (get .podLabels "gateway.envoyproxy.io/owning-gateway-namespace") "prt-envoy") -}}
-    {{- $publicPeer = true -}}
-  {{- else -}}
-    {{- fail "api.peers.public must allow only the proxy of prt-envoy/public-gw" -}}
-  {{- end -}}
-{{- end -}}
-{{- if not $publicPeer -}}
-  {{- fail "api.peers.public must allow the proxy of prt-envoy/public-gw" -}}
+{{- $gatewayLabels := dict "app.kubernetes.io/name" "iori-gateway" "app.kubernetes.io/instance" "iori-gateway" -}}
+{{- if not (deepEqual .Values.api.peers.public (list (dict "namespace" "prt-iori" "podLabels" $gatewayLabels))) -}}
+  {{- fail "api.peers.public must allow only prt-iori/iori-gateway" -}}
 {{- end -}}
 {{- $backendCA := include "iori.portalEdgeDNSName" (dict "field" "portalEdge.backendCAConfigMap" "name" $edge.backendCAConfigMap) -}}
-{{- $backendHostname := include "iori.portalEdgeDNSName" (dict "field" "portalEdge.backendHostname" "name" ($edge.backendHostname | default "iori-api.prt-iori.svc.cluster.local")) -}}
-{{- if regexMatch `^[0-9.]+$` $backendHostname -}}
-  {{- fail "portalEdge.backendHostname must use a DNS hostname" -}}
+{{- $backendHostname := include "iori.portalEdgeDNSName" (dict "field" "portalEdge.backendHostname" "name" ($edge.backendHostname | default "iori-gateway.prt-iori.svc.cluster.local")) -}}
+{{- if ne $backendHostname "iori-gateway.prt-iori.svc.cluster.local" -}}
+  {{- fail "portalEdge.backendHostname must identify iori-gateway" -}}
 {{- end -}}
 {{- with $edge.materials -}}
   {{- if not (and (kindIs "map" .) (eq (len .) 1) (kindIs "string" .backendCA) (hasPrefix "-----BEGIN CERTIFICATE-----" (trim .backendCA))) -}}
@@ -69,15 +61,30 @@ data:
 ---
 {{- end }}
 apiVersion: gateway.networking.k8s.io/v1
+kind: ReferenceGrant
+metadata:
+  name: kaname-to-iori-gateway
+  namespace: prt-iori
+spec:
+  from:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      namespace: prt-kaname
+  to:
+    - group: ""
+      kind: Service
+      name: iori-gateway
+---
+apiVersion: gateway.networking.k8s.io/v1
 kind: BackendTLSPolicy
 metadata:
-  name: iori-api
+  name: iori-gateway
   namespace: prt-iori
 spec:
   targetRefs:
     - group: ""
       kind: Service
-      name: iori-api
+      name: iori-gateway
       sectionName: public
   validation:
     hostname: {{ $backendHostname | quote }}
@@ -112,7 +119,7 @@ spec:
       backendRefs:
         - group: ""
           kind: Service
-          name: iori-api
+          name: iori-gateway
           port: 443
 {{- end -}}
 {{- end -}}

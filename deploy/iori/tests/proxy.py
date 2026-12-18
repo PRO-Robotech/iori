@@ -146,7 +146,7 @@ def kube_documents():
         "cert-manager.io/v1": [("certificates", "Certificate", True), ("issuers", "Issuer", True)],
         "gateway.envoyproxy.io/v1alpha1": [("envoyproxies", "EnvoyProxy", True)],
         "gateway.networking.k8s.io/v1": [("gateways", "Gateway", True), ("httproutes", "HTTPRoute", True), ("tlsroutes", "TLSRoute", True),
-                                         ("backendtlspolicies", "BackendTLSPolicy", True)],
+                                         ("backendtlspolicies", "BackendTLSPolicy", True), ("referencegrants", "ReferenceGrant", True)],
         "rbac.authorization.k8s.io/v1": [
             ("roles", "Role", True), ("rolebindings", "RoleBinding", True),
             ("clusterroles", "ClusterRole", False), ("clusterrolebindings", "ClusterRoleBinding", False),
@@ -864,8 +864,8 @@ class ProxyRenderTests(unittest.TestCase):
 
     def enable_cli_login_fixture(self, values):
         issuer = KANAME
-        primary_audience = "https://iori.fixture.test"
-        bootstrap = "https://kaname.fixture.test/bootstrap"
+        primary_audience = "https://iori-api.prt-iori.svc.cluster.local"
+        bootstrap = issuer
         version = {"groupVersion": "batch/v1", "version": "v1"}
         self.server.documents["/apis"]["groups"].append({
             "name": "batch", "versions": [version], "preferredVersion": version,
@@ -874,25 +874,25 @@ class ProxyRenderTests(unittest.TestCase):
         vault_audience = OPENBAO
         runtime, options = {}, {"enabled": True, "postgres": {"enabled": True}}
         for mode, origin, audience in (("primary", primary_audience, primary_audience),
-                                       ("vault", "https://vault.fixture.test", vault_audience)):
-            runtime[mode] = {"origin": origin, "allowedAcrs": ["fixture-acr"],
+                                       ("vault", "https://iori-vault-portal.prt-iori.svc.cluster.local", vault_audience)):
+            runtime[mode] = {"origin": origin, "allowedAcrs": ["2", "3"],
                              "kaname": {"issuer": issuer, "origin": issuer, "audience": audience}}
             options[mode] = {"enrollment": {
-                "image": IMAGE, "clientName": f"fixture-cli-{mode}", "kanameNamespace": "prt-kaname",
+                "image": IMAGE, "clientName": f"iori-cli-{mode}", "kanameNamespace": "prt-kaname",
                 "kanameTrustDomain": "kaname.local", "bootstrapAudience": bootstrap,
                 "kubernetes": {"apiServerIP": "10.96.0.1"},
             }}
         options["registration"] = deepcopy(options["vault"])
-        options["registration"]["enrollment"]["clientName"] = "fixture-cli-registration"
+        options["registration"]["enrollment"]["clientName"] = "iori-cli-registration"
         runtime["registration"] = {
-            "origin": "https://registration.fixture.test", "allowedAcrs": ["2", "3"],
+            "origin": "https://iori-registration-login.prt-iori.svc.cluster.local", "allowedAcrs": ["2", "3"],
             "kaname": {"issuer": issuer, "origin": issuer, "audience": issuer},
         }
         config = {"cliLogin": runtime, "runtime": {"kanameIssuer": issuer, "publicKaname": {"audience": primary_audience}},
                   "platform": {"vault": {"authMode": "protected-oauth", "protected": {"kaname": {"audience": vault_audience}}}}}
         values["api"].update(cliLogin=options, materialFiles={"config.json": json.dumps(config)}, peers={"public": [{
-            "namespace": "prt-envoy", "podLabels": {"gateway.envoyproxy.io/owning-gateway-name": "public-gw",
-                                                      "gateway.envoyproxy.io/owning-gateway-namespace": "prt-envoy"},
+            "namespace": "prt-iori", "podLabels": {"app.kubernetes.io/name": "iori-gateway",
+                                                     "app.kubernetes.io/instance": "iori-gateway"},
         }]})
         values["portalEdge"] = {"enabled": True, "backendCAConfigMap": "fixture-api-ca"}
         meta = {"name": "kaname", "namespace": "prt-kaname", "labels": {"app.kubernetes.io/managed-by": "Helm"}}
@@ -1638,9 +1638,9 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertNotIn(("Deployment", proof), docs)
         self.assertNotIn(("ServiceAccount", proof), docs)
         self.assertNotIn(("NetworkPolicy", proof), docs)
+        self.assertIn(("StatefulSet", "iori-gateway"), docs)
         self.assertEqual({name for kind, name in docs if kind in {"Pod", "Job", "CronJob"}},
-                         {"openbao-authorization-controller", *(f"iori-api-oauth-{purpose}" for purpose in
-                                                               ("primary", "vault", "registration"))})
+                         {"openbao-authorization-controller"})
         template = docs["Deployment", "iori-proxy"]["spec"]["template"]
         pod = template["spec"]
         selector = {"app.kubernetes.io/name": "iori-proxy", "app.kubernetes.io/instance": "iori-proxy",
@@ -1850,9 +1850,9 @@ class ProxyRenderTests(unittest.TestCase):
         self.assertIn(("Service", "iori-workload-fence-readback"), native_docs)
         self.assertNotIn(("Deployment", "iori-workload-fence-readback"), native_docs)
         self.assertIn(("Deployment", "iori-acl-controller"), native_docs)
+        self.assertIn(("StatefulSet", "iori-gateway"), native_docs)
         self.assertEqual({name for kind, name in native_docs if kind in {"Job", "CronJob", "Pod"}},
-                         {"openbao-authorization-controller", *(f"iori-api-oauth-{purpose}" for purpose in
-                                                               ("primary", "registration", "vault"))})
+                         {"openbao-authorization-controller"})
         human_docs = native_docs
         projected = json.loads(human_docs["ConfigMap", "iori-api-config"]["data"]["config.json"])
         self.assertEqual(projected["vaultProjectionAuthority"]["humanProjection"], {

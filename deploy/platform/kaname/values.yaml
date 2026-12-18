@@ -38,6 +38,7 @@ kaname:
       - prt-kaname/kacho-kaname=edge@internal
       - prt-iori/kacho-api-gateway=edge@internal
       - prt-iori/kacho-iori=registration-reader@internal#svadb6b252c4ed0dc58f
+      - prt-iori/kacho-iori-gateway=edge@internal
       - prt-iori/kacho-iori-api-edge=edge@internal
       - prt-iori/kacho-iori-proxy-edge=edge@internal
       - prt-iori/kacho-iori-database-reference=edge@internal

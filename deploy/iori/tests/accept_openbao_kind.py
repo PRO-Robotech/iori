@@ -63,8 +63,6 @@ INSTALL_JOBS = (
     *(installation_job(ns, "bao-cnpg-profile") for ns in ("prt-kaname", "prt-iori")),
     installation_job("prt-kyverno", "bao-kyverno-profile"),
     installation_job("prt-kaname", "iori-kind-identity"),
-    *(installation_job("prt-iori", "iori-api-oauth-" + purpose)
-      for purpose in ("primary", "registration", "vault")),
     *(installation_job(namespace, "bao-agent-keys", 2)
       for namespace in ("prt-envoy", "prt-kaname", "prt-iori")),
 )
@@ -1262,6 +1260,281 @@ def managed_https_gateway_pending(gateway, http_route, account, route):
     return None
 
 
+PUBLIC_GATEWAY = "iori-gateway"
+PUBLIC_GATEWAY_CONTROLLER = "gateway.envoyproxy.io/prt-envoy"
+PUBLIC_GATEWAY_LABELS = {"app.kubernetes.io/name": PUBLIC_GATEWAY, "app.kubernetes.io/instance": PUBLIC_GATEWAY}
+PUBLIC_GATEWAY_ROUTE_NAMES = {"primary": "iori-api", "registration": "iori-registration-login", "vault": "iori-vault-login"}
+PUBLIC_GATEWAY_INIT_MOUNTS = {
+    "prepare-gateway": {
+        "adapter": ("/var/run/iori/hook", False),
+        "kube-api": ("/var/run/iori/kind-identity/kubernetes", True),
+    },
+    "gateway-oauth": {
+        "adapter": ("/var/run/iori/hook", True),
+        "enrollment": ("/var/run/iori/portal-enrollment", True),
+        "kube-api": ("/var/run/iori/portal-enrollment-kubernetes", True),
+        "agent-auth": ("/var/run/iori/bao-agent-auth", True),
+        "agent-config": ("/etc/iori/bao-agent", True),
+        "agent-socket": ("/var/run/iori/bao-agent", False),
+    },
+}
+
+
+def public_gateway_object(obj, version, kind, namespace, name, release=None):
+    meta = obj.get("metadata", {})
+    require(obj.get("apiVersion") == version and obj.get("kind") == kind and meta.get("namespace") == namespace
+            and meta.get("name") == name and managed_https_uid(meta.get("uid")) and not meta.get("deletionTimestamp"),
+            f"unexpected public gateway {kind} identity")
+    if release:
+        annotations = meta.get("annotations", {})
+        require(meta.get("labels", {}).get("app.kubernetes.io/managed-by") == "Helm"
+                and annotations.get("meta.helm.sh/release-name") == release
+                and annotations.get("meta.helm.sh/release-namespace") == namespace and not meta.get("ownerReferences"),
+                f"unexpected public gateway {kind} Helm owner")
+    return meta
+
+
+def verify_public_gateway_mounts(container, expected):
+    mounts = container.get("volumeMounts", [])
+    require(len(mounts) == len(expected)
+            and {mount.get("name"): (mount.get("mountPath"), mount.get("readOnly", False)) for mount in mounts} == expected
+            and all(not any(mount.get(key) for key in ("subPath", "subPathExpr", "mountPropagation")) for mount in mounts)
+            and not container.get("volumeDevices"),
+            "public gateway container has unexpected volume access")
+
+
+def verify_public_gateway_runtime_projection(volume):
+    require(set(volume) == {"name", "projected"}, "public gateway runtime requires its projected volume")
+    sources = volume["projected"].get("sources", [])
+    expected = {
+        ("configMap", "bao-certificates-trust"): {
+            "backend-servers.ca.crt": "backend-ca.crt", "kaname-server.ca.crt": "kaname-ca.crt",
+            "kaname-internal.ca.crt": "iam-ca.crt", "kaname-login-edge.ca.crt": "login-ca.crt",
+        },
+        ("secret", "tls-iori-gateway-server"): {"tls.crt": "server.crt", "tls.key": "server.key"},
+        ("secret", "tls-iori-gateway-to-kaname-client"): {"tls.crt": "iam.crt", "tls.key": "iam.key"},
+        ("secret", "tls-iori-gateway-to-kaname-login-client"): {"tls.crt": "login.crt", "tls.key": "login.key"},
+        ("configMap", "iori-api-oauth-primary-receipt"): {"client-id": "primary.id"},
+        ("configMap", "iori-api-oauth-registration-receipt"): {"client-id": "registration.id"},
+    }
+    for source in sources:
+        require(len(source) == 1, "public gateway runtime has an unexpected projection")
+        kind, reference = next(iter(source.items()))
+        wanted = expected.pop((kind, reference.get("name")), None)
+        items = reference.get("items", [])
+        require(wanted is not None and len(items) == len(wanted)
+                and {item.get("key"): item.get("path") for item in items} == wanted,
+                "public gateway runtime projects unexpected credentials")
+    require(not expected, "public gateway runtime projection is incomplete")
+
+
+def verify_public_gateway_pods(read):
+    ns, account = "prt-iori", "kacho-iori-gateway"
+    sts = read("get", "statefulset.apps", PUBLIC_GATEWAY, "-n", ns)
+    meta = public_gateway_object(sts, "apps/v1", "StatefulSet", ns, PUBLIC_GATEWAY, "iori")
+    spec, status = sts["spec"], sts.get("status", {})
+    revision = status.get("currentRevision")
+    require(spec.get("replicas") == 2 and spec.get("serviceName") == PUBLIC_GATEWAY
+            and spec.get("podManagementPolicy") == "OrderedReady" and spec.get("selector") == {"matchLabels": PUBLIC_GATEWAY_LABELS}
+            and type(meta.get("generation")) is int and meta["generation"] > 0 and status.get("observedGeneration") == meta["generation"]
+            and all(status.get(key) == 2 for key in ("replicas", "readyReplicas", "currentReplicas", "updatedReplicas"))
+            and revision and revision == status.get("updateRevision"),
+            "public gateway StatefulSet does not have two current, ready replicas")
+    sa = read("get", "serviceaccount", account, "-n", ns)
+    public_gateway_object(sa, "v1", "ServiceAccount", ns, account, "iori")
+    require(sa.get("automountServiceAccountToken") is False, "public gateway ServiceAccount enables token automount")
+    selector = ",".join(f"{key}={value}" for key, value in PUBLIC_GATEWAY_LABELS.items())
+    pods = read("get", "pods", "-n", ns, "-l", selector).get("items", [])
+    expected_names = {f"{PUBLIC_GATEWAY}-{ordinal}" for ordinal in range(2)}
+    require(len(pods) == 2 and {pod.get("metadata", {}).get("name") for pod in pods} == expected_names,
+            "public gateway does not have its two expected Pods")
+    pod_uids = set()
+    for pod in pods:
+        pod_meta = public_gateway_object(pod, "v1", "Pod", ns, pod["metadata"]["name"])
+        pod_uids.add(pod_meta["uid"])
+        owners = pod_meta.get("ownerReferences", [])
+        require(len(owners) == 1
+                and all(owners[0].get(key) == value for key, value in
+                        {"apiVersion": "apps/v1", "kind": "StatefulSet", "name": PUBLIC_GATEWAY,
+                         "uid": meta["uid"], "controller": True}.items())
+                and pod_meta.get("labels", {}).get("controller-revision-hash") == revision,
+                "public gateway Pod has a foreign owner or revision")
+        pod_spec, pod_status = pod["spec"], pod.get("status", {})
+        require(pod_spec.get("serviceAccountName") == account and pod_spec.get("automountServiceAccountToken") is False
+                and not any(pod_spec.get(key) for key in ("shareProcessNamespace", "hostPID", "hostIPC", "hostNetwork", "ephemeralContainers")),
+                "public gateway Pod exposes installation credentials to runtime")
+        require(pod_status.get("phase") == "Running" and
+                all(managed_https_condition(pod, name).get("status") == "True" for name in ("Ready", "Initialized")),
+                "public gateway Pod is not ready")
+        init = pod_spec.get("initContainers", [])
+        init_statuses = pod_status.get("initContainerStatuses", [])
+        require([container.get("name") for container in init] == list(PUBLIC_GATEWAY_INIT_MOUNTS)
+                and len(init_statuses) == len(init) and {item.get("name") for item in init_statuses} == set(PUBLIC_GATEWAY_INIT_MOUNTS)
+                and all(item.get("state", {}).get("terminated", {}).get("exitCode") == 0 for item in init_statuses),
+                "public gateway installation init containers did not both succeed")
+        for container in init:
+            verify_public_gateway_mounts(container, PUBLIC_GATEWAY_INIT_MOUNTS[container["name"]])
+        containers = pod_spec.get("containers", [])
+        container_statuses = pod_status.get("containerStatuses", [])
+        require(len(containers) == len(container_statuses) == 1 and containers[0].get("name") == PUBLIC_GATEWAY
+                and containers[0].get("args") == ["public-gateway"]
+                and container_statuses[0].get("name") == PUBLIC_GATEWAY and container_statuses[0].get("ready") is True
+                and "running" in container_statuses[0].get("state", {})
+                and not containers[0].get("env") and not containers[0].get("envFrom"),
+                "public gateway runtime is not ready or has unexpected configuration")
+        verify_public_gateway_mounts(containers[0], {"gateway": ("/var/run/iori/gateway", True)})
+        volumes = pod_spec.get("volumes", [])
+        runtime_volumes = [volume for volume in volumes if volume.get("name") == "gateway"]
+        require(len(runtime_volumes) == 1, "public gateway runtime lacks its isolated volume")
+        verify_public_gateway_runtime_projection(runtime_volumes[0])
+    require(len(pod_uids) == 2, "public gateway Pod identities are not distinct")
+
+
+def verify_public_gateway_receipts(read):
+    ns, release, install = "prt-iori", "iori", "iori-mvp"
+    audiences = {"primary": PORTALS[0][1], "registration": KANAME, "vault": "https://openbao.prt-openbao.svc.cluster.local:8200"}
+    identities = {key: set() for key in ("uid", "resource-id", "client-id", "attempt")}
+    for purpose, origin in PORTALS:
+        job_name = f"iori-api-oauth-{purpose}"
+        jobs = read("get", "jobs.batch", "-n", ns, "--field-selector", f"metadata.name={job_name}")
+        require(jobs.get("items") == [], "a retired public gateway OAuth Job is still present")
+        name, client, callback = f"{job_name}-receipt", f"iori-cli-{purpose}", f"{origin}/cli/v1/oauth/callback"
+        receipt = read("get", "configmap", name, "-n", ns)
+        meta = public_gateway_object(receipt, "v1", "ConfigMap", ns, name, release)
+        audience = audiences[purpose]
+        annotations = {
+            "helm.sh/resource-policy": "keep",
+            "iori.pro-robotech.io/portal-client-name": client,
+            "iori.pro-robotech.io/kaname-issuer": KANAME,
+            "iori.pro-robotech.io/kaname-audience": audience,
+            "iori.pro-robotech.io/portal-oauth-callback": callback,
+            "iori.pro-robotech.io/portal-enrollment-purpose": purpose,
+        }
+        scope = ["iori.portal-oauth.v2", install, ns, release, name, meta["uid"], purpose, client, KANAME, audience, callback]
+        binding = hashlib.sha256(json.dumps(scope, separators=(",", ":"), ensure_ascii=True).encode("ascii")).hexdigest()
+        data = receipt.get("data", {})
+        require(receipt.get("immutable") is True and not receipt.get("binaryData")
+                and meta.get("labels", {}).get("iori.pro-robotech.io/installation-id") == install
+                and all(meta.get("annotations", {}).get(key) == value for key, value in annotations.items())
+                and set(data) == {"attempt", "binding", "resource-id", "client-id"} and data.get("binding") == binding
+                and all(isinstance(data.get(key), str) and re.fullmatch(pattern, data[key]) for key, pattern in
+                        {"attempt": r"[0-9a-f]{32}", "resource-id": r"ic-[0-9a-hjkmnp-tv-z]{17}",
+                         "client-id": r"oic-[0-9a-hjkmnp-tv-z]{17}"}.items()),
+                f"public gateway OAuth receipt is not sealed for {purpose}")
+        identities["uid"].add(meta["uid"])
+        for key in ("resource-id", "client-id", "attempt"):
+            identities[key].add(data[key])
+    require(all(len(values) == len(PORTALS) for values in identities.values()),
+            "public gateway OAuth receipt identities are not distinct")
+
+
+def public_gateway_parent(ref, namespace, section=None):
+    group = MANAGED_HTTPS_GATEWAY_VERSION.split("/", 1)[0]
+    return (ref.get("group", group) == group and ref.get("kind", "Gateway") == "Gateway"
+            and ref.get("namespace", namespace) == "prt-envoy" and ref.get("name") == "public-gw"
+            and (section is None or ref.get("sectionName") == section and
+                 ref.get("port", 9096 if section == "kaname-auth" else 443) == (9096 if section == "kaname-auth" else 443)))
+
+
+def verify_public_gateway_route_rules(rules, namespace, section):
+    if namespace == "prt-iori":
+        prefix = "/" if section == "iori-api" else "/cli/v1"
+        require(len(rules) == 1 and rules[0].get("matches") == [{"path": {"type": "PathPrefix", "value": prefix}}]
+                and not rules[0].get("filters"), "public Iori route differs from its listener scope")
+    static = {
+        "kaname-auth-edge-form": {"/login", "/registration", "/verification"},
+        "kaname-auth-edge-script": {"/kaname-auth.js"},
+    } if namespace == "prt-kaname" else {}
+    backends = 0
+    for rule in rules:
+        refs, filters = rule.get("backendRefs", []), rule.get("filters", [])
+        if refs:
+            backends += 1
+            backend = refs[0]
+            require(len(refs) == 1 and backend.get("name") == PUBLIC_GATEWAY and backend.get("group", "") == ""
+                    and backend.get("kind", "Service") == "Service" and backend.get("namespace", namespace) == "prt-iori"
+                    and backend.get("port") == 443 and backend.get("weight", 1) == 1 and not backend.get("filters")
+                    and all(item.get("type") in ("RequestHeaderModifier", "ResponseHeaderModifier") for item in filters),
+                    "public HTTPRoute has a backend or filter outside the gateway")
+        else:
+            require(len(filters) == 1 and filters[0].get("type") == "ExtensionRef",
+                    "public HTTPRoute has a rule without its gateway backend")
+            extension = filters[0].get("extensionRef", {})
+            paths = static.pop(extension.get("name"), None)
+            matches = rule.get("matches", [])
+            require(paths is not None and extension.get("kind") == "HTTPRouteFilter"
+                    and extension.get("group") == "gateway.envoyproxy.io" and len(matches) == len(paths)
+                    and all(match.keys() == {"method", "path"} and match["method"] == "GET" and match["path"].get("type") == "Exact"
+                            for match in matches) and {match["path"].get("value") for match in matches} == paths,
+                    "public HTTPRoute has an unexpected inline response")
+    require(backends > 0 and not static, "public HTTPRoute lacks its gateway backend or inline responses")
+
+
+def verify_public_gateway_routes(read):
+    ns, group = "prt-iori", MANAGED_HTTPS_GATEWAY_VERSION.split("/", 1)[0]
+    service = read("get", "service", PUBLIC_GATEWAY, "-n", ns)
+    public_gateway_object(service, "v1", "Service", ns, PUBLIC_GATEWAY, "iori")
+    ports = service["spec"].get("ports", [])
+    require(service["spec"].get("selector") == PUBLIC_GATEWAY_LABELS and service["spec"].get("type") == "ClusterIP"
+            and len(ports) == 1 and all(ports[0].get(key) == value for key, value in
+                                      {"name": "public", "port": 443, "targetPort": "public", "protocol": "TCP"}.items()),
+            "public gateway Service does not select the TLS listener")
+    grant_name = "kaname-to-iori-gateway"
+    grant = read("get", "referencegrants." + group, grant_name, "-n", ns)
+    public_gateway_object(grant, MANAGED_HTTPS_GATEWAY_VERSION, "ReferenceGrant", ns, grant_name, "iori")
+    require(grant["spec"] == {"from": [{"group": group, "kind": "HTTPRoute", "namespace": "prt-kaname"}],
+                              "to": [{"group": "", "kind": "Service", "name": PUBLIC_GATEWAY}]},
+            "public gateway cross-namespace ReferenceGrant has an unexpected scope")
+
+    policy = read("get", "backendtlspolicies." + group, PUBLIC_GATEWAY, "-n", ns)
+    meta = public_gateway_object(policy, MANAGED_HTTPS_GATEWAY_VERSION, "BackendTLSPolicy", ns, PUBLIC_GATEWAY, "iori")
+    targets = policy["spec"].get("targetRefs", [])
+    tls = policy["spec"].get("validation", {})
+    hostname = f"{PUBLIC_GATEWAY}.prt-iori.svc.cluster.local"
+    require(targets == [{"group": "", "kind": "Service", "name": PUBLIC_GATEWAY, "sectionName": "public"}]
+            and tls.get("hostname") == hostname and tls.get("subjectAltNames") == [{"type": "Hostname", "hostname": hostname}]
+            and tls.get("caCertificateRefs") == [{"group": "", "kind": "ConfigMap", "name": "iori-gateway-backend-ca"}]
+            and not tls.get("wellKnownCACertificates"),
+            "public gateway BackendTLSPolicy has an unexpected target or trust profile")
+    ancestors = policy.get("status", {}).get("ancestors", [])
+    expected = {(ns, PUBLIC_GATEWAY_ROUTE_NAMES[purpose]): (PUBLIC_GATEWAY_ROUTE_NAMES[purpose], parse.urlsplit(origin).hostname)
+                for purpose, origin in PORTALS}
+    expected["prt-kaname", "kaname-auth-edge"] = ("kaname-auth", parse.urlsplit(KANAME).hostname)
+    for namespace, release in ((ns, "iori"), ("prt-kaname", "kaname")):
+        routes = read("get", "httproutes." + group, "-n", namespace).get("items", [])
+        for route in routes:
+            parents = route["spec"].get("parentRefs", [])
+            if not any(public_gateway_parent(parent, namespace) for parent in parents):
+                continue
+            name = route.get("metadata", {}).get("name")
+            target = expected.pop((namespace, name), None)
+            require(target is not None, "unexpected HTTPRoute on the shared public Gateway")
+            section, host = target
+            route_meta = public_gateway_object(route, MANAGED_HTTPS_GATEWAY_VERSION, "HTTPRoute", namespace, name, release)
+            require(len(parents) == 1 and public_gateway_parent(parents[0], namespace, section)
+                    and route["spec"].get("hostnames") == [host],
+                    "public HTTPRoute has an unexpected listener or hostname")
+            verify_public_gateway_route_rules(route["spec"].get("rules", []), namespace, section)
+            statuses = route.get("status", {}).get("parents", [])
+            require(len(statuses) == 1 and public_gateway_parent(statuses[0].get("parentRef", {}), namespace, section)
+                    and statuses[0].get("controllerName") == PUBLIC_GATEWAY_CONTROLLER
+                    and current_managed_https_conditions(statuses[0].get("conditions", []), route_meta.get("generation"),
+                                                         "Accepted", "ResolvedRefs"),
+                    "public HTTPRoute is not accepted with resolved references")
+            attached = [row for row in ancestors if public_gateway_parent(row.get("ancestorRef", {}), ns, section)
+                        and row.get("controllerName") == PUBLIC_GATEWAY_CONTROLLER]
+            require(len(attached) == 1 and current_managed_https_conditions(attached[0].get("conditions", []), meta.get("generation"),
+                                                                          "Accepted", "ResolvedRefs"),
+                    "public gateway BackendTLSPolicy is not ready for its listener")
+    require(not expected, "an expected public HTTPRoute is missing")
+
+
+def verify_public_gateway(runner):
+    verify_public_gateway_pods(runner.read_kube)
+    verify_public_gateway_receipts(runner.read_kube)
+    verify_public_gateway_routes(runner.read_kube)
+
+
 def wait_envoy_response(deadline, connect, port, wire, marker, revision):
     # Gateway Programmed can precede activation of the listener and its
     # endpoints. A readiness sample never counts towards the two final GETs.
@@ -1891,6 +2164,8 @@ class Acceptance:
         self.phase(f"verify {len(INSTALL_JOBS)} completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
         self.verify_certificate_inventory(managed_https_routes)
+        self.phase("verify the public gateway replicas, sealed OAuth receipts and accepted TLS routes")
+        verify_public_gateway(self)
 
         self.phase("verify cert-manager injection on all six admission routes and server-only TLS")
         verify_admission_transport(self)

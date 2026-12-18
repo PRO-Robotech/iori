@@ -39,21 +39,10 @@
 {{- $name := "kaname-auth-edge" }}
 {{- $hostname := required "hostname is the exact browser-facing Kaname issuer host" $edge.hostname }}
 {{- $port := toString $edge.port }}
-{{- if not (has $port (list "443" "9096")) }}
-  {{- fail "port must be 443 or 9096" }}
+{{- if or (ne $port "9096") (ne $hostname "kaname.prt-kaname.svc.cluster.local") }}
+  {{- fail "the public application gateway requires kaname.prt-kaname.svc.cluster.local:9096" }}
 {{- end }}
-{{- if or (gt (len $hostname) 253) (not (regexMatch `^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$` $hostname)) }}
-  {{- fail "hostname must be an exact DNS name" }}
-{{- end }}
-{{- range (splitList "." $hostname) }}
-  {{- if gt (len .) 63 }}
-    {{- fail "each hostname label must fit in 63 bytes" }}
-  {{- end }}
-{{- end }}
-{{- $origin := printf "https://%s" $hostname }}
-{{- if ne $port "443" }}
-  {{- $origin = printf "%s:%s" $origin $port }}
-{{- end }}
+{{- $origin := printf "https://%s:%s" $hostname $port }}
 {{- range $name, $profile := $profiles }}
   {{- if and (or $profile.enabled $profile.audience $profile.requiredAcr)
              (not (and (kindIs "string" $profile.audience)
@@ -67,55 +56,11 @@
 {{- $nativeREST := or $catalogReads $membership.enabled $edge.childRegistrationEnabled }}
 {{- $identityHeaders := list "X-Kacho-Principal-Type" "X-Kacho-Principal-Id" "X-Kacho-Principal-Display-Name"
                               "X-Kacho-Token-Acr" "X-Kacho-Token-Session-Id" }}
-{{- $loginRemove := concat (list "Authorization" "Forwarded" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
+{{- $loginRemove := concat (list "Authorization" "Forwarded" "X-Forwarded-For" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
 {{- $restRemove := concat (list "Cookie" "Forwarded" "X-Forwarded-For" "X-Forwarded-Host" "X-Forwarded-Client-Cert") $identityHeaders }}
 {{- $physicalIP := "%DOWNSTREAM_DIRECT_REMOTE_ADDRESS_WITHOUT_PORT%" }}
-{{- $loginDNS := "kaname-internal.prt-kaname.svc.cluster.local" }}
-{{- $kanameDNS := "kaname.prt-kaname.svc.cluster.local" }}
-{{- $pki := include "iori.platform.pki" . | mustFromJson }}
-{{- $serverCA := get $pki "kaname-server.ca.crt" | trim }}
-{{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` $serverCA) }}
-  {{- fail "Auth Edge requires one public kaname-server.ca.crt issuer" }}
-{{- end }}
-{{- $backends := list (dict "name" "login" "service" "kaname-internal" "port" 9100 "sni" $loginDNS)
-                     (dict "name" "issuer" "service" "kaname" "port" 9096 "sni" $kanameDNS) }}
-{{- if $nativeREST }}
-  {{- $backends = append $backends (dict "name" "catalog" "service" "kaname" "port" 9098 "sni" $kanameDNS) }}
-{{- end }}
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: {{ $name }}-ca
-  namespace: {{ .Release.Namespace }}
-immutable: true
-data:
-  ca.crt: {{ $serverCA | quote }}
-{{- range $backend := $backends }}
----
-apiVersion: gateway.envoyproxy.io/v1alpha1
-kind: Backend
-metadata:
-  name: {{ $name }}-{{ $backend.name }}
-  namespace: {{ $.Release.Namespace }}
-spec:
-  type: KubernetesService
-  kubernetesService:
-    name: {{ $backend.service }}
-    port: {{ $backend.port }}
-  tls:
-    sni: {{ $backend.sni | quote }}
-    caCertificateRefs:
-      - group: ""
-        kind: ConfigMap
-        name: {{ $name }}-ca
-    {{- if eq $backend.name "login" }}
-    clientCertificateRef:
-      group: ""
-      kind: Secret
-      name: tls-kaname-login-edge
-    {{- end }}
-{{- end }}
+{{- /* The native REST and login upstreams belong to the application gateway.
+       The named cross-namespace Service becomes available with the Iori release. */}}
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: HTTPRoute
@@ -132,7 +77,7 @@ spec:
     - matches:
         - method: GET
           path: {type: Exact, value: /iam/v1/auth/csrf}
-        {{- range $verb := list "register" "login" "verify-email" "verify-email/confirm" "logout" }}
+        {{- range $verb := list "register" "login" "verify-email" "verify-email/confirm" "recovery" "recovery/complete" "logout" }}
         - method: POST
           path: {type: Exact, value: {{ printf "/iam/v1/auth/%s" $verb | quote }}}
         {{- end }}
@@ -140,13 +85,15 @@ spec:
         - type: RequestHeaderModifier
           requestHeaderModifier:
             set:
-              - name: X-Forwarded-For
+              - name: X-Iori-Gateway-Client-IP
                 value: {{ $physicalIP | quote }}
             remove: {{ $loginRemove | toJson }}
       backendRefs:
-        - group: gateway.envoyproxy.io
-          kind: Backend
-          name: {{ $name }}-login
+        - group: ""
+          kind: Service
+          namespace: prt-iori
+          name: iori-gateway
+          port: 443
     {{- if $stepUp }}
     - matches:
         - method: GET
@@ -161,7 +108,7 @@ spec:
         - type: RequestHeaderModifier
           requestHeaderModifier:
             set:
-              - name: X-Forwarded-For
+              - name: X-Iori-Gateway-Client-IP
                 value: {{ $physicalIP | quote }}
             remove: {{ $loginRemove | toJson }}
         - type: ResponseHeaderModifier
@@ -169,9 +116,11 @@ spec:
             set:
               - {name: Cache-Control, value: no-store}
       backendRefs:
-        - group: gateway.envoyproxy.io
-          kind: Backend
-          name: {{ $name }}-login
+        - group: ""
+          kind: Service
+          namespace: prt-iori
+          name: iori-gateway
+          port: 443
     {{- end }}
     - matches:
         - method: GET
@@ -181,9 +130,11 @@ spec:
         - method: POST
           path: {type: Exact, value: /iam/v1/token}
       backendRefs:
-        - group: gateway.envoyproxy.io
-          kind: Backend
-          name: {{ $name }}-issuer
+        - group: ""
+          kind: Service
+          namespace: prt-iori
+          name: iori-gateway
+          port: 443
     {{- if $nativeREST }}
     - matches:
         {{- if $catalogReads }}
@@ -230,9 +181,11 @@ spec:
             set:
               - {name: Cache-Control, value: no-store}
       backendRefs:
-        - group: gateway.envoyproxy.io
-          kind: Backend
-          name: {{ $name }}-catalog
+        - group: ""
+          kind: Service
+          namespace: prt-iori
+          name: iori-gateway
+          port: 443
     {{- end }}
     {{- if $projectGrants.enabled }}
     - name: project-grants
@@ -260,9 +213,11 @@ spec:
             set:
               - {name: Cache-Control, value: no-store}
       backendRefs:
-        - group: gateway.envoyproxy.io
-          kind: Backend
-          name: {{ $name }}-catalog
+        - group: ""
+          kind: Service
+          namespace: prt-iori
+          name: iori-gateway
+          port: 443
     {{- end }}
     - matches:
         {{- range $path := list "/login" "/registration" "/verification" }}

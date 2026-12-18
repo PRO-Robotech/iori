@@ -32,10 +32,10 @@ api:
       enabled: true
   peers:
     public:
-      - namespace: prt-envoy
+      - namespace: prt-iori
         podLabels:
-          gateway.envoyproxy.io/owning-gateway-name: public-gw
-          gateway.envoyproxy.io/owning-gateway-namespace: prt-envoy
+          app.kubernetes.io/name: iori-gateway
+          app.kubernetes.io/instance: iori-gateway
     private:
       - namespace: prt-iori
         podLabels:

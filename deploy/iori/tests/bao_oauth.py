@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Render the CLI enrollment Jobs and verify their public and private projections."""
+"""Render the CLI enrollment and public gateway with their isolated projections."""
 
 from copy import deepcopy
 from hashlib import sha256
 import json
 import re
 import unittest
+from uuid import NAMESPACE_DNS, uuid5
 
 import proxy as fixture
 
 
-ACCOUNT = "iori-oauth-initializer"
+ACCOUNT = "kacho-iori-gateway"
+GATEWAY = "iori-gateway"
 PURPOSES = ("primary", "vault", "registration")
 RECEIPT_PATH = "/api/v1/namespaces/prt-iori/configmaps/"
 ENROLLMENT_TLS = {"tls-iori-oauth-bootstrap-to-kaname-client", "tls-iori-bootstrap-to-kaname-client"}
@@ -21,83 +23,182 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
     def oauth_values(self):
         return self.install_vault_oauth_fixture()
 
-    def job(self, docs, purpose):
-        return docs["Job", f"iori-api-oauth-{purpose}"]
+    def gateway(self, docs):
+        return docs["StatefulSet", GATEWAY]["spec"]["template"]["spec"]
 
-    def job_config(self, docs, purpose):
-        pod = self.job(docs, purpose)["spec"]["template"]["spec"]
-        volume = next(v for v in pod["volumes"] if v["name"] == "enrollment")
+    def gateway_configuration(self, docs):
+        pod = self.gateway(docs)
+        volume = next(item for item in pod["volumes"] if item["name"] == "enrollment")
         sources = volume["projected"]["sources"]
         config = docs["ConfigMap", sources[0]["configMap"]["name"]]
+        self.assertEqual(volume["projected"]["defaultMode"], 0o440)
+        self.assertEqual(sources[0], {"configMap": {"name": config["metadata"]["name"]}})
         self.assertTrue(config["immutable"])
-        self.assertEqual(set(config["data"]), {"enrollment.json"})
-        return json.loads(config["data"]["enrollment.json"]), sources
+        self.assertEqual(set(config["data"]), {f"{purpose}.json" for purpose in PURPOSES})
+        return {purpose: json.loads(config["data"][f"{purpose}.json"]) for purpose in PURPOSES}, sources
 
-    def test_jobs_register_with_separate_identity_and_public_configmap(self):
+    def assert_install_sources(self, sources):
+        self.assertEqual(sources[1], {"configMap": {"name": "bao-certificates-trust", "items": [
+            {"key": "kaname-server.ca.crt", "path": "kaname-ca.pem"},
+        ]}})
+        self.assertEqual({source["secret"]["name"] for source in sources[2:]}, ENROLLMENT_TLS)
+        self.assertEqual(len(sources), 4)
+
+    def test_gateway_initializes_three_profiles_with_isolated_permissions(self):
         values = self.oauth_values()
         docs = self.render(values, release="iori")
         self.assertFalse(docs["ServiceAccount", ACCOUNT]["automountServiceAccountToken"])
+        self.assertNotIn(("ServiceAccount", "iori-oauth-initializer"), docs)
         self.assertEqual(docs["Role", ACCOUNT]["rules"], [
             {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "update"],
              "resourceNames": [f"iori-api-oauth-{purpose}-receipt" for purpose in PURPOSES]},
             {"apiGroups": ["apps"], "resources": ["deployments"], "verbs": ["get"], "resourceNames": ["iori-api"]},
         ])
-        self.assertFalse(any(kind == "Secret" and name.startswith("iori-api-oauth-") for kind, name in docs))
+        self.assertEqual(docs["RoleBinding", ACCOUNT]["subjects"], [
+            {"kind": "ServiceAccount", "name": ACCOUNT, "namespace": "prt-iori"},
+        ])
+        self.assertEqual(docs["RoleBinding", ACCOUNT]["roleRef"],
+                         {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": ACCOUNT})
+        self.assertFalse(any(kind in {"Secret", "Job"} and name.startswith("iori-api-oauth-") for kind, name in docs))
+        statefulset = docs["StatefulSet", GATEWAY]
+        self.assertNotIn("helm.sh/hook", statefulset["metadata"].get("annotations", {}))
+        self.assertEqual(statefulset["spec"]["serviceName"], GATEWAY)
+        self.assertEqual(statefulset["spec"]["replicas"], 2)
+        self.assertEqual(statefulset["spec"]["podManagementPolicy"], "OrderedReady")
+        labels = {"app.kubernetes.io/name": GATEWAY, "app.kubernetes.io/instance": GATEWAY}
+        self.assertEqual(statefulset["spec"]["selector"], {"matchLabels": labels})
+        self.assertEqual(docs["Service", GATEWAY]["spec"], {"type": "ClusterIP", "selector": labels,
+            "ports": [{"name": "public", "port": 443, "targetPort": "public", "protocol": "TCP"}]})
+
+        pod = self.gateway(docs)
+        self.assertEqual(pod["serviceAccountName"], ACCOUNT)
+        self.assertFalse(pod["automountServiceAccountToken"])
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertFalse(pod.get("hostNetwork", False))
+        self.assertEqual(pod["securityContext"]["fsGroup"], 65532)
+        prepare, enroll = pod["initContainers"]
+        main, = pod["containers"]
+        self.assertEqual([prepare["name"], enroll["name"], main["name"]], ["prepare-gateway", "gateway-oauth", GATEWAY])
+        self.assertEqual([prepare["image"], enroll["image"], main["image"]],
+                         [fixture.IMAGE, fixture.KIND_OPENBAO_IMAGE, fixture.IMAGE])
+        self.assertEqual(enroll["command"], ["/var/run/iori/hook/iori-adapter"])
+        self.assertEqual(enroll["args"], ["gateway-oauth"])
+        self.assertNotIn("restartPolicy", enroll)
+        self.assertEqual(main["args"], ["public-gateway"])
+        self.assertEqual(main["ports"], [{"name": "public", "containerPort": 8443, "protocol": "TCP"},
+                                         {"name": "ops", "containerPort": 18081, "protocol": "TCP"}])
+        for name, path in (("startupProbe", "/readyz"), ("readinessProbe", "/readyz"), ("livenessProbe", "/livez")):
+            self.assertEqual(main[name]["httpGet"], {"path": path, "port": "ops"})
+        self.assertEqual({mount["name"] for mount in prepare["volumeMounts"]}, {"kube-api", "adapter"})
+        self.assertEqual({mount["name"] for mount in enroll["volumeMounts"]},
+                         {"adapter", "enrollment", "kube-api", "agent-config", "agent-auth", "agent-socket"})
+        self.assertEqual(main["volumeMounts"], [
+            {"name": "gateway", "mountPath": "/var/run/iori/gateway", "readOnly": True},
+        ])
+        for container in (prepare, enroll, main):
+            self.assertEqual(container["securityContext"], {
+                "allowPrivilegeEscalation": False, "capabilities": {"drop": ["ALL"]}, "readOnlyRootFilesystem": True,
+            })
+        volumes = {item["name"]: item for item in pod["volumes"]}
+        self.assertEqual(volumes["agent-auth"]["projected"]["sources"], [{"serviceAccountToken": {
+            "audience": "iori://kind/iori-oauth-initializer", "expirationSeconds": 600, "path": "token",
+        }}])
+        self.assertEqual(volumes["agent-socket"]["emptyDir"]["medium"], "Memory")
+        hcl = docs["ConfigMap", volumes["agent-config"]["configMap"]["name"]]["data"]["agent.hcl"]
+        for setting in (f'address = "{SOCKET}"', 'socket_mode = "0600"', 'use_auto_auth_token = "force"'):
+            self.assertIn(setting, hcl)
+
+        gateway = volumes["gateway"]["projected"]
+        self.assertEqual(gateway["defaultMode"], 0o440)
+        self.assertCountEqual(gateway["sources"], [
+            {"configMap": {"name": "bao-certificates-trust", "items": [
+                {"key": "backend-servers.ca.crt", "path": "backend-ca.crt"},
+                {"key": "kaname-server.ca.crt", "path": "kaname-ca.crt"},
+                {"key": "kaname-internal.ca.crt", "path": "iam-ca.crt"},
+                {"key": "kaname-login-edge.ca.crt", "path": "login-ca.crt"},
+            ]}},
+            *[{"secret": {"name": name, "items": [
+                {"key": "tls.crt", "path": f"{peer}.crt"}, {"key": "tls.key", "path": f"{peer}.key"},
+            ]}} for peer, name in (("server", "tls-iori-gateway-server"),
+                                   ("login", "tls-iori-gateway-to-kaname-login-client"),
+                                   ("iam", "tls-iori-gateway-to-kaname-client"))],
+            *[{"configMap": {"name": f"iori-api-oauth-{purpose}-receipt", "optional": True,
+                            "items": [{"key": "client-id", "path": f"{purpose}.id"}]}}
+              for purpose in ("primary", "registration")],
+        ])
+
+        configs, sources = self.gateway_configuration(docs)
+        self.assert_install_sources(sources)
+        expected_origins = {
+            "primary": "https://iori-api.prt-iori.svc.cluster.local",
+            "vault": "https://iori-vault-portal.prt-iori.svc.cluster.local",
+            "registration": "https://iori-registration-login.prt-iori.svc.cluster.local",
+        }
         for purpose in PURPOSES:
             with self.subTest(purpose=purpose):
-                job = self.job(docs, purpose)
-                self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
-                self.assertEqual(job["spec"]["activeDeadlineSeconds"], 600 if purpose == "primary" else 690)
-                template = job["spec"]["template"]
-                self.assertEqual(template["metadata"]["labels"]["app.kubernetes.io/name"], ACCOUNT)
-                pod = template["spec"]
-                self.assertEqual(pod["serviceAccountName"], ACCOUNT)
-                self.assertFalse(pod["automountServiceAccountToken"])
-                wait, agent = pod["initContainers"]
-                self.assertEqual([mount["name"] for mount in wait["volumeMounts"]], ["kube-api"])
-                self.assertEqual(agent["restartPolicy"], "Always")
-                self.assertEqual({mount["name"] for mount in agent["volumeMounts"]},
-                                 {"agent-config", "agent-auth", "agent-socket"})
-                enroll, = pod["containers"]
-                self.assertEqual(enroll["args"], ["portal-enroll", "--config", "/var/run/iori/portal-enrollment/enrollment.json"])
-                self.assertEqual({mount["name"] for mount in enroll["volumeMounts"]},
-                                 {"enrollment", "kube-api", "agent-socket"})
-                volumes = {v["name"]: v for v in pod["volumes"]}
-                self.assertEqual(volumes["agent-auth"]["projected"]["sources"], [{"serviceAccountToken": {
-                    "audience": "iori://kind/iori-oauth-initializer", "expirationSeconds": 600, "path": "token",
-                }}])
-                self.assertEqual(volumes["agent-socket"]["emptyDir"]["medium"], "Memory")
-                hcl = docs["ConfigMap", volumes["agent-config"]["configMap"]["name"]]["data"]["agent.hcl"]
-                for setting in (f'address = "{SOCKET}"', 'socket_mode = "0600"', 'use_auto_auth_token = "force"'):
-                    self.assertIn(setting, hcl)
                 name = f"iori-api-oauth-{purpose}-receipt"
-                config, sources = self.job_config(docs, purpose)
+                config = configs[purpose]
                 self.assertEqual(config["version"], 2)
+                self.assertEqual(config["installationId"], "iori-mvp")
+                self.assertEqual(config["clientName"], f"iori-cli-{purpose}")
+                self.assertEqual(config["portalOrigin"], expected_origins[purpose])
+                self.assertEqual(config["issuer"], fixture.KANAME)
+                self.assertEqual(config["bootstrapAudience"], fixture.KANAME)
+                self.assertEqual(config["audience"], {"primary": expected_origins["primary"],
+                                                     "vault": fixture.OPENBAO, "registration": fixture.KANAME}[purpose])
                 self.assertEqual(config["openBao"], {"purpose": purpose, "mode": "install", "agentSocket": SOCKET})
                 self.assertNotIn("projectedClientIdFile", config)
                 self.assertEqual(config["kubernetes"]["receipt"], name)
-                self.assertEqual(wait["args"], ["wait-platform-key-consumer", fixture.NAMESPACE,
-                                               config["kubernetes"]["origin"]])
-                self.assertNotIn("secret", config["kubernetes"])
+                self.assertEqual(prepare["args"], ["prepare-gateway", config["kubernetes"]["origin"]])
                 self.assertEqual(config["selectAudience"], purpose != "primary")
-                self.assertEqual({source["secret"]["name"] for source in sources if "secret" in source}, ENROLLMENT_TLS)
-                self.assertEqual(sources[1], {"configMap": {"name": "bao-certificates-trust", "items": [
-                    {"key": "kaname-server.ca.crt", "path": "kaname-ca.pem"},
-                ]}})
-                gates = [src["configMap"] for src in sources
-                         if src.get("configMap", {}).get("name", "").endswith("-receipt")]
-                expected = [] if purpose == "primary" else [{
-                    "name": "iori-api-oauth-primary-receipt", "optional": False,
-                    "items": [{"key": "binding", "path": "primary.ready"}],
-                }]
-                self.assertEqual(gates, expected)
+                self.assertNotIn("secret", config["kubernetes"])
                 receipt = docs["ConfigMap", name]
                 self.assertNotIn("data", receipt)
                 self.assertNotIn("immutable", receipt)
                 self.assertEqual(receipt["metadata"]["annotations"]["helm.sh/resource-policy"], "keep")
                 self.assertEqual(receipt["metadata"]["annotations"]["iori.pro-robotech.io/portal-enrollment-purpose"], purpose)
-                self.assertNotIn(RECEIPT_PATH.replace("configmaps/", "secrets/") + name, self.server.requests)
-        self.assertFalse(any(path.endswith(f"/secrets/{name}") for path in self.server.requests for name in ENROLLMENT_TLS))
+        self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
+
+    def test_gateway_and_api_public_ingress_have_exact_peers(self):
+        docs = self.render(self.oauth_values(), release="iori")
+        gateway = {"app.kubernetes.io/name": GATEWAY, "app.kubernetes.io/instance": GATEWAY}
+        policy = docs["NetworkPolicy", GATEWAY]["spec"]
+        self.assertEqual(policy["podSelector"], {"matchLabels": gateway})
+        self.assertCountEqual(policy["policyTypes"], ["Ingress", "Egress"])
+        self.assertEqual(policy["ingress"], [{
+            "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-envoy"}},
+                      "podSelector": {"matchLabels": {
+                          "app.kubernetes.io/name": "envoy",
+                          "app.kubernetes.io/component": "proxy",
+                          "app.kubernetes.io/managed-by": "envoy-gateway",
+                          "gateway.envoyproxy.io/owning-gateway-name": "public-gw",
+                          "gateway.envoyproxy.io/owning-gateway-namespace": "prt-envoy",
+                      }}}],
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+        }])
+        api = docs["NetworkPolicy", "iori-api"]["spec"]
+        rules = [rule for rule in api["ingress"] if any(port["port"] in (8443, "public") for port in rule["ports"])]
+        self.assertEqual(rules, [{
+            "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}},
+                      "podSelector": {"matchLabels": gateway}}],
+            "ports": [{"port": 8443, "protocol": "TCP"}],
+        }])
+        channels = {}
+        for rule in policy["egress"]:
+            peer, = rule["to"]
+            if "ipBlock" in peer:
+                continue
+            namespace = peer.get("namespaceSelector", {}).get("matchLabels", {}).get("kubernetes.io/metadata.name", "prt-iori")
+            labels = peer["podSelector"]["matchLabels"]
+            channels.setdefault((namespace, tuple(sorted(labels.items()))), set()).update(
+                (port["protocol"], port["port"]) for port in rule["ports"])
+        self.assertEqual(channels, {
+            ("prt-iori", (("app.kubernetes.io/instance", "iori-api"), ("app.kubernetes.io/name", "iori-api"))): {("TCP", 8443)},
+            ("prt-kaname", (("app", "kaname"),)): {("TCP", port) for port in (9091, 9096, 9097, 9098, 9100)},
+            ("prt-openbao", (("app.kubernetes.io/instance", "openbao"), ("app.kubernetes.io/name", "openbao"),
+                             ("component", "server"))): {("TCP", 8200)},
+            ("kube-system", (("k8s-app", "kube-dns"),)): {("TCP", 53), ("UDP", 53)},
+        })
 
     def test_api_gates_startup_on_receipts_and_reads_only_runtime_files(self):
         docs = self.render(self.oauth_values(), release="iori")
@@ -140,30 +241,78 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
                 self.assertEqual(kaname["clientSecretFile"], mount + "/oauth-client-secret")
                 self.assertEqual(kaname["enrollmentReceipt"], mount + "-receipt/client-id")
 
-    def test_existing_immutable_receipt_selects_verification_without_mint_material(self):
+    def seal_receipts(self, docs, purposes):
+        configs, _ = self.gateway_configuration(docs)
+        sealed = {}
+        for purpose in purposes:
+            name = f"iori-api-oauth-{purpose}-receipt"
+            config = configs[purpose]
+            current = deepcopy(docs["ConfigMap", name])
+            uid = str(uuid5(NAMESPACE_DNS, name))
+            current["metadata"].update(uid=uid, resourceVersion="3")
+            scope = ["iori.portal-oauth.v2", config["installationId"], "prt-iori", "iori", name, uid,
+                     purpose, config["clientName"], config["issuer"], config["audience"],
+                     config["portalOrigin"] + "/cli/v1/oauth/callback"]
+            suffix = str(PURPOSES.index(purpose) + 1) * 17
+            current.update(immutable=True, data={
+                "attempt": "a" * 32, "binding": sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest(),
+                "client-id": "oic-" + suffix, "resource-id": "ic-" + suffix,
+            })
+            self.add_installed_resource("ConfigMap", current, "iori")
+            sealed[name] = current["data"]
+        return sealed
+
+    def test_mixed_receipts_keep_mint_material_only_in_initialization(self):
         values = self.oauth_values()
         docs = self.render(values, release="iori")
-        name = "iori-api-oauth-vault-receipt"
-        config, _ = self.job_config(docs, "vault")
-        current = docs["ConfigMap", name]
-        current["metadata"].update(uid=fixture.UID, resourceVersion="3")
-        callback = config["portalOrigin"] + "/cli/v1/oauth/callback"
-        scope = ["iori.portal-oauth.v2", config["installationId"], "prt-iori", "iori", name, fixture.UID,
-                 "vault", config["clientName"], config["issuer"], config["audience"], callback]
-        current.update(immutable=True, data={
-            "attempt": "a" * 32, "binding": sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest(),
-            "client-id": "oic-" + "1" * 17, "resource-id": "ic-" + "2" * 17,
-        })
-        self.add_installed_resource("ConfigMap", current, "iori")
+        sealed = self.seal_receipts(docs, ("vault",))
         reinstall = self.render(values, release="iori")
-        self.assertEqual(reinstall["ConfigMap", name]["data"], current["data"])
+        configs, sources = self.gateway_configuration(reinstall)
+        self.assertEqual({purpose: config["openBao"]["mode"] for purpose, config in configs.items()},
+                         {"primary": "install", "vault": "verify", "registration": "install"})
+        self.assert_install_sources(sources)
+        container, = self.gateway(reinstall)["containers"]
+        self.assertEqual([mount["name"] for mount in container["volumeMounts"]], ["gateway"])
+        name, = sealed
+        self.assertEqual(reinstall["ConfigMap", name]["data"], sealed[name])
         self.assertTrue(reinstall["ConfigMap", name]["immutable"])
-        verify, sources = self.job_config(reinstall, "vault")
-        self.assertEqual(verify["openBao"]["mode"], "verify")
-        self.assertEqual(len(sources), 1)
 
-        self.server.documents[RECEIPT_PATH + name]["data"]["binding"] = "b" * 64
+    def test_all_sealed_receipts_remove_mint_material(self):
+        values = self.oauth_values()
+        docs = self.render(values, release="iori")
+        sealed = self.seal_receipts(docs, PURPOSES)
+        reinstall = self.render(values, release="iori")
+        configs, sources = self.gateway_configuration(reinstall)
+        self.assertEqual({config["openBao"]["mode"] for config in configs.values()}, {"verify"})
+        self.assertEqual(len(sources), 1)
+        for name, record in sealed.items():
+            self.assertEqual(reinstall["ConfigMap", name]["data"], record)
+            self.assertTrue(reinstall["ConfigMap", name]["immutable"])
+
+        self.server.documents[RECEIPT_PATH + "iori-api-oauth-vault-receipt"]["data"]["binding"] = "b" * 64
         self.render(values, release="iori", expected="has an invalid immutable portal OAuth receipt")
+
+    def test_profiles_reject_coordinates_outside_the_installed_gateway(self):
+        profile = self.oauth_values()
+        for purpose in PURPOSES:
+            with self.subTest(purpose=purpose):
+                values = deepcopy(profile)
+                enrollment = values["api"]["cliLogin"][purpose]["enrollment"]
+                before = enrollment["clientName"]
+                enrollment["clientName"] = "foreign-client"
+                expected = f"cliLogin.{purpose} does not match the installed Kind application gateway"
+                self.render(values, release="iori", expected=expected)
+                enrollment["clientName"] = before
+                files = values["api"]["materialFiles"]
+                config = json.loads(files["config.json"])
+                config["cliLogin"][purpose]["origin"] = "https://other.example.org"
+                files["config.json"] = json.dumps(config)
+                self.render(values, release="iori", expected=expected)
+
+    def test_oauth_profiles_must_use_one_adapter_image(self):
+        values = self.oauth_values()
+        values["api"]["cliLogin"]["registration"]["enrollment"]["image"] = fixture.IMAGE.replace("a" * 64, "b" * 64)
+        self.render(values, release="iori", expected="all OAuth profiles must use the same pinned gateway adapter")
 
     def test_openbao_profile_rejects_legacy_credential_inputs(self):
         values = self.oauth_values()
@@ -196,8 +345,8 @@ class BaoOAuthTests(fixture.ProxyRenderTests):
         values["portalEdge"]["tlsSecret"] = "fixture-local-cert"
         self.render(values, release="iori", expected="shared public-gw")
         del values["portalEdge"]["tlsSecret"]
-        values["api"]["peers"]["public"][0]["podLabels"]["gateway.envoyproxy.io/owning-gateway-name"] = "unexpected"
-        self.render(values, release="iori", expected="only the proxy of prt-envoy/public-gw")
+        values["api"]["peers"]["public"][0]["podLabels"]["app.kubernetes.io/name"] = "unexpected"
+        self.render(values, release="iori", expected="api.peers.public must allow only prt-iori/iori-gateway")
 
 
 def load_tests(loader, _tests, _pattern):
