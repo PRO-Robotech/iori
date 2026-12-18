@@ -2024,10 +2024,15 @@ class ReleaseComponentsTest(unittest.TestCase):
             self.assertEqual(body.count(f"| `{variable}` | `iori/{image}@{digest}` |"), 1)
         for doc in (path, self.bundle / "deploy/kind-mvp/prerequisites/README.md"):
             for link in re.findall(r"\]\(([^)]+)\)", doc.read_text(encoding="utf-8")):
-                if link.startswith(("https://", "http://", "#")):
+                if link.startswith(("https://", "http://")):
                     continue
-                local = (doc.parent / link.split("#")[0]).resolve()
+                target, _, anchor = link.partition("#")
+                local = (doc.parent / target).resolve() if target else doc.resolve()
                 self.assertTrue(local.is_relative_to(self.bundle) and local.is_file(), link)
+                if anchor and local.suffix == ".md":
+                    headings = re.findall(r"^#{1,6} (.+)$", local.read_text(encoding="utf-8"), re.MULTILINE)
+                    anchors = {re.sub(r"[^\w -]", "", text.lower()).replace(" ", "-") for text in headings}
+                    self.assertIn(anchor, anchors, link)
 
     def test_v59_packages_the_pinned_build_registry_inputs(self):
         self.assertEqual(self.metadata["version"], 59)
