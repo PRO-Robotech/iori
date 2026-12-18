@@ -45,8 +45,8 @@ func (u ManagedHTTPSUIDs) byKind() map[string]string {
 }
 
 // ManagedHTTPSObservation reports one verified TLS exchange inside a stable
-// envelope of exact Kubernetes reads. Traffic attribution and runtime revision
-// evidence are checked by the status owner using its workload snapshot.
+// envelope of Kubernetes reads. Traffic holds the optional, independently
+// attested ready cohort checked against Kubernetes backends in that window.
 type ManagedHTTPSObservation struct {
 	Endpoint                string
 	StartedAt, CompletedAt  time.Time
@@ -54,6 +54,7 @@ type ManagedHTTPSObservation struct {
 	HTTPStatus              int
 	ServerCertificateSHA256 [sha256.Size]byte
 	EnvoyService            RouteReferenceObject
+	Traffic                 *ManagedHTTPSTrafficEvidence
 }
 
 // ManagedHTTPSProvision ensures the route's admitted Kubernetes objects and
@@ -62,9 +63,8 @@ type ManagedHTTPSObservation struct {
 // The returned UIDs come from those receipts.
 type ManagedHTTPSProvision func(ctx context.Context, plan *ManagedHTTPSRoute, checkCurrent func(context.Context) error) (ManagedHTTPSUIDs, error)
 
-// ManagedHTTPSObserver reads only exact routing objects and the public
-// CertificateRequest for the current issuance. Kubernetes credentials are
-// confined to the pinned API origin and never forwarded to the application.
+// ManagedHTTPSObserver reads the routing and workload evidence at the pinned
+// Kubernetes API origin. The HTTPS probe uses independent TLS trust.
 type ManagedHTTPSObserver struct {
 	origin      url.URL
 	api         *http.Client
@@ -102,6 +102,24 @@ func (o *ManagedHTTPSObserver) Close() error {
 func (o *ManagedHTTPSObserver) Reconcile(ctx context.Context, plan *ManagedHTTPSRoute, checkAssignment func(context.Context) error,
 	provision ManagedHTTPSProvision,
 ) (ManagedHTTPSObservation, error) {
+	return o.reconcile(ctx, plan, checkAssignment, provision, nil)
+}
+
+// ReconcileWithTraffic also correlates the Service's live EndpointSlices and
+// Pods with the accepted ordinary workload snapshot throughout the TLS probe.
+func (o *ManagedHTTPSObserver) ReconcileWithTraffic(ctx context.Context, plan *ManagedHTTPSRoute,
+	checkAssignment func(context.Context) error, provision ManagedHTTPSProvision, basis ManagedHTTPSTrafficBasis,
+) (ManagedHTTPSObservation, error) {
+	traffic, err := newManagedHTTPSTraffic(plan, basis)
+	if err != nil {
+		return ManagedHTTPSObservation{}, err
+	}
+	return o.reconcile(ctx, plan, checkAssignment, provision, traffic)
+}
+
+func (o *ManagedHTTPSObserver) reconcile(ctx context.Context, plan *ManagedHTTPSRoute,
+	checkAssignment func(context.Context) error, provision ManagedHTTPSProvision, traffic *managedHTTPSTraffic,
+) (ManagedHTTPSObservation, error) {
 	if o == nil || plan == nil || checkAssignment == nil || provision == nil {
 		return ManagedHTTPSObservation{}, ErrInvalidConfig
 	}
@@ -118,7 +136,7 @@ func (o *ManagedHTTPSObserver) Reconcile(ctx context.Context, plan *ManagedHTTPS
 	if err != nil {
 		return ManagedHTTPSObservation{}, err
 	}
-	observation, err := o.Observe(ctx, plan, uids)
+	observation, err := o.observe(ctx, plan, uids, traffic)
 	if err != nil {
 		return ManagedHTTPSObservation{}, err
 	}
@@ -141,9 +159,10 @@ type managedHTTPSIdentity struct {
 
 type managedHTTPSDocument struct {
 	routeReferenceDocument
-	labels        podLabels
-	owners        []managedHTTPSOwnerReference
-	managedFields json.RawMessage
+	labels          podLabels
+	owners          []managedHTTPSOwnerReference
+	ownerReferences []OwnerReference
+	managedFields   json.RawMessage
 }
 
 // VerifyWorkload checks the pinned active Namespace, ServiceAccount and
@@ -166,6 +185,12 @@ func (o *ManagedHTTPSObserver) VerifyWorkload(ctx context.Context, plan *Managed
 // cert-manager issuance and the response over the actual HTTPS address. The
 // second read wave must see identical resourceVersions throughout the probe.
 func (o *ManagedHTTPSObserver) Observe(ctx context.Context, plan *ManagedHTTPSRoute, uids ManagedHTTPSUIDs) (ManagedHTTPSObservation, error) {
+	return o.observe(ctx, plan, uids, nil)
+}
+
+func (o *ManagedHTTPSObserver) observe(parent context.Context, plan *ManagedHTTPSRoute, uids ManagedHTTPSUIDs,
+	traffic *managedHTTPSTraffic,
+) (ManagedHTTPSObservation, error) {
 	if o == nil || o.api == nil || plan == nil || len(plan.objects) == 0 {
 		return ManagedHTTPSObservation{}, ErrInvalidConfig
 	}
@@ -177,13 +202,13 @@ func (o *ManagedHTTPSObserver) Observe(ctx context.Context, plan *ManagedHTTPSRo
 		}
 		seen[uid] = struct{}{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, o.timeout)
+	ctx, cancel := context.WithTimeout(parent, o.timeout)
 	defer cancel()
 	credential, err := readCredential(ctx, o.credentials)
 	if err != nil {
 		return ManagedHTTPSObservation{}, err
 	}
-	stamps, err := o.readWorkload(ctx, credential, plan)
+	stamps, deployment, err := o.readWorkloadAndDeployment(ctx, credential, plan)
 	if err != nil {
 		return ManagedHTTPSObservation{}, err
 	}
@@ -243,9 +268,23 @@ func (o *ManagedHTTPSObserver) Observe(ctx context.Context, plan *ManagedHTTPSRo
 	if err != nil {
 		return ManagedHTTPSObservation{}, err
 	}
+	var first, last managedHTTPSTrafficRead
+	service := docs["Service"]
+	if traffic != nil {
+		first, err = traffic.read(ctx, o, credential, plan, deployment, service)
+		if err != nil {
+			return ManagedHTTPSObservation{}, err
+		}
+	}
 	observation, err := o.probe(ctx, plan, leaf, addresses)
 	if err != nil {
 		return ManagedHTTPSObservation{}, err
+	}
+	if traffic != nil {
+		last, err = traffic.read(ctx, o, credential, plan, deployment, service)
+		if err != nil {
+			return ManagedHTTPSObservation{}, err
+		}
 	}
 	for object, before := range stamps {
 		after, err := o.read(ctx, credential, managedHTTPSIdentity{resource: object, uid: before.uid})
@@ -259,6 +298,18 @@ func (o *ManagedHTTPSObserver) Observe(ctx context.Context, plan *ManagedHTTPSRo
 	if ctx.Err() != nil {
 		return ManagedHTTPSObservation{}, unavailable(ctx)
 	}
+	if traffic != nil {
+		cancel()
+		if err := o.proveTrafficContinuity(parent, credential, plan, first, last); err != nil {
+			return ManagedHTTPSObservation{}, err
+		}
+		observation.Traffic = &ManagedHTTPSTrafficEvidence{
+			Revision: traffic.basis.Revision, ClusterID: traffic.basis.ClusterID,
+			NamespaceUID: traffic.basis.NamespaceUID, DeploymentUID: traffic.basis.DeploymentUID,
+			Service: RouteReferenceObject{Namespace: plan.target.Address.AccountID, Name: plan.backendName(), UID: service.stamp.uid},
+			Port:    plan.target.Port, Backends: first.backends,
+		}
+	}
 	observation.EnvoyService = RouteReferenceObject{Namespace: frontRef.resource.namespace, Name: frontRef.resource.name, UID: front.stamp.uid}
 	if !time.Now().Before(leaf.NotAfter) {
 		return ManagedHTTPSObservation{}, fmt.Errorf("%w: serving certificate expired during observation", ErrManagedHTTPSPending)
@@ -267,31 +318,40 @@ func (o *ManagedHTTPSObserver) Observe(ctx context.Context, plan *ManagedHTTPSRo
 }
 
 func (o *ManagedHTTPSObserver) readWorkload(ctx context.Context, token string, p *ManagedHTTPSRoute) (map[routeReferenceResource]routeReferenceStamp, error) {
+	stamps, _, err := o.readWorkloadAndDeployment(ctx, token, p)
+	return stamps, err
+}
+
+func (o *ManagedHTTPSObserver) readWorkloadAndDeployment(ctx context.Context, token string,
+	p *ManagedHTTPSRoute,
+) (map[routeReferenceResource]routeReferenceStamp, managedHTTPSDocument, error) {
 	ns := p.target.Address.AccountID
 	d := p.target.Deployment
 	namespace := managedHTTPSIdentity{routeReferenceResource{"", "v1", "Namespace", "namespaces", "", ns}, d.NamespaceUID}
 	serviceAccount := managedHTTPSIdentity{routeReferenceResource{"", "v1", "ServiceAccount", "serviceaccounts", ns, p.target.Address.ApplicationID}, string(p.target.ServiceAccountUID)}
 	deployment := managedHTTPSIdentity{routeReferenceResource{"apps", "apps/v1", "Deployment", "deployments", ns, d.Name}, d.UID}
 	stamps := make(map[routeReferenceResource]routeReferenceStamp, 3)
+	var workload managedHTTPSDocument
 	for _, identity := range [...]managedHTTPSIdentity{namespace, serviceAccount, deployment} {
 		doc, err := o.read(ctx, token, identity)
 		if err != nil {
-			return nil, err
+			return nil, managedHTTPSDocument{}, err
 		}
 		switch identity.resource.kind {
 		case "Namespace":
 			var state struct{ Phase string }
 			if json.Unmarshal(doc.status, &state) != nil || state.Phase != "Active" {
-				return nil, fmt.Errorf("%w: Namespace phase", ErrManagedHTTPSMismatch)
+				return nil, managedHTTPSDocument{}, fmt.Errorf("%w: Namespace phase", ErrManagedHTTPSMismatch)
 			}
 		case "Deployment":
 			if !p.matchesDeployment(doc) {
-				return nil, fmt.Errorf("%w: Deployment selector, identity or web port", ErrManagedHTTPSMismatch)
+				return nil, managedHTTPSDocument{}, fmt.Errorf("%w: Deployment selector, identity or web port", ErrManagedHTTPSMismatch)
 			}
+			workload = doc
 		}
 		stamps[identity.resource] = doc.stamp
 	}
-	return stamps, nil
+	return stamps, workload, nil
 }
 
 func (o *ManagedHTTPSObserver) read(ctx context.Context, token string, want managedHTTPSIdentity) (managedHTTPSDocument, error) {
@@ -333,6 +393,10 @@ func decodeManagedHTTPSResource(raw []byte, want managedHTTPSIdentity) (managedH
 	}
 	if deleting != nil {
 		return managedHTTPSDocument{}, fmt.Errorf("%w: %s is terminating", ErrManagedHTTPSPending, ref.kind)
+	}
+	if ref.kind == "ReplicaSet" &&
+		(readObject(metadata, map[string]any{"ownerReferences": &doc.ownerReferences}) != nil || !validOwnerReferences(doc.ownerReferences)) {
+		return managedHTTPSDocument{}, ErrInvalidResponse
 	}
 	canonical, err := jcs.Transform(raw)
 	if err != nil {

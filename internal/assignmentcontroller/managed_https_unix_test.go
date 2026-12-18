@@ -76,8 +76,16 @@ func TestInstallationManagedHTTPSRequiresAcceptedReadyWorkload(t *testing.T) {
 							workload.Scope != owner.Scope || workload.ComponentID != owner.OrdinaryWorkloadComponentID || workload.Revision != expected {
 							t.Fatalf("HTTPS reached a different or unconfirmed ready revision: %+v", workload)
 						}
+						traffic := workload.Traffic
+						if traffic.Revision != expected || traffic.DeploymentUID != f.options.deploymentUID ||
+							traffic.NamespaceUID != string(f.identity.NamespaceUID) || traffic.ClusterID != f.identity.ClusterID ||
+							len(traffic.Pods) != 1 || traffic.Pods[0] != (kubeobserve.ManagedHTTPSReadyPod{
+							UID: "installation-pod", ResourceVersion: "pod-1", ContainerID: "containerd://installation-pod",
+						}) {
+							t.Fatalf("HTTPS lost the accepted Pod identities: %+v", traffic)
+						}
 						check = current
-						return managedHTTPSObservedFixture(), current(ctx)
+						return managedHTTPSObservedFixture(workload.Traffic), current(ctx)
 					},
 					Observed: func(_ context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation) error {
 						observations++
@@ -122,6 +130,8 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 		beforeEffect  func(*installationWorkloadFixture)
 		afterEffect   func(*installationWorkloadFixture)
 		effectErr     error
+		wrongBackend  bool
+		noTraffic     bool
 		want          error
 		wantReconcile bool
 		wantEffects   int
@@ -133,6 +143,8 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 		}, wantReconcile: true, want: errOwnerResponse},
 		{name: "successor before publication", afterEffect: advance, wantReconcile: true, wantEffects: 1, want: errTargetChanged},
 		{name: "TLS probe failed", effectErr: kubeobserve.ErrManagedHTTPSPending, wantReconcile: true, wantEffects: 1, want: kubeobserve.ErrManagedHTTPSPending},
+		{name: "TLS without traffic evidence", noTraffic: true, wantReconcile: true, wantEffects: 1, want: kubeobserve.ErrManagedHTTPSPending},
+		{name: "wrong backend version", wrongBackend: true, wantReconcile: true, wantEffects: 1, want: kubeobserve.ErrManagedHTTPSPending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newInstallationWorkloadFixture(t)
@@ -154,7 +166,7 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 					return statusReply(t, f.fixture, request, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
 				})
 				prepared.ManagedHTTPS = &InstallationManagedHTTPS{
-					Reconcile: func(ctx context.Context, _ ManagedHTTPSWorkload, current func(context.Context) error) (kubeobserve.ManagedHTTPSObservation, error) {
+					Reconcile: func(ctx context.Context, workload ManagedHTTPSWorkload, current func(context.Context) error) (kubeobserve.ManagedHTTPSObservation, error) {
 						reconciled = true
 						if tc.beforeEffect != nil {
 							tc.beforeEffect(f)
@@ -166,7 +178,14 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 						if tc.afterEffect != nil {
 							tc.afterEffect(f)
 						}
-						return managedHTTPSObservedFixture(), tc.effectErr
+						result := managedHTTPSObservedFixture(workload.Traffic)
+						if tc.wrongBackend {
+							result.Traffic.Backends[0].ResourceVersion = "wrong"
+						}
+						if tc.noTraffic {
+							result.Traffic = nil
+						}
+						return result, tc.effectErr
 					},
 					Observed: func(context.Context, ManagedHTTPSWorkload, kubeobserve.ManagedHTTPSObservation) error {
 						t.Fatal("published external HTTPS after a failed or revoked observation")
@@ -199,10 +218,20 @@ func makeInstallationWeb(t *testing.T, f *installationWorkloadFixture, explicit,
 	(&ordinaryWorkloadFixture{t: t, target: f.live}).setDeclaration(desired)
 }
 
-func managedHTTPSObservedFixture() kubeobserve.ManagedHTTPSObservation {
+func managedHTTPSObservedFixture(traffic kubeobserve.ManagedHTTPSTrafficBasis) kubeobserve.ManagedHTTPSObservation {
 	now := time.Now()
+	backend := make([]kubeobserve.ManagedHTTPSBackend, 0, len(traffic.Pods))
+	for _, pod := range traffic.Pods {
+		backend = append(backend, kubeobserve.ManagedHTTPSBackend{
+			Pod: kubeobserve.RouteReferenceObject{Namespace: "test-account", UID: string(pod.UID)}, ResourceVersion: pod.ResourceVersion,
+		})
+	}
 	return kubeobserve.ManagedHTTPSObservation{
 		Endpoint: "https://managed.fixture.test/ready", HTTPStatus: 200,
 		StartedAt: now, CompletedAt: now, CertificateNotAfter: now.Add(time.Minute),
+		Traffic: &kubeobserve.ManagedHTTPSTrafficEvidence{
+			Revision: traffic.Revision, ClusterID: traffic.ClusterID, DeploymentUID: traffic.DeploymentUID, NamespaceUID: traffic.NamespaceUID,
+			Service: kubeobserve.RouteReferenceObject{Namespace: "test-account"}, Port: 8080, Backends: backend,
+		},
 	}
 }

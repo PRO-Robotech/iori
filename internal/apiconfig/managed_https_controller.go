@@ -31,6 +31,12 @@ func (w *loadedAssignmentInstallationWorkload) reconcileReadyManagedHTTPS(
 		if err != nil {
 			return empty, err
 		}
+		if workload.Traffic.Revision != version {
+			return empty, workloadfence.ErrStale
+		}
+		if err := workload.Traffic.ValidateFor(plan); err != nil {
+			return empty, err
+		}
 		issuerPlan := plan.IssuerPlan()
 		checkIssuer := func(check context.Context) error {
 			if err := attempt.Err(); err != nil {
@@ -52,6 +58,6 @@ func (w *loadedAssignmentInstallationWorkload) reconcileReadyManagedHTTPS(
 		if err != nil {
 			return empty, err
 		}
-		return w.reconcileManagedHTTPS(attempt, scope, component, version, issuerUID, issuerPlan, checkCurrent)
+		return w.reconcileManagedHTTPS(attempt, scope, component, version, issuerUID, issuerPlan, checkCurrent, workload.Traffic)
 	}
 }

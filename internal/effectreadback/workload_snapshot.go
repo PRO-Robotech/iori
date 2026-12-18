@@ -50,6 +50,23 @@ func (s WorkloadSnapshot) InstanceEvidence() ([]statusevidence.Instance, int64, 
 	return evidence.Instances, evidence.SlotEpoch, nil
 }
 
+// PodIdentities returns the Kubernetes versions and containers attested in the
+// immutable workload measurement.
+func (s WorkloadSnapshot) PodIdentities() ([]SlotPodIdentity, error) {
+	item := statusevidence.ReadItem{Kind: statusevidence.KindInstances, ComponentID: s.ComponentID, InstanceIDs: s.InstanceIDs}
+	data, _, err := validateInstances(s.Data, item)
+	if err != nil {
+		return nil, err
+	}
+	pods := make([]SlotPodIdentity, 0, len(data.Instances))
+	for _, instance := range data.Instances {
+		pods = append(pods, SlotPodIdentity{
+			UID: instance.PodUID, ResourceVersion: instance.PodResourceVersion, ContainerID: instance.ContainerID,
+		})
+	}
+	return pods, nil
+}
+
 func CanonicalWorkloadSelection(input WorkloadSelection) (WorkloadSelection, error) {
 	if _, err := newWireScope(input.InstallationID, input.Scope); err != nil || !wireIDPattern.MatchString(input.InstallationID) ||
 		!referencePattern.MatchString(input.TargetID) || !componentIDPattern.MatchString(input.ComponentID) ||

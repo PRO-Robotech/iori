@@ -87,6 +87,7 @@ type ordinaryStatusCapture struct {
 	fingerprint string
 	query       OrdinaryStatusQuery
 	window      OrdinaryStatusWindow
+	ready       *effectreadback.WorkloadSnapshot
 }
 
 func beginOrdinaryStatus(ctx context.Context, enrollment Enrollment, target *ioriv1.ControllerTarget, now func() time.Time) ([]ordinaryStatusCapture, error) {
@@ -161,7 +162,7 @@ func finishOrdinaryStatus(ctx context.Context, captures []ordinaryStatusCapture,
 	group.SetLimit(4)
 	for i := range captures {
 		group.Go(func() error {
-			capture := captures[i]
+			capture := &captures[i]
 			if at.Before(capture.window.NotBefore) || !at.Before(capture.window.ExpiresAt) || !now().Before(capture.window.ExpiresAt) {
 				results[i] = errOrdinaryStatusEvidence
 				return nil
@@ -176,7 +177,7 @@ func finishOrdinaryStatus(ctx context.Context, captures []ordinaryStatusCapture,
 	return slices.DeleteFunc(rows, func(row *ioriv1.ComponentObservation) bool { return row == nil }), errors.Join(results...)
 }
 
-func (c ordinaryStatusCapture) finish(ctx context.Context, at time.Time, now func() time.Time) (*ioriv1.ComponentObservation, error) {
+func (c *ordinaryStatusCapture) finish(ctx context.Context, at time.Time, now func() time.Time) (*ioriv1.ComponentObservation, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -241,6 +242,7 @@ func (c ordinaryStatusCapture) finish(ctx context.Context, at time.Time, now fun
 	}
 	if len(instances) == int(c.component.GetReplicas()) {
 		row.State = "ready"
+		c.ready = &canonical
 	}
 	return row, nil
 }

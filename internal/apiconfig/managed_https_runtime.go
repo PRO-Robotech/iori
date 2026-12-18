@@ -130,14 +130,20 @@ func (w *loadedAssignmentInstallationWorkload) managedHTTPSWriter(ctx context.Co
 }
 
 func (c assignmentManagedHTTPS) profile(installation, cluster string) (kubeobserve.ManagedHTTPSProfile, error) {
-	origin, err := ioriclient.NormalizeOrigin(c.VaultOrigin)
-	parsed, parseErr := url.Parse(origin)
-	domain, controller, scoped := strings.Cut(c.ControllerName, "/")
 	// Select one source of creation evidence explicitly. A missing or broken
 	// audit mount must never downgrade an in-flight audited create.
 	if !validMaterialPath(c.RouteCAFile) || c.CreateWitness == (c.AuditFile != "") ||
-		(!c.CreateWitness && (!validMaterialPath(c.AuditFile) || c.RouteCAFile == c.AuditFile)) ||
-		c.GatewayClass.Namespace != "" || !managedHTTPSDNS(c.GatewayClass.Name, false) || !managedHTTPSUID(c.GatewayClass.UID) ||
+		(!c.CreateWitness && (!validMaterialPath(c.AuditFile) || c.RouteCAFile == c.AuditFile)) {
+		return kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS installation profile")
+	}
+	return c.installedProfile(installation, cluster)
+}
+
+func (c assignmentManagedHTTPS) installedProfile(installation, cluster string) (kubeobserve.ManagedHTTPSProfile, error) {
+	origin, err := ioriclient.NormalizeOrigin(c.VaultOrigin)
+	parsed, parseErr := url.Parse(origin)
+	domain, controller, scoped := strings.Cut(c.ControllerName, "/")
+	if c.GatewayClass.Namespace != "" || !managedHTTPSDNS(c.GatewayClass.Name, false) || !managedHTTPSUID(c.GatewayClass.UID) ||
 		!spec.ValidComponentID(c.CertificateRequester.Namespace) || !managedHTTPSDNS(c.CertificateRequester.Name, false) || !managedHTTPSUID(c.CertificateRequester.UID) ||
 		!spec.ValidComponentID(c.EnvoyNamespace) || !managedHTTPSDNS(c.ClusterDomain, true) ||
 		(c.ExternalDomain != "" && !managedHTTPSDNS(c.ExternalDomain, true)) ||
@@ -147,11 +153,15 @@ func (c assignmentManagedHTTPS) profile(installation, cluster string) (kubeobser
 		c.VaultPKIMount != kubeobserve.ManagedHTTPSVaultPKIMount {
 		return kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS installation profile")
 	}
-	return kubeobserve.ManagedHTTPSProfile{
+	profile := kubeobserve.ManagedHTTPSProfile{
 		InstallationID: installation, ClusterID: cluster, GatewayClass: c.GatewayClass, CertificateRequester: c.CertificateRequester,
 		ControllerName: c.ControllerName, EnvoyNamespace: c.EnvoyNamespace, ClusterDomain: c.ClusterDomain, ExternalDomain: c.ExternalDomain,
 		VaultOrigin: c.VaultOrigin, VaultPKIMount: c.VaultPKIMount, VaultAuthMount: c.VaultAuthMount,
-	}, nil
+	}
+	if !profile.Valid() {
+		return kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS installation profile")
+	}
+	return profile, nil
 }
 
 func managedHTTPSUID(raw string) bool {
@@ -209,7 +219,7 @@ func (w *loadedAssignmentInstallationWorkload) planManagedHTTPS(ctx context.Cont
 // writer and observer keep URL publication tied to the same live assignment.
 func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,
 	component string, version kubeobserve.ManagedHTTPSRevision, issuerUID string, issuerPlan kubeobserve.ManagedHTTPSIssuerPlan,
-	checkReady func(context.Context) error,
+	checkReady func(context.Context) error, traffic kubeobserve.ManagedHTTPSTrafficBasis,
 ) (kubeobserve.ManagedHTTPSObservation, error) {
 	runtime := w.managedHTTPS()
 	if runtime == nil || checkReady == nil {
@@ -219,7 +229,7 @@ func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context
 	if err != nil {
 		return kubeobserve.ManagedHTTPSObservation{}, err
 	}
-	if bound.plan.IssuerPlan() != issuerPlan {
+	if bound.plan.IssuerPlan() != issuerPlan || traffic.Revision != version {
 		return kubeobserve.ManagedHTTPSObservation{}, workloadfence.ErrStale
 	}
 	checkCurrent := func(ctx context.Context) error {
@@ -232,5 +242,5 @@ func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context
 		}
 		return checkReady(ctx)
 	}
-	return runtime.observer.Reconcile(ctx, bound.plan, checkCurrent, runtime.writer.Provision(version, issuerUID))
+	return runtime.observer.ReconcileWithTraffic(ctx, bound.plan, checkCurrent, runtime.writer.Provision(version, issuerUID), traffic)
 }

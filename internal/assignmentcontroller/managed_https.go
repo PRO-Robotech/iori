@@ -7,6 +7,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
@@ -20,6 +21,7 @@ type ManagedHTTPSWorkload struct {
 	ComponentID string
 	Revision    kubeobserve.ManagedHTTPSRevision
 	ReadyAt     time.Time
+	Traffic     kubeobserve.ManagedHTTPSTrafficBasis
 }
 
 // ManagedHTTPSReconciler uses checkCurrent before each external mutation.
@@ -29,15 +31,14 @@ type ManagedHTTPSReconciler func(ctx context.Context, workload ManagedHTTPSWorkl
 
 // InstallationManagedHTTPS provisions and observes managed HTTPS for one
 // installed web workload. Observed may consume a successful observation after
-// the controller rechecks authority. Consumers verify traffic attribution
-// before publishing the endpoint as serving the active revision.
+// the controller rechecks authority and the Kubernetes backend proof.
 type InstallationManagedHTTPS struct {
 	Reconcile ManagedHTTPSReconciler
 	Observed  func(ctx context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation) error
 }
 
 func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment Enrollment,
-	active snapshot, at time.Time, workloads []*ioriv1.ComponentObservation,
+	active snapshot, at time.Time, workloads []*ioriv1.ComponentObservation, ready *effectreadback.WorkloadSnapshot,
 ) error {
 	managed := enrollment.installationManagedHTTPS
 	components := active.target.GetCurrent().GetSpec().GetComponents()
@@ -53,11 +54,29 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 		return nil
 	}
 
+	if ready == nil || len(enrollment.OrdinaryStatus) != 1 {
+		return errOrdinaryStatusEvidence
+	}
+	pods, err := ready.PodIdentities()
+	if err != nil || len(pods) != len(observed.GetReadyInstances()) {
+		return errOrdinaryStatusEvidence
+	}
+	profile := enrollment.OrdinaryStatus[0]
+	revision := kubeobserve.ManagedHTTPSRevision{
+		Generation: active.pair.Generation, Revision: active.pair.Revision, TargetsDigest: active.pair.Digest,
+	}
+	traffic := kubeobserve.ManagedHTTPSTrafficBasis{
+		Revision: revision, ClusterID: profile.ClusterID, NamespaceUID: profile.NamespaceUID, DeploymentUID: profile.DeploymentUID,
+		Pods: make([]kubeobserve.ManagedHTTPSReadyPod, 0, len(pods)),
+	}
+	for _, pod := range pods {
+		traffic.Pods = append(traffic.Pods, kubeobserve.ManagedHTTPSReadyPod{
+			UID: kubeobserve.UID(pod.UID), ResourceVersion: kubeobserve.ResourceVersion(pod.ResourceVersion), ContainerID: pod.ContainerID,
+		})
+	}
 	workload := ManagedHTTPSWorkload{
 		Scope: owner.Scope, ComponentID: owner.OrdinaryWorkloadComponentID, ReadyAt: at,
-		Revision: kubeobserve.ManagedHTTPSRevision{
-			Generation: active.pair.Generation, Revision: active.pair.Revision, TargetsDigest: active.pair.Digest,
-		},
+		Revision: revision, Traffic: traffic,
 	}
 	attempt, cancel := context.WithDeadline(ctx, at.Add(statusevidence.Freshness))
 	defer cancel()
@@ -84,11 +103,35 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 		return err
 	}
 	if observation.Endpoint == "" || observation.StartedAt.Before(at) ||
-		observation.CompletedAt.Before(observation.StartedAt) || !c.now().Before(observation.CertificateNotAfter) {
+		observation.CompletedAt.Before(observation.StartedAt) || !c.now().Before(observation.CertificateNotAfter) ||
+		!matchesManagedHTTPSCohort(traffic, observation.Traffic) ||
+		observation.Traffic.Port != uint16(component.GetContainerPort()) ||
+		observation.Traffic.Service.Namespace != owner.Address.AccountID {
 		return kubeobserve.ErrManagedHTTPSPending
 	}
 	if managed.Observed != nil {
 		return managed.Observed(attempt, workload, observation)
 	}
 	return nil
+}
+
+func matchesManagedHTTPSCohort(basis kubeobserve.ManagedHTTPSTrafficBasis, evidence *kubeobserve.ManagedHTTPSTrafficEvidence) bool {
+	if evidence == nil || evidence.Revision != basis.Revision || evidence.ClusterID != basis.ClusterID ||
+		evidence.NamespaceUID != basis.NamespaceUID || evidence.DeploymentUID != basis.DeploymentUID ||
+		len(evidence.Backends) != len(basis.Pods) {
+		return false
+	}
+	pods := make(map[kubeobserve.UID]kubeobserve.ResourceVersion, len(basis.Pods))
+	for _, pod := range basis.Pods {
+		pods[pod.UID] = pod.ResourceVersion
+	}
+	for _, backend := range evidence.Backends {
+		uid := kubeobserve.UID(backend.Pod.UID)
+		version, found := pods[uid]
+		if !found || version != backend.ResourceVersion || backend.Pod.Namespace != evidence.Service.Namespace {
+			return false
+		}
+		delete(pods, uid)
+	}
+	return len(pods) == 0
 }

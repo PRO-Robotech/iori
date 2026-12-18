@@ -119,7 +119,17 @@ func (r *RoutedDeploymentReader) listRoutedObjects(ctx context.Context, credenti
 	scope := r.provenance
 	endpoint := scope.origin
 	endpoint.Path = path
-	query := url.Values{"labelSelector": {r.selector}, "limit": {strconv.Itoa(pageSize)}}
+	return readKubernetesCollection(ctx, scope.http, endpoint, credential, apiVersion, kind, r.selector, "", visit)
+}
+
+func readKubernetesCollection(ctx context.Context, client *http.Client, endpoint url.URL, credential, apiVersion, kind, selector string,
+	exact ResourceVersion, visit func(json.RawMessage) (string, UID, error),
+) (ResourceVersion, error) {
+	query := url.Values{"labelSelector": {selector}, "limit": {strconv.Itoa(pageSize)}}
+	if exact != "" {
+		query.Set("resourceVersion", string(exact))
+		query.Set("resourceVersionMatch", "Exact")
+	}
 	names := make(map[string]struct{})
 	uids := make(map[UID]struct{})
 	tokens := make(map[string]struct{})
@@ -130,8 +140,8 @@ func (r *RoutedDeploymentReader) listRoutedObjects(ctx context.Context, credenti
 			return "", ErrLimit
 		}
 		endpoint.RawQuery = query.Encode()
-		// The first page is Most Recent. The continuation token pins later pages.
-		raw, status, err := readKubernetesJSON(ctx, scope.http, endpoint, credential, min(remaining, maxPageBytes))
+		// The first page establishes the snapshot. The continuation token pins later pages.
+		raw, status, err := readKubernetesJSON(ctx, client, endpoint, credential, min(remaining, maxPageBytes))
 		if status == http.StatusGone {
 			return "", ErrExpired
 		}
@@ -146,7 +156,7 @@ func (r *RoutedDeploymentReader) listRoutedObjects(ctx context.Context, credenti
 		if version == "" {
 			version = page.version
 		}
-		if page.version != version {
+		if page.version != version || (exact != "" && page.version != exact) {
 			return "", ErrInvalidResponse
 		}
 		if len(uids)+len(page.items) > maxPods {
@@ -175,6 +185,8 @@ func (r *RoutedDeploymentReader) listRoutedObjects(ctx context.Context, credenti
 		}
 		tokens[page.next] = struct{}{}
 		query.Set("continue", page.next)
+		query.Del("resourceVersion")
+		query.Del("resourceVersionMatch")
 	}
 	return "", ErrLimit
 }

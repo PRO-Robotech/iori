@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -45,7 +46,7 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 			enrollment.OrdinaryStatus = []OrdinaryStatusProfile{profile}
 		}
 	}
-	at, workloads, observationErr := c.collectWorkloadRows(ctx, enrollment, fresh.target)
+	at, workloads, ready, observationErr := c.collectWorkloadRows(ctx, enrollment, fresh.target)
 	observationErr = errors.Join(profileErr, observationErr)
 	if err := ctx.Err(); err != nil {
 		return err
@@ -89,14 +90,14 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	// have a candidate, the journal retries any prior exact intent first.
 	receipt, progress, err := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now)
 	if err == nil && observationErr == nil && receipt != nil && progress == statusSent {
-		err = c.reconcileInstallationHTTPS(ctx, enrollment, fresh, at, workloads)
+		err = c.reconcileInstallationHTTPS(ctx, enrollment, fresh, at, workloads, ready)
 	}
 	return errors.Join(observationErr, err)
 }
 
 func (c *Controller) collectWorkloadRows(ctx context.Context, enrollment Enrollment,
 	target *ioriv1.ControllerTarget,
-) (time.Time, []*ioriv1.ComponentObservation, error) {
+) (time.Time, []*ioriv1.ComponentObservation, *effectreadback.WorkloadSnapshot, error) {
 	captures, beginErr := beginOrdinaryStatus(ctx, enrollment, target, c.now)
 	at := c.now().UTC().Truncate(time.Millisecond)
 	for _, capture := range captures {
@@ -114,13 +115,13 @@ func (c *Controller) collectWorkloadRows(ctx context.Context, enrollment Enrollm
 		if err == nil {
 			at, rows = point, append(rows, web)
 		} else if len(enrollment.OrdinaryStatus) == 0 {
-			return time.Time{}, nil, err
+			return time.Time{}, nil, nil, err
 		} else {
 			routedErr = err
 		}
 	}
 	if len(captures) == 0 {
-		return at, rows, errors.Join(beginErr, routedErr)
+		return at, rows, nil, errors.Join(beginErr, routedErr)
 	}
 	// All workload claims in a report must resolve at this single point,
 	// including the routed HTTPS capture when it is configured.
@@ -129,12 +130,16 @@ func (c *Controller) collectWorkloadRows(ctx context.Context, enrollment Enrollm
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
-			return time.Time{}, nil, ctx.Err()
+			return time.Time{}, nil, nil, ctx.Err()
 		case <-timer.C:
 		}
 	}
 	ordinary, finishErr := finishOrdinaryStatus(ctx, captures, at, c.now)
-	return at, append(rows, ordinary...), errors.Join(beginErr, routedErr, finishErr)
+	var ready *effectreadback.WorkloadSnapshot
+	if enrollment.installationManagedHTTPS != nil && len(captures) == 1 {
+		ready = captures[0].ready
+	}
+	return at, append(rows, ordinary...), ready, errors.Join(beginErr, routedErr, finishErr)
 }
 
 func jobObservation(target *ioriv1.ControllerTarget, enrollment Enrollment, outcomes []JobOutcome, observedAt time.Time) (*ioriv1.StatusReport, error) {

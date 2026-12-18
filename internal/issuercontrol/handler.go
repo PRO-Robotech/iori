@@ -1,0 +1,143 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package issuercontrol
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownerhttp"
+)
+
+type Owner interface {
+	Ensure(context.Context, *kubeobserve.ManagedHTTPSRoute, func(context.Context) error) (string, error)
+	Retire(context.Context, *kubeobserve.ManagedHTTPSRoute, func(context.Context) error) error
+}
+
+type Config struct {
+	Profile       kubeobserve.ManagedHTTPSProfile
+	ControllerURI string
+	Timeout       time.Duration
+	// VerifyWorkload uses the owner's own read-only Kubernetes identity.
+	VerifyWorkload func(context.Context, *kubeobserve.ManagedHTTPSRoute) error
+}
+
+func NewHandler(config Config, owner Owner) (http.Handler, error) {
+	if !ownerhttp.ValidPeerURI(config.ControllerURI) || config.Timeout <= 0 || config.Timeout > 30*time.Second || owner == nil ||
+		config.VerifyWorkload == nil || !config.Profile.Valid() {
+		return nil, errInvalid
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		peer := func() bool {
+			return r.TLS != nil && r.TLS.Version == tls.VersionTLS13 && r.TLS.NegotiatedProtocol == "h2" &&
+				ownerhttp.PeerValidAt(*r.TLS, time.Now()) && ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], config.ControllerURI)
+		}
+		if !peer() {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.ProtoMajor != 2 || r.Method != http.MethodPost || r.RequestURI != Path || r.URL.String() != Path ||
+			len(r.Header.Values("Content-Type")) != 1 || r.Header.Get("Content-Type") != "application/x-ndjson" ||
+			len(r.Header.Values("Accept")) != 1 || r.Header.Get("Accept") != "application/x-ndjson" ||
+			len(r.Header.Values("Content-Encoding")) != 0 || len(r.Header.Values("Authorization")) != 0 ||
+			len(r.Header.Values("Cookie")) != 0 || len(r.Trailer) != 0 || r.ContentLength >= 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), config.Timeout)
+		defer cancel()
+		rc := http.NewResponseController(w)
+		deadline, _ := ctx.Deadline()
+		if rc.SetReadDeadline(deadline) != nil || rc.SetWriteDeadline(deadline) != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		in := bufio.NewReaderSize(io.LimitReader(r.Body, limit+1), lineLimit)
+		first, err := in.ReadSlice('\n')
+		var request intent
+		if err != nil || !jwsv1.DecodeCanonical(first[:len(first)-1], &request) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		route, err := kubeobserve.PlanManagedHTTPSRoute(config.Profile, request.Target)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		digest, err := binding(request.Action, route)
+		if err != nil || request.Binding != digest {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+
+		send := func(msg reply) ([]byte, error) {
+			data, err := encode(msg)
+			if err != nil {
+				return nil, err
+			}
+			line := append(data, '\n')
+			if _, err := w.Write(line); err != nil {
+				return nil, err
+			}
+			return line, rc.Flush()
+		}
+		n := 0
+		check := func(current context.Context) error {
+			if n >= maxChecks || ctx.Err() != nil || current.Err() != nil || !peer() {
+				return ownerhttp.ErrUnavailable
+			}
+			n++
+			if request.Action == ensure {
+				if err := config.VerifyWorkload(current, route); err != nil {
+					return err
+				}
+			}
+			token, err := uuid.NewRandom()
+			if err != nil {
+				return ownerhttp.ErrUnavailable
+			}
+			line, err := send(reply{Binding: digest, Challenge: token.String()})
+			if err != nil {
+				return ownerhttp.ErrUnavailable
+			}
+			echo, err := in.ReadSlice('\n')
+			if err != nil || !bytes.Equal(line, echo) || ctx.Err() != nil || current.Err() != nil || !peer() {
+				return ownerhttp.ErrUnavailable
+			}
+			return nil
+		}
+
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if err := check(ctx); err != nil {
+			return
+		}
+		var result string
+		if request.Action == ensure {
+			result, err = owner.Ensure(ctx, route, check)
+			if err != nil || !validUID(result) {
+				return
+			}
+		} else {
+			if err := owner.Retire(ctx, route, check); err != nil {
+				return
+			}
+			result = "retired"
+		}
+		if err := check(ctx); err != nil {
+			return
+		}
+		_, _ = send(reply{Binding: digest, Result: result})
+	}), nil
+}

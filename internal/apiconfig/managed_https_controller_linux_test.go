@@ -57,6 +57,12 @@ func TestManagedHTTPSControllerFencesIssuerAndRouteSeparately(t *testing.T) {
 			})
 			observation, err := reconcile(t.Context(), assignmentcontroller.ManagedHTTPSWorkload{
 				Scope: f.scope, ComponentID: "app", Revision: f.version,
+				Traffic: kubeobserve.ManagedHTTPSTrafficBasis{
+					Revision: f.version, ClusterID: f.fence.Object.ClusterID, NamespaceUID: f.fence.Object.NamespaceUID,
+					DeploymentUID: f.fence.Object.UID, Pods: []kubeobserve.ManagedHTTPSReadyPod{{
+						UID: managedHTTPSFixtureAudit, ResourceVersion: "21", ContainerID: "containerd://fixture",
+					}},
+				},
 			}, func(context.Context) error {
 				readyChecks++
 				if readyChecks > tc.readyChecksAllowed {

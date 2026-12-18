@@ -178,6 +178,16 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg assignmentControllerConfig, transport controllerclient.Config,
 	journal *assignmentcontroller.Journal, targets workloadfederation.ActiveTargetReader, reporter assignmentcontroller.StatusReporter,
 ) (assignmentcontroller.InstallationWorkloadFactory, error) {
+	var managed *assignmentcontroller.InstallationManagedHTTPS
+	if w.config.NativeAdmission != nil && w.config.NativeAdmission.ManagedHTTPS != nil {
+		if w.statusReadback == nil || reporter == nil {
+			return assignmentcontroller.InstallationWorkloadFactory{}, errors.New("managed HTTPS requires ordinary workload observation")
+		}
+		if _, err := cfg.managedIssuerClient(); err != nil {
+			return assignmentcontroller.InstallationWorkloadFactory{}, err
+		}
+		managed = &assignmentcontroller.InstallationManagedHTTPS{Reconcile: w.reconcileReadyManagedHTTPS(cfg.ensureManagedIssuer)}
+	}
 	var witness kubeobserve.ReadCreateWitness
 	var closeExpired kubeobserve.CloseExpiredCreate
 	if w.config.NativeAdmission != nil {
@@ -266,7 +276,7 @@ func (w *loadedAssignmentInstallationWorkload) factory(ctx context.Context, cfg 
 			workloadOwner.Transport = local
 			return assignmentcontroller.InstallationWorkloadEnrollment{
 				Slot: *slot, Owner: workloadOwner,
-				StatusReporter: reporter, Status: status,
+				StatusReporter: reporter, Status: status, ManagedHTTPS: managed,
 				OwnerBinding: w.embedded.pin.EmbeddedBinding, Release: local.Close,
 			}, nil
 		},
