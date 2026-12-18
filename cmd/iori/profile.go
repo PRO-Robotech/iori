@@ -41,7 +41,16 @@ type profileSession struct {
 	nativeRegistration *nativeRegistrationDriver
 }
 
-func profileClient(ctx context.Context, name string, bindActor bool) (profileSession, int, error) {
+type profileMode uint8
+
+const (
+	singleExchange profileMode = iota
+	boundReads
+	boundWithRegistration
+)
+
+func profileClient(ctx context.Context, name string, mode profileMode) (profileSession, int, error) {
+	bindActor := mode == boundReads || mode == boundWithRegistration
 	var session profileSession
 	path, err := profilePath(name)
 	if err != nil {
@@ -78,6 +87,8 @@ func profileClient(ctx context.Context, name string, bindActor bool) (profileSes
 		}
 		session.actor = credentialActor(credential)
 		provider = actorProvider(provider, session.actor)
+	}
+	if mode == boundWithRegistration {
 		session.nativeRegistration, err = configured.newNativeRegistrationDriver(name, session.actor, verification, provided)
 		if err != nil {
 			return session, 2, err

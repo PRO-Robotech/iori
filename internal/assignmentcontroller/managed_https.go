@@ -7,6 +7,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
@@ -80,6 +81,7 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 	}
 	attempt, cancel := context.WithDeadline(ctx, at.Add(statusevidence.Freshness))
 	defer cancel()
+	attempt = controllertarget.WithManagedHTTPSReadRetries(attempt, owner.Address.EnvironmentID)
 	checkCurrent := func(check context.Context) error {
 		if err := attempt.Err(); err != nil {
 			return err

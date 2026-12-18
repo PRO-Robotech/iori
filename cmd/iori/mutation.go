@@ -45,7 +45,7 @@ func runMutation(ctx context.Context, cmd command, stdout, stderr io.Writer) int
 			return 2
 		}
 	}
-	session, code, err := profileClient(ctx, cmd.profile, true)
+	session, code, err := profileClient(ctx, cmd.profile, boundWithRegistration)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code

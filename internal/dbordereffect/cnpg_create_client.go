@@ -22,6 +22,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 )
 
 const (
@@ -36,8 +37,8 @@ var ErrUnconfirmedCNPGCreate = fmt.Errorf("%w: CNPG CREATE response unconfirmed"
 var cnpgWriterBearer = regexp.MustCompile(`^[A-Za-z0-9._~+/-]+=*$`)
 
 // CNPGCreateCredential supplies a dedicated Kubernetes writer credential for
-// the exact enrolled namespace lifetime and writer identity. The webhook still
-// independently verifies the kube-apiserver's authenticated username and UID.
+// the exact enrolled namespace lifetime and writer identity. Server-only
+// admission also requires the current Pod-bound token with its Kubernetes JTI.
 type CNPGCreateCredential func(context.Context, NamespaceTarget, WriterIdentity) (string, error)
 
 // ConfirmCNPGAdmissionGuard confirms current fail-closed CREATE coverage for
@@ -73,6 +74,7 @@ type CNPGCreateClientConfig struct {
 	ResolvePlan      ResolveCreatePlan
 	Reserve          ReserveCNPGCreate
 	Retire           RetireCNPGCreate
+	dispatches       *cnpgCreateDispatches
 }
 
 type CNPGCreateClient struct {
@@ -155,6 +157,17 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	if err != nil || ctx.Err() != nil || len(token) > maxCNPGWriterBearerBytes || !cnpgWriterBearer.MatchString(token) {
 		return dborderowner.ErrUnavailable
 	}
+	var actor kubeobserve.PreparedWorkloadCreateActor
+	if c.cfg.dispatches != nil {
+		var expires time.Time
+		actor, expires, err = cnpgDispatchCredential(token, c.cfg.Writer)
+		if err != nil {
+			return err
+		}
+		var cancelCredential context.CancelFunc
+		ctx, cancelCredential = context.WithDeadline(ctx, expires)
+		defer cancelCredential()
+	}
 	if err := c.cfg.VerifyNamespace(ctx, target.NamespaceTarget); err != nil || ctx.Err() != nil {
 		return dborderowner.ErrUnavailable
 	}
@@ -192,6 +205,13 @@ func (c *CNPGCreateClient) Create(ctx context.Context, order dborderowner.Effect
 	defer cancelSend()
 	if send.Err() != nil {
 		return c.retireUnsent(ctx, intent, attemptID)
+	}
+	if c.cfg.dispatches != nil {
+		closeDispatch, err := c.cfg.dispatches.arm(send, target, intent, attemptID, actor)
+		if err != nil {
+			return c.retireUnsent(ctx, intent, attemptID)
+		}
+		defer closeDispatch()
 	}
 	return c.postCreate(request.WithContext(send), target, digest)
 }

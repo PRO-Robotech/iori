@@ -158,7 +158,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	session, code, err := profileClient(ctx, cmd.profile, cmd.watch)
+	mode := boundReads
+	if cmd.name == "spec validate" {
+		mode = singleExchange
+	}
+	session, code, err := profileClient(ctx, cmd.profile, mode)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code

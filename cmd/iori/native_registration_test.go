@@ -102,7 +102,7 @@ func TestNativeRegistrationResumesLostKanameAndIoriReplies(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	})
-	session, _, err := profileClient(ctx, "fixture", true)
+	session, _, err := profileClient(ctx, "fixture", boundWithRegistration)
 	if err != nil {
 		t.Fatal(err)
 	}

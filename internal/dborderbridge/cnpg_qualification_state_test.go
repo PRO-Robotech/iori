@@ -19,7 +19,7 @@ func TestCNPGQualificationStateBindsCurrentTargetAndJournal(t *testing.T) {
 	plan, _ := nativePlanFixture(t)
 	_, bridge := newBridgeFixture(t)
 	profile := plan.CNPG.Profile
-	orders, err := projectTarget(bridge.target, bridge.scope, "service_account:"+bridge.controller)
+	orders, err := projectTarget(bridge.target, bridge.scope, "service_account:"+bridge.controller, nil)
 	if err != nil || len(orders) != 1 {
 		t.Fatalf("fixture target: %v", err)
 	}
@@ -74,10 +74,7 @@ func TestCNPGQualificationStateBindsCurrentTargetAndJournal(t *testing.T) {
 			b.target = proto.CloneOf(bridge.target)
 			observed := profile
 			journal := dborderowner.QualificationOrder{Accepted: accepted}
-			if test.change != nil && !test.duringProfile {
-				test.change(&b, &observed, &journal)
-			}
-			reader := &CNPGQualificationStateReader{config: CNPGQualificationStateConfig{
+			cfg := CNPGQualificationStateConfig{
 				Namespace: profile.Namespace, ControllerID: bridge.controller, Targets: &b,
 				ReadProfile: func(context.Context) (dbordereffect.CNPGOrderPlanProfile, error) {
 					if test.duringProfile {
@@ -85,12 +82,21 @@ func TestCNPGQualificationStateBindsCurrentTargetAndJournal(t *testing.T) {
 					}
 					return observed, nil
 				},
-			}, readOrder: func(_ context.Context, query dborderowner.EffectOrder) (dborderowner.QualificationOrder, error) {
-				if query != order {
-					t.Fatal("registry selector changed")
-				}
-				return journal, nil
-			}}
+			}
+			target, err := cfg.bindTarget()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if test.change != nil && !test.duringProfile {
+				test.change(&b, &observed, &journal)
+			}
+			reader := &CNPGQualificationStateReader{config: cfg, target: target,
+				readOrder: func(_ context.Context, query dborderowner.EffectOrder) (dborderowner.QualificationOrder, error) {
+					if query != order {
+						t.Fatal("registry selector changed")
+					}
+					return journal, nil
+				}}
 			state, err := reader.Read(t.Context(), order)
 			if !errors.Is(err, test.want) {
 				t.Fatalf("want %v, got %v", test.want, err)

@@ -20,15 +20,20 @@ import (
 type ReadCNPGQualificationProfile func(context.Context) (dbordereffect.CNPGOrderPlanProfile, error)
 
 type CNPGQualificationStateConfig struct {
-	Namespace              dbordereffect.NamespaceTarget
-	ControllerID           string
-	Targets                TargetReader
-	ReadProfile            ReadCNPGQualificationProfile
-	ReadServerTLSSecretUID func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
+	Namespace    dbordereffect.NamespaceTarget
+	ControllerID string
+	// ControllerHomeAccountID and InstallationWorkload pin the installed
+	// target for cross-Account discovery by the separate qualifier.
+	ControllerHomeAccountID string
+	InstallationWorkload    InstallationWorkloadTarget
+	Targets                 TargetReader
+	ReadProfile             ReadCNPGQualificationProfile
+	ReadServerTLSSecretUID  func(context.Context, dbordereffect.CNPGOrderPlanProfile, dborderowner.EffectOrder) (string, error)
 }
 
 type CNPGQualificationStateReader struct {
 	config    CNPGQualificationStateConfig
+	target    orderTarget
 	readOrder func(context.Context, dborderowner.EffectOrder) (dborderowner.QualificationOrder, error)
 	registry  *dborderowner.QualificationReader
 }
@@ -38,27 +43,24 @@ type CNPGQualificationStateReader struct {
 func OpenCNPGQualificationState(ctx context.Context, database *pgxpool.Config, wal store.WALAuthority,
 	cfg CNPGQualificationStateConfig,
 ) (*CNPGQualificationStateReader, error) {
-	if err := cfg.validate(); err != nil {
+	target, err := cfg.bindTarget()
+	if err != nil {
 		return nil, err
 	}
 	registry, err := dborderowner.OpenQualificationReader(ctx, database, cfg.Namespace.Scope, wal)
 	if err != nil {
 		return nil, err
 	}
-	return &CNPGQualificationStateReader{config: cfg, readOrder: registry.Read, registry: registry}, nil
+	return &CNPGQualificationStateReader{config: cfg, target: target, readOrder: registry.Read, registry: registry}, nil
 }
 
 func (r *CNPGQualificationStateReader) Close() { r.registry.Close() }
 
-func (cfg CNPGQualificationStateConfig) validate() error {
-	if cfg.Targets == nil || cfg.ReadProfile == nil || !jwsv1.ValidID(cfg.ControllerID) || !validQualificationNamespace(cfg.Namespace) {
-		return dborderowner.ErrInvalid
+func (cfg CNPGQualificationStateConfig) bindTarget() (orderTarget, error) {
+	if cfg.ReadProfile == nil || !validQualificationNamespace(cfg.Namespace) {
+		return orderTarget{}, dborderowner.ErrInvalid
 	}
-	controller, account := cfg.Targets.BoundController()
-	if controller != cfg.ControllerID || account != cfg.Namespace.Scope.Address.AccountID {
-		return dborderowner.ErrDenied
-	}
-	return nil
+	return bindOrderTarget(cfg.Targets, cfg.Namespace.Scope, cfg.ControllerID, cfg.ControllerHomeAccountID, cfg.InstallationWorkload)
 }
 
 // Read composes fresh, independent facts for the exact effect order. Current
@@ -66,17 +68,14 @@ func (cfg CNPGQualificationStateConfig) validate() error {
 // Its attempt and decision IDs come only from the confirmed registry.
 func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderowner.EffectOrder) (dbordereffect.CNPGQualificationState, error) {
 	var state dbordereffect.CNPGQualificationState
-	if r == nil || r.readOrder == nil || ctx.Err() != nil {
+	if r == nil || r.readOrder == nil || ctx == nil || ctx.Err() != nil {
 		return state, dborderowner.ErrUnavailable
 	}
 	cfg := r.config
 	if order.Key.Scope != cfg.Namespace.Scope || !jwsv1.ValidJTI(order.AttemptID) || !jwsv1.ValidJTI(order.DecisionID) {
 		return state, dborderowner.ErrDenied
 	}
-	if err := cfg.validate(); err != nil {
-		return state, err
-	}
-	orders, err := discoverTarget(ctx, cfg.Targets, cfg.Namespace.Scope, cfg.ControllerID)
+	orders, err := r.target.discover(ctx)
 	if err != nil {
 		return state, err
 	}
@@ -92,7 +91,7 @@ func (r *CNPGQualificationStateReader) Read(ctx context.Context, order dborderow
 	if err != nil || profile.Namespace != cfg.Namespace {
 		return state, dborderowner.ErrDenied
 	}
-	latest, err := discoverTarget(ctx, cfg.Targets, cfg.Namespace.Scope, cfg.ControllerID)
+	latest, err := r.target.discover(ctx)
 	if err != nil {
 		return state, err
 	}

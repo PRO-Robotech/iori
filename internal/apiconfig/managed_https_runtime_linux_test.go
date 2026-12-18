@@ -339,6 +339,11 @@ func TestManagedHTTPSOptInKeepsTheExistingNativeSlotBinding(t *testing.T) {
 
 func newManagedHTTPSRuntimeFixture(t *testing.T) *managedHTTPSRuntimeFixture {
 	t.Helper()
+	return newManagedHTTPSRuntimePortFixture(t, 8080)
+}
+
+func newManagedHTTPSRuntimePortFixture(t *testing.T, port int32) *managedHTTPSRuntimeFixture {
+	t.Helper()
 	const environment, application = "ien-0123456789abcdefg", "iap-0123456789abcdefg"
 	address := fenceproof.Address{AccountID: "acc0123456789abcdefg", ProjectID: "project", ApplicationID: application, EnvironmentID: environment}
 	scope := ownercontrol.Scope{InstallationID: "installation", ControllerID: "controller", Address: address,
@@ -358,8 +363,8 @@ func newManagedHTTPSRuntimeFixture(t *testing.T) *managedHTTPSRuntimeFixture {
 			AccountId: address.AccountID, ProjectId: address.ProjectID, ApplicationId: address.ApplicationID, EnvironmentId: address.EnvironmentID}},
 		PlanState: "usable", ProtectedTargets: []*ioriv1.FenceTarget{{Kind: "workloads", TargetId: key.TargetID}}, ProtectedTargetsDigest: digest,
 		Current: &ioriv1.SpecSnapshot{Revision: 4, Spec: &ioriv1.ApplicationSpec{SchemaVersion: "1", Components: []*ioriv1.ComponentSpec{{
-			ComponentId: "app", Kind: "web", Image: "registry.fixture.test/app@sha256:" + strings.Repeat("c", 64), ContainerPort: proto.Int32(8080),
-			ReadinessProbe: &ioriv1.Probe{Port: 8080, Path: "/ready"},
+			ComponentId: "app", Kind: "web", Image: "registry.fixture.test/app@sha256:" + strings.Repeat("c", 64), ContainerPort: proto.Int32(port),
+			ReadinessProbe: &ioriv1.Probe{Port: port, Path: "/ready"},
 		}}}},
 		TrustedBuildState: &ioriv1.TrustedBuildState{Mode: "base", Generation: 2, AssignmentGeneration: 1, RequiredPlatforms: []string{"linux/amd64"}},
 		LiveWorkloadIdentity: &ioriv1.LiveWorkloadIdentity{ClusterId: object.ClusterID, Audience: "urn:iori:vault:workload",
@@ -383,7 +388,7 @@ func newManagedHTTPSRuntimeFixture(t *testing.T) *managedHTTPSRuntimeFixture {
 			ControllerName:       "gateway.envoyproxy.io/prt-envoy", EnvoyNamespace: "prt-envoy", ClusterDomain: "cluster.local",
 			VaultOrigin: "https://openbao.prt-openbao.svc.cluster.local:8200", VaultPKIMount: "pki-managed-https", VaultAuthMount: "/v1/auth/k8s-managed-https",
 			RouteCAFile: cert, AuditFile: audit}}
-	kube := managedHTTPSFixtureKube(t, native, f.fence)
+	kube := managedHTTPSFixtureKube(t, native, f.fence, port)
 	local := &loadedAssignmentLocalPlan{profile: "ordinary", close: func() {}, preparation: &loadedWorkloadPlanPreparation{
 		material: workloadplanapproval.MaterialConfig{VaultAudience: f.target.LiveWorkloadIdentity.Audience, ProfileDigest: digest},
 	}}
@@ -431,7 +436,7 @@ func (read managedHTTPSFixtureJournal) Read(ctx context.Context, key workloadfen
 	return read(ctx, key, command)
 }
 
-func managedHTTPSFixtureKube(t *testing.T, native kubeobserve.WorkloadCreationReceipt, fence workloadfence.Fence) kubeobserve.ProfileIdentityConfig {
+func managedHTTPSFixtureKube(t *testing.T, native kubeobserve.WorkloadCreationReceipt, fence workloadfence.Fence, port int32) kubeobserve.ProfileIdentityConfig {
 	t.Helper()
 	object, app := native.Object, fence.Key.Address.ApplicationID
 	const token = "fixture-read-credential"
@@ -463,8 +468,8 @@ func managedHTTPSFixtureKube(t *testing.T, native kubeobserve.WorkloadCreationRe
 			"apiVersion": "apps/v1", "kind": "Deployment", "metadata": deploymentMetadata,
 			"spec": map[string]any{"replicas": 1, "selector": map[string]any{"matchLabels": selector}, "template": map[string]any{
 				"metadata": map[string]any{"labels": selector}, "spec": map[string]any{"serviceAccountName": app, "containers": []any{map[string]any{
-					"name": "app", "ports": []any{map[string]any{"containerPort": 8080, "protocol": "TCP"}},
-					"readinessProbe": map[string]any{"httpGet": map[string]any{"path": "/ready", "port": 8080, "scheme": "HTTP"}},
+					"name": "app", "ports": []any{map[string]any{"containerPort": port, "protocol": "TCP"}},
+					"readinessProbe": map[string]any{"httpGet": map[string]any{"path": "/ready", "port": port, "scheme": "HTTP"}},
 				}}},
 			}},
 		},

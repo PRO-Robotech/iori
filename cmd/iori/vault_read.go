@@ -21,7 +21,7 @@ import (
 )
 
 func runVaultRead(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	session, code, err := profileClient(ctx, cmd.profile, false)
+	session, code, err := profileClient(ctx, cmd.profile, singleExchange)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code

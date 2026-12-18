@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
@@ -34,15 +35,31 @@ func (a *managedHTTPSAuthority) admittedRoute(ctx context.Context, attempt kubeo
 	if !attempt.Valid() || attempt.InstallationID != a.profile.InstallationID || attempt.ClusterID != a.profile.ClusterID {
 		return nil, workloadfence.ErrDenied
 	}
+	address := kubeobserve.RouteReferenceAddress{AccountID: attempt.AccountID, ProjectID: attempt.ProjectID,
+		ApplicationID: attempt.ApplicationID, EnvironmentID: attempt.EnvironmentID}
+	return a.resolveAdmission(ctx, address, attempt.ComponentID, attempt.NamespaceUID, attempt.DeploymentUID, attempt.Revision)
+}
+
+func (a *managedHTTPSAuthority) admittedUpdate(ctx context.Context, attempt kubeobserve.ManagedHTTPSUpdateAttempt) (*kubeobserve.ManagedHTTPSRoute, error) {
+	if !attempt.Valid() || attempt.InstallationID != a.profile.InstallationID || attempt.ClusterID != a.profile.ClusterID {
+		return nil, workloadfence.ErrDenied
+	}
+	return a.resolveAdmission(ctx, attempt.Address, attempt.ComponentID, attempt.NamespaceUID, attempt.DeploymentUID, attempt.Revision)
+}
+
+func (a *managedHTTPSAuthority) resolveAdmission(ctx context.Context, address kubeobserve.RouteReferenceAddress,
+	component, namespaceUID, deploymentUID string, revision kubeobserve.ManagedHTTPSRevision,
+) (*kubeobserve.ManagedHTTPSRoute, error) {
 	scope := ownercontrol.Scope{InstallationID: a.lookup.key.InstallationID, ControllerID: a.lookup.controller, Target: a.lookup.target,
-		Address: fenceproof.Address{AccountID: attempt.AccountID, ProjectID: attempt.ProjectID,
-			ApplicationID: attempt.ApplicationID, EnvironmentID: attempt.EnvironmentID}}
-	bound, err := a.resolve(ctx, scope, attempt.ComponentID, attempt.Revision)
+		Address: fenceproof.Address(address)}
+	// Admission has a separate deadline for the dispatched request.
+	ctx = controllertarget.WithManagedHTTPSReadRetries(ctx, address.EnvironmentID)
+	bound, err := a.resolve(ctx, scope, component, revision)
 	if err != nil {
 		return nil, err
 	}
 	native := bound.selection.native.Object
-	if native.UID != attempt.DeploymentUID || native.NamespaceUID != attempt.NamespaceUID || native.Namespace != attempt.Namespace {
+	if native.UID != deploymentUID || native.NamespaceUID != namespaceUID || native.Namespace != address.AccountID {
 		return nil, workloadfence.ErrStale
 	}
 	return bound.plan, nil

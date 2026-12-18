@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -19,10 +20,14 @@ import (
 // Authorize checks current provider policy for the exact typed decision.
 // Targets is the authority's own bound reader of the Iori declaration.
 type NativeAdmissionConfig struct {
-	Settings  dborderproof.Settings
-	Targets   TargetReader
-	Key       dborderproof.SigningKey
-	Authorize dborderproof.Check[dborderowner.Admission]
+	Settings dborderproof.Settings
+	// ControllerHomeAccountID and InstallationWorkload pin the same installed
+	// target as the writer, using this authority's own authenticated reader.
+	ControllerHomeAccountID string
+	InstallationWorkload    InstallationWorkloadTarget
+	Targets                 TargetReader
+	Key                     dborderproof.SigningKey
+	Authorize               dborderproof.Check[dborderowner.Admission]
 }
 
 type nativeAdmissionAuthority struct{ signer *dborderproof.Signer }
@@ -35,10 +40,13 @@ func NewNativeAdmissionAuthority(cfg NativeAdmissionConfig) (AdmissionAuthority,
 	if targets == nil || authorize == nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	scope := cfg.Settings.Scope
-	controller, account := targets.BoundController()
-	if cfg.Settings.ControllerSubjectID != "service_account:"+controller || scope.Address.AccountID != account {
+	controller, serviceAccount := strings.CutPrefix(cfg.Settings.ControllerSubjectID, "service_account:")
+	if !serviceAccount {
 		return nil, dborderowner.ErrDenied
+	}
+	target, err := bindOrderTarget(targets, cfg.Settings.Scope, controller, cfg.ControllerHomeAccountID, cfg.InstallationWorkload)
+	if err != nil {
+		return nil, err
 	}
 	check := func(ctx context.Context, fact dborderowner.Admission) (bool, time.Time, error) {
 		allowed, until, err := authorize(ctx, fact)
@@ -47,7 +55,7 @@ func NewNativeAdmissionAuthority(cfg NativeAdmissionConfig) (AdmissionAuthority,
 		}
 		ctx, cancel := context.WithDeadline(ctx, until)
 		defer cancel()
-		orders, err := discoverTarget(ctx, targets, scope, controller)
+		orders, err := target.discover(ctx)
 		if errors.Is(err, dborderowner.ErrDenied) {
 			return false, time.Time{}, nil
 		}

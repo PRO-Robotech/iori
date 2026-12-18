@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -101,7 +102,16 @@ var (
 // Ensure admits the per-route issuer only after the caller independently
 // verifies the active workload assignment and the owner confirms both the
 // Kubernetes object lifetimes and the OpenBao signing restrictions.
-func (o *ManagedHTTPSIssuerOwner) Ensure(ctx context.Context, route *kubeobserve.ManagedHTTPSRoute, checkCurrent func(context.Context) error) (string, error) {
+func (o *ManagedHTTPSIssuerOwner) Ensure(ctx context.Context, route *kubeobserve.ManagedHTTPSRoute, checkCurrent func(context.Context) error) (uid string, err error) {
+	start := time.Now()
+	stage := "authorize"
+	// Stages are local constants. Never log an Agent URL, role, request
+	// contents or raw error from Kubernetes, OpenBao or the controller.
+	defer func() {
+		if err != nil {
+			slog.Warn("managed HTTPS issuer deferred", "stage", stage, "elapsed_ms", time.Since(start).Milliseconds())
+		}
+	}()
 	plan := route.IssuerPlan()
 	if !o.validIssuerCall(ctx, plan, checkCurrent) {
 		return "", errors.New("invalid authorized managed HTTPS issuer plan")
@@ -109,6 +119,7 @@ func (o *ManagedHTTPSIssuerOwner) Ensure(ctx context.Context, route *kubeobserve
 	if err := checkCurrent(ctx); err != nil {
 		return "", err
 	}
+	stage = "kubernetes_identity"
 	kube, err := o.routeIssuerKubernetes(ctx)
 	if err != nil {
 		return "", err
@@ -116,6 +127,7 @@ func (o *ManagedHTTPSIssuerOwner) Ensure(ctx context.Context, route *kubeobserve
 	if err := kube.verifyRouteIssuerParents(ctx, plan); err != nil {
 		return "", err
 	}
+	stage = "issuer_receipt"
 	state, err := o.openRouteIssuerState(plan)
 	if err != nil {
 		return "", err
@@ -125,6 +137,7 @@ func (o *ManagedHTTPSIssuerOwner) Ensure(ctx context.Context, route *kubeobserve
 	if err := state.bind(ctx, kube, objects); err != nil {
 		return "", err
 	}
+	stage = "openbao_authority"
 	authority, err := o.verifyRouteIssuerAuthority(ctx, plan.HostSuffix)
 	if err != nil {
 		return "", err
@@ -134,33 +147,40 @@ func (o *ManagedHTTPSIssuerOwner) Ensure(ctx context.Context, route *kubeobserve
 		return "", err
 	}
 	for _, object := range objects[:2] {
+		stage = "ensure_" + object.kind
 		if err := state.ensure(ctx, kube, object, checkCurrent); err != nil {
 			return "", err
 		}
 	}
 	// Publish the TokenRequest grant and Issuer after OpenBao confirms both
 	// roles. The ServiceAccount and unbound Role grant no signing access.
+	stage = "record_authority"
 	if err := state.setAuthority(authority); err != nil {
 		return "", err
 	}
+	stage = "openbao_roles"
 	for _, role := range roles {
 		if err := o.ensureRouteIssuerRole(ctx, role, checkCurrent); err != nil {
 			return "", err
 		}
 	}
 	for _, object := range objects[2:] {
+		stage = "ensure_" + object.kind
 		if err := state.ensure(ctx, kube, object, checkCurrent); err != nil {
 			return "", err
 		}
 	}
 	for _, object := range objects {
+		stage = "verify_" + object.kind
 		if err := state.verify(ctx, kube, object); err != nil {
 			return "", err
 		}
 	}
+	stage = "issuer_parents"
 	if err := kube.verifyRouteIssuerParents(ctx, plan); err != nil {
 		return "", err
 	}
+	stage = "authorize"
 	if err := checkCurrent(ctx); err != nil {
 		return "", err
 	}

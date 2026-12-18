@@ -5,8 +5,6 @@ package apiconfig
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net"
@@ -17,6 +15,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/dborderbridge"
+	"github.com/PRO-Robotech/iori/internal/dbordereffect"
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
@@ -26,8 +25,8 @@ import (
 // Qualification, metadata readers, and Iori's API have separate lifetimes.
 type NativeDatabaseOrderRuntime struct {
 	Owner            dborderbridge.NativeOwnerConfig
-	Admission        ControllerListener
-	OrderAdmission   *ownerhttp.Config // The separate signer for durable order admission.
+	Admission        ControllerListener // Uses only the serving address, certificate and key.
+	OrderAdmission   *ownerhttp.Config  // The separate signer for durable order admission.
 	Provider         *NativeDatabaseProviderRuntime
 	GuardConfigFile  string // Trusted writer guard configuration, or supply Owner.CNPG.Guard.
 	PollInterval     time.Duration
@@ -49,7 +48,7 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	if err := config.loadWriterGuard(); err != nil {
 		return err
 	}
-	server, err := databaseOrderAdmissionListener(config)
+	server, err := databaseOrderAdmissionListener(&config)
 	if err != nil {
 		return err
 	}
@@ -134,26 +133,16 @@ func (config *NativeDatabaseOrderRuntime) loadWriterGuard() error {
 	return nil
 }
 
-func databaseOrderAdmissionListener(config NativeDatabaseOrderRuntime) (*http.Server, error) {
-	peer := config.Owner.CNPG.Admission
-	if !ownerhttp.ValidPeerURI(peer.APIServerURI) || peer.APIServerSPKI == ([sha256.Size]byte{}) {
-		return nil, errors.New("database order admission requires an enrolled API server URI and SPKI")
-	}
-	server, err := ownerListener(config.Admission, "database order admission", 5*time.Second)
-	if err != nil {
+func databaseOrderAdmissionListener(config *NativeDatabaseOrderRuntime) (*http.Server, error) {
+	// OpenNativeOwner receives these same configurations and opens both the
+	// sending client and the webhook in this process.
+	cnpg := &config.Owner.CNPG
+	if err := dbordereffect.BindCNPGServerOnlyAdmission(&cnpg.Writer, &cnpg.Admission); err != nil {
 		return nil, err
 	}
-	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
-			return errors.New("database order admission peer chain is unavailable")
-		}
-		leaf := state.PeerCertificates[0]
-		if !ownerhttp.MatchesPeerURI(leaf, peer.APIServerURI) || sha256.Sum256(leaf.RawSubjectPublicKeyInfo) != peer.APIServerSPKI {
-			return errors.New("database order admission peer differs from the enrolled API server")
-		}
-		return nil
-	}
-	return server, nil
+	return admissionListener(HTTPSListener{
+		Address: config.Admission.Address, CertificateFile: config.Admission.CertificateFile, KeyFile: config.Admission.KeyFile,
+	}, "database order admission", 5*time.Second)
 }
 
 type databaseOrderCoordinator interface {

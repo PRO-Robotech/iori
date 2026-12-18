@@ -24,12 +24,16 @@ import (
 )
 
 const (
-	Path      = "/v1/managed-https/issuer"
-	limit     = 32 << 10
-	lineLimit = 12 << 10
-	maxChecks = 48
-	ensure    = "ensure"
-	retire    = "retire"
+	// MaxTransaction bounds the entire challenge stream. The owner makes
+	// several fresh checks before and after independent Kubernetes and
+	// OpenBao writes, each subject to the controller's read quota.
+	MaxTransaction = 45 * time.Second
+	Path           = "/v1/managed-https/issuer"
+	limit          = 32 << 10
+	lineLimit      = 12 << 10
+	maxChecks      = 48
+	ensure         = "ensure"
+	retire         = "retire"
 )
 
 var errInvalid = errors.New("invalid managed HTTPS issuer exchange")
@@ -82,7 +86,7 @@ func validUID(s string) bool {
 type Client struct{ transport *ownerhttp.Client }
 
 func NewClient(config ownerhttp.Config) (*Client, error) {
-	if config.Timeout <= 0 || config.Timeout > 30*time.Second || config.Path != "" {
+	if config.Timeout <= 0 || config.Timeout > MaxTransaction || config.Path != "" {
 		return nil, errInvalid
 	}
 	config.Path = Path

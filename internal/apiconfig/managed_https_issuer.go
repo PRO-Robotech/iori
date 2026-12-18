@@ -78,7 +78,7 @@ func OpenManagedHTTPSIssuer(ctx context.Context, path string) (*http.Server, fun
 	}
 	profile, err := cfg.Profile.installed()
 	timeout := cfg.Timeout.Value()
-	if err != nil || cfg.Version != 1 || timeout <= 0 || timeout > 30*time.Second || cfg.ControllerURI != managedControllerURI ||
+	if err != nil || cfg.Version != 1 || timeout <= 0 || timeout > issuercontrol.MaxTransaction || cfg.ControllerURI != managedControllerURI ||
 		profile.CertificateRequester.Namespace != "prt-cert-manager" || profile.CertificateRequester.Name != "cert-manager" ||
 		profile.VaultOrigin != "https://openbao.prt-openbao.svc.cluster.local:8200" || !profile.Valid() ||
 		!validMaterialPath(cfg.Kubernetes.TokenFile) || cfg.Kubernetes.Origin == profile.VaultOrigin ||
@@ -99,7 +99,7 @@ func OpenManagedHTTPSIssuer(ctx context.Context, path string) (*http.Server, fun
 	if err != nil || parseErr != nil || actor.Namespace != "prt-openbao" || actor.ServiceAccount != kindidentity.ManagedHTTPSIssuerOwnerRole {
 		return nil, nil, errors.New("managed HTTPS issuer needs its own projected Pod credential")
 	}
-	reader := kubeobserve.RouteReferenceReaderConfig{Origin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Credentials: provider, Timeout: timeout}
+	reader := kubeobserve.RouteReferenceReaderConfig{Origin: cfg.Kubernetes.Origin, RootCAs: kubeRoots, Credentials: provider, Timeout: min(timeout, 3*time.Second)}
 	vaultCA, err := readMaterial(cfg.VaultCAFile, maxCertificateSize, false)
 	if err != nil {
 		return nil, nil, errors.New("managed HTTPS issuer requires the OpenBao listener CA")
@@ -143,7 +143,7 @@ func (cfg assignmentControllerConfig) managedIssuerClient() (*issuercontrol.Clie
 	// Individual controller requests retain their shorter timeout.
 	authority := ReferenceOwner{Owner: ReadOwner{
 		Origin: managedIssuerOrigin, PeerURI: managedIssuerURI, TLS: cfg.Iori.Connection.TLS,
-	}, Timeout: Duration(20 * time.Second)}
+	}, Timeout: Duration(issuercontrol.MaxTransaction)}
 	transport, err := authority.load()
 	if err != nil || !ownerhttp.MatchesPeerURI(transport.ClientCertificate.Leaf, managedControllerURI) {
 		return nil, errors.New("managed HTTPS requires the installed controller client identity")
@@ -188,7 +188,11 @@ func managedIssuerServer(listen ControllerListener, timeout time.Duration) (*htt
 	srv := ownerHTTPServer(listen.Address, &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: pair,
 		ClientCAs: callerRoots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true,
 		VerifyConnection: func(s tls.ConnectionState) error {
-			if !ownerhttp.PeerValidAt(s, time.Now()) || !ownerhttp.MatchesPeerURI(s.PeerCertificates[0], managedControllerURI) {
+			// Go runs VerifyConnection after chain verification but before
+			// HandshakeComplete. The stream handler rechecks the completed
+			// handshake and validity periods on every challenge.
+			if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 ||
+				!ownerhttp.MatchesPeerURI(s.PeerCertificates[0], managedControllerURI) {
 				return errors.New("managed HTTPS issuer requires the installed controller")
 			}
 			return nil

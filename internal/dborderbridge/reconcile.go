@@ -62,34 +62,42 @@ type EffectAuthority interface {
 type Config struct {
 	Scope        dborderowner.Scope
 	ControllerID string
-	ClusterID    string
-	NamespaceUID string
-	Vault        vaultkv.Endpoint
-	Targets      TargetReader
-	Admission    AdmissionAuthority
-	Registry     Registry
-	Effects      EffectAuthority
+	// ControllerHomeAccountID enables the installed ordinary workload target
+	// of an Environment in another Account. Scope retains the tenant Account.
+	ControllerHomeAccountID string
+	InstallationWorkload    InstallationWorkloadTarget
+	ClusterID               string
+	NamespaceUID            string
+	Vault                   vaultkv.Endpoint
+	Targets                 TargetReader
+	Admission               AdmissionAuthority
+	Registry                Registry
+	Effects                 EffectAuthority
 }
 
-type Coordinator struct{ config Config }
+type Coordinator struct {
+	config Config
+	target orderTarget
+}
 
 // NewAdmittedOrderCoordinator selects the durable order model. An order's
 // recorded admission remains the provider's intent across later assignments.
 // The installed effect authority controls permission at each physical write.
 func NewAdmittedOrderCoordinator(config Config) (*Coordinator, error) {
-	address := config.Scope.Address
-	if config.Targets == nil || config.Admission == nil || config.Registry == nil || config.Effects == nil ||
-		!jwsv1.ValidID(config.Scope.InstallationID) || !jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
-		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) ||
-		!jwsv1.ValidID(config.ControllerID) || !jwsv1.ValidID(config.ClusterID) || !jwsv1.ValidJTI(config.NamespaceUID) ||
+	if config.Admission == nil || config.Registry == nil || config.Effects == nil ||
+		!jwsv1.ValidID(config.ClusterID) || !jwsv1.ValidJTI(config.NamespaceUID) ||
 		config.Vault.AuthMode != vaultkv.AuthProtectedOAuth || config.Vault.Validate() != nil {
 		return nil, dborderowner.ErrInvalid
 	}
-	controller, account := config.Targets.BoundController()
-	if controller != config.ControllerID || account != address.AccountID {
-		return nil, dborderowner.ErrDenied
+	target, err := config.bindTarget()
+	if err != nil {
+		return nil, err
 	}
-	return &Coordinator{config: config}, nil
+	return &Coordinator{config: config, target: target}, nil
+}
+
+func (config Config) bindTarget() (orderTarget, error) {
+	return bindOrderTarget(config.Targets, config.Scope, config.ControllerID, config.ControllerHomeAccountID, config.InstallationWorkload)
 }
 
 type Stage string

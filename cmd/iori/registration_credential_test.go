@@ -92,7 +92,7 @@ func TestNativeRegistrationCredentialRemainsBoundToCurrentUserAndClient(t *testi
 	if primaryPath == nativePath {
 		t.Fatal("registration login shares storage with the Iori credential")
 	}
-	fileSession, _, err := profileClient(ctx, "fixture", true)
+	fileSession, _, err := profileClient(ctx, "fixture", boundWithRegistration)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestNativeRegistrationCredentialRemainsBoundToCurrentUserAndClient(t *testi
 		t.Fatal(err)
 	}
 	writeLogin(primaryPath, primary, fixture.token, "fixture-user", actor.ClientID, primaryLogin.ExpiresAt)
-	browserSession, _, err := profileClient(ctx, "fixture", true)
+	browserSession, _, err := profileClient(ctx, "fixture", boundWithRegistration)
 	if err != nil {
 		t.Fatal(err)
 	}
