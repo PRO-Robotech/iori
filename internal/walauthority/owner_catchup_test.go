@@ -251,8 +251,10 @@ func TestWALKindOwnerCatchup(t *testing.T) {
 		flushAfter   time.Duration
 		callerBudget time.Duration
 		alterAt      time.Duration
+		alterGrantOn int
 		alterGrant   func(Admission) (Admission, error)
 		alterSample  func(context.Context, *StreamObservation)
+		sampleErr    error
 		wantSamples  int
 		wantElapsed  time.Duration
 		wantProof    bool
@@ -266,7 +268,16 @@ func TestWALKindOwnerCatchup(t *testing.T) {
 			wantSamples: 9, wantElapsed: lastLate, wantProof: true,
 		},
 		{
-			name: "changed grant", alterAt: firstLate, wantSamples: 7, wantElapsed: firstLate,
+			name: "last observation uses remaining budget", alterAt: lastLate,
+			wantSamples: 9, wantElapsed: 740 * time.Millisecond, wantProof: true,
+			alterSample: func(_ context.Context, s *StreamObservation) {
+				time.Sleep(90 * time.Millisecond)
+				s.ObservedAt = time.Now()
+				s.FlushLSN = "A/FFFFFFF0"
+			},
+		},
+		{
+			name: "changed grant", alterGrantOn: 8, wantSamples: 7, wantElapsed: firstLate,
 			alterGrant: func(a Admission) (Admission, error) {
 				a.Revision++
 				a.Generation++
@@ -274,8 +285,20 @@ func TestWALKindOwnerCatchup(t *testing.T) {
 			},
 		},
 		{
-			name: "unavailable grant", alterAt: firstLate, wantSamples: 7, wantElapsed: firstLate,
+			name: "unavailable grant", alterGrantOn: 8, wantSamples: 7, wantElapsed: firstLate,
 			alterGrant: func(Admission) (Admission, error) { return Admission{}, errors.New("quorum unavailable") },
+		},
+		{
+			name: "grant changed after last flush proof", flushAfter: 600 * time.Millisecond,
+			alterGrantOn: 10, wantSamples: 9, wantElapsed: lastLate,
+			alterGrant: func(a Admission) (Admission, error) {
+				a.Revision++
+				return a, nil
+			},
+		},
+		{
+			name: "late observer returned a proof with an error", flushAfter: firstLate, alterAt: firstLate,
+			sampleErr: errors.New("observer unavailable"), wantSamples: 8, wantElapsed: firstLate,
 		},
 		{
 			name: "flush regressed", alterAt: firstLate, wantSamples: 8, wantElapsed: firstLate,
@@ -315,7 +338,7 @@ func TestWALKindOwnerCatchup(t *testing.T) {
 				reader := admissionReaderFunc(func(context.Context, string) (Admission, error) {
 					elapsed := time.Since(started)
 					reads = append(reads, elapsed)
-					if tt.alterGrant != nil && elapsed == tt.alterAt {
+					if len(reads) == tt.alterGrantOn {
 						return tt.alterGrant(a)
 					}
 					return a, nil
@@ -338,8 +361,11 @@ func TestWALKindOwnerCatchup(t *testing.T) {
 					if tt.flushAfter > 0 && elapsed >= tt.flushAfter {
 						s.FlushLSN = packet.InsertLSN
 					}
-					if tt.alterSample != nil && elapsed == tt.alterAt {
-						tt.alterSample(ctx, &s)
+					if elapsed == tt.alterAt {
+						if tt.alterSample != nil {
+							tt.alterSample(ctx, &s)
+						}
+						return []StreamObservation{s}, tt.sampleErr
 					}
 					return []StreamObservation{s}, nil
 				}

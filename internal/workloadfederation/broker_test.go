@@ -27,6 +27,7 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 		expired       bool
 		exchangeErr   error
 		observeStage  prepareStage
+		observeErr    error
 		want          error
 		wantStage     prepareStage
 	}{
@@ -51,7 +52,9 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 		{name: "empty set with expired projection", empty: true, expired: true, want: ErrApprovalDenied, wantStage: prepareStageTokenReview},
 		{name: "issuer refused the assertion", exchangeErr: access.ErrUnauthenticated, want: access.ErrUnauthenticated, wantStage: prepareStageTokenExchange},
 		{name: "issuer unavailable", exchangeErr: access.ErrUnavailable, want: access.ErrUnavailable, wantStage: prepareStageTokenExchange},
-		{name: "closing ACL reader unavailable", observeStage: prepareStageClosingProjection, want: ErrApprovalUnavailable, wantStage: prepareStageClosingProjection},
+		{name: "closing ACL mismatch", observeStage: prepareStageClosingProjection, want: ErrApprovalDenied, wantStage: prepareStageClosingProjection},
+		{name: "closing ACL reader unavailable", observeStage: prepareStageClosingProjection, observeErr: ErrApprovalUnavailable,
+			want: ErrApprovalUnavailable, wantStage: prepareStageClosingProjection},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			approval := brokerApproval()
@@ -68,7 +71,7 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 					}
 					if reads == 2 && test.observeStage != "" {
 						recordPrepareFailure(ctx, test.observeStage)
-						return nil, ErrApprovalUnavailable
+						return nil, test.observeErr
 					}
 					current := DeliveryApproval{Approval: approval, Bindings: []workloaddelivery.Binding{binding}}
 					if test.empty {
@@ -158,9 +161,14 @@ func TestBrokerBindsFederationToCurrentPodApproval(t *testing.T) {
 			if test.empty || test.replayed || test.swapped || test.expired {
 				wantExchanges = 0
 			}
-			if !errors.Is(err, test.want) || used != (test.want == nil) || exchanges != wantExchanges {
-				t.Fatalf("got error %v, used=%t, exchanges=%d, want error %v, used=%t, exchanges=%d",
-					err, used, exchanges, test.want, test.want == nil, wantExchanges)
+			wantReads := 2
+			switch test.wantStage {
+			case prepareStageOpeningApproval, prepareStageTokenReview, prepareStageTokenExchange:
+				wantReads = 1
+			}
+			if !errors.Is(err, test.want) || used != (test.want == nil) || exchanges != wantExchanges || reads != wantReads {
+				t.Fatalf("got error %v, used=%t, exchanges=%d, reads=%d, want error %v, used=%t, exchanges=%d, reads=%d",
+					err, used, exchanges, reads, test.want, test.want == nil, wantExchanges, wantReads)
 			}
 			var stage prepareStage
 			if got := diagnostic.failure.Load(); got != nil {

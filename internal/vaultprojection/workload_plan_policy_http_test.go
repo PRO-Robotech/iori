@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,13 +35,14 @@ func TestWorkloadPlanPolicyWirePreservesExactScope(t *testing.T) {
 	evidence := WorkloadPlanPolicyEvidence{Applied: Revision{Number: adjacent, Digest: journalTestDigest("c")}, ScopedDigest: journalTestDigest("e")}
 	plan.ACLDigest = evidence.ScopedDigest
 	calls := 0
+	var readErr error
 	handler, err := NewWorkloadPlanPolicyHandler(f.reader.slot.key.InstallationID, []string{caller, runtimeCaller}, time.Second,
 		func(_ context.Context, got *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error) {
 			calls++
 			if got.Scope != plan.Scope || got.LaunchPlanDigest != plan.LaunchPlanDigest {
 				t.Fatalf("policy lookup changed the scope: %+v", got.Scope)
 			}
-			return evidence, nil
+			return evidence, readErr
 		})
 	if err != nil {
 		t.Fatal(err)
@@ -76,10 +78,33 @@ func TestWorkloadPlanPolicyWirePreservesExactScope(t *testing.T) {
 	if got := post(raw, policyWireCertificate(t, "spiffe://fixture.test/other").Leaf).Code; got != http.StatusForbidden || calls != 1 {
 		t.Fatalf("unauthorized policy lookup returned %d after %d authority calls", got, calls)
 	}
-	if got := post(raw, policyWireCertificate(t, runtimeCaller).Leaf).Code; got != http.StatusOK || calls != 2 {
+	runtimePeer := policyWireCertificate(t, runtimeCaller).Leaf
+	if got := post(raw, runtimePeer).Code; got != http.StatusOK || calls != 2 {
 		t.Fatalf("runtime policy lookup returned %d after %d authority calls", got, calls)
 	}
-
+	for _, tc := range []struct {
+		name, seal string
+		err        error
+	}{
+		{name: "seal mismatch", seal: journalTestDigest("f")},
+		{name: "inventory unavailable", seal: evidence.ScopedDigest, err: ErrProjectionUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pending := request
+			pending.Plan.ACLDigest = tc.seal
+			body, err := json.Marshal(pending)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readErr = tc.err
+			before := calls
+			rejected := post(body, runtimePeer)
+			if rejected.Code != http.StatusServiceUnavailable || rejected.Body.Len() != 0 || calls-before != 1 {
+				t.Fatalf("policy read returned %d with %d response bytes and %d reads, want empty 503 after one read",
+					rejected.Code, rejected.Body.Len(), calls-before)
+			}
+		})
+	}
 }
 
 func TestWorkloadPlanPolicyClientReadsBothDigests(t *testing.T) {
@@ -90,10 +115,16 @@ func TestWorkloadPlanPolicyClientReadsBothDigests(t *testing.T) {
 	evidence := WorkloadPlanPolicyEvidence{
 		Applied: Revision{Number: 8, Digest: journalTestDigest("c")}, ScopedDigest: journalTestDigest("e"),
 	}
-	check := func(ctx context.Context, _ *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error) {
+	unavailableSeal := journalTestDigest("d")
+	var reads atomic.Int32
+	check := func(ctx context.Context, got *effectreadback.WorkloadPlan) (WorkloadPlanPolicyEvidence, error) {
+		reads.Add(1)
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) <= 3*time.Second || time.Until(deadline) > WorkloadPlanPolicyTimeout {
 			t.Error("composite policy read did not receive its own bounded deadline")
+		}
+		if got.ACLDigest == unavailableSeal {
+			return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 		}
 		return evidence, nil
 	}
@@ -141,9 +172,21 @@ func TestWorkloadPlanPolicyClientReadsBothDigests(t *testing.T) {
 	if digest, err := client.ReadAppliedDigest(t.Context(), &plan); !errors.Is(err, ErrProjectionUnavailable) || digest != "" {
 		t.Fatalf("application-wide digest accepted as a slot seal: %s, %v", digest, err)
 	}
-	plan.ACLDigest = journalTestDigest("f")
-	if read, err := client.ReadAppliedEvidence(t.Context(), &plan); !errors.Is(err, ErrProjectionUnavailable) || read != (WorkloadPlanPolicyEvidence{}) {
-		t.Fatalf("unrelated plan seal confirmed evidence: %+v, %v", read, err)
+	for _, tc := range []struct {
+		name, seal string
+	}{
+		{name: "unrelated plan seal", seal: journalTestDigest("f")},
+		{name: "unavailable proof", seal: unavailableSeal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plan.ACLDigest = tc.seal
+			before := reads.Load()
+			read, err := client.ReadAppliedEvidence(t.Context(), &plan)
+			if !errors.Is(err, ErrProjectionUnavailable) || read != (WorkloadPlanPolicyEvidence{}) || reads.Load()-before != 1 {
+				t.Fatalf("got evidence %+v, error %v and %d reads, want unavailable after one read",
+					read, err, reads.Load()-before)
+			}
+		})
 	}
 }
 
