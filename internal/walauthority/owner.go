@@ -24,8 +24,9 @@ import (
 )
 
 const (
-	confirmCatchupBudget  = 300 * time.Millisecond
-	maxPinnedOwnerCallers = 7
+	confirmCatchupBudget     = 300 * time.Millisecond
+	kindConfirmCatchupBudget = 750 * time.Millisecond
+	maxPinnedOwnerCallers    = 7
 )
 
 // OwnerConfig scopes read-only verification to an installation and trusted
@@ -313,14 +314,19 @@ func (o *walOwner) awaitFlush(ctx context.Context, admission, observationAdmissi
 	if flush == 0 || observed.SenderPID <= 0 || observed.SenderStartedAt.IsZero() {
 		return StreamObservation{}, false
 	}
-	ctx, cancel := context.WithTimeout(ctx, confirmCatchupBudget)
-	defer cancel()
-	started := time.Now()
-	// A quiet primary can flush a short WAL tail after the first three checks.
-	for _, offset := range [...]time.Duration{
+	offsets := [...]time.Duration{
 		25 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond,
 		150 * time.Millisecond, 250 * time.Millisecond, 275 * time.Millisecond,
-	} {
+		425 * time.Millisecond, 650 * time.Millisecond,
+	}
+	budget, rechecks := confirmCatchupBudget, offsets[:6]
+	if o.profile == ProfileKindSingleNode {
+		budget, rechecks = kindConfirmCatchupBudget, offsets[:]
+	}
+	ctx, cancel := context.WithTimeout(ctx, budget)
+	defer cancel()
+	started := time.Now()
+	for _, offset := range rechecks {
 		select {
 		case <-ctx.Done():
 			return StreamObservation{}, false

@@ -236,3 +236,139 @@ func TestWALOwnerCatchupBudgets(t *testing.T) {
 		})
 	}
 }
+
+func TestWALKindOwnerCatchup(t *testing.T) {
+	const (
+		firstLate = 425 * time.Millisecond
+		lastLate  = 650 * time.Millisecond
+	)
+	offsets := []time.Duration{
+		0, 25 * time.Millisecond, 50 * time.Millisecond, 75 * time.Millisecond,
+		150 * time.Millisecond, 250 * time.Millisecond, 275 * time.Millisecond, firstLate, lastLate,
+	}
+	for _, tt := range []struct {
+		name         string
+		flushAfter   time.Duration
+		callerBudget time.Duration
+		alterAt      time.Duration
+		alterGrant   func(Admission) (Admission, error)
+		alterSample  func(context.Context, *StreamObservation)
+		wantSamples  int
+		wantElapsed  time.Duration
+		wantProof    bool
+	}{
+		{
+			name: "flush before first late check", flushAfter: 400 * time.Millisecond,
+			wantSamples: 8, wantElapsed: firstLate, wantProof: true,
+		},
+		{
+			name: "flush before last late check", flushAfter: 600 * time.Millisecond,
+			wantSamples: 9, wantElapsed: lastLate, wantProof: true,
+		},
+		{
+			name: "changed grant", alterAt: firstLate, wantSamples: 7, wantElapsed: firstLate,
+			alterGrant: func(a Admission) (Admission, error) {
+				a.Revision++
+				a.Generation++
+				return a, nil
+			},
+		},
+		{
+			name: "unavailable grant", alterAt: firstLate, wantSamples: 7, wantElapsed: firstLate,
+			alterGrant: func(Admission) (Admission, error) { return Admission{}, errors.New("quorum unavailable") },
+		},
+		{
+			name: "flush regressed", alterAt: firstLate, wantSamples: 8, wantElapsed: firstLate,
+			alterSample: func(_ context.Context, s *StreamObservation) { s.FlushLSN = "A/FFFFFFEE" },
+		},
+		{
+			name: "sender incarnation changed", alterAt: firstLate, wantSamples: 8, wantElapsed: firstLate,
+			alterSample: func(_ context.Context, s *StreamObservation) { s.SenderStartedAt = s.ObservedAt },
+		},
+		{
+			name: "serving address changed", alterAt: firstLate, wantSamples: 8, wantElapsed: firstLate,
+			alterSample: func(_ context.Context, s *StreamObservation) { s.Primary.ServerAddress = "10.1.2.5" },
+		},
+		{name: "persistent lag", wantSamples: 9, wantElapsed: lastLate},
+		{
+			name: "caller deadline before last check", callerBudget: 550 * time.Millisecond,
+			wantSamples: 8, wantElapsed: 550 * time.Millisecond,
+		},
+		{
+			name: "observation returned at catchup deadline", alterAt: lastLate, wantSamples: 9, wantElapsed: 750 * time.Millisecond,
+			alterSample: func(ctx context.Context, s *StreamObservation) {
+				<-ctx.Done()
+				s.ObservedAt = time.Now()
+				s.FlushLSN = "A/FFFFFFF0"
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := kindAddressRefreshTestAdmission()
+				config := testOwnerConfig()
+				config.Profile = a.Profile
+				packet := testOwnerPacket(confirmPhase)
+				packet.Primary.ServerAddress, packet.StandbyChannel = refreshedKindPrimaryAddress, a.Standby.Channel
+				started := time.Now()
+				var reads, samples []time.Duration
+				reader := admissionReaderFunc(func(context.Context, string) (Admission, error) {
+					elapsed := time.Since(started)
+					reads = append(reads, elapsed)
+					if tt.alterGrant != nil && elapsed == tt.alterAt {
+						return tt.alterGrant(a)
+					}
+					return a, nil
+				})
+				sampleStream := func(ctx context.Context, current Admission) ([]StreamObservation, error) {
+					elapsed := time.Since(started)
+					samples = append(samples, elapsed)
+					if len(reads) != len(samples) || reads[len(reads)-1] != elapsed {
+						t.Fatalf("samples at %v lack matching quorum reads before each observation, got %v", samples, reads)
+					}
+					if current.Primary.ServerAddress != packet.Primary.ServerAddress {
+						t.Fatalf("checked address %q, want %q", current.Primary.ServerAddress, packet.Primary.ServerAddress)
+					}
+					s := testStreamObservation(current)
+					s.SenderPID, s.SenderStartedAt = 42, started.Add(-time.Minute)
+					s.FlushLSN = "A/FFFFFFEF"
+					if elapsed == 0 {
+						s.FlushLSN = "A/FFFFFFE0"
+					}
+					if tt.flushAfter > 0 && elapsed >= tt.flushAfter {
+						s.FlushLSN = packet.InsertLSN
+					}
+					if tt.alterSample != nil && elapsed == tt.alterAt {
+						tt.alterSample(ctx, &s)
+					}
+					return []StreamObservation{s}, nil
+				}
+				observer := kindAddressRefreshTestObserver{enabled: true, streamObserverFunc: sampleStream}
+				owner := mustTestOwner(t, config, reader, observer).(*walOwner)
+				callerBudget := tt.callerBudget
+				if callerBudget == 0 {
+					callerBudget = time.Second
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), callerBudget)
+				defer cancel()
+				reply, ok := owner.verify(ctx, packet)
+				if elapsed := time.Since(started); ok != tt.wantProof || elapsed != tt.wantElapsed {
+					t.Fatalf("Confirm accepted=%t at %v, want accepted=%t at %v", ok, elapsed, tt.wantProof, tt.wantElapsed)
+				}
+				wantSamples := offsets[:tt.wantSamples]
+				wantReads := wantSamples
+				if tt.wantProof || tt.alterGrant != nil {
+					wantReads = append(slices.Clone(wantReads), tt.wantElapsed)
+				}
+				if !slices.Equal(samples, wantSamples) || !slices.Equal(reads, wantReads) {
+					t.Fatalf("Confirm read at %v and sampled at %v, want reads at %v and samples at %v", reads, samples, wantReads, wantSamples)
+				}
+				if ok && (reply.Approval != a.approval() || reply.ServingAddress == nil || *reply.ServingAddress != packet.Primary.ServerAddress ||
+					!reply.Flush.proves(a.approval(), parseLSN(packet.InsertLSN)) ||
+					reply.ObservedAt != started.Add(tt.wantElapsed).UTC().Format(time.RFC3339Nano)) {
+					t.Fatalf("Confirm did not return fresh evidence for the admitted stream and original boundary: %+v", reply)
+				}
+			})
+		})
+	}
+}
