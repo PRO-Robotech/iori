@@ -371,7 +371,12 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 	if (newer || restartedTarget) && !nativeDiscoveryIdentity(live, cluster) {
 		return errInstallationEnrollment
 	}
-	enrollment, err = c.bindInstallationWorkload(ctx, enrollment, live)
+	recheck := c.recheck
+	allowAdvance := restarted == nil && !newer
+	if allowAdvance {
+		recheck = c.activeDiscoveryRecheck(cluster)
+	}
+	enrollment, err = c.bindInstallationWorkload(ctx, enrollment, live, recheck)
 	if err != nil {
 		return nativeDiscoveryReadError(err, newer)
 	}
@@ -389,19 +394,14 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 		return errOwnerResponse
 	}
 
-	// Only this read-only discovery check may inspect a newer pair. The bound
-	// enrollment still requires its exact pair for all owner and effect calls.
-	readEnrollment := enrollment
-	allowNewer := restarted == nil && !newer
-	if allowNewer {
-		readEnrollment.installationPair = pair{}
+	if allowAdvance {
+		return recheck(ctx, enrollment, live)
 	}
-	fresh, err := c.readTarget(ctx, readEnrollment)
+	fresh, err := c.readTarget(ctx, enrollment)
 	if err != nil {
 		return nativeDiscoveryReadError(err, newer)
 	}
-	if (allowNewer && nativeDiscoveryRevisionAdvanced(live, fresh, cluster)) ||
-		(newer && proto.Equal(fresh.target, live.target) && nativeDiscoveryIdentity(fresh, cluster)) {
+	if newer && proto.Equal(fresh.target, live.target) && nativeDiscoveryIdentity(fresh, cluster) {
 		return &controllerTargetRevisionConflict{error: errTargetChanged, confirmed: fresh}
 	}
 	if newer || !live.matchesRecheck(enrollment, fresh) ||

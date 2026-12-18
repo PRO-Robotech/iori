@@ -6,7 +6,6 @@ package apigrpc
 import (
 	"log/slog"
 
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -55,20 +54,11 @@ func getTargetFailureSource(cause error) string {
 }
 
 func getTargetFailureReason(failure *status.Status) string {
-	switch failure.Code() {
-	case codes.Unavailable:
+	if failure.Code() == codes.Unavailable {
 		return "dependency_unavailable"
-	case codes.Aborted:
-		details := failure.Details()
-		if len(details) != 1 {
-			break
-		}
-		info, ok := details[0].(*errdetails.ErrorInfo)
-		if ok && info.GetDomain() == apierror.Domain && info.GetReason() == "ASSIGNMENT_CONFLICT" &&
-			len(info.ProtoReflect().GetUnknown()) == 0 && len(info.GetMetadata()) == 2 &&
-			info.GetMetadata()["nextAction"] == "reread_target" && info.GetMetadata()["retryable"] == "false" {
-			return "assignment_conflict"
-		}
+	}
+	if apierror.IsAssignmentConflict(failure) {
+		return "assignment_conflict"
 	}
 	return "rpc_failure"
 }

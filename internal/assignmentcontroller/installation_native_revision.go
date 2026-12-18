@@ -4,12 +4,11 @@
 package assignmentcontroller
 
 import (
+	"context"
 	"errors"
 	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
-	"google.golang.org/genproto/googleapis/rpc/errdetails"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
@@ -28,17 +27,7 @@ func (e *controllerTargetRevisionConflict) Unwrap() error { return e.error }
 // service reserves this detail on GetTarget for an advance of an active revision.
 func classifyControllerTargetRead(err error) error {
 	rpc, ok := err.(interface{ GRPCStatus() *status.Status })
-	if !ok || rpc.GRPCStatus().Code() != codes.Aborted {
-		return err
-	}
-	details := rpc.GRPCStatus().Details()
-	if len(details) != 1 {
-		return err
-	}
-	info, ok := details[0].(*errdetails.ErrorInfo)
-	fields := info.GetMetadata()
-	if !ok || info.GetDomain() != apierror.Domain || info.GetReason() != "ASSIGNMENT_CONFLICT" ||
-		len(fields) != 2 || fields["nextAction"] != "reread_target" || fields["retryable"] != "false" {
+	if !ok || !apierror.IsAssignmentConflict(rpc.GRPCStatus()) {
 		return err
 	}
 	return &controllerTargetRevisionConflict{error: err}
@@ -113,6 +102,27 @@ func nativeDiscoveryRevisionAdvanced(before, after snapshot, cluster string) boo
 	expected.Target.Revision = after.target.Target.Revision
 	expected.Current = after.target.Current
 	return proto.Equal(expected, after.target)
+}
+
+// Only the first read-only discovery pass may inspect a newer pair. It
+// returns an error on every mismatch, including a verified advance. Binding an
+// owner for an effect always uses the pinned recheck instead.
+func (c *Controller) activeDiscoveryRecheck(cluster string) func(context.Context, Enrollment, snapshot) error {
+	return func(ctx context.Context, enrollment Enrollment, expected snapshot) error {
+		probe := enrollment
+		probe.installationPair = pair{}
+		fresh, err := c.readTarget(ctx, probe)
+		if err != nil {
+			return err
+		}
+		if nativeDiscoveryRevisionAdvanced(expected, fresh, cluster) {
+			return &controllerTargetRevisionConflict{error: errTargetChanged, confirmed: fresh}
+		}
+		if !expected.matchesRecheck(enrollment, fresh) {
+			return errTargetChanged
+		}
+		return ctx.Err()
+	}
 }
 
 func nativeDiscoveryReadError(err error, alreadyAdvanced bool) error {

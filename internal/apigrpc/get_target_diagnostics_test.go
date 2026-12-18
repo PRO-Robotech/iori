@@ -142,7 +142,11 @@ func TestPrivateGetTargetPreservesTypedConflictOnWire(t *testing.T) {
 			request := &ioriv1.GetTargetRequest{EnvironmentId: diagnosticSensitive + test.name}
 			response, err := client.GetTarget(ctx, request, grpc.Header(&header))
 			want := status.Convert(test.want)
-			if response != nil || !proto.Equal(status.Convert(err).Proto(), want.Proto()) {
+			wantInfo := want.Details()[0].(*errdetails.ErrorInfo)
+			assertStatus(t, err, want.Code(), wantInfo.GetReason())
+			got := status.Convert(err)
+			gotInfo := got.Details()[0].(*errdetails.ErrorInfo)
+			if response != nil || got.Message() != want.Message() || !proto.Equal(gotInfo, wantInfo) {
 				t.Fatalf("wire response changed, got %v, want %v", err, want.Err())
 			}
 			assertTargetDiagnostic(t, logs, requestIDFrom(t, header), "handler", want.Code().String(), "unknown", test.reason)

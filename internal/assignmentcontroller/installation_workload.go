@@ -71,7 +71,9 @@ func (c *Controller) acceptsInstallationWorkloadTarget(enrollment Enrollment, ta
 		enrollment.Address.AccountID != home && !installationHasRetirements(target)
 }
 
-func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment Enrollment, live snapshot) (Enrollment, error) {
+func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment Enrollment, live snapshot,
+	recheck func(context.Context, Enrollment, snapshot) error,
+) (Enrollment, error) {
 	enrollment.installationPair = live.pair
 	enrollment.installationInitialWorkload = true
 	owner := enrollment.Owners[0]
@@ -123,7 +125,7 @@ func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment En
 	if err != nil {
 		return Enrollment{}, err
 	}
-	if err := c.recheck(ctx, enrollment, live); err != nil {
+	if err := recheck(ctx, enrollment, live); err != nil {
 		return Enrollment{}, err
 	}
 	keep = true

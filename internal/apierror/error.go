@@ -52,6 +52,22 @@ func Detail(code codes.Code, reason, message, next string, retryable bool) error
 	return &clientError{result}
 }
 
+// IsAssignmentConflict recognizes only the exact private conflict detail.
+// Callers must also verify the RPC and the operation eligible for a fresh read.
+func IsAssignmentConflict(failure *status.Status) bool {
+	if failure == nil || failure.Code() != codes.Aborted {
+		return false
+	}
+	details := failure.Details()
+	if len(details) != 1 {
+		return false
+	}
+	info, ok := details[0].(*errdetails.ErrorInfo)
+	return ok && info.GetDomain() == Domain && info.GetReason() == "ASSIGNMENT_CONFLICT" &&
+		len(info.ProtoReflect().GetUnknown()) == 0 && len(info.GetMetadata()) == 2 &&
+		info.GetMetadata()["nextAction"] == "reread_target" && info.GetMetadata()["retryable"] == "false"
+}
+
 func Field(code codes.Code, reason, field, violationReason, message string) error {
 	base := status.Convert(Detail(code, reason, message, "fix_input", false))
 	result, err := base.WithDetails(&errdetails.BadRequest{

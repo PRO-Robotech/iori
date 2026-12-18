@@ -190,23 +190,25 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 	wrongAction := apierror.Detail(codes.Aborted, "ASSIGNMENT_CONFLICT", "different action", "retry_same_request", false)
 	retryable := apierror.Detail(codes.Aborted, "ASSIGNMENT_CONFLICT", "retryable abort", "reread_target", true)
 	for _, tc := range []struct {
-		name             string
-		opening          error
-		nextGet          error
-		changeTarget     func(*ioriv1.ControllerTarget)
-		changeList       func(*ioriv1.ControllerTargetSummary) *ioriv1.ControllerTargetSummary
-		ownerUID         string
-		ownerError       error
-		deadline         bool
-		restart          bool
-		advanceAtRecheck bool
-		replacement      int64
-		want             error
+		name         string
+		opening      error
+		nextGet      error
+		changeTarget func(*ioriv1.ControllerTarget)
+		changeList   func(*ioriv1.ControllerTargetSummary) *ioriv1.ControllerTargetSummary
+		ownerUID     string
+		ownerError   error
+		deadline     bool
+		restart      bool
+		readOldUntil int
+		replacement  int64
+		want         error
 	}{
 		{name: "confirmed server conflict", opening: conflict, restart: true},
 		{name: "newer authorized snapshot", restart: true},
-		{name: "newer snapshot after owner readback", advanceAtRecheck: true, restart: true},
-		{name: "newer snapshot followed by another revision", advanceAtRecheck: true, restart: true, replacement: 3, want: errTargetChanged},
+		{name: "newer snapshot before owner readback", readOldUntil: 1, restart: true},
+		{name: "newer snapshot before owner readback followed by another revision", readOldUntil: 1, restart: true, replacement: 3, want: errTargetChanged},
+		{name: "newer snapshot after owner readback", readOldUntil: 2, restart: true},
+		{name: "newer snapshot followed by another revision", readOldUntil: 2, restart: true, replacement: 3, want: errTargetChanged},
 		{name: "abort from owner", ownerError: conflict, want: conflict},
 		{name: "foreign domain", opening: wrongDomain.Err(), want: wrongDomain.Err()},
 		{name: "other action", opening: wrongAction, want: wrongAction},
@@ -314,7 +316,7 @@ func TestNativeInstallationDiscoveryRestartsOnlyForAnActiveRevision(t *testing.T
 							}
 							return nil, tc.opening
 						}
-						if tc.advanceAtRecheck && initialReads <= 2 {
+						if initialReads <= tc.readOldUntil {
 							return proto.CloneOf(olderTarget), nil
 						}
 					}

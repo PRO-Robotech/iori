@@ -113,7 +113,7 @@ func (c *Controller) discoverInstallationTarget(ctx context.Context, address fen
 	}
 	owner := enrollment.Owners[0]
 	if c.account.workloadFactory != nil {
-		bound, err := c.bindInstallationWorkload(ctx, enrollment, live)
+		bound, err := c.bindInstallationWorkload(ctx, enrollment, live, c.recheck)
 		return bound, err == nil, err
 	}
 	request := action("read-slot", live.pair)
