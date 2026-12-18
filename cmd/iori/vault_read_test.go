@@ -181,7 +181,7 @@ func vaultReadFixtureMetadata(kind, id, registration string) string {
 		id, kind, vaultReadTestEnvironment, vaultReadTestVersion, registration)
 }
 
-func configureReadCommandFixture(t *testing.T, directory string, handler http.Handler) {
+func configureReadCommandFixture(t *testing.T, directory string, handler http.Handler) ed25519.PrivateKey {
 	t.Helper()
 	t.Setenv("XDG_CONFIG_HOME", directory)
 	t.Setenv("IORI_PROFILE", "fixture")
@@ -219,4 +219,5 @@ func configureReadCommandFixture(t *testing.T, directory string, handler http.Ha
 		t.Fatal(err)
 	}
 	writeFixture(t, filepath.Join(profileDir, "fixture.json"), profileJSON)
+	return private
 }

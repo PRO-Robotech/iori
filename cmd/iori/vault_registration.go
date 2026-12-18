@@ -12,7 +12,7 @@ import (
 )
 
 func runVaultRegistration(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	session, code, err := profileClient(ctx, cmd.profile, true)
+	session, code, err := profileClient(ctx, cmd.profile, boundWithRegistration)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code

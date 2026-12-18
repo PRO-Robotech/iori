@@ -52,7 +52,7 @@ func runAdminWeb(ctx context.Context, args []string, stdout, stderr io.Writer) i
 		return 3
 	}
 	defer transport.CloseIdleConnections()
-	session, code, err := profileClient(ctx, "default", true)
+	session, code, err := profileClient(ctx, "default", boundReads)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code
