@@ -987,6 +987,165 @@ def verify_managed_https_service(service, gateway_class, account, route):
                 "managed HTTPS front Service has an invalid ClusterIP")
 
 
+@dataclass(frozen=True)
+class ReadyWebPod:
+    namespace: str
+    name: str
+    uid: str
+    image: str
+    port: int
+
+
+def current_web_pod(obj, account, app, env, revision, image, port):
+    meta, spec, status = obj.get("metadata", {}), obj.get("spec", {}), obj.get("status", {})
+    annotations = meta.get("annotations", {})
+    containers = [container for container in spec.get("containers", []) if container.get("name") == "app"]
+    return (obj.get("apiVersion") == "v1" and obj.get("kind") == "Pod"
+            and meta.get("namespace") == account and meta.get("name") and managed_https_uid(meta.get("uid"))
+            and not meta.get("deletionTimestamp") and status.get("phase") == "Running"
+            and meta.get("labels", {}).get("iori.pro-robotech.io/environment-id") == env
+            and annotations.get("iori.pro-robotech.io/spec-revision") == revision
+            and annotations.get("iori.pro-robotech.io/assignment-generation") == "1"
+            and spec.get("serviceAccountName") == app and len(containers) == 1
+            and containers[0].get("image") == image
+            and containers[0].get("ports") == [{"containerPort": port, "protocol": "TCP"}]
+            and [condition["status"] for condition in status.get("conditions", []) if condition.get("type") == "Ready"] == ["True"])
+
+
+def managed_https_owner(meta, api_version, kind, *, controller):
+    references = meta.get("ownerReferences", [])
+    require(len(references) == 1 and references[0].get("apiVersion") == api_version
+            and references[0].get("kind") == kind and managed_https_uid(references[0].get("uid"))
+            and references[0].get("name") and references[0].get("controller", False) is controller,
+            f"managed HTTPS expected its exact {kind} owner")
+    return references[0]
+
+
+def current_managed_https_conditions(conditions, generation, *types):
+    return (type(generation) is int and generation > 0 and all(
+        [(row.get("status"), type(row.get("observedGeneration")), row.get("observedGeneration"))
+         for row in conditions if row.get("type") == condition] == [("True", int, generation)] for condition in types))
+
+
+MANAGED_HTTPS_GATEWAY_VERSION = "gateway.networking.k8s.io/v1"
+MANAGED_HTTPS_BACKENDS = (
+    ("service", "-upstream", "Service", "v1"), ("networkpolicy", "", "NetworkPolicy", "networking.k8s.io/v1"),
+    ("httproutes.gateway.networking.k8s.io", "", "HTTPRoute", MANAGED_HTTPS_GATEWAY_VERSION),
+)
+
+
+def managed_https_backend_metadata(obj, api_version, kind, account, name):
+    meta = obj.get("metadata", {})
+    require(obj.get("kind") == kind and obj.get("apiVersion") == api_version and meta.get("namespace", "") == account
+            and meta.get("name") == name and managed_https_uid(meta.get("uid")) and not meta.get("deletionTimestamp"),
+            f"managed HTTPS {kind} differs from its expected address")
+    return meta
+
+
+def managed_https_port_matches(service, policy, http_route, service_name, port):
+    ports, ingress, rules = service.get("ports", []), policy.get("ingress", []), http_route.get("rules", [])
+    return (len(ports) == 1 and ports[0].get("port") == port and ports[0].get("targetPort") == port
+            and len(ingress) == 1 and ingress[0].get("ports") == [{"port": port, "protocol": "TCP"}]
+            and len(rules) == 1 and len(rules[0].get("backendRefs", [])) == 1
+            and rules[0]["backendRefs"][0].get("name") == service_name and rules[0]["backendRefs"][0].get("port") == port)
+
+
+def managed_https_gateway_ready(gateway, http_route, account, route):
+    group = MANAGED_HTTPS_GATEWAY_VERSION.split("/", 1)[0]
+    dns = route + MANAGED_HTTPS_ENVOY_DNS
+    listener = gateway["spec"].get("listeners", [])
+    require(gateway["spec"].get("gatewayClassName") == "envoy" and len(listener) == 1
+            and {key: listener[0].get(key) for key in ("name", "hostname", "protocol", "port")}
+            == {"name": "https", "hostname": dns, "protocol": "HTTPS", "port": 443},
+            "managed HTTPS Gateway does not bind the exact HTTPS listener")
+    tls = listener[0].get("tls", {})
+    refs = tls.get("certificateRefs", [])
+    require(tls.get("mode") == "Terminate" and len(refs) == 1 and refs[0].get("kind", "Secret") == "Secret"
+            and refs[0].get("group", "") == "" and refs[0].get("namespace", account) == account
+            and refs[0].get("name") == route + "-tls",
+            "managed HTTPS Gateway does not use the exact certificate")
+
+    def own_parent(ref):
+        return (ref.get("group", group) == group and ref.get("kind", "Gateway") == "Gateway"
+                and ref.get("namespace", account) == account and ref.get("name") == route
+                and ref.get("sectionName") == "https" and ref.get("port", 443) == 443)
+
+    spec = http_route["spec"]
+    parents = spec.get("parentRefs", [])
+    require(spec.get("hostnames") == [dns] and len(parents) == 1 and own_parent(parents[0]),
+            "managed HTTPS HTTPRoute does not bind the exact hostname and Gateway")
+    backends = spec.get("rules", [])
+    if len(backends) != 1 or len(backends[0].get("backendRefs", [])) != 1:
+        return False
+    backend = backends[0]["backendRefs"][0]
+    require(backend.get("namespace", account) == account and backend.get("group", "") == ""
+            and backend.get("kind", "Service") == "Service" and backend.get("name") == route + "-upstream"
+            and backend.get("weight", 1) == 1 and not backend.get("filters") and not backends[0].get("filters")
+            and backends[0].get("matches", []) in ([], [{"path": {"type": "PathPrefix", "value": "/"}}]),
+            "managed HTTPS HTTPRoute does not use the exact backend Service")
+
+    gateway_status, route_status = gateway.get("status", {}), http_route.get("status", {})
+    generation, route_generation = gateway["metadata"].get("generation"), http_route["metadata"].get("generation")
+    listeners = gateway_status.get("listeners", [])
+    active_parent = route_status.get("parents", [])
+    return (current_managed_https_conditions(gateway_status.get("conditions", []), generation, "Accepted", "Programmed")
+            and len(listeners) == 1 and listeners[0].get("name") == "https" and listeners[0].get("attachedRoutes") == 1
+            and current_managed_https_conditions(listeners[0].get("conditions", []), generation, "Accepted", "ResolvedRefs", "Programmed")
+            and len(active_parent) == 1 and own_parent(active_parent[0].get("parentRef", {}))
+            and active_parent[0].get("controllerName") == "gateway.envoyproxy.io/prt-envoy"
+            and current_managed_https_conditions(active_parent[0].get("conditions", []), route_generation, "Accepted", "ResolvedRefs"))
+
+
+def managed_https_endpoints_ready(slices, service, pod, port):
+    service_meta, pod_meta, pod_status = service["metadata"], pod["metadata"], pod.get("status", {})
+    account, service_name = service_meta["namespace"], service_meta["name"]
+    families = service["spec"].get("ipFamilies", [])
+    primary = pod_status.get("podIP")
+    addresses = [item.get("ip") for item in pod_status.get("podIPs", [])] or [primary]
+    if not primary or addresses[0] != primary or not all(isinstance(address, str) for address in addresses):
+        return False
+    try:
+        ips = [ipaddress.ip_address(value) for value in addresses]
+    except ValueError:
+        return False
+    expected = {f"IPv{ip.version}": str(ip) for ip in ips if f"IPv{ip.version}" in families}
+    if len(ips) != len({ip.version for ip in ips}) or not expected or set(expected) != set(families):
+        return False
+    matched, slice_uids = set(), set()
+    for entry in slices.get("items", []):
+        meta = entry.get("metadata", {})
+        uid = meta.get("uid")
+        labels = meta.get("labels", {})
+        require(entry.get("apiVersion") == "discovery.k8s.io/v1" and entry.get("kind") == "EndpointSlice"
+                and meta.get("namespace") == account and managed_https_uid(uid) and uid not in slice_uids
+                and not meta.get("deletionTimestamp") and labels.get("kubernetes.io/service-name") == service_name
+                and labels.get("endpointslice.kubernetes.io/managed-by") == "endpointslice-controller.k8s.io",
+                "managed HTTPS received an unexpected EndpointSlice")
+        slice_uids.add(uid)
+        owner = managed_https_owner(meta, "v1", "Service", controller=True)
+        require((owner["name"], owner["uid"]) == (service_name, service_meta["uid"]),
+                "managed HTTPS EndpointSlice has a different Service owner")
+        endpoints, ports = entry.get("endpoints", []), entry.get("ports", [])
+        if not endpoints and not ports:
+            continue
+        family = entry.get("addressType")
+        if (family not in expected or len(ports) != 1 or
+                {key: ports[0].get(key) for key in ("name", "protocol", "port")}
+                != {"name": "http", "protocol": "TCP", "port": port}):
+            return False
+        for endpoint in endpoints:
+            ref, conditions = endpoint.get("targetRef", {}), endpoint.get("conditions", {})
+            if (family in matched or endpoint.get("addresses") != [expected[family]]
+                    or ref.get("kind") != "Pod" or ref.get("apiVersion", "v1") != "v1" or ref.get("fieldPath")
+                    or (ref.get("namespace"), ref.get("name"), ref.get("uid")) != (account, pod_meta["name"], pod_meta["uid"])
+                    or (endpoint.get("nodeName") and endpoint["nodeName"] != pod["spec"].get("nodeName"))
+                    or conditions.get("ready") is not True or conditions.get("serving") is not True
+                    or conditions.get("terminating") is not False):
+                return False
+            matched.add(family)
+    return matched == set(expected)
+
+
 def verify_managed_https_issuance(certificate, issued, requester):
     cert_meta, cert_status = certificate["metadata"], certificate["status"]
     name, namespace, revision = cert_meta["name"], cert_meta["namespace"], cert_status["revision"]
@@ -1638,8 +1797,8 @@ class Acceptance:
                 and any(container["image"] == image for container in template["containers"]),
                 "Deployment read-back differs from the accepted application")
         if web:
-            self.verify_web(account, app, env, revision, image)
-            self.verify_managed_https(console, created["initialEnvironment"], revision, b"iori-ready")
+            pod = self.verify_web(account, app, env, revision, image)
+            self.verify_managed_https(console, created["initialEnvironment"], revision, b"iori-ready", pod)
         elif destination is not None:
             self.promote(console, account, app, env, destination, image, revision)
         else:
@@ -1790,10 +1949,8 @@ class Acceptance:
             saved = self.write_revision(console, phase, *command, intent=intent, timeout=110)["revision"]
             require(saved == revision, "web update or rollback committed the wrong revision")
             self.observe(console, env, revision)
-            self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker, app_port=port)
-            self.verify_managed_https(console, address, revision, marker)
-            require(self.managed_https_backend_uids(address, port) == initial_uids,
-                    "managed HTTPS resources were replaced during a port change")
+            pod = self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker, app_port=port)
+            self.verify_managed_https(console, address, revision, marker, pod, backend_uids=initial_uids)
             old = str(int(revision) - 1)
             status = self.command(console, "verify the superseded revision", "status", "--env", env, "--revision", old)
             require(status.get("address") == address and status.get("revision") == old
@@ -1816,44 +1973,25 @@ class Acceptance:
                 "expected a confirmed managed HTTPS name before checking its backend port")
         account = address["accountId"]
         service_name = route + "-upstream"
-        inputs = (("service", service_name, "Service"), ("networkpolicy", route, "NetworkPolicy"),
-                  ("httproutes.gateway.networking.k8s.io", route, "HTTPRoute"))
         uids, specs = [], []
-        for resource, name, kind in inputs:
+        for resource, suffix, kind, api_version in MANAGED_HTTPS_BACKENDS:
+            name = route + suffix
             obj = self.read_kube("-n", account, "get", resource, name)
-            meta = obj.get("metadata", {})
-            uid = meta.get("uid")
-            require(obj.get("kind") == kind and meta.get("namespace") == account and meta.get("name") == name
-                    and managed_https_uid(uid) and not meta.get("deletionTimestamp"),
-                    "managed HTTPS backend resource differs from its address")
-            uids.append(uid)
+            meta = managed_https_backend_metadata(obj, api_version, kind, account, name)
+            uids.append(meta["uid"])
             specs.append(obj["spec"])
-        service, policy, http_route = specs
-        require(len(service["ports"]) == 1 and service["ports"][0].get("port") == port
-                and service["ports"][0].get("targetPort") == port
-                and len(policy["ingress"]) == 1 and policy["ingress"][0].get("ports") == [{"port": port, "protocol": "TCP"}]
-                and len(http_route["rules"]) == 1 and len(http_route["rules"][0]["backendRefs"]) == 1
-                and http_route["rules"][0]["backendRefs"][0].get("name") == service_name
-                and http_route["rules"][0]["backendRefs"][0].get("port") == port,
+        require(managed_https_port_matches(*specs, service_name, port),
                 "managed HTTPS resources did not adopt the current backend port")
         return tuple(uids)
 
     def verify_web(self, account, app, env, revision, image, marker=b"iori-ready", *, app_port=8080):
         self.phase("verify the private web response")
         pods = self.read_kube("-n", account, "get", "pods")["items"]
-        ready = []
-        for pod in pods:
-            meta = pod["metadata"]
-            annotations = meta.get("annotations", {})
-            if (not meta.get("deletionTimestamp") and pod["spec"].get("serviceAccountName") == app
-                    and [c["image"] for c in pod["spec"]["containers"] if c["name"] == "app"] == [image]
-                    and meta.get("labels", {}).get("iori.pro-robotech.io/environment-id") == env
-                    and annotations.get("iori.pro-robotech.io/spec-revision") == revision
-                    and annotations.get("iori.pro-robotech.io/assignment-generation") == "1"
-                    and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))):
-                ready.append(meta["name"])
+        ready = [pod for pod in pods if current_web_pod(pod, account, app, env, revision, image, app_port)]
         require(len(ready) == 1, "expected a unique ready web Pod")
-        with port_forward(self.kubectl, account, "pod/" + ready[0], app_port) as port:
+        meta = ready[0]["metadata"]
+        pod = ReadyWebPod(account, meta["name"], meta["uid"], image, app_port)
+        with port_forward(self.kubectl, account, "pod/" + pod.name, app_port) as port:
             # Open two independent connections before reading either response.
             # A single-use socket can pass a readiness probe and lose the next GET.
             with ExitStack() as close:
@@ -1872,10 +2010,11 @@ class Acceptance:
                 except (OSError, http.client.HTTPException) as exc:
                     raise AcceptanceFailure("private web transport failed: " + type(exc).__name__) from None
         self.phase("verified HTTP 200 on both connections to the private web Pod")
+        return pod
 
-    def wait_managed_https(self, address):
+    def wait_managed_https(self, address, revision, pod, *, backend_uids=None):
         deadline = time.monotonic() + MANAGED_HTTPS_ISSUANCE_TIMEOUT
-        message = "managed HTTPS certificate and Envoy Service did not become ready before the deadline"
+        message = "managed HTTPS certificate and current Envoy backend did not become ready before the deadline"
 
         def read(*args, pending=False):
             options = ("--ignore-not-found=true",) if pending else ()
@@ -1889,6 +2028,10 @@ class Acceptance:
 
         expected = expected_managed_https_certificates(read, (address,))
         (account, route), = expected
+        require(pod.namespace == account and managed_https_uid(pod.uid), "managed HTTPS Pod has a different account")
+        dns = route + MANAGED_HTTPS_ENVOY_DNS
+        require(self.confirmed_managed_https_routes.get(address, dns) == dns,
+                "managed HTTPS hostname changed for the same address")
         platform = read("configmap", "openbao-pki", "-n", "prt-openbao")
         trust = read("configmap", "bao-certificates-trust", "-n", "prt-iori")
         root = platform["data"]["root.crt"]
@@ -1909,22 +2052,82 @@ class Acceptance:
             service = read("service", route, "-n", MANAGED_HTTPS_ENVOY_NAMESPACE, pending=True)
             if issuer and certificate and managed_https_resource_ready(issuer) and managed_https_resource_ready(certificate):
                 verify_managed_https_certificates((issuer, certificate), expected)
-                status = certificate["status"]
-                revision = status.get("revision")
-                if type(revision) is int and revision > 0 and service:
+                issuance_revision = certificate["status"].get("revision")
+                if type(issuance_revision) is int and issuance_revision > 0 and service:
                     verify_managed_https_service(service, gateway_class, account, route)
-                    request = read("certificaterequests.cert-manager.io", f"{name}-{revision}", "-n", account, pending=True)
+                    request = read("certificaterequests.cert-manager.io", f"{name}-{issuance_revision}", "-n", account, pending=True)
                     if request:
                         leaf = verify_managed_https_issuance(certificate, request, requester_meta["uid"])
-                        if leaf:
+                        if leaf and self.managed_https_current_backend(
+                                read, account, route, expected[account, route], revision, pod, backend_uids):
+                            seconds_left(deadline, message)
                             return route, root, leaf
             time.sleep(min(2, seconds_left(deadline, message)))
 
-    def verify_managed_https(self, console, address, revision, marker):
+    def managed_https_current_backend(self, read, account, route, scope, revision, pod, backend_uids):
+        ns_uid, deployment_uid, app, env, _ = scope
+        route_annotations = {MANAGED_HTTPS_NAMESPACE_UID: ns_uid, MANAGED_HTTPS_APPLICATION: app,
+                             "iori.pro-robotech.io/managed-route-id": route}
+        resources = []
+        for resource, suffix, kind, api_version in (*MANAGED_HTTPS_BACKENDS,
+                ("gateways.gateway.networking.k8s.io", "", "Gateway", MANAGED_HTTPS_GATEWAY_VERSION)):
+            name = route + suffix
+            obj = read(resource, name, "-n", account, pending=True)
+            if obj is None:
+                return False
+            meta = managed_https_backend_metadata(obj, api_version, kind, account, name)
+            owner = managed_https_owner(meta, "apps/v1", "Deployment", controller=False)
+            require((owner["name"], owner["uid"]) == (env, deployment_uid) and meta.get("annotations") == route_annotations,
+                    f"managed HTTPS {kind} has a different workload owner or route binding")
+            resources.append(obj)
+        service, policy, http_route, gateway = resources
+        uids = tuple(obj["metadata"]["uid"] for obj in resources)
+        require(len(set((*uids, ns_uid, deployment_uid, pod.uid))) == len(uids) + 3,
+                "managed HTTPS resource UIDs overlap their workload")
+        require(backend_uids is None or uids[:3] == backend_uids, "managed HTTPS resources were replaced during a port change")
+        selector = {"iori.pro-robotech.io/environment-id": env}
+        require(service["spec"].get("type") == "ClusterIP" and service["spec"].get("selector") == selector
+                and not service["spec"].get("publishNotReadyAddresses") and not service["spec"].get("externalIPs"),
+                "managed HTTPS upstream Service has a different workload selector")
+        if (not managed_https_port_matches(service["spec"], policy["spec"], http_route["spec"], route + "-upstream", pod.port)
+                or not managed_https_gateway_ready(gateway, http_route, account, route)):
+            return False
+
+        selected = read("pod", pod.name, "-n", account, pending=True)
+        require(selected is not None and selected["metadata"].get("uid") == pod.uid,
+                "managed HTTPS Pod changed after the private probe")
+        if not current_web_pod(selected, account, app, env, revision, pod.image, pod.port):
+            return False
+        owner = managed_https_owner(selected["metadata"], "apps/v1", "ReplicaSet", controller=True)
+        replica_set = read("replicaset", owner["name"], "-n", account, pending=True)
+        if replica_set is None:
+            return False
+        meta = managed_https_backend_metadata(replica_set, "apps/v1", "ReplicaSet", account, owner["name"])
+        deployment = managed_https_owner(meta, "apps/v1", "Deployment", controller=True)
+        template = replica_set.get("spec", {}).get("template", {})
+        annotations = template.get("metadata", {}).get("annotations", {})
+        require(meta["uid"] == owner["uid"] and (deployment["name"], deployment["uid"]) == (env, deployment_uid)
+                and template.get("spec", {}).get("serviceAccountName") == app
+                and annotations.get("iori.pro-robotech.io/spec-revision") == revision
+                and annotations.get("iori.pro-robotech.io/assignment-generation") == "1",
+                "managed HTTPS Pod ReplicaSet has a different workload owner or revision")
+        slices = read("endpointslices.discovery.k8s.io", "-n", account, "-l", "kubernetes.io/service-name=" + route + "-upstream")
+        if not managed_https_endpoints_ready(slices, service, selected, pod.port):
+            return False
+        namespace = read("namespace", account)
+        deployment = read("deployment", env, "-n", account)
+        namespace_meta = managed_https_backend_metadata(namespace, "v1", "Namespace", "", account)
+        deployment_meta = managed_https_backend_metadata(deployment, "apps/v1", "Deployment", account, env)
+        require(namespace_meta["uid"] == ns_uid and namespace.get("status", {}).get("phase") == "Active"
+                and deployment_meta["uid"] == deployment_uid,
+                "managed HTTPS Namespace or Deployment changed while waiting for its backend")
+        return True
+
+    def verify_managed_https(self, console, address, revision, marker, pod, *, backend_uids=None):
         scope = "/".join(address[key] for key in ADDRESS_KEYS)
         managed_https_address(scope)
-        self.phase("wait for the exact managed HTTPS issuance and Envoy Service")
-        route, root, leaf = self.wait_managed_https(scope)
+        self.phase("wait for managed HTTPS issuance and the exact current Envoy backend")
+        route, root, leaf = self.wait_managed_https(scope, revision, pod, backend_uids=backend_uids)
         dns = route + MANAGED_HTTPS_ENVOY_DNS
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         context.minimum_version = ssl.TLSVersion.TLSv1_2

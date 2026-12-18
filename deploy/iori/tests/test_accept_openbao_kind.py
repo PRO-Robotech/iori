@@ -1266,11 +1266,11 @@ class WebUpdateTest(unittest.TestCase):
         self.history = {"specRevisions": [{"revision": rev, "specDigest": digest}
                                          for rev, digest in [("3", "A"), ("2", "B"), ("1", "A")]]}
 
-    def update(self, revisions=("2", "3"), digests=("A", "B", "A"), uids=None):
-        self.runner.managed_https_backend_uids = Mock(return_value=("service", "policy", "route"), side_effect=uids)
+    def update(self, revisions=("2", "3"), digests=("A", "B", "A")):
+        self.runner.managed_https_backend_uids = Mock(return_value=("service", "policy", "route"))
         self.runner.write_revision = Mock(side_effect=[{"revision": revision} for revision in revisions])
         self.runner.history_digest = Mock(side_effect=digests)
-        self.runner.verify_web = Mock()
+        self.runner.verify_web = Mock(side_effect=("pod2", "pod3"))
         self.runner.verify_managed_https = Mock()
         self.runner.command = Mock(side_effect=[*self.statuses, self.history])
         self.runner.web_update(self.console, self.address, self.image, "1")
@@ -1285,11 +1285,11 @@ class WebUpdateTest(unittest.TestCase):
             call("account", "app", "env", "2", self.image, b"iori-next2", app_port=8081),
             call("account", "app", "env", "3", self.image, b"iori-ready", app_port=8080),
         ])
-        self.assertEqual(self.runner.managed_https_backend_uids.call_args_list, [
-            call(self.address, 8080), call(self.address, 8081), call(self.address, 8080),
-        ])
+        self.runner.managed_https_backend_uids.assert_called_once_with(self.address, 8080)
+        backend_uids = self.runner.managed_https_backend_uids.return_value
         self.assertEqual(self.runner.verify_managed_https.call_args_list, [
-            call(self.console, self.address, "2", b"iori-next2"), call(self.console, self.address, "3", b"iori-ready"),
+            call(self.console, self.address, "2", b"iori-next2", "pod2", backend_uids=backend_uids),
+            call(self.console, self.address, "3", b"iori-ready", "pod3", backend_uids=backend_uids),
         ])
         for check in (self.runner.observe, self.runner.verify_audit):
             self.assertEqual([c.args[-1] for c in check.call_args_list], ["2", "3"])
@@ -1300,10 +1300,6 @@ class WebUpdateTest(unittest.TestCase):
         self.assertEqual((component["containerPort"], component["readinessProbe"]["port"]), (8081, 8081))
         self.assertEqual(component["args"]["values"][:4], ["-lk", "-p", "8081", "-e"])
         self.assertIn(r"Content-Length: 10\r\nConnection: close\r\n\r\niori-next2", component["args"]["values"][-1])
-
-    def test_web_update_rejects_recreated_route_objects(self):
-        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "resources were replaced"):
-            self.update(uids=[("service", "policy", "route"), ("different-service", "policy", "route")])
 
     def test_managed_https_backend_port_requires_every_live_resource(self):
         route = "iori-web-" + "a" * 32
@@ -1317,8 +1313,9 @@ class WebUpdateTest(unittest.TestCase):
             {"ingress": [{"ports": [{"port": 8081, "protocol": "TCP"}]}]},
             {"rules": [{"backendRefs": [{"name": names[0], "port": 8081}]}]},
         )
-        objects = [{"kind": kind, "metadata": {"name": name, "namespace": "account", "uid": uid}, "spec": spec}
-                   for kind, name, uid, spec in zip(kinds, names, uids, specs, strict=True)]
+        objects = [{"apiVersion": api, "kind": kind, "metadata": {"name": name, "namespace": "account", "uid": uid}, "spec": spec}
+                   for api, kind, name, uid, spec in zip(("v1", "networking.k8s.io/v1", acceptance.MANAGED_HTTPS_GATEWAY_VERSION),
+                                                        kinds, names, uids, specs, strict=True)]
         self.runner.read_kube = Mock(side_effect=objects)
         self.assertEqual(self.runner.managed_https_backend_uids(self.address, 8081), uids)
         specs[2]["rules"][0]["backendRefs"][0]["port"] = 8080
@@ -1340,11 +1337,15 @@ class WebUpdateTest(unittest.TestCase):
 
     def test_probe_requires_pinned_image_and_exact_response_for_this_revision(self):
         self.runner.kubectl = ["kubectl"]
-        pod = {"metadata": {"name": "pod", "labels": {"iori.pro-robotech.io/environment-id": "env"},
+        uid = "00112233-4455-4677-8899-aabbccddee01"
+        pod = {"apiVersion": "v1", "kind": "Pod",
+               "metadata": {"name": "pod", "namespace": "account", "uid": uid,
+                            "labels": {"iori.pro-robotech.io/environment-id": "env"},
                             "annotations": {"iori.pro-robotech.io/spec-revision": "2",
                                             "iori.pro-robotech.io/assignment-generation": "1"}},
-               "spec": {"serviceAccountName": "app", "containers": [{"name": "app", "image": self.image}]},
-               "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+               "spec": {"serviceAccountName": "app", "containers": [{"name": "app", "image": self.image,
+                         "ports": [{"containerPort": 8080, "protocol": "TCP"}]}]},
+               "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}]}}
         self.runner.read_kube = Mock(return_value={"items": [pod]})
         args = ("account", "app", "env", "2", self.image, b"iori-next2")
         with patch.object(acceptance, "port_forward") as forward, \
@@ -1359,7 +1360,7 @@ class WebUpdateTest(unittest.TestCase):
                 response = client.getresponse.return_value
                 response.status = 200
                 response.read.return_value = b"iori-next2"
-            self.runner.verify_web(*args)
+            self.assertEqual(self.runner.verify_web(*args), acceptance.ReadyWebPod("account", "pod", uid, self.image, 8080))
             forward.assert_called_once_with(["kubectl"], "account", "pod/pod", 8080)
             self.assertEqual(timeline.mock_calls[:4], [
                 call.first.connect(), call.second.connect(),
@@ -1391,7 +1392,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         self.scope, self.documents, pair = managed_https_profile()
         self.address = dict(zip(acceptance.ADDRESS_KEYS, self.scope.split("/")))
         self.issuer, self.certificate = pair
-        self.certificate["status"]["revision"] = 2
+        self.certificate["status"]["revision"] = 7
         self.route = self.certificate["metadata"]["name"].removesuffix("-tls")
         self.dns = self.route + ".prt-envoy.svc.cluster.local"
         self.root = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
@@ -1399,10 +1400,10 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         self.requester_uid = "00000000-0000-4000-8000-000000000006"
         self.issued = {
             "apiVersion": "cert-manager.io/v1", "kind": "CertificateRequest",
-            "metadata": {"name": self.route + "-tls-2", "namespace": self.address["accountId"],
+            "metadata": {"name": self.route + "-tls-7", "namespace": self.address["accountId"],
                          "uid": "00000000-0000-4000-8000-000000000007",
                          "annotations": {"cert-manager.io/certificate-name": self.route + "-tls",
-                                         "cert-manager.io/certificate-revision": "2"},
+                                         "cert-manager.io/certificate-revision": "7"},
                          "ownerReferences": [{"apiVersion": "cert-manager.io/v1", "kind": "Certificate", "controller": True,
                                               "name": self.route + "-tls", "uid": self.certificate["metadata"]["uid"]}]},
             "spec": {"issuerRef": self.certificate["spec"]["issuerRef"],
@@ -1424,7 +1425,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
                         "spec": {"type": "ClusterIP", "selector": labels, "clusterIP": "10.96.4.1", "clusterIPs": ["10.96.4.1"],
                                  "ports": [{"port": 443, "protocol": "TCP", "targetPort": 10443}]}}
         account = self.address["accountId"]
-        self.requests = [("certificaterequests.cert-manager.io", self.route + "-tls-2", "-n", account)]
+        self.requests = [("certificaterequests.cert-manager.io", self.route + "-tls-7", "-n", account)]
         self.documents[("configmap", "openbao-pki", "-n", "prt-openbao")]["data"]["root.crt"] = self.root
         self.documents.update({
             ("configmap", "bao-certificates-trust", "-n", "prt-iori"): {"immutable": True, "metadata": {}, "data": {"root.crt": self.root}},
@@ -1436,6 +1437,114 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             ("service", self.route, "-n", "prt-envoy"): self.service,
             self.requests[0]: self.issued,
         })
+
+        self.install_backend_documents()
+
+    def install_backend_documents(self, port=8081, revision="2"):
+        account, _, app, env = self.scope.split("/")
+        group = "gateway.networking.k8s.io"
+        version = group + "/v1"
+        prefix = "00000000-0000-4000-8000-0000000000"
+
+        def meta(name, index, **fields):
+            return {"name": name, "namespace": account, "uid": f"{prefix}{index:02d}", **fields}
+
+        def owner(api, kind, meta, controller):
+            return {"apiVersion": api, "kind": kind, "name": meta["name"], "uid": meta["uid"], "controller": controller}
+
+        def condition(kind, generation):
+            return {"type": kind, "status": "True", "observedGeneration": generation}
+
+        def route_meta(name, index, generation):
+            return meta(name, index, generation=generation, annotations=route_annotations, ownerReferences=[
+                owner("apps/v1", "Deployment", deployment["metadata"], False),
+            ])
+
+        self.revision = revision
+        route_generation = int(revision)
+        deployment = self.documents["deployment", env, "-n", account]
+        namespace = self.documents["namespace", account]
+        selector = {"iori.pro-robotech.io/environment-id": env}
+        revision_annotations = {"iori.pro-robotech.io/spec-revision": self.revision,
+                                "iori.pro-robotech.io/assignment-generation": "1"}
+        route_annotations = {acceptance.MANAGED_HTTPS_APPLICATION: app, "iori.pro-robotech.io/managed-route-id": self.route,
+                             acceptance.MANAGED_HTTPS_NAMESPACE_UID: namespace["metadata"]["uid"]}
+        self.replica_set = {
+            "apiVersion": "apps/v1", "kind": "ReplicaSet",
+            "metadata": meta(env + "-rs", 10, ownerReferences=[owner("apps/v1", "Deployment", deployment["metadata"], True)]),
+            "spec": {"template": {"metadata": {"annotations": revision_annotations},
+                                  "spec": {"serviceAccountName": app}}},
+        }
+        self.selected_pod = {
+            "apiVersion": "v1", "kind": "Pod",
+            "metadata": meta(env + "-pod", 11, annotations=deepcopy(revision_annotations), labels=selector, ownerReferences=[
+                owner("apps/v1", "ReplicaSet", self.replica_set["metadata"], True),
+            ]),
+            "spec": {"serviceAccountName": app, "nodeName": "worker", "containers": [
+                {"name": "app", "image": "fixture", "ports": [{"containerPort": port, "protocol": "TCP"}]},
+            ]},
+            "status": {"phase": "Running", "conditions": [{"type": "Ready", "status": "True"}],
+                       "podIP": "10.244.0.17", "podIPs": [{"ip": "10.244.0.17"}]},
+        }
+        self.pod = acceptance.ReadyWebPod(account, self.selected_pod["metadata"]["name"],
+                                         self.selected_pod["metadata"]["uid"], "fixture", port)
+        service_name = self.route + "-upstream"
+        self.backend = {
+            "apiVersion": "v1", "kind": "Service", "metadata": route_meta(service_name, 12, 1),
+            "spec": {"type": "ClusterIP", "selector": selector, "ipFamilies": ["IPv4"],
+                     "ports": [{"name": "http", "protocol": "TCP", "port": port, "targetPort": port}]},
+        }
+        self.policy = {
+            "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": route_meta(self.route, 13, 2),
+            "spec": {"ingress": [{"ports": [{"protocol": "TCP", "port": port}]}]},
+        }
+        parent = {"group": group, "kind": "Gateway", "name": self.route, "namespace": account, "sectionName": "https"}
+        self.http_route = {
+            "apiVersion": version, "kind": "HTTPRoute", "metadata": route_meta(self.route, 14, route_generation),
+            "spec": {"parentRefs": [deepcopy(parent)], "hostnames": [self.dns], "rules": [
+                {"backendRefs": [{"name": service_name, "kind": "Service", "group": "", "port": port, "weight": 1}]},
+            ]},
+            "status": {"parents": [{"parentRef": parent, "controllerName": "gateway.envoyproxy.io/prt-envoy",
+                                    "conditions": [condition("Accepted", route_generation), condition("ResolvedRefs", route_generation)]}]},
+        }
+        self.listener_gateway = {
+            "apiVersion": version, "kind": "Gateway", "metadata": route_meta(self.route, 15, 1),
+            "spec": {"gatewayClassName": "envoy", "listeners": [
+                {"name": "https", "hostname": self.dns, "protocol": "HTTPS", "port": 443,
+                 "tls": {"mode": "Terminate", "certificateRefs": [{"name": self.route + "-tls", "kind": "Secret", "group": ""}]}},
+            ]},
+            "status": {"conditions": [condition("Accepted", 1), condition("Programmed", 1)], "listeners": [
+                {"name": "https", "attachedRoutes": 1,
+                 "conditions": [condition("Accepted", 1), condition("ResolvedRefs", 1), condition("Programmed", 1)]},
+            ]},
+        }
+        self.endpoint = {
+            "addresses": ["10.244.0.17"], "nodeName": "worker",
+            "targetRef": {"kind": "Pod", "namespace": account, "name": self.pod.name, "uid": self.pod.uid},
+            "conditions": {"ready": True, "serving": True, "terminating": False},
+        }
+        self.slice = {
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+            "metadata": meta(service_name + "-abcd1", 16, labels={
+                "kubernetes.io/service-name": service_name,
+                "endpointslice.kubernetes.io/managed-by": "endpointslice-controller.k8s.io",
+            }, ownerReferences=[owner("v1", "Service", self.backend["metadata"], True)]),
+            "ports": [{"name": "http", "protocol": "TCP", "port": port}], "endpoints": [self.endpoint],
+        }
+        self.backend_uids = tuple(obj["metadata"]["uid"] for obj in (self.backend, self.policy, self.http_route))
+        self.documents.update({
+            ("service", service_name, "-n", account): self.backend,
+            ("networkpolicy", self.route, "-n", account): self.policy,
+            ("httproutes.gateway.networking.k8s.io", self.route, "-n", account): self.http_route,
+            ("gateways.gateway.networking.k8s.io", self.route, "-n", account): self.listener_gateway,
+            ("pod", self.pod.name, "-n", account): self.selected_pod,
+            ("replicaset", self.replica_set["metadata"]["name"], "-n", account): self.replica_set,
+            ("endpointslices.discovery.k8s.io", "-n", account, "-l", "kubernetes.io/service-name=" + service_name):
+                {"kind": "List", "items": [self.slice]},
+        })
+
+    def wait(self, **kwargs):
+        return self.runner.wait_managed_https(self.scope, self.revision, self.pod, **kwargs)
 
     def read(self, *args, timeout):
         self.assertEqual(args[:4], (*self.runner.kubectl, "get"))
@@ -1453,13 +1562,85 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         created = iter(((service, self.service), (issued, self.issued)))
         with patch.object(acceptance, "output", side_effect=self.read), patch.object(acceptance.time, "sleep") as sleep:
             sleep.side_effect = lambda _: self.documents.update((next(created),))
-            self.assertEqual(self.runner.wait_managed_https(self.scope), (self.route, self.root, b"leaf"))
+            self.assertEqual(self.wait(), (self.route, self.root, b"leaf"))
             self.assertEqual(sleep.call_count, 2)
+
+    def test_admits_the_exact_first_revision_and_rollback_backends(self):
+        for revision in ("1", "3"):
+            with self.subTest(revision=revision):
+                self.setUp()
+                self.install_backend_documents(port=8080, revision=revision)
+                with (patch.object(acceptance, "output", side_effect=self.read),
+                      patch.object(acceptance.time, "sleep", side_effect=AssertionError("unexpected polling"))):
+                    self.assertEqual(self.wait(backend_uids=self.backend_uids), (self.route, self.root, b"leaf"))
+
+    def test_waits_for_new_ports_generations_and_the_privately_verified_pod(self):
+        service_port = self.backend["spec"]["ports"][0]
+        policy_port = self.policy["spec"]["ingress"][0]["ports"][0]
+        route_port = self.http_route["spec"]["rules"][0]["backendRefs"][0]
+        route_conditions = self.http_route["status"]["parents"][0]["conditions"]
+        gateway_programmed = self.listener_gateway["status"]["conditions"][1]
+        endpoint_port = self.slice["ports"][0]
+        endpoint_ref = self.endpoint["targetRef"]
+        service_port.update(port=8080, targetPort=8080)
+        policy_port.update(port=8080)
+        route_port.update(port=8080)
+        route_conditions[1]["observedGeneration"] = 1
+        gateway_programmed["observedGeneration"] = 0
+        endpoint_port["port"] = 8080
+        endpoint_ref["uid"] = "00000000-0000-4000-8000-000000000023"
+
+        def current_ports():
+            service_port.update(port=8081, targetPort=8081)
+            policy_port.update(port=8081)
+            route_port.update(port=8081)
+
+        changes = iter((current_ports, lambda: route_conditions[1].update(observedGeneration=2),
+                        lambda: gateway_programmed.update(observedGeneration=1),
+                        lambda: endpoint_port.update(port=8081), lambda: endpoint_ref.update(uid=self.pod.uid)))
+        with patch.object(acceptance, "output", side_effect=self.read), patch.object(acceptance.time, "sleep") as sleep:
+            sleep.side_effect = lambda _: next(changes)()
+            self.assertEqual(self.wait(backend_uids=self.backend_uids), (self.route, self.root, b"leaf"))
+            self.assertEqual(sleep.call_count, 5)
+
+    def test_stale_endpoint_exhausts_the_same_deadline_before_any_tls_connection(self):
+        self.endpoint["targetRef"]["uid"] = "00000000-0000-4000-8000-000000000023"
+        now = 100
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+        with (patch.object(acceptance, "MANAGED_HTTPS_ISSUANCE_TIMEOUT", 5),
+              patch.object(acceptance.time, "monotonic", side_effect=lambda: now),
+              patch.object(acceptance.time, "sleep", side_effect=advance) as sleep,
+              patch.object(acceptance, "output", side_effect=self.read),
+              patch.object(acceptance.socket, "create_connection") as connection,
+              patch.object(acceptance, "port_forward") as forward):
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "current Envoy backend did not become ready"):
+                self.runner.verify_managed_https(Mock(), self.address, self.revision, b"iori-next2", self.pod)
+            self.assertEqual(sleep.call_args_list, [call(2), call(2), call(1)])
+            connection.assert_not_called()
+            forward.assert_not_called()
+
+    def test_rejects_recreated_backend_and_foreign_endpoint_or_workload_owners(self):
+        for mutate, message in (
+            (lambda: self.backend["metadata"].update(uid="00000000-0000-4000-8000-000000000023"), "resources were replaced"),
+            (lambda: self.policy["metadata"]["ownerReferences"][0].update(uid=self.pod.uid), "different workload owner"),
+            (lambda: self.slice["metadata"]["ownerReferences"][0].update(uid=self.pod.uid), "different Service owner"),
+            (lambda: self.selected_pod["metadata"].update(uid=self.backend_uids[0]), "Pod changed"),
+            (lambda: self.replica_set["metadata"]["ownerReferences"][0].update(uid=self.pod.uid), "different workload owner or revision"),
+        ):
+            with self.subTest(message=message):
+                self.setUp()
+                mutate()
+                with (patch.object(acceptance, "output", side_effect=self.read),
+                      patch.object(acceptance.time, "sleep", side_effect=AssertionError("unexpected polling")),
+                      self.assertRaisesRegex(acceptance.AcceptanceFailure, message)):
+                    self.wait(backend_uids=self.backend_uids)
 
     def test_missing_route_does_not_survive_the_deadline(self):
         with patch.object(acceptance, "MANAGED_HTTPS_ISSUANCE_TIMEOUT", 0), patch.object(acceptance, "output") as output:
             with self.assertRaisesRegex(acceptance.AcceptanceFailure, "did not become ready before the deadline"):
-                self.runner.wait_managed_https(self.scope)
+                self.wait()
             output.assert_not_called()
 
     def test_rejects_foreign_service_issuer_or_root(self):
@@ -1476,7 +1657,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
                 self.setUp()
                 mutate()
                 with patch.object(acceptance, "output", side_effect=self.read), self.assertRaises(acceptance.AcceptanceFailure):
-                    self.runner.wait_managed_https(self.scope)
+                    self.wait()
 
     def probe(self, *, der=b"leaf", san=None, responses=None, reported=None):
         context = Mock()
@@ -1502,10 +1683,10 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             self.runner.command = Mock(return_value={
                 "url": "https://" + self.dns + "/ready", "revision": "2", "httpStatus": 200, **(reported or {}),
             })
-            self.runner.verify_managed_https(console, self.address, "2", b"iori-next2")
+            self.runner.verify_managed_https(console, self.address, "2", b"iori-next2", self.pod)
             self.assertEqual(self.runner.command.call_args.args[0], console)
             self.assertEqual(self.runner.command.call_args.args[2:], ("web", "check", "--env", self.address["environmentId"]))
-        wait.assert_called_once_with(self.scope)
+        wait.assert_called_once_with(self.scope, "2", self.pod, backend_uids=None)
         forward.assert_called_once_with(self.runner.kubectl, "prt-envoy", "svc/" + self.route, 443)
         self.assertEqual(sockets.call_args_list, [call(("127.0.0.1", 54321), timeout=10)] * 2)
         context.load_verify_locations.assert_called_once_with(cadata=self.root)
@@ -1640,7 +1821,8 @@ class AccountReplayTest(unittest.TestCase):
         self.console.put.assert_called_once_with("spec.yaml", acceptance.web_spec(image))
         flow.verify_undeclared.assert_called_once_with(self.console, self.address)
         flow.verify_web.assert_called_once_with(account, app, env, "1", image)
-        flow.verify_managed_https.assert_called_once_with(self.console, self.address, "1", b"iori-ready")
+        flow.verify_managed_https.assert_called_once_with(self.console, self.address, "1", b"iori-ready",
+                                                        flow.verify_web.return_value)
         flow.verify_deployment_replay.assert_called_once_with(self.console, self.address, receipt)
 
     def test_replay_rejects_any_change_to_the_original_revision(self):
