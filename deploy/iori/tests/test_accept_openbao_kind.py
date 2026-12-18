@@ -1408,6 +1408,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         self.scope, self.documents, pair = managed_https_profile()
         self.address = dict(zip(acceptance.ADDRESS_KEYS, self.scope.split("/")))
         self.issuer, self.certificate = pair
+        self.issuer["status"] = deepcopy(self.issuer["status"])
         self.certificate["status"]["revision"] = 7
         self.route = self.certificate["metadata"]["name"].removesuffix("-tls")
         self.dns = self.route + ".prt-envoy.svc.cluster.local"
@@ -1584,6 +1585,112 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             self.assertEqual(sleep.call_count, 2)
         self.assertEqual([line.split()[4] for line in log.getvalue().splitlines()],
                          ["stage=envoy_service", "stage=certificate_request"])
+
+    def test_reports_absent_creation_steps_and_limits_diagnostic_reads(self):
+        account = self.address["accountId"]
+        keys = (("networkpolicy", self.route, "-n", account),
+                ("service", self.route + "-upstream", "-n", account),
+                ("certificates.cert-manager.io", self.route + "-tls", "-n", account))
+        missing = dict(zip(keys, (self.policy, self.backend, self.certificate)))
+        self.documents.update(dict.fromkeys(keys))
+        now = 100
+        arrivals = dict(zip((106, 112, 118), keys))
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            if now in arrivals:
+                key = arrivals[now]
+                self.documents[key] = missing[key]
+
+        with (patch.object(acceptance, "output", side_effect=self.read) as output,
+              patch.object(acceptance.time, "monotonic", side_effect=lambda: now),
+              patch.object(acceptance.time, "sleep", side_effect=advance),
+              redirect_stdout(io.StringIO()) as log):
+            self.assertEqual(self.wait(), (self.route, self.root, b"leaf"))
+        self.assertEqual([line.split()[4] for line in log.getvalue().splitlines()],
+                         ["stage=network_policy_missing", "stage=backend_service_missing", "stage=certificate_missing"])
+        reads = [tuple(entry.args[4:8]) for entry in output.call_args_list]
+        self.assertEqual([reads.count(key) for key in keys], [4, 3, 10])
+
+    def test_issuer_distinguishes_token_policy_from_vault_login_without_printing_messages(self):
+        ready = self.issuer["status"]["conditions"][0]
+        good = ready.copy()
+        key = ("issuers.cert-manager.io", "bao-" + self.route, "-n", self.address["accountId"])
+        policy = ("while requesting a token for the service account private/account: "
+                  "serviceaccounts \"private\" is forbidden: ValidatingAdmissionPolicy "
+                  "'managed-https-issuer-token.iori.pro-robotech.io' with binding "
+                  "'managed-https-issuer-token.iori.pro-robotech.io' denied request: private policy text")
+        login = ("while requesting a Vault token using the Kubernetes auth: "
+                 "error calling Vault server: HTTP 403\nAuthorization: private token")
+        self.documents[key] = None
+
+        def report(message):
+            self.documents[key] = self.issuer
+            ready.update(status="False", reason="VaultError", message=message)
+
+        changes = iter((lambda: report(policy), lambda: report(login), lambda: ready.update(good)))
+        with (patch.object(acceptance, "output", side_effect=self.read),
+              patch.object(acceptance.time, "sleep", side_effect=lambda _: next(changes)()),
+              redirect_stdout(io.StringIO()) as log):
+            self.assertEqual(self.wait(), (self.route, self.root, b"leaf"))
+        self.assertEqual([line.split()[4:7] for line in log.getvalue().splitlines()[1:]], [
+            ["stage=token_request_policy", "reason=VaultError", "code=403"],
+            ["stage=vault_login", "reason=VaultError", "code=403"],
+        ])
+        self.assertIn("stage=issuer_missing", log.getvalue())
+        self.assertNotIn("private", log.getvalue())
+
+    def test_certificate_reports_only_its_current_certificate_request(self):
+        for scenario in ("current", "stale_generation", "foreign_owner", "foreign_name", "previous_key"):
+            with self.subTest(scenario=scenario):
+                self.setUp()
+                certificate = self.certificate
+                status = certificate["status"]
+                saved = deepcopy(status)
+                generation = certificate["metadata"]["generation"]
+                status["conditions"][0].update(status="False", reason="DoesNotExist")
+                status["conditions"].append({"type": "Issuing", "status": "True",
+                                             "observedGeneration": generation - (scenario == "stale_generation")})
+                status["nextPrivateKeySecretName"] = "current-key"
+                pending = deepcopy(self.issued)
+                name = self.route + "-tls-8"
+                meta = pending["metadata"]
+                meta["name"] = name if scenario != "foreign_name" else "another-request"
+                meta["annotations"].update({"cert-manager.io/certificate-revision": "8",
+                                            "cert-manager.io/private-key-secret-name":
+                                                "previous-key" if scenario == "previous_key" else "current-key"})
+                if scenario == "foreign_owner":
+                    meta["ownerReferences"][0]["uid"] = self.requester_uid
+                pending["status"]["conditions"][0].update(
+                    status="False", reason="Failed",
+                    message="Vault failed to sign certificate: failed to sign certificate by vault: Code: 403\nprivate CSR")
+                key = ("certificaterequests.cert-manager.io", name, "-n", self.address["accountId"])
+                self.documents[key] = pending
+                with (patch.object(acceptance, "output", side_effect=self.read) as output,
+                      patch.object(acceptance.time, "sleep", side_effect=lambda _: status.update(saved)),
+                      redirect_stdout(io.StringIO()) as log):
+                    self.assertEqual(self.wait(), (self.route, self.root, b"leaf"))
+                if scenario == "current":
+                    self.assertIn("stage=vault_sign reason=Failed code=403", log.getvalue())
+                else:
+                    self.assertIn("stage=certificate_pending reason=DoesNotExist", log.getvalue())
+                    self.assertNotIn("stage=vault_sign", log.getvalue())
+                reads = [tuple(entry.args[4:8]) for entry in output.call_args_list]
+                self.assertEqual(reads.count(key), 0 if scenario == "stale_generation" else 1)
+                self.assertNotIn("private CSR", log.getvalue())
+
+    def test_managed_https_discards_unlisted_condition_text_and_codes(self):
+        for reason, message, expected in (
+            ("private reason", "private message", "issuer_pending"),
+            ("VaultError", "while requesting a Vault token using the Kubernetes auth: HTTP 418",
+             "vault_login reason=VaultError"),
+            ("Pending", "while requesting a token for the service account private/account: serviceaccounts "
+                        "is forbidden: RBAC details", "token_request reason=Pending code=403"),
+        ):
+            with self.subTest(expected=expected):
+                self.assertEqual(acceptance.managed_https_condition_diagnostic(
+                    "issuer_pending", {"reason": reason, "message": message}), expected)
 
     def test_admits_the_exact_first_revision_and_rollback_backends(self):
         for revision in ("1", "3"):

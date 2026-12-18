@@ -852,9 +852,15 @@ MANAGED_HTTPS_NAMESPACE_UID = "iori.pro-robotech.io/route-namespace-uid"
 MANAGED_HTTPS_APPLICATION = "iori.pro-robotech.io/application-id"
 MANAGED_HTTPS_ATTEMPT = "iori.pro-robotech.io/route-issuer-attempt"
 MANAGED_HTTPS_ISSUANCE_TIMEOUT = 180
+MANAGED_HTTPS_DIAGNOSTIC_INTERVAL = 6
 MANAGED_HTTPS_ENVOY_NAMESPACE = "prt-envoy"
 MANAGED_HTTPS_ENVOY_DNS = ".prt-envoy.svc.cluster.local"
 MANAGED_HTTPS_PEM = re.compile(rb"-----BEGIN CERTIFICATE-----\r?\n(?:[A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----")
+MANAGED_HTTPS_CONDITION_REASONS = frozenset({
+    "VaultError", "DoesNotExist", "Issuing", "Pending", "Failed", "Denied", "Issued",
+    "IncorrectIssuer", "SecretMismatch", "InvalidCertificate", "InvalidRequest", "Expired",
+})
+MANAGED_HTTPS_VAULT_CODE = re.compile(r"\b(?:HTTP(?: status)? |Code: )(400|401|403|404|429|500|502|503|504)\b")
 ACCEPTANCE_SCENARIOS = ("worker", "web", "promote", "catalog", "account-replay", "web-update")
 
 
@@ -914,6 +920,45 @@ def managed_https_resource_ready(obj):
         condition.get("type") == "Ready" and condition.get("status") == "True"
         and condition.get("observedGeneration") == generation for condition in obj.get("status", {}).get("conditions", [])
     )
+
+
+def managed_https_condition(obj, kind, *, generation=None):
+    conditions = [row for row in obj.get("status", {}).get("conditions", []) if row.get("type") == kind]
+    if len(conditions) == 1:
+        condition = conditions[0]
+        observed = condition.get("observedGeneration")
+        if generation is None or (type(generation) is int and type(observed) is int and observed == generation > 0):
+            return condition
+    return {}
+
+
+def managed_https_condition_diagnostic(stage, condition):
+    reason = condition.get("reason")
+    if not isinstance(reason, str) or reason not in MANAGED_HTTPS_CONDITION_REASONS:
+        return stage
+    detail = condition.get("message")
+    detail = detail[:4096] if isinstance(detail, str) else ""
+    code = None
+    # cert-manager uses generic Ready reasons for Vault failures. Classify its
+    # fixed prefixes in memory and emit only the phase and allowlisted status.
+    if reason in {"VaultError", "Pending"}:
+        if "while requesting a token for the service account " in detail:
+            stage = "token_request"
+            if " is forbidden:" in detail:
+                code = "403"
+                if ("ValidatingAdmissionPolicy 'managed-https-issuer-token.iori.pro-robotech.io'" in detail
+                        and " denied request:" in detail):
+                    stage = "token_request_policy"
+        elif "while requesting a Vault token using the Kubernetes auth:" in detail:
+            stage = "vault_login"
+        elif reason == "VaultError" and detail.startswith("Failed to verify Vault is initialized and unsealed:"):
+            stage = "vault_health"
+    elif reason == "Failed" and detail.startswith("Vault failed to sign certificate:"):
+        stage = "vault_sign"
+    if stage in {"vault_login", "vault_health", "vault_sign"}:
+        match = MANAGED_HTTPS_VAULT_CODE.search(detail)
+        code = match[1] if match else None
+    return f"{stage} reason={reason}" + (f" code={code}" if code else "")
 
 
 def verify_managed_https_certificates(items, expected):
@@ -1190,13 +1235,13 @@ def managed_https_endpoints_ready(slices, service, pod, port):
     return matched == set(expected)
 
 
-def verify_managed_https_issuance(certificate, issued, requester):
-    cert_meta, cert_status = certificate["metadata"], certificate["status"]
-    name, namespace, revision = cert_meta["name"], cert_meta["namespace"], cert_status["revision"]
-    meta, spec, status = issued["metadata"], issued["spec"], issued.get("status", {})
+def managed_https_request_matches(certificate, issued, requester, revision):
+    cert_meta = certificate["metadata"]
+    name, namespace = cert_meta["name"], cert_meta["namespace"]
+    meta, spec = issued.get("metadata", {}), issued.get("spec", {})
     annotations = meta.get("annotations", {})
     owners = meta.get("ownerReferences", [])
-    require(issued.get("apiVersion") == "cert-manager.io/v1" and issued.get("kind") == "CertificateRequest"
+    return (issued.get("apiVersion") == "cert-manager.io/v1" and issued.get("kind") == "CertificateRequest"
             and meta.get("namespace") == namespace and meta.get("name") == f"{name}-{revision}"
             and managed_https_uid(meta.get("uid")) and not meta.get("deletionTimestamp") and len(owners) == 1
             and all(owners[0].get(key) == value for key, value in {
@@ -1207,8 +1252,35 @@ def verify_managed_https_issuance(certificate, issued, requester):
             and annotations.get("cert-manager.io/certificate-revision") == str(revision)
             and spec.get("issuerRef") == certificate["spec"]["issuerRef"] and not spec.get("isCA")
             and spec.get("username") == "system:serviceaccount:prt-cert-manager:cert-manager"
-            and spec.get("uid") == requester,
+            and spec.get("uid") == requester)
+
+
+def managed_https_pending_request_revision(certificate, account, name):
+    meta, status = certificate.get("metadata", {}), certificate.get("status", {})
+    generation = meta.get("generation")
+    issuer = {"group": "cert-manager.io", "kind": "Issuer", "name": "bao-" + name.removesuffix("-tls")}
+    if (certificate.get("apiVersion") != "cert-manager.io/v1" or certificate.get("kind") != "Certificate"
+            or meta.get("namespace") != account or meta.get("name") != name
+            or not managed_https_uid(meta.get("uid")) or meta.get("deletionTimestamp")
+            or type(generation) is not int or generation <= 0
+            or certificate.get("spec", {}).get("issuerRef") != issuer):
+        return None
+    issuing = managed_https_condition(certificate, "Issuing", generation=generation)
+    if issuing.get("status") == "True":
+        if not status.get("nextPrivateKeySecretName"):
+            return None
+    elif issuing.get("status") != "False" or not status.get("lastFailureTime"):
+        return None
+    revision = status.get("revision", 0)
+    if type(revision) is int and 0 <= revision < 2**63 - 1:
+        return revision + 1
+    return None
+
+
+def verify_managed_https_issuance(certificate, issued, requester):
+    require(managed_https_request_matches(certificate, issued, requester, certificate["status"]["revision"]),
             "managed HTTPS CertificateRequest does not belong to the current issuer and certificate")
+    status = issued.get("status", {})
     conditions = status.get("conditions", [])
     by_type = {condition["type"]: condition for condition in conditions}
     require(len(by_type) == len(conditions) and "Denied" not in by_type,
@@ -2097,18 +2169,66 @@ class Acceptance:
         gateway_class = read("gatewayclasses.gateway.networking.k8s.io", "envoy", stage="gateway_class")
         name = route + "-tls"
 
+        last_diagnostic = (None, 0, None)
+
+        def diagnose(key, fallback, check):
+            nonlocal last_diagnostic
+            previous_key, refresh_at, result = last_diagnostic
+            if key == previous_key and time.monotonic() < refresh_at:
+                return result
+            try:
+                result = check()
+            except (AcceptanceFailure, subprocess.CalledProcessError, json.JSONDecodeError):
+                result = fallback
+            last_diagnostic = (key, time.monotonic() + MANAGED_HTTPS_DIAGNOSTIC_INTERVAL, result)
+            return result
+
+        def missing_before_certificate():
+            if not read("networkpolicy", route, "-n", account, pending=True, stage="network_policy_missing"):
+                return "network_policy_missing"
+            if not read("service", route + "-upstream", "-n", account, pending=True, stage="backend_service_missing"):
+                return "backend_service_missing"
+            return "certificate_missing"
+
+        def certificate_pending(certificate):
+            meta, status = certificate["metadata"], certificate.get("status", {})
+            generation = meta.get("generation") or 0
+            ready = managed_https_condition(certificate, "Ready", generation=generation)
+            fallback = managed_https_condition_diagnostic("certificate_pending", ready)
+            request_revision = managed_https_pending_request_revision(certificate, account, name)
+            if request_revision is None:
+                return fallback
+            key_secret = status.get("nextPrivateKeySecretName")
+
+            def inspect_request():
+                issued = read("certificaterequests.cert-manager.io", f"{name}-{request_revision}", "-n", account,
+                              pending=True, stage="certificate_request")
+                if not issued or not managed_https_request_matches(certificate, issued, requester_meta["uid"], request_revision):
+                    return fallback
+                annotations = issued["metadata"].get("annotations", {})
+                if key_secret and annotations.get("cert-manager.io/private-key-secret-name") != key_secret:
+                    return fallback
+                return managed_https_condition_diagnostic("certificate_request_pending", managed_https_condition(issued, "Ready"))
+
+            return diagnose((meta["uid"], generation, request_revision, key_secret), fallback, inspect_request)
+
         def poll():
             issuer = read("issuers.cert-manager.io", "bao-" + route, "-n", account, pending=True, stage="issuer")
+            if not issuer:
+                return "issuer_missing", None
+            if not managed_https_resource_ready(issuer):
+                ready = managed_https_condition(issuer, "Ready", generation=issuer["metadata"].get("generation") or 0)
+                return managed_https_condition_diagnostic("issuer_pending", ready), None
             certificate = read("certificates.cert-manager.io", name, "-n", account, pending=True, stage="certificate")
-            service = read("service", route, "-n", MANAGED_HTTPS_ENVOY_NAMESPACE, pending=True, stage="envoy_service")
-            if not issuer or not managed_https_resource_ready(issuer):
-                return "issuer", None
-            if not certificate or not managed_https_resource_ready(certificate):
-                return "certificate", None
+            if not certificate:
+                return diagnose("certificate_missing", "certificate_missing", missing_before_certificate), None
+            if not managed_https_resource_ready(certificate):
+                return certificate_pending(certificate), None
             verify_managed_https_certificates((issuer, certificate), expected)
             issuance_revision = certificate["status"].get("revision")
             if type(issuance_revision) is not int or issuance_revision <= 0:
-                return "certificate", None
+                return "certificate_pending", None
+            service = read("service", route, "-n", MANAGED_HTTPS_ENVOY_NAMESPACE, pending=True, stage="envoy_service")
             if not service:
                 return "envoy_service", None
             verify_managed_https_service(service, gateway_class, account, route)
@@ -2116,7 +2236,9 @@ class Acceptance:
                            pending=True, stage="certificate_request")
             leaf = verify_managed_https_issuance(certificate, request, requester_meta["uid"]) if request else None
             if not leaf:
-                return "certificate_request", None
+                condition = managed_https_condition(request, "Ready") if request else {}
+                stage = "certificate_request_pending" if request else "certificate_request"
+                return managed_https_condition_diagnostic(stage, condition), None
             stage = self.managed_https_backend_pending(
                 read, account, route, expected[account, route], revision, pod, backend_uids)
             return stage, leaf
