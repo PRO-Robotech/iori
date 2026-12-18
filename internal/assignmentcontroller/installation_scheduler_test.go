@@ -11,6 +11,9 @@ import (
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/grpc/codes"
+
+	"github.com/PRO-Robotech/iori/internal/apierror"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -107,12 +110,20 @@ func TestNativeInstallationWorkersAreBoundedAndSerializeAnApplication(t *testing
 		activeApps := make(map[string]bool)
 		starts := make(map[string]time.Time)
 		var mu sync.Mutex
+		var discovery context.Context
 		peak := 0
-		controller := pollTestController(func(context.Context) (*ioriv1.ListTargetsResponse, error) {
+		controller := pollTestController(func(ctx context.Context) (*ioriv1.ListTargetsResponse, error) {
+			mu.Lock()
+			discovery = ctx
+			mu.Unlock()
 			return &ioriv1.ListTargetsResponse{Targets: rows}, nil
 		}, func(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
 			app := appFor[environment]
 			mu.Lock()
+			if ctx == discovery {
+				mu.Unlock()
+				return nil, errPollTestAttempt
+			}
 			if activeApps[app] {
 				t.Error("concurrent reconciliation in one application")
 			}
@@ -139,8 +150,8 @@ func TestNativeInstallationWorkersAreBoundedAndSerializeAnApplication(t *testing
 		done := make(chan error, 1)
 		go func() {
 			done <- controller.RunInstallation(ctx, pollTestInterval, func(Event) {}, func(err error) {
-				if err != nil {
-					t.Error(err)
+				if err != errPollTestAttempt {
+					t.Errorf("fake discovery must remain unready: %v", err)
 				}
 				select {
 				case <-ready:
@@ -224,4 +235,215 @@ func TestInstallationPreparationOnlyOccupiesOneSlotPerAccount(t *testing.T) {
 	if queued, _ := scheduler.next(at); queued == nil || queued.hint.address() != second.address() || !wanted.running {
 		t.Fatal("an app continued to block the Account after completing shared preparation")
 	}
+}
+
+func TestNativeInstallationListingFailureClearsPreviouslyValidatedReadiness(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := time.Now()
+		listUnavailable := errors.New("fixture assignment listing unavailable")
+		controller := pollTestController(func(context.Context) (*ioriv1.ListTargetsResponse, error) {
+			if time.Since(started) >= time.Second {
+				return nil, listUnavailable
+			}
+			return &ioriv1.ListTargetsResponse{}, nil
+		}, nil)
+		controller.account.workloadFactory = &InstallationWorkloadFactory{}
+		var statuses []error
+		err := controller.RunInstallation(ctx, pollTestInterval, func(Event) {}, func(err error) {
+			statuses = append(statuses, err)
+			if err != nil {
+				cancel()
+			}
+		})
+		if err != nil || len(statuses) != 2 || statuses[0] != nil || statuses[1] != listUnavailable {
+			t.Fatalf("expected a validated scan followed by invalid discovery, got %v / %v", statuses, err)
+		}
+	})
+}
+
+func TestNativeInstallationRolloverDiscardsAllTargetsFromExpiredCursor(t *testing.T) {
+	for _, empty := range []bool{false, true} {
+		name := "replacement"
+		if empty {
+			name = "empty"
+		}
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				pages := []string{"first", "second", "third", "fourth"}
+				restarted := false
+				reader := accountDiscoveryReader{
+					discoveryReader: discoveryReader{get: func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+						return nil, errPollTestAttempt
+					}, list: func(_ context.Context, req *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+						row := pollTestRow(1, 1)
+						if restarted {
+							row = pollTestRow(1, 2)
+						} else if req.GetProjectId() != "a-project" {
+							row = pollTestRow(2, 1)
+						}
+						row.Address.ProjectId = req.GetProjectId()
+						return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{row}}, nil
+					}},
+					listProjects: func(_ context.Context, req *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+						switch token := req.GetPageToken(); token {
+						case "":
+							if restarted {
+								if empty {
+									return &ioriv1.ListAssignedProjectsResponse{}, nil
+								}
+								return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{"a-project"}}, nil
+							}
+							return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{"a-project"}, NextPageToken: &pages[0]}, nil
+						case pages[0]:
+							return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{"b-project"}, NextPageToken: &pages[1]}, nil
+						case pages[1]:
+							return &ioriv1.ListAssignedProjectsResponse{NextPageToken: &pages[2]}, nil
+						case pages[2]:
+							return &ioriv1.ListAssignedProjectsResponse{NextPageToken: &pages[3]}, nil
+						case pages[3]:
+							restarted = true
+							return nil, apierror.Detail(codes.InvalidArgument, "INVALID_CURSOR", "fixture cursor expired", "retry", true)
+						default:
+							t.Errorf("unexpected fixture cursor %q", token)
+							return nil, errAssignedProjects
+						}
+					},
+				}
+				controller := &Controller{reader: reader, account: &accountDiscovery{reader: reader, template: Enrollment{
+					Address: environmentAddress(pollTestRow(1, 1).GetAddress()),
+				}}}
+				output := make(chan installationListing)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					controller.listNativeInstallation(ctx, pollTestInterval, output)
+				}()
+				first := <-output
+				cancel()
+				<-done
+				if first.err != nil || !restarted || first.validation {
+					t.Fatalf("unexpected completed listing at rollover: %+v", first)
+				}
+				if empty && len(first.targets) != 0 {
+					t.Fatal("targets from an expired cursor survived an empty replacement listing")
+				}
+				if !empty && (len(first.targets) != 1 || first.targets[0].address().EnvironmentID != pollTestRow(1, 1).GetAddress().GetEnvironmentId() ||
+					first.targets[0].version().Revision != 2) {
+					t.Fatalf("the replacement listing retained stale hints: %+v", first.targets)
+				}
+			})
+		})
+	}
+}
+
+func TestInstallationSchedulerAgesOrdinaryWithAnotherOrdinaryInFlight(t *testing.T) {
+	at := time.Now()
+	const healthy = 7
+	scheduler := installationScheduler{
+		targets: make(map[string]*queuedInstallationTarget), apps: make(map[installationApplication]bool),
+	}
+	var rows []targetCandidate
+	for i := 1; i <= healthy+2; i++ {
+		rows = append(rows, targetCandidate{summary: pollTestRow(i, 1)})
+	}
+	if err := scheduler.accept(at, rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, candidate := range rows[:healthy] {
+		target := scheduler.targets[candidate.address().EnvironmentID]
+		target.readyObservedAt = at.Add(-installationStatusRefresh)
+	}
+	scheduler.start(scheduler.targets[rows[healthy].address().EnvironmentID], at)
+	waiting := rows[healthy+1].address().EnvironmentID
+	type refreshAttempt struct {
+		target targetCandidate
+		end    time.Time
+	}
+	var active []refreshAttempt
+	for now := at; !now.After(at.Add(70 * time.Second)); now = now.Add(time.Second) {
+		pending := active[:0]
+		for _, refresh := range active {
+			if now.Before(refresh.end) {
+				pending = append(pending, refresh)
+			} else {
+				scheduler.finish(now, time.Second, installationAttempt{
+					hint: refresh.target, readyObservedAt: now.Add(-installationStatusRefresh),
+				})
+			}
+		}
+		active = pending
+		for len(scheduler.apps) < installationWorkers {
+			next, _ := scheduler.next(now)
+			if next == nil {
+				break
+			}
+			if next.hint.address().EnvironmentID == waiting {
+				return
+			}
+			scheduler.start(next, now)
+			active = append(active, refreshAttempt{target: next.hint, end: now.Add(22 * time.Second)})
+		}
+	}
+	t.Fatal("an already-running ordinary operation starved another independent application")
+}
+
+func TestInstallationRetryDoesNotUndercutConfiguredPolling(t *testing.T) {
+	for _, interval := range []time.Duration{time.Second, 30 * time.Second, time.Minute} {
+		at := time.Now()
+		scheduler := installationScheduler{
+			targets: make(map[string]*queuedInstallationTarget), apps: make(map[installationApplication]bool),
+		}
+		hint := targetCandidate{summary: pollTestRow(1, 1)}
+		if err := scheduler.accept(at, []targetCandidate{hint}); err != nil {
+			t.Fatal(err)
+		}
+		target := scheduler.targets[hint.address().EnvironmentID]
+		for range 8 {
+			scheduler.start(target, at)
+			scheduler.finish(at, interval, installationAttempt{hint: hint})
+			if delay := target.due.Sub(at); delay < interval || delay > max(interval, installationTargetRetryCap) {
+				t.Fatalf("poll interval %s yielded inappropriate retry delay %s", interval, delay)
+			}
+			at = target.due
+		}
+	}
+}
+
+func TestNativeInstallationRejectsConflictingEnvironmentOnLaterProjectPage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		token := "page-two"
+		reads := 0
+		reader := accountDiscoveryReader{
+			listProjects: func(context.Context, *ioriv1.ListAssignedProjectsRequest) (*ioriv1.ListAssignedProjectsResponse, error) {
+				return &ioriv1.ListAssignedProjectsResponse{ProjectIds: []string{"project"}}, nil
+			},
+			discoveryReader: discoveryReader{list: func(_ context.Context, req *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+				reads++
+				if req.GetPageToken() == "" {
+					return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{pollTestRow(1, 1)}, NextPageToken: &token}, nil
+				}
+				return &ioriv1.ListTargetsResponse{Targets: []*ioriv1.ControllerTargetSummary{pollTestRow(1, 2)}}, nil
+			}},
+		}
+		controller := &Controller{reader: reader, account: &accountDiscovery{reader: reader,
+			template: Enrollment{Address: environmentAddress(pollTestRow(1, 1).GetAddress())}}}
+		output := make(chan installationListing)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			controller.listNativeInstallation(ctx, pollTestInterval, output)
+		}()
+		first := <-output
+		cancel()
+		<-done
+		if !errors.Is(first.err, errAssignedProjects) || first.validation || reads != 2 {
+			t.Fatalf("conflicting duplicate was not rejected: %v across %d reads", first.err, reads)
+		}
+	})
 }

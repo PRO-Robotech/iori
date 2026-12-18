@@ -13,7 +13,9 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -30,9 +32,10 @@ func installationApplicationOf(address fenceproof.Address) installationApplicati
 }
 
 type installationListing struct {
-	targets []targetCandidate
-	events  []Event
-	err     error
+	targets    []targetCandidate
+	events     []Event
+	err        error
+	validation bool
 }
 
 type queuedInstallationTarget struct {
@@ -57,11 +60,11 @@ type installationWorkerEvent struct {
 }
 
 type installationScheduler struct {
-	targets         map[string]*queuedInstallationTarget
-	apps            map[installationApplication]bool
-	preparing       map[string]bool
-	sequence        uint64
-	runningOrdinary int
+	targets      map[string]*queuedInstallationTarget
+	apps         map[installationApplication]bool
+	preparing    map[string]bool
+	sequence     uint64
+	refreshTurns int
 }
 
 func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Duration, emit func(Event), observe func(error)) error {
@@ -95,13 +98,15 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 				scheduler.start(target, time.Now())
 				refresh := target.runningRefresh
 				workers.Go(func() {
+					taskCtx, stop := context.WithCancel(ctx)
+					defer stop()
 					send := func(event installationWorkerEvent) {
 						select {
 						case events <- event:
 						case <-ctx.Done():
 						}
 					}
-					result := c.runNativeTarget(ctx, interval, hint, refresh, func() {
+					result := c.runNativeTarget(taskCtx, interval, hint, refresh, func() {
 						if hint.summary.GetMode() == pendingMode {
 							send(installationWorkerEvent{preparedAccount: hint.address().AccountID})
 						}
@@ -133,11 +138,17 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 			for _, event := range listing.events {
 				emit(event)
 			}
+			if listing.validation {
+				if ctx.Err() == nil && (available || listing.err != nil) {
+					observe(listing.err)
+				}
+				break
+			}
 			if listing.err == nil {
 				listing.err = scheduler.accept(time.Now(), listing.targets)
 			}
 			available = listing.err == nil
-			if ctx.Err() == nil {
+			if listing.err != nil && ctx.Err() == nil {
 				observe(listing.err)
 			}
 		}
@@ -168,13 +179,26 @@ func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration
 	return result
 }
 
-// A complete listing validates account and project discovery independently of
-// enrollment. A target's policy, owner and native resources are checked only
-// by the worker responsible for that target and only while it can act.
+// Only a complete, live-validated discovery marks the installation ready.
+// Listed targets can be queued independently because each worker obtains and
+// checks its own current enrollment before attempting any effect.
 func (c *Controller) listNativeInstallation(ctx context.Context, interval time.Duration, output chan<- installationListing) {
-	account := &accountDiscovery{reader: c.account.reader, template: c.account.template}
 	var listing installationListing
 	seen := make(map[string]*ioriv1.ControllerTargetSummary)
+	reset := func() {
+		listing = installationListing{}
+		clear(seen)
+	}
+	account := &accountDiscovery{reader: c.account.reader, template: c.account.template, onCursorReset: reset, strictTargets: true}
+	var refreshAt time.Time
+	send := func(result installationListing) bool {
+		select {
+		case output <- result:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
 	for ctx.Err() == nil {
 		err := c.walkTargets(ctx, account, func(candidate targetCandidate) error {
 			address := candidate.address()
@@ -217,18 +241,90 @@ func (c *Controller) listNativeInstallation(ctx context.Context, interval time.D
 		}
 		if listing.err != nil {
 			account.scan, account.ready = projectScan{}, false
+			refreshAt = time.Time{}
 		}
-		select {
-		case output <- listing:
-		case <-ctx.Done():
+		if !send(listing) {
 			return
 		}
-		listing = installationListing{}
-		clear(seen)
+		if listing.err == nil && !time.Now().Before(refreshAt) {
+			validation := c.validateNativeListing(ctx, listing.targets)
+			if !send(validation) {
+				return
+			}
+			if validation.err == nil {
+				refreshAt = time.Now().Add(installationDiscoveryRefresh)
+			}
+		}
+		reset()
 		if !waitForPoll(ctx, interval) {
 			return
 		}
 	}
+}
+
+func (c *Controller) validateNativeListing(ctx context.Context, targets []targetCandidate) installationListing {
+	result := installationListing{validation: true}
+	for _, candidate := range targets {
+		if err := ctx.Err(); err != nil {
+			result.err = err
+			return result
+		}
+		if err := c.confirmNativeDiscovery(ctx, candidate); err != nil {
+			result.err = err
+			result.events = []Event{candidate.failure(err)}
+			return result
+		}
+	}
+	result.err = ctx.Err()
+	return result
+}
+
+func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targetCandidate) error {
+	if !candidate.foreign {
+		live, err := c.readTarget(ctx, candidate.enrollment)
+		if err != nil {
+			return err
+		}
+		if !proto.Equal(candidate.summary, live.target.GetTarget()) {
+			return errTargetChanged
+		}
+		return c.recheck(ctx, candidate.enrollment, live)
+	}
+	enrollment, live, ready, err := c.readInstallationCandidate(ctx, candidate.address(), candidate.summary)
+	if err != nil {
+		return err
+	}
+	if live.mode == pendingMode {
+		// Verify the pending authority without provisioning the shared
+		// Namespace or ServiceAccount from a discovery goroutine.
+		return c.recheck(ctx, enrollment, live)
+	}
+	if !ready || c.account.workloadFactory == nil {
+		return errInstallationEnrollment
+	}
+	enrollment, err = c.bindInstallationWorkload(ctx, enrollment, live)
+	if err != nil {
+		return err
+	}
+	if enrollment.releaseInstallationOwner != nil {
+		defer enrollment.releaseInstallationOwner()
+	}
+	owner := enrollment.Owners[0]
+	receipt, err := ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
+		workloadfence.Pair{Generation: live.pair.Generation, Revision: live.pair.Revision, TargetsDigest: live.pair.Digest})
+	if err != nil {
+		return err
+	}
+	request := action("read-slot", live.pair)
+	request.ComponentID = owner.OrdinaryWorkloadComponentID
+	identity, err := ownerCall[ownercontrol.WorkloadSlotIdentity](ctx, owner, request, "slot")
+	if err != nil {
+		return err
+	}
+	if identity != ownercontrol.WorkloadSlotIdentity(receipt.Object) {
+		return errOwnerResponse
+	}
+	return c.recheck(ctx, enrollment, live)
 }
 
 func (s *installationScheduler) accept(now time.Time, candidates []targetCandidate) error {
@@ -306,10 +402,11 @@ func (s *installationScheduler) next(now time.Time) (*queuedInstallationTarget, 
 			ordinary = target
 		}
 	}
+	agedOrdinary := ordinary != nil && now.Sub(ordinary.due) >= installationStatusRefresh
 	if refresh != nil {
-		// Keep an ordinary turn available if updates have been queued for
-		// a full refresh interval. The remaining slots still serve refresh.
-		if ordinary != nil && s.runningOrdinary == 0 && now.Sub(ordinary.due) >= installationStatusRefresh {
+		// Once ordinary work has aged, allow at most two refresh departures
+		// between its turns, even while another ordinary job is in flight.
+		if agedOrdinary && s.refreshTurns >= 2 {
 			return ordinary, time.Time{}
 		}
 		return refresh, time.Time{}
@@ -317,7 +414,7 @@ func (s *installationScheduler) next(now time.Time) (*queuedInstallationTarget, 
 	// Keep one slot free for an approaching refresh when all other workers
 	// are already handling new or failed targets. Once a report has expired,
 	// that target joins the ordinary age-ordered queue.
-	if ordinary != nil && len(s.apps) == installationWorkers-1 && !futureRefresh.IsZero() {
+	if ordinary != nil && !agedOrdinary && len(s.apps) == installationWorkers-1 && !futureRefresh.IsZero() {
 		return nil, next
 	}
 	return ordinary, next
@@ -334,8 +431,10 @@ func (s *installationScheduler) start(target *queuedInstallationTarget, now time
 	}
 	target.running = true
 	target.runningRefresh = target.refreshing(now)
-	if !target.runningRefresh {
-		s.runningOrdinary++
+	if target.runningRefresh {
+		s.refreshTurns = min(s.refreshTurns+1, 2)
+	} else {
+		s.refreshTurns = 0
 	}
 }
 
@@ -343,9 +442,6 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 	address := attempt.hint.address()
 	delete(s.apps, installationApplicationOf(address))
 	target := s.targets[address.EnvironmentID]
-	if !target.runningRefresh {
-		s.runningOrdinary--
-	}
 	target.running = false
 	if !target.listed {
 		delete(s.targets, address.EnvironmentID)
@@ -363,9 +459,11 @@ func (s *installationScheduler) finish(now time.Time, interval time.Duration, at
 
 	// A terminal or temporarily unavailable target can retry at its own
 	// cadence without keeping an effects worker or jumping ahead of peers.
-	delay := min(interval, installationTargetRetryCap)
-	for range target.retries {
-		delay = min(2*delay, installationTargetRetryCap)
+	delay := interval
+	if delay < installationTargetRetryCap {
+		for range target.retries {
+			delay = min(2*delay, installationTargetRetryCap)
+		}
 	}
 	target.retries = min(target.retries+1, 4)
 	target.due = now.Add(delay)

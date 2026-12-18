@@ -9,6 +9,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,10 +20,12 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-func TestNativeInstallationReadinessDistinguishesTargetAndListingFailures(t *testing.T) {
+func TestNativeInstallationDiscoveryRequiresAvailableActiveTargets(t *testing.T) {
 	f := newInstallationWorkloadFixture(t)
 	f.open()
 	f.poll(nil)
@@ -29,51 +34,117 @@ func TestNativeInstallationReadinessDistinguishesTargetAndListingFailures(t *tes
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		started := time.Now()
-		targetUnavailable := status.Error(codes.Unavailable, "fixture target exchange unavailable")
-		listUnavailable := errors.New("fixture assignment listing unavailable")
-		list := f.reader.list
-		f.reader.list = func(ctx context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
-			if time.Since(started) == 2*time.Second {
-				return nil, listUnavailable
-			}
-			return list(ctx, request)
-		}
+		targetUnavailable := status.Error(codes.Unavailable, "fixture active target exchange unavailable")
 		f.reader.get = func(context.Context, string) (*ioriv1.ControllerTarget, error) {
 			return nil, targetUnavailable
 		}
-		var successful []time.Duration
-		var failures []time.Duration
-		perTarget := 0
-		if err := f.controller.RunInstallation(ctx, pollTestInterval, func(event Event) {
-			if event.Err == targetUnavailable {
-				perTarget++
-			} else if event.Err != listUnavailable {
-				t.Errorf("unexpected target diagnostic: %v", event.Err)
+		var failed int
+		if err := f.controller.RunInstallation(ctx, pollTestInterval, func(Event) {}, func(err error) {
+			if err != targetUnavailable {
+				t.Errorf("accepted an unverified active target: %v", err)
 			}
-		}, func(err error) {
-			switch err {
-			case nil:
-				successful = append(successful, time.Since(started))
-				if time.Since(started) == 3*time.Second {
-					cancel()
-				}
-			case listUnavailable:
-				failures = append(failures, time.Since(started))
-			default:
-				t.Errorf("unexpected discovery failure: %v", err)
-			}
+			failed++
+			cancel()
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(successful, []time.Duration{0, time.Second, 3 * time.Second}) ||
-			!slices.Equal(failures, []time.Duration{2 * time.Second}) || perTarget < 1 {
-			t.Fatalf("complete scans %v, discovery failures %v, target retries %d", successful, failures, perTarget)
+		if failed != 1 {
+			t.Fatalf("expected an unavailable discovery, got %d events", failed)
 		}
 	})
 	if f.builds != builds || f.releases != releases || f.provisions != provisions || f.posts.Load() != 1 {
 		t.Fatal("an unavailable target reached its installed owner or native creation")
 	}
+}
+
+func TestNativeInstallationDiscoveryRequiresExactActiveOwnerReadback(t *testing.T) {
+	f := newInstallationWorkloadFixture(t)
+	f.open()
+	f.poll(nil)
+	f.open()
+	candidate := targetCandidate{summary: proto.CloneOf(f.live.GetTarget()), foreign: true}
+	if err := f.controller.confirmNativeDiscovery(t.Context(), candidate); err != nil {
+		t.Fatalf("exact active owner did not confirm discovery: %v", err)
+	}
+	var ownerReads int
+	f.factory.Build = func(ctx context.Context, scope ownercontrol.Scope, component string,
+		identity kubeobserve.ProfileIdentityQuery,
+	) (InstallationWorkloadEnrollment, error) {
+		prepared, err := f.build(ctx, scope, component, identity)
+		if err != nil {
+			return prepared, err
+		}
+		prepared.Owner.Transport = installationOwnerTestTransport(func(context.Context, []byte) ([]byte, int, error) {
+			ownerReads++
+			return nil, 503, nil
+		})
+		return prepared, nil
+	}
+	f.open()
+	if err := f.controller.confirmNativeDiscovery(t.Context(), candidate); err == nil || !strings.Contains(err.Error(), "HTTP 503") || ownerReads != 1 {
+		t.Fatalf("successful GetTarget without checked owner evidence was considered ready: %v, reads=%d", err, ownerReads)
+	}
+}
+
+func TestNativeInstallationDiscoveryIsolatesEffect503AndRechecksRevocation(t *testing.T) {
+	f := newInstallationWorkloadFixture(t)
+	f.open()
+	f.poll(nil)
+
+	var effects atomic.Int32
+	f.open()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		started := time.Now()
+		revoked := status.Error(codes.PermissionDenied, "fixture active target authorization revoked")
+		var mu sync.Mutex
+		var discovery context.Context
+		workerReads := make(map[context.Context]int)
+		list := f.reader.list
+		f.reader.list = func(ctx context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+			mu.Lock()
+			discovery = ctx
+			mu.Unlock()
+			return list(ctx, request)
+		}
+		f.reader.get = func(ctx context.Context, _ string) (*ioriv1.ControllerTarget, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if ctx == discovery {
+				if time.Since(started) >= installationDiscoveryRefresh {
+					return nil, revoked
+				}
+			} else {
+				workerReads[ctx]++
+				if workerReads[ctx] == 3 {
+					// Enrollment read and recheck succeeded. Fail the
+					// effect's independent current-target check.
+					effects.Add(1)
+					return nil, status.Error(codes.Unavailable, "fixture effect preflight 503")
+				}
+			}
+			return proto.CloneOf(f.live), nil
+		}
+		var ready, unready []time.Duration
+		if err := f.controller.RunInstallation(ctx, pollTestInterval, func(Event) {}, func(err error) {
+			switch err {
+			case nil:
+				ready = append(ready, time.Since(started))
+			case revoked:
+				unready = append(unready, time.Since(started))
+				cancel()
+			default:
+				t.Errorf("target effect poisoned discovery: %v", err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(ready, []time.Duration{0}) || !slices.Equal(unready, []time.Duration{installationDiscoveryRefresh}) ||
+			effects.Load() < 1 {
+			t.Fatalf("readiness %v, failed discovery %v, target 503 calls %d", ready, unready, effects.Load())
+		}
+	})
 }
 
 func TestInstallationReadinessSerializesPendingIdentityProvisioning(t *testing.T) {

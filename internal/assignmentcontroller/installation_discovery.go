@@ -64,41 +64,52 @@ func NewForInstallation(reader AccountReader, reporter Reporter, journal *Journa
 	return c, nil
 }
 
-func (c *Controller) discoverInstallationTarget(ctx context.Context, address fenceproof.Address,
+func (c *Controller) readInstallationCandidate(ctx context.Context, address fenceproof.Address,
 	candidate *ioriv1.ControllerTargetSummary,
-) (Enrollment, bool, error) {
+) (Enrollment, snapshot, bool, error) {
 	template := c.account.template
 	controllerID, home := c.account.installation.BoundController()
 	if controllerID != template.Owners[0].ControllerID || home != template.Address.AccountID ||
 		address.AccountID == home || !jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
 		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
-		return Enrollment{}, false, errInstallationEnrollment
+		return Enrollment{}, snapshot{}, false, errInstallationEnrollment
 	}
 	enrollment := bindProjectTemplate(template, address)
 	live, err := c.readTarget(ctx, enrollment)
 	if err != nil {
-		return Enrollment{}, false, err
+		return Enrollment{}, snapshot{}, false, err
 	}
 	if live.pair.Generation != 1 || !proto.Equal(candidate, live.target.GetTarget()) || installationHasRetirements(live.target) {
-		return Enrollment{}, false, errTargetChanged
+		return Enrollment{}, snapshot{}, false, errTargetChanged
 	}
 	_, normalized, err := enrolledRevisionSpec(live.target, enrollment, live.mode)
 	if err != nil {
-		return Enrollment{}, false, err
+		return Enrollment{}, snapshot{}, false, err
 	}
 	if normalized == nil {
 		// A first assignment can be visible while its first spec is still absent.
 		if live.mode != pendingMode {
-			return Enrollment{}, false, errTargetChanged
+			return Enrollment{}, snapshot{}, false, errTargetChanged
 		}
-		return Enrollment{}, false, nil
+		return enrollment, live, false, nil
 	}
 	owner := enrollment.Owners[0]
 	components := normalized.Spec.GetComponents()
 	if len(components) != 1 || components[0].GetComponentId() != owner.OrdinaryWorkloadComponentID ||
 		components[0].GetRoute() != nil || (components[0].GetKind() != "web" && components[0].GetKind() != "worker") {
-		return Enrollment{}, false, errInstallationEnrollment
+		return Enrollment{}, snapshot{}, false, errInstallationEnrollment
 	}
+	return enrollment, live, true, nil
+}
+
+func (c *Controller) discoverInstallationTarget(ctx context.Context, address fenceproof.Address,
+	candidate *ioriv1.ControllerTargetSummary,
+) (Enrollment, bool, error) {
+	enrollment, live, ready, err := c.readInstallationCandidate(ctx, address, candidate)
+	if err != nil || !ready {
+		return Enrollment{}, false, err
+	}
+	owner := enrollment.Owners[0]
 	if c.account.workloadFactory != nil {
 		bound, err := c.bindInstallationWorkload(ctx, enrollment, live)
 		return bound, err == nil, err

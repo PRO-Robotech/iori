@@ -37,6 +37,8 @@ type accountDiscovery struct {
 	mu              sync.Mutex
 	scan            projectScan
 	ready           bool
+	onCursorReset   func()
+	strictTargets   bool
 }
 
 type projectScan struct {
@@ -86,6 +88,9 @@ func (c *Controller) visitAssignedProjects(ctx context.Context, account *account
 			account.ready = false
 			if scan.token != "" && !resetExpired && expiredProjectCursor(err) {
 				account.scan, resetExpired = projectScan{}, true
+				if account.onCursorReset != nil {
+					account.onCursorReset()
+				}
 				continue
 			}
 			onError(Event{Address: account.template.Address, Err: err})
@@ -134,7 +139,7 @@ func (c *Controller) visitAssignedProjectPage(ctx context.Context, account *acco
 			return ctx.Err()
 		}
 		scope := fenceproof.Address{AccountID: account.template.Address.AccountID, ProjectID: projectID}
-		c.visitProjectTargets(ctx, scope, projectTargets{template: &account.template}, visit, func(event Event) {
+		c.visitProjectTargets(ctx, scope, projectTargets{template: &account.template, strictListing: account.strictTargets}, visit, func(event Event) {
 			scan.failed, account.ready = true, false
 			onError(event)
 		})

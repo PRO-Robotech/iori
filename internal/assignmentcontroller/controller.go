@@ -290,8 +290,9 @@ func (c *Controller) reconcileTarget(ctx context.Context, enrollment Enrollment,
 }
 
 type projectTargets struct {
-	explicit map[string]Enrollment
-	template *Enrollment
+	explicit      map[string]Enrollment
+	template      *Enrollment
+	strictListing bool
 }
 
 type targetCandidate struct {
@@ -360,7 +361,7 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 	visit func(targetCandidate) error, onError func(Event),
 ) {
 	var token *string
-	seen := make(map[string]bool)
+	seen := make(map[string]*ioriv1.ControllerTargetSummary)
 	seenTokens := make(map[string]bool)
 	for ctx.Err() == nil {
 		page, err := c.reader.ListTargets(ctx, &ioriv1.ListTargetsRequest{ProjectId: scope.ProjectID, PageToken: token})
@@ -379,7 +380,15 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 		matchedAccount := false
 		for _, candidate := range page.GetTargets() {
 			address := environmentAddress(candidate.GetAddress())
-			if address.ProjectID != scope.ProjectID || seen[address.EnvironmentID] || ctx.Err() != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			previous := seen[address.EnvironmentID]
+			if enrolled.strictListing && (address.ProjectID != scope.ProjectID || (previous != nil && !proto.Equal(previous, candidate))) {
+				onError(Event{Address: scope, Err: errAssignedProjects})
+				return
+			}
+			if address.ProjectID != scope.ProjectID || previous != nil {
 				continue
 			}
 			if address.AccountID != scope.AccountID {
@@ -392,7 +401,7 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 					onError(discovered.failure(err))
 					continue
 				}
-				seen[address.EnvironmentID] = true
+				seen[address.EnvironmentID] = candidate
 				continue
 			}
 			matchedAccount = true
@@ -413,7 +422,7 @@ func (c *Controller) visitProjectTargets(ctx context.Context, scope fenceproof.A
 			} else {
 				continue
 			}
-			seen[address.EnvironmentID] = true
+			seen[address.EnvironmentID] = candidate
 			discovered := targetCandidate{listedAt: listedAt, enrollment: enrollment, summary: candidate}
 			if err := visit(discovered); err != nil {
 				onError(discovered.failure(err))
