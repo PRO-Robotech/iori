@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"google.golang.org/grpc/codes"
@@ -115,15 +116,16 @@ func TestEmptyReferenceCatalogsPreserveSpecAndDatabaseOfferAdmission(t *testing.
 	iam := &emptyCatalogIAM{}
 	keys, cursors, vaultKeys, _, _ := runtimeKeys(t)
 	owners := runtimeOwners{}
-	offer, err := databaseRequestOffers([]DatabaseRequestOffer{{
-		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
-		EnvironmentID: address.EnvironmentID, Class: spec.DatabaseClassPostgresSmall,
-	}})
-	if err != nil {
-		t.Fatal(err)
-	}
 	rules := service.SpecRules{CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, SelectWriteVersion: spec.WriteVersion,
-		OffersDatabase: func(address store.Address, class string) bool { return iam.allowOffer && offer(address, class) }}
+		OffersDatabase: func(_ context.Context, _ access.Actor, observed store.Address, rpc, class string) (time.Time, error) {
+			if !iam.allowOffer {
+				return time.Time{}, nil
+			}
+			if observed != address || rpc != ioriv1.EnvironmentService_ValidateSpec_FullMethodName || class != spec.DatabaseClassPostgresSmall {
+				t.Fatal("offer was requested for a different Environment, RPC or class")
+			}
+			return time.Now().Add(time.Second), nil
+		}}
 	svc, err := service.New(repository, iam, owners, owners, keys, rules)
 	if err != nil {
 		t.Fatal(err)
@@ -159,9 +161,9 @@ func TestEmptyReferenceCatalogsPreserveSpecAndDatabaseOfferAdmission(t *testing.
 		{name: "database reference", binding: "database", code: codes.Unavailable, source: apierror.SourceDatabaseResolver},
 		{name: "local config", binding: "config", code: codes.OK, vaultReads: 1},
 		{name: "local secret", binding: "secret", code: codes.OK, vaultReads: 1},
-		{name: "unoffered database order", order: true, code: codes.PermissionDenied},
+		{name: "unoffered database order", order: true, code: codes.PermissionDenied, orderChecks: 1},
 		{name: "database order without permission", order: true, offer: true, denyIAM: true, code: codes.PermissionDenied, orderChecks: 1},
-		{name: "offered and allowed database order", order: true, offer: true, code: codes.OK, orderChecks: 1},
+		{name: "offered and allowed database order", order: true, offer: true, code: codes.OK, orderChecks: 2},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var declaration ioriv1.ApplicationSpec

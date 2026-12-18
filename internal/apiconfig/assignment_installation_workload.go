@@ -60,6 +60,7 @@ type loadedAssignmentInstallationWorkload struct {
 	tokenScope           installationKubernetesTokenScope
 	updates              *nativeUpdateRegistry
 	materialCreates      *nativeadmission.MaterialCreateRegistry
+	managedHTTPSRuntime  *assignmentManagedHTTPSRuntime
 	deploymentCredential kubeobserve.CredentialProvider
 	effectCredential     kubeobserve.CredentialProvider
 	federationCredential kubeobserve.CredentialProvider
@@ -145,6 +146,11 @@ func (cfg assignmentControllerConfig) loadInstallationWorkload(ctx context.Conte
 	// rotation. The status endpoints are validated separately.
 	creationProfile := profile
 	creationProfile.OrdinaryStatus = nil
+	if creationProfile.NativeAdmission != nil {
+		nativeAdmission := *creationProfile.NativeAdmission
+		nativeAdmission.ManagedHTTPS = nil
+		creationProfile.NativeAdmission = &nativeAdmission
+	}
 	material, err := json.Marshal(struct {
 		Owner      controllerEndpointPin
 		Native     assignmentControllerInstallationWorkload

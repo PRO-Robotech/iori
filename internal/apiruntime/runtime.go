@@ -27,14 +27,12 @@ import (
 	"github.com/PRO-Robotech/iori/internal/cliportal"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/ingresslogs"
-	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/maintenancehttp"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/regproof"
 	"github.com/PRO-Robotech/iori/internal/service"
-	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
@@ -130,42 +128,21 @@ type Config struct {
 	ScopedObservationSlots   []apigrpc.ScopedObservationSlot
 	ScopedObservationGuards  []apiserver.ScopedObservationGuard
 	ProjectionMetadataSlots  []apiserver.ProjectionMetadataSlot
-	DatabaseRequests         []DatabaseRequestOffer
+	DatabaseRequests         []DatabaseRequestOffer // Retained to read earlier installation files.
 }
 
 // CLILoginOpener assembles the optional login bridge with the admitted ordinary
 // writer pool. The returned close function releases its authentication clients.
 type CLILoginOpener func(context.Context, *pgxpool.Pool, store.WALAuthority) (*cliportal.PublicLogin, func() error, error)
 
-// DatabaseRequestOffer advertises one installed class in one exact Environment.
+// DatabaseRequestOffer is accepted from earlier configurations. Only a fresh
+// decision from the installed database owner can authorize a new order.
 type DatabaseRequestOffer struct {
 	AccountID     string `json:"accountId"`
 	ProjectID     string `json:"projectId"`
 	ApplicationID string `json:"applicationId"`
 	EnvironmentID string `json:"environmentId"`
 	Class         string `json:"class"`
-}
-
-func databaseRequestOffers(configured []DatabaseRequestOffer) (func(store.Address, string) bool, error) {
-	offers := make(map[DatabaseRequestOffer]struct{}, len(configured))
-	for _, entry := range configured {
-		if !jwsv1.ValidID(entry.AccountID) || !jwsv1.ValidID(entry.ProjectID) ||
-			!jwsv1.ValidApplicationID(entry.ApplicationID) || !jwsv1.ValidEnvironmentID(entry.EnvironmentID) ||
-			entry.Class != spec.DatabaseClassPostgresSmall {
-			return nil, errors.New("database offers require an exact environment and supported class")
-		}
-		if _, duplicate := offers[entry]; duplicate {
-			return nil, errors.New("duplicate database offer")
-		}
-		offers[entry] = struct{}{}
-	}
-	return func(address store.Address, class string) bool {
-		_, offered := offers[DatabaseRequestOffer{
-			AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID, EnvironmentID: address.EnvironmentID,
-			Class: class,
-		}]
-		return offered
-	}, nil
 }
 
 // TrustedBuildTransitionConfig separates physical owner proof keys and the

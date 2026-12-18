@@ -1,0 +1,540 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package workloadfederation
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
+	"github.com/PRO-Robotech/iori/internal/deploymentrender"
+	"github.com/PRO-Robotech/iori/internal/effectreadback"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/podshape"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
+	"github.com/PRO-Robotech/iori/internal/vaultgrant"
+	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/vaultpath"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
+	"github.com/PRO-Robotech/iori/internal/workloadgrant"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
+)
+
+const databaseDeliveryValue = "synthetic-postgresql-dsn"
+
+type databaseDeliveryPod struct {
+	binding PodBinding
+	auditID string
+	request workloaddelivery.PrepareRequest
+}
+
+type databaseGuardObservation struct{}
+
+type databaseDeliveryAuthority struct{ dynamicPrepareTokenAuthority }
+
+func (databaseDeliveryAuthority) Check(context.Context, access.Actor, string, string) (bool, error) {
+	return false, ErrApprovalUnavailable
+}
+
+func TestDatabaseDeliveryForTwoPodsWithOneServiceAccount(t *testing.T) {
+	fixture := newProvenanceFixture(t)
+	ref := workloaddelivery.Reference{Path: "provider/db/data/orders/notes", Version: "17"}
+	other := workloaddelivery.Reference{Path: "provider/db/data/orders/neighbor", Version: ref.Version}
+	const fileName = "database-url.json"
+	setDatabaseDeliveryPlan(t, fixture, ref, fileName)
+	var vaultReads atomic.Int32
+	bao := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		vaultReads.Add(1)
+		if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/"+ref.Path+"?version="+ref.Version ||
+			r.Header.Get(vaultpath.NamespaceHeader) != "site-a" || r.Header.Get("X-Vault-Inline-Auth-Path") != "auth/kaname/login" {
+			t.Error("OpenBao received a read outside the authorized database path, version or login")
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"data":{"metadata":{"version":17,"destroyed":false,"deletion_time":""},"data":{"dsn":%q,"ca":"unselected"}}}`, databaseDeliveryValue)
+	}))
+	t.Cleanup(bao.Close)
+	primary := vaultkv.Endpoint{Origin: bao.URL, Namespace: "site-a", KVMount: "iori", AuthMode: vaultkv.AuthProtectedOAuth}
+	endpoint := primary
+	endpoint.KVMount = "provider/db"
+	const serviceAccount, clientID = "sva0123456789abcdefg", "soc0123456789abcdefg"
+	const audience = "urn:vault:workload"
+	fixture.target.LiveWorkloadIdentity = &ioriv1.LiveWorkloadIdentity{
+		ClusterId: fixture.plan.ClusterID, ServiceAccountId: serviceAccount, ClientId: clientID,
+		Audience: audience, ExpiresAt: timestamppb.New(time.Now().Add(time.Minute)),
+	}
+	actor := access.Actor{SubjectID: "service_account:" + serviceAccount, ClientID: clientID,
+		AccountID: fixture.key.Address.AccountID, ExpiresAt: time.Now().Add(time.Minute)}
+	authority := dynamicPrepareTokenAuthority{deliveryTestAuthority{actor: actor, revoked: new(atomic.Bool)}, audience}
+	var grantActive, revokeDuringGuard atomic.Bool
+	grantActive.Store(true)
+	observations := make(chan bool, 20)
+	projection := workloadProjectionSourceFunc(func(ctx context.Context, query WorkloadProjectionQuery) (*WorkloadProjection, error) {
+		if query.Vault != primary || query.ServiceAccountID != serviceAccount || query.ClientID != clientID ||
+			query.Scope.ApplicationID != fixture.key.Address.ApplicationID || query.Scope.EnvironmentID != fixture.key.Address.EnvironmentID ||
+			query.Scope.ServiceAccountUID != fixture.serviceAccountUID || query.Scope.Revision != "11" || query.ACLDigest != fixture.plan.ACLDigest {
+			t.Error("the workload changed its shared ServiceAccount, plan or environment in the ACL check")
+			return nil, ErrApprovalUnavailable
+		}
+		allowed := grantActive.Load()
+		if ctx.Value(databaseGuardObservation{}) != nil {
+			observations <- allowed
+			if revokeDuringGuard.CompareAndSwap(true, false) {
+				grantActive.Store(false)
+			}
+		}
+		if !allowed {
+			return nil, nil
+		}
+		return &WorkloadProjection{Query: query, Expected: fixture.projection, Applied: fixture.projection}, nil
+	})
+	observer, pods, claims := newDatabaseDeliveryObserver(t, fixture, primary, serviceAccount, clientID, projection)
+	t.Cleanup(observer.CloseIdleConnections)
+	var reviews, exchanges atomic.Int32
+	reviewer := newDatabaseDeliveryTokenReviewer(t, claims, &reviews)
+	oauth := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		exchanges.Add(1)
+		if r.Method != http.MethodPost || r.URL.Path != tokenEndpoint || r.ParseForm() != nil ||
+			(r.Form.Get("assertion") != string(pods[0].request.FederationAssertion) && r.Form.Get("assertion") != string(pods[1].request.FederationAssertion)) {
+			t.Error("the OAuth exchange received an assertion outside the two reviewed Pods")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token":%q,"token_type":"Bearer","expires_in":30,"scope":""}`, deliveryBearer)
+	}))
+	t.Cleanup(oauth.Close)
+	token, err := NewTokenClient(TokenConfig{Origin: oauth.URL, Audience: audience, RootCAs: databaseDeliveryRoots(oauth), Timeout: time.Second}, authority)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proofs := make(chan workloadgrant.Request, 10)
+	route, attempts := newDatabaseDeliveryGuard(t, fixture, endpoint, observer, authority, databaseDeliveryRoots(bao), proofs)
+	handler, err := NewDynamicPrepareHandler(DynamicPrepareConfig{
+		InstallationID: fixture.key.InstallationID, ClusterID: fixture.plan.ClusterID,
+		ProfileTokenAudience: fixture.plan.DirectDelivery.SubjectTokenAudience, FederationTokenAudience: authority.Issuer(),
+		Reviewer: reviewer, Routes: []ProtectedReadRoute{route},
+		Resolve: func(_ context.Context, pod PodBinding, query ApprovalQuery) (ResolvedDeploymentDelivery, error) {
+			for _, placed := range pods {
+				if pod == placed.binding && query == placed.request.Pod {
+					return ResolvedDeploymentDelivery{Observer: observer, Token: token}, nil
+				}
+			}
+			t.Error("scope resolution accepted a Pod outside the two approved replicas")
+			return ResolvedDeploymentDelivery{}, ErrApprovalDenied
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var first, last workloadgrant.Request
+	for i, pod := range pods {
+		response := databaseDeliveryPrepare(t, handler, pod.request)
+		var reply workloaddelivery.PrepareResponse
+		if response.Code != http.StatusOK || !jwsv1.DecodeCanonical(response.Body.Bytes(), &reply) ||
+			reply.Pod != pod.request.Pod || reply.AttemptID != pod.request.AttemptID ||
+			!slices.Equal(reply.Values, []workloaddelivery.PreparedValue{{FileName: fileName, Version: ref.Version, Value: databaseDeliveryValue}}) {
+			t.Fatalf("replica %d did not receive its exact database value, HTTP %d", i+1, response.Code)
+		}
+		select {
+		case last = <-proofs:
+		default:
+			t.Fatal("native Guard did not verify the signed database proof")
+		}
+		if last.Approval.Query != pod.request.Pod || last.Approval.AuditID != pod.auditID || last.Reference != ref ||
+			last.Approval.ServiceAccountID != serviceAccount || last.Approval.ClientID != clientID ||
+			last.Approval.Scope.ServiceAccountUID != pod.binding.ServiceAccountUID || !slices.Equal(last.Keys, []string{"dsn"}) {
+			t.Fatal("database proof changed the Pod evidence, shared principal or exact database coordinates")
+		}
+		if i == 0 {
+			first = last
+		}
+	}
+	if first.Approval.Query.PodUID == last.Approval.Query.PodUID || first.Approval.AuditID == last.Approval.AuditID ||
+		first.AttemptID == last.AttemptID || first.Approval.Scope != last.Approval.Scope ||
+		first.Approval.Projection != last.Approval.Projection || first.Approval.RootControllerUID != last.Approval.RootControllerUID ||
+		reviews.Load() != 4 || exchanges.Load() != 2 || vaultReads.Load() != 2 || attempts.count() != 2 {
+		t.Fatal("the replicas did not use independent proofs and one shared enrollment and projection")
+	}
+	for range 4 {
+		if allowed := receiveDatabaseObservation(t, observations); !allowed {
+			t.Fatal("the installed database projection denied an approved replica")
+		}
+	}
+
+	t.Run("foreign UID with the original Pod name", func(t *testing.T) {
+		wrong := pods[0].request
+		wrong.Pod.PodUID = pods[1].binding.PodUID
+		response := databaseDeliveryPrepare(t, handler, wrong)
+		assertDatabaseValueWithheld(t, response, http.StatusForbidden)
+		if reviews.Load() != 4 || exchanges.Load() != 2 || len(proofs) != 0 || vaultReads.Load() != 2 {
+			t.Fatal("a foreign Pod UID advanced beyond the projected assertion locator")
+		}
+	})
+	t.Run("other Pod federation assertion under the same ServiceAccount", func(t *testing.T) {
+		mixed := pods[0].request
+		mixed.FederationAssertion = pods[1].request.FederationAssertion
+		response := databaseDeliveryPrepare(t, handler, mixed)
+		assertDatabaseValueWithheld(t, response, http.StatusForbidden)
+		if reviews.Load() != 6 || exchanges.Load() != 2 || len(proofs) != 0 || vaultReads.Load() != 2 {
+			t.Fatal("mixed Pod assertions advanced beyond the TokenReview boundary")
+		}
+	})
+	deniedByPlan := func(t *testing.T, request workloadgrant.Request, attemptID string) {
+		t.Helper()
+		now := time.Now().Truncate(time.Millisecond)
+		request.AttemptID, request.StartedAt, request.Deadline = attemptID, now, now.Add(2*time.Second)
+		proof, err := route.Signer.SignObservation(now, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, err := route.Client.DispatchNativeWorkload(t.Context(), request, proof, []byte(deliveryBearer), route.Signer)
+		if err == nil || values != nil || vaultReads.Load() != 2 || attempts.count() != 2 {
+			t.Fatal("the Guard used a proof without the exact Pod evidence and sealed database reference")
+		}
+		select {
+		case observed := <-proofs:
+			if observed.Reference != request.Reference || observed.Approval != request.Approval {
+				t.Fatal("the mismatched proof did not reach the Guard's exact-plan check")
+			}
+		default:
+			t.Fatal("the signed mismatch did not reach the Guard")
+		}
+		if !receiveDatabaseObservation(t, observations) || !receiveDatabaseObservation(t, observations) {
+			t.Fatal("the mismatch should be denied with the shared grant still active")
+		}
+	}
+	t.Run("signed proof reusing the other Pod CREATE evidence", func(t *testing.T) {
+		request := last
+		request.Approval.AuditID = first.Approval.AuditID
+		deniedByPlan(t, request, brokerUID("e"))
+	})
+	t.Run("signed proof for a neighboring source", func(t *testing.T) {
+		request := last
+		request.Reference = other
+		deniedByPlan(t, request, brokerUID("0"))
+	})
+	t.Run("database grant revoked between Guard observations", func(t *testing.T) {
+		revokeDuringGuard.Store(true)
+		response := databaseDeliveryPrepare(t, handler, pods[1].request)
+		assertDatabaseValueWithheld(t, response, http.StatusServiceUnavailable)
+		opening := receiveDatabaseObservation(t, observations)
+		closing := receiveDatabaseObservation(t, observations)
+		if !opening || closing || len(observations) != 0 || exchanges.Load() != 3 || vaultReads.Load() != 2 || attempts.count() != 2 {
+			t.Fatal("revocation did not stop delivery between ACL readback and the Guard challenge")
+		}
+	})
+}
+
+func setDatabaseDeliveryPlan(t *testing.T, fixture *provenanceFixture, ref workloaddelivery.Reference, fileName string) {
+	t.Helper()
+	address := fixture.key.Address
+	const order = "notes"
+	const version = "initial-1760000000123456"
+	const slot = "DATABASE_URL"
+	source := databaseidentity.SourceID(fixture.key.InstallationID, address.AccountID, address.ProjectID, address.ApplicationID, address.EnvironmentID, order)
+	decl := fixture.target.Current.Spec
+	decl.SchemaVersion = "2"
+	decl.DatabaseRequests = []*ioriv1.DatabaseRequest{{Id: order, Class: spec.DatabaseClassPostgresSmall}}
+	decl.Components[0].Replicas = proto.Int32(2)
+	decl.Components[0].Bindings = []*ioriv1.EnvBinding{{Kind: "database", EnvName: slot, Key: "dsn",
+		Ref: &ioriv1.ExternalRef{Id: source, Version: version}}}
+	normalized, err := spec.NormalizeV1(decl, spec.Version4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.target.Current.Spec, fixture.target.Current.SpecDigest = normalized.Spec, normalized.Digest
+	fixture.target.Current.NormalizationVersion = spec.Version4
+	fixture.plan.Bindings = []statusevidence.Binding{{Kind: "database", ID: source, Version: version, Slot: slot}}
+	fixture.plan.Render = []effectreadback.WorkloadRenderBinding{effectreadback.NewWorkloadRenderBinding(slot, ref.Path, 17, "dsn", fileName)}
+	carrier := "registry.test/tools/launcher@" + provenanceDigest("2")
+	fixture.plan.LaunchPlanDigest, err = deploymentrender.FederatedLaunchPlanDigest(fixture.images.image, carrier, fixture.plan.Render,
+		[]string{"/worker"}, *fixture.plan.DirectDelivery, fixture.plan.VaultAudience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.query.LaunchPlanDigest = fixture.plan.LaunchPlanDigest
+}
+
+func newDatabaseDeliveryObserver(t *testing.T, fixture *provenanceFixture, primary vaultkv.Endpoint,
+	serviceAccount, clientID string, projection WorkloadProjectionReader,
+) (*ApprovalObserver, [2]databaseDeliveryPod, map[string]nativeReviewClaims) {
+	t.Helper()
+	address := fixture.key.Address
+	_, launch, err := fixture.renderer.RenderBaselineLaunch(t.Context(), fixture.key, fixture.target, fixture.plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approval, template := launch.DirectDeploymentApproval()
+	if approval == nil {
+		t.Fatal("database plan lacks its direct deployment approval")
+	}
+	const replicaSet = "worker-blue-b28f"
+	const kubeToken = "read-only-kube"
+	carrier := "registry.test/tools/launcher@" + provenanceDigest("2")
+	namespacePath := "/api/v1/namespaces/" + address.AccountID
+	podList := namespacePath + "/pods"
+	apps := "/apis/apps/v1/namespaces/" + address.AccountID
+	resource := func(kind, name, namespace, version, uid string) map[string]any {
+		metadata := map[string]any{"name": name, "uid": uid, "resourceVersion": "21"}
+		if namespace != "" {
+			metadata["namespace"] = namespace
+		}
+		return map[string]any{"kind": kind, "apiVersion": version, "metadata": metadata}
+	}
+	deployment := resource("Deployment", "worker-blue", address.AccountID, "apps/v1", brokerUID("8"))
+	deployment["spec"] = map[string]any{"selector": map[string]any{"matchLabels": fixture.labels}}
+	rs := resource("ReplicaSet", replicaSet, address.AccountID, "apps/v1", brokerUID("5"))
+	rs["metadata"].(map[string]any)["ownerReferences"] = []any{provenanceOwner("Deployment", "worker-blue", brokerUID("8"))}
+	responses := map[string]any{
+		namespacePath: resource("Namespace", address.AccountID, "", "v1", fixture.namespaceUID),
+		namespacePath + "/serviceaccounts/" + address.ApplicationID: resource("ServiceAccount", address.ApplicationID, address.AccountID, "v1", fixture.serviceAccountUID),
+		apps + "/deployments/worker-blue":                           deployment, apps + "/replicasets/" + replicaSet: rs,
+	}
+	items := make([]any, 0, 2)
+	audits := make(map[kubeobserve.UID][]byte, 2)
+	claims := make(map[string]nativeReviewClaims, 4)
+	var pods [2]databaseDeliveryPod
+	for i, ids := range [2][5]string{{"1", "4", "6", "7", "a"}, {"9", "b", "c", "d", "f"}} {
+		query := fixture.query
+		query.PodName = fmt.Sprintf("%s-replica-%d", replicaSet, i+1)
+		query.PodUID = brokerUID(ids[0])
+		auditID := brokerUID(ids[1])
+		var pod map[string]any
+		if err := json.Unmarshal(template, &pod); err != nil {
+			t.Fatal(err)
+		}
+		pod["kind"], pod["apiVersion"] = "Pod", "v1"
+		metadata := pod["metadata"].(map[string]any)
+		metadata["name"], metadata["namespace"], metadata["uid"], metadata["resourceVersion"] = query.PodName, address.AccountID, query.PodUID, "40"
+		metadata["ownerReferences"] = []any{provenanceOwner("ReplicaSet", replicaSet, brokerUID("5"))}
+		provenanceAdmit(t, pod, carrier, *approval)
+		pod["status"] = map[string]any{"phase": "Pending"}
+		raw, err := json.Marshal(pod)
+		if err != nil {
+			t.Fatal(err)
+		}
+		birth, err := podshape.FinalCreate(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		annotation := provenanceWebhook + "/" + podshape.AuditAnnotationKeyForPod(query.PodUID)
+		audits[kubeobserve.UID(query.PodUID)] = fmt.Appendf(nil, `{"kind":"Event","apiVersion":"audit.k8s.io/v1","level":"Metadata","stage":"ResponseComplete","verb":"create",
+			"auditID":%q,"requestURI":%q,"requestReceivedTimestamp":"2026-12-06T12:00:00Z","stageTimestamp":"2026-12-06T12:00:01Z",
+			"user":{"username":%q},"objectRef":{"resource":"pods","namespace":%q},"responseStatus":{"code":201},"annotations":{%q:%q}}`,
+			auditID, podList, provenanceCreator, address.AccountID, annotation, birth)
+		responses[podList+"/"+query.PodName] = pod
+		items = append(items, pod)
+		identity := PodBinding{Namespace: address.AccountID, ServiceAccount: address.ApplicationID, ServiceAccountUID: fixture.serviceAccountUID,
+			PodName: query.PodName, PodUID: query.PodUID}
+		profile := testNativeReviewClaims()
+		profile.Subject, profile.Audiences, profile.JWTID = identity.username(), []string{fixture.plan.DirectDelivery.SubjectTokenAudience}, brokerUID(ids[2])
+		profile.Kubernetes = nativeReviewObject{Namespace: identity.Namespace,
+			ServiceAccount: nativeReviewRef{Name: identity.ServiceAccount, UID: identity.ServiceAccountUID},
+			Pod:            nativeReviewRef{Name: identity.PodName, UID: identity.PodUID}}
+		federation := profile
+		federation.Audiences, federation.JWTID = []string{provenanceFederationIssuer}, brokerUID(ids[3])
+		profileJWT, federationJWT := testReviewAssertion(t, profile), testReviewAssertion(t, federation)
+		claims[string(profileJWT)], claims[string(federationJWT)] = profile, federation
+		pods[i] = databaseDeliveryPod{binding: identity, auditID: auditID, request: workloaddelivery.PrepareRequest{
+			Version: workloaddelivery.PrepareWireVersion, AttemptID: brokerUID(ids[4]), Pod: query,
+			ProfileAssertion: profileJWT, FederationAssertion: federationJWT,
+		}}
+	}
+	responses[podList] = map[string]any{"kind": "PodList", "apiVersion": "v1", "metadata": map[string]string{"resourceVersion": "90"}, "items": items}
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, found := responses[r.URL.Path]
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer "+kubeToken || !found {
+			t.Error("unexpected Kubernetes read in the database delivery fixture")
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(data)
+	}))
+	t.Cleanup(api.Close)
+	observer, err := NewApprovalObserver(ApprovalObserverConfig{
+		Key: fixture.key, ClusterID: fixture.plan.ClusterID, ComponentID: fixture.plan.ComponentID, ServiceAccountID: serviceAccount, ClientID: clientID,
+		FederationTokenAudience: provenanceFederationIssuer, Vault: primary,
+		Kubernetes: kubeobserve.PodProvenanceConfig{NamespaceUID: kubeobserve.UID(fixture.namespaceUID), Config: kubeobserve.Config{
+			Origin: api.URL, RootCAs: databaseDeliveryRoots(api), Namespace: address.AccountID, MatchLabels: fixture.labels, Timeout: time.Second,
+			Credentials: func(context.Context) (string, error) { return kubeToken, nil }},
+			Deployment: &kubeobserve.DeploymentProvenancePin{Name: "worker-blue", UID: kubeobserve.UID(brokerUID("8")),
+				ServiceAccountName: address.ApplicationID, ServiceAccountUID: kubeobserve.UID(fixture.serviceAccountUID)}},
+		Renderer: fixture.renderer, Authority: fixture, Targets: fixture, Fence: fixture, Projection: projection,
+		AuditWebhook: provenanceWebhook, PodCreator: provenanceCreator,
+		Audit: provenanceAuditRead(func(_ context.Context, uid kubeobserve.UID) ([]byte, error) {
+			return bytes.Clone(audits[uid]), nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return observer, pods, claims
+}
+
+func newDatabaseDeliveryTokenReviewer(t *testing.T, claims map[string]nativeReviewClaims, reviews *atomic.Int32) *TokenReviewer {
+	t.Helper()
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reviews.Add(1)
+		var request tokenReviewRequest
+		if r.Method != http.MethodPost || r.URL.Path != tokenReviewPath || r.Header.Get("Authorization") != "Bearer "+testReviewBearer ||
+			json.NewDecoder(r.Body).Decode(&request) != nil {
+			t.Error("unexpected Kubernetes TokenReview for database delivery")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		claim, found := claims[request.Spec.Token]
+		if !found || !soleReviewValue(request.Spec.Audiences, claim.Audiences[0]) {
+			t.Error("TokenReview used a different assertion or audience")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		reply := testReviewReceipt(request)
+		reply.Status.Audiences = claim.Audiences
+		reply.Status.User.Username, reply.Status.User.UID = claim.Subject, claim.Kubernetes.ServiceAccount.UID
+		reply.Status.User.Groups = []string{"system:serviceaccounts", "system:serviceaccounts:" + claim.Kubernetes.Namespace, "system:authenticated"}
+		reply.Status.User.Extra = map[string][]string{reviewPodNameKey: {claim.Kubernetes.Pod.Name}, reviewPodUIDKey: {claim.Kubernetes.Pod.UID},
+			reviewCredentialID: {"JTI=" + claim.JWTID}}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(reply)
+	}))
+	t.Cleanup(server.Close)
+	reviewer, err := NewTokenReviewer(testReviewConfig(server))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return reviewer
+}
+
+type databaseDeliveryAttemptStore struct {
+	mu   sync.Mutex
+	used map[string]time.Time
+}
+
+func (s *databaseDeliveryAttemptStore) Consume(_ context.Context, id string, expiry time.Time) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, duplicate := s.used[id]; duplicate {
+		return false, nil
+	}
+	s.used[id] = expiry
+	return true, nil
+}
+
+func (s *databaseDeliveryAttemptStore) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.used)
+}
+
+func newDatabaseDeliveryGuard(t *testing.T, fixture *provenanceFixture, endpoint vaultkv.Endpoint,
+	observer *ApprovalObserver, authority dynamicPrepareTokenAuthority, roots *x509.CertPool, proofs chan<- workloadgrant.Request,
+) (ProtectedReadRoute, *databaseDeliveryAttemptStore) {
+	t.Helper()
+	proofConfig := workloadgrant.Config{InstallationID: fixture.key.InstallationID, ClusterID: fixture.plan.ClusterID,
+		ProfileID: fixture.plan.ProfileID, ProfileDigest: fixture.plan.ProfileDigest, Audience: "https://guard.test",
+		OAuthIssuer: authority.Issuer(), VaultAudience: authority.Audience(), Endpoint: endpoint}
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := workloadgrant.NewSigner(proofConfig, vaultgrant.SigningKey{Issuer: "https://delivery.test", KeyID: "proof", Key: private})
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifier, err := workloadgrant.NewVerifier(proofConfig, vaultgrant.RoleKey{Issuer: "https://delivery.test", KeyID: "proof", Key: public})
+	if err != nil {
+		t.Fatal(err)
+	}
+	observe, err := NewNativeWorkloadRouteObserver(endpoint, observer, authority.Audience())
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts := &databaseDeliveryAttemptStore{used: make(map[string]time.Time)}
+	guard, err := vaultpath.NewNativeWorkloadHandler(vaultpath.Config{Endpoint: endpoint, CallerURI: "spiffe://test/projection/reader",
+		RootCAs: roots, Timeout: time.Second, OpenBao: &vaultpath.OpenBaoInline{AuthMount: "kaname", Role: "application-workload"}}, verifier,
+		func(context.Context, workloadgrant.Approval) (vaultpath.NativeWorkloadScope, error) {
+			return vaultpath.NativeWorkloadScope{Projection: func(ctx context.Context, req workloadgrant.Request, digest string) (time.Time, error) {
+				proofs <- req
+				return observe(context.WithValue(ctx, databaseGuardObservation{}, true), req, digest)
+			}}, nil
+		}, func(approval workloadgrant.Approval) (vaultpath.Authority, func(), error) {
+			if "service_account:"+approval.ServiceAccountID != authority.actor.SubjectID || approval.ClientID != authority.actor.ClientID {
+				t.Error("the Guard selected a separate principal for a replica")
+				return nil, nil, ErrApprovalDenied
+			}
+			return databaseDeliveryAuthority{authority}, nil, nil
+		}, attempts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transport := projectionTestOwner(t, guard.ServeHTTP)
+	client, err := vaultpath.NewClient(vaultpath.ClientConfig{Endpoint: endpoint, Origin: transport.Origin, PeerURI: transport.PeerURI,
+		ClientCertificate: transport.ClientCertificate, RootCAs: transport.RootCAs, Timeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ProtectedReadRoute{Signer: signer, Client: client}, attempts
+}
+
+func databaseDeliveryRoots(server *httptest.Server) *x509.CertPool {
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	return roots
+}
+
+func databaseDeliveryPrepare(t *testing.T, handler http.Handler, input workloaddelivery.PrepareRequest) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, err := workloaddelivery.EncodePrepare(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, workloaddelivery.PreparePath, bytes.NewReader(raw))
+	r.Header.Set("Content-Type", "application/json")
+	r.TLS = &tls.ConnectionState{Version: tls.VersionTLS13, HandshakeComplete: true}
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, r)
+	return response
+}
+
+func assertDatabaseValueWithheld(t *testing.T, response *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	if response.Code != status || bytes.Contains(response.Body.Bytes(), []byte(databaseDeliveryValue)) ||
+		bytes.Contains(response.Body.Bytes(), []byte(`"values"`)) {
+		t.Fatalf("rejected database delivery returned HTTP %d or a value receipt, expected HTTP %d", response.Code, status)
+	}
+}
+
+func receiveDatabaseObservation(t *testing.T, observations <-chan bool) bool {
+	t.Helper()
+	select {
+	case seen := <-observations:
+		return seen
+	default:
+		t.Fatal("expected a Guard ACL observation")
+		return false
+	}
+}

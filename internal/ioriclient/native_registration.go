@@ -14,10 +14,12 @@ import (
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -94,7 +96,32 @@ func (c *ChildRegistrationClient) CloseIdleConnections() { c.transport.CloseIdle
 // RegisterChild submits the immutable coordinates and returns the precise version
 // assigned by Kaname. Repeating the request delegates replay decisions to Kaname.
 func (c *ChildRegistrationClient) RegisterChild(ctx context.Context, write NativeRegistrationWrite, expectedSubjectID string) (time.Time, ResponseMeta, error) {
-	if write.confirmPath == "" || !registrationUser(expectedSubjectID) {
+	if write.confirmPath == "" || write.child == nil {
+		return time.Time{}, ResponseMeta{}, inputError("Kaname child registration requires a reservation and user")
+	}
+	return c.registerNativeChild(ctx, write.child, expectedSubjectID)
+}
+
+// RegisterDatabase registers the source returned for an accepted order. The
+// provider rechecks the timestamp, all ancestors and the active IAM grant.
+func (c *ChildRegistrationClient) RegisterDatabase(ctx context.Context, project, environment, source, subject string) (string, error) {
+	if !ids.IsValid(project, "prj") || !environmentID.MatchString(environment) || !databaseidentity.ValidSourceID(source) {
+		return "", inputError("invalid PostgreSQL registration target")
+	}
+	stamp, _, err := c.registerNativeChild(ctx, &iamv1.RegisterChildRequest{ResourceType: "iori.database", ResourceId: source,
+		ParentId: environment, ProjectId: project}, subject)
+	if err != nil {
+		return "", err
+	}
+	version := databaseidentity.RegisteredVersion(stamp)
+	if version == "" {
+		return "", ambiguousMutation()
+	}
+	return version, nil
+}
+
+func (c *ChildRegistrationClient) registerNativeChild(ctx context.Context, child *iamv1.RegisterChildRequest, expectedSubjectID string) (time.Time, ResponseMeta, error) {
+	if !registrationUser(expectedSubjectID) {
 		return time.Time{}, ResponseMeta{}, inputError("Kaname child registration requires a reservation and user")
 	}
 	ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
@@ -103,7 +130,7 @@ func (c *ChildRegistrationClient) RegisterChild(ctx context.Context, write Nativ
 	if err != nil {
 		return time.Time{}, ResponseMeta{}, err
 	}
-	body, err := protojson.Marshal(write.child)
+	body, err := protojson.Marshal(child)
 	if err != nil {
 		return time.Time{}, ResponseMeta{}, inputError("cannot encode Kaname child registration")
 	}

@@ -65,6 +65,9 @@ type DatabaseWorkloadApprovalConfig struct {
 	Launch                            workloadfederation.ActiveLaunchReader
 	Material                          DatabaseWorkloadMaterialReader
 	Authorize                         AuthorizeDatabaseWorkloadGrant
+	PreparationIdentity               DatabaseWorkloadIdentityReader
+	AuthorizePreparation              AuthorizeDatabaseWorkloadPreparation
+	registered                        bool
 }
 
 // NewDatabaseWorkloadApprover binds the database registry's approval callback
@@ -72,28 +75,37 @@ type DatabaseWorkloadApprovalConfig struct {
 // native Kubernetes identity reader. The callback reads the sealed material
 // to verify the Kaname IDs omitted from stock Plan/Profile read-back.
 func NewDatabaseWorkloadApprover(cfg DatabaseWorkloadApprovalConfig) (dborderowner.ApproveDatabaseWorkload, error) {
-	address := cfg.Key.Address
-	vaultOrigin, err := ioriclient.NormalizeOrigin(cfg.DatabaseVault.Origin)
-	if cfg.Targets == nil || cfg.Launch == nil || cfg.Material == nil || cfg.Authorize == nil ||
-		!jwsv1.ValidID(cfg.Key.OwnerID) || !jwsv1.ValidID(cfg.Key.TargetID) || cfg.DatabaseVault.AuthMode != vaultkv.AuthProtectedOAuth ||
-		err != nil || vaultOrigin != cfg.DatabaseVault.Origin || cfg.DatabaseVault.Validate() != nil ||
-		!jwsv1.ValidID(cfg.Key.InstallationID) || !jwsv1.ValidID(address.AccountID) ||
-		!jwsv1.ValidID(address.ProjectID) || !jwsv1.ValidApplicationID(address.ApplicationID) ||
-		!jwsv1.ValidEnvironmentID(address.EnvironmentID) || !jwsv1.ValidID(cfg.ServiceAccountID) ||
-		!jwsv1.ValidID(cfg.ClientID) || !jwsv1.ValidID(cfg.ProfileID) || !jwsv1.ValidJTI(cfg.NamespaceUID) ||
-		!jwsv1.ValidJTI(cfg.ServiceAccountUID) || !workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) ||
-		!workloaddelivery.ValidSubjectTokenAudience(cfg.FederationAudience) ||
-		!workloaddelivery.ValidSubjectTokenAudience(cfg.VaultAudience) || cfg.VaultAudience == cfg.FederationAudience ||
-		cfg.ComponentID == "" || cfg.ClusterID == "" {
+	sealed := cfg.Launch != nil || cfg.Material != nil || cfg.Authorize != nil
+	preparation := cfg.PreparationIdentity != nil || cfg.AuthorizePreparation != nil
+	if cfg.Targets == nil || (!sealed && !preparation) ||
+		(sealed && (cfg.Launch == nil || cfg.Material == nil || cfg.Authorize == nil)) ||
+		(preparation && (cfg.PreparationIdentity == nil || cfg.AuthorizePreparation == nil)) ||
+		!cfg.validProfile() || !jwsv1.ValidID(cfg.ServiceAccountID) || !jwsv1.ValidID(cfg.ClientID) ||
+		!jwsv1.ValidJTI(cfg.NamespaceUID) || !jwsv1.ValidJTI(cfg.ServiceAccountUID) {
 		return nil, dborderowner.ErrInvalid
 	}
 	return cfg.approve, nil
 }
 
+func (cfg DatabaseWorkloadApprovalConfig) validProfile() bool {
+	address := cfg.Key.Address
+	vaultOrigin, err := ioriclient.NormalizeOrigin(cfg.DatabaseVault.Origin)
+	return jwsv1.ValidID(cfg.Key.OwnerID) && jwsv1.ValidID(cfg.Key.TargetID) && cfg.DatabaseVault.AuthMode == vaultkv.AuthProtectedOAuth &&
+		err == nil && vaultOrigin == cfg.DatabaseVault.Origin && cfg.DatabaseVault.Validate() == nil &&
+		jwsv1.ValidID(cfg.Key.InstallationID) && jwsv1.ValidID(address.AccountID) &&
+		jwsv1.ValidID(address.ProjectID) && jwsv1.ValidApplicationID(address.ApplicationID) &&
+		jwsv1.ValidEnvironmentID(address.EnvironmentID) && jwsv1.ValidID(cfg.ProfileID) &&
+		workloaddelivery.ValidMaterialDigest(cfg.ProfileDigest) && workloaddelivery.ValidSubjectTokenAudience(cfg.FederationAudience) &&
+		workloaddelivery.ValidSubjectTokenAudience(cfg.VaultAudience) && cfg.VaultAudience != cfg.FederationAudience &&
+		cfg.ComponentID != "" && cfg.ClusterID != ""
+}
+
 type databaseWorkloadTarget struct {
-	scope      statusevidence.Scope
-	targets    []store.FenceTarget
-	specDigest string
+	scope            statusevidence.Scope
+	targets          []store.FenceTarget
+	specDigest       string
+	enrollmentExpiry time.Time
+	database         []referencemeta.DatabaseWorkloadSelector
 }
 
 func (cfg DatabaseWorkloadApprovalConfig) approve(ctx context.Context, request referencemeta.DatabaseWorkloadCheck) (dborderowner.DatabaseWorkloadApproval, error) {
@@ -108,13 +120,19 @@ func (cfg DatabaseWorkloadApprovalConfig) approve(ctx context.Context, request r
 	query := request.Query
 	result = dborderowner.DatabaseWorkloadApproval{
 		Scope: query.Scope, ServiceAccountID: query.ServiceAccountID, ClientID: query.ClientID,
-		MeasuredAt: started, ExpiresAt: deadline.UTC(),
+		PrepareSpecDigest: query.PrepareSpecDigest, MeasuredAt: started, ExpiresAt: deadline.UTC(),
+	}
+	if query.Preparing() {
+		return cfg.approvePreparation(ctx, request, result)
 	}
 	if request.Peer.Role != referencemeta.DatabaseProvisionerRole && request.Peer.Role != referencemeta.DatabaseVerifierRole {
 		return result, nil
 	}
-	if !cfg.selectsWorkload(query) {
+	if !query.Scope.Valid() || !cfg.selectsWorkload(query) {
 		return result, nil
+	}
+	if cfg.Launch == nil {
+		return result, dborderowner.ErrUnavailable
 	}
 	var before *databaseWorkloadTarget
 	var plan *effectreadback.WorkloadPlan
@@ -132,39 +150,43 @@ func (cfg DatabaseWorkloadApprovalConfig) approve(ctx context.Context, request r
 		query.Scope.Revision != strconv.FormatInt(before.scope.SpecRevision, 10) {
 		return result, nil
 	}
+	if cfg.registered && before.enrollmentExpiry.Before(result.ExpiresAt) {
+		result.ExpiresAt = before.enrollmentExpiry
+	}
 	scope, err := cfg.deliveryScope(plan, before.scope)
 	if err != nil || scope != query.Scope {
 		return result, err
 	}
 	bindings, err := approvedDatabaseBindings(plan, cfg.DatabaseVault)
-	if err != nil || !sameDatabaseSelectors(bindings.slots, query.Selectors) {
+	if err != nil {
 		return result, err
+	}
+	selectors := databaseSlotSelectors(bindings.slots)
+	if !sameDatabaseSelectors(selectors, query.Selectors) ||
+		(cfg.registered && !sameDatabaseSelectors(selectors, before.database)) {
+		return result, nil
+	}
+	if cfg.registered {
+		if allowed, err := cfg.authorizePlan(ctx, &result, scope, bindings.slots); err != nil || !allowed {
+			return result, err
+		}
 	}
 	matches, err := cfg.checkMaterial(ctx, plan, scope, bindings.files)
 	if err != nil || !matches {
 		return result, err
 	}
 
-	allowed, grantExpiry, err := cfg.Authorize(ctx, DatabaseWorkloadGrant{
-		Scope: scope, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID, Vault: cfg.DatabaseVault,
-		Slots: slices.Clone(bindings.slots),
-	})
-	if err != nil || ctx.Err() != nil || !time.Now().Before(grantExpiry) {
-		return dborderowner.DatabaseWorkloadApproval{}, dborderowner.ErrUnavailable
-	}
-	if grantExpiry.Before(result.ExpiresAt) {
-		result.ExpiresAt = grantExpiry.UTC()
-	}
-	if !allowed {
-		return result, nil
+	if allowed, err := cfg.authorizePlan(ctx, &result, scope, bindings.slots); err != nil || !allowed {
+		return result, err
 	}
 	current, err := cfg.Targets.GetTarget(ctx, cfg.Key.Address.EnvironmentID)
 	if err != nil || ctx.Err() != nil {
 		return dborderowner.DatabaseWorkloadApproval{}, dborderowner.ErrUnavailable
 	}
 	after, err := cfg.workloadTarget(current)
-	if err != nil || after == nil || after.scope != before.scope || after.specDigest != before.specDigest ||
-		!slices.Equal(before.targets, after.targets) || !time.Now().Before(result.ExpiresAt) {
+	if err != nil || after == nil || after.scope != before.scope || after.specDigest != before.specDigest || after.enrollmentExpiry != before.enrollmentExpiry ||
+		!slices.Equal(before.targets, after.targets) || (cfg.registered && !sameDatabaseSelectors(selectors, after.database)) ||
+		!time.Now().Before(result.ExpiresAt) {
 		return dborderowner.DatabaseWorkloadApproval{}, dborderowner.ErrUnavailable
 	}
 	result.Scope, result.ServiceAccountID, result.ClientID = scope, cfg.ServiceAccountID, cfg.ClientID
@@ -172,9 +194,32 @@ func (cfg DatabaseWorkloadApprovalConfig) approve(ctx context.Context, request r
 	return result, nil
 }
 
+func (cfg DatabaseWorkloadApprovalConfig) authorizePlan(ctx context.Context, result *dborderowner.DatabaseWorkloadApproval,
+	scope workloaddelivery.Scope, slots []dborderowner.ApprovedDatabaseSlot,
+) (bool, error) {
+	allowed, expiresAt, err := cfg.Authorize(ctx, DatabaseWorkloadGrant{
+		Scope: scope, ServiceAccountID: cfg.ServiceAccountID, ClientID: cfg.ClientID, Vault: cfg.DatabaseVault,
+		Slots: slices.Clone(slots),
+	})
+	return checkGrantExpiry(ctx, result, allowed, expiresAt, err)
+}
+
+func checkGrantExpiry(ctx context.Context, result *dborderowner.DatabaseWorkloadApproval, allowed bool, expiresAt time.Time, err error) (bool, error) {
+	if err != nil || ctx.Err() != nil || !time.Now().Before(expiresAt) {
+		return false, dborderowner.ErrUnavailable
+	}
+	if expiresAt.Before(result.ExpiresAt) {
+		result.ExpiresAt = expiresAt.UTC()
+	}
+	if !time.Now().Before(result.ExpiresAt) {
+		return false, dborderowner.ErrUnavailable
+	}
+	return allowed, nil
+}
+
 func (cfg DatabaseWorkloadApprovalConfig) selectsWorkload(query referencemeta.DatabaseWorkloadQuery) bool {
 	scope, address := query.Scope, cfg.Key.Address
-	return scope.Valid() && len(query.Selectors) > 0 && scope.InstallationID == cfg.Key.InstallationID &&
+	return len(query.Selectors) > 0 && scope.InstallationID == cfg.Key.InstallationID &&
 		scope.AccountID == address.AccountID && scope.ProjectID == address.ProjectID &&
 		scope.ApplicationID == address.ApplicationID && scope.EnvironmentID == address.EnvironmentID &&
 		scope.ClusterID == cfg.ClusterID && scope.ComponentID == cfg.ComponentID && scope.VaultNamespace == cfg.DatabaseVault.Namespace &&
@@ -212,11 +257,19 @@ func (cfg DatabaseWorkloadApprovalConfig) workloadTarget(target *ioriv1.Controll
 		!workloaddelivery.ValidMaterialDigest(snapshot.GetSpecDigest()) {
 		return nil, dborderowner.ErrUnavailable
 	}
-	return &databaseWorkloadTarget{
+	result := &databaseWorkloadTarget{
 		scope: statusevidence.Scope{Address: address, AssignmentGeneration: summary.GetGeneration(),
 			SpecRevision: summary.GetRevision(), ProtectedTargetsDigest: digest},
 		targets: targets, specDigest: snapshot.GetSpecDigest(),
-	}, nil
+	}
+	if cfg.registered {
+		result.enrollmentExpiry = cfg.enrollmentExpiry(target)
+		result.database = cfg.declaredOrderSelectors(target)
+		if result.enrollmentExpiry.IsZero() || len(result.database) == 0 {
+			return nil, nil
+		}
+	}
+	return result, nil
 }
 
 func (cfg DatabaseWorkloadApprovalConfig) deliveryScope(plan *effectreadback.WorkloadPlan, target statusevidence.Scope) (workloaddelivery.Scope, error) {
@@ -323,15 +376,26 @@ func approvedDatabaseBindings(plan *effectreadback.WorkloadPlan, vault vaultkv.E
 	return result, nil
 }
 
-func sameDatabaseSelectors(slots []dborderowner.ApprovedDatabaseSlot, selectors []referencemeta.DatabaseWorkloadSelector) bool {
-	if len(slots) != len(selectors) {
+func databaseSlotSelectors(slots []dborderowner.ApprovedDatabaseSlot) []referencemeta.DatabaseWorkloadSelector {
+	selectors := make([]referencemeta.DatabaseWorkloadSelector, len(slots))
+	for i, slot := range slots {
+		selectors[i] = slot.Selector
+	}
+	return selectors
+}
+
+func sameDatabaseSelectors(expected, observed []referencemeta.DatabaseWorkloadSelector) bool {
+	if len(expected) != len(observed) {
 		return false
 	}
-	bySlot := make(map[string]referencemeta.DatabaseWorkloadSelector, len(slots))
-	for _, slot := range slots {
-		bySlot[slot.Selector.Slot] = slot.Selector
+	bySlot := make(map[string]referencemeta.DatabaseWorkloadSelector, len(expected))
+	for _, selector := range expected {
+		if _, duplicate := bySlot[selector.Slot]; duplicate {
+			return false
+		}
+		bySlot[selector.Slot] = selector
 	}
-	for _, selector := range selectors {
+	for _, selector := range observed {
 		want, found := bySlot[selector.Slot]
 		if !found || want != selector {
 			return false

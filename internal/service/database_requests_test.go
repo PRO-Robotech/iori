@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -34,48 +35,74 @@ func TestDatabaseRequestsRequireOfferAndKanameOnlyToAppend(t *testing.T) {
 	primary := &ioriv1.DatabaseRequest{Id: "primary", Class: spec.DatabaseClassPostgresSmall}
 	reporting := &ioriv1.DatabaseRequest{Id: "reporting", Class: spec.DatabaseClassPostgresSmall}
 	replacement := &ioriv1.DatabaseRequest{Id: "primary", Class: "other-class"}
+	const rpc = ioriv1.EnvironmentService_ValidateSpec_FullMethodName
 	for _, test := range []struct {
-		name     string
-		current  *store.Snapshot
-		orders   []*ioriv1.DatabaseRequest
-		offer    bool
-		allowed  bool
-		authErr  error
-		calls    int
-		code     codes.Code
-		conflict bool
+		name         string
+		current      *store.Snapshot
+		orders       []*ioriv1.DatabaseRequest
+		offer        bool
+		allowed      bool
+		authErr      error
+		offerErr     error
+		expired      bool
+		revoked      bool
+		withoutOwner bool
+		calls        int
+		offerCalls   int
+		code         codes.Code
+		conflict     bool
 	}{
 		{name: "legacy without orders"},
-		{name: "grant without offer", orders: []*ioriv1.DatabaseRequest{primary}, allowed: true, code: codes.PermissionDenied},
+		{name: "grant without owner", orders: []*ioriv1.DatabaseRequest{primary}, allowed: true, withoutOwner: true, code: codes.PermissionDenied},
+		{name: "grant without offer", orders: []*ioriv1.DatabaseRequest{primary}, allowed: true, calls: 1, offerCalls: 1, code: codes.PermissionDenied},
 		{name: "offer without grant", orders: []*ioriv1.DatabaseRequest{primary}, offer: true, calls: 1, code: codes.PermissionDenied},
 		{name: "Kaname unavailable", orders: []*ioriv1.DatabaseRequest{primary}, offer: true, authErr: access.ErrUnavailable, calls: 1, code: codes.Unavailable},
 		{name: "expired actor", orders: []*ioriv1.DatabaseRequest{primary}, offer: true, authErr: access.ErrUnauthenticated, calls: 1, code: codes.Unauthenticated},
-		{name: "several offered orders one check", orders: []*ioriv1.DatabaseRequest{primary, reporting}, offer: true, allowed: true, calls: 1},
+		{name: "provider unavailable", orders: []*ioriv1.DatabaseRequest{primary}, allowed: true, offerErr: access.ErrUnavailable, calls: 1, offerCalls: 1, code: codes.Unavailable},
+		{name: "provider offer expired", orders: []*ioriv1.DatabaseRequest{primary}, offer: true, allowed: true, expired: true, calls: 2, offerCalls: 1, code: codes.Unavailable},
+		{name: "grant revoked during check", orders: []*ioriv1.DatabaseRequest{primary}, offer: true, allowed: true, revoked: true, calls: 2, offerCalls: 1, code: codes.PermissionDenied},
+		{name: "several offered orders use one provider proof", orders: []*ioriv1.DatabaseRequest{primary, reporting}, offer: true, allowed: true, calls: 2, offerCalls: 1},
 		{name: "preserve after withdrawal", current: current, orders: []*ioriv1.DatabaseRequest{primary}},
-		{name: "append with offer and grant", current: current, orders: []*ioriv1.DatabaseRequest{primary, reporting}, offer: true, allowed: true, calls: 1},
+		{name: "append with offer and grant", current: current, orders: []*ioriv1.DatabaseRequest{primary, reporting}, offer: true, allowed: true, calls: 2, offerCalls: 1},
 		{name: "drop all orders", current: current, code: codes.Unknown, conflict: true},
 		{name: "replace an existing class", current: current, orders: []*ioriv1.DatabaseRequest{replacement, reporting}, code: codes.Unknown, conflict: true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			checked := 0
+			checked, offered := 0, 0
 			service := &Service{
 				authority: databaseOrderAuthority{check: func(ctx context.Context, actual access.Actor, object, relation string) (bool, error) {
 					checked++
 					if ctx != t.Context() || actual != actor || object != "iori_environment:"+address.EnvironmentID || relation != "v_requestdatabase" {
 						t.Fatalf("database request authority received the wrong actor or target: %v, %s, %s", actual, object, relation)
 					}
-					return test.allowed, test.authErr
+					return test.allowed && (!test.revoked || checked == 1), test.authErr
 				}},
-				rules: SpecRules{OffersDatabase: func(target store.Address, class string) bool {
-					if target != address || class != spec.DatabaseClassPostgresSmall {
-						t.Fatalf("checked the wrong database offer: %v %q", target, class)
+				rules: SpecRules{OffersDatabase: func(ctx context.Context, original access.Actor, target store.Address,
+					method, class string,
+				) (time.Time, error) {
+					offered++
+					if ctx != t.Context() || original != actor || target != address || method != rpc || class != spec.DatabaseClassPostgresSmall ||
+						checked != 1 {
+						t.Fatalf("checked the wrong database offer or called the owner before checking the grant: %v %q", target, class)
 					}
-					return test.offer
+					if !test.offer {
+						return time.Time{}, test.offerErr
+					}
+					if test.expired {
+						return time.Now().Add(-time.Second), nil
+					}
+					return time.Now().Add(time.Second), nil
 				}},
 			}
-			err := service.authorizeDatabaseRequests(t.Context(), actor, address, test.current, test.orders)
-			if checked != test.calls || status.Code(err) != test.code || errors.Is(err, store.ErrDatabaseRequestsImmutable) != test.conflict {
-				t.Fatalf("got %v and %d checks, want %s, %d checks and conflict=%t", err, checked, test.code, test.calls, test.conflict)
+			if test.withoutOwner {
+				service.rules.OffersDatabase = nil
+			}
+			until, err := service.authorizeDatabaseRequests(t.Context(), actor, address, rpc, test.current, test.orders)
+			wantOffer := test.offer && test.code == codes.OK && test.offerCalls > 0
+			if checked != test.calls || offered != test.offerCalls || (!until.IsZero()) != wantOffer ||
+				status.Code(err) != test.code || errors.Is(err, store.ErrDatabaseRequestsImmutable) != test.conflict {
+				t.Fatalf("got %v, %d grant checks and %d offer checks, want %s, %d grant checks, %d offer checks and conflict=%t",
+					err, checked, offered, test.code, test.calls, test.offerCalls, test.conflict)
 			}
 		})
 	}

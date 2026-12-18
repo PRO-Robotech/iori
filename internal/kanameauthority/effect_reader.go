@@ -9,11 +9,13 @@ import (
 	"os"
 	"strings"
 
+	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
@@ -49,12 +51,13 @@ func (c *EffectReader) Close() error {
 	return c.conn.Close()
 }
 
-// CheckSubject asks the exact Iori Vault question at higher consistency.
+// CheckSubject asks an exact Iori resource question at higher consistency.
 // The scoped projector identity supplies mTLS authentication for the request.
 func (c *EffectReader) CheckSubject(ctx context.Context, subject, object, relation string) (bool, error) {
 	kind, id, ok := strings.Cut(subject, ":")
 	if c == nil || c.iam == nil || ctx.Err() != nil || !ok || !jwsv1.ValidID(id) ||
-		(kind != "user" && kind != "service_account") || !validEffectQuestion(object, relation) {
+		(kind != "user" && kind != "service_account") || !validEffectQuestion(object, relation) ||
+		(relation == "v_usedatabase" && (kind != "service_account" || !ids.IsValid(id, "sva"))) {
 		return false, access.ErrUnavailable
 	}
 	ctx, cancel := context.WithTimeout(metadata.NewOutgoingContext(ctx, nil), callTimeout)
@@ -72,7 +75,9 @@ func validEffectQuestion(object, relation string) bool {
 	switch kind {
 	case "iori_environment":
 		return jwsv1.ValidEnvironmentID(id) &&
-			(relation == "v_writespec" || relation == "v_createconfig" || relation == "v_createsecret" || relation == "v_readcontrollertarget")
+			(relation == "v_writespec" || relation == "v_createconfig" || relation == "v_createsecret" || relation == "v_readcontrollertarget" || relation == "v_requestdatabase")
+	case "iori_database":
+		return relation == "v_usedatabase" && databaseidentity.ValidSourceID(id)
 	case "iori_config":
 		return vaultinput.ValidItemID("config", id) &&
 			(relation == "v_readconfig" || relation == "v_readconfigvalues" || relation == "v_useconfig" ||

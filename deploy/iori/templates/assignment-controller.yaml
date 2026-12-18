@@ -70,6 +70,11 @@
 {{- $localWorkloadPlan := false -}}
 {{- $prepareDeliveryMaterial := false -}}
 {{- $nativeCreate := dict -}}
+{{- $managedHTTPS := dict -}}
+{{- $managedHTTPSValues := $profile.managedHTTPS -}}
+{{- if not (kindIs "map" $managedHTTPSValues) -}}
+  {{- fail "assignmentController.managedHTTPS must be a map" -}}
+{{- end -}}
 {{- $coldStart := false -}}
 {{- if hasKey $config "coldStart" -}}
   {{- if not (kindIs "bool" $config.coldStart) -}}
@@ -116,6 +121,14 @@
       {{- $localWorkloadPlan = hasKey $embedded "localPlan" -}}
       {{- $plan := get $embedded "localPlan" -}}
       {{- $prepareDeliveryMaterial = and (kindIs "map" $plan) (kindIs "map" (get $plan "preparation")) -}}
+      {{- if and $nativeCreate (hasKey $workload.nativeAdmission "managedHTTPS") -}}
+        {{- if not $prepareDeliveryMaterial -}}
+          {{- fail "assignmentController managed HTTPS requires installed local workload plan preparation" -}}
+        {{- end -}}
+        {{- $managedHTTPS = include "iori.controllerManagedHTTPS" (dict
+          "root" . "config" $workload.nativeAdmission.managedHTTPS "values" $managedHTTPSValues "mount" $mount) | mustFromJson -}}
+        {{- $_ := set $baoMaterials.public "managed-https-route-ca.crt" $managedHTTPS.routeCA -}}
+      {{- end -}}
     {{- end -}}
   {{- end -}}
   {{- if not (and (eq $config.stateDirectory (printf "%s/journal" $state)) (or $environments $projects $hasAccountTemplate)) -}}
@@ -124,6 +137,9 @@
 {{- end }}
 {{- if and $profile.nativeAdmission (not $nativeCreate) -}}
   {{- fail "assignmentController.nativeAdmission requires installationWorkload.nativeAdmission in config.json" -}}
+{{- end -}}
+{{- if and $managedHTTPSValues (not $managedHTTPS) -}}
+  {{- fail "assignmentController.managedHTTPS requires installationWorkload.nativeAdmission.managedHTTPS in config.json" -}}
 {{- end -}}
 {{- if not (and (kindIs "map" $profile.workloadJournal) (kindIs "bool" (get $profile.workloadJournal "enabled"))) -}}
   {{- fail "assignmentController.workloadJournal.enabled must be a boolean" -}}
@@ -381,6 +397,34 @@ webhooks:
       - {operations: [UPDATE], apiGroups: [apps], apiVersions: [v1], resources: [deployments], scope: Namespaced}
       # Use the same admission decision to reject writes around the main resource.
       - {operations: [UPDATE], apiGroups: [apps], apiVersions: [v1], resources: [deployments/scale], scope: Namespaced}
+  {{- if $managedHTTPS }}
+  - name: managed-https-create.iori.pro-robotech.io
+    admissionReviewVersions: [v1]
+    sideEffects: NoneOnDryRun
+    failurePolicy: Fail
+    matchPolicy: Exact
+    timeoutSeconds: 5
+    clientConfig:
+      service:
+        name: {{ $webhook }}
+        namespace: {{ .Release.Namespace | quote }}
+        path: /validate/managed-https-create
+        port: 443
+    matchConditions:
+      - name: controller-or-reserved-route-resource
+        expression: >-
+          request.userInfo.username == {{ $writer | toJson }} ||
+          (has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&
+           object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))
+    rules:
+      # Match each served version. The webhook admits only the pinned version
+      # without CRD version conversion.
+      - {operations: [CREATE], apiGroups: [""], apiVersions: ["*"], resources: [services], scope: Namespaced}
+      - {operations: [CREATE], apiGroups: [networking.k8s.io], apiVersions: ["*"], resources: [networkpolicies], scope: Namespaced}
+      - {operations: [CREATE], apiGroups: [cert-manager.io], apiVersions: ["*"], resources: [certificates], scope: Namespaced}
+      - {operations: [CREATE], apiGroups: [gateway.envoyproxy.io], apiVersions: ["*"], resources: [envoyproxies], scope: Namespaced}
+      - {operations: [CREATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [gateways, httproutes], scope: Namespaced}
+  {{- end }}
   {{- if $prepareDeliveryMaterial }}
   {{- $deploymentPod := "has(%[1]s.spec.serviceAccountName) && %[1]s.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$') && has(%[1]s.metadata.ownerReferences) && %[1]s.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet')" }}
   - name: native-material-create.iori.pro-robotech.io
@@ -464,6 +508,18 @@ rules:
   {{- if $prepareDeliveryMaterial }}
   - {apiGroups: [apps], resources: [replicasets], verbs: [get]}
   - {apiGroups: [""], resources: [configmaps], verbs: [get, create]}
+  {{- end }}
+  {{- if $managedHTTPS }}
+  - {apiGroups: [""], resources: [services], verbs: [get, create]}
+  - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [get, create]}
+  - {apiGroups: [cert-manager.io], resources: [certificates], verbs: [get, create]}
+  - {apiGroups: [cert-manager.io], resources: [issuers, certificaterequests], verbs: [get]}
+  - {apiGroups: [gateway.envoyproxy.io], resources: [envoyproxies], verbs: [get, create]}
+  - {apiGroups: [gateway.networking.k8s.io], resources: [gateways, httproutes], verbs: [get, create]}
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses]
+    resourceNames: [{{ $managedHTTPS.gatewayClass | quote }}]
+    verbs: [get]
   {{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -560,6 +616,9 @@ spec:
             {{- end }}
             {{- end }}
             - {name: controller-kubernetes, mountPath: {{ $kubeMount | quote }}, readOnly: true}
+            {{- if $managedHTTPS }}
+            - {name: managed-https-audit, mountPath: {{ $managedHTTPS.auditMount | quote }}, readOnly: true}
+            {{- end }}
             {{- if not $coldStart }}
             - {name: state, mountPath: {{ printf "%s/journal" $state | quote }}, subPath: journal}
             {{- end }}
@@ -571,6 +630,10 @@ spec:
         {{- end }}
         - name: ops
           emptyDir: {medium: Memory, sizeLimit: 1Mi}
+        {{- if $managedHTTPS }}
+        - name: managed-https-audit
+          persistentVolumeClaim: {claimName: {{ $managedHTTPS.auditClaim | quote }}, readOnly: true}
+        {{- end }}
         - name: material
           projected:
             defaultMode: 0440
@@ -883,7 +946,7 @@ spec:
 
 {{- define "iori.controllerNativeCreate" -}}
 {{- $config := .config -}}
-{{- if not (and (kindIs "map" $config) (eq (len $config) 1) (hasKey $config "listen")) -}}
+{{- if not (and (kindIs "map" $config) (eq (len (omit $config "managedHTTPS")) 1) (hasKey $config "listen")) -}}
   {{- fail "assignmentController nativeAdmission supports only the server TLS listener" -}}
 {{- end -}}
 {{- $listen := get $config "listen" -}}
@@ -911,4 +974,87 @@ spec:
   {{- fail "assignmentController nativeAdmission.listen requires the projected server certificate and key" -}}
 {{- end -}}
 {{- dict "apiServerCIDR" $apiServerCIDR "port" $port | toJson -}}
+{{- end -}}
+
+{{- define "iori.controllerManagedHTTPS" -}}
+{{- $config := .config -}}
+{{- $values := .values -}}
+{{- if not (and (kindIs "map" $config) (kindIs "map" $values) (hasKey $values "auditClaim") (hasKey $values "routeCA") (eq (len $values) 2)) -}}
+  {{- fail "assignmentController managed HTTPS requires a config object, auditClaim and routeCA" -}}
+{{- end -}}
+{{- range $key := keys $config -}}
+  {{- if not (has $key (list "gatewayClass" "certificateRequester" "controllerName" "envoyNamespace" "clusterDomain" "externalDomain"
+                            "vaultOrigin" "vaultPkiMount" "vaultAuthMount" "routeCaFile" "auditFile")) -}}
+    {{- fail "assignmentController managed HTTPS config contains an unsupported field" -}}
+  {{- end -}}
+{{- end -}}
+{{- $dnsLabel := `[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?` -}}
+{{- $dnsName := printf `^%s(\.%s)*$` $dnsLabel $dnsLabel -}}
+{{- $dnsDomain := printf `^%s(\.%s)+$` $dnsLabel $dnsLabel -}}
+{{- $uidPattern := `^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$` -}}
+{{- $claim := get $values "auditClaim" -}}
+{{- $trust := get $values "routeCA" -}}
+{{- if not (and (kindIs "string" $claim) (le (len $claim) 253) (regexMatch $dnsName $claim)
+                (ne $claim "iori-controller-state") (kindIs "map" $trust)) -}}
+  {{- fail "assignmentController managed HTTPS requires a named protected audit PVC and published route CA" -}}
+{{- end -}}
+{{- $classConfig := get $config "gatewayClass" -}}
+{{- $requester := get $config "certificateRequester" -}}
+{{- if not (and (kindIs "map" $classConfig) (kindIs "map" $requester)) -}}
+  {{- fail "assignmentController managed HTTPS requires the GatewayClass and cert-manager ServiceAccount names" -}}
+{{- end -}}
+{{- $class := get $classConfig "name" -}}
+{{- $sa := get $requester "name" -}}
+{{- $saNamespace := get $requester "namespace" -}}
+{{- $controller := get $config "controllerName" -}}
+{{- if not (and (eq (len (omit $classConfig "uid")) 1) (eq (len (omit $requester "uid")) 2)
+                (kindIs "string" $class) (regexMatch $dnsName $class) (le (len $class) 253)
+                (kindIs "string" $sa) (regexMatch $dnsName $sa) (le (len $sa) 253)
+                (kindIs "string" $saNamespace) (regexMatch (printf "^%s$" $dnsLabel) $saNamespace)
+                (kindIs "string" $controller) (regexMatch `^[a-z0-9.-]+/[A-Za-z0-9._/-]+$` $controller) (le (len $controller) 253)) -}}
+  {{- fail "assignmentController managed HTTPS requires exact installed platform identities" -}}
+{{- end -}}
+{{- $configuredClass := lookup "gateway.networking.k8s.io/v1" "GatewayClass" "" $class | default dict -}}
+{{- $configuredRequester := lookup "v1" "ServiceAccount" $saNamespace $sa | default dict -}}
+{{- $classMeta := get $configuredClass "metadata" | default dict -}}
+{{- $saMeta := get $configuredRequester "metadata" | default dict -}}
+{{- $classUid := get $classMeta "uid" -}}
+{{- $saUid := get $saMeta "uid" -}}
+{{- if not (and (eq (get $configuredClass "apiVersion") "gateway.networking.k8s.io/v1") (eq (get $configuredClass "kind") "GatewayClass")
+                (eq (get $classMeta "name") $class) (empty (get $classMeta "namespace")) (empty (get $classMeta "deletionTimestamp"))
+                (eq (dig "spec" "controllerName" "" $configuredClass) $controller) (regexMatch $uidPattern $classUid)
+                (eq (get $configuredRequester "apiVersion") "v1") (eq (get $configuredRequester "kind") "ServiceAccount")
+                (eq (get $saMeta "name") $sa) (eq (get $saMeta "namespace") $saNamespace) (empty (get $saMeta "deletionTimestamp"))
+                (regexMatch $uidPattern $saUid) (or (not (hasKey $classConfig "uid")) (deepEqual (get $classConfig "uid") $classUid))
+                (or (not (hasKey $requester "uid")) (deepEqual (get $requester "uid") $saUid))) -}}
+  {{- fail "assignmentController managed HTTPS requires the installed GatewayClass controller and cert-manager ServiceAccount lifetimes" -}}
+{{- end -}}
+{{- $_ := set $classConfig "uid" $classUid -}}
+{{- $_ := set $requester "uid" $saUid -}}
+{{- $envoy := get $config "envoyNamespace" -}}
+{{- $cluster := get $config "clusterDomain" -}}
+{{- $external := get $config "externalDomain" -}}
+{{- $vault := get $config "vaultOrigin" -}}
+{{- $pki := get $config "vaultPkiMount" -}}
+{{- $auth := get $config "vaultAuthMount" -}}
+{{- if not (and (kindIs "string" $envoy) (regexMatch (printf "^%s$" $dnsLabel) $envoy)
+                (kindIs "string" $cluster) (regexMatch $dnsDomain $cluster) (le (len $cluster) 253)
+                (kindIs "string" $external) (or (empty $external) (and (regexMatch $dnsDomain $external) (le (len $external) 253)))
+                (kindIs "string" $vault) (regexMatch `^https://[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?$` $vault)
+                (kindIs "string" $pki) (hasPrefix "pki-" $pki) (regexMatch (printf "^%s$" $dnsLabel) $pki)
+                (kindIs "string" $auth) (regexMatch (printf "^/v1/auth/%s$" $dnsLabel) $auth)) -}}
+  {{- fail "assignmentController managed HTTPS requires exact domains and an OpenBao PKI and Kubernetes auth mount" -}}
+{{- end -}}
+{{- $routeFile := printf "%s/managed-https-route-ca.crt" .mount -}}
+{{- $auditMount := "/var/run/iori/managed-https-audit" -}}
+{{- $auditFile := printf "%s/audit.jsonl" $auditMount -}}
+{{- range $key, $path := dict "routeCaFile" $routeFile "auditFile" $auditFile -}}
+  {{- if and (hasKey $config $key) (not (deepEqual (get $config $key) $path)) -}}
+    {{- fail (printf "assignmentController managed HTTPS %s must use the protected chart mount %s" $key $path) -}}
+  {{- end -}}
+  {{- $_ := set $config $key $path -}}
+{{- end -}}
+{{- $routeCA := include "iori.assignmentExternalTrust" (dict "root" .root "purpose" "managedHTTPS"
+    "profile" (dict "externalPeerTrust" (dict "managedHTTPS" $trust))) -}}
+{{- dict "auditMount" $auditMount "auditClaim" $claim "routeCA" $routeCA "gatewayClass" $class | mustToJson -}}
 {{- end -}}

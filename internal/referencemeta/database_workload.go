@@ -58,10 +58,20 @@ type DatabaseWorkloadSelector struct {
 }
 
 type DatabaseWorkloadQuery struct {
-	Scope            workloaddelivery.Scope     `json:"scope"`
-	ServiceAccountID string                     `json:"serviceAccountId"`
-	ClientID         string                     `json:"clientId"`
-	Selectors        []DatabaseWorkloadSelector `json:"selectors"`
+	Scope            workloaddelivery.Scope `json:"scope"`
+	ServiceAccountID string                 `json:"serviceAccountId"`
+	ClientID         string                 `json:"clientId"`
+	// PrepareSpecDigest selects the accepted declaration before launch
+	// coordinates are known. Only a provisioner may use this mode.
+	PrepareSpecDigest string                     `json:"prepareSpecDigest,omitempty"`
+	Selectors         []DatabaseWorkloadSelector `json:"selectors"`
+}
+
+// Preparing distinguishes an accepted declaration from a sealed plan.
+func (q DatabaseWorkloadQuery) Preparing() bool { return q.PrepareSpecDigest != "" }
+
+type DatabaseWorkloadReader interface {
+	ReadWorkloadBindings(context.Context, DatabaseWorkloadQuery) ([]DatabaseWorkloadBinding, error)
 }
 
 // DatabaseWorkloadBinding carries the owner's applied mapping and its stable
@@ -152,7 +162,11 @@ func (c *DatabaseWorkloadClient) acceptsWorkloadBindings(query DatabaseWorkloadQ
 }
 
 func acceptsDatabaseWorkloadBindings(query DatabaseWorkloadQuery, installation, vaultNamespace string) bool {
-	if !query.Scope.Valid() || query.Scope.InstallationID != installation || query.Scope.VaultNamespace != vaultNamespace ||
+	validScope := query.Scope.Valid()
+	if query.Preparing() {
+		validScope = query.Scope.ValidForPreparation() && workloaddelivery.ValidMaterialDigest(query.PrepareSpecDigest)
+	}
+	if !validScope || query.Scope.InstallationID != installation || query.Scope.VaultNamespace != vaultNamespace ||
 		!jwsv1.ValidID(query.ServiceAccountID) || !jwsv1.ValidID(query.ClientID) ||
 		len(query.Selectors) == 0 || len(query.Selectors) > databaseWorkloadItems {
 		return false

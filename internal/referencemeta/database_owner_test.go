@@ -68,6 +68,62 @@ func databaseOwnerTestRole(t *testing.T, fixture tlsFixture, uri string, role Da
 	return DatabaseOwnerPeer{URI: uri, SPKISHA256: sha256.Sum256(leaf.RawSubjectPublicKeyInfo), Role: role}, credentials
 }
 
+func TestDatabaseWorkloadPreparationRequiresProvisionerAndUnsealedScope(t *testing.T) {
+	issuer := newTLSFixture(t)
+	provisioner, provisionerCert := databaseOwnerTestRole(t, issuer, "spiffe://iori.example/db-provisioner", DatabaseProvisionerRole)
+	verifier, verifierCert := databaseOwnerTestRole(t, issuer, databaseRuntimeCaller, DatabaseVerifierRole)
+	preparation := databaseWorkloadTestQuery()
+	sealedDigest := preparation.Scope.LaunchPlanDigest
+	preparation.Scope.LaunchPlanDigest = ""
+	preparation.PrepareSpecDigest = sealedDigest
+	var calls atomic.Int32
+	config := databaseWorkloadTestConfig()
+	handler, err := NewDatabaseOwnerHandler(DatabaseOwnerConfig{
+		InstallationID: testInstallation, Peers: []DatabaseOwnerPeer{provisioner, verifier},
+		Vault: config.Vault, Mounts: config.Mounts,
+		Workload: databaseWorkloadFunc(func(_ context.Context, input DatabaseWorkloadCheck) (DatabaseWorkloadObservation, error) {
+			calls.Add(1)
+			if input.Peer != provisioner || !reflect.DeepEqual(input.Query, preparation) {
+				t.Error("authority received a mixed mode or foreign peer")
+			}
+			return databaseOwnerTestRuntime(input.Query), nil
+		}),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.Owner = issuer.serve(t, ownerIdentity, handler.ServeHTTP)
+	for _, tc := range []struct {
+		name        string
+		certificate tls.Certificate
+		launch      string
+		spec        string
+		want        int
+	}{
+		{name: "verifier cannot prepare", certificate: verifierCert, spec: preparation.PrepareSpecDigest},
+		{name: "mixed scopes are refused", certificate: provisionerCert, launch: sealedDigest, spec: preparation.PrepareSpecDigest},
+		{name: "digest required", certificate: provisionerCert},
+		{name: "provisioner can prepare", certificate: provisionerCert, spec: preparation.PrepareSpecDigest, want: len(preparation.Selectors)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config.Owner.ClientCertificate = tc.certificate
+			client, err := NewDatabaseWorkloadClient(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			query := preparation
+			query.Scope.LaunchPlanDigest, query.PrepareSpecDigest = tc.launch, tc.spec
+			got, err := client.ReadWorkloadBindings(t.Context(), query)
+			if len(got) != tc.want || (tc.want == 0 && !errors.Is(err, access.ErrUnavailable)) || (tc.want > 0 && err != nil) {
+				t.Fatalf("got %d bindings with %v, want %d", len(got), err, tc.want)
+			}
+		})
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("authority received %d calls, want one", got)
+	}
+}
+
 func TestDatabaseOwnerExistingClientsAndDistinctRoles(t *testing.T) {
 	declarations, runtime := databaseOwnerTestDeclarations(), databaseWorkloadTestQuery()
 	actor := testActor()

@@ -6,6 +6,7 @@ package vaultprojection
 import (
 	"context"
 	"errors"
+	"slices"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -14,10 +15,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
+	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfederation"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
+	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
 // WorkloadIdentityReader verifies the currently installed namespace and
@@ -34,8 +38,8 @@ type managedDeploymentACL struct {
 	subjectTokenAudience string
 }
 
-// NewManagedDeploymentACLSlot supplies a reconcile-only slot for managed KV
-// bindings. It cannot supply a workload projection or authorize token issuance.
+// NewManagedDeploymentACLSlot supplies a reconcile-only slot. Its database
+// reader uses a provisioner identity and the current declaration.
 // A nil identity reader requires both fence observations to prove the complete
 // Kubernetes lifetime pinned by the slot and renderer.
 func NewManagedDeploymentACLSlot(config Config, pin WorkloadSlotConfig, bindings RuntimeBindingAuthority,
@@ -97,17 +101,23 @@ func (s *WorkloadSlot) managedDeployment(ctx context.Context) (*workloadCurrent,
 		}
 	}
 
-	// The database binding authority needs an approved plan and sealed
-	// delivery material. ResolveNativeBindings rejects a DB binding when its
-	// corroborated metadata is absent. Drop this slot's earlier managed rules
-	// while waiting for a supported binding set.
-	bindings, rendered, err := deploymentrender.ResolveNativeBindings(pin.Address, pin.ComponentID, s.config.Endpoint, nil, target, nil)
+	database, err := s.readManagedDatabaseBindings(ctx, target, selection.scope)
+	if errors.Is(err, workloadfence.ErrDenied) {
+		if err := s.closeManagedDeploymentRead(ctx, query, opening, selection, target); err != nil {
+			return nil, err
+		}
+		return nil, nil
+	}
 	if errors.Is(err, workloadfence.ErrUnavailable) {
-		if deps.identity == nil {
+		if deps.identity == nil || s.database != nil {
 			return nil, ErrProjectionUnavailable
 		}
 		return nil, nil
 	}
+	if err != nil {
+		return nil, ErrProjectionUnavailable
+	}
+	bindings, rendered, err := deploymentrender.ResolveNativeBindings(pin.Address, pin.ComponentID, s.config.Endpoint, s.config.DatabaseMounts, target, database)
 	if err != nil {
 		return nil, ErrProjectionUnavailable
 	}
@@ -119,7 +129,7 @@ func (s *WorkloadSlot) managedDeployment(ctx context.Context) (*workloadCurrent,
 		return nil, ErrProjectionUnavailable
 	}
 	current := &workloadCurrent{scope: s.deliveryScope(scope, digest)}
-	if !current.scope.Valid() || !readWorkloadRules(current, pin.Address, s.config, bindings, rendered) || len(current.database) != 0 {
+	if !current.scope.Valid() || !readWorkloadRules(current, pin.Address, s.config, bindings, rendered) {
 		return nil, ErrProjectionUnavailable
 	}
 	allowed, err := s.authorizeManagedBindings(ctx, current)
@@ -130,23 +140,45 @@ func (s *WorkloadSlot) managedDeployment(ctx context.Context) (*workloadCurrent,
 		return nil, nil
 	}
 
-	if deps.identity != nil {
-		if err := deps.identity.Check(ctx, deps.query); err != nil {
-			return nil, managedACLIdentityError(ctx, err)
+	if len(database) != 0 {
+		latest, err := s.readManagedDatabaseBindings(ctx, target, selection.scope)
+		if err != nil || !slices.Equal(database, latest) {
+			return nil, ErrProjectionUnavailable
 		}
+		current.databaseFacts, current.prepareTarget = database, target
 	}
-	closing, err := s.readManagedACLFence(ctx, query)
-	if err != nil || closing.InventoryDigest != opening.InventoryDigest || closing.ReadAt.Before(opening.ReadAt) {
-		return nil, ErrProjectionUnavailable
-	}
-	latest, err := s.selectDeployment(ctx)
-	if err != nil || latest == nil || latest.scope != selection.scope || !proto.Equal(target, latest.target) {
-		return nil, ErrProjectionUnavailable
+	if err := s.closeManagedDeploymentRead(ctx, query, opening, selection, target); err != nil {
+		return nil, managedACLIdentityError(ctx, err)
 	}
 	if !allowed {
 		return nil, nil
 	}
 	return current, nil
+}
+
+func (s *WorkloadSlot) readManagedDatabaseBindings(ctx context.Context, target *ioriv1.ControllerTarget, scope statusevidence.Scope,
+) ([]referencemeta.DatabaseWorkloadBinding, error) {
+	return deploymentrender.ReadNativeDatabaseBindings(ctx, target, s.deliveryScope(scope, ""), s.pin.ServiceAccountID, s.pin.ClientID, s.database)
+}
+
+func (s *WorkloadSlot) closeManagedDeploymentRead(ctx context.Context, query effectreadback.WorkloadFenceQuery,
+	opening effectreadback.WorkloadFenceObservation, selection *deploymentSelection, target *ioriv1.ControllerTarget,
+) error {
+	deps := s.deploy.managedACL
+	if deps.identity != nil {
+		if err := deps.identity.Check(ctx, deps.query); err != nil {
+			return err
+		}
+	}
+	closing, err := s.readManagedACLFence(ctx, query)
+	if err != nil || closing.InventoryDigest != opening.InventoryDigest || closing.ReadAt.Before(opening.ReadAt) {
+		return ErrProjectionUnavailable
+	}
+	latest, err := s.selectDeployment(ctx)
+	if err != nil || latest == nil || latest.scope != selection.scope || !proto.Equal(target, latest.target) {
+		return ErrProjectionUnavailable
+	}
+	return nil
 }
 
 func (s *WorkloadSlot) readManagedACLFence(ctx context.Context, query effectreadback.WorkloadFenceQuery) (effectreadback.WorkloadFenceObservation, error) {

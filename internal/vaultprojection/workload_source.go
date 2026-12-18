@@ -54,9 +54,7 @@ type RuntimeBindingAuthority interface {
 
 // DatabaseBindingAuthority resolves logical database references and checks the
 // installed identity against the external database owner's live grants.
-type DatabaseBindingAuthority interface {
-	ReadWorkloadBindings(context.Context, referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, error)
-}
+type DatabaseBindingAuthority = referencemeta.DatabaseWorkloadReader
 
 type WorkloadSlot struct {
 	config   Config
@@ -146,6 +144,8 @@ type workloadCurrent struct {
 	run           jobledger.ActiveRunQuery
 	bindings      []RuntimeBinding
 	database      []workloadDatabaseBinding
+	databaseFacts []referencemeta.DatabaseWorkloadBinding
+	prepareTarget *ioriv1.ControllerTarget
 	rules         []vaultgrant.ACLProfile
 }
 

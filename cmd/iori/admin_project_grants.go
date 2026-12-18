@@ -18,6 +18,7 @@ import (
 	"github.com/PRO-Robotech/corelib/ids"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/trustedfile"
 )
@@ -31,8 +32,25 @@ type adminProjectPollTimeoutError struct{ error }
 func (e *adminProjectPollTimeoutError) Unwrap() error { return e.error }
 
 type adminProjectGrantState struct {
-	Ticket ioriclient.KanameProjectGrantTicket `json:"ticket"`
-	Done   bool                                `json:"done"`
+	Ticket               ioriclient.KanameProjectGrantTicket `json:"ticket"`
+	Done                 bool                                `json:"done"`
+	DatabaseRegistration *adminDatabaseGrantRegistration     `json:"databaseRegistration,omitempty"`
+}
+
+type adminDatabaseGrantRegistration struct {
+	SourceID string `json:"sourceId"`
+	Version  string `json:"version"`
+}
+
+var errAdminDatabaseGrantRegistration = errors.New("the exact PostgreSQL workload grant requires its saved registration receipt")
+
+func (r *adminDatabaseGrantRegistration) matches(grant ioriclient.KanameProjectGrant) bool {
+	if r == nil || len(grant.Targets) != 1 || grant.Targets[0].GetType() != "iori.database" ||
+		grant.Targets[0].GetId() != r.SourceID || !databaseidentity.ValidSourceID(r.SourceID) {
+		return false
+	}
+	_, valid := databaseidentity.RegistrationTime(r.Version)
+	return valid
 }
 
 type adminProjectGrantResult struct {
@@ -81,7 +99,7 @@ func adminProjectGrantFile(dir, origin, subject string, grant ioriclient.KanameP
 func applyAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
 	grant ioriclient.KanameProjectGrant, file string, stderr io.Writer,
 ) (ioriclient.KanameProjectGrantTicket, error) {
-	ticket, alreadyDone, err := completeAdminProjectGrant(ctx, client, subject, grant, file, stderr)
+	ticket, alreadyDone, err := completeAdminProjectGrant(ctx, client, subject, grant, file, stderr, nil)
 	if err == nil && alreadyDone {
 		err = client.VerifyProjectGrant(ctx, subject, grant, ticket.BindingID)
 	}
@@ -92,6 +110,7 @@ func applyAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistr
 // read the exact binding when they need to confirm its current state.
 func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegistrationClient, subject string,
 	grant ioriclient.KanameProjectGrant, file string, stderr io.Writer,
+	registerDatabase func(context.Context) (*adminDatabaseGrantRegistration, error),
 ) (ticket ioriclient.KanameProjectGrantTicket, alreadyDone bool, err error) {
 	var state adminProjectGrantState
 	marker, err := json.Marshal(state)
@@ -100,13 +119,20 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 	}
 	switch claim := trustedfile.CreatePrivate(file, marker); {
 	case claim == nil:
+		if registerDatabase != nil {
+			state.DatabaseRegistration, err = registerDatabase(ctx)
+			if err == nil && !state.DatabaseRegistration.matches(grant) {
+				err = errAdminDatabaseGrantRegistration
+			}
+			if err != nil {
+				// The binding is still unsubmitted. Kaname handles an explicit replay of the same child registration.
+				return state.Ticket, false, releaseUnsubmittedAdminProjectGrant(file, err)
+			}
+		}
 		state.Ticket, err = client.StartProjectGrant(ctx, subject, grant)
 		if err != nil {
 			if code := ioriclient.ExitCode(err); code >= 2 && code <= 6 && ctx.Err() == nil {
-				if removeErr := os.Remove(file); removeErr != nil {
-					return state.Ticket, false, errors.Join(err, errors.New("cannot release the unsubmitted Kaname grant record"))
-				}
-				return state.Ticket, false, err
+				return state.Ticket, false, releaseUnsubmittedAdminProjectGrant(file, err)
 			}
 			return state.Ticket, false, errors.Join(err, errors.New("verify the exact grant in Kaname before attempting it again"))
 		}
@@ -115,12 +141,15 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 			return state.Ticket, false, err
 		}
 	case errors.Is(claim, trustedfile.ErrExists):
-		raw, err := trustedfile.Read(file, 1024, true)
-		if err != nil || json.Unmarshal(raw, &state) != nil {
-			return state.Ticket, false, errors.New("cannot read the protected Kaname grant record")
+		state, err = readAdminProjectGrant(file)
+		if err != nil {
+			return state.Ticket, false, err
 		}
 		if !ids.IsValid(state.Ticket.OperationID, "iop") || !ids.IsValid(state.Ticket.BindingID, "acb") {
 			return state.Ticket, false, errors.New("the earlier grant outcome is unknown, verify the exact grant in Kaname before creating another")
+		}
+		if registerDatabase != nil && !state.DatabaseRegistration.matches(grant) {
+			return state.Ticket, false, errAdminDatabaseGrantRegistration
 		}
 	default:
 		return state.Ticket, false, errors.New("cannot create the protected Kaname grant record")
@@ -135,6 +164,13 @@ func completeAdminProjectGrant(ctx context.Context, client *ioriclient.ChildRegi
 	}
 	state.Done = true
 	return state.Ticket, false, saveAdminProjectGrant(file, state)
+}
+
+func releaseUnsubmittedAdminProjectGrant(file string, cause error) error {
+	if err := os.Remove(file); err != nil {
+		return errors.Join(cause, errors.New("cannot release the unsubmitted Kaname grant record"))
+	}
+	return cause
 }
 
 func waitAdminProjectGrant(ctx context.Context, poll func(context.Context) (bool, error)) (err error) {
@@ -169,4 +205,13 @@ func saveAdminProjectGrant(path string, state adminProjectGrantState) error {
 		return errors.New("cannot save the protected Kaname grant record")
 	}
 	return nil
+}
+
+func readAdminProjectGrant(file string) (adminProjectGrantState, error) {
+	var state adminProjectGrantState
+	raw, err := trustedfile.Read(file, 1024, true)
+	if err != nil || json.Unmarshal(raw, &state) != nil {
+		return adminProjectGrantState{}, errors.New("cannot read the protected Kaname grant record")
+	}
+	return state, nil
 }

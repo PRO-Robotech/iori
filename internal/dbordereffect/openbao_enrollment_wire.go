@@ -17,6 +17,10 @@ import (
 )
 
 func (r *OpenBaoBindingEnrollmentReader) readNative(ctx context.Context, credential OpenBaoBindingNativeRequestCredential) map[string]any {
+	return r.readNativeMountType(ctx, credential, "")
+}
+
+func (r *OpenBaoBindingEnrollmentReader) readNativeMountType(ctx context.Context, credential OpenBaoBindingNativeRequestCredential, mountType string) map[string]any {
 	ctx, cancel := context.WithDeadline(ctx, credential.ExpiresAt)
 	defer cancel()
 	endpoint := r.origin
@@ -48,10 +52,10 @@ func (r *OpenBaoBindingEnrollmentReader) readNative(ctx context.Context, credent
 	if err != nil || len(raw) > maxOpenBaoBindingResponse || ctx.Err() != nil {
 		return nil
 	}
-	return openBaoEnrollmentData(raw)
+	return openBaoEnrollmentData(raw, mountType)
 }
 
-func openBaoEnrollmentData(raw []byte) map[string]any {
+func openBaoEnrollmentData(raw []byte, mountType string) map[string]any {
 	root := jsonObject(raw)
 	data, _ := root["data"].(map[string]any)
 	id, _ := root["request_id"].(string)
@@ -59,7 +63,7 @@ func openBaoEnrollmentData(raw []byte) map[string]any {
 	if data == nil || !openBaoRequestID.MatchString(id) || id == "00000000-0000-0000-0000-000000000000" ||
 		root["lease_id"] != "" || root["lease_duration"] != json.Number("0") || root["renewable"] != false ||
 		root["wrap_info"] != nil || root["auth"] != nil || (root["warnings"] != nil && (warnings == nil || len(warnings) != 0)) ||
-		(root["mount_type"] != nil && root["mount_type"] != "system" && root["mount_type"] != "token") {
+		!openBaoEnrollmentMountType(root["mount_type"], mountType) {
 		return nil
 	}
 	// OpenBao exposes some system response fields both inside data and at top level.
@@ -73,6 +77,13 @@ func openBaoEnrollmentData(raw []byte) map[string]any {
 		}
 	}
 	return data
+}
+
+func openBaoEnrollmentMountType(value any, exact string) bool {
+	if exact != "" {
+		return value == nil || value == exact
+	}
+	return value == nil || value == "system" || value == "token"
 }
 
 func matchesOpenBaoEnrollmentRole(data map[string]any, lease OpenBaoBindingEnrollmentLease) bool {

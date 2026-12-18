@@ -81,11 +81,10 @@ type DatabaseWorkloadObservation struct {
 	Bindings   []DatabaseWorkloadBinding
 }
 
-// DatabaseWorkloadAuthority verifies that this exact scope, workload subject,
-// client, and complete selector set are already approved. It then reauthorizes
-// them against the live registry and current policy. Both runtime peer roles
-// require an independently approved plan. The caller role alone grants no
-// bootstrap lookup, metadata access or permission to mutate a plan.
+// DatabaseWorkloadAuthority independently verifies the exact scope, workload
+// identity and complete selector set before reading the live registry. A
+// sealed read requires approved delivery material. A preparation read
+// requires a provisioner peer and an accepted declaration with live grants.
 type DatabaseWorkloadAuthority interface {
 	ReadApprovedDatabaseBindings(context.Context, DatabaseWorkloadCheck) (DatabaseWorkloadObservation, error)
 }
@@ -95,6 +94,7 @@ type DatabaseOwnerConfig struct {
 	Peers          []DatabaseOwnerPeer
 	Timeout        time.Duration
 	Declaration    DatabaseDeclarationAuthority
+	Offers         DatabaseOfferAuthority
 	Workload       DatabaseWorkloadAuthority
 	Vault          vaultkv.Endpoint
 	Mounts         []string
@@ -133,7 +133,8 @@ func NewDatabaseOwnerHandler(config DatabaseOwnerConfig) (http.Handler, error) {
 		}
 		peers[peer.URI], keys[peer.SPKISHA256] = peer, struct{}{}
 	}
-	if declaration != (config.Declaration != nil) || workload != (config.Workload != nil) {
+	if declaration != (config.Declaration != nil) || workload != (config.Workload != nil) ||
+		(config.Offers != nil && config.Declaration == nil) {
 		return nil, errInvalidConfig
 	}
 	if workload {
@@ -203,6 +204,9 @@ func (h *databaseOwnerHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if path == DatabasePath {
+		if h.tryServeDatabaseOffer(ctx, w, r, peer, raw) {
+			return
+		}
 		h.serveDeclarations(ctx, w, r, peer, raw)
 		return
 	}
@@ -353,6 +357,10 @@ func (h *databaseOwnerHandler) serveWorkload(ctx context.Context, w http.Respons
 		return
 	}
 	query := request.Query
+	if query.Preparing() && peer.Role != DatabaseProvisionerRole {
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
 	query.Selectors = slices.Clone(query.Selectors)
 	observation, err := h.config.Workload.ReadApprovedDatabaseBindings(ctx, DatabaseWorkloadCheck{Peer: peer, Query: query})
 	readAt := time.Now().UTC()

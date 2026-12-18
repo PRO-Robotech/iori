@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -67,7 +68,7 @@ func (c *Client) GetEnvironment(ctx context.Context, id string) (*ioriv1.Environ
 
 func validView(id string, view *ioriv1.EnvironmentView) bool {
 	env := view.GetEnvironment()
-	if env.GetId() != id || !kanameID.MatchString(env.GetAccountId()) ||
+	if env.GetId() != id || !validOrderTargets(view) || !kanameID.MatchString(env.GetAccountId()) ||
 		!kanameID.MatchString(env.GetProjectId()) || !applicationID.MatchString(env.GetApplicationId()) {
 		return false
 	}
@@ -86,6 +87,30 @@ func validView(id string, view *ioriv1.EnvironmentView) bool {
 		}
 	}
 	return false
+}
+
+// Targets can be absent on an installation without the native database
+// owner. A published list must exactly match the normalized orders in order.
+func validOrderTargets(view *ioriv1.EnvironmentView) bool {
+	targets := view.GetDatabaseOrderTargets()
+	if len(targets) == 0 {
+		return true
+	}
+	current := view.GetCurrent().GetSpec()
+	orders := current.GetDatabaseRequests()
+	if current.GetSchemaVersion() != "2" || len(targets) != len(orders) || len(targets) > spec.MaxDatabaseRequests {
+		return false
+	}
+	seen := make(map[string]bool, len(targets))
+	for i, target := range targets {
+		name, id := target.GetRequestId(), target.GetSourceId()
+		if !databaseidentity.ValidRequestID(name) || name != orders[i].GetId() || orders[i].GetClass() != spec.DatabaseClassPostgresSmall ||
+			!databaseidentity.ValidSourceID(id) || seen[id] || (i > 0 && name <= targets[i-1].GetRequestId()) {
+			return false
+		}
+		seen[id] = true
+	}
+	return true
 }
 
 func EncodeSpec(spec *ioriv1.ApplicationSpec) ([]byte, error) {

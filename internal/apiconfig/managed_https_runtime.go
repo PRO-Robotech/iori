@@ -1,0 +1,226 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/nativeadmission"
+	"github.com/PRO-Robotech/iori/internal/ownercontrol"
+	"github.com/PRO-Robotech/iori/internal/spec"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+)
+
+// assignmentManagedHTTPS enrolls installed platform identities. Tenant route
+// resources and their names come from the authorized web assignment.
+type assignmentManagedHTTPS struct {
+	GatewayClass         kubeobserve.RouteReferenceObject `json:"gatewayClass"`
+	CertificateRequester kubeobserve.RouteReferenceObject `json:"certificateRequester"`
+	ControllerName       string                           `json:"controllerName"`
+	EnvoyNamespace       string                           `json:"envoyNamespace"`
+	ClusterDomain        string                           `json:"clusterDomain"`
+	ExternalDomain       string                           `json:"externalDomain,omitempty"`
+	VaultOrigin          string                           `json:"vaultOrigin"`
+	VaultPKIMount        string                           `json:"vaultPkiMount"`
+	VaultAuthMount       string                           `json:"vaultAuthMount"`
+	RouteCAFile          string                           `json:"routeCaFile"`
+	AuditFile            string                           `json:"auditFile"`
+}
+
+type assignmentManagedHTTPSRuntime struct {
+	guard     *nativeadmission.ManagedHTTPSAdmission
+	writer    *kubeobserve.ManagedHTTPSWriter
+	observer  *kubeobserve.ManagedHTTPSObserver
+	authority *managedHTTPSAuthority
+}
+
+func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Context, cfg assignmentControllerConfig,
+	config *assignmentManagedHTTPS, identity *kubeobserve.ProfileIdentityReader,
+) (*assignmentManagedHTTPSRuntime, error) {
+	lookup := w.deploymentApproval()
+	if config == nil || lookup == nil || lookup.plans == nil || lookup.plans.preparation == nil ||
+		lookup.targets == nil || lookup.kubernetes == nil || lookup.journal == nil || identity == nil || w.effectCredential == nil {
+		return nil, errors.New("managed HTTPS requires the installed ordinary workload gate and projected writer")
+	}
+	profile, err := config.profile(cfg.InstallationID, w.config.ClusterID)
+	if err != nil {
+		return nil, err
+	}
+	roots, err := LoadRoots(config.RouteCAFile)
+	if err != nil {
+		return nil, errors.New("managed HTTPS requires the trusted route CA bundle")
+	}
+	readAudit, err := openManagedHTTPSAudit(config.AuditFile)
+	if err != nil {
+		return nil, err
+	}
+	actor, err := w.managedHTTPSWriter(ctx, identity)
+	if err != nil {
+		return nil, err
+	}
+	cert := profile.CertificateRequester
+	if err := identity.CheckServiceAccount(ctx, cert.Namespace, cert.Name, kubeobserve.UID(cert.UID)); err != nil {
+		return nil, errors.New("managed HTTPS requires the current installed cert-manager identity")
+	}
+	receipts, err := kubeobserve.OpenManagedHTTPSReceipts(cfg.StateDirectory)
+	if err != nil {
+		return nil, err
+	}
+	authority := &managedHTTPSAuthority{profile: profile, lookup: lookup}
+	reader := kubeobserve.RouteReferenceReaderConfig{Origin: w.identity.Origin, RootCAs: w.identity.RootCAs,
+		Credentials: w.identity.Credentials, Timeout: w.identity.Timeout}
+	observer, err := kubeobserve.NewManagedHTTPSObserver(reader, roots)
+	if err != nil {
+		return nil, err
+	}
+	guard, err := nativeadmission.NewManagedHTTPSAdmission(nativeadmission.ManagedHTTPSAdmissionConfig{
+		ClusterID: profile.ClusterID, InstallationID: profile.InstallationID, StateDirectory: cfg.StateDirectory,
+		Writer: actor, WriterCredential: w.effectCredential, ReadAudit: readAudit,
+		ResolveAuthorizedRoute: authority.admittedRoute, CheckWorkload: observer.VerifyCreateWorkload,
+	})
+	if err != nil {
+		_ = observer.Close()
+		return nil, err
+	}
+	reader.Credentials = guard.WriterCredentials
+	writer, err := kubeobserve.NewManagedHTTPSWriter(kubeobserve.ManagedHTTPSWriterConfig{
+		Kubernetes: reader, ClusterID: profile.ClusterID, Receipts: receipts,
+		BeginCreate: guard.BeginCreate, Audit: guard.Audit(), CloseUnadmittedCreate: guard.CloseUnadmittedCreate,
+	})
+	if err != nil {
+		_ = observer.Close()
+		return nil, err
+	}
+	return &assignmentManagedHTTPSRuntime{guard: guard, writer: writer, observer: observer, authority: authority}, nil
+}
+
+func (w *loadedAssignmentInstallationWorkload) managedHTTPSWriter(ctx context.Context, identity *kubeobserve.ProfileIdentityReader) (kubeobserve.PreparedWorkloadCreateActor, error) {
+	const missing = "managed HTTPS requires the exact running controller Pod's projected Kubernetes writer credential"
+	var empty kubeobserve.PreparedWorkloadCreateActor
+	credential, err := w.effectCredential(ctx)
+	if err != nil || ctx.Err() != nil || !w.tokenScope.matches(credential, time.Now()) {
+		return empty, errors.New(missing)
+	}
+	actor, err := kubeobserve.ManagedHTTPSProjectedWriter(credential)
+	scope := w.tokenScope
+	if err != nil || actor.Username != scope.writerUsername() || actor.Namespace != scope.namespace ||
+		actor.ServiceAccount != scope.serviceAccount || actor.PodName != scope.podName || actor.PodUID != scope.podUID ||
+		identity.CheckServiceAccount(ctx, actor.Namespace, actor.ServiceAccount, kubeobserve.UID(actor.UID)) != nil {
+		return empty, errors.New(missing)
+	}
+	// WriterCredentials freezes each operation's token JTI across kubelet rotation.
+	actor.CredentialID = ""
+	return actor, nil
+}
+
+func (c assignmentManagedHTTPS) profile(installation, cluster string) (kubeobserve.ManagedHTTPSProfile, error) {
+	origin, err := ioriclient.NormalizeOrigin(c.VaultOrigin)
+	parsed, parseErr := url.Parse(origin)
+	domain, controller, scoped := strings.Cut(c.ControllerName, "/")
+	auth, authPath := strings.CutPrefix(c.VaultAuthMount, "/v1/auth/")
+	mount, pkiMount := strings.CutPrefix(c.VaultPKIMount, "pki-")
+	if !validMaterialPath(c.RouteCAFile) || !validMaterialPath(c.AuditFile) || c.RouteCAFile == c.AuditFile ||
+		c.GatewayClass.Namespace != "" || !managedHTTPSDNS(c.GatewayClass.Name, false) || !managedHTTPSUID(c.GatewayClass.UID) ||
+		!spec.ValidComponentID(c.CertificateRequester.Namespace) || !managedHTTPSDNS(c.CertificateRequester.Name, false) || !managedHTTPSUID(c.CertificateRequester.UID) ||
+		!spec.ValidComponentID(c.EnvoyNamespace) || !managedHTTPSDNS(c.ClusterDomain, true) ||
+		(c.ExternalDomain != "" && !managedHTTPSDNS(c.ExternalDomain, true)) ||
+		!scoped || !managedHTTPSDNS(domain, true) || controller == "" || len(c.ControllerName) > 253 ||
+		strings.ContainsAny(controller, " \t\r\n\x00") || err != nil || parseErr != nil || origin != c.VaultOrigin ||
+		!managedHTTPSDNS(parsed.Hostname(), true) || !authPath || !spec.ValidComponentID(auth) ||
+		!pkiMount || mount == "" || !spec.ValidComponentID(c.VaultPKIMount) {
+		return kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS installation profile")
+	}
+	return kubeobserve.ManagedHTTPSProfile{
+		InstallationID: installation, ClusterID: cluster, GatewayClass: c.GatewayClass, CertificateRequester: c.CertificateRequester,
+		ControllerName: c.ControllerName, EnvoyNamespace: c.EnvoyNamespace, ClusterDomain: c.ClusterDomain, ExternalDomain: c.ExternalDomain,
+		VaultOrigin: c.VaultOrigin, VaultPKIMount: c.VaultPKIMount, VaultAuthMount: c.VaultAuthMount,
+	}, nil
+}
+
+func managedHTTPSUID(raw string) bool {
+	uid, err := uuid.Parse(raw)
+	return err == nil && uid != uuid.Nil && uid.String() == raw
+}
+
+func managedHTTPSDNS(value string, domain bool) bool {
+	if len(value) > 253 || (domain && !strings.ContainsRune(value, '.')) {
+		return false
+	}
+	if _, err := netip.ParseAddr(value); err == nil {
+		return false
+	}
+	for part := range strings.SplitSeq(value, ".") {
+		if !spec.ValidComponentID(part) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *assignmentManagedHTTPSRuntime) close() {
+	_ = r.writer.Close()
+	_ = r.observer.Close()
+}
+
+func (w *loadedAssignmentInstallationWorkload) managedHTTPS() *assignmentManagedHTTPSRuntime {
+	if w == nil {
+		return nil
+	}
+	return w.managedHTTPSRuntime
+}
+
+// planManagedHTTPS resolves the exact hostname and Issuer specification for
+// the PKI owner before it creates the per-route issuer credentials.
+func (w *loadedAssignmentInstallationWorkload) planManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,
+	component string, version kubeobserve.ManagedHTTPSRevision,
+) (*kubeobserve.ManagedHTTPSRoute, error) {
+	runtime := w.managedHTTPS()
+	if runtime == nil {
+		return nil, kubeobserve.ErrManagedHTTPSPending
+	}
+	bound, err := runtime.authority.resolve(ctx, scope, component, version)
+	if err != nil {
+		return nil, err
+	}
+	if err := runtime.observer.VerifyCreateWorkload(ctx, bound.plan); err != nil {
+		return nil, err
+	}
+	return bound.plan, nil
+}
+
+// reconcileManagedHTTPS uses the exact Issuer UID confirmed by its owner. The
+// writer and observer keep URL publication tied to the same live assignment.
+func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,
+	component string, version kubeobserve.ManagedHTTPSRevision, issuerUID string,
+) (kubeobserve.ManagedHTTPSObservation, error) {
+	runtime := w.managedHTTPS()
+	if runtime == nil {
+		return kubeobserve.ManagedHTTPSObservation{}, kubeobserve.ErrManagedHTTPSPending
+	}
+	bound, err := runtime.authority.resolve(ctx, scope, component, version)
+	if err != nil {
+		return kubeobserve.ManagedHTTPSObservation{}, err
+	}
+	checkCurrent := func(ctx context.Context) error {
+		current, err := runtime.authority.resolve(ctx, scope, component, version)
+		if err != nil {
+			return err
+		}
+		if current.selection != bound.selection || !proto.Equal(current.policy, bound.policy) {
+			return workloadfence.ErrStale
+		}
+		return nil
+	}
+	return runtime.observer.Reconcile(ctx, bound.plan, checkCurrent, runtime.writer.Provision(version, issuerUID))
+}

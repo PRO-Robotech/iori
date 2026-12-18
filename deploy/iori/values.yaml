@@ -51,6 +51,11 @@ assignmentController:
   # accountTemplate.installationWorkload.nativeAdmission. cert-manager
   # supplies webhook trust from Certificate tls-iori-controller-admission-server.
   nativeAdmission: {}
+  # Optional admission for managed HTTPS. The controller config must also set
+  # installationWorkload.nativeAdmission.managedHTTPS. Supply auditClaim for
+  # the installed kube-apiserver RequestResponse JSONL sink and routeCA with
+  # an immutable ConfigMap name and caSha256 for its ca.crt.
+  managedHTTPS: {}
   workloadJournal:
     enabled: false
   storageClass: standard

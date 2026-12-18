@@ -27,6 +27,7 @@ import (
 type NativeDatabaseOrderRuntime struct {
 	Owner            dborderbridge.NativeOwnerConfig
 	Admission        ControllerListener
+	Provider         *NativeDatabaseProviderRuntime
 	GuardConfigFile  string // Trusted writer guard configuration, or supply Owner.CNPG.Guard.
 	PollInterval     time.Duration
 	DiscoveryTimeout time.Duration
@@ -53,7 +54,26 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		return errors.New("could not bind the database order admission listener")
 	}
 	defer listener.Close()
-	owner, err := dborderbridge.OpenNativeOwner(ctx, config.Owner)
+	var owner *dborderbridge.NativeOwner
+	var providerServer *http.Server
+	var providerListener net.Listener
+	if config.Provider != nil {
+		provider := *config.Provider
+		providerServer, err = databaseProviderProbeListener(provider)
+		if err != nil {
+			return err
+		}
+		providerListener, err = (&net.ListenConfig{}).Listen(ctx, "tcp", providerServer.Addr)
+		if err != nil {
+			return errors.New("could not bind the database provider probe listener")
+		}
+		defer providerListener.Close()
+		var probe dborderowner.DatabaseProviderProbe
+		owner, probe, err = dborderbridge.OpenNativeOwnerWithProviderProbe(ctx, config.Owner, provider.Probe)
+		providerServer.Handler = databaseProviderProbeHandler(provider, config.Owner.Registry.Scope, probe)
+	} else {
+		owner, err = dborderbridge.OpenNativeOwner(ctx, config.Owner)
+	}
 	if err != nil {
 		return err
 	}
@@ -61,6 +81,11 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 	server.Handler = owner.Admission
 	group, running := errgroup.WithContext(ctx)
 	group.Go(func() error { return apiserver.ServeBoundOwner(running, listener, server, "database order admission") })
+	if providerServer != nil {
+		group.Go(func() error {
+			return apiserver.ServeBoundOwner(running, providerListener, providerServer, "database provider probe")
+		})
+	}
 	group.Go(func() error {
 		runDatabaseOrderPoll(running, owner.Coordinator, config)
 		return nil

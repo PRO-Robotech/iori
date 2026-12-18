@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/access"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 	"github.com/PRO-Robotech/iori/internal/referencemeta"
@@ -47,6 +48,7 @@ type DatabaseDeclarationIAM struct {
 	peers        map[referencemeta.DatabaseOwnerPeer]struct{}
 	enrollments  map[DatabaseDeclarationEnrollment]struct{}
 	checkSubject func(context.Context, string, string, string) (bool, error)
+	registered   bool
 }
 
 var _ referencemeta.DatabaseDeclarationAuthority = (*DatabaseDeclarationIAM)(nil)
@@ -62,7 +64,11 @@ var (
 // exact binding permissions for the database metadata reader's Environment.
 // Install it as the permission input to MetadataReader.Metadata.
 func NewDatabaseDeclarationIAM(cfg DatabaseDeclarationIAMConfig) (*DatabaseDeclarationIAM, error) {
-	if !cfg.Scope.valid() || len(cfg.Peers) == 0 || len(cfg.Enrollments) == 0 || cfg.CheckSubject == nil {
+	return newDatabaseDeclarationIAM(cfg, false)
+}
+
+func newDatabaseDeclarationIAM(cfg DatabaseDeclarationIAMConfig, registered bool) (*DatabaseDeclarationIAM, error) {
+	if !cfg.Scope.valid() || len(cfg.Peers) == 0 || registered != (len(cfg.Enrollments) == 0) || cfg.CheckSubject == nil {
 		return nil, ErrInvalid
 	}
 	peers := make(map[referencemeta.DatabaseOwnerPeer]struct{}, len(cfg.Peers))
@@ -84,7 +90,7 @@ func NewDatabaseDeclarationIAM(cfg DatabaseDeclarationIAMConfig) (*DatabaseDecla
 		}
 		enrollments[entry] = struct{}{}
 	}
-	return &DatabaseDeclarationIAM{scope: cfg.Scope, peers: peers, enrollments: enrollments, checkSubject: cfg.CheckSubject}, nil
+	return &DatabaseDeclarationIAM{scope: cfg.Scope, peers: peers, enrollments: enrollments, checkSubject: cfg.CheckSubject, registered: registered}, nil
 }
 
 func (e DatabaseDeclarationEnrollment) valid() bool {
@@ -96,7 +102,7 @@ func (e DatabaseDeclarationEnrollment) valid() bool {
 // exact Environment. One subject decision covers the request's Environment and
 // RPC. The operator's per-selector enrollment further restricts that decision.
 func (a *DatabaseDeclarationIAM) CheckDatabaseDeclarations(ctx context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
-	if a == nil || a.checkSubject == nil || ctx.Err() != nil || request.InstallationID != a.scope.InstallationID ||
+	if a == nil || a.checkSubject == nil || ctx == nil || ctx.Err() != nil || request.InstallationID != a.scope.InstallationID ||
 		len(request.Queries) == 0 || len(request.Queries) > maxDatabaseDeclarationQueries {
 		return nil, ErrUnavailable
 	}
@@ -138,7 +144,15 @@ func (a *DatabaseDeclarationIAM) CheckDatabaseDeclarations(ctx context.Context, 
 		return results, nil
 	}
 	for i := range results {
-		_, results[i].Available = a.enrollments[databaseDeclarationEnrollment(results[i].Query)]
+		entry := databaseDeclarationEnrollment(results[i].Query)
+		if a.registered {
+			// The caller still needs an exact, current registration, the
+			// WAL-confirmed publication and a live check of this field.
+			_, valid := databaseidentity.RegistrationTime(entry.Version)
+			results[i].Available = valid && databaseidentity.ValidSourceID(entry.SourceID) && (entry.Key == "dsn" || entry.Key == "ca")
+		} else {
+			_, results[i].Available = a.enrollments[entry]
+		}
 	}
 	return results, nil
 }

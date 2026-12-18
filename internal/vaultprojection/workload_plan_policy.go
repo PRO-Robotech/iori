@@ -195,7 +195,7 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
 	}
 	stage = "launch"
-	if derived.scope != candidate.scope {
+	if derived.scope != candidate.scope || !slices.Equal(derived.database, candidate.database) {
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionNotReady
 	}
 	desired := Desired{Key: key, WorkloadClientID: slot.pin.ClientID, Rules: candidate.rules}
@@ -206,7 +206,7 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 		return WorkloadPlanPolicyEvidence{}, ErrProjectionNotReady
 	}
 	stage = "candidate-authorization"
-	allowed, _, err := slot.authorizePlan(ctx, candidate, true)
+	allowed, err := slot.authorizeManagedBindings(ctx, candidate)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
 	}
@@ -226,6 +226,13 @@ func (p *WorkloadPlanPolicy) readManagedApplied(ctx context.Context, candidate *
 	applied, err := p.applied.readVerifiedFromApplied(ctx, key, candidate.rules, head)
 	if err != nil {
 		return WorkloadPlanPolicyEvidence{}, err
+	}
+	if len(derived.databaseFacts) != 0 {
+		stage = "database-source"
+		latest, err := slot.readManagedDatabaseBindings(ctx, derived.prepareTarget, candidate.placement)
+		if err != nil || !slices.Equal(derived.databaseFacts, latest) {
+			return WorkloadPlanPolicyEvidence{}, ErrProjectionUnavailable
+		}
 	}
 	evidence := WorkloadPlanPolicyEvidence{
 		Applied: applied, ScopedDigest: slot.scopedPolicyDigest(compiled.policy),

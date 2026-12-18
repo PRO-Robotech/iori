@@ -33,6 +33,7 @@ type vaultProjectionOwnerConfig struct {
 	Authority                ReadOwner                  `json:"candidateAuthority"`
 	Runtime                  *ReadOwner                 `json:"runtimeBindingAuthority,omitempty"`
 	DatabaseOwner            *ReadOwner                 `json:"databaseBindingAuthority,omitempty"`
+	DatabasePreparationOwner *ReadOwner                 `json:"databasePreparationAuthority,omitempty"`
 	Vault                    projectionOwnerVault       `json:"vault"`
 	Proof                    *projectionOwnerProof      `json:"proof,omitempty"`
 	CatalogFile              string                     `json:"catalogFile,omitempty"`
@@ -568,6 +569,10 @@ func loadVaultProjectionOwner(path string) (vaultProjectionOwnerConfig, error) {
 	if cfg.NativeWorkloads != nil && len(cfg.Workloads) != 0 {
 		return cfg, errors.New("native workload discovery requires a profile without static workloads")
 	}
+	if cfg.DatabasePreparationOwner != nil && (len(cfg.Vault.DatabaseKVMounts) == 0 ||
+		(cfg.NativeWorkloads == nil && !slices.ContainsFunc(cfg.Workloads, usesManagedDeploymentACL))) {
+		return cfg, errors.New("Vault database preparation requires managed workload slots and pinned database mounts")
+	}
 	if proof := cfg.Proof; proof != nil {
 		runtime := proof.RuntimePlanPolicyCaller
 		if runtime != "" && (!ownerhttp.ValidPeerURI(runtime) || proof.PlanPolicyCaller == "" ||
@@ -672,7 +677,7 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 	metadata *installedVaultProjectionMetadata, app *vaultgrant.NativeWorkloadApplication,
 ) ([]*vaultprojection.WorkloadSlot, func(), error) {
 	if len(c.Workloads) == 0 && c.NativeWorkloads == nil {
-		if c.Runtime != nil || c.DatabaseOwner != nil || len(c.Vault.DatabaseKVMounts) != 0 {
+		if c.Runtime != nil || c.DatabaseOwner != nil || c.DatabasePreparationOwner != nil || len(c.Vault.DatabaseKVMounts) != 0 {
 			return nil, nil, errors.New("Vault binding authorities and database mounts require an installed workload slot")
 		}
 		return nil, func() {}, nil
@@ -708,22 +713,48 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 		}
 		identities = append(identities, vaultRouteIdentity{&actors.ClientCertificate, x509.ExtKeyUsageClientAuth})
 	}
-	var database vaultprojection.DatabaseBindingAuthority
-	if (c.DatabaseOwner == nil) != (len(c.Vault.DatabaseKVMounts) == 0) {
-		return nil, nil, errors.New("Vault database mounts require a pinned database binding authority")
+	var database, preparation vaultprojection.DatabaseBindingAuthority
+	if len(c.Vault.DatabaseKVMounts) != 0 {
+		managed := c.NativeWorkloads != nil || slices.ContainsFunc(c.Workloads, usesManagedDeploymentACL)
+		sealed := c.NativeWorkloads == nil && slices.ContainsFunc(c.Workloads, func(slot projectionWorkloadSlot) bool {
+			return !usesManagedDeploymentACL(slot)
+		})
+		if (managed && c.DatabasePreparationOwner == nil) || (sealed && c.DatabaseOwner == nil) {
+			return nil, nil, errors.New("Vault database mounts require pinned authorities for the enabled workload roles")
+		}
+	} else if c.DatabaseOwner != nil || c.DatabasePreparationOwner != nil {
+		return nil, nil, errors.New("Vault database authorities require pinned database mounts")
 	}
-	if c.DatabaseOwner != nil {
-		owner := *c.DatabaseOwner
+	var dbServer ownerhttp.Config
+	for _, role := range []struct {
+		source *ReadOwner
+		client *vaultprojection.DatabaseBindingAuthority
+	}{{c.DatabaseOwner, &database}, {c.DatabasePreparationOwner, &preparation}} {
+		if role.source == nil {
+			continue
+		}
+		owner := *role.source
 		if !exactHTTPSOrigin(owner.Origin) || owner.Origin == c.Runtime.Origin || owner.Origin == c.Authority.Origin || owner.Origin == c.Vault.Origin {
 			return nil, nil, errors.New("Vault database bindings require an independent owner origin")
 		}
-		peers = append(peers, owner.PeerURI)
+		sharedServer := owner.Origin == dbServer.Origin && owner.PeerURI == dbServer.PeerURI
+		if !sharedServer {
+			if owner.Origin == dbServer.Origin || slices.Contains(peers, owner.PeerURI) {
+				return nil, nil, errors.New("Vault database roles must pin the same server or distinct endpoints")
+			}
+			peers = append(peers, owner.PeerURI)
+		}
 		dbTransport, err := c.projectionAuthorityTransport(owner, peers)
 		if err != nil {
 			return nil, nil, err
 		}
+		if sharedServer && !dbTransport.RootCAs.Equal(dbServer.RootCAs) {
+			return nil, nil, errors.New("Vault database roles must use the same trust for their shared server")
+		}
+		dbServer = dbTransport
+		owners = append(owners, dbTransport)
 		identities = append(identities, vaultRouteIdentity{&dbTransport.ClientCertificate, x509.ExtKeyUsageClientAuth})
-		database, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
+		*role.client, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
 			InstallationID: c.InstallationID, Vault: c.projectionConfig().Endpoint, Mounts: c.Vault.DatabaseKVMounts, Owner: dbTransport,
 		})
 		if err != nil {
@@ -738,7 +769,7 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 		return nil, nil, err
 	}
 	if c.NativeWorkloads != nil {
-		return c.openNativeWorkloadSlots(ctx, transport, bindings, database, peers, identities, owners, app)
+		return c.openNativeWorkloadSlots(ctx, transport, bindings, preparation, peers, identities, owners, app)
 	}
 	slots := make([]*vaultprojection.WorkloadSlot, 0, len(c.Workloads))
 	var closers []func()
@@ -748,7 +779,11 @@ func (c *vaultProjectionOwnerConfig) openWorkloadSlots(ctx context.Context, rese
 		}
 	}
 	for _, w := range c.Workloads {
-		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, database, transport, peers, identities, metadata)
+		authority := database
+		if usesManagedDeploymentACL(w) {
+			authority = preparation
+		}
+		slot, closeSlot, err := c.openWorkloadSlot(w, bindings, authority, transport, peers, identities, metadata)
 		if err != nil {
 			closeSlots()
 			return nil, nil, err

@@ -4,8 +4,11 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -16,6 +19,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
@@ -28,16 +32,19 @@ import (
 )
 
 type assignmentWorkloadPlanPreparation struct {
-	ProfileDigest        string    `json:"profileDigest"`
-	SubjectTokenAudience string    `json:"subjectTokenAudience"`
-	VaultAudience        string    `json:"vaultAudience"`
-	ProtectedOwnerCAFile string    `json:"protectedOwnerCaFile"`
-	PolicyOwner          ReadOwner `json:"policyOwner"`
+	ProfileDigest        string     `json:"profileDigest"`
+	SubjectTokenAudience string     `json:"subjectTokenAudience"`
+	VaultAudience        string     `json:"vaultAudience"`
+	ProtectedOwnerCAFile string     `json:"protectedOwnerCaFile"`
+	PolicyOwner          ReadOwner  `json:"policyOwner"`
+	DatabaseOwner        *ReadOwner `json:"databaseBindingAuthority,omitempty"`
+	DatabaseMounts       []string   `json:"databaseKvMounts,omitempty"`
 }
 
 type loadedWorkloadPlanPreparation struct {
 	material           workloadplanapproval.MaterialConfig
 	policy             workloadplanapproval.PolicyReader
+	database           referencemeta.DatabaseWorkloadReader
 	pin                controllerEndpointPin
 	deploymentApproval *assignmentDeploymentApproval
 }
@@ -73,6 +80,27 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 	if err != nil {
 		return nil, err
 	}
+	var database referencemeta.DatabaseWorkloadReader
+	if (p.DatabaseOwner != nil) != (len(p.DatabaseMounts) != 0) {
+		return nil, errors.New("local workload plan preparation requires a pinned database owner and mounts")
+	}
+	if p.DatabaseOwner != nil {
+		databaseTrust, databasePin, err := loadControllerEndpoint(*p.DatabaseOwner, min(budget, 3*time.Second))
+		if err != nil {
+			return nil, err
+		}
+		if databasePin.Origin == vault.Origin || databasePin.Origin == owner || databasePin.Origin == kaname ||
+			bytes.Equal(databaseTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo, policyTrust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) ||
+			!claimControllerEndpoint(databasePin, claims.origins, claims.identities) {
+			return nil, errors.New("local workload plan preparation requires a distinct database provisioner endpoint")
+		}
+		database, err = referencemeta.NewDatabaseWorkloadClient(referencemeta.DatabaseWorkloadConfig{
+			InstallationID: installation, Vault: vault, Mounts: p.DatabaseMounts, Owner: databaseTrust,
+		})
+		if err != nil {
+			return nil, err
+		}
+	}
 	var reader *kubeobserve.ProfileIdentityReader
 	if a.Kubernetes.ReadTokenFile == "" && identityCredential != nil {
 		reader, err = a.Kubernetes.loadWithCredential(a.ClusterID, budget, identityCredential)
@@ -82,10 +110,10 @@ func (p assignmentWorkloadPlanPreparation) load(installation string, a workloadP
 	if err != nil {
 		return nil, err
 	}
-	return &loadedWorkloadPlanPreparation{policy: policy, pin: pin, material: workloadplanapproval.MaterialConfig{
+	return &loadedWorkloadPlanPreparation{policy: policy, database: database, pin: pin, material: workloadplanapproval.MaterialConfig{
 		ProfileDigest: p.ProfileDigest, SubjectTokenAudience: p.SubjectTokenAudience, FederationTokenAudience: a.Issuer,
 		KanameOrigin: kaname, Vault: vault, VaultAudience: p.VaultAudience, OwnerOrigin: owner, OwnerCA: ca,
-		OwnerCADigest: a.ProtectedOwnerCADigest, Reader: reader,
+		OwnerCADigest: a.ProtectedOwnerCADigest, Reader: reader, DatabaseMounts: slices.Clone(p.DatabaseMounts),
 	}}, nil
 }
 
@@ -126,7 +154,7 @@ func (p *loadedAssignmentLocalPlan) bindPreparation(owner *workloadfence.Owner, 
 	key := owner.Key()
 	material := p.scopedPlanMaterial(key, object, serviceAccountUID, component, renderer)
 	slot := &boundWorkloadPlanPreparation{material: material, deploymentUID: object.UID, targets: targets,
-		fence: fence, policy: p.preparation.policy, publish: publish}
+		fence: fence, policy: p.preparation.policy, database: p.preparation.database, publish: publish}
 	approver, err := workloadplanapproval.New(workloadplanapproval.Config{Key: key, ComponentID: component, ProfileID: p.profile,
 		Targets: targets, Renderer: renderer, Policy: slot.policy, Fence: fence, Material: slot.verifyMaterial, Store: p.storage})
 	if err != nil {
@@ -152,6 +180,7 @@ type boundWorkloadPlanPreparation struct {
 	targets       workloadfederation.ActiveTargetReader
 	fence         effectreadback.WorkloadFenceReader
 	policy        workloadplanapproval.PolicyReader
+	database      referencemeta.DatabaseWorkloadReader
 	publish       publishWorkloadMaterial
 	approver      *workloadplanapproval.Approver
 }
@@ -177,7 +206,11 @@ func (p *boundWorkloadPlanPreparation) prepare(ctx context.Context, hinted *iori
 	if err != nil {
 		return err
 	}
-	plan, configMap, err := factory.Prepare(ctx, target, nil)
+	database, err := p.readDatabaseBindings(ctx, target, scope, selection)
+	if err != nil {
+		return err
+	}
+	plan, configMap, err := factory.Prepare(ctx, target, database)
 	if err != nil {
 		return err
 	}
@@ -191,6 +224,10 @@ func (p *boundWorkloadPlanPreparation) prepare(ctx context.Context, hinted *iori
 	if !workloaddelivery.ValidMaterialDigest(plan.ACLDigest) {
 		return workloadfence.ErrUnavailable
 	}
+	latestDatabase, err := p.readDatabaseBindings(ctx, target, scope, selection)
+	if err != nil {
+		return err
+	}
 	_, currentSelection, err := p.readSelection(ctx, scope, specDigest)
 	if err != nil {
 		return err
@@ -199,7 +236,8 @@ func (p *boundWorkloadPlanPreparation) prepare(ctx context.Context, hinted *iori
 	if err != nil {
 		return err
 	}
-	if ctx.Err() != nil || currentSelection != selection || before.InventoryDigest != after.InventoryDigest || !time.Now().Before(selection.expiresAt) {
+	if ctx.Err() != nil || currentSelection != selection || !slices.Equal(database, latestDatabase) ||
+		before.InventoryDigest != after.InventoryDigest || !time.Now().Before(selection.expiresAt) {
 		return workloadfence.ErrStale
 	}
 	if err := p.publish(ctx, p.material.Identity, p.deploymentUID, plan.DirectDelivery.MaterialDigest, configMap); err != nil {
@@ -207,6 +245,21 @@ func (p *boundWorkloadPlanPreparation) prepare(ctx context.Context, hinted *iori
 	}
 	_, err = p.approver.Approve(ctx, plan)
 	return err
+}
+
+func (p *boundWorkloadPlanPreparation) readDatabaseBindings(ctx context.Context, target *ioriv1.ControllerTarget,
+	scope statusevidence.Scope, selection workloadPreparationSelection,
+) ([]referencemeta.DatabaseWorkloadBinding, error) {
+	material, address := p.material, scope.Address
+	identity := material.Identity
+	return deploymentrender.ReadNativeDatabaseBindings(ctx, target, workloaddelivery.Scope{
+		InstallationID: material.Key.InstallationID, ClusterID: identity.ClusterID,
+		AccountID: address.AccountID, ProjectID: address.ProjectID, ApplicationID: address.ApplicationID,
+		EnvironmentID: address.EnvironmentID, ComponentID: material.ComponentID, NamespaceUID: string(identity.NamespaceUID),
+		ServiceAccountUID: string(identity.ServiceAccountUID), ProfileID: material.ProfileID, ProfileDigest: material.ProfileDigest,
+		VaultNamespace: material.Vault.Namespace, AssignmentGeneration: strconv.FormatInt(scope.AssignmentGeneration, 10),
+		Revision: strconv.FormatInt(scope.SpecRevision, 10),
+	}, selection.serviceAccountID, selection.clientID, p.database)
 }
 
 func (p *boundWorkloadPlanPreparation) verifyMaterial(ctx context.Context, plan *effectreadback.WorkloadPlan) (bool, error) {

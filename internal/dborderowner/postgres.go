@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -59,9 +60,7 @@ func (c Config) validReference(reference workloaddelivery.Reference) bool {
 
 func (c Config) expectedBinding(key Key) Binding {
 	a := key.Scope.Address
-	identity := strings.Join([]string{"iori/database-order-source/v1", key.Scope.InstallationID, a.AccountID, a.ProjectID,
-		a.ApplicationID, a.EnvironmentID, key.RequestID}, "\x00")
-	source := "db-" + strings.TrimPrefix(digest([]byte(identity)), "sha256:")
+	source := databaseidentity.SourceID(key.Scope.InstallationID, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, key.RequestID)
 	return Binding{SourceID: source, LogicalVersion: "initial", Reference: workloaddelivery.Reference{
 		Path: c.VaultPathPrefix + "/" + source, Version: "1",
 	}}

@@ -20,10 +20,12 @@ import (
 	"github.com/PRO-Robotech/iori/internal/deploymentrender"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/referencemeta"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/vaultgrant"
 	"github.com/PRO-Robotech/iori/internal/vaultkv"
+	"github.com/PRO-Robotech/iori/internal/workloaddelivery"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
@@ -92,6 +94,96 @@ func TestManagedDeploymentACLReconcilesBeforeApproval(t *testing.T) {
 
 func readTestPlanInventory(ctx context.Context, key ProjectionKey, inventory DesiredSource) (Desired, error) {
 	return inventory.ReadDesired(ctx, key)
+}
+
+func TestManagedDeploymentACLChecksDatabasePreparationThroughReadback(t *testing.T) {
+	f, original, _ := managedDeploymentACLFixture(t)
+	config, pin := original.config, original.pin
+	pin.ServiceAccountID, pin.ClientID = "sva0123456789abcdefg", "soc0123456789abcdefg"
+	config.WorkloadClients = map[string]string{"service_account:" + pin.ServiceAccountID: pin.ClientID}
+	config.DatabaseMounts = []string{"database"}
+	selector := referencemeta.DatabaseWorkloadSelector{Slot: "DATABASE_URL", SourceID: "notes-db", Version: "issued-v2", Key: "dsn"}
+	component := f.target.Current.Spec.Components[0]
+	component.Bindings = append(component.Bindings, &ioriv1.EnvBinding{Kind: "database", EnvName: selector.Slot,
+		Ref: &ioriv1.ExternalRef{Id: selector.SourceID, Version: selector.Version}, Key: selector.Key})
+	saveManagedACLSpec(t, f.target)
+	vault := config.Endpoint
+	vault.KVMount = "database"
+	fact := referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: vault, SourceRevision: "2", SourceDigest: journalTestDigest("b"),
+		Reference: workloaddelivery.Reference{Path: "database/data/notes-v2", Version: "7"}}
+	var slot *WorkloadSlot
+	var revoked bool
+	readDatabase := databaseBindingFunc(func(_ context.Context, q referencemeta.DatabaseWorkloadQuery) ([]referencemeta.DatabaseWorkloadBinding, error) {
+		expected := slot.deliveryScope(f.delivery.Profile.Scope, "")
+		if !q.Preparing() || q.PrepareSpecDigest != f.target.Current.SpecDigest || q.Scope != expected || !q.Scope.ValidForPreparation() ||
+			q.ServiceAccountID != pin.ServiceAccountID || q.ClientID != pin.ClientID ||
+			!slices.Equal(q.Selectors, []referencemeta.DatabaseWorkloadSelector{selector}) {
+			t.Fatal("managed policy used foreign selectors or the sealed database route")
+		}
+		if revoked {
+			return nil, nil
+		}
+		return []referencemeta.DatabaseWorkloadBinding{fact}, nil
+	})
+	slot = newWorkloadSlot(config, pin, f, readDatabase)
+	if slot == nil {
+		t.Fatal("could not pin the database preparation authority")
+	}
+	slot.deploy = original.deploy
+	inventory, err := NewWorkloadInventory(nil, slot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.native.versioned = true
+	native := &workloadPolicyFixture{reconcileTestVault: f.native, name: "iori-workload-v1-" + pin.ClientID}
+	writer, err := NewReconciler(slot.config, f.journal, native, inventory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	current, err := slot.managedDeployment(ctx)
+	if err != nil || current == nil || len(current.databaseFacts) != 1 || !slices.Contains(current.rules,
+		vaultgrant.ACLProfile{Path: fact.Reference.Path, Capability: "read"}) {
+		t.Fatalf("database preparation did not derive the ACL: %v", err)
+	}
+	plan := *f.delivery.Profile
+	plan.LaunchPlanDigest, plan.ACLDigest = current.scope.LaunchPlanDigest, ""
+	plan.Bindings, plan.Render, err = deploymentrender.ResolveNativeBindings(pin.Address, pin.ComponentID, config.Endpoint,
+		config.DatabaseMounts, f.target, []referencemeta.DatabaseWorkloadBinding{fact})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Reconcile(ctx, slot.key); err != nil {
+		t.Fatal(err)
+	}
+	check := func() (WorkloadPlanPolicyEvidence, error) {
+		return inventory.ReadManagedPlanPolicy(ctx, writer.reader, readTestPlanInventory, &plan)
+	}
+	if evidence, err := check(); err != nil || !evidence.valid() {
+		t.Fatalf("did not verify database ACL before publishing the plan: %v", err)
+	}
+	position := slices.IndexFunc(plan.Render, func(entry effectreadback.WorkloadRenderBinding) bool { return entry.Slot == selector.Slot })
+	accepted := plan.Render[position]
+	plan.Render[position] = effectreadback.NewWorkloadRenderBinding(accepted.Slot, accepted.VaultDataPath, 8, accepted.Key, accepted.FileName)
+	if _, err := check(); !errors.Is(err, ErrProjectionNotReady) {
+		t.Fatalf("a different physical version was accepted under the same ACL: %v", err)
+	}
+	plan.Render[position] = accepted
+
+	reads := len(f.requests)
+	f.afterIAM = func() {
+		if len(f.requests) == reads+2 {
+			fact.SourceDigest = journalTestDigest("c")
+		}
+	}
+	if _, err := check(); !errors.Is(err, ErrProjectionUnavailable) {
+		t.Fatalf("an altered publication witness was accepted: %v", err)
+	}
+	f.afterIAM = nil
+	revoked = true
+	if _, err := writer.Reconcile(ctx, slot.key); err != nil || strings.Contains(f.native.policy, fact.Reference.Path) {
+		t.Fatalf("a revoked database grant retained its ACL: %v", err)
+	}
 }
 
 func TestManagedPlanPolicyRequiresCurrentLaunchAndAppliedACL(t *testing.T) {

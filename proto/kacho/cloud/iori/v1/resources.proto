@@ -70,6 +70,14 @@ message EnvironmentView {
   optional string spec_state = 2;
   optional string write_precondition = 3;
   SpecSnapshot current = 4;
+  // Deterministic registration targets for accepted orders. These do not
+  // attest provisioning, grant access or disclose connection material.
+  repeated DatabaseOrderTarget database_order_targets = 5;
+}
+
+message DatabaseOrderTarget {
+  string request_id = 1;
+  string source_id = 2;
 }
 
 message ListApplicationsResponse {

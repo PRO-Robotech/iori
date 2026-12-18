@@ -27,7 +27,7 @@ func (f declarationDecision) CheckDatabaseDeclarations(ctx context.Context, requ
 
 func metadataFixture() (*MetadataAuthority, Publication) {
 	scope := Scope{InstallationID: "test", Address: store.Address{AccountID: "account", ProjectID: "project",
-		ApplicationID: "app", EnvironmentID: "db-env"}}
+		ApplicationID: "iap-00000000000000000", EnvironmentID: "ien-00000000000000000"}}
 	vault := vaultkv.Endpoint{Origin: "https://vault.test", KVMount: "database", AuthMode: vaultkv.AuthProtectedOAuth}
 	fact := Publication{Key: Key{Scope: scope, RequestID: "notes-db"}, Vault: vault,
 		Binding: Binding{SourceID: "db-source", LogicalVersion: "initial",
@@ -95,6 +95,7 @@ func TestDatabaseMetadataChecksDeclarationBeforeReadingExactVersion(t *testing.T
 func TestDatabaseMetadataRequiresCompleteCurrentWorkloadApproval(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
+		preparing  bool
 		change     func(*DatabaseWorkloadApproval)
 		changeLive func(*DatabaseBindingObservation)
 		want       int
@@ -103,6 +104,13 @@ func TestDatabaseMetadataRequiresCompleteCurrentWorkloadApproval(t *testing.T) {
 		observed   int
 	}{
 		{name: "complete exact approval", want: 2, reads: 1, observed: 1},
+		{name: "preparation resolves the exact published version", preparing: true, want: 2, reads: 1, observed: 1},
+		{name: "preparation requires explicit approval", preparing: true, change: func(p *DatabaseWorkloadApproval) {
+			p.PrepareSpecDigest = ""
+		}, wantErr: true},
+		{name: "preparation rejects an injected physical reference", preparing: true, change: func(p *DatabaseWorkloadApproval) {
+			p.Slots[0].Reference = workloaddelivery.Reference{Path: "db/data/another-binding", Version: "1"}
+		}, wantErr: true},
 		{name: "denied", change: func(p *DatabaseWorkloadApproval) { p.Slots = nil }},
 		{name: "only one slot", change: func(p *DatabaseWorkloadApproval) { p.Slots = p.Slots[:1] }, wantErr: true},
 		{name: "foreign peer identity in approval", change: func(p *DatabaseWorkloadApproval) { p.ClientID = "different" }, wantErr: true},
@@ -121,22 +129,34 @@ func TestDatabaseMetadataRequiresCompleteCurrentWorkloadApproval(t *testing.T) {
 			scope := workloaddelivery.Scope{InstallationID: a.scope.InstallationID, AccountID: a.scope.Address.AccountID,
 				ProjectID: a.scope.Address.ProjectID, ApplicationID: a.scope.Address.ApplicationID,
 				EnvironmentID: a.scope.Address.EnvironmentID, VaultNamespace: a.vault.Namespace,
+				ClusterID: "cluster-a", ComponentID: "worker", ProfileID: "profile",
+				NamespaceUID: "5109bf52-d02b-4af5-be60-bf6cefe901b3", ServiceAccountUID: "5109bf52-d02b-4af5-be60-bf6cefe901b4",
+				ProfileDigest:        "sha256:" + strings.Repeat("b", 64),
 				AssignmentGeneration: "2", Revision: "3", LaunchPlanDigest: "sha256:" + strings.Repeat("a", 64)}
 			query := referencemeta.DatabaseWorkloadQuery{Scope: scope, ServiceAccountID: "app", ClientID: "launcher"}
+			role := referencemeta.DatabaseVerifierRole
+			reference := fact.Binding.Reference
+			if tc.preparing {
+				query.Scope.LaunchPlanDigest = ""
+				query.PrepareSpecDigest = "sha256:" + strings.Repeat("c", 64)
+				role = referencemeta.DatabaseProvisionerRole
+				reference = workloaddelivery.Reference{}
+			}
 			for _, key := range []string{"dsn", "ca"} {
 				query.Selectors = append(query.Selectors, referencemeta.DatabaseWorkloadSelector{
 					Slot: strings.ToUpper(key), SourceID: fact.Binding.SourceID, Version: fact.Binding.LogicalVersion, Key: key})
 			}
-			request := referencemeta.DatabaseWorkloadCheck{Query: query, Peer: referencemeta.DatabaseOwnerPeer{Role: referencemeta.DatabaseVerifierRole}}
+			request := referencemeta.DatabaseWorkloadCheck{Query: query, Peer: referencemeta.DatabaseOwnerPeer{Role: role}}
 			a.workload = func(_ context.Context, check referencemeta.DatabaseWorkloadCheck) (DatabaseWorkloadApproval, error) {
 				if !reflect.DeepEqual(check, request) {
 					t.Fatal("the workload identity or slot batch changed")
 				}
 				now := time.Now().UTC()
-				approval := DatabaseWorkloadApproval{Scope: scope, ServiceAccountID: query.ServiceAccountID, ClientID: query.ClientID,
-					MeasuredAt: now, ExpiresAt: now.Add(time.Second), Vault: fact.Vault, Slots: []ApprovedDatabaseSlot{
-						{Selector: query.Selectors[1], Reference: fact.Binding.Reference},
-						{Selector: query.Selectors[0], Reference: fact.Binding.Reference},
+				approval := DatabaseWorkloadApproval{Scope: query.Scope, ServiceAccountID: query.ServiceAccountID, ClientID: query.ClientID,
+					PrepareSpecDigest: query.PrepareSpecDigest, MeasuredAt: now, ExpiresAt: now.Add(time.Second),
+					Vault: fact.Vault, Slots: []ApprovedDatabaseSlot{
+						{Selector: query.Selectors[1], Reference: reference},
+						{Selector: query.Selectors[0], Reference: reference},
 					}}
 				if tc.change != nil {
 					tc.change(&approval)

@@ -2,6 +2,7 @@
 """Render the explicit installation workload profile without a cluster."""
 
 from copy import deepcopy
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -30,6 +31,10 @@ NATIVE_LISTEN = {
     "keyFile": f"{MATERIAL}/native-admission.key",
 }
 NATIVE_VALUES = {"apiServerCIDR": "192.0.2.9/32"}
+MANAGED_AUDIT = "/var/run/iori/managed-https-audit"
+MANAGED_ROUTE_CA = "fixture-managed-route-ca"
+GATEWAY_CLASS_UID = "10000000-1234-4234-8234-000000000001"
+CERT_MANAGER_UID = "10000000-1234-4234-8234-000000000002"
 
 
 CONFIG = {
@@ -103,7 +108,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         return next(doc for doc in resources.get("ConfigMaps", [resources["ConfigMap"]]) if doc["metadata"]["name"] == name)
 
     def render(self, config, error=None, materials=None, native_values=None, workload_journal=False, runtime_class=None,
-               external=None, release="iori"):
+               external=None, release="iori", managed_values=None):
         material_files = dict(materials or {})
         material_files["config.json"] = json.dumps(config)
         values = {
@@ -124,6 +129,8 @@ class InstallationWorkloadTests(unittest.TestCase):
         }
         if native_values is not None:
             values["assignmentController"]["nativeAdmission"] = native_values
+        if managed_values is not None:
+            values["assignmentController"]["managedHTTPS"] = managed_values
         if runtime_class is not None:
             values["nativeWorkloadRuntimeClass"] = runtime_class
         result = subprocess.run([
@@ -191,6 +198,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(rendered["Role"]["rules"], [{
             "apiGroups": [""], "resources": ["serviceaccounts/token"], "resourceNames": [CONTROLLER], "verbs": ["create"],
         }])
+        self.assertNotIn("managed-https-audit", [volume["name"] for volume in pod["volumes"]])
         rule, = rendered["ValidatingAdmissionPolicy"]["spec"]["matchConstraints"]["resourceRules"]
         self.assertEqual(rule["resources"], ["serviceaccounts/token"])
         self.assertIn(KANAME_ORIGIN, rendered["ValidatingAdmissionPolicy"]["spec"]["validations"][0]["expression"])
@@ -202,6 +210,119 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(projected, {"tls-iori-controller-to-api-client", "tls-iori-controller-to-proxy-client", "tls-iori-controller-to-plan-owner-client", "tls-iori-controller-workload-signer"})
         self.assertFalse(any("/secrets/" in path for path in self.server.requests))
         self.assertEqual(rendered["NetworkPolicy"]["spec"]["ingress"], [])
+
+    def managed_https_config(self):
+        config = self.native_config()
+        self.prepare_local_plan(config)
+        native = config["accountTemplate"]["installationWorkload"]["nativeAdmission"]
+        native["managedHTTPS"] = {
+            "gatewayClass": {"name": "fixture-envoy"},
+            "certificateRequester": {"namespace": "prt-cert-manager", "name": "cert-manager"},
+            "controllerName": "gateway.envoyproxy.io/prt-envoy",
+            "envoyNamespace": "prt-envoy", "clusterDomain": "cluster.local",
+            "vaultOrigin": "https://openbao.prt-openbao.svc.cluster.local:8215",
+            "vaultPkiMount": "pki-web", "vaultAuthMount": "/v1/auth/k8s-kind",
+        }
+        group = "gateway.networking.k8s.io/v1"
+        self.server.documents[f"/apis/{group}"]["resources"].extend(fixture.discovery(group, [
+            ("gatewayclasses", "GatewayClass", False),
+        ])["resources"])
+        self.server.documents[f"/apis/{group}/gatewayclasses/fixture-envoy"] = {
+            "apiVersion": group, "kind": "GatewayClass", "metadata": {"name": "fixture-envoy", "uid": GATEWAY_CLASS_UID},
+            "spec": {"controllerName": native["managedHTTPS"]["controllerName"]},
+        }
+        self.server.documents["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": {"namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID},
+        }
+        issued.public_map(self.server.documents, NAMESPACE, MANAGED_ROUTE_CA, {"ca.crt": issued.EXTERNAL_CA})
+        values = {"auditClaim": "fixture-managed-https-audit", "routeCA": {
+            "configMap": MANAGED_ROUTE_CA, "caSha256": sha256(issued.EXTERNAL_CA.encode()).hexdigest(),
+        }}
+        runtime_class = yaml.safe_load((CHART.parent / "kind-mvp/prerequisites/iori-combined.yaml").read_text())["nativeWorkloadRuntimeClass"]
+        inputs = {"native_values": NATIVE_VALUES, "workload_journal": True, "runtime_class": runtime_class}
+        return config, values, inputs
+
+    def test_managed_https_uses_native_server_tls_and_only_enrolled_resources(self):
+        config, values, inputs = self.managed_https_config()
+        rendered = self.render(config, managed_values=values, **inputs)
+        webhooks = rendered["ValidatingWebhookConfiguration"]["webhooks"]
+        managed, = [hook for hook in webhooks if hook["name"] == "managed-https-create.iori.pro-robotech.io"]
+        self.assertNotIn("caBundle", managed["clientConfig"])
+        self.assertEqual(rendered["ValidatingWebhookConfiguration"]["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
+                         f"{NAMESPACE}/{NATIVE_CERTIFICATE}")
+        self.assertEqual(managed["clientConfig"], {
+            **webhooks[0]["clientConfig"], "service": {**webhooks[0]["clientConfig"]["service"], "path": "/validate/managed-https-create"},
+        })
+        self.assertEqual((managed["failurePolicy"], managed["matchPolicy"], managed["sideEffects"], managed["admissionReviewVersions"]),
+                         ("Fail", "Exact", "NoneOnDryRun", ["v1"]))
+        groups = {
+            "": ["services"], "networking.k8s.io": ["networkpolicies"], "cert-manager.io": ["certificates"],
+            "gateway.envoyproxy.io": ["envoyproxies"], "gateway.networking.k8s.io": ["gateways", "httproutes"],
+        }
+        self.assertEqual(managed["rules"], [
+            {"operations": ["CREATE"], "apiGroups": [group], "apiVersions": ["*"], "resources": resources, "scope": "Namespaced"}
+            for group, resources in groups.items()
+        ])
+        condition, = managed["matchConditions"]
+        self.assertIn('request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" ||', condition["expression"])
+        self.assertIn("request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$')", condition["expression"])
+        self.assertIn("object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$')", condition["expression"])
+        self.assertNotIn("objectSelector", managed)
+        self.assertNotIn("namespaceSelector", managed)
+        self.assertEqual(rendered["ClusterRoleBinding"]["subjects"], [{
+            "kind": "ServiceAccount", "name": CONTROLLER, "namespace": NAMESPACE,
+        }])
+        role = rendered["ClusterRole"]["rules"]
+        by_resource = {(rule["apiGroups"][0], item): rule for rule in role for item in rule["resources"]}
+        for group, resources in groups.items():
+            for resource in resources:
+                self.assertEqual(by_resource[group, resource]["verbs"], ["get", "create"])
+        self.assertEqual(by_resource["gateway.networking.k8s.io", "gatewayclasses"]["resourceNames"], ["fixture-envoy"])
+        self.assertEqual(by_resource["cert-manager.io", "issuers"]["verbs"], ["get"])
+        self.assertEqual(by_resource["cert-manager.io", "certificaterequests"]["verbs"], ["get"])
+        self.assertNotIn(("", "secrets"), by_resource)
+        pod = rendered["Deployment"]["spec"]["template"]["spec"]
+        self.assertIn({"name": "managed-https-audit", "persistentVolumeClaim": {
+            "claimName": values["auditClaim"], "readOnly": True,
+        }}, pod["volumes"])
+        self.assertIn({"name": "managed-https-audit", "mountPath": MANAGED_AUDIT, "readOnly": True}, pod["containers"][0]["volumeMounts"])
+        self.assertTrue(all(volume["name"] != "managed-https-audit"
+                            for container in pod["initContainers"] for volume in container.get("volumeMounts", [])))
+        material = self.material(rendered)["data"]
+        self.assertEqual(material["managed-https-route-ca.crt"], issued.EXTERNAL_CA)
+        enrolled = self.decoded_config(rendered)["accountTemplate"]["installationWorkload"]["nativeAdmission"]["managedHTTPS"]
+        self.assertEqual(enrolled["gatewayClass"], {"name": "fixture-envoy", "uid": GATEWAY_CLASS_UID})
+        self.assertEqual(enrolled["certificateRequester"], {
+            "namespace": "prt-cert-manager", "name": "cert-manager", "uid": CERT_MANAGER_UID,
+        })
+        self.assertEqual(enrolled["auditFile"], f"{MANAGED_AUDIT}/audit.jsonl")
+        self.assertEqual(enrolled["routeCaFile"], f"{MATERIAL}/managed-https-route-ca.crt")
+
+    def test_managed_https_rejects_incomplete_or_drifted_enrollment(self):
+        config, values, inputs = self.managed_https_config()
+        native = config["accountTemplate"]["installationWorkload"]["nativeAdmission"]
+        self.render(config, error="requires a config object, auditClaim and routeCA", **inputs)
+        self.render(self.native_config(), managed_values=values, error="requires installationWorkload.nativeAdmission.managedHTTPS",
+                    **inputs)
+        for key, wrong, wanted in (
+            ("auditFile", "/var/lib/iori-controller/journal/audit.jsonl", "must use the protected chart mount"),
+            ("routeCaFile", f"{MATERIAL}/native-admission-server-ca.crt", "must use the protected chart mount"),
+            ("gatewayClass", {"name": "fixture-envoy", "uid": CERT_MANAGER_UID}, "requires the installed GatewayClass controller"),
+            ("certificateRequester", {"name": "other", "namespace": "prt-cert-manager"}, "requires the installed GatewayClass controller"),
+        ):
+            with self.subTest(key=key):
+                original = native["managedHTTPS"].get(key)
+                native["managedHTTPS"][key] = wrong
+                self.render(config, managed_values=values, error=wanted, **inputs)
+                if original is None:
+                    del native["managedHTTPS"][key]
+                else:
+                    native["managedHTTPS"][key] = original
+        self.render(config, managed_values={**values, "auditClaim": "iori-controller-state"},
+                    error="requires a named protected audit PVC", **inputs)
+        untrusted = {**values, "routeCA": {**values["routeCA"], "caSha256": "0" * 64}}
+        self.render(config, managed_values=untrusted, error="requires the installed immutable ConfigMap", **inputs)
 
     def test_native_create_webhook_has_exact_transport_and_scope(self):
         config = self.native_config()
@@ -434,8 +555,8 @@ class InstallationWorkloadTests(unittest.TestCase):
         embedded["planOwner"] = external
         self.render(config, **inputs, error="requires exactly one of localPlan or planOwner")
 
-    def test_prepared_local_plan_retains_runtime_class_and_admission_guards(self):
-        config = self.native_config()
+    @staticmethod
+    def prepare_local_plan(config):
         embedded = config["accountTemplate"]["owners"][0]["embeddedWorkload"]
         external = embedded.pop("planOwner")
         embedded["localPlan"] = {"profileId": "workload-profile", "material": {
@@ -450,8 +571,13 @@ class InstallationWorkloadTests(unittest.TestCase):
             "policyOwner": issued.peer(f"https://iori-vault-projection-proof.{NAMESPACE}.svc.cluster.local:443",
                                        "spiffe://iori-kind.local/owners/iori-proxy", "controller-plan-policy"),
         }
-        preparation_inputs = {"native_values": NATIVE_VALUES}
         embedded["render"] = {"readOnlyRootFilesystem": True}
+        return embedded, external
+
+    def test_prepared_local_plan_retains_runtime_class_and_admission_guards(self):
+        config = self.native_config()
+        embedded, external = self.prepare_local_plan(config)
+        preparation_inputs = {"native_values": NATIVE_VALUES}
         self.render(config, workload_journal=True, **preparation_inputs,
                     error="localPlan preparation requires nativeWorkloadRuntimeClass")
         preparation_inputs["runtime_class"] = yaml.safe_load(

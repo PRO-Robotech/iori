@@ -83,6 +83,7 @@ var resources = map[string]resourcePolicy{
 	"iori_environment": {"environment", "parent", "iori_application", 100},
 	"iori_secret":      {"secret", "parent", "iori_environment", 100},
 	"iori_config":      {"config", "parent", "iori_environment", 100},
+	"iori_database":    {"database", "parent", "iori_environment", 8},
 }
 
 type verbKey struct {
@@ -108,8 +109,8 @@ func TestIoriPublication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if revision, declared := module.Revision(); !declared || revision != 10 || module.Module != "iori" {
-		t.Fatalf("expected Iori delivery revision 10, got module %q revision %d", module.Module, revision)
+	if revision, declared := module.Revision(); !declared || revision != 11 || module.Module != "iori" {
+		t.Fatalf("expected Iori delivery revision 11, got module %q revision %d", module.Module, revision)
 	}
 	rowset, err := modulecatalog.RowsOf(module)
 	if err != nil {
@@ -238,6 +239,7 @@ func checkDeclaredRoles(t *testing.T, module *manifest.Manifest, rows modulecata
 	checkRules(workloadUse, []domain.Rule{
 		{Module: "iori", Resources: []string{"secret"}, Verbs: []string{"usesecret"}},
 		{Module: "iori", Resources: []string{"config"}, Verbs: []string{"useconfig"}},
+		{Module: "iori", Resources: []string{"database"}, Verbs: []string{"usedatabase"}},
 	})
 	t.Run("workload use binding stays on its named object", func(t *testing.T) {
 		checkWorkloadUseBinding(t, workloadUse, model, live)
@@ -254,9 +256,12 @@ func checkWorkloadUseBinding(t *testing.T, role domain.Role, model string, live 
 		t.Fatal(err)
 	}
 	scope := domain.ScopeAnchor{Type: "project", ID: "prj00000000000000001"}
-	for _, kind := range []string{"secret", "config"} {
+	for _, kind := range []string{"secret", "config", "database"} {
 		t.Run(kind, func(t *testing.T) {
 			ref := domain.ResourceRef{Type: "iori." + kind, ID: kind + "-one"}
+			if kind == "database" {
+				ref.ID = "db-" + strings.Repeat("a", 64)
+			}
 			wantType := "iori_" + kind
 			wantAction := grantcoverage.Action{Kind: grantcoverage.Verb, Name: "use" + kind}
 			binding := compiler.Compile(granteffect.Binding{
@@ -519,6 +524,7 @@ func checkContextualTargets(t *testing.T, policy policyDocument) {
 		{"image_repository_publication", "iori_application", "publishImageRepository"},
 		{"workload_secret_binding", "iori_secret", "useSecret"},
 		{"workload_config_binding", "iori_config", "useConfig"},
+		{"workload_database_binding", "iori_database", "useDatabase"},
 	}
 	if !slices.Equal(policy.Supplemental, supplemental) {
 		t.Errorf("supplemental coordinates = %v, want %v", policy.Supplemental, supplemental)
@@ -598,7 +604,7 @@ func checkCatalog(t *testing.T, module *manifest.Manifest, rows modulecatalog.De
 			switch verb.Name {
 			case "confirmApplicationRegistration", "confirmEnvironmentRegistration":
 				subjects = []string{"user", "service_account"}
-			case "readControllerTarget", "reportAssignmentBarrier", "reportStatus":
+			case "readControllerTarget", "reportAssignmentBarrier", "reportStatus", "useDatabase":
 				subjects = []string{"service_account"}
 			case "readIngressLogs", "readBuildLogs", "readApplicationLogs", "readDatabaseLogs", "publishImageRepository":
 				subjects = []string{"user"}

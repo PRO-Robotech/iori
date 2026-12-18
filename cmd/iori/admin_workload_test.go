@@ -19,10 +19,14 @@ import (
 	"testing/synctest"
 	"time"
 
+	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 )
 
@@ -39,6 +43,12 @@ func TestAdminWorkloadOnlyAcceptsAnExactObjectAndKnownBinding(t *testing.T) {
 		action bool
 		kind   string
 	}{
+		{"grant one PostgreSQL order", "grant --database notes-db", false, "database"},
+		{"read known PostgreSQL grant", "grant --database notes-db --binding " + binding, false, "database"},
+		{"revoke an order", "revoke --database notes-db --binding " + binding, true, "database"},
+		{"malformed PostgreSQL request", "grant --database notes/other", false, ""},
+		{"two different kinds", "grant --database notes-db --secret " + secret, false, ""},
+		{"duplicate PostgreSQL selector", "grant --database notes-db --database notes-db", false, ""},
 		{"grant one Secret", "grant --secret " + secret, false, "secret"},
 		{"read known Config grant", "grant --config " + config + " --binding " + binding, false, "config"},
 		{"revoke known Secret grant", "revoke --secret " + secret + " --binding " + binding, true, "secret"},
@@ -231,6 +241,217 @@ func TestAdminWorkloadGrantOperationDeadlineIsDistinct(t *testing.T) {
 	})
 }
 
+func TestAdminDatabaseWorkloadGrantRecoversOriginalRegistrationAndBinding(t *testing.T) {
+	const user = "usr00000000000000001"
+	const subject, bearer = "user:" + user, "fixture.user.credential"
+	const project, environment = "prj00000000000000001", "ien-00000000000000001"
+	const operationID, bindingID = "iop00000000000000001", "acb00000000000000001"
+	source := "db-" + strings.Repeat("a", 64)
+	grant := ioriclient.WorkloadProjectGrant(project, "sva00000000000000001", "database", source)
+	stamp := time.UnixMicro(1760000000123456).UTC()
+	const wantVersion = "initial-1760000000123456"
+	binding := &iamv1.AccessBinding{
+		Id: bindingID, Status: iamv1.AccessBinding_ACTIVE, ScopeId: project, ScopeType: "iam.project",
+		RoleId: grant.RoleID, Subjects: []*iamv1.Subject{grant.Subject}, GrantedByUserId: user, MaterializedAt: timestamppb.Now(),
+		Target: &iamv1.AccessTarget{Target: &iamv1.AccessTarget_Resources{Resources: &iamv1.AccessTargetResources{Resources: grant.Targets}}},
+	}
+	metadata, err := anypb.New(&iamv1.CreateAccessBindingMetadata{AccessBindingId: bindingID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := anypb.New(binding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marshal := func(message proto.Message) []byte {
+		raw, err := protojson.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	registrationReply := marshal(&iamv1.RegisterChildResponse{Version: timestamppb.New(stamp)})
+	grantReply := marshal(&operation.Operation{
+		Id: operationID, Done: true, PrincipalType: "user", PrincipalId: user, CreatedBy: user,
+		Metadata: metadata, Result: &operation.Operation_Response{Response: receipt},
+	})
+	bindingReply := marshal(binding)
+	foreign := proto.CloneOf(binding)
+	foreign.GrantedByUserId = "usr00000000000000002"
+	foreignReply := marshal(foreign)
+	otherTarget := proto.CloneOf(binding)
+	otherTarget.GetTarget().GetResources().GetResources()[0].Id = "db-" + strings.Repeat("b", 64)
+	otherTargetReply := marshal(otherTarget)
+	var registrations, grants, bindingReads atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+bearer {
+			t.Error("the PostgreSQL operation changed the granting user")
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method + " " + r.URL.RequestURI() {
+		case "POST /iam/v1/childRegistrations:register":
+			var request iamv1.RegisterChildRequest
+			body, err := io.ReadAll(r.Body)
+			if err != nil || protojson.Unmarshal(body, &request) != nil || request.GetResourceType() != "iori.database" ||
+				request.GetResourceId() != source || request.GetParentId() != environment || request.GetProjectId() != project {
+				t.Error("the PostgreSQL registration changed its coordinates")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if registrations.Add(1) == 1 {
+				panic(http.ErrAbortHandler) // Kaname committed the registration before the response was lost.
+			}
+			_, _ = w.Write(registrationReply)
+		case "POST /iam/v1/accessBindings":
+			grants.Add(1)
+			var request iamv1.CreateAccessBindingRequest
+			body, err := io.ReadAll(r.Body)
+			if err != nil || protojson.Unmarshal(body, &request) != nil || request.GetScopeType() != "iam.project" ||
+				request.GetScopeId() != project || request.GetRoleId() != grant.RoleID ||
+				len(request.GetSubjects()) != 1 || !proto.Equal(request.GetSubjects()[0], grant.Subject) ||
+				!proto.Equal(request.GetTarget(), binding.GetTarget()) {
+				t.Error("the PostgreSQL grant changed its scope, role, subject, or target")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			_, _ = w.Write(grantReply)
+		case "GET /operations/" + operationID:
+			_, _ = w.Write(grantReply)
+		case "GET /iam/v1/accessBindings/" + bindingID:
+			switch bindingReads.Add(1) {
+			case 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case 3:
+				_, _ = w.Write(foreignReply)
+			case 4:
+				_, _ = w.Write(otherTargetReply)
+			default:
+				_, _ = w.Write(bindingReply)
+			}
+		default:
+			t.Error("unexpected PostgreSQL grant request")
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(server.Close)
+	dir := protectedFixtureDir(t)
+	client := adminWorkloadTestClient(t, server, dir, func(context.Context) (ioriclient.Credential, error) {
+		return ioriclient.Credential{SubjectID: subject, ClientID: "fixture-client", Bearer: bearer}, nil
+	})
+	file, err := adminProjectGrantFile(dir, server.URL, subject, grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	register := func(ctx context.Context) (*adminDatabaseGrantRegistration, error) {
+		version, err := client.RegisterDatabase(ctx, project, environment, source, subject)
+		return &adminDatabaseGrantRegistration{SourceID: source, Version: version}, err
+	}
+	complete := func() (ioriclient.KanameProjectGrantTicket, bool, error) {
+		return completeAdminProjectGrant(t.Context(), client, subject, grant, file, io.Discard, register)
+	}
+	if ticket, _, err := complete(); !errors.Is(err, ioriclient.ErrAmbiguous) || ticket.BindingID != "" ||
+		registrations.Load() != 1 || grants.Load() != 0 || bindingReads.Load() != 0 {
+		t.Fatalf("a lost registration response yielded a grant or another request: %v", err)
+	}
+	if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a registration failure retained a claim on an unsubmitted access binding")
+	}
+	ticket, done, err := complete()
+	if err != nil || done || ticket.BindingID != bindingID || ticket.OperationID != operationID {
+		t.Fatalf("a deliberate repeat failed to recover the original registration: %v", err)
+	}
+	confirm := func() (string, error) {
+		return confirmAdminWorkloadGrant(t.Context(), client.ReadWorkloadGrant, subject, grant, bindingID, file)
+	}
+	if version, err := confirm(); err == nil || version != "" || bindingReads.Load() != 1 {
+		t.Fatal("an unsuccessful exact GET returned a database version")
+	}
+	if version, err := confirm(); err != nil || version != wantVersion || bindingReads.Load() != 2 {
+		t.Fatalf("a later exact GET did not recover the original receipt: %v", err)
+	}
+	for range 2 {
+		if version, err := confirm(); err == nil || version != "" {
+			t.Fatal("a binding with a different granter or source exposed the saved registration")
+		}
+	}
+	if replay, alreadyDone, err := complete(); err != nil || !alreadyDone || replay != ticket ||
+		registrations.Load() != 2 || grants.Load() != 1 || bindingReads.Load() != 4 {
+		t.Fatalf("reusing the saved ticket changed the registration or grant: %v", err)
+	}
+}
+
+func TestAdminDatabaseWorkloadGrantReadBackRequiresItsOwnReceiptAndCurrentDeadline(t *testing.T) {
+	const subject, bindingID = "user:usr00000000000000001", "acb00000000000000001"
+	source := "db-" + strings.Repeat("a", 64)
+	grant := ioriclient.WorkloadProjectGrant("prj00000000000000001", "sva00000000000000001", "database", source)
+	version := databaseidentity.RegisteredVersion(time.UnixMicro(1760000000123456).UTC())
+	for _, name := range []string{"unpolled ticket", "missing record", "legacy record", "other binding", "other registration",
+		"invalid version", "invalid operation", "expired enrollment"} {
+		t.Run(name, func(t *testing.T) {
+			file := filepath.Join(protectedFixtureDir(t), "grant.json")
+			state := adminProjectGrantState{
+				Ticket:               ioriclient.KanameProjectGrantTicket{OperationID: "iop00000000000000001", BindingID: bindingID},
+				DatabaseRegistration: &adminDatabaseGrantRegistration{SourceID: source, Version: version},
+			}
+			ctx := t.Context()
+			want, wantErr := "", errAdminDatabaseGrantRegistration
+			switch name {
+			case "unpolled ticket":
+				want, wantErr = version, nil
+			case "legacy record":
+				state.DatabaseRegistration = nil
+			case "other binding":
+				state.Ticket.BindingID = "acb00000000000000002"
+			case "other registration":
+				state.DatabaseRegistration.SourceID = "db-" + strings.Repeat("b", 64)
+			case "invalid version":
+				state.DatabaseRegistration.Version = "initial-01"
+			case "invalid operation":
+				state.Ticket.OperationID = "invalid"
+			case "expired enrollment":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				wantErr = context.DeadlineExceeded
+			}
+			if name != "missing record" {
+				if err := saveAdminProjectGrant(file, state); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func(context.Context, string, ioriclient.KanameProjectGrant, string) (*iamv1.AccessBinding, error) {
+				if name == "expired enrollment" {
+					t.Error("expired enrollment reached the exact GET")
+				}
+				return &iamv1.AccessBinding{Status: iamv1.AccessBinding_ACTIVE, MaterializedAt: timestamppb.Now()}, nil
+			}
+			if got, err := confirmAdminWorkloadGrant(ctx, read, subject, grant, bindingID, file); got != want || !errors.Is(err, wantErr) {
+				t.Fatalf("unexpected version or result from exact read-back: %v", err)
+			}
+		})
+	}
+}
+
+func adminWorkloadTestClient(t *testing.T, server *httptest.Server, dir string,
+	credentials ioriclient.CredentialProvider,
+) *ioriclient.ChildRegistrationClient {
+	t.Helper()
+	ca := filepath.Join(dir, "ca.pem")
+	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client, err := ioriclient.NewChildRegistrationClient(ioriclient.ChildRegistrationConfig{
+		Origin: server.URL, CAFile: ca, Credentials: credentials,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
 func TestAdminWorkloadCompletedGrantResumesWithExactGET(t *testing.T) {
 	const userID, bindingID, bearer = "usr00000000000000001", "acb00000000000000001", "fixture.user.credential"
 	const subject = "user:" + userID
@@ -262,21 +483,10 @@ func TestAdminWorkloadCompletedGrantResumesWithExactGET(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 	dir := protectedFixtureDir(t)
-	ca := filepath.Join(dir, "ca.pem")
-	if err := os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
-		t.Fatal(err)
-	}
-	client, err := ioriclient.NewChildRegistrationClient(ioriclient.ChildRegistrationConfig{
-		Origin: server.URL, CAFile: ca,
-		Credentials: func(context.Context) (ioriclient.Credential, error) {
-			credentials.Add(1)
-			return ioriclient.Credential{SubjectID: subject, ClientID: "fixture-client", Bearer: bearer}, nil
-		},
+	client := adminWorkloadTestClient(t, server, dir, func(context.Context) (ioriclient.Credential, error) {
+		credentials.Add(1)
+		return ioriclient.Credential{SubjectID: subject, ClientID: "fixture-client", Bearer: bearer}, nil
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(client.CloseIdleConnections)
 	file, err := adminProjectGrantFile(dir, server.URL, subject, grant)
 	if err != nil {
 		t.Fatal(err)
@@ -285,7 +495,7 @@ func TestAdminWorkloadCompletedGrantResumesWithExactGET(t *testing.T) {
 		t.Fatal(err)
 	}
 	for attempt := range 2 {
-		got, alreadyDone, err := completeAdminProjectGrant(t.Context(), client, subject, grant, file, io.Discard)
+		got, alreadyDone, err := completeAdminProjectGrant(t.Context(), client, subject, grant, file, io.Discard, nil)
 		if err != nil || !alreadyDone || got != ticket || reads.Load() != int32(attempt) {
 			t.Fatalf("completed operation was not reused before the binding GET: %v", err)
 		}

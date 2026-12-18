@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/store"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
@@ -109,7 +110,8 @@ func matchesObservation(query Query, result Result, started, finished time.Time)
 		return fact.Active
 	}
 	kind, id, _ := strings.Cut(strings.TrimPrefix(query.Object, "iori_"), ":")
-	return !fact.Active && fact.HistoryComplete && vaultinput.ValidItemID(kind, id)
+	return !fact.Active && fact.HistoryComplete && (vaultinput.ValidItemID(kind, id) ||
+		kind == "database" && databaseidentity.ValidSourceID(id))
 }
 
 func unavailable() error {

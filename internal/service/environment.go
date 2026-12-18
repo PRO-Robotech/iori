@@ -26,6 +26,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/registry"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -66,11 +67,17 @@ type ManifestChecker interface {
 
 // SpecRules selects the rule for new writes while retaining rules used by receipts.
 type SpecRules struct {
-	CurrentVersion     int64
-	Normalize          func(*ioriv1.ApplicationSpec, int64) (spec.Normalized, error)
-	SelectWriteVersion func(*ioriv1.ApplicationSpec) int64
-	OffersDatabase     func(store.Address, string) bool
+	CurrentVersion         int64
+	Normalize              func(*ioriv1.ApplicationSpec, int64) (spec.Normalized, error)
+	SelectWriteVersion     func(*ioriv1.ApplicationSpec) int64
+	OffersDatabase         DatabaseOffer
+	DatabaseInstallationID string
 }
+
+// DatabaseOffer confirms the exact class for this Environment and actor. A
+// zero expiry is a definitive denial. A nonzero expiry bounds a positive
+// provider observation.
+type DatabaseOffer func(ctx context.Context, actor access.Actor, address store.Address, rpc, class string) (time.Time, error)
 
 func (r SpecRules) writeVersion(input *ioriv1.ApplicationSpec) int64 {
 	if r.SelectWriteVersion != nil {
@@ -243,6 +250,18 @@ func (s *Service) Get(ctx context.Context, request *ioriv1.GetEnvironmentRequest
 		if err != nil {
 			return nil, apierror.Internal()
 		}
+		if installation := s.rules.DatabaseInstallationID; installation != "" {
+			a := env.Address
+			for _, order := range result.Current.GetSpec().GetDatabaseRequests() {
+				source := databaseidentity.SourceID(installation, a.AccountID, a.ProjectID, a.ApplicationID, a.EnvironmentID, order.GetId())
+				if source == "" {
+					return nil, apierror.Internal()
+				}
+				result.DatabaseOrderTargets = append(result.DatabaseOrderTargets, &ioriv1.DatabaseOrderTarget{
+					RequestId: order.GetId(), SourceId: source,
+				})
+			}
+		}
 	}
 	key, err := s.preconditions.sign(env.Address, revision)
 	if err != nil {
@@ -300,12 +319,14 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 	// Validation must also detect omission of all previously saved orders.
 	// The authoritative read prevents a legacy declaration from appearing
 	// deployable on an environment that already has database orders.
+	var offerUntil time.Time
 	if orders := normalized.Spec.GetDatabaseRequests(); s.rules.CurrentVersion >= spec.Version4 || len(orders) > 0 {
 		_, current, err := s.repo.ReadEnvironment(ctx, env.Address)
 		if err != nil {
 			return nil, storageError(err)
 		}
-		if err := s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, current, orders); err != nil {
+		offerUntil, err = s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, ioriv1.EnvironmentService_ValidateSpec_FullMethodName, current, orders)
+		if err != nil {
 			if errors.Is(err, store.ErrDatabaseRequestsImmutable) {
 				return nil, databaseRequestsImmutable("")
 			}
@@ -325,6 +346,9 @@ func (s *Service) ValidateSpec(ctx context.Context, request *ioriv1.ValidateSpec
 		current.TrustedBuildGeneration != env.TrustedBuildGeneration ||
 		!slices.Equal(current.Platforms, env.Platforms) || proofExpired(usableUntil) {
 		return nil, apierror.Dependency()
+	}
+	if proofExpired(offerUntil) {
+		return nil, apierror.DependencyFor(apierror.SourceDatabaseResolver, access.ErrUnavailable)
 	}
 	if validationErr != nil {
 		return nil, validationErr
@@ -359,6 +383,7 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 
 	proposed, orders, prepareErr := s.prepare(ctx, caller.actor, env, input)
 	var orderErr error
+	var offerUntil time.Time
 	if prepareErr == nil && len(orders) != 0 {
 		// Read the exact CAS base before asking Kaname. The write transaction
 		// uses this result only if its locked head still has that revision.
@@ -371,7 +396,7 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		case databaseRequestBase(current) != proposed.ExpectedRevision:
 			orderErr = store.ErrRevisionConflict
 		default:
-			orderErr = s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, current, orders)
+			offerUntil, orderErr = s.authorizeDatabaseRequests(ctx, caller.actor, env.Address, ioriv1.EnvironmentService_ReplaceSpec_FullMethodName, current, orders)
 		}
 	}
 	// A dependency can reject the caller after initial authorization. A
@@ -396,6 +421,9 @@ func (s *Service) ReplaceSpec(ctx context.Context, request *ioriv1.ReplaceSpecRe
 		if prepareErr == nil && proposed.ExpectedRevision == databaseRequestBase(current) {
 			if orderErr != nil {
 				return store.Decision{}, orderErr
+			}
+			if proofExpired(offerUntil) {
+				return store.Decision{}, apierror.DependencyFor(apierror.SourceDatabaseResolver, access.ErrUnavailable)
 			}
 			if len(orders) == 0 {
 				if _, err := appendedDatabaseRequests(current, orders); err != nil {
@@ -500,18 +528,41 @@ func appendedDatabaseRequests(current *store.Snapshot, orders []*ioriv1.Database
 	return added, nil
 }
 
-func (s *Service) authorizeDatabaseRequests(ctx context.Context, actor access.Actor, address store.Address,
+func (s *Service) authorizeDatabaseRequests(ctx context.Context, actor access.Actor, address store.Address, rpc string,
 	current *store.Snapshot, orders []*ioriv1.DatabaseRequest,
-) error {
+) (time.Time, error) {
 	added, err := appendedDatabaseRequests(current, orders)
 	if err != nil || len(added) == 0 {
-		return err
+		return time.Time{}, err
+	}
+	if s.rules.OffersDatabase == nil {
+		return time.Time{}, apierror.Forbidden()
 	}
 	for _, order := range added {
-		if s.rules.OffersDatabase == nil || !s.rules.OffersDatabase(address, order.GetClass()) {
-			return apierror.Forbidden()
+		if order.GetClass() != spec.DatabaseClassPostgresSmall {
+			return time.Time{}, apierror.Forbidden()
 		}
 	}
+	if err := s.checkDatabaseRequestGrant(ctx, actor, address); err != nil {
+		return time.Time{}, err
+	}
+	expiresAt, err := s.rules.OffersDatabase(ctx, actor, address, rpc, spec.DatabaseClassPostgresSmall)
+	if err != nil {
+		return time.Time{}, authorityErrorFrom(err, apierror.SourceDatabaseResolver)
+	}
+	if expiresAt.IsZero() {
+		return time.Time{}, apierror.Forbidden()
+	}
+	if err := s.checkDatabaseRequestGrant(ctx, actor, address); err != nil {
+		return time.Time{}, err
+	}
+	if ctx.Err() != nil || proofExpired(expiresAt) {
+		return time.Time{}, apierror.DependencyFor(apierror.SourceDatabaseResolver, access.ErrUnavailable)
+	}
+	return expiresAt, nil
+}
+
+func (s *Service) checkDatabaseRequestGrant(ctx context.Context, actor access.Actor, address store.Address) error {
 	allowed, err := s.authority.Check(ctx, actor, "iori_environment:"+address.EnvironmentID, requestDatabase)
 	if err != nil {
 		return authorityErrorFrom(err, apierror.SourceKaname)

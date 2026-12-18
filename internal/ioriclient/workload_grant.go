@@ -14,6 +14,7 @@ import (
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
 	"google.golang.org/grpc/codes"
 
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
 
@@ -22,7 +23,7 @@ const (
 	workloadRevokeMetadata = "type.googleapis.com/kaname.cloud.iam.v1.RevokeAccessBindingMetadata"
 )
 
-// WorkloadProjectGrant builds the role binding for one typed Vault item.
+// WorkloadProjectGrant builds the role binding for a single Secret, Config or PostgreSQL order.
 func WorkloadProjectGrant(projectID, serviceAccountID, kind, itemID string) KanameProjectGrant {
 	return KanameProjectGrant{
 		ProjectID: projectID,
@@ -39,7 +40,8 @@ func (g KanameProjectGrant) validWorkloadGrant() bool {
 		return false
 	}
 	kind, typed := strings.CutPrefix(g.Targets[0].GetType(), "iori.")
-	return typed && vaultinput.ValidItemID(kind, g.Targets[0].GetId())
+	id := g.Targets[0].GetId()
+	return typed && (vaultinput.ValidItemID(kind, id) || kind == "database" && databaseidentity.ValidSourceID(id))
 }
 
 // ReadWorkloadGrant reads the exact binding as the human who granted it.

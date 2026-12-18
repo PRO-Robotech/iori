@@ -245,6 +245,10 @@ REVOKE ALL ON iori_db_order.effect_plans, iori_db_order.effect_dispatches, iori_
     iori_db_order.effect_closures, iori_db_order.effect_binding_claims, iori_db_order.effect_binding_issuances,
     iori_db_order.effect_cnpg_create_claims, iori_db_order.effect_cnpg_create_retirements
     FROM PUBLIC, iori_db_order_runtime, iori_db_order_metadata, iori_db_order_effect_runtime;
+REVOKE ALL ON iori_db_order.runtime_scopes, iori_db_order.runtime_scope_retirements FROM iori_db_order_effect_runtime;
+REVOKE ALL ON FUNCTION iori_db_order.scope_login_matches(oid, name, text),
+    iori_db_order.change_scope_enrollment(boolean, text, text, text, text, text, bigint, oid, text, oid, text, text)
+    FROM iori_db_order_effect_runtime;
 GRANT SELECT ON iori_db_order.effect_plans, iori_db_order.effect_dispatches, iori_db_order.effect_resolutions,
     iori_db_order.effect_closures, iori_db_order.effect_binding_claims, iori_db_order.effect_binding_issuances,
     iori_db_order.effect_cnpg_create_claims, iori_db_order.effect_cnpg_create_retirements

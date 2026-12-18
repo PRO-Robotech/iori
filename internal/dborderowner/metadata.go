@@ -30,6 +30,7 @@ type ApprovedDatabaseSlot struct {
 type DatabaseWorkloadApproval struct {
 	Scope                      workloaddelivery.Scope
 	ServiceAccountID, ClientID string
+	PrepareSpecDigest          string
 	MeasuredAt, ExpiresAt      time.Time
 	Vault                      vaultkv.Endpoint
 	Slots                      []ApprovedDatabaseSlot
@@ -58,12 +59,14 @@ type ObserveDatabaseBinding func(context.Context, Publication) (DatabaseBindingO
 // MetadataAuthority combines exact permission decisions with WAL-confirmed
 // bindings for the single Environment enrolled in this owner Store.
 type MetadataAuthority struct {
-	scope       Scope
-	vault       vaultkv.Endpoint
-	declaration referencemeta.DatabaseDeclarationAuthority
-	workload    ApproveDatabaseWorkload
-	observe     ObserveDatabaseBinding
-	find        func(context.Context, Scope, string, string) (Publication, error)
+	scope        Scope
+	vault        vaultkv.Endpoint
+	declaration  referencemeta.DatabaseDeclarationAuthority
+	workload     ApproveDatabaseWorkload
+	observe      ObserveDatabaseBinding
+	find         func(context.Context, Scope, string, string) (Publication, error)
+	registered   CheckDatabaseRegistration
+	checkSubject DatabaseSubjectCheck
 }
 
 type observedBinding struct {
@@ -86,7 +89,7 @@ func (r *MetadataReader) Metadata(declaration referencemeta.DatabaseDeclarationA
 }
 
 func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
-	if a == nil || a.declaration == nil || ctx.Err() != nil {
+	if a == nil || a.declaration == nil || ctx == nil || ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
 	if !time.Now().Before(request.Actor.ExpiresAt) {
@@ -101,18 +104,9 @@ func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, reque
 	if !scoped || len(results) == 0 {
 		return results, nil
 	}
-	request.Queries = slices.Clone(request.Queries)
-	permission, err := a.declaration.CheckDatabaseDeclarations(ctx, request)
-	if errors.Is(err, access.ErrUnauthenticated) {
-		return nil, access.ErrUnauthenticated
-	}
-	if err != nil || ctx.Err() != nil || len(permission) != len(results) {
-		return nil, ErrUnavailable
-	}
-	for i, p := range permission {
-		if p.Query != results[i].Query {
-			return nil, ErrUnavailable
-		}
+	permission, err := a.declarationPermissions(ctx, request)
+	if err != nil {
+		return nil, err
 	}
 	cache := make(map[[2]string]observedBinding)
 	for i, p := range permission {
@@ -124,6 +118,29 @@ func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, reque
 			return nil, err
 		}
 		results[i].Available = found
+	}
+	if a.registered != nil {
+		checked := make(map[[2]string]bool, len(cache))
+		available := false
+		for i, item := range results {
+			if item.Available {
+				current, err := a.closeRegistration(ctx, checked, item.Query.SourceID, item.Query.Version)
+				if err != nil {
+					return nil, err
+				}
+				results[i].Available = current
+				available = available || current
+			}
+		}
+		if available {
+			permission, err := a.declarationPermissions(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			for i := range results {
+				results[i].Available = results[i].Available && permission[i].Available
+			}
+		}
 	}
 	if !time.Now().Before(request.Actor.ExpiresAt) {
 		return nil, access.ErrUnauthenticated
@@ -140,9 +157,27 @@ func (a *MetadataAuthority) CheckDatabaseDeclarations(ctx context.Context, reque
 	return results, nil
 }
 
+func (a *MetadataAuthority) declarationPermissions(ctx context.Context, request referencemeta.DatabaseDeclarationCheck) ([]service.BindingResult, error) {
+	query := request.Queries
+	request.Queries = slices.Clone(query)
+	permissions, err := a.declaration.CheckDatabaseDeclarations(ctx, request)
+	if errors.Is(err, access.ErrUnauthenticated) {
+		return nil, access.ErrUnauthenticated
+	}
+	if err != nil || ctx.Err() != nil || len(permissions) != len(query) {
+		return nil, ErrUnavailable
+	}
+	for i, permission := range permissions {
+		if permission.Query != query[i] {
+			return nil, ErrUnavailable
+		}
+	}
+	return permissions, nil
+}
+
 func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, request referencemeta.DatabaseWorkloadCheck) (referencemeta.DatabaseWorkloadObservation, error) {
 	var result referencemeta.DatabaseWorkloadObservation
-	if a == nil || a.workload == nil || ctx.Err() != nil {
+	if a == nil || a.workload == nil || ctx == nil || ctx.Err() != nil {
 		return result, ErrUnavailable
 	}
 	started := time.Now().UTC()
@@ -150,14 +185,18 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 	address := store.Address{AccountID: q.Scope.AccountID, ProjectID: q.Scope.ProjectID,
 		ApplicationID: q.Scope.ApplicationID, EnvironmentID: q.Scope.EnvironmentID}
 	if q.Scope.InstallationID != a.scope.InstallationID || address != a.scope.Address || q.Scope.VaultNamespace != a.vault.Namespace ||
-		(request.Peer.Role != referencemeta.DatabaseProvisionerRole && request.Peer.Role != referencemeta.DatabaseVerifierRole) {
+		(request.Peer.Role != referencemeta.DatabaseProvisionerRole && request.Peer.Role != referencemeta.DatabaseVerifierRole) ||
+		(q.Preparing() && (request.Peer.Role != referencemeta.DatabaseProvisionerRole || !q.Scope.ValidForPreparation() ||
+			!workloaddelivery.ValidMaterialDigest(q.PrepareSpecDigest))) ||
+		(a.registered != nil && !q.Preparing() && !q.Scope.Valid()) {
 		return referencemeta.DatabaseWorkloadObservation{MeasuredAt: started, ExpiresAt: started.Add(time.Second)}, nil
 	}
 	request.Query.Selectors = slices.Clone(q.Selectors)
 	approval, err := a.workload(ctx, request)
 	now := time.Now().UTC()
 	if err != nil || ctx.Err() != nil || approval.Scope != q.Scope || approval.ServiceAccountID != q.ServiceAccountID ||
-		approval.ClientID != q.ClientID || approval.MeasuredAt.Before(started) || approval.MeasuredAt.After(now) ||
+		approval.ClientID != q.ClientID || approval.PrepareSpecDigest != q.PrepareSpecDigest ||
+		approval.MeasuredAt.Before(started) || approval.MeasuredAt.After(now) ||
 		!now.Before(approval.ExpiresAt) {
 		return result, ErrUnavailable
 	}
@@ -170,20 +209,36 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 	}
 	approved := make(map[referencemeta.DatabaseWorkloadSelector]workloaddelivery.Reference, len(approval.Slots))
 	for _, slot := range approval.Slots {
-		if _, duplicate := approved[slot.Selector]; duplicate || !slot.Reference.Valid() {
+		_, duplicate := approved[slot.Selector]
+		if duplicate || (q.Preparing() && slot.Reference != (workloaddelivery.Reference{})) ||
+			(!q.Preparing() && !slot.Reference.Valid()) {
 			return result, ErrUnavailable
 		}
 		approved[slot.Selector] = slot.Reference
 	}
-	bindings := make([]referencemeta.DatabaseWorkloadBinding, 0, len(q.Selectors))
-	cache := make(map[[2]string]observedBinding)
-	for _, selector := range q.Selectors {
+	plannedReferences := make([]workloaddelivery.Reference, len(q.Selectors))
+	for i, selector := range q.Selectors {
 		planned, ok := approved[selector]
 		if !ok {
 			return result, ErrUnavailable
 		}
 		delete(approved, selector)
-		binding, found, err := a.binding(ctx, cache, selector.SourceID, selector.Version, selector.Key, &planned)
+		plannedReferences[i] = planned
+	}
+	if a.registered != nil {
+		allowed, err := CheckDatabaseUse(ctx, a.checkSubject, q.ServiceAccountID, q.Selectors)
+		if err != nil || !allowed {
+			return result, err
+		}
+	}
+	bindings := make([]referencemeta.DatabaseWorkloadBinding, 0, len(q.Selectors))
+	cache := make(map[[2]string]observedBinding)
+	for i, selector := range q.Selectors {
+		var reference *workloaddelivery.Reference
+		if !q.Preparing() {
+			reference = &plannedReferences[i]
+		}
+		binding, found, err := a.binding(ctx, cache, selector.SourceID, selector.Version, selector.Key, reference)
 		if err != nil {
 			return result, err
 		}
@@ -197,6 +252,21 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 		bindings = append(bindings, referencemeta.DatabaseWorkloadBinding{Selector: selector, Vault: publication.Vault,
 			Reference: publication.Binding.Reference, SourceRevision: publication.SourceRevision, SourceDigest: publication.SourceDigest})
 	}
+	// A revocation while native metadata was being read closes the entire
+	// batch, including any fields already confirmed for another order.
+	if a.registered != nil {
+		checked := make(map[[2]string]bool, len(cache))
+		for _, selector := range q.Selectors {
+			current, err := a.closeRegistration(ctx, checked, selector.SourceID, selector.Version)
+			if err != nil || !current {
+				return result, err
+			}
+		}
+		allowed, err := CheckDatabaseUse(ctx, a.checkSubject, q.ServiceAccountID, q.Selectors)
+		if err != nil || !allowed {
+			return result, err
+		}
+	}
 	if ctx.Err() != nil || !time.Now().Before(result.ExpiresAt) {
 		return result, ErrUnavailable
 	}
@@ -207,19 +277,29 @@ func (a *MetadataAuthority) ReadApprovedDatabaseBindings(ctx context.Context, re
 func (a *MetadataAuthority) binding(ctx context.Context, cache map[[2]string]observedBinding,
 	source, version, key string, planned *workloaddelivery.Reference,
 ) (observedBinding, bool, error) {
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || a.find == nil || a.observe == nil {
 		return observedBinding{}, false, ErrUnavailable
 	}
 	identity := [2]string{source, version}
 	binding, cached := cache[identity]
 	if !cached {
-		publication, err := a.find(ctx, a.scope, source, version)
+		logical := version
+		if a.registered != nil {
+			ok, err := a.checkRegistration(ctx, source, version)
+			if !ok || err != nil {
+				return observedBinding{}, false, err
+			}
+			logical = "initial"
+		}
+		publication, err := a.find(ctx, a.scope, source, logical)
 		switch {
 		case errors.Is(err, ErrNotFound):
 			return observedBinding{}, false, nil
 		case err != nil || ctx.Err() != nil || publication.Key.Scope != a.scope || publication.Binding.SourceID != source ||
-			publication.Binding.LogicalVersion != version || publication.Vault != a.vault || !publication.Binding.Reference.Valid() ||
-			!workloaddelivery.ValidMaterialDigest(publication.SourceDigest):
+			publication.Binding.LogicalVersion != logical || !a.validPublication(publication):
+			return observedBinding{}, false, ErrUnavailable
+		}
+		if a.registered != nil && !registeredSource(publication.Key, source) {
 			return observedBinding{}, false, ErrUnavailable
 		}
 		keys := publication.Keys()
@@ -250,4 +330,10 @@ func (a *MetadataAuthority) binding(ctx context.Context, cache map[[2]string]obs
 		return observedBinding{}, false, ErrUnavailable
 	}
 	return binding, slices.Contains(binding.observation.Fields, key), nil
+}
+
+func (a *MetadataAuthority) validPublication(publication Publication) bool {
+	binding := referencemeta.DatabaseWorkloadBinding{Vault: publication.Vault, Reference: publication.Binding.Reference,
+		SourceRevision: publication.SourceRevision, SourceDigest: publication.SourceDigest}
+	return binding.ValidFor(a.vault, []string{a.vault.KVMount})
 }

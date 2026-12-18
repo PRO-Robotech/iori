@@ -108,12 +108,24 @@ var (
 )
 
 func New(reader Reader, reservations Reservations, pin ModelPin, timeout time.Duration) (*Adapter, error) {
+	if !configured(reservations) {
+		return nil, errConfiguration
+	}
+	a, err := newSnapshotReader(reader, pin, timeout)
+	if err != nil {
+		return nil, err
+	}
+	a.reservations = reservations
+	return a, nil
+}
+
+func newSnapshotReader(reader Reader, pin ModelPin, timeout time.Duration) (*Adapter, error) {
 	revision, err := strconv.ParseInt(pin.Revision, 10, 64)
-	if !configured(reader) || !configured(reservations) || timeout <= 0 || err != nil || revision <= 0 ||
+	if !configured(reader) || timeout <= 0 || err != nil || revision <= 0 ||
 		strconv.FormatInt(revision, 10) != pin.Revision || !modelDigest.MatchString(pin.Digest) {
 		return nil, errConfiguration
 	}
-	return &Adapter{reader: reader, reservations: reservations, model: pin, timeout: timeout, now: time.Now}, nil
+	return &Adapter{reader: reader, model: pin, timeout: timeout, now: time.Now}, nil
 }
 
 func configured(dependency any) bool {

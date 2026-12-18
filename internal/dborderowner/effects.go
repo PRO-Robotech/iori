@@ -234,6 +234,15 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 		verifiers.VerifyOutcome == nil || verifiers.VerifyClose == nil {
 		return nil, ErrInvalid
 	}
+	if err := checkEffectFenceRole(ctx, registry.pool); err != nil {
+		return nil, err
+	}
+	return &EffectFence{store: registry, verifiers: verifiers}, nil
+}
+
+func checkEffectFenceRole(ctx context.Context, db interface {
+	QueryRow(context.Context, string, ...any) pgx.Row
+}) error {
 	const query = `SELECT pg_catalog.pg_has_role(session_user, 'iori_db_order_effect_runtime', 'USAGE')
 		AND (SELECT count(*) = 8 AND bool_and(r.relkind = 'r' AND r.relpersistence = 'p'
 			AND r.relrowsecurity AND r.relforcerowsecurity
@@ -272,10 +281,10 @@ func OpenEffectFence(ctx context.Context, registry *Store, verifiers EffectVerif
 			WHERE n.nspname = 'iori_db_order' AND r.relname IN ('effect_plans','effect_dispatches','effect_resolutions',
 				'effect_closures','effect_binding_claims','effect_binding_issuances','effect_cnpg_create_claims','effect_cnpg_create_retirements'))`
 	var allowed bool
-	if err := registry.pool.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed || ctx.Err() != nil {
-		return nil, ErrUnavailable
+	if err := db.QueryRow(ctx, query).Scan(&allowed); err != nil || !allowed || ctx.Err() != nil {
+		return ErrUnavailable
 	}
-	return &EffectFence{store: registry, verifiers: verifiers}, nil
+	return nil
 }
 
 // FreezePlan records the currently enrolled provider plan for the exact

@@ -56,10 +56,20 @@ type Scope struct {
 
 // Valid checks the plan identity independently of the delivery transport.
 func (s Scope) Valid() bool {
+	return s.validIdentity() && digestPattern.MatchString(s.LaunchPlanDigest)
+}
+
+// ValidForPreparation accepts the workload identity before the launch plan
+// exists. It cannot identify a sealed plan or be used for direct delivery.
+func (s Scope) ValidForPreparation() bool {
+	return s.validIdentity() && s.LaunchPlanDigest == ""
+}
+
+func (s Scope) validIdentity() bool {
 	return jwsv1.ValidID(s.InstallationID) && pathSegment.MatchString(s.ClusterID) && jwsv1.ValidID(s.AccountID) &&
 		jwsv1.ValidID(s.ProjectID) && jwsv1.ValidApplicationID(s.ApplicationID) && jwsv1.ValidEnvironmentID(s.EnvironmentID) &&
 		pathSegment.MatchString(s.ComponentID) && jwsv1.ValidJTI(s.NamespaceUID) && jwsv1.ValidJTI(s.ServiceAccountUID) &&
-		jwsv1.ValidID(s.ProfileID) && digestPattern.MatchString(s.ProfileDigest) && digestPattern.MatchString(s.LaunchPlanDigest) &&
+		jwsv1.ValidID(s.ProfileID) && digestPattern.MatchString(s.ProfileDigest) &&
 		positiveDecimal(s.AssignmentGeneration) && positiveDecimal(s.Revision)
 }
 

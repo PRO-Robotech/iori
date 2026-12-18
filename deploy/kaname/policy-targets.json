@@ -45,6 +45,7 @@
     {"context": "database_runtime_logs", "target": "iori_environment", "action": "readDatabaseLogs"},
     {"context": "image_repository_publication", "target": "iori_application", "action": "publishImageRepository"},
     {"context": "workload_secret_binding", "target": "iori_secret", "action": "useSecret"},
-    {"context": "workload_config_binding", "target": "iori_config", "action": "useConfig"}
+    {"context": "workload_config_binding", "target": "iori_config", "action": "useConfig"},
+    {"context": "workload_database_binding", "target": "iori_database", "action": "useDatabase"}
   ]
 }

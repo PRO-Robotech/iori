@@ -80,28 +80,38 @@ func (c KanameAuthorities) open(exchangeCaller string, direct bool, admission ..
 }
 
 func (c KanameAuthorities) openRegistration(effectTLS *tls.Config, admission ...access.KanameConfig) (*kanameauthority.RegistrationClient, error) {
-	if c.VaultExchange != (KanameScopedPeer{}) || c.VaultIssuerMethod != "" {
-		return nil, errors.New("protected Vault OAuth requires registration-only Kaname authorities")
-	}
-	descriptor, err := c.descriptor()
+	descriptor, registration, err := c.loadRegistration(effectTLS, admission...)
 	if err != nil {
 		return nil, err
 	}
+	return kanameauthority.OpenRegistration(descriptor, registration)
+}
+
+// loadRegistration returns the exact key material checked for identity reuse.
+// A caller may compare additional local identities before opening the client.
+func (c KanameAuthorities) loadRegistration(effectTLS *tls.Config, admission ...access.KanameConfig) ([]byte, kanameauthority.Peer, error) {
+	if c.VaultExchange != (KanameScopedPeer{}) || c.VaultIssuerMethod != "" {
+		return nil, kanameauthority.Peer{}, errors.New("protected Vault OAuth requires registration-only Kaname authorities")
+	}
+	descriptor, err := c.descriptor()
+	if err != nil {
+		return nil, kanameauthority.Peer{}, err
+	}
 	registration, leaf, uri, err := c.Registration.load()
 	if err != nil {
-		return nil, fmt.Errorf("load registration TLS: %w", err)
+		return nil, kanameauthority.Peer{}, fmt.Errorf("load registration TLS: %w", err)
 	}
 	if effectTLS != nil && reusesKanameIdentity(effectTLS.Certificates, leaf, uri) {
-		return nil, errors.New("Kaname registration and Vault projection IAM require separate client identities")
+		return nil, kanameauthority.Peer{}, errors.New("Kaname registration and Vault projection IAM require separate client identities")
 	}
 	for _, profile := range admission {
 		for _, trust := range []*tls.Config{profile.TLSConfig, profile.RevocationTLSConfig} {
 			if trust != nil && reusesKanameIdentity(trust.Certificates, leaf, uri) {
-				return nil, errors.New("Kaname registration requires an identity separate from API admission")
+				return nil, kanameauthority.Peer{}, errors.New("Kaname registration requires an identity separate from API admission")
 			}
 		}
 	}
-	return kanameauthority.OpenRegistration(descriptor, registration)
+	return descriptor, registration, nil
 }
 
 func (c KanameAuthorities) descriptor() ([]byte, error) {

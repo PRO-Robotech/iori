@@ -94,7 +94,7 @@ func (c vaultProjectionOwnerConfig) loadOpenBaoProjectionCertificateAuth() (*vau
 
 func (c vaultProjectionOwnerConfig) projectionAuthorityTLS() []MTLS {
 	peers := []MTLS{c.WAL.Owner.TLS, c.Authority.TLS}
-	for _, owner := range []*ReadOwner{c.Runtime, c.DatabaseOwner} {
+	for _, owner := range []*ReadOwner{c.Runtime, c.DatabaseOwner, c.DatabasePreparationOwner} {
 		if owner != nil {
 			peers = append(peers, owner.TLS)
 		}

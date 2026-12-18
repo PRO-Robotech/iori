@@ -73,6 +73,10 @@ func (w projectionWorkloadSlot) slotPin() vaultprojection.WorkloadSlotConfig {
 	}
 }
 
+func usesManagedDeploymentACL(w projectionWorkloadSlot) bool {
+	return w.Deployment != nil && w.Deployment.ManagedACL != nil
+}
+
 func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, bindings vaultprojection.RuntimeBindingAuthority,
 	database vaultprojection.DatabaseBindingAuthority, runtime ownerhttp.Config, reserved []string, upstreamIdentities []vaultRouteIdentity,
 	metadata *installedVaultProjectionMetadata,
@@ -101,7 +105,7 @@ func (c vaultProjectionOwnerConfig) openWorkloadSlot(w projectionWorkloadSlot, b
 	if err != nil {
 		return nil, nil, err
 	}
-	managedACL := w.Deployment != nil && w.Deployment.ManagedACL != nil
+	managedACL := usesManagedDeploymentACL(w)
 	owners := []ReadOwner{w.PlanOwner}
 	if managedACL {
 		if c.Proof != nil || w.PlanOwner != (ReadOwner{}) || w.Deployment.ProfileOwner != (ReadOwner{}) ||
@@ -327,7 +331,7 @@ func (c vaultProjectionOwnerConfig) checkProjectionMetadataFiles(p *vaultProject
 		w.Deployment.Controller.Connection.TLS.KeyFile, w.Deployment.FenceOwner.TLS.KeyFile, w.Deployment.ProfileOwner.TLS.KeyFile,
 		w.PlanOwner.TLS.KeyFile, w.Material.Kubernetes.ReadTokenFile}
 	protectedFiles = append(protectedFiles, c.Vault.nativeCredentialFiles()...)
-	for _, upstream := range []*ReadOwner{c.Runtime, c.DatabaseOwner} {
+	for _, upstream := range []*ReadOwner{c.Runtime, c.DatabaseOwner, c.DatabasePreparationOwner} {
 		if upstream != nil {
 			protectedFiles = append(protectedFiles, upstream.TLS.KeyFile)
 		}

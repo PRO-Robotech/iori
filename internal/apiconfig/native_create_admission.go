@@ -16,7 +16,8 @@ import (
 )
 
 type assignmentNativeCreateAdmission struct {
-	Listen HTTPSListener `json:"listen"`
+	Listen       HTTPSListener           `json:"listen"`
+	ManagedHTTPS *assignmentManagedHTTPS `json:"managedHTTPS,omitempty"`
 }
 
 func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg assignmentControllerConfig,
@@ -118,6 +119,21 @@ func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg a
 		}
 		handler = mountEffectReaderPath(handler, launchadmission.MutatePath, launch)
 		handler = mountEffectReaderPath(handler, launchadmission.ValidatePath, withDeploymentPodApproval(launch))
+	}
+	if profile.ManagedHTTPS != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), admissionTimeout)
+		defer cancel()
+		managed, err := w.openManagedHTTPS(ctx, cfg, profile.ManagedHTTPS, parent)
+		if err != nil {
+			return nil, err
+		}
+		handler = mountEffectReaderPath(handler, nativeadmission.ManagedHTTPSCreatePath, managed.guard)
+		w.managedHTTPSRuntime = managed
+		closePlan := w.embedded.local.close
+		w.embedded.local.close = func() {
+			managed.close()
+			closePlan()
+		}
 	}
 	server.Handler = handler
 	return server, nil

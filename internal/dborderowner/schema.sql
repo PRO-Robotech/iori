@@ -2,7 +2,8 @@
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Install in the dedicated schema provisioned to the restricted SQL installer.
--- The operator creates the NOLOGIN groups and enrolls separate logins.
+-- The operator creates the NOLOGIN groups. The separate registrar enrolls
+-- CNPG-managed logins for confirmed Environments.
 BEGIN;
 SET LOCAL search_path = pg_catalog, pg_temp;
 
@@ -21,9 +22,9 @@ BEGIN
 END
 $roles$;
 
--- An operator enrolls a dedicated runtime login by its current pg_roles OID
--- and name. Rotation creates a new login and enrollment; dropping/reusing a
--- login name does not inherit the old scope.
+-- Identity is the role's current OID and name. Automated enrollment adds an
+-- immutable generation and kind to both logins. Existing operator enrollments
+-- keep their original scope and are separate from the automated generations.
 CREATE TABLE iori_db_order.runtime_scopes (
     login_oid oid PRIMARY KEY,
     login_name name NOT NULL UNIQUE,
@@ -31,7 +32,22 @@ CREATE TABLE iori_db_order.runtime_scopes (
     account_id text COLLATE "C" NOT NULL,
     project_id text COLLATE "C" NOT NULL,
     application_id text COLLATE "C" NOT NULL,
-    environment_id text COLLATE "C" NOT NULL
+    environment_id text COLLATE "C" NOT NULL,
+    enrollment_generation bigint,
+    login_kind text COLLATE "C",
+    enrollment_proof_digest text COLLATE "C",
+    enrolled_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    UNIQUE (installation_id, account_id, project_id, application_id, environment_id, enrollment_generation, login_kind),
+    CHECK ((enrollment_generation IS NULL AND login_kind IS NULL AND enrollment_proof_digest IS NULL)
+        OR (enrollment_generation IS NOT NULL AND enrollment_generation > 0 AND login_kind IS NOT NULL
+            AND login_kind IN ('writer', 'reader') AND enrollment_proof_digest IS NOT NULL
+            AND enrollment_proof_digest ~ '^sha256:[0-9a-f]{64}$'))
+);
+
+CREATE TABLE iori_db_order.runtime_scope_retirements (
+    login_oid oid PRIMARY KEY REFERENCES iori_db_order.runtime_scopes (login_oid),
+    proof_digest text COLLATE "C" NOT NULL CHECK (proof_digest ~ '^sha256:[0-9a-f]{64}$'),
+    retired_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
 
 CREATE FUNCTION iori_db_order.protect_scope_enrollment() RETURNS trigger
@@ -44,6 +60,45 @@ $immutable$;
 CREATE TRIGGER protect_scope_enrollment BEFORE UPDATE OR DELETE ON iori_db_order.runtime_scopes
     FOR EACH ROW EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
 ALTER TABLE iori_db_order.runtime_scopes ENABLE ALWAYS TRIGGER protect_scope_enrollment;
+CREATE TRIGGER protect_scope_enrollment_truncate BEFORE TRUNCATE ON iori_db_order.runtime_scopes
+    FOR EACH STATEMENT EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
+ALTER TABLE iori_db_order.runtime_scopes ENABLE ALWAYS TRIGGER protect_scope_enrollment_truncate;
+CREATE TRIGGER protect_scope_retirement BEFORE UPDATE OR DELETE ON iori_db_order.runtime_scope_retirements
+    FOR EACH ROW EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
+ALTER TABLE iori_db_order.runtime_scope_retirements ENABLE ALWAYS TRIGGER protect_scope_retirement;
+CREATE TRIGGER protect_scope_retirement_truncate BEFORE TRUNCATE ON iori_db_order.runtime_scope_retirements
+    FOR EACH STATEMENT EXECUTE FUNCTION iori_db_order.protect_scope_enrollment();
+ALTER TABLE iori_db_order.runtime_scope_retirements ENABLE ALWAYS TRIGGER protect_scope_retirement_truncate;
+
+-- Only the schema owner, via the checked functions, uses these tables. With
+-- no policies an incidental table grant cannot expose or mutate enrollments.
+ALTER TABLE iori_db_order.runtime_scopes ENABLE ROW LEVEL SECURITY;
+ALTER TABLE iori_db_order.runtime_scope_retirements ENABLE ROW LEVEL SECURITY;
+
+-- CNPG grants the named NOLOGIN groups directly to an INHERIT login. Reject
+-- extra authorities, group nesting, and administrative membership options.
+CREATE FUNCTION iori_db_order.scope_login_matches(oid, name, text) RETURNS boolean
+LANGUAGE sql STABLE SET search_path = pg_catalog, pg_temp
+AS $login$
+    SELECT EXISTS (
+        SELECT FROM pg_catalog.pg_roles AS login
+        WHERE login.oid = $1 AND login.rolname = $2 AND login.rolcanlogin AND login.rolinherit
+            AND NOT (login.rolsuper OR login.rolbypassrls OR login.rolcreaterole OR login.rolcreatedb OR login.rolreplication)
+            AND (SELECT count(DISTINCT granted.oid) = CASE WHEN $3 = 'writer' THEN 2 ELSE 1 END
+                AND bool_and(membership.inherit_option AND NOT membership.admin_option
+                    AND NOT (granted.rolcanlogin OR granted.rolsuper OR granted.rolbypassrls
+                        OR granted.rolcreaterole OR granted.rolcreatedb OR granted.rolreplication)
+                    AND CASE $3
+                        WHEN 'writer' THEN granted.rolname IN ('iori_db_order_runtime', 'iori_db_order_effect_runtime')
+                        WHEN 'reader' THEN granted.rolname = 'iori_db_order_metadata'
+                        ELSE false
+                    END
+                    AND NOT EXISTS (SELECT FROM pg_catalog.pg_auth_members AS parent WHERE parent.member = granted.oid))
+                FROM pg_catalog.pg_auth_members AS membership
+                JOIN pg_catalog.pg_roles AS granted ON granted.oid = membership.roleid
+                WHERE membership.member = login.oid)
+    );
+$login$;
 
 CREATE FUNCTION iori_db_order.scope_matches(text, text, text, text, text) RETURNS boolean
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp
@@ -54,8 +109,107 @@ AS $scope$
         WHERE login.rolname = session_user AND login.rolcanlogin
             AND (enrolled.installation_id, enrolled.account_id, enrolled.project_id, enrolled.application_id, enrolled.environment_id)
                 = ($1, $2, $3, $4, $5)
+            AND NOT EXISTS (SELECT FROM iori_db_order.runtime_scope_retirements AS retired WHERE retired.login_oid = enrolled.login_oid)
+            AND (enrolled.login_kind IS NULL OR iori_db_order.scope_login_matches(login.oid, login.rolname, enrolled.login_kind))
     );
 $scope$;
+
+-- Only the separate registrar may call this function. The registrar verifies
+-- fresh external evidence for the exact scope, generation, and both native
+-- identities before calling SQL. Its login has no access to the protected
+-- rows, role administration, or credential issuance.
+CREATE FUNCTION iori_db_order.change_scope_enrollment(
+    retire boolean, target_installation text, target_account text, target_project text, target_application text, target_environment text,
+    target_generation bigint, writer_oid oid, writer_name text, reader_oid oid, reader_name text, evidence_digest text
+) RETURNS text
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp
+AS $enroll$
+DECLARE
+    latest_generation bigint;
+    matching_logins integer;
+    retired_logins integer;
+BEGIN
+    IF session_user <> 'iori_db_order_scope_registrar' THEN
+        RETURN 'denied';
+    END IF;
+    IF (retire IS NOT NULL AND target_generation > 0 AND writer_oid <> 0 AND reader_oid <> 0 AND writer_oid <> reader_oid
+        AND writer_name <> reader_name AND writer_name COLLATE "C" ~ '^[a-z0-9][a-z0-9_-]{0,62}$'
+        AND reader_name COLLATE "C" ~ '^[a-z0-9][a-z0-9_-]{0,62}$'
+        AND target_installation COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+        AND target_account COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+        AND target_project COLLATE "C" ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'
+        AND target_application COLLATE "C" ~ '^iap-[0-9a-hjkmnp-tv-z]{17}$'
+        AND target_environment COLLATE "C" ~ '^ien-[0-9a-hjkmnp-tv-z]{17}$'
+        AND evidence_digest COLLATE "C" ~ '^sha256:[0-9a-f]{64}$') IS NOT TRUE THEN
+        RETURN 'invalid';
+    END IF;
+
+    PERFORM pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(pg_catalog.jsonb_build_array(
+        'iori/database-order/scope-enrollment/v1', target_installation, target_account, target_project,
+        target_application, target_environment)::text, 0));
+
+    SELECT coalesce(max(s.enrollment_generation), 0) INTO latest_generation
+    FROM iori_db_order.runtime_scopes AS s
+    WHERE (s.installation_id, s.account_id, s.project_id, s.application_id, s.environment_id) =
+        (target_installation, target_account, target_project, target_application, target_environment);
+
+    SELECT count(*), count(r.login_oid) INTO matching_logins, retired_logins
+    FROM iori_db_order.runtime_scopes AS s
+    LEFT JOIN iori_db_order.runtime_scope_retirements AS r ON r.login_oid = s.login_oid
+    WHERE (s.installation_id, s.account_id, s.project_id, s.application_id, s.environment_id, s.enrollment_generation) =
+        (target_installation, target_account, target_project, target_application, target_environment, target_generation)
+        AND (s.login_kind, s.login_oid, s.login_name) IN
+            (('writer', writer_oid, writer_name::name), ('reader', reader_oid, reader_name::name));
+
+    IF retire THEN
+        IF matching_logins <> 2 THEN
+            RETURN 'conflict';
+        END IF;
+        IF retired_logins = 2 THEN
+            RETURN 'ok';
+        END IF;
+        -- The provisioner first disables the native logins and closes all of
+        -- their sessions. An old repeatable-read snapshot may outlive a marker.
+        PERFORM pg_catalog.pg_stat_clear_snapshot();
+        IF retired_logins <> 0
+            OR EXISTS (SELECT FROM pg_catalog.pg_roles AS login WHERE login.oid IN (writer_oid, reader_oid) AND login.rolcanlogin)
+            OR EXISTS (SELECT FROM pg_catalog.pg_stat_activity AS connection WHERE connection.usesysid IN (writer_oid, reader_oid)) THEN
+            RETURN 'unavailable';
+        END IF;
+        INSERT INTO iori_db_order.runtime_scope_retirements (login_oid, proof_digest)
+            VALUES (writer_oid, evidence_digest), (reader_oid, evidence_digest);
+        RETURN 'ok';
+    END IF;
+
+    IF (target_generation = latest_generation AND (matching_logins <> 2 OR retired_logins <> 0))
+        OR (target_generation <> latest_generation AND target_generation - 1 <> latest_generation) THEN
+        RETURN 'conflict';
+    END IF;
+    IF NOT iori_db_order.scope_login_matches(writer_oid, writer_name::name, 'writer')
+        OR NOT iori_db_order.scope_login_matches(reader_oid, reader_name::name, 'reader')
+        OR EXISTS (SELECT FROM pg_catalog.pg_roles AS login WHERE login.oid IN (writer_oid, reader_oid)
+            AND (NOT pg_catalog.has_database_privilege(login.oid, current_database(), 'CONNECT')
+                OR pg_catalog.has_database_privilege(login.oid, current_database(), 'CREATE, TEMPORARY')
+                OR pg_catalog.has_schema_privilege(login.oid, 'iori_db_order', 'CREATE')
+                OR NOT pg_catalog.has_function_privilege(login.oid, 'pg_catalog.pg_control_system()', 'EXECUTE'))) THEN
+        RETURN 'denied';
+    END IF;
+    IF matching_logins = 2 THEN
+        RETURN 'ok';
+    END IF;
+    BEGIN
+        INSERT INTO iori_db_order.runtime_scopes (login_oid, login_name, installation_id, account_id, project_id,
+            application_id, environment_id, enrollment_generation, login_kind, enrollment_proof_digest)
+        VALUES (writer_oid, writer_name, target_installation, target_account, target_project, target_application,
+                target_environment, target_generation, 'writer', evidence_digest),
+               (reader_oid, reader_name, target_installation, target_account, target_project, target_application,
+                target_environment, target_generation, 'reader', evidence_digest);
+    EXCEPTION WHEN unique_violation THEN
+        RETURN 'conflict';
+    END;
+    RETURN 'ok';
+END
+$enroll$;
 
 CREATE TABLE iori_db_order.orders (
     installation_id text COLLATE "C" NOT NULL CHECK (installation_id ~ '^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$'),

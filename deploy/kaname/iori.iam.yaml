@@ -1,6 +1,6 @@
 apiVersion: iam/v1
 module: iori
-revision: 10
+revision: 11
 resources:
   - name: application
     objectType: iori_application
@@ -69,6 +69,14 @@ resources:
       - {name: readConfigValues, class: readconfigvalues, from: [parent]}
       - {name: updateConfig, class: updateconfig, from: [parent]}
       - {name: useConfig, class: useconfig, from: [parent]}
+  - name: database
+    objectType: iori_database
+    parents: [{name: parent, type: iori_environment}]
+    producer: authored
+    permanentProject: true
+    childRegistration: {projectScoped: true, maxChildren: 8, maxCreates: 20, windowSeconds: 60}
+    verbs:
+      - {name: useDatabase, class: usedatabase, from: [parent], subjects: [service_account]}
 roles:
   - id: iori.operator
     description: Manage selected applications and environments
@@ -122,7 +130,7 @@ roles:
         resources: [application]
         classes: [publishimagerepository]
   - id: iori.workload_use
-    description: Use selected Secret and Config resources from a workload
+    description: Use named Secret, Config and Database resources from a workload
     tier: {tierType: iam.cluster, tierId: cluster_root}
     rules:
       - module: iori
@@ -131,6 +139,9 @@ roles:
       - module: iori
         resources: [config]
         classes: [useconfig]
+      - module: iori
+        resources: [database]
+        classes: [usedatabase]
   - id: iori.controller
     description: Read an assigned environment target and report reconciliation
     tier: {tierType: iam.cluster, tierId: cluster_root}

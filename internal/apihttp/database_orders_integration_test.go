@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/access"
 	"github.com/PRO-Robotech/iori/internal/service"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
@@ -60,8 +61,12 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 	}
 	request := serveDL01(t, repo, authorities, keys, service.SpecRules{
 		CurrentVersion: spec.Version4, Normalize: spec.NormalizeV1, SelectWriteVersion: spec.WriteVersion,
-		OffersDatabase: func(target store.Address, class string) bool {
-			return target == address && class == spec.DatabaseClassPostgresSmall
+		OffersDatabase: func(_ context.Context, _ access.Actor, target store.Address, rpc, class string) (time.Time, error) {
+			if target != address || class != spec.DatabaseClassPostgresSmall ||
+				(rpc != ioriv1.EnvironmentService_ValidateSpec_FullMethodName && rpc != ioriv1.EnvironmentService_ReplaceSpec_FullMethodName) {
+				return time.Time{}, nil
+			}
+			return time.Now().Add(time.Second), nil
 		},
 	})
 	get := func() *ioriv1.EnvironmentView {
@@ -98,8 +103,8 @@ func TestDatabaseOrdersHTTPS(t *testing.T) {
 	request(ctx, http.MethodGet, secondPath, "", "", fixtureToken).decode(t, neighbor)
 	request(ctx, http.MethodPost, secondPath+":replaceSpec", replaceBody(firstBody, neighbor.GetWritePrecondition()),
 		"orders-no-neighbor-offer", fixtureToken).fail(t, http.StatusForbidden, codes.PermissionDenied, "FORBIDDEN_ACTION")
-	if authorities.databaseOrderChecks.Load() != 0 {
-		t.Fatal("missing platform offer reached the database order IAM check")
+	if authorities.databaseOrderChecks.Load() != 2 {
+		t.Fatal("the database offer must follow the initial IAM check for each request")
 	}
 	authorities.unavailableDatabaseOrder.Store(true)
 	validate(fixtureToken, firstBody).fail(t, http.StatusServiceUnavailable, codes.Unavailable, "DEPENDENCY_UNAVAILABLE")

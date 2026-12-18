@@ -16,6 +16,7 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/kanameregistry"
 	"github.com/PRO-Robotech/iori/internal/registrationversion"
+	"github.com/PRO-Robotech/iori/internal/databaseidentity"
 	"github.com/PRO-Robotech/iori/internal/vaultinput"
 )
 
@@ -148,5 +149,6 @@ func matchesRegistration(query kanameregistry.Query, outcome kanameregistry.Outc
 		return snapshot.Active
 	}
 	kind, id, _ := strings.Cut(strings.TrimPrefix(query.Object, "iori_"), ":")
-	return !snapshot.Active && snapshot.HistoryComplete && vaultinput.ValidItemID(kind, id)
+	return !snapshot.Active && snapshot.HistoryComplete && (vaultinput.ValidItemID(kind, id) ||
+		kind == "database" && databaseidentity.ValidSourceID(id))
 }

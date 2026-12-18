@@ -35,6 +35,7 @@ type DatabaseOrderMetadataRuntime struct {
 	OpenBaoCAFile  string
 	PrimaryKVMount string
 	Issue          dborderowner.IssueOpenBaoBindingCredential
+	Registered     *DatabaseRegistrationRuntime
 	Declaration    referencemeta.DatabaseDeclarationAuthority
 	Workload       dborderowner.ApproveDatabaseWorkload
 	Timeout        time.Duration
@@ -46,8 +47,7 @@ type DatabaseOrderMetadataRuntime struct {
 func RunDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMetadataRuntime) error {
 	registry := config.Registry
 	if config.WAL == nil || config.Timeout < 0 || config.StartupTimeout < 0 ||
-		(config.Declaration == nil && config.Workload == nil) ||
-		(config.Workload != nil) != (config.PrimaryKVMount != "") ||
+		!config.validGrantProfile() ||
 		registry.VerifyAdmission != nil || registry.VerifyResources != nil || registry.VerifyPublication != nil {
 		return errors.New("database order metadata requires read-only registry and grant profiles")
 	}
@@ -87,18 +87,33 @@ func RunDatabaseOrderMetadataOwner(ctx context.Context, config DatabaseOrderMeta
 		return err
 	}
 	defer reader.Close()
-	authority, err := reader.Metadata(config.Declaration, config.Workload, observe)
-	if err != nil {
-		return err
-	}
 	routes := referencemeta.DatabaseOwnerConfig{
 		InstallationID: registry.Scope.InstallationID, Peers: peers, Timeout: timeout,
 	}
-	if config.Declaration != nil {
-		routes.Declaration = authority
+	if config.Registered != nil {
+		clients, err := config.Registered.open(server.TLSConfig, peers)
+		if err != nil {
+			return err
+		}
+		defer clients.close()
+		authority, offers, err := clients.metadata(*config.Registered, registry, reader, observe, timeout)
+		if err != nil {
+			return err
+		}
+		routes.Declaration, routes.Workload, routes.Offers = authority, authority, offers
+	} else {
+		authority, err := reader.Metadata(config.Declaration, config.Workload, observe)
+		if err != nil {
+			return err
+		}
+		if config.Declaration != nil {
+			routes.Declaration = authority
+		}
+		if config.Workload != nil {
+			routes.Workload = authority
+		}
 	}
-	if config.Workload != nil {
-		routes.Workload = authority
+	if routes.Workload != nil {
 		routes.Vault = registry.Vault
 		routes.Vault.KVMount = config.PrimaryKVMount
 		routes.Mounts = []string{registry.Vault.KVMount}

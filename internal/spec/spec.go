@@ -34,6 +34,7 @@ const Version3 int64 = 3
 // Version4 enables database requests in declaration schema 2.
 const Version4 int64 = 4
 
+const MaxComponents = 32
 const MaxDatabaseRequests = 8
 const DatabaseClassPostgresSmall = "postgres-small"
 
@@ -52,6 +53,9 @@ var (
 	probePattern  = regexp.MustCompile(`^/[A-Za-z0-9._~/-]*$`)
 	opaquePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._~-]{0,127}$`)
 )
+
+// ValidComponentID applies the declaration grammar to installed component slots.
+func ValidComponentID(id string) bool { return namePattern.MatchString(id) }
 
 type Violation struct {
 	Field       string
@@ -99,7 +103,7 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 			return Normalized{}, invalid("/databaseRequests", "database requests require schema version 2")
 		}
 	}
-	if n := len(request.GetComponents()); n == 0 || n > 32 {
+	if n := len(request.GetComponents()); n == 0 || n > MaxComponents {
 		return Normalized{}, invalid("/components", "provide between one and 32 components")
 	}
 	normalized := proto.CloneOf(request)
@@ -112,7 +116,7 @@ func normalize(request *ioriv1.ApplicationSpec, version int64) (Normalized, erro
 	seenRoutes := make(map[string]struct{})
 	for i, c := range normalized.Components {
 		field := fmt.Sprintf("/components/%d", i)
-		if c == nil || !namePattern.MatchString(c.GetComponentId()) {
+		if c == nil || !ValidComponentID(c.GetComponentId()) {
 			return Normalized{}, invalid(field+"/componentId", "use a valid component ID")
 		}
 		if _, found := seen[c.ComponentId]; found {
