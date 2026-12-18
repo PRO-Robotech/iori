@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `eed1d759`
+## Переход на один релиз в каждом namespace
 
-Пакет v60 собран из `eed1d759ebed37a8f02eaab6399278a4f081bcc2`. SHA-256 файла `SHA256SUMS` равен `a92900899f398cdeb85f15d7f0f7f907ce861452d06da7f0a4da4056afecdbd7`. Ведомость содержит 576 файлов. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
+Для новой сборки формата v60 проверяются десять автономных чартов. Результаты предыдущих установок приведены отдельно.
 
 ## Входы установки
 
@@ -95,7 +95,7 @@ helm install --create-namespace --wait --timeout 10m openbao ../../platform/helm
 helm install --create-namespace --wait --timeout 5m cnpg ../../platform/helm/iori-cnpg-0.2.0.tgz -n prt-cnpg --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 10m zot ../../platform/helm/iori-zot-0.2.0.tgz -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.image="$IORI_CARRIER_IMAGE" --set-string source.ip="$IORI_BOOTSTRAP_REGISTRY_IP" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 10m envoy ../../platform/helm/iori-envoy-0.2.0.tgz -n prt-envoy --no-hooks --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string gateway-helm.global.images.envoyGateway.image="$IORI_ENVOY_GATEWAY_IMAGE"
-helm install --create-namespace --wait --timeout 10m iori-observability ../../platform/helm/iori-observability-0.2.0.tgz -n prt-observability --set-string adapterImage="$IORI_ADAPTER_IMAGE"
+helm install --create-namespace --wait --timeout 10m iori-observability ../../platform/helm/iori-observability-0.2.0.tgz -n prt-observability --server-side=false --set-string adapterImage="$IORI_ADAPTER_IMAGE"
 helm install --create-namespace --wait --timeout 15m iori-kyverno ../../platform/helm/iori-kyverno-0.2.0.tgz -n prt-kyverno -f ../../platform/kyverno/registry-helper.yaml --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string "kyverno.admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE"
 helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
 helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
@@ -110,7 +110,7 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
 
 ### Хранение журналов и метрик
 
-В релизе `iori-observability` сначала запускается оператор Victoria. Его вебхук использует сертификат cert-manager, проверку с `failurePolicy: Fail` и цепочку доверия OpenBao. После готовности оператора Helm создаёт VLSingle и VMSingle через `post-install`. Эти два объекта и ограничивающая входящий трафик NetworkPolicy сохраняются при удалении релиза. Очистка самого кластера Kind уничтожает его локальные тома. Не используйте этот способ для сохранения журналов между разными кластерами.
+В релизе `iori-observability` сначала запускается оператор Victoria. Его вебхук использует сертификат cert-manager, проверку с `failurePolicy: Fail` и цепочку доверия OpenBao. После готовности оператора Helm создаёт VLSingle и VMSingle через `post-install`. Параметр `--server-side=false` задаёт создание через POST. Если после проверки имени другой процесс успел создать объект с тем же именем, Helm завершится с конфликтом и сохранит появившийся объект. Эти два объекта и ограничивающая входящий трафик NetworkPolicy сохраняются при удалении релиза. Очистка самого кластера Kind уничтожает его локальные тома. Не используйте этот способ для сохранения журналов между разными кластерами.
 
 ### Имена и границы доступа
 

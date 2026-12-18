@@ -2109,6 +2109,7 @@ class ReleaseComponentsTest(unittest.TestCase):
         for old, replacement in (
             (b" -n prt-kaname ", b" -n prt-iori "),
             (b" --no-hooks ", b" "),
+            (b" --server-side=false ", b" "),
             (b" -f ../../platform/kyverno/registry-helper.yaml ", b" "),
         ):
             with self.subTest(old=old):

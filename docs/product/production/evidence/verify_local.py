@@ -70,6 +70,11 @@ class CandidatePin:
         }
 
 
+# Authenticate the exact verifier executed from this checkout. The v60 change
+# adds one component inventory entry. The pinned v58 and v59 claims are unchanged.
+HELPER_SHA256 = "9f0c459e4f7fcb1ae6ffda3211067c431c796aaf9f98b9119f60598205f83def"
+
+
 BC521284 = CandidatePin(
     revision="bc521284f39296e5b19db46963e9dfec7020f747",
     tree="cd2184ed8a552fe1b3beba48fcbc538a8b57350e",
@@ -79,9 +84,7 @@ BC521284 = CandidatePin(
     acceptance_kind="iori-bao41-01a27eab",
     acceptance_sha256="be29a805f7bceccca17591b8d10f665b74bd4ac59e2293f8adeafbde913405d9",
     request_sha256="4379577e5f53bfcc6b00d57ca9e3fd59e3f58d93f0e8f6f9c9b551b942ad9e39",
-    # This authenticates the offline verifier in this checkout. Its v59
-    # inventory was added without changing any v58 verification logic.
-    helper_sha256="39f8922932d9c894ffed1206ca921d94ad3348689ac7ff2afb61677ac5c09f9a",
+    helper_sha256=HELPER_SHA256,
     archive_file="iori-components-linux-amd64-bc521284.tar.gz",
     archive_bytes=296990121,
     archive_sha256="3ba6a902416e26b795b4a575427baf99ee3ddb5dafd092c7a23747b074773ec5",
@@ -100,7 +103,7 @@ KIND_83FCF8DD = CandidatePin(
     acceptance_kind="iori-bao50-01a27eab",
     acceptance_sha256="9c73642bb01112359cb08d55550aab2c6292b9c288e898b0a32e4f92d3c34852",
     request_sha256="287393d43b589eb6c90e700e5a129a1ef212b15fb3d547f2e993cb7ba711b629",
-    helper_sha256="39f8922932d9c894ffed1206ca921d94ad3348689ac7ff2afb61677ac5c09f9a",
+    helper_sha256=HELPER_SHA256,
     archive_file="iori-components-linux-amd64-83fcf8dd.tar.gz",
     archive_bytes=297249911,
     archive_sha256="353a05a7acf42edb06343b1eb652a5740a820b41ee4258c330980e0094b3d2eb",
