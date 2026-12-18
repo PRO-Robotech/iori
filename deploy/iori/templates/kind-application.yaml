@@ -7,7 +7,8 @@
                             "internal-gateway" "native-workload-runtime-class" "portal-edge" "registry-owner" "registry-kubelet-pull"
                             "vault-projection" "vault-route" "wal-owner" "workload-observation" "wal/database-clients" -}}
 {{- if include "iori.kindUnifiedWALInstallation" $root -}}
-  {{- $resources = concat (list "wal/admission" "wal/rbac" "postgresql" "database-order-bootstrap") $resources -}}
+  {{- $resources = concat (list "wal/admission" "wal/rbac" "postgresql" "database-order-bootstrap"
+                             "vault-route-ledger-init" "vault-projection-ledger-init") $resources -}}
 {{- end -}}
 {{- range $resource := $resources -}}
   {{- $content := include (printf "%s/%s.yaml" $.Template.BasePath $resource) $root | trim -}}

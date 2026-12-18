@@ -137,6 +137,7 @@ class NamespaceChartTests(unittest.TestCase):
             self.assertIn(error, result.stderr)
             return
         self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse("%!" in result.stdout, f"Go template formatting error in {item.archive}")
         resources = {}
         for doc in yaml.load_all(result.stdout, Loader=yaml.CSafeLoader):
             if not doc:
@@ -258,6 +259,26 @@ class NamespaceChartTests(unittest.TestCase):
         self.assertEqual([name for kind, name in docs if kind == "WALAdmission"], ["iori-mvp"])
         cluster = docs["Cluster", "iori-postgres"]["spec"]
         self.assertEqual(cluster["instances"], 2)
+        expected_refs = [
+            ("iori-db-order-bootstrap", "application.sql"),
+            ("iori-wal-observation-sql", "observation.sql"),
+            ("iori-wal-genesis-sql", "genesis.sql"),
+            ("iori-vault-route-ledger-init", "attempts.sql"),
+            ("iori-vault-projection-ledger-init", "journal.sql"),
+            ("iori-workload-fence-init", "contract.sql"),
+            ("iori-workload-plan-init", "contract.sql"),
+            ("iori-workload-readback-init", "contract.sql"),
+        ]
+        self.assertEqual(cluster["bootstrap"]["initdb"]["postInitApplicationSQLRefs"], {
+            "configMapRefs": [{"name": name, "key": key} for name, key in expected_refs],
+        })
+        for name, key in expected_refs:
+            with self.subTest(bootstrap=name):
+                cm = docs.get(("ConfigMap", name))
+                self.assertIsNotNone(cm, f"CNPG bootstrap cannot mount {name}/{key}")
+                self.assertIs(cm["immutable"], True)
+                self.assertTrue(cm["data"][key].strip())
+                self.assertNotIn("helm.sh/hook", cm["metadata"].get("annotations", {}))
         self.assertEqual(cluster["postgresql"]["synchronous"], {
             "method": "first", "number": 1, "dataDurability": "required", "maxStandbyNamesFromCluster": 1})
         self.assertEqual(docs["WALAdmission", "iori-mvp"]["spec"], {
