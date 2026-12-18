@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Render the OpenBao authorization Job as part of the Iori installation."""
 
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 import unittest
 
 from bao_projection import BaoProjectionTests, PROFILE
@@ -12,6 +15,32 @@ IORI_NS = "prt-iori"
 
 
 class BaoControllerTests(BaoProjectionTests):
+    def test_unified_iori_emits_only_the_profile_and_namespaced_permissions(self):
+        with TemporaryDirectory(prefix="iori-authorization-split.") as directory:
+            chart = Path(directory)
+            templates = chart / "templates"
+            templates.mkdir()
+            (chart / "Chart.yaml").write_text("apiVersion: v2\nname: authorization-split\nversion: 0.1.0\n")
+            original = Path(__file__).resolve().parents[1] / "templates" / "bao-projection-controller.yaml"
+            shutil.copyfile(original, templates / original.name)
+            # Fixture the chart-wide resolved enrollment; use the real controller template.
+            (templates / "_inputs.tpl").write_text(
+                '{{ define "iori.apiCLILogin" }}{"vault":{"receiptName":"iori-api-oauth-vault-receipt"}}{{ end }}\n'
+                '{{ define "iori.kindUnifiedWALInstallation" }}true{{ end }}\n')
+            docs = self.render({
+                "installationId": "iori-mvp", "api": {"baoCertificates": {"enabled": True}, "cliLogin": {"enabled": True}},
+                "vaultProjection": {"enabled": True},
+            }, chart=chart, release="iori", server=False)
+        self.assertEqual(set(docs), {("ConfigMap", PROFILE), ("Role", CONTROLLER), ("RoleBinding", CONTROLLER)})
+        self.assertEqual({resource["metadata"]["namespace"] for resource in docs.values()}, {IORI_NS})
+        binding = docs["RoleBinding", CONTROLLER]
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": CONTROLLER, "namespace": OPENBAO_NS}])
+        self.assertEqual(docs["Role", CONTROLLER]["rules"], [
+            {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get"],
+             "resourceNames": ["iori-api-oauth-vault-receipt", "iori-projection-public"]},
+            {"apiGroups": [""], "resources": ["configmaps"], "verbs": ["get", "patch"], "resourceNames": [PROFILE]},
+        ])
+
     def test_install_creates_the_controller_and_its_exact_public_permissions(self):
         values = self.projection_values()
         for purpose in ("primary", "registration", "vault"):

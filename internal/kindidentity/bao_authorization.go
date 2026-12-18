@@ -16,7 +16,6 @@ import (
 
 	"github.com/PRO-Robotech/iori/internal/ioricred"
 	"github.com/PRO-Robotech/iori/internal/kanameauthority"
-	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
 const (
@@ -28,12 +27,12 @@ const (
 // AuthorizeOpenBaoApps completes the one deferred role after enrollment. The
 // Agent owns all OpenBao credentials. The controller reads only public records.
 func AuthorizeOpenBaoApps(ctx context.Context, origin string) error {
-	api, err := openPlatformAPIOrigin(origin)
+	api, err := openAuthorizationAPI(origin)
 	if err != nil {
 		return err
 	}
 	defer api.client.CloseIdleConnections()
-	receipt, err := api.waitForVaultEnrollment(ctx)
+	receipt, err := api.waitForVaultEnrollment(ctx, false)
 	if err != nil {
 		return err
 	}
@@ -121,46 +120,6 @@ func authorizationAgentReader(read func(context.Context, string) (map[string]any
 			}
 		}
 	}
-}
-
-func (api *kubernetesAPI) waitForVaultEnrollment(ctx context.Context) (publishedConfigMap, error) {
-	tick := time.NewTicker(2 * time.Second)
-	defer tick.Stop()
-	for {
-		cm, err := api.readPublicTrust(ctx, vaultReceiptMap)
-		if err != nil && !errors.Is(err, errKubernetesNotFound) {
-			return publishedConfigMap{}, err
-		}
-		if err == nil && cm.Immutable {
-			if !validVaultEnrollment(cm) {
-				return publishedConfigMap{}, errors.New("invalid immutable Kaname vault enrollment")
-			}
-			return cm, nil
-		}
-		select {
-		case <-ctx.Done():
-			return publishedConfigMap{}, fmt.Errorf("waiting for Kaname vault enrollment: %w", ctx.Err())
-		case <-tick.C:
-		}
-	}
-}
-
-func validVaultEnrollment(cm publishedConfigMap) bool {
-	m := cm.Metadata
-	const prefix = "iori.pro-robotech.io/"
-	claim := platformsecrets.OAuthEnrollmentClaim{Attempt: cm.Data["attempt"], Binding: cm.Data["binding"]}
-	return cm.Immutable && m.Name == vaultReceiptMap && m.Namespace == "prt-iori" && m.UID != "" &&
-		m.Labels[prefix+"installation-id"] == platformInstallationID &&
-		m.Annotations["helm.sh/resource-policy"] == "keep" &&
-		m.Annotations[prefix+"portal-client-name"] == vaultPortalClient &&
-		m.Annotations[prefix+"kaname-issuer"] == platformLoginIssuer &&
-		m.Annotations[prefix+"kaname-audience"] == platformLoginOrigin &&
-		m.Annotations[prefix+"portal-oauth-callback"] == vaultPortalCallback &&
-		m.Annotations[prefix+"portal-enrollment-purpose"] == string(platformsecrets.OAuthVault) &&
-		len(cm.Data) == 4 && claim.Valid() && kanameauthority.ValidInteractiveClientID(cm.Data["resource-id"]) &&
-		kanameauthority.ValidInteractiveOAuthClientID(cm.Data["client-id"]) &&
-		claim.Binding == platformsecrets.OAuthEnrollmentBinding(platformInstallationID, "prt-iori", "iori", vaultReceiptMap, m.UID,
-			platformsecrets.OAuthVault, vaultPortalClient, platformLoginIssuer, platformLoginOrigin, vaultPortalCallback)
 }
 
 func createHumanRole(ctx context.Context, agent *http.Client, path string, body map[string]any) error {

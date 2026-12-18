@@ -47,7 +47,9 @@ func publicTrustTarget(name string) (namespace, release, path string) {
 		return "prt-iori", "iori", "/api/v1/namespaces/prt-iori/configmaps/" + name
 	case applicationPublisherPublicMap:
 		return kindPublisherNamespace, "application-publisher", "/api/v1/namespaces/" + kindPublisherNamespace + "/configmaps/" + name
-	case projectionProfileMap, vaultReceiptMap:
+	case vaultReceiptMap:
+		return "prt-iori", "iori", vaultAuthorizationReceiptPath
+	case projectionProfileMap:
 		return "prt-iori", "iori", "/api/v1/namespaces/prt-iori/configmaps/" + name
 	default:
 		return "", "", ""

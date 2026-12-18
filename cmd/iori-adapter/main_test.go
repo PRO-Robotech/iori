@@ -32,6 +32,9 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		want string
 	}{
 		{"choose a mode", nil, 2, usage},
+		{"vault enrollment wait requires origin", []string{"wait-openbao-vault-enrollment"}, 2, usage},
+		{"vault enrollment wait rejects extra flags", []string{"wait-openbao-vault-enrollment", "https://192.0.2.10:6443", "extra"}, 2, usage},
+		{"vault enrollment wait rejects DNS", []string{"wait-openbao-vault-enrollment", "https://wrong.test:443"}, 1, "invalid Kubernetes API origin for OpenBao bootstrap"},
 		{"authorization requires origin", []string{"openbao-authorization-controller"}, 2, usage},
 		{"authorization rejects extra flags", []string{"openbao-authorization-controller", "https://10.244.0.1:6443", "extra"}, 2, usage},
 		{"authorization rejects DNS", []string{"openbao-authorization-controller", "https://wrong.test:443"}, 1, "invalid Kubernetes API origin for OpenBao bootstrap"},

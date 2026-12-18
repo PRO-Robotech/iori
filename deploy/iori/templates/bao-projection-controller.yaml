@@ -1,20 +1,9 @@
 {{- if and .Values.api.baoCertificates.enabled .Values.vaultProjection.enabled (dig "cliLogin" "enabled" false .Values.api) -}}
 {{- $cli := include "iori.apiCLILogin" . | fromJson -}}
-{{- $image := .Values.proxy.image -}}
-{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
-  {{- fail "the OpenBao authorization controller requires proxy.image pinned by SHA-256 digest" -}}
-{{- end -}}
-{{- if not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version) -}}
-  {{- fail "the OpenBao authorization controller requires Kubernetes 1.29 or later for the native Agent sidecar" -}}
-{{- end -}}
-{{- $kube := include "iori.kubernetesAPI" $cli.vault.enrollment.kubernetes | fromJson -}}
 {{- $name := "openbao-authorization-controller" -}}
 {{- $namespace := "prt-openbao" -}}
 {{- $ioriNamespace := .Release.Namespace -}}
 {{- $result := "openbao-iori-projection-cert-profile" -}}
-{{- $agentConfig := printf "%s-agent" $name -}}
-{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" .Release.Name -}}
-{{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -55,6 +44,18 @@ subjects:
   - kind: ServiceAccount
     name: {{ $name }}
     namespace: {{ $namespace }}
+{{- if not (include "iori.kindUnifiedWALInstallation" .) -}}
+{{- $image := .Values.proxy.image -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "the OpenBao authorization controller requires proxy.image pinned by SHA-256 digest" -}}
+{{- end -}}
+{{- if not (semverCompare ">=1.29.0-0" .Capabilities.KubeVersion.Version) -}}
+  {{- fail "the OpenBao authorization controller requires Kubernetes 1.29 or later for the native Agent sidecar" -}}
+{{- end -}}
+{{- $kube := include "iori.kubernetesAPI" $cli.vault.enrollment.kubernetes | fromJson -}}
+{{- $agentConfig := printf "%s-agent" $name -}}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" .Release.Name -}}
+{{- $security := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -228,4 +229,5 @@ spec:
           podSelector:
             matchLabels: {k8s-app: kube-dns}
       ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+{{- end }}
 {{- end }}

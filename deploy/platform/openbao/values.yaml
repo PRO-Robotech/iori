@@ -310,7 +310,7 @@ openbao:
               - podSelector:
                   matchLabels:
                     app.kubernetes.io/name: openbao-authorization-controller
-                    app.kubernetes.io/instance: iori
+                    app.kubernetes.io/instance: openbao
               - podSelector:
                   matchLabels:
                     app.kubernetes.io/name: bao-certificates-verify

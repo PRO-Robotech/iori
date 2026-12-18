@@ -19,6 +19,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/gowebpki/jcs"
 )
 
 const (
@@ -32,9 +34,10 @@ const (
 )
 
 type kubernetesAPI struct {
-	client *http.Client
-	origin url.URL
-	token  string
+	client         *http.Client
+	origin         url.URL
+	token          string
+	projectedToken func() (string, error)
 }
 
 var errKubernetesNotFound = errors.New("the pinned Kubernetes API resource was not found")
@@ -59,15 +62,32 @@ func openAPI(serviceIP string) (*kubernetesAPI, error) {
 
 // openAPIAddress uses the short-lived ServiceAccount credential projected for the calling Pod.
 func openAPIAddress(authority string) (*kubernetesAPI, error) {
+	token, err := readKindIdentityToken()
+	if err != nil {
+		return nil, err
+	}
+	api, err := openAPITransport(authority)
+	if err != nil {
+		return nil, err
+	}
+	api.token = token
+	return api, nil
+}
+
+func readKindIdentityToken() (string, error) {
 	bearer, err := readProjected(tokenPath)
 	if err != nil {
-		return nil, errors.New("could not read the Kind identity ServiceAccount token")
+		return "", errors.New("could not read the Kind identity ServiceAccount token")
 	}
 	defer clear(bearer)
 	token := strings.TrimSpace(string(bearer))
 	if token == "" || strings.ContainsFunc(token, func(r rune) bool { return r < '!' || r > '~' }) {
-		return nil, errors.New("invalid projected Kind identity ServiceAccount token")
+		return "", errors.New("invalid projected Kind identity ServiceAccount token")
 	}
+	return token, nil
+}
+
+func openAPITransport(authority string) (*kubernetesAPI, error) {
 	ca, err := readProjected(caPath)
 	if err != nil {
 		return nil, errors.New("could not read the Kind identity Kubernetes CA")
@@ -78,7 +98,7 @@ func openAPIAddress(authority string) (*kubernetesAPI, error) {
 	}
 	origin := url.URL{Scheme: "https", Host: authority}
 	client := newAPIClient(roots, kubernetesServer)
-	return &kubernetesAPI{client: client, origin: origin, token: token}, nil
+	return &kubernetesAPI{client: client, origin: origin}, nil
 }
 
 func readProjected(path string) ([]byte, error) {
@@ -197,7 +217,14 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 	if err != nil {
 		return errors.New("could not build the pinned Kubernetes API request")
 	}
-	request.Header.Set("Authorization", "Bearer "+api.token)
+	token := api.token
+	if api.projectedToken != nil {
+		token, err = api.projectedToken()
+		if err != nil {
+			return err
+		}
+	}
+	request.Header.Set("Authorization", "Bearer "+token)
 	request.Header.Set("Accept", "application/json")
 	if method == http.MethodGet && path == jwksPath {
 		request.Header.Set("Accept", "application/jwk-set+json, application/json")
@@ -215,6 +242,10 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 	defer response.Body.Close()
 	if response.Request.URL.String() != endpoint.String() {
 		return errors.New("the pinned Kubernetes API rejected the Kind identity request")
+	}
+	if method == http.MethodGet && path == vaultAuthorizationReceiptPath &&
+		response.StatusCode == http.StatusForbidden && isAuthorizationReceiptBindingPending(response) {
+		return errAuthorizationReceiptBindingPending
 	}
 	if response.StatusCode == http.StatusNotFound && method == http.MethodGet {
 		return errKubernetesNotFound
@@ -245,7 +276,15 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 	limit := maxJSON
 	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(limit+1)))
 	defer clear(raw)
-	if err != nil || len(raw) > limit || json.Unmarshal(raw, output) != nil {
+	if err != nil || len(raw) > limit {
+		return errors.New("invalid bounded Kubernetes API JSON")
+	}
+	if method == http.MethodGet && path == vaultAuthorizationReceiptPath {
+		if _, err := jcs.Transform(raw); err != nil {
+			return errors.New("invalid bounded Kubernetes API JSON")
+		}
+	}
+	if json.Unmarshal(raw, output) != nil {
 		return errors.New("invalid bounded Kubernetes API JSON")
 	}
 	return ctx.Err()
