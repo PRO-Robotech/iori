@@ -125,6 +125,7 @@ IMAGES = {
     57: (*V32_IMAGES, "iori-admin"),
     58: (*V32_IMAGES, "iori-admin"),
     59: (*V32_IMAGES, "iori-admin"),
+    60: (*V32_IMAGES, "iori-admin"),
 }
 V7_NATIVE_COMPONENTS = ("iori", "iori-admin", "iori-launch")
 V17_NATIVE_COMPONENTS = (*V7_NATIVE_COMPONENTS, "iori-runtime-guard")
@@ -168,6 +169,7 @@ NATIVE_COMPONENTS = {
     57: ("iori", "iori-launch", "iori-runtime-guard"),
     58: ("iori", "iori-launch", "iori-runtime-guard"),
     59: ("iori", "iori-launch", "iori-runtime-guard"),
+    60: ("iori", "iori-launch", "iori-runtime-guard"),
 }
 KANAME_CONTRACTS = {
     "kanameCatalog": "contracts/kaname-catalog.iam.yaml",
@@ -434,6 +436,14 @@ def verify_site_assets(root, assets, checksums, version):
     if version >= 38:
         executables |= V38_HELM_EXECUTABLES
         helm_directories = (*helm_directories, *V38_HELM_SITE_DIRECTORIES)
+    if version >= 60:
+        helm_directories = (*helm_directories, HELM_INVENTORY["V60_PLATFORM"])
+        for path, digest in HELM_INVENTORY["V60_PLATFORM_CHARTS"].items():
+            require(checksums.get(path) == digest, f"unexpected namespace chart digest: {path}")
+        require(checksums.get("deploy/platform/installations.json") == HELM_INVENTORY["V60_INSTALLATIONS_SHA256"],
+                "unexpected namespace installation plan")
+        require(checksums.get("deploy/platform/kyverno/registry-helper.yaml") == HELM_INVENTORY["V60_HELPER_SHA256"],
+                "unexpected Kyverno registry helper values")
     require(isinstance(assets, dict) and set(assets) == expected, "unexpected release site asset inventory")
     if version >= 44:
         chart = HELM_INVENTORY["kaname_installation_for_version"](version)
@@ -617,7 +627,7 @@ def verify(root, revision):
         expected = HELM_INVENTORY["kind_runbook"](instructions.decode("utf-8"), revision, components, version)
         require(instructions == expected.encode("utf-8"), "Kind instructions must match the release revision and images")
         if version >= 59:
-            HELM_INVENTORY["verify_kind_provider_images"](root, instructions.decode("utf-8"))
+            HELM_INVENTORY["verify_kind_provider_images"](root, instructions.decode("utf-8"), version)
     return components
 
 

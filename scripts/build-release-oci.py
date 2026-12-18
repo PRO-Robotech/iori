@@ -15,7 +15,8 @@ import sys
 import tarfile
 
 HELM_INVENTORY = runpy.run_path(str(Path(__file__).resolve().with_name("release_helm_assets.py")))
-RELEASE_VERSION = 59
+PLATFORM_CHARTS = runpy.run_path(str(Path(__file__).resolve().with_name("release_namespace_charts.py")))
+RELEASE_VERSION = 60
 HELM_ASSETS = HELM_INVENTORY["helm_assets_for_version"](RELEASE_VERSION)
 HELM_EXECUTABLES = (*HELM_INVENTORY["HELM_EXECUTABLES"], *HELM_INVENTORY.get("V38_HELM_EXECUTABLES", ()))
 
@@ -244,7 +245,19 @@ def main():
     created = datetime.datetime.fromtimestamp(epoch, tz=datetime.timezone.utc).isoformat().replace("+00:00", "Z")
 
     kubelet_config = HELM_INVENTORY["KIND_KUBELET_CONFIG"]
-    site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS if name != kubelet_config}
+    charts = HELM_INVENTORY["V60_PLATFORM_CHARTS"]
+    site = {name: copy_evidence(source, bundle, name, name) for name in SITE_ASSETS
+            if name != kubelet_config and name not in charts}
+    for item in PLATFORM_CHARTS["installations"](source):
+        name = f"deploy/platform/helm/{item.archive}"
+        path = bundle / name
+        path.parent.mkdir(exist_ok=True, parents=True)
+        path.write_bytes(PLATFORM_CHARTS["package"](source, item))
+        site[name] = evidence(bundle, path)
+        if charts.get(name) != site[name]["sha256"]:
+            raise ValueError(f"unexpected namespace chart digest: {name}")
+    if set(site) != set(SITE_ASSETS) - {kubelet_config}:
+        raise ValueError("unexpected generated namespace chart inventory")
     chart = HELM_INVENTORY["kaname_installation_for_version"](RELEASE_VERSION)
     if site[chart]["sha256"] != HELM_INVENTORY["KANAME_INSTALLATION_SHA256"][chart]:
         raise ValueError("release requires the pinned Kaname installation chart")

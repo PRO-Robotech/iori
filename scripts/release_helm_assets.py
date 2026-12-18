@@ -243,6 +243,30 @@ V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
 V59_KIND_INSTALL_COUNT = 44
+V60_KIND_INSTALL_COUNT = 10
+V60_KIND_INSTALL_PLAN_SHA256 = "2fa53021b59e33cb57c8f03fbf081dcb313b04be6729c136e968e1e98b0b0736"
+V60_PLATFORM = "deploy/platform"
+V60_INSTALLATIONS_SHA256 = "2b2bafed6386f1f46d8cd026c931b9145128cd8fca46ed5e328464cbd8c99dc3"
+V60_HELPER_SHA256 = "4c3aa693d6bcf54a07d5e31f85a36729b14715a886a5845ac91e8a9df85ea0a0"
+V60_PLATFORM_CHARTS = {
+    "deploy/platform/helm/iori-cert-manager-0.2.0.tgz": "4bf9944c4a23b57e0fa343a848ca67758cd6e6ca4ed2caac9b005519aa7e578f",
+    "deploy/platform/helm/iori-openbao-0.2.0.tgz": "1d85abd5b8a636144a4199901d80f3b8aa8011b53397d4a5c859aefb00cba892",
+    "deploy/platform/helm/iori-cnpg-0.2.0.tgz": "b0227fdfc33329efc0636b2884760604fc5ac4941360f6234a9f4a936cef9666",
+    "deploy/platform/helm/iori-zot-0.2.0.tgz": "0df1f8c2d4f4d4a5bde7b9f6ed874a2d58e44bcb534d3983c9a0ab4fa8bc807f",
+    "deploy/platform/helm/iori-envoy-0.2.0.tgz": "04d2daa763f82f11cd22613a8c9e57bc8bec7e13f759abc96c04ade473291b15",
+    "deploy/platform/helm/iori-observability-0.2.0.tgz": "b93488b0465cae88fb0247eb1b1264b6fa7e0556c7ce50c5529e1c79d9947372",
+    "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "da0d3c2bff1371c06e38b02e05252b08a87ad54296861cc0694c3cdd790719b5",
+    "deploy/platform/helm/iori-kaname-0.2.0.tgz": "e08998b8c8553c35da6c8cbc272883d04471a0f7d1f084fcd590e31c1a52ddbe",
+    "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "1c256436f8317a4d821cd4430a18a0be5a78a45aa97fb10ff9ed8ffedf4e40f9",
+    "deploy/platform/helm/iori-0.2.0.tgz": "da0e4d2c041afc3017cea0dd7de136f21a4f639a5b2a246c8124694343af2af5"
+}
+V60_HELM_ADDITIONS = (
+    "deploy/platform/installations.json",
+    "deploy/platform/kyverno/registry-helper.yaml",
+    "deploy/platform/helm-service-acceptance.md",
+    "deploy/platform/tests/helm_service_checks.py",
+    "docs/deployment/openbao-bootstrap-calls.md",
+)
 # After reviewing an intentional install input change, update this pin with kind_install_plan_sha256.
 V59_KIND_INSTALL_PLAN_SHA256 = "8645cff521bf4e8dee9cbed77bdba3597446eee1d9c642e5b1ec5f0728791503"
 V53_HELM_ADDITIONS = (
@@ -345,6 +369,10 @@ def verify_kind_upstream_images(root, instructions, installs):
                f"| [`{image}`]({link}.{asset}.json) |")
         if instructions.splitlines().count(row) != 1:
             raise ValueError(f"unexpected Kind upstream image mapping for {role}")
+    if installs is None:
+        # From v60 the exact values and upstream chart bytes live inside each
+        # independently pinned parent archive, not in the helm install flags.
+        return
     profiles = {
         "cert-manager": "cert-manager.yaml -f cert-manager-kind.yaml",
         "openbao": "openbao.yaml -f openbao-kind.yaml",
@@ -375,7 +403,7 @@ def bind_kind_image_table(instructions, components):
     return instructions
 
 
-def kind_install_plan_sha256(instructions):
+def kind_install_plan_sha256(instructions, install_count=V59_KIND_INSTALL_COUNT):
     """Hash the install commands and image inputs, normalizing only generated digests and revision."""
     inputs = instructions.partition("<!-- package:inputs -->")[2].partition("<!-- package:end -->")[0]
     heading = "\n## Последовательность установки\n"
@@ -386,8 +414,8 @@ def kind_install_plan_sha256(instructions):
         raise ValueError("expected one Kind Helm install block")
     commands = block[1].splitlines()
     helm_lines = [line for line in inputs.splitlines() if re.match(r"[ \t]*helm[ \t]+install[ \t]", line)]
-    if len(commands) != V59_KIND_INSTALL_COUNT or commands != helm_lines:
-        raise ValueError(f"expected the {V59_KIND_INSTALL_COUNT} Kind Helm installs in one shell block")
+    if len(commands) != install_count or commands != helm_lines:
+        raise ValueError(f"expected the {install_count} Kind Helm installs in one shell block")
     normalized, count = re.subn(
         r"(?<=--set-string kindApplication\.sourceRevision=)[a-f0-9]{40}(?= )", "0" * 40, block[1],
     )
@@ -399,10 +427,11 @@ def kind_install_plan_sha256(instructions):
     return hashlib.sha256((table + "\n" + normalized).encode("utf-8")).hexdigest()
 
 
-def verify_kind_provider_images(root, instructions):
+def verify_kind_provider_images(root, instructions, version=59):
     """Bind Helm inputs and the publication table to the checked upstream indexes."""
     installs = [line for line in instructions.splitlines() if line.startswith("helm install ")]
-    verify_kind_upstream_images(root, instructions, installs)
+    unified = version >= 60
+    verify_kind_upstream_images(root, instructions, None if unified else installs)
     kyverno = (root / PREREQUISITES / "kyverno-zot-workload-identity.yaml").read_text(encoding="utf-8")
     for role, (source, field, pin) in KIND_PROVIDERS.items():
         index = json.loads((root / PREREQUISITES / "upstream" / f"{role}.json").read_bytes())
@@ -418,6 +447,8 @@ def verify_kind_provider_images(root, instructions):
         row = f"| `{source}` | [`sha256:{pin}`](../../{PREREQUISITES}/upstream/{role}.json) | `{image}` |"
         if instructions.splitlines().count(row) != 1:
             raise ValueError(f"unexpected Kind upstream image mapping for {role}")
+        if unified:
+            continue
         if role.startswith("kyverno-"):
             release = "iori-kyverno"
             argument = f'--set-string "{field}.registry=${{IORI_BOOTSTRAP_REGISTRY:?}}"'
@@ -431,7 +462,8 @@ def verify_kind_provider_images(root, instructions):
         if (len(matches) != 1 or matches[0].count(argument) != 1
                 or matches[0].count(f"{field}.registry=" if release == "iori-kyverno" else f"{field}=") != 1):
             raise ValueError(f"unexpected Kind mirror argument for {role}")
-    if kind_install_plan_sha256(instructions) != V59_KIND_INSTALL_PLAN_SHA256:
+    expected = V60_KIND_INSTALL_PLAN_SHA256 if unified else V59_KIND_INSTALL_PLAN_SHA256
+    if kind_install_plan_sha256(instructions, V60_KIND_INSTALL_COUNT if unified else V59_KIND_INSTALL_COUNT) != expected:
         raise ValueError("unexpected Kind Helm install plan digest")
 
 
@@ -445,13 +477,27 @@ def kind_runbook(document, revision, components, version):
     if document.count(start) != 1 or document.count(end) != 1:
         raise ValueError("expected one Kind installation section")
     body, stop, _ = document.split(start, 1)[1].partition(end)
-    commands = [line for line in body.splitlines() if line.startswith("helm ")]
-    install_count = V59_KIND_INSTALL_COUNT if version >= 59 else 43
+    commands = [line for line in body.splitlines() if line.startswith("helm ")
+                and not (version >= 60 and line.startswith("helm test "))]
+    if version >= 60:
+        checks = [line for line in body.splitlines()
+                  if re.match(r"[ \t]*(?:helm[ \t]+test\b|python3[ \t]+.*helm_service_checks\.py)", line)]
+        expected = [
+            'python3 -IB "$IORI_PACKAGE/deploy/platform/tests/helm_service_checks.py" --accept '
+            '--kubeconfig "$KUBECONFIG" --kube-context kind-iori-rollout',
+            'helm test iori-kyverno -n prt-kyverno --kube-context kind-iori-rollout',
+        ]
+        if checks != expected or not commands or body.index(checks[0]) <= body.index(commands[-1]):
+            raise ValueError("expected OpenBao, Zot and Kyverno checks after the last Kind install")
+    install_count = V60_KIND_INSTALL_COUNT if version >= 60 else V59_KIND_INSTALL_COUNT if version >= 59 else 43
     if not stop or len(commands) != install_count or any(
         not line.startswith("helm install --create-namespace --wait ") for line in commands
     ):
         raise ValueError(f"expected the {install_count} ordered Kind installs")
-    if version >= 54:
+    if version >= 60:
+        if kind_install_plan_sha256(document, install_count) != V60_KIND_INSTALL_PLAN_SHA256:
+            raise ValueError("unexpected Kind Helm install plan digest")
+    elif version >= 54:
         chart = kaname_installation_for_version(version).removeprefix(f"{PREREQUISITES}/")
         kaname_charts = [
             match[1] for command in commands if (match := re.search(r"(?<!\S)kaname\s+(helm/\S+)", command))
@@ -474,7 +520,7 @@ def kind_runbook(document, revision, components, version):
             expected = [entry + flag for flag in ("", " --scenario web", " --scenario promote", " --scenario catalog")]
         if acceptance != expected:
             raise ValueError("acceptance must use the installed Kind context and every ordered scenario")
-        for service in ("openbao", "zot"):
+        for service in (() if version >= 60 else ("openbao", "zot")):
             archive, = (name.removeprefix(f"{PREREQUISITES}/") for name in KIND_HOOK_CHARTS
                         if f"/acceptance/{service}-" in name)
             matches = [line for line in commands if f" {service} helm/" in line]
@@ -926,6 +972,8 @@ def helm_assets_for_version(version):
         assets += V58_HELM_ADDITIONS
     if version >= 59:
         assets += V59_HELM_ADDITIONS
+    if version >= 60:
+        assets += V60_HELM_ADDITIONS + tuple(V60_PLATFORM_CHARTS)
     if version >= 53 and len(assets) != len(set(assets)):
         raise ValueError("duplicate release Helm asset")
     return assets
