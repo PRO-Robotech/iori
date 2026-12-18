@@ -11,12 +11,15 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -200,6 +203,106 @@ func TestWALDiagnosticsCorrelateCanceledConfirm(t *testing.T) {
 	}
 }
 
+func TestWALDiagnosticsRecordDNSOutcomeAndTiming(t *testing.T) {
+	const (
+		dnsHost  = "private-dns-host.example"
+		dnsError = "private-dns-error-detail"
+	)
+	address := net.IPAddr{IP: net.IPv4(192, 0, 2, 44)}
+	for _, tc := range []struct {
+		state string
+		stage string
+		done  bool
+		err   error
+	}{
+		{state: "pending", stage: "dns_started"},
+		{state: "failed", stage: "dns_failed", done: true, err: errors.New(dnsError)},
+		{state: "succeeded", stage: "dns_succeeded", done: true},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var trace walHTTPTrace
+				started := time.Now()
+				ctx := trace.withContext(t.Context())
+				hooks := httptrace.ContextClientTrace(ctx)
+				hooks.GetConn(dnsHost)
+				time.Sleep(4 * time.Millisecond)
+				hooks.DNSStart(httptrace.DNSStartInfo{Host: dnsHost})
+				time.Sleep(7 * time.Millisecond)
+				if tc.done {
+					hooks.DNSDone(httptrace.DNSDoneInfo{Addrs: []net.IPAddr{address}, Err: tc.err})
+				}
+				time.Sleep(8 * time.Millisecond)
+				stage, attrs := trace.failureDetails("http_exchange", 0, errUnavailable, started)
+				// A late callback cannot change the snapshot used for logging.
+				hooks.DNSDone(httptrace.DNSDoneInfo{Err: errors.New(dnsError)})
+				packet := testOwnerPacket(confirmPhase)
+				var out bytes.Buffer
+				logger := slog.New(slog.NewJSONHandler(&out, nil))
+				logWALClientFailure(logger, t.Context(), ctx, packet, stage, 0, started, attrs)
+				var event map[string]any
+				if err := json.Unmarshal(out.Bytes(), &event); err != nil {
+					t.Fatal(err)
+				}
+				if event["stage"] != tc.stage || event["dns_state"] != tc.state || event["dns_started_after_ms"] != float64(4) {
+					t.Fatalf("unexpected DNS stage or start: %v", event)
+				}
+				wantDuration, wantPending := any(float64(7)), any(nil)
+				if !tc.done {
+					wantDuration, wantPending = nil, float64(15)
+				}
+				if event["dns_duration_ms"] != wantDuration || event["dns_pending_ms"] != wantPending {
+					t.Fatalf("unexpected DNS duration: %v", event)
+				}
+				for _, secret := range []string{dnsHost, dnsError, address.String(), packet.RequestID,
+					packet.InstallationID, packet.Primary.ServerAddress, packet.InsertLSN, packet.StandbyChannel} {
+					if strings.Contains(out.String(), secret) {
+						t.Fatal("diagnostic exposed DNS or request data")
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestWALHTTPTraceKeepsFurthestStageDuringConcurrentCallbacks(t *testing.T) {
+	var trace walHTTPTrace
+	started := time.Now()
+	hooks := httptrace.ContextClientTrace(trace.withContext(t.Context()))
+	hooks.DNSStart(httptrace.DNSStartInfo{})
+	hooks.ConnectStart("tcp", "")
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			hooks.GetConn("")
+			hooks.DNSStart(httptrace.DNSStartInfo{})
+			hooks.DNSDone(httptrace.DNSDoneInfo{})
+		})
+		wg.Go(func() {
+			stage, _ := trace.failureDetails("http_exchange", 0, errUnavailable, started)
+			if stage != "tcp_connect_started" {
+				t.Errorf("late DNS or connection callback changed stage to %q", stage)
+			}
+		})
+	}
+	wg.Wait()
+	for _, tc := range []struct {
+		status int
+		err    error
+		stage  string
+	}{
+		{http.StatusServiceUnavailable, errUnavailable, "owner_http_status"},
+		{http.StatusOK, errInvalidResponse, "response_envelope"},
+	} {
+		stage, attrs := trace.failureDetails("http_exchange", tc.status, tc.err, started)
+		if stage != tc.stage || !slices.ContainsFunc(attrs, func(attr slog.Attr) bool {
+			return attr.Key == "dns_state" && attr.Value.String() == "succeeded"
+		}) {
+			t.Errorf("got stage %q and DNS attributes %v, want %q with completed DNS", stage, attrs, tc.stage)
+		}
+	}
+}
+
 func TestWALDiagnosticsRecordDeadlineWhileWaitingForConnection(t *testing.T) {
 	const (
 		ordinaryLimit = 8
@@ -243,7 +346,8 @@ func TestWALDiagnosticsRecordDeadlineWhileWaitingForConnection(t *testing.T) {
 	event, _ := nextWALDiagnostic(t, events)
 	if event["stage"] != "connection_requested" || event["parent_context"] != "deadline_exceeded" ||
 		event["call_context"] != "deadline_exceeded" || event["parent_budget_ms"] != event["budget_ms"] ||
-		event["http_status"] != nil || event["wal_request_ref"] == nil {
+		event["http_status"] != nil || event["wal_request_ref"] == nil || event["dns_state"] != nil ||
+		event["dns_started_after_ms"] != nil || event["dns_duration_ms"] != nil || event["dns_pending_ms"] != nil {
 		t.Fatalf("queued diagnostic = %v", event)
 	}
 	budget, ok := event["budget_ms"].(float64)

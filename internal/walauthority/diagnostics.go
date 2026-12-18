@@ -11,7 +11,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptrace"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -21,8 +21,9 @@ import (
 )
 
 const (
-	walConnectionRequested uint32 = iota + 1
+	walConnectionRequested = iota + 1
 	walDNSStarted
+	walDNSDone
 	walTCPStarted
 	walTCPConnected
 	walConnectionAcquired
@@ -31,13 +32,19 @@ const (
 )
 
 type walHTTPTrace struct {
-	last atomic.Uint32
+	// net/http callbacks can overlap or arrive after the exchange returns.
+	mu         sync.Mutex
+	last       int
+	dnsStarted time.Time
+	dnsDone    time.Time
+	dnsFailed  bool
 }
 
 func (t *walHTTPTrace) withContext(ctx context.Context) context.Context {
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
 		GetConn:      func(string) { t.reached(walConnectionRequested) },
-		DNSStart:     func(httptrace.DNSStartInfo) { t.reached(walDNSStarted) },
+		DNSStart:     func(httptrace.DNSStartInfo) { t.startDNS() },
+		DNSDone:      func(info httptrace.DNSDoneInfo) { t.finishDNS(info.Err != nil) },
 		ConnectStart: func(string, string) { t.reached(walTCPStarted) },
 		ConnectDone: func(_, _ string, err error) {
 			if err == nil {
@@ -54,27 +61,74 @@ func (t *walHTTPTrace) withContext(ctx context.Context) context.Context {
 	})
 }
 
-// DNS, dial and write callbacks may run concurrently or outlive the exchange.
-func (t *walHTTPTrace) reached(stage uint32) {
-	for last := t.last.Load(); stage > last; last = t.last.Load() {
-		if t.last.CompareAndSwap(last, stage) {
-			return
-		}
+func (t *walHTTPTrace) reached(stage int) {
+	t.mu.Lock()
+	t.last = max(t.last, stage)
+	t.mu.Unlock()
+}
+
+func (t *walHTTPTrace) startDNS() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.dnsStarted.IsZero() {
+		t.dnsStarted = time.Now()
+		t.last = max(t.last, walDNSStarted)
 	}
 }
 
-func (t *walHTTPTrace) failureStage(status int, err error) string {
+func (t *walHTTPTrace) finishDNS(failed bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// Keep the first lookup's timings and result even if dialing is retried.
+	if !t.dnsStarted.IsZero() && t.dnsDone.IsZero() {
+		t.dnsDone = time.Now()
+		t.dnsFailed = failed
+		t.last = max(t.last, walDNSDone)
+	}
+}
+
+func (t *walHTTPTrace) failureDetails(stage string, status int, err error, exchangeStarted time.Time) (string, []slog.Attr) {
+	t.mu.Lock()
+	failedAt := time.Now()
+	last, dnsStarted, dnsDone, dnsFailed := t.last, t.dnsStarted, t.dnsDone, t.dnsFailed
+	t.mu.Unlock()
+
+	if stage == "http_exchange" {
+		stage = walHTTPFailureStage(last, status, err, dnsFailed)
+	}
+	if dnsStarted.IsZero() {
+		return stage, nil
+	}
+	attrs := []slog.Attr{slog.Int64("dns_started_after_ms", dnsStarted.Sub(exchangeStarted).Milliseconds())}
+	if dnsDone.IsZero() {
+		return stage, append(attrs, slog.String("dns_state", "pending"),
+			slog.Int64("dns_pending_ms", failedAt.Sub(dnsStarted).Milliseconds()))
+	}
+	state := "succeeded"
+	if dnsFailed {
+		state = "failed"
+	}
+	return stage, append(attrs, slog.String("dns_state", state),
+		slog.Int64("dns_duration_ms", dnsDone.Sub(dnsStarted).Milliseconds()))
+}
+
+func walHTTPFailureStage(last, status int, err error, dnsFailed bool) string {
 	switch {
 	case status != 0 && status != http.StatusOK:
 		return "owner_http_status"
 	case errors.Is(err, errInvalidResponse):
 		return "response_envelope"
 	}
-	switch t.last.Load() {
+	switch last {
 	case walConnectionRequested:
 		return "connection_requested"
 	case walDNSStarted:
 		return "dns_started"
+	case walDNSDone:
+		if dnsFailed {
+			return "dns_failed"
+		}
+		return "dns_succeeded"
 	case walTCPStarted:
 		return "tcp_connect_started"
 	case walTCPConnected:
@@ -90,7 +144,7 @@ func (t *walHTTPTrace) failureStage(status int, err error) string {
 	}
 }
 
-func logWALClientFailure(logger *slog.Logger, parent, call context.Context, packet wireRequest, stage string, status int, started time.Time) {
+func logWALClientFailure(logger *slog.Logger, parent, call context.Context, packet wireRequest, stage string, status int, started time.Time, dns []slog.Attr) {
 	operation, operationStarted := store.WALOperationFromContext(parent)
 	attrs := []slog.Attr{
 		slog.String("phase", packet.Phase),
@@ -116,7 +170,7 @@ func logWALClientFailure(logger *slog.Logger, parent, call context.Context, pack
 	if status != 0 {
 		attrs = append(attrs, slog.Int("http_status", status))
 	}
-	logger.LogAttrs(call, slog.LevelWarn, "WAL client verification unavailable", attrs...)
+	logger.LogAttrs(call, slog.LevelWarn, "WAL client verification unavailable", append(attrs, dns...)...)
 }
 
 func logWALOwnerFailure(ctx context.Context, packet wireRequest, stage string, started time.Time) {

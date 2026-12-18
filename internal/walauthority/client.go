@@ -123,6 +123,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	attemptStarted := time.Now()
 	stage, httpStatus := "preflight", 0
 	var trace walHTTPTrace
+	var started time.Time
 	logger := slog.Default()
 	if logger.Enabled(ctx, slog.LevelWarn) {
 		call = trace.withContext(call)
@@ -130,10 +131,8 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 			if failure == nil {
 				return
 			}
-			if stage == "http_exchange" {
-				stage = trace.failureStage(httpStatus, failure)
-			}
-			logWALClientFailure(logger, ctx, call, packet, stage, httpStatus, attemptStarted)
+			stage, dns := trace.failureDetails(stage, httpStatus, failure, started)
+			logWALClientFailure(logger, ctx, call, packet, stage, httpStatus, attemptStarted, dns)
 		}()
 	}
 	if call.Err() != nil {
@@ -147,7 +146,7 @@ func (c *Client) verify(ctx context.Context, packet wireRequest, insert uint64) 
 	packet.Version, packet.RequestID, packet.InstallationID = wireVersion, id.String(), c.installationID
 
 	stage = "http_exchange"
-	started := time.Now()
+	started = time.Now()
 	raw, httpStatus, err := c.read(call, packet)
 	if err != nil {
 		return store.WALApproval{}, err
