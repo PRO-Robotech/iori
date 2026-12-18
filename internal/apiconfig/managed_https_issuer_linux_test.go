@@ -5,10 +5,8 @@ package apiconfig
 
 import (
 	"context"
-	"crypto/tls"
 	"crypto/x509"
 	"errors"
-	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -59,10 +57,8 @@ func TestManagedHTTPSIssuerStreamRechecksBothSides(t *testing.T) {
 	profile := f.workload.managedHTTPS().authority.profile
 	dir := protectedFixtureDir(t)
 	ca, key := writeTLSFiles(t, dir)
-	serving, err := effectTestCertificate(t, dir, ca, key, "issuer", managedIssuerURI, x509.ExtKeyUsageServerAuth, 2).Load()
-	if err != nil {
-		t.Fatal(err)
-	}
+	serving := effectTestCertificate(t, dir, ca, key, "issuer", managedIssuerURI, x509.ExtKeyUsageServerAuth, 2,
+		"iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")
 	caller := effectTestCertificate(t, dir, ca, key, "controller", managedControllerURI, x509.ExtKeyUsageClientAuth, 3)
 	pair, err := caller.Load()
 	if err != nil {
@@ -87,6 +83,7 @@ func TestManagedHTTPSIssuerStreamRechecksBothSides(t *testing.T) {
 		{phase: "ensure", effects: 2, success: true},
 		{phase: "retire", retire: true, success: true},
 		{phase: "wrong controller"},
+		{phase: "unrelated caller certificate"},
 		{phase: "wrong owner"},
 		{phase: "other installed requester"},
 		{phase: "other gateway lifetime"},
@@ -133,12 +130,24 @@ func TestManagedHTTPSIssuerStreamRechecksBothSides(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			s := httptest.NewUnstartedServer(h)
-			s.EnableHTTP2 = true
-			s.TLS = &tls.Config{Certificates: serving.Certificates, MinVersion: tls.VersionTLS13, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: serving.RootCAs}
-			s.StartTLS()
-			defer s.Close()
-			c, err := issuercontrol.NewClient(ownerhttp.Config{Origin: s.URL, PeerURI: peer, RootCAs: pair.RootCAs, ClientCertificate: pair.Certificates[0], Timeout: 4 * time.Second})
+			listener := effectTestListener(t)
+			s, err := managedIssuerServer(ControllerListener{
+				Address: listener.Addr().String(), CertificateFile: serving.CertificateFile,
+				KeyFile: serving.KeyFile, ClientCAFile: ca,
+			}, 3*time.Second)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Handler = h
+			effectTestServe(t, s, listener)
+			clientPair := pair
+			if tc.phase == "unrelated caller certificate" {
+				clientPair, err = cfg.Iori.Connection.TLS.Load()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			c, err := issuercontrol.NewClient(ownerhttp.Config{Origin: "https://" + listener.Addr().String(), PeerURI: peer, RootCAs: clientPair.RootCAs, ClientCertificate: clientPair.Certificates[0], Timeout: 4 * time.Second})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -157,7 +166,9 @@ func TestManagedHTTPSIssuerStreamRechecksBothSides(t *testing.T) {
 			} else {
 				id, err = c.Ensure(t.Context(), plan, check)
 			}
-			s.Close()
+			if tc.phase == "unrelated caller certificate" && (!errors.Is(err, ownerhttp.ErrUnavailable) || observations.Load() != 0) {
+				t.Fatalf("unrelated certificate passed the listener: observations %d err %v", observations.Load(), err)
+			}
 			if (err == nil) != tc.success || owner.effects.Load() != tc.effects || (tc.failCheck > 0 && !errors.Is(err, revoked)) {
 				t.Fatalf("checks %d live %d effects %d err %v", checked, observations.Load(), owner.effects.Load(), err)
 			}

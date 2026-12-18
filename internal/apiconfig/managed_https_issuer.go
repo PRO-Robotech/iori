@@ -188,7 +188,11 @@ func managedIssuerServer(listen ControllerListener, timeout time.Duration) (*htt
 	srv := ownerHTTPServer(listen.Address, &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: pair,
 		ClientCAs: callerRoots, ClientAuth: tls.RequireAndVerifyClientCert, SessionTicketsDisabled: true,
 		VerifyConnection: func(s tls.ConnectionState) error {
-			if !ownerhttp.PeerValidAt(s, time.Now()) || !ownerhttp.MatchesPeerURI(s.PeerCertificates[0], managedControllerURI) {
+			// Go runs VerifyConnection after chain verification but before
+			// HandshakeComplete. The stream handler rechecks the completed
+			// handshake and validity periods on every challenge.
+			if len(s.VerifiedChains) == 0 || len(s.PeerCertificates) == 0 ||
+				!ownerhttp.MatchesPeerURI(s.PeerCertificates[0], managedControllerURI) {
 				return errors.New("managed HTTPS issuer requires the installed controller")
 			}
 			return nil
