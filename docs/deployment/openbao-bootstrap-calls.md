@@ -30,25 +30,46 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 
 ## Как работают системные Job
 
-OpenBao Agent получает короткоживущий токен ServiceAccount из projected volume. Вызов [Kubernetes Auth](https://openbao.org/docs/api/auth/kubernetes/) идёт на `/v1/auth/k8s-kind/login`. В документации API для входа указан POST. OpenBao сверяет ServiceAccount и его namespace с ролью и проверяет JWT через Kubernetes `POST /apis/authentication.k8s.io/v1/tokenreviews`. Приложение обращается к Agent по Unix-сокету. Для работы с ConfigMap и чтения Deployment у Job есть отдельный токен с аудиторией Kubernetes.
+В каждом из трёх доменов один [Job `bao-agent-keys`](../../deploy/platform/shared/templates/initialize-keys.yaml) отвечает за первичное создание ключей. В сборке с единым чартом на namespace Job входит в свой родительский релиз. Имя Job одинаковое. Kubernetes разделяет ServiceAccount и состояние по namespace. Ключи относятся к сервису, а все его реплики используют одну версию. Перезапуск Pod приложения не запускает Job.
 
-### Инициализация ключей Kaname
+### Кто имеет доступ
 
-Задание [bao-agent-keys](../../deploy/kind-mvp/prerequisites/helm/bao-agent-keys/templates/initializer.yaml) в `prt-kaname` запускается от `kaname-initializer`. В `prt-envoy` и `prt-iori` тот же чарт имеет другие роли и наборы ключей.
+| Namespace | Проверяемый Deployment | ServiceAccount Job | Роль записи в OpenBao | Роль чтения приложения |
+|---|---|---|---|---|
+| `prt-envoy` | `envoy-gateway` | `envoy-gateway-initializer` | `envoy-initializer` | `envoy-reader` |
+| `prt-kaname` | `kaname` | `kaname-initializer` | `kaname-initializer` | `kaname-reader`, `kaname-signing` для почтовых кодов |
+| `prt-iori` | `iori-api` | `iori-api-initializer` | `iori-initializer` | `iori-reader`, у прокси отдельная `iori-proxy-reader` |
 
-1. `wait-platform-key-consumer` вызывает `GET /apis/apps/v1/namespaces/prt-kaname/deployments/kaname`. Он ждёт появления реплики ожидаемого Deployment. Её init-контейнерам ещё могут требоваться ключи.
-2. `initialize-platform-keys` читает `GET /api/v1/namespaces/prt-kaname/configmaps/bao-agent-keys-state` и проверяет UID потребителя. Для каждого имени из [каталога](../../internal/platformsecrets/catalog.go) вызываются `GET /v1/platform-secrets/metadata/<имя>` и `GET /v1/platform-secrets/data/<имя>`.
-3. Только при подтверждённом отсутствии обеих записей в режиме инициализации [код Job](../../internal/platformsecrets/ensure.go) создаёт 32 случайных байта через `crypto/rand`. Для Kaname используется hex. Вызов `POST /v1/platform-secrets/data/<имя>` с [параметром cas=0](https://openbao.org/docs/api/secret/kv/kv-v2/) создаёт отсутствующую запись. После записи выполняется проверочное чтение.
-4. После проверки всего набора Job вызывает `PATCH` той же ConfigMap с UID и resourceVersion, выставляет `immutable=true`, `phase=ready`, `format=1` и подтверждает результат через `GET`. В ConfigMap нет значений ключей.
-5. Второй Pod задания заново проходит вход и проверяет набор без записи новой версии. Если после фиксации состояния запись исчезла, помечена удалённой или имеет неожиданную версию, проверка завершается ошибкой. Неподтверждённое отсутствие также останавливает установку.
+Контроллер платформы настраивает [роли и ACL](../../internal/kindidentity/bao_foundation.go) заранее. Инициализатор получает `create` и `read` для точных путей данных и `read` для их метаданных. Ему недоступны обновление существующей записи, перечисление чужих путей, уничтожение версий и изменение самих политик. Kubernetes RBAC разрешает ему читать один Deployment и читать и менять одну ConfigMap в своём namespace. Закрывает возможность первичного создания в алгоритме Job неизменяемая отметка. Сама по себе отметка не удаляет роль в OpenBao.
 
-| Логическое имя | Назначение |
+### Какие вызовы выполняются и зачем
+
+1. Init-контейнер `wait-for-consumer` вызывает `GET /apis/apps/v1/namespaces/{namespace}/deployments/{deployment}`. Он проверяет владельца Helm, ServiceAccount, образ и команду Agent, наличие реплики актуального поколения. Envoy дополнительно требует закреплённого образа и тома HMAC в памяти. Готовность приложения здесь ещё не требуется, поскольку его собственный Agent ждёт ключи.
+2. Контейнер `openbao-agent` получает отдельный JWT с аудиторией `iori://kind/{роль}` на 600 секунд. Kubernetes выдаёт его через projected volume. В OpenBao 2.7.3 [метод входа](https://github.com/openbao/openbao/blob/v2.7.3/internal/command/agentproxyshared/auth/kubernetes/kubernetes.go#L85) передаёт имя роли и JWT. [Agent](https://github.com/openbao/openbao/blob/v2.7.3/internal/command/agentproxyshared/auth/auth.go#L302) вызывает [WriteWithContext](https://github.com/openbao/openbao/blob/v2.7.3/api/logical.go#L332), который отправляет `PUT /v1/auth/k8s-kind/login`. В [справке Kubernetes Auth](https://openbao.org/docs/api/auth/kubernetes/) эта операция приведена с методом `POST`. OpenBao проверяет JWT через Kubernetes `POST /apis/authentication.k8s.io/v1/tokenreviews` и сверяет namespace, ServiceAccount и аудиторию с ролью. Срок токена OpenBao ограничен 300 секундами.
+3. [Инициализатор](../../internal/kindidentity/bao_initializer.go) вызывает `GET /api/v1/namespaces/{namespace}/configmaps/bao-agent-keys-state` и повторно проверяет Deployment. Для этих запросов есть отдельный JWT с аудиторией Kubernetes. Запросы к хранилищу идут через Unix-сокет Agent `/var/run/iori/bao-agent/initializer.sock` с правами `0600`. Agent сам добавляет токен OpenBao и устанавливает TLS до `openbao.prt-openbao.svc.cluster.local:8200`.
+4. [Клиент KV](../../internal/platformsecrets/agent.go) проверяет доступность Agent чтением первого ключа. Затем для каждого пути `K` из таблицы ниже выполняет `GET /v1/platform-secrets/metadata/K` и `GET /v1/platform-secrets/data/K`. Первый запрос проверяет номер, удаление и уничтожение версии. Второй проверяет поле `value`, кодировку и длину. При недоступности, отказе в доступе или неожиданном ответе нельзя считать ключ отсутствующим.
+5. Лишь при двух подтверждённых ответах об отсутствии и открытой инициализации [код Job](../../internal/platformsecrets/ensure.go) генерирует 32 байта через Go `crypto/rand`. На каждое назначение приходится независимое значение. Для двух ключей шифрования Kaname используется строчный hex, для остальных семи ключей стандартный Base64. Это кодировка для хранения. За конфиденциальность отвечают TLS, хранилище OpenBao и ACL.
+6. `POST /v1/platform-secrets/data/K` передаёт `options.cas=0` и `data.value`. [KV v2](https://openbao.org/docs/api/secret/kv/kv-v2/) принимает запись только при отсутствии ключа. После успешного ответа Job сверяет записанное значение с созданным. При гонке или потере ответа он перечитывает фактическую запись. Существующая корректная версия 1 переиспользуется. Версия с отметкой удаления, иная версия или противоречие между метаданными и данными останавливает проверку.
+7. После полного проверочного чтения Job вызывает `PATCH` той же ConfigMap с проверкой `uid` и `resourceVersion`, устанавливает `immutable=true`, `data.phase=ready`, `data.format=1` и подтверждает результат через `GET`. Здесь находятся только две служебные строки. Во время начальной записи Job также сверяет, что Kubernetes не заменил Deployment или саму ConfigMap.
+8. Job имеет `completions: 2`, `parallelism: 1`. Второй Pod заново входит в OpenBao и выполняет проверку без создания записей. Из-за этого на один Job видны два успешно завершившихся Pod. Повторный вход не даёт гарантии автоматической ротации. Если после завершения ключ исчез, проверка завершается ошибкой. Для старых сессий и зашифрованных данных необходим исходный ключ.
+
+### Для чего нужны девять записей
+
+| Путь K в [каталоге](../../internal/platformsecrets/catalog.go) | Что использует ключ |
 |---|---|
-| `prt-kaname/jwks-encryption/v1` | Защита ключевого материала JWKS Kaname |
-| `prt-kaname/second-factor-encryption/v1` | Шифрование данных второго фактора |
-| `prt-kaname/mail-codes/v1` | Защита кодов подтверждения почты |
+| `prt-envoy/envoy-oidc/v1` | Envoy проверяет целостность данных OIDC. При загрузке Wasm он также использует ключ как соль для формирования непредсказуемых путей. |
+| `prt-kaname/jwks-encryption/v1` | Kaname защищает закрытый ключевой материал, связанный с публикуемым набором JWKS. |
+| `prt-kaname/second-factor-encryption/v1` | Kaname шифрует данные второго фактора. |
+| `prt-kaname/mail-codes/v1` | Kaname защищает коды подтверждения электронной почты. |
+| `prt-iori/preconditions/v1` | [HMAC предусловий](../../internal/service/precondition.go) позволяет выявить подмену условия изменения ресурса. |
+| `prt-iori/cursors/v1` | [Курсоры списков](../../internal/service/catalog.go) защищены AES-GCM, что исключает незаметное редактирование позиции чтения клиентом. |
+| `prt-iori/vault-digests/v1` | [HMAC входных данных](../../internal/vaultinput/input.go) используется для сверки повторов запроса без помещения исходного секрета в отпечаток операции. |
+| `prt-iori/cli-session/v1` | [Защита сессий CLI](../../internal/cliportal/session_seal.go) позволяет разным репликам API расшифровать одну сессию. |
+| `prt-iori/vault-route-body/v1` | API и прокси сверяют HMAC тела запроса к хранилищу. Из этих девяти записей роль прокси читает только эту. |
 
-Проверяйте условие Complete и два успешных завершения Job. Для чтения ключей у работающего Kaname отдельная роль. Два ключа агент доставляет в файлы, доступ к ключу почтовых кодов идёт через приватный сокет.
+На старте приложения его собственный Agent проходит вход под ролью чтения. Envoy получает файл `hmac-secret`, Iori получает двоичные файлы в памяти Pod. Для двух ключей Kaname [адаптер запуска](../../internal/platformsecrets/kaname_linux.go) преобразует файлы в переменные окружения процесса согласно контракту закреплённого образа. Ключ почтовых кодов запрашивается отдельно через приватный Agent. Эти Job не вызывают API Kaname, не выпускают TLS-сертификаты, не регистрируют OAuth-клиентов и не обрабатывают доли Shamir.
+
+Для проверки достаточно `kubectl -n prt-iori get job bao-agent-keys` и `kubectl -n prt-iori get configmap bao-agent-keys-state -o jsonpath='{.immutable} {.data.phase} {.data.format}'`. Ожидаются `2/2` и `true ready 1`. Повторите чтение в `prt-envoy` и `prt-kaname`. Содержимое ключей, JWT и файлы Agent для такой проверки не требуются.
 
 ### Регистрация трёх клиентов Kaname
 
