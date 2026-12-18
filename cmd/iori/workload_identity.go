@@ -92,6 +92,7 @@ func (w *workloadIdentityRegistration) register(ctx context.Context, journal *cl
 
 	input := w.trust
 	input.AccountID, input.ApplicationID, input.ServiceAccountID = address.AccountID, address.ApplicationID, progress.ServiceAccountID
+	input.ServiceAccountOperationID = progress.AccountOperationID
 	digest, err := ioriclient.PrepareWorkloadFederation(input)
 	if err != nil {
 		return ioriclient.ResponseMeta{}, err

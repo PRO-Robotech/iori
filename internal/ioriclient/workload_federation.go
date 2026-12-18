@@ -14,6 +14,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"fmt"
 	"math"
 	"net/http"
 	"net/netip"
@@ -49,6 +50,10 @@ type WorkloadFederationInput struct {
 	IssuerPublicKeyPEM string
 	VaultAudience      string
 	TTLSeconds         int64
+
+	// ServiceAccountOperationID is optional evidence for retrying an
+	// unreadable account just created for this workload.
+	ServiceAccountOperationID string `json:"-"`
 }
 
 // WorkloadFederationTicket contains the accepted operation and client IDs
@@ -193,6 +198,9 @@ func (c *ChildRegistrationClient) SubmitWorkloadFederation(ctx context.Context, 
 	if err != nil {
 		return WorkloadFederationTicket{}, ResponseMeta{}, err
 	}
+	if input.ServiceAccountOperationID != "" && !ids.IsValid(input.ServiceAccountOperationID, "iop") {
+		return WorkloadFederationTicket{}, ResponseMeta{}, inputError("invalid Kaname workload service account operation")
+	}
 	body, err := protojson.Marshal(request)
 	if err != nil {
 		return WorkloadFederationTicket{}, ResponseMeta{}, inputError("cannot encode Kaname workload federation request")
@@ -200,19 +208,9 @@ func (c *ChildRegistrationClient) SubmitWorkloadFederation(ctx context.Context, 
 
 	ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
 	defer cancel()
-	credential, err := c.nativeKanameCredential(ctx, expectedSubjectID)
-	if err != nil {
-		return WorkloadFederationTicket{}, ResponseMeta{}, err
-	}
-	path := nativeKanameServiceAccountsPath + input.ServiceAccountID
-	raw, meta, err := c.nativeKanameJSON(ctx, http.MethodGet, path, nil, credential, maxWorkloadFederationReply)
+	credential, meta, err := c.readWorkloadServiceAccountForFederation(ctx, input, expectedSubjectID)
 	if err != nil {
 		return WorkloadFederationTicket{}, meta, err
-	}
-	accountMatches := matchesWorkloadServiceAccount(raw, input)
-	clear(raw)
-	if !accountMatches {
-		return WorkloadFederationTicket{}, meta, protocolError("Kaname workload service account did not verify")
 	}
 	if err := ctx.Err(); err != nil {
 		return WorkloadFederationTicket{}, meta, err
@@ -222,7 +220,8 @@ func (c *ChildRegistrationClient) SubmitWorkloadFederation(ctx context.Context, 
 			return WorkloadFederationTicket{}, meta, err
 		}
 	}
-	raw, meta, err = c.nativeKanameJSON(ctx, http.MethodPost, path+"/keys", body, credential, maxWorkloadFederationReply)
+	path := nativeKanameServiceAccountsPath + input.ServiceAccountID + "/keys"
+	raw, meta, err := c.nativeKanameJSON(ctx, http.MethodPost, path, body, credential, maxWorkloadFederationReply)
 	if err != nil {
 		return WorkloadFederationTicket{}, meta, err
 	}
@@ -233,12 +232,65 @@ func (c *ChildRegistrationClient) SubmitWorkloadFederation(ctx context.Context, 
 		return WorkloadFederationTicket{}, meta, ambiguousMutation()
 	}
 	ticket.OperationID, ticket.ClientID = op.GetId(), clientID
+	if failure := op.GetError(); failure != nil {
+		return ticket, meta, workloadFederationOperationError(failure.GetCode())
+	}
 	if op.GetResponse() != nil {
 		if _, err := workloadFederationReceipt(op, input, ticket); err != nil {
 			return ticket, meta, err
 		}
 	}
 	return ticket, meta, nil
+}
+
+// readWorkloadServiceAccountForFederation retries a read only when the original
+// completed Create operation proves the same user created this exact SA for
+// this application. The eventual successful read still requires live access.
+func (c *ChildRegistrationClient) readWorkloadServiceAccountForFederation(ctx context.Context, input WorkloadFederationInput,
+	expectedSubjectID string,
+) (Credential, ResponseMeta, error) {
+	path := nativeKanameServiceAccountsPath + input.ServiceAccountID
+	delays := [...]time.Duration{250 * time.Millisecond, 500 * time.Millisecond, time.Second, 2 * time.Second}
+	var clientID string
+	for attempt := 0; ; attempt++ {
+		credential, err := c.nativeKanameCredential(ctx, expectedSubjectID)
+		if err != nil {
+			return Credential{}, ResponseMeta{}, err
+		}
+		if clientID != "" && credential.ClientID != clientID {
+			return Credential{}, ResponseMeta{}, &requestError{message: "Kaname registration client changed", code: 3}
+		}
+		clientID = credential.ClientID
+		raw, meta, err := c.nativeKanameJSON(ctx, http.MethodGet, path, nil, credential, maxWorkloadFederationReply)
+		if err == nil {
+			matches := matchesWorkloadServiceAccount(raw, input)
+			clear(raw)
+			if !matches {
+				return Credential{}, meta, protocolError("Kaname workload service account did not verify")
+			}
+			return credential, meta, nil
+		}
+		if input.ServiceAccountOperationID == "" || attempt == len(delays) ||
+			(meta.HTTPStatus != http.StatusNotFound && meta.HTTPStatus != http.StatusServiceUnavailable) {
+			return Credential{}, meta, err
+		}
+		wait := max(delays[attempt], meta.RetryAfter)
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= wait {
+			return Credential{}, meta, err
+		}
+		if attempt == 0 {
+			ticket := WorkloadServiceAccountTicket{OperationID: input.ServiceAccountOperationID, ServiceAccountID: input.ServiceAccountID}
+			confirmed, _, _ := c.pollWorkloadServiceAccount(ctx, input.AccountID, input.ApplicationID, expectedSubjectID, ticket, credential)
+			if !confirmed {
+				return Credential{}, meta, err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return Credential{}, meta, transportError(ctx.Err(), false)
+		case <-time.After(wait):
+		}
+	}
 }
 
 func matchesWorkloadServiceAccount(raw []byte, input WorkloadFederationInput) bool {
@@ -274,11 +326,15 @@ func (c *ChildRegistrationClient) PollWorkloadFederation(ctx context.Context, in
 	if err != nil || !op.GetDone() {
 		return nil, meta, err
 	}
-	if op.GetError() != nil {
-		return nil, meta, &requestError{message: "Kaname workload federation operation failed", code: 10}
+	if failure := op.GetError(); failure != nil {
+		return nil, meta, workloadFederationOperationError(failure.GetCode())
 	}
 	receipt, err := workloadFederationReceipt(op, input, ticket)
 	return receipt, meta, err
+}
+
+func workloadFederationOperationError(code int32) error {
+	return &requestError{message: fmt.Sprintf("Kaname workload federation operation failed (gRPC code %d)", code), code: 10}
 }
 
 func decodeWorkloadFederationOperation(raw []byte, input WorkloadFederationInput, ticket WorkloadFederationTicket) (*operation.Operation, string, error) {

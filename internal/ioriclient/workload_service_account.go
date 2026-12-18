@@ -5,6 +5,7 @@ package ioriclient
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
@@ -47,6 +48,7 @@ func (c *ChildRegistrationClient) SubmitWorkloadServiceAccount(ctx context.Conte
 	if err != nil {
 		return WorkloadServiceAccountTicket{}, meta, err
 	}
+	defer clear(raw)
 	ticket, _, err := decodeWorkloadServiceAccount(raw, accountID, appID, expectedSubjectID, WorkloadServiceAccountTicket{})
 	if err != nil && ticket.OperationID == "" {
 		return ticket, meta, ambiguousMutation()
@@ -69,10 +71,17 @@ func (c *ChildRegistrationClient) PollWorkloadServiceAccount(ctx context.Context
 	if err != nil {
 		return false, ResponseMeta{}, err
 	}
-	raw, meta, err := c.nativeKanameJSON(ctx, http.MethodGet, "/operations/"+ticket.OperationID, nil, credential, maxChildRegistrationReply)
+	return c.pollWorkloadServiceAccount(ctx, accountID, appID, expectedSubjectID, ticket, credential)
+}
+
+func (c *ChildRegistrationClient) pollWorkloadServiceAccount(ctx context.Context, accountID, appID, expectedSubjectID string,
+	ticket WorkloadServiceAccountTicket, credential Credential,
+) (bool, ResponseMeta, error) {
+	raw, meta, err := c.nativeKanameJSON(ctx, http.MethodGet, nativeKanameOperationsPath+ticket.OperationID, nil, credential, maxChildRegistrationReply)
 	if err != nil {
 		return false, meta, err
 	}
+	defer clear(raw)
 	_, complete, err := decodeWorkloadServiceAccount(raw, accountID, appID, expectedSubjectID, ticket)
 	return complete, meta, err
 }
@@ -102,8 +111,8 @@ func decodeWorkloadServiceAccount(raw []byte, accountID, appID, subjectID string
 		}
 		return ticket, false, nil
 	}
-	if op.GetError() != nil {
-		return ticket, false, protocolError("Kaname rejected the workload service account operation")
+	if failure := op.GetError(); failure != nil {
+		return ticket, false, protocolError(fmt.Sprintf("Kaname rejected the workload service account operation (gRPC code %d)", failure.GetCode()))
 	}
 	account := new(iamv1.ServiceAccount)
 	if op.GetResponse().GetTypeUrl() != "type.googleapis.com/kaname.cloud.iam.v1.ServiceAccount" ||
