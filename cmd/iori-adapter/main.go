@@ -26,7 +26,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|install-kaname-hook|kaname-migrate|public-gateway|gateway-oauth> | iori-adapter <openbao-authorization-controller|wait-openbao-vault-enrollment|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|managed-https-issuer|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|install-kaname-hook|kaname-migrate|public-gateway|gateway-oauth> | iori-adapter <openbao-platform-controller|openbao-authorization-controller|wait-openbao-vault-enrollment|prepare-gateway> KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -93,11 +93,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 	if mode == "openbao-platform-controller" {
-		if len(args) != 1 {
-			fmt.Fprintln(stderr, "usage: iori-adapter openbao-platform-controller")
+		if len(args) != 2 {
+			fmt.Fprintln(stderr, "usage: iori-adapter openbao-platform-controller KUBERNETES_ORIGIN")
 			return 2
 		}
-		if err := runBaoController(ctx, stderr); err != nil {
+		if err := runBaoController(ctx, args[1], stderr); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
@@ -116,7 +116,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		}
 		return 0
 	}
-	if mode == "verify-bao-certificates" || mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" || mode == "publish-cnpg-profile" || mode == "publish-kyverno-profile" {
+	if mode == "verify-bao-certificates" || mode == "wait-platform-key-consumer" || mode == "initialize-platform-keys" {
 		modeUsage := "usage: iori-adapter " + mode + " NAMESPACE"
 		profile, rolesSHA256 := "", ""
 		if mode == "verify-bao-certificates" {
@@ -144,10 +144,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 			err = kindidentity.WaitForPlatformKeyConsumer(attempt, args[1], origin)
 		case "initialize-platform-keys":
 			err = kindidentity.InitializePlatformKeys(attempt, args[1])
-		case "publish-kyverno-profile":
-			err = kindidentity.PublishKyvernoProfile(attempt, args[1])
-		case "publish-cnpg-profile":
-			err = kindidentity.PublishCNPGProfile(attempt, args[1])
 		default:
 			err = kindidentity.VerifyBaoCertificates(attempt, args[1], profile, rolesSHA256)
 			if err == nil && args[1] == "prt-openbao" {

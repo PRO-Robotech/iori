@@ -5,6 +5,7 @@ package apiconfig
 
 import (
 	"crypto/sha256"
+	"crypto/x509"
 	"errors"
 	"regexp"
 	"strings"
@@ -57,7 +58,12 @@ type openBaoProjectionReadbackRole struct {
 
 func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	vault := &c.Vault
+	jwt := vault.OpenBao
+	projectedJWKSCA := jwt != nil && (jwt.JWKSCAPEMFile != "" || jwt.JWKSCAPEMSHA256 != "")
 	if vault.OpenBaoReadbackFile == "" {
+		if projectedJWKSCA {
+			return errors.New("projected OpenBao JWKS CA requires a v2 readback")
+		}
 		if vault.OpenBaoReadbackSubjects != nil {
 			return errors.New("OpenBao readback subjects require a projected profile file")
 		}
@@ -66,7 +72,7 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 		}
 		return nil
 	}
-	jwt, auth := vault.OpenBao, vault.OpenBaoCertificateAuth
+	auth := vault.OpenBaoCertificateAuth
 	if jwt == nil || auth == nil || jwt.MountAccessor != "" || vault.SubjectEntityIDs != nil ||
 		auth.AuthMount != "" || auth.ServerSPKISHA256 != "" || auth.Metadata.EntityID != "" || auth.ProfileRead.EntityID != "" ||
 		vault.MetadataTokenFile != "" || vault.ProfileReadTokenFile != "" {
@@ -128,6 +134,14 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	case observedHuman != nil && *observedHuman != *human:
 		return errors.New("OpenBao projection receipt differs from the pinned human JWT client")
 	}
+	if projectedJWKSCA {
+		if readback.Version != 2 {
+			return errors.New("projected OpenBao JWKS CA requires a v2 readback")
+		}
+		if err := loadProjectionJWKSCA(jwt, "/run/iori/vault-projection-"+mode+"/kaname-jwks-ca.crt"); err != nil {
+			return err
+		}
+	}
 	// All scope checks have passed. Keep the material paths from the trusted base
 	// configuration and the identities and certificate hashes from its receipt.
 	vault.SubjectEntityIDs, vault.subjectAliasIDs = entities, aliases
@@ -147,6 +161,22 @@ func (c *vaultProjectionOwnerConfig) loadOpenBaoReadback() error {
 	auth.readbackVersion = readback.Version
 	auth.Metadata.bindReadback(readback.Version, workload.Metadata.EntityID, pins[workload.Metadata.Role])
 	auth.ProfileRead.bindReadback(readback.Version, workload.ProfileRead.EntityID, pins[workload.ProfileRead.Role])
+	return nil
+}
+
+// loadProjectionJWKSCA hydrates only the CA at the caller's fixed system mount.
+// Preserve the exact PEM bytes for the subsequent native OpenBao readback.
+func loadProjectionJWKSCA(jwt *vaultprojection.OpenBaoJWTProfile, systemPath string) error {
+	fingerprint, err := ownerFingerprint(jwt.JWKSCAPEMSHA256)
+	if jwt.JWKSCAPEM != "" || jwt.JWKSCAPEMFile != systemPath || err != nil {
+		return errors.New("OpenBao JWKS CA requires the fixed projected file and its SHA-256 without inline PEM")
+	}
+	raw, err := readMaterial(systemPath, maxCertificateSize, false)
+	if err != nil || sha256.Sum256(raw) != fingerprint || !x509.NewCertPool().AppendCertsFromPEM(raw) {
+		return errors.New("projected OpenBao JWKS CA does not match the installed PEM")
+	}
+	jwt.JWKSCAPEM = string(raw)
+	jwt.JWKSCAPEMFile, jwt.JWKSCAPEMSHA256 = "", ""
 	return nil
 }
 

@@ -62,7 +62,7 @@ func (h *foundationHealth) audit(ctx context.Context, check func(context.Context
 	return nil
 }
 
-func runBaoController(ctx context.Context, log io.Writer) error {
+func runBaoController(ctx context.Context, origin string, log io.Writer) error {
 	listener, err := net.Listen("tcp", ":8080")
 	if err != nil {
 		return errors.New("OpenBao platform readiness listener unavailable")
@@ -88,7 +88,12 @@ func runBaoController(ctx context.Context, log io.Writer) error {
 		case <-timer.C:
 			interval := baoAuditPeriod
 			result := "OpenBao foundation verified"
-			if err := health.audit(ctx, kindidentity.ReconcileBaoFoundation); err != nil {
+			if err := health.audit(ctx, func(attempt context.Context) error {
+				if err := kindidentity.ReconcileBaoFoundation(attempt); err != nil {
+					return err
+				}
+				return kindidentity.ReconcileConsumerCAs(attempt, origin)
+			}); err != nil {
 				if ctx.Err() != nil {
 					return nil
 				}

@@ -14,10 +14,11 @@ import (
 	"net/http"
 	"regexp"
 	"time"
+
+	"github.com/google/uuid"
 )
 
 const openBaoConfigMaps = "/api/v1/namespaces/" + openBaoNamespace + "/configmaps/"
-const openBaoCAPath = openBaoConfigMaps + "openbao-ca"
 
 const kanamePublicMap = "bao-certificates-public"
 const kanamePublicDigest = "bootstrap-public.sha256"
@@ -30,6 +31,10 @@ const projectionProfileMap = "openbao-iori-projection-cert-profile"
 const vaultReceiptMap = "iori-api-oauth-vault-receipt"
 const applicationPublisherPublicMap = "application-publisher-public"
 const applicationPublisherPublicKey = "publisher-public.pem"
+const trustManagerNamespace = "prt-trust-manager"
+const trustManagerPublicMap = "openbao-trust-source"
+const trustManagerPKIUID = "iori.pro-robotech.io/openbao-pki-uid"
+const trustManagerPKIDigest = "iori.pro-robotech.io/openbao-pki-sha256"
 
 var kanamePublicDigestPattern = regexp.MustCompile("^[a-f0-9]{64}$")
 
@@ -39,8 +44,10 @@ func validSPKIHash(value string) bool {
 
 func publicTrustTarget(name string) (namespace, release, path string) {
 	switch name {
-	case "openbao-ca", "openbao-bootstrap-ca", "openbao-pki", platformLoginMap:
+	case platformLoginMap:
 		return openBaoNamespace, "openbao", openBaoConfigMaps + name
+	case trustManagerPublicMap:
+		return trustManagerNamespace, "trust-manager", "/api/v1/namespaces/" + trustManagerNamespace + "/configmaps/" + name
 	case kanamePublicMap, kanameServerMap:
 		return "prt-kaname", "kaname", "/api/v1/namespaces/prt-kaname/configmaps/" + name
 	case ioriPublicMap, projectionPublicMap, d5CertificatePublicMap:
@@ -95,18 +102,47 @@ func (api *kubernetesAPI) readPublicTrust(ctx context.Context, name string) (pub
 	if err := api.get(ctx, path, &cm); err != nil {
 		return publishedConfigMap{}, err
 	}
-	m := cm.Metadata
-	if cm.Kind != "ConfigMap" || cm.APIVersion != "v1" || m.Name != name || m.Namespace != namespace ||
-		m.UID == "" || m.ResourceVersion == "" || m.DeletionTimestamp != nil || len(m.OwnerReferences) != 0 ||
-		m.Labels["app.kubernetes.io/managed-by"] != "Helm" || m.Annotations["meta.helm.sh/release-name"] != release ||
-		m.Annotations["meta.helm.sh/release-namespace"] != namespace || len(cm.BinaryData) != 0 {
+	if !publicTrustOwner(cm, name, namespace, release) {
 		return publishedConfigMap{}, errors.New("unexpected owner or type for the OpenBao public CA ConfigMap")
 	}
 	return cm, nil
 }
 
-func (api *kubernetesAPI) publishOpenBaoCA(ctx context.Context, bundle []byte) error {
-	return api.publishPublicTrust(ctx, "openbao-ca", map[string]string{"ca.crt": string(bundle)})
+func publicTrustOwner(cm publishedConfigMap, name, namespace, release string) bool {
+	m := cm.Metadata
+	return cm.Kind == "ConfigMap" && cm.APIVersion == "v1" && m.Name == name && m.Namespace == namespace &&
+		m.UID != "" && m.ResourceVersion != "" && m.DeletionTimestamp == nil && len(m.OwnerReferences) == 0 &&
+		m.Labels["app.kubernetes.io/managed-by"] == "Helm" && m.Annotations["meta.helm.sh/release-name"] == release &&
+		m.Annotations["meta.helm.sh/release-namespace"] == namespace && len(cm.BinaryData) == 0
+}
+
+// The reserved ConfigMap in the trust namespace is the only persistent
+// public CA catalogue. The OpenBao Pod never needs to read a Secret there.
+func (api *kubernetesAPI) publishTrustManagerPKI(ctx context.Context, anchors map[string]string) error {
+	if err := validateKindAnchors(anchors, time.Now()); err != nil {
+		return err
+	}
+	public, err := json.Marshal(anchors)
+	if err != nil {
+		return errors.New("could not fingerprint the OpenBao public PKI")
+	}
+	return api.sealPublicTrust(ctx, trustManagerPublicMap, anchors, map[string]string{
+		trustManagerPKIDigest: digest(public),
+	})
+}
+
+func validateTrustManagerPKI(pki publishedConfigMap) error {
+	meta := pki.Metadata
+	id, err := uuid.Parse(meta.UID)
+	if !pki.Immutable || !publicTrustOwner(pki, trustManagerPublicMap, trustManagerNamespace, "trust-manager") ||
+		err != nil || id == uuid.Nil || id.String() != meta.UID || meta.Annotations[trustManagerPKIUID] != meta.UID {
+		return errors.New("missing immutable OpenBao PKI in the trust namespace")
+	}
+	public, err := json.Marshal(pki.Data)
+	if err != nil || meta.Annotations[trustManagerPKIDigest] != digest(public) {
+		return errors.New("unexpected trust-manager PKI fingerprint")
+	}
+	return validateKindAnchors(pki.Data, time.Now())
 }
 
 func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, data map[string]string) error {
@@ -138,14 +174,8 @@ func (api *kubernetesAPI) publishPublicTrust(ctx context.Context, name string, d
 		if len(data) != 1 || !validApplicationPublisherPublicPEM(data[applicationPublisherPublicKey]) {
 			return errors.New("invalid public application publisher key")
 		}
-	} else if name == "openbao-pki" {
-		if err := validateKindAnchors(data, time.Now()); err != nil {
-			return err
-		}
-	} else if (name != "openbao-ca" && name != "openbao-bootstrap-ca") || len(data) != 1 || data["ca.crt"] == "" {
+	} else {
 		return errors.New("invalid public trust publication")
-	} else if _, err := openBaoCARoots([]byte(data["ca.crt"]), time.Now()); err != nil {
-		return err
 	}
 	return api.sealPublicTrust(ctx, name, data, nil)
 }
@@ -154,6 +184,14 @@ func (api *kubernetesAPI) sealPublicTrust(ctx context.Context, name string, data
 	current, err := api.readPublicTrust(ctx, name)
 	if err != nil {
 		return err
+	}
+	if name == trustManagerPublicMap {
+		id, err := uuid.Parse(current.Metadata.UID)
+		if err != nil || id == uuid.Nil || id.String() != current.Metadata.UID || len(pins) != 1 ||
+			!validSPKIHash(pins[trustManagerPKIDigest]) {
+			return errors.New("invalid trust-manager source reservation")
+		}
+		pins[trustManagerPKIUID] = current.Metadata.UID
 	}
 	matches := func(cm publishedConfigMap) bool {
 		for key, value := range pins {

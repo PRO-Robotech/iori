@@ -213,48 +213,61 @@ func (api *kubernetesAPI) get(ctx context.Context, path string, output any) erro
 func (api *kubernetesAPI) request(ctx context.Context, method, path string, payload []byte, output any) error {
 	endpoint := api.origin
 	endpoint.Path = path
-	request, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(payload))
-	if err != nil {
-		return errors.New("could not build the pinned Kubernetes API request")
-	}
-	token := api.token
-	if api.projectedToken != nil {
-		token, err = api.projectedToken()
-		if err != nil {
-			return err
-		}
-	}
-	request.Header.Set("Authorization", "Bearer "+token)
-	request.Header.Set("Accept", "application/json")
-	if method == http.MethodGet && path == jwksPath {
-		request.Header.Set("Accept", "application/jwk-set+json, application/json")
-	}
+	contentType := ""
 	switch method {
 	case http.MethodPatch:
-		request.Header.Set("Content-Type", "application/merge-patch+json")
+		contentType = "application/merge-patch+json"
 	case http.MethodPost, http.MethodDelete:
-		request.Header.Set("Content-Type", "application/json")
-	}
-	response, err := api.client.Do(request)
-	if err != nil {
-		return errors.New("the pinned Kubernetes API is unavailable")
-	}
-	defer response.Body.Close()
-	if response.Request.URL.String() != endpoint.String() {
-		return errors.New("the pinned Kubernetes API rejected the Kind identity request")
-	}
-	if method == http.MethodGet && path == vaultAuthorizationReceiptPath &&
-		response.StatusCode == http.StatusForbidden && isAuthorizationReceiptBindingPending(response) {
-		return errAuthorizationReceiptBindingPending
-	}
-	if response.StatusCode == http.StatusNotFound && method == http.MethodGet {
-		return errKubernetesNotFound
+		contentType = "application/json"
 	}
 	expectedStatus := http.StatusOK
 	if method == http.MethodPost {
 		expectedStatus = http.StatusCreated
 	}
-	if response.StatusCode != expectedStatus && !(method == http.MethodDelete && response.StatusCode == http.StatusAccepted) {
+	_, err := api.requestAt(ctx, method, endpoint, contentType, expectedStatus, payload, output)
+	return err
+}
+
+func (api *kubernetesAPI) requestAt(ctx context.Context, method string, endpoint url.URL, contentType string,
+	expectedStatus int, payload []byte, output any,
+) (int, error) {
+	request, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(payload))
+	if err != nil {
+		return 0, errors.New("could not build the pinned Kubernetes API request")
+	}
+	token := api.token
+	if api.projectedToken != nil {
+		token, err = api.projectedToken()
+		if err != nil {
+			return 0, err
+		}
+	}
+	path := endpoint.Path
+	request.Header.Set("Authorization", "Bearer "+token)
+	request.Header.Set("Accept", "application/json")
+	if method == http.MethodGet && path == jwksPath {
+		request.Header.Set("Accept", "application/jwk-set+json, application/json")
+	}
+	if contentType != "" {
+		request.Header.Set("Content-Type", contentType)
+	}
+	response, err := api.client.Do(request)
+	if err != nil {
+		return 0, errors.New("the pinned Kubernetes API is unavailable")
+	}
+	defer response.Body.Close()
+	status := response.StatusCode
+	if response.Request.URL.String() != endpoint.String() {
+		return status, errors.New("the pinned Kubernetes API rejected the Kind identity request")
+	}
+	if method == http.MethodGet && path == vaultAuthorizationReceiptPath &&
+		status == http.StatusForbidden && isAuthorizationReceiptBindingPending(response) {
+		return status, errAuthorizationReceiptBindingPending
+	}
+	if status == http.StatusNotFound && method == http.MethodGet {
+		return status, errKubernetesNotFound
+	}
+	if status != expectedStatus && !(method == http.MethodDelete && status == http.StatusAccepted) {
 		operation := "resource"
 		switch path {
 		case discoveryPath:
@@ -264,28 +277,28 @@ func (api *kubernetesAPI) request(ctx context.Context, method, path string, payl
 		case ConfigMapPath:
 			operation = "identity publication"
 		}
-		return fmt.Errorf("the pinned Kubernetes API rejected %s %s (HTTP %d)", operation, method, response.StatusCode)
+		return status, fmt.Errorf("the pinned Kubernetes API rejected %s %s (HTTP %d)", operation, method, status)
 	}
 	if output == nil {
-		return nil
+		return status, nil
 	}
 	media, _, err := mime.ParseMediaType(response.Header.Get("Content-Type"))
 	if err != nil || (media != "application/json" && (path != jwksPath || media != "application/jwk-set+json")) {
-		return errors.New("invalid Kubernetes API response content type")
+		return status, errors.New("invalid Kubernetes API response content type")
 	}
 	limit := maxJSON
 	raw, err := io.ReadAll(io.LimitReader(response.Body, int64(limit+1)))
 	defer clear(raw)
 	if err != nil || len(raw) > limit {
-		return errors.New("invalid bounded Kubernetes API JSON")
+		return status, errors.New("invalid bounded Kubernetes API JSON")
 	}
 	if method == http.MethodGet && path == vaultAuthorizationReceiptPath {
 		if _, err := jcs.Transform(raw); err != nil {
-			return errors.New("invalid bounded Kubernetes API JSON")
+			return status, errors.New("invalid bounded Kubernetes API JSON")
 		}
 	}
 	if json.Unmarshal(raw, output) != nil {
-		return errors.New("invalid bounded Kubernetes API JSON")
+		return status, errors.New("invalid bounded Kubernetes API JSON")
 	}
-	return ctx.Err()
+	return status, ctx.Err()
 }

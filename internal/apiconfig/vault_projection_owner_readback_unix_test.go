@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -273,6 +274,90 @@ func TestOpenBaoProjectionReadbackUsesTrimmedInstalledPEM(t *testing.T) {
 	role.certificatePEMSHA256 = ""
 	if _, err := role.load(nil); err != nil {
 		t.Fatalf("existing explicit configuration requires no readback receipt: %v", err)
+	}
+}
+
+func TestOpenBaoProjectionJWKSCAHydratesExactPEM(t *testing.T) {
+	caPath, _ := writeTLSFiles(t, protectedFixtureDir(t))
+	ca, err := os.ReadFile(caPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount := protectedFixtureDir(t)
+	generation := filepath.Join(mount, testGeneration)
+	if err := os.Mkdir(generation, 0755); err != nil {
+		t.Fatal(err)
+	}
+	const name = "kaname-jwks-ca.crt"
+	systemPath := filepath.Join(mount, name)
+	writeFile(t, generation, name, ca, 0440)
+	link(t, testGeneration, filepath.Join(mount, "..data"))
+	link(t, "..data/"+name, systemPath)
+	pin := fmt.Sprintf("%x", sha256.Sum256(ca))
+	input := vaultprojection.OpenBaoJWTProfile{JWKSCAPEMFile: systemPath, JWKSCAPEMSHA256: pin, RevisionDigest: "sha256:" + pin}
+	profile := input
+	if err := loadProjectionJWKSCA(&profile, systemPath); err != nil {
+		t.Fatal(err)
+	}
+	inline := vaultprojection.OpenBaoJWTProfile{JWKSCAPEM: string(ca), RevisionDigest: input.RevisionDigest}
+	got, err := json.Marshal(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(inline)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("hydrated JWT profile changed the installed inline representation")
+	}
+
+	for _, tc := range []struct {
+		name   string
+		change func(*vaultprojection.OpenBaoJWTProfile)
+	}{
+		{"inline and file", func(p *vaultprojection.OpenBaoJWTProfile) { p.JWKSCAPEM = string(ca) }},
+		{"no file", func(p *vaultprojection.OpenBaoJWTProfile) { p.JWKSCAPEMFile = "" }},
+		{"no fingerprint", func(p *vaultprojection.OpenBaoJWTProfile) { p.JWKSCAPEMSHA256 = "" }},
+		{"foreign file", func(p *vaultprojection.OpenBaoJWTProfile) { p.JWKSCAPEMFile = caPath }},
+		{"different bytes", func(p *vaultprojection.OpenBaoJWTProfile) {
+			p.JWKSCAPEMSHA256 = fmt.Sprintf("%x", sha256.Sum256(append(bytes.Clone(ca), '\n')))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			profile := input
+			tc.change(&profile)
+			before := profile.JWKSCAPEM
+			if err := loadProjectionJWKSCA(&profile, systemPath); err == nil || profile.JWKSCAPEM != before {
+				t.Fatal("accepted an invalid projected JWKS CA")
+			}
+		})
+	}
+	if err := os.Remove(filepath.Join(generation, name)); err != nil {
+		t.Fatal(err)
+	}
+	profile = input
+	if err := loadProjectionJWKSCA(&profile, systemPath); err == nil {
+		t.Fatal("accepted an absent projected JWKS CA")
+	}
+}
+
+func TestOpenBaoProjectionReadbackRejectsOtherModeJWKSCA(t *testing.T) {
+	for _, tc := range []struct {
+		mode, foreignMode string
+	}{
+		{"proof", "reconcile"},
+		{"reconcile", "proof"},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			cfg, profile := projectionReadbackV2Fixture(tc.mode, "/projection/issuer.pem")
+			cfg.Vault.OpenBao.JWKSCAPEMFile = "/run/iori/vault-projection-" + tc.foreignMode + "/kaname-jwks-ca.crt"
+			cfg.Vault.OpenBao.JWKSCAPEMSHA256 = strings.Repeat("a", 64)
+			writeProjectionReadback(t, &cfg, profile)
+			if err := cfg.loadOpenBaoReadback(); err == nil || !strings.Contains(err.Error(), "requires the fixed projected file") {
+				t.Fatalf("unexpected alternate mode file result: %v", err)
+			}
+		})
 	}
 }
 

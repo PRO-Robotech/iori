@@ -103,35 +103,16 @@ func OpenBaoPostStart(ctx context.Context) error {
 			if err := bao.prepareKindManagedHTTPS(ctx, token, string(kubernetesCA), anchors, managedHTTPSZone); err != nil {
 				return err
 			}
-			return api.publishPublicTrust(ctx, "openbao-pki", anchors)
+			return api.publishTrustManagerPKI(ctx, anchors)
 		}, nil
 	}); err != nil {
 		return err
 	}
-	pki, err := api.readPublicTrust(ctx, "openbao-pki")
+	pki, err := api.readPublicTrust(ctx, trustManagerPublicMap)
 	if err != nil {
 		return err
 	}
-	if !pki.Immutable {
-		return errors.New("OpenBao public PKI was not sealed")
-	}
-	now := time.Now()
-	root, err := kindRoot(pki.Data["root.crt"], now)
-	if err != nil {
-		return err
-	}
-	const authority = "openbao-server"
-	issuer := pki.Data[authority+".ca.crt"]
-	if _, err := kindIntermediate(root, issuer, authority, now); err != nil {
-		return err
-	}
-	if err := api.publishPlatformLogin(ctx, pki); err != nil {
-		return err
-	}
-	if err := api.publishOpenBaoCA(ctx, []byte(issuer)); err != nil {
-		return err
-	}
-	return api.publishPublicTrust(ctx, "openbao-bootstrap-ca", map[string]string{"ca.crt": string(ca)})
+	return api.publishPlatformLogin(ctx, pki)
 }
 
 // Never return the HTTP payload or transport diagnostics. The init and

@@ -28,7 +28,14 @@ func TestPublishPlatformLogin(t *testing.T) {
 			},
 		}
 	}
-	pki := object("openbao-pki")
+	pki := object(trustManagerPublicMap)
+	pki.Metadata.Namespace = trustManagerNamespace
+	pki.Metadata.Annotations = map[string]string{
+		"meta.helm.sh/release-name":      "trust-manager",
+		"meta.helm.sh/release-namespace": trustManagerNamespace,
+		trustManagerPKIUID:               pki.Metadata.UID,
+		trustManagerPKIDigest:            trustManagerFixtureDigest(t, anchors),
+	}
 	pki.Immutable, pki.Data = true, anchors
 	current := object(platformLoginMap)
 	var mu sync.Mutex
@@ -83,8 +90,19 @@ func TestPublishPlatformLogin(t *testing.T) {
 	docs := maps.Clone(current.Data)
 	annotations := maps.Clone(current.Metadata.Annotations)
 	mu.Unlock()
-	if len(docs) != 6 || docs["openbao-pki.uid"] != pki.Metadata.UID || docs["kaname-ca.crt"] != anchors["kaname-server.ca.crt"] ||
-		strings.Contains(docs["jwt-config.json"], "skip_jwks_validation") ||
+	expected, err := platformLoginDocuments(anchors["kaname-server.ca.crt"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for key, data := range docs {
+		if strings.Contains(data, "BEGIN CERTIFICATE") || strings.Contains(data, "skip_jwks_validation") {
+			t.Fatalf("unexpected public JWT material in %s", key)
+		}
+	}
+	if len(docs) != 7 || docs["openbao-pki.uid"] != pki.Metadata.UID ||
+		docs["openbao-pki.sha256"] != pki.Metadata.Annotations[trustManagerPKIDigest] ||
+		docs["kaname-ca.sha256"] != digest([]byte(anchors["kaname-server.ca.crt"])) ||
+		docs["jwt-config.sha256"] != digest([]byte(expected["jwt-config.json"])) ||
 		annotations["iori.pro-robotech.io/jwt-revision-digest"] != h ||
 		annotations["iori.pro-robotech.io/openbao-profile-digest"] != p ||
 		annotations["iori.pro-robotech.io/workload-jwt-revision-digest"] != w ||

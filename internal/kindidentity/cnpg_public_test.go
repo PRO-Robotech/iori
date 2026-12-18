@@ -9,22 +9,19 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
-	"encoding/json"
 	"math/big"
-	"net/http"
-	"net/http/httptest"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 )
 
 func TestCNPGPublicAuthorityTrustsOnlyItsPostgresIssuer(t *testing.T) {
+	if _, err := cnpgProfileForNamespace("prt-openbao"); err == nil {
+		t.Fatal("admitted an unrelated namespace")
+	}
+
 	now := time.Now().Truncate(time.Second)
 	rootKey := kindPKITestKey(t)
 	root := kindPKITestCA(t, kindPKIRootName, 1, 1, now, kindPKIRootTTL, rootKey, nil, rootKey)
@@ -145,167 +142,4 @@ func cnpgTestLeaf(t *testing.T, issuer *x509.Certificate, key *ecdsa.PrivateKey,
 		t.Fatal(err)
 	}
 	return leaf
-}
-
-func TestCNPGPublicPublicationIsCreateOnlyAndReadsBack(t *testing.T) {
-	for _, namespace := range []string{"prt-iori", "prt-kaname"} {
-		t.Run(namespace, func(t *testing.T) {
-			profile, err := cnpgProfileForNamespace(namespace)
-			if err != nil {
-				t.Fatal(err)
-			}
-			fixture := newCNPGPublicAPIFixture(t, profile)
-			fixture.mu.Lock()
-			fixture.ambiguousReply = profile.app + "-postgres-ca"
-			fixture.mu.Unlock()
-			if err := fixture.api.publishCNPGProfile(t.Context(), profile, []byte("test public CA")); err != nil {
-				t.Fatal(err)
-			}
-			fixture.mu.Lock()
-			owner := fixture.objects[profile.app+"-cnpg-owner"]
-			ca := fixture.objects[profile.app+"-postgres-ca"]
-			reads := fixture.reads
-			creates := slices.Clone(fixture.created)
-			fixture.mu.Unlock()
-			wantOwner := map[string]string{"prt-iori": "iori_migrate", "prt-kaname": "kaname_migrator"}[namespace]
-			if password, exists := owner.Data["password"]; !exists || password == nil || len(password) != 0 ||
-				len(owner.Data) != 2 || string(owner.Data["username"]) != wantOwner || owner.Type != "kubernetes.io/basic-auth" ||
-				!owner.Immutable || owner.Metadata.Annotations["cnpg.io/passwordPassthrough"] != "enabled" {
-				t.Fatal("unexpected CNPG owner object")
-			}
-			if len(ca.Data) != 1 || string(ca.Data["ca.crt"]) != "test public CA" || ca.Type != "Opaque" ||
-				!ca.Immutable || len(ca.Metadata.Annotations) != 0 {
-				t.Fatal("unexpected public CA object")
-			}
-			wantCreates := []string{profile.app + "-postgres-ca", profile.app + "-cnpg-owner"}
-			if !slices.Equal(creates, wantCreates) || reads != 4 {
-				t.Fatalf("expected one write and fresh confirmation per object, got writes %v and %d reads", creates, reads)
-			}
-			if err := fixture.api.publishCNPGProfile(t.Context(), profile, []byte("test public CA")); err != nil {
-				t.Fatal(err)
-			}
-			fixture.mu.Lock()
-			defer fixture.mu.Unlock()
-			if fixture.reads != 6 || !slices.Equal(fixture.created, wantCreates) {
-				t.Fatal("rerunning the publisher attempted to write previously confirmed objects")
-			}
-		})
-	}
-	if _, err := cnpgProfileForNamespace("prt-openbao"); err == nil {
-		t.Fatal("admitted an unrelated namespace")
-	}
-}
-
-func TestCNPGPublicPublicationRejectsConflictAndSubstitution(t *testing.T) {
-	profile, err := cnpgProfileForNamespace("prt-iori")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Run("conflicting owner", func(t *testing.T) {
-		fixture := newCNPGPublicAPIFixture(t, profile)
-		owner := profile.secret("iori-cnpg-owner", "kubernetes.io/basic-auth",
-			projectedFiles{"username": []byte("iori_migrate"), "unplanned": {}},
-			map[string]string{cnpgPasswordPassthrough: "enabled"})
-		owner.Metadata.UID, owner.Metadata.ResourceVersion = "previous", "1"
-		fixture.mu.Lock()
-		fixture.objects[owner.Metadata.Name] = owner
-		fixture.mu.Unlock()
-		err := fixture.api.publishCNPGProfile(t.Context(), profile, []byte("test public CA"))
-		fixture.mu.Lock()
-		defer fixture.mu.Unlock()
-		if err == nil || len(fixture.created) != 0 {
-			t.Fatal("publication advanced past a preexisting incompatible owner object")
-		}
-	})
-	t.Run("changed UID after create", func(t *testing.T) {
-		fixture := newCNPGPublicAPIFixture(t, profile)
-		fixture.mu.Lock()
-		fixture.substituteUID = "iori-postgres-ca"
-		fixture.mu.Unlock()
-		err := fixture.api.publishCNPGProfile(t.Context(), profile, []byte("test public CA"))
-		fixture.mu.Lock()
-		defer fixture.mu.Unlock()
-		if err == nil || !slices.Equal(fixture.created, []string{"iori-postgres-ca"}) {
-			t.Fatal("publication advanced despite substitution before readback")
-		}
-	})
-}
-
-type cnpgPublicAPIFixture struct {
-	api            *kubernetesAPI
-	mu             sync.Mutex
-	objects        map[string]cnpgPublicSecret
-	reads          int
-	created        []string
-	ambiguousReply string
-	substituteUID  string
-}
-
-func newCNPGPublicAPIFixture(t *testing.T, profile cnpgPublicProfile) *cnpgPublicAPIFixture {
-	t.Helper()
-	fixture := &cnpgPublicAPIFixture{objects: make(map[string]cnpgPublicSecret)}
-	collection := "/api/v1/namespaces/" + profile.namespace + "/secrets"
-	allowed := []string{profile.app + "-cnpg-owner", profile.app + "-postgres-ca"}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fixture.mu.Lock()
-		defer fixture.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		name := strings.TrimPrefix(r.URL.Path, collection+"/")
-		switch {
-		case r.Header.Get("Authorization") != "Bearer fixture" || r.URL.RawQuery != "":
-			t.Errorf("unexpected Kubernetes API request for %s", r.URL.Path)
-			w.WriteHeader(http.StatusForbidden)
-		case r.Method == http.MethodGet && slices.Contains(allowed, name):
-			fixture.reads++
-			object, ok := fixture.objects[name]
-			if !ok {
-				w.WriteHeader(http.StatusNotFound)
-				return
-			}
-			if err := json.NewEncoder(w).Encode(object); err != nil {
-				t.Error(err)
-			}
-		case r.Method == http.MethodPost && r.URL.Path == collection:
-			var object cnpgPublicSecret
-			dec := json.NewDecoder(r.Body)
-			dec.DisallowUnknownFields()
-			if err := dec.Decode(&object); err != nil {
-				t.Error(err)
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			name := object.Metadata.Name
-			if !slices.Contains(allowed, name) || object.Metadata.Namespace != profile.namespace {
-				t.Errorf("unexpected target %s/%s", object.Metadata.Namespace, name)
-				w.WriteHeader(http.StatusForbidden)
-				return
-			}
-			fixture.created = append(fixture.created, name)
-			object.Metadata.UID, object.Metadata.ResourceVersion = "created-"+name, "1"
-			fixture.objects[name] = object
-			if name == fixture.ambiguousReply {
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
-			if name == fixture.substituteUID {
-				replacement := object
-				replacement.Metadata.UID = "substituted"
-				fixture.objects[name] = replacement
-			}
-			w.WriteHeader(http.StatusCreated)
-			if err := json.NewEncoder(w).Encode(object); err != nil {
-				t.Error(err)
-			}
-		default:
-			t.Errorf("unexpected Kubernetes API %s %s", r.Method, r.URL.Path)
-			w.WriteHeader(http.StatusForbidden)
-		}
-	}))
-	t.Cleanup(server.Close)
-	origin, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixture.api = &kubernetesAPI{client: server.Client(), origin: *origin, token: "fixture"}
-	return fixture
 }

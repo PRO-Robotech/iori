@@ -35,7 +35,9 @@ type OpenBaoJWTProfile struct {
 	Role                string                     `json:"role"`
 	Issuer              string                     `json:"issuer"`
 	JWKSURL             string                     `json:"jwksUrl"`
-	JWKSCAPEM           string                     `json:"jwksCaPem"`
+	JWKSCAPEM           string                     `json:"jwksCaPem,omitempty"`
+	JWKSCAPEMFile       string                     `json:"jwksCaFile,omitempty"`
+	JWKSCAPEMSHA256     string                     `json:"jwksCaSha256,omitempty"`
 	RevisionDigest      string                     `json:"revisionDigest"`
 	Audiences           []string                   `json:"audiences"`
 	SupportedAlgorithms []string                   `json:"supportedAlgorithms"`
@@ -74,6 +76,7 @@ func (p OpenBaoJWTProfile) valid(namespace string) bool {
 	if !vaultkv.ValidOpenBaoJWTLogin(p.AuthMount, p.Role) ||
 		!jwsv1.ValidID(p.MountAccessor) || !jwsv1.ValidID(p.NamespaceID) || (namespace == "") != (p.NamespaceID == "root") ||
 		!vaultMetadataHTTPS(p.Issuer) || !vaultMetadataHTTPS(p.JWKSURL) ||
+		p.JWKSCAPEMFile != "" || p.JWKSCAPEMSHA256 != "" ||
 		!x509.NewCertPool().AppendCertsFromPEM([]byte(p.JWKSCAPEM)) ||
 		len(p.Audiences) == 0 || len(p.SupportedAlgorithms) == 0 || !validJWTSigningAlgorithms(p.SupportedAlgorithms) ||
 		p.TokenTTLSeconds <= 0 || p.TokenTTLSeconds > maxOpenBaoTokenTTLSeconds {
