@@ -110,6 +110,9 @@ func loadWorkloadDeliveryOwnerConfiguration(path string) (workloadDeliveryOwnerC
 	if err := decodeStrictJSON(raw, &cfg, "workload delivery owner configuration"); err != nil {
 		return workloadDeliveryOwnerConfiguration{}, err
 	}
+	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
+		return workloadDeliveryOwnerConfiguration{}, err
+	}
 	if err := cfg.validate(); err != nil {
 		return workloadDeliveryOwnerConfiguration{}, err
 	}

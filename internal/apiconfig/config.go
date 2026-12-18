@@ -92,6 +92,9 @@ func Load(path string) (Config, error) {
 	if err := decodeConfig(raw, &cfg); err != nil {
 		return Config{}, err
 	}
+	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
+		return Config{}, err
+	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}

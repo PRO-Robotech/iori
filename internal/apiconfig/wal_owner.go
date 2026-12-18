@@ -95,6 +95,9 @@ func OpenWALOwner(ctx context.Context, path string) (*http.Server, func() error,
 	if err := decodeStrictJSON(raw, &cfg, "WAL owner configuration"); err != nil {
 		return nil, nil, err
 	}
+	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
+		return nil, nil, err
+	}
 	timeout := cfg.Timeout.Value()
 	if cfg.Version != 1 || timeout <= 0 || timeout > 3*time.Second {
 		return nil, nil, errors.New("WAL owner configuration requires version 1 and a timeout up to 3s")

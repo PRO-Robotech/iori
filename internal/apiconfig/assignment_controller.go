@@ -179,6 +179,9 @@ func OpenAssignmentController(ctx context.Context, path string, installationProb
 	if err := decodeStrictJSON(raw, &cfg, "assignment controller configuration"); err != nil {
 		return nil, err
 	}
+	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
+		return nil, err
+	}
 	cfg.configFile = path
 	budget := cfg.Timeout.Value()
 	if cfg.Version != 1 || !installationIDPattern.MatchString(cfg.InstallationID) ||

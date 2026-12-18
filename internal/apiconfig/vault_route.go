@@ -100,6 +100,9 @@ func loadVaultRouteConfiguration(ctx context.Context, path string) (vaultRouteCo
 	if err := decodeStrictJSON(raw, &cfg, "Vault route configuration"); err != nil {
 		return vaultRouteConfiguration{}, err
 	}
+	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
+		return vaultRouteConfiguration{}, err
+	}
 	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) ||
 		!ownerhttp.ValidPeerURI(cfg.CallerURI) || cfg.Timeout.Value() <= 0 || cfg.Timeout.Value() > vaultkv.MaxOperationTime {
 		return vaultRouteConfiguration{}, errors.New("Vault route requires version 1, an installation, a caller URI and a timeout up to 3s")

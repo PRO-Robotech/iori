@@ -1,0 +1,10 @@
+//go:build !unix
+
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+func loadInstalledPublicPinValues() (map[string]string, error) {
+	return nil, errInstalledPublicPins
+}

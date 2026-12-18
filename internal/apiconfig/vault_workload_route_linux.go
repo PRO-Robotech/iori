@@ -63,6 +63,9 @@ func loadVaultWorkloadRouteConfiguration(path string) (vaultWorkloadRouteConfigu
 	if err := decodeStrictJSON(raw, &cfg, "Vault workload route configuration"); err != nil {
 		return vaultWorkloadRouteConfiguration{}, err
 	}
+	if err := cfg.installedPublicReferences().resolve(raw); err != nil {
+		return vaultWorkloadRouteConfiguration{}, err
+	}
 	budget := cfg.Timeout.Value()
 	if cfg.Version != 1 || !jwsv1.ValidID(cfg.InstallationID) || !ownerhttp.ValidPeerURI(cfg.CallerURI) ||
 		budget <= 0 || budget > vaultkv.MaxOperationTime {
