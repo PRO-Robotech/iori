@@ -1,0 +1,121 @@
+{{- $db := .Values.database -}}
+{{- if or (ne .Values.kaname.name "kaname") (ne .Release.Namespace "prt-kaname") -}}
+{{- fail "This installation uses service kaname in namespace prt-kaname" -}}
+{{- end -}}
+{{- if not (regexMatch "@sha256:[a-f0-9]{64}$" .Values.kaname.image) -}}
+{{- fail "kaname.image must be the verified Kaname image by digest" -}}
+{{- end -}}
+{{- if or (ne .Values.kaname.authorityProtocol.participation "participant") (ne (toString (index .Values.kaname.env "KANAME_AUTHORITY_PROTOCOL__FULL_SEMANTICS")) "true") (not (empty .Values.kaname.authorityProtocol.bootstrapRuntimeRole)) -}}
+{{- fail "This installation requires Kaname FULL participant mode and native initial publication" -}}
+{{- end -}}
+{{- $client := .Values.kaname.db -}}
+{{- if not (eq (default false $client.clientCertificateAuth) true) -}}
+  {{- fail "Kaname PostgreSQL requires client certificate authentication" -}}
+{{- end -}}
+{{- $databaseTLS := dict "serverCASecret" "kaname-postgres-ca" "serverTLSSecret" "tls-kaname-postgres-server"
+                         "clientCASecret" "kaname-postgres-ca" "replicationTLSSecret" "tls-kaname-postgres-replication" -}}
+{{- if hasKey $db "certificates" -}}
+  {{- $configuredTLS := get $db "certificates" -}}
+  {{- if not (and (kindIs "map" $configuredTLS) (or (empty $configuredTLS) (deepEqual $configuredTLS $databaseTLS))) -}}
+    {{- fail "database.certificates must use the installed kaname-postgres cert-manager Secrets" -}}
+  {{- end -}}
+{{- end -}}
+{{- $profiles := dict "kaname-postgres-runtime" "kaname_runtime" "kaname-postgres-writer" "kaname_role_writer" -}}
+  {{- range $password := $db.passwords -}}
+    {{- if not (and (kindIs "string" $password) (eq $password "")) -}}
+      {{- fail "Kind Kaname PostgreSQL uses client certificates; leave database.passwords empty" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if or $client.caSecretName $client.passwordSecretName $client.passwordSecretKey
+             $client.migrationDSNSecretName $client.migrationDSNSecretKey -}}
+    {{- fail "Kaname PostgreSQL uses the installation certificate paths" -}}
+  {{- end -}}
+  {{- if not (and (eq $client.host "kaname-postgres-rw.prt-kaname.svc")
+                  (eq (toString $client.port) "5432") (eq $client.name "kaname")
+                  (eq $client.user "kaname_runtime") (eq .Values.kaname.repository.postgres.sslMode "verify-full")
+                  (empty .Values.kaname.repository.postgres.slaveUrl)) -}}
+    {{- fail "Kind Kaname requires the installation PostgreSQL host, database and verify-full TLS" -}}
+  {{- end -}}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: kaname-postgres
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  imageName: {{ $db.image | quote }}
+  instances: 1
+  enableSuperuserAccess: false
+  certificates: {{ $databaseTLS | toYaml | nindent 4 }}
+  bootstrap:
+    initdb:
+      database: kaname
+      owner: kaname_migrator
+      secret:
+        name: kaname-cnpg-owner
+      dataChecksums: true
+      encoding: UTF8
+      localeCollate: en_US.utf8
+      localeCType: en_US.utf8
+  postgresql:
+    pg_ident:
+      - kaname_writer kaname_runtime kaname_role_writer
+      - kaname_writer kaname_role_writer kaname_role_writer
+    pg_hba:
+      - hostssl kaname kaname_migrator,kaname_runtime all cert
+      - hostssl kaname kaname_role_writer all cert map=kaname_writer
+      - host all all all reject
+      - host replication all all reject
+  storage:
+    storageClass: {{ $db.storageClass | quote }}
+    size: {{ $db.size | quote }}
+{{- range $name, $role := $profiles }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: DatabaseRole
+metadata:
+  name: {{ $name }}
+  namespace: {{ $.Release.Namespace }}
+spec:
+  cluster:
+    name: kaname-postgres
+  name: {{ $role }}
+  login: true
+  inherit: false
+  superuser: false
+  createdb: false
+  createrole: false
+  password:
+    mode: setNull
+  databaseRoleReclaimPolicy: retain
+{{- end }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: kaname-postgres-database
+  namespace: {{ .Release.Namespace }}
+spec:
+  cluster:
+    name: kaname-postgres
+  name: kaname
+  owner: kaname_migrator
+  databaseReclaimPolicy: retain
+  permissions:
+    connect:
+      - name: public
+        type: revoke
+      - name: kaname_runtime
+        type: grant
+      - name: kaname_role_writer
+        type: grant
+    temporary:
+      - name: public
+        type: revoke
+      # Both Kaname writers stage changes in transaction-local tables.
+      - name: kaname_runtime
+        type: grant
+      - name: kaname_role_writer
+        type: grant

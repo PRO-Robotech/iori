@@ -25,6 +25,8 @@ const (
 	tokenPath        = "/var/run/iori/kind-identity/kubernetes/token"
 	caPath           = "/var/run/iori/kind-identity/kubernetes/ca.crt"
 	kubernetesServer = "kubernetes.default.svc"
+	kanameRelease    = "kaname"
+	releaseOwner     = "meta.helm.sh/release-name"
 	maxJSON          = 64 << 10
 	apiTimeout       = 5 * time.Second
 )
@@ -130,9 +132,11 @@ func (api *kubernetesAPI) readDestination(ctx context.Context) (publishedConfigM
 		return result, err
 	}
 	meta := result.Metadata
+	owner := meta.Annotations[releaseOwner]
 	if result.APIVersion != "v1" || result.Kind != "ConfigMap" || meta.Namespace != Namespace || meta.Name != ConfigMapName ||
 		meta.UID == "" || meta.ResourceVersion == "" || meta.DeletionTimestamp != nil || len(result.BinaryData) != 0 ||
-		meta.Annotations["meta.helm.sh/release-name"] != ConfigMapName || meta.Annotations["meta.helm.sh/release-namespace"] != Namespace ||
+		len(meta.OwnerReferences) != 0 || (owner != kanameRelease && owner != ConfigMapName) ||
+		meta.Annotations["meta.helm.sh/release-namespace"] != Namespace ||
 		meta.Labels["app.kubernetes.io/managed-by"] != "Helm" {
 		return publishedConfigMap{}, errors.New("invalid Kind identity publication ConfigMap")
 	}
@@ -175,6 +179,7 @@ func (api *kubernetesAPI) publish(ctx context.Context, cfg Config) error {
 	writeErr := api.request(ctx, http.MethodPatch, ConfigMapPath, payload, nil)
 	saved, err := api.readDestination(ctx)
 	if err != nil || saved.Metadata.UID != current.Metadata.UID || !saved.Immutable ||
+		saved.Metadata.Annotations[releaseOwner] != current.Metadata.Annotations[releaseOwner] ||
 		!identity.matches(saved.Data, cfg.Federation, time.Now()) {
 		return errors.Join(errors.New("could not confirm the sealed Kind identity ConfigMap"), writeErr, err)
 	}

@@ -1,0 +1,42 @@
+{{- $pki := include "iori.platform.pki" . | mustFromJson -}}
+{{- $pem := get $pki "openbao-server.ca.crt" -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaname-bao-agent-config
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  ca.crt: {{ $pem | quote }}
+  agent.hcl: |
+    log_level = "warn"
+    exit_after_auth = true
+
+    vault {
+      address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+      ca_cert = "/etc/iori/bao-agent/ca.crt"
+    }
+
+    auto_auth {
+      method "kubernetes" {
+        mount_path = "auth/k8s-kind"
+        config = {
+          role = "kaname-reader"
+          token_path = "/var/run/iori/bao-agent-auth/token"
+        }
+      }
+    }
+
+    template_config {
+      exit_on_retry_failure = true
+    }
+    {{- range $name := list "jwks-encryption" "second-factor-encryption" }}
+
+    template {
+      contents = {{ printf `{{ with secret "platform-secrets/data/prt-kaname/%s/v1" }}{{ .Data.data.value }}{{ end }}` $name | quote }}
+      destination = "/var/run/kaname/bao-keys/{{ $name }}.key"
+      perms = "0600"
+      error_on_missing_key = true
+      backup = false
+    }
+    {{- end }}

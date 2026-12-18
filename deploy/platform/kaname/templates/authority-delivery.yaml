@@ -1,0 +1,19 @@
+{{- $delivery := include "iori.kaname.authorityDelivery" . | mustFromJson -}}
+{{- $sources := .Values.kaname.moduleManifests.configMaps -}}
+{{- if ne (len $sources) 1 -}}
+  {{- fail "Kaname requires one authority delivery ConfigMap" -}}
+{{- end -}}
+{{- $source := first $sources -}}
+{{- if not (and (eq $source.name "kaname-authority-delivery") (deepEqual (sortAlpha $source.keys) (keys $delivery | sortAlpha))) -}}
+  {{- fail "Kaname requires the exact projected keys for kaname-authority-delivery" -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaname-authority-delivery
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  {{- range $file, $manifest := $delivery }}
+  {{ $file | quote }}: {{ $manifest | quote }}
+  {{- end }}

@@ -1,0 +1,42 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaname-bao-private-agent-config
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  agent.hcl: |
+    log_level = "error"
+
+    vault {
+      address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+      ca_cert = "/etc/iori/bao-private-agent/ca.crt"
+      tls_skip_verify = false
+      # Kaname owns retries and read-back for create-only signing records.
+      retry {
+        num_retries = -1
+      }
+    }
+
+    auto_auth {
+      method "kubernetes" {
+        mount_path = "auth/k8s-kind"
+        config = {
+          role = "kaname-signing"
+          token_path = "/var/run/iori/bao-private-agent-auth/token"
+        }
+      }
+    }
+
+    api_proxy {
+      use_auto_auth_token = "force"
+    }
+
+    listener "unix" {
+      address = "/var/run/kaname/bao-private/agent.sock"
+      socket_mode = "0600"
+      socket_user = "65532"
+      socket_group = "65532"
+      tls_disable = true
+      require_request_header = true
+    }

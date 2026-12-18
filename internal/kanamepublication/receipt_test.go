@@ -5,6 +5,7 @@ package kanamepublication
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
@@ -21,11 +22,20 @@ import (
 	"testing"
 )
 
-const receiptFixtureUID = "77409a67-8f2b-4859-acc4-e1717f89a629"
+const (
+	receiptFixtureUID           = "77409a67-8f2b-4859-acc4-e1717f89a629"
+	receiptFixtureFederation    = `{"issuer":"https://kubernetes.default.svc.cluster.local"}`
+	receiptFixtureFederationSHA = "d7cb901b8bd2e1cc1b25280b7b5427da6172cc8b794b1bedb4201766f45db909"
+)
 
 var (
+	receiptFixtureDelivery = receiptDelivery{
+		profile:     receiptProjectedProfile,
+		intent:      "sha256:" + strings.Repeat("a", 64),
+		fingerprint: "sha256:b24bdf0a20a4567f69184f3c369dd05e21c128aeceb544f368e7fd953bb8c84a",
+	}
 	receiptFixtureBinding = receiptBinding{
-		Fingerprint: "sha256:" + strings.Repeat("a", 64),
+		Fingerprint: receiptFixtureDelivery.fingerprint,
 		SystemID:    "7765162061729472642",
 		DatabaseOID: "16384",
 	}
@@ -39,8 +49,8 @@ func receiptFixtureMetadata() map[string]any {
 		"annotations": map[string]string{
 			"meta.helm.sh/release-name":                     receiptRelease,
 			"meta.helm.sh/release-namespace":                receiptNamespace,
-			"kaname.cloud/publication-profile":              "initial-full-pod-v1",
-			"kaname.cloud/publication-delivery-fingerprint": receiptFixtureBinding.Fingerprint,
+			"kaname.cloud/publication-profile":              receiptFixtureDelivery.profile,
+			"kaname.cloud/publication-delivery-fingerprint": receiptFixtureDelivery.intent,
 		},
 		"finalizers": []string{"example.test/owner"},
 	}
@@ -115,6 +125,15 @@ func receiptFixtureTLS(t *testing.T, handler http.Handler) receiptKube {
 func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 	ctx := t.Context()
 	work := receiptFixtureWork(t)
+	owner := t.TempDir()
+	if err := os.WriteFile(filepath.Join(owner, catalogFederationFile), []byte(receiptFixtureFederation), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	delivery, err := newReceiptDelivery(receiptProjectedProfile, receiptFixtureDelivery.intent,
+		strings.Repeat("f", 64), receiptFixtureFederationSHA, owner)
+	if err != nil || delivery != receiptFixtureDelivery {
+		t.Fatalf("unexpected projected receipt binding: %v", err)
+	}
 	receiptFixtureWitness(t, work, "inspect.json", "uninitialized", 0, nil)
 	metadata := receiptFixtureMetadata()
 	var data map[string]string
@@ -171,7 +190,7 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		}
 	}))
-	if err := kube.run(ctx, work, "claim", receiptFixtureBinding.Fingerprint); err != nil {
+	if err := kube.run(ctx, work, "claim", delivery); err != nil {
 		t.Fatal(err)
 	}
 	var intent receiptIntent
@@ -190,7 +209,7 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 		{"active", 1, &receiptFixtureOrigin, "published"},
 	} {
 		receiptFixtureWitness(t, work, "inspect.json", resumed.phase, resumed.head, resumed.origin)
-		if err := kube.run(ctx, work, "claim", receiptFixtureBinding.Fingerprint); err != nil {
+		if err := kube.run(ctx, work, "claim", delivery); err != nil {
 			t.Fatal(err)
 		}
 		if err := receiptReadJSON(work, "intent.json", &intent); err != nil {
@@ -207,7 +226,7 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 		"action": "verify-full", "revision": 1, "digest": receiptFixtureOrigin.Digest,
 		"identity": map[string]string{"CatalogID": receiptFixtureOrigin.Catalog, "ModelID": "test"},
 	})
-	if err := kube.run(ctx, work, "seal", receiptFixtureBinding.Fingerprint); err != nil {
+	if err := kube.run(ctx, work, "seal", delivery); err != nil {
 		t.Fatal(err)
 	}
 	// The next startup may observe a newer active publication. It validates the
@@ -222,7 +241,7 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, step := range []string{"claim", "seal"} {
-		if err := kube.run(ctx, work, step, receiptFixtureBinding.Fingerprint); err != nil {
+		if err := kube.run(ctx, work, step, delivery); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -233,11 +252,48 @@ func TestReceiptHTTPSClaimSealAndReadOnlyRerun(t *testing.T) {
 	}
 }
 
+func TestProjectedReceiptRequiresBothPinsAndBindsFederationBytes(t *testing.T) {
+	owner := t.TempDir()
+	path := filepath.Join(owner, catalogFederationFile)
+	bootstrapSHA := strings.Repeat("f", 64)
+	if err := os.WriteFile(path, []byte(receiptFixtureFederation), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, pins := range [][2]string{
+		{"", receiptFixtureFederationSHA}, {bootstrapSHA, ""}, {bootstrapSHA, strings.Repeat("0", 64)},
+	} {
+		if _, err := newReceiptDelivery(receiptProjectedProfile, receiptFixtureDelivery.intent, pins[0], pins[1], owner); err == nil {
+			t.Fatal("missing or invalid projected pin was accepted")
+		}
+	}
+	if _, err := newReceiptDelivery(receiptLegacyProfile, receiptFixtureDelivery.intent, bootstrapSHA, receiptFixtureFederationSHA, owner); err == nil {
+		t.Fatal("legacy profile ignored projected pins")
+	}
+	changedBootstrap, err := newReceiptDelivery(receiptProjectedProfile, receiptFixtureDelivery.intent,
+		strings.Repeat("1", 64), receiptFixtureFederationSHA, owner)
+	if err != nil || changedBootstrap.fingerprint == receiptFixtureDelivery.fingerprint {
+		t.Fatalf("receipt did not bind the bootstrap pin: %v", err)
+	}
+	other := []byte(receiptFixtureFederation + "\n")
+	if err := os.WriteFile(path, other, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	changedFederation, err := newReceiptDelivery(receiptProjectedProfile, receiptFixtureDelivery.intent,
+		bootstrapSHA, fmt.Sprintf("%x", sha256.Sum256(other)), owner)
+	if err != nil || changedFederation.fingerprint == receiptFixtureDelivery.fingerprint {
+		t.Fatalf("receipt did not bind the federation pin: %v", err)
+	}
+	if _, err := newReceiptDelivery(receiptProjectedProfile, receiptFixtureDelivery.intent, bootstrapSHA, receiptFixtureFederationSHA, owner); err == nil {
+		t.Fatal("receipt accepted mismatched federation bytes")
+	}
+}
+
 func TestReceiptRefusesDrift(t *testing.T) {
 	for _, name := range []string{
-		"wrong owner", "wrong profile", "wrong fingerprint", "conflicting claim", "claimed replacement", "binary data",
+		"wrong owner", "controller owner", "wrong profile", "legacy runner", "wrong fingerprint", "conflicting claim",
+		"claimed replacement", "binary data",
 		"unclaimed prepared database", "unclaimed published database", "unclaimed advanced database",
-		"sealed origin changed", "sealed database identity changed",
+		"sealed origin changed", "sealed database identity changed", "sealed legacy fingerprint",
 	} {
 		t.Run(name, func(t *testing.T) {
 			work := receiptFixtureWork(t)
@@ -245,11 +301,20 @@ func TestReceiptRefusesDrift(t *testing.T) {
 			metadata := receiptFixtureMetadata()
 			object := map[string]any{"apiVersion": "v1", "kind": "ConfigMap", "metadata": metadata}
 			annotations := metadata["annotations"].(map[string]string)
+			delivery := receiptFixtureDelivery
 			switch name {
 			case "wrong owner":
 				annotations["meta.helm.sh/release-name"] = "foreign"
+			case "controller owner":
+				metadata["ownerReferences"] = []map[string]string{{"name": "foreign"}}
 			case "wrong profile":
-				annotations["kaname.cloud/publication-profile"] = "initial-full-v1"
+				annotations["kaname.cloud/publication-profile"] = receiptLegacyProfile
+			case "legacy runner":
+				var err error
+				delivery, err = newReceiptDelivery(receiptLegacyProfile, receiptFixtureDelivery.intent, "", "", "")
+				if err != nil {
+					t.Fatal(err)
+				}
 			case "wrong fingerprint":
 				annotations["kaname.cloud/publication-delivery-fingerprint"] = receiptFixtureOrigin.Digest
 			case "conflicting claim":
@@ -262,13 +327,16 @@ func TestReceiptRefusesDrift(t *testing.T) {
 				receiptFixtureWitness(t, work, "inspect.json", "active", 1, &receiptFixtureOrigin)
 			case "unclaimed advanced database":
 				receiptFixtureWitness(t, work, "inspect.json", "active", 2, &receiptFixtureOrigin)
-			case "sealed origin changed", "sealed database identity changed":
+			case "sealed origin changed", "sealed database identity changed", "sealed legacy fingerprint":
 				receiptFixtureWitness(t, work, "inspect.json", "active", 2, &receiptFixtureOrigin)
 				sealed := receiptFixtureOrigin.data(receiptFixtureBinding)
-				if name == "sealed origin changed" {
+				switch name {
+				case "sealed origin changed":
 					sealed["digest"] = receiptFixtureBinding.Fingerprint
-				} else {
+				case "sealed database identity changed":
 					sealed["databaseOID"] = "42"
+				case "sealed legacy fingerprint":
+					sealed["deliveryFingerprint"] = receiptFixtureDelivery.intent
 				}
 				object["data"], object["immutable"] = sealed, true
 			}
@@ -292,7 +360,7 @@ func TestReceiptRefusesDrift(t *testing.T) {
 				}
 				_ = json.NewEncoder(w).Encode(object)
 			}))
-			err := kube.run(t.Context(), work, "claim", receiptFixtureBinding.Fingerprint)
+			err := kube.run(t.Context(), work, "claim", delivery)
 			mu.Lock()
 			defer mu.Unlock()
 			if err == nil || (name == "claimed replacement" && (puts != 1 || !strings.Contains(err.Error(), "replaced"))) {
@@ -320,7 +388,7 @@ func TestReceiptRejectsInvalidInputBeforeKubernetes(t *testing.T) {
 		if err := work.WriteFile("inspect.json", []byte(raw), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if err := (receiptKube{}).run(t.Context(), work, "claim", receiptFixtureBinding.Fingerprint); err == nil {
+		if err := (receiptKube{}).run(t.Context(), work, "claim", receiptFixtureDelivery); err == nil {
 			t.Fatal("invalid witness was accepted")
 		}
 	}
@@ -367,7 +435,7 @@ func TestReceiptRejectsSealWitnessDriftBeforeKubernetes(t *testing.T) {
 				"action": action, "revision": revision, "digest": digest,
 				"identity": map[string]string{"CatalogID": catalog},
 			})
-			if err := (receiptKube{}).run(t.Context(), work, "seal", receiptFixtureBinding.Fingerprint); err == nil {
+			if err := (receiptKube{}).run(t.Context(), work, "seal", receiptFixtureDelivery); err == nil {
 				t.Fatal("seal accepted a drifting witness")
 			}
 		})
@@ -421,7 +489,7 @@ func TestReceiptSealRefusesReplacementAndConflictingData(t *testing.T) {
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(object)
 			}))
-			err := kube.run(t.Context(), work, "seal", receiptFixtureBinding.Fingerprint)
+			err := kube.run(t.Context(), work, "seal", receiptFixtureDelivery)
 			if err == nil {
 				t.Fatal("seal accepted a conflicting receipt")
 			}
@@ -455,7 +523,7 @@ func TestReceiptHTTPResponseChecks(t *testing.T) {
 					_, _ = io.WriteString(w, `{"metadata":{"uid":"a","uid":"b"}}`)
 				}
 			}))
-			if _, err := kube.read(t.Context(), receiptFixtureBinding.Fingerprint); err == nil || strings.Contains(err.Error(), "test.projection.token") {
+			if _, err := kube.read(t.Context(), receiptFixtureDelivery); err == nil || strings.Contains(err.Error(), "test.projection.token") {
 				t.Fatalf("unexpected error for invalid Kubernetes response: %v", err)
 			}
 		})

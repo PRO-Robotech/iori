@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -29,12 +30,14 @@ import (
 )
 
 const (
-	receiptNamespace = "prt-kaname"
-	receiptRelease   = "kaname"
-	receiptName      = "kaname-publication-receipt"
-	receiptAPIPath   = "/api/v1/namespaces/" + receiptNamespace + "/configmaps/" + receiptName
-	receiptTimeout   = 4 * time.Second
-	receiptLimit     = 1 << 20
+	receiptNamespace        = "prt-kaname"
+	receiptRelease          = "kaname"
+	receiptName             = "kaname-publication-receipt"
+	receiptAPIPath          = "/api/v1/namespaces/" + receiptNamespace + "/configmaps/" + receiptName
+	receiptTimeout          = 4 * time.Second
+	receiptLimit            = 1 << 20
+	receiptLegacyProfile    = "initial-full-pod-v1"
+	receiptProjectedProfile = "initial-full-pod-v2"
 )
 
 var (
@@ -47,6 +50,37 @@ var (
 	receiptToken    = regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
 	receiptRetry    = errors.New("retry Kubernetes receipt request")
 )
+
+type receiptDelivery struct {
+	profile     string
+	intent      string
+	fingerprint string
+}
+
+func newReceiptDelivery(profile, intent, bootstrapSHA, federationSHA, ownerDirectory string) (receiptDelivery, error) {
+	if !receiptDigest.MatchString(intent) {
+		return receiptDelivery{}, errors.New("invalid publication delivery intent")
+	}
+	switch profile {
+	case receiptLegacyProfile:
+		if bootstrapSHA != "" || federationSHA != "" {
+			return receiptDelivery{}, errors.New("unexpected projected inputs for the legacy receipt profile")
+		}
+		return receiptDelivery{profile: profile, intent: intent, fingerprint: intent}, nil
+	case receiptProjectedProfile:
+		if !receiptSHA256.MatchString(bootstrapSHA) || !receiptSHA256.MatchString(federationSHA) {
+			return receiptDelivery{}, errors.New("publication receipt requires both projected SHA-256 values")
+		}
+		if _, err := catalogFederation(ownerDirectory, federationSHA); err != nil {
+			return receiptDelivery{}, err
+		}
+		inputs := strings.Join([]string{profile, intent, bootstrapSHA, federationSHA}, "\n")
+		digest := sha256.Sum256([]byte(inputs))
+		return receiptDelivery{profile: profile, intent: intent, fingerprint: fmt.Sprintf("sha256:%x", digest)}, nil
+	default:
+		return receiptDelivery{}, errors.New("invalid publication receipt profile")
+	}
+}
 
 type receiptBinding struct {
 	Fingerprint string `json:"deliveryFingerprint"`
@@ -128,6 +162,7 @@ type receiptMetadata struct {
 	Deleted         *json.RawMessage  `json:"deletionTimestamp"`
 	Labels          map[string]string `json:"labels"`
 	Annotations     map[string]string `json:"annotations"`
+	OwnerReferences []json.RawMessage `json:"ownerReferences"`
 }
 
 type receiptConfigMap struct {
@@ -156,12 +191,17 @@ func RunReceipt(ctx context.Context, args []string) error {
 	if len(args) != 1 || (args[0] != "claim" && args[0] != "seal") {
 		return errors.New("expected the claim or seal phase")
 	}
+	profile := os.Getenv("PUBLICATION_RECEIPT_PROFILE")
+	if profile == "" {
+		profile = receiptLegacyProfile
+	}
 	if os.Getenv("RELEASE_NAMESPACE") != receiptNamespace || os.Getenv("RELEASE_NAME") != receiptRelease {
 		return errors.New("invalid Kaname release identity")
 	}
-	fingerprint := os.Getenv("DELIVERY_FINGERPRINT")
-	if !receiptDigest.MatchString(fingerprint) {
-		return errors.New("invalid publication delivery fingerprint")
+	delivery, err := newReceiptDelivery(profile, os.Getenv("DELIVERY_FINGERPRINT"),
+		os.Getenv("BOOTSTRAP_PUBLIC_KEY_SHA256"), os.Getenv("INITIAL_FEDERATION_SHA256"), "/owner")
+	if err != nil {
+		return err
 	}
 	work, err := os.OpenRoot("/work")
 	if err != nil {
@@ -173,10 +213,10 @@ func RunReceipt(ctx context.Context, args []string) error {
 		return err
 	}
 	defer kube.client.CloseIdleConnections()
-	return kube.run(ctx, work, args[0], fingerprint)
+	return kube.run(ctx, work, args[0], delivery)
 }
 
-func (k receiptKube) run(ctx context.Context, work *os.Root, phase, fingerprint string) error {
+func (k receiptKube) run(ctx context.Context, work *os.Root, phase string, delivery receiptDelivery) error {
 	witness := "inspect.json"
 	if phase == "seal" {
 		witness = "confirm.json"
@@ -185,14 +225,14 @@ func (k receiptKube) run(ctx context.Context, work *os.Root, phase, fingerprint 
 	if err := receiptReadJSON(work, witness, &database, "systemIdentifier", "databaseOID", "phase", "head", "origin"); err != nil {
 		return err
 	}
-	binding, err := database.binding(fingerprint)
+	binding, err := database.binding(delivery.fingerprint)
 	if err != nil {
 		return err
 	}
 	if phase == "seal" {
-		return k.seal(ctx, work, database, binding)
+		return k.seal(ctx, work, database, binding, delivery)
 	}
-	intent, err := k.claim(ctx, database, binding)
+	intent, err := k.claim(ctx, database, binding, delivery)
 	if err != nil {
 		return err
 	}
@@ -206,10 +246,10 @@ func (k receiptKube) run(ctx context.Context, work *os.Root, phase, fingerprint 
 	return receiptWriteFile(work, "mode", []byte(intent.Mode+"\n"))
 }
 
-func (k receiptKube) claim(ctx context.Context, database receiptDatabase, binding receiptBinding) (receiptIntent, error) {
+func (k receiptKube) claim(ctx context.Context, database receiptDatabase, binding receiptBinding, delivery receiptDelivery) (receiptIntent, error) {
 	intent := receiptIntent{receiptBinding: binding, Mode: "unpublished"}
 	for attempt := 0; attempt < 4; attempt++ {
-		current, err := k.read(ctx, binding.Fingerprint)
+		current, err := k.read(ctx, delivery)
 		if err != nil {
 			return receiptIntent{}, err
 		}
@@ -249,7 +289,7 @@ func (k receiptKube) claim(ctx context.Context, database receiptDatabase, bindin
 	return receiptIntent{}, errors.New("publication claim could not be recorded and confirmed")
 }
 
-func (k receiptKube) seal(ctx context.Context, work *os.Root, database receiptDatabase, binding receiptBinding) error {
+func (k receiptKube) seal(ctx context.Context, work *os.Root, database receiptDatabase, binding receiptBinding, delivery receiptDelivery) error {
 	var intent receiptIntent
 	if err := receiptReadJSON(work, "intent.json", &intent, "deliveryFingerprint", "systemIdentifier", "databaseOID", "uid", "mode"); err != nil {
 		return err
@@ -291,7 +331,7 @@ func (k receiptKube) seal(ctx context.Context, work *os.Root, database receiptDa
 	data := origin.data(binding)
 	// Re-read after every successful response, conflict or lost reply.
 	for attempt := 0; attempt < 4; attempt++ {
-		current, err := k.read(ctx, binding.Fingerprint)
+		current, err := k.read(ctx, delivery)
 		if err != nil {
 			return err
 		}
@@ -357,7 +397,7 @@ func receiptOpenKube(host, port, directory string) (receiptKube, error) {
 	return receiptKube{client: client, endpoint: endpoint, token: credential}, nil
 }
 
-func (k receiptKube) read(ctx context.Context, fingerprint string) (receiptCurrent, error) {
+func (k receiptKube) read(ctx context.Context, delivery receiptDelivery) (receiptCurrent, error) {
 	for _, delay := range []time.Duration{0, time.Second, 2 * time.Second} {
 		if delay != 0 {
 			timer := time.NewTimer(delay)
@@ -375,12 +415,12 @@ func (k receiptKube) read(ctx context.Context, fingerprint string) (receiptCurre
 		if err != nil {
 			return receiptCurrent{}, err
 		}
-		return receiptParseCurrent(raw, fingerprint)
+		return receiptParseCurrent(raw, delivery)
 	}
 	return receiptCurrent{}, errors.New("Kubernetes receipt could not be read")
 }
 
-func receiptParseCurrent(raw []byte, fingerprint string) (receiptCurrent, error) {
+func receiptParseCurrent(raw []byte, delivery receiptDelivery) (receiptCurrent, error) {
 	var current receiptCurrent
 	if err := receiptDecode(raw, &current.wire); err != nil {
 		return current, errors.New("invalid Kubernetes receipt JSON")
@@ -391,13 +431,14 @@ func receiptParseCurrent(raw []byte, fingerprint string) (receiptCurrent, error)
 	var metadata map[string]json.RawMessage
 	var m receiptMetadata
 	if json.Unmarshal(current.Metadata, &metadata) != nil || receiptDecodeKnown(metadata, &m,
-		"name", "namespace", "uid", "resourceVersion", "deletionTimestamp", "labels", "annotations") != nil ||
+		"name", "namespace", "uid", "resourceVersion", "deletionTimestamp", "labels", "annotations", "ownerReferences") != nil ||
 		current.APIVersion != "v1" || current.Kind != "ConfigMap" || m.Name != receiptName || m.Namespace != receiptNamespace ||
-		!receiptUID.MatchString(m.UID) || m.ResourceVersion == "" || len(m.ResourceVersion) > 256 || m.Deleted != nil || len(current.BinaryData) != 0 ||
+		!receiptUID.MatchString(m.UID) || m.ResourceVersion == "" || len(m.ResourceVersion) > 256 || m.Deleted != nil ||
+		len(current.BinaryData) != 0 || len(m.OwnerReferences) != 0 ||
 		m.Labels["app.kubernetes.io/managed-by"] != "Helm" || m.Annotations["meta.helm.sh/release-name"] != receiptRelease ||
 		m.Annotations["meta.helm.sh/release-namespace"] != receiptNamespace ||
-		m.Annotations["kaname.cloud/publication-profile"] != "initial-full-pod-v1" ||
-		m.Annotations["kaname.cloud/publication-delivery-fingerprint"] != fingerprint {
+		m.Annotations["kaname.cloud/publication-profile"] != delivery.profile ||
+		m.Annotations["kaname.cloud/publication-delivery-fingerprint"] != delivery.intent {
 		return receiptCurrent{}, errors.New("receipt target has unexpected identity or ownership")
 	}
 	current.uid = m.UID

@@ -1,0 +1,81 @@
+{{- range $profile := .Values.tls -}}
+  {{- range $value := $profile -}}
+    {{- if $value -}}
+      {{- fail "Kind Kaname TLS comes from the platform certificate profile; leave tls PEM values empty" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- range $value := .Values.authnMaterial -}}
+  {{- if $value -}}
+    {{- fail "Kind Kaname authn material comes from OpenBao and bao-certificates; leave authnMaterial empty" -}}
+  {{- end -}}
+{{- end -}}
+{{- $kaname := .Values.kaname -}}
+{{- if not (and (eq $kaname.tls.secretName "tls-kaname-server")
+                (eq $kaname.tls.clientSecretName "tls-kaname-client")
+                (eq $kaname.tls.mountPath "/etc/kaname/tls")
+                (deepEqual $kaname.authn.clientIssuers (list "internal=/etc/kaname/tls/client/ca.crt" "login-edge=/etc/kaname/tls/login-edge/ca.crt"))) -}}
+  {{- fail "Kind Kaname requires the cert-manager TLS and separate client trust settings from the installation profile" -}}
+{{- end -}}
+{{- $signer := dict "secretName" "tls-kaname-bootstrap-signer" "secretKey" "tls.key" -}}
+{{- $secrets := omit $kaname.secrets "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM" -}}
+{{- if not (deepEqual (get $kaname.secrets "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM") $signer) -}}
+  {{- fail "Kind Kaname requires only the tls-kaname-bootstrap-signer/tls.key Secret reference" -}}
+{{- end -}}
+{{- range $source := $secrets -}}
+  {{- if not (kindIs "invalid" $source) -}}
+    {{- fail "Kind Kaname requires only the tls-kaname-bootstrap-signer/tls.key Secret reference" -}}
+  {{- end -}}
+{{- end -}}
+{{- if hasKey $kaname.env "KANAME_BOOTSTRAP_SA_PRIVATE_KEY_PEM" -}}
+  {{- fail "Kind Kaname requires the bootstrap signer Secret reference" -}}
+{{- end -}}
+{{- range $env := list "KANAME_JWKS_ENC_KEY" "KANAME_SECOND_FACTOR_ENC_KEY"
+     "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__JWKS_ENCRYPTION_KEY_HEX_ENV"
+     "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX" "KANAME_AUTHN__SECOND_FACTOR_ENCRYPTION_KEY_HEX_ENV"
+     "KANAME_AUTHN__BOOTSTRAP_MINT__SIGNING_KEY_ENV" -}}
+  {{- if or (and (hasKey $kaname.env $env) (not (kindIs "invalid" (get $kaname.env $env))))
+             (and (hasKey $kaname.secrets $env) (not (kindIs "invalid" (get $kaname.secrets $env)))) -}}
+    {{- fail (printf "Kind Kaname supplies %s through its authentication material wiring" $env) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $name, $value := $kaname.env -}}
+  {{- if and (not (kindIs "invalid" $value)) (or (regexMatch `^(PG|KANAME_DB_|MIGRATOR_DSN$|KANAME_EXECUTOR_DSN$|KANAME_ROLE_WRITER_PASSWORD$|KANAME_INVITE_MAIL__|KANAME_INVITE_MAIL_)` $name)
+             (and (hasPrefix "KANAME_REPOSITORY__POSTGRES__" $name)
+                  (not (has $name (list "KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__USER" "KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__MAX_CONNS"))))) -}}
+    {{- fail "Kind Kaname PostgreSQL and SMTP credentials are wired by the installation" -}}
+  {{- end -}}
+{{- end -}}
+{{- if or (ne (get $kaname.env "KANAME_REPOSITORY__POSTGRES__ROLE_WRITER__USER") "kaname_role_writer")
+          (ne $kaname.inviteMail.relay "kaname-mailbox.prt-kaname.svc.cluster.local:2465")
+          $kaname.inviteMail.usernameEnv $kaname.inviteMail.passwordEnv -}}
+  {{- fail "Kind Kaname requires its PostgreSQL role writer and local SMTP relay" -}}
+{{- end -}}
+{{- $internalPath := "/etc/kaname/tls/client/ca.crt" -}}
+{{- range $env, $path := dict
+     "KANAME_PUBLIC_SERVER_MTLS_CLIENTCAFILES" $internalPath
+     "KANAME_INTERNAL_SERVER_MTLS_CLIENTCAFILES" $internalPath
+     "KANAME_INTERNALREST_SERVER_MTLS_CLIENTCAFILES" $internalPath
+     "KANAME_REGISTRYTOKEN_SERVER_MTLS_CLIENTCAFILES" $internalPath
+     "KANAME_JWKSPROXY_SERVER_MTLS_CLIENTCAFILES" $internalPath
+     "KANAME_LOGINLANE_SERVER_MTLS_CLIENTCAFILES" "/etc/kaname/tls/login-edge/ca.crt"
+     "KANAME_REST_UPSTREAM_MTLS_CAFILES" "/etc/kaname/tls/server/ca.crt" -}}
+  {{- if or (ne (get $kaname.env $env) $path) (hasKey $kaname.secrets $env) -}}
+    {{- fail (printf "Kind Kaname requires the dedicated CA path for %s" $env) -}}
+  {{- end -}}
+{{- end -}}
+{{- if or (hasKey $kaname.env "KANAME_AUTHN__CLIENT_ISSUERS") (hasKey $kaname.secrets "KANAME_AUTHN__CLIENT_ISSUERS") -}}
+  {{- fail "Kind Kaname client issuers are configured only in kaname.authn.clientIssuers" -}}
+{{- end -}}
+{{- $pki := include "iori.platform.pki" . | mustFromJson -}}
+{{- $anchors := list -}}
+{{- range $name := list "root.crt" "kaname-server.ca.crt" "kaname-internal.ca.crt" "kaname-login-edge.ca.crt" "kaname-postgres.ca.crt" -}}
+  {{- $pem := get $pki $name | trim -}}
+  {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` $pem) -}}
+    {{- fail (printf "Kaname requires one platform CA certificate in %s" $name) -}}
+  {{- end -}}
+  {{- $anchors = append $anchors (regexReplaceAll `\s+` $pem "") -}}
+{{- end -}}
+{{- if ne (len (uniq $anchors)) (len $anchors) -}}
+  {{- fail "Kaname requires separate root, server, internal, login and database trust anchors" -}}
+{{- end -}}

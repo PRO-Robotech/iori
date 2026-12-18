@@ -24,6 +24,7 @@ import (
 func TestKindIdentityPublicationSealsAndConfirmsExactIntent(t *testing.T) {
 	cfg := fixtureConfig()
 	fixture := fixtureAPI(t, cfg)
+	fixture.config.Metadata.Annotations[releaseOwner] = kanameRelease
 	api := fixture.start(t)
 	if err := api.publish(t.Context(), cfg); err != nil {
 		t.Fatal(err)
@@ -76,7 +77,10 @@ func TestKindIdentityRejectsForeignDiscoveryKeyAndDestination(t *testing.T) {
 				f.keys.Keys[0].KeyID = "x" + kid[1:]
 			}
 		}},
-		{"foreign owner of ConfigMap", func(f *apiFixture) { f.config.Metadata.Annotations["meta.helm.sh/release-name"] = "other" }},
+		{"foreign owner of ConfigMap", func(f *apiFixture) { f.config.Metadata.Annotations[releaseOwner] = "other" }},
+		{"ConfigMap with a controller owner", func(f *apiFixture) {
+			f.config.Metadata.OwnerReferences = []json.RawMessage{json.RawMessage(`{"name":"other"}`)}
+		}},
 		{"unsealed data already present", func(f *apiFixture) { f.config.Data = map[string]string{"foreign": "value"} }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -174,7 +178,7 @@ func fixtureAPI(t *testing.T, cfg Config) *apiFixture {
 		keys:      signingKeySet{Keys: []signingJWK{key}},
 		config: publishedConfigMap{APIVersion: "v1", Kind: "ConfigMap", Metadata: configMetadata{
 			Name: ConfigMapName, Namespace: Namespace, UID: "initial-uid", ResourceVersion: "42",
-			Annotations: map[string]string{"meta.helm.sh/release-name": ConfigMapName, "meta.helm.sh/release-namespace": Namespace},
+			Annotations: map[string]string{releaseOwner: ConfigMapName, "meta.helm.sh/release-namespace": Namespace},
 			Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
 		}},
 		writeStatus: http.StatusOK,

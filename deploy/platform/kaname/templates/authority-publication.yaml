@@ -1,0 +1,69 @@
+{{- if ne (toString .Values.kaname.replicas) "1" -}}
+  {{- fail "Initial publication requires exactly one Kaname replica" -}}
+{{- end -}}
+{{- $digestImage := `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` -}}
+{{- range $name, $image := dict "adapterImage" .Values.adapterImage "database.image" .Values.database.image "kaname.image" .Values.kaname.image -}}
+  {{- if not (and (kindIs "string" $image) (regexMatch $digestImage $image)) -}}
+    {{- fail (printf "Initial publication requires %s to be pinned by image digest" $name) -}}
+  {{- end -}}
+{{- end -}}
+{{- $profile := "initial-full-pod-v2" -}}
+{{- $receipt := "kaname-publication-receipt" -}}
+{{- $serviceAccount := "kaname" -}}
+{{- $migrationVersion := required "missing files/migration-version" (.Files.Get "files/migration-version") -}}
+{{- $manifests := include "iori.kaname.authorityDelivery" . | mustFromJson -}}
+{{- $delivery := dict "profile" $profile "kanameImage" .Values.kaname.image "databaseImage" .Values.database.image
+    "manifests" $manifests "migrationVersion" $migrationVersion "adapterImage" .Values.adapterImage -}}
+{{- $fingerprint := printf "sha256:%s" ($delivery | mustToJson | sha256sum) -}}
+{{- $annotations := dict "kaname.cloud/publication-profile" $profile "kaname.cloud/publication-delivery-fingerprint" $fingerprint
+    "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kaname-publication-owner
+  namespace: {{ .Release.Namespace }}
+immutable: true
+data:
+  migration-version: {{ $migrationVersion | quote }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $receipt }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/managed-by: Helm
+  annotations: {{- $annotations | toYaml | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $serviceAccount }}
+  namespace: {{ .Release.Namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $receipt }}
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [configmaps]
+    resourceNames: [{{ $receipt }}]
+    verbs: [get, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $receipt }}
+  namespace: {{ .Release.Namespace }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: {{ $receipt }}}
+subjects:
+  - {kind: ServiceAccount, name: {{ $serviceAccount }}, namespace: {{ .Release.Namespace }}}
+---
+{{- $installation := dict "root" . "annotations" $annotations "serviceAccount" $serviceAccount
+    "adapterImage" .Values.adapterImage "kindIdentity" true -}}
+{{- $subchart := required "the standalone Kaname chart dependency is required" .Subcharts.kaname -}}
+{{- $template := dict "BasePath" (printf "%s/charts/kaname/templates" (trimSuffix "/templates" .Template.BasePath)) -}}
+{{ include "kaname-installation.apiDeployment" (merge (dict "Installation" $installation "Template" $template) $subchart) | nindent 0 }}
