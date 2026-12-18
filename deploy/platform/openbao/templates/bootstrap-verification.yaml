@@ -1,0 +1,177 @@
+{{- $name := "iori-kind-key-projection" -}}
+{{- $namespace := .Release.Namespace -}}
+{{- $image := required "openbao.adapterImage is required" .Values.adapterImage -}}
+{{- if not (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image) -}}
+  {{- fail "openbao requires the release iori-adapter image by digest" -}}
+{{- end -}}
+{{- $sources := list -}}
+{{- range $role, $secret := dict "openbao-ca" "iori-kind-openbao-ca" "openbao" "openbao-tls" -}}
+  {{- $item := dict "key" "tls.crt" "path" (printf "%s.crt" $role) -}}
+  {{- $sources = append $sources (dict "secret" (dict "name" $secret "items" (list $item))) -}}
+{{- end -}}
+{{- $api := lookup "v1" "Service" "default" "kubernetes" -}}
+{{- $serviceIP := dig "spec" "clusterIP" "" $api -}}
+{{- $apiPorts := dig "spec" "ports" (list) $api -}}
+{{- $servicePort := dict -}}
+{{- range $apiPorts -}}
+  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
+    {{- $servicePort = . -}}
+  {{- end -}}
+{{- end -}}
+{{- if not (and $serviceIP $servicePort) -}}
+  {{- fail "openbao needs the live default/kubernetes HTTPS Service on port 443" -}}
+{{- end -}}
+{{- $slice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" | default dict -}}
+{{- $sliceMeta := $slice.metadata | default dict -}}
+{{- $backendIPs := list -}}
+{{- $backendHTTPS := false -}}
+{{- range $slice.ports -}}
+  {{- if and (eq .name "https") (eq (int .port) 6443) (eq .protocol "TCP") -}}
+    {{- $backendHTTPS = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $slice.apiVersion "discovery.k8s.io/v1") (eq $slice.kind "EndpointSlice")
+          (eq $slice.addressType "IPv4") (eq $sliceMeta.name "kubernetes") (eq $sliceMeta.namespace "default")
+          (empty $sliceMeta.deletionTimestamp) (eq (dig "labels" "kubernetes.io/service-name" "" $sliceMeta) "kubernetes")
+          $backendHTTPS -}}
+  {{- range $slice.endpoints -}}
+    {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+      {{- $backendIPs = concat $backendIPs .addresses -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $backendIP := first $backendIPs | default "" -}}
+{{- $octet := `(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
+{{- $ipv4 := printf `^(%s\.){3}%s$` $octet $octet -}}
+{{- $unusable := `^(0\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)` -}}
+{{- if not (and (eq (len $backendIPs) 1) (regexMatch $ipv4 $backendIP) (regexMatch $ipv4 $serviceIP)
+          (not (regexMatch $unusable $backendIP)) (not (regexMatch $unusable $serviceIP))
+          (ne $backendIP $serviceIP)) -}}
+  {{- fail "openbao needs the single live IPv4 default/kubernetes HTTPS EndpointSlice on port 6443" -}}
+{{- end -}}
+{{- $config := dict "version" 2 "apiServiceIp" $serviceIP "namespace" $namespace -}}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $name }}-config
+  namespace: {{ $namespace }}
+immutable: true
+data:
+  config.json: {{ $config | mustToJson | quote }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [cert-manager.io]
+    resources: [certificates]
+    resourceNames: [tls-openbao-bootstrap-server]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $name }}
+    namespace: {{ $namespace }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {app.kubernetes.io/name: {{ $name }}}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - ipBlock: {cidr: {{ printf "%s/32" $serviceIP }}}
+      ports:
+        - {port: 443, protocol: TCP}
+    - to:
+        - ipBlock: {cidr: {{ printf "%s/32" $backendIP }}}
+      ports:
+        - {port: 6443, protocol: TCP}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-weight: "5"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 2
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: {{ $name }}}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets: {{ . | toYaml | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: project
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [kind-key-projection, --config, /var/run/iori/kind-identity/config.json]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 10m, memory: 16Mi}
+            limits: {cpu: 200m, memory: 64Mi}
+          volumeMounts:
+            - {name: config, mountPath: /var/run/iori/kind-identity, readOnly: true}
+            - {name: issued, mountPath: /var/run/iori/issued, readOnly: true}
+            - {name: kubernetes, mountPath: /var/run/iori/kind-identity/kubernetes, readOnly: true}
+      volumes:
+        - name: kubernetes
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken: {path: token, expirationSeconds: 600}
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
+        - name: issued
+          projected:
+            defaultMode: 0440
+            sources: {{ $sources | toYaml | nindent 14 }}
+        - name: config
+          configMap:
+            name: {{ $name }}-config
+            defaultMode: 0440

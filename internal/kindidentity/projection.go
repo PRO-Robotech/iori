@@ -16,7 +16,13 @@ import (
 	"time"
 )
 
-const certificateDir = "/var/run/iori/issued"
+const (
+	certificateDir           = "/var/run/iori/issued"
+	bootstrapCertificateName = "tls-openbao-bootstrap-server"
+	bootstrapCertificatePath = "/apis/cert-manager.io/v1/namespaces/prt-openbao/certificates/" + bootstrapCertificateName
+)
+
+var bootstrapDNS = []string{"openbao", "openbao.prt-openbao.svc", OpenBaoServerName}
 
 type ProjectionConfig struct {
 	Version      int    `json:"version"`
@@ -57,46 +63,119 @@ type projectionSecret struct {
 	Data       projectedFiles `json:"data,omitempty"`
 }
 
-// ProjectKeys is the read-only OpenBao bootstrap check. The Job gets only
-// certificates, with no ServiceAccount token or private key material.
+// ProjectKeys verifies the public OpenBao bootstrap certificates. The unified
+// release additionally reads the exact cert-manager Certificate's readiness.
 func ProjectKeys(ctx context.Context, cfg ProjectionConfig) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	addr, err := netip.ParseAddr(cfg.APIServiceIP)
 	if err != nil || !usableAPIAddress(addr) || addr.String() != cfg.APIServiceIP ||
-		cfg.Version != 1 || cfg.Namespace != "prt-openbao" {
+		(cfg.Version != 1 && cfg.Version != 2) || cfg.Namespace != openBaoNamespace {
 		return errors.New("invalid OpenBao bootstrap certificate configuration")
 	}
-	return verifyBootstrapTLS(certificateDir, time.Now())
-}
-
-func verifyBootstrapTLS(dir string, now time.Time) error {
-	ca, err := readCertificate(dir, "openbao-ca", now)
+	now := time.Now()
+	leaf, err := verifyBootstrapTLS(certificateDir, now)
+	if err != nil || cfg.Version == 1 {
+		return err
+	}
+	api, err := openAPI(cfg.APIServiceIP)
 	if err != nil {
 		return err
+	}
+	defer api.client.CloseIdleConnections()
+	return api.verifyBootstrapCertificate(ctx, leaf, now)
+}
+
+type bootstrapCertificate struct {
+	APIVersion string `json:"apiVersion"`
+	Kind       string `json:"kind"`
+	Metadata   struct {
+		configMetadata
+		Generation int64 `json:"generation"`
+	} `json:"metadata"`
+	Spec struct {
+		SecretName string   `json:"secretName"`
+		CommonName string   `json:"commonName"`
+		DNSNames   []string `json:"dnsNames"`
+		IsCA       bool     `json:"isCA"`
+		Usages     []string `json:"usages"`
+		IssuerRef  struct {
+			Name  string `json:"name"`
+			Group string `json:"group"`
+			Kind  string `json:"kind"`
+		} `json:"issuerRef"`
+	} `json:"spec"`
+	Status struct {
+		NotBefore  time.Time `json:"notBefore"`
+		NotAfter   time.Time `json:"notAfter"`
+		Conditions []struct {
+			Type               string `json:"type"`
+			Status             string `json:"status"`
+			ObservedGeneration int64  `json:"observedGeneration"`
+		} `json:"conditions"`
+	} `json:"status"`
+}
+
+func (api *kubernetesAPI) verifyBootstrapCertificate(ctx context.Context, leaf *x509.Certificate, now time.Time) error {
+	var cert bootstrapCertificate
+	if err := api.get(ctx, bootstrapCertificatePath, &cert); err != nil {
+		return err
+	}
+	m, spec := cert.Metadata, cert.Spec
+	if cert.APIVersion != "cert-manager.io/v1" || cert.Kind != "Certificate" ||
+		m.Name != bootstrapCertificateName || m.Namespace != openBaoNamespace ||
+		m.UID == "" || m.ResourceVersion == "" || m.Generation < 1 || m.DeletionTimestamp != nil ||
+		len(m.OwnerReferences) != 0 || m.Labels["app.kubernetes.io/managed-by"] != "Helm" ||
+		m.Annotations["meta.helm.sh/release-name"] != "openbao" || m.Annotations["meta.helm.sh/release-namespace"] != openBaoNamespace ||
+		spec.SecretName != "openbao-tls" || spec.CommonName != OpenBaoServerName || spec.IsCA ||
+		!slices.Equal(sortedCopy(spec.DNSNames), sortedCopy(bootstrapDNS)) ||
+		!slices.Equal(sortedCopy(spec.Usages), []string{"digital signature", "server auth"}) ||
+		spec.IssuerRef.Name != "iori-kind-openbao-ca" || spec.IssuerRef.Kind != "Issuer" || spec.IssuerRef.Group != "cert-manager.io" {
+		return errors.New("unexpected OpenBao bootstrap Certificate identity or profile")
+	}
+	for _, condition := range cert.Status.Conditions {
+		if condition.Type == "Ready" && condition.Status == "True" && condition.ObservedGeneration == m.Generation &&
+			!now.Before(cert.Status.NotBefore) && now.Before(cert.Status.NotAfter) &&
+			cert.Status.NotBefore.Equal(leaf.NotBefore) && cert.Status.NotAfter.Equal(leaf.NotAfter) {
+			return nil
+		}
+	}
+	return errors.New("OpenBao bootstrap Certificate is not Ready at its current generation for the mounted leaf")
+}
+
+func sortedCopy(values []string) []string {
+	result := slices.Clone(values)
+	slices.Sort(result)
+	return result
+}
+
+func verifyBootstrapTLS(dir string, now time.Time) (*x509.Certificate, error) {
+	ca, err := readCertificate(dir, "openbao-ca", now)
+	if err != nil {
+		return nil, err
 	}
 	if !ca.IsCA || ca.Subject.CommonName != "openbao-ca" || ca.CheckSignatureFrom(ca) != nil ||
 		ca.KeyUsage&x509.KeyUsageCertSign == 0 {
-		return errors.New("invalid OpenBao bootstrap authority")
+		return nil, errors.New("invalid OpenBao bootstrap authority")
 	}
 	server, err := readCertificate(dir, "openbao", now)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if server.IsCA || !slices.Contains(server.ExtKeyUsage, x509.ExtKeyUsageServerAuth) ||
 		bytes.Equal(server.RawSubjectPublicKeyInfo, ca.RawSubjectPublicKeyInfo) {
-		return errors.New("invalid OpenBao bootstrap server certificate")
+		return nil, errors.New("invalid OpenBao bootstrap server certificate")
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
-	for _, name := range []string{"openbao", "openbao.prt-openbao.svc", "openbao.prt-openbao.svc.cluster.local"} {
+	for _, name := range bootstrapDNS {
 		chains, err := server.Verify(x509.VerifyOptions{
 			Roots: roots, CurrentTime: now, DNSName: name, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		})
 		if err != nil || len(chains) != 1 || len(chains[0]) != 2 {
-			return errors.New("OpenBao listener certificate does not match the bootstrap authority and service names")
+			return nil, errors.New("OpenBao listener certificate does not match the bootstrap authority and service names")
 		}
 	}
-	return nil
+	return server, nil
 }

@@ -130,11 +130,21 @@ func validateKindAnchors(data map[string]string, now time.Time) error {
 // VerifyBaoCertificates publishes pins from the same public certificate bytes
 // that passed role, usage, lifetime and issuer checks. It never mounts a key.
 func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 string) error {
-	publications, err := verifiedPublications(namespace, profile, rolesSHA256, time.Now(), func(name string) ([]byte, error) {
+	read := func(name string) ([]byte, error) {
 		return readProjected("/var/run/iori/bao-certificates/" + name)
-	})
-	if err != nil || len(publications) == 0 {
+	}
+	now := time.Now()
+	publications, err := verifiedPublications(namespace, profile, rolesSHA256, now, read)
+	if err != nil {
 		return err
+	}
+	if namespace == openBaoNamespace && os.Getenv("IORI_OPENBAO_VERIFY_PUBLIC_TRUST") == "1" {
+		if err := verifyOpenBaoTransportAnchors(now, read); err != nil {
+			return err
+		}
+	}
+	if len(publications) == 0 {
+		return nil
 	}
 	host := os.Getenv("KUBERNETES_SERVICE_HOST")
 	ip, err := netip.ParseAddr(host)
@@ -150,6 +160,53 @@ func VerifyBaoCertificates(ctx context.Context, namespace, profile, rolesSHA256 
 		if err := api.publishPublicTrust(ctx, name, data); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// The Vault issuer for the working listener consumes the public leaf and
+// intermediate from cert-manager's tls.crt. Including the shared root here
+// would broaden trust to the other platform CAs.
+func verifyOpenBaoTransportAnchors(now time.Time, read func(string) ([]byte, error)) error {
+	rootPEM, rootErr := read("root.crt")
+	issuerPEM, issuerErr := read("openbao-server.issuer.crt")
+	transportPEM, transportErr := read("openbao-transport.ca.crt")
+	if rootErr != nil || issuerErr != nil || transportErr != nil || !bytes.Equal(issuerPEM, transportPEM) {
+		return errors.New("OpenBao transport trust does not match its published PKI issuer")
+	}
+	root, err := kindRoot(string(rootPEM), now)
+	if err != nil {
+		return err
+	}
+	issuer, err := kindIntermediate(root, string(issuerPEM), "openbao-server", now)
+	if err != nil {
+		return err
+	}
+	bootstrapPEM, bootstrapErr := read("openbao-bootstrap-ca.crt")
+	renewalPEM, renewalErr := read("openbao-renewal.ca.crt")
+	if bootstrapErr != nil || renewalErr != nil || !bytes.Equal(bytes.TrimSpace(bootstrapPEM), bytes.TrimSpace(renewalPEM)) {
+		return errors.New("OpenBao renewal does not use its published bootstrap trust")
+	}
+	bootstrap, err := x509.ParseCertificate(decodeKindPKIPEM(string(bootstrapPEM), "CERTIFICATE"))
+	if err != nil || !bootstrap.BasicConstraintsValid || !bootstrap.IsCA ||
+		bootstrap.KeyUsage&x509.KeyUsageCertSign == 0 || bootstrap.CheckSignatureFrom(bootstrap) != nil ||
+		bootstrap.Subject.CommonName != "openbao-ca" || now.Before(bootstrap.NotBefore) || !now.Before(bootstrap.NotAfter) ||
+		bytes.Equal(bootstrap.RawSubjectPublicKeyInfo, issuer.RawSubjectPublicKeyInfo) ||
+		bytes.Equal(bootstrap.RawSubjectPublicKeyInfo, root.RawSubjectPublicKeyInfo) {
+		return errors.New("OpenBao renewal does not have independent valid bootstrap trust")
+	}
+	chain, err := read("openbao-server.crt")
+	if err != nil {
+		return err
+	}
+	leaf, err := OpenBaoServingCertificate(chain, issuerPEM, rootPEM, now)
+	if err != nil {
+		return err
+	}
+	canonicalChain := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
+	canonicalChain = append(canonicalChain, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: issuer.Raw})...)
+	if !bytes.Equal(bytes.TrimSpace(chain), bytes.TrimSpace(canonicalChain)) {
+		return errors.New("OpenBao serving trust requires the leaf and exactly its intermediate")
 	}
 	return nil
 }

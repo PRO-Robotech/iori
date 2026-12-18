@@ -1,0 +1,178 @@
+{{- $namespace := .Release.Namespace -}}
+{{- $issuer := "managed-https-issuer-server" -}}
+{{- $openbaoDNS := list "openbao" "openbao.prt-openbao.svc" "openbao.prt-openbao.svc.cluster.local" -}}
+{{- $roles := list
+  (dict "name" "openbao-server" "secret" "tls-openbao-server" "authority" "openbao-server"
+    "port" 8215 "trustSecret" "openbao-tls" "trustKey" "ca.crt" "dns" $openbaoDNS "rotation" "Never")
+  (dict "name" $issuer "secret" "tls-iori-managed-https-issuer-server" "authority" "backend-servers"
+    "port" 8200 "trustSecret" "tls-openbao-server" "trustKey" "tls.crt" "rotation" "Always"
+    "dns" (list "iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local")
+    "uri" "spiffe://iori-kind.local/owners/iori-managed-https-issuer") -}}
+{{- $verify := "bao-certificates-verify" -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "openbao.adapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bao-certificates-tokenrequest
+  namespace: {{ $namespace }}
+rules:
+  - apiGroups: [""]
+    resources: [serviceaccounts/token]
+    verbs: [create]
+    resourceNames:
+      {{- range $roles }}
+      - bao-{{ .name }}
+      {{- end }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bao-certificates-tokenrequest
+  namespace: {{ $namespace }}
+subjects:
+  - kind: ServiceAccount
+    name: cert-manager
+    namespace: prt-cert-manager
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bao-certificates-tokenrequest
+{{- range $roles }}
+{{- $identity := printf "bao-%s" .name }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $identity }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $identity }}
+  namespace: {{ $namespace }}
+spec:
+  vault:
+    server: https://openbao.prt-openbao.svc.cluster.local:{{ .port }}
+    path: pki-{{ .authority }}/sign/{{ .name }}
+    {{- if eq .port 8200 }}
+    # cert-manager's serving chain omits the self-signed platform root.
+    {{- end }}
+    caBundleSecretRef:
+      name: {{ .trustSecret }}
+      key: {{ .trustKey }}
+    auth:
+      kubernetes:
+        mountPath: /v1/auth/k8s-kind
+        role: {{ $identity }}
+        serviceAccountRef:
+          name: {{ $identity }}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .secret }}
+  namespace: {{ $namespace }}
+spec:
+  secretName: {{ .secret }}
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: {{ $identity }}
+  duration: 24h
+  renewBefore: 8h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    encoding: PKCS8
+    rotationPolicy: {{ .rotation }}
+  usages: [digital signature, server auth]
+  dnsNames: {{ .dns | toJson }}
+  {{- with .uri }}
+  uris: [{{ . | quote }}]
+  {{- end }}
+{{- end }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $verify }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $verify }}
+  namespace: {{ $namespace }}
+  annotations:
+    helm.sh/hook: post-install
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
+spec:
+  activeDeadlineSeconds: 300
+  backoffLimit: 0
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: bao-certificates-verify
+        app.kubernetes.io/instance: bao-certificates
+    spec:
+      serviceAccountName: {{ $verify }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: verify
+          image: {{ $image | quote }}
+          args: [verify-bao-certificates, {{ $namespace | quote }}]
+          env:
+            - {name: IORI_OPENBAO_VERIFY_PUBLIC_TRUST, value: "1"}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - name: certificates
+              mountPath: /var/run/iori/bao-certificates
+              readOnly: true
+      volumes:
+        - name: certificates
+          projected:
+            defaultMode: 0444
+            sources:
+              - configMap:
+                  name: openbao-pki
+                  items:
+                    - {key: root.crt, path: root.crt}
+                    {{- range $roles }}
+                    - {key: {{ .authority }}.ca.crt, path: {{ .name }}.issuer.crt}
+                    {{- end }}
+              - configMap:
+                  name: openbao-ca
+                  items:
+                    - {key: ca.crt, path: openbao-transport.ca.crt}
+              - configMap:
+                  name: openbao-bootstrap-ca
+                  items:
+                    - {key: ca.crt, path: openbao-bootstrap-ca.crt}
+              - secret:
+                  name: openbao-tls
+                  items:
+                    - {key: ca.crt, path: openbao-renewal.ca.crt}
+              {{- range $roles }}
+              - secret:
+                  name: {{ .secret }}
+                  items:
+                    - {key: tls.crt, path: {{ .name }}.crt}
+              {{- end }}

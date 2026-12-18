@@ -238,6 +238,7 @@ type shamirFixture struct {
 	t                   *testing.T
 	mu                  sync.Mutex
 	secret              projectionSecret
+	admission           map[string]map[string]any
 	hasSecret           bool
 	readStatus          int
 	createCollision     bool
@@ -273,7 +274,8 @@ func newShamirFixture(t *testing.T) (*shamirFixture, baoClient, *kubernetesAPI) 
 				Labels:      map[string]string{"app.kubernetes.io/managed-by": "iori-openbao"},
 				Annotations: map[string]string{"iori.pro-robotech.io/shamir-format": "1"}},
 		},
-		issued: projectedFiles{},
+		issued:    projectedFiles{},
+		admission: shamirAdmissionFixture(t),
 	}
 	for i, name := range []string{"share-1", "share-2", "share-3", "share-4", "share-5"} {
 		raw := make([]byte, 33)
@@ -333,9 +335,27 @@ func (f *shamirFixture) checkEvents(t *testing.T, want []string) {
 func (f *shamirFixture) handleKubernetes(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.URL.RawQuery != "" || r.Header.Get("Authorization") != "Bearer "+f.serviceToken || r.Header.Get("X-Vault-Token") != "" {
+	if r.Header.Get("Authorization") != "Bearer "+f.serviceToken || r.Header.Get("X-Vault-Token") != "" {
 		f.t.Error("unexpected Kubernetes credential")
 		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.RawQuery == "" && (r.URL.Path == shamirPolicyPath || r.URL.Path == shamirBindingPath) {
+		if object := f.admission[r.URL.Path]; object != nil {
+			writeShamirAdmissionFixture(w, http.StatusOK, object)
+		} else {
+			w.WriteHeader(http.StatusNotFound)
+		}
+		return
+	}
+	if r.URL.RawQuery == "dryRun=All" {
+		requireShamirDryRun(f.t, r)
+		writeShamirAdmissionFixture(w, http.StatusForbidden, shamirDenialFixture(shamirAdmissionDeny))
+		return
+	}
+	if r.URL.RawQuery != "" {
+		f.t.Error("unexpected Kubernetes query")
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	if r.Method == http.MethodPost {

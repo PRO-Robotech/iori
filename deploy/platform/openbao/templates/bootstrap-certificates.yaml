@@ -1,0 +1,64 @@
+{{- $namespace := .Release.Namespace -}}
+{{- if hasKey .Values "operatorSPIFFE" -}}
+  {{- fail "operatorSPIFFE is not an OpenBao listener setting" -}}
+{{- end -}}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: iori-kind-selfsigned
+  namespace: {{ $namespace }}
+spec:
+  selfSigned: {}
+---
+{{ include "iori.platform.openbao.bootstrapCertificate" (dict "root" . "role" "openbao-ca" "certificateName" "tls-openbao-bootstrap-ca" "issuer" "selfsigned" "isCA" true
+    "usages" (list "cert sign" "crl sign" "server auth") "secretName" "iori-kind-openbao-ca") }}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: iori-kind-openbao-ca
+  namespace: {{ $namespace }}
+spec:
+  ca:
+    secretName: iori-kind-openbao-ca
+---
+{{ include "iori.platform.openbao.bootstrapCertificate" (dict "root" . "role" "openbao" "certificateName" "tls-openbao-bootstrap-server" "issuer" "openbao-ca"
+    "usages" (list "digital signature" "server auth") "dns" (list "openbao" "openbao.prt-openbao.svc" "openbao.prt-openbao.svc.cluster.local")
+    "secretName" "openbao-tls" "commonName" "openbao.prt-openbao.svc.cluster.local") }}
+
+{{- define "iori.platform.openbao.bootstrapCertificate" -}}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ .certificateName }}
+  namespace: {{ .root.Release.Namespace }}
+spec:
+  secretName: {{ .secretName | default (printf "iori-kind-%s" .role) }}
+  secretTemplate:
+    annotations:
+      iori.pro-robotech.io/certificate-release: {{ .root.Release.Name }}
+      iori.pro-robotech.io/certificate-namespace: {{ .root.Release.Namespace }}
+      iori.pro-robotech.io/certificate-role: {{ .role }}
+  issuerRef:
+    group: cert-manager.io
+    kind: Issuer
+    name: iori-kind-{{ .issuer }}
+  commonName: {{ .commonName | default .role | quote }}
+  {{- if .isCA }}
+  isCA: true
+  duration: 8760h
+  renewBefore: 720h
+  {{- else }}
+  duration: 2160h
+  renewBefore: 360h
+  {{- end }}
+  privateKey:
+    algorithm: ECDSA
+    encoding: PKCS8
+    size: 256
+    rotationPolicy: Never
+  usages: {{ .usages | toJson }}
+  {{- with .dns }}
+  dnsNames: {{ . | toJson }}
+  {{- end }}
+{{- end -}}

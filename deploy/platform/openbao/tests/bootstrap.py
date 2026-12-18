@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# Copyright (c) PRO-Robotech
+# SPDX-License-Identifier: Apache-2.0
+
+"""Render the parent and pinned vendor chart with a read-only loopback API."""
+
+from copy import deepcopy
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+
+import yaml
+
+CHART = Path(__file__).resolve().parents[1]
+DEPLOY = CHART.parents[1]
+sys.path.insert(0, str(DEPLOY / "iori/tests"))
+import proxy as fixture  # noqa: E402
+
+RELEASE = "openbao"
+NAMESPACE = "prt-openbao"
+ARCHIVE = DEPLOY / "kind-mvp/prerequisites/helm/openbao-0.30.8.tgz"
+ARCHIVE_DIGEST = "a1a202d6300de36b3be9d924d52ba7dd24c6a1c7cd5b660b9bbda975f725f02b"
+SERVICE_PATH = "/api/v1/namespaces/default/services/kubernetes"
+ENDPOINT_PATH = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
+CA_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-ca"
+POLICY = "iori-openbao-shamir-create"
+CONTROLLER = "openbao-platform-controller"
+
+
+class OpenBaoBootstrapTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        fixture.ProxyRenderTests.setUpClass.__func__(cls)
+        folder = TemporaryDirectory(prefix="iori-openbao-release.")
+        cls.addClassCleanup(folder.cleanup)
+        cls.chart = Path(folder.name) / "openbao"
+        shutil.copytree(CHART, cls.chart, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+        charts = cls.chart / "charts"
+        charts.mkdir(exist_ok=True)
+        if sha256(ARCHIVE.read_bytes()).hexdigest() != ARCHIVE_DIGEST:
+            raise AssertionError("vendor dependency archive differs from the pinned input")
+        shutil.copyfile(ARCHIVE, charts / ARCHIVE.name)
+
+    def setUp(self):
+        self.server.requests = []
+        self.server.documents = fixture.kube_documents()
+        self.server.documents["/version"] = {"major": "1", "minor": "37", "gitVersion": "v1.37.0"}
+        extra_groups = {
+            "discovery.k8s.io/v1": [("endpointslices", "EndpointSlice", True)],
+            "batch/v1": [("jobs", "Job", True)],
+        }
+        for group, members in extra_groups.items():
+            name, _, version = group.partition("/")
+            versions = {"groupVersion": group, "version": version}
+            self.server.documents["/apis"]["groups"].append({
+                "name": name, "preferredVersion": versions, "versions": [versions],
+            })
+            self.server.documents[f"/apis/{group}"] = fixture.discovery(group, members)
+        self.server.documents["/apis/gateway.networking.k8s.io/v1"]["resources"].extend(
+            fixture.discovery("gateway.networking.k8s.io/v1", [("gatewayclasses", "GatewayClass", False)])["resources"]
+        )
+        self.server.documents[SERVICE_PATH] = {
+            "apiVersion": "v1", "kind": "Service", "metadata": {"name": "kubernetes", "namespace": "default"},
+            "spec": {"clusterIP": "10.96.0.1", "ports": [{"name": "https", "port": 443, "protocol": "TCP"}]},
+        }
+        self.server.documents[ENDPOINT_PATH] = {
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+            "metadata": {"name": "kubernetes", "namespace": "default", "labels": {"kubernetes.io/service-name": "kubernetes"}},
+            "endpoints": [{"addresses": ["172.18.0.2"], "conditions": {"ready": True}}],
+            "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}],
+        }
+        self.server.documents["/apis/gateway.networking.k8s.io/v1/gatewayclasses/envoy"] = {
+            "apiVersion": "gateway.networking.k8s.io/v1", "kind": "GatewayClass",
+            "metadata": {"name": "envoy", "uid": fixture.UID, "generation": 2},
+            "spec": {"controllerName": "gateway.envoyproxy.io/prt-envoy"},
+            "status": {"conditions": [{"type": "Accepted", "status": "True", "observedGeneration": 2}]},
+        }
+        self.server.documents["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"] = {
+            "apiVersion": "v1", "kind": "ServiceAccount",
+            "metadata": {"name": "cert-manager", "namespace": "prt-cert-manager", "uid": fixture.UID},
+        }
+
+    def render(self, *args, release=RELEASE, namespace=NAMESPACE, image=fixture.IMAGE, error=None):
+        result = subprocess.run([
+            "helm", "template", release, str(self.chart), "-n", namespace, "--kube-version", "1.37.0",
+            "--dry-run=server", "--disable-openapi-validation", "--kubeconfig", str(self.kubeconfig),
+            "--set-string", f"adapterImage={image}", "--set-string", f"openbao.ioriAdapterImage={fixture.IMAGE}",
+            "--set-string", f"runtime.image={fixture.IMAGE}", "--set-string", f"runtime.controllerImage={fixture.IMAGE}",
+            *args,
+        ], env={**os.environ, "KUBECONFIG": "/dev/null", "KACHO_REMOTE_KUBECONFIG": "/dev/null"},
+            text=True, capture_output=True, timeout=40, check=False)
+        if error is not None:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(error, result.stderr)
+            return {}
+        self.assertEqual(result.returncode, 0, result.stderr)
+        docs = [doc for doc in yaml.safe_load_all(result.stdout) if doc]
+        resources = {(doc["kind"], doc["metadata"]["name"]): doc for doc in docs}
+        self.assertEqual(len(resources), len(docs))
+        self.assertFalse([name for kind, name in resources if kind == "Secret"])
+        self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
+        return resources
+
+    def test_vendor_server_and_issuers_can_start_without_existing_certificate_secrets(self):
+        docs = self.render()
+        bootstrap = docs["Certificate", "tls-openbao-bootstrap-server"]["spec"]
+        self.assertEqual(bootstrap["secretName"], "openbao-tls")
+        self.assertEqual(bootstrap["issuerRef"]["name"], "iori-kind-openbao-ca")
+        self.assertEqual(docs["Issuer", "iori-kind-openbao-ca"]["spec"]["ca"]["secretName"], "iori-kind-openbao-ca")
+        stateful_set = docs["StatefulSet", "openbao"]["spec"]
+        self.assertEqual(stateful_set["updateStrategy"]["type"], "RollingUpdate")
+        pod = stateful_set["template"]["spec"]
+        mounts = {volume["name"]: volume for volume in pod["volumes"]}
+        self.assertEqual(mounts["mvp-tls"]["secret"]["secretName"], bootstrap["secretName"])
+        self.assertTrue(mounts["openbao-issued"]["secret"]["optional"])
+        self.assertTrue(mounts["openbao-pki"]["configMap"]["optional"])
+        server, = [container for container in pod["containers"] if container["name"] == "openbao"]
+        self.assertEqual(server["lifecycle"]["postStart"]["exec"]["command"][-1], "openbao-post-start")
+        for name, role, authority, port, trust in [
+            ("tls-openbao-server", "openbao-server", "openbao-server", 8215, ("openbao-tls", "ca.crt")),
+            ("tls-iori-managed-https-issuer-server", "managed-https-issuer-server", "backend-servers", 8200, ("tls-openbao-server", "tls.crt")),
+        ]:
+            identity = f"bao-{role}"
+            certificate = docs["Certificate", name]["spec"]
+            self.assertEqual(certificate["secretName"], name)
+            self.assertEqual(certificate["issuerRef"], {"name": identity, "kind": "Issuer", "group": "cert-manager.io"})
+            vault = docs["Issuer", identity]["spec"]["vault"]
+            self.assertEqual(vault["server"], f"https://openbao.prt-openbao.svc.cluster.local:{port}")
+            self.assertEqual(vault["path"], f"pki-{authority}/sign/{role}")
+            self.assertEqual(vault["caBundleSecretRef"], {"name": trust[0], "key": trust[1]})
+            self.assertNotIn("caBundle", vault)
+            self.assertEqual(vault["auth"], {"kubernetes": {
+                "mountPath": "/v1/auth/k8s-kind", "role": identity, "serviceAccountRef": {"name": identity},
+            }})
+            self.assertIs(docs["ServiceAccount", identity]["automountServiceAccountToken"], False)
+        role = docs["Role", "bao-certificates-tokenrequest"]
+        self.assertEqual(role["rules"], [{
+            "apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
+            "resourceNames": ["bao-openbao-server", "bao-managed-https-issuer-server"],
+        }])
+        self.assertEqual(docs["RoleBinding", "bao-certificates-tokenrequest"]["subjects"], [
+            {"kind": "ServiceAccount", "name": "cert-manager", "namespace": "prt-cert-manager"},
+        ])
+
+    def test_readiness_has_only_public_certificate_projections_and_named_reads(self):
+        docs = self.render()
+        for name in ("iori-kind-key-projection", "bao-certificates-verify"):
+            job = docs["Job", name]
+            self.assertEqual(job["metadata"]["annotations"]["helm.sh/hook"], "post-install")
+            pod = job["spec"]["template"]["spec"]
+            self.assertIs(pod["automountServiceAccountToken"], False)
+            for volume in pod["volumes"]:
+                for source in volume.get("projected", {}).get("sources", []):
+                    for item in source.get("secret", {}).get("items", []):
+                        self.assertIn(item["key"], {"ca.crt", "tls.crt"})
+        role = docs["Role", "iori-kind-key-projection"]
+        self.assertEqual(role["rules"], [{
+            "apiGroups": ["cert-manager.io"], "resources": ["certificates"],
+            "resourceNames": ["tls-openbao-bootstrap-server"], "verbs": ["get"],
+        }])
+        cfg = docs["ConfigMap", "iori-kind-key-projection-config"]
+        self.assertEqual(json.loads(cfg["data"]["config.json"]), {
+            "version": 2, "apiServiceIp": "10.96.0.1", "namespace": NAMESPACE,
+        })
+        proof = docs["Job", "bao-certificates-verify"]["spec"]["template"]["spec"]
+        self.assertIn({"name": "IORI_OPENBAO_VERIFY_PUBLIC_TRUST", "value": "1"}, proof["containers"][0]["env"])
+        controller = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
+        self.assertIs(controller["automountServiceAccountToken"], False)
+        self.assertFalse([volume for volume in controller["volumes"] if "secret" in volume])
+        self.assertEqual(len([c for c in controller["initContainers"] if c["restartPolicy"] == "Always"]), 2)
+
+    def test_shamir_create_is_guarded_and_has_exact_policy_readback_rights(self):
+        docs = self.render()
+        inspect = docs["ClusterRole", "iori-openbao-shamir-admission"]
+        self.assertEqual(inspect["rules"], [{
+            "apiGroups": ["admissionregistration.k8s.io"],
+            "resources": ["validatingadmissionpolicies", "validatingadmissionpolicybindings"],
+            "verbs": ["get"], "resourceNames": [POLICY],
+        }])
+        self.assertEqual(docs["ClusterRoleBinding", inspect["metadata"]["name"]]["subjects"], [
+            {"kind": "ServiceAccount", "name": "openbao", "namespace": NAMESPACE},
+        ])
+        policy = docs["ValidatingAdmissionPolicy", POLICY]["spec"]
+        self.assertEqual(policy["failurePolicy"], "Fail")
+        self.assertEqual(policy["matchConstraints"]["resourceRules"], [{
+            "apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["secrets"], "scope": "Namespaced",
+        }])
+        self.assertNotIn("dryRun", json.dumps(policy))
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding", POLICY]["spec"], {
+            "policyName": POLICY, "validationActions": ["Deny"],
+        })
+        for name in ("openbao-ca", "openbao-bootstrap-ca", "openbao-pki"):
+            cm = docs["ConfigMap", name]
+            self.assertFalse(cm.get("immutable"))
+            self.assertFalse(cm.get("data"))
+            self.assertEqual(cm["metadata"]["annotations"]["meta.helm.sh/release-name"], RELEASE)
+
+    def test_rejects_wrong_identity_or_uncertain_bootstrap(self):
+        self.render(release="foreign", error="install openbao in prt-openbao")
+        self.render(namespace="default", error="install openbao in prt-openbao")
+        self.render(image="fixture.test/unpinned:latest", error="sha256 digest")
+        endpoint = deepcopy(self.server.documents[ENDPOINT_PATH])
+        self.server.documents[ENDPOINT_PATH]["endpoints"][0]["conditions"]["ready"] = False
+        self.render(error="EndpointSlice")
+        self.server.documents[ENDPOINT_PATH] = endpoint
+        self.server.documents[CA_PATH] = {
+            "apiVersion": "v1", "kind": "ConfigMap",
+            "metadata": {"name": "openbao-ca", "namespace": NAMESPACE, "uid": fixture.UID, "resourceVersion": "2",
+                         "annotations": {"meta.helm.sh/release-name": "foreign", "meta.helm.sh/release-namespace": NAMESPACE},
+                         "labels": {"app.kubernetes.io/managed-by": "Helm"}},
+        }
+        self.render(error="without its OpenBao materials owner")
+
+
+if __name__ == "__main__":
+    unittest.main()

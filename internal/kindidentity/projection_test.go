@@ -9,8 +9,12 @@ import (
 	"crypto/rand"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
 	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -57,7 +61,7 @@ func TestOpenBaoBootstrapReadsOnlyBoundPublicCertificates(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if err := verifyBootstrapTLS(dir, now); (err == nil) != ok {
+		if _, err := verifyBootstrapTLS(dir, now); (err == nil) != ok {
 			t.Fatalf("expected success=%v, got %v", ok, err)
 		}
 	}
@@ -84,5 +88,65 @@ func TestProjectionRejectsFormerSecretWriters(t *testing.T) {
 		if err := ProjectKeys(t.Context(), cfg); err == nil || err.Error() != "invalid OpenBao bootstrap certificate configuration" {
 			t.Fatalf("expected refusal before file or API access for %s, got %v", namespace, err)
 		}
+	}
+}
+
+func TestUnifiedOpenBaoReadsOnlyTheCurrentBootstrapCertificate(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	leaf := &x509.Certificate{NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour)}
+	for _, tc := range []struct {
+		name string
+		edit func(*bootstrapCertificate)
+	}{
+		{"ready and current", nil},
+		{"wrong resource", func(c *bootstrapCertificate) { c.Metadata.Name = "different" }},
+		{"wrong Helm owner", func(c *bootstrapCertificate) { c.Metadata.Annotations["meta.helm.sh/release-name"] = "different" }},
+		{"wrong Secret", func(c *bootstrapCertificate) { c.Spec.SecretName = "different" }},
+		{"wrong certificate issuer", func(c *bootstrapCertificate) { c.Spec.IssuerRef.Name = "different" }},
+		{"missing service DNS", func(c *bootstrapCertificate) { c.Spec.DNSNames = c.Spec.DNSNames[1:] }},
+		{"extra usage", func(c *bootstrapCertificate) { c.Spec.Usages = append(c.Spec.Usages, "client auth") }},
+		{"stale readiness", func(c *bootstrapCertificate) { c.Status.Conditions[0].ObservedGeneration-- }},
+		{"other projection", func(c *bootstrapCertificate) { c.Status.NotBefore = c.Status.NotBefore.Add(-time.Second) }},
+		{"not ready", func(c *bootstrapCertificate) { c.Status.Conditions[0].Status = "False" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var certificate bootstrapCertificate
+			certificate.APIVersion, certificate.Kind = "cert-manager.io/v1", "Certificate"
+			certificate.Metadata.configMetadata = configMetadata{
+				Name: bootstrapCertificateName, Namespace: openBaoNamespace, UID: "uid", ResourceVersion: "10",
+				Annotations: map[string]string{"meta.helm.sh/release-name": "openbao", "meta.helm.sh/release-namespace": openBaoNamespace},
+				Labels:      map[string]string{"app.kubernetes.io/managed-by": "Helm"},
+			}
+			certificate.Metadata.Generation = 3
+			certificate.Spec.SecretName, certificate.Spec.CommonName = "openbao-tls", OpenBaoServerName
+			certificate.Spec.IssuerRef.Name, certificate.Spec.IssuerRef.Kind, certificate.Spec.IssuerRef.Group = "iori-kind-openbao-ca", "Issuer", "cert-manager.io"
+			certificate.Spec.DNSNames = []string{OpenBaoServerName, "openbao", "openbao.prt-openbao.svc"}
+			certificate.Spec.Usages = []string{"server auth", "digital signature"}
+			certificate.Status.NotBefore, certificate.Status.NotAfter = leaf.NotBefore, leaf.NotAfter
+			if err := json.Unmarshal([]byte(`[{"type":"Ready","status":"True","observedGeneration":3}]`), &certificate.Status.Conditions); err != nil {
+				t.Fatal(err)
+			}
+			if tc.edit != nil {
+				tc.edit(&certificate)
+			}
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != bootstrapCertificatePath || r.URL.RawQuery != "" {
+					t.Error("unexpected route in Kubernetes readback")
+					http.NotFound(w, r)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(certificate)
+			}))
+			defer server.Close()
+			origin, err := url.Parse(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := kubernetesAPI{client: server.Client(), origin: *origin}
+			if err := api.verifyBootstrapCertificate(t.Context(), leaf, now); (err == nil) != (tc.edit == nil) {
+				t.Fatalf("unexpected bootstrap readback result: %v", err)
+			}
+		})
 	}
 }

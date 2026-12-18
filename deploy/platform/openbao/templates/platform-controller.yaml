@@ -1,0 +1,231 @@
+{{- define "iori.platform.openbao.agentHCL" -}}
+log_level = "warn"
+
+vault {
+  address = "https://openbao.prt-openbao.svc.cluster.local:8200"
+  ca_cert = "{{ .trustPath }}/ca.crt"
+  retry {
+    num_retries = -1
+  }
+}
+
+auto_auth {
+  method "kubernetes" {
+    mount_path = "auth/k8s-kind"
+    config = {
+      role = {{ .name | quote }}
+      token_path = "{{ .authPath }}/token"
+    }
+  }
+}
+
+api_proxy {
+  use_auto_auth_token = "force"
+}
+
+listener "unix" {
+  address = "{{ .socketPath }}/{{ .socketFile }}"
+  socket_mode = "0600"
+  socket_user = {{ .uid | quote }}
+  socket_group = {{ .uid | quote }}
+  tls_disable = true
+  require_request_header = true
+}
+{{- end -}}
+{{- $name := "openbao-platform-controller" -}}
+{{- $namespace := "prt-openbao" -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "openbao.adapterImage must be pinned by sha256 digest" -}}
+{{- end -}}
+{{- $agentConfig := printf "%s-agent" $name -}}
+{{- $agentConfigPath := "/etc/iori/bao-agent" -}}
+{{- $trustPath := "/etc/iori/openbao-trust" -}}
+{{- $authPath := "/var/run/iori/bao-agent-auth" -}}
+{{- $socketPath := "/var/run/iori/bao-agent" -}}
+{{- $writerRole := "openbao-platform-role-writer" -}}
+{{- $writerSocketPath := "/var/run/iori/bao-role-writer" -}}
+{{- $uid := "65532" -}}
+{{- $labels := dict "app.kubernetes.io/name" $name "app.kubernetes.io/instance" $name -}}
+{{- $agents := list
+    (dict "name" "openbao-agent" "role" $name "config" "agent.hcl" "authVolume" "agent-auth"
+          "socketVolume" "agent-socket" "socketPath" $socketPath)
+    (dict "name" "openbao-role-writer-agent" "role" $writerRole "config" "role-writer.hcl" "authVolume" "role-writer-auth"
+          "socketVolume" "role-writer-socket" "socketPath" $writerSocketPath) -}}
+{{- $hcl := include "iori.platform.openbao.agentHCL" (dict "name" $name "uid" $uid "trustPath" $trustPath
+      "socketPath" $socketPath "socketFile" "auditor.sock" "authPath" $authPath) -}}
+{{- $writerHCL := include "iori.platform.openbao.agentHCL" (dict "name" $writerRole "uid" $uid "trustPath" $trustPath
+      "socketPath" $writerSocketPath "socketFile" "writer.sock" "authPath" $authPath) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $agentConfig }}
+  namespace: {{ $namespace }}
+data:
+  agent.hcl: |-
+    {{- $hcl | nindent 4 }}
+  role-writer.hcl: |-
+    {{- $writerHCL | nindent 4 }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+  labels: {{- toYaml $labels | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- toYaml $labels | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- toYaml $labels | nindent 8 }}
+      annotations:
+        checksum/agent-config: {{ list $hcl $writerHCL | toJson | sha256sum | quote }}
+    spec:
+      serviceAccountName: {{ $name }}
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $uid }}
+        runAsGroup: {{ $uid }}
+        fsGroup: {{ $uid }}
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        {{- range $agent := $agents }}
+        - name: {{ $agent.name }}
+          image: 172.18.0.1:30555/iori/upstream/ghcr.io/openbao/openbao:2.7.3@sha256:b9418c63e2185157d8ee8689a8a93265d5aadad677d6320156172bd42ad3b10b
+          imagePullPolicy: IfNotPresent
+          command: [/usr/bin/bao]
+          args: [agent, -config={{ $agentConfigPath }}/{{ $agent.config }}]
+          restartPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: agent-config
+              mountPath: {{ $agentConfigPath }}
+              readOnly: true
+            - name: openbao-trust
+              mountPath: {{ $trustPath }}
+              readOnly: true
+            - name: {{ $agent.authVolume }}
+              mountPath: {{ $authPath }}
+              readOnly: true
+            - name: {{ $agent.socketVolume }}
+              mountPath: {{ $agent.socketPath }}
+        {{- end }}
+      containers:
+        - name: controller
+          image: {{ $image | quote }}
+          imagePullPolicy: IfNotPresent
+          args: [{{ $name }}]
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            {{- range $agent := $agents }}
+            - name: {{ $agent.socketVolume }}
+              mountPath: {{ $agent.socketPath }}
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: agent-config
+          configMap:
+            name: {{ $agentConfig }}
+            items:
+              - key: agent.hcl
+                path: agent.hcl
+              - key: role-writer.hcl
+                path: role-writer.hcl
+        - name: openbao-trust
+          configMap:
+            name: openbao-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- range $agent := $agents }}
+        - name: {{ $agent.authVolume }}
+          projected:
+            defaultMode: 0440
+            sources:
+              - serviceAccountToken:
+                  audience: {{ printf "iori://kind/%s" $agent.role | quote }}
+                  expirationSeconds: 600
+                  path: token
+        - name: {{ $agent.socketVolume }}
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ $namespace }}
+spec:
+  podSelector:
+    matchLabels: {{- toYaml $labels | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: openbao
+              app.kubernetes.io/instance: openbao
+              component: server
+      ports:
+        - port: 8200
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

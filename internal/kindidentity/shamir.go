@@ -125,6 +125,9 @@ func OpenBaoPostStart(ctx context.Context) error {
 	if _, err := kindIntermediate(root, issuer, authority, now); err != nil {
 		return err
 	}
+	if err := api.publishPlatformLogin(ctx, pki); err != nil {
+		return err
+	}
 	if err := api.publishOpenBaoCA(ctx, []byte(issuer)); err != nil {
 		return err
 	}
@@ -192,17 +195,32 @@ func (api *kubernetesAPI) readShares(ctx context.Context) (projectionSecret, err
 	return s, nil
 }
 
-func (api *kubernetesAPI) reserveShares(ctx context.Context) (projectionSecret, error) {
+func shamirReservation(format string) ([]byte, error) {
 	payload, err := json.Marshal(map[string]any{
 		"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
 		"metadata": map[string]any{
 			"name": shamirName, "namespace": openBaoNamespace,
 			"labels":      map[string]string{shamirOwnerLabel: shamirOwner},
-			"annotations": map[string]string{shamirVersion: "1"},
+			"annotations": map[string]string{shamirVersion: format},
 		},
 	})
 	if err != nil {
-		return projectionSecret{}, errors.New("could not prepare the Shamir Secret reservation")
+		return nil, errors.New("could not prepare the Shamir Secret reservation")
+	}
+	return payload, nil
+}
+
+func (api *kubernetesAPI) reserveShares(ctx context.Context) (projectionSecret, error) {
+	probe, err := shamirReservation("admission-probe")
+	if err != nil {
+		return projectionSecret{}, err
+	}
+	if err := api.waitShamirAdmission(ctx, probe); err != nil {
+		return projectionSecret{}, err
+	}
+	payload, err := shamirReservation("1")
+	if err != nil {
+		return projectionSecret{}, err
 	}
 	var created projectionSecret
 	writeErr := api.request(ctx, http.MethodPost, secretCollection, payload, &created)

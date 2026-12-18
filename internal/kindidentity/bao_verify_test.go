@@ -313,3 +313,84 @@ func TestBaoCertificateProjection(t *testing.T) {
 		}
 	}
 }
+
+func TestUnifiedOpenBaoTrustUsesOnlyTheServingIssuer(t *testing.T) {
+	now := time.Now().Truncate(time.Second)
+	rootKey, issuerKey, bootstrapKey, leafKey := kindPKITestKey(t), kindPKITestKey(t), kindPKITestKey(t), kindPKITestKey(t)
+	root := kindPKITestCA(t, kindPKIRootName, 1, 1, now, kindPKIRootTTL, rootKey, nil, rootKey)
+	issuer := kindPKITestCA(t, "Iori Kind openbao-server CA", 2, 0, now, kindPKICATTL, issuerKey, root, rootKey)
+	bootstrap := kindPKITestCA(t, "openbao-ca", 3, 1, now, kindPKIRootTTL, bootstrapKey, nil, bootstrapKey)
+	role := kindPKIRoles[0]
+	for _, candidate := range kindPKIRoles {
+		if candidate.name == "openbao-server" {
+			role = candidate
+			break
+		}
+	}
+	servingLeaf := func(number int64) *x509.Certificate {
+		spec := &x509.Certificate{
+			SerialNumber: big.NewInt(number), NotBefore: now.Add(-time.Minute), NotAfter: now.Add(24 * time.Hour),
+			KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+			DNSNames: role.dns,
+		}
+		raw, err := x509.CreateCertificate(rand.Reader, spec, issuer, &leafKey.PublicKey, issuerKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		leaf, err := x509.ParseCertificate(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return leaf
+	}
+	first, renewed := servingLeaf(4), servingLeaf(5)
+	rootPEM, issuerPEM, bootstrapPEM := kindPKIPublicPEM(root), kindPKIPublicPEM(issuer), kindPKIPublicPEM(bootstrap)
+	chain := kindPKIPublicPEM(first) + issuerPEM
+	files := map[string]string{
+		"root.crt": rootPEM, "openbao-server.issuer.crt": issuerPEM,
+		"openbao-transport.ca.crt": issuerPEM, "openbao-bootstrap-ca.crt": bootstrapPEM, "openbao-renewal.ca.crt": bootstrapPEM,
+		"openbao-server.crt": chain,
+	}
+	check := func(files map[string]string) error {
+		return verifyOpenBaoTransportAnchors(now, func(name string) ([]byte, error) {
+			return []byte(files[name]), nil
+		})
+	}
+	if err := check(files); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ key, value string }{
+		{"openbao-server.crt", chain + rootPEM},
+		{"openbao-server.crt", kindPKIPublicPEM(first)},
+		{"openbao-server.crt", kindPKIPublicPEM(first) + bootstrapPEM},
+		{"openbao-transport.ca.crt", rootPEM},
+		{"openbao-renewal.ca.crt", issuerPEM},
+		{"openbao-bootstrap-ca.crt", ""},
+	} {
+		bad := maps.Clone(files)
+		bad[tc.key] = tc.value
+		if err := check(bad); err == nil {
+			t.Fatalf("accepted widened or missing transport trust in %s", tc.key)
+		}
+	}
+	files["openbao-renewal.ca.crt"], files["openbao-bootstrap-ca.crt"] = issuerPEM, issuerPEM
+	if err := check(files); err == nil {
+		t.Fatal("accepted working trust on the independent bootstrap listener")
+	}
+	// A cert-manager client holding the initial public bundle continues to
+	// authenticate the new leaf during rotation using the same intermediate.
+	audience := x509.NewCertPool()
+	if !audience.AppendCertsFromPEM([]byte(chain)) {
+		t.Fatal("invalid pinned cert-manager trust bundle")
+	}
+	if _, err := renewed.Verify(x509.VerifyOptions{Roots: audience, DNSName: OpenBaoServerName, CurrentTime: now}); err != nil {
+		t.Fatalf("cert-manager trust did not cover renewal: %v", err)
+	}
+	if _, err := renewed.Verify(x509.VerifyOptions{Roots: func() *x509.CertPool {
+		pool := x509.NewCertPool()
+		pool.AddCert(bootstrap)
+		return pool
+	}(), DNSName: OpenBaoServerName, CurrentTime: now}); err == nil {
+		t.Fatal("bootstrap trust unexpectedly authorized the steady listener")
+	}
+}
