@@ -59,8 +59,11 @@ func (j *Journal) reconcileWorkloads(ctx context.Context, target *ioriv1.Control
 		return false, err
 	}
 
-	j.workloads.Lock()
-	defer j.workloads.Unlock()
+	release, err := j.workloads.acquire(ctx, enrollment.Address.EnvironmentID)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	recovered := false
 	var errs []error
 	for _, workload := range selected {

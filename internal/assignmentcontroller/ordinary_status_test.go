@@ -43,7 +43,7 @@ func TestOrdinaryStatusSignalsPriorityCompletionOnlyForAcceptedReadiness(t *test
 				observer.instanceIDs = observer.instanceIDs[:1]
 			}
 			signals := 0
-			f.enrollment.observeReady = func(pair) { signals++ }
+			f.enrollment.observeReady = func(pair, time.Time) { signals++ }
 			f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
 				if tc.sendErr != nil {
 					return nil, tc.sendErr
@@ -67,7 +67,7 @@ func TestOrdinaryStatusReportsWindowAndReplaysAfterLostReply(t *testing.T) {
 			var original *ioriv1.ReportStatusRequest
 			var originalKey string
 			var accepted []pair
-			f.enrollment.observeReady = func(p pair) { accepted = append(accepted, p) }
+			f.enrollment.observeReady = func(p pair, _ time.Time) { accepted = append(accepted, p) }
 			calls := 0
 			f.enrollment.StatusReporter = statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, key string) (*operation.Operation, error) {
 				calls++
@@ -130,7 +130,7 @@ func TestOrdinaryStatusResamplesOnlyAfterDurableStaleReplay(t *testing.T) {
 			var original *ioriv1.ReportStatusRequest
 			var originalKey string
 			calls, signals := 0, 0
-			f.enrollment.observeReady = func(pair) {
+			f.enrollment.observeReady = func(pair, time.Time) {
 				signals++
 				if calls != 3 {
 					t.Fatalf("stale report signaled fresh readiness at attempt %d", calls)

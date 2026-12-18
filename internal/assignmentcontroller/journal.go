@@ -32,10 +32,11 @@ var (
 type Journal struct {
 	directory          string
 	lock               *os.File
-	workloads          sync.Mutex
-	initialSlots       sync.Mutex
+	workloads          journalScopeLocks
+	initialSlots       journalScopeLocks
 	routed             sync.Mutex
-	statusReports      sync.Mutex
+	statusReports      journalScopeLocks
+	identityProvision  journalScopeLocks
 	workloadIdentities chan struct{}
 }
 

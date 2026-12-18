@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
@@ -62,7 +63,7 @@ type Enrollment struct {
 	installationStatus          *InstallationWorkloadStatus
 	installationManagedHTTPS    *InstallationManagedHTTPS
 	releaseInstallationOwner    func()
-	observeReady                func(pair)
+	observeReady                func(pair, time.Time)
 }
 
 type Reader interface {
@@ -102,6 +103,7 @@ type Controller struct {
 	projects    []Enrollment
 	account     *accountDiscovery
 	now         func() time.Time
+	nativeRun   atomic.Bool
 }
 
 // New installs exact Environment enrollments and optional Project templates.
@@ -527,8 +529,11 @@ func (c *Controller) recheck(ctx context.Context, enrollment Enrollment, expecte
 
 func (c *Controller) reconcile(ctx context.Context, enrollment Enrollment) (pair, bool, error) {
 	if enrollment.InitialWorkloadSlot != nil {
-		c.journal.initialSlots.Lock()
-		defer c.journal.initialSlots.Unlock()
+		release, err := c.journal.initialSlots.acquire(ctx, enrollment.Address.EnvironmentID)
+		if err != nil {
+			return pair{}, false, err
+		}
+		defer release()
 	}
 	current, err := c.readTarget(ctx, enrollment)
 	if err != nil {

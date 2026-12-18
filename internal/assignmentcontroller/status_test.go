@@ -11,6 +11,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
@@ -31,6 +32,54 @@ func statusClockAt(at time.Time) func() time.Time {
 	return func() time.Time { return at }
 }
 
+func TestEnvironmentStatusJournalDoesNotBlockIndependentReportOnUnknownOutcome(t *testing.T) {
+	first, second := newFixture(t), newFixture(t)
+	second.enrollment.Address.EnvironmentID = "ien-00000000000000002"
+	for i := range second.enrollment.Owners {
+		second.enrollment.Owners[i].Address = second.enrollment.Address
+	}
+	a := prepareStatusFixture(t, first, 1, 2)
+	b := prepareStatusFixture(t, second, 1, 2)
+	stored, err := second.journal.loadStatus(second.enrollment)
+	if err != nil || stored == nil {
+		t.Fatalf("fixture has no second status journal: %v", err)
+	}
+	if err := first.journal.saveStatus(second.enrollment, stored); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, func(t *testing.T) {
+		at := time.Now().UTC()
+		inFlight := make(chan struct{})
+		acknowledge := make(chan struct{})
+		firstResult := make(chan error, 1)
+		go func() {
+			_, _, err := first.journal.reportStatus(t.Context(),
+				statusReportFunc(func(context.Context, *ioriv1.ReportStatusRequest, string) (*operation.Operation, error) {
+					close(inFlight)
+					<-acknowledge
+					return nil, errTransportLost
+				}), first.enrollment, a, statusSample(a, at), statusClockAt(at))
+			firstResult <- err
+		}()
+		<-inFlight
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		receipt, _, err := first.journal.reportStatus(ctx,
+			statusReportFunc(func(_ context.Context, request *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
+				return statusReply(t, second, request, at, store.ResultAccepted, nil), nil
+			}), second.enrollment, b, statusSample(b, at), statusClockAt(at))
+		close(acknowledge)
+		firstErr := <-firstResult
+		if err != nil || receipt.GetSequence() != 1 || !errors.Is(firstErr, errTransportLost) {
+			t.Fatalf("independent status report got %v, first returned %v", err, firstErr)
+		}
+		pending, err := first.journal.loadStatus(first.enrollment)
+		if err != nil || pending == nil || pending.Pending == nil || pending.Sequence != 0 {
+			t.Fatalf("independent status changed the pending report: %v", err)
+		}
+	})
+}
+
 func TestStatusJournalReceiptCrossingFreshnessDeadline(t *testing.T) {
 	for _, elapsed := range []time.Duration{statusevidence.Freshness - time.Millisecond, statusevidence.Freshness} {
 		t.Run(elapsed.String(), func(t *testing.T) {
@@ -39,7 +88,7 @@ func TestStatusJournalReceiptCrossingFreshnessDeadline(t *testing.T) {
 			observed := time.Now().UTC().Truncate(time.Millisecond)
 			now := observed
 			signals := 0
-			f.enrollment.observeReady = func(pair) { signals++ }
+			f.enrollment.observeReady = func(pair, time.Time) { signals++ }
 			reporter := statusReportFunc(func(_ context.Context, req *ioriv1.ReportStatusRequest, _ string) (*operation.Operation, error) {
 				now = observed.Add(elapsed)
 				// A prompt commit still has a stale receipt if its delivery is delayed.
@@ -97,7 +146,7 @@ func TestStatusJournalReplaysExactReportAfterRestart(t *testing.T) {
 	later := now.Add(2 * statusevidence.Freshness)
 	replacement := statusSample(active, later)
 	replacement.Components[0].State = "pending"
-	f.enrollment.observeReady = func(pair) { t.Fatal("stale recovered report signaled fresh readiness") }
+	f.enrollment.observeReady = func(pair, time.Time) { t.Fatal("stale recovered report signaled fresh readiness") }
 	if receipt, progress, err := f.journal.reportStatus(t.Context(), reporter, f.enrollment, active, replacement, statusClockAt(later)); err != nil ||
 		progress != statusResample || receipt.GetSequence() != 1 || receipt.GetResult() != store.ResultAccepted {
 		t.Fatalf("expired sample did not recover original receipt: %v %v", receipt, err)

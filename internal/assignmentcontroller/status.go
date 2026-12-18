@@ -71,8 +71,11 @@ func (j *Journal) prepareStatusGeneration(ctx context.Context, enrollment Enroll
 	if err != nil {
 		return err
 	}
-	j.statusReports.Lock()
-	defer j.statusReports.Unlock()
+	release, err := j.statusReports.acquire(ctx, enrollment.Address.EnvironmentID)
+	if err != nil {
+		return err
+	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -122,8 +125,11 @@ func (j *Journal) reportStatus(ctx context.Context, reporter StatusReporter, enr
 	if reporter == nil || now == nil {
 		return nil, statusNotSent, errStatusRecovery
 	}
-	j.statusReports.Lock()
-	defer j.statusReports.Unlock()
+	release, err := j.statusReports.acquire(ctx, enrollment.Address.EnvironmentID)
+	if err != nil {
+		return nil, statusNotSent, err
+	}
+	defer release()
 	if err := ctx.Err(); err != nil {
 		return nil, statusNotSent, err
 	}
@@ -209,7 +215,7 @@ func (j *Journal) sendStatus(ctx context.Context, reporter StatusReporter, enrol
 	// A replay can be accepted before the next observation starts. Signal
 	// only the frozen report verified against this receipt, after fsync.
 	if progress == statusSent && enrollment.observeReady != nil && len(report.GetComponents()) == 1 && report.GetComponents()[0].GetState() == "ready" {
-		enrollment.observeReady(current)
+		enrollment.observeReady(current, saved.ObservedAt)
 	}
 	return receipt, progress, nil
 }

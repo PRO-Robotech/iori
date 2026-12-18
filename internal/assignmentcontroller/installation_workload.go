@@ -21,6 +21,8 @@ import (
 // target obtains its native identity only from the completed slot receipt.
 // Build constructs the installed capabilities for those UIDs without acting
 // on the workload. The resulting owner must bind from the completed receipt.
+// Factories may serve different Applications concurrently. Identity
+// provisioning for an Account and effects for an Application are serialized.
 type InstallationWorkloadFactory struct {
 	ProvisionIdentity func(ctx context.Context, query kubeobserve.WorkloadIdentityQuery, authorize func(context.Context) error) (kubeobserve.ProfileIdentityQuery, error)
 	Build             func(ctx context.Context, scope ownercontrol.Scope, componentID string, identity kubeobserve.ProfileIdentityQuery) (InstallationWorkloadEnrollment, error)
@@ -172,6 +174,14 @@ func (c *Controller) installationWorkloadIdentity(ctx context.Context, enrollmen
 			NamespaceUID: kubeobserve.UID(receipt.Object.NamespaceUID), ServiceAccountUID: kubeobserve.UID(receipt.ServiceAccountUID),
 		}, nil
 	}
+
+	// Different applications share the Account Namespace. Serialize its
+	// possible creation together with the application's ServiceAccount.
+	release, err := c.journal.identityProvision.acquire(ctx, address.AccountID)
+	if err != nil {
+		return kubeobserve.ProfileIdentityQuery{}, err
+	}
+	defer release()
 
 	setup, cancel := context.WithCancel(ctx)
 	defer cancel()

@@ -14,14 +14,21 @@ import (
 )
 
 // RunInstallation reconciles an installation's targets until ctx is canceled.
-// While effects are running, discovery can find new revisions and refresh
-// readiness after a complete, validated scan. One worker handles all effects.
+// Native effects use the bounded installation scheduler. Other installation
+// readers retain their serial owner-binding path.
 func (c *Controller) RunInstallation(ctx context.Context, interval time.Duration, emit func(Event), observe func(error)) error {
 	if c == nil || c.account == nil || interval <= 0 || emit == nil {
 		return errors.New("installation polling requires account discovery, a positive interval and an event sink")
 	}
 	if observe == nil {
 		observe = func(error) {}
+	}
+	if c.account.workloadFactory != nil {
+		if !c.nativeRun.CompareAndSwap(false, true) {
+			return errors.New("native installation reconciliation is already running")
+		}
+		defer c.nativeRun.Store(false)
+		return c.runNativeInstallation(ctx, interval, emit, observe)
 	}
 	var ready installationReadiness
 	for ctx.Err() == nil {
@@ -110,8 +117,9 @@ func (recent installationReadiness) record(hint targetCandidate, confirmed bool)
 }
 
 type installationAttempt struct {
-	hint       targetCandidate
-	retryAfter time.Time
+	hint            targetCandidate
+	retryAfter      time.Time
+	readyObservedAt time.Time
 }
 
 func (candidate targetCandidate) version() pair {
@@ -282,13 +290,16 @@ func (c *Controller) attemptInstallationTarget(ctx context.Context, interval tim
 	priority bool, recent installationReadiness, emit func(Event),
 ) installationAttempt {
 	started := time.Now()
-	ready := false
-	target.enrollment.observeReady = func(accepted pair) {
+	var readyObservedAt time.Time
+	target.enrollment.observeReady = func(accepted pair, observedAt time.Time) {
 		listed := target.candidate.version()
-		ready = accepted.Generation == listed.Generation && accepted.Revision == listed.Revision
+		if accepted.Generation == listed.Generation && accepted.Revision == listed.Revision {
+			readyObservedAt = observedAt
+		}
 	}
 	c.reconcileTarget(ctx, target.enrollment, emit)
 	hint := target.candidate
+	ready := !readyObservedAt.IsZero()
 	// Listing is a scheduling hint, never authority for the observed revision.
 	// Do not conflate this interval with the time since the user submitted a spec.
 	if !hint.listedAt.IsZero() && ctx.Err() == nil {
@@ -298,7 +309,7 @@ func (c *Controller) attemptInstallationTarget(ctx context.Context, interval tim
 			"priority", priority, "listed_to_start_ms", started.Sub(hint.listedAt).Milliseconds(),
 			"reconcile_ms", time.Since(started).Milliseconds(), "ready_report_accepted", ready)
 	}
-	attempt := installationAttempt{hint: hint}
+	attempt := installationAttempt{hint: hint, readyObservedAt: readyObservedAt}
 	if recent.record(hint, ready) && target.enrollment.installationStatus != nil && target.enrollment.StatusReporter != nil {
 		attempt.retryAfter = time.Now().Add(interval)
 	}

@@ -290,7 +290,7 @@ func (c *Controller) confirmInitialSlot(ctx context.Context, enrollment Enrollme
 	return record, nil
 }
 
-// retireInitialSlot runs under the journal's initialSlots lock. Keep the old
+// retireInitialSlot runs under the Environment's initial slot lock. Keep the old
 // intent on disk until admission is permanently fenced and the exact slot is
 // vacant. A crash after closure can safely repeat those checks.
 func (c *Controller) retireInitialSlot(ctx context.Context, enrollment Enrollment, current snapshot,

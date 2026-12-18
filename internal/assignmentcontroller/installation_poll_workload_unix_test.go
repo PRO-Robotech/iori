@@ -9,88 +9,70 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-func TestInstallationReadinessRechecksActiveFactoryEnrollment(t *testing.T) {
+func TestNativeInstallationReadinessDistinguishesTargetAndListingFailures(t *testing.T) {
 	f := newInstallationWorkloadFixture(t)
 	f.open()
 	f.poll(nil)
 	builds, releases, provisions := f.builds, f.releases, f.provisions
-
-	var fixtureMu sync.Mutex
-	f.factory.Build = func(ctx context.Context, scope ownercontrol.Scope, component string, identity kubeobserve.ProfileIdentityQuery) (InstallationWorkloadEnrollment, error) {
-		fixtureMu.Lock()
-		defer fixtureMu.Unlock()
-		prepared, err := f.build(ctx, scope, component, identity)
-		release := prepared.Release
-		prepared.Release = func() {
-			fixtureMu.Lock()
-			defer fixtureMu.Unlock()
-			release()
-		}
-		return prepared, err
-	}
 	f.open()
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		started := time.Now()
-		working := make(chan struct{})
-		withdrawn := errors.New("fixture revoked the target during the enrollment recheck")
-		var reads atomic.Int32
-		f.reader.get = func(ctx context.Context, _ string) (*ioriv1.ControllerTarget, error) {
-			switch reads.Add(1) {
-			case 3:
-				close(working)
-				<-ctx.Done()
-				return nil, ctx.Err()
-			case 5:
-				return nil, withdrawn
-			default:
-				return proto.CloneOf(f.live), nil
+		targetUnavailable := status.Error(codes.Unavailable, "fixture target exchange unavailable")
+		listUnavailable := errors.New("fixture assignment listing unavailable")
+		list := f.reader.list
+		f.reader.list = func(ctx context.Context, request *ioriv1.ListTargetsRequest) (*ioriv1.ListTargetsResponse, error) {
+			if time.Since(started) == 2*time.Second {
+				return nil, listUnavailable
 			}
+			return list(ctx, request)
 		}
-		go func() {
-			<-working
-			time.Sleep(130 * time.Second)
-			cancel()
-		}()
-		var confirmed, failures []time.Duration
+		f.reader.get = func(context.Context, string) (*ioriv1.ControllerTarget, error) {
+			return nil, targetUnavailable
+		}
+		var successful []time.Duration
+		var failures []time.Duration
+		perTarget := 0
 		if err := f.controller.RunInstallation(ctx, pollTestInterval, func(event Event) {
-			if !errors.Is(event.Err, context.Canceled) && event.Err != withdrawn {
-				t.Errorf("unexpected reconciliation event: %+v", event)
+			if event.Err == targetUnavailable {
+				perTarget++
+			} else if event.Err != listUnavailable {
+				t.Errorf("unexpected target diagnostic: %v", event.Err)
 			}
 		}, func(err error) {
 			switch err {
 			case nil:
-				confirmed = append(confirmed, time.Since(started))
-			case withdrawn:
+				successful = append(successful, time.Since(started))
+				if time.Since(started) == 3*time.Second {
+					cancel()
+				}
+			case listUnavailable:
 				failures = append(failures, time.Since(started))
 			default:
-				t.Errorf("unexpected discovery error: %v", err)
+				t.Errorf("unexpected discovery failure: %v", err)
 			}
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(confirmed, []time.Duration{0, 46 * time.Second, 91 * time.Second}) ||
-			!slices.Equal(failures, []time.Duration{45 * time.Second}) || reads.Load() != 9 {
-			t.Fatalf("confirmed %v, failures %v, target reads %d", confirmed, failures, reads.Load())
+		if !slices.Equal(successful, []time.Duration{0, time.Second, 3 * time.Second}) ||
+			!slices.Equal(failures, []time.Duration{2 * time.Second}) || perTarget < 1 {
+			t.Fatalf("complete scans %v, discovery failures %v, target retries %d", successful, failures, perTarget)
 		}
 	})
-	if f.builds != builds+4 || f.releases != releases+4 || f.provisions != provisions || f.posts.Load() != 1 {
-		t.Fatalf("refresh retained an owner or issued native writes: builds %d, releases %d, provisions %d, creates %d",
-			f.builds-builds, f.releases-releases, f.provisions-provisions, f.posts.Load())
+	if f.builds != builds || f.releases != releases || f.provisions != provisions || f.posts.Load() != 1 {
+		t.Fatal("an unavailable target reached its installed owner or native creation")
 	}
 }
 
