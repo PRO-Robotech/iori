@@ -70,6 +70,29 @@ func TestIoriRoutesFollowPublishedOpenAPI(t *testing.T) {
 	for _, operation := range document.Operations.Public {
 		assertOperation(operation.Method, operation.Path, "OperationService_"+operation.RPC)
 	}
+	pipeline, err := os.ReadFile("../../docs/product/production/image-import-openapi.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var spec struct {
+		Paths map[string]map[string]struct {
+			Name   string `yaml:"operationId"`
+			Action string `yaml:"x-kaname-action"`
+			Target string `yaml:"x-kaname-target"`
+		} `yaml:"paths"`
+	}
+	if err := yaml.Unmarshal(pipeline, &spec); err != nil {
+		t.Fatal(err)
+	}
+	for path, methods := range spec.Paths {
+		for method, op := range methods {
+			assertOperation(strings.ToUpper(method), path, op.Name)
+			rule := primaryPermissions[op.Name]
+			if rule.level != 2 || rule.source != pathObject || op.Target != rule.kind+":{app}" || op.Action != rule.relation {
+				t.Errorf("pipeline permission differs from contract on %s", path)
+			}
+		}
+	}
 	for _, rule := range ioriAPI.rules {
 		if !seen[rule.name] {
 			t.Errorf("Iori route %q is absent from the OpenAPI", rule.name)
@@ -135,6 +158,7 @@ func ioriPathExample(template string) string {
 		item = routeTestConfig
 	}
 	return strings.NewReplacer(
+		"{app}", routeTestApplication,
 		"{application_id}", routeTestApplication,
 		"{environment_id}", routeTestEnvironment,
 		"{secret_id}", routeTestSecret,

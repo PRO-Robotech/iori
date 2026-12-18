@@ -33,6 +33,7 @@ type portalOAuthFixture struct {
 	updates     int
 	dropReply   bool
 	blockSeal   bool
+	blockClaim  bool
 	createError error
 	creates     atomic.Int32
 	prepared    atomic.Int32
@@ -46,6 +47,7 @@ type portalOAuthFixtureKV struct {
 	claims      int
 	writes      int
 	dropWrite   bool
+	dropClaim   bool
 }
 
 func (s *portalOAuthFixtureKV) ReadClaim(context.Context) (platformsecrets.OAuthEnrollmentClaim, error) {
@@ -73,6 +75,9 @@ func (s *portalOAuthFixtureKV) CreateClaim(_ context.Context, claim platformsecr
 	defer s.mu.Unlock()
 	if s.claim.Attempt != "" {
 		return errors.New("fixture CAS mismatch")
+	}
+	if s.dropClaim {
+		return errors.New("fixture write never reached OpenBao")
 	}
 	s.claim = claim
 	s.claims++
@@ -184,6 +189,9 @@ func (f *portalOAuthFixture) serve(t *testing.T, w http.ResponseWriter, r *http.
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
+		} else if f.blockClaim {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		} else if len(f.marker.Data) != 0 || !next.pending(next.Data[receiptAttemptKey]) {
 			t.Error("pending receipt contains invalid fields")
 			w.WriteHeader(http.StatusBadRequest)
@@ -243,13 +251,13 @@ func TestOpenBaoPortalEnrollmentRecoversPublicationWithoutKaname(t *testing.T) {
 	f.blockSeal = true
 	f.mu.Unlock()
 	f.store.dropWrite = true
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" {
-		t.Fatal("a failed seal returned the OAuth client ID")
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); !errors.Is(err, PortalEnrollmentReceiptPublish) || id != "" {
+		t.Fatal("the failed seal did not report the publication phase")
 	}
 	verify := f.cfg
 	verify.Mode = platformsecrets.ModeVerify
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), verify, &f.store, nil); err == nil || id != "" {
-		t.Fatal("verify mode accepted an unsealed receipt")
+	if id, err := EnsureOpenBaoPortalClient(t.Context(), verify, &f.store, nil); !errors.Is(err, PortalEnrollmentReceiptVerify) || id != "" {
+		t.Fatal("verify mode did not report the unsealed receipt")
 	}
 	f.mu.Lock()
 	f.blockSeal = false
@@ -259,23 +267,71 @@ func TestOpenBaoPortalEnrollmentRecoversPublicationWithoutKaname(t *testing.T) {
 	}
 }
 
-func TestOpenBaoPortalEnrollmentNeverReissuesAnUnconfirmedKanameAttempt(t *testing.T) {
-	f := newPortalOAuthFixture(t)
-	f.createError = errors.New("fixture private Kaname diagnostic")
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" ||
-		strings.Contains(err.Error(), f.createError.Error()) || f.store.writes != 0 {
-		t.Fatal("unconfirmed Kaname result was accepted or exposed")
+func TestOpenBaoPortalEnrollmentReportsWhichClaimFailed(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		phase     PortalEnrollmentPhase
+		configure func(*portalOAuthFixture)
+	}{
+		{"ConfigMap claim", PortalEnrollmentConfigMapClaim, func(f *portalOAuthFixture) {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.blockClaim = true
+		}},
+		{"OpenBao KV claim", PortalEnrollmentKVClaim, func(f *portalOAuthFixture) { f.store.dropClaim = true }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPortalOAuthFixture(t)
+			test.configure(f)
+			id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare)
+			if id != "" || PortalEnrollmentPhaseOf(err) != test.phase || f.creates.Load() != 0 {
+				t.Fatalf("claim failure did not stop before Create with the expected phase: %v", err)
+			}
+		})
 	}
-	f.createError = nil
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" || f.creates.Load() != 1 {
-		t.Fatal("an earlier attempt without credentials authorized another registration")
-	}
-	f.mu.Lock()
-	f.marker.Data = nil
-	f.metadata.UID = "restored-marker-different-uid"
-	f.mu.Unlock()
-	if id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare); err == nil || id != "" || f.creates.Load() != 1 {
-		t.Fatal("a recreated public marker bypassed the existing KV claim")
+}
+
+func TestOpenBaoPortalEnrollmentNeverReissuesARecordedKanameAttempt(t *testing.T) {
+	const private = "synthetic bearer, client ID, socket path and response body"
+	for _, test := range []struct {
+		name    string
+		outcome error
+		phase   PortalEnrollmentPhase
+	}{
+		{"unclassified upstream error", nil, PortalEnrollmentCreateUnconfirmed},
+		{"unknown outcome", kanameauthority.ErrInteractiveClientOutcomeUnknown, PortalEnrollmentCreateUnconfirmed},
+		{"confirmed absence", kanameauthority.ErrInteractiveClientNotCreated, PortalEnrollmentCreateNotCreated},
+		{"duplicate", kanameauthority.ErrInteractiveClientExists, PortalEnrollmentCreateConflict},
+		{"unknown takes precedence over conflicting hints",
+			errors.Join(kanameauthority.ErrInteractiveClientOutcomeUnknown, kanameauthority.ErrInteractiveClientNotCreated),
+			PortalEnrollmentCreateUnconfirmed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			f := newPortalOAuthFixture(t)
+			f.createError = errors.Join(errors.New(private), test.outcome)
+			id, err := EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare)
+			if id != "" || PortalEnrollmentPhaseOf(err) != test.phase || strings.Contains(err.Error(), private) ||
+				f.store.writes != 0 {
+				t.Fatal("failed Create did not report its safe outcome")
+			}
+			if test.phase == PortalEnrollmentCreateUnconfirmed && !strings.Contains(err.Error(), "Reconcile the recorded Kaname Create attempt") {
+				t.Fatal("unknown Create outcome omitted reconciliation guidance")
+			}
+
+			f.createError = nil
+			id, err = EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare)
+			if id != "" || !errors.Is(err, PortalEnrollmentRecoveryCredentials) || f.creates.Load() != 1 {
+				t.Fatal("an earlier attempt without credentials was reissued or did not report recovery")
+			}
+			f.mu.Lock()
+			f.marker.Data = nil
+			f.metadata.UID = "restored-marker-different-uid"
+			f.mu.Unlock()
+			id, err = EnsureOpenBaoPortalClient(t.Context(), f.cfg, &f.store, f.prepare)
+			if id != "" || !errors.Is(err, PortalEnrollmentClaimCheck) || f.creates.Load() != 1 {
+				t.Fatal("a recreated public marker bypassed the existing KV claim")
+			}
+		})
 	}
 }
 
@@ -300,7 +356,7 @@ func TestOpenBaoPortalEnrollmentPreparesBeforeEitherClaim(t *testing.T) {
 				}
 			}
 			id, err := EnsureOpenBaoPortalClient(ctx, f.cfg, &f.store, prepare)
-			if err == nil || id != "" || strings.Contains(err.Error(), "private identity diagnostic") {
+			if !errors.Is(err, PortalEnrollmentPrepare) || id != "" || strings.Contains(err.Error(), "private identity diagnostic") {
 				t.Fatal("invalid preparation succeeded or exposed private diagnostics")
 			}
 			f.mu.Lock()

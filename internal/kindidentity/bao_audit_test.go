@@ -200,7 +200,7 @@ var baoAuditTestRoles = map[string]baoAuditTestRole{
 	"envoy-reader":                                 {"envoy-reader", "envoy-gateway", "prt-envoy", "iori://kind/envoy-reader", 300},
 	"envoy-initializer":                            {"envoy-initializer", "envoy-gateway-initializer", "prt-envoy", "iori://kind/envoy-initializer", 300},
 	"iori-proxy-reader":                            {"iori-proxy-reader", "iori-proxy", "prt-iori", "iori://kind/iori-proxy-reader", 300},
-	"iori-oauth-initializer":                       {"iori-oauth-initializer", "iori-oauth-initializer", "prt-iori", "iori://kind/iori-oauth-initializer", 300},
+	"iori-oauth-initializer":                       {"iori-oauth-initializer", "kacho-iori-gateway", "prt-iori", "iori://kind/iori-oauth-initializer", 300},
 	"openbao-authorization-controller":             {"openbao-authorization-controller", "openbao-authorization-controller", "prt-openbao", "iori://kind/openbao-authorization-controller", 300},
 	"bao-cnpg-webhook":                             {"bao-cnpg-webhook", "bao-cnpg-webhook", "prt-cnpg", "vault://prt-cnpg/bao-cnpg-webhook", 60},
 	"bao-kyverno-admission":                        {"bao-kyverno-admission", "bao-kyverno-admission", "prt-kyverno", "vault://prt-kyverno/bao-kyverno-admission", 60},

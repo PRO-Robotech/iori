@@ -148,15 +148,15 @@ func (cfg portalEnrollmentConfig) enrollOpenBao(ctx context.Context, delivery ku
 	case "verify":
 		mode = platformsecrets.ModeVerify
 	default:
-		return "", errors.New("portal OAuth enrollment requires explicit install or verify mode")
+		return "", kubeobserve.PortalEnrollmentConfiguration
 	}
 	store, err := platformsecrets.OpenOAuthEnrollmentStore(cfg.OpenBao.Purpose, cfg.OpenBao.AgentSocket)
 	if err != nil {
-		return "", err
+		return "", kubeobserve.PortalEnrollmentOpenBaoAccess
 	}
 	defer store.Close()
 	if err := store.AwaitReady(ctx); err != nil {
-		return "", err
+		return "", kubeobserve.PortalEnrollmentOpenBaoAccess
 	}
 	return kubeobserve.EnsureOpenBaoPortalClient(ctx, kubeobserve.OpenBaoPortalEnrollmentConfig{
 		PortalEnrollmentConfig: delivery, ReceiptName: cfg.Kubernetes.Receipt, Purpose: cfg.OpenBao.Purpose, Mode: mode,

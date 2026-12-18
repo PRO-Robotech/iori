@@ -90,6 +90,7 @@ const (
 
 	applications = "/iori/v1/applications"
 	application  = applications + "/iap-" + resourceIDSuffix
+	imageImport  = "/pipeline/v1/applications/iap-" + resourceIDSuffix + ":importImage"
 	environments = "/iori/v1/environments"
 	environment  = environments + "/ien-" + resourceIDSuffix
 	secrets      = "/iori/v1/secrets"
@@ -113,6 +114,7 @@ const (
 // The Iori API is published on the primary host. The shared operations have
 // their own base path, as specified in x-shared-operation-service in OpenAPI.
 var ioriAPI = routeGroup{backend: Iori, protected: true, rules: []routeRule{
+	pattern(http.MethodPost, imageImport, "importApplicationImage"),
 	exact(http.MethodGet, applications, "ApplicationService_List"),
 	exact(http.MethodPost, applications, "ApplicationService_Create"),
 	pattern(http.MethodGet, application, "ApplicationService_Get"),
@@ -179,6 +181,8 @@ var kanameLogin = routeGroup{backend: Login, rules: []routeRule{
 	exact(http.MethodPost, kanameAuth+"login", "KanameLogin_Login"),
 	exact(http.MethodPost, kanameAuth+"verify-email", "KanameLogin_VerifyEmail"),
 	exact(http.MethodPost, kanameAuth+"verify-email/confirm", "KanameLogin_ConfirmEmail"),
+	exact(http.MethodPost, kanameAuth+"recovery", "KanameLogin_Recovery"),
+	exact(http.MethodPost, kanameAuth+"recovery/complete", "KanameLogin_CompleteRecovery"),
 	exact(http.MethodPost, kanameAuth+"logout", "KanameLogin_Logout"),
 	exact(http.MethodGet, kanameAuth+"second-factor", "KanameLogin_GetSecondFactor"),
 	exact(http.MethodPost, kanameAuth+"second-factor/enroll", "KanameLogin_EnrollSecondFactor"),

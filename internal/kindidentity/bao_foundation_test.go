@@ -96,7 +96,7 @@ func TestOpenBaoFoundationPlan(t *testing.T) {
 			oauth["platform-secrets/metadata/"+path] = `"read"`
 		}
 	}
-	checkFoundationRole(t, plan[12:14], "iori-oauth-initializer", "prt-iori", "iori-oauth-initializer", oauth)
+	checkFoundationRole(t, plan[12:14], "iori-oauth-initializer", "prt-iori", "kacho-iori-gateway", oauth)
 	checkFoundationRole(t, plan[14:16], "kaname-signing", "prt-kaname", "kaname", map[string]string{
 		"platform-secrets/data/prt-kaname/mail-codes/v1":        `"read"`,
 		"platform-secrets/data/prt-kaname/signing/+":            `"create", "read"`,

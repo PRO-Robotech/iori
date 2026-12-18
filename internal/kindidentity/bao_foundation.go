@@ -156,14 +156,14 @@ func foundationRoleWriter() FoundationRole {
 
 func foundationOAuthInitializer() FoundationRole {
 	const name = "iori-oauth-initializer"
-	return FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: name}
+	return FoundationRole{Name: name, Namespace: "prt-iori", ServiceAccount: "kacho-iori-gateway"}
 }
 
 func foundationKanameSigning() FoundationRole {
 	return FoundationRole{Name: "kaname-signing", Namespace: "prt-kaname", ServiceAccount: "kaname"}
 }
 
-// A client is registered once by a separate workload. The API can read the
+// The isolated gateway initializer registers each client once. The API can read the
 // result, but cannot reserve an enrollment, inspect metadata or write it.
 func foundationOAuthRules(initialize bool) []foundationACLRule {
 	var rules []foundationACLRule

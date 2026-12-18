@@ -11,7 +11,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -31,6 +30,78 @@ const (
 	receiptBindingKey  = "binding"
 	receiptResourceKey = "resource-id"
 )
+
+// PortalEnrollmentPhase is a public diagnostic code. It retains no
+// upstream error or response data.
+type PortalEnrollmentPhase uint8
+
+const (
+	PortalEnrollmentUnclassified PortalEnrollmentPhase = iota
+	PortalEnrollmentConfiguration
+	PortalEnrollmentOpenBaoAccess
+	PortalEnrollmentReceiptRead
+	PortalEnrollmentClaimCheck
+	PortalEnrollmentPrepare
+	PortalEnrollmentConfigMapClaim
+	PortalEnrollmentKVClaim
+	PortalEnrollmentCreateNotCreated
+	PortalEnrollmentCreateConflict
+	PortalEnrollmentCreateUnconfirmed
+	PortalEnrollmentCredentialsWrite
+	PortalEnrollmentRecoveryClaim
+	PortalEnrollmentRecoveryCredentials
+	PortalEnrollmentReceiptVerify
+	PortalEnrollmentReceiptPublish
+)
+
+var portalEnrollmentCodes = [...]string{
+	PortalEnrollmentUnclassified:        "unclassified",
+	PortalEnrollmentConfiguration:       "configuration",
+	PortalEnrollmentOpenBaoAccess:       "openbao-access",
+	PortalEnrollmentReceiptRead:         "receipt-read",
+	PortalEnrollmentClaimCheck:          "claim-check",
+	PortalEnrollmentPrepare:             "prepare",
+	PortalEnrollmentConfigMapClaim:      "configmap-claim",
+	PortalEnrollmentKVClaim:             "kv-claim",
+	PortalEnrollmentCreateNotCreated:    "create-not-created",
+	PortalEnrollmentCreateConflict:      "create-conflict",
+	PortalEnrollmentCreateUnconfirmed:   "create-unconfirmed",
+	PortalEnrollmentCredentialsWrite:    "credentials-write",
+	PortalEnrollmentRecoveryClaim:       "recovery-claim",
+	PortalEnrollmentRecoveryCredentials: "recovery-credentials",
+	PortalEnrollmentReceiptVerify:       "receipt-verify",
+	PortalEnrollmentReceiptPublish:      "receipt-publish",
+}
+
+func (phase PortalEnrollmentPhase) Error() string {
+	if int(phase) >= len(portalEnrollmentCodes) {
+		phase = PortalEnrollmentUnclassified
+	}
+	message := "portal OAuth enrollment failed at phase " + portalEnrollmentCodes[phase]
+	switch phase {
+	case PortalEnrollmentCreateUnconfirmed, PortalEnrollmentRecoveryCredentials:
+		message += ". Reconcile the recorded Kaname Create attempt before further enrollment"
+	case PortalEnrollmentCreateNotCreated, PortalEnrollmentCreateConflict:
+		message += ". Resolve the recorded enrollment claim before further enrollment"
+	case PortalEnrollmentCredentialsWrite:
+		message += ". Reconcile the confirmed Kaname result with OpenBao before further enrollment"
+	}
+	return message
+}
+
+func (phase PortalEnrollmentPhase) Is(err error) bool {
+	return phase == PortalEnrollmentConfiguration && err == ErrInvalidConfig
+}
+
+// PortalEnrollmentPhaseOf returns only recognized codes, even when the
+// diagnostic is wrapped with an upstream error.
+func PortalEnrollmentPhaseOf(err error) PortalEnrollmentPhase {
+	var phase PortalEnrollmentPhase
+	if errors.As(err, &phase) && int(phase) < len(portalEnrollmentCodes) {
+		return phase
+	}
+	return PortalEnrollmentUnclassified
+}
 
 type OpenBaoPortalEnrollmentConfig struct {
 	PortalEnrollmentConfig
@@ -82,18 +153,18 @@ func EnsureOpenBaoPortalClient(ctx context.Context, cfg OpenBaoPortalEnrollmentC
 		issuerErr != nil || issuer != cfg.Issuer || originErr != nil || origin != cfg.PortalOrigin || len(callback) > 512 ||
 		cfg.Audience == "" || len(cfg.Audience) > 512 || !utf8.ValidString(cfg.Audience) || strings.IndexFunc(cfg.Audience, invalidPortalAudienceRune) >= 0 ||
 		(cfg.Mode != platformsecrets.ModeBootstrap && cfg.Mode != platformsecrets.ModeVerify) {
-		return "", ErrInvalidConfig
+		return "", PortalEnrollmentConfiguration
 	}
 	endpoint, client, err := newPinnedKubernetesClient(cfg.KubernetesOrigin, cfg.RootCAs, cfg.Credential, cfg.RequestTimeout)
 	if err != nil {
-		return "", err
+		return "", PortalEnrollmentConfiguration
 	}
 	defer client.CloseIdleConnections()
 	endpoint.Path = "/api/v1/namespaces/" + cfg.Namespace + "/configmaps/" + cfg.ReceiptName
 	p := openBaoPortalEnrollment{cfg: cfg, endpoint: endpoint, http: client, store: store, callback: callback}
 	marker, metadata, err := p.read(ctx)
 	if err != nil {
-		return "", err
+		return "", PortalEnrollmentReceiptRead
 	}
 	if marker.Immutable || len(marker.Data) != 0 || cfg.Mode == platformsecrets.ModeVerify {
 		return p.resume(ctx, marker, metadata)
@@ -110,14 +181,14 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 	credential, credentialErr := p.store.ReadCredentials(ctx)
 	clear(credential.Client.ClientSecret)
 	if !errors.Is(claimErr, platformsecrets.ErrNotFound) || !errors.Is(credentialErr, platformsecrets.ErrNotFound) {
-		return "", errors.New("portal OAuth installation requires confirmed absence of the KV claim and credentials")
+		return "", PortalEnrollmentClaimCheck
 	}
 	if prepare == nil {
-		return "", errors.New("portal OAuth installation requires a Kaname enrollment registrar")
+		return "", PortalEnrollmentPrepare
 	}
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
-		return "", errors.New("could not identify the portal OAuth enrollment attempt")
+		return "", PortalEnrollmentPrepare
 	}
 	claim := platformsecrets.OAuthEnrollmentClaim{Attempt: hex.EncodeToString(nonce[:]), Binding: p.binding(metadata.UID)}
 	// Bootstrap minting can provision a shared service-account key on cold
@@ -127,20 +198,14 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 	if release != nil {
 		defer release()
 	}
-	if err != nil {
-		if stage := kanameauthority.InteractiveClientFailureStage(err); stage != "" {
-			return "", fmt.Errorf("portal OAuth preparation failed before reservation (%s)", stage)
-		}
-		return "", errors.New("portal OAuth preparation failed before reserving the Kaname attempt")
-	}
-	if create == nil || ctx.Err() != nil {
-		return "", errors.New("portal OAuth preparation returned no active enrollment action")
+	if err != nil || create == nil || ctx.Err() != nil {
+		return "", PortalEnrollmentPrepare
 	}
 	marker.Data = map[string]string{receiptAttemptKey: claim.Attempt}
 	p.write(ctx, marker)
 	observed, current, err := p.read(ctx)
 	if err != nil || current.UID != metadata.UID || current.ResourceVersion == metadata.ResourceVersion {
-		return "", errors.New("could not confirm the portal OAuth ConfigMap claim")
+		return "", PortalEnrollmentConfigMapClaim
 	}
 	if !observed.pending(claim.Attempt) {
 		return p.resume(ctx, observed, current)
@@ -150,26 +215,29 @@ func (p openBaoPortalEnrollment) install(ctx context.Context, marker portalPubli
 	_ = p.store.CreateClaim(ctx, claim)
 	written, err := p.store.ReadClaim(ctx)
 	if err != nil || written != claim {
-		return "", errors.New("could not confirm the portal OAuth KV claim")
+		return "", PortalEnrollmentKVClaim
 	}
 	observed, current, err = p.read(ctx)
 	if err != nil || current.UID != metadata.UID || !observed.pending(claim.Attempt) {
-		return "", errors.New("portal OAuth ConfigMap claim changed before Kaname enrollment")
+		return "", PortalEnrollmentConfigMapClaim
 	}
 	client, err := create()
 	defer clear(client.ClientSecret)
 	if err != nil {
-		if code, ok := kanameauthority.InteractiveClientCreateStatus(err); ok {
-			return "", fmt.Errorf("portal OAuth enrollment requires recovery of the recorded Kaname attempt (Create RPC %s)", code)
+		switch {
+		case errors.Is(err, kanameauthority.ErrInteractiveClientOutcomeUnknown):
+			return "", PortalEnrollmentCreateUnconfirmed
+		case errors.Is(err, kanameauthority.ErrInteractiveClientExists):
+			return "", PortalEnrollmentCreateConflict
+		case errors.Is(err, kanameauthority.ErrInteractiveClientNotCreated):
+			return "", PortalEnrollmentCreateNotCreated
+		default:
+			return "", PortalEnrollmentCreateUnconfirmed
 		}
-		if stage := kanameauthority.InteractiveClientFailureStage(err); stage != "" {
-			return "", fmt.Errorf("portal OAuth enrollment requires recovery of the recorded Kaname attempt (%s)", stage)
-		}
-		return "", errors.New("portal OAuth enrollment requires recovery of the recorded Kaname attempt")
 	}
 	credentials := platformsecrets.OAuthEnrollmentCredentials{Claim: claim, Client: client}
 	if !credentials.Valid() {
-		return "", errors.New("Kaname returned an invalid portal OAuth credential receipt")
+		return "", PortalEnrollmentCreateUnconfirmed
 	}
 	if err := p.persistCredentials(ctx, credentials); err != nil {
 		return "", err
@@ -191,7 +259,7 @@ func (p openBaoPortalEnrollment) persistCredentials(ctx context.Context, credent
 	if err != nil || confirmed.Claim != credentials.Claim || confirmed.Client.ID != credentials.Client.ID ||
 		confirmed.Client.ClientID != credentials.Client.ClientID ||
 		subtle.ConstantTimeCompare(confirmed.Client.ClientSecret, credentials.Client.ClientSecret) != 1 {
-		return errors.New("could not confirm portal OAuth credentials in OpenBao before publication")
+		return PortalEnrollmentCredentialsWrite
 	}
 	return nil
 }
@@ -200,20 +268,20 @@ func (p openBaoPortalEnrollment) resume(ctx context.Context, marker portalPublic
 	attempt := marker.Data[receiptAttemptKey]
 	claim := platformsecrets.OAuthEnrollmentClaim{Attempt: attempt, Binding: p.binding(metadata.UID)}
 	if !claim.Valid() || (!marker.Immutable && (p.cfg.Mode != platformsecrets.ModeBootstrap || !marker.pending(attempt))) {
-		return "", errors.New("portal OAuth ConfigMap has no confirmed enrollment receipt")
+		return "", PortalEnrollmentReceiptVerify
 	}
 	storedClaim, err := p.store.ReadClaim(ctx)
 	if err != nil || storedClaim != claim {
-		return "", errors.New("portal OAuth ConfigMap does not match the durable KV claim")
+		return "", PortalEnrollmentRecoveryClaim
 	}
 	credentials, err := p.store.ReadCredentials(ctx)
 	defer clear(credentials.Client.ClientSecret)
 	if err != nil || !credentials.Valid() || credentials.Claim != claim {
-		return "", errors.New("portal OAuth enrollment requires recovery of the claimed KV credentials")
+		return "", PortalEnrollmentRecoveryCredentials
 	}
 	if marker.Immutable {
 		if !marker.sealed(credentials) {
-			return "", errors.New("immutable portal OAuth receipt differs from OpenBao")
+			return "", PortalEnrollmentReceiptVerify
 		}
 		return credentials.Client.ClientID, nil
 	}
@@ -223,13 +291,13 @@ func (p openBaoPortalEnrollment) resume(ctx context.Context, marker portalPublic
 func (p openBaoPortalEnrollment) publish(ctx context.Context, uid string, credentials platformsecrets.OAuthEnrollmentCredentials) (string, error) {
 	marker, metadata, err := p.read(ctx)
 	if err != nil || metadata.UID != uid || p.binding(uid) != credentials.Claim.Binding {
-		return "", errors.New("portal OAuth receipt changed before publication")
+		return "", PortalEnrollmentReceiptPublish
 	}
 	if marker.sealed(credentials) {
 		return credentials.Client.ClientID, nil
 	}
 	if !marker.pending(credentials.Claim.Attempt) {
-		return "", errors.New("portal OAuth receipt no longer contains the confirmed claim")
+		return "", PortalEnrollmentReceiptPublish
 	}
 	marker.Immutable = true
 	marker.Data = map[string]string{
@@ -241,7 +309,7 @@ func (p openBaoPortalEnrollment) publish(ctx context.Context, uid string, creden
 	p.write(ctx, marker)
 	written, current, err := p.read(ctx)
 	if err != nil || current.UID != uid || current.ResourceVersion == metadata.ResourceVersion || !written.sealed(credentials) {
-		return "", errors.New("could not confirm the immutable portal OAuth receipt")
+		return "", PortalEnrollmentReceiptPublish
 	}
 	return credentials.Client.ClientID, nil
 }

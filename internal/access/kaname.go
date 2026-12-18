@@ -526,12 +526,16 @@ func (k *Kaname) checkStoredInitiator(ctx context.Context, provisioner Actor, cr
 }
 
 func (k *Kaname) checkSubject(ctx context.Context, actor Actor, subjectID, object, relation string) (bool, error) {
+	if !allowedQuestion(object, relation) {
+		return false, fmt.Errorf("%w: invalid Kaname permission question", ErrUnavailable)
+	}
+	return k.askIAM(ctx, actor, subjectID, object, relation)
+}
+
+func (k *Kaname) askIAM(ctx context.Context, actor Actor, subjectID, object, relation string) (bool, error) {
 	verification, err := k.verificationFor(actor)
 	if err != nil {
 		return false, err
-	}
-	if !allowedQuestion(object, relation) {
-		return false, fmt.Errorf("%w: invalid Kaname permission question", ErrUnavailable)
 	}
 	traceID := TraceIDFromContext(ctx)
 	if !canonicalID.MatchString(traceID) {
