@@ -256,7 +256,20 @@ class NamespaceChartTests(unittest.TestCase):
         docs = self.render("iori", values=self.iori_inputs())
         self.assertEqual([name for kind, name in docs if kind == "Cluster"], ["iori-postgres"])
         self.assertEqual([name for kind, name in docs if kind == "WALAdmission"], ["iori-mvp"])
-        self.assertEqual(docs["Cluster", "iori-postgres"]["spec"]["instances"], 2)
+        cluster = docs["Cluster", "iori-postgres"]["spec"]
+        self.assertEqual(cluster["instances"], 2)
+        self.assertEqual(cluster["postgresql"]["synchronous"], {
+            "method": "first", "number": 1, "dataDurability": "required", "maxStandbyNamesFromCluster": 1})
+        self.assertEqual(docs["WALAdmission", "iori-mvp"]["spec"], {
+            "version": 1, "installationId": "iori-mvp", "profile": "kind-single-node",
+            "generation": "0", "active": False})
+        self.assertEqual(docs["NetworkPolicy", "iori-postgres-clients"]["spec"]["ingress"], [])
+        api = docs["Deployment", "iori-api"]["spec"]["template"]["spec"]
+        self.assertEqual([init["name"] for init in api["initContainers"]],
+                         ["openbao-agent", "wait-database-clients", "iori-migrate"])
+        self.assertEqual(api["initContainers"][-1]["args"][0], "migrate")
+        self.assertEqual(api["initContainers"][-1]["image"], api["containers"][0]["image"])
+        self.assertFalse(any("migrat" in name for kind, name in docs if kind == "Job"))
         self.assertIn(("Job", "bao-agent-keys"), docs)
         for name in ("iori-api", "iori-controller", "iori-proxy"):
             pod = docs["Deployment", name]["spec"]["template"]["spec"]

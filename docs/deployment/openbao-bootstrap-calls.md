@@ -1,6 +1,6 @@
 # Кто вызывает API при установке Iori на Kind
 
-В [инструкции установки](openbao-kind.md) приведены команды Helm. Здесь указаны обращения самих компонентов. Вручную повторять эти вызовы не требуется. Методы и пути отражают профиль OpenBao v59. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
+В [инструкции установки](openbao-kind.md) приведены команды Helm. Здесь указаны обращения самих компонентов. Вручную повторять эти вызовы не требуется. Методы и пути относятся к установке из комплекта v60 с OpenBao 2.7.3. Ссылки на исходный код и шаблоны открываются в дереве Iori на ревизии пакета. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
 
 ## Как Kubernetes вызывает вебхук
 
@@ -95,6 +95,8 @@ Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `
 ### Активация входа пользователей в OpenBao
 
 [openbao-authorization-controller](../../internal/kindidentity/bao_authorization.go) — установочный Job в `prt-openbao`. Вход для workload и параметры двух JWT-методов создаются раньше при инициализации OpenBao. Для пользовательской роли нужен ID зарегистрированного клиента `vault`.
+
+До запуска Agent init-контейнер `wait-vault-enrollment` запрашивает `GET /api/v1/namespaces/prt-iori/configmaps/iori-api-oauth-vault-receipt`. Релиз OpenBao устанавливается раньше Iori. До появления доступа допустим только ожидаемый ответ Kubernetes для этого ServiceAccount, глагола и объекта. После первого разрешённого чтения отзыв доступа прерывает запуск. Пока квитанция не завершена, Job продолжает ждать с обновляемым токеном Kubernetes. В это время он не получает токен OpenBao.
 
 1. Job читает через Kubernetes GET две ConfigMap в `prt-iori` — `iori-api-oauth-vault-receipt` и `iori-projection-public`. Проверяет привязку квитанции и открытые отпечатки ключей.
 2. Через HTTPS проверяет OpenBao `GET /v1/sys/health` и Kaname `GET https://kaname-internal.prt-kaname.svc.cluster.local:9097/.well-known/kaname/jwks.json`.
