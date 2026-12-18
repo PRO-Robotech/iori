@@ -104,6 +104,88 @@ func TestVaultReadCommands(t *testing.T) {
 	}
 }
 
+func TestVaultMetadataRetryRequiresExplicitAPIInstruction(t *testing.T) {
+	const unavailable = `{"code":14,"message":"required dependency is unavailable","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"DEPENDENCY_UNAVAILABLE","metadata":{"retryable":"true","nextAction":"retry_same_request"}}]}`
+	const quota = `{"code":8,"message":"request rate limit exceeded","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"RATE_LIMITED","metadata":{"retryable":"true","nextAction":"retry_same_request"}}]}`
+	const list = "/iori/v1/configs?environmentId=" + vaultReadTestEnvironment + "&pageSize=1&pageToken=v1.key.catalog-cursor"
+	const item = "/iori/v1/secrets/" + vaultReadTestSecret
+	for _, tc := range []struct {
+		name, response, after string
+		status                int
+		kind                  string
+		requests              int32
+		success               bool
+	}{
+		{"list after a confirmed outage", unavailable, "", 503, "list", 2, true},
+		{"get after a confirmed outage", unavailable, "", 503, "get", 2, true},
+		{"rate limit with server delay", quota, "1", 429, "list", 2, true},
+		{"rate limit without delay", quota, "", 429, "list", 1, false},
+		{"bounded exhaustion", unavailable, "", 503, "get", 3, false},
+		{"unverified", "{}", "", 503, "list", 1, false},
+		{"truncated", unavailable[:len(unavailable)-1], "", 503, "list", 1, false},
+		{"forbidden", unavailable, "", 403, "get", 1, false},
+		{"wrong next action", strings.Replace(unavailable, "retry_same_request", "contact_operator", 1), "", 503, "list", 1, false},
+		{"not retryable", strings.Replace(unavailable, "true", "false", 1), "", 503, "get", 1, false},
+		{"delay exceeds budget", unavailable, "300", 503, "list", 1, false},
+		{"changed credential", unavailable, "", 503, "invalidate", 1, false},
+		{"config values", unavailable, "", 503, "values", 1, false},
+		{"secret value", unavailable, "", 503, "read", 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := protectedFixtureDir(t)
+			output := filepath.Join(dir, "output")
+			method, uri, success := "GET", list, `{"configs":[]}`
+			args := []string{"config", "list", "--env", vaultReadTestEnvironment, "--page-size", "1", "--page-token", "v1.key.catalog-cursor"}
+			switch tc.kind {
+			case "get":
+				uri, success = item, vaultReadFixtureMetadata("secret", vaultReadTestSecret, "registered")
+				args = []string{"secret", "get", "--secret", vaultReadTestSecret}
+			case "values":
+				uri = "/iori/v1/configs/" + vaultReadTestConfig + "?includeValues=true"
+				args = []string{"config", "get", "--config", vaultReadTestConfig, "--include-values", "--out-file", output}
+			case "read":
+				method, uri = "POST", item+":readValue"
+				args = []string{"secret", "read", "--secret", vaultReadTestSecret, "--version", "1", "--out-file", output}
+			}
+			var count atomic.Int32
+			configureReadCommandFixture(t, dir, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != method || r.URL.RequestURI() != uri {
+					t.Error("request scope changed")
+				}
+				n := count.Add(1)
+				if tc.success && n == tc.requests {
+					fmt.Fprint(w, success)
+					return
+				}
+				if tc.kind == "invalidate" {
+					if err := os.Remove(filepath.Join(dir, "token")); err != nil {
+						t.Error(err)
+					}
+				}
+				if tc.after != "" {
+					w.Header().Set("Retry-After", tc.after)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.response)
+			}))
+			var out, stderr bytes.Buffer
+			rc := run(t.Context(), args, &out, &stderr)
+			if count.Load() != tc.requests || (rc == 0) != tc.success {
+				t.Fatalf("expected %d requests, got %d with exit %d, diagnostic %q", tc.requests, count.Load(), rc, stderr.String())
+			}
+			if tc.success && (!json.Valid(out.Bytes()) || stderr.Len() != 0) || !tc.success && (out.Len() != 0 || stderr.Len() == 0) {
+				t.Fatal("expected a single final response")
+			}
+			if tc.requests == 3 && strings.Count(stderr.String(), "HTTP 503") != 1 {
+				t.Fatal("intermediate error leaked")
+			}
+			if _, err := os.Lstat(output); !os.IsNotExist(err) {
+				t.Fatal("unexpected value output retained")
+			}
+		})
+	}
+}
+
 func TestVaultReadRefusesExistingOutputsBeforeRequest(t *testing.T) {
 	directory := protectedFixtureDir(t)
 	var calls atomic.Int32

@@ -63,8 +63,9 @@ type Config struct {
 	// VaultCredentials is optional and is consulted only for Vault-capable calls.
 	VaultCredentials CredentialProvider
 	RequestTimeout   time.Duration
-	// RetryRateLimitedReads enables bounded retries for ordinary, non-Vault
-	// GETs. The provider must pin the initiating user and client across calls.
+	// RetryRateLimitedReads enables bounded quota retries for ordinary GETs
+	// and dependency retries for Vault metadata GETs. Credentials must pin
+	// the initiating user and OAuth client across calls. Values are excluded.
 	RetryRateLimitedReads bool
 }
 
@@ -232,7 +233,7 @@ func (c *Client) do(
 	ctx context.Context, method, path string, query url.Values, input []byte, key string,
 ) ([]byte, ResponseMeta, error) {
 	if c.retryRateLimitedReads && method == http.MethodGet && input == nil && key == "" {
-		return c.readWithRetry(ctx, path, query, "")
+		return c.readWithRetry(ctx, path, query, readRetryPolicy{})
 	}
 	return c.doRequest(ctx, method, path, query, input, key, nil, "")
 }

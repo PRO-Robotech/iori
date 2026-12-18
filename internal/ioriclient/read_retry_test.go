@@ -88,7 +88,7 @@ func TestWorkloadReadQuotaRetriesOnlyVerifiedGETWithinItsOriginalBudget(t *testi
 			query := url.Values{"check": {"unchanged"}}
 			var meta ResponseMeta
 			if tc.mixed {
-				_, meta, err = c.readWithRetry(t.Context(), envPath, query, "user:usr-test")
+				_, meta, err = c.readWithRetry(t.Context(), envPath, query, readRetryPolicy{enrollmentSubject: "user:usr-test"})
 			} else {
 				_, meta, err = c.do(t.Context(), method, envPath, query, nil, key)
 			}

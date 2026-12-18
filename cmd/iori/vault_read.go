@@ -21,14 +21,19 @@ import (
 )
 
 func runVaultRead(ctx context.Context, cmd command, stdout, stderr io.Writer) int {
-	session, code, err := profileClient(ctx, cmd.profile, singleExchange)
+	kind, action, _ := strings.Cut(cmd.name, " ")
+	mode := singleExchange
+	if action == "list" || (action == "get" && !cmd.includeValues) {
+		// Pin the initiating subject and OAuth client for every metadata GET.
+		mode = boundReads
+	}
+	session, code, err := profileClient(ctx, cmd.profile, mode)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return code
 	}
 	client := session.client
 	defer client.CloseIdleConnections()
-	kind, action, _ := strings.Cut(cmd.name, " ")
 	var output *vaultValueOutput
 	if action == "read" || cmd.includeValues {
 		output, err = reserveVaultValueOutput(cmd.outFile)

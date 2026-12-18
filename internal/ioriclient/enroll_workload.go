@@ -144,7 +144,7 @@ func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1
 		!applicationID.MatchString(application.GetApplicationId()) {
 		return nil, inputError("invalid Iori workload enrollment coordinates")
 	}
-	raw, _, err := c.readWithRetry(ctx, "/operations/"+operationID, nil, subject)
+	raw, _, err := c.readWithRetry(ctx, "/operations/"+operationID, nil, readRetryPolicy{enrollmentSubject: subject})
 	if err != nil {
 		return nil, err
 	}
@@ -158,7 +158,7 @@ func (c *Client) ReadWorkloadEnrollment(ctx context.Context, application *ioriv1
 	}
 
 	query := url.Values{"workloadEnrollmentOperationId": {operationID}}
-	raw, _, err = c.readWithRetry(ctx, applicationListPath+"/"+application.GetApplicationId(), query, subject)
+	raw, _, err = c.readWithRetry(ctx, applicationListPath+"/"+application.GetApplicationId(), query, readRetryPolicy{enrollmentSubject: subject})
 	if err != nil {
 		return nil, err
 	}

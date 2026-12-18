@@ -29,7 +29,7 @@ func (c *Client) ListVaultItems(ctx context.Context, kind, envID string, page Ca
 	}
 	query.Set("environmentId", envID)
 	collection := kind + "s"
-	raw, meta, err := c.do(ctx, http.MethodGet, "/iori/v1/"+collection, query, nil, "")
+	raw, meta, err := c.readWithRetry(ctx, "/iori/v1/"+collection, query, readRetryPolicy{vaultMetadata: true})
 	if err != nil {
 		return nil, meta, err
 	}
@@ -80,13 +80,15 @@ func (c *Client) GetVaultItem(ctx context.Context, kind, id string, includeValue
 	if !vaultinput.ValidItemID(kind, id) || (includeValues && kind != "config") {
 		return nil, nil, ResponseMeta{}, inputError("invalid Iori Vault item target")
 	}
-	var query url.Values
-	do := c.do
+	path := "/iori/v1/" + kind + "s/" + id
+	var raw []byte
+	var meta ResponseMeta
+	var err error
 	if includeValues {
-		query = url.Values{"includeValues": {"true"}}
-		do = c.doVault
+		raw, meta, err = c.doVault(ctx, http.MethodGet, path, url.Values{"includeValues": {"true"}}, nil, "")
+	} else {
+		raw, meta, err = c.readWithRetry(ctx, path, nil, readRetryPolicy{vaultMetadata: true})
 	}
-	raw, meta, err := do(ctx, http.MethodGet, "/iori/v1/"+kind+"s/"+id, query, nil, "")
 	if err != nil {
 		return nil, nil, meta, err
 	}
