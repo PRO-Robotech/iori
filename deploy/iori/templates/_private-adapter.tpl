@@ -679,6 +679,7 @@ spec:
       labels: {{ merge (deepCopy $labels) $proofLabels $vaultRouteLabels $fenceLabels $guardLabels $deliveryLabels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $revision | quote }}
     spec:
+      {{- with (include "iori.kindServiceDNS" .) }}{{ . | nindent 6 }}{{- end }}
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false
       enableServiceLinks: false

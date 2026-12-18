@@ -579,6 +579,7 @@ spec:
         app.kubernetes.io/version: {{ $profile.sourceRevision | quote }}
     spec:
       automountServiceAccountToken: false
+      {{- with (include "iori.kindServiceDNS" .) }}{{ . | nindent 6 }}{{- end }}
       serviceAccountName: {{ $name | quote }}
       enableServiceLinks: false
       nodeSelector: {kubernetes.io/os: linux, kubernetes.io/arch: amd64}

@@ -76,7 +76,9 @@ spec:
     metadata:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $projection.sourceRevision | quote }}
-    spec: {{ include "iori.vaultProjectionPod" $pod | nindent 6 }}
+    spec:
+      {{- with (include "iori.kindServiceDNS" $) }}{{ . | nindent 6 }}{{- end }}
+      {{- include "iori.vaultProjectionPod" $pod | nindent 6 }}
 {{- end }}
 {{- end }}
 {{- end }}

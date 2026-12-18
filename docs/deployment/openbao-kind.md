@@ -129,6 +129,12 @@ helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/io
 
 В профиль входят 25 клиентских, 4 серверных сертификата и 4 ключа подписи. Клиент репликации PostgreSQL выделен отдельно. Для OpenBao чтение метаданных и проверка профиля имеют разные политики. Для функций D5 и отдельных владельцев контроллера нужен профиль сертификатов `full` при создании стенда. В нативном Kind слушатель проверки проекции работает в `iori-proxy` при обоих профилях сертификатов. В `prt-observability` чарт `bao-certificates` заказывает `tls-victoria-operator-webhook-server` у `Issuer/bao-victoria-webhook`. Штатный VictoriaMetrics Operator читает прежний Secret `iori-victoria-operator-validation`. Сервер валидации включён через `extraArgs`, а его 27 правил задаются через `extraObjects` по CRD из того же архива. Имена Secret для штатных потребителей заданы в `spec.secretName`.
 
+### DNS для обращений к владельцу WAL
+
+В профиле Kind для `iori-api`, `iori-controller`, `iori-acl-controller` и `iori-proxy` действует `ClusterFirst`. У имён вида `iori-wal-owner.prt-iori.svc.cluster.local` четыре точки. Параметр `ndots:4` ставит полное имя первым при разрешении адреса. Успешный ответ исключает три лишних поиска по суффиксам Kubernetes. Резолвер Go с `use-vc` начинает запрос по TCP. Настройки `timeout:1` и `attempts:2` задают секунду на обмен и до двух попыток для адреса DNS. Действующий срок RPC может прервать запрос раньше. Правила сети, полные имена в сертификатах и проверка собеседника при каждом подключении сохранены.
+
+Для события `WAL client verification unavailable` сопоставляйте `stage` и `dns_state`. Поле `dns_started_after_ms` измеряет время с начала HTTP-обмена до начала разрешения имени. Состояние `pending` и поле `dns_pending_ms` означают, что на момент фиксации ошибки ответ ещё не наблюдался. Для `succeeded` и `failed` отдельно записывается `dns_duration_ms`. При отсутствии DNS-события полей нет. Журнал не содержит адреса, содержимого запроса или текста ошибки резолвера.
+
 ### Вебхук контроллера
 
 Kubernetes вызывает Service `iori-controller-native-create.prt-iori.svc:443`. Service направляет запрос в `iori-controller` на порт 9444. Сервер предъявляет `tls-iori-controller-admission-server`. В обратном направлении контроллер обращается к API Kubernetes с токеном ServiceAccount `prt-iori/iori-controller`.

@@ -258,7 +258,7 @@ V60_PLATFORM_CHARTS = {
     "deploy/platform/helm/iori-kyverno-0.2.0.tgz": "da0d3c2bff1371c06e38b02e05252b08a87ad54296861cc0694c3cdd790719b5",
     "deploy/platform/helm/iori-kaname-0.2.0.tgz": "e08998b8c8553c35da6c8cbc272883d04471a0f7d1f084fcd590e31c1a52ddbe",
     "deploy/platform/helm/iori-oci-publish-0.2.0.tgz": "1c256436f8317a4d821cd4430a18a0be5a78a45aa97fb10ff9ed8ffedf4e40f9",
-    "deploy/platform/helm/iori-0.2.0.tgz": "73ed2ecffc15f1d2f9f1df6754469f91d40d9f2311bee02f47994a7309a18354"
+    "deploy/platform/helm/iori-0.2.0.tgz": "d53de746e8b0626095ab645c8bb3a7b5f8ffab23aede78bb8e77ffb782e443de"
 }
 V60_HELM_ADDITIONS = (
     "deploy/platform/installations.json",

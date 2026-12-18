@@ -141,6 +141,7 @@ spec:
       labels: {{ $labels | toYaml | nindent 8 }}
         app.kubernetes.io/version: {{ $api.sourceRevision | quote }}
     spec:
+      {{- with (include "iori.kindServiceDNS" .) }}{{ . | nindent 6 }}{{- end }}
       serviceAccountName: {{ $serviceAccount | quote }}
       automountServiceAccountToken: false
       enableServiceLinks: false

@@ -25,3 +25,19 @@ iori-api
 iori-api-database-clients
 {{- end -}}
 {{- end -}}
+
+{{/*
+The pinned Service names have four dots. Resolve them before appending
+search domains. Ask the Go resolver for TCP from the first query and
+keep a lost exchange within the workload's existing request deadline.
+*/}}
+{{- define "iori.kindServiceDNS" -}}
+{{- if (.Values.kindApplication | default dict).enabled -}}
+dnsConfig:
+  options:
+    - {name: ndots, value: "4"}
+    - {name: timeout, value: "1"}
+    - {name: attempts, value: "2"}
+    - {name: use-vc}
+{{- end -}}
+{{- end -}}

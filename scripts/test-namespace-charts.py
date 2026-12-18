@@ -253,6 +253,19 @@ class NamespaceChartTests(unittest.TestCase):
                 "kindApplication": {"sourceRevision": fixture.REVISION, "images": applications.IMAGES,
                                     "kanameImage": applications.KANAME_IMAGE}}
 
+    def test_kind_control_plane_resolves_service_names_before_search_suffixes(self):
+        docs = self.render("iori", values=self.iori_inputs())
+        for name in ("iori-api", "iori-controller", "iori-acl-controller", "iori-proxy"):
+            with self.subTest(deployment=name):
+                pod = docs["Deployment", name]["spec"]["template"]["spec"]
+                self.assertEqual(pod.get("dnsPolicy", "ClusterFirst"), "ClusterFirst")
+                self.assertEqual(pod.get("dnsConfig"), {"options": [
+                    {"name": "ndots", "value": "4"},
+                    {"name": "timeout", "value": "1"},
+                    {"name": "attempts", "value": "2"},
+                    {"name": "use-vc"},
+                ]})
+
     def test_iori(self):
         docs = self.render("iori", values=self.iori_inputs())
         self.assertEqual([name for kind, name in docs if kind == "Cluster"], ["iori-postgres"])
