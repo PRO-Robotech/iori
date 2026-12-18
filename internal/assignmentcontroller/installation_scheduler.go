@@ -14,6 +14,7 @@ import (
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/statusevidence"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
@@ -145,7 +146,7 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 				emit(event)
 			}
 			if listing.restarting {
-				// This application's revision is known to have advanced.
+				// A fresh walk must confirm this application's transition.
 				// The other applications can still validate their own work.
 				scheduler.rediscovering = installationApplicationOf(listing.advance.candidate.address())
 				break
@@ -302,6 +303,10 @@ func (c *Controller) collectNativeListing(ctx context.Context, interval time.Dur
 func (c *Controller) restartNativeListing(ctx context.Context, interval time.Duration, deadline time.Time,
 	previous []targetCandidate, advance *nativeDiscoveryAdvance,
 ) installationListing {
+	// A successful read may already have pinned the identity's expiry.
+	// For a V20 conflict it is learned only on the replacement walk.
+	verified := *advance
+	deadline = verified.validUntil(deadline)
 	ctx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 	listing := c.collectNativeListing(ctx, interval, true)
@@ -313,7 +318,11 @@ func (c *Controller) restartNativeListing(ctx context.Context, interval time.Dur
 		listing.targets, listing.validation, listing.replaced = nil, true, true
 		return listing
 	}
-	validation := c.validateNativeListing(ctx, listing.targets, advance)
+	validation := c.validateNativeListing(ctx, listing.targets, &verified)
+	deadline = verified.validUntil(deadline)
+	if validation.err == nil && !time.Now().Before(deadline) {
+		validation.err = context.DeadlineExceeded
+	}
 	if validation.err == nil {
 		validation.targets = listing.targets
 	}
@@ -341,6 +350,11 @@ func (c *Controller) validateNativeListing(ctx context.Context, targets []target
 	return result
 }
 
+func (c *Controller) nativeDiscoveryReceipt(owner Owner, live snapshot) (kubeobserve.WorkloadCreationReceipt, error) {
+	return ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
+		workloadfence.Pair{Generation: live.pair.Generation, Revision: live.pair.Revision, TargetsDigest: live.pair.Digest})
+}
+
 func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targetCandidate, restarted *nativeDiscoveryAdvance) error {
 	if !candidate.foreign {
 		live, err := c.readTarget(ctx, candidate.enrollment)
@@ -356,25 +370,25 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 	if err != nil {
 		return err
 	}
+	restartedTarget := restarted != nil && candidate.address() == restarted.candidate.address()
+	if restartedTarget && restarted.confirmed.target != nil && !proto.Equal(live.target, restarted.confirmed.target) {
+		return errTargetChanged
+	}
 	if live.mode == pendingMode {
-		// Verify the pending authority without provisioning the shared
-		// Namespace or ServiceAccount from a discovery goroutine.
-		return c.recheck(ctx, enrollment, live)
+		return c.confirmNativePending(ctx, candidate, live, restarted == nil)
 	}
 	if !ready || c.account.workloadFactory == nil {
 		return errInstallationEnrollment
 	}
 	owner := enrollment.Owners[0]
-	receipt, err := ReadInitialSlotReceipt(c.journal.directory, owner.Scope, owner.OrdinaryWorkloadComponentID,
-		workloadfence.Pair{Generation: live.pair.Generation, Revision: live.pair.Revision, TargetsDigest: live.pair.Digest})
+	receipt, err := c.nativeDiscoveryReceipt(owner, live)
 	if err != nil {
 		return err
 	}
-	newer := live.pair.Revision > candidate.version().Revision
-	restartedTarget := restarted != nil && candidate.address() == restarted.candidate.address()
-	if restartedTarget && restarted.confirmed.target != nil && !proto.Equal(live.target, restarted.confirmed.target) {
-		return errTargetChanged
+	if restartedTarget && restarted.receipt != nil && *restarted.receipt != receipt {
+		return errRecoveryRequired
 	}
+	newer := live.pair.Revision > candidate.version().Revision
 	cluster := receipt.Object.ClusterID
 	if (newer || restartedTarget) && !nativeDiscoveryIdentity(live, cluster) {
 		return errInstallationEnrollment
@@ -415,6 +429,9 @@ func (c *Controller) confirmNativeDiscovery(ctx context.Context, candidate targe
 	if newer || !live.matchesRecheck(enrollment, fresh) ||
 		(restartedTarget && (!proto.Equal(fresh.target, live.target) || !nativeDiscoveryIdentity(fresh, cluster))) {
 		return errTargetChanged
+	}
+	if restartedTarget {
+		restarted.confirmed = fresh
 	}
 	return ctx.Err()
 }

@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/apierror"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
@@ -36,17 +37,29 @@ func classifyControllerTargetRead(err error) error {
 type nativeDiscoveryAdvance struct {
 	candidate targetCandidate
 	confirmed snapshot
+	receipt   *kubeobserve.WorkloadCreationReceipt
 }
 
 func nativeDiscoveryAdvanceFor(candidate targetCandidate, err error) *nativeDiscoveryAdvance {
 	// The foreign native workload path can confirm the installed slot's UID
 	// against its durable generation and inventory during the new walk.
+	if progress, ok := err.(*nativePendingProgress); ok && candidate.foreign &&
+		nativePendingSummaryAdvanced(candidate.summary, progress.confirmed.target.GetTarget()) {
+		return &nativeDiscoveryAdvance{candidate: candidate, confirmed: progress.confirmed, receipt: progress.receipt}
+	}
 	var conflict *controllerTargetRevisionConflict
 	if !candidate.foreign || candidate.summary.GetMode() != activeMode ||
 		candidate.version().Generation != 1 || candidate.version().Revision <= 0 || !errors.As(err, &conflict) {
 		return nil
 	}
 	return &nativeDiscoveryAdvance{candidate: candidate, confirmed: conflict.confirmed}
+}
+
+func (a *nativeDiscoveryAdvance) validUntil(deadline time.Time) time.Time {
+	if expiry := a.confirmed.target.GetLiveWorkloadIdentity().GetExpiresAt(); expiry != nil && expiry.AsTime().Before(deadline) {
+		return expiry.AsTime()
+	}
+	return deadline
 }
 
 func (a *nativeDiscoveryAdvance) checkListing(previous, replacement []targetCandidate) error {
@@ -62,9 +75,16 @@ func (a *nativeDiscoveryAdvance) checkListing(previous, replacement []targetCand
 			(candidate.summary.GetMode() == activeMode && fresh.summary.GetMode() != activeMode) {
 			return errTargetChanged
 		}
-		if address == a.candidate.address() &&
-			(!nativeActiveRevisionAdvanced(candidate.summary, fresh.summary) ||
-				(a.confirmed.pair.Revision != 0 && fresh.version().Revision != a.confirmed.pair.Revision)) {
+		if address != a.candidate.address() {
+			continue
+		}
+		if candidate.summary.GetMode() == pendingMode {
+			if !nativePendingSummaryAdvanced(candidate.summary, fresh.summary) ||
+				!proto.Equal(fresh.summary, a.confirmed.target.GetTarget()) {
+				return errTargetChanged
+			}
+		} else if !nativeActiveRevisionAdvanced(candidate.summary, fresh.summary) ||
+			(a.confirmed.pair.Revision != 0 && fresh.version().Revision != a.confirmed.pair.Revision) {
 			return errTargetChanged
 		}
 	}
@@ -85,9 +105,9 @@ func nativeDiscoveryIdentity(target snapshot, cluster string) bool {
 	identity := target.target.GetLiveWorkloadIdentity()
 	expiry := identity.GetExpiresAt()
 	return identity != nil && len(identity.ProtoReflect().GetUnknown()) == 0 &&
-		identity.GetClusterId() == cluster && identity.GetAudience() != "" &&
+		cluster != "" && identity.GetClusterId() == cluster && identity.GetAudience() != "" &&
 		ids.IsValid(identity.GetServiceAccountId(), "sva") && ids.IsValid(identity.GetClientId(), "soc") &&
-		expiry != nil && expiry.CheckValid() == nil && time.Now().Before(expiry.AsTime())
+		expiry != nil && len(expiry.ProtoReflect().GetUnknown()) == 0 && expiry.CheckValid() == nil && time.Now().Before(expiry.AsTime())
 }
 
 // Both snapshots came from successful installation target reads. The new

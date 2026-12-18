@@ -65,7 +65,7 @@ func NewForInstallation(reader AccountReader, reporter Reporter, journal *Journa
 }
 
 func (c *Controller) readInstallationCandidate(ctx context.Context, address fenceproof.Address,
-	candidate *ioriv1.ControllerTargetSummary, allowNewerRevision bool,
+	candidate *ioriv1.ControllerTargetSummary, allowDiscoveryAdvance bool,
 ) (Enrollment, snapshot, bool, error) {
 	template := c.account.template
 	controllerID, home := c.account.installation.BoundController()
@@ -80,8 +80,10 @@ func (c *Controller) readInstallationCandidate(ctx context.Context, address fenc
 		return Enrollment{}, snapshot{}, false, err
 	}
 	current := live.target.GetTarget()
+	pendingAdvance := allowDiscoveryAdvance && nativePendingSummaryAdvanced(candidate, current)
 	if live.pair.Generation != 1 || installationHasRetirements(live.target) ||
-		(!proto.Equal(candidate, current) && !(allowNewerRevision && nativeActiveRevisionAdvanced(candidate, current))) {
+		(!proto.Equal(candidate, current) && !pendingAdvance &&
+			!(allowDiscoveryAdvance && nativeActiveRevisionAdvanced(candidate, current))) {
 		return Enrollment{}, snapshot{}, false, errTargetChanged
 	}
 	_, normalized, err := enrolledRevisionSpec(live.target, enrollment, live.mode)
@@ -100,6 +102,23 @@ func (c *Controller) readInstallationCandidate(ctx context.Context, address fenc
 	if len(components) != 1 || components[0].GetComponentId() != owner.OrdinaryWorkloadComponentID ||
 		components[0].GetRoute() != nil || (components[0].GetKind() != "web" && components[0].GetKind() != "worker") {
 		return Enrollment{}, snapshot{}, false, errInstallationEnrollment
+	}
+	if pendingAdvance {
+		// Never hand an enrollment prepared from a different LIST result to a worker.
+		progress := &nativePendingProgress{confirmed: live}
+		if live.mode == activeMode {
+			receipt, err := c.nativeDiscoveryReceipt(owner, live)
+			if err != nil {
+				return Enrollment{}, snapshot{}, false, err
+			}
+			if !nativeDiscoveryIdentity(live, receipt.Object.ClusterID) {
+				return Enrollment{}, snapshot{}, false, errTargetChanged
+			}
+			progress.receipt = &receipt
+		} else if live.target.GetLiveWorkloadIdentity() != nil {
+			return Enrollment{}, snapshot{}, false, errTargetChanged
+		}
+		return Enrollment{}, snapshot{}, false, progress
 	}
 	return enrollment, live, true, nil
 }
