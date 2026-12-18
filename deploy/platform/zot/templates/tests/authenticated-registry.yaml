@@ -1,0 +1,90 @@
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+/iori-adapter@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "Zot acceptance requires adapterImage pinned by digest" -}}
+{{- end -}}
+{{- $carrier := .Values.source.image -}}
+{{- if not (and (kindIs "string" $carrier) (regexMatch `^[^@[:space:]]+/iori/iori-launch-init@sha256:[a-f0-9]{64}$` $carrier)) -}}
+  {{- fail "Zot acceptance requires source.image pointing to the exact digest-pinned carrier" -}}
+{{- end -}}
+{{- $digest := last (splitList "@" $carrier) -}}
+{{- $labels := dict "app.kubernetes.io/name" "iori-zot-acceptance" "app.kubernetes.io/instance" .Release.Name -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: iori-zot-acceptance
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels: {{- $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: zot, app.kubernetes.io/instance: zot}
+      ports: [{protocol: TCP, port: 5000}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+{{- range $check := list (dict "name" "iori-zot-anonymous-authentication" "args" (list "kind-service-check" "zot-anonymous"))
+                          (dict "name" "iori-zot-carrier-read" "args" (list "kind-service-check" "zot-reader" $digest) "reader" true) }}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ $check.name }}
+  namespace: {{ $.Release.Namespace }}
+  labels: {{- $labels | toYaml | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 90
+  {{- if $check.reader }}
+  serviceAccountName: zot-acceptance
+  {{- end }}
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: check
+      image: {{ $image | quote }}
+      imagePullPolicy: IfNotPresent
+      args: {{ $check.args | toJson }}
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      resources:
+        requests: {cpu: 5m, memory: 16Mi}
+        limits: {cpu: 200m, memory: 64Mi}
+      volumeMounts:
+        - {name: ca, mountPath: /trust, readOnly: true}
+        {{- if $check.reader }}
+        - {name: identity, mountPath: /identity, readOnly: true}
+        {{- end }}
+  volumes:
+    - name: ca
+      configMap:
+        name: zot-ca
+        items: [{key: ca.crt, path: ca.crt}]
+    {{- if $check.reader }}
+    - name: identity
+      projected:
+        defaultMode: 0440
+        sources:
+          - serviceAccountToken:
+              audience: https://zot.prt-zot.svc.cluster.local:5000/acceptance
+              expirationSeconds: 600
+              path: token
+    {{- end }}
+{{- end }}

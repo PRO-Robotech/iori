@@ -1,0 +1,68 @@
+{{- $name := "iori-openbao-https-health" -}}
+{{- $image := .Values.adapterImage -}}
+{{- if not (and (kindIs "string" $image) (regexMatch `^[^@[:space:]]+/iori-adapter@sha256:[a-f0-9]{64}$` $image)) -}}
+  {{- fail "OpenBao acceptance requires adapterImage pinned by digest" -}}
+{{- end -}}
+{{- $labels := dict "app.kubernetes.io/name" "openbao-server-test" "app.kubernetes.io/instance" .Release.Name
+                    "app.kubernetes.io/component" "acceptance" -}}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  podSelector:
+    matchLabels: {{- $labels | toYaml | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - podSelector:
+            matchLabels: {app.kubernetes.io/name: openbao, app.kubernetes.io/instance: openbao, component: server}
+      ports: [{protocol: TCP, port: 8200}]
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: kube-system}
+          podSelector:
+            matchLabels: {k8s-app: kube-dns}
+      ports: [{protocol: UDP, port: 53}, {protocol: TCP, port: 53}]
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {{ $name }}
+  namespace: {{ .Release.Namespace }}
+  labels: {{- $labels | toYaml | nindent 4 }}
+  annotations:
+    helm.sh/hook: test
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded,hook-failed
+spec:
+  automountServiceAccountToken: false
+  enableServiceLinks: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 90
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    fsGroup: 65532
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: check
+      image: {{ $image | quote }}
+      imagePullPolicy: IfNotPresent
+      args: [kind-service-check, openbao]
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities: {drop: [ALL]}
+      resources:
+        requests: {cpu: 5m, memory: 16Mi}
+        limits: {cpu: 200m, memory: 64Mi}
+      volumeMounts:
+        - {name: ca, mountPath: /trust, readOnly: true}
+  volumes:
+    - name: ca
+      configMap:
+        name: openbao-pki
+        items: [{key: root.crt, path: ca.crt}]
