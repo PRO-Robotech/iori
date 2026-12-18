@@ -142,9 +142,12 @@ func (c *Client) getTarget(ctx context.Context, environmentID string, typedError
 	if !targetEnvironment.MatchString(environmentID) {
 		return nil, status.Error(codes.InvalidArgument, "invalid Environment ID")
 	}
+	retryEnvironment, _ := ctx.Value(managedHTTPSReadRetryKey{}).(string)
+	_, bounded := ctx.Deadline()
+	retry := bounded && retryEnvironment == environmentID
 	ctx, cancel := c.callContext(ctx)
 	defer cancel()
-	target, err := c.targets.GetTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: environmentID})
+	target, err := c.readTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: environmentID}, retry)
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
