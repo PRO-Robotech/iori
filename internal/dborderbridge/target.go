@@ -18,10 +18,55 @@ import (
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
 )
 
-// TargetReader is the bound private controller client for the installed scope.
+// TargetReader authenticates each private read as the service account and
+// Account reported by BoundController.
 type TargetReader interface {
 	BoundController() (controllerID, accountID string)
 	GetTarget(context.Context, string) (*ioriv1.ControllerTarget, error)
+}
+
+type orderTarget struct {
+	reader       TargetReader
+	scope        dborderowner.Scope
+	controllerID string
+	accountID    string
+	installation *installationWorkloadPin
+}
+
+func bindOrderTarget(reader TargetReader, scope dborderowner.Scope, controllerID, homeAccountID string,
+	workload InstallationWorkloadTarget,
+) (orderTarget, error) {
+	address := scope.Address
+	if reader == nil || !jwsv1.ValidID(controllerID) || !jwsv1.ValidID(scope.InstallationID) ||
+		!jwsv1.ValidID(address.AccountID) || !jwsv1.ValidID(address.ProjectID) ||
+		!jwsv1.ValidApplicationID(address.ApplicationID) || !jwsv1.ValidEnvironmentID(address.EnvironmentID) {
+		return orderTarget{}, dborderowner.ErrInvalid
+	}
+	target := orderTarget{reader: reader, scope: scope, controllerID: controllerID, accountID: address.AccountID}
+	if homeAccountID != "" {
+		if !jwsv1.ValidID(homeAccountID) || homeAccountID == address.AccountID {
+			return orderTarget{}, dborderowner.ErrInvalid
+		}
+		pin, err := workload.pin()
+		if err != nil {
+			return orderTarget{}, err
+		}
+		target.accountID, target.installation = homeAccountID, pin
+	} else if workload.TargetID != "" || workload.ComponentID != "" || len(workload.RequiredPlatforms) != 0 {
+		return orderTarget{}, dborderowner.ErrInvalid
+	}
+	if err := target.checkController(); err != nil {
+		return orderTarget{}, err
+	}
+	return target, nil
+}
+
+func (t orderTarget) checkController() error {
+	controller, account := t.reader.BoundController()
+	if controller != t.controllerID || account != t.accountID {
+		return dborderowner.ErrDenied
+	}
+	return nil
 }
 
 // SourceOrder is a candidate from the saved declaration. It is input to the
@@ -52,14 +97,17 @@ func sourceOrder(admission dborderowner.Admission) SourceOrder {
 
 // Discover returns immutable order candidates from the exact current target.
 func (c *Coordinator) Discover(ctx context.Context) ([]SourceOrder, error) {
-	return discoverTarget(ctx, c.config.Targets, c.config.Scope, c.config.ControllerID)
+	return c.target.discover(ctx)
 }
 
-func discoverTarget(ctx context.Context, targets TargetReader, scope dborderowner.Scope, controller string) ([]SourceOrder, error) {
-	if ctx.Err() != nil {
+func (t orderTarget) discover(ctx context.Context) ([]SourceOrder, error) {
+	if ctx == nil || ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
-	target, err := targets.GetTarget(ctx, scope.Address.EnvironmentID)
+	if err := t.checkController(); err != nil {
+		return nil, err
+	}
+	target, err := t.reader.GetTarget(ctx, t.scope.Address.EnvironmentID)
 	if ctx.Err() != nil {
 		return nil, dborderowner.ErrUnavailable
 	}
@@ -71,10 +119,15 @@ func discoverTarget(ctx context.Context, targets TargetReader, scope dborderowne
 			return nil, dborderowner.ErrUnavailable
 		}
 	}
-	return projectTarget(target, scope, "service_account:"+controller)
+	if err := t.checkController(); err != nil {
+		return nil, err
+	}
+	return projectTarget(target, t.scope, "service_account:"+t.controllerID, t.installation)
 }
 
-func projectTarget(target *ioriv1.ControllerTarget, scope dborderowner.Scope, subject string) ([]SourceOrder, error) {
+func projectTarget(target *ioriv1.ControllerTarget, scope dborderowner.Scope, subject string,
+	installation *installationWorkloadPin,
+) ([]SourceOrder, error) {
 	summary, current := target.GetTarget(), target.GetCurrent()
 	address := summary.GetAddress()
 	if target == nil || summary == nil || address == nil || scope.Address != (store.Address{
@@ -97,6 +150,9 @@ func projectTarget(target *ioriv1.ControllerTarget, scope dborderowner.Scope, su
 	if !ok || !slices.Equal(canonical, protected) || targetsDigest != target.GetProtectedTargetsDigest() {
 		return nil, dborderowner.ErrUnavailable
 	}
+	if installation != nil && !installation.matchesAssignment(target, canonical) {
+		return nil, dborderowner.ErrDenied
+	}
 	if current == nil && summary.Revision == nil {
 		return nil, nil
 	}
@@ -107,6 +163,9 @@ func projectTarget(target *ioriv1.ControllerTarget, scope dborderowner.Scope, su
 	normalized, err := spec.NormalizeV1(current.GetSpec(), current.GetNormalizationVersion())
 	if err != nil || normalized.Digest != current.GetSpecDigest() || !proto.Equal(normalized.Spec, current.GetSpec()) {
 		return nil, dborderowner.ErrUnavailable
+	}
+	if installation != nil && !installation.matchesWorkload(current, normalized) {
+		return nil, dborderowner.ErrDenied
 	}
 	orders := make([]SourceOrder, 0, len(normalized.Spec.GetDatabaseRequests()))
 	for _, order := range normalized.Spec.GetDatabaseRequests() {

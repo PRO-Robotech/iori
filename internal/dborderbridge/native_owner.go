@@ -22,17 +22,21 @@ import (
 // then binds the Kubernetes webhook, CNPG and OpenBao ports to that same
 // journal. The caller owns TLS listeners and the controller target connection.
 type NativeOwnerConfig struct {
-	Database        *pgxpool.Config
-	Registry        dborderowner.Config
-	WAL             store.WALAuthority
-	Proof           NativeProofAuthorities
-	MaxPermit       time.Duration
-	ControllerID    string
-	Targets         TargetReader
-	Admission       AdmissionAuthority
-	CNPG            NativeCNPGAuthorities
-	OpenBao         NativeOpenBaoAuthorities
-	SignPublication func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
+	Database     *pgxpool.Config
+	Registry     dborderowner.Config
+	WAL          store.WALAuthority
+	Proof        NativeProofAuthorities
+	MaxPermit    time.Duration
+	ControllerID string
+	// ControllerHomeAccountID and InstallationWorkload enable discovery from
+	// the enrolled installation controller. Registry.Scope remains the tenant.
+	ControllerHomeAccountID string
+	InstallationWorkload    InstallationWorkloadTarget
+	Targets                 TargetReader
+	Admission               AdmissionAuthority
+	CNPG                    NativeCNPGAuthorities
+	OpenBao                 NativeOpenBaoAuthorities
+	SignPublication         func(context.Context, dborderowner.NativeEffectAttestation) ([]byte, error)
 }
 
 type NativeProofAuthorities struct {
@@ -116,6 +120,9 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 		MaxPermitLifetime: config.MaxPermit, CurrentPlan: plan.CurrentPlan, VerifyPermit: proof.VerifyPermit,
 		VerifyBindingIssuance: issuance, VerifyOutcome: proof.VerifyOutcome, VerifyClose: proof.VerifyClose,
 	}
+	if _, err := config.coordinatorConfig().bindTarget(); err != nil {
+		return nil, err
+	}
 	registry, err := dborderowner.Open(ctx, config.Database, owner, config.WAL)
 	if err != nil {
 		return nil, err
@@ -126,6 +133,15 @@ func OpenNativeOwner(ctx context.Context, config NativeOwnerConfig) (*NativeOwne
 		return nil, err
 	}
 	return runtime, nil
+}
+
+func (config NativeOwnerConfig) coordinatorConfig() Config {
+	owner := config.Registry
+	return Config{
+		Scope: owner.Scope, ControllerID: config.ControllerID, ControllerHomeAccountID: config.ControllerHomeAccountID,
+		InstallationWorkload: config.InstallationWorkload, ClusterID: owner.ClusterID, NamespaceUID: owner.NamespaceUID,
+		Vault: owner.Vault, Targets: config.Targets, Admission: config.Admission,
+	}
 }
 
 func nativeProofVerifier(config NativeOwnerConfig) (*dborderproof.Verifier, error) {
@@ -183,10 +199,9 @@ func openNativeOwner(ctx context.Context, config NativeOwnerConfig, registry *db
 	if err != nil {
 		return nil, err
 	}
-	owner := config.Registry
-	coordinator, err := NewAdmittedOrderCoordinator(Config{Scope: owner.Scope, ControllerID: config.ControllerID,
-		ClusterID: owner.ClusterID, NamespaceUID: owner.NamespaceUID, Vault: owner.Vault,
-		Targets: config.Targets, Admission: config.Admission, Registry: effectsRegistry, Effects: effects})
+	coordinatorConfig := config.coordinatorConfig()
+	coordinatorConfig.Registry, coordinatorConfig.Effects = effectsRegistry, effects
+	coordinator, err := NewAdmittedOrderCoordinator(coordinatorConfig)
 	if err != nil {
 		return nil, err
 	}
