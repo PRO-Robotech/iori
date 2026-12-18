@@ -20,7 +20,7 @@ Zot chart по умолчанию указывает v2.1.21. В профиле 
 
 ## Чистый Kind
 
-В распакованном пакете [профиль узла](kind-openbao.yaml) подключает открытые параметры доверия, [конфигурацию admission](admission/admission.yaml), [настройки kubelet](node/credentials.json) и двоичные файлы той же сборки. Для закрытого OCI служебное удостоверение Pod получает ограниченный доступ к нужному репозиторию Zot. [Доступ к Zot](zot-workload-identity.md)
+В распакованном пакете [профиль узла](kind-openbao.yaml) подключает открытые параметры доверия, [настройки kubelet](node/credentials.json) и двоичные файлы той же сборки. Для закрытого OCI служебное удостоверение Pod получает ограниченный доступ к нужному репозиторию Zot. [Доступ к Zot](zot-workload-identity.md)
 
 Все действия по настройке выполняют установленные компоненты. После последнего `helm install --create-namespace --wait` разрешена только приёмка. Если релиз не запустился, исправьте пакет и повторите последовательность на новом Kind.
 
@@ -62,7 +62,7 @@ kubectl -n prt-envoy port-forward --address=127.0.0.1 service/public-gw-envoy 44
 ```sh
 export IORI_BOOTSTRAP_REGISTRY_IP=172.18.0.1
 export IORI_BOOTSTRAP_REGISTRY="${IORI_BOOTSTRAP_REGISTRY_IP}:30555"
-kind create cluster --config kind-build-registry.yaml --name iori-build-registry --wait 180s
+kind create cluster --config kind-build-registry.yaml --name iori-dev --wait 180s
 helm install --create-namespace --wait --timeout 5m cert-manager helm/cert-manager-v1.21.3.tgz -f cert-manager.yaml -n prt-cert-manager
 helm install --create-namespace --wait --timeout 5m iori-release-authority helm/release-authority -n prt-iori-release --set-string registryAddress="$IORI_BOOTSTRAP_REGISTRY_IP"
 helm install --create-namespace --wait --timeout 5m zot helm/zot-0.1.124.tgz -n prt-iori-release -f release-zot.yaml

@@ -1,10 +1,8 @@
 #!/usr/bin/env python3
 """Render the explicit installation workload profile without a cluster."""
 
-import base64
 from copy import deepcopy
 import json
-from hashlib import sha256
 from pathlib import Path
 import subprocess
 import unittest
@@ -25,8 +23,12 @@ KANAME_ORIGIN = issued.KANAME_ISSUER
 IMAGE = f"fixture.test/iori-controller@sha256:{'a' * 64}"
 REVISION = "b" * 40
 NATIVE_SERVICE = "iori-controller-native-create"
-NATIVE_SERVER_CA = "-----BEGIN CERTIFICATE-----\nU2VydmVyIENB\n-----END CERTIFICATE-----\n"
-NATIVE_CLIENT_CA = "-----BEGIN CERTIFICATE-----\nQ2xpZW50IENB\n-----END CERTIFICATE-----\n"
+NATIVE_CERTIFICATE = "tls-iori-controller-admission-server"
+NATIVE_LISTEN = {
+    "address": ":9444",
+    "certificateFile": f"{MATERIAL}/native-admission.crt",
+    "keyFile": f"{MATERIAL}/native-admission.key",
+}
 NATIVE_VALUES = {"apiServerCIDR": "192.0.2.9/32"}
 
 
@@ -75,10 +77,6 @@ CONFIG = {
 }
 
 
-ISSUED_NATIVE_VALUES = {**NATIVE_VALUES, "caBundleFile": "native-admission-server-ca.crt",
-                        "clientCASha256": sha256(NATIVE_CLIENT_CA.encode()).hexdigest()}
-
-
 class InstallationWorkloadTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -105,7 +103,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         return next(doc for doc in resources.get("ConfigMaps", [resources["ConfigMap"]]) if doc["metadata"]["name"] == name)
 
     def render(self, config, error=None, materials=None, native_values=None, workload_journal=False, runtime_class=None,
-               external=None):
+               external=None, release="iori"):
         material_files = dict(materials or {})
         material_files["config.json"] = json.dumps(config)
         values = {
@@ -129,7 +127,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         if runtime_class is not None:
             values["nativeWorkloadRuntimeClass"] = runtime_class
         result = subprocess.run([
-            "helm", "template", "iori", str(self.chart), "--namespace", NAMESPACE, "--values", "-",
+            "helm", "template", release, str(self.chart), "--namespace", NAMESPACE, "--values", "-",
             "--show-only", "templates/assignment-controller.yaml", "--skip-crds",
             "--disable-openapi-validation", "--dry-run=server", "--kubeconfig", str(self.kubeconfig),
         ], input=json.dumps(values), capture_output=True, text=True, check=False, timeout=15)
@@ -152,13 +150,7 @@ class InstallationWorkloadTests(unittest.TestCase):
     @staticmethod
     def native_config():
         config = deepcopy(CONFIG)
-        config["accountTemplate"]["installationWorkload"]["nativeAdmission"] = {
-            "listen": {
-                "address": ":9444", "certificateFile": f"{MATERIAL}/native-admission.crt",
-                "keyFile": f"{MATERIAL}/native-admission.key", "clientCAFile": f"{MATERIAL}/kube-apiserver-client-ca.crt",
-            },
-            "callerUri": issued.APISERVER_CALLER,
-        }
+        config["accountTemplate"]["installationWorkload"]["nativeAdmission"] = {"listen": dict(NATIVE_LISTEN)}
         return config
 
     def material(self, docs):
@@ -213,7 +205,7 @@ class InstallationWorkloadTests(unittest.TestCase):
 
     def test_native_create_webhook_has_exact_transport_and_scope(self):
         config = self.native_config()
-        rendered = self.render(config, native_values=ISSUED_NATIVE_VALUES)
+        rendered = self.render(config, native_values=NATIVE_VALUES, release="iori-controller")
         service = rendered["Service"]
         self.assertEqual(service["metadata"]["name"], NATIVE_SERVICE)
         self.assertEqual(service["metadata"]["namespace"], NAMESPACE)
@@ -231,7 +223,10 @@ class InstallationWorkloadTests(unittest.TestCase):
             "from": [{"ipBlock": {"cidr": NATIVE_VALUES["apiServerCIDR"]}}],
             "ports": [{"protocol": "TCP", "port": 9444}],
         }])
-        webhook, update = rendered["ValidatingWebhookConfiguration"]["webhooks"]
+        validating = rendered["ValidatingWebhookConfiguration"]
+        self.assertEqual(validating["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
+                         f"{NAMESPACE}/{NATIVE_CERTIFICATE}")
+        webhook, update = validating["webhooks"]
         self.assertEqual(webhook["name"], "native-create.iori.pro-robotech.io")
         self.assertEqual(webhook["failurePolicy"], "Fail")
         self.assertEqual(webhook["matchPolicy"], "Exact")
@@ -260,7 +255,17 @@ class InstallationWorkloadTests(unittest.TestCase):
         self.assertEqual(client_config["service"], {
             "name": NATIVE_SERVICE, "namespace": NAMESPACE, "port": 443, "path": "/validate/native-create",
         })
-        self.assertEqual(base64.b64decode(client_config["caBundle"]), NATIVE_SERVER_CA.encode())
+        self.assertEqual(set(client_config), {"service"})
+        material_mount, = [mount for mount in controller["volumeMounts"] if mount["name"] == "material"]
+        self.assertEqual(material_mount, {"name": "material", "mountPath": MATERIAL, "readOnly": True})
+        volume = next(v for v in deployment["template"]["spec"]["volumes"] if v["name"] == "material")
+        server, = [source["secret"] for source in volume["projected"]["sources"]
+                   if source.get("secret", {}).get("name") == NATIVE_CERTIFICATE]
+        self.assertEqual(server["items"], [
+            {"key": "tls.crt", "path": "native-admission.crt"},
+            {"key": "tls.key", "path": "native-admission.key"},
+        ])
+        self.assertNotIn("Certificate", rendered)
         self.assertEqual(update, {
             **{key: webhook[key] for key in ("admissionReviewVersions", "failurePolicy", "matchPolicy", "timeoutSeconds")},
             "name": "native-update.iori.pro-robotech.io",
@@ -296,15 +301,25 @@ class InstallationWorkloadTests(unittest.TestCase):
 
     def test_native_create_webhook_rejects_incomplete_or_broad_transport(self):
         config = self.native_config()
-        self.render(config, error="requires apiServerCIDR and caBundleFile")
-        self.render(CONFIG, native_values=ISSUED_NATIVE_VALUES,
+        self.render(config, error="requires only apiServerCIDR")
+        self.render(CONFIG, native_values=NATIVE_VALUES,
                     error="requires installationWorkload.nativeAdmission in config.json")
-        self.render(config, native_values={**ISSUED_NATIVE_VALUES, "apiServerCIDR": "192.0.2.0/24"},
+        self.render(config, native_values={**NATIVE_VALUES, "apiServerCIDR": "192.0.2.0/24"},
                     error="must be an exact API server host CIDR")
 
-        config["accountTemplate"]["installationWorkload"]["nativeAdmission"]["callerUri"] = "spiffe://fixture.test/*"
-        self.render(config, native_values=ISSUED_NATIVE_VALUES,
-                    error="requires the immutable iori-controller-apiserver-trust receipt")
+    def test_native_create_webhook_rejects_removed_transport_fields(self):
+        for name, value in (("caBundleFile", "ca.crt"), ("clientCASha256", "a" * 64)):
+            with self.subTest(name=name):
+                self.render(self.native_config(), native_values={**NATIVE_VALUES, name: value},
+                            error="requires only apiServerCIDR")
+
+        config = self.native_config()
+        native = config["accountTemplate"]["installationWorkload"]["nativeAdmission"]
+        native["callerUri"] = "spiffe://fixture.test/kubernetes/apiserver"
+        self.render(config, native_values=NATIVE_VALUES, error="supports only the server TLS listener")
+        del native["callerUri"]
+        native["listen"]["clientCAFile"] = f"{MATERIAL}/ca.crt"
+        self.render(config, native_values=NATIVE_VALUES, error="requires only address, certificateFile and keyFile")
 
     def test_federated_profile_requires_separate_installed_key_set_trust(self):
         config = deepcopy(CONFIG)
@@ -322,21 +337,17 @@ class InstallationWorkloadTests(unittest.TestCase):
         federation["tokenKeys"] = []
         self.render(config, error="requires the Kaname JWKS peer")
 
-    def test_native_create_webhook_rejects_shared_or_private_ca_material(self):
-        config = self.native_config()
-        trust = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/bao-certificates-trust"]["data"]
-        trust["native-admission-server.ca.crt"] = NATIVE_CLIENT_CA
-        self.render(config, native_values=ISSUED_NATIVE_VALUES,
-                    error="server caBundle cannot include a client CA certificate")
-        trust["native-admission-server.ca.crt"] = NATIVE_SERVER_CA + (
-            "-----BEGIN PRIVATE KEY-----\nRml4dHVyZQ==\n-----END PRIVATE KEY-----\n"
-        )
-        self.render(config, native_values=ISSUED_NATIVE_VALUES,
-                    error="requires public issuer CA")
+    def test_native_create_webhook_uses_only_projected_server_tls_paths(self):
+        for name in ("certificateFile", "keyFile"):
+            with self.subTest(name=name):
+                config = self.native_config()
+                listen = config["accountTemplate"]["installationWorkload"]["nativeAdmission"]["listen"]
+                listen[name] = f"{MATERIAL}/other-file"
+                self.render(config, native_values=NATIVE_VALUES, error="requires the projected server certificate and key")
 
     def test_native_workload_uses_the_installed_cnpg_journal(self):
         config = self.native_config()
-        options = {"native_values": ISSUED_NATIVE_VALUES}
+        options = {"native_values": NATIVE_VALUES}
         default = self.render(config, **options)
         rendered = self.render(config, workload_journal=True, **options)
         self.assertNotEqual(self.material(rendered)["metadata"]["name"], self.material(default)["metadata"]["name"])
@@ -372,7 +383,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         config = self.native_config()
         owner = config["accountTemplate"]["owners"][0]["embeddedWorkload"]
         owner["render"] = {"readOnlyRootFilesystem": True}
-        options = {"native_values": ISSUED_NATIVE_VALUES}
+        options = {"native_values": NATIVE_VALUES}
         runtime_class = {"name": "iori-native-workload", "handler": "runc"}
         previous = self.render(config, **options)
         rendered = self.render(config, runtime_class=runtime_class, **options)
@@ -410,7 +421,7 @@ class InstallationWorkloadTests(unittest.TestCase):
         embedded["localPlan"] = {"profileId": "workload-profile", "material": {
             "clusterId": "cluster-fixture", "kubernetes": reader,
         }}
-        inputs = {"native_values": ISSUED_NATIVE_VALUES, "workload_journal": True}
+        inputs = {"native_values": NATIVE_VALUES, "workload_journal": True}
         self.render(config, materials={"plan-material-reader": "scoped reader credential"},
                     **inputs, error="config.json only")
         for path in (f"{MATERIAL}/plan-material-reader", f"{MATERIAL}/absent", None):
@@ -439,7 +450,7 @@ class InstallationWorkloadTests(unittest.TestCase):
             "policyOwner": issued.peer(f"https://iori-vault-projection-proof.{NAMESPACE}.svc.cluster.local:443",
                                        "spiffe://iori-kind.local/owners/iori-proxy", "controller-plan-policy"),
         }
-        preparation_inputs = {"native_values": ISSUED_NATIVE_VALUES}
+        preparation_inputs = {"native_values": NATIVE_VALUES}
         embedded["render"] = {"readOnlyRootFilesystem": True}
         self.render(config, workload_journal=True, **preparation_inputs,
                     error="localPlan preparation requires nativeWorkloadRuntimeClass")
@@ -488,6 +499,12 @@ class InstallationWorkloadTests(unittest.TestCase):
         })
         self.assertIn({"apiGroups": ["apps"], "resources": ["replicasets"], "verbs": ["get"]},
                       rendered["ClusterRole"]["rules"])
+        for kind in ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"):
+            webhook = rendered[kind]
+            self.assertEqual(webhook["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
+                             f"{NAMESPACE}/{NATIVE_CERTIFICATE}")
+            for hook in webhook["webhooks"]:
+                self.assertNotIn("caBundle", hook["clientConfig"])
         mutate_pod, = rendered["MutatingWebhookConfiguration"]["webhooks"]
         self.assertEqual(mutate_pod["clientConfig"], {
             **create["clientConfig"],
@@ -584,7 +601,7 @@ class InstallationWorkloadTests(unittest.TestCase):
     def test_remote_plan_rejects_wrong_trust_and_reused_service_credential(self):
         self.render(CONFIG, external={}, error="externalPeerTrust.planOwner requires a public ConfigMap")
         trust = self.server.documents[f"/api/v1/namespaces/{NAMESPACE}/configmaps/fixture-plan-owner-trust"]
-        trust["data"]["ca.crt"] = NATIVE_SERVER_CA
+        trust["data"]["ca.crt"] = issued.SERVER_CA
         self.render(CONFIG, error="requires the installed immutable ConfigMap and matching public ca.crt")
         trust["data"]["ca.crt"] = issued.EXTERNAL_CA
         config = deepcopy(CONFIG)

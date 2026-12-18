@@ -179,21 +179,7 @@
       {{- $_ := set $leaves $leaf $proxyClientLeaf -}}
     {{- end -}}
   {{- end -}}
-  {{- with $workload.nativeAdmission -}}
-    {{- $admission := $profile.nativeAdmission | default dict -}}
-    {{- if not $admission -}}
-      {{- fail "assignmentController.nativeAdmission requires apiServerCIDR and caBundleFile" -}}
-    {{- end -}}
-    {{- $ca := include "iori.assignmentBaoAdmissionTrust" (dict "root" $root "sha" (get $admission "clientCASha256")
-          "caller" .callerUri) -}}
-    {{- if not (and (eq $admission.caBundleFile "native-admission-server-ca.crt")
-                     (eq .listen.certificateFile (printf "%snative-admission.crt" $prefix))
-                     (eq .listen.keyFile (printf "%snative-admission.key" $prefix))
-                     (eq .listen.clientCAFile (printf "%skube-apiserver-client-ca.crt" $prefix))) -}}
-      {{- fail "OpenBao assignmentController nativeAdmission requires the issued listener and exact kube-apiserver client CA paths" -}}
-    {{- end -}}
-    {{- $_ := set $public "kube-apiserver-client-ca.crt" $ca -}}
-    {{- $_ := set $authorities "native-admission-server-ca.crt" "native-admission-server" -}}
+  {{- if hasKey $workload "nativeAdmission" -}}
     {{- $_ := set $leaves "native-admission" "native-admission" -}}
   {{- end -}}
 {{- end -}}
@@ -307,37 +293,6 @@
   {{- $_ := set $files $path $pem -}}
 {{- end -}}
 {{- $files | mustToJson -}}
-{{- end -}}
-
-{{- define "iori.assignmentBaoAdmissionTrust" -}}
-{{- $name := "iori-controller-apiserver-trust" -}}
-{{- $receipt := lookup "v1" "ConfigMap" .root.Release.Namespace $name | default dict -}}
-{{- $meta := $receipt.metadata | default dict -}}
-{{- $data := $receipt.data | default dict -}}
-{{- $ca := get $data "ca.crt" -}}
-{{- if not (and $receipt.immutable (eq $meta.name $name) (eq $meta.namespace .root.Release.Namespace)
-                 (not $meta.deletionTimestamp) (empty $meta.ownerReferences) (empty $receipt.binaryData) (eq (len $data) 2)
-                 (eq (get $data "callerUri") .caller)
-                 (or (not (hasKey . "sha")) (and (regexMatch `^[a-f0-9]{64}$` .sha) (eq ($ca | sha256sum) .sha)))
-                 (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$` $ca)) -}}
-  {{- fail "OpenBao assignmentController nativeAdmission requires the immutable iori-controller-apiserver-trust receipt with pinned ca.crt and callerUri" -}}
-{{- end -}}
-{{- if (get (.root.Values.kindApplication | default dict) "enabled") -}}
-  {{- $annotations := $meta.annotations | default dict -}}
-  {{- if not (and (eq $receipt.apiVersion "v1") (eq $receipt.kind "ConfigMap")
-                   $meta.uid $meta.resourceVersion (kindIs "bool" $receipt.immutable)
-                   (eq .caller "spiffe://iori-kind.local/kubernetes/kube-apiserver")
-                   (eq (get ($meta.labels | default dict) "app.kubernetes.io/managed-by") "Helm")
-                   (eq (get $annotations "meta.helm.sh/release-name") "bao-certificates")
-                   (eq (get $annotations "meta.helm.sh/release-namespace") .root.Release.Namespace)) -}}
-    {{- fail "Kind native admission requires the Helm-owned iori-controller-apiserver-trust record and exact kube-apiserver SPIFFE URI" -}}
-  {{- end -}}
-  {{- $trust := include "iori.assignmentBaoTrust" (dict "root" .root "authorities" (dict "ca.crt" "native-admission-client")) | mustFromJson -}}
-  {{- if ne (get $trust "ca.crt") $ca -}}
-    {{- fail "Kind native admission client CA differs from native-admission-client.ca.crt in bao-certificates-trust" -}}
-  {{- end -}}
-{{- end -}}
-{{- $ca -}}
 {{- end -}}
 
 {{- define "iori.assignmentBaoJournal" -}}

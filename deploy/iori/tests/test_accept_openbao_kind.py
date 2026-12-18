@@ -5,6 +5,7 @@
 
 from contextlib import ExitStack, nullcontext, redirect_stderr, redirect_stdout
 from copy import deepcopy
+import base64
 import io
 import json
 import os
@@ -57,6 +58,80 @@ def installed_profile():
         "tls-openbao-bootstrap-server", commonName=listener["commonName"], dnsNames=listener["dns"],
         secretName=listener["secretName"], usages=["digital signature", "server auth"])
     return items
+
+
+class AdmissionTransportTest(unittest.TestCase):
+    def setUp(self):
+        self.root = "-----BEGIN CERTIFICATE-----\ncm9vdA==\n-----END CERTIFICATE-----\n"
+        self.name = "iori-controller-native-create"
+        self.source = "prt-iori/tls-iori-controller-admission-server"
+        self.configs = []
+        for kind, paths in (
+            ("MutatingWebhookConfiguration", ["/mutate"]),
+            ("ValidatingWebhookConfiguration", ["/validate", "/validate/native-create",
+                                                  "/validate/native-update", "/validate/native-material-create"]),
+        ):
+            self.configs.append({
+                "kind": kind, "metadata": {"name": self.name, "annotations": {
+                    "cert-manager.io/inject-ca-from": self.source}},
+                "webhooks": [{"failurePolicy": "Fail", "clientConfig": {
+                    "service": {"name": self.name, "namespace": "prt-iori", "port": 443, "path": path},
+                    "caBundle": base64.b64encode(self.root.encode()).decode()}} for path in paths],
+            })
+
+    def test_requires_injected_root_and_exact_service_for_each_path(self):
+        acceptance.verify_admission_bundles(self.configs, self.root)
+        for mutation in (
+            lambda c: c[0]["metadata"]["annotations"].clear(),
+            lambda c: c[1]["metadata"]["annotations"].update({"cert-manager.io/inject-ca-from": "wrong/issuer"}),
+            lambda c: c[1]["metadata"]["annotations"].update({"cert-manager.io/inject-ca-from-secret": self.source}),
+            lambda c: c[1]["webhooks"].pop(),
+            lambda c: c[1]["webhooks"].append(c[1]["webhooks"][0]),
+            lambda c: c[1]["webhooks"][0].update(failurePolicy="Ignore"),
+            lambda c: c[0]["webhooks"][0]["clientConfig"].update(url="https://other.invalid"),
+            lambda c: c[1]["webhooks"][0]["clientConfig"]["service"].update(namespace="wrong"),
+            lambda c: c[1]["webhooks"][2]["clientConfig"]["service"].update(path="/validate"),
+            lambda c: c[1]["webhooks"][1]["clientConfig"].pop("caBundle"),
+            lambda c: c[0]["webhooks"][0]["clientConfig"].update(caBundle="!"),
+            lambda c: c[1]["webhooks"][-1]["clientConfig"].update(caBundle="Zm9v"),
+            lambda c: c[0]["webhooks"][0]["clientConfig"].update(
+                caBundle=base64.b64encode((self.root * 2).encode()).decode()),
+        ):
+            altered = deepcopy(self.configs)
+            mutation(altered)
+            with self.subTest(mutation=mutation), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_admission_bundles(altered, self.root)
+
+    def test_controller_policy_limits_ingress_to_the_node_and_admission_port(self):
+        labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
+        policy = {"podSelector": {"matchLabels": labels}, "policyTypes": ["Ingress", "Egress"],
+                  "ingress": [{"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+                               "ports": [{"protocol": "TCP", "port": 9444}]}]}
+        acceptance.verify_admission_network(policy)
+        for change in (
+            lambda p: p.update(podSelector={}),
+            lambda p: p["ingress"][0]["from"][0]["ipBlock"].update(cidr="10.244.0.0/16"),
+            lambda p: p["ingress"][0]["ports"][0].update(port=443),
+            lambda p: p["ingress"].append({}),
+        ):
+            altered = deepcopy(policy)
+            change(altered)
+            with self.subTest(change=change), self.assertRaises(acceptance.AcceptanceFailure):
+                acceptance.verify_admission_network(altered)
+
+    def test_apiserver_has_no_iori_client_configuration(self):
+        pod = {"spec": {"containers": [{"name": "kube-apiserver", "command": ["kube-apiserver"]}]}}
+        acceptance.verify_admission_control_plane([pod], [])
+        for flag in ("--admission-control-config-file=/etc/old", "--service-account-jwks-uri=https://override"):
+            with self.subTest(flag=flag), self.assertRaises(acceptance.AcceptanceFailure):
+                altered = deepcopy(pod)
+                altered["spec"]["containers"][0]["args"] = [flag]
+                acceptance.verify_admission_control_plane([altered], [])
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_admission_control_plane([pod], [{"metadata": {"name": "iori-kind-admission-client"}}])
+        pod["spec"]["volumes"] = [{"hostPath": {"path": "/run/iori-native-admission"}}]
+        with self.assertRaises(acceptance.AcceptanceFailure):
+            acceptance.verify_admission_control_plane([pod], [])
 
 
 class CertificateInventoryTest(unittest.TestCase):
@@ -1619,6 +1694,7 @@ class AcceptanceInputTest(unittest.TestCase):
             redirect_stdout(io.StringIO()),
             patch.object(acceptance, "output", checks.output),
             patch.object(acceptance, "verify_installed_certificates", checks.certificates),
+            patch.object(acceptance, "verify_admission_transport", checks.admission),
             patch.object(acceptance, "port_forward", checks.forward),
         ):
             runner.run(*args)
@@ -1631,6 +1707,7 @@ class AcceptanceInputTest(unittest.TestCase):
               for ns, name, *_ in acceptance.INSTALL_JOBS),
             call.output(*kubectl, "get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A", "-o", "json"),
             call.certificates([]),
+            call.admission(runner),
             call.forward(kubectl, "prt-iori", "pod/iori-admin-0", 17240),
             call.forward(kubectl, "prt-iori", "pod/iori-admin-0", callback, callback),
             call.forward(kubectl, "prt-envoy", "svc/public-gw-envoy", 443),

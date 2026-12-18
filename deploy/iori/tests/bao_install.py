@@ -20,7 +20,7 @@ import proxy as fixture
 from bao_materials import SIGNING_PIN_ROLES, WAL_PIN_ROLES
 from proxy import KANAME, OPENBAO, PROJECTION_RECEIPT as PROFILE, projection_jwt_inputs
 from cnpg_mtls import CNPGMutualTLS, PREREQUISITES, RELEASE as POSTGRES
-from controller_installation_workload import NATIVE_CLIENT_CA, NATIVE_SERVER_CA
+from controller_installation_workload import NATIVE_CERTIFICATE, NATIVE_LISTEN, NATIVE_SERVICE
 from cold_install_values import OPENBAO_CA, install_openbao_ca
 
 
@@ -34,7 +34,9 @@ OPENBAO_NAMESPACE = "prt-openbao"
 OPENBAO_IMAGE = fixture.KIND_OPENBAO_IMAGE
 KANAME_IMAGE = "registry.kind/iori/kaname@sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef"
 KUBE_ISSUER = "https://kubernetes.default.svc.cluster.local"
-ADMISSION_CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
+KUBE_SLICE = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
+API_BACKEND = "172.19.0.2"
+API_ORIGIN = f"https://{API_BACKEND}:6443"
 DORMANT_IMAGE = "registry.k8s.io/pause@sha256:278fb9dbcca9518083ad1e11276933a2e96f23de604a3a08cc3c80002767d24c"
 CONTROLLER = "openbao-authorization-controller"
 PURPOSES = ("primary", "vault", "registration")
@@ -127,6 +129,13 @@ class BaoInstallTests(CNPGMutualTLS):
             ("validatingwebhookconfigurations", "ValidatingWebhookConfiguration", False),
         ])
         self.server.documents[f"/apis/{group}"]["resources"].extend(webhooks["resources"])
+        discovery = {"groupVersion": "discovery.k8s.io/v1", "version": "v1"}
+        self.server.documents["/apis"]["groups"].append({
+            "name": "discovery.k8s.io", "versions": [discovery], "preferredVersion": discovery,
+        })
+        self.server.documents["/apis/discovery.k8s.io/v1"] = fixture.discovery(
+            "discovery.k8s.io/v1", [("endpointslices", "EndpointSlice", True)],
+        )
 
     def public_map(self, namespace, name, release, data, annotations=None):
         self.add_installed_resource("ConfigMap", {
@@ -153,7 +162,7 @@ class BaoInstallTests(CNPGMutualTLS):
             "initial-federation.json": federation, "initial-federation.sha256": sha256(federation.encode()).hexdigest(),
             "signer.kid": "fixture-control-plane",
         })
-        api = {"version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": "10.244.0.1",
+        api = {"version": 1, "apiServiceIp": "10.96.0.1", "apiEndpointIp": API_BACKEND,
                "apiEndpointPort": 6443, "federation": selection}
         self.public_map(KANAME_NAMESPACE, "iori-kind-identity-config", "iori-kind-identity", {"config.json": json.dumps(api)})
         self.public_map(KANAME_NAMESPACE, "kaname-publication-owner", "kaname", {"initial-federation.json": federation})
@@ -162,6 +171,13 @@ class BaoInstallTests(CNPGMutualTLS):
             "spec": {"type": "ClusterIP", "clusterIP": api["apiServiceIp"],
                      "ports": [{"name": "https", "port": 443, "targetPort": 6443, "protocol": "TCP"}]},
         }, None)
+        self.server.documents[KUBE_SLICE] = {
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice", "addressType": "IPv4",
+            "metadata": {"namespace": "default", "name": "kubernetes",
+                         "labels": {"kubernetes.io/service-name": "kubernetes"}},
+            "ports": [{"name": "https", "protocol": "TCP", "port": 6443}],
+            "endpoints": [{"addresses": [API_BACKEND], "conditions": {"ready": True}}],
+        }
         self.add_installed_resource("Service", {
             "apiVersion": "v1", "kind": "Service", "metadata": public_metadata("prt-envoy", "public-gw-envoy"),
             "spec": {"type": "ClusterIP", "clusterIP": "10.96.51.17", "selector": {
@@ -209,9 +225,6 @@ class BaoInstallTests(CNPGMutualTLS):
                 "iori-postgres.anchor", "projection-client.ca", "proof-client.ca", "workload-observer-client.ca",
                 "workload-readback-client.ca",
             )
-        } | {"native-admission-server.ca.crt": NATIVE_SERVER_CA, "native-admission-client.ca.crt": NATIVE_CLIENT_CA})
-        self.public_map(NAMESPACE, "iori-controller-apiserver-trust", "bao-certificates", {
-            "ca.crt": NATIVE_CLIENT_CA, "callerUri": ADMISSION_CALLER,
         })
         self.public_map(NAMESPACE, "iori-certificates-public", "bao-certificates", {
             **{role + ".spki.sha256": sha256(role.encode()).hexdigest() for role in WAL_PIN_ROLES},
@@ -295,11 +308,11 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertFalse([path for path in self.server.requests if "secrets" in path.split("/")])
         self.assertTrue({
             "/api/v1/namespaces/default/services/kubernetes",
+            KUBE_SLICE,
             "/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity",
             "/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity-config",
             "/api/v1/namespaces/prt-kaname/configmaps/kaname-publication-owner",
             "/api/v1/namespaces/prt-kaname/configmaps/kaname-publication-receipt",
-            "/api/v1/namespaces/prt-iori/configmaps/iori-controller-apiserver-trust",
         }.issubset(self.server.requests))
         for (kind, name), resource in docs.items():
             if kind == "ConfigMap":
@@ -371,7 +384,7 @@ class BaoInstallTests(CNPGMutualTLS):
             self.assertNotIn("helm.sh/hook", job["metadata"].get("annotations", {}))
             self.assertEqual(job["spec"]["template"]["spec"]["serviceAccountName"], "iori-oauth-initializer")
             self.assertEqual(pod(docs, "Job", name)["initContainers"][0]["args"],
-                             ["wait-platform-key-consumer", "prt-iori", "https://10.244.0.1:6443"])
+                             ["wait-platform-key-consumer", "prt-iori", API_ORIGIN])
             oauth_agent, = [item for item in pod(docs, "Job", name)["initContainers"] if item["name"] == "openbao-agent"]
             self.assertEqual(oauth_agent["image"], OPENBAO_IMAGE)
             self.assertFalse(docs["ConfigMap", receipt].get("data"))
@@ -389,10 +402,10 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertEqual(agent["image"], OPENBAO_IMAGE)
         self.assertEqual(auditor["serviceAccountName"], CONTROLLER)
         controller, = auditor["containers"]
-        self.assertEqual(controller["args"], [CONTROLLER, "https://10.244.0.1:6443"])
+        self.assertEqual(controller["args"], [CONTROLLER, API_ORIGIN])
         api_routes = [rule for rule in docs["NetworkPolicy", CONTROLLER]["spec"]["egress"]
                       if any("ipBlock" in target for target in rule["to"])]
-        self.assertEqual(api_routes, [{"to": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+        self.assertEqual(api_routes, [{"to": [{"ipBlock": {"cidr": f"{API_BACKEND}/32"}}],
                                       "ports": [{"protocol": "TCP", "port": 6443}]}])
         self.assertEqual(volumes(auditor)["agent-auth"]["projected"]["sources"], [
             {"serviceAccountToken": {"audience": f"iori://kind/{CONTROLLER}", "expirationSeconds": 600, "path": "token"}},
@@ -633,14 +646,13 @@ class BaoInstallTests(CNPGMutualTLS):
         material_source = volumes(assignment)["material"]["projected"]["sources"][0]["configMap"]["name"]
         material = docs["ConfigMap", material_source]
         self.assertTrue(material["immutable"])
-        self.assertEqual(material["data"]["kube-apiserver-client-ca.crt"], NATIVE_CLIENT_CA)
         config = json.loads(material["data"]["config.json"])
         self.assertNotIn("coldStart", config)
         account = config["accountTemplate"]
         self.assertTrue(account["installationProjects"])
         workload = account["installationWorkload"]
         self.assertEqual(workload["dormantImage"], DORMANT_IMAGE)
-        self.assertEqual(workload["nativeAdmission"]["callerUri"], ADMISSION_CALLER)
+        self.assertEqual(workload["nativeAdmission"], {"listen": NATIVE_LISTEN})
         embedded = account["owners"][0]["embeddedWorkload"]
         api_profile = json.loads(public_api["data"]["config.json"])["vaultProjectionAuthority"]["nativeWorkloads"]
         self.assertEqual(embedded["localPlan"]["preparation"]["profileDigest"], api_profile["profileDigest"])
@@ -656,27 +668,36 @@ class BaoInstallTests(CNPGMutualTLS):
         self.assertIn("postgresql://iori_workload_fence@iori-postgres-rw.prt-iori.svc:5432/iori?", connections["dsn"])
         self.assertIn("postgresql://iori_workload_plan@iori-postgres-rw.prt-iori.svc:5432/iori?", connections["plan.dsn"])
 
-        listener = docs["Service", "iori-controller-native-create"]["spec"]
+        listener = docs["Service", NATIVE_SERVICE]["spec"]
         self.assertTrue(listener["publishNotReadyAddresses"])
         for kind in ("ValidatingWebhookConfiguration", "MutatingWebhookConfiguration"):
-            hooks = docs[kind, "iori-controller-native-create"]["webhooks"]
-            self.assertTrue(hooks)
-            for hook in hooks:
+            webhook = docs[kind, NATIVE_SERVICE]
+            self.assertEqual(webhook["metadata"]["annotations"]["cert-manager.io/inject-ca-from"],
+                             f"{NAMESPACE}/{NATIVE_CERTIFICATE}")
+            self.assertTrue(webhook["webhooks"])
+            for hook in webhook["webhooks"]:
                 self.assertEqual(hook["failurePolicy"], "Fail")
-                self.assertEqual(b64decode(hook["clientConfig"]["caBundle"]), NATIVE_SERVER_CA.encode())
+                self.assertEqual(set(hook["clientConfig"]), {"service"})
         network = docs["NetworkPolicy", "iori-controller"]["spec"]
         self.assertEqual(network["ingress"], [{
             "from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}], "ports": [{"protocol": "TCP", "port": 9444}],
         }])
-        self.assertIn({
-            "to": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+        api_routes = [rule for rule in network["egress"] if any("ipBlock" in target for target in rule["to"])]
+        self.assertEqual(api_routes, [{
+            "to": [{"ipBlock": {"cidr": f"{API_BACKEND}/32"}}],
             "ports": [{"protocol": "TCP", "port": 6443}],
-        }, network["egress"])
+        }])
         self.assertIn({
             "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-zot"}},
                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "zot", "app.kubernetes.io/instance": "zot"}}}],
             "ports": [{"protocol": "TCP", "port": 5000}],
         }, network["egress"])
+
+    def test_kind_rejects_api_publication_when_the_live_backend_changes(self):
+        values = self.prepare_kind_application()
+        self.server.documents[KUBE_SLICE]["endpoints"][0]["addresses"] = ["172.20.0.3"]
+        self.render(values, release="iori", base_values=VALUES,
+                    expected="unexpected Kind API service, endpoint, or federation binding")
 
     def test_kind_rejects_unsealed_or_inconsistent_carrier_records(self):
         self.ready_database()
@@ -759,19 +780,6 @@ class BaoInstallTests(CNPGMutualTLS):
                     "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION,
                                         "images": IMAGES, "kanameImage": KANAME_IMAGE},
                 }, release="iori", base_values=VALUES, expected=reason)
-
-    def test_kind_rejects_native_admission_client_ca_mismatch(self):
-        self.ready_database()
-        self.install_public_identity()
-        self.install_kaname()
-        self.install_public_trust()
-        path = "/api/v1/namespaces/prt-iori/configmaps/iori-controller-apiserver-trust"
-        self.server.documents[path]["data"]["ca.crt"] = NATIVE_SERVER_CA
-        self.render({
-            "walAdmission": {"enabled": False}, "postgresql": {"enabled": False},
-            "kindApplication": {"enabled": True, "sourceRevision": fixture.REVISION, "images": IMAGES, "kanameImage": KANAME_IMAGE},
-        }, release="iori", base_values=VALUES,
-           expected="Kind native admission client CA differs from native-admission-client.ca.crt")
 
 
 def load_tests(loader, _tests, _pattern):

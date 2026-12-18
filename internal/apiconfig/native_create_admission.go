@@ -13,12 +13,10 @@ import (
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
 	"github.com/PRO-Robotech/iori/internal/nativeadmission"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 type assignmentNativeCreateAdmission struct {
-	Listen    ControllerListener `json:"listen"`
-	CallerURI string             `json:"callerUri"`
+	Listen HTTPSListener `json:"listen"`
 }
 
 func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg assignmentControllerConfig,
@@ -28,11 +26,11 @@ func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg a
 		return nil, nil
 	}
 	profile := w.config.NativeAdmission
-	if !ownerhttp.ValidPeerURI(profile.CallerURI) || w.updates == nil {
-		return nil, errors.New("native workload admission requires an exact kube-apiserver peer URI and controller dispatch registry")
+	if w.updates == nil {
+		return nil, errors.New("native workload admission requires a controller dispatch registry")
 	}
 	const admissionTimeout = 3 * time.Second
-	server, err := ownerListener(profile.Listen, "native workload admission", admissionTimeout)
+	server, err := admissionListener(profile.Listen, "native workload admission", admissionTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -121,6 +119,6 @@ func (w *loadedAssignmentInstallationWorkload) openNativeWorkloadAdmission(cfg a
 		handler = mountEffectReaderPath(handler, launchadmission.MutatePath, launch)
 		handler = mountEffectReaderPath(handler, launchadmission.ValidatePath, withDeploymentPodApproval(launch))
 	}
-	server.Handler = kubeAPIServerAdmission(profile.CallerURI, handler)
+	server.Handler = handler
 	return server, nil
 }

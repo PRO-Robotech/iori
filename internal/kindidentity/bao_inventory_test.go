@@ -91,7 +91,7 @@ func TestBaoChartMatchesSigningRoles(t *testing.T) {
 	}
 	authorities := kindPKIAuthorities()
 	for ns, profile := range inventory {
-		if slices.Contains(profile.PeerTrust, "native-admission-client") != (ns == "prt-iori") {
+		if slices.Contains(profile.PeerTrust, "native-admission-client") {
 			t.Errorf("unexpected native admission client peer trust in %s", ns)
 		}
 		for name := range profile.Certificates {

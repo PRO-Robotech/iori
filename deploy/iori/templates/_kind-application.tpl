@@ -71,23 +71,53 @@
 {{- $api := mustFromJson (get $network "config.json") -}}
 {{- $service := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
 {{- $ip := dig "spec" "clusterIP" "" $service -}}
-{{- if not (and (eq $ip $api.apiServiceIp) (eq (int $api.version) 1) (eq $api.federation.accountId $fed.accountId)
+{{- $serviceHTTPS := false -}}
+{{- range (dig "spec" "ports" (list) $service) -}}
+  {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) 443) (eq (int .targetPort) 6443) -}}
+    {{- $serviceHTTPS = true -}}
+  {{- end -}}
+{{- end -}}
+{{- $slice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" | default dict -}}
+{{- $meta := $slice.metadata | default dict -}}
+{{- $backends := list -}}
+{{- $sliceHTTPS := false -}}
+{{- range $slice.ports -}}
+  {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) 6443) -}}
+    {{- $sliceHTTPS = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $slice.apiVersion "discovery.k8s.io/v1") (eq $slice.kind "EndpointSlice") (eq $slice.addressType "IPv4")
+           (eq $meta.name "kubernetes") (eq $meta.namespace "default") (not $meta.deletionTimestamp)
+           (eq (dig "labels" "kubernetes.io/service-name" "" $meta) "kubernetes") $sliceHTTPS -}}
+  {{- range $slice.endpoints -}}
+    {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+      {{- $backends = concat $backends .addresses -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- $backend := first $backends | default "" -}}
+{{- $octet := `(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
+{{- $ipv4 := printf `^(%s\.){3}%s$` $octet $octet -}}
+{{- $localIP := `^(0\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)` -}}
+{{- if not (and (eq $service.apiVersion "v1") (eq $service.kind "Service")
+                (eq (dig "metadata" "name" "" $service) "kubernetes") (eq (dig "metadata" "namespace" "" $service) "default")
+                (not (dig "metadata" "deletionTimestamp" "" $service)) (eq (dig "spec" "type" "" $service) "ClusterIP")
+                (eq $ip "10.96.0.1") (eq $ip $api.apiServiceIp) $serviceHTTPS
+                (eq (len $backends) 1) (regexMatch $ipv4 $backend) (not (regexMatch $localIP $backend))
+                (ne $backend $ip) (ne $backend "10.244.0.1") (eq $backend $api.apiEndpointIp)
+                (eq (int $api.version) 1) (eq $api.federation.accountId $fed.accountId)
                 (eq $api.federation.audience $fed.audience) (eq $api.federation.module $fed.module)
                 (eq $api.federation.serviceAccountName $fed.serviceAccountName)
-                (eq $api.apiEndpointIp "10.244.0.1")
                 (eq (int $api.apiEndpointPort) 6443)) -}}
-  {{- fail "unexpected Kind API service or federation binding" -}}
+  {{- fail "unexpected Kind API service, endpoint, or federation binding" -}}
 {{- end -}}
 {{- $_ := set $bindings "network.apiServerIP" $api.apiEndpointIp -}}
 {{- $_ := set $bindings "network.apiServerPort" $api.apiEndpointPort -}}
 {{- $endpointCIDR := printf "%s/32" $api.apiEndpointIp -}}
 {{- $_ := set $bindings "network.federationCIDR" $endpointCIDR -}}
 {{- $_ := set $bindings "network.federationPort" $api.apiEndpointPort -}}
-{{- $_ := set $bindings "network.nativeAdmissionCIDR" $endpointCIDR -}}
-{{- $caller := "spiffe://iori-kind.local/kubernetes/kube-apiserver" -}}
-{{- $admissionCA := include "iori.assignmentBaoAdmissionTrust" (dict "root" . "caller" $caller) -}}
-{{- $_ := set $bindings "network.kubeAPIServerCallerUri" $caller -}}
-{{- $_ := set $bindings "pins.nativeAdmissionClientCA" (sha256sum $admissionCA) -}}
+{{/* The host-side kindnet veth provides the local webhook ingress CIDR. */}}
+{{- $_ := set $bindings "network.nativeAdmissionCIDR" "10.244.0.1/32" -}}
 {{- $_ := set $bindings "network.kubernetesOrigin" (printf "https://%s:%d" $api.apiEndpointIp (int $api.apiEndpointPort)) -}}
 {{- $pins := include "iori.baoPublicPins" . | mustFromJson -}}
 {{- range $key, $role := dict "controllerWal" "iori-controller-to-proxy-client" "proxyWal" "iori-proxy-internal-client"

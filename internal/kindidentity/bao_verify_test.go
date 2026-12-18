@@ -29,7 +29,7 @@ func TestBaoIssuerInventoryPinnedByPurpose(t *testing.T) {
 	if validateKindAnchors(anchors, now.Add(kindPKICATTL)) == nil {
 		t.Fatal("accepted expired issuer")
 	}
-	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-client.ca.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt", "application-publisher-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
+	for _, key := range []string{"root.crt", "kaname-internal.ca.crt", "kaname-login-edge.ca.crt", "native-admission-server.ca.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt", "application-publisher-client.ca.crt", "iori-postgres.anchor.crt", "kaname-postgres.anchor.crt", "other.pem"} {
 		bad := maps.Clone(anchors)
 		bad[key] = anchors["backend-servers.ca.crt"]
 		if validateKindAnchors(bad, now) == nil {

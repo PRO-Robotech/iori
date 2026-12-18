@@ -14,7 +14,7 @@ metadata:
   namespace: prt-iori-release
 spec:
   selfSigned: {}
-{{- range $name, $usage := dict "staging" "server auth" "admission" "client auth" "artifacts" "code signing" "build-client" "client auth" }}
+{{- range $name, $usage := dict "staging" "server auth" "artifacts" "code signing" "build-client" "client auth" }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -42,11 +42,10 @@ spec:
 {{- end }}
 {{- $certificateNames := dict
     "zot-tls" "tls-iori-release-zot-server"
-    "iori-apiserver-client" "tls-kube-apiserver-to-iori-admission-client"
     "iori-build-signing" "tls-iori-build-signer"
     "iori-release-signing" "tls-iori-release-signer"
     "iori-build-client" "tls-iori-build-to-zot-client" -}}
-{{- range $name, $kind := dict "zot-tls" "staging" "iori-apiserver-client" "admission" "iori-build-signing" "artifacts" "iori-release-signing" "artifacts" "iori-build-client" "build-client" }}
+{{- range $name, $kind := dict "zot-tls" "staging" "iori-build-signing" "artifacts" "iori-release-signing" "artifacts" "iori-build-client" "build-client" }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -64,9 +63,6 @@ spec:
   usages: [digital signature, server auth]
   dnsNames: [zot, zot.prt-iori-release.svc, zot.prt-iori-release.svc.cluster.local]
   ipAddresses: [{{ $.Values.registryAddress | quote }}]
-  {{- else if eq $kind "admission" }}
-  usages: [digital signature, client auth]
-  uris: ["spiffe://iori.local/kubernetes/kube-apiserver"]
   {{- else if eq $kind "build-client" }}
   usages: [digital signature, client auth]
   {{- else }}

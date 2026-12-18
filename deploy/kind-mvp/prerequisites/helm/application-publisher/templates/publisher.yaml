@@ -70,7 +70,7 @@
 {{/* The API server reconciles the canonical default/kubernetes EndpointSlice itself. */}}
 {{- $apiSlice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" | default dict -}}
 {{- $sliceMetadata := $apiSlice.metadata | default dict -}}
-{{- $apiBackends := dict -}}
+{{- $apiBackends := list -}}
 {{- if and (eq $apiSlice.apiVersion "discovery.k8s.io/v1") (eq $apiSlice.kind "EndpointSlice")
            (eq $sliceMetadata.name "kubernetes") (eq $sliceMetadata.namespace "default") (not $sliceMetadata.deletionTimestamp)
            (eq (dig "labels" "kubernetes.io/service-name" "" $sliceMetadata) "kubernetes") (eq $apiSlice.addressType "IPv4") -}}
@@ -83,21 +83,18 @@
   {{- if $apiPortFound -}}
     {{- range $apiSlice.endpoints -}}
       {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
-        {{- range .addresses -}}
-          {{- if and (regexMatch $literalIPv4 .) (not (regexMatch $localIP .)) (ne . $apiIP) -}}
-            {{- $_ := set $apiBackends . true -}}
-          {{- end -}}
-        {{- end -}}
+        {{- $apiBackends = concat $apiBackends .addresses -}}
       {{- end -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- if empty $apiBackends -}}
-  {{- fail "application-publisher requires a Ready IPv4 backend of the default/kubernetes HTTPS Service" -}}
+{{- $apiBackend := first $apiBackends | default "" -}}
+{{- if not (and (eq (len $apiBackends) 1) (regexMatch $literalIPv4 $apiBackend) (not (regexMatch $localIP $apiBackend))
+                (ne $apiBackend $apiIP) (ne $apiBackend "10.244.0.1")) -}}
+  {{- fail "application-publisher requires exactly one Ready IPv4 backend in the default/kubernetes HTTPS EndpointSlice" -}}
 {{- end -}}
 
-{{/* Bind to the authenticated Kind API gateway published by the identity chart.
-     The live EndpointSlice above is an installation check, not a durable address. */}}
+{{/* The current endpoint must match the API observed by the identity chart. */}}
 {{- $identity := lookup "v1" "ConfigMap" "prt-kaname" "iori-kind-identity-config" | default dict -}}
 {{- $meta := $identity.metadata | default dict -}}
 {{- if not (and (eq $identity.apiVersion "v1") (eq $identity.kind "ConfigMap") $identity.immutable
@@ -109,10 +106,9 @@
   {{- fail "application-publisher requires the immutable iori-kind-identity-config publication" -}}
 {{- end -}}
 {{- $profile := mustFromJson (get ($identity.data | default dict) "config.json") -}}
-{{- $gateway := $profile.apiEndpointIp -}}
 {{- if not (and (eq $profile.version 1.0) (eq $profile.apiServiceIp $apiIP) (eq $apiIP "10.96.0.1")
-                (eq $gateway "10.244.0.1") (eq $profile.apiEndpointPort 6443.0) (eq $apiPort 6443)) -}}
-  {{- fail "application-publisher requires the pinned Kind API gateway and Service" -}}
+                (eq $profile.apiEndpointIp $apiBackend) (eq $profile.apiEndpointPort 6443.0) (eq $apiPort 6443)) -}}
+  {{- fail "application-publisher requires the published Kind API endpoint and Service to match the live cluster" -}}
 {{- end -}}
 
 {{- $zot := lookup "v1" "Service" "prt-zot" "zot" | default dict -}}
@@ -129,7 +125,7 @@
                 (regexMatch $literalIPv4 $zotIP) (not (regexMatch $localIP $zotIP)) $zotPortFound) -}}
   {{- fail "application-publisher requires the installed prt-zot/zot TCP 5000 ClusterIP Service" -}}
 {{- end -}}
-{{- if or (eq $sourceIP $apiIP) (eq $sourceIP $gateway) (eq $sourceIP $zotIP) (and (hasKey $apiBackends $sourceIP) (eq $apiPort $sourcePort)) -}}
+{{- if or (eq $sourceIP $apiIP) (eq $sourceIP "10.244.0.1") (eq $sourceIP $zotIP) (and (eq $sourceIP $apiBackend) (eq $sourcePort $apiPort)) -}}
   {{- fail "application-publisher requires a bootstrap registry separate from Kubernetes and Zot" -}}
 {{- end }}
 apiVersion: v1
@@ -140,7 +136,7 @@ metadata:
 immutable: true
 data:
   source-ca.crt: {{ $sourceCA | quote }}
-  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $gateway $apiPort) "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
+  server.json: {{ dict "registry" $source "apiEndpoint" (printf "%s:%d" $apiBackend $apiPort) "adapterImage" $adapter "toolingImage" $tooling | mustToJson | quote }}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -188,7 +184,7 @@ spec:
             matchLabels: {app.kubernetes.io/name: iori-api, app.kubernetes.io/instance: iori-api}
       ports: [{protocol: TCP, port: 9443}]
   egress:
-    - to: [{ipBlock: {cidr: {{ printf "%s/32" $gateway | quote }}}}]
+    - to: [{ipBlock: {cidr: {{ printf "%s/32" $apiBackend | quote }}}}]
       ports: [{protocol: TCP, port: {{ $apiPort }}}]
 ---
 apiVersion: networking.k8s.io/v1

@@ -117,6 +117,75 @@ func TestProjectedMountRejectsUnexpectedLinks(t *testing.T) {
 	}
 }
 
+func TestProjectedKeyPairPinsGenerationAndRetriesDroppedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		removeOld bool
+		want      string
+		attempts  int
+	}{
+		{name: "one snapshot across rotation", want: "old", attempts: 1},
+		{name: "retry when previous generation disappears", removeOld: true, want: "new", attempts: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const certName, keyName = "tls.crt", "tls.key"
+			const nextGeneration = "..2026_12_04_04_05_07.139125793"
+			dir := protectedFixtureDir(t)
+			for _, entry := range []struct{ generation, material string }{
+				{testGeneration, "old"}, {nextGeneration, "new"},
+			} {
+				generation := filepath.Join(dir, entry.generation)
+				if err := os.Mkdir(generation, 0755); err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, generation, certName, []byte(entry.material), 0644)
+				writeFile(t, generation, keyName, []byte(entry.material), 0600)
+			}
+			data := filepath.Join(dir, "..data")
+			link(t, testGeneration, data)
+			link(t, "..data/"+certName, filepath.Join(dir, certName))
+			link(t, "..data/"+keyName, filepath.Join(dir, keyName))
+			mount, err := openProjectedMount(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer mount.close()
+
+			var attempts int
+			err = mount.withGeneration([]string{certName, keyName}, 3, func(generation int) error {
+				attempts++
+				cert, err := readProjectedFile(generation, certName, maxCertificateSize, false, nil)
+				if err != nil {
+					return err
+				}
+				if attempts == 1 {
+					next := filepath.Join(dir, "..data_tmp")
+					link(t, nextGeneration, next)
+					if err := os.Rename(next, data); err != nil {
+						t.Fatal(err)
+					}
+					if tc.removeOld {
+						if err := os.RemoveAll(filepath.Join(dir, testGeneration)); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				key, err := readProjectedFile(generation, keyName, maxPrivateKeySize, true, nil)
+				if err != nil {
+					return err
+				}
+				if string(cert) != tc.want || string(key) != tc.want {
+					t.Fatalf("projected pair uses certificate %q and key %q, want both %q", cert, key, tc.want)
+				}
+				return nil
+			})
+			if err != nil || attempts != tc.attempts {
+				t.Fatalf("read finished after %d attempt(s): %v", attempts, err)
+			}
+		})
+	}
+}
+
 func link(t *testing.T, target, path string) {
 	t.Helper()
 	if err := os.Symlink(target, path); err != nil {

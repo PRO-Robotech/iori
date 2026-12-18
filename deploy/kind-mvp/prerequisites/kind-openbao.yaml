@@ -16,9 +16,6 @@ nodes:
       - hostPath: ../../../../certs.d
         containerPath: /etc/containerd/certs.d
         readOnly: true
-      - hostPath: ./admission
-        containerPath: /etc/kubernetes/iori-admission
-        readOnly: true
       # The node uses Zot both as registry and as HTTPS bearer-token realm.
       - hostPath: ./node/hosts
         containerPath: /etc/hosts
@@ -51,25 +48,3 @@ nodes:
         imagePullCredentialsVerificationPolicy: AlwaysVerify
         serializeImagePulls: false
         maxParallelImagePulls: 3
-      - |-
-        apiVersion: kubeadm.k8s.io/v1beta4
-        kind: ClusterConfiguration
-        apiServer:
-          # Kindnet assigns this address to the node side of each Pod veth.
-          certSANs: [10.244.0.1]
-          extraArgs:
-            - name: service-account-jwks-uri
-              value: https://10.244.0.1:6443/openid/v1/jwks
-            - name: admission-control-config-file
-              value: /etc/kubernetes/iori-admission/admission.yaml
-          extraVolumes:
-            - name: iori-admission
-              hostPath: /etc/kubernetes/iori-admission
-              mountPath: /etc/kubernetes/iori-admission
-              readOnly: true
-              pathType: Directory
-            - name: iori-native-admission
-              hostPath: /run/iori-native-admission
-              mountPath: /run/iori-native-admission
-              readOnly: true
-              pathType: DirectoryOrCreate

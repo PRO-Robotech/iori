@@ -3776,6 +3776,107 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(container["volumeMounts"], [{"name": "material", "mountPath": mount, "readOnly": True}])
         self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
 
+    def test_v59_launch_admission_uses_certificate_injection_and_exact_api_server_sources(self):
+        self.assertEqual(self.metadata["version"], 59)
+        tls_mount = "/var/run/iori/launch-admission-tls"
+        profile = self.root / "launch-admission.json"
+        configuration = {
+            "version": 1, "namespaces": ["acc0123456789abcdefg"], "vaultAgentImage": "",
+            "listen": {
+                "address": "0.0.0.0:8443", "certificateFile": f"{tls_mount}/tls.crt",
+                "keyFile": f"{tls_mount}/tls.key",
+            },
+            "jobPodRegistrations": [{"namespace": "acc0123456789abcdefg", "jobName": "approved-job"}],
+        }
+        profile.write_text(json.dumps(configuration), encoding="utf-8")
+        options = ("--issuer", "provider-ca", "--issuer-kind", "ClusterIssuer", "--admission-config", profile)
+        for cidr in (None, "192.0.2.0/24", "2001:db8::/64", "0.0.0.0/32", "192.0.2.3"):
+            with self.subTest(cidr=cidr):
+                sources = () if cidr is None else ("--api-server-cidr", cidr)
+                result = self.render("launch-admission", *options, *sources)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("--api-server-cidr", result.stderr)
+
+        sources = ("--api-server-cidr", "192.0.2.3/32", "--api-server-cidr", "2001:db8::5/128")
+        result = self.render("launch-admission", *options, *sources, "--name", "a" * 53)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("at most 52 characters", result.stderr)
+        result = self.render("launch-admission", *options, *sources, "--name", "a" * 52)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["items"][1]["metadata"]["name"], f"tls-{'a' * 52}-server")
+
+        result = self.render("launch-admission", *options, *sources, "--secret", "admission-config-v1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        items = json.loads(result.stdout)["items"]
+        policy, cert, deployment, service, identity, mutating, validating = items
+        name = f"tls-{LAUNCH_ADMISSION}-server"
+        self.assertEqual([item["kind"] for item in items], [
+            "NetworkPolicy", "Certificate", "Deployment", "Service", "ServiceAccount",
+            "MutatingWebhookConfiguration", "ValidatingWebhookConfiguration",
+        ])
+        self.assertEqual(policy["spec"], {
+            "podSelector": deployment["spec"]["selector"], "policyTypes": ["Ingress"],
+            "ingress": [{"ports": [{"port": 8443, "protocol": "TCP"}], "from": [
+                {"ipBlock": {"cidr": "192.0.2.3/32"}}, {"ipBlock": {"cidr": "2001:db8::5/128"}},
+            ]}],
+        })
+        self.assertEqual(cert["metadata"], {"name": name, "namespace": "platform"})
+        self.assertEqual(cert["spec"], {
+            "secretName": name, "dnsNames": [f"{LAUNCH_ADMISSION}.platform.svc"],
+            "issuerRef": {"group": "cert-manager.io", "kind": "ClusterIssuer", "name": "provider-ca"},
+            "usages": ["server auth"], "privateKey": {"rotationPolicy": "Always"},
+        })
+        pod = deployment["spec"]["template"]["spec"]
+        self.assertFalse(pod["enableServiceLinks"])
+        self.assertFalse(identity["automountServiceAccountToken"])
+        self.assertEqual(pod["serviceAccountName"], identity["metadata"]["name"])
+        self.assertEqual(pod["volumes"], [
+            {"name": "material", "secret": {"secretName": "admission-config-v1", "defaultMode": 0o440}},
+            {"name": "server-tls", "secret": {"secretName": name, "defaultMode": 0o440, "items": [
+                {"key": "tls.crt", "path": "tls.crt"}, {"key": "tls.key", "path": "tls.key"},
+            ]}},
+        ])
+        self.assertEqual(pod["containers"][0]["volumeMounts"], [
+            {"name": "material", "mountPath": "/var/run/iori/launch-admission", "readOnly": True},
+            {"name": "server-tls", "mountPath": tls_mount, "readOnly": True},
+        ])
+        digest = self.metadata["components"][CONTROLLER]["digest"]
+        self.assertEqual(pod["containers"][0]["image"], f"registry.example/{CONTROLLER}@{digest}")
+        self.assertEqual(service["spec"]["type"], "ClusterIP")
+        for mode, item, side_effects in (("mutate", mutating, "None"), ("validate", validating, "NoneOnDryRun")):
+            webhook, = item["webhooks"]
+            self.assertEqual(item["metadata"]["annotations"], {"cert-manager.io/inject-ca-from": f"platform/{name}"})
+            self.assertEqual(webhook["clientConfig"], {"service": {
+                "name": LAUNCH_ADMISSION, "namespace": "platform", "path": f"/{mode}", "port": 443,
+            }})
+            self.assertEqual(webhook["failurePolicy"], "Fail")
+            self.assertEqual(webhook["sideEffects"], side_effects)
+            self.assertNotIn("matchConditions", webhook)
+            self.assertEqual(webhook["namespaceSelector"]["matchExpressions"][0]["values"], configuration["namespaces"])
+        self.assertEqual(mutating["webhooks"][0]["reinvocationPolicy"], "IfNeeded")
+        self.assertEqual(validating["webhooks"][0]["rules"][0]["resources"], ["pods", "pods/ephemeralcontainers"])
+        self.assertEqual(validating["webhooks"][0]["rules"][0]["operations"], ["CREATE", "UPDATE"])
+
+        configuration["callerUri"] = "spiffe://example.test/apiserver"
+        profile.write_text(json.dumps(configuration), encoding="utf-8")
+        result = self.render("launch-admission", *options, *sources)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("profile for server TLS", result.stderr)
+        del configuration["callerUri"]
+
+        configuration["vaultAgentImage"] = "fixture-vault-image"
+        profile.write_text(json.dumps(configuration), encoding="utf-8")
+        result = self.render("launch-admission", *options, *sources)
+        self.assertIn("direct-only profile", result.stderr)
+        del configuration["jobPodRegistrations"]
+        profile.write_text(json.dumps(configuration), encoding="utf-8")
+        result = self.render("launch-admission", *options, *sources)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mutating, validating = json.loads(result.stdout)["items"][-2:]
+        self.assertNotIn("oldObject", mutating["webhooks"][0]["matchConditions"][0]["expression"])
+        self.assertIn("oldObject", validating["webhooks"][0]["matchConditions"][0]["expression"])
+        self.assertEqual(validating["webhooks"][0]["sideEffects"], "None")
+
     def test_v32_renders_admission_from_controller_with_separate_runtime_identity(self):
         self.downgrade_to_v32()
         result = self.verify()

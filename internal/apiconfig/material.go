@@ -177,16 +177,37 @@ func LoadRoots(path string) (*x509.CertPool, error) {
 }
 
 func loadKeyPair(certPath, keyPath string) (tls.Certificate, error) {
-	cert, err := readMaterial(certPath, maxCertificateSize, false)
+	return loadKeyPairFrom(certPath, keyPath, readMaterial)
+}
+
+func loadAdmissionKeyPair(certPath, keyPath string) (tls.Certificate, error) {
+	if !validMaterialPath(certPath) || !validMaterialPath(keyPath) {
+		return tls.Certificate{}, trustedfile.ErrUnsafe
+	}
+	cert, key, err := readProjectedKeyPair(certPath, keyPath)
+	if err != nil {
+		return loadKeyPairFrom(certPath, keyPath, trustedfile.Read)
+	}
+	defer clear(cert)
+	defer clear(key)
+	return parseKeyPair(cert, key)
+}
+
+func loadKeyPairFrom(certPath, keyPath string, read func(string, int, bool) ([]byte, error)) (tls.Certificate, error) {
+	cert, err := read(certPath, maxCertificateSize, false)
 	if err != nil {
 		return tls.Certificate{}, errors.New("could not read trusted certificate file")
 	}
 	defer clear(cert)
-	key, err := readMaterial(keyPath, maxPrivateKeySize, true)
+	key, err := read(keyPath, maxPrivateKeySize, true)
 	if err != nil {
 		return tls.Certificate{}, errors.New("could not read trusted private key file")
 	}
 	defer clear(key)
+	return parseKeyPair(cert, key)
+}
+
+func parseKeyPair(cert, key []byte) (tls.Certificate, error) {
 	pair, err := tls.X509KeyPair(cert, key)
 	if err != nil {
 		return tls.Certificate{}, errors.New("certificate and private key must form a valid PEM key pair")

@@ -12,3 +12,7 @@ func readProjected(string, int, bool) ([]byte, error) {
 }
 
 func readProjectedKubernetesToken(string, int) ([]byte, error) { return nil, trustedfile.ErrUnsafe }
+
+func readProjectedKeyPair(string, string) ([]byte, []byte, error) {
+	return nil, nil, trustedfile.ErrUnsafe
+}

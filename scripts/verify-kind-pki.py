@@ -159,10 +159,10 @@ def verify(objects, requests, public):
         print(ns, name, role, spec["secretName"])
     current_ca(leaves[BOOTSTRAP], leaves[BOOTSTRAP], now)
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
-    require(len(authorities) == len(set(authorities.values())) == 25 and
+    require(len(authorities) == len(set(authorities.values())) == 24 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == {"client": 32, "server": 16, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
-    print("PASS 59 signed requests, 59 distinct keys, 25 intermediates, 57 OpenBao leaves and 2 bootstrap certificates")
+    require(count == {"client": 31, "server": 16, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
+    print("PASS 58 signed requests, 58 distinct keys, 24 intermediates, 56 OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
 
 

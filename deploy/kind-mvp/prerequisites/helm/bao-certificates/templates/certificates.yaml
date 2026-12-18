@@ -152,23 +152,6 @@ data:
   {{ $role }}.anchor.crt: {{ get $pki (printf "%s.anchor.crt" $role) | quote }}
   {{- end }}
   {{- end }}
-{{- if eq $namespace "prt-iori" }}
-  {{- $client := get (get $inventory "prt-openbao").certificates "native-admission-client" }}
-  {{- $issuer := get $pki (printf "%s.ca.crt" $client.authority) }}
-  {{- if not (regexMatch `^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----$` (trim $issuer)) }}
-    {{- fail "iori-controller-apiserver-trust requires a single native-admission-client CA certificate" }}
-  {{- end }}
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: iori-controller-apiserver-trust
-  namespace: {{ $namespace }}
-immutable: true
-data:
-  ca.crt: {{ $issuer | quote }}
-  callerUri: {{ first $client.uris | quote }}
-{{- end }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role

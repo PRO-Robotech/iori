@@ -25,6 +25,7 @@ KUBE_SERVICE = "/api/v1/namespaces/default/services/kubernetes"
 ZOT_SERVICE = "/api/v1/namespaces/prt-zot/services/zot"
 IDENTITY = "/api/v1/namespaces/prt-kaname/configmaps/iori-kind-identity-config"
 KUBE_SLICE = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
+API_BACKEND = "172.19.0.2"
 TRUST_KEYS = (
     "root.crt", "image-signing.ca.crt", "application-publisher-server.ca.crt",
     "application-publisher-client.ca.crt", "zot-server.ca.crt",
@@ -59,7 +60,7 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
                                 "meta.helm.sh/release-namespace": "prt-kaname"},
             },
             "data": {"config.json": json.dumps({"version": 1, "apiServiceIp": "10.96.0.1",
-                                                 "apiEndpointIp": "10.244.0.1", "apiEndpointPort": 6443})},
+                                                 "apiEndpointIp": API_BACKEND, "apiEndpointPort": 6443})},
         }
         docs[KUBE_SERVICE] = {
             "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"},
@@ -79,7 +80,7 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
             "metadata": {"name": "kubernetes", "namespace": "default",
                          "labels": {"kubernetes.io/service-name": "kubernetes"}},
             "ports": [{"name": "https", "protocol": "TCP", "port": 6443}],
-            "endpoints": [{"addresses": ["172.19.0.2"], "conditions": {"ready": True}}],
+            "endpoints": [{"addresses": [API_BACKEND], "conditions": {"ready": True}}],
         }
 
     def render(self, expected=None, *, registry=REGISTRY, source_ca=CA, adapter=ADAPTER, tooling=TOOLING,
@@ -113,7 +114,7 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
         self.assertEqual(set(config["data"]), {"source-ca.crt", "server.json"})
         self.assertEqual(config["data"]["source-ca.crt"], CA)
         self.assertEqual(json.loads(config["data"]["server.json"]), {
-            "registry": REGISTRY, "apiEndpoint": "10.244.0.1:6443", "adapterImage": ADAPTER, "toolingImage": TOOLING,
+            "registry": REGISTRY, "apiEndpoint": f"{API_BACKEND}:6443", "adapterImage": ADAPTER, "toolingImage": TOOLING,
         })
         self.assertIs(docs["ServiceAccount", NAME]["automountServiceAccountToken"], False)
         deployed = docs["Deployment", NAME]["spec"]
@@ -185,17 +186,15 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
         doc["metadata"]["annotations"]["meta.helm.sh/release-name"] = "iori-kind-identity"
         original = json.loads(doc["data"]["config.json"])
         for field, value in [("version", 2), ("apiServiceIp", "10.96.0.9"),
-                             ("apiEndpointIp", "172.19.0.2"), ("apiEndpointPort", 443)]:
+                             ("apiEndpointIp", "10.244.0.1"), ("apiEndpointPort", 443)]:
             with self.subTest(field=field):
                 doc["data"]["config.json"] = json.dumps({**original, field: value})
-                self.render("requires the pinned Kind API gateway and Service")
+                self.render("requires the published Kind API endpoint and Service to match the live cluster")
 
-    def test_server_network_is_limited_to_iori_and_the_verified_api_gateway(self):
+    def test_server_network_is_limited_to_iori_and_the_published_api_backend(self):
         self.server.documents[KUBE_SLICE]["endpoints"] += [
-            {"addresses": ["172.19.0.3"], "conditions": {"ready": True}},
             {"addresses": ["172.19.0.4"], "conditions": {"ready": False}},
             {"addresses": ["172.19.0.5"], "conditions": {"ready": True, "terminating": True}},
-            {"addresses": ["example.test", "127.0.0.1", "10.96.0.1"], "conditions": {"ready": True}},
         ]
         policy = self.render()["NetworkPolicy", NAME]["spec"]
         self.assertEqual(policy, {
@@ -205,13 +204,22 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
                 "podSelector": {"matchLabels": {"app.kubernetes.io/name": "iori-api", "app.kubernetes.io/instance": "iori-api"}},
             }], "ports": [{"protocol": "TCP", "port": 9443}]}],
             "egress": [
-                {"to": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+                {"to": [{"ipBlock": {"cidr": f"{API_BACKEND}/32"}}],
                  "ports": [{"protocol": "TCP", "port": 6443}]},
             ],
         })
         self.assertIn(IDENTITY, self.server.requests)
-        self.server.documents[KUBE_SLICE]["endpoints"] = [{"addresses": ["172.19.0.7"], "conditions": {"ready": True}}]
-        self.assertEqual(self.render()["NetworkPolicy", NAME]["spec"], policy)
+        replacement = "172.20.0.7"
+        self.server.documents[KUBE_SLICE]["endpoints"][0]["addresses"] = [replacement]
+        self.render("requires the published Kind API endpoint and Service to match the live cluster")
+        identity = self.server.documents[IDENTITY]["data"]
+        identity["config.json"] = json.dumps({**json.loads(identity["config.json"]), "apiEndpointIp": replacement})
+        rendered = self.render()
+        self.assertEqual(rendered["NetworkPolicy", NAME]["spec"]["egress"], [{
+            "to": [{"ipBlock": {"cidr": f"{replacement}/32"}}], "ports": [{"protocol": "TCP", "port": 6443}],
+        }])
+        config = json.loads(rendered["ConfigMap", NAME + "-config"]["data"]["server.json"])
+        self.assertEqual(config["apiEndpoint"], f"{replacement}:6443")
         self.assertIn(KUBE_SLICE, self.server.requests)
         self.assertNotIn(KUBE_SLICE.rsplit("/", 1)[0], self.server.requests)
 
@@ -243,6 +251,7 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
         self.render("requires a reachable IPv4 authority", registry="127.0.0.1:30555")
         self.render("separate from Kubernetes and Zot", registry="10.96.0.50:5000")
         self.render("separate from Kubernetes and Zot", registry="10.244.0.1:6443")
+        self.render("separate from Kubernetes and Zot", registry=f"{API_BACKEND}:6443")
         self.render("pinned by SHA-256", adapter="registry.example.test/iori:latest")
         self.render("pinned by SHA-256", tooling="https://" + TOOLING)
         self.render("must contain only public PEM CA certificates", source_ca=CA +
@@ -271,7 +280,7 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
         spec["clusterIP"] = "None"
         self.render("requires the installed default/kubernetes HTTPS ClusterIP Service")
         spec["clusterIP"] = "10.96.0.1"
-        absent = "requires a Ready IPv4 backend of the default/kubernetes HTTPS Service"
+        absent = "requires exactly one Ready IPv4 backend in the default/kubernetes HTTPS EndpointSlice"
         endpoint = self.server.documents.pop(KUBE_SLICE)
         self.render(absent)
         self.server.documents[KUBE_SLICE] = endpoint
@@ -281,6 +290,9 @@ class ApplicationPublisherRenderTests(unittest.TestCase):
         endpoint["endpoints"][0]["conditions"]["terminating"] = True
         self.render(absent)
         endpoint["endpoints"][0]["conditions"]["terminating"] = False
+        endpoint["endpoints"].append({"addresses": ["172.19.0.3"], "conditions": {"ready": True}})
+        self.render(absent)
+        endpoint["endpoints"].pop()
         self.server.documents[ZOT_SERVICE]["spec"]["ports"][0]["port"] = 5001
         self.render("requires the installed prt-zot/zot TCP 5000 ClusterIP Service")
 

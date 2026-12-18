@@ -13,46 +13,48 @@
 {{- if not (deepEqual $selection $expected) -}}
   {{- fail "kind-identity requires the fixed Kaname installation controller identity and audience" -}}
 {{- end -}}
-{{- $api := lookup "v1" "Service" "default" "kubernetes" -}}
+{{- $api := lookup "v1" "Service" "default" "kubernetes" | default dict -}}
 {{- $serviceIP := dig "spec" "clusterIP" "" $api -}}
-{{- $apiPorts := dig "spec" "ports" (list) $api -}}
-{{- $servicePort := dict -}}
-{{- range $apiPorts -}}
-  {{- if and (eq .name "https") (eq (int .port) 443) (eq .protocol "TCP") -}}
-    {{- $servicePort = . -}}
+{{- $endpointPort := 6443 -}}
+{{- $serviceHTTPS := false -}}
+{{- range (dig "spec" "ports" (list) $api) -}}
+  {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) 443) (eq (int .targetPort) $endpointPort) -}}
+    {{- $serviceHTTPS = true -}}
   {{- end -}}
 {{- end -}}
-{{- if not (and $serviceIP $servicePort (eq (int $servicePort.targetPort) 6443)) -}}
+{{- if not (and (eq $api.apiVersion "v1") (eq $api.kind "Service")
+                (eq (dig "metadata" "name" "" $api) "kubernetes") (eq (dig "metadata" "namespace" "" $api) "default")
+                (not (dig "metadata" "deletionTimestamp" "" $api)) (eq (dig "spec" "type" "" $api) "ClusterIP")
+                (eq $serviceIP "10.96.0.1") $serviceHTTPS) -}}
   {{- fail "kind-identity needs the live default/kubernetes HTTPS Service on port 443" -}}
 {{- end -}}
-{{- $backends := dict -}}
-{{- $slices := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "" -}}
-{{- range $slices.items -}}
-  {{- if and (eq (dig "metadata" "labels" "kubernetes.io/service-name" "" .) "kubernetes")
-             (not .metadata.deletionTimestamp) (has .addressType (list "IPv4" "IPv6")) -}}
-    {{- $port := 0 -}}
-    {{- range .ports -}}
-      {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) (int $servicePort.targetPort)) -}}
-        {{- $port = int .port -}}
-      {{- end -}}
-    {{- end -}}
-    {{- if gt $port 0 -}}
-      {{- range .endpoints -}}
-        {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
-          {{- range .addresses -}}
-            {{- $_ := set $backends . true -}}
-          {{- end -}}
-        {{- end -}}
-      {{- end -}}
+{{/* The API server reconciles this named EndpointSlice from its advertised address. */}}
+{{- $slice := lookup "discovery.k8s.io/v1" "EndpointSlice" "default" "kubernetes" | default dict -}}
+{{- $meta := $slice.metadata | default dict -}}
+{{- $backends := list -}}
+{{- $sliceHTTPS := false -}}
+{{- range $slice.ports -}}
+  {{- if and (eq .name "https") (eq .protocol "TCP") (eq (int .port) $endpointPort) -}}
+    {{- $sliceHTTPS = true -}}
+  {{- end -}}
+{{- end -}}
+{{- if and (eq $slice.apiVersion "discovery.k8s.io/v1") (eq $slice.kind "EndpointSlice") (eq $slice.addressType "IPv4")
+           (eq $meta.name "kubernetes") (eq $meta.namespace "default") (not $meta.deletionTimestamp)
+           (eq (dig "labels" "kubernetes.io/service-name" "" $meta) "kubernetes") $sliceHTTPS -}}
+  {{- range $slice.endpoints -}}
+    {{- if and (dig "conditions" "ready" false .) (not (dig "conditions" "terminating" false .)) -}}
+      {{- $backends = concat $backends .addresses -}}
     {{- end -}}
   {{- end -}}
 {{- end -}}
-{{- if ne (len $backends) 1 -}}
-  {{- fail "kind-identity requires exactly one Ready Kubernetes Service backend" -}}
+{{- $endpointIP := first $backends | default "" -}}
+{{- $octet := `(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])` -}}
+{{- $ipv4 := printf `^(%s\.){3}%s$` $octet $octet -}}
+{{- $localIP := `^(0\.|127\.|169\.254\.|22[4-9]\.|23[0-9]\.|24[0-9]\.|25[0-5]\.)` -}}
+{{- if not (and (eq (len $backends) 1) (regexMatch $ipv4 $endpointIP) (not (regexMatch $localIP $endpointIP))
+                (ne $endpointIP $serviceIP) (ne $endpointIP "10.244.0.1")) -}}
+  {{- fail "kind-identity requires exactly one Ready IPv4 backend in the default/kubernetes HTTPS EndpointSlice" -}}
 {{- end -}}
-{{/* The single-node Kind profile exposes its TLS listener on the kindnet gateway. */}}
-{{- $endpointIP := "10.244.0.1" -}}
-{{- $endpointPort := 6443 -}}
 {{- $config := dict "version" 1 "apiServiceIp" $serviceIP "apiEndpointIp" $endpointIP "apiEndpointPort" $endpointPort "federation" $selection -}}
 apiVersion: v1
 kind: ConfigMap

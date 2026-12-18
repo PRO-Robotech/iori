@@ -75,7 +75,9 @@ kubectl apply -f job-effect-owner-k8s.json
 kubectl -n "$IORI_NAMESPACE" rollout status "deployment/$IORI_JOB_OWNER" --timeout=2m
 ```
 
-Настройте mTLS-клиента каждого kube-apiserver для `$IORI_JOB_OWNER-webhook.$IORI_NAMESPACE.svc` в `ValidatingAdmissionWebhook` через `--admission-control-config-file`. Сертификат клиента должен соответствовать `webhook.peerUri`. Зарегистрируйте `ValidatingWebhookConfiguration` до допуска любых Job. Используйте точное имя аккаунта в условиях запроса и предыдущего объекта. Это охватывает групповое удаление Job и запросы `namespace/finalize`. [Настройка удостоверения kube-apiserver](launcher-admission.md#зарегистрировать-webhooks)
+Этот внешний профиль владельца Job не входит в [базовую установку Kind](openbao-kind.md). Встроенный вебхук контроллера использует [серверный TLS с cert-manager](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук).
+
+Для отдельного владельца Job настройте mTLS-клиента каждого kube-apiserver для `$IORI_JOB_OWNER-webhook.$IORI_NAMESPACE.svc` в `ValidatingAdmissionWebhook` через `--admission-control-config-file`. Сертификат клиента должен соответствовать `webhook.peerUri`. Зарегистрируйте `ValidatingWebhookConfiguration` до допуска любых Job. Используйте точное имя аккаунта в условиях запроса и предыдущего объекта. Это охватывает групповое удаление Job и запросы `namespace/finalize`. [Настройка удостоверения kube-apiserver](launcher-admission.md#зарегистрировать-webhooks)
 
 ```bash
 python3 - "$IORI_NAMESPACE" "$IORI_JOB_OWNER" "$ACCOUNT_ID" "$IORI_JOB_WEBHOOK_CA" <<'PY' > job-admission-k8s.json

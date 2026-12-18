@@ -21,7 +21,8 @@ import test_kind_bao as kaname_fixture
 
 NAME = "iori-kind-identity"
 NAMESPACE = "prt-kaname"
-SLICE_PATH = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices"
+SLICE_PATH = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices/kubernetes"
+API_BACKEND = "172.19.0.2"
 
 
 class KindIdentityRenderTest(unittest.TestCase):
@@ -35,18 +36,18 @@ class KindIdentityRenderTest(unittest.TestCase):
         discovery = self.server.documents
         discovery["/api/v1/namespaces/default/services/kubernetes"] = {
             "apiVersion": "v1", "kind": "Service", "metadata": {"namespace": "default", "name": "kubernetes"},
-            "spec": {"clusterIP": "10.96.0.1", "ports": [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 6443}]},
+            "spec": {"type": "ClusterIP", "clusterIP": "10.96.0.1",
+                     "ports": [{"name": "https", "protocol": "TCP", "port": 443, "targetPort": 6443}]},
         }
         group = {"groupVersion": "discovery.k8s.io/v1", "version": "v1"}
         discovery["/apis"]["groups"].append({"name": "discovery.k8s.io", "versions": [group], "preferredVersion": group})
         discovery["/apis/discovery.k8s.io/v1"] = fixture.discovery("discovery.k8s.io/v1", [("endpointslices", "EndpointSlice", True)])
         discovery[SLICE_PATH] = {
-            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSliceList",
-            "items": [{
-                "metadata": {"name": "kubernetes-ab", "labels": {"kubernetes.io/service-name": "kubernetes"}},
-                "addressType": "IPv4", "ports": [{"name": "https", "protocol": "TCP", "port": 6443}],
-                "endpoints": [{"addresses": ["172.19.0.2"], "conditions": {"ready": True}}],
-            }],
+            "apiVersion": "discovery.k8s.io/v1", "kind": "EndpointSlice",
+            "metadata": {"namespace": "default", "name": "kubernetes",
+                         "labels": {"kubernetes.io/service-name": "kubernetes"}},
+            "addressType": "IPv4", "ports": [{"name": "https", "protocol": "TCP", "port": 6443}],
+            "endpoints": [{"addresses": [API_BACKEND], "conditions": {"ready": True}}],
         }
 
     def render(self, *args, expected=None):
@@ -71,7 +72,8 @@ class KindIdentityRenderTest(unittest.TestCase):
         self.assertNotIn("data", output)
         self.assertNotIn("immutable", output)
         inputs = json.loads(docs["ConfigMap", f"{NAME}-config"]["data"]["config.json"])
-        self.assertEqual((inputs["apiServiceIp"], inputs["apiEndpointIp"], inputs["apiEndpointPort"]), ("10.96.0.1", "10.244.0.1", 6443))
+        self.assertEqual((inputs["apiServiceIp"], inputs["apiEndpointIp"], inputs["apiEndpointPort"]),
+                         ("10.96.0.1", API_BACKEND, 6443))
         self.assertEqual(docs["ClusterRole", NAME]["rules"], [{
             "nonResourceURLs": ["/.well-known/openid-configuration", "/openid/v1/jwks"], "verbs": ["get"],
         }])
@@ -86,9 +88,9 @@ class KindIdentityRenderTest(unittest.TestCase):
         self.assertFalse(pod["automountServiceAccountToken"])
         egress = docs["NetworkPolicy", NAME]["spec"]["egress"]
         self.assertCountEqual([(rule["to"][0]["ipBlock"]["cidr"], rule["ports"][0]["port"]) for rule in egress],
-                              [("10.244.0.1/32", 6443)])
+                              [(f"{API_BACKEND}/32", 6443)])
 
-    def test_installation_transport_is_independent_of_the_service_backend(self):
+    def test_installation_uses_the_observed_backend_and_default_api_settings(self):
         config = yaml.safe_load((PREREQUISITES / "kind-openbao.yaml").read_text())
         self.assertEqual(len(config["nodes"]), 1)
         node = config["nodes"][0]
@@ -96,19 +98,23 @@ class KindIdentityRenderTest(unittest.TestCase):
         pod_subnet = ip_network(config["networking"]["podSubnet"])
         gateway = str(pod_subnet.network_address + 1)
         kubeadm = [yaml.safe_load(patch) for patch in node["kubeadmConfigPatches"]]
-        api = next(patch["apiServer"] for patch in kubeadm if patch["kind"] == "ClusterConfiguration")
-        extra_args = {item["name"]: item["value"] for item in api["extraArgs"]}
-        self.assertIn(gateway, api["certSANs"])
-        self.assertNotIn("advertise-address", extra_args)
-        self.assertNotIn("bind-address", extra_args)
-        self.assertEqual(extra_args["service-account-jwks-uri"], f"https://{gateway}:6443/openid/v1/jwks")
+        for patch in kubeadm:
+            api = patch.get("apiServer", {})
+            self.assertNotIn(gateway, api.get("certSANs", []))
+            extra_args = {item["name"] for item in api.get("extraArgs", [])}
+            self.assertTrue(extra_args.isdisjoint({"advertise-address", "bind-address", "service-account-jwks-uri"}))
 
-        before = self.render()
-        endpoint = self.server.documents[SLICE_PATH]["items"][0]["endpoints"][0]
-        endpoint["addresses"] = ["172.19.0.4"]
-        after = self.render()
-        self.assertEqual(after["ConfigMap", f"{NAME}-config"], before["ConfigMap", f"{NAME}-config"])
-        self.assertEqual(after["NetworkPolicy", NAME], before["NetworkPolicy", NAME])
+        replacement = "172.20.0.4"
+        endpoint = self.server.documents[SLICE_PATH]["endpoints"][0]
+        endpoint["addresses"] = [replacement]
+        rendered = self.render()
+        config = json.loads(rendered["ConfigMap", f"{NAME}-config"]["data"]["config.json"])
+        self.assertEqual(config["apiEndpointIp"], replacement)
+        self.assertEqual(rendered["NetworkPolicy", NAME]["spec"]["egress"], [{
+            "to": [{"ipBlock": {"cidr": f"{replacement}/32"}}], "ports": [{"protocol": "TCP", "port": 6443}],
+        }])
+        self.assertIn(SLICE_PATH, self.server.requests)
+        self.assertNotIn(SLICE_PATH.rsplit("/", 1)[0], self.server.requests)
 
     def test_rejects_federation_overrides_the_kaname_profile_cannot_accept(self):
         self.render("--set-string", "federation.module=some-other-module",
@@ -163,14 +169,21 @@ class KindIdentityRenderTest(unittest.TestCase):
         self.assertIn({"name": "BOOTSTRAP_PUBLIC_KEY_SHA256", "value": kaname_fixture.DIGEST}, complete["env"])
 
     def test_requires_one_ready_active_backend(self):
-        source = self.server.documents[SLICE_PATH]
-        source["items"][0]["endpoints"][0]["conditions"]["terminating"] = True
-        self.render(expected="requires exactly one Ready Kubernetes Service backend")
-        source["items"][0]["endpoints"][0]["conditions"]["terminating"] = False
-        other = deepcopy(source["items"][0])
-        other["endpoints"][0]["addresses"] = ["172.19.0.3"]
-        source["items"].append(other)
-        self.render(expected="requires exactly one Ready Kubernetes Service backend")
+        expected = "requires exactly one Ready IPv4 backend"
+        source = self.server.documents.pop(SLICE_PATH)
+        self.render(expected=expected)
+        self.server.documents[SLICE_PATH] = source
+        endpoint = source["endpoints"][0]
+        endpoint["conditions"]["terminating"] = True
+        self.render(expected=expected)
+        endpoint["conditions"]["terminating"] = False
+        other = deepcopy(endpoint)
+        other["addresses"] = ["172.19.0.3"]
+        source["endpoints"].append(other)
+        self.render(expected=expected)
+        source["endpoints"].pop()
+        endpoint["addresses"] = ["10.244.0.1"]
+        self.render(expected=expected)
 
 
 if __name__ == "__main__":

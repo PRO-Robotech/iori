@@ -66,8 +66,6 @@ assignmentController:
     enabled: true
   nativeAdmission:
     apiServerCIDR: {$ref: network.nativeAdmissionCIDR}
-    caBundleFile: native-admission-server-ca.crt
-    clientCASha256: {$ref: pins.nativeAdmissionClientCA}
   federationAPIServer:
     cidr: {$ref: network.federationCIDR}
     port: {$ref: network.federationPort}

@@ -188,10 +188,10 @@ V59_BUILD_REGISTRY_SHA256 = {
     "deploy/observability/values.schema.json": "806ff9679f08ce74638e445a00fae0ceb10918b7e6876a0df44fcad662f7c8b2",
     f"{PREREQUISITES}/kyverno-zot-workload-identity.yaml": "24fca997942d746cc77df0c042721ca037020ebbf0bcda45540a2a7b398c0e83",
     KIND_BUILD_REGISTRY: "77181dda3f3c86b2e5ff80144b0f3f14dd93ec2e3771b80467f1e88902498485",
-    f"{PREREQUISITES}/kind-openbao.yaml": "e0da3b4ab18c6f17793b207e84b7cfb087287c4e4146b87b272957f2341cad23",
+    f"{PREREQUISITES}/kind-openbao.yaml": "128b0bac8cb590646a4a4cc3ed7d249f69a169c770327525ef7edfb119cf8970",
     f"{PREREQUISITES}/release-zot.yaml": "200ed18454d1e2646adcb2fff11f1fdbe173f6aade31c8d20e5c7ed996fa408a",
     f"{PREREQUISITES}/helm/release-authority/Chart.yaml": "b0b89d81c689554b56de05f1f266b7b7fe1832e8536c5ac28e337c20ca8632d3",
-    f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "7aeb1981cc415dc1b28cb1078c7c29d3570dc0a4f2eef841b814cfe55062d303",
+    f"{PREREQUISITES}/helm/release-authority/templates/authority.yaml": "32e92c8aeaeba4f434be20c4fb1ec06563e298f0f05e5278b1ae734f090ab91c",
     f"{PREREQUISITES}/helm/release-authority/values.yaml": "bb84694faa6e0bf05383112ba5e267260218eb023b419012f786702efb35e2e4",
 }
 V58_HELM_ADDITIONS = (
@@ -235,7 +235,7 @@ V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
 # After reviewing an intentional install input change, update this pin with kind_install_plan_sha256.
-V59_KIND_INSTALL_PLAN_SHA256 = "d04dd2f1b02a65293f4155187ea57e98b0264c89251de5ece7705c9fb072431a"
+V59_KIND_INSTALL_PLAN_SHA256 = "5302e3c346434b039425e01c0110f882450ecd79e1cd77c6e49bd87a1a5ad63b"
 V53_HELM_ADDITIONS = (
     KIND_RUNBOOK,
     "docs/deployment/cli.md",
@@ -579,13 +579,10 @@ V52_HELM_ADDITIONS = (
         "kaname/patches/postgres-mtls.patch",
         "kaname/patches/native-migration.patch",
         "kind-openbao.yaml",
-        "admission/admission.yaml",
-        "admission/webhook.kubeconfig",
         "node/hosts",
         "node/registries/zot.prt-zot.svc.cluster.local_5000_/hosts.toml",
         "helm/bao-certificates/templates/kind-zot.yaml",
         "helm/bao-certificates/tests/zot.py",
-        "helm/bao-certificates/templates/kind-admission.yaml",
         "helm/bao-certificates/tests/render.py",
         "helm/kaname-auth-edge/templates/_trust.tpl",
         "helm/application-publisher/Chart.yaml",

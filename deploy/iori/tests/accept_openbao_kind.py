@@ -799,7 +799,7 @@ def web_spec(image, *, updated=False):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "b5a0e349e5d7a652b887c6212f9010daf70421f9ad7901300f2bd4970cb5f511"
+CERTIFICATE_BINDINGS_SHA256 = "d28b19305ee407251dd0d5574b4e3b342a2b1d71095a78900718941bf6cb8439"
 
 
 def certificate_bindings_digest(items):
@@ -824,7 +824,7 @@ def certificate_bindings_digest(items):
 
 
 def verify_installed_certificates(items):
-    counts = {"prt-iori": 33, "prt-kaname": 10, "prt-openbao": 4, "prt-envoy": 4,
+    counts = {"prt-iori": 33, "prt-kaname": 10, "prt-openbao": 3, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
     issuers, references, leaves, outputs = set(), set(), set(), set()
     for obj in items:
@@ -858,10 +858,99 @@ def verify_installed_certificates(items):
             require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
             role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
-    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 59 and issuers == references,
+    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 58 and issuers == references,
             "unexpected certificate, output or issuer inventory")
-    require(len(items) == 118 and certificate_bindings_digest(items) == CERTIFICATE_BINDINGS_SHA256,
+    require(len(items) == 116 and certificate_bindings_digest(items) == CERTIFICATE_BINDINGS_SHA256,
             "installed certificate identities, signing roles or output names differ from the Kind package")
+
+
+ADMISSION_SERVICE = "iori-controller-native-create"
+ADMISSION_SOURCE = "prt-iori/tls-iori-controller-admission-server"
+ADMISSION_PATHS = {
+    "MutatingWebhookConfiguration": {"/mutate"},
+    "ValidatingWebhookConfiguration": {
+        "/validate", "/validate/native-create", "/validate/native-update", "/validate/native-material-create",
+    },
+}
+
+
+def verify_admission_bundles(configs, root):
+    require(len(configs) == 2 and {c["kind"] for c in configs} == set(ADMISSION_PATHS),
+            "both Iori webhook registrations are required")
+    for config in configs:
+        meta = config["metadata"]
+        annotations = meta.get("annotations", {})
+        require(meta["name"] == ADMISSION_SERVICE and
+                annotations.get("cert-manager.io/inject-ca-from") == ADMISSION_SOURCE and
+                not {"cert-manager.io/inject-ca-from-secret", "cert-manager.io/inject-apiserver-ca"} & annotations.keys(),
+                "unexpected Iori webhook CA source")
+        remaining = ADMISSION_PATHS[config["kind"]].copy()
+        for hook in config["webhooks"]:
+            client = hook["clientConfig"]
+            service = client.get("service", {})
+            path = service.get("path")
+            require(hook.get("failurePolicy") == "Fail" and "url" not in client and
+                    service.get("name") == ADMISSION_SERVICE and service.get("namespace") == "prt-iori" and
+                    service.get("port") == 443 and path in remaining, "unexpected Iori webhook route or failure policy")
+            remaining.remove(path)
+            try:
+                bundle = base64.b64decode(client.get("caBundle", ""), validate=True)
+            except (TypeError, ValueError) as error:
+                raise AcceptanceFailure(f"invalid injected CA for {path}") from error
+            require(bundle and bundle.strip() == root.encode("ascii").strip(),
+                    f"expected the OpenBao root injected by cert-manager for {path}")
+        require(not remaining, "missing Iori admission routes")
+
+
+def verify_admission_control_plane(pods, daemonsets):
+    require(len(pods) == 1, "expected one Kind API server")
+    spec = pods[0]["spec"]
+    servers = [c for c in spec["containers"] if c["name"] == "kube-apiserver"]
+    require(len(servers) == 1, "missing Kind API server container")
+    flags = servers[0].get("command", []) + servers[0].get("args", [])
+    require(not any(flag.split("=", 1)[0] in ("--admission-control-config-file", "--service-account-jwks-uri")
+                    for flag in flags), "unexpected custom webhook or JWKS configuration on kube-apiserver")
+    require(not any("iori" in v.get("hostPath", {}).get("path", "") and
+                    "admission" in v["hostPath"]["path"] for v in spec.get("volumes", [])),
+            "unexpected Iori admission host volume")
+    require(not any(ds["metadata"]["name"] == "iori-kind-admission-client" for ds in daemonsets),
+            "retired admission client is still installed")
+
+
+def verify_admission_network(policy):
+    labels = {"app.kubernetes.io/name": "iori-controller", "app.kubernetes.io/instance": "iori-controller"}
+    require(policy.get("podSelector") == {"matchLabels": labels} and "Ingress" in policy.get("policyTypes", []) and
+            policy.get("ingress") == [{"from": [{"ipBlock": {"cidr": "10.244.0.1/32"}}],
+                                      "ports": [{"protocol": "TCP", "port": 9444}]}],
+            "expected the Kind node /32 on the controller admission port only")
+
+
+def verify_admission_transport(runner):
+    read = runner.read_kube
+    verify_admission_control_plane(
+        read("-n", "kube-system", "get", "pods", "-l", "component=kube-apiserver")["items"],
+        read("-n", "prt-openbao", "get", "daemonsets.apps")["items"],
+    )
+    verify_admission_network(read("-n", "prt-iori", "get", "networkpolicy", "iori-controller")["spec"])
+    trust = read("-n", "prt-iori", "get", "configmap", "bao-certificates-trust")
+    root = trust["data"]["root.crt"]
+    configs = [read("get", kind.lower() + "s.admissionregistration.k8s.io", ADMISSION_SERVICE)
+               for kind in ADMISSION_PATHS]
+    verify_admission_bundles(configs, root)
+    # Complete a real HTTP exchange with no client key. GET cannot submit a review.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.hostname_checks_common_name = False
+    context.load_verify_locations(cadata=root)
+    dns = f"{ADMISSION_SERVICE}.prt-iori.svc"
+    with port_forward(runner.kubectl, "prt-iori", f"svc/{ADMISSION_SERVICE}", 443) as port, \
+            socket.create_connection(("127.0.0.1", port), timeout=10) as tcp, \
+            context.wrap_socket(tcp, server_hostname=dns) as conn:
+        conn.sendall(f"GET /mutate HTTP/1.1\r\nHost: {dns}\r\nConnection: close\r\n\r\n".encode("ascii"))
+        with http.client.HTTPResponse(conn) as response:
+            response.begin()
+            require(response.status == 405 and response.getheader("Allow") == "POST",
+                    "expected the admission handler over server-authenticated TLS")
 
 
 @dataclass(frozen=True)
@@ -1068,9 +1157,11 @@ class Acceptance:
         require(all(str(release.get("revision")) == "1" for release in releases), "expected first Helm revisions")
         self.phase("verify seven completed installation Jobs and their Helm owners")
         self.verify_install_jobs()
-        self.phase("verify 59 ready certificates and issuers, including 33 in prt-iori")
+        self.phase("verify 58 ready certificates and issuers, including 33 in prt-iori")
         verify_installed_certificates(self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"])
 
+        self.phase("verify cert-manager injection on all five admission routes and server-only TLS")
+        verify_admission_transport(self)
         with ExitStack() as stack:
             self.phase("start loopback forwards to admin and public Envoy")
             admin = (self.kubectl, "prt-iori", "pod/iori-admin-0")

@@ -39,6 +39,8 @@ func TestOnlyOneAdapterModeStarts(t *testing.T) {
 		{"key consumer rejects DNS", []string{"wait-platform-key-consumer", "prt-iori", "https://wrong.test:443"}, 1, "invalid Kubernetes API origin for OpenBao bootstrap"},
 		{"D5 initializer requires origin", []string{"initialize-d5-lease-key", "installation", "release", "pin"}, 2, "PIN KUBERNETES_ORIGIN"},
 		{"help", []string{"--help"}, 0, usage},
+		{"admission sync removed", []string{"kind-admission-cert", "sync"}, 2, usage},
+		{"admission readiness removed", []string{"kind-admission-cert", "ready"}, 2, usage},
 		{"controller flags", []string{"openbao-platform-controller", "--config", cfg}, 2, "usage: iori-adapter openbao-platform-controller"},
 		{"certificate namespace", []string{"verify-bao-certificates", "other"}, 1, "unsupported OpenBao certificate namespace"},
 		{"certificate profile needs a role hash", []string{"verify-bao-certificates", "prt-iori", "iori-base"}, 2, "NAMESPACE [iori-base ROLE_SHA256]"},

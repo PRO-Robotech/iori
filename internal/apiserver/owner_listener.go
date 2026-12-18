@@ -40,7 +40,7 @@ func serveOwner(ctx context.Context, server *http.Server, name string, serve fun
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
-		return fmt.Errorf("could not serve the %s mTLS listener", name)
+		return fmt.Errorf("could not serve the %s TLS listener", name)
 	case <-ctx.Done():
 		grace, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()

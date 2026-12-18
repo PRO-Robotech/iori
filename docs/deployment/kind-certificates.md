@@ -1,6 +1,8 @@
 # Сертификаты Iori и служб Kind
 
-На [чистом Kind](openbao-kind.md) для ревизии `bb1dead195165598a278b06b06be03f904d0113e` проверены все 59 Certificate и 59 Issuer. Имена, назначения, выходные Secret и потребители Iori совпали с [предыдущим запуском](openbao-kind.md#чистый-kind-с-пакетом-bc521284). [Проверка публичных данных](../../scripts/verify-kind-pki.py) сверяет подпись запроса, открытый ключ, CN, SAN, назначение выданного X.509 и цепочку доверия. Все 59 открытых ключей различаются. Имя Secret взято из `spec.secretName`. Читать закрытые ключи для сверки не требуется.
+В [профиле Kind](openbao-kind.md) ожидаются 58 Certificate и 58 Issuer. [Проверка публичных данных](../../scripts/verify-kind-pki.py) сверяет подпись запроса, открытый ключ, CN, SAN, назначение выданного X.509 и цепочку доверия. Все 58 ключей должны различаться. Имя Secret берётся из `spec.secretName`. Доступ к закрытым ключам для этой проверки не требуется.
+
+Для вызова [вебхука Iori](openbao-bootstrap-calls.md#как-kubernetes-вызывает-вебхук) Kubernetes проверяет серверный сертификат `tls-iori-controller-admission-server`. Cert-manager подставляет его CA во все записи обеих конфигураций вебхука. Клиентский ключ для этого соединения не выпускается.
 
 ## Как читать имена
 
@@ -85,9 +87,9 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-bao42-01a27eab
 
 ## Остальные службы стенда
 
-Среди всех 59 сертификатов есть 32 клиента, 16 серверов, 3 участника с обоими назначениями, 7 ключей подписи и 1 CA. У 57 рабочих сертификатов цепочки через 25 промежуточных центров сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
+Среди всех 58 сертификатов есть 31 клиент, 16 серверов, 3 участника с обоими назначениями, 7 ключей подписи и 1 CA. У 56 рабочих сертификатов цепочки через 24 промежуточных центров сходятся к единому корню OpenBao. Два объекта для первого старта в `prt-openbao` образуют отдельную начальную цепочку.
 
-Вне `prt-iori` у 19 объектов имена Secret и Certificate различаются. Таблица перечисляет выходные Secret для проверки установленных потребителей.
+Вне `prt-iori` у 18 объектов имена Secret и Certificate различаются. Таблица перечисляет выходные Secret для проверки установленных потребителей.
 
 | Namespace | Certificate | Роль | Secret |
 |---|---|---|---|
@@ -111,7 +113,6 @@ python3 -IB scripts/verify-kind-pki.py --context kind-iori-bao42-01a27eab
 | `prt-observability` | `tls-victoria-operator-webhook-server` | Сервер | `iori-victoria-operator-validation` |
 | `prt-oci-publish` | `tls-application-publisher-server` | Сервер | совпадает |
 | `prt-oci-publish` | `tls-iori-application-publisher-signer` | Подпись | `tls-application-publisher` |
-| `prt-openbao` | `tls-kube-apiserver-to-iori-controller-client` | Клиент | `tls-native-admission-client` |
 | `prt-openbao` | `tls-openbao-bootstrap-ca` | Удостоверяющий центр | `iori-kind-openbao-ca` |
 | `prt-openbao` | `tls-openbao-bootstrap-server` | Сервер | `openbao-tls` |
 | `prt-openbao` | `tls-openbao-server` | Сервер | совпадает |

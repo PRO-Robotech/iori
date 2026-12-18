@@ -166,7 +166,7 @@ func (cfg assignmentControllerConfig) embeddedWorkloadRegistryMaterials(embedded
 		workload := cfg.AccountTemplate.InstallationWorkload
 		paths = append(paths, workload.IdentityTokenFile, workload.DeploymentTokenFile)
 		if admission := workload.NativeAdmission; admission != nil {
-			paths = append(paths, admission.Listen.CertificateFile, admission.Listen.KeyFile, admission.Listen.ClientCAFile)
+			paths = append(paths, admission.Listen.CertificateFile, admission.Listen.KeyFile)
 		}
 		if status := workload.OrdinaryStatus; status != nil {
 			peers = append(peers, status.Observer.TLS, status.Readback.TLS)

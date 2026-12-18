@@ -45,11 +45,9 @@ accountTemplate:
     identityTokenFile: /var/run/iori/kubernetes/identity-token
     deploymentTokenFile: /var/run/iori/kubernetes/deployment-token
     nativeAdmission:
-      callerUri: {$ref: network.kubeAPIServerCallerUri}
       listen:
         address: :9444
         certificateFile: /var/run/iori/controller/native-admission.crt
-        clientCAFile: /var/run/iori/controller/kube-apiserver-client-ca.crt
         keyFile: /var/run/iori/controller/native-admission.key
     ordinaryStatus:
       observer:

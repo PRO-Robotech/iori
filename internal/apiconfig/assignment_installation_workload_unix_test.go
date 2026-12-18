@@ -8,13 +8,10 @@ package apiconfig
 import (
 	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -24,7 +21,6 @@ import (
 	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
-	"github.com/PRO-Robotech/iori/internal/nativeadmission"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 	"github.com/PRO-Robotech/iori/pkg/controllerclient"
@@ -118,60 +114,6 @@ func TestAssignmentControllerInstallationWorkloadRegistryCredentialIsolation(t *
 		if err == nil || !strings.Contains(err.Error(), "separate projected bearer token file") {
 			t.Fatalf("a shared registry credential path was not rejected: %v", err)
 		}
-	}
-}
-
-func TestInstalledNativeAdmissionRequiresKubeAPIServerPeer(t *testing.T) {
-	cfg := installationWorkloadConfigFixture(t)
-	cert, key := writeInstallationCertificate(t, cfg.StateDirectory)
-	const callerURI = "spiffe://fixture.test/installation/kube-apiserver"
-	cfg.AccountTemplate.InstallationWorkload.NativeAdmission = &assignmentNativeCreateAdmission{
-		CallerURI: callerURI,
-		Listen:    ControllerListener{Address: ":8443", CertificateFile: cert, KeyFile: key, ClientCAFile: cert},
-	}
-	runtime, err := OpenAssignmentController(t.Context(), writeInstallationWorkloadConfig(t, cfg), false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(runtime.Close)
-	server := runtime.Admission
-	if server == nil || server.TLSConfig.ClientAuth != tls.RequireAndVerifyClientCert || server.TLSConfig.ClientCAs == nil {
-		t.Fatal("configured native admission must use verified kube-apiserver mTLS")
-	}
-	for _, test := range []struct {
-		name, path, uri, body, denial string
-		want                          int
-	}{
-		{"CREATE without peer", nativeadmission.NativeCreatePath, "", `{}`, "", http.StatusForbidden},
-		{"CREATE with other peer", nativeadmission.NativeCreatePath, "spiffe://fixture.test/installation/other", `{}`, "", http.StatusForbidden},
-		{"CREATE with installed peer", nativeadmission.NativeCreatePath, callerURI, `{}`, "", http.StatusBadRequest},
-		{"UPDATE without peer", nativeadmission.NativeUpdatePath, "", `{}`, "", http.StatusForbidden},
-		{"UPDATE with other peer", nativeadmission.NativeUpdatePath, "spiffe://fixture.test/installation/other", `{}`, "", http.StatusForbidden},
-		{"UPDATE with installed peer", nativeadmission.NativeUpdatePath, callerURI, `{}`, "", http.StatusBadRequest},
-		{"scale subresource with installed peer", nativeadmission.NativeUpdatePath, callerURI,
-			`{"apiVersion":"admission.k8s.io/v1","kind":"AdmissionReview","request":{"operation":"UPDATE",
-			"uid":"33112233-4455-4677-8899-aabbccddeeff","name":"ien-11111111111111111","namespace":"acc11111111111111111",
-			"subResource":"scale","kind":{"group":"autoscaling","version":"v1","kind":"Scale"},
-			"resource":{"group":"apps","version":"v1","resource":"deployments"},
-			"options":{"apiVersion":"meta.k8s.io/v1","kind":"UpdateOptions"}}}`,
-			`"allowed":false,"status":{"code":400,`, http.StatusOK},
-	} {
-		t.Run(test.name, func(t *testing.T) {
-			request := httptest.NewRequest(http.MethodPost, test.path+"?timeout=5s", strings.NewReader(test.body))
-			request.Header.Set("Content-Type", "application/json")
-			if test.uri != "" {
-				leaf := launchAdmissionTestPeer(t, test.uri, time.Now().Add(time.Minute))
-				request.TLS = &tls.ConnectionState{
-					HandshakeComplete: true, PeerCertificates: []*x509.Certificate{leaf},
-					VerifiedChains: [][]*x509.Certificate{{leaf}},
-				}
-			}
-			response := httptest.NewRecorder()
-			server.Handler.ServeHTTP(response, request)
-			if response.Code != test.want || !strings.Contains(response.Body.String(), test.denial) {
-				t.Fatalf("HTTP status = %d, want %d, response %s", response.Code, test.want, response.Body)
-			}
-		})
 	}
 }
 

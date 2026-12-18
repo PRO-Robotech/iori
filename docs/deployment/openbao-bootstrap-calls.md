@@ -2,19 +2,20 @@
 
 В [инструкции установки](openbao-kind.md) приведены команды Helm. Здесь указаны обращения самих компонентов. Вручную повторять эти вызовы не требуется. Методы и пути отражают профиль OpenBao v59. В путях OpenBao префикс `/v1` относится к HTTP API, а `/v1` на конце некоторых логических имён обозначает версию формата Iori.
 
-## Кто аутентифицирует вебхук
+## Как Kubernetes вызывает вебхук
 
-| Соединение | Кто проверяет отправителя | Что подтверждает личность |
-|---|---|---|
-| `iori-controller → kube-apiserver` | Kubernetes | Bearer-токен ServiceAccount `prt-iori/iori-controller` для Kubernetes API. После входа действуют правила RBAC. |
-| `kube-apiserver → iori-controller-native-create.prt-iori.svc:443` | Вебхук в процессе `iori-controller`, порт 9444 | Клиентский сертификат API-сервера с URI `spiffe://iori-kind.local/kubernetes/kube-apiserver`. |
-| То же соединение, проверка сервера | Kubernetes | Сертификат сервера `tls-iori-controller-admission-server`, DNS-имя Service и доверенный CA в `clientConfig.caBundle`. |
+Вебхук работает в `iori-controller` на порту 9444. Пользовательский API Iori в этом обмене не участвует.
 
-Kubernetes посылает новый запрос `POST` с объектом `AdmissionReview`. Поле `request.userInfo` описывает инициатора исходной операции. Например, Deployment отправляет контроллер Iori, а Pod для его ReplicaSet обычно создаёт контроллер Kubernetes. Токен исходного запроса в `userInfo` не передаётся. Сведения об инициаторе можно использовать после проверки отправителя самого AdmissionReview.
+| Направление | Что проверяется |
+|---|---|
+| Контроллер → Kubernetes API | Kubernetes проверяет токен ServiceAccount `prt-iori/iori-controller` и применяет RBAC. |
+| Kubernetes API → `iori-controller-native-create.prt-iori.svc:443` | Клиент Kubernetes проверяет имя Service и цепочку серверного сертификата. Для этого соединения достаточно обычного TLS. |
 
-Для исходящего запроса из Pod контроллера Kubernetes проверяет [токен ServiceAccount](https://kubernetes.io/docs/concepts/security/service-accounts/). В обратном направлении у API-сервера отдельное соединение. На [слушателе вебхука](../../internal/apiconfig/owner_listener.go) сначала проверяется клиентская цепочка TLS. Затем [обработчик](../../internal/apiconfig/launch_admission.go) сверяет срок и точный URI удостоверения API-сервера. Это позволяет доверять `request.userInfo` при записи решения о допуске. Пользовательский API Iori в этом обмене не участвует.
+Чарт [bao-certificates](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml) заказывает у OpenBao через `Issuer/bao-native-admission` один серверный сертификат. Cert-manager сохраняет пару в `Secret/tls-iori-controller-admission-server`. На обеих конфигурациях вебхука чарт Iori указывает `cert-manager.io/inject-ca-from: prt-iori/tls-iori-controller-admission-server`. [CA Injector](https://cert-manager.io/docs/concepts/ca-injector/) берёт CA из этого источника, заполняет `clientConfig.caBundle` всех пяти записей и обновляет его при смене CA. [Слушатель](../../internal/apiconfig/admission_listener.go) перечитывает пару при новом соединении. При неверной паре TLS завершается ошибкой. Ключ на узел управления не копируется.
 
-[Проверка через локальный HTTPS](../../internal/apiconfig/native_create_transport_unix_test.go) использует штатные настройки TLS и обработчик контроллера с тестовым CA. Заголовок `Authorization: Bearer …` без клиентского сертификата не попадает в HTTP-обработчик. Сертификат того же CA с чужим URI приводит к HTTP 403. Сертификат с ожидаемым URI позволяет начать разбор `AdmissionReview` без Bearer-токена. Это ещё не разрешение операции. Например, на пустой объект `{}` парсер отвечает HTTP 400.
+Kubernetes передаёт в `POST` объект `AdmissionReview`. Поле `request.userInfo` описывает инициатора исходной операции и не удостоверяет отправителя HTTP-запроса. Например, Deployment создаёт контроллер Iori, а Pod его ReplicaSet обычно создаёт контроллер Kubernetes. Исходный токен не пересылается. Вход ограничен внутренним Service и NetworkPolicy на TCP 9444. В профиле одного узла Kind для этого разрешён адрес шлюза `10.244.0.1/32`. Сам узел и его привилегированные процессы входят в границу доверия. Обычные приложения не должны получать сеть узла или привилегии узла. На другой площадке проверьте фактический источник запросов и исполнение сетевых правил CNI.
+
+Обработчик сверяет операцию и объект с подготовленным планом и текущим состоянием. Проверки Pod учитывают владельца и ServiceAccount приложения. При недоступности вебхука действует `failurePolicy: Fail`. [Тест транспорта](../../internal/apiconfig/native_create_transport_unix_test.go) проверяет установку соединения без ключа клиента, доверие к CA, имя сервиса, ротацию и отказ при недопустимой операции.
 
 Обработчики и их действия определены в [регистрации маршрутов](../../internal/apiconfig/native_create_admission.go) и [чарте контроллера](../../deploy/iori/templates/assignment-controller.yaml).
 
@@ -26,14 +27,6 @@ Kubernetes посылает новый запрос `POST` с объектом `
 | `/mutate`, `/validate` | Подготавливает и проверяет управляемый Pod. Для реального разрешённого Pod Deployment связывает UID с проверенным планом и существующей идентичностью приложения. |
 
 [Решение о допуске](../../internal/assignmentcontroller/native_create_witness.go) ещё не доказывает, что Kubernetes сохранил объект. Контроллер отдельно проверяет объект и его владельца. UID экземпляра нужен для этого сопоставления. Права на секреты выдаются общей учётной записи приложения.
-
-### Где участвует cert-manager
-
-Обе пары выпускаются через отдельные Issuer OpenBao. [Инвентарь](../../deploy/kind-mvp/prerequisites/helm/bao-certificates/files/inventory.yaml) разделяет клиентскую и серверную роли. В этом профиле Helm задаёт публичный `caBundle` при создании webhook-конфигураций. [CA Injector](https://cert-manager.io/docs/concepts/ca-injector/) умеет поддерживать это поле по аннотации `cert-manager.io/inject-ca-from`. Поле содержит доверенные CA для проверки сервера. Закрытый ключ клиента туда не помещается.
-
-Для обеих разновидностей вебхука [AdmissionConfiguration](../../deploy/kind-mvp/prerequisites/admission/admission.yaml) указывает на [клиентский kubeconfig](../../deploy/kind-mvp/prerequisites/admission/webhook.kubeconfig) API-сервера. [Синхронизатор](../../internal/kindadmissioncert/run_linux.go) в DaemonSet `iori-kind-admission-client` раз в две секунды читает смонтированный Secret `tls-native-admission-client` и доверенный CA. Он проверяет соответствие ключа, цепочку, срок, клиентское назначение и URI. При изменении пары он пишет новое поколение файлов и атомарно переключает `current`. Подкаталог узла доступен API-серверу только для чтения. При неполной ротации предыдущая пара остаётся на месте. Контейнер работает с файлами, без вызовов API выдачи сертификатов.
-
-[Kubernetes поддерживает отдельный Bearer-токен для вызовов вебхука](https://kubernetes.io/docs/reference/access-authn-authz/extensible-admission-controllers/#authenticate-api-servers). Для смены схемы потребуется настроить предъявление и ротацию токена на стороне API-сервера и изменить [проверку клиента в Iori](../../internal/apiconfig/launch_admission.go). Существующий ServiceAccount контроллера используется для исходящих запросов в Kubernetes.
 
 ## Как работают системные Job
 

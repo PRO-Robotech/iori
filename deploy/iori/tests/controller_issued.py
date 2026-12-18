@@ -11,9 +11,7 @@ KANAME_ISSUER = "https://kaname.prt-kaname.svc.cluster.local:9096"
 KANAME_JWKS = "https://kaname-internal.prt-kaname.svc.cluster.local:9097"
 IORI_ORIGIN = "https://iori-api-private.prt-iori.svc.cluster.local:9443"
 SERVER_SPKI = sha256(b"Kaname server").hexdigest()
-APISERVER_CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
 SERVER_CA = "-----BEGIN CERTIFICATE-----\nU2VydmVyIENB\n-----END CERTIFICATE-----\n"
-CLIENT_CA = "-----BEGIN CERTIFICATE-----\nQ2xpZW50IENB\n-----END CERTIFICATE-----\n"
 EXTERNAL_CA = "-----BEGIN CERTIFICATE-----\nRXh0ZXJuYWwgQ0E=\n-----END CERTIFICATE-----\n"
 ISSUED_EGRESS = [
     {"namespace": "prt-kaname", "podLabels": {"app": "kaname"}, "port": port} for port in (9096, 9097)
@@ -73,9 +71,8 @@ def install_public_inputs(documents):
     public_map(documents, "prt-kaname", "kaname-server-public", {"kaname-server.spki.sha256": SERVER_SPKI})
     public_map(documents, NAMESPACE, "bao-certificates-trust", {
         authority + ".ca.crt": SERVER_CA for authority in (
-            "backend-servers", "kaname-server", "native-admission-server", "proxy-client")
+            "backend-servers", "kaname-server", "proxy-client")
     })
-    public_map(documents, NAMESPACE, "iori-controller-apiserver-trust", {"ca.crt": CLIENT_CA, "callerUri": APISERVER_CALLER})
     signers = public_map(documents, NAMESPACE, "iori-certificates-public", {
         **{role + ".ed25519": urlsafe_b64encode(sha256(role.encode()).digest()).decode().rstrip("=")
            for role in ("api-route-proof", "vault-projection-proof-signing", "delivery-proof", "workload-owner")},

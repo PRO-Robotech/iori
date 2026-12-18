@@ -4,20 +4,20 @@
 package apiconfig
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/PRO-Robotech/iori/internal/jobeffectapi"
 	"github.com/PRO-Robotech/iori/internal/launchadmission"
-	"github.com/PRO-Robotech/iori/internal/ownerhttp"
 )
 
 type launchAdmissionConfiguration struct {
 	Version             int                              `json:"version"`
-	Listen              ControllerListener               `json:"listen"`
-	CallerURI           string                           `json:"callerUri"`
+	Listen              HTTPSListener                    `json:"listen"`
 	Namespaces          []string                         `json:"namespaces"`
 	CarrierImage        string                           `json:"carrierImage"`
 	VaultAgentImage     string                           `json:"vaultAgentImage"`
@@ -50,13 +50,13 @@ func (cfg launchAdmissionConfiguration) jobPodRegistrar(server *http.Server) (la
 	if len(cfg.JobPodRegistrations) == 0 || cfg.VaultAgentImage != "" {
 		return nil, errors.New("Job Pod registration requires a complete direct-only owner map")
 	}
-	leaf := server.TLSConfig.Certificates[0].Leaf
-	if leaf == nil || len(leaf.URIs) != 1 {
-		return nil, errors.New("Job Pod registration requires an exact launcher listener URI")
+	serving, err := server.TLSConfig.GetCertificate(nil)
+	if err != nil {
+		return nil, err
 	}
-	listenerPeer := leaf.URIs[0].String()
-	if !ownerhttp.ValidPeerURI(listenerPeer) || !ownerhttp.MatchesPeerURI(leaf, listenerPeer) || listenerPeer == cfg.CallerURI {
-		return nil, errors.New("Job Pod registration requires a separate launcher listener identity")
+	var listenerURIs []string
+	for _, uri := range serving.Leaf.URIs {
+		listenerURIs = append(listenerURIs, uri.String())
 	}
 	expected := make(map[launchJobKey]struct{})
 	for _, approval := range cfg.DirectApprovals {
@@ -74,12 +74,15 @@ func (cfg launchAdmissionConfiguration) jobPodRegistrar(server *http.Server) (la
 			return nil, errors.New("Job Pod registration owner names an unapproved or duplicate Job")
 		}
 		serverPeer := route.Connection.PeerURI
-		if serverPeer == cfg.CallerURI || serverPeer == listenerPeer {
+		if slices.Contains(listenerURIs, serverPeer) {
 			return nil, errors.New("Job Pod registration requires a separate owner identity")
 		}
-		trust, err := loadWorkloadOwnerTransport(route.Connection, 2*time.Second, cfg.CallerURI, listenerPeer, serverPeer)
+		trust, err := loadWorkloadOwnerTransport(route.Connection, 2*time.Second, append(listenerURIs, serverPeer)...)
 		if err != nil {
 			return nil, err
+		}
+		if bytes.Equal(serving.Leaf.RawSubjectPublicKeyInfo, trust.ClientCertificate.Leaf.RawSubjectPublicKeyInfo) {
+			return nil, errors.New("Job Pod registration requires a separate client key")
 		}
 		routes[key], err = jobeffectapi.NewJobPodRegistrationClient(trust)
 		if err != nil {
@@ -89,8 +92,7 @@ func (cfg launchAdmissionConfiguration) jobPodRegistrar(server *http.Server) (la
 	return routes, nil
 }
 
-// OpenLaunchAdmission loads the external platform webhook and authenticates the
-// installed kube-apiserver peer before passing it an AdmissionReview.
+// OpenLaunchAdmission открывает HTTPS-слушатель для AdmissionReview от kube-apiserver.
 func OpenLaunchAdmission(path string) (*http.Server, error) {
 	raw, err := readMaterial(path, maxConfigSize, false)
 	if err != nil {
@@ -102,10 +104,10 @@ func OpenLaunchAdmission(path string) (*http.Server, error) {
 	if err := decodeStrictJSON(raw, &cfg, "launcher admission configuration"); err != nil {
 		return nil, err
 	}
-	if cfg.Version != 1 || !ownerhttp.ValidPeerURI(cfg.CallerURI) {
-		return nil, errors.New("launcher admission requires version 1 and an exact kube-apiserver peer URI")
+	if cfg.Version != 1 {
+		return nil, errors.New("launcher admission requires version 1")
 	}
-	server, err := ownerListener(cfg.Listen, "launcher admission", 3*time.Second)
+	server, err := admissionListener(cfg.Listen, "launcher admission", 3*time.Second)
 	if err != nil {
 		return nil, err
 	}
@@ -120,17 +122,6 @@ func OpenLaunchAdmission(path string) (*http.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	server.Handler = kubeAPIServerAdmission(cfg.CallerURI, admission)
+	server.Handler = admission
 	return server, nil
-}
-
-func kubeAPIServerAdmission(callerURI string, handler http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || !ownerhttp.PeerValidAt(*r.TLS, time.Now()) ||
-			!ownerhttp.MatchesPeerURI(r.TLS.PeerCertificates[0], callerURI) {
-			http.Error(w, "kube-apiserver peer required", http.StatusForbidden)
-			return
-		}
-		handler.ServeHTTP(w, r)
-	})
 }

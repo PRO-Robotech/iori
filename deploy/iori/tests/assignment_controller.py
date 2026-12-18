@@ -23,9 +23,6 @@ from controller_installation_workload import (
     IMAGE,
     MATERIAL,
     NAMESPACE,
-    NATIVE_CLIENT_CA,
-    ISSUED_NATIVE_VALUES,
-    NATIVE_SERVER_CA,
     NATIVE_VALUES,
     REVISION,
 )
@@ -33,7 +30,6 @@ from controller_installation_workload import (
 KANAME_ISSUER = "https://kaname.prt-kaname.svc.cluster.local:9096"
 KANAME_JWKS = "https://kaname-internal.prt-kaname.svc.cluster.local:9097"
 SERVER_SPKI = sha256(b"Kaname server").hexdigest()
-CLIENT_URI = issued.APISERVER_CALLER
 
 
 def controller_peer(origin, uri, name):
@@ -69,12 +65,6 @@ def bao_values(cold=False):
     else:
         account = config["accountTemplate"]
         workload = account["installationWorkload"]
-        workload["nativeAdmission"] = {
-            "callerUri": CLIENT_URI, "listen": {
-                "address": ":9444", "certificateFile": f"{MATERIAL}/native-admission.crt",
-                "keyFile": f"{MATERIAL}/native-admission.key", "clientCAFile": f"{MATERIAL}/kube-apiserver-client-ca.crt",
-            },
-        }
         owner = account["owners"][0]["embeddedWorkload"]
         del owner["planOwner"]
         owner["render"] = {"readOnlyRootFilesystem": True}
@@ -96,8 +86,6 @@ def bao_values(cold=False):
             "policyOwner": controller_peer("https://iori-vault-projection-proof.prt-iori.svc.cluster.local:443",
                                             "spiffe://iori-kind.local/owners/iori-proxy", "controller-plan-policy"),
         }}
-        controller["nativeAdmission"] = {**NATIVE_VALUES, "caBundleFile": "native-admission-server-ca.crt",
-                                         "clientCASha256": sha256(NATIVE_CLIENT_CA.encode()).hexdigest()}
         controller["workloadJournal"] = {"enabled": True}
         values["nativeWorkloadRuntimeClass"] = {"name": "iori-native-workload", "handler": "runc"}
         values["walOwner"] = {"enabled": True, "allowedCallers": {"assignmentController": {
@@ -135,7 +123,7 @@ def status_values():
             "image": IMAGE,
             "sourceRevision": REVISION,
             "federationAPIServer": {"cidr": "192.0.2.4/32", "port": 6443},
-            "nativeAdmission": ISSUED_NATIVE_VALUES,
+            "nativeAdmission": dict(NATIVE_VALUES),
             "workloadJournal": {"enabled": True},
             "externalPeerTrust": {"planOwner": {"configMap": "fixture-plan-owner-trust",
                                                 "caSha256": sha256(issued.EXTERNAL_CA.encode()).hexdigest()}},
@@ -287,11 +275,6 @@ class AssignmentControllerStatusTests(unittest.TestCase):
         self.install_bao_inputs()
         values = bao_values()
         values["kindApplication"] = {"enabled": True}
-        configmaps = f"/api/v1/namespaces/{NAMESPACE}/configmaps"
-        receipt = self.server.documents[f"{configmaps}/iori-controller-apiserver-trust"]
-        receipt["metadata"]["resourceVersion"] = "1"
-        trust = self.server.documents[f"{configmaps}/bao-certificates-trust"]["data"]
-        trust["native-admission-client.ca.crt"] = NATIVE_CLIENT_CA
         docs = self.render(values)
         self.assertFalse(any(kind == "Secret" for kind, _ in docs))
         pod = docs["Deployment", CONTROLLER]["spec"]["template"]["spec"]
@@ -323,7 +306,6 @@ class AssignmentControllerStatusTests(unittest.TestCase):
         self.assertIn("sslmode=verify-full", connections["plan.dsn"])
         self.assertIn("iori_workload_plan@iori-postgres-rw.prt-iori.svc", connections["plan.dsn"])
         material = docs["ConfigMap", sources[0]["configMap"]["name"]]
-        self.assertEqual(material["data"]["kube-apiserver-client-ca.crt"], NATIVE_CLIENT_CA)
         config = json.loads(material["data"]["config.json"])
         self.assertEqual(config["proofs"]["keys"][0]["publicKey"], self.signers["data"]["workload-owner.ed25519"])
         self.assertFalse(any("/secrets/" in path for path in self.server.requests))
@@ -347,8 +329,6 @@ class AssignmentControllerStatusTests(unittest.TestCase):
         self.render(values, error="verification key must match the issued signing key")
         self.cluster["spec"]["managed"]["roles"][2]["disablePassword"] = False
         self.render(bao_values(), error="requires certificate-only role iori_workload_plan")
-        del self.server.documents["/api/v1/namespaces/prt-iori/configmaps/iori-controller-apiserver-trust"]
-        self.render(bao_values(), error="requires the immutable iori-controller-apiserver-trust receipt")
 
     def test_status_requires_an_enabled_proxy_observer_and_reader(self):
         for section in ("proxy", "workloadObservation"):

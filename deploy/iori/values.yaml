@@ -47,9 +47,9 @@ assignmentController:
   sourceRevision: ""
   imagePullSecrets: []
   federationAPIServer: {}
-  # Set apiServerCIDR and caBundleFile (a public server CA from materialFiles)
-  # for the kube-apiserver CREATE and UPDATE webhooks when
-  # config.json enables accountTemplate.installationWorkload.nativeAdmission.
+  # Set the exact apiServerCIDR for the webhooks when config.json enables
+  # accountTemplate.installationWorkload.nativeAdmission. cert-manager
+  # supplies webhook trust from Certificate tls-iori-controller-admission-server.
   nativeAdmission: {}
   workloadJournal:
     enabled: false

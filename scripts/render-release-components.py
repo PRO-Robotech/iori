@@ -211,6 +211,7 @@ JOB_EFFECT_OWNER_MOUNT = "/var/run/iori/job-effect-owner"
 EFFECT_OWNER_TOKEN = "kubernetes-token"
 EFFECT_OWNER_PORTS = (("reader", 8443, 8443), ("controller", 9443, 9443))
 LAUNCH_ADMISSION_MOUNT = "/var/run/iori/launch-admission"
+LAUNCH_ADMISSION_TLS_MOUNT = "/var/run/iori/launch-admission-tls"
 KUBERNETES_READBACK_MOUNT = "/var/run/iori/kubernetes"
 KUBERNETES_IDENTITY_MOUNT = "/var/run/iori/kubernetes-identity"
 
@@ -263,6 +264,18 @@ def network_peer(value):
         "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": namespace}},
         "podSelector": {"matchLabels": {key: label_value}},
     }
+
+
+def api_server_cidr(value):
+    error = argparse.ArgumentTypeError("expected one API server address in /32 or /128 CIDR notation")
+    try:
+        network = ipaddress.ip_network(value)
+    except ValueError:
+        raise error from None
+    if (value.rpartition("/")[2] != str(network.max_prefixlen) or network.prefixlen != network.max_prefixlen
+            or network.network_address.is_unspecified or network.network_address.is_multicast or "%" in value):
+        raise error
+    return str(network)
 
 
 def tcp_egress_endpoint(value):
@@ -871,9 +884,112 @@ def job_effect_owner(args, revision, digest):
 
 def launch_admission(args, revision, digest):
     resources = https_service(args, revision, digest, replicas=2, rolling_update=True)
+    deployment = resources["items"][0]
+    pod = deployment["spec"]["template"]["spec"]
     if args.image_mode == "admission":
-        resources["items"][0]["spec"]["template"]["spec"]["enableServiceLinks"] = False
+        pod["enableServiceLinks"] = False
+    if args.release_version < 59:
+        return resources
+
+    certificate_name = args.certificate_name
+    pod["volumes"].append({"name": "server-tls", "secret": {
+        "secretName": certificate_name, "defaultMode": 0o440,
+        "items": [{"key": key, "path": key} for key in ("tls.crt", "tls.key")],
+    }})
+    pod["containers"][0]["volumeMounts"].append(
+        {"name": "server-tls", "mountPath": LAUNCH_ADMISSION_TLS_MOUNT, "readOnly": True},
+    )
+    certificate = {
+        "apiVersion": "cert-manager.io/v1",
+        "kind": "Certificate",
+        "metadata": {"namespace": args.namespace, "name": certificate_name},
+        "spec": {
+            "secretName": certificate_name,
+            "dnsNames": [f"{args.name}.{args.namespace}.svc"],
+            "issuerRef": {"group": "cert-manager.io", "kind": args.issuer_kind, "name": args.issuer},
+            "usages": ["server auth"],
+            "privateKey": {"rotationPolicy": "Always"},
+        },
+    }
+    labels = deployment["spec"]["selector"]["matchLabels"]
+    peers = [{"ipBlock": {"cidr": cidr}} for cidr in dict.fromkeys(args.api_server_cidr)]
+    resources["items"][:0] = [private_ingress_policy(deployment["metadata"], labels, peers), certificate]
+    resources["items"].extend(launch_admission_webhooks(args, certificate_name))
     return resources
+
+
+def launch_admission_webhooks(args, certificate_name):
+    profile = (
+        "{obj} != null && has({obj}.spec.initContainers) && "
+        "{obj}.spec.initContainers.exists(c, c.name == 'iori-launch-init') && "
+        "((has({obj}.spec.volumes) && {obj}.spec.volumes.exists(v, v.name == 'vault-auth')) || "
+        "(has({obj}.metadata.annotations) && 'vault.hashicorp.com/agent-inject' in {obj}.metadata.annotations) || "
+        "(has({obj}.metadata.annotations) && 'iori.pro-robotech.io/vault-delivery' in {obj}.metadata.annotations) || "
+        "{obj}.spec.containers.exists(c, c.name == 'app' && has(c.args) && size(c.args) > 0 && c.args[0] == '--value-file'))"
+    )
+    object_name = "iori-launcher" if args.name == LAUNCH_ADMISSION else args.name
+    namespaces = args.admission_config["namespaces"]
+    for mode, kind, operations, resources in (
+        ("mutate", "MutatingWebhookConfiguration", ["CREATE"], ["pods"]),
+        ("validate", "ValidatingWebhookConfiguration", ["CREATE", "UPDATE"], ["pods", "pods/ephemeralcontainers"]),
+    ):
+        mutating = mode == "mutate"
+        webhook = {
+            "name": f"{mode}.launcher.iori.example",
+            "admissionReviewVersions": ["v1"],
+            "sideEffects": "NoneOnDryRun" if not mutating and args.admission_config.get("jobPodRegistrations") else "None",
+            "failurePolicy": "Fail",
+            "matchPolicy": "Exact",
+            "timeoutSeconds": 3,
+            "clientConfig": {"service": {
+                "name": args.name, "namespace": args.namespace, "path": f"/{mode}", "port": 443,
+            }},
+            "namespaceSelector": {"matchExpressions": [
+                {"key": "kubernetes.io/metadata.name", "operator": "In", "values": namespaces},
+            ]},
+            "rules": [{"apiGroups": [""], "apiVersions": ["v1"], "operations": operations,
+                       "resources": resources, "scope": "Namespaced"}],
+        }
+        if args.admission_config.get("vaultAgentImage"):
+            match = profile.format(obj="object")
+            if not mutating:
+                match = f"({match}) || ({profile.format(obj='oldObject')})"
+            webhook["matchConditions"] = [{"name": "launcher-with-vault", "expression": match}]
+        if mutating:
+            webhook["reinvocationPolicy"] = "IfNeeded"
+        yield {
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": kind,
+            "metadata": {"name": f"{object_name}-{mode}", "annotations": {
+                "cert-manager.io/inject-ca-from": f"{args.namespace}/{certificate_name}",
+            }},
+            "webhooks": [webhook],
+        }
+
+
+def read_launch_admission_config(path, operator_namespace):
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if (not isinstance(config, dict) or type(config.get("version")) is not int
+            or config["version"] != 1 or "callerUri" in config):
+        raise ValueError("expected a version 1 launcher admission profile for server TLS")
+    listen = config.get("listen")
+    if (not isinstance(listen, dict) or "clientCAFile" in listen
+            or listen.get("certificateFile") != f"{LAUNCH_ADMISSION_TLS_MOUNT}/tls.crt"
+            or listen.get("keyFile") != f"{LAUNCH_ADMISSION_TLS_MOUNT}/tls.key"
+            or not isinstance(listen.get("address"), str) or not listen["address"].endswith(":8443")):
+        raise ValueError("launcher admission profile must use the server TLS mount and listen on port 8443")
+    namespaces = config.get("namespaces")
+    if (not isinstance(namespaces, list) or not namespaces
+            or any(not isinstance(name, str) or not re.fullmatch(DNS_LABEL, name) for name in namespaces)
+            or operator_namespace in namespaces or len(set(namespaces)) != len(namespaces)):
+        raise ValueError("launcher admission profile requires unique managed namespaces distinct from --namespace")
+    if not isinstance(config.get("vaultAgentImage", ""), str):
+        raise ValueError("launcher admission profile expects a string vaultAgentImage")
+    registrations = config.get("jobPodRegistrations")
+    if registrations is not None and (not isinstance(registrations, list) or not registrations
+                                      or config.get("vaultAgentImage")):
+        raise ValueError("Job Pod registration requires a nonempty owner map in a direct-only profile")
+    return config
 
 
 def wal_owner(args, revision, digest):
@@ -1122,8 +1238,14 @@ def main():
         effect_parser.set_defaults(service_type="ClusterIP", mount=mount, config_file="config.json")
     job_effect_parser.add_argument("--with-webhook", action="store_true",
                                    help="expose the configured shared namespace admission listener as a private Service")
-    admission_parser = subparsers.add_parser("launch-admission", help="render the private launcher admission Deployment and Service")
+    admission_parser = subparsers.add_parser("launch-admission", help="render the external private launcher admission")
     admission_parser.add_argument("--name", type=service_name, default=LAUNCH_ADMISSION)
+    admission_parser.add_argument("--api-server-cidr", type=api_server_cidr, action="append", default=[],
+                                  help="API server source /32 or /128 as observed by the CNI (required in v59, repeatable)")
+    admission_parser.add_argument("--issuer", type=secret_name,
+                                  help="cert-manager issuer that publishes ca.crt (required in v59)")
+    admission_parser.add_argument("--issuer-kind", choices=("Issuer", "ClusterIssuer"), default="Issuer")
+    admission_parser.add_argument("--admission-config", type=Path, help="source JSON for webhook matching (required in v59)")
     admission_parser.set_defaults(service_type="ClusterIP", mount=LAUNCH_ADMISSION_MOUNT, config_file="launch-admission.json")
     readback_parser = subparsers.add_parser("kubernetes-readback", help="render the slot's read-only Kubernetes adapter and RBAC")
     readback_parser.add_argument("--name", type=service_name, default=KUBERNETES_READBACK)
@@ -1204,6 +1326,19 @@ def main():
             args.config_option = "--config"
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.exit(1, f"invalid release metadata: {error}\n")
+    if args.operation == "launch-admission" and args.release_version >= 59:
+        for option in ("api_server_cidr", "issuer", "admission_config"):
+            if not getattr(args, option):
+                admission_parser.error(f"--{option.replace('_', '-')} is required for v59")
+        args.certificate_name = f"tls-{args.name}-server"
+        if len(args.certificate_name) > 63:
+            admission_parser.error("--name must be at most 52 characters to fit the TLS Certificate name")
+        if args.secret == args.certificate_name:
+            admission_parser.error("--secret must be separate from the Certificate Secret")
+        try:
+            args.admission_config = read_launch_admission_config(args.admission_config, args.namespace)
+        except (OSError, ValueError) as error:
+            admission_parser.error(f"invalid --admission-config: {error}")
     json.dump(args.render(args, revision, digest), sys.stdout, indent=2)
     print()
 

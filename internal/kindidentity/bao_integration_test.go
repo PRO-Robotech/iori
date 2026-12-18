@@ -192,6 +192,12 @@ func TestOpenBaoNativeFoundation(t *testing.T) {
 			if verifiedKindLeaf([]byte(signed.Data.Certificate), role, issuer, root, time.Now()) == nil {
 				t.Error("incompatible OpenBao certificate")
 			}
+			if role.name == "native-admission" {
+				// cert-manager uses the issuing CA and chain to populate its Secret.
+				if !sameKindPKICert(signed.Data.IssuingCA, issuer) || !kindPKIChain(signed.Data.Chain, issuer, root) {
+					t.Fatal("admission signing response did not include the verified OpenBao CA chain")
+				}
+			}
 			if role.namespace == "prt-kyverno" {
 				// cert-manager omits the self-signed certificate when assembling
 				// tls.crt. Kyverno only accepts a single serving certificate.

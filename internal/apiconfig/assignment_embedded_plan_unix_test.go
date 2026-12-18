@@ -56,8 +56,7 @@ func TestAssignmentControllerStartsWithLocalPlanPostgres(t *testing.T) {
 		profile := cfg.AccountTemplate.InstallationWorkload
 		cert, key := writeInstallationCertificate(t, cfg.StateDirectory)
 		profile.NativeAdmission = &assignmentNativeCreateAdmission{
-			CallerURI: "spiffe://fixture.test/installation/kube-apiserver",
-			Listen:    ControllerListener{Address: ":8443", CertificateFile: cert, KeyFile: key, ClientCAFile: cert},
+			Listen: HTTPSListener{Address: ":8443", CertificateFile: cert, KeyFile: key},
 		}
 		t.Cleanup(func() {
 			profile.NativeAdmission = nil

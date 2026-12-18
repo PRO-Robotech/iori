@@ -43,9 +43,9 @@ type NativeUpdateConfig struct {
 
 type nativeUpdateHandler struct{ config NativeUpdateConfig }
 
-// NewNativeUpdate constructs the main-resource UPDATE verifier. Serve it
-// behind the installed kube-apiserver's mutual TLS peer authentication with
-// matchPolicy Exact, failurePolicy Fail and sideEffects None.
+// NewNativeUpdate проверяет UPDATE основного ресурса от kube-apiserver.
+// Сетевой доступ к webhook должен быть ограничен kube-apiserver.
+// Конфигурация webhook задаёт matchPolicy Exact, failurePolicy Fail и sideEffects None.
 func NewNativeUpdate(config NativeUpdateConfig) (http.Handler, error) {
 	if len(config.WriterUsername) > len("system:serviceaccount:")+63+1+253 || !nativeWriter.MatchString(config.WriterUsername) ||
 		config.Resolve == nil {

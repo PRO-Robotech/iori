@@ -24,10 +24,10 @@ IPv4 в SAN. В `source.caPEM` передаётся открытая цепоч�
 Установите `iori-kind-identity` в `prt-kaname` до этого релиза. Helm сверяет
 неизменяемые `bao-certificates-trust` и `iori-kind-identity-config`, адреса
 Service Kubernetes и Zot и готовые адреса в `default/kubernetes` EndpointSlice.
-Контроллер обращается к API по адресу шлюза узла `10.244.0.1:6443` с проверкой
-имени `kubernetes.default.svc` и CA кластера. Для этого соединения NetworkPolicy
-разрешает только `10.244.0.1/32` на TCP 6443. Адрес контейнера Docker в
-долгоживущую политику не входит. Контроллер
+Чарт сверяет единственный готовый IPv4-адрес API с ранее опубликованным
+адресом федерации. Для подключения к API NetworkPolicy разрешает только
+этот `/32` и TCP 6443. Клиент проверяет имя `kubernetes.default.svc` и CA
+кластера. При смене адреса одноузловой стенд устанавливают заново. Контроллер
 доступен Iori API из `prt-iori` по адресу
 `application-publisher.prt-oci-publish.svc.cluster.local:443`. Его ключ
 HTTPS выдаёт cert-manager. Контроллер использует короткоживущее удостоверение

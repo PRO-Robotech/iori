@@ -21,13 +21,8 @@ import proxy as fixture
 
 OPENBAO_NAMESPACE = "prt-openbao"
 IORI_NAMESPACE = "prt-iori"
-ISSUER_NAME = "bao-native-admission-client"
-CERTIFICATE_NAME = "tls-kube-apiserver-to-iori-controller-client"
-ADMISSION_SECRET = "tls-native-admission-client"
 CA_KEY = "native-admission-client.ca.crt"
 PUBLIC_TRUST = "iori-controller-apiserver-trust"
-CALLER = "spiffe://iori-kind.local/kubernetes/kube-apiserver"
-PKI_PATH = "/api/v1/namespaces/prt-openbao/configmaps/openbao-pki"
 CONSUMER_NODE_IMAGE = (
     "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
 )
@@ -66,12 +61,11 @@ class BaoCertificateRenderTests(unittest.TestCase):
                 }, "data": data,
             }
 
-    def render(self, namespace, error=None, *, admission=False, chart=CHART, server=True, profile="full", upgrade=False):
+    def render(self, namespace, error=None, *, chart=CHART, server=True, profile="full", upgrade=False):
         result = subprocess.run([
             "helm", "template", "bao-certificates", str(chart), "--namespace", namespace,
             "--kubeconfig", str(self.kubeconfig), f"--dry-run={'server' if server else 'client'}", "--disable-openapi-validation",
             "--set-string", f"adapterImage={fixture.IMAGE}",
-            "--set", f"kindAdmission={str(admission).lower()}",
             "--set-string", f"certificateProfile={profile}",
             *(["--is-upgrade"] if upgrade else []),
         ], text=True, capture_output=True, timeout=15, check=False)
@@ -203,28 +197,16 @@ data:
                         self.assertEqual(leaf["commonName"], "streaming_replica")
                         self.assertNotIn("dnsNames", leaf)
 
-    def test_admission_certificate_uses_the_single_namespaced_client_role(self):
+    def test_openbao_profile_issues_only_its_server_identity(self):
         docs = self.render(OPENBAO_NAMESPACE)
-        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-openbao-server", CERTIFICATE_NAME})
-        certificate = docs["Certificate", CERTIFICATE_NAME]
-        self.assertEqual(certificate["metadata"]["namespace"], OPENBAO_NAMESPACE)
-        spec = certificate["spec"]
-        self.assertEqual(spec["secretName"], ADMISSION_SECRET)
-        self.assertEqual(spec["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer", "name": ISSUER_NAME})
-        self.assertEqual(spec["uris"], [CALLER])
-        self.assertEqual(spec["usages"], ["digital signature", "client auth"])
-        self.assertTrue({"dnsNames", "ipAddresses", "emailAddresses", "commonName", "otherNames"}.isdisjoint(spec))
-        issuer = docs["Issuer", ISSUER_NAME]
-        self.assertEqual(issuer["metadata"]["namespace"], OPENBAO_NAMESPACE)
-        vault = issuer["spec"]["vault"]
-        self.assertEqual(vault["path"], "pki-native-admission-client/sign/native-admission-client")
-        self.assertEqual(vault["auth"]["kubernetes"], {"mountPath": "/v1/auth/k8s-kind", "role": ISSUER_NAME,
-                                                       "serviceAccountRef": {"name": ISSUER_NAME}})
+        self.assertEqual({name for kind, name in docs if kind == "Certificate"}, {"tls-openbao-server"})
+        self.assertEqual({name for kind, name in docs if kind == "Issuer"}, {"bao-openbao-server"})
         self.assertEqual(docs["Role", "bao-certificates-tokenrequest"]["rules"], [
             {"apiGroups": [""], "resources": ["serviceaccounts/token"], "verbs": ["create"],
-             "resourceNames": [ISSUER_NAME, "bao-openbao-server"]},
+             "resourceNames": ["bao-openbao-server"]},
         ])
         self.assertNotIn(("ConfigMap", PUBLIC_TRUST), docs)
+        self.assertFalse({name for kind, name in docs if kind == "DaemonSet"})
 
     def test_only_openbao_serving_issuer_uses_independent_renewal(self):
         docs = self.render(OPENBAO_NAMESPACE)
@@ -237,38 +219,19 @@ data:
         certificate = docs["Certificate", "tls-openbao-server"]["spec"]
         self.assertEqual(certificate["privateKey"]["rotationPolicy"], "Never")
         self.assertIn("openbao.prt-openbao.svc.cluster.local", certificate["dnsNames"])
-        admission = docs["Issuer", ISSUER_NAME]["spec"]["vault"]
-        self.assertEqual(admission["server"], endpoint + ":8200")
-        self.assertEqual(admission["caBundle"], b64encode(public_pem("openbao-server.ca.crt").encode()).decode())
         job = docs["Job", "bao-certificates-verify"]["spec"]["template"]
         self.assertEqual(job["metadata"]["labels"], {
             "app.kubernetes.io/name": "bao-certificates-verify", "app.kubernetes.io/instance": "bao-certificates",
         })
 
-    def test_kind_exposes_only_the_issued_pair_to_the_named_service(self):
-        name = "iori-kind-admission-client"
-        self.assertNotIn(("DaemonSet", name), self.render(OPENBAO_NAMESPACE))
-        docs = self.render(OPENBAO_NAMESPACE, admission=True)
-        pod = docs["DaemonSet", name]["spec"]["template"]["spec"]
-        self.assertFalse(pod["automountServiceAccountToken"])
-        self.assertEqual(pod["nodeSelector"], {"node-role.kubernetes.io/control-plane": ""})
-        container, = pod["containers"]
-        self.assertEqual(container["args"], ["kind-admission-cert", "sync"])
-        self.assertEqual(container["readinessProbe"]["exec"]["command"], ["/iori-adapter", "kind-admission-cert", "ready"])
-        self.assertEqual(container["securityContext"]["capabilities"], {"drop": ["ALL"]})
-        self.assertFalse(container["securityContext"]["allowPrivilegeEscalation"])
-        volumes = {v["name"]: v for v in pod["volumes"]}
-        self.assertEqual(volumes["certificate"]["secret"]["secretName"], ADMISSION_SECRET)
-        self.assertEqual(volumes["issuer"]["configMap"]["items"], [{"key": CA_KEY, "path": "ca.crt"}])
-        output = "/run/iori-native-admission"
-        self.assertEqual(volumes["publication"]["hostPath"], {"path": output, "type": "Directory"})
-        self.assertEqual([v["mountPath"] for v in container["volumeMounts"] if not v.get("readOnly")], [output])
-        self.assertEqual(docs["NetworkPolicy", name]["spec"]["egress"], [])
+    def test_kind_uses_the_pinned_bootstrap_images_and_credential_provider(self):
         site = CHART.parents[1]
         config = yaml.safe_load((site / "kind-openbao.yaml").read_text())
         node, = config["nodes"]
         self.assertEqual(node["image"], CONSUMER_NODE_IMAGE)
         patches = {item["kind"]: item for item in map(yaml.safe_load, node["kubeadmConfigPatches"])}
+        self.assertEqual(set(patches), {"InitConfiguration", "KubeletConfiguration"})
+        self.assertFalse(any("admission" in mount["containerPath"] for mount in node["extraMounts"]))
         kubelet = patches["KubeletConfiguration"]
         self.assertEqual(kubelet["imagePullCredentialsVerificationPolicy"], "AlwaysVerify")
         self.assertIs(kubelet["serializeImagePulls"], False)
@@ -305,34 +268,29 @@ data:
             {"name": "image-credential-provider-bin-dir", "value": "/opt/iori/bin"},
             {"name": "image-credential-provider-config", "value": "/etc/kubernetes/iori-registry/credentials.json"},
         ])
-        api = patches["ClusterConfiguration"]["apiServer"]
-        self.assertTrue(all(mount["readOnly"] for mount in node["extraMounts"] + api["extraVolumes"]))
-        self.assertFalse(any(output in str(mount) for mount in node["extraMounts"]))
-        self.assertEqual(api["extraVolumes"][1]["mountPath"], output)
-        admission = yaml.safe_load((site / "admission/admission.yaml").read_text())
-        self.assertEqual({plugin["name"] for plugin in admission["plugins"]},
-                         {"MutatingAdmissionWebhook", "ValidatingAdmissionWebhook"})
-        user, = yaml.safe_load((site / "admission/webhook.kubeconfig").read_text())["users"]
-        self.assertEqual(user, {"name": "iori-controller-native-create.prt-iori.svc", "user": {
-            "client-certificate": output + "/current/tls.crt", "client-key": output + "/current/tls.key",
-        }})
+        self.assertTrue(all(mount["readOnly"] for mount in node["extraMounts"]))
 
-    def test_only_iori_receives_the_exact_immutable_client_trust(self):
-        docs = self.render(IORI_NAMESPACE)
-        self.assertNotIn(("Certificate", CERTIFICATE_NAME), docs)
-        trust = docs["ConfigMap", PUBLIC_TRUST]
-        self.assertEqual(trust["metadata"]["namespace"], IORI_NAMESPACE)
-        self.assertIs(trust["immutable"], True)
-        self.assertEqual(trust["data"], {"ca.crt": public_pem(CA_KEY), "callerUri": CALLER})
-        self.assertEqual(docs["ConfigMap", "bao-certificates-trust"]["data"][CA_KEY], public_pem(CA_KEY))
-        self.assertNotIn(PUBLIC_TRUST, docs["Role", "bao-certificates-verify"]["rules"][0]["resourceNames"])
-        kaname = self.render("prt-kaname")
-        self.assertNotIn(("ConfigMap", PUBLIC_TRUST), kaname)
-        self.assertNotIn(CA_KEY, kaname["ConfigMap", "bao-certificates-trust"]["data"])
-
-    def test_trust_configmap_refuses_more_than_the_client_intermediate(self):
-        self.server.documents[PKI_PATH]["data"][CA_KEY] += public_pem("root.crt")
-        self.render(IORI_NAMESPACE, error="requires a single native-admission-client CA certificate")
+    def test_admission_server_uses_the_same_cert_manager_certificate_and_secret(self):
+        for profile in ("iori-base", "full"):
+            with self.subTest(profile=profile):
+                docs = self.render(IORI_NAMESPACE, profile=profile)
+                name = "tls-iori-controller-admission-server"
+                certificate = docs["Certificate", name]
+                self.assertEqual(certificate["metadata"]["namespace"], IORI_NAMESPACE)
+                spec = certificate["spec"]
+                self.assertEqual(spec["secretName"], name)
+                self.assertEqual(spec["issuerRef"], {"group": "cert-manager.io", "kind": "Issuer",
+                                                     "name": "bao-native-admission"})
+                self.assertEqual(spec["usages"], ["digital signature", "server auth"])
+                self.assertEqual(spec["dnsNames"], ["iori-controller-native-create.prt-iori.svc",
+                                                    "iori-controller-native-create.prt-iori.svc.cluster.local"])
+                self.assertNotIn("uris", spec)
+                vault = docs["Issuer", "bao-native-admission"]["spec"]["vault"]
+                self.assertEqual(vault["server"], "https://openbao.prt-openbao.svc.cluster.local:8200")
+                self.assertEqual(vault["caBundle"], b64encode(public_pem("openbao-server.ca.crt").encode()).decode())
+                self.assertEqual(vault["path"], "pki-native-admission-server/sign/native-admission")
+                self.assertNotIn(("ConfigMap", PUBLIC_TRUST), docs)
+                self.assertNotIn(CA_KEY, docs["ConfigMap", "bao-certificates-trust"]["data"])
 
     def test_iori_proxy_uses_the_openbao_server_issuer_and_public_client_ca(self):
         docs = self.render(IORI_NAMESPACE)
@@ -570,14 +528,13 @@ data:
         objects = self.render_operator("iori-release-authority", "release-authority", "prt-iori-release",
                                        "helm/release-authority/values.yaml", "--set-string", "registryAddress=172.18.0.2")
         certs = {o["metadata"]["name"]: o["spec"] for o in objects if o["kind"] == "Certificate"}
-        self.assertEqual(len(certs), 9)
-        for role in ("staging", "admission", "artifacts", "build-client"):
+        self.assertEqual(len(certs), 7)
+        for role in ("staging", "artifacts", "build-client"):
             ca = certs[f"tls-iori-release-{role}-ca"]
             self.assertTrue(ca["isCA"])
             self.assertEqual(ca["secretName"], f"iori-{role}-ca")
         for name, (secret, usage) in {
             "tls-iori-release-zot-server": ("zot-tls", "server auth"),
-            "tls-kube-apiserver-to-iori-admission-client": ("iori-apiserver-client", "client auth"),
             "tls-iori-build-to-zot-client": ("iori-build-client", "client auth"),
             "tls-iori-build-signer": ("iori-build-signing", "code signing"),
             "tls-iori-release-signer": ("iori-release-signing", "code signing"),

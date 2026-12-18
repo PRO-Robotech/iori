@@ -109,10 +109,8 @@
       {{- $workload := get $account "installationWorkload" -}}
       {{- $ordinaryWorkloadStatus = hasKey $workload "ordinaryStatus" -}}
       {{- if hasKey $workload "nativeAdmission" -}}
-        {{- $nativeValues := omit $profile.nativeAdmission "clientCASha256" -}}
         {{- $nativeCreate = include "iori.controllerNativeCreate" (dict
-          "config" $workload.nativeAdmission "values" $nativeValues
-          "mount" $mount "materialFiles" $availableMaterial) | mustFromJson -}}
+          "config" $workload.nativeAdmission "values" $profile.nativeAdmission "mount" $mount) | mustFromJson -}}
       {{- end -}}
       {{- $embedded := (index $account.owners 0).embeddedWorkload -}}
       {{- $localWorkloadPlan = hasKey $embedded "localPlan" -}}
@@ -314,6 +312,7 @@ spec:
         - {protocol: TCP, port: 53}
 {{- if $nativeCreate }}
 {{- $webhook := printf "%s-native-create" $name }}
+{{- $certificate := printf "%s/%s" .Release.Namespace (include "iori.baoCertificateSecret" "native-admission") }}
 {{- $writer := printf "system:serviceaccount:%s:%s" .Release.Namespace $name }}
 ---
 apiVersion: v1
@@ -333,6 +332,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
   name: {{ $webhook }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ $certificate | quote }}
 webhooks:
   - name: native-create.iori.pro-robotech.io
     admissionReviewVersions: [v1]
@@ -341,7 +342,6 @@ webhooks:
     matchPolicy: Exact
     timeoutSeconds: 5
     clientConfig:
-      caBundle: {{ $nativeCreate.caBundle | quote }}
       service:
         name: {{ $webhook }}
         namespace: {{ .Release.Namespace | quote }}
@@ -366,7 +366,6 @@ webhooks:
     matchPolicy: Exact
     timeoutSeconds: 5
     clientConfig:
-      caBundle: {{ $nativeCreate.caBundle | quote }}
       service:
         name: {{ $webhook }}
         namespace: {{ .Release.Namespace | quote }}
@@ -391,7 +390,6 @@ webhooks:
     matchPolicy: Exact
     timeoutSeconds: 5
     clientConfig:
-      caBundle: {{ $nativeCreate.caBundle | quote }}
       service:
         name: {{ $webhook }}
         namespace: {{ .Release.Namespace | quote }}
@@ -412,7 +410,6 @@ webhooks:
     matchPolicy: Exact
     timeoutSeconds: 5
     clientConfig:
-      caBundle: {{ $nativeCreate.caBundle | quote }}
       service:
         name: {{ $webhook }}
         namespace: {{ .Release.Namespace | quote }}
@@ -433,6 +430,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingWebhookConfiguration
 metadata:
   name: {{ $webhook }}
+  annotations:
+    cert-manager.io/inject-ca-from: {{ $certificate | quote }}
 webhooks:
   - name: native-pod.iori.pro-robotech.io
     admissionReviewVersions: [v1]
@@ -441,7 +440,6 @@ webhooks:
     matchPolicy: Exact
     timeoutSeconds: 5
     clientConfig:
-      caBundle: {{ $nativeCreate.caBundle | quote }}
       service:
         name: {{ $webhook }}
         namespace: {{ .Release.Namespace | quote }}
@@ -885,18 +883,13 @@ spec:
 
 {{- define "iori.controllerNativeCreate" -}}
 {{- $config := .config -}}
-{{- $listen := dict -}}
-{{- if and (kindIs "map" $config) (eq (len $config) 2) -}}
-  {{- $listen = get $config "listen" -}}
+{{- if not (and (kindIs "map" $config) (eq (len $config) 1) (hasKey $config "listen")) -}}
+  {{- fail "assignmentController nativeAdmission supports only the server TLS listener" -}}
 {{- end -}}
-{{- if not (and (kindIs "map" $listen) (eq (len $listen) 4)) -}}
-  {{- fail "assignmentController nativeAdmission requires the controller listener and exact kube-apiserver callerUri" -}}
-{{- end -}}
-{{- $callerURI := get $config "callerUri" -}}
-{{- if not (and (kindIs "string" $callerURI) (le (len $callerURI) 2048)
-                (regexMatch `^spiffe://[a-z0-9._-]{1,255}(/[A-Za-z0-9._-]+)+$` $callerURI)
-                (not (regexMatch `/\.{1,2}(/|$)` $callerURI))) -}}
-  {{- fail "assignmentController nativeAdmission requires the exact kube-apiserver SPIFFE callerUri" -}}
+{{- $listen := get $config "listen" -}}
+{{- if not (and (kindIs "map" $listen) (eq (len $listen) 3)
+                (hasKey $listen "address") (hasKey $listen "certificateFile") (hasKey $listen "keyFile")) -}}
+  {{- fail "assignmentController nativeAdmission.listen requires only address, certificateFile and keyFile" -}}
 {{- end -}}
 {{- $address := get $listen "address" -}}
 {{- $port := int (trimPrefix ":" (toString $address)) -}}
@@ -905,48 +898,17 @@ spec:
   {{- fail "assignmentController nativeAdmission requires an unprivileged :port listener address" -}}
 {{- end -}}
 {{- $values := .values -}}
-{{- if not (and (kindIs "map" $values) (eq (len $values) 2)) -}}
-  {{- fail "assignmentController.nativeAdmission requires apiServerCIDR and caBundleFile" -}}
+{{- if not (and (kindIs "map" $values) (eq (len $values) 1) (hasKey $values "apiServerCIDR")) -}}
+  {{- fail "assignmentController.nativeAdmission requires only apiServerCIDR" -}}
 {{- end -}}
 {{- $apiServerCIDR := get $values "apiServerCIDR" -}}
 {{- if not (and (kindIs "string" $apiServerCIDR)
                 (regexMatch `^([0-9]{1,3}\.){3}[0-9]{1,3}/32$|^[0-9a-fA-F:]+/128$` $apiServerCIDR)) -}}
   {{- fail "assignmentController.nativeAdmission.apiServerCIDR must be an exact API server host CIDR" -}}
 {{- end -}}
-{{- $serverCAFile := get $values "caBundleFile" -}}
-{{- $materialNames := list $serverCAFile -}}
-{{- $prefix := printf "%s/" .mount -}}
-{{- range $key := list "certificateFile" "keyFile" "clientCAFile" -}}
-  {{- $path := get $listen $key -}}
-  {{- if not (and (kindIs "string" $path) (hasPrefix $prefix $path)) -}}
-    {{- fail "assignmentController nativeAdmission TLS files must be in the read-only controller materials" -}}
-  {{- end -}}
-  {{- $materialNames = append $materialNames (trimPrefix $prefix $path) -}}
+{{- if not (and (deepEqual $listen.certificateFile (printf "%s/native-admission.crt" .mount))
+                (deepEqual $listen.keyFile (printf "%s/native-admission.key" .mount))) -}}
+  {{- fail "assignmentController nativeAdmission.listen requires the projected server certificate and key" -}}
 {{- end -}}
-{{- range $file := $materialNames -}}
-  {{- if not (and (kindIs "string" $file) (regexMatch `^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$` $file)
-                  (ne $file "config.json") (hasKey $.materialFiles $file)) -}}
-    {{- fail "assignmentController nativeAdmission TLS files must be in the read-only controller materials" -}}
-  {{- end -}}
-{{- end -}}
-{{- if ne (len (uniq $materialNames)) (len $materialNames) -}}
-  {{- fail "assignmentController nativeAdmission requires distinct TLS material files" -}}
-{{- end -}}
-{{- $serverCA := get .materialFiles $serverCAFile -}}
-{{- $clientCA := get .materialFiles (trimPrefix $prefix $listen.clientCAFile) -}}
-{{- $pemCertificate := `-----BEGIN CERTIFICATE-----[[:space:]]+[A-Za-z0-9+/=[:space:]]+-----END CERTIFICATE-----` -}}
-{{- $pemBundle := printf `\A[[:space:]]*(%s[[:space:]]*)+\z` $pemCertificate -}}
-{{- if not (and (kindIs "string" $serverCA) (kindIs "string" $clientCA)
-                (regexMatch $pemBundle $serverCA) (regexMatch $pemBundle $clientCA)) -}}
-  {{- fail "assignmentController nativeAdmission requires public PEM certificate bundles for server and client trust" -}}
-{{- end -}}
-{{- $clientCertificates := regexFindAll $pemCertificate $clientCA -1 -}}
-{{- range $serverCertificate := regexFindAll $pemCertificate $serverCA -1 -}}
-  {{- range $clientCertificate := $clientCertificates -}}
-    {{- if eq (regexReplaceAll `[[:space:]]+` $serverCertificate "") (regexReplaceAll `[[:space:]]+` $clientCertificate "") -}}
-      {{- fail "assignmentController nativeAdmission server caBundle cannot include a client CA certificate" -}}
-    {{- end -}}
-  {{- end -}}
-{{- end -}}
-{{- dict "apiServerCIDR" $apiServerCIDR "port" $port "caBundle" ($serverCA | b64enc) | toJson -}}
+{{- dict "apiServerCIDR" $apiServerCIDR "port" $port | toJson -}}
 {{- end -}}

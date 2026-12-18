@@ -43,9 +43,9 @@ type NativeCreateConfig struct {
 
 type nativeCreateHandler struct{ config NativeCreateConfig }
 
-// NewNativeCreate constructs a validating AdmissionReview handler. Serve it
-// only behind the installed kube-apiserver's mutual TLS peer authentication.
-// Its webhook uses matchPolicy Exact, failurePolicy Fail and NoneOnDryRun.
+// NewNativeCreate проверяет AdmissionReview от kube-apiserver.
+// Сетевой доступ к webhook должен быть ограничен kube-apiserver.
+// Конфигурация webhook задаёт matchPolicy Exact, failurePolicy Fail и NoneOnDryRun.
 func NewNativeCreate(config NativeCreateConfig) (http.Handler, error) {
 	if !jwsv1.ValidID(config.ClusterID) || !jwsv1.ValidID(config.InstallationID) || !jwsv1.ValidID(config.ControllerID) ||
 		len(config.WriterUsername) > len("system:serviceaccount:")+63+1+253 || !nativeWriter.MatchString(config.WriterUsername) ||

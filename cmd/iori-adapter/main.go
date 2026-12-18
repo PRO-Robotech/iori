@@ -19,14 +19,13 @@ import (
 	"github.com/PRO-Robotech/iori/internal/apiconfig"
 	"github.com/PRO-Robotech/iori/internal/apiserver"
 	"github.com/PRO-Robotech/iori/internal/kanamepublication"
-	"github.com/PRO-Robotech/iori/internal/kindadmissioncert"
 	"github.com/PRO-Robotech/iori/internal/kindbaotls"
 	"github.com/PRO-Robotech/iori/internal/kindidentity"
 	"github.com/PRO-Robotech/iori/internal/kindzottrust"
 	"github.com/PRO-Robotech/iori/internal/platformsecrets"
 )
 
-const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|install-kaname-hook|kaname-migrate> | iori-adapter openbao-authorization-controller KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter <kind-admission-cert|kind-zot-trust> sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
+const usage = "usage: iori-adapter <proxy|registry|kubernetes|route-reference|database-reference|postgres-wal|vault-projection-proof|openbao-binding-lease|openbao-binding-enrollment|openbao-user|openbao-workload|workload-delivery|portal-enroll|controller-enroll|kind-identity|kind-key-projection|kind-publisher> --config PATH | iori-adapter <install-openbao-hook|openbao-post-start|openbao-platform-controller|install-kaname-hook|kaname-migrate> | iori-adapter openbao-authorization-controller KUBERNETES_ORIGIN | iori-adapter openbao-tls prepare|maintain | iori-adapter kaname-publication-<database|catalog|receipt> PHASE | iori-adapter <wait-platform-key-consumer|initialize-platform-keys|publish-cnpg-profile|publish-kyverno-profile> NAMESPACE | iori-adapter verify-bao-certificates NAMESPACE [iori-base ROLE_SHA256] | iori-adapter kind-zot-trust sync|ready | iori-adapter kaname-serve serve | iori-adapter " + kindServiceCheckSyntax
 
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -56,16 +55,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	if mode == "kind-service-check" {
 		return runKindServiceCheck(ctx, args[1:], stderr)
 	}
-	if mode == "kind-admission-cert" || mode == "kind-zot-trust" {
+	if mode == "kind-zot-trust" {
 		if len(args) != 2 || (args[1] != "sync" && args[1] != "ready") {
-			fmt.Fprintln(stderr, "usage: iori-adapter "+mode+" sync|ready")
+			fmt.Fprintln(stderr, "usage: iori-adapter kind-zot-trust sync|ready")
 			return 2
 		}
-		syncFiles := kindadmissioncert.Run
-		if mode == "kind-zot-trust" {
-			syncFiles = kindzottrust.Run
-		}
-		if err := syncFiles(ctx, args[1:]); err != nil {
+		if err := kindzottrust.Run(ctx, args[1:]); err != nil {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}

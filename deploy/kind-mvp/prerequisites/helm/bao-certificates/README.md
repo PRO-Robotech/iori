@@ -21,8 +21,12 @@
 включён сервер валидации, а `extraObjects` строит правила по CRD самого архива.
 Тест сравнивает все 27 правил и конфигурацию оператора со штатным выпуском 0.69.0.
 CA подставляет cert-manager по имени Certificate.
-Значения `kindAdmission=true` и `kindZotTrust=true` применимы к экземплярам
-в `prt-openbao` и `prt-zot` соответственно. Доверие к рабочему TLS сервера
+В `prt-iori` cert-manager выпускает серверный сертификат webhook в Secret
+`tls-iori-controller-admission-server`. Аннотация
+`cert-manager.io/inject-ca-from: prt-iori/tls-iori-controller-admission-server`
+указывает на одноимённый Certificate. Cainjector берёт CA из `ca.crt` этого Secret.
+Значение `kindZotTrust=true` применимо к экземпляру в `prt-zot`.
+Доверие к рабочему TLS сервера OpenBao
 и открытые цепочки PKI публикуются в `openbao-ca` и `openbao-pki`
 пространства `prt-openbao` при первой инициализации.
 
