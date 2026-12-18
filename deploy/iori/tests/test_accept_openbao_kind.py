@@ -831,6 +831,69 @@ class AdminStreamTest(unittest.TestCase):
                                       catalog_delete_intent="/workspace/session/secret-delete.intent.json"),
                          {"operation": {}})
 
+    def test_catalog_metadata_diagnoses_complete_cli_errors_without_resending(self):
+        command = ("config", "list", "--env", "ien-" + "0" * 17)
+        for body, expected in (
+            (self.revision_503 + self.request_id,
+             "catalog metadata dependency remained unavailable (HTTP 503, DEPENDENCY_UNAVAILABLE)"),
+            (acceptance.IORI_RATE_LIMITED + b"\n" + self.request_id, "catalog request was rate limited (HTTP 429, RATE_LIMITED)"),
+            (b"Iori request failed (HTTP 429, RESOURCE_LIMIT)\n", "catalog resource limit reached (HTTP 429, RESOURCE_LIMIT)"),
+            (b"Iori request failed (HTTP 401, AUTHN_REQUIRED)\n", "Iori rejected catalog authentication (HTTP 401, AUTHN_REQUIRED)"),
+            (b"Iori request failed (HTTP 401, Unauthenticated)\n" + self.request_id
+             + b"Use iori auth login --acr ACR with one of these ACR values: 2, 3\n",
+             "catalog access requires stronger Iori authentication (HTTP 401, Unauthenticated)"),
+            (b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)\n" + self.request_id,
+             "Iori denied catalog access (HTTP 403, FORBIDDEN_ACTION)"),
+            (b"Iori request failed (HTTP 409, VAULT_VERSION_CONFLICT)\n" + self.request_id,
+             "catalog item version changed (HTTP 409, VAULT_VERSION_CONFLICT)"),
+            (b"Iori request failed (HTTP 409, NAME_CONFLICT)\n", "catalog item name is already reserved (HTTP 409, NAME_CONFLICT)"),
+            (b"Iori request failed (HTTP 409, IDEMPOTENCY_CONFLICT)\n",
+             "catalog intent conflicts with the original request (HTTP 409, IDEMPOTENCY_CONFLICT)"),
+            (b"Iori credential verification failed\n", "catalog command could not verify the active Iori credential"),
+            (b"Iori request transport is unavailable\n" + self.request_id,
+             "catalog request transport is unavailable without a confirmed API response"),
+        ):
+            with self.subTest(expected=expected):
+                runner = acceptance.Acceptance()
+                runner.ensure_sign_in = Mock()
+                stream, writer = self.stream()
+                writer.write(body + b"iori> ")
+                with (patch.object(stream, "command") as send, patch.object(acceptance.time, "sleep") as sleep,
+                      redirect_stdout(io.StringIO()) as log, self.assertRaises(acceptance.AcceptanceFailure) as error):
+                    runner.read_catalog_metadata(stream, "list the registered config", *command)
+                self.assertEqual(str(error.exception), expected)
+                self.assertNotIn(self.request_id.strip().decode(), log.getvalue() + str(error.exception))
+                send.assert_called_once_with(*command)
+                sleep.assert_not_called()
+
+    def test_catalog_metadata_rejects_mixed_and_unrecognized_console_replies(self):
+        command = ("secret", "get", "--secret", "ise-" + "0" * 17)
+        for frame in (
+            self.revision_503 + b"private-response\n",
+            acceptance.IORI_RATE_LIMITED + b'\n{"values":{"token":"private-response"}}\n',
+            self.revision_503 + b"Iori request ID catalog-fixture@example.test secret-password\n",
+            b"Iori request failed (HTTP 503, private-response)\n",
+            b'{"configs":[]}\n' + self.request_id,
+            b"Iori request failed (HTTP 401, Unauthenticated)\n"
+            b"Use iori auth login --acr ACR with one of these ACR values: private-response\n",
+        ):
+            with self.subTest(frame=frame):
+                runner = acceptance.Acceptance()
+                runner.ensure_sign_in = Mock()
+                stream, writer = self.stream()
+                writer.write(frame + b"iori> ")
+                with (patch.object(stream, "command") as send, patch.object(acceptance.time, "sleep") as sleep,
+                      redirect_stdout(io.StringIO()) as log, self.assertRaisesRegex(
+                          acceptance.AcceptanceFailure, "expected one JSON response|unexpected output alongside",
+                      ) as error):
+                    runner.read_catalog_metadata(stream, "get secret metadata", *command)
+                for private in ("private-response", "catalog-fixture@example.test", "secret-password", command[-1]):
+                    self.assertNotIn(private, log.getvalue() + str(error.exception))
+                send.assert_called_once_with(*command)
+                sleep.assert_not_called()
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "incomplete catalog console reply"):
+            acceptance.catalog_reply_lines(self.revision_503.rstrip(b"\n"), None)
+
     def test_catalog_assignment_suppresses_the_request_id(self):
         stream, writer = self.stream()
         writer.write(b"Iori intent file /workspace/session/assignment.intent.json\n"
@@ -2223,8 +2286,26 @@ class VaultCatalogTest(unittest.TestCase):
         ])
         self.assertEqual(commands[7][4:], ("--version", "1", "--out-file", "secret-private.json"))
         self.assertEqual(commands[18][4:], ("--include-values", "--out-file", "config-private.json"))
+        for index in (5, 6, 10, 16, 17, 21):
+            reply = console.reply.call_args_list[index].kwargs
+            self.assertTrue(reply["catalog_retry"])
+            self.assertIsNone(reply["notices"])
         for private in (*self.address.values(), "secret-private.json", "config-private.json"):
             self.assertNotIn(private, stdout.getvalue())
+
+    def test_catalog_stops_at_config_list_when_cli_retries_are_exhausted(self):
+        runner, console = acceptance.Acceptance(), Mock()
+        runner.ensure_sign_in = Mock()
+        replies = self.catalog_replies()
+        replies[16] = acceptance.CatalogUnavailable()
+        console.reply.side_effect = replies
+        with (redirect_stdout(io.StringIO()), patch.object(acceptance.time, "sleep") as sleep,
+              self.assertRaisesRegex(acceptance.AcceptanceFailure, r"HTTP 503, DEPENDENCY_UNAVAILABLE")):
+            runner.catalog_trial(console, self.address)
+        self.assertEqual(runner.stage, "list the registered config")
+        self.assertEqual(console.command.call_count, 17)
+        self.assertEqual(console.command.call_args, call("config", "list", "--env", self.address["environmentId"]))
+        sleep.assert_not_called()
 
     def test_catalog_refuses_false_success_at_each_boundary(self):
         for step, corrupt in (

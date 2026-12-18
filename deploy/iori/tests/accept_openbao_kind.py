@@ -183,6 +183,27 @@ CONSOLE_FAILURES = {
     b"Iori returned an invalid image publication response": "invalid image publication receipt",
     b"cannot reach the configured Iori image publication endpoint over HTTPS": "image publication transport unavailable",
 }
+CATALOG_ACR_REQUIRED = b"Iori request failed (HTTP 401, Unauthenticated)"
+CATALOG_ACR_NOTICE = re.compile(
+    rb"Use iori auth login --acr ACR with one of these ACR values: [0-9]{1,9}(?:, [0-9]{1,9}){0,7}"
+)
+CATALOG_FAILURES = {
+    b"Iori request failed (HTTP 401, AUTHN_REQUIRED)": "Iori rejected catalog authentication (HTTP 401, AUTHN_REQUIRED)",
+    CATALOG_ACR_REQUIRED: "catalog access requires stronger Iori authentication (HTTP 401, Unauthenticated)",
+    b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)": "Iori denied catalog access (HTTP 403, FORBIDDEN_ACTION)",
+    TARGET_NOT_FOUND: "catalog target was not found (HTTP 404, TARGET_NOT_FOUND)",
+    b"Iori request failed (HTTP 409, VAULT_VERSION_CONFLICT)": "catalog item version changed (HTTP 409, VAULT_VERSION_CONFLICT)",
+    b"Iori request failed (HTTP 409, NAME_CONFLICT)": "catalog item name is already reserved (HTTP 409, NAME_CONFLICT)",
+    b"Iori request failed (HTTP 409, IDEMPOTENCY_CONFLICT)": "catalog intent conflicts with the original request (HTTP 409, IDEMPOTENCY_CONFLICT)",
+    IORI_RATE_LIMITED: "catalog request was rate limited (HTTP 429, RATE_LIMITED)",
+    b"Iori request failed (HTTP 429, RESOURCE_LIMIT)": "catalog resource limit reached (HTTP 429, RESOURCE_LIMIT)",
+    b"Iori credential verification failed": "catalog command could not verify the active Iori credential",
+    b"Iori Vault credential verification failed": "catalog command could not verify the active Iori Vault credential",
+    b"Iori request transport is unavailable": "catalog request transport is unavailable without a confirmed API response",
+    b"Iori request canceled": "catalog request was canceled",
+    b"invalid Iori Vault list response": "Iori returned an invalid catalog list response",
+    b"invalid Iori Vault item response": "Iori returned an invalid catalog item response",
+}
 WORKLOAD_BINDING_WAIT_FAILURES = {
     b"workload commands require the current Iori browser login at ACR 2":
         "workload verification requires Iori sign-in at ACR 2",
@@ -356,6 +377,13 @@ def catalog_reply_lines(body, delete_intent):
                            (delete_intent is not None and VAULT_RECOVERY_UNAVAILABLE.fullmatch(reply[0]))):
         require(delete_intent is None or path is not None, "catalog deletion dependency unavailable without its saved intent")
         raise CatalogUnavailable(path.decode("ascii") if path is not None else None)
+    acr_challenge = (len(lines) in (2, 3) and lines[0] == CATALOG_ACR_REQUIRED
+                     and CATALOG_ACR_NOTICE.fullmatch(lines[-1])
+                     and (len(lines) == 2 or REQUEST_ID_NOTICE.fullmatch(lines[1])))
+    if len(reply) == 1 or acr_challenge:
+        diagnosis = CATALOG_FAILURES.get(lines[0])
+        if diagnosis:
+            raise AcceptanceFailure(diagnosis)
     if delete_intent is not None and len(lines) == 1 and lines[0].startswith(b"{"):
         # Resume can read an already saved result without another intent notice.
         require(path is not None or resuming, "catalog deletion did not report its saved intent")
@@ -1582,6 +1610,13 @@ class Acceptance:
                 print("CHECK retry the same spec validation after HTTP 503", flush=True)
                 time.sleep(READ_RETRY_DELAYS[attempt])
 
+    def read_catalog_metadata(self, console, phase, *args):
+        # The CLI owns retries for metadata GETs. Decode its final reply once.
+        try:
+            return self.command(console, phase, *args, notices=None, catalog_retry=True)
+        except CatalogUnavailable:
+            raise AcceptanceFailure("catalog metadata dependency remained unavailable (HTTP 503, DEPENDENCY_UNAVAILABLE)") from None
+
     def retry_catalog_command(self, console, phase, *args, delete_intent=None):
         # Confirmation uses the same create operation ID. A failed values read
         # discards its destination. A Delete can only resume the existing journal.
@@ -2547,12 +2582,12 @@ class Acceptance:
             grants.append(grant)
             item_id = binding["ref"]["id"]
             scope, collection = ("--" + kind, item_id), kind + "s"
-            page = self.command(console, "list the registered " + kind, kind, "list", "--env", env)
+            page = self.read_catalog_metadata(console, "list the registered " + kind, kind, "list", "--env", env)
             rows = page.get(collection)
             require(set(page) == {collection} and isinstance(rows, list) and len(rows) == 1,
                     "unexpected catalog list page")
             check_catalog_item(rows[0], address, kind, key, item_id, "2", "registered")
-            metadata = self.command(console, "get " + kind + " metadata", kind, "get", *scope)
+            metadata = self.read_catalog_metadata(console, "get " + kind + " metadata", kind, "get", *scope)
             if kind == "config":
                 require(set(metadata) == {"config"}, "invalid catalog metadata reply")
                 metadata = metadata["config"]
@@ -2582,7 +2617,7 @@ class Acceptance:
             receipt = deleted["response"]
             require(receipt.get("result") == "deleted", "catalog deletion was not committed")
             check_catalog_item(receipt.get("item"), address, kind, key, item_id, "2", "registered", deleted=True)
-            empty = self.command(console, "verify the empty " + kind + " catalog", kind, "list", "--env", env)
+            empty = self.read_catalog_metadata(console, "verify the empty " + kind + " catalog", kind, "list", "--env", env)
             require(empty == {collection: []}, "catalog contains entries or a cursor after deletion")
             expected_audit.update({
                 ("Create" + kind.title(), "created", created), ("Update" + kind.title(), "updated", updated),
