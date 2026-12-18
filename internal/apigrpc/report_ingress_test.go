@@ -372,7 +372,7 @@ type reportListener struct {
 	registry *prometheus.Registry
 }
 
-func newReportListener(t *testing.T, controller reportController) reportListener {
+func newReportListener(t *testing.T, controller ioriv1.InternalControllerServiceServer) reportListener {
 	t.Helper()
 	ca := issueCertificate(t, 1, nil, 0)
 	serverCert := issueCertificate(t, 2, &ca, x509.ExtKeyUsageServerAuth)

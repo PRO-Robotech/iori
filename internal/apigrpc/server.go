@@ -193,22 +193,22 @@ func admit(verifier ControllerVerifier, accepting func() bool) grpc.UnaryServerI
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		requestID := uuid.NewString()
 		if err := grpc.SetHeader(ctx, metadata.Pairs("x-request-id", requestID)); err != nil {
-			return nil, apierror.Internal()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureHeader, nil, apierror.Internal())
 		}
 		if accepting != nil && !accepting() {
-			return nil, apierror.Dependency()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureAccepting, nil, apierror.Dependency())
 		}
 		ctx, cancel := context.WithTimeout(ctx, attemptBudget)
 		defer cancel()
 
 		cert := verifiedLeaf(ctx)
 		if cert == nil || !cert.NotAfter.After(time.Now()) {
-			return nil, apierror.Authentication()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureVerify, nil, apierror.Authentication())
 		}
 		incoming, _ := metadata.FromIncomingContext(ctx)
 		bearer := bearerToken(incoming.Get("authorization"))
 		if bearer == "" {
-			return nil, apierror.Authentication()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureVerify, nil, apierror.Authentication())
 		}
 		ctx = metadata.NewIncomingContext(access.WithTraceID(ctx, requestID), nil)
 		verify := verifier.VerifyController
@@ -221,13 +221,17 @@ func admit(verifier ControllerVerifier, accepting func() bool) grpc.UnaryServerI
 		}
 		actor, err := verify(ctx, cert, bearer)
 		if errors.Is(err, errControllerDiscoveryRefused) {
-			return nil, apierror.Detail(codes.PermissionDenied, "FORBIDDEN_ACTION", "controller peer cannot discover Projects", "verify_access", false)
+			denied := apierror.Detail(codes.PermissionDenied, "FORBIDDEN_ACTION", "controller peer cannot discover Projects", "verify_access", false)
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureVerify, err, denied)
 		}
 		if errors.Is(err, access.ErrUnauthenticated) {
-			return nil, apierror.Authentication()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureVerify, err, apierror.Authentication())
 		}
-		if err != nil || ctx.Err() != nil || actor.SubjectID == "" || actor.ClientID == "" || actor.ExpiresAt.IsZero() {
-			return nil, apierror.Dependency()
+		if ctx.Err() != nil {
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureBeforeDeadline, err, apierror.Dependency())
+		}
+		if err != nil || actor.SubjectID == "" || actor.ClientID == "" || actor.ExpiresAt.IsZero() {
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureVerify, err, apierror.Dependency())
 		}
 		kind, id, _ := strings.Cut(actor.SubjectID, ":")
 		expiresAt := actor.ExpiresAt
@@ -235,12 +239,13 @@ func admit(verifier ControllerVerifier, accepting func() bool) grpc.UnaryServerI
 			expiresAt = cert.NotAfter
 		}
 		if kind != "service_account" || id == "" || !expiresAt.After(time.Now()) {
-			return nil, apierror.Authentication()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureVerify, nil, apierror.Authentication())
 		}
 
 		message, ok := req.(proto.Message)
 		if !ok || hasUnknownFields(message.ProtoReflect()) {
-			return nil, apierror.Detail(codes.InvalidArgument, "INVALID_BODY", "request contains unknown protobuf fields", "fix_input", false)
+			invalid := apierror.Detail(codes.InvalidArgument, "INVALID_BODY", "request contains unknown protobuf fields", "fix_input", false)
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureRequest, nil, invalid)
 		}
 		var key string
 		switch info.FullMethod {
@@ -256,17 +261,17 @@ func admit(verifier ControllerVerifier, accepting func() bool) grpc.UnaryServerI
 		admitted, release := context.WithDeadline(ctx, expiresAt)
 		defer release()
 		if admitted.Err() != nil {
-			return nil, apierror.Dependency()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureBeforeDeadline, nil, apierror.Dependency())
 		}
 		response, err := handler(service.WithAttempt(admitted, actor, requestID, key, privateSurface), req)
 		if err != nil {
-			return nil, handlerError(err)
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureHandler, err, handlerError(err))
 		}
 		if !expiresAt.After(time.Now()) {
-			return nil, apierror.Authentication()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureAfterDeadline, nil, apierror.Authentication())
 		}
 		if admitted.Err() != nil {
-			return nil, apierror.Dependency()
+			return nil, logGetTargetFailure(info.FullMethod, targetFailureAfterDeadline, nil, apierror.Dependency())
 		}
 		return response, nil
 	}
