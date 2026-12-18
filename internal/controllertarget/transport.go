@@ -91,7 +91,9 @@ func (c *CoordinatorClient) ListTargets(ctx context.Context, request *ioriv1.Lis
 	}
 	ctx, cancel := c.callContext(ctx)
 	defer cancel()
-	page, err := c.targets.ListTargets(ctx, request)
+	page, err := readWithQuotaRetry(ctx, discoveryRead(ctx), func() (*ioriv1.ListTargetsResponse, error) {
+		return c.targets.ListTargets(ctx, request)
+	})
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -142,12 +144,20 @@ func (c *Client) getTarget(ctx context.Context, environmentID string, typedError
 	if !targetEnvironment.MatchString(environmentID) {
 		return nil, status.Error(codes.InvalidArgument, "invalid Environment ID")
 	}
-	retryEnvironment, _ := ctx.Value(managedHTTPSReadRetryKey{}).(string)
+	managed, _ := ctx.Value(managedHTTPSReadKey{}).(managedHTTPSReads)
 	_, bounded := ctx.Deadline()
-	retry := bounded && retryEnvironment == environmentID
+	scoped := bounded && managed.environment == environmentID
 	ctx, cancel := c.callContext(ctx)
 	defer cancel()
-	target, err := c.readTarget(ctx, &ioriv1.GetTargetRequest{EnvironmentId: environmentID}, retry)
+	request := &ioriv1.GetTargetRequest{EnvironmentId: environmentID}
+	target, err := readWithQuotaRetry(ctx, scoped || discoveryRead(ctx), func() (*ioriv1.ControllerTarget, error) {
+		if scoped && managed.pacer != nil {
+			if err := managed.pacer.wait(ctx); err != nil {
+				return nil, err
+			}
+		}
+		return c.targets.GetTarget(ctx, request)
+	})
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

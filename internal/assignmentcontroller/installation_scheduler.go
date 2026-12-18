@@ -11,6 +11,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
@@ -196,6 +197,7 @@ func (c *Controller) runNativeTarget(ctx context.Context, interval time.Duration
 // Listed targets can be queued independently because each worker obtains and
 // checks its own current enrollment before attempting any effect.
 func (c *Controller) listNativeInstallation(ctx context.Context, interval time.Duration, output chan<- installationListing) {
+	ctx = controllertarget.WithInstallationDiscoveryReadRetries(ctx)
 	var refreshAt time.Time
 	send := func(result installationListing) bool {
 		select {

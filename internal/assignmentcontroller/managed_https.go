@@ -81,7 +81,7 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 	}
 	attempt, cancel := context.WithDeadline(ctx, at.Add(statusevidence.Freshness))
 	defer cancel()
-	attempt = controllertarget.WithManagedHTTPSReadRetries(attempt, owner.Address.EnvironmentID)
+	attempt = controllertarget.WithManagedHTTPSProvisioning(attempt, owner.Address.EnvironmentID)
 	checkCurrent := func(check context.Context) error {
 		if err := attempt.Err(); err != nil {
 			return err
