@@ -214,12 +214,19 @@ func finishReservation(ctx context.Context, session profileSession, journal *cli
 		return result, err
 	}
 	if meta, err := session.nativeRegistration.workloadIdentity.register(ctx, journal, session.actor.SubjectID); err != nil {
-		result.meta = meta
-		return result, err
+		// The environment receipt is durable, but the compound operation is
+		// incomplete. Never print that receipt alongside the workload error.
+		return mutationResult{meta: meta}, &nativeRegistrationFailure{
+			stage: "workload", phase: "federate-" + mutationResponsePhase(meta), cause: err,
+		}
 	}
 	if meta, err := enrollWorkloadIdentity(ctx, journal, session.client, session.nativeRegistration.registrationCredentials); err != nil {
-		result.meta = meta
-		return result, err
+		// The journal already pins the Kaname issuance, federation profile
+		// and a separate idempotency key for Iori enrollment.
+		return mutationResult{meta: meta}, &nativeRegistrationFailure{
+			stage: "workload", phase: "enroll-" + mutationResponsePhase(meta),
+			retry: meta.RetryAfter == 0 && retryVaultExchange(meta, err), cause: err,
+		}
 	}
 	return result, nil
 }

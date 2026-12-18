@@ -142,7 +142,7 @@ CATALOG_AUDIT_FIELDS = {"eventId", "operationId", "requestId", "eventAt", "subje
 REGISTRATION_BUDGET = 250
 REGISTRATION_DELAYS = (2, 5, 10)
 REGISTRATION_NOTICE = re.compile(
-    rb"Iori registration stage=(application|environment) phase=(register|confirm)-(transport|body|response|journal) "
+    rb"Iori registration stage=(application|environment|workload) phase=(register|confirm|federate|enroll)-(transport|body|response|journal) "
     rb"http=(0|[1-5][0-9]{2}) retry=(true|false)"
 )
 ASSIGNMENT_INTENT = "assignment.intent.json"
@@ -411,8 +411,8 @@ def check_catalog_grant(grant, address, kind, item_id, status):
 
 
 def check_registration_failure(lines, intent):
-    # A saved reservation has already been read. A retry can only repeat the
-    # Iori confirmation on that journal, never a new Kaname issuance.
+    # Only a saved child registration, confirmation or idempotent enrollment
+    # may resume. A lost Kaname workload issuance is never a retry signal.
     if len(lines) not in (2, 3) or (len(lines) == 3 and not REQUEST_ID_NOTICE.fullmatch(lines[2])):
         return
     notice = REGISTRATION_NOTICE.fullmatch(lines[0])
@@ -420,7 +420,11 @@ def check_registration_failure(lines, intent):
         return
     stage, action, phase, status, retry = notice.groups()
     message = f"registration {stage.decode()} {action.decode()} failed (HTTP {status.decode()}, {phase.decode()})"
-    permitted = (intent == "first.intent.json" or (intent == "second.intent.json" and stage == b"environment"))
+    if stage == b"workload":
+        permitted = intent == "first.intent.json" and action == b"enroll"
+    else:
+        permitted = action in {b"register", b"confirm"} and (
+            intent == "first.intent.json" or (intent == "second.intent.json" and stage == b"environment"))
     temporary = ((status, phase) in {(b"0", b"transport"), (b"200", b"body")}
                  or status in {b"502", b"503", b"504"} and phase in {b"body", b"response"})
     expected = (lines[1] == b"Iori mutation outcome is unknown" or

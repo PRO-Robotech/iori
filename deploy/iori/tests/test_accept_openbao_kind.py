@@ -612,6 +612,28 @@ class AdminStreamTest(unittest.TestCase):
         self.assertNotIn("request ID", str(error.exception))
         self.assertNotIn("/workspace", str(error.exception))
 
+    def test_workload_resume_requires_the_exact_idempotent_enrollment_and_journal(self):
+        notice = b"Iori registration stage=workload phase=enroll-response http=503 retry=true\n"
+        first = "first.intent.json"
+        for header, payload, intent, retry in (
+            (notice, self.revision_503, first, True),
+            (notice, self.revision_503 + self.request_id, first, True),
+            (notice, self.revision_503, "second.intent.json", False),
+            (notice.replace(b"enroll", b"federate"), self.revision_503, first, False),
+            (notice.replace(b"enroll", b"confirm"), self.revision_503, first, False),
+            (notice.replace(b"workload", b"environment"), self.revision_503, first, False),
+            (notice.replace(b"true", b"false"), self.revision_503, first, False),
+            (notice, self.revision_503 + b'{"operation":{}}\n', first, False),
+            (notice, self.revision_503 + b"private body\n", first, False),
+        ):
+            with self.subTest(header=header, intent=intent):
+                stream, writer = self.stream()
+                writer.write(header + payload + b"iori> ")
+                with self.assertRaises(acceptance.AcceptanceFailure) as error:
+                    stream.reply(registration_intent=intent, notices=acceptance.COMMAND_NOTICE)
+                self.assertEqual(isinstance(error.exception, acceptance.ConfirmationUnavailable), retry)
+                self.assertNotIn("private body", str(error.exception))
+
     def test_only_classified_registration_failures_can_resume(self):
         retry = b"Iori registration stage=environment phase=confirm-response http=503 retry=true\n"
         failure = b"Iori mutation outcome is unknown\n"

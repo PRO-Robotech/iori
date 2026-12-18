@@ -63,16 +63,20 @@ type Config struct {
 	// VaultCredentials is optional and is consulted only for Vault-capable calls.
 	VaultCredentials CredentialProvider
 	RequestTimeout   time.Duration
+	// RetryRateLimitedReads enables bounded retries for ordinary, non-Vault
+	// GETs. The provider must pin the initiating user and client across calls.
+	RetryRateLimitedReads bool
 }
 
 // Client привязан к HTTPS origin, политике TLS и провайдеру удостоверений одного профиля.
 type Client struct {
-	origin           url.URL
-	credentials      CredentialProvider
-	vaultCredentials CredentialProvider
-	timeout          time.Duration
-	reads            *http.Transport
-	writes           *http.Transport
+	origin                url.URL
+	credentials           CredentialProvider
+	vaultCredentials      CredentialProvider
+	timeout               time.Duration
+	retryRateLimitedReads bool
+	reads                 *http.Transport
+	writes                *http.Transport
 }
 
 // NormalizeOrigin приводит HTTPS origin профиля к единственной форме для сравнения.
@@ -162,6 +166,7 @@ func New(config Config) (*Client, error) {
 	return &Client{
 		origin: origin, credentials: config.Credentials, vaultCredentials: config.VaultCredentials,
 		timeout: config.RequestTimeout, reads: reads, writes: writes,
+		retryRateLimitedReads: config.RetryRateLimitedReads,
 	}, nil
 }
 
@@ -226,6 +231,9 @@ func (c *Client) CloseIdleConnections() {
 func (c *Client) do(
 	ctx context.Context, method, path string, query url.Values, input []byte, key string,
 ) ([]byte, ResponseMeta, error) {
+	if c.retryRateLimitedReads && method == http.MethodGet && input == nil && key == "" {
+		return c.readWithRetry(ctx, path, query, "")
+	}
 	return c.doRequest(ctx, method, path, query, input, key, nil, "")
 }
 
