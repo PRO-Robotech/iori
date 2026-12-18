@@ -441,11 +441,12 @@ webhooks:
     rules:
       # Match each served version. The webhook admits only the pinned version
       # without CRD version conversion.
-      - {operations: [CREATE], apiGroups: [""], apiVersions: ["*"], resources: [services], scope: Namespaced}
-      - {operations: [CREATE], apiGroups: [networking.k8s.io], apiVersions: ["*"], resources: [networkpolicies], scope: Namespaced}
+      - {operations: [CREATE, UPDATE], apiGroups: [""], apiVersions: ["*"], resources: [services], scope: Namespaced}
+      - {operations: [CREATE, UPDATE], apiGroups: [networking.k8s.io], apiVersions: ["*"], resources: [networkpolicies], scope: Namespaced}
       - {operations: [CREATE], apiGroups: [cert-manager.io], apiVersions: ["*"], resources: [certificates], scope: Namespaced}
       - {operations: [CREATE], apiGroups: [gateway.envoyproxy.io], apiVersions: ["*"], resources: [envoyproxies], scope: Namespaced}
-      - {operations: [CREATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [gateways, httproutes], scope: Namespaced}
+      - {operations: [CREATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [gateways], scope: Namespaced}
+      - {operations: [CREATE, UPDATE], apiGroups: [gateway.networking.k8s.io], apiVersions: ["*"], resources: [httproutes], scope: Namespaced}
   {{- end }}
   {{- if $prepareDeliveryMaterial }}
   {{- $deploymentPod := "has(%[1]s.spec.serviceAccountName) && %[1]s.spec.serviceAccountName.matches('^iap-[0-9a-hjkmnp-tv-z]{17}$') && has(%[1]s.metadata.ownerReferences) && %[1]s.metadata.ownerReferences.exists(ref, has(ref.controller) && ref.controller && ref.apiVersion == 'apps/v1' && ref.kind == 'ReplicaSet')" }}
@@ -534,12 +535,13 @@ rules:
   {{- if $managedHTTPS }}
   - {apiGroups: [""], resources: [pods], verbs: [list, watch]}
   - {apiGroups: [discovery.k8s.io], resources: [endpointslices], verbs: [list, watch]}
-  - {apiGroups: [""], resources: [services], verbs: [get, create]}
-  - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [get, create]}
+  - {apiGroups: [""], resources: [services], verbs: [get, create, patch]}
+  - {apiGroups: [networking.k8s.io], resources: [networkpolicies], verbs: [get, create, patch]}
   - {apiGroups: [cert-manager.io], resources: [certificates], verbs: [get, create]}
   - {apiGroups: [cert-manager.io], resources: [issuers, certificaterequests], verbs: [get]}
   - {apiGroups: [gateway.envoyproxy.io], resources: [envoyproxies], verbs: [get, create]}
-  - {apiGroups: [gateway.networking.k8s.io], resources: [gateways, httproutes], verbs: [get, create]}
+  - {apiGroups: [gateway.networking.k8s.io], resources: [gateways], verbs: [get, create]}
+  - {apiGroups: [gateway.networking.k8s.io], resources: [httproutes], verbs: [get, create, patch]}
   - apiGroups: [gateway.networking.k8s.io]
     resources: [gatewayclasses]
     resourceNames: [{{ $managedHTTPS.gatewayClass | quote }}]
