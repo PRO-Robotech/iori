@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -228,7 +229,7 @@ func (w *loadedAssignmentInstallationWorkload) planManagedHTTPS(ctx context.Cont
 // writer and observer keep URL publication tied to the same live assignment.
 func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,
 	component string, version kubeobserve.ManagedHTTPSRevision, issuerUID string, issuerPlan kubeobserve.ManagedHTTPSIssuerPlan,
-	checkReady func(context.Context) error, traffic kubeobserve.ManagedHTTPSTrafficBasis,
+	checkReady assignmentcontroller.ManagedHTTPSCurrentCheck, traffic kubeobserve.ManagedHTTPSTrafficBasis,
 ) (kubeobserve.ManagedHTTPSObservation, error) {
 	runtime := w.managedHTTPS()
 	if runtime == nil || checkReady == nil {
@@ -242,14 +243,13 @@ func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context
 		return kubeobserve.ManagedHTTPSObservation{}, workloadfence.ErrStale
 	}
 	checkCurrent := func(ctx context.Context) error {
-		current, err := runtime.authority.resolve(ctx, scope, component, version)
-		if err != nil {
-			return err
-		}
-		if current.selection != bound.selection || !proto.Equal(current.policy, bound.policy) {
-			return workloadfence.ErrStale
-		}
-		return checkReady(ctx)
+		return runtime.authority.checkCurrent(ctx, scope, component, version, checkReady,
+			func(_ context.Context, current managedHTTPSSelection) error {
+				if current.selection != bound.selection || !proto.Equal(current.policy, bound.policy) {
+					return workloadfence.ErrStale
+				}
+				return nil
+			})
 	}
 	return runtime.observer.ReconcileWithTraffic(ctx, bound.plan, checkCurrent, runtime.writer.Provision(version, issuerUID), traffic)
 }

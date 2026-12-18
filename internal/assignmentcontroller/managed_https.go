@@ -7,6 +7,8 @@ import (
 	"context"
 	"time"
 
+	"google.golang.org/protobuf/proto"
+
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/effectreadback"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -25,9 +27,21 @@ type ManagedHTTPSWorkload struct {
 	Traffic     kubeobserve.ManagedHTTPSTrafficBasis
 }
 
+// ManagedHTTPSPlanOpening validates the opening target and reads the plan's live
+// fence. It only reads evidence and returns a check of the same plan.
+type ManagedHTTPSPlanOpening func(context.Context, *ioriv1.ControllerTarget) (ManagedHTTPSPlanClosing, error)
+
+// ManagedHTTPSPlanClosing confirms the plan after the owner's live readback.
+type ManagedHTTPSPlanClosing func(context.Context, *ioriv1.ControllerTarget) error
+
+// ManagedHTTPSCurrentCheck confirms the active owner and, when supplied, the
+// plan against the same two fresh target reads. It calls the checks synchronously
+// within one read-only verification before the caller can proceed.
+type ManagedHTTPSCurrentCheck func(context.Context, ManagedHTTPSPlanOpening) error
+
 // ManagedHTTPSReconciler uses checkCurrent before each external mutation.
 type ManagedHTTPSReconciler func(ctx context.Context, workload ManagedHTTPSWorkload,
-	checkCurrent func(context.Context) error,
+	checkCurrent ManagedHTTPSCurrentCheck,
 ) (kubeobserve.ManagedHTTPSObservation, error)
 
 // InstallationManagedHTTPS provisions and observes managed HTTPS for one
@@ -82,26 +96,26 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 	attempt, cancel := context.WithDeadline(ctx, at.Add(statusevidence.Freshness))
 	defer cancel()
 	attempt = controllertarget.WithManagedHTTPSProvisioning(attempt, owner.Address.EnvironmentID)
-	checkCurrent := func(check context.Context) error {
+	checkCurrent := func(check context.Context, openPlan ManagedHTTPSPlanOpening) error {
 		if err := attempt.Err(); err != nil {
 			return err
 		}
 		if check == nil {
 			return errInstallationEnrollment
 		}
-		if _, err := c.readOpenTarget(check, enrollment, active, false); err != nil {
+		if err := c.checkManagedHTTPSCurrent(check, enrollment, active, openPlan); err != nil {
 			return err
 		}
 		return attempt.Err()
 	}
-	if err := checkCurrent(attempt); err != nil {
+	if err := checkCurrent(attempt, nil); err != nil {
 		return err
 	}
 	observation, err := managed.Reconcile(attempt, workload, checkCurrent)
 	if err != nil {
 		return err
 	}
-	if err := checkCurrent(attempt); err != nil {
+	if err := checkCurrent(attempt, nil); err != nil {
 		return err
 	}
 	if observation.Endpoint == "" || observation.StartedAt.Before(at) ||
@@ -115,6 +129,38 @@ func (c *Controller) reconcileInstallationHTTPS(ctx context.Context, enrollment 
 		return managed.Observed(attempt, workload, observation)
 	}
 	return nil
+}
+
+func (c *Controller) checkManagedHTTPSCurrent(ctx context.Context, enrollment Enrollment, active snapshot, openPlan ManagedHTTPSPlanOpening) error {
+	if openPlan == nil {
+		_, err := c.readOpenTarget(ctx, enrollment, active, false)
+		return err
+	}
+	opening, err := c.readSameActiveRevision(ctx, enrollment, active)
+	if err != nil {
+		return err
+	}
+	closePlan, err := openPlan(ctx, proto.CloneOf(opening.target))
+	if err != nil {
+		return err
+	}
+	if closePlan == nil {
+		return errInstallationEnrollment
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := readOpenOwners(ctx, enrollment, active.pair); err != nil {
+		return err
+	}
+	closing, err := c.readSameActiveRevision(ctx, enrollment, active)
+	if err != nil {
+		return err
+	}
+	if err := closePlan(ctx, proto.CloneOf(closing.target)); err != nil {
+		return err
+	}
+	return ctx.Err()
 }
 
 func matchesManagedHTTPSCohort(basis kubeobserve.ManagedHTTPSTrafficBasis, evidence *kubeobserve.ManagedHTTPSTrafficEvidence) bool {

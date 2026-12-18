@@ -9,6 +9,7 @@ import (
 
 	"google.golang.org/protobuf/proto"
 
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
 	"github.com/PRO-Robotech/iori/internal/controllertarget"
 	"github.com/PRO-Robotech/iori/internal/fenceproof"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -65,30 +66,107 @@ func (a *managedHTTPSAuthority) resolveAdmission(ctx context.Context, address ku
 	return bound.plan, nil
 }
 
-func (a *managedHTTPSAuthority) resolve(ctx context.Context, scope ownercontrol.Scope,
-	component string, version kubeobserve.ManagedHTTPSRevision,
-) (managedHTTPSSelection, error) {
+type managedHTTPSSelectionRequest struct {
+	address store.Address
+	pair    workloadfence.Pair
+	query   launchadmission.DirectDeploymentApprovalQuery
+}
+
+func (a *managedHTTPSAuthority) selectionRequest(ctx context.Context, scope ownercontrol.Scope, component string,
+	version kubeobserve.ManagedHTTPSRevision,
+) (managedHTTPSSelectionRequest, error) {
 	lookup := a.lookup
 	if ctx == nil || ctx.Err() != nil || scope.InstallationID != lookup.key.InstallationID || scope.ControllerID != lookup.controller ||
 		scope.Target != lookup.target || component != lookup.component || version.Generation <= 0 || version.Revision <= 0 {
-		return managedHTTPSSelection{}, workloadfence.ErrDenied
+		return managedHTTPSSelectionRequest{}, workloadfence.ErrDenied
 	}
 	address := scope.Address
-	pair := workloadfence.Pair{Generation: version.Generation, Revision: version.Revision, TargetsDigest: version.TargetsDigest}
-	query := launchadmission.DirectDeploymentApprovalQuery{
-		Namespace: address.AccountID, ServiceAccount: address.ApplicationID, EnvironmentID: address.EnvironmentID,
-		AssignmentGeneration: strconv.FormatInt(version.Generation, 10), Revision: strconv.FormatInt(version.Revision, 10),
-		ProfileID: lookup.plans.profile, ProfileDigest: lookup.plans.preparation.material.ProfileDigest,
-	}
-	selected, target, err := lookup.selectDeployment(ctx, query)
+	return managedHTTPSSelectionRequest{
+		address: store.Address(address),
+		pair:    workloadfence.Pair{Generation: version.Generation, Revision: version.Revision, TargetsDigest: version.TargetsDigest},
+		query: launchadmission.DirectDeploymentApprovalQuery{
+			Namespace: address.AccountID, ServiceAccount: address.ApplicationID, EnvironmentID: address.EnvironmentID,
+			AssignmentGeneration: strconv.FormatInt(version.Generation, 10), Revision: strconv.FormatInt(version.Revision, 10),
+			ProfileID: lookup.plans.profile, ProfileDigest: lookup.plans.preparation.material.ProfileDigest,
+		},
+	}, nil
+}
+
+// resolve obtains its own fresh target bracket for planning and admission.
+func (a *managedHTTPSAuthority) resolve(ctx context.Context, scope ownercontrol.Scope,
+	component string, version kubeobserve.ManagedHTTPSRevision,
+) (managedHTTPSSelection, error) {
+	request, err := a.selectionRequest(ctx, scope, component, version)
 	if err != nil {
 		return managedHTTPSSelection{}, err
 	}
-	if selected.plan.Scope.Address != store.Address(address) || selected.plan.Scope.ProtectedTargetsDigest != version.TargetsDigest ||
-		selected.plan.ComponentID != component {
+	opening, err := a.lookup.readDeploymentTarget(ctx, request.query)
+	if err != nil {
+		return managedHTTPSSelection{}, err
+	}
+	spec := proto.CloneOf(opening.GetCurrent())
+	bound, err := a.observeOpen(ctx, request, opening)
+	if err != nil {
+		return managedHTTPSSelection{}, err
+	}
+	closing, err := a.lookup.readDeploymentTarget(ctx, request.query)
+	if err != nil {
 		return managedHTTPSSelection{}, workloadfence.ErrStale
 	}
-	policy, err := managedHTTPSBasePolicy(target, pair)
+	if err := a.confirmSelection(ctx, request, bound, spec, closing); err != nil {
+		return managedHTTPSSelection{}, err
+	}
+	return bound, nil
+}
+
+// checkCurrent uses the controller's fresh bracket for this one issuer or
+// route check. The plan's WAL and Kubernetes reads still run inside it, and
+// the controller still reads its owner independently before the closing target.
+func (a *managedHTTPSAuthority) checkCurrent(ctx context.Context, scope ownercontrol.Scope,
+	component string, version kubeobserve.ManagedHTTPSRevision, check assignmentcontroller.ManagedHTTPSCurrentCheck,
+	verify func(context.Context, managedHTTPSSelection) error,
+) error {
+	request, err := a.selectionRequest(ctx, scope, component, version)
+	if err != nil {
+		return err
+	}
+	confirmed := false
+	err = check(ctx, func(ctx context.Context, opening *ioriv1.ControllerTarget) (assignmentcontroller.ManagedHTTPSPlanClosing, error) {
+		bound, err := a.observeOpen(ctx, request, opening)
+		if err != nil {
+			return nil, err
+		}
+		if err := verify(ctx, bound); err != nil {
+			return nil, err
+		}
+		return func(ctx context.Context, closing *ioriv1.ControllerTarget) error {
+			err := a.confirmSelection(ctx, request, bound, opening.GetCurrent(), closing)
+			confirmed = err == nil
+			return err
+		}, nil
+	})
+	if err != nil {
+		return err
+	}
+	if !confirmed {
+		return workloadfence.ErrUnavailable
+	}
+	return ctx.Err()
+}
+
+func (a *managedHTTPSAuthority) observeOpen(ctx context.Context, request managedHTTPSSelectionRequest,
+	target *ioriv1.ControllerTarget,
+) (managedHTTPSSelection, error) {
+	lookup := a.lookup
+	selected, err := lookup.selectDeploymentTarget(ctx, request.query, target)
+	if err != nil {
+		return managedHTTPSSelection{}, err
+	}
+	if selected.plan.Scope.Address != request.address || selected.plan.Scope.ProtectedTargetsDigest != request.pair.TargetsDigest ||
+		selected.plan.ComponentID != lookup.component {
+		return managedHTTPSSelection{}, workloadfence.ErrStale
+	}
+	policy, err := managedHTTPSBasePolicy(target, request.pair)
 	if err != nil {
 		return managedHTTPSSelection{}, err
 	}
@@ -99,31 +177,37 @@ func (a *managedHTTPSAuthority) resolve(ctx context.Context, scope ownercontrol.
 	}
 	native := selected.native
 	key := lookup.key
-	key.Address = store.Address(address)
+	key.Address = request.address
 	journal := managedHTTPSPolicyFenceRead{source: lookup.journal, object: native.Object, admission: workloadfence.BaseAdmission{
-		Key: key, Pair: pair, ControllerIdentity: lookup.controller, PolicyGeneration: policy.GetGeneration(),
+		Key: key, Pair: request.pair, ControllerIdentity: lookup.controller, PolicyGeneration: policy.GetGeneration(),
 	}}
 	fence, err := workloadfence.NewInstallationOpenFenceReader(key.InstallationID, key.TargetID, lookup.controller,
 		lookup.cluster, lookup.home, journal, lookup.kubernetes.Read)
 	if err != nil {
 		return managedHTTPSSelection{}, err
 	}
-	open, err := fence.Observe(ctx, key.Address, pair)
+	open, err := fence.Observe(ctx, key.Address, request.pair)
 	if err != nil || open.State != workloadfence.Open || open.WorkloadIdentity != (workloadfence.WorkloadIdentity{
 		ClusterID: native.Object.ClusterID, NamespaceUID: native.Object.NamespaceUID, DeploymentUID: native.Object.UID,
 		ServiceAccountUID: native.ServiceAccountUID,
 	}) {
 		return managedHTTPSSelection{}, workloadfence.ErrUnavailable
 	}
-	current, rechecked, err := lookup.selectDeployment(ctx, query)
-	if err != nil || current != selected || ctx.Err() != nil {
-		return managedHTTPSSelection{}, workloadfence.ErrStale
-	}
-	confirmedPolicy, err := managedHTTPSBasePolicy(rechecked, pair)
-	if err != nil || !proto.Equal(confirmedPolicy, policy) {
-		return managedHTTPSSelection{}, workloadfence.ErrStale
-	}
 	return managedHTTPSSelection{selection: selected, plan: plan, policy: policy}, nil
+}
+
+func (a *managedHTTPSAuthority) confirmSelection(ctx context.Context, request managedHTTPSSelectionRequest,
+	bound managedHTTPSSelection, spec *ioriv1.SpecSnapshot, target *ioriv1.ControllerTarget,
+) error {
+	current, err := a.lookup.selectDeploymentTarget(ctx, request.query, target)
+	if err != nil || current != bound.selection || ctx.Err() != nil || !proto.Equal(target.GetCurrent(), spec) {
+		return workloadfence.ErrStale
+	}
+	confirmedPolicy, err := managedHTTPSBasePolicy(target, request.pair)
+	if err != nil || !proto.Equal(confirmedPolicy, bound.policy) {
+		return workloadfence.ErrStale
+	}
+	return ctx.Err()
 }
 
 // The ordinary installation admits base workloads outside policy transitions.

@@ -113,43 +113,70 @@ type directDeploymentSelection struct {
 	enrollment workloadPreparationSelection
 }
 
-func (r *assignmentDeploymentApproval) selectDeployment(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery,
-) (directDeploymentSelection, *ioriv1.ControllerTarget, error) {
-	var empty directDeploymentSelection
-	if ctx == nil || ctx.Err() != nil || !jwsv1.ValidEnvironmentID(q.EnvironmentID) || q.Namespace == r.home ||
-		q.ProfileID != r.plans.profile || q.ProfileDigest != r.plans.preparation.material.ProfileDigest {
-		return empty, nil, workloadfence.ErrDenied
+func (r *assignmentDeploymentApproval) acceptsDeploymentQuery(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery) bool {
+	return ctx != nil && ctx.Err() == nil && jwsv1.ValidEnvironmentID(q.EnvironmentID) && q.Namespace != r.home &&
+		q.ProfileID == r.plans.profile && q.ProfileDigest == r.plans.preparation.material.ProfileDigest
+}
+
+func (r *assignmentDeploymentApproval) readDeploymentTarget(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery) (*ioriv1.ControllerTarget, error) {
+	if !r.acceptsDeploymentQuery(ctx, q) {
+		return nil, workloadfence.ErrDenied
 	}
 	target, err := r.targets.GetTarget(ctx, q.EnvironmentID)
 	if err != nil {
-		return empty, nil, workloadfence.ErrUnavailable
+		return nil, workloadfence.ErrUnavailable
+	}
+	return target, nil
+}
+
+func (r *assignmentDeploymentApproval) selectDeployment(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery,
+) (directDeploymentSelection, *ioriv1.ControllerTarget, error) {
+	target, err := r.readDeploymentTarget(ctx, q)
+	if err != nil {
+		return directDeploymentSelection{}, nil, err
+	}
+	selected, err := r.selectDeploymentTarget(ctx, q, target)
+	if err != nil {
+		return directDeploymentSelection{}, nil, err
+	}
+	return selected, target, nil
+}
+
+// selectDeploymentTarget applies the same selection to a fresh target read
+// either here or by the controller while bracketing a managed HTTPS check.
+func (r *assignmentDeploymentApproval) selectDeploymentTarget(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery,
+	target *ioriv1.ControllerTarget,
+) (directDeploymentSelection, error) {
+	var empty directDeploymentSelection
+	if !r.acceptsDeploymentQuery(ctx, q) {
+		return empty, workloadfence.ErrDenied
 	}
 	address := target.GetTarget().GetAddress()
 	key := r.key
 	key.Address = store.Address{AccountID: address.GetAccountId(), ProjectID: address.GetProjectId(),
 		ApplicationID: address.GetApplicationId(), EnvironmentID: address.GetEnvironmentId()}
 	if key.Address.AccountID != q.Namespace || key.Address.ApplicationID != q.ServiceAccount || key.Address.EnvironmentID != q.EnvironmentID {
-		return empty, nil, workloadfence.ErrDenied
+		return empty, workloadfence.ErrDenied
 	}
 	scope, ok := currentPreparationScope(key, target)
 	if !ok || strconv.FormatInt(scope.AssignmentGeneration, 10) != q.AssignmentGeneration || strconv.FormatInt(scope.SpecRevision, 10) != q.Revision {
-		return empty, nil, workloadfence.ErrStale
+		return empty, workloadfence.ErrStale
 	}
 	enrollment, err := currentWorkloadPreparationSelection(target, r.cluster, r.plans.preparation.material.VaultAudience)
 	if err != nil {
-		return empty, nil, err
+		return empty, err
 	}
 	pair := workloadfence.Pair{Generation: scope.AssignmentGeneration, Revision: scope.SpecRevision, TargetsDigest: scope.ProtectedTargetsDigest}
 	owner := ownercontrol.Scope{InstallationID: key.InstallationID, ControllerID: r.controller, Address: fenceproof.Address(key.Address), Target: r.target}
 	receipt, err := assignmentcontroller.ReadInitialSlotReceipt(r.stateDirectory, owner, r.component, pair)
 	if err != nil || receipt.Object.ClusterID != r.cluster || receipt.Object.Name != q.EnvironmentID {
-		return empty, nil, workloadfence.ErrUnavailable
+		return empty, workloadfence.ErrUnavailable
 	}
 	return directDeploymentSelection{
 		plan: effectreadback.WorkloadProfileQuery{InstallationID: key.InstallationID, Scope: scope, Target: r.target,
 			ComponentID: r.component, ProfileID: r.plans.profile},
 		native: receipt, specDigest: target.GetCurrent().GetSpecDigest(), enrollment: enrollment,
-	}, target, nil
+	}, nil
 }
 
 func (r *assignmentDeploymentApproval) resolve(ctx context.Context, q launchadmission.DirectDeploymentApprovalQuery,

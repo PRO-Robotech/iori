@@ -204,7 +204,11 @@ func TestManagedHTTPSRuntimeAdmitsAndReadsAuditForAnArmedWebResource(t *testing.
 		"options":  map[string]string{"apiVersion": "meta.k8s.io/v1", "kind": "CreateOptions"},
 		"object":   object, "userInfo": actor,
 	}}
+	beforeAdmission := f.reads
 	reply := managedHTTPSFixtureReview(t, server, nativeadmission.ManagedHTTPSCreatePath, marshalManagedHTTPSFixture(t, request))
+	if f.reads-beforeAdmission != 2 {
+		t.Fatalf("native admission made %d target reads, want an independent opening and closing read", f.reads-beforeAdmission)
+	}
 	var result struct {
 		Response struct {
 			Allowed          bool

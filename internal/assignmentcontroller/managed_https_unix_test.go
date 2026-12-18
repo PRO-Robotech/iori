@@ -8,10 +8,13 @@ package assignmentcontroller
 import (
 	"context"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
@@ -43,7 +46,7 @@ func TestInstallationManagedHTTPSRequiresAcceptedReadyWorkload(t *testing.T) {
 			observer := installationStatusFixture(f)
 			var applied, accepted bool
 			var reconciles, observations int
-			var check func(context.Context) error
+			var check ManagedHTTPSCurrentCheck
 			f.template.ActiveRevision = func(context.Context, *ioriv1.ControllerTarget, Enrollment) error {
 				applied = true
 				return tc.workloadErr
@@ -68,7 +71,7 @@ func TestInstallationManagedHTTPSRequiresAcceptedReadyWorkload(t *testing.T) {
 					return
 				}
 				prepared.ManagedHTTPS = &InstallationManagedHTTPS{
-					Reconcile: func(ctx context.Context, workload ManagedHTTPSWorkload, current func(context.Context) error) (kubeobserve.ManagedHTTPSObservation, error) {
+					Reconcile: func(ctx context.Context, workload ManagedHTTPSWorkload, current ManagedHTTPSCurrentCheck) (kubeobserve.ManagedHTTPSObservation, error) {
 						reconciles++
 						owner := prepared.Owner
 						expected := kubeobserve.ManagedHTTPSRevision{Generation: 1, Revision: 1, TargetsDigest: f.live.GetProtectedTargetsDigest()}
@@ -85,7 +88,7 @@ func TestInstallationManagedHTTPSRequiresAcceptedReadyWorkload(t *testing.T) {
 							t.Fatalf("HTTPS lost the accepted Pod identities: %+v", traffic)
 						}
 						check = current
-						return managedHTTPSObservedFixture(workload.Traffic), current(ctx)
+						return managedHTTPSObservedFixture(workload.Traffic), current(ctx, nil)
 					},
 					Observed: func(_ context.Context, workload ManagedHTTPSWorkload, observation kubeobserve.ManagedHTTPSObservation) error {
 						observations++
@@ -112,7 +115,7 @@ func TestInstallationManagedHTTPSRequiresAcceptedReadyWorkload(t *testing.T) {
 				!tc.wantReconcile && (reconciles != 0 || observations != 0) {
 				t.Fatalf("unexpected HTTPS calls: reconciles=%d observed=%d", reconciles, observations)
 			}
-			if check != nil && !errors.Is(check(t.Context()), context.Canceled) {
+			if check != nil && !errors.Is(check(t.Context(), nil), context.Canceled) {
 				t.Fatal("HTTPS authority outlived its reconciliation attempt")
 			}
 		})
@@ -166,12 +169,12 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 					return statusReply(t, f.fixture, request, time.Now().UTC().Truncate(time.Millisecond), store.ResultAccepted, nil), nil
 				})
 				prepared.ManagedHTTPS = &InstallationManagedHTTPS{
-					Reconcile: func(ctx context.Context, workload ManagedHTTPSWorkload, current func(context.Context) error) (kubeobserve.ManagedHTTPSObservation, error) {
+					Reconcile: func(ctx context.Context, workload ManagedHTTPSWorkload, current ManagedHTTPSCurrentCheck) (kubeobserve.ManagedHTTPSObservation, error) {
 						reconciled = true
 						if tc.beforeEffect != nil {
 							tc.beforeEffect(f)
 						}
-						if err := current(ctx); err != nil {
+						if err := current(ctx, nil); err != nil {
 							return kubeobserve.ManagedHTTPSObservation{}, err
 						}
 						effects++
@@ -197,6 +200,113 @@ func TestInstallationManagedHTTPSRefusesStaleEffectOrObservation(t *testing.T) {
 			f.poll(tc.want)
 			if reports != 1 || reconciled != tc.wantReconcile || effects != tc.wantEffects {
 				t.Fatalf("external effect crossed the wrong boundary: reports=%d reconciled=%t effects=%d", reports, reconciled, effects)
+			}
+		})
+	}
+}
+
+func TestManagedHTTPSCurrentCheckBracketsPlanAndOwnerWithFreshTargets(t *testing.T) {
+	revoked := status.Error(codes.PermissionDenied, "fixture revoked the target grant")
+	planFailure := errors.New("fixture could not verify the HTTPS plan")
+	for _, tc := range []struct {
+		name         string
+		openErr      error
+		ownerErr     error
+		closeReadErr error
+		changeFinal  func(*ioriv1.ControllerTarget)
+		cancel       bool
+		want         error
+		steps        []string
+	}{
+		{name: "two independent successful checks", steps: []string{"target", "plan opening", "owner", "target", "plan closing"}},
+		{name: "opening plan error", openErr: planFailure, want: planFailure, steps: []string{"target", "plan opening"}},
+		{name: "owner error", ownerErr: errTransportLost, want: errTransportLost, steps: []string{"target", "plan opening", "owner"}},
+		{name: "revoked after owner read", closeReadErr: revoked, want: revoked, steps: []string{"target", "plan opening", "owner", "target"}},
+		{name: "declaration changes at the same revision", changeFinal: func(target *ioriv1.ControllerTarget) {
+			target.Current.Spec.Components[0].ReadinessProbe.Path = "/changed"
+		}, want: errTargetChanged, steps: []string{"target", "plan opening", "owner", "target"}},
+		{name: "policy changes after owner read", changeFinal: func(target *ioriv1.ControllerTarget) {
+			target.TrustedBuildState.Generation++
+		}, want: errTargetChanged, steps: []string{"target", "plan opening", "owner", "target"}},
+		{name: "canceled after owner read", cancel: true, want: context.Canceled, steps: []string{"target", "plan opening", "owner"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newInstallationWorkloadFixture(t)
+			makeInstallationWeb(t, f, false, false)
+			f.open()
+			f.poll(nil)
+			enrollment, ready, err := f.controller.discoverInstallationTarget(t.Context(), f.enrollment.Address, f.live.GetTarget())
+			if err != nil || !ready {
+				t.Fatalf("open managed HTTPS fixture enrollment: ready=%v, %v", ready, err)
+			}
+			defer enrollment.releaseInstallationOwner()
+			active, err := f.controller.readTarget(t.Context(), enrollment)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var steps []string
+			var readings, openingReads int
+			read := f.reader.get
+			f.reader.get = func(ctx context.Context, environment string) (*ioriv1.ControllerTarget, error) {
+				steps = append(steps, "target")
+				readings++
+				if readings%2 == 0 && tc.closeReadErr != nil {
+					return nil, tc.closeReadErr
+				}
+				target, err := read(ctx, environment)
+				if err != nil {
+					return nil, err
+				}
+				if readings%2 == 0 && tc.changeFinal != nil {
+					tc.changeFinal(target)
+				}
+				return target, nil
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			transport := enrollment.Owners[0].Transport
+			enrollment.Owners[0].Transport = installationOwnerTestTransport(func(ctx context.Context, raw []byte) ([]byte, int, error) {
+				steps = append(steps, "owner")
+				if tc.ownerErr != nil {
+					return nil, 0, tc.ownerErr
+				}
+				body, code, err := transport.PostStatus(ctx, raw)
+				if tc.cancel {
+					cancel()
+				}
+				return body, code, err
+			})
+			check := func(ctx context.Context, target *ioriv1.ControllerTarget) (ManagedHTTPSPlanClosing, error) {
+				steps = append(steps, "plan opening")
+				openingReads = readings
+				if !proto.Equal(target, active.target) {
+					t.Fatal("plan opener received a different target")
+				}
+				if tc.openErr != nil {
+					return nil, tc.openErr
+				}
+				// The controller's expected snapshot is private to its check.
+				target.Target.Revision = proto.Int64(99)
+				return func(ctx context.Context, target *ioriv1.ControllerTarget) error {
+					steps = append(steps, "plan closing")
+					if readings != openingReads+1 || !proto.Equal(target, active.target) {
+						t.Fatal("plan closer lacked a separate fresh target")
+					}
+					return nil
+				}, nil
+			}
+			if err := f.controller.checkManagedHTTPSCurrent(ctx, enrollment, active, check); !errors.Is(err, tc.want) {
+				t.Fatalf("managed HTTPS check = %v, want %v", err, tc.want)
+			}
+			if !slices.Equal(steps, tc.steps) {
+				t.Fatalf("managed HTTPS check ran %v, want %v", steps, tc.steps)
+			}
+			if tc.want == nil {
+				steps = nil
+				if err := f.controller.checkManagedHTTPSCurrent(ctx, enrollment, active, check); err != nil ||
+					readings != 4 || !slices.Equal(steps, tc.steps) {
+					t.Fatalf("second check reused a target or skipped owner verification: %v, %d reads, %v", err, readings, steps)
+				}
 			}
 		})
 	}
