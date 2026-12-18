@@ -4,20 +4,18 @@
 package kubeobserve
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"maps"
 	"net/url"
 	"strings"
 
 	"github.com/PRO-Robotech/iori/internal/jwsv1"
+	"github.com/PRO-Robotech/iori/internal/managedroute"
 	"github.com/PRO-Robotech/iori/internal/workloadfence"
 )
 
 const (
 	managedHTTPSListener         = "https"
-	managedHTTPSPrefix           = "iori-web-"
 	managedHTTPSCertGroup        = "cert-manager.io"
 	managedHTTPSEnvoyGroup       = "gateway.envoyproxy.io"
 	managedHTTPSEnvironmentLabel = "iori.pro-robotech.io/environment-id"
@@ -79,12 +77,8 @@ func PlanManagedHTTPSRoute(profile ManagedHTTPSProfile, target ManagedHTTPSTarge
 		return nil, ErrInvalidConfig
 	}
 	address := target.Address
-	// The validated inputs cannot contain a NUL. Keep 128 bits of the complete
-	// logical scope hash, independent of mutable display names and revisions.
-	parts := []string{"iori-managed-https-v1", profile.InstallationID, profile.ClusterID, address.AccountID,
-		address.ProjectID, address.ApplicationID, address.EnvironmentID, target.ComponentID}
-	digest := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
-	name := managedHTTPSPrefix + hex.EncodeToString(digest[:16])
+	name := managedroute.Name(profile.InstallationID, profile.ClusterID, address.AccountID,
+		address.ProjectID, address.ApplicationID, address.EnvironmentID, target.ComponentID)
 	host, frontType := name+"."+profile.EnvoyNamespace+".svc."+profile.ClusterDomain, "ClusterIP"
 	if profile.ExternalDomain != "" {
 		host, frontType = name+"."+profile.ExternalDomain, "LoadBalancer"
@@ -117,24 +111,11 @@ func (t ManagedHTTPSTarget) valid(cluster string) bool {
 	_, selectorOK := equalitySelector(t.Selector)
 	return dnsLabel.MatchString(address.AccountID) && jwsv1.ValidID(address.ProjectID) &&
 		jwsv1.ValidApplicationID(address.ApplicationID) && jwsv1.ValidEnvironmentID(address.EnvironmentID) &&
-		dnsLabel.MatchString(t.ComponentID) && t.Port != 0 && managedHTTPSProbePath(t.ProbePath) &&
+		dnsLabel.MatchString(t.ComponentID) && t.Port != 0 && managedroute.ValidProbePath(t.ProbePath) &&
 		deployment.ClusterID == cluster && deployment.Namespace == address.AccountID && dnsSubdomain(deployment.Name) &&
 		routeReferenceUID(deployment.NamespaceUID) && routeReferenceUID(deployment.UID) && routeReferenceUID(string(t.ServiceAccountUID)) &&
 		deployment.NamespaceUID != deployment.UID && deployment.NamespaceUID != string(t.ServiceAccountUID) &&
 		deployment.UID != string(t.ServiceAccountUID) && selectorOK && t.Selector[managedHTTPSEnvironmentLabel] == address.EnvironmentID
-}
-
-func managedHTTPSProbePath(path string) bool {
-	if !visibleASCII(path, 512) || !strings.HasPrefix(path, "/") || strings.HasPrefix(path, "//") ||
-		strings.ContainsAny(path, `?#\%`) {
-		return false
-	}
-	for segment := range strings.SplitSeq(path, "/") {
-		if segment == "." || segment == ".." {
-			return false
-		}
-	}
-	return true
 }
 
 // Hostname is the allocated DNS name for routing and certificate issuance.

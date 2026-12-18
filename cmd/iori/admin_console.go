@@ -208,8 +208,16 @@ func adminSession(ctx context.Context, root string, p profile, stdin io.Reader, 
 			fmt.Fprintln(stdout, adminProjectUsage)
 			if attached {
 				fmt.Fprintln(stdout, adminWorkloadUsage)
+				fmt.Fprintln(stdout, adminWebUsage)
 			}
 			fmt.Fprintln(stdout, usage)
+		case "web":
+			if !attached {
+				fmt.Fprintln(stderr, "Web commands require iori admin attach console.")
+				exit = 2
+				continue
+			}
+			exit = runAdminWeb(ctx, args[1:], stdout, stderr)
 		case "project":
 			exit = runAdminProject(ctx, args[1:], stdout, stderr)
 		case "workload":

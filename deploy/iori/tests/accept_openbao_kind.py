@@ -1635,7 +1635,7 @@ class Acceptance:
                 "Deployment read-back differs from the accepted application")
         if web:
             self.verify_web(account, app, env, revision, image)
-            self.verify_managed_https(created["initialEnvironment"], b"iori-ready")
+            self.verify_managed_https(console, created["initialEnvironment"], revision, b"iori-ready")
         elif destination is not None:
             self.promote(console, account, app, env, destination, image, revision)
         else:
@@ -1786,7 +1786,7 @@ class Acceptance:
             require(saved == revision, "web update or rollback committed the wrong revision")
             self.observe(console, env, revision)
             self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker)
-            self.verify_managed_https(address, marker)
+            self.verify_managed_https(console, address, revision, marker)
             old = str(int(revision) - 1)
             status = self.command(console, "verify the superseded revision", "status", "--env", env, "--revision", old)
             require(status.get("address") == address and status.get("revision") == old
@@ -1883,7 +1883,7 @@ class Acceptance:
                             return route, root, leaf
             time.sleep(min(2, seconds_left(deadline, message)))
 
-    def verify_managed_https(self, address, marker):
+    def verify_managed_https(self, console, address, revision, marker):
         scope = "/".join(address[key] for key in ADDRESS_KEYS)
         managed_https_address(scope)
         self.phase("wait for the exact managed HTTPS issuance and Envoy Service")
@@ -1914,6 +1914,10 @@ class Acceptance:
                                 "managed HTTPS response did not match this revision")
         except (OSError, http.client.HTTPException) as error:
             raise AcceptanceFailure("managed HTTPS transport failed: " + type(error).__name__) from None
+        checked = self.command(console, "check the live application URL from the private console",
+                               "web", "check", "--env", address["environmentId"])
+        require(checked == {"url": "https://" + dns + "/ready", "revision": revision, "httpStatus": 200},
+                "admin web check did not report the current HTTPS address, revision and response")
         require(self.confirmed_managed_https_routes.get(scope, dns) == dns, "managed HTTPS hostname changed for the same address")
         if scope not in self.confirmed_managed_https_routes:
             self.confirmed_managed_https_routes[scope] = dns

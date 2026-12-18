@@ -1282,7 +1282,7 @@ class WebUpdateTest(unittest.TestCase):
             ("account", "app", "env", "3", self.image, b"iori-ready"),
         ])
         self.assertEqual(self.runner.verify_managed_https.call_args_list, [
-            call(self.address, b"iori-next2"), call(self.address, b"iori-ready"),
+            call(self.console, self.address, "2", b"iori-next2"), call(self.console, self.address, "3", b"iori-ready"),
         ])
         for check in (self.runner.observe, self.runner.verify_audit):
             self.assertEqual([c.args[-1] for c in check.call_args_list], ["2", "3"])
@@ -1444,7 +1444,7 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
                 with patch.object(acceptance, "output", side_effect=self.read), self.assertRaises(acceptance.AcceptanceFailure):
                     self.runner.wait_managed_https(self.scope)
 
-    def probe(self, *, der=b"leaf", san=None, responses=None):
+    def probe(self, *, der=b"leaf", san=None, responses=None, reported=None):
         context = Mock()
         tcp = [Mock(), Mock()]
         tls = [Mock(), Mock()]
@@ -1464,7 +1464,13 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
               patch.object(acceptance.ssl, "SSLContext", return_value=context),
               patch.object(acceptance.http.client, "HTTPResponse", side_effect=[nullcontext(response) for response in reply]) as http_response,
               redirect_stdout(io.StringIO()) as log):
-            self.runner.verify_managed_https(self.address, b"iori-next2")
+            console = Mock()
+            self.runner.command = Mock(return_value={
+                "url": "https://" + self.dns + "/ready", "revision": "2", "httpStatus": 200, **(reported or {}),
+            })
+            self.runner.verify_managed_https(console, self.address, "2", b"iori-next2")
+            self.assertEqual(self.runner.command.call_args.args[0], console)
+            self.assertEqual(self.runner.command.call_args.args[2:], ("web", "check", "--env", self.address["environmentId"]))
         wait.assert_called_once_with(self.scope)
         forward.assert_called_once_with(self.runner.kubectl, "prt-envoy", "svc/" + self.route, 443)
         self.assertEqual(sockets.call_args_list, [call(("127.0.0.1", 54321), timeout=10)] * 2)
@@ -1483,7 +1489,9 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         self.assertNotIn("MANAGED_HTTPS_ROUTE", self.probe())
 
     def test_rejects_mismatched_serving_leaf_hostname_and_either_response(self):
-        for options in ({"der": b"other"}, {"san": "foreign.invalid"}, {"responses": [(200, b"iori-next2"), (503, b"iori-next2")]},
+        for options in ({"der": b"other"}, {"san": "foreign.invalid"},
+                        {"reported": {"url": "https://other.invalid/ready"}}, {"reported": {"revision": "1"}},
+                        {"reported": {"httpStatus": 503}}, {"responses": [(200, b"iori-next2"), (503, b"iori-next2")]},
                         {"responses": [(200, b"iori-next2extra"), (200, b"iori-next2")]},
                         {"responses": [(200, b"iori-next2"), (200, b"iori-ready")]}):
             with self.subTest(options=options), self.assertRaises(acceptance.AcceptanceFailure):
@@ -1598,7 +1606,7 @@ class AccountReplayTest(unittest.TestCase):
         self.console.put.assert_called_once_with("spec.yaml", acceptance.web_spec(image))
         flow.verify_undeclared.assert_called_once_with(self.console, self.address)
         flow.verify_web.assert_called_once_with(account, app, env, "1", image)
-        flow.verify_managed_https.assert_called_once_with(self.address, b"iori-ready")
+        flow.verify_managed_https.assert_called_once_with(self.console, self.address, "1", b"iori-ready")
         flow.verify_deployment_replay.assert_called_once_with(self.console, self.address, receipt)
 
     def test_replay_rejects_any_change_to_the_original_revision(self):

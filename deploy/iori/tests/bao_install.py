@@ -29,6 +29,7 @@ from cold_install_values import OPENBAO_CA, install_openbao_ca
 VALUES = PREREQUISITES / "iori-openbao.yaml"
 INSTALLATION = "iori-mvp"
 NAMESPACE = "prt-iori"
+IORI_CERTIFICATE_TRUST = "/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"
 OPENBAO_KEY_DIR = fixture.OPENBAO_KEY_DIR
 KIND_RUNTIME_SECRET = fixture.KIND_RUNTIME_SECRET
 KANAME_NAMESPACE = "prt-kaname"
@@ -543,9 +544,13 @@ class BaoInstallTests(CNPGMutualTLS):
 
     def test_registration_login_shares_the_api_pod_and_serves_only_login(self):
         values = self.prepare_kind_application()
+        route_ca = "-----BEGIN CERTIFICATE-----\ncm91dGUtY2E=\n-----END CERTIFICATE-----\n"
+        self.server.documents[IORI_CERTIFICATE_TRUST]["data"]["root.crt"] = route_ca
         docs = self.render(values, release="iori", base_values=VALUES)
         admin = pod(docs, "StatefulSet", "iori-admin")
         self.assertFalse(admin["automountServiceAccountToken"])
+        self.assertFalse(admin.get("hostNetwork", False))
+        self.assertEqual(admin.get("dnsPolicy", "ClusterFirst"), "ClusterFirst")
         self.assertEqual(admin["hostAliases"], [{"ip": "10.96.51.17", "hostnames": [
             "iori-api.prt-iori.svc.cluster.local", "iori-registration-login.prt-iori.svc.cluster.local",
             "iori-vault-portal.prt-iori.svc.cluster.local", "kaname.prt-kaname.svc.cluster.local",
@@ -563,15 +568,45 @@ class BaoInstallTests(CNPGMutualTLS):
         env = {entry["name"]: entry["value"] for entry in main["env"] if "value" in entry}
         self.assertEqual(env["IORI_ADMIN_MAILBOX_ORIGIN"], "https://kaname-mailbox.prt-kaname.svc.cluster.local")
         self.assertEqual(env["IORI_ADMIN_MAILBOX_CA_FILE"], "/etc/iori-admin-mailbox/kaname-server.ca.crt")
+        self.assertEqual(env["IORI_ADMIN_ROUTE_CA_FILE"], "/etc/iori-admin/managed-https-root.crt")
+        self.assertEqual(env["IORI_ADMIN_INSTALLATION_ID"], INSTALLATION)
+        self.assertIn({"name": "public", "subPath": "managed-https-root.crt",
+                       "mountPath": env["IORI_ADMIN_ROUTE_CA_FILE"], "readOnly": True},
+                      main["volumeMounts"])
         self.assertEqual(main["volumeMounts"][0]["subPath"], "private")
         refs = [entry["valueFrom"]["configMapKeyRef"] for entry in main["env"] if "valueFrom" in entry]
         self.assertEqual(refs, [{"name": f"iori-api-oauth-{mode}-receipt", "key": "client-id"} for mode in PURPOSES])
         public = docs["ConfigMap", "iori-admin-public"]
         self.assertTrue(public["immutable"])
-        self.assertEqual(set(public["data"]), {"kaname-ca.crt", "public-gateway-ca.crt", "workload.pem"})
+        self.assertEqual(set(public["data"]),
+                         {"kaname-ca.crt", "managed-https-root.crt", "public-gateway-ca.crt", "workload.pem"})
+        self.assertEqual(public["data"]["managed-https-root.crt"], route_ca)
         egress = docs["NetworkPolicy", "iori-admin"]["spec"]["egress"]
         self.assertEqual([[port["port"] for port in rule["ports"]] for rule in egress],
-                         [[10443, 9096], [9097], [8025], [10443], [53, 53]])
+                         [[10443, 9096], [9097], [8025], [10443], [10443], [53, 53]])
+        route_egress = {
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-envoy"}},
+                "podSelector": {
+                    "matchLabels": {"app.kubernetes.io/component": "proxy",
+                                    "app.kubernetes.io/managed-by": "envoy-gateway",
+                                    "app.kubernetes.io/name": "envoy"},
+                    "matchExpressions": [
+                        {"key": "gateway.envoyproxy.io/owning-gateway-namespace", "operator": "Exists"},
+                        {"key": "gateway.envoyproxy.io/owning-gateway-namespace", "operator": "NotIn",
+                         "values": ["prt-iori", "prt-envoy"]},
+                    ],
+                },
+            }],
+            "ports": [{"port": 10443, "protocol": "TCP"}],
+        }
+        self.assertEqual(egress[3], route_egress)
+        self.assertIn(route_egress, docs["NetworkPolicy", "iori-controller"]["spec"]["egress"])
+        self.assertEqual(egress[-1], {
+            "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}},
+                    "podSelector": {"matchLabels": {"k8s-app": "kube-dns"}}}],
+            "ports": [{"port": 53, "protocol": "UDP"}, {"port": 53, "protocol": "TCP"}],
+        })
         self.assertEqual(egress[2], {
             "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "prt-kaname"}},
                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "kaname-mailbox",
@@ -725,10 +760,22 @@ class BaoInstallTests(CNPGMutualTLS):
 
     def test_kind_managed_https_rejects_missing_or_replaced_trust_and_requester(self):
         values = self.prepare_kind_application()
-        bundle = self.server.documents["/api/v1/namespaces/prt-iori/configmaps/bao-certificates-trust"]
+        bundle = self.server.documents[IORI_CERTIFICATE_TRUST]
         root = bundle["data"].pop("root.crt")
-        self.render(values, release="iori", base_values=VALUES, expected="requires the OpenBao signing root")
+        reason = "Kind admin requires the OpenBao signing root in bao-certificates-trust/root.crt"
+        self.render(values, release="iori", base_values=VALUES, expected=reason)
+        for label, value in (
+            ("private PEM", "-----BEGIN PRIVATE KEY-----\nZml4dHVyZQ==\n-----END PRIVATE KEY-----\n"),
+            ("certificate bundle", root + root),
+        ):
+            with self.subTest(label=label):
+                bundle["data"]["root.crt"] = value
+                self.render(values, release="iori", base_values=VALUES, expected=reason)
         bundle["data"]["root.crt"] = root
+        uid = bundle["metadata"].pop("uid")
+        self.render(values, release="iori", base_values=VALUES,
+                    expected="missing immutable public record prt-iori/bao-certificates-trust")
+        bundle["metadata"]["uid"] = uid
         self.server.documents["/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"]["metadata"]["uid"] = ""
         self.render(values, release="iori", base_values=VALUES, expected="requires the installed GatewayClass controller")
 

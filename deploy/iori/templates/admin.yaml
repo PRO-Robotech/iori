@@ -100,6 +100,16 @@
                   "VAULT_AUDIENCE" $login.vault.kaname.audience
                   "MAILBOX_ORIGIN" "https://kaname-mailbox.prt-kaname.svc.cluster.local"
                   "MAILBOX_CA_FILE" "/etc/iori-admin-mailbox/kaname-server.ca.crt" -}}
+  {{- if $tunnel -}}
+    {{- $bundle := include "iori.kindPublicConfig" (dict "namespace" "prt-iori" "name" "bao-certificates-trust" "release" "bao-certificates") | mustFromJson -}}
+    {{- $routeCA := get $bundle "root.crt" -}}
+    {{- if not (and (kindIs "string" $routeCA) (regexMatch "^-----BEGIN CERTIFICATE-----\r?\n([A-Za-z0-9+/=]+\r?\n)+-----END CERTIFICATE-----[ \t\r\n]*$" $routeCA)) -}}
+      {{- fail "Kind admin requires the OpenBao signing root in bao-certificates-trust/root.crt" -}}
+    {{- end -}}
+    {{- $_ := set $public "managed-https-root.crt" $routeCA -}}
+    {{- $_ := set $vars "ROUTE_CA_FILE" "/etc/iori-admin/managed-https-root.crt" -}}
+    {{- $_ := set $vars "INSTALLATION_ID" .Values.installationId -}}
+  {{- end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -254,6 +264,20 @@ spec:
               app.kubernetes.io/instance: kaname-mailbox
       ports:
         - {port: 8025, protocol: TCP}
+    {{- if $tunnel }}
+    - to:
+        - namespaceSelector:
+            matchLabels: {kubernetes.io/metadata.name: prt-envoy}
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/component: proxy
+              app.kubernetes.io/managed-by: envoy-gateway
+              app.kubernetes.io/name: envoy
+            matchExpressions:
+              - {key: gateway.envoyproxy.io/owning-gateway-namespace, operator: Exists}
+              - {key: gateway.envoyproxy.io/owning-gateway-namespace, operator: NotIn, values: [prt-iori, prt-envoy]}
+      ports: [{protocol: TCP, port: 10443}]
+    {{- end }}
     {{- end }}
     - to: {{ list (include "iori.internalGatewayProxyPeer" . | fromJson) | toYaml | nindent 8 }}
       ports:
