@@ -129,7 +129,8 @@ func (f *workloadIdentityFixture) PollWorkloadServiceAccount(_ context.Context, 
 func (f *workloadIdentityFixture) SubmitWorkloadFederation(_ context.Context, input ioriclient.WorkloadFederationInput, subject string,
 	before func() error,
 ) (ioriclient.WorkloadFederationTicket, ioriclient.ResponseMeta, error) {
-	if input.AccountID != f.account || input.ApplicationID != f.app || input.ServiceAccountID != f.sva ||
+	if input.ServiceAccountOperationID != f.saOperation || input.AccountID != f.account ||
+		input.ApplicationID != f.app || input.ServiceAccountID != f.sva ||
 		input.VaultAudience != "urn:iori:test:workload" || input.Issuer != "https://cluster.example" || subject != f.subject {
 		f.t.Fatal("key issuance changed workload scope or registration actor")
 	}

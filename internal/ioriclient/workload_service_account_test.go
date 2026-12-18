@@ -12,6 +12,8 @@ import (
 
 	operation "github.com/PRO-Robotech/corelib/api/corelib/operation"
 	iamv1 "github.com/PRO-Robotech/kaname/pkg/api/kaname/cloud/iam/v1"
+	statuspb "google.golang.org/genproto/googleapis/rpc/status"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/anypb"
 )
 
@@ -89,4 +91,35 @@ func TestWorkloadServiceAccountKeepsKnownOperationOnInvalidResult(t *testing.T) 
 	if err == nil || done || ticket != (WorkloadServiceAccountTicket{OperationID: federationOp, ServiceAccountID: federationSVA}) {
 		t.Fatalf("an invalid result should retain only the confirmed operation coordinates: %+v, %t, %v", ticket, done, err)
 	}
+}
+
+func TestWorkloadServiceAccountReportsTerminalOperationCode(t *testing.T) {
+	op := workloadServiceAccountTestOperation(t, federationSAOp, nil)
+	op.Done = true
+	op.Result = &operation.Operation_Error{Error: &statuspb.Status{
+		Code: int32(codes.PermissionDenied), Message: nativeBearer,
+	}}
+	expected := WorkloadServiceAccountTicket{OperationID: federationSAOp, ServiceAccountID: federationSVA}
+	ticket, done, err := decodeWorkloadServiceAccount(federationTestJSON(t, op), federationAccount, testApp, nativeUser, expected)
+	if err == nil || err.Error() != "Kaname rejected the workload service account operation (gRPC code 7)" || done || ticket != expected {
+		t.Fatalf("want the known operation and a safe failure diagnosis, got done=%t, error %v", done, err)
+	}
+}
+
+func workloadServiceAccountTestOperation(t *testing.T, operationID string, account *iamv1.ServiceAccount) *operation.Operation {
+	t.Helper()
+	metadata, err := anypb.New(&iamv1.CreateServiceAccountMetadata{AccountId: federationAccount, ServiceAccountId: federationSVA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor := strings.TrimPrefix(nativeUser, "user:")
+	op := &operation.Operation{Id: operationID, Metadata: metadata, PrincipalType: "user", PrincipalId: actor, CreatedBy: actor}
+	if account != nil {
+		response, err := anypb.New(account)
+		if err != nil {
+			t.Fatal(err)
+		}
+		op.Done, op.Result = true, &operation.Operation_Response{Response: response}
+	}
+	return op
 }

@@ -85,6 +85,9 @@ func profileClient(ctx context.Context, name string, bindActor bool) (profileSes
 	}
 	session.client, err = ioriclient.New(ioriclient.Config{
 		Origin: configured.APIURL, CAFile: configured.CAFile, Credentials: provider, VaultCredentials: vaultProvider,
+		// Only these sessions recheck the original subject and OAuth client
+		// before every exchange, including a deferred quota retry.
+		RetryRateLimitedReads: bindActor,
 	})
 	if err != nil {
 		return session, ioriclient.ExitCode(err), err

@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Статус ревизии `fa01b21a`
+## Статус ревизии `be57ee70`
 
-Пакет v59 собран из `fa01b21a22d318ebc0e57d780378e6da4c6b3cf5`. SHA-256 файла `SHA256SUMS` равен `c61df5757933cc214770a16b8c1b9b75557956dd333c8b4eb3bb5cdf3d183e7d`. Ведомость содержит 550 файлов. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
+Пакет v59 собран из `be57ee70e6f663efee0db372936d575118ec70be`. SHA-256 файла `SHA256SUMS` равен `2cbe1d52bc9a4556b3772312d67c11b8bf05f9d2fc93f70e60e905f54bb3ca20`. Ведомость содержит 550 файлов. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -25,13 +25,13 @@
 | Переменная | Репозиторий и digest linux/amd64 |
 |---|---|
 | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:8215c25d81096d8f38c0cb3a5a8e6df738efa96a69bcd31fb120dce7c8e2fc89` |
-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:a6648c93c3c7f4e94e91a5fe443e359f3c588f7bafb943755c26d23dddf8fee9` |
-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:86fe8558da495cf857d3f705e6b47395654f46124379e68b159de17e055efee4` |
-| `IORI_API_IMAGE` | `iori/iori-api@sha256:545aa29e7b02b1f211682c2b27c21ab1860dbfe0541dcc8d38660f9e6494dcca` |
-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:3e5ab4764ffbf3a7849f48f7ee29d1da0bf602c1422c1379690f2b9845fef87c` |
-| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:46779346a221392b829179e2d1585d4af2efc44487f58316a084c9407cb9dfbc` |
-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:758dcfee65f2bc34e3abc83e3781420d1bcdfea7f2a9360a5ca76f9870bd743f` |
+| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:8c07115ba1c8605a083c2942236a1cab09ef26d35a28f3735cd68647304e36a7` |
+| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:6a159665d9b4156bd9bf33998d311d4ee2db1587962ee4a007a7df9b494043ff` |
+| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:17e20b9496d19fb24cc1a111a2b2c142d08e8774b4971b867e898e67b645b72c` |
+| `IORI_API_IMAGE` | `iori/iori-api@sha256:836a49faac6e6498fdab0cd02b25412457276de6e63a76b754e53d4ea10b151a` |
+| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:aec8a05d1c2250c5a73277a9c0c18626d3912c1675529617ca6c7e498262c918` |
+| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:9fd8074cbfebf6e0a7c3a16fb85804eaeb28a1c4d9e6df22ea2ace7c4b924878` |
+| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:158da3432a6ecc43ee5b02cc379aab2a2960f821f2b190fa5e0c224483c6e5ae` |
 | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 | `KANAME_IMAGE` | `iori/kaname@sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef` |
 
@@ -133,7 +133,7 @@ helm install --create-namespace --wait --timeout 5m kaname-auth-edge helm/kaname
 helm install --create-namespace --wait --timeout 10m iori-launch-publisher helm/launch-publisher -n prt-zot --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.image="$IORI_CARRIER_IMAGE" --set-string source.ip="$IORI_BOOTSTRAP_REGISTRY_IP" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m application-publisher helm/application-publisher -n prt-oci-publish --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
 helm install --create-namespace --wait --timeout 5m bao-agent-keys helm/bao-agent-keys -n prt-iori --set-string adapterImage="$IORI_ADAPTER_IMAGE"
-helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=fa01b21a22d318ebc0e57d780378e6da4c6b3cf5 --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
+helm install --create-namespace --wait --timeout 12m iori ../../iori -n prt-iori --skip-crds -f iori-openbao.yaml --set-string kindApplication.sourceRevision=be57ee70e6f663efee0db372936d575118ec70be --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
 
 У Envoy параметр `--no-hooks` отключает штатное создание закрытых ключей в Helm. Имена TLS Secret заполняет cert-manager. Для PostgreSQL и API Iori параметр `--skip-crds` позволяет использовать уже установленные CRD релиза `iori-wal-record`. Схема PostgreSQL Iori мигрирует в init-контейнере того же Pod API. В единственном Cluster Iori задан `wal_level=replica` для физической синхронной репликации. Если локальная запись отстаёт, Iori может ускорить её отправку пустым маркером. Для каждой защищённой операции остаётся обязательным отдельное подтверждение исходной границы WAL на назначенной реплике через `WALAdmission`.
@@ -222,7 +222,26 @@ python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" --context ki
 
 ## Свидетельства и недостающие проверки
 
-[Вызовы Kubernetes, Kaname и OpenBao при установке](openbao-bootstrap-calls.md) охватывают обе стороны TLS вебхука, инициализацию ключей, регистрацию клиентов OAuth и активацию JWT-роли.
+[Вызовы Kubernetes, Kaname и OpenBao при установке](openbao-bootstrap-calls.md) описывают проверку серверного сертификата вебхука, инициализацию ключей, регистрацию клиентов OAuth и активацию JWT-роли.
+
+### Чистый Kind с пакетом `fa01b21a`
+
+18 декабря 2026 года в 13:58–14:05 МСК на новом `iori-rollout` установлены 43 релиза в опубликованном порядке. У всех ревизия 1 и состояние `deployed`. Прошли восемь тестов Helm и 18 групп проверок интеграций. Миграции выполнили init-контейнеры двух Pod API. В единственном кластере PostgreSQL для Iori проверены primary, синхронная реплика и допуск через `WALAdmission`.
+
+Cert-manager подставил CA в пять записей двух конфигураций вебхука. Без клиентского сертификата HTTPS-запрос GET к `/mutate` получил ожидаемый HTTP 405 с `Allow: POST`. Проверены вызовы при создании приложений. У kube-apiserver штатные параметры admission и JWKS. Из 33 сертификатов Iori 30 нужны работающим компонентам, ещё три использовались при инициализации.
+
+| Сценарий из Pod admin | Результат первой попытки |
+|---|---|
+| `worker` | Готовы три ревизии. Два Pod с одной ServiceAccount получили исходные версии Secret и Config. Отзыв доступа к Config остановился на HTTP 429. |
+| `web` | Оба запроса к приватному приложению вернули HTTP 200. |
+| `promote` | При регистрации окружения CLI вернул JSON вместе с сообщением об ошибке. Причина исходной ошибки не установлена. |
+| `catalog` | Проверены права, версии, чтение, удаление и аудит Secret и Config. |
+| `account-replay` | Проверены повторные запросы и вход. Четыре чтения из чужого аккаунта вернули HTTP 404. Владелец сохранил доступ. |
+| `web-update` | После обновления изменился ответ HTTP, после отката вернулся исходный. Сохранилась история трёх ревизий. |
+
+В отдельном запуске `promote` на новом аккаунте обе выкладки достигли готовности с одинаковым содержимым. Источник остался без изменений. Итог первого прогона — четыре из шести. Заказ пользовательской базы и внешний HTTPS этим прогоном не проверялись.
+
+[Сверка пакета](../product/production/reviews.md#техническая-сверка-пакета-fa01b21a) · [Границы тестов](../product/production/quality.md#условные-тесты-fa01b21a)
 
 ### Чистый Kind с пакетом `d6250965`
 

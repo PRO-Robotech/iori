@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/PRO-Robotech/corelib/ids"
 
@@ -28,6 +29,19 @@ import (
 )
 
 func TestRollbackResumeKeepsOriginalBaseAndJobs(t *testing.T) {
+	for _, phase := range []string{"lost response", "environment quota", "history quota", "write quota"} {
+		t.Run(phase, func(t *testing.T) { testRollbackResume(t, phase) })
+	}
+}
+
+func testRollbackResume(t *testing.T, phase string) {
+	t.Helper()
+	const rateLimited = `{"code":8,"message":"request rate limit exceeded","details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"RATE_LIMITED","metadata":{"nextAction":"retry_same_request","retryable":"true"}}]}`
+	deny := func(w http.ResponseWriter) {
+		w.Header().Set("Retry-After", "1")
+		w.WriteHeader(http.StatusTooManyRequests)
+		fmt.Fprint(w, rateLimited)
+	}
 	directory := protectedFixtureDir(t)
 	t.Setenv("XDG_CONFIG_HOME", directory)
 	t.Setenv("IORI_PROFILE", "fixture")
@@ -74,6 +88,8 @@ func TestRollbackResumeKeepsOriginalBaseAndJobs(t *testing.T) {
 	var requests []string
 	var firstBody []byte
 	var firstKey string
+	var denied time.Time
+	quotaPath := map[string]string{"environment quota": envPath, "history quota": envPath + "/specRevisions/2"}[phase]
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -82,6 +98,16 @@ func TestRollbackResumeKeepsOriginalBaseAndJobs(t *testing.T) {
 			t.Error("rollback request carried an unexpected credential or query")
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == quotaPath {
+			if denied.IsZero() {
+				denied = time.Now()
+				deny(w)
+				return
+			}
+			if time.Since(denied) < time.Second {
+				t.Error("rollback retried before the server delay")
+			}
+		}
 		switch r.URL.Path {
 		case envPath:
 			cas, current := baseCAS, base
@@ -104,6 +130,10 @@ func TestRollbackResumeKeepsOriginalBaseAndJobs(t *testing.T) {
 				verifyRollbackIntent(t, intentPath, key, baseCAS, envID)
 				verifyRollbackBody(t, body, baseCAS)
 				firstKey, firstBody = key, body
+				if phase == "write quota" {
+					deny(w)
+					return
+				}
 				conn, _, err := w.(http.Hijacker).Hijack()
 				if err != nil {
 					t.Error("cannot simulate a missing rollback response")
@@ -146,6 +176,17 @@ func TestRollbackResumeKeepsOriginalBaseAndJobs(t *testing.T) {
 		out.Len() != 0 || !strings.Contains(diagnostics.String(), intentPath) {
 		t.Fatalf("rollback did not leave a recoverable intent on response loss, code %d, diagnostics %s", code, diagnostics.String())
 	}
+	mu.Lock()
+	beforeResume := slices.Clone(requests)
+	mu.Unlock()
+	first := []string{"GET " + envPath, "GET " + envPath + "/specRevisions/2", "POST " + envPath + ":replaceSpec"}
+	if quotaPath != "" {
+		idx := slices.Index(first, "GET "+quotaPath)
+		first = slices.Insert(first, idx, "GET "+quotaPath)
+	}
+	if !slices.Equal(first, beforeResume) {
+		t.Fatalf("requests before explicit resume = %v, want %v", beforeResume, first)
+	}
 	for range 2 {
 		out.Reset()
 		diagnostics.Reset()
@@ -156,11 +197,8 @@ func TestRollbackResumeKeepsOriginalBaseAndJobs(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	want := []string{
-		"GET " + envPath, "GET " + envPath + "/specRevisions/2", "POST " + envPath + ":replaceSpec",
-		"GET " + envPath + "/specRevisions/2", "GET " + envPath + "/specRevisions/5", "POST " + envPath + ":replaceSpec",
-		"GET " + opPath,
-	}
+	want := append(first, "GET "+envPath+"/specRevisions/2", "GET "+envPath+"/specRevisions/5",
+		"POST "+envPath+":replaceSpec", "GET "+opPath)
 	if !slices.Equal(requests, want) {
 		t.Fatalf("rollback request sequence = %v, want %v", requests, want)
 	}
