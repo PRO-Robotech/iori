@@ -164,6 +164,7 @@ REVISION_RETRY_DELAYS = (2, 5, 10, 20)
 REVISION_INTENT_PREFIX = b"Iori intent file "
 REVISION_INTENT_PATH = re.compile(rb"/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)+[A-Za-z0-9_.-]+\.intent\.json")
 REVISION_DEPENDENCY_UNAVAILABLE = b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)"
+IORI_RATE_LIMITED = b"Iori request failed (HTTP 429, RATE_LIMITED)"
 STATUS_TRANSPORT_ERRORS = {
     b"Iori request transport is unavailable",
     b"Iori request failed (HTTP 503, DEPENDENCY_UNAVAILABLE)",
@@ -173,7 +174,7 @@ CONSOLE_FAILURES = {
     b"Iori request failed (HTTP 401, AUTHN_REQUIRED)": "Iori rejected the console authentication",
     b"Iori request failed (HTTP 403, FORBIDDEN_ACTION)": "Iori denied the console action",
     b"Iori request failed (HTTP 404, REVISION_NOT_FOUND)": "Iori could not find the requested revision",
-    b"Iori request failed (HTTP 429, RATE_LIMITED)": "Iori rate limited the console action",
+    IORI_RATE_LIMITED: "Iori rate limited the console action",
     b"Iori TLS certificate verification failed": "console could not verify the Iori TLS certificate",
     b"invalid Iori revision status": "Iori returned an invalid revision status to the console",
     b"Iori image publication returned HTTP 503": "image publication dependency unavailable (HTTP 503)",
@@ -269,6 +270,10 @@ class StatusUnavailable(AcceptanceFailure):
     """The console completed a read with an established transient error."""
 
 
+class StatusRateLimited(AcceptanceFailure):
+    """The console completed a status read with HTTP 429."""
+
+
 class SpecValidationUnavailable(AcceptanceFailure):
     """A complete dependency failure for the read-only ValidateSpec command."""
 
@@ -310,7 +315,7 @@ def revision_reply_lines(body, expected_intent):
         if failure == REVISION_DEPENDENCY_UNAVAILABLE:
             require(path is not None, "Iori revision write dependency unavailable without a saved intent notice (HTTP 503)")
             raise RevisionUnavailable(path.decode("ascii"))
-        if failure == b"Iori request failed (HTTP 429, RATE_LIMITED)":
+        if failure == IORI_RATE_LIMITED:
             if path is not None:
                 stage = "after the saved intent notice"
             elif resuming:
@@ -627,6 +632,8 @@ class AdminStream:
                 grant_error = WORKLOAD_GRANT_FAILURE.fullmatch(failure)
                 if grant_error:
                     raise AcceptanceFailure(GRANT_FAILURES[grant_error.group(1)])
+            if status_read and failure == IORI_RATE_LIMITED:
+                raise StatusRateLimited("Iori status read rate limited (HTTP 429, RATE_LIMITED)")
             if status_read and failure in STATUS_TRANSPORT_ERRORS:
                 raise StatusUnavailable("worker status read is temporarily unavailable")
             if notices is VAULT_MUTATION_NOTICE:
@@ -1050,7 +1057,7 @@ def managed_https_port_matches(service, policy, http_route, service_name, port):
             and rules[0]["backendRefs"][0].get("name") == service_name and rules[0]["backendRefs"][0].get("port") == port)
 
 
-def managed_https_gateway_ready(gateway, http_route, account, route):
+def managed_https_gateway_pending(gateway, http_route, account, route):
     group = MANAGED_HTTPS_GATEWAY_VERSION.split("/", 1)[0]
     dns = route + MANAGED_HTTPS_ENVOY_DNS
     listener = gateway["spec"].get("listeners", [])
@@ -1076,7 +1083,7 @@ def managed_https_gateway_ready(gateway, http_route, account, route):
             "managed HTTPS HTTPRoute does not bind the exact hostname and Gateway")
     backends = spec.get("rules", [])
     if len(backends) != 1 or len(backends[0].get("backendRefs", [])) != 1:
-        return False
+        return "backend_port"
     backend = backends[0]["backendRefs"][0]
     require(backend.get("namespace", account) == account and backend.get("group", "") == ""
             and backend.get("kind", "Service") == "Service" and backend.get("name") == route + "-upstream"
@@ -1088,12 +1095,15 @@ def managed_https_gateway_ready(gateway, http_route, account, route):
     generation, route_generation = gateway["metadata"].get("generation"), http_route["metadata"].get("generation")
     listeners = gateway_status.get("listeners", [])
     active_parent = route_status.get("parents", [])
-    return (current_managed_https_conditions(gateway_status.get("conditions", []), generation, "Accepted", "Programmed")
+    if not (current_managed_https_conditions(gateway_status.get("conditions", []), generation, "Accepted", "Programmed")
             and len(listeners) == 1 and listeners[0].get("name") == "https" and listeners[0].get("attachedRoutes") == 1
-            and current_managed_https_conditions(listeners[0].get("conditions", []), generation, "Accepted", "ResolvedRefs", "Programmed")
-            and len(active_parent) == 1 and own_parent(active_parent[0].get("parentRef", {}))
+            and current_managed_https_conditions(listeners[0].get("conditions", []), generation, "Accepted", "ResolvedRefs", "Programmed")):
+        return "gateway_status"
+    if not (len(active_parent) == 1 and own_parent(active_parent[0].get("parentRef", {}))
             and active_parent[0].get("controllerName") == "gateway.envoyproxy.io/prt-envoy"
-            and current_managed_https_conditions(active_parent[0].get("conditions", []), route_generation, "Accepted", "ResolvedRefs"))
+            and current_managed_https_conditions(active_parent[0].get("conditions", []), route_generation, "Accepted", "ResolvedRefs")):
+        return "http_route_status"
+    return None
 
 
 def managed_https_endpoints_ready(slices, service, pod, port):
@@ -2016,9 +2026,16 @@ class Acceptance:
         deadline = time.monotonic() + MANAGED_HTTPS_ISSUANCE_TIMEOUT
         message = "managed HTTPS certificate and current Envoy backend did not become ready before the deadline"
 
-        def read(*args, pending=False):
+        def remaining(stage):
+            return seconds_left(deadline, f"{message} (stage={stage})")
+
+        def read(*args, pending=False, stage="scope"):
             options = ("--ignore-not-found=true",) if pending else ()
-            raw = output(*self.kubectl, "get", *args, *options, "-o", "json", timeout=min(10, seconds_left(deadline, message)))
+            try:
+                raw = output(*self.kubectl, "get", *args, *options, "-o", "json", timeout=min(10, remaining(stage)))
+            except subprocess.TimeoutExpired:
+                timeout_message = message if time.monotonic() >= deadline else "managed HTTPS Kubernetes read timed out"
+                raise AcceptanceFailure(f"{timeout_message} (stage={stage})") from None
             if pending and not raw.strip():
                 return None
             result = json.loads(raw)
@@ -2032,49 +2049,71 @@ class Acceptance:
         dns = route + MANAGED_HTTPS_ENVOY_DNS
         require(self.confirmed_managed_https_routes.get(address, dns) == dns,
                 "managed HTTPS hostname changed for the same address")
-        platform = read("configmap", "openbao-pki", "-n", "prt-openbao")
-        trust = read("configmap", "bao-certificates-trust", "-n", "prt-iori")
+        platform = read("configmap", "openbao-pki", "-n", "prt-openbao", stage="trust")
+        trust = read("configmap", "bao-certificates-trust", "-n", "prt-iori", stage="trust")
         root = platform["data"]["root.crt"]
         require(platform.get("immutable") is True and not platform["metadata"].get("deletionTimestamp")
                 and trust.get("immutable") is True and not trust["metadata"].get("deletionTimestamp")
                 and trust["data"].get("root.crt") == root and MANAGED_HTTPS_PEM.fullmatch(root.strip().encode("ascii")),
                 "managed HTTPS trust does not match the immutable public OpenBao root")
-        requester = read("serviceaccount", "cert-manager", "-n", "prt-cert-manager")
+        requester = read("serviceaccount", "cert-manager", "-n", "prt-cert-manager", stage="certificate_requester")
         requester_meta = requester["metadata"]
         require(requester.get("kind") == "ServiceAccount" and requester_meta.get("namespace") == "prt-cert-manager"
                 and requester_meta.get("name") == "cert-manager" and not requester_meta.get("deletionTimestamp")
                 and managed_https_uid(requester_meta.get("uid")), "managed HTTPS requires the installed cert-manager requester")
-        gateway_class = read("gatewayclasses.gateway.networking.k8s.io", "envoy")
+        gateway_class = read("gatewayclasses.gateway.networking.k8s.io", "envoy", stage="gateway_class")
         name = route + "-tls"
-        while True:
-            issuer = read("issuers.cert-manager.io", "bao-" + route, "-n", account, pending=True)
-            certificate = read("certificates.cert-manager.io", name, "-n", account, pending=True)
-            service = read("service", route, "-n", MANAGED_HTTPS_ENVOY_NAMESPACE, pending=True)
-            if issuer and certificate and managed_https_resource_ready(issuer) and managed_https_resource_ready(certificate):
-                verify_managed_https_certificates((issuer, certificate), expected)
-                issuance_revision = certificate["status"].get("revision")
-                if type(issuance_revision) is int and issuance_revision > 0 and service:
-                    verify_managed_https_service(service, gateway_class, account, route)
-                    request = read("certificaterequests.cert-manager.io", f"{name}-{issuance_revision}", "-n", account, pending=True)
-                    if request:
-                        leaf = verify_managed_https_issuance(certificate, request, requester_meta["uid"])
-                        if leaf and self.managed_https_current_backend(
-                                read, account, route, expected[account, route], revision, pod, backend_uids):
-                            seconds_left(deadline, message)
-                            return route, root, leaf
-            time.sleep(min(2, seconds_left(deadline, message)))
 
-    def managed_https_current_backend(self, read, account, route, scope, revision, pod, backend_uids):
+        def poll():
+            issuer = read("issuers.cert-manager.io", "bao-" + route, "-n", account, pending=True, stage="issuer")
+            certificate = read("certificates.cert-manager.io", name, "-n", account, pending=True, stage="certificate")
+            service = read("service", route, "-n", MANAGED_HTTPS_ENVOY_NAMESPACE, pending=True, stage="envoy_service")
+            if not issuer or not managed_https_resource_ready(issuer):
+                return "issuer", None
+            if not certificate or not managed_https_resource_ready(certificate):
+                return "certificate", None
+            verify_managed_https_certificates((issuer, certificate), expected)
+            issuance_revision = certificate["status"].get("revision")
+            if type(issuance_revision) is not int or issuance_revision <= 0:
+                return "certificate", None
+            if not service:
+                return "envoy_service", None
+            verify_managed_https_service(service, gateway_class, account, route)
+            request = read("certificaterequests.cert-manager.io", f"{name}-{issuance_revision}", "-n", account,
+                           pending=True, stage="certificate_request")
+            leaf = verify_managed_https_issuance(certificate, request, requester_meta["uid"]) if request else None
+            if not leaf:
+                return "certificate_request", None
+            stage = self.managed_https_backend_pending(
+                read, account, route, expected[account, route], revision, pod, backend_uids)
+            return stage, leaf
+
+        previous = None
+        while True:
+            if previous is not None:
+                remaining(previous)
+            stage, leaf = poll()
+            if stage is None:
+                remaining("workload_owner")
+                return route, root, leaf
+            delay = remaining(stage)
+            if stage != previous:
+                print("CHECK managed HTTPS waiting", f"stage={stage}", f"remaining_ms={int(delay * 1000)}", flush=True)
+                previous = stage
+            time.sleep(min(2, delay))
+
+    def managed_https_backend_pending(self, read, account, route, scope, revision, pod, backend_uids):
         ns_uid, deployment_uid, app, env, _ = scope
         route_annotations = {MANAGED_HTTPS_NAMESPACE_UID: ns_uid, MANAGED_HTTPS_APPLICATION: app,
                              "iori.pro-robotech.io/managed-route-id": route}
         resources = []
-        for resource, suffix, kind, api_version in (*MANAGED_HTTPS_BACKENDS,
-                ("gateways.gateway.networking.k8s.io", "", "Gateway", MANAGED_HTTPS_GATEWAY_VERSION)):
+        definitions = (*MANAGED_HTTPS_BACKENDS, ("gateways.gateway.networking.k8s.io", "", "Gateway", MANAGED_HTTPS_GATEWAY_VERSION))
+        stages = ("backend_service", "network_policy", "http_route", "gateway")
+        for (resource, suffix, kind, api_version), stage in zip(definitions, stages, strict=True):
             name = route + suffix
-            obj = read(resource, name, "-n", account, pending=True)
+            obj = read(resource, name, "-n", account, pending=True, stage=stage)
             if obj is None:
-                return False
+                return stage
             meta = managed_https_backend_metadata(obj, api_version, kind, account, name)
             owner = managed_https_owner(meta, "apps/v1", "Deployment", controller=False)
             require((owner["name"], owner["uid"]) == (env, deployment_uid) and meta.get("annotations") == route_annotations,
@@ -2089,19 +2128,21 @@ class Acceptance:
         require(service["spec"].get("type") == "ClusterIP" and service["spec"].get("selector") == selector
                 and not service["spec"].get("publishNotReadyAddresses") and not service["spec"].get("externalIPs"),
                 "managed HTTPS upstream Service has a different workload selector")
-        if (not managed_https_port_matches(service["spec"], policy["spec"], http_route["spec"], route + "-upstream", pod.port)
-                or not managed_https_gateway_ready(gateway, http_route, account, route)):
-            return False
+        if not managed_https_port_matches(service["spec"], policy["spec"], http_route["spec"], route + "-upstream", pod.port):
+            return "backend_port"
+        gateway_stage = managed_https_gateway_pending(gateway, http_route, account, route)
+        if gateway_stage is not None:
+            return gateway_stage
 
-        selected = read("pod", pod.name, "-n", account, pending=True)
+        selected = read("pod", pod.name, "-n", account, pending=True, stage="ready_pod")
         require(selected is not None and selected["metadata"].get("uid") == pod.uid,
                 "managed HTTPS Pod changed after the private probe")
         if not current_web_pod(selected, account, app, env, revision, pod.image, pod.port):
-            return False
+            return "ready_pod"
         owner = managed_https_owner(selected["metadata"], "apps/v1", "ReplicaSet", controller=True)
-        replica_set = read("replicaset", owner["name"], "-n", account, pending=True)
+        replica_set = read("replicaset", owner["name"], "-n", account, pending=True, stage="replica_set")
         if replica_set is None:
-            return False
+            return "replica_set"
         meta = managed_https_backend_metadata(replica_set, "apps/v1", "ReplicaSet", account, owner["name"])
         deployment = managed_https_owner(meta, "apps/v1", "Deployment", controller=True)
         template = replica_set.get("spec", {}).get("template", {})
@@ -2111,17 +2152,18 @@ class Acceptance:
                 and annotations.get("iori.pro-robotech.io/spec-revision") == revision
                 and annotations.get("iori.pro-robotech.io/assignment-generation") == "1",
                 "managed HTTPS Pod ReplicaSet has a different workload owner or revision")
-        slices = read("endpointslices.discovery.k8s.io", "-n", account, "-l", "kubernetes.io/service-name=" + route + "-upstream")
+        slices = read("endpointslices.discovery.k8s.io", "-n", account, "-l", "kubernetes.io/service-name=" + route + "-upstream",
+                      stage="endpoint_slice")
         if not managed_https_endpoints_ready(slices, service, selected, pod.port):
-            return False
-        namespace = read("namespace", account)
-        deployment = read("deployment", env, "-n", account)
+            return "endpoint_slice"
+        namespace = read("namespace", account, stage="workload_owner")
+        deployment = read("deployment", env, "-n", account, stage="workload_owner")
         namespace_meta = managed_https_backend_metadata(namespace, "v1", "Namespace", "", account)
         deployment_meta = managed_https_backend_metadata(deployment, "apps/v1", "Deployment", account, env)
         require(namespace_meta["uid"] == ns_uid and namespace.get("status", {}).get("phase") == "Active"
                 and deployment_meta["uid"] == deployment_uid,
                 "managed HTTPS Namespace or Deployment changed while waiting for its backend")
-        return True
+        return None
 
     def verify_managed_https(self, console, address, revision, marker, pod, *, backend_uids=None):
         scope = "/".join(address[key] for key in ADDRESS_KEYS)

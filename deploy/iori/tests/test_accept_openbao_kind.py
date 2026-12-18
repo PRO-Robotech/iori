@@ -617,6 +617,22 @@ class AdminStreamTest(unittest.TestCase):
             stream.reply(status_read=True)
         self.assertEqual(stream.reply(status_read=True), {"result": "ready"})
 
+    def test_status_rate_limit_is_terminal_and_uses_a_safe_diagnostic(self):
+        for notice in (b"", self.request_id):
+            with self.subTest(notice=bool(notice)):
+                stream, writer = self.stream()
+                writer.write(acceptance.IORI_RATE_LIMITED + b"\n" + notice + b"iori> ")
+                with self.assertRaisesRegex(acceptance.StatusRateLimited, r"^Iori status read rate limited \(HTTP 429, RATE_LIMITED\)$") as error:
+                    stream.reply(status_read=True)
+                self.assertNotIsInstance(error.exception, acceptance.StatusUnavailable)
+                self.assertNotIn("request ID", str(error.exception))
+        stream, writer = self.stream()
+        writer.write(acceptance.IORI_RATE_LIMITED + b"\nprivate fixture contents\niori> ")
+        with self.assertRaises(acceptance.AcceptanceFailure) as error:
+            stream.reply(status_read=True)
+        self.assertNotIsInstance(error.exception, acceptance.StatusRateLimited)
+        self.assertNotIn("private fixture contents", str(error.exception))
+
     def test_cross_account_failure_requires_an_exact_404_frame(self):
         failure = b"Iori request failed (HTTP 404, TARGET_NOT_FOUND)\n"
         for body in (failure, failure + self.request_id):
@@ -1560,10 +1576,13 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
         self.documents[service] = None
         self.documents[issued] = {"kind": "List", "items": []}
         created = iter(((service, self.service), (issued, self.issued)))
-        with patch.object(acceptance, "output", side_effect=self.read), patch.object(acceptance.time, "sleep") as sleep:
+        with (patch.object(acceptance, "output", side_effect=self.read), patch.object(acceptance.time, "sleep") as sleep,
+              redirect_stdout(io.StringIO()) as log):
             sleep.side_effect = lambda _: self.documents.update((next(created),))
             self.assertEqual(self.wait(), (self.route, self.root, b"leaf"))
             self.assertEqual(sleep.call_count, 2)
+        self.assertEqual([line.split()[4] for line in log.getvalue().splitlines()],
+                         ["stage=envoy_service", "stage=certificate_request"])
 
     def test_admits_the_exact_first_revision_and_rollback_backends(self):
         for revision in ("1", "3"):
@@ -1595,13 +1614,18 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
             policy_port.update(port=8081)
             route_port.update(port=8081)
 
-        changes = iter((current_ports, lambda: route_conditions[1].update(observedGeneration=2),
-                        lambda: gateway_programmed.update(observedGeneration=1),
+        changes = iter((current_ports, lambda: gateway_programmed.update(observedGeneration=1),
+                        lambda: route_conditions[1].update(observedGeneration=2),
                         lambda: endpoint_port.update(port=8081), lambda: endpoint_ref.update(uid=self.pod.uid)))
-        with patch.object(acceptance, "output", side_effect=self.read), patch.object(acceptance.time, "sleep") as sleep:
+        with (patch.object(acceptance, "output", side_effect=self.read), patch.object(acceptance.time, "sleep") as sleep,
+              redirect_stdout(io.StringIO()) as log):
             sleep.side_effect = lambda _: next(changes)()
             self.assertEqual(self.wait(backend_uids=self.backend_uids), (self.route, self.root, b"leaf"))
             self.assertEqual(sleep.call_count, 5)
+        stages = [line.split()[4] for line in log.getvalue().splitlines()]
+        self.assertEqual(stages, ["stage=backend_port", "stage=gateway_status", "stage=http_route_status", "stage=endpoint_slice"])
+        self.assertNotIn(self.scope, log.getvalue())
+        self.assertNotIn(self.pod.uid, log.getvalue())
 
     def test_stale_endpoint_exhausts_the_same_deadline_before_any_tls_connection(self):
         self.endpoint["targetRef"]["uid"] = "00000000-0000-4000-8000-000000000023"
@@ -1614,12 +1638,27 @@ class ManagedHTTPSProbeTest(unittest.TestCase):
               patch.object(acceptance.time, "sleep", side_effect=advance) as sleep,
               patch.object(acceptance, "output", side_effect=self.read),
               patch.object(acceptance.socket, "create_connection") as connection,
-              patch.object(acceptance, "port_forward") as forward):
-            with self.assertRaisesRegex(acceptance.AcceptanceFailure, "current Envoy backend did not become ready"):
+              patch.object(acceptance, "port_forward") as forward, redirect_stdout(io.StringIO()) as log):
+            with self.assertRaisesRegex(acceptance.AcceptanceFailure, r"did not become ready before the deadline \(stage=endpoint_slice\)$"):
                 self.runner.verify_managed_https(Mock(), self.address, self.revision, b"iori-next2", self.pod)
             self.assertEqual(sleep.call_args_list, [call(2), call(2), call(1)])
             connection.assert_not_called()
             forward.assert_not_called()
+        self.assertEqual(log.getvalue().count("stage=endpoint_slice"), 1)
+        self.assertIn("remaining_ms=5000", log.getvalue())
+
+    def test_kubernetes_read_timeout_identifies_only_the_current_stage(self):
+        def output(*args, timeout):
+            if args[4] == "endpointslices.discovery.k8s.io":
+                raise acceptance.subprocess.TimeoutExpired(args, timeout, output=b"private fixture contents")
+            return self.read(*args, timeout=timeout)
+
+        with (patch.object(acceptance, "output", side_effect=output),
+              patch.object(acceptance.time, "sleep") as sleep,
+              self.assertRaisesRegex(acceptance.AcceptanceFailure, r"^managed HTTPS Kubernetes read timed out \(stage=endpoint_slice\)$") as error):
+            self.wait()
+        sleep.assert_not_called()
+        self.assertNotIn("private fixture contents", str(error.exception))
 
     def test_rejects_recreated_backend_and_foreign_endpoint_or_workload_owners(self):
         for mutate, message in (
@@ -2140,7 +2179,7 @@ class VaultCatalogTest(unittest.TestCase):
 class ObserveTest(unittest.TestCase):
     env = "ien-00000000000000001"
 
-    def observe(self, replies, *, expiry=1000):
+    def observe(self, replies, *, expiry=1000, revision="1"):
         runner = acceptance.Acceptance()
         runner.login_expiries = {"primary": expiry, "registration": 0, "vault": 0}
 
@@ -2155,7 +2194,7 @@ class ObserveTest(unittest.TestCase):
             patch.object(acceptance.time, "time", return_value=100),
             patch.object(acceptance.time, "sleep"),
         ):
-            runner.observe(console, self.env, "1")
+            runner.observe(console, self.env, revision)
         return runner, console
 
     def status(self, **fields):
@@ -2174,6 +2213,25 @@ class ObserveTest(unittest.TestCase):
         self.assertEqual(runner.sign_in.call_args.args[1:], acceptance.PORTALS[0])
         self.assertEqual([call.args for call in console.command.call_args_list],
                          [("status", "--env", self.env, "--revision", "1")] * 3)
+
+    def test_status_uses_revision_four_and_classifies_its_read(self):
+        _, console = self.observe([self.status(revision="4", desiredRevision="4")], revision="4")
+        console.command.assert_called_once_with("status", "--env", self.env, "--revision", "4", timeout=15)
+        console.reply.assert_called_once_with(timeout=30, status_read=True)
+
+    def test_status_rate_limit_stops_without_another_read(self):
+        runner, console = acceptance.Acceptance(), Mock()
+        runner.ensure_sign_in = Mock()
+        console.reply.side_effect = [
+            acceptance.StatusRateLimited("Iori status read rate limited (HTTP 429, RATE_LIMITED)"),
+            self.status(revision="4", desiredRevision="4"),
+        ]
+        with (redirect_stdout(io.StringIO()), patch.object(acceptance.time, "sleep") as sleep,
+              self.assertRaises(acceptance.StatusRateLimited)):
+            runner.observe(console, self.env, "4")
+        console.command.assert_called_once_with("status", "--env", self.env, "--revision", "4", timeout=15)
+        console.reply.assert_called_once_with(timeout=30, status_read=True)
+        sleep.assert_not_called()
 
     def test_timings_start_again_per_revision_and_only_report_known_states(self):
         runner, console, log = acceptance.Acceptance(), Mock(), io.StringIO()
