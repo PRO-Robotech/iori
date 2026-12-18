@@ -12,7 +12,7 @@ import argparse
 import base64
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import hmac
 import html
@@ -282,6 +282,9 @@ WAITING_STATES = {
     "reconciling", "partial", "stale",
 }
 
+REPLAY_RESULTS = {"wait", "ready", "attempt_failed", "superseded"}
+REPLAY_STATES = WAITING_STATES | {"spec_absent", "ready", "needs_intervention", "superseded"}
+
 
 class AcceptanceFailure(Exception):
     """A diagnostic safe to show without exposing input or responses."""
@@ -506,6 +509,89 @@ def check_assignment_failure(lines, *, include_request_id=True):
 def require(condition, message):
     if not condition:
         raise AcceptanceFailure(message)
+
+
+def replay_status_diagnostic(status, expected_address, revision):
+    # Never include the reply, diagnostic messages, operation IDs, component
+    # details, unknown enum values or addresses in the acceptance failure.
+    at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    if not isinstance(status, dict):
+        return f"checked_at={at}, response=invalid"
+
+    address = status.get("address")
+    if not isinstance(address, dict):
+        address_check = "invalid" if "address" in status else "missing"
+    else:
+        fields = [key for key in ADDRESS_KEYS if address.get(key) != expected_address.get(key)]
+        if address.keys() != expected_address.keys():
+            fields.append("shape")
+        address_check = "different(" + ",".join(fields) + ")" if fields else "match"
+
+    def order(key, expected):
+        actual = status.get(key)
+        if key not in status:
+            return "missing"
+        if not isinstance(actual, str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", actual):
+            return "invalid"
+        if int(actual) > 2**63 - 1 or not isinstance(expected, str) or not re.fullmatch(r"0|[1-9][0-9]{0,18}", expected):
+            return "invalid"
+        return "older" if int(actual) < int(expected) else "newer" if int(actual) > int(expected) else "match"
+
+    def enum(key, allowed):
+        value = status.get(key)
+        if key not in status:
+            return "missing"
+        return value if isinstance(value, str) and value in allowed else "unknown"
+
+    def timestamp(value):
+        if not isinstance(value, str) or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", value):
+            return None
+        try:
+            return datetime.fromisoformat(value[:-1] + "+00:00")
+        except ValueError:
+            return None
+
+    def observation(key):
+        value = status.get(key)
+        return value if isinstance(value, dict) else {}
+
+    last, verified = observation("lastObservation"), observation("lastVerified")
+    evaluated = timestamp(status.get("evaluatedAt"))
+
+    def relative(value, *, remaining=False):
+        other = timestamp(value)
+        if evaluated is None or other is None:
+            return "unavailable"
+        delta = other - evaluated if remaining else evaluated - other
+        return str(int(delta.total_seconds() * 1000))
+
+    def report_id(record):
+        value = record.get("reportOperationId")
+        return value if isinstance(value, str) and re.fullmatch(r"ior[0-9a-hjkmnp-tv-z]{17}", value) else None
+
+    last_report, verified_report = report_id(last), report_id(verified)
+    relation = "unavailable"
+    if last_report is not None and verified_report is not None:
+        relation = "same" if last_report == verified_report else "different"
+    retirements = status.get("pendingRouteRetirements")
+    routes = "unavailable" if type(retirements) is not int or retirements < 0 else "pending" if retirements else "none"
+    diagnostics = status.get("diagnostics")
+    workload_retirement = isinstance(diagnostics, list) and any(
+        isinstance(item, dict) and item.get("code") == "WORKLOAD_RETIREMENT_PENDING" for item in diagnostics
+    )
+    fields = (
+        ("checked_at", at), ("address", address_check), ("assignment_generation", order("currentAssignmentGeneration", "1")),
+        ("revision", order("revision", revision)), ("desired_revision", order("desiredRevision", revision)),
+        ("result", enum("result", REPLAY_RESULTS)), ("state", enum("state", REPLAY_STATES)),
+        ("last_observation_age_ms", relative(last.get("observedAt"))),
+        ("last_verified_age_ms", relative(verified.get("observedAt"))),
+        ("freshness_remaining_ms", relative(status.get("freshUntil"), remaining=True)),
+        ("last_vs_verified_report", relation),
+        ("contradicting_observation", "reported" if observation("contradictingObservation") else "not_reported"),
+        ("route_retirements", routes), ("workload_retirement", "reported" if workload_retirement else "not_reported"),
+    )
+    return ", ".join(f"{key}={value}" for key, value in fields)
 
 
 def seconds_left(deadline, message):
@@ -2045,10 +2131,11 @@ class Acceptance:
 
     def verify_replay_ready(self, console, address, revision, phase):
         status = self.command(console, phase, "status", "--env", address["environmentId"])
-        require(status.get("address") == address and status.get("currentAssignmentGeneration") == "1"
+        if not (isinstance(status, dict) and status.get("address") == address and status.get("currentAssignmentGeneration") == "1"
                 and (status.get("revision"), status.get("desiredRevision")) == (revision, revision)
-                and (status.get("result"), status.get("state")) == ("ready", "ready"),
-                "the environment does not have the original ready revision and assignment")
+                and (status.get("result"), status.get("state")) == ("ready", "ready")):
+            details = replay_status_diagnostic(status, address, revision)
+            raise AcceptanceFailure(f"the environment does not have the original ready revision and assignment ({details})")
 
     def verify_replace_receipt(self, result, address, revision, outcome):
         require(isinstance(result, dict) and result.keys() == {"operation", "revision"}

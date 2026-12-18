@@ -2079,6 +2079,80 @@ class AccountReplayTest(unittest.TestCase):
                     self.verify_replay(saved, current, replies)
                 self.assertEqual(self.runner.command.call_count, index + 1)
 
+    def test_replay_ready_diagnoses_expired_evidence_from_one_status_read(self):
+        operation_id = "ior" + "8" * 17
+        observation = {"observedAt": "2030-01-01T00:00:00Z", "reportOperationId": operation_id}
+        self.runner.command.return_value = {
+            **self.ready(), "result": "wait", "state": "stale", "evaluatedAt": "2030-01-01T00:03:00Z",
+            "freshUntil": "2030-01-01T00:02:00Z", "lastObservation": observation, "lastVerified": observation,
+            "pendingRouteRetirements": 0,
+        }
+        phase = "read own current status"
+        with self.assertRaises(acceptance.AcceptanceFailure) as failed:
+            self.runner.verify_replay_ready(self.console, self.address, "1", phase)
+        message = str(failed.exception)
+        for item in (
+            "address=match", "assignment_generation=match", "revision=match", "desired_revision=match",
+            "result=wait", "state=stale", "last_observation_age_ms=180000", "last_verified_age_ms=180000",
+            "freshness_remaining_ms=-60000", "last_vs_verified_report=same", "route_retirements=none",
+        ):
+            self.assertIn(item, message)
+        self.assertRegex(message, r"checked_at=[0-9T:.+\-]+")
+        self.assertNotIn(operation_id, message)
+        self.assertNotIn("2030-01-01", message)
+        self.runner.command.assert_called_once_with(self.console, phase, "status", "--env", self.env)
+
+    def test_replay_ready_diagnoses_distinct_partial_evidence_without_exposing_components(self):
+        first, second = "ior" + "6" * 17, "ior" + "7" * 17
+        self.runner.command.return_value = {
+            **self.ready(), "result": "wait", "state": "partial", "evaluatedAt": "2030-01-01T00:02:00Z",
+            "lastObservation": {"observedAt": "2030-01-01T00:01:30Z", "reportOperationId": second,
+                                "components": [{"id": "private-component", "verifiedEndpoint": "private-endpoint"}]},
+            "lastVerified": {"observedAt": "2030-01-01T00:01:00Z", "reportOperationId": first},
+            "contradictingObservation": {"observedAt": "2030-01-01T00:01:15Z"},
+            "pendingRouteRetirements": 1,
+            "diagnostics": [{"code": "WORKLOAD_RETIREMENT_PENDING", "message": "private-details"}],
+        }
+        with self.assertRaises(acceptance.AcceptanceFailure) as failed:
+            self.runner.verify_replay_ready(self.console, self.address, "1", "read own current status")
+        message = str(failed.exception)
+        for item in ("state=partial", "last_observation_age_ms=30000", "last_verified_age_ms=60000",
+                     "last_vs_verified_report=different", "contradicting_observation=reported",
+                     "route_retirements=pending", "workload_retirement=reported"):
+            self.assertIn(item, message)
+        for item in (first, second, "private", *self.address.values()):
+            self.assertNotIn(item, message)
+        self.assertEqual(self.runner.command.call_count, 1)
+
+    def test_replay_ready_reports_only_fixed_labels_for_mismatched_or_malformed_fields(self):
+        unsafe = "customer-secret\nEvil log line"
+        self.runner.command.return_value = {
+            **self.ready(), "address": {**self.address, "applicationId": unsafe, unsafe: unsafe},
+            "currentAssignmentGeneration": "2", "revision": "0", "desiredRevision": 11,
+            "result": unsafe, "state": [unsafe], "freshUntil": unsafe, "evaluatedAt": unsafe,
+            "lastObservation": {"observedAt": unsafe, "reportOperationId": unsafe},
+        }
+        with self.assertRaises(acceptance.AcceptanceFailure) as failed:
+            self.runner.verify_replay_ready(self.console, self.address, "1", "read own current status")
+        message = str(failed.exception)
+        for item in ("address=different(applicationId,shape)", "assignment_generation=newer", "revision=older",
+                     "desired_revision=invalid", "result=unknown", "state=unknown", "freshness_remaining_ms=unavailable"):
+            self.assertIn(item, message)
+        for item in ("customer-secret", "Evil log line", *self.address.values()):
+            self.assertNotIn(item, message)
+        self.assertEqual(self.runner.command.call_count, 1)
+
+    def test_replay_ready_does_not_repeat_success_or_an_unavailable_command(self):
+        phase = "read own current status"
+        self.runner.command.return_value = self.ready()
+        self.runner.verify_replay_ready(self.console, self.address, "1", phase)
+        self.runner.command.assert_called_once_with(self.console, phase, "status", "--env", self.env)
+        self.runner.command.reset_mock()
+        self.runner.command.side_effect = acceptance.AcceptanceFailure("Iori dependency unavailable")
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "^Iori dependency unavailable$"):
+            self.runner.verify_replay_ready(self.console, self.address, "1", phase)
+        self.runner.command.assert_called_once_with(self.console, phase, "status", "--env", self.env)
+
     def test_already_current_must_report_the_same_revision_and_a_distinct_operation_for_the_same_user(self):
         for corrupt, error in (
             (lambda reply: reply.update(revision="2"), "unexpected deploy response or revision"),
