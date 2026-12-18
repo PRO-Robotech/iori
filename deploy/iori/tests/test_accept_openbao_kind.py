@@ -141,11 +141,13 @@ class AdmissionTransportTest(unittest.TestCase):
                 "(has(request.namespace) && request.namespace.matches('^acc[0-9a-hjkmnp-tv-z]{17}$') &&\n"
                 " object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"}],
             "rules": [
-                {"operations": ["CREATE"], "apiGroups": [group], "apiVersions": ["*"], "resources": resources,
-                 "scope": "Namespaced"}
-                for group, resources in (("", ["services"]), ("networking.k8s.io", ["networkpolicies"]),
-                    ("cert-manager.io", ["certificates"]), ("gateway.envoyproxy.io", ["envoyproxies"]),
-                    ("gateway.networking.k8s.io", ["gateways", "httproutes"]))
+                {"operations": ["CREATE", "UPDATE"] if guard_update else ["CREATE"], "apiGroups": [group],
+                 "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
+                for group, resource, guard_update in (
+                    ("", "services", True), ("networking.k8s.io", "networkpolicies", True),
+                    ("cert-manager.io", "certificates", False), ("gateway.envoyproxy.io", "envoyproxies", False),
+                    ("gateway.networking.k8s.io", "gateways", False), ("gateway.networking.k8s.io", "httproutes", True),
+                )
             ],
         })
 
@@ -162,13 +164,14 @@ class AdmissionTransportTest(unittest.TestCase):
             lambda hook: hook["matchConditions"][0].update(expression="true"),
             lambda hook: hook["matchConditions"][0].update(name="unexpected-condition"),
             lambda hook: hook["rules"].pop(),
-            lambda hook: hook["rules"][0].update(operations=["CREATE", "UPDATE"]),
+            lambda hook: hook["rules"][0].update(operations=["CREATE"]),
+            lambda hook: hook["rules"][4].update(operations=["CREATE", "UPDATE"]),
             lambda hook: hook["rules"][2].update(apiVersions=["v1"]),
             lambda hook: hook["rules"][-1].update(resources=["gateways"]),
         ):
             altered = deepcopy(self.configs)
             mutate(altered[1]["webhooks"][-1])
-            with self.subTest(mutate=mutate), self.assertRaisesRegex(acceptance.AcceptanceFailure, "pinned CREATE rules"):
+            with self.subTest(mutate=mutate), self.assertRaisesRegex(acceptance.AcceptanceFailure, "pinned CREATE and UPDATE rules"):
                 acceptance.verify_admission_bundles(altered, self.root)
 
     def test_managed_https_route_must_be_registered_on_validating_webhook(self):
@@ -1263,7 +1266,8 @@ class WebUpdateTest(unittest.TestCase):
         self.history = {"specRevisions": [{"revision": rev, "specDigest": digest}
                                          for rev, digest in [("3", "A"), ("2", "B"), ("1", "A")]]}
 
-    def update(self, revisions=("2", "3"), digests=("A", "B", "A")):
+    def update(self, revisions=("2", "3"), digests=("A", "B", "A"), uids=None):
+        self.runner.managed_https_backend_uids = Mock(return_value=("service", "policy", "route"), side_effect=uids)
         self.runner.write_revision = Mock(side_effect=[{"revision": revision} for revision in revisions])
         self.runner.history_digest = Mock(side_effect=digests)
         self.runner.verify_web = Mock()
@@ -1277,9 +1281,12 @@ class WebUpdateTest(unittest.TestCase):
             ("deploy", "--env", "env", "--spec", "web-next.yaml"),
             ("rollback", "--env", "env", "--to", "1"),
         ])
-        self.assertEqual([c.args for c in self.runner.verify_web.call_args_list], [
-            ("account", "app", "env", "2", self.image, b"iori-next2"),
-            ("account", "app", "env", "3", self.image, b"iori-ready"),
+        self.assertEqual(self.runner.verify_web.call_args_list, [
+            call("account", "app", "env", "2", self.image, b"iori-next2", app_port=8081),
+            call("account", "app", "env", "3", self.image, b"iori-ready", app_port=8080),
+        ])
+        self.assertEqual(self.runner.managed_https_backend_uids.call_args_list, [
+            call(self.address, 8080), call(self.address, 8081), call(self.address, 8080),
         ])
         self.assertEqual(self.runner.verify_managed_https.call_args_list, [
             call(self.console, self.address, "2", b"iori-next2"), call(self.console, self.address, "3", b"iori-ready"),
@@ -1290,7 +1297,34 @@ class WebUpdateTest(unittest.TestCase):
         self.assertEqual(name, "web-next.yaml")
         component, = spec["components"]
         self.assertEqual(component["image"], self.image)
+        self.assertEqual((component["containerPort"], component["readinessProbe"]["port"]), (8081, 8081))
+        self.assertEqual(component["args"]["values"][:4], ["-lk", "-p", "8081", "-e"])
         self.assertIn(r"Content-Length: 10\r\nConnection: close\r\n\r\niori-next2", component["args"]["values"][-1])
+
+    def test_web_update_rejects_recreated_route_objects(self):
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "resources were replaced"):
+            self.update(uids=[("service", "policy", "route"), ("different-service", "policy", "route")])
+
+    def test_managed_https_backend_port_requires_every_live_resource(self):
+        route = "iori-web-" + "a" * 32
+        scope = "/".join(self.address[key] for key in acceptance.ADDRESS_KEYS)
+        self.runner.confirmed_managed_https_routes[scope] = route + acceptance.MANAGED_HTTPS_ENVOY_DNS
+        kinds = ("Service", "NetworkPolicy", "HTTPRoute")
+        names = (route + "-upstream", route, route)
+        uids = tuple(f"00112233-4455-4677-8899-aabbccddee0{i}" for i in range(1, 4))
+        specs = (
+            {"ports": [{"port": 8081, "targetPort": 8081}]},
+            {"ingress": [{"ports": [{"port": 8081, "protocol": "TCP"}]}]},
+            {"rules": [{"backendRefs": [{"name": names[0], "port": 8081}]}]},
+        )
+        objects = [{"kind": kind, "metadata": {"name": name, "namespace": "account", "uid": uid}, "spec": spec}
+                   for kind, name, uid, spec in zip(kinds, names, uids, specs, strict=True)]
+        self.runner.read_kube = Mock(side_effect=objects)
+        self.assertEqual(self.runner.managed_https_backend_uids(self.address, 8081), uids)
+        specs[2]["rules"][0]["backendRefs"][0]["port"] = 8080
+        self.runner.read_kube = Mock(side_effect=objects)
+        with self.assertRaisesRegex(acceptance.AcceptanceFailure, "did not adopt the current backend port"):
+            self.runner.managed_https_backend_uids(self.address, 8081)
 
     def test_wrong_revision_stale_status_or_unrestored_digest_fails(self):
         for args in ({"revisions": ("1", "3")}, {"digests": ("A", "B", "C")}, {"digests": ("A", "A", "A")}):

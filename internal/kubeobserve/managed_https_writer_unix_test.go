@@ -32,6 +32,7 @@ type managedHTTPSWriterFixture struct {
 	resources  map[string]httpsFixtureObject
 	audits     map[string][]byte
 	attempts   map[string]ManagedHTTPSCreateAttempt
+	update     *ManagedHTTPSUpdateAttempt
 	candidates map[string]UID
 	events     []string
 	version    int
@@ -78,6 +79,16 @@ func newManagedHTTPSWriterFixture(t *testing.T) (*managedHTTPSWriterFixture, *Ma
 			f.attempts[attempt.AuditID] = attempt
 			return func() {}, nil
 		},
+		BeginUpdate: func(_ context.Context, attempt ManagedHTTPSUpdateAttempt) (func(), error) {
+			f.mu.Lock()
+			f.update = &attempt
+			f.mu.Unlock()
+			return func() {
+				f.mu.Lock()
+				f.update = nil
+				f.mu.Unlock()
+			}, nil
+		},
 		Audit: WorkloadIdentityCreateAudit{
 			Writer: httpsWriterName, WriterUID: routeReferenceTestUID(16),
 			Read: func(_ context.Context, id, writer, uid string) ([]byte, error) {
@@ -118,7 +129,7 @@ func (f *managedHTTPSWriterFixture) check(_ context.Context) error {
 func (f *managedHTTPSWriterFixture) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if (r.Method != http.MethodPost && r.URL.RawQuery != "") || r.Header.Get("Authorization") != "Bearer fixture-token" {
+	if (r.Method != http.MethodPost && r.Method != http.MethodPatch && r.URL.RawQuery != "") || r.Header.Get("Authorization") != "Bearer fixture-token" {
 		f.t.Error("writer changed the Kubernetes authority")
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
@@ -261,9 +272,13 @@ func (f *managedHTTPSWriterFixture) patch(w http.ResponseWriter, r *http.Request
 	}
 	obj := f.resources[ref.path()]
 	meta := obj["metadata"].(map[string]any)
-	if err := json.NewDecoder(r.Body).Decode(&changes); err != nil || len(changes) != 3 ||
+	count := 3
+	if ref.kind == "Service" {
+		count++
+	}
+	if err := json.NewDecoder(r.Body).Decode(&changes); err != nil || len(changes) != count ||
 		changes[0].Op != "test" || changes[0].Path != "/metadata/uid" || changes[0].Value != meta["uid"] ||
-		changes[1].Op != "test" || changes[1].Path != "/metadata/resourceVersion" || changes[2].Op != "replace" {
+		changes[1].Op != "test" || changes[1].Path != "/metadata/resourceVersion" {
 		f.t.Error("PATCH omitted UID and resourceVersion tests")
 		http.Error(w, "bad patch preconditions", http.StatusBadRequest)
 		return
@@ -272,16 +287,35 @@ func (f *managedHTTPSWriterFixture) patch(w http.ResponseWriter, r *http.Request
 		http.Error(w, "stale revision", http.StatusConflict)
 		return
 	}
+	a := f.update
+	raw, _ := json.Marshal(obj)
+	canonical, _ := canonicalManagedHTTPSJSON(raw)
+	port := managedHTTPSPort(ref.kind, obj["spec"].(map[string]any))
+	if a == nil || !a.Valid() || a.UID != meta["uid"] || a.ResourceVersion != ResourceVersion(meta["resourceVersion"].(string)) ||
+		a.Name != ref.name || a.Kind != ref.kind || a.OldObjectSHA256 != managedHTTPSSHA256(canonical) ||
+		r.URL.Query().Get("fieldManager") != ManagedHTTPSUpdateFieldManager || r.URL.Query().Get("fieldValidation") != "Strict" ||
+		port.values["port"] != float64(a.BeforePort) {
+		f.t.Error("PATCH did not bind the prepared update")
+		http.Error(w, "bad update preparation", http.StatusForbidden)
+		return
+	}
+	for i, change := range changes[2:] {
+		field := "port"
+		if i == 1 {
+			field = "targetPort"
+		}
+		if change.Op != "replace" || change.Path != port.path+"/"+field || change.Value != float64(a.AfterPort) {
+			f.t.Error("PATCH changed a field outside the prepared port change")
+			http.Error(w, "bad update fields", http.StatusForbidden)
+			return
+		}
+	}
 	apply := func() {
 		f.version++
 		meta["resourceVersion"] = strconv.Itoa(f.version)
-		switch changes[2].Path {
-		case "/spec":
-			obj["spec"] = changes[2].Value
-		case "/spec/ports":
-			obj["spec"].(map[string]any)["ports"] = changes[2].Value
-		default:
-			f.t.Error("unexpected PATCH field")
+		port.values["port"] = float64(a.AfterPort)
+		if ref.kind == "Service" {
+			port.values["targetPort"] = float64(a.AfterPort)
 		}
 	}
 	if f.losePatch {

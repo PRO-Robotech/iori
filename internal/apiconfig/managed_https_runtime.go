@@ -91,7 +91,8 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 	guard, err := nativeadmission.NewManagedHTTPSAdmission(nativeadmission.ManagedHTTPSAdmissionConfig{
 		ClusterID: profile.ClusterID, InstallationID: profile.InstallationID, StateDirectory: cfg.StateDirectory,
 		Writer: actor, WriterCredential: w.effectCredential, ReadAudit: readAudit,
-		ResolveAuthorizedRoute: authority.admittedRoute, CheckWorkload: observer.VerifyCreateWorkload,
+		ResolveAuthorizedRoute: authority.admittedRoute, ResolveAuthorizedUpdate: authority.admittedUpdate,
+		CheckWorkload: observer.VerifyCreateWorkload,
 	})
 	if err != nil {
 		_ = observer.Close()
@@ -100,7 +101,8 @@ func (w *loadedAssignmentInstallationWorkload) openManagedHTTPS(ctx context.Cont
 	reader.Credentials = guard.WriterCredentials
 	writer, err := kubeobserve.NewManagedHTTPSWriter(kubeobserve.ManagedHTTPSWriterConfig{
 		Kubernetes: reader, ClusterID: profile.ClusterID, Receipts: receipts,
-		BeginCreate: guard.BeginCreate, Audit: guard.Audit(), ReadCreateCandidate: guard.ReadCreateCandidate,
+		BeginCreate: guard.BeginCreate, BeginUpdate: guard.BeginUpdate,
+		Audit: guard.Audit(), ReadCreateCandidate: guard.ReadCreateCandidate,
 		CloseUnadmittedCreate: guard.CloseUnadmittedCreate,
 	})
 	if err != nil {

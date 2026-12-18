@@ -766,19 +766,21 @@ class Browser:
         require(follow(callback)[0] == 200, "loopback OAuth callback failed")
 
 
-def readiness_listener(marker):
+def readiness_listener(marker, port=8080):
     # Keep one socket open for concurrent kubelet and acceptance requests.
     # The pinned Alpine BusyBox lacks httpd. Hand each connection to a fixed
     # parser with a deadline. No part of a request becomes a command or log.
     if marker not in ("", "iori-ready", "iori-next2"):
         raise ValueError("invalid readiness marker")
+    if port not in (8080, 8081):
+        raise ValueError("invalid fixture port")
     parser = (
         r'NR == 1 && $0 !~ /^GET \/ready HTTP\/1\.[01]\r$/ { exit 1 } '
         r'NR > 32 || length($0) > 4096 { exit 1 } '
         r'$0 == "\r" { printf "HTTP/1.1 200 OK\r\n'
         rf'Content-Length: {len(marker)}\r\nConnection: close\r\n\r\n{marker}"; exit }}'
     )
-    return ["/usr/bin/nc", "-lk", "-p", "8080", "-e", "/bin/busybox", "timeout", "3",
+    return ["/usr/bin/nc", "-lk", "-p", str(port), "-e", "/bin/busybox", "timeout", "3",
             "/bin/busybox", "awk", parser]
 
 
@@ -801,10 +803,11 @@ def worker_spec(image, *, bindings=None, replicas=1):
 
 def web_spec(image, *, updated=False):
     marker = "iori-next2" if updated else "iori-ready"
-    command, *args = readiness_listener(marker)
+    port = 8081 if updated else 8080
+    command, *args = readiness_listener(marker, port)
     return {"schemaVersion": "1", "components": [{
-        "componentId": "app", "kind": "web", "replicas": 1, "image": image, "containerPort": 8080,
-        "readinessProbe": {"port": 8080, "path": "/ready"},
+        "componentId": "app", "kind": "web", "replicas": 1, "image": image, "containerPort": port,
+        "readinessProbe": {"port": port, "path": "/ready"},
         "command": {"values": [command]}, "args": {"values": args},
     }]}
 
@@ -1078,11 +1081,12 @@ MANAGED_HTTPS_ADMISSION_CONDITION = (
     "object.metadata.name.matches('^iori-web-[a-f0-9]{32}(-upstream|-tls)?$'))"
 )
 MANAGED_HTTPS_ADMISSION_RULES = [
-    {"operations": ["CREATE"], "apiGroups": [group], "apiVersions": ["*"], "resources": resources,
-     "scope": "Namespaced"}
-    for group, resources in (
-        ("", ["services"]), ("networking.k8s.io", ["networkpolicies"]), ("cert-manager.io", ["certificates"]),
-        ("gateway.envoyproxy.io", ["envoyproxies"]), ("gateway.networking.k8s.io", ["gateways", "httproutes"]),
+    {"operations": ["CREATE", "UPDATE"] if guarded else ["CREATE"], "apiGroups": [group],
+     "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
+    for group, resource, guarded in (
+        ("", "services", True), ("networking.k8s.io", "networkpolicies", True),
+        ("cert-manager.io", "certificates", False), ("gateway.envoyproxy.io", "envoyproxies", False),
+        ("gateway.networking.k8s.io", "gateways", False), ("gateway.networking.k8s.io", "httproutes", True),
     )
 ]
 ADMISSION_PATHS = {
@@ -1102,7 +1106,7 @@ def verify_managed_https_admission_route(hook):
             and hook.get("rules") == MANAGED_HTTPS_ADMISSION_RULES and len(conditions) == 1
             and conditions[0].get("name") == "controller-or-reserved-route-resource"
             and " ".join(conditions[0].get("expression", "").split()) == MANAGED_HTTPS_ADMISSION_CONDITION,
-            "managed HTTPS admission route does not match the pinned CREATE rules and condition")
+            "managed HTTPS admission route does not match the pinned CREATE and UPDATE rules and condition")
 
 
 def verify_admission_bundles(configs, root):
@@ -1771,22 +1775,25 @@ class Acceptance:
         env = address["environmentId"]
         require(first == "1", "the new environment must start at revision 1")
         initial = self.history_digest(console, env, first, image)
+        initial_uids = self.managed_https_backend_uids(address, 8080)
         console.put("web-next.yaml", web_spec(image, updated=True))
         spec = ("--env", env, "--spec", "web-next.yaml")
-        valid = self.validate_spec(console, "validate the changed web response", *spec)
+        valid = self.validate_spec(console, "validate the changed web port and response", *spec)
         require(valid.get("valid") is True, "updated web spec is invalid")
         digests = [initial]
         steps = (
-            ("2", "publish the changed web response", ("deploy", *spec), "web-next.intent.json", b"iori-next2"),
-            ("3", "restore the first web response", ("rollback", "--env", env, "--to", first),
-             "restore.intent.json", b"iori-ready"),
+            ("2", "publish the changed web port and response", ("deploy", *spec), "web-next.intent.json", b"iori-next2", 8081),
+            ("3", "restore the first web port and response", ("rollback", "--env", env, "--to", first),
+             "restore.intent.json", b"iori-ready", 8080),
         )
-        for revision, phase, command, intent, marker in steps:
+        for revision, phase, command, intent, marker, port in steps:
             saved = self.write_revision(console, phase, *command, intent=intent, timeout=110)["revision"]
             require(saved == revision, "web update or rollback committed the wrong revision")
             self.observe(console, env, revision)
-            self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker)
+            self.verify_web(address["accountId"], address["applicationId"], env, revision, image, marker, app_port=port)
             self.verify_managed_https(console, address, revision, marker)
+            require(self.managed_https_backend_uids(address, port) == initial_uids,
+                    "managed HTTPS resources were replaced during a port change")
             old = str(int(revision) - 1)
             status = self.command(console, "verify the superseded revision", "status", "--env", env, "--revision", old)
             require(status.get("address") == address and status.get("revision") == old
@@ -1801,7 +1808,37 @@ class Acceptance:
                 [(row["revision"], row["specDigest"]) for row in page["specRevisions"]]
                 == [("3", digests[2]), ("2", digests[1]), ("1", digests[0])], "web history changed or has gaps")
 
-    def verify_web(self, account, app, env, revision, image, marker=b"iori-ready"):
+    def managed_https_backend_uids(self, address, port):
+        scope = "/".join(address[key] for key in ADDRESS_KEYS)
+        confirmed = self.confirmed_managed_https_routes.get(scope, "")
+        route = confirmed.removesuffix(MANAGED_HTTPS_ENVOY_DNS)
+        require(re.fullmatch(r"iori-web-[0-9a-f]{32}", route) and confirmed == route + MANAGED_HTTPS_ENVOY_DNS,
+                "expected a confirmed managed HTTPS name before checking its backend port")
+        account = address["accountId"]
+        service_name = route + "-upstream"
+        inputs = (("service", service_name, "Service"), ("networkpolicy", route, "NetworkPolicy"),
+                  ("httproutes.gateway.networking.k8s.io", route, "HTTPRoute"))
+        uids, specs = [], []
+        for resource, name, kind in inputs:
+            obj = self.read_kube("-n", account, "get", resource, name)
+            meta = obj.get("metadata", {})
+            uid = meta.get("uid")
+            require(obj.get("kind") == kind and meta.get("namespace") == account and meta.get("name") == name
+                    and managed_https_uid(uid) and not meta.get("deletionTimestamp"),
+                    "managed HTTPS backend resource differs from its address")
+            uids.append(uid)
+            specs.append(obj["spec"])
+        service, policy, http_route = specs
+        require(len(service["ports"]) == 1 and service["ports"][0].get("port") == port
+                and service["ports"][0].get("targetPort") == port
+                and len(policy["ingress"]) == 1 and policy["ingress"][0].get("ports") == [{"port": port, "protocol": "TCP"}]
+                and len(http_route["rules"]) == 1 and len(http_route["rules"][0]["backendRefs"]) == 1
+                and http_route["rules"][0]["backendRefs"][0].get("name") == service_name
+                and http_route["rules"][0]["backendRefs"][0].get("port") == port,
+                "managed HTTPS resources did not adopt the current backend port")
+        return tuple(uids)
+
+    def verify_web(self, account, app, env, revision, image, marker=b"iori-ready", *, app_port=8080):
         self.phase("verify the private web response")
         pods = self.read_kube("-n", account, "get", "pods")["items"]
         ready = []
@@ -1816,7 +1853,7 @@ class Acceptance:
                     and any(c["type"] == "Ready" and c["status"] == "True" for c in pod["status"].get("conditions", []))):
                 ready.append(meta["name"])
         require(len(ready) == 1, "expected a unique ready web Pod")
-        with port_forward(self.kubectl, account, "pod/" + ready[0], 8080) as port:
+        with port_forward(self.kubectl, account, "pod/" + ready[0], app_port) as port:
             # Open two independent connections before reading either response.
             # A single-use socket can pass a readiness probe and lose the next GET.
             with ExitStack() as close:

@@ -46,6 +46,7 @@ type ManagedHTTPSWriterConfig struct {
 	ClusterID   string
 	Receipts    *ManagedHTTPSReceipts
 	BeginCreate func(context.Context, ManagedHTTPSCreateAttempt) (finish func(), err error)
+	BeginUpdate func(context.Context, ManagedHTTPSUpdateAttempt) (finish func(), err error)
 	Audit       WorkloadIdentityCreateAudit
 	// ReadCreateCandidate reads the private durable admission record. It is
 	// required when Audit is unset and is never used in place of configured audit.
@@ -374,27 +375,12 @@ func (s managedHTTPSWrite) confirmPending(ref routeReferenceResource, claim mana
 func (s managedHTTPSWrite) patch(ctx context.Context, ref routeReferenceResource, claim managedHTTPSClaim,
 	live managedHTTPSDocument, desired json.RawMessage,
 ) error {
-	value, path := desired, "/spec"
-	if ref.kind == "Service" {
-		// Preserve API-assigned clusterIP, IP families and Service identity.
-		var spec struct{ Ports json.RawMessage }
-		if json.Unmarshal(desired, &spec) != nil || len(spec.Ports) == 0 {
-			return ErrInvalidConfig
-		}
-		value, path = spec.Ports, "/spec/ports"
+	if s.writer.config.BeginUpdate == nil {
+		return ErrManagedHTTPSPending
 	}
-	type change struct {
-		Op    string `json:"op"`
-		Path  string `json:"path"`
-		Value any    `json:"value"`
-	}
-	body, err := json.Marshal([]change{
-		{Op: "test", Path: "/metadata/uid", Value: claim.UID},
-		{Op: "test", Path: "/metadata/resourceVersion", Value: live.stamp.revision},
-		{Op: "replace", Path: path, Value: value},
-	})
+	attempt, body, err := s.prepareUpdate(ctx, ref, claim, live)
 	if err != nil {
-		return ErrInvalidConfig
+		return err
 	}
 	if !slices.ContainsFunc(claim.Updates, func(previous json.RawMessage) bool { return bytes.Equal(previous, desired) }) {
 		if len(claim.Updates) == 8 {
@@ -406,6 +392,14 @@ func (s managedHTTPSWrite) patch(ctx context.Context, ref routeReferenceResource
 	if err := s.saveClaim(ref.kind, claim); err != nil {
 		return err
 	}
+	if err := s.checkCurrent(ctx); err != nil {
+		return err
+	}
+	finish, err := s.writer.config.BeginUpdate(ctx, attempt)
+	if err != nil || finish == nil {
+		return errors.Join(ErrManagedHTTPSPending, err)
+	}
+	defer finish()
 	if err := s.checkCurrent(ctx); err != nil {
 		return err
 	}
@@ -481,7 +475,9 @@ func (s managedHTTPSWrite) mutate(ctx context.Context, method, path, contentType
 ) ([]byte, error) {
 	endpoint := s.writer.reader.origin
 	endpoint.Path = path
-	if attempt != nil && attempt.Auditless {
+	if method == http.MethodPatch {
+		endpoint.RawQuery = url.Values{"fieldManager": {ManagedHTTPSUpdateFieldManager}, "fieldValidation": {"Strict"}}.Encode()
+	} else if attempt != nil && attempt.Auditless {
 		endpoint.RawQuery = url.Values{"fieldManager": {attempt.CreateFieldManager()}}.Encode()
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint.String(), bytes.NewReader(raw))

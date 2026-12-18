@@ -26,9 +26,9 @@ const (
 
 // ManagedHTTPSAdmissionConfig pins the owner and projected writer's lifetime.
 // Supply the projected credential provider and wire WriterCredentials as the
-// writer's Kubernetes credential callback. BeginCreate freezes that dispatch's
-// identity and the webhook compares its actual JTI.
-// ResolveAuthorizedRoute must freshly authorize the installation, assignment
+// writer's Kubernetes credential callback. BeginCreate and BeginUpdate freeze
+// the dispatch identity and the webhook checks the authenticated token's JTI.
+// Both resolvers must freshly authorize the installation, assignment
 // version, account, project, app, environment and component in the attempt.
 // Wire CheckWorkload to ManagedHTTPSObserver.VerifyCreateWorkload on the same
 // pinned cluster. When supplied, ReadAudit reads the unique terminal event
@@ -39,19 +39,21 @@ type ManagedHTTPSAdmissionConfig struct {
 	Writer                                    kubeobserve.PreparedWorkloadCreateActor
 	WriterCredential                          kubeobserve.CredentialProvider
 	ResolveAuthorizedRoute                    func(context.Context, kubeobserve.ManagedHTTPSCreateAttempt) (*kubeobserve.ManagedHTTPSRoute, error)
+	ResolveAuthorizedUpdate                   func(context.Context, kubeobserve.ManagedHTTPSUpdateAttempt) (*kubeobserve.ManagedHTTPSRoute, error)
 	CheckWorkload                             func(context.Context, *kubeobserve.ManagedHTTPSRoute) error
 	ReadAudit                                 func(context.Context, string, string, string) ([]byte, error)
 }
 
 // ManagedHTTPSAdmission is owned by the same installation controller as the
-// writer. Its BeginCreate callback is private to that writer. Store the
+// writer. Its preparation callbacks are private to that writer. Store the
 // evidence alongside the persistent CREATE receipts and keep both across
-// controller restarts. All matching native POSTs must pass this webhook.
+// controller restarts. Matching CREATE and UPDATE requests pass this webhook.
 type ManagedHTTPSAdmission struct {
 	config      ManagedHTTPSAdmissionConfig
 	now         func() time.Time
 	mu          sync.Mutex
 	active      map[managedHTTPSAdmissionKey]*managedHTTPSAdmissionLease
+	updates     map[managedHTTPSAdmissionKey]*managedHTTPSUpdateLease
 	credentials map[context.Context]kubeobserve.PreparedWorkloadCreateActor
 }
 
@@ -82,6 +84,7 @@ func NewManagedHTTPSAdmission(config ManagedHTTPSAdmissionConfig) (*ManagedHTTPS
 	_ = dir.Close()
 	return &ManagedHTTPSAdmission{config: config, now: time.Now,
 		active:      make(map[managedHTTPSAdmissionKey]*managedHTTPSAdmissionLease),
+		updates:     make(map[managedHTTPSAdmissionKey]*managedHTTPSUpdateLease),
 		credentials: make(map[context.Context]kubeobserve.PreparedWorkloadCreateActor),
 	}, nil
 }
@@ -111,7 +114,7 @@ func (h *ManagedHTTPSAdmission) BeginCreate(ctx context.Context, attempt kubeobs
 	key := managedHTTPSKey(attempt)
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.active[key] != nil || ctx.Err() != nil || !h.now().Before(deadline) || !managedHTTPSWriterContext(ctx) {
+	if h.active[key] != nil || h.updates[key] != nil || ctx.Err() != nil || !h.now().Before(deadline) || !managedHTTPSWriterContext(ctx) {
 		return nil, kubeobserve.ErrManagedHTTPSPending
 	}
 	actor, exists := h.credentials[ctx]
@@ -148,6 +151,9 @@ func (h *ManagedHTTPSAdmission) ServeHTTP(w http.ResponseWriter, r *http.Request
 }
 
 func (h *ManagedHTTPSAdmission) evaluate(ctx context.Context, req nativeCreateRequest) response {
+	if req.Operation == "UPDATE" {
+		return h.evaluateUpdate(ctx, req)
+	}
 	out := response{UID: req.UID}
 	// Check the standard CREATE options now and match the explicit field
 	// manager to the armed request below.

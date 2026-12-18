@@ -256,13 +256,15 @@ class InstallationWorkloadTests(unittest.TestCase):
         })
         self.assertEqual((managed["failurePolicy"], managed["matchPolicy"], managed["sideEffects"], managed["admissionReviewVersions"]),
                          ("Fail", "Exact", "NoneOnDryRun", ["v1"]))
-        groups = {
-            "": ["services"], "networking.k8s.io": ["networkpolicies"], "cert-manager.io": ["certificates"],
-            "gateway.envoyproxy.io": ["envoyproxies"], "gateway.networking.k8s.io": ["gateways", "httproutes"],
-        }
+        resources = (
+            ("", "services", True), ("networking.k8s.io", "networkpolicies", True),
+            ("cert-manager.io", "certificates", False), ("gateway.envoyproxy.io", "envoyproxies", False),
+            ("gateway.networking.k8s.io", "gateways", False), ("gateway.networking.k8s.io", "httproutes", True),
+        )
         self.assertEqual(managed["rules"], [
-            {"operations": ["CREATE"], "apiGroups": [group], "apiVersions": ["*"], "resources": resources, "scope": "Namespaced"}
-            for group, resources in groups.items()
+            {"operations": ["CREATE", "UPDATE"] if guarded else ["CREATE"], "apiGroups": [group],
+             "apiVersions": ["*"], "resources": [resource], "scope": "Namespaced"}
+            for group, resource, guarded in resources
         ])
         condition, = managed["matchConditions"]
         self.assertIn('request.userInfo.username == "system:serviceaccount:prt-iori:iori-controller" ||', condition["expression"])
@@ -275,9 +277,8 @@ class InstallationWorkloadTests(unittest.TestCase):
         }])
         role = rendered["ClusterRole"]["rules"]
         by_resource = {(rule["apiGroups"][0], item): rule for rule in role for item in rule["resources"]}
-        for group, resources in groups.items():
-            for resource in resources:
-                self.assertEqual(by_resource[group, resource]["verbs"], ["get", "create"])
+        for group, resource, guarded in resources:
+            self.assertEqual(by_resource[group, resource]["verbs"], ["get", "create", "patch"] if guarded else ["get", "create"])
         self.assertEqual(by_resource["gateway.networking.k8s.io", "gatewayclasses"]["resourceNames"], ["fixture-envoy"])
         self.assertEqual(by_resource["", "pods"]["verbs"], ["list", "watch"])
         self.assertEqual(by_resource["discovery.k8s.io", "endpointslices"]["verbs"], ["list", "watch"])

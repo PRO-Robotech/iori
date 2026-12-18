@@ -35,6 +35,8 @@ const (
 )
 
 type httpsAdmissionFixture struct {
+	profile      kubeobserve.ManagedHTTPSProfile
+	target       kubeobserve.ManagedHTTPSTarget
 	config       ManagedHTTPSAdmissionConfig
 	attempt      kubeobserve.ManagedHTTPSCreateAttempt
 	request      nativeCreateRequest
@@ -61,12 +63,13 @@ func newHTTPSAdmissionFixtureMode(t *testing.T, auditless bool) *httpsAdmissionF
 		GatewayClass:         kubeobserve.RouteReferenceObject{Name: "envoy", UID: "44112233-4455-4677-8899-aabbccddee77"},
 		CertificateRequester: kubeobserve.RouteReferenceObject{Name: "cert-manager", Namespace: "prt-cert-manager", UID: "44112233-4455-4677-8899-aabbccddee88"},
 	}
-	plan, err := kubeobserve.PlanManagedHTTPSRoute(profile, kubeobserve.ManagedHTTPSTarget{
+	target := kubeobserve.ManagedHTTPSTarget{
 		Address:     kubeobserve.RouteReferenceAddress{AccountID: namespace, ProjectID: "project", ApplicationID: application, EnvironmentID: environment},
 		ComponentID: "app", Port: 8080, ProbePath: "/ready", ServiceAccountUID: "44112233-4455-4677-8899-aabbccddee99",
 		Deployment: workloadfence.Object{ClusterID: profile.ClusterID, Namespace: namespace, NamespaceUID: namespaceUID, Name: environment, UID: owner},
 		Selector:   map[string]string{"iori.pro-robotech.io/environment-id": environment},
-	})
+	}
+	plan, err := kubeobserve.PlanManagedHTTPSRoute(profile, target)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,7 +128,7 @@ func newHTTPSAdmissionFixtureMode(t *testing.T, auditless bool) *httpsAdmissionF
 		UID: "33112233-4455-4677-8899-aabbccddee11", PodName: "iori-controller-1", PodUID: "33112233-4455-4677-8899-aabbccddee22",
 		CredentialID: "JTI=33112233-4455-4677-8899-aabbccddee33",
 	}
-	f := &httpsAdmissionFixture{ctx: ctx, attempt: a, auditRequest: canonical}
+	f := &httpsAdmissionFixture{profile: profile, target: target, ctx: ctx, attempt: a, auditRequest: canonical}
 	directory := t.TempDir()
 	if err := os.Chmod(directory, 0700); err != nil {
 		t.Fatal(err)
