@@ -64,11 +64,12 @@ type installationWorkerEvent struct {
 }
 
 type installationScheduler struct {
-	targets      map[string]*queuedInstallationTarget
-	apps         map[installationApplication]bool
-	preparing    map[string]bool
-	sequence     uint64
-	refreshTurns int
+	targets       map[string]*queuedInstallationTarget
+	apps          map[installationApplication]bool
+	preparing     map[string]bool
+	sequence      uint64
+	refreshTurns  int
+	rediscovering installationApplication
 }
 
 func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Duration, emit func(Event), observe func(error)) error {
@@ -143,11 +144,16 @@ func (c *Controller) runNativeInstallation(ctx context.Context, interval time.Du
 				emit(event)
 			}
 			if listing.restarting {
-				available = false
+				// This application's revision is known to have advanced.
+				// The other applications can still validate their own work.
+				scheduler.rediscovering = installationApplicationOf(listing.advance.candidate.address())
 				break
 			}
-			if listing.replaced && listing.err == nil && !time.Now().Before(listing.deadline) {
-				listing.err = context.DeadlineExceeded
+			if listing.replaced {
+				scheduler.rediscovering = installationApplication{}
+				if listing.err == nil && !time.Now().Before(listing.deadline) {
+					listing.err = context.DeadlineExceeded
+				}
 			}
 			if !listing.validation || listing.replaced {
 				if listing.err == nil {
@@ -216,7 +222,7 @@ func (c *Controller) listNativeInstallation(ctx context.Context, interval time.D
 				// The restart uses the remainder of this discovery refresh window.
 				deadline := started.Add(installationDiscoveryRefresh)
 				if time.Now().Before(deadline) {
-					if !send(installationListing{restarting: true}) {
+					if !send(installationListing{restarting: true, advance: validation.advance}) {
 						return
 					}
 					validation = c.restartNativeListing(ctx, interval, deadline, listing.targets, validation.advance)
@@ -464,7 +470,8 @@ func (s *installationScheduler) next(now time.Time) (*queuedInstallationTarget, 
 
 	for _, target := range s.targets {
 		address := target.hint.address()
-		if !target.listed || target.running || s.apps[installationApplicationOf(address)] ||
+		app := installationApplicationOf(address)
+		if !target.listed || target.running || app == s.rediscovering || s.apps[app] ||
 			(target.hint.summary.GetMode() == pendingMode && s.preparing[address.AccountID]) {
 			continue
 		}
