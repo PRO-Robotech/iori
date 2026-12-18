@@ -112,6 +112,7 @@ func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
 		t.Run(change, func(t *testing.T) {
 			config, _, catalog, environment := projectCatalogFixture()
 			var checked bool
+			var pendingReads int
 			projects := projectCatalogReader(func(_ context.Context, _ vaultgrant.ProjectProjectionRequest) ([]vaultgrant.ProjectProjectionEnvironment, error) {
 				if checked {
 					switch change {
@@ -134,6 +135,7 @@ func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
 				return []vaultgrant.ProjectProjectionEnvironment{environment}, nil
 			})
 			pending := pendingCatalogReader(func(_ context.Context, q vaultgrant.PendingProjectionRequest) ([]vaultgrant.ProjectionCandidateSelector, error) {
+				pendingReads++
 				first := projectTestPending(q.Scope)
 				if checked {
 					switch change {
@@ -187,6 +189,9 @@ func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
 			if !errors.Is(err, ErrProjectionUnavailable) || errors.Is(err, dependencyErr) || err.Error() != want ||
 				journal.revision != (Revision{}) || journal.pending || journal.disabled || len(native.writes) != 0 {
 				t.Fatalf("inventory refusal = %v, want %q, journal=%+v, writes=%v", err, want, journal, native.writes)
+			}
+			if (change == "pending closed" || change == "pending grew") && pendingReads != 2 {
+				t.Fatalf("static Project catalog re-read pending candidates %d times, want 2", pendingReads)
 			}
 		})
 	}

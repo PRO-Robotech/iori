@@ -54,12 +54,20 @@ type catalogChange string
 
 const (
 	pendingCandidatesChanged  catalogChange = "pending_candidates_changed"
+	pendingCandidatesUnbound  catalogChange = "pending_candidates_unbound"
 	publishedInventoryChanged catalogChange = "published_inventory_changed"
 	projectInventoryChanged   catalogChange = "project_inventory_changed"
 )
 
 func (catalogChange) Error() string { return ErrProjectionUnavailable.Error() }
 func (catalogChange) Unwrap() error { return ErrProjectionUnavailable }
+
+func (c catalogChange) diagnosticReason() string {
+	if c == pendingCandidatesUnbound {
+		return string(pendingCandidatesChanged)
+	}
+	return string(c)
+}
 
 func desiredUnavailable(err error) error {
 	if change, ok := err.(catalogChange); ok {
@@ -202,6 +210,11 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 			return Desired{}, ErrProjectionUnavailable
 		}
 		if !slices.Equal(pending, pendingSnapshots[i]) {
+			if human && slices.ContainsFunc(pending, func(selector vaultgrant.ProjectionCandidateSelector) bool {
+				return selector.ClientID != s.humanVaultClient
+			}) {
+				return Desired{}, pendingCandidatesUnbound
+			}
 			return Desired{}, pendingCandidatesChanged
 		}
 	}

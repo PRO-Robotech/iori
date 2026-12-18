@@ -44,6 +44,7 @@ type readOnlyAppliedJournal interface {
 
 // ApplyJournal confirms a durable fence before performing effects, then
 // publishes the new revision only for a successful native read-back.
+// It returns an exact settlement sentinel only after confirming a disabled revision.
 type ApplyJournal interface {
 	AppliedJournal
 	Apply(context.Context, ProjectionKey, string, func(context.Context) (string, error)) (Revision, error)
@@ -441,25 +442,66 @@ func (s *Reconciler) ReconcileCatalog(ctx context.Context, catalog *CatalogSourc
 		}
 		return ctx.Err()
 	}
+	type deferredReconcile struct {
+		key          ProjectionKey
+		failureIndex int
+	}
+	dynamicHuman := s.source == catalog && catalog.humanVaultClient != ""
+	var deferred []deferredReconcile
 	var failures []error
+	var hardFailure bool
 	for _, key := range keys {
 		if ctx.Err() != nil {
 			break
 		}
-		if _, err := s.Reconcile(ctx, key); err != nil {
-			kind := "service_account"
-			if strings.HasPrefix(key.SubjectID, "user:") {
-				kind = "user"
-			}
-			failures = append(failures, fmt.Errorf("subject_kind=%s: %w", kind, err))
+		result, err := s.reconcile(ctx, key)
+		if err == nil {
+			continue
 		}
+		if dynamicHuman && s.reader.humanPolicy(key) && result.resample {
+			deferred = append(deferred, deferredReconcile{key: key, failureIndex: len(failures)})
+		} else {
+			hardFailure = true
+		}
+		failures = append(failures, catalogReconcileFailure(key, err))
+	}
+	// Resample only after the full first pass so churn cannot delay another subject's first attempt.
+	for _, next := range deferred {
+		if hardFailure || ctx.Err() != nil {
+			break
+		}
+		result, err := s.reconcile(ctx, next.key)
+		failures[next.failureIndex] = catalogReconcileFailure(next.key, err)
+		hardFailure = err != nil && !result.resample
 	}
 	return errors.Join(append(failures, ctx.Err())...)
 }
 
-func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revision, err error) {
+func catalogReconcileFailure(key ProjectionKey, err error) error {
+	if err == nil {
+		return nil
+	}
+	kind := "service_account"
+	if strings.HasPrefix(key.SubjectID, "user:") {
+		kind = "user"
+	}
+	return fmt.Errorf("subject_kind=%s: %w", kind, err)
+}
+
+type reconcileResult struct {
+	revision Revision
+	// resample marks a confirmed input change before any Vault mutation.
+	resample bool
+}
+
+func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (Revision, error) {
+	result, err := s.reconcile(ctx, key)
+	return result.revision, err
+}
+
+func (s *Reconciler) reconcile(ctx context.Context, key ProjectionKey) (_ reconcileResult, err error) {
 	if s == nil || !s.reader.accepts(ctx, key) {
-		return Revision{}, ErrProjectionUnavailable
+		return reconcileResult{}, ErrProjectionUnavailable
 	}
 	stage := "read_desired"
 	var reason string
@@ -476,8 +518,8 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 	desired, initial, err := s.compileDesired(ctx, key)
 	if err != nil {
 		change, _ := err.(catalogChange)
-		reason = string(change)
-		return Revision{}, err
+		reason = change.diagnosticReason()
+		return reconcileResult{resample: change == pendingCandidatesChanged}, err
 	}
 	// A healthy unchanged policy keeps its revision so that a concurrent
 	// admission can still verify two identical observations of that revision.
@@ -486,47 +528,50 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 	applied, err := s.reader.ReadVerified(ctx, key, nil)
 	if err == nil && applied.Digest == initial.digest {
 		if len(retired) == 0 {
-			return applied, nil
+			return reconcileResult{revision: applied}, nil
 		}
 		stage = "verify_retired_policies"
 		cleared, err := s.retiredWorkloadPoliciesEmpty(ctx, retired)
 		if err != nil {
-			return Revision{}, err
+			return reconcileResult{}, err
 		}
 		if cleared {
 			stage = "recheck_desired"
 			_, fresh, err := s.compileDesired(ctx, key)
 			if err != nil || fresh != initial {
-				return Revision{}, ErrProjectionUnavailable
+				return reconcileResult{}, ErrProjectionUnavailable
 			}
 			stage = "confirm_unchanged_head"
 			latest, err := s.journal.ReadApplied(ctx, key)
 			if err != nil || latest != applied || ctx.Err() != nil {
-				return Revision{}, ErrProjectionUnavailable
+				return reconcileResult{}, ErrProjectionUnavailable
 			}
-			return applied, nil
+			return reconcileResult{revision: applied}, nil
 		}
 	}
 	if err != nil && !errors.Is(err, ErrProjectionNotReady) {
-		return Revision{}, err
+		return reconcileResult{}, err
 	}
 	stage = "confirm_pending_fence"
-	recheckFencedDesired := func(ctx context.Context) bool {
+	recheckFencedDesired := func(ctx context.Context) (matches, compiledChanged bool) {
 		stage = "recheck_fenced_desired"
 		_, current, err := s.compileDesired(ctx, key)
 		if err != nil {
 			change, _ := err.(catalogChange)
-			reason = string(change)
-			return false
+			reason = change.diagnosticReason()
+			return false, false
 		}
 		if current != initial {
 			reason = compiledProjectionChanged
-			return false
+			return false, true
 		}
-		return true
+		return true, false
 	}
+	var changedBeforeEffects bool
 	revision, err := s.journal.Apply(ctx, key, initial.digest, func(ctx context.Context) (string, error) {
-		if !recheckFencedDesired(ctx) {
+		matches, compiledChanged := recheckFencedDesired(ctx)
+		changedBeforeEffects = compiledChanged
+		if !matches {
 			return "", ErrProjectionUnchanged
 		}
 		stage = "verify_fenced_identity"
@@ -539,7 +584,7 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 			return "", err
 		}
 		if len(retired) != 0 {
-			if !recheckFencedDesired(ctx) {
+			if matches, _ := recheckFencedDesired(ctx); !matches {
 				return "", settledProjectionFailure(retiredChanged)
 			}
 			stage = "verify_fenced_identity"
@@ -583,7 +628,7 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 	if err != ErrProjectionUnchanged && err != ErrProjectionSettledWithoutProof {
 		reason = ""
 	}
-	return revision, err
+	return reconcileResult{revision: revision, resample: changedBeforeEffects && err == ErrProjectionUnchanged}, err
 }
 
 func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Desired, compiledProjection, error) {
