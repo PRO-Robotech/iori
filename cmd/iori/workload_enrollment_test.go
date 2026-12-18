@@ -118,6 +118,9 @@ func TestWorkloadEnrollmentResumesNativeJournalAndLostIoriReply(t *testing.T) {
 				_ = conn.Close()
 			case 2:
 				_, _ = w.Write(workloadTestWireOperation(t, invalid))
+			case 3:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = io.WriteString(w, `{"code":14,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"iori.kacho.cloud","reason":"DEPENDENCY_UNAVAILABLE","metadata":{"retryable":"true","nextAction":"retry_same_request"}}]}`)
 			default:
 				_, _ = w.Write(workloadTestWireOperation(t, enrolled))
 			}
@@ -153,9 +156,19 @@ func TestWorkloadEnrollmentResumesNativeJournalAndLostIoriReply(t *testing.T) {
 		},
 	}}
 
-	for attempt := range 2 {
-		if _, err := finishReservation(ctx, session, journal, mutationResult{}, nil); !errors.Is(err, ioriclient.ErrAmbiguous) {
-			t.Fatalf("unverified enrollment outcome on attempt %d: %v", attempt+1, err)
+	for attempt, want := range []string{
+		"Iori registration stage=workload phase=enroll-transport http=0 retry=true\n",
+		"Iori registration stage=workload phase=enroll-response http=200 retry=false\n",
+		"Iori registration stage=workload phase=enroll-response http=503 retry=true\n",
+	} {
+		result, err := finishReservation(ctx, session, journal, mutationResult{}, nil)
+		if err == nil || result.operation != nil || (attempt < 2 && !errors.Is(err, ioriclient.ErrAmbiguous)) {
+			t.Fatalf("partial registration was misreported on attempt %d: %v", attempt+1, err)
+		}
+		var diagnostic bytes.Buffer
+		reportNativeRegistrationFailure(&diagnostic, result.meta, err)
+		if diagnostic.String() != want {
+			t.Fatalf("unsafe or inaccurate recovery instructions: %q", diagnostic.String())
 		}
 		if progress := journal.Record().NativeRegistration.WorkloadIdentity; progress.EnrollmentOperationID != "" {
 			t.Fatalf("saved an unverified Iori operation: %+v", progress)
@@ -170,7 +183,7 @@ func TestWorkloadEnrollmentResumesNativeJournalAndLostIoriReply(t *testing.T) {
 		}
 		reopen()
 	}
-	if attempts.Load() != 3 || native.accounts != 1 || native.keys != 1 || native.keyPolls != 1 {
+	if attempts.Load() != 4 || native.accounts != 1 || native.keys != 1 || native.keyPolls != 1 {
 		t.Fatalf("resumption repeated work: enrollment %d account %d key %d key poll %d", attempts.Load(), native.accounts, native.keys, native.keyPolls)
 	}
 	if progress := journal.Record().NativeRegistration.WorkloadIdentity; progress.EnrollmentOperationID != enrollmentID {
