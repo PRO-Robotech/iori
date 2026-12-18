@@ -1,8 +1,8 @@
 # Iori и OpenBao на чистом Kind
 
-## Переход на один релиз в каждом namespace
+## Статус ревизии `e2ef7c2a`
 
-После изменения обработки квоты контроллера и исправления проверок поставки требуется новый прогон на чистом Kind. Используйте версии, образы и команды из одного распакованного архива.
+Пакет v60 собран из `e2ef7c2a4e534a5b17ba680cd5acfb7dd3318dbd`. SHA-256 файла `SHA256SUMS` равен `955bf53af04b2b8face245e82493ad3024ed55349d9308e7a14444eae40a8dca`. Ведомость содержит 576 файлов. Результаты предыдущих установок приведены отдельно. После последней установки разрешена только приёмка.
 
 ## Входы установки
 
@@ -25,13 +25,13 @@
 | Переменная | Репозиторий и digest linux/amd64 |
 |---|---|
 | `IORI_ENVOY_GATEWAY_IMAGE` | `iori/iori-envoy-gateway@sha256:002f05b7b626289908cdeeac46229dd9070d0247bb5274031af0200da238b632` |
-| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:892204edb04c4ce5c9a8ce4f716f4f2fd3d94ac0c868844b47e497af63277941` |
-| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:2fe82ef9642659b480ae1681806a5ef421b501bedd2481bd11ba54474bfe6788` |
-| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:906fb112facac00bed5837fdd976bf94a018a6a5987ed6ad3c4eb91c2ba90245` |
-| `IORI_API_IMAGE` | `iori/iori-api@sha256:92c61b56e19a7b66c911ae67a6bf3700de8d58346c7003b66062069b8e290044` |
-| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:3dd7d41a16a3fdf0404667d35bc931b8b5f3976ae30bd0f2bed68e201babec4e` |
-| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:1a14fcdaf2525ea42e047bb448bcfc0a889ef357f98535bf841eaabef39d2dfd` |
-| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:3fcbe43ce2066ee34fe8064eb474489bafae3969cd826862ea5dea98302a950a` |
+| `IORI_ADAPTER_IMAGE` | `iori/iori-adapter@sha256:a08cf78fe7641115acd96c2eb0db264df1410cf724ed0bd8adc207e59f26b1ef` |
+| `IORI_ADMIN_IMAGE` | `iori/iori-admin@sha256:04ce6e6ba32b9242b077117dc537e2cca759f4f7b1788d7244eb5c813980cd34` |
+| `IORI_CONTROLLER_IMAGE` | `iori/iori-controller@sha256:a03066d2abc8c5e21cf5fbf904f1c0ea5bd2a97cafd7bc305040966bd0aa6f54` |
+| `IORI_API_IMAGE` | `iori/iori-api@sha256:d658a4b46aab2dff6ccabdf8223e4b4a7933fd9528d614b22cdf1f44e07663d1` |
+| `IORI_PROJECTION_IMAGE` | `iori/iori-vault-projection-owner@sha256:75ec016f79c86c0a100ba92009096ee95de067477764cf2eed7b41480eca6f2d` |
+| `IORI_CARRIER_IMAGE` | `iori/iori-launch-init@sha256:8fe9f0c5b8f55d7630c815714cfa4dbd3331d735f901caeaf12c42482f107660` |
+| `IORI_WAL_IMAGE` | `iori/iori-wal-owner@sha256:0503f534d675c7e944e63696a3f2fb9c47c01566805b9066693e4debd1f191a8` |
 | `IORI_PUBLISHER_TOOLING_IMAGE` | `iori/iori-launch-init-publisher-tools@sha256:9175dca89d06299c41885ba7d1c20d6e7038acb91258e98ad6153a341cb38545` |
 | `KANAME_IMAGE` | `iori/kaname@sha256:2dfd5b57be4193df7e5e73632545eab75c3c5ff0718a9f7af9ea5e27b76053ef` |
 
@@ -99,7 +99,7 @@ helm install --create-namespace --wait --timeout 10m iori-observability ../../pl
 helm install --create-namespace --wait --timeout 15m iori-kyverno ../../platform/helm/iori-kyverno-0.2.0.tgz -n prt-kyverno -f ../../platform/kyverno/registry-helper.yaml --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string "kyverno.admissionController.extraInitContainers[0].image=$IORI_ADMIN_IMAGE"
 helm install --create-namespace --wait --timeout 15m kaname ../../platform/helm/iori-kaname-0.2.0.tgz -n prt-kaname --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kaname.image="$KANAME_IMAGE"
 helm install --create-namespace --wait --timeout 10m application-publisher ../../platform/helm/iori-oci-publish-0.2.0.tgz -n prt-oci-publish --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string toolingImage="$IORI_PUBLISHER_TOOLING_IMAGE" --set-string source.registry="$IORI_BOOTSTRAP_REGISTRY" --set-file source.caPEM="$IORI_BOOTSTRAP_REGISTRY_CA"
-helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=2633d7af0a8b6bf965db7d26a6098865988ec194 --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
+helm install --create-namespace --wait --timeout 15m iori ../../platform/helm/iori-0.2.0.tgz -n prt-iori --wait-for-jobs --set-string adapterImage="$IORI_ADAPTER_IMAGE" --set-string kindApplication.sourceRevision=e2ef7c2a4e534a5b17ba680cd5acfb7dd3318dbd --set-string kindApplication.images.api="$IORI_API_IMAGE" --set-string kindApplication.images.controller="$IORI_CONTROLLER_IMAGE" --set-string kindApplication.images.adapter="$IORI_ADAPTER_IMAGE" --set-string kindApplication.images.admin="$IORI_ADMIN_IMAGE" --set-string kindApplication.images.projection="$IORI_PROJECTION_IMAGE" --set-string kindApplication.images.carrier="$IORI_CARRIER_IMAGE" --set-string kindApplication.images.wal="$IORI_WAL_IMAGE" --set-string kindApplication.kanameImage="$KANAME_IMAGE"
 ```
 
 У Kaname и издателя образов параметр `--wait-for-jobs` гарантирует, что следующая установка сможет проверить опубликованные идентификаторы и открытые ключи. У Iori он также дожидается завершения начальной настройки. Для OpenBao этот параметр не используется. Его Job авторизации ждёт регистрации OAuth-клиента последним релизом.
