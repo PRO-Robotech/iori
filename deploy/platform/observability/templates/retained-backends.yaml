@@ -1,0 +1,51 @@
+{{- $owner := dict "meta.helm.sh/release-name" .Release.Name "meta.helm.sh/release-namespace" .Release.Namespace -}}
+{{- $rendered := include (print .Template.BasePath "/_observability-backends.tpl") . -}}
+{{- range $document := splitList "\n---\n" (trim $rendered) -}}
+  {{- $desired := fromYaml $document -}}
+  {{- $name := $desired.metadata.name -}}
+  {{- $current := dict -}}
+  {{- if $.Capabilities.APIVersions.Has (printf "%s/%s" $desired.apiVersion $desired.kind) -}}
+    {{- $current = lookup $desired.apiVersion $desired.kind $.Release.Namespace $name | default dict -}}
+  {{- end -}}
+  {{- if $current -}}
+    {{- $metadata := $current.metadata | default dict -}}
+    {{- $annotations := $metadata.annotations | default dict -}}
+    {{- if not (and (eq $current.apiVersion $desired.apiVersion) (eq $current.kind $desired.kind)
+                    (eq $metadata.namespace $.Release.Namespace) (eq $metadata.name $name)
+                    $metadata.uid $metadata.resourceVersion (not $metadata.deletionTimestamp) (empty $metadata.ownerReferences)
+                    (eq (dig "labels" "app.kubernetes.io/managed-by" "" $metadata) "Helm")
+                    (eq (get $annotations "meta.helm.sh/release-name") $.Release.Name)
+                    (eq (get $annotations "meta.helm.sh/release-namespace") $.Release.Namespace)
+                    (eq (get $annotations "helm.sh/resource-policy") "keep")
+                    (eq (mustToJson $current.spec) (mustToJson $desired.spec))) -}}
+      {{- fail (printf "cannot reuse retained %s %s/%s with different ownership or spec" $desired.kind $.Release.Namespace $name) -}}
+    {{- end -}}
+  {{- else -}}
+    {{- /* Set a hook deletion policy explicitly to prevent Helm's default before-hook-creation deletion. */ -}}
+    {{- $_ := set $desired.metadata "annotations" (merge (dict "helm.sh/hook" "post-install" "helm.sh/hook-delete-policy" "hook-failed" "helm.sh/resource-policy" "keep") $owner) }}
+    {{- $_ := set $desired.metadata "labels" (dict "app.kubernetes.io/managed-by" "Helm") }}
+---
+{{ toYaml $desired }}
+  {{- end -}}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "iori.observability.name" . }}-retained-backends
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ include "iori.observability.name" . | quote }}
+      app.kubernetes.io/component: monitoring
+      app.kubernetes.io/part-of: iori-observability
+      managed-by: vm-operator
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: [vlsingle, vmsingle]
+  policyTypes: [Ingress]
+  ingress: []

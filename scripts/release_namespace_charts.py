@@ -133,6 +133,7 @@ def members(source, item):
                 add("files/kind/sql/" + key + ".sql", source / "deploy/postgresql" / filename)
             add("files/kind/database.yaml", source / VENDOR.parent / "iori-postgres.yaml")
         else:
+            put("templates/_observability-backends.tpl", files.pop("templates/backends.yaml"))
             tree(app / "config", "config")
 
     if item.domain not in ("cert-manager", "openbao"):

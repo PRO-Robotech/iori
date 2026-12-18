@@ -25,6 +25,12 @@ victoria-metrics-operator:
     enabled: false
   extraArgs:
     webhook.enable: true
+  probe:
+    startup:
+      tcpSocket:
+        port: webhook
+      periodSeconds: 2
+      failureThreshold: 90
   extraVolumes:
     - name: cert
       secret:
@@ -34,59 +40,6 @@ victoria-metrics-operator:
     - name: cert
       mountPath: /tmp/k8s-webhook-server/serving-certs
       readOnly: true
-  extraObjects:
-    - |
-      {{- $webhooks := .Values.admissionWebhooks }}
-      {{- $ctx := dict "helm" . "extraLabels" .Values.extraLabels "kindOverride" "vmoperator" }}
-      {{- $fullname := include "vm.plain.fullname" $ctx }}
-      {{- $namespace := include "vm.namespace" $ctx }}
-      {{- $certificate := printf "%s/tls-victoria-operator-webhook-server" $namespace }}
-      {{- $annotations := dict "cert-manager.io/inject-ca-from" $certificate "certmanager.k8s.io/inject-ca-from" $certificate }}
-      {{- $_ := set $ctx "extraAnnotations" (mergeOverwrite $annotations ($webhooks.certManager.annotations | default dict) ($webhooks.annotations | default dict)) }}
-      {{- $selector := fromYaml (include "vm.selectorLabels" (dict "helm" . "kindOverride" "vmoperator")) }}
-      {{- $disabledFor := $webhooks.disabledFor | default list }}
-      apiVersion: admissionregistration.k8s.io/v1
-      kind: ValidatingWebhookConfiguration
-      metadata:
-        name: {{ $fullname }}-admission
-        annotations: {{ include "vm.annotations" $ctx | nindent 4 }}
-        labels: {{ include "vm.labels" $ctx | nindent 4 }}
-      webhooks:
-      {{- range $document := .Files.Get "crd.yaml" | splitList "---" }}
-      {{- $crd := fromYaml $document }}
-      {{- $name := $crd.spec.names.singular }}
-      {{- if not (has $name $disabledFor) }}
-      {{- range $version := $crd.spec.versions }}
-        - name: {{ $crd.metadata.name | quote }}
-          clientConfig:
-            service:
-              namespace: {{ $namespace }}
-              name: {{ $fullname }}
-              path: /validate-operator-victoriametrics-com-{{ $version.name }}-{{ $name }}
-              port: {{ $.Values.service.webhookPort }}
-          failurePolicy: {{ $webhooks.policy }}
-          admissionReviewVersions:
-            - v1
-          sideEffects: None
-          objectSelector:
-            matchExpressions:
-              - key: app.kubernetes.io/name
-                operator: NotIn
-                values:
-                  - {{ index $selector "app.kubernetes.io/name" | quote }}
-          rules:
-            - apiGroups:
-                - {{ $crd.spec.group }}
-              apiVersions:
-                - {{ $version.name }}
-              operations:
-                - CREATE
-                - UPDATE
-              resources:
-                - {{ $crd.spec.names.plural }}
-      {{- end }}
-      {{- end }}
-      {{- end }}
   resources:
     requests:
       cpu: 80m

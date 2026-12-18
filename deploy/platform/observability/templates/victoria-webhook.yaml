@@ -1,0 +1,48 @@
+{{- $operator := index .Subcharts "victoria-metrics-operator" -}}
+{{- $webhooks := $operator.Values.admissionWebhooks -}}
+{{- $ctx := dict "helm" $operator "extraLabels" $operator.Values.extraLabels "kindOverride" "vmoperator" -}}
+{{- $fullname := include "vm.plain.fullname" $ctx -}}
+{{- $namespace := include "vm.namespace" $ctx -}}
+{{- $certificate := printf "%s/tls-victoria-operator-webhook-server" $namespace -}}
+{{- $annotations := dict "cert-manager.io/inject-ca-from" $certificate "certmanager.k8s.io/inject-ca-from" $certificate -}}
+{{- $_ := set $ctx "extraAnnotations" (mergeOverwrite (dict) ($webhooks.certManager.annotations | default dict) ($webhooks.annotations | default dict) $annotations) -}}
+{{- $selector := fromYaml (include "vm.selectorLabels" (dict "helm" $operator "kindOverride" "vmoperator")) -}}
+{{- $disabledFor := $webhooks.disabledFor | default list -}}
+{{- $pki := include "iori.platform.pki" . | mustFromJson -}}
+{{- $ca := get $pki "victoria-webhook.ca.crt" | b64enc -}}
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: {{ $fullname }}-admission
+  annotations: {{ include "vm.annotations" $ctx | nindent 4 }}
+  labels: {{ include "vm.labels" $ctx | nindent 4 }}
+webhooks:
+{{- range $document := $operator.Files.Get "crd.yaml" | splitList "---" }}
+{{- $crd := fromYaml $document }}
+{{- $name := $crd.spec.names.singular }}
+{{- if not (has $name $disabledFor) }}
+{{- range $version := $crd.spec.versions }}
+  - name: {{ $crd.metadata.name | quote }}
+    clientConfig:
+      caBundle: {{ $ca | quote }}
+      service:
+        namespace: {{ $namespace }}
+        name: {{ $fullname }}
+        path: /validate-operator-victoriametrics-com-{{ $version.name }}-{{ $name }}
+        port: {{ $operator.Values.service.webhookPort }}
+    failurePolicy: Fail
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    objectSelector:
+      matchExpressions:
+        - key: app.kubernetes.io/name
+          operator: NotIn
+          values: [{{ index $selector "app.kubernetes.io/name" | quote }}]
+    rules:
+      - apiGroups: [{{ $crd.spec.group | quote }}]
+        apiVersions: [{{ $version.name | quote }}]
+        operations: [CREATE, UPDATE]
+        resources: [{{ $crd.spec.names.plural | quote }}]
+{{- end }}
+{{- end }}
+{{- end }}
