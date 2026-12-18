@@ -329,7 +329,7 @@ data:
         omitted = {name for name in inventory if name.startswith(("d5-", "iori-postgres-db-order-"))}
         omitted.update(("controller-owner-control", "controller-plan-owner", "iori-postgres-vault-projection-proof"))
         roles = sorted(inventory.keys() - omitted)
-        self.assertEqual(len(roles), 33)
+        self.assertEqual(len(roles), 36)
         identities = [f"bao-{role}" for role in roles]
         certificates = {name: doc["spec"]["secretName"] for (kind, name), doc in docs.items() if kind == "Certificate"}
         self.assertEqual(set(certificates), {inventory[role]["certificateName"] for role in roles})
@@ -375,7 +375,7 @@ data:
         self.assertNotIn(("Certificate", "tls-kaname-bootstrap-seeder-client"), kaname)
         self.assertNotIn(("Issuer", "bao-kaname-bootstrap-seeder"), kaname)
         self.assertNotIn(("ServiceAccount", "bao-kaname-bootstrap-seeder"), kaname)
-        self.assertEqual(sum(kind == "Certificate" for kind, _ in kaname), 10)
+        self.assertEqual(sum(kind == "Certificate" for kind, _ in kaname), 9)
 
         for profile in ("full", "iori-base"):
             with self.subTest(profile=profile):
@@ -398,6 +398,39 @@ data:
                     self.assertEqual(certificate["issuerRef"]["name"], f"bao-{role}")
                     issuer = iori["Issuer", f"bao-{role}"]["spec"]["vault"]
                     self.assertEqual(issuer["path"], f"pki-kaname-internal/sign/{role}")
+
+    def test_gateway_certificates_and_kaname_login_trust(self):
+        kaname = self.render("prt-kaname")
+        self.assertNotIn(("Certificate", "tls-envoy-to-kaname-client"), kaname)
+        self.assertNotIn(("Issuer", "bao-kaname-login-edge"), kaname)
+        self.assertNotIn(("ServiceAccount", "bao-kaname-login-edge"), kaname)
+        trust = kaname["ConfigMap", "bao-certificates-trust"]["data"]
+        self.assertEqual(trust["kaname-login-edge.ca.crt"], public_pem("kaname-login-edge.ca.crt"))
+
+        for profile in ("full", "iori-base"):
+            iori = self.render(IORI_NAMESPACE, profile=profile)
+            for role, authority, usage, dns, uri in (
+                ("iori-gateway-server", "backend-servers", "server auth",
+                 "iori-gateway.prt-iori.svc.cluster.local", None),
+                ("iori-gateway-to-kaname-client", "kaname-internal", "client auth",
+                 None, "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway"),
+                ("iori-gateway-to-kaname-login-client", "kaname-login-edge", "client auth",
+                 None, "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"),
+            ):
+                with self.subTest(profile=profile, role=role):
+                    name = f"tls-{role}"
+                    certificate = iori["Certificate", name]
+                    self.assertEqual(certificate["metadata"]["namespace"], IORI_NAMESPACE)
+                    spec = certificate["spec"]
+                    self.assertEqual(spec["secretName"], name)
+                    self.assertEqual(spec["usages"], ["digital signature", usage])
+                    self.assertEqual(spec.get("dnsNames", []), [dns] if dns else [])
+                    self.assertEqual(spec.get("uris", []), [uri] if uri else [])
+                    identity = f"bao-{role}"
+                    self.assertEqual(spec["issuerRef"]["name"], identity)
+                    issuer = iori["Issuer", identity]["spec"]["vault"]
+                    self.assertEqual(issuer["path"], f"pki-{authority}/sign/{role}")
+                    self.assertEqual(issuer["auth"]["kubernetes"]["role"], identity)
 
     def test_remote_controller_peers_have_separate_issuers_and_identities(self):
         docs = self.render(IORI_NAMESPACE)

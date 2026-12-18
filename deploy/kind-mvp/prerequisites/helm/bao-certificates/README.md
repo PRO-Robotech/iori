@@ -37,8 +37,9 @@ CA подставляет cert-manager по имени Certificate.
 
 В `prt-iori` для базового профиля Kind используется
 `--set-string certificateProfile=iori-base` при первой установке. Профиль выдаёт
-33 сертификата для конфигурации с локальным планированием и проверкой проекции
-через `iori-proxy`. Job сверяет SHA-256 списка ролей Helm со своим списком и
+36 сертификатов для конфигурации с прикладным API Gateway, локальным
+планированием и проверкой проекции через `iori-proxy`. Job сверяет
+SHA-256 списка ролей Helm со своим списком и
 проверяет корень, CA и сертификат каждой роли перед публикацией двух наборов
 пинов Iori. Профиль `full` используется по умолчанию и добавляет сертификаты
 D5, удалённых владельцев контроллера и выделенного PostgreSQL-клиента проверки
@@ -50,6 +51,17 @@ D5, удалённых владельцев контроллера и выдел
 поля `authority` нужной клиентской роли. Получатель также проверяет URI клиента.
 Общий `root.crt` подтверждает происхождение цепочки. Клиентский пул каждого
 слушателя ограничен разрешёнными промежуточными CA.
+
+Профили `iori-base` и `full` выпускают три сертификата шлюза в `prt-iori`.
+
+| Certificate и Secret | CA | SAN |
+|---|---|---|
+| `tls-iori-gateway-server` | `backend-servers` | `iori-gateway.prt-iori.svc.cluster.local` |
+| `tls-iori-gateway-to-kaname-client` | `kaname-internal` | `spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway` |
+| `tls-iori-gateway-to-kaname-login-client` | `kaname-login-edge` | `spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway` |
+
+Слушатель входа Kaname распознаёт существующий URI `kacho-api-gateway`.
+CA `kaname-login-edge` публикуется через `peerTrust` в `prt-kaname`.
 
 Для выпуска OAuth-клиентов используется единственный
 `prt-iori/tls-iori-oauth-bootstrap-to-kaname-client` с URI

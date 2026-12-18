@@ -37,6 +37,7 @@ PROXY = (
     ("iori-workload-observer.prt-iori.svc.cluster.local", 17443),
     ("iori-workload-readback.prt-iori.svc.cluster.local", 18443),
 )
+GATEWAY = (("iori-gateway.prt-iori.svc.cluster.local", 8443),)
 
 
 def pod(name, *, ready=True, phase="Running"):
@@ -50,16 +51,18 @@ class ListenerTest(unittest.TestCase):
     def setUp(self):
         self.api_pods = [pod("api-b"), pod("api-a")]
         self.proxy_pods = [pod("proxy-a")]
+        self.gateway_pods = [pod("gateway-b"), pod("gateway-a")]
         self.api_leaf = b"issued-api-der"
         self.proxy_leaf = b"issued-proxy-der"
+        self.gateway_leaf = b"issued-gateway-der"
         self.leaves = {
             (NAMESPACE, "tls-iori-api-server"): mock.Mock(public_bytes=mock.Mock(return_value=self.api_leaf)),
             (NAMESPACE, "tls-iori-proxy-server"): mock.Mock(public_bytes=mock.Mock(return_value=self.proxy_leaf)),
+            (NAMESPACE, "tls-iori-gateway-server"): mock.Mock(public_bytes=mock.Mock(return_value=self.gateway_leaf)),
         }
         self.root = mock.Mock(public_bytes=mock.Mock(return_value=b"root-pem"))
-        self.read = mock.Mock(side_effect=lambda *args: {
-            "items": self.api_pods if args[-1].endswith("=iori-api") else self.proxy_pods,
-        })
+        pods = {"iori-api": self.api_pods, "iori-proxy": self.proxy_pods, "iori-gateway": self.gateway_pods}
+        self.read = mock.Mock(side_effect=lambda *args: {"items": pods[args[-1].rsplit("=", 1)[1]]})
         self.context = self.enterContext(mock.patch.object(PKI.ssl, "SSLContext")).return_value
         self.connect = self.enterContext(mock.patch.object(PKI.socket, "create_connection"))
         self.forward = self.enterContext(mock.patch.object(PKI, "forward_pod_ports"))
@@ -71,7 +74,7 @@ class ListenerTest(unittest.TestCase):
         self.log = self.enterContext(redirect_stdout(io.StringIO()))
 
     def forward_ports(self, kube, name, remote_ports):
-        base_port = {"api-a": 20000, "api-b": 30000, "proxy-a": 40000}[name]
+        base_port = {"api-a": 20000, "api-b": 30000, "proxy-a": 40000, "gateway-a": 50000, "gateway-b": 60000}[name]
         ports = {remote: base_port + index for index, remote in enumerate(remote_ports)}
         self.local_ports.update({local: (name, remote) for remote, local in ports.items()})
         return nullcontext(ports)
@@ -80,7 +83,7 @@ class ListenerTest(unittest.TestCase):
         if tcp == self.wrong_leaf_at:
             presented = b"another-issued-leaf-der"
         else:
-            presented = self.proxy_leaf if tcp[0] == "proxy-a" else self.api_leaf
+            presented = {"api": self.api_leaf, "proxy": self.proxy_leaf, "gateway": self.gateway_leaf}[tcp[0].split("-", 1)[0]]
         conn = mock.Mock(version=mock.Mock(return_value="TLSv1.3"))
         conn.getpeercert = mock.Mock(return_value=presented)
         return nullcontext(conn)
@@ -93,15 +96,16 @@ class ListenerTest(unittest.TestCase):
         self.read.assert_has_calls([
             mock.call("pods", "-n", NAMESPACE, "-l",
                       f"app.kubernetes.io/name={component},app.kubernetes.io/instance={component}")
-            for component in ("iori-api", "iori-proxy")
+            for component in ("iori-api", "iori-proxy", "iori-gateway")
         ])
+        pods = (("api-a", API), ("api-b", API), ("proxy-a", PROXY), ("gateway-a", GATEWAY), ("gateway-b", GATEWAY))
         self.assertEqual(self.forward.call_args_list, [
             mock.call(KUBE, name, tuple(remote for _, remote in listeners))
-            for name, listeners in (("api-a", API), ("api-b", API), ("proxy-a", PROXY))
+            for name, listeners in pods
         ])
         self.assertEqual(self.context.wrap_socket.call_args_list, [
             mock.call((name, remote), server_hostname=dns)
-            for name, listeners in (("api-a", API), ("api-b", API), ("proxy-a", PROXY))
+            for name, listeners in pods
             for dns, remote in listeners
         ])
         self.assertEqual(self.connect.call_args_list, [
@@ -114,13 +118,19 @@ class ListenerTest(unittest.TestCase):
         self.assertEqual(self.context.minimum_version, ssl.TLSVersion.TLSv1_3)
         self.assertEqual(self.context.maximum_version, ssl.TLSVersion.TLSv1_3)
         self.assertIs(self.context.hostname_checks_common_name, False)
-        self.assertIn("PASS 17 Iori pod TLS listeners", self.log.getvalue())
+        self.assertIn("PASS 19 Iori pod TLS listeners", self.log.getvalue())
 
     def test_rejects_different_leaf_on_second_api_pod(self):
         self.wrong_leaf_at = ("api-b", 9443)
         with self.assertRaisesRegex(FAILURE, r"api-b iori-api-private.*:9443: expected the issued tls-iori-api-server"):
             self.run_probe()
-        self.assertNotIn("PASS 17", self.log.getvalue())
+        self.assertNotIn("PASS 19", self.log.getvalue())
+
+    def test_rejects_different_leaf_on_second_gateway_pod(self):
+        self.wrong_leaf_at = ("gateway-b", 8443)
+        with self.assertRaisesRegex(FAILURE, r"gateway-b iori-gateway.*:8443: expected the issued tls-iori-gateway-server"):
+            self.run_probe()
+        self.assertNotIn("PASS 19", self.log.getvalue())
 
     def test_rejects_extra_api_pod_even_if_it_is_unready(self):
         self.api_pods.append(pod("api-c", ready=False))
@@ -150,7 +160,7 @@ class ListenerTest(unittest.TestCase):
             self.run_probe()
         self.assertEqual(self.connect.call_count, 17)
         self.assertEqual(self.context.wrap_socket.call_count, 16)
-        self.assertNotIn("PASS 17", self.log.getvalue())
+        self.assertNotIn("PASS 19", self.log.getvalue())
 
 
 class PortForwardTest(unittest.TestCase):

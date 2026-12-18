@@ -289,8 +289,9 @@ class CertificateInventoryTest(unittest.TestCase):
     def test_system_inventory_has_one_extra_server_pair_in_prt_openbao(self):
         system = acceptance.verify_installed_certificates(self.items)
         leaves = [obj for obj in system if obj["kind"] == "Certificate"]
-        self.assertEqual(len(leaves), 59)
-        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 33)
+        self.assertEqual(len(leaves), 61)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-iori" for obj in leaves), 36)
+        self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-kaname" for obj in leaves), 9)
         self.assertEqual(sum(obj["metadata"]["namespace"] == "prt-openbao" for obj in leaves), 4)
         name = "tls-iori-managed-https-issuer-server"
         leaf, = (obj for obj in leaves if obj["metadata"]["name"] == name)
@@ -299,6 +300,30 @@ class CertificateInventoryTest(unittest.TestCase):
         self.assertEqual(leaf["spec"]["usages"], ["digital signature", "server auth"])
         self.assertEqual(leaf["spec"]["dnsNames"], ["iori-managed-https-issuer-owner.prt-openbao.svc.cluster.local"])
         self.assertEqual(leaf["spec"]["uris"], ["spiffe://iori-kind.local/owners/iori-managed-https-issuer"])
+
+    def test_gateway_roles_are_issued_in_prt_iori(self):
+        installed = {(obj["kind"], obj["metadata"]["namespace"], obj["metadata"]["name"]): obj["spec"]
+                     for obj in acceptance.verify_installed_certificates(self.items)}
+        self.assertNotIn(("Certificate", "prt-kaname", "tls-envoy-to-kaname-client"), installed)
+        self.assertNotIn(("Issuer", "prt-kaname", "bao-kaname-login-edge"), installed)
+        for role, authority, usage, field, san in (
+            ("iori-gateway-server", "backend-servers", "server auth", "dnsNames",
+             "iori-gateway.prt-iori.svc.cluster.local"),
+            ("iori-gateway-to-kaname-client", "kaname-internal", "client auth", "uris",
+             "spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway"),
+            ("iori-gateway-to-kaname-login-client", "kaname-login-edge", "client auth", "uris",
+             "spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway"),
+        ):
+            with self.subTest(role=role):
+                name = f"tls-{role}"
+                issuer = f"bao-{role}"
+                spec = installed["Certificate", "prt-iori", name]
+                self.assertEqual(spec["secretName"], name)
+                self.assertEqual(spec["issuerRef"]["name"], issuer)
+                self.assertEqual(spec["usages"], ["digital signature", usage])
+                self.assertEqual(spec[field], [san])
+                self.assertEqual(installed["Issuer", "prt-iori", issuer]["vault"]["path"],
+                                 f"pki-{authority}/sign/{role}")
 
     def test_separates_only_the_exact_expected_managed_pair(self):
         target, documents, pair = managed_https_profile()

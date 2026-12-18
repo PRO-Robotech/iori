@@ -191,6 +191,12 @@ prt-iori:
         - iori-api.prt-iori.svc.cluster.local
       uris:
         - spiffe://iori-kind.local/owners/iori-api
+    iori-gateway-server:
+      certificateName: tls-iori-gateway-server
+      authority: backend-servers
+      usage: server auth
+      dnsNames:
+        - iori-gateway.prt-iori.svc.cluster.local
     iori-proxy-server:
       certificateName: tls-iori-proxy-server
       authority: backend-servers
@@ -444,6 +450,18 @@ prt-iori:
       usage: client auth
       uris:
         - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-proxy-edge
+    iori-gateway-to-kaname-client:
+      certificateName: tls-iori-gateway-to-kaname-client
+      authority: kaname-internal
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-iori/sa/kacho-iori-gateway
+    iori-gateway-to-kaname-login-client:
+      certificateName: tls-iori-gateway-to-kaname-login-client
+      authority: kaname-login-edge
+      usage: client auth
+      uris:
+        - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
     application-publisher-client:
       certificateName: tls-iori-api-to-application-publisher-client
       authority: application-publisher-client
@@ -509,12 +527,6 @@ prt-kaname:
         - kaname.prt-kaname.svc.cluster.local
       uris:
         - spiffe://kaname.local/ns/prt-kaname/sa/kaname
-    kaname-login-edge:
-      certificateName: tls-envoy-to-kaname-client
-      authority: kaname-login-edge
-      usage: client auth
-      uris:
-        - spiffe://kaname.local/ns/prt-kaname/sa/kacho-api-gateway
     kaname-bootstrap-signer:
       certificateName: tls-kaname-bootstrap-signer
       authority: kaname-bootstrap-signer
@@ -536,6 +548,7 @@ prt-kaname:
         - kaname-mailbox.prt-kaname.svc.cluster.local
   peerTrust:
     - openbao-server
+    - kaname-login-edge
 prt-openbao:
   certificates:
     openbao-server:

@@ -64,6 +64,9 @@ IORI_LISTENERS = (
         ("iori-workload-observer.prt-iori.svc.cluster.local", 17443),
         ("iori-workload-readback.prt-iori.svc.cluster.local", 18443),
     )),
+    ("iori-gateway", 2, (
+        ("iori-gateway.prt-iori.svc.cluster.local", 8443),
+    )),
 )
 POD_FORWARD_READY = re.compile(rb"(?m)^Forwarding from 127\.0\.0\.1:([0-9]+) -> ([0-9]+)\r?\n")
 
@@ -164,8 +167,8 @@ def verify(objects, requests, public, managed=None):
     leaves[INITIAL_SERVER].verify_directly_issued_by(leaves[BOOTSTRAP])
     require(len(authorities) == len(set(authorities.values())) == 24 and
             not key_set.intersection(authorities.values()), "intermediate key reuse or unexpected issuer count")
-    require(count == {"client": 31, "server": 17, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
-    print("PASS 59 signed requests, 59 distinct keys, 24 intermediates, 57 OpenBao leaves and 2 bootstrap certificates")
+    require(count == {"client": 32, "server": 18, "peer": 3, "signer": 7, "ca": 1}, "unexpected certificate roles")
+    print("PASS 61 signed requests, 61 distinct keys, 24 intermediates, 59 OpenBao leaves and 2 bootstrap certificates")
     return leaves, root
 
 

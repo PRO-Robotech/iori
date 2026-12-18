@@ -932,7 +932,7 @@ def web_spec(image, *, updated=False):
 
 # Pin the public names, peers and signing roles. The local test derives this
 # digest from both packaged inventories. Installed acceptance needs no YAML parser.
-CERTIFICATE_BINDINGS_SHA256 = "99528e9cdbe3fe9229829d9312b2b9f22f7ff622ea0e60ace06809d2b72f6a32"
+CERTIFICATE_BINDINGS_SHA256 = "44869578899299be885908c1979a2e9d2248df6ff2099fb6c83364e3e770c63f"
 
 
 def certificate_bindings_digest(items):
@@ -1410,7 +1410,7 @@ def verify_managed_https_issuance(certificate, issued, requester):
 
 
 def verify_installed_certificates(items, managed=None):
-    counts = {"prt-iori": 33, "prt-kaname": 10, "prt-openbao": 4, "prt-envoy": 4,
+    counts = {"prt-iori": 36, "prt-kaname": 9, "prt-openbao": 4, "prt-envoy": 4,
               "prt-cnpg": 1, "prt-zot": 2, "prt-oci-publish": 2, "prt-observability": 1, "prt-kyverno": 2}
     issuers, references, leaves, outputs = set(), set(), set(), set()
     system, dynamic = [], []
@@ -1449,9 +1449,9 @@ def verify_installed_certificates(items, managed=None):
             require((ns, name) == ("prt-openbao", "tls-openbao-bootstrap-ca"), "unexpected certificate authority")
             role = "ca"
         require(name.startswith("tls-") and name.endswith("-" + role), f"{ns}/{name} differs from its certificate usage")
-    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 59 and issuers == references,
+    require(not any(counts.values()) and len(leaves) == len(outputs) == len(issuers) == 61 and issuers == references,
             "unexpected certificate, output or issuer inventory")
-    require(len(system) == 118 and certificate_bindings_digest(system) == CERTIFICATE_BINDINGS_SHA256,
+    require(len(system) == 2 * len(leaves) and certificate_bindings_digest(system) == CERTIFICATE_BINDINGS_SHA256,
             "installed certificate identities, signing roles or output names differ from the Kind package")
     if managed:
         verify_managed_https_certificates(dynamic, managed)
@@ -1931,7 +1931,7 @@ class Acceptance:
         print("PASS OpenBao Kind acceptance", flush=True)
 
     def verify_certificate_inventory(self, managed_https_routes):
-        self.phase("verify 59 ready certificates and issuers, including 33 in prt-iori")
+        self.phase("verify 61 ready certificates and issuers, including 36 in prt-iori and 9 in prt-kaname")
         certificates = self.read_kube("get", "certificates.cert-manager.io,issuers.cert-manager.io", "-A")["items"]
         if managed_https_routes:
             managed = expected_managed_https_certificates(lambda *args: self.read_kube("get", *args), managed_https_routes)

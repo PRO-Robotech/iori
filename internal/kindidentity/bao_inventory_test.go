@@ -115,8 +115,8 @@ func TestBaoChartMatchesIoriBaseVerificationRoles(t *testing.T) {
 	if err := yaml.Unmarshal(raw, &names); err != nil {
 		t.Fatal(err)
 	}
-	if len(names) != 33 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
-		t.Fatal("expected the same 33 sorted certificate roles in Helm and Go")
+	if len(names) != 36 || !slices.Equal(names, ioriBaseCertificateRoles[:]) {
+		t.Fatal("expected the same 36 sorted certificate roles in Helm and Go")
 	}
 	checksum := digest([]byte(strings.Join(names, "\n")))
 	if _, err := baoCertificateVerificationRoles("prt-iori", ioriBaseCertificateProfile, checksum); err != nil {

@@ -9,6 +9,9 @@
 - iori-api-to-proxy-client
 - iori-controller-to-postgres-client
 - iori-controller-to-proxy-client
+- iori-gateway-server
+- iori-gateway-to-kaname-client
+- iori-gateway-to-kaname-login-client
 - iori-oauth-mint
 - iori-postgres-api
 - iori-postgres-migrate
