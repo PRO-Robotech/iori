@@ -27,6 +27,7 @@ import (
 type NativeDatabaseOrderRuntime struct {
 	Owner            dborderbridge.NativeOwnerConfig
 	Admission        ControllerListener
+	OrderAdmission   *ownerhttp.Config // The separate signer for durable order admission.
 	Provider         *NativeDatabaseProviderRuntime
 	GuardConfigFile  string // Trusted writer guard configuration, or supply Owner.CNPG.Guard.
 	PollInterval     time.Duration
@@ -41,6 +42,9 @@ type NativeDatabaseOrderRuntime struct {
 func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrderRuntime) error {
 	if config.PollInterval <= 0 || config.DiscoveryTimeout <= 0 || config.ReconcileTimeout <= 0 {
 		return errors.New("database order owner requires explicit positive polling and operation durations")
+	}
+	if err := config.loadOrderAdmission(); err != nil {
+		return err
 	}
 	if err := config.loadWriterGuard(); err != nil {
 		return err
@@ -91,6 +95,24 @@ func RunNativeDatabaseOrderOwner(ctx context.Context, config NativeDatabaseOrder
 		return nil
 	})
 	return group.Wait()
+}
+
+func (config *NativeDatabaseOrderRuntime) loadOrderAdmission() error {
+	if config.OrderAdmission == nil {
+		if config.Owner.Admission == nil {
+			return errors.New("database order owner requires an enrolled order admission authority")
+		}
+		return nil
+	}
+	if config.Owner.Admission != nil {
+		return errors.New("database order owner received multiple order admission authorities")
+	}
+	client, err := newDatabaseOrderAdmissionClient(config.Owner.Registry.Scope, config.Owner.ControllerID, *config.OrderAdmission)
+	if err != nil {
+		return err
+	}
+	config.Owner.Admission = client
+	return nil
 }
 
 func (config *NativeDatabaseOrderRuntime) loadWriterGuard() error {

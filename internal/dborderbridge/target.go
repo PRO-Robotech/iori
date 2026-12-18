@@ -12,6 +12,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/dborderowner"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/spec"
 	"github.com/PRO-Robotech/iori/internal/store"
 	ioriv1 "github.com/PRO-Robotech/iori/pkg/api/kacho/cloud/iori/v1"
@@ -33,6 +34,12 @@ type SourceOrder struct {
 	SpecRevision           int64
 	SpecDigest             string
 	ProtectedTargetsDigest string
+}
+
+// MatchesAdmission checks that a decision adds only valid admission IDs to the
+// exact candidate. It does not verify the decision's signature or current policy.
+func (s SourceOrder) MatchesAdmission(admission dborderowner.Admission) bool {
+	return s == sourceOrder(admission) && jwsv1.ValidJTI(admission.AttemptID) && jwsv1.ValidJTI(admission.DecisionID)
 }
 
 func sourceOrder(admission dborderowner.Admission) SourceOrder {

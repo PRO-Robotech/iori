@@ -151,7 +151,7 @@ func (c *Coordinator) accept(ctx context.Context, source SourceOrder) (dborderow
 	if err != nil || ctx.Err() != nil {
 		return dborderowner.AcceptedOrder{}, safeError(err)
 	}
-	if sourceOrder(admission) != source || !jwsv1.ValidJTI(admission.AttemptID) || !jwsv1.ValidJTI(admission.DecisionID) || len(proof) == 0 {
+	if !source.MatchesAdmission(admission) || len(proof) == 0 {
 		return dborderowner.AcceptedOrder{}, dborderowner.ErrDenied
 	}
 	closing, err := c.readOrderSource(ctx, source.Key.RequestID)

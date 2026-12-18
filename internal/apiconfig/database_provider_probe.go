@@ -85,7 +85,7 @@ func NewDatabaseProviderProbeClient(scope dborderowner.Scope, profile ownerhttp.
 		}
 		raw, err := client.Post(ctx, body)
 		var result databaseProviderProbeResponse
-		if err != nil || ctx.Err() != nil || !decodeProviderProbePacket(raw, &result) || result.Request != request {
+		if err != nil || ctx.Err() != nil || !decodeDatabaseOwnerPacket(raw, &result) || result.Request != request {
 			return time.Time{}, dborderowner.ErrUnavailable
 		}
 		until := result.ValidUntil
@@ -122,7 +122,7 @@ func databaseProviderProbeListener(config NativeDatabaseProviderRuntime) (*http.
 	}
 	server.TLSConfig.MinVersion = tls.VersionTLS13
 	server.TLSConfig.VerifyConnection = func(state tls.ConnectionState) error {
-		if len(state.VerifiedChains) == 0 || !providerProbeIdentity(config, &state) {
+		if len(state.VerifiedChains) == 0 || !databaseOwnerPeerIdentity(config.PeerURI, config.PeerSPKI, &state) {
 			return errors.New("database provider probe peer differs from the enrolled metadata owner")
 		}
 		return nil
@@ -133,15 +133,15 @@ func databaseProviderProbeListener(config NativeDatabaseProviderRuntime) (*http.
 }
 
 func providerProbePeer(config NativeDatabaseProviderRuntime, state *tls.ConnectionState, now time.Time) bool {
-	return providerProbeIdentity(config, state) && ownerhttp.PeerValidAt(*state, now)
+	return databaseOwnerPeerIdentity(config.PeerURI, config.PeerSPKI, state) && ownerhttp.PeerValidAt(*state, now)
 }
 
-func providerProbeIdentity(config NativeDatabaseProviderRuntime, state *tls.ConnectionState) bool {
+func databaseOwnerPeerIdentity(uri string, pin [sha256.Size]byte, state *tls.ConnectionState) bool {
 	if state == nil || state.Version != tls.VersionTLS13 || len(state.PeerCertificates) == 0 || state.PeerCertificates[0] == nil {
 		return false
 	}
 	leaf := state.PeerCertificates[0]
-	return ownerhttp.MatchesPeerURI(leaf, config.PeerURI) && sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == config.PeerSPKI
+	return ownerhttp.MatchesPeerURI(leaf, uri) && sha256.Sum256(leaf.RawSubjectPublicKeyInfo) == pin
 }
 
 func databaseProviderProbeHandler(config NativeDatabaseProviderRuntime, scope dborderowner.Scope, probe dborderowner.DatabaseProviderProbe) http.Handler {
@@ -169,7 +169,7 @@ func databaseProviderProbeHandler(config NativeDatabaseProviderRuntime, scope db
 		}
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, databaseProviderProbeLimit))
 		var request databaseProviderProbeRequest
-		if err != nil || !decodeProviderProbePacket(raw, &request) || request.Version != 1 || request.Class == "" || len(request.Class) > 64 {
+		if err != nil || !decodeDatabaseOwnerPacket(raw, &request) || request.Version != 1 || request.Class == "" || len(request.Class) > 64 {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -206,7 +206,7 @@ func databaseProviderProbeHandler(config NativeDatabaseProviderRuntime, scope db
 
 // Both endpoints emit the same closed JSON shape. Its exact round trip also
 // rejects added members, duplicate keys and alternate capitalization.
-func decodeProviderProbePacket(raw []byte, into any) bool {
+func decodeDatabaseOwnerPacket(raw []byte, into any) bool {
 	if json.Unmarshal(raw, into) != nil {
 		return false
 	}

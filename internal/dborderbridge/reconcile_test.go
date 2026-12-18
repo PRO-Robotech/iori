@@ -108,46 +108,132 @@ func TestDatabaseOrderRequiresCurrentExactAdmission(t *testing.T) {
 }
 
 func TestAdmitOrderReturnsConfirmedAdmissionWithoutEffects(t *testing.T) {
-	for _, scenario := range []string{"confirmed", "lost WAL confirmation"} {
+	for _, scenario := range []string{"confirmed", "lost WAL confirmation", "revoked before confirmation"} {
 		t.Run(scenario, func(t *testing.T) {
 			bridge, f := newBridgeFixture(t)
-			settings := dborderproof.Settings{Scope: f.scope, Audience: "database-owner", ControllerSubjectID: "service_account:" + f.controller,
-				CNPGWriter:    dborderproof.Principal{Name: "system:serviceaccount:db-infra:writer", UID: f.resources.DatabaseUID},
-				BindingWriter: dborderproof.Principal{Name: "broker", UID: f.resources.RuntimeRoleUID},
-				ClusterID:     bridge.config.ClusterID, NamespaceUID: bridge.config.NamespaceUID, Vault: bridge.config.Vault}
-			key := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
-			checks := dborderproof.Checks{Admission: func(context.Context, dborderowner.Admission) (bool, time.Time, error) {
-				return true, time.Now().Add(15 * time.Second), nil
-			}}
-			signer, err := dborderproof.NewSigner(settings, dborderproof.AdmissionRole,
-				dborderproof.SigningKey{Issuer: "provider", KeyID: "admission", PrivateKey: key}, checks)
+			cfg, reader := nativeAdmissionFixture(bridge, f)
+			signer, err := NewNativeAdmissionAuthority(cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
-			verifier, err := dborderproof.NewVerifier(settings, map[dborderproof.Role]dborderproof.VerificationKey{
-				dborderproof.AdmissionRole: {Issuer: "provider", KeyID: "admission", PublicKey: key.Public().(ed25519.PublicKey)},
+			checks := dborderproof.Checks{Admission: func(context.Context, dborderowner.Admission) (bool, time.Time, error) {
+				return scenario != "revoked before confirmation", time.Now().Add(15 * time.Second), nil
+			}}
+			verifier, err := dborderproof.NewVerifier(cfg.Settings, map[dborderproof.Role]dborderproof.VerificationKey{
+				dborderproof.AdmissionRole: {Issuer: cfg.Key.Issuer, KeyID: cfg.Key.KeyID, PublicKey: cfg.Key.PrivateKey.Public().(ed25519.PublicKey)},
 			}, checks)
 			if err != nil {
 				t.Fatal(err)
 			}
-			f.admissionSigner, f.admissionVerifier = signer, verifier
-			if scenario == "lost WAL confirmation" {
+			bridge.config.Admission, f.admissionVerifier = signer, verifier
+			switch scenario {
+			case "lost WAL confirmation":
 				f.loseWrite = "accept"
 				f.admitOrder(t, bridge, dborderowner.ErrUnavailable)
-			} else if accepted := f.admitOrder(t, bridge, nil); accepted != f.order.Accepted || accepted.DecisionID != bridgeDecision {
-				t.Fatalf("unexpected confirmed admission: %+v", accepted)
+			case "revoked before confirmation":
+				f.admitOrder(t, bridge, dborderowner.ErrDenied)
+				if f.order != (dborderowner.Order{}) {
+					t.Fatalf("revoked admission reached the durable registry: %+v", f.order)
+				}
+				f.assertCalls(t, "target", "find", "target", "accept")
+				reader.assertCalls(t, "target")
+				return
+			default:
+				if accepted := f.admitOrder(t, bridge, nil); accepted != f.order.Accepted ||
+					accepted.DecisionID == "" || accepted.AttemptID == "" || accepted.AttemptID == accepted.DecisionID {
+					t.Fatalf("unexpected confirmed admission: %+v", accepted)
+				}
 			}
-			f.assertCalls(t, "target", "find", "admit", "target", "accept")
+			f.assertCalls(t, "target", "find", "target", "accept")
+			reader.assertCalls(t, "target")
 
 			f.findErr = dborderowner.ErrUnavailable
 			f.admitOrder(t, bridge, dborderowner.ErrUnavailable)
 			f.assertCalls(t, "target", "find")
 			f.findErr = nil
-			if replay := f.admitOrder(t, bridge, nil); replay != f.order.Accepted || replay.AttemptID != bridgeAttempt {
+			if replay := f.admitOrder(t, bridge, nil); replay != f.order.Accepted {
 				t.Fatalf("replay did not return the original WAL-confirmed admission: %+v", replay)
 			}
 			f.assertCalls(t, "target", "find")
+			reader.assertCalls(t)
 		})
+	}
+}
+
+func nativeAdmissionFixture(bridge *Coordinator, writer *bridgeFixture) (NativeAdmissionConfig, *bridgeFixture) {
+	reader := *writer
+	reader.target = proto.CloneOf(writer.target)
+	reader.calls = nil
+	return NativeAdmissionConfig{
+		Targets: &reader,
+		Settings: dborderproof.Settings{Scope: writer.scope, Audience: "database-owner", ControllerSubjectID: "service_account:" + writer.controller,
+			CNPGWriter:    dborderproof.Principal{Name: "system:serviceaccount:db-infra:writer", UID: writer.resources.DatabaseUID},
+			BindingWriter: dborderproof.Principal{Name: "broker", UID: writer.resources.RuntimeRoleUID},
+			ClusterID:     bridge.config.ClusterID, NamespaceUID: bridge.config.NamespaceUID, Vault: bridge.config.Vault},
+		Key: dborderproof.SigningKey{Issuer: "provider", KeyID: "admission", PrivateKey: ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))},
+		Authorize: func(context.Context, dborderowner.Admission) (bool, time.Time, error) {
+			return true, time.Now().Add(15 * time.Second), nil
+		},
+	}, &reader
+}
+
+func TestNativeAdmissionRejectsUnapprovedOrStaleOrder(t *testing.T) {
+	cases := []struct {
+		name  string
+		alter func(*NativeAdmissionConfig, *bridgeFixture, *SourceOrder)
+		want  error
+	}{
+		{name: "foreign scope", alter: func(_ *NativeAdmissionConfig, _ *bridgeFixture, s *SourceOrder) {
+			s.Key.Scope.Address.ProjectID = "foreign-project"
+		}, want: dborderowner.ErrDenied},
+		{name: "foreign controller", alter: func(_ *NativeAdmissionConfig, _ *bridgeFixture, s *SourceOrder) {
+			s.ControllerSubjectID = "service_account:foreign"
+		}, want: dborderowner.ErrDenied},
+		{name: "stale assignment", alter: func(_ *NativeAdmissionConfig, reader *bridgeFixture, _ *SourceOrder) {
+			reader.target.Target.Generation++
+		}, want: dborderowner.ErrDenied},
+		{name: "different declaration digest", alter: func(_ *NativeAdmissionConfig, _ *bridgeFixture, s *SourceOrder) {
+			s.SpecDigest = bridgeDigest
+		}, want: dborderowner.ErrDenied},
+		{name: "target withheld", alter: func(_ *NativeAdmissionConfig, reader *bridgeFixture, _ *SourceOrder) {
+			reader.targetErr = status.Error(codes.PermissionDenied, "fixture")
+		}, want: dborderowner.ErrDenied},
+		{name: "target unavailable", alter: func(_ *NativeAdmissionConfig, reader *bridgeFixture, _ *SourceOrder) {
+			reader.targetErr = status.Error(codes.Unavailable, "fixture")
+		}, want: dborderowner.ErrUnavailable},
+		{name: "provider policy denies", alter: func(cfg *NativeAdmissionConfig, _ *bridgeFixture, _ *SourceOrder) {
+			cfg.Authorize = func(context.Context, dborderowner.Admission) (bool, time.Time, error) { return false, time.Time{}, nil }
+		}, want: dborderowner.ErrDenied},
+		{name: "provider decision expired", alter: func(cfg *NativeAdmissionConfig, _ *bridgeFixture, _ *SourceOrder) {
+			cfg.Authorize = func(context.Context, dborderowner.Admission) (bool, time.Time, error) {
+				return true, time.Now().Add(-time.Second), nil
+			}
+		}, want: dborderowner.ErrUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bridge, writer := newBridgeFixture(t)
+			source, err := bridge.readOrderSource(t.Context(), "primary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, reader := nativeAdmissionFixture(bridge, writer)
+			tc.alter(&cfg, reader, &source)
+			authority, err := NewNativeAdmissionAuthority(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fact, proof, err := authority.Admit(t.Context(), source)
+			if !errors.Is(err, tc.want) || fact != (dborderowner.Admission{}) || len(proof) != 0 {
+				t.Fatalf("unexpected admission result: %+v, proof bytes %d, error %v", fact, len(proof), err)
+			}
+		})
+	}
+	bridge, writer := newBridgeFixture(t)
+	cfg, _ := nativeAdmissionFixture(bridge, writer)
+	cfg.Authorize = nil
+	if _, err := NewNativeAdmissionAuthority(cfg); !errors.Is(err, dborderowner.ErrInvalid) {
+		t.Fatalf("constructed a signer without independent provider policy: %v", err)
 	}
 }
 
@@ -290,7 +376,6 @@ type bridgeFixture struct {
 	physicalPublications int
 	admissionErr         error
 	findErr              error
-	admissionSigner      *dborderproof.Signer
 	admissionVerifier    *dborderproof.Verifier
 	alterAdmission       func(*dborderowner.Admission)
 	alterResource        func(*ResourceReport)
@@ -350,10 +435,6 @@ func (f *bridgeFixture) Admit(ctx context.Context, source SourceOrder) (dbordero
 		ProtectedTargetsDigest: source.ProtectedTargetsDigest, AttemptID: bridgeAttempt, DecisionID: bridgeDecision}
 	if f.alterAdmission != nil {
 		f.alterAdmission(&admission)
-	}
-	if f.admissionSigner != nil {
-		proof, err := f.admissionSigner.SignAdmission(ctx, admission)
-		return admission, proof, err
 	}
 	return admission, []byte("signed order"), f.admissionErr
 }
