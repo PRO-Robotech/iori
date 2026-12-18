@@ -191,7 +191,7 @@ func (s *WorkloadInventory) readDesired(ctx context.Context, key ProjectionKey, 
 		var err error
 		desired, err = s.base.ReadDesired(ctx, key)
 		if err != nil || desired.Key != key || desired.WorkloadClientID != "" || ctx.Err() != nil {
-			return Desired{}, ErrProjectionUnavailable
+			return Desired{}, desiredUnavailable(err)
 		}
 		desired.Rules = slices.Clone(desired.Rules)
 	}

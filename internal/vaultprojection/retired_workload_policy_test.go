@@ -80,6 +80,21 @@ func TestReconcileStoppedWhenWorkloadHistoryChangesBeforeCurrentWrite(t *testing
 	}
 }
 
+func TestReconcileReportsFencedProjectionChangeAfterRetirement(t *testing.T) {
+	key, writer, journal, native, source := retiredWorkloadPolicyFixture(t)
+	old, current := workloadPolicyName(retiredPolicyTestOld), workloadPolicyName(retiredPolicyTestCurrent)
+	native.policies[old].afterWrite = func() { source.desired.Rules = nil }
+	got, err := writer.Reconcile(t.Context(), key)
+	want := "stage=recheck_fenced_desired reason=compiled_projection_changed: " + ErrProjectionSettledWithoutProof.Error()
+	if got != (Revision{}) || !errors.Is(err, ErrProjectionSettledWithoutProof) ||
+		errors.Unwrap(err) != ErrProjectionSettledWithoutProof || err.Error() != want ||
+		journal.pending || !journal.disabled || journal.revision.Number != 1 ||
+		!slices.Equal(native.writes, []retiredPolicyWrite{{old, 7, emptyWorkloadPolicy}}) ||
+		native.policies[old].policy != emptyWorkloadPolicy || native.policies[current].policy != "" {
+		t.Fatalf("fenced refusal = %+v, %v, want %q, journal=%+v, writes=%+v", got, err, want, journal, native.writes)
+	}
+}
+
 func TestReconcileRetainsFenceAfterUncertainWorkloadCAS(t *testing.T) {
 	for _, tc := range []struct {
 		name, client string

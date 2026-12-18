@@ -87,10 +87,28 @@ func TestProjectCatalogReconcilesNewEnvironmentsAndRemovesObsoleteRules(t *testi
 }
 
 func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
-	for _, change := range []string{
-		"application version changed", "environment version changed", "environment added", "environment removed",
-		"project unavailable", "null project snapshot", "pending closed", "pending grew", "published epoch changed", "published environment absent",
+	dependencyErr := errors.New("owner failure containing private account, project, and subject IDs")
+	for _, tc := range []struct {
+		change string
+		reason string
+	}{
+		{change: "application version changed", reason: "project_inventory_changed"},
+		{change: "environment version changed", reason: "project_inventory_changed"},
+		{change: "environment added", reason: "project_inventory_changed"},
+		{change: "environment removed", reason: "project_inventory_changed"},
+		{change: "project unavailable"},
+		{change: "null project snapshot"},
+		{change: "pending closed", reason: "pending_candidates_changed"},
+		{change: "pending grew", reason: "pending_candidates_changed"},
+		{change: "pending unavailable"},
+		{change: "null pending snapshot"},
+		{change: "published epoch decreased", reason: "published_inventory_changed"},
+		{change: "published client changed", reason: "published_inventory_changed"},
+		{change: "published unavailable"},
+		{change: "malformed published epoch"},
+		{change: "published environment absent"},
 	} {
+		change := tc.change
 		t.Run(change, func(t *testing.T) {
 			config, _, catalog, environment := projectCatalogFixture()
 			var checked bool
@@ -108,7 +126,7 @@ func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
 					case "environment removed":
 						return []vaultgrant.ProjectProjectionEnvironment{}, nil
 					case "project unavailable":
-						return nil, errors.New("registration owner unavailable")
+						return nil, dependencyErr
 					case "null project snapshot":
 						return nil, nil
 					}
@@ -117,13 +135,19 @@ func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
 			})
 			pending := pendingCatalogReader(func(_ context.Context, q vaultgrant.PendingProjectionRequest) ([]vaultgrant.ProjectionCandidateSelector, error) {
 				first := projectTestPending(q.Scope)
-				if change == "pending closed" && checked {
-					return first[:0], nil
-				}
-				if change == "pending grew" && checked {
-					write, recover := first[0], first[1]
-					write.IntentID, recover.IntentID = "ior1123456789abcdefg", "ior1123456789abcdefg"
-					return append(first, write, recover), nil
+				if checked {
+					switch change {
+					case "pending closed":
+						return first[:0], nil
+					case "pending grew":
+						write, recover := first[0], first[1]
+						write.IntentID, recover.IntentID = "ior1123456789abcdefg", "ior1123456789abcdefg"
+						return append(first, write, recover), nil
+					case "pending unavailable":
+						return first[:0], dependencyErr
+					case "null pending snapshot":
+						return nil, nil
+					}
 				}
 				return first, nil
 			})
@@ -131,8 +155,19 @@ func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
 				if change == "published environment absent" {
 					return nil, nil
 				}
-				if change == "published epoch changed" && q.EpochOnly {
-					return projectTestPublished("2", false), nil
+				if q.EpochOnly {
+					switch change {
+					case "published epoch decreased":
+						return projectTestPublished("0", false), nil
+					case "published client changed":
+						page := projectTestPublished("1", false)
+						page.VaultClientID = "other-vault-client"
+						return page, nil
+					case "published unavailable":
+						return projectTestPublished("0", false), dependencyErr
+					case "malformed published epoch":
+						return projectTestPublished("private-epoch", false), nil
+					}
 				}
 				return projectTestPublished("1", !q.EpochOnly), nil
 			})
@@ -141,10 +176,17 @@ func TestProjectCatalogKeepsUncertainInventoryOutOfNativePolicy(t *testing.T) {
 				return &vaultgrant.ProjectionCandidate{Scope: q.Scope, ACL: catalogFixtureACL(config.Endpoint.KVMount, q.Scope)}, nil
 			})
 			source := newProjectCatalogFixtureSource(t, config, catalog, candidates, pending, published, projects)
-			key, journal, native, reconciler := projectCatalogReconciler(t, config, source)
-			if rev, err := reconciler.Reconcile(t.Context(), key); !errors.Is(err, ErrProjectionUnavailable) ||
-				rev.Number != 0 || journal.pending || len(native.writes) != 0 {
-				t.Fatalf("uncertain inventory reached application: %+v, %v, writes=%v", rev, err, native.writes)
+			_, journal, native, reconciler := projectCatalogReconciler(t, config, source)
+			reconciler.source = &WorkloadInventory{base: source}
+			want := "subject_kind=user: stage=read_desired"
+			if tc.reason != "" {
+				want += " reason=" + tc.reason
+			}
+			want += ": " + ErrProjectionUnavailable.Error()
+			err := reconciler.ReconcileCatalog(t.Context(), source)
+			if !errors.Is(err, ErrProjectionUnavailable) || errors.Is(err, dependencyErr) || err.Error() != want ||
+				journal.revision != (Revision{}) || journal.pending || journal.disabled || len(native.writes) != 0 {
+				t.Fatalf("inventory refusal = %v, want %q, journal=%+v, writes=%v", err, want, journal, native.writes)
 			}
 		})
 	}

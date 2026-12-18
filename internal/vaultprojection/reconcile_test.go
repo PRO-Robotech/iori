@@ -65,6 +65,66 @@ func TestReconcileProjectionUpdatesExactNativeRulesInOrder(t *testing.T) {
 	}
 }
 
+func TestReconcileFencedDesiredDiagnosesOnlyConfirmedChanges(t *testing.T) {
+	dependencyErr := errors.New("private desired response from an owner")
+	for _, tc := range []struct {
+		name          string
+		readErr       error
+		settlementErr error
+		reason        string
+	}{
+		{name: "compiled projection changed", reason: "compiled_projection_changed"},
+		{name: "catalog observation changed", readErr: pendingCandidatesChanged, reason: "pending_candidates_changed"},
+		{name: "desired source failed", readErr: dependencyErr},
+		{name: "journal settlement failed", settlementErr: ErrProjectionUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			key, journal, native, source, reconciler := projectionFixture(t)
+			source.rules = []vaultgrant.ACLProfile{{Path: firstRulePath, Capability: "read"}}
+			applied, err := reconciler.Reconcile(t.Context(), key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			prior := native.snapshot(PolicyName(key))
+
+			source.rules = []vaultgrant.ACLProfile{{Path: secondRulePath, Capability: "read"}}
+			journal.settlementErr = tc.settlementErr
+			native.afterRead = func() {
+				// Switch inputs after the first desired read. The next
+				// desired read must be performed inside the pending fence.
+				source.rules = nil
+				source.err = tc.readErr
+				native.afterRead = nil
+			}
+			got, err := reconciler.Reconcile(t.Context(), key)
+			wantErr := ErrProjectionUnchanged
+			if tc.settlementErr != nil {
+				wantErr = tc.settlementErr
+			}
+			want := "stage=recheck_fenced_desired"
+			if tc.reason != "" {
+				want += " reason=" + tc.reason
+			}
+			want += ": " + wantErr.Error()
+			if got != (Revision{}) || !errors.Is(err, wantErr) || errors.Unwrap(err) != wantErr ||
+				errors.Is(err, dependencyErr) || err.Error() != want || len(native.writes) != 1 ||
+				native.snapshot(PolicyName(key)) != prior {
+				t.Fatalf("fenced refusal = %+v, %v, want %q, ACL writes=%d", got, err, want, len(native.writes))
+			}
+			if tc.settlementErr != nil {
+				if !journal.pending || journal.disabled || journal.revision != applied {
+					t.Fatalf("failed settlement did not retain the fence: %+v", journal)
+				}
+			} else if journal.pending || !journal.disabled || journal.revision.Number != applied.Number+1 {
+				t.Fatalf("exact no-mutation outcome did not disable the next revision: %+v", journal)
+			}
+			if _, err := reconciler.reader.ReadVerified(t.Context(), key, nil); !errors.Is(err, ErrProjectionNotReady) {
+				t.Fatalf("fenced refusal allowed a proof of the previous ACL: %v", err)
+			}
+		})
+	}
+}
+
 func TestProtectedAppliedCandidateBracketsNativeReadAndFreshAuthorization(t *testing.T) {
 	const opening, closing, flush, profile, alias, policy = "opening candidate", "fresh candidate", "journal", "profile", "alias", "policy"
 	ready := []string{opening, profile, alias, policy, closing, flush}
@@ -537,9 +597,10 @@ func projectionFixture(t *testing.T) (ProjectionKey, *reconcileTestJournal, *rec
 }
 
 type reconcileTestJournal struct {
-	revision Revision
-	pending  bool
-	disabled bool
+	revision      Revision
+	pending       bool
+	disabled      bool
+	settlementErr error
 }
 
 func (j *reconcileTestJournal) ReadApplied(context.Context, ProjectionKey) (Revision, error) {
@@ -555,7 +616,11 @@ func (j *reconcileTestJournal) Apply(ctx context.Context, _ ProjectionKey, expec
 	}
 	j.pending = true
 	actual, err := apply(ctx)
-	if errors.Is(err, ErrProjectionUnchanged) || errors.Is(err, ErrProjectionSettledWithoutProof) {
+	switch err {
+	case ErrProjectionUnchanged, ErrProjectionSettledWithoutProof:
+		if j.settlementErr != nil {
+			return Revision{}, j.settlementErr
+		}
 		j.pending = false
 		j.disabled = true
 		j.revision = Revision{Number: j.revision.Number + 1, Digest: expected}
@@ -633,8 +698,9 @@ func (v *reconcileTestVault) WritePolicy(_ context.Context, previous NativePolic
 type reconcileTestSource struct {
 	key   ProjectionKey
 	rules []vaultgrant.ACLProfile
+	err   error
 }
 
 func (s *reconcileTestSource) ReadDesired(context.Context, ProjectionKey) (Desired, error) {
-	return Desired{Key: s.key, EntityID: projectionEntity, Rules: slices.Clone(s.rules)}, nil
+	return Desired{Key: s.key, EntityID: projectionEntity, Rules: slices.Clone(s.rules)}, s.err
 }

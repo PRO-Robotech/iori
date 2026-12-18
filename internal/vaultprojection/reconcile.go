@@ -20,6 +20,8 @@ import (
 
 var errRequiredACLCapabilityMissing = fmt.Errorf("Vault ACL projection lacks the required capability: %w", ErrProjectionNotReady)
 
+const compiledProjectionChanged = "compiled_projection_changed"
+
 type Config struct {
 	InstallationID  string
 	ProfileDigest   string
@@ -460,13 +462,21 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 		return Revision{}, ErrProjectionUnavailable
 	}
 	stage := "read_desired"
+	var reason string
 	defer func() {
-		if err != nil {
-			err = fmt.Errorf("stage=%s: %w", stage, err)
+		if err == nil {
+			return
 		}
+		if reason != "" {
+			err = fmt.Errorf("stage=%s reason=%s: %w", stage, reason, err)
+			return
+		}
+		err = fmt.Errorf("stage=%s: %w", stage, err)
 	}()
 	desired, initial, err := s.compileDesired(ctx, key)
 	if err != nil {
+		change, _ := err.(catalogChange)
+		reason = string(change)
 		return Revision{}, err
 	}
 	// A healthy unchanged policy keeps its revision so that a concurrent
@@ -501,10 +511,22 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 		return Revision{}, err
 	}
 	stage = "confirm_pending_fence"
-	return s.journal.Apply(ctx, key, initial.digest, func(ctx context.Context) (string, error) {
+	recheckFencedDesired := func(ctx context.Context) bool {
 		stage = "recheck_fenced_desired"
 		_, current, err := s.compileDesired(ctx, key)
-		if err != nil || current != initial {
+		if err != nil {
+			change, _ := err.(catalogChange)
+			reason = string(change)
+			return false
+		}
+		if current != initial {
+			reason = compiledProjectionChanged
+			return false
+		}
+		return true
+	}
+	revision, err := s.journal.Apply(ctx, key, initial.digest, func(ctx context.Context) (string, error) {
+		if !recheckFencedDesired(ctx) {
 			return "", ErrProjectionUnchanged
 		}
 		stage = "verify_fenced_identity"
@@ -517,9 +539,7 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 			return "", err
 		}
 		if len(retired) != 0 {
-			stage = "recheck_fenced_desired"
-			_, fresh, err := s.compileDesired(ctx, key)
-			if err != nil || fresh != initial {
+			if !recheckFencedDesired(ctx) {
 				return "", settledProjectionFailure(retiredChanged)
 			}
 			stage = "verify_fenced_identity"
@@ -559,6 +579,11 @@ func (s *Reconciler) Reconcile(ctx context.Context, key ProjectionKey) (_ Revisi
 		stage = "publish_applied_revision"
 		return compared.digest, nil
 	})
+	// Report the reason only once the journal confirms the settlement.
+	if err != ErrProjectionUnchanged && err != ErrProjectionSettledWithoutProof {
+		reason = ""
+	}
+	return revision, err
 }
 
 func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Desired, compiledProjection, error) {
@@ -566,7 +591,7 @@ func (s *Reconciler) compileDesired(ctx context.Context, key ProjectionKey) (Des
 	if err != nil || desired.Key != key || desired.WorkloadClientID != s.reader.config.WorkloadClients[key.SubjectID] ||
 		desired.HumanPolicy != s.reader.humanPolicy(key) ||
 		!slices.Equal(desired.RetiredWorkloadClientIDs, s.reader.config.RetiredWorkloadClients[key.SubjectID]) || ctx.Err() != nil {
-		return Desired{}, compiledProjection{}, ErrProjectionUnavailable
+		return Desired{}, compiledProjection{}, desiredUnavailable(err)
 	}
 	config := s.reader.config
 	compiled, ok := compileProjection(desired, config.Endpoint.KVMount, config.DatabaseMounts...)

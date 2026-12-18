@@ -49,6 +49,25 @@ type catalogEntry struct {
 	projectEnrollments   []vaultgrant.ProjectProjectionScope
 }
 
+// catalogChange carries a reason from two validated observations to the reconciler.
+type catalogChange string
+
+const (
+	pendingCandidatesChanged  catalogChange = "pending_candidates_changed"
+	publishedInventoryChanged catalogChange = "published_inventory_changed"
+	projectInventoryChanged   catalogChange = "project_inventory_changed"
+)
+
+func (catalogChange) Error() string { return ErrProjectionUnavailable.Error() }
+func (catalogChange) Unwrap() error { return ErrProjectionUnavailable }
+
+func desiredUnavailable(err error) error {
+	if change, ok := err.(catalogChange); ok {
+		return change
+	}
+	return ErrProjectionUnavailable
+}
+
 // NewCatalogSource binds a full inventory to the exact enrolled Vault entities.
 // An explicitly empty inventory marks a closed bootstrap with no identities.
 // To retire all access, an enrolled subject remains in the catalog with an
@@ -179,8 +198,11 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 	}
 	for i, enrollment := range dynamic {
 		pending, err := s.readPendingCandidates(ctx, key, enrollment)
-		if err != nil || !slices.Equal(pending, pendingSnapshots[i]) {
+		if err != nil {
 			return Desired{}, ErrProjectionUnavailable
+		}
+		if !slices.Equal(pending, pendingSnapshots[i]) {
+			return Desired{}, pendingCandidatesChanged
 		}
 	}
 	// A publication can change the set of selectors while they are being
@@ -189,14 +211,20 @@ func (s *CatalogSource) ReadDesired(ctx context.Context, key ProjectionKey) (Des
 		page, _, err := s.readPublishedPage(ctx, vaultgrant.PublishedProjectionRequest{
 			InstallationID: key.InstallationID, ProfileDigest: key.ProfileDigest, Scope: enrollment, EpochOnly: true,
 		})
-		if err != nil || observePublishedPage(page) != observed[i] {
+		if err != nil {
 			return Desired{}, ErrProjectionUnavailable
+		}
+		if observePublishedPage(page) != observed[i] {
+			return Desired{}, publishedInventoryChanged
 		}
 	}
 	for i, scope := range entry.projectEnrollments {
 		current, err := s.readProject(ctx, key, scope)
-		if err != nil || !slices.Equal(current, projects[i]) {
+		if err != nil {
 			return Desired{}, ErrProjectionUnavailable
+		}
+		if !slices.Equal(current, projects[i]) {
+			return Desired{}, projectInventoryChanged
 		}
 	}
 	return desired, nil
