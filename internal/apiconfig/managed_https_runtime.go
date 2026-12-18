@@ -208,15 +208,19 @@ func (w *loadedAssignmentInstallationWorkload) planManagedHTTPS(ctx context.Cont
 // reconcileManagedHTTPS uses the exact Issuer UID confirmed by its owner. The
 // writer and observer keep URL publication tied to the same live assignment.
 func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context.Context, scope ownercontrol.Scope,
-	component string, version kubeobserve.ManagedHTTPSRevision, issuerUID string,
+	component string, version kubeobserve.ManagedHTTPSRevision, issuerUID string, issuerPlan kubeobserve.ManagedHTTPSIssuerPlan,
+	checkReady func(context.Context) error,
 ) (kubeobserve.ManagedHTTPSObservation, error) {
 	runtime := w.managedHTTPS()
-	if runtime == nil {
+	if runtime == nil || checkReady == nil {
 		return kubeobserve.ManagedHTTPSObservation{}, kubeobserve.ErrManagedHTTPSPending
 	}
 	bound, err := runtime.authority.resolve(ctx, scope, component, version)
 	if err != nil {
 		return kubeobserve.ManagedHTTPSObservation{}, err
+	}
+	if bound.plan.IssuerPlan() != issuerPlan {
+		return kubeobserve.ManagedHTTPSObservation{}, workloadfence.ErrStale
 	}
 	checkCurrent := func(ctx context.Context) error {
 		current, err := runtime.authority.resolve(ctx, scope, component, version)
@@ -226,7 +230,7 @@ func (w *loadedAssignmentInstallationWorkload) reconcileManagedHTTPS(ctx context
 		if current.selection != bound.selection || !proto.Equal(current.policy, bound.policy) {
 			return workloadfence.ErrStale
 		}
-		return nil
+		return checkReady(ctx)
 	}
 	return runtime.observer.Reconcile(ctx, bound.plan, checkCurrent, runtime.writer.Provision(version, issuerUID))
 }

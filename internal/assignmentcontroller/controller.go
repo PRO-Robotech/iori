@@ -60,6 +60,7 @@ type Enrollment struct {
 	installationPair            pair
 	installationInitialWorkload bool
 	installationStatus          *InstallationWorkloadStatus
+	installationManagedHTTPS    *InstallationManagedHTTPS
 	releaseInstallationOwner    func()
 	observeReady                func(pair)
 }
@@ -799,6 +800,9 @@ func (c *Controller) applyActiveRevision(ctx context.Context, enrollment Enrollm
 	if enrollment.ActiveRevision != nil {
 		enrollment.Owners = slices.Clone(enrollment.Owners)
 		workloadErr = enrollment.ActiveRevision(ctx, proto.CloneOf(fresh.target), enrollment)
+	}
+	if enrollment.ActiveRevision == nil || workloadErr != nil {
+		enrollment.installationManagedHTTPS = nil
 	}
 	routedErr := c.journal.reconcileRoutedBootstrap(ctx, fresh.target, enrollment, c.now)
 	reportErr := c.reportObservations(ctx, enrollment, fresh, outcomes)

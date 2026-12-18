@@ -1,0 +1,57 @@
+// Copyright (c) PRO-Robotech
+// SPDX-License-Identifier: Apache-2.0
+
+package apiconfig
+
+import (
+	"context"
+
+	"github.com/PRO-Robotech/iori/internal/assignmentcontroller"
+	"github.com/PRO-Robotech/iori/internal/kubeobserve"
+	"github.com/PRO-Robotech/iori/internal/workloadfence"
+)
+
+func (w *loadedAssignmentInstallationWorkload) reconcileReadyManagedHTTPS(
+	ensureIssuer func(context.Context, *kubeobserve.ManagedHTTPSRoute, func(context.Context) error) (string, error),
+) assignmentcontroller.ManagedHTTPSReconciler {
+	return func(ctx context.Context, workload assignmentcontroller.ManagedHTTPSWorkload,
+		checkCurrent func(context.Context) error,
+	) (kubeobserve.ManagedHTTPSObservation, error) {
+		var empty kubeobserve.ManagedHTTPSObservation
+		if w.managedHTTPS() == nil || ensureIssuer == nil || ctx == nil || checkCurrent == nil {
+			return empty, kubeobserve.ErrManagedHTTPSPending
+		}
+		attempt, cancel := context.WithCancel(ctx)
+		defer cancel()
+		if err := checkCurrent(attempt); err != nil {
+			return empty, err
+		}
+		scope, component, version := workload.Scope, workload.ComponentID, workload.Revision
+		plan, err := w.planManagedHTTPS(attempt, scope, component, version)
+		if err != nil {
+			return empty, err
+		}
+		issuerPlan := plan.IssuerPlan()
+		checkIssuer := func(check context.Context) error {
+			if err := attempt.Err(); err != nil {
+				return err
+			}
+			current, err := w.planManagedHTTPS(check, scope, component, version)
+			if err != nil {
+				return err
+			}
+			if current.IssuerPlan() != issuerPlan {
+				return workloadfence.ErrStale
+			}
+			return checkCurrent(check)
+		}
+		if err := checkCurrent(attempt); err != nil {
+			return empty, err
+		}
+		issuerUID, err := ensureIssuer(attempt, plan, checkIssuer)
+		if err != nil {
+			return empty, err
+		}
+		return w.reconcileManagedHTTPS(attempt, scope, component, version, issuerUID, issuerPlan, checkCurrent)
+	}
+}

@@ -87,7 +87,10 @@ func (c *Controller) reportObservations(ctx context.Context, enrollment Enrollme
 	}
 	// A nil candidate still allows replay of a durable report. When we do
 	// have a candidate, the journal retries any prior exact intent first.
-	_, _, err = c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now)
+	receipt, progress, err := c.journal.reportStatus(ctx, enrollment.StatusReporter, enrollment, fresh, report, c.now)
+	if err == nil && observationErr == nil && receipt != nil && progress == statusSent {
+		err = c.reconcileInstallationHTTPS(ctx, enrollment, fresh, at, workloads)
+	}
 	return errors.Join(observationErr, err)
 }
 

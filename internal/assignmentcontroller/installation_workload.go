@@ -36,6 +36,7 @@ type InstallationWorkloadEnrollment struct {
 	OwnerBinding   string
 	StatusReporter StatusReporter
 	Status         *InstallationWorkloadStatus
+	ManagedHTTPS   *InstallationManagedHTTPS
 	Release        func()
 }
 
@@ -103,6 +104,13 @@ func (c *Controller) bindInstallationWorkload(ctx context.Context, enrollment En
 		}
 		status := *prepared.Status
 		enrollment.installationStatus = &status
+	}
+	if prepared.ManagedHTTPS != nil {
+		if enrollment.installationStatus == nil || prepared.ManagedHTTPS.Reconcile == nil {
+			return Enrollment{}, errInstallationEnrollment
+		}
+		managed := *prepared.ManagedHTTPS
+		enrollment.installationManagedHTTPS = &managed
 	}
 	prepared.Slot.PublishBinding = true
 	material := "iori/installation-initial-workload/v1\x00" + enrollment.Binding + "\x00" + prepared.OwnerBinding
