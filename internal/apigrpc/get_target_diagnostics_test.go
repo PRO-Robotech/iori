@@ -154,6 +154,47 @@ func TestPrivateGetTargetPreservesTypedConflictOnWire(t *testing.T) {
 	}
 }
 
+func TestPrivateGetTargetPreservesRateLimitOnWire(t *testing.T) {
+	rateLimited := apierror.RateLimited(1500 * time.Millisecond)
+	zeroDelay := apierror.RateLimited(0)
+	missingRetry := apierror.Detail(codes.ResourceExhausted, "RATE_LIMITED", diagnosticSensitive, "retry_same_request", true)
+	hardLimit := apierror.Detail(codes.ResourceExhausted, "RESOURCE_LIMIT", diagnosticSensitive, "contact_operator", false)
+	foreign := status.Convert(rateLimited).Proto()
+	foreign.Message = diagnosticSensitive
+	foreign.Details[0].TypeUrl = "foreign.example/google.rpc.ErrorInfo"
+	tests := []struct {
+		name, reason string
+		err, want    error
+	}{
+		{"Iori quota", "rate_limited", fmt.Errorf("%s: %w", diagnosticSensitive, rateLimited), rateLimited},
+		{"zero delay", "rpc_failure", zeroDelay, zeroDelay},
+		{"missing RetryInfo", "rpc_failure", missingRetry, missingRetry},
+		{"hard limit", "rpc_failure", hardLimit, hardLimit},
+		{"foreign quota", "rpc_failure", status.FromProto(foreign).Err(), apierror.Internal()},
+		{"message only", "rpc_failure", status.Error(codes.ResourceExhausted, rateLimited.Error()), apierror.Internal()},
+	}
+	byEnvironment := make(map[string]error, len(tests))
+	for _, tt := range tests {
+		byEnvironment[diagnosticSensitive+tt.name] = tt.err
+	}
+	logs := captureTargetDiagnostics(t)
+	fixture := newReportListener(t, &targetDiagnosticController{errors: byEnvironment})
+	client := ioriv1.NewInternalControllerServiceClient(fixture.dial(t))
+	ctx := metadata.AppendToOutgoingContext(reportContext(t), "x-request-id", diagnosticSensitive)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var header metadata.MD
+			request := &ioriv1.GetTargetRequest{EnvironmentId: diagnosticSensitive + tt.name}
+			response, err := client.GetTarget(ctx, request, grpc.Header(&header))
+			want := status.Convert(tt.want)
+			if response != nil || !proto.Equal(status.Convert(err).Proto(), want.Proto()) {
+				t.Fatalf("wire response changed, got %v, want %v", err, want.Err())
+			}
+			assertTargetDiagnostic(t, logs, requestIDFrom(t, header), "handler", want.Code().String(), "unknown", tt.reason)
+		})
+	}
+}
+
 type targetDiagnosticVerifier func() (access.Actor, error)
 
 func (v targetDiagnosticVerifier) VerifyController(context.Context, *x509.Certificate, string) (access.Actor, error) {

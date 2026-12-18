@@ -11,12 +11,20 @@ import (
 	"google.golang.org/genproto/googleapis/rpc/errdetails"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
 const Domain = "iori.kacho.cloud"
 
 const MaxRetryDelay = 300 * time.Second
+
+const (
+	rateLimitedReason = "RATE_LIMITED"
+	rateLimitedAction = "retry_same_request"
+	errorInfoTypeURL  = "type.googleapis.com/google.rpc.ErrorInfo"
+	retryInfoTypeURL  = "type.googleapis.com/google.rpc.RetryInfo"
+)
 
 type clientError struct{ status *status.Status }
 
@@ -102,12 +110,57 @@ func Dependency() error {
 }
 
 func RateLimited(delay time.Duration) error {
-	base := status.Convert(Detail(codes.ResourceExhausted, "RATE_LIMITED", "request rate limit exceeded", "retry_same_request", true))
+	base := status.Convert(Detail(codes.ResourceExhausted, rateLimitedReason, "request rate limit exceeded", rateLimitedAction, true))
 	st, err := base.WithDetails(&errdetails.RetryInfo{RetryDelay: durationpb.New(min(delay, MaxRetryDelay))})
 	if err != nil {
 		return Internal()
 	}
 	return &clientError{st}
+}
+
+// RateLimitDelay returns the delay only for the exact Iori RateLimited signal.
+func RateLimitDelay(failure *status.Status) time.Duration {
+	if failure == nil || failure.Code() != codes.ResourceExhausted {
+		return 0
+	}
+	wire := failure.Proto()
+	details := wire.GetDetails()
+	if len(details) != 2 || len(wire.ProtoReflect().GetUnknown()) != 0 {
+		return 0
+	}
+	errorDetail, retryDetail := details[0], details[1]
+	if errorDetail.GetTypeUrl() == retryInfoTypeURL {
+		errorDetail, retryDetail = retryDetail, errorDetail
+	}
+	if errorDetail.GetTypeUrl() != errorInfoTypeURL || retryDetail.GetTypeUrl() != retryInfoTypeURL ||
+		len(errorDetail.ProtoReflect().GetUnknown()) != 0 || len(retryDetail.ProtoReflect().GetUnknown()) != 0 {
+		return 0
+	}
+
+	var info errdetails.ErrorInfo
+	// Size also detects wire fields discarded during decoding, including unknown metadata entry fields.
+	if errorDetail.UnmarshalTo(&info) != nil || len(info.ProtoReflect().GetUnknown()) != 0 ||
+		proto.Size(&info) != len(errorDetail.GetValue()) || info.GetDomain() != Domain || info.GetReason() != rateLimitedReason {
+		return 0
+	}
+	metadata := info.GetMetadata()
+	if len(metadata) != 2 || metadata["retryable"] != "true" || metadata["nextAction"] != rateLimitedAction {
+		return 0
+	}
+	var retry errdetails.RetryInfo
+	if retryDetail.UnmarshalTo(&retry) != nil || len(retry.ProtoReflect().GetUnknown()) != 0 ||
+		proto.Size(&retry) != len(retryDetail.GetValue()) {
+		return 0
+	}
+	delay := retry.GetRetryDelay()
+	if delay.CheckValid() != nil || len(delay.ProtoReflect().GetUnknown()) != 0 {
+		return 0
+	}
+	wait := delay.AsDuration()
+	if wait <= 0 || wait > MaxRetryDelay {
+		return 0
+	}
+	return wait
 }
 
 func NotFound() error {

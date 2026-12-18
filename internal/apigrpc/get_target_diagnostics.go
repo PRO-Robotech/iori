@@ -60,5 +60,8 @@ func getTargetFailureReason(failure *status.Status) string {
 	if apierror.IsAssignmentConflict(failure) {
 		return "assignment_conflict"
 	}
+	if apierror.RateLimitDelay(failure) > 0 {
+		return "rate_limited"
+	}
 	return "rpc_failure"
 }
