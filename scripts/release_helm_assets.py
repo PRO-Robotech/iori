@@ -28,6 +28,7 @@ KIND_HOOK_CHARTS = {
 }
 KIND_BUILD_REGISTRY = f"{PREREQUISITES}/kind-build-registry.yaml"
 KIND_BUILD_REGISTRY_TEST = f"{PREREQUISITES}/helm/release-authority/tests/render.py"
+KIND_MANAGED_HTTPS_ISSUER = f"{PREREQUISITES}/managed-https-issuer.yaml"
 # Keep the upstream tag and index as provenance. Kind pulls the exact amd64 child.
 KIND_PROVIDERS = {
     "cnpg-kaname-postgresql": (
@@ -161,6 +162,12 @@ KIND_UPSTREAM_ROOTS = {
 }
 V59_HELM_ADDITIONS = (
     KIND_BUILD_REGISTRY, KIND_BUILD_REGISTRY_TEST, f"{PREREQUISITES}/cert-manager-kind.yaml",
+    KIND_MANAGED_HTTPS_ISSUER,
+    *(f"{PREREQUISITES}/helm/managed-https-issuer/{name}" for name in (
+        "Chart.yaml", "values.yaml", "templates/_helpers.tpl", "templates/authorization.yaml",
+        "templates/guard-certificates.yaml", "templates/guard-credentials.yaml", "templates/guard-resources.yaml",
+        "templates/runtime.yaml", "tests/authorization.py", "tests/runtime.py",
+    )),
     *KIND_PROVIDER_INDEXES, *KIND_UPSTREAM_ROOTS,
     *(f"{PREREQUISITES}/upstream/{role}.manifest.json" for role in KIND_UPSTREAM if role not in KIND_DIRECT_MANIFESTS),
     *(f"{PREREQUISITES}/upstream/{role}.oci.json" for role in KIND_UPSTREAM if role in KIND_CONVERTED),
@@ -188,6 +195,7 @@ V59_BUILD_REGISTRY_SHA256 = {
     "deploy/observability/values.schema.json": "806ff9679f08ce74638e445a00fae0ceb10918b7e6876a0df44fcad662f7c8b2",
     f"{PREREQUISITES}/kyverno-zot-workload-identity.yaml": "24fca997942d746cc77df0c042721ca037020ebbf0bcda45540a2a7b398c0e83",
     KIND_BUILD_REGISTRY: "77181dda3f3c86b2e5ff80144b0f3f14dd93ec2e3771b80467f1e88902498485",
+    KIND_MANAGED_HTTPS_ISSUER: "28e06763c5515e91419be0f828a59892ed1a989420f005edababe1c118374b97",
     f"{PREREQUISITES}/kind-openbao.yaml": "128b0bac8cb590646a4a4cc3ed7d249f69a169c770327525ef7edfb119cf8970",
     f"{PREREQUISITES}/release-zot.yaml": "200ed18454d1e2646adcb2fff11f1fdbe173f6aade31c8d20e5c7ed996fa408a",
     f"{PREREQUISITES}/helm/release-authority/Chart.yaml": "b0b89d81c689554b56de05f1f266b7b7fe1832e8536c5ac28e337c20ca8632d3",
@@ -234,8 +242,9 @@ KANAME_RUNTIME_PATCH = f"{PREREQUISITES}/kaname-runtime/patches/openbao-private-
 V51_MAILBOX_FORWARD = f"{PREREQUISITES}/helm/kaname-test-mailbox/templates/port-forward.yaml"
 KIND_KUBELET_CONFIG = f"{PREREQUISITES}/node/credentials.json"
 KIND_RUNBOOK = "docs/deployment/openbao-kind.md"
+V59_KIND_INSTALL_COUNT = 44
 # After reviewing an intentional install input change, update this pin with kind_install_plan_sha256.
-V59_KIND_INSTALL_PLAN_SHA256 = "5302e3c346434b039425e01c0110f882450ecd79e1cd77c6e49bd87a1a5ad63b"
+V59_KIND_INSTALL_PLAN_SHA256 = "8645cff521bf4e8dee9cbed77bdba3597446eee1d9c642e5b1ec5f0728791503"
 V53_HELM_ADDITIONS = (
     KIND_RUNBOOK,
     "docs/deployment/cli.md",
@@ -342,6 +351,7 @@ def verify_kind_upstream_images(root, instructions, installs):
         "cnpg": "cloudnative-pg.yaml",
         "zot": "zot-workload-identity.yaml",
         "envoy": "envoy-gateway.yaml",
+        "managed-https-issuer": "managed-https-issuer.yaml",
         "iori-victoria-operator": "victoria-operator.yaml",
         "iori-observability": "observability.yaml",
         "iori-kyverno": "kyverno.yaml -f kyverno-zot-workload-identity.yaml",
@@ -376,8 +386,8 @@ def kind_install_plan_sha256(instructions):
         raise ValueError("expected one Kind Helm install block")
     commands = block[1].splitlines()
     helm_lines = [line for line in inputs.splitlines() if re.match(r"[ \t]*helm[ \t]+install[ \t]", line)]
-    if len(commands) != 43 or commands != helm_lines:
-        raise ValueError("expected the 43 Kind Helm installs in one shell block")
+    if len(commands) != V59_KIND_INSTALL_COUNT or commands != helm_lines:
+        raise ValueError(f"expected the {V59_KIND_INSTALL_COUNT} Kind Helm installs in one shell block")
     normalized, count = re.subn(
         r"(?<=--set-string kindApplication\.sourceRevision=)[a-f0-9]{40}(?= )", "0" * 40, block[1],
     )
@@ -436,10 +446,11 @@ def kind_runbook(document, revision, components, version):
         raise ValueError("expected one Kind installation section")
     body, stop, _ = document.split(start, 1)[1].partition(end)
     commands = [line for line in body.splitlines() if line.startswith("helm ")]
-    if not stop or len(commands) != 43 or any(
+    install_count = V59_KIND_INSTALL_COUNT if version >= 59 else 43
+    if not stop or len(commands) != install_count or any(
         not line.startswith("helm install --create-namespace --wait ") for line in commands
     ):
-        raise ValueError("expected the 43 ordered Kind installs")
+        raise ValueError(f"expected the {install_count} ordered Kind installs")
     if version >= 54:
         chart = kaname_installation_for_version(version).removeprefix(f"{PREREQUISITES}/")
         kaname_charts = [
@@ -449,16 +460,19 @@ def kind_runbook(document, revision, components, version):
             raise ValueError("Kind instructions must install the pinned Kaname chart")
     if version >= 58:
         clusters = re.findall(r"`kind create cluster --config kind-openbao\.yaml --name ([a-z0-9][-a-z0-9]*) --wait 180s`", body)
-        acceptance = [line for line in body.splitlines()
-                      if line.startswith('python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" ')]
-        if len(clusters) != 1:
+        if len(clusters) != 1 or (version >= 59 and clusters[0] != "iori-rollout"):
             raise ValueError("expected one Kind cluster for acceptance")
-        scenarios = ["", " --scenario web", " --scenario promote", " --scenario catalog"]
-        if version >= 59:
-            scenarios.extend([" --scenario account-replay", " --scenario web-update"])
-        entry = ('python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" '
+        invocation = 'python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" '
+        entry = (invocation +
                  f'--context kind-{clusters[0]} --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"')
-        if acceptance != [entry + flag for flag in scenarios]:
+        if version >= 59:
+            acceptance = [line for line in body.splitlines()
+                          if re.match(r"[ \t]*python3[ \t]+.*deploy/iori/tests/accept_openbao_kind\.py", line)]
+            expected = [entry + " --scenario all"]
+        else:
+            acceptance = [line for line in body.splitlines() if line.startswith(invocation)]
+            expected = [entry + flag for flag in ("", " --scenario web", " --scenario promote", " --scenario catalog")]
+        if acceptance != expected:
             raise ValueError("acceptance must use the installed Kind context and every ordered scenario")
         for service in ("openbao", "zot"):
             archive, = (name.removeprefix(f"{PREREQUISITES}/") for name in KIND_HOOK_CHARTS

@@ -38,6 +38,7 @@ V55_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installatio
 V56_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.15.tgz"
 V57_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.19.tgz"
 V59_KANAME_INSTALLATION = "deploy/kind-mvp/prerequisites/helm/kaname-installation-0.1.20.tgz"
+MANAGED_HTTPS_ISSUER_CHART = "deploy/kind-mvp/prerequisites/helm/managed-https-issuer"
 KANAME_RUNTIME_BUILDER = "scripts/build-kind-kaname-oci.py"
 KANAME_RUNTIME_PATCH = "deploy/kind-mvp/prerequisites/kaname-runtime/patches/openbao-private-material.patch"
 V52_HELM_ADDITIONS = HELM_INVENTORY["V52_HELM_ADDITIONS"]
@@ -196,7 +197,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         reordered = instructions.replace(first + "\n" + second, second + "\n" + first, 1)
         self.assertNotEqual(digest(reordered), digest(instructions))
         extra = instructions.replace("<!-- package:end -->", f"    {first}\n<!-- package:end -->", 1)
-        with self.assertRaisesRegex(ValueError, "expected the 43 Kind Helm installs in one shell block"):
+        with self.assertRaisesRegex(ValueError, "expected the 44 Kind Helm installs in one shell block"):
             digest(extra)
 
     def test_v52_registers_the_iori_and_openbao_jwt_sources(self):
@@ -289,7 +290,7 @@ class HelmAssetInventoryTest(unittest.TestCase):
         self.assertEqual(set(inventory(54)) - set(assets), {V54_KANAME_INSTALLATION})
         self.assertEqual(set(assets) - set(inventory(54)), {V55_KANAME_INSTALLATION})
 
-    def test_v59_adds_the_build_registry_profile_and_pinned_oci_indexes(self):
+    def test_v59_adds_the_build_registry_inputs_and_managed_https_issuer_chart(self):
         inventory = HELM_INVENTORY["helm_assets_for_version"]
         assets = inventory(59)
         additions = {
@@ -314,6 +315,13 @@ class HelmAssetInventoryTest(unittest.TestCase):
               for role in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler",
                            "kubeproxydaemonset", "corednsdeployment")),
             "deploy/kind-mvp/prerequisites/cert-manager-kind.yaml",
+            "deploy/kind-mvp/prerequisites/managed-https-issuer.yaml",
+            *(f"{MANAGED_HTTPS_ISSUER_CHART}/{name}" for name in (
+                "Chart.yaml", "values.yaml", "templates/_helpers.tpl", "templates/authorization.yaml",
+                "templates/guard-certificates.yaml", "templates/guard-credentials.yaml",
+                "templates/guard-resources.yaml", "templates/runtime.yaml", "tests/authorization.py",
+                "tests/runtime.py",
+            )),
             V59_KANAME_INSTALLATION,
         }
         self.assertEqual(len(assets), len(set(assets)))
@@ -460,10 +468,16 @@ class ReleaseComponentsTest(unittest.TestCase):
         (self.bundle / HELM_INVENTORY["KIND_BUILD_REGISTRY_TEST"]).parent.rmdir()
         (self.bundle / "deploy/kind-mvp/prerequisites/upstream").rmdir()
         (self.bundle / "deploy/kind-mvp/prerequisites/node/bootstrap").rmdir()
+        shutil.rmtree(self.bundle / MANAGED_HTTPS_ISSUER_CHART)
         runbook = HELM_INVENTORY["KIND_RUNBOOK"]
-        prior = b"".join(line for line in (self.bundle / runbook).read_bytes().splitlines(keepends=True)
-                         if not (line.startswith(b"python3 -B ") and
-                                 line.rstrip().endswith((b" --scenario account-replay", b" --scenario web-update"))))
+        current = (self.bundle / runbook).read_bytes().splitlines(keepends=True)
+        acceptance, = (line for line in current
+                       if line.startswith(b"python3 -B ") and line.endswith(b" --scenario all\n"))
+        base = acceptance.removesuffix(b" --scenario all\n")
+        historical = b"".join(base + flag + b"\n"
+                              for flag in (b"", b" --scenario web", b" --scenario promote", b" --scenario catalog"))
+        prior = b"".join(line for line in current if b" managed-https-issuer helm/managed-https-issuer " not in line)
+        prior = prior.replace(acceptance, historical, 1)
         self.replace_site_asset(runbook, prior.replace(
             Path(V59_KANAME_INSTALLATION).name.encode("ascii"), Path(V57_KANAME_INSTALLATION).name.encode("ascii"),
         ).replace(b" -f cert-manager-kind.yaml", b""))
@@ -2007,11 +2021,11 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(patch.splitlines().count(b"+++ b/internal/migrations/20261217140000_authority_ticket_receipts.sql"), 1)
         self.assertIn(f"Kaname runtime patch SHA-256 {hashlib.sha256(patch).hexdigest()}", provenance)
 
-    def test_v57_kind_instructions_match_this_release_and_resolve_local_links(self):
+    def test_v59_kind_instructions_match_this_release_and_resolve_local_links(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         path = self.bundle / name
         body = path.read_text(encoding="utf-8")
-        self.assertEqual(body.count("helm install --create-namespace --wait "), 43)
+        self.assertEqual(body.count("helm install --create-namespace --wait "), 44)
         self.assertIn("kindApplication.sourceRevision=" + REVISION, body)
         self.assertNotIn("SHA256SUMS", body)
         self.assertIn("--timeout 15m iori-kyverno helm/kyverno-", body)
@@ -2042,6 +2056,27 @@ class ReleaseComponentsTest(unittest.TestCase):
                 self.assertEqual(self.metadata["siteAssets"][name]["sha256"], expected)
         verified = self.verify()
         self.assertEqual(verified.returncode, 0, verified.stderr)
+
+    def test_v59_requires_the_managed_https_issuer_immediately_after_public_gateway(self):
+        name = HELM_INVENTORY["KIND_RUNBOOK"]
+        original = (self.bundle / name).read_bytes()
+        public_gateway, = (line for line in original.splitlines(keepends=True)
+                           if b" public-gw helm/public-gateway -n prt-envoy " in line)
+        issuer = (b"helm install --create-namespace --wait --timeout 5m "
+                  b"managed-https-issuer helm/managed-https-issuer -n prt-openbao -f managed-https-issuer.yaml "
+                  b'--set-string runtime.image="$IORI_ADAPTER_IMAGE" '
+                  b'--set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE"\n')
+        self.assertEqual(original.count(public_gateway + issuer), 1)
+        self.replace_site_asset(name, original.replace(public_gateway + issuer, issuer + public_gateway, 1))
+        self.update_bundle()
+        self.assertIn("unexpected Kind Helm install plan digest", self.verify().stderr)
+
+    def test_v59_rejects_omitting_a_managed_https_issuer_asset(self):
+        name = f"{MANAGED_HTTPS_ISSUER_CHART}/templates/guard-credentials.yaml"
+        del self.metadata["siteAssets"][name]
+        (self.bundle / name).unlink()
+        self.update_bundle()
+        self.assertIn("unexpected release site asset inventory", self.verify().stderr)
 
     def test_v59_rejects_replaced_platform_images_and_overrides(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
@@ -2095,6 +2130,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             (b" -f cert-manager-kind.yaml", b" -f cert-manager-kind.yaml -f cert-manager.yaml"),
             (b" -f openbao.yaml -f openbao-kind.yaml", b" -f openbao-kind.yaml -f openbao.yaml"),
             (b" -f observability.yaml", b" -f values.yaml"),
+            (b" -f managed-https-issuer.yaml", b""),
         ):
             with self.subTest(old=old, new=new):
                 self.assertIn(old, raw)
@@ -2115,6 +2151,9 @@ class ReleaseComponentsTest(unittest.TestCase):
             (b"kaname", b"", b" --set-file=publication.manifests.extra=unexpected.yaml"),
             (b"envoy", b" --no-hooks", b""),
             (b"iori", b" --skip-crds", b""),
+            (b"managed-https-issuer", b'runtime.image="$IORI_ADAPTER_IMAGE"',
+             b'runtime.image="$IORI_CONTROLLER_IMAGE"'),
+            (b"managed-https-issuer", b' --set-string runtime.controllerImage="$IORI_CONTROLLER_IMAGE"', b""),
         ):
             with self.subTest(release=release, old=old, replacement=replacement):
                 command, = (line for line in original.splitlines()
@@ -2158,6 +2197,7 @@ class ReleaseComponentsTest(unittest.TestCase):
             ("deploy/kind-mvp/prerequisites/kyverno-zot-workload-identity.yaml", b"iori/upstream", b"other/upstream"),
             (HELM_INVENTORY["KIND_BUILD_REGISTRY"], b"172.18.0.1", b"0.0.0.0"),
             (HELM_INVENTORY["KIND_BUILD_REGISTRY"], b"hostPort: 30555", b"hostPort: 30556"),
+            (HELM_INVENTORY["KIND_MANAGED_HTTPS_ISSUER"], b"30555", b"30556"),
             ("deploy/kind-mvp/prerequisites/release-zot.yaml", b"nodePort: 30555", b"nodePort: 30556"),
             ("deploy/kind-mvp/prerequisites/helm/release-authority/templates/authority.yaml",
              b"$.Values.registryAddress", b' "172.18.0.2"'),
@@ -2182,6 +2222,8 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.assertEqual(self.metadata["version"], 58)
         self.assert_packaged_helm_assets(HELM_INVENTORY["V58_HELM_ADDITIONS"])
         book = (self.bundle / HELM_INVENTORY["KIND_RUNBOOK"]).read_text()
+        self.assertEqual(book.count("helm install --create-namespace --wait "), 43)
+        self.assertNotIn(" managed-https-issuer helm/managed-https-issuer ", book)
         for path, expected in HELM_INVENTORY["KIND_HOOK_CHARTS"].items():
             self.assertEqual(hashlib.sha256((self.bundle / path).read_bytes()).hexdigest(), expected)
             if "/acceptance/" in path:
@@ -2193,15 +2235,19 @@ class ReleaseComponentsTest(unittest.TestCase):
         self.update_bundle()
         self.assertIn("unexpected Kind chart digest", self.verify().stderr)
 
-    def test_v59_requires_both_account_isolation_and_web_rollback(self):
+    def test_v59_requires_one_combined_acceptance_for_all_scenarios(self):
         name = HELM_INVENTORY["KIND_RUNBOOK"]
         book = (self.bundle / name).read_bytes()
-        for flag in (b" --scenario account-replay", b" --scenario web-update"):
-            with self.subTest(flag=flag):
-                commands = [line for line in book.splitlines(keepends=True)
-                            if line.startswith(b"python3 -B ") and line.rstrip().endswith(flag)]
-                self.assertEqual(len(commands), 1)
-                self.replace_site_asset(name, book.replace(commands[0], b"", 1))
+        entry = (b'python3 -B "$IORI_PACKAGE/deploy/iori/tests/accept_openbao_kind.py" '
+                 b'--context kind-iori-rollout --package "$IORI_PACKAGE" --registry "$IORI_BOOTSTRAP_REGISTRY"')
+        complete = entry + b" --scenario all\n"
+        self.assertEqual([line for line in book.splitlines(keepends=True) if line.startswith(entry)], [complete])
+        for replacement in (
+            b"", entry + b" --scenario web\n", complete + b"  " + entry + b" --scenario account-replay\n",
+            complete.replace(b"kind-iori-rollout", b"kind-wrong"),
+        ):
+            with self.subTest(replacement=replacement):
+                self.replace_site_asset(name, book.replace(complete, replacement, 1))
                 self.update_bundle()
                 self.assertIn("installed Kind context", self.verify().stderr)
 
