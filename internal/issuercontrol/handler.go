@@ -31,11 +31,19 @@ type Config struct {
 	Timeout       time.Duration
 	// VerifyWorkload uses the owner's own read-only Kubernetes identity.
 	VerifyWorkload func(context.Context, *kubeobserve.ManagedHTTPSRoute) error
+
+	// Deferred installations resolve independent platform pins before
+	// comparing the request binding. ConfirmProfile runs after the live
+	// controller challenge and before authorizing the effect.
+	ResolveProfile func(context.Context) (kubeobserve.ManagedHTTPSProfile, error)
+	ConfirmProfile func(context.Context, *kubeobserve.ManagedHTTPSRoute, bool) error
 }
 
 func NewHandler(config Config, owner Owner) (http.Handler, error) {
+	dynamic := config.ResolveProfile != nil
 	if !ownerhttp.ValidPeerURI(config.ControllerURI) || config.Timeout <= 0 || config.Timeout > MaxTransaction || owner == nil ||
-		config.VerifyWorkload == nil || !config.Profile.Valid() {
+		config.VerifyWorkload == nil || dynamic != (config.ConfirmProfile != nil) ||
+		(!dynamic && !config.Profile.Valid()) || (dynamic && config.Profile != (kubeobserve.ManagedHTTPSProfile{})) {
 		return nil, errInvalid
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -70,7 +78,19 @@ func NewHandler(config Config, owner Owner) (http.Handler, error) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		route, err := kubeobserve.PlanManagedHTTPSRoute(config.Profile, request.Target)
+		if request.Action != ensure && request.Action != retire {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		profile := config.Profile
+		if dynamic {
+			profile, err = config.ResolveProfile(ctx)
+			if err != nil || ctx.Err() != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+		}
+		route, err := kubeobserve.PlanManagedHTTPSRoute(profile, request.Target)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return
@@ -126,6 +146,15 @@ func NewHandler(config Config, owner Owner) (http.Handler, error) {
 			echo, err := in.ReadSlice('\n')
 			if err != nil || !bytes.Equal(line, echo) || ctx.Err() != nil || current.Err() != nil || !peer() {
 				return ownerhttp.ErrUnavailable
+			}
+			if dynamic {
+				stage = "confirm_platform"
+				if err := config.ConfirmProfile(current, route, request.Action == ensure); err != nil {
+					return err
+				}
+				if ctx.Err() != nil || current.Err() != nil || !peer() {
+					return ownerhttp.ErrUnavailable
+				}
 			}
 			stage = "owner"
 			return nil

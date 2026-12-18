@@ -15,6 +15,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/PRO-Robotech/iori/internal/ioriclient"
+	"github.com/PRO-Robotech/iori/internal/jwsv1"
 	"github.com/PRO-Robotech/iori/internal/kubeobserve"
 	"github.com/PRO-Robotech/iori/internal/nativeadmission"
 	"github.com/PRO-Robotech/iori/internal/ownercontrol"
@@ -142,10 +143,16 @@ func (c assignmentManagedHTTPS) profile(installation, cluster string) (kubeobser
 }
 
 func (c assignmentManagedHTTPS) installedProfile(installation, cluster string) (kubeobserve.ManagedHTTPSProfile, error) {
+	return c.platformProfile(installation, cluster, false)
+}
+
+func (c assignmentManagedHTTPS) platformProfile(installation, cluster string, deferredClass bool) (kubeobserve.ManagedHTTPSProfile, error) {
 	origin, err := ioriclient.NormalizeOrigin(c.VaultOrigin)
 	parsed, parseErr := url.Parse(origin)
 	domain, controller, scoped := strings.Cut(c.ControllerName, "/")
-	if c.GatewayClass.Namespace != "" || !managedHTTPSDNS(c.GatewayClass.Name, false) || !managedHTTPSUID(c.GatewayClass.UID) ||
+	if !jwsv1.ValidID(installation) || !jwsv1.ValidID(cluster) ||
+		c.GatewayClass.Namespace != "" || !managedHTTPSDNS(c.GatewayClass.Name, false) ||
+		(deferredClass && c.GatewayClass.UID != "") || (!deferredClass && !managedHTTPSUID(c.GatewayClass.UID)) ||
 		!spec.ValidComponentID(c.CertificateRequester.Namespace) || !managedHTTPSDNS(c.CertificateRequester.Name, false) || !managedHTTPSUID(c.CertificateRequester.UID) ||
 		!spec.ValidComponentID(c.EnvoyNamespace) || !managedHTTPSDNS(c.ClusterDomain, true) ||
 		(c.ExternalDomain != "" && !managedHTTPSDNS(c.ExternalDomain, true)) ||
@@ -160,7 +167,7 @@ func (c assignmentManagedHTTPS) installedProfile(installation, cluster string) (
 		ControllerName: c.ControllerName, EnvoyNamespace: c.EnvoyNamespace, ClusterDomain: c.ClusterDomain, ExternalDomain: c.ExternalDomain,
 		VaultOrigin: c.VaultOrigin, VaultPKIMount: c.VaultPKIMount, VaultAuthMount: c.VaultAuthMount,
 	}
-	if !profile.Valid() {
+	if !deferredClass && !profile.Valid() {
 		return kubeobserve.ManagedHTTPSProfile{}, errors.New("invalid managed HTTPS installation profile")
 	}
 	return profile, nil

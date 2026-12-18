@@ -1,0 +1,59 @@
+{{- if ne .Release.Namespace "prt-openbao" -}}
+  {{- fail "managed-https-issuer must be installed in prt-openbao" -}}
+{{- end -}}
+{{- if ne .Values.certManagerServiceAccount "cert-manager" -}}
+  {{- fail "managed-https-issuer requires the pinned cert-manager controller ServiceAccount" -}}
+{{- end -}}
+{{- if ne .Values.vaultOrigin "https://openbao.prt-openbao.svc.cluster.local:8200" -}}
+  {{- fail "managed-https-issuer requires the native OpenBao signing listener" -}}
+{{- end -}}
+{{- $owner := include "iori.platform.openbao.managedHTTPS.ownerName" . -}}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $owner }}
+  namespace: prt-openbao
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $owner }}
+rules:
+  - apiGroups: [gateway.networking.k8s.io]
+    resources: [gatewayclasses]
+    resourceNames: [envoy]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [namespaces]
+    verbs: [get]
+  - apiGroups: [apps]
+    resources: [deployments]
+    verbs: [get]
+  - apiGroups: [""]
+    resources: [serviceaccounts]
+    verbs: [get, create, delete]
+  # Admission limits writes to the exact TokenRequest Role and binding for
+  # each managed route. RBAC resourceNames cannot match a dynamic prefix.
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [roles]
+    verbs: [get, create, delete, bind, escalate]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, create, delete]
+  - apiGroups: [cert-manager.io]
+    resources: [issuers]
+    verbs: [get, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $owner }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $owner }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $owner }}
+    namespace: prt-openbao

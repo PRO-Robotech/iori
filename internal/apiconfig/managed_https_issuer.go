@@ -55,13 +55,13 @@ type managedIssuerProfile struct {
 	VaultAuthMount       string                           `json:"vaultAuthMount"`
 }
 
-func (p managedIssuerProfile) installed() (kubeobserve.ManagedHTTPSProfile, error) {
+func (p managedIssuerProfile) installed(deferredClass bool) (kubeobserve.ManagedHTTPSProfile, error) {
 	m := assignmentManagedHTTPS{
 		GatewayClass: p.GatewayClass, CertificateRequester: p.CertificateRequester, ControllerName: p.ControllerName,
 		EnvoyNamespace: p.EnvoyNamespace, ClusterDomain: p.ClusterDomain, ExternalDomain: p.ExternalDomain,
 		VaultOrigin: p.VaultOrigin, VaultPKIMount: p.VaultPKIMount, VaultAuthMount: p.VaultAuthMount,
 	}
-	return m.installedProfile(p.InstallationID, p.ClusterID)
+	return m.platformProfile(p.InstallationID, p.ClusterID, deferredClass)
 }
 
 // OpenManagedHTTPSIssuer opens only the internal control channel. The owner
@@ -76,11 +76,14 @@ func OpenManagedHTTPSIssuer(ctx context.Context, path string) (*http.Server, fun
 	if err := decodeStrictJSON(raw, &cfg, "managed HTTPS issuer"); err != nil {
 		return nil, nil, err
 	}
-	profile, err := cfg.Profile.installed()
+	deferredClass := cfg.Version == 2
+	profile, err := cfg.Profile.installed(deferredClass)
 	timeout := cfg.Timeout.Value()
-	if err != nil || cfg.Version != 1 || timeout <= 0 || timeout > issuercontrol.MaxTransaction || cfg.ControllerURI != managedControllerURI ||
+	if err != nil || (cfg.Version != 1 && !deferredClass) || timeout <= 0 || timeout > issuercontrol.MaxTransaction || cfg.ControllerURI != managedControllerURI ||
 		profile.CertificateRequester.Namespace != "prt-cert-manager" || profile.CertificateRequester.Name != "cert-manager" ||
-		profile.VaultOrigin != "https://openbao.prt-openbao.svc.cluster.local:8200" || !profile.Valid() ||
+		profile.VaultOrigin != "https://openbao.prt-openbao.svc.cluster.local:8200" ||
+		(deferredClass && (profile.GatewayClass.Name != "envoy" || profile.ControllerName != "gateway.envoyproxy.io/prt-envoy" ||
+			profile.EnvoyNamespace != "prt-envoy" || profile.ClusterDomain != "cluster.local")) ||
 		!validMaterialPath(cfg.Kubernetes.TokenFile) || cfg.Kubernetes.Origin == profile.VaultOrigin ||
 		cfg.Kubernetes.Origin == managedIssuerOrigin {
 		return nil, nil, errors.New("invalid managed HTTPS issuer installation")
@@ -125,9 +128,16 @@ func OpenManagedHTTPSIssuer(ctx context.Context, path string) (*http.Server, fun
 		return nil, nil, err
 	}
 	closeOwner := func() { owner.Close(); _ = verifier.Close() }
-	server.Handler, err = issuercontrol.NewHandler(issuercontrol.Config{
+	handler := issuercontrol.Config{
 		Profile: profile, ControllerURI: cfg.ControllerURI, Timeout: timeout, VerifyWorkload: verifier.VerifyCreateWorkload,
-	}, owner)
+	}
+	if deferredClass {
+		platform := newManagedIssuerPlatform(profile, cfg.StateDirectory, verifier.ReadManagedHTTPSIssuerClass, owner.VerifyEnrollmentAuthority)
+		handler.Profile = kubeobserve.ManagedHTTPSProfile{}
+		handler.ResolveProfile = platform.resolve
+		handler.ConfirmProfile = platform.confirm
+	}
+	server.Handler, err = issuercontrol.NewHandler(handler, owner)
 	if err != nil {
 		closeOwner()
 		return nil, nil, err

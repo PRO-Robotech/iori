@@ -175,6 +175,45 @@ class OpenBaoBootstrapTest(unittest.TestCase):
         self.assertFalse([volume for volume in controller["volumes"] if "secret" in volume])
         self.assertEqual(len([c for c in controller["initContainers"] if c["restartPolicy"] == "Always"]), 2)
 
+    def test_managed_https_starts_without_gateway_api_and_uses_only_its_internal_mtls(self):
+        group = "gateway.networking.k8s.io"
+        self.server.documents["/apis"]["groups"] = [
+            item for item in self.server.documents["/apis"]["groups"] if item["name"] != group
+        ]
+        del self.server.documents[f"/apis/{group}/v1"]
+        del self.server.documents[f"/apis/{group}/v1/gatewayclasses/envoy"]
+        docs = self.render()
+        owner = "iori-managed-https-issuer-owner"
+        self.assertFalse([path for path in self.server.requests if "gatewayclasses" in path])
+        config = json.loads(docs["ConfigMap", owner]["data"]["config.json"])
+        self.assertEqual(config["version"], 2)
+        self.assertEqual(config["profile"]["gatewayClass"], {"name": "envoy"})
+        self.assertEqual(config["profile"]["controllerName"], "gateway.envoyproxy.io/prt-envoy")
+        self.assertEqual(config["profile"]["certificateRequester"], {
+            "name": "cert-manager", "namespace": "prt-cert-manager", "uid": fixture.UID,
+        })
+        self.assertEqual(config["controllerUri"], "spiffe://iori-kind.local/ns/prt-iori/sa/iori-controller")
+        resource = docs["ClusterRole", owner]
+        self.assertEqual([rule for rule in resource["rules"] if "gatewayclasses" in rule["resources"]], [{
+            "apiGroups": ["gateway.networking.k8s.io"], "resources": ["gatewayclasses"],
+            "verbs": ["get"], "resourceNames": ["envoy"],
+        }])
+        pod = docs["Deployment", owner]["spec"]["template"]["spec"]
+        container, = pod["containers"]
+        self.assertEqual(container["readinessProbe"]["tcpSocket"], {"port": "https"})
+        self.assertEqual(container["ports"], [{"name": "https", "containerPort": 8443, "protocol": "TCP"}])
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertEqual(volumes["openbao-trust"]["configMap"], {
+            "name": "openbao-pki", "items": [{"key": "openbao-server.ca.crt", "path": "ca.crt"}],
+        })
+        self.assertEqual(volumes["state"]["persistentVolumeClaim"], {"claimName": owner + "-state"})
+        self.assertFalse([name for kind, name in docs if kind == "ValidatingWebhookConfiguration"])
+        self.assertEqual(docs["Service", owner]["spec"]["type"], "ClusterIP")
+        self.assertEqual(docs["NetworkPolicy", owner]["spec"]["ingress"][0]["from"][0]["namespaceSelector"],
+                         {"matchLabels": {"kubernetes.io/metadata.name": "prt-iori"}})
+        self.assertEqual(docs["ValidatingAdmissionPolicyBinding", "managed-https-issuer-status.iori.pro-robotech.io"]["spec"],
+                         {"policyName": "managed-https-issuer-status.iori.pro-robotech.io", "validationActions": ["Deny"]})
+
     def test_shamir_create_is_guarded_and_has_exact_policy_readback_rights(self):
         docs = self.render()
         inspect = docs["ClusterRole", "iori-openbao-shamir-admission"]
@@ -203,8 +242,12 @@ class OpenBaoBootstrapTest(unittest.TestCase):
 
     def test_rejects_wrong_identity_or_uncertain_bootstrap(self):
         self.render(release="foreign", error="install openbao in prt-openbao")
-        self.render(namespace="default", error="install openbao in prt-openbao")
+        self.render(namespace="default", error="prt-openbao")
         self.render(image="fixture.test/unpinned:latest", error="sha256 digest")
+        requester_path = "/api/v1/namespaces/prt-cert-manager/serviceaccounts/cert-manager"
+        requester = self.server.documents.pop(requester_path)
+        self.render(error="requires the installed prt-cert-manager/cert-manager ServiceAccount")
+        self.server.documents[requester_path] = requester
         endpoint = deepcopy(self.server.documents[ENDPOINT_PATH])
         self.server.documents[ENDPOINT_PATH]["endpoints"][0]["conditions"]["ready"] = False
         self.render(error="EndpointSlice")

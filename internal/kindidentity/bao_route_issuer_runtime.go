@@ -187,8 +187,31 @@ func (o *ManagedHTTPSIssuerOwner) Ensure(ctx context.Context, route *kubeobserve
 	return state.receipt.Claims["Issuer"].UID, ctx.Err()
 }
 
+// VerifyEnrollmentAuthority uses the owner's credentials to check the target's
+// exact Kubernetes parents and the OpenBao signing authority before the first
+// installation enrollment. It does not create route resources.
+func (o *ManagedHTTPSIssuerOwner) VerifyEnrollmentAuthority(ctx context.Context, route *kubeobserve.ManagedHTTPSRoute) error {
+	plan := route.IssuerPlan()
+	if !o.validIssuerTarget(ctx, plan) {
+		return errors.New("invalid managed HTTPS platform enrollment")
+	}
+	api, err := o.routeIssuerKubernetes(ctx)
+	if err != nil {
+		return err
+	}
+	if err := api.verifyRouteIssuerParents(ctx, plan); err != nil {
+		return err
+	}
+	_, err = o.verifyRouteIssuerAuthority(ctx, plan.HostSuffix)
+	return err
+}
+
 func (o *ManagedHTTPSIssuerOwner) validIssuerCall(ctx context.Context, plan kubeobserve.ManagedHTTPSIssuerPlan, check routeIssuerCheck) bool {
-	return o != nil && o.kubernetes.client != nil && ctx != nil && ctx.Err() == nil && check != nil && managedHTTPSAccount.MatchString(plan.Namespace) &&
+	return check != nil && o.validIssuerTarget(ctx, plan)
+}
+
+func (o *ManagedHTTPSIssuerOwner) validIssuerTarget(ctx context.Context, plan kubeobserve.ManagedHTTPSIssuerPlan) bool {
+	return o != nil && o.kubernetes.client != nil && ctx != nil && ctx.Err() == nil && managedHTTPSAccount.MatchString(plan.Namespace) &&
 		managedHTTPSRouteName.MatchString(plan.ServiceAccount) && plan.VaultOrigin == o.vaultOrigin && plan.Deployment.ClusterID == o.clusterID
 }
 
