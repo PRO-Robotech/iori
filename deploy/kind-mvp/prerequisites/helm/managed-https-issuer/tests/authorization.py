@@ -165,6 +165,19 @@ def fixtures():
     yield case("token cannot carry additional authorities", "serviceaccounts", CM,
                change(token, "spec", "audiences", value=[*token["spec"]["audiences"], "kubernetes"]), False,
                subresource="token", name=ROUTE)
+    yield case("token cannot omit the Vault server", "serviceaccounts", CM,
+               change(token, "spec", "audiences", value=token["spec"]["audiences"][:1]), False,
+               subresource="token", name=ROUTE)
+    yield case("route cannot use the owner token window", "serviceaccounts", "system:node:iori-worker",
+               owner_token, False, subresource="token", name=ROUTE, groups=["system:nodes"])
+    yield case("cert-manager cannot bind the route token to an object", "serviceaccounts", CM,
+               change(token, "spec", "boundObjectRef", value=owner_token["spec"]["boundObjectRef"]), False,
+               subresource="token", name=ROUTE)
+    yield case("cert-manager cannot request an empty object binding", "serviceaccounts", CM,
+               change(token, "spec", "boundObjectRef", value={}), False, subresource="token", name=ROUTE)
+    yield case("token cannot request extra attestations", "serviceaccounts", CM,
+               change(token, "spec", "attestations", value={"example.test/extra": ["value"]}), False,
+               subresource="token", name=ROUTE)
     yield case("token cannot extend its lifetime", "serviceaccounts", CM,
                change(token, "spec", "expirationSeconds", value=3600), False, subresource="token", name=ROUTE)
     yield case("unrelated token requests remain in their existing lane", "serviceaccounts", IORI,
@@ -225,6 +238,10 @@ class AuthorizationTest(unittest.TestCase):
         self.assertEqual(set(bindings), {policy["metadata"]["name"] for policy in policies})
         self.assertTrue(all(bindings[name] == ["Deny"] for name in bindings))
         self.assertTrue(all(policy["spec"]["failurePolicy"] == "Fail" for policy in policies))
+        cases = list(fixtures())
+        self.assertTrue(policies and cases)
+        self.assertEqual(len({c["description"] for c in cases}), len(cases))
+        decisions = len(cases) + sum(case["request"]["subResource"] == "token" for case in cases)
         with TemporaryDirectory(prefix="iori-issuer-cel-") as directory:
             root = Path(directory)
             root.joinpath("go.mod").write_text(
@@ -234,10 +251,11 @@ class AuthorizationTest(unittest.TestCase):
             root.joinpath("main.go").write_text(CEL_FIXTURE, encoding="utf-8")
             result = subprocess.run(
                 ["go", "run", "-mod=mod", "-p", "2", "."], cwd=root,
-                input=json.dumps({"policies": policies, "cases": list(fixtures())}), text=True,
+                input=json.dumps({"policies": policies, "cases": cases}), text=True,
                 capture_output=True, timeout=180, check=False,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(result.stdout.strip(), f"{len(policies)} policies, {decisions} decisions")
 
     def test_acceptance_matches_policy_specs_from_the_chart(self):
         acceptance_file = Path(__file__).resolve().parents[5] / "iori/tests/accept_openbao_kind.py"
@@ -263,6 +281,7 @@ import (
     "github.com/google/cel-go/common/types"
     admissionv1 "k8s.io/api/admission/v1"
     policyv1 "k8s.io/api/admissionregistration/v1"
+    authv1 "k8s.io/api/authentication/v1"
     corev1 "k8s.io/api/core/v1"
     metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
     "k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -282,11 +301,13 @@ func (e expression) GetExpression() string { return e.expr }
 func (e expression) ReturnTypes() []*cel.Type { return e.returns }
 
 type fixture struct {
-    Description string
-    Request admissionv1.AdmissionRequest
-    Object, Old map[string]any
-    NamespaceUID string
-    Want bool
+    Description string `json:"description"`
+    Request admissionv1.AdmissionRequest `json:"request"`
+    Object map[string]any `json:"object"`
+    Old map[string]any `json:"old"`
+    NamespaceUID string `json:"namespaceUid"`
+    Want bool `json:"want"`
+    Wire bool `json:"-"`
 }
 
 type policy struct {
@@ -299,21 +320,42 @@ func main() {
 }
 
 func run() error {
-    var input struct { Policies []policyv1.ValidatingAdmissionPolicy; Cases []fixture }
+    var input struct {
+        Policies []policyv1.ValidatingAdmissionPolicy `json:"policies"`
+        Cases []fixture `json:"cases"`
+    }
     data, err := io.ReadAll(os.Stdin)
     if err != nil { return err }
     if err := kjson.Unmarshal(data, &input); err != nil { return err }
+    if len(input.Policies) == 0 || len(input.Cases) == 0 { return fmt.Errorf("empty policy or case inventory") }
     var policies []policy
     for _, item := range input.Policies {
         p, err := compile(item)
         if err != nil { return fmt.Errorf("%s: %w", item.Name, err) }
         policies = append(policies, p)
     }
+    failures, decisions := 0, 0
     for _, f := range input.Cases {
-        allow, err := evaluate(policies, f)
-        if err != nil { return fmt.Errorf("%s: %w", f.Description, err) }
-        if allow != f.Want { return fmt.Errorf("%s: allowed=%t, want %t", f.Description, allow, f.Want) }
+        if f.Description == "" || f.Request.Resource.Resource == "" || f.Request.Operation == "" || f.Request.UserInfo.Username == "" {
+            return fmt.Errorf("incomplete fixture: %s", f.Description)
+        }
+        check := func(f fixture) {
+            decisions++
+            allow, err := evaluate(policies, f)
+            if err != nil || allow != f.Want {
+                fmt.Fprintf(os.Stderr, "%s: allowed=%t, want %t, err=%v\n", f.Description, allow, f.Want, err)
+                failures++
+            }
+        }
+        check(f)
+        if f.Request.SubResource == "token" {
+            f.Wire = true
+            f.Description += " (wire)"
+            check(f)
+        }
     }
+    if failures > 0 { return fmt.Errorf("%d of %d decisions failed", failures, decisions) }
+    fmt.Printf("%d policies, %d decisions\n", len(policies), decisions)
     return nil
 }
 
@@ -341,7 +383,24 @@ func evaluate(policies []policy, f fixture) (bool, error) {
         if err := json.Unmarshal(request.Options.Raw, &options); err != nil { return false, err }
         request.Options = runtime.RawExtension{Object: &options}
     }
+    // The token subresource reaches admission as a typed authentication/v1
+    // object. Preserve its JSON nulls when converting it for CEL evaluation.
+    var token *authv1.TokenRequest
+    if request.Resource.Resource == "serviceaccounts" && request.SubResource == "token" {
+        raw, err := json.Marshal(f.Object)
+        if err != nil { return false, err }
+        token = new(authv1.TokenRequest)
+        if err := json.Unmarshal(raw, token); err != nil { return false, err }
+        if f.Wire {
+            raw, err = json.Marshal(token)
+            if err != nil { return false, err }
+            f.Object = nil
+            if err := kjson.Unmarshal(raw, &f.Object); err != nil { return false, err }
+            token = nil
+        }
+    }
     object := func(value map[string]any) admission.LazyObject {
+        if token != nil && value != nil { return admission.NewLazyObject(token) }
         if value == nil { return admission.NewLazyObject(nil) }
         return admission.NewLazyObject(&unstructured.Unstructured{Object: value})
     }

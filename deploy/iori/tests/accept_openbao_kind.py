@@ -1377,7 +1377,7 @@ MANAGED_HTTPS_ISSUER_POLICY_DIGESTS = {
     "managed-https-issuer-roles.iori.pro-robotech.io": "ea63e14afe3770abeeb6ed7c209d7805a13da490c1dd683a4b3d0ed406025388",
     "managed-https-issuer-serviceaccounts.iori.pro-robotech.io": "1ab2633989ee3258f580b99a23e8ca5564fcea417a63f19d3043b2877782ab9d",
     "managed-https-issuer-status.iori.pro-robotech.io": "d31031104d59143d12c544fa1800dc9f5dcac7f85017b7739f1ea1eb731c395a",
-    "managed-https-issuer-token.iori.pro-robotech.io": "f2b30fbc2fd578fa10ba579f66e90b1b12861cef560ad1dd7c89b5e1d087d807",
+    "managed-https-issuer-token.iori.pro-robotech.io": "d33df54271aaf1a1e3ba4c9d5c213870680903f8eda44d708c86a603be4d6e60",
 }
 
 
